@@ -760,6 +760,12 @@ route "70 AT over a ruled region" served "SELECT TS AT TIME ZONE 'Europe/Paris' 
 route "70 AT over a ruled region in summer" served "SELECT TIMESTAMP '2024-07-02 10:00:00' AT TIME ZONE 'Europe/Paris' FROM T ORDER BY ID"
 route "70 AT with a bad zone declines to the raise" declined "SELECT TS AT TIME ZONE 'Mars' FROM T ORDER BY ID"
 
+echo "--- 71 BIT_LENGTH in the executor (slice 71): UTF8 columns serve, NONE-byte shapes decline with OCTET_LENGTH"
+route "71 BIT_LENGTH over a UTF8 column" served "SELECT BIT_LENGTH(V) FROM W ORDER BY ID"
+route "71 BIT_LENGTH in WHERE" served "SELECT ID FROM W WHERE BIT_LENGTH(V) > 8 ORDER BY ID"
+route "71 GROUP BY BIT_LENGTH" served "SELECT BIT_LENGTH(V), COUNT(*) FROM W GROUP BY BIT_LENGTH(V) ORDER BY 1"
+route "71 BIT_LENGTH counts CHAR padding in bytes" served "SELECT BIT_LENGTH(K) FROM W ORDER BY ID"
+
 echo "--- panic check"
 ran=$((ran + 1))
 if grep -aq 'panicked at' "$LOG"; then echo "FAIL the server PANICKED"; fail=1

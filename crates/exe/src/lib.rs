@@ -6952,6 +6952,14 @@ impl<'a> Exec<'a> {
             Expr::StrLen(kind, inner) => match self.eval(inner)? {
                 Value::Null => Value::Null,
                 Value::Text(t) => Value::Int(match kind {
+                    // BIT_LENGTH (slice 71): eight times the octet count.
+                    // The engine counts STORED bytes - CHAR padding counts,
+                    // UTF8 multibyte counts bytes not chars, NULL is NULL
+                    // (all probed) - and this executor's text is decoded,
+                    // so beside NONE / OCTETS bytes the route declines (the
+                    // octets shape flag, shared with kind 2). The multiply
+                    // cannot overflow: a non-blob value is record-bounded.
+                    0 => (t.len() as i64) * 8,
                     1 => t.chars().count() as i64,
                     2 => t.len() as i64,
                     other => {
@@ -8094,7 +8102,8 @@ pub struct Shape {
     /// is 'ab  ' - where this executor passes the operand through
     /// (inselcond under the switch)
     pub text_coalesce: bool,
-    /// an OCTET_LENGTH anywhere: over a NONE / OCTETS column the engine
+    /// an OCTET_LENGTH - or a BIT_LENGTH, eight times the same count
+    /// (slice 71) - anywhere: over a NONE / OCTETS column the engine
     /// counts the stored BYTES, where this executor's text is decoded
     /// (merge under the switch: 8 for 4)
     pub octet_length: bool,
@@ -8145,7 +8154,7 @@ pub fn shape(req: &Request) -> Shape {
             match e {
                 Expr::Arith(_, a, b) => { self.expr(a); self.expr(b) }
                 Expr::Negate(a) if !matches!(**a, Expr::Literal(_)) => { self.negates = true; self.expr(a) }
-                Expr::StrLen(2, a) => { self.octets = true; self.expr(a) }
+                Expr::StrLen(0 | 2, a) => { self.octets = true; self.expr(a) }
                 Expr::Cast(slot, a)
                     if matches!(slot.dtype, blr::DT_TEXT | blr::DT_TEXT2 | blr::DT_VARYING | blr::DT_VARYING2)
                         && slot.ttype >> 8 != 0 =>

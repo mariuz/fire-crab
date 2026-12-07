@@ -188,6 +188,10 @@ replacement of the C++ engine is below, in priority order. Full text:
    re-labels, a zoneless one reads by the session zone, ruled regions by
    the host rules; whatever the engine raises for refuses; zoned
    literals read).
+   slice 71 BIT_LENGTH in `exe` (strlen kind 0: eight times the octet
+   count - padding and multibyte in stored bytes, NULL is NULL; kind 0
+   takes kind 2's octets guard so NONE/OCTETS bytes decline; non-text
+   refuses where the engine renders).
    INNER-join equalities hash (`3828117`). THE ROUTE IS ON BY DEFAULT (`3356c9b`, 2026-10-06; `FC_EXEC_SELECT=0` turns it off): it serves ~7,250 statements
    and the interpreter answers every decline. Next: the remaining compile declines, wider index use in `exe`.
    RESOLVED (slice 39): the recorded UNION [ALL] + ORDER BY served-wrong was never the union's — plan + row probes show the engine SORTS the concatenation,
@@ -706,6 +710,24 @@ replacement of the C++ engine is below, in priority order. Full text:
    traces (98 unique - zero in-window AT TIME ZONE declines, the
    removal confirmed; slice 69's 430 counted a narrower window and is
    not comparable).
+   DONE (slice 71): BIT_LENGTH in `exe` - strlen kind 0 as eight times
+   the octet count (probed on 2182: CHAR padding counts, UTF8 multibyte
+   counts stored bytes not chars, NULL is NULL, LONG describe; the
+   engine renders non-text and this executor refuses); kind 0 takes
+   kind 2's octets guard, so the §61 NONE cells decline at the route
+   and UTF8 columns serve. Batteries: exe +3/+1 to 357 (EP101/EP158
+   the known reds, stash-compared identical at HEAD), branchtype 69/69,
+   exeselect §71's four served cells (361 OK + the §17 known red,
+   stash-compared identical); dsql untouched (proc 1584, view 239,
+   unit 99). The recount ran as ONE serial pass: 527 gates, 49 red
+   (OK 24975, DIFF/FAIL 210 - the -316 OK against slice 70 is the
+   timeout-prefix variance of the slow gates, cmpparam's 1569-cell
+   prefix sitting mid-band, with zero BIT_LENGTH DIFFs anywhere; the
+   change touches only StrLen kind 0, so non-BIT_LENGTH reds are
+   pre-existing by construction). The end census: 527/527 sourcing
+   logs, 249 served + 432 declined traces in the sourcing run, zero
+   `strlen type 0` declines - the three §61 cells moved exactly into
+   the octets bucket (14 to 17).
 4. Concurrency: the typed lock series (`jrd/lck.cpp`) for per-row writer
    conflicts, `-w` wait-for cycles, `PIO_open` file locking, a lock table
    shared across processes (Classic/SuperClassic).
