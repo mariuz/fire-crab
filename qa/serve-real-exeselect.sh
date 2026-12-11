@@ -642,16 +642,16 @@ route "53 FILTER over the recursion declines" declined "WITH RECURSIVE N AS (SEL
 route "53 a HAVING subquery over the recursion declines" declined "WITH RECURSIVE N AS (SELECT ID FROM T WHERE ID = 1 UNION ALL SELECT N.ID + 1 FROM N WHERE N.ID < 5) SELECT COUNT(*) FROM N A HAVING COUNT(*) > (SELECT COUNT(*) FROM T)"
 
 echo "--- 55 ordered-set / hypothetical-set aggregates (slice 55): the BLR path declines, the interpreter serves"
-route "55 PERCENTILE_CONT over a scaled column with a NULL" declined "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY N) FROM T"
-route "55 PERCENTILE_DISC over a BIGINT with a NULL" declined "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY B) FROM T"
+route "55 PERCENTILE_CONT over a scaled column with a NULL (slice 72 serves)" served "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY N) FROM T"
+route "55 PERCENTILE_DISC over a BIGINT with a NULL (slice 72 serves)" served "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY B) FROM T"
 route "55 RANK over a BIGINT" declined "SELECT RANK(25) WITHIN GROUP (ORDER BY B) FROM T"
 route "55 DENSE_RANK and CUME_DIST side by side" declined "SELECT DENSE_RANK(2) WITHIN GROUP (ORDER BY G), CUME_DIST(7) WITHIN GROUP (ORDER BY B) FROM T"
 route "55 PERCENT_RANK over a BIGINT" declined "SELECT PERCENT_RANK(25) WITHIN GROUP (ORDER BY B) FROM T"
-route "55 a grouped percentile" declined "SELECT G, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY N) FROM T GROUP BY G ORDER BY G"
-route "55 a percentile in HAVING" declined "SELECT G FROM T GROUP BY G HAVING PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY N) > 0 ORDER BY G"
+route "55 a grouped percentile (slice 72 serves)" served "SELECT G, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY N) FROM T GROUP BY G ORDER BY G"
+route "55 a percentile in HAVING (slice 72 serves)" served "SELECT G FROM T GROUP BY G HAVING PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY N) > 0 ORDER BY G"
 route "55 a two-key hypothetical" declined "SELECT RANK(2, 'x') WITHIN GROUP (ORDER BY G, S) FROM T"
-route "55 PERCENTILE_DISC over text" declined "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY S) FROM T"
-route "55 an expression order key" declined "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY B + 0) FROM T"
+route "55 PERCENTILE_DISC over text (slice 72 serves)" served "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY S) FROM T"
+route "55 an expression order key (slice 72 serves)" served "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY B + 0) FROM T"
 route "55 a folded direct argument refuses in the compiler, the interpreter serves" declined "SELECT RANK(1 + 1) WITHIN GROUP (ORDER BY B) FROM T"
 route "55 an out-of-range fraction raises on both" declined "SELECT PERCENTILE_CONT(2) WITHIN GROUP (ORDER BY B) FROM T"
 # (no route cell for a percentile window: the compiler refuses it and the
@@ -765,6 +765,23 @@ route "71 BIT_LENGTH over a UTF8 column" served "SELECT BIT_LENGTH(V) FROM W ORD
 route "71 BIT_LENGTH in WHERE" served "SELECT ID FROM W WHERE BIT_LENGTH(V) > 8 ORDER BY ID"
 route "71 GROUP BY BIT_LENGTH" served "SELECT BIT_LENGTH(V), COUNT(*) FROM W GROUP BY BIT_LENGTH(V) ORDER BY 1"
 route "71 BIT_LENGTH counts CHAR padding in bytes" served "SELECT BIT_LENGTH(K) FROM W ORDER BY ID"
+
+echo "--- 72 ordered-set percentiles in the executor (slice 72): empty sets NULL unvalidated, DESC and expressions serve, non-numeric CONT and decimal orders decline"
+route "72 an empty set is NULL" served "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY B) FROM T WHERE 1 = 0"
+route "72 ...unvalidated: an out-of-range fraction over an empty set is NULL" served "SELECT PERCENTILE_CONT(2) WITHIN GROUP (ORDER BY B) FROM T WHERE 1 = 0"
+route "72 a NULL fraction is NULL" served "SELECT PERCENTILE_CONT(NULL) WITHIN GROUP (ORDER BY B), PERCENTILE_DISC(NULL) WITHIN GROUP (ORDER BY B) FROM T"
+route "72 DESC" served "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY B DESC), PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY B DESC) FROM T"
+route "72 asymmetric interpolation" served "SELECT PERCENTILE_CONT(0.1) WITHIN GROUP (ORDER BY B), PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY N) FROM T"
+route "72 a folded fraction" served "SELECT PERCENTILE_CONT(1/2) WITHIN GROUP (ORDER BY B) FROM T"
+route "72 a percentile beside a plain aggregate" served "SELECT COUNT(*), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY B) FROM T"
+route "72 PERCENTILE_DISC over a SMALLINT" served "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY G) FROM T"
+route "72 CONT over a DECFLOAT declines" declined "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY A) FROM DF"
+route "72 DISC over a DECFLOAT declines" declined "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY A) FROM DF"
+route "72 DISC over an INT128 declines" declined "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY I) FROM WI"
+route "72 NULLS placement serves (the placement is a no-op: NULLs drop out)" served "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY B NULLS LAST) FROM T"
+# (no route cell for CONT over text: the engine describes the column and
+#  raises at fetch, fc refuses at prepare - an unpinnable divergence the
+#  interpreter predates this slice with; exe-run-blr pins the refuse)
 
 echo "--- panic check"
 ran=$((ran + 1))

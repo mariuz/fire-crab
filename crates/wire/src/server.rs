@@ -31947,7 +31947,7 @@ fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<
     }
     // the stored source is the client's text, comments included
     c.source = raw_source(sql, &c.source);
-    if (c.calls_user_fn || c.uses_hypo_agg || c.uses_at_tz) && !exe_can_run(&c.blob) {
+    if (c.calls_user_fn || c.uses_hypo_agg || c.uses_percentile || c.uses_at_tz) && !exe_can_run(&c.blob) {
         return None; // stores BLR fc could not itself run - refuse instead
     }
     // a parameter DEFAULT this server cannot encode (an integer outside
@@ -32896,7 +32896,7 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
     if !routine_locked_ok(db, &c.locked_tables) {
         return None;
     }
-    if (c.calls_user_fn || c.uses_hypo_agg || c.uses_at_tz) && !exe_can_run(&c.blob) {
+    if (c.calls_user_fn || c.uses_hypo_agg || c.uses_percentile || c.uses_at_tz) && !exe_can_run(&c.blob) {
         return None; // stores BLR fc could not itself run - refuse instead
     }
     if c.outs.len() != 1 {
@@ -117322,6 +117322,16 @@ fn parse_percentile_item(func: AggFn, t: &str, open: usize) -> Option<(AggFn, Ag
     if split_top_comma2(ob).is_some() {
         return None;
     }
+    // a trailing NULLS FIRST / LAST (each its own word): parsed and
+    // IGNORED - NULLs drop out of the ordered set before it sorts, so
+    // the placement changes no answer (P72N). Stripped before the
+    // direction, which precedes it (`B DESC NULLS FIRST`)
+    let up = ob.to_ascii_uppercase();
+    if up.ends_with(" NULLS FIRST") {
+        ob = ob[..ob.len() - 12].trim_end();
+    } else if up.ends_with(" NULLS LAST") {
+        ob = ob[..ob.len() - 11].trim_end();
+    }
     // a trailing ASC / DESC keyword (as its own word)
     let mut desc = false;
     let up = ob.to_ascii_uppercase();
@@ -131235,9 +131245,12 @@ fn exe_select(
     if compiled.calls_user_fn || compiled.outs.len() != cols.len() || compiled.ins.len() != params.len() {
         return decline("compile shape");
     }
-    // A WITHIN GROUP aggregate (slice 55): the compiler holds the shape
-    // byte-identical, but the BLR executor converts no such
-    // blr_agg_function yet - the interpreter serves the decline
+    // A hypothetical-set aggregate (slice 55): the compiler holds the
+    // shape byte-identical, but the BLR executor converts no such
+    // blr_agg_function yet - the interpreter serves the decline.
+    // The ordered-set percentiles (slice 72) ride below: the
+    // executor folds them, refusing what it cannot into the
+    // interpreter's hands
     if compiled.uses_hypo_agg {
         return decline("a WITHIN GROUP aggregate");
     }

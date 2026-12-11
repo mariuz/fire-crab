@@ -728,6 +728,27 @@ replacement of the C++ engine is below, in priority order. Full text:
    logs, 249 served + 432 declined traces in the sourcing run, zero
    `strlen type 0` declines - the three §61 cells moved exactly into
    the octets bucket (14 to 17).
+   DONE (slice 72): the ordered-set percentiles in `exe` -
+   PERCENTILE_CONT interpolates the fused rank 1 + frac*(n-1) in DOUBLE
+   by the interpreter's mul_add law (bit-exact: 0.9 over {10,20,30,40,100}
+   is 75.99999999999997), PERCENTILE_DISC picks ceil(frac*n) keeping its
+   type; NULLs drop out and an empty set answers NULL before any fraction
+   check (the engine validates once a row is folded - an out-of-range
+   fraction over an empty set is NULL, where the interpreter raises); text
+   sorts trimmed with ties by the raw bytes ascending in BOTH directions (a
+   directed sort, not sort-then-reverse - the engine applies the column's
+   collation as the primary, but collated relations decline at the route so
+   the executor only ever sorts binary); a NULLS FIRST/LAST byte parses and
+   is ignored (the placement is a no-op once NULLs drop - the interpreter's
+   percentile parser takes it too, fixing its prepare-refusal where the
+   engine serves); an out-of-range or non-numeric fraction, CONT over a
+   non-numeric order, INT128/DECFLOAT orders and NaN sets refuse for the
+   interpreter, and the hypothetical verbs stay route-declined (the
+   compiler splits the slice-55 flag in two). Batteries: exe +11/+5 to 373
+   (EP101/EP158 the known reds), branchtype 69/69, six flipped §55 cells
+   plus §72's twelve (373 OK + the §17 known red); dsql +1 unit test (the
+   flag split, no byte change - proc 1584, view 239, unit 100) plus one exe
+   unit test for the finish laws. Recount: 527/527 gates, 25307 OK, 224 DIFF/FAIL lines in 16 red gates, zero percentile DIFFs (cmpparam's in-sweep rc=124 reruns 1894/0 solo - sweep load, not the slice); the reds triage to the recorded gaps (savepoint-DDL, §17, EP101/EP158, widenum), DECFLOAT-param shapes predating the slice, one RDB$CONFIG row-count drift, and 20 sudo-blocked gfix checks (no passwordless sudo on this box).
 4. Concurrency: the typed lock series (`jrd/lck.cpp`) for per-row writer
    conflicts, `-w` wait-for cycles, `PIO_open` file locking, a lock table
    shared across processes (Classic/SuperClassic).

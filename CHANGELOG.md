@@ -13,6 +13,43 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-11 — the ordered-set percentiles in exe
+
+### Converted
+- **PERCENTILE_CONT / PERCENTILE_DISC on the BLR path** (`crates/exe`):
+  CONT interpolates the fused rank `1 + frac*(n-1)` in DOUBLE by the
+  interpreter's `mul_add` law (bit-exact: 0.9 over {10,20,30,40,100} is
+  75.99999999999997); DISC picks `ceil(frac*n)` keeping its type. NULLs
+  drop out and an empty set answers NULL before any fraction check —
+  the engine validates once a row is folded, so an out-of-range
+  fraction over an empty set is NULL where the interpreter raises.
+  Text sorts trimmed with ties by the raw bytes ascending in BOTH
+  directions (a directed sort, not sort-then-reverse); a NULLS
+  FIRST/LAST byte parses and is ignored (the placement is a no-op once
+  NULLs drop).
+- **The compiler splits the slice-55 flag** (`crates/dsql`):
+  `saw_hypo_agg` now marks only the hypothetical-set verbs (still
+  route-declined); the new `saw_percentile` marks the ordered-set pair
+  so the server serves the route and stores a routine exe can run. No
+  byte change — the proc/view batteries are byte-identical.
+
+### Fixed
+- The interpreter's percentile parser takes NULLS FIRST/LAST too,
+  fixing its prepare-refusal on a shape the engine serves.
+
+### Gated
+- Refusals, all for the interpreter: an out-of-range or non-numeric
+  fraction, CONT over a non-numeric order, INT128/DECFLOAT orders and
+  NaN sets.
+- `qa/serve-real-exeselect.sh` §72 (twelve new cells) plus six flipped
+  §55 cells; `qa/exe-run-blr.sh` +11/+5 to 373; one new dsql unit test
+  (the flag split) and one new exe unit test (the finish laws).
+- Full-sweep recount: 527/527 gates, 25307 OK, 224 DIFF/FAIL lines in
+  16 red gates with zero percentile failures; every red triaged to a
+  recorded gap, a pre-existing DECFLOAT-param shape, one RDB$CONFIG
+  row-count drift, 20 sudo-blocked gfix checks, or sweep load (the one
+  timeout reruns 1894/0 solo).
+
 ## 2026-08-20 — the sort streams, the build side spills
 
 ### Converted

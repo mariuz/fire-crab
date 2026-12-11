@@ -334,6 +334,11 @@ pub enum MapItem {
     /// blr_agg_list / blr_agg_list_distinct: LIST([DISTINCT] value,
     /// delimiter) with its WITHIN GROUP ordering (blr EB) when written
     List { distinct: bool, value: Expr, delim: Expr, order: Vec<SortKey> },
+    /// blr_agg_function with the WITHIN GROUP ordering (blr EB): the
+    /// ordered-set percentiles (slice 72) - the direct arguments (the
+    /// fraction first) and the single sort key. The hypothetical-set
+    /// verbs refuse at conversion (slice 73's surface)
+    Hypo { name: String, args: Vec<Expr>, order: Vec<SortKey> },
     Value(Expr),
 }
 
@@ -665,6 +670,29 @@ impl<'a> P<'a> {
             // (a window's NULLS placement: its frames and peers read these
             // keys - unconverted)
             let desc = match self.u8()? {
+                blr::ASCENDING => false,
+                blr::DESCENDING => true,
+                other => return Err(format!("sort direction {} unconverted", other)),
+            };
+            order.push(SortKey { expr: self.expr()?, desc, nulls: None });
+        }
+        Ok(order)
+    }
+
+    /// A percentile's WITHIN GROUP ordering (slice 72): as [sort_keys]
+    /// but a NULLS FIRST / LAST byte (B2/B4) parses and is IGNORED -
+    /// NULLs drop out of the ordered set before it sorts, so the
+    /// placement changes no answer (P72N). The hypothetical verbs
+    /// must NOT use this (their NULL law reads the placement).
+    fn sort_keys_ignoring_nulls(&mut self) -> Result<Vec<SortKey>, String> {
+        let sn = self.u8()? as usize;
+        let mut order = Vec::new();
+        for _ in 0..sn {
+            let mut d = self.u8()?;
+            if d == 0xB2 || d == 0xB4 {
+                d = self.u8()?;
+            }
+            let desc = match d {
                 blr::ASCENDING => false,
                 blr::DESCENDING => true,
                 other => return Err(format!("sort direction {} unconverted", other)),
@@ -1297,14 +1325,38 @@ impl<'a> P<'a> {
                             self.i += 1;
                             let name = self.counted_name()?;
                             let argc = self.u8()? as usize;
-                            if stat_kind(&name).map(|(_, a)| a) != Some(argc) {
-                                return Err(format!("aggregate function {} unconverted", name));
+                            // slice 72: the ordered-set percentiles - the
+                            // fraction and the key, then the WITHIN GROUP
+                            // ordering (EB, as LIST's). Anything else (the
+                            // statistical verbs, the hypothetical-set ones)
+                            // keeps the old shape check
+                            if matches!(name.as_str(), "PERCENTILE_CONT" | "PERCENTILE_DISC") {
+                                if argc != 2 {
+                                    return Err(format!("aggregate function {} unconverted", name));
+                                }
+                                let mut args = Vec::with_capacity(2);
+                                for _ in 0..2 {
+                                    args.push(self.expr()?);
+                                }
+                                if self.b.get(self.i) != Some(&0xEB) {
+                                    return Err(format!("aggregate function {} unconverted", name));
+                                }
+                                self.i += 1;
+                                let order = self.sort_keys_ignoring_nulls()?;
+                                if order.len() != 1 {
+                                    return Err(format!("aggregate function {} unconverted", name));
+                                }
+                                MapItem::Hypo { name, args, order }
+                            } else {
+                                if stat_kind(&name).map(|(_, a)| a) != Some(argc) {
+                                    return Err(format!("aggregate function {} unconverted", name));
+                                }
+                                let mut args = Vec::with_capacity(argc);
+                                for _ in 0..argc {
+                                    args.push(self.expr()?);
+                                }
+                                MapItem::Fn(name, args)
                             }
-                            let mut args = Vec::with_capacity(argc);
-                            for _ in 0..argc {
-                                args.push(self.expr()?);
-                            }
-                            MapItem::Fn(name, args)
                         }
                         Some(&(v @ (0xAA | 0xAB))) => {
                             self.i += 1;
@@ -2511,6 +2563,104 @@ fn list_result(mut items: Vec<(Vec<Value>, String)>, delim: Option<String>, dist
     Ok(Value::Text(items.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join(&d)))
 }
 
+/// One ordered-set comparison (slice 72): the engine's WITHIN GROUP
+/// sort - the collation's key where the order is collated, the
+/// trimmed value otherwise, and ties by the raw bytes ASCENDING in
+/// BOTH directions (P72: 'a' before 'a ' under DESC too - this is a
+/// directed sort, not a sorted-then-reversed one). A collated order
+/// never reaches here (the route declines collated relations), so
+/// the primary is the trimmed bytes; an unorderable pair (a NaN)
+/// trips INCOMPARABLE for the run to refuse.
+fn pct_cmp(a: &Value, b: &Value, desc: bool) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Text(x), Value::Text(y)) => {
+            let p = x.trim_end_matches(' ').cmp(y.trim_end_matches(' '));
+            (if desc { p.reverse() } else { p })
+                .then_with(|| x.as_bytes().cmp(y.as_bytes()))
+        }
+        _ => {
+            let o = value_cmp(a, b).unwrap_or(std::cmp::Ordering::Equal);
+            if desc { o.reverse() } else { o }
+        }
+    }
+}
+
+/// The ordered-set percentile over the group's sort-key values
+/// (slice 72): NULLs drop out, an empty set is NULL - before any
+/// fraction check (the engine validates once a row is folded, so an
+/// out-of-range fraction over an empty set is NULL, not a raise -
+/// P72D), a NULL fraction is NULL, and an out-of-range or
+/// non-numeric fraction refuses for the interpreter's raise. CONT
+/// interpolates the fused rank 1 + frac*(n-1) in DOUBLE (the
+/// interpreter's mul_add law); DISC picks ceil(frac*n), keeping its
+/// type. CONT over a non-numeric order refuses (the engine's
+/// must-be-numeric raise - the interpreter's prepare answers it),
+/// as do INT128 / DECFLOAT orders (its decimal128 arm) and, for
+/// DISC, any order that is neither scalar nor temporal.
+fn percentile_result(
+    name: &str,
+    frac: Option<Value>,
+    vals: Vec<Value>,
+    desc: bool,
+) -> Result<Value, String> {
+    let Some(frac) = frac else { return Ok(Value::Null) }; // no rows
+    if matches!(frac, Value::Null) {
+        return Ok(Value::Null); // a NULL fraction
+    }
+    let mut vals: Vec<Value> = vals.into_iter().filter(|v| !matches!(v, Value::Null)).collect();
+    if vals.is_empty() {
+        return Ok(Value::Null); // an empty set - unvalidated
+    }
+    let f = stat_f64(&frac).map_err(|_| "a PERCENTILE fraction of this type unconverted".to_string())?;
+    if !(0.0..=1.0).contains(&f) {
+        return Err("a PERCENTILE fraction outside [0, 1] unconverted".into());
+    }
+    let cont = name == "PERCENTILE_CONT";
+    if cont {
+        for v in &vals {
+            stat_f64(v).map_err(|_| "PERCENTILE_CONT over this ordered type unconverted".to_string())?;
+        }
+    } else {
+        for v in &vals {
+            match v {
+                Value::Int(_)
+                | Value::Scaled(..)
+                | Value::Double(_)
+                | Value::Float(_)
+                | Value::Text(_)
+                | Value::Date(_)
+                | Value::Time(_)
+                | Value::Timestamp(..)
+                | Value::Bool(_) => {}
+                _ => return Err("PERCENTILE_DISC over this ordered type unconverted".into()),
+            }
+        }
+    }
+    vals.sort_by(|a, b| pct_cmp(a, b, desc));
+    let n = vals.len() as i64;
+    if !cont {
+        let crn = ((f * n as f64).ceil() as i64).max(1);
+        let idx = (crn - 1).clamp(0, n - 1) as usize;
+        return Ok(vals[idx].clone());
+    }
+    let fs: Vec<f64> = vals
+        .iter()
+        .map(stat_f64)
+        .collect::<Result<_, _>>()
+        .map_err(|_| "PERCENTILE_CONT over this ordered type unconverted".to_string())?;
+    let rn = f.mul_add((n - 1) as f64, 1.0);
+    let frn = rn.floor() as i64;
+    let crn = rn.ceil() as i64;
+    let at = |pos: i64| -> f64 { fs[(pos - 1).clamp(0, n - 1) as usize] };
+    Ok(Value::Double(if frn == crn {
+        at(frn)
+    } else {
+        // acc = v[frn]*(crn-rn); acc = fma(v[crn], rn-frn, acc)
+        let acc = at(frn) * (crn as f64 - rn);
+        at(crn).mul_add(rn - frn as f64, acc)
+    }))
+}
+
 /// (is it two-argument, argument count) of a statistical aggregate name
 fn stat_kind(name: &str) -> Option<(bool, usize)> {
     Some(match name {
@@ -3198,6 +3348,10 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
                                 self.expr(delim);
                                 order.iter().for_each(|k| self.expr(&k.expr));
                             }
+                            MapItem::Hypo { args, order, .. } => {
+                                args.iter().for_each(|x| self.expr(x));
+                                order.iter().for_each(|k| self.expr(&k.expr));
+                            }
                             MapItem::Agg(_, None) => {}
                         }
                     }
@@ -3768,6 +3922,16 @@ fn mapitem_desc(
             }
         }
         MapItem::List { .. } => Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 0, coll: 0 }),
+        // slice 72: CONT answers DOUBLE, DISC keeps the sort key's type
+        MapItem::Hypo { name, order, .. } => {
+            if name == "PERCENTILE_CONT" {
+                Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 })
+            } else {
+                order
+                    .first()
+                    .and_then(|k| expr_desc(file, page_size, msg_slots, var_slots, frames, &k.expr))
+            }
+        }
         MapItem::Value(e) => expr_desc(file, page_size, msg_slots, var_slots, frames, e),
     }
 }
@@ -6398,6 +6562,10 @@ impl<'a> Exec<'a> {
             // LIST: (WITHIN GROUP keys, rendered text) per non-NULL value,
             // and the separator
             List { items: Vec<(Vec<Value>, String)>, delim: Option<String> },
+            // the ordered-set percentiles: the first row's fraction
+            // (group-constant - a varying one refuses) and the
+            // sort-key values, NULLs dropped at the finish
+            Pct { frac: Option<Value>, vals: Vec<Value> },
         }
         let new_acc = |keys: Vec<Value>, map: &[(u16, MapItem)]| Acc {
             keys,
@@ -6425,6 +6593,7 @@ impl<'a> Exec<'a> {
                             exact: true,
                         },
                         MapItem::List { .. } => Fold::List { items: Vec::new(), delim: None },
+                        MapItem::Hypo { .. } => Fold::Pct { frac: None, vals: Vec::new() },
                         MapItem::Value(_) => Fold::Pass(Value::Null),
                     };
                     (*slot, f)
@@ -6566,10 +6735,42 @@ impl<'a> Exec<'a> {
                     }
                     continue;
                 }
+                if let MapItem::Hypo { args, order, .. } = item {
+                    // the fraction is group-constant (the compiler
+                    // gates the direct arguments) - the first row's
+                    // stands, a varying one refuses. A NULL fraction
+                    // skips the set, as the interpreter does, and
+                    // validation waits for the finish, where an empty
+                    // set answers NULL unvalidated (the engine's law)
+                    let Some(frac) = args.first() else {
+                        return Err("a PERCENTILE without its fraction unconverted".into());
+                    };
+                    let Some(key) = order.first() else {
+                        return Err("a PERCENTILE without its sort key unconverted".into());
+                    };
+                    let f = self.eval(frac)?;
+                    if let Fold::Pct { frac, vals } = &mut groups[gi].slots[slot_i].1 {
+                        match frac {
+                            None => *frac = Some(f.clone()),
+                            Some(prev) if *prev == f => {}
+                            _ => {
+                                return Err(
+                                    "a PERCENTILE fraction that varies by row unconverted".into()
+                                )
+                            }
+                        }
+                        if !matches!(f, Value::Null) {
+                            vals.push(self.eval(&key.expr)?);
+                        }
+                    }
+                    continue;
+                }
                 let operand = match item {
                     MapItem::Agg(_, Some(e)) | MapItem::Value(e) => Some(self.eval(e)?),
                     MapItem::Agg(_, None) => None,
-                    MapItem::Fn(..) | MapItem::List { .. } => unreachable!("folded above"),
+                    MapItem::Fn(..) | MapItem::List { .. } | MapItem::Hypo { .. } => {
+                        unreachable!("folded above")
+                    }
                 };
                 let fold = &mut groups[gi].slots[slot_i].1;
                 match (fold, item, operand) {
@@ -6885,6 +7086,12 @@ impl<'a> Exec<'a> {
                         let spec = agg.map.iter().find(|(s, _)| *s == slot).map(|(_, m)| m);
                         let Some(MapItem::List { distinct, order, .. }) = spec else { unreachable!("a List fold has its item") };
                         list_result(items, delim, *distinct, order)?
+                    }
+                    Fold::Pct { frac, vals } => {
+                        let spec = agg.map.iter().find(|(s, _)| *s == slot).map(|(_, m)| m);
+                        let Some(MapItem::Hypo { name, order, .. }) = spec else { unreachable!("a Pct fold has its item") };
+                        let desc = order.first().map(|k| k.desc).unwrap_or(false);
+                        percentile_result(name, frac, vals, desc)?
                     }
                 };
             }
@@ -9348,5 +9555,92 @@ mod tests {
         )));
         assert!(!expr_has_double_literal(&int));
         assert!(!expr_has_double_literal(&Expr::Null));
+    }
+
+    /// The ordered-set finish (slice 72, laws probed P72A-P72N): NULLs
+    /// drop out, an empty set is NULL before any fraction check, CONT
+    /// interpolates the fused rank bit-exactly, DISC picks ceil(frac*n)
+    /// keeping its type, and text ties go by bytes ascending in both
+    /// directions
+    #[test]
+    fn percentile_finish_laws() {
+        use std::cmp::Ordering::*;
+        use Value::*;
+        let ints = |xs: &[i64]| xs.iter().map(|n| Int(*n)).collect::<Vec<_>>();
+        // text ties: trimmed compare, then raw bytes ascending - under
+        // DESC too (P72F2)
+        assert_eq!(
+            pct_cmp(&Text("a".into()), &Text("a ".into()), false),
+            Less
+        );
+        assert_eq!(
+            pct_cmp(&Text("a ".into()), &Text("a".into()), true),
+            Greater
+        );
+        assert_eq!(
+            pct_cmp(&Text("b".into()), &Text("a ".into()), true),
+            Less
+        );
+        // no rows, a NULL fraction, an empty set: NULL, the last two
+        // without validating the fraction (P72D)
+        let f05 = || Some(Scaled(5, -1));
+        assert_eq!(
+            percentile_result("PERCENTILE_CONT", None, vec![], false),
+            Ok(Null)
+        );
+        assert_eq!(
+            percentile_result("PERCENTILE_CONT", Some(Null), ints(&[1]), false),
+            Ok(Null)
+        );
+        assert_eq!(
+            percentile_result("PERCENTILE_CONT", Some(Int(2)), vec![Null], false),
+            Ok(Null)
+        );
+        // CONT interpolates the fused rank (P72A: 0.9 over
+        // {10,20,30,40,100} is 75.99999999999997, not 76)
+        assert_eq!(
+            percentile_result("PERCENTILE_CONT", f05(), ints(&[10, 20, 30, 40, 100]), false),
+            Ok(Double(30.0))
+        );
+        assert_eq!(
+            percentile_result(
+                "PERCENTILE_CONT",
+                Some(Scaled(9, -1)),
+                ints(&[10, 20, 30, 40, 100]),
+                false
+            ),
+            Ok(Double(75.99999999999997))
+        );
+        // DISC picks ceil(frac*n), keeping its type (P72G)
+        assert_eq!(
+            percentile_result("PERCENTILE_DISC", f05(), ints(&[10, 20, 30, 40, 100]), false),
+            Ok(Int(30))
+        );
+        assert_eq!(
+            percentile_result(
+                "PERCENTILE_DISC",
+                f05(),
+                vec![Scaled(150, -2), Scaled(275, -2), Scaled(300, -2)],
+                false
+            ),
+            Ok(Scaled(275, -2))
+        );
+        // an out-of-range fraction over a non-empty set refuses, as do
+        // a non-numeric fraction and CONT over text (P72E/J)
+        assert!(percentile_result("PERCENTILE_CONT", Some(Int(2)), ints(&[1]), false).is_err());
+        assert!(percentile_result(
+            "PERCENTILE_CONT",
+            Some(Text("0.5".into())),
+            ints(&[1]),
+            false
+        )
+        .is_err());
+        assert!(percentile_result(
+            "PERCENTILE_CONT",
+            f05(),
+            vec![Text("a".into())],
+            false
+        )
+        .is_err());
     }
 }

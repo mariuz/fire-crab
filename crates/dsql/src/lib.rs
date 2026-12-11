@@ -1976,11 +1976,16 @@ struct P<'a> {
     /// source interpreter cannot call a function), so the server refuses it
     /// if exe cannot convert the compiled BLR (a generator, etc.)
     saw_user_fn: bool,
-    /// set when the body holds an ordered-set / hypothetical-set
-    /// aggregate (slice 55) - the BLR executor converts no
-    /// blr_agg_function it does not know, so the server declines (the
-    /// route) or refuses to store (a routine) such a body
+    /// set when the body holds a hypothetical-set aggregate (slice
+    /// 55) - the BLR executor converts no such blr_agg_function, so
+    /// the server declines (the route) or refuses to store (a routine)
+    /// such a body
     saw_hypo_agg: bool,
+    /// set when the body holds an ordered-set aggregate
+    /// (PERCENTILE_CONT / PERCENTILE_DISC, slice 72) - the BLR
+    /// executor converts it, refusing what it cannot fold, so the
+    /// server serves the route and stores a routine it can run
+    saw_percentile: bool,
     /// set when the body holds an `AT TIME ZONE` / `AT LOCAL` value
     /// (slice 56) - the BLR executor converts no verb 216 yet, so the
     /// server declines (the route) or refuses to store (a routine)
@@ -2017,6 +2022,7 @@ impl<'a> P<'a> {
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
+            saw_percentile: false,
             saw_at_tz: false,
             locked_tables: Vec::new(),
             pending_loop_label: None,
@@ -3973,7 +3979,13 @@ impl<'a> P<'a> {
             && self.paren_close(self.i).is_some_and(|c| self.within_follows(c))
         {
             let entry = self.parse_within_agg(name)?;
-            self.saw_hypo_agg = true;
+            // slice 72: the ordered-set percentiles ride the BLR
+            // executor now - only the hypothetical verbs decline
+            if matches!(name, "PERCENTILE_CONT" | "PERCENTILE_DISC") {
+                self.saw_percentile = true;
+            } else {
+                self.saw_hypo_agg = true;
+            }
             let slot = match self.agg_map.iter().position(|e| *e == entry) {
                 Some(i) => i,
                 None => {
@@ -7661,6 +7673,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
+            saw_percentile: false,
             saw_at_tz: false,
             locked_tables: Vec::new(),
             pending_loop_label: None,
@@ -7826,6 +7839,7 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
+            saw_percentile: false,
             saw_at_tz: false,
             locked_tables: Vec::new(),
             pending_loop_label: None,
@@ -19639,6 +19653,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
+            saw_percentile: false,
             saw_at_tz: false,
             locked_tables: Vec::new(),
             pending_loop_label: None,
@@ -19732,6 +19747,7 @@ pub fn compile_computed(sql: &str) -> Option<Vec<u8>> {
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
+            saw_percentile: false,
             saw_at_tz: false,
             locked_tables: Vec::new(),
             pending_loop_label: None,
@@ -19812,6 +19828,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
+            saw_percentile: false,
             saw_at_tz: false,
             locked_tables: Vec::new(),
             pending_loop_label: None,
@@ -19912,6 +19929,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
+            saw_percentile: false,
             saw_at_tz: false,
             locked_tables: Vec::new(),
             pending_loop_label: None,
@@ -20200,6 +20218,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
+            saw_percentile: false,
             saw_at_tz: false,
             locked_tables: Vec::new(),
             pending_loop_label: None,
@@ -20314,6 +20333,7 @@ pub fn compile_trigger(sql: &str) -> Option<Vec<u8>> {
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
+            saw_percentile: false,
             saw_at_tz: false,
             locked_tables: Vec::new(),
             pending_loop_label: None,
@@ -20600,10 +20620,15 @@ pub struct ProcCompiled {
     /// the body binds a bare plain user-function call - it must run via
     /// exe (see [P::saw_user_fn]); the server checks exe can convert the BLR
     pub calls_user_fn: bool,
-    /// the body holds an ordered-set / hypothetical-set aggregate (slice
-    /// 55) - exe converts no such blr_agg_function yet (see
-    /// [P::saw_hypo_agg]); the server declines or refuses to store it
+    /// the body holds a hypothetical-set aggregate (slice 55) - exe
+    /// converts no such blr_agg_function yet (see [P::saw_hypo_agg]);
+    /// the server declines or refuses to store it
     pub uses_hypo_agg: bool,
+    /// the body holds an ordered-set aggregate (slice 72) - exe
+    /// converts it, refusing what it cannot fold (see
+    /// [P::saw_percentile]); the server serves the route and stores
+    /// a routine exe can run
+    pub uses_percentile: bool,
     /// the body holds an `AT TIME ZONE` / `AT LOCAL` value (slice 56) -
     /// exe converts no verb 216 yet (see [P::saw_at_tz]); the server
     /// declines or refuses to store it
@@ -20694,6 +20719,7 @@ fn compile_routine_full(
         source,
         calls_user_fn: p.saw_user_fn,
         uses_hypo_agg: p.saw_hypo_agg,
+        uses_percentile: p.saw_percentile,
         uses_at_tz: p.saw_at_tz,
         locked_tables: std::mem::take(&mut p.locked_tables),
     })
@@ -23929,5 +23955,28 @@ mod employee_sample_bodies {
         assert!(arith.blob.windows(2).any(|w| w == [blr::ADD, blr::LITERAL]));
         assert!(col.is_none(), "RANK over a column refuses");
         assert!(corr.is_none(), "RANK over a correlated subquery refuses");
+    }
+
+    /// Ordered-set percentiles ride the BLR executor while the
+    /// hypothetical verbs still decline (slice 72): the compiler marks
+    /// each class with its own flag
+    #[test]
+    fn percentile_and_hypo_flags_split() {
+        set_catalog(vec![("IB".into(), vec!["K".into()])]);
+        let pct = compile_procedure_full(
+            "CREATE PROCEDURE p RETURNS (r DOUBLE PRECISION) AS BEGIN \
+             FOR SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY K) FROM IB INTO :r DO SUSPEND; END",
+        );
+        let hyp = compile_procedure_full(
+            "CREATE PROCEDURE p RETURNS (r BIGINT) AS BEGIN \
+             FOR SELECT RANK(5) WITHIN GROUP (ORDER BY K) FROM IB INTO :r DO SUSPEND; END",
+        );
+        set_catalog(Vec::new());
+        let pct = pct.expect("a percentile compiles");
+        assert!(pct.uses_percentile, "a percentile sets uses_percentile");
+        assert!(!pct.uses_hypo_agg, "a percentile sets no hypo flag");
+        let hyp = hyp.expect("a hypothetical compiles");
+        assert!(hyp.uses_hypo_agg, "a hypothetical sets uses_hypo_agg");
+        assert!(!hyp.uses_percentile, "a hypothetical sets no percentile flag");
     }
 }
