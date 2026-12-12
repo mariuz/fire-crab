@@ -489,7 +489,7 @@ cp "$ENG" "$FC"; chmod 666 "$FC"
 # the two sides of a cell run at once (different servers, different
 # files - see qa/serve-real-cmpparam.sh): `<engine> >a & <this> >b; wait`
 PT=$(mktemp -d /tmp/psqlassign-pair-XXXXXX)
-trap 'kill $srv 2>/dev/null; rm -f "$ENG" "$FC"; rm -rf "$PT"' EXIT
+trap 'sess_close_all; kill $srv 2>/dev/null; rm -f "$ENG" "$FC"; rm -rf "$PT"' EXIT
 i=0; while [ $i -lt 20 ]; do
     kill -0 $srv 2>/dev/null || break
     ( exec 3<>"/dev/tcp/127.0.0.1/$PORT" ) 2>/dev/null && break
@@ -503,10 +503,22 @@ ran=0
 # so an error cell compares the engine's whole message
 # (under the attachment set $CH names - NONE when it is empty)
 CH=""
-sess() { printf '%s\n' "$2" | timeout 25 "$ISQL" -q ${CH:+-ch "$CH"} -user "$U" -pas "$P" "$1" 2>&1 | tr -d '\r' \
+# ONE isql PER SIDE AND ATTACHMENT SET, not one per cell (qa/session.sh):
+# this gate's ~1100 scripts each paid an attach on both sides, and were
+# the slowest gate of the sweep for it. A script here is session-
+# independent - `eb` puts SET TERM back, nothing sets session state - and
+# the output is byte-identical to the per-cell run (SESS_OFF=1 is that run).
+. "$(dirname "$0")/session.sh"
+skey() { local k="${1//[^A-Za-z0-9]/_}"; echo "${k}_${2:-NONE}"; }
+for _c in "127.0.0.1/$REAL:$ENG" "127.0.0.1/$PORT:$FC"; do
+    sess_open "$(skey "$_c" "")" "$_c"
+    sess_open "$(skey "$_c" UTF8)" "$_c" -ch UTF8
+    sess_open "$(skey "$_c" WIN1252)" "$_c" -ch WIN1252
+done
+sess() { sess_run "$(skey "$1" "$CH")" "$2" | tr -d '\r' \
     | grep -av '^ *$' | grep -av '^=' | grep -av '^After line' | sed 's/^ *//;s/ *$//;s/  */ /g' | paste -sd'|'; }
 # the describe: type, length, charset, nullability
-dsc() { printf 'SET SQLDA_DISPLAY ON;\n%s\n' "$2" | timeout 25 "$ISQL" -q -user "$U" -pas "$P" "$1" 2>&1 \
+dsc() { sess_run "$(skey "$1" "")" "$(printf 'SET SQLDA_DISPLAY ON;\n%s\nSET SQLDA_DISPLAY OFF;' "$2")" \
     | grep -a 'sqltype' | sed 's/  */ /g' | paste -sd'|'; }
 # engine and this server print the same thing - value or error
 same() { # <label> <script>

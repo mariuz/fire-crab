@@ -62,7 +62,11 @@ _sess_start() {
     rm -f "$fin" "$fout"; mkfifo "$fin" "$fout" || return 1
     # stdbuf: isql writes through stdio, and a pipe would hold a cell's
     # output back until 4 KiB of it had gathered
-    eval "stdbuf -o0 -e0 $(_sess_cmd "${_sess_conn[$n]}" "${_sess_opts[$n]}")" <"$fin" >"$fout" 2>&1 &
+    # the child must not inherit the OTHER sessions' pipe ends: a session
+    # whose input is still held open by a sibling never sees end of input
+    local k shut=""
+    for k in "${!_sess_in[@]}"; do shut+=" ${_sess_in[$k]}>&- ${_sess_out[$k]}<&-"; done
+    eval "exec stdbuf -o0 -e0 $(_sess_cmd "${_sess_conn[$n]}" "${_sess_opts[$n]}") $shut" <"$fin" >"$fout" 2>&1 &
     _sess_pid[$n]=$!
     exec {ifd}>"$fin" {ofd}<"$fout"
     _sess_in[$n]=$ifd; _sess_out[$n]=$ofd
@@ -70,9 +74,18 @@ _sess_start() {
 
 _sess_stop() {
     local n="$1" ifd="${_sess_in[$1]:-}" ofd="${_sess_out[$1]:-}" pid="${_sess_pid[$1]:-}"
+    # END OF INPUT FIRST, and wait for it: isql then detaches by itself,
+    # and the caller may drop or recreate the database the moment this
+    # returns (a killed isql leaves the server to notice the attachment
+    # is gone, and "object DATABASE is in use" to whoever comes next)
     [ -n "$ifd" ] && exec {ifd}>&-
+    if [ -n "$pid" ]; then
+        local i=0
+        while kill -0 "$pid" 2>/dev/null && [ $i -lt 30 ]; do i=$((i + 1)); sleep 0.1; done
+        # (isql handles SIGTERM itself and may not leave on it)
+        kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    fi
     [ -n "$ofd" ] && exec {ofd}<&-
-    [ -n "$pid" ] && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; }
     unset "_sess_in[$n]" "_sess_out[$n]" "_sess_pid[$n]"
 }
 

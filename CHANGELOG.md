@@ -13,6 +13,22 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — a statement on a large catalog; one session per gate side
+
+### Fixed
+- **PERFORMANCE: every prepare reloaded every user function.**
+  `user_function_sigs` loads each user function with its own pass over
+  the catalog, and a prepare asked for it half a dozen times. On a
+  database holding a few hundred routines `SELECT 1 FROM RDB$DATABASE`
+  took 640 ms (the engine: 10 ms). The answer is memoised per published
+  image and transaction - an image is never edited in place, so any
+  write, commit or DDL misses - and the same statement takes 23 ms.
+
+### Added
+- `qa/session.sh`: one `isql` per gate side instead of one per cell.
+  `qa/serve-real-psqlassign.sh` is the first gate on it - 555 cells,
+  output byte-identical in both modes, 456-545 s down to 26.5 s.
+
 ## 2026-12-12 — the type a client asks a column in
 
 ### Fixed

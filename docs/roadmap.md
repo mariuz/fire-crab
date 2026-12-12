@@ -466,3 +466,9 @@ attach per cell - 59 ms through a bare file path, and 2.7 ms (TCP) or
 the cost, not the network: a persistent session per gate side is the
 speed-up worth building, and an embedded reference changes little once
 that exists. The plan and its open questions are in `TODO.md`.
+
+The first gate moved (`psqlassign`, through `qa/session.sh`) showed the
+other half: 456 s became 26.5 s, but most of it was fcwire reloading
+every user function's signature on every prepare (640 ms for `SELECT 1`
+on that fixture; memoised per image and transaction, 23 ms). The sweep
+went from 1264 s to 1139 s with one gate moved.

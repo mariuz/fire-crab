@@ -130567,6 +130567,43 @@ fn sql_calls_name(up: &str, name: &str) -> bool {
 /// system one) with its RETURN descriptor - what the expression atom
 /// and resolver need to type a call. Loaded at each prepare.
 fn user_function_sigs(db: &Database) -> std::collections::HashMap<String, (Descriptor, Vec<String>, usize)> {
+    // MEMOISED PER IMAGE AND TRANSACTION. This walk loads every user
+    // function - each one its own pass over the catalog - and a prepare
+    // asks for it half a dozen times. On a database holding a few hundred
+    // routines that was the whole cost of a statement: `SELECT 1 FROM
+    // RDB$DATABASE` took 640 ms on the psqlassign gate's fixture, 13 of 14
+    // stack samples in here (measured 2026-12-12; the engine: 10 ms).
+    // A published image is never edited in place ([SharedImage::
+    // publish_image]), so the image this was read from, held by its Arc,
+    // and the transaction that read it identify the answer exactly; any
+    // write, commit or DDL publishes another image and misses.
+    let image = db.bytes();
+    let hit = USER_FN_SIGS_MEMO.with(|m| {
+        m.borrow().as_ref().and_then(|(img, tx, nested, sigs, params)| {
+            (std::sync::Arc::ptr_eq(img, &image) && *tx == db.tx && *nested == db.nested_tx)
+                .then(|| (sigs.clone(), params.clone()))
+        })
+    });
+    if let Some((sigs, params)) = hit {
+        USER_FN_PARAMS.with(|m| *m.borrow_mut() = params);
+        return sigs;
+    }
+    let sigs = user_function_sigs_load(db);
+    let params = USER_FN_PARAMS.with(|m| m.borrow().clone());
+    USER_FN_SIGS_MEMO.with(|m| *m.borrow_mut() = Some((image, db.tx, db.nested_tx.clone(), sigs.clone(), params)));
+    sigs
+}
+
+type UserFnSigs = std::collections::HashMap<String, (Descriptor, Vec<String>, usize)>;
+type UserFnParams = std::collections::HashMap<String, Vec<Descriptor>>;
+thread_local! {
+    /// [user_function_sigs]'s last answer and what it was read from.
+    #[allow(clippy::type_complexity)]
+    static USER_FN_SIGS_MEMO: std::cell::RefCell<Option<(std::sync::Arc<fire_crab_ods::Image>, Option<u32>, Vec<u32>, UserFnSigs, UserFnParams)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn user_function_sigs_load(db: &Database) -> UserFnSigs {
     use fire_crab_ods::format::Value;
     let mut out = std::collections::HashMap::new();
     let Some((fcols, fdescs)) = sys_rel(db, "RDB$FUNCTIONS") else { return out };

@@ -81,6 +81,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       `sudo -n rm` fallbacks in other gates are harmless (a plain `rm` follows).
 - [ ] The engine's `pthread_mutex_trylock failed. Error code 22` under parallel sweeps (2026-10-02 .. 10-04) did
       not recur in the two `-j 8` sweeps of 2026-12-12; `qa/sweep.sh` still probes the engine before and after.
+- [ ] `serve-real-domainsecurity.sh`: ONE unexplained red in the full sweep of 2026-12-12 (the memo build) -
+      fire-crab's `CREATE DOMAIN` answered *Unknow error* through node. Green alone (3 runs) and in two
+      `-j 8` sweeps of its family afterwards; not reproduced, not explained. Watch for it.
 - [ ] `serve-real-gbakverbose.sh`: an intermittent engine-side gbak service failure under load (sweeps 65, 66).
 - [ ] **An embedded reference side for the sweep** (asked 2026-12-12) - first measurement taken, the network
       is not the cost. One trivial cell against the engine on this box, 40 runs each:
@@ -95,12 +98,24 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 
       So the ~90 ms is the ATTACH (the SRP handshake above all), paid once per cell; skipping the socket
       saves a third of it, keeping the session saves 97%. What follows:
-      - [ ] the win to go for is a PERSISTENT session per gate side (the cells of a gate fed to one `isql`,
-            or one long-lived fbclient runner) - embedded or not matters little after that. Each cell's
-            output must stay separable (a marker row between cells) and a cell that kills the session
-            must not take the rest of the gate with it. Try it on the slowest gates first (`psqlassign`,
-            `cmpparam`, `dblparam`, `fnwhere`).
-      - [ ] the same measurement on the `fcwire` half, which pays its own handshake per cell.
+      - [x] a PERSISTENT session per gate side: `qa/session.sh` (2026-12-12) - `sess_open` / `sess_run` /
+            `sess_close_all`, a COMMIT after every cell, a dead session costs only its cell, `sess_run -f`
+            for a cell that must have a fresh attach, `SESS_OFF=1` for the per-cell behaviour. A gate
+            moves only when its output is byte-identical in both modes.
+      - [x] `psqlassign` moved (555 cells, identical output): 456-545 s -> 26.5 s. Most of that was not the
+            attach at all - see the next line.
+      - [x] the `fcwire` half: it was fcwire's own cost. Every prepare reloaded every user function's
+            signature, several times over; on a fixture with a few hundred routines `SELECT 1` took
+            640 ms. Memoised per image and transaction (`user_function_sigs`): 23 ms in a session. A
+            FRESH attach still pays the load once (about 270 ms a cell on that fixture) - which is why
+            sessions and the memo are worth more together than either alone.
+      - [ ] move the next slow isql gates (`semchk`, `fkaction`, `textcolcmp`), each verified the same way;
+            the node-driven ones (`cmpparam` 438 s, `dblparam`, `fnwhere`, `condpattern`) need a
+            persistent node runner instead - one attach, cells over stdin.
+      - [ ] make the function-signature load itself cheap (it is one catalog pass PER function), so a
+            fresh attach stops paying 270 ms on a large catalog.
+      - [ ] `fbq` (github.com/mariuz/fbq, C++ on fb-cpp, ~3.7 ms a cell) is an option for cells whose two
+            sides are only compared with each other; its output is not isql's, so pinned cells cannot use it.
       - [ ] embedded proper (fb-cpp or fbclient with a bare path): confirm which provider really answered
             the 59 ms row while the server holds the file (Engine14 or Loopback), and what it does to the
             gates that attach over 3050 at the same time. The fixtures belong to `firebird`; `sg firebird`
