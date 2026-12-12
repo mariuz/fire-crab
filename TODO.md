@@ -114,6 +114,11 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             every script after it, and the sections that measure the engine's STATEMENT CACHE (an unused
             CTE warns on the first prepare of a text only) need an attachment of their own. Both keep a
             fresh attach now (`sess_run -f`).
+      - [x] a persistent NODE runner: `qa/noderun.js` + `qa/noderun.sh` (ops `q`, `qtx`, `qmsg`, printing
+            what the per-cell snippets printed, `CONN_ERR` included; a dead attachment is replaced for the
+            next cell). `cmpparam` moved - 1894 cells, identical output, 438 s -> about 50 s.
+      - [ ] the other node gates (`dblparam`, `fnwhere`, `condpattern`, `textcolcmp`) have their own
+            snippets (a read-back, BLOB readers): each needs its op added and the same comparison.
       - [ ] move `textcolcmp` and the rest the same way. NOT `fkaction`: it recreates its databases and
             opens one file through both servers, which a held attachment would get in the way of.
             the node-driven ones (`cmpparam` 438 s, `dblparam`, `fnwhere`, `condpattern`) need a

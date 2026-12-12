@@ -476,22 +476,21 @@ trap 'kill $srv 2>/dev/null; rm -f "$ENG" "$FC"; rm -rf "$PT"' EXIT
 # never a refusal: it prints CONN_ERR, and every helper fails LOUDLY on
 # CONN_ERR after `run` has retried it eight times
 LOST='const lost=e=>/was lost|ECONNRESET|EPIPE|Connection is closed|socket hang up/i.test(String((e&&e.message)||e));'
-q() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 20 node -e "$LOST"'
-  process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
-  const F=require("node-firebird");
-  F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
-    if(e){console.log("CONN_ERR");process.exit(1);}
-    db.query(process.env.FC_Q,JSON.parse(process.env.FC_P),(e2,r)=>{
-      if(e2){if(lost(e2)){console.log("CONN_ERR");process.exit(1);}console.log("ERR");db.detach();process.exit(0);}
-      if(!r||!r.length){console.log("(none)");db.detach();process.exit(0);}
-      console.log(r.map(x=>Object.values(x).join()).join(";"));db.detach();process.exit(0);
-    });
-  });' 2>/dev/null; }
+# ONE node process and attachment PER SIDE (qa/noderun.sh), and one isql
+# per side for the describes (qa/session.sh): each cell here started a node
+# (and an isql) and attached, on both servers. The ops print what the
+# per-cell snippets printed, CONN_ERR included, and the gate's output is
+# byte-identical to the per-cell run it replaces.
+. "$(dirname "$0")/noderun.sh"
+. "$(dirname "$0")/session.sh"
+nr_open "p$REAL" "$REAL" "$ENG"; nr_open "p$PORT" "$PORT" "$FC"
+sess_open "d$REAL" "127.0.0.1/$REAL:$ENG"; sess_open "d$PORT" "127.0.0.1/$PORT:$FC"
+trap 'nr_close_all; sess_close_all; kill $srv 2>/dev/null; rm -f "$ENG" "$FC"; rm -rf "$PT"' EXIT
+q() { nr_ask "p$1" q "$3" "$4"; }
 run() { local n=0 r; while [ $n -lt 8 ]; do r=$(q "$1" "$2" "$3" "$4")
   case "$r" in *CONN_ERR*|"") n=$((n + 1)); sleep 0.3;; *) printf '%s' "$r"; return;; esac; done; echo CONN_ERR; }
 # EVERY slot of the describe, input and output, on one line
-dsc() { printf 'SET SQLDA_DISPLAY ON;\n%s;\n' "$2" \
-    | timeout 25 "$ISQL" -q -b -user "$U" -pas "$P" "$1" 2>&1 | tr -d '\r' \
+dsc() { local k="${1#127.0.0.1/}"; sess_run "d${k%%:*}" "$(printf 'SET SQLDA_DISPLAY ON;\n%s;\nSET SQLDA_DISPLAY OFF;' "$2")" | tr -d '\r' \
     | grep -aiE 'sqltype' | sed 's/^ *//' | tr -s ' ' | paste -sd'|'; }
 
 # value AND describe must both match
@@ -613,25 +612,7 @@ eng_raises_fc_refuses() {
 # describe must all agree, and the fixture is untouched afterwards
 # whatever either server did - a wrong row taken by the DML cannot leak
 # into the cells after it
-qtx() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" FC_RB="$5" timeout 25 node -e "$LOST"'
-  process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
-  const F=require("node-firebird");
-  const fmt=r=>(!r||!r.length)?"(none)":r.map(x=>Object.values(x).join()).join(";");
-  F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
-    if(e){console.log("CONN_ERR");process.exit(1);}
-    db.transaction(F.ISOLATION_READ_COMMITTED,(et,tr)=>{
-      if(et){console.log("CONN_ERR");process.exit(1);}
-      tr.query(process.env.FC_Q,JSON.parse(process.env.FC_P),(e2,r)=>{
-        if(e2&&lost(e2)){console.log("CONN_ERR");process.exit(1);}
-        const dml=e2?"ERR":fmt(r);
-        tr.query(process.env.FC_RB,[],(e3,r2)=>{
-          if(e3&&lost(e3)){console.log("CONN_ERR");process.exit(1);}
-          const rb=e3?"ERR":fmt(r2);
-          tr.rollback(()=>{console.log("dml="+dml+" rb="+rb);db.detach();process.exit(0);});
-        });
-      });
-    });
-  });' 2>/dev/null; }
+qtx() { nr_ask "p$1" qtx "$3" "$4" "$5"; }
 runtx() { local n=0 r; while [ $n -lt 8 ]; do r=$(qtx "$1" "$2" "$3" "$4" "$5")
   case "$r" in *CONN_ERR*|"") n=$((n + 1)); sleep 0.3;; *) printf '%s' "$r"; return;; esac; done; echo CONN_ERR; }
 dml_rb() {
@@ -718,20 +699,7 @@ panic_free() {
 # range* on a store overflow (round 5 said *Dynamic SQL Error* there) and
 # its *Integer overflow* on a negation chain; a connection that DIES
 # mid-statement is named as such, never folded into ERR
-qmsg() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 25 node -e '
-  process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
-  const F=require("node-firebird");
-  const fmt=r=>(!r||!r.length)?"(none)":r.map(x=>Object.values(x).join()).join(";");
-  F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
-    if(e){console.log("CONN_ERR");process.exit(1);}
-    db.transaction(F.ISOLATION_READ_COMMITTED,(et,tr)=>{
-      if(et){console.log("CONN_ERR");process.exit(1);}
-      tr.query(process.env.FC_Q,JSON.parse(process.env.FC_P),(e2,r)=>{
-        const out=e2?("ERR "+e2.message.replace(/\s+/g," ").trim()):("rows "+fmt(r));
-        tr.rollback(()=>{console.log(out);db.detach();process.exit(0);});
-      });
-    });
-  });' 2>/dev/null; }
+qmsg() { nr_ask "p$1" qmsg "$3" "$4"; }
 err_msg() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv
@@ -3154,7 +3122,7 @@ eng_only "IIF(? LIKE 'a%', 1, 0)"                              "SELECT IIF(? LIK
 both     "IIF(S STARTING WITH ?, 1, 0)"                        "SELECT IIF(S STARTING WITH ?, 1, 0) AS X FROM T" '["e"]'
 
 panic_free "R6 the whole gate ran without a server panic; the process is alive at the end"
-kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
+nr_close_all; sess_close_all; kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
 rm -f "$ENG" "$FC"
 echo "ran $ran checks"
 # THE FLOOR IS COUNTED FROM A MEASURED RUN, never typed. It catches what

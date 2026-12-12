@@ -66,6 +66,8 @@ _sess_start() {
     # whose input is still held open by a sibling never sees end of input
     local k shut=""
     for k in "${!_sess_in[@]}"; do shut+=" ${_sess_in[$k]}>&- ${_sess_out[$k]}<&-"; done
+    # (...nor a qa/noderun.sh runner's, when the gate uses both)
+    for k in "${_nr_in[@]}" "${_nr_out[@]}"; do shut+=" $k>&-"; done
     eval "exec stdbuf -o0 -e0 $(_sess_cmd "${_sess_conn[$n]}" "${_sess_opts[$n]}") $shut" <"$fin" >"$fout" 2>&1 &
     _sess_pid[$n]=$!
     exec {ifd}>"$fin" {ofd}<"$fout"
