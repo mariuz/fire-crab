@@ -13,6 +13,75 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — the hypothetical-set ranks in exe; the sweep halved; the roadmap rebuilt
+
+### Converted
+- **RANK / DENSE_RANK / PERCENT_RANK / CUME_DIST (..) WITHIN GROUP on
+  the BLR path** (`crates/exe`, slice 73): the engine's `RANK_AGG` /
+  `DENSE_RANK_AGG` / `PERCENT_RANK_AGG` / `CUME_DIST_AGG` verbs fold the
+  group's key tuples and place the hypothetical row among them — the
+  rank is 1 + the rows before it, the dense rank 1 + the distinct
+  tuples before it, PERCENT_RANK (rank-1)/n, CUME_DIST (rows not after
+  it + 1)/(n+1); an empty group answers 1 / 1 / 0 / 1 without ever
+  evaluating its arguments; a NULL key is a peer of the zero value
+  under the default placement and sits at its end otherwise. RANK and
+  DENSE_RANK describe BIGINT, the two fractions DOUBLE.
+
+### Fixed
+- **WRONG ANSWER, both executors: the hypothetical argument is CAST to
+  its key's type** before it is placed. `CUME_DIST(19.6) WITHIN GROUP
+  (ORDER BY B)` over a BIGINT places 20 on the engine (0.8333); here
+  it was compared as 19.6 (0.5). Measured laws followed now: a finer
+  value rounds half away from zero, a value past the key raises 22003,
+  a text longer than the key 22001, a text converts (`RANK('20')` over
+  a BIGINT, `RANK('2024-02-10')` over a DATE), a FLOAT key narrows the
+  argument to single. The interpreter wraps the argument in the
+  server's own CAST to the column's descriptor; `exe` serves only where
+  that cast provably changes nothing and declines the rest. Found by
+  the first served probe of slice 73 (`qa/serve-real-hypoagg.sh` 5,
+  `qa/serve-real-exeselect.sh` 73).
+- **An empty group raised its argument's error** in the interpreter
+  (`RANK(1/0) WITHIN GROUP (ORDER BY K) FROM T WHERE 1 = 0` is 1 on
+  the engine).
+
+### Guarded
+- An expression key (`ORDER BY B / 2`, `ORDER BY CAST(F AS FLOAT)`)
+  with an argument of another type is refused: the cast target is the
+  key expression's descriptor, which is not derived there yet.
+
+### QA
+- **`qa/sweep.sh` runs one gate per core** (was a fixed 4): 527 gates
+  in 1181 s at `-j 8` on the 8-core box, against ~2500 s at
+  `-j 4` — the suite is CPU-bound there, not latency-bound.
+- **`qa/known-red.txt`**: the gates a sweep is expected to find red,
+  with the count and the reason of each; the sweep's last lines say
+  `nothing unexpected` or name what is NEW, MOVED or NOW GREEN, and
+  only that sets its exit code. Before, every sweep ended "13 red" and
+  a 14th would have been one more line among 115.
+- `serve-real-cmpparam.sh` and `serve-real-psqlassign.sh` probe the
+  engine and this server CONCURRENTLY (the two sides never share a
+  file): 811 s → 340 s and 624 s → 428 s alone, output byte-identical.
+  cmpparam no longer brushes the sweep's 900 s per-gate timeout.
+- `serve-real-nativecreate.sh` validated this server's files with
+  `sudo gfix` and lost 20 cells to *a password is required* on a box
+  without passwordless sudo; it validates through the engine's server
+  now (71 of 71).
+- The sweep appends each gate's block to its log under a lock: at eight
+  jobs two gates finishing together interleaved their headers and one
+  gate's FAILs were read as another's.
+- `qa/probe.sh`: the ad-hoc differential probe (fresh database on the
+  engine, a copy for this server, one script on both, `SAME` / `DIFF`)
+  as a tool in the repository instead of a scratch file.
+
+### Docs
+- **`docs/roadmap.md` rebuilt**: 1.5 MB of slice narrative became
+  `docs/roadmap-ledger.md` (frozen, line numbers kept), and the roadmap
+  is the plan plus the open backlog, every bullet RE-MEASURED against
+  the engine on 2026-12-12: of 184 open bullets 68 are live, 34
+  narrowed, 33 were stale (struck in the ledger's closing section), 37
+  were notes, 12 could not be probed. `TODO.md` went from 451 lines to
+  the actionable list.
+
 ## 2026-12-11 — the ordered-set percentiles in exe
 
 ### Converted

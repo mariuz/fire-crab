@@ -3,6 +3,16 @@
 *2026-10-05 · baseline `master` at `ea24856`, updated for slice 15 (2026-10-07) · shared copy:
 [claude.ai doc](https://claude.ai/code/artifact/b21b5433-02ee-42ef-9918-c9d8177a2d5e)*
 
+> **Status, 2026-12-12.** This page is the rationale per phase and is no
+> longer updated slice by slice: the live state is
+> [`roadmap.md`](roadmap.md). Since this was written, Phase 0 closed
+> (the catalog is written natively since 2026-11-20; the reference engine
+> is LI-T6.0.0.2182), item 3 reached slice 73 with the BLR route **on by
+> default** since slice 13 (the per-slice list below stops at 19 - the
+> rest is the table under item 3 of the roadmap), and Phases 2-3 were
+> re-measured on 2026-12-12 (the roadmap's "Open backlog"). Items 4-6 and
+> Phase 4 stand as written.
+
 Every Firebird subsystem has a first Rust version checked against the real
 engine. What is left is depth inside each subsystem, a few subsystems that
 don't exist yet, and the client side. The first priority is moving SQL
@@ -46,7 +56,9 @@ execution out of the `wire` server.
    the flag and the fallback deleted), formats confirmed empty on
    both sides, MON$/32k covered by the gate, and the pageno@12 fix
    the validation caught. The epic is done.
-2. **Choose one reference engine build and re-measure.** Several test gates
+2. **Choose one reference engine build and re-measure.** *Done 2026-11-05
+   (LI-T6.0.0.2182), re-measured again 2026-12-12; one loose end - six
+   gates still pin 6.0.0.2196 laws, see `TODO.md`.* Several test gates
    fail on the engine's side, and the roadmap's backlog is marked stale
    ("re-measure before planning"). Rebuild the backlog from a fresh hunt.
 
