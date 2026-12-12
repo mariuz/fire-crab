@@ -320,24 +320,19 @@ kill -0 $srv 2>/dev/null || {
     exit 1
 }
 
-# Every call is its OWN attachment (node-firebird auto-commits), which
-# is exactly what the durable-DML section needs: the read-back after a
-# raising UPDATE runs on a FRESH attachment by construction.
+# One node process and attachment a side (qa/noderun.sh), where every
+# cell used to start node and attach. node-firebird auto-commits each
+# statement, and the cells that READ BACK after a raising or a durable
+# write still do it on a FRESH attachment (`fresh` below).
+. "$(dirname "$0")/noderun.sh"
+nr_open "p$PORT" "$PORT" "$A"
+nr_open "p$REAL" "$REAL" "$B"
+trap 'nr_close_all; kill $srv 2>/dev/null' EXIT
+FRESH=""
 query() { # <sql> <json args> <port> <db>
     n=0
     while [ $n -lt 6 ]; do
-        r=$(timeout 25 env FC_Q="$1" FC_A="$2" FC_PORT="$3" FC_DB="$4" node -e '
-          process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(0); });
-          const F=require("node-firebird");
-          F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,
-                    user:"SYSDBA",password:"masterkey"},(e,db)=>{
-            if(e){console.log("CONN_ERR");process.exit(0);}
-            db.query(process.env.FC_Q,JSON.parse(process.env.FC_A),(e2,r)=>{
-              // 200, not 80: the 23000 key value sits at column 108 of
-              // its message, and its RAW byte is under test below
-              if(e2){console.log("ERR "+(e2.message||"").split("\n")[0].slice(0,200));db.detach();process.exit(0);}
-              console.log(JSON.stringify(Array.isArray(r)?r:(r?[r]:[])));
-              db.detach();process.exit(0);});});' 2>/dev/null)
+        r=$(nr_ask "p$3" qj "$1" "$2" "$FRESH")
         case "$r" in
             CONN_ERR|"") n=$((n + 1)); sleep 0.3 ;;
             *) printf '%s' "$r"; return ;;
@@ -345,6 +340,7 @@ query() { # <sql> <json args> <port> <db>
     done
     printf 'CONN_ERR'
 }
+fresh() { FRESH=fresh; both "$@"; FRESH=""; }
 
 both() { # <label> <sql> [json args] - row sets AND error messages
     # (the 22018 argument text included) must be identical
@@ -905,20 +901,20 @@ both "<> ALL is NOT IN, and never hashed" \
 both "raising UPDATE errors on both" "UPDATE TDIRTY SET S = '9' WHERE S = 5"
 both "raising DELETE errors on both" "DELETE FROM TDIRTY WHERE S = 5"
 both "raising bound UPDATE errors on both" "UPDATE TDIRTY SET S = '9' WHERE S = ?" "[5]"
-both "rows UNTOUCHED after the raising DML (fresh attachment)" \
+fresh "rows UNTOUCHED after the raising DML (fresh attachment)" \
      "SELECT ID, S FROM TDIRTY ORDER BY ID"
 both "a protected UPDATE succeeds" "UPDATE TDIRTY SET S = '6' WHERE ID < 3 AND S = 5"
-both "the protected write IS durable (fresh attachment)" \
+fresh "the protected write IS durable (fresh attachment)" \
      "SELECT ID, S FROM TDIRTY ORDER BY ID"
 both "bound UPDATE over the clean table" "UPDATE TCLEAN SET S = '5' WHERE S = ?" "[5]"
-both "the class collapsed to '5' (fresh attachment)" \
+fresh "the class collapsed to '5' (fresh attachment)" \
      "SELECT ID, S FROM TCLEAN ORDER BY ID"
 # the STORE side of law 8: the spacey spellings still write, to every
 # numeric column, through both INSERT and UPDATE
 both "a spacey literal STORES into all three numeric columns" \
      "INSERT INTO TCN VALUES (3, ' 5 ', ' 5.50 ', ' 5.5 ')"
 both "... and UPDATEs one" "UPDATE TCN SET N = ' 6 ' WHERE ID = 3"
-both "the stored numbers read back (fresh attachment)" \
+fresh "the stored numbers read back (fresh attachment)" \
      "SELECT ID, N, Q, D FROM TCN ORDER BY ID"
 
 # --- 14. the 22018 argument spells the COLUMN CHARSET's bytes ----------
@@ -949,6 +945,8 @@ if [ "$ran" -ne 359 ]; then
     fail=1
 fi
 
+nr_close_all
 kill $srv 2>/dev/null; srv=""
+trap - EXIT
 rm -f "$A" "$B"
 exit $fail

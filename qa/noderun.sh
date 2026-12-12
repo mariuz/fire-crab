@@ -5,7 +5,7 @@
 #   nr_ask  <name> <op> <sql> <json> [rb]   one cell; prints its one answer
 #   nr_close_all                            end them (call from the EXIT trap)
 #
-# The ops (q, qtx, qmsg, qn, qtxn, qrb, gds) print what the per-cell snippets they replace
+# The ops (q, qtx, qmsg, qn, qtxn, qrb, qok, qj, gds) print what the per-cell snippets they replace
 # printed, CONN_ERR included; a runner that stops answering is replaced.
 # As with qa/session.sh the attachment is no longer fresh for every cell, so
 # a gate moves only when its output is BYTE-IDENTICAL to its per-cell run.
@@ -42,7 +42,14 @@ nr_close_all() { local n; for n in "${!_nr_port[@]}"; do _nr_stop "$n"; done; rm
 nr_ask() { # <name> <op> <sql> <json> [rb]
     local n="$1" line nl=$'\n' rs=$'\x1e' us=$'\x1f'
     local sql="${3//$nl/$rs}" js="${4//$nl/$rs}" rb="${5:-}"; rb="${rb//$nl/$rs}"
-    printf '%s\n' "$2$us$sql$us$js$us$rb" >&"${_nr_in[$n]}" 2>/dev/null
+    local op="$2"
+    case "$3$4${5:-}" in
+        *$'\r'*|*"$rs"*|*"$us"*)   # bytes a line protocol cannot carry
+            op="b64:$2"
+            sql=$(printf '%s' "$3" | base64 -w0); js=$(printf '%s' "$4" | base64 -w0)
+            rb=$(printf '%s' "${5:-}" | base64 -w0) ;;
+    esac
+    printf '%s\n' "$op$us$sql$us$js$us$rb" >&"${_nr_in[$n]}" 2>/dev/null
     # the runner answers within its own timeout; past that it is gone
     if IFS= read -r -t "$(( ${NODERUN_TIMEOUT:-20} + 10 ))" -u "${_nr_out[$n]}" line; then
         printf '%s' "${line//$rs/$nl}"

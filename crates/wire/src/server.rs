@@ -141152,6 +141152,7 @@ fn after_auth(
                 // client/interface.cpp:3802)
                 let resp_tx = started_tx.unwrap_or(op_tr);
                 let (ddl_kw, dml_kw) = immediate_verb(&text);
+                clear_corr_registry(); // as a prepare does
                 let planned = plan_immediate(&text, &database);
                 match planned {
                     // execute only zero-parameter statements here
@@ -141411,6 +141412,17 @@ fn after_auth(
                 }
                 last_dml = (0, 0, 0);
                 bound_args.clear();
+                // A STATEMENT THE CLIENT SENDS STARTS WITH NO SUBQUERY
+                // SLOT CLAIMS. Only a query's plan emptied the registry
+                // ([plan_query_outer]); a DML plan publishes its own
+                // claims and leaves them, so on ONE attachment `UPDATE ..
+                // SET TAG = ? WHERE ID = (SELECT .. > ?)` followed by
+                // `INSERT .. VALUES ((SELECT .. > ?), 'n')` described TWO
+                // inputs for the INSERT - the UPDATE's slot 1 still on
+                // record - and the driver refused to execute it. A fresh
+                // attachment per statement never saw it (measured
+                // 2026-12-12, serve-real-inselcond.sh on one attachment)
+                clear_corr_registry();
                 // ...and so does a statement whose BYTES are not a string
                 // in the attachment's charset (see [stmt_text_malformed])
                 // ...and a statement deep enough to overflow the

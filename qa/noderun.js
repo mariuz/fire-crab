@@ -14,8 +14,16 @@
 //         written "#NaN", "#Inf" or "#-Inf" is that double (JSON has
 //         none of them), and a NULL prints as NULL
 //   qrb   see the op (serve-real-fnwhere.sh)
+//   qok   qtxn where only the statement's SUCCESS is reported:
+//         "dml=<ERR <message>|ok> rb=<ERR|rows>" (serve-real-inselcond.sh)
+//   qj    db.query as serve-real-textcolcmp.sh spells it: "ERR <first line
+//         of the message, 200 chars>" | the rows as JSON (a singleton
+//         object as a one-row list); a 4th field "fresh" answers on a
+//         NEW attachment (the read-back after a raising DML)
 //   gds   the error's gdscode: "gds=<code|?>" | "gds=none"; with a 4th
 //         field, inside a transaction that is rolled back
+// An op written "b64:<op>" carries its fields base64-encoded - the only way
+// a CR, 0x1e or 0x1f inside a statement survives a line protocol.
 // and "CONN_ERR" whenever the connection died under the cell (a lost
 // connection is a server panic, never a refusal) or the cell outlived
 // NODERUN_TIMEOUT seconds.  After a CONN_ERR the attachment is thrown away
@@ -102,6 +110,25 @@ const ops = {
       });
     });
   },
+  qok(id, db, sql, params, rb) {
+    db.transaction(F.ISOLATION_READ_COMMITTED, (et, tr) => {
+      if (et) return dead(id);
+      tr.query(sql, params, e2 => {
+        if (e2 && lost(e2)) return dead(id);
+        const d = e2 ? ("ERR " + e2.message.replace(/\s+/g, " ").trim()) : "ok";
+        tr.query(rb, [], (e3, r) => {
+          if (e3 && lost(e3)) return dead(id);
+          tr.rollback(() => answer(id, "dml=" + d + " rb=" + (e3 ? "ERR" : fmtN(r))));
+        });
+      });
+    });
+  },
+  qj(id, db, sql, params) {
+    db.query(sql, params, (e, r) => {
+      if (e) return lost(e) ? dead(id) : answer(id, "ERR " + (e.message || "").split("\n")[0].slice(0, 200));
+      answer(id, JSON.stringify(Array.isArray(r) ? r : (r ? [r] : [])));
+    });
+  },
   gds(id, db, sql, params, tx) {
     const say = e => e ? ("gds=" + (e.gdscode || "?")) : "gds=none";
     if (tx) {
@@ -167,7 +194,12 @@ const ops = {
 function next() {
   if (cell || !queue.length) return;
   const line = queue.shift();
-  const [op, sql, params, rb] = line.split("\x1f").map(f => f.replace(/\x1e/g, "\n"));
+  let [op, sql, params, rb] = line.split("\x1f").map(f => f.replace(/\x1e/g, "\n"));
+  if (op.startsWith("b64:")) {
+    op = op.slice(4);
+    [sql, params, rb] = [sql, params, rb].map(f => Buffer.from(f || "", "base64").toString());
+  }
+  if (op === "qj" && rb === "fresh") drop();
   const id = ++seq;
   cell = { id, timer: setTimeout(() => dead(id), TIMEOUT) };
   let parsed;

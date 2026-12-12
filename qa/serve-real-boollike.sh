@@ -64,24 +64,22 @@ fail=0
 ran=0
 LOST='const lost=e=>/was lost|ECONNRESET|EPIPE|Connection is closed|socket hang up/i.test(String((e&&e.message)||e));'
 FMT='const fmt=r=>(!r||!r.length)?"(none)":r.map(x=>Object.values(x).map(v=>v===null?"NULL":v).join()).join(";");'
-q() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 20 node -e "$LOST$FMT"'
-  process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
-  const F=require("node-firebird");
-  F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
-    if(e){console.log("CONN_ERR");process.exit(1);}
-    db.query(process.env.FC_Q,JSON.parse(process.env.FC_P),(e2,r)=>{
-      if(e2){if(lost(e2)){console.log("CONN_ERR");process.exit(1);}console.log("ERR");db.detach();process.exit(0);}
-      console.log(fmt(r));db.detach();process.exit(0);
-    });
-  });' 2>/dev/null; }
+# ONE node process and attachment PER SIDE (qa/noderun.sh), and one isql
+# per side for the describes and the vectors (qa/session.sh), where each
+# cell started a node and an isql and attached, on both sides.
+. "$(dirname "$0")/noderun.sh"
+. "$(dirname "$0")/session.sh"
+nr_open "p$REAL" "$REAL" "$ENG"; nr_open "p$PORT" "$PORT" "$FC"
+sess_open "d$REAL" "127.0.0.1/$REAL:$ENG"; sess_open "d$PORT" "127.0.0.1/$PORT:$FC"
+trap 'nr_close_all; sess_close_all; kill $srv 2>/dev/null; rm -f "$ENG" "$FC"' EXIT
+q() { nr_ask "p$1" qn "$3" "$4"; }
 run() { local n=0 r; while [ $n -lt 8 ]; do r=$(q "$1" "$2" "$3" "$4")
   case "$r" in *CONN_ERR*|"") n=$((n + 1)); sleep 0.3;; *) printf '%s' "$r"; return;; esac; done; echo CONN_ERR; }
-dsc() { printf 'SET SQLDA_DISPLAY ON;\n%s;\n' "$2" \
-    | timeout 25 "$ISQL" -q -b -user "$U" -pas "$P" "$1" 2>&1 | tr -d '\r' \
+dsc() { local k="${1#127.0.0.1/}"; sess_run "d${k%%:*}" "$(printf 'SET SQLDA_DISPLAY ON;\n%s;\nSET SQLDA_DISPLAY OFF;' "$2")" | tr -d '\r' \
     | grep -aiE 'sqltype' | sed 's/^ *//' | tr -s ' ' | paste -sd'|'; }
 # the FULL error vector as isql renders it - a ONE-LINE 22018 and a
 # 22009 zone reason are different answers and `ERR` cannot tell them apart
-err() { printf '%s;\n' "$2" | timeout 25 "$ISQL" -q -b -user "$U" -pas "$P" "$1" 2>&1 \
+err() { local k="${1#127.0.0.1/}"; sess_run "d${k%%:*}" "$2;" \
     | tr -d '\r' | grep -aiE 'SQLSTATE|conversion error|Invalid time zone' | sed 's/^ *//;s/  */ /g' | paste -sd'|'; }
 
 # the value AND the whole describe must match
@@ -338,4 +336,5 @@ else echo "OK   no panic and the server is still up"; fi
 
 echo "ran $ran checks"
 if [ "$ran" -lt 93 ]; then echo "FAIL only $ran checks ran (floor 93) - cells went missing"; fail=1; fi
+nr_close_all; sess_close_all
 exit $fail

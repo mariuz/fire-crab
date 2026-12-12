@@ -118,6 +118,17 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             RECORDED cell) - the normal form multiplies them out before any shape can see a set. A
             membership has to stay ONE term through `to_dnf` for that. The 32768-key cap is the same
             limit seen from the other side.
+      - [ ] STATE THAT OUTLIVES A STATEMENT ON ONE ATTACHMENT is the class the per-cell gates could not
+            see: the subquery slot registry was one (fixed 2026-12-12, found by moving `inselcond` to one
+            attachment). Fourteen gates run that way now; every further one moved is another probe of it.
+      - [ ] `cmpparam`'s cell `X3 ID IN (.. b.ID IN (?, 3)) ['0X2']` pins an ENGINE answer that is not
+            stable: capital-X hex reads uninitialised memory there (`textcolcmp` law 6), and in the sweep of
+            2026-12-12 the engine answered [2;3] once where it answers [3]. Green alone three times. The
+            cell should pin only what law 6 allows, or go.
+      - [ ] ENGINE, for upstream: on ONE attachment, `serve-real-dmlcheck.sh` section 9 (a `RECREATE TABLE`
+            refused for referencing an ON COMMIT DELETE GTT, repeated, then an INSERT) ends in *internal
+            Firebird consistency check (pointer page vanished from relation list ...)*. Fresh attachments
+            never show it, so that gate stays per-cell. Reduce it and report it with the *bad ACL (293)* one.
       - [ ] `INSERT ... VALUES (GEN_ID(<a system generator>, 0) + (SELECT ...), 1)` answers *Dynamic SQL
             Error* (the bench's own statement; a plain scalar-subquery INSERT works).
       - [ ] a gate helper that RETRIES must not re-run a statement that may have executed: `genrow`'s did

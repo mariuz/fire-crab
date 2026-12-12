@@ -13,6 +13,32 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — a second statement on the SAME attachment; eight more gates on one
+
+### Fixed
+- **A DML statement's subquery parameter slots outlived it on the
+  attachment.** Only a query's plan emptied the registry of slots a
+  subquery's own `?` claims; a DML plan publishes its claims and leaves
+  them. So `UPDATE U SET TAG = ? WHERE ID = (SELECT .. > ?)` followed ON
+  THE SAME ATTACHMENT by `INSERT INTO U VALUES ((SELECT .. > ?), 'n')`
+  described TWO inputs for the INSERT and the driver refused to execute
+  it. Every gate attached per cell, so none could see it; it surfaced
+  the moment `serve-real-inselcond.sh` ran on one attachment (six cells).
+  The registry is emptied at every statement the client sends.
+
+### Guarded
+- `textcolcmp`, `inselcond`, `tmplike`, `dfnflit`, `i128like`,
+  `patternfam`, `numpattern` and `boollike` ask their cells through one
+  node attachment and one isql per side: 111 s -> 11, 78 -> 11, 70 -> 6,
+  62 -> 4, 62 -> 4, 61 -> 4, 51 -> 4, 27 -> 3, each output byte-identical
+  to its per-cell run in the sweep before (twice). `qa/noderun.js` gains
+  `qj` (rows as JSON, the message's first line; `fresh` reads back on a
+  new attachment) and `qok`; a statement holding a CR, 0x1e or 0x1f
+  travels base64 (`textcolcmp`'s control-byte literals).
+- NOT moved: `dmlcheck`. On one held attachment the ENGINE itself
+  bugchecks (*pointer page vanished from relation list*) a few cells
+  after a refused `RECREATE TABLE` over a GTT reference - see TODO.
+
 ## 2026-12-12 — four more gates on one attachment a side
 
 ### Fixed
