@@ -22,7 +22,8 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
   - [x] an invariant that raises beside an indexable branch (`WHERE ID > 0 OR 1/0 > 0`) and an IN list's
         unevaluated items (`1 IN (1, 1/0)`) - the engine's open-time laws, `qa/serve-real-condstream.sh`
         (2026-12-12). Left: the same behind a view or a derived table;
-  - [ ] a `BEFORE UPDATE` trigger that moves a referenced key bypasses the FK check and its action (an orphan);
+  - [x] a `BEFORE UPDATE` trigger that moves a referenced key bypassed the FK check and its action (an orphan)
+        - `qa/serve-real-fktrigkey.sh` (2026-12-12);
   - [ ] a failing DML with `GEN_ID` in its WHERE draws the whole table's values (the engine: up to the failing row);
   - [ ] over-acceptances in DDL: a duplicate key set on `ALTER TABLE ADD CONSTRAINT`, `DEFAULT 'abc'` on an
         INTEGER, `CONSTRAINT CONSTRAINT CHECK`; a leaked generator and an extra NOT NULL row on an identity PK;

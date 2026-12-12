@@ -13,6 +13,22 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — a trigger that moves a key
+
+### Fixed
+- **WRONG WRITE: a `BEFORE UPDATE` trigger that moves a referenced
+  key made an orphan.** The UPDATE planner narrowed a table's
+  foreign-key partnerships to those whose key columns the SET list
+  names; a trigger assigning `NEW.<key>` is no part of that list, so
+  `UPDATE TP SET Z = 9` under `NEW.ID = 55` moved the parent with a
+  child still holding the old key - no check, no ON UPDATE action
+  (the engine refuses 23000, or cascades). Under any BEFORE trigger
+  every partnership is kept now; the row checks already compare the
+  old key with the patched row, so nothing else moves. The same hole
+  on the child side (`NEW.PID = 99` to a parent that does not exist)
+  closes with it. Recorded in 2026-09 with "nothing in any gate holds
+  it"; `qa/serve-real-fktrigkey.sh` (17 cells) holds it.
+
 ## 2026-12-12 — what the engine evaluates at open
 
 ### Fixed
