@@ -245,11 +245,18 @@ struck in the ledger's closing section.
   - **[live]** a DECFLOAT message stored into an INTEGER it does not fit
     (1e20, Infinity) is refused with a bare `Dynamic SQL Error` (the
     engine: *Decimal float invalid operation*).
-  - **[MEDIUM, live] the client's OUTPUT type is ignored for a non-text
-    column.** A client that asks for a BIGINT column as a 4-byte LONG
-    (legacy `XSQLDA` coercion: `qa/fbint64.c` reading `COUNT(*)`) is
-    sent 8 bytes and loses the stream - *Error reading data from the
-    connection*. The engine converts to the requested type.
+  - ~~the client's OUTPUT type is ignored for a non-text column~~ -
+    **closed 2026-12-12** (`qa/serve-real-outcoerce.sh`, 301 cells, with
+    `qa/fbcoerce.c`). It was wider than the one case that found it: of
+    56 (column type x asked type) pairs 49 differed - a broken stream,
+    or a WRONG VALUE in silence where the two layouts are the same size
+    (NUMERIC(9,2) 12.34 asked as a long read 1234; the engine: 12). Each
+    row is now converted to the asked type as a CAST converts it, for
+    the targets short / long / int64 at any scale, double, float,
+    varying and text. Left:
+    - **[live]** a BLOB source, and a temporal / boolean / INT128 /
+      DECFLOAT target, are not converted (the column's own bytes go
+      out, as before). Two BLOB cells are pinned in the gate.
   - the QA client can move to node-firebird 2.27 now; that is a full
     sweep under it and a re-measure of the DECFLOAT-through-node bullet
     below, not done yet.

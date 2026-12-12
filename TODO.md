@@ -19,7 +19,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 - [ ] **P2** The wrong answers of the 2026-12-12 re-measure, in the roadmap's order - first the two that WRITE:
   - [x] a natively bound DECFLOAT / INT128 parameter RESET THE CONNECTION - `qa/serve-real-dfnativebind.sh`
         (2026-12-12);
-  - [ ] the client's OUTPUT type is ignored for a non-text column (a BIGINT asked for as a LONG loses the stream);
+  - [x] the client's OUTPUT type was ignored for a non-text column (a broken stream, or a wrong value in
+        silence) - `qa/serve-real-outcoerce.sh` (2026-12-12);
+  - [ ] ...still not converted: a BLOB source; a temporal / boolean / INT128 / DECFLOAT target;
   - [ ] move the QA client to node-firebird 2.27: a full sweep under it first;
   - [x] an invariant that raises beside an indexable branch (`WHERE ID > 0 OR 1/0 > 0`) and an IN list's
         unevaluated items (`1 IN (1, 1/0)`) - the engine's open-time laws, `qa/serve-real-condstream.sh`

@@ -39417,6 +39417,18 @@ fn int128_param_text(v: i128, scale: i8) -> String {
 /// `blr_varying2`, the declared charset - because the engine's per-row
 /// capacity check (cvt.cpp:507-533 `validateLength`) runs only on text
 /// destinations. Every other decodable dtype is a non-text slot.
+/// A numeric OUTPUT layout a client can ask for in place of the
+/// described one - the scale is the BLR's, negative for a fraction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OutReq {
+    Short(i8),
+    Long(i8),
+    Int64(i8),
+    Double,
+    Float,
+    Other,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OutSlot {
     /// `Some((declared byte length, declared charset))` for a text slot;
@@ -39428,6 +39440,10 @@ struct OutSlot {
     /// blr_text / blr_text2: the client wants the FIXED form (bytes, no
     /// length word); blr_varying / blr_varying2 the counted one
     fixed: bool,
+    /// the numeric layout the client asked for, when it is one this
+    /// server converts a row to ([out_coercion]); `Other` = whatever
+    /// the column is
+    req: OutReq,
 }
 
 /// The client's declared output format for one statement: the parsed
@@ -39461,42 +39477,51 @@ fn parse_out_blr(b: &[u8]) -> Option<Vec<OutSlot>> {
                 // blr_text: word length
                 let len = u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]);
                 i += 2;
-                OutSlot { text: Some((len, None)), fixed: true }
+                OutSlot { text: Some((len, None)), fixed: true, req: OutReq::Other }
             }
             15 => {
                 // blr_text2: charset word then length word
                 let cs = u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]);
                 let len = u16::from_le_bytes([*b.get(i + 2)?, *b.get(i + 3)?]);
                 i += 4;
-                OutSlot { text: Some((len, Some(cs))), fixed: true }
+                OutSlot { text: Some((len, Some(cs))), fixed: true, req: OutReq::Other }
             }
             37 => {
                 // blr_varying: word length
                 let len = u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]);
                 i += 2;
-                OutSlot { text: Some((len, None)), fixed: false }
+                OutSlot { text: Some((len, None)), fixed: false, req: OutReq::Other }
             }
             38 => {
                 // blr_varying2: charset word then length word
                 let cs = u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]);
                 let len = u16::from_le_bytes([*b.get(i + 2)?, *b.get(i + 3)?]);
                 i += 4;
-                OutSlot { text: Some((len, Some(cs))), fixed: false }
+                OutSlot { text: Some((len, Some(cs))), fixed: false, req: OutReq::Other }
             }
             // scale-carrying numerics: short/long/quad/int64/int128
             7 | 8 | 9 | 16 | 26 => {
+                let scale = *b.get(i)? as i8;
                 i += 1;
-                OutSlot { text: None, fixed: false }
+                let req = match dt {
+                    7 => OutReq::Short(scale),
+                    8 => OutReq::Long(scale),
+                    16 => OutReq::Int64(scale),
+                    _ => OutReq::Other,
+                };
+                OutSlot { text: None, fixed: false, req }
             }
+            27 => OutSlot { text: None, fixed: false, req: OutReq::Double },
+            10 => OutSlot { text: None, fixed: false, req: OutReq::Float },
             // no-operand dtypes: float/d_float/double, date/time/
             // timestamp, bool, dec64/dec128, the tz forms
-            10 | 11 | 27 | 12 | 13 | 35 | 23 | 24 | 25 | 28 | 29 | 30 | 31 => {
-                OutSlot { text: None, fixed: false }
+            11 | 12 | 13 | 35 | 23 | 24 | 25 | 28 | 29 | 30 | 31 => {
+                OutSlot { text: None, fixed: false, req: OutReq::Other }
             }
             17 => {
                 // blr_blob2: subtype word then charset word
                 i += 4;
-                OutSlot { text: None, fixed: false }
+                OutSlot { text: None, fixed: false, req: OutReq::Other }
             }
             _ => return None,
         };
@@ -85790,6 +85815,66 @@ fn inline_blob_packet(w: &mut W, db: &Database, rel: u16, num: u64, max: u32) {
     w.int(OP_INLINE_BLOB).int(db.cur_handle).raw(&quad_wire(&id)).bytes(&info).bytes(&data);
 }
 
+/// How a converted output cell is written ([out_coercion]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OutLayout {
+    Int32,
+    Int64,
+    Double,
+    Float,
+    Text { len: usize, fixed: bool },
+}
+
+/// THE CLIENT'S OUTPUT TYPE IS THE TYPE OF THE ROW IT READS. A statement
+/// describes its columns, and a client may still ask for any of them in
+/// another type - the legacy XSQLDA coercion (`COUNT(*)` read into a
+/// long, a date read as VARCHAR). The engine converts each row to the
+/// requested type, as a CAST does, and sends THAT layout. Until
+/// 2026-12-12 this server sent the column's own bytes whatever was
+/// asked: the stream broke (*Error reading data from the connection*) or,
+/// where the two layouts are the same size, the client read a WRONG
+/// VALUE in silence - NUMERIC(9,2) 12.34 asked as a long was 1234 (the
+/// engine: 12), a DATE asked as a long its day number (the engine: a
+/// conversion error). Measured with `qa/fbcoerce.c`,
+/// `qa/serve-real-outcoerce.sh`.
+///
+/// None = the slot asks for what the column is (every driver that
+/// simply echoes the describe), or for a conversion this server does
+/// not make yet (a BLOB source; a temporal, boolean, INT128 or DECFLOAT
+/// target) - those keep the column's own bytes, as before.
+fn out_coercion(c: &ProjCol, sl: &OutSlot) -> Option<(CastTarget, OutLayout)> {
+    if matches!(c.wire, Wire::Blob) {
+        return None;
+    }
+    let exact = |bytes: u8, scale: i8| {
+        if scale == 0 {
+            CastTarget::Int { bytes }
+        } else {
+            CastTarget::Numeric { scale, bytes, sub_type: 1 }
+        }
+    };
+    match (sl.req, c.wire) {
+        (OutReq::Short(s), Wire::Int32) if i32::from(s) == c.scale && c.length == 2 => None,
+        (OutReq::Long(s), Wire::Int32) if i32::from(s) == c.scale => None,
+        (OutReq::Int64(s), Wire::Int64) if i32::from(s) == c.scale => None,
+        (OutReq::Double, Wire::Double) | (OutReq::Float, Wire::Float) => None,
+        (OutReq::Short(s), _) => Some((exact(2, s), OutLayout::Int32)),
+        (OutReq::Long(s), _) => Some((exact(4, s), OutLayout::Int32)),
+        (OutReq::Int64(s), _) => Some((exact(8, s), OutLayout::Int64)),
+        (OutReq::Double, _) => Some((CastTarget::Approx, OutLayout::Double)),
+        (OutReq::Float, _) => Some((CastTarget::Float, OutLayout::Float)),
+        (OutReq::Other, Wire::Text | Wire::Varying) => None,
+        (OutReq::Other, _) => {
+            let (len, _) = sl.text?;
+            let len = usize::from(len);
+            Some((
+                CastTarget::Text { len, pad: false, synthetic: false, cs: None },
+                OutLayout::Text { len, fixed: sl.fixed },
+            ))
+        }
+    }
+}
+
 /// The message itself - null bitmap then values - with no framing op in
 /// front. A fetch prefixes op_fetch_response; op_execute2's singleton
 /// reply prefixes op_sql_response instead.
@@ -85811,10 +85896,91 @@ fn encode_row_body(
     for _ in nbytes..nbytes.div_ceil(4) * 4 {
         w.raw(&[0u8]);
     }
-    for (c, v) in cols.iter().zip(vals.iter()) {
+    for (ci, (c, v)) in cols.iter().zip(vals.iter()).enumerate() {
         let v = &*v;
         if matches!(v, Value::Null) {
             continue; // null: data omitted, the bitmap bit already set
+        }
+        // THE CLIENT ASKED FOR ANOTHER TYPE than the one described: the
+        // row is converted to it ([out_coercion]) and written in ITS
+        // layout - the bytes the client is about to read.
+        if let Some((target, layout)) = out.and_then(|o| o.slots.get(ci)).and_then(|sl| out_coercion(c, sl)) {
+            let att = out.map_or(fire_crab_ods::intl::CS_UTF8, |o| o.att.id);
+            // the inner cast gives the value the column's static type
+            // (a FLOAT's width, a CHAR's padding); an INT128-backed value
+            // carries its own
+            let wide = matches!(c.wire, Wire::Int128);
+            let src = match cast_target_of_col(c) {
+                Some(t) if !wide => Expr::Cast(Box::new(Expr::Col(0)), t, att),
+                _ => Expr::Col(0),
+            };
+            // An INT128 source has two messages of its own (measured):
+            // past the exact target it is *Integer overflow*, not *numeric
+            // value is out of range*; and a text target too short for it
+            // is the string truncation every other source raises (the
+            // cast to a short text answers a conversion error there), so
+            // it is cast wide and measured here. A DECFLOAT past FLOAT is
+            // the bare *Floating-point overflow*.
+            let target = match (&target, layout) {
+                (CastTarget::Text { .. }, OutLayout::Text { len, .. }) if wide => {
+                    CastTarget::Text { len: len.max(64), pad: false, synthetic: false, cs: None }
+                }
+                _ => target,
+            };
+            let range = if wide { EvalErr::IntegerOverflowArith } else { EvalErr::NumericOutOfRange };
+            let got = Expr::Cast(Box::new(src), target, att)
+                .eval(std::slice::from_ref(v))
+                .map_err(|e| match e {
+                    EvalErr::NumericOutOfRange if wide => EvalErr::IntegerOverflowArith,
+                    // ...and an INT128 that cannot even be SCALED UP to
+                    // the target (the largest one asked at scale 2) is
+                    // the other message: the multiplication left INT128
+                    // before any target was tried (measured)
+                    _ if wide && matches!(layout, OutLayout::Int32 | OutLayout::Int64) => EvalErr::NumericOutOfRange,
+                    EvalErr::NumericOutOfRange
+                        if matches!(c.wire, Wire::Dec16 | Wire::Dec34) && matches!(layout, OutLayout::Float) =>
+                    {
+                        EvalErr::FloatOverflowBare
+                    }
+                    e => e,
+                })?;
+            let exact = |g: &Value| match g {
+                Value::Int(i) => Some(*i),
+                Value::Scaled(raw, _) => Some(*raw),
+                Value::Int128(raw, _) => i64::try_from(*raw).ok(),
+                _ => None,
+            };
+            match layout {
+                OutLayout::Int32 => {
+                    let n = exact(&got).and_then(|n| i32::try_from(n).ok()).ok_or(range)?;
+                    w.raw(&n.to_be_bytes());
+                }
+                OutLayout::Int64 => {
+                    w.raw(&exact(&got).ok_or(range)?.to_be_bytes());
+                }
+                OutLayout::Double => {
+                    w.raw(&approx_of(&got).ok_or(EvalErr::NumericOutOfRange)?.to_be_bytes());
+                }
+                OutLayout::Float => {
+                    w.raw(&(approx_of(&got).ok_or(EvalErr::NumericOutOfRange)? as f32).to_be_bytes());
+                }
+                OutLayout::Text { len, fixed } => {
+                    let mut b = got.render().into_bytes();
+                    if b.len() > len {
+                        return Err(EvalErr::StringTruncation { expected: len as i64, actual: b.len() as i64 });
+                    }
+                    if fixed {
+                        b.resize(len, b' ');
+                    } else {
+                        w.int(b.len() as i32);
+                    }
+                    w.raw(&b);
+                    for _ in 0..(4 - b.len() % 4) % 4 {
+                        w.raw(&[0u8]);
+                    }
+                }
+            }
+            continue;
         }
         // the raw scaled integer travels for numerics; the client
         // divides by 10^|scale| per the describe
@@ -153912,15 +154078,21 @@ mod tests {
         };
         // blr_varying(6) + blr_short: what 2.11.0 declares for VARCHAR(6)
         let got = parse_out_blr(&blr(&[&[37, 6, 0], &[8, 0]])).unwrap();
-        assert_eq!(got[0], OutSlot { text: Some((6, None)), fixed: false });
-        assert_eq!(got[1], OutSlot { text: None, fixed: false });
+        assert_eq!(got[0], OutSlot { text: Some((6, None)), fixed: false, req: OutReq::Other });
+        // a numeric slot keeps the layout the client asked for
+        assert_eq!(got[1], OutSlot { text: None, fixed: false, req: OutReq::Long(0) });
+        let got = parse_out_blr(&blr(&[&[16, 0xFE], &[27], &[10], &[7, 0], &[35]])).unwrap();
+        assert_eq!(
+            got.iter().map(|s| s.req).collect::<Vec<_>>(),
+            vec![OutReq::Int64(-2), OutReq::Double, OutReq::Float, OutReq::Short(0), OutReq::Other]
+        );
         // blr_varying2 carries its charset word (libfbclient's form)
         let got = parse_out_blr(&blr(&[&[38, 4, 0, 24, 0]])).unwrap();
-        assert_eq!(got[0], OutSlot { text: Some((24, Some(4))), fixed: false });
+        assert_eq!(got[0], OutSlot { text: Some((24, Some(4))), fixed: false, req: OutReq::Other });
         // blr_text / blr_text2
         let got = parse_out_blr(&blr(&[&[14, 5, 0], &[15, 0, 0, 5, 0]])).unwrap();
-        assert_eq!(got[0], OutSlot { text: Some((5, None)), fixed: true });
-        assert_eq!(got[1], OutSlot { text: Some((5, Some(0))), fixed: true });
+        assert_eq!(got[0], OutSlot { text: Some((5, None)), fixed: true, req: OutReq::Other });
+        assert_eq!(got[1], OutSlot { text: Some((5, Some(0))), fixed: true, req: OutReq::Other });
         // an empty or undecodable BLR = no check, never a dropped
         // connection (dtype 99 does not exist)
         assert_eq!(parse_out_blr(&[]), None);
@@ -153941,7 +154113,7 @@ mod tests {
         let run = |sub_type: i32, l: u16, att: AttCs, v: &str| {
             let cols = [col(sub_type)];
             let mut vals = [Value::Text(v.into())];
-            let out = OutFmt { slots: vec![OutSlot { text: Some((l, None)), fixed: false }], att };
+            let out = OutFmt { slots: vec![OutSlot { text: Some((l, None)), fixed: false, req: OutReq::Other }], att };
             enforce_out_capacity(&cols, &mut vals, &out).map(|_| vals[0].render())
         };
         let err = |e: i64, a: i64| Err(EvalErr::StringTruncation { expected: e, actual: a });
@@ -153972,9 +154144,9 @@ mod tests {
         // a NULL slot and a non-text slot pass untouched
         let cols = [col(0)];
         let mut vals = [Value::Null];
-        let out = OutFmt { slots: vec![OutSlot { text: Some((6, None)), fixed: false }], att: utf8 };
+        let out = OutFmt { slots: vec![OutSlot { text: Some((6, None)), fixed: false, req: OutReq::Other }], att: utf8 };
         assert!(enforce_out_capacity(&cols, &mut vals, &out).is_ok());
-        let out = OutFmt { slots: vec![OutSlot { text: None, fixed: false }], att: utf8 };
+        let out = OutFmt { slots: vec![OutSlot { text: None, fixed: false, req: OutReq::Other }], att: utf8 };
         let mut vals = [Value::Text("abcdef".into())];
         assert!(enforce_out_capacity(&cols, &mut vals, &out).is_ok());
         // slot count != column count: not this projection's BLR, no check

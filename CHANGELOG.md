@@ -13,6 +13,27 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — the type a client asks a column in
+
+### Fixed
+- **WRONG RESULT / BROKEN STREAM: the client's output type was
+  ignored.** A client may ask for a column in another type than the
+  one described (the legacy XSQLDA coercion: `COUNT(*)` read into a
+  long, a date read as VARCHAR); the engine converts each row to it.
+  This server sent the column's own bytes regardless: *Error reading
+  data from the connection* when the sizes differ, and a wrong value
+  in silence when they do not - NUMERIC(9,2) 12.34 asked as a long was
+  1234 (the engine: 12), a DATE asked as a long its day number (the
+  engine: a conversion error). Of 56 (column type x asked type) pairs,
+  49 differed. Each row is now converted as a CAST converts it
+  (`out_coercion`), for short / long / int64 at any scale, double,
+  float, varying and text targets - rounding, range checks, the text
+  spellings and the error messages included.
+
+### Added
+- `qa/serve-real-outcoerce.sh` (301 cells) and `qa/fbcoerce.c`, a rig
+  that fetches a column in a type of the caller's choosing.
+
 ## 2026-12-12 — a parameter bound in its own type
 
 ### Fixed
