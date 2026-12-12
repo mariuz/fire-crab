@@ -85,7 +85,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       4-5x the engine, scans 2-5x, and these far worse):
       - [ ] a PSQL expression the body grammar cannot hold is answered as `SELECT <expr> FROM RDB$DATABASE`,
             PLANNED AGAIN every evaluation with the variables substituted as text (`eval_raw_scalar_to`):
-            a 10000-step loop is 660 ms, the engine 2.5. Compile once, bind the variables.
+            a 10000-step loop was 660 ms, is 364 since `resolve_relation` stopped copying the relation
+            list per call (half of each step), the engine 2.5-8. What is left has NO single hot spot - it
+            is the textual planner end to end (split, mask, parse, project), 36 us a step. Compile once,
+            bind the variables.
       - [x] `x IN (SELECT ...)` over an invariant set is a hash probe (81 ms -> 30, engine 6). What is
             left there is the outer scan itself and a `format!` per probed key.
       - [ ] `D IN (SELECT ID ...)` (a DATE against integers): the engine raises 22018 *conversion error*,
@@ -96,7 +99,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             (`sort_fields` already knows them), filter while scanning.
       - [x] the fixed cost of a small statement: `load_procedure` memoised, dropped statement handles no
             longer parked - `SELECT 1` 0.5 ms, a key lookup ~0.75 (engine 0.3). What is left is mostly the
-            wire round trips and `resolve_relation` cloning the relation list per call.
+            wire round trips (`resolve_relation` answers from a shared name index now).
       - [ ] under load from other jobs the REFERENCE engine refuses connections (*connection rejected by
             remote interface*, *the ENGINE printed no describe*): three gates went red that way in the
             sweep of 2026-12-12 and are green alone. A gate should retry the engine side as it does fcwire.
@@ -121,6 +124,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             after an empty answer and read every later generator cell three too high in the loaded sweep
             of 2026-12-12 (fixed there - only a refused attach is retried). `locktimeout`'s ">= 1 s"
             cell went red in the same sweep on the ENGINE's side. Both green alone.
+      - [ ] more of the same in the sweep after (1061 s): `nbackup` (the ENGINE printed *time elapsed -2
+            sec* - this box's clock stepping back), `concurrency` (the writer-waits cell, red on the
+            ENGINE's side as well), `statagg2` (the describe read back out of step). Green alone, twice
+            each. The timing cells want a tolerance; the nbackup compare should mask a negative elapsed.
       - [ ] the bench itself: isql start-up noise still zeroes a row now and then; an in-process timer
             (fbq, one session, a clock around each statement) would be exact.
 - [ ] `serve-real-domainsecurity.sh`: ONE unexplained red in the full sweep of 2026-12-12 (the memo build) -

@@ -5,7 +5,7 @@
 #   nr_ask  <name> <op> <sql> <json> [rb]   one cell; prints its one answer
 #   nr_close_all                            end them (call from the EXIT trap)
 #
-# The ops (q, qtx, qmsg) print what the per-cell snippets they replace
+# The ops (q, qtx, qmsg, qn, qtxn, qrb, gds) print what the per-cell snippets they replace
 # printed, CONN_ERR included; a runner that stops answering is replaced.
 # As with qa/session.sh the attachment is no longer fresh for every cell, so
 # a gate moves only when its output is BYTE-IDENTICAL to its per-cell run.

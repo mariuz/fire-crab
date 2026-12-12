@@ -125,32 +125,20 @@ kill -0 $srv 2>/dev/null || { echo "FAIL fcwire is not running - port $PORT alre
 fail=0; ran=0
 # the statement and a READ-BACK in ONE transaction that is ROLLED BACK, so
 # a writing block leaves nothing for the next cell
-qrb() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" FC_RB="$5" timeout 25 node -e '
-  process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
-  const F=require("node-firebird");
-  // a BLOB value (a LIST) arrives as a reader: read it in the SAME
-  // transaction, before the rollback, as its text
-  const rd=(tr,v)=>new Promise(res=>{if(typeof v!=="function")return res(v);
-    v(tr,(e,n,em)=>{if(e)return res("BLOBERR");const b=[];em.on("data",c=>b.push(c));em.on("end",()=>res(Buffer.concat(b).toString()));});});
-  // (a singleton INSERT .. RETURNING row arrives as an object, not a list)
-  const fmt=async(tr,r)=>{if(r&&!Array.isArray(r))r=[r];if(!r||!r.length)return "(none)";const o=[];
-    for(const x of r){const vs=[];for(const v0 of Object.values(x)){const v=await rd(tr,v0);vs.push(v===null?"NULL":(v instanceof Date?v.toISOString():v));}o.push(vs.join());}
-    return o.join(";");};
-  F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
-    if(e){console.log("CONN_ERR");process.exit(1);}
-    db.transaction(F.ISOLATION_READ_COMMITTED,(et,tr)=>{
-      tr.query(process.env.FC_Q,JSON.parse(process.env.FC_P),async(e2,r1)=>{
-        const d=e2?("ERR "+e2.message.replace(/\s+/g," ").trim()):("ok "+await fmt(tr,r1));
-        tr.query(process.env.FC_RB,[],async(e3,r)=>{const rb=e3?"ERR":await fmt(tr,r);tr.rollback(()=>{console.log(d+" | rb="+rb);db.detach();process.exit(0);});});
-      });
-    });
-  });' 2>/dev/null; }
+# ONE node process and attachment PER SIDE (qa/noderun.sh), and one isql
+# per side for the describes (qa/session.sh), where each cell started a
+# node and an isql and attached, on both sides (qa/noderun.js has the op).
+. "$(dirname "$0")/noderun.sh"
+. "$(dirname "$0")/session.sh"
+nr_open "p$REAL" "$REAL" "$ENG"; nr_open "p$PORT" "$PORT" "$FC"
+sess_open "d$REAL" "127.0.0.1/$REAL:$ENG"; sess_open "d$PORT" "127.0.0.1/$PORT:$FC"
+trap 'nr_close_all; sess_close_all; kill $srv 2>/dev/null; rm -f "$ENG" "$FC"' EXIT
+qrb() { nr_ask "p$1" qrb "$3" "$4" "$5"; }
 # the input describe, through isql (it prints the INPUT message for a
 # statement it cannot then bind)
 # (rolled back: isql EXECUTES the statement it describes, and a DML cell
 # would otherwise commit its write into every later cell's table)
-dsc() { printf 'SET SQLDA_DISPLAY ON;\nSET TERM ^;\n%s^\nROLLBACK^\n' "$2" \
-    | timeout 25 "$ISQL" -q -b -user "$U" -pas "$P" "$1" 2>&1 | tr -d '\r' \
+dsc() { local k="${1#127.0.0.1/}"; sess_run "d${k%%:*}" "$(printf 'SET SQLDA_DISPLAY ON;\nSET TERM ^;\n%s^\nROLLBACK^\nSET TERM ;^\nSET SQLDA_DISPLAY OFF;' "$2")" | tr -d '\r' \
     | grep -aiE 'sqltype' | sed 's/^ *//' | tr -s ' ' | paste -sd'|'; }
 RB0="SELECT 1 FROM RDB\$DATABASE"
 both() { # <label> <sql> <json> [read-back]
@@ -447,4 +435,5 @@ else echo "OK   no panic and the server is still up"; fi
 echo "ran $ran checks"
 # the floor is the MEASURED count: 211 on the 2026-10-03 binary, 211 OK
 if [ "$ran" -lt 211 ]; then echo "FAIL only $ran checks ran (floor 211) - cells went missing"; fail=1; fi
+nr_close_all; sess_close_all
 exit $fail

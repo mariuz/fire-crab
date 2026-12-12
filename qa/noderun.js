@@ -10,6 +10,12 @@
 //   qtx   one transaction, the statement then a read-back, ROLLED BACK:
 //         "dml=<ERR|rows> rb=<ERR|rows>"
 //   qmsg  one transaction, rolled back: "ERR <message>" | "rows <rows>"
+//   qn / qtxn   q and qtx as serve-real-dblparam.sh spells them: a bind
+//         written "#NaN", "#Inf" or "#-Inf" is that double (JSON has
+//         none of them), and a NULL prints as NULL
+//   qrb   see the op (serve-real-fnwhere.sh)
+//   gds   the error's gdscode: "gds=<code|?>" | "gds=none"; with a 4th
+//         field, inside a transaction that is rolled back
 // and "CONN_ERR" whenever the connection died under the cell (a lost
 // connection is a server panic, never a refusal) or the cell outlived
 // NODERUN_TIMEOUT seconds.  After a CONN_ERR the attachment is thrown away
@@ -20,6 +26,9 @@ const [port, database] = process.argv.slice(2);
 const TIMEOUT = 1000 * Number(process.env.NODERUN_TIMEOUT || 20);
 const lost = e => /was lost|ECONNRESET|EPIPE|Connection is closed|socket hang up/i.test(String((e && e.message) || e));
 const fmt = r => (!r || !r.length) ? "(none)" : r.map(x => Object.values(x).join()).join(";");
+
+const rv = v => v === "#NaN" ? NaN : v === "#Inf" ? Infinity : v === "#-Inf" ? -Infinity : v;
+const fmtN = r => (!r || !r.length) ? "(none)" : r.map(x => Object.values(x).map(v => v === null ? "NULL" : v).join()).join(";");
 
 let conn = null;      // the live attachment, or null
 let cell = null;      // the cell being answered: {id, timer}
@@ -69,6 +78,77 @@ const ops = {
           if (e3 && lost(e3)) return dead(id);
           const back = e3 ? "ERR" : fmt(r2);
           tr.rollback(() => answer(id, "dml=" + dml + " rb=" + back));
+        });
+      });
+    });
+  },
+  qn(id, db, sql, params) {
+    db.query(sql, params.map(rv), (e, r) => {
+      if (e) return lost(e) ? dead(id) : answer(id, "ERR");
+      answer(id, fmtN(r));
+    });
+  },
+  qtxn(id, db, sql, params, rb) {
+    db.transaction(F.ISOLATION_READ_COMMITTED, (et, tr) => {
+      if (et) return dead(id);
+      tr.query(sql, params.map(rv), (e2, r) => {
+        if (e2 && lost(e2)) return dead(id);
+        const dml = e2 ? "ERR" : fmtN(r);
+        tr.query(rb, [], (e3, r2) => {
+          if (e3 && lost(e3)) return dead(id);
+          const back = e3 ? "ERR" : fmtN(r2);
+          tr.rollback(() => answer(id, "dml=" + dml + " rb=" + back));
+        });
+      });
+    });
+  },
+  gds(id, db, sql, params, tx) {
+    const say = e => e ? ("gds=" + (e.gdscode || "?")) : "gds=none";
+    if (tx) {
+      db.transaction(F.ISOLATION_READ_COMMITTED, (et, tr) => {
+        if (et) return dead(id);
+        tr.query(sql, params.map(rv), e2 => {
+          if (e2 && lost(e2)) return dead(id);
+          tr.rollback(() => answer(id, say(e2)));
+        });
+      });
+    } else {
+      db.query(sql, params.map(rv), e2 => {
+        if (e2 && lost(e2)) return dead(id);
+        answer(id, say(e2));
+      });
+    }
+  },
+  // serve-real-fnwhere.sh: the statement and a read-back in one
+  // transaction, rolled back; a BLOB value is read as its text inside
+  // that transaction, a Date printed as ISO, NULL as NULL, and a
+  // singleton RETURNING row (an object, not a list) as one row:
+  //   "<ERR <message>|ok <rows>> | rb=<ERR|rows>"
+  qrb(id, db, sql, params, rb) {
+    const rd = (tr, v) => new Promise(res => {
+      if (typeof v !== "function") return res(v);
+      v(tr, (e, n, em) => { if (e) return res("BLOBERR"); const b = []; em.on("data", c => b.push(c)); em.on("end", () => res(Buffer.concat(b).toString())); });
+    });
+    const fmtB = async (tr, r) => {
+      if (r && !Array.isArray(r)) r = [r];
+      if (!r || !r.length) return "(none)";
+      const o = [];
+      for (const x of r) {
+        const vs = [];
+        for (const v0 of Object.values(x)) { const v = await rd(tr, v0); vs.push(v === null ? "NULL" : (v instanceof Date ? v.toISOString() : v)); }
+        o.push(vs.join());
+      }
+      return o.join(";");
+    };
+    db.transaction(F.ISOLATION_READ_COMMITTED, (et, tr) => {
+      if (et) return dead(id);
+      tr.query(sql, params, async (e2, r1) => {
+        if (e2 && lost(e2)) return dead(id);
+        const d = e2 ? ("ERR " + e2.message.replace(/\s+/g, " ").trim()) : ("ok " + await fmtB(tr, r1));
+        tr.query(rb, [], async (e3, r) => {
+          if (e3 && lost(e3)) return dead(id);
+          const back = e3 ? "ERR" : await fmtB(tr, r);
+          tr.rollback(() => answer(id, d + " | rb=" + back));
         });
       });
     });

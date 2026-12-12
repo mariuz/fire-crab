@@ -75,7 +75,27 @@ fn relation_row(image: &[u8]) -> Option<(u16, String)> {
 /// `RDB$RELATIONS` data pages - the from-file mirror of
 /// `SELECT RDB$RELATION_ID, RDB$RELATION_NAME FROM RDB$RELATIONS`.
 pub fn list_relations(file: &crate::Image, page_size: usize) -> Vec<(u16, String)> {
-    crate::memo::memo(file, "catalog::list_relations", "", || list_relations_read(file, page_size))
+    relations_shared(file, page_size).0.clone()
+}
+
+/// The relation list and its name index, memoised TOGETHER and handed out
+/// by reference count: [resolve_relation] is asked for every relation of
+/// every statement, and answering it from a fresh copy of the whole list
+/// was half the time of a small statement (a 10000-step PSQL loop that
+/// plans `SELECT <expr> FROM RDB$DATABASE` each step).
+fn relations_shared(
+    file: &crate::Image,
+    page_size: usize,
+) -> std::rc::Rc<(Vec<(u16, String)>, std::collections::HashMap<String, u16>)> {
+    crate::memo::memo(file, "catalog::relations_shared", "", || {
+        let list = list_relations_read(file, page_size);
+        let mut by_name = std::collections::HashMap::with_capacity(list.len());
+        for (id, name) in &list {
+            // the FIRST of a name, as the list search answered
+            by_name.entry(name.clone()).or_insert(*id);
+        }
+        std::rc::Rc::new((list, by_name))
+    })
 }
 
 fn list_relations_read(file: &crate::Image, page_size: usize) -> Vec<(u16, String)> {
@@ -104,8 +124,7 @@ fn list_relations_read(file: &crate::Image, page_size: usize) -> Vec<(u16, Strin
 /// caller holding a raw spelling must canonicalise before asking.
 /// Returns None if no relation of that name exists.
 pub fn resolve_relation(file: &crate::Image, page_size: usize, name: &str) -> Option<u16> {
-    let want = name.trim();
-    list_relations(file, page_size).into_iter().find(|(_, n)| n == want).map(|(id, _)| id)
+    relations_shared(file, page_size).1.get(name.trim()).copied()
 }
 
 /// One column of a relation: its name, the field id that indexes the

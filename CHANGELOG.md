@@ -13,6 +13,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — four more gates on one attachment a side
+
+### Fixed
+- **PERFORMANCE: `resolve_relation` copied the whole relation list to
+  find one name**, for every relation of every statement - half the time
+  of a small one. The list and a name index are memoised together and
+  shared. A 10000-step PSQL loop whose expression is planned per step:
+  660 ms -> 364.
+
+### Guarded
+- `dblparam`, `fnwhere`, `condpattern` and `textprefix` - four of the six
+  slowest gates - ask their cells through ONE node attachment and ONE
+  isql per side (`qa/noderun.js` gains `qn`, `qtxn`, `qrb`, `gds`):
+  178 s -> 17, 114 -> 18, 102 -> 21, 93 -> 5, each output byte-identical
+  to its per-cell run in the sweep before.
+
+Sweep: 532 gates in 1061 s, 26011 OK, the 95 recorded red lines; three
+gates red under load only (`nbackup`, `concurrency`, `statagg2` - the
+first two on the engine's side), green alone twice each.
+
 ## 2026-12-12 — a large IN / NOT IN list is a set
 
 ### Fixed

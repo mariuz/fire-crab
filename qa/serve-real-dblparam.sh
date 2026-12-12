@@ -208,41 +208,21 @@ kill -0 $srv 2>/dev/null || { echo "FAIL fcwire is not running - port $PORT alre
 
 fail=0
 ran=0
-LOST='const lost=e=>/was lost|ECONNRESET|EPIPE|Connection is closed|socket hang up/i.test(String((e&&e.message)||e));'
-# JSON carries no NaN and no Infinity: the binds spell them
-RV='const rv=v=>v==="#NaN"?NaN:v==="#Inf"?Infinity:v==="#-Inf"?-Infinity:v;'
-FMT='const fmt=r=>(!r||!r.length)?"(none)":r.map(x=>Object.values(x).map(v=>v===null?"NULL":v).join()).join(";");'
-q() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 20 node -e "$LOST$RV$FMT"'
-  process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
-  const F=require("node-firebird");
-  F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
-    if(e){console.log("CONN_ERR");process.exit(1);}
-    db.query(process.env.FC_Q,JSON.parse(process.env.FC_P).map(rv),(e2,r)=>{
-      if(e2){if(lost(e2)){console.log("CONN_ERR");process.exit(1);}console.log("ERR");db.detach();process.exit(0);}
-      console.log(fmt(r));db.detach();process.exit(0);
-    });
-  });' 2>/dev/null; }
+# (the per-cell node snippets and their LOST/RV/FMT helpers moved to qa/noderun.js)
+# ONE node process and attachment PER SIDE (qa/noderun.sh), and one isql
+# per side for the describes (qa/session.sh): each cell here started a node
+# and attached, twice or four times over - 178 s, the slowest gate of the
+# sweep. The ops print what the per-cell snippets printed (qa/noderun.js).
+. "$(dirname "$0")/noderun.sh"
+. "$(dirname "$0")/session.sh"
+nr_open "p$REAL" "$REAL" "$ENG"; nr_open "p$PORT" "$PORT" "$FC"
+sess_open "d$REAL" "127.0.0.1/$REAL:$ENG"; sess_open "d$PORT" "127.0.0.1/$PORT:$FC"
+trap 'nr_close_all; sess_close_all; kill $srv 2>/dev/null; rm -f "$ENG" "$FC"' EXIT
+q() { nr_ask "p$1" qn "$3" "$4"; }
 run() { local n=0 r; while [ $n -lt 8 ]; do r=$(q "$1" "$2" "$3" "$4")
   case "$r" in *CONN_ERR*|"") n=$((n + 1)); sleep 0.3;; *) printf '%s' "$r"; return;; esac; done; echo CONN_ERR; }
 # the DML and its read-back in ONE transaction, ROLLED BACK on both servers
-qtx() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" FC_RB="$5" timeout 25 node -e "$LOST$RV$FMT"'
-  process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
-  const F=require("node-firebird");
-  F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
-    if(e){console.log("CONN_ERR");process.exit(1);}
-    db.transaction(F.ISOLATION_READ_COMMITTED,(et,tr)=>{
-      if(et){console.log("CONN_ERR");process.exit(1);}
-      tr.query(process.env.FC_Q,JSON.parse(process.env.FC_P).map(rv),(e2,r)=>{
-        if(e2&&lost(e2)){console.log("CONN_ERR");process.exit(1);}
-        const dml=e2?"ERR":fmt(r);
-        tr.query(process.env.FC_RB,[],(e3,r2)=>{
-          if(e3&&lost(e3)){console.log("CONN_ERR");process.exit(1);}
-          const rb=e3?"ERR":fmt(r2);
-          tr.rollback(()=>{console.log("dml="+dml+" rb="+rb);db.detach();process.exit(0);});
-        });
-      });
-    });
-  });' 2>/dev/null; }
+qtx() { nr_ask "p$1" qtxn "$3" "$4" "$5"; }
 runtx() { local n=0 r; while [ $n -lt 8 ]; do r=$(qtx "$1" "$2" "$3" "$4" "$5")
   case "$r" in *CONN_ERR*|"") n=$((n + 1)); sleep 0.3;; *) printf '%s' "$r"; return;; esac; done; echo CONN_ERR; }
 # the ERROR VECTOR, not the word ERR: node-firebird hands back the
@@ -250,32 +230,11 @@ runtx() { local n=0 r; while [ $n -lt 8 ]; do r=$(qtx "$1" "$2" "$3" "$4" "$5")
 # told apart from the generic *Dynamic SQL Error* (335544569) that this
 # server used to answer with.  Used by the two `both raise` helpers, and
 # a rolled-back transaction for the DML one.
-gds() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" FC_TX="${5:-}" timeout 25 node -e "$LOST$RV"'
-  process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
-  const F=require("node-firebird"); const done=e=>{console.log(e?("gds="+(e.gdscode||"?")):"gds=none");};
-  F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
-    if(e){console.log("CONN_ERR");process.exit(1);}
-    const p=JSON.parse(process.env.FC_P).map(rv);
-    if(process.env.FC_TX){
-      db.transaction(F.ISOLATION_READ_COMMITTED,(et,tr)=>{
-        if(et){console.log("CONN_ERR");process.exit(1);}
-        tr.query(process.env.FC_Q,p,(e2)=>{
-          if(e2&&lost(e2)){console.log("CONN_ERR");process.exit(1);}
-          done(e2); tr.rollback(()=>{db.detach();process.exit(0);});
-        });
-      });
-    } else {
-      db.query(process.env.FC_Q,p,(e2)=>{
-        if(e2&&lost(e2)){console.log("CONN_ERR");process.exit(1);}
-        done(e2); db.detach(); process.exit(0);
-      });
-    }
-  });' 2>/dev/null; }
+gds() { nr_ask "p$1" gds "$3" "$4" "${5:-}"; }
 rungds() { local n=0 r; while [ $n -lt 8 ]; do r=$(gds "$1" "$2" "$3" "$4" "${5:-}")
   case "$r" in *CONN_ERR*|"") n=$((n + 1)); sleep 0.3;; *) printf '%s' "$r"; return;; esac; done; echo CONN_ERR; }
 # EVERY slot of the describe, input and output, on one line
-dsc() { printf 'SET SQLDA_DISPLAY ON;\n%s;\n' "$2" \
-    | timeout 25 "$ISQL" -q -b -user "$U" -pas "$P" "$1" 2>&1 | tr -d '\r' \
+dsc() { local k="${1#127.0.0.1/}"; sess_run "d${k%%:*}" "$(printf 'SET SQLDA_DISPLAY ON;\n%s;\nSET SQLDA_DISPLAY OFF;' "$2")" | tr -d '\r' \
     | grep -aiE 'sqltype' | sed 's/^ *//' | tr -s ' ' | paste -sd'|'; }
 
 # value AND describe must both match
@@ -1114,7 +1073,7 @@ panic_free() {
 }
 panic_free
 
-kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
+nr_close_all; sess_close_all; kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
 rm -f "$ENG" "$FC"
 echo "ran $ran checks"
 # THE FLOOR IS COUNTED FROM A MEASURED RUN, never typed. It catches what
