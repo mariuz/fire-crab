@@ -641,18 +641,18 @@ route "53 a statistical verb over the recursion declines" declined "WITH RECURSI
 route "53 FILTER over the recursion declines" declined "WITH RECURSIVE N AS (SELECT ID FROM T WHERE ID = 1 UNION ALL SELECT N.ID + 1 FROM N WHERE N.ID < 5) SELECT SUM(A.ID) FILTER (WHERE A.ID > 1) FROM N A"
 route "53 a HAVING subquery over the recursion declines" declined "WITH RECURSIVE N AS (SELECT ID FROM T WHERE ID = 1 UNION ALL SELECT N.ID + 1 FROM N WHERE N.ID < 5) SELECT COUNT(*) FROM N A HAVING COUNT(*) > (SELECT COUNT(*) FROM T)"
 
-echo "--- 55 ordered-set / hypothetical-set aggregates (slice 55): the BLR path declines, the interpreter serves"
+echo "--- 55 ordered-set / hypothetical-set aggregates (slice 55 compiled them; slices 72 and 73 serve them from the executor)"
 route "55 PERCENTILE_CONT over a scaled column with a NULL (slice 72 serves)" served "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY N) FROM T"
 route "55 PERCENTILE_DISC over a BIGINT with a NULL (slice 72 serves)" served "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY B) FROM T"
-route "55 RANK over a BIGINT" declined "SELECT RANK(25) WITHIN GROUP (ORDER BY B) FROM T"
-route "55 DENSE_RANK and CUME_DIST side by side" declined "SELECT DENSE_RANK(2) WITHIN GROUP (ORDER BY G), CUME_DIST(7) WITHIN GROUP (ORDER BY B) FROM T"
-route "55 PERCENT_RANK over a BIGINT" declined "SELECT PERCENT_RANK(25) WITHIN GROUP (ORDER BY B) FROM T"
+route "55 RANK over a BIGINT (slice 73 serves)" served "SELECT RANK(25) WITHIN GROUP (ORDER BY B) FROM T"
+route "55 DENSE_RANK and CUME_DIST side by side (slice 73 serves)" served "SELECT DENSE_RANK(2) WITHIN GROUP (ORDER BY G), CUME_DIST(7) WITHIN GROUP (ORDER BY B) FROM T"
+route "55 PERCENT_RANK over a BIGINT (slice 73 serves)" served "SELECT PERCENT_RANK(25) WITHIN GROUP (ORDER BY B) FROM T"
 route "55 a grouped percentile (slice 72 serves)" served "SELECT G, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY N) FROM T GROUP BY G ORDER BY G"
 route "55 a percentile in HAVING (slice 72 serves)" served "SELECT G FROM T GROUP BY G HAVING PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY N) > 0 ORDER BY G"
-route "55 a two-key hypothetical" declined "SELECT RANK(2, 'x') WITHIN GROUP (ORDER BY G, S) FROM T"
+route "55 a two-key hypothetical (slice 73 serves)" served "SELECT RANK(2, 'x') WITHIN GROUP (ORDER BY G, S) FROM T"
 route "55 PERCENTILE_DISC over text (slice 72 serves)" served "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY S) FROM T"
 route "55 an expression order key (slice 72 serves)" served "SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY B + 0) FROM T"
-route "55 a folded direct argument refuses in the compiler, the interpreter serves" declined "SELECT RANK(1 + 1) WITHIN GROUP (ORDER BY B) FROM T"
+route "55 a folded direct argument (slice 66 compiles it, slice 73 serves)" served "SELECT RANK(1 + 1) WITHIN GROUP (ORDER BY B) FROM T"
 route "55 an out-of-range fraction raises on both" declined "SELECT PERCENTILE_CONT(2) WITHIN GROUP (ORDER BY B) FROM T"
 # (no route cell for a percentile window: the compiler refuses it and the
 #  interpreter answers 42000 where the engine serves the rows; no cell for
@@ -740,8 +740,8 @@ route "64 a one-digit TIMESTAMP literal" served "SELECT ID FROM T WHERE TS < TIM
 echo "--- 65 union unification over DECFLOAT (slice 65): the widest width wins"
 route "65 ...mixed widths across columns" served "SELECT A FROM DF UNION ALL SELECT B FROM DF ORDER BY 1"
 
-echo "--- 66 group-constant direct args (slice 66): the compiler holds them, the route declines"
-route "66 RANK over an arithmetic direct arg" declined "SELECT RANK(1 + 1) WITHIN GROUP (ORDER BY B) FROM T"
+echo "--- 66 group-constant direct args (slice 66): the compiler holds them, slice 73 serves"
+route "66 RANK over an arithmetic direct arg" served "SELECT RANK(1 + 1) WITHIN GROUP (ORDER BY B) FROM T"
 
 echo "--- 67 GROUP BY a DECFLOAT (slice 67): single-key serves, multi-key declines"
 route "67 ...multi-key with a decfloat declines" declined "SELECT A, ID, COUNT(*) FROM DF GROUP BY A, ID ORDER BY 1, 2"
@@ -783,11 +783,40 @@ route "72 NULLS placement serves (the placement is a no-op: NULLs drop out)" ser
 #  raises at fetch, fc refuses at prepare - an unpinnable divergence the
 #  interpreter predates this slice with; exe-run-blr pins the refuse)
 
+echo "--- 73 hypothetical-set aggregates in the executor (slice 73): the engine CASTS the argument to its key's type, so the executor places only what that cast cannot change and declines the rest"
+route "73 the four verbs over a BIGINT with a NULL" served "SELECT RANK(25) WITHIN GROUP (ORDER BY B), DENSE_RANK(25) WITHIN GROUP (ORDER BY B), PERCENT_RANK(25) WITHIN GROUP (ORDER BY B), CUME_DIST(30) WITHIN GROUP (ORDER BY B) FROM T"
+route "73 DESC" served "SELECT RANK(25) WITHIN GROUP (ORDER BY B DESC), DENSE_RANK(15) WITHIN GROUP (ORDER BY B DESC), CUME_DIST(30) WITHIN GROUP (ORDER BY B DESC) FROM T"
+route "73 a NULL key is the zero's peer under the default placement" served "SELECT RANK(0) WITHIN GROUP (ORDER BY B), RANK(-5) WITHIN GROUP (ORDER BY B), RANK(5) WITHIN GROUP (ORDER BY B), DENSE_RANK(0) WITHIN GROUP (ORDER BY B) FROM T"
+route "73 ...and sits at its end under the other one" served "SELECT RANK(0) WITHIN GROUP (ORDER BY B NULLS LAST), RANK(50) WITHIN GROUP (ORDER BY B NULLS LAST), RANK(NULL) WITHIN GROUP (ORDER BY B NULLS LAST), RANK(0) WITHIN GROUP (ORDER BY B DESC NULLS FIRST) FROM T"
+route "73 a NULL argument" served "SELECT RANK(NULL) WITHIN GROUP (ORDER BY B), CUME_DIST(NULL) WITHIN GROUP (ORDER BY B DESC NULLS FIRST), DENSE_RANK(NULL, NULL) WITHIN GROUP (ORDER BY G, B) FROM T"
+route "73 two keys, mixed directions and placement" served "SELECT RANK(1, 30) WITHIN GROUP (ORDER BY G, B NULLS LAST), RANK(2, 0) WITHIN GROUP (ORDER BY G DESC, B), CUME_DIST(2, 0) WITHIN GROUP (ORDER BY G, B DESC) FROM T"
+route "73 a text key: trailing blanks are peers" served "SELECT RANK('abc') WITHIN GROUP (ORDER BY S), DENSE_RANK('xyz') WITHIN GROUP (ORDER BY S), CUME_DIST('abc  ') WITHIN GROUP (ORDER BY S) FROM T"
+route "73 temporal keys" served "SELECT RANK(DATE '2024-01-02') WITHIN GROUP (ORDER BY D), CUME_DIST(DATE '2024-01-02') WITHIN GROUP (ORDER BY D), RANK(TIMESTAMP '2024-01-02 10:00:00') WITHIN GROUP (ORDER BY TS), RANK(TIME '10:00:00') WITHIN GROUP (ORDER BY TM) FROM T"
+route "73 a BOOLEAN key" served "SELECT RANK(TRUE) WITHIN GROUP (ORDER BY B), RANK(FALSE) WITHIN GROUP (ORDER BY B) FROM BO"
+route "73 a scaled argument at its key's scale" served "SELECT RANK(1.50) WITHIN GROUP (ORDER BY N), CUME_DIST(7) WITHIN GROUP (ORDER BY N) FROM T"
+route "73 a DOUBLE key takes any exact argument" served "SELECT RANK(2) WITHIN GROUP (ORDER BY D), CUME_DIST(0.1) WITHIN GROUP (ORDER BY D) FROM A"
+route "73 grouped, and in HAVING" served "SELECT G, RANK(15) WITHIN GROUP (ORDER BY B), CUME_DIST(30) WITHIN GROUP (ORDER BY B) FROM T GROUP BY G HAVING RANK(15) WITHIN GROUP (ORDER BY B) > 0 ORDER BY G"
+route "73 an empty set is 1 / 1 / 0 / 1" served "SELECT RANK(5) WITHIN GROUP (ORDER BY B), DENSE_RANK(5) WITHIN GROUP (ORDER BY B), PERCENT_RANK(5) WITHIN GROUP (ORDER BY B), CUME_DIST(5) WITHIN GROUP (ORDER BY B) FROM T WHERE 1 = 0"
+route "73 ...its argument never evaluated (the interpreter raised 22012 here)" served "SELECT RANK(1/0) WITHIN GROUP (ORDER BY B) FROM T WHERE 1 = 0"
+route "73 ...and raised once a row folds" declined "SELECT RANK(1/0) WITHIN GROUP (ORDER BY B) FROM T"
+route "73 an empty grouped set is no row" served "SELECT G, RANK(25) WITHIN GROUP (ORDER BY B) FROM T WHERE 1 = 0 GROUP BY G"
+route "73 beside a plain aggregate, an expression key" served "SELECT COUNT(*), RANK(CAST(30 AS BIGINT)) WITHIN GROUP (ORDER BY B + 0) FROM T"
+route "73 the cast ROUNDS a finer argument to its key (19.6 places 20; the interpreter casts)" declined "SELECT CUME_DIST(29.6) WITHIN GROUP (ORDER BY B), CUME_DIST(29.4) WITHIN GROUP (ORDER BY B), CUME_DIST(29.5e0) WITHIN GROUP (ORDER BY B) FROM T"
+route "73 ...and rounds to a NUMERIC key's scale" declined "SELECT CUME_DIST(1.495) WITHIN GROUP (ORDER BY N), CUME_DIST(1.494) WITHIN GROUP (ORDER BY N) FROM T"
+route "73 ...and raises 22003 past the key's range" declined "SELECT RANK(100000) WITHIN GROUP (ORDER BY G) FROM T"
+route "73 ...and 22001 for a text longer than its key" declined "SELECT RANK('abcdefghijklmnop') WITHIN GROUP (ORDER BY S) FROM T"
+route "73 ...and converts across families" declined "SELECT RANK('20') WITHIN GROUP (ORDER BY B), RANK('2024-01-02') WITHIN GROUP (ORDER BY D) FROM T"
+route "73 ...and refuses what does not convert" declined "SELECT RANK(1) WITHIN GROUP (ORDER BY B) FROM BO"
+route "73 an all-NULL key beside a value declines (no value witnesses the key's type)" declined "SELECT RANK(5) WITHIN GROUP (ORDER BY N), CUME_DIST(0) WITHIN GROUP (ORDER BY N) FROM T WHERE N IS NULL"
+# (no route cell for a finer argument over an EXPRESSION key - `CUME_DIST(19.6)
+#  WITHIN GROUP (ORDER BY B / 2)`: the engine casts to the expression's type
+#  and answers, both paths here refuse - a recorded refusal, see the roadmap)
+
 echo "--- panic check"
 ran=$((ran + 1))
 if grep -aq 'panicked at' "$LOG"; then echo "FAIL the server PANICKED"; fail=1
 elif ! kill -0 $srv 2>/dev/null; then echo "FAIL the server is gone"; fail=1
 else echo "OK   no panic and the server is still up"; fi
 echo "ran $ran checks"
-if [ "$ran" -lt 174 ]; then echo "FAIL only $ran checks ran (floor 174) - cells went missing"; fail=1; fi
+if [ "$ran" -lt 398 ]; then echo "FAIL only $ran checks ran (floor 398) - cells went missing"; fail=1; fi
 exit $fail

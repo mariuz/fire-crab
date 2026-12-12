@@ -336,8 +336,10 @@ pub enum MapItem {
     List { distinct: bool, value: Expr, delim: Expr, order: Vec<SortKey> },
     /// blr_agg_function with the WITHIN GROUP ordering (blr EB): the
     /// ordered-set percentiles (slice 72) - the direct arguments (the
-    /// fraction first) and the single sort key. The hypothetical-set
-    /// verbs refuse at conversion (slice 73's surface)
+    /// fraction first) and the single sort key - and the
+    /// hypothetical-set verbs (slice 73: RANK / DENSE_RANK /
+    /// PERCENT_RANK / CUME_DIST) - one direct argument per sort key,
+    /// the keys carrying their NULLS placement
     Hypo { name: String, args: Vec<Expr>, order: Vec<SortKey> },
     Value(Expr),
 }
@@ -698,6 +700,33 @@ impl<'a> P<'a> {
                 other => return Err(format!("sort direction {} unconverted", other)),
             };
             order.push(SortKey { expr: self.expr()?, desc, nulls: None });
+        }
+        Ok(order)
+    }
+
+    /// A hypothetical-set aggregate's WITHIN GROUP ordering (slice
+    /// 73): as [sort_keys] but a NULLS FIRST / LAST byte (B2/B4) is
+    /// KEPT - where a NULL key places against the hypothetical row is
+    /// the placement's law ([hypo_cmp]).
+    fn sort_keys_with_nulls(&mut self) -> Result<Vec<SortKey>, String> {
+        let sn = self.u8()? as usize;
+        let mut order = Vec::new();
+        for _ in 0..sn {
+            let mut d = self.u8()?;
+            let nulls = match d {
+                0xB2 => Some(true),
+                0xB4 => Some(false),
+                _ => None,
+            };
+            if nulls.is_some() {
+                d = self.u8()?;
+            }
+            let desc = match d {
+                blr::ASCENDING => false,
+                blr::DESCENDING => true,
+                other => return Err(format!("sort direction {} unconverted", other)),
+            };
+            order.push(SortKey { expr: self.expr()?, desc, nulls });
         }
         Ok(order)
     }
@@ -1344,6 +1373,29 @@ impl<'a> P<'a> {
                                 self.i += 1;
                                 let order = self.sort_keys_ignoring_nulls()?;
                                 if order.len() != 1 {
+                                    return Err(format!("aggregate function {} unconverted", name));
+                                }
+                                MapItem::Hypo { name, args, order }
+                            } else if name.strip_suffix("_AGG").is_some_and(is_hypo_verb) {
+                                // slice 73: the hypothetical-set verbs
+                                // (stored as RANK_AGG .. CUME_DIST_AGG,
+                                // kept here under their SQL names) - one
+                                // direct argument per WITHIN GROUP key,
+                                // the keys with their placement
+                                let name = name.trim_end_matches("_AGG").to_string();
+                                if argc == 0 {
+                                    return Err(format!("aggregate function {} unconverted", name));
+                                }
+                                let mut args = Vec::with_capacity(argc);
+                                for _ in 0..argc {
+                                    args.push(self.expr()?);
+                                }
+                                if self.b.get(self.i) != Some(&0xEB) {
+                                    return Err(format!("aggregate function {} unconverted", name));
+                                }
+                                self.i += 1;
+                                let order = self.sort_keys_with_nulls()?;
+                                if order.len() != argc {
                                     return Err(format!("aggregate function {} unconverted", name));
                                 }
                                 MapItem::Hypo { name, args, order }
@@ -2661,6 +2713,227 @@ fn percentile_result(
     }))
 }
 
+/// The four hypothetical-set aggregate verbs (slice 73).
+fn is_hypo_verb(name: &str) -> bool {
+    matches!(name, "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST")
+}
+
+/// Is this the value a NULL key's zeroed data reads as - 0 of a
+/// numeric type, an empty or all-blank text, FALSE, the zero DATE,
+/// midnight, the zero TIMESTAMP? See [hypo_cmp].
+fn hypo_zero(v: &Value) -> bool {
+    match v {
+        Value::Int(i) | Value::Scaled(i, _) => *i == 0,
+        Value::Double(d) => *d == 0.0,
+        Value::Float(f) => *f == 0.0,
+        Value::Text(t) => t.trim_end_matches(' ').is_empty(),
+        Value::Bool(b) => !*b,
+        Value::Date(d) => *d == 0,
+        Value::Time(t) => *t == 0,
+        Value::Timestamp(d, t) => *d == 0 && *t == 0,
+        _ => false,
+    }
+}
+
+/// The family a hypothetical-set value sorts in: a direct argument
+/// must be of its key's own family (or NULL) for this executor to
+/// place it - the engine CONVERTS across families (`'2'` for an
+/// INTEGER key), which is the interpreter's to refuse or serve.
+/// None is a kind this fold does not order (INT128, DECFLOAT, the
+/// zoned temporals, a blob).
+fn hypo_family(v: &Value) -> Option<u8> {
+    Some(match v {
+        Value::Int(_) | Value::Scaled(..) | Value::Double(_) | Value::Float(_) => 0,
+        Value::Text(_) => 1,
+        Value::Bool(_) => 2,
+        Value::Date(_) => 3,
+        Value::Time(_) => 4,
+        Value::Timestamp(..) => 5,
+        _ => return None,
+    })
+}
+
+/// Where a key tuple `a` sorts relative to `b` under a
+/// hypothetical-set aggregate's WITHIN GROUP keys - Less when `a`
+/// comes first (slice 73; the interpreter's law, measured on the
+/// engine over NUMERIC, VARCHAR, DATE, TIMESTAMP and BOOLEAN keys).
+/// Values compare by value, DESC reversing. Under the direction's
+/// DEFAULT placement (ASC NULLS FIRST, DESC NULLS LAST, written or
+/// not) a NULL is a PEER of the zero value ([hypo_zero]) and
+/// otherwise sorts at its default end; under the other placement a
+/// NULL sits at that end and is the peer of nothing but a NULL. An
+/// unorderable pair is an Err for the run to refuse.
+fn hypo_cmp(a: &[Value], b: &[Value], order: &[SortKey]) -> Result<std::cmp::Ordering, String> {
+    use std::cmp::Ordering;
+    for ((x, y), k) in a.iter().zip(b).zip(order) {
+        let nulls_first = k.nulls.unwrap_or(!k.desc);
+        let default = nulls_first != k.desc;
+        let null_side = if nulls_first { Ordering::Less } else { Ordering::Greater };
+        let o = match (matches!(x, Value::Null), matches!(y, Value::Null)) {
+            (true, true) => Ordering::Equal,
+            (true, false) if default && hypo_zero(y) => Ordering::Equal,
+            (false, true) if default && hypo_zero(x) => Ordering::Equal,
+            (true, false) => null_side,
+            (false, true) => null_side.reverse(),
+            (false, false) => {
+                let o = value_cmp(x, y)
+                    .ok_or_else(|| "a hypothetical-set comparison of these values unconverted".to_string())?;
+                if k.desc { o.reverse() } else { o }
+            }
+        };
+        if o != Ordering::Equal {
+            return Ok(o);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+/// The hypothetical-set finish (slice 73): where the constant row
+/// `hyp` would place among the group's key tuples - RANK counts the
+/// rows BEFORE it (+1), DENSE_RANK the distinct tuples before it
+/// (+1), PERCENT_RANK the rows before it over the row count,
+/// CUME_DIST the rows before or tied with it, plus itself, over the
+/// count plus one. No rows (`hyp` None - the arguments never
+/// evaluated) is 1 / 1 / 0 / 1. Refused for the interpreter: a value
+/// of a kind this fold does not order, a NaN, and every argument the
+/// engine's cast to the key's type could change or refuse (see the
+/// loop below) - another family, a finer scale, a wide value, a text
+/// longer than the key's stored values, an all-NULL key column.
+fn hypo_result(
+    name: &str,
+    hyp: Option<Vec<Value>>,
+    keyed: Vec<Vec<Value>>,
+    order: &[SortKey],
+) -> Result<Value, String> {
+    use std::cmp::Ordering;
+    let n = keyed.len();
+    let Some(hyp) = hyp else {
+        return Ok(match name {
+            "RANK" | "DENSE_RANK" => Value::Int(1),
+            "PERCENT_RANK" => Value::Double(0.0),
+            _ => Value::Double(1.0),
+        });
+    };
+    let nan = |v: &Value| match v {
+        Value::Double(d) => d.is_nan(),
+        Value::Float(f) => f.is_nan(),
+        _ => false,
+    };
+    // THE ENGINE CASTS each argument to its key's declared type before
+    // it compares (measured: CUME_DIST(19.6) over a BIGINT key places
+    // 20, RANK(100000) over a SMALLINT is 22003, a text longer than its
+    // key 22001, RANK('20') over a BIGINT converts). This fold has the
+    // key's VALUES, not its declaration, so it serves only where that
+    // cast provably changes nothing and refuses the rest for the
+    // interpreter, which holds the descriptor and casts.
+    for (i, h) in hyp.iter().enumerate() {
+        if matches!(h, Value::Null) {
+            for k in &keyed {
+                if !matches!(k[i], Value::Null) && (hypo_family(&k[i]).is_none() || nan(&k[i])) {
+                    return Err("a hypothetical-set key of this type unconverted".into());
+                }
+            }
+            continue;
+        }
+        let hf = hypo_family(h)
+            .filter(|_| !nan(h))
+            .ok_or_else(|| "a hypothetical-set argument of this type unconverted".to_string())?;
+        let mut witness = false;
+        let mut text_room = 0usize;
+        for k in &keyed {
+            let v = &k[i];
+            if matches!(v, Value::Null) {
+                continue;
+            }
+            let kf = hypo_family(v)
+                .filter(|_| !nan(v))
+                .ok_or_else(|| "a hypothetical-set key of this type unconverted".to_string())?;
+            if hf != kf {
+                return Err("a hypothetical-set argument outside its key's family unconverted".into());
+            }
+            witness = true;
+            match (v, h) {
+                // an exact key: the argument must already sit at the
+                // key's scale and inside the narrowest exact type's
+                // range, so neither a rounding nor an overflow is owed
+                (Value::Int(_) | Value::Scaled(..), _) => {
+                    let ks = match v {
+                        Value::Scaled(_, s) => *s,
+                        _ => 0,
+                    };
+                    let (raw, hs) = match h {
+                        Value::Int(n) => (*n as i128, 0i8),
+                        Value::Scaled(r, s) => (*r as i128, *s),
+                        _ => return Err("an approximate hypothetical-set argument beside an exact key unconverted".into()),
+                    };
+                    if hs < ks {
+                        return Err("a hypothetical-set argument finer than its key's scale unconverted".into());
+                    }
+                    let at_key = 10i128
+                        .checked_pow((hs - ks) as u32)
+                        .and_then(|m| raw.checked_mul(m))
+                        .ok_or_else(|| "a hypothetical-set argument past its key's range unconverted".to_string())?;
+                    if at_key.abs() > i16::MAX as i128 {
+                        return Err("a hypothetical-set argument past its key's range unconverted".into());
+                    }
+                }
+                // a FLOAT key: only an integer a single holds exactly
+                (Value::Float(_), Value::Int(n)) if n.abs() < (1 << 24) => {}
+                (Value::Float(_), _) => {
+                    return Err("a hypothetical-set argument beside a FLOAT key unconverted".into())
+                }
+                (Value::Text(t), _) => {
+                    text_room = text_room.max(t.trim_end_matches(' ').chars().count());
+                }
+                _ => {}
+            }
+        }
+        if !witness {
+            return Err("a hypothetical-set argument beside an all-NULL key unconverted".into());
+        }
+        // a text argument fits its key for sure only when a stored
+        // value is at least as long
+        if let Value::Text(t) = h {
+            if t.trim_end_matches(' ').chars().count() > text_room {
+                return Err("a hypothetical-set text argument longer than its key's values unconverted".into());
+            }
+        }
+    }
+    let mut before: Vec<&Vec<Value>> = Vec::new();
+    let mut upto = 0usize;
+    for k in &keyed {
+        match hypo_cmp(k, &hyp, order)? {
+            Ordering::Less => {
+                before.push(k);
+                upto += 1;
+            }
+            Ordering::Equal => upto += 1,
+            Ordering::Greater => {}
+        }
+    }
+    Ok(match name {
+        "RANK" => Value::Int(before.len() as i64 + 1),
+        "DENSE_RANK" => {
+            let mut distinct: Vec<&Vec<Value>> = Vec::new();
+            for k in before {
+                let mut seen = false;
+                for d in &distinct {
+                    if hypo_cmp(d, k, order)? == Ordering::Equal {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    distinct.push(k);
+                }
+            }
+            Value::Int(distinct.len() as i64 + 1)
+        }
+        "PERCENT_RANK" => Value::Double(if n == 0 { 0.0 } else { before.len() as f64 / n as f64 }),
+        _ => Value::Double((upto + 1) as f64 / (n + 1) as f64),
+    })
+}
+
 /// (is it two-argument, argument count) of a statistical aggregate name
 fn stat_kind(name: &str) -> Option<(bool, usize)> {
     Some(match name {
@@ -3923,8 +4196,12 @@ fn mapitem_desc(
         }
         MapItem::List { .. } => Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 0, coll: 0 }),
         // slice 72: CONT answers DOUBLE, DISC keeps the sort key's type
+        // slice 73: the hypothetical ranks are BIGINT, the two
+        // distributions DOUBLE
         MapItem::Hypo { name, order, .. } => {
-            if name == "PERCENTILE_CONT" {
+            if matches!(name.as_str(), "RANK" | "DENSE_RANK") {
+                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+            } else if matches!(name.as_str(), "PERCENTILE_CONT" | "PERCENT_RANK" | "CUME_DIST") {
                 Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 })
             } else {
                 order
@@ -6566,6 +6843,10 @@ impl<'a> Exec<'a> {
             // (group-constant - a varying one refuses) and the
             // sort-key values, NULLs dropped at the finish
             Pct { frac: Option<Value>, vals: Vec<Value> },
+            // the hypothetical-set verbs: the first row's direct
+            // arguments (group-constant - varying ones refuse) and
+            // every row's key tuple
+            HypoSet { hyp: Option<Vec<Value>>, keyed: Vec<Vec<Value>> },
         }
         let new_acc = |keys: Vec<Value>, map: &[(u16, MapItem)]| Acc {
             keys,
@@ -6593,6 +6874,9 @@ impl<'a> Exec<'a> {
                             exact: true,
                         },
                         MapItem::List { .. } => Fold::List { items: Vec::new(), delim: None },
+                        MapItem::Hypo { name, .. } if is_hypo_verb(name) => {
+                            Fold::HypoSet { hyp: None, keyed: Vec::new() }
+                        }
                         MapItem::Hypo { .. } => Fold::Pct { frac: None, vals: Vec::new() },
                         MapItem::Value(_) => Fold::Pass(Value::Null),
                     };
@@ -6735,7 +7019,33 @@ impl<'a> Exec<'a> {
                     }
                     continue;
                 }
-                if let MapItem::Hypo { args, order, .. } = item {
+                if let MapItem::Hypo { name, args, order } = item {
+                    if is_hypo_verb(name) {
+                        // the hypothetical row is group-constant (the
+                        // compiler gates the direct arguments): the
+                        // first row's stands, a varying one refuses
+                        let mut h = Vec::with_capacity(args.len());
+                        for a in args {
+                            h.push(self.eval(a)?);
+                        }
+                        let mut k = Vec::with_capacity(order.len());
+                        for key in order {
+                            k.push(self.eval(&key.expr)?);
+                        }
+                        if let Fold::HypoSet { hyp, keyed } = &mut groups[gi].slots[slot_i].1 {
+                            match hyp {
+                                None => *hyp = Some(h),
+                                Some(prev) if *prev == h => {}
+                                _ => {
+                                    return Err(
+                                        "a hypothetical-set argument that varies by row unconverted".into()
+                                    )
+                                }
+                            }
+                            keyed.push(k);
+                        }
+                        continue;
+                    }
                     // the fraction is group-constant (the compiler
                     // gates the direct arguments) - the first row's
                     // stands, a varying one refuses. A NULL fraction
@@ -7086,6 +7396,11 @@ impl<'a> Exec<'a> {
                         let spec = agg.map.iter().find(|(s, _)| *s == slot).map(|(_, m)| m);
                         let Some(MapItem::List { distinct, order, .. }) = spec else { unreachable!("a List fold has its item") };
                         list_result(items, delim, *distinct, order)?
+                    }
+                    Fold::HypoSet { hyp, keyed } => {
+                        let spec = agg.map.iter().find(|(s, _)| *s == slot).map(|(_, m)| m);
+                        let Some(MapItem::Hypo { name, order, .. }) = spec else { unreachable!("a HypoSet fold has its item") };
+                        hypo_result(name, hyp, keyed, order)?
                     }
                     Fold::Pct { frac, vals } => {
                         let spec = agg.map.iter().find(|(s, _)| *s == slot).map(|(_, m)| m);
@@ -9555,6 +9870,58 @@ mod tests {
         )));
         assert!(!expr_has_double_literal(&int));
         assert!(!expr_has_double_literal(&Expr::Null));
+    }
+
+    /// The hypothetical-set finish (slice 73): the rank counts, the
+    /// NULL-is-zero's-peer law under the default placement, the
+    /// empty group's constants and the refusals
+    #[test]
+    fn hypothetical_finish_laws() {
+        use Value::*;
+        let key = |desc: bool, nulls: Option<bool>| SortKey { expr: Expr::Null, desc, nulls };
+        let rows = |xs: &[Option<i64>]| {
+            xs.iter().map(|x| vec![x.map(Int).unwrap_or(Null)]).collect::<Vec<_>>()
+        };
+        let asc = [key(false, None)];
+        let set = || rows(&[Some(10), Some(20), Some(20), Some(40)]);
+        let run = |name: &str, h: Value, k: Vec<Vec<Value>>, o: &[SortKey]| hypo_result(name, Some(vec![h]), k, o);
+        assert_eq!(run("RANK", Int(25), set(), &asc), Ok(Int(4)));
+        assert_eq!(run("DENSE_RANK", Int(25), set(), &asc), Ok(Int(3)));
+        assert_eq!(run("PERCENT_RANK", Int(25), set(), &asc), Ok(Double(0.75)));
+        assert_eq!(run("CUME_DIST", Int(20), set(), &asc), Ok(Double(0.8)));
+        // DESC reverses
+        assert_eq!(run("RANK", Int(25), set(), &[key(true, None)]), Ok(Int(2)));
+        // no rows: the arguments never evaluated
+        assert_eq!(hypo_result("RANK", None, vec![], &asc), Ok(Int(1)));
+        assert_eq!(hypo_result("PERCENT_RANK", None, vec![], &asc), Ok(Double(0.0)));
+        assert_eq!(hypo_result("CUME_DIST", None, vec![], &asc), Ok(Double(1.0)));
+        // a NULL key is the zero's peer under the default placement:
+        // RANK(0) over {300, NULL, 400} is 1, while RANK(-5) is 2 (the
+        // NULL sorts first, the peer of nothing but zero) and so is
+        // RANK(5)
+        let nl = || rows(&[Some(300), None, Some(400)]);
+        assert_eq!(run("RANK", Int(0), nl(), &asc), Ok(Int(1)));
+        assert_eq!(run("RANK", Int(-5), nl(), &asc), Ok(Int(2)));
+        assert_eq!(run("RANK", Int(5), nl(), &asc), Ok(Int(2)));
+        // ...and under NULLS LAST ascending it sits at the far end
+        assert_eq!(run("RANK", Int(0), nl(), &[key(false, Some(false))]), Ok(Int(1)));
+        assert_eq!(run("RANK", Int(500), nl(), &[key(false, Some(false))]), Ok(Int(3)));
+        assert_eq!(run("RANK", Null, nl(), &[key(false, Some(false))]), Ok(Int(3)));
+        // refusals: another family, an all-NULL key beside a value, a
+        // kind this fold does not order
+        assert!(run("RANK", Text("2".into()), set(), &asc).is_err());
+        assert!(run("RANK", Int(1), rows(&[None]), &asc).is_err());
+        assert_eq!(run("RANK", Null, rows(&[None]), &asc), Ok(Int(1)));
+        assert!(run("RANK", Int128(1, 0), set(), &asc).is_err());
+        // the engine casts the argument to the key's type: only an
+        // argument the cast cannot change is placed here
+        assert!(run("CUME_DIST", Scaled(196, -1), set(), &asc).is_err());
+        assert!(run("RANK", Int(100000), set(), &asc).is_err());
+        assert!(run("RANK", Double(19.5), set(), &asc).is_err());
+        assert!(run("RANK", Scaled(250, -1), set(), &asc).is_err());
+        let txt = |xs: &[&str]| xs.iter().map(|x| vec![Text((*x).into())]).collect::<Vec<_>>();
+        assert_eq!(run("RANK", Text("b".into()), txt(&["abc", "b ", "c"]), &asc), Ok(Int(2)));
+        assert!(run("RANK", Text("abcdefgh".into()), txt(&["abc", "b"]), &asc).is_err());
     }
 
     /// The ordered-set finish (slice 72, laws probed P72A-P72N): NULLs

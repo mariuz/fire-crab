@@ -70219,10 +70219,38 @@ fn resolve_agg_src(
                         return None;
                     }
                 }
-                let ae = resolve_expr_sink(a, columns, descs, sink)?;
-                if !matches!(a, RawExpr::Null) && fam(ae.type_of(descs)?) != kf {
-                    return None;
-                }
+                // THE ENGINE CASTS the argument to its key's declared
+                // type (measured on 2182: CUME_DIST(19.6) over a BIGINT
+                // key places 20, RANK(100000) over a SMALLINT is 22003,
+                // a text longer than its key 22001, RANK('20') over a
+                // BIGINT and RANK('2024-02-10') over a DATE convert).
+                // A plain column key has its descriptor here, so the
+                // argument goes through this server's own CAST into it;
+                // an expression key keeps the family rule, narrowed to
+                // an argument of the key's very type
+                let col_target = match k {
+                    RawExpr::Col(name) => find_col(columns, name)
+                        .and_then(|rc| descs.get(rc.field_id as usize))
+                        .filter(|d| d.dtype != dtype::REAL)
+                        .and_then(slot_cast_target),
+                    _ => None,
+                };
+                let ae = match (a, col_target) {
+                    (RawExpr::Null, _) => resolve_expr_sink(a, columns, descs, sink)?,
+                    (_, Some(t)) => resolve_expr_sink(
+                        &RawExpr::Cast(Box::new(a.clone()), t),
+                        columns,
+                        descs,
+                        sink,
+                    )?,
+                    (_, None) => {
+                        let ae = resolve_expr_sink(a, columns, descs, sink)?;
+                        if ae.type_of(descs)? != ke.type_of(descs)? {
+                            return None;
+                        }
+                        ae
+                    }
+                };
                 vals.push(ae);
                 keys.push((ke, *desc, *nulls_first));
             }
@@ -79822,7 +79850,13 @@ fn compute_group(rows: &[Vec<Value>], gitems: &[GItem]) -> Result<Vec<Value>, Ev
                 // the distinct key tuples before it, CUME_DIST the rows
                 // before it or tied with it
                 GItem::Agg(func, AggSrc::Hypo { args, order }, _) if func.is_hypo() => {
-                    let hyp: Vec<Value> = args.iter().map(|a| a.eval(&[])).collect::<Result<_, _>>()?;
+                    // an empty group never evaluates its arguments
+                    // (measured: RANK(1/0) over no rows is 1, not 22012)
+                    let hyp: Vec<Value> = if rows.is_empty() {
+                        args.iter().map(|_| Value::Null).collect()
+                    } else {
+                        args.iter().map(|a| a.eval(&[])).collect::<Result<_, _>>()?
+                    };
                     let mut keyed: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
                     for r in rows {
                         keyed.push(order.iter().map(|(k, ..)| k.eval(r)).collect::<Result<_, _>>()?);
@@ -131245,15 +131279,11 @@ fn exe_select(
     if compiled.calls_user_fn || compiled.outs.len() != cols.len() || compiled.ins.len() != params.len() {
         return decline("compile shape");
     }
-    // A hypothetical-set aggregate (slice 55): the compiler holds the
-    // shape byte-identical, but the BLR executor converts no such
-    // blr_agg_function yet - the interpreter serves the decline.
-    // The ordered-set percentiles (slice 72) ride below: the
-    // executor folds them, refusing what it cannot into the
-    // interpreter's hands
-    if compiled.uses_hypo_agg {
-        return decline("a WITHIN GROUP aggregate");
-    }
+    // The WITHIN GROUP aggregates ride below: the executor folds the
+    // ordered-set percentiles (slice 72) and the hypothetical-set
+    // verbs (slice 73), refusing what it cannot into the
+    // interpreter's hands. (The compiler's uses_hypo_agg /
+    // uses_percentile flags stay as the shapes' markers.)
     // An AT TIME ZONE / AT LOCAL value converted in the executor
     // (slice 70): verb 216 evaluates there, refusing whatever the
     // engine raises for - the interpreter serves the refuse. (The

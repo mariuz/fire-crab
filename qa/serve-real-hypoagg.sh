@@ -141,9 +141,17 @@ rec "5 RECORDED a per-row value: the engine's -104 argmustbe_const_within_group"
     "SELECT RANK(K) WITHIN GROUP (ORDER BY K) RK FROM Y;" \
     'Statement failed, SQLSTATE = 42000|Dynamic SQL Error|-SQL error code = -104|-Argument for RANK function must be constant within each group|' \
     'Statement failed, SQLSTATE = 42000|Dynamic SQL Error|'
-rec "5 RECORDED a text value for an INTEGER key (the engine converts it)" \
-    "SELECT RANK('2') WITHIN GROUP (ORDER BY K) RS FROM Y;" \
-    ' RS|=====================| 3|' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error|'
+# THE ARGUMENT IS CAST TO ITS KEY'S TYPE (slice 73, measured): a column
+# key's descriptor is the cast target, so a text converts, a finer value
+# rounds half away from zero and a value past the key raises
+both "5 a text value for an INTEGER key converts (was RECORDED)" \
+    "SELECT RANK('2') WITHIN GROUP (ORDER BY K) RS FROM Y;"
+both "5 a finer value rounds to its key before it is placed" \
+    "SELECT CUME_DIST(1.5) WITHIN GROUP (ORDER BY K), CUME_DIST(1.4) WITHIN GROUP (ORDER BY K), CUME_DIST(1.5e0) WITHIN GROUP (ORDER BY K) FROM Y;"
+both "5 a value past its key's range raises 22003" \
+    "SELECT RANK(99999999999) WITHIN GROUP (ORDER BY K) FROM Y;"
+both "5 an empty group never evaluates its argument" \
+    "SELECT RANK(1/0) WITHIN GROUP (ORDER BY K) FROM Y WHERE 1 = 0;"
 rec "5 RECORDED a key under a real collation (the engine answers 8 - every row before 'b' - not modelled)" \
     "SELECT RANK('b') WITHIN GROUP (ORDER BY CI) RC FROM S;" \
     ' RC|=====================| 8|' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error|'
