@@ -70,7 +70,12 @@ engine_reads() { # <name>
     check "engine reads $1: the catalog of this server's file is the engine's own" "$(run "127.0.0.1/$REAL:$D/e-$1.fdb" "$CAT")" "$(run "127.0.0.1/$REAL:$D/f-$1.fdb" "$CAT")"
     ran=$((ran + 1))
     local v
-    v=$(sudo -n "$GFIX" -v -full -user "$U" -pas "$P" "$D/f-$1.fdb" 2>&1)
+    # THROUGH THE ENGINE'S SERVER, not as root on the file: the engine
+    # already opens this file for the catalog check above, so the
+    # validation needs no more rights than that - and `sudo -n` turned
+    # every one of these cells into "a password is required" on a box
+    # without passwordless sudo (20 red cells that measured nothing)
+    v=$("$GFIX" -v -full -user "$U" -pas "$P" "127.0.0.1/$REAL:$D/f-$1.fdb" 2>&1)
     if [ -z "$v" ]; then echo "OK   gfix -v -full of this server's $1 is clean"; else echo "FAIL gfix -v -full of this server's $1: $v" | head -5; fail=1; fi
 }
 

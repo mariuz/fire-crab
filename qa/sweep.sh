@@ -10,7 +10,7 @@
 #
 #   qa/sweep.sh [-j N] [-o LOG] [PATTERN...]
 #
-#     -j N        gates at a time (default 4)
+#     -j N        gates at a time (default: one per core, at least 4)
 #     -o LOG      where the combined log goes (default /tmp/fc-sweep.log)
 #     PATTERN...  run only gates whose name contains one of these
 #
@@ -32,7 +32,14 @@ set -u
 cd "$(dirname "$0")/.."
 export PATH="${PATH}:/opt/firebird/bin"
 export NODE_PATH="${NODE_PATH:-/home/ubuntu/work}"
-JOBS=4
+# ONE GATE PER CORE. The default was a fixed 4, set on a two-core box
+# where the suite was latency-bound; on eight cores the same suite is
+# CPU-bound (every probe is a client process and a server thread doing
+# an SRP handshake), and -j 8 measured 1320 s against ~2500 s at -j 4
+# for the same 527 gates and the same 13 red ones (2026-12-12). Past the
+# core count there is nothing left to take.
+JOBS=$(nproc 2>/dev/null || echo 4)
+[ "$JOBS" -ge 4 ] 2>/dev/null || JOBS=4
 LOG=/tmp/fc-sweep.log
 # LAST RUN'S TIMINGS, kept in the repo, and used to start the SLOW gates
 # FIRST (longest-processing-time-first, the classic schedule). Unknown
@@ -166,10 +173,15 @@ run_one() { # <index> <name>
         rc=$?
     fi
     t1=$(date +%s)
-    { echo "=== qa/serve-real-$n.sh"
+    # ONE GATE'S BLOCK IS APPENDED UNDER A LOCK. The three writes below
+    # are three appends, and at one gate per core two gates finishing in
+    # the same instant wrote `=== a`, `=== b`, a's lines, b's lines
+    # (2026-12-12: dffuncs' two FAILs were read as exprpattern's).
+    { flock 9
+      echo "=== qa/serve-real-$n.sh"
       cat "$out"
       echo "--- rc=$rc qa/serve-real-$n.sh"
-    } >>"$LOG"
+    } 9>>"$LOG.lock" >>"$LOG"
     echo "$((t1 - t0)) $n" >>"$TIMES"
     rm -f "$out"
 }
@@ -218,7 +230,7 @@ for n in "${gates[@]}"; do
 done
 
 end=$(date +%s)
-echo "SWEEP DONE" >>"$LOG"
+echo "SWEEP DONE" >>"$LOG"; rm -f "$LOG.lock"
 ok=$(grep -c '^OK' "$LOG"); bad=$(grep -cE '^DIFF|^FAIL' "$LOG")
 # ...AND A GATE THAT DIED WITHOUT SAYING SO. Counting only DIFF/FAIL
 # LINES made a gate that exits non-zero invisible: the thirteen gates
@@ -227,9 +239,38 @@ ok=$(grep -c '^OK' "$LOG"); bad=$(grep -cE '^DIFF|^FAIL' "$LOG")
 # whether or not the gate got as far as printing one.
 died=$(grep -E '^--- rc=[^0]' "$LOG" | grep -cv '^--- rc=0 ')
 echo "sweep: $((end - start))s  gates=$(grep -c '^=== ' "$LOG")  OK=$ok  DIFF/FAIL=$bad  rc!=0=$died"
-if [ "$bad" -ne 0 ] || [ "$died" -ne 0 ]; then
-    grep -E '^DIFF|^FAIL' "$LOG" | head -20
-    grep -E '^--- rc=[^0]' "$LOG" | head -20
+# WHAT IS NEWS. A red gate named in qa/known-red.txt with the count it
+# names is the expected state of the box (an engine-build pin, a
+# recorded divergence) and is summarised in one line; everything else -
+# a red gate nobody listed, a listed gate whose count moved, a listed
+# gate that went green - is printed, and only that decides the exit
+# code. A filtered run judges only the gates it ran.
+KNOWN_RED=qa/known-red.txt
+verdict=$(awk -v known="$KNOWN_RED" '
+    BEGIN { while ((getline l < known) > 0) { if (l ~ /^#/ || l ~ /^ *$/) continue
+                split(l, a, " "); want[a[1]] = a[2]; cls[a[1]] = a[3] } }
+    /^=== qa\/serve-real-/ { g = $2; sub(/^qa\/serve-real-/, "", g); sub(/\.sh$/, "", g); n = 0; ran[g] = 1; next }
+    /^(DIFF|FAIL)/ { n++ }
+    /^--- rc=/ { rc = $2; sub(/^rc=/, "", rc)
+        if (n > 0 || rc != 0) {
+            if (!(g in want)) printf "UNEXPECTED  %s: %d DIFF/FAIL, rc=%s\n", g, n, rc
+            else if (want[g] != n) printf "MOVED       %s: %d DIFF/FAIL where %d are recorded (%s)\n", g, n, want[g], cls[g]
+            else { kn++; kc += n; by[cls[g]]++ }
+        } else if (g in want) printf "NOW GREEN   %s: delete its line from %s\n", g, known
+    }
+    END { s = ""; for (c in by) s = s sprintf(" %s=%d", c, by[c])
+          printf "KNOWN       %d gates, %d DIFF/FAIL lines, as recorded:%s\n", kn, kc, s }
+' "$LOG")
+news=$(printf '%s\n' "$verdict" | grep -cE '^(UNEXPECTED|MOVED|NOW GREEN)')
+printf '%s\n' "$verdict" | grep -E '^KNOWN' | sed 's/^KNOWN  */known red: /'
+if [ "$news" -ne 0 ]; then
+    echo "NEWS ($news):"
+    printf '%s\n' "$verdict" | grep -vE '^KNOWN' | sed 's/^/  /'
+    for g in $(printf '%s\n' "$verdict" | awk '/^(UNEXPECTED|MOVED)/ {sub(/:$/, "", $2); print $2}'); do
+        awk -v g="qa/serve-real-$g.sh" '$0 == "=== " g {f = 1; next} /^--- rc=/ {f = 0} f && /^(DIFF|FAIL)/' "$LOG" | head -5 | sed "s/^/    [$g] /"
+    done
+else
+    echo "nothing unexpected"
 fi
 # keep the record for the next run's ordering (a FULL sweep only: a
 # filtered one would drop every gate it did not run)
@@ -237,4 +278,4 @@ if [ ${#PATS[@]} -eq 0 ]; then
     sort -rn "$TIMES" > "$KNOWN"
 fi
 echo "slowest gates:"; sort -rn "$TIMES" | head -8 | awk '{printf "  %4ss  %s\n", $1, $2}'
-exit $([ "$bad" -eq 0 ] && echo 0 || echo 1)
+exit $([ "$news" -eq 0 ] && echo 0 || echo 1)

@@ -486,7 +486,10 @@ grep -qiE 'Statement failed|error' /tmp/psqlassign-build.log && { echo "FAIL fix
 cp "$ENG" "$FC"; chmod 666 "$FC"
 
 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" > "/tmp/fc-serve-psqlassign-$PORT.log" 2>&1 & srv=$!
-trap 'kill $srv 2>/dev/null; rm -f "$ENG" "$FC"' EXIT
+# the two sides of a cell run at once (different servers, different
+# files - see qa/serve-real-cmpparam.sh): `<engine> >a & <this> >b; wait`
+PT=$(mktemp -d /tmp/psqlassign-pair-XXXXXX)
+trap 'kill $srv 2>/dev/null; rm -f "$ENG" "$FC"; rm -rf "$PT"' EXIT
 i=0; while [ $i -lt 20 ]; do
     kill -0 $srv 2>/dev/null || break
     ( exec 3<>"/dev/tcp/127.0.0.1/$PORT" ) 2>/dev/null && break
@@ -509,7 +512,7 @@ dsc() { printf 'SET SQLDA_DISPLAY ON;\n%s\n' "$2" | timeout 25 "$ISQL" -q -user 
 same() { # <label> <script>
     ran=$((ran + 1))
     local ev fv
-    ev=$(sess "127.0.0.1/$REAL:$ENG" "$2"); fv=$(sess "127.0.0.1/$PORT:$FC" "$2")
+    sess "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & sess "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     if [ -z "$ev" ]; then echo "FAIL $1 - the engine printed nothing"; fail=1
     elif [ "$ev" != "$fv" ]; then
         echo "FAIL $1"; echo "     eng=[$ev]"; echo "     fc =[$fv]"; fail=1
@@ -519,7 +522,7 @@ same() { # <label> <script>
 pin() { # <label> <script> <engine-output>
     ran=$((ran + 1))
     local ev fv
-    ev=$(sess "127.0.0.1/$REAL:$ENG" "$2"); fv=$(sess "127.0.0.1/$PORT:$FC" "$2")
+    sess "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & sess "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     if [ "$ev" != "$3" ]; then echo "FAIL $1 - THE ENGINE ANSWERS [$ev], not the pinned [$3]"; fail=1
     elif [ "$ev" != "$fv" ]; then
         echo "FAIL $1"; echo "     eng=[$ev]"; echo "     fc =[$fv]"; fail=1
@@ -529,7 +532,7 @@ pin() { # <label> <script> <engine-output>
 dsame() { # <label> <select>
     ran=$((ran + 1))
     local ed fd
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ -z "$ed" ]; then echo "FAIL $1 - the engine printed no describe"; fail=1
     elif [ "$ed" != "$fd" ]; then echo "FAIL $1"; echo "     eng=[$ed]"; echo "     fc =[$fd]"; fail=1
     else echo "OK   $1 [$ed]"; fi
@@ -539,7 +542,7 @@ dsame() { # <label> <select>
 refused() { # <label> <script> <engine-output>
     ran=$((ran + 1))
     local ev fv
-    ev=$(sess "127.0.0.1/$REAL:$ENG" "$2"); fv=$(sess "127.0.0.1/$PORT:$FC" "$2")
+    sess "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & sess "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     if [ "$ev" != "$3" ]; then echo "FAIL $1 - THE ENGINE ANSWERS [$ev], not the pinned [$3]"; fail=1
     elif [ "$ev" = "$fv" ]; then echo "FAIL $1 - THIS SERVER NOW ANSWERS; promote the cell"; fail=1
     elif [ "${fv#*Statement failed}" = "$fv" ]; then
@@ -552,7 +555,7 @@ refused() { # <label> <script> <engine-output>
 known() { # <label> <script> <engine-output> <fc-output>
     ran=$((ran + 1))
     local ev fv
-    ev=$(sess "127.0.0.1/$REAL:$ENG" "$2"); fv=$(sess "127.0.0.1/$PORT:$FC" "$2")
+    sess "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & sess "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     if [ "$ev" != "$3" ]; then echo "FAIL $1 - THE ENGINE ANSWERS [$ev], not the pinned [$3]"; fail=1
     elif [ "$ev" = "$fv" ]; then echo "FAIL $1 - THIS SERVER NOW AGREES; promote the cell"; fail=1
     elif [ "$fv" != "$4" ]; then echo "FAIL $1 - this server answers [$fv], not the recorded [$4]"; fail=1

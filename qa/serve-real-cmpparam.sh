@@ -462,6 +462,15 @@ kill -0 $srv 2>/dev/null || { echo "FAIL fcwire is not running - port $PORT alre
 
 fail=0
 ran=0
+# THE TWO SIDES OF A CELL RUN AT ONCE. Every helper below asks the engine
+# and this server the same thing, one after the other, and the two never
+# meet - different servers, different files - so the pair runs together
+# (`<engine> >a & <this server> >b; wait`) and the cell costs one probe's
+# wall clock instead of two. Same probes, same order between cells, same
+# output; the gate went from ~810 s to about half, which also takes it
+# out of reach of the sweep's 900 s per-gate timeout it kept brushing.
+PT=$(mktemp -d /tmp/cmpparam-pair-XXXXXX)
+trap 'kill $srv 2>/dev/null; rm -f "$ENG" "$FC"; rm -rf "$PT"' EXIT
 # a connection that DIES mid-statement (node: *Connection to Firebird
 # server was lost* / ECONNRESET / EPIPE) is a PANIC on the server side,
 # never a refusal: it prints CONN_ERR, and every helper fails LOUDLY on
@@ -489,8 +498,8 @@ dsc() { printf 'SET SQLDA_DISPLAY ON;\n%s;\n' "$2" \
 both() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv ed fd
-    ev=$(run "$REAL" "$ENG" "$2" "$js"); fv=$(run "$PORT" "$FC" "$2" "$js")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    run "$REAL" "$ENG" "$2" "$js" >"$PT/a" & run "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "$ev" = ERR ] && [ "$fv" = ERR ]; then
@@ -510,8 +519,8 @@ both() {
 write() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv ed fd
-    ev=$(run "$REAL" "$ENG" "$2" "$js"); fv=$(run "$PORT" "$FC" "$2" "$js")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    run "$REAL" "$ENG" "$2" "$js" >"$PT/a" & run "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "$ev" = ERR ]; then echo "FAIL $1 - the ENGINE refused the write"; fail=1
@@ -527,8 +536,8 @@ write() {
 desc_differs() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv ed fd
-    ev=$(run "$REAL" "$ENG" "$2" "$js"); fv=$(run "$PORT" "$FC" "$2" "$js")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    run "$REAL" "$ENG" "$2" "$js" >"$PT/a" & run "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "$ev" != "$fv" ]; then
@@ -542,7 +551,7 @@ desc_differs() {
 eng_only() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv
-    ev=$(run "$REAL" "$ENG" "$2" "$js"); fv=$(run "$PORT" "$FC" "$2" "$js")
+    run "$REAL" "$ENG" "$2" "$js" >"$PT/a" & run "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "$ev" = ERR ]; then echo "FAIL $1 - the ENGINE no longer answers; the boundary moved"; fail=1
@@ -552,7 +561,7 @@ eng_only() {
 both_refuse() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv
-    ev=$(run "$REAL" "$ENG" "$2" "$js"); fv=$(run "$PORT" "$FC" "$2" "$js")
+    run "$REAL" "$ENG" "$2" "$js" >"$PT/a" & run "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "$ev" != ERR ]; then echo "FAIL $1 - the ENGINE answered [$ev]"; fail=1
@@ -565,8 +574,8 @@ both_refuse() {
 both_err() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv ed fd
-    ev=$(run "$REAL" "$ENG" "$2" "$js"); fv=$(run "$PORT" "$FC" "$2" "$js")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    run "$REAL" "$ENG" "$2" "$js" >"$PT/a" & run "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ -z "$ed" ]; then
@@ -589,8 +598,8 @@ both_err() {
 eng_raises_fc_refuses() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv ed fd
-    ev=$(run "$REAL" "$ENG" "$2" "$js"); fv=$(run "$PORT" "$FC" "$2" "$js")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    run "$REAL" "$ENG" "$2" "$js" >"$PT/a" & run "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ -z "$ed" ]; then echo "FAIL $1 - the ENGINE did not prepare it; that is a both_refuse cell"; fail=1
@@ -628,8 +637,8 @@ runtx() { local n=0 r; while [ $n -lt 8 ]; do r=$(qtx "$1" "$2" "$3" "$4" "$5")
 dml_rb() {
     ran=$((ran + 1))
     local js="${3:-[]}" rb="${4:-SELECT ID, N FROM T ORDER BY ID}" ev fv ed fd
-    ev=$(runtx "$REAL" "$ENG" "$2" "$js" "$rb"); fv=$(runtx "$PORT" "$FC" "$2" "$js" "$rb")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    runtx "$REAL" "$ENG" "$2" "$js" "$rb" >"$PT/a" & runtx "$PORT" "$FC" "$2" "$js" "$rb" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "${ev#dml=ERR}" != "$ev" ]; then echo "FAIL $1 - the ENGINE refused the DML [$ev]"; fail=1
@@ -648,8 +657,8 @@ dml_rb() {
 dml_rb_desc_differs() {
     ran=$((ran + 1))
     local js="${3:-[]}" rb="${4:-SELECT ID, N FROM T ORDER BY ID}" ev fv ed fd
-    ev=$(runtx "$REAL" "$ENG" "$2" "$js" "$rb"); fv=$(runtx "$PORT" "$FC" "$2" "$js" "$rb")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    runtx "$REAL" "$ENG" "$2" "$js" "$rb" >"$PT/a" & runtx "$PORT" "$FC" "$2" "$js" "$rb" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "${ev#dml=ERR}" != "$ev" ]; then echo "FAIL $1 - the ENGINE refused the DML [$ev]"; fail=1
@@ -672,8 +681,8 @@ dml_rb_desc_differs() {
 dml_rb_both_err() {
     ran=$((ran + 1))
     local js="${3:-[]}" rb="${4:-SELECT ID, N FROM T ORDER BY ID}" ev fv ed fd
-    ev=$(runtx "$REAL" "$ENG" "$2" "$js" "$rb"); fv=$(runtx "$PORT" "$FC" "$2" "$js" "$rb")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    runtx "$REAL" "$ENG" "$2" "$js" "$rb" >"$PT/a" & runtx "$PORT" "$FC" "$2" "$js" "$rb" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "${ev#dml=ERR}" = "$ev" ]; then echo "FAIL $1 - the ENGINE did not raise [$ev]"; fail=1
@@ -726,7 +735,7 @@ qmsg() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 25 node -e '
 err_msg() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv
-    ev=$(qmsg "$REAL" "$ENG" "$2" "$js"); fv=$(qmsg "$PORT" "$FC" "$2" "$js")
+    qmsg "$REAL" "$ENG" "$2" "$js" >"$PT/a" & qmsg "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     case "$fv" in *"server was lost"*|CONN_ERR|"")
         echo "FAIL $1 - THE CONNECTION DIED mid-statement on this server (a panic?) [$fv]"; fail=1; return;; esac
     if [ "${ev#ERR }" = "$ev" ]; then echo "FAIL $1 - the ENGINE did not raise [$ev]"; fail=1
@@ -747,7 +756,7 @@ err_msg() {
 boundary_err() {
     ran=$((ran + 1))
     local js="${3:-[]}" ev fv fd
-    ev=$(qmsg "$REAL" "$ENG" "$2" "$js"); fv=$(qmsg "$PORT" "$FC" "$2" "$js")
+    qmsg "$REAL" "$ENG" "$2" "$js" >"$PT/a" & qmsg "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
     case "$fv" in *"server was lost"*|CONN_ERR|"")
         echo "FAIL $1 - THE CONNECTION DIED on this server (a panic?) [$fv]"; fail=1; return;; esac
@@ -769,7 +778,7 @@ boundary_err() {
 recorded() {
     ran=$((ran + 1))
     local js="${3:-[]}" want="${4:-}" ev fv
-    ev=$(run "$REAL" "$ENG" "$2" "$js"); fv=$(run "$PORT" "$FC" "$2" "$js")
+    run "$REAL" "$ENG" "$2" "$js" >"$PT/a" & run "$PORT" "$FC" "$2" "$js" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "$ev" = "$fv" ]; then echo "FAIL $1 - THIS SERVER NOW AGREES WITH THE ENGINE [$ev]; promote this cell to \`both\`"; fail=1
@@ -785,7 +794,7 @@ recorded() {
 dml_rb_recorded() {
     ran=$((ran + 1))
     local js="${3:-[]}" rb="${4:-SELECT ID, N FROM T ORDER BY ID}" want="${5:-}" ev fv
-    ev=$(runtx "$REAL" "$ENG" "$2" "$js" "$rb"); fv=$(runtx "$PORT" "$FC" "$2" "$js" "$rb")
+    runtx "$REAL" "$ENG" "$2" "$js" "$rb" >"$PT/a" & runtx "$PORT" "$FC" "$2" "$js" "$rb" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ -z "$want" ]; then echo "FAIL $1 - the cell carries NO recorded rows (5th argument); measure them"; fail=1
@@ -815,7 +824,7 @@ reset_rows() {
 dml_rb_eng_only() {
     ran=$((ran + 1))
     local js="${3:-[]}" rb="${4:-SELECT ID, N FROM T ORDER BY ID}" ev fv fd
-    ev=$(runtx "$REAL" "$ENG" "$2" "$js" "$rb"); fv=$(runtx "$PORT" "$FC" "$2" "$js" "$rb"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    runtx "$REAL" "$ENG" "$2" "$js" "$rb" >"$PT/a" & runtx "$PORT" "$FC" "$2" "$js" "$rb" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ "${ev#dml=ERR}" != "$ev" ]; then echo "FAIL $1 - the ENGINE refused the DML [$ev]; the boundary moved"; fail=1
     elif [ -n "$fd" ]; then echo "FAIL $1 - THIS SERVER NOW PREPARES IT [$fd]; promote this cell to dml_rb"; fail=1
@@ -831,8 +840,8 @@ dml_rb_eng_only() {
 dml_rb_both_refuse() {
     ran=$((ran + 1))
     local js="${3:-[]}" rb="${4:-SELECT ID, N FROM T ORDER BY ID}" ev fv ed fd
-    ev=$(runtx "$REAL" "$ENG" "$2" "$js" "$rb"); fv=$(runtx "$PORT" "$FC" "$2" "$js" "$rb")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    runtx "$REAL" "$ENG" "$2" "$js" "$rb" >"$PT/a" & runtx "$PORT" "$FC" "$2" "$js" "$rb" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ -n "$ed" ] || [ "${ev#dml=ERR}" = "$ev" ]; then echo "FAIL $1 - the ENGINE prepared it [$ev]; that is not a both-refuse cell"; fail=1
@@ -850,8 +859,8 @@ dml_rb_both_refuse() {
 dml_rb_eng_raises_fc_refuses() {
     ran=$((ran + 1))
     local js="${3:-[]}" rb="${4:-SELECT ID, N FROM T ORDER BY ID}" ev fv ed fd
-    ev=$(runtx "$REAL" "$ENG" "$2" "$js" "$rb"); fv=$(runtx "$PORT" "$FC" "$2" "$js" "$rb")
-    ed=$(dsc "127.0.0.1/$REAL:$ENG" "$2"); fd=$(dsc "127.0.0.1/$PORT:$FC" "$2")
+    runtx "$REAL" "$ENG" "$2" "$js" "$rb" >"$PT/a" & runtx "$PORT" "$FC" "$2" "$js" "$rb" >"$PT/b"; wait $!; ev=$(<"$PT/a"); fv=$(<"$PT/b")
+    dsc "127.0.0.1/$REAL:$ENG" "$2" >"$PT/a" & dsc "127.0.0.1/$PORT:$FC" "$2" >"$PT/b"; wait $!; ed=$(<"$PT/a"); fd=$(<"$PT/b")
     if [ "$ev" = CONN_ERR ] || [ "$fv" = CONN_ERR ]; then
         echo "FAIL $1 [CONN_ERR - the cell never ran]"; fail=1
     elif [ -z "$ed" ]; then echo "FAIL $1 - the ENGINE did not prepare it; that is a both-refuse cell"; fail=1

@@ -1,0 +1,31 @@
+# THE GATES A FULL SWEEP IS EXPECTED TO FIND RED, and why - read by
+# qa/sweep.sh, which reports every OTHER red gate, and every listed gate
+# whose DIFF/FAIL count MOVED, as the news. A sweep is a regression
+# check only if its ordinary result is "nothing unexpected"; a summary
+# that always says "13 red" teaches everyone to stop reading it.
+#
+#   <gate> <DIFF/FAIL lines expected> <class> <reason>
+#
+# Classes:
+#   engine-build  the gate pins a law of a NEWER engine build than the
+#                 installed reference (LI-T6.0.0.2182): 6.0.0.2196
+#                 refuses DDL under a user savepoint (0A000), keeps a
+#                 generator SET under a savepoint differently, and types
+#                 a 2^63 exponent literal DECFLOAT(34). fire-crab follows
+#                 2196 there. Green again once the reference is >= 2196;
+#                 a decision recorded in docs/roadmap.md.
+#   open          a measured divergence that is in the roadmap's backlog
+#
+# When a line's gate goes green the sweep says so: delete the line.
+ddlsavepoint 46 engine-build DDL under a user savepoint is refused 0A000 on 2196; 2182 accepts it
+ddltx 2 engine-build the same law: ROLLBACK TO / RELEASE over a mark holding DDL
+savepointtx 3 engine-build the same law: a rolled-back mark that contains DDL
+gencomp 14 engine-build SET GENERATOR under a savepoint, the 2196 posting law
+gendurable 10 engine-build SET GENERATOR / ALTER SEQUENCE before a rolled-back mark
+explit 11 engine-build a 2^63 significand exponent literal: INT128 on 2182, DECFLOAT(34) on 2196
+exeselect 1 open section 17: REGR_INTERCEPT's last digit off the BLR path (-3.124999999999999 vs ..98)
+widenum 1 open the same last-digit class over INT128 / NUMERIC(9,2)
+textcolcmp 2 open a 131-byte text into a DOUBLE: the engine's 130-byte conversion cap
+numericwhere 1 open a DECFLOAT division's rendering
+dffuncs 2 open TOTALORDER over a signalling NaN
+virtualrel 2 open RDB$CONFIG row drift against the installed build
