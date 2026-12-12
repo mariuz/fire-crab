@@ -13266,6 +13266,14 @@ impl Predicate {
                 // a numeric column's parameter keeps its wire scale -
                 // num_cmp aligns it against the stored value exactly
                 (ColKind::Numeric, WireParam::Int(v, ws)) => Some(Rhs::Num(*v, *ws)),
+                // ...and so does an INTEGER column's: a native exact value
+                // WITH A FRACTION (9.5 as 95 scale -1) is a question with
+                // an answer - `N = ?` no row, `N > ?` the rows above it -
+                // where "does not match its column" refused it (measured
+                // 2026-12-12 with qa/fbint64.c and qa/fbnative.c; a whole
+                // one, 10.0, always answered). The caller moves a
+                // [Rhs::Num] to the exact path.
+                (ColKind::Int, WireParam::Int(v, ws)) => Some(Rhs::Num(*v, *ws)),
                 // a DECFLOAT column's parameter promotes to decimal128: an
                 // integer/decimal value `v * 10^ws` encodes exactly (the
                 // scale is the exponent), a text value converts by the
@@ -13328,6 +13336,18 @@ impl Predicate {
                 (ColKind::Int | ColKind::Numeric, WireParam::Text(s) | WireParam::TextCs(s, _)) => {
                     match text_number(s) {
                         Some(TextNum::Dec { mantissa, exp }) => {
+                            // PAST INT64 the question still has an answer:
+                            // `W = ?` ['12345678901234567890.1234'] on a
+                            // NUMERIC(38,4) finds its row on the engine,
+                            // and was *numeric value is out of range*
+                            // here. Up to 34 digits decimal128 holds the
+                            // value exactly, and the exact path compares
+                            // a stored INT128 against it.
+                            if i64::try_from(mantissa).is_err() {
+                                if let Some(bits) = wide_text_param_dec(s) {
+                                    return Ok(Some(Rhs::DecFloat34(bits)));
+                                }
+                            }
                             let raw = i64::try_from(mantissa)
                                 .map_err(|_| "numeric value is out of range".to_string())?;
                             let sc = i8::try_from(exp)
@@ -13660,7 +13680,10 @@ impl Predicate {
                         let (kind_v, wide) = kind0.unwide();
                         let short = kind0.short_scale();
                         let kind = &kind_v;
-                        match double_exact_term(args.get(*idx), *fid, *op, kind, wide, short, *mirrored) {
+                        match native_dec_term(args.get(*idx), param_msg_is_native_dec(*idx), *fid, *op, kind)
+                            .map(|t| Ok(Some(t)))
+                            .unwrap_or_else(|| double_exact_term(args.get(*idx), *fid, *op, kind, wide, short, *mirrored))
+                        {
                             Err(e) => return Err(ExecErr::Text(e.to_string())),
                             Ok(Some(t)) => t,
                             Ok(None) => match lenient_param(idx, *fid, *op, kind) {
@@ -13673,7 +13696,7 @@ impl Predicate {
                                 // move the boundary, so the term switches to the
                                 // exact path instead, which [Term::NumCmp]
                                 // documents as covering plain integer columns.
-                                Some(rhs @ Rhs::Num(..)) => Term::NumCmp(*fid, *op, rhs),
+                                Some(rhs @ (Rhs::Num(..) | Rhs::DecFloat34(..))) => Term::NumCmp(*fid, *op, rhs),
                                 Some(rhs) => Term::Cmp(*fid, *op, rhs),
                             },
                             },
@@ -13684,7 +13707,10 @@ impl Predicate {
                         let (kind_v, wide) = kind0.unwide();
                         let short = kind0.short_scale();
                         let kind = &kind_v;
-                        match double_exact_term(args.get(*idx), *fid, *op, kind, wide, short, *mirrored) {
+                        match native_dec_term(args.get(*idx), param_msg_is_native_dec(*idx), *fid, *op, kind)
+                            .map(|t| Ok(Some(t)))
+                            .unwrap_or_else(|| double_exact_term(args.get(*idx), *fid, *op, kind, wide, short, *mirrored))
+                        {
                             Err(e) => return Err(ExecErr::Text(e.to_string())),
                             Ok(Some(t)) => t,
                             Ok(None) => match decfloat_param_term(args.get(*idx), *fid, *op, kind)
@@ -39130,6 +39156,14 @@ enum PSlot {
     Time,
     /// blr_bool: 1 value byte + 3 pad (xdr_datum sends the byte FIRST)
     Bool,
+    /// blr_dec64: the 8 bytes of a Decimal64, most significant first
+    /// (`xdr_dec64` is one `xdr_decfloat_hyper`)
+    Dec64,
+    /// blr_dec128: 16 bytes, the high hyper first (`xdr_dec128`)
+    Dec128,
+    /// blr_int128 with its scale: 16 bytes, the high hyper first
+    /// (`xdr_int128`)
+    Int128(i8),
 }
 
 /// Parse the client's input-message BLR from op_execute:
@@ -39207,7 +39241,23 @@ fn parse_param_blr(b: &[u8]) -> Option<Vec<PSlot>> {
                 i += 4;
                 PSlot::Blob
             }
-            _ => return None, // int128, decfloat, tz: not bindable
+            // A CLIENT THAT BINDS THE DESCRIBED TYPE. This server describes
+            // a DECFLOAT / INT128 parameter as what it is, and a driver
+            // that believes the describe sends the value in that type's
+            // own layout (node-firebird from 2.27, fbclient always) where
+            // an older one sent text. Until 2026-12-12 these three fell
+            // to the `None` below, and `None` DROPS THE CONNECTION - the
+            // message length is unknowable - so `WHERE D34 = ?` bound 1.1
+            // was `read ECONNRESET` (four gates red under the newer
+            // driver; `qa/serve-real-dfnativebind.sh`).
+            24 => PSlot::Dec64,
+            25 => PSlot::Dec128,
+            26 => {
+                let scale = *b.get(i)? as i8;
+                i += 1;
+                PSlot::Int128(scale)
+            }
+            _ => return None, // tz: not bindable
         };
         if field % 2 == 0 {
             slots.push(slot);
@@ -39311,9 +39361,55 @@ fn read_param_message(
                 let raw = quad_wire(&read_n(s, dec, 8)?).to_vec();
                 WireParam::BlobId(raw.try_into().unwrap())
             }
+            // THE VALUE ARRIVES AS ITS EXACT DECIMAL TEXT: the spelling
+            // an older driver sent for the same parameter, so every law
+            // the text bind already follows (rounding into DECFLOAT(16),
+            // a comparison's cohort, the store's range checks) is the
+            // one law for both drivers. decToString's text reads back to
+            // the same bits; an INT128 is its digits with the scale's
+            // point.
+            PSlot::Dec64 => {
+                let raw = read_n(s, dec, 8)?;
+                let d = fire_crab_ods::decfloat::decode_dec64(u64::from_be_bytes(raw.try_into().unwrap()));
+                WireParam::Text(fire_crab_ods::decfloat::to_string(&d))
+            }
+            PSlot::Dec128 => {
+                let raw = read_n(s, dec, 16)?;
+                let d = fire_crab_ods::decfloat::decode_dec128(u128::from_be_bytes(raw.try_into().unwrap()));
+                WireParam::Text(fire_crab_ods::decfloat::to_string(&d))
+            }
+            // ...and an INT128 that an INT64 holds IS the native INT64
+            // bind, scale and all - the shape every exact law here was
+            // already measured on (`qa/fbint64.c`). Past it, its exact
+            // text, as an older driver sent it.
+            PSlot::Int128(scale) => {
+                let raw = read_n(s, dec, 16)?;
+                let v = i128::from_be_bytes(raw.try_into().unwrap());
+                match i64::try_from(v) {
+                    Ok(small) => WireParam::Int(small, *scale),
+                    Err(_) => WireParam::Text(int128_param_text(v, *scale)),
+                }
+            }
         });
     }
     Ok(out)
+}
+
+/// An INT128 parameter's value as decimal text: the digits, the scale's
+/// point (a negative scale) or its zeros (a positive one).
+fn int128_param_text(v: i128, scale: i8) -> String {
+    let neg = v < 0;
+    let mut digits = v.unsigned_abs().to_string();
+    if scale > 0 {
+        digits.push_str(&"0".repeat(scale as usize));
+    } else if scale < 0 {
+        let frac = (-(scale as i32)) as usize;
+        if digits.len() <= frac {
+            digits = format!("{:0>w$}", digits, w = frac + 1);
+        }
+        digits.insert(digits.len() - frac, '.');
+    }
+    if neg { format!("-{digits}") } else { digits }
 }
 
 /// One field of the client's declared OUTPUT-message BLR: only the text
@@ -83899,6 +83995,25 @@ fn note_param_message_widths(slots: &[PSlot]) {
     LONG_MSG_SLOTS.with(|w| {
         *w.borrow_mut() = slots.iter().map(|s| matches!(s, PSlot::Int32(_))).collect();
     });
+    NATIVE_DEC_SLOTS.with(|w| {
+        *w.borrow_mut() = slots.iter().map(|s| matches!(s, PSlot::Dec64 | PSlot::Dec128)).collect();
+    });
+}
+
+thread_local! {
+    /// Which slots of the client's CURRENT input message arrived as a
+    /// DECFLOAT in its own layout ([PSlot::Dec64] / [PSlot::Dec128]).
+    /// Such a value travels on as its exact text ([read_param_message]),
+    /// and the ONE thing the text cannot say is that it never was one:
+    /// a DECFLOAT message compares AS A DECFLOAT whatever the slot was
+    /// described as ([native_dec_term]), where a text converts to the
+    /// slot's type first.
+    static NATIVE_DEC_SLOTS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Did slot `i` of the current input message arrive as a native DECFLOAT?
+fn param_msg_is_native_dec(i: usize) -> bool {
+    NATIVE_DEC_SLOTS.with(|w| w.borrow().get(i).copied().unwrap_or(false))
 }
 
 /// Did slot `i` of the current input message arrive as a 4-byte integer?
@@ -100292,6 +100407,58 @@ fn decfloat_param_term(arg: Option<&WireParam>, fid: usize, op: Cmp, kind: &ColK
         WireParam::Int(v, ws) if !*wide => {
             let bits = fire_crab_ods::decfloat::encode_dec128(*v < 0, (*v as i128).unsigned_abs(), *ws as i32);
             Some(Term::NumCmp(fid, op, Rhs::DecFloat34(narrow_dec16_bind(bits))))
+        }
+        _ => None,
+    }
+}
+
+/// A text parameter's exact value as decimal128 bits, when it is a plain
+/// finite number of at most 34 significant digits - the widening
+/// [Predicate::bind] takes for a value past INT64. None = not exact
+/// there (more digits, a special, not a number), and the caller's own
+/// refusal stands.
+fn wide_text_param_dec(s: &str) -> Option<u128> {
+    use fire_crab_ods::decfloat::{self as df, Dec};
+    let t = s.trim_matches(' ');
+    let digits = t.bytes().filter(|b| b.is_ascii_digit()).count();
+    if digits > 34 || t.bytes().any(|b| !(b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+'))) {
+        return None;
+    }
+    let bits = text_to_dec128(t)?;
+    matches!(df::decode_dec128(bits), Dec::Finite { .. }).then_some(bits)
+}
+
+/// A DECFLOAT MESSAGE COMPARES AS A DECFLOAT - whatever the slot was
+/// described as. The parameter's value keeps the type the client bound
+/// it in, and the column promotes to it, exactly as against a DECFLOAT
+/// literal. Measured 2026-12-12 through `qa/fbnative.c`, the same value
+/// bound as text beside it:
+///
+/// ```text
+/// N INTEGER = ?      dec34 9.5                 no row
+/// D16 = ?            dec34 12345678901234565   no row   (text: narrowed, the ..57E+1 row)
+/// D16 = ?            dec34 12345678901234570   the 1234567890123457E+1 row
+/// D16 < ?            dec16 Infinity            every finite row   (text: conversion error)
+/// N < ?              dec34 Infinity            every row
+/// Q NUMERIC(18,4) = ? dec34 1.50004            no row
+/// ```
+///
+/// So nothing is narrowed and nothing is refused: the term is the one a
+/// DECFLOAT literal gets. It is [double_exact_term]'s law for the other
+/// inexact message type. The value arrives as its exact text with the
+/// slot marked ([NATIVE_DEC_SLOTS]); a TEXT column is not taken here (the
+/// engine converts each row to DECFLOAT and raises on the first that
+/// does not convert - recorded in `qa/serve-real-dfnativebind.sh`).
+fn native_dec_term(arg: Option<&WireParam>, native: bool, fid: usize, op: Cmp, kind: &ColKind) -> Option<Term> {
+    if !native {
+        return None;
+    }
+    let (WireParam::Text(s) | WireParam::TextCs(s, _)) = arg? else {
+        return None;
+    };
+    match kind {
+        ColKind::Int | ColKind::Numeric | ColKind::Approx | ColKind::DecFloat { .. } => {
+            Some(Term::NumCmp(fid, op, Rhs::DecFloat34(text_to_dec128(s)?)))
         }
         _ => None,
     }
@@ -150869,8 +151036,13 @@ mod tests {
             parse_param_blr(&[5u8, 2, 4, 0, 4, 0, 17, 0, 0, 0, 0, 7, 0, 17, 1, 0, 4, 0, 7, 0, 255, 76]),
             Some(vec![PSlot::Blob, PSlot::Blob])
         );
-        // an undecodable dtype (blr_int128 = 26) still refuses the whole BLR
-        assert!(parse_param_blr(&[5u8, 2, 4, 0, 2, 0, 26, 0, 7, 0, 255, 76]).is_none());
+        // blr_int128 (26) is a slot since 2026-12-12; an undecodable dtype
+        // (blr_timestamp_tz = 29) still refuses the whole BLR
+        assert_eq!(
+            parse_param_blr(&[5u8, 2, 4, 0, 2, 0, 26, 0, 7, 0, 255, 76]),
+            Some(vec![PSlot::Int128(0)])
+        );
+        assert!(parse_param_blr(&[5u8, 2, 4, 0, 2, 0, 29, 7, 0, 255, 76]).is_none());
         // odd field count is not pairs
         assert!(parse_param_blr(&[5u8, 2, 4, 0, 1, 0, 8, 0, 255, 76]).is_none());
     }
@@ -151014,10 +151186,12 @@ mod tests {
                 Value::Text("x".into()),
             ])
             .unwrap());
-        // scaled wire integers do not bind into scale-0 comparisons
+        // a scaled wire integer against a scale-0 column binds and
+        // compares exactly (0.42 is no integer's equal) - it refused
+        // until 2026-12-12, where the engine answers
         assert!(p
             .bind(&[WireParam::Int(42, -2), WireParam::Text("x".into())])
-            .is_err());
+            .is_ok());
     }
 
     #[test]
@@ -165124,6 +165298,34 @@ mod computed_wide_types {
         assert_eq!(split_pattern_zone("10:20:30", ExpectTemporal::Timestamp), None);
         // a DATE never splits one at all
         assert_eq!(split_pattern_zone("2020-01-15 zz", ExpectTemporal::Date), None);
+    }
+
+    /// A client that binds the DESCRIBED type sends a DECFLOAT / INT128
+    /// parameter in that type's own layout. Until 2026-12-12 the three
+    /// dtypes fell out of [parse_param_blr] as `None`, which drops the
+    /// connection (`qa/serve-real-dfnativebind.sh` holds the live half).
+    #[test]
+    fn a_native_decfloat_or_int128_slot_is_a_slot_not_a_dropped_connection() {
+        // version5, begin, message 0, 6 fields: dec128, dec64, int128
+        // scale -2, each with its null short
+        let blr = [5u8, 2, 4, 0, 6, 0, 25, 7, 0, 24, 7, 0, 26, 0xFE, 7, 0];
+        assert_eq!(
+            parse_param_blr(&blr),
+            Some(vec![PSlot::Dec128, PSlot::Dec64, PSlot::Int128(-2)])
+        );
+        // a time-zone slot is still not bindable
+        assert_eq!(parse_param_blr(&[5u8, 2, 4, 0, 2, 0, 29, 7, 0]), None);
+        assert_eq!(int128_param_text(12345, -2), "123.45");
+        assert_eq!(int128_param_text(-5, -3), "-0.005");
+        assert_eq!(int128_param_text(30, -2), "0.30");
+        assert_eq!(int128_param_text(7, 2), "700");
+        assert_eq!(int128_param_text(i128::MIN, 0), "-170141183460469231731687303715884105728");
+        // the text a DECFLOAT travels on as reads back to the same bits
+        for t in ["1.100", "-0", "1E+400", "Infinity", "-Infinity", "NaN", "0.3", "1.234567890123456789012345678901234E-6000"] {
+            let bits = text_to_dec128(t).unwrap();
+            let back = fire_crab_ods::decfloat::to_string(&fire_crab_ods::decfloat::decode_dec128(bits));
+            assert_eq!(text_to_dec128(&back), Some(bits), "{t} -> {back}");
+        }
     }
 
     /// A STRING LITERAL AGAINST A DECFLOAT COLUMN has its OWN grammar -

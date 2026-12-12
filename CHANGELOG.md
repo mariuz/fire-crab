@@ -13,6 +13,32 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — a parameter bound in its own type
+
+### Fixed
+- **A natively bound DECFLOAT or INT128 parameter dropped the
+  connection.** The input-message parser knew neither `blr_dec64`,
+  `blr_dec128` nor `blr_int128`; an unknown dtype there is a dropped
+  connection, because the message length is unknowable. A client that
+  binds the described type (fbclient always, node-firebird from 2.27)
+  got `ECONNRESET` on `WHERE D34 = ?`. The three are slots now.
+- **A DECFLOAT message compares as a DECFLOAT**, whatever the slot was
+  described as - the engine's law, measured: `D16 = ?` bound the
+  decimal128 12345678901234565 finds no row (its TEXT is narrowed to 16
+  digits and finds one), `D16 < ?` bound Infinity answers every finite
+  row (the text is a conversion error), `N = ?` bound 9.5 finds nothing
+  and `N > ?` orders.
+- **A value past INT64 against a NUMERIC(38,s) column** - `W = ?`
+  bound `'12345678901234567890.1234'`, as text or as an INT128 - was
+  *numeric value is out of range*; it compares exactly now.
+- **A native exact value with a fraction against an INTEGER column**
+  (95 scale -1) was *Dynamic SQL Error*; it compares exactly now.
+
+### Added
+- `qa/serve-real-dfnativebind.sh` (82 cells) and `qa/fbnative.c`, a
+  rig that binds one parameter as SQL_DEC34 / SQL_DEC16 / SQL_INT128
+  through fbclient, its bytes taken from the reference engine.
+
 ## 2026-12-12 — a trigger that moves a key
 
 ### Fixed

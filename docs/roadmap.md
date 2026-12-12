@@ -228,18 +228,31 @@ struck in the ledger's closing section.
 - **[live]** `WHERE E.N = 'x' OR T.ID = 1` over a LEFT join swallows the
   engine's 22018 (answers the row and ends cleanly).
 
-- **[HIGH, live] a client that binds DECFLOAT natively is dropped.**
-  The gates run on node-firebird 2.17.1, which sends a DECFLOAT `?` as
-  text. Under **node-firebird 2.27.0** (it describes and binds
-  DECFLOAT / INT128 itself) a full sweep finds four gates newly red,
-  all on a DECFLOAT parameter: `dfparambind` 89 cells, `slottype` 10,
-  `numericwhere` 9, `dfparam16` 2 - the engine answers
-  (`? / 3` → 3.333..., `D34 = ?` → its row), this server answers an
-  error or **resets the connection** (`read ECONNRESET`). Every other
-  gate (523) is unchanged under the newer driver. The QA client stays at
-  2.17.1 until this is fixed (`NODE_PATH=<a 2.27 install> qa/sweep.sh
-  dfparam slottype numericwhere` reproduces it); then the driver moves
-  and the DECFLOAT-through-node bullet below is re-measured.
+- ~~a client that binds DECFLOAT natively is dropped~~ - **closed
+  2026-12-12** (`qa/serve-real-dfnativebind.sh`, 82 cells, through
+  fbclient with `qa/fbnative.c` - no newer node driver needed). The
+  input-message parser knew neither `blr_dec64`, `blr_dec128` nor
+  `blr_int128`, and an unknown dtype there drops the connection. They
+  are slots now, and a DECFLOAT message compares AS A DECFLOAT whatever
+  the slot was described as (the measured law: no narrowing to
+  DECFLOAT(16), an Infinity is a value). The four gates that were red
+  under node-firebird 2.27.0, re-run under it on the fixed binary, are
+  back to their recorded state (455 cells agree; `numericwhere` keeps
+  its one recorded line). Left, each pinned in the gate:
+  - **[live]** a DECFLOAT message against a TEXT column compares as text
+    here; the engine converts each row to DECFLOAT and raises at the
+    first that does not convert.
+  - **[live]** a DECFLOAT message stored into an INTEGER it does not fit
+    (1e20, Infinity) is refused with a bare `Dynamic SQL Error` (the
+    engine: *Decimal float invalid operation*).
+  - **[MEDIUM, live] the client's OUTPUT type is ignored for a non-text
+    column.** A client that asks for a BIGINT column as a 4-byte LONG
+    (legacy `XSQLDA` coercion: `qa/fbint64.c` reading `COUNT(*)`) is
+    sent 8 bytes and loses the stream - *Error reading data from the
+    connection*. The engine converts to the requested type.
+  - the QA client can move to node-firebird 2.27 now; that is a full
+    sweep under it and a re-measure of the DECFLOAT-through-node bullet
+    below, not done yet.
 
 ### Wrong answers and wrong writes (this server is the wrong side) - fix these first
 

@@ -17,8 +17,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 - [ ] **P1** Typed lock series, `-w` cycles, `PIO_open` locking, a multi-process lock table.
 - [ ] **P1** Page cache eviction; background / cooperative GC.
 - [ ] **P2** The wrong answers of the 2026-12-12 re-measure, in the roadmap's order - first the two that WRITE:
-  - [ ] a natively bound DECFLOAT parameter (node-firebird >= 2.27) errors or RESETS THE CONNECTION - four gates
-        red under the newer driver; the QA client stays at 2.17.1 until fixed;
+  - [x] a natively bound DECFLOAT / INT128 parameter RESET THE CONNECTION - `qa/serve-real-dfnativebind.sh`
+        (2026-12-12);
+  - [ ] the client's OUTPUT type is ignored for a non-text column (a BIGINT asked for as a LONG loses the stream);
+  - [ ] move the QA client to node-firebird 2.27: a full sweep under it first;
   - [x] an invariant that raises beside an indexable branch (`WHERE ID > 0 OR 1/0 > 0`) and an IN list's
         unevaluated items (`1 IN (1, 1/0)`) - the engine's open-time laws, `qa/serve-real-condstream.sh`
         (2026-12-12). Left: the same behind a view or a derived table;
@@ -78,3 +80,18 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 - [ ] The engine's `pthread_mutex_trylock failed. Error code 22` under parallel sweeps (2026-10-02 .. 10-04) did
       not recur in the two `-j 8` sweeps of 2026-12-12; `qa/sweep.sh` still probes the engine before and after.
 - [ ] `serve-real-gbakverbose.sh`: an intermittent engine-side gbak service failure under load (sweeps 65, 66).
+- [ ] **Research and test: an embedded reference side for the sweep** (asked 2026-12-12). Every gate asks the
+      engine through its server on 3050, one `isql` process and one TCP attach per cell. The idea: ask the
+      reference in-process instead - fbclient loading the `engine14` provider (a bare file path as the
+      database), through `fb-cpp` or another driver with an embedded mode - and skip the network on that
+      half. To find out before building anything:
+      - *is it faster at all?* Time one gate's engine half three ways: `isql` over TCP (today), `isql`
+        embedded, one long-lived embedded process answering every cell. The process spawn and the attach
+        may cost more than the socket; then the win is a persistent runner, embedded or not.
+      - *is it the same engine?* Embedded opens the file itself: no server, so no shared cache with the
+        gates that also attach over 3050, an exclusive lock under a SuperServer that holds the file, and
+        file ownership (the fixtures belong to the `firebird` user; this box has no passwordless `sudo`).
+        The cells that test the WIRE (describe, message layout, batches, events, services) cannot move.
+      - *only half of it.* fire-crab is reached through `fcwire`; its half skips the network only when a
+        gate can call the crates in-process, which is the BLR batteries' shape already.
+      A measured answer goes in `docs/roadmap.md` under "How this is gated"; no gate changes before it.
