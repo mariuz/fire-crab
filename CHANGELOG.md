@@ -13,6 +13,47 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — what the engine evaluates at open
+
+### Fixed
+- **WRONG WRITE: an invariant that raises beside an indexed branch.**
+  `WHERE ID > 0 OR 1/0 > 0` on a primary key is 22012 on the engine;
+  here the row walk short-circuited at `ID > 0` for every row and the
+  statement answered - and UPDATED and DELETED - all of them. The law
+  is the engine's ConditionalStream (`Optimizer::generateRetrieval`,
+  `Retrieval::matchBoolean`): a conjunct whose alternatives are all
+  either indexed or row-independent is retrieved as `PLAN (T NATURAL,
+  T INDEX (..))` and the invariant part is evaluated once, AT OPEN, to
+  choose - so it raises before any row. Followed exactly, from the
+  source and 60 probes: no index under the other branch means no
+  inversion and a per-row OR; an unconditional inversion beside it
+  wins and the conditional one is dropped; of two conditional
+  conjuncts the first written is kept; the condition stops at its
+  first TRUE (`Predicate::conditional_open`).
+- **WRONG ANSWER: an IN list is evaluated whole.** `1 IN (1, 1/0)`,
+  `B IN (100, 1/0)` and `ID IN (1, 1/Z)` raise on the engine
+  (`InListBoolNode::execute` builds its lookup from every item); the
+  OR this server desugars the list into stopped at the first match.
+  Both condition grammars now touch every item that can raise, and
+  `exe`'s `blr_in_list` evaluates all of them.
+- **The BLR route declines an OR or IN list that no row reached**
+  (`exe::run_tracking_or_in`): `exe` evaluates both operands per row,
+  so any row raises what the engine raises, but over an EMPTY table
+  nothing evaluated and the route answered no rows where the engine
+  raises at open.
+
+### Guarded / recorded
+- Behind a view or a derived table the retrieval's keys are not in
+  hand: `SELECT ID FROM (SELECT ID FROM T) X WHERE ID = 1 OR 1/0 > 0`
+  still answers (engine 22012). Recorded in the gate's section 6 with
+  the bitmap-OR candidate law.
+
+### QA
+- `qa/serve-real-condstream.sh`, 56 cells, with `raises` / `answers`
+  checks that fail when the ENGINE's side is not what the cell is
+  about - a cell whose point is a raise cannot pass because both
+  sides answered. 31 of its cells fail on the previous binary.
+
 ## 2026-12-12 — the hypothetical-set ranks in exe; the sweep halved; the roadmap rebuilt
 
 ### Converted

@@ -8167,11 +8167,14 @@ impl<'a> Exec<'a> {
                     _ => None,
                 }
             }
-            Bool::Or(l, r) => match (self.bool_eval(l)?, self.bool_eval(r)?) {
+            Bool::Or(l, r) => {
+                or_in_reached(b);
+                match (self.bool_eval(l)?, self.bool_eval(r)?) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
                 (Some(false), Some(false)) => Some(false),
                 _ => None,
-            },
+                }
+            }
             Bool::Not(inner) => self.bool_eval(inner)?.map(|v| !v),
             Bool::Missing(e) => {
                 Some(matches!(self.eval(e)?, Value::Null))
@@ -8181,15 +8184,21 @@ impl<'a> Exec<'a> {
                 if matches!(lv, Value::Null) {
                     return Ok(None);
                 }
+                // EVERY ITEM IS EVALUATED before the list answers
+                // (InListBoolNode::execute builds its lookup from the
+                // whole list): `1 IN (1, 1/0)` raises, it does not stop
+                // at the first match. A NULL operand skips the list.
+                or_in_reached(b);
                 let mut unknown = false;
+                let mut found = false;
                 for item in list {
                     match value_cmp(&lv, &self.eval(item)?) {
-                        Some(std::cmp::Ordering::Equal) => return Ok(Some(true)),
+                        Some(std::cmp::Ordering::Equal) => found = true,
                         None => unknown = true,
                         _ => {}
                     }
                 }
-                if unknown { None } else { Some(false) }
+                if found { Some(true) } else if unknown { None } else { Some(false) }
             }
             Bool::Between(v, lo, hi) => {
                 let vv = self.eval(v)?;
@@ -8641,6 +8650,46 @@ pub struct Shape {
     /// procedure counting `U COLLATE UNICODE_CI = 'a'` over 'a', 'A' answers
     /// 2 there and answered 1 here; its ORDER BY answered 3 1 2 for 3 2 1
     pub collated_cast: bool,
+    /// every OR and IN-list node of the request, by address
+    /// ([run_tracking_or_in] compares them with the ones a run reached)
+    pub or_in_nodes: Vec<usize>,
+}
+
+thread_local! {
+    /// The OR / IN-list nodes the current run evaluated, while a caller
+    /// tracks them ([run_tracking_or_in]); `None` otherwise.
+    static OR_IN_SEEN: std::cell::RefCell<Option<std::collections::HashSet<usize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` and say whether EVERY OR and IN-list node of `req` was
+/// evaluated at least once.
+///
+/// The engine does not always wait for a row: an OR with an invariant
+/// branch beside an indexed one is a ConditionalStream whose condition
+/// is evaluated AT OPEN, and an IN list builds its lookup from every
+/// item - so `WHERE ID = 1 OR 1/0 > 0` and `WHERE 1 IN (1, 1/0)` raise
+/// over an EMPTY table. This executor evaluates both operands of every
+/// OR and every item of every list per row (so any row that reaches the
+/// node raises what the engine raises), but a node NO ROW REACHED was
+/// never evaluated at all. The caller that must answer as the engine
+/// does - the SELECT route - declines such a run to the interpreter,
+/// which has the open-time laws. A stored procedure's run is not
+/// tracked: a branch not taken is not a predicate not opened.
+pub fn run_tracking_or_in<T>(req: &Request, f: impl FnOnce() -> T) -> (T, bool) {
+    let prev = OR_IN_SEEN.with(|s| s.replace(Some(Default::default())));
+    let out = f();
+    let seen = OR_IN_SEEN.with(|s| s.replace(prev)).unwrap_or_default();
+    let all = shape(req).or_in_nodes.iter().all(|n| seen.contains(n));
+    (out, all)
+}
+
+fn or_in_reached(b: &Bool) {
+    OR_IN_SEEN.with(|s| {
+        if let Some(set) = s.borrow_mut().as_mut() {
+            set.insert(b as *const Bool as usize);
+        }
+    });
 }
 
 pub fn shape(req: &Request) -> Shape {
@@ -8656,6 +8705,7 @@ pub fn shape(req: &Request) -> Shape {
         octets: bool,
         codepage_cast: bool,
         collated_cast: bool,
+        or_in: Vec<usize>,
     }
     impl W {
         fn pair(&mut self, a: &Expr, b: &Expr) {
@@ -8735,10 +8785,18 @@ pub fn shape(req: &Request) -> Shape {
                     self.pair(x, y)
                 }
                 Bool::Cmp(_, x, y) => self.pair(x, y),
-                Bool::And(x, y) | Bool::Or(x, y) => { self.boolean(x); self.boolean(y) }
+                Bool::And(x, y) => { self.boolean(x); self.boolean(y) }
+                Bool::Or(x, y) => {
+                    self.or_in.push(b as *const Bool as usize);
+                    self.boolean(x);
+                    self.boolean(y)
+                }
                 Bool::Not(x) => self.boolean(x),
                 Bool::Missing(x) => self.expr(x),
-                Bool::InList(x, v) => v.iter().for_each(|y| self.pair(x, y)),
+                Bool::InList(x, v) => {
+                    self.or_in.push(b as *const Bool as usize);
+                    v.iter().for_each(|y| self.pair(x, y))
+                }
                 Bool::Between(x, lo, hi) => { self.pair(x, lo); self.pair(x, hi) }
                 Bool::Any(r) | Bool::UniqueRse(r) => self.rse(r),
                 Bool::Quantified { rse, .. } => self.rse(rse),
@@ -8811,7 +8869,7 @@ pub fn shape(req: &Request) -> Shape {
     }
     let mut w = W::default();
     w.stmt(&req.body);
-    let W { ctx, cmps, negates, fields, row_window, pattern, text_coalesce, octets, codepage_cast, collated_cast } = w;
+    let W { ctx, cmps, negates, fields, row_window, pattern, text_coalesce, octets, codepage_cast, collated_cast, or_in } = w;
     let rel = |c: u8| ctx.get(&c).cloned().unwrap_or_default();
     Shape {
         text_cmps: cmps.into_iter().map(|(c, f, t)| (rel(c), f, t)).collect(),
@@ -8823,6 +8881,7 @@ pub fn shape(req: &Request) -> Shape {
         octet_length: octets,
         codepage_cast,
         collated_cast,
+        or_in_nodes: or_in,
     }
 }
 

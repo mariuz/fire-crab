@@ -14148,6 +14148,7 @@ impl Predicate {
             return Ok(Predicate::empty());
         }
         if strip.is_empty() {
+            bound.conditional_open()?;
             bound.key_conversion()?;
             return Ok(bound);
         }
@@ -14171,8 +14172,152 @@ impl Predicate {
         let mut stripped = Predicate::tagged(groups, tags);
         stripped.keys = keys;
         stripped.keys_known = keys_known;
+        stripped.conditional_open()?;
         stripped.key_conversion()?;
         Ok(stripped)
+    }
+
+    /// What the optimizer can match to an index segment: a bound on a
+    /// keyed column, or IS NULL ([Predicate::key_conversion] and
+    /// [Predicate::conditional_open] both decide by it).
+    fn key_matched(&self, t: &Term) -> Option<(usize, Option<Cmp>)> {
+            match t {
+            Term::Cmp(fid, cmp, _)
+            | Term::NumCmp(fid, cmp, _)
+            | Term::CmpConvErr(fid, cmp, ..)
+                if self.keys.contains(fid) && !matches!(cmp, Cmp::Ne) =>
+            {
+                Some((*fid, Some(*cmp)))
+            }
+            Term::IsNull(fid) if self.keys.contains(fid) => Some((*fid, None)),
+            // A BOUND DOUBLE against a keyed column is a segment
+            // writer too - it arrives as an [Term::ExprCond] rather
+            // than a `Term::Cmp` ([double_exact_term]), and the
+            // optimizer that decides this timing does not care which
+            // shape this server chose. Measured on an EMPTY table
+            // with an indexed INTEGER K: `K = 'zz' OR K = ?` [2.5]
+            // RAISES 22018 on the engine and `K = 'zz' AND K = ?`
+            // answers none, so the double is the last writer that
+            // never raises - exactly the literal `K = 'zz' AND
+            // K = 2.5e0` law, which the same line fixes (the literal
+            // twins were a pre-existing DIFF: the engine raises on the
+            // OR and answers none on the AND, this server did the
+            // reverse). BIGINT and NUMERIC keys behave the same.
+            Term::ExprCond(c) => match c.as_ref() {
+                Cond2::Cmp(a, cmp, b) if !matches!(*cmp, Cmp::Ne) => {
+                    let dbl = |e: &Expr| match e {
+                        Expr::Double(_) => true,
+                        Expr::Cast(x, CastTarget::Approx, _) => {
+                            matches!(**x, Expr::Double(_))
+                        }
+                        _ => false,
+                    };
+                    match (a.as_ref(), b.as_ref()) {
+                        (Expr::Col(fid), r) if dbl(r) && self.keys.contains(fid) => {
+                            Some((*fid, Some(*cmp)))
+                        }
+                        (l, Expr::Col(fid)) if dbl(l) && self.keys.contains(fid) => {
+                            Some((*fid, Some(mirror_cmp(*cmp))))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// THE ENGINE'S ConditionalStream (`Optimizer::generateRetrieval`,
+    /// `Retrieval::matchBoolean`'s OR arm). A conjunct `X OR C` whose
+    /// `X` alternatives all reach an index and whose `C` alternatives
+    /// need no row of this relation is retrieved as TWO streams - a
+    /// full scan and the index scan, `PLAN (T NATURAL, T INDEX (..))` -
+    /// and `C` is evaluated ONCE, AT OPEN, to pick one. So `C` raises
+    /// there, before any row and whatever the rows hold:
+    /// `WHERE ID > 0 OR 1/0 > 0` on a primary key is 22012 on the
+    /// engine, where the per-row walk short-circuits at `ID > 0` for
+    /// every row and answered - and UPDATED and DELETED - all of them
+    /// (found by the 2026-12-12 re-measure; a 64000-row DELETE went
+    /// through).
+    ///
+    /// Measured, and each line is a cell of `qa/serve-real-condstream.sh`:
+    ///   * an alternative that is neither indexable nor invariant
+    ///     (`A = 10 OR B > 0 OR 1/0 > 0`, `A <> 10 OR ..`) leaves no
+    ///     inversion and the OR is walked per row;
+    ///   * an UNCONDITIONAL inversion beside it wins ("prefer
+    ///     unconditional inversions") and the conditional one is
+    ///     dropped: `A = 10 AND (ID = 1 OR 1/0 > 0)` answers its row,
+    ///     `B = 100 AND (..)` and `A <> 5 AND (..)` raise;
+    ///   * of two conditional conjuncts only the FIRST WRITTEN one is
+    ///     kept: `(ID = 1 OR 1/0 > 0) AND (A = 10 OR 1 = 1)` raises and
+    ///     its mirror answers;
+    ///   * the condition is the OR of the invariant alternatives in
+    ///     written order and stops at the first TRUE
+    ///     (`ID = 1 OR 1 = 1 OR 1/0 > 0` answers, `.. OR 1/0 > 0 OR
+    ///     1 = 1` raises).
+    /// The verdict itself changes nothing here - TRUE scans, FALSE
+    /// probes, and the row pass filters both the same way - so only the
+    /// raise is taken. Without the relation's keys in hand (a view, a
+    /// derived table, a join's inner side) nothing is known and nothing
+    /// is evaluated: those still answer where the engine raises
+    /// (recorded in the roadmap).
+    fn conditional_open(&self) -> Result<(), ExecErr> {
+        if !self.keys_known || self.keys.is_empty() {
+            return Ok(());
+        }
+        let alternatives = |tag: u32| {
+            self.groups.iter().zip(&self.tags).filter_map(move |(g, gt)| {
+                let ts: Vec<&Term> =
+                    g.iter().zip(gt).filter(|(_, tt)| **tt == tag).map(|(t, _)| t).collect();
+                (!ts.is_empty()).then_some(ts)
+            })
+        };
+        let mut first: Option<u32> = None;
+        for tag in self.conjunct_tags() {
+            let (mut indexed, mut invariant, mut other) = (false, false, false);
+            for ts in alternatives(tag) {
+                if ts.iter().any(|t| self.key_matched(t).is_some()) {
+                    indexed = true;
+                } else if ts.iter().all(|t| term_row_independent(t)) {
+                    invariant = true;
+                } else {
+                    other = true;
+                }
+            }
+            if other || !indexed {
+                continue;
+            }
+            if !invariant {
+                // an unconditional inversion: every conditional one is
+                // dropped, nothing evaluates at open
+                return Ok(());
+            }
+            first.get_or_insert(tag);
+        }
+        let Some(tag) = first else { return Ok(()) };
+        'alts: for ts in alternatives(tag) {
+            if ts.iter().any(|t| self.key_matched(t).is_some())
+                || !ts.iter().all(|t| term_row_independent(t))
+            {
+                continue;
+            }
+            // the alternative's AND, by the laws of [Predicate::conjunct]:
+            // FALSE ends it, UNKNOWN does not end the walk (a later
+            // error still raises), and only a clean TRUE stops the OR
+            let mut holds = true;
+            for t in ts {
+                match t.matches(&[]).map_err(ExecErr::Eval)? {
+                    Some(true) => {}
+                    Some(false) => continue 'alts,
+                    None => holds = false,
+                }
+            }
+            if holds {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The bounds of an index retrieval are built ONCE, at OPEN, before
@@ -14196,53 +14341,7 @@ impl Predicate {
         // a numeric segment is nothing - neither matches (probed:
         // `K='zz' OR K<>3` and `K='zz' OR K LIKE '1'` answer [] where
         // `K='zz' OR K IS NULL` raises).
-        let matched = |t: &Term| -> Option<(usize, Option<Cmp>)> {
-            match t {
-                Term::Cmp(fid, cmp, _)
-                | Term::NumCmp(fid, cmp, _)
-                | Term::CmpConvErr(fid, cmp, ..)
-                    if self.keys.contains(fid) && !matches!(cmp, Cmp::Ne) =>
-                {
-                    Some((*fid, Some(*cmp)))
-                }
-                Term::IsNull(fid) if self.keys.contains(fid) => Some((*fid, None)),
-                // A BOUND DOUBLE against a keyed column is a segment
-                // writer too - it arrives as an [Term::ExprCond] rather
-                // than a `Term::Cmp` ([double_exact_term]), and the
-                // optimizer that decides this timing does not care which
-                // shape this server chose. Measured on an EMPTY table
-                // with an indexed INTEGER K: `K = 'zz' OR K = ?` [2.5]
-                // RAISES 22018 on the engine and `K = 'zz' AND K = ?`
-                // answers none, so the double is the last writer that
-                // never raises - exactly the literal `K = 'zz' AND
-                // K = 2.5e0` law, which the same line fixes (the literal
-                // twins were a pre-existing DIFF: the engine raises on the
-                // OR and answers none on the AND, this server did the
-                // reverse). BIGINT and NUMERIC keys behave the same.
-                Term::ExprCond(c) => match c.as_ref() {
-                    Cond2::Cmp(a, cmp, b) if !matches!(*cmp, Cmp::Ne) => {
-                        let dbl = |e: &Expr| match e {
-                            Expr::Double(_) => true,
-                            Expr::Cast(x, CastTarget::Approx, _) => {
-                                matches!(**x, Expr::Double(_))
-                            }
-                            _ => false,
-                        };
-                        match (a.as_ref(), b.as_ref()) {
-                            (Expr::Col(fid), r) if dbl(r) && self.keys.contains(fid) => {
-                                Some((*fid, Some(*cmp)))
-                            }
-                            (l, Expr::Col(fid)) if dbl(l) && self.keys.contains(fid) => {
-                                Some((*fid, Some(mirror_cmp(*cmp))))
-                            }
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                },
-                _ => None,
-            }
-        };
+        let matched = |t: &Term| self.key_matched(t);
         // EVERY branch of the disjunction must be servable or there is
         // no inversion at all and nothing converts (probed: `K = 'zz'
         // OR 1=1`, `K = 'zz' OR K+0 = 1` and `J = 'zz' OR K = 1` with
@@ -88639,6 +88738,48 @@ impl SysFn {
     }
 }
 
+/// May this IN-list item RAISE when it is evaluated, and is it safe to
+/// evaluate twice? `Some(true)`: arithmetic, a CAST, a function or a
+/// concatenation over pure leaves. `Some(false)`: a pure leaf (a literal,
+/// a column, a parameter, a context word) - nothing to touch. `None`:
+/// anything else (a generator, a subquery, an aggregate, a window, a
+/// user function, a conditional) - not a value to evaluate a second time.
+fn in_item_can_raise(e: &RawExpr) -> Option<bool> {
+    match e {
+        RawExpr::Col(_)
+        | RawExpr::Param(_)
+        | RawExpr::Int(_)
+        | RawExpr::Int128(_)
+        | RawExpr::DecFloat34(_)
+        | RawExpr::Dec(..)
+        | RawExpr::Double(_)
+        | RawExpr::Bool(_)
+        | RawExpr::Str(_)
+        | RawExpr::Null
+        | RawExpr::Hex(_)
+        | RawExpr::DateLit(_)
+        | RawExpr::TimeLit(_)
+        | RawExpr::TsLit(..) => Some(false),
+        RawExpr::Neg(a) => in_item_can_raise(a),
+        RawExpr::Bin(a, _, b) | RawExpr::Concat(a, b) => {
+            in_item_can_raise(a)?;
+            in_item_can_raise(b)?;
+            Some(true)
+        }
+        RawExpr::Cast(a, _) => {
+            in_item_can_raise(a)?;
+            Some(true)
+        }
+        RawExpr::Func(_, args) => {
+            for a in args {
+                in_item_can_raise(a)?;
+            }
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 /// The condition inside an `IIF` or a searched `CASE WHEN` - a boolean
 /// over expression comparisons and NULL tests, with `AND`/`OR`/`NOT`
 /// and parenthesised groups. Kept separate from the WHERE predicate
@@ -89238,10 +89379,45 @@ fn parse_raw_cond(b: &[char], pos: &mut usize) -> Option<RawCond> {
                 }
             }
             *pos = after;
+            // THE ENGINE'S IN LIST IS NOT THE OR IT DESUGARS TO HERE: it
+            // evaluates EVERY item before it answers
+            // (`InListBoolNode::execute` builds its lookup from the whole
+            // list), so `1 IN (1, 1/0)`, `B IN (100, 1/0)` and `ID IN (1,
+            // 1/Z)` over a Z = 0 row all raise 22012 where the OR stops at
+            // the first match and answered the row (measured 2026-12-12;
+            // `qa/serve-real-condstream.sh` 5). An item that can raise -
+            // arithmetic, a CAST, a function over literals, columns and
+            // parameters - is therefore TOUCHED first: `(v IS NULL OR v IS
+            // NOT NULL)` is TRUE for every value and raises exactly when
+            // `v` does, and it is the list's first conjunct. At most three
+            // (each doubles the alternatives); a list with more keeps the
+            // bare OR, as does an item that is not a pure value (a
+            // generator, a subquery, an aggregate must not evaluate twice).
+            // NOT RECORDED AS AGREEING: a NULL tested side - the engine
+            // then skips the list, and the touch does not.
+            let mut touches: Vec<RawCond> = Vec::new();
+            if items.len() > 1 {
+                let risky: Vec<&RawExpr> = items
+                    .iter()
+                    .filter_map(|c| match c { RawCond::Cmp(_, _, v) => Some(&**v), _ => None })
+                    .filter(|v| in_item_can_raise(v) == Some(true))
+                    .collect();
+                if risky.len() <= 3 {
+                    for v in risky {
+                        touches.push(RawCond::Or(vec![
+                            RawCond::IsNull(Box::new(v.clone())),
+                            RawCond::IsNotNull(Box::new(v.clone())),
+                        ]));
+                    }
+                }
+            }
             let body = if items.len() == 1 {
                 items.pop()?
-            } else {
+            } else if touches.is_empty() {
                 RawCond::Or(items)
+            } else {
+                touches.push(RawCond::Or(items));
+                RawCond::And(touches)
             };
             return Some(if negated { RawCond::Not(Box::new(body)) } else { body });
         }
@@ -120637,6 +120813,44 @@ fn parse_leaf(t: &[Tok], pos: &mut usize, np: &mut usize) -> Option<Ast> {
             } else {
                 None
             };
+            // EVERY ITEM IS EVALUATED ([in_item_can_raise] has the law
+            // and the measurement): an item that can raise is touched
+            // by a conjunct of its own, written BEFORE the list -
+            // `(x IS NULL OR v IS NULL OR v IS NOT NULL)`, TRUE for
+            // every row, raising exactly when `v` does, and skipped
+            // for a NULL tested side as the engine skips its list.
+            // Over a keyed column that conjunct is a conditional
+            // inversion and raises at open ([Predicate::conditional_open]);
+            // over a literal tested side it is invariant and raises at
+            // open too (both measured over an EMPTY table); over an
+            // unkeyed column it raises with the first row.
+            let mut touches: Vec<Ast> = Vec::new();
+            if sides.len() > 1 {
+                let risky: Vec<&RawExpr> = sides
+                    .iter()
+                    .filter_map(|s| match s {
+                        Side::Expr(e) if in_item_can_raise(e) == Some(true) => Some(e),
+                        _ => None,
+                    })
+                    .collect();
+                if risky.len() <= 3 {
+                    for e in risky {
+                        let on = |kind: RawKind| {
+                            Ast::Leaf(RawTerm {
+                                lhs: RawLhs::Expr(e.clone()),
+                                kind,
+                                mirrored: false,
+                                in_list: None,
+                            })
+                        };
+                        touches.push(Ast::Or(vec![
+                            leaf(RawKind::IsNull),
+                            on(RawKind::IsNull),
+                            on(RawKind::IsNotNull),
+                        ]));
+                    }
+                }
+            }
             let items: Vec<Ast> = sides
                 .into_iter()
                 .map(|s| match (pad, leaf(side_kind(Cmp::Eq, s))) {
@@ -120647,7 +120861,12 @@ fn parse_leaf(t: &[Tok], pos: &mut usize, np: &mut usize) -> Option<Ast> {
                     (_, a) => a,
                 })
                 .collect();
-            let body = Ast::Or(items);
+            let body = if touches.is_empty() {
+                Ast::Or(items)
+            } else {
+                touches.push(Ast::Or(items));
+                Ast::And(touches)
+            };
             Some(if negated { Ast::Not(Box::new(body)) } else { body })
         }
         // SIMILAR TO - by Ident text (like STARTING), so a column named
@@ -131502,10 +131721,16 @@ fn exe_select(
         // own thread-local (slice 70) - set on EVERY run, since pooled
         // threads would otherwise leak a previous session's zone
         fire_crab_exe::set_session_zone(session_zone_id());
-        fire_crab_exe::bind_and_execute_mode(&db.bytes(), db.page_size, &req, &in_vals, false)
+        fire_crab_exe::run_tracking_or_in(&req, || {
+            fire_crab_exe::bind_and_execute_mode(&db.bytes(), db.page_size, &req, &in_vals, false)
+        })
     }) {
-        Ok(s) => s,
-        Err(e) => return decline(&format!("execute ({})", e)),
+        (Ok(s), true) => s,
+        // an OR or an IN list that NO ROW REACHED: the engine may have
+        // evaluated it at open (a conditional stream's condition, a
+        // list's lookup) and raised - the interpreter has those laws
+        (Ok(_), false) => return decline("an OR or IN list no row reached"),
+        (Err(e), _) => return decline(&format!("execute ({})", e)),
     };
     // message 1: (value, null-flag) pairs and the EOF short, as a
     // procedure's ([try_procedure_blr_at])

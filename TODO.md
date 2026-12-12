@@ -19,8 +19,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 - [ ] **P2** The wrong answers of the 2026-12-12 re-measure, in the roadmap's order - first the two that WRITE:
   - [ ] a natively bound DECFLOAT parameter (node-firebird >= 2.27) errors or RESETS THE CONNECTION - four gates
         red under the newer driver; the QA client stays at 2.17.1 until fixed;
-  - [ ] an invariant that raises beside an indexable branch (`WHERE ID > 0 OR 1/0 > 0`, `1 IN (1, 1/0)`):
-        the engine raises 22012, this server answers, updates and deletes every row;
+  - [x] an invariant that raises beside an indexable branch (`WHERE ID > 0 OR 1/0 > 0`) and an IN list's
+        unevaluated items (`1 IN (1, 1/0)`) - the engine's open-time laws, `qa/serve-real-condstream.sh`
+        (2026-12-12). Left: the same behind a view or a derived table;
   - [ ] a `BEFORE UPDATE` trigger that moves a referenced key bypasses the FK check and its action (an orphan);
   - [ ] a failing DML with `GEN_ID` in its WHERE draws the whole table's values (the engine: up to the failing row);
   - [ ] over-acceptances in DDL: a duplicate key set on `ALTER TABLE ADD CONSTRAINT`, `DEFAULT 'abc'` on an
