@@ -41631,7 +41631,19 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
     // untouched can violate nothing
     let set_fids: Vec<usize> = sets.iter().map(|(f, _)| *f).collect();
     let (fk_refs, fk_children) = fk_partners(db, table, &columns)?;
-    let touched = |fk: &FkPartner| fk.my_fids.iter().any(|f| set_fids.contains(f));
+    // ...UNLESS A `BEFORE UPDATE` TRIGGER FIRES: its body may assign
+    // `NEW.<key>`, and that write is no part of the SET list. Narrowed
+    // by the list alone, `UPDATE TP SET Z = 9` under a trigger doing
+    // `NEW.ID = 55` moved a REFERENCED key with a child still holding
+    // the old one - no check, no ON UPDATE action, an orphan (measured
+    // 2026-12-12; the engine refuses 23000, or cascades). The row
+    // checks themselves compare the old key with the PATCHED row
+    // ([fk_key_moved]), so keeping every partnership costs a comparison
+    // per row and decides nothing else. Which columns a body writes is
+    // not analysed: any BEFORE trigger keeps them all.
+    let before_trigger = update_triggers.iter().any(|t| t.before);
+    let touched =
+        |fk: &FkPartner| before_trigger || fk.my_fids.iter().any(|f| set_fids.contains(f));
     let fk_refs: Vec<FkPartner> = fk_refs.into_iter().filter(|fk| touched(fk)).collect();
     let fk_children: Vec<FkPartner> = fk_children.into_iter().filter(|fk| touched(fk)).collect();
     // The DML walk's access path, keyed off the reconstructed SELECT
