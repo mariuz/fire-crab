@@ -148,7 +148,7 @@ grep -qiE 'Statement failed|error' /tmp/semchk-build.log && { echo "FAIL fixture
 cp "$ENG" "$FC"; chmod 666 "$FC"
 
 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" > "/tmp/fc-serve-semchk-$PORT.log" 2>&1 & srv=$!
-trap 'kill $srv 2>/dev/null; rm -f "$ENG" "$FC"' EXIT
+trap 'sess_close_all; kill $srv 2>/dev/null; rm -f "$ENG" "$FC"' EXIT
 i=0; while [ $i -lt 20 ]; do
     kill -0 $srv 2>/dev/null || break
     ( exec 3<>"/dev/tcp/127.0.0.1/$PORT" ) 2>/dev/null && break
@@ -161,7 +161,22 @@ ran=0
 # a SCRIPT (a session), its lines squeezed and joined; errors included,
 # so an error cell compares the engine's whole message, warnings included
 # (SESS_CS names the attachment character set; unset is NONE)
-sess() { printf '%s\n' "$2" | timeout 25 "$ISQL" -q ${SESS_CS:+-ch "$SESS_CS"} -user "$U" -pas "$P" "$1" 2>&1 | tr -d '\r' \
+# ONE isql PER SIDE AND ATTACHMENT SET, not one per script (qa/session.sh);
+# the output is byte-identical to the per-script run, which SESS_OFF=1 is.
+. "$(dirname "$0")/session.sh"
+skey() { local k="${1//[^A-Za-z0-9]/_}"; echo "${k}_${2:-NONE}"; }
+for _c in "127.0.0.1/$REAL:$ENG" "127.0.0.1/$PORT:$FC"; do
+    sess_open "$(skey "$_c" "")" "$_c"
+    sess_open "$(skey "$_c" UTF8)" "$_c" -ch UTF8
+done
+# TWO KINDS OF SCRIPT KEEP A FRESH ATTACH (`sess_run -f`), found by that
+# comparison: one that sets an isql option (`set sqlda_display on` stayed
+# on for every script after it), and the sections that measure the
+# engine's STATEMENT CACHE, which is the attachment's - there SESS_FRESH=1.
+SESS_FRESH=0
+sess() { local f=""
+    if [ "$SESS_FRESH" = 1 ] || printf '%s' "$2" | grep -aqiE '(^|;)[[:space:]]*set[[:space:]]+[a-z_]+[[:space:]]+(on|off)'; then f=-f; fi
+    sess_run $f "$(skey "$1" "${SESS_CS:-}")" "$2" | tr -d '\r' \
     | grep -av '^ *$' | grep -av '^=' | grep -av '^After line' | sed 's/^ *//;s/ *$//;s/  */ /g' | paste -sd'|'; }
 # an EXECUTE BLOCK / CREATE PROCEDURE script, terminators switched
 eb() { printf 'SET TERM ^;\n%s^\nSET TERM ;^\n' "$1"; }
@@ -631,6 +646,7 @@ err_differs "4c RECORDED ...GROUP BY R.N inside a subquery" "$RM select r.n + 1,
 err_differs "4c RECORDED ...COUNT(*) in an EXISTS's WHERE" "$RM select r.n + 1, r.m from r where r.n < 3 and exists (select 1 from t3 left join t2 on t2.id = t3.k where t3.k = r.n and count(*) > 0)) select * from r;" "Cannot use an aggregate or window function in a WHERE clause"
 
 echo "--- 2c. THE WARNING RIDES THE FIRST PREPARE OF A TEXT ONLY (the engine's statement cache serves a repeat silently)"
+SESS_FRESH=1
 W6="with c as (select 1 x from rdb\$database) select 6 from rdb\$database;"
 W6S="with c as (select 1 x from rdb\$database)  select 6 from rdb\$database;"
 W7="with c as (select 1 x from rdb\$database), d as (select 2 y from rdb\$database) select 7 from rdb\$database;"
@@ -660,6 +676,7 @@ with c as (select 1 x from rdb\$database) select t.id from t1 t where t.id = 1 w
 pin  "2c ...the conflict error carries them every time" "with c as (select 1 x from rdb\$database) select 1 from t1 c;
 with c as (select 1 x from rdb\$database) select 1 from t1 c;" "$A204 \"C\" $CONF|$WC|$A204 \"C\" $CONF|$WC"
 
+SESS_FRESH=0
 echo "--- 3c. THE PASS ORDER, CONTINUED: plain fields first, a CASE last child first, a quantified subquery first"
 pin  "3c a plain field is named before an expression ahead of it" "select cast(t1.a as integer), t1.b from t1 t;" "$E206|-\"T1\".\"B\"|-At line 1, column 31"
 pin  "3c ...UPPER(T1.V), T1.B" "select upper(t1.v), t1.b from t1 t;" "$E206|-\"T1\".\"B\"|-At line 1, column 21"
@@ -745,6 +762,7 @@ err_differs "3c RECORDED ...SUBSTRING's comma form" "select substring(t1.v, t1.a
 err_differs "3c RECORDED ...PARTITION BY after ORDER BY" "select sum(t.a) over (order by t1.id partition by t1.b) from t1 t;" "Token unknown"
 
 echo "--- 5c. WITH LOCK: a PLAN says nothing about the target, and the WITH prefix is transparent"
+SESS_FRESH=1
 pin  "5c a PLAN before WITH LOCK over the system table" "select * from rdb\$database plan (rdb\$database natural) with lock;" "$HY|$SYSDB"
 pin  "5c ...WHERE 0 = 1 PLAN" "select 1 from rdb\$database where 0 = 1 plan (rdb\$database natural) with lock;" "$HY|$SYSDB"
 pin  "5c ...COUNT(*) under a PLAN is the aggregates message" "select count(*) from rdb\$database plan (rdb\$database natural) with lock;" "$R104|-WITH LOCK cannot be used with aggregates"
@@ -763,6 +781,7 @@ refused "5c RECORDED ...with a WHERE" "select id from t1 where id = 1 plan (t1 n
 pin  "5c RECORDED a CTE read only by a subquery, locked (answers since the qshape chunk)" "with c as (select 1 x from rdb\$database) select id from t1 where id in (select x from c) with lock;" "ID|1"
 err_differs "5c RECORDED a PLAN ahead of the WHERE (the engine's parser refuses it)" "select * from t1 t plan (t natural) where t.id = 1 with lock;" "Token unknown"
 
+SESS_FRESH=0
 echo "--- 1c. a star over a join inside a derived table"
 pin  "1c a NATURAL JOIN's star (one merged ID; promoted: a starred column is named one level up)" "select * from (select * from t1 natural join t2) x where x.id = 1;" "ID A B N V D F BO T1ID X S|1 10 100 1.50 apple 2020-01-01 1.500000000000000 <true> 1 5 one"
 pin  "1c ...JOIN USING (promoted)" "select * from (select * from t1 join t2 using (id)) x where x.id = 1;" "ID A B N V D F BO T1ID X S|1 10 100 1.50 apple 2020-01-01 1.500000000000000 <true> 1 5 one"
@@ -912,6 +931,7 @@ pin  "1e RECORDED a star beside it (answers since the qshape chunk)" "select t.*
 refused "1e RECORDED a GROUP BY over a join" "select (select x.x from t2 x where x.id = t.id) from t1 t join t2 u on u.id = t.id group by t.id order by t.id;"
 
 echo "--- 2f. A COMMITTED DDL PURGES THE STATEMENT CACHE: the warning comes back"
+SESS_FRESH=1
 WA='with a as (select 1 x from rdb$database) select 1 from rdb$database;'
 pin  "2f a CREATE TABLE and its COMMIT between two prepares" "$WA $WA create table zz1 (i int); commit; $WA" "$W104|-CTE \"A\" $NOTUSED|CONSTANT|1|CONSTANT|1|$W104|-CTE \"A\" $NOTUSED|CONSTANT|1"
 WB='with a as (select 1 x from rdb$database) select 2 from rdb$database;'
@@ -933,6 +953,7 @@ if [ "$xe" != "$XW" ]; then echo "FAIL 2f ...another attachment's DDL - THE ENGI
 elif [ "$xe" != "$xf" ]; then echo "FAIL 2f ...another attachment's DDL"; echo "     eng=[$xe]"; echo "     fc =[$xf]"; fail=1
 else echo "OK   2f ...another attachment's DDL [$xe]"; fi
 
+SESS_FRESH=0
 echo "--- panic check"
 ran=$((ran + 1))
 if grep -aq 'panicked at' "/tmp/fc-serve-semchk-$PORT.log"; then echo "FAIL the server PANICKED"; fail=1

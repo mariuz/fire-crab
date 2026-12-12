@@ -109,7 +109,13 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             640 ms. Memoised per image and transaction (`user_function_sigs`): 23 ms in a session. A
             FRESH attach still pays the load once (about 270 ms a cell on that fixture) - which is why
             sessions and the memo are worth more together than either alone.
-      - [ ] move the next slow isql gates (`semchk`, `fkaction`, `textcolcmp`), each verified the same way;
+      - [x] `semchk` moved (628 cells, identical output): 133 s -> 26 s. Its first session run differed in
+            82 lines, and both causes are the lesson: one script's `set sqlda_display on` stayed on for
+            every script after it, and the sections that measure the engine's STATEMENT CACHE (an unused
+            CTE warns on the first prepare of a text only) need an attachment of their own. Both keep a
+            fresh attach now (`sess_run -f`).
+      - [ ] move `textcolcmp` and the rest the same way. NOT `fkaction`: it recreates its databases and
+            opens one file through both servers, which a held attachment would get in the way of.
             the node-driven ones (`cmpparam` 438 s, `dblparam`, `fnwhere`, `condpattern`) need a
             persistent node runner instead - one attach, cells over stdin.
       - [ ] make the function-signature load itself cheap (it is one catalog pass PER function), so a
