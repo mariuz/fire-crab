@@ -60,6 +60,12 @@ gates, nothing unexpected, 1076 s.
   and sorted on every request for `MON$STATEMENTS`. `SELECT 1` after
   4000 statements: 1.2 ms -> 0.5 (engine 0.3).
 
+- **PERFORMANCE: `x IN (SELECT ...)` walked the set for every outer
+  row.** An invariant set is hashed once by its side of the equality
+  (the join step's key) and probed; the comparison still decides each
+  candidate, and a key the hash does not hold keeps the walk. 20000 rows
+  over a 19-row set: 81 ms -> 30; over 2000 rows: 346 -> 129.
+
 ### Added
 - `qa/bench.sh`; `qa/noderun.js` + `qa/noderun.sh` (one node attachment
   per gate side; `cmpparam` 438 s -> ~50 s, output identical).

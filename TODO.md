@@ -86,8 +86,11 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] a PSQL expression the body grammar cannot hold is answered as `SELECT <expr> FROM RDB$DATABASE`,
             PLANNED AGAIN every evaluation with the variables substituted as text (`eval_raw_scalar_to`):
             a 10000-step loop is 660 ms, the engine 2.5. Compile once, bind the variables.
-      - [ ] `x IN (SELECT ...)` probes the (now cached) subquery rows linearly per outer row: 81 ms over
-            19 rows, 346 ms over 2000, engine 6. A hash of the set when the comparison is an equality.
+      - [x] `x IN (SELECT ...)` over an invariant set is a hash probe (81 ms -> 30, engine 6). What is
+            left there is the outer scan itself and a `format!` per probed key.
+      - [ ] `D IN (SELECT ID ...)` (a DATE against integers): the engine raises 22018 *conversion error*,
+            this server answers *Dynamic SQL Error* - a refusal where an error is owed (seen 2026-12-12,
+            not checked against an older build).
       - [ ] the executor MATERIALISES every row of a stream (all fields decoded, a Vec per row) before it
             filters: full scans are 2-5x the engine. Decode only the fields the request reads
             (`sort_fields` already knows them), filter while scanning.
