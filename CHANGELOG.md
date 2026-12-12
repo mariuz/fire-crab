@@ -28,6 +28,14 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   beside the comma, grouped and ordered): 9 minutes on the binary before
   with four cells timing out, 36 s and 53 OK now.
 
+- **PERFORMANCE: `SELECT COUNT(*)` over a join was counted at PREPARE** -
+  every joined row materialised to read its number - and where the BLR
+  path then served the statement the join ran twice. The count is the
+  join's own fold at fetch now, as the grouped shapes always were: `T A
+  JOIN T B ON A.ID = B.ID` over 20000 rows 1262 ms -> 163 (engine 120-
+  158), `T A JOIN U B ON A.K = B.ID` 420 -> 98 (engine 89). A count
+  taken at prepare was also the count of then, not of the execute.
+
 ### Guarded
 - `cmpparam`'s one cell binding `'0X2'` to an IN-list element binds
   `'1 2'`: capital-X hex is uninitialised memory in the engine and its

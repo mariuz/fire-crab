@@ -121,11 +121,11 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] STATE THAT OUTLIVES A STATEMENT ON ONE ATTACHMENT is the class the per-cell gates could not
             see: the subquery slot registry was one (fixed 2026-12-12, found by moving `inselcond` to one
             attachment). Fourteen gates run that way now; every further one moved is another probe of it.
-      - [ ] `SELECT COUNT(*)` over a join is COUNTED AT PREPARE (`join_rows` materialises every joined
-            row, `plan_query_inner_at_body`), and the BLR path then answers it again at execute: `T A JOIN
-            T B ON A.ID = B.ID` over 20000 rows is 1.3 s, 0.13 on the engine, four fifths of it in the
-            prepare. The grouped / correlated shapes already fold at fetch (`plan_join` with the real
-            projection); the bare one should too - and a count taken at prepare is the count of THEN.
+      - [x] `SELECT COUNT(*)` over a join was counted at prepare and again at execute (1.3 s -> 0.16, the
+            engine 0.13). Still refused with a `?` in its WHERE, as before - the fold could answer it now.
+      - [ ] two gates lost their server port to something else in one sweep (`gendurable`, `settransaction`:
+            *port 60004 already in use*), green alone. `qa/sweep.sh` hands out ports in the ephemeral
+            range; a gate should retry on another one.
       - [x] a comma join took no key from its WHERE (22 s -> 0.3, `serve-real-commajoin.sh`).
       - [ ] ENGINE, for upstream: on ONE attachment, `serve-real-dmlcheck.sh` section 9 (a `RECREATE TABLE`
             refused for referencing an ON COMMIT DELETE GTT, repeated, then an INSERT) ends in *internal

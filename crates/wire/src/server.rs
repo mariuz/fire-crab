@@ -69383,33 +69383,34 @@ fn plan_query_inner_at_body(
                 if order_s.is_some() {
                     return from_names_view.then_some(Plan::Refused);
                 }
-                if let Some(Plan::Join {
-                    base,
-                    base_width,
-                    parts,
-                    filter,
-                    ..
-                }) = plan_join(
-                    &Proj::Star, &left, &join, where_s, None, None, None, db, &db_all,
-                    proj_params, params,
-                ) {
-                    // counted at prepare, so a parameterised WHERE (whose
-                    // values only arrive at execute) cannot be honoured
+                // THE COUNT IS TAKEN AT FETCH, by the join's own fold - the
+                // plan the grouped and correlated shapes above already
+                // take. It was taken HERE, at prepare: every joined row
+                // materialised to read `rows.len()`, and where the BLR
+                // path then served the statement the join ran twice (`T
+                // A JOIN T B ON A.ID = B.ID` over 20000 rows: 1.3 s, four
+                // fifths of it in the prepare; measured 2026-12-13). And
+                // a count taken at prepare is the count of then.
+                let real = plan_join(
+                    &proj, &left, &join, where_s, None, None, None, db, &db_all, proj_params, params,
+                );
+                if let Some(p @ Plan::JoinGroup { .. }) = real {
+                    // a parameterised WHERE stays refused here, as it was
+                    // when the count could not wait for its values
                     if !params.is_empty() {
                         return None;
                     }
-                    // ...and a join that RAISES (an inner's index key built
-                    // from a literal it cannot take) raises at EXECUTE, after
-                    // the describe: the general join plan below does that,
-                    // where a prepare-time failure here refused the statement
-                    if let Ok(rows) = join_rows(db, &base, base_width, &parts, &filter) {
-                        return Some(Plan::Scalar(
-                            ScalarVal::Fixed(Some(rows.len() as i64)),
-                            "COUNT".to_string(),
-                            None,
-                            ScalarTy::count(),
-                        ));
+                    return Some(p);
+                }
+                // anything else keeps the verdict the row plan gave it
+                if let Some(Plan::Join { .. }) = plan_join(
+                    &Proj::Star, &left, &join, where_s, None, None, None, db, &db_all,
+                    proj_params, params,
+                ) {
+                    if !params.is_empty() {
+                        return None;
                     }
+                    return real.or_else(|| from_names_view.then_some(Plan::Refused));
                 } else {
                     return from_names_view.then_some(Plan::Refused);
                 }
