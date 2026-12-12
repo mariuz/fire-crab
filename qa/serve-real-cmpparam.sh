@@ -1469,7 +1469,11 @@ boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.
 boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.ID .. IIF(b.ID < ?, 1, 0) = 1) ['2.0000000000000000001'] -> 1;2 (19 decimals kept)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID < ?, 1, 0) = 1)" '["2.0000000000000000001"]'
 boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.ID .. IIF(b.D = ?, 1, 0) = 1) ['1 2'] -> none (12)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["1 2"]'
 boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.ID .. IIF(b.D = ?, 1, 0) = 1) ['2 .5'] -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["2 .5"]'
-both "X3 ID IN (SELECT b.ID .. b.ID IN (?, 3)) ['0X2'] -> 3 (an IN-list element reads the same way)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE b.ID IN (?, 3))" '["0X2"]'
+# (this cell bound '0X2' until 2026-12-13: capital-X hex reads UNINITIALISED
+# MEMORY in the engine - serve-real-textcolcmp.sh law 6 - and in one loaded
+# sweep the engine answered [2;3] for it. '1 2' is 12 by the same grammar
+# and is stable.)
+both "X3 ID IN (SELECT b.ID .. b.ID IN (?, 3)) ['1 2'] -> 3 (an IN-list element reads the same way)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE b.ID IN (?, 3))" '["1 2"]'
 boundary_err "R12 boundary: conversion error by design (K2): X3 EXISTS (.. IIF(b.D = ?, 1, 0) = 1) ['1 2'] -> none" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.D = ?, 1, 0) = 1)" '["1 2"]'
 both_err "X3 ID IN (SELECT b.ID .. IIF(b.ID = ?, 1, 0) = 1) ['abc'] (conversion error from string on both)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["abc"]'
 both_err "X3 ID IN (SELECT b.ID .. IIF(b.ID = ?, 1, 0) = 1) ['0x2'] (a lowercase hex raises on both)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["0x2"]'

@@ -50826,6 +50826,64 @@ fn plan_join_bound(
         }
     }
 
+    // ...AND THE KEY IS USED AS ONE. A comma join's step has no ON, so
+    // its access was built from nothing: every pair of the two sides was
+    // formed and the WHERE then threw nearly all of them away - `FROM T
+    // A, U B WHERE A.K = B.ID` over 20000 x 2000 rows took 22 s where the
+    // explicit `JOIN .. ON` took 0.3 and the engine 0.1 (measured
+    // 2026-12-13). The WHERE's plain column-to-column equalities across
+    // a step's boundary are that step's key, exactly as its ON's would
+    // be: the access is built from them (an index probe or a hash, by
+    // the same rules), and the WHERE stays whole above the join and
+    // still decides every row, so the key only narrows what is PAIRED.
+    // Only a single-group (AND) WHERE, and only bare columns on both
+    // sides - a wrapped or cross-family key keeps the scan it had.
+    if let Some(f) = filter.as_ref().filter(|f| f.groups.len() == 1) {
+        for k in 0..parts.len() {
+            let trivial = matches!(parts[k].on.groups.as_slice(), [g] if matches!(g.as_slice(), [Term::Const(true)]));
+            if !matches!(parts[k].kind, JoinKind::Inner) || !parts[k].keys.is_empty() || !trivial {
+                continue;
+            }
+            let offset = sides[k + 1].offset;
+            let end = offset + sides[k + 1].descs.len();
+            // (the pass above has already wrapped a crossing pair as a
+            // DECFLOAT NaN key - [mark_dec_nan_keys] - which the ON's own
+            // access is built BEFORE; the bare columns are read back out)
+            let bare = |e: &Expr| match e {
+                Expr::Col(x) => Some(*x),
+                Expr::Func(SysFn::DecKey, args) => match args.as_slice() {
+                    [Expr::Col(x)] => Some(*x),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let keys: Vec<Term> = f.groups[0]
+                .iter()
+                .filter_map(|t| {
+                    let Term::ExprCond(c) = t else { return None };
+                    let Cond2::Cmp(a, Cmp::Eq, b) = c.as_ref() else { return None };
+                    let (x, y) = (bare(a)?, bare(b)?);
+                    let (lo, hi) = (x.min(y), x.max(y));
+                    (lo < offset && hi >= offset && hi < end).then(|| {
+                        Term::ExprCond(Box::new(Cond2::Cmp(Box::new(Expr::Col(x)), Cmp::Eq, Box::new(Expr::Col(y)))))
+                    })
+                })
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let outer_descs: Vec<Descriptor> = sides[..=k].iter().flat_map(|s| s.descs.iter().cloned()).collect();
+            let access = build_join_access(db, JoinKind::Inner, &Predicate::dnf(vec![keys]), &sides[k + 1], &outer_descs);
+            if !access.keys.is_empty() {
+                if trace_on() {
+                    eprintln!("[srv] join key from WHERE: side={}", sides[k + 1].key);
+                }
+                parts[k].keys = access.keys;
+                parts[k].probe = access.probe;
+            }
+        }
+    }
+
     // An AGGREGATE in the projection (or any GROUP BY) folds the joined
     // rows instead of emitting them. The fold is the same machinery a
     // single relation's grouping uses; only the INPUT differs, so the

@@ -13,6 +13,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — a comma join uses the key its WHERE carries
+
+### Fixed
+- **PERFORMANCE: `FROM T A, U B WHERE A.K = B.ID` formed every pair.** A
+  comma step has no ON, so its access was built from nothing and the
+  WHERE discarded the product afterwards: 22 s over 20000 x 2000 rows,
+  where `JOIN .. ON` took 0.3 and the engine 0.1; three tables did not
+  return. The WHERE's plain column-to-column equalities across a step's
+  boundary are that step's key now - an index probe or a hash, by the
+  ON's own rules - and the WHERE stays whole above the join. 0.3 s.
+  `serve-real-commajoin.sh` (53 cells: every key kind, NULLs, residuals,
+  the shapes that must not be keyed, three and four tables, outer joins
+  beside the comma, grouped and ordered): 9 minutes on the binary before
+  with four cells timing out, 36 s and 53 OK now.
+
+### Guarded
+- `cmpparam`'s one cell binding `'0X2'` to an IN-list element binds
+  `'1 2'`: capital-X hex is uninitialised memory in the engine and its
+  answer moved in a loaded sweep.
+
 ## 2026-12-12 — a second statement on the SAME attachment; eight more gates on one
 
 ### Fixed

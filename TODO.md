@@ -121,10 +121,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] STATE THAT OUTLIVES A STATEMENT ON ONE ATTACHMENT is the class the per-cell gates could not
             see: the subquery slot registry was one (fixed 2026-12-12, found by moving `inselcond` to one
             attachment). Fourteen gates run that way now; every further one moved is another probe of it.
-      - [ ] `cmpparam`'s cell `X3 ID IN (.. b.ID IN (?, 3)) ['0X2']` pins an ENGINE answer that is not
-            stable: capital-X hex reads uninitialised memory there (`textcolcmp` law 6), and in the sweep of
-            2026-12-12 the engine answered [2;3] once where it answers [3]. Green alone three times. The
-            cell should pin only what law 6 allows, or go.
+      - [ ] `SELECT COUNT(*)` over a join is COUNTED AT PREPARE (`join_rows` materialises every joined
+            row, `plan_query_inner_at_body`), and the BLR path then answers it again at execute: `T A JOIN
+            T B ON A.ID = B.ID` over 20000 rows is 1.3 s, 0.13 on the engine, four fifths of it in the
+            prepare. The grouped / correlated shapes already fold at fetch (`plan_join` with the real
+            projection); the bare one should too - and a count taken at prepare is the count of THEN.
+      - [x] a comma join took no key from its WHERE (22 s -> 0.3, `serve-real-commajoin.sh`).
       - [ ] ENGINE, for upstream: on ONE attachment, `serve-real-dmlcheck.sh` section 9 (a `RECREATE TABLE`
             refused for referencing an ON COMMIT DELETE GTT, repeated, then an INSERT) ends in *internal
             Firebird consistency check (pointer page vanished from relation list ...)*. Fresh attachments
