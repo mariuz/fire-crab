@@ -119895,7 +119895,10 @@ fn parse_predicate(
             return None;
         }
         if !single {
-            groups.len().checked_mul(d.len()).filter(|n| *n <= DNF_MAX_GROUPS)?;
+            // (a product with a single group on either side grows by
+            // addition - see [cross_dnf])
+            let cap = if groups.len() == 1 || d.len() == 1 { DNF_MAX_OR_GROUPS } else { DNF_MAX_GROUPS };
+            groups.len().checked_mul(d.len()).filter(|n| *n <= cap)?;
         }
         let mut next_g = Vec::with_capacity(groups.len() * d.len());
         let mut next_t = Vec::with_capacity(groups.len() * d.len());
@@ -121329,7 +121332,7 @@ const DNF_MAX_GROUPS: usize = 64;
 /// list rather than an explosion. Sharing the cap meant
 /// `WHERE ID IN (SELECT ...)` refused as soon as the subquery returned
 /// 65 distinct values, on a statement the engine answers.
-const DNF_MAX_OR_GROUPS: usize = 4096;
+const DNF_MAX_OR_GROUPS: usize = 32768;
 
 /// Normalize the tree to OR-of-ANDs, pushing `neg` down by De Morgan.
 fn to_dnf(ast: &Ast, neg: bool) -> Option<Vec<Vec<RawTerm>>> {
@@ -121367,7 +121370,15 @@ fn cross_dnf(parts: &[Ast], neg: bool) -> Option<Vec<Vec<RawTerm>>> {
         // cap, `d` can now be thousands of groups wide, and multiplying
         // first and refusing afterwards would allocate the explosion it
         // exists to prevent.
-        acc.len().checked_mul(d.len()).filter(|n| *n <= DNF_MAX_GROUPS)?;
+        //
+        // A PRODUCT WITH A SINGLE GROUP IS NOT A PRODUCT: `A > 5 AND X IN
+        // (v1, ..., vn)` is n groups, one term longer each - it grows as
+        // the list does, by addition. Holding it to the multiplicative cap
+        // refused `WHERE U.ID > 650 AND EXISTS (...)` and `WHERE U.ID = 7
+        // AND X IN (SELECT ...)` over 65 keys, statements whose two halves
+        // each plan (corrprobe: six cells).
+        let cap = if acc.len() == 1 || d.len() == 1 { DNF_MAX_OR_GROUPS } else { DNF_MAX_GROUPS };
+        acc.len().checked_mul(d.len()).filter(|n| *n <= cap)?;
         let mut next = Vec::with_capacity(acc.len() * d.len());
         for a in &acc {
             for g in &d {
@@ -121375,9 +121386,6 @@ fn cross_dnf(parts: &[Ast], neg: bool) -> Option<Vec<Vec<RawTerm>>> {
                 merged.extend(g.iter().cloned());
                 next.push(merged);
             }
-        }
-        if next.len() > DNF_MAX_GROUPS {
-            return None;
         }
         acc = next;
     }

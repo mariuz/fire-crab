@@ -4840,6 +4840,8 @@ struct Exec<'a> {
     invariant_rows: std::collections::HashMap<usize, Option<std::rc::Rc<Vec<Vec<StreamFrame>>>>>,
     /// ...and their hash for an equality ANY, by the same address
     any_probes: std::collections::HashMap<usize, Option<std::rc::Rc<AnyProbe>>>,
+    /// how often an EXISTS node has been evaluated ([Exec::any_by_probe])
+    any_seen: std::collections::HashMap<usize, u32>,
 }
 
 /// An invariant subquery's rows hashed for `outer = ANY (rows)` - see
@@ -5029,6 +5031,7 @@ fn bind_and_execute_mode_inner(
         field_ids: std::collections::HashMap::new(),
         invariant_rows: std::collections::HashMap::new(),
         any_probes: std::collections::HashMap::new(),
+        any_seen: std::collections::HashMap::new(),
         halt_at_stall,
         sort_fields: SortFields::default(),
     };
@@ -6532,6 +6535,23 @@ impl<'a> Exec<'a> {
         let Some(b) = boolean else { return Ok(None) };
         let mut cs = Vec::new();
         conjuncts(b, &mut cs);
+        // WHAT A KEY MAY BE READ FROM: a literal, a parameter - or a field
+        // of ANOTHER stream that is already positioned, which is what a
+        // correlated subquery compares with (`EXISTS (SELECT 1 FROM T WHERE
+        // T.K = U.ID)`). Without the last, the inner relation was scanned
+        // whole for every outer row: 2000 outer rows over 20000 took most
+        // of a minute where the engine takes 4 ms.
+        let bound: Vec<u8> = self.frames.iter().map(|f| f.context).collect();
+        let key_value = |e: &Expr| match e {
+            Expr::Literal(_) | Expr::Parameter(..) => true,
+            // ...or any expression over such streams alone (`U.ID + 1`)
+            _ => {
+                let mut cs = Vec::new();
+                expr_contexts(e, &mut cs).is_some()
+                    && !cs.is_empty()
+                    && cs.iter().all(|c| *c != context && bound.contains(c))
+            }
+        };
         let Some(rel) = resolve_relation(self.file, self.page_size, name) else { return Ok(None) };
         let formats = relation_or_system_formats(self.file, self.page_size, rel, name);
         let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return Ok(None) };
@@ -6545,8 +6565,8 @@ impl<'a> Exec<'a> {
                 continue;
             }
             let (field, val) = match (x, y) {
-                (Expr::Field(cx, f), v @ (Expr::Literal(_) | Expr::Parameter(..))) if *cx == context => (f, v),
-                (v @ (Expr::Literal(_) | Expr::Parameter(..)), Expr::Field(cx, f)) if *cx == context => (f, v),
+                (Expr::Field(cx, f), v) if *cx == context && key_value(v) => (f, v),
+                (v, Expr::Field(cx, f)) if *cx == context && key_value(v) => (f, v),
                 _ => continue,
             };
             let Some(fid) = cols.iter().find(|c| c.name.trim_end() == field.trim_end()).map(|c| c.field_id as usize) else { continue };
@@ -6607,8 +6627,8 @@ impl<'a> Exec<'a> {
         for c in &cs {
             match c {
                 Bool::Cmp(op, x, y) => match (x, y) {
-                    (Expr::Field(cx, f), v @ (Expr::Literal(_) | Expr::Parameter(..))) if *cx == context => tests.push((f, v, *op)),
-                    (v @ (Expr::Literal(_) | Expr::Parameter(..)), Expr::Field(cx, f)) if *cx == context => {
+                    (Expr::Field(cx, f), v) if *cx == context && key_value(v) => tests.push((f, v, *op)),
+                    (v, Expr::Field(cx, f)) if *cx == context && key_value(v) => {
                         // mirrored: `5 < K` is `K > 5`
                         let m = match *op {
                             blr::LSS => blr::GTR,
@@ -6827,6 +6847,58 @@ impl<'a> Exec<'a> {
             .unwrap_or_default()
     }
 
+    /// `EXISTS (SELECT .. FROM R WHERE R.k = <outer> [AND ..])` AS A PROBE:
+    /// R is read once and hashed by its side of the equality, and each
+    /// outer row looks its key up; the WHOLE filter still decides every
+    /// candidate. None keeps the per-row opening - for the first few
+    /// evaluations always (one outer row over a large R is better served
+    /// by R's index than by reading all of R), and whenever the subquery
+    /// is more than a filtered relation or its keys do not hash.
+    /// 2000 outer rows over an unindexed 20000-row R: 29 s per-row.
+    fn any_by_probe(&mut self, rse: &Rse) -> Result<Option<bool>, String> {
+        const PER_ROW_FIRST: u32 = 8;
+        let Some(filter) = rse.boolean.as_ref() else { return Ok(None) };
+        if !matches!(rse.stream, Stream::Relation { .. })
+            || !rse.sort.is_empty()
+            || rse.first.is_some()
+            || rse.skip.is_some()
+            || !rse.project.is_empty()
+            || !rse.plan_indices.is_empty()
+            || rse.singular
+        {
+            return Ok(None);
+        }
+        let key = rse as *const Rse as usize;
+        let seen = self.any_seen.entry(key).or_insert(0);
+        *seen += 1;
+        if *seen <= PER_ROW_FIRST {
+            return Ok(None);
+        }
+        if !self.any_probes.contains_key(&key) {
+            let rows = std::rc::Rc::new(self.open_stream(&rse.stream, None, &[])?);
+            let built = self.build_any_probe(Some(filter), &rows)?;
+            self.invariant_rows.insert(key, Some(rows));
+            self.any_probes.insert(key, built.map(std::rc::Rc::new));
+        }
+        let Some(Some(probe)) = self.any_probes.get(&key).cloned() else { return Ok(None) };
+        let Some(Some(rows)) = self.invariant_rows.get(&key).cloned() else { return Ok(None) };
+        let v = self.eval(&probe.outer_key)?;
+        match hash_key(&v) {
+            Some(None) => Ok(Some(false)), // NULL equals nothing
+            Some(Some(k)) if k.chars().next() == Some(probe.kind) => {
+                if let Some(ix) = probe.table.get(&k) {
+                    for &i in ix {
+                        if self.with_binding(&rows[i], |ex| ex.bool_eval(filter))? == Some(true) {
+                            return Ok(Some(true));
+                        }
+                    }
+                }
+                Ok(Some(false))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// The hash of an invariant subquery's rows by its side of a bare
     /// `outer = inner` comparison - None when the comparison is not that,
     /// a key does not hash, or the keys are not all of one kind.
@@ -6835,10 +6907,7 @@ impl<'a> Exec<'a> {
         comparison: Option<&Bool>,
         rows: &[Vec<StreamFrame>],
     ) -> Result<Option<AnyProbe>, String> {
-        let Some(c @ Bool::Cmp(op, _, _)) = comparison else { return Ok(None) };
-        if *op != blr::EQL {
-            return Ok(None);
-        }
+        let Some(c) = comparison else { return Ok(None) };
         let Some(first) = rows.first() else { return Ok(None) };
         let inner: Vec<u8> = first.iter().map(|f| f.context).collect();
         let outer: Vec<u8> = self.frames.iter().map(|f| f.context).filter(|c| !inner.contains(c)).collect();
@@ -8371,7 +8440,10 @@ impl<'a> Exec<'a> {
                     _ => return Err("STARTING over non-text values".into()),
                 }
             }
-            Bool::Any(rse) => Some(!self.open_rse(rse)?.is_empty()),
+            Bool::Any(rse) => match self.any_by_probe(rse)? {
+                Some(found) => Some(found),
+                None => Some(!self.open_rse(rse)?.is_empty()),
+            },
             Bool::UniqueRse(rse) => Some(self.open_rse(rse)?.len() == 1),
             Bool::Quantified { all, rse } => {
                 // the wrapper's stream is the subquery; its boolean

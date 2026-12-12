@@ -100,9 +100,22 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] under load from other jobs the REFERENCE engine refuses connections (*connection rejected by
             remote interface*, *the ENGINE printed no describe*): three gates went red that way in the
             sweep of 2026-12-12 and are green alone. A gate should retry the engine side as it does fcwire.
-      - [ ] REFUSED, not slow (found by the bench): `SELECT COUNT(*) FROM U WHERE EXISTS (SELECT 1 FROM T
-            WHERE T.K = U.ID)` and `INSERT ... VALUES (GEN_ID(...) + (SELECT ...), 1)` answer *Dynamic SQL
-            Error*.
+      - [x] REFUSED, not slow (found by the bench): a correlated `EXISTS` / `IN (subquery)` over more than
+            4096 inner keys, or over 65 with an outer filter ANDed beside it. Answered now
+            (`serve-real-corrprobe.sh`, 53 cells): the membership cap is 32768, an AND with a single-group
+            side grows by addition, and the executor reads an index key from an outer row and hash-probes
+            an EXISTS past its first eight outer rows.
+      - [ ] ...what is left of it: TWO large memberships ANDed (`G IN (SELECT ..) AND X IN (SELECT ..)`,
+            19 x 600 keys) are a real product past the multiplicative cap and still refused (the gate's one
+            RECORDED cell); and where the prepare evaluates the membership itself the predicate is n ORed
+            equalities walked per row - `ID IN (SELECT K FROM T)` over 20000 x 20000 is 5 s, the engine
+            0.1. Both want ONE set-membership term with a hash in `Predicate`, not n groups.
+      - [ ] `INSERT ... VALUES (GEN_ID(<a system generator>, 0) + (SELECT ...), 1)` answers *Dynamic SQL
+            Error* (the bench's own statement; a plain scalar-subquery INSERT works).
+      - [ ] a gate helper that RETRIES must not re-run a statement that may have executed: `genrow`'s did
+            after an empty answer and read every later generator cell three too high in the loaded sweep
+            of 2026-12-12 (fixed there - only a refused attach is retried). `locktimeout`'s ">= 1 s"
+            cell went red in the same sweep on the ENGINE's side. Both green alone.
       - [ ] the bench itself: isql start-up noise still zeroes a row now and then; an in-process timer
             (fbq, one session, a clock around each statement) would be exact.
 - [ ] `serve-real-domainsecurity.sh`: ONE unexplained red in the full sweep of 2026-12-12 (the memo build) -

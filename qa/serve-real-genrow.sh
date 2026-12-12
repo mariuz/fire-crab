@@ -105,7 +105,13 @@ fc_rows() {
               db.detach();process.exit(0);});
           });' 2>/dev/null)
         case "$r" in
-            *CONN_ERR*|"") n=$((n + 1)); sleep 0.3 ;;
+            # ONLY a refused attach is asked again: nothing ran. An EMPTY
+            # answer (the 15 s timeout on a loaded box) may come after the
+            # server already executed the statement, and asking again
+            # advanced the generator twice - every later cell of a full
+            # sweep then read three too high (2026-12-12). It is reported.
+            *CONN_ERR*) n=$((n + 1)); sleep 0.3 ;;
+            "") echo "<no answer>"; return ;;
             *) printf '%s\n' "$r" | strip; return ;;
         esac
     done

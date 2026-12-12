@@ -13,6 +13,35 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — a correlated subquery over a large inner set
+
+### Fixed
+- **`EXISTS (SELECT 1 FROM T WHERE T.K = U.ID)` was REFUSED** (*Dynamic
+  SQL Error*) once T held more than 4096 distinct keys, and so was
+  `U.ID IN (SELECT K FROM T)`; with an outer filter ANDed beside it the
+  refusal began at 65 keys. Two size caps of the prepare's normal form:
+  the additive one is 32768 now, and a product with a single group on
+  either side is counted as the addition it is.
+- **PERFORMANCE: the executor opened the inner relation whole for every
+  outer row.** An index key may be read from an outer stream's field or
+  expression (`T.K = U.ID`, `T.ID = U.ID + 19000`: 26 s -> 0.1), and past
+  its first eight outer rows an `EXISTS` over a filtered relation is a
+  hash probe by the equality's inner side, the whole filter still
+  deciding each candidate (an unindexed text key, 2000 over 20000:
+  29 s -> under 1).
+
+### Guarded
+- `serve-real-corrprobe.sh` (53 cells): keys indexed, unindexed, scaled,
+  text, built from an expression; NULL on either side; NOT; residual
+  filters; fewer outer rows than the probe waits for; IN / ANY / ALL.
+  One cell RECORDS what is still refused - two large memberships ANDed.
+- `genrow`'s helper no longer re-runs a statement after an empty answer
+  (it advanced the generator twice under load).
+
+Sweep: 532 gates, 25983 OK, the 95 recorded red lines; two gates red
+under load only (`genrow` by that retry, `locktimeout` on the engine's
+side), both green alone.
+
 ## 2026-12-12 — how fast, beside the engine
 
 `qa/bench.sh` asks the question the gates do not: the same statements on
