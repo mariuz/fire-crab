@@ -228,6 +228,19 @@ struck in the ledger's closing section.
 - **[live]** `WHERE E.N = 'x' OR T.ID = 1` over a LEFT join swallows the
   engine's 22018 (answers the row and ends cleanly).
 
+- **[HIGH, live] a client that binds DECFLOAT natively is dropped.**
+  The gates run on node-firebird 2.17.1, which sends a DECFLOAT `?` as
+  text. Under **node-firebird 2.27.0** (it describes and binds
+  DECFLOAT / INT128 itself) a full sweep finds four gates newly red,
+  all on a DECFLOAT parameter: `dfparambind` 89 cells, `slottype` 10,
+  `numericwhere` 9, `dfparam16` 2 - the engine answers
+  (`? / 3` → 3.333..., `D34 = ?` → its row), this server answers an
+  error or **resets the connection** (`read ECONNRESET`). Every other
+  gate (523) is unchanged under the newer driver. The QA client stays at
+  2.17.1 until this is fixed (`NODE_PATH=<a 2.27 install> qa/sweep.sh
+  dfparam slottype numericwhere` reproduces it); then the driver moves
+  and the DECFLOAT-through-node bullet below is re-measured.
+
 ### Wrong answers and wrong writes (this server is the wrong side) - fix these first
 
 - **[HIGH, narrowed]** regression: `CREATE PROCEDURE ... select 1 from rdb$database with lock into n` was accepted. *Today:* fix holds - fire-crab refuses and RDB$PROCEDURES count is 0 on both; only the vector differs: engine `HY000 Cannot select system table "SYSTEM"."RDB$DATABASE" for update WITH LOCK`, fire-crab bare `42000 Dynamic SQL Error`. `ledger:8374`
