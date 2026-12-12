@@ -451,3 +451,11 @@ Those 13 database-path gates (`join`, `groupby`, `having`, `query`,
 `project`, `where`, `insert`, `syscat`, `types`, `outerjoin`,
 `joinchain`, `joingroup`, `orderagg`) have never run in ANY sweep,
 serial or parallel. Wiring their fixtures in is real uncovered surface.
+
+**Where a gate's time goes (measured 2026-12-12).** One trivial cell
+against the engine costs 93 ms as the gates ask it - a fresh `isql` and
+attach per cell - 59 ms through a bare file path, and 2.7 ms (TCP) or
+1.4 ms (embedded) when one session answers every cell. The attach is
+the cost, not the network: a persistent session per gate side is the
+speed-up worth building, and an embedded reference changes little once
+that exists. The plan and its open questions are in `TODO.md`.
