@@ -81,6 +81,23 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       `sudo -n rm` fallbacks in other gates are harmless (a plain `rm` follows).
 - [ ] The engine's `pthread_mutex_trylock failed. Error code 22` under parallel sweeps (2026-10-02 .. 10-04) did
       not recur in the two `-j 8` sweeps of 2026-12-12; `qa/sweep.sh` still probes the engine before and after.
+- [ ] **SPEED, beside the engine** (`qa/bench.sh`; 2026-12-12 after the catalog memo: small statements
+      4-5x the engine, scans 2-5x, and these far worse):
+      - [ ] a PSQL expression the body grammar cannot hold is answered as `SELECT <expr> FROM RDB$DATABASE`,
+            PLANNED AGAIN every evaluation with the variables substituted as text (`eval_raw_scalar_to`):
+            a 10000-step loop is 660 ms, the engine 2.5. Compile once, bind the variables.
+      - [ ] `x IN (SELECT ...)` probes the (now cached) subquery rows linearly per outer row: 81 ms over
+            19 rows, 346 ms over 2000, engine 6. A hash of the set when the comparison is an equality.
+      - [ ] the executor MATERIALISES every row of a stream (all fields decoded, a Vec per row) before it
+            filters: full scans are 2-5x the engine. Decode only the fields the request reads
+            (`sort_fields` already knows them), filter while scanning.
+      - [ ] the fixed cost of a small statement is still ~1.2 ms (engine 0.3): `load_procedure` and
+            `dsql_catalog_for` on every prepare are next in the profile.
+      - [ ] REFUSED, not slow (found by the bench): `SELECT COUNT(*) FROM U WHERE EXISTS (SELECT 1 FROM T
+            WHERE T.K = U.ID)` and `INSERT ... VALUES (GEN_ID(...) + (SELECT ...), 1)` answer *Dynamic SQL
+            Error*.
+      - [ ] the bench itself: isql start-up noise still zeroes a row now and then; an in-process timer
+            (fbq, one session, a clock around each statement) would be exact.
 - [ ] `serve-real-domainsecurity.sh`: ONE unexplained red in the full sweep of 2026-12-12 (the memo build) -
       fire-crab's `CREATE DOMAIN` answered *Unknow error* through node. Green alone (3 runs) and in two
       `-j 8` sweeps of its family afterwards; not reproduced, not explained. Watch for it.

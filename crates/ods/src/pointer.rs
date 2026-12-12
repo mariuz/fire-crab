@@ -62,9 +62,10 @@ impl<'a> PointerPage<'a> {
 /// which is what a low-level tool wants), yielding data page numbers
 /// in (sequence, slot) order.
 pub fn relation_data_pages(file: &crate::Image, page_size: usize, relation: u16) -> Vec<u32> {
-    let mut pps: Vec<PointerPage> = file
-        .pages()
-        .filter(|p| p[0] == PageType::Pointer as u8)
+    let _ = page_size;
+    let mut pps: Vec<PointerPage> = crate::memo::pages_of_kind(file, crate::memo::KIND_POINTER)
+        .into_iter()
+        .filter_map(|n| file.page(n))
         .filter_map(PointerPage::decode)
         .filter(|pp| pp.relation == relation)
         .collect();

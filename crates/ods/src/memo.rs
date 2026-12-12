@@ -1,0 +1,460 @@
+//! A MEMO FOR WHAT IS READ FROM THE CATALOG, valid for exactly as long as
+//! the pages it was read from.
+//!
+//! Every statement resolves names, column lists and field sources by
+//! walking catalog relations, and it does so many times over - once per
+//! call site, and in an executor once per ROW. On a 20000-row table that
+//! was the whole cost of a statement: `SELECT S FROM T WHERE ID = ?` spent
+//! 8 ms where the engine spends 0.3, a subquery probed per row spent 9 s.
+//!
+//! The answer to such a read is a pure function of (a) the pages it looked
+//! at and (b) the thread's catalog reader view ([crate::tra::reader_view]).
+//! An [Image] page is an `Arc<[u8]>` that a writer REPLACES rather than
+//! edits while anyone else holds it ([Image::page_mut] copies a shared
+//! page), so "the same pages" is a pointer comparison: the memo records
+//! which pages a computation read - holding each `Arc`, which is also what
+//! keeps a writer from editing it in place and keeps its address from being
+//! reused - and an entry is served only while every one of them is still
+//! the page in the image asked about, the image has the same number of
+//! pages, and the reader view and the DDL transaction are the same.
+//!
+//! So nothing is invalidated by hand, and nothing can be forgotten: a
+//! commit rewrites a TIP page, DDL rewrites a catalog page, and either one
+//! is a different `Arc`. A write to a USER table touches none of them and
+//! costs the memo nothing.
+//!
+//! A computation that asks for the image as a whole (`pages()`,
+//! `to_bytes()`) depends on all of it and is not stored.
+use crate::Image;
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Default)]
+struct Rec {
+    pages: Vec<u32>,
+    whole: bool,
+    /// it asked WHICH pages are TIP pages / pointer pages
+    kinds: [bool; 2],
+}
+
+struct Entry {
+    /// the image this was last found valid for: the same stamp is the
+    /// same bytes, and nothing else needs looking at
+    stamp: Cell<u64>,
+    /// the generation of the TIP / pointer page SET it was computed over
+    kinds: [Option<u64>; 2],
+    num_pages: usize,
+    ddl_tx: Option<u64>,
+    view: Option<crate::tra::OwnTx>,
+    deps: Vec<(u32, Option<Arc<[u8]>>)>,
+    value: Box<dyn Any>,
+}
+
+thread_local! {
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+    static RECS: RefCell<Vec<Rec>> = const { RefCell::new(Vec::new()) };
+    static CACHE: RefCell<HashMap<&'static str, HashMap<String, Entry>>> = RefCell::new(HashMap::new());
+    static ENTRIES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// More entries than this and the thread's memo starts over - a bound,
+/// not a policy: a session that touches this many distinct names is rare.
+const MAX_ENTRIES: usize = 8192;
+
+/// [Image::page] reports every page it serves while a computation is
+/// being recorded. One thread-local read when nothing is.
+#[inline]
+pub(crate) fn touch(page: u32) {
+    if DEPTH.with(|d| d.get()) > 0 {
+        RECS.with(|r| {
+            if let Some(top) = r.borrow_mut().last_mut() {
+                top.pages.push(page);
+            }
+        });
+    }
+}
+
+/// The computation looked at the image as a whole.
+#[inline]
+pub(crate) fn touch_all() {
+    if DEPTH.with(|d| d.get()) > 0 {
+        RECS.with(|r| {
+            if let Some(top) = r.borrow_mut().last_mut() {
+                top.whole = true;
+            }
+        });
+    }
+}
+
+struct Recording;
+impl Recording {
+    fn start() -> Recording {
+        DEPTH.with(|d| d.set(d.get() + 1));
+        RECS.with(|r| r.borrow_mut().push(Rec::default()));
+        Recording
+    }
+}
+impl Drop for Recording {
+    // also on a panic inside the computation: the recorder is popped and
+    // what it saw is handed to the one around it
+    fn drop(&mut self) {
+        DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        RECS.with(|r| {
+            let mut r = r.borrow_mut();
+            if let Some(mine) = r.pop() {
+                if let Some(outer) = r.last_mut() {
+                    outer.pages.extend(mine.pages);
+                    outer.whole |= mine.whole;
+                    outer.kinds[0] |= mine.kinds[0];
+                    outer.kinds[1] |= mine.kinds[1];
+                }
+            }
+        });
+    }
+}
+
+fn valid(e: &Entry, file: &Image, view: &Option<crate::tra::OwnTx>) -> bool {
+    if e.ddl_tx != file.ddl_tx || e.view != *view {
+        return false;
+    }
+    if e.stamp.get() == file.stamp() {
+        return true;
+    }
+    let ok = e.num_pages == file.num_pages()
+        && (0..2).all(|k| e.kinds[k].is_none_or(|g| kind_generation(file, k) == g))
+        && e.deps.iter().all(|(n, was)| match (file.page_arc(*n), was) {
+            (Some(now), Some(was)) => Arc::ptr_eq(now, was),
+            (None, None) => true,
+            _ => false,
+        });
+    if ok {
+        e.stamp.set(file.stamp());
+    }
+    ok
+}
+
+/// A fresh image stamp - see [Image]'s `stamp`.
+pub(crate) fn next_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// WHICH PAGES ARE OF A KIND. The readers found the TIP pages and a
+/// relation's pointer pages by looking at the type byte of EVERY page of
+/// the file, on every call - catalog-free, and the whole cost of a small
+/// statement on a large file. The set is kept here instead, per thread,
+/// and brought up to an image by comparing page identities with the image
+/// it was last brought up to: only a page that is a different `Arc` has
+/// its type byte read again. Same stamp, nothing to do at all.
+struct KindIndex {
+    stamp: u64,
+    page_size: usize,
+    held: Vec<Arc<[u8]>>,
+    /// page numbers, ascending - the order the whole-file scan gave
+    sets: [Vec<u32>; 2],
+    /// changes whenever a set's membership does; never reused
+    gens: [u64; 2],
+}
+
+pub(crate) const KIND_TIP: usize = 0;
+pub(crate) const KIND_POINTER: usize = 1;
+const KIND_BYTE: [u8; 2] = [crate::PageType::TransactionInventory as u8, crate::PageType::Pointer as u8];
+
+thread_local! {
+    static KINDS: RefCell<KindIndex> = const { RefCell::new(KindIndex {
+        stamp: 0, page_size: 0, held: Vec::new(), sets: [Vec::new(), Vec::new()], gens: [0, 0],
+    }) };
+}
+
+fn kind_of(page: &[u8], page_size: usize) -> Option<usize> {
+    // (a trailing short page is no page: `Image::pages` skips it too)
+    if page.len() != page_size {
+        return None;
+    }
+    KIND_BYTE.iter().position(|b| page.first() == Some(b))
+}
+
+fn sync_kinds(ix: &mut KindIndex, file: &Image) {
+    if ix.stamp == file.stamp() {
+        return;
+    }
+    let arcs = file.page_arcs();
+    let ps = file.page_size();
+    let same_size = ix.page_size == ps;
+    let mut changed = [false; 2];
+    // pages the image no longer has
+    if ix.held.len() > arcs.len() {
+        let n = arcs.len() as u32;
+        for k in 0..2 {
+            let before = ix.sets[k].len();
+            ix.sets[k].retain(|p| *p < n);
+            changed[k] |= ix.sets[k].len() != before;
+        }
+        ix.held.truncate(arcs.len());
+    }
+    for (i, now) in arcs.iter().enumerate() {
+        let known = same_size && ix.held.get(i).is_some_and(|was| Arc::ptr_eq(was, now));
+        if known {
+            continue;
+        }
+        let kind = kind_of(now, ps);
+        for k in 0..2 {
+            let at = ix.sets[k].binary_search(&(i as u32));
+            match (kind == Some(k), at) {
+                (true, Err(pos)) => {
+                    ix.sets[k].insert(pos, i as u32);
+                    changed[k] = true;
+                }
+                (false, Ok(pos)) => {
+                    ix.sets[k].remove(pos);
+                    changed[k] = true;
+                }
+                _ => {}
+            }
+        }
+        if i < ix.held.len() {
+            ix.held[i] = now.clone();
+        } else {
+            ix.held.push(now.clone());
+        }
+    }
+    for k in 0..2 {
+        if changed[k] {
+            ix.gens[k] = next_stamp();
+        }
+    }
+    ix.page_size = ps;
+    ix.stamp = file.stamp();
+}
+
+fn kind_generation(file: &Image, kind: usize) -> u64 {
+    KINDS.with(|ix| {
+        let mut ix = ix.borrow_mut();
+        sync_kinds(&mut ix, file);
+        ix.gens[kind]
+    })
+}
+
+/// The numbers of the pages of `kind` ([KIND_TIP], [KIND_POINTER]) in
+/// `file`, ascending - what filtering `file.pages()` on the type byte
+/// finds, without reading the file.
+pub(crate) fn pages_of_kind(file: &Image, kind: usize) -> Vec<u32> {
+    if DEPTH.with(|d| d.get()) > 0 {
+        RECS.with(|r| {
+            if let Some(top) = r.borrow_mut().last_mut() {
+                top.kinds[kind] = true;
+            }
+        });
+    }
+    KINDS.with(|ix| {
+        let mut ix = ix.borrow_mut();
+        sync_kinds(&mut ix, file);
+        ix.sets[kind].clone()
+    })
+}
+
+/// `compute()`, or the answer it gave the last time it was asked `what`
+/// about `arg` and read these same pages. `what` names the computation
+/// (one name per function and result type), `arg` everything else its
+/// answer depends on besides the image and the reader view.
+pub fn memo<T: Clone + 'static>(file: &Image, what: &'static str, arg: &str, compute: impl FnOnce() -> T) -> T {
+    if disabled() {
+        return compute();
+    }
+    let view = crate::tra::reader_view();
+    let hit = CACHE.with(|c| {
+        let c = c.borrow();
+        let e = c.get(what)?.get(arg)?;
+        if !valid(e, file, &view) {
+            return None;
+        }
+        let v = e.value.downcast_ref::<T>()?.clone();
+        // a memo around this one depends on what this one depended on
+        if DEPTH.with(|d| d.get()) > 0 {
+            RECS.with(|r| {
+                if let Some(top) = r.borrow_mut().last_mut() {
+                    top.pages.extend(e.deps.iter().map(|(n, _)| *n));
+                    top.kinds[0] |= e.kinds[0].is_some();
+                    top.kinds[1] |= e.kinds[1].is_some();
+                }
+            });
+        }
+        Some(v)
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let (value, rec) = {
+        let guard = Recording::start();
+        let value = compute();
+        let rec = RECS.with(|r| r.borrow().last().map(|t| (t.pages.clone(), t.whole, t.kinds)));
+        drop(guard);
+        (value, rec)
+    };
+    let Some((mut pages, whole, asked)) = rec else { return value };
+    if whole || pages.is_empty() {
+        return value;
+    }
+    let kinds = [0, 1].map(|k| asked[k].then(|| kind_generation(file, k)));
+    pages.sort_unstable();
+    pages.dedup();
+    let deps = pages.into_iter().map(|n| (n, file.page_arc(n).cloned())).collect();
+    let entry = Entry { stamp: Cell::new(file.stamp()), kinds, num_pages: file.num_pages(), ddl_tx: file.ddl_tx, view, deps, value: Box::new(value.clone()) };
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if ENTRIES.with(|n| n.get()) >= MAX_ENTRIES {
+            c.clear();
+            ENTRIES.with(|n| n.set(0));
+        }
+        if c.entry(what).or_default().insert(arg.to_string(), entry).is_none() {
+            ENTRIES.with(|n| n.set(n.get() + 1));
+        }
+    });
+    value
+}
+
+/// `FC_NO_MEMO=1` turns the memo off - to measure it, and to rule it out.
+fn disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("FC_NO_MEMO").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image() -> Image {
+        Image::from_bytes(&[0u8; 64], 16)
+    }
+
+    #[test]
+    fn an_answer_is_served_until_a_page_it_read_is_written() {
+        let mut img = image();
+        let calls = Cell::new(0);
+        let read = |img: &Image| {
+            memo(img, "t-served", "a", || {
+                calls.set(calls.get() + 1);
+                img.page(1).map(|p| p[0])
+            })
+        };
+        assert_eq!(read(&img), Some(0));
+        assert_eq!(read(&img), Some(0));
+        assert_eq!(calls.get(), 1, "the second ask is the memo's");
+        // a write to a page it did NOT read costs nothing
+        img.page_mut(2).unwrap()[0] = 9;
+        assert_eq!(read(&img), Some(0));
+        assert_eq!(calls.get(), 1);
+        // a write to the page it read is a different page
+        img.page_mut(1).unwrap()[0] = 7;
+        assert_eq!(read(&img), Some(7));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_clone_shares_the_answer_and_its_own_write_does_not_reach_the_original() {
+        let img = image();
+        let calls = Cell::new(0);
+        let read = |img: &Image| {
+            memo(img, "t-clone", "a", || {
+                calls.set(calls.get() + 1);
+                img.page(0).map(|p| p[3])
+            })
+        };
+        assert_eq!(read(&img), Some(0));
+        let mut work = img.clone();
+        assert_eq!(read(&work), Some(0));
+        assert_eq!(calls.get(), 1);
+        work.page_mut(0).unwrap()[3] = 5;
+        assert_eq!(read(&work), Some(5));
+        assert_eq!(read(&img), Some(0), "the original still reads its own page");
+        assert_eq!(calls.get(), 3, "one entry per key: the original recomputes");
+    }
+
+    #[test]
+    fn an_outer_memo_depends_on_what_an_inner_hit_depended_on() {
+        let mut img = image();
+        let inner = |img: &Image| memo(img, "t-inner", "a", || img.page(3).map(|p| p[0]));
+        assert_eq!(inner(&img), Some(0)); // the inner entry exists first
+        let outer = |img: &Image| memo(img, "t-outer", "a", || inner(img).map(|v| v + 1));
+        assert_eq!(outer(&img), Some(1)); // computed over an inner HIT
+        img.page_mut(3).unwrap()[0] = 4;
+        assert_eq!(outer(&img), Some(5), "the outer answer did not outlive page 3");
+    }
+
+    #[test]
+    fn growth_and_the_reader_view_are_part_of_the_question() {
+        let mut img = image();
+        let calls = Cell::new(0);
+        let read = |img: &Image| {
+            memo(img, "t-grow", "a", || {
+                calls.set(calls.get() + 1);
+                (img.page(0).is_some(), img.page(9).is_some())
+            })
+        };
+        assert_eq!(read(&img), (true, false));
+        img.grow(16 * 10);
+        assert_eq!(read(&img), (true, true));
+        assert_eq!(calls.get(), 2);
+        let _g = crate::tra::ReaderViewGuard::set(Some(crate::tra::OwnTx::default()));
+        read(&img);
+        assert_eq!(calls.get(), 3, "another reader view is another question");
+    }
+
+    #[test]
+    fn the_pages_of_a_kind_follow_the_image_without_reading_it() {
+        let tip = crate::PageType::TransactionInventory as u8;
+        let mut img = image();
+        assert_eq!(pages_of_kind(&img, KIND_TIP), Vec::<u32>::new());
+        img.page_mut(2).unwrap()[0] = tip;
+        assert_eq!(pages_of_kind(&img, KIND_TIP), vec![2]);
+        let snapshot = img.clone();
+        img.page_mut(1).unwrap()[0] = tip;
+        img.page_mut(2).unwrap()[0] = 0;
+        assert_eq!(pages_of_kind(&img, KIND_TIP), vec![1]);
+        assert_eq!(pages_of_kind(&snapshot, KIND_TIP), vec![2], "the snapshot's own set");
+        img.grow(16 * 6);
+        img.page_mut(5).unwrap()[0] = tip;
+        assert_eq!(pages_of_kind(&img, KIND_TIP), vec![1, 5]);
+        // and it is what the whole-file scan finds
+        let scan: Vec<u32> = img.pages().enumerate().filter(|(_, p)| p[0] == tip).map(|(i, _)| i as u32).collect();
+        assert_eq!(pages_of_kind(&img, KIND_TIP), scan);
+    }
+
+    #[test]
+    fn an_answer_over_the_pages_of_a_kind_does_not_outlive_a_new_page_of_that_kind() {
+        let tip = crate::PageType::TransactionInventory as u8;
+        let mut img = image();
+        img.page_mut(2).unwrap()[0] = tip;
+        let calls = Cell::new(0);
+        let read = |img: &Image| {
+            memo(img, "t-kind", "a", || {
+                calls.set(calls.get() + 1);
+                pages_of_kind(img, KIND_TIP).iter().filter_map(|n| img.page(*n)).count()
+            })
+        };
+        assert_eq!(read(&img), 1);
+        img.page_mut(0).unwrap()[5] = 1; // an unrelated write
+        assert_eq!(read(&img), 1);
+        assert_eq!(calls.get(), 1);
+        img.page_mut(3).unwrap()[0] = tip; // a page it never read BECOMES one
+        assert_eq!(read(&img), 2);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_whole_image_read_is_not_stored() {
+        let img = image();
+        let calls = Cell::new(0);
+        let read = |img: &Image| {
+            memo(img, "t-whole", "a", || {
+                calls.set(calls.get() + 1);
+                img.pages().count()
+            })
+        };
+        assert_eq!(read(&img), 4);
+        assert_eq!(read(&img), 4);
+        assert_eq!(calls.get(), 2);
+    }
+}

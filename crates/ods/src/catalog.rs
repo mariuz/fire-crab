@@ -75,6 +75,10 @@ fn relation_row(image: &[u8]) -> Option<(u16, String)> {
 /// `RDB$RELATIONS` data pages - the from-file mirror of
 /// `SELECT RDB$RELATION_ID, RDB$RELATION_NAME FROM RDB$RELATIONS`.
 pub fn list_relations(file: &crate::Image, page_size: usize) -> Vec<(u16, String)> {
+    crate::memo::memo(file, "catalog::list_relations", "", || list_relations_read(file, page_size))
+}
+
+fn list_relations_read(file: &crate::Image, page_size: usize) -> Vec<(u16, String)> {
     let mut out = Vec::new();
     let tips = crate::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, REL_RELATIONS) {
@@ -149,7 +153,11 @@ pub fn relation_columns(file: &crate::Image, page_size: usize, relation_name: &s
     if let Some(hit) = cached_system_columns(file, page_size, relation_name) {
         return hit;
     }
-    relation_columns_uncached(file, page_size, relation_name)
+    // A USER relation's columns do change - and every change rewrites a
+    // catalog page, which is what [crate::memo] watches.
+    crate::memo::memo(file, "catalog::relation_columns", relation_name, || {
+        relation_columns_uncached(file, page_size, relation_name)
+    })
 }
 
 fn cached_system_columns(

@@ -24,9 +24,12 @@ pub struct TipChain<'a> {
 
 impl<'a> TipChain<'a> {
     pub fn read(file: &'a crate::Image, page_size: usize) -> Option<TipChain<'a>> {
-        let mut tips: Vec<TipPage> = file
-            .pages()
-            .filter(|p| p[0] == crate::PageType::TransactionInventory as u8)
+        // (which pages are TIP pages is kept by [crate::memo] - this read
+        // the type byte of every page of the file, on every call)
+        let _ = page_size;
+        let mut tips: Vec<TipPage> = crate::memo::pages_of_kind(file, crate::memo::KIND_TIP)
+            .into_iter()
+            .filter_map(|n| file.page(n))
             .filter_map(TipPage::decode)
             .collect();
         if tips.is_empty() {

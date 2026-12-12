@@ -327,6 +327,16 @@ pub fn indexes_of(
     page_size: usize,
     table: &str,
 ) -> Result<Vec<IndexInfo>, String> {
+    // asked by every plan, and a walk of RDB$INDICES each time: held
+    // until a page that walk read is rewritten ([fire_crab_ods::memo])
+    fire_crab_ods::memo::memo(file, "opt::indexes_of", table, || indexes_of_read(file, page_size, table))
+}
+
+fn indexes_of_read(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    table: &str,
+) -> Result<Vec<IndexInfo>, String> {
     let rel = resolve_relation(file, page_size, "RDB$INDICES")
         .ok_or("no RDB$INDICES")?;
     let formats = system_relation_formats(file, page_size, "RDB$INDICES")

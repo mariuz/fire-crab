@@ -13,6 +13,47 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — how fast, beside the engine
+
+`qa/bench.sh` asks the question the gates do not: the same statements on
+one fixture (20000 rows) under the engine and under fcwire, ms each, the
+session cost cancelled. The first run said: a key lookup 8.5 ms (engine
+0.3), `G IN (SELECT ...)` 9.3 s (6 ms), a 10000-step PSQL loop 8.5 s.
+
+### Fixed
+- **PERFORMANCE: the catalog was re-read for every question, and in an
+  executor for every ROW.** `ods::memo` holds the answer of a catalog
+  read for exactly as long as the pages it read: a page is an `Arc` a
+  writer replaces, so validity is a pointer comparison and nothing is
+  invalidated by hand (a commit rewrites a TIP page, DDL a catalog page).
+  On it: `relation_columns` of a user table, `list_relations`, the
+  executor's `catalog_lookup`, the optimizer's `indexes_of`.
+- **PERFORMANCE: the TIP chain and a relation's pointer pages were found
+  by reading the type byte of every page of the file, per call.** The
+  set of pages of each kind is kept per thread and brought up to an image
+  by page identity (an image carries a stamp: same stamp, same bytes).
+- **PERFORMANCE: `view_of` walked RDB$RELATIONS for every relation of
+  every plan** (17 of 28 samples of a PSQL loop) - held until DDL now.
+- **PERFORMANCE: `K BETWEEN a AND b` kept the full scan** where its
+  `>= AND <=` spelling used the index (19 ms against 2).
+- **PERFORMANCE: a quantified subquery was re-opened - after a deep copy
+  of its tree - for every outer row.** One whose stream cannot differ
+  between rows is opened once per execution; no query tree is built at
+  run time any more (`Exec::open_stream`).
+- **PERFORMANCE: a row was deep-copied onto the evaluation stack for
+  every row judged** and every scanned row was decoded twice; a field
+  read built an owned (relation, name) key. Frames share their row, the
+  second decode is gone, the lookup borrows.
+
+Measured after (best of three, a busy box - read the ratio's size, not
+its digits): key lookup 1.6 ms, index range 1.8, `IN` subquery 81,
+COUNT(*) 12, the PSQL loop 660, 200 lookups in a block 7.4. Sweep: 531
+gates, nothing unexpected, 1076 s.
+
+### Added
+- `qa/bench.sh`; `qa/noderun.js` + `qa/noderun.sh` (one node attachment
+  per gate side; `cmpparam` 438 s -> ~50 s, output identical).
+
 ## 2026-12-12 — a statement on a large catalog; one session per gate side
 
 ### Fixed

@@ -57657,6 +57657,7 @@ fn parse_call_args(text: &str, allow_placeholder: bool) -> Option<Vec<Option<Val
 }
 
 /// A view's source text and its own column names, in field-id order.
+#[derive(Clone)]
 struct ViewDef {
     source: String,
     cols: Vec<String>,
@@ -59390,6 +59391,15 @@ fn decides_relation(seen: bool, row_name: Option<&str>, want: &str) -> bool {
 /// write of an `UPDATE ... WHERE ID IN (SELECT ... JOIN PUBLIC.T ...)`
 /// (review-caught). The first row of the name decides, view or not.
 fn view_of(db: &Database, name: &str) -> Option<ViewDef> {
+    // EVERY plan asks this of every relation it names, and the answer is
+    // a walk of RDB$RELATIONS: 17 of 28 samples of a PSQL loop whose
+    // body evaluates one expression. Held until DDL, like the rest of
+    // what a plan derives from the catalog ([Database::meta_memo]); the
+    // key is the name as written, so `"v"` beside V memoise apart.
+    db.meta_memo("view-def", name.trim_end(), || view_of_uncached(db, name)).as_ref().clone()
+}
+
+fn view_of_uncached(db: &Database, name: &str) -> Option<ViewDef> {
     let want_rel = rel_row_name(db, name);
     let (rcols, rdescs) = sys_rel(db, "RDB$RELATIONS")?;
     let fid = |n: &str| rcols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);

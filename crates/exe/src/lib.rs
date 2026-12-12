@@ -3338,6 +3338,10 @@ pub fn with_read_view<T>(
 }
 
 /// [visible_rows] under the current [READ_AS] view.
+// (The executor passes NO descriptors: it presents each row through the
+// format that row was written under, from the image, so the scan's own
+// decode through the newest format was a second decode of every row that
+// nothing read - a third of a full scan.)
 fn visible_rows_now(
     file: &fire_crab_ods::Image,
     page_size: usize,
@@ -3465,9 +3469,15 @@ struct StreamFrame {
     /// the bound relation's name - blr_field resolves through it;
     /// None for an aggregate frame, whose row is SLOT-indexed and
     /// read by blr_fid
-    relation: Option<String>,
+    ///
+    /// SHARED, like the row and the descriptors below: a frame is cloned
+    /// onto the evaluation stack for every row it is judged for
+    /// ([Exec::with_binding]) and into every pair a join builds, and a
+    /// deep copy there - the name, every value, every text - was most of
+    /// what a full scan cost (13 of 28 samples in malloc).
+    relation: Option<std::sync::Arc<str>>,
     /// field-id (or map-slot) -> values of the CURRENT row
-    row: Vec<Value>,
+    row: std::sync::Arc<Vec<Value>>,
     /// the row's record number and version transaction - the sort
     /// record's dbkey/trans pair; None for a frame with no row
     /// (aggregate output, an outer join's padding, a union row).
@@ -3479,7 +3489,7 @@ struct StreamFrame {
     /// producer could not derive them (a sort over ties then
     /// declines); Some(empty) for window-extra frames, whose
     /// computed columns the tiebreak omits (roadmap boundary).
-    slot_descs: Option<Vec<SlotDesc>>,
+    slot_descs: Option<std::sync::Arc<Vec<SlotDesc>>>,
 }
 
 /// One scanned row with its record identity - what the sort record's
@@ -4812,7 +4822,8 @@ struct Exec<'a> {
     /// (relation, field name) -> field id: a blr_field resolves through
     /// RDB$RELATION_FIELDS, which was walked on EVERY evaluation (a 20,000
     /// row scan with one comparison took 6 s on the route)
-    field_ids: std::collections::HashMap<(String, String), usize>,
+    #[allow(clippy::type_complexity)]
+    field_ids: std::collections::HashMap<String, std::collections::HashMap<String, (usize, Option<Result<std::rc::Rc<Expr>, String>>)>>,
     /// EXECUTE PROCEDURE mode: the first blr_stall ends the request
     halt_at_stall: bool,
     /// fields referenced anywhere in the current request scope, per
@@ -4820,6 +4831,57 @@ struct Exec<'a> {
     /// Stmt::For. Sorts filter it to their frames' contexts for the
     /// sort map's data fields.
     sort_fields: SortFields,
+    /// A quantified subquery's rows, by the address of its node in the
+    /// request tree, when its stream is invariant (`None`: it is not) -
+    /// see [Bool::Quantified]'s evaluation. The tree is borrowed for the
+    /// whole execution and no node is ever built at run time, so an
+    /// address is a node.
+    #[allow(clippy::type_complexity)]
+    invariant_rows: std::collections::HashMap<usize, Option<std::rc::Rc<Vec<Vec<StreamFrame>>>>>,
+}
+
+/// Can this stream's rows differ between two openings in one execution?
+/// Deliberately narrow: a relation, or a derived table over one whose
+/// filter compares ITS OWN fields with literals and parameters. Anything
+/// that could read an outer row, a variable, a generator or another
+/// subquery answers false and is re-opened as before.
+fn stream_is_invariant(stream: &Stream) -> bool {
+    fn own_expr(e: &Expr, ctx: u8) -> bool {
+        match e {
+            Expr::Field(c, _) | Expr::Fid(c, _) => *c == ctx,
+            Expr::Literal(_) | Expr::Parameter(..) => true,
+            Expr::Arith(_, a, b) => own_expr(a, ctx) && own_expr(b, ctx),
+            Expr::Negate(a) => own_expr(a, ctx),
+            _ => false,
+        }
+    }
+    fn own_bool(b: &Bool, ctx: u8) -> bool {
+        match b {
+            Bool::Cmp(_, a, c) => own_expr(a, ctx) && own_expr(c, ctx),
+            Bool::And(a, c) | Bool::Or(a, c) => own_bool(a, ctx) && own_bool(c, ctx),
+            Bool::Not(a) => own_bool(a, ctx),
+            Bool::Missing(a) => own_expr(a, ctx),
+            Bool::Between(a, lo, hi) => own_expr(a, ctx) && own_expr(lo, ctx) && own_expr(hi, ctx),
+            Bool::InList(a, list) => own_expr(a, ctx) && list.iter().all(|e| own_expr(e, ctx)),
+            _ => false,
+        }
+    }
+    match stream {
+        Stream::Relation { .. } => true,
+        Stream::Derived(r) => match &r.stream {
+            Stream::Relation { context, .. } => {
+                r.boolean.as_ref().is_none_or(|b| own_bool(b, *context))
+                    && r.sort.is_empty()
+                    && r.first.is_none()
+                    && r.skip.is_none()
+                    && r.project.is_empty()
+                    && r.plan_indices.is_empty()
+                    && !r.singular
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The looper (`EXE_looper`): execute the statement tree synchronously,
@@ -4954,6 +5016,7 @@ fn bind_and_execute_mode_inner(
         continuing: None,
         computed: std::collections::HashMap::new(),
         field_ids: std::collections::HashMap::new(),
+        invariant_rows: std::collections::HashMap::new(),
         halt_at_stall,
         sort_fields: SortFields::default(),
     };
@@ -5146,10 +5209,26 @@ impl<'a> Exec<'a> {
     /// stream frames one "row" of the source stands for - one frame
     /// for a scan, one per joined stream for a join.
     fn open_rse(&mut self, rse: &Rse) -> Result<Vec<Vec<StreamFrame>>, String> {
-        let mut bindings: Vec<Vec<StreamFrame>> = match &rse.stream {
+        let bindings = self.open_stream(&rse.stream, rse.boolean.as_ref(), &rse.plan_indices)?;
+        self.finish_rse(rse, bindings)
+    }
+
+    /// The rows of a STREAM alone - no filter, sort, limit or projection.
+    /// `boolean` is only what an index retrieval may read its key from
+    /// (the filter itself is [Exec::finish_rse]'s). Taking the stream by
+    /// reference is what lets a caller open one WITHOUT building a
+    /// temporary [Rse] around a clone of it - a deep copy of the tree for
+    /// every outer row, and nodes whose addresses mean nothing.
+    fn open_stream(
+        &mut self,
+        stream: &Stream,
+        boolean: Option<&Bool>,
+        plan_indices: &[String],
+    ) -> Result<Vec<Vec<StreamFrame>>, String> {
+        let bindings: Vec<Vec<StreamFrame>> = match stream {
             Stream::Relation { name, context } => {
-                let rows = if rse.plan_indices.is_empty() {
-                    match self.keyed_scan(name, *context, rse.boolean.as_ref())? {
+                let rows = if plan_indices.is_empty() {
+                    match self.keyed_scan(name, *context, boolean)? {
                         Some(rows) => rows,
                         None => self.scan_relation(name)?,
                     }
@@ -5159,14 +5238,15 @@ impl<'a> Exec<'a> {
                     // records fetch by number, visibility decided on
                     // the record itself (the index only says where
                     // records MIGHT be)
-                    self.scan_relation_bitmap(name, &rse.plan_indices)?
+                    self.scan_relation_bitmap(name, plan_indices)?
                 };
+                let rel_name: std::sync::Arc<str> = std::sync::Arc::from(name.as_str());
                 rows.into_iter()
                     .map(|hit| {
                         vec![StreamFrame {
                             context: *context,
-                            relation: Some(name.clone()),
-                            row: hit.row,
+                            relation: Some(rel_name.clone()),
+                            row: std::sync::Arc::new(hit.row),
                             recno: Some(hit.recno),
                             txn: Some(hit.txn),
                             slot_descs: None,
@@ -5176,12 +5256,13 @@ impl<'a> Exec<'a> {
             }
             Stream::Aggregate(agg) => {
                 let (rows, descs) = self.open_aggregate(agg)?;
+                let descs = descs.map(std::sync::Arc::new);
                 rows.into_iter()
                     .map(|row| {
                         vec![StreamFrame {
                             context: agg.context,
                             relation: None,
-                            row,
+                            row: std::sync::Arc::new(row),
                             recno: None,
                             txn: None,
                             slot_descs: descs.clone(),
@@ -5432,10 +5513,10 @@ impl<'a> Exec<'a> {
                         out.push(vec![StreamFrame {
                             context: *context,
                             relation: None,
-                            row: row.clone(),
+                            row: std::sync::Arc::new(row.clone()),
                             recno: None,
                             txn: None,
-                            slot_descs: rec_descs.clone(),
+                            slot_descs: rec_descs.clone().map(std::sync::Arc::new),
                         }]);
                     }
                     depth += 1;
@@ -5447,10 +5528,10 @@ impl<'a> Exec<'a> {
                         let frame = vec![StreamFrame {
                             context: *context,
                             relation: None,
-                            row,
+                            row: std::sync::Arc::new(row),
                             recno: None,
                             txn: None,
-                            slot_descs: rec_descs.clone(),
+                            slot_descs: rec_descs.clone().map(std::sync::Arc::new),
                         }];
                         let keep = match rec_boolean {
                             None => Some(true),
@@ -5544,16 +5625,22 @@ impl<'a> Exec<'a> {
                         out.push(vec![StreamFrame {
                             context: *context,
                             relation: None,
-                            row,
+                            row: std::sync::Arc::new(row),
                             recno: None,
                             txn: None,
-                            slot_descs: union_descs.clone(),
+                            slot_descs: union_descs.clone().map(std::sync::Arc::new),
                         }]);
                     }
                 }
                 out
             }
         };
+        Ok(bindings)
+    }
+
+    /// What an [Rse] does to its stream's rows: filter, DISTINCT, sort,
+    /// FIRST/SKIP.
+    fn finish_rse(&mut self, rse: &Rse, mut bindings: Vec<Vec<StreamFrame>>) -> Result<Vec<Vec<StreamFrame>>, String> {
         // FilteredStream - over an aggregate this is HAVING
         if let Some(b) = &rse.boolean {
             let mut kept = Vec::new();
@@ -6066,10 +6153,10 @@ impl<'a> Exec<'a> {
                 rows[ri].extra.push(StreamFrame {
                     context: w.context,
                     relation: None,
-                    row: slots,
+                    row: std::sync::Arc::new(slots),
                     recno: None,
                     txn: None,
-                    slot_descs: Some(Vec::new()),
+                    slot_descs: Some(std::sync::Arc::new(Vec::new())),
                 });
             }
             let mut reordered = Vec::with_capacity(rows.len());
@@ -6235,8 +6322,8 @@ impl<'a> Exec<'a> {
                 .map(|hit| {
                     vec![StreamFrame {
                         context: js.context,
-                        relation: Some(js.name.clone()),
-                        row: hit.row,
+                        relation: Some(std::sync::Arc::from(js.name.as_str())),
+                        row: std::sync::Arc::new(hit.row),
                         recno: Some(hit.recno),
                         txn: Some(hit.txn),
                         slot_descs: None,
@@ -6244,17 +6331,7 @@ impl<'a> Exec<'a> {
                 })
                 .collect()),
             JoinSource::Nested(inner) => {
-                let rse = Rse {
-                    stream: (**inner).clone(),
-                    boolean: None,
-                    sort: Vec::new(),
-                    first: None,
-                    skip: None,
-                    project: Vec::new(),
-                    plan_indices: Vec::new(),
-                    singular: false,
-                };
-                self.open_rse(&rse)
+                self.open_stream(inner, None, &[])
             }
         }
     }
@@ -6292,7 +6369,7 @@ impl<'a> Exec<'a> {
         // index-driven read of an old row must re-scale and default-fill
         // it too
         let newest_defaults = self.newest_defaults(rel);
-        let rows: Vec<RowHit> = visible_rows_now(self.file, self.page_size, rel, &descs, &tips)
+        let rows: Vec<RowHit> = visible_rows_now(self.file, self.page_size, rel, &[], &tips)
             .into_iter()
             .filter(|vr| bitmap.contains(&vr.recno))
             .map(|vr| RowHit {
@@ -6511,23 +6588,39 @@ impl<'a> Exec<'a> {
         // swap the band) and a mix of columns keep the scan.
         let mut bounds: std::collections::HashMap<usize, (Option<(Value, bool)>, Option<(Value, bool)>)> =
             std::collections::HashMap::new();
+        // (a BETWEEN that reaches here as its own node - `K BETWEEN ? AND ?`
+        // straight from DSQL - is the same two bounds: it used to keep the
+        // scan, 19 ms where its `>= AND <=` spelling took 2)
+        let mut tests: Vec<(&String, &Expr, u8)> = Vec::new();
         for c in &cs {
-            let Bool::Cmp(op, x, y) = c else { continue };
-            let (field, val, op) = match (x, y) {
-                (Expr::Field(cx, f), v @ (Expr::Literal(_) | Expr::Parameter(..))) if *cx == context => (f, v, *op),
-                (v @ (Expr::Literal(_) | Expr::Parameter(..)), Expr::Field(cx, f)) if *cx == context => {
-                    // mirrored: `5 < K` is `K > 5`
-                    let m = match *op {
-                        blr::LSS => blr::GTR,
-                        blr::LEQ => blr::GEQ,
-                        blr::GTR => blr::LSS,
-                        blr::GEQ => blr::LEQ,
-                        o => o,
-                    };
-                    (f, v, m)
+            match c {
+                Bool::Cmp(op, x, y) => match (x, y) {
+                    (Expr::Field(cx, f), v @ (Expr::Literal(_) | Expr::Parameter(..))) if *cx == context => tests.push((f, v, *op)),
+                    (v @ (Expr::Literal(_) | Expr::Parameter(..)), Expr::Field(cx, f)) if *cx == context => {
+                        // mirrored: `5 < K` is `K > 5`
+                        let m = match *op {
+                            blr::LSS => blr::GTR,
+                            blr::LEQ => blr::GEQ,
+                            blr::GTR => blr::LSS,
+                            blr::GEQ => blr::LEQ,
+                            o => o,
+                        };
+                        tests.push((f, v, m));
+                    }
+                    _ => {}
+                },
+                Bool::Between(
+                    Expr::Field(cx, f),
+                    lo @ (Expr::Literal(_) | Expr::Parameter(..)),
+                    hi @ (Expr::Literal(_) | Expr::Parameter(..)),
+                ) if *cx == context => {
+                    tests.push((f, lo, blr::GEQ));
+                    tests.push((f, hi, blr::LEQ));
                 }
-                _ => continue,
-            };
+                _ => {}
+            }
+        }
+        for (field, val, op) in tests {
             if !matches!(op, blr::LSS | blr::LEQ | blr::GTR | blr::GEQ) {
                 continue;
             }
@@ -6688,7 +6781,7 @@ impl<'a> Exec<'a> {
         // wrong numbers where a client SELECT over the same file read
         // right ones.
         let newest_defaults = self.newest_defaults(rel);
-        let rows: Vec<RowHit> = visible_rows_now(self.file, self.page_size, rel, &descs, &tips)
+        let rows: Vec<RowHit> = visible_rows_now(self.file, self.page_size, rel, &[], &tips)
             .into_iter()
             .map(|vr| RowHit {
                 row: fire_crab_ods::format::present_record(
@@ -8082,9 +8175,12 @@ impl<'a> Exec<'a> {
                     .relation
                     .clone()
                     .ok_or("bare field over an aggregate frame")?;
-                let key = (rel_name.clone(), name.clone());
-                let fid = match self.field_ids.get(&key) {
-                    Some(f) => *f,
+                // ONE lookup by borrowed names: this is asked for every
+                // field of every row, and building an owned (relation,
+                // name) key each time was three allocations a field
+                let known = self.field_ids.get(&*rel_name).and_then(|m| m.get(name.as_str())).cloned();
+                let (fid, stored) = match known {
+                    Some(k) => k,
                     None => {
                         let cols = relation_columns(self.file, self.page_size, &rel_name);
                         // EXACT: a BLR field name is the catalog's own spelling
@@ -8095,24 +8191,17 @@ impl<'a> Exec<'a> {
                             .find(|c| c.name == *name)
                             .ok_or_else(|| format!("field {} unknown", name))?;
                         let f = col.field_id as usize;
-                        self.field_ids.insert(key.clone(), f);
-                        f
-                    }
-                };
-                // A COMPUTED BY column has NO record bytes: its stored
-                // expression is evaluated over THIS row, with context 0
-                // bound to the relation - the engine's own numbering in
-                // RDB$COMPUTED_BLR (probed on the employee sample:
-                // EMPLOYEE.FULL_NAME is `last_name || ', ' || first_name`
-                // as `blr_field 0`, and a slot read answered NULL for
-                // every manager in ORG_CHART)
-                let stored = match self.computed.get(&key) {
-                    Some(c) => c.clone(),
-                    None => {
+                        // A COMPUTED BY column has NO record bytes: its stored
+                        // expression is evaluated over THIS row, with context 0
+                        // bound to the relation - the engine's own numbering in
+                        // RDB$COMPUTED_BLR (probed on the employee sample:
+                        // EMPLOYEE.FULL_NAME is `last_name || ', ' || first_name`
+                        // as `blr_field 0`, and a slot read answered NULL for
+                        // every manager in ORG_CHART)
                         let c = computed_field_blr(self.file, self.page_size, &rel_name, name)
                             .map(|b| parse_value_blr(&b).map(std::rc::Rc::new));
-                        self.computed.insert(key, c.clone());
-                        c
+                        self.field_ids.entry(rel_name.to_string()).or_default().insert(name.clone(), (f, c.clone()));
+                        (f, c)
                     }
                 };
                 match stored {
@@ -8249,22 +8338,38 @@ impl<'a> Exec<'a> {
                 // for the NULL row and every no-match row, `a > all`
                 // over a NULL-holding set FALSE, while the literal-list
                 // twin `a in (10, null)` stays three-valued NULL)
-                let comparison = rse.boolean.clone();
-                let inner = Rse {
-                    stream: rse.stream.clone(),
-                    boolean: None,
-                    sort: Vec::new(),
-                    first: None,
-                    skip: None,
-                    project: Vec::new(),
-                    plan_indices: Vec::new(),
-                    singular: false,
+                //
+                // THE SUBQUERY IS OPENED ONCE when nothing in it can differ
+                // from one outer row to the next ([stream_is_invariant]):
+                // this executor reads one immutable image, so such a
+                // stream's rows are the same rows every time. It used to
+                // be re-opened - after a deep copy of its tree - for every
+                // outer row: `G IN (SELECT ID FROM U WHERE ID < 20)` over
+                // 20000 rows took 9 s, then 0.55 s once the catalog reads
+                // under it were memoised, where the engine takes 6 ms.
+                let comparison = rse.boolean.as_ref();
+                let key = &**rse as *const Rse as usize;
+                let held = match self.invariant_rows.get(&key) {
+                    Some(h) => h.clone(),
+                    None => {
+                        let h = if stream_is_invariant(&rse.stream) {
+                            Some(std::rc::Rc::new(self.open_stream(&rse.stream, None, &[])?))
+                        } else {
+                            None
+                        };
+                        self.invariant_rows.insert(key, h.clone());
+                        h
+                    }
+                };
+                let rows = match held {
+                    Some(r) => r,
+                    None => std::rc::Rc::new(self.open_stream(&rse.stream, None, &[])?),
                 };
                 let mut unknown = false;
-                for binding in self.open_rse(&inner)? {
-                    let v = match &comparison {
+                for binding in rows.iter() {
+                    let v = match comparison {
                         None => Some(true),
-                        Some(c) => self.with_binding(&binding, |ex| ex.bool_eval(c))?,
+                        Some(c) => self.with_binding(binding, |ex| ex.bool_eval(c))?,
                     };
                     match (all, v) {
                         (false, Some(true)) => return Ok(Some(true)),
@@ -8370,8 +8475,8 @@ fn padding_frames(src: &JoinSource) -> Vec<StreamFrame> {
     match src {
         JoinSource::Rel(js) => vec![StreamFrame {
             context: js.context,
-            relation: Some(js.name.clone()),
-            row: Vec::new(),
+            relation: Some(std::sync::Arc::from(js.name.as_str())),
+            row: std::sync::Arc::new(Vec::new()),
             recno: None,
             txn: None,
             slot_descs: None,
@@ -8382,8 +8487,8 @@ fn padding_frames(src: &JoinSource) -> Vec<StreamFrame> {
             }
             Stream::Relation { name, context } => vec![StreamFrame {
                 context: *context,
-                relation: Some(name.clone()),
-                row: Vec::new(),
+                relation: Some(std::sync::Arc::from(name.as_str())),
+                row: std::sync::Arc::new(Vec::new()),
                 recno: None,
                 txn: None,
                 slot_descs: None,
@@ -9513,6 +9618,27 @@ fn distinct_row_greater(cand: &[Value], kept: &[Value]) -> bool {
 /// One column of the first committed primary row of a system relation
 /// whose `keys` columns all equal the given (blank-trimmed) texts.
 fn catalog_lookup(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    relation: &str,
+    keys: &[(&str, &str)],
+    want: &str,
+) -> Option<Value> {
+    // asked once per ROW by a keyed scan (a computed column's source):
+    // the memo answers until a page the walk read is rewritten
+    let mut arg = format!("{relation}\u{1f}{want}");
+    for (c, v) in keys {
+        arg.push('\u{1f}');
+        arg.push_str(c);
+        arg.push('\u{1e}');
+        arg.push_str(v);
+    }
+    fire_crab_ods::memo::memo(file, "exe::catalog_lookup", &arg, || {
+        catalog_lookup_read(file, page_size, relation, keys, want)
+    })
+}
+
+fn catalog_lookup_read(
     file: &fire_crab_ods::Image,
     page_size: usize,
     relation: &str,

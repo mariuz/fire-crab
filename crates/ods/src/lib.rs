@@ -24,6 +24,7 @@
 //!   the Firebird 4+ extended run lengths (control bytes -1/-2).
 
 pub mod delta;
+pub mod memo;
 pub mod blr;
 pub mod btr;
 pub mod btw;
@@ -95,6 +96,10 @@ pub use tra::{visible_rows, Snapshot, TipChain};
 pub struct Image {
     pages: Vec<std::sync::Arc<[u8]>>,
     page_size: usize,
+    /// WHICH BYTES THESE ARE: a number no two different contents share.
+    /// A clone keeps it (same pages), every write takes a new one - so
+    /// "the image I answered about" is one comparison ([memo]).
+    stamp: u64,
     /// THE TRANSACTION A DDL STATEMENT WRITES UNDER. While set, every
     /// catalog row and back version the `ddl` module writes carries this
     /// id instead of a freshly minted committed one (`dml::
@@ -237,6 +242,7 @@ impl Image {
         Image {
             pages,
             page_size,
+            stamp: memo::next_stamp(),
             ddl_tx: None,
             ddl_residue: Vec::new(),
             ddl_deferred: Vec::new(),
@@ -246,6 +252,7 @@ impl Image {
     /// The whole image as one contiguous vector - for a whole-file write
     /// or a caller that still needs a flat buffer.
     pub fn to_bytes(&self) -> Vec<u8> {
+        memo::touch_all();
         let mut out = Vec::with_capacity(self.byte_len());
         for p in &self.pages {
             out.extend_from_slice(p);
@@ -273,7 +280,24 @@ impl Image {
     /// The bytes of page `page`, `None` when there is no such page.
     #[inline]
     pub fn page(&self, page: u32) -> Option<&[u8]> {
+        memo::touch(page);
         self.pages.get(page as usize).map(|a| a.as_ref())
+    }
+
+    /// The shared page itself - its identity is what [memo] compares.
+    #[inline]
+    pub(crate) fn page_arc(&self, page: u32) -> Option<&std::sync::Arc<[u8]>> {
+        self.pages.get(page as usize)
+    }
+
+    #[inline]
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    #[inline]
+    pub(crate) fn page_arcs(&self) -> &[std::sync::Arc<[u8]>] {
+        &self.pages
     }
 
     /// The MUTABLE bytes of page `page`, copying that one page out of any
@@ -281,6 +305,7 @@ impl Image {
     /// snapshot. `None` when there is no such page.
     #[inline]
     pub fn page_mut(&mut self, page: u32) -> Option<&mut [u8]> {
+        self.stamp = memo::next_stamp();
         let arc = self.pages.get_mut(page as usize)?;
         if std::sync::Arc::get_mut(arc).is_none() {
             let owned: std::sync::Arc<[u8]> = std::sync::Arc::from(&**arc);
@@ -293,6 +318,7 @@ impl Image {
     /// used to produce (a trailing short page is skipped, as chunks_exact
     /// dropped a partial final chunk).
     pub fn pages(&self) -> impl Iterator<Item = &[u8]> {
+        memo::touch_all();
         let ps = self.page_size;
         self.pages
             .iter()
@@ -304,6 +330,7 @@ impl Image {
     /// whole pages - what `file.resize(bytes, 0)` did for a file that only
     /// ever grows by whole pages.
     pub fn grow(&mut self, bytes: usize) {
+        self.stamp = memo::next_stamp();
         if self.page_size == 0 {
             return;
         }
@@ -319,6 +346,7 @@ impl Image {
     /// replaces a page's `Arc` through `page_mut`. A page present on one
     /// side and not the other counts as changed.
     pub fn changed_pages(&self, base: &Image) -> Vec<u32> {
+        memo::touch_all();
         let n = self.pages.len().max(base.pages.len());
         (0..n)
             .filter(|&i| match (self.pages.get(i), base.pages.get(i)) {

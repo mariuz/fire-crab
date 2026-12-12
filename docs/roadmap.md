@@ -472,3 +472,10 @@ other half: 456 s became 26.5 s, but most of it was fcwire reloading
 every user function's signature on every prepare (640 ms for `SELECT 1`
 on that fixture; memoised per image and transaction, 23 ms). The sweep
 went from 1264 s to 1139 s with one gate moved.
+
+Speed is measured too now (`qa/bench.sh`, the same statements under the
+engine and under fcwire). The catalog memo (`ods::memo`: an answer lives
+as long as the pages it was read from) took a key lookup from 8.5 ms to
+1.6 and `IN (SELECT ...)` from 9.3 s to 81 ms; the engine is still 4-5x
+faster on small statements and far ahead on PSQL loops. What is next is
+in `TODO.md` under SPEED.
