@@ -13,7 +13,10 @@
 #   - past the first few outer rows an EXISTS over a filtered relation is a
 #     hash probe by the equality's inner side, the whole filter still
 #     deciding every candidate;
-#   - an IN over an invariant set is hashed once.
+#   - an IN over an invariant set is hashed once;
+#   - and where the PREPARE evaluates the set, its thousands of ORed
+#     equalities are answered as one integer, text or exact-numeric set
+#     (section 5) - walked per row they took 5 s where the engine takes 0.1.
 # So every cell here is a COUNT or a short ordered list the two must agree
 # on, over inner sets on both sides of the old cap, keyed by an indexed
 # integer, an unindexed one, a scaled numeric, text, an expression, with
@@ -151,12 +154,36 @@ refused "4 two subqueries in one WHERE" "SELECT COUNT(*) FROM T WHERE G IN (SELE
 c "4 ...two small ones"                               "T WHERE G IN (SELECT ID FROM U WHERE ID < 6) AND X IN (SELECT Y FROM U WHERE ID < 9)"
 both "4 the rows, ordered" "SELECT FIRST 4 ID, G FROM T WHERE G IN (SELECT ID FROM U WHERE ID BETWEEN 97 AND 99) ORDER BY ID DESC;"
 
-echo "--- 5. the server is alive and did not panic"
+echo "--- 5. a membership the prepare evaluates: thousands of keys as ONE set, not a list walked per row"
+c "5 6000 integer keys against the primary key"       "T WHERE ID IN (SELECT K FROM T)"
+c "5 ...NOT IN"                                       "T WHERE ID NOT IN (SELECT K FROM T WHERE K > 3000)"
+c "5 ...a filter ANDed in front"                      "T WHERE G > 50 AND ID IN (SELECT K FROM T)"
+c "5 ...and behind"                                   "T WHERE ID IN (SELECT K FROM T) AND G > 50"
+c "5 ...a column holding NULLs"                       "T WHERE X IN (SELECT K FROM T)"
+c "5 6000 scaled keys, the same scale"                "T WHERE N IN (SELECT N FROM T)"
+c "5 a scaled column against integer keys"            "T WHERE N IN (SELECT ID FROM U)"
+c "5 an integer column against scaled keys"           "T WHERE G IN (SELECT N FROM T)"
+c "5 scale 1 against scale 2"                         "U WHERE M IN (SELECT N FROM T)"
+c "5 ...NOT IN"                                       "U WHERE M NOT IN (SELECT N FROM T)"
+c "5 5000 text keys"                                  "T WHERE S IN (SELECT S FROM T WHERE ID > 1000)"
+c "5 text keys with trailing blanks"                  "U WHERE NAME IN (SELECT S || '   ' FROM T)"
+c "5 ...NOT IN"                                       "U WHERE NAME NOT IN (SELECT S FROM T WHERE ID < 3000)"
+c "5 under OR"                                        "T WHERE G = 3 OR ID IN (SELECT K FROM T WHERE K < 3000)"
+c "5 NOT IN a large set holding NULL"                 "T WHERE ID NOT IN (SELECT X FROM T)"
+c "5 NOT IN, the column holding NULLs"                "T WHERE X NOT IN (SELECT K FROM T WHERE K > 300)"
+c "5 <> ALL over 3000 keys"                           "T WHERE ID <> ALL (SELECT K FROM T WHERE K < 3000)"
+c "5 NOT IN 3000 text keys"                           "T WHERE S NOT IN (SELECT S FROM T WHERE ID > 3000)"
+c "5 NOT IN scaled keys, a filter beside it"          "T WHERE N NOT IN (SELECT N FROM T WHERE ID > 3000) AND G < 50"
+c "5 NOT (x IN ...)"                                  "T WHERE NOT (ID IN (SELECT K FROM T WHERE K > 3000))"
+both "5 the rows, ordered" "SELECT FIRST 4 ID, N FROM T WHERE N IN (SELECT M FROM U WHERE ID > 690) ORDER BY ID DESC;"
+both "5 a SUM over the kept rows" "SELECT SUM(ID), MIN(N), MAX(S) FROM T WHERE ID IN (SELECT K FROM T WHERE K BETWEEN 100 AND 4500);"
+
+echo "--- 6. the server is alive and did not panic"
 ran=$((ran + 1))
-if kill -0 $srv 2>/dev/null && ! grep -aq 'panicked at' "/tmp/fc-serve-corrprobe-$PORT.log"; then echo "OK   5 no panic in the server log"
-else echo "FAIL 5 the server panicked or died"; fail=1; fi
+if kill -0 $srv 2>/dev/null && ! grep -aq 'panicked at' "/tmp/fc-serve-corrprobe-$PORT.log"; then echo "OK   6 no panic in the server log"
+else echo "FAIL 6 the server panicked or died"; fail=1; fi
 
 echo "ran $ran checks"
 # counted from a measured run: cells that silently disappear fail the gate
-if [ "$ran" -lt 53 ]; then echo "FAIL only $ran checks ran; 53 were measured"; fail=1; fi
+if [ "$ran" -lt 75 ]; then echo "FAIL only $ran checks ran; 75 were measured"; fail=1; fi
 exit $fail

@@ -13109,9 +13109,297 @@ struct Predicate {
     /// split of a bound NaN against a text column ([Predicate::bind]).
     /// Empty = unknown, never "all indexed".
     unindexed: Vec<usize>,
+    /// How each conjunct can be answered without walking every group
+    /// ([Predicate::shapes]) - derived from `groups`/`tags` on first use,
+    /// never copied by a clone.
+    shapes: ShapeCell,
+    /// ...and the whole of it as one conjunction ([Predicate::chain])
+    chain: ChainCell,
+}
+
+/// [Predicate::chain]'s cache; empty in a clone, as [ShapeCell] is.
+#[derive(Default)]
+struct ChainCell(std::sync::OnceLock<Option<Vec<ChainStep>>>);
+impl Clone for ChainCell {
+    fn clone(&self) -> ChainCell {
+        ChainCell::default()
+    }
+}
+
+/// [Predicate::shapes]' cache. A clone starts EMPTY: a predicate is
+/// cloned to be rebuilt (bind, the invariant strip), and a shape belongs
+/// to the groups it was read from.
+#[derive(Default)]
+struct ShapeCell(std::sync::OnceLock<Vec<(u32, ConjShape)>>);
+impl Clone for ShapeCell {
+    fn clone(&self) -> ShapeCell {
+        ShapeCell::default()
+    }
+}
+
+/// What one conjunct's alternatives ARE, where that is simpler than a
+/// list to walk. `x IN (SELECT ...)` arrives as one ORed equality per
+/// key - 20000 groups, every one compared for every row: `ID IN (SELECT
+/// K FROM T)` over 20000 rows took 5 s, the engine 0.1.
+enum ConjShape {
+    /// walk the groups ([Predicate::conjunct])
+    Walk,
+    /// every group carries the SAME one plain comparison under this tag
+    /// (the outer filter of `A > 5 AND x IN (...)`, multiplied into
+    /// every group): the first group's verdict is every group's
+    Same,
+    /// every group's term is `fid = <key>`: TRUE when the value is in
+    /// the set, FALSE when it is not, UNKNOWN for a NULL - what the walk
+    /// answers, since such a term neither raises nor answers UNKNOWN
+    /// over a value of its own kind
+    Set(usize, KeySet),
+}
+
+/// The keys of a run of `fid = <key>` (or `fid <> <key>`) terms.
+enum KeySet {
+    Int(std::collections::HashSet<i64>),
+    /// trailing blanks not significant on either side
+    Str(std::collections::HashSet<String>),
+    /// exact numerics through [num_cmp], which aligns scales: held with
+    /// their trailing zeros stripped ([exact_key]), so 2.50 and 2.5 are
+    /// one key
+    Num(std::collections::HashSet<(i128, i32)>),
+}
+
+impl KeySet {
+    /// The set a run of terms forms: all `fid <op> <key>` over one
+    /// column, one operator and one kind of key. None = not such a run.
+    fn of(terms: &[&Term], op: Cmp) -> Option<(usize, KeySet)> {
+        use std::collections::HashSet;
+        match terms.first()? {
+            Term::Cmp(fid, o, Rhs::Int(_)) if *o == op => {
+                let mut set = HashSet::with_capacity(terms.len());
+                for t in terms {
+                    match t {
+                        Term::Cmp(f, o, Rhs::Int(v)) if f == fid && *o == op => set.insert(*v),
+                        _ => return None,
+                    };
+                }
+                Some((*fid, KeySet::Int(set)))
+            }
+            Term::Cmp(fid, o, Rhs::Str(_)) if *o == op => {
+                let mut set = HashSet::with_capacity(terms.len());
+                for t in terms {
+                    match t {
+                        Term::Cmp(f, o, Rhs::Str(v)) if f == fid && *o == op => {
+                            set.insert(v.trim_end_matches(' ').to_string())
+                        }
+                        _ => return None,
+                    };
+                }
+                Some((*fid, KeySet::Str(set)))
+            }
+            Term::NumCmp(fid, o, Rhs::Num(..) | Rhs::Int128(_)) if *o == op => {
+                let mut set = HashSet::with_capacity(terms.len());
+                for t in terms {
+                    match t {
+                        Term::NumCmp(f, o, Rhs::Num(r, sc)) if f == fid && *o == op => {
+                            set.insert(exact_key(*r as i128, *sc))
+                        }
+                        Term::NumCmp(f, o, Rhs::Int128(r)) if f == fid && *o == op => set.insert(exact_key(*r, 0)),
+                        _ => return None,
+                    };
+                }
+                Some((*fid, KeySet::Num(set)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Is the value one of the keys? `Some(None)` is UNKNOWN (a NULL);
+    /// `None` is "not this set's to say" - an out-of-range old row
+    /// raises, an approximate or DECFLOAT value compares by promotion -
+    /// and the caller evaluates the terms themselves.
+    fn holds(&self, v: Option<&Value>) -> Option<Option<bool>> {
+        match (self, v) {
+            (_, None | Some(Value::Null)) => Some(None),
+            (KeySet::Int(set), Some(Value::Int(i))) => Some(Some(set.contains(i))),
+            (KeySet::Str(set), Some(Value::Text(t))) => Some(Some(set.contains(t.trim_end_matches(' ')))),
+            (KeySet::Num(set), Some(v @ (Value::Int(_) | Value::Scaled(..) | Value::Int128(..)))) => {
+                let (r, sc) = numeric_parts(v)?;
+                Some(Some(set.contains(&exact_key(r, sc))))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// An exact numeric as (raw, scale) with no trailing zero in `raw` - two
+/// values [num_cmp] calls equal have the same one.
+fn exact_key(mut raw: i128, scale: i8) -> (i128, i32) {
+    if raw == 0 {
+        return (0, 0);
+    }
+    let mut scale = scale as i32;
+    while raw % 10 == 0 {
+        raw /= 10;
+        scale += 1;
+    }
+    (raw, scale)
+}
+
+/// Below this many groups (or terms of one group) the walk is the
+/// faster answer.
+const SHAPE_MIN_GROUPS: usize = 16;
+
+/// ONE group read as the conjunction it is ([Predicate::chain]).
+enum ChainStep {
+    /// the term at this index
+    Term(usize),
+    /// the terms `from..to`, all `fid <> <key>` - what `x NOT IN (SELECT
+    /// ...)` arrives as, one conjunct per key
+    NotIn(usize, KeySet, usize, usize),
 }
 
 impl Predicate {
+    /// The conjunct tags in written order, each with its [ConjShape].
+    fn shapes(&self) -> &[(u32, ConjShape)] {
+        self.shapes.0.get_or_init(|| {
+            self.conjunct_tags()
+                .into_iter()
+                .map(|tag| (tag, self.shape_of(tag)))
+                .collect()
+        })
+    }
+
+    /// A SINGLE group of one term per conjunct, as steps to take in
+    /// order - the same walk [Predicate::matches] makes conjunct by
+    /// conjunct (a FALSE term ends the row, an UNKNOWN one fails it and
+    /// the walk goes on, an error raises where it is reached), without
+    /// searching the group for each tag's terms: `ID NOT IN (SELECT K
+    /// ...)` over 10000 keys is 10000 conjuncts of one term, and looking
+    /// each up was 10^8 steps a ROW - the statement did not return.
+    /// None = not that shape, or too small to matter.
+    fn chain(&self) -> Option<&[ChainStep]> {
+        self.chain
+            .0
+            .get_or_init(|| {
+                let (g, gt) = match (&self.groups[..], &self.tags[..]) {
+                    ([g], [gt]) if g.len() >= SHAPE_MIN_GROUPS && g.len() == gt.len() => (g, gt),
+                    _ => return None,
+                };
+                // ONE TERM A CONJUNCT, strictly: where two terms share a
+                // tag, an UNKNOWN before a FALSE makes the conjunct
+                // UNKNOWN and the walk goes on to what may raise
+                if gt.windows(2).any(|w| w[0] >= w[1]) {
+                    return None;
+                }
+                let mut steps = Vec::new();
+                let mut i = 0;
+                while i < g.len() {
+                    // the longest run from here that is one set
+                    let mut j = i;
+                    let key_of = |t: &Term| match t {
+                        Term::Cmp(f, Cmp::Ne, Rhs::Int(_)) => Some((*f, 0u8)),
+                        Term::Cmp(f, Cmp::Ne, Rhs::Str(_)) => Some((*f, 1)),
+                        Term::NumCmp(f, Cmp::Ne, Rhs::Num(..) | Rhs::Int128(_)) => Some((*f, 2)),
+                        _ => None,
+                    };
+                    if let Some(k) = key_of(&g[i]) {
+                        while j < g.len() && key_of(&g[j]) == Some(k) {
+                            j += 1;
+                        }
+                    }
+                    let run: Vec<&Term> = g[i..j].iter().collect();
+                    match (run.len() >= SHAPE_MIN_GROUPS).then(|| KeySet::of(&run, Cmp::Ne)).flatten() {
+                        Some((fid, set)) => {
+                            steps.push(ChainStep::NotIn(fid, set, i, j));
+                            i = j;
+                        }
+                        None => {
+                            steps.push(ChainStep::Term(i));
+                            i += 1;
+                        }
+                    }
+                }
+                Some(steps)
+            })
+            .as_deref()
+    }
+
+    fn shape_of(&self, tag: u32) -> ConjShape {
+        if self.groups.len() < SHAPE_MIN_GROUPS {
+            return ConjShape::Walk;
+        }
+        // the one term each group carries under the tag
+        let mut terms = Vec::with_capacity(self.groups.len());
+        for (g, gt) in self.groups.iter().zip(&self.tags) {
+            let mut it = g.iter().zip(gt).filter(|(_, tt)| **tt == tag).map(|(t, _)| t);
+            match (it.next(), it.next()) {
+                (Some(t), None) => terms.push(t),
+                _ => return ConjShape::Walk,
+            }
+        }
+        let same = |a: &Term, b: &Term| match (a, b) {
+            (Term::Cmp(f, o, Rhs::Int(x)), Term::Cmp(g, p, Rhs::Int(y))) => f == g && o == p && x == y,
+            (Term::Cmp(f, o, Rhs::Str(x)), Term::Cmp(g, p, Rhs::Str(y))) => f == g && o == p && x == y,
+            _ => false,
+        };
+        if terms.iter().all(|t| same(terms[0], t)) {
+            return ConjShape::Same;
+        }
+        match KeySet::of(&terms, Cmp::Eq) {
+            Some((fid, set)) => ConjShape::Set(fid, set),
+            None => ConjShape::Walk,
+        }
+    }
+
+    /// One conjunct's verdict, by its shape where it has one. Anything a
+    /// shape does not decide outright goes to the walk, which is the law.
+    fn conjunct_by(&self, tag: u32, shape: &ConjShape, values: &[Value]) -> Result<Option<bool>, EvalErr> {
+        match shape {
+            ConjShape::Walk => self.conjunct(tag, values, usize::MAX),
+            ConjShape::Same => self.conjunct(tag, values, 1),
+            ConjShape::Set(fid, set) => match set.holds(values.get(*fid)) {
+                Some(v) => Ok(v),
+                None => self.conjunct(tag, values, usize::MAX),
+            },
+        }
+    }
+
+    /// [Predicate::matches] over a [Predicate::chain].
+    fn matches_chain(&self, steps: &[ChainStep], values: &[Value]) -> Result<bool, EvalErr> {
+        let g = &self.groups[0];
+        let mut ok = true;
+        let mut term = |t: &Term, ok: &mut bool| -> Result<bool, EvalErr> {
+            Ok(match t.matches(values)? {
+                Some(true) => true,
+                Some(false) => false,
+                None => {
+                    *ok = false;
+                    true
+                }
+            })
+        };
+        for step in steps {
+            match step {
+                ChainStep::Term(i) => {
+                    if !term(&g[*i], &mut ok)? {
+                        return Ok(false);
+                    }
+                }
+                ChainStep::NotIn(fid, set, from, to) => match set.holds(values.get(*fid)) {
+                    Some(Some(true)) => return Ok(false),
+                    Some(Some(false)) => {}
+                    Some(None) => ok = false,
+                    None => {
+                        for t in &g[*from..*to] {
+                            if !term(t, &mut ok)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Ok(ok)
+    }
+
     /// A DNF whose provenance is derivable: ONE group is a plain
     /// conjunction (each term its own top-level conjunct), several
     /// groups are a plain top-level OR (one conjunct in total). Only
@@ -13123,7 +13411,7 @@ impl Predicate {
         } else {
             groups.iter().map(|g| vec![0; g.len()]).collect()
         };
-        Predicate { groups, tags, keys: Vec::new(), keys_known: false, unindexed: Vec::new() }
+        Predicate { groups, tags, keys: Vec::new(), keys_known: false, unindexed: Vec::new(), shapes: ShapeCell::default(), chain: ChainCell::default() }
     }
 
     fn tagged(groups: Vec<Vec<Term>>, tags: Vec<Vec<u32>>) -> Predicate {
@@ -13131,12 +13419,12 @@ impl Predicate {
             groups.iter().map(Vec::len).collect::<Vec<_>>(),
             tags.iter().map(Vec::len).collect::<Vec<_>>(),
         );
-        Predicate { groups, tags, keys: Vec::new(), keys_known: false, unindexed: Vec::new() }
+        Predicate { groups, tags, keys: Vec::new(), keys_known: false, unindexed: Vec::new(), shapes: ShapeCell::default(), chain: ChainCell::default() }
     }
 
     /// `WHERE 1=0`: no group to satisfy, matches nothing.
     fn empty() -> Predicate {
-        Predicate { groups: vec![], tags: vec![], keys: Vec::new(), keys_known: false, unindexed: Vec::new() }
+        Predicate { groups: vec![], tags: vec![], keys: Vec::new(), keys_known: false, unindexed: Vec::new(), shapes: ShapeCell::default(), chain: ChainCell::default() }
     }
 
     /// The keyable columns of the relation this filter reads, for the
@@ -13171,9 +13459,12 @@ impl Predicate {
     /// answers), FALSE stops an alternative's AND (`1=0 AND 1/0=1`
     /// answers no rows), UNKNOWN stops neither (`1=NULL AND 1/0=1`
     /// raises), and an error raises where the walk reaches it.
-    fn conjunct(&self, tag: u32, values: &[Value]) -> Result<Option<bool>, EvalErr> {
+    ///
+    /// `upto` bounds the groups walked - every one, or the first alone
+    /// where all are known to carry the same term ([ConjShape::Same]).
+    fn conjunct(&self, tag: u32, values: &[Value], upto: usize) -> Result<Option<bool>, EvalErr> {
         let mut unknown = false;
-        for (g, gt) in self.groups.iter().zip(&self.tags) {
+        for (g, gt) in self.groups.iter().zip(&self.tags).take(upto) {
             let mut all = true;
             let mut dead = false;
             for (t, tt) in g.iter().zip(gt) {
@@ -13226,9 +13517,12 @@ impl Predicate {
         if self.groups.is_empty() {
             return Ok(false);
         }
+        if let Some(steps) = self.chain() {
+            return self.matches_chain(steps, values);
+        }
         let mut ok = true;
-        for tag in self.conjunct_tags() {
-            match self.conjunct(tag, values)? {
+        for (tag, shape) in self.shapes() {
+            match self.conjunct_by(*tag, shape, values)? {
                 Some(true) => {}
                 Some(false) => return Ok(false),
                 None => ok = false,
@@ -14162,7 +14456,7 @@ impl Predicate {
             if !invariant(&bound, tag) {
                 continue;
             }
-            match bound.conjunct(tag, &[]).map_err(ExecErr::Eval)? {
+            match bound.conjunct(tag, &[], usize::MAX).map_err(ExecErr::Eval)? {
                 // the first FALSE stops the pass: nothing written
                 // after it evaluates (`1=0 AND 1/0=1` answers no rows)
                 Some(false) => return Ok(Predicate::empty()),
@@ -115818,13 +116112,39 @@ fn resolve_subqueries(
     let list_tokens = |vals: &[Value], key: bool, fc: &FoldColl| -> Option<Vec<Tok>> {
         let mut out = vec![Tok::LParen];
         // duplicates change nothing for membership and cost time
-        let mut seen: Vec<Tok> = Vec::new();
-        for v in vals {
-            let t = fold_value_tok(v, key, fc)?;
-            if !seen.iter().any(|s| tok_eq(s, &t)) {
-                seen.push(t);
-            }
+        // (found through a set, in first-seen order: a linear search of
+        // what was kept made 20000 keys 200 million comparisons - two
+        // thirds of the statement's time. What [tok_eq] cannot equate
+        // has no key and is always kept, as before.)
+        #[derive(Hash, PartialEq, Eq)]
+        enum Seen<'a> {
+            Int(i64),
+            Dec(i128, i64),
+            Str(&'a str),
+            StrKey(&'a str),
+            Null,
         }
+        let mut folded: Vec<Tok> = Vec::with_capacity(vals.len());
+        for v in vals {
+            folded.push(fold_value_tok(v, key, fc)?);
+        }
+        let mut have = std::collections::HashSet::with_capacity(folded.len());
+        let mut keep = vec![true; folded.len()];
+        for (i, t) in folded.iter().enumerate() {
+            let k = match t {
+                Tok::Int(x) => Seen::Int(*x as i64),
+                Tok::Dec(x, sx) => Seen::Dec(*x as i128, *sx as i64),
+                Tok::Str(x) => Seen::Str(x),
+                Tok::StrKey(x) => Seen::StrKey(x),
+                Tok::Null => Seen::Null,
+                _ => continue,
+            };
+            keep[i] = have.insert(k);
+        }
+        drop(have);
+        let mut keep = keep.into_iter();
+        folded.retain(|_| keep.next().unwrap_or(true));
+        let mut seen = folded;
         // A HASH KEY THE STRICT GRAMMAR REFUSES SINKS THE WHOLE BUILD,
         // whatever the other keys do: the engine raises for `A IN
         // (SELECT T FROM J2)` over J2 = {'1 2','12'} even though '12'
@@ -119900,6 +120220,15 @@ fn parse_predicate(
             let cap = if groups.len() == 1 || d.len() == 1 { DNF_MAX_OR_GROUPS } else { DNF_MAX_GROUPS };
             groups.len().checked_mul(d.len()).filter(|n| *n <= cap)?;
         }
+        // one group AND one group is that group, longer: grown in place.
+        // Copying it for every conjunct made `x NOT IN (<10000 keys>)` -
+        // 10000 conjuncts of one term - fifty million term copies.
+        if groups.len() == 1 && d.len() == 1 {
+            let g = d.into_iter().next().unwrap_or_default();
+            tags[0].extend(std::iter::repeat(i as u32).take(g.len()));
+            groups[0].extend(g);
+            continue;
+        }
         let mut next_g = Vec::with_capacity(groups.len() * d.len());
         let mut next_t = Vec::with_capacity(groups.len() * d.len());
         for (a, at) in groups.iter().zip(&tags) {
@@ -121379,6 +121708,11 @@ fn cross_dnf(parts: &[Ast], neg: bool) -> Option<Vec<Vec<RawTerm>>> {
         // each plan (corrprobe: six cells).
         let cap = if acc.len() == 1 || d.len() == 1 { DNF_MAX_OR_GROUPS } else { DNF_MAX_GROUPS };
         acc.len().checked_mul(d.len()).filter(|n| *n <= cap)?;
+        if acc.len() == 1 && d.len() == 1 {
+            // (grown in place - see [parse_predicate]'s twin of this loop)
+            acc[0].extend(d.into_iter().next().unwrap_or_default());
+            continue;
+        }
         let mut next = Vec::with_capacity(acc.len() * d.len());
         for a in &acc {
             for g in &d {

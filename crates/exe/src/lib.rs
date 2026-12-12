@@ -4851,6 +4851,8 @@ struct AnyProbe {
     table: std::collections::HashMap<String, Vec<usize>>,
     /// the one kind ([hash_key]'s first character) every key is of
     kind: char,
+    /// a row whose key is NULL was seen (it is in no bucket)
+    nulls: bool,
 }
 
 /// Can this stream's rows differ between two openings in one execution?
@@ -6917,6 +6919,7 @@ impl<'a> Exec<'a> {
         let Some((outer_key, inner_key)) = equi_key(c, &outer, &inner) else { return Ok(None) };
         let mut table: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
         let mut kind: Option<char> = None;
+        let mut nulls = false;
         for (i, row) in rows.iter().enumerate() {
             let v = self.with_binding(row, |ex| ex.eval(&inner_key))?;
             match hash_key(&v) {
@@ -6927,12 +6930,12 @@ impl<'a> Exec<'a> {
                     }
                     table.entry(k).or_default().push(i);
                 }
-                Some(None) => {} // NULL: equal to nothing
+                Some(None) => nulls = true, // NULL: equal to nothing
                 None => return Ok(None),
             }
         }
         let Some(kind) = kind else { return Ok(None) };
-        Ok(Some(AnyProbe { outer_key, table, kind }))
+        Ok(Some(AnyProbe { outer_key, table, kind, nulls }))
     }
 
     /// Run an evaluation with a binding's frames pushed.
@@ -8519,6 +8522,35 @@ impl<'a> Exec<'a> {
                                 return Ok(Some(false));
                             }
                             _ => {}
+                        }
+                    }
+                }
+                // `x NOT IN (SELECT ...)` IS `x <> ALL (...)`, and over such
+                // a set the same probe answers it: FALSE when the value is
+                // one of the keys - and, this fold being two-valued, FALSE
+                // too for a NULL value or a set holding a NULL, where every
+                // or some comparison is unknown. Only a bare `<>` between
+                // the two sides qualifies; the probe is built from its
+                // equality twin. 20000 outer rows over 10000 keys: 28 s
+                // walked, the engine 0.2.
+                if *all && !rows.is_empty() && self.invariant_rows.get(&key).is_some_and(|h| h.is_some()) {
+                    if let Some(Bool::Cmp(op, a, b)) = comparison {
+                        if *op == blr::NEQ {
+                            if !self.any_probes.contains_key(&key) {
+                                let twin = Bool::Cmp(blr::EQL, a.clone(), b.clone());
+                                let built = self.build_any_probe(Some(&twin), &rows)?;
+                                self.any_probes.insert(key, built.map(std::rc::Rc::new));
+                            }
+                            if let Some(Some(probe)) = self.any_probes.get(&key).cloned() {
+                                let v = self.eval(&probe.outer_key)?;
+                                match hash_key(&v) {
+                                    Some(None) => return Ok(Some(false)),
+                                    Some(Some(k)) if k.chars().next() == Some(probe.kind) => {
+                                        return Ok(Some(!probe.nulls && !probe.table.contains_key(&k)));
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                 }

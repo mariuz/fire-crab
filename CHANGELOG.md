@@ -13,6 +13,32 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-12 — a large IN / NOT IN list is a set
+
+### Fixed
+- **PERFORMANCE: `x IN (SELECT ...)` the prepare evaluates was walked key
+  by key for every row.** It arrives as one ORed equality per key; a
+  conjunct whose every alternative is `col = <key>` is answered from one
+  integer, text or exact-numeric set (`ConjShape::Set`), and a filter
+  multiplied into every alternative is read once (`ConjShape::Same`).
+  `ID IN (SELECT K FROM T)`, 20000 rows over 20000 keys: 5.3 s -> 0.2
+  (the engine 0.15).
+- **`x NOT IN (SELECT ...)` over 10000 keys did not return.** It is one
+  conjunct per key: the row walk searched the group for each one (10^8
+  steps a row), the parser copied the growing group per key, and the
+  executor walked `<> ALL` row by row. A single conjunction is walked in
+  order with its `<>` runs as sets (`ChainStep::NotIn`), grown in place,
+  and `<> ALL` over an invariant set is the hash probe `= ANY` has:
+  0.2 s, the engine 0.2 - and a text `NOT IN` 0.24 s where the engine
+  takes 6.
+- the IN list's own de-duplication searched what it had kept linearly -
+  two thirds of the time left; it is a set.
+
+### Guarded
+- `serve-real-corrprobe.sh` grows to 75 cells: section 5, memberships of
+  thousands of integer, scaled and text keys, NOT IN, `<> ALL`, NULLs in
+  the column and in the set, trailing blanks, mixed scales.
+
 ## 2026-12-12 — a correlated subquery over a large inner set
 
 ### Fixed

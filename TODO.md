@@ -105,11 +105,16 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             (`serve-real-corrprobe.sh`, 53 cells): the membership cap is 32768, an AND with a single-group
             side grows by addition, and the executor reads an index key from an outer row and hash-probes
             an EXISTS past its first eight outer rows.
+      - [x] ...a membership the PREPARE evaluates was n ORed equalities walked per row (`ID IN (SELECT K
+            FROM T)`, 20000 x 20000: 5 s, the engine 0.1) and `NOT IN` n conjuncts looked up one by one
+            (10000 keys: did not return). `Predicate` answers such a run as ONE integer, text or
+            exact-numeric set now (`ConjShape::Set`, `ChainStep::NotIn`), the executor probes `<> ALL`,
+            and the list is de-duplicated through a set: 0.2 s both, the engine 0.2.
       - [ ] ...what is left of it: TWO large memberships ANDed (`G IN (SELECT ..) AND X IN (SELECT ..)`,
             19 x 600 keys) are a real product past the multiplicative cap and still refused (the gate's one
-            RECORDED cell); and where the prepare evaluates the membership itself the predicate is n ORed
-            equalities walked per row - `ID IN (SELECT K FROM T)` over 20000 x 20000 is 5 s, the engine
-            0.1. Both want ONE set-membership term with a hash in `Predicate`, not n groups.
+            RECORDED cell) - the normal form multiplies them out before any shape can see a set. A
+            membership has to stay ONE term through `to_dnf` for that. The 32768-key cap is the same
+            limit seen from the other side.
       - [ ] `INSERT ... VALUES (GEN_ID(<a system generator>, 0) + (SELECT ...), 1)` answers *Dynamic SQL
             Error* (the bench's own statement; a plain scalar-subquery INSERT works).
       - [ ] a gate helper that RETRIES must not re-run a statement that may have executed: `genrow`'s did
