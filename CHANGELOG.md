@@ -50,6 +50,16 @@ its digits): key lookup 1.6 ms, index range 1.8, `IN` subquery 81,
 COUNT(*) 12, the PSQL loop 660, 200 lookups in a block 7.4. Sweep: 531
 gates, nothing unexpected, 1076 s.
 
+- **PERFORMANCE: every prepare walked all of RDB$PROCEDURES** to learn
+  that a table is not a selectable procedure (24 of 60 samples of a key
+  lookup). `load_procedure` is held by `db_memo` - the page memo, keyed
+  by what the attachment counts as visible.
+- **PERFORMANCE: a dropped statement handle was parked forever.** The
+  handle just dropped is still current when the next is switched to, and
+  its emptied slot was kept - one per statement of the session, walked
+  and sorted on every request for `MON$STATEMENTS`. `SELECT 1` after
+  4000 statements: 1.2 ms -> 0.5 (engine 0.3).
+
 ### Added
 - `qa/bench.sh`; `qa/noderun.js` + `qa/noderun.sh` (one node attachment
   per gate side; `cmpparam` 438 s -> ~50 s, output identical).

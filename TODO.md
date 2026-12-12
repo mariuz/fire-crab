@@ -91,8 +91,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] the executor MATERIALISES every row of a stream (all fields decoded, a Vec per row) before it
             filters: full scans are 2-5x the engine. Decode only the fields the request reads
             (`sort_fields` already knows them), filter while scanning.
-      - [ ] the fixed cost of a small statement is still ~1.2 ms (engine 0.3): `load_procedure` and
-            `dsql_catalog_for` on every prepare are next in the profile.
+      - [x] the fixed cost of a small statement: `load_procedure` memoised, dropped statement handles no
+            longer parked - `SELECT 1` 0.5 ms, a key lookup ~0.75 (engine 0.3). What is left is mostly the
+            wire round trips and `resolve_relation` cloning the relation list per call.
+      - [ ] under load from other jobs the REFERENCE engine refuses connections (*connection rejected by
+            remote interface*, *the ENGINE printed no describe*): three gates went red that way in the
+            sweep of 2026-12-12 and are green alone. A gate should retry the engine side as it does fcwire.
       - [ ] REFUSED, not slow (found by the bench): `SELECT COUNT(*) FROM U WHERE EXISTS (SELECT 1 FROM T
             WHERE T.K = U.ID)` and `INSERT ... VALUES (GEN_ID(...) + (SELECT ...), 1)` answer *Dynamic SQL
             Error*.

@@ -121599,6 +121599,7 @@ impl ColKind {
 
 /// One procedure parameter: its name (what the body refers to) and the
 /// descriptor its declared domain resolves to.
+#[derive(Clone)]
 struct ProcParam {
     name: String,
     desc: Descriptor,
@@ -121622,6 +121623,7 @@ struct ProcParam {
 }
 
 /// A procedure as the catalog describes it.
+#[derive(Clone)]
 struct ProcMeta {
     ins: Vec<ProcParam>,
     outs: Vec<ProcParam>,
@@ -121780,7 +121782,29 @@ fn split_default(dv: Option<DefaultVal>) -> (Option<Value>, Option<DefaultVal>) 
     }
 }
 
+/// A read of the catalog THROUGH THIS ATTACHMENT'S EYES, held for as long
+/// as the pages it read ([fire_crab_ods::memo]). What such a read depends
+/// on besides the image is which transactions' rows the attachment counts
+/// - its own ids, its snapshot, whether it is a catalog walk - so those
+/// are part of the question.
+fn db_memo<T: Clone + 'static>(db: &Database, what: &'static str, arg: &str, read: impl FnOnce() -> T) -> T {
+    let key = format!(
+        "{arg}\u{1f}{:?}\u{1f}{:?}\u{1f}{}",
+        db.own_tx(),
+        db.view_snapshot(),
+        CATALOG_WALK.with(|c| c.get())
+    );
+    fire_crab_ods::memo::memo(&db.bytes(), what, &key, read)
+}
+
+/// EVERY prepare asks whether each relation it names is a selectable
+/// procedure, and the answer for a table is a walk of all of
+/// RDB$PROCEDURES: 24 of 60 samples of a primary-key lookup.
 fn load_procedure(db: &Database, name: &str) -> Option<ProcMeta> {
+    db_memo(db, "load_procedure", name, || load_procedure_read(db, name))
+}
+
+fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
     use fire_crab_ods::format::Value;
 
     // A DOTTED spelling names a PACKAGED procedure: `PKG.MEMBER` finds
@@ -139659,25 +139683,31 @@ fn switch_stmt(
     if to == *cur {
         return;
     }
-    slots.insert(
-        *cur,
-        StmtSlot {
-            sql: std::mem::take(sql),
-            plan: std::mem::replace(
-                plan,
-                std::rc::Rc::new(Plan::Scalar(
-                    ScalarVal::Fixed(Some(FIXED_ANSWER)),
-                    "CONSTANT".to_string(),
-                    None,
-                ScalarTy::int64(),
-                )),
-            ),
-            params: std::mem::take(params),
-            bound: std::mem::take(bound),
-            last_dml: *last_dml,
-            fn_calls: std::mem::take(fn_calls),
-        },
-    );
+    // A handle with NO statement is not parked: the one the client just
+    // DROPPED is still `cur` when the next one is switched to, and parking
+    // its emptied slot left one entry behind for every statement of the
+    // session - which [publish_stmts] then walked and sorted on every
+    // request (half of what a `SELECT 1` cost after 4000 of them). An
+    // absent slot reads back as exactly this empty one below.
+    let parked = StmtSlot {
+        sql: std::mem::take(sql),
+        plan: std::mem::replace(
+            plan,
+            std::rc::Rc::new(Plan::Scalar(
+                ScalarVal::Fixed(Some(FIXED_ANSWER)),
+                "CONSTANT".to_string(),
+                None,
+            ScalarTy::int64(),
+            )),
+        ),
+        params: std::mem::take(params),
+        bound: std::mem::take(bound),
+        last_dml: *last_dml,
+        fn_calls: std::mem::take(fn_calls),
+    };
+    if !parked.sql.is_empty() {
+        slots.insert(*cur, parked);
+    }
     match slots.remove(&to) {
         Some(sl) => {
             *sql = sl.sql;
