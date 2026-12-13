@@ -125,10 +125,6 @@ int fc_cxx_call(const char* name, int argc, const char* const* argv, const size_
 	return -1;
 }
 
-struct FcCxxAtt
-{
-	IAttachment* att;
-};
 
 // attach the EMBEDDED engine to a database file (create it when asked)
 void* fc_cxx_attach(const char* db, int create, char** err)

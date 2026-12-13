@@ -13,6 +13,35 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — a live engine context in a snippet; Rust REPLACING a C++ function of the engine; the cross-engine roadmap
+
+### Added
+- **Engine code that needs a `thread_db` runs in a snippet**
+  (`cpp/fc_cxx_engine.h`, `fccxx::Live`): the engine code linked into the
+  test process attaches the database itself through `JProvider`, starts a
+  transaction, and `with(...)` binds the thread as `EngineContextHolder`
+  does. `Engine::linked(path)` is the same attachment behind `query` /
+  `eval`. Snippets: `live.data_pages` (`DPM_data_pages`), `live.btr_keys`
+  (every leaf entry, through `CCH` and `IndexNode`), `live.plan` (the
+  optimizer). `tests/live.rs`: 12000 leaf entries over four indexes agree
+  with `btr::walk_index_leaves` entry for entry.
+- **`crates/hybrid` (`fire-crab-hybrid`): Rust in place of a C++ function
+  of the real engine.** `qa/hybrid-engine.sh` relinks `libEngine14.so`
+  from the engine's own objects with `-Wl,--wrap` per replaced symbol;
+  the C++ body stays as fallback and control (`FC_HYBRID=off`). First
+  replacement: `Jrd::Compressor::unpack` by `sqz::unpack_into` - every
+  record the engine reads. `qa/serve-real-hybrid.sh` (8 cells): same
+  bytes with Rust and with C++, 47 000-odd Rust calls and no fallback,
+  `gfix` clean, cross-reads, backup on one and restore on the other.
+- `docs/cross-engine-roadmap.md`: every Firebird module against its
+  fire-crab crate, with how its C++ runs in Rust tests (levels L1-L5) and
+  how the Rust gets loaded into the engine to replace it (routes R1 UDR,
+  R2 link-time, R3 plugin, R4 provider), state and next step of each.
+- `ods::pointer::relation_primary_data_pages` - `DPM_data_pages`: the
+  engine's count leaves out secondary and empty pages (30 where the slots
+  list 32); `ods::sqz::unpack_into` - `Compressor::unpack`'s own contract
+  (a caller's buffer, no allocation).
+
 ## 2026-12-13 — engine-internal C++ in Rust tests; record compression is the engine's, byte for byte
 
 ### Added

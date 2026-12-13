@@ -83,6 +83,45 @@ pub fn unpack_prefix(input: &[u8], min_len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `Compressor::unpack` (sqz.cpp:462) with the engine's own contract:
+/// decompress `input` INTO a buffer the caller owns and answer how many
+/// bytes were written - no allocation. None is the engine's BUGCHECK 179,
+/// "decompression overran buffer": a truncated stream, or one that holds
+/// more than `out`. This is the function `fire-crab-hybrid` puts in the
+/// engine in place of the C++ one.
+pub fn unpack_into(input: &[u8], out: &mut [u8]) -> Option<usize> {
+    let (mut i, mut o) = (0usize, 0usize);
+    while i < input.len() {
+        let control = input[i] as i8;
+        i += 1;
+        if control < 0 {
+            let run = match control {
+                -1 => {
+                    let n = u16::from_le_bytes(input.get(i..i + 2)?.try_into().ok()?) as usize;
+                    i += 2;
+                    n
+                }
+                -2 => {
+                    let n = u32::from_le_bytes(input.get(i..i + 4)?.try_into().ok()?) as usize;
+                    i += 4;
+                    n
+                }
+                _ => (-(control as i32)) as usize,
+            };
+            let b = *input.get(i)?;
+            i += 1;
+            out.get_mut(o..o.checked_add(run)?)?.fill(b);
+            o += run;
+        } else {
+            let n = control as usize;
+            out.get_mut(o..o + n)?.copy_from_slice(input.get(i..i + n)?);
+            o += n;
+            i += n;
+        }
+    }
+    Some(o)
+}
+
 /// Compress `input` EXACTLY AS THE ENGINE DOES: `Compressor::Compressor`
 /// (sqz.cpp:104, long runs allowed, never "unpacked") followed by
 /// `Compressor::pack` (sqz.cpp:330), byte for byte.
@@ -257,6 +296,20 @@ pub fn pack_rle3(input: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpack_into_is_unpack_and_refuses_what_does_not_fit() {
+        for case in [&b""[..], &b"abc"[..], &[0u8; 1000][..], &[7u8; 70000][..], &b"abcaaaaaaaaaaaaadef"[..]] {
+            let packed = pack(case);
+            let mut buf = vec![0xEEu8; case.len() + 3];
+            assert_eq!(unpack_into(&packed, &mut buf), Some(case.len()));
+            assert_eq!(&buf[..case.len()], case);
+            if !case.is_empty() {
+                assert_eq!(unpack_into(&packed, &mut buf[..case.len() - 1]), None, "one byte short");
+                assert_eq!(unpack_into(&packed[..packed.len() - 1], &mut buf), None, "truncated");
+            }
+        }
+    }
 
     #[test]
     fn roundtrip_simple() {

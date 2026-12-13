@@ -74,8 +74,21 @@ fn main() {
             Some(t) if i >= public => {
                 c.args(["-std=c++20", "-fno-rtti", "-O1", "-g", "-fPIC", "-c"]);
                 c.args(["-DLINUX", "-DAMD64", "-DFB_SEND_FLAGS=MSG_NOSIGNAL", "-DCDS_BUILD_STATIC_LIB"]);
+                // the installed Firebird's root, for the linked engine
+                if let Some(root) = Path::new(&lib).parent() {
+                    c.arg(format!("-DFC_FIREBIRD_ROOT=\"{}\"", root.display()));
+                }
                 c.args(["-Wno-invalid-offsetof", "-Wno-class-memaccess", "-Wno-narrowing"]);
-                for d in ["src/include", "src/include/gen", "temp/Release/include/gen", "extern/libcds"] {
+                for d in [
+                    "src/include",
+                    "src/include/gen",
+                    "temp/Release/include/gen",
+                    "extern/libcds",
+                    "extern/boost",
+                    "extern/re2",
+                    "extern/libtommath",
+                    "extern/libtomcrypt/src/headers",
+                ] {
                     c.arg("-I").arg(t.join(d));
                 }
             }

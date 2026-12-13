@@ -283,6 +283,10 @@ GSTAT=/opt/firebird/bin/gstat bench/compare.sh /path/to/db.fdb
   embedded engine) linked into Rust tests, and pieces of fire-crab behind
   a UDR function the real engine calls from its own SQL. See
   [docs/cross-engine-testing.md](docs/cross-engine-testing.md).
+- `crates/hybrid` — Rust functions linked INTO the real engine in place
+  of its C++ ones (`qa/hybrid-engine.sh`); the plan for every module, in
+  both directions, is
+  [docs/cross-engine-roadmap.md](docs/cross-engine-roadmap.md).
 - `crates/ods` — the conversion itself, one module per converted C++ unit,
   each headed by a comment naming its source (`ods.h`, `sqz.cpp`, `tra.h`).
 - `crates/dsql` — SQL → BLR (`src/dsql/`), differentially tested against

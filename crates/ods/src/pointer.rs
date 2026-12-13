@@ -75,6 +75,36 @@ pub fn relation_data_pages(file: &crate::Image, page_size: usize, relation: u16)
         .collect()
 }
 
+/// `DPM_data_pages` (dpm.epp): the relation's data pages AS THE ENGINE
+/// COUNTS THEM for its cardinality estimate - a slot that holds a page
+/// whose flag byte says neither `ppg_dp_secondary` (no primary record
+/// versions on it: back versions, fragments, blobs) nor `ppg_dp_empty`.
+/// The flag bytes follow the `dbb_dp_per_pp` slots of the pointer page.
+///
+/// [relation_data_pages] lists EVERY page a slot holds, and is larger by
+/// exactly those: over 3000 rows and three indexes the engine counted 30
+/// and that listed 32 (measured 2026-12-13 against the engine's own
+/// `DPM_data_pages`, run under a live context by fire-crab-cxx).
+pub fn relation_primary_data_pages(file: &crate::Image, page_size: usize, relation: u16) -> u64 {
+    const PPG_DP_SECONDARY: u8 = 0x08;
+    const PPG_DP_EMPTY: u8 = 0x10;
+    let per_pp = crate::format::data_pages_per_pp(page_size) as usize;
+    crate::memo::pages_of_kind(file, crate::memo::KIND_POINTER)
+        .into_iter()
+        .filter_map(|n| file.page(n))
+        .filter_map(PointerPage::decode)
+        .filter(|pp| pp.relation == relation)
+        .map(|pp| {
+            (0..pp.count as usize)
+                .filter(|&i| {
+                    let flags = pp.slots.get(per_pp * 4 + i).copied().unwrap_or(0);
+                    pp.data_page(i).is_some_and(|p| p != 0) && flags & (PPG_DP_SECONDARY | PPG_DP_EMPTY) == 0
+                })
+                .count() as u64
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

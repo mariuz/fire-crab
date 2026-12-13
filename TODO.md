@@ -139,10 +139,17 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [x] ENGINE-INTERNAL C++ in a snippet (`cpp/internal/`, `FIREBIRD_BUILD`, `qa/fbsrc-build.sh`):
             `Jrd::Compressor` and `Jrd::Difference` run beside their conversions; `sqz::pack` is the
             engine's algorithm byte for byte since.
-      - [ ] ...grow both vocabularies: more Rust pieces (collation keys, index keys, the LIKE matcher, the
-            cast rules); internal snippets for the other pure units (`cvt.cpp` conversions, `btr.cpp` key
-            compression given a descriptor, `intl` collation keys). Code that needs a live `thread_db` /
-            attachment (B-tree pages, DPM, the optimizer) needs that context built in a snippet first.
+      - [x] a LIVE CONTEXT in a snippet (`fccxx::Live`, `Engine::linked`): DPM, the B-tree through the
+            page cache and the optimizer run beside the Rust readers of the same file.
+      - [x] Rust REPLACING a C++ function of the engine (`crates/hybrid`, `qa/hybrid-engine.sh`):
+            `Compressor::unpack` runs in Rust for every record the real engine reads.
+      - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures
+            (an `rpb`, a compiled request, a `Record` from descriptors); R2 breadth (`CVT2_compare`,
+            `CVT_get_*`, `Decimal128`, `Compressor` pack, `Difference`, `IndexNode`) and the upstream QA
+            suite against the hybrid root; R3 auth plugin; R3 intl / external engine / trace; R4 provider.
+      - [ ] the built tree is source HEAD (2183) and the installed engine 2182: rebuild the tree at the
+            installed commit, or install the tree's build, so `Engine::linked` and the embedded engine
+            are one build.
       - [x] a comma join took no key from its WHERE (22 s -> 0.3, `serve-real-commajoin.sh`).
       - [ ] ENGINE, for upstream: on ONE attachment, `serve-real-dmlcheck.sh` section 9 (a `RECREATE TABLE`
             refused for referencing an ON COMMIT DELETE GTT, repeated, then an INSERT) ends in *internal

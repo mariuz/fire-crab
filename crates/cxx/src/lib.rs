@@ -76,6 +76,8 @@ mod ffi {
         ) -> c_int;
         pub fn fc_cxx_attach(db: *const c_char, create: c_int, err: *mut *mut c_char) -> *mut c_void;
         pub fn fc_cxx_detach(h: *mut c_void);
+        #[cfg(fc_cxx_internal)]
+        pub fn fc_cxx_attach_linked(db: *const c_char, err: *mut *mut c_char) -> *mut c_void;
         pub fn fc_cxx_query(
             h: *mut c_void,
             sql: *const c_char,
@@ -143,6 +145,22 @@ mod on {
         unsafe { ffi::fc_cxx_detach(h.0) }
     }
 
+    #[cfg(fc_cxx_internal)]
+    pub fn attach_linked(path: &str) -> Result<Handle, String> {
+        let p = cstr(path)?;
+        let mut err = std::ptr::null_mut();
+        let h = unsafe { ffi::fc_cxx_attach_linked(p.as_ptr(), &mut err) };
+        if h.is_null() {
+            return Err(unsafe { take(err) });
+        }
+        Ok(Handle(h))
+    }
+
+    #[cfg(not(fc_cxx_internal))]
+    pub fn attach_linked(_: &str) -> Result<Handle, String> {
+        Err("fire-crab-cxx was built without FIREBIRD_BUILD: no engine is linked into this process".into())
+    }
+
     pub fn query(h: &Handle, sql: &str) -> Result<Rows, String> {
         let s = cstr(sql)?;
         let (mut out, mut outlen, mut err) = (std::ptr::null_mut(), 0usize, std::ptr::null_mut());
@@ -197,6 +215,9 @@ mod on {
         Err(OFF.into())
     }
     pub fn detach(_: &Handle) {}
+    pub fn attach_linked(_: &str) -> Result<Handle, String> {
+        Err(OFF.into())
+    }
     pub fn query(_: &Handle, _: &str) -> Result<Rows, String> {
         Err(OFF.into())
     }
@@ -231,6 +252,15 @@ impl Engine {
     /// attach an existing database file
     pub fn attach(path: &str) -> Result<Engine, String> {
         Ok(Engine { h: on::attach(path, false)?, scratch: None })
+    }
+
+    /// attach an existing database file with THE ENGINE CODE LINKED INTO
+    /// THIS PROCESS (needs [internal]) rather than the installed engine the
+    /// client library loads: the same statements, run by objects a
+    /// debugger, a sanitizer or a wrapped symbol can reach. The engine-
+    /// internal snippets named `live.*` attach the same way.
+    pub fn linked(path: &str) -> Result<Engine, String> {
+        Ok(Engine { h: on::attach_linked(path)?, scratch: None })
     }
 
     /// create a database file and attach it

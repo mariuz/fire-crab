@@ -10,7 +10,71 @@ process, with nothing in between:
 | C++ inside Rust | `crates/cxx` (`fire-crab-cxx`) | Firebird's own C++ - snippets over its headers, its client library, the embedded engine - linked into a Rust test binary |
 | Rust inside C++ | `crates/udr` (`fire-crab-udr`) | pieces of fire-crab behind a UDR function, `FC_CALL`, that the real Firebird engine calls from its own SQL |
 
-Both speak one vocabulary: a piece has a NAME, takes TEXT arguments (a
+A third crate goes further than testing beside: `crates/hybrid` puts a
+Rust function IN PLACE of a C++ one inside the real engine. The whole
+picture - what is linked or loaded into what, and which test owns each
+arrow:
+
+```mermaid
+flowchart LR
+    subgraph RT["Rust test process: cargo test -p fire-crab-cxx"]
+        direction TB
+        RS["fire-crab crates<br/>ods, exe, wire"]
+        CXX["fire-crab-cxx<br/>call, Engine"]
+        SN["C++ snippets<br/>cpp/snippets"]
+        INT["engine-internal snippets<br/>cpp/internal: sqz, diff"]
+        LIVE["fccxx::Live<br/>thread_db, attachment, transaction"]
+        ENGA["libfcengine.a<br/>the engine's own objects"]
+        RS -. compared with .- CXX
+        CXX --> SN
+        CXX --> INT
+        CXX --> LIVE
+        INT --> ENGA
+        LIVE --> ENGA
+    end
+
+    subgraph FB["Installed Firebird 6"]
+        direction TB
+        CL["libfbclient<br/>IUtil, y-valve"]
+        EMB["embedded engine<br/>libEngine14.so"]
+        CL --> EMB
+    end
+
+    subgraph UDR["Firebird engine process: target/udr-root"]
+        direction TB
+        SQL["engine SQL<br/>SELECT FC_CALL(name, a1, a2, a3)"]
+        SHIM["libfcudr.so<br/>C++ UDR shim"]
+        PIECES["fire-crab-udr<br/>PIECES registry"]
+        SQL --> SHIM --> PIECES
+    end
+
+    subgraph HYB["Hybrid engine: target/hybrid-root"]
+        direction TB
+        CALLER["engine C++ callers<br/>vio, dpm, burp"]
+        WRAP["Rust replacement<br/>sqz::unpack_into"]
+        REAL["C++ body kept<br/>Compressor::unpack"]
+        CALLER -- "ld --wrap" --> WRAP
+        WRAP -. "fallback, FC_HYBRID=off" .-> REAL
+    end
+
+    SN --> CL
+    CXX -- "Engine::attach, eval" --> EMB
+    LIVE -- "Engine::linked" --> DB[("database file")]
+    EMB --> DB
+    RS -- "reads the same bytes" --> DB
+    PIECES --> RSU["fire-crab crates"]
+    WRAP --> RSH["fire-crab-ods"]
+```
+
+| arrow | built by | checked by |
+|---|---|---|
+| snippets, embedded engine | `cargo build -p fire-crab-cxx` | `tests/differential.rs` |
+| engine-internal snippets | `FIREBIRD_BUILD=<tree>` (`qa/fbsrc-build.sh`) | `tests/internal.rs` |
+| live context | the same | `tests/live.rs` |
+| `FC_CALL` | `qa/udr-build.sh` | `qa/serve-real-udr.sh` |
+| link-time replacement | `qa/hybrid-engine.sh <tree>` | `qa/serve-real-hybrid.sh` |
+
+Both testing tools speak one vocabulary: a piece has a NAME, takes TEXT arguments (a
 missing one is SQL NULL) and answers text, NULL, or an error. The Rust
 pieces are the registry in `crates/udr/src/lib.rs` (`PIECES`); the C++
 ones are the snippets in `crates/cxx/cpp/snippets/`. A name present on
@@ -100,11 +164,50 @@ Two things make engine code runnable with no database behind it:
   `ERR_corrupt` and `ERR_error` (`-Wl,--wrap`), so each is an ordinary
   `Err` naming the check: `engine BUGCHECK 179 (sqz.cpp:502)`.
 
-What is still out of reach is code that needs a live `thread_db`,
-attachment or transaction (the B-tree, the optimizer, DPM): a snippet
-would have to build that context first. Pure units - compression, record
-differences, conversions, key encoding given its descriptors - are in
-reach now.
+### A live context: `fccxx::Live` and `Engine::linked`
+
+Most of the engine takes a `thread_db*` first: the page cache, the
+data-page manager, the B-tree, the metadata cache, the optimizer. A
+snippet gets one by having THE ENGINE CODE LINKED INTO THE TEST PROCESS
+attach a database itself (`cpp/fc_cxx_engine.h`):
+
+```cpp
+#include "../fc_cxx_engine.h"
+#include "../jrd/dpm_proto.h"
+
+FC_CXX_INTERNAL_SNIPPET(live_data_pages, "live.data_pages")
+{
+    fccxx::Live live(fccxx::need(a, 0));               // the database file
+    const long long id = fccxx::need_int(a, 1);
+    return live.with([&](Jrd::thread_db* tdbb) {       // attachment locked, tdbb bound
+        return std::to_string(DPM_data_pages(tdbb, Jrd::MetadataCache::ensureRelation(tdbb, id)));
+    });
+}
+```
+
+`Live` attaches through `JProvider` (the engine's own entry, no plugin
+manager in between), starts a transaction, and `with` is what an engine
+thread is inside a call: `EngineContextHolder`, the transaction set, the
+database's pool current. From Rust, `Engine::linked(path)` is the same
+attachment behind the ordinary `query` / `eval`, so SQL runs on objects a
+debugger, a sanitizer or a wrapped symbol can reach.
+
+Shipped (`cpp/internal/live.cpp`): `live.data_pages` (`DPM_data_pages`),
+`live.btr_keys` (every leaf entry of an index, read through `CCH` and
+`IndexNode`, in `BTR_selectivity`'s walk) and `live.plan` (the optimizer's
+plan, plain or explained). **`tests/live.rs`** runs them against the Rust
+readers of the same file: 12000 leaf entries over four indexes agree
+entry for entry, and the page count agreed only after
+`pointer::relation_primary_data_pages` was written - the engine counts 30
+pages where every slot of the pointer pages lists 32, because it leaves
+out secondary and empty ones.
+
+The tree `qa/fbsrc-build.sh` builds is the source HEAD (6.0.0.2183 here)
+and the linked engine takes the INSTALLED Firebird's root for its
+configuration, messages and intl modules (2182 here): one build apart,
+same ODS. What a snippet still has to build for itself is request-level
+state - an `rpb` with a record in it, a compiled request; see
+[cross-engine-roadmap.md](cross-engine-roadmap.md), level L5.
 
 **`tests/internal.rs`** runs `src/jrd/sqz.cpp` beside its Rust conversion
 over 412 record-shaped byte strings: each side unpacks what the other
@@ -185,3 +288,34 @@ own answer and the Rust piece's differ - DECFLOAT `+ - * /`, SQRT, LN,
 LOG10, EXP, POWER and comparison, UPPER / LOWER, DATE, TIME and DOUBLE
 text, all 638 time zone ids - then the module's manners and the three
 places above.
+
+## Rust REPLACING C++: `fire-crab-hybrid`
+
+`FC_CALL` runs Rust beside the engine's code. `crates/hybrid` puts Rust in
+its place:
+
+```sh
+qa/hybrid-engine.sh ~/work/fb-internal/src-tree     # relinks libEngine14.so, prints a root
+FIREBIRD=target/hybrid-root target/hybrid-root/bin/isql -user SYSDBA /tmp/fbhandson/x.fdb
+```
+
+The engine plugin is relinked from the engine's own objects - the link
+line of the Firebird build, unchanged - plus `libfire_crab_hybrid.a` and
+one `-Wl,--wrap=<symbol>` per replaced function. A function there is
+named `__wrap_<mangled C++ symbol>`, so every call the rest of the engine
+makes to the C++ one runs it instead; the C++ body stays reachable as
+`__real_<symbol>`, which is both the fallback (a damaged stream goes to
+the engine's own BUGCHECK) and the control: `FC_HYBRID=off` in the
+environment runs the C++ throughout. `FC_HYBRID_LOG=<file>` receives the
+call counts.
+
+Replaced today: `Jrd::Compressor::unpack` by `ods::sqz::unpack_into` -
+every record the engine reads, of every table and system table, is
+decompressed by Rust. `qa/serve-real-hybrid.sh` (8 cells): a workload
+prints the same bytes with Rust and with C++, the counter shows tens of
+thousands of Rust calls and no fallback, `gfix -v -full` is clean, each
+side reads the other's database, and a backup taken on the hybrid
+restores on the C++.
+
+The rule for the next ones, and the list, are in
+[cross-engine-roadmap.md](cross-engine-roadmap.md) (route R2).

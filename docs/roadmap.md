@@ -196,6 +196,18 @@ Every line below was re-measured against the reference engine on
     server-side services; `fcstat` is the only tool).
 25. gpre and qli: decide explicitly whether they are out of scope.
 
+### Phase 5 - one engine inside the other
+
+Every Firebird module runnable inside a Rust test beside its conversion,
+and every fire-crab module loadable into the Firebird engine in place of
+the C++ - module by module, with the state and next step of each:
+**[cross-engine-roadmap.md](cross-engine-roadmap.md)**. Working today:
+C++ snippets at four levels up to a live `thread_db` (DPM, B-tree, the
+optimizer), `FC_CALL` (Rust beside the engine's code in its SQL), and the
+first link-time replacement (the real engine decompressing every record
+with `sqz.rs`). Next: request-level fixtures, the conversion functions,
+then auth and the provider.
+
 ## Open backlog, re-measured 2026-12-12
 
 Every bullet below was run on both servers (`qa/probe.sh`, a fresh

@@ -43,6 +43,14 @@ const std::string& need(const Args& a, size_t i);
 long long need_int(const Args& a, size_t i);
 }
 
+// an attachment as fc_cxx_query takes it: any IAttachment - the client
+// library's (the embedded engine) or the engine code linked into this
+// process (cpp/internal/live.cpp)
+struct FcCxxAtt
+{
+	Firebird::IAttachment* att;
+};
+
 #define FC_CXX_SNIPPET(ident, name) \
 	static fccxx::Val ident(const fccxx::Args& a); \
 	static fccxx::Reg fc_cxx_reg_##ident(name, ident); \
