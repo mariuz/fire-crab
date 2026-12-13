@@ -5397,9 +5397,17 @@ impl<'a> Exec<'a> {
                         let side_b = self.open_source(&streams[1])?;
                         let pad_a = padding_frames(&streams[0]);
                         let mut out = Vec::new();
+                        // the preserved side drives, the left side is hashed
+                        let probe = self.outer_probe(on.as_ref(), &side_a, &side_b, true)?;
+                        let all: Vec<usize> = (0..side_a.len()).collect();
                         for bb in &side_b {
                             let mut hit = false;
-                            for ba in &side_a {
+                            let cand = match &probe {
+                                Some(p) => self.probe_candidates(p, bb, &all)?,
+                                None => &all,
+                            };
+                            for &ai in cand {
+                                let ba = &side_a[ai];
                                 let mut binding = ba.clone();
                                 binding.extend(bb.iter().cloned());
                                 let keep = match on {
@@ -5426,9 +5434,23 @@ impl<'a> Exec<'a> {
                         let pad_b = padding_frames(&streams[1]);
                         let mut out = Vec::new();
                         let mut b_matched = vec![false; side_b.len()];
+                        // AN EQUALITY CONJUNCT ACROSS THE STEP hashes the
+                        // right side, as the inner arm above does: each
+                        // left binding then meets its bucket, not the side
+                        // (`T A LEFT JOIN U B ON A.K = B.ID AND B.ID < 50`,
+                        // 20000 x 2000 rows: 15 s, the engine's 6 ms -
+                        // measured 2026-12-13). The whole ON still decides
+                        // every candidate pair.
+                        let probe = self.outer_probe(on.as_ref(), &side_a, &side_b, false)?;
+                        let all: Vec<usize> = (0..side_b.len()).collect();
                         for ba in &side_a {
                             let mut hit = false;
-                            for (bi, bb) in side_b.iter().enumerate() {
+                            let cand = match &probe {
+                                Some(p) => self.probe_candidates(p, ba, &all)?,
+                                None => &all,
+                            };
+                            for &bi in cand {
+                                let bb = &side_b[bi];
                                 let mut binding = ba.clone();
                                 binding.extend(bb.iter().cloned());
                                 let keep = match on {
@@ -6899,6 +6921,63 @@ impl<'a> Exec<'a> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// An outer join step's hash: the side that is NOT driving, keyed by
+    /// its operand of an equality conjunct of the ON that crosses the
+    /// step. `drive_right` says the right (second) side drives - a RIGHT
+    /// join - and the left one is hashed. None when the ON has no such
+    /// conjunct, a side is empty, or a key of the hashed side does not
+    /// hash or the keys are not all of one kind (the nested loop then
+    /// decides every pair, as before).
+    fn outer_probe(
+        &mut self,
+        on: Option<&Bool>,
+        side_a: &[Vec<StreamFrame>],
+        side_b: &[Vec<StreamFrame>],
+        drive_right: bool,
+    ) -> Result<Option<OuterProbe>, String> {
+        let (Some(on), Some(fa), Some(fb)) = (on, side_a.first(), side_b.first()) else { return Ok(None) };
+        let a_ctx: Vec<u8> = fa.iter().map(|f| f.context).collect();
+        let b_ctx: Vec<u8> = fb.iter().map(|f| f.context).collect();
+        let Some((a_key, b_key)) = equi_key(on, &a_ctx, &b_ctx) else { return Ok(None) };
+        let (drive_key, hash_key_expr, hashed) =
+            if drive_right { (b_key, a_key, side_a) } else { (a_key, b_key, side_b) };
+        let mut table: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        for (i, sb) in hashed.iter().enumerate() {
+            let v = self.with_binding(sb, |ex| ex.eval(&hash_key_expr))?;
+            match hash_key(&v) {
+                Some(Some(k)) => table.entry(k).or_default().push(i),
+                Some(None) => {} // NULL: never equal
+                None => return Ok(None),
+            }
+        }
+        let kinds: std::collections::HashSet<char> = table.keys().filter_map(|k| k.chars().next()).collect();
+        if kinds.len() > 1 {
+            return Ok(None);
+        }
+        Ok(Some(OuterProbe { drive_key, table, kind: kinds.into_iter().next() }))
+    }
+
+    /// The hashed side's rows one driving binding can match: its bucket,
+    /// nothing for a NULL key, and the WHOLE side (`all`) for a key that
+    /// does not hash or is of another kind than the bucket keys - the pair
+    /// walk then meets what it met before the hash existed.
+    fn probe_candidates<'p>(
+        &mut self,
+        p: &'p OuterProbe,
+        driver: &[StreamFrame],
+        all: &'p [usize],
+    ) -> Result<&'p [usize], String> {
+        let v = self.with_binding(driver, |ex| ex.eval(&p.drive_key))?;
+        Ok(match hash_key(&v) {
+            Some(None) => &[],
+            Some(Some(k)) => match p.kind {
+                Some(c) if k.chars().next() != Some(c) => all,
+                _ => p.table.get(&k).map(|v| v.as_slice()).unwrap_or(&[]),
+            },
+            None => all,
+        })
     }
 
     /// The hash of an invariant subquery's rows by its side of a bare
@@ -8815,6 +8894,13 @@ fn expr_contexts(e: &Expr, out: &mut Vec<u8>) -> Option<()> {
         _ => return None,
     }
     Some(())
+}
+
+/// An outer join step's probe: see [Exec::outer_probe].
+struct OuterProbe {
+    drive_key: Expr,
+    table: std::collections::HashMap<String, Vec<usize>>,
+    kind: Option<char>,
 }
 
 /// An equality conjunct of `on` whose one operand reads only `left`

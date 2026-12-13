@@ -122,10 +122,24 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             see: the subquery slot registry was one (fixed 2026-12-12, found by moving `inselcond` to one
             attachment). Fourteen gates run that way now; every further one moved is another probe of it.
       - [x] `SELECT COUNT(*)` over a join was counted at prepare and again at execute (1.3 s -> 0.16, the
-            engine 0.13). Still refused with a `?` in its WHERE, as before - the fold could answer it now.
-      - [ ] two gates lost their server port to something else in one sweep (`gendurable`, `settransaction`:
-            *port 60004 already in use*), green alone. `qa/sweep.sh` hands out ports in the ephemeral
-            range; a gate should retry on another one.
+            engine 0.13).
+      - [x] ...and with a `?` in its WHERE or ON it is answered (it was refused while the count was
+            taken at prepare). `serve-real-outerhash.sh` section 4.
+      - [x] the BLR executor's LEFT / RIGHT / FULL join walked every pair (only its INNER arm hashed the
+            step): `T A LEFT JOIN U B ON A.K = B.ID AND B.ID < 50` 15 s -> 30 ms, the engine 6.
+      - [ ] an untyped `?` in a select list (`SELECT ? FROM ..`, `SELECT COUNT(*) + ? FROM ..`) is refused
+            as a bare *Dynamic SQL Error*; the engine's is -804 *Data type unknown*. Both refuse; the
+            vector differs. Any FROM, single table or join.
+      - [x] the sweep's serial gates took ports inside the kernel's range for outgoing connections
+            (*port 60004 already in use*: `gendurable`, `settransaction`, `concurrency`); they start at
+            28004 now.
+      - [x] ONE ENGINE INSIDE THE OTHER (docs/cross-engine-testing.md): `crates/cxx` runs Firebird's C++
+            in Rust tests (snippets, the client library, the embedded engine), `crates/udr` runs Rust
+            pieces in the real engine as `FC_CALL`.
+      - [ ] ...grow both vocabularies: more Rust pieces (collation keys, index keys, the LIKE matcher, the
+            cast rules) and, for C++ INTERNALS (`sqz.cpp`, `btr.cpp` key building), a configured Firebird
+            source tree so a snippet can include an engine translation unit - today only what the client
+            library exports and what SQL reaches is on the C++ side.
       - [x] a comma join took no key from its WHERE (22 s -> 0.3, `serve-real-commajoin.sh`).
       - [ ] ENGINE, for upstream: on ONE attachment, `serve-real-dmlcheck.sh` section 9 (a `RECREATE TABLE`
             refused for referencing an ON COMMIT DELETE GTT, repeated, then an INSERT) ends in *internal

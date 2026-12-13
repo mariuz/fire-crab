@@ -13,6 +13,57 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — one engine inside the other; an outer join meets its bucket; a join COUNT(*) takes a `?`
+
+### Fixed
+- **PERFORMANCE: the BLR executor's LEFT, RIGHT and FULL joins walked
+  every pair of their two sides** - only the INNER arm hashed its step.
+  `T A LEFT JOIN U B ON A.K = B.ID AND B.ID < 50` over 20000 x 2000 rows:
+  15 s, the engine 6 ms. An equality conjunct of the ON that crosses the
+  step keys a hash of the side that is not driving now (the left side
+  for a RIGHT join), each driving row meets its bucket, and the whole ON
+  still decides every candidate pair; a key that does not hash, or is of
+  another kind than the bucket keys, walks the side as before. 30 ms.
+- **`SELECT COUNT(*) FROM a JOIN b ON .. WHERE x > ?` was refused**
+  (*Dynamic SQL Error*) - the count was taken at prepare, before any
+  value was bound. It folds at fetch since the entry below, so the `?`
+  is answered: in the WHERE, in the ON, over inner, outer and comma
+  joins, with the engine's own conversion error for a bad value.
+
+- **`Value::Int128` at a POSITIVE scale multiplied in `i128`**: `i128::MAX`
+  at scale 2 overflowed - a panic in a debug build, a wrapped number in a
+  release one. The digits and then the zeros, as text, which is what the
+  engine's `Int128::toString` gives (`000` for zero at scale 2). Found by
+  the first run of `fire-crab-cxx`'s cells, below.
+- **The sweep's serial gates took ports from 60004 up - inside the
+  kernel's range for outgoing connections** (32768-60999), where any
+  client socket can be holding the number: `gendurable`,
+  `settransaction` and `concurrency` each lost a sweep to *port 60004
+  already in use* and were green alone. They start at 28004 now.
+
+### Added
+- **One engine tested INSIDE the other** (docs/cross-engine-testing.md):
+  - `crates/cxx` (`fire-crab-cxx`), C++ inside Rust: C++ snippets dropped
+    in `cpp/snippets/` and called by name, the client library's own date,
+    time, DECFLOAT and INT128 code, and the EMBEDDED engine attached in
+    the test process (`Engine::eval("...")`). `cargo test -p
+    fire-crab-cxx`: 4705 cells against the Rust pieces, in 3 s. Builds to
+    stubs on a box with no Firebird. `fccxx` is its command line.
+  - `crates/udr` (`fire-crab-udr`), Rust inside C++: a registry of pieces
+    of fire-crab behind ONE UDR function, `FC_CALL(name, a1, a2, a3)`,
+    that the real engine runs in its own SQL beside its own code.
+    `qa/udr-build.sh` builds `libfcudr.so` and a private Firebird root
+    that loads it without root access; `qa/serve-real-udr.sh` (30 cells)
+    has the engine count the rows where it and the Rust piece differ, and
+    uses a Rust piece in a computed column, a CHECK and an expression
+    index.
+- `nullsafe`: the two cells recorded as refused (`a JOIN ON ... IS NOT
+  DISTINCT FROM ?`, `...a join WHERE`) are answered and pinned.
+- `serve-real-outerhash.sh` (62 cells): every outer kind with a residual
+  ON term on either side, NULL, text and mixed-scale keys, keys that do
+  not hash together, chains, raising residuals, the padded rows
+  themselves - and twenty-one parameterised join counts.
+
 ## 2026-12-13 — a comma join uses the key its WHERE carries
 
 ### Fixed

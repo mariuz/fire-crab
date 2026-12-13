@@ -407,8 +407,13 @@ fn render_scaled(raw: i64, scale: i8) -> String {
 
 fn render_scaled_i128(raw: i128, scale: i8) -> String {
     if scale >= 0 {
-        // positive scale multiplies (rare); render plainly
-        return (raw * 10i128.pow(scale as u32)).to_string();
+        // positive scale multiplies (rare). As TEXT - the digits and
+        // then the zeros - because the product need not fit: i128::MAX at
+        // scale 2 overflowed here (a panic in a debug build, a wrapped
+        // number in a release one; found 2026-12-13 by fire-crab-cxx's
+        // int128 cells against the engine's Int128::toString).
+        // (zero too: the engine's text of 0 at scale 2 is `000`)
+        return format!("{}{}", raw, "0".repeat(scale as usize));
     }
     let digits = (-scale) as usize;
     let sign = if raw < 0 { "-" } else { "" };

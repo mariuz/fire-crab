@@ -1,0 +1,20 @@
+[package]
+name = "fire-crab-cxx"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "C++ inside the Rust engine: Firebird's own code - the client library's utilities, the embedded engine, and drop-in C++ snippets - linked into Rust tests, so a converted piece is checked against the original in one process"
+build = "build.rs"
+
+[lib]
+name = "fire_crab_cxx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fccxx"
+path = "src/main.rs"
+
+[dependencies]
+# the registry of Rust pieces: what `fccxx pair` and the tests compare with
+fire-crab-udr = { path = "../udr" }

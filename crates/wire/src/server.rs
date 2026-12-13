@@ -69395,11 +69395,10 @@ fn plan_query_inner_at_body(
                     &proj, &left, &join, where_s, None, None, None, db, &db_all, proj_params, params,
                 );
                 if let Some(p @ Plan::JoinGroup { .. }) = real {
-                    // a parameterised WHERE stays refused here, as it was
-                    // when the count could not wait for its values
-                    if !params.is_empty() {
-                        return None;
-                    }
+                    // a `?` in the WHERE or an ON is answered too: the
+                    // count waits for its values now, like the grouped
+                    // shape's. (It was refused while the count was taken
+                    // at prepare, before any value was bound.)
                     return Some(p);
                 }
                 // anything else keeps the verdict the row plan gave it

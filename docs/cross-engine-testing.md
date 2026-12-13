@@ -1,0 +1,134 @@
+# Testing one engine inside the other
+
+The differential gates under `qa/` put a wire between the two engines: the
+same SQL goes to Firebird and to `fcwire`, and the answers are compared.
+That checks whole statements. These two tools check PIECES, in one
+process, with nothing in between:
+
+| direction | crate | what runs where |
+|---|---|---|
+| C++ inside Rust | `crates/cxx` (`fire-crab-cxx`) | Firebird's own C++ - snippets over its headers, its client library, the embedded engine - linked into a Rust test binary |
+| Rust inside C++ | `crates/udr` (`fire-crab-udr`) | pieces of fire-crab behind a UDR function, `FC_CALL`, that the real Firebird engine calls from its own SQL |
+
+Both speak one vocabulary: a piece has a NAME, takes TEXT arguments (a
+missing one is SQL NULL) and answers text, NULL, or an error. The Rust
+pieces are the registry in `crates/udr/src/lib.rs` (`PIECES`); the C++
+ones are the snippets in `crates/cxx/cpp/snippets/`. A name present on
+both sides (`date.render`, `time.render`, `dec34.canon`, `int128.render`)
+is a pair that can be compared directly.
+
+## C++ inside Rust: `fire-crab-cxx`
+
+```rust
+use fire_crab_cxx as cxx;
+
+// a C++ snippet, by name
+cxx::call("date.render", &[Some("0")])?;            // Some("1858-11-17")
+
+// the embedded C++ engine, attached in THIS process - no server
+let eng = cxx::Engine::scratch()?;                  // a database of its own
+eng.eval("SQRT(CAST(2 AS DECFLOAT(34)))")?;         // the engine's answer, as text
+eng.exec("CREATE TABLE T (ID INTEGER)")?;
+eng.query("SELECT * FROM T")?.lines();
+```
+
+An error carries the engine's status vector: its gds codes, then its text
+(`[335544321,335544778] arithmetic exception, ... Integer divide by zero`).
+
+**Adding a piece of C++.** Drop a file in `crates/cxx/cpp/snippets/`:
+
+```cpp
+#include "../fc_cxx.h"
+FC_CXX_SNIPPET(time_render, "time.render")
+{
+    unsigned h, m, s, f;
+    fccxx::util()->decodeTime((ISC_TIME) fccxx::need_int(a, 0), &h, &m, &s, &f);
+    char b[32];
+    snprintf(b, sizeof b, "%02u:%02u:%02u.%04u", h, m, s, f);
+    return std::string(b);
+}
+```
+
+`build.rs` compiles every file there with the Firebird headers and links
+`libfbclient`; the snippet registers itself, nothing is declared in Rust.
+`fccxx::master()` and `fccxx::util()` are the client library's interfaces,
+which is the engine's own date, time, DECFLOAT, INT128 and time-zone
+code. Set `FIREBIRD_SRC` to a Firebird source tree and its `src/include`
+and `src` are on the include path too.
+
+**What it cannot do yet.** A snippet that includes an engine-internal
+translation unit (`src/jrd/*.cpp`) needs a CONFIGURED source tree
+(`autoconfig.h`) and that unit's dependencies; the engine library exports
+none of its internals. Until then the internals are reached the way SQL
+reaches them, through [`Engine::eval`].
+
+**The tests** (`cargo test -p fire-crab-cxx`) ask both sides the same
+question - 4705 cells: dates across years 1 to 9999, times, DECFLOAT text,
+INT128 text at seven scales, and the embedded engine's UPPER / LOWER,
+DECFLOAT `+ - * /`, SQRT, LN, EXP, LOG10, POWER, DOUBLE text and time zone
+ids against the Rust pieces. On their first run they found that
+`Value::Int128` at a positive scale multiplied in `i128` and overflowed
+(a panic in debug, a wrapped number in release) where the engine appends
+the zeros as text.
+
+**From a shell**, `target/release/fccxx`:
+
+```
+fccxx names                          the C++ snippets and the Rust pieces
+fccxx pair dec34.canon 1.2300E+5     both sides, and SAME or DIFF
+fccxx call date.render 61387         a C++ snippet
+fccxx piece df.sqrt 2                a Rust piece
+fccxx eval "1/0" "UPPER('x')"        SQL expressions on the embedded C++ engine
+fccxx sql /tmp/x.fdb "SELECT ..."    statements on a database file, embedded
+```
+
+Built on a box with no Firebird the crate still compiles: `available()`
+is false, every call is an `Err`, and the tests skip.
+`FIREBIRD_INCLUDE` / `FIREBIRD_LIB` name another install than
+`/opt/firebird`.
+
+## Rust inside C++: `fire-crab-udr`
+
+```sh
+qa/udr-build.sh          # libfcudr.so, and a private Firebird root that loads it
+```
+
+The UDR directory of an installed Firebird belongs to root. An embedded
+engine takes its root from `$FIREBIRD`, so the script lays out a directory
+of symlinks to the installed one with a `plugins/udr` of its own
+(`target/udr-root`): the real engine, the module loaded, no privilege
+needed. For a server, copy `target/release/libfcudr.so` into its
+`plugins/udr`.
+
+```sql
+-- FIREBIRD=target/udr-root isql -user SYSDBA /tmp/fbhandson/x.fdb
+CREATE FUNCTION FC_CALL (NAME VARCHAR(63) CHARACTER SET UTF8,
+    A1 VARCHAR(2000) CHARACTER SET UTF8, A2 VARCHAR(2000) CHARACTER SET UTF8,
+    A3 VARCHAR(2000) CHARACTER SET UTF8)
+  RETURNS VARCHAR(2000) CHARACTER SET UTF8
+  EXTERNAL NAME 'fcudr!fc_call' ENGINE UDR;
+
+SELECT FC_CALL('list', NULL, NULL, NULL) FROM RDB$DATABASE;
+
+-- the engine's operator beside the Rust one, over the engine's own rows
+SELECT COUNT(*) FROM N
+ WHERE CAST(A + B AS VARCHAR(2000)) IS DISTINCT FROM FC_CALL('df.add', A, B, NULL);
+```
+
+A NULL argument is NULL to the piece, a NULL answer is SQL NULL, and an
+error raises in the engine as one of its own (`WHEN ANY` catches it). A
+panic in a piece is caught at the boundary and raised the same way; it
+never unwinds into the engine. Being an ordinary function, a Rust piece
+can sit wherever an engine expression can: a COMPUTED BY column, a CHECK
+constraint, an expression index the optimizer then uses.
+
+**Adding a piece of Rust.** One line in `PIECES` and a function
+`fn(&[Option<&str>]) -> Answer` in `crates/udr/src/lib.rs`; rebuild with
+`qa/udr-build.sh`. No C++ and no DDL changes.
+
+**The gate**, `qa/serve-real-udr.sh` (30 cells, part of the sweep; it
+SKIPs when the module is not built): the engine counts the rows where its
+own answer and the Rust piece's differ - DECFLOAT `+ - * /`, SQRT, LN,
+LOG10, EXP, POWER and comparison, UPPER / LOWER, DATE, TIME and DOUBLE
+text, all 638 time zone ids - then the module's manners and the three
+places above.

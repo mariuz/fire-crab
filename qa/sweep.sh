@@ -221,8 +221,13 @@ for n in "${gates[@]}"; do
 done
 wait
 
-# ...and the ones that need the box to themselves
-i=10000
+# ...and the ones that need the box to themselves. Their ports start at
+# 28004: ABOVE every parallel gate's (20000 + 4 a gate) and BELOW the
+# kernel's range for outgoing connections (32768-60999 here). They started
+# at 60004, INSIDE that range, where any client socket of the box can be
+# holding the number - `gendurable`, `settransaction` and `concurrency` each
+# lost a sweep to "port 60004 already in use" and were green alone.
+i=2000
 for n in "${gates[@]}"; do
     is_serial "$n" || continue
     i=$((i + 1))
