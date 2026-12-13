@@ -197,6 +197,106 @@ const BTN_ZERO_PREFIX_ZERO_LENGTH: u8 = 3;
 const BTN_ZERO_LENGTH: u8 = 4;
 const BTN_ONE_LENGTH: u8 = 5;
 
+/// `IndexNode::writeNode` (btn.cpp) up to the key bytes: the HEADER of a
+/// node, exactly as the engine lays it down, and its length.
+///
+/// - byte 0: the internal flag in the top 3 bits (END_LEVEL, END_BUCKET,
+///   ZERO_PREFIX_ZERO_LENGTH, ZERO_LENGTH, ONE_LENGTH, or 0) over the low
+///   5 bits of the record number. An END_LEVEL node is that byte alone.
+/// - the rest of the record number, 7 bits a byte with a continuation
+///   bit, EXCEPT a fifth byte, which carries 8 bits and ends it (41 bits);
+/// - on a non-leaf page the page number, 7 bits a byte, a fifth byte
+///   carrying 4;
+/// - the prefix (one or two bytes, 14 bits) unless the flag says both
+///   are zero, then the length unless the flag gives it.
+///
+/// A negative record number is written as 0, as the engine does (its
+/// page number is unsigned).
+/// `prefix` and `length` must be below 16384 (the engine's own limit).
+pub fn node_header(
+    leaf: bool,
+    end_level: bool,
+    end_bucket: bool,
+    prefix: u16,
+    length: u16,
+    recno: i64,
+    page: u32,
+) -> ([u8; 16], usize) {
+    let mut out = [0u8; 16];
+    let mut n = 0usize;
+    let mut put = |b: u8| {
+        out[n] = b;
+        n += 1;
+    };
+    let internal: u8 = if end_level {
+        BTN_END_LEVEL
+    } else if end_bucket {
+        BTN_END_BUCKET
+    } else if length == 0 {
+        if prefix == 0 { BTN_ZERO_PREFIX_ZERO_LENGTH } else { BTN_ZERO_LENGTH }
+    } else if length == 1 {
+        BTN_ONE_LENGTH
+    } else {
+        0
+    };
+    let mut number = recno.max(0) as u64;
+    put((internal << 5) | (number & 0x1F) as u8);
+    if end_level {
+        return (out, n);
+    }
+    number >>= 5;
+    for i in 0..5 {
+        if i == 4 {
+            put((number & 0xFF) as u8); // "allow 41 bit": eight bits, no continuation
+            break;
+        }
+        let b = (number & 0x7F) as u8;
+        number >>= 7;
+        if number == 0 {
+            put(b);
+            break;
+        }
+        put(b | 0x80);
+    }
+    if !leaf {
+        let mut number = page as u64;
+        for i in 0..5 {
+            if i == 4 {
+                put((number & 0x0F) as u8);
+                break;
+            }
+            let b = (number & 0x7F) as u8;
+            number >>= 7;
+            if number == 0 {
+                put(b);
+                break;
+            }
+            put(b | 0x80);
+        }
+    }
+    let mut two = |v: u16| {
+        if v >> 7 > 0 {
+            put((v & 0x7F) as u8 | 0x80);
+            put(((v >> 7) & 0x7F) as u8);
+        } else {
+            put((v & 0x7F) as u8);
+        }
+    };
+    if internal != BTN_ZERO_PREFIX_ZERO_LENGTH {
+        two(prefix);
+    }
+    if internal != BTN_ZERO_PREFIX_ZERO_LENGTH && internal != BTN_ZERO_LENGTH && internal != BTN_ONE_LENGTH {
+        two(length);
+    }
+    (out, n)
+}
+
+/// `IndexNode::computePrefix` (btn.cpp): how many leading bytes a key
+/// shares with the one before it.
+pub fn compute_prefix(prev: &[u8], key: &[u8]) -> usize {
+    prev.iter().zip(key.iter()).take_while(|(a, b)| a == b).count()
+}
+
 /// Port of `IndexNode::readNode` (btn.h:111): decode the node at
 /// `at`, returning None if the page ends mid-node.
 pub fn read_node(page: &[u8], at: usize, leaf: bool) -> Option<IndexNode> {
@@ -218,13 +318,21 @@ pub fn read_node(page: &[u8], at: usize, leaf: bool) -> Option<IndexNode> {
     }
 
     // varint record number: 5 bits in the first byte, then 7-bit
-    // continuation bytes at shifts 5/12/19/26/33 (btn.h:146-176)
+    // continuation bytes at shifts 5/12/19/26 - and a FIFTH byte that
+    // carries all 8 of its bits at shift 33 and ends the number ("allow
+    // 41 bit", btn.h). Masking that byte to 7 bits like the others lost
+    // bit 40: a record number of 2^40 read back as 0 (measured against
+    // the engine's readNode, 2026-12-13).
     let mut shift = 5;
     loop {
         let b = *page.get(p)? as u64;
         p += 1;
+        if shift == 33 {
+            number |= (b & 0xFF) << 33;
+            break;
+        }
         number |= (b & 0x7F) << shift;
-        if b < 128 || shift >= 33 {
+        if b < 128 {
             break;
         }
         shift += 7;

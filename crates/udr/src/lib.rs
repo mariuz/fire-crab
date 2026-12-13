@@ -57,6 +57,8 @@ pub const PIECES: &[(&str, &str, &str, Piece)] = &[
     ("sqz.unpack", "hex", "sqz::unpack", p_sqz_unpack),
     ("diff.apply", "differences hex, record hex", "tra::apply_differences - a back version from its delta", p_diff_apply),
     ("diff.make", "record hex, record hex", "tra::make_differences - the delta that turns the first into the second; NULL when it does not fit", p_diff_make),
+    ("btn.node", "leaf 0/1, kind (0 node, 1 end of level, 2 end of bucket), prefix, key suffix hex, record number, page number", "btr::node_header + read_node - an index node as written, and read back", p_btn_node),
+    ("btn.prefix", "previous key hex, key hex", "btr::compute_prefix", p_btn_prefix),
     ("tz.id", "zone name", "tz::zone_id - the engine's time zone id", p_tz_id),
     ("tz.name", "zone id", "tz::zone_text", p_tz_name),
 ];
@@ -191,6 +193,39 @@ fn p_diff_apply(a: &[Option<&str>]) -> Answer {
 fn p_diff_make(a: &[Option<&str>]) -> Answer {
     let (Some(r1), Some(r2)) = (arg(a, 0), arg(a, 1)) else { return Ok(None) };
     Ok(fire_crab_ods::tra::make_differences(&unhex(r1)?, &unhex(r2)?).map(|d| hex(&d)))
+}
+
+fn p_btn_node(a: &[Option<&str>]) -> Answer {
+    let need = |i: usize| arg(a, i).ok_or_else(|| format!("btn.node: argument {} is missing", i + 1));
+    let leaf = num::<i64>(need(0)?)? != 0;
+    let kind = num::<i64>(need(1)?)?;
+    let suffix = unhex(need(3)?)?;
+    let (prefix, recno, page) = (num::<u16>(need(2)?)?, num::<i64>(need(4)?)?, num::<i64>(need(5)?)? as u32);
+    // setEndLevel() zeroes the node
+    let (prefix, suffix, recno, page) = if kind == 1 { (0, Vec::new(), 0, 0) } else { (prefix, suffix, recno, page) };
+    let (head, n) = fire_crab_ods::btr::node_header(leaf, kind == 1, kind == 2, prefix, suffix.len() as u16, recno, page);
+    let mut node = head[..n].to_vec();
+    if kind != 1 {
+        node.extend_from_slice(&suffix);
+    }
+    let back = fire_crab_ods::btr::read_node(&node, 0, leaf).ok_or("the node does not read back")?;
+    Ok(Some(format!(
+        "{}:{}:{},{},{},{},{}{},{}",
+        node.len(),
+        hex(&node),
+        back.prefix,
+        back.length,
+        back.record_number,
+        back.page_number,
+        back.is_end_bucket as u8,
+        back.is_end_level as u8,
+        back.next_at
+    )))
+}
+
+fn p_btn_prefix(a: &[Option<&str>]) -> Answer {
+    let (Some(p), Some(k)) = (arg(a, 0), arg(a, 1)) else { return Ok(None) };
+    Ok(Some(fire_crab_ods::btr::compute_prefix(&unhex(p)?, &unhex(k)?).to_string()))
 }
 
 fn p_tz_id(a: &[Option<&str>]) -> Answer {

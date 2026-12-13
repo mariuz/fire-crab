@@ -31,11 +31,25 @@ _ZN3Jrd10Compressor6unpackEjPKhjPh|Jrd::Compressor::unpack (sqz.cpp)|fire_crab_o
 _ZN3Jrd10Difference5applyEjjPh|Jrd::Difference::apply (sqz.cpp)|fire_crab_ods::tra::apply_differences_into
 _ZN3Jrd10Difference4makeEjPKhjS2_|Jrd::Difference::make (sqz.cpp)|fire_crab_ods::tra::make_differences
 _ZN3Jrd10Difference10makeNoDiffEj|Jrd::Difference::makeNoDiff (sqz.cpp)|fire_crab_ods::tra::make_no_differences
+_ZN3Jrd9IndexNode9writeNodeEPhbb|Jrd::IndexNode::writeNode (btn.cpp)|fire_crab_ods::btr::node_header
+_ZNK3Jrd9IndexNode11getNodeSizeEb|Jrd::IndexNode::getNodeSize (btn.cpp)|fire_crab_ods::btr::node_header
+_ZN3Jrd9IndexNode13computePrefixEPKhtS2_t|Jrd::IndexNode::computePrefix (btn.cpp)|fire_crab_ods::btr::compute_prefix
 ";
 
-const NAMES: [&str; 4] = ["Compressor::unpack", "Difference::apply", "Difference::make", "Difference::makeNoDiff"];
-static CALLS: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-static FELL_BACK: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+const N: usize = 7;
+const NAMES: [&str; N] = [
+    "Compressor::unpack",
+    "Difference::apply",
+    "Difference::make",
+    "Difference::makeNoDiff",
+    "IndexNode::writeNode",
+    "IndexNode::getNodeSize",
+    "IndexNode::computePrefix",
+];
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO: AtomicU64 = AtomicU64::new(0);
+static CALLS: [AtomicU64; N] = [ZERO; N];
+static FELL_BACK: [AtomicU64; N] = [ZERO; N];
 
 fn off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -184,4 +198,116 @@ pub unsafe extern "C" fn diff_make_no_diff(this: *mut u8, length: u32) -> u32 {
         }
         None => 0,
     }
+}
+
+/// `struct IndexNode` (btn.h) as the engine's compiler lays it out; the
+/// offsets are held by `btn.layout` in crates/cxx/tests/internal.rs.
+#[repr(C)]
+pub struct IndexNode {
+    node_pointer: *mut u8,
+    prefix: u16,
+    length: u16,
+    page_number: u32,
+    data: *mut u8,
+    record_number: i64,
+    record_number_valid: bool,
+    _pad: [u8; 7], // RecordNumber is { SINT64 value; bool valid; }: 16 bytes
+    is_end_bucket: bool,
+    is_end_level: bool,
+}
+const _: () = assert!(
+    std::mem::offset_of!(IndexNode, data) == 16
+        && std::mem::offset_of!(IndexNode, record_number) == 24
+        && std::mem::offset_of!(IndexNode, is_end_bucket) == 40
+        && std::mem::offset_of!(IndexNode, is_end_level) == 41
+        && std::mem::size_of::<IndexNode>() == 48
+);
+
+extern "C" {
+    #[link_name = "__real__ZN3Jrd9IndexNode9writeNodeEPhbb"]
+    fn real_write_node(this: *mut IndexNode, page_pointer: *mut u8, leaf: bool, with_data: bool) -> *mut u8;
+    #[link_name = "__real__ZNK3Jrd9IndexNode11getNodeSizeEb"]
+    fn real_node_size(this: *const IndexNode, leaf: bool) -> u16;
+    #[link_name = "__real__ZN3Jrd9IndexNode13computePrefixEPKhtS2_t"]
+    fn real_compute_prefix(prev: *const u8, prev_len: u16, key: *const u8, len: u16) -> u16;
+}
+
+/// The two-byte forms hold 14 bits; past that the engine's own code is
+/// the judge (its size and its writer disagree there).
+fn header_of(n: &IndexNode, leaf: bool) -> Option<([u8; 16], usize)> {
+    (n.prefix < 0x4000 && n.length < 0x4000).then(|| {
+        fire_crab_ods::btr::node_header(leaf, n.is_end_level, n.is_end_bucket, n.prefix, n.length, n.record_number, n.page_number)
+    })
+}
+
+/// `UCHAR* IndexNode::writeNode(UCHAR* pagePointer, bool leafNode, bool
+/// withData)` - lay the node down and answer the address past it. With
+/// `withData` false the key bytes are already on the page, possibly
+/// where the header goes: they are moved first.
+///
+/// # Safety
+/// `this` is a `Jrd::IndexNode`; the page has room for the node.
+#[export_name = "__wrap__ZN3Jrd9IndexNode9writeNodeEPhbb"]
+pub unsafe extern "C" fn write_node(this: *mut IndexNode, page_pointer: *mut u8, leaf: bool, with_data: bool) -> *mut u8 {
+    let head = if off() { None } else { header_of(&*this, leaf) };
+    let Some((head, n)) = head else {
+        if !off() {
+            count(4, true);
+        }
+        return real_write_node(this, page_pointer, leaf, with_data);
+    };
+    count(4, false);
+    let node = &mut *this;
+    node.node_pointer = page_pointer;
+    let length = node.length as usize;
+    if !with_data {
+        std::ptr::copy(node.data, page_pointer.add(n), length);
+    }
+    std::ptr::copy_nonoverlapping(head.as_ptr(), page_pointer, n);
+    if node.is_end_level {
+        return page_pointer.add(n);
+    }
+    if with_data {
+        std::ptr::copy_nonoverlapping(node.data, page_pointer.add(n), length);
+    }
+    page_pointer.add(n + length)
+}
+
+/// `USHORT IndexNode::getNodeSize(bool leafNode) const`.
+///
+/// # Safety
+/// `this` is a `Jrd::IndexNode`.
+#[export_name = "__wrap__ZNK3Jrd9IndexNode11getNodeSizeEb"]
+pub unsafe extern "C" fn node_size(this: *const IndexNode, leaf: bool) -> u16 {
+    let head = if off() { None } else { header_of(&*this, leaf) };
+    match head {
+        Some((_, n)) => {
+            count(5, false);
+            // an end-of-level marker is its one byte; `length` is not read
+            if (*this).is_end_level { n as u16 } else { n as u16 + (*this).length }
+        }
+        None => {
+            if !off() {
+                count(5, true);
+            }
+            real_node_size(this, leaf)
+        }
+    }
+}
+
+/// `static USHORT IndexNode::computePrefix(const UCHAR* prevString, USHORT
+/// prevLength, const UCHAR* string, USHORT length)`.
+///
+/// # Safety
+/// Both strings are readable for their lengths.
+#[export_name = "__wrap__ZN3Jrd9IndexNode13computePrefixEPKhtS2_t"]
+pub unsafe extern "C" fn compute_prefix(prev: *const u8, prev_len: u16, key: *const u8, len: u16) -> u16 {
+    if off() {
+        return real_compute_prefix(prev, prev_len, key, len);
+    }
+    count(6, false);
+    if prev_len == 0 || len == 0 {
+        return 0;
+    }
+    fire_crab_ods::btr::compute_prefix(std::slice::from_raw_parts(prev, prev_len as usize), std::slice::from_raw_parts(key, len as usize)) as u16
 }

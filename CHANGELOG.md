@@ -13,6 +13,27 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — the index node codec against the engine's, and inside it
+
+### Added
+- `ods::btr::node_header`, `compute_prefix` - `IndexNode::writeNode` (to
+  the key bytes) and `computePrefix`; `btw`'s writer now goes through it.
+  Snippets `btn.node`, `btn.prefix`, `btn.layout` and pieces of the same
+  names; `tests/internal.rs` `index_nodes`: 1008 nodes written, sized and
+  read back on both sides (every flag form, record numbers to 41 bits,
+  page numbers to 32, prefix and length to 14) and 400 prefixes.
+- **The hybrid engine runs seven Rust functions**: `IndexNode::writeNode`,
+  `getNodeSize` and `computePrefix` joined - every index entry the real
+  engine writes. Gate: 13 cells.
+
+### Fixed
+- `btr::read_node` lost bit 40 of a record number: the fifth byte of the
+  number carries 8 bits, not 7 ("allow 41 bit", btn.h). A record number
+  of 2^40 read back as 0. Found by `index_nodes`; no gate reached it (a
+  table needs about 2^40 record slots first).
+- `btw`'s node writer wrote a sixth byte for such a number where the
+  engine stops at five.
+
 ## 2026-12-13 — record differences converted, written by UPDATE, and running inside the engine; the engine's table scan in a snippet
 
 ### Added

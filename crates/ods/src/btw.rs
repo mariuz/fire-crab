@@ -653,69 +653,8 @@ fn decode_content(bp: &BtreePage) -> Option<PageContent> {
 /// `IndexNode::writeNode` (btn.cpp:396): emit one node. `flags` 0 for
 /// an ordinary node, 2 for END_BUCKET.
 fn write_node(out: &mut Vec<u8>, leaf: bool, end_bucket: bool, prefix: usize, suffix: &[u8], recno: u64, page: u32) {
-    let length = suffix.len();
-    let internal: u8 = if end_bucket {
-        2 // BTN_END_BUCKET_FLAG
-    } else if length == 0 {
-        if prefix == 0 { 3 } else { 4 } // ZERO_PREFIX_ZERO_LENGTH / ZERO_LENGTH
-    } else if length == 1 {
-        5 // ONE_LENGTH
-    } else {
-        0
-    };
-    out.push((internal << 5) | (recno & 0x1F) as u8);
-    // varint recno continuation, shifts 5/12/19/26/33
-    let mut number = recno >> 5;
-    loop {
-        let mut b = (number & 0x7F) as u8;
-        number >>= 7;
-        if number != 0 {
-            b |= 0x80;
-        }
-        out.push(b);
-        if number == 0 {
-            break;
-        }
-    }
-    if !leaf {
-        let mut n = page as u64;
-        loop {
-            let mut b = (n & 0x7F) as u8;
-            n >>= 7;
-            if n != 0 {
-                b |= 0x80;
-            }
-            out.push(b);
-            if n == 0 {
-                break;
-            }
-        }
-    }
-    if internal != 3 {
-        // prefix, max 14 bits
-        let mut n = prefix;
-        let mut b = (n & 0x7F) as u8;
-        n >>= 7;
-        if n > 0 {
-            b |= 0x80;
-        }
-        out.push(b);
-        if n > 0 {
-            out.push((n & 0x7F) as u8);
-        }
-    }
-    if internal != 3 && internal != 4 && internal != 5 {
-        let mut n = length;
-        let mut b = (n & 0x7F) as u8;
-        n >>= 7;
-        if n > 0 {
-            b |= 0x80;
-        }
-        out.push(b);
-        if n > 0 {
-            out.push((n & 0x7F) as u8);
-        }
-    }
+    let (head, n) = crate::btr::node_header(leaf, false, end_bucket, prefix as u16, suffix.len() as u16, recno as i64, page);
+    out.extend_from_slice(&head[..n]);
     out.extend_from_slice(suffix);
 }
 

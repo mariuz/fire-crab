@@ -187,3 +187,72 @@ fn record_differences() {
     assert!(diffs.is_empty(), "{} of {} cells differ\n{}", diffs.len(), ran, diffs.join("\n"));
     assert!(made >= 100, "only {} difference records were made", made);
 }
+
+/// THE INDEX NODE CODEC: `IndexNode::writeNode` / `getNodeSize` /
+/// `readNode` / `computePrefix` (btn.cpp, btn.h) against `btr::node_header`,
+/// `read_node` and `compute_prefix` - every flag form, every width of the
+/// record number (to 41 bits), of the page number, of prefix and length.
+#[test]
+fn index_nodes() {
+    if !cxx::internal() {
+        return;
+    }
+    // the layout crates/hybrid states IndexNode with
+    assert_eq!(text(cxx::call("btn.layout", &[])), "0,8,10,12,16,24,40,41,48", "IndexNode's layout moved: crates/hybrid must follow");
+    let recnos: Vec<i64> = vec![
+        0, 1, 31, 32, 4095, 4096, 524_287, 524_288, 67_108_863, 67_108_864, 8_589_934_591, 8_589_934_592,
+        (1i64 << 40) - 1, 1i64 << 40, (1i64 << 41) - 1, -1,
+    ];
+    let pages: Vec<i64> = vec![0, 1, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152, 268_435_455, 268_435_456, 0x7FFF_FFFF, -1];
+    let prefixes = [0u16, 1, 127, 128, 300, 16_383];
+    let lengths = [0usize, 1, 2, 127, 128, 500];
+    let (mut ran, mut diffs) = (0usize, Vec::new());
+    let mut cell = |args: [String; 6]| {
+        let a: Vec<Option<&str>> = args.iter().map(|s| Some(s.as_str())).collect();
+        let (c, r) = (text(cxx::call("btn.node", &a)), text(rust::call("btn.node", &a)));
+        ran += 1;
+        if c != r && diffs.len() < 8 {
+            diffs.push(format!("btn.node{:?}\n     c++:  {} ... {}\n     rust: {} ... {}", &args[..3], &c[..c.len().min(24)], c.rsplit(':').next().unwrap(), &r[..r.len().min(24)], r.rsplit(':').next().unwrap()));
+        }
+    };
+    for leaf in [1, 0] {
+        for kind in [0, 2, 1] {
+            for (i, &recno) in recnos.iter().enumerate() {
+                for (j, &len) in lengths.iter().enumerate() {
+                    let prefix = prefixes[(i + j) % prefixes.len()];
+                    let page = pages[(i * 5 + j) % pages.len()];
+                    let suffix: String = (0..len).map(|k| format!("{:02X}", (k * 13 + i) as u8)).collect();
+                    cell([leaf.to_string(), kind.to_string(), prefix.to_string(), suffix, recno.to_string(), page.to_string()]);
+                }
+            }
+            for &page in &pages {
+                for &prefix in &prefixes {
+                    cell([leaf.to_string(), kind.to_string(), prefix.to_string(), "AB".into(), "77".into(), page.to_string()]);
+                }
+            }
+        }
+    }
+    let nodes = ran;
+    let mut rng = Rng(0x243F6A8885A308D3);
+    for _ in 0..400 {
+        let common = rng.below(40) as usize;
+        let mut p: Vec<u8> = (0..common).map(|_| rng.below(4) as u8).collect();
+        let mut k = p.clone();
+        for _ in 0..rng.below(6) {
+            p.push(rng.below(256) as u8);
+        }
+        for _ in 0..rng.below(6) {
+            k.push(rng.below(256) as u8);
+        }
+        let (ph, kh) = (hex(&p), hex(&k));
+        let a = [Some(ph.as_str()), Some(kh.as_str())];
+        ran += 1;
+        let (c, r) = (text(cxx::call("btn.prefix", &a)), text(rust::call("btn.prefix", &a)));
+        if c != r && diffs.len() < 8 {
+            diffs.push(format!("btn.prefix({}, {}): c++ {} rust {}", ph, kh, c, r));
+        }
+    }
+    eprintln!("index_nodes: {} cells ({} nodes written, sized and read back; {} prefixes)", ran, nodes, ran - nodes);
+    assert!(diffs.is_empty(), "cells differ\n{}", diffs.join("\n"));
+    assert!(nodes >= 900);
+}

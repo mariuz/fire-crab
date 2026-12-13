@@ -74,7 +74,7 @@ echo "--- 2. the replaced functions really ran"
 calls=$(sed -n 's/^Compressor::unpack calls=\([0-9]*\).*/\1/p' "$W/count.on" 2>/dev/null); fell=$(sed -n 's/^Compressor::unpack .*fell_back=\([0-9]*\).*/\1/p' "$W/count.on" 2>/dev/null)
 if [ "${calls:-0}" -ge 10000 ]; then ok "2 Compressor::unpack ran in Rust [at least 10000 calls]"; else bad "2 Compressor::unpack ran in Rust [calls=${calls:-none}]"; fi
 if [ "${fell:-x}" = "0" ]; then ok "2 ...and never handed a record back to the C++"; else bad "2 ...and never handed a record back to the C++ [fell_back=${fell:-none}]"; fi
-for fn in "Difference::make 300" "Difference::apply 300"; do
+for fn in "Difference::make 300" "Difference::apply 300" "IndexNode::writeNode 5000" "IndexNode::getNodeSize 5000" "IndexNode::computePrefix 5000"; do
     set -- $fn
     c=$(sed -n "s/^$1 calls=\([0-9]*\) fell_back=0\$/\1/p" "$W/count.on" 2>/dev/null)
     if [ "${c:-0}" -ge "$2" ]; then ok "2 $1 ran in Rust, no fallback [at least $2 calls]"; else bad "2 $1 ran in Rust, no fallback [$(grep "^$1 " "$W/count.on" 2>/dev/null)]"; fi
@@ -94,5 +94,5 @@ if [ -z "$b" ] && [ "$r" = "$(cat "$W/cross.cpp")" ]; then ok "3 a backup taken 
 else bad "3 a backup taken on the hybrid restores on the C++ to the same answers"; echo "$b" | head -4 | sed 's/^/     /'; fi
 
 echo "ran $ran checks"
-if [ "$ran" -lt 10 ]; then echo "FAIL only $ran checks ran; 10 were measured"; fail=1; fi
+if [ "$ran" -lt 13 ]; then echo "FAIL only $ran checks ran; 13 were measured"; fail=1; fi
 exit $fail

@@ -323,11 +323,16 @@ Replaced today:
 | `Jrd::Difference::make`, `makeNoDiff` | `ods::tra::make_differences`, `make_no_differences` | the back version every UPDATE stores |
 | `Jrd::Difference::apply` | `ods::tra::apply_differences_into` | every older version a snapshot reads back |
 
+| `Jrd::IndexNode::writeNode`, `getNodeSize`, `computePrefix` | `ods::btr::node_header`, `compute_prefix` | every index entry the engine inserts, splits or rebuilds |
+
 `Difference` is a class; its only member is the 1024-byte buffer, so
 `this` is the address of the differences and the wrappers take it as a
-plain pointer.
+plain pointer. `IndexNode` is a struct of eight fields that the Rust side
+states with `#[repr(C)]`; the snippet `btn.layout` prints the engine
+compiler's offsets and `tests/internal.rs` holds them, so a layout
+change in the source fails a test instead of corrupting an index.
 
-`qa/serve-real-hybrid.sh` (10 cells): a workload - inserts, updates,
+`qa/serve-real-hybrid.sh` (13 cells): a workload - inserts, updates,
 deletes, and a snapshot that must read the versions from before two
 autonomous updates - prints the same bytes with Rust and with C++; the
 counters show the Rust calls of each function and no fallback;
