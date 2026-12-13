@@ -13,6 +13,32 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — engine-internal C++ in Rust tests; record compression is the engine's, byte for byte
+
+### Added
+- **A C++ snippet can include ENGINE-INTERNAL source** (`src/jrd/sqz.h`,
+  anything in the tree) - the limitation the entry below recorded.
+  `qa/fbsrc-build.sh` configures and builds a copy of the Firebird source
+  outside its checkout and archives the engine's own objects; with
+  `FIREBIRD_BUILD` naming it, `crates/cxx/cpp/internal/*.cpp` is compiled
+  as the engine is and linked with them. Engine exceptions and BUGCHECKs
+  (wrapped at link time - they need a database to mark) arrive as
+  ordinary errors. First snippets: `Jrd::Compressor` (`sqz.pack`,
+  `sqz.pack.classic`, `sqz.store`, `sqz.unpack`) and `Jrd::Difference`
+  (`diff.make`, `diff.apply`). `tests/internal.rs`: 2060 and 784 cells.
+
+### Fixed
+- **`sqz::pack` was not the engine's compressor.** It compressed runs
+  from 3 equal bytes and never wrote the 32-bit (`-2`) run form; the
+  engine compresses only from `MIN_COMPRESS_RUN` = 8, merges short
+  literal stretches, and writes `-2` past 65535. Every stream was valid
+  (each side read the other's), but 112 of 412 record-shaped inputs
+  packed to other bytes than `Jrd::Compressor`'s, so a record could take
+  another size on its data page than the engine would give it. Converted
+  line for line from `Compressor::Compressor` / `Compressor::pack`; all
+  412 are byte-identical. gbak's own stream keeps its algorithm
+  (`sqz::pack_rle3`).
+
 ## 2026-12-13 — one engine inside the other; an outer join meets its bucket; a join COUNT(*) takes a `?`
 
 ### Fixed

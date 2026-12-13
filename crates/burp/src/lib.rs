@@ -1942,7 +1942,7 @@ pub fn write_backup_verbose(
             // (Rec::int returns self; the record stays OPEN - data has
             // no att_end, the compressed block follows the data tag)
             out.push(2); // att_data_data
-            out.extend_from_slice(&fire_crab_ods::sqz::pack(&xdr));
+            out.extend_from_slice(&fire_crab_ods::sqz::pack_rle3(&xdr));
             // THE ROW'S BLOBS, each a rec_blob directly after its row
             // (put_data's own order). A NULL blob writes NO record -
             // "It will be restored as null" (backup.epp) - and its quad
@@ -6096,7 +6096,7 @@ mod read_tests {
             .int(1, xdr.len() as i32)
             .int(17, xdr.len() as i32);
         f.push(2);
-        f.extend_from_slice(&fire_crab_ods::sqz::pack(&xdr));
+        f.extend_from_slice(&fire_crab_ods::sqz::pack_rle3(&xdr));
         f.push(rec::RELATION_END);
         f.push(rec::END);
 

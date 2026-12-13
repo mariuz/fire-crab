@@ -83,10 +83,129 @@ pub fn unpack_prefix(input: &[u8], min_len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Compress `input`. Runs of 3+ identical bytes become repeat runs
-/// (worth it once the run beats the 2-byte encoding); everything else
-/// is literal. Long runs use the -1 extended form.
+/// Compress `input` EXACTLY AS THE ENGINE DOES: `Compressor::Compressor`
+/// (sqz.cpp:104, long runs allowed, never "unpacked") followed by
+/// `Compressor::pack` (sqz.cpp:330), byte for byte.
+///
+/// The rules that make the bytes the engine's and not merely a valid
+/// stream (all measured against `src/jrd/sqz.cpp` itself, compiled into
+/// this crate's tests' process by `fire-crab-cxx`, 2026-12-13 - before
+/// that this was a simplification that compressed runs of 3 and never
+/// wrote the `-2` form):
+/// - a run is compressed only from `MIN_COMPRESS_RUN` = 8 equal bytes;
+///   a shorter one is literal data ("this badly affects decompression
+///   speed");
+/// - the scan for a run looks for THREE equal bytes and stops two short
+///   of the end, so the last bytes of a stretch are always literal;
+/// - literal stretches are cut at 127 and a short one is merged into the
+///   literal run before it when that still has room;
+/// - a run of up to 128 is one control byte, up to 65535 the `-1` form
+///   with a `u16`, anything longer the `-2` form with a `u32`.
+///
+/// Whether the record is then stored packed at all (the engine stores it
+/// raw, `rhd_not_packed`, when packing gains nothing) is the caller's
+/// decision, as it is `Compressor`'s caller's.
 pub fn pack(input: &[u8]) -> Vec<u8> {
+    const MIN_COMPRESS_RUN: usize = 8;
+    const MAX_NONCOMP_RUN: i64 = 127;
+    let end = input.len();
+    let mut runs: Vec<i64> = Vec::new();
+    // Compressor::nonCompressableRun
+    fn literal(runs: &mut Vec<i64>, mut length: i64) {
+        if let Some(last) = runs.last_mut() {
+            if *last > 0 && *last < MAX_NONCOMP_RUN {
+                let m = (MAX_NONCOMP_RUN - *last).min(length);
+                length -= m;
+                *last += m;
+            }
+        }
+        if length > 0 {
+            runs.push(length);
+        }
+    }
+    let mut data = 0usize;
+    while data < end {
+        let mut count = end - data;
+        let start = data;
+        // the length of the stretch that does not compress
+        if count >= MIN_COMPRESS_RUN {
+            let mut max = count - 1;
+            loop {
+                if input[data] == input[data + 1] && input[data] == input[data + 2] {
+                    count = data - start;
+                    break;
+                }
+                data += 1;
+                max -= 1;
+                if max <= 1 {
+                    break;
+                }
+            }
+        }
+        data = start + count;
+        let mut left = count as i64;
+        while left > 0 {
+            let m = left.min(MAX_NONCOMP_RUN);
+            literal(&mut runs, m);
+            left -= m;
+        }
+        // a run that is long enough
+        let mut max = end - data;
+        if max < MIN_COMPRESS_RUN {
+            continue;
+        }
+        let run_start = data;
+        let c = input[data];
+        loop {
+            if input[data] != c {
+                break;
+            }
+            data += 1;
+            max -= 1;
+            if max == 0 {
+                break;
+            }
+        }
+        let count = data - run_start;
+        if count < MIN_COMPRESS_RUN {
+            literal(&mut runs, count as i64);
+            continue;
+        }
+        runs.push(-(count as i64));
+    }
+    // Compressor::pack
+    let mut out = Vec::with_capacity(input.len() / 2 + 8);
+    let mut at = 0usize;
+    for &length in &runs {
+        if length < 0 {
+            let zip = (-length) as usize;
+            if zip <= 128 {
+                out.push(length as i8 as u8);
+            } else if zip <= u16::MAX as usize {
+                out.push(-1i8 as u8);
+                out.extend_from_slice(&(zip as u16).to_le_bytes());
+            } else {
+                out.push(-2i8 as u8);
+                out.extend_from_slice(&(zip as u32).to_le_bytes());
+            }
+            out.push(input[at]);
+            at += zip;
+        } else {
+            let n = length as usize;
+            out.push(n as u8);
+            out.extend_from_slice(&input[at..at + n]);
+            at += n;
+        }
+    }
+    out
+}
+
+/// The run-length stream `gbak` writes into a backup (burp's own
+/// compressor, not `Compressor`): runs of 3+ identical bytes become
+/// repeat runs, everything else is literal, long runs use the -1 form.
+/// Kept apart from [pack] because a backup's bytes are compared with the
+/// engine's gbak, not with a data page.
+pub fn pack_rle3(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len() + input.len() / 127 + 1);
     let mut i = 0usize;
     let mut literal_start = 0usize;

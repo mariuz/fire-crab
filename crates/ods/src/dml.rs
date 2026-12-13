@@ -2076,9 +2076,11 @@ mod tests {
     fn update_chains_the_old_version_behind_the_new() {
         let ps = 4096;
         let mut f = scratch_file(ps);
-        let old = vec![0u8, 1, 1, 1, 1, 1, 1, 1];
+        // runs of 8+: the engine's compressor packs nothing shorter, and an
+        // unpacked image would read back with its fill pad
+        let old = vec![0u8, 1, 1, 1, 1, 1, 1, 1, 1, 1];
         let ins = insert_record(&mut f, ps, 42, 1, &old).unwrap();
-        let new = vec![0u8, 2, 2, 2, 2, 2, 2, 2];
+        let new = vec![0u8, 2, 2, 2, 2, 2, 2, 2, 2, 2];
         let out =
             update_records(&mut f, ps, 42, &[(ins.page_no, ins.slot, new.clone())], 1).unwrap();
         assert_eq!(out, DmlOutcome { tx_id: 12, affected: 1 });
@@ -2097,7 +2099,7 @@ mod tests {
         assert_eq!(back.image().unwrap(), old);
         assert_eq!(back.back_page, 0); // the chain ends at the insert
         // a second update extends the chain through the copy
-        let newer = vec![0u8, 3, 3, 3, 3, 3, 3, 3];
+        let newer = vec![0u8, 3, 3, 3, 3, 3, 3, 3, 3, 3];
         update_records(&mut f, ps, 42, &[(ins.page_no, ins.slot, newer.clone())], 1).unwrap();
         let dp = DataPage::decode(f.page(3).unwrap()).unwrap();
         let head = dp.record(ins.slot).unwrap();
@@ -2183,7 +2185,7 @@ mod tests {
     fn delete_leaves_a_stub_over_the_chain() {
         let ps = 4096;
         let mut f = scratch_file(ps);
-        let image = vec![0u8, 9, 9, 9, 9, 9, 9, 9];
+        let image = vec![0u8, 9, 9, 9, 9, 9, 9, 9, 9, 9];
         let ins = insert_record(&mut f, ps, 42, 1, &image).unwrap();
         let out = delete_records(&mut f, ps, 42, &[(ins.page_no, ins.slot)]).unwrap();
         assert_eq!(out, DmlOutcome { tx_id: 12, affected: 1 });

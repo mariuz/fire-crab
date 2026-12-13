@@ -26,6 +26,13 @@ pub fn available() -> bool {
     cfg!(not(fc_cxx_off))
 }
 
+/// Are the ENGINE-INTERNAL snippets (`cpp/internal/`) compiled in? They
+/// need `FIREBIRD_BUILD` at build time: a configured and built Firebird
+/// source tree, whose objects they are linked with.
+pub fn internal() -> bool {
+    cfg!(fc_cxx_internal)
+}
+
 /// A result set: every value as the bytes of its text (OCTETS as-is).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Rows {
@@ -145,7 +152,7 @@ mod on {
         let buf = unsafe { std::slice::from_raw_parts(out as *const u8, outlen) }.to_vec();
         unsafe { ffi::fc_cxx_free(out as *mut c_void) };
         let mut at = 0usize;
-        let mut i32_at = |at: &mut usize| {
+        let i32_at = |at: &mut usize| {
             let v = i32::from_ne_bytes(buf[*at..*at + 4].try_into().unwrap());
             *at += 4;
             v

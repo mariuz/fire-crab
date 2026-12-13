@@ -53,14 +53,67 @@ FC_CXX_SNIPPET(time_render, "time.render")
 `libfbclient`; the snippet registers itself, nothing is declared in Rust.
 `fccxx::master()` and `fccxx::util()` are the client library's interfaces,
 which is the engine's own date, time, DECFLOAT, INT128 and time-zone
-code. Set `FIREBIRD_SRC` to a Firebird source tree and its `src/include`
-and `src` are on the include path too.
+code.
 
-**What it cannot do yet.** A snippet that includes an engine-internal
-translation unit (`src/jrd/*.cpp`) needs a CONFIGURED source tree
-(`autoconfig.h`) and that unit's dependencies; the engine library exports
-none of its internals. Until then the internals are reached the way SQL
-reaches them, through [`Engine::eval`].
+### Engine-internal C++ (`cpp/internal/`)
+
+The engine library exports one symbol, so `Jrd::Compressor`, or anything
+else under `src/jrd`, `src/dsql` or `src/common`, cannot be called through
+it. An internal snippet is instead compiled AS THE ENGINE IS - the tree's
+generated headers, C++20, no RTTI, its platform defines - and linked with
+the engine's own OBJECTS:
+
+```sh
+qa/fbsrc-build.sh ../firebird ~/work/fb-internal     # once, about 15 minutes
+FIREBIRD_BUILD=~/work/fb-internal/src-tree cargo test -p fire-crab-cxx
+```
+
+`qa/fbsrc-build.sh` copies the Firebird source OUT of its checkout (which
+stays untouched), configures and builds it there, and leaves
+`temp/Release/libfcengine.a`: every object of the engine plugin's own link
+line and the static libraries it links, as one archive. With
+`FIREBIRD_BUILD` set, `build.rs` compiles `cpp/internal/*.cpp` too and
+[`internal()`](../crates/cxx/src/lib.rs) is true; without it those
+snippets are simply absent and their tests skip.
+
+```cpp
+#include "../fc_cxx_internal.h"
+#include "../jrd/sqz.h"                      // any header of the source tree
+
+FC_CXX_INTERNAL_SNIPPET(sqz_unpack, "sqz.unpack")
+{
+    const std::string in = fccxx::unhex(fccxx::need(a, 0));
+    const ULONG n = Jrd::Compressor::getUnpackedLength((ULONG) in.size(), (const UCHAR*) in.data());
+    std::string out(n, '\0');
+    Jrd::Compressor::unpack((ULONG) in.size(), (const UCHAR*) in.data(), n, (UCHAR*) out.data());
+    return fccxx::hex(out);
+}
+```
+
+Two things make engine code runnable with no database behind it:
+
+- an engine exception (`Firebird::Exception`: a `status_exception`, a
+  `BadAlloc`) becomes the snippet's `Err`, with the engine's text;
+- a `BUGCHECK` marks the current thread's DATABASE as damaged before it
+  raises, and a snippet has none - that was a NULL dereference. The link
+  wraps `ERR_bugcheck`, `ERR_soft_bugcheck`, `ERR_bugcheck_msg`,
+  `ERR_corrupt` and `ERR_error` (`-Wl,--wrap`), so each is an ordinary
+  `Err` naming the check: `engine BUGCHECK 179 (sqz.cpp:502)`.
+
+What is still out of reach is code that needs a live `thread_db`,
+attachment or transaction (the B-tree, the optimizer, DPM): a snippet
+would have to build that context first. Pure units - compression, record
+differences, conversions, key encoding given its descriptors - are in
+reach now.
+
+**`tests/internal.rs`** runs `src/jrd/sqz.cpp` beside its Rust conversion
+over 412 record-shaped byte strings: each side unpacks what the other
+packed, the two pack to the SAME BYTES, and Rust applies the difference
+records `Difference::make` produces. Its first run changed the
+conversion: `sqz::pack` compressed runs from 3 equal bytes and never
+wrote the 32-bit run form, where the engine compresses only from 8 and
+writes `-2` past 65535 - a valid stream, but not the engine's bytes on
+112 of the 412 records. It is the engine's algorithm now, byte for byte.
 
 **The tests** (`cargo test -p fire-crab-cxx`) ask both sides the same
 question - 4705 cells: dates across years 1 to 9999, times, DECFLOAT text,

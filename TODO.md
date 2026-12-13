@@ -136,10 +136,13 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [x] ONE ENGINE INSIDE THE OTHER (docs/cross-engine-testing.md): `crates/cxx` runs Firebird's C++
             in Rust tests (snippets, the client library, the embedded engine), `crates/udr` runs Rust
             pieces in the real engine as `FC_CALL`.
+      - [x] ENGINE-INTERNAL C++ in a snippet (`cpp/internal/`, `FIREBIRD_BUILD`, `qa/fbsrc-build.sh`):
+            `Jrd::Compressor` and `Jrd::Difference` run beside their conversions; `sqz::pack` is the
+            engine's algorithm byte for byte since.
       - [ ] ...grow both vocabularies: more Rust pieces (collation keys, index keys, the LIKE matcher, the
-            cast rules) and, for C++ INTERNALS (`sqz.cpp`, `btr.cpp` key building), a configured Firebird
-            source tree so a snippet can include an engine translation unit - today only what the client
-            library exports and what SQL reaches is on the C++ side.
+            cast rules); internal snippets for the other pure units (`cvt.cpp` conversions, `btr.cpp` key
+            compression given a descriptor, `intl` collation keys). Code that needs a live `thread_db` /
+            attachment (B-tree pages, DPM, the optimizer) needs that context built in a snippet first.
       - [x] a comma join took no key from its WHERE (22 s -> 0.3, `serve-real-commajoin.sh`).
       - [ ] ENGINE, for upstream: on ONE attachment, `serve-real-dmlcheck.sh` section 9 (a `RECREATE TABLE`
             refused for referencing an ON COMMIT DELETE GTT, repeated, then an INSERT) ends in *internal
