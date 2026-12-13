@@ -13,6 +13,76 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — UPDATE and DELETE in the BLR executor, statement savepoints in the compiler, the batteries in the sweep
+
+### Converted
+- `fire_crab_exe`: the searched **UPDATE and DELETE** - `blr_for` under
+  `blr_marks` over `blr_modify` / `blr_erase` - and **ROW_COUNT**
+  (`blr_internal_info` 5). `parse_writing` admits them and
+  `execute_writing` runs them against an OVERLAY: the request's later
+  statements read what its earlier ones changed, the changes come back as
+  a list (relation, record number, new values or erased), and the file is
+  not written. `parse` and `execute` refuse them as before, so no caller
+  that serves answers meets a request whose writes it would have to keep.
+  - ROW_COUNT is the engine's `AffectedRows`: a cursor opening clears it,
+    each fetch counts, a modify or erase raises the write flag and counts
+    its records (ForNode / Cursor::fetchNext / ModifyNode / EraseNode).
+  - **`blr_start_savepoint`**: what the statement wrote is undone when it
+    ends in an error - and ONLY that. A block with a handler rolls back
+    the savepoints above its own (BlockNode::execute), so the statements
+    that finished before the failing one keep their changes.
+  - What refuses: a relation with a trigger or CHECK, a unique or foreign
+    key, a NOT NULL, validated or computed column, a view, a temporary,
+    external or system table (the write would be more than the record);
+    a subquery in the loop's source or assignments, and a write under
+    another open cursor (the engine fetches one row at a time and sees
+    its own changes); a sort, limit or plan on the loop; `blr_store`; an
+    index plan or a tied sort over rows the request wrote.
+- Against the engine's executor on the same bytes (`live.request`): 47
+  of 49 requests agree, twelve of them writing ones - 501 changes, none
+  in the file.
+
+### Fixed
+- `fire_crab_dsql` left out the **statement savepoint**. In a block with
+  error handlers the engine encloses every statement that writes - and
+  EXCEPTION, and EXECUTE STATEMENT - in `begin, blr_start_savepoint, ..,
+  blr_end_savepoint, end` (`SavepointEncloseNode::make`), in the action
+  and in the handlers. Without it a handler undoes nothing: the engine
+  ran the unwrapped BLR of `BEGIN UPDATE .. WHEN ANY DO .. END`, failing
+  on its fifth row, to a sum of -53 where its own BLR gave 231. Caught by
+  running both BLRs in the engine (`tests/live.rs`), which no byte
+  battery cell covered.
+- ...and two more the new cells showed: a plain `BEGIN .. END` inside a
+  handled block stays a `blr_block` (BlockNode::dsqlPass makes a compound
+  statement of it only while no handler is in scope) - it was `begin
+  begin`, also as a WHILE's body; and an INSERT whose VALUES hold a
+  subquery is enclosed in a savepoint in any PSQL block (CORE-5337).
+- `fire_crab_exe`, a window with no PARTITION and no ORDER: its rows keep
+  arrival order (WindowedStream gives it a WindowStream straight over the
+  buffered source). Breaking the all-rows "tie" by the record moved a row
+  with a NULL field to the end - `VAR_SAMP(AMT) OVER ()` sent 1 2 4 5 3.
+- `fire_crab_exe`, a sort above a window column of a derived table with
+  tied keys refused ("a sort key outside the converted descriptors"): the
+  window's frames now carry their map's descriptors.
+
+### Guarded
+- `fire_crab_dsql`: `UPDATE OR INSERT` with a subquery among its VALUES
+  refuses - the engine compiles the value list twice and the modify's
+  copy of the subquery takes contexts of its own.
+
+### Tests
+- **The batteries run in the sweep.** `qa/sweep.sh` runs
+  `serve-real-*.sh` and nothing else; fourteen batteries beside them were
+  run by hand or not at all, and `qa/exe-run-blr.sh` had two red cells
+  nobody saw. Each has a door now, `qa/serve-real-battery-<name>.sh`:
+  the four `dsql-*-blr` byte batteries, `exe-run-blr`, `blb-gc`,
+  `blb-levels`, `evt-semantics`, `lck-reserving-matrix`, `opt-plans`,
+  `opt-stale`, `pio-layout`, `svc-info`, `svc-stats`. Three others are
+  red alone and stay out, recorded in `TODO.md`.
+- `qa/dsql-proc-blr.sh` +23 cells (savepoints, nested blocks, the forced
+  savepoint, one refusal), `qa/dsql-trig-blr.sh` +2, `qa/exe-run-blr.sh`
+  +7 (ties above a window column, unsorted windows).
+
 ## 2026-12-13 — error handlers in the BLR executor
 
 ### Converted

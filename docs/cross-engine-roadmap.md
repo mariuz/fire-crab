@@ -67,7 +67,7 @@ right-hand columns are the bridges' state TODAY and the next step.
 |---|---|---|---|
 | `src/dsql` parser, `pass1`, `gen` (SQL -> BLR) | `dsql` | L2 today (`RDB$VIEW_BLR`, the BLR of a prepared statement). Next L4: `DsqlStatement` BLR straight from the linked engine for ANY statement | R2: none sensible (the parser is one unit); R4 |
 | `par.cpp`, `blp.h` BLR parse | `ods::blr` | L3: `PAR_blr` needs a pool and a `CompilerScratch` - L4 | R2: BLR pretty-print (`fb_print_blr` path) |
-| `cmp.cpp`, `Statement`, node classes (`ExprNodes`, `StmtNodes`, `BoolNodes`, `AggNodes`, `WinNodes`) | `exe` | **L5 done**: `live.request` - compile BLR, run the request, read every message - beside `exe` on the same bytes and on `dsql`'s. `blr_block` with WHEN ANY converted from what it showed. Next: `exe`'s remaining refusals (store / modify / erase; handler conditions other than ANY; floating-point errors) | R2 per node `execute` is virtual (no cross-object call): replace through a source hook or R4 |
+| `cmp.cpp`, `Statement`, node classes (`ExprNodes`, `StmtNodes`, `BoolNodes`, `AggNodes`, `WinNodes`) | `exe` | **L5 done**: `live.request` - compile BLR, run the request, read every message - beside `exe` on the same bytes and on `dsql`'s. `blr_block` with WHEN ANY converted from what it showed. A searched UPDATE / DELETE, ROW_COUNT and the statement savepoint converted too (against an overlay, `execute_writing`). Next: `exe`'s remaining refusals (store; a write under a cursor or to a constrained table; handler conditions other than ANY; floating-point errors) | R2 per node `execute` is virtual (no cross-object call): replace through a source hook or R4 |
 | `evl.cpp`, `mov.cpp`, `cvt.cpp`, `cvt2.cpp`, `common/cvt.cpp`, `CvtFormat` conversions and comparison | `ods::format`, `wire` casts | **L1/L2 done** for text forms. Next L3: `CVT_move` / `CVT2_compare` over two descriptors - the conversion matrix cell by cell | **R2 next**: `CVT2_compare`, `CVT_get_*` are free functions called everywhere - the highest-yield replacements |
 | `SysFunction.cpp` built-ins | `wire` (textual evaluator), `exe` | **L2 done** (`eval`); R1 beside them | R2: each `eval*` is static - replace via the function table (`SysFunction::functions[]` entries are pointers: patchable at load) |
 | `common/DecFloat.cpp`, `Int128.cpp`, `BigInteger` | `ods::{decfloat,decmath}` | **L1/L2 done** (text, arithmetic, math) | R2 next: `DecimalStatus`-taking members of `Decimal128` (layout is two u64) |
@@ -107,9 +107,10 @@ right-hand columns are the bridges' state TODAY and the next step.
    `CMP_compile`, `EXE_start` / `EXE_send` / `EXE_receive`, beside
    `fire_crab_exe` on the same bytes - which showed what that executor
    refused: statements that write, and `blr_block` error handlers; the
-   handlers are converted since). Next: statements that write in
-   `fire_crab_exe` (it reads an immutable image today), then a `Record`
-   from descriptors stored through `DPM_store`. Unlocks DPM, VIO, BTR key building, the executor and
+   handlers are converted since, and so are the searched UPDATE and
+   DELETE, held in an overlay beside the immutable image). Next:
+   `blr_store` in `fire_crab_exe` and its changes applied to the file,
+   then a `Record` from descriptors stored through `DPM_store`. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`
    arithmetic (`Compressor`, `Difference`, `IndexNode` and `IndexJumpNode` are done) - each a line

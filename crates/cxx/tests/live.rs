@@ -280,11 +280,26 @@ fn the_engines_jump_tables_against_the_rust_generator() {
 /// The messages a request sends, as `live.request` prints them, from
 /// fire-crab's executor: `<message>:` and the (value, null flag) pairs,
 /// a trailing unpaired field (the cursor's EOF) as itself.
+thread_local! {
+    /// the changes the writing requests of this thread made (rust_request)
+    static CHANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn rust_request(img: &ods::Image, ps: usize, blr: &[u8], args: &[&str]) -> Result<String, String> {
-    let request = fire_crab_exe::parse(blr)?;
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    // a request that writes runs against an overlay: what it sends is
+    // compared here, what it changed is counted by the caller
+    let sends = match fire_crab_exe::parse(blr) {
+        Ok(request) => fire_crab_exe::execute(img, ps, &request, &args)?,
+        Err(_) => {
+            let request = fire_crab_exe::parse_writing(blr)?;
+            let (sends, changes) = fire_crab_exe::execute_writing(img, ps, &request, &args)?;
+            CHANGES.with(|c| c.set(c.get() + changes.len()));
+            sends
+        }
+    };
     let mut out = String::new();
-    for (msg, buf) in fire_crab_exe::execute(img, ps, &request, &args)? {
+    for (msg, buf) in sends {
         let mut cells = Vec::new();
         let mut i = 0;
         while i < buf.len() {
@@ -318,6 +333,13 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         return;
     };
     eng.exec("CREATE TABLE T (ID INTEGER NOT NULL PRIMARY KEY, K INTEGER, S VARCHAR(30), N NUMERIC(12,2))").unwrap();
+    eng.exec("CREATE TABLE W (ID INTEGER, K INTEGER, S VARCHAR(20), N NUMERIC(9,2))").unwrap();
+    eng.exec(
+        "EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 200) DO BEGIN \
+         INSERT INTO W VALUES (:I, IIF(MOD(:I, 11) = 0, NULL, MOD(:I * 7919, 50)), 'w' || MOD(:I, 31), :I * 0.75); \
+         I = I + 1; END END",
+    )
+    .unwrap();
     eng.exec(
         "EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 400) DO BEGIN \
          INSERT INTO T VALUES (:I, IIF(MOD(:I, 13) = 0, NULL, MOD(:I * 7919, 50)), 'row ' || MOD(:I, 97), :I * 1.25); \
@@ -339,6 +361,13 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_CASE", "RETURNS (ID INTEGER, W VARCHAR(12), U VARCHAR(40)) AS BEGIN FOR SELECT ID, CASE WHEN K IS NULL THEN 'none' WHEN K < 10 THEN 'low' WHEN K < 40 THEN 'mid' ELSE 'high' END, UPPER(S) || '/' || COALESCE(K, -1) FROM T WHERE ID <= 60 ORDER BY ID INTO :ID, :W, :U DO SUSPEND; END", vec![vec![]]),
         ("P_SUB", "(A INTEGER) RETURNS (ID INTEGER, C INTEGER) AS BEGIN FOR SELECT ID, (SELECT COUNT(*) FROM T B WHERE B.K = T.K) FROM T WHERE ID <= :A AND EXISTS (SELECT 1 FROM T C WHERE C.K = T.K AND C.ID <> T.ID) ORDER BY ID INTO :ID, :C DO SUSPEND; END", vec![vec!["30"]]),
         ("P_DML", "(A INTEGER) RETURNS (BEFORE_N INTEGER, AFTER_N INTEGER, CHANGED INTEGER) AS BEGIN SELECT COUNT(*) FROM T WHERE K = :A INTO :BEFORE_N; UPDATE T SET K = K + 1000 WHERE K = :A; CHANGED = ROW_COUNT; DELETE FROM T WHERE ID > 390; SELECT COUNT(*) FROM T INTO :AFTER_N; SUSPEND; END", vec![vec!["7"]]),
+        // W is a table with nothing beside its records - no key, no NOT
+        // NULL, no trigger - which is what the executor writes
+        ("P_W_UPD", "(A INTEGER) RETURNS (BEFORE_N INTEGER, CHANGED INTEGER, AFTER_N INTEGER, SUMK BIGINT) AS BEGIN SELECT COUNT(*) FROM W WHERE K = :A INTO :BEFORE_N; UPDATE W SET K = K + 1000, S = S || '!' WHERE K = :A; CHANGED = ROW_COUNT; SELECT COUNT(*), SUM(K) FROM W WHERE K >= 1000 INTO :AFTER_N, :SUMK; SUSPEND; END", vec![vec!["7"], vec!["49"], vec!["-3"]]),
+        ("P_W_DEL", "(A INTEGER) RETURNS (GONE INTEGER, LEFT_N INTEGER, TOP_ID INTEGER) AS BEGIN DELETE FROM W WHERE ID > :A; GONE = ROW_COUNT; SELECT COUNT(*), MAX(ID) FROM W INTO :LEFT_N, :TOP_ID; SUSPEND; END", vec![vec!["150"], vec!["0"], vec!["999"]]),
+        ("P_W_ROWS", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER, S VARCHAR(20), N NUMERIC(9,2)) AS BEGIN UPDATE W SET N = N * 2, K = NULL WHERE MOD(ID, :A) = 0; DELETE FROM W WHERE K IS NULL AND ID > 20; UPDATE W SET S = 'x' || ID, N = N / 3 WHERE ID BETWEEN 5 AND 15; FOR SELECT ID, K, S, N FROM W WHERE ID <= 45 ORDER BY ID INTO :ID, :K, :S, :N DO SUSPEND; END", vec![vec!["3"], vec!["7"]]),
+        ("P_W_ERR", "(A INTEGER) RETURNS (ERR INTEGER, SUMK BIGINT, RC INTEGER) AS BEGIN ERR = 0; UPDATE W SET K = 5 WHERE ID = 1; BEGIN UPDATE W SET K = 100 / (ID - :A) WHERE ID <= 10; WHEN ANY DO ERR = 1; END SELECT SUM(K) FROM W WHERE ID <= 10 INTO :SUMK; RC = ROW_COUNT; SUSPEND; END", vec![vec!["0"], vec!["5"], vec!["1"]]),
+        ("P_W_RC", "RETURNS (A INTEGER, B INTEGER, C INTEGER, D INTEGER) AS DECLARE X INTEGER; BEGIN SELECT COUNT(*) FROM W INTO :X; A = ROW_COUNT; FOR SELECT ID FROM W WHERE ID <= 7 INTO :X DO X = X + 1; B = ROW_COUNT; UPDATE W SET K = 1 WHERE ID < 0; C = ROW_COUNT; DELETE FROM W WHERE ID IN (3, 4, 5); D = ROW_COUNT; SUSPEND; END", vec![vec![]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_ROWS", "(A INTEGER) RETURNS (I INTEGER, R INTEGER) AS BEGIN I = 3; WHILE (I >= -1) DO BEGIN R = A / I; SUSPEND; I = I - 1; END WHEN ANY DO BEGIN R = -99; SUSPEND; END END", vec![vec!["12"]]),
         ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
@@ -417,14 +446,21 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         eprintln!("  refused: {}", r);
     }
     assert!(diffs.is_empty(), "the executors differ\n{}", diffs.join("\n"));
-    // the refusals are the ones known: a procedure that writes, and a
+    // the refusals are the ones known: a procedure that writes a table
+    // with a primary key (the executor writes a relation only when the
+    // write is the record and nothing else), and a
     // double division by zero, which this executor does not raise as the
     // engine does - and so must not let a WHEN ANY handler answer for it.
     // A new one is a regression of the executor
     assert_eq!(refused.len(), 2, "{:?}", refused);
-    assert!(compiled >= 14 && same_bytes >= 11 && compiled_runs >= 25, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
+    assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_DML") || r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 29 && messages >= 600);
+    assert!(requests >= 49 && messages >= 800);
+    // the writing requests ran, against the overlay: every change they
+    // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
+    let changes = CHANGES.with(|c| c.get());
+    eprintln!("  the writing requests made {} changes, none of them in the file", changes);
+    assert!(changes >= 300, "{} changes", changes);
     // a request the engine refuses is the snippet's error with its text
     assert!(cxx::call_text("live.request", &[&db, "05020400FF4C"]).is_err());
     let _ = std::fs::remove_file(&db);

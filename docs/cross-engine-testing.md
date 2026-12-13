@@ -210,13 +210,29 @@ each message it sends comes back as a line. The message layouts are the
 compiled `MessageNode`'s own `Format`, so nothing about alignment is
 restated on this side. `tests/live.rs` gives the same bytes - a
 procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
-messages: 35 of 37 requests agree whole, and the other two are
-requests the Rust executor refuses (a procedure that writes; a double
-division by zero under a handler). The first run of this test had three
-more refusals - procedures with `WHEN ANY DO` - and `blr_block` was
-converted from it. It also runs the BLR fire-crab's own compiler makes of the
-procedure text in the engine: 26 runs, the same messages as the
-engine's BLR, including the three procedures whose bytes differ.
+messages: 47 of 49 requests agree whole, and the other two are
+requests the Rust executor refuses (a procedure that writes a table with
+a primary key; a double division by zero under a handler). The first run
+of this test had three more refusals - procedures with `WHEN ANY DO` -
+and `blr_block` was converted from it; then the procedures that write.
+
+Twelve of the requests WRITE: a searched UPDATE or DELETE, `ROW_COUNT`
+after each kind of statement, a later statement reading what an earlier
+one changed, and an UPDATE that fails on its fifth row inside a block
+with a handler. The engine runs each in a transaction `Live` rolls back;
+`fire_crab_exe::execute_writing` runs it against an overlay and returns
+the changes as a list (501 of them over the twelve), and the file is
+never written by either. What they send is compared like any other
+request's.
+
+It also runs the BLR fire-crab's own compiler makes of the procedure
+text in the engine: 38 runs, the same messages as the engine's BLR,
+including the procedures whose bytes differ. That comparison is what
+found the compiler leaving out the STATEMENT SAVEPOINT: the engine ran
+its unwrapped BLR of the failing UPDATE to another sum than its own
+(-53 for 231), because without `blr_start_savepoint` around the
+statement a handler has nothing to undo and the four rows changed before
+the error stay changed.
 
 **`tests/live.rs`** runs them against the Rust
 readers of the same file: 12000 leaf entries over four indexes agree

@@ -305,6 +305,8 @@ mod blr {
     /// u16 code count + codes + the handler statement, then blr_end
     /// closing the block (probed)
     pub const BLOCK: u8 = 0x81;
+    pub const START_SAVEPOINT: u8 = 134;
+    pub const END_SAVEPOINT: u8 = 135;
     pub const ERROR_HANDLER: u8 = 0x82;
     /// handler codes: WHEN ANY = blr_default_code; WHEN EXCEPTION =
     /// 9, 0, counted name; WHEN GDSCODE = 0, counted UPPERCASED name
@@ -11926,7 +11928,61 @@ fn emit_send(out: &mut Vec<u8>, n: usize, eof: u16) {
     out.push(blr::END);
 }
 
+thread_local! {
+    /// `DsqlCompilerScratch::errorHandlers`: how many blocks WITH error
+    /// handlers enclose the statement being emitted (BlockNode::dsqlPass
+    /// counts one up before its action and down after its handlers).
+    static ERROR_HANDLERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One statement's BLR. Inside a block that has error handlers the
+/// engine gives every statement that WRITES - and EXCEPTION, and EXECUTE
+/// STATEMENT - a savepoint of its own: `SavepointEncloseNode::make`
+/// wraps what `dsqlPass` returns for EraseNode, ModifyNode, StoreNode,
+/// UpdateOrInsertNode, MergeNode, ExceptionNode and ExecStatementNode
+/// when `errorHandlers` is non-zero, and it emits `begin,
+/// start_savepoint, <statement>, end_savepoint, end`. That savepoint is
+/// what a handler undoes: without it the rows an UPDATE changed before
+/// it failed STAY changed (measured through `live.request`: the engine
+/// ran this compiler's unwrapped BLR to another sum than its own).
 fn emit_trig_stmt(out: &mut Vec<u8>, st: &TrigStmt) {
+    let enclosed = ERROR_HANDLERS.with(|d| d.get()) > 0
+        && matches!(
+            st,
+            TrigStmt::Insert(..)
+                | TrigStmt::InsertSel { .. }
+                | TrigStmt::Delete(..)
+                | TrigStmt::PosDelete(..)
+                | TrigStmt::Update(..)
+                | TrigStmt::PosUpdate(..)
+                | TrigStmt::UpdateOrInsert { .. }
+                | TrigStmt::Merge { .. }
+                | TrigStmt::ExceptionRaise(..)
+                | TrigStmt::ExceptionReraise
+                | TrigStmt::ExecSql(..)
+                | TrigStmt::ExecInto { .. }
+                | TrigStmt::ExecStmtFull { .. }
+        );
+    // ...and an INSERT (or UPDATE OR INSERT) whose VALUES hold a subquery
+    // gets one in any PSQL block, handlers or not (StoreNode::
+    // internalDsqlPass sets needSavePoint from SubSelectFinder - CORE-5337)
+    let forced = match st {
+        TrigStmt::Insert(_, _, sets, _) => sets.iter().any(|(_, v)| val_has_subq(v)),
+        TrigStmt::UpdateOrInsert { vals, .. } => vals.iter().any(val_has_subq),
+        _ => false,
+    };
+    if enclosed || forced {
+        out.push(blr::BEGIN);
+        out.push(blr::START_SAVEPOINT);
+        emit_trig_stmt_bare(out, st);
+        out.push(blr::END_SAVEPOINT);
+        out.push(blr::END);
+    } else {
+        emit_trig_stmt_bare(out, st);
+    }
+}
+
+fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
     match st {
         TrigStmt::Assign(src, target) => {
             out.push(blr::ASSIGNMENT);
@@ -11950,7 +12006,12 @@ fn emit_trig_stmt(out: &mut Vec<u8>, st: &TrigStmt) {
             out.push(blr::END);
         }
         TrigStmt::Block(stmts) => {
-            out.push(blr::BEGIN);
+            // BlockNode::dsqlPass: a plain BEGIN..END is a compound
+            // statement only while no error handler is in scope; under
+            // one it stays a BlockNode - blr_block with no handler
+            // section (measured: a nested block, a WHILE's body)
+            let block = ERROR_HANDLERS.with(|d| d.get()) > 0;
+            out.push(if block { blr::BLOCK } else { blr::BEGIN });
             out.push(blr::BEGIN);
             for st in stmts {
                 emit_trig_stmt(out, st);
@@ -12068,6 +12129,16 @@ fn emit_trig_stmt(out: &mut Vec<u8>, st: &TrigStmt) {
             emit_val(out, v);
         }
         TrigStmt::HandledBlock(stmts, handlers) => {
+            // the count stays up through the handlers too (BlockNode::
+            // dsqlPass lowers it after `handlers->dsqlPass`)
+            struct Lower;
+            impl Drop for Lower {
+                fn drop(&mut self) {
+                    ERROR_HANDLERS.with(|d| d.set(d.get() - 1));
+                }
+            }
+            ERROR_HANDLERS.with(|d| d.set(d.get() + 1));
+            let _lower = Lower;
             out.push(blr::BLOCK);
             out.push(blr::BEGIN);
             for st in stmts {
@@ -19425,6 +19496,14 @@ impl<'a> P<'a> {
                     using: Vec::new(),
                 });
                 let org_ctx = (self.streams.len() - 1) as u8 + base;
+                // A SUBQUERY among the VALUES refuses: the engine compiles
+                // the value list twice - once for the store, once for the
+                // modify - and the modify's copy of the subquery takes
+                // contexts of its own (measured: 6 and 5 where the store's
+                // took 1 and 0), which one parsed copy cannot carry.
+                if vals.iter().any(val_has_subq) {
+                    return None;
+                }
                 return Some(TrigStmt::UpdateOrInsert {
                     rel: st,
                     store_ctx,

@@ -20,7 +20,7 @@ rank above refusals: a refusal is safe, a wrong answer is not.
 |---|---|
 | reference engine | LI-T6.0.0.2182 (`/opt/firebird`) |
 | code | 14 crates, 273k lines of Rust; `crates/wire/src/server.rs` is 165.6k of them (61%) |
-| gates | 527 `qa/serve-real-*.sh` differential gates, 25,580 cells; plus the BLR batteries (`dsql-proc-blr`, `dsql-view-blr`, `exe-run-blr`) |
+| gates | 550 `qa/serve-real-*.sh` gates in the sweep, 28,829 cells (2026-12-13): 536 differential gates and fourteen batteries behind `serve-real-battery-*.sh` doors (`dsql-*-blr`, `exe-run-blr`, `blb-*`, `opt-*`, `svc-*`, ...) |
 | full sweep | 2026-12-12, slice 73: **19.7 min** at one gate per core (8); 25,485 cells agree; 95 red lines in 12 gates, **all recorded** in [`qa/known-red.txt`](../qa/known-red.txt) - 86 of them in six gates that pin laws of engine 6.0.0.2196 (an open decision, see `TODO.md`) |
 | BLR route | on by default; 7,629 of the sweep's 19,717 traced SELECTs (39%) are served by `dsql` → BLR → `exe`, the rest fall back to the interpreter |
 | backlog | 184 open bullets re-measured 2026-12-12: 68 live, 34 narrowed, 33 stale (struck), 37 notes, 12 not probed |

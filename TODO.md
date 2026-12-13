@@ -143,17 +143,27 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             page cache and the optimizer run beside the Rust readers of the same file.
       - [x] Rust REPLACING a C++ function of the engine (`crates/hybrid`, `qa/hybrid-engine.sh`):
             `Compressor::unpack` runs in Rust for every record the real engine reads.
-      - [ ] `qa/exe-run-blr.sh` is not one of the sweep's gates (the sweep runs `serve-real-*.sh` only; forty
-            other scripts sit beside them) and it has two red cells that predate 2026-12-13, both window
-            functions in `fire_crab_exe`: `VAR_SAMP(AMT) OVER ()` with no ORDER BY sends the rows in another
-            order than the engine (1 2 4 5 3 for 1 2 3 4 5), and `FIRST 2 .. ORDER BY 1 DESC` over a derived
-            `LAG()` refuses ("a sort key outside the converted descriptors") where the gate expects rows.
-            Fix or record them, then bring the non-serve gates into the sweep.
+      - [x] `qa/exe-run-blr.sh` and thirteen other batteries are in the sweep (`qa/serve-real-battery-*.sh`,
+            one door each); the two red window cells of `exe-run-blr` are fixed.
+      - [ ] three scripts beside the gates are RED when run by hand and are not in the sweep (measured
+            2026-12-13, engine 2182): `qa/lck-table-dump.sh` 5 DIFF (the lock table's owner `Flags:` line,
+            `0x00` here where the engine's print shows `0x206 wake sgnl`), `qa/cch-crash-harness.sh` 1 FAIL
+            ("workload too small - only 3 page types changed; raise n"), `qa/auth-srp.sh` 1 FAIL (its new user
+            "never appeared in the security database snapshot", which this box may not let it read). And
+            `qa/gate-selfcheck.sh` lists gates that assert on a shared log path and three files without +x.
+            Diagnose each; a battery goes into the sweep when it is green alone or its red is recorded.
+      - [ ] `fire_crab_exe` writes: a searched UPDATE and DELETE run against an overlay (`parse_writing` /
+            `execute_writing`), over a relation with nothing beside its records. Next, in this order:
+            `blr_store` (the new record's place in a later scan is DPM's choice - the overlay has to model
+            it or the scan has to refuse), a write under an open cursor and a subquery in a writing loop
+            (the engine fetches lazily and sees its own changes), relations with NOT NULL / keys / triggers,
+            then the changes applied to the file through `ods::dml` so a caller can serve them.
+      - [ ] `fire_crab_dsql`: `UPDATE OR INSERT` with a subquery among its VALUES refuses - the engine compiles
+            the value list twice and the modify's copy of the subquery takes its own contexts.
       - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures
             (an `rpb` scan - `live.records` - and a compiled request - `live.request` - are done; next
-            DML statements in `fire_crab_exe`, which that fixture showed it refuses (`blr_block` with WHEN ANY
-            is converted), then
-            a `Record` from descriptors, `DPM_store`); R2 breadth (`CVT2_compare`, `CVT_get_*`, `Decimal128`,
+            a `Record` from descriptors, `DPM_store`; `blr_block` with WHEN ANY and the searched UPDATE /
+            DELETE are converted in `fire_crab_exe` from what that fixture showed); R2 breadth (`CVT2_compare`, `CVT_get_*`, `Decimal128`,
             `Decimal128` next; `Compressor`, `Difference`, `IndexNode`, `IndexJumpNode` are done) and the upstream QA
             suite against the hybrid root; R3 auth plugin; R3 intl / external engine / trace; R4 provider.
       - [ ] the built tree is source HEAD (2183) and the installed engine 2182: rebuild the tree at the

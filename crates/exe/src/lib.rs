@@ -41,6 +41,12 @@ mod blr {
     pub const MESSAGE: u8 = 4;
     pub const VERSION5: u8 = 5;
     pub const FOR: u8 = 7;
+    pub const ERASE: u8 = 5;
+    pub const MODIFY: u8 = 10;
+    pub const INTERNAL_INFO: u8 = 177;
+    pub const MARKS: u8 = 217;
+    pub const START_SAVEPOINT: u8 = 134;
+    pub const END_SAVEPOINT: u8 = 135;
     pub const RECEIVE: u8 = 12;
     pub const SEND: u8 = 14;
     pub const LABEL: u8 = 17;
@@ -283,6 +289,9 @@ pub enum Expr {
     BoolAsValue(Box<Bool>),
     /// blr_null
     Null,
+    /// blr_internal_info 5: ROW_COUNT - the records the last statement
+    /// fetched, or changed when it was a writing one ([Affected])
+    RowCount,
 }
 
 /// A boolean node - evaluated with the engine's three-valued logic
@@ -523,6 +532,15 @@ pub enum Stmt {
     /// conditions and the statement that runs when one of them matches
     /// an error the block's statement raised.
     Block(Box<Stmt>, Vec<(Vec<Condition>, Stmt)>),
+    /// blr_modify under its writing loop: the relation, the context of
+    /// the row the loop is on, and the assignments to the new record
+    /// (source expression, field name).
+    Modify { relation: String, org: u8, sets: Vec<(Expr, String)> },
+    /// blr_start_savepoint .. blr_end_savepoint: what the statement
+    /// wrote is undone when it ends in an error.
+    Savepoint(Box<Stmt>),
+    /// blr_erase under its writing loop: the row the loop is on.
+    Erase { relation: String, context: u8 },
 }
 
 /// What a blr_error_handler catches.
@@ -560,6 +578,9 @@ pub enum Target {
     Parameter(u8, u16),
     /// blr_parameter2: (message, value slot, null-flag slot)
     Parameter2(u8, u16, u16),
+    /// blr_field under a blr_modify: a field of the new record. Only the
+    /// parser holds one - [Stmt::Modify] carries the assignments apart.
+    Field(u8, String),
 }
 
 /// A parsed request: the message formats and the body.
@@ -576,6 +597,9 @@ pub struct Request {
     /// request ADVANCES generator state (in-memory here; a caller
     /// that must persist should route around this executor)
     pub uses_generators: bool,
+    /// the body holds a writing statement ([parse_writing] only): it
+    /// runs through [execute_writing], against an overlay
+    pub writes: bool,
 }
 
 // ---------------------------------------------------------------- parse
@@ -585,6 +609,16 @@ struct P<'a> {
     i: usize,
     /// the request reads-and-advances a generator somewhere
     uses_generators: bool,
+    /// [parse_writing]: the writing statements are admitted
+    allow_writes: bool,
+    /// a writing statement was parsed
+    writes: bool,
+    /// every rse parsed so far - how a writing loop tells that its
+    /// source and its assignments hold no subquery
+    rses: usize,
+    /// inside a blr_modify's statement: the context whose fields an
+    /// assignment may target (the NEW record)
+    field_target: Option<u8>,
 }
 
 impl<'a> P<'a> {
@@ -855,6 +889,11 @@ impl<'a> P<'a> {
                 Ok(Expr::Fid(ctx, self.u16()?))
             }
             blr::NULL => Ok(Expr::Null),
+            blr::INTERNAL_INFO if self.allow_writes => match self.expr()? {
+                // InternalInfoNode: INFO_TYPE_ROWS_AFFECTED = 5
+                Expr::Literal(Value::Int(5)) => Ok(Expr::RowCount),
+                _ => Err("blr_internal_info other than ROW_COUNT unconverted".into()),
+            },
             blr::BOOL_AS_VALUE => Ok(Expr::BoolAsValue(Box::new(self.boolean()?))),
             blr::CAST => {
                 let slot = self.msg_slot()?;
@@ -1123,6 +1162,7 @@ impl<'a> P<'a> {
 
     /// The rse proper: stream count onward (the tag already consumed).
     fn rse_body(&mut self) -> Result<Rse, String> {
+        self.rses += 1;
         let streams = self.u8()?;
         if streams != 1 {
             return Err(format!("{}-stream rse unconverted", streams));
@@ -1586,6 +1626,7 @@ impl<'a> P<'a> {
                 }
             }
             blr::CONTINUE_LOOP => Ok(Stmt::Continue(self.u8()?)),
+            blr::FOR if self.b.get(self.i) == Some(&blr::MARKS) => self.writing_for(),
             blr::FOR => {
                 let rse = self.rse_entry()?;
                 Ok(Stmt::For(None, rse, Box::new(self.stmt()?)))
@@ -1608,11 +1649,29 @@ impl<'a> P<'a> {
                         let f = self.u16()?;
                         Target::Parameter2(m, v, f)
                     }
+                    blr::FIELD => {
+                        let ctx = self.u8()?;
+                        let name = self.counted_name()?;
+                        if self.field_target != Some(ctx) {
+                            return Err("assignment to a field outside a blr_modify - unconverted".into());
+                        }
+                        Target::Field(ctx, name)
+                    }
                     other => return Err(format!("assign target {} unconverted", other)),
                 };
                 Ok(Stmt::Assign(from, to))
             }
             blr::STALL => Ok(Stmt::Stall),
+            // SavepointEncloseNode::parse: a statement, then blr_end_savepoint.
+            // DSQL wraps each writing statement of a block that has error
+            // handlers in one (SavepointEncloseNode::make)
+            blr::START_SAVEPOINT if self.allow_writes => {
+                let inner = self.stmt()?;
+                if self.u8()? != blr::END_SAVEPOINT {
+                    return Err("blr_start_savepoint without its blr_end_savepoint".into());
+                }
+                Ok(Stmt::Savepoint(Box::new(inner)))
+            }
             blr::BLOCK => {
                 // BlockNode::parse: the action, then handlers to blr_end
                 let action = Box::new(self.stmt()?);
@@ -1654,6 +1713,78 @@ impl<'a> P<'a> {
             }
             other => Err(format!("statement verb {} unconverted", other)),
         }
+    }
+
+    /// `blr_for blr_marks 1 <m> <rse> (blr_modify | blr_erase)` - what
+    /// DSQL makes of a searched UPDATE or DELETE (the blr_for already
+    /// consumed). Admitted in its plainest shape only:
+    ///   - marks = MARK_FOR_UPDATE alone (Nodes.h: 0x04; a MERGE's and a
+    ///     positioned statement's carry other bits);
+    ///   - the source is ONE relation with at most a boolean - no sort,
+    ///     FIRST/SKIP, plan - and no subquery, in the source or in an
+    ///     assignment: the engine fetches the loop's rows one at a time
+    ///     and a subquery over the relation being written sees the rows
+    ///     already changed, which a source opened whole does not model;
+    ///   - the statement under the loop is the modify or the erase of
+    ///     that very stream.
+    fn writing_for(&mut self) -> Result<Stmt, String> {
+        if !self.allow_writes {
+            return Err("a writing loop (blr_marks) unconverted".into());
+        }
+        self.i += 1; // blr_marks
+        let (len, marks) = (self.u8()?, self.u8()?);
+        if len != 1 || marks != 4 {
+            return Err(format!("blr_marks {}/{} unconverted", len, marks));
+        }
+        let before = self.rses;
+        let rse = self.rse_entry()?;
+        let Stream::Relation { name, context } = &rse.stream else {
+            return Err("a writing loop over more than one relation unconverted".into());
+        };
+        let (relation, context) = (name.clone(), *context);
+        if rse.singular
+            || !rse.sort.is_empty()
+            || rse.first.is_some()
+            || rse.skip.is_some()
+            || !rse.project.is_empty()
+            || !rse.plan_indices.is_empty()
+        {
+            return Err("a writing loop with a sort, a limit or a plan unconverted".into());
+        }
+        let body = match self.u8()? {
+            blr::MODIFY => {
+                let (org, new) = (self.u8()?, self.u8()?);
+                if org != context {
+                    return Err("blr_modify of another stream than its loop's unconverted".into());
+                }
+                let prev = self.field_target.replace(new);
+                let inner = self.stmt();
+                self.field_target = prev;
+                let Stmt::Begin(list) = inner? else {
+                    return Err("blr_modify without a blr_begin of assignments unconverted".into());
+                };
+                let mut sets = Vec::with_capacity(list.len());
+                for st in list {
+                    match st {
+                        Stmt::Assign(e, Target::Field(c, f)) if c == new => sets.push((e, f)),
+                        _ => return Err("a statement under blr_modify that is not an assignment to its record unconverted".into()),
+                    }
+                }
+                Stmt::Modify { relation, org, sets }
+            }
+            blr::ERASE => {
+                if self.u8()? != context {
+                    return Err("blr_erase of another stream than its loop's unconverted".into());
+                }
+                Stmt::Erase { relation, context }
+            }
+            other => return Err(format!("statement verb {} under a writing loop unconverted", other)),
+        };
+        if self.rses != before + 1 {
+            return Err("a subquery in a writing loop unconverted".into());
+        }
+        self.writes = true;
+        Ok(Stmt::For(None, rse, Box::new(body)))
     }
 }
 
@@ -3429,7 +3560,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None };
     if p.u8()? != blr::VERSION5 {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -3437,7 +3568,23 @@ pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
 }
 
 pub fn parse(blr_bytes: &[u8]) -> Result<Request, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false };
+    parse_as(blr_bytes, false)
+}
+
+/// [parse], with the WRITING statements admitted: `blr_for` under
+/// `blr_marks` over `blr_modify` / `blr_erase` (a searched UPDATE or
+/// DELETE) and `blr_internal_info` 5 (ROW_COUNT). Such a request runs
+/// through [execute_writing] only, and what it writes lands in an
+/// in-memory overlay and in the list of changes that call returns -
+/// never in the file. [parse] keeps refusing them, so no caller that
+/// serves answers from this executor meets a request whose writes it
+/// would have to make durable.
+pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
+    parse_as(blr_bytes, true)
+}
+
+fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -3518,6 +3665,7 @@ pub fn parse(blr_bytes: &[u8]) -> Result<Request, String> {
         var_slots,
         body: Stmt::Begin(all),
         uses_generators: p.uses_generators,
+        writes: p.writes,
     })
 }
 
@@ -3639,7 +3787,7 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
                     self.expr(b);
                 }
                 Expr::BoolAsValue(b) => self.boolean(b),
-                Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null => {}
+                Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount => {}
             }
         }
         fn boolean(&mut self, b: &Bool) {
@@ -3752,7 +3900,7 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
         fn stmt(&mut self, s: &Stmt) {
             match s {
                 Stmt::Begin(v) => v.iter().for_each(|x| self.stmt(x)),
-                Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) => self.stmt(x),
+                Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) => self.stmt(x),
                 Stmt::For(_, r, b) => {
                     self.rse(r);
                     self.stmt(b);
@@ -3769,7 +3917,8 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
                         self.stmt(x);
                     }
                 }
-                Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) => {}
+                Stmt::Modify { sets, .. } => sets.iter().for_each(|(x, _)| self.expr(x)),
+                Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::Erase { .. } => {}
             }
         }
     }
@@ -3942,6 +4091,8 @@ fn expr_desc(
         // `ORDER BY NULL` is a constant sort: unreachable past the
         // keys-tie prescan unless a row exists, and then declined
         Expr::Null => None,
+        // InternalInfoNode::getDesc: makeInt64 for the row count
+        Expr::RowCount => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
     }
 }
 
@@ -4286,6 +4437,50 @@ fn mapitem_desc(
             }
         }
         MapItem::Value(e) => expr_desc(file, page_size, msg_slots, var_slots, frames, e),
+    }
+}
+
+/// A WINDOW map item's descriptor, for a sort above the window (a
+/// derived table's ORDER BY over a window column). The aggregates and
+/// passthroughs are the plain map's; the ranking functions are BIGINT
+/// (RankWinNode / RowNumberWinNode / NTileWinNode::getDesc make int64),
+/// the two distributions DOUBLE, and the navigation functions carry
+/// their first argument's descriptor (LagLeadWinNode, FirstValueWinNode,
+/// LastValueWinNode, NthValueWinNode::getDesc: `arg->getDesc`).
+fn winitem_desc(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    msg_slots: &[Vec<MsgSlot>],
+    var_slots: &[Option<MsgSlot>],
+    frames: &[StreamFrame],
+    item: &WinItem,
+) -> Option<SlotDesc> {
+    use fire_crab_ods::format::dtype;
+    match item {
+        WinItem::Agg(v, op) => {
+            mapitem_desc(file, page_size, msg_slots, var_slots, frames, &MapItem::Agg(*v, op.clone()))
+        }
+        WinItem::Value(e) => expr_desc(file, page_size, msg_slots, var_slots, frames, e),
+        WinItem::Fn(name, args) => match name.as_str() {
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => {
+                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+            }
+            "PERCENT_RANK" | "CUME_DIST" => {
+                Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 })
+            }
+            "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
+                expr_desc(file, page_size, msg_slots, var_slots, frames, args.first()?)
+            }
+            n if n == "REGR_COUNT" || stat_kind(n).is_some() => mapitem_desc(
+                file,
+                page_size,
+                msg_slots,
+                var_slots,
+                frames,
+                &MapItem::Fn(name.clone(), Vec::new()),
+            ),
+            _ => None,
+        },
     }
 }
 
@@ -4821,6 +5016,11 @@ impl<'a> Exec<'a> {
             }
             let mut ids = Vec::with_capacity(frames.len());
             for (fi, _) in frames.iter().enumerate() {
+                if binding.get(fi).is_some_and(|fr| fr.txn == Some(WRITTEN_TXN)) {
+                    // the sort record carries the record's transaction, and
+                    // a row this request changed carries the request's own
+                    return Err("a sort tie over a row this request wrote unconverted".into());
+                }
                 let (db, tr, valid) = match binding.get(fi) {
                     Some(fr) => match (fr.recno, fr.txn) {
                         (Some(r), Some(t)) => (r, t as i64, true),
@@ -4861,9 +5061,56 @@ impl<'a> Exec<'a> {
     }
 }
 
+/// `AffectedRows` (req.h, exe.cpp): what ROW_COUNT answers. A cursor
+/// opening clears it (ForNode::execute) and each row it fetches bumps
+/// `fetched` (Cursor::fetchNext); a modify or erase raises the write flag
+/// when it starts and bumps `modified` for each record; the count is
+/// `modified` once the flag is up, `fetched` otherwise.
+#[derive(Clone, Copy, Default)]
+struct Affected {
+    write: bool,
+    fetched: i64,
+    modified: i64,
+}
+
+impl Affected {
+    fn count(&self) -> i64 {
+        if self.write { self.modified } else { self.fetched }
+    }
+}
+
+/// One change a writing request made, in the order it made them: the
+/// relation, the record number, and the record's new values by field id
+/// - None for an erase.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub relation: String,
+    pub recno: u64,
+    pub row: Option<Vec<Value>>,
+}
+
+/// The transaction number a row carries once this request has written
+/// it: the request's own, which no reader of the file can name.
+const WRITTEN_TXN: u64 = u64::MAX;
+
+/// What makes a relation one this executor writes: nothing the engine
+/// would run or check beside the write itself.
+struct Writable {
+    /// per field id: the field's descriptor as an assignment target
+    slots: Vec<Option<MsgSlot>>,
+}
+
 struct Exec<'a> {
     file: &'a fire_crab_ods::Image,
     page_size: usize,
+    /// what this request has written, by relation id and record number
+    /// (None = erased) - every scan of the relation reads through it
+    overlay: std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>,
+    changes: Vec<Change>,
+    affected: Affected,
+    /// blr_for loops open around the statement running now
+    for_depth: usize,
+    writable: std::collections::HashMap<String, std::rc::Rc<Writable>>,
     /// generator advances live HERE, never in the file - reads in
     /// one execution see each other's steps
     gen_overlay: std::collections::BTreeMap<i64, i64>,
@@ -4976,8 +5223,13 @@ pub fn execute(
     request: &Request,
     args: &[String],
 ) -> Result<Vec<(u8, Vec<Value>)>, String> {
-    // parse each CLI argument by its message slot's dtype, then run
-    // the value-typed core (the wire server binds Values directly)
+    let vals = text_args(request, args)?;
+    bind_and_execute(file, page_size, request, &vals)
+}
+
+/// Each CLI argument parsed by its message slot's dtype (the wire server
+/// binds Values directly).
+fn text_args(request: &Request, args: &[String]) -> Result<Vec<Value>, String> {
     let mut vals = Vec::with_capacity(args.len());
     if let Some((_, slots)) = request.messages.iter().find(|(n, _)| *n == 0) {
         let inputs = slots.len() / 2;
@@ -5001,7 +5253,7 @@ pub fn execute(
     } else if !args.is_empty() {
         return Err(format!("procedure takes no arguments, got {}", args.len()));
     }
-    bind_and_execute(file, page_size, request, &vals)
+    Ok(vals)
 }
 
 /// [execute] with the arguments already typed - what the wire server
@@ -5038,8 +5290,33 @@ pub fn bind_and_execute_mode(
     // the flag is saved and restored around it, so a nested call (a user
     // function run inside the request) neither clears an outer hit nor
     // leaks its own
+    if request.writes {
+        // its writes would be dropped on the floor
+        return Err("a writing request through the read-only entry - unconverted".into());
+    }
     let prev = INCOMPARABLE.with(|f| f.replace(false));
     let out = bind_and_execute_mode_inner(file, page_size, request, args, halt_at_stall);
+    let hit = INCOMPARABLE.with(|f| f.replace(prev));
+    if hit {
+        return Err("a comparison outside this executor".into());
+    }
+    out.map(|(sends, _)| sends)
+}
+
+/// Run a request [parse_writing] admitted: the messages it sends, and
+/// the changes it made, in order. THE FILE IS NOT WRITTEN - the changes
+/// live in an overlay the request's own later statements read through
+/// (as a transaction reads its own changes), and come back to the caller
+/// as the list. Arguments are text, as [execute] takes them.
+pub fn execute_writing(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    request: &Request,
+    args: &[String],
+) -> Result<(Vec<(u8, Vec<Value>)>, Vec<Change>), String> {
+    let vals = text_args(request, args)?;
+    let prev = INCOMPARABLE.with(|f| f.replace(false));
+    let out = bind_and_execute_mode_inner(file, page_size, request, &vals, false);
     let hit = INCOMPARABLE.with(|f| f.replace(prev));
     if hit {
         return Err("a comparison outside this executor".into());
@@ -5053,7 +5330,7 @@ fn bind_and_execute_mode_inner(
     request: &Request,
     args: &[Value],
     halt_at_stall: bool,
-) -> Result<Vec<(u8, Vec<Value>)>, String> {
+) -> Result<(Vec<(u8, Vec<Value>)>, Vec<Change>), String> {
     let mut max_msg = 0u8;
     for (n, _) in &request.messages {
         max_msg = max_msg.max(*n);
@@ -5086,6 +5363,11 @@ fn bind_and_execute_mode_inner(
     let mut ex = Exec {
         file,
         page_size,
+        overlay: Default::default(),
+        changes: Vec::new(),
+        affected: Affected::default(),
+        for_depth: 0,
+        writable: Default::default(),
         gen_overlay: std::collections::BTreeMap::new(),
         variables: vec![Value::Null; request.declares],
         msg_bufs,
@@ -5104,7 +5386,7 @@ fn bind_and_execute_mode_inner(
         sort_fields: SortFields::default(),
     };
     ex.stmt(&request.body)?;
-    Ok(ex.sends)
+    Ok((ex.sends, ex.changes))
 }
 
 impl<'a> Exec<'a> {
@@ -5171,6 +5453,9 @@ impl<'a> Exec<'a> {
                         .get(*m as usize)
                         .and_then(|slots| slots.get(*i as usize))
                         .cloned(),
+                    Target::Field(..) => {
+                        return Err("an assignment to a field outside a blr_modify - unconverted".into())
+                    }
                 };
                 let v = coerce_bool(v, tslot.as_ref())?;
                 let v = coerce_approx(v, tslot.as_ref())?;
@@ -5211,11 +5496,14 @@ impl<'a> Exec<'a> {
                             .ok_or("null slot out of range")? =
                             Value::Int(if is_null { -1 } else { 0 });
                     }
+                    Target::Field(..) => unreachable!("refused above"),
                 }
             }
             Stmt::For(label, rse, body) => {
                 self.sort_fields = collect_sort_fields(rse, body);
                 let bindings = self.open_rse(rse)?;
+                // ForNode::execute: the cursor opens, the counters clear
+                self.affected = Affected::default();
                 if rse.singular && bindings.len() > 1 {
                     // the engine's sing_err: a singleton select with
                     // a second row is a runtime ERROR, not a truncation
@@ -5224,7 +5512,10 @@ impl<'a> Exec<'a> {
                 for binding in bindings {
                     let depth = self.frames.len();
                     self.frames.extend(binding);
+                    self.affected.fetched += 1;
+                    self.for_depth += 1;
                     let r = self.stmt(body);
+                    self.for_depth -= 1;
                     self.frames.truncate(depth);
                     r?;
                     if let Some(t) = self.leaving {
@@ -5272,19 +5563,91 @@ impl<'a> Exec<'a> {
                 // (measured through live.request: rows SUSPENDed before a
                 // division by zero arrive, then the handler's). An error
                 // no handler matches, and every refusal, goes on up.
-                if let Err(e) = self.stmt(action) {
+                //
+                // WHAT THE BLOCK WROTE: the block opens a savepoint, and on
+                // an error it rolls back the savepoints ABOVE its own -
+                // the failing statement's (a [Stmt::Savepoint], undone
+                // there) - while the statements that finished before it
+                // had released theirs into the block's, and stay. Its own
+                // savepoint goes only if the error leaves the block (no
+                // handler, or the handler failed), where the next block out
+                // rolls it back with the rest.
+                let mark = (!self.changes.is_empty() || !self.overlay.is_empty())
+                    .then(|| (self.overlay.clone(), self.changes.len()));
+                let (changes_before, depth_before) = (self.changes.len(), self.for_depth);
+                let mut result = self.stmt(action);
+                if let Err(e) = result {
+                    self.for_depth = depth_before;
                     let caught = is_runtime_error(&e)
                         .then(|| handlers.iter().find(|(c, _)| c.contains(&Condition::Any)))
                         .flatten();
-                    match caught {
+                    result = match caught {
                         Some((_, handler)) => {
                             self.leaving = None;
                             self.continuing = None;
-                            self.stmt(handler)?;
+                            self.stmt(handler)
                         }
-                        None => return Err(e),
-                    }
+                        None => Err(e),
+                    };
                 }
+                if result.is_err() && self.changes.len() != changes_before {
+                    self.undo_to(mark);
+                }
+                result?;
+            }
+            Stmt::Savepoint(inner) => {
+                let mark = (!self.changes.is_empty() || !self.overlay.is_empty())
+                    .then(|| (self.overlay.clone(), self.changes.len()));
+                let changes_before = self.changes.len();
+                if let Err(e) = self.stmt(inner) {
+                    if self.changes.len() != changes_before {
+                        self.undo_to(mark);
+                    }
+                    return Err(e);
+                }
+            }
+            Stmt::Modify { relation, org, sets } => {
+                let (rel, recno, mut row) = self.row_to_write(relation, *org)?;
+                // ModifyNode::modify, req_evaluate: the write flag
+                self.affected.write = true;
+                let w = self.writable(relation)?;
+                let cols = relation_columns(self.file, self.page_size, relation);
+                for (e, field) in sets {
+                    // every source reads the row as the loop fetched it
+                    let v = self.eval(e)?;
+                    let fid = cols
+                        .iter()
+                        .find(|c| c.name == *field)
+                        .map(|c| c.field_id as usize)
+                        .ok_or_else(|| format!("field {} unknown", field))?;
+                    let slot = w
+                        .slots
+                        .get(fid)
+                        .and_then(|s| s.as_ref())
+                        .ok_or("an assignment to a field of this type unconverted")?;
+                    let v = coerce_bool(v, Some(slot))?;
+                    let v = coerce_approx(v, Some(slot))?;
+                    let v = coerce_num(v, Some(slot))?;
+                    let v = coerce_text(v, Some(slot))?;
+                    let v = coerce_temporal(v, Some(slot))?;
+                    if row.len() <= fid {
+                        row.resize(fid + 1, Value::Null);
+                    }
+                    row[fid] = v;
+                }
+                self.changes.push(Change { relation: relation.clone(), recno, row: Some(row.clone()) });
+                self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row)));
+                self.affected.modified += 1;
+                self.forget_reads();
+            }
+            Stmt::Erase { relation, context } => {
+                let (rel, recno, _) = self.row_to_write(relation, *context)?;
+                self.affected.write = true;
+                self.writable(relation)?;
+                self.changes.push(Change { relation: relation.clone(), recno, row: None });
+                self.overlay.entry(rel).or_default().insert(recno, None);
+                self.affected.modified += 1;
+                self.forget_reads();
             }
             Stmt::If(cond, then, els) => {
                 // a TRUE condition runs the then; FALSE or UNKNOWN (a NULL
@@ -5986,9 +6349,17 @@ impl<'a> Exec<'a> {
             // window key ties break by the input record, exactly like
             // an ORDER BY's (probed: ROW_NUMBER over tied keys
             // numbers in data order, not arrival order)
-            let wtied = keyed.windows(2).any(|w2| {
-                wkeys_cmp(&w2[0].0, &w2[0].1, &w2[1].0, &w2[1].1) == std::cmp::Ordering::Equal
-            });
+            //
+            // A window with NO partition and NO order is not sorted at
+            // all: WindowedStream gives it a WindowStream straight over
+            // the buffered source ("the unpartioned and unordered map"),
+            // so its rows keep arrival order. Breaking that "tie" by the
+            // record moved a row with a NULL field to the end.
+            let unsorted = w.partition.is_empty() && w.order.is_empty();
+            let wtied = !unsorted
+                && keyed.windows(2).any(|w2| {
+                    wkeys_cmp(&w2[0].0, &w2[0].1, &w2[1].0, &w2[1].1) == std::cmp::Ordering::Equal
+                });
             if wtied {
                 let wkey_exprs: Vec<Expr> = w
                     .partition
@@ -6276,6 +6647,38 @@ impl<'a> Exec<'a> {
             // attach this window's frame per row, and REORDER the row
             // set to this window's sort - the engine's pipeline order
             let order: Vec<usize> = keyed.iter().map(|(_, _, ri)| *ri).collect();
+            // the map's descriptors stamp the window's frames for a sort
+            // above (a derived table ordered by a window column); when one
+            // item is outside the converted descriptors none is stamped,
+            // and such a sort declines as it did
+            let wdescs: Vec<SlotDesc> = rows
+                .first()
+                .and_then(|r0| {
+                    let mut frames0 = r0.binding.clone();
+                    frames0.extend(r0.extra.iter().cloned());
+                    let mut stamped = vec![
+                        SlotDesc {
+                            dtype: fire_crab_ods::format::dtype::LONG,
+                            len: 4,
+                            charset: 0,
+                            coll: 0
+                        };
+                        width
+                    ];
+                    for (slot, item) in &w.map {
+                        stamped[*slot as usize] = winitem_desc(
+                            self.file,
+                            self.page_size,
+                            &self.msg_slots,
+                            &self.var_slots,
+                            &frames0,
+                            item,
+                        )?;
+                    }
+                    Some(stamped)
+                })
+                .unwrap_or_default();
+            let wdescs = std::sync::Arc::new(wdescs);
             for (ri, slots) in slot_rows.into_iter().enumerate() {
                 rows[ri].extra.push(StreamFrame {
                     context: w.context,
@@ -6283,7 +6686,7 @@ impl<'a> Exec<'a> {
                     row: std::sync::Arc::new(slots),
                     recno: None,
                     txn: None,
-                    slot_descs: Some(std::sync::Arc::new(Vec::new())),
+                    slot_descs: Some(wdescs.clone()),
                 });
             }
             let mut reordered = Vec::with_capacity(rows.len());
@@ -6474,6 +6877,10 @@ impl<'a> Exec<'a> {
     ) -> Result<Vec<RowHit>, String> {
         let rel = resolve_relation(self.file, self.page_size, name)
             .ok_or_else(|| format!("relation {} not found", name))?;
+        if self.overlay.contains_key(&rel) {
+            // the index is the file's, not this request's
+            return Err("an index plan over a relation this request wrote unconverted".into());
+        }
         let mut bitmap = std::collections::BTreeSet::new();
         for iname in indices {
             let id = self.index_id_by_name(name, iname)?;
@@ -6635,6 +7042,12 @@ impl<'a> Exec<'a> {
         boolean: Option<&Bool>,
     ) -> Result<Option<Vec<RowHit>>, String> {
         use fire_crab_ods::btw;
+        if !self.overlay.is_empty()
+            && resolve_relation(self.file, self.page_size, name).is_some_and(|r| self.overlay.contains_key(&r))
+        {
+            // the index is the file's, not this request's: scan
+            return Ok(None);
+        }
         fn conjuncts<'b>(b: &'b Bool, out: &mut Vec<&'b Bool>) {
             match b {
                 Bool::And(x, y) => {
@@ -6904,6 +7317,163 @@ impl<'a> Exec<'a> {
     }
 
     /// The committed-visibility scan of one relation.
+    /// The row a modify or an erase is about to write: the frame its
+    /// loop is on. A write under ANOTHER open loop refuses - the engine
+    /// fetches that outer cursor's rows one at a time, after this write.
+    fn row_to_write(&mut self, relation: &str, context: u8) -> Result<(u16, u64, Vec<Value>), String> {
+        if self.for_depth != 1 {
+            return Err("a write under an open cursor unconverted".into());
+        }
+        let f = self
+            .frames
+            .iter()
+            .rfind(|f| f.context == context)
+            .ok_or_else(|| format!("context {} not bound", context))?;
+        let recno = f.recno.ok_or("a write to a row that is no record")?;
+        let row = (*f.row).clone();
+        let rel = resolve_relation(self.file, self.page_size, relation)
+            .ok_or_else(|| format!("relation {} not found", relation))?;
+        Ok((rel, recno, row))
+    }
+
+    /// Back to a savepoint: the overlay and the change list as they were
+    /// (`None` = nothing had been written yet).
+    fn undo_to(
+        &mut self,
+        mark: Option<(std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>, usize)>,
+    ) {
+        match mark {
+            Some((o, n)) => {
+                self.overlay = o;
+                self.changes.truncate(n);
+            }
+            None => {
+                self.overlay.clear();
+                self.changes.clear();
+            }
+        }
+        self.forget_reads();
+    }
+
+    /// Everything read and kept for later rows is read again after a
+    /// write: an invariant subquery, an EXISTS probe table.
+    fn forget_reads(&mut self) {
+        self.computed.clear();
+        self.invariant_rows.clear();
+        self.any_probes.clear();
+        self.any_seen.clear();
+    }
+
+    /// Whether this executor writes `relation`, decided from the catalog
+    /// and kept. A write to a table is more than the record: its triggers
+    /// run (a CHECK is one), its unique and foreign keys are verified in
+    /// the index, NOT NULL and a domain's validation are tested, a
+    /// computed column has no bytes. A relation with ANY of them refuses,
+    /// as does a view, a temporary or external table and a system one.
+    fn writable(&mut self, relation: &str) -> Result<std::rc::Rc<Writable>, String> {
+        if let Some(w) = self.writable.get(relation) {
+            return Ok(w.clone());
+        }
+        let no = |what: &str| Err(format!("a write to a relation with {} unconverted", what));
+        let rel = resolve_relation(self.file, self.page_size, relation)
+            .ok_or_else(|| format!("relation {} not found", relation))?;
+        let null = |v: Option<&Value>| matches!(v, None | Some(Value::Null));
+        let zero = |v: Option<&Value>| matches!(v, None | Some(Value::Null) | Some(Value::Int(0)));
+        let named = |v: Option<&Value>, n: &str| matches!(v, Some(Value::Text(t)) if t.trim_end() == n);
+        let (rc, rows) = self.catalog("RDB$RELATIONS")?;
+        let mine: Vec<&Vec<Value>> =
+            rows.iter().filter(|r| named(r.get(rc("RDB$RELATION_NAME")), relation)).collect();
+        if mine.len() != 1 {
+            return no("another of its name, or no catalog row,");
+        }
+        let r = mine[0];
+        if !null(r.get(rc("RDB$VIEW_BLR")))
+            || !null(r.get(rc("RDB$EXTERNAL_FILE")))
+            || !zero(r.get(rc("RDB$RELATION_TYPE")))
+            || !zero(r.get(rc("RDB$SYSTEM_FLAG")))
+        {
+            return no("a view's, a temporary, an external or a system table's nature");
+        }
+        let (tc, rows) = self.catalog("RDB$TRIGGERS")?;
+        if rows.iter().any(|r| named(r.get(tc("RDB$RELATION_NAME")), relation)) {
+            return no("a trigger or a CHECK");
+        }
+        let (ic, rows) = self.catalog("RDB$INDICES")?;
+        if rows.iter().any(|r| {
+            named(r.get(ic("RDB$RELATION_NAME")), relation)
+                && (!zero(r.get(ic("RDB$UNIQUE_FLAG"))) || !null(r.get(ic("RDB$FOREIGN_KEY"))))
+        }) {
+            return no("a unique or a foreign key");
+        }
+        let (fc, rows) = self.catalog("RDB$RELATION_FIELDS")?;
+        let mut sources = Vec::new();
+        for r in rows.iter().filter(|r| named(r.get(fc("RDB$RELATION_NAME")), relation)) {
+            if !zero(r.get(fc("RDB$NULL_FLAG"))) {
+                return no("a NOT NULL column");
+            }
+            match r.get(fc("RDB$FIELD_SOURCE")) {
+                Some(Value::Text(t)) => sources.push(t.trim_end().to_string()),
+                _ => return no("a column of no domain"),
+            }
+        }
+        let (dc, rows) = self.catalog("RDB$FIELDS")?;
+        for r in &rows {
+            let Some(Value::Text(t)) = r.get(dc("RDB$FIELD_NAME")) else { continue };
+            if !sources.iter().any(|s| s == t.trim_end()) {
+                continue;
+            }
+            if !zero(r.get(dc("RDB$NULL_FLAG")))
+                || !null(r.get(dc("RDB$VALIDATION_BLR")))
+                || !null(r.get(dc("RDB$COMPUTED_BLR")))
+            {
+                return no("a NOT NULL, a validated or a computed column");
+            }
+        }
+        let formats = relation_or_system_formats(self.file, self.page_size, rel, relation);
+        let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("relation has no format")?;
+        let slots = descs
+            .iter()
+            .map(|d| {
+                use fire_crab_ods::format::dtype;
+                let (dt, length) = match d.dtype {
+                    dtype::SHORT => (blr::DT_SHORT, 2),
+                    dtype::LONG => (blr::DT_LONG, 4),
+                    dtype::INT64 => (blr::DT_INT64, 8),
+                    dtype::DOUBLE if d.scale == 0 => (blr::DT_DOUBLE, 8),
+                    dtype::TEXT => (blr::DT_TEXT2, d.length),
+                    dtype::VARYING => (blr::DT_VARYING2, d.length.saturating_sub(2)),
+                    dtype::SQL_DATE => (blr::DT_SQL_DATE, 4),
+                    dtype::SQL_TIME => (blr::DT_SQL_TIME, 4),
+                    dtype::TIMESTAMP => (blr::DT_TIMESTAMP, 8),
+                    dtype::BOOLEAN => (blr::DT_BOOL, 1),
+                    _ => return None,
+                };
+                let text = matches!(d.dtype, dtype::TEXT | dtype::VARYING);
+                Some(MsgSlot {
+                    dtype: dt,
+                    length,
+                    scale: if text { 0 } else { d.scale },
+                    ttype: if text { d.sub_type as u16 } else { 0 },
+                    blob_sub: 0,
+                })
+            })
+            .collect();
+        let w = std::rc::Rc::new(Writable { slots });
+        self.writable.insert(relation.to_string(), w.clone());
+        Ok(w)
+    }
+
+    /// A system relation's rows with a name -> field id lookup (a name
+    /// the relation does not have answers an id no row reaches).
+    fn catalog(&mut self, name: &str) -> Result<(impl Fn(&str) -> usize, Vec<Vec<Value>>), String> {
+        let cols = relation_columns(self.file, self.page_size, name);
+        let rows = self.scan_relation(name)?.into_iter().map(|h| h.row).collect();
+        Ok((
+            move |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize).unwrap_or(usize::MAX),
+            rows,
+        ))
+    }
+
     fn scan_relation(&mut self, name: &str) -> Result<Vec<RowHit>, String> {
         let rel = resolve_relation(self.file, self.page_size, name)
             .ok_or_else(|| format!("relation {} not found", name))?;
@@ -6945,6 +7515,23 @@ impl<'a> Exec<'a> {
         if rows.iter().any(|h| h.row.iter().any(|v| matches!(v, Value::OutOfRange))) {
             return Err("an out-of-range presentation unconverted".into());
         }
+        // ...read through what this request wrote: a changed row in its
+        // place with its new values, an erased one gone
+        let rows = match self.overlay.get(&rel) {
+            None => rows,
+            Some(written) => rows
+                .into_iter()
+                .filter_map(|mut h| match written.get(&h.recno) {
+                    None => Some(h),
+                    Some(None) => None,
+                    Some(Some(row)) => {
+                        h.row = (**row).clone();
+                        h.txn = WRITTEN_TXN;
+                        Some(h)
+                    }
+                })
+                .collect(),
+        };
         Ok(rows)
     }
 
@@ -7801,6 +8388,7 @@ impl<'a> Exec<'a> {
     fn eval(&mut self, e: &Expr) -> Result<Value, String> {
         Ok(match e {
             Expr::Null => Value::Null,
+            Expr::RowCount => Value::Int(self.affected.count()),
             Expr::Literal(v) => v.clone(),
             // blr_bool_as_value: the engine's three-valued boolean as
             // a value - UNKNOWN evaluates to NULL (measured)
@@ -9625,7 +10213,7 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         Expr::Via(_, _, els) => expr_has_double_literal(els),
         Expr::BoolAsValue(b) => bool_has_double_literal(b),
         Expr::Function(_, _, args) | Expr::SysFn(_, args) => args.iter().any(expr_has_double_literal),
-        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null => false,
+        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount => false,
     }
 }
 
@@ -10289,7 +10877,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr, i: 0, uses_generators: false };
+    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None };
     if p.u8()? != blr::VERSION5 {
         return Err("default value not blr_version5".into());
     }
