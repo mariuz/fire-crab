@@ -144,8 +144,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [x] Rust REPLACING a C++ function of the engine (`crates/hybrid`, `qa/hybrid-engine.sh`):
             `Compressor::unpack` runs in Rust for every record the real engine reads.
       - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures
-            (an `rpb` scan is done - `live.records`; next a compiled request, a `Record` from
-            descriptors, `DPM_store`); R2 breadth (`CVT2_compare`, `CVT_get_*`, `Decimal128`,
+            (an `rpb` scan - `live.records` - and a compiled request - `live.request` - are done; next
+            DML statements and `blr_block` in `fire_crab_exe`, which that fixture showed it refuses, then
+            a `Record` from descriptors, `DPM_store`); R2 breadth (`CVT2_compare`, `CVT_get_*`, `Decimal128`,
             `Decimal128` next; `Compressor`, `Difference`, `IndexNode`, `IndexJumpNode` are done) and the upstream QA
             suite against the hybrid root; R3 auth plugin; R3 intl / external engine / trace; R4 provider.
       - [ ] the built tree is source HEAD (2183) and the installed engine 2182: rebuild the tree at the

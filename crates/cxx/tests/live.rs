@@ -276,3 +276,148 @@ fn the_engines_jump_tables_against_the_rust_generator() {
     assert!(jumps >= 40);
     let _ = std::fs::remove_file(&db);
 }
+
+/// The messages a request sends, as `live.request` prints them, from
+/// fire-crab's executor: `<message>:` and the (value, null flag) pairs,
+/// a trailing unpaired field (the cursor's EOF) as itself.
+fn rust_request(img: &ods::Image, ps: usize, blr: &[u8], args: &[&str]) -> Result<String, String> {
+    let request = fire_crab_exe::parse(blr)?;
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let mut out = String::new();
+    for (msg, buf) in fire_crab_exe::execute(img, ps, &request, &args)? {
+        let mut cells = Vec::new();
+        let mut i = 0;
+        while i < buf.len() {
+            let null = matches!(buf.get(i + 1), Some(ods::Value::Int(f)) if *f != 0) && i + 1 < buf.len();
+            cells.push(if null || matches!(buf[i], ods::Value::Null) { "<null>".to_string() } else { buf[i].render() });
+            i += 2;
+        }
+        out.push_str(&format!("{}:{}\n", msg, cells.join("|")));
+    }
+    Ok(out)
+}
+
+/// THE ENGINE'S EXECUTOR against fire-crab's, on the same BLR bytes.
+/// Each procedure is created by the engine; its `RDB$PROCEDURE_BLR` is
+/// read off the file by Rust and handed to both: `live.request` compiles
+/// it in the linked engine (`CMP_compile`) and drives `EXE_start` /
+/// `EXE_send` / `EXE_receive`; `fire_crab_exe` parses and loops it. The
+/// messages each sends are compared whole - every row, its NULL flags,
+/// and the end-of-cursor message.
+#[test]
+fn the_engines_executor_against_the_rust_executor_on_one_request() {
+    if !cxx::internal() {
+        eprintln!("skipped: built without FIREBIRD_BUILD (no engine linked in)");
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("fc-cxx-live-req-{}.fdb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = path.to_string_lossy().into_owned();
+    let Ok(eng) = cxx::Engine::create(&db) else {
+        eprintln!("skipped: the embedded engine did not create {}", db);
+        return;
+    };
+    eng.exec("CREATE TABLE T (ID INTEGER NOT NULL PRIMARY KEY, K INTEGER, S VARCHAR(30), N NUMERIC(12,2))").unwrap();
+    eng.exec(
+        "EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 400) DO BEGIN \
+         INSERT INTO T VALUES (:I, IIF(MOD(:I, 13) = 0, NULL, MOD(:I * 7919, 50)), 'row ' || MOD(:I, 97), :I * 1.25); \
+         I = I + 1; END END",
+    )
+    .unwrap();
+    // (name, body after the name, argument lists to run it with)
+    let procs: Vec<(&str, &str, Vec<Vec<&str>>)> = vec![
+        ("P_ALL", "RETURNS (ID INTEGER, K INTEGER, S VARCHAR(30)) AS BEGIN FOR SELECT ID, K, S FROM T INTO :ID, :K, :S DO SUSPEND; END", vec![vec![]]),
+        ("P_KEY", "(A INTEGER) RETURNS (ID INTEGER, S VARCHAR(30)) AS BEGIN FOR SELECT ID, S FROM T WHERE K = :A ORDER BY ID INTO :ID, :S DO SUSPEND; END", vec![vec!["7"], vec!["49"], vec!["1000"]]),
+        ("P_RANGE", "(LO INTEGER, HI INTEGER) RETURNS (N INTEGER, TOTAL BIGINT) AS BEGIN SELECT COUNT(*), SUM(ID) FROM T WHERE ID BETWEEN :LO AND :HI INTO :N, :TOTAL; SUSPEND; END", vec![vec!["1", "400"], vec!["100", "110"], vec!["500", "600"]]),
+        ("P_LOOP", "(N INTEGER) RETURNS (I INTEGER, SQ INTEGER) AS BEGIN I = 1; WHILE (I <= N) DO BEGIN SQ = I * I; SUSPEND; I = I + 1; END END", vec![vec!["0"], vec!["1"], vec!["25"]]),
+        ("P_TEXT", "(P VARCHAR(10)) RETURNS (S VARCHAR(30), L INTEGER) AS BEGIN FOR SELECT DISTINCT S, CHAR_LENGTH(S) FROM T WHERE S STARTING WITH :P ORDER BY 1 INTO :S, :L DO SUSPEND; END", vec![vec!["row 1"], vec!["row 9"], vec!["x"]]),
+        ("P_NULLS", "RETURNS (ID INTEGER, K INTEGER) AS BEGIN FOR SELECT ID, K FROM T WHERE K IS NULL ORDER BY ID DESC INTO :ID, :K DO SUSPEND; END", vec![vec![]]),
+        ("P_GROUP", "RETURNS (K INTEGER, C INTEGER, HI INTEGER) AS BEGIN FOR SELECT K, COUNT(*), MAX(ID) FROM T GROUP BY K INTO :K, :C, :HI DO SUSPEND; END", vec![vec![]]),
+        ("P_IF", "(A INTEGER) RETURNS (R VARCHAR(10)) AS BEGIN IF (A IS NULL) THEN R = 'null'; ELSE IF (A > 10) THEN R = 'big'; ELSE R = 'small'; SUSPEND; END", vec![vec!["3"], vec!["30"]]),
+        ("P_NUM", "(A INTEGER) RETURNS (ID INTEGER, N NUMERIC(12,2)) AS BEGIN FOR SELECT ID, N FROM T WHERE ID <= :A ORDER BY ID INTO :ID, :N DO SUSPEND; END", vec![vec!["12"]]),
+        ("P_TYPES", "(A INTEGER) RETURNS (D DATE, TS TIMESTAMP, F DOUBLE PRECISION, B BOOLEAN, BI BIGINT, C CHAR(6)) AS BEGIN D = DATEADD(A DAY TO DATE '2024-02-27'); TS = DATEADD(A HOUR TO TIMESTAMP '2023-12-31 22:30:15.1234'); F = A / 8.0e0; B = (A > 2); BI = A * 4000000000; C = 'ab'; SUSPEND; END", vec![vec!["1"], vec!["3"], vec!["-400"]]),
+        ("P_CASE", "RETURNS (ID INTEGER, W VARCHAR(12), U VARCHAR(40)) AS BEGIN FOR SELECT ID, CASE WHEN K IS NULL THEN 'none' WHEN K < 10 THEN 'low' WHEN K < 40 THEN 'mid' ELSE 'high' END, UPPER(S) || '/' || COALESCE(K, -1) FROM T WHERE ID <= 60 ORDER BY ID INTO :ID, :W, :U DO SUSPEND; END", vec![vec![]]),
+        ("P_SUB", "(A INTEGER) RETURNS (ID INTEGER, C INTEGER) AS BEGIN FOR SELECT ID, (SELECT COUNT(*) FROM T B WHERE B.K = T.K) FROM T WHERE ID <= :A AND EXISTS (SELECT 1 FROM T C WHERE C.K = T.K AND C.ID <> T.ID) ORDER BY ID INTO :ID, :C DO SUSPEND; END", vec![vec!["30"]]),
+        ("P_DML", "(A INTEGER) RETURNS (BEFORE_N INTEGER, AFTER_N INTEGER, CHANGED INTEGER) AS BEGIN SELECT COUNT(*) FROM T WHERE K = :A INTO :BEFORE_N; UPDATE T SET K = K + 1000 WHERE K = :A; CHANGED = ROW_COUNT; DELETE FROM T WHERE ID > 390; SELECT COUNT(*) FROM T INTO :AFTER_N; SUSPEND; END", vec![vec!["7"]]),
+        ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
+        ("P_JOIN", "(A INTEGER) RETURNS (X INTEGER, Y INTEGER) AS BEGIN FOR SELECT A.ID, B.ID FROM T A JOIN T B ON B.K = A.K AND B.ID > A.ID WHERE A.ID <= :A ORDER BY 1, 2 INTO :X, :Y DO SUSPEND; END", vec![vec!["5"]]),
+    ];
+    for (name, body, _) in &procs {
+        eng.exec(&format!("CREATE PROCEDURE {} {}", name, body)).unwrap();
+    }
+    drop(eng);
+    let (img, ps) = image(&db);
+    // fire-crab's COMPILER too: the BLR it makes of the same CREATE
+    // PROCEDURE text, run by the engine, against the engine's run of its own
+    fire_crab_dsql::set_catalog_typed(vec![(
+        "T".to_string(),
+        [("ID", "INTEGER"), ("K", "INTEGER"), ("S", "VARCHAR(30)"), ("N", "NUMERIC(12,2)")]
+            .iter()
+            .map(|(c, t)| (c.to_string(), fire_crab_dsql::type_spec_of(t)))
+            .collect(),
+    )]);
+    let (mut compiled, mut same_bytes, mut compiled_runs) = (0usize, 0usize, 0usize);
+    let mut not_compiled: Vec<&str> = Vec::new();
+    let (mut requests, mut messages, mut diffs) = (0usize, 0usize, Vec::new());
+    let mut refused: Vec<String> = Vec::new();
+    for (name, _, runs) in &procs {
+        let blr = fire_crab_exe::procedure_blr(&img, ps, name).unwrap_or_else(|e| panic!("{}: its BLR is not read: {}", name, e));
+        let blr_hex = hex(&blr);
+        let body = procs.iter().find(|p| p.0 == *name).unwrap().1;
+        let ours = fire_crab_dsql::compile_procedure(&format!("CREATE PROCEDURE {} {}", name, body));
+        match &ours {
+            Some(o) => {
+                compiled += 1;
+                same_bytes += (*o == blr) as usize;
+            }
+            None => not_compiled.push(name),
+        }
+        for args in runs {
+            if let Some(o) = &ours {
+                let ours_hex = hex(o);
+                let mut a: Vec<&str> = vec![&db, &ours_hex];
+                a.extend(args.iter());
+                let from_ours = cxx::call_text("live.request", &a).unwrap_or_else(|e| format!("ERR {}", e));
+                let mut b: Vec<&str> = vec![&db, &blr_hex];
+                b.extend(args.iter());
+                let from_engines = cxx::call_text("live.request", &b).unwrap_or_else(|e| format!("ERR {}", e));
+                compiled_runs += 1;
+                if from_ours != from_engines {
+                    diffs.push(format!("{}{:?}: the engine runs fire-crab's BLR to {:?}, its own to {:?}", name, args, from_ours.lines().next(), from_engines.lines().next()));
+                }
+            }
+            let mut a: Vec<&str> = vec![&db, &blr_hex];
+            a.extend(args.iter());
+            let cpp = cxx::call_text("live.request", &a).unwrap_or_else(|e| format!("ERR {}", e));
+            let rust = rust_request(&img, ps, &blr, args).unwrap_or_else(|e| format!("ERR {}", e));
+            requests += 1;
+            messages += cpp.lines().count();
+            // what fire-crab's executor does not run yet it REFUSES, and
+            // the engine's answer stands alone: counted, not compared
+            if rust.starts_with("ERR ") && rust.ends_with("unconverted") && !cpp.starts_with("ERR ") {
+                refused.push(format!("{}{:?}: {}", name, args, &rust[4..]));
+                continue;
+            }
+            if cpp != rust {
+                let (c, r): (Vec<&str>, Vec<&str>) = (cpp.lines().collect(), rust.lines().collect());
+                let at = c.iter().zip(r.iter()).position(|(x, y)| x != y).unwrap_or(c.len().min(r.len()));
+                diffs.push(format!("{}{:?}: {} messages from the engine, {} from rust; first difference at {}: c++ {:?} rust {:?}", name, args, c.len(), r.len(), at, c.get(at), r.get(at)));
+            }
+        }
+    }
+    eprintln!("the_engines_executor_against_the_rust_executor_on_one_request: {} requests, {} messages; {} agree, {} the rust executor refuses", requests, messages, requests - refused.len(), refused.len());
+    eprintln!("  fire-crab's compiler: {} of {} procedures compile ({} to the engine's exact bytes), {} runs of its BLR in the engine agree; not compiled: {:?}", compiled, procs.len(), same_bytes, compiled_runs, not_compiled);
+    for r in &refused {
+        eprintln!("  refused: {}", r);
+    }
+    assert!(diffs.is_empty(), "the executors differ\n{}", diffs.join("\n"));
+    // the refusals are the ones known: a procedure that writes, and one
+    // with an error handler - a new one is a regression of the executor
+    assert_eq!(refused.len(), 3, "{:?}", refused);
+    assert!(compiled >= 14 && same_bytes >= 11 && compiled_runs >= 25, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
+    assert!(refused.iter().all(|r| r.starts_with("P_DML") || r.starts_with("P_EXC")), "{:?}", refused);
+    assert!(requests >= 25 && messages >= 600);
+    // a request the engine refuses is the snippet's error with its text
+    assert!(cxx::call_text("live.request", &[&db, "05020400FF4C"]).is_err());
+    let _ = std::fs::remove_file(&db);
+}

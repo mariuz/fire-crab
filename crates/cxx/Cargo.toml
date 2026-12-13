@@ -21,3 +21,5 @@ fire-crab-udr = { path = "../udr" }
 
 [dev-dependencies]
 fire-crab-ods = { path = "../ods" }
+fire-crab-exe = { path = "../exe" }
+fire-crab-dsql = { path = "../dsql" }

@@ -201,7 +201,22 @@ a `record_param` the snippet builds, one line a record with its number,
 transaction, format and bytes. `tests/live.rs` holds it against
 `tra::visible_rows` over a table with three formats, delta back
 versions, deleted rows, fragmented rows and an undone statement: 1458
-records, the same bytes. **`tests/live.rs`** runs them against the Rust
+records, the same bytes.
+
+`live.request` (`cpp/internal/request.cpp`) is a compiled BLR request:
+the BLR goes through `CMP_compile`, the request is driven with
+`EXE_start`, `EXE_send` and `EXE_receive` as `jrd.cpp` drives it, and
+each message it sends comes back as a line. The message layouts are the
+compiled `MessageNode`'s own `Format`, so nothing about alignment is
+restated on this side. `tests/live.rs` gives the same bytes - a
+procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
+messages: 24 of 27 requests agree whole, and the other three are
+requests the Rust executor refuses (a procedure that writes; an error
+handler). It also runs the BLR fire-crab's own compiler makes of the
+procedure text in the engine: 25 runs, the same messages as the
+engine's BLR, including the three procedures whose bytes differ.
+
+**`tests/live.rs`** runs them against the Rust
 readers of the same file: 12000 leaf entries over four indexes agree
 entry for entry, and the page count agreed only after
 `pointer::relation_primary_data_pages` was written - the engine counts 30

@@ -13,6 +13,34 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — a compiled BLR request in the engine, beside fire-crab's executor
+
+### Added
+- Snippet `live.request` (`cpp/internal/request.cpp`): database, request
+  BLR, parameters -> every message the request sends. `CMP_compile`
+  through `JAttachment::compileRequest`, then `EXE_start`, `EXE_send`,
+  `EXE_receive` on the engine's `Request`, the message layouts read from
+  the compiled `MessageNode`'s `Format` and the values turned to text by
+  `MOV_make_string2`.
+- `tests/live.rs`
+  `the_engines_executor_against_the_rust_executor_on_one_request`:
+  fifteen procedures the engine created, their `RDB$PROCEDURE_BLR` read
+  off the file by Rust and run by both executors - 27 requests, 711
+  messages. 24 requests agree message for message (scans, an index
+  lookup, aggregates, GROUP BY, a join, subqueries, CASE, loops, dates,
+  doubles, booleans, NULL flags, the end-of-cursor message).
+- The same test hands the engine the BLR **fire-crab's compiler** makes
+  of each CREATE PROCEDURE text: 14 of 15 compile, 11 to the engine's
+  exact bytes, and all 25 runs of fire-crab's BLR in the engine send what
+  the engine's own BLR sends.
+
+### Found
+- `fire_crab_exe` refuses three of the requests, and says so: a
+  procedure that writes (UPDATE / DELETE: "for source is not blr_rse")
+  and one with `WHEN ANY DO` (`blr_block`, verb 129); `fire_crab_dsql`
+  does not compile the latter either. The test holds the list at exactly
+  these, so converting them shortens it.
+
 ## 2026-12-13 — the record compressor's write side inside the engine
 
 ### Added
