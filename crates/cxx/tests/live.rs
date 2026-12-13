@@ -368,6 +368,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_W_ROWS", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER, S VARCHAR(20), N NUMERIC(9,2)) AS BEGIN UPDATE W SET N = N * 2, K = NULL WHERE MOD(ID, :A) = 0; DELETE FROM W WHERE K IS NULL AND ID > 20; UPDATE W SET S = 'x' || ID, N = N / 3 WHERE ID BETWEEN 5 AND 15; FOR SELECT ID, K, S, N FROM W WHERE ID <= 45 ORDER BY ID INTO :ID, :K, :S, :N DO SUSPEND; END", vec![vec!["3"], vec!["7"]]),
         ("P_W_ERR", "(A INTEGER) RETURNS (ERR INTEGER, SUMK BIGINT, RC INTEGER) AS BEGIN ERR = 0; UPDATE W SET K = 5 WHERE ID = 1; BEGIN UPDATE W SET K = 100 / (ID - :A) WHERE ID <= 10; WHEN ANY DO ERR = 1; END SELECT SUM(K) FROM W WHERE ID <= 10 INTO :SUMK; RC = ROW_COUNT; SUSPEND; END", vec![vec!["0"], vec!["5"], vec!["1"]]),
         ("P_W_RC", "RETURNS (A INTEGER, B INTEGER, C INTEGER, D INTEGER) AS DECLARE X INTEGER; BEGIN SELECT COUNT(*) FROM W INTO :X; A = ROW_COUNT; FOR SELECT ID FROM W WHERE ID <= 7 INTO :X DO X = X + 1; B = ROW_COUNT; UPDATE W SET K = 1 WHERE ID < 0; C = ROW_COUNT; DELETE FROM W WHERE ID IN (3, 4, 5); D = ROW_COUNT; SUSPEND; END", vec![vec![]]),
+        ("P_W_INS", "(A INTEGER) RETURNS (RC1 INTEGER, RC2 INTEGER, RC3 INTEGER, RC4 INTEGER) AS BEGIN INSERT INTO W (ID, K, S, N) VALUES (1000 + :A, :A, 'new', :A / 4.0); RC1 = ROW_COUNT; INSERT INTO W (ID) VALUES (1001 + :A); INSERT INTO W (ID, S) VALUES (5000, 'far'); UPDATE W SET K = COALESCE(K, 0) + 1 WHERE ID >= 1000; RC2 = ROW_COUNT; DELETE FROM W WHERE ID = 1001 + :A; RC3 = ROW_COUNT; DELETE FROM W WHERE ID > 190; RC4 = ROW_COUNT; SUSPEND; END", vec![vec!["1"], vec!["77"]]),
+        ("P_W_INS_ERR", "(A INTEGER) RETURNS (ERR INTEGER, KEPT INTEGER) AS BEGIN ERR = 0; BEGIN INSERT INTO W (ID, K) VALUES (3000, 1); INSERT INTO W (ID, K) VALUES (3001, 100 / :A); INSERT INTO W (ID, K) VALUES (3002, 3); WHEN ANY DO ERR = 1; END DELETE FROM W WHERE ID >= 3000; KEPT = ROW_COUNT; SUSPEND; END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_ROWS", "(A INTEGER) RETURNS (I INTEGER, R INTEGER) AS BEGIN I = 3; WHILE (I >= -1) DO BEGIN R = A / I; SUSPEND; I = I - 1; END WHEN ANY DO BEGIN R = -99; SUSPEND; END END", vec![vec!["12"]]),
         ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
@@ -455,7 +457,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(refused.len(), 2, "{:?}", refused);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_DML") || r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 49 && messages >= 800);
+    assert!(requests >= 53 && messages >= 800);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());
@@ -464,4 +466,94 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // a request the engine refuses is the snippet's error with its text
     assert!(cxx::call_text("live.request", &[&db, "05020400FF4C"]).is_err());
     let _ = std::fs::remove_file(&db);
+}
+
+/// THE ENGINE READS WHAT RUST WROTE. One procedure - UPDATEs, DELETEs and
+/// INSERTs over a table - runs twice from the same starting file: the
+/// engine executes it and commits; `fire_crab_exe` executes its BLR
+/// against an overlay and `apply_changes` writes the change list into
+/// the other copy through `ods::dml`. The engine then reads both files,
+/// and the table must be the same in each - and the Rust-written file
+/// must pass the engine's own validation of every page it holds.
+#[test]
+fn the_engine_reads_the_changes_rust_applied() {
+    if !cxx::available() {
+        eprintln!("skipped: no engine on this box");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("fc-cxx-apply-{}", std::process::id()));
+    let path = |tag: &str| format!("{}-{}.fdb", base.to_string_lossy(), tag);
+    let (seed, by_engine, by_rust) = (path("seed"), path("engine"), path("rust"));
+    for p in [&seed, &by_engine, &by_rust] {
+        let _ = std::fs::remove_file(p);
+    }
+    let Ok(eng) = cxx::Engine::create(&seed) else {
+        eprintln!("skipped: the embedded engine did not create {}", seed);
+        return;
+    };
+    eng.exec("CREATE TABLE W (ID INTEGER, K INTEGER, S VARCHAR(20), N NUMERIC(9,2), D DATE, F DOUBLE PRECISION, C CHAR(6), B BOOLEAN, BI BIGINT)").unwrap();
+    eng.exec(
+        "EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 600) DO BEGIN \
+         INSERT INTO W VALUES (:I, IIF(MOD(:I, 11) = 0, NULL, MOD(:I * 7919, 50)), 'w' || MOD(:I, 31), :I * 0.75, \
+         DATEADD(:I DAY TO DATE '2024-01-01'), :I / 8.0e0, 'c' || MOD(:I, 7), MOD(:I, 3) = 0, :I * 3000000000); \
+         I = I + 1; END END",
+    )
+    .unwrap();
+    let procs: Vec<(&str, &str, Vec<&str>)> = vec![
+        ("P_A", "(A INTEGER) AS BEGIN UPDATE W SET K = K + 1000, S = S || '!', F = F * 2, B = NOT B WHERE MOD(ID, :A) = 0; DELETE FROM W WHERE K IS NULL; UPDATE W SET N = N / 3, D = DATE '2030-02-28', C = 'zz', BI = BI - 1 WHERE ID BETWEEN 100 AND 250; DELETE FROM W WHERE ID > 550; END", vec!["3"]),
+        ("P_B", "(A INTEGER) AS DECLARE I INTEGER = 0; BEGIN WHILE (I < :A) DO BEGIN INSERT INTO W (ID, K, S, N, D, F, C, B, BI) VALUES (1000 + :I, :I, 'new ' || :I, :I * 1.5, DATE '2025-06-30', :I / 4.0e0, 'n', TRUE, :I * 5000000000); INSERT INTO W (ID, S) VALUES (2000 + :I, NULL); I = I + 1; END UPDATE W SET K = -1 WHERE ID < 5; END", vec!["120"]),
+        ("P_C", "AS BEGIN UPDATE W SET K = 7 WHERE ID <= 50; UPDATE W SET S = 'twice' WHERE ID <= 40; DELETE FROM W WHERE ID <= 20; END", vec![]),
+    ];
+    for (name, body, _) in &procs {
+        eng.exec(&format!("CREATE PROCEDURE {} {}", name, body)).unwrap();
+    }
+    drop(eng);
+    std::fs::copy(&seed, &by_engine).unwrap();
+    std::fs::copy(&seed, &by_rust).unwrap();
+
+    // the engine's run, committed statement by statement
+    let eng = cxx::Engine::attach(&by_engine).unwrap();
+    for (name, _, args) in &procs {
+        eng.exec(&format!("EXECUTE PROCEDURE {}{}", name, if args.is_empty() { String::new() } else { format!("({})", args.join(", ")) })).unwrap();
+    }
+    drop(eng);
+
+    // fire-crab's: each request against the file as the one before left it
+    let mut applied = 0usize;
+    for (name, _, args) in &procs {
+        let (mut img, ps) = image(&by_rust);
+        let blr = fire_crab_exe::procedure_blr(&img, ps, name).unwrap();
+        let request = fire_crab_exe::parse_writing(&blr).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let (_, changes) = fire_crab_exe::execute_writing(&img, ps, &request, &args).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        applied += changes.len();
+        let tx = fire_crab_exe::apply_changes(&mut img, ps, &changes).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        assert!(tx > 0, "{}: no transaction for {} changes", name, changes.len());
+        std::fs::write(&by_rust, img.to_bytes()).unwrap();
+    }
+
+    let read = |db: &str, sql: &str| cxx::Engine::attach(db).unwrap().query(sql).unwrap_or_else(|e| panic!("{}: {}", db, e)).lines();
+    let all = "SELECT ID, K, S, N, D, F, C, B, BI FROM W ORDER BY ID";
+    let (theirs, ours) = (read(&by_engine, all), read(&by_rust, all));
+    let at = theirs.iter().zip(ours.iter()).position(|(a, b)| a != b);
+    assert!(theirs == ours, "{} rows from the engine's file, {} from rust's; first difference {:?}: {:?} / {:?}", theirs.len(), ours.len(), at, at.map(|i| &theirs[i]), at.map(|i| &ours[i]));
+    let sums = "SELECT COUNT(*), COUNT(K), SUM(K), SUM(N), SUM(BI), MIN(S), MAX(S) FROM W";
+    assert_eq!(read(&by_engine, sums), read(&by_rust, sums));
+    // the order the records lie in: a new record takes the first page
+    // with room in both writers
+    let lie = "SELECT ID FROM W";
+    let same_order = read(&by_engine, lie) == read(&by_rust, lie);
+    eprintln!("the_engine_reads_the_changes_rust_applied: {} changes applied, {} rows read back alike; natural order {}", applied, ours.len(), if same_order { "alike" } else { "DIFFERS" });
+    assert!(applied >= 600 && ours.len() >= 500);
+    // ...and the Rust-written file is sound to the engine's validation
+    if let Ok(out) = std::process::Command::new("gfix").args(["-v", "-full", &by_rust]).env("ISC_USER", "SYSDBA").output() {
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.trim().is_empty(), "gfix -v -full: {}", text);
+        eprintln!("  gfix -v -full: clean");
+    } else {
+        eprintln!("  gfix not on PATH: validation skipped");
+    }
+    for p in [&seed, &by_engine, &by_rust] {
+        let _ = std::fs::remove_file(p);
+    }
 }

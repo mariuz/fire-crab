@@ -152,12 +152,15 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             "never appeared in the security database snapshot", which this box may not let it read). And
             `qa/gate-selfcheck.sh` lists gates that assert on a shared log path and three files without +x.
             Diagnose each; a battery goes into the sweep when it is green alone or its red is recorded.
-      - [ ] `fire_crab_exe` writes: a searched UPDATE and DELETE run against an overlay (`parse_writing` /
-            `execute_writing`), over a relation with nothing beside its records. Next, in this order:
-            `blr_store` (the new record's place in a later scan is DPM's choice - the overlay has to model
-            it or the scan has to refuse), a write under an open cursor and a subquery in a writing loop
-            (the engine fetches lazily and sees its own changes), relations with NOT NULL / keys / triggers,
-            then the changes applied to the file through `ods::dml` so a caller can serve them.
+      - [ ] `fire_crab_exe` writes: UPDATE, DELETE and INSERT .. VALUES run against an overlay
+            (`parse_writing` / `execute_writing`) over a relation with nothing beside its records, and
+            `apply_changes` writes the list into the file (the engine reads it as its own, `gfix` clean).
+            Next: where a new record lands (`ods::dml` and the engine's DPM order new records differently -
+            measured, the natural order of the two files differs - so a read after an INSERT refuses);
+            index maintenance in `apply_changes` (an indexed relation refuses); a write under an open
+            cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
+            INSERT .. SELECT; relations with NOT NULL / keys / triggers / defaults; then a caller - the
+            wire server - serving a writing procedure through this route.
       - [ ] `fire_crab_dsql`: `UPDATE OR INSERT` with a subquery among its VALUES refuses - the engine compiles
             the value list twice and the modify's copy of the subquery takes its own contexts.
       - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures

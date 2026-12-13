@@ -762,6 +762,92 @@ pub fn relay_image(image: &[u8], old: &[Descriptor], new: &[Descriptor]) -> Opti
     Some(out)
 }
 
+/// A RECORD IMAGE from its values - [decode_record] the other way: the
+/// null-flag bytes, then each field at its descriptor's offset. `None`
+/// when a value is not of its field's kind or does not fit it (this
+/// converts nothing: the caller hands the field's own kind), and for a
+/// dtype outside the list below - never a guess at the bytes.
+///
+/// Laid like the engine's record: a NULL field's bit set and its bytes
+/// zero, a CHAR blank-padded to its byte length, a VARCHAR as its
+/// length word and its bytes.
+pub fn encode_record(descs: &[Descriptor], values: &[Value]) -> Option<Vec<u8>> {
+    let mut len = flag_bytes(descs.len());
+    for d in descs {
+        if d.offset != 0 {
+            len = len.max(d.offset as usize + d.length as usize);
+        }
+    }
+    let mut out = vec![0u8; len];
+    for (fid, d) in descs.iter().enumerate() {
+        let v = values.get(fid).unwrap_or(&Value::Null);
+        if matches!(v, Value::Null) {
+            out[fid / 8] |= 1 << (fid % 8);
+            continue;
+        }
+        if d.offset == 0 {
+            return None; // a value for a field with no bytes (computed)
+        }
+        let (at, w) = (d.offset as usize, d.length as usize);
+        let exact = |v: &Value| match v {
+            Value::Int(x) if d.scale == 0 => Some(*x),
+            Value::Scaled(x, sc) if *sc == d.scale => Some(*x),
+            _ => None,
+        };
+        let text = |s: &str| -> Option<Vec<u8>> {
+            let cs = crate::intl::charset_id(d.sub_type);
+            if crate::intl::byte_carrier(cs) {
+                crate::intl::carrier_encode(s)
+            } else {
+                match crate::intl::encode_text(cs, s) {
+                    Ok(Some(b)) => Some(b),
+                    // not a tabled set: UTF8 alone stores the string's own bytes
+                    Ok(None) if cs == 4 => Some(s.as_bytes().to_vec()),
+                    _ => None,
+                }
+            }
+        };
+        let bytes: Vec<u8> = match (d.dtype, v) {
+            (dtype::SHORT, v) => i16::try_from(exact(v)?).ok()?.to_le_bytes().to_vec(),
+            (dtype::LONG, v) => i32::try_from(exact(v)?).ok()?.to_le_bytes().to_vec(),
+            (dtype::INT64, v) => exact(v)?.to_le_bytes().to_vec(),
+            (dtype::DOUBLE, Value::Double(x)) => x.to_le_bytes().to_vec(),
+            (dtype::BOOLEAN, Value::Bool(b)) => vec![*b as u8],
+            (dtype::SQL_DATE, Value::Date(x)) => x.to_le_bytes().to_vec(),
+            (dtype::SQL_TIME, Value::Time(x)) => x.to_le_bytes().to_vec(),
+            (dtype::TIMESTAMP, Value::Timestamp(x, t)) => {
+                let mut b = x.to_le_bytes().to_vec();
+                b.extend_from_slice(&t.to_le_bytes());
+                b
+            }
+            (dtype::TEXT, Value::Text(s)) => {
+                // the value's trailing blanks are the padding's
+                let mut b = text(s.trim_end_matches(' '))?;
+                if b.len() > w {
+                    return None;
+                }
+                b.resize(w, b' ');
+                b
+            }
+            (dtype::VARYING, Value::Text(s)) => {
+                let t = text(s)?;
+                if t.len() + 2 > w {
+                    return None;
+                }
+                let mut b = (t.len() as u16).to_le_bytes().to_vec();
+                b.extend_from_slice(&t);
+                b
+            }
+            _ => return None,
+        };
+        if bytes.len() > w || out.len() < at + bytes.len() {
+            return None;
+        }
+        out[at..at + bytes.len()].copy_from_slice(&bytes);
+    }
+    Some(out)
+}
+
 /// Decode a whole record image against a format.
 pub fn decode_record(image: &[u8], descs: &[Descriptor]) -> Vec<Value> {
     descs
@@ -1018,6 +1104,54 @@ fn scan_formats(
         }
     }
     found
+}
+
+#[cfg(test)]
+mod encode_tests {
+    use super::*;
+
+    #[test]
+    fn a_record_image_decodes_to_the_values_it_was_made_of() {
+        let d = |dtype, scale, length, sub_type, offset| Descriptor { dtype, scale, length, sub_type, flags: 0, offset };
+        let descs = vec![
+            d(dtype::LONG, 0, 4, 0, 4),
+            d(dtype::VARYING, 0, 12, 0, 8),
+            d(dtype::LONG, -2, 4, 0, 20),
+            d(dtype::TEXT, 0, 6, 0, 24),
+            d(dtype::INT64, 0, 8, 0, 32),
+            d(dtype::DOUBLE, 0, 8, 0, 40),
+            d(dtype::BOOLEAN, 0, 1, 0, 48),
+            d(dtype::TIMESTAMP, 0, 8, 0, 52),
+            d(dtype::SHORT, 0, 2, 0, 60),
+        ];
+        let row = vec![
+            Value::Int(-7),
+            Value::Text("ab c".into()),
+            Value::Scaled(12345, -2),
+            Value::Text("xy    ".into()),
+            Value::Int(9_000_000_000),
+            Value::Double(-0.125),
+            Value::Bool(true),
+            Value::Timestamp(60000, 123456),
+            Value::Null,
+        ];
+        let image = encode_record(&descs, &row).unwrap();
+        assert_eq!(image.len(), 62);
+        assert_eq!(image[1] & 1, 1, "the ninth field's NULL bit");
+        assert_eq!(decode_record(&image, &descs), row);
+        // what does not fit or is not the field's kind is no image at all
+        let bad = |fid: usize, v: Value| {
+            let mut r = row.clone();
+            r[fid] = v;
+            encode_record(&descs, &r)
+        };
+        assert!(bad(0, Value::Int(1 << 40)).is_none());
+        assert!(bad(1, Value::Text("eleven chars".into())).is_none());
+        assert!(bad(2, Value::Int(5)).is_none());
+        assert!(bad(3, Value::Text("seven c".into())).is_none());
+        assert!(bad(5, Value::Int(1)).is_none());
+        assert!(bad(8, Value::Int(70000)).is_none());
+    }
 }
 
 #[cfg(test)]

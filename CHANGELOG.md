@@ -13,6 +13,43 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — INSERT in the BLR executor, and its changes written into the file
+
+### Converted
+- `fire_crab_exe`: **`blr_store`** - `INSERT .. VALUES` - under
+  `parse_writing` / `execute_writing`. The new record joins the change
+  list with no record number; ROW_COUNT after it is 1 (StoreNode clears
+  the counters outside a cursor's loop). A later UPDATE or DELETE of the
+  request finds the records it stored (a writing loop changes each row
+  from its own values, so the order they come in decides nothing) and the
+  list then holds the record as it ended. Any OTHER read of a relation
+  the request stored into refuses: where a new record lies among the
+  others is the data page manager's choice. Also refused: a store under
+  an open cursor (INSERT .. SELECT), a subquery among the values, a
+  relation with a DEFAULT or an identity column.
+- **`fire_crab_exe::apply_changes`**: a request's change list written
+  into a database image under one committed transaction, through
+  `ods::dml` - the new version in place with the old one behind it, the
+  erased record's stub, the new record on the first page with room. A
+  record changed several times gets its last state alone. A relation
+  with an index refuses (the index is not written).
+- `ods::format::encode_record`: a record image from its values,
+  `decode_record` the other way, for the exact numerics, DOUBLE, CHAR,
+  VARCHAR, DATE, TIME, TIMESTAMP and BOOLEAN; `None` for anything else or
+  anything that does not fit.
+
+### Tests
+- `tests/live.rs`, `the_engine_reads_the_changes_rust_applied`: three
+  procedures (UPDATEs and DELETEs over nine column types, 240 INSERTs, a
+  record changed twice and erased) run from one file by the engine,
+  committed, and by `execute_writing` + `apply_changes` on a copy. The
+  engine reads both: the same 721 rows, the same aggregates, and `gfix -v
+  -full` is clean on the file Rust wrote. The NATURAL order of the two
+  files differs - the reason a read after an INSERT refuses.
+- The request comparison: 51 of 53 requests agree with the engine's
+  executor, sixteen of them writing (531 changes), among them an INSERT
+  that fails inside a handled block after another that stays.
+
 ## 2026-12-13 — UPDATE and DELETE in the BLR executor, statement savepoints in the compiler, the batteries in the sweep
 
 ### Converted

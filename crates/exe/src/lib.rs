@@ -42,6 +42,7 @@ mod blr {
     pub const VERSION5: u8 = 5;
     pub const FOR: u8 = 7;
     pub const ERASE: u8 = 5;
+    pub const STORE: u8 = 15;
     pub const MODIFY: u8 = 10;
     pub const INTERNAL_INFO: u8 = 177;
     pub const MARKS: u8 = 217;
@@ -539,6 +540,9 @@ pub enum Stmt {
     /// blr_start_savepoint .. blr_end_savepoint: what the statement
     /// wrote is undone when it ends in an error.
     Savepoint(Box<Stmt>),
+    /// blr_store: a new record of the relation from its assignments
+    /// (source expression, field name) - `INSERT .. VALUES`.
+    Store { relation: String, sets: Vec<(Expr, String)> },
     /// blr_erase under its writing loop: the row the loop is on.
     Erase { relation: String, context: u8 },
 }
@@ -1662,6 +1666,42 @@ impl<'a> P<'a> {
                 Ok(Stmt::Assign(from, to))
             }
             blr::STALL => Ok(Stmt::Stall),
+            // StoreNode::parse: the target relation, then the statement
+            // that fills the new record - `INSERT .. VALUES`
+            blr::STORE if self.allow_writes => {
+                let (relation, context) = match self.u8()? {
+                    blr::RELATION => {
+                        let name = self.counted_name()?;
+                        (name, self.u8()?)
+                    }
+                    blr::RELATION2 => {
+                        let name = self.counted_name()?;
+                        let _alias = self.counted_name()?;
+                        (name, self.u8()?)
+                    }
+                    blr::RELATION3 => self.relation3()?,
+                    other => return Err(format!("blr_store target {} unconverted", other)),
+                };
+                let before = self.rses;
+                let prev = self.field_target.replace(context);
+                let inner = self.stmt();
+                self.field_target = prev;
+                let Stmt::Begin(list) = inner? else {
+                    return Err("blr_store without a blr_begin of assignments unconverted".into());
+                };
+                let mut sets = Vec::with_capacity(list.len());
+                for st in list {
+                    match st {
+                        Stmt::Assign(e, Target::Field(c, f)) if c == context => sets.push((e, f)),
+                        _ => return Err("a statement under blr_store that is not an assignment to its record unconverted".into()),
+                    }
+                }
+                if self.rses != before {
+                    return Err("a subquery among an INSERT's values unconverted".into());
+                }
+                self.writes = true;
+                Ok(Stmt::Store { relation, sets })
+            }
             // SavepointEncloseNode::parse: a statement, then blr_end_savepoint.
             // DSQL wraps each writing statement of a block that has error
             // handlers in one (SavepointEncloseNode::make)
@@ -3917,7 +3957,7 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
                         self.stmt(x);
                     }
                 }
-                Stmt::Modify { sets, .. } => sets.iter().for_each(|(x, _)| self.expr(x)),
+                Stmt::Modify { sets, .. } | Stmt::Store { sets, .. } => sets.iter().for_each(|(x, _)| self.expr(x)),
                 Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::Erase { .. } => {}
             }
         }
@@ -5080,24 +5120,127 @@ impl Affected {
 }
 
 /// One change a writing request made, in the order it made them: the
-/// relation, the record number, and the record's new values by field id
-/// - None for an erase.
+/// relation, the record number (None for a NEW record - where it goes
+/// is the storing of it), and the record's values by field id (None for
+/// an erase). A new record the request went on to change is listed once,
+/// as it ended; one it went on to erase stays in the list with neither a
+/// number nor values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
     pub relation: String,
-    pub recno: u64,
+    pub recno: Option<u64>,
     pub row: Option<Vec<Value>>,
+}
+
+/// WRITE a request's changes into a database image, under one new
+/// committed transaction (its number is returned; 0 when there was
+/// nothing to write): a changed record's new version in its place with
+/// the old one behind it, an erased record's stub, a new record on the
+/// first data page with room - `fire_crab_ods::dml`, the writer the wire
+/// server's own statements go through.
+///
+/// The image is the one the request ran against (its record numbers are
+/// the changes' own). A relation with an index refuses: the index would
+/// have to be written too. On an error the image is left part-written -
+/// work on a copy.
+pub fn apply_changes(
+    file: &mut fire_crab_ods::Image,
+    page_size: usize,
+    changes: &[Change],
+) -> Result<u32, String> {
+    use fire_crab_ods::{dml, format};
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    let per_dp = format::max_recs_per_dp(page_size);
+    let mut shapes: std::collections::HashMap<String, (u16, u8, Vec<format::Descriptor>)> = Default::default();
+    for c in changes {
+        if shapes.contains_key(&c.relation) {
+            continue;
+        }
+        let rel = resolve_relation(file, page_size, &c.relation)
+            .ok_or_else(|| format!("relation {} not found", c.relation))?;
+        if fire_crab_ods::btr::find_index_root(file, page_size, rel).is_some_and(|irt| irt.count > 0) {
+            return Err(format!("relation {} has an index - its changes are not applied", c.relation));
+        }
+        let (no, descs) = format::relation_formats(file, page_size, rel)
+            .into_iter()
+            .max_by_key(|(n, _)| *n)
+            .ok_or("relation has no format")?;
+        shapes.insert(c.relation.clone(), (rel, no, descs));
+    }
+    // ONE VERSION A RECORD: a record the request changed twice (updated,
+    // then updated again or erased) gets its LAST state alone - the
+    // engine too keeps one version per transaction, rewriting its own in
+    // place (VIO_modify over a record the transaction already owns).
+    let mut last: std::collections::HashMap<(&str, u64), usize> = Default::default();
+    for (i, c) in changes.iter().enumerate() {
+        if let Some(r) = c.recno {
+            last.insert((c.relation.as_str(), r), i);
+        }
+    }
+    let tx = dml::begin_committed_tx(file, page_size)?;
+    for (i, c) in changes.iter().enumerate() {
+        if c.recno.is_some_and(|r| last[&(c.relation.as_str(), r)] != i) {
+            continue;
+        }
+        let (rel, format_no, descs) = &shapes[&c.relation];
+        let image = match &c.row {
+            Some(row) => Some(
+                format::encode_record(descs, row)
+                    .ok_or_else(|| format!("a record of {} that does not encode", c.relation))?,
+            ),
+            None => None,
+        };
+        // record number -> (data page of that sequence, line)
+        let place = |file: &fire_crab_ods::Image, recno: u64| -> Result<(u32, u16), String> {
+            let seq = (recno / per_dp) as u32;
+            relation_data_pages(file, page_size, *rel)
+                .into_iter()
+                .find(|no| {
+                    fire_crab_ods::page_at(file, page_size, *no)
+                        .and_then(DataPage::decode)
+                        .is_some_and(|dp| dp.sequence == seq)
+                })
+                .map(|no| (no, (recno % per_dp) as u16))
+                .ok_or_else(|| format!("record {} of {} has no data page", recno, c.relation))
+        };
+        match (c.recno, image) {
+            (None, Some(image)) => {
+                dml::insert_record_under(file, page_size, *rel, *format_no, &image, tx)?;
+            }
+            (Some(recno), Some(image)) => {
+                let (page_no, slot) = place(file, recno)?;
+                dml::update_record_under(file, page_size, *rel, tx, page_no, slot, &image, *format_no)?;
+            }
+            (Some(recno), None) => {
+                let (page_no, slot) = place(file, recno)?;
+                dml::delete_records_under(file, page_size, *rel, &[(page_no, slot)], tx)?;
+            }
+            // a record stored and then erased by the same request
+            (None, None) => {}
+        }
+    }
+    Ok(tx)
 }
 
 /// The transaction number a row carries once this request has written
 /// it: the request's own, which no reader of the file can name.
 const WRITTEN_TXN: u64 = u64::MAX;
 
+/// The record number a record this request STORED goes by inside it:
+/// this base plus its index in the change list (no relation holds 2^62
+/// records).
+const NEW_RECORD: u64 = 1 << 62;
+
 /// What makes a relation one this executor writes: nothing the engine
 /// would run or check beside the write itself.
 struct Writable {
     /// per field id: the field's descriptor as an assignment target
     slots: Vec<Option<MsgSlot>>,
+    /// no column has a DEFAULT or is an identity: a record stored
+    /// without naming a column holds NULL there and nothing else
+    plain_store: bool,
 }
 
 struct Exec<'a> {
@@ -5111,6 +5254,17 @@ struct Exec<'a> {
     /// blr_for loops open around the statement running now
     for_depth: usize,
     writable: std::collections::HashMap<String, std::rc::Rc<Writable>>,
+    /// the relations this request stored a record into. WHERE a new
+    /// record lands among the others is the data page manager's choice
+    /// (the first page with room), so a scan of one of these would have
+    /// to guess its place in the order - it refuses
+    stored: std::collections::BTreeSet<u16>,
+    /// counts every write and every undo: "did anything change since"
+    write_seq: u64,
+    /// the scan being opened is a writing loop's own source: the ORDER
+    /// its rows come in decides nothing (each is changed from its own
+    /// values), so it may hold the records this request stored
+    write_scan: bool,
     /// generator advances live HERE, never in the file - reads in
     /// one execution see each other's steps
     gen_overlay: std::collections::BTreeMap<i64, i64>,
@@ -5368,6 +5522,9 @@ fn bind_and_execute_mode_inner(
         affected: Affected::default(),
         for_depth: 0,
         writable: Default::default(),
+        stored: Default::default(),
+        write_seq: 0,
+        write_scan: false,
         gen_overlay: std::collections::BTreeMap::new(),
         variables: vec![Value::Null; request.declares],
         msg_bufs,
@@ -5501,7 +5658,10 @@ impl<'a> Exec<'a> {
             }
             Stmt::For(label, rse, body) => {
                 self.sort_fields = collect_sort_fields(rse, body);
-                let bindings = self.open_rse(rse)?;
+                self.write_scan = matches!(**body, Stmt::Modify { .. } | Stmt::Erase { .. });
+                let bindings = self.open_rse(rse);
+                self.write_scan = false;
+                let bindings = bindings?;
                 // ForNode::execute: the cursor opens, the counters clear
                 self.affected = Affected::default();
                 if rse.singular && bindings.len() > 1 {
@@ -5573,8 +5733,8 @@ impl<'a> Exec<'a> {
                 // handler, or the handler failed), where the next block out
                 // rolls it back with the rest.
                 let mark = (!self.changes.is_empty() || !self.overlay.is_empty())
-                    .then(|| (self.overlay.clone(), self.changes.len()));
-                let (changes_before, depth_before) = (self.changes.len(), self.for_depth);
+                    .then(|| (self.overlay.clone(), self.changes.clone()));
+                let (changes_before, depth_before) = (self.write_seq, self.for_depth);
                 let mut result = self.stmt(action);
                 if let Err(e) = result {
                     self.for_depth = depth_before;
@@ -5590,17 +5750,17 @@ impl<'a> Exec<'a> {
                         None => Err(e),
                     };
                 }
-                if result.is_err() && self.changes.len() != changes_before {
+                if result.is_err() && self.write_seq != changes_before {
                     self.undo_to(mark);
                 }
                 result?;
             }
             Stmt::Savepoint(inner) => {
                 let mark = (!self.changes.is_empty() || !self.overlay.is_empty())
-                    .then(|| (self.overlay.clone(), self.changes.len()));
-                let changes_before = self.changes.len();
+                    .then(|| (self.overlay.clone(), self.changes.clone()));
+                let changes_before = self.write_seq;
                 if let Err(e) = self.stmt(inner) {
-                    if self.changes.len() != changes_before {
+                    if self.write_seq != changes_before {
                         self.undo_to(mark);
                     }
                     return Err(e);
@@ -5635,8 +5795,52 @@ impl<'a> Exec<'a> {
                     }
                     row[fid] = v;
                 }
-                self.changes.push(Change { relation: relation.clone(), recno, row: Some(row.clone()) });
-                self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row)));
+                if recno >= NEW_RECORD {
+                    // a record this request stored: it is stored as changed
+                    self.changes[(recno - NEW_RECORD) as usize].row = Some(row);
+                } else {
+                    self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: Some(row.clone()) });
+                    self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row)));
+                }
+                self.affected.modified += 1;
+                self.forget_reads();
+            }
+            Stmt::Store { relation, sets } => {
+                if self.for_depth != 0 {
+                    return Err("a write under an open cursor unconverted".into());
+                }
+                let w = self.writable(relation)?;
+                if !w.plain_store {
+                    return Err("a store into a relation with a DEFAULT or an identity column unconverted".into());
+                }
+                let rel = resolve_relation(self.file, self.page_size, relation)
+                    .ok_or_else(|| format!("relation {} not found", relation))?;
+                // StoreNode::store, req_evaluate: outside a cursor's loop
+                // the counters clear, then the write flag
+                self.affected = Affected { write: true, ..Affected::default() };
+                let cols = relation_columns(self.file, self.page_size, relation);
+                let mut row = vec![Value::Null; w.slots.len()];
+                for (e, field) in sets {
+                    let v = self.eval(e)?;
+                    let fid = cols
+                        .iter()
+                        .find(|c| c.name == *field)
+                        .map(|c| c.field_id as usize)
+                        .ok_or_else(|| format!("field {} unknown", field))?;
+                    let slot = w
+                        .slots
+                        .get(fid)
+                        .and_then(|s| s.as_ref())
+                        .ok_or("an assignment to a field of this type unconverted")?;
+                    let v = coerce_bool(v, Some(slot))?;
+                    let v = coerce_approx(v, Some(slot))?;
+                    let v = coerce_num(v, Some(slot))?;
+                    let v = coerce_text(v, Some(slot))?;
+                    let v = coerce_temporal(v, Some(slot))?;
+                    row[fid] = v;
+                }
+                self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(row) });
+                self.stored.insert(rel);
                 self.affected.modified += 1;
                 self.forget_reads();
             }
@@ -5644,8 +5848,13 @@ impl<'a> Exec<'a> {
                 let (rel, recno, _) = self.row_to_write(relation, *context)?;
                 self.affected.write = true;
                 self.writable(relation)?;
-                self.changes.push(Change { relation: relation.clone(), recno, row: None });
-                self.overlay.entry(rel).or_default().insert(recno, None);
+                if recno >= NEW_RECORD {
+                    // a record this request stored: it is not stored at all
+                    self.changes[(recno - NEW_RECORD) as usize].row = None;
+                } else {
+                    self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: None });
+                    self.overlay.entry(rel).or_default().insert(recno, None);
+                }
                 self.affected.modified += 1;
                 self.forget_reads();
             }
@@ -6877,7 +7086,7 @@ impl<'a> Exec<'a> {
     ) -> Result<Vec<RowHit>, String> {
         let rel = resolve_relation(self.file, self.page_size, name)
             .ok_or_else(|| format!("relation {} not found", name))?;
-        if self.overlay.contains_key(&rel) {
+        if self.overlay.contains_key(&rel) || self.stored.contains(&rel) {
             // the index is the file's, not this request's
             return Err("an index plan over a relation this request wrote unconverted".into());
         }
@@ -7042,8 +7251,9 @@ impl<'a> Exec<'a> {
         boolean: Option<&Bool>,
     ) -> Result<Option<Vec<RowHit>>, String> {
         use fire_crab_ods::btw;
-        if !self.overlay.is_empty()
-            && resolve_relation(self.file, self.page_size, name).is_some_and(|r| self.overlay.contains_key(&r))
+        if (!self.overlay.is_empty() || !self.stored.is_empty())
+            && resolve_relation(self.file, self.page_size, name)
+                .is_some_and(|r| self.overlay.contains_key(&r) || self.stored.contains(&r))
         {
             // the index is the file's, not this request's: scan
             return Ok(None);
@@ -7340,24 +7550,32 @@ impl<'a> Exec<'a> {
     /// (`None` = nothing had been written yet).
     fn undo_to(
         &mut self,
-        mark: Option<(std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>, usize)>,
+        mark: Option<(std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>, Vec<Change>)>,
     ) {
         match mark {
-            Some((o, n)) => {
+            Some((o, c)) => {
                 self.overlay = o;
-                self.changes.truncate(n);
+                self.changes = c;
             }
             None => {
                 self.overlay.clear();
                 self.changes.clear();
             }
         }
+        self.stored = self
+            .changes
+            .iter()
+            .filter(|c| c.recno.is_none())
+            .filter_map(|c| resolve_relation(self.file, self.page_size, &c.relation))
+            .collect();
+        self.write_seq += 1;
         self.forget_reads();
     }
 
     /// Everything read and kept for later rows is read again after a
     /// write: an invariant subquery, an EXISTS probe table.
     fn forget_reads(&mut self) {
+        self.write_seq += 1;
         self.computed.clear();
         self.invariant_rows.clear();
         self.any_probes.clear();
@@ -7407,9 +7625,13 @@ impl<'a> Exec<'a> {
         }
         let (fc, rows) = self.catalog("RDB$RELATION_FIELDS")?;
         let mut sources = Vec::new();
+        let mut plain_store = true;
         for r in rows.iter().filter(|r| named(r.get(fc("RDB$RELATION_NAME")), relation)) {
             if !zero(r.get(fc("RDB$NULL_FLAG"))) {
                 return no("a NOT NULL column");
+            }
+            if !null(r.get(fc("RDB$DEFAULT_VALUE"))) || !null(r.get(fc("RDB$GENERATOR_NAME"))) {
+                plain_store = false;
             }
             match r.get(fc("RDB$FIELD_SOURCE")) {
                 Some(Value::Text(t)) => sources.push(t.trim_end().to_string()),
@@ -7427,6 +7649,9 @@ impl<'a> Exec<'a> {
                 || !null(r.get(dc("RDB$COMPUTED_BLR")))
             {
                 return no("a NOT NULL, a validated or a computed column");
+            }
+            if !null(r.get(dc("RDB$DEFAULT_VALUE"))) {
+                plain_store = false;
             }
         }
         let formats = relation_or_system_formats(self.file, self.page_size, rel, relation);
@@ -7458,7 +7683,7 @@ impl<'a> Exec<'a> {
                 })
             })
             .collect();
-        let w = std::rc::Rc::new(Writable { slots });
+        let w = std::rc::Rc::new(Writable { slots, plain_store });
         self.writable.insert(relation.to_string(), w.clone());
         Ok(w)
     }
@@ -7477,6 +7702,9 @@ impl<'a> Exec<'a> {
     fn scan_relation(&mut self, name: &str) -> Result<Vec<RowHit>, String> {
         let rel = resolve_relation(self.file, self.page_size, name)
             .ok_or_else(|| format!("relation {} not found", name))?;
+        if self.stored.contains(&rel) && !self.write_scan {
+            return Err("a scan of a relation this request stored into unconverted".into());
+        }
         let formats = relation_or_system_formats(self.file, self.page_size, rel, name);
         let (_, descs) = formats
             .iter()
@@ -7532,6 +7760,18 @@ impl<'a> Exec<'a> {
                 })
                 .collect(),
         };
+        // ...and, for a writing loop, the records it stored (a new record
+        // is addressed by its place in the change list)
+        let mut rows = rows;
+        if self.stored.contains(&rel) {
+            for (i, c) in self.changes.iter().enumerate() {
+                if let (None, Some(row)) = (c.recno, &c.row) {
+                    if resolve_relation(self.file, self.page_size, &c.relation) == Some(rel) {
+                        rows.push(RowHit { row: row.clone(), recno: NEW_RECORD + i as u64, txn: WRITTEN_TXN });
+                    }
+                }
+            }
+        }
         Ok(rows)
     }
 

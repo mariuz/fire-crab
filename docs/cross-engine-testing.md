@@ -210,23 +210,35 @@ each message it sends comes back as a line. The message layouts are the
 compiled `MessageNode`'s own `Format`, so nothing about alignment is
 restated on this side. `tests/live.rs` gives the same bytes - a
 procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
-messages: 47 of 49 requests agree whole, and the other two are
+messages: 51 of 53 requests agree whole, and the other two are
 requests the Rust executor refuses (a procedure that writes a table with
 a primary key; a double division by zero under a handler). The first run
 of this test had three more refusals - procedures with `WHEN ANY DO` -
 and `blr_block` was converted from it; then the procedures that write.
 
-Twelve of the requests WRITE: a searched UPDATE or DELETE, `ROW_COUNT`
-after each kind of statement, a later statement reading what an earlier
-one changed, and an UPDATE that fails on its fifth row inside a block
-with a handler. The engine runs each in a transaction `Live` rolls back;
+Sixteen of the requests WRITE: a searched UPDATE or DELETE, an INSERT,
+`ROW_COUNT` after each kind of statement, a later statement reading what
+an earlier one changed, and an UPDATE - and an INSERT - that fails
+inside a block with a handler. The engine runs each in a transaction `Live` rolls back;
 `fire_crab_exe::execute_writing` runs it against an overlay and returns
-the changes as a list (501 of them over the twelve), and the file is
+the changes as a list (531 of them over the sixteen), and the file is
 never written by either. What they send is compared like any other
 request's.
 
+`the_engine_reads_the_changes_rust_applied` then makes the list
+durable. Three procedures - UPDATEs and DELETEs over nine column types,
+240 INSERTs, a record changed twice and then erased - run from one
+starting file two ways: the engine executes and commits them;
+`fire_crab_exe` executes their BLR and `apply_changes` writes the list
+into the other copy through `ods::dml` (`format::encode_record` makes
+the record images). The engine reads both files: the same 721 rows
+column for column, the same aggregates, and `gfix -v -full` finds
+nothing in the file Rust wrote. The records do NOT lie in the same
+order in the two files - which is why a scan of a relation the request
+stored into refuses rather than guess a new record's place.
+
 It also runs the BLR fire-crab's own compiler makes of the procedure
-text in the engine: 38 runs, the same messages as the engine's BLR,
+text in the engine: 42 runs, the same messages as the engine's BLR,
 including the procedures whose bytes differ. That comparison is what
 found the compiler leaving out the STATEMENT SAVEPOINT: the engine ran
 its unwrapped BLR of the failing UPDATE to another sum than its own
