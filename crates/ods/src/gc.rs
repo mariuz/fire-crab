@@ -372,11 +372,7 @@ pub fn purge_row_chain_keeping(
         return Some(Vec::new());
     }
     let chain = chain_members(file, page_size, hdr.back_page, hdr.back_line)?;
-    // a delta anywhere would need its front version to stay its front:
-    // relinking around it is outside what is proven here
-    if hdr.flags & flags::DELTA != 0 || chain.iter().any(|m| m.flags & flags::DELTA != 0) {
-        return None;
-    }
+    let has_delta = hdr.flags & flags::DELTA != 0 || chain.iter().any(|m| m.flags & flags::DELTA != 0);
     let mut kept: Vec<usize> = Vec::new();
     for s in snaps {
         if s.sees(hdr.transaction) {
@@ -389,6 +385,8 @@ pub fn purge_row_chain_keeping(
         }
     }
     if kept.is_empty() {
+        // the whole chain goes: nothing is relinked, so how its members
+        // are stored - whole or as differences - does not matter
         purge_row_chain(file, page_size, page, slot);
         return Some(Vec::new());
     }
@@ -421,6 +419,66 @@ pub fn purge_row_chain_keeping(
                 going.push(*id);
             }
         }
+    }
+    if has_delta {
+        // DIFFERENCES ARE ONLY GOOD AGAINST THE VERSION THEY WERE MADE
+        // FROM, and relinking puts another one in front of a kept
+        // version. So each kept version is stored again as its full image
+        // (reconstructed above, through every delta), the head loses
+        // `rhd_delta`, and the whole old chain is freed - what the engine
+        // does to the versions that stay when it collects around them.
+        let mut plan: Vec<(u32, u8, bool, &[u8])> = Vec::with_capacity(kept.len());
+        for &i in &kept {
+            let m = &chain[i];
+            let fmt = crate::page_at(file, page_size, m.page)
+                .and_then(DataPage::decode)
+                .and_then(|d| d.record(m.slot).map(|r| r.format))?;
+            let deleted = m.flags & flags::DELETED != 0;
+            if m.flags & flags::LONG_TRANUM != 0
+                || m.transaction > u32::MAX as u64
+                || !crate::dml::chain_version_fits(page_size, imgs[i].len())
+            {
+                return None;
+            }
+            plan.push((m.transaction as u32, fmt, deleted, &imgs[i]));
+        }
+        // oldest first, so each knows where the one behind it went
+        let mut behind = (0u32, 0u16);
+        for (tx, fmt, deleted, img) in plan.into_iter().rev() {
+            match crate::dml::store_chain_version(file, page_size, rel, tx, behind, fmt, deleted, img) {
+                Ok(at) => behind = at,
+                // nothing points at what was stored so far: free it, and
+                // leave the chain as it was
+                Err(_) => {
+                    let (mut p, mut l) = behind;
+                    while p != 0 {
+                        let next = member_at(file, page_size, p, l).map(|m| (m.back_page, m.back_line));
+                        free_version_slot(file, page_size, p, l);
+                        (p, l) = next.unwrap_or((0, 0));
+                    }
+                    return None;
+                }
+            }
+        }
+        if let Some(p) = crate::page_mut(file, page_size, page) {
+            let dir = crate::data::DPG_RPT_OFFSET + slot as usize * 4;
+            let off = crate::u16_at(p, dir) as usize;
+            let len = crate::u16_at(p, dir + 2) as usize;
+            if len >= 12 && off + len <= p.len() {
+                crate::dml::put_u16(p, off + 4, (behind.0 & 0xFFFF) as u16);
+                crate::dml::put_u16(p, off + 6, (behind.0 >> 16) as u16);
+                crate::dml::put_u16(p, off + 8, behind.1);
+                let f = crate::u16_at(p, off + 10);
+                crate::dml::put_u16(p, off + 10, f & !flags::DELTA);
+            }
+        }
+        for m in chain.iter() {
+            free_version_slot(file, page_size, m.page, m.slot);
+        }
+        for (brel, num) in going {
+            free_blob(file, page_size, brel, num);
+        }
+        return Some(kept_ids);
     }
     // relink: head -> kept[0] -> kept[1] -> ... -> nothing
     let set_back = |file: &mut crate::Image, page: u32, slot: u16, to: Option<(u32, u16)>| {
@@ -571,7 +629,7 @@ fn chain_members(
 /// first) hands a raw delta stream to the field decoder on any
 /// engine-written chain: the blob ids come out garbage or missing, and
 /// a garbage id can name a LIVE blob (review-caught corruption; fc's
-/// own writer never deltafies, so only engine files reach it).
+/// own writer stores differences too, since dml.rs's prepare_update rule).
 /// `front_flags`/`prev` describe that version in front; `None` = some
 /// member cannot be read whole and the caller leaves the chain.
 fn chain_images(

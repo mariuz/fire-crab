@@ -13,6 +13,36 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — record differences converted, written by UPDATE, and running inside the engine; the engine's table scan in a snippet
+
+### Added
+- `ods::tra::make_differences`, `make_no_differences`,
+  `apply_differences_into` - `Difference::make` / `makeNoDiff` / `apply`
+  (sqz.cpp), line for line. `tests/internal.rs`: 392 updated records and
+  224 shapes (lengths around the 127-byte literal limit, every-other-byte
+  changes, records of other lengths, 27 that overflow the 1024-byte
+  buffer) make the engine's exact bytes; piece `diff.make` in `FC_CALL`.
+- **The hybrid engine runs four Rust functions**: `Difference::make`,
+  `makeNoDiff` and `apply` beside `Compressor::unpack`. The gate's
+  workload gained a snapshot that reads versions from before two
+  autonomous updates; 10 cells, per-function call counts, no fallback.
+- `live.records`: the engine's own table scan (`VIO_next_record`) over a
+  `record_param` built in the snippet - against `tra::visible_rows` over
+  three formats, deltas, fragments, deletes and an undone statement:
+  1458 records, the same number, transaction, format and bytes.
+
+### Changed
+- **UPDATE stores the old version as differences** when they are shorter
+  than it (`prepare_update`'s rule), with `rhd_delta` on the new version -
+  it stored a full copy before. Kept whole: an erase's back version, a
+  fragmented one, one of another format or length.
+- `gc::purge_row_chain_keeping` no longer holds a purge back for a chain
+  with deltas: a chain that goes entirely just goes, and versions KEPT
+  for a snapshot are stored again as full images (differences are only
+  good against the version they were made from). Without it every
+  catalog UPDATE under isql's standing snapshot leaked its old blobs
+  (`blobgc`: 5 cells red, measured, before this).
+
 ## 2026-12-13 — a live engine context in a snippet; Rust REPLACING a C++ function of the engine; the cross-engine roadmap
 
 ### Added

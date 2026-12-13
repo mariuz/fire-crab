@@ -98,6 +98,115 @@ pub fn apply_differences(diff: &[u8], newer_image: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// `Difference::MAX_DIFFERENCES` (sqz.h): the engine's difference buffer.
+/// A difference that does not fit is not stored - the back version is
+/// written whole.
+pub const MAX_DIFFERENCES: usize = 1024;
+
+/// `Difference::apply` with the engine's own contract: the differences
+/// are applied IN PLACE to `record` (which holds the newer image, in a
+/// buffer as long as the record's format) and the length of the prior
+/// version is returned. None is the engine's BUGCHECK 176 / 177.
+pub fn apply_differences_into(diff: &[u8], record: &mut [u8]) -> Option<usize> {
+    if diff.len() > MAX_DIFFERENCES {
+        return None; // 176 bad difference record
+    }
+    let (mut d, mut p) = (0usize, 0usize);
+    while d < diff.len() && p < record.len() {
+        let l = diff[d] as i8;
+        d += 1;
+        if l > 0 {
+            let n = l as usize;
+            if p + n > record.len() || d + n > diff.len() {
+                return None;
+            }
+            record[p..p + n].copy_from_slice(&diff[d..d + n]);
+            p += n;
+            d += n;
+        } else {
+            p += (-(l as i32)) as usize;
+        }
+    }
+    if diff[d..].iter().any(|b| *b != 0) || p > record.len() {
+        return None; // 177 applied differences will not fit in record
+    }
+    Some(p)
+}
+
+/// `Difference::make` (sqz.cpp), line for line: the differences that,
+/// applied to `rec1`, produce `rec2` - a control byte N > 0 followed by N
+/// bytes of `rec2`, or a control byte -N for N bytes kept. The engine
+/// calls it with the NEW image first and the OLD one second, so the
+/// stored delta turns the newer version back into the older.
+///
+/// A difference opens where either of the next TWO bytes differs and
+/// runs to the first position where the byte and the one after it both
+/// agree again (or 127 bytes); what is left of the common length when
+/// two bytes or fewer remain, and all of `rec2` past it, is literal.
+/// None: it does not fit [MAX_DIFFERENCES] (the engine answers 0).
+pub fn make_differences(rec1: &[u8], rec2: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(64);
+    let end1 = rec1.len().min(rec2.len());
+    let mut i = 0usize; // both records advance together over the common length
+    while end1 - i > 2 {
+        if rec1[i] != rec2[i] || rec1[i + 1] != rec2[i + 1] {
+            let p = out.len();
+            out.push(0);
+            let yellow = end1.min(i + 127) - 1;
+            while i <= yellow && (rec1[i] != rec2[i] || (i < yellow && rec1[i + 1] != rec2[i + 1])) {
+                if out.len() >= MAX_DIFFERENCES {
+                    return None;
+                }
+                out.push(rec2[i]);
+                i += 1;
+            }
+            out[p] = (out.len() - p - 1) as u8;
+            continue;
+        }
+        let mut count = 0usize;
+        while i < end1 && rec1[i] == rec2[i] {
+            i += 1;
+            count += 1;
+        }
+        while count > 0 {
+            if out.len() >= MAX_DIFFERENCES {
+                return None;
+            }
+            let max = count.min(127);
+            out.push((-(max as i32)) as u8);
+            count -= max;
+        }
+    }
+    while i < rec2.len() {
+        let p = out.len();
+        out.push(0);
+        let yellow = rec2.len().min(i + 127);
+        while i < yellow {
+            if out.len() >= MAX_DIFFERENCES {
+                return None;
+            }
+            out.push(rec2[i]);
+            i += 1;
+        }
+        out[p] = (out.len() - p - 1) as u8;
+    }
+    (!out.is_empty() && out.len() <= MAX_DIFFERENCES).then_some(out)
+}
+
+/// `Difference::makeNoDiff`: "nothing changed" over `length` bytes.
+pub fn make_no_differences(mut length: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    while length > 0 {
+        if out.len() >= MAX_DIFFERENCES {
+            return None;
+        }
+        let max = length.min(127);
+        out.push((-(max as i32)) as u8);
+        length -= max;
+    }
+    Some(out)
+}
+
 /// THE TRANSACTIONS A READER COUNTS AS ITS OWN - not one id, a SET.
 ///
 /// A reader must see the uncommitted work of its own transaction, and

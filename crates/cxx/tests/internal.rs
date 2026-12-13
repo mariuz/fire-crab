@@ -133,11 +133,15 @@ fn record_differences() {
         }
         let (old_h, new_h) = (hex(&rec), hex(&newer));
         // the engine makes the differences that turn the NEWER image back into the OLDER
-        let d = match cxx::call("diff.make", &[Some(&new_h), Some(&old_h)]) {
-            Ok(Some(d)) => d,
-            Ok(None) => continue, // they do not fit: the engine stores the whole record
-            Err(e) => panic!("diff.make: {}", e),
-        };
+        let cpp_made = cxx::call("diff.make", &[Some(&new_h), Some(&old_h)]).unwrap_or_else(|e| panic!("diff.make: {}", e));
+        // ...and so does the conversion, byte for byte - including WHETHER they fit
+        ran += 1;
+        let rust_made = rust::call("diff.make", &[Some(&new_h), Some(&old_h)]).unwrap();
+        if rust_made != cpp_made {
+            diffs.push(format!("{} bytes: the differences are made differently\n     c++:  {:?}\n     rust: {:?}", rec.len(), cpp_made, rust_made));
+        }
+        // they do not fit: the engine stores the whole record
+        let Some(d) = cpp_made else { continue };
         made += 1;
         for (who, back) in [
             ("the engine applies its differences", text(cxx::call("diff.apply", &[Some(&d), Some(&new_h)]))),
@@ -149,7 +153,37 @@ fn record_differences() {
             }
         }
     }
-    eprintln!("record_differences: {} cells over {} difference records", ran, made);
+    // shapes an UPDATE of a real record seldom makes: other lengths, long
+    // differing stretches (the 127-byte literal limit), a change in the
+    // last two bytes, one that overflows the 1024-byte buffer
+    let mut shapes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for n in [1usize, 2, 3, 4, 126, 127, 128, 129, 254, 255, 256, 600, 1023, 1024, 1025, 3000] {
+        let a: Vec<u8> = (0..n).map(|i| (i * 7) as u8).collect();
+        let mut tail = a.clone();
+        *tail.last_mut().unwrap() ^= 0xFF;
+        let all: Vec<u8> = a.iter().map(|b| b ^ 0x55).collect();
+        let every_other: Vec<u8> = a.iter().enumerate().map(|(i, b)| if i % 2 == 0 { *b } else { b ^ 1 }).collect();
+        let every_third: Vec<u8> = a.iter().enumerate().map(|(i, b)| if i % 3 == 0 { b ^ 1 } else { *b }).collect();
+        let longer: Vec<u8> = a.iter().copied().chain(std::iter::repeat(9).take(n / 2 + 1)).collect();
+        let shorter = a[..n / 2].to_vec();
+        for b in [a.clone(), tail, all, every_other, every_third, longer, shorter] {
+            shapes.push((a.clone(), b.clone()));
+            shapes.push((b, a.clone()));
+        }
+    }
+    let mut refused = 0usize;
+    for (r1, r2) in &shapes {
+        let (h1, h2) = (hex(r1), hex(r2));
+        let cpp_made = cxx::call("diff.make", &[Some(&h1), Some(&h2)]).unwrap_or_else(|e| panic!("diff.make: {}", e));
+        let rust_made = rust::call("diff.make", &[Some(&h1), Some(&h2)]).unwrap();
+        ran += 1;
+        refused += cpp_made.is_none() as usize;
+        if rust_made != cpp_made {
+            diffs.push(format!("shape {} -> {} bytes\n     c++:  {:?}\n     rust: {:?}", r1.len(), r2.len(), cpp_made, rust_made));
+        }
+    }
+    assert!(refused >= 10, "only {} shapes overflowed the difference buffer", refused);
+    eprintln!("record_differences: {} cells over {} difference records and {} shapes ({} do not fit)", ran, made, shapes.len(), refused);
     assert!(diffs.is_empty(), "{} of {} cells differ\n{}", diffs.len(), ran, diffs.join("\n"));
     assert!(made >= 100, "only {} difference records were made", made);
 }

@@ -10,6 +10,9 @@
 #include "../jrd/dpm_proto.h"
 #include "../jrd/met.h"
 #include "../jrd/ods.h"
+#include "../jrd/req.h"
+#include "../jrd/vio_proto.h"
+#include "../jrd/Record.h"
 #include <cstdlib>
 
 using namespace Jrd;
@@ -179,4 +182,38 @@ FC_CXX_INTERNAL_SNIPPET(live_plan, "live.plan")
 	while (!out.empty() && (out[0] == '\n' || out[0] == ' '))
 		out.erase(0, 1);
 	return out;
+}
+
+// database, relation id -> every record the snapshot sees, in the engine's
+// own table scan (FullTableScan: VIO_next_record = DPM_next + the version
+// chase + VIO_data), one a line:
+//     <record number>:<transaction>:<format>:<the record's bytes, hex>
+FC_CXX_INTERNAL_SNIPPET(live_records, "live.records")
+{
+	fccxx::Live live(fccxx::need(a, 0));
+	const long long id = fccxx::need_int(a, 1);
+	return live.with([&](thread_db* tdbb) {
+		relation(tdbb, id);		// "no relation with id" for one that is not there
+		jrd_rel* const rel = MetadataCache::getVersioned<Cached::Relation>(tdbb, (MetaId) id, CacheFlag::AUTOCREATE);
+		if (!rel)
+			throw std::runtime_error("relation " + std::to_string(id) + " has no current version");
+
+		record_param rpb;
+		rpb.rpb_relation = rel;
+		rpb.getWindow(tdbb).win_flags = 0;
+		rpb.rpb_number.setValue(BOF_NUMBER);
+
+		jrd_tra* const transaction = tdbb->getTransaction();
+		MemoryPool* const pool = tdbb->getDefaultPool();
+		std::string out;
+		while (VIO_next_record(tdbb, &rpb, transaction, pool, DPM_next_all, nullptr))
+		{
+			const Record* const record = rpb.rpb_record;
+			out += std::to_string(rpb.rpb_number.getValue()) + ":" + std::to_string(rpb.rpb_transaction_nr) + ":" +
+				std::to_string(rpb.rpb_format_number) + ":" +
+				fccxx::hex(std::string((const char*) record->getData(), record->getLength())) + "\n";
+		}
+		delete rpb.rpb_record;
+		return out;
+	});
 }

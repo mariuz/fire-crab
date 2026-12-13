@@ -18,11 +18,12 @@
 //! primary slot is rewritten under the new transaction with its
 //! `rhd_b_page`/`rhd_b_line` pointing at the copy. An update's new
 //! primary carries the new image; a delete's is a header-only DELETED
-//! stub (`rhd_deleted`, no data - what `VIO_erase` leaves). The back
-//! version is a FULL image, never a delta - legal on disk (the engine
-//! writes full back versions itself whenever a delta would not shrink),
-//! and exactly what the chain walk in `tra.rs` and the engine's own
-//! garbage collector consume.
+//! stub (`rhd_deleted`, no data - what `VIO_erase` leaves). An UPDATE's
+//! back version is stored as DIFFERENCES against the new image when that
+//! is shorter (`prepare_update`'s rule, `tra::make_differences`, with
+//! `rhd_delta` on the new version) and as the full image otherwise - an
+//! erase's, a fragmented one, one of another format; both are what the
+//! chain walk in `tra.rs` and the engine's garbage collector consume.
 //!
 //! When every existing data page is full, the relation GROWS: a page
 //! is allocated from the PIP (`PAG_allocate_pages`, pag.cpp - the file
@@ -1478,6 +1479,103 @@ fn push_back_version(
     page_no: u32,
     slot: u16,
 ) -> Result<(u32, u16, u8), String> {
+    push_back_version_for(file, page_size, rel, page_no, slot, None).map(|(p, l, f, _)| (p, l, f))
+}
+
+/// The old version as a DIFFERENCES record against the image replacing it
+/// - `prepare_update` (vio.cpp): `Difference::make(new, old)`, stored
+/// instead of the old image when it is SHORTER than it, with `rhd_delta`
+/// then set on the NEW version ("my prior is differences against me").
+/// None wherever this writer keeps the whole image: an old version that
+/// is fragmented, has the long-transaction header, is of another format
+/// or another length than the new one, or whose differences do not fit
+/// the engine's 1024-byte buffer or do not shrink it.
+fn delta_back_version(old_rec: &[u8], new_image: &[u8], new_format: u8) -> Option<Vec<u8>> {
+    let rflags = u16_at(old_rec, 10);
+    if rflags & (flags::INCOMPLETE | flags::LONG_TRANUM | flags::DELETED) != 0 || old_rec[12] != new_format {
+        return None;
+    }
+    let data = &old_rec[RHD_DATA_OFFSET..];
+    let old_image = if rflags & flags::NOT_PACKED != 0 {
+        // a raw record may carry the fill law's zero tail
+        if data.len() < new_image.len() || data[new_image.len()..].iter().any(|b| *b != 0) {
+            return None;
+        }
+        data[..new_image.len()].to_vec()
+    } else {
+        crate::sqz::unpack(data)?
+    };
+    if old_image.len() != new_image.len() {
+        return None;
+    }
+    let diff = crate::tra::make_differences(new_image, &old_image)?;
+    if diff.len() >= old_image.len() {
+        return None;
+    }
+    let (pf, pdata) = packed_piece(&diff);
+    Some(rhd_bytes(
+        u32_at(old_rec, 0),
+        u32_at(old_rec, 4),
+        u16_at(old_rec, 8),
+        flags::CHAIN | (rflags & flags::DELTA) | pf,
+        old_rec[12],
+        &pdata,
+    ))
+}
+
+/// Whether [store_chain_version] can place a version of this image whole.
+pub(crate) fn chain_version_fits(page_size: usize, image_len: usize) -> bool {
+    RHDF_DATA_OFFSET.max(RHD_DATA_OFFSET + image_len) + DPG_RPT_OFFSET + 4 + 8 <= page_size
+}
+
+/// Store a BACK VERSION as its full image in a slot of its own
+/// (`rhd_chain`, no `rhd_delta` in front of it needed) and answer where:
+/// what the garbage collector writes for a version it KEEPS out of a
+/// chain whose members are stored as differences - the engine rewrites
+/// the staying versions too (vio.cpp `VIO_intermediate_gc`, which makes
+/// new differences between neighbours; this stores them whole), since
+/// differences are only good against the version they were made from.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_chain_version(
+    file: &mut crate::Image,
+    page_size: usize,
+    rel: u16,
+    tx: u32,
+    back: (u32, u16),
+    format: u8,
+    deleted: bool,
+    image: &[u8],
+) -> Result<(u32, u16), String> {
+    let rec = fill_to_rhdf(if deleted {
+        rhd_bytes(tx, back.0, back.1, flags::CHAIN | flags::DELETED, format, &[])
+    } else {
+        let (pf, pdata) = packed_piece(image);
+        rhd_bytes(tx, back.0, back.1, flags::CHAIN | pf, format, &pdata)
+    });
+    let spot = match find_space(file, page_size, rel, rec.len()) {
+        Some(s) => s,
+        None => {
+            extend_relation(file, page_size, rel)?;
+            find_space(file, page_size, rel, rec.len()).ok_or("no room for a kept version even on a fresh page")?
+        }
+    };
+    write_at_spot(file, page_size, &spot, &rec);
+    Ok((spot.page_no, spot.slot))
+}
+
+/// [push_back_version], told the image that is about to replace the
+/// version (`replacing`: image, format) so the copy can be stored as
+/// differences against it. The last answer says it was: the caller must
+/// then set `rhd_delta` on the version it writes.
+fn push_back_version_for(
+    file: &mut crate::Image,
+    page_size: usize,
+    rel: u16,
+    page_no: u32,
+    slot: u16,
+    replacing: Option<(&[u8], u8)>,
+) -> Result<(u32, u16, u8, bool), String> {
+    let mut delta = false;
     // read the live version off its page (page-local), clone it, and flag
     // it a back version - all before find_space/write_at_spot take the
     // file mutably; a record never spans its page, so the bound is the
@@ -1523,10 +1621,15 @@ fn push_back_version(
             // purges the dead version before writing (VIO_modify's
             // backout); here the new head links straight to the stub's
             // own back version, and the stub's slot is what it overwrites.
-            return Ok((u32_at(&rec, 4), u16_at(&rec, 8), rec[12]));
+            return Ok((u32_at(&rec, 4), u16_at(&rec, 8), rec[12], false));
         }
         let format = rec[12];
-        put_u16(&mut rec, 10, rflags | flags::CHAIN);
+        if let Some(d) = replacing.and_then(|(image, f)| delta_back_version(&rec, image, f)) {
+            rec = d;
+            delta = true;
+        } else {
+            put_u16(&mut rec, 10, rflags | flags::CHAIN);
+        }
         // the chain copy is a store like any other - DPM_chain fills it
         // to RHDF_SIZE too (dpm.epp:471); a pre-fill-law slot may be
         // shorter than that
@@ -1541,7 +1644,7 @@ fn push_back_version(
         }
     };
     write_at_spot(file, page_size, &spot, &rec);
-    Ok((spot.page_no, spot.slot, format))
+    Ok((spot.page_no, spot.slot, format, delta))
 }
 
 /// Rewrite the primary slot in place: same page, same line (the record
@@ -1668,12 +1771,16 @@ pub fn update_record_under(
     image: &[u8],
     format_no: u8,
 ) -> Result<(), String> {
-    let (b_page, b_line, _) = push_back_version(file, page_size, rel, page_no, slot)?;
+    let (b_page, b_line, _, delta) =
+        push_back_version_for(file, page_size, rel, page_no, slot, Some((image, format_no)))?;
+    // rhd_delta: this version's prior is stored as differences against it
+    let delta_flag = if delta { flags::DELTA } else { 0 };
     // the whole-record rewrite first: it fits whenever the new version
     // is no bigger than the old body or the page still has room
     let oversize = RHD_DATA_OFFSET + image.len() + DPG_RPT_OFFSET + 4 > page_size;
     if !oversize {
-        let rec = packed_rhd(tx, b_page, b_line, format_no, image);
+        let (pf, pdata) = packed_piece(image);
+        let rec = fill_to_rhdf(rhd_bytes(tx, b_page, b_line, pf | delta_flag, format_no, &pdata));
         match rewrite_primary(file, page_size, page_no, slot, &rec) {
             // a FULL page is not a wall: the engine fragments the new
             // version instead (dpm.epp DPM_update -> store_big_record),
@@ -1748,7 +1855,7 @@ pub fn update_record_under(
             tx,
             b_page,
             b_line,
-            flags::INCOMPLETE | hpf,
+            flags::INCOMPLETE | hpf | delta_flag,
             format_no,
             np,
             nl,
@@ -2111,6 +2218,51 @@ mod tests {
         // versions on the page: the scratch file's own record, the
         // chain head, and the two back copies
         assert_eq!(crate::gc::version_count(&f, ps, 42), 4);
+    }
+
+    #[test]
+    fn an_update_stores_the_old_version_as_differences_when_that_is_shorter() {
+        let ps = 4096;
+        let mut f = scratch_file(ps);
+        // a record as a row is: a few fields differ between versions
+        let old: Vec<u8> = (0..300u32).map(|i| (i * 31 % 251) as u8).collect();
+        let ins = insert_record(&mut f, ps, 42, 1, &old).unwrap();
+        let mut new = old.clone();
+        new[40..44].copy_from_slice(&[9, 9, 9, 9]);
+        new[200] ^= 0xFF;
+        update_records(&mut f, ps, 42, &[(ins.page_no, ins.slot, new.clone())], 1).unwrap();
+        let dp = DataPage::decode(f.page(3).unwrap()).unwrap();
+        let head = dp.record(ins.slot).unwrap();
+        assert_eq!(head.image().unwrap(), new);
+        assert!(head.flags & flags::DELTA != 0, "rhd_delta on the new version");
+        let back = dp.record(head.back_line).unwrap();
+        assert!(back.flags & flags::CHAIN != 0 && back.flags & flags::DELTA == 0);
+        assert_eq!(back.transaction, ins.tx_id);
+        // what is stored is Difference::make(new, old) - a dozen bytes
+        let diff = back.image().unwrap();
+        assert_eq!(diff, crate::tra::make_differences(&new, &old).unwrap());
+        assert!(diff.len() < 20, "{} bytes of differences", diff.len());
+        assert_eq!(crate::tra::apply_differences(&diff, &new).unwrap(), old);
+        // a second update: the middle version is differences against the
+        // newest, and still says ITS prior is differences against it
+        let mut newer = new.clone();
+        newer[0] = 77;
+        update_records(&mut f, ps, 42, &[(ins.page_no, ins.slot, newer.clone())], 1).unwrap();
+        let dp = DataPage::decode(f.page(3).unwrap()).unwrap();
+        let head = dp.record(ins.slot).unwrap();
+        let mid = dp.record(head.back_line).unwrap();
+        assert!(head.flags & flags::DELTA != 0 && mid.flags & flags::DELTA != 0 && mid.flags & flags::CHAIN != 0);
+        let mid_image = crate::tra::apply_differences(&mid.image().unwrap(), &newer).unwrap();
+        assert_eq!(mid_image, new);
+        let oldest = dp.record(mid.back_line).unwrap();
+        assert_eq!(crate::tra::apply_differences(&oldest.image().unwrap(), &mid_image).unwrap(), old);
+        // every byte changed: differences would not be shorter - a full image
+        let other: Vec<u8> = newer.iter().map(|b| b ^ 0x5A).collect();
+        update_records(&mut f, ps, 42, &[(ins.page_no, ins.slot, other)], 1).unwrap();
+        let dp = DataPage::decode(f.page(3).unwrap()).unwrap();
+        let head = dp.record(ins.slot).unwrap();
+        assert!(head.flags & flags::DELTA == 0);
+        assert_eq!(dp.record(head.back_line).unwrap().image().unwrap(), newer);
     }
 
     #[test]

@@ -56,6 +56,7 @@ pub const PIECES: &[(&str, &str, &str, Piece)] = &[
     ("sqz.pack", "hex", "sqz::pack - record RLE compression, hex in / hex out", p_sqz_pack),
     ("sqz.unpack", "hex", "sqz::unpack", p_sqz_unpack),
     ("diff.apply", "differences hex, record hex", "tra::apply_differences - a back version from its delta", p_diff_apply),
+    ("diff.make", "record hex, record hex", "tra::make_differences - the delta that turns the first into the second; NULL when it does not fit", p_diff_make),
     ("tz.id", "zone name", "tz::zone_id - the engine's time zone id", p_tz_id),
     ("tz.name", "zone id", "tz::zone_text", p_tz_name),
 ];
@@ -185,6 +186,11 @@ fn p_diff_apply(a: &[Option<&str>]) -> Answer {
         Some(b) => Ok(Some(hex(&b))),
         None => Err("bad difference record".into()),
     }
+}
+
+fn p_diff_make(a: &[Option<&str>]) -> Answer {
+    let (Some(r1), Some(r2)) = (arg(a, 0), arg(a, 1)) else { return Ok(None) };
+    Ok(fire_crab_ods::tra::make_differences(&unhex(r1)?, &unhex(r2)?).map(|d| hex(&d)))
 }
 
 fn p_tz_id(a: &[Option<&str>]) -> Answer {

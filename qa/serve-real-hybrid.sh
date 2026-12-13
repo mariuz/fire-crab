@@ -41,6 +41,17 @@ UPDATE T SET S = S || '!' WHERE MOD(ID, 3) = 0;
 UPDATE T SET P = NULL WHERE MOD(ID, 4) = 0;
 DELETE FROM T WHERE MOD(ID, 7) = 0;
 COMMIT;
+SET TRANSACTION SNAPSHOT;
+SELECT COUNT(*) FROM T WHERE ID < 0;
+SET TERM ^;
+EXECUTE BLOCK AS BEGIN
+  IN AUTONOMOUS TRANSACTION DO UPDATE T SET N = N + 1000, S = 'later ' || ID WHERE MOD(ID, 11) = 0;
+  IN AUTONOMOUS TRANSACTION DO UPDATE T SET P = 'changed twice' WHERE MOD(ID, 22) = 0;
+END^
+SET TERM ;^
+SELECT 'the snapshot still reads the versions before', COUNT(*), SUM(N), SUM(CHAR_LENGTH(S)), COUNT(P) FROM T;
+COMMIT;
+SELECT 'and after it', COUNT(*), SUM(N), SUM(CHAR_LENGTH(S)), COUNT(P) FROM T;
 %s" "$1" "$QUERIES"
 }
 QUERIES="SELECT COUNT(*), SUM(N), SUM(CHAR_LENGTH(S)), SUM(CHAR_LENGTH(B)), MIN(S), MAX(S), COUNT(P) FROM T;
@@ -60,9 +71,14 @@ if [ -s "$W/out.on" ] && cmp -s "$W/out.on" "$W/out.off"; then ok "1 Rust and C+
 else bad "1 Rust and C++ print the same bytes"; diff "$W/out.on" "$W/out.off" | head -10 | sed 's/^/     /'; fi
 
 echo "--- 2. the replaced functions really ran"
-calls=$(sed -n 's/.*calls=\([0-9]*\).*/\1/p' "$W/count.on" 2>/dev/null); fell=$(sed -n 's/.*fell_back=\([0-9]*\).*/\1/p' "$W/count.on" 2>/dev/null)
+calls=$(sed -n 's/^Compressor::unpack calls=\([0-9]*\).*/\1/p' "$W/count.on" 2>/dev/null); fell=$(sed -n 's/^Compressor::unpack .*fell_back=\([0-9]*\).*/\1/p' "$W/count.on" 2>/dev/null)
 if [ "${calls:-0}" -ge 10000 ]; then ok "2 Compressor::unpack ran in Rust [at least 10000 calls]"; else bad "2 Compressor::unpack ran in Rust [calls=${calls:-none}]"; fi
 if [ "${fell:-x}" = "0" ]; then ok "2 ...and never handed a record back to the C++"; else bad "2 ...and never handed a record back to the C++ [fell_back=${fell:-none}]"; fi
+for fn in "Difference::make 300" "Difference::apply 300"; do
+    set -- $fn
+    c=$(sed -n "s/^$1 calls=\([0-9]*\) fell_back=0\$/\1/p" "$W/count.on" 2>/dev/null)
+    if [ "${c:-0}" -ge "$2" ]; then ok "2 $1 ran in Rust, no fallback [at least $2 calls]"; else bad "2 $1 ran in Rust, no fallback [$(grep "^$1 " "$W/count.on" 2>/dev/null)]"; fi
+done
 if [ ! -e "$W/count.off" ]; then ok "2 with FC_HYBRID=off no call is counted"; else bad "2 with FC_HYBRID=off no call is counted [$(cat "$W/count.off")]"; fi
 
 echo "--- 3. the database the hybrid wrote"
@@ -78,5 +94,5 @@ if [ -z "$b" ] && [ "$r" = "$(cat "$W/cross.cpp")" ]; then ok "3 a backup taken 
 else bad "3 a backup taken on the hybrid restores on the C++ to the same answers"; echo "$b" | head -4 | sed 's/^/     /'; fi
 
 echo "ran $ran checks"
-if [ "$ran" -lt 8 ]; then echo "FAIL only $ran checks ran; 8 were measured"; fail=1; fi
+if [ "$ran" -lt 10 ]; then echo "FAIL only $ran checks ran; 10 were measured"; fail=1; fi
 exit $fail

@@ -112,3 +112,74 @@ fn the_linked_engine_and_the_rust_readers_see_one_file() {
     eprintln!("the_linked_engine_and_the_rust_readers_see_one_file: {} data pages, {} leaf entries over 4 indexes agree", cpp_pages, entries);
     let _ = std::fs::remove_file(&db);
 }
+
+/// THE ENGINE'S TABLE SCAN against `tra::visible_rows`: `live.records` is
+/// FullTableScan's loop - `VIO_next_record`, that is `DPM_next`, the
+/// version chase and `VIO_data` - over a `record_param` the snippet built.
+/// The table has a history: three formats, updated rows (back versions
+/// stored as differences), deleted rows, rows too long for a page
+/// (fragments), and a rolled-back change.
+#[test]
+fn the_engines_table_scan_against_visible_rows() {
+    if !cxx::internal() {
+        eprintln!("skipped: built without FIREBIRD_BUILD (no engine linked in)");
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("fc-cxx-live-scan-{}.fdb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = path.to_string_lossy().into_owned();
+    let rel: u16 = {
+        let Ok(eng) = cxx::Engine::create(&db) else {
+            eprintln!("skipped: the embedded engine did not create {}", db);
+            return;
+        };
+        let x = |sql: &str| eng.exec(sql).unwrap_or_else(|e| panic!("{}: {}", sql, e));
+        x("CREATE TABLE H (ID INTEGER NOT NULL, S VARCHAR(200), N NUMERIC(12,2), L VARCHAR(8000) CHARACTER SET OCTETS)");
+        x("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 1500) DO BEGIN \
+           INSERT INTO H VALUES (:I, RPAD('row ' || :I, MOD(:I, 150) + 5, 'x'), :I * 1.25, \
+             IIF(MOD(:I, 100) = 0, GEN_UUID() || GEN_UUID() || RPAD(CAST(GEN_UUID() AS VARCHAR(16) CHARACTER SET OCTETS), 6000, GEN_UUID()), NULL)); \
+           I = I + 1; END END");
+        x("ALTER TABLE H ADD D DATE DEFAULT '2026-12-13'");
+        x("UPDATE H SET S = S || '!', D = '2001-02-03' WHERE MOD(ID, 3) = 0");
+        x("INSERT INTO H (ID, S) SELECT ID + 10000, 'second format ' || ID FROM H WHERE ID <= 200");
+        x("ALTER TABLE H ADD B BIGINT, ALTER COLUMN S TYPE VARCHAR(300)");
+        x("UPDATE H SET N = N + 1, B = ID * 1000000007 WHERE MOD(ID, 5) = 0");
+        x("UPDATE H SET S = 'twice' WHERE MOD(ID, 15) = 0");
+        x("DELETE FROM H WHERE MOD(ID, 7) = 0");
+        x("INSERT INTO H (ID, S, B) VALUES (-1, 'third format', -5)");
+        // a change that is undone: its versions are on the pages, dead
+        assert!(eng
+            .exec("EXECUTE BLOCK AS DECLARE Z INTEGER; BEGIN UPDATE H SET S = 'undone' WHERE ID BETWEEN 100 AND 140; \
+                   DELETE FROM H WHERE ID BETWEEN 150 AND 160; Z = 1 / 0; END")
+            .is_err());
+        eng.eval("(SELECT RDB$RELATION_ID FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'H')").unwrap().unwrap().trim().parse().unwrap()
+    };
+    let scan = cxx::call_text("live.records", &[&db, &rel.to_string()]).expect("live.records");
+    let (img, ps) = image(&db);
+    let formats = ods::format::relation_formats(&img, ps, rel);
+    assert!(formats.len() >= 3, "{} formats", formats.len());
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).unwrap();
+    let tips = ods::TipChain::read(&img, ps).unwrap();
+    let rust: Vec<String> = ods::visible_rows(&img, ps, rel, descs, &tips)
+        .iter()
+        .map(|r| format!("{}:{}:{}:{}", r.recno, r.txn, r.format, hex(&r.image)))
+        .collect();
+    let cpp: Vec<&str> = scan.lines().collect();
+    let by_format = |f: &str| cpp.iter().filter(|l| l.split(':').nth(2) == Some(f)).count();
+    eprintln!(
+        "the_engines_table_scan_against_visible_rows: {} records (engine) / {} (rust); formats 1:{} 2:{} 3:{}",
+        cpp.len(), rust.len(), by_format("1"), by_format("2"), by_format("3")
+    );
+    assert!(cpp.len() > 1000);
+    let mut diffs = Vec::new();
+    for (i, (c, r)) in cpp.iter().zip(rust.iter()).enumerate() {
+        if *c != r.as_str() && diffs.len() < 5 {
+            diffs.push(format!("row {}:\n   c++:  {}\n   rust: {}", i, &c[..c.len().min(160)], &r[..r.len().min(160)]));
+        }
+    }
+    assert!(diffs.is_empty() && cpp.len() == rust.len(), "{} vs {} records\n{}", cpp.len(), rust.len(), diffs.join("\n"));
+    for f in ["1", "2", "3"] {
+        assert!(by_format(f) > 0, "no record of format {} was scanned", f);
+    }
+    let _ = std::fs::remove_file(&db);
+}

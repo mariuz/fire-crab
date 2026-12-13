@@ -194,8 +194,14 @@ debugger, a sanitizer or a wrapped symbol can reach.
 
 Shipped (`cpp/internal/live.cpp`): `live.data_pages` (`DPM_data_pages`),
 `live.btr_keys` (every leaf entry of an index, read through `CCH` and
-`IndexNode`, in `BTR_selectivity`'s walk) and `live.plan` (the optimizer's
-plan, plain or explained). **`tests/live.rs`** runs them against the Rust
+`IndexNode`, in `BTR_selectivity`'s walk), `live.plan` (the optimizer's
+plan, plain or explained) and `live.records` - the engine's own table
+scan (`VIO_next_record`: `DPM_next`, the version chase, `VIO_data`) over
+a `record_param` the snippet builds, one line a record with its number,
+transaction, format and bytes. `tests/live.rs` holds it against
+`tra::visible_rows` over a table with three formats, delta back
+versions, deleted rows, fragmented rows and an undone statement: 1458
+records, the same bytes. **`tests/live.rs`** runs them against the Rust
 readers of the same file: 12000 leaf entries over four indexes agree
 entry for entry, and the page count agreed only after
 `pointer::relation_primary_data_pages` was written - the engine counts 30
@@ -309,13 +315,24 @@ the engine's own BUGCHECK) and the control: `FC_HYBRID=off` in the
 environment runs the C++ throughout. `FC_HYBRID_LOG=<file>` receives the
 call counts.
 
-Replaced today: `Jrd::Compressor::unpack` by `ods::sqz::unpack_into` -
-every record the engine reads, of every table and system table, is
-decompressed by Rust. `qa/serve-real-hybrid.sh` (8 cells): a workload
-prints the same bytes with Rust and with C++, the counter shows tens of
-thousands of Rust calls and no fallback, `gfix -v -full` is clean, each
-side reads the other's database, and a backup taken on the hybrid
-restores on the C++.
+Replaced today:
+
+| C++ function | Rust | what then runs on Rust |
+|---|---|---|
+| `Jrd::Compressor::unpack` | `ods::sqz::unpack_into` | every record the engine reads, of every table and system table |
+| `Jrd::Difference::make`, `makeNoDiff` | `ods::tra::make_differences`, `make_no_differences` | the back version every UPDATE stores |
+| `Jrd::Difference::apply` | `ods::tra::apply_differences_into` | every older version a snapshot reads back |
+
+`Difference` is a class; its only member is the 1024-byte buffer, so
+`this` is the address of the differences and the wrappers take it as a
+plain pointer.
+
+`qa/serve-real-hybrid.sh` (10 cells): a workload - inserts, updates,
+deletes, and a snapshot that must read the versions from before two
+autonomous updates - prints the same bytes with Rust and with C++; the
+counters show the Rust calls of each function and no fallback;
+`gfix -v -full` is clean; each side reads the other's database; and a
+backup taken on the hybrid restores on the C++.
 
 The rule for the next ones, and the list, are in
 [cross-engine-roadmap.md](cross-engine-roadmap.md) (route R2).

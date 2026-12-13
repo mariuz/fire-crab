@@ -46,12 +46,12 @@ right-hand columns are the bridges' state TODAY and the next step.
 
 | Firebird module | conv | C++ in Rust | Rust in C++ |
 |---|---|---|---|
-| `sqz.cpp` record compression, differences | `ods::sqz`, `ods::tra` | **L3 done**: `sqz.pack/unpack/store`, `diff.make/apply` - byte-identical | **R2 done**: `Compressor::unpack`. Next: the `Compressor` constructor + `pack` (a class - state its layout), `Difference::apply/make` |
+| `sqz.cpp` record compression, differences | `ods::sqz`, `ods::tra` | **L3 done**: `sqz.pack/unpack/store`, `diff.make/apply` - byte-identical both ways | **R2 done**: `Compressor::unpack`, `Difference::apply`, `Difference::make`, `Difference::makeNoDiff`. Next: the `Compressor` constructor + `pack` (a class with state - state its layout) |
 | `ods.h`, `ods.cpp`, `pag.cpp` page layouts, PIP, header | `ods::{pages,header,pip}`, `pio` | L4: `PAG_*` under `Live` (next: header/PIP fields beside `ods::header`) | R2: `PAG_header` readers are static inside `pag.cpp`; candidates are the `Ods::` helpers (`bytesBitPIP`, `maxRecsPerDP`) |
-| `dpm.epp` data-page manager | `ods::{pointer,data,dml}` | **L4 done**: `DPM_data_pages`. Next L5: `DPM_get` / `DPM_next` over an `rpb` beside `data::` record walks; `DPM_store` beside `dml::insert_record` | R2 after L5: `DPM_data_pages`, then record fetch |
+| `dpm.epp` data-page manager | `ods::{pointer,data,dml}` | **L4 done**: `DPM_data_pages`. **L5 first step done**: `live.records` - `DPM_next` + the version chase + `VIO_data` over a `record_param` the snippet builds, against `tra::visible_rows`. Next: `DPM_store` beside `dml::insert_record` | R2 after that: `DPM_data_pages`, then record fetch |
 | `btr.cpp`, `btn.cpp`, `idx.cpp` B-tree | `ods::{btr,btw}` | **L4 done**: every leaf entry through CCH + `IndexNode`. Next: `BTR_key` / `BTR_make_key` beside `btw::build_index_key`; `IndexNode::writeNode` beside the node encoder | R2: `IndexNode::readNode/writeNode` (plain struct), `BTR_key` compression (`compress`, static - needs a hook in the source or a wrapped caller) |
 | `cch.cpp` page cache, `sdw.cpp` shadows | `cch` | L4: fetch/release is what `live.btr_keys` rides on. Next: precedence graph (`CCH_precedence`) beside `cch`'s | R2 is deep here (latches, AST); route is R4 |
-| `vio.cpp` record versions, `GarbageCollector`, sweep | `ods::{tra,gc}` | L5: `VIO_chase_record_version`, `VIO_garbage_collect` over a built `rpb` | R2 after L5 |
+| `vio.cpp` record versions, `GarbageCollector`, sweep | `ods::{tra,gc}` | **L5 first step done** (`live.records`: `VIO_next_record`, every visible version through its deltas and fragments). Next: `VIO_garbage_collect` beside `gc::` | R2: the version chase needs `jrd_tra` state - after the `TPC_*` lookups |
 | `tra.cpp`, `tpc.cpp` transactions, TIP cache | `ods::{tra,tip}` | L4: `TRA_get_state`, `TPC_snapshot_state` beside `tip::` | R2: `TPC_*` state lookups |
 | `lck.cpp`, `src/lock/lock.cpp` lock manager | `lck` | L4: `LCK_lock` on a scratch lock; the lock table print beside `lck`'s policy | R2 no (shared memory protocol); R4 |
 | `nbak.cpp` backup state, delta | `ods::delta` | L4: `BackupManager` state beside `delta::` | R2: delta page lookup |
@@ -100,12 +100,12 @@ right-hand columns are the bridges' state TODAY and the next step.
 
 ## Order of work
 
-1. **L5 fixtures** (`fccxx::Live`): build an `rpb` and fetch a record
-   (`DPM_get`, `VIO_get`), compile and run a BLR request, make a `Record`
-   from descriptors. Unlocks DPM, VIO, BTR key building, the executor and
+1. **L5 fixtures** (`fccxx::Live`): an `rpb` scanning a relation is done
+   (`live.records`); next compile and run a BLR request, make a `Record`
+   from descriptors, store through `DPM_store`. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`
-   arithmetic, `Compressor` pack, `Difference`, `IndexNode` - each a line
+   arithmetic, `Compressor` pack, `IndexNode` (`Difference` is done) - each a line
    in `crates/hybrid` and a cell in `qa/serve-real-hybrid.sh`; then run
    the upstream QA suite (`extern/firebird-qa`) against the hybrid root.
 3. **R3 auth**: SRP server + client + user management as a Rust plugin.
