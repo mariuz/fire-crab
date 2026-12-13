@@ -50,3 +50,33 @@ FC_CXX_INTERNAL_SNIPPET(btn_prefix, "btn.prefix")
 	const std::string p = fccxx::unhex(fccxx::need(a, 0)), k = fccxx::unhex(fccxx::need(a, 1));
 	return std::to_string(IndexNode::computePrefix((const UCHAR*) p.data(), (USHORT) p.size(), (const UCHAR*) k.data(), (USHORT) k.size()));
 }
+
+// -> "nodePointer,prefix,length,offset,data,sizeof" of IndexJumpNode
+FC_CXX_INTERNAL_SNIPPET(btn_jump_layout, "btn.jump_layout")
+{
+	(void) a;
+	return std::to_string(offsetof(IndexJumpNode, nodePointer)) + "," + std::to_string(offsetof(IndexJumpNode, prefix)) + "," +
+		std::to_string(offsetof(IndexJumpNode, length)) + "," + std::to_string(offsetof(IndexJumpNode, offset)) + "," +
+		std::to_string(offsetof(IndexJumpNode, data)) + "," + std::to_string(sizeof(IndexJumpNode));
+}
+
+// prefix, key data (hex), offset
+//   -> "<getJumpNodeSize>:<the jump node as writeJumpNode lays it down, hex>:<prefix,length,offset,end as readJumpNode reads it back>"
+FC_CXX_INTERNAL_SNIPPET(btn_jump, "btn.jump")
+{
+	std::string data = fccxx::unhex(fccxx::need(a, 1));
+	IndexJumpNode jump;
+	jump.prefix = (USHORT) fccxx::need_int(a, 0);
+	jump.length = (USHORT) data.size();
+	jump.offset = (USHORT) fccxx::need_int(a, 2);
+	jump.data = (UCHAR*) data.data();
+	std::string page(data.size() + 64, '\xEE');
+	const USHORT size = jump.getJumpNodeSize();
+	const UCHAR* const end = jump.writeJumpNode((UCHAR*) page.data());
+	const size_t written = end - (const UCHAR*) page.data();
+	IndexJumpNode back;
+	const UCHAR* const read_end = back.readJumpNode((UCHAR*) page.data());
+	return std::to_string(size) + ":" + fccxx::hex(page.substr(0, written)) + ":" +
+		std::to_string(back.prefix) + "," + std::to_string(back.length) + "," + std::to_string(back.offset) + "," +
+		std::to_string(read_end - (const UCHAR*) page.data());
+}

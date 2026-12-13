@@ -322,8 +322,8 @@ Replaced today:
 | `Jrd::Compressor::unpack` | `ods::sqz::unpack_into` | every record the engine reads, of every table and system table |
 | `Jrd::Difference::make`, `makeNoDiff` | `ods::tra::make_differences`, `make_no_differences` | the back version every UPDATE stores |
 | `Jrd::Difference::apply` | `ods::tra::apply_differences_into` | every older version a snapshot reads back |
-
 | `Jrd::IndexNode::writeNode`, `getNodeSize`, `computePrefix` | `ods::btr::node_header`, `compute_prefix` | every index entry the engine inserts, splits or rebuilds |
+| `Jrd::IndexJumpNode::readJumpNode`, `writeJumpNode`, `getJumpNodeSize` | `ods::btr::read_jump_header`, `jump_node_header`, `jump_node_size` | every jump table the engine reads on a lookup and rewrites on an insert |
 
 `Difference` is a class; its only member is the 1024-byte buffer, so
 `this` is the address of the differences and the wrappers take it as a
@@ -331,8 +331,23 @@ plain pointer. `IndexNode` is a struct of eight fields that the Rust side
 states with `#[repr(C)]`; the snippet `btn.layout` prints the engine
 compiler's offsets and `tests/internal.rs` holds them, so a layout
 change in the source fails a test instead of corrupting an index.
+`IndexJumpNode` is held the same way by `btn.jump_layout`.
 
-`qa/serve-real-hybrid.sh` (13 cells): a workload - inserts, updates,
+The jump TABLE of a page is `generate_jump_nodes`, static in `btr.cpp`,
+so it has no symbol to wrap and no snippet can call it. It is compared
+through its output instead: rows keyed in rising order make
+`insert_node` regenerate the whole table at every interval, so on a leaf
+that has not split the bytes on the page are that function's result.
+`tests/live.rs` `the_engines_jump_tables_against_the_rust_generator`
+builds eight such indexes (integers, BIGINT, strings, timestamps,
+doubles, duplicates) with the engine and regenerates each table with
+`ods::btr::JumpTable` - byte-identical. Pages of split trees and of
+`fast_load` builds lay their tables out their own way; for those
+`btr::check_jump_table` checks what the engine's `find_node` relies on
+(each entry points at a node and holds the bytes it shares with its
+predecessor).
+
+`qa/serve-real-hybrid.sh` (16 cells): a workload - inserts, updates,
 deletes, and a snapshot that must read the versions from before two
 autonomous updates - prints the same bytes with Rust and with C++; the
 counters show the Rust calls of each function and no fallback;

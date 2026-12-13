@@ -139,7 +139,11 @@ pub struct BtreePage<'a> {
     pub index_id: u8,
     /// 0 = leaf
     pub level: u8,
+    /// btr_jump_interval: the distance between jump nodes
+    pub jump_interval: u16,
     pub jump_size: u16,
+    /// btr_jump_count: entries in the jump table
+    pub jump_count: u8,
     page: &'a [u8],
 }
 
@@ -159,7 +163,9 @@ impl<'a> BtreePage<'a> {
             length: u16_at(page, 30),       // btr_length @30
             index_id: page[32],             // btr_id @32
             level: page[33],                // btr_level @33
+            jump_interval: u16_at(page, 34), // btr_jump_interval @34
             jump_size: u16_at(page, 36),    // btr_jump_size @36
+            jump_count: page[38],           // btr_jump_count @38
             page,
         })
     }
@@ -295,6 +301,279 @@ pub fn node_header(
 /// shares with the one before it.
 pub fn compute_prefix(prev: &[u8], key: &[u8]) -> usize {
     prev.iter().zip(key.iter()).take_while(|(a, b)| a == b).count()
+}
+
+/// `IndexJumpNode::getJumpNodeSize` (btn.cpp:126): prefix and length
+/// as 7-bit groups, the offset always two bytes (it is not known when
+/// the size is asked for), then the data. The three-byte arm for a
+/// value above 14 bits is the engine's, though its writer never emits
+/// a third byte.
+pub fn jump_node_size(prefix: u16, length: u16) -> usize {
+    let var = |n: u16| if n & 0xC000 != 0 { 3 } else if n & 0xFF80 != 0 { 2 } else { 1 };
+    var(prefix) + var(length) + 2 + length as usize
+}
+
+/// `IndexJumpNode::writeJumpNode` (btn.cpp:345), the header part:
+/// prefix and length in at most two bytes each (14 bits), then the
+/// offset as a little-endian short. The data follows it on the page.
+pub fn jump_node_header(prefix: u16, length: u16, offset: u16) -> ([u8; 6], usize) {
+    let mut out = [0u8; 6];
+    let mut n = 0;
+    for v in [prefix, length] {
+        let low = (v & 0x7F) as u8;
+        let high = v >> 7;
+        if high > 0 {
+            out[n] = low | 0x80;
+            out[n + 1] = (high & 0x7F) as u8;
+            n += 2;
+        } else {
+            out[n] = low;
+            n += 1;
+        }
+    }
+    out[n..n + 2].copy_from_slice(&offset.to_le_bytes());
+    (out, n + 2)
+}
+
+/// One entry of a page's jump table, as `IndexJumpNode::readJumpNode`
+/// (btn.cpp:303) reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JumpNode {
+    /// bytes shared with the previous jump node's key
+    pub prefix: u16,
+    /// bytes of key data stored here
+    pub length: u16,
+    /// page offset of the node this entry jumps to
+    pub offset: u16,
+    pub data_at: usize,
+    pub next_at: usize,
+}
+
+pub fn read_jump_node(page: &[u8], at: usize) -> Option<JumpNode> {
+    let (prefix, length, offset, n) = read_jump_header_at(page, at)?;
+    let data_at = at + n;
+    if data_at + length as usize > page.len() {
+        return None;
+    }
+    Some(JumpNode { prefix, length, offset, data_at, next_at: data_at + length as usize })
+}
+
+fn read_jump_header_at(page: &[u8], at: usize) -> Option<(u16, u16, u16, usize)> {
+    let mut p = at;
+    let var = |p: &mut usize| -> Option<u16> {
+        let b = *page.get(*p)?;
+        *p += 1;
+        let mut v = (b & 0x7F) as u16;
+        if b & 0x80 != 0 {
+            let b = *page.get(*p)?;
+            *p += 1;
+            v |= ((b & 0x7F) as u16) << 7;
+        }
+        Some(v)
+    };
+    let prefix = var(&mut p)?;
+    let length = var(&mut p)?;
+    let offset = u16::from_le_bytes([*page.get(p)?, *page.get(p + 1)?]);
+    Some((prefix, length, offset, p + 2 - at))
+}
+
+/// A jump node's header alone - (prefix, length, offset) from its (at
+/// most six) bytes, for a caller that holds the data elsewhere.
+pub fn read_jump_header(head: &[u8; 6]) -> (u16, u16, u16) {
+    let (prefix, length, offset, _) = read_jump_header_at(head, 0).expect("six bytes hold any jump node header");
+    (prefix, length, offset)
+}
+
+/// The distance between two jump nodes on a page, chosen once when an
+/// index is built and stored on every page of it (`format_first_leaf`,
+/// btr.cpp:6184): 512 plus sixteen per whole square root of the key
+/// length the build was given.
+pub fn jump_interval(key_length: u16) -> u16 {
+    512 + ((key_length as f32).sqrt() as u16) * 16
+}
+
+/// The key length an index build hands to `format_first_leaf`
+/// (idx.cpp:1185): `BTR_key_length` (btr.cpp:2320) plus the one-byte
+/// NULL indicator of a single-segment ascending index, rounded up to
+/// eight. `segs` is (itype, field length in bytes) per segment, the
+/// length without a VARCHAR's two count bytes; it only matters for the
+/// string types. A collation that is not one of the engine's built-in
+/// ones can make its keys longer than the field (`INTL_key_length`);
+/// that growth is not modelled, so such an index gets a slightly
+/// smaller interval than the engine would choose.
+pub fn build_key_length(segs: &[(u16, u16)], descending: bool) -> u16 {
+    let prefix = descending as u32;
+    let seg = |itype: u16, field: u16| -> u32 {
+        match itype {
+            0 => 8,       // idx_numeric: a double
+            5 | 6 | 11 => 4, // date, time, time with zone
+            7 | 12 => 8,  // timestamp, with zone
+            8 => 10,      // idx_numeric2: INT64_KEY_LENGTH
+            9 => 1,       // boolean
+            10 => 17,     // DECFLOAT
+            13 => 19,     // INT128
+            _ => field as u32,
+        }
+    };
+    let length = if segs.len() == 1 {
+        seg(segs[0].0, segs[0].1) + prefix
+    } else {
+        // STUFF_COUNT 4: each segment in groups of four with a marker byte
+        segs.iter().map(|&(t, f)| (seg(t, f) + prefix).div_ceil(4) * 5).sum()
+    };
+    let null_ind = (!descending && segs.len() == 1) as u32;
+    ((length + null_ind).div_ceil(8) * 8).min(u16::MAX as u32) as u16
+}
+
+/// One jump node of a page being written: the node it points at, as an
+/// offset from the first node, and the key bytes it stores.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpEntry {
+    pub node: usize,
+    pub prefix: u16,
+    pub data: Vec<u8>,
+}
+
+/// The jump table of a page, built node by node as the engine's
+/// `generate_jump_nodes` (btr.cpp:6750) does it without a split in
+/// progress: a node that starts beyond the next interval mark gets a
+/// jump node holding the part of its key it shares with its
+/// predecessor (its own prefix bytes), compressed against the previous
+/// jump node's key; the mark then moves on by one interval.
+#[derive(Debug, Clone)]
+pub struct JumpTable {
+    interval: usize,
+    mark: usize,
+    key: Vec<u8>,
+    pub entries: Vec<JumpEntry>,
+    /// bytes the table takes on the page
+    pub size: usize,
+}
+
+impl JumpTable {
+    pub fn new(interval: u16) -> JumpTable {
+        JumpTable { interval: interval as usize, mark: interval as usize, key: Vec::new(), entries: Vec::new(), size: 0 }
+    }
+
+    /// What the node at `node` (offset from the first node), whose key
+    /// begins with the `shared` bytes it has in common with the node
+    /// before it, would add to the table: (prefix, bytes) or None.
+    pub fn would_add(&self, node: usize, shared: &[u8]) -> Option<(u16, usize)> {
+        if self.interval == 0 || node <= self.mark {
+            return None;
+        }
+        let p = compute_prefix(&self.key, shared);
+        Some((p as u16, jump_node_size(p as u16, (shared.len() - p) as u16)))
+    }
+
+    /// Offer a node that is not the page's terminator.
+    pub fn node(&mut self, node: usize, shared: &[u8]) {
+        let Some((p, bytes)) = self.would_add(node, shared) else {
+            return;
+        };
+        self.entries.push(JumpEntry { node, prefix: p, data: shared[p as usize..].to_vec() });
+        self.key.clear();
+        self.key.extend_from_slice(shared);
+        self.mark += self.interval;
+        self.size += bytes;
+    }
+
+    /// The table's bytes for a page whose first node will sit at
+    /// `first_node` (`BTR_SIZE` plus this table's size).
+    pub fn encode(&self, first_node: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.size);
+        for e in &self.entries {
+            let (head, n) = jump_node_header(e.prefix, e.data.len() as u16, (first_node + e.node) as u16);
+            out.extend_from_slice(&head[..n]);
+            out.extend_from_slice(&e.data);
+        }
+        out
+    }
+}
+
+/// What a page's jump table is and what [JumpTable] makes of the same
+/// nodes: (the table's bytes on the page, the bytes regenerated, the
+/// number of entries regenerated). Equal for a page whose table the
+/// engine generated whole (`generate_jump_nodes`); a test compares
+/// them over the engine's own pages.
+pub fn regenerate_jump_table(bp: &BtreePage) -> Option<(Vec<u8>, Vec<u8>, usize)> {
+    let bytes = bp.bytes();
+    let first = bp.first_node();
+    let mut table = JumpTable::new(bp.jump_interval);
+    let mut key: Vec<u8> = Vec::new();
+    let mut at = first;
+    loop {
+        let n = read_node(bytes, at, bp.level == 0)?;
+        if n.is_end_level || n.is_end_bucket {
+            break;
+        }
+        // the bytes shared with the previous node are still in `key`
+        table.node(at - first, key.get(..n.prefix as usize)?);
+        key.truncate(n.prefix as usize);
+        key.extend_from_slice(bytes.get(n.data_at..n.data_at + n.length as usize)?);
+        at = n.next_at;
+    }
+    // laid out where the page's own table is, whatever size that has
+    Some((bytes.get(BTR_NODES_OFFSET..first)?.to_vec(), table.encode(first), table.entries.len()))
+}
+
+/// Check a page's jump table against its nodes, the way the engine
+/// uses it (`find_node`, btr.cpp:5818): every entry points at the start
+/// of a node (never the end-of-level marker), the entries are in page order,
+/// and an entry's key - its data after the first `prefix` bytes of the
+/// previous entry's key - is exactly the bytes its node shares with the
+/// node before it. Ok(entries) or what is wrong.
+pub fn check_jump_table(bp: &BtreePage) -> Result<usize, String> {
+    let bytes = bp.bytes();
+    let first = bp.first_node();
+    // every node's offset, with the bytes it shares with its predecessor
+    let mut shared: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
+    let mut key: Vec<u8> = Vec::new();
+    let mut at = first;
+    loop {
+        let n = read_node(bytes, at, bp.level == 0).ok_or("a node does not decode")?;
+        if n.is_end_level {
+            break;
+        }
+        if n.is_end_bucket {
+            // a split leaves a jump node on the marker it wrote (the node
+            // generate_jump_nodes was told to break the page at)
+            shared.insert(at, key.get(..n.prefix as usize).ok_or("the end marker's prefix is longer than the key before it")?.to_vec());
+            break;
+        }
+        shared.insert(at, key.get(..n.prefix as usize).ok_or("a node's prefix is longer than the key before it")?.to_vec());
+        key.truncate(n.prefix as usize);
+        key.extend_from_slice(bytes.get(n.data_at..n.data_at + n.length as usize).ok_or("a node runs off the page")?);
+        at = n.next_at;
+    }
+    let mut jump_key: Vec<u8> = Vec::new();
+    let mut p = BTR_NODES_OFFSET;
+    let mut last = 0usize;
+    for i in 0..bp.jump_count as usize {
+        let j = read_jump_node(bytes, p).ok_or(format!("jump node {} does not decode", i))?;
+        if j.prefix as usize > jump_key.len() {
+            return Err(format!("jump node {}: prefix {} of a {}-byte key", i, j.prefix, jump_key.len()));
+        }
+        jump_key.truncate(j.prefix as usize);
+        jump_key.extend_from_slice(&bytes[j.data_at..j.next_at]);
+        let off = j.offset as usize;
+        if off <= last {
+            return Err(format!("jump node {}: offset {} not after {}", i, off, last));
+        }
+        last = off;
+        match shared.get(&off) {
+            None => return Err(format!("jump node {}: offset {} is not the start of a node", i, off)),
+            Some(s) if *s != jump_key => {
+                return Err(format!("jump node {}: key of {} bytes, its node shares {} with the one before", i, jump_key.len(), s.len()))
+            }
+            _ => {}
+        }
+        p = j.next_at;
+    }
+    if p != first {
+        return Err(format!("the jump table ends at {}, the nodes begin at {}", p, first));
+    }
+    Ok(bp.jump_count as usize)
 }
 
 /// Port of `IndexNode::readNode` (btn.h:111): decode the node at
@@ -749,7 +1028,7 @@ mod tests {
         file[entry_at + 8..entry_at + 12].copy_from_slice(&2u32.to_le_bytes());
         file[entry_at + 20] = IRT_NORMAL;
         let mut file = crate::Image::from_bytes(&file, page_size);
-        crate::btw::write_empty_root(&mut file, page_size, 2, rel, 0).unwrap();
+        crate::btw::write_empty_root(&mut file, page_size, 2, rel, 0, 0).unwrap();
 
         let key = |n: u8| vec![0xC0, n];
         for (n, recno) in [(1u8, 10u64), (3, 30), (5, 50), (3, 31), (7, 70)] {
@@ -775,6 +1054,61 @@ mod tests {
         assert_eq!(all.first().map(|(_, r)| *r), Some(10));
     }
 
+    /// A page the writer fills carries the JUMP TABLE the engine would
+    /// generate over its nodes: an entry for each node that starts past
+    /// the next interval mark, holding the bytes that node shares with
+    /// its predecessor. The table is checked the way the engine reads
+    /// it, the lookups still find every key behind it, and a second
+    /// generation over the page's nodes gives the same bytes.
+    #[test]
+    fn the_writer_lays_a_jump_table_over_its_nodes() {
+        let page_size = 8192usize;
+        let rel = 128u16;
+        let mut file = vec![0u8; page_size * 8];
+        file[page_size] = PageType::IndexRoot as u8;
+        file[page_size + 16..page_size + 18].copy_from_slice(&rel.to_le_bytes());
+        file[page_size + 18..page_size + 20].copy_from_slice(&1u16.to_le_bytes());
+        let entry_at = page_size + 24;
+        file[entry_at + 8..entry_at + 12].copy_from_slice(&2u32.to_le_bytes());
+        file[entry_at + 20] = IRT_NORMAL;
+        let mut file = crate::Image::from_bytes(&file, page_size);
+        let interval = jump_interval(build_key_length(&[(1, 12)], false));
+        assert_eq!(interval, 576); // 12 + the NULL byte, rounded to 16: 512 + 4 * 16
+        crate::btw::write_empty_root(&mut file, page_size, 2, rel, 0, interval).unwrap();
+        let key = |n: u32| format!("key {:05}", n * 7).into_bytes();
+        // out of order, so the table is regenerated over a changing page
+        for i in 0..1100u32 {
+            let n = (i * 263) % 1100;
+            crate::btw::insert_index_entry(&mut file, page_size, rel, 0, &key(n), n as u64, false, false).unwrap();
+        }
+        let page = crate::page_at(&file, page_size, 2).unwrap();
+        let bp = BtreePage::decode(page).unwrap();
+        assert_eq!((bp.level, bp.sibling), (0, 0), "still one leaf");
+        assert_eq!(bp.jump_interval, 576);
+        let count = check_jump_table(&bp).unwrap();
+        assert_eq!(count, bp.jump_count as usize);
+        // one a full interval of nodes, none for the first
+        assert_eq!(count, (bp.length as usize - bp.first_node() - 1) / 576, "{} bytes of nodes", bp.length as usize - bp.first_node());
+        assert!(count >= 5);
+        let first = read_jump_node(page, BTR_NODES_OFFSET).unwrap();
+        assert!(first.offset as usize > bp.first_node() + 576);
+        let (on_page, again, n) = regenerate_jump_table(&bp).unwrap();
+        assert_eq!((on_page, n), (again, count));
+        for n in [0u32, 1, 550, 1099] {
+            assert_eq!(recnos_of(lookup_key(&file, page_size, rel, 0, &key(n), false)), vec![n as u64]);
+        }
+        assert_eq!(walk_index_leaves(&file, page_size, rel, 0).unwrap().len(), 1100);
+
+        // the codec itself: sizes, both forms of prefix and length
+        assert_eq!(jump_node_size(0, 0), 4);
+        assert_eq!(jump_node_size(127, 127), 4 + 127);
+        assert_eq!(jump_node_size(128, 128), 6 + 128);
+        assert_eq!(jump_node_size(0x4000, 0), 6); // the engine's size counts a byte its writer never emits
+        let (head, len) = jump_node_header(300, 5, 0x1234);
+        assert_eq!(&head[..len], &[0xAC, 0x02, 0x05, 0x34, 0x12]);
+        assert_eq!(read_jump_header(&head), (300, 5, 0x1234));
+    }
+
     /// The RANGE half, on the same writer-built tree: each bound is
     /// optional and each carries its own inclusivity, which is exactly
     /// where an off-by-one row lives.
@@ -790,7 +1124,7 @@ mod tests {
         file[entry_at + 8..entry_at + 12].copy_from_slice(&2u32.to_le_bytes());
         file[entry_at + 20] = IRT_NORMAL;
         let mut file = crate::Image::from_bytes(&file, page_size);
-        crate::btw::write_empty_root(&mut file, page_size, 2, rel, 0).unwrap();
+        crate::btw::write_empty_root(&mut file, page_size, 2, rel, 0, 0).unwrap();
 
         let key = |n: u8| vec![0xC0, n];
         for n in [1u8, 3, 5, 7, 9] {

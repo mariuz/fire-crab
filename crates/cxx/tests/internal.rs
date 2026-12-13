@@ -256,3 +256,37 @@ fn index_nodes() {
     assert!(diffs.is_empty(), "cells differ\n{}", diffs.join("\n"));
     assert!(nodes >= 900);
 }
+
+/// The jump node codec: `IndexJumpNode::getJumpNodeSize`, `writeJumpNode`
+/// and `readJumpNode` against `btr::jump_node_size`, `jump_node_header`
+/// and `read_jump_node`, over every one- and two-byte form of prefix and
+/// length and offsets across a 32K page.
+#[test]
+fn index_jump_nodes() {
+    if !cxx::internal() {
+        return;
+    }
+    // the layout crates/hybrid states IndexJumpNode with
+    assert_eq!(text(cxx::call("btn.jump_layout", &[])), "0,8,10,12,16,24", "IndexJumpNode's layout moved: crates/hybrid must follow");
+    let prefixes = [0u16, 1, 127, 128, 129, 300, 16_383];
+    let lengths = [0usize, 1, 2, 127, 128, 129, 500, 4000];
+    let offsets = [0u16, 39, 255, 256, 4095, 8191, 16_384, 32_767, 65_535];
+    let (mut ran, mut diffs) = (0usize, Vec::new());
+    for (i, &prefix) in prefixes.iter().enumerate() {
+        for (j, &len) in lengths.iter().enumerate() {
+            for &offset in &offsets {
+                let data: String = (0..len).map(|k| format!("{:02X}", (k * 7 + i + j) as u8)).collect();
+                let args = [prefix.to_string(), data, offset.to_string()];
+                let a: Vec<Option<&str>> = args.iter().map(|s| Some(s.as_str())).collect();
+                let (c, r) = (text(cxx::call("btn.jump", &a)), text(rust::call("btn.jump", &a)));
+                ran += 1;
+                if c != r && diffs.len() < 8 {
+                    diffs.push(format!("btn.jump({}, {} bytes, {})\n     c++:  {} ... {}\n     rust: {} ... {}", prefix, len, offset, &c[..c.len().min(24)], c.rsplit(':').next().unwrap(), &r[..r.len().min(24)], r.rsplit(':').next().unwrap()));
+                }
+            }
+        }
+    }
+    eprintln!("index_jump_nodes: {} jump nodes sized, written and read back", ran);
+    assert!(diffs.is_empty(), "cells differ\n{}", diffs.join("\n"));
+    assert!(ran >= 500);
+}

@@ -9700,7 +9700,23 @@ pub(crate) fn allocate_index_slot(
     crate::page_mut(file, page_size, root_page)
         .expect("index root page out of range")
         .fill(0);
-    btw::write_empty_root(file, page_size, root_page, rel, slot as u8)?;
+    // the jump interval the engine's build would pick for this key
+    // (format_first_leaf): from the segments' types and field lengths
+    let interval = {
+        let formats = crate::format::relation_formats(file, page_size, rel);
+        let descs = formats.iter().max_by_key(|(n, _)| *n).map(|(_, d)| d.as_slice()).unwrap_or(&[]);
+        let lens: Vec<(u16, u16)> = segs
+            .iter()
+            .map(|(field, itype, _)| {
+                let len = descs.get(*field as usize).map_or(8, |d| {
+                    if d.dtype == 3 { d.length.saturating_sub(2) } else { d.length } // dtype_varying
+                });
+                (*itype, len)
+            })
+            .collect();
+        crate::btr::jump_interval(crate::btr::build_key_length(&lens, iflags & btw::IRT_DESCENDING != 0))
+    };
+    btw::write_empty_root(file, page_size, root_page, rel, slot as u8, interval)?;
 
     // the index-root entry, its segment descriptors and the count are all
     // on the irt page

@@ -24,9 +24,9 @@
 //! exact varint layout - flags<<5 | recno low bits, 7-bit continuation
 //! at shifts 5/12/19/26/33, non-leaf varint page number, 14-bit prefix
 //! and length with the 0/1-length flag shortcuts), `btr_prefix_total`
-//! is the sum of prefixes, and the jump table is written EMPTY
-//! (jump_count 0/jump_size 0 - legal, the engine adds jumpers as it
-//! touches pages; readers position the first node at BTR_SIZE +
+//! is the sum of prefixes, and the jump table is the one the engine's
+//! `generate_jump_nodes` would lay over the same nodes at the page's
+//! `btr_jump_interval` (readers position the first node at BTR_SIZE +
 //! btr_jump_size).
 //!
 //! A full page splits exactly as `split_and_insert` does: the left
@@ -607,6 +607,9 @@ enum Terminator {
 
 struct PageContent {
     level: u8,
+    /// btr_jump_interval, carried from the page this content was read
+    /// from (or split off); 0 = unknown, the default is used
+    jump_interval: u16,
     sibling: u32,
     left_sibling: u32,
     nodes: Vec<BtNode>,
@@ -643,6 +646,7 @@ fn decode_content(bp: &BtreePage) -> Option<PageContent> {
     };
     Some(PageContent {
         level: bp.level,
+        jump_interval: bp.jump_interval,
         sibling: bp.sibling,
         left_sibling: bp.left_sibling,
         nodes,
@@ -664,7 +668,8 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 
 /// Re-encode a page canonically: prefix compression against each
 /// predecessor, END_BUCKET/END_LEVEL terminator, `btr_prefix_total`,
-/// `btr_length`, empty jump table. Err = does not fit.
+/// `btr_length`, and the jump table the engine would generate over
+/// these nodes. Err = does not fit.
 fn encode_page(
     file: &mut crate::Image,
     page_size: usize,
@@ -674,12 +679,17 @@ fn encode_page(
     c: &PageContent,
 ) -> Result<(), ()> {
     let leaf = c.level == 0;
+    // a page written before the interval was kept (or an empty root made
+    // without one) gets the smallest the engine uses
+    let interval = if c.jump_interval == 0 { DEFAULT_JUMP_INTERVAL } else { c.jump_interval };
+    let mut jumps = crate::btr::JumpTable::new(interval);
     let mut body: Vec<u8> = Vec::with_capacity(page_size);
     let mut prev: &[u8] = &[];
     let mut prefix_total: u64 = 0;
     for n in &c.nodes {
         let p = common_prefix(prev, &n.key);
         prefix_total += p as u64;
+        jumps.node(body.len(), &n.key[..p]);
         write_node(&mut body, leaf, false, p, &n.key[p..], n.recno, n.page);
         prev = &n.key;
     }
@@ -694,8 +704,9 @@ fn encode_page(
             write_node(&mut body, leaf, true, p, &n.key[p..], n.recno, n.page);
         }
     }
-    let total = BTR_NODES_OFFSET + body.len();
-    if total > page_size {
+    let first = BTR_NODES_OFFSET + jumps.size;
+    let total = first + body.len();
+    if total > page_size || jumps.entries.len() > u8::MAX as usize {
         return Err(());
     }
     let page = crate::page_mut(file, page_size, page_no).expect("encode_page: page out of range");
@@ -709,15 +720,19 @@ fn encode_page(
     page[30..32].copy_from_slice(&(total as u16).to_le_bytes());
     page[32] = index_id;
     page[33] = c.level;
-    // btr_jump_interval kept as the engine writes fresh pages; an
-    // EMPTY jump table (size 0, count 0) - readers start nodes at
-    // BTR_SIZE + jump_size and the engine re-jumps pages it touches
-    page[34..36].copy_from_slice(&0u16.to_le_bytes());
-    page[36..38].copy_from_slice(&0u16.to_le_bytes());
-    page[38] = 0;
-    page[BTR_NODES_OFFSET..total].copy_from_slice(&body);
+    // the jump table, as the engine's generate_jump_nodes lays it out:
+    // interval, size in bytes, count, then the entries before the nodes
+    page[34..36].copy_from_slice(&interval.to_le_bytes());
+    page[36..38].copy_from_slice(&(jumps.size as u16).to_le_bytes());
+    page[38] = jumps.entries.len() as u8;
+    page[BTR_NODES_OFFSET..first].copy_from_slice(&jumps.encode(first));
+    page[first..total].copy_from_slice(&body);
     Ok(())
 }
+
+/// The interval a page gets when none is known: the engine's for the
+/// shortest key (`jump_interval(0)`).
+const DEFAULT_JUMP_INTERVAL: u16 = 512;
 
 /// The (key, recno) node order: keys memcmp, duplicates by record
 /// number.
@@ -971,6 +986,7 @@ pub fn insert_index_entry_checked(
         let new_page = crate::dml::allocate_page(file, page_size)?;
         let right = PageContent {
             level: level_content.level,
+            jump_interval: level_content.jump_interval,
             sibling: level_content.sibling,
             left_sibling: level_page,
             nodes: right_nodes,
@@ -1014,6 +1030,7 @@ pub fn insert_index_entry_checked(
                 let new_root = crate::dml::allocate_page(file, page_size)?;
                 let rc = PageContent {
                     level: level_content.level + 1,
+                    jump_interval: level_content.jump_interval,
                     sibling: 0,
                     left_sibling: 0,
                     nodes: vec![
@@ -1079,6 +1096,11 @@ pub fn build_index_bulk(
     if sorted.is_empty() {
         return Ok(());
     }
+    // every page of the tree keeps the interval the empty root was given
+    let interval = match load_page(file, page_size, root_page).map(|p| p.jump_interval) {
+        Some(i) if i != 0 => i,
+        _ => DEFAULT_JUMP_INTERVAL,
+    };
     if unique || primary {
         for w in sorted.windows(2) {
             let (a, b) = (&w[0], &w[1]);
@@ -1102,8 +1124,10 @@ pub fn build_index_bulk(
         level: u8,
         nodes: &[BtNode],
         root_page: u32,
+        interval: u16,
     ) -> Result<Vec<BtNode>, String> {
         let leaf = level == 0;
+        let mut jumps = crate::btr::JumpTable::new(interval);
         let cap = page_size - BTR_NODES_OFFSET - 1; // the END_LEVEL byte
         let mut pages: Vec<(u32, PageContent)> = Vec::new();
         let mut cur: Vec<BtNode> = Vec::new();
@@ -1115,26 +1139,30 @@ pub fn build_index_bulk(
             scratch.clear();
             write_node(&mut scratch, leaf, false, p, &n.key[p..], n.recno, n.page);
             // the node, and room for it again as the END_BUCKET it would
-            // become (its own prefix against the last key)
-            if !cur.is_empty() && body + 2 * scratch.len() + 2 > cap {
+            // become (its own prefix against the last key), and for the
+            // jump node it may add to the table
+            let jump = jumps.would_add(body, &n.key[..p]).map_or(0, |(_, bytes)| bytes);
+            if !cur.is_empty() && body + 2 * scratch.len() + 2 + jumps.size + jump > cap {
                 let page_no = crate::dml::allocate_page(file, page_size)?;
                 pages.push((
                     page_no,
-                    PageContent { level, sibling: 0, left_sibling: 0, nodes: std::mem::take(&mut cur), term: Terminator::Bucket(n.clone()) },
+                    PageContent { level, jump_interval: interval, sibling: 0, left_sibling: 0, nodes: std::mem::take(&mut cur), term: Terminator::Bucket(n.clone()) },
                 ));
+                jumps = crate::btr::JumpTable::new(interval);
                 body = 0;
                 prev = &[];
                 let p = common_prefix(prev, &n.key);
                 scratch.clear();
                 write_node(&mut scratch, leaf, false, p, &n.key[p..], n.recno, n.page);
             }
+            jumps.node(body, &n.key[..p]);
             body += scratch.len();
             cur.push(n.clone());
             prev = &n.key;
         }
         // the rightmost page of the level: the root page when it is alone
         let last_no = if pages.is_empty() { root_page } else { crate::dml::allocate_page(file, page_size)? };
-        pages.push((last_no, PageContent { level, sibling: 0, left_sibling: 0, nodes: cur, term: Terminator::Level }));
+        pages.push((last_no, PageContent { level, jump_interval: interval, sibling: 0, left_sibling: 0, nodes: cur, term: Terminator::Level }));
         // link and write
         let numbers: Vec<u32> = pages.iter().map(|(no, _)| *no).collect();
         let mut firsts = Vec::with_capacity(pages.len());
@@ -1153,7 +1181,7 @@ pub fn build_index_bulk(
     let mut level_nodes: Vec<BtNode> = sorted.iter().map(|(k, r, _)| BtNode { key: k.clone(), recno: *r, page: 0 }).collect();
     let mut level = 0u8;
     loop {
-        let firsts = write_level(file, page_size, rel, index_id, level, &level_nodes, root_page)?;
+        let firsts = write_level(file, page_size, rel, index_id, level, &level_nodes, root_page, interval)?;
         if firsts.len() == 1 {
             return Ok(());
         }
@@ -1172,16 +1200,19 @@ pub fn build_index_bulk(
 /// Write an EMPTY leaf bucket - what a freshly created index's root
 /// looks like (probe: 40 bytes of content = BTR_SIZE 39 + the single
 /// END_LEVEL marker byte). The engine reads and fills it like any
-/// bucket of its own.
+/// bucket of its own. `jump_interval` is what every page of the tree
+/// will carry ([crate::btr::jump_interval]); 0 takes the default.
 pub fn write_empty_root(
     file: &mut crate::Image,
     page_size: usize,
     page_no: u32,
     relation: u16,
     index_id: u8,
+    jump_interval: u16,
 ) -> Result<(), String> {
     let c = PageContent {
         level: 0,
+        jump_interval,
         sibling: 0,
         left_sibling: 0,
         nodes: Vec::new(),

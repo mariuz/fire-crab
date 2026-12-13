@@ -34,9 +34,12 @@ _ZN3Jrd10Difference10makeNoDiffEj|Jrd::Difference::makeNoDiff (sqz.cpp)|fire_cra
 _ZN3Jrd9IndexNode9writeNodeEPhbb|Jrd::IndexNode::writeNode (btn.cpp)|fire_crab_ods::btr::node_header
 _ZNK3Jrd9IndexNode11getNodeSizeEb|Jrd::IndexNode::getNodeSize (btn.cpp)|fire_crab_ods::btr::node_header
 _ZN3Jrd9IndexNode13computePrefixEPKhtS2_t|Jrd::IndexNode::computePrefix (btn.cpp)|fire_crab_ods::btr::compute_prefix
+_ZN3Jrd13IndexJumpNode12readJumpNodeEPh|Jrd::IndexJumpNode::readJumpNode (btn.cpp)|fire_crab_ods::btr::read_jump_node
+_ZN3Jrd13IndexJumpNode13writeJumpNodeEPh|Jrd::IndexJumpNode::writeJumpNode (btn.cpp)|fire_crab_ods::btr::jump_node_header
+_ZNK3Jrd13IndexJumpNode15getJumpNodeSizeEv|Jrd::IndexJumpNode::getJumpNodeSize (btn.cpp)|fire_crab_ods::btr::jump_node_size
 ";
 
-const N: usize = 7;
+const N: usize = 10;
 const NAMES: [&str; N] = [
     "Compressor::unpack",
     "Difference::apply",
@@ -45,6 +48,9 @@ const NAMES: [&str; N] = [
     "IndexNode::writeNode",
     "IndexNode::getNodeSize",
     "IndexNode::computePrefix",
+    "IndexJumpNode::readJumpNode",
+    "IndexJumpNode::writeJumpNode",
+    "IndexJumpNode::getJumpNodeSize",
 ];
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
@@ -310,4 +316,104 @@ pub unsafe extern "C" fn compute_prefix(prev: *const u8, prev_len: u16, key: *co
         return 0;
     }
     fire_crab_ods::btr::compute_prefix(std::slice::from_raw_parts(prev, prev_len as usize), std::slice::from_raw_parts(key, len as usize)) as u16
+}
+
+/// `struct IndexJumpNode` (btn.h); the offsets are held by
+/// `btn.jump_layout` in crates/cxx/tests/internal.rs.
+#[repr(C)]
+pub struct IndexJumpNode {
+    node_pointer: *mut u8,
+    prefix: u16,
+    length: u16,
+    offset: u16,
+    data: *mut u8,
+}
+const _: () = assert!(
+    std::mem::offset_of!(IndexJumpNode, offset) == 12
+        && std::mem::offset_of!(IndexJumpNode, data) == 16
+        && std::mem::size_of::<IndexJumpNode>() == 24
+);
+
+extern "C" {
+    #[link_name = "__real__ZN3Jrd13IndexJumpNode12readJumpNodeEPh"]
+    fn real_read_jump_node(this: *mut IndexJumpNode, page_pointer: *mut u8) -> *mut u8;
+    #[link_name = "__real__ZN3Jrd13IndexJumpNode13writeJumpNodeEPh"]
+    fn real_write_jump_node(this: *mut IndexJumpNode, page_pointer: *mut u8) -> *mut u8;
+    #[link_name = "__real__ZNK3Jrd13IndexJumpNode15getJumpNodeSizeEv"]
+    fn real_jump_node_size(this: *const IndexJumpNode) -> u16;
+}
+
+/// `UCHAR* IndexJumpNode::readJumpNode(UCHAR* pagePointer)` - read the
+/// jump node there into `this` and answer the address past it.
+///
+/// # Safety
+/// `this` is a `Jrd::IndexJumpNode`; `pagePointer` is a jump node on an
+/// index page (at most six header bytes are read before its data).
+#[export_name = "__wrap__ZN3Jrd13IndexJumpNode12readJumpNodeEPh"]
+pub unsafe extern "C" fn read_jump_node(this: *mut IndexJumpNode, page_pointer: *mut u8) -> *mut u8 {
+    if off() {
+        return real_read_jump_node(this, page_pointer);
+    }
+    // the header is one to six bytes; read only as far as its own
+    // continuation bits say, never past it
+    let mut head = [0u8; 6];
+    let mut n = 0;
+    for _ in 0..2 {
+        head[n] = *page_pointer.add(n);
+        n += 1;
+        if head[n - 1] & 0x80 != 0 {
+            head[n] = *page_pointer.add(n);
+            n += 1;
+        }
+    }
+    head[n] = *page_pointer.add(n);
+    head[n + 1] = *page_pointer.add(n + 1);
+    // the data is not read here: a slice of the header alone decodes it
+    let prefix_len = fire_crab_ods::btr::read_jump_header(&head);
+    count(7, false);
+    let node = &mut *this;
+    node.node_pointer = page_pointer;
+    node.prefix = prefix_len.0;
+    node.length = prefix_len.1;
+    node.offset = prefix_len.2;
+    node.data = page_pointer.add(n + 2);
+    node.data.add(node.length as usize)
+}
+
+/// `UCHAR* IndexJumpNode::writeJumpNode(UCHAR* pagePointer)`.
+///
+/// # Safety
+/// `this` is a `Jrd::IndexJumpNode`; the page has room for the node.
+#[export_name = "__wrap__ZN3Jrd13IndexJumpNode13writeJumpNodeEPh"]
+pub unsafe extern "C" fn write_jump_node(this: *mut IndexJumpNode, page_pointer: *mut u8) -> *mut u8 {
+    let node = &mut *this;
+    // past 14 bits the engine's writer drops bits its size counted: its
+    // own code is the judge there
+    if off() || node.prefix >= 0x4000 || node.length >= 0x4000 {
+        if !off() {
+            count(8, true);
+        }
+        return real_write_jump_node(this, page_pointer);
+    }
+    count(8, false);
+    let (head, n) = fire_crab_ods::btr::jump_node_header(node.prefix, node.length, node.offset);
+    node.node_pointer = page_pointer;
+    let length = node.length as usize;
+    // header first, then the engine's memmove of the data, in its order
+    std::ptr::copy_nonoverlapping(head.as_ptr(), page_pointer, n);
+    std::ptr::copy(node.data, page_pointer.add(n), length);
+    page_pointer.add(n + length)
+}
+
+/// `USHORT IndexJumpNode::getJumpNodeSize() const`.
+///
+/// # Safety
+/// `this` is a `Jrd::IndexJumpNode`.
+#[export_name = "__wrap__ZNK3Jrd13IndexJumpNode15getJumpNodeSizeEv"]
+pub unsafe extern "C" fn jump_node_size(this: *const IndexJumpNode) -> u16 {
+    if off() {
+        return real_jump_node_size(this);
+    }
+    count(9, false);
+    fire_crab_ods::btr::jump_node_size((*this).prefix, (*this).length) as u16
 }

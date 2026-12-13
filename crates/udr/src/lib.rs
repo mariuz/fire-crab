@@ -59,6 +59,7 @@ pub const PIECES: &[(&str, &str, &str, Piece)] = &[
     ("diff.make", "record hex, record hex", "tra::make_differences - the delta that turns the first into the second; NULL when it does not fit", p_diff_make),
     ("btn.node", "leaf 0/1, kind (0 node, 1 end of level, 2 end of bucket), prefix, key suffix hex, record number, page number", "btr::node_header + read_node - an index node as written, and read back", p_btn_node),
     ("btn.prefix", "previous key hex, key hex", "btr::compute_prefix", p_btn_prefix),
+    ("btn.jump", "prefix, key data hex, offset", "btr::jump_node_header + read_jump_node - a jump node as written, and read back", p_btn_jump),
     ("tz.id", "zone name", "tz::zone_id - the engine's time zone id", p_tz_id),
     ("tz.name", "zone id", "tz::zone_text", p_tz_name),
 ];
@@ -219,6 +220,24 @@ fn p_btn_node(a: &[Option<&str>]) -> Answer {
         back.page_number,
         back.is_end_bucket as u8,
         back.is_end_level as u8,
+        back.next_at
+    )))
+}
+
+fn p_btn_jump(a: &[Option<&str>]) -> Answer {
+    let need = |i: usize| arg(a, i).ok_or_else(|| format!("btn.jump: argument {} is missing", i + 1));
+    let (prefix, data, offset) = (num::<u16>(need(0)?)?, unhex(need(1)?)?, num::<u16>(need(2)?)?);
+    let (head, n) = fire_crab_ods::btr::jump_node_header(prefix, data.len() as u16, offset);
+    let mut node = head[..n].to_vec();
+    node.extend_from_slice(&data);
+    let back = fire_crab_ods::btr::read_jump_node(&node, 0).ok_or("the jump node does not read back")?;
+    Ok(Some(format!(
+        "{}:{}:{},{},{},{}",
+        fire_crab_ods::btr::jump_node_size(prefix, data.len() as u16),
+        hex(&node),
+        back.prefix,
+        back.length,
+        back.offset,
         back.next_at
     )))
 }

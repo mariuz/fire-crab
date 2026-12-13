@@ -109,7 +109,29 @@ fn the_linked_engine_and_the_rust_readers_see_one_file() {
     // a statement that does not compile is an Err with the engine's text
     assert!(cxx::call_text("live.plan", &[&db, "SELECT * FROM NOPE"]).unwrap_err().contains("NOPE"));
 
-    eprintln!("the_linked_engine_and_the_rust_readers_see_one_file: {} data pages, {} leaf entries over 4 indexes agree", cpp_pages, entries);
+    // 5. the jump tables the engine left on its index pages: each one
+    //    says about its nodes what btr::check_jump_table expects of a table
+    let (mut tables, mut jumps) = (0usize, 0usize);
+    for (no, page) in img.pages().enumerate() {
+        let Some(bp) = ods::btr::BtreePage::decode(page) else { continue };
+        if bp.relation != rel {
+            continue;
+        }
+        jumps += ods::btr::check_jump_table(&bp).unwrap_or_else(|e| panic!("page {} (index {}, level {}): {}", no, bp.index_id, bp.level, e));
+        tables += 1;
+    }
+    assert!(tables >= 12 && jumps >= 100, "{} index pages, {} jump nodes", tables, jumps);
+    // ...at the interval btr::jump_interval gives the same key
+    let interval = |index_id: u8| {
+        img.pages().filter_map(ods::btr::BtreePage::decode).find(|bp| bp.relation == rel && bp.index_id == index_id).unwrap().jump_interval
+    };
+    let want = |segs: &[(u16, u16)], desc: bool| ods::btr::jump_interval(ods::btr::build_key_length(segs, desc));
+    assert_eq!(interval(0), want(&[(0, 4)], false), "INTEGER primary key");
+    assert_eq!(interval(1), want(&[(0, 4)], false), "INTEGER");
+    assert_eq!(interval(2), want(&[(1, 30)], true), "VARCHAR(30) descending");
+    assert_eq!(interval(3), want(&[(0, 4), (8, 8)], false), "INTEGER, NUMERIC(12,2)");
+
+    eprintln!("the_linked_engine_and_the_rust_readers_see_one_file: {} data pages, {} leaf entries over 4 indexes agree; {} jump nodes on {} index pages hold", cpp_pages, entries, jumps, tables);
     let _ = std::fs::remove_file(&db);
 }
 
@@ -181,5 +203,76 @@ fn the_engines_table_scan_against_visible_rows() {
     for f in ["1", "2", "3"] {
         assert!(by_format(f) > 0, "no record of format {} was scanned", f);
     }
+    let _ = std::fs::remove_file(&db);
+}
+
+/// THE ENGINE'S JUMP TABLE GENERATOR against `btr::JumpTable`.
+/// `generate_jump_nodes` is static in btr.cpp, so it is reached through
+/// what calls it: a key inserted beyond the last jump node plus one
+/// interval makes `insert_node` regenerate the whole table. Rows keyed in
+/// rising order do that at every interval, and nothing later disturbs
+/// the table - so on a leaf that has not split yet, the bytes on the page
+/// are that function's output over the page's nodes.
+#[test]
+fn the_engines_jump_tables_against_the_rust_generator() {
+    if !cxx::internal() {
+        eprintln!("skipped: built without FIREBIRD_BUILD (no engine linked in)");
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("fc-cxx-live-jump-{}.fdb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = path.to_string_lossy().into_owned();
+    let Ok(eng) = cxx::Engine::create(&db) else {
+        eprintln!("skipped: the embedded engine did not create {}", db);
+        return;
+    };
+    // (key expression of the row number I, column type, rows)
+    let shapes: [(&str, &str, u32); 8] = [
+        (":I", "INTEGER", 1100),
+        (":I * 37", "BIGINT", 450),
+        ("'key ' || LPAD(:I, 7, '0')", "VARCHAR(40)", 500),
+        ("LPAD(:I, 5, '0') || ' and a longer tail that repeats'", "VARCHAR(60)", 110),
+        ("DATEADD(:I MINUTE TO TIMESTAMP '2020-01-01 00:00:00')", "TIMESTAMP", 1100),
+        (":I / 7", "INTEGER", 1400),
+        (":I * 1.5", "DOUBLE PRECISION", 800),
+        ("LPAD(:I / 3, 4, '0')", "CHAR(12)", 700),
+    ];
+    for (t, (expr, ty, rows)) in shapes.iter().enumerate() {
+        eng.exec(&format!("CREATE TABLE J{} (K {})", t, ty)).unwrap();
+        eng.exec(&format!("CREATE INDEX J{}_K ON J{} (K)", t, t)).unwrap();
+        eng.exec(&format!(
+            "EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= {}) DO BEGIN INSERT INTO J{} VALUES ({}); I = I + 1; END END",
+            rows, t, expr
+        ))
+        .unwrap();
+    }
+    let first: u16 = eng.eval("(SELECT RDB$RELATION_ID FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'J0')").unwrap().unwrap().trim().parse().unwrap();
+    drop(eng);
+    let (img, _ps) = image(&db);
+    let (mut pages, mut jumps, mut split, mut differ) = (0usize, 0usize, 0usize, Vec::new());
+    for (no, page) in img.pages().enumerate() {
+        let Some(bp) = ods::btr::BtreePage::decode(page) else { continue };
+        if bp.relation < first || bp.relation >= first + shapes.len() as u16 {
+            continue;
+        }
+        ods::btr::check_jump_table(&bp).unwrap_or_else(|e| panic!("page {}: {}", no, e));
+        if bp.level != 0 || bp.sibling != 0 || bp.left_sibling != 0 {
+            split += 1; // a split lays its tables out its own way
+            continue;
+        }
+        let (on_page, regenerated, count) = ods::btr::regenerate_jump_table(&bp).expect("an index page decodes");
+        pages += 1;
+        jumps += count;
+        if on_page != regenerated || count != bp.jump_count as usize {
+            differ.push(format!(
+                "page {} (table J{}, interval {}, {} bytes used): {} jump nodes on the page ({}), {} regenerated ({})",
+                no, bp.relation - first, bp.jump_interval, bp.length, bp.jump_count, hex(&on_page), count, hex(&regenerated)
+            ));
+        }
+    }
+    eprintln!("the_engines_jump_tables_against_the_rust_generator: {} unsplit leaves, {} jump nodes byte-identical ({} pages of split trees left out)", pages, jumps, split);
+    assert!(differ.is_empty(), "jump tables differ\n{}", differ.join("\n"));
+    assert_eq!(pages, shapes.len(), "every index was meant to stay on one page");
+    assert!(jumps >= 40);
     let _ = std::fs::remove_file(&db);
 }

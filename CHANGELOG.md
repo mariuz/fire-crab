@@ -13,6 +13,38 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — index pages carry the engine's jump table
+
+### Converted
+- **`generate_jump_nodes`** (btr.cpp) as `ods::btr::JumpTable`, and the
+  jump node codec (`IndexJumpNode::getJumpNodeSize`, `writeJumpNode`,
+  `readJumpNode`) as `btr::jump_node_size`, `jump_node_header`,
+  `read_jump_node`. `btw::encode_page` now writes the table over every
+  page it writes - insert, split and bulk build - at the page's
+  `btr_jump_interval`, which a new index gets from
+  `btr::jump_interval(build_key_length(..))` (`format_first_leaf`,
+  `BTR_key_length`, idx.cpp's rounding).
+- Compared: `tests/internal.rs` `index_jump_nodes` (504 jump nodes sized,
+  written and read back on both sides); `tests/live.rs`
+  `the_engines_jump_tables_against_the_rust_generator` (eight indexes the
+  engine filled in rising key order: the tables on its pages are
+  byte-identical to the regenerated ones) and, in the first live test,
+  `btr::check_jump_table` over all sixteen index pages of the engine's
+  database plus the intervals of four indexes against `jump_interval`.
+- **The hybrid engine runs ten Rust functions**: the three
+  `IndexJumpNode` functions joined. Gate: 16 cells.
+
+### Fixed
+- Every index page fire-crab wrote had `btr_jump_interval` 0 and an
+  empty jump table. The engine read such a page, but its `insert_node`
+  takes the interval from the page: with 0 the condition that asks for a
+  whole regeneration (`nodeOffset >= BTR_SIZE + size + (count + 1) *
+  interval`) holds on every insert, and `generate_jump_nodes` then makes
+  a jump node for every node after the first (read off the source;
+  the cost was not measured). Pages now carry the
+  interval the engine's own build would have chosen; a page read with
+  interval 0 (an older file) is rewritten with 512.
+
 ## 2026-12-13 — the index node codec against the engine's, and inside it
 
 ### Added
