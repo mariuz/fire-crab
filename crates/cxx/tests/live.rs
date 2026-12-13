@@ -340,6 +340,12 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_SUB", "(A INTEGER) RETURNS (ID INTEGER, C INTEGER) AS BEGIN FOR SELECT ID, (SELECT COUNT(*) FROM T B WHERE B.K = T.K) FROM T WHERE ID <= :A AND EXISTS (SELECT 1 FROM T C WHERE C.K = T.K AND C.ID <> T.ID) ORDER BY ID INTO :ID, :C DO SUSPEND; END", vec![vec!["30"]]),
         ("P_DML", "(A INTEGER) RETURNS (BEFORE_N INTEGER, AFTER_N INTEGER, CHANGED INTEGER) AS BEGIN SELECT COUNT(*) FROM T WHERE K = :A INTO :BEFORE_N; UPDATE T SET K = K + 1000 WHERE K = :A; CHANGED = ROW_COUNT; DELETE FROM T WHERE ID > 390; SELECT COUNT(*) FROM T INTO :AFTER_N; SUSPEND; END", vec![vec!["7"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
+        ("P_EXC_ROWS", "(A INTEGER) RETURNS (I INTEGER, R INTEGER) AS BEGIN I = 3; WHILE (I >= -1) DO BEGIN R = A / I; SUSPEND; I = I - 1; END WHEN ANY DO BEGIN R = -99; SUSPEND; END END", vec![vec!["12"]]),
+        ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
+        ("P_EXC_FOR", "RETURNS (ID INTEGER, Q INTEGER) AS BEGIN FOR SELECT ID FROM T WHERE ID <= 6 ORDER BY ID INTO :ID DO BEGIN Q = 100 / (ID - 4); SUSPEND; WHEN ANY DO BEGIN Q = NULL; SUSPEND; END END END", vec![vec![]]),
+        ("P_EXC_DBL", "(A INTEGER) RETURNS (F DOUBLE PRECISION) AS BEGIN F = 1.0e0 / A; SUSPEND; WHEN ANY DO BEGIN F = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
+        ("P_EXC_OVF", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 2147483647 + A; SUSPEND; WHEN ANY DO BEGIN R = -11; SUSPEND; END END", vec![vec!["0"], vec!["1"]]),
+        ("P_EXC_CONV", "(S VARCHAR(10)) RETURNS (R INTEGER) AS BEGIN R = CAST(S AS INTEGER); SUSPEND; WHEN ANY DO BEGIN R = -12; SUSPEND; END END", vec![vec!["42"], vec!["4x"]]),
         ("P_JOIN", "(A INTEGER) RETURNS (X INTEGER, Y INTEGER) AS BEGIN FOR SELECT A.ID, B.ID FROM T A JOIN T B ON B.K = A.K AND B.ID > A.ID WHERE A.ID <= :A ORDER BY 1, 2 INTO :X, :Y DO SUSPEND; END", vec![vec!["5"]]),
     ];
     for (name, body, _) in &procs {
@@ -411,12 +417,14 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         eprintln!("  refused: {}", r);
     }
     assert!(diffs.is_empty(), "the executors differ\n{}", diffs.join("\n"));
-    // the refusals are the ones known: a procedure that writes, and one
-    // with an error handler - a new one is a regression of the executor
-    assert_eq!(refused.len(), 3, "{:?}", refused);
+    // the refusals are the ones known: a procedure that writes, and a
+    // double division by zero, which this executor does not raise as the
+    // engine does - and so must not let a WHEN ANY handler answer for it.
+    // A new one is a regression of the executor
+    assert_eq!(refused.len(), 2, "{:?}", refused);
     assert!(compiled >= 14 && same_bytes >= 11 && compiled_runs >= 25, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
-    assert!(refused.iter().all(|r| r.starts_with("P_DML") || r.starts_with("P_EXC")), "{:?}", refused);
-    assert!(requests >= 25 && messages >= 600);
+    assert!(refused.iter().all(|r| r.starts_with("P_DML") || r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
+    assert!(requests >= 29 && messages >= 600);
     // a request the engine refuses is the snippet's error with its text
     assert!(cxx::call_text("live.request", &[&db, "05020400FF4C"]).is_err());
     let _ = std::fs::remove_file(&db);

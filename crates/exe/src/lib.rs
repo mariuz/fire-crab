@@ -155,6 +155,10 @@ mod blr {
     pub const EOC: u8 = 76;
     pub const NULL: u8 = 45;
     pub const STALL: u8 = 155;
+    pub const BLOCK: u8 = 129;
+    pub const ERROR_HANDLER: u8 = 130;
+    /// a blr_error_handler condition: WHEN ANY
+    pub const DEFAULT_CODE: u8 = 4;
     pub const SORT: u8 = 70;
     pub const ASCENDING: u8 = 72;
     pub const DESCENDING: u8 = 73;
@@ -514,6 +518,38 @@ pub enum Stmt {
     /// blr_continue_loop: label byte - skip to the next iteration of the
     /// loop carrying that label.
     Continue(u8),
+    /// blr_block: a statement with its error handlers (`BEGIN ... WHEN
+    /// ANY DO ... END`). Each handler is a blr_error_handler: its
+    /// conditions and the statement that runs when one of them matches
+    /// an error the block's statement raised.
+    Block(Box<Stmt>, Vec<(Vec<Condition>, Stmt)>),
+}
+
+/// What a blr_error_handler catches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Condition {
+    /// blr_default_code - WHEN ANY
+    Any,
+}
+
+/// The errors this executor RAISES as the engine raises them at run
+/// time, as opposed to the ones that say it does not run a request
+/// ("... unconverted") - only the first kind can be caught by a
+/// procedure's WHEN handler. A refusal passing through a handler would
+/// turn "not converted" into an answer.
+///
+/// The list is every class a caller surfaces as the engine's own error
+/// (the wire server's `BlrProcOutcome::Runtime` / `FnBlrOutcome::Runtime`
+/// arms): one of those left out would pass an error THROUGH a WHEN ANY
+/// that the engine's handler catches, and the caller would then report
+/// it as the statement's error - a wrong answer, which is what the
+/// `psqlerrors` gate caught for "integer overflow" when this list was
+/// two entries long. Any other error is not surfaced by a caller (it
+/// falls back to another route), so letting it through is safe.
+pub fn is_runtime_error(e: &str) -> bool {
+    matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range")
+        || e.starts_with("conversion error from string ")
+        || e.starts_with("MOD by zero")
 }
 
 /// An assignment target.
@@ -1577,6 +1613,32 @@ impl<'a> P<'a> {
                 Ok(Stmt::Assign(from, to))
             }
             blr::STALL => Ok(Stmt::Stall),
+            blr::BLOCK => {
+                // BlockNode::parse: the action, then handlers to blr_end
+                let action = Box::new(self.stmt()?);
+                let mut handlers = Vec::new();
+                loop {
+                    if self.b.get(self.i) == Some(&blr::END) {
+                        self.i += 1;
+                        break;
+                    }
+                    if self.u8()? != blr::ERROR_HANDLER {
+                        return Err("a blr_block handler that is not blr_error_handler - unconverted".into());
+                    }
+                    // ErrorHandlerNode::parse: a count of conditions, then
+                    // the handler's statement
+                    let n = self.u16()?;
+                    let mut conditions = Vec::new();
+                    for _ in 0..n {
+                        match self.u8()? {
+                            blr::DEFAULT_CODE => conditions.push(Condition::Any),
+                            other => return Err(format!("error handler condition {} unconverted", other)),
+                        }
+                    }
+                    handlers.push((conditions, self.stmt()?));
+                }
+                Ok(Stmt::Block(action, handlers))
+            }
             blr::LEAVE => Ok(Stmt::Leave(self.u8()?)),
             blr::IF_STMT => {
                 let cond = self.boolean()?;
@@ -3695,6 +3757,10 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
                     self.rse(r);
                     self.stmt(b);
                 }
+                Stmt::Block(a, hs) => {
+                    self.stmt(a);
+                    hs.iter().for_each(|(_, h)| self.stmt(h));
+                }
                 Stmt::Assign(x, _) => self.expr(x),
                 Stmt::If(c, a, b) => {
                     self.boolean(c);
@@ -5198,6 +5264,28 @@ impl<'a> Exec<'a> {
                 }
             }
             Stmt::Continue(n) => self.continuing = Some(*n),
+            Stmt::Block(action, handlers) => {
+                // BlockNode::execute / testAndFixupError: an error the
+                // action raises goes to the first handler whose
+                // conditions match; the handler runs and the block is
+                // done. What the action sent before the error stays sent
+                // (measured through live.request: rows SUSPENDed before a
+                // division by zero arrive, then the handler's). An error
+                // no handler matches, and every refusal, goes on up.
+                if let Err(e) = self.stmt(action) {
+                    let caught = is_runtime_error(&e)
+                        .then(|| handlers.iter().find(|(c, _)| c.contains(&Condition::Any)))
+                        .flatten();
+                    match caught {
+                        Some((_, handler)) => {
+                            self.leaving = None;
+                            self.continuing = None;
+                            self.stmt(handler)?;
+                        }
+                        None => return Err(e),
+                    }
+                }
+            }
             Stmt::If(cond, then, els) => {
                 // a TRUE condition runs the then; FALSE or UNKNOWN (a NULL
                 // condition) runs the else, as the engine does. A leave/
@@ -9237,6 +9325,10 @@ pub fn shape(req: &Request) -> Shape {
                 Stmt::Begin(v) => v.iter().for_each(|x| self.stmt(x)),
                 Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) => self.stmt(x),
                 Stmt::For(_, r, x) => { self.rse(r); self.stmt(x) }
+                Stmt::Block(a, hs) => {
+                    self.stmt(a);
+                    hs.iter().for_each(|(_, h)| self.stmt(h));
+                }
                 Stmt::Assign(e, _) => self.expr(e),
                 Stmt::If(b, t, e) => {
                     self.boolean(b);

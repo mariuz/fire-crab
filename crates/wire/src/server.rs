@@ -130181,7 +130181,11 @@ fn try_procedure_blr_at(
             Ok(s) => s,
             Err(e) => {
                 // the runtime classes surface with the engine's own
-                // vectors; anything else falls back conservatively
+                // vectors; anything else falls back conservatively.
+                // EVERY class surfaced here must be in
+                // fire_crab_exe::is_runtime_error, or a WHEN ANY handler
+                // in the body will not catch it
+                debug_assert!(!matches!(e.as_str(), "integer divide by zero" | "integer overflow" | "numeric value is out of range") || fire_crab_exe::is_runtime_error(&e));
                 return match e.as_str() {
                     "integer divide by zero" => {
                         BlrProcOutcome::Runtime(EvalErr::DivideByZero)

@@ -143,9 +143,16 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             page cache and the optimizer run beside the Rust readers of the same file.
       - [x] Rust REPLACING a C++ function of the engine (`crates/hybrid`, `qa/hybrid-engine.sh`):
             `Compressor::unpack` runs in Rust for every record the real engine reads.
+      - [ ] `qa/exe-run-blr.sh` is not one of the sweep's gates (the sweep runs `serve-real-*.sh` only; forty
+            other scripts sit beside them) and it has two red cells that predate 2026-12-13, both window
+            functions in `fire_crab_exe`: `VAR_SAMP(AMT) OVER ()` with no ORDER BY sends the rows in another
+            order than the engine (1 2 4 5 3 for 1 2 3 4 5), and `FIRST 2 .. ORDER BY 1 DESC` over a derived
+            `LAG()` refuses ("a sort key outside the converted descriptors") where the gate expects rows.
+            Fix or record them, then bring the non-serve gates into the sweep.
       - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures
             (an `rpb` scan - `live.records` - and a compiled request - `live.request` - are done; next
-            DML statements and `blr_block` in `fire_crab_exe`, which that fixture showed it refuses, then
+            DML statements in `fire_crab_exe`, which that fixture showed it refuses (`blr_block` with WHEN ANY
+            is converted), then
             a `Record` from descriptors, `DPM_store`); R2 breadth (`CVT2_compare`, `CVT_get_*`, `Decimal128`,
             `Decimal128` next; `Compressor`, `Difference`, `IndexNode`, `IndexJumpNode` are done) and the upstream QA
             suite against the hybrid root; R3 auth plugin; R3 intl / external engine / trace; R4 provider.

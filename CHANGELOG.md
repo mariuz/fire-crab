@@ -13,6 +13,34 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — error handlers in the BLR executor
+
+### Converted
+- `fire_crab_exe`: **`blr_block`** with `blr_error_handler` - `BEGIN ...
+  WHEN ANY DO ... END`. An error the block's statement raises goes to
+  the handler and the block is done; rows it sent before the error stay
+  sent. Only errors this executor raises as the engine does are caught
+  (`is_runtime_error`: integer division and MOD by zero, integer
+  overflow, numeric out of range, a string that does not convert -
+  every class the wire server surfaces as the engine's own error); a refusal
+  ("... unconverted") passes through every handler, so "not converted"
+  cannot become a handler's answer. Conditions other than `WHEN ANY`
+  refuse.
+- Against the engine's executor on the same bytes (`live.request`): 35
+  of 37 requests agree, among them a handler at the procedure's top, rows
+  sent before the error, a handler inside another's block, and a handler
+  inside a FOR loop's body. The two refusals left are a procedure that
+  writes and a double division by zero under a handler.
+- `qa/exe-run-blr.sh`: six cells for it.
+
+### Fixed before it shipped
+- The first cut caught only division and MOD by zero. The sweep's
+  `psqlerrors` gate then went red: an integer overflow under `WHEN ANY`
+  passed through the handler and the server reported 22003 where the
+  engine answers the handler's value. The caught classes are now exactly
+  the ones the server surfaces, and the executor comparison has overflow
+  and conversion-error procedures.
+
 ## 2026-12-13 — a compiled BLR request in the engine, beside fire-crab's executor
 
 ### Added
