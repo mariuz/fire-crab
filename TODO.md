@@ -155,9 +155,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] `fire_crab_exe` writes: UPDATE, DELETE and INSERT .. VALUES run against an overlay
             (`parse_writing` / `execute_writing`) over a relation with nothing beside its records, and
             `apply_changes` writes the list into the file (the engine reads it as its own, `gfix` clean).
-            Next: where a new record lands (`ods::dml` and the engine's DPM order new records differently -
-            measured, the natural order of the two files differs - so a read after an INSERT refuses);
-            index maintenance in `apply_changes` (an indexed relation refuses); a write under an open
+            A new record goes where `DPM_store` puts it (`ods::dpm`, the same layout as the engine's file
+            in five workloads), so the request reads a relation after storing into it - while it has only
+            stored and the relation holds no garbage. Next: `DPM_secondary` / `DPM_update` (where a back
+            version goes - until then an INSERT after an UPDATE or DELETE has no known place and a read
+            after it refuses), `store_big_record`; the wire server's own INSERT through `ods::dpm` instead
+            of `dml::insert_record`'s first-fit; index maintenance in `apply_changes` (an indexed relation refuses); a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
             INSERT .. SELECT; relations with NOT NULL / keys / triggers / defaults; then a caller - the
             wire server - serving a writing procedure through this route.

@@ -1,0 +1,813 @@
+//! WHERE A NEW RECORD GOES: dpm.epp's store path, converted function for
+//! function - `DPM_store`, `locate_space`, `find_space`, `compress`,
+//! `mark_full`, `extend_relation` - over pag.cpp's `PAG_allocate_pages`
+//! (one page or an aligned extent of eight) and `ensureDiskSpace`.
+//!
+//! [crate::dml]'s insert puts a record on the first page with a gap. The
+//! engine does not: it tries the page its last store succeeded on, then
+//! walks the pointer pages from `ppg_min_space` past every slot marked
+//! full, counts on each candidate the space it RESERVES for a back
+//! version of every primary record there (`SPACE_FUDGE`), reuses the
+//! first empty line that is not line 0, squeezes the page when the room
+//! is there but scattered, and grows the relation by an extent once it
+//! holds eight pages. A record number is `dpg_sequence * max_records +
+//! line`, so every one of those rules decides the order a natural scan
+//! returns the rows in - which is what this module exists to get right.
+//!
+//! The state the engine keeps beside the pages, per attachment
+//! (`RelationPages::rel_last_free_pri_dp`, `rel_pri_data_space`,
+//! `rel_slot_space`, `PageSpace::pipHighWater`, `pipWithExtent`), is
+//! [Hints]: `Default` is a fresh attachment's.
+//!
+//! Converted for a PRIMARY record that fits one page. A record that
+//! needs fragments, a back version (`DPM_secondary`) and a blob's page
+//! (`DPM_other`) are refused or not here.
+
+use crate::data::DPG_RPT_OFFSET;
+use crate::dml::{pages_per_scn, pip_page_no, InsertOutcome};
+use crate::format::data_pages_per_pp;
+use crate::pages::PageType;
+use crate::pip::PIP_BITS_OFFSET;
+use crate::{u16_at, u32_at, Image};
+
+const PAGES_IN_EXTENT: u32 = 8;
+/// `ROUNDUP(RHDF_SIZE, ODS_ALIGNMENT) + sizeof(data_page::dpg_repeat)`
+const SPACE_FUDGE: usize = 28;
+/// pag.cpp: `MIN_EXTEND_BYTES`
+const MIN_EXTEND_BYTES: usize = 128 * 1024;
+
+const DPG_ORPHAN: u8 = 0x01;
+const DPG_FULL: u8 = 0x02;
+const DPG_LARGE: u8 = 0x04;
+const DPG_SWEPT: u8 = 0x08;
+const DPG_SECONDARY: u8 = 0x10;
+
+const PPG_EOF: u8 = 1;
+const PPG_DP_FULL: u8 = 0x01;
+const PPG_DP_LARGE: u8 = 0x02;
+const PPG_DP_SWEPT: u8 = 0x04;
+const PPG_DP_SECONDARY: u8 = 0x08;
+const PPG_DP_EMPTY: u8 = 0x10;
+const PPG_DP_RESERVED: u8 = 0x20;
+
+// rhd_flags the reservation looks at: deleted, chain, fragment, blob
+const RHD_NO_RESERVE: u16 = 1 | 2 | 4 | 16;
+/// ods.h: `hdr_no_reserve`
+const HDR_NO_RESERVE: u16 = 0x8;
+
+// pointer_page: ppg_sequence @16, ppg_next @20, ppg_count @24,
+// ppg_relation @26, ppg_min_space @28, ppg_page @32, the bits after the
+// slot vector's whole capacity
+const PPG_PAGE: usize = 32;
+
+/// What an attachment remembers between two stores.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Hints {
+    /// `rel_last_free_pri_dp`: the data page the last store found room on
+    pub last_free_pri_dp: u32,
+    /// `rel_pri_data_space`: the pointer page the search for room starts at
+    pub pri_data_space: u32,
+    /// `rel_slot_space`: the pointer page the search for a free slot starts at
+    pub slot_space: u32,
+    /// `PageSpace::pipHighWater`: the first PIP with a free page
+    pub pip_high_water: u32,
+    /// `PageSpace::pipWithExtent`: the first PIP with a free extent
+    pub pip_with_extent: u32,
+}
+
+fn roundup(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn put16(page: &mut [u8], at: usize, v: u16) {
+    page[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put32(page: &mut [u8], at: usize, v: u32) {
+    page[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// `get_pointer_page`: the relation's pointer page of one sequence.
+fn pointer_page_no(file: &Image, rel: u16, sequence: u32) -> Option<u32> {
+    crate::memo::pages_of_kind(file, crate::memo::KIND_POINTER)
+        .into_iter()
+        .find(|&n| file.page(n).is_some_and(|p| u16_at(p, 26) == rel && u32_at(p, 16) == sequence))
+}
+
+fn page<'a>(file: &'a Image, page_size: usize, n: u32) -> Result<&'a [u8], String> {
+    crate::page_at(file, page_size, n).ok_or_else(|| format!("page {} outside the file", n))
+}
+
+fn page_mut<'a>(file: &'a mut Image, page_size: usize, n: u32) -> Result<&'a mut [u8], String> {
+    crate::page_mut(file, page_size, n).ok_or_else(|| format!("page {} outside the file", n))
+}
+
+/// `DPM_store` for a primary record: `image` is the record as its format
+/// lays it out; it is compressed, padded to a fragment header's length
+/// and put where the engine would put it.
+pub fn store(
+    file: &mut Image,
+    page_size: usize,
+    rel: u16,
+    format_no: u8,
+    image: &[u8],
+    tx: u32,
+    hints: &mut Hints,
+) -> Result<InsertOutcome, String> {
+    let rec = crate::dml::packed_rhd(tx, 0, 0, format_no, image);
+    // size > max_data: store_big_record
+    if rec.len() > page_size - (DPG_RPT_OFFSET + 4) {
+        return Err("a record that needs fragments is not stored here".into());
+    }
+    let (page_no, slot, offset) = locate_space(file, page_size, rel, rec.len(), hints)?;
+    let p = page_mut(file, page_size, page_no)?;
+    p[offset..offset + rec.len()].copy_from_slice(&rec);
+    if p[1] & DPG_SWEPT != 0 {
+        p[1] &= !DPG_SWEPT;
+        mark_full(file, page_size, rel, page_no, hints)?;
+    }
+    Ok(InsertOutcome { tx_id: tx as u64, page_no, slot })
+}
+
+/// `locate_space`, `type == DPM_primary`: the page of the last store,
+/// then every page the pointer pages do not call full, then a new one.
+fn locate_space(
+    file: &mut Image,
+    page_size: usize,
+    rel: u16,
+    size: usize,
+    hints: &mut Hints,
+) -> Result<(u32, u16, usize), String> {
+    let capacity = data_pages_per_pp(page_size) as usize;
+    if hints.last_free_pri_dp != 0 {
+        let dp = hints.last_free_pri_dp;
+        let ok = crate::page_at(file, page_size, dp).is_some_and(|p| {
+            p[0] == PageType::Data as u8
+                && p[1] & (DPG_ORPHAN | DPG_SECONDARY) == 0
+                && u16_at(p, 20) == rel
+                && u16_at(p, 22) > 0
+        });
+        if ok {
+            if let Some((slot, offset)) = find_space(file, page_size, rel, dp, size, hints)? {
+                return Ok((dp, slot, offset));
+            }
+        }
+        hints.last_free_pri_dp = 0;
+    }
+
+    let mut pp_sequence = hints.pri_data_space;
+    loop {
+        hints.pri_data_space = pp_sequence;
+        let pp = pointer_page_no(file, rel, pp_sequence)
+            .ok_or("pointer page vanished from relation list in locate_space (254)")?;
+        let mut slot = u16_at(page(file, page_size, pp)?, 28) as usize;
+        loop {
+            let (dp, bits) = {
+                let p = page(file, page_size, pp)?;
+                if slot >= u16_at(p, 24) as usize {
+                    break;
+                }
+                (u32_at(p, PPG_PAGE + slot * 4), p[PPG_PAGE + capacity * 4 + slot])
+            };
+            if dp == 0 || bits & (PPG_DP_FULL | PPG_DP_RESERVED) != 0 {
+                slot += 1;
+                continue;
+            }
+            let mut secondary = bits & PPG_DP_SECONDARY != 0;
+            if bits & PPG_DP_EMPTY != 0 {
+                // an empty page is whatever kind its first record makes it
+                page_mut(file, page_size, pp)?[PPG_PAGE + capacity * 4 + slot] &= !(PPG_DP_EMPTY | PPG_DP_SECONDARY);
+                secondary = false;
+            }
+            if !secondary {
+                if let Some((line, offset)) = find_space(file, page_size, rel, dp, size, hints)? {
+                    hints.last_free_pri_dp = dp;
+                    return Ok((dp, line, offset));
+                }
+            }
+            slot += 1;
+        }
+        if page(file, page_size, pp)?[1] & PPG_EOF != 0 {
+            break;
+        }
+        pp_sequence += 1;
+    }
+
+    // "Sigh. No space. Extend relation."
+    for _ in 0..20 {
+        let dp = extend_relation(file, page_size, rel, hints)?;
+        if let Some((line, offset)) = find_space(file, page_size, rel, dp, size, hints)? {
+            hints.last_free_pri_dp = dp;
+            return Ok((dp, line, offset));
+        }
+    }
+    Err("cannot find free space (255)".into())
+}
+
+/// `find_space`: room for `size` bytes on one data page, or None - and
+/// then the page is marked full, here and on its pointer page. Returns
+/// the line and the offset the record goes to.
+fn find_space(
+    file: &mut Image,
+    page_size: usize,
+    rel: u16,
+    dp: u32,
+    size: usize,
+    hints: &mut Hints,
+) -> Result<Option<(u16, usize)>, String> {
+    let aligned = roundup(size);
+    let reserving = crate::page_at(file, page_size, 0)
+        .and_then(crate::header::HeaderPage::decode)
+        .is_some_and(|h| h.flags & HDR_NO_RESERVE == 0);
+    let (count, flags, mut space, mut slot, mut used) = {
+        let p = page(file, page_size, dp)?;
+        let count = u16_at(p, 22) as usize;
+        if count > 0 && p[1] & DPG_SECONDARY != 0 {
+            // a primary record offered a secondary page: the pointer
+            // page's flags are wrong - fix them, look elsewhere
+            mark_full(file, page_size, rel, dp, hints)?;
+            return Ok(None);
+        }
+        // the empty line to reuse, the high water mark, the space in use
+        let (mut space, mut slot, mut used) = (page_size, 0usize, DPG_RPT_OFFSET + 4 * count);
+        for i in 0..count {
+            let at = DPG_RPT_OFFSET + i * 4;
+            let (off, len) = (u16_at(p, at) as usize, u16_at(p, at + 2) as usize);
+            if off != 0 {
+                space = space.min(off);
+                used += roundup(len);
+                if reserving && u32_at(p, off + 4) == 0 && u16_at(p, off + 10) & RHD_NO_RESERVE == 0 {
+                    used += SPACE_FUDGE;
+                }
+            } else if slot == 0 {
+                // `else if (!slot) slot = i`: line 0 is never the one reused
+                slot = i;
+            }
+        }
+        (count, p[1], space, slot, used)
+    };
+    if slot == 0 {
+        used += 4;
+    }
+    if aligned as isize > page_size as isize - used as isize {
+        if flags & DPG_FULL == 0 {
+            page_mut(file, page_size, dp)?[1] |= DPG_FULL;
+            mark_full(file, page_size, rel, dp, hints)?;
+        }
+        return Ok(None);
+    }
+    // there is space: squeeze the page if it is not in one piece
+    let rec_segments = count + usize::from(slot == 0);
+    let p = page_mut(file, page_size, dp)?;
+    if aligned as isize > space as isize - (DPG_RPT_OFFSET + 4 * rec_segments) as isize {
+        space = compress(p, page_size);
+    }
+    let mut count = count;
+    if slot == 0 {
+        slot = count;
+        count += 1;
+        put16(p, 22, count as u16);
+    }
+    space -= aligned;
+    put16(p, DPG_RPT_OFFSET + slot * 4, space as u16);
+    put16(p, DPG_RPT_OFFSET + slot * 4 + 2, size as u16);
+    if count == 1 {
+        p[1] &= !DPG_SECONDARY;
+    }
+    Ok(Some((slot as u16, space)))
+}
+
+/// `compress`: every record moved up against the page's end, in line
+/// order. Returns the new high water mark.
+fn compress(p: &mut [u8], page_size: usize) -> usize {
+    let mut temp = vec![0u8; page_size];
+    let mut space = page_size;
+    for i in 0..u16_at(p, 22) as usize {
+        let at = DPG_RPT_OFFSET + i * 4;
+        let (off, len) = (u16_at(p, at) as usize, roundup(u16_at(p, at + 2) as usize));
+        if off != 0 {
+            space -= len;
+            temp[space..space + len].copy_from_slice(&p[off..off + len]);
+            put16(p, at, space as u16);
+        }
+    }
+    p[space..].copy_from_slice(&temp[space..]);
+    space
+}
+
+/// `mark_full`: the pointer page's bits for a data page made to say what
+/// the data page's own flags say.
+fn mark_full(file: &mut Image, page_size: usize, rel: u16, dp: u32, hints: &mut Hints) -> Result<(), String> {
+    let capacity = data_pages_per_pp(page_size) as usize;
+    let (sequence, flags, empty) = {
+        let p = page(file, page_size, dp)?;
+        (u32_at(p, 16) as usize, p[1], u16_at(p, 22) == 0)
+    };
+    let (pp_sequence, slot) = ((sequence / capacity) as u32, sequence % capacity);
+    let pp = pointer_page_no(file, rel, pp_sequence).ok_or("pointer page vanished from mark_full (256)")?;
+    let p = page_mut(file, page_size, pp)?;
+    let count = u16_at(p, 24) as usize;
+    if slot >= count || u32_at(p, PPG_PAGE + slot * 4) != dp {
+        return Ok(());
+    }
+    let bits = PPG_PAGE + capacity * 4;
+    let byte = p[bits + slot];
+    let as_dp = |b: u8| {
+        (if b & PPG_DP_FULL != 0 { DPG_FULL } else { 0 })
+            | (if b & PPG_DP_LARGE != 0 { DPG_LARGE } else { 0 })
+            | (if b & PPG_DP_SWEPT != 0 { DPG_SWEPT } else { 0 })
+            | (if b & PPG_DP_SECONDARY != 0 { DPG_SECONDARY } else { 0 })
+    };
+    if flags & (DPG_FULL | DPG_LARGE | DPG_SWEPT | DPG_SECONDARY) == as_dp(byte) && empty == (byte & PPG_DP_EMPTY != 0) {
+        return Ok(());
+    }
+    let mut min_space = u16_at(p, 28) as usize;
+    let mut new = byte;
+    if flags & DPG_FULL != 0 {
+        new |= PPG_DP_FULL;
+        p[bits + slot] = new;
+        if slot == min_space {
+            while min_space < count {
+                min_space += 1;
+                if p[bits + min_space] & PPG_DP_FULL == 0 {
+                    break;
+                }
+            }
+        }
+    } else {
+        new &= !PPG_DP_FULL;
+        min_space = min_space.min(slot);
+        if flags & DPG_SECONDARY == 0 {
+            hints.pri_data_space = hints.pri_data_space.min(pp_sequence);
+        }
+    }
+    for (dpg, ppg) in [(DPG_LARGE, PPG_DP_LARGE), (DPG_SWEPT, PPG_DP_SWEPT), (DPG_SECONDARY, PPG_DP_SECONDARY)] {
+        if flags & dpg != 0 {
+            new |= ppg;
+        } else {
+            new &= !ppg;
+        }
+    }
+    if empty {
+        new |= PPG_DP_EMPTY;
+        min_space = min_space.min(slot);
+        hints.pri_data_space = hints.pri_data_space.min(pp_sequence);
+    } else {
+        new &= !PPG_DP_EMPTY;
+    }
+    p[bits + slot] = new;
+    put16(p, 28, min_space as u16);
+    Ok(())
+}
+
+/// `extend_relation`, `type == DPM_primary`, no reserve: the first free
+/// slot of the pointer pages gets a new data page - or, at an extent's
+/// boundary of a relation that already holds eight pages, eight of them,
+/// the seven behind the first marked empty. Returns the first.
+fn extend_relation(file: &mut Image, page_size: usize, rel: u16, hints: &mut Hints) -> Result<u32, String> {
+    let capacity = data_pages_per_pp(page_size) as usize;
+    let mut pp_sequence = hints.slot_space;
+    let (pp, slot) = loop {
+        let pp = pointer_page_no(file, rel, pp_sequence).ok_or("pointer page vanished from extend_relation (253)")?;
+        hints.slot_space = pp_sequence;
+        let (count, hole, eof) = {
+            let p = page(file, page_size, pp)?;
+            let count = u16_at(p, 24) as usize;
+            (count, (0..count).find(|&s| u32_at(p, PPG_PAGE + s * 4) == 0), p[1] & PPG_EOF != 0)
+        };
+        if let Some(s) = hole {
+            break (pp, s);
+        }
+        if (pp_sequence > 0 && count < capacity) || count < capacity - 1 {
+            break (pp, count);
+        }
+        if eof {
+            let new_pp = allocate_pages(file, page_size, 1, false, hints)?;
+            {
+                let p = page_mut(file, page_size, new_pp)?;
+                p.fill(0);
+                p[0] = PageType::Pointer as u8;
+                p[1] = PPG_EOF;
+                put32(p, 12, new_pp);
+                put32(p, 16, pp_sequence + 1);
+                put16(p, 26, rel);
+            }
+            if rel != 0 {
+                crate::ddl::sys_insert(
+                    file,
+                    page_size,
+                    "RDB$PAGES",
+                    0,
+                    &[
+                        ("RDB$RELATION_ID", crate::ddl::SysVal::I(rel as i64)),
+                        ("RDB$PAGE_NUMBER", crate::ddl::SysVal::I(new_pp as i64)),
+                        ("RDB$PAGE_SEQUENCE", crate::ddl::SysVal::I((pp_sequence + 1) as i64)),
+                        ("RDB$PAGE_TYPE", crate::ddl::SysVal::I(PageType::Pointer as i64)),
+                    ],
+                )?;
+            }
+            let p = page_mut(file, page_size, pp)?;
+            p[1] &= !PPG_EOF;
+            put32(p, 20, new_pp);
+        }
+        pp_sequence += 1;
+    };
+
+    let mut cnt = 1u32;
+    {
+        let p = page(file, page_size, pp)?;
+        if slot % PAGES_IN_EXTENT as usize == 0 && (u16_at(p, 24) as u32 >= PAGES_IN_EXTENT || pp_sequence > 0) {
+            cnt = PAGES_IN_EXTENT;
+            if (0..PAGES_IN_EXTENT as usize).any(|i| u32_at(p, PPG_PAGE + (slot + i) * 4) != 0) {
+                cnt = 1;
+            }
+        }
+    }
+    let first = allocate_pages(file, page_size, cnt, cnt != 1, hints)?;
+    for i in 0..cnt {
+        let p = page_mut(file, page_size, first + i)?;
+        p.fill(0);
+        p[0] = PageType::Data as u8;
+        put32(p, 12, first + i);
+        put32(p, 16, pp_sequence * capacity as u32 + slot as u32 + i);
+        put16(p, 20, rel);
+    }
+    let p = page_mut(file, page_size, pp)?;
+    let bits = PPG_PAGE + capacity * 4;
+    put32(p, PPG_PAGE + slot * 4, first);
+    let min_space = (u16_at(p, 28) as usize).min(slot);
+    put16(p, 28, min_space as u16);
+    let count = (u16_at(p, 24) as usize).max(slot + cnt as usize);
+    put16(p, 24, count as u16);
+    p[bits + slot] = 0;
+    for i in 1..cnt as usize {
+        put32(p, PPG_PAGE + (slot + i) * 4, first + i as u32);
+        p[bits + slot + i] = PPG_DP_EMPTY;
+    }
+    hints.pri_data_space = pp_sequence;
+    Ok(first)
+}
+
+/// `ensureDiskSpace`: the file grown to hold a page past `pip_used`, by
+/// more than the one page when the database reserves space. Returns the
+/// new `pip_used`.
+fn ensure_disk_space(file: &mut Image, page_size: usize, sequence: usize, relative_bit: usize, pip_used: usize) -> usize {
+    if relative_bit < pip_used {
+        return pip_used;
+    }
+    let per_pip = (page_size - PIP_BITS_OFFSET) * 8;
+    let no_reserve = crate::page_at(file, page_size, 0)
+        .and_then(crate::header::HeaderPage::decode)
+        .is_some_and(|h| h.flags & HDR_NO_RESERVE != 0);
+    let mut init = 1usize;
+    if !no_reserve {
+        init = if sequence > 0 { 64 } else { (pip_used / 16).min(64) };
+        init = init.min(per_pip - pip_used);
+        if init < MIN_EXTEND_BYTES / page_size {
+            init = 1;
+        }
+    }
+    init = init.max(relative_bit + 1 - pip_used);
+    // PageSpace::extend(usedPages + initPages): what it RETURNS becomes
+    // initPages - the room already there past the page asked for when the
+    // file is longer than that, else the pages the file grew by (at least
+    // MIN_EXTEND_BYTES, a sixteenth of the file, at most
+    // DatabaseGrowthIncrement - 128 MB by default)
+    let page_num = sequence * per_pip + pip_used + init;
+    let max_page_number = file.byte_len() / page_size;
+    init = if page_num < max_page_number {
+        max_page_number - page_num
+    } else {
+        let req = page_num - max_page_number + 1;
+        let ext = if no_reserve {
+            req
+        } else {
+            req.max((max_page_number / 16).max(MIN_EXTEND_BYTES / page_size).min((128 << 20) / page_size))
+        };
+        file.grow((max_page_number + ext) * page_size);
+        ext
+    };
+    (pip_used + init).min(per_pip)
+}
+
+/// `PAG_allocate_pages`: `cnt` consecutive free pages - at an extent's
+/// boundary when `aligned` - taken from the first PIP that has them.
+/// The page numbers an SCN page and the next PIP own are stepped over,
+/// and those pages made, on the way. Returns the first page.
+pub fn allocate_pages(file: &mut Image, page_size: usize, cnt: u32, aligned: bool, hints: &mut Hints) -> Result<u32, String> {
+    let bytes_bit_pip = page_size - PIP_BITS_OFFSET;
+    let per_pip = bytes_bit_pip * 8;
+    let per_scn = pages_per_scn(page_size);
+    let extent = cnt >= PAGES_IN_EXTENT;
+    let cnt = cnt as usize;
+    let mut sequence = (if extent { hints.pip_with_extent } else { hints.pip_high_water }) as usize;
+    let mut to_alloc = cnt;
+    let mut first_page = 0u32;
+    while to_alloc > 0 {
+        if sequence > 1 << 20 {
+            return Err("PIP chain has no free page".into());
+        }
+        let pip_no = pip_page_no(page_size, sequence);
+        let mut pip = page(file, page_size, pip_no)
+            .map_err(|_| format!("PIP {} (page {}) outside the file", sequence, pip_no))?
+            .to_vec();
+        if pip[0] != PageType::PageInventory as u8 {
+            return Err(format!("page {} is not a PIP", pip_no));
+        }
+        let (old_min, old_extent, old_used) = (u32_at(&pip, 16) as usize, u32_at(&pip, 20) as usize, u32_at(&pip, 24) as usize);
+        const NONE: usize = usize::MAX;
+        let (mut first_bit, mut last_bit) = (NONE, NONE);
+        let mut pip_used = old_used;
+        let mut pip_min = if extent { old_min } else { per_pip };
+        let mut pip_extent = NONE;
+        let mut extra: Vec<usize> = Vec::new();
+        let free_bit = if extent { old_extent } else { old_min };
+        'bytes: for byte in free_bit >> 3..bytes_bit_pip {
+            let b = pip[PIP_BITS_OFFSET + byte];
+            if b == 0 {
+                to_alloc = cnt;
+                continue;
+            }
+            for i in 0..8 {
+                if b & (1 << i) == 0 {
+                    to_alloc = cnt;
+                    continue;
+                }
+                last_bit = byte * 8 + i;
+                let page_num = last_bit + sequence * per_pip;
+                let new_scn = page_num % per_scn == 0;
+                let new_pip = last_bit == per_pip - 1;
+                if new_scn || new_pip {
+                    if last_bit + 1 > pip_used {
+                        pip_used = ensure_disk_space(file, page_size, sequence, last_bit, pip_used);
+                    }
+                    let p = page_mut(file, page_size, page_num as u32)?;
+                    p.fill(0);
+                    put32(p, 12, page_num as u32);
+                    if new_scn {
+                        p[0] = PageType::ScnInventory as u8;
+                        put32(p, 16, (page_num / per_scn) as u32);
+                    } else {
+                        p[0] = PageType::PageInventory as u8;
+                        p[PIP_BITS_OFFSET..].fill(0xff);
+                    }
+                    extra.push(last_bit);
+                    if pip_min == last_bit {
+                        pip_min += 1;
+                    }
+                    to_alloc = cnt;
+                    if new_scn {
+                        continue;
+                    }
+                    break; // the last bit of this PIP: on to the new one
+                }
+                if pip_min > last_bit {
+                    pip_min = last_bit;
+                }
+                if i == 7 && b == 0xff && pip_extent > last_bit - 7 {
+                    pip_extent = last_bit - 7;
+                }
+                if to_alloc == cnt {
+                    if aligned && page_num % PAGES_IN_EXTENT as usize != 0 {
+                        continue;
+                    }
+                    first_bit = last_bit;
+                }
+                to_alloc -= 1;
+                if to_alloc == 0 {
+                    break 'bytes;
+                }
+            }
+        }
+        if to_alloc == 0 {
+            if last_bit + 1 > pip_used {
+                pip_used = ensure_disk_space(file, page_size, sequence, last_bit, pip_used);
+            }
+            for i in first_bit..=last_bit {
+                pip[PIP_BITS_OFFSET + i / 8] &= !(1 << (i % 8));
+            }
+            pip_min = pip_min.min(first_bit);
+            if pip_min == first_bit {
+                pip_min = last_bit + 1;
+            }
+            if pip_extent == NONE {
+                pip_extent = old_extent;
+            }
+            // pages of the free extent were taken: the mark moves past them
+            let extent_byte = pip_extent / 8;
+            if extent_byte >= first_bit / 8 && extent_byte <= last_bit / 8 {
+                pip_extent = (last_bit + 1 + 7) & !7;
+                let first = last_bit + sequence * per_pip;
+                let last = pip_extent + sequence * per_pip;
+                if first / per_scn != last / per_scn {
+                    let scn_bit = pip_extent - last % per_scn;
+                    if pip[PIP_BITS_OFFSET + scn_bit / 8] & (1 << (scn_bit % 8)) != 0 {
+                        pip_extent -= 8;
+                    }
+                }
+                if pip_extent == per_pip && pip[PIP_BITS_OFFSET + bytes_bit_pip - 1] & 0x80 != 0 {
+                    pip_extent -= 1;
+                }
+            }
+        } else {
+            if pip_extent == NONE {
+                pip_extent = per_pip;
+            }
+            if cnt == 1 {
+                pip_min = per_pip;
+            }
+        }
+        if pip_min >= per_pip && hints.pip_high_water as usize == sequence {
+            hints.pip_high_water = sequence as u32 + 1;
+        }
+        if pip_extent >= per_pip && hints.pip_with_extent as usize == sequence {
+            hints.pip_with_extent = sequence as u32 + 1;
+        }
+        for bit in extra {
+            pip[PIP_BITS_OFFSET + bit / 8] &= !(1 << (bit % 8));
+        }
+        put32(&mut pip, 16, pip_min as u32);
+        put32(&mut pip, 20, pip_extent as u32);
+        put32(&mut pip, 24, pip_used as u32);
+        if page(file, page_size, pip_no)? != &pip[..] {
+            page_mut(file, page_size, pip_no)?.copy_from_slice(&pip);
+        }
+        if to_alloc == 0 {
+            first_page = (first_bit + sequence * per_pip) as u32;
+        }
+        sequence += 1;
+    }
+    Ok(first_page)
+}
+
+/// How many records a relation's data pages hold - if every one is a
+/// plain primary version with nothing behind it (no back version, not a
+/// deleted stub, a fragment, a blob); None if any is not. Where that
+/// count is also the number of records a reader sees, the relation holds
+/// nothing a garbage collector could take away, and where its next
+/// record goes depends on its pages alone.
+pub fn plain_records(file: &Image, page_size: usize, rel: u16) -> Option<usize> {
+    let mut n = 0;
+    for dp in crate::pointer::relation_data_pages(file, page_size, rel) {
+        let p = crate::page_at(file, page_size, dp)?;
+        if p[0] != PageType::Data as u8 {
+            return None;
+        }
+        for i in 0..u16_at(p, 22) as usize {
+            let off = u16_at(p, DPG_RPT_OFFSET + i * 4) as usize;
+            if off == 0 {
+                continue;
+            }
+            // deleted, chain, fragment, incomplete, blob, and a back pointer
+            if u32_at(p, off + 4) != 0 || u16_at(p, off + 10) & (1 | 2 | 4 | 8 | 16) != 0 {
+                return None;
+            }
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
+/// The record number of a line of a data page: `dpg_sequence *
+/// max_records + line`.
+pub fn record_number(file: &Image, page_size: usize, page_no: u32, line: u16) -> Option<u64> {
+    let p = crate::page_at(file, page_size, page_no)?;
+    Some(u32_at(p, 16) as u64 * crate::format::max_recs_per_dp(page_size) + line as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PS: usize = 8192;
+
+    /// header, PIP (pages 0-3 taken), a pointer page of relation 42 with
+    /// one empty data page
+    fn file() -> Image {
+        let mut f = vec![0u8; PS * 4];
+        f[0] = PageType::Header as u8;
+        f[16..18].copy_from_slice(&(PS as u16).to_le_bytes());
+        let pip = PS;
+        f[pip] = PageType::PageInventory as u8;
+        put32(&mut f[pip..], 12, 1);
+        f[pip + PIP_BITS_OFFSET..pip + PS].fill(0xff);
+        f[pip + PIP_BITS_OFFSET] = 0xf0;
+        put32(&mut f[pip..], 16, 4); // pip_min
+        put32(&mut f[pip..], 20, 8); // pip_extent
+        put32(&mut f[pip..], 24, 4); // pip_used
+        let pp = PS * 2;
+        f[pp] = PageType::Pointer as u8;
+        f[pp + 1] = PPG_EOF;
+        put32(&mut f[pp..], 12, 2);
+        put16(&mut f[pp..], 24, 1);
+        put16(&mut f[pp..], 26, 42);
+        put32(&mut f[pp..], PPG_PAGE, 3);
+        let dp = PS * 3;
+        f[dp] = PageType::Data as u8;
+        put32(&mut f[dp..], 12, 3);
+        put16(&mut f[dp..], 20, 42);
+        Image::from_bytes(&f, PS)
+    }
+
+    fn slots(f: &Image) -> Vec<(u32, u8, usize)> {
+        let cap = data_pages_per_pp(PS) as usize;
+        let p = f.page(2).unwrap();
+        (0..u16_at(p, 24) as usize)
+            .map(|s| {
+                let dp = u32_at(p, PPG_PAGE + s * 4);
+                (dp, p[PPG_PAGE + cap * 4 + s], u16_at(f.page(dp).unwrap(), 22) as usize)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pages_fill_with_room_kept_and_the_relation_grows_by_extents() {
+        let mut f = file();
+        let mut hints = Hints::default();
+        let image = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let mut at = Vec::new();
+        for _ in 0..3000 {
+            let o = store(&mut f, PS, 42, 1, &image, 7, &mut hints).unwrap();
+            at.push(record_number(&f, PS, o.page_no, o.slot).unwrap());
+        }
+        // each record after the one before it: the natural order is the
+        // order of the stores
+        assert!(at.windows(2).all(|w| w[0] < w[1]));
+        let s = slots(&f);
+        let full: Vec<&(u32, u8, usize)> = s.iter().filter(|x| x.1 & PPG_DP_FULL != 0).collect();
+        // every full page holds the same number of records: a 25-byte
+        // record takes 28 and its line 4, and SPACE_FUDGE keeps 28 more
+        // for the back version each may get
+        let per = full[0].2;
+        assert_eq!(per, (PS - 24) / (28 + 4 + SPACE_FUDGE));
+        assert!(full.iter().all(|x| x.2 == per));
+        assert_eq!(full.len(), 3000 / per);
+        // the first eight pages come one at a time, the rest in extents:
+        // eight consecutive pages from a boundary, the unused ones empty
+        let pages: Vec<u32> = s.iter().map(|x| x.0).collect();
+        assert_eq!(&pages[..8], &[3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(s.len() % 8, 0);
+        for e in pages[8..].chunks(8) {
+            assert_eq!(e[0] % 8, 0);
+            assert!(e.windows(2).all(|w| w[1] == w[0] + 1));
+        }
+        assert!(s.iter().all(|x| (x.2 == 0) == (x.1 & PPG_DP_EMPTY != 0)));
+        assert_eq!(plain_records(&f, PS, 42), Some(3000));
+        // ppg_min_space stands at the first page that is not full
+        assert_eq!(u16_at(f.page(2).unwrap(), 28) as usize, full.len());
+        assert_eq!(hints.last_free_pri_dp, s[full.len()].0);
+    }
+
+    #[test]
+    fn an_empty_line_is_reused_but_never_line_zero_and_a_scattered_page_is_squeezed() {
+        let mut f = file();
+        let mut hints = Hints::default();
+        let wide = vec![0x5au8; 900];
+        let wide: Vec<u8> = wide.iter().enumerate().map(|(i, b)| b ^ (i as u8)).collect();
+        let mut lines = Vec::new();
+        for _ in 0..6 {
+            lines.push(store(&mut f, PS, 42, 1, &wide, 7, &mut hints).unwrap().slot);
+        }
+        assert_eq!(lines, [0, 1, 2, 3, 4, 5]);
+        // lines 0, 2 and 4 go: three holes, none against the free space
+        let rec_at = |f: &Image, l: usize| {
+            let p = f.page(3).unwrap();
+            let (o, n) = (u16_at(p, 24 + l * 4) as usize, u16_at(p, 26 + l * 4) as usize);
+            p[o..o + n].to_vec()
+        };
+        let kept: Vec<Vec<u8>> = [1, 3, 5].iter().map(|&l| rec_at(&f, l)).collect();
+        for l in [0usize, 2, 4] {
+            let p = crate::page_mut(&mut f, PS, 3).unwrap();
+            put16(p, 24 + l * 4, 0);
+            put16(p, 26 + l * 4, 0);
+        }
+        // the first empty line that is not line 0
+        let a = store(&mut f, PS, 42, 1, &wide, 7, &mut hints).unwrap();
+        assert_eq!((a.page_no, a.slot), (3, 2));
+        let b = store(&mut f, PS, 42, 1, &wide, 7, &mut hints).unwrap();
+        assert_eq!((b.page_no, b.slot), (3, 4));
+        // with line 0 alone empty a new line is added - and by now the
+        // room is only there once the page is squeezed
+        let big = vec![0x11u8; 0]
+            .into_iter()
+            .chain((0..2600).map(|i| (i * 7 % 251) as u8))
+            .collect::<Vec<u8>>();
+        let c = store(&mut f, PS, 42, 1, &big, 7, &mut hints).unwrap();
+        assert_eq!((c.page_no, c.slot), (3, 6));
+        for (k, &l) in [1usize, 3, 5].iter().enumerate() {
+            assert_eq!(rec_at(&f, l), kept[k], "line {} after the squeeze", l);
+        }
+        // records lie in line order from the page's end, nothing between
+        let p = f.page(3).unwrap();
+        let mut top = PS;
+        for l in 1..7 {
+            let (o, n) = (u16_at(p, 24 + l * 4) as usize, u16_at(p, 26 + l * 4) as usize);
+            if l == 6 {
+                assert!(o + roundup(n) <= top);
+            } else {
+                assert_eq!(o + roundup(n), top, "line {}", l);
+            }
+            top = o;
+        }
+    }
+}

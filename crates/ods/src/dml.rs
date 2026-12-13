@@ -1919,7 +1919,7 @@ pub(crate) fn trim_fill_tail(image: &mut Vec<u8>, fmt_len: usize) {
 /// in place; a 0x00 control byte is a no-op to the RLE decoder, and
 /// validation forgives a zero tail on a raw record). One helper so the
 /// INSERT, UPDATE and fragment writers cannot drift.
-fn packed_rhd(tx: u32, b_page: u32, b_line: u16, format_no: u8, image: &[u8]) -> Vec<u8> {
+pub(crate) fn packed_rhd(tx: u32, b_page: u32, b_line: u16, format_no: u8, image: &[u8]) -> Vec<u8> {
     let (pf, pdata) = packed_piece(image);
     fill_to_rhdf(rhd_bytes(tx, b_page, b_line, pf, format_no, &pdata))
 }

@@ -5130,14 +5130,18 @@ pub struct Change {
     pub relation: String,
     pub recno: Option<u64>,
     pub row: Option<Vec<Value>>,
+    /// for a NEW record, the record number the request took it to have
+    /// when it read the relation afterwards - where `DPM_store` puts it
+    /// (`fire_crab_ods::dpm`). [apply_changes] stores it there or fails.
+    pub placed: Option<u64>,
 }
 
 /// WRITE a request's changes into a database image, under one new
 /// committed transaction (its number is returned; 0 when there was
 /// nothing to write): a changed record's new version in its place with
-/// the old one behind it, an erased record's stub, a new record on the
-/// first data page with room - `fire_crab_ods::dml`, the writer the wire
-/// server's own statements go through.
+/// the old one behind it, an erased record's stub (`fire_crab_ods::dml`,
+/// the writer the wire server's own statements go through), a new record
+/// where the engine's `DPM_store` would put it (`fire_crab_ods::dpm`).
 ///
 /// The image is the one the request ran against (its record numbers are
 /// the changes' own). A relation with an index refuses: the index would
@@ -5179,13 +5183,30 @@ pub fn apply_changes(
             last.insert((c.relation.as_str(), r), i);
         }
     }
+    // ...and a record the request STORED and then changed is stored as it
+    // ended, where it was first put
+    let stored_at: std::collections::HashMap<(&str, u64), usize> = changes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.placed.map(|r| ((c.relation.as_str(), r), i)))
+        .collect();
     let tx = dml::begin_committed_tx(file, page_size)?;
+    // what the engine's attachment remembers from one store to the next
+    let mut hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints> = Default::default();
     for (i, c) in changes.iter().enumerate() {
         if c.recno.is_some_and(|r| last[&(c.relation.as_str(), r)] != i) {
             continue;
         }
         let (rel, format_no, descs) = &shapes[&c.relation];
-        let image = match &c.row {
+        // a change to a record this list stores: the store wrote it
+        if c.recno.is_some_and(|r| stored_at.contains_key(&(c.relation.as_str(), r)) && c.row.is_some()) {
+            continue;
+        }
+        let ended = match c.placed.and_then(|r| last.get(&(c.relation.as_str(), r))) {
+            Some(&j) if changes[j].row.is_some() => &changes[j].row,
+            _ => &c.row,
+        };
+        let image = match ended {
             Some(row) => Some(
                 format::encode_record(descs, row)
                     .ok_or_else(|| format!("a record of {} that does not encode", c.relation))?,
@@ -5207,7 +5228,17 @@ pub fn apply_changes(
         };
         match (c.recno, image) {
             (None, Some(image)) => {
-                dml::insert_record_under(file, page_size, *rel, *format_no, &image, tx)?;
+                // where DPM_store would put it (ods::dpm)
+                let at = fire_crab_ods::dpm::store(file, page_size, *rel, *format_no, &image, tx, hints.entry(*rel).or_default())?;
+                if let Some(claimed) = c.placed {
+                    let got = fire_crab_ods::dpm::record_number(file, page_size, at.page_no, at.slot);
+                    if got != Some(claimed) {
+                        return Err(format!(
+                            "a new record of {} read as record {} was stored as {:?}",
+                            c.relation, claimed, got
+                        ));
+                    }
+                }
             }
             (Some(recno), Some(image)) => {
                 let (page_no, slot) = place(file, recno)?;
@@ -5259,6 +5290,11 @@ struct Exec<'a> {
     /// (the first page with room), so a scan of one of these would have
     /// to guess its place in the order - it refuses
     stored: std::collections::BTreeSet<u16>,
+    /// the image with this request's stores done in it, for [Exec::place]
+    scratch: Option<fire_crab_ods::Image>,
+    place_hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints>,
+    placeable: std::collections::HashMap<u16, bool>,
+    placement_lost: bool,
     /// counts every write and every undo: "did anything change since"
     write_seq: u64,
     /// the scan being opened is a writing loop's own source: the ORDER
@@ -5523,6 +5559,10 @@ fn bind_and_execute_mode_inner(
         for_depth: 0,
         writable: Default::default(),
         stored: Default::default(),
+        scratch: None,
+        place_hints: Default::default(),
+        placeable: Default::default(),
+        placement_lost: false,
         write_seq: 0,
         write_scan: false,
         gen_overlay: std::collections::BTreeMap::new(),
@@ -5799,7 +5839,7 @@ impl<'a> Exec<'a> {
                     // a record this request stored: it is stored as changed
                     self.changes[(recno - NEW_RECORD) as usize].row = Some(row);
                 } else {
-                    self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: Some(row.clone()) });
+                    self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: Some(row.clone()), placed: None });
                     self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row)));
                 }
                 self.affected.modified += 1;
@@ -5839,8 +5879,17 @@ impl<'a> Exec<'a> {
                     let v = coerce_temporal(v, Some(slot))?;
                     row[fid] = v;
                 }
-                self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(row) });
-                self.stored.insert(rel);
+                let placed = self.place(rel, &row);
+                match placed {
+                    // it has a record number like any other: later reads find it there
+                    Some(recno) => {
+                        self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row.clone())));
+                    }
+                    None => {
+                        self.stored.insert(rel);
+                    }
+                }
+                self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(row), placed });
                 self.affected.modified += 1;
                 self.forget_reads();
             }
@@ -5852,7 +5901,7 @@ impl<'a> Exec<'a> {
                     // a record this request stored: it is not stored at all
                     self.changes[(recno - NEW_RECORD) as usize].row = None;
                 } else {
-                    self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: None });
+                    self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: None, placed: None });
                     self.overlay.entry(rel).or_default().insert(recno, None);
                 }
                 self.affected.modified += 1;
@@ -7569,7 +7618,46 @@ impl<'a> Exec<'a> {
             .filter_map(|c| resolve_relation(self.file, self.page_size, &c.relation))
             .collect();
         self.write_seq += 1;
+        // the engine takes an undone record off its page; where the next
+        // one goes after that is not followed
+        self.placement_lost = true;
         self.forget_reads();
+    }
+
+    /// WHERE A NEW RECORD GOES, when that can be known: the record is
+    /// stored - by `fire_crab_ods::dpm`, the engine's `DPM_store`
+    /// converted - into a private copy of the image, and its record number
+    /// there is its record number in the engine. Known while the request
+    /// has done nothing but store (a changed or an erased record takes
+    /// room for its old version, an undone store gives room back - neither
+    /// is followed) and the relation holds nothing a garbage collector
+    /// could clear away under the request.
+    fn place(&mut self, rel: u16, row: &[Value]) -> Option<u64> {
+        use fire_crab_ods::{dpm, format};
+        if self.placement_lost || self.changes.iter().any(|c| c.recno.is_some() || c.placed.is_none()) {
+            return None;
+        }
+        if !self.placeable.contains_key(&rel) {
+            let tips = TipChain::read(self.file, self.page_size)?;
+            let seen = visible_rows_now(self.file, self.page_size, rel, &[], &tips).len();
+            let settled = dpm::plain_records(self.file, self.page_size, rel) == Some(seen);
+            self.placeable.insert(rel, settled);
+        }
+        if !self.placeable[&rel] {
+            return None;
+        }
+        let (format_no, descs) = format::relation_formats(self.file, self.page_size, rel).into_iter().max_by_key(|(n, _)| *n)?;
+        let image = format::encode_record(&descs, row)?;
+        let page_size = self.page_size;
+        let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
+        let hints = self.place_hints.entry(rel).or_default();
+        match dpm::store(scratch, page_size, rel, format_no, &image, 0, hints) {
+            Ok(at) => dpm::record_number(scratch, page_size, at.page_no, at.slot),
+            Err(_) => {
+                self.placement_lost = true;
+                None
+            }
+        }
     }
 
     /// Everything read and kept for later rows is read again after a
@@ -7760,9 +7848,27 @@ impl<'a> Exec<'a> {
                 })
                 .collect(),
         };
-        // ...and, for a writing loop, the records it stored (a new record
-        // is addressed by its place in the change list)
+        // ...with the records it stored where the engine would have put
+        // them, each at its record number among the others
         let mut rows = rows;
+        if let Some(written) = self.overlay.get(&rel) {
+            let placed: Vec<u64> = self
+                .changes
+                .iter()
+                .filter(|c| resolve_relation(self.file, self.page_size, &c.relation) == Some(rel))
+                .filter_map(|c| c.placed)
+                .collect();
+            if !placed.is_empty() {
+                for recno in placed {
+                    if let Some(Some(row)) = written.get(&recno) {
+                        rows.push(RowHit { row: (**row).clone(), recno, txn: WRITTEN_TXN });
+                    }
+                }
+                rows.sort_by_key(|h| h.recno);
+            }
+        }
+        // ...and, for a writing loop, the records it stored without a
+        // known place (addressed by their index in the change list)
         if self.stored.contains(&rel) {
             for (i, c) in self.changes.iter().enumerate() {
                 if let (None, Some(row)) = (c.recno, &c.row) {

@@ -779,12 +779,15 @@ pub fn encode_record(descs: &[Descriptor], values: &[Value]) -> Option<Vec<u8>> 
         }
     }
     let mut out = vec![0u8; len];
+    // Record::nullify(): the whole flag area is ones - the bits past the
+    // last field too - and a field's bit is cleared as it gets a value
+    out[..descs.len().div_ceil(8)].fill(0xff);
     for (fid, d) in descs.iter().enumerate() {
         let v = values.get(fid).unwrap_or(&Value::Null);
         if matches!(v, Value::Null) {
-            out[fid / 8] |= 1 << (fid % 8);
             continue;
         }
+        out[fid / 8] &= !(1 << (fid % 8));
         if d.offset == 0 {
             return None; // a value for a field with no bytes (computed)
         }
@@ -1137,7 +1140,7 @@ mod encode_tests {
         ];
         let image = encode_record(&descs, &row).unwrap();
         assert_eq!(image.len(), 62);
-        assert_eq!(image[1] & 1, 1, "the ninth field's NULL bit");
+        assert_eq!((image[0], image[1]), (0, 0xff), "the ninth field's NULL bit, and the unused ones as Record::nullify leaves them");
         assert_eq!(decode_record(&image, &descs), row);
         // what does not fit or is not the field's kind is no image at all
         let bad = |fid: usize, v: Value| {

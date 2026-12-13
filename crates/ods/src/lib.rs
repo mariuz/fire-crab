@@ -43,6 +43,7 @@ pub mod ddl;
 pub mod decfloat;
 pub mod decmath;
 pub mod dml;
+pub mod dpm;
 pub mod expr;
 pub mod format;
 pub mod gc;

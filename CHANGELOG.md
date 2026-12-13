@@ -13,6 +13,44 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — `DPM_store` converted: a new record goes where the engine puts it
+
+### Converted
+- **`ods::dpm`** - dpm.epp's store path, function for function, for a
+  primary record that fits a page: `DPM_store`, `locate_space` (the page
+  of the last store, then the pointer pages from `ppg_min_space` past
+  every slot marked full, then a new page), `find_space` (the room
+  reserved for a back version of each primary record - `SPACE_FUDGE`; the
+  first empty line that is not line 0), `compress`, `mark_full`,
+  `extend_relation` (one page, or an extent of eight once the relation
+  holds eight) over pag.cpp's `PAG_allocate_pages` and `ensureDiskSpace`.
+  What the engine remembers between two stores is `dpm::Hints`.
+- `fire_crab_exe`: a request READS a relation after an INSERT into it.
+  The record is stored into a private copy of the image and has its
+  record number from there (`Change::placed`); `apply_changes` stores
+  through `ods::dpm` and fails if a record does not land where the
+  request read it. Known while the request has only stored and the
+  relation holds nothing a garbage collector could take; otherwise a
+  read after the INSERT refuses as before.
+
+### Fixed
+- `format::encode_record` left the unused bits of the last NULL-flag
+  byte clear; `Record::nullify` sets the whole flag area and a field's bit
+  is cleared as it gets a value. Found by comparing record bytes.
+
+### Tests
+- `tests/live.rs`, `a_new_record_goes_where_the_engine_puts_it`: five
+  INSERT workloads (an empty table, after 300 rows, 5000 narrow rows,
+  holes a sweep left, emptied pages) through the engine and through
+  `apply_changes`; the relation lies the same in both files - pointer
+  slots and bits, every line's offset, length and bytes, the PIP's marks.
+- The request comparison: 55 of 57 agree, six new ones reading after up
+  to 900 INSERTs (natural order, an aggregate, UPDATE and DELETE of the
+  new records).
+- `ods::dpm` unit tests: pages fill with the reserve kept and the
+  relation grows by aligned extents; an empty line is reused, never line
+  0; a scattered page is squeezed with its records intact.
+
 ## 2026-12-13 — INSERT in the BLR executor, and its changes written into the file
 
 ### Converted

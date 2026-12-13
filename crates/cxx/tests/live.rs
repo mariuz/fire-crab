@@ -370,6 +370,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_W_RC", "RETURNS (A INTEGER, B INTEGER, C INTEGER, D INTEGER) AS DECLARE X INTEGER; BEGIN SELECT COUNT(*) FROM W INTO :X; A = ROW_COUNT; FOR SELECT ID FROM W WHERE ID <= 7 INTO :X DO X = X + 1; B = ROW_COUNT; UPDATE W SET K = 1 WHERE ID < 0; C = ROW_COUNT; DELETE FROM W WHERE ID IN (3, 4, 5); D = ROW_COUNT; SUSPEND; END", vec![vec![]]),
         ("P_W_INS", "(A INTEGER) RETURNS (RC1 INTEGER, RC2 INTEGER, RC3 INTEGER, RC4 INTEGER) AS BEGIN INSERT INTO W (ID, K, S, N) VALUES (1000 + :A, :A, 'new', :A / 4.0); RC1 = ROW_COUNT; INSERT INTO W (ID) VALUES (1001 + :A); INSERT INTO W (ID, S) VALUES (5000, 'far'); UPDATE W SET K = COALESCE(K, 0) + 1 WHERE ID >= 1000; RC2 = ROW_COUNT; DELETE FROM W WHERE ID = 1001 + :A; RC3 = ROW_COUNT; DELETE FROM W WHERE ID > 190; RC4 = ROW_COUNT; SUSPEND; END", vec![vec!["1"], vec!["77"]]),
         ("P_W_INS_ERR", "(A INTEGER) RETURNS (ERR INTEGER, KEPT INTEGER) AS BEGIN ERR = 0; BEGIN INSERT INTO W (ID, K) VALUES (3000, 1); INSERT INTO W (ID, K) VALUES (3001, 100 / :A); INSERT INTO W (ID, K) VALUES (3002, 3); WHEN ANY DO ERR = 1; END DELETE FROM W WHERE ID >= 3000; KEPT = ROW_COUNT; SUSPEND; END", vec![vec!["4"], vec!["0"]]),
+        ("P_W_INS_READ", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER, S VARCHAR(20), C INTEGER) AS DECLARE I INTEGER = 0; BEGIN WHILE (I < :A) DO BEGIN INSERT INTO W (ID, K, S, N) VALUES (7000 + :I, MOD(:I, 9), 'r' || :I, :I / 8.0); I = I + 1; END SELECT COUNT(*) FROM W INTO :C; FOR SELECT ID, K, S FROM W INTO :ID, :K, :S DO SUSPEND; FOR SELECT K, COUNT(*) FROM W WHERE ID >= 7000 GROUP BY K INTO :K, :C DO SUSPEND; END", vec![vec!["1"], vec!["40"], vec!["900"]]),
+        ("P_W_INS_THEN", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER) AS BEGIN INSERT INTO W (ID, K) VALUES (8000, 1); INSERT INTO W (ID, K) VALUES (8001, 2); FOR SELECT ID, K FROM W WHERE ID >= 8000 INTO :ID, :K DO SUSPEND; UPDATE W SET K = K + :A WHERE ID >= 8000; FOR SELECT ID, K FROM W WHERE ID >= 8000 INTO :ID, :K DO SUSPEND; DELETE FROM W WHERE ID = 8000; FOR SELECT FIRST 3 SKIP 198 ID, K FROM W INTO :ID, :K DO SUSPEND; END", vec![vec!["5"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_ROWS", "(A INTEGER) RETURNS (I INTEGER, R INTEGER) AS BEGIN I = 3; WHILE (I >= -1) DO BEGIN R = A / I; SUSPEND; I = I - 1; END WHEN ANY DO BEGIN R = -99; SUSPEND; END END", vec![vec!["12"]]),
         ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
@@ -457,7 +459,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(refused.len(), 2, "{:?}", refused);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_DML") || r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 53 && messages >= 800);
+    assert!(requests >= 57 && messages >= 2000);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());
@@ -556,4 +558,117 @@ fn the_engine_reads_the_changes_rust_applied() {
     for p in [&seed, &by_engine, &by_rust] {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// How a relation lies in a file: its pointer pages (slots, per-slot
+/// bits, `ppg_min_space`), each data page (flags, every line's offset and
+/// length, the record behind it without its transaction number), and the
+/// page inventory's marks.
+fn layout(path: &str, rel: u16) -> Vec<String> {
+    let (img, ps) = image(path);
+    let (u16_at, u32_at) = (|p: &[u8], a: usize| u16::from_le_bytes([p[a], p[a + 1]]), |p: &[u8], a: usize| u32::from_le_bytes([p[a], p[a + 1], p[a + 2], p[a + 3]]));
+    let cap = ods::format::data_pages_per_pp(ps) as usize;
+    let mut out = Vec::new();
+    let mut pps: Vec<(u32, u32)> = img.pages().enumerate().filter(|(_, p)| p[0] == 4 && u16_at(p, 26) == rel).map(|(i, p)| (u32_at(p, 16), i as u32)).collect();
+    pps.sort();
+    for (seq, n) in pps {
+        let p = img.page(n).unwrap();
+        let count = u16_at(p, 24) as usize;
+        out.push(format!("pp {} page {} flags {} count {} min_space {} next {}", seq, n, p[1], count, u16_at(p, 28), u32_at(p, 20)));
+        for s in 0..count {
+            let dp = u32_at(p, 32 + s * 4);
+            out.push(format!(" slot {} -> {} bits {:#04x}", s, dp, p[32 + cap * 4 + s]));
+            let Some(d) = img.page(dp).filter(|_| dp != 0) else { continue };
+            let lines = u16_at(d, 22) as usize;
+            out.push(format!("  dp {} type {} flags {:#04x} seq {} lines {}", dp, d[0], d[1], u32_at(d, 16), lines));
+            for l in 0..lines {
+                let (off, len) = (u16_at(d, 24 + l * 4) as usize, u16_at(d, 26 + l * 4) as usize);
+                let body: String = if off == 0 { String::new() } else { d[off + 4..off + len].iter().map(|b| format!("{:02x}", b)).collect() };
+                out.push(format!("   line {} at {} len {} {}", l, off, len, body));
+            }
+        }
+    }
+    let pip = img.page(1).unwrap();
+    out.push(format!("pip min {} extent {} used {}", u32_at(pip, 16), u32_at(pip, 20), u32_at(pip, 24)));
+    out
+}
+
+/// WHERE A NEW RECORD GOES. `ods::dpm` is dpm.epp's store path converted;
+/// here each of several workloads of INSERTs runs from one starting file
+/// through the engine and through `fire_crab_exe` + `apply_changes`, and
+/// the relation must then LIE the same in both files: the same data pages
+/// in the same pointer slots with the same bits, every record on the same
+/// line at the same offset with the same compressed bytes.
+#[test]
+fn a_new_record_goes_where_the_engine_puts_it() {
+    if !cxx::available() {
+        eprintln!("skipped: no engine on this box");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("fc-cxx-place-{}", std::process::id()));
+    let path = |tag: &str| format!("{}-{}.fdb", base.to_string_lossy(), tag);
+    // (name, rows the engine seeds, what it then deletes and lets go, the inserting procedure, its argument)
+    let wide = "INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y'));";
+    let cases: Vec<(&str, u32, &str, String, &str)> = vec![
+        ("empty table", 0, "", format!("{}", wide), "700"),
+        ("after 300 rows", 300, "", format!("{}", wide), "900"),
+        ("narrow rows", 50, "", "INSERT INTO W (ID) VALUES (:I);".to_string(), "5000"),
+        ("holes swept", 400, "DELETE FROM W WHERE MOD(ID, 3) = 0", format!("{}", wide), "600"),
+        ("pages emptied", 600, "DELETE FROM W WHERE ID BETWEEN 100 AND 450", format!("{}", wide), "800"),
+    ];
+    let mut alike = 0;
+    for (name, seeded, delete, insert, n) in &cases {
+        let (seed, by_engine, by_rust) = (path("seed"), path("engine"), path("rust"));
+        for p in [&seed, &by_engine, &by_rust] {
+            let _ = std::fs::remove_file(p);
+        }
+        let Ok(eng) = cxx::Engine::create(&seed) else {
+            eprintln!("skipped: the embedded engine did not create {}", seed);
+            return;
+        };
+        eng.exec("CREATE TABLE W (ID INTEGER, K INTEGER, S VARCHAR(200))").unwrap();
+        if *seeded > 0 {
+            eng.exec(&format!("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= {}) DO BEGIN {} I = I + 1; END END", seeded, wide)).unwrap();
+        }
+        eng.exec(&format!("CREATE PROCEDURE P_INS (A INTEGER) AS DECLARE I INTEGER = 10001; BEGIN WHILE (I <= 10000 + :A) DO BEGIN {} I = I + 1; END END", insert)).unwrap();
+        let rel: u16 = eng.query("SELECT RDB$RELATION_ID FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'W'").unwrap().lines()[0].trim().parse().unwrap();
+        drop(eng);
+        if !delete.is_empty() {
+            // the rows go, and a sweep takes what they left
+            cxx::Engine::attach(&seed).unwrap().exec(delete).unwrap();
+            let out = std::process::Command::new("gfix").args(["-sweep", &seed]).env("ISC_USER", "SYSDBA").output().expect("gfix");
+            assert!(out.status.success(), "gfix -sweep: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        std::fs::copy(&seed, &by_engine).unwrap();
+        std::fs::copy(&seed, &by_rust).unwrap();
+
+        cxx::Engine::attach(&by_engine).unwrap().exec(&format!("EXECUTE PROCEDURE P_INS({})", n)).unwrap();
+
+        let (mut img, ps) = image(&by_rust);
+        let blr = fire_crab_exe::procedure_blr(&img, ps, "P_INS").unwrap();
+        let request = fire_crab_exe::parse_writing(&blr).unwrap();
+        let (_, changes) = fire_crab_exe::execute_writing(&img, ps, &request, &[n.to_string()]).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        fire_crab_exe::apply_changes(&mut img, ps, &changes).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        std::fs::write(&by_rust, img.to_bytes()).unwrap();
+
+        let (theirs, ours) = (layout(&by_engine, rel), layout(&by_rust, rel));
+        let at = theirs.iter().zip(ours.iter()).position(|(a, b)| a != b);
+        let same = theirs == ours;
+        eprintln!("  {}: {} records stored, {} lines of layout, {}", name, changes.len(), ours.len(), if same { "the same in both files".to_string() } else { format!("DIFFERENT at {:?}", at) });
+        if let Some(i) = at.filter(|_| !same) {
+            for j in i.saturating_sub(3)..(i + 4).min(theirs.len()).min(ours.len()) {
+                eprintln!("    engine: {}\n    rust:   {}", &theirs[j][..theirs[j].len().min(110)], &ours[j][..ours[j].len().min(110)]);
+            }
+        }
+        alike += same as usize;
+        // the engine reads the file Rust wrote in the same natural order
+        let lie = "SELECT ID FROM W";
+        let read = |db: &str| cxx::Engine::attach(db).unwrap().query(lie).unwrap().lines();
+        assert_eq!(read(&by_engine), read(&by_rust), "{}: natural order", name);
+        for p in [&seed, &by_engine, &by_rust] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    eprintln!("a_new_record_goes_where_the_engine_puts_it: {} of {} workloads lie the same", alike, cases.len());
+    assert_eq!(alike, cases.len());
 }
