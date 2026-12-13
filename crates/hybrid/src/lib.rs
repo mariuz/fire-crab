@@ -37,9 +37,11 @@ _ZN3Jrd9IndexNode13computePrefixEPKhtS2_t|Jrd::IndexNode::computePrefix (btn.cpp
 _ZN3Jrd13IndexJumpNode12readJumpNodeEPh|Jrd::IndexJumpNode::readJumpNode (btn.cpp)|fire_crab_ods::btr::read_jump_node
 _ZN3Jrd13IndexJumpNode13writeJumpNodeEPh|Jrd::IndexJumpNode::writeJumpNode (btn.cpp)|fire_crab_ods::btr::jump_node_header
 _ZNK3Jrd13IndexJumpNode15getJumpNodeSizeEv|Jrd::IndexJumpNode::getJumpNodeSize (btn.cpp)|fire_crab_ods::btr::jump_node_size
+_ZNK3Jrd10Compressor4packEPKhPh|Jrd::Compressor::pack (sqz.cpp)|fire_crab_ods::sqz::store_runs + encode_runs
+_ZN3Jrd10Compressor17getUnpackedLengthEjPKh|Jrd::Compressor::getUnpackedLength (sqz.cpp)|fire_crab_ods::sqz::unpacked_length
 ";
 
-const N: usize = 10;
+const N: usize = 12;
 const NAMES: [&str; N] = [
     "Compressor::unpack",
     "Difference::apply",
@@ -51,6 +53,8 @@ const NAMES: [&str; N] = [
     "IndexJumpNode::readJumpNode",
     "IndexJumpNode::writeJumpNode",
     "IndexJumpNode::getJumpNodeSize",
+    "Compressor::pack",
+    "Compressor::getUnpackedLength",
 ];
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
@@ -416,4 +420,78 @@ pub unsafe extern "C" fn jump_node_size(this: *const IndexJumpNode) -> u16 {
     }
     count(9, false);
     fire_crab_ods::btr::jump_node_size((*this).prefix, (*this).length) as u16
+}
+
+// `class Compressor` (sqz.h): `HalfStaticArray<int, 256> m_runs` - the
+// pool, 256 inline ints, count, capacity, data - then `m_length`. The
+// offsets are held by `sqz.layout` in crates/cxx/tests/internal.rs.
+const COMPRESSOR_RUN_COUNT: usize = 1032;
+const COMPRESSOR_RUN_DATA: usize = 1040;
+const COMPRESSOR_LENGTH: usize = 1048;
+
+extern "C" {
+    #[link_name = "__real__ZNK3Jrd10Compressor4packEPKhPh"]
+    fn real_pack(this: *const u8, input: *const u8, output: *mut u8);
+    #[link_name = "__real__ZN3Jrd10Compressor17getUnpackedLengthEjPKh"]
+    fn real_unpacked_length(in_len: u32, input: *const u8) -> u32;
+}
+
+/// `void Compressor::pack(const UCHAR* input, UCHAR* output) const` -
+/// write the record the compressor was made for.
+///
+/// The object holds the C++ constructor's run list. Rust makes its own
+/// decision for the same bytes (`sqz::store_runs`) and, when that is the
+/// list the object holds, writes the record from it. When it is not,
+/// the record is written from the object's list all the same and the
+/// call is counted as fallen back: that is a compressor the engine
+/// truncated to fill a page with a fragment (its list no longer covers
+/// the whole record), or a disagreement.
+///
+/// # Safety
+/// `this` is a `Jrd::Compressor`; `input` is the record it was made for
+/// (or the part its truncated runs cover); `output` has
+/// `getPackedLength()` bytes.
+#[export_name = "__wrap__ZNK3Jrd10Compressor4packEPKhPh"]
+pub unsafe extern "C" fn pack(this: *const u8, input: *const u8, output: *mut u8) {
+    if off() {
+        return real_pack(this, input, output);
+    }
+    let count = (this.add(COMPRESSOR_RUN_COUNT) as *const u32).read() as usize;
+    let length = (this.add(COMPRESSOR_LENGTH) as *const u32).read() as usize;
+    if count == 0 {
+        // stored raw; nothing here says how long the record was to check
+        // that decision (the constructor is compared in tests/internal.rs)
+        std::ptr::copy_nonoverlapping(input, output, length);
+        self::count(10, false);
+        return;
+    }
+    let data = (this.add(COMPRESSOR_RUN_DATA) as *const *const i32).read();
+    let theirs: Vec<i64> = std::slice::from_raw_parts(data, count).iter().map(|&r| r as i64).collect();
+    let covered: usize = theirs.iter().map(|r| r.unsigned_abs() as usize).sum();
+    let record = std::slice::from_raw_parts(input, covered);
+    let out = std::slice::from_raw_parts_mut(output, length);
+    let (ours_len, ours) = fire_crab_ods::sqz::store_runs(record);
+    let agreed = ours_len == length && ours == theirs;
+    match fire_crab_ods::sqz::encode_runs(&theirs, record, out) {
+        Some(n) if n == length => self::count(10, !agreed),
+        // a list that does not fill its own length: the engine's to write
+        _ => {
+            self::count(10, true);
+            real_pack(this, input, output)
+        }
+    }
+}
+
+/// `static ULONG Compressor::getUnpackedLength(ULONG inLength, const
+/// UCHAR* input)` - validation's question of every record.
+///
+/// # Safety
+/// `input` is `in_len` readable bytes.
+#[export_name = "__wrap__ZN3Jrd10Compressor17getUnpackedLengthEjPKh"]
+pub unsafe extern "C" fn unpacked_length(in_len: u32, input: *const u8) -> u32 {
+    if off() {
+        return real_unpacked_length(in_len, input);
+    }
+    count(11, false);
+    fire_crab_ods::sqz::unpacked_length(std::slice::from_raw_parts(input, in_len as usize))
 }

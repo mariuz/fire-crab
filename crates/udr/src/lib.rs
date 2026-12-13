@@ -55,6 +55,8 @@ pub const PIECES: &[(&str, &str, &str, Piece)] = &[
     ("df.cmp", "a, b", "decfloat::cmp -> -1 / 0 / 1", p_df_cmp),
     ("sqz.pack", "hex", "sqz::pack - record RLE compression, hex in / hex out", p_sqz_pack),
     ("sqz.unpack", "hex", "sqz::unpack", p_sqz_unpack),
+    ("sqz.runs", "record hex", "sqz::store_runs - the length the record is stored at and its run list (none = raw)", p_sqz_runs),
+    ("sqz.unpacked_length", "compressed hex", "sqz::unpacked_length", p_sqz_unpacked_length),
     ("diff.apply", "differences hex, record hex", "tra::apply_differences - a back version from its delta", p_diff_apply),
     ("diff.make", "record hex, record hex", "tra::make_differences - the delta that turns the first into the second; NULL when it does not fit", p_diff_make),
     ("btn.node", "leaf 0/1, kind (0 node, 1 end of level, 2 end of bucket), prefix, key suffix hex, record number, page number", "btr::node_header + read_node - an index node as written, and read back", p_btn_node),
@@ -222,6 +224,17 @@ fn p_btn_node(a: &[Option<&str>]) -> Answer {
         back.is_end_level as u8,
         back.next_at
     )))
+}
+
+fn p_sqz_runs(a: &[Option<&str>]) -> Answer {
+    let Some(h) = arg(a, 0) else { return Ok(None) };
+    let (len, runs) = fire_crab_ods::sqz::store_runs(&unhex(h)?);
+    Ok(Some(format!("{}:{}", len, runs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(","))))
+}
+
+fn p_sqz_unpacked_length(a: &[Option<&str>]) -> Answer {
+    let Some(h) = arg(a, 0) else { return Ok(None) };
+    Ok(Some(fire_crab_ods::sqz::unpacked_length(&unhex(h)?).to_string()))
 }
 
 fn p_btn_jump(a: &[Option<&str>]) -> Answer {

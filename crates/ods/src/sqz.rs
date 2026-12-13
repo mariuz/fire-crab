@@ -145,6 +145,113 @@ pub fn unpack_into(input: &[u8], out: &mut [u8]) -> Option<usize> {
 /// raw, `rhd_not_packed`, when packing gains nothing) is the caller's
 /// decision, as it is `Compressor`'s caller's.
 pub fn pack(input: &[u8]) -> Vec<u8> {
+    let runs = runs(input);
+    let mut out = vec![0u8; packed_length(&runs)];
+    encode_runs(&runs, input, &mut out);
+    out
+}
+
+/// The bytes a run list packs to - `Compressor`'s `m_length` of a
+/// record it compresses.
+pub fn packed_length(runs: &[i64]) -> usize {
+    runs.iter()
+        .map(|&r| match r {
+            r if r >= 0 => 1 + r as usize,
+            r if -r <= 128 => 2,
+            r if -r <= u16::MAX as i64 => 4,
+            _ => 6,
+        })
+        .sum()
+}
+
+/// What the engine STORES of a record: (length on the page, run list).
+/// An empty list means raw - when packing would not make the record
+/// shorter the constructor drops its runs and the record goes down as it
+/// is (`rhd_not_packed`).
+pub fn store_runs(input: &[u8]) -> (usize, Vec<i64>) {
+    let runs = runs(input);
+    let packed = packed_length(&runs);
+    if packed >= input.len() {
+        (input.len(), Vec::new())
+    } else {
+        (packed, runs)
+    }
+}
+
+/// `Compressor::pack` (sqz.cpp): lay a record down by a run list - a
+/// positive run is that many literal bytes behind their count, a
+/// negative one a repeated byte behind its length (one control byte up
+/// to 128, the `-1` form with a `u16` up to 65535, the `-2` form with a
+/// `u32` beyond). Returns the bytes written, None when `input` or `out`
+/// is too short for the runs.
+pub fn encode_runs(runs: &[i64], input: &[u8], out: &mut [u8]) -> Option<usize> {
+    let (mut at, mut o) = (0usize, 0usize);
+    for &length in runs {
+        if length < 0 {
+            let zip = (-length) as usize;
+            if zip <= 128 {
+                *out.get_mut(o)? = length as i8 as u8;
+                o += 1;
+            } else if zip <= u16::MAX as usize {
+                *out.get_mut(o)? = -1i8 as u8;
+                out.get_mut(o + 1..o + 3)?.copy_from_slice(&(zip as u16).to_le_bytes());
+                o += 3;
+            } else {
+                *out.get_mut(o)? = -2i8 as u8;
+                out.get_mut(o + 1..o + 5)?.copy_from_slice(&(zip as u32).to_le_bytes());
+                o += 5;
+            }
+            *out.get_mut(o)? = *input.get(at)?;
+            o += 1;
+            at += zip;
+        } else {
+            let n = length as usize;
+            *out.get_mut(o)? = n as u8;
+            out.get_mut(o + 1..o + 1 + n)?.copy_from_slice(input.get(at..at + n)?);
+            o += 1 + n;
+            at += n;
+        }
+    }
+    Some(o)
+}
+
+/// `Compressor::getUnpackedLength` (sqz.cpp): the record length a
+/// compressed stream unpacks to, 0 for a stream that ends inside a
+/// repeat run's header.
+pub fn unpacked_length(input: &[u8]) -> u32 {
+    let end = input.len();
+    let (mut at, mut result) = (0usize, 0u32);
+    while at < end {
+        let length = input[at] as i8 as i32;
+        at += 1;
+        if length < 0 {
+            let mut zip = (-length) as u32;
+            if length == -1 {
+                // past the end here the engine reads on and then answers 0
+                let Some(b) = input.get(at..at + 2) else { return 0 };
+                zip = u16::from_le_bytes([b[0], b[1]]) as u32;
+                at += 2;
+            } else if length == -2 {
+                let Some(b) = input.get(at..at + 4) else { return 0 };
+                zip = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                at += 4;
+            }
+            if at >= end {
+                return 0;
+            }
+            at += 1;
+            result = result.wrapping_add(zip);
+        } else {
+            result = result.wrapping_add(length as u32);
+            at += length as usize;
+        }
+    }
+    result
+}
+
+/// The run list `Compressor`'s constructor makes of a record (sqz.cpp):
+/// positive = literal bytes, negative = a repeated byte. See [pack].
+pub fn runs(input: &[u8]) -> Vec<i64> {
     const MIN_COMPRESS_RUN: usize = 8;
     const MAX_NONCOMP_RUN: i64 = 127;
     let end = input.len();
@@ -212,31 +319,7 @@ pub fn pack(input: &[u8]) -> Vec<u8> {
         }
         runs.push(-(count as i64));
     }
-    // Compressor::pack
-    let mut out = Vec::with_capacity(input.len() / 2 + 8);
-    let mut at = 0usize;
-    for &length in &runs {
-        if length < 0 {
-            let zip = (-length) as usize;
-            if zip <= 128 {
-                out.push(length as i8 as u8);
-            } else if zip <= u16::MAX as usize {
-                out.push(-1i8 as u8);
-                out.extend_from_slice(&(zip as u16).to_le_bytes());
-            } else {
-                out.push(-2i8 as u8);
-                out.extend_from_slice(&(zip as u32).to_le_bytes());
-            }
-            out.push(input[at]);
-            at += zip;
-        } else {
-            let n = length as usize;
-            out.push(n as u8);
-            out.extend_from_slice(&input[at..at + n]);
-            at += n;
-        }
-    }
-    out
+    runs
 }
 
 /// The run-length stream `gbak` writes into a backup (burp's own

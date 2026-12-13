@@ -257,6 +257,48 @@ fn index_nodes() {
     assert!(nodes >= 900);
 }
 
+/// THE COMPRESSOR'S DECISIONS, not only its bytes: the run list the
+/// engine's constructor makes of each record and the length it would
+/// store it at (raw when packing gains nothing) against
+/// `sqz::store_runs`, and `Compressor::getUnpackedLength` against
+/// `sqz::unpacked_length` over every packed stream and over streams cut
+/// short at each of their first bytes.
+#[test]
+fn record_compression_runs() {
+    if !cxx::internal() {
+        return;
+    }
+    // m_runs (an inline array of 256 ints behind its pool), its count and
+    // data pointer, m_length - what crates/hybrid reads a Compressor by
+    assert_eq!(text(cxx::call("sqz.layout", &[])), "0,1032,1040,1048,1056,4", "Compressor's layout moved: crates/hybrid must follow");
+    let (mut ran, mut raw, mut diffs) = (0usize, 0usize, Vec::new());
+    let mut cell = |name: &str, arg: &str, what: String| {
+        let a = [Some(arg)];
+        let (c, r) = (text(cxx::call(name, &a)), text(rust::call(name, &a)));
+        ran += 1;
+        if c != r && diffs.len() < 8 {
+            diffs.push(format!("{} of {}\n     c++:  {}\n     rust: {}", name, what, &c[..c.len().min(100)], &r[..r.len().min(100)]));
+        }
+        c
+    };
+    for rec in records() {
+        let h = hex(&rec);
+        let runs = cell("sqz.runs", &h, format!("a {}-byte record", rec.len()));
+        if runs.ends_with(':') {
+            raw += 1;
+        }
+        let packed = text(cxx::call("sqz.pack", &[Some(&h)]));
+        cell("sqz.unpacked_length", &packed, format!("a {}-byte record's stream", rec.len()));
+        // cut short: inside a run header, inside a literal, on a boundary
+        for cut in 1..packed.len().min(2 * 12) / 2 {
+            cell("sqz.unpacked_length", &packed[..cut * 2], format!("the first {} bytes of a stream", cut));
+        }
+    }
+    eprintln!("record_compression_runs: {} cells; {} of {} records are stored raw", ran, raw, records().len());
+    assert!(diffs.is_empty(), "cells differ\n{}", diffs.join("\n"));
+    assert!(ran >= 3000 && raw >= 5);
+}
+
 /// The jump node codec: `IndexJumpNode::getJumpNodeSize`, `writeJumpNode`
 /// and `readJumpNode` against `btr::jump_node_size`, `jump_node_header`
 /// and `read_jump_node`, over every one- and two-byte form of prefix and

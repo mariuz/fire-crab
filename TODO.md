@@ -146,7 +146,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures
             (an `rpb` scan is done - `live.records`; next a compiled request, a `Record` from
             descriptors, `DPM_store`); R2 breadth (`CVT2_compare`, `CVT_get_*`, `Decimal128`,
-            `Compressor` pack; `Difference`, `IndexNode`, `IndexJumpNode` are done) and the upstream QA
+            `Decimal128` next; `Compressor`, `Difference`, `IndexNode`, `IndexJumpNode` are done) and the upstream QA
             suite against the hybrid root; R3 auth plugin; R3 intl / external engine / trace; R4 provider.
       - [ ] the built tree is source HEAD (2183) and the installed engine 2182: rebuild the tree at the
             installed commit, or install the tree's build, so `Engine::linked` and the embedded engine

@@ -80,10 +80,18 @@ for fn in "Difference::make 300" "Difference::apply 300" "IndexNode::writeNode 5
     c=$(sed -n "s/^$1 calls=\([0-9]*\) fell_back=0\$/\1/p" "$W/count.on" 2>/dev/null)
     if [ "${c:-0}" -ge "$2" ]; then ok "2 $1 ran in Rust, no fallback [at least $2 calls]"; else bad "2 $1 ran in Rust, no fallback [$(grep "^$1 " "$W/count.on" 2>/dev/null)]"; fi
 done
+# Compressor::pack: Rust decides the runs itself and compares them with the
+# object's; a call "fell back" when they differ - a compressor the engine
+# truncated to cut a record into fragments, which this workload makes few of
+pc=$(sed -n 's/^Compressor::pack calls=\([0-9]*\) .*/\1/p' "$W/count.on" 2>/dev/null); pf=$(sed -n 's/^Compressor::pack .*fell_back=\([0-9]*\)$/\1/p' "$W/count.on" 2>/dev/null)
+if [ "${pc:-0}" -ge 5000 ] && [ "${pf:-$pc}" -le $(( ${pc:-0} / 50 )) ]; then ok "2 Compressor::pack wrote the records from Rust, its own run list agreeing [at least 5000 calls, at most 1 in 50 on another list]"
+else bad "2 Compressor::pack wrote the records from Rust, its own run list agreeing [$(grep "^Compressor::pack " "$W/count.on" 2>/dev/null)]"; fi
 if [ ! -e "$W/count.off" ]; then ok "2 with FC_HYBRID=off no call is counted"; else bad "2 with FC_HYBRID=off no call is counted [$(cat "$W/count.off")]"; fi
 
 echo "--- 3. the database the hybrid wrote"
-v=$("$ROOT/bin/gfix" -v -full -user SYSDBA "$D/hybrid-$TAG-on.fdb" 2>&1)
+v=$(FC_HYBRID_LOG="$W/count.v" "$ROOT/bin/gfix" -v -full -user SYSDBA "$D/hybrid-$TAG-on.fdb" 2>&1)
+u=$(sed -n 's/^Compressor::getUnpackedLength calls=\([0-9]*\) fell_back=0$/\1/p' "$W/count.v" 2>/dev/null)
+if [ "${u:-0}" -ge 3000 ]; then ok "3 ...asking Rust for every record's length [Compressor::getUnpackedLength, at least 3000 calls]"; else bad "3 ...asking Rust for every record's length [$(grep "^Compressor::getUnpackedLength " "$W/count.v" 2>/dev/null)]"; fi
 if [ -z "$v" ]; then ok "3 gfix -v -full, run on the hybrid, finds nothing"; else bad "3 gfix -v -full, run on the hybrid, finds nothing"; echo "$v" | head -5 | sed 's/^/     /'; fi
 printf '%s' "$QUERIES" | FC_HYBRID=off "$ROOT/bin/isql" -q -user SYSDBA "$D/hybrid-$TAG-on.fdb" > "$W/cross.cpp" 2>&1
 printf '%s' "$QUERIES" | FC_HYBRID=on "$ROOT/bin/isql" -q -user SYSDBA "$D/hybrid-$TAG-off.fdb" > "$W/cross.rust" 2>&1
@@ -95,5 +103,5 @@ if [ -z "$b" ] && [ "$r" = "$(cat "$W/cross.cpp")" ]; then ok "3 a backup taken 
 else bad "3 a backup taken on the hybrid restores on the C++ to the same answers"; echo "$b" | head -4 | sed 's/^/     /'; fi
 
 echo "ran $ran checks"
-if [ "$ran" -lt 16 ]; then echo "FAIL only $ran checks ran; 16 were measured"; fail=1; fi
+if [ "$ran" -lt 18 ]; then echo "FAIL only $ran checks ran; 18 were measured"; fail=1; fi
 exit $fail

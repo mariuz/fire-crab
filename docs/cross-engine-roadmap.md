@@ -48,7 +48,7 @@ right-hand columns are the bridges' state TODAY and the next step.
 
 | Firebird module | conv | C++ in Rust | Rust in C++ |
 |---|---|---|---|
-| `sqz.cpp` record compression, differences | `ods::sqz`, `ods::tra` | **L3 done**: `sqz.pack/unpack/store`, `diff.make/apply` - byte-identical both ways | **R2 done**: `Compressor::unpack`, `Difference::apply`, `Difference::make`, `Difference::makeNoDiff`. Next: the `Compressor` constructor + `pack` (a class with state - state its layout) |
+| `sqz.cpp` record compression, differences | `ods::sqz`, `ods::tra` | **L3 done**: `sqz.pack/unpack/store/runs/unpacked_length`, `diff.make/apply` - byte-identical both ways | **R2 done**: `Compressor::unpack`, `pack` (reads the object's run list by stated offsets and checks Rust's own against it), `getUnpackedLength`, `Difference::apply`, `Difference::make`, `Difference::makeNoDiff`. Left: the constructor and `truncate` / `truncateTail`, which fill an engine container (`HalfStaticArray`) - the list is compared in `sqz.runs` instead |
 | `ods.h`, `ods.cpp`, `pag.cpp` page layouts, PIP, header | `ods::{pages,header,pip}`, `pio` | L4: `PAG_*` under `Live` (next: header/PIP fields beside `ods::header`) | R2: `PAG_header` readers are static inside `pag.cpp`; candidates are the `Ods::` helpers (`bytesBitPIP`, `maxRecsPerDP`) |
 | `dpm.epp` data-page manager | `ods::{pointer,data,dml}` | **L4 done**: `DPM_data_pages`. **L5 first step done**: `live.records` - `DPM_next` + the version chase + `VIO_data` over a `record_param` the snippet builds, against `tra::visible_rows`. Next: `DPM_store` beside `dml::insert_record` | R2 after that: `DPM_data_pages`, then record fetch |
 | `btr.cpp`, `btn.cpp`, `idx.cpp` B-tree | `ods::{btr,btw}` | **L4 done**: every leaf entry through CCH + `IndexNode`. **L3 done**: `btn.node` / `btn.prefix` / `btn.jump` - `writeNode`, `getNodeSize`, `readNode`, `computePrefix` and the three `IndexJumpNode` functions cell by cell; `generate_jump_nodes` (static) through the pages it leaves, against `btr::JumpTable`. Next: `BTR_key` / `BTR_make_key` beside `btw::build_index_key` | **R2 done**: `IndexNode::writeNode`, `getNodeSize`, `computePrefix` (`readNode` is inline in `btn.h` - no symbol to wrap) and `IndexJumpNode::readJumpNode`, `writeJumpNode`, `getJumpNodeSize`. Next: `BTR_key` compression (`compress`, static - needs a wrapped caller) |
@@ -107,7 +107,7 @@ right-hand columns are the bridges' state TODAY and the next step.
    from descriptors, store through `DPM_store`. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`
-   arithmetic, `Compressor` pack (`Difference`, `IndexNode` and `IndexJumpNode` are done) - each a line
+   arithmetic (`Compressor`, `Difference`, `IndexNode` and `IndexJumpNode` are done) - each a line
    in `crates/hybrid` and a cell in `qa/serve-real-hybrid.sh`; then run
    the upstream QA suite (`extern/firebird-qa`) against the hybrid root.
 3. **R3 auth**: SRP server + client + user management as a Rust plugin.

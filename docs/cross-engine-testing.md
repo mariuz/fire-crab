@@ -320,6 +320,8 @@ Replaced today:
 | C++ function | Rust | what then runs on Rust |
 |---|---|---|
 | `Jrd::Compressor::unpack` | `ods::sqz::unpack_into` | every record the engine reads, of every table and system table |
+| `Jrd::Compressor::pack` | `ods::sqz::store_runs`, `encode_runs` | every record the engine stores |
+| `Jrd::Compressor::getUnpackedLength` | `ods::sqz::unpacked_length` | validation's length of every record (`gfix -v`) |
 | `Jrd::Difference::make`, `makeNoDiff` | `ods::tra::make_differences`, `make_no_differences` | the back version every UPDATE stores |
 | `Jrd::Difference::apply` | `ods::tra::apply_differences_into` | every older version a snapshot reads back |
 | `Jrd::IndexNode::writeNode`, `getNodeSize`, `computePrefix` | `ods::btr::node_header`, `compute_prefix` | every index entry the engine inserts, splits or rebuilds |
@@ -347,7 +349,15 @@ doubles, duplicates) with the engine and regenerates each table with
 (each entry points at a node and holds the bytes it shares with its
 predecessor).
 
-`qa/serve-real-hybrid.sh` (16 cells): a workload - inserts, updates,
+`Compressor::pack` is a member of a class with a private run list, made
+by a constructor that is not replaced. The wrapper reads the list out of
+the object (offsets held by `sqz.layout`), makes Rust's own decision for
+the same bytes and compares the two before it writes: a call counts as
+fallen back when the lists differ, which a compressor truncated for a
+fragment does legitimately. On the gate's workload 16612 records were
+written and Rust's list was the object's on every one.
+
+`qa/serve-real-hybrid.sh` (18 cells): a workload - inserts, updates,
 deletes, and a snapshot that must read the versions from before two
 autonomous updates - prints the same bytes with Rust and with C++; the
 counters show the Rust calls of each function and no fallback;

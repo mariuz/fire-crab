@@ -13,6 +13,22 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-13 — the record compressor's write side inside the engine
+
+### Added
+- `ods::sqz::runs`, `store_runs`, `packed_length`, `encode_runs` (`pack`
+  split into the constructor's decision and `Compressor::pack`'s
+  writing) and `unpacked_length` (`Compressor::getUnpackedLength`).
+  Snippets `sqz.runs`, `sqz.unpacked_length`, `sqz.layout` and pieces;
+  `tests/internal.rs` `record_compression_runs`: 4973 cells - the run
+  list and stored length of 412 records (66 stored raw), and the
+  unpacked length of each stream whole and cut short.
+- **The hybrid engine runs twelve Rust functions**: `Compressor::pack`
+  (Rust computes its own run list and compares it with the object's
+  before writing - 16612 records on the gate's workload, all agreeing)
+  and `Compressor::getUnpackedLength` (7866 calls from `gfix -v -full`).
+  Gate: 18 cells.
+
 ## 2026-12-13 — index pages carry the engine's jump table
 
 ### Converted
