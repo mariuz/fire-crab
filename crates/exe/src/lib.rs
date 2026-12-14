@@ -5252,18 +5252,20 @@ pub fn apply_changes(
         indexes.insert(rel, plain_indexes(file, page_size, rel, &descs).map_err(|e| format!("relation {}: {}", c.relation, e))?);
         shapes.insert(c.relation.clone(), (rel, no, descs));
     }
-    // ONE VERSION A RECORD: a record the request changed twice (updated,
-    // then updated again or erased) gets its LAST state alone - the
-    // engine too keeps one version per transaction, rewriting its own in
-    // place (VIO_modify over a record the transaction already owns).
+    // ONE VERSION A RECORD, as the engine keeps one per transaction: the
+    // first change of a record makes its new version (the old one goes
+    // behind), every later one REWRITES that version where it lies
+    // (VIO_update_in_place - `dpm::rewrite`), and so does a change to a
+    // record the list itself stored. The page work is done change by
+    // change, in order; the INDEX entries are those of the state the
+    // record ENDS in (the ones of the states between are taken away as
+    // the statements' savepoints merge - `garbageCollectIdxLite`).
     let mut last: std::collections::HashMap<(&str, u64), usize> = Default::default();
     for (i, c) in changes.iter().enumerate() {
         if let Some(r) = c.recno {
             last.insert((c.relation.as_str(), r), i);
         }
     }
-    // ...and a record the request STORED and then changed is stored as it
-    // ended, where it was first put
     let stored_at: std::collections::HashMap<(&str, u64), usize> = changes
         .iter()
         .enumerate()
@@ -5274,25 +5276,19 @@ pub fn apply_changes(
     // what the engine's attachment remembers from one store to the next
     let mut hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints> = Default::default();
     for c in changes.iter() {
-        // ...at the place in the order of its FIRST change
-        let mut c = c;
-        if let Some(r) = c.recno {
-            let key = (c.relation.as_str(), r);
-            if !seen.insert(key) {
-                continue;
-            }
-            c = &changes[last[&key]];
-        }
         let (rel, format_no, descs) = &shapes[&c.relation];
-        // a change to a record this list stores: the store wrote it
-        if c.recno.is_some_and(|r| stored_at.contains_key(&(c.relation.as_str(), r)) && c.row.is_some()) {
-            continue;
-        }
-        let ended = match c.placed.and_then(|r| last.get(&(c.relation.as_str(), r))) {
-            Some(&j) if changes[j].row.is_some() => &changes[j].row,
-            _ => &c.row,
+        // the state the record ends in, for its index entries
+        let key_of = c.recno.or(c.placed).map(|r| (c.relation.as_str(), r));
+        let ended = match key_of.and_then(|k| last.get(&k)) {
+            Some(&j) => &changes[j].row,
+            None => &c.row,
         };
-        let image = match ended {
+        // a change to a record already written by this list
+        let again = c.recno.is_some_and(|r| {
+            let key = (c.relation.as_str(), r);
+            stored_at.contains_key(&key) || !seen.insert(key)
+        });
+        let image = match &c.row {
             Some(row) => Some(
                 format::encode_record(descs, row)
                     .ok_or_else(|| format!("a record of {} that does not encode", c.relation))?,
@@ -5324,10 +5320,8 @@ pub fn apply_changes(
                 // statement's savepoint was merged into the one before
                 // (`VerbAction::mergeTo`, `garbageCollectIdxLite` -
                 // Savepoint.cpp)
-                let erased = c.placed.and_then(|r| last.get(&(c.relation.as_str(), r))).is_some_and(|&j| changes[j].row.is_none());
-                if !indexes[rel].is_empty() && !erased {
+                if let (false, Some(ended)) = (indexes[rel].is_empty(), ended.as_ref()) {
                     let recno = fire_crab_ods::dpm::record_number(file, page_size, at.page_no, at.slot).ok_or("a stored record with no number")?;
-                    let ended = ended.as_ref().ok_or("a store without a record")?;
                     for ix in &indexes[rel] {
                         ix.insert(file, page_size, *rel, &ix.key(ended)?, recno)?;
                     }
@@ -5342,6 +5336,10 @@ pub fn apply_changes(
                     }
                 }
             }
+            (Some(recno), image) if again => {
+                let (page_no, slot) = place(file, recno)?;
+                fire_crab_ods::dpm::rewrite(file, page_size, *rel, page_no, slot, image.as_deref(), *format_no, hints.entry(*rel).or_default())?;
+            }
             (Some(recno), Some(image)) => {
                 let (page_no, slot) = place(file, recno)?;
                 // IDX_modify: a new entry where the key changed; the old
@@ -5353,11 +5351,13 @@ pub fn apply_changes(
                         .and_then(|dp| dp.record(slot).filter(|r| r.format == *format_no as u16 as _).and_then(|r| fire_crab_ods::data::assembled_image(file, page_size, &r)))
                         .map(|image| format::decode_record(&image, descs))
                         .ok_or_else(|| format!("record {} of {} is not read in the newest format - its index entries are not written", recno, c.relation))?;
-                    let new = c.row.as_ref().ok_or("a change without a record")?;
-                    for ix in &indexes[rel] {
-                        let key = ix.key(new)?;
-                        if ix.key(&old)? != key {
-                            entries.push((ix, key));
+                    // (a record the list goes on to erase ends with no key)
+                    if let Some(new) = ended.as_ref() {
+                        for ix in &indexes[rel] {
+                            let key = ix.key(new)?;
+                            if ix.key(&old)? != key {
+                                entries.push((ix, key));
+                            }
                         }
                     }
                 }
@@ -8093,15 +8093,18 @@ impl<'a> Exec<'a> {
     /// A changed or an erased record, done in the private copy too
     /// (`dpm::modify` / `dpm::erase` - the old version goes behind it and
     /// takes room), so that a record stored AFTER it still goes where the
-    /// engine puts it. A record the request changes a second time is where
-    /// the following stops: the engine rewrites its own version in place.
+    /// engine puts it. A record the request changes a second time - or one
+    /// it stored - is rewritten in place (`dpm::rewrite`), as the engine
+    /// rewrites a version that is the transaction's own.
     fn follow(&mut self, rel: u16, recno: u64, row: Option<&[Value]>) {
         use fire_crab_ods::{dpm, format};
         if self.placement_lost {
             return;
         }
+        // a record the request already wrote - stored, or changed before:
+        // the engine rewrites its own version in place
         let again = self.overlay.get(&rel).is_some_and(|w| w.contains_key(&recno));
-        if again || !self.settled(rel) {
+        if !self.settled(rel) {
             self.placement_lost = true;
             return;
         }
@@ -8116,6 +8119,7 @@ impl<'a> Exec<'a> {
             let (page_no, line) = dpm::page_of(scratch, page_size, rel, recno)?;
             let hints = self.place_hints.entry(rel).or_default();
             match image {
+                _ if again => dpm::rewrite(scratch, page_size, rel, page_no, line, image.as_deref(), format_no, hints).ok(),
                 Some(image) => dpm::modify(scratch, page_size, rel, 0, page_no, line, &image, format_no, hints).ok(),
                 None => dpm::erase(scratch, page_size, rel, 0, page_no, line, hints).ok(),
             }

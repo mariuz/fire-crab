@@ -27,6 +27,11 @@
 //! head keeps the line, the tail goes to a later page), and an erase
 //! that fits copies nothing at all (`DPM_chain`).
 //!
+//! `rewrite` is `VIO_update_in_place`'s page work - a transaction writing
+//! again a record whose newest version is its own - with `DPM_delete`
+//! (a line given up; an empty page leaving the relation, alone or as the
+//! last of its extent) and `PAG_release_pages` under it.
+//!
 //! A record longer than a page is `store_big_record`'s: its end goes,
 //! a page's worth at a time, onto pages of its own, and the head that is
 //! left is stored like any record. Not here: a blob's page.
@@ -1014,6 +1019,248 @@ pub fn erase(file: &mut Image, page_size: usize, rel: u16, tx: u32, page_no: u32
     update(file, page_size, rel, page_no, slot, (tx, b_page, b_line, crate::data::flags::DELETED, format), &[], hints)
 }
 
+/// `PAG_release_pages`: pages given back to the inventory - their bits
+/// set, `pip_min` and `pip_extent` brought down to them.
+fn release_pages(file: &mut Image, page_size: usize, pages: &[u32], hints: &mut Hints) -> Result<(), String> {
+    let per_pip = (page_size - PIP_BITS_OFFSET) * 8;
+    for &n in pages {
+        let (sequence, bit) = (n as usize / per_pip, n as usize % per_pip);
+        let pip_no = pip_page_no(page_size, sequence);
+        let p = page_mut(file, page_size, pip_no)?;
+        if p[0] != PageType::PageInventory as u8 {
+            return Err(format!("page {} is not a PIP", pip_no));
+        }
+        let at = PIP_BITS_OFFSET + (bit >> 3);
+        p[at] |= 1 << (bit & 7);
+        if p[at] == 0xFF {
+            let extent = u32_at(p, 20).min((bit & !7) as u32);
+            put32(p, 20, extent);
+        }
+        let min = u32_at(p, 16).min(bit as u32);
+        put32(p, 16, min);
+        hints.pip_high_water = hints.pip_high_water.min(sequence as u32);
+        if (u32_at(p, 20) as usize) < per_pip {
+            hints.pip_with_extent = hints.pip_with_extent.min(sequence as u32);
+        }
+    }
+    Ok(())
+}
+
+/// `DPM_delete`: a line of a data page given up. The page's count comes
+/// down to its last line in use; a page that was full and is now a
+/// quarter free says so; a page gone empty leaves the relation - an
+/// orphan (a long record's tail page) straight back to the inventory,
+/// one a pointer page names by its slot there: alone, or - one of an
+/// extent of eight - marked empty until the other seven are empty too
+/// and all eight go.
+fn delete_line(file: &mut Image, page_size: usize, rel: u16, page_no: u32, line: u16, hints: &mut Hints) -> Result<(), String> {
+    let p = page_mut(file, page_size, page_no)?;
+    let dir = DPG_RPT_OFFSET + line as usize * 4;
+    if line >= u16_at(p, 22) || u16_at(p, dir) == 0 {
+        return Err("Fragment does not exist (244)".into());
+    }
+    put16(p, dir, 0);
+    put16(p, dir + 2, 0);
+    let mut count = u16_at(p, 22) as usize;
+    while count > 0 && u16_at(p, DPG_RPT_OFFSET + (count - 1) * 4) == 0 {
+        count -= 1;
+    }
+    put16(p, 22, count as u16);
+    if count != 0 && p[1] & DPG_FULL != 0 {
+        let mut used = DPG_RPT_OFFSET + 4 * count;
+        for i in 0..count {
+            let at = DPG_RPT_OFFSET + i * 4;
+            if u16_at(p, at) != 0 {
+                used += roundup(u16_at(p, at + 2) as usize);
+            }
+        }
+        if used >= page_size * 3 / 4 {
+            return Ok(());
+        }
+        p[1] &= !DPG_FULL;
+        return mark_full(file, page_size, rel, page_no, hints);
+    }
+    if count != 0 {
+        return Ok(());
+    }
+    p[1] &= !DPG_FULL;
+    if p[1] & DPG_ORPHAN != 0 {
+        return release_pages(file, page_size, &[page_no], hints);
+    }
+    let sequence = u32_at(p, 16) as usize;
+    let capacity = data_pages_per_pp(page_size) as usize;
+    let (pp_sequence, slot) = ((sequence / capacity) as u32, sequence % capacity);
+    let pp = pointer_page_no(file, rel, pp_sequence).ok_or("pointer page disappeared in DPM_delete (245)")?;
+    let (ppg_count, named) = {
+        let q = page(file, page_size, pp)?;
+        (u16_at(q, 24) as usize, |q: &[u8], s: usize| u32_at(q, PPG_PAGE + s * 4))
+    };
+    if slot >= ppg_count || named(page(file, page_size, pp)?, slot) != page_no {
+        return Ok(());
+    }
+    let bits = PPG_PAGE + capacity * 4;
+    // an extent: eight slots from a multiple of eight, their pages in a row
+    let first_slot = slot - slot % PAGES_IN_EXTENT as usize;
+    let (mut extent, mut empty) = (true, true);
+    let mut pages: Vec<u32> = Vec::new();
+    {
+        let q = page(file, page_size, pp)?;
+        let mut s = first_slot;
+        while pages.len() < PAGES_IN_EXTENT as usize && s < ppg_count {
+            if s != slot {
+                empty &= q[bits + s] & PPG_DP_EMPTY != 0;
+                if named(q, s) == 0 {
+                    extent = false;
+                    break;
+                }
+            }
+            if !pages.is_empty() && named(q, s) != named(q, s - 1) + 1 {
+                extent = false;
+                break;
+            }
+            pages.push(named(q, s));
+            s += 1;
+        }
+    }
+    if pages.len() < PAGES_IN_EXTENT as usize {
+        extent = false;
+        pages = vec![page_no];
+    }
+    if extent && empty {
+        // the ones marked empty are still empty
+        for (i, &dp) in pages.iter().enumerate() {
+            if first_slot + i != slot && u16_at(page(file, page_size, dp)?, 22) != 0 {
+                empty = false;
+                break;
+            }
+        }
+    }
+    let q = page_mut(file, page_size, pp)?;
+    if extent && !empty {
+        q[bits + slot] |= PPG_DP_EMPTY;
+        q[bits + slot] &= !PPG_DP_FULL;
+        return Ok(());
+    }
+    let start = if extent { first_slot } else { slot };
+    for (i, &dp) in pages.iter().enumerate() {
+        put32(q, PPG_PAGE + (start + i) * 4, 0);
+        if hints.last_free_pri_dp == dp {
+            hints.last_free_pri_dp = 0;
+        }
+    }
+    let mut count = ppg_count;
+    while count > 0 && u32_at(q, PPG_PAGE + (count - 1) * 4) == 0 {
+        count -= 1;
+    }
+    put16(q, 24, count as u16);
+    let min_space = u32_at(q, 28).min(count.saturating_sub(1) as u32);
+    put32(q, 28, min_space);
+    hints.slot_space = hints.slot_space.min(pp_sequence);
+    release_pages(file, page_size, &pages, hints)
+}
+
+/// `delete_tail` (vio.cpp): the pieces a record continues in, each line
+/// given up in turn.
+fn delete_tail(file: &mut Image, page_size: usize, rel: u16, mut flags: u16, mut next: (u32, u16), hints: &mut Hints) -> Result<(), String> {
+    use crate::data::flags as f;
+    while flags & f::INCOMPLETE != 0 {
+        let (fp, fl) = next;
+        let q = page(file, page_size, fp)?;
+        let at = u16_at(q, DPG_RPT_OFFSET + fl as usize * 4) as usize;
+        if fl >= u16_at(q, 22) || at == 0 {
+            return Err("cannot find record fragment (248)".into());
+        }
+        flags = u16_at(q, at + 10);
+        next = (u32_at(q, at + 16), u16_at(q, at + 20));
+        delete_line(file, page_size, rel, fp, fl, hints)?;
+    }
+    Ok(())
+}
+
+/// `VIO_update_in_place`'s page work: a transaction writing AGAIN a
+/// record whose newest version is already its own - a second UPDATE, an
+/// UPDATE or a DELETE of what it stored, a DELETE of what it changed.
+/// No new version: the new data (or, erasing, a deleted stub) replaces
+/// the old on the record's line (`replace_record`: `DPM_update`, then
+/// the old pieces the record continued in go). Where the version behind
+/// was kept as differences FROM the data now going, it is first stored
+/// again whole (`DPM_store`, `DPM_secondary`) and the differences
+/// deleted afterwards.
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite(
+    file: &mut Image,
+    page_size: usize,
+    rel: u16,
+    page_no: u32,
+    slot: u16,
+    image: Option<&[u8]>,
+    format_no: u8,
+    hints: &mut Hints,
+) -> Result<(), String> {
+    use crate::data::flags as f;
+    // the version on the line
+    let (tx, mut b_page, mut b_line, old_flags, old_format, old_frag, current) = {
+        let p = page(file, page_size, page_no)?;
+        let dp = crate::data::DataPage::decode(p).ok_or("not a data page")?;
+        let r = dp.record(slot).ok_or("no record on that line")?;
+        if r.flags & (f::CHAIN | f::FRAGMENT | f::BLOB | f::LONG_TRANUM) != 0 {
+            return Err("not a record's newest version".into());
+        }
+        let current = if r.flags & f::DELTA != 0 {
+            Some(crate::data::assembled_image(file, page_size, &r).ok_or("the record is not read")?)
+        } else {
+            None
+        };
+        (r.transaction as u32, r.back_page, r.back_line, r.flags, r.format, r.frag_ptr, current)
+    };
+    let delta = (old_flags & f::DELTA != 0).then_some((b_page, b_line));
+    if let (Some((dp_no, dl)), Some(current)) = (delta, current) {
+        // the version behind, whole: its differences applied to what lies here
+        let (btx, bb_page, bb_line, bflags, bformat, diff) = {
+            let p = page(file, page_size, dp_no)?;
+            let dp = crate::data::DataPage::decode(p).ok_or("not a data page")?;
+            let r = dp.record(dl).ok_or("cannot find record back version (291)")?;
+            let diff = crate::data::assembled_image(file, page_size, &r).ok_or("the back version is not read")?;
+            (r.transaction as u32, r.back_page, r.back_line, r.flags, r.format, diff)
+        };
+        let whole = crate::tra::apply_differences(&diff, &current).ok_or("bad difference record (176)")?;
+        let (pf, pdata) = crate::dml::packed_piece(&whole);
+        let rec = crate::dml::fill_to_rhdf(crate::dml::rhd_bytes(btx, bb_page, bb_line, f::CHAIN | (bflags & f::DELTA) | pf, bformat, &pdata));
+        if rec.len() > page_size - (DPG_RPT_OFFSET + 4) {
+            return Err("a back version longer than a page is not stored again here".into());
+        }
+        // (beside the RECORD if it can: locate_space goes by the record's number)
+        let (np, nl, offset) = locate_space(file, page_size, rel, rec.len(), Some(page_no), 0, hints)?;
+        let p = page_mut(file, page_size, np)?;
+        p[offset..offset + rec.len()].copy_from_slice(&rec);
+        if p[1] & DPG_SWEPT != 0 {
+            p[1] &= !DPG_SWEPT;
+            mark_full(file, page_size, rel, np, hints)?;
+        }
+        (b_page, b_line) = (np, nl);
+    }
+    // replace_record
+    let (rflags, format, data): (u16, u8, &[u8]) = match image {
+        Some(image) => (0, format_no, image),
+        None => (f::DELETED, old_format, &[]),
+    };
+    update(file, page_size, rel, page_no, slot, (tx, b_page, b_line, rflags, format), data, hints)?;
+    if let Some(next) = old_frag {
+        delete_tail(file, page_size, rel, old_flags, next, hints)?;
+    }
+    if let Some((dp_no, dl)) = delta {
+        // delete_record: the differences, and whatever they continued in
+        let (dflags, dnext) = {
+            let p = page(file, page_size, dp_no)?;
+            let at = u16_at(p, DPG_RPT_OFFSET + dl as usize * 4) as usize;
+            (u16_at(p, at + 10), (u32_at(p, at + 16), u16_at(p, at + 20)))
+        };
+        delete_line(file, page_size, rel, dp_no, dl, hints)?;
+        delete_tail(file, page_size, rel, dflags, dnext, hints)?;
+    }
+    Ok(())
+}
+
 /// How many records a relation's data pages hold - if every one is a
 /// plain primary version with nothing behind it (no back version, not a
 /// deleted stub, a fragment, a blob); None if any is not. Where that
@@ -1234,6 +1481,57 @@ mod tests {
         let (bo, _, bfl, _, _) = primary(&f, 5);
         assert_eq!((bo, bfl & flags::CHAIN), (was, flags::CHAIN));
         assert_eq!(plain_records(&f, PS, 42), None);
+    }
+
+    #[test]
+    fn a_version_of_ones_own_is_rewritten_where_it_lies() {
+        use crate::data::flags;
+        let free = |f: &Image, n: usize| f.page(1).unwrap()[PIP_BITS_OFFSET + n / 8] & (1 << (n % 8)) != 0;
+        let mut f = file();
+        let mut hints = Hints::default();
+        let image: Vec<u8> = (0..300).map(|i| (i * 13 % 251) as u8).collect();
+        for _ in 0..4 {
+            store(&mut f, PS, 42, 1, &image, 7, &mut hints).unwrap();
+        }
+        // changed once: the old version behind, as differences (line 4)
+        let mut changed = image.clone();
+        changed[100] ^= 0xff;
+        modify(&mut f, PS, 42, 9, 3, 1, &changed, 1, &mut hints).unwrap();
+        assert_eq!(primary(&f, 1).2 & flags::DELTA, flags::DELTA);
+        // changed again by the same transaction: no third version. The
+        // differences were FROM the data now going, so the old version is
+        // stored again whole (the next line, 5) and the differences go
+        let mut again = changed.clone();
+        again[200] ^= 0xff;
+        rewrite(&mut f, PS, 42, 3, 1, Some(&again), 1, &mut hints).unwrap();
+        let (_, _, fl, b_page, b_line) = primary(&f, 1);
+        assert_eq!((fl & flags::DELTA, b_page, b_line), (0, 3, 5));
+        assert_eq!(u32_at(f.page(3).unwrap(), primary(&f, 1).0), 9, "the version keeps its transaction");
+        assert_eq!(u16_at(f.page(3).unwrap(), DPG_RPT_OFFSET + 4 * 4), 0, "the differences' line is given up");
+        let (bo, n, bfl, _, _) = primary(&f, 5);
+        assert!(bfl & flags::CHAIN != 0 && bfl & flags::DELTA == 0 && n > 300, "a whole back version of {} bytes", n);
+        assert_eq!(u32_at(f.page(3).unwrap(), bo), 7);
+        let r = crate::data::DataPage::decode(f.page(3).unwrap()).unwrap().record(5).unwrap();
+        assert_eq!(crate::data::assembled_image(&f, PS, &r).unwrap(), image);
+        // erased by the same transaction: a stub on the line, the old version still behind it
+        rewrite(&mut f, PS, 42, 3, 1, None, 1, &mut hints).unwrap();
+        let (_, n, fl, b_page, b_line) = primary(&f, 1);
+        assert_eq!((n, fl & flags::DELETED, b_page, b_line), (22, flags::DELETED, 3, 5));
+
+        // a record longer than a page, then rewritten short: its tail
+        // pages go back to the inventory, and the last line of the page
+        // given up brings the count down
+        let long: Vec<u8> = (0..20000u32).map(|i| (i * 7919 % 251) as u8).collect();
+        let at = store(&mut f, PS, 42, 1, &long, 9, &mut hints).unwrap();
+        let tails: Vec<usize> = (4..f.to_bytes().len() / PS).filter(|&n| f.page(n as u32).is_some_and(|p| p[0] == PageType::Data as u8 && p[1] & DPG_ORPHAN != 0)).collect();
+        assert_eq!(tails.len(), 2, "{:?}", tails);
+        assert!(tails.iter().all(|&n| !free(&f, n)));
+        rewrite(&mut f, PS, 42, at.page_no, at.slot, Some(&image), 1, &mut hints).unwrap();
+        assert!(tails.iter().all(|&n| free(&f, n)), "the tail pages are free again");
+        assert!(tails.iter().all(|&n| u16_at(f.page(n as u32).unwrap(), 22) == 0));
+        let r = crate::data::DataPage::decode(f.page(at.page_no).unwrap()).unwrap().record(at.slot).unwrap();
+        assert_eq!((r.flags & (flags::INCOMPLETE | flags::LARGE), crate::data::assembled_image(&f, PS, &r).unwrap()), (0, image.clone()));
+        assert_eq!(u32_at(f.page(1).unwrap(), 16) as usize, *tails.iter().min().unwrap(), "pip_min comes down to the lowest page freed");
     }
 
     #[test]

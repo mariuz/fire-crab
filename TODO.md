@@ -175,10 +175,13 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             `apply_changes` writes the list into the file (the engine reads it as its own, `gfix` clean).
             Every write goes where the engine puts it (`ods::dpm`: `DPM_store`, `DPM_update`, `fragment`,
             `DPM_chain`; the same layout as the engine's file in eleven workloads), so the request reads a
-            relation after storing into it - while the relation holds no garbage and no record is changed
-            twice; a record longer than a page goes down as `store_big_record` lays it. Next: a record changed
-            twice (`update_in_place`), garbage collection between two requests (`DPM_delete`,
-            `DPM_backout`); the wire server's INSERT, UPDATE and DELETE go through `ods::dpm` (`store_first`,
+            relation after storing into it - while the relation holds no garbage;
+            a record longer than a page goes down as `store_big_record` lays it, and one the request
+            writes a second time is rewritten where it lies (`dpm::rewrite` - `VIO_update_in_place`,
+            `DPM_delete`, `PAG_release_pages`). Next: garbage collection between two requests
+            (`DPM_backout`, `VIO_garbage_collect`); a record stored WITHOUT a known place and then
+            changed still goes down in its last state only; the wire server's second UPDATE of a record
+            in one transaction still makes a version where the engine rewrites; the wire server's INSERT, UPDATE and DELETE go through `ods::dpm` (`store_first`,
             `modify_first`, `erase_first` - nothing remembered between statements); DDL's catalog rows,
             the GTT purge and `gbak`-style restore still through `ods::dml`'s first-fit; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
             workloads) - unique / key / expression / partial indexes still refuse there, and the executor

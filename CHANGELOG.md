@@ -13,6 +13,36 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a record written twice: `VIO_update_in_place`, `DPM_delete`
+
+### Converted
+- `ods::dpm::rewrite` - `VIO_update_in_place`'s page work. A transaction
+  writing again a record whose newest version is its own makes no new
+  version: the data (or, erasing, a stub) replaces the old on the line
+  (`replace_record`), the pieces the old data continued in are given up
+  (`delete_tail`), and where the version behind was differences FROM the
+  data now going it is stored again whole, beside the record if it can,
+  and the differences deleted.
+- `DPM_delete` (`delete_line`): the page's count down to its last line
+  in use; a page a quarter free no longer full; an empty page out of the
+  relation - an orphan straight to the inventory, a named one alone or
+  as the last of its extent of eight (until then marked empty).
+- `PAG_release_pages`.
+- `fire_crab_exe`: a record a request changes a second time, or stores
+  and then changes or erases, is followed (`Exec::follow`) instead of
+  losing track of where later records go; `apply_changes` does the page
+  work change by change, in order.
+
+### Tests
+- `a_new_record_goes_where_the_engine_puts_it`: five more workloads -
+  updated twice, grown and then cut, updated and then deleted, stored and
+  then updated, stored and then deleted - bare and indexed: 38 of 38 lie
+  the same, 66448 index entries alike. The first run of "update then
+  delete" showed the whole back version going beside the DIFFERENCES it
+  replaces where the engine puts it beside the RECORD (`locate_space`
+  goes by the record's number).
+- `dpm::tests::a_version_of_ones_own_is_rewritten_where_it_lies`.
+
 ## 2026-12-14 — triggers fire
 
 ### Converted

@@ -783,6 +783,12 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         ("long records", 100, "", looped("INSERT INTO W (ID, K, L) VALUES (:I, :I, RPAD(_ASCII '', MOD(:I * 7919, 15000), _ASCII 'abcdefghijklmnopqrstuvwxyz0123456789') || RPAD(_ASCII '', MOD(:I * 613, 15000), _ASCII 'ZYXWVUTSRQPONMLKJIHGFEDCBA'));"), "60"),
         ("long records, squeezable", 100, "", looped("INSERT INTO W (ID, K, L) VALUES (:I, :I, RPAD(RPAD(_ASCII '', MOD(:I * 613, 9000), _ASCII 'abcdefghijklmnopqrstuvwxyz'), 9000 + MOD(:I * 7919, 7000), _ASCII 'x') || RPAD(_ASCII '', MOD(:I * 31, 14000), _ASCII 'q'));"), "60"),
         ("update to long", 300, "", "BEGIN UPDATE W SET L = RPAD(_ASCII '', 9000 + ID * 20, _ASCII '0123456789abcdefghijklmnopqrstuvwxyz') || RPAD(_ASCII '', ID * 40, _ASCII 'k') WHERE MOD(ID, :A) = 0; END".to_string(), "25"),
+        // A RECORD WRITTEN TWICE by one transaction: its own version rewritten in place
+        ("update twice", 500, "", "BEGIN UPDATE W SET K = K + :A; UPDATE W SET K = K * 2 WHERE MOD(ID, 3) = 0; UPDATE W SET S = S || 'and longer' WHERE MOD(ID, 4) = 0 AND CHAR_LENGTH(S) < 150; END".to_string(), "7"),
+        ("update, longer then shorter", 500, "", "BEGIN UPDATE W SET S = S || 'longer by this much' WHERE MOD(ID, :A) = 0 AND CHAR_LENGTH(S) < 150; UPDATE W SET S = 'z' WHERE MOD(ID, 4) = 0; END".to_string(), "2"),
+        ("update then delete", 500, "", "BEGIN UPDATE W SET K = K + 1, S = S || 'x' WHERE CHAR_LENGTH(S) < 150; DELETE FROM W WHERE MOD(ID, :A) = 0; END".to_string(), "3"),
+        ("insert then update", 300, "", "DECLARE I INTEGER = 10001; BEGIN WHILE (I <= 10000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET S = S || 'grown' WHERE ID > 10000 AND MOD(ID, 2) = 0 AND CHAR_LENGTH(S) < 150; UPDATE W SET S = 'cut' WHERE ID > 10000 AND MOD(ID, 5) = 0; END".to_string(), "400"),
+        ("insert then delete", 300, "", "DECLARE I INTEGER = 10001; BEGIN WHILE (I <= 10000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END DELETE FROM W WHERE ID > 10000 AND MOD(ID, 3) = 0; INSERT INTO W (ID, K, S) VALUES (20001, 1, 'after'); END".to_string(), "400"),
         ("update then delete then insert", 500, "", format!("DECLARE I INTEGER = 10001; BEGIN UPDATE W SET K = -K WHERE ID < 200; DELETE FROM W WHERE ID > 400; WHILE (I <= 10000 + :A) DO BEGIN {} I = I + 1; END END", wide), "300"),
     ]);
     let mut alike = 0;

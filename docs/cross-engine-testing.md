@@ -264,19 +264,22 @@ the second, and one of them changes a record twice - neither is
 followed by `apply_changes`.
 
 One request over a settled table is. `a_new_record_goes_where_the_engine_puts_it`
-runs fourteen workloads - INSERTs into an empty table, after 300 rows,
+runs nineteen workloads - INSERTs into an empty table, after 300 rows,
 5000 narrow rows, into the holes a DELETE and a sweep left, onto pages a
 DELETE emptied; an UPDATE whose old versions are short differences, one
 that makes every row longer than its page has room for (fragments), one
 that makes rows shorter; a DELETE of a third and of all; an UPDATE, a
 DELETE and 300 INSERTs in one procedure; records of up to 30000 bytes
 stored new (their ends on pages of their own, `store_big_record`) and
-short records UPDATEd to that length - through the engine and
+short records UPDATEd to that length; records WRITTEN TWICE by the one
+transaction (updated twice, grown and then cut, updated and then
+deleted, stored and then updated or deleted - the engine rewrites its
+own version where it lies) - through the engine and
 through `apply_changes`, whose writes go through `ods::dpm`, dpm.epp's
 store and update paths converted - and each of them again over the
 same table with four indexes on it (ascending, descending, two
 segments, unique), where the index entries of both files are then compared as
-well: 53209 of them, the same keys naming the same record numbers, and
+well: 66448 of them, the same keys naming the same record numbers, and
 `gfix -v -full` clean on every file Rust wrote. The relation must
 then LIE the same in both files, and does: the same data pages in the
 same pointer-page slots with the same per-slot bits and `ppg_min_space`,
