@@ -53,7 +53,10 @@ check "...and it is the update-conflict vector, naming the blocker" \
     "B(lto1s): deadlock | update conflicts with concurrent update | concurrent transaction number is N | "
 # it really WAITED - a NO WAIT would answer in well under a second; the
 # timeout holds the caller about its full second before the conflict
-waited=$(timeout 20 "$RIG" "127.0.0.1/$PORT:$ff" 2>&1 | sed -n 's/.*waited ~\([0-9]*\)s/\1/p')
+out=$(timeout 20 "$RIG" "127.0.0.1/$PORT:$ff" 2>&1)
+waited=$(printf '%s\n' "$out" | sed -n 's/.*waited ~\([0-9]*\)s.*/\1/p')
+# (a red cell here says what the rig printed, not only "no")
+[ "${waited:-0}" -ge 1 ] || printf '     the rig said: %s\n' "$out"
 check "...after actually waiting the timeout (>=1s)" \
     "$([ "${waited:-0}" -ge 1 ] && echo yes || echo no)" "yes"
 echo "ran $ran checks"

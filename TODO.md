@@ -152,11 +152,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             "never appeared in the security database snapshot", which this box may not let it read). And
             `qa/gate-selfcheck.sh` lists gates that assert on a shared log path and three files without +x.
             Diagnose each; a battery goes into the sweep when it is green alone or its red is recorded.
-      - [ ] `qa/serve-real-locktimeout.sh` went red ONCE in a sweep (2026-12-14, under `-j 8`): its
-            third cell, "after actually waiting the timeout (>=1s)", read a wait of 0 whole seconds while
-            the two cells beside it were OK; seven runs of the gate alone after it were green. The rig
-            (`qa/fblto.c`) measures with `time(0)`. Find whether the server can answer a hair before the
-            second is over, or the measure is the loose part.
+      - [x] `qa/serve-real-locktimeout.sh` went red ONCE in a sweep (2026-12-14, under `-j 8`): its
+            third cell, "after actually waiting the timeout (>=1s)", read a wait under one whole second
+            while the two cells beside it were OK; ten runs of the gate alone after it were green. The
+            server waits by a monotonic clock (`dblocks::now_ms`); the rig (`qa/fblto.c`) measured with
+            `time(0)`, the wall clock, which may step. The rig now measures with `CLOCK_MONOTONIC` and
+            the gate prints what the rig said when the cell is red - so a second time will say which.
       - [ ] `fire_crab_exe` writes: UPDATE, DELETE and INSERT .. VALUES run against an overlay
             (`parse_writing` / `execute_writing`) over a relation with nothing beside its records, and
             `apply_changes` writes the list into the file (the engine reads it as its own, `gfix` clean).

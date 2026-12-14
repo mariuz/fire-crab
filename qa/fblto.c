@@ -19,9 +19,12 @@ int main(int c,char**v){ISC_STATUS st[20];isc_db_handle A=0,B=0;isc_tr_handle ta
  char t[16];short tl=0;t[tl++]=isc_tpb_version3;t[tl++]=isc_tpb_concurrency;t[tl++]=isc_tpb_write;t[tl++]=isc_tpb_wait;
  t[tl++]=isc_tpb_lock_timeout;t[tl++]=4;t[tl++]=1;t[tl++]=0;t[tl++]=0;t[tl++]=0;
  if(isc_start_transaction(st,&tb,1,&B,tl,t)){warn("sB",st);return 2;}
- time_t t0=time(0);
+ /* a clock that does not step: the wall clock of a virtual machine may */
+ struct timespec m0,m1;clock_gettime(CLOCK_MONOTONIC,&m0);
  if(isc_dsql_execute_immediate(st,&B,&tb,0,"UPDATE T SET V=200 WHERE ID=1",3,NULL))warn("B(lto1s)",st);
  else printf("B: SUCCEEDED\n");
- printf("waited ~%lds\n",(long)(time(0)-t0));
+ clock_gettime(CLOCK_MONOTONIC,&m1);
+ long ms=(long)(m1.tv_sec-m0.tv_sec)*1000+(m1.tv_nsec-m0.tv_nsec)/1000000;
+ printf("waited ~%lds (%ld ms)\n",ms/1000,ms);
  isc_rollback_transaction(st,&tb);isc_rollback_transaction(st,&ta);
  isc_detach_database(st,&A);isc_detach_database(st,&B);return 0;}
