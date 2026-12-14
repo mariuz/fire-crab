@@ -226,8 +226,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             that two foreign keys refer to refuses; `apply_changes` writes a foreign key's index
             (`a_foreign_keys_index_is_written_as_the_engine_writes_it`); a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
-            INSERT .. SELECT; a store gives a column it leaves out its DEFAULT (`makeDefaults`) - an
-            identity / generator column still refuses; a string given to a DATE / TIME / TIMESTAMP
+            INSERT .. SELECT; a store gives a column it leaves out its DEFAULT (`makeDefaults`) and
+            an identity column its generator's next value (the generators a request advanced come
+            back from `execute_writing_generators`, for the caller to write with `apply_generators`
+            whatever becomes of the changes); a string given to a DATE / TIME / TIMESTAMP
             column is converted (`exe::cvt_datetime`, the server's own conversion moved under it) -
             one that names the clock ('NOW', 'TODAY', a date without its year) or a year out of
             range refuses; then a caller - the

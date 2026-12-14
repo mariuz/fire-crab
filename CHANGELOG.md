@@ -13,6 +13,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a store fills an identity column
+
+### Converted
+- `fire_crab_exe`: an identity column the statement does not assign
+  takes its generator's next value (`StoreNode::makeDefaults`,
+  `RDB$RELATION_FIELDS.RDB$GENERATOR_NAME`, the generator's own
+  increment); BY DEFAULT with a value given keeps the value.
+- `execute_writing_generators` returns, with the sends and the changes,
+  the generators the request advanced and where each stands;
+  `apply_generators` writes them. They are no part of the transaction:
+  a statement undone keeps the numbers it took (measured: the engine's
+  next row carries on after them, and so does this). `execute_writing`
+  refuses a request that advanced one without having said so.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  two identity tables (BY DEFAULT with START and INCREMENT, ALWAYS
+  under a primary key) and a procedure that stores into both, around a
+  block that fails: 170 requests, 169 agree.
+
 ## 2026-12-14 — a relation that refers to itself
 
 ### Converted

@@ -5600,6 +5600,8 @@ struct Writable {
     /// the columns with a default (the column's own, else its domain's),
     /// by field id: what a store that does not assign them gives them
     defaults: Vec<(usize, Expr)>,
+    /// the identity columns (field id, generator)
+    identity: Vec<(usize, String)>,
     /// the field ids that take no NULL
     not_null: Vec<usize>,
     unique: Vec<PlainIndex>,
@@ -5878,14 +5880,13 @@ pub fn execute_writing(
     request: &Request,
     args: &[String],
 ) -> Result<(Vec<(u8, Vec<Value>)>, Vec<Change>), String> {
-    let vals = text_args(request, args)?;
-    let prev = INCOMPARABLE.with(|f| f.replace(false));
-    let out = bind_and_execute_mode_inner(file, page_size, request, &vals, false);
-    let hit = INCOMPARABLE.with(|f| f.replace(prev));
-    if hit {
-        return Err("a comparison outside this executor".into());
+    let (sends, changes, generators) = execute_writing_generators(file, page_size, request, args)?;
+    // (a request that names a generator says so - [Request::uses_generators];
+    // an identity column is found only as its relation is written)
+    if !generators.is_empty() && !request.uses_generators {
+        return Err("a store that advances an identity column's generator, through a caller that keeps no generators - unconverted".into());
     }
-    out
+    Ok((sends, changes))
 }
 
 fn bind_and_execute_mode_inner(
@@ -5962,7 +5963,45 @@ fn bind_and_execute_mode_inner(
         sort_fields: SortFields::default(),
     };
     ex.stmt(&request.body)?;
+    GENERATORS.with(|g| *g.borrow_mut() = ex.gen_overlay.iter().map(|(k, v)| (*k, *v)).collect());
     Ok((ex.sends, ex.changes))
+}
+
+thread_local! {
+    /// the generators the last request advanced, and what to
+    static GENERATORS: std::cell::RefCell<Vec<(i64, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [execute_writing], and the generators the request advanced with the
+/// value each is left at - a `GEN_ID` of the request's, an identity
+/// column a store filled. They are not part of the transaction: a caller
+/// that keeps the changes writes them whatever becomes of it
+/// ([apply_generators]), and one that drops the changes too.
+#[allow(clippy::type_complexity)]
+pub fn execute_writing_generators(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    request: &Request,
+    args: &[String],
+) -> Result<(Vec<(u8, Vec<Value>)>, Vec<Change>, Vec<(i64, i64)>), String> {
+    let vals = text_args(request, args)?;
+    let prev = INCOMPARABLE.with(|f| f.replace(false));
+    let out = bind_and_execute_mode_inner(file, page_size, request, &vals, false);
+    let hit = INCOMPARABLE.with(|f| f.replace(prev));
+    if hit {
+        return Err("a comparison outside this executor".into());
+    }
+    let (sends, changes) = out?;
+    Ok((sends, changes, GENERATORS.with(|g| g.take())))
+}
+
+/// The generators a request advanced ([execute_writing_generators]),
+/// written to their pages.
+pub fn apply_generators(file: &mut fire_crab_ods::Image, page_size: usize, generators: &[(i64, i64)]) -> Result<(), String> {
+    for (id, value) in generators {
+        fire_crab_ods::gen::write(file, page_size, *id, *value)?;
+    }
+    Ok(())
 }
 
 impl<'a> Exec<'a> {
@@ -6273,7 +6312,7 @@ impl<'a> Exec<'a> {
                 }
                 let w = self.writable(relation)?;
                 if !w.plain_store {
-                    return Err("a store into a relation with an identity column, or a DEFAULT that is not read, unconverted".into());
+                    return Err("a store into a relation with a DEFAULT that is not read - unconverted".into());
                 }
                 let rel = resolve_relation(self.file, self.page_size, relation)
                     .ok_or_else(|| format!("relation {} not found", relation))?;
@@ -6305,6 +6344,12 @@ impl<'a> Exec<'a> {
                 }
                 // StoreNode::makeDefaults: a column the statement does not
                 // assign takes its default (one it assigns NULL keeps NULL)
+                // ...and an identity column the next value of its generator
+                for (fid, generator) in w.identity.iter().filter(|d| !assigned.contains(&d.0)) {
+                    let v = self.eval(&Expr::GenId(generator.clone(), None))?;
+                    let slot = w.slots.get(*fid).and_then(|s| s.as_ref()).ok_or("an identity column of this type unconverted")?;
+                    row[*fid] = coerce_num(v, Some(slot))?;
+                }
                 for (fid, e) in w.defaults.iter().filter(|d| !assigned.contains(&d.0)) {
                     let v = self.eval(e)?;
                     let slot = w
@@ -8457,6 +8502,7 @@ impl<'a> Exec<'a> {
         let mut not_null: Vec<usize> = Vec::new();
         let mut of_domain: Vec<(String, usize)> = Vec::new();
         let mut default_blobs = Vec::new();
+        let mut identity = Vec::new();
         for r in rows.iter().filter(|r| named(r.get(fc("RDB$RELATION_NAME")), relation)) {
             let Some(Value::Int(fid)) = r.get(fc("RDB$FIELD_ID")) else {
                 return no("a column without a field id");
@@ -8467,8 +8513,8 @@ impl<'a> Exec<'a> {
             if let Some(Value::Text(t)) = r.get(fc("RDB$FIELD_SOURCE")) {
                 of_domain.push((t.trim_end().to_string(), *fid as usize));
             }
-            if !null(r.get(fc("RDB$GENERATOR_NAME"))) {
-                plain_store = false;
+            if let Some(Value::Text(g)) = r.get(fc("RDB$GENERATOR_NAME")) {
+                identity.push((*fid as usize, g.trim_end().to_string()));
             }
             if let Some(Value::Blob(a, b)) = r.get(fc("RDB$DEFAULT_VALUE")) {
                 default_blobs.push((*fid as usize, *a, *b));
@@ -8575,7 +8621,7 @@ impl<'a> Exec<'a> {
             index_names.push((ix.id, format!("\"{}\".\"{}\"", schema, name), constraint));
         }
         let triggers = triggers.into_iter().map(std::rc::Rc::new).collect();
-        let w = std::rc::Rc::new(Writable { slots, plain_store, defaults, not_null, unique, foreign, referred, triggers, quoted, columns, index_names });
+        let w = std::rc::Rc::new(Writable { slots, plain_store, defaults, identity, not_null, unique, foreign, referred, triggers, quoted, columns, index_names });
         self.writable.insert(relation.to_string(), w.clone());
         Ok(w)
     }
