@@ -5190,12 +5190,19 @@ pub fn apply_changes(
         .enumerate()
         .filter_map(|(i, c)| c.placed.map(|r| ((c.relation.as_str(), r), i)))
         .collect();
+    let mut seen: std::collections::HashSet<(&str, u64)> = Default::default();
     let tx = dml::begin_committed_tx(file, page_size)?;
     // what the engine's attachment remembers from one store to the next
     let mut hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints> = Default::default();
-    for (i, c) in changes.iter().enumerate() {
-        if c.recno.is_some_and(|r| last[&(c.relation.as_str(), r)] != i) {
-            continue;
+    for c in changes.iter() {
+        // ...at the place in the order of its FIRST change
+        let mut c = c;
+        if let Some(r) = c.recno {
+            let key = (c.relation.as_str(), r);
+            if !seen.insert(key) {
+                continue;
+            }
+            c = &changes[last[&key]];
         }
         let (rel, format_no, descs) = &shapes[&c.relation];
         // a change to a record this list stores: the store wrote it
@@ -5242,11 +5249,11 @@ pub fn apply_changes(
             }
             (Some(recno), Some(image)) => {
                 let (page_no, slot) = place(file, recno)?;
-                dml::update_record_under(file, page_size, *rel, tx, page_no, slot, &image, *format_no)?;
+                fire_crab_ods::dpm::modify(file, page_size, *rel, tx, page_no, slot, &image, *format_no, hints.entry(*rel).or_default())?;
             }
             (Some(recno), None) => {
                 let (page_no, slot) = place(file, recno)?;
-                dml::delete_records_under(file, page_size, *rel, &[(page_no, slot)], tx)?;
+                fire_crab_ods::dpm::erase(file, page_size, *rel, tx, page_no, slot, hints.entry(*rel).or_default())?;
             }
             // a record stored and then erased by the same request
             (None, None) => {}
@@ -5839,6 +5846,7 @@ impl<'a> Exec<'a> {
                     // a record this request stored: it is stored as changed
                     self.changes[(recno - NEW_RECORD) as usize].row = Some(row);
                 } else {
+                    self.follow(rel, recno, Some(&row));
                     self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: Some(row.clone()), placed: None });
                     self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row)));
                 }
@@ -5901,6 +5909,7 @@ impl<'a> Exec<'a> {
                     // a record this request stored: it is not stored at all
                     self.changes[(recno - NEW_RECORD) as usize].row = None;
                 } else {
+                    self.follow(rel, recno, None);
                     self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: None, placed: None });
                     self.overlay.entry(rel).or_default().insert(recno, None);
                 }
@@ -7624,26 +7633,66 @@ impl<'a> Exec<'a> {
         self.forget_reads();
     }
 
+    /// Whether a relation holds nothing a garbage collector could clear
+    /// away under the request: every record on its pages a plain primary
+    /// version, and every one of them a record a reader sees.
+    fn settled(&mut self, rel: u16) -> bool {
+        if let Some(&s) = self.placeable.get(&rel) {
+            return s;
+        }
+        let s = TipChain::read(self.file, self.page_size).is_some_and(|tips| {
+            let seen = visible_rows_now(self.file, self.page_size, rel, &[], &tips).len();
+            fire_crab_ods::dpm::plain_records(self.file, self.page_size, rel) == Some(seen)
+        });
+        self.placeable.insert(rel, s);
+        s
+    }
+
+    /// A changed or an erased record, done in the private copy too
+    /// (`dpm::modify` / `dpm::erase` - the old version goes behind it and
+    /// takes room), so that a record stored AFTER it still goes where the
+    /// engine puts it. A record the request changes a second time is where
+    /// the following stops: the engine rewrites its own version in place.
+    fn follow(&mut self, rel: u16, recno: u64, row: Option<&[Value]>) {
+        use fire_crab_ods::{dpm, format};
+        if self.placement_lost {
+            return;
+        }
+        let again = self.overlay.get(&rel).is_some_and(|w| w.contains_key(&recno));
+        if again || !self.settled(rel) {
+            self.placement_lost = true;
+            return;
+        }
+        let page_size = self.page_size;
+        let done = (|| {
+            let (format_no, descs) = format::relation_formats(self.file, page_size, rel).into_iter().max_by_key(|(n, _)| *n)?;
+            let image = match row {
+                Some(row) => Some(format::encode_record(&descs, row)?),
+                None => None,
+            };
+            let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
+            let (page_no, line) = dpm::page_of(scratch, page_size, rel, recno)?;
+            let hints = self.place_hints.entry(rel).or_default();
+            match image {
+                Some(image) => dpm::modify(scratch, page_size, rel, 0, page_no, line, &image, format_no, hints).ok(),
+                None => dpm::erase(scratch, page_size, rel, 0, page_no, line, hints).ok(),
+            }
+        })();
+        if done.is_none() {
+            self.placement_lost = true;
+        }
+    }
+
     /// WHERE A NEW RECORD GOES, when that can be known: the record is
     /// stored - by `fire_crab_ods::dpm`, the engine's `DPM_store`
     /// converted - into a private copy of the image, and its record number
-    /// there is its record number in the engine. Known while the request
-    /// has done nothing but store (a changed or an erased record takes
-    /// room for its old version, an undone store gives room back - neither
-    /// is followed) and the relation holds nothing a garbage collector
-    /// could clear away under the request.
+    /// there is its record number in the engine. Known while every write
+    /// of the request so far was followed there ([Exec::follow]; an undone
+    /// write and a record changed twice are not) and the relation holds
+    /// nothing a garbage collector could clear away under the request.
     fn place(&mut self, rel: u16, row: &[Value]) -> Option<u64> {
         use fire_crab_ods::{dpm, format};
-        if self.placement_lost || self.changes.iter().any(|c| c.recno.is_some() || c.placed.is_none()) {
-            return None;
-        }
-        if !self.placeable.contains_key(&rel) {
-            let tips = TipChain::read(self.file, self.page_size)?;
-            let seen = visible_rows_now(self.file, self.page_size, rel, &[], &tips).len();
-            let settled = dpm::plain_records(self.file, self.page_size, rel) == Some(seen);
-            self.placeable.insert(rel, settled);
-        }
-        if !self.placeable[&rel] {
+        if self.placement_lost || !self.settled(rel) {
             return None;
         }
         let (format_no, descs) = format::relation_formats(self.file, self.page_size, rel).into_iter().max_by_key(|(n, _)| *n)?;

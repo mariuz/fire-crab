@@ -178,6 +178,54 @@ pub fn store_runs(input: &[u8]) -> (usize, Vec<i64>) {
     }
 }
 
+/// `Compressor::truncate` (sqz.cpp): keep of a record what packs into
+/// `out_length` bytes - `runs` is what [store_runs] gave (empty = raw)
+/// and is cut down to the leading part. Returns (the leading input bytes
+/// that fit, the bytes they are stored in); the runs come back empty
+/// when that leading part is no shorter packed than raw.
+pub fn truncate(runs: &mut Vec<i64>, out_length: usize) -> (usize, usize) {
+    if runs.is_empty() {
+        return (out_length, out_length);
+    }
+    let mut space = out_length as i64;
+    let (mut in_length, mut keep, mut length_out) = (0usize, 0usize, 0usize);
+    for length in runs.iter_mut() {
+        space -= 1;
+        if space <= 0 {
+            break;
+        }
+        if *length < 0 {
+            let zip = (-*length) as usize;
+            let run = 1 + if zip <= 128 { 0 } else if zip <= u16::MAX as usize { 2 } else { 4 };
+            space -= run as i64;
+            if space < 0 {
+                break;
+            }
+            length_out += run + 1;
+            in_length += zip;
+        } else {
+            space -= *length;
+            if space < 0 {
+                *length += space; // how many bytes fit
+                length_out += *length as usize + 1;
+                in_length += *length as usize;
+                keep += 1;
+                break;
+            }
+            length_out += *length as usize + 1;
+            in_length += *length as usize;
+        }
+        keep += 1;
+    }
+    // is the leading part still worth packing
+    if length_out >= in_length {
+        runs.clear();
+        return (out_length, out_length);
+    }
+    runs.truncate(keep);
+    (in_length, length_out)
+}
+
 /// `Compressor::pack` (sqz.cpp): lay a record down by a run list - a
 /// positive run is that many literal bytes behind their count, a
 /// negative one a repeated byte behind its length (one control byte up
@@ -374,6 +422,43 @@ pub fn pack_rle3(input: &[u8]) -> Vec<u8> {
     }
     flush_literals(&mut out, literal_start, input.len(), input);
     out
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use super::*;
+
+    #[test]
+    fn the_leading_part_that_fits() {
+        // 40 literals, 300 of one byte, 40 literals, 20 of one byte
+        let mut input: Vec<u8> = (1..=40).collect();
+        input.extend([7u8; 300]);
+        input.extend(50..90u8);
+        input.extend([0u8; 20]);
+        let (len, runs) = store_runs(&input);
+        assert_eq!((len, runs.clone()), (41 + 4 + 41 + 2, vec![40, -300, 40, -20]));
+        for out in 2..len {
+            let mut r = runs.clone();
+            let (kept, size) = truncate(&mut r, out);
+            assert!(size <= out && kept <= input.len(), "out {}: {} bytes in {}", out, kept, size);
+            if r.is_empty() {
+                // not worth packing: the bytes themselves
+                assert_eq!((kept, size), (out, out));
+            } else {
+                let mut buf = vec![0u8; size];
+                assert_eq!(encode_runs(&r, &input, &mut buf), Some(size));
+                assert_eq!(unpack(&buf).unwrap(), &input[..kept]);
+            }
+        }
+        // a cut inside the first literal run keeps what fits of it - no
+        // shorter packed than raw, so it goes raw; past the long run it packs
+        let mut r = runs.clone();
+        assert_eq!(truncate(&mut r, 20), (20, 20));
+        assert!(r.is_empty());
+        let mut r = runs.clone();
+        assert_eq!(truncate(&mut r, 60), (354, 60));
+        assert_eq!(r, vec![40, -300, 14]);
+    }
 }
 
 #[cfg(test)]

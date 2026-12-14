@@ -558,7 +558,8 @@ fn clear_fill_bits(file: &mut crate::Image, page_size: usize, page_no: u32, mask
 /// whenever the piece carries `rhd_incomplete` - the head of a chain and
 /// every middle fragment; the LAST fragment has no pointer and uses the
 /// plain `rhd` header.
-fn rhdf_bytes(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rhdf_bytes(
     tx: u32,
     b_page: u32,
     b_line: u16,
@@ -581,7 +582,7 @@ fn rhdf_bytes(
     rec
 }
 
-fn rhd_bytes(tx: u32, b_page: u32, b_line: u16, rflags: u16, format: u8, data: &[u8]) -> Vec<u8> {
+pub(crate) fn rhd_bytes(tx: u32, b_page: u32, b_line: u16, rflags: u16, format: u8, data: &[u8]) -> Vec<u8> {
     let mut rec = Vec::with_capacity(RHD_DATA_OFFSET + data.len());
     rec.extend_from_slice(&tx.to_le_bytes());
     rec.extend_from_slice(&b_page.to_le_bytes());
@@ -1567,14 +1568,21 @@ pub(crate) fn store_chain_version(
 /// version (`replacing`: image, format) so the copy can be stored as
 /// differences against it. The last answer says it was: the caller must
 /// then set `rhd_delta` on the version it writes.
-fn push_back_version_for(
-    file: &mut crate::Image,
+/// What goes behind a record's new version: the old one as a record of
+/// its own (its bytes, its format, whether as differences), or - for a
+/// dead deleted stub - nothing new, the stub's own back pointer.
+pub(crate) enum Back {
+    Linked(u32, u16, u8),
+    Record(Vec<u8>, u8, bool),
+}
+
+pub(crate) fn back_version_bytes(
+    file: &crate::Image,
     page_size: usize,
-    rel: u16,
     page_no: u32,
     slot: u16,
     replacing: Option<(&[u8], u8)>,
-) -> Result<(u32, u16, u8, bool), String> {
+) -> Result<Back, String> {
     let mut delta = false;
     // read the live version off its page (page-local), clone it, and flag
     // it a back version - all before find_space/write_at_spot take the
@@ -1621,7 +1629,7 @@ fn push_back_version_for(
             // purges the dead version before writing (VIO_modify's
             // backout); here the new head links straight to the stub's
             // own back version, and the stub's slot is what it overwrites.
-            return Ok((u32_at(&rec, 4), u16_at(&rec, 8), rec[12], false));
+            return Ok(Back::Linked(u32_at(&rec, 4), u16_at(&rec, 8), rec[12]));
         }
         let format = rec[12];
         if let Some(d) = replacing.and_then(|(image, f)| delta_back_version(&rec, image, f)) {
@@ -1634,6 +1642,21 @@ fn push_back_version_for(
         // to RHDF_SIZE too (dpm.epp:471); a pre-fill-law slot may be
         // shorter than that
         (crate::dml::fill_to_rhdf(rec), format)
+    };
+    Ok(Back::Record(rec, format, delta))
+}
+
+fn push_back_version_for(
+    file: &mut crate::Image,
+    page_size: usize,
+    rel: u16,
+    page_no: u32,
+    slot: u16,
+    replacing: Option<(&[u8], u8)>,
+) -> Result<(u32, u16, u8, bool), String> {
+    let (rec, format, delta) = match back_version_bytes(file, page_size, page_no, slot, replacing)? {
+        Back::Linked(p, l, f) => return Ok((p, l, f, false)),
+        Back::Record(r, f, d) => (r, f, d),
     };
     let spot = match find_space(file, page_size, rel, rec.len()) {
         Some(s) => s,
@@ -1869,7 +1892,7 @@ pub fn update_record_under(
 /// compresses per piece - store_big_record builds a fresh Compressor
 /// per tail, dpm.epp:4061 - and NOT_PACKED is a property of the PIECE,
 /// data.rs's assembler law). Returns the extra flag and the bytes.
-fn packed_piece(piece: &[u8]) -> (u16, Vec<u8>) {
+pub(crate) fn packed_piece(piece: &[u8]) -> (u16, Vec<u8>) {
     let packed = crate::sqz::pack(piece);
     if packed.len() < piece.len() {
         (0, packed)

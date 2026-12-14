@@ -372,6 +372,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_W_INS_ERR", "(A INTEGER) RETURNS (ERR INTEGER, KEPT INTEGER) AS BEGIN ERR = 0; BEGIN INSERT INTO W (ID, K) VALUES (3000, 1); INSERT INTO W (ID, K) VALUES (3001, 100 / :A); INSERT INTO W (ID, K) VALUES (3002, 3); WHEN ANY DO ERR = 1; END DELETE FROM W WHERE ID >= 3000; KEPT = ROW_COUNT; SUSPEND; END", vec![vec!["4"], vec!["0"]]),
         ("P_W_INS_READ", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER, S VARCHAR(20), C INTEGER) AS DECLARE I INTEGER = 0; BEGIN WHILE (I < :A) DO BEGIN INSERT INTO W (ID, K, S, N) VALUES (7000 + :I, MOD(:I, 9), 'r' || :I, :I / 8.0); I = I + 1; END SELECT COUNT(*) FROM W INTO :C; FOR SELECT ID, K, S FROM W INTO :ID, :K, :S DO SUSPEND; FOR SELECT K, COUNT(*) FROM W WHERE ID >= 7000 GROUP BY K INTO :K, :C DO SUSPEND; END", vec![vec!["1"], vec!["40"], vec!["900"]]),
         ("P_W_INS_THEN", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER) AS BEGIN INSERT INTO W (ID, K) VALUES (8000, 1); INSERT INTO W (ID, K) VALUES (8001, 2); FOR SELECT ID, K FROM W WHERE ID >= 8000 INTO :ID, :K DO SUSPEND; UPDATE W SET K = K + :A WHERE ID >= 8000; FOR SELECT ID, K FROM W WHERE ID >= 8000 INTO :ID, :K DO SUSPEND; DELETE FROM W WHERE ID = 8000; FOR SELECT FIRST 3 SKIP 198 ID, K FROM W INTO :ID, :K DO SUSPEND; END", vec![vec!["5"]]),
+        ("P_W_MIX_READ", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER, S VARCHAR(20)) AS DECLARE I INTEGER = 0; BEGIN UPDATE W SET K = K + 1, S = S || '-upd' WHERE MOD(ID, :A) = 0; DELETE FROM W WHERE MOD(ID, :A) = 1; WHILE (I < 150) DO BEGIN INSERT INTO W (ID, K, S, N) VALUES (9000 + :I, :I, 'after ' || :I, :I); I = I + 1; END FOR SELECT ID, K, S FROM W INTO :ID, :K, :S DO SUSPEND; END", vec![vec!["2"], vec!["5"], vec!["1"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_ROWS", "(A INTEGER) RETURNS (I INTEGER, R INTEGER) AS BEGIN I = 3; WHILE (I >= -1) DO BEGIN R = A / I; SUSPEND; I = I - 1; END WHEN ANY DO BEGIN R = -99; SUSPEND; END END", vec![vec!["12"]]),
         ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
@@ -459,7 +460,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(refused.len(), 2, "{:?}", refused);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_DML") || r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 57 && messages >= 2000);
+    assert!(requests >= 60 && messages >= 2500);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());
@@ -593,8 +594,9 @@ fn layout(path: &str, rel: u16) -> Vec<String> {
     out
 }
 
-/// WHERE A NEW RECORD GOES. `ods::dpm` is dpm.epp's store path converted;
-/// here each of several workloads of INSERTs runs from one starting file
+/// WHERE A RECORD GOES. `ods::dpm` is dpm.epp's store and update paths
+/// converted; here each of several workloads of INSERTs, UPDATEs and
+/// DELETEs runs from one starting file
 /// through the engine and through `fire_crab_exe` + `apply_changes`, and
 /// the relation must then LIE the same in both files: the same data pages
 /// in the same pointer slots with the same bits, every record on the same
@@ -616,6 +618,17 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         ("holes swept", 400, "DELETE FROM W WHERE MOD(ID, 3) = 0", format!("{}", wide), "600"),
         ("pages emptied", 600, "DELETE FROM W WHERE ID BETWEEN 100 AND 450", format!("{}", wide), "800"),
     ];
+    let looped = |stmt: &str| format!("DECLARE I INTEGER = 10001; BEGIN WHILE (I <= 10000 + :A) DO BEGIN {} I = I + 1; END END", stmt);
+    let mut cases: Vec<(&str, u32, &str, String, &str)> = cases.into_iter().map(|(n, s, d, i, a)| (n, s, d, looped(&i), a)).collect();
+    // the old version of a changed or an erased record goes behind it
+    cases.extend([
+        ("update, short differences", 500, "", "BEGIN UPDATE W SET K = K + :A; END".to_string(), "7"),
+        ("update, every row longer", 500, "", "BEGIN UPDATE W SET S = S || 'longer by this much' WHERE CHAR_LENGTH(S) < 150; END".to_string(), "0"),
+        ("update, rows shorter", 500, "", "BEGIN UPDATE W SET S = 'z' WHERE MOD(ID, :A) = 0; END".to_string(), "2"),
+        ("delete a third", 500, "", "BEGIN DELETE FROM W WHERE MOD(ID, :A) = 0; END".to_string(), "3"),
+        ("delete all", 500, "", "BEGIN DELETE FROM W; END".to_string(), "0"),
+        ("update then delete then insert", 500, "", format!("DECLARE I INTEGER = 10001; BEGIN UPDATE W SET K = -K WHERE ID < 200; DELETE FROM W WHERE ID > 400; WHILE (I <= 10000 + :A) DO BEGIN {} I = I + 1; END END", wide), "300"),
+    ]);
     let mut alike = 0;
     for (name, seeded, delete, insert, n) in &cases {
         let (seed, by_engine, by_rust) = (path("seed"), path("engine"), path("rust"));
@@ -630,7 +643,7 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         if *seeded > 0 {
             eng.exec(&format!("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= {}) DO BEGIN {} I = I + 1; END END", seeded, wide)).unwrap();
         }
-        eng.exec(&format!("CREATE PROCEDURE P_INS (A INTEGER) AS DECLARE I INTEGER = 10001; BEGIN WHILE (I <= 10000 + :A) DO BEGIN {} I = I + 1; END END", insert)).unwrap();
+        eng.exec(&format!("CREATE PROCEDURE P_INS (A INTEGER) AS {}", insert)).unwrap();
         let rel: u16 = eng.query("SELECT RDB$RELATION_ID FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'W'").unwrap().lines()[0].trim().parse().unwrap();
         drop(eng);
         if !delete.is_empty() {
@@ -654,7 +667,14 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         let (theirs, ours) = (layout(&by_engine, rel), layout(&by_rust, rel));
         let at = theirs.iter().zip(ours.iter()).position(|(a, b)| a != b);
         let same = theirs == ours;
-        eprintln!("  {}: {} records stored, {} lines of layout, {}", name, changes.len(), ours.len(), if same { "the same in both files".to_string() } else { format!("DIFFERENT at {:?}", at) });
+        eprintln!("  {}: {} changes, {} lines of layout, {}", name, changes.len(), ours.len(), if same { "the same in both files".to_string() } else { format!("DIFFERENT at {:?}", at) });
+        if !same {
+            if let Ok(dir) = std::env::var("FC_LAYOUT_DUMP") {
+                let tag: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+                let _ = std::fs::write(format!("{}/{}.engine", dir, tag), theirs.join("\n"));
+                let _ = std::fs::write(format!("{}/{}.rust", dir, tag), ours.join("\n"));
+            }
+        }
         if let Some(i) = at.filter(|_| !same) {
             for j in i.saturating_sub(3)..(i + 4).min(theirs.len()).min(ours.len()) {
                 eprintln!("    engine: {}\n    rust:   {}", &theirs[j][..theirs[j].len().min(110)], &ours[j][..ours[j].len().min(110)]);

@@ -13,6 +13,37 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — `DPM_update`, `fragment`, `DPM_chain`: a changed and an erased record lie as the engine leaves them
+
+### Converted
+- `ods::dpm::modify` / `erase` - the page work of `VIO_modify` and
+  `VIO_erase`: the old version stored behind its record
+  (`prepare_update`'s `DPM_store` of a `DPM_secondary` record - on the
+  record's own page while the room reserved for it lasts, then on pages
+  kept for such versions), the new one on the record's line
+  (`DPM_update`); `fragment` when the page cannot take the new version
+  whole - the head keeps the line with all the room there is, the tail
+  goes to a later page; `DPM_chain` for an erase that fits - nothing is
+  copied, the old bytes get a new line and the record's line a stub.
+- `sqz::truncate` - `Compressor::truncate`, the leading part of a record
+  that packs into a given room.
+- `fire_crab_exe`: UPDATEs and DELETEs are done in the private copy too,
+  so a record INSERTed after them is still placed and the relation can
+  be read. `apply_changes` writes through `dpm::modify` / `erase`, and a
+  record changed twice once, at its first change, as it ended.
+
+### Tests
+- `tests/live.rs`, `a_new_record_goes_where_the_engine_puts_it`: eleven
+  workloads now (six new: three UPDATEs - short differences, every row
+  outgrowing its page, rows shrinking - two DELETEs, and UPDATE + DELETE
+  + 300 INSERTs in one procedure); the relation lies the same in the
+  engine's file and in Rust's in all of them.
+- The request comparison: 58 of 60 agree; three new requests read a
+  table after an UPDATE and a DELETE of half of it and 150 INSERTs.
+- Unit tests: an old version behind its record as differences, an
+  erase's stub and re-lined old bytes, a fragmented new version read
+  back whole; `truncate` against `unpack` at every cut.
+
 ## 2026-12-14 — `DPM_store` converted: a new record goes where the engine puts it
 
 ### Converted

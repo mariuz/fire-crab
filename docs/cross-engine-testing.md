@@ -210,18 +210,18 @@ each message it sends comes back as a line. The message layouts are the
 compiled `MessageNode`'s own `Format`, so nothing about alignment is
 restated on this side. `tests/live.rs` gives the same bytes - a
 procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
-messages: 55 of 57 requests agree whole, and the other two are
+messages: 58 of 60 requests agree whole, and the other two are
 requests the Rust executor refuses (a procedure that writes a table with
 a primary key; a double division by zero under a handler). The first run
 of this test had three more refusals - procedures with `WHEN ANY DO` -
 and `blr_block` was converted from it; then the procedures that write.
 
-Twenty of the requests WRITE: a searched UPDATE or DELETE, an INSERT,
+Twenty-three of the requests WRITE: a searched UPDATE or DELETE, an INSERT,
 `ROW_COUNT` after each kind of statement, a later statement reading what
 an earlier one changed, and an UPDATE - and an INSERT - that fails
 inside a block with a handler. The engine runs each in a transaction `Live` rolls back;
 `fire_crab_exe::execute_writing` runs it against an overlay and returns
-the changes as a list (1493 of them over the twenty), and the file is
+the changes as a list (2423 of them over the twenty-three), and the file is
 never written by either. What they send is compared like any other
 request's.
 
@@ -234,28 +234,36 @@ into the other copy through `ods::dml` (`format::encode_record` makes
 the record images). The engine reads both files: the same 721 rows
 column for column, the same aggregates, and `gfix -v -full` finds
 nothing in the file Rust wrote. The records do NOT lie in the same
-order in the two files there: an UPDATE's and a DELETE's old versions
-take room the two writers do not take alike.
+order in the two files there: the engine runs the three procedures in
+one attachment and collects the first one's garbage while it scans for
+the second, and one of them changes a record twice - neither is
+followed by `apply_changes`.
 
-For INSERTs alone they do. `a_new_record_goes_where_the_engine_puts_it`
-runs five workloads - into an empty table, after 300 rows, 5000 narrow
-rows, into the holes a DELETE and a sweep left, onto pages a DELETE
-emptied - through the engine and through `apply_changes`, whose stores
-go through `ods::dpm`, dpm.epp's store path converted. The relation must
+One request over a settled table is. `a_new_record_goes_where_the_engine_puts_it`
+runs eleven workloads - INSERTs into an empty table, after 300 rows,
+5000 narrow rows, into the holes a DELETE and a sweep left, onto pages a
+DELETE emptied; an UPDATE whose old versions are short differences, one
+that makes every row longer than its page has room for (fragments), one
+that makes rows shorter; a DELETE of a third and of all; an UPDATE, a
+DELETE and 300 INSERTs in one procedure - through the engine and
+through `apply_changes`, whose writes go through `ods::dpm`, dpm.epp's
+store and update paths converted. The relation must
 then LIE the same in both files, and does: the same data pages in the
 same pointer-page slots with the same per-slot bits and `ppg_min_space`,
 every record on the same line at the same offset with the same
 compressed bytes, the page inventory's `pip_min`, `pip_extent` and
 `pip_used` equal. That is what lets a request READ a relation after it
 stored into it: the executor stores into a private copy of the image
-and takes the record number from there; the six requests that do
-(`P_W_INS_READ`, `P_W_INS_THEN`: up to 900 INSERTs, then natural scans,
-an aggregate, an UPDATE and a DELETE of the new records) send the
-engine's messages. It first showed that `encode_record` left the unused
+and takes the record number from there - its UPDATEs and DELETEs are
+done in that copy too, so an INSERT after them is still placed; the
+nine requests that do (`P_W_INS_READ`, `P_W_INS_THEN`, `P_W_MIX_READ`:
+up to 900 INSERTs, some after an UPDATE and a DELETE of half the table,
+then natural scans, an aggregate, an UPDATE and a DELETE of the new
+records) send the engine's messages. It first showed that `encode_record` left the unused
 bits of the NULL flags clear where `Record::nullify` sets them.
 
 It also runs the BLR fire-crab's own compiler makes of the procedure
-text in the engine: 46 runs, the same messages as the engine's BLR,
+text in the engine: 49 runs, the same messages as the engine's BLR,
 including the procedures whose bytes differ. That comparison is what
 found the compiler leaving out the STATEMENT SAVEPOINT: the engine ran
 its unwrapped BLR of the failing UPDATE to another sum than its own
