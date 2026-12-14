@@ -173,6 +173,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             and fire-crab's correct `waited|222` was then held against that. Green three times alone. The
             probe ignored whether the holder's own UPDATE succeeded; it now says `HOLDER_DID_NOT_WRITE`
             with the error, and a fast answer carries its milliseconds. Read the next red one.
+      - [ ] `qa/serve-real-sessionclock.sh` went red ONCE in a sweep (2026-12-14, sweep 34):
+            `EXTRACT(MINUTE FROM LOCALTIME)`, one of 71 checks. Green three times alone right after. The
+            two servers are asked a moment apart, so a minute that turns between the two answers reads
+            as a difference - not looked into further; if it returns, ask again before calling it red.
       - [ ] a GTT's rows are still in the shared file, deleted when the LAST attachment detaches: two
             attachments at once see each other's committed PRESERVE ROWS, and a server killed mid-session
             leaves them. They want to be the attachment's own (the engine's `rel_instance_id` pages).
@@ -202,7 +206,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             workloads) - unique / key / expression / partial indexes still refuse there, and the executor
             fires a relation's triggers (BEFORE / AFTER INSERT, UPDATE, DELETE, in sequence order, OLD
             and NEW, INSERTING / UPDATING / DELETING; a CHECK's system triggers run after the user's
-            and raise the engine's error; a foreign key's action (its system triggers),
+            and raise the engine's error; a foreign key's action is its system trigger, run the
+            same way (CASCADE and SET NULL, on DELETE and on UPDATE, level under level; an error
+            names the system triggers it left, as the engine's stack trace does - a USER trigger
+            an error leaves is not named, it has a line and a column); SET DEFAULT,
             an external one, two of one sequence on one event, one that advances a generator, a key
             referred to together with a trigger after UPDATE or DELETE refuse);
             writes a relation with a unique index, a primary key and NOT NULL columns (a duplicate key
@@ -211,7 +218,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             string - refuses instead); a foreign key
             of one segment that only refuses (NO ACTION / RESTRICT) is kept on both sides - a child's key
             must be in the parent's index, a parent's key a child holds is not erased or changed - with
-            the engine's two errors; a key that acts, of several segments, to its own relation, or one
+            the engine's two errors; a key that sets a DEFAULT, of several segments, to its own relation, or one
             that two foreign keys refer to refuses; `apply_changes` writes a foreign key's index
             (`a_foreign_keys_index_is_written_as_the_engine_writes_it`); a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);

@@ -13,6 +13,40 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — foreign keys that act
+
+### Converted
+- `fire_crab_exe`: a table whose key a CASCADE or SET NULL foreign key
+  refers to is written. The action is a trigger of the system's on the
+  table referred to (`RDB$SYSTEM_FLAG` 4, AFTER UPDATE / AFTER DELETE):
+  one statement with no `blr_begin` around it, a `blr_for` without
+  `blr_marks` over the children with `blr_modify` or `blr_erase` under
+  it. It runs as any trigger does, after the user's
+  (`RelationNode::makeVersion` lists the user's by sequence, then the
+  system's), and the children it writes fire their own - a cascade goes
+  down as many levels as there are.
+- The keys referred to are verified AFTER the post triggers
+  (`Exec::referred_check`; `EraseNode::erase` calls `IDX_erase` there,
+  `ModifyNode::modify` `IDX_modify_check_constraints`), which is what
+  lets an action take the children away first - and lifts the refusal
+  of a referred key together with a user's AFTER UPDATE / DELETE trigger.
+- An error that leaves a system trigger carries the engine's stack
+  trace: ` -At trigger "S"."CHECK_n"`, and each trigger around it on a
+  line of its own.
+- Still refused: SET DEFAULT (its trigger declares a variable by the
+  column's name), a key several foreign keys refer to (the engine asks
+  the first only - an upstream candidate in TODO.md), keys of several
+  segments, a relation referring to itself.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  seven tables (parent, cascading child, cascading grandchild, a
+  great-grandchild that does not act, a SET NULL pair, a SET DEFAULT
+  pair) and nine procedures: 118 requests, 116 agree, 2 refuse
+  (the double division by zero and SET DEFAULT); seventeen errors
+  raised alike, two of them from two cascades down with both triggers
+  named.
+
 ## 2026-12-14 — CHECK constraints in the executor
 
 ### Converted

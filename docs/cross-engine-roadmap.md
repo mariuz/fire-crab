@@ -121,9 +121,12 @@ right-hand columns are the bridges' state TODAY and the next step.
    engine's words, for a handler to catch; a foreign key that only
    refuses (NO ACTION, one segment) is kept on both its sides, its
    index written as the engine writes it; a relation's own triggers
-   fire (`EXE_execute_triggers`), and a CHECK's system triggers after
-   them. Next: a foreign key's action triggers (the keys that act:
-   CASCADE, SET NULL, SET DEFAULT). Unlocks DPM, VIO, BTR key building, the executor and
+   fire (`EXE_execute_triggers`), and the system's after them: a
+   CHECK's, and a foreign key's action (CASCADE, SET NULL - the keys
+   referred to verified after the post triggers, as `IDX_erase` and
+   `IDX_modify_check_constraints` are). Next: SET DEFAULT (a variable
+   declared by a column's name, `blr_init_variable`), keys of several
+   segments, a relation that refers to itself. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`
    arithmetic (`Compressor`, `Difference`, `IndexNode` and `IndexJumpNode` are done) - each a line

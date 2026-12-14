@@ -1652,7 +1652,13 @@ impl<'a> P<'a> {
             blr::CONTINUE_LOOP => Ok(Stmt::Continue(self.u8()?)),
             blr::FOR if self.b.get(self.i) == Some(&blr::MARKS) => self.writing_for(),
             blr::FOR => {
+                let before = self.rses;
                 let rse = self.rse_entry()?;
+                // a foreign key's action: the loop the system wrote, which
+                // carries no blr_marks
+                if self.trigger && self.allow_writes && matches!(self.b.get(self.i), Some(&blr::MODIFY) | Some(&blr::ERASE)) {
+                    return self.writing_body(rse, before);
+                }
                 Ok(Stmt::For(None, rse, Box::new(self.stmt()?)))
             }
             blr::SEND => {
@@ -1810,6 +1816,12 @@ impl<'a> P<'a> {
         }
         let before = self.rses;
         let rse = self.rse_entry()?;
+        self.writing_body(rse, before)
+    }
+
+    /// What a writing loop does to each record of `rse`: blr_modify or
+    /// blr_erase of the loop's own stream.
+    fn writing_body(&mut self, rse: Rse, before: usize) -> Result<Stmt, String> {
         let Stream::Relation { name, context } = &rse.stream else {
             return Err("a writing loop over more than one relation unconverted".into());
         };
@@ -3753,6 +3765,9 @@ pub struct Trigger {
     /// the CHECK constraint this trigger is of (RDB$CHECK_CONSTRAINTS),
     /// for a system trigger of that kind
     pub constraint: Option<String>,
+    /// a trigger of the system's (a CHECK, a foreign key's action): fired
+    /// after the user's
+    pub system: bool,
     declares: usize,
     var_slots: Vec<Option<MsgSlot>>,
     body: Stmt,
@@ -3772,13 +3787,17 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
-    if p.u8()? != blr::BEGIN {
-        return Err("a trigger that does not open with blr_begin - unconverted".into());
-    }
     let mut declares = 0usize;
     let mut var_slots: Vec<Option<MsgSlot>> = Vec::new();
     let mut body = Vec::new();
-    loop {
+    // a foreign key's action is one statement, no blr_begin around it
+    let block = p.b.get(p.i) == Some(&blr::BEGIN);
+    if block {
+        p.i += 1;
+    } else {
+        body.push(p.stmt()?);
+    }
+    while block {
         match p.b.get(p.i) {
             Some(&blr::END) => {
                 p.i += 1;
@@ -3804,7 +3823,7 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
     if p.uses_generators {
         return Err("a trigger that advances a generator - unconverted".into());
     }
-    Ok(Trigger { name: String::new(), sequence: 0, kind: 0, constraint: None, declares, var_slots, body: Stmt::Begin(body) })
+    Ok(Trigger { name: String::new(), sequence: 0, kind: 0, constraint: None, system: false, declares, var_slots, body: Stmt::Begin(body) })
 }
 
 // -------------------------------------------------------------- execute
@@ -6172,6 +6191,7 @@ impl<'a> Exec<'a> {
                 }
                 self.forget_reads();
                 self.fire(&w, relation, false, 2, Some(&before), Some(&mut row))?;
+                self.referred_check(&w, &before, Some(&row))?;
                 self.affected.modified += 1;
             }
             Stmt::Store { relation, sets } => {
@@ -6241,6 +6261,7 @@ impl<'a> Exec<'a> {
                 }
                 self.forget_reads();
                 self.fire(&w, relation, false, 3, Some(&before), None)?;
+                self.referred_check(&w, &before, None)?;
                 self.affected.modified += 1;
             }
             Stmt::If(cond, then, els) => {
@@ -8072,9 +8093,24 @@ impl<'a> Exec<'a> {
                 *set.entry(k).or_default() += 1;
             }
         }
-        // IDX_erase / IDX_modify_check_constraints: a key that goes -
-        // erased, or changed - is one no foreign key holds
-        if let Some(org) = before {
+        Ok(())
+    }
+
+    /// `IDX_erase` / `IDX_modify_check_constraints`: a key that goes -
+    /// erased, or changed - is one no foreign key holds. AFTER the post
+    /// triggers (EraseNode::erase, ModifyNode::modify), which is what
+    /// lets a foreign key's action - a post trigger of the system's - take
+    /// the children away or along first.
+    fn referred_check(&mut self, w: &Writable, before: &[Value], after: Option<&[Value]>) -> Result<(), String> {
+        let done = self.referred_check_of(w, before, after);
+        if done.is_err() {
+            self.keys.clear();
+        }
+        done
+    }
+
+    fn referred_check_of(&mut self, w: &Writable, org: &[Value], after: Option<&[Value]>) -> Result<(), String> {
+        {
             for r in &w.referred {
                 let ix = w.unique.iter().find(|ix| ix.id == r.ix).ok_or("a referred key without its index unconverted")?;
                 let key_of = |row: &[Value]| ix.key_nulls(row).map(|(k, nulls)| (!nulls).then_some(k)).map_err(|e| format!("{} unconverted", e));
@@ -8193,8 +8229,10 @@ impl<'a> Exec<'a> {
     /// and kept. A write to a table is more than the record: its triggers
     /// run ([Exec::fire]), its unique and foreign keys are verified and
     /// NOT NULL is tested ([Exec::constraints]); a CHECK is a trigger of
-    /// the system's, fired after the user's. What is not converted
-    /// refuses: a foreign key that acts (its system triggers), a
+    /// the system's, fired after the user's, and so is what a foreign key
+    /// does when its target goes or is re-keyed (CASCADE, SET NULL), after
+    /// which the keys referred to are verified ([Exec::referred_check]).
+    /// What is not converted refuses: a foreign key that sets a DEFAULT, a
     /// domain's validation, a computed column, a view, a temporary or
     /// external table and a system one.
     fn writable(&mut self, relation: &str) -> Result<std::rc::Rc<Writable>, String> {
@@ -8233,11 +8271,13 @@ impl<'a> Exec<'a> {
         let mut checks: Vec<usize> = Vec::new();
 
         for r in rows.iter().filter(|r| named(r.get(tc("RDB$RELATION_NAME")), relation)) {
-            // fb_sysflag_check_constraint: a CHECK's trigger runs as any
-            // other; a foreign key's (its ON UPDATE / ON DELETE action) does not
+            // fb_sysflag_check_constraint, fb_sysflag_referential_constraint:
+            // a CHECK's trigger and a foreign key's action (ON UPDATE /
+            // ON DELETE, on the table referred to) run as any other
             let check = matches!(r.get(tc("RDB$SYSTEM_FLAG")), Some(Value::Int(3)));
-            if !zero(r.get(tc("RDB$SYSTEM_FLAG"))) && !check {
-                return no("a foreign key that acts (a system trigger)");
+            let action = matches!(r.get(tc("RDB$SYSTEM_FLAG")), Some(Value::Int(4)));
+            if !zero(r.get(tc("RDB$SYSTEM_FLAG"))) && !check && !action {
+                return no("a trigger of the system's that is no CHECK and no foreign key's action");
             }
             if !zero(r.get(tc("RDB$TRIGGER_INACTIVE"))) {
                 continue;
@@ -8257,11 +8297,12 @@ impl<'a> Exec<'a> {
             let bytes = fire_crab_ods::format::read_blob_content(self.file, self.page_size, *brel, *brec).ok_or("a trigger's BLR is not read - unconverted")?;
             let mut t = parse_trigger(&bytes).map_err(|e| format!("trigger {}: {}{}", name.trim_end(), e, if e.ends_with("unconverted") { "" } else { " - unconverted" }))?;
             (t.name, t.sequence, t.kind) = (name.trim_end().to_string(), sequence, *kind);
+            t.system = check || action;
             if check {
                 checks.push(triggers.len());
             }
 
-            if !check && triggers.iter().enumerate().any(|(i, o)| !checks.contains(&i) && o.sequence == sequence && (1..=3).any(|a| [true, false].iter().any(|b| o.fires(*b, a) && t.fires(*b, a)))) {
+            if !t.system && triggers.iter().any(|o| !o.system && o.sequence == sequence && (1..=3).any(|a| [true, false].iter().any(|b| o.fires(*b, a) && t.fires(*b, a)))) {
                 return no("two triggers of one sequence for one event (their order is the catalog's)");
             }
             triggers.push(t);
@@ -8276,9 +8317,10 @@ impl<'a> Exec<'a> {
                 }
             }
         }
-        // a CHECK judges what the user's BEFORE triggers have made of the
-        // record: its triggers come after theirs, whatever the sequence
-        triggers.sort_by_key(|t| (t.constraint.is_some(), t.sequence, t.name.clone()));
+        // RelationNode::makeVersion... the runtime list (DdlNodes.epp): the
+        // user's triggers by sequence, then the system's by sequence - a
+        // CHECK judges what the user's BEFORE triggers have made of the record
+        triggers.sort_by_key(|t| (t.system, t.sequence));
         let (ic, rows) = self.catalog("RDB$INDICES")?;
         let (fc, rows) = self.catalog("RDB$RELATION_FIELDS")?;
         let mut sources = Vec::new();
@@ -8387,11 +8429,6 @@ impl<'a> Exec<'a> {
                 .and_then(|r| text(r.get(cc("RDB$CONSTRAINT_NAME"))));
             index_names.push((ix.id, format!("\"{}\".\"{}\"", schema, name), constraint));
         }
-        // IDX_erase and IDX_modify_check_constraints come AFTER the post
-        // triggers, which may have changed what they find
-        if !referred.is_empty() && triggers.iter().any(|t| t.fires(false, 2) || t.fires(false, 3)) {
-            return no("a key referred to and a trigger after UPDATE or DELETE");
-        }
         let triggers = triggers.into_iter().map(std::rc::Rc::new).collect();
         let w = std::rc::Rc::new(Writable { slots, plain_store, not_null, unique, foreign, referred, triggers, quoted, columns, index_names });
         self.writable.insert(relation.to_string(), w.clone());
@@ -8403,8 +8440,8 @@ impl<'a> Exec<'a> {
     /// The foreign keys a write to `relation` has to keep: its own
     /// ([ForeignKey]) and the ones that refer to its keys ([Referred]).
     /// What `check_foreign_key` / `check_partner_index` (idx.cpp) do for
-    /// one plain segment and a rule that does nothing (NO ACTION,
-    /// RESTRICT - any other is a trigger's work); the rest refuses: a key
+    /// one plain segment (a rule that acts - CASCADE, SET NULL - is its
+    /// system trigger's work, [Exec::fire]); the rest refuses: a key
     /// of several segments (a NULL in one), a relation that refers to
     /// itself, a key more than one foreign key refers to (the engine asks
     /// ONE of them - `idx_foreign_dep` - and which is its catalog's
@@ -8434,7 +8471,6 @@ impl<'a> Exec<'a> {
             return Ok((Vec::new(), Vec::new()));
         }
         let (cc, constraints) = self.catalog("RDB$RELATION_CONSTRAINTS")?;
-        let (rc, rules) = self.catalog("RDB$REF_CONSTRAINTS")?;
         let (lc, relations) = self.catalog("RDB$RELATIONS")?;
         let mut other = |me: &mut Self, name: &str, id: u8| -> Result<(u16, PlainIndex, String), String> {
             let other_rel = resolve_relation(me.file, me.page_size, name).ok_or_else(|| format!("relation {} not found", name))?;
@@ -8465,16 +8501,8 @@ impl<'a> Exec<'a> {
             else {
                 return no("a foreign key of no constraint");
             };
-            let quiet = |v: Option<&Value>| matches!(text(v).as_deref(), Some("RESTRICT") | Some("NO ACTION"));
-            let Some(rule) = rules
-                .iter()
-                .find(|c| matches!(c.get(rc("RDB$CONSTRAINT_NAME")), Some(Value::Text(t)) if t.trim_end() == constraint))
-            else {
-                return no("a foreign key of no rule");
-            };
-            if !quiet(rule.get(rc("RDB$UPDATE_RULE"))) || !quiet(rule.get(rc("RDB$DELETE_RULE"))) {
-                return no("a foreign key that acts (CASCADE, SET NULL, SET DEFAULT)");
-            }
+            // (what the key does when its target goes or changes - RDB$REF_CONSTRAINTS -
+            // is the business of its system triggers, loaded with the relation's)
             let alike = |a: &PlainIndex, b: &PlainIndex| {
                 a.segs.len() == 1 && b.segs.len() == 1 && a.descending == b.descending && a.segs[0].1 == b.segs[0].1 && a.segs[0].2 == b.segs[0].2
             };
@@ -8559,11 +8587,21 @@ impl<'a> Exec<'a> {
             self.trigger_action = saved.4;
             self.for_depth = saved.5;
             (self.leaving, self.continuing) = saved.6;
-            if let (Err(e), Some(c)) = (&result, &t.constraint) {
-                if e == CHECK_VIOLATED {
-                    let schema = w.quoted.split('.').next().unwrap_or("");
-                    result = Err(format!("Operation violates CHECK constraint \"{}\" on view or table {} -At trigger {}.\"{}\"", c, w.quoted, schema, t.name));
+            if let Err(e) = &result {
+                let mut e = e.clone();
+                if let (true, Some(c)) = (e == CHECK_VIOLATED, &t.constraint) {
+                    e = format!("Operation violates CHECK constraint \"{}\" on view or table {}", c, w.quoted);
                 }
+                // the engine's stack trace, one status string: the trigger
+                // the error left, then each one around it on a line of its
+                // own. A trigger of the system's has no line and column to
+                // name; a user's has, and is not named here.
+                if t.system && is_runtime_error(&e) {
+                    let schema = w.quoted.split('.').next().unwrap_or("");
+                    e += if e.contains("At trigger ") { "\nAt trigger " } else { " -At trigger " };
+                    e += &format!("{}.\"{}\"", schema, t.name);
+                }
+                result = Err(e);
             }
             if result.is_err() {
                 break;
