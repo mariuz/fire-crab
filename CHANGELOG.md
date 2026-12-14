@@ -13,6 +13,29 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — triggers fire
+
+### Converted
+- `fire_crab_exe`: `EXE_execute_triggers`. A relation's own triggers are
+  read from `RDB$TRIGGERS` and parsed (`parse_trigger`: `blr_begin`,
+  the declares, the body; context 0 the OLD record, context 1 the NEW,
+  `blr_internal_info` 6 the action) and fire around every record a
+  request stores, changes or erases, in `RDB$TRIGGER_SEQUENCE` order:
+  the BEFORE ones first, whose assignments to NEW are what is then
+  validated and written, the AFTER ones once the record is there for
+  them to read. Each runs as a request of its own - its variables, its
+  contexts, its ROW_COUNT - and what it writes goes through the same
+  writes (and fires their triggers). An error in one is the statement's.
+  Refused: a system trigger (a CHECK, a foreign key that acts), an
+  external one, two of one sequence on one event, one that advances a
+  generator, a store into a relation an outer loop is reading, a key
+  referred to on a relation with a trigger after UPDATE or DELETE (the
+  engine checks it after them).
+
+### Tests
+- The request comparison: 87 of 88 agree; `P_TR` and `P_TR_ERR` run
+  over a table with seven triggers and read it and its log back.
+
 ## 2026-12-14 — a foreign key's index, written; keys of a record stored and changed
 
 ### Fixed

@@ -210,13 +210,17 @@ each message it sends comes back as a line. The message layouts are the
 compiled `MessageNode`'s own `Format`, so nothing about alignment is
 restated on this side. `tests/live.rs` gives the same bytes - a
 procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
-messages: 82 of 83 requests agree whole - nine of them in the ERROR
+messages: 87 of 88 requests agree whole - nine of them in the ERROR
 both raise, word for word - and the other one is a request the Rust
 executor refuses (a double division by zero under a handler). The first run
 of this test had three more refusals - procedures with `WHEN ANY DO` -
 and `blr_block` was converted from it; then the procedures that write.
 
-Forty-seven of the requests WRITE - thirty-eight run, nine break a
+Fifty-two of the requests WRITE - forty-three run (five of them over a
+table with seven triggers: BEFORE ones that fill and change NEW, two on
+one event in their sequence order, one for two events that asks which,
+AFTER ones that read the table and write a log, one that fails for one
+key under the procedure's handler, an inactive one), nine break a
 constraint and leave both executors with the engine's error (a duplicate
 primary key stored, a NULL for the key, an UPDATE colliding on its way,
 a duplicate in a unique index of two segments, a duplicate CHAR under a
@@ -230,7 +234,7 @@ writes undone and the request going on,
 an earlier one changed, and an UPDATE - and an INSERT - that fails
 inside a block with a handler. The engine runs each in a transaction `Live` rolls back;
 `fire_crab_exe::execute_writing` runs it against an overlay and returns
-the changes as a list (2779 of them), and the file is
+the changes as a list (2851 of them), and the file is
 never written by either. What they send is compared like any other
 request's.
 
@@ -289,7 +293,7 @@ records) send the engine's messages. It first showed that `encode_record` left t
 bits of the NULL flags clear where `Record::nullify` sets them.
 
 It also runs the BLR fire-crab's own compiler makes of the procedure
-text in the engine: 66 runs, the same messages as the engine's BLR,
+text in the engine: 71 runs, the same messages as the engine's BLR,
 including the procedures whose bytes differ. That comparison is what
 found the compiler leaving out the STATEMENT SAVEPOINT: the engine ran
 its unwrapped BLR of the failing UPDATE to another sum than its own

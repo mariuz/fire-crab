@@ -162,6 +162,14 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             green alone): they assert where the ENGINE puts `FA`'s `RDB$INDICES` row after a `DROP TABLE`
             freed a slot. In that run the dropped row was not yet collected when `FA` was stored. The
             build now reads `RDB$INDICES` naturally after the DROP, which collects the row there.
+      - [ ] `qa/serve-real-gtt.sh` cell `F_FRESH_ATTACHMENT_SEES_G2` went red ONCE in a sweep (2026-12-14,
+            under `-j 8`; green ten times alone, six of them under sixteen busy loops): a fresh attachment
+            read 2 rows of a PRESERVE ROWS table where the engine reads 0. `fcwire` keeps a GTT's rows in
+            the shared file and deletes them when the LAST attachment detaches (`purge_gtt_rows`, its
+            call site in the detach path); a second attachment that arrives before the first is counted
+            out, or a purge that fails (it is only traced), leaves them to be seen. The gate is right and
+            the server is loose here: the rows want to be the attachment's own (the engine's
+            `rel_instance_id` pages), or at least filtered by the attachment that wrote them.
       - [ ] `fire_crab_exe` writes: UPDATE, DELETE and INSERT .. VALUES run against an overlay
             (`parse_writing` / `execute_writing`) over a relation with nothing beside its records, and
             `apply_changes` writes the list into the file (the engine reads it as its own, `gfix` clean).
@@ -174,6 +182,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             `modify_first`, `erase_first` - nothing remembered between statements); DDL's catalog rows,
             the GTT purge and `gbak`-style restore still through `ods::dml`'s first-fit; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
             workloads) - unique / key / expression / partial indexes still refuse there, and the executor
+            fires a relation's triggers (BEFORE / AFTER INSERT, UPDATE, DELETE, in sequence order, OLD
+            and NEW, INSERTING / UPDATING / DELETING; a system trigger - a CHECK, a foreign key's action -
+            an external one, two of one sequence on one event, one that advances a generator, a key
+            referred to together with a trigger after UPDATE or DELETE refuse);
             writes a relation with a unique index, a primary key and NOT NULL columns (a duplicate key
             and a NULL are detected as each record is written and raise the engine's error, in its words,
             which a WHEN ANY answers; a key of a type `print_key` is not converted for - not a number or a

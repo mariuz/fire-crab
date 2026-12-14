@@ -120,7 +120,8 @@ right-hand columns are the bridges' state TODAY and the next step.
    is written too, a violation raising the engine's error in the
    engine's words, for a handler to catch; a foreign key that only
    refuses (NO ACTION, one segment) is kept on both its sides, its
-   index written as the engine writes it. Next: triggers (and with them
+   index written as the engine writes it; a relation's own triggers
+   fire (`EXE_execute_triggers`). Next: system triggers (and with them
    the keys that act), CHECK constraints. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`

@@ -293,6 +293,9 @@ pub enum Expr {
     /// blr_internal_info 5: ROW_COUNT - the records the last statement
     /// fetched, or changed when it was a writing one ([Affected])
     RowCount,
+    /// blr_internal_info 6 in a trigger: what fired it - 1 INSERT,
+    /// 2 UPDATE, 3 DELETE (INSERTING / UPDATING / DELETING compare it)
+    TriggerAction,
 }
 
 /// A boolean node - evaluated with the engine's three-valued logic
@@ -628,6 +631,9 @@ struct P<'a> {
     /// inside a blr_modify's statement: the context whose fields an
     /// assignment may target (the NEW record)
     field_target: Option<u8>,
+    /// a trigger's BLR: context 1 is the NEW record, whose fields an
+    /// assignment may target anywhere, and blr_internal_info 6 is known
+    trigger: bool,
 }
 
 impl<'a> P<'a> {
@@ -901,6 +907,8 @@ impl<'a> P<'a> {
             blr::INTERNAL_INFO if self.allow_writes => match self.expr()? {
                 // InternalInfoNode: INFO_TYPE_ROWS_AFFECTED = 5
                 Expr::Literal(Value::Int(5)) => Ok(Expr::RowCount),
+                // INFO_TYPE_TRIGGER_ACTION
+                Expr::Literal(Value::Int(6)) if self.trigger => Ok(Expr::TriggerAction),
                 _ => Err("blr_internal_info other than ROW_COUNT unconverted".into()),
             },
             blr::BOOL_AS_VALUE => Ok(Expr::BoolAsValue(Box::new(self.boolean()?))),
@@ -1661,7 +1669,7 @@ impl<'a> P<'a> {
                     blr::FIELD => {
                         let ctx = self.u8()?;
                         let name = self.counted_name()?;
-                        if self.field_target != Some(ctx) {
+                        if self.field_target != Some(ctx) && !(self.trigger && ctx == 1) {
                             return Err("assignment to a field outside a blr_modify - unconverted".into());
                         }
                         Target::Field(ctx, name)
@@ -3605,7 +3613,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false };
     if p.u8()? != blr::VERSION5 {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -3629,7 +3637,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -3712,6 +3720,69 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
         uses_generators: p.uses_generators,
         writes: p.writes,
     })
+}
+
+/// A relation's trigger, parsed: `RDB$TRIGGER_BLR` is `blr_begin`,
+/// the declares, the body under label 0, `blr_end`. Context 0 is the
+/// OLD record and context 1 the NEW one.
+pub struct Trigger {
+    pub name: String,
+    pub sequence: i64,
+    /// RDB$TRIGGER_TYPE: odd fires before; (type + 1) >> 1 holds up to
+    /// three actions, two bits each (1 INSERT, 2 UPDATE, 3 DELETE)
+    pub kind: i64,
+    declares: usize,
+    var_slots: Vec<Option<MsgSlot>>,
+    body: Stmt,
+}
+
+impl Trigger {
+    fn fires(&self, before: bool, action: i64) -> bool {
+        let t = self.kind + 1;
+        (t & 1 == 0) == before && (0..3).any(|i| (t >> (1 + 2 * i)) & 3 == action)
+    }
+}
+
+/// Parse a trigger's BLR ([Trigger]); the writing statements are
+/// admitted as in [parse_writing].
+pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true };
+    if p.u8()? != blr::VERSION5 {
+        return Err("not blr_version5 - unconverted".into());
+    }
+    if p.u8()? != blr::BEGIN {
+        return Err("a trigger that does not open with blr_begin - unconverted".into());
+    }
+    let mut declares = 0usize;
+    let mut var_slots: Vec<Option<MsgSlot>> = Vec::new();
+    let mut body = Vec::new();
+    loop {
+        match p.b.get(p.i) {
+            Some(&blr::END) => {
+                p.i += 1;
+                break;
+            }
+            Some(&blr::DECLARE) => {
+                p.i += 1;
+                let var = p.u16()?;
+                let slot = p.msg_slot()?;
+                declares = declares.max(var as usize + 1);
+                if var as usize >= var_slots.len() {
+                    var_slots.resize(var as usize + 1, None);
+                }
+                var_slots[var as usize] = Some(slot);
+            }
+            None => return Err("BLR ends inside the trigger".into()),
+            _ => body.push(p.stmt()?),
+        }
+    }
+    if p.u8()? != blr::EOC || p.i != p.b.len() {
+        return Err("a trigger that does not close with blr_eoc - unconverted".into());
+    }
+    if p.uses_generators {
+        return Err("a trigger that advances a generator - unconverted".into());
+    }
+    Ok(Trigger { name: String::new(), sequence: 0, kind: 0, declares, var_slots, body: Stmt::Begin(body) })
 }
 
 // -------------------------------------------------------------- execute
@@ -3832,7 +3903,7 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
                     self.expr(b);
                 }
                 Expr::BoolAsValue(b) => self.boolean(b),
-                Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount => {}
+                Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::TriggerAction => {}
             }
         }
         fn boolean(&mut self, b: &Bool) {
@@ -4137,7 +4208,7 @@ fn expr_desc(
         // keys-tie prescan unless a row exists, and then declined
         Expr::Null => None,
         // InternalInfoNode::getDesc: makeInt64 for the row count
-        Expr::RowCount => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
+        Expr::RowCount | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
     }
 }
 
@@ -5432,6 +5503,7 @@ struct Writable {
     unique: Vec<PlainIndex>,
     foreign: Vec<ForeignKey>,
     referred: Vec<Referred>,
+    triggers: Vec<std::rc::Rc<Trigger>>,
     /// the relation as an error names it: `"SCHEMA"."NAME"`
     quoted: String,
     /// field id -> (column name, a CHAR - its pad is not part of a key's text)
@@ -5481,6 +5553,13 @@ struct Exec<'a> {
     /// the keys in use in each unique index a request has written to
     /// ([Exec::constraints]): (relation, index) -> key -> records
     keys: std::collections::HashMap<(u16, u8), std::collections::HashMap<Vec<u8>, u32>>,
+    /// what fired the trigger running now (0 outside one)
+    trigger_action: i64,
+    /// the relations the loops around a running trigger are reading: a
+    /// trigger's store into one of them is a write under an open cursor
+    cursor_relations: Vec<String>,
+    /// triggers running now, one inside another
+    trigger_depth: usize,
     /// the image with this request's stores done in it, for [Exec::place]
     scratch: Option<fire_crab_ods::Image>,
     place_hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints>,
@@ -5751,6 +5830,9 @@ fn bind_and_execute_mode_inner(
         writable: Default::default(),
         stored: Default::default(),
         keys: Default::default(),
+        trigger_action: 0,
+        cursor_relations: Vec::new(),
+        trigger_depth: 0,
         scratch: None,
         place_hints: Default::default(),
         placeable: Default::default(),
@@ -5842,8 +5924,21 @@ impl<'a> Exec<'a> {
                         .get(*m as usize)
                         .and_then(|slots| slots.get(*i as usize))
                         .cloned(),
-                    Target::Field(..) => {
-                        return Err("an assignment to a field outside a blr_modify - unconverted".into())
+                    // a trigger's NEW.field
+                    Target::Field(ctx, name) => {
+                        let relation = self
+                            .frames
+                            .iter()
+                            .find(|f| f.context == *ctx)
+                            .and_then(|f| f.relation.clone())
+                            .ok_or("an assignment to a field outside a blr_modify - unconverted")?;
+                        let fid = relation_columns(self.file, self.page_size, &relation)
+                            .iter()
+                            .find(|c| c.name == *name)
+                            .map(|c| c.field_id as usize)
+                            .ok_or_else(|| format!("field {} unknown", name))?;
+                        let w = self.writable(&relation)?;
+                        Some(w.slots.get(fid).and_then(|s| s.clone()).ok_or("an assignment to a field of this type unconverted")?)
                     }
                 };
                 let v = coerce_bool(v, tslot.as_ref())?;
@@ -5885,7 +5980,20 @@ impl<'a> Exec<'a> {
                             .ok_or("null slot out of range")? =
                             Value::Int(if is_null { -1 } else { 0 });
                     }
-                    Target::Field(..) => unreachable!("refused above"),
+                    Target::Field(ctx, name) => {
+                        let frame = self.frames.iter_mut().find(|f| f.context == *ctx).ok_or("no NEW record")?;
+                        let relation = frame.relation.clone().ok_or("no NEW record")?;
+                        let fid = relation_columns(self.file, self.page_size, &relation)
+                            .iter()
+                            .find(|c| c.name == *name)
+                            .map(|c| c.field_id as usize)
+                            .ok_or_else(|| format!("field {} unknown", name))?;
+                        let row = std::sync::Arc::make_mut(&mut frame.row);
+                        if row.len() <= fid {
+                            row.resize(fid + 1, Value::Null);
+                        }
+                        row[fid] = v;
+                    }
                 }
             }
             Stmt::For(label, rse, body) => {
@@ -6028,20 +6136,22 @@ impl<'a> Exec<'a> {
                     }
                     row[fid] = v;
                 }
+                self.fire(&w, relation, true, 2, Some(&before), Some(&mut row))?;
                 self.constraints(rel, relation, &w, Some(&before), Some(&row))?;
                 if recno >= NEW_RECORD {
                     // a record this request stored: it is stored as changed
-                    self.changes[(recno - NEW_RECORD) as usize].row = Some(row);
+                    self.changes[(recno - NEW_RECORD) as usize].row = Some(row.clone());
                 } else {
                     self.follow(rel, recno, Some(&row));
                     self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: Some(row.clone()), placed: None });
-                    self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row)));
+                    self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row.clone())));
                 }
-                self.affected.modified += 1;
                 self.forget_reads();
+                self.fire(&w, relation, false, 2, Some(&before), Some(&mut row))?;
+                self.affected.modified += 1;
             }
             Stmt::Store { relation, sets } => {
-                if self.for_depth != 0 {
+                if self.for_depth != 0 || self.cursor_relations.iter().any(|r| r == relation) {
                     return Err("a write under an open cursor unconverted".into());
                 }
                 let w = self.writable(relation)?;
@@ -6074,6 +6184,7 @@ impl<'a> Exec<'a> {
                     let v = coerce_temporal(v, Some(slot))?;
                     row[fid] = v;
                 }
+                self.fire(&w, relation, true, 1, None, Some(&mut row))?;
                 self.constraints(rel, relation, &w, None, Some(&row))?;
                 let placed = self.place(rel, &row);
                 match placed {
@@ -6085,14 +6196,16 @@ impl<'a> Exec<'a> {
                         self.stored.insert(rel);
                     }
                 }
-                self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(row), placed });
-                self.affected.modified += 1;
+                self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(row.clone()), placed });
                 self.forget_reads();
+                self.fire(&w, relation, false, 1, None, Some(&mut row))?;
+                self.affected.modified += 1;
             }
             Stmt::Erase { relation, context } => {
                 let (rel, recno, before) = self.row_to_write(relation, *context)?;
                 self.affected.write = true;
                 let w = self.writable(relation)?;
+                self.fire(&w, relation, true, 3, Some(&before), None)?;
                 self.constraints(rel, relation, &w, Some(&before), None)?;
                 if recno >= NEW_RECORD {
                     // a record this request stored: it is not stored at all
@@ -6102,8 +6215,9 @@ impl<'a> Exec<'a> {
                     self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: None, placed: None });
                     self.overlay.entry(rel).or_default().insert(recno, None);
                 }
-                self.affected.modified += 1;
                 self.forget_reads();
+                self.fire(&w, relation, false, 3, Some(&before), None)?;
+                self.affected.modified += 1;
             }
             Stmt::If(cond, then, els) => {
                 // a TRUE condition runs the then; FALSE or UNKNOWN (a NULL
@@ -8049,10 +8163,11 @@ impl<'a> Exec<'a> {
 
     /// Whether this executor writes `relation`, decided from the catalog
     /// and kept. A write to a table is more than the record: its triggers
-    /// run (a CHECK is one), its unique and foreign keys are verified in
-    /// the index, NOT NULL and a domain's validation are tested, a
-    /// computed column has no bytes. A relation with ANY of them refuses,
-    /// as does a view, a temporary or external table and a system one.
+    /// run ([Exec::fire]), its unique and foreign keys are verified and
+    /// NOT NULL is tested ([Exec::constraints]). What is not converted
+    /// refuses: a system trigger (a CHECK, a foreign key that acts), a
+    /// domain's validation, a computed column, a view, a temporary or
+    /// external table and a system one.
     fn writable(&mut self, relation: &str) -> Result<std::rc::Rc<Writable>, String> {
         if let Some(w) = self.writable.get(relation) {
             return Ok(w.clone());
@@ -8082,10 +8197,38 @@ impl<'a> Exec<'a> {
         {
             return no("a view's, a temporary, an external or a system table's nature");
         }
+        // its triggers, in the order they fire (EXE_execute_triggers runs
+        // the vector MET_load_trigger filled by RDB$TRIGGER_SEQUENCE)
         let (tc, rows) = self.catalog("RDB$TRIGGERS")?;
-        if rows.iter().any(|r| named(r.get(tc("RDB$RELATION_NAME")), relation)) {
-            return no("a trigger or a CHECK");
+        let mut triggers: Vec<Trigger> = Vec::new();
+        for r in rows.iter().filter(|r| named(r.get(tc("RDB$RELATION_NAME")), relation)) {
+            if !zero(r.get(tc("RDB$SYSTEM_FLAG"))) {
+                return no("a CHECK or a foreign key that acts (a system trigger)");
+            }
+            if !zero(r.get(tc("RDB$TRIGGER_INACTIVE"))) {
+                continue;
+            }
+            let (Some(Value::Text(name)), Some(Value::Int(kind)), Some(Value::Blob(brel, brec))) =
+                (r.get(tc("RDB$TRIGGER_NAME")), r.get(tc("RDB$TRIGGER_TYPE")), r.get(tc("RDB$TRIGGER_BLR")))
+            else {
+                return no("a trigger without a name, a type or BLR");
+            };
+            if !null(r.get(tc("RDB$ENGINE_NAME"))) || *kind > 127 {
+                return no("an external trigger");
+            }
+            let sequence = match r.get(tc("RDB$TRIGGER_SEQUENCE")) {
+                Some(Value::Int(n)) => *n,
+                _ => 0,
+            };
+            let bytes = fire_crab_ods::format::read_blob_content(self.file, self.page_size, *brel, *brec).ok_or("a trigger's BLR is not read - unconverted")?;
+            let mut t = parse_trigger(&bytes).map_err(|e| format!("trigger {}: {}{}", name.trim_end(), e, if e.ends_with("unconverted") { "" } else { " - unconverted" }))?;
+            (t.name, t.sequence, t.kind) = (name.trim_end().to_string(), sequence, *kind);
+            if triggers.iter().any(|o| o.sequence == sequence && (1..=3).any(|a| [true, false].iter().any(|b| o.fires(*b, a) && t.fires(*b, a)))) {
+                return no("two triggers of one sequence for one event (their order is the catalog's)");
+            }
+            triggers.push(t);
         }
+        triggers.sort_by_key(|t| t.sequence);
         let (ic, rows) = self.catalog("RDB$INDICES")?;
         let (fc, rows) = self.catalog("RDB$RELATION_FIELDS")?;
         let mut sources = Vec::new();
@@ -8194,7 +8337,13 @@ impl<'a> Exec<'a> {
                 .and_then(|r| text(r.get(cc("RDB$CONSTRAINT_NAME"))));
             index_names.push((ix.id, format!("\"{}\".\"{}\"", schema, name), constraint));
         }
-        let w = std::rc::Rc::new(Writable { slots, plain_store, not_null, unique, foreign, referred, quoted, columns, index_names });
+        // IDX_erase and IDX_modify_check_constraints come AFTER the post
+        // triggers, which may have changed what they find
+        if !referred.is_empty() && triggers.iter().any(|t| t.fires(false, 2) || t.fires(false, 3)) {
+            return no("a key referred to and a trigger after UPDATE or DELETE");
+        }
+        let triggers = triggers.into_iter().map(std::rc::Rc::new).collect();
+        let w = std::rc::Rc::new(Writable { slots, plain_store, not_null, unique, foreign, referred, triggers, quoted, columns, index_names });
         self.writable.insert(relation.to_string(), w.clone());
         Ok(w)
     }
@@ -8302,6 +8451,76 @@ impl<'a> Exec<'a> {
         }
         let _ = rel;
         Ok((foreign, referred))
+    }
+
+    /// `EXE_execute_triggers`: the relation's triggers for one event, in
+    /// their order, each a request of its own - its variables, its
+    /// contexts (0 the OLD record, 1 the NEW), its ROW_COUNT. What a
+    /// BEFORE trigger assigned to NEW comes back in `new`. An error a
+    /// trigger raises is the statement's.
+    fn fire(
+        &mut self,
+        w: &Writable,
+        relation: &str,
+        before: bool,
+        action: i64,
+        old: Option<&[Value]>,
+        new: Option<&mut Vec<Value>>,
+    ) -> Result<(), String> {
+        if !w.triggers.iter().any(|t| t.fires(before, action)) {
+            return Ok(());
+        }
+        if self.trigger_depth >= 8 {
+            return Err("triggers nested this deep unconverted".into());
+        }
+        let name: std::sync::Arc<str> = relation.into();
+        let blank = vec![Value::Null; w.slots.len()];
+        let frame = |context: u8, row: Option<&[Value]>| StreamFrame {
+            context,
+            relation: Some(name.clone()),
+            row: std::sync::Arc::new(row.map(|r| r.to_vec()).unwrap_or_else(|| blank.clone())),
+            recno: None,
+            txn: None,
+            slot_descs: None,
+        };
+        let mut new_row = new.as_ref().map(|r| r.to_vec());
+        let cursors = self.cursor_relations.len();
+        let around: Vec<String> = self.frames.iter().filter_map(|f| f.relation.as_ref().map(|r| r.to_string())).collect();
+        self.cursor_relations.extend(around);
+        let mut result = Ok(());
+        for t in w.triggers.iter().filter(|t| t.fires(before, action)) {
+            let frames = vec![frame(0, old), frame(1, new_row.as_deref())];
+            let saved = (
+                std::mem::replace(&mut self.frames, frames),
+                std::mem::replace(&mut self.variables, vec![Value::Null; t.declares]),
+                std::mem::replace(&mut self.var_slots, t.var_slots.clone()),
+                std::mem::replace(&mut self.affected, Affected::default()),
+                std::mem::replace(&mut self.trigger_action, action),
+                std::mem::replace(&mut self.for_depth, 0),
+                (self.leaving.take(), self.continuing.take()),
+            );
+            self.trigger_depth += 1;
+            result = self.stmt(&t.body);
+            self.trigger_depth -= 1;
+            let frames = std::mem::replace(&mut self.frames, saved.0);
+            self.variables = saved.1;
+            self.var_slots = saved.2;
+            self.affected = saved.3;
+            self.trigger_action = saved.4;
+            self.for_depth = saved.5;
+            (self.leaving, self.continuing) = saved.6;
+            if result.is_err() {
+                break;
+            }
+            if before && new_row.is_some() {
+                new_row = frames.into_iter().find(|f| f.context == 1).map(|f| (*f.row).clone());
+            }
+        }
+        self.cursor_relations.truncate(cursors);
+        if let (Ok(()), Some(target), Some(row)) = (&result, new, new_row) {
+            *target = row;
+        }
+        result
     }
 
     /// The keys in use in an index, counted, as the request sees the
@@ -9281,6 +9500,7 @@ impl<'a> Exec<'a> {
         Ok(match e {
             Expr::Null => Value::Null,
             Expr::RowCount => Value::Int(self.affected.count()),
+            Expr::TriggerAction => Value::Int(self.trigger_action),
             Expr::Literal(v) => v.clone(),
             // blr_bool_as_value: the engine's three-valued boolean as
             // a value - UNKNOWN evaluates to NULL (measured)
@@ -11105,7 +11325,7 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         Expr::Via(_, _, els) => expr_has_double_literal(els),
         Expr::BoolAsValue(b) => bool_has_double_literal(b),
         Expr::Function(_, _, args) | Expr::SysFn(_, args) => args.iter().any(expr_has_double_literal),
-        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount => false,
+        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::TriggerAction => false,
     }
 }
 
@@ -11769,7 +11989,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None };
+    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false };
     if p.u8()? != blr::VERSION5 {
         return Err("default value not blr_version5".into());
     }

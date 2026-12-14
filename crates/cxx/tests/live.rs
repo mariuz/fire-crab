@@ -341,6 +341,23 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     eng.exec("INSERT INTO U VALUES (1, 'one', 'uno')").unwrap();
     eng.exec("INSERT INTO U VALUES (2, NULL, 'two')").unwrap();
     eng.exec("INSERT INTO U VALUES (NULL, NULL, NULL)").unwrap();
+    // a table with triggers: BEFORE ones that fill and change NEW, AFTER ones that write a log, one for
+    // two events that asks which, two on one event in sequence order, one that fails for one key
+    eng.exec("CREATE TABLE TT (ID INTEGER, K INTEGER, S VARCHAR(20))").unwrap();
+    eng.exec("CREATE TABLE LOGT (ID INTEGER, WHAT VARCHAR(10), K INTEGER)").unwrap();
+    for t in [
+        "CREATE TRIGGER TT_BI FOR TT BEFORE INSERT POSITION 1 AS BEGIN IF (NEW.K IS NULL) THEN NEW.K = NEW.ID * 2; END",
+        "CREATE TRIGGER TT_BI2 FOR TT BEFORE INSERT POSITION 2 AS BEGIN NEW.K = NEW.K + 1; NEW.S = NEW.S || '+'; END",
+        "CREATE TRIGGER TT_AI FOR TT AFTER INSERT AS DECLARE N INTEGER; BEGIN SELECT COUNT(*) FROM TT INTO :N; INSERT INTO LOGT (ID, WHAT, K) VALUES (NEW.ID, 'ins', :N); END",
+        "CREATE TRIGGER TT_BU FOR TT BEFORE UPDATE POSITION 5 AS BEGIN IF (NEW.K IS DISTINCT FROM OLD.K) THEN NEW.S = OLD.S || '!'; NEW.K = NEW.K / (NEW.K - 13); NEW.K = OLD.K + 100; END",
+        "CREATE TRIGGER TT_AU FOR TT AFTER UPDATE AS BEGIN IF (NEW.K <> OLD.K) THEN INSERT INTO LOGT (ID, WHAT, K) VALUES (OLD.ID, 'upd', NEW.K - OLD.K); END",
+        "CREATE TRIGGER TT_AD FOR TT AFTER DELETE AS BEGIN INSERT INTO LOGT (ID, WHAT, K) VALUES (OLD.ID, 'del', OLD.K); END",
+        "CREATE TRIGGER TT_BIU FOR TT BEFORE INSERT OR UPDATE POSITION 9 AS BEGIN IF (INSERTING) THEN NEW.S = COALESCE(NEW.S, '') || 'i'; ELSE NEW.S = NEW.S || 'u'; END",
+        "CREATE TRIGGER TT_OFF FOR TT INACTIVE BEFORE INSERT POSITION 0 AS BEGIN NEW.K = -1; END",
+    ] {
+        eng.exec(t).unwrap();
+    }
+    eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 30) DO BEGIN INSERT INTO TT VALUES (:I, IIF(MOD(:I, 4) = 0, NULL, :I), 's' || :I); I = I + 1; END END").unwrap();
     // a parent and a child whose foreign key does nothing but refuse
     eng.exec("CREATE TABLE FP (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER)").unwrap();
     eng.exec("CREATE TABLE FC (X INTEGER, P INTEGER, CONSTRAINT FC_P FOREIGN KEY (P) REFERENCES FP)").unwrap();
@@ -400,6 +417,10 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_F_PRESENT", "(A INTEGER) AS BEGIN DELETE FROM FP WHERE ID = :A; END", vec![vec!["5"], vec!["39"]]),
         ("P_F_REKEY", "(A INTEGER) AS BEGIN UPDATE FP SET ID = ID + 100 WHERE ID >= :A; END", vec![vec!["22"], vec!["20"]]),
         ("P_F_CATCH", "(A INTEGER) RETURNS (R INTEGER, NC INTEGER, NP INTEGER) AS BEGIN R = 0; BEGIN INSERT INTO FC VALUES (1, 4000); R = 1; WHEN ANY DO R = -1; END BEGIN DELETE FROM FP WHERE ID <= :A; R = R + 10; WHEN ANY DO R = R - 10; END BEGIN UPDATE FP SET ID = -ID; R = R + 100; WHEN ANY DO R = R - 100; END DELETE FROM FC; DELETE FROM FP WHERE ID <= :A; SELECT COUNT(*) FROM FC INTO :NC; SELECT COUNT(*) FROM FP INTO :NP; SUSPEND; END", vec![vec!["5"], vec!["0"]]),
+        // triggers: fired by INSERT, UPDATE and DELETE, the log they write read after
+        ("P_TR", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER, S VARCHAR(20)) AS BEGIN INSERT INTO TT (ID, K, S) VALUES (100 + :A, NULL, 'x'); INSERT INTO TT (ID, K) VALUES (200 + :A, 5); UPDATE TT SET K = K + 1 WHERE ID < :A; UPDATE TT SET S = 'same' WHERE ID = 29; DELETE FROM TT WHERE MOD(ID, 5) = 0 AND ID >= :A AND ID < 29; FOR SELECT ID, K, S FROM TT INTO :ID, :K, :S DO SUSPEND; FOR SELECT ID, K, WHAT FROM LOGT INTO :ID, :K, :S DO SUSPEND; END", vec![vec!["10"], vec!["0"], vec!["5"]]),
+        // a trigger that fails: the statement's, caught by the procedure's handler with its rows undone
+        ("P_TR_ERR", "(A INTEGER) RETURNS (R INTEGER, N INTEGER, L INTEGER) AS BEGIN R = 0; BEGIN UPDATE TT SET K = K + 1 WHERE ID <= :A; R = 1; WHEN ANY DO R = -1; END SELECT SUM(K) FROM TT INTO :N; SELECT COUNT(*) FROM LOGT WHERE WHAT = 'upd' INTO :L; SUSPEND; END", vec![vec!["11"], vec!["30"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_ROWS", "(A INTEGER) RETURNS (I INTEGER, R INTEGER) AS BEGIN I = 3; WHILE (I >= -1) DO BEGIN R = A / I; SUSPEND; I = I - 1; END WHEN ANY DO BEGIN R = -99; SUSPEND; END END", vec![vec!["12"]]),
         ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
@@ -502,7 +523,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 2);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 83 && messages >= 4200);
+    assert!(requests >= 88 && messages >= 4500);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());
