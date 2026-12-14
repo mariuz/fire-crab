@@ -13,6 +13,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — the server rewrites a transaction's own version
+
+### Changed
+- `fcwire`'s UPDATE and DELETE of a record whose newest version is the
+  transaction's own (an update: in the same format) write it again
+  where it lies - `dpm::modify_first` and `erase_first` go to
+  `dpm::rewrite`, as `VIO_modify` and `VIO_erase` go to
+  `VIO_update_in_place`. A version per statement was made before: one
+  row updated ten times by a block left ten old versions, the engine
+  one.
+
+### Tests
+- `qa/serve-real-ownversion.sh` (new gate, ten cells): one transaction
+  through the engine and through fcwire, then what a reader sees and
+  what `gstat -r` counts in the closed file. Eight of the ten were red
+  on the count before the change. A rollback and a savepoint undone are
+  compared as seen only: fcwire leaves their versions to the collector.
+- `dpm::tests::a_writer_without_memory_rewrites_its_own_version_too`.
+
 ## 2026-12-14 — a sweep takes the index entries of what it collects
 
 ### Converted

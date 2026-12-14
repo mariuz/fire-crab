@@ -191,8 +191,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             (btr.cpp: a thinned index page merged into its sibling and released - Rust leaves it in
             the tree, empty if need be); the entries of system relations and of expression and
             partial indexes; then garbage collection between two requests; a record stored WITHOUT a known place and then
-            changed still goes down in its last state only; the wire server's second UPDATE of a record
-            in one transaction still makes a version where the engine rewrites; the wire server's INSERT, UPDATE and DELETE go through `ods::dpm` (`store_first`,
+            changed still goes down in its last state only; the wire server rewrites its own version too
+            (`modify_first`, `erase_first`; `qa/serve-real-ownversion.sh`) - but a rollback and a
+            savepoint undone still leave their versions to the collector where the engine's undo log
+            takes them off the pages at once; the wire server's INSERT, UPDATE and DELETE go through `ods::dpm` (`store_first`,
             `modify_first`, `erase_first` - nothing remembered between statements); DDL's catalog rows,
             the GTT purge and `gbak`-style restore still through `ods::dml`'s first-fit; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
             workloads) - unique / key / expression / partial indexes still refuse there, and the executor

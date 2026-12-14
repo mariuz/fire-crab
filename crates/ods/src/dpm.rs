@@ -241,8 +241,29 @@ pub fn store_first(file: &mut Image, page_size: usize, rel: u16, format_no: u8, 
 
 /// [modify] for a writer that keeps no state between statements.
 #[allow(clippy::too_many_arguments)]
+///
+/// A record whose newest version is this transaction's own, in the same
+/// format, gets no further version: it is written again where it lies
+/// (`VIO_modify`: `rpb_transaction_nr == tra_number` and the format
+/// unchanged -> `VIO_update_in_place`).
 pub fn modify_first(file: &mut Image, page_size: usize, rel: u16, tx: u32, page_no: u32, slot: u16, image: &[u8], format_no: u8) -> Result<(), String> {
+    if own_version(file, page_size, page_no, slot, tx) == Some(format_no) {
+        return rewrite(file, page_size, rel, page_no, slot, Some(image), format_no, &mut Hints::default());
+    }
     modify(file, page_size, rel, tx, page_no, slot, image, format_no, &mut Hints::default())
+}
+
+/// The format of the version on a line if `tx` wrote it and it is a
+/// record there to be written again - not a deleted stub, not under a
+/// long transaction number.
+fn own_version(file: &Image, page_size: usize, page_no: u32, slot: u16, tx: u32) -> Option<u8> {
+    use crate::data::flags as f;
+    let p = page(file, page_size, page_no).ok()?;
+    let at = u16_at(p, DPG_RPT_OFFSET + slot as usize * 4) as usize;
+    if slot >= u16_at(p, 22) || at == 0 || u32_at(p, at) != tx || tx == 0 {
+        return None;
+    }
+    (u16_at(p, at + 10) & (f::DELETED | f::LONG_TRANUM | f::CHAIN | f::FRAGMENT | f::BLOB) == 0).then(|| p[at + 12])
 }
 
 /// [erase] of several records, for a writer that keeps no state between
@@ -253,7 +274,11 @@ pub fn erase_first(file: &mut Image, page_size: usize, rel: u16, targets: &[(u32
     }
     let mut hints = Hints::default();
     for &(page_no, slot) in targets {
-        erase(file, page_size, rel, tx, page_no, slot, &mut hints)?;
+        // (`VIO_erase`: its own version is rewritten as a deleted one)
+        match own_version(file, page_size, page_no, slot, tx) {
+            Some(format) => rewrite(file, page_size, rel, page_no, slot, None, format, &mut hints)?,
+            None => erase(file, page_size, rel, tx, page_no, slot, &mut hints)?,
+        }
     }
     Ok(crate::dml::DmlOutcome { tx_id: tx as u64, affected: targets.len() })
 }
@@ -1675,6 +1700,40 @@ mod tests {
         let r = crate::data::DataPage::decode(f.page(at.page_no).unwrap()).unwrap().record(at.slot).unwrap();
         assert_eq!((r.flags & (flags::INCOMPLETE | flags::LARGE), crate::data::assembled_image(&f, PS, &r).unwrap()), (0, image.clone()));
         assert_eq!(u32_at(f.page(1).unwrap(), 16) as usize, *tails.iter().min().unwrap(), "pip_min comes down to the lowest page freed");
+    }
+
+    #[test]
+    fn a_writer_without_memory_rewrites_its_own_version_too() {
+        use crate::data::flags;
+        let mut f = file();
+        let image: Vec<u8> = (0..300).map(|i| (i * 13 % 251) as u8).collect();
+        for _ in 0..3 {
+            store_first(&mut f, PS, 42, 1, &image, 7).unwrap();
+        }
+        let lines = |f: &Image| (0..u16_at(f.page(3).unwrap(), 22) as usize).filter(|l| u16_at(f.page(3).unwrap(), DPG_RPT_OFFSET + l * 4) != 0).count();
+        let mut changed = image.clone();
+        changed[100] ^= 0xff;
+        // transaction 9, twice: one old version behind, not two
+        modify_first(&mut f, PS, 42, 9, 3, 1, &changed, 1).unwrap();
+        assert_eq!(lines(&f), 4);
+        changed[200] ^= 0xff;
+        modify_first(&mut f, PS, 42, 9, 3, 1, &changed, 1).unwrap();
+        assert_eq!(lines(&f), 4);
+        let r = crate::data::DataPage::decode(f.page(3).unwrap()).unwrap().record(1).unwrap();
+        assert_eq!((r.transaction, crate::data::assembled_image(&f, PS, &r).unwrap()), (9, changed.clone()));
+        // ...and its delete of it: a stub on the line, the same one behind
+        erase_first(&mut f, PS, 42, &[(3, 1)], 9).unwrap();
+        assert_eq!(lines(&f), 4);
+        let (_, n, fl, b_page, _) = primary(&f, 1);
+        assert_eq!((n, fl & flags::DELETED, b_page), (22, flags::DELETED, 3));
+        // another transaction's version is not its to rewrite
+        modify_first(&mut f, PS, 42, 10, 3, 0, &changed, 1).unwrap();
+        assert_eq!(lines(&f), 5);
+        // a record it stored and then deletes leaves a stub with nothing behind
+        let at = store_first(&mut f, PS, 42, 1, &image, 11).unwrap();
+        erase_first(&mut f, PS, 42, &[(at.page_no, at.slot)], 11).unwrap();
+        let (_, _, fl, b_page, _) = primary(&f, at.slot as usize);
+        assert_eq!((fl & flags::DELETED, b_page), (flags::DELETED, 0));
     }
 
     #[test]
