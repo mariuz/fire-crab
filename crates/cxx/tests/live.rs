@@ -369,6 +369,10 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 6) DO BEGIN INSERT INTO AR VALUES (:I); INSERT INTO AS1 VALUES (:I); INSERT INTO AS2 VALUES (:I); INSERT INTO AD VALUES (:I, :I); INSERT INTO AD VALUES (:I + 10, :I); INSERT INTO AD1 VALUES (:I, :I); INSERT INTO AD2 VALUES (:I, :I); I = I + 1; END END").unwrap();
     eng.exec("CREATE TRIGGER AP_AD FOR AP AFTER DELETE AS DECLARE N INTEGER; BEGIN SELECT COUNT(*) FROM AC1 WHERE P = OLD.ID INTO :N; INSERT INTO ALOG (ID, LEFT_C1) VALUES (OLD.ID, :N); END").unwrap();
     eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 12) DO BEGIN INSERT INTO AP (ID, N) VALUES (:I, :I * 100); INSERT INTO AQ (ID, N) VALUES (:I, :I * 100); I = I + 1; END I = 1; WHILE (I <= 60) DO BEGIN INSERT INTO AC1 (ID, P) VALUES (:I, IIF(MOD(:I, 7) = 0, NULL, MOD(:I, 10) + 1)); INSERT INTO AC2 (ID, P) VALUES (:I, MOD(:I, 10) + 1); INSERT INTO AG (ID, C) VALUES (:I, :I); INSERT INTO AG (ID, C) VALUES (:I + 100, :I); I = I + 1; END INSERT INTO AH (ID, G) VALUES (1, 110); END").unwrap();
+    // columns with a DEFAULT: of several types, a domain's, one over a domain's, one NOT NULL, and a
+    // BEFORE trigger that reads what the default gave
+    eng.exec("CREATE TABLE DF (ID INTEGER, A INTEGER DEFAULT 7, S VARCHAR(10) DEFAULT 'dflt', D D_FOUR, D2 D_FOUR DEFAULT 44, N NUMERIC(9,2) DEFAULT 1.5, C CHAR(5) DEFAULT 'x', NN INTEGER DEFAULT 3 NOT NULL, B BOOLEAN DEFAULT TRUE, F DOUBLE PRECISION DEFAULT 2.5e0, Z INTEGER)").unwrap();
+    eng.exec("CREATE TRIGGER DF_BI FOR DF BEFORE INSERT AS BEGIN NEW.Z = COALESCE(NEW.A, -1) * 10 + COALESCE(NEW.D, -1); END").unwrap();
     // a table with triggers: BEFORE ones that fill and change NEW, AFTER ones that write a log, one for
     // two events that asks which, two on one event in sequence order, one that fails for one key
     eng.exec("CREATE TABLE TT (ID INTEGER, K INTEGER, S VARCHAR(20))").unwrap();
@@ -470,6 +474,10 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_A_DFLT1", "(A INTEGER) AS BEGIN DELETE FROM AR WHERE ID = :A; END", vec![vec!["1"]]),
         ("P_A_DFLT4", "(A INTEGER) AS BEGIN DELETE FROM AS1 WHERE ID = :A; END", vec![vec!["4"]]),
         ("P_A_CATCH", "(A INTEGER) RETURNS (R INTEGER, NP INTEGER, SP INTEGER, N1 INTEGER, S1 INTEGER, K1 INTEGER, N2 INTEGER, S2 INTEGER, K2 INTEGER, NG INTEGER, SG INTEGER, NL INTEGER, SL INTEGER) AS BEGIN R = 0; BEGIN DELETE FROM AP WHERE ID >= :A; R = 1; WHEN ANY DO R = -1; END SELECT COUNT(*), SUM(ID) FROM AP INTO :NP, :SP; SELECT COUNT(*), SUM(P), COUNT(P) FROM AC1 INTO :N1, :S1, :K1; SELECT COUNT(*), SUM(P), COUNT(P) FROM AC2 INTO :N2, :S2, :K2; SELECT COUNT(*), SUM(C) FROM AG INTO :NG, :SG; SELECT COUNT(*), SUM(LEFT_C1) FROM ALOG INTO :NL, :SL; SUSPEND; END", vec![vec!["9"], vec!["1"]]),
+        // defaults: every column left out, some given, some given NULL (which stays NULL - and fails
+        // where the column takes none)
+        ("P_DF", "(A INTEGER) RETURNS (ID INTEGER, XA INTEGER, S VARCHAR(10), D INTEGER, D2 INTEGER, N NUMERIC(9,2), C CHAR(5), NN INTEGER, B BOOLEAN, F DOUBLE PRECISION, Z INTEGER) AS BEGIN INSERT INTO DF (ID) VALUES (:A); INSERT INTO DF (ID, A, S, D) VALUES (:A + 1, NULL, 'given', NULL); INSERT INTO DF (ID, A, D2, N, C, NN, B, F) VALUES (:A + 2, :A, :A, :A / 3.0, 'cc', :A, FALSE, :A); FOR SELECT ID, A, S, D, D2, N, C, NN, B, F, Z FROM DF ORDER BY ID INTO :ID, :XA, :S, :D, :D2, :N, :C, :NN, :B, :F, :Z DO SUSPEND; END", vec![vec!["10"]]),
+        ("P_DF_NN", "(A INTEGER) AS BEGIN INSERT INTO DF (ID, NN) VALUES (:A, NULL); END", vec![vec!["1"]]),
         // a trigger that fails: the statement's, caught by the procedure's handler with its rows undone
         ("P_TR_ERR", "(A INTEGER) RETURNS (R INTEGER, N INTEGER, L INTEGER) AS BEGIN R = 0; BEGIN UPDATE TT SET K = K + 1 WHERE ID <= :A; R = 1; WHEN ANY DO R = -1; END SELECT SUM(K) FROM TT INTO :N; SELECT COUNT(*) FROM LOGT WHERE WHAT = 'upd' INTO :L; SUSPEND; END", vec![vec!["11"], vec!["30"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
@@ -572,15 +580,16 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // by what the user's BEFORE trigger made of the record; a record a
     // key that does not act holds, two cascades down (the triggers the
     // error left named after it)
-    // named after it); a child whose default is the parent going
-    assert_eq!(raised.len(), 19, "{:?}", raised);
+    // named after it); a child whose default is the parent going; a
+    // NULL given where the default would have done
+    assert_eq!(raised.len(), 20, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.contains("\"AH_G\"") && r.ends_with("-At trigger \"PUBLIC\".\"CHECK_7\"\nAt trigger \"PUBLIC\".\"CHECK_6\"")).count(), 2, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.contains("Operation violates CHECK constraint")).count(), 6);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 2);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 6);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 121 && messages >= 4670);
+    assert!(requests >= 123 && messages >= 4675);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

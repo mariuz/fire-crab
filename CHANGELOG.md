@@ -13,6 +13,27 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a store gives a column its DEFAULT
+
+### Converted
+- `fire_crab_exe`: `StoreNode::makeDefaults` - a column the statement
+  does not assign takes its default (the column's own
+  `RDB$DEFAULT_VALUE`, else its domain's), converted to the column as
+  an assignment is; one it assigns NULL keeps NULL. The defaults are
+  there before the BEFORE triggers run. A table with a DEFAULT was
+  refused for every store until now. Still refused: an identity or
+  generator column, a default this executor does not evaluate, and a
+  string given to a DATE / TIME / TIMESTAMP column (the default
+  `'2020-01-02'` among them - the string conversion is not made here).
+- `parse_default_expr` takes a default only whole (to `blr_eoc`) and
+  without a generator or a subquery.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  table DF (ten defaults: INTEGER, VARCHAR, CHAR, NUMERIC, BOOLEAN,
+  DOUBLE, a domain's, one over a domain's, one NOT NULL, a trigger
+  reading them): 123 requests, 122 agree; twenty errors raised alike.
+
 ## 2026-12-14 — a foreign key that sets a DEFAULT
 
 ### Converted

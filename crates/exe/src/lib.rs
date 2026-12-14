@@ -5563,6 +5563,9 @@ struct Writable {
     /// no column has a DEFAULT or is an identity: a record stored
     /// without naming a column holds NULL there and nothing else
     plain_store: bool,
+    /// the columns with a default (the column's own, else its domain's),
+    /// by field id: what a store that does not assign them gives them
+    defaults: Vec<(usize, Expr)>,
     /// the field ids that take no NULL
     not_null: Vec<usize>,
     unique: Vec<PlainIndex>,
@@ -6236,7 +6239,7 @@ impl<'a> Exec<'a> {
                 }
                 let w = self.writable(relation)?;
                 if !w.plain_store {
-                    return Err("a store into a relation with a DEFAULT or an identity column unconverted".into());
+                    return Err("a store into a relation with an identity column, or a DEFAULT that is not read, unconverted".into());
                 }
                 let rel = resolve_relation(self.file, self.page_size, relation)
                     .ok_or_else(|| format!("relation {} not found", relation))?;
@@ -6245,6 +6248,7 @@ impl<'a> Exec<'a> {
                 self.affected = Affected { write: true, ..Affected::default() };
                 let cols = relation_columns(self.file, self.page_size, relation);
                 let mut row = vec![Value::Null; w.slots.len()];
+                let mut assigned: Vec<usize> = Vec::new();
                 for (e, field) in sets {
                     let v = self.eval(e)?;
                     let fid = cols
@@ -6263,6 +6267,23 @@ impl<'a> Exec<'a> {
                     let v = coerce_text(v, Some(slot))?;
                     let v = coerce_temporal(v, Some(slot))?;
                     row[fid] = v;
+                    assigned.push(fid);
+                }
+                // StoreNode::makeDefaults: a column the statement does not
+                // assign takes its default (one it assigns NULL keeps NULL)
+                for (fid, e) in w.defaults.iter().filter(|d| !assigned.contains(&d.0)) {
+                    let v = self.eval(e)?;
+                    let slot = w
+                        .slots
+                        .get(*fid)
+                        .and_then(|s| s.as_ref())
+                        .ok_or("a default for a field of this type unconverted")?;
+                    let v = coerce_bool(v, Some(slot))?;
+                    let v = coerce_approx(v, Some(slot))?;
+                    let v = coerce_num(v, Some(slot))?;
+                    let v = coerce_text(v, Some(slot))?;
+                    let v = coerce_temporal(v, Some(slot))?;
+                    row[*fid] = v;
                 }
                 self.fire(&w, relation, true, 1, None, Some(&mut row))?;
                 self.constraints(rel, relation, &w, None, Some(&row))?;
@@ -8264,7 +8285,8 @@ impl<'a> Exec<'a> {
     /// Whether this executor writes `relation`, decided from the catalog
     /// and kept. A write to a table is more than the record: its triggers
     /// run ([Exec::fire]), its unique and foreign keys are verified and
-    /// NOT NULL is tested ([Exec::constraints]); a CHECK is a trigger of
+    /// NOT NULL is tested ([Exec::constraints]), a column a store leaves
+    /// out takes its default; a CHECK is a trigger of
     /// the system's, fired after the user's, and so is what a foreign key
     /// does when its target goes or is re-keyed (CASCADE, SET NULL, SET
     /// DEFAULT), after which the keys referred to are verified
@@ -8397,6 +8419,7 @@ impl<'a> Exec<'a> {
         // flag - a domain's is added below
         let mut not_null: Vec<usize> = Vec::new();
         let mut of_domain: Vec<(String, usize)> = Vec::new();
+        let mut default_blobs = Vec::new();
         for r in rows.iter().filter(|r| named(r.get(fc("RDB$RELATION_NAME")), relation)) {
             let Some(Value::Int(fid)) = r.get(fc("RDB$FIELD_ID")) else {
                 return no("a column without a field id");
@@ -8407,8 +8430,11 @@ impl<'a> Exec<'a> {
             if let Some(Value::Text(t)) = r.get(fc("RDB$FIELD_SOURCE")) {
                 of_domain.push((t.trim_end().to_string(), *fid as usize));
             }
-            if !null(r.get(fc("RDB$DEFAULT_VALUE"))) || !null(r.get(fc("RDB$GENERATOR_NAME"))) {
+            if !null(r.get(fc("RDB$GENERATOR_NAME"))) {
                 plain_store = false;
+            }
+            if let Some(Value::Blob(a, b)) = r.get(fc("RDB$DEFAULT_VALUE")) {
+                default_blobs.push((*fid as usize, *a, *b));
             }
             match r.get(fc("RDB$FIELD_SOURCE")) {
                 Some(Value::Text(t)) => sources.push(t.trim_end().to_string()),
@@ -8427,8 +8453,22 @@ impl<'a> Exec<'a> {
             if !zero(r.get(dc("RDB$NULL_FLAG"))) {
                 not_null.extend(of_domain.iter().filter(|(d, _)| d == t.trim_end()).map(|(_, f)| *f));
             }
-            if !null(r.get(dc("RDB$DEFAULT_VALUE"))) {
-                plain_store = false;
+            if let Some(Value::Blob(a, b)) = r.get(dc("RDB$DEFAULT_VALUE")) {
+                // (a column's own default comes before its domain's)
+                for (_, f) in of_domain.iter().filter(|(d, _)| d == t.trim_end()) {
+                    if !default_blobs.iter().any(|x: &(usize, _, _)| x.0 == *f) {
+                        default_blobs.push((*f, *a, *b));
+                    }
+                }
+            }
+        }
+        default_blobs.sort_by_key(|d| d.0);
+        let mut defaults = Vec::new();
+        for (f, a, b) in default_blobs {
+            match fire_crab_ods::format::read_blob_content(self.file, self.page_size, a, b).and_then(|bytes| parse_default_expr(&bytes).ok()) {
+                Some(e) => defaults.push((f, e)),
+                // a default this executor does not evaluate: no store
+                None => plain_store = false,
             }
         }
         let formats = relation_or_system_formats(self.file, self.page_size, rel, relation);
@@ -8498,7 +8538,7 @@ impl<'a> Exec<'a> {
             index_names.push((ix.id, format!("\"{}\".\"{}\"", schema, name), constraint));
         }
         let triggers = triggers.into_iter().map(std::rc::Rc::new).collect();
-        let w = std::rc::Rc::new(Writable { slots, plain_store, not_null, unique, foreign, referred, triggers, quoted, columns, index_names });
+        let w = std::rc::Rc::new(Writable { slots, plain_store, defaults, not_null, unique, foreign, referred, triggers, quoted, columns, index_names });
         self.writable.insert(relation.to_string(), w.clone());
         Ok(w)
     }
@@ -12157,7 +12197,14 @@ fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
     if p.u8()? != blr::VERSION5 {
         return Err("default value not blr_version5".into());
     }
-    p.expr()
+    let e = p.expr()?;
+    if p.u8()? != blr::EOC || p.i != p.b.len() {
+        return Err("default value does not close with blr_eoc".into());
+    }
+    if p.uses_generators || p.rses != 0 {
+        return Err("default value with a generator or a subquery".into());
+    }
+    Ok(e)
 }
 
 

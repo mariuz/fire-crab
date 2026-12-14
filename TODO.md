@@ -223,7 +223,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             that two foreign keys refer to refuses; `apply_changes` writes a foreign key's index
             (`a_foreign_keys_index_is_written_as_the_engine_writes_it`); a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
-            INSERT .. SELECT; relations with NOT NULL / keys / triggers / defaults; then a caller - the
+            INSERT .. SELECT; a store gives a column it leaves out its DEFAULT (`makeDefaults`) - an
+            identity / generator column, and a string given to a DATE / TIME / TIMESTAMP column
+            (by a default or by the statement) still refuse; then a caller - the
             wire server - serving a writing procedure through this route.
       - [ ] `fire_crab_dsql`: `UPDATE OR INSERT` with a subquery among its VALUES refuses - the engine compiles
             the value list twice and the modify's copy of the subquery takes its own contexts.
