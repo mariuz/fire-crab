@@ -210,18 +210,23 @@ each message it sends comes back as a line. The message layouts are the
 compiled `MessageNode`'s own `Format`, so nothing about alignment is
 restated on this side. `tests/live.rs` gives the same bytes - a
 procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
-messages: 58 of 60 requests agree whole, and the other two are
-requests the Rust executor refuses (a procedure that writes a table with
-a primary key; a double division by zero under a handler). The first run
+messages: 61 of 65 requests agree whole, and the other four are
+requests the Rust executor refuses (three writes that break a
+constraint, which the engine refuses too with an error fire-crab does
+not make; a double division by zero under a handler). The first run
 of this test had three more refusals - procedures with `WHEN ANY DO` -
 and `blr_block` was converted from it; then the procedures that write.
 
-Twenty-three of the requests WRITE: a searched UPDATE or DELETE, an INSERT,
+Twenty-nine of the requests WRITE - twenty-six run, three the engine
+itself refuses with a constraint's error and fire-crab refuses with it
+(a duplicate key stored, a NULL for the key, an UPDATE colliding on its
+way): a searched UPDATE or DELETE, an INSERT, writes to a table with a
+primary key (a key moved, a key freed by a DELETE and stored again),
 `ROW_COUNT` after each kind of statement, a later statement reading what
 an earlier one changed, and an UPDATE - and an INSERT - that fails
 inside a block with a handler. The engine runs each in a transaction `Live` rolls back;
 `fire_crab_exe::execute_writing` runs it against an overlay and returns
-the changes as a list (2423 of them over the twenty-three), and the file is
+the changes as a list (2464 of them), and the file is
 never written by either. What they send is compared like any other
 request's.
 
@@ -250,9 +255,9 @@ stored new (their ends on pages of their own, `store_big_record`) and
 short records UPDATEd to that length - through the engine and
 through `apply_changes`, whose writes go through `ods::dpm`, dpm.epp's
 store and update paths converted - and each of them again over the
-same table with three indexes on it (ascending, descending, two
-segments), where the index entries of both files are then compared as
-well: 40423 of them, the same keys naming the same record numbers, and
+same table with four indexes on it (ascending, descending, two
+segments, unique), where the index entries of both files are then compared as
+well: 53209 of them, the same keys naming the same record numbers, and
 `gfix -v -full` clean on every file Rust wrote. The relation must
 then LIE the same in both files, and does: the same data pages in the
 same pointer-page slots with the same per-slot bits and `ppg_min_space`,
@@ -269,7 +274,7 @@ records) send the engine's messages. It first showed that `encode_record` left t
 bits of the NULL flags clear where `Record::nullify` sets them.
 
 It also runs the BLR fire-crab's own compiler makes of the procedure
-text in the engine: 49 runs, the same messages as the engine's BLR,
+text in the engine: 54 runs, the same messages as the engine's BLR,
 including the procedures whose bytes differ. That comparison is what
 found the compiler leaving out the STATEMENT SAVEPOINT: the engine ran
 its unwrapped BLR of the failing UPDATE to another sum than its own

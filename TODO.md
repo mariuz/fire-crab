@@ -152,6 +152,11 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             "never appeared in the security database snapshot", which this box may not let it read). And
             `qa/gate-selfcheck.sh` lists gates that assert on a shared log path and three files without +x.
             Diagnose each; a battery goes into the sweep when it is green alone or its red is recorded.
+      - [ ] `qa/serve-real-locktimeout.sh` went red ONCE in a sweep (2026-12-14, under `-j 8`): its
+            third cell, "after actually waiting the timeout (>=1s)", read a wait of 0 whole seconds while
+            the two cells beside it were OK; seven runs of the gate alone after it were green. The rig
+            (`qa/fblto.c`) measures with `time(0)`. Find whether the server can answer a hair before the
+            second is over, or the measure is the loose part.
       - [ ] `fire_crab_exe` writes: UPDATE, DELETE and INSERT .. VALUES run against an overlay
             (`parse_writing` / `execute_writing`) over a relation with nothing beside its records, and
             `apply_changes` writes the list into the file (the engine reads it as its own, `gfix` clean).
@@ -164,7 +169,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             `modify_first`, `erase_first` - nothing remembered between statements); DDL's catalog rows,
             the GTT purge and `gbak`-style restore still through `ods::dml`'s first-fit; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
             workloads) - unique / key / expression / partial indexes still refuse there, and the executor
-            still refuses to WRITE a relation with a unique or a foreign key; a write under an open
+            writes a relation with a unique index, a primary key and NOT NULL columns (a duplicate key
+            and a NULL are detected as each record is written and REFUSED - the engine's error is not
+            made, so a WHEN handler cannot catch one); a foreign key, or a key one refers to, refuses; a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
             INSERT .. SELECT; relations with NOT NULL / keys / triggers / defaults; then a caller - the
             wire server - serving a writing procedure through this route.

@@ -13,6 +13,30 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — the executor writes a table with a primary key
+
+### Converted
+- `fire_crab_exe`: a relation with a UNIQUE index, a PRIMARY KEY or NOT
+  NULL columns is no longer refused outright. Each record written is
+  checked as the engine checks it, one at a time: no NULL for a NOT NULL
+  column, no key there twice among the records the request sees through
+  its own changes (an all-NULL key never counts; a key an earlier
+  statement of the request freed is free). A violation is detected and
+  the request REFUSES - the engine's error, with the constraint's name,
+  is not made here, so no handler is run for it. A foreign key, or a key
+  a foreign key refers to, still refuses the write.
+- `apply_changes` keeps unique indexes and primary keys (their entries
+  are written; the uniqueness is the executor's to have seen to).
+
+### Tests
+- The request comparison: 61 of 65 agree. `P_DML` (the UPDATE and DELETE
+  over the keyed table that was the standing refusal) and `P_T_KEYS`
+  (keys moved, a key freed by a DELETE and stored again, a read after)
+  send the engine's messages; `P_T_DUP`, `P_T_NULL` and `P_T_SHIFT` are
+  refused exactly where the engine raises its constraint error.
+- The placement workloads carry a fourth, unique index: 53209 index
+  entries the same as the engine's.
+
 ## 2026-12-14 — `store_big_record`: a record longer than a page
 
 ### Converted

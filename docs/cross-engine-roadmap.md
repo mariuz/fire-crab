@@ -116,8 +116,10 @@ right-hand columns are the bridges' state TODAY and the next step.
    the page as the engine leaves it, and `apply_changes` keeps a
    relation's plain indexes - the same entries as the engine's; the
    wire server's INSERT, UPDATE and DELETE go through `ods::dpm` too).
-   Next: unique indexes and keys in `apply_changes` and in the
-   executor's writes. Unlocks DPM, VIO, BTR key building, the executor and
+   A relation with a unique index, a primary key or NOT NULL columns
+   is written too - a violation is detected and refused, not worded.
+   Next: the engine's constraint errors (so a handler can catch one),
+   foreign keys, triggers. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`
    arithmetic (`Compressor`, `Difference`, `IndexNode` and `IndexJumpNode` are done) - each a line

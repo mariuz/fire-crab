@@ -5146,7 +5146,9 @@ pub struct Change {
 /// The image is the one the request ran against (its record numbers are
 /// the changes' own). The relation's indexes get their entries as the
 /// engine's `IDX_store` / `IDX_modify` make them; a relation with a
-/// unique, a computed or a partial index refuses. On an error the image is left part-written -
+/// foreign key's, a computed or a partial index refuses. A unique
+/// index is NOT checked here: the list is a request's that ran through
+/// [execute_writing], which refuses a duplicate key as it is written. On an error the image is left part-written -
 /// work on a copy.
 pub fn apply_changes(
     file: &mut fire_crab_ods::Image,
@@ -5299,17 +5301,24 @@ pub fn apply_changes(
     Ok(tx)
 }
 
-/// An index [apply_changes] keeps: plain segments over stored fields,
-/// not unique (a duplicate would have to be refused, and whether a key
-/// is taken is a question about other transactions).
+/// An index [apply_changes] keeps: plain segments over stored fields.
 struct PlainIndex {
     id: u8,
     segs: Vec<(usize, u16, i8, u8)>,
     descending: bool,
+    /// a unique index or a primary key's: the writer of the change list
+    /// ([Exec::unique_check]) has seen to it that no key is there twice
+    unique: bool,
 }
 
 impl PlainIndex {
     fn key(&self, row: &[Value]) -> Result<Vec<u8>, String> {
+        self.key_nulls(row).map(|(k, _)| k)
+    }
+
+    /// The key, and whether every segment of it is NULL (such a key is
+    /// never a duplicate).
+    fn key_nulls(&self, row: &[Value]) -> Result<(Vec<u8>, bool), String> {
         use fire_crab_ods::btw;
         let null = Value::Null;
         let segs: Vec<btw::KeySeg<'_>> = self
@@ -5317,7 +5326,7 @@ impl PlainIndex {
             .iter()
             .map(|&(fid, itype, scale, charset)| btw::KeySeg { itype, value: row.get(fid).unwrap_or(&null), scale, charset })
             .collect();
-        btw::build_index_key(&segs, self.descending).map(|(k, _)| k).ok_or_else(|| format!("index {}: a value that does not key", self.id))
+        btw::build_index_key(&segs, self.descending).ok_or_else(|| format!("index {}: a value that does not key", self.id))
     }
 
     fn insert(&self, file: &mut fire_crab_ods::Image, page_size: usize, rel: u16, key: &[u8], recno: u64) -> Result<(), String> {
@@ -5342,8 +5351,8 @@ fn plain_indexes(file: &fire_crab_ods::Image, page_size: usize, rel: u16, descs:
             return Err(format!("index {} is being made or dropped (root {}, state {}) - its changes are not applied", e.id, e.root_page, e.state));
         }
         let (segs, flags) = btw::index_segments(file, page_size, rel, e.id, e.key_count as usize).ok_or("an index without segments")?;
-        if flags & (btw::IRT_UNIQUE | btw::IRT_PRIMARY | btw::IRT_FOREIGN | btw::IRT_EXPRESSION | btw::IRT_CONDITION) != 0 {
-            return Err(format!("index {} is unique, a key's, computed or partial - its changes are not applied", e.id));
+        if flags & (btw::IRT_FOREIGN | btw::IRT_EXPRESSION | btw::IRT_CONDITION) != 0 {
+            return Err(format!("index {} is a foreign key's, computed or partial - its changes are not applied", e.id));
         }
         let mut s = Vec::new();
         for (field, itype) in segs {
@@ -5359,7 +5368,12 @@ fn plain_indexes(file: &fire_crab_ods::Image, page_size: usize, rel: u16, descs:
         if s.is_empty() {
             return Err(format!("index {} has no segments", e.id));
         }
-        out.push(PlainIndex { id: e.id, segs: s, descending: flags & btw::IRT_DESCENDING != 0 });
+        out.push(PlainIndex {
+            id: e.id,
+            segs: s,
+            descending: flags & btw::IRT_DESCENDING != 0,
+            unique: flags & (btw::IRT_UNIQUE | btw::IRT_PRIMARY) != 0,
+        });
     }
     Ok(out)
 }
@@ -5381,6 +5395,9 @@ struct Writable {
     /// no column has a DEFAULT or is an identity: a record stored
     /// without naming a column holds NULL there and nothing else
     plain_store: bool,
+    /// the field ids that take no NULL
+    not_null: Vec<usize>,
+    unique: Vec<PlainIndex>,
 }
 
 struct Exec<'a> {
@@ -5399,6 +5416,9 @@ struct Exec<'a> {
     /// (the first page with room), so a scan of one of these would have
     /// to guess its place in the order - it refuses
     stored: std::collections::BTreeSet<u16>,
+    /// the keys in use in each unique index a request has written to
+    /// ([Exec::constraints]): (relation, index) -> key -> records
+    keys: std::collections::HashMap<(u16, u8), std::collections::HashMap<Vec<u8>, u32>>,
     /// the image with this request's stores done in it, for [Exec::place]
     scratch: Option<fire_crab_ods::Image>,
     place_hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints>,
@@ -5668,6 +5688,7 @@ fn bind_and_execute_mode_inner(
         for_depth: 0,
         writable: Default::default(),
         stored: Default::default(),
+        keys: Default::default(),
         scratch: None,
         place_hints: Default::default(),
         placeable: Default::default(),
@@ -5917,6 +5938,7 @@ impl<'a> Exec<'a> {
             }
             Stmt::Modify { relation, org, sets } => {
                 let (rel, recno, mut row) = self.row_to_write(relation, *org)?;
+                let before = row.clone();
                 // ModifyNode::modify, req_evaluate: the write flag
                 self.affected.write = true;
                 let w = self.writable(relation)?;
@@ -5944,6 +5966,7 @@ impl<'a> Exec<'a> {
                     }
                     row[fid] = v;
                 }
+                self.constraints(rel, relation, &w, Some(&before), Some(&row))?;
                 if recno >= NEW_RECORD {
                     // a record this request stored: it is stored as changed
                     self.changes[(recno - NEW_RECORD) as usize].row = Some(row);
@@ -5989,6 +6012,7 @@ impl<'a> Exec<'a> {
                     let v = coerce_temporal(v, Some(slot))?;
                     row[fid] = v;
                 }
+                self.constraints(rel, relation, &w, None, Some(&row))?;
                 let placed = self.place(rel, &row);
                 match placed {
                     // it has a record number like any other: later reads find it there
@@ -6004,9 +6028,10 @@ impl<'a> Exec<'a> {
                 self.forget_reads();
             }
             Stmt::Erase { relation, context } => {
-                let (rel, recno, _) = self.row_to_write(relation, *context)?;
+                let (rel, recno, before) = self.row_to_write(relation, *context)?;
                 self.affected.write = true;
-                self.writable(relation)?;
+                let w = self.writable(relation)?;
+                self.constraints(rel, relation, &w, Some(&before), None)?;
                 if recno >= NEW_RECORD {
                     // a record this request stored: it is not stored at all
                     self.changes[(recno - NEW_RECORD) as usize].row = None;
@@ -7729,10 +7754,83 @@ impl<'a> Exec<'a> {
             .filter_map(|c| resolve_relation(self.file, self.page_size, &c.relation))
             .collect();
         self.write_seq += 1;
+        // the keys in use are read again from what is left
+        self.keys.clear();
         // the engine takes an undone record off its page; where the next
         // one goes after that is not followed
         self.placement_lost = true;
         self.forget_reads();
+    }
+
+    /// What a relation asks of a record written to it: no NULL in a NOT
+    /// NULL column, no key of a unique index there twice. `before` is the
+    /// record as it was (none for a store), `after` as it will be (none
+    /// for an erase). The keys in use are those of the records the request
+    /// sees - the file's, through its own changes; an all-NULL key is
+    /// never a duplicate (btr.cpp, `key_all_nulls`). The engine checks
+    /// record by record as it writes, and so does this: an UPDATE that
+    /// would be unique once it is DONE still fails on the row that
+    /// collides on the way.
+    ///
+    /// A violation is the engine's error to raise, with the constraint's
+    /// name in it: not made here, the request refuses.
+    fn constraints(
+        &mut self,
+        rel: u16,
+        relation: &str,
+        w: &Writable,
+        before: Option<&[Value]>,
+        after: Option<&[Value]>,
+    ) -> Result<(), String> {
+        if let Some(row) = after {
+            if w.not_null.iter().any(|&f| matches!(row.get(f), None | Some(Value::Null))) {
+                return Err("a NULL for a NOT NULL column - the engine's validation error unconverted".into());
+            }
+        }
+        for ix in &w.unique {
+            if !self.keys.contains_key(&(rel, ix.id)) {
+                // every key in use, counted
+                let was = std::mem::replace(&mut self.write_scan, true);
+                let rows = self.scan_relation(relation);
+                self.write_scan = was;
+                let mut set: std::collections::HashMap<Vec<u8>, u32> = Default::default();
+                for h in rows? {
+                    let (key, nulls) = ix.key_nulls(&h.row).map_err(|e| format!("{} unconverted", e))?;
+                    if !nulls {
+                        *set.entry(key).or_default() += 1;
+                    }
+                }
+                self.keys.insert((rel, ix.id), set);
+            }
+            let key_of = |row: Option<&[Value]>| -> Result<Option<Vec<u8>>, String> {
+                match row {
+                    None => Ok(None),
+                    Some(r) => ix.key_nulls(r).map(|(k, nulls)| (!nulls).then_some(k)).map_err(|e| format!("{} unconverted", e)),
+                }
+            };
+            let (old, new) = (key_of(before)?, key_of(after)?);
+            if old == new {
+                continue;
+            }
+            let set = self.keys.get_mut(&(rel, ix.id)).expect("just made");
+            if let Some(k) = &new {
+                if set.get(k).copied().unwrap_or(0) > 0 {
+                    return Err("a duplicate key in a unique index - the engine's violation unconverted".into());
+                }
+            }
+            if let Some(k) = old {
+                match set.get_mut(&k) {
+                    Some(n) if *n > 1 => *n -= 1,
+                    _ => {
+                        set.remove(&k);
+                    }
+                }
+            }
+            if let Some(k) = new {
+                *set.entry(k).or_default() += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Whether a relation holds nothing a garbage collector could clear
@@ -7856,18 +7954,38 @@ impl<'a> Exec<'a> {
             return no("a trigger or a CHECK");
         }
         let (ic, rows) = self.catalog("RDB$INDICES")?;
-        if rows.iter().any(|r| {
-            named(r.get(ic("RDB$RELATION_NAME")), relation)
-                && (!zero(r.get(ic("RDB$UNIQUE_FLAG"))) || !null(r.get(ic("RDB$FOREIGN_KEY"))))
+        // a foreign key - or a key some foreign key refers to: a change
+        // would have to look at the other relation
+        let mine: Vec<String> = rows
+            .iter()
+            .filter(|r| named(r.get(ic("RDB$RELATION_NAME")), relation))
+            .filter_map(|r| match r.get(ic("RDB$INDEX_NAME")) {
+                Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+                _ => None,
+            })
+            .collect();
+        if rows.iter().any(|r| match r.get(ic("RDB$FOREIGN_KEY")) {
+            Some(Value::Text(t)) => named(r.get(ic("RDB$RELATION_NAME")), relation) || mine.iter().any(|m| m == t.trim_end()),
+            _ => false,
         }) {
-            return no("a unique or a foreign key");
+            return no("a foreign key, or a key one refers to,");
         }
         let (fc, rows) = self.catalog("RDB$RELATION_FIELDS")?;
         let mut sources = Vec::new();
         let mut plain_store = true;
+        // (field id, domain) of every column that takes no NULL, by its own
+        // flag - a domain's is added below
+        let mut not_null: Vec<usize> = Vec::new();
+        let mut of_domain: Vec<(String, usize)> = Vec::new();
         for r in rows.iter().filter(|r| named(r.get(fc("RDB$RELATION_NAME")), relation)) {
+            let Some(Value::Int(fid)) = r.get(fc("RDB$FIELD_ID")) else {
+                return no("a column without a field id");
+            };
             if !zero(r.get(fc("RDB$NULL_FLAG"))) {
-                return no("a NOT NULL column");
+                not_null.push(*fid as usize);
+            }
+            if let Some(Value::Text(t)) = r.get(fc("RDB$FIELD_SOURCE")) {
+                of_domain.push((t.trim_end().to_string(), *fid as usize));
             }
             if !null(r.get(fc("RDB$DEFAULT_VALUE"))) || !null(r.get(fc("RDB$GENERATOR_NAME"))) {
                 plain_store = false;
@@ -7883,11 +8001,11 @@ impl<'a> Exec<'a> {
             if !sources.iter().any(|s| s == t.trim_end()) {
                 continue;
             }
-            if !zero(r.get(dc("RDB$NULL_FLAG")))
-                || !null(r.get(dc("RDB$VALIDATION_BLR")))
-                || !null(r.get(dc("RDB$COMPUTED_BLR")))
-            {
-                return no("a NOT NULL, a validated or a computed column");
+            if !null(r.get(dc("RDB$VALIDATION_BLR"))) || !null(r.get(dc("RDB$COMPUTED_BLR"))) {
+                return no("a validated or a computed column");
+            }
+            if !zero(r.get(dc("RDB$NULL_FLAG"))) {
+                not_null.extend(of_domain.iter().filter(|(d, _)| d == t.trim_end()).map(|(_, f)| *f));
             }
             if !null(r.get(dc("RDB$DEFAULT_VALUE"))) {
                 plain_store = false;
@@ -7922,7 +8040,12 @@ impl<'a> Exec<'a> {
                 })
             })
             .collect();
-        let w = std::rc::Rc::new(Writable { slots, plain_store });
+        // the unique indexes, whose keys every write is checked against
+        let unique: Vec<PlainIndex> = match plain_indexes(self.file, self.page_size, rel, descs) {
+            Ok(v) => v.into_iter().filter(|ix| ix.unique).collect(),
+            Err(e) => return Err(format!("a write to a relation whose {} unconverted", e)),
+        };
+        let w = std::rc::Rc::new(Writable { slots, plain_store, not_null, unique });
         self.writable.insert(relation.to_string(), w.clone());
         Ok(w)
     }

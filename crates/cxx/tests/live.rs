@@ -373,6 +373,10 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_W_INS_READ", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER, S VARCHAR(20), C INTEGER) AS DECLARE I INTEGER = 0; BEGIN WHILE (I < :A) DO BEGIN INSERT INTO W (ID, K, S, N) VALUES (7000 + :I, MOD(:I, 9), 'r' || :I, :I / 8.0); I = I + 1; END SELECT COUNT(*) FROM W INTO :C; FOR SELECT ID, K, S FROM W INTO :ID, :K, :S DO SUSPEND; FOR SELECT K, COUNT(*) FROM W WHERE ID >= 7000 GROUP BY K INTO :K, :C DO SUSPEND; END", vec![vec!["1"], vec!["40"], vec!["900"]]),
         ("P_W_INS_THEN", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER) AS BEGIN INSERT INTO W (ID, K) VALUES (8000, 1); INSERT INTO W (ID, K) VALUES (8001, 2); FOR SELECT ID, K FROM W WHERE ID >= 8000 INTO :ID, :K DO SUSPEND; UPDATE W SET K = K + :A WHERE ID >= 8000; FOR SELECT ID, K FROM W WHERE ID >= 8000 INTO :ID, :K DO SUSPEND; DELETE FROM W WHERE ID = 8000; FOR SELECT FIRST 3 SKIP 198 ID, K FROM W INTO :ID, :K DO SUSPEND; END", vec![vec!["5"]]),
         ("P_W_MIX_READ", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER, S VARCHAR(20)) AS DECLARE I INTEGER = 0; BEGIN UPDATE W SET K = K + 1, S = S || '-upd' WHERE MOD(ID, :A) = 0; DELETE FROM W WHERE MOD(ID, :A) = 1; WHILE (I < 150) DO BEGIN INSERT INTO W (ID, K, S, N) VALUES (9000 + :I, :I, 'after ' || :I, :I); I = I + 1; END FOR SELECT ID, K, S FROM W INTO :ID, :K, :S DO SUSPEND; END", vec![vec!["2"], vec!["5"], vec!["1"]]),
+        ("P_T_KEYS", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER) AS BEGIN UPDATE T SET ID = ID + 100000 WHERE K = :A; INSERT INTO T (ID, K, S, N) VALUES (900000 + :A, :A, 'new', 1.5); DELETE FROM T WHERE ID = 3; INSERT INTO T (ID, K) VALUES (3, -3); UPDATE T SET ID = 4 WHERE ID = 4; FOR SELECT ID, K FROM T INTO :ID, :K DO SUSPEND; END", vec![vec!["7"], vec!["0"]]),
+        ("P_T_DUP", "(A INTEGER) AS BEGIN INSERT INTO T (ID, K) VALUES (:A, 1); END", vec![vec!["5"]]),
+        ("P_T_NULL", "(A INTEGER) AS BEGIN INSERT INTO T (K) VALUES (:A); END", vec![vec!["5"]]),
+        ("P_T_SHIFT", "(A INTEGER) AS BEGIN UPDATE T SET ID = ID + :A; END", vec![vec!["1"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_ROWS", "(A INTEGER) RETURNS (I INTEGER, R INTEGER) AS BEGIN I = 3; WHILE (I >= -1) DO BEGIN R = A / I; SUSPEND; I = I - 1; END WHEN ANY DO BEGIN R = -99; SUSPEND; END END", vec![vec!["12"]]),
         ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
@@ -434,8 +438,10 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
             messages += cpp.lines().count();
             // what fire-crab's executor does not run yet it REFUSES, and
             // the engine's answer stands alone: counted, not compared
-            if rust.starts_with("ERR ") && rust.ends_with("unconverted") && !cpp.starts_with("ERR ") {
-                refused.push(format!("{}{:?}: {}", name, args, &rust[4..]));
+            if rust.starts_with("ERR ") && rust.ends_with("unconverted") {
+                // (where the engine raises an error of its own, the refusal
+                // is of that error: fire-crab does not make it)
+                refused.push(format!("{}{:?}: {}{}", name, args, &rust[4..], if cpp.starts_with("ERR ") { " [the engine raises]" } else { "" }));
                 continue;
             }
             if cpp != rust {
@@ -451,16 +457,17 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         eprintln!("  refused: {}", r);
     }
     assert!(diffs.is_empty(), "the executors differ\n{}", diffs.join("\n"));
-    // the refusals are the ones known: a procedure that writes a table
-    // with a primary key (the executor writes a relation only when the
-    // write is the record and nothing else), and a
-    // double division by zero, which this executor does not raise as the
-    // engine does - and so must not let a WHEN ANY handler answer for it.
-    // A new one is a regression of the executor
-    assert_eq!(refused.len(), 2, "{:?}", refused);
+    // the refusals are the ones known: a double division by zero, which
+    // this executor does not raise as the engine does - and so must not
+    // let a WHEN ANY handler answer for it - and the three writes the
+    // engine itself refuses with a constraint's error (a duplicate key
+    // stored, a NULL for the key, an UPDATE colliding on its way), which
+    // fire-crab detects and does not word. A new one is a regression
+    assert_eq!(refused.len(), 4, "{:?}", refused);
+    assert_eq!(refused.iter().filter(|r| r.ends_with("[the engine raises]")).count(), 3, "{:?}", refused);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
-    assert!(refused.iter().all(|r| r.starts_with("P_DML") || r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 60 && messages >= 2500);
+    assert!(refused.iter().all(|r| r.starts_with("P_T_") || r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
+    assert!(requests >= 65 && messages >= 3500);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());
@@ -645,7 +652,7 @@ fn a_new_record_goes_where_the_engine_puts_it() {
     ]);
     let mut alike = 0;
     let mut entries = 0;
-    // every workload twice: over the bare table, and with three indexes
+    // every workload twice: over the bare table, and with four indexes
     // on it - whose entries must then be the same in both files too
     let runs: Vec<(bool, &(&str, u32, &str, String, &str))> = cases.iter().map(|c| (false, c)).chain(cases.iter().map(|c| (true, c))).collect();
     for (indexed, (name, seeded, delete, insert, n)) in &runs {
@@ -667,6 +674,7 @@ fn a_new_record_goes_where_the_engine_puts_it() {
             eng.exec("CREATE INDEX W_K ON W (K)").unwrap();
             eng.exec("CREATE DESCENDING INDEX W_S ON W (S)").unwrap();
             eng.exec("CREATE INDEX W_K_ID ON W (K, ID)").unwrap();
+            eng.exec("CREATE UNIQUE INDEX W_ID ON W (ID)").unwrap();
         }
         let rel: u16 = eng.query("SELECT RDB$RELATION_ID FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'W'").unwrap().lines()[0].trim().parse().unwrap();
         drop(eng);
@@ -714,7 +722,7 @@ fn a_new_record_goes_where_the_engine_puts_it() {
             blind(&mut ours);
             let (a, pa) = image(&by_engine);
             let (b, pb) = image(&by_rust);
-            for id in 0..3u8 {
+            for id in 0..4u8 {
                 let (x, y) = (ods::btr::walk_index_leaves(&a, pa, rel, id).expect("the engine's index"), ods::btr::walk_index_leaves(&b, pb, rel, id).expect("rust's index"));
                 let d = x.iter().zip(y.iter()).position(|(p, q)| p != q);
                 assert!(x == y, "{}: index {} holds {} entries in the engine's file, {} in rust's; first difference at {:?}: {:?} / {:?}", name, id, x.len(), y.len(), d, d.map(|i| &x[i]), d.map(|i| &y[i]));
