@@ -828,7 +828,12 @@ noorphan "14a QP/Q1/Q2" \
 # order says ask FB, physical order says ask FA, and the engine asks FA.
 # That is what makes the selector unreproducible without matching the
 # engine's catalog record PLACEMENT, and it is the first reason for the
-# decision. (The gbak flip in 13j/13k cannot decide this: gbak -c -v
+# decision. The slot is free only once the dropped row is COLLECTED:
+# the natural read of RDB$INDICES after the DROP (the `|| ''` keeps it
+# off the index) walks over the dead row, so the engine collects it
+# there and not whenever its collector thread comes round - under a
+# loaded sweep it once had not, and FA went after FB in the engine too.
+# (The gbak flip in 13j/13k cannot decide this: gbak -c -v
 # shows the restore CREATES the indexes in the restored file's physical
 # order, so the two move together there.)
 H1="$D/fc-fkact-h1.fdb"; H2="$D/fc-fkact-h2.fdb"
@@ -839,6 +844,7 @@ both "14b build: JUNK dropped between FB and FA, RA holds key 1, RB holds key 2"
       CREATE TABLE JUNK (A INTEGER); CREATE INDEX J1 ON JUNK (A); COMMIT;
       CREATE TABLE RB (X INTEGER, B INTEGER, CONSTRAINT FB FOREIGN KEY (B) REFERENCES RP); COMMIT;
       DROP TABLE JUNK; COMMIT;
+      SELECT COUNT(*) NJ FROM RDB\$INDICES WHERE RDB\$RELATION_NAME || '' = 'JUNK'; COMMIT;
       CREATE TABLE RA (X INTEGER, B INTEGER, CONSTRAINT FA FOREIGN KEY (B) REFERENCES RP); COMMIT;
       INSERT INTO RP VALUES (1); INSERT INTO RP VALUES (2); COMMIT;
       INSERT INTO RA VALUES (100, 1); INSERT INTO RB VALUES (200, 2); COMMIT;
