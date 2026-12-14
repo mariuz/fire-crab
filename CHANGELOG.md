@@ -13,6 +13,27 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — `store_big_record`: a record longer than a page
+
+### Converted
+- `ods::dpm`: `store_big_record` - the END of the record is cut off, a
+  page's worth at a time (`Compressor::truncateTail`, `sqz::truncate_tail`),
+  onto pages of its own that no pointer page names (`dpg_orphan |
+  dpg_full`), each piece compressed afresh and pointing at the one after
+  it; the head that is left is stored like any record, `rhd_large` on it
+  and `dpg_large` on its page. The tail `fragment` sends on goes the same
+  way when it is itself longer than a page. `store_first` and
+  `modify_first` no longer fall back to `ods::dml` for such records - the
+  server's INSERT and UPDATE of a long record lay it as the engine does.
+
+### Tests
+- `a_new_record_goes_where_the_engine_puts_it`: three more workloads -
+  records of up to 30000 bytes stored new, incompressible and partly
+  compressible, and short records UPDATEd to that length - bare and
+  indexed; the comparison now follows every record through all its
+  pieces. 28 of 28 lie the same, 40423 index entries alike.
+- `sqz::truncate_tail` against `store_runs` / `unpack` at every cut.
+
 ## 2026-12-14 — the server's UPDATE and DELETE lay their versions as the engine does
 
 ### Changed

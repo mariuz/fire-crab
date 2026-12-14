@@ -586,6 +586,16 @@ fn layout(path: &str, rel: u16) -> Vec<String> {
                 let (off, len) = (u16_at(d, 24 + l * 4) as usize, u16_at(d, 26 + l * 4) as usize);
                 let body: String = if off == 0 { String::new() } else { d[off + 4..off + len].iter().map(|b| format!("{:02x}", b)).collect() };
                 out.push(format!("   line {} at {} len {} {}", l, off, len, body));
+                // a record in pieces: every piece it continues in, to the end
+                let (mut page, mut at) = (d, off);
+                while off != 0 && u16_at(page, at + 10) & 8 != 0 {
+                    let (fp, fl) = (u32_at(page, at + 16), u16_at(page, at + 20) as usize);
+                    let Some(f) = img.page(fp) else { break };
+                    let (fo, fn_) = (u16_at(f, 24 + fl * 4) as usize, u16_at(f, 26 + fl * 4) as usize);
+                    let bytes: String = f[fo + 4..fo + fn_].iter().map(|b| format!("{:02x}", b)).collect();
+                    out.push(format!("    piece on {} flags {:#04x} line {} at {} len {} {}", fp, f[1], fl, fo, fn_, bytes));
+                    (page, at) = (f, fo);
+                }
             }
         }
     }
@@ -627,6 +637,10 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         ("update, rows shorter", 500, "", "BEGIN UPDATE W SET S = 'z' WHERE MOD(ID, :A) = 0; END".to_string(), "2"),
         ("delete a third", 500, "", "BEGIN DELETE FROM W WHERE MOD(ID, :A) = 0; END".to_string(), "3"),
         ("delete all", 500, "", "BEGIN DELETE FROM W; END".to_string(), "0"),
+        // a record longer than a page: its end on pages of its own
+        ("long records", 100, "", looped("INSERT INTO W (ID, K, L) VALUES (:I, :I, RPAD(_ASCII '', MOD(:I * 7919, 15000), _ASCII 'abcdefghijklmnopqrstuvwxyz0123456789') || RPAD(_ASCII '', MOD(:I * 613, 15000), _ASCII 'ZYXWVUTSRQPONMLKJIHGFEDCBA'));"), "60"),
+        ("long records, squeezable", 100, "", looped("INSERT INTO W (ID, K, L) VALUES (:I, :I, RPAD(RPAD(_ASCII '', MOD(:I * 613, 9000), _ASCII 'abcdefghijklmnopqrstuvwxyz'), 9000 + MOD(:I * 7919, 7000), _ASCII 'x') || RPAD(_ASCII '', MOD(:I * 31, 14000), _ASCII 'q'));"), "60"),
+        ("update to long", 300, "", "BEGIN UPDATE W SET L = RPAD(_ASCII '', 9000 + ID * 20, _ASCII '0123456789abcdefghijklmnopqrstuvwxyz') || RPAD(_ASCII '', ID * 40, _ASCII 'k') WHERE MOD(ID, :A) = 0; END".to_string(), "25"),
         ("update then delete then insert", 500, "", format!("DECLARE I INTEGER = 10001; BEGIN UPDATE W SET K = -K WHERE ID < 200; DELETE FROM W WHERE ID > 400; WHILE (I <= 10000 + :A) DO BEGIN {} I = I + 1; END END", wide), "300"),
     ]);
     let mut alike = 0;
@@ -644,7 +658,7 @@ fn a_new_record_goes_where_the_engine_puts_it() {
             eprintln!("skipped: the embedded engine did not create {}", seed);
             return;
         };
-        eng.exec("CREATE TABLE W (ID INTEGER, K INTEGER, S VARCHAR(200))").unwrap();
+        eng.exec("CREATE TABLE W (ID INTEGER, K INTEGER, S VARCHAR(200), L VARCHAR(30000))").unwrap();
         if *seeded > 0 {
             eng.exec(&format!("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= {}) DO BEGIN {} I = I + 1; END END", seeded, wide)).unwrap();
         }

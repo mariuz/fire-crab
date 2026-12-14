@@ -27,9 +27,9 @@
 //! head keeps the line, the tail goes to a later page), and an erase
 //! that fits copies nothing at all (`DPM_chain`).
 //!
-//! Not here: a record too long for a page stored new
-//! (`store_big_record`), a tail that itself needs fragments, a blob's
-//! page.
+//! A record longer than a page is `store_big_record`'s: its end goes,
+//! a page's worth at a time, onto pages of its own, and the head that is
+//! left is stored like any record. Not here: a blob's page.
 
 use crate::data::DPG_RPT_OFFSET;
 use crate::dml::{pages_per_scn, pip_page_no, InsertOutcome};
@@ -124,42 +124,115 @@ pub fn store(
     tx: u32,
     hints: &mut Hints,
 ) -> Result<InsertOutcome, String> {
-    let rec = crate::dml::packed_rhd(tx, 0, 0, format_no, image);
-    // size > max_data: store_big_record
-    if rec.len() > page_size - (DPG_RPT_OFFSET + 4) {
-        return Err("a record that needs fragments is not stored here".into());
+    let (page_no, slot) = store_as(file, page_size, rel, true, 0, (tx, 0, format_no), image, hints)?;
+    Ok(InsertOutcome { tx_id: tx as u64, page_no, slot })
+}
+
+/// `DPM_store` whole: a primary record (`DPM_primary`) or a piece of one
+/// (`DPM_other`, on a page not before `floor`), and `store_big_record`
+/// when it is longer than a page - the END of the record is cut off, a
+/// page's worth at a time, onto pages of its own (orphans: no pointer
+/// page names them, the record's chain does), until what is left fits a
+/// page beside other records; that head is stored last.
+#[allow(clippy::too_many_arguments)]
+fn store_as(
+    file: &mut Image,
+    page_size: usize,
+    rel: u16,
+    primary: bool,
+    floor: u32,
+    (tx, rflags, format_no): (u32, u16, u8),
+    image: &[u8],
+    hints: &mut Hints,
+) -> Result<(u32, u16), String> {
+    use crate::data::{flags, RHDF_DATA_OFFSET, RHD_DATA_OFFSET};
+    let kind = if primary { None } else { Some(0) };
+    let (mut size, mut runs) = crate::sqz::store_runs(image);
+    let page_room = page_size - (DPG_RPT_OFFSET + 4);
+    if size <= page_room - RHD_DATA_OFFSET {
+        let (pf, pdata) = crate::dml::packed_piece(image);
+        let rec = crate::dml::fill_to_rhdf(crate::dml::rhd_bytes(tx, 0, 0, rflags | pf, format_no, &pdata));
+        let (page_no, slot, offset) = locate_space(file, page_size, rel, rec.len(), kind, floor, hints)?;
+        let p = page_mut(file, page_size, page_no)?;
+        p[offset..offset + rec.len()].copy_from_slice(&rec);
+        if p[1] & DPG_SWEPT != 0 {
+            p[1] &= !DPG_SWEPT;
+            mark_full(file, page_size, rel, page_no, hints)?;
+        }
+        return Ok((page_no, slot));
     }
-    let (page_no, slot, offset) = locate_space(file, page_size, rel, rec.len(), None, 0, hints)?;
+    // store_big_record: tail pages first, from the end
+    let mut end = image.len();
+    let mut prior = 0u32;
+    let mut header_size = RHD_DATA_OFFSET; // the LAST piece has no pointer on
+    loop {
+        let max_data = page_room - header_size;
+        let dp = allocate_pages(file, page_size, 1, false, hints)?;
+        let taken = crate::sqz::truncate_tail(&mut runs, &mut size, max_data);
+        let start = end - taken;
+        let (tf, tdata) = crate::dml::packed_piece(&image[start..end]);
+        let p = page_mut(file, page_size, dp)?;
+        p.fill(0);
+        p[0] = PageType::Data as u8;
+        p[1] = DPG_ORPHAN | DPG_FULL;
+        put32(p, 12, dp);
+        put16(p, 20, rel);
+        put16(p, 22, 1);
+        let at = DPG_RPT_OFFSET + 4;
+        put16(p, DPG_RPT_OFFSET, at as u16);
+        put16(p, DPG_RPT_OFFSET + 2, (tdata.len() + header_size) as u16);
+        put16(p, at + 10, flags::FRAGMENT | tf | if prior != 0 { flags::INCOMPLETE } else { 0 });
+        if prior != 0 {
+            put32(p, at + 16, prior);
+        }
+        p[at + header_size..at + header_size + tdata.len()].copy_from_slice(&tdata);
+        end = start;
+        prior = dp;
+        header_size = RHDF_DATA_OFFSET;
+        if size <= page_room - header_size {
+            break;
+        }
+    }
+    // what is left fits a page: the head, somewhere
+    let (page_no, slot, offset) = locate_space(file, page_size, rel, RHDF_DATA_OFFSET + size, kind, floor, hints)?;
+    let mut data = vec![0u8; size];
+    let hf = if runs.is_empty() {
+        data.copy_from_slice(&image[..end]);
+        flags::NOT_PACKED
+    } else {
+        crate::sqz::encode_runs(&runs, image, &mut data).ok_or("record length inconsistent (178)")?;
+        0
+    };
+    let head = crate::dml::rhdf_bytes(tx, 0, 0, flags::INCOMPLETE | flags::LARGE | rflags | hf, format_no, prior, 0, &data);
     let p = page_mut(file, page_size, page_no)?;
-    p[offset..offset + rec.len()].copy_from_slice(&rec);
+    // (the three bytes before rhdf_f_page are not the engine's to write)
+    p[offset..offset + 13].copy_from_slice(&head[..13]);
+    p[offset + 16..offset + head.len()].copy_from_slice(&head[16..]);
+    let mut mark = false;
     if p[1] & DPG_SWEPT != 0 {
         p[1] &= !DPG_SWEPT;
+        mark = true;
+    }
+    if p[1] & DPG_LARGE == 0 {
+        p[1] |= DPG_LARGE;
+        mark = true;
+    }
+    if mark {
         mark_full(file, page_size, rel, page_no, hints)?;
     }
-    Ok(InsertOutcome { tx_id: tx as u64, page_no, slot })
+    Ok((page_no, slot))
 }
 
 /// [store] as an attachment's FIRST store into the relation (nothing
 /// remembered from an earlier one), for a writer that keeps no state
-/// between statements; a record too long for a page goes the fragmenting
-/// way of [crate::dml::insert_record_under].
+/// between statements.
 pub fn store_first(file: &mut Image, page_size: usize, rel: u16, format_no: u8, image: &[u8], tx: u32) -> Result<InsertOutcome, String> {
-    let fits = crate::dml::packed_rhd(tx, 0, 0, format_no, image).len() <= page_size - (DPG_RPT_OFFSET + 4)
-        && crate::data::RHD_DATA_OFFSET + image.len() + DPG_RPT_OFFSET + 4 <= page_size;
-    if !fits {
-        return crate::dml::insert_record_under(file, page_size, rel, format_no, image, tx);
-    }
     store(file, page_size, rel, format_no, image, tx, &mut Hints::default())
 }
 
-/// [modify] for a writer that keeps no state between statements; a
-/// version too long for a page whole goes the fragmenting way of
-/// [crate::dml::update_record_under].
+/// [modify] for a writer that keeps no state between statements.
 #[allow(clippy::too_many_arguments)]
 pub fn modify_first(file: &mut Image, page_size: usize, rel: u16, tx: u32, page_no: u32, slot: u16, image: &[u8], format_no: u8) -> Result<(), String> {
-    if crate::data::RHD_DATA_OFFSET + image.len() + DPG_RPT_OFFSET + 4 > page_size {
-        return crate::dml::update_record_under(file, page_size, rel, tx, page_no, slot, image, format_no);
-    }
     modify(file, page_size, rel, tx, page_no, slot, image, format_no, &mut Hints::default())
 }
 
@@ -795,18 +868,7 @@ fn update(
         let partial = partial.min(image.len());
         let tail = &image[partial..];
         // DPM_store(tail, DPM_other): a piece, on a page not before the head's
-        let (tf, tdata) = crate::dml::packed_piece(tail);
-        let trec = crate::dml::fill_to_rhdf(crate::dml::rhd_bytes(tx, 0, 0, flags::FRAGMENT | tf, format_no, &tdata));
-        if trec.len() > page_size - (DPG_RPT_OFFSET + 4) {
-            return Err("a tail that needs fragments of its own is not stored here".into());
-        }
-        let (f_page, f_line, f_at) = locate_space(file, page_size, rel, trec.len(), Some(0), page_no, hints)?;
-        let tp = page_mut(file, page_size, f_page)?;
-        tp[f_at..f_at + trec.len()].copy_from_slice(&trec);
-        if tp[1] & DPG_SWEPT != 0 {
-            tp[1] &= !DPG_SWEPT;
-            mark_full(file, page_size, rel, f_page, hints)?;
-        }
+        let (f_page, f_line) = store_as(file, page_size, rel, false, page_no, (tx, flags::FRAGMENT, format_no), tail, hints)?;
         // the head: what fits, and where the rest is
         let mut data = vec![0u8; room];
         let hf = if runs.is_empty() {

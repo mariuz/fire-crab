@@ -226,6 +226,55 @@ pub fn truncate(runs: &mut Vec<i64>, out_length: usize) -> (usize, usize) {
     (in_length, length_out)
 }
 
+/// `Compressor::truncateTail` (sqz.cpp): take off the END of a record
+/// what packs into `out_length` bytes. `runs` / `length` are what
+/// [store_runs] gave (empty runs = raw) and come back describing the
+/// leading part that is left; the runs come back empty when that part
+/// is no shorter packed than raw. Returns the trailing input bytes taken.
+pub fn truncate_tail(runs: &mut Vec<i64>, length: &mut usize, out_length: usize) -> usize {
+    if runs.is_empty() {
+        *length -= out_length;
+        return out_length;
+    }
+    let mut space = out_length as i64;
+    let mut in_length = 0usize;
+    while let Some(&last) = runs.last() {
+        space -= 1;
+        if space <= 0 {
+            break;
+        }
+        if last < 0 {
+            let zip = (-last) as usize;
+            let run = 1 + if zip <= 128 { 0 } else if zip <= u16::MAX as usize { 2 } else { 4 };
+            space -= run as i64;
+            if space < 0 {
+                break;
+            }
+            *length -= run + 1;
+            in_length += zip;
+        } else {
+            space -= last;
+            if space < 0 {
+                let fit = (last + space) as usize; // how many bytes fit
+                *runs.last_mut().unwrap() -= fit as i64;
+                *length -= fit;
+                in_length += fit;
+                break;
+            }
+            *length -= last as usize + 1;
+            in_length += last as usize;
+        }
+        runs.pop();
+    }
+    // is what is left still worth packing
+    let org: usize = runs.iter().map(|r| r.unsigned_abs() as usize).sum();
+    if *length >= org {
+        runs.clear();
+        *length = org;
+    }
+    in_length
+}
+
 /// `Compressor::pack` (sqz.cpp): lay a record down by a run list - a
 /// positive run is that many literal bytes behind their count, a
 /// negative one a repeated byte behind its length (one control byte up
@@ -458,6 +507,31 @@ mod truncate_tests {
         let mut r = runs.clone();
         assert_eq!(truncate(&mut r, 60), (354, 60));
         assert_eq!(r, vec![40, -300, 14]);
+    }
+
+    #[test]
+    fn the_trailing_part_that_fits_comes_off() {
+        let mut input: Vec<u8> = (1..=40).collect();
+        input.extend([7u8; 300]);
+        input.extend(50..90u8);
+        input.extend([0u8; 20]);
+        let (len, runs) = store_runs(&input);
+        for out in 2..len {
+            let (mut r, mut l) = (runs.clone(), len);
+            let taken = truncate_tail(&mut r, &mut l, out);
+            let left = input.len() - taken;
+            // the tail packs (afresh) into the room it was measured for
+            let (tail_len, _) = store_runs(&input[left..]);
+            assert!(tail_len <= out, "out {}: a tail of {} bytes packs to {}", out, taken, tail_len);
+            // what is left is described: raw, or runs that pack to `l`
+            if r.is_empty() {
+                assert_eq!(l, left);
+            } else {
+                let mut buf = vec![0u8; l];
+                assert_eq!(encode_runs(&r, &input, &mut buf), Some(l));
+                assert_eq!(unpack(&buf).unwrap(), &input[..left]);
+            }
+        }
     }
 }
 
