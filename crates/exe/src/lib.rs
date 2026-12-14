@@ -55,6 +55,8 @@ mod blr {
     pub const CONTINUE_LOOP: u8 = 197;
     pub const LEAVE: u8 = 18;
     pub const ABORT: u8 = 128;
+    pub const INIT_VARIABLE: u8 = 184;
+    pub const COLUMN_NAME: u8 = 21;
     pub const GDS_CODE: u8 = 0;
     pub const LITERAL: u8 = 21;
     pub const ADD: u8 = 34;
@@ -503,6 +505,8 @@ pub struct Rse {
 pub enum Stmt {
     /// a CHECK constraint's trigger finding its condition not met
     CheckViolated,
+    /// blr_init_variable: the variable takes its column's default, or NULL
+    InitVariable(u16),
     Begin(Vec<Stmt>),
     /// blr_label: the number only matters to blr_leave, which slice 1
     /// does not execute - kept for the day it does
@@ -1765,6 +1769,7 @@ impl<'a> P<'a> {
                 Ok(Stmt::Block(action, handlers))
             }
             blr::LEAVE => Ok(Stmt::Leave(self.u8()?)),
+            blr::INIT_VARIABLE if self.trigger => Ok(Stmt::InitVariable(self.u16()?)),
             // blr_abort blr_gds_code "check_constraint": what a CHECK's
             // trigger does when its condition does not hold
             blr::ABORT if self.trigger => {
@@ -3768,6 +3773,11 @@ pub struct Trigger {
     /// a trigger of the system's (a CHECK, a foreign key's action): fired
     /// after the user's
     pub system: bool,
+    /// the variables declared as a column in full (variable, relation,
+    /// field), and the defaults of those columns that have one - what
+    /// blr_init_variable gives the variable
+    column_vars: Vec<(u16, String, String)>,
+    defaults: std::rc::Rc<Vec<(u16, Expr)>>,
     declares: usize,
     var_slots: Vec<Option<MsgSlot>>,
     body: Stmt,
@@ -3790,6 +3800,7 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
     let mut declares = 0usize;
     let mut var_slots: Vec<Option<MsgSlot>> = Vec::new();
     let mut body = Vec::new();
+    let mut column_vars: Vec<(u16, String, String)> = Vec::new();
     // a foreign key's action is one statement, no blr_begin around it
     let block = p.b.get(p.i) == Some(&blr::BEGIN);
     if block {
@@ -3806,12 +3817,25 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
             Some(&blr::DECLARE) => {
                 p.i += 1;
                 let var = p.u16()?;
-                let slot = p.msg_slot()?;
                 declares = declares.max(var as usize + 1);
                 if var as usize >= var_slots.len() {
                     var_slots.resize(var as usize + 1, None);
                 }
-                var_slots[var as usize] = Some(slot);
+                // blr_column_name: a variable of a column's type (a foreign
+                // key that sets a DEFAULT declares two) - blr_domain_type_of
+                // or blr_domain_full, the relation, the field. It takes what
+                // it is given as it is given: the field it is assigned to
+                // converts. Only the FULL one has the column's default.
+                if p.b.get(p.i) == Some(&blr::COLUMN_NAME) {
+                    p.i += 1;
+                    let full = p.u8()? == 1;
+                    let (relation, field) = (p.counted_name()?, p.counted_name()?);
+                    if full {
+                        column_vars.push((var, relation, field));
+                    }
+                    continue;
+                }
+                var_slots[var as usize] = Some(p.msg_slot()?);
             }
             None => return Err("BLR ends inside the trigger".into()),
             _ => body.push(p.stmt()?),
@@ -3823,7 +3847,7 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
     if p.uses_generators {
         return Err("a trigger that advances a generator - unconverted".into());
     }
-    Ok(Trigger { name: String::new(), sequence: 0, kind: 0, constraint: None, system: false, declares, var_slots, body: Stmt::Begin(body) })
+    Ok(Trigger { name: String::new(), sequence: 0, kind: 0, constraint: None, system: false, column_vars, defaults: std::rc::Rc::new(Vec::new()), declares, var_slots, body: Stmt::Begin(body) })
 }
 
 // -------------------------------------------------------------- execute
@@ -4075,7 +4099,7 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
                     }
                 }
                 Stmt::Modify { sets, .. } | Stmt::Store { sets, .. } => sets.iter().for_each(|(x, _)| self.expr(x)),
-                Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::Erase { .. } | Stmt::CheckViolated => {}
+                Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::Erase { .. } | Stmt::CheckViolated | Stmt::InitVariable(_) => {}
             }
         }
     }
@@ -5596,6 +5620,8 @@ struct Exec<'a> {
     keys: std::collections::HashMap<(u16, u8), std::collections::HashMap<Vec<u8>, u32>>,
     /// what fired the trigger running now (0 outside one)
     trigger_action: i64,
+    /// the running trigger's [Trigger::defaults]
+    var_defaults: std::rc::Rc<Vec<(u16, Expr)>>,
     /// the relations the loops around a running trigger are reading: a
     /// trigger's store into one of them is a write under an open cursor
     cursor_relations: Vec<String>,
@@ -5872,6 +5898,7 @@ fn bind_and_execute_mode_inner(
         stored: Default::default(),
         keys: Default::default(),
         trigger_action: 0,
+        var_defaults: Default::default(),
         cursor_relations: Vec::new(),
         trigger_depth: 0,
         scratch: None,
@@ -5923,6 +5950,15 @@ impl<'a> Exec<'a> {
             Stmt::Leave(n) => self.leaving = Some(*n),
             // ([Exec::fire] names the constraint)
             Stmt::CheckViolated => return Err(CHECK_VIOLATED.into()),
+            // InitVariableNode::execute
+            Stmt::InitVariable(var) => {
+                let defaults = self.var_defaults.clone();
+                let v = match defaults.iter().find(|d| d.0 == *var) {
+                    Some((_, e)) => self.eval(e)?,
+                    None => Value::Null,
+                };
+                *self.variables.get_mut(*var as usize).ok_or("a variable initialized that was not declared")? = v;
+            }
             // a SUSPEND is a send followed by a stall; under EXECUTE
             // PROCEDURE the stall is where the engine unwinds the
             // request. The procedure PROLOGUE stalls too, before the
@@ -8230,9 +8266,9 @@ impl<'a> Exec<'a> {
     /// run ([Exec::fire]), its unique and foreign keys are verified and
     /// NOT NULL is tested ([Exec::constraints]); a CHECK is a trigger of
     /// the system's, fired after the user's, and so is what a foreign key
-    /// does when its target goes or is re-keyed (CASCADE, SET NULL), after
-    /// which the keys referred to are verified ([Exec::referred_check]).
-    /// What is not converted refuses: a foreign key that sets a DEFAULT, a
+    /// does when its target goes or is re-keyed (CASCADE, SET NULL, SET
+    /// DEFAULT), after which the keys referred to are verified
+    /// ([Exec::referred_check]). What is not converted refuses: a
     /// domain's validation, a computed column, a view, a temporary or
     /// external table and a system one.
     fn writable(&mut self, relation: &str) -> Result<std::rc::Rc<Writable>, String> {
@@ -8269,6 +8305,7 @@ impl<'a> Exec<'a> {
         let (tc, rows) = self.catalog("RDB$TRIGGERS")?;
         let mut triggers: Vec<Trigger> = Vec::new();
         let mut checks: Vec<usize> = Vec::new();
+        let mut pending_defaults = false;
 
         for r in rows.iter().filter(|r| named(r.get(tc("RDB$RELATION_NAME")), relation)) {
             // fb_sysflag_check_constraint, fb_sysflag_referential_constraint:
@@ -8298,6 +8335,7 @@ impl<'a> Exec<'a> {
             let mut t = parse_trigger(&bytes).map_err(|e| format!("trigger {}: {}{}", name.trim_end(), e, if e.ends_with("unconverted") { "" } else { " - unconverted" }))?;
             (t.name, t.sequence, t.kind) = (name.trim_end().to_string(), sequence, *kind);
             t.system = check || action;
+            pending_defaults |= !t.column_vars.is_empty();
             if check {
                 checks.push(triggers.len());
             }
@@ -8315,6 +8353,36 @@ impl<'a> Exec<'a> {
                     Some(Value::Text(c)) => triggers[i].constraint = Some(c.trim_end().to_string()),
                     _ => return no("a CHECK's trigger of no constraint"),
                 }
+            }
+        }
+        if pending_defaults {
+            // a column's default: its own (RDB$RELATION_FIELDS), else its
+            // domain's (MET_get_relation_field)
+            let (fc, fields) = self.catalog("RDB$RELATION_FIELDS")?;
+            let (dc, domains) = self.catalog("RDB$FIELDS")?;
+            for t in triggers.iter_mut() {
+                let mut found = Vec::new();
+                for (var, rel_name, field) in &t.column_vars {
+                    let Some(rf) = fields.iter().find(|r| named(r.get(fc("RDB$RELATION_NAME")), rel_name) && named(r.get(fc("RDB$FIELD_NAME")), field)) else {
+                        return no("a trigger variable of a column that is not found");
+                    };
+                    let of_domain = || match rf.get(fc("RDB$FIELD_SOURCE")) {
+                        Some(Value::Text(src)) => domains.iter().find(|d| named(d.get(dc("RDB$FIELD_NAME")), src.trim_end())).and_then(|d| d.get(dc("RDB$DEFAULT_VALUE"))),
+                        _ => None,
+                    };
+                    let blob = match rf.get(fc("RDB$DEFAULT_VALUE")) {
+                        Some(Value::Blob(a, b)) => Some((*a, *b)),
+                        _ => match of_domain() {
+                            Some(Value::Blob(a, b)) => Some((*a, *b)),
+                            _ => None,
+                        },
+                    };
+                    if let Some((a, b)) = blob {
+                        let bytes = fire_crab_ods::format::read_blob_content(self.file, self.page_size, a, b).ok_or("a column's default is not read - unconverted")?;
+                        found.push((*var, parse_default_expr(&bytes).map_err(|e| format!("a column's default: {} - unconverted", e))?));
+                    }
+                }
+                t.defaults = std::rc::Rc::new(found);
             }
         }
         // RelationNode::makeVersion... the runtime list (DdlNodes.epp): the
@@ -8440,7 +8508,7 @@ impl<'a> Exec<'a> {
     /// The foreign keys a write to `relation` has to keep: its own
     /// ([ForeignKey]) and the ones that refer to its keys ([Referred]).
     /// What `check_foreign_key` / `check_partner_index` (idx.cpp) do for
-    /// one plain segment (a rule that acts - CASCADE, SET NULL - is its
+    /// one plain segment (a rule that acts - CASCADE, SET NULL, SET DEFAULT - is its
     /// system trigger's work, [Exec::fire]); the rest refuses: a key
     /// of several segments (a NULL in one), a relation that refers to
     /// itself, a key more than one foreign key refers to (the engine asks
@@ -8574,6 +8642,7 @@ impl<'a> Exec<'a> {
                 std::mem::replace(&mut self.var_slots, t.var_slots.clone()),
                 std::mem::replace(&mut self.affected, Affected::default()),
                 std::mem::replace(&mut self.trigger_action, action),
+                std::mem::replace(&mut self.var_defaults, t.defaults.clone()),
                 std::mem::replace(&mut self.for_depth, 0),
                 (self.leaving.take(), self.continuing.take()),
             );
@@ -8585,8 +8654,9 @@ impl<'a> Exec<'a> {
             self.var_slots = saved.2;
             self.affected = saved.3;
             self.trigger_action = saved.4;
-            self.for_depth = saved.5;
-            (self.leaving, self.continuing) = saved.6;
+            self.var_defaults = saved.5;
+            self.for_depth = saved.6;
+            (self.leaving, self.continuing) = saved.7;
             if let Err(e) = &result {
                 let mut e = e.clone();
                 if let (true, Some(c)) = (e == CHECK_VIOLATED, &t.constraint) {

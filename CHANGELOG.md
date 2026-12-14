@@ -13,6 +13,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a foreign key that sets a DEFAULT
+
+### Converted
+- `fire_crab_exe`: ON DELETE / ON UPDATE SET DEFAULT. Its trigger
+  declares two variables `blr_column_name` (one `blr_domain_type_of`,
+  one `blr_domain_full`) and gives the full one the column's default
+  with `blr_init_variable` (`InitVariableNode::execute`): the default
+  is read when the relation's triggers are loaded - the column's own
+  `RDB$DEFAULT_VALUE`, else its domain's - and evaluated when the
+  trigger runs; a column of no default gives NULL. A child given the
+  key of the very parent that is going is refused by the engine
+  ("Foreign key references are present") and here.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  three SET DEFAULT pairs (a literal default, a domain's, none) and
+  three procedures: 121 requests, 120 agree (the one refusal is the
+  double division by zero); nineteen errors raised alike.
+
 ## 2026-12-14 — foreign keys that act
 
 ### Converted

@@ -207,9 +207,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             fires a relation's triggers (BEFORE / AFTER INSERT, UPDATE, DELETE, in sequence order, OLD
             and NEW, INSERTING / UPDATING / DELETING; a CHECK's system triggers run after the user's
             and raise the engine's error; a foreign key's action is its system trigger, run the
-            same way (CASCADE and SET NULL, on DELETE and on UPDATE, level under level; an error
+            same way (CASCADE, SET NULL and SET DEFAULT - the column's default or its domain's, a
+            literal - on DELETE and on UPDATE, level under level; an error
             names the system triggers it left, as the engine's stack trace does - a USER trigger
-            an error leaves is not named, it has a line and a column); SET DEFAULT,
+            an error leaves is not named, it has a line and a column);
             an external one, two of one sequence on one event, one that advances a generator, a key
             referred to together with a trigger after UPDATE or DELETE refuse);
             writes a relation with a unique index, a primary key and NOT NULL columns (a duplicate key
@@ -218,7 +219,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             string - refuses instead); a foreign key
             of one segment that only refuses (NO ACTION / RESTRICT) is kept on both sides - a child's key
             must be in the parent's index, a parent's key a child holds is not erased or changed - with
-            the engine's two errors; a key that sets a DEFAULT, of several segments, to its own relation, or one
+            the engine's two errors; a key of several segments, to its own relation, or one
             that two foreign keys refer to refuses; `apply_changes` writes a foreign key's index
             (`a_foreign_keys_index_is_written_as_the_engine_writes_it`); a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
