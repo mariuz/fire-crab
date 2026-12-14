@@ -210,9 +210,15 @@ each message it sends comes back as a line. The message layouts are the
 compiled `MessageNode`'s own `Format`, so nothing about alignment is
 restated on this side. `tests/live.rs` gives the same bytes - a
 procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
-messages: 87 of 88 requests agree whole - nine of them in the ERROR
-both raise, word for word - and the other one is a request the Rust
-executor refuses (a double division by zero under a handler). The first run
+messages: 177 of 179 requests agree whole (2026-12-15) - thirty-seven
+of them in the ERROR both raise, word for word - and the other two are
+requests the Rust executor refuses (an INSERT .. SELECT from the
+relation it stores into, and a relation read after a store into it was
+undone). Since the count of 88 the test took on CHECK constraints,
+foreign keys that act (CASCADE, SET NULL, SET DEFAULT, of several
+segments, a relation to itself), column defaults, identity columns,
+strings assigned to temporals, stores under an open cursor, and a
+double divided by zero. The first run
 of this test had three more refusals - procedures with `WHEN ANY DO` -
 and `blr_block` was converted from it; then the procedures that write.
 

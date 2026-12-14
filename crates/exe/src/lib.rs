@@ -582,6 +582,7 @@ pub enum Condition {
 /// two entries long. Any other error is not surfaced by a caller (it
 /// falls back to another route), so letting it through is safe.
 const CHECK_VIOLATED: &str = "check_constraint";
+const FLOAT_DIVIDE_BY_ZERO: &str = "arithmetic exception, numeric overflow, or string truncation -Floating-point divide by zero.  The code attempted to divide a floating-point value by zero.";
 
 pub fn is_runtime_error(e: &str) -> bool {
     matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range")
@@ -593,6 +594,7 @@ pub fn is_runtime_error(e: &str) -> bool {
         || e.starts_with("attempt to store duplicate value ")
         || e.starts_with("validation error for column ")
         || e.starts_with("Operation violates CHECK constraint ")
+        || e.starts_with(FLOAT_DIVIDE_BY_ZERO)
 }
 
 /// An assignment target.
@@ -10421,7 +10423,8 @@ impl<'a> Exec<'a> {
                         blr::ADD => a + b,
                         blr::SUBTRACT => a - b,
                         blr::MULTIPLY => a * b,
-                        blr::DIVIDE if b == 0.0 => return Err("double divide by zero unconverted".into()),
+                        // isc_arith_except, isc_exception_float_divide_by_zero
+                        blr::DIVIDE if b == 0.0 => return Err(FLOAT_DIVIDE_BY_ZERO.into()),
                         blr::DIVIDE => a / b,
                         _ => unreachable!("parse admitted the verb"),
                     };

@@ -822,14 +822,14 @@ refuse "RETURNS (R1 BIGINT) AS BEGIN FOR SELECT RANK(100000) WITHIN GROUP (ORDER
 
 # --- error handlers: blr_block + blr_error_handler. An error the
 #     block raises goes to WHEN ANY and the block is done; rows sent
-#     before it stay sent. A refusal is never caught: a double division
-#     by zero (not raised here as the engine raises it) still refuses
-#     under a handler, and so does a condition other than ANY ---
+#     before it stay sent. A double division by zero is the engine's
+#     error here too, and caught. A refusal is never caught: a condition
+#     other than ANY still refuses ---
 check "RETURNS (R1 INTEGER) AS BEGIN BEGIN R1 = 1 / 0; WHEN ANY DO R1 = -1; END SUSPEND; END"
 check "RETURNS (R1 INTEGER) AS BEGIN BEGIN R1 = 8 / 2; WHEN ANY DO R1 = -1; END SUSPEND; END"
 check "RETURNS (R1 INTEGER) AS BEGIN FOR SELECT ID FROM T INTO :R1 DO BEGIN BEGIN R1 = 12 / (R1 - 3); SUSPEND; WHEN ANY DO BEGIN R1 = -1; SUSPEND; END END END END"
 checkp "0" "(P1 INTEGER) RETURNS (R1 INTEGER) AS BEGIN BEGIN R1 = MOD(7, :P1); WHEN ANY DO R1 = -5; END SUSPEND; END"
-refuse "RETURNS (R1 DOUBLE PRECISION) AS BEGIN BEGIN R1 = 1.0e0 / 0; WHEN ANY DO R1 = -1; END SUSPEND; END"
+check "RETURNS (R1 DOUBLE PRECISION) AS BEGIN BEGIN R1 = 1.0e0 / 0; WHEN ANY DO R1 = -1; END SUSPEND; END"
 refuse "RETURNS (R1 INTEGER) AS BEGIN BEGIN R1 = 1 / 0; WHEN GDSCODE arith_except DO R1 = 3; END SUSPEND; END"
 
 exit $fail

@@ -543,6 +543,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
         ("P_EXC_FOR", "RETURNS (ID INTEGER, Q INTEGER) AS BEGIN FOR SELECT ID FROM T WHERE ID <= 6 ORDER BY ID INTO :ID DO BEGIN Q = 100 / (ID - 4); SUSPEND; WHEN ANY DO BEGIN Q = NULL; SUSPEND; END END END", vec![vec![]]),
         ("P_EXC_DBL", "(A INTEGER) RETURNS (F DOUBLE PRECISION) AS BEGIN F = 1.0e0 / A; SUSPEND; WHEN ANY DO BEGIN F = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
+        ("P_EXC_DBLU", "(A INTEGER) RETURNS (F DOUBLE PRECISION) AS BEGIN F = 2.5e0 / A; SUSPEND; END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_OVF", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 2147483647 + A; SUSPEND; WHEN ANY DO BEGIN R = -11; SUSPEND; END END", vec![vec!["0"], vec!["1"]]),
         ("P_EXC_CONV", "(S VARCHAR(10)) RETURNS (R INTEGER) AS BEGIN R = CAST(S AS INTEGER); SUSPEND; WHEN ANY DO BEGIN R = -12; SUSPEND; END END", vec![vec!["42"], vec!["4x"]]),
         ("P_JOIN", "(A INTEGER) RETURNS (X INTEGER, Y INTEGER) AS BEGIN FOR SELECT A.ID, B.ID FROM T A JOIN T B ON B.K = A.K AND B.ID > A.ID WHERE A.ID <= :A ORDER BY 1, 2 INTO :X, :Y DO SUSPEND; END", vec![vec!["5"]]),
@@ -625,14 +626,12 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     for r in &raised {
         eprintln!("  both raise: {}", r);
     }
-    // the three refusals known: a double division by zero, which this
-    // executor does not raise as the engine does - and so must not let a
-    // WHEN ANY handler answer for it; an INSERT .. SELECT from the
+    // the two refusals known: an INSERT .. SELECT from the
     // relation it stores into (the engine's cursor is lazy, this one is
     // not); a relation read after a store into it was undone (where the
     // next record lands is not followed past an undo). A new one is a
     // regression
-    assert_eq!(refused.len(), 3, "{:?}", refused);
+    assert_eq!(refused.len(), 2, "{:?}", refused);
     // and the writes that break a constraint leave BOTH with the engine's
     // error, word for word: a duplicate primary key stored, a NULL for
     // the key, an UPDATE colliding on its way, a duplicate in a unique
@@ -645,16 +644,17 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // named after it); a child whose default is the parent going; a
     // NULL given where the default would have done; five strings that
     // are no date, no time, or a date with a time
-    // ...and seven of keys of two segments, four of a tree's
-    assert_eq!(raised.len(), 36, "{:?}", raised);
+    // ...and seven of keys of two segments, four of a tree's; a double
+    // divided by zero
+    assert_eq!(raised.len(), 37, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_TM[") && r.contains("conversion error from string")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("\"AH_G\"") && r.ends_with("-At trigger \"PUBLIC\".\"CHECK_7\"\nAt trigger \"PUBLIC\".\"CHECK_6\"")).count(), 2, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.contains("Operation violates CHECK constraint")).count(), 6);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
-    assert!(refused.iter().all(|r| r.starts_with("P_EXC_DBL[\"0\"]") || r.starts_with("P_X_SELF[") || r.starts_with("P_X_DUP[\"7\"]")), "{:?}", refused);
-    assert!(requests >= 177 && messages >= 4780);
+    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_DUP[\"7\"]")), "{:?}", refused);
+    assert!(requests >= 179 && messages >= 4785);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

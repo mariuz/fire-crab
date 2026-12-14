@@ -13,6 +13,23 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a double divided by zero raises the engine's error
+
+### Converted
+- `fire_crab_exe`: a DOUBLE / FLOAT division by zero raises *arithmetic
+  exception, numeric overflow, or string truncation - Floating-point
+  divide by zero* (`isc_exception_float_divide_by_zero`), a runtime
+  error a WHEN ANY handler answers. It was the executor's oldest
+  refusal in the live comparison.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_EXC_DBL` (caught) agrees, `P_EXC_DBLU` (not caught) raises the
+  same words: 179 requests, 177 agree, 2 refuse (both of the store
+  under a cursor); thirty-seven errors raised alike.
+- `qa/exe-run-blr.sh`: the caught double division by zero was pinned as
+  a REFUSAL; it is now a check against the engine's answer (-1).
+
 ## 2026-12-15 — a store under an open cursor
 
 ### Converted

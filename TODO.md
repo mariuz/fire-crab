@@ -177,6 +177,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             `EXTRACT(MINUTE FROM LOCALTIME)`, one of 71 checks. Green three times alone right after. The
             two servers are asked a moment apart, so a minute that turns between the two answers reads
             as a difference - not looked into further; if it returns, ask again before calling it red.
+      - [ ] Two more gates went red ONCE in one sweep (2026-12-15, sweep 42) and were green three
+            times alone right after: `semchk` 2f (another attachment's DDL - the engine's own answer
+            carried a warning line) and `numericwhere` *param double miss* (no output where an empty
+            result was wanted). Both under the sweep's load; read the next red one of either.
       - [ ] a GTT's rows are still in the shared file, deleted when the LAST attachment detaches: two
             attachments at once see each other's committed PRESERVE ROWS, and a server killed mid-session
             leaves them. They want to be the attachment's own (the engine's `rel_instance_id` pages).
