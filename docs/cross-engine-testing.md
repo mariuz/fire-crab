@@ -305,11 +305,14 @@ stay) - the file is copied, `gfix -sweep` runs over one copy and
 `ods::gc::sweep` over the other, and the relation must lie the same:
 the same lines given up, the same counts, the same pages gone from the
 pointer page and free in the inventory, the same pages marked swept.
-Twelve kinds of garbage, each again under three indexes: 24 of 24. The
-indexed runs also measure what is NOT converted: the engine's sweep
-takes the index entries of the versions it collects (20826 left), Rust's
-leaves them (29300; every entry the engine kept is among them, and the
-rows read the same through each index).
+Twelve kinds of garbage, each again under three indexes (unique,
+plain, descending): 24 of 24. In the indexed runs the entries of every
+index are compared too - the sweep takes out the keys of the versions
+it collects that no version left still has - and are the same, 20826
+of them; the rows read the same through each index. What is NOT
+compared there is the page inventory: the engine merges an index page
+it has thinned into its sibling and gives it back (`garbage_collect`,
+btr.cpp), Rust leaves the page in the tree.
 
 It also runs the BLR fire-crab's own compiler makes of the procedure
 text in the engine: 71 runs, the same messages as the engine's BLR,

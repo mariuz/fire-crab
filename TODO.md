@@ -186,9 +186,11 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             writes a second time is rewritten where it lies (`dpm::rewrite` - `VIO_update_in_place`,
             `DPM_delete`, `PAG_release_pages`). The sweep's page work is the engine's too
             (`dpm::delete_version`, `backout`, `check_swept`: 24 of 24 swept files lie as `gfix -sweep`
-            leaves them). Next: the index entries of collected versions - the engine's sweep takes them
-            out (`IDX_garbage_collect`, `BTR_remove`, and the index pages that empty), Rust's leaves
-            them; then garbage collection between two requests; a record stored WITHOUT a known place and then
+            leaves them). The index entries of collected versions go too (`gc::IndexGc`,
+            `btw::remove_index_entry`) - for a user relation's plain indexes. Next: `garbage_collect`
+            (btr.cpp: a thinned index page merged into its sibling and released - Rust leaves it in
+            the tree, empty if need be); the entries of system relations and of expression and
+            partial indexes; then garbage collection between two requests; a record stored WITHOUT a known place and then
             changed still goes down in its last state only; the wire server's second UPDATE of a record
             in one transaction still makes a version where the engine rewrites; the wire server's INSERT, UPDATE and DELETE go through `ods::dpm` (`store_first`,
             `modify_first`, `erase_first` - nothing remembered between statements); DDL's catalog rows,

@@ -1059,6 +1059,93 @@ pub fn insert_index_entry_checked(
     }
 }
 
+/// `BTR_remove`, as far as the entry: the node (key, recno) taken out of
+/// its leaf. `Ok(false)` when the index holds no such node - nothing is
+/// inconsistent about that here (an entry is written once for a key
+/// several versions share).
+///
+/// The page is written again without the node, as [insert_index_entry]
+/// writes one with it. NOT converted: `garbage_collect` (btr.cpp) - a
+/// leaf left below the threshold is not merged into its left sibling,
+/// and one left empty stays in the tree, its terminator alone on it (a
+/// state the engine itself leaves when it cannot take the page out, and
+/// reads past).
+///
+/// Duplicates of a key are in record-number order except where the
+/// index is unique (`insert_node` puts a unique key's duplicate FIRST):
+/// the node is looked for where (key, recno) belongs, and failing that
+/// from the first node with the key onward.
+pub fn remove_index_entry(file: &mut crate::Image, page_size: usize, rel: u16, index_id: u8, key: &[u8], recno: u64, descending: bool) -> Result<bool, String> {
+    use std::cmp::Ordering;
+    let cmp = |k: &[u8], r: u64, n: &BtNode| if descending { node_cmp_desc(k, r, n) } else { node_cmp(k, r, n) };
+    let root_page = {
+        let irt = find_index_root(file, page_size, rel).ok_or("no index root")?;
+        let e = irt.entry(index_id).ok_or("no such index")?;
+        if e.root_page == 0 {
+            return Ok(false);
+        }
+        e.root_page
+    };
+    for from in [recno, 0] {
+        // the leaf where (key, from) belongs
+        let mut cur = root_page;
+        let mut hops = 0usize;
+        loop {
+            hops += 1;
+            if cur == 0 || hops > 1_000_000 {
+                return Err("index inconsistent (204)".into());
+            }
+            let bp = load_page(file, page_size, cur).ok_or("bad btree page")?;
+            let c = decode_content(&bp).ok_or("undecodable btree page")?;
+            if let Terminator::Bucket(t) = &c.term {
+                if cmp(key, from, t) != Ordering::Less {
+                    cur = c.sibling;
+                    continue;
+                }
+            }
+            if c.level == 0 {
+                break;
+            }
+            let mut child = c.nodes.first().ok_or("empty interior page")?.page;
+            for n in c.nodes.iter().skip(1) {
+                if cmp(key, from, n) == Ordering::Less {
+                    break;
+                }
+                child = n.page;
+            }
+            cur = child;
+        }
+        // ...and from there on while the key lasts
+        loop {
+            let bp = load_page(file, page_size, cur).ok_or("bad leaf page")?;
+            let mut c = decode_content(&bp).ok_or("undecodable leaf")?;
+            if let Some(i) = c.nodes.iter().position(|n| n.recno == recno && n.key == key) {
+                c.nodes.remove(i);
+                encode_page(file, page_size, cur, rel, index_id, &c).map_err(|_| "a leaf does not fit without a node it held".to_string())?;
+                return Ok(true);
+            }
+            // a node past the key: it is not further on
+            if c.nodes.iter().any(|n| n.key != key && cmp(key, u64::MAX, n) == Ordering::Less) {
+                break;
+            }
+            match &c.term {
+                Terminator::Bucket(t) if t.key == key || cmp(key, u64::MAX, t) != Ordering::Less => {
+                    hops += 1;
+                    if c.sibling == 0 || hops > 1_000_000 {
+                        break;
+                    }
+                    cur = c.sibling;
+                }
+                _ => break,
+            }
+        }
+        if from == 0 {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 /// Build index `index_id` of `rel` WHOLE from `sorted` (key, recno) pairs
 /// already in the tree's order - the engine's `fast_load` (btr.cpp): the
 /// leaves are filled in sequence, each closed with the next page's first
@@ -1288,6 +1375,45 @@ mod tests {
     /// wrong place, which fire-crab could still read back (it reads
     /// what it wrote) and the ENGINE could not - gfix called it index
     /// page errors.
+    /// An entry goes out of its leaf and nothing else does - found where
+    /// (key, recno) belongs, or, a unique index keeping its duplicates
+    /// in the order they came, from the first node with the key onward.
+    #[test]
+    fn an_entry_is_taken_out_of_its_leaf() {
+        const PS: usize = 4096;
+        let mut bytes = vec![0u8; PS * 3];
+        bytes[PS] = PageType::IndexRoot as u8;
+        bytes[PS + 16..PS + 18].copy_from_slice(&42u16.to_le_bytes()); // irt_relation
+        bytes[PS + 18..PS + 20].copy_from_slice(&1u16.to_le_bytes()); // irt_count
+        bytes[PS + 24 + 8..PS + 24 + 12].copy_from_slice(&2u32.to_le_bytes()); // irt_page_num
+        bytes[PS + 24 + 20] = crate::btr::IRT_NORMAL;
+        let mut f = crate::Image::from_bytes(&bytes, PS);
+        write_empty_root(&mut f, PS, 2, 42, 0, 0).unwrap();
+        for (k, r) in [(b"aa", 5u64), (b"ab", 9), (b"ab", 3), (b"ab", 7), (b"ac", 1)] {
+            insert_index_entry(&mut f, PS, 42, 0, k, r, false, false).unwrap();
+        }
+        let entries = |f: &crate::Image| crate::btr::walk_index_leaves(f, PS, 42, 0).unwrap();
+        assert_eq!(entries(&f).len(), 5);
+        assert_eq!(remove_index_entry(&mut f, PS, 42, 0, b"ab", 7, false), Ok(true));
+        assert_eq!(entries(&f), vec![(b"aa".to_vec(), 5), (b"ab".to_vec(), 3), (b"ab".to_vec(), 9), (b"ac".to_vec(), 1)]);
+        // not there: not the record, not the key
+        assert_eq!(remove_index_entry(&mut f, PS, 42, 0, b"ab", 7, false), Ok(false));
+        assert_eq!(remove_index_entry(&mut f, PS, 42, 0, b"a", 5, false), Ok(false));
+        assert_eq!(entries(&f).len(), 4);
+        // duplicates out of record-number order, as a unique index has them
+        let bp = load_page(&f, PS, 2).unwrap();
+        let mut c = decode_content(&bp).unwrap();
+        c.nodes.swap(1, 2);
+        encode_page(&mut f, PS, 2, 42, 0, &c).unwrap();
+        assert_eq!(remove_index_entry(&mut f, PS, 42, 0, b"ab", 3, false), Ok(true));
+        assert_eq!(entries(&f), vec![(b"aa".to_vec(), 5), (b"ab".to_vec(), 9), (b"ac".to_vec(), 1)]);
+        // the last ones: the leaf stays, its terminator alone on it
+        for (k, r) in [(b"aa", 5u64), (b"ab", 9), (b"ac", 1)] {
+            assert_eq!(remove_index_entry(&mut f, PS, 42, 0, k, r, false), Ok(true));
+        }
+        assert!(entries(&f).is_empty());
+    }
+
     #[test]
     fn a_descending_prefix_sorts_after_the_key_it_prefixes() {
         let node = |k: &[u8]| BtNode { key: k.to_vec(), recno: 0, page: 0 };

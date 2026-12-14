@@ -206,6 +206,8 @@ mod tests {
 /// What one sweep did, for the trace and the gate's teeth.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SweepOutcome {
+    /// index entries of collected versions taken out (`IDX_garbage_collect`)
+    pub index_entries_removed: u64,
     pub relations_swept: usize,
     /// always 0 since blob-aware sweeping: kept for the trace's shape
     /// (blob-bearing relations used to be left whole)
@@ -717,6 +719,139 @@ fn blob_ids_of(
     )
 }
 
+/// `IDX_garbage_collect` for the sweep: the indexes of one relation whose
+/// keys can be built here from a version's image - plain ones (no
+/// expression, no condition) in their settled state, of a user relation.
+struct IndexGc {
+    /// (index id, (field, itype) per segment, descending)
+    indexes: Vec<(u8, Vec<(u16, u16)>, bool)>,
+    formats: Vec<(u8, Vec<crate::format::Descriptor>)>,
+    recs: u64,
+}
+
+/// What is happening to a record's versions, which decides the keys
+/// that go and the ones that hold them back.
+#[derive(Clone, Copy, PartialEq)]
+enum Going {
+    /// the record whole - a rolled-back insert, an expunged delete
+    Record,
+    /// everything behind the newest version (`purge`): that one stays
+    Behind,
+    /// the newest version (`VIO_backout`): everything behind it stays
+    Newest,
+}
+
+impl IndexGc {
+    fn of(file: &crate::Image, page_size: usize, rel: u16) -> Option<IndexGc> {
+        if rel < 128 {
+            return None;
+        }
+        let irt = crate::btr::find_index_root(file, page_size, rel)?;
+        let plain = crate::btw::IRT_UNIQUE | crate::btw::IRT_DESCENDING | crate::btw::IRT_FOREIGN | crate::btw::IRT_PRIMARY;
+        let mut indexes = Vec::new();
+        for e in irt.entries() {
+            if e.root_page == 0 || e.state != crate::btr::IRT_NORMAL || e.flags & !plain != 0 || e.key_count == 0 {
+                continue;
+            }
+            let Some((segs, _)) = crate::btw::index_segments(file, page_size, rel, e.id, e.key_count as usize) else { continue };
+            indexes.push((e.id, segs, e.flags & crate::btw::IRT_DESCENDING != 0));
+        }
+        if indexes.is_empty() {
+            return None;
+        }
+        Some(IndexGc { indexes, formats: crate::relation_formats(file, page_size, rel), recs: crate::format::max_recs_per_dp(page_size) })
+    }
+
+    /// A version's key in one index; `None` when it cannot be built -
+    /// an unknown format, a segment the format does not hold, a value
+    /// that does not key.
+    fn key(&self, index: usize, image: &[u8], format: u8) -> Option<Vec<u8>> {
+        let (_, segs, descending) = &self.indexes[index];
+        let descs = &self.formats.iter().find(|(n, _)| *n == format)?.1;
+        let values = crate::format::decode_record(image, descs);
+        let mut key_segs = Vec::with_capacity(segs.len());
+        for (field, itype) in segs {
+            let d = descs.get(*field as usize)?;
+            key_segs.push(crate::btw::KeySeg { itype: *itype, value: values.get(*field as usize)?, scale: d.scale, charset: crate::intl::charset_id(d.sub_type) });
+        }
+        crate::btw::build_index_key(&key_segs, *descending).map(|(k, _)| k)
+    }
+
+    /// Take out the entries of the keys that go with no version left to
+    /// hold them. Read BEFORE the page work, off the chain as it stands.
+    /// Whatever cannot be read or keyed leaves its entries where they
+    /// are: an entry too many is garbage, one too few is a record an
+    /// index no longer finds.
+    fn collect(&self, file: &mut crate::Image, page_size: usize, rel: u16, dp_no: u32, slot: u16, what: Going) -> u64 {
+        let Some(chain) = chain_members(file, page_size, dp_no, slot) else { return 0 };
+        let Some(head) = chain.first() else { return 0 };
+        let version = |m: &Member| crate::page_at(file, page_size, m.page).and_then(DataPage::decode).and_then(|d| d.record(m.slot).map(|r| r.clone()));
+        let Some(head_hdr) = version(head) else { return 0 };
+        let head_image = if head.flags & flags::DELETED != 0 {
+            Vec::new()
+        } else {
+            match crate::data::assembled_image(file, page_size, &head_hdr) {
+                Some(i) => i,
+                None => return 0,
+            }
+        };
+        let Some(behind) = chain_images(file, page_size, &chain[1..], head.flags, head_image.clone()) else { return 0 };
+        // (image, format), a deleted stub holding none
+        let mut versions: Vec<(Vec<u8>, u8)> = Vec::new();
+        let mut is_head: Vec<bool> = Vec::new();
+        if head.flags & flags::DELETED == 0 {
+            versions.push((head_image, head_hdr.format));
+            is_head.push(true);
+        }
+        for (m, image) in chain[1..].iter().zip(behind) {
+            if m.flags & flags::DELETED != 0 {
+                continue;
+            }
+            let Some(h) = version(m) else { return 0 };
+            versions.push((image, h.format));
+            is_head.push(false);
+        }
+        let sequence = match crate::page_at(file, page_size, dp_no) {
+            Some(p) => crate::u32_at(p, 16) as u64,
+            None => return 0,
+        };
+        let recno = sequence * self.recs + slot as u64;
+        let goes = |head: bool| match what {
+            Going::Record => true,
+            Going::Behind => !head,
+            Going::Newest => head,
+        };
+        let mut removed = 0;
+        for index in 0..self.indexes.len() {
+            let (mut going, mut staying): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
+            let mut blind = false;
+            for ((image, format), &head) in versions.iter().zip(&is_head) {
+                match (self.key(index, image, *format), goes(head)) {
+                    (Some(k), true) => going.push(k),
+                    (Some(k), false) => staying.push(k),
+                    (None, true) => {}
+                    // a version that stays and cannot be keyed: nothing
+                    // may be taken from under it
+                    (None, false) => blind = true,
+                }
+            }
+            if blind {
+                continue;
+            }
+            going.sort();
+            going.dedup();
+            going.retain(|k| !staying.contains(k));
+            let (id, _, descending) = &self.indexes[index];
+            for k in going {
+                if crate::btw::remove_index_entry(file, page_size, rel, *id, &k, recno, *descending) == Ok(true) {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+}
+
 /// Every relation with a pointer page, straight off the pages - the
 /// same catalog-free reading `relation_data_pages` does.
 fn relations_of(file: &crate::Image, page_size: usize) -> Vec<u16> {
@@ -736,7 +871,9 @@ fn relations_of(file: &crate::Image, page_size: usize) -> Vec<u16> {
 /// `check_swept` as each data page is left - so a swept relation lies as
 /// `gfix -sweep` leaves it (`tests/live.rs`,
 /// `a_sweep_leaves_what_the_engines_sweep_leaves`). The index entries of
-/// the versions collected are NOT taken out (`IDX_garbage_collect`).
+/// the versions collected go with them ([IndexGc], `IDX_garbage_collect`)
+/// for a user relation's plain indexes; a system relation's, and an
+/// expression or partial index's, stay.
 ///
 /// `is_held` answers whether an ACTIVE transaction
 /// still belongs to a living attachment (the lock table's question);
@@ -762,6 +899,10 @@ pub fn sweep(
         // takes it (`DPM_delete` - the page's count, its full mark, an
         // emptied page out of the relation and back in the inventory)
         let mut hints = crate::dpm::Hints::default();
+        let index_gc = IndexGc::of(file, page_size, rel);
+        let mut unkey = |file: &mut crate::Image, dp_no: u32, slot: u16, what: Going| {
+            index_gc.as_ref().map_or(0, |g| g.collect(file, page_size, rel, dp_no, slot, what))
+        };
         // a relation with NO blob slots sweeps the fast way - no image
         // decoding, exactly the pre-blob-aware behavior (this is every
         // ordinary table, and the synthetic files unit tests build)
@@ -853,6 +994,7 @@ pub fn sweep(
                                     };
                                     ids
                                 };
+                                out.index_entries_removed += unkey(file, dp_no, slot, Going::Record);
                                 crate::dpm::delete_version(file, page_size, rel, dp_no, slot, &mut hints)?;
                                 for (brel, num) in going {
                                     if free_blob(file, page_size, brel, num) {
@@ -1036,6 +1178,7 @@ pub fn sweep(
                             // version takes the record's line, where it
                             // lies if the two share a page, brought
                             // forward if not
+                            out.index_entries_removed += unkey(file, dp_no, slot, Going::Newest);
                             crate::dpm::backout(file, page_size, rel, dp_no, slot, &image, &mut hints)?;
                             for (brel, num) in dead_going {
                                 if free_blob(file, page_size, brel, num) {
@@ -1089,6 +1232,7 @@ pub fn sweep(
                                     out.chains_skipped += 1;
                                     continue 'heads;
                                 };
+                                out.index_entries_removed += unkey(file, dp_no, slot, Going::Record);
                                 for m in &chain {
                                     crate::dpm::delete_version(file, page_size, rel, m.page, m.slot, &mut hints)?;
                                 }
@@ -1150,6 +1294,7 @@ pub fn sweep(
                                     out.chains_skipped += 1;
                                     continue 'heads;
                                 };
+                                out.index_entries_removed += unkey(file, dp_no, slot, Going::Behind);
                                 for m in &chain {
                                     crate::dpm::delete_version(file, page_size, rel, m.page, m.slot, &mut hints)?;
                                 }

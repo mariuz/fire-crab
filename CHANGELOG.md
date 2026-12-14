@@ -13,6 +13,28 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a sweep takes the index entries of what it collects
+
+### Converted
+- `ods::btw::remove_index_entry` - `BTR_remove` as far as the node: the
+  entry (key, record number) out of its leaf, looked for where it
+  belongs and, a unique index keeping duplicates in the order they
+  came, from the first node with the key onward. `garbage_collect`
+  (a thinned page merged into its sibling and released) is not
+  converted: the page stays in the tree.
+- `ods::gc::IndexGc` - `IDX_garbage_collect` for the sweep: the keys of
+  the versions going (a rolled-back insert, an expunged record, the
+  versions behind a purged one, a backed-out newest version) less the
+  keys of the versions staying, per index, taken out before the page
+  work. User relations' plain indexes in their settled state; anything
+  that cannot be read or keyed leaves its entries.
+
+### Tests
+- `a_sweep_leaves_what_the_engines_sweep_leaves`: the indexed runs now
+  require the same entries in all three indexes - 20826 left by either
+  sweep (Rust's left 29300 before).
+- `btw::tests::an_entry_is_taken_out_of_its_leaf`.
+
 ## 2026-12-14 — the sweep's page work is the engine's
 
 ### Converted

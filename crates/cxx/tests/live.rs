@@ -768,7 +768,8 @@ fn a_sweep_leaves_what_the_engines_sweep_leaves() {
         let (mut theirs, mut ours) = (layout(&by_engine, rel), layout(&by_rust, rel));
         if indexed {
             // (the inventory is not compared where there are indexes: the
-            // engine's sweep empties index pages too, and gives them back)
+            // engine's sweep merges the index pages it thins out and
+            // gives them back - `garbage_collect`, btr.cpp, not converted)
             theirs.retain(|l| !l.starts_with("pip "));
             ours.retain(|l| !l.starts_with("pip "));
         }
@@ -789,16 +790,15 @@ fn a_sweep_leaves_what_the_engines_sweep_leaves() {
         }
         alike += same as usize;
         if indexed {
-            // THE INDEX ENTRIES of the versions collected: the engine's
-            // sweep takes them out (`IDX_garbage_collect`), Rust's leaves
-            // them - every entry the engine kept is in Rust's file, and
-            // the rest point at nothing a reader takes for a record
+            // THE INDEX ENTRIES of the versions collected go with them
+            // (`IDX_garbage_collect`): the keys no version left still
+            // has, the same in both files
             let (a, pa) = image(&by_engine);
             let (b, pb) = image(&by_rust);
             for id in 0..3u8 {
                 let (x, y) = (ods::btr::walk_index_leaves(&a, pa, rel, id).expect("the engine's index"), ods::btr::walk_index_leaves(&b, pb, rel, id).expect("rust's index"));
-                let mut it = y.iter();
-                assert!(x.iter().all(|e| it.any(|f| f == e)), "{}: index {}: an entry the engine kept is not in rust's file", name, id);
+                let d = x.iter().zip(y.iter()).position(|(p, q)| p != q);
+                assert!(x == y, "{}: index {} holds {} entries in the engine's file, {} in rust's; first difference at {:?}: {:?} / {:?}", name, id, x.len(), y.len(), d, d.map(|i| &x[i]), d.map(|i| &y[i]));
                 left_by_engine += x.len();
                 left_by_rust += y.len();
             }
