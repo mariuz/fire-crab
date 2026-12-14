@@ -574,6 +574,7 @@ pub fn is_runtime_error(e: &str) -> bool {
         || e.starts_with("MOD by zero")
         // a write's (execute_writing; no reading request raises them)
         || e.starts_with("violation of PRIMARY or UNIQUE KEY constraint ")
+        || e.starts_with("violation of FOREIGN KEY constraint ")
         || e.starts_with("attempt to store duplicate value ")
         || e.starts_with("validation error for column ")
 }
@@ -5150,9 +5151,9 @@ pub struct Change {
 /// The image is the one the request ran against (its record numbers are
 /// the changes' own). The relation's indexes get their entries as the
 /// engine's `IDX_store` / `IDX_modify` make them; a relation with a
-/// foreign key's, a computed or a partial index refuses. A unique
-/// index is NOT checked here: the list is a request's that ran through
-/// [execute_writing], which refuses a duplicate key as it is written. On an error the image is left part-written -
+/// foreign key's, a computed or a partial index refuses. A unique index
+/// is NOT checked here: the list is a request's that ran through
+/// [execute_writing], which raises a duplicate key as it is written. On an error the image is left part-written -
 /// work on a copy.
 pub fn apply_changes(
     file: &mut fire_crab_ods::Image,
@@ -5176,7 +5177,13 @@ pub fn apply_changes(
             .into_iter()
             .max_by_key(|(n, _)| *n)
             .ok_or("relation has no format")?;
-        indexes.insert(rel, plain_indexes(file, page_size, rel, &descs).map_err(|e| format!("relation {}: {}", c.relation, e))?);
+        let kept = plain_indexes(file, page_size, rel, &descs).map_err(|e| format!("relation {}: {}", c.relation, e))?;
+        // (a foreign key's entries would go down like any index's, but no
+        // file with them has been held against the engine's yet)
+        if kept.iter().any(|ix| ix.foreign) {
+            return Err(format!("relation {}: a foreign key's index - its changes are not applied", c.relation));
+        }
+        indexes.insert(rel, kept);
         shapes.insert(c.relation.clone(), (rel, no, descs));
     }
     // ONE VERSION A RECORD: a record the request changed twice (updated,
@@ -5306,6 +5313,7 @@ pub fn apply_changes(
 }
 
 /// An index [apply_changes] keeps: plain segments over stored fields.
+#[derive(Clone)]
 struct PlainIndex {
     id: u8,
     segs: Vec<(usize, u16, i8, u8)>,
@@ -5313,6 +5321,31 @@ struct PlainIndex {
     /// a unique index or a primary key's: the writer of the change list
     /// ([Exec::unique_check]) has seen to it that no key is there twice
     unique: bool,
+    /// a foreign key's: the writer has seen to it that its key is in the
+    /// index it refers to
+    foreign: bool,
+}
+
+/// A foreign key of a relation being written: its key must be in the
+/// index of the relation it refers to.
+struct ForeignKey {
+    ix: PlainIndex,
+    constraint: String,
+    parent: String,
+    parent_rel: u16,
+    parent_ix: PlainIndex,
+}
+
+/// A foreign key of ANOTHER relation that refers to a key of the one
+/// being written: a key it holds is not erased or changed.
+struct Referred {
+    /// the unique index of this relation it refers to
+    ix: u8,
+    constraint: String,
+    child: String,
+    child_rel: u16,
+    child_quoted: String,
+    child_ix: PlainIndex,
 }
 
 impl PlainIndex {
@@ -5355,8 +5388,8 @@ fn plain_indexes(file: &fire_crab_ods::Image, page_size: usize, rel: u16, descs:
             return Err(format!("index {} is being made or dropped (root {}, state {}) - its changes are not applied", e.id, e.root_page, e.state));
         }
         let (segs, flags) = btw::index_segments(file, page_size, rel, e.id, e.key_count as usize).ok_or("an index without segments")?;
-        if flags & (btw::IRT_FOREIGN | btw::IRT_EXPRESSION | btw::IRT_CONDITION) != 0 {
-            return Err(format!("index {} is a foreign key's, computed or partial - its changes are not applied", e.id));
+        if flags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) != 0 {
+            return Err(format!("index {} is computed or partial - its changes are not applied", e.id));
         }
         let mut s = Vec::new();
         for (field, itype) in segs {
@@ -5377,6 +5410,7 @@ fn plain_indexes(file: &fire_crab_ods::Image, page_size: usize, rel: u16, descs:
             segs: s,
             descending: flags & btw::IRT_DESCENDING != 0,
             unique: flags & (btw::IRT_UNIQUE | btw::IRT_PRIMARY) != 0,
+            foreign: flags & btw::IRT_FOREIGN != 0,
         });
     }
     Ok(out)
@@ -5402,6 +5436,8 @@ struct Writable {
     /// the field ids that take no NULL
     not_null: Vec<usize>,
     unique: Vec<PlainIndex>,
+    foreign: Vec<ForeignKey>,
+    referred: Vec<Referred>,
     /// the relation as an error names it: `"SCHEMA"."NAME"`
     quoted: String,
     /// field id -> (column name, a CHAR - its pad is not part of a key's text)
@@ -7815,6 +7851,23 @@ impl<'a> Exec<'a> {
         before: Option<&[Value]>,
         after: Option<&[Value]>,
     ) -> Result<(), String> {
+        let done = self.constraints_of(rel, relation, w, before, after);
+        if done.is_err() {
+            // the record is not written: what was counted for it on the
+            // way is counted again from the relation
+            self.keys.clear();
+        }
+        done
+    }
+
+    fn constraints_of(
+        &mut self,
+        rel: u16,
+        relation: &str,
+        w: &Writable,
+        before: Option<&[Value]>,
+        after: Option<&[Value]>,
+    ) -> Result<(), String> {
         if let Some(row) = after {
             // (the first such column, as the engine's validation walks them)
             let mut nulls: Vec<usize> =
@@ -7825,21 +7878,12 @@ impl<'a> Exec<'a> {
                 return Err(format!("validation error for column {}.\"{}\", value \"*** null ***\"", w.quoted, name));
             }
         }
-        for ix in &w.unique {
-            if !self.keys.contains_key(&(rel, ix.id)) {
-                // every key in use, counted
-                let was = std::mem::replace(&mut self.write_scan, true);
-                let rows = self.scan_relation(relation);
-                self.write_scan = was;
-                let mut set: std::collections::HashMap<Vec<u8>, u32> = Default::default();
-                for h in rows? {
-                    let (key, nulls) = ix.key_nulls(&h.row).map_err(|e| format!("{} unconverted", e))?;
-                    if !nulls {
-                        *set.entry(key).or_default() += 1;
-                    }
-                }
-                self.keys.insert((rel, ix.id), set);
-            }
+        // IDX_store / IDX_modify: the indexes in their order
+        let mut tracked: Vec<(&PlainIndex, Option<&ForeignKey>)> =
+            w.unique.iter().map(|ix| (ix, None)).chain(w.foreign.iter().map(|f| (&f.ix, Some(f)))).collect();
+        tracked.sort_by_key(|t| t.0.id);
+        for (ix, fk) in tracked {
+            self.key_map(rel, relation, ix)?;
             let key_of = |row: Option<&[Value]>| -> Result<Option<Vec<u8>>, String> {
                 match row {
                     None => Ok(None),
@@ -7850,8 +7894,21 @@ impl<'a> Exec<'a> {
             if old == new {
                 continue;
             }
+            if let (Some(f), Some(k)) = (fk, &new) {
+                // check_partner_index: the key is in the index referred to
+                self.key_map(f.parent_rel, &f.parent, &f.parent_ix)?;
+                if !self.keys[&(f.parent_rel, f.parent_ix.id)].contains_key(k) {
+                    let key = w
+                        .print_key(ix, after.expect("a new key has a record"))
+                        .ok_or("a foreign key whose value is not printed as the engine prints it - unconverted")?;
+                    return Err(format!(
+                        "violation of FOREIGN KEY constraint \"{}\" on table {} -Foreign key reference target does not exist -Problematic key value is {}",
+                        f.constraint, w.quoted, key
+                    ));
+                }
+            }
             let set = self.keys.get_mut(&(rel, ix.id)).expect("just made");
-            if let Some(k) = &new {
+            if let (true, Some(k)) = (ix.unique, &new) {
                 if set.get(k).copied().unwrap_or(0) > 0 {
                     // ERR_duplicate_error (btr.cpp)
                     let key = w
@@ -7881,6 +7938,30 @@ impl<'a> Exec<'a> {
             }
             if let Some(k) = new {
                 *set.entry(k).or_default() += 1;
+            }
+        }
+        // IDX_erase / IDX_modify_check_constraints: a key that goes -
+        // erased, or changed - is one no foreign key holds
+        if let Some(org) = before {
+            for r in &w.referred {
+                let ix = w.unique.iter().find(|ix| ix.id == r.ix).ok_or("a referred key without its index unconverted")?;
+                let key_of = |row: &[Value]| ix.key_nulls(row).map(|(k, nulls)| (!nulls).then_some(k)).map_err(|e| format!("{} unconverted", e));
+                let old = key_of(org)?;
+                let new = match after {
+                    Some(row) => key_of(row)?,
+                    None => None,
+                };
+                let Some(k) = old.filter(|k| after.is_none() || Some(k) != new.as_ref()) else { continue };
+                self.key_map(r.child_rel, &r.child, &r.child_ix)?;
+                if self.keys[&(r.child_rel, r.child_ix.id)].get(&k).copied().unwrap_or(0) > 0 {
+                    let key = w
+                        .print_key(ix, org)
+                        .ok_or("a referred key whose value is not printed as the engine prints it - unconverted")?;
+                    return Err(format!(
+                        "violation of FOREIGN KEY constraint \"{}\" on table {} -Foreign key references are present for the record -Problematic key value is {}",
+                        r.constraint, r.child_quoted, key
+                    ));
+                }
             }
         }
         Ok(())
@@ -8012,22 +8093,6 @@ impl<'a> Exec<'a> {
             return no("a trigger or a CHECK");
         }
         let (ic, rows) = self.catalog("RDB$INDICES")?;
-        // a foreign key - or a key some foreign key refers to: a change
-        // would have to look at the other relation
-        let mine: Vec<String> = rows
-            .iter()
-            .filter(|r| named(r.get(ic("RDB$RELATION_NAME")), relation))
-            .filter_map(|r| match r.get(ic("RDB$INDEX_NAME")) {
-                Some(Value::Text(t)) => Some(t.trim_end().to_string()),
-                _ => None,
-            })
-            .collect();
-        if rows.iter().any(|r| match r.get(ic("RDB$FOREIGN_KEY")) {
-            Some(Value::Text(t)) => named(r.get(ic("RDB$RELATION_NAME")), relation) || mine.iter().any(|m| m == t.trim_end()),
-            _ => false,
-        }) {
-            return no("a foreign key, or a key one refers to,");
-        }
         let (fc, rows) = self.catalog("RDB$RELATION_FIELDS")?;
         let mut sources = Vec::new();
         let mut plain_store = true;
@@ -8099,10 +8164,12 @@ impl<'a> Exec<'a> {
             })
             .collect();
         // the unique indexes, whose keys every write is checked against
-        let unique: Vec<PlainIndex> = match plain_indexes(self.file, self.page_size, rel, descs) {
-            Ok(v) => v.into_iter().filter(|ix| ix.unique).collect(),
+        let all: Vec<PlainIndex> = match plain_indexes(self.file, self.page_size, rel, descs) {
+            Ok(v) => v,
             Err(e) => return Err(format!("a write to a relation whose {} unconverted", e)),
         };
+        let unique: Vec<PlainIndex> = all.iter().filter(|ix| ix.unique).cloned().collect();
+        let (foreign, referred) = self.foreign_keys(relation, rel, &all)?;
         // what an error names
         let columns = relation_columns(self.file, self.page_size, relation)
             .iter()
@@ -8133,13 +8200,136 @@ impl<'a> Exec<'a> {
                 .and_then(|r| text(r.get(cc("RDB$CONSTRAINT_NAME"))));
             index_names.push((ix.id, format!("\"{}\".\"{}\"", schema, name), constraint));
         }
-        let w = std::rc::Rc::new(Writable { slots, plain_store, not_null, unique, quoted, columns, index_names });
+        let w = std::rc::Rc::new(Writable { slots, plain_store, not_null, unique, foreign, referred, quoted, columns, index_names });
         self.writable.insert(relation.to_string(), w.clone());
         Ok(w)
     }
 
     /// A system relation's rows with a name -> field id lookup (a name
     /// the relation does not have answers an id no row reaches).
+    /// The foreign keys a write to `relation` has to keep: its own
+    /// ([ForeignKey]) and the ones that refer to its keys ([Referred]).
+    /// What `check_foreign_key` / `check_partner_index` (idx.cpp) do for
+    /// one plain segment and a rule that does nothing (NO ACTION,
+    /// RESTRICT - any other is a trigger's work); the rest refuses: a key
+    /// of several segments (a NULL in one), a relation that refers to
+    /// itself, a key more than one foreign key refers to (the engine asks
+    /// ONE of them - `idx_foreign_dep` - and which is its catalog's
+    /// business).
+    fn foreign_keys(&mut self, relation: &str, rel: u16, all: &[PlainIndex]) -> Result<(Vec<ForeignKey>, Vec<Referred>), String> {
+        let no = |what: &str| Err(format!("a write to a relation with {} unconverted", what));
+        let text = |v: Option<&Value>| match v {
+            Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+            _ => None,
+        };
+        let (ic, indices) = self.catalog("RDB$INDICES")?;
+        // (index name, relation name, index id, the key it refers to)
+        let rows: Vec<(String, String, u8, Option<String>)> = indices
+            .iter()
+            .filter_map(|r| {
+                let id = match r.get(ic("RDB$INDEX_ID")) {
+                    Some(Value::Int(i)) if *i >= 1 => (*i - 1) as u8,
+                    _ => return None,
+                };
+                Some((text(r.get(ic("RDB$INDEX_NAME")))?, text(r.get(ic("RDB$RELATION_NAME")))?, id, text(r.get(ic("RDB$FOREIGN_KEY")))))
+            })
+            .collect();
+        let touches = |r: &(String, String, u8, Option<String>)| {
+            r.3.as_ref().is_some_and(|target| r.1 == relation || rows.iter().any(|t| t.0 == *target && t.1 == relation))
+        };
+        if !rows.iter().any(touches) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let (cc, constraints) = self.catalog("RDB$RELATION_CONSTRAINTS")?;
+        let (rc, rules) = self.catalog("RDB$REF_CONSTRAINTS")?;
+        let (lc, relations) = self.catalog("RDB$RELATIONS")?;
+        let mut other = |me: &mut Self, name: &str, id: u8| -> Result<(u16, PlainIndex, String), String> {
+            let other_rel = resolve_relation(me.file, me.page_size, name).ok_or_else(|| format!("relation {} not found", name))?;
+            let formats = relation_or_system_formats(me.file, me.page_size, other_rel, name);
+            let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("relation has no format")?;
+            let ix = plain_indexes(me.file, me.page_size, other_rel, descs)
+                .map_err(|e| format!("a foreign key over a relation whose {} unconverted", e))?
+                .into_iter()
+                .find(|ix| ix.id == id)
+                .ok_or("a foreign key's other index is not there - unconverted")?;
+            let schema = relations
+                .iter()
+                .find(|r| matches!(r.get(lc("RDB$RELATION_NAME")), Some(Value::Text(t)) if t.trim_end() == name))
+                .and_then(|r| text(r.get(lc("RDB$SCHEMA_NAME"))))
+                .ok_or("a relation of no schema unconverted")?;
+            Ok((other_rel, ix, format!("\"{}\".\"{}\"", schema, name)))
+        };
+        let (mut foreign, mut referred) = (Vec::new(), Vec::new());
+        for r in rows.iter().filter(|r| touches(r)) {
+            let target = rows.iter().find(|t| Some(&t.0) == r.3.as_ref()).ok_or("a foreign key to no index unconverted")?;
+            if r.1 == target.1 {
+                return no("a foreign key to itself");
+            }
+            let Some(constraint) = constraints
+                .iter()
+                .find(|c| matches!(c.get(cc("RDB$INDEX_NAME")), Some(Value::Text(t)) if t.trim_end() == r.0))
+                .and_then(|c| text(c.get(cc("RDB$CONSTRAINT_NAME"))))
+            else {
+                return no("a foreign key of no constraint");
+            };
+            let quiet = |v: Option<&Value>| matches!(text(v).as_deref(), Some("RESTRICT") | Some("NO ACTION"));
+            let Some(rule) = rules
+                .iter()
+                .find(|c| matches!(c.get(rc("RDB$CONSTRAINT_NAME")), Some(Value::Text(t)) if t.trim_end() == constraint))
+            else {
+                return no("a foreign key of no rule");
+            };
+            if !quiet(rule.get(rc("RDB$UPDATE_RULE"))) || !quiet(rule.get(rc("RDB$DELETE_RULE"))) {
+                return no("a foreign key that acts (CASCADE, SET NULL, SET DEFAULT)");
+            }
+            let alike = |a: &PlainIndex, b: &PlainIndex| {
+                a.segs.len() == 1 && b.segs.len() == 1 && a.descending == b.descending && a.segs[0].1 == b.segs[0].1 && a.segs[0].2 == b.segs[0].2
+            };
+            if r.1 == relation {
+                // mine, to another relation's key
+                let ix = all.iter().find(|ix| ix.id == r.2).ok_or("a foreign key without its index unconverted")?.clone();
+                let (parent_rel, parent_ix, _) = other(self, &target.1, target.2)?;
+                if !alike(&ix, &parent_ix) {
+                    return no("a foreign key of several segments, or keyed unlike its target,");
+                }
+                foreign.push(ForeignKey { ix, constraint, parent: target.1.clone(), parent_rel, parent_ix });
+            } else {
+                // another relation's, to a key of mine
+                if referred.iter().any(|x: &Referred| x.ix == target.2) {
+                    return no("a key more than one foreign key refers to");
+                }
+                let mine = all.iter().find(|ix| ix.id == target.2).ok_or("a referred key without its index unconverted")?;
+                let (child_rel, child_ix, child_quoted) = other(self, &r.1, r.2)?;
+                if !alike(mine, &child_ix) {
+                    return no("a key referred to by several segments, or keyed unlike the foreign key,");
+                }
+                referred.push(Referred { ix: target.2, constraint, child: r.1.clone(), child_rel, child_quoted, child_ix });
+            }
+        }
+        let _ = rel;
+        Ok((foreign, referred))
+    }
+
+    /// The keys in use in an index, counted, as the request sees the
+    /// relation now - made once and kept current by [Exec::constraints].
+    fn key_map(&mut self, rel: u16, relation: &str, ix: &PlainIndex) -> Result<(), String> {
+        if self.keys.contains_key(&(rel, ix.id)) {
+            return Ok(());
+        }
+        let was = std::mem::replace(&mut self.write_scan, true);
+        let rows = self.scan_relation(relation);
+        self.write_scan = was;
+        let mut set: std::collections::HashMap<Vec<u8>, u32> = Default::default();
+        for h in rows? {
+            let (key, nulls) = ix.key_nulls(&h.row).map_err(|e| format!("{} unconverted", e))?;
+            if !nulls {
+                *set.entry(key).or_default() += 1;
+            }
+        }
+        self.keys.insert((rel, ix.id), set);
+        Ok(())
+    }
+
     fn catalog(&mut self, name: &str) -> Result<(impl Fn(&str) -> usize, Vec<Vec<Value>>), String> {
         let cols = relation_columns(self.file, self.page_size, name);
         let rows = self.scan_relation(name)?.into_iter().map(|h| h.row).collect();

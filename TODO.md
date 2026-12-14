@@ -177,7 +177,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             writes a relation with a unique index, a primary key and NOT NULL columns (a duplicate key
             and a NULL are detected as each record is written and raise the engine's error, in its words,
             which a WHEN ANY answers; a key of a type `print_key` is not converted for - not a number or a
-            string - refuses instead); a foreign key, or a key one refers to, refuses; a write under an open
+            string - refuses instead); a foreign key
+            of one segment that only refuses (NO ACTION / RESTRICT) is kept on both sides - a child's key
+            must be in the parent's index, a parent's key a child holds is not erased or changed - with
+            the engine's two errors; a key that acts, of several segments, to its own relation, or one
+            that two foreign keys refer to refuses; `apply_changes` still refuses a relation with a
+            foreign key's index (no file with its entries has been compared with the engine's); a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
             INSERT .. SELECT; relations with NOT NULL / keys / triggers / defaults; then a caller - the
             wire server - serving a writing procedure through this route.

@@ -341,6 +341,11 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     eng.exec("INSERT INTO U VALUES (1, 'one', 'uno')").unwrap();
     eng.exec("INSERT INTO U VALUES (2, NULL, 'two')").unwrap();
     eng.exec("INSERT INTO U VALUES (NULL, NULL, NULL)").unwrap();
+    // a parent and a child whose foreign key does nothing but refuse
+    eng.exec("CREATE TABLE FP (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER)").unwrap();
+    eng.exec("CREATE TABLE FC (X INTEGER, P INTEGER, CONSTRAINT FC_P FOREIGN KEY (P) REFERENCES FP)").unwrap();
+    eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 40) DO BEGIN INSERT INTO FP VALUES (:I, :I * 10); I = I + 1; END END").unwrap();
+    eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 60) DO BEGIN INSERT INTO FC VALUES (:I, IIF(MOD(:I, 7) = 0, NULL, MOD(:I, 20) + 1)); I = I + 1; END END").unwrap();
     eng.exec(
         "EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 200) DO BEGIN \
          INSERT INTO W VALUES (:I, IIF(MOD(:I, 11) = 0, NULL, MOD(:I * 7919, 50)), 'w' || MOD(:I, 31), :I * 0.75); \
@@ -387,6 +392,14 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // a violation under a handler: caught, what the statement wrote undone, the request goes on
         ("P_T_CATCH", "(A INTEGER) RETURNS (R INTEGER, N INTEGER) AS BEGIN R = 0; BEGIN INSERT INTO T (ID, K) VALUES (:A, 1); R = 1; WHEN ANY DO R = -1; END BEGIN UPDATE T SET ID = ID + :A WHERE ID < 20; R = R + 10; WHEN ANY DO R = R - 10; END BEGIN INSERT INTO T (K) VALUES (:A); WHEN ANY DO R = R * 3; END SELECT COUNT(*) FROM T INTO :N; SUSPEND; END", vec![vec!["5"], vec!["5000"], vec!["1"]]),
         ("P_U_DUP", "(A INTEGER, S VARCHAR(20)) AS BEGIN INSERT INTO U (A, S, C) VALUES (:A, :S, :S); END", vec![vec!["1", "one"], vec!["2", "two"], vec!["3", "x"]]),
+        // a foreign key: a child stored under a parent there (and one the request itself stored), with no parent
+        // (NULL), moved to another parent; a parent without children erased, one freed of them erased, its key changed
+        ("P_F_OK", "(A INTEGER) RETURNS (X INTEGER, P INTEGER) AS BEGIN INSERT INTO FC VALUES (1000, :A); INSERT INTO FP VALUES (500, 0); INSERT INTO FC VALUES (1001, 500); INSERT INTO FC VALUES (1002, NULL); UPDATE FC SET P = 30 WHERE P = :A; DELETE FROM FP WHERE ID = 35; DELETE FROM FC WHERE P = 2; DELETE FROM FP WHERE ID = 2; UPDATE FP SET ID = ID + 1000 WHERE ID > 30 AND ID < 500; UPDATE FP SET V = V + 1; FOR SELECT X, P FROM FC INTO :X, :P DO SUSPEND; FOR SELECT ID, V FROM FP INTO :X, :P DO SUSPEND; END", vec![vec!["3"], vec!["20"]]),
+        ("P_F_NOTARGET", "(A INTEGER) AS BEGIN INSERT INTO FC VALUES (1, :A); END", vec![vec!["41"], vec!["40"]]),
+        ("P_F_MOVE", "(A INTEGER) AS BEGIN UPDATE FC SET P = P + :A WHERE X < 30; END", vec![vec!["100"], vec!["1"]]),
+        ("P_F_PRESENT", "(A INTEGER) AS BEGIN DELETE FROM FP WHERE ID = :A; END", vec![vec!["5"], vec!["39"]]),
+        ("P_F_REKEY", "(A INTEGER) AS BEGIN UPDATE FP SET ID = ID + 100 WHERE ID >= :A; END", vec![vec!["22"], vec!["20"]]),
+        ("P_F_CATCH", "(A INTEGER) RETURNS (R INTEGER, NC INTEGER, NP INTEGER) AS BEGIN R = 0; BEGIN INSERT INTO FC VALUES (1, 4000); R = 1; WHEN ANY DO R = -1; END BEGIN DELETE FROM FP WHERE ID <= :A; R = R + 10; WHEN ANY DO R = R - 10; END BEGIN UPDATE FP SET ID = -ID; R = R + 100; WHEN ANY DO R = R - 100; END DELETE FROM FC; DELETE FROM FP WHERE ID <= :A; SELECT COUNT(*) FROM FC INTO :NC; SELECT COUNT(*) FROM FP INTO :NP; SUSPEND; END", vec![vec!["5"], vec!["0"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_ROWS", "(A INTEGER) RETURNS (I INTEGER, R INTEGER) AS BEGIN I = 3; WHILE (I >= -1) DO BEGIN R = A / I; SUSPEND; I = I - 1; END WHEN ANY DO BEGIN R = -99; SUSPEND; END END", vec![vec!["12"]]),
         ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
@@ -481,11 +494,15 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // and the writes that break a constraint leave BOTH with the engine's
     // error, word for word: a duplicate primary key stored, a NULL for
     // the key, an UPDATE colliding on its way, a duplicate in a unique
-    // index of two segments, a duplicate CHAR under a named constraint
-    assert_eq!(raised.len(), 5, "{:?}", raised);
+    // index of two segments, a duplicate CHAR under a named constraint;
+    // a child stored or moved under no parent, a parent with children
+    // erased or re-keyed
+    assert_eq!(raised.len(), 9, "{:?}", raised);
+    assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 2);
+    assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 2);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 71 && messages >= 4000);
+    assert!(requests >= 83 && messages >= 4200);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

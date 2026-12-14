@@ -13,6 +13,31 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a foreign key, on both its sides
+
+### Converted
+- `fire_crab_exe`: `check_foreign_key` / `check_partner_index` (idx.cpp)
+  for a foreign key of one segment whose rules do nothing but refuse.
+  A child's key stored or changed must be in the index it refers to (a
+  NULL is no key), among the records the request sees - a parent the
+  request itself stored counts, one it erased does not; a parent's key
+  erased or changed must be one no child holds. Both raise the engine's
+  error (`violation of FOREIGN KEY constraint "C" on table "S"."CHILD"`
+  with `Foreign key reference target does not exist` or `Foreign key
+  references are present for the record`, and the key), which a `WHEN
+  ANY` answers. Refused: a key that acts (CASCADE, SET NULL, SET
+  DEFAULT), of several segments, to its own relation, and a key two
+  foreign keys refer to - the engine asks only one of them
+  (`idx_foreign_dep`).
+
+### Tests
+- The request comparison: 82 of 83 agree, nine in the error both raise.
+  `P_F_OK` stores, moves and erases children and parents the allowed
+  ways; `P_F_NOTARGET`, `P_F_MOVE`, `P_F_PRESENT`, `P_F_REKEY` each
+  once allowed and once refused; `P_F_CATCH` under handlers.
+- `qa/serve-real-fkaction.sh` 14b reads `RDB$INDICES` after its DROP so
+  the engine has collected the dropped row (red once in a sweep).
+
 ## 2026-12-14 — a constraint's error, in the engine's words
 
 ### Converted

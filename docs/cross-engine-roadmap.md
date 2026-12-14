@@ -118,8 +118,10 @@ right-hand columns are the bridges' state TODAY and the next step.
    wire server's INSERT, UPDATE and DELETE go through `ods::dpm` too).
    A relation with a unique index, a primary key or NOT NULL columns
    is written too, a violation raising the engine's error in the
-   engine's words, for a handler to catch. Next: foreign keys,
-   triggers, CHECK constraints. Unlocks DPM, VIO, BTR key building, the executor and
+   engine's words, for a handler to catch; a foreign key that only
+   refuses (NO ACTION, one segment) is kept on both its sides. Next:
+   a foreign key's index in `apply_changes`, triggers (and with them
+   the keys that act), CHECK constraints. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`
    arithmetic (`Compressor`, `Difference`, `IndexNode` and `IndexJumpNode` are done) - each a line
