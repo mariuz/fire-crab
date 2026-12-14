@@ -183,6 +183,10 @@ const q=(d,s)=>new Promise(r=>d.query(s,e=>r(e?"ERR":"ok")));
 #
 # The answer is "<fast|waited>|<final value>": B must be held up for
 # about as long as A holds, and its value must be the one that lands.
+# A holder whose own UPDATE fails holds nothing, and the writer is then
+# fast for a reason that is not the lock's: the probe says so instead of
+# answering "fast" (the ENGINE's cell did, once, in a loaded sweep), and
+# a fast answer carries the milliseconds it took.
 ROWCONF='const F=require("node-firebird");
 const o=()=>({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,
               user:"SYSDBA",password:"masterkey"});
@@ -197,13 +201,15 @@ const val=(d)=>new Promise(r=>d.query("SELECT BAL FROM V WHERE ID=1",(e,x)=>r(e?
   if(!A||!B){console.log("ATTACH_FAIL");process.exit(0);}
   const t=await tx(A);
   if(!t){console.log("TX_FAIL");process.exit(0);}
-  await tq(t,"UPDATE V SET BAL=111 WHERE ID=1");
+  const ra=await new Promise(r=>t.query("UPDATE V SET BAL=111 WHERE ID=1",e=>r(e?"ERR "+String(e.message||e).replace(/\s+/g," "):"ok")));
+  if(ra!=="ok"){console.log("HOLDER_DID_NOT_WRITE "+ra);process.exit(0);}
   const held=new Promise(r=>setTimeout(async()=>{await cm(t);r();},2000));
   const t0=Date.now();
   const r1=await q(B,"UPDATE V SET BAL=222 WHERE ID=1");
   const took=Date.now()-t0;
   await held;
-  console.log((took<1000?"fast":"waited")+"|"+(r1==="ok"?await val(B):r1));
+  const v=r1==="ok"?await val(B):r1;
+  console.log((took<1000?"fast":"waited")+"|"+v+(took<1000?" (the writer came back after "+took+" ms)":""));
   process.exit(0);})();'
 
 # --- the DEADLOCK probe -------------------------------------------------

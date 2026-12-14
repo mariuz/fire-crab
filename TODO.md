@@ -162,14 +162,20 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             green alone): they assert where the ENGINE puts `FA`'s `RDB$INDICES` row after a `DROP TABLE`
             freed a slot. In that run the dropped row was not yet collected when `FA` was stored. The
             build now reads `RDB$INDICES` naturally after the DROP, which collects the row there.
-      - [ ] `qa/serve-real-gtt.sh` cell `F_FRESH_ATTACHMENT_SEES_G2` went red ONCE in a sweep (2026-12-14,
-            under `-j 8`; green ten times alone, six of them under sixteen busy loops): a fresh attachment
-            read 2 rows of a PRESERVE ROWS table where the engine reads 0. `fcwire` keeps a GTT's rows in
-            the shared file and deletes them when the LAST attachment detaches (`purge_gtt_rows`, its
-            call site in the detach path); a second attachment that arrives before the first is counted
-            out, or a purge that fails (it is only traced), leaves them to be seen. The gate is right and
-            the server is loose here: the rows want to be the attachment's own (the engine's
-            `rel_instance_id` pages), or at least filtered by the attachment that wrote them.
+      - [x] `qa/serve-real-gtt.sh` cell `F_FRESH_ATTACHMENT_SEES_G2` went red ONCE in a sweep (2026-12-14,
+            under `-j 8`): a fresh attachment read 2 rows of a PRESERVE ROWS table. `fcwire` ANSWERED
+            `op_detach` and only then rolled the attachment's transactions back and purged its GTT rows -
+            and the purge runs only for the last attachment out, so a client attaching again at once was
+            counted before the first was done and the rows stayed. The cleanup (`end_attachment`) and the
+            attachment's leaving the count now come before the answer.
+      - [ ] `qa/serve-real-concurrency.sh` went red ONCE in a sweep (2026-12-14, a slow one: 1479 s): the
+            ENGINE's own row-conflict cell answered `fast|222` - its writer was not held up by the holder -
+            and fire-crab's correct `waited|222` was then held against that. Green three times alone. The
+            probe ignored whether the holder's own UPDATE succeeded; it now says `HOLDER_DID_NOT_WRITE`
+            with the error, and a fast answer carries its milliseconds. Read the next red one.
+      - [ ] a GTT's rows are still in the shared file, deleted when the LAST attachment detaches: two
+            attachments at once see each other's committed PRESERVE ROWS, and a server killed mid-session
+            leaves them. They want to be the attachment's own (the engine's `rel_instance_id` pages).
       - [ ] `fire_crab_exe` writes: UPDATE, DELETE and INSERT .. VALUES run against an overlay
             (`parse_writing` / `execute_writing`) over a relation with nothing beside its records, and
             `apply_changes` writes the list into the file (the engine reads it as its own, `gfix` clean).

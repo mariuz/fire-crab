@@ -13,6 +13,18 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a detach is answered when the attachment is gone
+
+### Fixed
+- `fcwire` answered `op_detach` first and settled the attachment after:
+  its open transactions rolled back, its temporary tables' rows purged,
+  itself taken off the file's count. A client with its answer could
+  attach again before that, be counted as a second attachment, and - the
+  purge running only for the last one out - read the PRESERVE ROWS of
+  the attachment before it, which then stayed. `end_attachment` and the
+  drop of the attachment now come before the answer. Found by the `gtt`
+  gate going red once in a loaded sweep.
+
 ## 2026-12-14 — a record written twice: `VIO_update_in_place`, `DPM_delete`
 
 ### Converted

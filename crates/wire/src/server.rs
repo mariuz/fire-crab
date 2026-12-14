@@ -140376,6 +140376,92 @@ fn handle(mut s: TcpStream, user: &str, password: &str) -> std::io::Result<()> {
     after_auth(s, best, attach_op, &mut enc, &mut dec, user, password)
 }
 
+/// WHAT AN ATTACHMENT LEAVES BEHIND IS SETTLED HERE: its open
+/// transactions rolled back (a prepared one left in limbo), its temporary
+/// tables' rows deleted. Called BEFORE the detach is answered - a client
+/// that has its answer may attach again at once, and it must find the
+/// rows gone and itself alone (the purge runs only for the last
+/// attachment out; answered first, the next attachment could be counted
+/// before this one was done, and a fresh attachment then read the
+/// PRESERVE ROWS of the one before - the `gtt` gate, once, under load) -
+/// and again after the loop for every other way out, where it finds
+/// nothing left to do.
+fn end_attachment(database: &mut Option<Database>) {
+    if let Some(db) = database.as_mut() {
+        // ...AND A TRANSACTION WHOSE ONLY WRITES WENT THROUGH AN UNDO
+        // WINDOW HAS NO `tx` OF ITS OWN - a PSQL body's rows carry the
+        // window's nested id. Asking only about `tx` left those ACTIVE in
+        // the file for ever, which is not a wrong answer (nobody counts
+        // an active transaction's rows) but is a transaction that never
+        // ends, and the engine's sweep waits behind it.
+        // ...UNLESS IT IS PREPARED. Surviving exactly this death is
+        // what the first phase of a two-phase commit PROMISES: the
+        // limbo state is already on the disk, and killing it here
+        // would resolve a transaction whose resolution belongs to
+        // whoever reconnects it (gfix -commit/-rollback).
+        // EVERY transaction this attachment still holds, not just the
+        // live one: the engine walks its whole list at detach and
+        // treats each on its own - a prepared one is DISCONNECTED (left
+        // in limbo for whoever reconnects it), any other is ROLLED BACK
+        // (server.cpp:3080-3100, jrd.cpp:8371 purgeTransactions)
+        let mut handles: Vec<i32> = db.txns.keys().copied().collect();
+        if db.cur_handle != 0 {
+            handles.push(db.cur_handle);
+        }
+        if handles.is_empty() {
+            handles.push(0); // a connection that never opened one
+        }
+        for h in handles {
+            if h != 0 && db.switch_tx(h).is_err() {
+                continue;
+            }
+            if db.prepared {
+                if std::env::var("FC_SRV_TRACE").is_ok() {
+                    eprintln!("[srv] detach with a PREPARED transaction - left in limbo");
+                }
+                // the TIP already says limbo; what goes back is only the
+                // in-memory side - the write right and the row locks, which
+                // die with the process anyway and must not outlive it here
+                db.end_write();
+            } else if !db.all_tx().is_empty() {
+                if std::env::var("FC_SRV_TRACE").is_ok() {
+                    eprintln!("[srv] detach with an open transaction - marking it dead");
+                }
+                if let Err(e) = db.kill_tx() {
+                    if std::env::var("FC_SRV_TRACE").is_ok() {
+                        eprintln!("[srv] ...could not: {}", e);
+                    }
+                }
+                db.end_write();
+            }
+        }
+        // A TEMPORARY TABLE'S ROWS DIE WITH THE ATTACHMENT THAT WROTE
+        // THEM - both kinds, since a DELETE ROWS table can still hold
+        // the rows of a transaction that never committed. This is after
+        // the kill loop on purpose: those deletes must NOT ride a
+        // transaction that is about to be marked dead, so they go under
+        // a committed id of their own and are flushed here, the last
+        // thing this connection writes.
+        //
+        // ONLY WHEN THIS IS THE LAST ATTACHMENT. Measured on the engine:
+        // when A detaches, B still sees B's own PRESERVE rows - they are
+        // per-attachment, and fire-crab keeps them in one shared file
+        // where this purge cannot tell whose are whose. With somebody
+        // else still attached it does nothing, leaving the rows to be
+        // collected by the last one out: the old wrong answer (rows that
+        // outstay their attachment) is better than a new one (deleting a
+        // live session's data).
+        if db.attachments.attaches.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            if let Err(e) = purge_gtt_rows(db, &[4, 5], GttPurge::Standalone, "detach") {
+                if std::env::var("FC_SRV_TRACE").is_ok() {
+                    eprintln!("[srv] GTT purge at detach failed: {}", e);
+                }
+            }
+            db.end_write();
+        }
+    }
+}
+
 /// Everything after the handshake: the service loop or the attachment
 /// loop, over whatever cipher (and compression) the handshake settled on.
 /// `best` is the protocol version accepted.
@@ -140999,6 +141085,14 @@ fn after_auth(
                         eprintln!("[srv] ON DISCONNECT raised, detaching anyway: {:?}", std::mem::discriminant(&e));
                     }
                 }
+                // everything the attachment leaves is settled, and the
+                // attachment itself gone from the count, BEFORE the client
+                // has its answer (see [end_attachment])
+                if let Some(db) = database.as_ref() {
+                    db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.id != attach_id);
+                }
+                end_attachment(&mut database);
+                database = None;
                 respond(&mut s, &mut enc, 0)?;
                 break;
             }
@@ -146001,79 +146095,7 @@ fn after_auth(
         );
     }
 
-    if let Some(db) = database.as_mut() {
-        // ...AND A TRANSACTION WHOSE ONLY WRITES WENT THROUGH AN UNDO
-        // WINDOW HAS NO `tx` OF ITS OWN - a PSQL body's rows carry the
-        // window's nested id. Asking only about `tx` left those ACTIVE in
-        // the file for ever, which is not a wrong answer (nobody counts
-        // an active transaction's rows) but is a transaction that never
-        // ends, and the engine's sweep waits behind it.
-        // ...UNLESS IT IS PREPARED. Surviving exactly this death is
-        // what the first phase of a two-phase commit PROMISES: the
-        // limbo state is already on the disk, and killing it here
-        // would resolve a transaction whose resolution belongs to
-        // whoever reconnects it (gfix -commit/-rollback).
-        // EVERY transaction this attachment still holds, not just the
-        // live one: the engine walks its whole list at detach and
-        // treats each on its own - a prepared one is DISCONNECTED (left
-        // in limbo for whoever reconnects it), any other is ROLLED BACK
-        // (server.cpp:3080-3100, jrd.cpp:8371 purgeTransactions)
-        let mut handles: Vec<i32> = db.txns.keys().copied().collect();
-        if db.cur_handle != 0 {
-            handles.push(db.cur_handle);
-        }
-        if handles.is_empty() {
-            handles.push(0); // a connection that never opened one
-        }
-        for h in handles {
-            if h != 0 && db.switch_tx(h).is_err() {
-                continue;
-            }
-            if db.prepared {
-                if std::env::var("FC_SRV_TRACE").is_ok() {
-                    eprintln!("[srv] detach with a PREPARED transaction - left in limbo");
-                }
-                // the TIP already says limbo; what goes back is only the
-                // in-memory side - the write right and the row locks, which
-                // die with the process anyway and must not outlive it here
-                db.end_write();
-            } else if !db.all_tx().is_empty() {
-                if std::env::var("FC_SRV_TRACE").is_ok() {
-                    eprintln!("[srv] detach with an open transaction - marking it dead");
-                }
-                if let Err(e) = db.kill_tx() {
-                    if std::env::var("FC_SRV_TRACE").is_ok() {
-                        eprintln!("[srv] ...could not: {}", e);
-                    }
-                }
-                db.end_write();
-            }
-        }
-        // A TEMPORARY TABLE'S ROWS DIE WITH THE ATTACHMENT THAT WROTE
-        // THEM - both kinds, since a DELETE ROWS table can still hold
-        // the rows of a transaction that never committed. This is after
-        // the kill loop on purpose: those deletes must NOT ride a
-        // transaction that is about to be marked dead, so they go under
-        // a committed id of their own and are flushed here, the last
-        // thing this connection writes.
-        //
-        // ONLY WHEN THIS IS THE LAST ATTACHMENT. Measured on the engine:
-        // when A detaches, B still sees B's own PRESERVE rows - they are
-        // per-attachment, and fire-crab keeps them in one shared file
-        // where this purge cannot tell whose are whose. With somebody
-        // else still attached it does nothing, leaving the rows to be
-        // collected by the last one out: the old wrong answer (rows that
-        // outstay their attachment) is better than a new one (deleting a
-        // live session's data).
-        if db.attachments.attaches.load(std::sync::atomic::Ordering::SeqCst) == 1 {
-            if let Err(e) = purge_gtt_rows(db, &[4, 5], GttPurge::Standalone, "detach") {
-                if std::env::var("FC_SRV_TRACE").is_ok() {
-                    eprintln!("[srv] GTT purge at detach failed: {}", e);
-                }
-            }
-            db.end_write();
-        }
-    }
+    end_attachment(&mut database);
     Ok(())
 }
 
