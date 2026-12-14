@@ -13,6 +13,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a string assigned to a DATE, a TIME, a TIMESTAMP
+
+### Converted
+- `fire_crab_exe::cvt_datetime`: `CVT_string_to_datetime` as the wire
+  server already had it (with `civil_of` / `days_of_civil`), moved
+  below the server so the executor can use it; the server imports it.
+- `coerce_temporal`: a string assigned to a temporal column or variable
+  is converted - the engine's spellings, its `conversion error from
+  string "..."` for what is none. A string whose meaning depends on the
+  clock ('NOW', 'TODAY', a date without its year - found by reading it
+  under two clocks) and a year out of range still refuse.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  table TM (three temporal defaults given as strings) and eight runs of
+  strings stored and assigned: 131 requests, 130 agree; twenty-five
+  errors raised alike, five of them conversion errors.
+- `exe::tests::a_string_is_assigned_to_a_temporal`.
+
 ## 2026-12-14 — a store gives a column its DEFAULT
 
 ### Converted

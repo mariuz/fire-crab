@@ -34,6 +34,8 @@ use fire_crab_ods::sortrec::{self, SlotDesc, TieField};
 /// keeps its own copy because the two crates face opposite directions
 /// (one writes the bytes, one runs them) and must not be able to
 /// drift in lockstep by sharing a constant.
+pub mod cvt_datetime;
+
 mod blr {
     pub const ASSIGNMENT: u8 = 1;
     pub const BEGIN: u8 = 2;
@@ -3456,6 +3458,32 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
 /// is a conversion this executor does not make, and it refuses so the
 /// source interpreter answers it.
 fn coerce_temporal(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
+    // a string into a DATE, a TIME or a TIMESTAMP: CVT_string_to_datetime
+    if let (Some(dt @ (blr::DT_SQL_DATE | blr::DT_SQL_TIME | blr::DT_TIMESTAMP)), Value::Text(t)) = (slot.map(|s| s.dtype), &v) {
+        use cvt_datetime::{string_to_datetime_why, CvtFail, ExpectTemporal};
+        let expect = match dt {
+            blr::DT_SQL_DATE => ExpectTemporal::Date,
+            blr::DT_SQL_TIME => ExpectTemporal::Time,
+            _ => ExpectTemporal::Timestamp,
+        };
+        // 'NOW', 'TODAY', a date without its year: what the string says
+        // depends on the clock, which this conversion is not given - read
+        // under two clocks, a string that answers differently refuses
+        let under = |now: (i32, u32)| string_to_datetime_why(t, expect, now, true);
+        let (one, other) = (under((51544, 0)), under((59215, 432_100_000)));
+        if one != other {
+            return Err("a string that names the current date or time, assigned to a temporal - unconverted".into());
+        }
+        return match one {
+            Ok((d, tm)) => Ok(match dt {
+                blr::DT_SQL_DATE => Value::Date(d),
+                blr::DT_SQL_TIME => Value::Time(tm),
+                _ => Value::Timestamp(d, tm),
+            }),
+            Err(CvtFail::Conv) => Err(format!("conversion error from string \"{}\"", t)),
+            Err(CvtFail::Range) => Err("a date out of range assigned from a string - unconverted".into()),
+        };
+    }
     let ok = match (slot.map(|s| s.dtype), &v) {
         (_, Value::Null) => true,
         (Some(blr::DT_SQL_DATE), Value::Date(_)) => true,
@@ -12211,6 +12239,26 @@ fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A string into a temporal slot: converted as the engine's CVT
+    /// does - and refused where what it says depends on the clock.
+    #[test]
+    fn a_string_is_assigned_to_a_temporal() {
+        let slot = |dtype| MsgSlot { dtype, length: 0, scale: 0, ttype: 0, blob_sub: 0 };
+        let to = |s: &str, dtype| coerce_temporal(Value::Text(s.into()), Some(&slot(dtype)));
+        // 2020-01-02 is MJD 58850
+        assert!(matches!(to("2020-01-02", blr::DT_SQL_DATE), Ok(Value::Date(58850))));
+        assert!(matches!(to("2.1.2020", blr::DT_SQL_DATE), Ok(Value::Date(58850))));
+        assert!(matches!(to("12:34:56.7", blr::DT_SQL_TIME), Ok(Value::Time(452_967_000))));
+        assert!(matches!(to("2020-01-02 00:00:01", blr::DT_TIMESTAMP), Ok(Value::Timestamp(58850, 10_000))));
+        assert_eq!(to("2023-02-29", blr::DT_SQL_DATE).unwrap_err(), "conversion error from string \"2023-02-29\"");
+        assert!(is_runtime_error(&to("x", blr::DT_SQL_TIME).unwrap_err()));
+        for clocked in ["TODAY", "now", "tomorrow", "7-8"] {
+            let e = to(clocked, blr::DT_SQL_DATE).unwrap_err();
+            assert!(e.ends_with("unconverted") && !is_runtime_error(&e), "{}: {}", clocked, e);
+        }
+        assert!(to("0000-01-01", blr::DT_SQL_DATE).unwrap_err().ends_with("unconverted"));
+    }
 
     /// The P1 wrapper - the exact bytes fire-crab-dsql emits (and the
     /// engine stores) for:

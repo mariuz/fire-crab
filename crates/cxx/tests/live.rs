@@ -373,6 +373,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // BEFORE trigger that reads what the default gave
     eng.exec("CREATE TABLE DF (ID INTEGER, A INTEGER DEFAULT 7, S VARCHAR(10) DEFAULT 'dflt', D D_FOUR, D2 D_FOUR DEFAULT 44, N NUMERIC(9,2) DEFAULT 1.5, C CHAR(5) DEFAULT 'x', NN INTEGER DEFAULT 3 NOT NULL, B BOOLEAN DEFAULT TRUE, F DOUBLE PRECISION DEFAULT 2.5e0, Z INTEGER)").unwrap();
     eng.exec("CREATE TRIGGER DF_BI FOR DF BEFORE INSERT AS BEGIN NEW.Z = COALESCE(NEW.A, -1) * 10 + COALESCE(NEW.D, -1); END").unwrap();
+    // strings into temporals: by a default and by the statement
+    eng.exec("CREATE TABLE TM (ID INTEGER, D DATE DEFAULT '2020-01-02', T TIME DEFAULT '12:34:56.7', TS TIMESTAMP DEFAULT '4-MAR-2021 05:06')").unwrap();
     // a table with triggers: BEFORE ones that fill and change NEW, AFTER ones that write a log, one for
     // two events that asks which, two on one event in sequence order, one that fails for one key
     eng.exec("CREATE TABLE TT (ID INTEGER, K INTEGER, S VARCHAR(20))").unwrap();
@@ -478,6 +480,9 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // where the column takes none)
         ("P_DF", "(A INTEGER) RETURNS (ID INTEGER, XA INTEGER, S VARCHAR(10), D INTEGER, D2 INTEGER, N NUMERIC(9,2), C CHAR(5), NN INTEGER, B BOOLEAN, F DOUBLE PRECISION, Z INTEGER) AS BEGIN INSERT INTO DF (ID) VALUES (:A); INSERT INTO DF (ID, A, S, D) VALUES (:A + 1, NULL, 'given', NULL); INSERT INTO DF (ID, A, D2, N, C, NN, B, F) VALUES (:A + 2, :A, :A, :A / 3.0, 'cc', :A, FALSE, :A); FOR SELECT ID, A, S, D, D2, N, C, NN, B, F, Z FROM DF ORDER BY ID INTO :ID, :XA, :S, :D, :D2, :N, :C, :NN, :B, :F, :Z DO SUSPEND; END", vec![vec!["10"]]),
         ("P_DF_NN", "(A INTEGER) AS BEGIN INSERT INTO DF (ID, NN) VALUES (:A, NULL); END", vec![vec!["1"]]),
+        // strings into a DATE, a TIME, a TIMESTAMP: the defaults, the engine's spellings, what is no date
+        ("P_TM", "(A VARCHAR(30), B VARCHAR(30), C VARCHAR(30)) RETURNS (ID INTEGER, D DATE, T TIME, TS TIMESTAMP) AS BEGIN INSERT INTO TM (ID) VALUES (1); INSERT INTO TM (ID, D, T, TS) VALUES (2, :A, :B, :C); UPDATE TM SET TS = :A WHERE ID = 1; FOR SELECT ID, D, T, TS FROM TM ORDER BY ID INTO :ID, :D, :T, :TS DO SUSPEND; END",
+            vec![vec!["2024-02-29", "23:59:59.9999", "2024-02-29 01:02:03.5"], vec!["15.01.1999", "7:08", "1/2/2003 4:05:06"], vec![" 3-feb-2001 ", "00:00", "2001-02-03"], vec!["2023-02-29", "1:00", "2001-01-01"], vec!["2001-01-01", "25:00", "2001-01-01"], vec!["2001-01-01 10:00", "1:00", "2001-01-01"], vec!["2001-01-01", "1:00", "nonsense"], vec!["", "1:00", "2001-01-01"]]),
         // a trigger that fails: the statement's, caught by the procedure's handler with its rows undone
         ("P_TR_ERR", "(A INTEGER) RETURNS (R INTEGER, N INTEGER, L INTEGER) AS BEGIN R = 0; BEGIN UPDATE TT SET K = K + 1 WHERE ID <= :A; R = 1; WHEN ANY DO R = -1; END SELECT SUM(K) FROM TT INTO :N; SELECT COUNT(*) FROM LOGT WHERE WHAT = 'upd' INTO :L; SUSPEND; END", vec![vec!["11"], vec!["30"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
@@ -581,15 +586,17 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // key that does not act holds, two cascades down (the triggers the
     // error left named after it)
     // named after it); a child whose default is the parent going; a
-    // NULL given where the default would have done
-    assert_eq!(raised.len(), 20, "{:?}", raised);
+    // NULL given where the default would have done; five strings that
+    // are no date, no time, or a date with a time
+    assert_eq!(raised.len(), 25, "{:?}", raised);
+    assert_eq!(raised.iter().filter(|r| r.starts_with("P_TM[") && r.contains("conversion error from string")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("\"AH_G\"") && r.ends_with("-At trigger \"PUBLIC\".\"CHECK_7\"\nAt trigger \"PUBLIC\".\"CHECK_6\"")).count(), 2, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.contains("Operation violates CHECK constraint")).count(), 6);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 2);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 6);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 123 && messages >= 4675);
+    assert!(requests >= 131 && messages >= 4690);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());
