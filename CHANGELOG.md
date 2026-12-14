@@ -13,6 +13,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a foreign key's index, written; keys of a record stored and changed
+
+### Fixed
+- `apply_changes` left an index entry for the key a record was STORED
+  with when the same request went on to change it, and every entry of a
+  record it went on to erase. The engine has neither: it takes the
+  entries no staying version holds away when the later statement's
+  savepoint merges into the earlier (`VerbAction::mergeTo`,
+  `garbageCollectIdxLite`). Measured: the engine's primary key index
+  held 700 entries where Rust's held 849.
+
+### Changed
+- `apply_changes` writes a relation with a foreign key's index.
+
+### Tests
+- `a_foreign_keys_index_is_written_as_the_engine_writes_it`: 1859
+  changes over a parent and a child, 2486 index entries the same as the
+  engine's, rows alike in natural order, `gfix -v -full` clean.
+
 ## 2026-12-14 — a foreign key, on both its sides
 
 ### Converted

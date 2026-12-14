@@ -234,6 +234,17 @@ the changes as a list (2779 of them), and the file is
 never written by either. What they send is compared like any other
 request's.
 
+`a_foreign_keys_index_is_written_as_the_engine_writes_it` runs one
+procedure over a parent and a child - 1859 changes: parents and children
+stored, children moved, set to NULL and erased, parents erased and
+re-keyed, some of them records the same request stored - through the
+engine and through Rust, and compares the primary key's index and the
+foreign key's entry for entry (2486), the rows in natural order, and
+runs `gfix -v -full` over Rust's file. Its first run found Rust leaving
+an entry for the key a record was STORED with after the request changed
+or erased it: the engine takes those away when the later statement's
+savepoint merges into the earlier one (`garbageCollectIdxLite`).
+
 `the_engine_reads_the_changes_rust_applied` then makes the list
 durable. Three procedures - UPDATEs and DELETEs over nine column types,
 240 INSERTs, a record changed twice and then erased - run from one

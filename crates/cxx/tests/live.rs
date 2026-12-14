@@ -646,6 +646,85 @@ fn layout(path: &str, rel: u16) -> Vec<String> {
     out
 }
 
+/// A FOREIGN KEY'S INDEX, WRITTEN. A parent and a child; one procedure
+/// stores, moves and erases children and parents the ways the key allows,
+/// through the engine and through `fire_crab_exe` + `apply_changes` from
+/// the same file. Both relations must then lie the same, the primary
+/// key's index and the foreign key's hold the same entries, and the
+/// engine's validation finds nothing wrong with the file Rust wrote.
+#[test]
+fn a_foreign_keys_index_is_written_as_the_engine_writes_it() {
+    if !cxx::available() {
+        eprintln!("skipped: no engine on this box");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("fc-cxx-fk-{}", std::process::id()));
+    let path = |tag: &str| format!("{}-{}.fdb", base.to_string_lossy(), tag);
+    let (seed, by_engine, by_rust) = (path("seed"), path("engine"), path("rust"));
+    for p in [&seed, &by_engine, &by_rust] {
+        let _ = std::fs::remove_file(p);
+    }
+    let Ok(eng) = cxx::Engine::create(&seed) else {
+        eprintln!("skipped: the embedded engine did not create {}", seed);
+        return;
+    };
+    eng.exec("CREATE TABLE FP (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER)").unwrap();
+    eng.exec("CREATE TABLE FC (X INTEGER, P INTEGER, CONSTRAINT FC_P FOREIGN KEY (P) REFERENCES FP)").unwrap();
+    eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 400) DO BEGIN INSERT INTO FP VALUES (:I, :I * 10); I = I + 1; END END").unwrap();
+    eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 900) DO BEGIN INSERT INTO FC VALUES (:I, IIF(MOD(:I, 7) = 0, NULL, MOD(:I * 31, 200) + 1)); I = I + 1; END END").unwrap();
+    eng.exec(
+        "CREATE PROCEDURE P_F (A INTEGER) AS DECLARE I INTEGER = 0; BEGIN \
+         WHILE (I < :A) DO BEGIN INSERT INTO FP (ID, V) VALUES (1000 + :I, :I); INSERT INTO FC (X, P) VALUES (5000 + :I, 1000 + :I); INSERT INTO FC (X, P) VALUES (6000 + :I, MOD(:I, 400) + 1); I = I + 1; END \
+         UPDATE FC SET P = P + 200 WHERE P <= 100; \
+         UPDATE FC SET P = NULL WHERE MOD(X, 11) = 0; \
+         DELETE FROM FC WHERE P BETWEEN 301 AND 350; \
+         DELETE FROM FP WHERE ID BETWEEN 301 AND 350; \
+         DELETE FROM FC WHERE P > 1000 + :A / 2; \
+         UPDATE FP SET ID = ID + 10000 WHERE ID > 1000 + :A / 2; \
+         END",
+    )
+    .unwrap();
+    let rel_of = |t: &str| -> u16 {
+        eng.query(&format!("SELECT RDB$RELATION_ID FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = '{}'", t)).unwrap().lines()[0].trim().parse().unwrap()
+    };
+    let (fp, fc) = (rel_of("FP"), rel_of("FC"));
+    drop(eng);
+    std::fs::copy(&seed, &by_engine).unwrap();
+    std::fs::copy(&seed, &by_rust).unwrap();
+    let n = "300";
+    cxx::Engine::attach(&by_engine).unwrap().exec(&format!("EXECUTE PROCEDURE P_F({})", n)).unwrap();
+
+    let (mut img, ps) = image(&by_rust);
+    let blr = fire_crab_exe::procedure_blr(&img, ps, "P_F").unwrap();
+    let request = fire_crab_exe::parse_writing(&blr).unwrap();
+    let (_, changes) = fire_crab_exe::execute_writing(&img, ps, &request, &[n.to_string()]).unwrap();
+    fire_crab_exe::apply_changes(&mut img, ps, &changes).unwrap();
+    std::fs::write(&by_rust, img.to_bytes()).unwrap();
+
+    let (a, pa) = image(&by_engine);
+    let (b, pb) = image(&by_rust);
+    let mut entries = 0;
+    for (what, rel) in [("the primary key's", fp), ("the foreign key's", fc)] {
+        let (x, y) = (ods::btr::walk_index_leaves(&a, pa, rel, 0).expect("the engine's index"), ods::btr::walk_index_leaves(&b, pb, rel, 0).expect("rust's index"));
+        let d = x.iter().zip(y.iter()).position(|(p, q)| p != q);
+        assert!(x == y, "{} index holds {} entries in the engine's file, {} in rust's; first difference at {:?}: {:?} / {:?}", what, x.len(), y.len(), d, d.map(|i| &x[i]), d.map(|i| &y[i]));
+        entries += y.len();
+    }
+    // the rows, as the engine reads each file - in its natural order
+    for q in ["SELECT X, P FROM FC", "SELECT ID, V FROM FP", "SELECT COUNT(*) FROM FC C JOIN FP P ON P.ID = C.P"] {
+        let read = |db: &str| cxx::Engine::attach(db).unwrap().query(q).unwrap().lines();
+        assert_eq!(read(&by_engine), read(&by_rust), "{}", q);
+    }
+    let out = std::process::Command::new("gfix").args(["-v", "-full", &by_rust]).env("ISC_USER", "SYSDBA").output().expect("gfix");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.trim().is_empty(), "gfix -v -full: {}", text);
+    eprintln!("a_foreign_keys_index_is_written_as_the_engine_writes_it: {} changes, {} index entries alike, the rows read alike in natural order; gfix -v -full: clean", changes.len(), entries);
+    assert!(changes.len() >= 1000 && entries >= 1500, "{} changes, {} entries", changes.len(), entries);
+    for p in [&seed, &by_engine, &by_rust] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// WHERE A RECORD GOES. `ods::dpm` is dpm.epp's store and update paths
 /// converted; here each of several workloads of INSERTs, UPDATEs and
 /// DELETEs runs from one starting file

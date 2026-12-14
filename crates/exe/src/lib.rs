@@ -5151,9 +5151,10 @@ pub struct Change {
 /// The image is the one the request ran against (its record numbers are
 /// the changes' own). The relation's indexes get their entries as the
 /// engine's `IDX_store` / `IDX_modify` make them; a relation with a
-/// foreign key's, a computed or a partial index refuses. A unique index
-/// is NOT checked here: the list is a request's that ran through
-/// [execute_writing], which raises a duplicate key as it is written. On an error the image is left part-written -
+/// computed or a partial index refuses. A unique index and a foreign
+/// key are NOT checked here: the list is a request's that ran through
+/// [execute_writing], which raises a duplicate key, a key without its
+/// target and a key still referred to as each record is written. On an error the image is left part-written -
 /// work on a copy.
 pub fn apply_changes(
     file: &mut fire_crab_ods::Image,
@@ -5177,13 +5178,7 @@ pub fn apply_changes(
             .into_iter()
             .max_by_key(|(n, _)| *n)
             .ok_or("relation has no format")?;
-        let kept = plain_indexes(file, page_size, rel, &descs).map_err(|e| format!("relation {}: {}", c.relation, e))?;
-        // (a foreign key's entries would go down like any index's, but no
-        // file with them has been held against the engine's yet)
-        if kept.iter().any(|ix| ix.foreign) {
-            return Err(format!("relation {}: a foreign key's index - its changes are not applied", c.relation));
-        }
-        indexes.insert(rel, kept);
+        indexes.insert(rel, plain_indexes(file, page_size, rel, &descs).map_err(|e| format!("relation {}: {}", c.relation, e))?);
         shapes.insert(c.relation.clone(), (rel, no, descs));
     }
     // ONE VERSION A RECORD: a record the request changed twice (updated,
@@ -5250,21 +5245,20 @@ pub fn apply_changes(
             (None, Some(image)) => {
                 // where DPM_store would put it (ods::dpm)
                 let at = fire_crab_ods::dpm::store(file, page_size, *rel, *format_no, &image, tx, hints.entry(*rel).or_default())?;
-                // IDX_store: an entry in every index - and, for a record
-                // the request went on to change, one for the key it was
-                // stored with too (the engine made that entry first)
-                if !indexes[rel].is_empty() {
+                // IDX_store: an entry in every index. A record the request
+                // went on to change has the entry of the key it ENDED
+                // with alone, and one it went on to erase has none: the
+                // engine made an entry for every key on the way, and took
+                // away the ones no staying version holds when the later
+                // statement's savepoint was merged into the one before
+                // (`VerbAction::mergeTo`, `garbageCollectIdxLite` -
+                // Savepoint.cpp)
+                let erased = c.placed.and_then(|r| last.get(&(c.relation.as_str(), r))).is_some_and(|&j| changes[j].row.is_none());
+                if !indexes[rel].is_empty() && !erased {
                     let recno = fire_crab_ods::dpm::record_number(file, page_size, at.page_no, at.slot).ok_or("a stored record with no number")?;
-                    let (first, ended) = (c.row.as_ref().ok_or("a store without a record")?, ended.as_ref().ok_or("a store without a record")?);
+                    let ended = ended.as_ref().ok_or("a store without a record")?;
                     for ix in &indexes[rel] {
-                        let key = ix.key(ended)?;
-                        if ended != first {
-                            let was = ix.key(first)?;
-                            if was != key {
-                                ix.insert(file, page_size, *rel, &was, recno)?;
-                            }
-                        }
-                        ix.insert(file, page_size, *rel, &key, recno)?;
+                        ix.insert(file, page_size, *rel, &ix.key(ended)?, recno)?;
                     }
                 }
                 if let Some(claimed) = c.placed {

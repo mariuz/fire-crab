@@ -181,8 +181,8 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             of one segment that only refuses (NO ACTION / RESTRICT) is kept on both sides - a child's key
             must be in the parent's index, a parent's key a child holds is not erased or changed - with
             the engine's two errors; a key that acts, of several segments, to its own relation, or one
-            that two foreign keys refer to refuses; `apply_changes` still refuses a relation with a
-            foreign key's index (no file with its entries has been compared with the engine's); a write under an open
+            that two foreign keys refer to refuses; `apply_changes` writes a foreign key's index
+            (`a_foreign_keys_index_is_written_as_the_engine_writes_it`); a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
             INSERT .. SELECT; relations with NOT NULL / keys / triggers / defaults; then a caller - the
             wire server - serving a writing procedure through this route.
