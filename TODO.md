@@ -224,9 +224,13 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             engine's) and a relation's key to itself (a tree: refused, cascading down its levels,
             letting its children go); a key
             that two foreign keys refer to refuses; `apply_changes` writes a foreign key's index
-            (`a_foreign_keys_index_is_written_as_the_engine_writes_it`); a write under an open
-            cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
-            INSERT .. SELECT; a store gives a column it leaves out its DEFAULT (`makeDefaults`) and
+            (`a_foreign_keys_index_is_written_as_the_engine_writes_it`); a store under an
+            open cursor runs (INSERT .. SELECT, FOR SELECT .. DO INSERT) unless a cursor around it
+            reads the relation stored into, or calls a function - the engine fetches lazily and would
+            see the new records, this executor has the rows before the first store; an UPDATE or a
+            DELETE under an open cursor, a subquery in a writing loop, and a trigger's UPDATE / DELETE
+            of a relation an outer cursor reads (NOT refused - the cascade down a tree depends on it,
+            and agrees) are open; a store gives a column it leaves out its DEFAULT (`makeDefaults`) and
             an identity column its generator's next value (the generators a request advanced come
             back from `execute_writing_generators`, for the caller to write with `apply_generators`
             whatever becomes of the changes); a string given to a DATE / TIME / TIMESTAMP

@@ -13,6 +13,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a store under an open cursor
+
+### Converted
+- `fire_crab_exe`: `INSERT .. SELECT` (a `blr_for` with `blr_marks`
+  whose statement is a `blr_store`) and a store in the body of a
+  `FOR SELECT` run. The engine fetches a row at a time and this
+  executor has the rows before the first store - the same thing unless
+  a cursor open around the store reads the relation stored into, which
+  still refuses (as does a cursor that calls a function, which may read
+  anything). A store that is the cursor's own statement keeps the
+  counters (`StoreNode::store`: cleared unless the parent is a ForNode),
+  so ROW_COUNT after INSERT .. SELECT is the engine's.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  a source, a target with a unique key, a default and a logging
+  trigger, five procedures (plain, over a join's aggregate with a
+  subquery, FOR SELECT storing once or twice a row, a duplicate half
+  way caught, the self-insert): 177 requests, 174 agree, 3 refuse.
+
 ## 2026-12-14 — a store fills an identity column
 
 ### Converted

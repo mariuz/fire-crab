@@ -1823,6 +1823,11 @@ impl<'a> P<'a> {
         }
         let before = self.rses;
         let rse = self.rse_entry()?;
+        // INSERT .. SELECT: the cursor is any rse, its statement a store
+        // into another stream
+        if self.b.get(self.i) == Some(&blr::STORE) {
+            return Ok(Stmt::For(None, rse, Box::new(self.stmt()?)));
+        }
         self.writing_body(rse, before)
     }
 
@@ -5664,6 +5669,13 @@ struct Exec<'a> {
     /// the relations the loops around a running trigger are reading: a
     /// trigger's store into one of them is a write under an open cursor
     cursor_relations: Vec<String>,
+    /// the cursors open around the statement running now, each as the
+    /// text of its rse (every relation it reads is named in it), and
+    /// that text kept per rse
+    open_rses: Vec<std::rc::Rc<str>>,
+    rse_texts: std::collections::HashMap<usize, std::rc::Rc<str>>,
+    /// the statement about to run is a blr_for's own blr_store
+    store_of_for: bool,
     /// triggers running now, one inside another
     trigger_depth: usize,
     /// the image with this request's stores done in it, for [Exec::place]
@@ -5938,6 +5950,9 @@ fn bind_and_execute_mode_inner(
         trigger_action: 0,
         var_defaults: Default::default(),
         cursor_relations: Vec::new(),
+        open_rses: Vec::new(),
+        rse_texts: Default::default(),
+        store_of_for: false,
         trigger_depth: 0,
         scratch: None,
         place_hints: Default::default(),
@@ -6164,14 +6179,28 @@ impl<'a> Exec<'a> {
                     // a second row is a runtime ERROR, not a truncation
                     return Err("multiple rows in singleton select".into());
                 }
+                // what this cursor reads, for a store under it to be judged by
+                let reads = self
+                    .rse_texts
+                    .entry(rse as *const Rse as usize)
+                    .or_insert_with(|| format!("{:?}", rse).into())
+                    .clone();
+                let open = self.open_rses.len();
+                self.open_rses.push(reads);
+                let direct = matches!(**body, Stmt::Store { .. });
                 for binding in bindings {
                     let depth = self.frames.len();
                     self.frames.extend(binding);
                     self.affected.fetched += 1;
                     self.for_depth += 1;
+                    self.store_of_for = direct;
                     let r = self.stmt(body);
+                    self.store_of_for = false;
                     self.for_depth -= 1;
                     self.frames.truncate(depth);
+                    if r.is_err() {
+                        self.open_rses.truncate(open);
+                    }
                     r?;
                     if let Some(t) = self.leaving {
                         if *label == Some(t) {
@@ -6187,6 +6216,7 @@ impl<'a> Exec<'a> {
                         break; // continue targets an outer loop: propagate
                     }
                 }
+                self.open_rses.truncate(open);
             }
             Stmt::Loop(label, body) => {
                 // blr_loop repeats until interrupted; WHILE's inner
@@ -6307,8 +6337,17 @@ impl<'a> Exec<'a> {
                 self.affected.modified += 1;
             }
             Stmt::Store { relation, sets } => {
-                if self.for_depth != 0 || self.cursor_relations.iter().any(|r| r == relation) {
-                    return Err("a write under an open cursor unconverted".into());
+                // A store under an open cursor. The engine fetches a row at a
+                // time, this executor has them all before the first: the
+                // same unless a cursor around the store READS what it writes
+                // (the relation named anywhere in its rse - or a function
+                // called there, which may read anything).
+                let direct = std::mem::take(&mut self.store_of_for);
+                let named = format!("{:?}", relation);
+                if self.cursor_relations.iter().any(|r| r == relation)
+                    || self.open_rses.iter().any(|t| t.contains(named.as_str()) || t.contains("Function("))
+                {
+                    return Err("a store under a cursor that reads the relation stored into - unconverted".into());
                 }
                 let w = self.writable(relation)?;
                 if !w.plain_store {
@@ -6316,9 +6355,14 @@ impl<'a> Exec<'a> {
                 }
                 let rel = resolve_relation(self.file, self.page_size, relation)
                     .ok_or_else(|| format!("relation {} not found", relation))?;
-                // StoreNode::store, req_evaluate: outside a cursor's loop
-                // the counters clear, then the write flag
-                self.affected = Affected { write: true, ..Affected::default() };
+                // StoreNode::store, req_evaluate: unless the store IS a
+                // cursor's statement (INSERT .. SELECT) the counters clear,
+                // then the write flag
+                if direct {
+                    self.affected.write = true;
+                } else {
+                    self.affected = Affected { write: true, ..Affected::default() };
+                }
                 let cols = relation_columns(self.file, self.page_size, relation);
                 let mut row = vec![Value::Null; w.slots.len()];
                 let mut assigned: Vec<usize> = Vec::new();

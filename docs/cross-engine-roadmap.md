@@ -126,8 +126,11 @@ right-hand columns are the bridges' state TODAY and the next step.
    - the keys referred to verified after the post triggers, as
    `IDX_erase` and `IDX_modify_check_constraints` are), keys of
    several segments and of a relation to itself too. A store fills
-   a DEFAULT and an identity column. Next: a write under an open
-   cursor, INSERT .. SELECT. Unlocks DPM, VIO, BTR key building, the executor and
+   a DEFAULT and an identity column. A store runs
+   under an open cursor that does not read its relation (INSERT ..
+   SELECT, FOR SELECT .. DO INSERT). Next: the cursor that does read it
+   (a lazy fetch), then the wire server serving a writing procedure
+   through this route. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`
    arithmetic (`Compressor`, `Difference`, `IndexNode` and `IndexJumpNode` are done) - each a line
