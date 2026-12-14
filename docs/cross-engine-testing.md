@@ -247,7 +247,11 @@ that makes every row longer than its page has room for (fragments), one
 that makes rows shorter; a DELETE of a third and of all; an UPDATE, a
 DELETE and 300 INSERTs in one procedure - through the engine and
 through `apply_changes`, whose writes go through `ods::dpm`, dpm.epp's
-store and update paths converted. The relation must
+store and update paths converted - and each of them again over the
+same table with three indexes on it (ascending, descending, two
+segments), where the index entries of both files are then compared as
+well: 38563 of them, the same keys naming the same record numbers, and
+`gfix -v -full` clean on every file Rust wrote. The relation must
 then LIE the same in both files, and does: the same data pages in the
 same pointer-page slots with the same per-slot bits and `ppg_min_space`,
 every record on the same line at the same offset with the same

@@ -630,7 +630,12 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         ("update then delete then insert", 500, "", format!("DECLARE I INTEGER = 10001; BEGIN UPDATE W SET K = -K WHERE ID < 200; DELETE FROM W WHERE ID > 400; WHILE (I <= 10000 + :A) DO BEGIN {} I = I + 1; END END", wide), "300"),
     ]);
     let mut alike = 0;
-    for (name, seeded, delete, insert, n) in &cases {
+    let mut entries = 0;
+    // every workload twice: over the bare table, and with three indexes
+    // on it - whose entries must then be the same in both files too
+    let runs: Vec<(bool, &(&str, u32, &str, String, &str))> = cases.iter().map(|c| (false, c)).chain(cases.iter().map(|c| (true, c))).collect();
+    for (indexed, (name, seeded, delete, insert, n)) in &runs {
+        let name = &format!("{}{}", name, if *indexed { ", indexed" } else { "" });
         let (seed, by_engine, by_rust) = (path("seed"), path("engine"), path("rust"));
         for p in [&seed, &by_engine, &by_rust] {
             let _ = std::fs::remove_file(p);
@@ -644,6 +649,11 @@ fn a_new_record_goes_where_the_engine_puts_it() {
             eng.exec(&format!("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= {}) DO BEGIN {} I = I + 1; END END", seeded, wide)).unwrap();
         }
         eng.exec(&format!("CREATE PROCEDURE P_INS (A INTEGER) AS {}", insert)).unwrap();
+        if *indexed {
+            eng.exec("CREATE INDEX W_K ON W (K)").unwrap();
+            eng.exec("CREATE DESCENDING INDEX W_S ON W (S)").unwrap();
+            eng.exec("CREATE INDEX W_K_ID ON W (K, ID)").unwrap();
+        }
         let rel: u16 = eng.query("SELECT RDB$RELATION_ID FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'W'").unwrap().lines()[0].trim().parse().unwrap();
         drop(eng);
         if !delete.is_empty() {
@@ -664,7 +674,42 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         fire_crab_exe::apply_changes(&mut img, ps, &changes).unwrap_or_else(|e| panic!("{}: {}", name, e));
         std::fs::write(&by_rust, img.to_bytes()).unwrap();
 
-        let (theirs, ours) = (layout(&by_engine, rel), layout(&by_rust, rel));
+        let (mut theirs, mut ours) = (layout(&by_engine, rel), layout(&by_rust, rel));
+        if *indexed {
+            // the B-tree's pages are taken from the same inventory as the
+            // table's, and not in the same moments by the two writers: the
+            // table is compared by sequence and line, without page numbers
+            let blind = |v: &mut Vec<String>| {
+                v.retain(|l| !l.starts_with("pip "));
+                for l in v.iter_mut() {
+                    if let Some(rest) = l.strip_prefix("  dp ") {
+                        *l = format!("  dp{}", &rest[rest.find(' ').unwrap_or(0)..]);
+                    } else if l.starts_with(" slot ") {
+                        *l = format!("{}{}", &l[..l.find("->").unwrap_or(l.len())], &l[l.find("bits").unwrap_or(l.len())..]);
+                    } else if l.contains(" len ") {
+                        // a back pointer names a page too
+                        let at = l.find(" len ").unwrap();
+                        let hex = l[at + 5..].find(' ').map(|i| at + 5 + i + 1).unwrap_or(l.len());
+                        if l.len() >= hex + 8 {
+                            l.replace_range(hex..hex + 8, "........");
+                        }
+                    }
+                }
+            };
+            blind(&mut theirs);
+            blind(&mut ours);
+            let (a, pa) = image(&by_engine);
+            let (b, pb) = image(&by_rust);
+            for id in 0..3u8 {
+                let (x, y) = (ods::btr::walk_index_leaves(&a, pa, rel, id).expect("the engine's index"), ods::btr::walk_index_leaves(&b, pb, rel, id).expect("rust's index"));
+                let d = x.iter().zip(y.iter()).position(|(p, q)| p != q);
+                assert!(x == y, "{}: index {} holds {} entries in the engine's file, {} in rust's; first difference at {:?}: {:?} / {:?}", name, id, x.len(), y.len(), d, d.map(|i| &x[i]), d.map(|i| &y[i]));
+                entries += y.len();
+            }
+            let out = std::process::Command::new("gfix").args(["-v", "-full", &by_rust]).env("ISC_USER", "SYSDBA").output().expect("gfix");
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && text.trim().is_empty(), "{}: gfix -v -full: {}", name, text);
+        }
         let at = theirs.iter().zip(ours.iter()).position(|(a, b)| a != b);
         let same = theirs == ours;
         eprintln!("  {}: {} changes, {} lines of layout, {}", name, changes.len(), ours.len(), if same { "the same in both files".to_string() } else { format!("DIFFERENT at {:?}", at) });
@@ -689,6 +734,6 @@ fn a_new_record_goes_where_the_engine_puts_it() {
             let _ = std::fs::remove_file(p);
         }
     }
-    eprintln!("a_new_record_goes_where_the_engine_puts_it: {} of {} workloads lie the same", alike, cases.len());
-    assert_eq!(alike, cases.len());
+    eprintln!("a_new_record_goes_where_the_engine_puts_it: {} of {} workloads lie the same; {} index entries alike", alike, runs.len(), entries);
+    assert_eq!(alike, runs.len());
 }

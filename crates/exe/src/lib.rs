@@ -5144,8 +5144,9 @@ pub struct Change {
 /// where the engine's `DPM_store` would put it (`fire_crab_ods::dpm`).
 ///
 /// The image is the one the request ran against (its record numbers are
-/// the changes' own). A relation with an index refuses: the index would
-/// have to be written too. On an error the image is left part-written -
+/// the changes' own). The relation's indexes get their entries as the
+/// engine's `IDX_store` / `IDX_modify` make them; a relation with a
+/// unique, a computed or a partial index refuses. On an error the image is left part-written -
 /// work on a copy.
 pub fn apply_changes(
     file: &mut fire_crab_ods::Image,
@@ -5158,19 +5159,18 @@ pub fn apply_changes(
     }
     let per_dp = format::max_recs_per_dp(page_size);
     let mut shapes: std::collections::HashMap<String, (u16, u8, Vec<format::Descriptor>)> = Default::default();
+    let mut indexes: std::collections::HashMap<u16, Vec<PlainIndex>> = Default::default();
     for c in changes {
         if shapes.contains_key(&c.relation) {
             continue;
         }
         let rel = resolve_relation(file, page_size, &c.relation)
             .ok_or_else(|| format!("relation {} not found", c.relation))?;
-        if fire_crab_ods::btr::find_index_root(file, page_size, rel).is_some_and(|irt| irt.count > 0) {
-            return Err(format!("relation {} has an index - its changes are not applied", c.relation));
-        }
         let (no, descs) = format::relation_formats(file, page_size, rel)
             .into_iter()
             .max_by_key(|(n, _)| *n)
             .ok_or("relation has no format")?;
+        indexes.insert(rel, plain_indexes(file, page_size, rel, &descs).map_err(|e| format!("relation {}: {}", c.relation, e))?);
         shapes.insert(c.relation.clone(), (rel, no, descs));
     }
     // ONE VERSION A RECORD: a record the request changed twice (updated,
@@ -5237,6 +5237,23 @@ pub fn apply_changes(
             (None, Some(image)) => {
                 // where DPM_store would put it (ods::dpm)
                 let at = fire_crab_ods::dpm::store(file, page_size, *rel, *format_no, &image, tx, hints.entry(*rel).or_default())?;
+                // IDX_store: an entry in every index - and, for a record
+                // the request went on to change, one for the key it was
+                // stored with too (the engine made that entry first)
+                if !indexes[rel].is_empty() {
+                    let recno = fire_crab_ods::dpm::record_number(file, page_size, at.page_no, at.slot).ok_or("a stored record with no number")?;
+                    let (first, ended) = (c.row.as_ref().ok_or("a store without a record")?, ended.as_ref().ok_or("a store without a record")?);
+                    for ix in &indexes[rel] {
+                        let key = ix.key(ended)?;
+                        if ended != first {
+                            let was = ix.key(first)?;
+                            if was != key {
+                                ix.insert(file, page_size, *rel, &was, recno)?;
+                            }
+                        }
+                        ix.insert(file, page_size, *rel, &key, recno)?;
+                    }
+                }
                 if let Some(claimed) = c.placed {
                     let got = fire_crab_ods::dpm::record_number(file, page_size, at.page_no, at.slot);
                     if got != Some(claimed) {
@@ -5249,7 +5266,27 @@ pub fn apply_changes(
             }
             (Some(recno), Some(image)) => {
                 let (page_no, slot) = place(file, recno)?;
+                // IDX_modify: a new entry where the key changed; the old
+                // one stays for the old version, until that is collected
+                let mut entries: Vec<(&PlainIndex, Vec<u8>)> = Vec::new();
+                if !indexes[rel].is_empty() {
+                    let old = fire_crab_ods::page_at(file, page_size, page_no)
+                        .and_then(DataPage::decode)
+                        .and_then(|dp| dp.record(slot).filter(|r| r.format == *format_no as u16 as _).and_then(|r| fire_crab_ods::data::assembled_image(file, page_size, &r)))
+                        .map(|image| format::decode_record(&image, descs))
+                        .ok_or_else(|| format!("record {} of {} is not read in the newest format - its index entries are not written", recno, c.relation))?;
+                    let new = c.row.as_ref().ok_or("a change without a record")?;
+                    for ix in &indexes[rel] {
+                        let key = ix.key(new)?;
+                        if ix.key(&old)? != key {
+                            entries.push((ix, key));
+                        }
+                    }
+                }
                 fire_crab_ods::dpm::modify(file, page_size, *rel, tx, page_no, slot, &image, *format_no, hints.entry(*rel).or_default())?;
+                for (ix, key) in entries {
+                    ix.insert(file, page_size, *rel, &key, recno)?;
+                }
             }
             (Some(recno), None) => {
                 let (page_no, slot) = place(file, recno)?;
@@ -5260,6 +5297,71 @@ pub fn apply_changes(
         }
     }
     Ok(tx)
+}
+
+/// An index [apply_changes] keeps: plain segments over stored fields,
+/// not unique (a duplicate would have to be refused, and whether a key
+/// is taken is a question about other transactions).
+struct PlainIndex {
+    id: u8,
+    segs: Vec<(usize, u16, i8, u8)>,
+    descending: bool,
+}
+
+impl PlainIndex {
+    fn key(&self, row: &[Value]) -> Result<Vec<u8>, String> {
+        use fire_crab_ods::btw;
+        let null = Value::Null;
+        let segs: Vec<btw::KeySeg<'_>> = self
+            .segs
+            .iter()
+            .map(|&(fid, itype, scale, charset)| btw::KeySeg { itype, value: row.get(fid).unwrap_or(&null), scale, charset })
+            .collect();
+        btw::build_index_key(&segs, self.descending).map(|(k, _)| k).ok_or_else(|| format!("index {}: a value that does not key", self.id))
+    }
+
+    fn insert(&self, file: &mut fire_crab_ods::Image, page_size: usize, rel: u16, key: &[u8], recno: u64) -> Result<(), String> {
+        fire_crab_ods::btw::insert_index_entry(file, page_size, rel, self.id, key, recno, false, self.descending)
+    }
+}
+
+/// The indexes of a relation, if [apply_changes] can keep every one.
+fn plain_indexes(file: &fire_crab_ods::Image, page_size: usize, rel: u16, descs: &[fire_crab_ods::format::Descriptor]) -> Result<Vec<PlainIndex>, String> {
+    use fire_crab_ods::btw;
+    let Some(irt) = fire_crab_ods::btr::find_index_root(file, page_size, rel) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for e in irt.entries().filter(|e| e.state != fire_crab_ods::btr::IRT_UNUSED) {
+        // irt_rollback (2) is an index whose CREATE has committed and
+        // whose slot nobody has moved on to irt_normal yet
+        let made = e.state == fire_crab_ods::btr::IRT_NORMAL
+            || (e.state == 2
+                && TipChain::read(file, page_size).and_then(|t| t.state(e.transaction)) == Some(fire_crab_ods::tip::TxState::Committed));
+        if e.root_page == 0 || !made {
+            return Err(format!("index {} is being made or dropped (root {}, state {}) - its changes are not applied", e.id, e.root_page, e.state));
+        }
+        let (segs, flags) = btw::index_segments(file, page_size, rel, e.id, e.key_count as usize).ok_or("an index without segments")?;
+        if flags & (btw::IRT_UNIQUE | btw::IRT_PRIMARY | btw::IRT_FOREIGN | btw::IRT_EXPRESSION | btw::IRT_CONDITION) != 0 {
+            return Err(format!("index {} is unique, a key's, computed or partial - its changes are not applied", e.id));
+        }
+        let mut s = Vec::new();
+        for (field, itype) in segs {
+            if !matches!(
+                itype,
+                btw::IDX_STRING | btw::IDX_METADATA | btw::IDX_NUMERIC | btw::IDX_NUMERIC2 | btw::IDX_SQL_DATE | btw::IDX_SQL_TIME | btw::IDX_TIMESTAMP | btw::IDX_BOOLEAN
+            ) {
+                return Err(format!("index {} keys a type not written here", e.id));
+            }
+            let d = descs.get(field as usize).ok_or("an index over a field the format does not hold")?;
+            s.push((field as usize, itype, d.scale, fire_crab_ods::intl::charset_id(d.sub_type)));
+        }
+        if s.is_empty() {
+            return Err(format!("index {} has no segments", e.id));
+        }
+        out.push(PlainIndex { id: e.id, segs: s, descending: flags & btw::IRT_DESCENDING != 0 });
+    }
+    Ok(out)
 }
 
 /// The transaction number a row carries once this request has written

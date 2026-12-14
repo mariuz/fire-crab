@@ -13,6 +13,24 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — `apply_changes` keeps a relation's indexes
+
+### Converted
+- `fire_crab_exe::apply_changes`: a relation with indexes no longer
+  refuses. A stored record gets an entry in every index (`IDX_store`), a
+  changed one a new entry where its key changed (`IDX_modify` - the old
+  entry stays for the old version), an erased one none. Plain indexes
+  over stored fields - ascending, descending, compound; a unique, a
+  key's, an expression or a partial index still refuses, and so does one
+  whose CREATE has not committed.
+
+### Tests
+- `a_new_record_goes_where_the_engine_puts_it` runs its eleven workloads
+  a second time over the table with three indexes: the table lies the
+  same by sequence and line, the 38563 index entries of the two files are
+  the same keys naming the same record numbers, `gfix -v -full` is clean
+  on each file Rust wrote.
+
 ## 2026-12-14 — `DPM_update`, `fragment`, `DPM_chain`: a changed and an erased record lie as the engine leaves them
 
 ### Converted

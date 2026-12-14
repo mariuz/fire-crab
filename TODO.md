@@ -161,7 +161,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             twice. Next: `store_big_record` (a new record longer than a page refuses), a record changed
             twice (`update_in_place`), garbage collection between two requests (`DPM_delete`,
             `DPM_backout`); the wire server's own DML through `ods::dpm` instead of `ods::dml`'s
-            first-fit; index maintenance in `apply_changes` (an indexed relation refuses); a write under an open
+            first-fit; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
+            workloads) - unique / key / expression / partial indexes still refuse there, and the executor
+            still refuses to WRITE a relation with a unique or a foreign key; a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
             INSERT .. SELECT; relations with NOT NULL / keys / triggers / defaults; then a caller - the
             wire server - serving a writing procedure through this route.
