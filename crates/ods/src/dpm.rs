@@ -152,6 +152,30 @@ pub fn store_first(file: &mut Image, page_size: usize, rel: u16, format_no: u8, 
     store(file, page_size, rel, format_no, image, tx, &mut Hints::default())
 }
 
+/// [modify] for a writer that keeps no state between statements; a
+/// version too long for a page whole goes the fragmenting way of
+/// [crate::dml::update_record_under].
+#[allow(clippy::too_many_arguments)]
+pub fn modify_first(file: &mut Image, page_size: usize, rel: u16, tx: u32, page_no: u32, slot: u16, image: &[u8], format_no: u8) -> Result<(), String> {
+    if crate::data::RHD_DATA_OFFSET + image.len() + DPG_RPT_OFFSET + 4 > page_size {
+        return crate::dml::update_record_under(file, page_size, rel, tx, page_no, slot, image, format_no);
+    }
+    modify(file, page_size, rel, tx, page_no, slot, image, format_no, &mut Hints::default())
+}
+
+/// [erase] of several records, for a writer that keeps no state between
+/// statements.
+pub fn erase_first(file: &mut Image, page_size: usize, rel: u16, targets: &[(u32, u16)], tx: u32) -> Result<crate::dml::DmlOutcome, String> {
+    if targets.is_empty() {
+        return Ok(crate::dml::DmlOutcome { tx_id: 0, affected: 0 });
+    }
+    let mut hints = Hints::default();
+    for &(page_no, slot) in targets {
+        erase(file, page_size, rel, tx, page_no, slot, &mut hints)?;
+    }
+    Ok(crate::dml::DmlOutcome { tx_id: tx as u64, affected: targets.len() })
+}
+
 /// `locate_space`: for a primary record (`DPM_primary`) the page of the
 /// last store, for a back version (`DPM_secondary`, `secondary` = its
 /// record's page) that page; then every page of the right kind the

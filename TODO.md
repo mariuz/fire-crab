@@ -160,9 +160,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             relation after storing into it - while the relation holds no garbage and no record is changed
             twice. Next: `store_big_record` (a new record longer than a page refuses), a record changed
             twice (`update_in_place`), garbage collection between two requests (`DPM_delete`,
-            `DPM_backout`); the wire server's INSERT goes through `ods::dpm` (`store_first`, nothing remembered between
-            statements); its UPDATE and DELETE still through `ods::dml`'s first-fit, and so do DDL's
-            catalog rows and `gbak`-style restore; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
+            `DPM_backout`); the wire server's INSERT, UPDATE and DELETE go through `ods::dpm` (`store_first`,
+            `modify_first`, `erase_first` - nothing remembered between statements); DDL's catalog rows,
+            the GTT purge and `gbak`-style restore still through `ods::dml`'s first-fit, and so does a
+            version too long for a page; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
             workloads) - unique / key / expression / partial indexes still refuse there, and the executor
             still refuses to WRITE a relation with a unique or a foreign key; a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);

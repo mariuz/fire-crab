@@ -45668,7 +45668,7 @@ fn execute_dml_collecting_inner(
                 // next row's BEFORE trigger must not still count it
                 if publishing {
                     let last = targets.len() - 1;
-                    let out1 = fire_crab_ods::delete_records_under(
+                    let out1 = fire_crab_ods::dpm::erase_first(
                         &mut work, db.page_size, *rel, &targets[last..], dml_tx(stmt_tx)?,
                     )?;
                     deleted += out1.affected;
@@ -45722,7 +45722,7 @@ fn execute_dml_collecting_inner(
                 Vec::new()
             };
             if !publishing {
-                let out = fire_crab_ods::delete_records_under(
+                let out = fire_crab_ods::dpm::erase_first(
                     &mut work, db.page_size, *rel, &targets, dml_tx(stmt_tx)?,
                 )?;
                 deleted += out.affected;
@@ -47505,7 +47505,9 @@ fn write_updated_row(
     descs: &[Descriptor],
     table: &str,
 ) -> Result<(), ExecErr> {
-    fire_crab_ods::update_record_under(
+    // the old version behind, the new one on the line, as the engine's
+    // VIO_modify lays them (ods::dpm)
+    fire_crab_ods::dpm::modify_first(
         work, db.page_size, rel, tx, page, slot, new_img, format_no,
     )?;
     // IDX_modify: an entry is ADDED for every key the update changed;

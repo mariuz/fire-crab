@@ -13,6 +13,17 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — the server's UPDATE and DELETE lay their versions as the engine does
+
+### Changed
+- `fcwire`'s UPDATE goes through `ods::dpm::modify_first` and its DELETE
+  through `erase_first` instead of `dml::update_record_under` /
+  `delete_records_under`: the old version beside its record while the
+  reserved room lasts and then on the pages kept for old versions, a new
+  version the page cannot take split with its head on the line, an erase
+  that fits copying nothing. A version too long for a page whole still
+  goes the fragmenting way of `ods::dml`.
+
 ## 2026-12-14 — the server's INSERT puts a record where the engine would
 
 ### Changed
