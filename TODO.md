@@ -221,7 +221,8 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             must be in the parent's index, a parent's key a child holds is not erased or changed - with
             the engine's two errors, keys of several segments too (a foreign key with a NULL in a
             segment is not verified, yet HOLDS a unique key with the same NULL - measured, the
-            engine's); a key to its own relation, or one
+            engine's) and a relation's key to itself (a tree: refused, cascading down its levels,
+            letting its children go); a key
             that two foreign keys refer to refuses; `apply_changes` writes a foreign key's index
             (`a_foreign_keys_index_is_written_as_the_engine_writes_it`); a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);

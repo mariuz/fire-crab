@@ -13,6 +13,22 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a relation that refers to itself
+
+### Converted
+- `fire_crab_exe`: a foreign key from a relation to its own key is kept
+  on both its sides - the key is at once one of the relation's foreign
+  keys and one referred to. A node is stored under one that is there
+  (or under itself), a node with children is not erased or re-keyed, a
+  cascade goes down the tree's levels through the relation's own
+  system trigger, SET NULL lets the children go.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  three trees (NO ACTION, CASCADE, SET NULL; a node that is its own
+  parent) and seven procedures: 168 requests, 167 agree; thirty-six
+  errors raised alike.
+
 ## 2026-12-14 — foreign keys of several segments
 
 ### Converted

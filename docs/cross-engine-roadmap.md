@@ -125,8 +125,8 @@ right-hand columns are the bridges' state TODAY and the next step.
    CHECK's, and a foreign key's action (CASCADE, SET NULL, SET DEFAULT
    - the keys referred to verified after the post triggers, as
    `IDX_erase` and `IDX_modify_check_constraints` are), keys of
-   several segments too. Next: a relation that refers to itself, an
-   identity column on a store. Unlocks DPM, VIO, BTR key building, the executor and
+   several segments and of a relation to itself too. Next: an
+   identity column on a store, a write under an open cursor. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`
    arithmetic (`Compressor`, `Difference`, `IndexNode` and `IndexJumpNode` are done) - each a line

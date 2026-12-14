@@ -8589,8 +8589,8 @@ impl<'a> Exec<'a> {
     /// system trigger's work, [Exec::fire]). A foreign key with a NULL in
     /// a segment is not verified; a unique key with a NULL in one, though,
     /// IS held by a child's key with the same NULL (measured), and one
-    /// that is all NULL by none. The rest refuses: a relation that refers to
-    /// itself, a key more than one foreign key refers to (the engine asks
+    /// that is all NULL by none. A relation may refer to itself: its key
+    /// is then on both lists. The rest refuses: a key more than one foreign key refers to (the engine asks
     /// ONE of them - `idx_foreign_dep` - and which is its catalog's
     /// business).
     fn foreign_keys(&mut self, relation: &str, rel: u16, all: &[PlainIndex]) -> Result<(Vec<ForeignKey>, Vec<Referred>), String> {
@@ -8638,9 +8638,6 @@ impl<'a> Exec<'a> {
         let (mut foreign, mut referred) = (Vec::new(), Vec::new());
         for r in rows.iter().filter(|r| touches(r)) {
             let target = rows.iter().find(|t| Some(&t.0) == r.3.as_ref()).ok_or("a foreign key to no index unconverted")?;
-            if r.1 == target.1 {
-                return no("a foreign key to itself");
-            }
             let Some(constraint) = constraints
                 .iter()
                 .find(|c| matches!(c.get(cc("RDB$INDEX_NAME")), Some(Value::Text(t)) if t.trim_end() == r.0))
@@ -8660,9 +8657,10 @@ impl<'a> Exec<'a> {
                 if !alike(&ix, &parent_ix) {
                     return no("a foreign key keyed unlike its target");
                 }
-                foreign.push(ForeignKey { ix, constraint, parent: target.1.clone(), parent_rel, parent_ix });
-            } else {
-                // another relation's, to a key of mine
+                foreign.push(ForeignKey { ix, constraint: constraint.clone(), parent: target.1.clone(), parent_rel, parent_ix });
+            }
+            if target.1 == relation {
+                // a relation's (another's, or this one's own), to a key of mine
                 if referred.iter().any(|x: &Referred| x.ix == target.2) {
                     return no("a key more than one foreign key refers to");
                 }
