@@ -139,6 +139,19 @@ pub fn store(
     Ok(InsertOutcome { tx_id: tx as u64, page_no, slot })
 }
 
+/// [store] as an attachment's FIRST store into the relation (nothing
+/// remembered from an earlier one), for a writer that keeps no state
+/// between statements; a record too long for a page goes the fragmenting
+/// way of [crate::dml::insert_record_under].
+pub fn store_first(file: &mut Image, page_size: usize, rel: u16, format_no: u8, image: &[u8], tx: u32) -> Result<InsertOutcome, String> {
+    let fits = crate::dml::packed_rhd(tx, 0, 0, format_no, image).len() <= page_size - (DPG_RPT_OFFSET + 4)
+        && crate::data::RHD_DATA_OFFSET + image.len() + DPG_RPT_OFFSET + 4 <= page_size;
+    if !fits {
+        return crate::dml::insert_record_under(file, page_size, rel, format_no, image, tx);
+    }
+    store(file, page_size, rel, format_no, image, tx, &mut Hints::default())
+}
+
 /// `locate_space`: for a primary record (`DPM_primary`) the page of the
 /// last store, for a back version (`DPM_secondary`, `secondary` = its
 /// record's page) that page; then every page of the right kind the
@@ -251,9 +264,8 @@ fn find_space(
     hints: &mut Hints,
 ) -> Result<Option<(u16, usize)>, String> {
     let aligned = roundup(size);
-    let reserving = crate::page_at(file, page_size, 0)
-        .and_then(crate::header::HeaderPage::decode)
-        .is_some_and(|h| h.flags & HDR_NO_RESERVE == 0);
+    // hdr_flags @22
+    let reserving = crate::page_at(file, page_size, 0).is_some_and(|h| u16_at(h, 22) & HDR_NO_RESERVE == 0);
     let (count, flags, mut space, mut slot, mut used) = {
         let p = page(file, page_size, dp)?;
         let count = u16_at(p, 22) as usize;
@@ -368,7 +380,9 @@ fn mark_full(file: &mut Image, page_size: usize, rel: u16, dp: u32, hints: &mut 
         if slot == min_space {
             while min_space < count {
                 min_space += 1;
-                if p[bits + min_space] & PPG_DP_FULL == 0 {
+                // (on a pointer page with every slot in use the engine
+                // reads one byte past the page here; taken as not full)
+                if p.get(bits + min_space).is_none_or(|b| b & PPG_DP_FULL == 0) {
                     break;
                 }
             }
@@ -507,9 +521,7 @@ fn ensure_disk_space(file: &mut Image, page_size: usize, sequence: usize, relati
         return pip_used;
     }
     let per_pip = (page_size - PIP_BITS_OFFSET) * 8;
-    let no_reserve = crate::page_at(file, page_size, 0)
-        .and_then(crate::header::HeaderPage::decode)
-        .is_some_and(|h| h.flags & HDR_NO_RESERVE != 0);
+    let no_reserve = crate::page_at(file, page_size, 0).is_some_and(|h| u16_at(h, 22) & HDR_NO_RESERVE != 0);
     let mut init = 1usize;
     if !no_reserve {
         init = if sequence > 0 { 64 } else { (pip_used / 16).min(64) };

@@ -114,8 +114,9 @@ right-hand columns are the bridges' state TODAY and the next step.
    request can read the relation after an INSERT; `DPM_update`,
    `fragment` and `DPM_chain` are too, so an UPDATE and a DELETE leave
    the page as the engine leaves it, and `apply_changes` keeps a
-   relation's plain indexes - the same entries as the engine's). Next:
-   the wire server's own DML through `ods::dpm`; unique indexes and
+   relation's plain indexes - the same entries as the engine's; the
+   wire server's INSERT goes through `ods::dpm` too). Next: the wire
+   server's UPDATE and DELETE through `ods::dpm`; unique indexes and
    keys in `apply_changes`. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`

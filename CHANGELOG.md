@@ -13,6 +13,32 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — the server's INSERT puts a record where the engine would
+
+### Changed
+- `fcwire`'s INSERT stores through `ods::dpm::store_first` instead of
+  `dml::insert_record_under`'s first page with a gap: room is kept on a
+  page for a back version of each record, a relation of eight pages
+  grows by aligned extents of eight, the file is extended ahead of need
+  as `ensureDiskSpace` does. A record too long for a page still goes the
+  fragmenting way of `ods::dml`.
+
+### Fixed
+- `stamp_page_scns` stamped the pages the file was only extended by
+  (type 0, no page number): the engine's level-1 `nbackup` carried them
+  and the restore laid them at page 0, over the header. Found by the
+  `growth` gate.
+- `dpm::mark_full` followed the engine one byte past a pointer page
+  whose every slot is in use (a panic here; the engine reads whatever
+  lies behind its buffer). Found by the `growth` gate.
+
+### Tests
+- `qa/serve-real-growth.sh`: the "PIP 0 is spent" cell expected no free
+  page left after the PIP boundary is crossed - true of first-fit, not of
+  the engine, which given the same rows leaves 187 odd pages between its
+  extents (measured). The cell now asks for the last bit taken and fewer
+  than 400 pages free.
+
 ## 2026-12-14 — `apply_changes` keeps a relation's indexes
 
 ### Converted

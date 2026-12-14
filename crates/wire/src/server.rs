@@ -5052,6 +5052,13 @@ impl Database {
             if pno == 0 {
                 continue; // the header IS the era
             }
+            // a page the file was only EXTENDED by (ensureDiskSpace grows
+            // it ahead of need, `ods::dpm`) is not a page yet: type 0, no
+            // number of its own. Stamped, the engine's level-1 carried it
+            // and the restore laid it down at page 0, over the header.
+            if work.page(pno).is_some_and(|p| p[0] == 0) {
+                continue;
+            }
             let seq = pno as usize / per_scn;
             let scn_page = fire_crab_ods::dml::scn_page_no(ps, seq);
             if let Some(p) = work.page_mut(pno) {
@@ -44785,7 +44792,8 @@ fn execute_dml_collecting_inner(
                 // a closure that swallowed it into `None` would have
                 // turned every ODS refusal into "insert failed"
                 let _t = TimeSpan::start("exec:insert-record");
-                fire_crab_ods::insert_record_under(
+                // where the engine's DPM_store puts it (ods::dpm)
+                fire_crab_ods::dpm::store_first(
                     &mut work, db.page_size, *rel, *format_no, image, dml_tx(stmt_tx)?,
                 )?
             };
