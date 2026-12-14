@@ -13,6 +13,28 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a constraint's error, in the engine's words
+
+### Converted
+- `fire_crab_exe`: a duplicate key and a NULL for a NOT NULL column are
+  the engine's errors now, not refusals - `ERR_duplicate_error` and
+  `print_key` (btr.cpp): `violation of PRIMARY or UNIQUE KEY constraint
+  "C" on table "S"."T"` for an index a constraint owns, `attempt to
+  store duplicate value ... in unique index "S"."I"` for one it does
+  not, each with `Problematic key value is ("COL" = v, ...)` (a number
+  plain, a string quoted, a CHAR without its pad, NULL); `validation
+  error for column "S"."T"."COL", value "*** null ***"`. They are
+  runtime errors (`is_runtime_error`): a `WHEN ANY` answers them, the
+  failing statement's writes undone as its savepoint undoes them. A key
+  of another type refuses, as before.
+
+### Tests
+- The request comparison: 70 of 71 agree, five of them in the error both
+  sides raise, compared word for word; `P_T_CATCH` catches a duplicate,
+  a colliding UPDATE and a NULL in turn and reads the table after.
+- `qa/fblto.c` measures its wait with `CLOCK_MONOTONIC` (the
+  `locktimeout` gate's one red cell in a sweep; see TODO.md).
+
 ## 2026-12-14 — the executor writes a table with a primary key
 
 ### Converted

@@ -572,6 +572,10 @@ pub fn is_runtime_error(e: &str) -> bool {
     matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range")
         || e.starts_with("conversion error from string ")
         || e.starts_with("MOD by zero")
+        // a write's (execute_writing; no reading request raises them)
+        || e.starts_with("violation of PRIMARY or UNIQUE KEY constraint ")
+        || e.starts_with("attempt to store duplicate value ")
+        || e.starts_with("validation error for column ")
 }
 
 /// An assignment target.
@@ -5398,6 +5402,34 @@ struct Writable {
     /// the field ids that take no NULL
     not_null: Vec<usize>,
     unique: Vec<PlainIndex>,
+    /// the relation as an error names it: `"SCHEMA"."NAME"`
+    quoted: String,
+    /// field id -> (column name, a CHAR - its pad is not part of a key's text)
+    columns: Vec<(usize, String, bool)>,
+    /// index id -> (the index as an error names it, its constraint's name)
+    index_names: Vec<(u8, String, Option<String>)>,
+}
+
+impl Writable {
+    /// `print_key` (btr.cpp): `("COL" = value, ...)` - `DescPrinter`'s
+    /// text of each segment. A number and a string are printed; another
+    /// type's text is not converted (None).
+    fn print_key(&self, ix: &PlainIndex, row: &[Value]) -> Option<String> {
+        let mut parts = Vec::new();
+        for (fid, ..) in &ix.segs {
+            let (_, name, fixed) = self.columns.iter().find(|c| c.0 == *fid)?;
+            let value = match row.get(*fid) {
+                None | Some(Value::Null) => "NULL".to_string(),
+                Some(Value::Int(i)) => i.to_string(),
+                Some(Value::Text(t)) if t.len() <= 200 => {
+                    format!("'{}'", if *fixed { t.trim_end_matches(' ') } else { t.as_str() })
+                }
+                _ => return None,
+            };
+            parts.push(format!("\"{}\" = {}", name, value));
+        }
+        Some(format!("({})", parts.join(", ")))
+    }
 }
 
 struct Exec<'a> {
@@ -7772,8 +7804,9 @@ impl<'a> Exec<'a> {
     /// would be unique once it is DONE still fails on the row that
     /// collides on the way.
     ///
-    /// A violation is the engine's error to raise, with the constraint's
-    /// name in it: not made here, the request refuses.
+    /// A violation is the engine's error, in the engine's words (the
+    /// constraint or the index named, the key printed): a runtime error
+    /// ([is_runtime_error]) a WHEN ANY handler answers.
     fn constraints(
         &mut self,
         rel: u16,
@@ -7783,8 +7816,13 @@ impl<'a> Exec<'a> {
         after: Option<&[Value]>,
     ) -> Result<(), String> {
         if let Some(row) = after {
-            if w.not_null.iter().any(|&f| matches!(row.get(f), None | Some(Value::Null))) {
-                return Err("a NULL for a NOT NULL column - the engine's validation error unconverted".into());
+            // (the first such column, as the engine's validation walks them)
+            let mut nulls: Vec<usize> =
+                w.not_null.iter().copied().filter(|&f| matches!(row.get(f), None | Some(Value::Null))).collect();
+            nulls.sort_unstable();
+            if let Some(f) = nulls.first() {
+                let name = w.columns.iter().find(|c| c.0 == *f).map(|c| c.1.as_str()).ok_or("a column of no name unconverted")?;
+                return Err(format!("validation error for column {}.\"{}\", value \"*** null ***\"", w.quoted, name));
             }
         }
         for ix in &w.unique {
@@ -7815,7 +7853,22 @@ impl<'a> Exec<'a> {
             let set = self.keys.get_mut(&(rel, ix.id)).expect("just made");
             if let Some(k) = &new {
                 if set.get(k).copied().unwrap_or(0) > 0 {
-                    return Err("a duplicate key in a unique index - the engine's violation unconverted".into());
+                    // ERR_duplicate_error (btr.cpp)
+                    let key = w
+                        .print_key(ix, after.expect("a new key has a record"))
+                        .ok_or("a duplicate key whose value is not printed as the engine prints it - unconverted")?;
+                    let (_, index, constraint) =
+                        w.index_names.iter().find(|n| n.0 == ix.id).ok_or("a unique index of no name unconverted")?;
+                    return Err(match constraint {
+                        Some(c) => format!(
+                            "violation of PRIMARY or UNIQUE KEY constraint \"{}\" on table {} -Problematic key value is {}",
+                            c, w.quoted, key
+                        ),
+                        None => format!(
+                            "attempt to store duplicate value (visible to active transactions) in unique index {} -Problematic key value is {}",
+                            index, key
+                        ),
+                    });
                 }
             }
             if let Some(k) = old {
@@ -7942,6 +7995,11 @@ impl<'a> Exec<'a> {
             return no("another of its name, or no catalog row,");
         }
         let r = mine[0];
+        let Some(Value::Text(schema)) = r.get(rc("RDB$SCHEMA_NAME")) else {
+            return no("no schema");
+        };
+        let schema = schema.trim_end().to_string();
+        let quoted = format!("\"{}\".\"{}\"", schema, relation);
         if !null(r.get(rc("RDB$VIEW_BLR")))
             || !null(r.get(rc("RDB$EXTERNAL_FILE")))
             || !zero(r.get(rc("RDB$RELATION_TYPE")))
@@ -8045,7 +8103,37 @@ impl<'a> Exec<'a> {
             Ok(v) => v.into_iter().filter(|ix| ix.unique).collect(),
             Err(e) => return Err(format!("a write to a relation whose {} unconverted", e)),
         };
-        let w = std::rc::Rc::new(Writable { slots, plain_store, not_null, unique });
+        // what an error names
+        let columns = relation_columns(self.file, self.page_size, relation)
+            .iter()
+            .map(|c| {
+                let fixed = descs.get(c.field_id as usize).is_some_and(|d| d.dtype == fire_crab_ods::format::dtype::TEXT);
+                (c.field_id as usize, c.name.clone(), fixed)
+            })
+            .collect();
+        let text = |v: Option<&Value>| match v {
+            Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+            _ => None,
+        };
+        let (ic, indices) = self.catalog("RDB$INDICES")?;
+        let (cc, constraints) = self.catalog("RDB$RELATION_CONSTRAINTS")?;
+        let mut index_names = Vec::new();
+        for ix in &unique {
+            let Some(name) = indices
+                .iter()
+                .filter(|r| named(r.get(ic("RDB$RELATION_NAME")), relation))
+                .find(|r| matches!(r.get(ic("RDB$INDEX_ID")), Some(Value::Int(i)) if *i == ix.id as i64 + 1))
+                .and_then(|r| text(r.get(ic("RDB$INDEX_NAME"))))
+            else {
+                return no("a unique index of no name");
+            };
+            let constraint = constraints
+                .iter()
+                .find(|r| named(r.get(cc("RDB$INDEX_NAME")), &name))
+                .and_then(|r| text(r.get(cc("RDB$CONSTRAINT_NAME"))));
+            index_names.push((ix.id, format!("\"{}\".\"{}\"", schema, name), constraint));
+        }
+        let w = std::rc::Rc::new(Writable { slots, plain_store, not_null, unique, quoted, columns, index_names });
         self.writable.insert(relation.to_string(), w.clone());
         Ok(w)
     }

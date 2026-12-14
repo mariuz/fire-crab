@@ -334,6 +334,13 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     };
     eng.exec("CREATE TABLE T (ID INTEGER NOT NULL PRIMARY KEY, K INTEGER, S VARCHAR(30), N NUMERIC(12,2))").unwrap();
     eng.exec("CREATE TABLE W (ID INTEGER, K INTEGER, S VARCHAR(20), N NUMERIC(9,2))").unwrap();
+    // a unique index that is no constraint's, over two segments; a unique CHAR
+    eng.exec("CREATE TABLE U (A INTEGER, S VARCHAR(20), C CHAR(8))").unwrap();
+    eng.exec("CREATE UNIQUE INDEX U_AS ON U (A, S)").unwrap();
+    eng.exec("ALTER TABLE U ADD CONSTRAINT U_C UNIQUE (C)").unwrap();
+    eng.exec("INSERT INTO U VALUES (1, 'one', 'uno')").unwrap();
+    eng.exec("INSERT INTO U VALUES (2, NULL, 'two')").unwrap();
+    eng.exec("INSERT INTO U VALUES (NULL, NULL, NULL)").unwrap();
     eng.exec(
         "EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 200) DO BEGIN \
          INSERT INTO W VALUES (:I, IIF(MOD(:I, 11) = 0, NULL, MOD(:I * 7919, 50)), 'w' || MOD(:I, 31), :I * 0.75); \
@@ -377,6 +384,9 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_T_DUP", "(A INTEGER) AS BEGIN INSERT INTO T (ID, K) VALUES (:A, 1); END", vec![vec!["5"]]),
         ("P_T_NULL", "(A INTEGER) AS BEGIN INSERT INTO T (K) VALUES (:A); END", vec![vec!["5"]]),
         ("P_T_SHIFT", "(A INTEGER) AS BEGIN UPDATE T SET ID = ID + :A; END", vec![vec!["1"]]),
+        // a violation under a handler: caught, what the statement wrote undone, the request goes on
+        ("P_T_CATCH", "(A INTEGER) RETURNS (R INTEGER, N INTEGER) AS BEGIN R = 0; BEGIN INSERT INTO T (ID, K) VALUES (:A, 1); R = 1; WHEN ANY DO R = -1; END BEGIN UPDATE T SET ID = ID + :A WHERE ID < 20; R = R + 10; WHEN ANY DO R = R - 10; END BEGIN INSERT INTO T (K) VALUES (:A); WHEN ANY DO R = R * 3; END SELECT COUNT(*) FROM T INTO :N; SUSPEND; END", vec![vec!["5"], vec!["5000"], vec!["1"]]),
+        ("P_U_DUP", "(A INTEGER, S VARCHAR(20)) AS BEGIN INSERT INTO U (A, S, C) VALUES (:A, :S, :S); END", vec![vec!["1", "one"], vec!["2", "two"], vec!["3", "x"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_ROWS", "(A INTEGER) RETURNS (I INTEGER, R INTEGER) AS BEGIN I = 3; WHILE (I >= -1) DO BEGIN R = A / I; SUSPEND; I = I - 1; END WHEN ANY DO BEGIN R = -99; SUSPEND; END END", vec![vec!["12"]]),
         ("P_EXC_NEST", "(A INTEGER) RETURNS (R VARCHAR(20)) AS BEGIN BEGIN R = 'inner ' || MOD(7, A); SUSPEND; WHEN ANY DO BEGIN R = 'caught inside'; SUSPEND; END END R = 'after ' || (10 / A); SUSPEND; WHEN ANY DO BEGIN R = 'caught outside'; SUSPEND; END END", vec![vec!["2"], vec!["0"]]),
@@ -404,6 +414,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     let mut not_compiled: Vec<&str> = Vec::new();
     let (mut requests, mut messages, mut diffs) = (0usize, 0usize, Vec::new());
     let mut refused: Vec<String> = Vec::new();
+    let mut raised: Vec<String> = Vec::new();
     for (name, _, runs) in &procs {
         let blr = fire_crab_exe::procedure_blr(&img, ps, name).unwrap_or_else(|e| panic!("{}: its BLR is not read: {}", name, e));
         let blr_hex = hex(&blr);
@@ -444,6 +455,9 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
                 refused.push(format!("{}{:?}: {}{}", name, args, &rust[4..], if cpp.starts_with("ERR ") { " [the engine raises]" } else { "" }));
                 continue;
             }
+            if cpp == rust && cpp.starts_with("ERR ") {
+                raised.push(format!("{}{:?}: {}", name, args, &cpp[4..]));
+            }
             if cpp != rust {
                 let (c, r): (Vec<&str>, Vec<&str>) = (cpp.lines().collect(), rust.lines().collect());
                 let at = c.iter().zip(r.iter()).position(|(x, y)| x != y).unwrap_or(c.len().min(r.len()));
@@ -457,17 +471,21 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         eprintln!("  refused: {}", r);
     }
     assert!(diffs.is_empty(), "the executors differ\n{}", diffs.join("\n"));
-    // the refusals are the ones known: a double division by zero, which
-    // this executor does not raise as the engine does - and so must not
-    // let a WHEN ANY handler answer for it - and the three writes the
-    // engine itself refuses with a constraint's error (a duplicate key
-    // stored, a NULL for the key, an UPDATE colliding on its way), which
-    // fire-crab detects and does not word. A new one is a regression
-    assert_eq!(refused.len(), 4, "{:?}", refused);
-    assert_eq!(refused.iter().filter(|r| r.ends_with("[the engine raises]")).count(), 3, "{:?}", refused);
+    for r in &raised {
+        eprintln!("  both raise: {}", r);
+    }
+    // the one refusal known: a double division by zero, which this
+    // executor does not raise as the engine does - and so must not let a
+    // WHEN ANY handler answer for it. A new one is a regression
+    assert_eq!(refused.len(), 1, "{:?}", refused);
+    // and the writes that break a constraint leave BOTH with the engine's
+    // error, word for word: a duplicate primary key stored, a NULL for
+    // the key, an UPDATE colliding on its way, a duplicate in a unique
+    // index of two segments, a duplicate CHAR under a named constraint
+    assert_eq!(raised.len(), 5, "{:?}", raised);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
-    assert!(refused.iter().all(|r| r.starts_with("P_T_") || r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 65 && messages >= 3500);
+    assert!(refused.iter().all(|r| r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
+    assert!(requests >= 71 && messages >= 4000);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

@@ -210,23 +210,26 @@ each message it sends comes back as a line. The message layouts are the
 compiled `MessageNode`'s own `Format`, so nothing about alignment is
 restated on this side. `tests/live.rs` gives the same bytes - a
 procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
-messages: 61 of 65 requests agree whole, and the other four are
-requests the Rust executor refuses (three writes that break a
-constraint, which the engine refuses too with an error fire-crab does
-not make; a double division by zero under a handler). The first run
+messages: 70 of 71 requests agree whole - five of them in the ERROR
+both raise, word for word - and the other one is a request the Rust
+executor refuses (a double division by zero under a handler). The first run
 of this test had three more refusals - procedures with `WHEN ANY DO` -
 and `blr_block` was converted from it; then the procedures that write.
 
-Twenty-nine of the requests WRITE - twenty-six run, three the engine
-itself refuses with a constraint's error and fire-crab refuses with it
-(a duplicate key stored, a NULL for the key, an UPDATE colliding on its
-way): a searched UPDATE or DELETE, an INSERT, writes to a table with a
-primary key (a key moved, a key freed by a DELETE and stored again),
+Thirty-five of the requests WRITE - thirty run, five break a constraint
+and leave both executors with the engine's error (a duplicate primary
+key stored, a NULL for the key, an UPDATE colliding on its way, a
+duplicate in a unique index of two segments, a duplicate CHAR under a
+named constraint; the constraint or index named and the key printed as
+`print_key` prints it): a searched UPDATE or DELETE, an INSERT, writes
+to a table with a primary key (a key moved, a key freed by a DELETE and
+stored again), a violation caught by a `WHEN ANY` with the statement's
+writes undone and the request going on,
 `ROW_COUNT` after each kind of statement, a later statement reading what
 an earlier one changed, and an UPDATE - and an INSERT - that fails
 inside a block with a handler. The engine runs each in a transaction `Live` rolls back;
 `fire_crab_exe::execute_writing` runs it against an overlay and returns
-the changes as a list (2464 of them), and the file is
+the changes as a list (2485 of them), and the file is
 never written by either. What they send is compared like any other
 request's.
 
@@ -274,7 +277,7 @@ records) send the engine's messages. It first showed that `encode_record` left t
 bits of the NULL flags clear where `Record::nullify` sets them.
 
 It also runs the BLR fire-crab's own compiler makes of the procedure
-text in the engine: 54 runs, the same messages as the engine's BLR,
+text in the engine: 60 runs, the same messages as the engine's BLR,
 including the procedures whose bytes differ. That comparison is what
 found the compiler leaving out the STATEMENT SAVEPOINT: the engine ran
 its unwrapped BLR of the failing UPDATE to another sum than its own

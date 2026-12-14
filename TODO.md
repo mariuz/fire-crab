@@ -158,6 +158,13 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             server waits by a monotonic clock (`dblocks::now_ms`); the rig (`qa/fblto.c`) measured with
             `time(0)`, the wall clock, which may step. The rig now measures with `CLOCK_MONOTONIC` and
             the gate prints what the rig said when the cell is red - so a second time will say which.
+      - [ ] `qa/serve-real-fkaction.sh` cells 14b/14c went red ONCE in a sweep (2026-12-14, under `-j 8`;
+            green twice alone after it): they assert where the ENGINE puts `FA`'s `RDB$INDICES` row after
+            a `DROP TABLE` freed a slot - physically before `FB`'s. In that run the engine's own file had
+            them in creation order (`FB`, `FA`): the dropped row was not yet collected when `FA` was
+            stored, so the slot was not free. The cells depend on the engine's garbage collection having
+            run between two isql statements. Make them wait for it (a full read of `RDB$INDICES` before
+            `CREATE TABLE RA`, or a retry of the build) or record the other order as the engine's too.
       - [ ] `fire_crab_exe` writes: UPDATE, DELETE and INSERT .. VALUES run against an overlay
             (`parse_writing` / `execute_writing`) over a relation with nothing beside its records, and
             `apply_changes` writes the list into the file (the engine reads it as its own, `gfix` clean).
@@ -171,8 +178,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             the GTT purge and `gbak`-style restore still through `ods::dml`'s first-fit; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
             workloads) - unique / key / expression / partial indexes still refuse there, and the executor
             writes a relation with a unique index, a primary key and NOT NULL columns (a duplicate key
-            and a NULL are detected as each record is written and REFUSED - the engine's error is not
-            made, so a WHEN handler cannot catch one); a foreign key, or a key one refers to, refuses; a write under an open
+            and a NULL are detected as each record is written and raise the engine's error, in its words,
+            which a WHEN ANY answers; a key of a type `print_key` is not converted for - not a number or a
+            string - refuses instead); a foreign key, or a key one refers to, refuses; a write under an open
             cursor and a subquery in a writing loop (the engine fetches lazily and sees its own changes);
             INSERT .. SELECT; relations with NOT NULL / keys / triggers / defaults; then a caller - the
             wire server - serving a writing procedure through this route.
