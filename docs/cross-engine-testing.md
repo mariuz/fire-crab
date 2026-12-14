@@ -295,6 +295,22 @@ then natural scans, an aggregate, an UPDATE and a DELETE of the new
 records) send the engine's messages. It first showed that `encode_record` left the unused
 bits of the NULL flags clear where `Record::nullify` sets them.
 
+`a_sweep_leaves_what_the_engines_sweep_leaves` does the same for the
+collector. The engine makes garbage in a table of 700 rows - every row
+changed, a third deleted, changed twice, changed and then deleted, all
+deleted, the first pages emptied, every row grown past what its page
+holds, and an insert, an update, a delete and a growing update ROLLED
+BACK (through isql, `SET TRANSACTION NO AUTO UNDO`, so the versions
+stay) - the file is copied, `gfix -sweep` runs over one copy and
+`ods::gc::sweep` over the other, and the relation must lie the same:
+the same lines given up, the same counts, the same pages gone from the
+pointer page and free in the inventory, the same pages marked swept.
+Twelve kinds of garbage, each again under three indexes: 24 of 24. The
+indexed runs also measure what is NOT converted: the engine's sweep
+takes the index entries of the versions it collects (20826 left), Rust's
+leaves them (29300; every entry the engine kept is among them, and the
+rows read the same through each index).
+
 It also runs the BLR fire-crab's own compiler makes of the procedure
 text in the engine: 71 runs, the same messages as the engine's BLR,
 including the procedures whose bytes differ. That comparison is what

@@ -32,6 +32,10 @@
 //! (a line given up; an empty page leaving the relation, alone or as the
 //! last of its extent) and `PAG_release_pages` under it.
 //!
+//! The garbage collector's page work is here too: `delete_version`
+//! (`delete_record`), `backout` (`VIO_backout`, `DPM_backout`) and
+//! `check_swept`; `ods::gc::sweep` decides what goes and these take it.
+//!
 //! A record longer than a page is `store_big_record`'s: its end goes,
 //! a page's worth at a time, onto pages of its own, and the head that is
 //! left is stored like any record. Not here: a blob's page.
@@ -1177,6 +1181,145 @@ fn delete_tail(file: &mut Image, page_size: usize, rel: u16, mut flags: u16, mut
     Ok(())
 }
 
+/// `delete_record` (vio.cpp), the garbage collector's unit: one version's
+/// line given up (`DPM_delete`), then the pieces it continued in
+/// (`delete_tail`).
+pub fn delete_version(file: &mut Image, page_size: usize, rel: u16, page_no: u32, line: u16, hints: &mut Hints) -> Result<(), String> {
+    let (flags, next) = {
+        let p = page(file, page_size, page_no)?;
+        let at = u16_at(p, DPG_RPT_OFFSET + line as usize * 4) as usize;
+        if line >= u16_at(p, 22) || at == 0 {
+            return Err("cannot find record back version (291)".into());
+        }
+        (u16_at(p, at + 10), if u16_at(p, at + 10) & crate::data::flags::INCOMPLETE != 0 { (u32_at(p, at + 16), u16_at(p, at + 20)) } else { (0, 0) })
+    };
+    delete_line(file, page_size, rel, page_no, line, hints)?;
+    delete_tail(file, page_size, rel, flags, next, hints)
+}
+
+/// `VIO_backout`'s page work for a version with one behind it: the
+/// version of a transaction that never committed goes, and the one
+/// behind is the record again. `image` is that version's data, whole.
+///
+/// Both on one page, and the old one kept whole (`DPM_backout`): the
+/// record's line simply takes over the old version's bytes and the old
+/// version's line is given up - nothing moves, and the page's full mark
+/// is not looked at. Otherwise the old version is brought forward
+/// (`DPM_update` on the record's line, under its own transaction and
+/// with what is behind IT), and its old copy deleted (`delete_record`).
+/// Either way the pieces the outgoing version continued in go
+/// (`delete_tail`).
+pub fn backout(file: &mut Image, page_size: usize, rel: u16, page_no: u32, slot: u16, image: &[u8], hints: &mut Hints) -> Result<(), String> {
+    use crate::data::flags as f;
+    let header = |p: &[u8], line: u16| -> Result<(usize, u16, (u32, u16), (u32, u16)), String> {
+        let at = u16_at(p, DPG_RPT_OFFSET + line as usize * 4) as usize;
+        if line >= u16_at(p, 22) || at == 0 {
+            return Err("cannot find record back version (291)".into());
+        }
+        let flags = u16_at(p, at + 10);
+        Ok((at, flags, (u32_at(p, at + 4), u16_at(p, at + 8)), if flags & f::INCOMPLETE != 0 { (u32_at(p, at + 16), u16_at(p, at + 20)) } else { (0, 0) }))
+    };
+    let (_, flags, (b_page, b_line), tail) = header(page(file, page_size, page_no)?, slot)?;
+    let deleted = flags & f::DELETED != 0;
+    if b_page == page_no && flags & f::DELTA == 0 {
+        let p = page_mut(file, page_size, page_no)?;
+        let (from, to) = (DPG_RPT_OFFSET + b_line as usize * 4, DPG_RPT_OFFSET + slot as usize * 4);
+        if b_line >= u16_at(p, 22) || u16_at(p, from) == 0 {
+            return Err("cannot find record back version (291)".into());
+        }
+        p.copy_within(from..from + 4, to);
+        p[from..from + 4].fill(0);
+        let at = u16_at(p, to) as usize;
+        let fl = u16_at(p, at + 10) & !(f::CHAIN | f::GC_ACTIVE);
+        put16(p, at + 10, fl);
+        let mut n = u16_at(p, 22) as usize;
+        loop {
+            n -= 1;
+            if n == 0 || u16_at(p, DPG_RPT_OFFSET + n * 4 + 2) != 0 {
+                break;
+            }
+        }
+        put16(p, 22, n as u16 + 1);
+        return if deleted { Ok(()) } else { delete_tail(file, page_size, rel, flags, tail, hints) };
+    }
+    let (b_tx, b_flags, behind, b_format) = {
+        let q = page(file, page_size, b_page)?;
+        let (at, b_flags, behind, _) = header(q, b_line)?;
+        (u32_at(q, at), b_flags, behind, q[at + 12])
+    };
+    update(file, page_size, rel, page_no, slot, (b_tx, behind.0, behind.1, b_flags & (f::DELETED | f::DELTA), b_format), image, hints)?;
+    if !deleted {
+        delete_tail(file, page_size, rel, flags, tail, hints)?;
+    }
+    delete_version(file, page_size, rel, b_page, b_line, hints)
+}
+
+/// `check_swept`: a sweeper leaving a data page asks whether a later
+/// sweep has anything to do there. Not if it holds primary versions
+/// only - no old version, no piece, no blob, no deleted stub, nothing
+/// behind any of them - each written by a transaction no younger than
+/// `oldest` (the sweeper's `tra_oldest`: the oldest interesting
+/// transaction as the header had it when the sweep began). Such a page
+/// is marked swept, on itself and on its pointer page, and a sweeper
+/// passes it by until something is written there again.
+pub fn check_swept(file: &mut Image, page_size: usize, rel: u16, dp: u32, oldest: u64, hints: &mut Hints) -> Result<(), String> {
+    use crate::data::flags as f;
+    let capacity = data_pages_per_pp(page_size) as usize;
+    let sequence = {
+        let p = page(file, page_size, dp)?;
+        if p[0] != PageType::Data as u8 || u16_at(p, 20) != rel {
+            return Ok(());
+        }
+        u32_at(p, 16) as usize
+    };
+    let (pp_sequence, slot) = ((sequence / capacity) as u32, sequence % capacity);
+    let Some(pp) = pointer_page_no(file, rel, pp_sequence) else { return Ok(()) };
+    {
+        let q = page(file, page_size, pp)?;
+        if slot >= u16_at(q, 24) as usize || u32_at(q, PPG_PAGE + slot * 4) != dp || q[PPG_PAGE + capacity * 4 + slot] & (PPG_DP_SECONDARY | PPG_DP_SWEPT) != 0 {
+            return Ok(());
+        }
+    }
+    let p = page(file, page_size, dp)?;
+    for line in 0..u16_at(p, 22) as usize {
+        let at = u16_at(p, DPG_RPT_OFFSET + line * 4) as usize;
+        if at == 0 {
+            continue;
+        }
+        let flags = u16_at(p, at + 10);
+        // (`Ods::getTraNum`: a long transaction number keeps its high
+        // half behind the header)
+        let tx = u32_at(p, at) as u64 | if flags & f::LONG_TRANUM != 0 { (u16_at(p, at + 14) as u64) << 32 } else { 0 };
+        if tx > oldest || flags & (f::BLOB | f::CHAIN | f::FRAGMENT | f::DELETED) != 0 || u32_at(p, at + 4) != 0 {
+            return Ok(());
+        }
+    }
+    page_mut(file, page_size, dp)?[1] |= DPG_SWEPT;
+    mark_full(file, page_size, rel, dp, hints)
+}
+
+/// A data page written to is no longer swept. `DPM_store`, `DPM_update`
+/// and the rest say so as they write (and so does everything in this
+/// module); this is the same said AFTERWARDS for the writers that do not
+/// - `ods::dml`, the catalog's patches - over the pages an image was
+/// changed in. Left marked, the engine's sweep would pass the page by:
+/// old versions never collected there, and a dead transaction's
+/// versions still on it when the oldest interesting transaction moves
+/// past them.
+pub fn unsweep(file: &mut Image, page_size: usize, pages: &[u32]) {
+    for &n in pages {
+        let Some(p) = file.page(n) else { continue };
+        if p[0] != PageType::Data as u8 || p[1] & DPG_SWEPT == 0 {
+            continue;
+        }
+        let rel = u16_at(p, 20);
+        if let Some(p) = file.page_mut(n) {
+            p[1] &= !DPG_SWEPT;
+        }
+        let _ = mark_full(file, page_size, rel, n, &mut Hints::default());
+    }
+}
+
 /// `VIO_update_in_place`'s page work: a transaction writing AGAIN a
 /// record whose newest version is already its own - a second UPDATE, an
 /// UPDATE or a DELETE of what it stored, a DELETE of what it changed.
@@ -1532,6 +1675,61 @@ mod tests {
         let r = crate::data::DataPage::decode(f.page(at.page_no).unwrap()).unwrap().record(at.slot).unwrap();
         assert_eq!((r.flags & (flags::INCOMPLETE | flags::LARGE), crate::data::assembled_image(&f, PS, &r).unwrap()), (0, image.clone()));
         assert_eq!(u32_at(f.page(1).unwrap(), 16) as usize, *tails.iter().min().unwrap(), "pip_min comes down to the lowest page freed");
+    }
+
+    #[test]
+    fn a_sweep_takes_versions_as_the_engine_takes_them() {
+        use crate::data::flags;
+        let swept = |f: &Image| (f.page(3).unwrap()[1] & DPG_SWEPT != 0, f.page(2).unwrap()[PPG_PAGE + data_pages_per_pp(PS) as usize * 4] & PPG_DP_SWEPT != 0);
+        let mut f = file();
+        let mut hints = Hints::default();
+        let image: Vec<u8> = (0..300).map(|i| (i * 13 % 251) as u8).collect();
+        for _ in 0..4 {
+            store(&mut f, PS, 42, 1, &image, 7, &mut hints).unwrap();
+        }
+        let mut changed = image.clone();
+        changed[100] ^= 0xff;
+        modify(&mut f, PS, 42, 9, 3, 1, &changed, 1, &mut hints).unwrap(); // differences on line 4
+        erase(&mut f, PS, 42, 9, 3, 2, &mut hints).unwrap(); // the old record under line 5
+        // versions behind, a stub: a sweeper has work here
+        check_swept(&mut f, PS, 42, 3, 9, &mut hints).unwrap();
+        assert_eq!(swept(&f), (false, false));
+
+        // transaction 9 never committed. Its update: the version behind
+        // is differences, so it is brought forward onto the record's
+        // line - under its own transaction - and its old line given up
+        backout(&mut f, PS, 42, 3, 1, &image, &mut hints).unwrap();
+        let (o, _, fl, b_page, b_line) = primary(&f, 1);
+        assert_eq!((fl & (flags::DELTA | flags::CHAIN | flags::DELETED), b_page, b_line), (0, 0, 0));
+        assert_eq!(u32_at(f.page(3).unwrap(), o), 7);
+        let r = crate::data::DataPage::decode(f.page(3).unwrap()).unwrap().record(1).unwrap();
+        assert_eq!(crate::data::assembled_image(&f, PS, &r).unwrap(), image);
+        assert_eq!(u16_at(f.page(3).unwrap(), DPG_RPT_OFFSET + 4 * 4), 0);
+        // its delete: the old record lies whole on the same page, and
+        // the record's line just takes its bytes back
+        let was = primary(&f, 5).0;
+        backout(&mut f, PS, 42, 3, 2, &[], &mut hints).unwrap();
+        let (o, _, fl, b_page, _) = primary(&f, 2);
+        assert_eq!((o, fl & (flags::CHAIN | flags::DELETED), b_page), (was, 0, 0));
+        assert_eq!(u16_at(f.page(3).unwrap(), 22), 4, "the page's count comes down to its last line in use");
+
+        // nothing but primary versions now: swept, once the oldest
+        // interesting transaction has reached theirs
+        check_swept(&mut f, PS, 42, 3, 6, &mut hints).unwrap();
+        assert_eq!(swept(&f), (false, false));
+        check_swept(&mut f, PS, 42, 3, 7, &mut hints).unwrap();
+        assert_eq!(swept(&f), (true, true));
+        // ...until something is written there
+        unsweep(&mut f, PS, &[3]);
+        assert_eq!(swept(&f), (false, false));
+
+        // every record gone: the page leaves the relation and is free again
+        for line in 0..4 {
+            delete_version(&mut f, PS, 42, 3, line, &mut hints).unwrap();
+        }
+        assert_eq!(u16_at(f.page(2).unwrap(), 24), 0, "the pointer page names no page");
+        assert!(f.page(1).unwrap()[PIP_BITS_OFFSET] & (1 << 3) != 0, "page 3 is free in the inventory");
+        assert!(delete_version(&mut f, PS, 42, 3, 0, &mut hints).is_err());
     }
 
     #[test]

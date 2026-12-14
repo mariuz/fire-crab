@@ -3831,6 +3831,8 @@ struct Database {
     /// whether this attachment currently counts in [DbGate::active_tx] -
     /// set at its transaction's first write, cleared when it ends
     counted_tx: bool,
+    /// the image being installed is a sweep's own (its swept marks stay)
+    sweeping: bool,
     /// what the verify attach counted, for `op_info_database` to answer
     /// gfix's sixteen validation items from - `None` on every attachment
     /// that did not carry `isc_dpb_verify`
@@ -5027,6 +5029,14 @@ impl Database {
     fn stamp_page_scns(&self, work: &mut fire_crab_ods::Image) {
         let base = self.bytes();
         let ps = self.page_size;
+        // A DATA PAGE WRITTEN TO IS NO LONGER SWEPT - for every writer,
+        // here where every changed image passes, rather than in each of
+        // them (see `ods::dpm::unsweep`). The sweep's own image is the
+        // one that must not pass: the marks are what it has just made.
+        if !self.sweeping {
+            let changed = work.changed_pages(&base);
+            fire_crab_ods::dpm::unsweep(work, ps, &changed);
+        }
         if ps < 28 || work.num_pages() < 3 {
             return;
         }
@@ -5990,6 +6000,7 @@ fn load_database(path: &str) -> Option<Database> {
         attachments,
         my_kick_gen,
         counted_tx: false,
+        sweeping: false,
         val_counts: None,
         shared,
         write: None,
@@ -40177,7 +40188,10 @@ impl Database {
         };
         let out = fire_crab_ods::gc::sweep(&mut work, self.page_size, &held)
             .map_err(HeaderDpbErr::Other)?;
-        self.flush_and_install(work).map_err(HeaderDpbErr::Other)?;
+        self.sweeping = true;
+        let flushed = self.flush_and_install(work);
+        self.sweeping = false;
+        flushed.map_err(HeaderDpbErr::Other)?;
         self.end_write();
         Ok(out)
     }
@@ -149617,6 +149631,7 @@ mod tests {
             },
             my_kick_gen: 0,
             counted_tx: false,
+            sweeping: false,
             val_counts: None,
             nested_tx: Vec::new(),
             page_size: 4096,
@@ -149934,6 +149949,7 @@ mod tests {
             },
             my_kick_gen: 0,
             counted_tx: false,
+            sweeping: false,
             val_counts: None,
             nested_tx: Vec::new(),
             page_size: 8192,
@@ -153280,6 +153296,7 @@ mod tests {
             },
             my_kick_gen: 0,
             counted_tx: false,
+            sweeping: false,
             val_counts: None,
             nested_tx: Vec::new(),
             page_size: 4096,
@@ -163252,6 +163269,7 @@ mod tests {
             },
             my_kick_gen: 0,
             counted_tx: false,
+            sweeping: false,
             val_counts: None,
             nested_tx: Vec::new(),
             page_size: 4096,

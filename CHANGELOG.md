@@ -13,6 +13,39 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — the sweep's page work is the engine's
+
+### Converted
+- `ods::dpm::delete_version` (`delete_record`: `DPM_delete`, then
+  `delete_tail`), `backout` (`VIO_backout`'s page work - `DPM_backout`
+  where the old version lies whole on the record's page, the old
+  version brought forward by `DPM_update` and its copy deleted where it
+  does not) and `check_swept`.
+- `ods::gc::sweep` decides what goes as before and takes it with these:
+  a page's count comes down, its full mark goes at a quarter free, an
+  emptied page leaves the relation and returns to the inventory, a page
+  left with clean primary versions is marked swept. It used to zero the
+  line and leave the rest, and to restore a rolled-back version with
+  `ods::dml`'s own placement.
+- A purged record no longer keeps `rhd_delta`; a fragmented record's
+  old versions are collected (they were skipped).
+
+### Fixed
+- A data page marked swept stayed marked when `ods::dml` or a catalog
+  patch wrote to it - only `ods::dpm` said otherwise. The engine's sweep
+  passes a swept page by, so old versions there were never collected
+  and a dead transaction's could outlive the oldest interesting
+  transaction moving past them. `dpm::unsweep` runs over the changed
+  pages of every image the server installs (the sweep's own excepted).
+
+### Tests
+- `a_sweep_leaves_what_the_engines_sweep_leaves`: twelve kinds of
+  garbage, four of them rolled back, bare and under three indexes; one
+  copy swept by `gfix -sweep`, one by `ods::gc::sweep`: 24 of 24 lie
+  the same. Index entries left: 20826 by the engine, 29300 by Rust -
+  `IDX_garbage_collect` is not converted, and the test says so.
+- `dpm::tests::a_sweep_takes_versions_as_the_engine_takes_them`.
+
 ## 2026-12-14 — a detach is answered when the attachment is gone
 
 ### Fixed

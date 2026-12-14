@@ -667,6 +667,161 @@ fn layout(path: &str, rel: u16) -> Vec<String> {
     out
 }
 
+/// WHAT A SWEEP LEAVES. The engine makes garbage in a table - old
+/// versions behind changed records, stubs of deleted ones - in
+/// transactions of its own; the file is copied, `gfix -sweep` runs over
+/// one copy and `ods::gc::sweep` over the other, and the relation must
+/// lie the same in both: the same lines given up, the same pages gone
+/// from the pointer page and back in the inventory.
+#[test]
+fn a_sweep_leaves_what_the_engines_sweep_leaves() {
+    if !cxx::available() {
+        eprintln!("skipped: no engine on this box");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("fc-cxx-sweep-{}", std::process::id()));
+    let path = |tag: &str| format!("{}-{}.fdb", base.to_string_lossy(), tag);
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("every row changed once", vec!["UPDATE W SET K = K + 1"]),
+        ("a third deleted", vec!["DELETE FROM W WHERE MOD(ID, 3) = 0"]),
+        ("changed, then changed again", vec!["UPDATE W SET K = K + 1", "UPDATE W SET S = S || 'more' WHERE MOD(ID, 2) = 0"]),
+        ("changed, then some deleted", vec!["UPDATE W SET S = S || 'grown by this'", "DELETE FROM W WHERE MOD(ID, 4) = 0"]),
+        ("all deleted", vec!["DELETE FROM W"]),
+        ("the first pages emptied", vec!["DELETE FROM W WHERE ID <= 350"]),
+        ("every row grown", vec!["UPDATE W SET S = S || RPAD('g', 50, 'g')"]),
+        ("an insert rolled back", vec!["ROLLED BACK: INSERT INTO W (ID, K, S) SELECT ID + 1000, K, S FROM W WHERE ID <= 200"]),
+        ("an update rolled back", vec!["ROLLED BACK: UPDATE W SET K = K + 1"]),
+        ("a delete rolled back", vec!["ROLLED BACK: DELETE FROM W WHERE MOD(ID, 3) = 0"]),
+        ("a growing update rolled back", vec!["ROLLED BACK: UPDATE W SET S = S || RPAD('g', 50, 'g')"]),
+        ("changed, then a change rolled back", vec!["UPDATE W SET K = K + 1", "ROLLED BACK: UPDATE W SET S = S || 'x' WHERE MOD(ID, 2) = 0"]),
+    ];
+    // a transaction that leaves its versions behind when it rolls back
+    // (NO AUTO UNDO: the rollback only marks it dead), through isql
+    let rolled_back = |db: &str, sql: &str| {
+        use std::io::Write;
+        let mut child = std::process::Command::new("isql").args(["-q", "-user", "SYSDBA", db]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("isql");
+        child.stdin.take().unwrap().write_all(format!("COMMIT;\nSET TRANSACTION NO AUTO UNDO;\n{};\nROLLBACK;\n", sql).as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "isql: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let mut alike = 0;
+    let (mut left_by_engine, mut left_by_rust) = (0usize, 0usize);
+    let runs: Vec<(String, &Vec<&str>, bool)> = cases.iter().map(|(n, g)| (n.to_string(), g, false)).chain(cases.iter().map(|(n, g)| (format!("{}, indexed", n), g, true))).collect();
+    for (name, garbage, indexed) in &runs {
+        let (name, indexed) = (name.as_str(), *indexed);
+        let (seed, by_engine, by_rust) = (path("seed"), path("engine"), path("rust"));
+        for p in [&seed, &by_engine, &by_rust] {
+            let _ = std::fs::remove_file(p);
+        }
+        let Ok(eng) = cxx::Engine::create(&seed) else {
+            eprintln!("skipped: the embedded engine did not create {}", seed);
+            return;
+        };
+        eng.exec("CREATE TABLE W (ID INTEGER, K INTEGER, S VARCHAR(200))").unwrap();
+        eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 700) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 150), 'y')); I = I + 1; END END").unwrap();
+        let rel: u16 = eng.query("SELECT RDB$RELATION_ID FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'W'").unwrap().lines()[0].trim().parse().unwrap();
+        if indexed {
+            eng.exec("CREATE UNIQUE INDEX W_ID ON W (ID)").unwrap();
+            eng.exec("CREATE INDEX W_K ON W (K)").unwrap();
+            eng.exec("CREATE DESCENDING INDEX W_S ON W (S)").unwrap();
+        }
+        let mut eng = Some(eng);
+        for g in garbage.iter() {
+            match g.strip_prefix("ROLLED BACK: ") {
+                Some(sql) => {
+                    eng = None; // the file is isql's now
+                    rolled_back(&seed, sql);
+                }
+                None => eng.as_ref().expect("the engine's statements come first").exec(g).unwrap(),
+            }
+        }
+        drop(eng);
+        std::fs::copy(&seed, &by_engine).unwrap();
+        std::fs::copy(&seed, &by_rust).unwrap();
+        let before = layout(&seed, rel).len();
+
+        let out = std::process::Command::new("gfix").args(["-sweep", &by_engine]).env("ISC_USER", "SYSDBA").output().expect("gfix");
+        assert!(out.status.success(), "gfix -sweep: {}", String::from_utf8_lossy(&out.stderr));
+        let (mut img, ps) = image(&by_rust);
+        let swept = ods::gc::sweep(&mut img, ps, &|_| false).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        eprintln!("  {}: rust's sweep: {:?}", name, swept);
+        std::fs::write(&by_rust, img.to_bytes()).unwrap();
+
+        if std::env::var("FC_LAYOUT_DUMP").is_ok() {
+            let counters = |db: &str| {
+                let (img, _) = image(db);
+                let h = img.page(0).unwrap();
+                let q = |a: usize| u64::from_le_bytes(h[a..a + 8].try_into().unwrap());
+                format!("next {} oldest {} active {} snapshot {}", q(40), q(48), q(56), q(64))
+            };
+            let (img, _) = image(&seed);
+            let mut txs: Vec<u32> = img.pages().filter(|p| p[0] == 5 && u16::from_le_bytes([p[20], p[21]]) == rel).flat_map(|p| (0..u16::from_le_bytes([p[22], p[23]]) as usize).filter_map(|l| { let o = u16::from_le_bytes([p[24 + l * 4], p[25 + l * 4]]) as usize; (o != 0).then(|| u32::from_le_bytes(p[o..o + 4].try_into().unwrap())) }).collect::<Vec<_>>()).collect();
+            txs.sort_unstable();
+            txs.dedup();
+            let behind = |db: &str| {
+                let (img, _) = image(db);
+                let n: usize = img.pages().filter(|p| p[0] == 5 && u16::from_le_bytes([p[20], p[21]]) == rel).map(|p| (0..u16::from_le_bytes([p[22], p[23]]) as usize).filter(|l| { let o = u16::from_le_bytes([p[24 + l * 4], p[25 + l * 4]]) as usize; o != 0 && u32::from_le_bytes(p[o + 4..o + 8].try_into().unwrap()) != 0 }).count()).sum();
+                n
+            };
+            eprintln!("  {}: seed: {}; the engine's swept: {}; rust's: {}; record transactions {:?}; versions with one behind: {} before, {} engine, {} rust", name, counters(&seed), counters(&by_engine), counters(&by_rust), txs, behind(&seed), behind(&by_engine), behind(&by_rust));
+        }
+        let (mut theirs, mut ours) = (layout(&by_engine, rel), layout(&by_rust, rel));
+        if indexed {
+            // (the inventory is not compared where there are indexes: the
+            // engine's sweep empties index pages too, and gives them back)
+            theirs.retain(|l| !l.starts_with("pip "));
+            ours.retain(|l| !l.starts_with("pip "));
+        }
+        let at = theirs.iter().zip(ours.iter()).position(|(a, b)| a != b);
+        let same = theirs == ours;
+        eprintln!("  {}: {} lines of layout before, {} after the engine's sweep, {} after rust's - {}", name, before, theirs.len(), ours.len(), if same { "the same".to_string() } else { format!("DIFFERENT at {:?}", at) });
+        if !same {
+            if let Ok(dir) = std::env::var("FC_LAYOUT_DUMP") {
+                let tag: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+                let _ = std::fs::write(format!("{}/sweep_{}.engine", dir, tag), theirs.join("\n"));
+                let _ = std::fs::write(format!("{}/sweep_{}.rust", dir, tag), ours.join("\n"));
+            }
+            if let Some(i) = at {
+                for j in i.saturating_sub(2)..(i + 4).min(theirs.len()).min(ours.len()) {
+                    eprintln!("    engine: {}\n    rust:   {}", &theirs[j][..theirs[j].len().min(110)], &ours[j][..ours[j].len().min(110)]);
+                }
+            }
+        }
+        alike += same as usize;
+        if indexed {
+            // THE INDEX ENTRIES of the versions collected: the engine's
+            // sweep takes them out (`IDX_garbage_collect`), Rust's leaves
+            // them - every entry the engine kept is in Rust's file, and
+            // the rest point at nothing a reader takes for a record
+            let (a, pa) = image(&by_engine);
+            let (b, pb) = image(&by_rust);
+            for id in 0..3u8 {
+                let (x, y) = (ods::btr::walk_index_leaves(&a, pa, rel, id).expect("the engine's index"), ods::btr::walk_index_leaves(&b, pb, rel, id).expect("rust's index"));
+                let mut it = y.iter();
+                assert!(x.iter().all(|e| it.any(|f| f == e)), "{}: index {}: an entry the engine kept is not in rust's file", name, id);
+                left_by_engine += x.len();
+                left_by_rust += y.len();
+            }
+            for by in ["ID", "K", "S"] {
+                let read = |db: &str| cxx::Engine::attach(db).unwrap().query(&format!("SELECT ID, K, S FROM W ORDER BY {}", by)).unwrap().lines();
+                assert_eq!(read(&by_engine), read(&by_rust), "{}: the rows by {}", name, by);
+            }
+            let found = |db: &str| cxx::Engine::attach(db).unwrap().query("SELECT COUNT(*) FROM W WHERE ID BETWEEN 100 AND 400 UNION ALL SELECT COUNT(*) FROM W WHERE K = 101 UNION ALL SELECT COUNT(*) FROM W WHERE S STARTING WITH 'xy'").unwrap().lines();
+            assert_eq!(found(&by_engine), found(&by_rust), "{}: what the indexes find", name);
+        }
+        let read = |db: &str| cxx::Engine::attach(db).unwrap().query("SELECT ID, K, S FROM W").unwrap().lines();
+        assert_eq!(read(&by_engine), read(&by_rust), "{}: the rows", name);
+        let out = std::process::Command::new("gfix").args(["-v", "-full", &by_rust]).env("ISC_USER", "SYSDBA").output().expect("gfix");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.trim().is_empty(), "{}: gfix -v -full: {}", name, text);
+        for p in [&seed, &by_engine, &by_rust] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    eprintln!("a_sweep_leaves_what_the_engines_sweep_leaves: {} of {} lie the same; index entries left: {} by the engine, {} by rust", alike, runs.len(), left_by_engine, left_by_rust);
+    assert_eq!(alike, runs.len());
+}
+
 /// A FOREIGN KEY'S INDEX, WRITTEN. A parent and a child; one procedure
 /// stores, moves and erases children and parents the ways the key allows,
 /// through the engine and through `fire_crab_exe` + `apply_changes` from

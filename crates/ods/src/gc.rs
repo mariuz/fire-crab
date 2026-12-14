@@ -730,7 +730,15 @@ fn relations_of(file: &crate::Image, page_size: usize) -> Vec<u16> {
     rels
 }
 
-/// Perform the sweep. `is_held` answers whether an ACTIVE transaction
+/// Perform the sweep. What goes is decided here; HOW it goes is the
+/// engine's page work in `ods::dpm` - `delete_version` (`purge`,
+/// `expunge`: `delete_record`), `backout` (`VIO_backout`), and
+/// `check_swept` as each data page is left - so a swept relation lies as
+/// `gfix -sweep` leaves it (`tests/live.rs`,
+/// `a_sweep_leaves_what_the_engines_sweep_leaves`). The index entries of
+/// the versions collected are NOT taken out (`IDX_garbage_collect`).
+///
+/// `is_held` answers whether an ACTIVE transaction
 /// still belongs to a living attachment (the lock table's question);
 /// one that does is skipped, one that does not is garbage - marked DEAD
 /// in the TIP and backed out like any other dead transaction.
@@ -740,6 +748,9 @@ pub fn sweep(
     is_held: &dyn Fn(u64) -> bool,
 ) -> Result<SweepOutcome, String> {
     let mut out = SweepOutcome::default();
+    // the sweeper's `tra_oldest`: the oldest interesting transaction as
+    // the header has it when the sweep begins (`check_swept`)
+    let oldest = crate::page_at(file, page_size, 0).map(|h| crate::u64_at(h, 48)).ok_or("no header page")?;
     let mut stale_marked: Vec<u64> = Vec::new();
     // relation names, for resolving SYSTEM relations' computed formats
     // when a version's blob fields need decoding
@@ -747,6 +758,10 @@ pub fn sweep(
         crate::list_relations(file, page_size).into_iter().collect();
     for rel in relations_of(file, page_size) {
         let pages = relation_data_pages(file, page_size, rel);
+        // the page work is the engine's: a version goes as `delete_record`
+        // takes it (`DPM_delete` - the page's count, its full mark, an
+        // emptied page out of the relation and back in the inventory)
+        let mut hints = crate::dpm::Hints::default();
         // a relation with NO blob slots sweeps the fast way - no image
         // decoding, exactly the pre-blob-aware behavior (this is every
         // ordinary table, and the synthetic files unit tests build)
@@ -773,7 +788,7 @@ pub fn sweep(
                     let Some(head) = member_at(file, page_size, dp_no, slot) else {
                         break;
                     };
-                    if head.flags & (flags::FRAGMENT | flags::INCOMPLETE) != 0 {
+                    if head.flags & flags::FRAGMENT != 0 {
                         out.chains_skipped += 1;
                         continue 'heads;
                     }
@@ -838,7 +853,7 @@ pub fn sweep(
                                     };
                                     ids
                                 };
-                                free_version_slot(file, page_size, dp_no, slot);
+                                crate::dpm::delete_version(file, page_size, rel, dp_no, slot, &mut hints)?;
                                 for (brel, num) in going {
                                     if free_blob(file, page_size, brel, num) {
                                         out.blobs_removed += 1;
@@ -857,7 +872,7 @@ pub fn sweep(
                                 out.chains_skipped += 1;
                                 continue 'heads;
                             };
-                            if back.flags & (flags::FRAGMENT | flags::INCOMPLETE) != 0 {
+                            if back.flags & flags::FRAGMENT != 0 {
                                 out.chains_skipped += 1;
                                 continue 'heads;
                             }
@@ -1017,49 +1032,11 @@ pub fn sweep(
                                     .unwrap_or(0);
                                 crate::dml::trim_fill_tail(&mut image, fmt_len);
                             }
-                            // pack the image the way dml stores records:
-                            // RLE when it shrinks, raw + NOT_PACKED when
-                            // it does not - the flag must match the bytes
-                            let packed = crate::sqz::pack(&image);
-                            let (body, new_flags): (&[u8], u16) = if packed.len() < image.len() {
-                                (
-                                    &packed,
-                                    back.flags & !(flags::CHAIN | flags::DELTA | flags::NOT_PACKED),
-                                )
-                            } else {
-                                (
-                                    &image,
-                                    (back.flags & !(flags::CHAIN | flags::DELTA))
-                                        | flags::NOT_PACKED,
-                                )
-                            };
-                            let mut rec =
-                                Vec::with_capacity(crate::data::RHD_DATA_OFFSET + body.len());
-                            rec.extend_from_slice(&(back.transaction as u32).to_le_bytes());
-                            rec.extend_from_slice(&back.back_page.to_le_bytes());
-                            rec.extend_from_slice(&back.back_line.to_le_bytes());
-                            rec.extend_from_slice(&new_flags.to_le_bytes());
-                            rec.push({
-                                let dp2 = crate::page_at(file, page_size, head.back_page)
-                                    .and_then(DataPage::decode)
-                                    .ok_or("back page undecodable mid-sweep")?;
-                                dp2.record(head.back_line)
-                                    .ok_or("back slot gone mid-sweep")?
-                                    .format
-                            });
-                            rec.extend_from_slice(body);
-                            let rec = crate::dml::fill_to_rhdf(rec);
-                            // the ORDER is the fail-closed guarantee:
-                            // rewrite first (nothing is freed if the
-                            // page has no room), free the back slot only
-                            // after the promotion is on the page
-                            if crate::dml::rewrite_primary(file, page_size, dp_no, slot, &rec)
-                                .is_err()
-                            {
-                                out.chains_skipped += 1;
-                                continue 'heads;
-                            }
-                            free_version_slot(file, page_size, head.back_page, head.back_line);
+                            // the page work is `VIO_backout`'s: the old
+                            // version takes the record's line, where it
+                            // lies if the two share a page, brought
+                            // forward if not
+                            crate::dpm::backout(file, page_size, rel, dp_no, slot, &image, &mut hints)?;
                             for (brel, num) in dead_going {
                                 if free_blob(file, page_size, brel, num) {
                                     out.blobs_removed += 1;
@@ -1113,7 +1090,7 @@ pub fn sweep(
                                     continue 'heads;
                                 };
                                 for m in &chain {
-                                    free_version_slot(file, page_size, m.page, m.slot);
+                                    crate::dpm::delete_version(file, page_size, rel, m.page, m.slot, &mut hints)?;
                                 }
                                 for (brel, num) in going {
                                     if free_blob(file, page_size, brel, num) {
@@ -1174,7 +1151,7 @@ pub fn sweep(
                                     continue 'heads;
                                 };
                                 for m in &chain {
-                                    free_version_slot(file, page_size, m.page, m.slot);
+                                    crate::dpm::delete_version(file, page_size, rel, m.page, m.slot, &mut hints)?;
                                 }
                                 for (brel, num) in going {
                                     if free_blob(file, page_size, brel, num) {
@@ -1188,6 +1165,9 @@ pub fn sweep(
                                 let off = crate::u16_at(page, dir) as usize;
                                 crate::dml::put_u32(page, off + 4, 0); // rhd_b_page
                                 crate::dml::put_u16(page, off + 8, 0); // rhd_b_line
+                                // (`purge`: nothing behind it, so nothing it differs FROM)
+                                let fl = crate::u16_at(page, off + 10) & !(flags::DELTA | flags::GC_ACTIVE);
+                                crate::dml::put_u16(page, off + 10, fl);
                             }
                             continue 'heads;
                         }
@@ -1199,6 +1179,13 @@ pub fn sweep(
                         }
                     }
                 }
+            }
+            // `DPM_next`, a sweeper leaving the page: is there anything
+            // here for the next sweep?
+            // (not of a page it has just emptied: the pointer page calls
+            // that one empty, and `DPM_next` steps over it)
+            if crate::page_at(file, page_size, dp_no).is_some_and(|p| crate::u16_at(p, 22) != 0) {
+                crate::dpm::check_swept(file, page_size, rel, dp_no, oldest, &mut hints)?;
             }
         }
     }
