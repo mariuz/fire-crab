@@ -13,6 +13,22 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — foreign keys of several segments
+
+### Converted
+- `fire_crab_exe`: a foreign key of several segments is kept on both
+  its sides, acting or not. A child's key with a NULL in ANY segment is
+  not verified (idx.cpp, `key_nulls == 0`). Measured against the
+  engine, and matched: a unique key with a NULL in one segment is
+  nevertheless HELD by a child's key with the same NULL (the parent may
+  not go), and one that is all NULL by none.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  three pairs of tables keyed by two segments (one that refuses, one
+  that cascades, one to a unique key that takes NULL) and six
+  procedures: 150 requests, 149 agree; thirty-two errors raised alike.
+
 ## 2026-12-14 — a string assigned to a DATE, a TIME, a TIMESTAMP
 
 ### Converted

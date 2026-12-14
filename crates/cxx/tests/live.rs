@@ -373,6 +373,15 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // BEFORE trigger that reads what the default gave
     eng.exec("CREATE TABLE DF (ID INTEGER, A INTEGER DEFAULT 7, S VARCHAR(10) DEFAULT 'dflt', D D_FOUR, D2 D_FOUR DEFAULT 44, N NUMERIC(9,2) DEFAULT 1.5, C CHAR(5) DEFAULT 'x', NN INTEGER DEFAULT 3 NOT NULL, B BOOLEAN DEFAULT TRUE, F DOUBLE PRECISION DEFAULT 2.5e0, Z INTEGER)").unwrap();
     eng.exec("CREATE TRIGGER DF_BI FOR DF BEFORE INSERT AS BEGIN NEW.Z = COALESCE(NEW.A, -1) * 10 + COALESCE(NEW.D, -1); END").unwrap();
+    // foreign keys of two segments: one that only refuses, one that acts, one to a unique key that takes
+    // NULL (a key with a NULL in it refers to nothing and nothing refers to it)
+    eng.exec("CREATE TABLE MP (A INTEGER NOT NULL, B VARCHAR(5) NOT NULL, N INTEGER, CONSTRAINT MP_PK PRIMARY KEY (A, B))").unwrap();
+    eng.exec("CREATE TABLE MC (ID INTEGER, A INTEGER, B VARCHAR(5), CONSTRAINT MC_AB FOREIGN KEY (A, B) REFERENCES MP (A, B))").unwrap();
+    eng.exec("CREATE TABLE MQ (A INTEGER NOT NULL, B VARCHAR(5) NOT NULL, CONSTRAINT MQ_PK PRIMARY KEY (A, B))").unwrap();
+    eng.exec("CREATE TABLE MD (ID INTEGER, A INTEGER, B VARCHAR(5), CONSTRAINT MD_AB FOREIGN KEY (A, B) REFERENCES MQ (A, B) ON DELETE CASCADE ON UPDATE CASCADE)").unwrap();
+    eng.exec("CREATE TABLE MU (A INTEGER, B INTEGER, CONSTRAINT MU_AB UNIQUE (A, B))").unwrap();
+    eng.exec("CREATE TABLE ME (ID INTEGER, A INTEGER, B INTEGER, CONSTRAINT ME_AB FOREIGN KEY (A, B) REFERENCES MU (A, B))").unwrap();
+    eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 8) DO BEGIN INSERT INTO MP VALUES (:I, 'x', :I); INSERT INTO MP VALUES (:I, 'y', :I); INSERT INTO MQ VALUES (:I, 'x'); INSERT INTO MQ VALUES (:I, 'y'); INSERT INTO MD VALUES (:I, :I, 'x'); INSERT INTO MD VALUES (:I + 10, :I, IIF(MOD(:I, 2) = 0, 'y', NULL)); INSERT INTO MU VALUES (:I, IIF(:I < 4, NULL, :I)); INSERT INTO ME VALUES (:I, :I, IIF(:I < 6, NULL, :I)); I = I + 1; END INSERT INTO MC VALUES (1, 2, 'x'); INSERT INTO MC VALUES (2, 3, NULL); INSERT INTO MC VALUES (3, NULL, 'y'); INSERT INTO MU VALUES (NULL, NULL); INSERT INTO MU VALUES (NULL, 50); INSERT INTO ME VALUES (20, NULL, NULL); INSERT INTO ME VALUES (21, NULL, 50); END").unwrap();
     // strings into temporals: by a default and by the statement
     eng.exec("CREATE TABLE TM (ID INTEGER, D DATE DEFAULT '2020-01-02', T TIME DEFAULT '12:34:56.7', TS TIMESTAMP DEFAULT '4-MAR-2021 05:06')").unwrap();
     // a table with triggers: BEFORE ones that fill and change NEW, AFTER ones that write a log, one for
@@ -480,6 +489,15 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // where the column takes none)
         ("P_DF", "(A INTEGER) RETURNS (ID INTEGER, XA INTEGER, S VARCHAR(10), D INTEGER, D2 INTEGER, N NUMERIC(9,2), C CHAR(5), NN INTEGER, B BOOLEAN, F DOUBLE PRECISION, Z INTEGER) AS BEGIN INSERT INTO DF (ID) VALUES (:A); INSERT INTO DF (ID, A, S, D) VALUES (:A + 1, NULL, 'given', NULL); INSERT INTO DF (ID, A, D2, N, C, NN, B, F) VALUES (:A + 2, :A, :A, :A / 3.0, 'cc', :A, FALSE, :A); FOR SELECT ID, A, S, D, D2, N, C, NN, B, F, Z FROM DF ORDER BY ID INTO :ID, :XA, :S, :D, :D2, :N, :C, :NN, :B, :F, :Z DO SUSPEND; END", vec![vec!["10"]]),
         ("P_DF_NN", "(A INTEGER) AS BEGIN INSERT INTO DF (ID, NN) VALUES (:A, NULL); END", vec![vec!["1"]]),
+        // keys of two segments: a child stored under a parent, under none, with a NULL in its key (not
+        // verified); a parent held by one segment pair erased or re-keyed, one not held; the same that act;
+        // a unique key with a NULL in it, which a child's key with the same NULL does not hold
+        ("P_M_INS", "(A INTEGER, B VARCHAR(5)) RETURNS (N INTEGER) AS BEGIN INSERT INTO MC (ID, A, B) VALUES (9, NULLIF(:A, -1), NULLIF(:B, '-')); SELECT COUNT(*) FROM MC INTO :N; SUSPEND; END", vec![vec!["4", "y"], vec!["4", "z"], vec!["9", "x"], vec!["-1", "z"], vec!["77", "-"], vec!["-1", "-"]]),
+        ("P_M_DEL", "(A INTEGER, B VARCHAR(5)) RETURNS (N INTEGER) AS BEGIN DELETE FROM MP WHERE A = :A AND B = :B; SELECT COUNT(*) FROM MP INTO :N; SUSPEND; END", vec![vec!["2", "x"], vec!["2", "y"], vec!["3", "x"], vec!["3", "y"]]),
+        ("P_M_KEY", "(A INTEGER, B VARCHAR(5)) RETURNS (N INTEGER) AS BEGIN UPDATE MP SET B = B || '2', N = N + 1 WHERE A = :A AND B = :B; UPDATE MP SET N = 0 WHERE A = 2; SELECT SUM(N) FROM MP INTO :N; SUSPEND; END", vec![vec!["2", "x"], vec!["2", "y"]]),
+        ("P_M_CASC", "(A INTEGER) RETURNS (N INTEGER, SA INTEGER, KB INTEGER, NY INTEGER) AS BEGIN DELETE FROM MQ WHERE A = :A AND B = 'y'; UPDATE MQ SET A = A + 100 WHERE A = :A + 1; UPDATE MQ SET B = 'w' WHERE A = :A + 2 AND B = 'x'; SELECT COUNT(*), SUM(A), COUNT(B) FROM MD INTO :N, :SA, :KB; SELECT COUNT(*) FROM MD WHERE B = 'w' OR A > 100 INTO :NY; SUSPEND; END", vec![vec!["2"], vec!["5"]]),
+        ("P_M_U", "(A INTEGER) RETURNS (N INTEGER) AS BEGIN DELETE FROM MU WHERE A = :A; SELECT COUNT(*) FROM MU INTO :N; SUSPEND; END", vec![vec!["2"], vec!["5"], vec!["7"]]),
+        ("P_M_UN", "(A INTEGER) RETURNS (N INTEGER) AS BEGIN DELETE FROM MU WHERE A IS NULL AND B IS NOT DISTINCT FROM NULLIF(:A, -1); SELECT COUNT(*) FROM MU INTO :N; SUSPEND; END", vec![vec!["-1"], vec!["50"]]),
         // strings into a DATE, a TIME, a TIMESTAMP: the defaults, the engine's spellings, what is no date
         ("P_TM", "(A VARCHAR(30), B VARCHAR(30), C VARCHAR(30)) RETURNS (ID INTEGER, D DATE, T TIME, TS TIMESTAMP) AS BEGIN INSERT INTO TM (ID) VALUES (1); INSERT INTO TM (ID, D, T, TS) VALUES (2, :A, :B, :C); UPDATE TM SET TS = :A WHERE ID = 1; FOR SELECT ID, D, T, TS FROM TM ORDER BY ID INTO :ID, :D, :T, :TS DO SUSPEND; END",
             vec![vec!["2024-02-29", "23:59:59.9999", "2024-02-29 01:02:03.5"], vec!["15.01.1999", "7:08", "1/2/2003 4:05:06"], vec![" 3-feb-2001 ", "00:00", "2001-02-03"], vec!["2023-02-29", "1:00", "2001-01-01"], vec!["2001-01-01", "25:00", "2001-01-01"], vec!["2001-01-01 10:00", "1:00", "2001-01-01"], vec!["2001-01-01", "1:00", "nonsense"], vec!["", "1:00", "2001-01-01"]]),
@@ -588,15 +606,16 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // named after it); a child whose default is the parent going; a
     // NULL given where the default would have done; five strings that
     // are no date, no time, or a date with a time
-    assert_eq!(raised.len(), 25, "{:?}", raised);
+    // ...and seven of keys of two segments
+    assert_eq!(raised.len(), 32, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_TM[") && r.contains("conversion error from string")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("\"AH_G\"") && r.ends_with("-At trigger \"PUBLIC\".\"CHECK_7\"\nAt trigger \"PUBLIC\".\"CHECK_6\"")).count(), 2, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.contains("Operation violates CHECK constraint")).count(), 6);
-    assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 2);
-    assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 6);
+    assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 4);
+    assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 11);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 131 && messages >= 4690);
+    assert!(requests >= 150 && messages >= 4720);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

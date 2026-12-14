@@ -5511,6 +5511,12 @@ impl PlainIndex {
         self.key_nulls(row).map(|(k, _)| k)
     }
 
+    /// Whether a segment of the row's key is NULL: such a foreign key
+    /// refers to nothing and is not verified (idx.cpp, `key_nulls == 0`).
+    fn any_null(&self, row: &[Value]) -> bool {
+        self.segs.iter().any(|s| matches!(row.get(s.0), None | Some(Value::Null)))
+    }
+
     /// The key, and whether every segment of it is NULL (such a key is
     /// never a duplicate).
     fn key_nulls(&self, row: &[Value]) -> Result<(Vec<u8>, bool), String> {
@@ -8132,7 +8138,7 @@ impl<'a> Exec<'a> {
             if old == new {
                 continue;
             }
-            if let (Some(f), Some(k)) = (fk, &new) {
+            if let (Some(f), Some(k)) = (fk, new.as_ref().filter(|_| after.is_some_and(|r| !ix.any_null(r)))) {
                 // check_partner_index: the key is in the index referred to
                 self.key_map(f.parent_rel, &f.parent, &f.parent_ix)?;
                 if !self.keys[&(f.parent_rel, f.parent_ix.id)].contains_key(k) {
@@ -8205,6 +8211,9 @@ impl<'a> Exec<'a> {
                     None => None,
                 };
                 let Some(k) = old.filter(|k| after.is_none() || Some(k) != new.as_ref()) else { continue };
+                // (a unique key with a NULL in ONE segment is held by a child
+                // with the same NULL - measured - though that child was never
+                // verified against it)
                 self.key_map(r.child_rel, &r.child, &r.child_ix)?;
                 if self.keys[&(r.child_rel, r.child_ix.id)].get(&k).copied().unwrap_or(0) > 0 {
                     let key = w
@@ -8576,9 +8585,11 @@ impl<'a> Exec<'a> {
     /// The foreign keys a write to `relation` has to keep: its own
     /// ([ForeignKey]) and the ones that refer to its keys ([Referred]).
     /// What `check_foreign_key` / `check_partner_index` (idx.cpp) do for
-    /// one plain segment (a rule that acts - CASCADE, SET NULL, SET DEFAULT - is its
-    /// system trigger's work, [Exec::fire]); the rest refuses: a key
-    /// of several segments (a NULL in one), a relation that refers to
+    /// plain segments (a rule that acts - CASCADE, SET NULL, SET DEFAULT - is its
+    /// system trigger's work, [Exec::fire]). A foreign key with a NULL in
+    /// a segment is not verified; a unique key with a NULL in one, though,
+    /// IS held by a child's key with the same NULL (measured), and one
+    /// that is all NULL by none. The rest refuses: a relation that refers to
     /// itself, a key more than one foreign key refers to (the engine asks
     /// ONE of them - `idx_foreign_dep` - and which is its catalog's
     /// business).
@@ -8640,14 +8651,14 @@ impl<'a> Exec<'a> {
             // (what the key does when its target goes or changes - RDB$REF_CONSTRAINTS -
             // is the business of its system triggers, loaded with the relation's)
             let alike = |a: &PlainIndex, b: &PlainIndex| {
-                a.segs.len() == 1 && b.segs.len() == 1 && a.descending == b.descending && a.segs[0].1 == b.segs[0].1 && a.segs[0].2 == b.segs[0].2
+                a.segs.len() == b.segs.len() && a.descending == b.descending && a.segs.iter().zip(&b.segs).all(|(x, y)| x.1 == y.1 && x.2 == y.2)
             };
             if r.1 == relation {
                 // mine, to another relation's key
                 let ix = all.iter().find(|ix| ix.id == r.2).ok_or("a foreign key without its index unconverted")?.clone();
                 let (parent_rel, parent_ix, _) = other(self, &target.1, target.2)?;
                 if !alike(&ix, &parent_ix) {
-                    return no("a foreign key of several segments, or keyed unlike its target,");
+                    return no("a foreign key keyed unlike its target");
                 }
                 foreign.push(ForeignKey { ix, constraint, parent: target.1.clone(), parent_rel, parent_ix });
             } else {
@@ -8658,7 +8669,7 @@ impl<'a> Exec<'a> {
                 let mine = all.iter().find(|ix| ix.id == target.2).ok_or("a referred key without its index unconverted")?;
                 let (child_rel, child_ix, child_quoted) = other(self, &r.1, r.2)?;
                 if !alike(mine, &child_ix) {
-                    return no("a key referred to by several segments, or keyed unlike the foreign key,");
+                    return no("a key referred to that is keyed unlike the foreign key");
                 }
                 referred.push(Referred { ix: target.2, constraint, child: r.1.clone(), child_rel, child_quoted, child_ix });
             }
