@@ -872,7 +872,8 @@ fn relations_of(file: &crate::Image, page_size: usize) -> Vec<u16> {
 /// `gfix -sweep` leaves it (`tests/live.rs`,
 /// `a_sweep_leaves_what_the_engines_sweep_leaves`). The index entries of
 /// the versions collected go with them ([IndexGc], `IDX_garbage_collect`)
-/// for a user relation's plain indexes; a system relation's, and an
+/// for a user relation's plain indexes, the index pages they thin out
+/// merged and given back (`btw::remove_index_entry`); a system relation's, and an
 /// expression or partial index's, stay.
 ///
 /// `is_held` answers whether an ACTIVE transaction

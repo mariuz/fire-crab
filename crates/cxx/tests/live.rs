@@ -765,14 +765,7 @@ fn a_sweep_leaves_what_the_engines_sweep_leaves() {
             };
             eprintln!("  {}: seed: {}; the engine's swept: {}; rust's: {}; record transactions {:?}; versions with one behind: {} before, {} engine, {} rust", name, counters(&seed), counters(&by_engine), counters(&by_rust), txs, behind(&seed), behind(&by_engine), behind(&by_rust));
         }
-        let (mut theirs, mut ours) = (layout(&by_engine, rel), layout(&by_rust, rel));
-        if indexed {
-            // (the inventory is not compared where there are indexes: the
-            // engine's sweep merges the index pages it thins out and
-            // gives them back - `garbage_collect`, btr.cpp, not converted)
-            theirs.retain(|l| !l.starts_with("pip "));
-            ours.retain(|l| !l.starts_with("pip "));
-        }
+        let (theirs, ours) = (layout(&by_engine, rel), layout(&by_rust, rel));
         let at = theirs.iter().zip(ours.iter()).position(|(a, b)| a != b);
         let same = theirs == ours;
         eprintln!("  {}: {} lines of layout before, {} after the engine's sweep, {} after rust's - {}", name, before, theirs.len(), ours.len(), if same { "the same".to_string() } else { format!("DIFFERENT at {:?}", at) });

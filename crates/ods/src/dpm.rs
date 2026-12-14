@@ -1075,6 +1075,12 @@ fn release_pages(file: &mut Image, page_size: usize, pages: &[u32], hints: &mut 
     Ok(())
 }
 
+/// `PAG_release_page` for a page that is not a relation's data page (an
+/// index page taken out of its tree).
+pub(crate) fn release_page(file: &mut Image, page_size: usize, page_no: u32) -> Result<(), String> {
+    release_pages(file, page_size, &[page_no], &mut Hints::default())
+}
+
 /// `DPM_delete`: a line of a data page given up. The page's count comes
 /// down to its last line in use; a page that was full and is now a
 /// quarter free says so; a page gone empty leaves the relation - an

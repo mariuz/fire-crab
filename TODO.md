@@ -187,10 +187,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             `DPM_delete`, `PAG_release_pages`). The sweep's page work is the engine's too
             (`dpm::delete_version`, `backout`, `check_swept`: 24 of 24 swept files lie as `gfix -sweep`
             leaves them). The index entries of collected versions go too (`gc::IndexGc`,
-            `btw::remove_index_entry`) - for a user relation's plain indexes. Next: `garbage_collect`
-            (btr.cpp: a thinned index page merged into its sibling and released - Rust leaves it in
-            the tree, empty if need be); the entries of system relations and of expression and
-            partial indexes; then garbage collection between two requests; a record stored WITHOUT a known place and then
+            `btw::remove_index_entry`) - for a user relation's plain indexes, with the engine's
+            `garbage_collect` (a thinned index page merged into its left sibling and released, level
+            after level, a root with one page under it replaced by that page). Next: the entries of
+            system relations and of expression and partial indexes; index PAGES are compared by their
+            entries and the inventory, not byte for byte (Rust writes a page whole, jump nodes
+            regenerated, where the engine edits it); then garbage collection between two requests; a record stored WITHOUT a known place and then
             changed still goes down in its last state only; the wire server rewrites its own version too
             (`modify_first`, `erase_first`; `qa/serve-real-ownversion.sh`) - but a rollback and a
             savepoint undone still leave their versions to the collector where the engine's undo log

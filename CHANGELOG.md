@@ -13,6 +13,24 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — a thinned index page is merged and given back
+
+### Converted
+- `garbage_collect` (btr.cpp) in `ods::btw::remove_index_entry`: a page
+  a removal leaves empty, with one node, or under a quarter full is
+  merged into its left sibling - unless it is the leftmost of its
+  level, the first of its parent, or the two would leave less than 256
+  bytes free - its node taken out of the parent, the sibling links
+  closed over it, the page marked `btr_released` and returned to the
+  inventory; then the same asked of the parent. A root left with one
+  page under it, above the first level, is replaced by that page
+  (`BTR_remove`).
+
+### Tests
+- `a_sweep_leaves_what_the_engines_sweep_leaves`: the indexed runs
+  compare the page inventory too (they could not before - the engine
+  gave index pages back and Rust did not): 24 of 24.
+
 ## 2026-12-14 — the server rewrites a transaction's own version
 
 ### Changed

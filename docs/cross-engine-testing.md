@@ -309,10 +309,10 @@ Twelve kinds of garbage, each again under three indexes (unique,
 plain, descending): 24 of 24. In the indexed runs the entries of every
 index are compared too - the sweep takes out the keys of the versions
 it collects that no version left still has - and are the same, 20826
-of them; the rows read the same through each index. What is NOT
-compared there is the page inventory: the engine merges an index page
-it has thinned into its sibling and gives it back (`garbage_collect`,
-btr.cpp), Rust leaves the page in the tree.
+of them; the rows read the same through each index. The page
+inventory is compared there as well: an index page thinned out is
+merged into its left sibling and given back (`garbage_collect`,
+btr.cpp), in Rust's file as in the engine's.
 
 It also runs the BLR fire-crab's own compiler makes of the procedure
 text in the engine: 71 runs, the same messages as the engine's BLR,

@@ -1059,17 +1059,151 @@ pub fn insert_index_entry_checked(
     }
 }
 
-/// `BTR_remove`, as far as the entry: the node (key, recno) taken out of
-/// its leaf. `Ok(false)` when the index holds no such node - nothing is
-/// inconsistent about that here (an entry is written once for a key
-/// several versions share).
+/// What `delete_node` reports of the page it took a node from, which
+/// decides whether the page is looked at for merging.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Contents {
+    Empty,
+    Single,
+    BelowThreshold,
+    AboveThreshold,
+}
+
+fn contents_of(file: &crate::Image, page_size: usize, page_no: u32) -> Option<Contents> {
+    let bp = load_page(file, page_size, page_no)?;
+    let c = decode_content(&bp)?;
+    Some(match c.nodes.len() {
+        0 => Contents::Empty,
+        1 => Contents::Single,
+        // GARBAGE_COLLECTION_BELOW_THRESHOLD: a quarter of the page
+        _ if (u16_at(bp.bytes(), 30) as usize) < page_size / 4 => Contents::BelowThreshold,
+        _ => Contents::AboveThreshold,
+    })
+}
+
+/// `garbage_collect` (btr.cpp): a page left thin by a node taken out of
+/// it is merged into its LEFT sibling and given back to the inventory -
+/// its nodes appended there, its terminator the left page's now, the
+/// sibling links closed over it, its node taken out of the parent.
+/// Not the leftmost page of a level, not the first page of its parent
+/// (the left sibling's bucket would outgrow ITS parent), and not when
+/// the two together would leave less than 256 bytes of a page free.
+///
+/// Returns what became of the PARENT (and which page that was - the node
+/// may be on a sibling of the page the descent came through), for the
+/// same question to be asked one level up; `AboveThreshold` when nothing
+/// was merged.
+fn garbage_collect(file: &mut crate::Image, page_size: usize, rel: u16, index_id: u8, gc_no: u32, parent_no: u32) -> Result<(Contents, u32), String> {
+    let stay = Ok((Contents::AboveThreshold, parent_no));
+    let ours = |bp: &BtreePage, level: u8| {
+        let b = bp.bytes();
+        u16_at(b, 28) == rel && b[32] == index_id && bp.level == level && b[1] & BTR_RELEASED == 0
+    };
+    let (left_no, level) = {
+        let Some(bp) = load_page(file, page_size, gc_no) else { return stay };
+        (bp.left_sibling, bp.level)
+    };
+    if left_no == 0 {
+        return stay;
+    }
+    // the node on the parent's level, which may have moved right
+    let mut parent = parent_no;
+    let (parent_content, at) = loop {
+        let Some(bp) = load_page(file, page_size, parent) else { return stay };
+        if !ours(&bp, level + 1) {
+            return stay;
+        }
+        let Some(c) = decode_content(&bp) else { return stay };
+        if let Some(i) = c.nodes.iter().position(|n| n.page == gc_no) {
+            break (c, i);
+        }
+        match c.term {
+            Terminator::Bucket(_) if c.sibling != 0 => parent = c.sibling,
+            _ => return stay,
+        }
+    };
+    if at == 0 {
+        return stay;
+    }
+    // the left sibling: one page to the left, or right of that
+    let mut left = left_no;
+    let mut hops = 0;
+    let mut left_content = loop {
+        let Some(bp) = load_page(file, page_size, left) else { return stay };
+        if !ours(&bp, level) {
+            return stay;
+        }
+        if bp.sibling == gc_no {
+            break match decode_content(&bp) {
+                Some(c) => c,
+                None => return stay,
+            };
+        }
+        hops += 1;
+        if bp.sibling == 0 || hops > 100_000 {
+            return stay;
+        }
+        left = bp.sibling;
+    };
+    let (gc_content, gc_length) = {
+        let Some(bp) = load_page(file, page_size, gc_no) else { return stay };
+        let length = u16_at(bp.bytes(), 30) as usize;
+        if length >= page_size / 4 || !ours(&bp, level) {
+            return stay;
+        }
+        match decode_content(&bp) {
+            Some(c) => (c, length),
+            None => return stay,
+        }
+    };
+    let right = gc_content.sibling;
+    if right != 0 && load_page(file, page_size, right).is_none_or(|bp| bp.left_sibling != gc_no) {
+        return stay;
+    }
+    // room: the left page, the page going (jump nodes and all), less
+    // what its first node compresses against the left page's last key
+    let left_length = crate::page_at(file, page_size, left).map(|p| u16_at(p, 30) as usize).ok_or("left page vanished")?;
+    let last_key: &[u8] = left_content.nodes.last().map_or(&[], |n| &n.key);
+    let first_key: &[u8] = match (gc_content.nodes.first(), &gc_content.term) {
+        (Some(n), _) => &n.key,
+        (None, Terminator::Bucket(t)) => &t.key,
+        (None, Terminator::Level) => &[],
+    };
+    let prefix = common_prefix(last_key, first_key);
+    if left_length + (gc_length - BTR_NODES_OFFSET) - prefix > page_size - 256 {
+        return stay;
+    }
+    left_content.nodes.extend(gc_content.nodes);
+    left_content.term = gc_content.term;
+    left_content.sibling = right;
+    if encode_page(file, page_size, left, rel, index_id, &left_content).is_err() {
+        return stay; // (it had not been touched)
+    }
+    // the parent's node, the right sibling's way back, and the page itself
+    let mut pc = parent_content;
+    pc.nodes.remove(at);
+    encode_page(file, page_size, parent, rel, index_id, &pc).map_err(|_| "a parent page does not fit without a node it held".to_string())?;
+    if right != 0 {
+        crate::page_mut(file, page_size, right).ok_or("right sibling vanished")?[20..24].copy_from_slice(&left.to_le_bytes());
+    }
+    crate::page_mut(file, page_size, gc_no).ok_or("page vanished")?[1] |= BTR_RELEASED;
+    crate::dpm::release_page(file, page_size, gc_no)?;
+    Ok((contents_of(file, page_size, parent).unwrap_or(Contents::AboveThreshold), parent))
+}
+
+/// `btr_released` (ods.h): the page was taken out of its tree.
+const BTR_RELEASED: u8 = 32;
+
+/// `BTR_remove`: the node (key, recno) taken out of its leaf, and the
+/// tree drawn together behind it - a page left thin merged into its left
+/// sibling ([garbage_collect]), level after level while each parent is
+/// left thin in turn, and a root left with a single page under it (above
+/// the first level) replaced by that page. `Ok(false)` when the index
+/// holds no such node - nothing is inconsistent about that here (an
+/// entry is written once for a key several versions share).
 ///
 /// The page is written again without the node, as [insert_index_entry]
-/// writes one with it. NOT converted: `garbage_collect` (btr.cpp) - a
-/// leaf left below the threshold is not merged into its left sibling,
-/// and one left empty stays in the tree, its terminator alone on it (a
-/// state the engine itself leaves when it cannot take the page out, and
-/// reads past).
+/// writes one with it.
 ///
 /// Duplicates of a key are in record-number order except where the
 /// index is unique (`insert_node` puts a unique key's duplicate FIRST):
@@ -1087,7 +1221,9 @@ pub fn remove_index_entry(file: &mut crate::Image, page_size: usize, rel: u16, i
         e.root_page
     };
     for from in [recno, 0] {
-        // the leaf where (key, from) belongs
+        // the leaf where (key, from) belongs, and the pages the way down
+        // went through
+        let mut path: Vec<u32> = Vec::new();
         let mut cur = root_page;
         let mut hops = 0usize;
         loop {
@@ -1113,6 +1249,7 @@ pub fn remove_index_entry(file: &mut crate::Image, page_size: usize, rel: u16, i
                 }
                 child = n.page;
             }
+            path.push(cur);
             cur = child;
         }
         // ...and from there on while the key lasts
@@ -1122,6 +1259,25 @@ pub fn remove_index_entry(file: &mut crate::Image, page_size: usize, rel: u16, i
             if let Some(i) = c.nodes.iter().position(|n| n.recno == recno && n.key == key) {
                 c.nodes.remove(i);
                 encode_page(file, page_size, cur, rel, index_id, &c).map_err(|_| "a leaf does not fit without a node it held".to_string())?;
+                // the tree drawn together, as far up as pages are left thin
+                let root_level = path.len();
+                let (mut page, mut state) = (cur, contents_of(file, page_size, cur).unwrap_or(Contents::AboveThreshold));
+                let mut reached_root = path.is_empty();
+                while state != Contents::AboveThreshold {
+                    let Some(parent) = path.pop() else { break };
+                    (state, page) = garbage_collect(file, page_size, rel, index_id, page, parent)?;
+                    reached_root = path.is_empty() && page == root_page;
+                }
+                if reached_root && state == Contents::Single && root_level > 1 {
+                    let only = load_page(file, page_size, root_page).and_then(|bp| decode_content(&bp)).filter(|c| c.nodes.len() == 1 && matches!(c.term, Terminator::Level)).map(|c| c.nodes[0].page);
+                    if let Some(child) = only {
+                        let irt_page = file.pages().position(|p| p[0] == PageType::IndexRoot as u8 && u16_at(p, 16) == rel).ok_or("no index root page")? as u32;
+                        let at = 24 + index_id as usize * 24 + 8;
+                        crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?[at..at + 4].copy_from_slice(&child.to_le_bytes());
+                        crate::page_mut(file, page_size, root_page).ok_or("root page out of range")?[1] |= BTR_RELEASED;
+                        crate::dpm::release_page(file, page_size, root_page)?;
+                    }
+                }
                 return Ok(true);
             }
             // a node past the key: it is not further on
