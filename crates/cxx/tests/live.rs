@@ -341,6 +341,11 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     eng.exec("INSERT INTO U VALUES (1, 'one', 'uno')").unwrap();
     eng.exec("INSERT INTO U VALUES (2, NULL, 'two')").unwrap();
     eng.exec("INSERT INTO U VALUES (NULL, NULL, NULL)").unwrap();
+    // a table with CHECK constraints - a column's, a table's over two columns that takes NULL - and a
+    // BEFORE trigger of the user's that changes what they then judge
+    eng.exec("CREATE TABLE CK (ID INTEGER, V INTEGER CHECK (V > 0), W INTEGER, CONSTRAINT CK_W CHECK (W IS NULL OR W < V))").unwrap();
+    eng.exec("CREATE TRIGGER CK_BI FOR CK BEFORE INSERT AS BEGIN IF (NEW.V = -100) THEN NEW.V = 1; IF (NEW.V = 77) THEN NEW.V = 0; END").unwrap();
+    eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 20) DO BEGIN INSERT INTO CK (ID, V, W) VALUES (:I, :I * 10, IIF(MOD(:I, 3) = 0, NULL, :I)); I = I + 1; END END").unwrap();
     // a table with triggers: BEFORE ones that fill and change NEW, AFTER ones that write a log, one for
     // two events that asks which, two on one event in sequence order, one that fails for one key
     eng.exec("CREATE TABLE TT (ID INTEGER, K INTEGER, S VARCHAR(20))").unwrap();
@@ -419,6 +424,12 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_F_CATCH", "(A INTEGER) RETURNS (R INTEGER, NC INTEGER, NP INTEGER) AS BEGIN R = 0; BEGIN INSERT INTO FC VALUES (1, 4000); R = 1; WHEN ANY DO R = -1; END BEGIN DELETE FROM FP WHERE ID <= :A; R = R + 10; WHEN ANY DO R = R - 10; END BEGIN UPDATE FP SET ID = -ID; R = R + 100; WHEN ANY DO R = R - 100; END DELETE FROM FC; DELETE FROM FP WHERE ID <= :A; SELECT COUNT(*) FROM FC INTO :NC; SELECT COUNT(*) FROM FP INTO :NP; SUSPEND; END", vec![vec!["5"], vec!["0"]]),
         // triggers: fired by INSERT, UPDATE and DELETE, the log they write read after
         ("P_TR", "(A INTEGER) RETURNS (ID INTEGER, K INTEGER, S VARCHAR(20)) AS BEGIN INSERT INTO TT (ID, K, S) VALUES (100 + :A, NULL, 'x'); INSERT INTO TT (ID, K) VALUES (200 + :A, 5); UPDATE TT SET K = K + 1 WHERE ID < :A; UPDATE TT SET S = 'same' WHERE ID = 29; DELETE FROM TT WHERE MOD(ID, 5) = 0 AND ID >= :A AND ID < 29; FOR SELECT ID, K, S FROM TT INTO :ID, :K, :S DO SUSPEND; FOR SELECT ID, K, WHAT FROM LOGT INTO :ID, :K, :S DO SUSPEND; END", vec![vec!["10"], vec!["0"], vec!["5"]]),
+        // CHECK constraints: met, not met on a store and on a change (the error names the constraint), NULL
+        // taken, judged after the user's BEFORE trigger, caught with the statement's rows undone
+        ("P_CK_OK", "(A INTEGER) RETURNS (ID INTEGER, V INTEGER, W INTEGER) AS BEGIN INSERT INTO CK (ID, V, W) VALUES (100 + :A, :A, :A - 1); INSERT INTO CK (ID, V, W) VALUES (200 + :A, NULL, 5); INSERT INTO CK (ID, V, W) VALUES (300 + :A, -100, NULL); UPDATE CK SET V = V + :A WHERE ID <= 10; UPDATE CK SET W = V - 1 WHERE ID > 15 AND ID <= 20; FOR SELECT ID, V, W FROM CK ORDER BY ID INTO :ID, :V, :W DO SUSPEND; END", vec![vec!["3"], vec!["50"]]),
+        ("P_CK_INS", "(A INTEGER, B INTEGER) AS BEGIN INSERT INTO CK (ID, V, W) VALUES (500, :A, :B); END", vec![vec!["5", "4"], vec!["0", "-1"], vec!["5", "5"], vec!["77", "-1"], vec!["-100", "0"], vec!["-100", "1"]]),
+        ("P_CK_UPD", "(A INTEGER) RETURNS (N INTEGER) AS BEGIN UPDATE CK SET V = V - :A WHERE ID <= 5; SELECT SUM(V) FROM CK INTO :N; SUSPEND; END", vec![vec!["5"], vec!["30"], vec!["10"]]),
+        ("P_CK_CATCH", "(A INTEGER) RETURNS (R INTEGER, N INTEGER) AS BEGIN R = 0; BEGIN UPDATE CK SET W = W + :A WHERE W IS NOT NULL; R = 1; WHEN ANY DO R = -1; END SELECT SUM(W) FROM CK INTO :N; SUSPEND; END", vec![vec!["1"], vec!["9"], vec!["500"]]),
         // a trigger that fails: the statement's, caught by the procedure's handler with its rows undone
         ("P_TR_ERR", "(A INTEGER) RETURNS (R INTEGER, N INTEGER, L INTEGER) AS BEGIN R = 0; BEGIN UPDATE TT SET K = K + 1 WHERE ID <= :A; R = 1; WHEN ANY DO R = -1; END SELECT SUM(K) FROM TT INTO :N; SELECT COUNT(*) FROM LOGT WHERE WHAT = 'upd' INTO :L; SUSPEND; END", vec![vec!["11"], vec!["30"]]),
         ("P_EXC", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 100 / A; SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
@@ -517,13 +528,15 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // the key, an UPDATE colliding on its way, a duplicate in a unique
     // index of two segments, a duplicate CHAR under a named constraint;
     // a child stored or moved under no parent, a parent with children
-    // erased or re-keyed
-    assert_eq!(raised.len(), 9, "{:?}", raised);
+    // erased or re-keyed; a CHECK not met by a store, by a change, and
+    // by what the user's BEFORE trigger made of the record
+    assert_eq!(raised.len(), 15, "{:?}", raised);
+    assert_eq!(raised.iter().filter(|r| r.contains("Operation violates CHECK constraint")).count(), 6);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 2);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 2);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_EXC_DBL[\"0\"]")), "{:?}", refused);
-    assert!(requests >= 88 && messages >= 4500);
+    assert!(requests >= 102 && messages >= 4600);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

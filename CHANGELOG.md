@@ -13,6 +13,28 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-14 — CHECK constraints in the executor
+
+### Converted
+- `fire_crab_exe`: a table with CHECK constraints is written. A CHECK is
+  two triggers of the system's (`RDB$SYSTEM_FLAG` 3, BEFORE INSERT and
+  BEFORE UPDATE) whose BLR tests the negated condition over the NEW
+  record and ends in `blr_abort blr_gds_code "check_constraint"`; they
+  are loaded with the table's own triggers, named from
+  `RDB$CHECK_CONSTRAINTS`, and fired AFTER the user's BEFORE triggers
+  whatever their sequence - the first test run had them first, and
+  raised for a record the user's trigger was about to put right.
+  The error is the engine's: `Operation violates CHECK constraint "C"
+  on view or table "S"."T" -At trigger "S"."CHECK_n"`, a runtime error
+  a WHEN ANY catches. A foreign key's action triggers still refuse.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  table CK (a column's CHECK, a table's over two columns that takes
+  NULL, a BEFORE trigger changing what they judge) and four procedures,
+  fourteen runs: 102 requests, 101 agree; fifteen errors raised by both
+  executors in the same words, six of them a CHECK's.
+
 ## 2026-12-14 — a thinned index page is merged and given back
 
 ### Converted

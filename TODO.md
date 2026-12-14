@@ -201,7 +201,8 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             the GTT purge and `gbak`-style restore still through `ods::dml`'s first-fit; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
             workloads) - unique / key / expression / partial indexes still refuse there, and the executor
             fires a relation's triggers (BEFORE / AFTER INSERT, UPDATE, DELETE, in sequence order, OLD
-            and NEW, INSERTING / UPDATING / DELETING; a system trigger - a CHECK, a foreign key's action -
+            and NEW, INSERTING / UPDATING / DELETING; a CHECK's system triggers run after the user's
+            and raise the engine's error; a foreign key's action (its system triggers),
             an external one, two of one sequence on one event, one that advances a generator, a key
             referred to together with a trigger after UPDATE or DELETE refuse);
             writes a relation with a unique index, a primary key and NOT NULL columns (a duplicate key

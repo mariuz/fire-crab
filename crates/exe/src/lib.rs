@@ -54,6 +54,8 @@ mod blr {
     pub const LOOP: u8 = 9;
     pub const CONTINUE_LOOP: u8 = 197;
     pub const LEAVE: u8 = 18;
+    pub const ABORT: u8 = 128;
+    pub const GDS_CODE: u8 = 0;
     pub const LITERAL: u8 = 21;
     pub const ADD: u8 = 34;
     pub const SUBTRACT: u8 = 35;
@@ -499,6 +501,8 @@ pub struct Rse {
 /// A statement node of the looper's subset.
 #[derive(Clone, Debug)]
 pub enum Stmt {
+    /// a CHECK constraint's trigger finding its condition not met
+    CheckViolated,
     Begin(Vec<Stmt>),
     /// blr_label: the number only matters to blr_leave, which slice 1
     /// does not execute - kept for the day it does
@@ -571,6 +575,8 @@ pub enum Condition {
 /// `psqlerrors` gate caught for "integer overflow" when this list was
 /// two entries long. Any other error is not surfaced by a caller (it
 /// falls back to another route), so letting it through is safe.
+const CHECK_VIOLATED: &str = "check_constraint";
+
 pub fn is_runtime_error(e: &str) -> bool {
     matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range")
         || e.starts_with("conversion error from string ")
@@ -580,6 +586,7 @@ pub fn is_runtime_error(e: &str) -> bool {
         || e.starts_with("violation of FOREIGN KEY constraint ")
         || e.starts_with("attempt to store duplicate value ")
         || e.starts_with("validation error for column ")
+        || e.starts_with("Operation violates CHECK constraint ")
 }
 
 /// An assignment target.
@@ -1752,6 +1759,18 @@ impl<'a> P<'a> {
                 Ok(Stmt::Block(action, handlers))
             }
             blr::LEAVE => Ok(Stmt::Leave(self.u8()?)),
+            // blr_abort blr_gds_code "check_constraint": what a CHECK's
+            // trigger does when its condition does not hold
+            blr::ABORT if self.trigger => {
+                if self.u8()? != blr::GDS_CODE {
+                    return Err("blr_abort of an exception or an SQL code - unconverted".into());
+                }
+                let code = self.counted_name()?;
+                if code != "check_constraint" {
+                    return Err(format!("blr_abort of {} - unconverted", code));
+                }
+                Ok(Stmt::CheckViolated)
+            }
             blr::IF_STMT => {
                 let cond = self.boolean()?;
                 let then = Box::new(self.stmt()?);
@@ -3731,6 +3750,9 @@ pub struct Trigger {
     /// RDB$TRIGGER_TYPE: odd fires before; (type + 1) >> 1 holds up to
     /// three actions, two bits each (1 INSERT, 2 UPDATE, 3 DELETE)
     pub kind: i64,
+    /// the CHECK constraint this trigger is of (RDB$CHECK_CONSTRAINTS),
+    /// for a system trigger of that kind
+    pub constraint: Option<String>,
     declares: usize,
     var_slots: Vec<Option<MsgSlot>>,
     body: Stmt,
@@ -3782,7 +3804,7 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
     if p.uses_generators {
         return Err("a trigger that advances a generator - unconverted".into());
     }
-    Ok(Trigger { name: String::new(), sequence: 0, kind: 0, declares, var_slots, body: Stmt::Begin(body) })
+    Ok(Trigger { name: String::new(), sequence: 0, kind: 0, constraint: None, declares, var_slots, body: Stmt::Begin(body) })
 }
 
 // -------------------------------------------------------------- execute
@@ -4034,7 +4056,7 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
                     }
                 }
                 Stmt::Modify { sets, .. } | Stmt::Store { sets, .. } => sets.iter().for_each(|(x, _)| self.expr(x)),
-                Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::Erase { .. } => {}
+                Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::Erase { .. } | Stmt::CheckViolated => {}
             }
         }
     }
@@ -5880,6 +5902,8 @@ impl<'a> Exec<'a> {
                 }
             }
             Stmt::Leave(n) => self.leaving = Some(*n),
+            // ([Exec::fire] names the constraint)
+            Stmt::CheckViolated => return Err(CHECK_VIOLATED.into()),
             // a SUSPEND is a send followed by a stall; under EXECUTE
             // PROCEDURE the stall is where the engine unwinds the
             // request. The procedure PROLOGUE stalls too, before the
@@ -8168,8 +8192,9 @@ impl<'a> Exec<'a> {
     /// Whether this executor writes `relation`, decided from the catalog
     /// and kept. A write to a table is more than the record: its triggers
     /// run ([Exec::fire]), its unique and foreign keys are verified and
-    /// NOT NULL is tested ([Exec::constraints]). What is not converted
-    /// refuses: a system trigger (a CHECK, a foreign key that acts), a
+    /// NOT NULL is tested ([Exec::constraints]); a CHECK is a trigger of
+    /// the system's, fired after the user's. What is not converted
+    /// refuses: a foreign key that acts (its system triggers), a
     /// domain's validation, a computed column, a view, a temporary or
     /// external table and a system one.
     fn writable(&mut self, relation: &str) -> Result<std::rc::Rc<Writable>, String> {
@@ -8205,9 +8230,14 @@ impl<'a> Exec<'a> {
         // the vector MET_load_trigger filled by RDB$TRIGGER_SEQUENCE)
         let (tc, rows) = self.catalog("RDB$TRIGGERS")?;
         let mut triggers: Vec<Trigger> = Vec::new();
+        let mut checks: Vec<usize> = Vec::new();
+
         for r in rows.iter().filter(|r| named(r.get(tc("RDB$RELATION_NAME")), relation)) {
-            if !zero(r.get(tc("RDB$SYSTEM_FLAG"))) {
-                return no("a CHECK or a foreign key that acts (a system trigger)");
+            // fb_sysflag_check_constraint: a CHECK's trigger runs as any
+            // other; a foreign key's (its ON UPDATE / ON DELETE action) does not
+            let check = matches!(r.get(tc("RDB$SYSTEM_FLAG")), Some(Value::Int(3)));
+            if !zero(r.get(tc("RDB$SYSTEM_FLAG"))) && !check {
+                return no("a foreign key that acts (a system trigger)");
             }
             if !zero(r.get(tc("RDB$TRIGGER_INACTIVE"))) {
                 continue;
@@ -8227,12 +8257,28 @@ impl<'a> Exec<'a> {
             let bytes = fire_crab_ods::format::read_blob_content(self.file, self.page_size, *brel, *brec).ok_or("a trigger's BLR is not read - unconverted")?;
             let mut t = parse_trigger(&bytes).map_err(|e| format!("trigger {}: {}{}", name.trim_end(), e, if e.ends_with("unconverted") { "" } else { " - unconverted" }))?;
             (t.name, t.sequence, t.kind) = (name.trim_end().to_string(), sequence, *kind);
-            if triggers.iter().any(|o| o.sequence == sequence && (1..=3).any(|a| [true, false].iter().any(|b| o.fires(*b, a) && t.fires(*b, a)))) {
+            if check {
+                checks.push(triggers.len());
+            }
+
+            if !check && triggers.iter().enumerate().any(|(i, o)| !checks.contains(&i) && o.sequence == sequence && (1..=3).any(|a| [true, false].iter().any(|b| o.fires(*b, a) && t.fires(*b, a)))) {
                 return no("two triggers of one sequence for one event (their order is the catalog's)");
             }
             triggers.push(t);
         }
-        triggers.sort_by_key(|t| t.sequence);
+        if !checks.is_empty() {
+            let (cc, rows) = self.catalog("RDB$CHECK_CONSTRAINTS")?;
+            for i in checks {
+                let of = rows.iter().find(|r| named(r.get(cc("RDB$TRIGGER_NAME")), &triggers[i].name) && named(r.get(cc("RDB$SCHEMA_NAME")), &schema));
+                match of.and_then(|r| r.get(cc("RDB$CONSTRAINT_NAME"))) {
+                    Some(Value::Text(c)) => triggers[i].constraint = Some(c.trim_end().to_string()),
+                    _ => return no("a CHECK's trigger of no constraint"),
+                }
+            }
+        }
+        // a CHECK judges what the user's BEFORE triggers have made of the
+        // record: its triggers come after theirs, whatever the sequence
+        triggers.sort_by_key(|t| (t.constraint.is_some(), t.sequence, t.name.clone()));
         let (ic, rows) = self.catalog("RDB$INDICES")?;
         let (fc, rows) = self.catalog("RDB$RELATION_FIELDS")?;
         let mut sources = Vec::new();
@@ -8513,6 +8559,12 @@ impl<'a> Exec<'a> {
             self.trigger_action = saved.4;
             self.for_depth = saved.5;
             (self.leaving, self.continuing) = saved.6;
+            if let (Err(e), Some(c)) = (&result, &t.constraint) {
+                if e == CHECK_VIOLATED {
+                    let schema = w.quoted.split('.').next().unwrap_or("");
+                    result = Err(format!("Operation violates CHECK constraint \"{}\" on view or table {} -At trigger {}.\"{}\"", c, w.quoted, schema, t.name));
+                }
+            }
             if result.is_err() {
                 break;
             }
