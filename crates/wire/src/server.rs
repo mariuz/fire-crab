@@ -129982,8 +129982,13 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     // (a statement's own window is open here and is transparent - its
     // undo is dropping the working copy; what counts is an id anybody
     // wrote under, and a window records are written under)
-    if db.tx.is_some() || db.owning_window().is_some() || db.windows.iter().any(|w| w.tx.is_some()) {
-        return out("the transaction has written, or a savepoint or a block is open");
+    // A transaction that HAS written is served too: the request reads
+    // as it (the reader's view) and its work goes under the same id -
+    // but a record whose head is the transaction's own is the request's
+    // to decline ([fire_crab_exe] `head_for_write`: the engine rewrites
+    // that version in place, and its undo is the earlier statement's)
+    if db.owning_window().is_some() || db.windows.iter().any(|w| w.tx.is_some()) {
+        return out("a savepoint or a block is open");
     }
     let (blr, bound_args) = match proc_blr_prepare(db, name, args, false) {
         Ok(p) => p,

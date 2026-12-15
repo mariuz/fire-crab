@@ -20,8 +20,10 @@
 #   * an error nobody catches - the engine's words, nothing left behind;
 #   * over what the rollback left: the dead versions backed out first
 #     (PageOp::Clear), as the engine does;
-#   * and the slice's edges, pinned: a transaction that has written, a
-#     record committed after the reader's snapshot began.
+#   * in a transaction that has written already;
+#   * and the slice's edges, pinned: a record the transaction wrote in
+#     an earlier statement, a record committed after the reader's
+#     snapshot began.
 #
 # Then the ENGINE reads the file fire-crab wrote, and validates it.
 #
@@ -214,9 +216,30 @@ $2")
         echo "DIFF edge: $1 - expected a refusal for '$3'"; echo "     fc: $(printf '%s' "$fc" | cut -c1-200)"; fail=1
     fi
 }
-edge "a transaction that has written" "INSERT INTO LG VALUES (0, 'own');
+# A TRANSACTION THAT HAS WRITTEN: the request reads as it, and writes
+# under the same transaction - records it has not written before
+w0=$(served)
+both "11 after a statement of the client's own, and a second call; committed" "INSERT INTO LG VALUES (0, 'own');
+UPDATE W SET K = K + 1 WHERE ID = 250;
+EXECUTE PROCEDURE P_INS(70002, 1.5);
+EXECUTE PROCEDURE P_ERR(6);
+$STATE
+COMMIT;
+$STATE"
+both "12 the same, rolled back" "INSERT INTO LG VALUES (1, 'own');
+EXECUTE PROCEDURE P_INS(70003, 1.5);
+EXECUTE PROCEDURE P_ERR(8);
+$STATE
+ROLLBACK;
+$STATE"
+w1=$(served)
+ran=$((ran + 1))
+if [ $((w1 - w0)) -eq 4 ]; then echo "OK   teeth: the executor served the 4 calls in transactions that had written"
+else echo "DIFF teeth: served $((w1 - w0)) of 4 calls in transactions that had written"; grep -a "exe_proc_write" "$LOG" | tail -5 | sed 's/^/     /'; fail=1; fi
+# ...but not a record the transaction wrote in an earlier statement
+edge "a record the transaction has written already" "EXECUTE PROCEDURE P_OUT(1);
 EXECUTE PROCEDURE P_OUT(1);
-ROLLBACK;" "the transaction has written"
+ROLLBACK;" "its page work was not followed"
 
 # A RECORD COMMITTED UNDER THE READER'S FEET: a snapshot transaction
 # that has read, another session committing a change to a record, and

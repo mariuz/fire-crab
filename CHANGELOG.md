@@ -13,6 +13,24 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a writing procedure in a transaction that has written
+
+### Converted
+- `try_procedure_blr_writing` no longer asks for a transaction that has
+  written nothing: the request reads as the transaction (the reader's
+  view carries its id) and its page work is replayed under the same
+  id. What it still declines there is a record whose HEAD is the
+  transaction's own, of an earlier statement (`head_for_write`): the
+  engine rewrites such a version in place and the undo of it is the
+  earlier statement's, which the request does not know yet. A
+  savepoint or a block open around the call is declined as before.
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh`, 18 checks: a client's own INSERT and
+  UPDATE, then two procedure calls, in one transaction - committed, and
+  rolled back; teeth: all four calls served. Edge pinned: the same
+  procedure twice in one transaction.
+
 ## 2026-12-15 — a dead version backed out before a write
 
 ### Converted

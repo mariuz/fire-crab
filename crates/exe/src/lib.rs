@@ -9265,6 +9265,7 @@ impl<'a> Exec<'a> {
             return match tips.state(head.transaction) {
                 Some(TxState::Committed) => Ok(Vec::new()),
                 _ if head.transaction == 0 => Ok(Vec::new()),
+                _ if own.contains(head.transaction) => Err("its head is the transaction's own, of an earlier statement".into()),
                 _ => Err("its head is another transaction's, not ended".into()),
             };
         }
