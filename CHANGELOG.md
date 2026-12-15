@@ -13,6 +13,24 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a CAST narrows by the type of what it casts
+
+### Converted
+- `fire_crab_exe`: CAST to SMALLINT / INTEGER / BIGINT / a NUMERIC of an
+  INT128-backed value (it was *cast to integer unconverted*), and the
+  error of any exact value its target cannot hold chosen as an
+  assignment's is: of an INT128-TYPED value the integer overflow under
+  `isc_arith_except`, of an INT64 one or a text *numeric value is out of
+  range*.
+- Into a SMALLINT - cast or assigned - an INT128 goes by its INTEGER
+  first (`CVT_get_short` over `CVT_get_long`, `Int128::toInteger`): one
+  that fits the INTEGER and not the SMALLINT is the conversion's error
+  again. The first run of `P_CAST_WIDE` showed it.
+
+### Tests
+- `P_CAST_WIDE` - seventeen runs, ten of them errors of the two kinds:
+  264 requests, 260 agree, 4 refused, 65 in the error both raise.
+
 ## 2026-12-15 — INT128 arithmetic by the node's type
 
 ### Converted

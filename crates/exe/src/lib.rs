@@ -6723,10 +6723,13 @@ impl<'a> Exec<'a> {
                 };
                 let v = coerce_bool(v, tslot.as_ref())?;
                 let v = coerce_approx(v, tslot.as_ref())?;
-                let v = match coerce_num(v, tslot.as_ref()) {
-                    Ok(v) => v,
-                    Err(e) if e == "numeric value is out of range" || e == NARROWED_UNKNOWN => return Err(self.narrowing_error(from)),
-                    Err(e) => return Err(e),
+                let given = v.clone();
+                let v = match (coerce_num(v, tslot.as_ref()), tslot.as_ref()) {
+                    (Ok(v), _) => v,
+                    (Err(e), Some(slot)) if e == "numeric value is out of range" || e == NARROWED_UNKNOWN => {
+                        return Err(self.narrowing_error(from, slot, &given));
+                    }
+                    (Err(e), _) => return Err(e),
                 };
                 let v = coerce_text(v, tslot.as_ref())?;
                 let v = coerce_temporal(v, tslot.as_ref())?;
@@ -8768,8 +8771,15 @@ impl<'a> Exec<'a> {
     /// conversion's *numeric value is out of range* - or, of an
     /// INT128-typed one, the integer overflow under isc_arith_except
     /// (`Int128::toInt64`). A type this executor cannot derive declines.
-    fn narrowing_error(&self, from: &Expr) -> String {
+    /// (Into a SMALLINT the INT128 goes by `toInteger` first: one that
+    /// fits an INTEGER and not the SMALLINT is the conversion's error
+    /// again - cvt.cpp's CVT_get_short over CVT_get_long.)
+    fn narrowing_error(&self, from: &Expr, slot: &MsgSlot, v: &Value) -> String {
+        let in_i32 = num_parts(v)
+            .and_then(|(raw, sc)| exe_rescale(raw, sc, slot.scale))
+            .is_some_and(|r| i32::try_from(r).is_ok());
         match self.int128_typed(from) {
+            Some(true) if slot.dtype == blr::DT_SHORT && in_i32 => "numeric value is out of range".into(),
             Some(true) => INT128_NARROWED.into(),
             Some(false) => "numeric value is out of range".into(),
             None => NARROWED_UNKNOWN.into(),
@@ -10875,17 +10885,20 @@ impl<'a> Exec<'a> {
                         // CVT_get_int64), and one the target cannot hold
                         // is the conversion's error - *numeric value is
                         // out of range*, not arithmetic's integer overflow
-                        if let Value::Scaled(raw, from) = &v {
-                            let r = exe_rescale(*raw as i128, *from, slot.scale).ok_or("numeric value is out of range")?;
-                            let fits = match slot.dtype {
-                                blr::DT_SHORT => i16::try_from(r).is_ok(),
-                                blr::DT_LONG => i32::try_from(r).is_ok(),
-                                _ => i64::try_from(r).is_ok(),
+                        // (an INT128-backed one the same; and which error
+                        // a value that does not fit is, the TYPE of what is
+                        // cast says - [Exec::narrowing_error])
+                        if let Value::Scaled(..) | Value::Int128(..) = &v {
+                            let (raw, from) = num_parts(&v).ok_or("cast to integer unconverted for this value")?;
+                            let fits = exe_rescale(raw, from, slot.scale).filter(|r| match slot.dtype {
+                                blr::DT_SHORT => i16::try_from(*r).is_ok(),
+                                blr::DT_LONG => i32::try_from(*r).is_ok(),
+                                _ => i64::try_from(*r).is_ok(),
+                            });
+                            return match fits {
+                                Some(r) => Ok(mk_num(r, slot.scale)),
+                                None => Err(self.narrowing_error(inner, slot, &v)),
                             };
-                            if !fits {
-                                return Err("numeric value is out of range".into());
-                            }
-                            return Ok(mk_num(r, slot.scale));
                         }
                         // text parses (the engine's string-to-number
                         // conversion; a bad string is its 22018)
@@ -10918,17 +10931,20 @@ impl<'a> Exec<'a> {
                         // 225.00, not 225 (a lazy Int here answered 226.5
                         // for `decfloat + CAST(225 AS NUMERIC(10,2))`);
                         // scale 0 still answers Int, as before
-                        let r = exe_rescale(n as i128, 0, slot.scale).ok_or("numeric value is out of range")?;
-                        let fits = match slot.dtype {
-                            blr::DT_SHORT => i16::try_from(r).is_ok(),
-                            blr::DT_LONG => i32::try_from(r).is_ok(),
-                            _ => i64::try_from(r).is_ok(),
+                        let fits = exe_rescale(n as i128, 0, slot.scale).filter(|r| match slot.dtype {
+                            blr::DT_SHORT => i16::try_from(*r).is_ok(),
+                            blr::DT_LONG => i32::try_from(*r).is_ok(),
+                            _ => i64::try_from(*r).is_ok(),
+                        });
+                        let Some(r) = fits else {
+                            // the conversion's error (the engine's live
+                            // answer, P_CAST_OVF 2026-12-15) - of a TEXT
+                            // too; of an INT128-typed value the other one
+                            return Err(match &v {
+                                Value::Text(_) => "numeric value is out of range".into(),
+                                _ => self.narrowing_error(inner, slot, &v),
+                            });
                         };
-                        if !fits {
-                            // (the conversion's error; the engine's live
-                            // answer, P_CAST_OVF 2026-12-15)
-                            return Err("numeric value is out of range".into());
-                        }
                         mk_num(r, slot.scale)
                     }
                     blr::DT_TEXT | blr::DT_TEXT2 | blr::DT_VARYING

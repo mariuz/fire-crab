@@ -608,6 +608,10 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // a number assigned to text: a VARCHAR, a CHAR that pads, an output parameter, a scaled one
         ("P_NUM_TEXT", "(A BIGINT) RETURNS (V VARCHAR(20), C CHAR(12), L INTEGER) AS DECLARE N NUMERIC(9, 3); DECLARE S VARCHAR(8); BEGIN N = A / 8.000; V = A; C = N; S = A * 2; L = CHAR_LENGTH(S || '|' || C || '|'); SUSPEND; V = N; C = -A; S = N / 1; L = CHAR_LENGTH(S); SUSPEND; END",
             vec![vec!["5"], vec!["-3"], vec!["0"], vec!["123456"], vec!["9223372036854775807"]]),
+        // a CAST of an INT128-typed value - a product with a BIGINT factor, a quotient of one - that
+        // its target holds, that leaves INTEGER or SMALLINT only, that leaves BIGINT; and of text
+        ("P_CAST_WIDE", "(A BIGINT, B INTEGER, W INTEGER) RETURNS (R BIGINT) AS DECLARE S SMALLINT; BEGIN IF (W = 1) THEN R = CAST(A * B AS INTEGER); IF (W = 2) THEN R = CAST(A * B AS SMALLINT); IF (W = 3) THEN R = CAST(A * B AS BIGINT); IF (W = 4) THEN R = CAST(A * B / 7.00 AS NUMERIC(9, 2)) * 100; IF (W = 5) THEN R = CAST(A * B * B AS NUMERIC(18, 3)); IF (W = 6) THEN R = CAST('40000' AS SMALLINT); IF (W = 7) THEN R = CAST(A + B AS INTEGER); IF (W = 8) THEN BEGIN S = A * B; R = S; END SUSPEND; END",
+            vec![vec!["1000", "1000", "1"], vec!["100000", "100000", "1"], vec!["100", "100", "2"], vec!["1000", "1000", "2"], vec!["6000000000", "2000000000", "3"], vec!["3000000000", "3", "3"], vec!["700", "3", "4"], vec!["700000000", "300", "4"], vec!["4000000", "2000000", "5"], vec!["5", "3", "5"], vec!["0", "0", "6"], vec!["2147483647", "1", "7"], vec!["5", "6", "7"], vec!["100000", "100000", "2"], vec!["200", "300", "8"], vec!["100000", "100000", "8"], vec!["100", "100", "8"]]),
         ("P_EXC_CONV", "(S VARCHAR(10)) RETURNS (R INTEGER) AS BEGIN R = CAST(S AS INTEGER); SUSPEND; WHEN ANY DO BEGIN R = -12; SUSPEND; END END", vec![vec!["42"], vec!["4x"]]),
         ("P_JOIN", "(A INTEGER) RETURNS (X INTEGER, Y INTEGER) AS BEGIN FOR SELECT A.ID, B.ID FROM T A JOIN T B ON B.K = A.K AND B.ID > A.ID WHERE A.ID <= :A ORDER BY 1, 2 INTO :X, :Y DO SUSPEND; END", vec![vec!["5"]]),
     ];
@@ -727,9 +731,12 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // divided by zero; and eight CASTs their target cannot hold
     // ...and five of arithmetic with no handler around
     // ...and five of an INT128 value its target cannot hold
-    assert_eq!(raised.len(), 55, "{:?}", raised);
+    // ...and ten CASTs of P_CAST_WIDE
+    assert_eq!(raised.len(), 65, "{:?}", raised);
+    assert_eq!(raised.iter().filter(|r| r.starts_with("P_CAST_WIDE[") && r.contains("-Integer overflow.")).count(), 6);
+    assert_eq!(raised.iter().filter(|r| r.starts_with("P_CAST_WIDE[") && r.ends_with("-numeric value is out of range")).count(), 4);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_ARITH_ERR[")).count(), 6);
-    assert_eq!(raised.iter().filter(|r| r.contains("truncation -Integer overflow.")).count(), 5, "{:?}", raised);
+    assert_eq!(raised.iter().filter(|r| r.contains("truncation -Integer overflow.")).count(), 11, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_CAST_OVF[") && r.ends_with("-numeric value is out of range")).count(), 8);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_TM[") && r.contains("conversion error from string")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("\"AH_G\"") && r.ends_with("-At trigger \"PUBLIC\".\"CHECK_7\"\nAt trigger \"PUBLIC\".\"CHECK_6\"")).count(), 2, "{:?}", raised);
@@ -738,7 +745,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_CURSELF[") || r.starts_with("P_MUL_WIDE[") || r.starts_with("P_NUM_TEXT[")), "{:?}", refused);
-    assert!(requests >= 247 && messages >= 5390);
+    assert!(requests >= 264 && messages >= 5420);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());
