@@ -129896,7 +129896,7 @@ fn try_procedure_blr_at(
     let Ok(req) = fire_crab_exe::parse(&blr) else {
         return BlrProcOutcome::Outside;
     };
-    proc_blr_run(db, name, req, args, first_only)
+    proc_blr_run(db, name, req, args, first_only, first_only && !lit_ok)
 }
 
 /// A procedure's BLR and its arguments bound as the source path binds
@@ -129940,7 +129940,7 @@ fn proc_blr_prepare(db: &Database, name: &str, args: &[Value], lit_ok: bool) -> 
 
 /// A parsed, read-only procedure request run and answered - the middle
 /// of [try_procedure_blr_at].
-fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[Value], first_only: bool) -> BlrProcOutcome {
+fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[Value], first_only: bool, place: bool) -> BlrProcOutcome {
     if fire_crab_exe::shape(&req).collated_cast {
         // an inline COLLATE: the executor compares bytes, the source
         // interpreter carries the collation (see Shape::collated_cast)
@@ -129955,33 +129955,41 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
     // the executor's AT TIME ZONE reads the session zone from its own
     // thread-local (slice 70)
     fire_crab_exe::set_session_zone(session_zone_id());
-    let sends =
-        match fire_crab_exe::bind_and_execute_mode(&db.bytes(), db.page_size, &req, args, first_only) {
-            Ok(s) => s,
-            Err(e) => {
-                // the runtime classes surface with the engine's own
-                // vectors; anything else falls back conservatively.
-                // EVERY class surfaced here must be in
-                // fire_crab_exe::is_runtime_error, or a WHEN ANY handler
-                // in the body will not catch it
-                debug_assert!(!matches!(e.as_str(), "integer divide by zero" | "integer overflow" | "numeric value is out of range") || fire_crab_exe::is_runtime_error(&e));
-                return match e.as_str() {
-                    "integer divide by zero" => {
-                        BlrProcOutcome::Runtime(EvalErr::DivideByZero)
-                    }
-                    "integer overflow" => {
-                        BlrProcOutcome::Runtime(EvalErr::IntegerOverflow)
-                    }
-                    fire_crab_exe::INT128_NARROWED => {
-                        BlrProcOutcome::Runtime(EvalErr::IntegerOverflowArith)
-                    }
-                    "numeric value is out of range" => {
-                        BlrProcOutcome::Runtime(EvalErr::NumericOutOfRange)
-                    }
-                    _ => BlrProcOutcome::Outside,
-                };
-            }
-        };
+    // AN ERROR'S PLACE, for `EXECUTE PROCEDURE` from the client: the
+    // statements the debug blob places are the request's marks, and the
+    // error is answered `At procedure ... line, col` here - without the
+    // second run in the source interpreter that recovers it otherwise
+    // ([runtime_with_position]). Not for a selectable caller, which is
+    // owed the rows suspended before the error (that second run finds
+    // them), nor for a call from inside a body, whose frames the source
+    // interpreter stacks.
+    let positions = if place { procedure_debug_positions(db, name) } else { Default::default() };
+    let marks: Vec<u32> = positions.iter().map(|p| p.2 as u32).collect();
+    let sends = match fire_crab_exe::bind_and_execute_marked(&db.bytes(), db.page_size, &req, args, first_only, &marks) {
+        Ok(s) => s,
+        Err((e, at)) => {
+            // the runtime classes surface with the engine's own
+            // vectors; anything else falls back conservatively.
+            // EVERY class surfaced here must be in
+            // fire_crab_exe::is_runtime_error, or a WHEN ANY handler
+            // in the body will not catch it
+            let typed = match e.as_str() {
+                "integer divide by zero" => EvalErr::DivideByZero,
+                "integer overflow" => EvalErr::IntegerOverflow,
+                fire_crab_exe::INT128_NARROWED => EvalErr::IntegerOverflowArith,
+                "numeric value is out of range" => EvalErr::NumericOutOfRange,
+                _ => return BlrProcOutcome::Outside,
+            };
+            debug_assert!(fire_crab_exe::is_runtime_error(&e));
+            return BlrProcOutcome::Runtime(match at.and_then(|at| positions.iter().find(|p| p.2 as u32 == at)) {
+                Some((line, col, _)) => EvalErr::AtProcedure {
+                    inner: Box::new(typed),
+                    at: vec![format!("At procedure {} line: {}, col: {}", quoted_qualified_pkg(name), line, col)],
+                },
+                None => typed,
+            });
+        }
+    };
     proc_blr_outcome(db, name, &req, sends)
 }
 

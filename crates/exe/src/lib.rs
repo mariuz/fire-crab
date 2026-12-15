@@ -6612,6 +6612,26 @@ pub fn bind_and_execute_mode(
     out.map(|(sends, _)| sends)
 }
 
+/// [bind_and_execute_mode] for a caller that wants an error's PLACE: the
+/// request keeps its place by the BLR offsets in `marks` (the debug
+/// blob's), and an error comes back with the offset of the last such
+/// statement it began - see [Failed::at].
+pub fn bind_and_execute_marked(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    request: &Request,
+    args: &[Value],
+    halt_at_stall: bool,
+    marks: &[u32],
+) -> Result<Vec<(u8, Vec<Value>)>, (String, Option<u32>)> {
+    MARKS.with(|m| *m.borrow_mut() = marks.to_vec());
+    LAST_AT.with(|a| a.set(None));
+    let out = bind_and_execute_mode(file, page_size, request, args, halt_at_stall);
+    MARKS.with(|m| m.borrow_mut().clear());
+    let at = LAST_AT.with(|a| a.take());
+    out.map_err(|e| (e, at))
+}
+
 /// Run a request [parse_writing] admitted: the messages it sends, and
 /// the changes it made, in order. THE FILE IS NOT WRITTEN - the changes
 /// live in an overlay the request's own later statements read through

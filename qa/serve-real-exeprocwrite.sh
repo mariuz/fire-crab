@@ -132,6 +132,17 @@ BEGIN
   INSERT INTO T_ID (V) VALUES (:A);
   N = 1 / (:A - :A);
 END^
+/* a body that only READS, and raises - on a line of its own */
+CREATE PROCEDURE P_ROERR (A INTEGER) RETURNS (N INTEGER) AS
+DECLARE C INTEGER;
+BEGIN
+  SELECT COUNT(*) FROM LG WHERE ID < 0 INTO :C;
+  N = ROW_COUNT;
+  IF (:A > 0) THEN
+    N = :C /
+        (:A - :A);
+  N = N + 1;
+END^
 /* output parameters after the writes */
 CREATE PROCEDURE P_OUT (A INTEGER) RETURNS (N INTEGER, M INTEGER) AS
 BEGIN
@@ -342,6 +353,11 @@ p1=$(grep -ac "exe_proc_write declined P_GENERR" "$LOG")
 ran=$((ran + 1))
 if [ "$p1" -eq "$p0" ]; then echo "OK   teeth: that error was the executor's own answer, not declined"
 else echo "DIFF teeth: P_GENERR was declined"; grep -a "exe_proc_write.*P_GENERR" "$LOG" | tail -2 | sed 's/^/     /'; fail=1; fi
+
+# THE READ-ONLY ROUTE HAS ITS PLACE THE SAME WAY (EXECUTE PROCEDURE of a
+# body that writes nothing): the debug blob's line, no second run
+both "26 a reading body's error, with its place" "EXECUTE PROCEDURE P_ROERR(0);
+EXECUTE PROCEDURE P_ROERR(3);"
 
 # A TRANSACTION THAT HAS WRITTEN: the request reads as it, and writes
 # under the same transaction - records it has not written before

@@ -325,8 +325,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
                (61, 62, 68) were the machine's load, not this route.
             6. THE POSITION LINE (`-At procedure "P" line: L, col: C`) is read from the debug blob
                on this route (2026-12-15: `Request::order`, `statement_offsets`,
-               `debug_positions`). Left: the READ-ONLY route (`try_procedure_blr`) still recovers
-               it by a second run in the source interpreter (`runtime_with_position`); functions,
+               `debug_positions`). The read-only route has it too for EXECUTE PROCEDURE (2026-12-15).
+               Left: a SELECTABLE caller still takes the second run in the source interpreter
+               (`runtime_with_position` - it is owed the rows before the error); functions,
                triggers and EXECUTE BLOCK are given no marks; a nested routine's frames are not
                stacked. An ACTIVE head (another writer, not ended) is still declined - the engine
                waits.

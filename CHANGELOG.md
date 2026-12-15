@@ -13,6 +13,23 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the read-only route's error has its place too
+
+### Converted
+- `proc_blr_run` (a procedure that writes nothing, `EXECUTE PROCEDURE`
+  from the client): the request keeps its place by the debug blob's
+  offsets (`fire_crab_exe::bind_and_execute_marked`) and its error is
+  answered `At procedure ... line, col` at once - the second run in the
+  source interpreter that recovered the position is not made, and a
+  body that interpreter does not run has its position all the same.
+  A selectable caller keeps the second run (it is owed the rows
+  suspended before the error), as does a call from inside a body.
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh` (38 checks): a reading body that
+  raises on a line of its own. The existing position gates
+  (`psqlerrors`, `callproc`) go through the new path and agree.
+
 ## 2026-12-15 — an error's place, from the debug blob
 
 ### Converted
