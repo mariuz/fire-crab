@@ -49,22 +49,30 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 
 ## The upstream suite (`qa/upstream-qa.sh`)
 
-Measured 2026-12-15: 2133 of 2894 pass (73.7%). The clusters, largest first - each is a chunk:
+Measured 2026-12-15 on this box, both sides: **fire-crab 2133 of 2894 (73.7%), the engine 2485 of 2899
+(85.7%)**; 392 tests fail HERE ONLY - that list (`failing.txt`, the lines marked `[engine passes]`) is the
+backlog. 369 fail on the engine too (the box: `databases.conf` is root's, replication is not set up, and
+the `arno/optimizer` tests' own helper is missing) and are nobody's to fix here. After the users and
+service-manager batch, 41 of the 392 pass; of the rest:
 
-- [ ] `detailed_plan` (the explained plan, `isc_info_sql_explain_plan`) answers nothing: 113 tests end
-      `'NoneType' object has no attribute 'split'` (functional/arno/optimizer above all).
-- [ ] Users (2026-12-15, `qa/serve-real-users.sh`) - what is left: the store is the PROCESS's (persist it);
-      who may run a user statement is not checked; effect at once, not at commit; execute-time WARNINGS
-      (`ALL on ALL is not granted`); `ALTER USER` of the user the server was started with; `SEC$DB_CREATORS`,
-      `CREATE/DROP MAPPING`. The tests the fixture now lets through fail next on PRIVILEGE CHECKS for an
-      ordinary user (`no permission for SELECT access to TABLE ...`), system privileges (functional/syspriv),
-      `SHOW GRANTS`, database triggers ON CONNECT / DISCONNECT.
-- [ ] Services the plugin calls: the server log (`isc_action_svc_get_fb_log`, 22), shutdown / online,
-      backup and restore THROUGH the service (stream), trace sessions (28, `act.trace`).
-- [ ] `delete from mon$attachments` (kill the other attachments) is refused.
-- [ ] 16 tests write `/opt/firebird/databases.conf` (root's): the box, not the server.
-- [ ] The engine side (`-e`) has not run here: as root, `mkdir /opt/firebird/examples/empbuild/qa; chmod 777` it.
-      Until it has, a failure is not told apart from one the engine has too.
+- [ ] ~140 reach their assertion and differ in OUTPUT - one behaviour each (the long tail). Work the list.
+- [ ] Trace sessions (`isc_action_svc_trace_start`, `act.trace`): 32 refusals, ~20 tests.
+- [ ] ON CONNECT / ON DISCONNECT database triggers refuse the attach (21).
+- [ ] `WITH LOCK SKIP LOCKED` inside PSQL (18 refusals, the read-consistency restart tests).
+- [ ] `con.info.get_table_access_stats()` (9): the per-table statistics info item.
+- [ ] `local_backup` / `local_restore` (the backup as a STREAM over the service, 9); `isc_spb_bkp_stat`.
+- [ ] Users, what is left: the store is the PROCESS's (persist it); who may run a user statement is not
+      checked; effect at once, not at commit; execute-time WARNINGS (`ALL on ALL is not granted`); `ALTER
+      USER` of the user the server was started with; `SEC$DB_CREATORS`, mappings. Next behind the fixture:
+      PRIVILEGE CHECKS for an ordinary user (`no permission for SELECT access to TABLE ...`), system
+      privileges (functional/syspriv), `SHOW GRANTS`.
+- [ ] Service properties not converted: the SQL dialect, deny-new-attachments / -transactions, replica mode;
+      validate / repair through the service (actions 30, 3); `MON$PAGE_BUFFERS` where the header says 0.
+- [ ] Single statements: `ALTER DATABASE ENCRYPT`, `CREATE SCHEMA "..."` quoted, `unlist(... returning
+      <type>)`, `CAST(... AS TIME WITH TIME ZONE FORMAT ...)`, `ALTER SESSION RESET`, `generate_series` as
+      an INSERT source, `mon$auto_commit`, `set_cursor_name`, `SYSTEM.CLIENT_VERSION`.
+- [ ] The explained plan (`isc_info_sql_explain_plan`) answers nothing. It is NOT in the 392 only because
+      the suite's own helper fails first on this box; it needs the optimizer's cost-based join order.
 
 ## Decisions waiting for an owner
 

@@ -245,12 +245,36 @@ pub fn start_clumplet_type(action: u8, tag: u8) -> Option<ClumpletType> {
             spb::OPTIONS => Some(IntSpb),
             _ => None,
         },
+        // the engine's own table for the two gbak actions, whole
+        // (ClumpletReader.cpp:309-340). It was a subset here, with
+        // `include_data` at 9 - which is `isc_spb_res_buffers`, an INT;
+        // the string is 19 - and without the restore's own tags, so the
+        // firebird-driver's every `restore()` (it always sends
+        // `isc_spb_res_access_mode`, tag 12, a bare byte) was refused
+        // *action 2 has no framing for tag 12*.
         action::BACKUP | action::RESTORE => match tag {
-            spb::DBNAME | bkp::FILE | bkp::SKIP_DATA | bkp::INCLUDE_DATA => Some(StringSpb),
-            spb::OPTIONS | spb::VERBINT | bkp::FACTOR | bkp::LENGTH | bkp::PARALLEL => {
-                Some(IntSpb)
-            }
+            spb::DBNAME
+            | bkp::FILE
+            | res::FIX_FSS_DATA
+            | res::FIX_FSS_METADATA
+            | bkp::STAT
+            | bkp::SKIP_DATA
+            | bkp::INCLUDE_DATA
+            | bkp::SKIP_SCHEMA_DATA
+            | bkp::INCLUDE_SCHEMA_DATA
+            | bkp::KEYHOLDER
+            | bkp::KEYNAME
+            | bkp::CRYPT => Some(StringSpb),
+            spb::OPTIONS
+            | spb::VERBINT
+            | bkp::FACTOR
+            | bkp::LENGTH
+            | bkp::PARALLEL
+            | res::LENGTH
+            | res::BUFFERS
+            | res::PAGE_SIZE => Some(IntSpb),
             spb::VERBOSE => Some(Single),
+            res::ACCESS_MODE | res::REPLICA_MODE => Some(ByteSpb),
             _ => None,
         },
         action::REPAIR | action::VALIDATE => match tag {
@@ -275,6 +299,19 @@ pub fn start_clumplet_type(action: u8, tag: u8) -> Option<ClumpletType> {
         // tag 106 with a 2-byte length, then tag 12 with the raw 37.
         action::PROPERTIES => match tag {
             spb::DBNAME => Some(StringSpb),
+            // the rest of the engine's table (ClumpletReader.cpp:392-414)
+            prp::PAGE_BUFFERS
+            | prp::SWEEP_INTERVAL
+            | prp::SHUTDOWN_DB
+            | prp::DENY_NEW_ATTACHMENTS
+            | prp::DENY_NEW_TRANSACTIONS
+            | prp::SET_SQL_DIALECT
+            | prp::FORCE_SHUTDOWN
+            | prp::ATTACHMENTS_SHUTDOWN
+            | prp::TRANSACTIONS_SHUTDOWN => Some(IntSpb),
+            prp::RESERVE_SPACE | prp::ACCESS_MODE | prp::SHUTDOWN_MODE | prp::ONLINE_MODE | prp::REPLICA_MODE => {
+                Some(ByteSpb)
+            }
             prp::WRITE_MODE => Some(ByteSpb),
             // ...and the OPTIONS bitmask, framed as an int like every
             // other action's (captured: `6c 04 00 00 00` - tag 108 then
@@ -296,6 +333,29 @@ pub fn start_clumplet_type(action: u8, tag: u8) -> Option<ClumpletType> {
 /// the driver's `set_write_mode` sends `[8][106][len u16][path][12][37]`,
 /// and 37/38 are the two values themselves rather than a length.
 pub mod prp {
+    pub const PAGE_BUFFERS: u8 = 5;
+    pub const SWEEP_INTERVAL: u8 = 6;
+    /// the old `gfix -shut -force N` (a shutdown with no mode named)
+    pub const SHUTDOWN_DB: u8 = 7;
+    pub const DENY_NEW_ATTACHMENTS: u8 = 9;
+    pub const DENY_NEW_TRANSACTIONS: u8 = 10;
+    /// a bare byte: [RES_USE_FULL] or [RES]
+    pub const RESERVE_SPACE: u8 = 11;
+    /// a bare byte: [AM_READONLY] or [AM_READWRITE]
+    pub const ACCESS_MODE: u8 = 13;
+    pub const SET_SQL_DIALECT: u8 = 14;
+    pub const RES_USE_FULL: u8 = 35;
+    pub const RES: u8 = 36;
+    pub const AM_READONLY: u8 = 39;
+    pub const AM_READWRITE: u8 = 40;
+    /// the three WAYS of a shutdown, each carrying its delay in seconds
+    pub const FORCE_SHUTDOWN: u8 = 41;
+    pub const ATTACHMENTS_SHUTDOWN: u8 = 42;
+    pub const TRANSACTIONS_SHUTDOWN: u8 = 43;
+    /// a bare byte, 0 normal / 1 multi / 2 single / 3 full
+    pub const SHUTDOWN_MODE: u8 = 44;
+    pub const ONLINE_MODE: u8 = 45;
+    pub const REPLICA_MODE: u8 = 46;
     /// `isc_spb_prp_write_mode` - `gfix -write sync|async`
     pub const WRITE_MODE: u8 = 12;
     /// `isc_spb_prp_wm_async` - forced writes OFF
@@ -323,8 +383,31 @@ pub mod bkp {
     pub const FACTOR: u8 = 6;
     pub const LENGTH: u8 = 7;
     pub const SKIP_DATA: u8 = 8;
-    pub const INCLUDE_DATA: u8 = 9;
+    pub const STAT: u8 = 15;
+    pub const KEYHOLDER: u8 = 16;
+    pub const KEYNAME: u8 = 17;
+    pub const CRYPT: u8 = 18;
+    pub const INCLUDE_DATA: u8 = 19;
     pub const PARALLEL: u8 = 21;
+    pub const SKIP_SCHEMA_DATA: u8 = 22;
+    pub const INCLUDE_SCHEMA_DATA: u8 = 23;
+}
+
+/// `isc_spb_res_*` - the tags only a RESTORE carries (consts_pub.h:557+).
+/// The numbers 9-12 mean something else to no other action of the pair,
+/// which is why one table can frame both.
+pub mod res {
+    pub const BUFFERS: u8 = 9;
+    pub const PAGE_SIZE: u8 = 10;
+    pub const LENGTH: u8 = 11;
+    /// a bare byte: [AM_READONLY] or [AM_READWRITE]
+    pub const ACCESS_MODE: u8 = 12;
+    pub const FIX_FSS_DATA: u8 = 13;
+    pub const FIX_FSS_METADATA: u8 = 14;
+    /// a bare byte: 0 none, 1 read-only, 2 read-write
+    pub const REPLICA_MODE: u8 = 20;
+    pub const AM_READONLY: u8 = 39;
+    pub const AM_READWRITE: u8 = 40;
 }
 
 /// `isc_spb_nbk_*` - the nbackup action's own tags (consts_pub.h:642-651).

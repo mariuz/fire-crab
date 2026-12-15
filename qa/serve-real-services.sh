@@ -79,6 +79,14 @@ with connect_server('fc', user=os.environ['FC_U'], password=os.environ['FC_P']) 
     check("lock directory", s.info.lock_directory.startswith('/'))
     check("security database", s.info.security_database.endswith('.fdb'))
     check("architecture", 'Firebird' in s.info.architecture)
+    # the server LOG (isc_action_svc_get_fb_log): a stream that ENDS. The
+    # suite reads it before and after a test (act.get_firebird_log) and
+    # compares; this server has logged nothing, and says so with no lines
+    s.info.get_log()
+    log = s.readlines()
+    check(f"get_log streams the server's log and ends ({len(log)} lines)", isinstance(log, list) and len(log) == 0)
+    # ...and the service is still usable after it
+    check("the service answers after the log", s.info.version == v)
 
 # 2. op_create: the driver creates a database, then uses it
 con = create_database('newdb', user=os.environ['FC_U'], password=os.environ['FC_P'])

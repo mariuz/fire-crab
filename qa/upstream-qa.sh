@@ -10,6 +10,8 @@
 #   qa/upstream-qa.sh [-e] [-j N] [-t SECS] [-o OUTDIR] [tests/functional/basic ...]
 #
 #   -e        the engine too (its server on $FC_REAL_PORT, default 3050)
+#   -E        the engine ONLY, keeping the fcwire results already in
+#             the output directory - the summary then reads both
 #   -j N      N pytest processes at once, each on a slice of the test
 #             FILES and its own fcwire (default 4)
 #   -t SECS   per-test timeout (default 30)
@@ -32,10 +34,11 @@ REAL="${FC_REAL_PORT:-3050}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 QA=/tmp/fbhandson/qa
 OUT="$QA/out"
-JOBS=4; TMO=30; ENGINE=0
-while getopts "ej:t:o:" o; do
+JOBS=4; TMO=30; ENGINE=0; FC=1
+while getopts "eEj:t:o:" o; do
     case $o in
         e) ENGINE=1 ;;
+        E) ENGINE=1; FC=0 ;;
         j) JOBS=$OPTARG ;;
         t) TMO=$OPTARG ;;
         o) OUT=$OPTARG ;;
@@ -51,6 +54,24 @@ mkdir -p "$QA" "$OUT"
 # the suite, copied: the plugin writes beside it, and the checkout is a
 # submodule nobody edits
 rsync -a --delete --exclude .git "$SUITE/" "$QA/firebird-qa/"
+# THE ENGINE'S `qa` DIRECTORY IS ROOT'S TO REMOVE. At start the plugin
+# empties and REMOVES <engine home>/examples/empbuild/qa, then makes it
+# again; where an administrator made that directory once (the parent is
+# root's), the emptying works and the removal is refused - and the
+# session dies before a test runs. The rig's conftest lets that one
+# refusal pass: the directory is there and empty, which is what the
+# plugin wanted of it.
+cat > "$QA/firebird-qa/conftest.py" <<'PY'
+import firebird.qa.plugin as _p
+_remove_dir = _p.remove_dir
+def remove_dir(path):
+    try:
+        _remove_dir(path)
+    except PermissionError:
+        if not (path.exists() and not any(path.iterdir())):
+            raise
+_p.remove_dir = remove_dir
+PY
 EMP="$QA/employee.fdb"
 cp /opt/firebird/examples/empbuild/employee.fdb "$EMP" 2>/dev/null || { echo "FAIL no employee.fdb to copy"; exit 1; }
 chmod 666 "$EMP"
@@ -64,8 +85,12 @@ cd "$QA/firebird-qa" || exit 1
 find "$@" \( -name '*_test.py' -o -name 'test_*.py' \) 2>/dev/null | sort > "$OUT/files.txt"
 total=$(wc -l < "$OUT/files.txt")
 [ "$total" -gt 0 ] || { echo "FAIL no test files under: $*"; exit 1; }
-rm -f "$OUT"/slice.* "$OUT"/*.log "$OUT"/*.dead "$OUT"/*.xml
-find "$OUT" -mindepth 2 -maxdepth 2 -name '*.xml' -delete
+rm -f "$OUT"/slice.* "$OUT"/engine-*.log "$OUT"/engine-*.dead
+find "$OUT" -mindepth 2 -maxdepth 2 -path '*/engine-*' -name '*.xml' -delete
+if [ $FC -eq 1 ]; then
+    rm -f "$OUT"/fc-*.log "$OUT"/fcwire-*.log "$OUT"/fc-*.dead
+    find "$OUT" -mindepth 2 -maxdepth 2 -path '*/fc-*' -name '*.xml' -delete
+fi
 split -d -n "r/$JOBS" "$OUT/files.txt" "$OUT/slice."
 
 run_side() { # <side: fc|engine>
@@ -110,10 +135,21 @@ CONF
             while read -r f; do
                 n=$((n + 1))
                 x="$OUT/$side-$i/$n.xml"
-                timeout -s KILL $((TMO * 3 + 30)) "$VENV/bin/pytest" --server "$side" \
+                # IN A SESSION OF ITS OWN, and the whole session is ended
+                # when the file is done. A test that times out leaves its
+                # children behind - isql clients, and `fbsvcmgr
+                # action_trace_start` holding a TRACE SESSION open on the
+                # server. Two such sessions left on the engine made every
+                # later attach there start extra transactions, and an
+                # hour on, a test that compares the engine's sweep with
+                # ours failed 6 of its 24 cases for it (2026-12-15).
+                setsid timeout -s KILL $((TMO * 3 + 30)) "$VENV/bin/pytest" --server "$side" \
                     --driver-config "$conf" --timeout="$TMO" --timeout-method=signal \
-                    -p no:cacheprovider -q --junitxml="$x" "$f" >>"$OUT/$side-$i.log" 2>&1
+                    -p no:cacheprovider -q --junitxml="$x" "$f" >>"$OUT/$side-$i.log" 2>&1 &
+                tpid=$!
+                wait $tpid
                 rc=$?
+                kill -KILL -- "-$tpid" 2>/dev/null
                 [ -s "$x" ] || echo "$rc $f" >>"$OUT/$side-$i.dead"
             done <"$s"
         ) &
@@ -124,7 +160,7 @@ CONF
 }
 
 SECONDS=0
-run_side fc
+[ $FC -eq 1 ] && run_side fc
 if [ $ENGINE -eq 1 ]; then
     # the plugin makes a `qa` directory beside the engine's employee.fdb
     # and stops the session when it cannot
@@ -193,5 +229,6 @@ with open(f"{out}/failing.txt", "w") as f:
         f.write(f"{fc[tid]:7} {tid}{mark}\n")
 PY
 echo "ran in ${SECONDS}s; failing ids: $OUT/failing.txt; logs: $OUT"
-# stray clients of a timed-out test spin: say so, their owner decides
-ps -eo pid,etimes,args | grep -c "[i]sql -i /tmp/pytest" | sed 's/^/stray isql clients left: /'
+# nothing of a test should outlive it (each ran in its own session,
+# ended above): say so if something did
+ps -eo pid,etimes,args | grep -c "[/]tmp/pytest-of\|[a]ction_trace_start" | sed 's/^/stray test processes left: /'

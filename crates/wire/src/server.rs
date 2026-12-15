@@ -6515,6 +6515,15 @@ fn serve_service(
                         }
                         respond_error(s, enc, gds)?;
                     }
+                    Err(SpecialErr::BadShutdown(path)) => {
+                        if std::env::var("FC_SRV_TRACE").is_ok() {
+                            eprintln!("[srv] op_service_start REFUSED: bad shutdown mode for {}", path);
+                        }
+                        let mut w = W::default();
+                        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+                        w.int(1).int(GDS_BAD_SHUTDOWN_MODE).int(2).bytes(path.as_bytes()).int(0);
+                        w.send(s, enc)?;
+                    }
                     Err(SpecialErr::Limbo(id)) => {
                         // the engine's backup dies mid-stream on the
                         // limbo record; the vector is the reader's own
@@ -6598,6 +6607,9 @@ fn server_info() -> fire_crab_svc::ServerInfo {
 /// the file as an argument and a second message item behind it.
 enum SpecialErr {
     Plain(i32),
+    /// a shutdown-mode transition off the ladder: `isc_bad_shutdown_
+    /// mode` NAMING THE FILE, as the attach route answers it
+    BadShutdown(String),
     DbExists(String),
     /// `isc_rec_in_limbo` naming the transaction - what a backup that
     /// meets an unresolved two-phase commit answers
@@ -6717,6 +6729,16 @@ fn run_gbak_cmdline(action: u8, args: &[String], verbose: bool) -> Result<String
     }
 }
 
+/// The server's LOG - what `isc_action_svc_get_fb_log` streams. Lines
+/// are appended by [server_log]; nothing in the server calls it yet.
+static SERVER_LOG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+#[allow(dead_code)]
+fn server_log(line: &str) {
+    let mut log = SERVER_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    log.push_str(line);
+    log.push('\n');
+}
+
 /// Run a service ACTION and return the text it streams back, or the gds
 /// code to refuse it with.
 ///
@@ -6780,6 +6802,16 @@ fn run_service_action(spb: &[u8]) -> Result<String, SpecialErr> {
         // once the write mode worked.
         if let Some(options) = b.number(fire_crab_svc::spb::OPTIONS) {
             let options = options as u32;
+            if options == fire_crab_svc::prp::DB_ONLINE {
+                // `gfix -online` as an option flag: back to normal
+                let mut database = load_database(&db).ok_or(SpecialErr::Plain(GDS_IO_ERROR))?;
+                return match database.apply_shutdown_dpb(&ShutDpb { online: Some(0x10), ..Default::default() }) {
+                    Ok(_) => Ok(String::new()),
+                    Err(HeaderDpbErr::BadShutdownMode(p)) => Err(SpecialErr::BadShutdown(p)),
+                    Err(HeaderDpbErr::InUse(_)) => Err(SpecialErr::Plain(GDS_OBJ_IN_USE)),
+                    Err(_) => Err(SpecialErr::Plain(GDS_WISH_LIST)),
+                };
+            }
             if options & !fire_crab_svc::prp::NOLINGER != 0 {
                 // ACTIVATE (a shadow) and DB_ONLINE (the shutdown
                 // ladder's other half) are real work this server does not
@@ -6795,16 +6827,87 @@ fn run_service_action(spb: &[u8]) -> Result<String, SpecialErr> {
             }
             return Ok(String::new());
         }
-        let mode = b
-            .first(fire_crab_svc::prp::WRITE_MODE)
-            .and_then(|c| c.data.first().copied())
-            .ok_or(SpecialErr::Plain(GDS_WISH_LIST))?;
-        let force_write = match mode {
-            fire_crab_svc::prp::WM_SYNC => true,
-            fire_crab_svc::prp::WM_ASYNC => false,
-            _ => return Err(SpecialErr::Plain(GDS_WISH_LIST)),
+        use fire_crab_svc::prp;
+        let byte = |tag: u8| b.items.iter().skip(1).find(|c| c.tag == tag).and_then(|c| c.data.first().copied());
+        let int = |tag: u8| b.items.iter().skip(1).find(|c| c.tag == tag).map(|c| c.number() as i32);
+        // THE SHUTDOWN LADDER through the service - `gfix -shut <mode>
+        // -force|-attach|-tran N` and `-online <mode>` as the service
+        // manager spells them: the mode is a bare byte 0..3 (normal,
+        // multi, single, full) where the DPB carries it as bits 0x10..
+        // 0x40, and the WAY is the tag that carries the delay. The work
+        // is [Database::apply_shutdown_dpb], the DPB route's own.
+        let way = [(prp::FORCE_SHUTDOWN, 0x8u8), (prp::ATTACHMENTS_SHUTDOWN, 0x2), (prp::TRANSACTIONS_SHUTDOWN, 0x4)]
+            .iter()
+            .find_map(|(tag, flag)| int(*tag).map(|delay| (*flag, delay)))
+            // the old spelling: a forced shutdown with no mode named
+            .or_else(|| int(prp::SHUTDOWN_DB).map(|delay| (0x8, delay)));
+        let shut = match (byte(prp::SHUTDOWN_MODE), way) {
+            (Some(mode), Some((flag, delay))) if mode <= 3 => Some(ShutDpb {
+                shutdown: Some(((mode + 1) << 4) | flag),
+                delay,
+                ..Default::default()
+            }),
+            (None, Some((flag, delay))) => Some(ShutDpb { shutdown: Some(flag), delay, ..Default::default() }),
+            (Some(_), _) => return Err(SpecialErr::Plain(GDS_WISH_LIST)),
+            (None, None) => byte(prp::ONLINE_MODE)
+                .filter(|m| *m <= 3)
+                .map(|mode| ShutDpb { online: Some((mode + 1) << 4), ..Default::default() }),
         };
-        let want = HeaderDpb { force_write: Some(force_write), ..Default::default() };
+        if let Some(want) = shut {
+            let mut database = load_database(&db).ok_or(SpecialErr::Plain(GDS_IO_ERROR))?;
+            return match database.apply_shutdown_dpb(&want) {
+                Ok(what) => {
+                    if std::env::var("FC_SRV_TRACE").is_ok() {
+                        eprintln!("[srv] properties shutdown/online on {}: {}", db, what);
+                    }
+                    Ok(String::new())
+                }
+                Err(HeaderDpbErr::InUse(_)) => Err(SpecialErr::Plain(GDS_OBJ_IN_USE)),
+                Err(HeaderDpbErr::ReadOnly) => Err(SpecialErr::Plain(GDS_READ_ONLY_DATABASE)),
+                Err(HeaderDpbErr::BadShutdownMode(p)) => Err(SpecialErr::BadShutdown(p)),
+                Err(HeaderDpbErr::ShutFail) => Err(SpecialErr::Plain(GDS_SHUTFAIL)),
+                Err(_) => Err(SpecialErr::Plain(GDS_WISH_LIST)),
+            };
+        }
+        // THE HEADER SWITCHES: write mode, buffers, sweep interval,
+        // reserve, access mode - [Database::apply_header_dpb]'s fields
+        let mut want = HeaderDpb::default();
+        match byte(prp::WRITE_MODE) {
+            Some(prp::WM_SYNC) => want.force_write = Some(true),
+            Some(prp::WM_ASYNC) => want.force_write = Some(false),
+            Some(_) => return Err(SpecialErr::Plain(GDS_WISH_LIST)),
+            None => {}
+        }
+        match byte(prp::RESERVE_SPACE) {
+            Some(prp::RES_USE_FULL) => want.no_reserve = Some(true),
+            Some(prp::RES) => want.no_reserve = Some(false),
+            Some(_) => return Err(SpecialErr::Plain(GDS_WISH_LIST)),
+            None => {}
+        }
+        match byte(prp::ACCESS_MODE) {
+            Some(prp::AM_READONLY) => want.read_only = Some(true),
+            Some(prp::AM_READWRITE) => want.read_only = Some(false),
+            Some(_) => return Err(SpecialErr::Plain(GDS_WISH_LIST)),
+            None => {}
+        }
+        if let Some(n) = int(prp::PAGE_BUFFERS) {
+            want.page_buffers = Some(n as u32);
+        }
+        if let Some(n) = int(prp::SWEEP_INTERVAL) {
+            want.sweep_interval = Some(n);
+        }
+        // the SQL dialect, deny-new-*, a replica mode: not converted
+        if !want.any()
+            || [prp::SET_SQL_DIALECT, prp::DENY_NEW_ATTACHMENTS, prp::DENY_NEW_TRANSACTIONS, prp::REPLICA_MODE]
+                .iter()
+                .any(|t| b.items.iter().skip(1).any(|c| c.tag == *t))
+        {
+            if std::env::var("FC_SRV_TRACE").is_ok() {
+                eprintln!("[srv] properties {:?} not converted", b.tags());
+            }
+            return Err(SpecialErr::Plain(GDS_WISH_LIST));
+        }
+        let force_write = want.force_write.unwrap_or(false);
         let mut database = load_database(&db).ok_or(SpecialErr::Plain(GDS_IO_ERROR))?;
         return match database.apply_header_dpb(&want) {
             Ok(moves) => {
@@ -6824,6 +6927,16 @@ fn run_service_action(spb: &[u8]) -> Result<String, SpecialErr> {
             Err(HeaderDpbErr::ReadOnly) => Err(SpecialErr::Plain(GDS_READ_ONLY_DATABASE)),
             Err(_) => Err(SpecialErr::Plain(GDS_WISH_LIST)),
         };
+    }
+    // `isc_action_svc_get_fb_log`: the server's log, as text. The
+    // engine streams its `firebird.log`; this server's log is what
+    // [server_log] was handed, which today is NOTHING - it has no
+    // conditions it logs yet - so the honest stream is an empty one. The
+    // suite reads the log before and after a test and compares (`act.
+    // get_firebird_log()`): refusing the action failed 22 of its tests
+    // before their first statement.
+    if action == fire_crab_svc::action::GET_FB_LOG {
+        return Ok(SERVER_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone());
     }
     if action != fire_crab_svc::action::DB_STATS {
         if std::env::var("FC_SRV_TRACE").is_ok() {
@@ -6923,6 +7036,12 @@ fn run_gbak_backup_at(
             c.tag,
             fire_crab_svc::bkp::SKIP_DATA
                 | fire_crab_svc::bkp::INCLUDE_DATA
+                | fire_crab_svc::bkp::STAT
+                | fire_crab_svc::bkp::KEYHOLDER
+                | fire_crab_svc::bkp::KEYNAME
+                | fire_crab_svc::bkp::CRYPT
+                | fire_crab_svc::bkp::SKIP_SCHEMA_DATA
+                | fire_crab_svc::bkp::INCLUDE_SCHEMA_DATA
                 | fire_crab_svc::bkp::FACTOR
                 | fire_crab_svc::bkp::LENGTH
                 | fire_crab_svc::bkp::PARALLEL
@@ -7062,7 +7181,41 @@ fn run_gbak_restore_inner(b: &fire_crab_svc::Buffer) -> Result<String, RestoreEr
     if b.first(fire_crab_svc::spb::VERBINT).is_some() {
         return Err(Gds(GDS_WISH_LIST));
     }
-    run_gbak_restore_core(&db, &files[0], options & 0x1000 != 0, verbose)
+    // THE RESTORE'S OWN TAGS. The access mode READ-WRITE is what a
+    // restore makes anyway (and what the firebird-driver sends with
+    // every restore); a replica mode of NONE likewise. READ-ONLY is the
+    // header's mode bit, set on the file once it is restored
+    // ([Database::apply_header_dpb], what `gfix -mode read_only` runs).
+    // Everything else changes what the restored file IS - its page size,
+    // its cache, a replica, data left out - and is refused by name
+    // rather than restored as if it had not been asked.
+    use fire_crab_svc::{bkp, res};
+    for c in b.items.iter().skip(1) {
+        let honoured = match c.tag {
+            res::ACCESS_MODE => matches!(c.data.first(), Some(&res::AM_READWRITE | &res::AM_READONLY)),
+            res::REPLICA_MODE => c.data.first() == Some(&0),
+            res::BUFFERS | res::PAGE_SIZE | res::LENGTH | res::FIX_FSS_DATA | res::FIX_FSS_METADATA => false,
+            bkp::STAT | bkp::SKIP_DATA | bkp::INCLUDE_DATA | bkp::SKIP_SCHEMA_DATA | bkp::INCLUDE_SCHEMA_DATA => false,
+            bkp::KEYHOLDER | bkp::KEYNAME | bkp::CRYPT | bkp::PARALLEL => false,
+            _ => true,
+        };
+        if !honoured {
+            if std::env::var("FC_SRV_TRACE").is_ok() {
+                eprintln!("[srv] gbak restore: tag {} ({:?}) is not converted", c.tag, c.data);
+            }
+            return Err(Gds(GDS_WISH_LIST));
+        }
+    }
+    let read_only = b.items.iter().skip(1).any(|c| c.tag == res::ACCESS_MODE && c.data.first() == Some(&res::AM_READONLY));
+    let out = run_gbak_restore_core(&db, &files[0], options & 0x1000 != 0, verbose)?;
+    if read_only {
+        let want = HeaderDpb { read_only: Some(true), ..Default::default() };
+        let done = load_database(&db).map(|mut d| d.apply_header_dpb(&want).is_ok());
+        if done != Some(true) {
+            return Err(Gds(GDS_IO_ERROR));
+        }
+    }
+    Ok(out)
 }
 
 /// The restore itself, shared by the SPB route (fbsvcmgr's dbname /

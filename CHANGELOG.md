@@ -13,6 +13,48 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the service manager the suite's plugin drives
+
+### Fixed
+- The framing table of the two gbak actions was a subset of the
+  engine's, with `include_data` at tag 9 - which is `isc_spb_res_
+  buffers`, an int (the string is 19) - and none of the restore's own
+  tags. The firebird-driver sends `isc_spb_res_access_mode` with EVERY
+  restore, so every restore through it was refused *action 2 has no
+  framing for tag 12* (41 refusals in one pass of the upstream suite).
+  The table is the engine's now (`ClumpletReader.cpp:309-340`); a
+  restore honours read-write and no-replica and refuses, by name, what
+  would change the file it makes (page size, buffers, read-only, data
+  left out).
+
+### Converted
+- `isc_action_svc_get_fb_log`: the server's log as a stream that ends
+  (empty: the server logs nothing yet).
+- `isc_action_svc_properties`: the shutdown ladder (`shutdown_mode`
+  with `force` / `attachments` / `transactions_shutdown`, the old
+  `shutdown_db`, `online_mode`, the `db_online` option) through
+  `Database::apply_shutdown_dpb`, and page buffers, sweep interval,
+  reserve space and access mode through `apply_header_dpb` - the DPB
+  route's own functions, so `gfix` asks the same thing either way.
+
+- A restore asked READ-ONLY sets the header's mode on the file it made.
+
+### Tests
+- `qa/serve-real-svcprops.sh` (27 checks): one python script - backup,
+  restore (over a file, REPLACE, read-only), the shutdown ladder with
+  its refusals, online, buffers / sweep / reserve / write mode / access
+  mode and what MON$DATABASE says after - against the engine's server
+  and fcwire, compared line by line.
+- Measured on the 392 tests that failed here only: 41 pass after this
+  batch; the refused service starts fell from 123 to 35.
+- `FCPY` is set by the box's env file, so the python-driven gates
+  (`pydriver`, `services`) RUN in a sweep here; they had been skipping.
+  `pydriver` carried a self-expiring record (a mixed UNION chain fc
+  refused) that had expired unseen - it is an ordinary cell now.
+- `qa/upstream-qa.sh -E` runs the engine side alone into a directory
+  that already holds fcwire's results; the rig's conftest lets the
+  plugin's removal of the engine's root-made `qa` directory be refused.
+
 ## 2026-12-15 — the upstream suite as the measure; users
 
 ### Measured
@@ -22,8 +64,9 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   and the failing ids in a file. First whole run (3111 files, 20 min at
   `-j 6`): **2133 of the 2894 tests that ran pass (73.7%)**; 584 fail,
   177 error, 177 are skipped by the suite. The engine side (`-e`) needs
-  a root-made `qa` directory beside the engine's `employee.fdb` and has
-  not run on this box.
+  a root-made `qa` directory beside the engine's `employee.fdb`; with
+  it, **the engine passes 2485 of 2899 (85.7%)** on this box and 392
+  tests fail on fire-crab only - the backlog.
 - The failures by first cause: the suite's `user` fixture (`CREATE
   USER` - 123 tests), `detailed_plan` answered nothing (113), services
   the plugin calls that are not framed (the server log 22, shutdown,

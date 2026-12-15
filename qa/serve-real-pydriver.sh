@@ -298,21 +298,19 @@ if "12" not in engine_types_seen:
 else:
     print(f"OK   type battery spans select_for_update (engine types {sorted(engine_types_seen)})")
 
-# RECORDED, NOT FIXED: a chain that MIXES `UNION ALL` with a bare
-# `UNION` is refused by fire-crab outright - `split_union` answers None
-# for a mixed chain, so the planner never reaches a shape it can plan
-# and the statement cannot be typed at all, while the engine prepares it
-# as a plain select. Measured IDENTICAL on the binary before this slice,
-# so it is not the FOR UPDATE law failing: that law would answer 1 here
-# too, it is simply never asked. Self-expiring - this FAILS if fire-crab
-# starts answering, or if the engine stops typing it 1.
+# A chain that MIXES `UNION ALL` with a bare `UNION`: once refused by
+# fire-crab outright (`split_union` answered None for a mixed chain) and
+# recorded here as a divergence that would FAIL when it moved. It moved -
+# found 2026-12-15, when this gate first ran under a sweep with a python
+# to run it - so it is a cell like the others now: the engine types it a
+# plain select, and so must this server.
 mixed = ("SELECT ID FROM T UNION ALL SELECT 1 FROM RDB$DATABASE "
          "UNION SELECT 2 FROM RDB$DATABASE FOR UPDATE")
 me = shape('engdb', mixed); mf = shape('fcdb', mixed)
-if me == ('1', 3) and isinstance(mf, str) and mf.startswith("ERR:"):
-    print("OK   recorded: a MIXED UNION ALL/bare UNION chain - engine types it 1, fc refuses")
+if me == ('1', 3) and mf == me:
+    print("OK   a MIXED UNION ALL/bare UNION chain is typed a plain select on both")
 else:
-    print(f"DIFF the mixed-chain divergence MOVED\n     engine: {me}\n     fc:     {mf}")
+    print(f"DIFF a mixed UNION chain\n     engine: {me}\n     fc:     {mf}")
     fail = 1
 
 # the law has THREE distinct answers; a battery that saw only one of
