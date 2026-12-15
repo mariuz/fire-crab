@@ -275,6 +275,20 @@ ran=$((ran + 1))
 if [ $((u1 - u0)) -eq 3 ]; then echo "OK   teeth: the executor served the 3 calls of bodies that suspend"
 else echo "DIFF teeth: served $((u1 - u0)) of 3 calls of bodies that suspend"; grep -a "exe_proc_write" "$LOG" | tail -4 | sed 's/^/     /'; fail=1; fi
 
+# SELECTED FROM: the body run out, every row the answer
+q0=$(served)
+both "21 SELECT from a writing procedure: every row, all its writes" "SELECT * FROM P_SUS(3);
+$STATE
+ROLLBACK;
+SELECT N FROM P_SUSL(4) ORDER BY N DESC;
+SELECT COUNT(*), SUM(N) FROM P_SUS(5);
+COMMIT;
+$STATE"
+q1=$(served)
+ran=$((ran + 1))
+if [ $((q1 - q0)) -eq 3 ]; then echo "OK   teeth: the executor served the 3 SELECTs from writing procedures"
+else echo "DIFF teeth: served $((q1 - q0)) of 3 SELECTs from writing procedures"; grep -a "exe_proc_write\|\[exe\]" "$LOG" | tail -4 | sed 's/^/     /'; fail=1; fi
+
 # A TRANSACTION THAT HAS WRITTEN: the request reads as it, and writes
 # under the same transaction - records it has not written before
 w0=$(served)

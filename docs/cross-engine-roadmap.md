@@ -148,10 +148,11 @@ right-hand columns are the bridges' state TODAY and the next step.
    written or not, with savepoints open around the call, over the
    transaction's own versions (rewritten in place), over the versions
    of dead transactions (backed out first, as the engine does), a body
-   that suspends (stopped at its first row), and with the engine's
+   that suspends (stopped at its first row, or run out under a
+   `SELECT`), and with the engine's
    update conflict raised at the write where a snapshot does not see a
    committed head. Next, in this order: what that route still declines
-   (`SELECT` from a writing procedure; generators; a head another
+   (generators; a head another
    transaction holds, where the engine waits; the position line of an
    error, which wants the BLR offset mapped through the debug blob);
    the cursor that reads what its loop writes (a lazy fetch); the

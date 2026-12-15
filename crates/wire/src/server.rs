@@ -64163,6 +64163,15 @@ fn materialise_procedures(
                 }
                 BlrProcOutcome::Outside => {}
             }
+            // ...and a body that WRITES, run out through the executor
+            // too. One that raises is left to the source path, which
+            // owes the client the rows suspended before the error
+            // (nothing was written by the attempt).
+            if let BlrProcOutcome::Rows(suspended, _finals) = try_procedure_blr_writing(database, &name, &args, false) {
+                let rows = project(&suspended);
+                *plan = Plan::ProcRows { cols, rows, then: None };
+                return Ok(true);
+            }
         }
         return match run_procedure_capped(database, &name, &args, ctx, cap) {
             Ok((_, suspended)) => {
@@ -129968,7 +129977,7 @@ fn proc_blr_outcome(db: &Database, name: &str, req: &fire_crab_exe::Request, sen
 /// Anything else - and any error that is not one of the executor's
 /// typed runtime classes - is `Outside`: NOTHING was written, and the
 /// source interpreter runs the call as before.
-fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: &[Value]) -> BlrProcOutcome {
+fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: &[Value], first_only: bool) -> BlrProcOutcome {
     let Some(db) = database.as_mut() else {
         return BlrProcOutcome::Outside;
     };
@@ -130005,7 +130014,7 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     let image = db.bytes();
     let page_size = db.page_size;
     let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
-        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args, true, write_tx)
+        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args, first_only, write_tx)
     });
     let written = match written {
         Ok(w) => w,
@@ -130043,8 +130052,9 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     // (a body that suspends stopped at its first row - EXECUTE
     // PROCEDURE's way: that row is the answer, and what was written up
     // to it is what was written)
+    // (`SELECT ... FROM` it runs the body out: every row is the answer)
     match &outcome {
-        BlrProcOutcome::Rows(rows, _) if rows.len() <= 1 => {}
+        BlrProcOutcome::Rows(rows, _) if rows.len() <= 1 || !first_only => {}
         _ => return out("outputs this route does not answer"),
     }
     if pages > 0 {
@@ -142936,7 +142946,7 @@ fn after_auth(
                     }
                     // ...and a body that WRITES, through the executor too
                     // where its first slice takes it
-                    match try_procedure_blr_writing(&mut database, &pname, &pargs) {
+                    match try_procedure_blr_writing(&mut database, &pname, &pargs, true) {
                         BlrProcOutcome::Rows(rows, finals) => {
                             let values = rows.into_iter().next().unwrap_or(finals);
                             plan = std::rc::Rc::new(Plan::ProcCall { cols: pcols, values });
@@ -145612,7 +145622,7 @@ fn after_auth(
                     // ...and a body that WRITES, through the executor too
                     // where its first slice takes it
                     // (its answer goes out as the source path's does, below)
-                    let wrote = match try_procedure_blr_writing(&mut database, &pname, &pargs) {
+                    let wrote = match try_procedure_blr_writing(&mut database, &pname, &pargs, true) {
                         BlrProcOutcome::Rows(rows, finals) => Some(rows.into_iter().next().unwrap_or(finals)),
                         BlrProcOutcome::Runtime(e) => {
                             let e = runtime_with_position(

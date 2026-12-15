@@ -13,6 +13,22 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — SELECT from a writing procedure
+
+### Converted
+- `SELECT ... FROM` a procedure that writes goes through the executor
+  (`try_procedure_blr_writing` with `first_only` false, from the
+  selectable site after the read-only route declines): the body is run
+  out, every suspended row is the answer, all its writes are written.
+  A body that RAISES is left to the source path, which owes the client
+  the rows suspended before the error; a row cap (FIRST / ROWS) skips
+  the route as it skips the read-only one.
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh` (31 checks): `SELECT *`, an ordered
+  projection and an aggregate over writing procedures, rolled back and
+  committed. Teeth: three served.
+
 ## 2026-12-15 — a writing procedure under a savepoint
 
 ### Converted

@@ -312,8 +312,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
                Savepoints around the call are served (2026-12-15, `write_tx`); a call from INSIDE
                a body (an autonomous block, a nested procedure) never reaches this route.
             3. A body that suspends is served for EXECUTE PROCEDURE (2026-12-15, halted at its
-               first row). `SELECT ... FROM` a writing procedure is not routed at all (every row,
-               and the rows a failing body owes before its error); generators (this server's
+               first row). `SELECT ... FROM` a writing procedure is served too (2026-12-15) - not one
+               that raises (the rows it owes before its error are the source path's), nor under a
+               row cap; generators (this server's
                generator cache) are declined.
             4. What the server keeps beside the pages was NOT searched for exhaustively: record
                counters (MON$), the statement's affected-row counts for `isc_info_sql_records`.
