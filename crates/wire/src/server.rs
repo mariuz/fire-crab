@@ -122354,6 +122354,94 @@ fn first_debug_position(blob: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// EVERY source-to-BLR entry of an `RDB$DEBUG_INFO` blob: (line, column,
+/// BLR offset) - the map the engine gives a statement its place by
+/// (`fb_dbg_map_src2blr`; [first_debug_position] reads the first). The
+/// entries of a nested routine's own blob are not this body's and end
+/// the walk, as anything unrecognised does: what was read by then is
+/// answered.
+fn debug_positions(blob: &[u8]) -> Vec<(usize, usize, usize)> {
+    let mut found = Vec::new();
+    if blob.len() < 3 || blob[0] != 1 || blob.last() != Some(&0xFF) {
+        return found;
+    }
+    let version = blob[1];
+    if version == 0 || version > 2 {
+        return found;
+    }
+    let wide = version > 1;
+    let num = |at: usize, wide: bool| -> Option<usize> {
+        if wide {
+            Some(u32::from_le_bytes([*blob.get(at)?, *blob.get(at + 1)?, *blob.get(at + 2)?, *blob.get(at + 3)?]) as usize)
+        } else {
+            Some(u16::from_le_bytes([*blob.get(at)?, *blob.get(at + 1)?]) as usize)
+        }
+    };
+    let w = if wide { 4 } else { 2 };
+    let mut at = 2;
+    while at < blob.len() {
+        let code = blob[at];
+        at += 1;
+        let step = match code {
+            2 => {
+                // line and column widened with version 2; the BLR offset
+                // is 32 bits there and 16 before (DebugInterface.cpp)
+                let (Some(line), Some(col), Some(blr)) = (num(at, wide), num(at + w, wide), num(at + 2 * w, wide)) else {
+                    return found;
+                };
+                found.push((line, col, blr));
+                3 * w
+            }
+            3 | 7 => match blob.get(at + 2) {
+                Some(len) => 3 + *len as usize,
+                None => return found,
+            },
+            4 => match blob.get(at + 3) {
+                Some(len) => 4 + *len as usize,
+                None => return found,
+            },
+            8 => match blob.get(at + 4) {
+                Some(len) => 5 + *len as usize,
+                None => return found,
+            },
+            _ => return found,
+        };
+        at += step;
+    }
+    found
+}
+
+/// A plain procedure's [debug_positions], from its `RDB$DEBUG_INFO`.
+fn procedure_debug_positions(db: &Database, name: &str) -> std::sync::Arc<Vec<(usize, usize, usize)>> {
+    db.meta_memo("dbgpos-proc", name, || {
+        let Some((pcols, pdescs)) = sys_rel(db, "RDB$PROCEDURES") else {
+            return Vec::new();
+        };
+        let pfid = |n: &str| pcols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+        let (Some(name_f), Some(dbg_f)) = (pfid("RDB$PROCEDURE_NAME"), pfid("RDB$DEBUG_INFO")) else {
+            return Vec::new();
+        };
+        let pkg_f = pfid("RDB$PACKAGE_NAME");
+        let pfmts = vec![(0u8, pdescs)];
+        let mut found: Option<Vec<(usize, usize, usize)>> = None;
+        for_each_catalog_record(db, 26, &pfmts, usize::MAX, |v| {
+            let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
+            // (a plain procedure, as [fire_crab_exe::procedure_blr] reads)
+            let packaged = matches!(pkg_f.and_then(|i| v.get(i)), Some(Value::Text(t)) if !t.trim_end().is_empty());
+            if !hit || packaged || found.is_some() {
+                return;
+            }
+            found = Some(match v.get(dbg_f) {
+                Some(Value::Blob(r, n)) => fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n)
+                    .map(|bytes| debug_positions(&bytes))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            });
+        });
+        found.unwrap_or_default()
+    })
+}
+
 /// The interpreter's variable frame: one slot per parameter, in the
 /// order the body's parser numbered them (inputs then outputs).
 /// The two-pass generator sink of a body - see [PsqlFrame::gen].
@@ -129515,6 +129603,11 @@ fn runtime_with_position_rows(
     e: EvalErr,
     first_only: bool,
 ) -> (EvalErr, Vec<Vec<Value>>) {
+    // (an error that HAS its position - the BLR executor's, from the
+    // debug blob - is not run again for one)
+    if matches!(e, EvalErr::AtProcedure { .. }) {
+        return (e, Vec::new());
+    }
     match run_procedure(database, name, args, ctx, first_only) {
         Err(ProcErr { status: Some(EvalErr::AtProcedure { inner, at }), rows, .. }) if *inner == e => {
             (EvalErr::AtProcedure { inner, at }, rows)
@@ -130073,31 +130166,52 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     fire_crab_exe::set_session_zone(session_zone_id());
     let image = db.bytes();
     let page_size = db.page_size;
+    // the statements the debug blob gives a place in the source: the
+    // request keeps its place by them, as the engine's does
+    let positions = procedure_debug_positions(db, name);
+    let marks: Vec<u32> = positions.iter().map(|p| p.2 as u32).collect();
     let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
-        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args, first_only, write_tx)
+        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args, first_only, write_tx, &marks)
     });
     let written = match written {
         Ok(w) => w,
         Err(failed) => {
             let e = failed.error;
-            // THE GENERATORS IT ADVANCED STAND, whatever it raised - and
-            // the caller recovers an error's position by running the
-            // body AGAIN in the source interpreter
-            // ([runtime_with_position]), which would draw them a second
-            // time. So a request that raised after a draw is the source
-            // path's whole: it runs the body once, and draws for itself.
-            if !failed.generators.is_empty() {
-                return out("it raised after advancing a generator");
-            }
-            return match e.as_str() {
-                "integer divide by zero" => BlrProcOutcome::Runtime(EvalErr::DivideByZero),
-                "integer overflow" => BlrProcOutcome::Runtime(EvalErr::IntegerOverflow),
-                fire_crab_exe::INT128_NARROWED => BlrProcOutcome::Runtime(EvalErr::IntegerOverflowArith),
-                "numeric value is out of range" => BlrProcOutcome::Runtime(EvalErr::NumericOutOfRange),
-                _ => match e.strip_prefix(fire_crab_exe::UPDATE_CONFLICT).and_then(|n| n.parse::<u64>().ok()) {
-                    Some(tx) => BlrProcOutcome::Runtime(EvalErr::UpdateConflict(tx)),
-                    None => out(&e),
-                },
+            // WHERE IT WAS RAISED: the last statement the request began
+            // that the debug blob places, as the engine's
+            // `req_src_line` / `req_src_column` say
+            let place = failed.at.and_then(|at| positions.iter().find(|p| p.2 as u32 == at)).map(|p| (p.0, p.1));
+            let typed = match e.as_str() {
+                "integer divide by zero" => Some(EvalErr::DivideByZero),
+                "integer overflow" => Some(EvalErr::IntegerOverflow),
+                fire_crab_exe::INT128_NARROWED => Some(EvalErr::IntegerOverflowArith),
+                "numeric value is out of range" => Some(EvalErr::NumericOutOfRange),
+                _ => e
+                    .strip_prefix(fire_crab_exe::UPDATE_CONFLICT)
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .map(EvalErr::UpdateConflict),
+            };
+            let Some(typed) = typed else {
+                return out(&e);
+            };
+            return match place {
+                Some((line, col)) => {
+                    // THE GENERATORS IT ADVANCED STAND, whatever it raised
+                    if let Err(why) = exe_generators_stand(db, &failed.generators, None) {
+                        return out(&why);
+                    }
+                    BlrProcOutcome::Runtime(EvalErr::AtProcedure {
+                        inner: Box::new(typed),
+                        at: vec![format!("At procedure {} line: {}, col: {}", quoted_qualified_pkg(name), line, col)],
+                    })
+                }
+                // No place known: the caller recovers one by running the
+                // body AGAIN in the source interpreter
+                // ([runtime_with_position]) - which would draw a
+                // generator a second time. A request that raised after a
+                // draw is then the source path's whole.
+                None if !failed.generators.is_empty() => out("it raised after advancing a generator, at no known place"),
+                None => BlrProcOutcome::Runtime(typed),
             };
         }
     };

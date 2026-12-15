@@ -328,15 +328,20 @@ ran=$((ran + 1))
 if [ $((g1 - g0)) -eq 3 ]; then echo "OK   teeth: the executor served the 3 calls that draw generators"
 else echo "DIFF teeth: served $((g1 - g0)) of 3 calls that draw generators"; grep -a "exe_proc_write\|\[exe\]" "$LOG" | tail -5 | sed 's/^/     /'; fail=1; fi
 
-# EDGE, on fire-crab alone: a request that RAISES after advancing a
-# generator. The generators stand in the engine, and the error's
-# position is recovered here by running the body again in the source
-# interpreter - which would draw them twice. So the call is the source
-# path's whole; it does not run this body, and the client is refused
-# (nothing drawn - which is why the engine is not asked: its generator
-# would move on, and every later cell with it).
-edge "a request that raises after advancing a generator" "EXECUTE PROCEDURE P_GENERR(2);
-ROLLBACK;" "it raised after advancing a generator"
+# A REQUEST THAT RAISES AFTER ADVANCING A GENERATOR: the error with its
+# place in the source (the debug blob's, by the BLR offset of the last
+# statement begun - not by running the body a second time, which would
+# draw twice), and the generators stand
+p0=$(grep -ac "exe_proc_write declined P_GENERR" "$LOG")
+both "24 an error after a draw: its place, and the generators stand" "EXECUTE PROCEDURE P_GENERR(2);"
+both "25 ...as the next session finds them" "$GENS
+EXECUTE PROCEDURE P_GEN(5);
+COMMIT;
+$GENS"
+p1=$(grep -ac "exe_proc_write declined P_GENERR" "$LOG")
+ran=$((ran + 1))
+if [ "$p1" -eq "$p0" ]; then echo "OK   teeth: that error was the executor's own answer, not declined"
+else echo "DIFF teeth: P_GENERR was declined"; grep -a "exe_proc_write.*P_GENERR" "$LOG" | tail -2 | sed 's/^/     /'; fail=1; fi
 
 # A TRANSACTION THAT HAS WRITTEN: the request reads as it, and writes
 # under the same transaction - records it has not written before
@@ -457,14 +462,8 @@ under() { # <conn> <procedure call>
 for call in "EXECUTE PROCEDURE P_OUT(1);" "EXECUTE PROCEDURE P_CATCH(1);"; do
     eng=$(under "127.0.0.1/$REAL:$DBE" "$call"); fc=$(under "127.0.0.1/$PORT:$DBF" "$call")
     ran=$((ran + 1))
-    # RECORDED: the engine's `-At procedure ... line: L, col: C` is not
-    # answered where the source interpreter cannot run the body (the
-    # position is recovered by re-running there; the BLR executor does
-    # not map its offset through the debug blob yet). Compared without.
-    note=""
-    [ "$eng" != "$fc" ] && note=" (recorded: without the engine's position line)"
-    eng=$(printf '%s' "$eng" | sed 's/-At procedure [^|]*|//'); fc=$(printf '%s' "$fc" | sed 's/-At procedure [^|]*|//')
-    if [ "$eng" = "$fc" ] && [ -n "$eng" ]; then echo "OK   under a snapshot, $call$note [$(printf '%s' "$eng" | cut -c1-150)]"
+    # (whole: the engine's `-At procedure ... line: L, col: C` with it)
+    if [ "$eng" = "$fc" ] && [ -n "$eng" ]; then echo "OK   under a snapshot, $call [$(printf '%s' "$eng" | cut -c1-220)]"
     else echo "DIFF under a snapshot, $call"; echo "     engine: $eng"; echo "     fc:     $fc"; fail=1; fi
 done
 

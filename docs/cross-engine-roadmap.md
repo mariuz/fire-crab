@@ -152,9 +152,9 @@ right-hand columns are the bridges' state TODAY and the next step.
    `SELECT`), and with the engine's
    update conflict raised at the write where a snapshot does not see a
    committed head. Next, in this order: what that route still declines
-   (a request that raises after advancing a generator; a head another
-   transaction holds, where the engine waits; the position line of an
-   error, which wants the BLR offset mapped through the debug blob);
+   (a head another transaction holds, where the engine waits) and the
+   error's place - now read from the debug blob on this route - for
+   the read-only route, functions and triggers;
    the cursor that reads what its loop writes (a lazy fetch); the
    server's other writing statements through the same route (EXECUTE
    BLOCK, triggers fired by the client's own DML); what is still

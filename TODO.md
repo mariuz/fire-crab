@@ -315,13 +315,21 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
                first row). `SELECT ... FROM` a writing procedure is served too (2026-12-15) - not one
                that raises (the rows it owes before its error are the source path's), nor under a
                row cap; generators are served (2026-12-15) - not with a generator SET pending in the
-               transaction, and not a request that RAISES after a draw: that one is the source
-               path's whole, and where the source path does not run the body the client is refused
-               while the engine answers the error with the generator advanced. Wants the position
-               line without a second run (item 6), then the draws can stand here.
+               transaction, and a request that RAISES after a draw is answered where its place is known
+               (2026-12-15), else the source path's whole.
             4. What the server keeps beside the pages was NOT searched for exhaustively: record
                counters (MON$), the statement's affected-row counts for `isc_info_sql_records`.
                The sweep found no gate that minds.
+            5. COST: measured 2026-12-15 on a quiet machine - `fkaction` alone 100 s, the procedure
+               battery alone 300-320 s, before and after the route widened; the slow sweeps
+               (61, 62, 68) were the machine's load, not this route.
+            6. THE POSITION LINE (`-At procedure "P" line: L, col: C`) is read from the debug blob
+               on this route (2026-12-15: `Request::order`, `statement_offsets`,
+               `debug_positions`). Left: the READ-ONLY route (`try_procedure_blr`) still recovers
+               it by a second run in the source interpreter (`runtime_with_position`); functions,
+               triggers and EXECUTE BLOCK are given no marks; a nested routine's frames are not
+               stacked. An ACTIVE head (another writer, not ended) is still declined - the engine
+               waits.
       - [ ] `fire_crab_exe`: integers carry no WIDTH; arithmetic past BIGINT and a narrowing
             ASSIGNMENT or CAST ask the node's descriptor instead (2026-12-15). Still by the value
             alone: a call's arguments, a store's and a modify's fields (`coerce_num`'s other callers);

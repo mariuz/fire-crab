@@ -659,6 +659,9 @@ pub struct Request {
     /// the body holds a writing statement ([parse_writing] only): it
     /// runs through [execute_writing], against an overlay
     pub writes: bool,
+    /// every statement of `body` in the order a walk meets them, with
+    /// the offset of its verb in the BLR ([statement_offsets])
+    pub order: Vec<(u32, std::mem::Discriminant<Stmt>)>,
 }
 
 // ---------------------------------------------------------------- parse
@@ -681,6 +684,14 @@ struct P<'a> {
     /// a trigger's BLR: context 1 is the NEW record, whose fields an
     /// assignment may target anywhere, and blr_internal_info 6 is known
     trigger: bool,
+    /// THE STATEMENTS IN THE ORDER THEY WERE MET, each with the offset of
+    /// its verb in the BLR and (once parsed) its kind - the order a walk
+    /// of the finished tree meets them in too ([statement_offsets]), which
+    /// is how a statement finds its place in the source: the debug blob
+    /// maps BLR offsets to lines (`fb_dbg_map_src2blr`).
+    order: Vec<(u32, Option<std::mem::Discriminant<Stmt>>)>,
+    /// the entries of `order` whose statements are being parsed
+    open: Vec<usize>,
 }
 
 impl<'a> P<'a> {
@@ -1672,6 +1683,25 @@ impl<'a> P<'a> {
     }
 
     fn stmt(&mut self) -> Result<Stmt, String> {
+        let my = self.order.len();
+        self.order.push((self.i as u32, None));
+        self.open.push(my);
+        let s = self.stmt_inner()?;
+        self.open.pop();
+        if let Some(entry) = self.order.get_mut(my) {
+            entry.1 = Some(std::mem::discriminant(&s));
+        }
+        Ok(s)
+    }
+
+    /// The statements parsed under the one open now and NOT kept as
+    /// statements (the assignments of a store or a modify, which become
+    /// its `sets`): forgotten, so that `order` stays the tree's.
+    fn forget_under(&mut self, entry: usize) {
+        self.order.truncate(entry + 1);
+    }
+
+    fn stmt_inner(&mut self) -> Result<Stmt, String> {
         match self.u8()? {
             blr::BEGIN => {
                 let mut list = Vec::new();
@@ -1762,6 +1792,9 @@ impl<'a> P<'a> {
                 let prev = self.field_target.replace(context);
                 let inner = self.stmt();
                 self.field_target = prev;
+                if let Some(&me) = self.open.last() {
+                    self.forget_under(me);
+                }
                 let Stmt::Begin(list) = inner? else {
                     return Err("blr_store without a blr_begin of assignments unconverted".into());
                 };
@@ -1891,6 +1924,10 @@ impl<'a> P<'a> {
         {
             return Err("a writing loop with a sort, a limit or a plan unconverted".into());
         }
+        // (the statement under the loop is made here, not by [P::stmt]:
+        // its entry in `order` is too)
+        let under = self.order.len();
+        self.order.push((self.i as u32, None));
         let body = match self.u8()? {
             blr::MODIFY => {
                 let (org, new) = (self.u8()?, self.u8()?);
@@ -1900,6 +1937,7 @@ impl<'a> P<'a> {
                 let prev = self.field_target.replace(new);
                 let inner = self.stmt();
                 self.field_target = prev;
+                self.forget_under(under);
                 let Stmt::Begin(list) = inner? else {
                     return Err("blr_modify without a blr_begin of assignments unconverted".into());
                 };
@@ -1922,6 +1960,9 @@ impl<'a> P<'a> {
         };
         if self.rses != before + 1 {
             return Err("a subquery in a writing loop unconverted".into());
+        }
+        if let Some(entry) = self.order.get_mut(under) {
+            entry.1 = Some(std::mem::discriminant(&body));
         }
         self.writes = true;
         Ok(Stmt::For(None, rse, Box::new(body)))
@@ -3820,7 +3861,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -3844,7 +3885,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -3919,6 +3960,14 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
     }
     let mut all = vec![Stmt::Begin(body)];
     all.extend(tail);
+    // (the two begins made here are statements of the tree too, ahead of
+    // every one parsed)
+    let begin = std::mem::discriminant(&all[0]);
+    let mut order = vec![(0, begin), (0, begin)];
+    order.extend(p.order.iter().filter_map(|(at, kind)| kind.map(|k| (*at, k))));
+    if order.len() != p.order.len() + 2 {
+        order.clear(); // a statement that never finished: no order to trust
+    }
     Ok(Request {
         messages,
         declares,
@@ -3926,6 +3975,7 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
         body: Stmt::Begin(all),
         uses_generators: p.uses_generators,
         writes: p.writes,
+        order,
     })
 }
 
@@ -3964,7 +4014,7 @@ impl Trigger {
 /// Parse a trigger's BLR ([Trigger]); the writing statements are
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -6341,6 +6391,10 @@ struct Exec<'a> {
     /// first wrote them (an earlier statement's version), as they were:
     /// written again in place, and what an undo writes back
     owned: std::collections::HashMap<(u16, u64), std::sync::Arc<Vec<Value>>>,
+    /// the statements a server's request keeps its place by, and the BLR
+    /// offset of each ([statement_offsets]); the last one begun
+    marked: std::collections::HashMap<*const Stmt, u32>,
+    at: Option<u32>,
     placement_lost: bool,
     /// everything done to that copy, in order ([PageOp])
     page_ops: Vec<PageOp>,
@@ -6636,6 +6690,11 @@ fn bind_and_execute_mode_inner(
         placeable: Default::default(),
         cleared: Default::default(),
         owned: Default::default(),
+        marked: {
+            let wanted = MARKS.with(|m| m.take());
+            statement_offsets(request, &wanted).unwrap_or_default()
+        },
+        at: None,
         placement_lost: false,
         page_ops: Vec::new(),
         journal: Vec::new(),
@@ -6663,10 +6722,79 @@ fn bind_and_execute_mode_inner(
     // (the generators first: a request that RAISES has advanced them
     // all the same - they are no part of what an error undoes)
     let ran = ex.stmt(&request.body);
+    if !ex.marked.is_empty() {
+        LAST_AT.with(|a| a.set(ex.at));
+    }
     GENERATORS.with(|g| *g.borrow_mut() = ex.gen_overlay.iter().map(|(k, v)| (*k, *v)).collect());
     ran?;
     PAGE_OPS.with(|g| *g.borrow_mut() = (!ex.placement_lost).then(|| std::mem::take(&mut ex.page_ops)));
     Ok((ex.sends, ex.changes))
+}
+
+/// WHERE EACH STATEMENT OF A REQUEST BEGAN IN ITS BLR, by the address
+/// of the statement in the tree: the parser's order ([Request::order])
+/// laid over a walk of the body, which meets the statements in the same
+/// order - and is CHECKED to (the same number of them, each of the kind
+/// the parser made there). `None` where it does not hold: no position
+/// is better than a wrong one. Only the offsets in `wanted` are kept.
+fn statement_offsets(request: &Request, wanted: &[u32]) -> Option<std::collections::HashMap<*const Stmt, u32>> {
+    fn walk(s: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], next: &mut usize, wanted: &[u32], out: &mut std::collections::HashMap<*const Stmt, u32>) -> Option<()> {
+        let (at, kind) = *order.get(*next)?;
+        if kind != std::mem::discriminant(s) {
+            return None;
+        }
+        *next += 1;
+        if wanted.contains(&at) {
+            out.insert(s as *const Stmt, at);
+        }
+        match s {
+            Stmt::Begin(list) => {
+                for x in list {
+                    walk(x, order, next, wanted, out)?;
+                }
+            }
+            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::For(_, _, x) => walk(x, order, next, wanted, out)?,
+            Stmt::Block(action, handlers) => {
+                walk(action, order, next, wanted, out)?;
+                for (_, h) in handlers {
+                    walk(h, order, next, wanted, out)?;
+                }
+            }
+            Stmt::If(_, then, els) => {
+                walk(then, order, next, wanted, out)?;
+                if let Some(e) = els {
+                    walk(e, order, next, wanted, out)?;
+                }
+            }
+            Stmt::Assign(..)
+            | Stmt::Modify { .. }
+            | Stmt::Store { .. }
+            | Stmt::Erase { .. }
+            | Stmt::Stall
+            | Stmt::Leave(_)
+            | Stmt::Continue(_)
+            | Stmt::CheckViolated
+            | Stmt::InitVariable(_) => {}
+        }
+        Some(())
+    }
+    if wanted.is_empty() || request.order.is_empty() {
+        return None;
+    }
+    let (mut next, mut out) = (0, Default::default());
+    walk(&request.body, &request.order, &mut next, wanted, &mut out)?;
+    (next == request.order.len()).then_some(out)
+}
+
+thread_local! {
+    /// the BLR offsets a server's request is to keep its place by (the
+    /// debug blob's - `marks` of [execute_writing_values]); taken by the
+    /// request they are for, so a request run inside it has none
+    static MARKS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// ...and the offset of the last such statement it began - the
+    /// engine's `req_src_line` / `req_src_column`, which an error's
+    /// `At procedure ... line, col` names
+    static LAST_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -6737,11 +6865,16 @@ pub fn execute_writing_values(
     args: &[Value],
     halt_at_stall: bool,
     write_tx: Option<u64>,
+    marks: &[u32],
 ) -> Result<Writing, Failed> {
     let prev = INCOMPARABLE.with(|f| f.replace(false));
     let layout = ANY_LAYOUT.with(|a| a.replace(true));
     let writer = WRITE_AS.with(|w| w.replace(write_tx));
+    MARKS.with(|m| *m.borrow_mut() = marks.to_vec());
+    LAST_AT.with(|a| a.set(None));
     let out = bind_and_execute_mode_inner(file, page_size, request, args, halt_at_stall);
+    MARKS.with(|m| m.borrow_mut().clear());
+    let at = LAST_AT.with(|a| a.take());
     WRITE_AS.with(|w| w.set(writer));
     ANY_LAYOUT.with(|a| a.set(layout));
     let hit = INCOMPARABLE.with(|f| f.replace(prev));
@@ -6750,11 +6883,11 @@ pub fn execute_writing_values(
     if hit {
         // (not an error of the request's: its caller runs it elsewhere,
         // and nothing of this run counts)
-        return Err(Failed { error: "a comparison outside this executor".into(), generators: Vec::new() });
+        return Err(Failed { error: "a comparison outside this executor".into(), generators: Vec::new(), at: None });
     }
     match out {
         Ok((sends, changes)) => Ok(Writing { sends, changes, generators, pages }),
-        Err(error) => Err(Failed { error, generators }),
+        Err(error) => Err(Failed { error, generators, at }),
     }
 }
 
@@ -6764,6 +6897,10 @@ pub fn execute_writing_values(
 pub struct Failed {
     pub error: String,
     pub generators: Vec<(i64, i64)>,
+    /// the BLR offset of the last statement it began among those it was
+    /// given to keep its place by (`marks`) - where the engine says the
+    /// error was raised
+    pub at: Option<u32>,
 }
 
 /// The generators a request advanced ([execute_writing_generators]),
@@ -6777,6 +6914,11 @@ pub fn apply_generators(file: &mut fire_crab_ods::Image, page_size: usize, gener
 
 impl<'a> Exec<'a> {
     fn stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        if !self.marked.is_empty() {
+            if let Some(at) = self.marked.get(&(s as *const Stmt)) {
+                self.at = Some(*at);
+            }
+        }
         match s {
             Stmt::Begin(list) => {
                 for s in list {
@@ -13498,7 +13640,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false };
+    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("default value not blr_version5".into());
     }

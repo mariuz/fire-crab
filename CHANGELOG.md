@@ -13,6 +13,31 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — an error's place, from the debug blob
+
+### Converted
+- THE `At procedure ... line: L, col: C` OF AN ERROR THE BLR EXECUTOR
+  RAISES, without running the body again. The parser keeps every
+  statement's BLR offset in the order it met them (`Request::order`);
+  `statement_offsets` lays that order over a walk of the tree - checked
+  statement by statement, and no position at all where it does not
+  hold - so each statement is known by its address; a server's request
+  is given the offsets the procedure's `RDB$DEBUG_INFO` maps to source
+  (`fb_dbg_map_src2blr`, `debug_positions`) and keeps the last one it
+  began (`Failed::at`), which is the engine's `req_src_line` /
+  `req_src_column`. `try_procedure_blr_writing` answers
+  `EvalErr::AtProcedure` with that place.
+- With a place known, a request that raises AFTER ADVANCING A GENERATOR
+  is answered here too, its generators made to stand first (the edge of
+  the entry below). Without one it is still the source path's whole.
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh` (37 checks): the update conflict is
+  compared WHOLE now, position line included (it was compared without);
+  an error after a sequence's and an identity column's draw - the
+  engine's lines, and the next session finds the generators where the
+  engine's are. Teeth: not declined.
+
 ## 2026-12-15 — generators in a writing procedure
 
 ### Converted
