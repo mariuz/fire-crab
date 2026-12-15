@@ -12,6 +12,13 @@
 #
 #     -j N        gates at a time (default: one per core, at least 4)
 #     -o LOG      where the combined log goes (default /tmp/fc-sweep.log)
+#     -x SECS     THE QUICK TIER: leave out every gate whose last full
+#                 sweep took longer than SECS. The check between two
+#                 full sweeps when changes are batched. By sweep 71's
+#                 timings (2026-12-15, 552 gates, 9552 s of gate time):
+#                 `-x 30` keeps 496 gates and 4403 s, `-x 20` keeps 461
+#                 and 3524 s. It is NOT a sweep: it never rewrites the
+#                 timings and says so in its summary line.
 #     PATTERN...  run only gates whose name contains one of these
 #
 # The log keeps the SERIAL format - `=== <gate>`, the gate's own lines,
@@ -57,10 +64,12 @@ LOG=/tmp/fc-sweep.log
 # the slow gates themselves: textcolcmp alone is 291s of the 1659.
 KNOWN=qa/sweep-times.txt
 PATS=()
+QUICK=
 while [ $# -gt 0 ]; do
     case "$1" in
         -j) JOBS="$2"; shift 2 ;;
         -o) LOG="$2"; shift 2 ;;
+        -x) QUICK="$2"; shift 2 ;;
         *) PATS+=("$1"); shift ;;
     esac
 done
@@ -88,6 +97,11 @@ for f in qa/serve-real-*.sh; do
         keep=0
         for p in "${PATS[@]}"; do case "$n" in *"$p"*) keep=1 ;; esac; done
         [ $keep -eq 1 ] || continue
+    fi
+    if [ -n "$QUICK" ] && [ -f "$KNOWN" ]; then
+        # a gate with no record is NEW: it runs
+        t=$(awk -v g="$n" '$2 == g {print $1}' "$KNOWN" | head -1)
+        [ "${t:-0}" -le "$QUICK" ] || { left=$((${left:-0} + 1)); continue; }
     fi
     gates+=("$n")
 done
@@ -209,7 +223,7 @@ for spec in "joindb_clean.fdb:qa/mkjoindb.sh" "wiretypes_clean.fdb:qa/mktypesdb.
     [ -f "$fdb" ] || bash "${spec##*:}" >/dev/null 2>&1
 done
 
-echo "sweep: ${#gates[@]} gates, -j $JOBS, log $LOG"
+echo "sweep: ${#gates[@]} gates, -j $JOBS, log $LOG${QUICK:+ - QUICK TIER, ${left:-0} gate(s) over ${QUICK}s left out}"
 start=$(date +%s)
 i=0
 running=0
@@ -283,7 +297,7 @@ else
 fi
 # keep the record for the next run's ordering (a FULL sweep only: a
 # filtered one would drop every gate it did not run)
-if [ ${#PATS[@]} -eq 0 ]; then
+if [ ${#PATS[@]} -eq 0 ] && [ -z "$QUICK" ]; then
     sort -rn "$TIMES" > "$KNOWN"
 fi
 echo "slowest gates:"; sort -rn "$TIMES" | head -8 | awk '{printf "  %4ss  %s\n", $1, $2}'

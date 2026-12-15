@@ -47,6 +47,25 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       Windows / XNET, external tables.
 - [ ] **P4** A Rust fbclient; standalone isql / gbak / gfix / gsec / nbackup; decide on gpre / qli.
 
+## The upstream suite (`qa/upstream-qa.sh`)
+
+Measured 2026-12-15: 2133 of 2894 pass (73.7%). The clusters, largest first - each is a chunk:
+
+- [ ] `detailed_plan` (the explained plan, `isc_info_sql_explain_plan`) answers nothing: 113 tests end
+      `'NoneType' object has no attribute 'split'` (functional/arno/optimizer above all).
+- [ ] Users (2026-12-15, `qa/serve-real-users.sh`) - what is left: the store is the PROCESS's (persist it);
+      who may run a user statement is not checked; effect at once, not at commit; execute-time WARNINGS
+      (`ALL on ALL is not granted`); `ALTER USER` of the user the server was started with; `SEC$DB_CREATORS`,
+      `CREATE/DROP MAPPING`. The tests the fixture now lets through fail next on PRIVILEGE CHECKS for an
+      ordinary user (`no permission for SELECT access to TABLE ...`), system privileges (functional/syspriv),
+      `SHOW GRANTS`, database triggers ON CONNECT / DISCONNECT.
+- [ ] Services the plugin calls: the server log (`isc_action_svc_get_fb_log`, 22), shutdown / online,
+      backup and restore THROUGH the service (stream), trace sessions (28, `act.trace`).
+- [ ] `delete from mon$attachments` (kill the other attachments) is refused.
+- [ ] 16 tests write `/opt/firebird/databases.conf` (root's): the box, not the server.
+- [ ] The engine side (`-e`) has not run here: as root, `mkdir /opt/firebird/examples/empbuild/qa; chmod 777` it.
+      Until it has, a failure is not told apart from one the engine has too.
+
 ## Decisions waiting for an owner
 
 - [ ] **Which engine build is the reference?** Item 2 of the roadmap says LI-T6.0.0.2182 and that is what

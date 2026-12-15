@@ -13,6 +13,52 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the upstream suite as the measure; users
+
+### Measured
+- `qa/upstream-qa.sh` runs FirebirdSQL/firebird-qa (the paper repo's
+  `extern/firebird-qa`) against `fcwire`: one pytest per test file, in
+  parallel slices each with its own server, a table per test directory
+  and the failing ids in a file. First whole run (3111 files, 20 min at
+  `-j 6`): **2133 of the 2894 tests that ran pass (73.7%)**; 584 fail,
+  177 error, 177 are skipped by the suite. The engine side (`-e`) needs
+  a root-made `qa` directory beside the engine's `employee.fdb` and has
+  not run on this box.
+- The failures by first cause: the suite's `user` fixture (`CREATE
+  USER` - 123 tests), `detailed_plan` answered nothing (113), services
+  the plugin calls that are not framed (the server log 22, shutdown,
+  backup/restore through the service, trace 28), replication (25).
+
+### Converted
+- **Users.** `CREATE / ALTER / CREATE OR ALTER / RECREATE / DROP USER`
+  (names, ACTIVE / INACTIVE, TAGS, GRANT / REVOKE ADMIN ROLE, USING
+  PLUGIN, IF [NOT] EXISTS, ALTER CURRENT USER), `SEC$USERS` and
+  `SEC$USER_ATTRIBUTES` as computed relations, and a LOGIN as the user
+  made - SRP against the stored salt and verifier, Legacy_Auth against
+  the stored credential. The errors are the engine's vectors. A name
+  nobody has is no longer a dropped connection: the exchange runs and
+  fails as a wrong password does (`isc_login`).
+- `REVOKE ALL ON ALL FROM <grantees>` (`ods::ddl::revoke_all_on_all`):
+  each row the grantee holds goes through its own object's REVOKE, so
+  the ACLs are recomputed.
+
+### Recorded, not converted
+- The security store is the server PROCESS's: nothing is written, a
+  restart has only the user the server was started with. Who may run
+  the user statements is not checked. A user statement takes effect at
+  once, not at commit. The engine's WARNING for a revoke from a grantee
+  who holds nothing is not sent (warnings travel with a prepare only).
+
+### Tests
+- `qa/serve-real-users.sh` (32 checks, each cell through the engine's
+  server and fcwire): the statements and their errors, the two SEC$
+  relations, eight logins (right, wrong, replaced, inactive, dropped,
+  nobody), REVOKE ALL ON ALL over a table, a column, a procedure, a
+  sequence and a role, and `gfix -v -full` on the file after.
+- `qa/sweep.sh -x SECS`, the quick tier: leaves out the gates whose
+  last full sweep took longer. `-x 30` keeps 496 of 552 gates and 46%
+  of the gate time.
+
 ## 2026-12-15 — the read-only route's error has its place too
 
 ### Converted

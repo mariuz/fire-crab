@@ -13365,6 +13365,72 @@ fn recompute_role_acl(file: &mut crate::Image, page_size: usize, role: &str) -> 
     write_class_acl(file, page_size, &class, &acl_serialize(&acl))
 }
 
+/// `REVOKE ALL ON ALL FROM <grantees>`: every `RDB$USER_PRIVILEGES` row
+/// that names one of them as `RDB$USER` goes, and each object it named
+/// has its ACL recomputed - by handing the row to the same REVOKE its
+/// own statement would have run (`GrantRevokeNode::runInternal` with no
+/// object: `revokeAll`, which erases the rows and lets the deferred
+/// work recompute). A row of an object kind that has no REVOKE here yet
+/// (a package, a DDL privilege) is erased alone.
+pub fn revoke_all_on_all(
+    file: &mut crate::Image,
+    page_size: usize,
+    grantees: &[String],
+) -> Result<(), String> {
+    let upriv = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")
+        .ok_or("no RDB$USER_PRIVILEGES relation")?;
+    let formats = system_relation_formats(file, page_size, "RDB$USER_PRIVILEGES")
+        .ok_or("no RDB$USER_PRIVILEGES format")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("no RDB$USER_PRIVILEGES format")?;
+    let u_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER")?;
+    let rn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
+    let p_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$PRIVILEGE")?;
+    let fn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$FIELD_NAME")?;
+    let ot_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
+    let text = |v: Option<&Value>| match v {
+        Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+        _ => None,
+    };
+    for grantee in grantees {
+        // (object, privilege letter, column, object type)
+        let mut held: Vec<(String, char, Option<String>, i64)> = Vec::new();
+        walk_rows(file, page_size, upriv, descs, |v| {
+            if !text_eq(v.get(u_f), grantee) {
+                return;
+            }
+            let (Some(object), Some(letter)) = (text(v.get(rn_f)), text(v.get(p_f)).and_then(|l| l.chars().next())) else {
+                return;
+            };
+            let kind = match v.get(ot_f) {
+                Some(Value::Int(n)) => *n,
+                _ => 0,
+            };
+            held.push((object, letter, text(v.get(fn_f)), kind));
+        });
+        let one = vec![grantee.clone()];
+        for (object, letter, field, kind) in &held {
+            let fields: Vec<String> = field.iter().cloned().collect();
+            let done = match kind {
+                0 | 1 => grant_table(file, page_size, object, &one, &[*letter], &fields, false, true, false),
+                5 => grant_procedure(file, page_size, object, &one, false, true),
+                15 => grant_function(file, page_size, object, &one, false, true),
+                14 => grant_sequence(file, page_size, object, &one, false, true),
+                7 => grant_exception(file, page_size, object, &one, false, true),
+                13 => grant_role(file, page_size, object, &one, false, true),
+                _ => Err(String::new()),
+            };
+            if done.is_err() {
+                // no REVOKE of its own (or its object is gone): the row
+                let (g, o, l) = (grantee.clone(), object.clone(), letter.to_string());
+                delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v: &[Value]| {
+                    text_eq(v.get(u_f), &g) && text_is(v.get(rn_f), &o) && text_eq(v.get(p_f), &l)
+                })?;
+            }
+        }
+    }
+    advance_oldest_transactions(file, page_size)
+}
+
 /// `GRANT <role> TO <grantees> [WITH ADMIN OPTION]` and its `REVOKE ...
 /// FROM` inverse - role membership, `GrantRevokeNode` for `obj_sql_role`.
 /// A membership is a `RDB$USER_PRIVILEGES` row: privilege `M`, object type

@@ -8989,7 +8989,7 @@ enum RowSource {
 /// record headers that a computed relation has none of.
 fn mon_computed_relation(db: &Database, rel: u16) -> bool {
     let image = db.bytes();
-    ["MON$DATABASE", "MON$ATTACHMENTS", "MON$TRANSACTIONS", "MON$STATEMENTS", "RDB$TIME_ZONES", "RDB$KEYWORDS", "RDB$CONFIG"]
+    ["MON$DATABASE", "MON$ATTACHMENTS", "MON$TRANSACTIONS", "MON$STATEMENTS", "RDB$TIME_ZONES", "RDB$KEYWORDS", "RDB$CONFIG", "SEC$USERS", "SEC$USER_ATTRIBUTES"]
         .iter()
         .any(|n| fire_crab_ods::resolve_relation(&image, db.page_size, n) == Some(rel))
 }
@@ -9282,6 +9282,13 @@ fn mon_rows(
     // the sessions keep ([AttachRow]).
     if fire_crab_ods::resolve_relation(&image, db.page_size, "MON$ATTACHMENTS") == Some(rel) {
         return Some(mon_attachment_rows(db, formats));
+    }
+    // SEC$USERS and SEC$USER_ATTRIBUTES: the security store
+    if fire_crab_ods::resolve_relation(&image, db.page_size, "SEC$USERS") == Some(rel) {
+        return sec_user_rows(db, formats);
+    }
+    if fire_crab_ods::resolve_relation(&image, db.page_size, "SEC$USER_ATTRIBUTES") == Some(rel) {
+        return sec_attribute_rows(db, formats);
     }
     // MON$TRANSACTIONS: every attachment's live transactions, as their
     // own sessions published them
@@ -10918,6 +10925,9 @@ enum Plan {
     /// `CREATE ROLE <name>`: a RDB$ROLES row and its security class, no
     /// number and no privileges
     CreateRole { name: String },
+    /// `CREATE / ALTER / RECREATE / DROP USER` - the security store's
+    /// statements ([apply_user_ddl]); nothing of the database is written
+    UserDdl { ddl: Box<UserDdl> },
     /// `ALTER DATABASE BEGIN BACKUP` / `END BACKUP` - the nbackup
     /// difference-file mode
     AlterDatabaseBackup { begin: bool },
@@ -10980,6 +10990,10 @@ AlterDomainRename {
     /// `GRANT|REVOKE <privileges> ON [TABLE] <table> TO|FROM <grantees>
     /// [WITH GRANT OPTION]`: write (or delete) the RDB$USER_PRIVILEGES rows
     /// and recompute the relation's security-class ACL
+    /// `REVOKE ALL ON ALL FROM <grantees>`: every privilege each one
+    /// holds, on every object (`GrantRevokeNode`, `isGrant` false and
+    /// no object named)
+    RevokeAll { grantees: Vec<String> },
     Grant {
         table: String,
         grantees: Vec<String>,
@@ -33479,6 +33493,436 @@ fn plan_drop_exception(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     Some((Plan::DropException { name: unquote_ident(toks[2])? }, Vec::new()))
 }
 
+/// ONE USER of the server's security store, as `PLG$SRP` holds one: the
+/// SRP salt and verifier - never the password - and what `SEC$USERS`
+/// shows of it (src/auth/SecureRemotePassword/manage/SrpManagement.cpp).
+#[derive(Clone, Debug)]
+struct SecUser {
+    name: String,
+    plugin: String,
+    /// the hex TEXT the server sends as the salt
+    salt: String,
+    verifier: Vec<u8>,
+    /// what Legacy_Auth compares (the DES crypt of the password)
+    legacy: Option<String>,
+    active: bool,
+    admin: bool,
+    first: Option<String>,
+    middle: Option<String>,
+    last: Option<String>,
+    tags: Vec<(String, String)>,
+}
+
+/// THE SECURITY STORE: the users `CREATE USER` made, by (name, plugin).
+///
+/// The engine keeps them in its security database, one for the whole
+/// server; this server keeps them for the life of its PROCESS - they are
+/// not written anywhere, and a restart has only the user it was started
+/// with. That is a recorded stand-in (TODO.md), not the engine's design.
+/// What is NOT a stand-in is everything a client sees while the server
+/// runs: the statements, their errors, `SEC$USERS`, and a login as the
+/// user made, checked against the stored verifier.
+static SEC_STORE: std::sync::Mutex<std::collections::BTreeMap<(String, String), SecUser>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// the user this server was started with: the store's built-in row
+static SERVER_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static SEC_SALT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A stored, ACTIVE user by login name, whatever plugin holds it.
+fn sec_user_for_login(login: &str) -> Option<SecUser> {
+    let store = SEC_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    // an unquoted login is upper-cased by the client library's own
+    // rules before it is compared (`isql -user tmp` logs in as TMP)
+    let want = match login.strip_prefix('"').and_then(|l| l.strip_suffix('"')) {
+        Some(q) => q.to_string(),
+        None => login.to_uppercase(),
+    };
+    store.values().find(|u| u.active && u.name == want).cloned()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum UserVerb {
+    Create { if_not_exists: bool },
+    CreateOrAlter,
+    Recreate,
+    Alter,
+    Drop { if_exists: bool },
+}
+
+/// `CREATE / ALTER / CREATE OR ALTER / RECREATE / DROP USER` as parsed
+/// (parse.y `create_user_clause`, `alter_user_clause`, `drop_user_clause`).
+#[derive(Debug, Clone)]
+struct UserDdl {
+    verb: UserVerb,
+    /// None for `ALTER CURRENT USER`
+    name: Option<String>,
+    password: Option<String>,
+    first: Option<String>,
+    middle: Option<String>,
+    last: Option<String>,
+    active: Option<bool>,
+    admin: Option<bool>,
+    plugin: Option<String>,
+    /// (key, Some(value)) sets a tag, (key, None) drops it
+    tags: Vec<(String, Option<String>)>,
+}
+
+/// The words of a user statement: bare words, `'strings'` and `"names"`
+/// whole (their quotes kept), and `( ) , =` each on its own.
+fn user_ddl_tokens(sql: &str) -> Option<Vec<String>> {
+    let b: Vec<char> = sql.trim().trim_end_matches(';').chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '\'' || c == '"' {
+            let mut j = i + 1;
+            loop {
+                if j >= b.len() {
+                    return None;
+                }
+                if b[j] == c {
+                    if j + 1 < b.len() && b[j + 1] == c {
+                        j += 2;
+                        continue;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            out.push(b[i..=j].iter().collect());
+            i = j + 1;
+        } else if matches!(c, '(' | ')' | ',' | '=') {
+            out.push(c.to_string());
+            i += 1;
+        } else {
+            let mut j = i;
+            while j < b.len() && !b[j].is_whitespace() && !matches!(b[j], '(' | ')' | ',' | '=' | '\'' | '"') {
+                j += 1;
+            }
+            out.push(b[i..j].iter().collect());
+            i = j;
+        }
+    }
+    Some(out)
+}
+
+fn plan_user_ddl(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let toks = user_ddl_tokens(sql)?;
+    let up: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    let w = |i: usize| up.get(i).map(|s| s.as_str()).unwrap_or("");
+    // a NAME: upper-cased bare, as written between double quotes
+    let name_of = |t: &str| -> Option<String> {
+        if t.starts_with('\'') || matches!(t, "(" | ")" | "," | "=") {
+            return None;
+        }
+        match t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+            Some(q) => Some(q.replace("\"\"", "\"")),
+            None => Some(t.to_uppercase()),
+        }
+    };
+    let text_of = |t: &str| -> Option<String> {
+        t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
+    };
+    let (verb, mut at, named) = match (w(0), w(1), w(2), w(3)) {
+        ("CREATE", "OR", "ALTER", "USER") => (UserVerb::CreateOrAlter, 4, true),
+        ("CREATE", "USER", "IF", "NOT") if w(4) == "EXISTS" => (UserVerb::Create { if_not_exists: true }, 5, true),
+        ("CREATE", "USER", ..) => (UserVerb::Create { if_not_exists: false }, 2, true),
+        ("RECREATE", "USER", ..) => (UserVerb::Recreate, 2, true),
+        ("ALTER", "CURRENT", "USER", _) => (UserVerb::Alter, 3, false),
+        ("ALTER", "USER", ..) => (UserVerb::Alter, 2, true),
+        ("DROP", "USER", "IF", "EXISTS") => (UserVerb::Drop { if_exists: true }, 4, true),
+        ("DROP", "USER", ..) => (UserVerb::Drop { if_exists: false }, 2, true),
+        _ => return None,
+    };
+    let mut d = UserDdl {
+        verb,
+        name: None,
+        password: None,
+        first: None,
+        middle: None,
+        last: None,
+        active: None,
+        admin: None,
+        plugin: None,
+        tags: Vec::new(),
+    };
+    if named {
+        d.name = Some(name_of(toks.get(at)?)?);
+        at += 1;
+    }
+    if d.verb == UserVerb::Alter && w(at) == "SET" {
+        at += 1;
+    }
+    let is_drop = matches!(d.verb, UserVerb::Drop { .. });
+    while at < toks.len() {
+        match (w(at), w(at + 1)) {
+            ("USING", "PLUGIN") => {
+                d.plugin = Some(name_of(toks.get(at + 2)?)?);
+                at += 3;
+            }
+            _ if is_drop => return None,
+            ("PASSWORD", _) => {
+                d.password = Some(text_of(toks.get(at + 1)?)?);
+                at += 2;
+            }
+            ("FIRSTNAME", _) => {
+                d.first = Some(text_of(toks.get(at + 1)?)?);
+                at += 2;
+            }
+            ("MIDDLENAME", _) => {
+                d.middle = Some(text_of(toks.get(at + 1)?)?);
+                at += 2;
+            }
+            ("LASTNAME", _) => {
+                d.last = Some(text_of(toks.get(at + 1)?)?);
+                at += 2;
+            }
+            ("ACTIVE", _) => {
+                d.active = Some(true);
+                at += 1;
+            }
+            ("INACTIVE", _) => {
+                d.active = Some(false);
+                at += 1;
+            }
+            ("GRANT", "ADMIN") if w(at + 2) == "ROLE" => {
+                d.admin = Some(true);
+                at += 3;
+            }
+            ("REVOKE", "ADMIN") if w(at + 2) == "ROLE" => {
+                d.admin = Some(false);
+                at += 3;
+            }
+            ("TAGS", "(") => {
+                at += 2;
+                loop {
+                    if w(at) == "DROP" {
+                        d.tags.push((name_of(toks.get(at + 1)?)?, None));
+                        at += 2;
+                    } else {
+                        let key = name_of(toks.get(at)?)?;
+                        if w(at + 1) != "=" {
+                            return None;
+                        }
+                        d.tags.push((key, Some(text_of(toks.get(at + 2)?)?)));
+                        at += 3;
+                    }
+                    match w(at) {
+                        "," => at += 1,
+                        ")" => {
+                            at += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((Plan::UserDdl { ddl: Box::new(d) }, Vec::new()))
+}
+
+/// Run a user statement on the security store. The errors are the
+/// engine's, measured on 6.0.0.2182 through isql:
+///   * CREATE of a user that exists - `add record error` and the
+///     security database's own key violation under it;
+///   * ALTER / DROP of one that does not - `record not found for user`;
+///   * CREATE with no PASSWORD - `unsuccessful metadata update / CREATE
+///     USER <n> failed / Password must be specified when creating user`.
+fn apply_user_ddl(d: &UserDdl, session_user: &str) -> Result<(), EvalErr> {
+    use StatusItem::{Gds, Str};
+    const GSEC_ERR_ADD: i32 = 336723987;
+    const GSEC_ERR_REC_NOT_FOUND: i32 = 336723990;
+    const NO_META_UPDATE: i32 = 335544351;
+    const DSQL_CREATE_USER_FAILED: i32 = 336397317;
+    const DYN_CREATE_USER_NO_PASSWORD: i32 = 336068899;
+    const UNIQUE_KEY_VIOLATION: i32 = 335544665;
+    const IDX_KEY_VALUE: i32 = 335545072;
+    let name = match &d.name {
+        Some(n) => n.clone(),
+        None => session_user.to_string(),
+    };
+    let plugin = d.plugin.clone().unwrap_or_else(|| "Srp".to_string());
+    // the plugin is named as the configuration spells it
+    let plugin = match plugin.to_ascii_uppercase().as_str() {
+        "SRP" => "Srp".to_string(),
+        "LEGACY_USERMANAGER" => "Legacy_UserManager".to_string(),
+        _ => plugin,
+    };
+    let key = (name.clone(), plugin.clone());
+    let mut store = SEC_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let not_found = || EvalErr::Status(vec![Gds(GSEC_ERR_REC_NOT_FOUND), Str(name.clone())]);
+    let mut verb = d.verb.clone();
+    if verb == UserVerb::Recreate {
+        store.remove(&key);
+        verb = UserVerb::Create { if_not_exists: false };
+    }
+    if verb == UserVerb::CreateOrAlter {
+        verb = if store.contains_key(&key) { UserVerb::Alter } else { UserVerb::Create { if_not_exists: false } };
+    }
+    match verb {
+        UserVerb::Drop { if_exists } => {
+            if store.remove(&key).is_none() && !if_exists {
+                return Err(not_found());
+            }
+            Ok(())
+        }
+        UserVerb::Create { if_not_exists } => {
+            if store.contains_key(&key) {
+                if if_not_exists {
+                    return Ok(());
+                }
+                return Err(EvalErr::Status(vec![
+                    Gds(GSEC_ERR_ADD),
+                    Gds(UNIQUE_KEY_VIOLATION),
+                    Str("\"INTEG_5\"".to_string()),
+                    Str("\"PLG$SRP\".\"PLG$SRP\"".to_string()),
+                    Gds(IDX_KEY_VALUE),
+                    Str(format!("(\"PLG$USER_NAME\" = '{}')", name)),
+                ]));
+            }
+            let Some(password) = &d.password else {
+                return Err(EvalErr::Status(vec![
+                    Gds(NO_META_UPDATE),
+                    Gds(DSQL_CREATE_USER_FAILED),
+                    Str(name.clone()),
+                    Gds(DYN_CREATE_USER_NO_PASSWORD),
+                ]));
+            };
+            let mut u = SecUser {
+                name: name.clone(),
+                plugin,
+                salt: String::new(),
+                verifier: Vec::new(),
+                legacy: None,
+                active: d.active.unwrap_or(true),
+                admin: d.admin.unwrap_or(false),
+                first: d.first.clone(),
+                middle: d.middle.clone(),
+                last: d.last.clone(),
+                tags: Vec::new(),
+            };
+            sec_set_password(&mut u, password);
+            sec_set_tags(&mut u, &d.tags);
+            store.insert(key, u);
+            Ok(())
+        }
+        UserVerb::Alter => {
+            let Some(u) = store.get_mut(&key) else { return Err(not_found()) };
+            if let Some(p) = &d.password {
+                sec_set_password(u, p);
+            }
+            // an EMPTY name clears it, as the engine stores NULL for ''
+            let set = |slot: &mut Option<String>, v: &Option<String>| {
+                if let Some(v) = v {
+                    *slot = if v.is_empty() { None } else { Some(v.clone()) };
+                }
+            };
+            set(&mut u.first, &d.first);
+            set(&mut u.middle, &d.middle);
+            set(&mut u.last, &d.last);
+            if let Some(a) = d.active {
+                u.active = a;
+            }
+            if let Some(a) = d.admin {
+                u.admin = a;
+            }
+            sec_set_tags(u, &d.tags);
+            Ok(())
+        }
+        UserVerb::Recreate | UserVerb::CreateOrAlter => unreachable!(),
+    }
+}
+
+fn sec_set_password(u: &mut SecUser, password: &str) {
+    let seq = SEC_SALT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_nanos() as u64);
+    u.salt = hex_upper(&seed_bytes(16, nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+    u.verifier = SrpVerifier::new(&u.name, password, u.salt.as_bytes()).verifier_bytes();
+    u.legacy = fire_crab_auth::crypto::legacy_credential(password);
+}
+
+fn sec_set_tags(u: &mut SecUser, tags: &[(String, Option<String>)]) {
+    for (k, v) in tags {
+        u.tags.retain(|(have, _)| have != k);
+        if let Some(v) = v {
+            u.tags.push((k.clone(), v.clone()));
+        }
+    }
+}
+
+/// `SEC$USERS`: the user the server was started with, then the store's.
+fn sec_user_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Option<Vec<Vec<Value>>> {
+    let image = db.bytes();
+    let width = formats.iter().max_by_key(|(n, _)| *n)?.1.len();
+    let cols = relation_columns(&image, db.page_size, "SEC$USERS");
+    let at = |c: &str| cols.iter().find(|x| x.name.eq_ignore_ascii_case(c)).map(|x| x.field_id as usize);
+    let text = |v: &Option<String>| v.as_ref().map_or(Value::Null, |t| Value::Text(t.clone()));
+    let mut rows = Vec::new();
+    let mut push = |name: &str, plugin: &str, active: bool, admin: bool, f: Value, m: Value, l: Value| {
+        let mut row = vec![Value::Null; width];
+        let mut put = |c: &str, v: Value| {
+            if let Some(i) = at(c) {
+                if let Some(slot) = row.get_mut(i) {
+                    *slot = v;
+                }
+            }
+        };
+        // the two CHAR(63)s blank-padded, as the engine delivers them
+        put("SEC$USER_NAME", Value::Text(format!("{:<63}", name)));
+        put("SEC$FIRST_NAME", f);
+        put("SEC$MIDDLE_NAME", m);
+        put("SEC$LAST_NAME", l);
+        put("SEC$ACTIVE", Value::Bool(active));
+        put("SEC$ADMIN", Value::Bool(admin));
+        put("SEC$PLUGIN", Value::Text(format!("{:<63}", plugin)));
+        rows.push(row);
+    };
+    if let Some(u) = SERVER_USER.get() {
+        push(&u.to_uppercase(), "Srp", true, true, Value::Null, Value::Null, Value::Null);
+    }
+    let store = SEC_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    for u in store.values() {
+        push(&u.name, &u.plugin, u.active, u.admin, text(&u.first), text(&u.middle), text(&u.last));
+    }
+    Some(rows)
+}
+
+/// `SEC$USER_ATTRIBUTES`: one row a tag.
+fn sec_attribute_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Option<Vec<Vec<Value>>> {
+    let image = db.bytes();
+    let width = formats.iter().max_by_key(|(n, _)| *n)?.1.len();
+    let cols = relation_columns(&image, db.page_size, "SEC$USER_ATTRIBUTES");
+    let at = |c: &str| cols.iter().find(|x| x.name.eq_ignore_ascii_case(c)).map(|x| x.field_id as usize);
+    let store = SEC_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rows = Vec::new();
+    for u in store.values() {
+        for (k, v) in &u.tags {
+            let mut row = vec![Value::Null; width];
+            for (c, val) in [
+                ("SEC$USER_NAME", Value::Text(format!("{:<63}", u.name))),
+                ("SEC$KEY", Value::Text(k.clone())),
+                ("SEC$VALUE", Value::Text(v.clone())),
+                ("SEC$PLUGIN", Value::Text(format!("{:<63}", u.plugin))),
+            ] {
+                if let Some(i) = at(c) {
+                    if let Some(slot) = row.get_mut(i) {
+                        *slot = val;
+                    }
+                }
+            }
+            rows.push(row);
+        }
+    }
+    Some(rows)
+}
+
 /// Parse `CREATE ROLE <name>`. Not `CREATE ROLE <name> SET SYSTEM
 /// PRIVILEGES ...` (that would set a non-empty bitmask this writer does
 /// not model) - a trailing clause makes it fall back.
@@ -34969,6 +35413,37 @@ fn plan_grant_usage(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
 /// FROM <grantees>` - role membership, the no-`ON` form. A privilege grant
 /// (which has `ON`) is left to [plan_grant]; a multi-word or multi-role
 /// name falls back.
+/// Parse `REVOKE ALL ON ALL FROM [USER | ROLE] <name> {, ...}`.
+fn plan_revoke_all(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let toks = user_ddl_tokens(sql)?;
+    let up: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    if up.len() < 6 || up[..5] != ["REVOKE", "ALL", "ON", "ALL", "FROM"] {
+        return None;
+    }
+    let mut grantees = Vec::new();
+    let mut at = 5;
+    loop {
+        if matches!(up.get(at).map(|s| s.as_str()), Some("USER" | "ROLE")) && at + 1 < toks.len() && up[at + 1] != "," {
+            at += 1;
+        }
+        let t = toks.get(at)?;
+        if t.starts_with('\'') || matches!(t.as_str(), "(" | ")" | "," | "=") {
+            return None;
+        }
+        grantees.push(match t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+            Some(q) => q.replace("\"\"", "\""),
+            None => t.to_uppercase(),
+        });
+        at += 1;
+        match up.get(at).map(|s| s.as_str()) {
+            None => break,
+            Some(",") => at += 1,
+            Some(_) => return None,
+        }
+    }
+    Some((Plan::RevokeAll { grantees }, Vec::new()))
+}
+
 fn plan_grant_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
@@ -44018,6 +44493,10 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::create_role(&mut work, db.page_size, name, &[])?;
             (0, 0, 0)
         }
+        Plan::UserDdl { ddl } => {
+            apply_user_ddl(ddl, &CURRENT_USER_NAME.with(|u| u.borrow().clone())).map_err(ExecErr::Eval)?;
+            (0, 0, 0)
+        }
         Plan::AlterDatabaseCharset { name } => {
             if let Some(n) = name {
                 set_default_charset_in(&mut work, db, n)?;
@@ -44195,6 +44674,10 @@ fn execute_dml_collecting_inner(
                 *revoke,
                 *option_only,
             )?;
+            (0, 0, 0)
+        }
+        Plan::RevokeAll { grantees } => {
+            fire_crab_ods::ddl::revoke_all_on_all(&mut work, db.page_size, grantees)?;
             (0, 0, 0)
         }
         Plan::GrantRole {
@@ -80609,7 +81092,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
-        | Plan::CreateRole { .. } | Plan::DropRole { .. }
+        | Plan::CreateRole { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
@@ -80621,7 +81104,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -80736,7 +81219,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
-        | Plan::CreateRole { .. } | Plan::DropRole { .. }
+        | Plan::CreateRole { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
@@ -80748,7 +81231,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -84955,7 +85438,7 @@ fn emit_rows_inner(
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
-        | Plan::CreateRole { .. } | Plan::DropRole { .. }
+        | Plan::CreateRole { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
@@ -84967,7 +85450,7 @@ fn emit_rows_inner(
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -124100,6 +124583,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                 plan_comment(text)
                     .or_else(|| plan_grant_procedure(text))
                     .or_else(|| plan_grant_usage(text))
+                    .or_else(|| plan_revoke_all(text))
                     .or_else(|| plan_grant(text))
                     .or_else(|| plan_grant_role(text))
                     .or_else(|| plan_recreate(text, database))
@@ -124139,6 +124623,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                     .or_else(|| plan_alter_exception(text))
                     .or_else(|| plan_create_or_alter_exception(text))
                     .or_else(|| plan_create_role(text))
+                    .or_else(|| plan_user_ddl(text))
                     .or_else(|| plan_alter_database(text))
                     .or_else(|| plan_drop_role(text))
                     .or_else(|| plan_create_domain(text))
@@ -140224,12 +140709,32 @@ fn handle(mut s: TcpStream, user: &str, password: &str) -> std::io::Result<()> {
         .strip_prefix('\'')
         .and_then(|l| l.strip_suffix('\''))
         .unwrap_or(&login);
-    if !bare.eq_ignore_ascii_case(user) || a_hex.is_empty() {
+    // WHO IS LOGGING IN: the user the server was started with, or one
+    // the security store holds ([SEC_STORE] - `CREATE USER`), who is
+    // checked against the STORED salt and verifier
+    let stored = if bare.eq_ignore_ascii_case(user) { None } else { sec_user_for_login(bare) };
+    if a_hex.is_empty() {
         if std::env::var("FC_SRV_TRACE").is_ok() {
-            eprintln!("[srv] login {:?} is not {:?} - connection dropped", login, user);
+            eprintln!("[srv] login {:?} carries no key - connection dropped", login);
         }
         return Ok(());
     }
+    // A NAME NOBODY HAS (or an inactive user's) is not refused HERE: the
+    // engine answers it a salt like anyone's and lets the proof fail, so
+    // that the answer is the same `isc_login` a wrong password gets and
+    // says nothing of which names exist (SrpServer.cpp, "fake" data for
+    // an unknown login). The exchange below runs against a password
+    // nobody knows.
+    let unknown = stored.is_none() && !bare.eq_ignore_ascii_case(user);
+    let nobody = hex_upper(&seed_bytes(
+        24,
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64),
+    ));
+    let (user, password): (&str, &str) = match (&stored, unknown) {
+        (Some(u), _) => (u.name.as_str(), password),
+        (None, true) => (bare, nobody.as_str()),
+        (None, false) => (user, password),
+    };
     let offer = crypt_offer();
     // --- Legacy_Auth: the client's first plugin is the old one, its data
     // the DES crypt of the password under the salt "9z" (the two salt
@@ -140239,7 +140744,10 @@ fn handle(mut s: TcpStream, user: &str, password: &str) -> std::io::Result<()> {
     // to WireCrypt = Required will not attach, as with the engine). A
     // mismatch is the engine's isc_login.
     if cu.plugin.eq_ignore_ascii_case("Legacy_Auth") {
-        let expected = fire_crab_auth::crypto::legacy_credential(password);
+        let expected = match &stored {
+            Some(u) => u.legacy.clone(),
+            None => fire_crab_auth::crypto::legacy_credential(password),
+        };
         if expected.as_deref() != Some(a_hex.as_str()) {
             if std::env::var("FC_SRV_TRACE").is_ok() {
                 eprintln!("[srv] Legacy_Auth: credential mismatch");
@@ -140274,8 +140782,14 @@ fn handle(mut s: TcpStream, user: &str, password: &str) -> std::io::Result<()> {
     }
 
     // --- server SRP: salt + verifier, send op_cond_accept(salt, B) ---
-    let salt = hex_upper(&seed_bytes(16, 0xC0FFEE)); // 32 printable-hex bytes
-    let verifier = SrpVerifier::new(user, password, salt.as_bytes());
+    let salt = match &stored {
+        Some(u) => u.salt.clone(),
+        None => hex_upper(&seed_bytes(16, 0xC0FFEE)), // 32 printable-hex bytes
+    };
+    let verifier = match &stored {
+        Some(u) => SrpVerifier::from_stored(&u.name, salt.as_bytes(), &u.verifier),
+        None => SrpVerifier::new(user, password, salt.as_bytes()),
+    };
     let (b_priv, b_hex) = verifier.server_public(&seed_bytes(128, 0xBEEF));
 
     let mut data = Vec::new();
@@ -141691,6 +142205,7 @@ fn after_auth(
                         .or_else(|| plan_comment(&stmt_sql))
                         .or_else(|| plan_grant_procedure(&stmt_sql))
                         .or_else(|| plan_grant_usage(&stmt_sql))
+                        .or_else(|| plan_revoke_all(&stmt_sql))
                         .or_else(|| plan_grant(&stmt_sql))
                         .or_else(|| plan_grant_role(&stmt_sql))
                         .or_else(|| plan_recreate(&stmt_sql, &database))
@@ -141730,6 +142245,7 @@ fn after_auth(
                         .or_else(|| plan_alter_exception(&stmt_sql))
                         .or_else(|| plan_create_or_alter_exception(&stmt_sql))
                         .or_else(|| plan_create_role(&stmt_sql))
+                        .or_else(|| plan_user_ddl(&stmt_sql))
                         .or_else(|| plan_alter_database(&stmt_sql))
                         .or_else(|| plan_drop_role(&stmt_sql))
                         .or_else(|| plan_create_domain(&stmt_sql))
@@ -142336,6 +142852,7 @@ fn after_auth(
                         | Plan::CreateOrAlterException { .. }
                         | Plan::DropException { .. }
                         | Plan::CreateRole { .. }
+                        | Plan::UserDdl { .. }
                         | Plan::DropRole { .. }
                         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. }
                         | Plan::CreateDomain { .. }
@@ -142350,6 +142867,7 @@ fn after_auth(
                         | Plan::Comment { .. }
                         | Plan::Grant { .. }
                         | Plan::GrantRole { .. }
+                        | Plan::RevokeAll { .. }
                         | Plan::GrantProcedure { .. }
                         | Plan::GrantUsage { .. }
                         | Plan::AlterTableAdd { .. }
@@ -149058,6 +149576,7 @@ fn local_host() -> String {
 /// authenticating `user`/`password`. One thread per connection.
 pub fn serve(addr: &str, user: &str, password: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
+    let _ = SERVER_USER.set(user.to_string());
     eprintln!("fire-crab server listening on {} (user {})", addr, user);
     for conn in listener.incoming() {
         match conn {
