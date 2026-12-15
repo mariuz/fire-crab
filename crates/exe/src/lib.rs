@@ -3440,9 +3440,11 @@ fn exe_numeric_bin(r1: i128, s1: i8, verb: u8, r2: i128, s2: i8) -> Result<(i128
             let a = align(r1, (s1 - sr) as u32)?;
             let b = align(r2, (s2 - sr) as u32)?;
             let r = if verb == blr::ADD { a.checked_add(b) } else { a.checked_sub(b) };
-            (r.ok_or("integer overflow")?, sr)
+            // (past INT128 itself: Int128::overflow - under
+            // isc_arith_except, the narrowing's vector)
+            (r.ok_or(INT128_NARROWED)?, sr)
         }
-        blr::MULTIPLY => (r1.checked_mul(r2).ok_or("integer overflow")?, s1 + s2),
+        blr::MULTIPLY => (r1.checked_mul(r2).ok_or(INT128_NARROWED)?, s1 + s2),
         blr::DIVIDE => {
             if r2 == 0 {
                 return Err("integer divide by zero".into());
@@ -3664,6 +3666,18 @@ fn coerce_approx(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
         match v {
             Value::Double(d) => Some(*d),
             Value::Float(x) => Some(*x as f64),
+            // an INT128 is `Int128::toDouble`: its four 32-bit words summed
+            // in doubles from the top one (signed) down, each step rounding
+            // - not always the nearest double of the whole - then the scale
+            // divided out (CVT_get_double; a power of ten to 22 is exact)
+            Value::Int128(raw, s) if (-22..=0).contains(s) => {
+                let u = *raw as u128;
+                let mut rc = ((u >> 96) as u32 as i32) as f64;
+                for shift in [64u32, 32, 0] {
+                    rc = rc * 4294967296.0 + ((u >> shift) as u32) as f64;
+                }
+                Some(if *s == 0 { rc } else { rc / 10f64.powi(-(*s as i32)) })
+            }
             _ => {
                 let (r, s) = num_parts(v)?;
                 if r.unsigned_abs() >= 1u128 << 53 || s > 0 || s < -22 {

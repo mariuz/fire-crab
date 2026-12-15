@@ -13,6 +13,23 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — an INT128 into a DOUBLE, and past INT128
+
+### Converted
+- `fire_crab_exe`: an INT128-backed value assigned to a DOUBLE is
+  `Int128::toDouble` - its four 32-bit words summed in doubles from the
+  top (signed) one down, each step rounding - with the scale divided
+  out after (`CVT_get_double`). It was declined.
+
+### Fixed
+- `fire_crab_exe`: a sum, a difference or a product past INT128 ITSELF
+  raised the bare *integer overflow*; `Int128::overflow` raises it
+  under `isc_arith_except`.
+
+### Tests
+- `P_WIDE_DBL` (six runs): 270 requests, 266 agree, 4 refused, 67 in
+  the error both raise.
+
 ## 2026-12-15 — a CAST narrows by the type of what it casts
 
 ### Converted

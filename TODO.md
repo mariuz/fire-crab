@@ -295,8 +295,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             were, `P_CAST_OVF`).
       - [ ] `fire_crab_exe`: integers carry no WIDTH; arithmetic past BIGINT and a narrowing
             ASSIGNMENT or CAST ask the node's descriptor instead (2026-12-15). Still by the value
-            alone: a call's arguments, a store's and a modify's fields (`coerce_num`'s other callers). And an INT128 assigned to a DOUBLE is declined
-            (`Int128::toDouble` sums its words in doubles; not shown to round as a cast does).
+            alone: a call's arguments, a store's and a modify's fields (`coerce_num`'s other callers);
+            an INT128-TYPED value that fits BIGINT, past 2^53, assigned to a DOUBLE (declined: the
+            engine's `toDouble` and a cast of the int64 may round apart, and the value is a plain
+            integer here); `Int128::div`'s scaling when the dividend cannot take the whole of it.
       - [ ] `fire_crab_exe`: a number assigned to text that does NOT fit, and a double or a temporal
             assigned to text, are declined (an exact number that fits is converted, 2026-12-15): the
             engine's string truncation vector names both lengths.

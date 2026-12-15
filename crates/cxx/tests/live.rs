@@ -612,6 +612,10 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // its target holds, that leaves INTEGER or SMALLINT only, that leaves BIGINT; and of text
         ("P_CAST_WIDE", "(A BIGINT, B INTEGER, W INTEGER) RETURNS (R BIGINT) AS DECLARE S SMALLINT; BEGIN IF (W = 1) THEN R = CAST(A * B AS INTEGER); IF (W = 2) THEN R = CAST(A * B AS SMALLINT); IF (W = 3) THEN R = CAST(A * B AS BIGINT); IF (W = 4) THEN R = CAST(A * B / 7.00 AS NUMERIC(9, 2)) * 100; IF (W = 5) THEN R = CAST(A * B * B AS NUMERIC(18, 3)); IF (W = 6) THEN R = CAST('40000' AS SMALLINT); IF (W = 7) THEN R = CAST(A + B AS INTEGER); IF (W = 8) THEN BEGIN S = A * B; R = S; END SUSPEND; END",
             vec![vec!["1000", "1000", "1"], vec!["100000", "100000", "1"], vec!["100", "100", "2"], vec!["1000", "1000", "2"], vec!["6000000000", "2000000000", "3"], vec!["3000000000", "3", "3"], vec!["700", "3", "4"], vec!["700000000", "300", "4"], vec!["4000000", "2000000", "5"], vec!["5", "3", "5"], vec!["0", "0", "6"], vec!["2147483647", "1", "7"], vec!["5", "6", "7"], vec!["100000", "100000", "2"], vec!["200", "300", "8"], vec!["100000", "100000", "8"], vec!["100", "100", "8"]]),
+        // an INT128 into a DOUBLE: the engine sums its words in doubles (Int128::toDouble) - products
+        // past BIGINT, past 2^53 with low bits set, negative, scaled
+        ("P_WIDE_DBL", "(A BIGINT, B BIGINT) RETURNS (D DOUBLE PRECISION, E DOUBLE PRECISION, F DOUBLE PRECISION) AS BEGIN D = A * B; E = A * B * 3 + 1; F = (A * B) / 7.000; SUSPEND; D = -A * B - 1; E = A * B * B; F = A * 1.25 * B; SUSPEND; END",
+            vec![vec!["4000000000", "4000000000"], vec!["9223372036854775807", "9223372036854775807"], vec!["9007199254740993", "3"], vec!["-123456789012345678", "987654321098765"], vec!["3", "5"], vec!["4611686018427387905", "4"]]),
         ("P_EXC_CONV", "(S VARCHAR(10)) RETURNS (R INTEGER) AS BEGIN R = CAST(S AS INTEGER); SUSPEND; WHEN ANY DO BEGIN R = -12; SUSPEND; END END", vec![vec!["42"], vec!["4x"]]),
         ("P_JOIN", "(A INTEGER) RETURNS (X INTEGER, Y INTEGER) AS BEGIN FOR SELECT A.ID, B.ID FROM T A JOIN T B ON B.K = A.K AND B.ID > A.ID WHERE A.ID <= :A ORDER BY 1, 2 INTO :X, :Y DO SUSPEND; END", vec![vec!["5"]]),
     ];
@@ -711,7 +715,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // the two refusals known: an INSERT .. SELECT from the relation it
     // stores into, and an UPDATE under a cursor over the relation it
     // changes (the engine's cursor is lazy, this one is not). And an
-    // INT128 product assigned to a DOUBLE, and a number longer than the
+    // INT128-typed product that fits BIGINT, past 2^53, assigned to a
+    // DOUBLE (the value does not say its type), and a number longer than the
     // text it is assigned to (the engine's string truncation). A new one
     // is a regression
     assert_eq!(refused.len(), 4, "{:?}", refused);
@@ -732,11 +737,12 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // ...and five of arithmetic with no handler around
     // ...and five of an INT128 value its target cannot hold
     // ...and ten CASTs of P_CAST_WIDE
-    assert_eq!(raised.len(), 65, "{:?}", raised);
+    // ...and two products past INT128 itself
+    assert_eq!(raised.len(), 67, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_CAST_WIDE[") && r.contains("-Integer overflow.")).count(), 6);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_CAST_WIDE[") && r.ends_with("-numeric value is out of range")).count(), 4);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_ARITH_ERR[")).count(), 6);
-    assert_eq!(raised.iter().filter(|r| r.contains("truncation -Integer overflow.")).count(), 11, "{:?}", raised);
+    assert_eq!(raised.iter().filter(|r| r.contains("truncation -Integer overflow.")).count(), 13, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_CAST_OVF[") && r.ends_with("-numeric value is out of range")).count(), 8);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_TM[") && r.contains("conversion error from string")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("\"AH_G\"") && r.ends_with("-At trigger \"PUBLIC\".\"CHECK_7\"\nAt trigger \"PUBLIC\".\"CHECK_6\"")).count(), 2, "{:?}", raised);
@@ -744,8 +750,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
-    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_CURSELF[") || r.starts_with("P_MUL_WIDE[") || r.starts_with("P_NUM_TEXT[")), "{:?}", refused);
-    assert!(requests >= 264 && messages >= 5420);
+    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_CURSELF[") || r.starts_with("P_WIDE_DBL[") || r.starts_with("P_NUM_TEXT[")), "{:?}", refused);
+    assert!(requests >= 270 && messages >= 5430);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

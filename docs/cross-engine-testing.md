@@ -210,12 +210,13 @@ each message it sends comes back as a line. The message layouts are the
 compiled `MessageNode`'s own `Format`, so nothing about alignment is
 restated on this side. `tests/live.rs` gives the same bytes - a
 procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
-messages: 260 of 264 requests agree whole (2026-12-15) - sixty-five
+messages: 266 of 270 requests agree whole (2026-12-15) - sixty-seven
 of them in the ERROR both raise, word for word - and the other four are
 requests the Rust executor refuses (an INSERT .. SELECT from the
 relation it stores into, an UPDATE under a cursor over the relation it
 changes: the engine's cursor fetches as it goes, this one has its rows
-before the first write; an INT128 product assigned to a DOUBLE; a
+before the first write; an INT128-typed product past 2^53 that fits
+BIGINT, assigned to a DOUBLE; a
 number longer than the text it is assigned to). Since the count of 88 the test took on CHECK constraints,
 foreign keys that act (CASCADE, SET NULL, SET DEFAULT, of several
 segments, a relation to itself), column defaults, identity columns,
