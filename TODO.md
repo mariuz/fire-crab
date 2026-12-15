@@ -293,6 +293,15 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] `fire_crab_exe`: CAST to an integer type from a DECFLOAT that does not fit, and to INT128,
             still say *integer overflow* - unprobed against the engine (the integer and scaled sources
             were, `P_CAST_OVF`).
+      - [ ] THE WIRE SERVER SERVING A WRITING PROCEDURE THROUGH THE EXECUTOR. In: `apply_writing_under`
+            (2026-12-15) - the page work under a transaction of the caller's. To do, the server's side
+            (`try_procedure_blr_at` parses read-only today and a writing body falls to the source
+            interpreter): run `execute_writing_whole` under `with_read_view(db.own_tx(),
+            db.view_snapshot())`, on the session's `work_copy()`, under `write_tx()`; what the
+            server keeps beside the pages for a statement of its own (row counts, the statement's
+            window, locks on the rows met, constraint and trigger bookkeeping it would otherwise do
+            itself) must be found first - and a request whose page work was not followed
+            (`pages: None`) stays the interpreter's. Generators are written at once either way.
       - [ ] `fire_crab_exe`: integers carry no WIDTH; arithmetic past BIGINT and a narrowing
             ASSIGNMENT or CAST ask the node's descriptor instead (2026-12-15). Still by the value
             alone: a call's arguments, a store's and a modify's fields (`coerce_num`'s other callers);

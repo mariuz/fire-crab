@@ -5579,15 +5579,35 @@ pub struct Writing {
 /// (`pages` is `None`) it is [apply_changes]. The transaction's number
 /// is returned (0: nothing was written).
 pub fn apply_writing(file: &mut fire_crab_ods::Image, page_size: usize, w: &Writing) -> Result<u32, String> {
-    use fire_crab_ods::{dml, format};
+    use fire_crab_ods::dml;
     let Some(pages) = &w.pages else {
         let tx = apply_changes(file, page_size, &w.changes)?;
         apply_generators(file, page_size, &w.generators)?;
         return Ok(tx);
     };
+    if pages.is_empty() {
+        apply_generators(file, page_size, &w.generators)?;
+        return Ok(0);
+    }
+    let tx = dml::begin_committed_tx(file, page_size)?;
+    apply_writing_under(file, page_size, w, tx)?;
+    Ok(tx)
+}
+
+/// [apply_writing] under a transaction of the CALLER's - one it began
+/// and will end: left active or made dead, the records written are
+/// versions no other reader takes and the engine backs out; committed,
+/// they are the request's work. The generators are written either way
+/// (a generator is outside transactions - the engine's too). It needs
+/// the request's page work (`pages`): a request whose work was not
+/// followed is refused.
+pub fn apply_writing_under(file: &mut fire_crab_ods::Image, page_size: usize, w: &Writing, tx: u32) -> Result<(), String> {
+    let Some(pages) = &w.pages else {
+        return Err("a request whose page work was not followed, under a transaction of the caller's - unconverted".into());
+    };
     apply_generators(file, page_size, &w.generators)?;
     if pages.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     // the index entries, decided on the image as it is before the pages
     // are written
@@ -5596,7 +5616,6 @@ pub fn apply_writing(file: &mut fire_crab_ods::Image, page_size: usize, w: &Writ
         refs.see(op)?;
     }
     let entries = refs.entries()?;
-    let tx = dml::begin_committed_tx(file, page_size)?;
     let mut hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints> = Default::default();
     for op in pages {
         let got = op.run(file, page_size, tx, &mut hints)?;
@@ -5609,7 +5628,7 @@ pub fn apply_writing(file: &mut fire_crab_ods::Image, page_size: usize, w: &Writ
     for (rel, ix, key, recno) in entries {
         ix.insert_reference(file, page_size, rel, &key, recno)?;
     }
-    Ok(tx)
+    Ok(())
 }
 
 /// THE INDEX ENTRIES A REQUEST LEAVES. The engine's index holds an entry

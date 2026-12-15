@@ -852,6 +852,92 @@ fn the_engine_reads_the_changes_rust_applied() {
     }
 }
 
+/// A REQUEST'S WORK UNDER A TRANSACTION OF THE CALLER'S. The same
+/// procedure - updates, deletes, inserts, a block undone, over a table
+/// with a plain and a unique index - is written by
+/// `apply_writing_under` into three copies, under a transaction this
+/// test began and then left ACTIVE (a writer that died), made DEAD (a
+/// rollback), or COMMITTED. The engine reads each: the first two must
+/// show the table as it was - the versions are nobody's, and the engine
+/// backs them out - and the third what the engine's own run of the
+/// procedure left. All three pass its validation.
+#[test]
+fn a_request_written_under_a_transaction_of_the_callers() {
+    if !cxx::available() {
+        eprintln!("skipped: no engine on this box");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("fc-cxx-under-{}", std::process::id()));
+    let path = |tag: &str| format!("{}-{}.fdb", base.to_string_lossy(), tag);
+    let (seed, by_engine) = (path("seed"), path("engine"));
+    let copies = [("active", None), ("dead", Some(ods::tip::TxState::Dead)), ("committed", Some(ods::tip::TxState::Committed))];
+    for p in [seed.clone(), by_engine.clone()].iter().chain(copies.iter().map(|(t, _)| path(t)).collect::<Vec<_>>().iter()) {
+        let _ = std::fs::remove_file(p);
+    }
+    let Ok(eng) = cxx::Engine::create(&seed) else {
+        eprintln!("skipped: the embedded engine did not create {}", seed);
+        return;
+    };
+    eng.exec("CREATE TABLE W (ID INTEGER, K INTEGER, S VARCHAR(40))").unwrap();
+    eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 400) DO BEGIN INSERT INTO W VALUES (:I, MOD(:I * 7919, 50), RPAD('w', MOD(:I, 30) + 1, 'w')); I = I + 1; END END").unwrap();
+    eng.exec("CREATE INDEX W_K ON W (K)").unwrap();
+    eng.exec("CREATE UNIQUE INDEX W_ID ON W (ID)").unwrap();
+    eng.exec(
+        "CREATE PROCEDURE P_W (A INTEGER) AS DECLARE I INTEGER = 0; DECLARE L INTEGER; BEGIN \
+         UPDATE W SET K = K + 100, S = S || 'grown longer' WHERE MOD(ID, :A) = 0; \
+         DELETE FROM W WHERE K < 5; \
+         WHILE (I < 40) DO BEGIN INSERT INTO W VALUES (1000 + :I, :I, 'new'); I = I + 1; END \
+         BEGIN BEGIN UPDATE W SET K = -1 WHERE ID BETWEEN 100 AND 160; INSERT INTO W VALUES (5000, 1, 'gone'); L = 1 / (:A - :A); \
+         WHEN ANY DO L = 1 / (:A - :A); END WHEN ANY DO L = 0; END \
+         UPDATE W SET S = 'last' WHERE ID > 1030; END",
+    )
+    .unwrap();
+    drop(eng);
+    std::fs::copy(&seed, &by_engine).unwrap();
+    cxx::Engine::attach(&by_engine).unwrap().exec("EXECUTE PROCEDURE P_W(3)").unwrap();
+
+    let read = |db: &str, sql: &str| cxx::Engine::attach(db).unwrap().query(sql).unwrap_or_else(|e| panic!("{}: {}", db, e)).lines();
+    let all = "SELECT ID, K, S FROM W ORDER BY ID";
+    // by the index too: a key the request moved, a key it brought in
+    let by_key = "SELECT COUNT(*), MIN(ID), MAX(ID) FROM W WHERE K BETWEEN 100 AND 200 UNION ALL SELECT COUNT(*), MIN(ID), MAX(ID) FROM W WHERE K = -1 UNION ALL SELECT COUNT(*), MIN(K), MAX(K) FROM W WHERE ID >= 1000";
+    let (before, before_keys) = (read(&seed, all), read(&seed, by_key));
+    let (after, after_keys) = (read(&by_engine, all), read(&by_engine, by_key));
+    assert!(before != after && before_keys != after_keys);
+
+    for (tag, state) in copies {
+        let db = path(tag);
+        std::fs::copy(&seed, &db).unwrap();
+        let (mut img, ps) = image(&db);
+        let blr = fire_crab_exe::procedure_blr(&img, ps, "P_W").unwrap();
+        let request = fire_crab_exe::parse_writing(&blr).unwrap();
+        let written = fire_crab_exe::execute_writing_whole(&img, ps, &request, &["3".to_string()]).unwrap_or_else(|e| panic!("{}: {}", tag, e));
+        let page_ops = written.pages.as_ref().expect("the page work was not followed").len();
+        assert!(page_ops > written.changes.len(), "nothing was undone");
+        // the caller's transaction: begun active, as a writer's is
+        let tx = ods::dml::begin_active_tx(&mut img, ps).unwrap();
+        fire_crab_exe::apply_writing_under(&mut img, ps, &written, u32::try_from(tx).unwrap()).unwrap_or_else(|e| panic!("{}: {}", tag, e));
+        if let Some(state) = state {
+            ods::dml::set_tx_state(&mut img, ps, tx, state).unwrap();
+        }
+        std::fs::write(&db, img.to_bytes()).unwrap();
+
+        let (expect, expect_keys) = if tag == "committed" { (&after, &after_keys) } else { (&before, &before_keys) };
+        let got = read(&db, all);
+        let at = expect.iter().zip(got.iter()).position(|(a, b)| a != b);
+        assert!(*expect == got, "{}: {} rows expected, {} read; first difference {:?}: {:?} / {:?}", tag, expect.len(), got.len(), at, at.map(|i| &expect[i]), at.map(|i| &got[i]));
+        assert_eq!(*expect_keys, read(&db, by_key), "{}: by the index", tag);
+        let out = std::process::Command::new("gfix").args(["-v", "-full", &db]).env("ISC_USER", "SYSDBA").output().expect("gfix");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.trim().is_empty(), "{}: gfix -v -full: {}", tag, text);
+        // ...and read again after the validation (and whatever it collected)
+        assert_eq!(*expect, read(&db, all), "{}: after the validation", tag);
+        eprintln!("a_request_written_under_a_transaction_of_the_callers: {} - transaction {}, {} page operations for {} changes, {} rows read as {}, gfix clean", tag, tx, page_ops, written.changes.len(), got.len(), if tag == "committed" { "the engine's own run left them" } else { "before the request" });
+    }
+    for p in [seed, by_engine].iter().chain(copies.iter().map(|(t, _)| path(t)).collect::<Vec<_>>().iter()) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// How a relation lies in a file: its pointer pages (slots, per-slot
 /// bits, `ppg_min_space`), each data page (flags, every line's offset and
 /// length, the record behind it without its transaction number), and the

@@ -13,6 +13,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a request's work under the caller's transaction
+
+### Added
+- `fire_crab_exe::apply_writing_under(file, page_size, writing, tx)`:
+  what a request did, written under a transaction the CALLER began and
+  will end - `apply_writing` is it under a committed transaction of its
+  own. The first piece of the wire server serving a writing procedure
+  through the executor: a server's statement runs inside its client's
+  transaction, which may yet roll back.
+
+### Tests
+- `a_request_written_under_a_transaction_of_the_callers` (live): one
+  procedure - updates, deletes, inserts, a block undone, over a table
+  with a plain and a unique index - written into three copies under a
+  transaction left ACTIVE, made DEAD, and COMMITTED. The engine reads
+  the first two as the table was (and by the index), the third as its
+  own run of the procedure left it; `gfix -v -full` is clean on all
+  three, and each reads the same again after it.
+
 ## 2026-12-15 — an INT128 into a DOUBLE, and past INT128
 
 ### Converted

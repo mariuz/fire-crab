@@ -140,7 +140,11 @@ right-hand columns are the bridges' state TODAY and the next step.
    node's descriptor as the engine types it (INT128 where a factor is
    a BIGINT), with the narrowing's own error. Next, in this order: the
    wire server serving a writing procedure through this route (the
-   point of it all); the cursor that reads what its loop writes (a
+   point of it all - its first piece is in: `apply_writing_under`
+   writes a request's work under the caller's transaction, and the
+   engine reads it as nothing until that commits; what is left is the
+   server's side: its reader's view for the request, its windows and
+   savepoints around the call, its own bookkeeping of what was written); the cursor that reads what its loop writes (a
    lazy fetch); what is still declined in expressions (a double or a
    temporal as text, the string truncation vector, the time zone
    parts); and the cache's precedences in `find_space` (a back version
