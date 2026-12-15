@@ -8140,6 +8140,37 @@ impl<'a> Exec<'a> {
         &mut self,
         mark: Option<(std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>, Vec<Change>)>,
     ) {
+        // The engine takes an undone record off its page (VIO_backout ->
+        // delete_record), and where the next one goes depends on that. It
+        // is followed where everything undone is a record STORED since the
+        // mark (and whatever was done to it after): each is deleted from
+        // the private copy, in record-number order as the savepoint's
+        // bitmap gives them. A record that was there before and is put
+        // back as it was is not followed.
+        let kept = mark.as_ref().map_or(0, |m| m.1.len());
+        let followed = !self.placement_lost && {
+            let undone = &self.changes[kept.min(self.changes.len())..];
+            let mut stored: Vec<(u16, u64)> = Vec::new();
+            let mut ok = true;
+            for c in undone {
+                let rel = resolve_relation(self.file, self.page_size, &c.relation);
+                match (rel, c.recno, c.placed) {
+                    (Some(rel), None, Some(at)) => stored.push((rel, at)),
+                    (Some(rel), Some(r), _) if stored.contains(&(rel, r)) => {}
+                    _ => ok = false,
+                }
+            }
+            stored.sort_unstable();
+            let page_size = self.page_size;
+            ok && match self.scratch.as_mut() {
+                Some(scratch) => stored.iter().all(|&(rel, recno)| {
+                    let hints = self.place_hints.entry(rel).or_default();
+                    fire_crab_ods::dpm::page_of(scratch, page_size, rel, recno)
+                        .is_some_and(|(page, line)| fire_crab_ods::dpm::delete_version(scratch, page_size, rel, page, line, hints).is_ok())
+                }),
+                None => stored.is_empty(),
+            }
+        };
         match mark {
             Some((o, c)) => {
                 self.overlay = o;
@@ -8153,15 +8184,16 @@ impl<'a> Exec<'a> {
         self.stored = self
             .changes
             .iter()
-            .filter(|c| c.recno.is_none())
+            // (a record that was placed has its number, and is read where it lies)
+            .filter(|c| c.recno.is_none() && c.placed.is_none())
             .filter_map(|c| resolve_relation(self.file, self.page_size, &c.relation))
             .collect();
         self.write_seq += 1;
         // the keys in use are read again from what is left
         self.keys.clear();
-        // the engine takes an undone record off its page; where the next
-        // one goes after that is not followed
-        self.placement_lost = true;
+        if !followed {
+            self.placement_lost = true;
+        }
         self.forget_reads();
     }
 
@@ -8379,7 +8411,7 @@ impl<'a> Exec<'a> {
     /// converted - into a private copy of the image, and its record number
     /// there is its record number in the engine. Known while every write
     /// of the request so far was followed there ([Exec::follow]; an undone
-    /// write and a record changed twice are not) and the relation holds
+    /// store is - [Exec::undo_to] - an undone change or erase is not) and the relation holds
     /// nothing a garbage collector could clear away under the request.
     fn place(&mut self, rel: u16, row: &[Value]) -> Option<u64> {
         use fire_crab_ods::{dpm, format};

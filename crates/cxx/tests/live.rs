@@ -397,6 +397,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     eng.exec("CREATE TABLE XL (ID INTEGER, N INTEGER)").unwrap();
     eng.exec("CREATE TRIGGER XB_AI FOR XB AFTER INSERT AS DECLARE N INTEGER; BEGIN SELECT COUNT(*) FROM XB INTO :N; INSERT INTO XL (ID, N) VALUES (NEW.ID, :N); END").unwrap();
     eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 30) DO BEGIN INSERT INTO XA VALUES (:I, :I * 7); I = I + 1; END END").unwrap();
+    // ...and a wide one, a few records to a page, for what an undone statement leaves of the pages
+    eng.exec("CREATE TABLE XW (ID INTEGER, PAD VARCHAR(1500), CONSTRAINT XW_ID UNIQUE (ID))").unwrap();
     // strings into temporals: by a default and by the statement
     eng.exec("CREATE TABLE TM (ID INTEGER, D DATE DEFAULT '2020-01-02', T TIME DEFAULT '12:34:56.7', TS TIMESTAMP DEFAULT '4-MAR-2021 05:06')").unwrap();
     // a table with triggers: BEFORE ones that fill and change NEW, AFTER ones that write a log, one for
@@ -532,6 +534,9 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_X_AGG", "(A INTEGER) RETURNS (R INTEGER, N INTEGER, SI INTEGER, SV INTEGER, KS INTEGER, NL INTEGER, SL INTEGER) AS BEGIN INSERT INTO XB (ID, V, S) SELECT MOD(X.ID, :A), COUNT(*), 'agg' FROM XA X JOIN T ON T.ID = X.ID WHERE X.V > (SELECT MIN(K) FROM TT) GROUP BY 1; R = ROW_COUNT; SELECT COUNT(*), SUM(ID), SUM(V), COUNT(S) FROM XB INTO :N, :SI, :SV, :KS; SELECT COUNT(*), SUM(N) FROM XL INTO :NL, :SL; SUSPEND; END", vec![vec!["5"]]),
         ("P_X_FOR", "(A INTEGER) RETURNS (R INTEGER, N INTEGER, SI INTEGER, SV INTEGER, KS INTEGER, NL INTEGER, SL INTEGER) AS DECLARE I INTEGER; DECLARE V INTEGER; BEGIN R = 0; FOR SELECT ID, V FROM XA WHERE ID <= :A ORDER BY ID DESC INTO :I, :V DO BEGIN INSERT INTO XB (ID, V, S) VALUES (:I, :V, 'f'); IF (MOD(I, 2) = 0) THEN INSERT INTO XB (ID, V) VALUES (-:I, 0); R = R + ROW_COUNT; END SELECT COUNT(*), SUM(ID), SUM(V), COUNT(S) FROM XB INTO :N, :SI, :SV, :KS; SELECT COUNT(*), SUM(N) FROM XL INTO :NL, :SL; SUSPEND; END", vec![vec!["9"]]),
         ("P_X_DUP", "(A INTEGER) RETURNS (R INTEGER, N INTEGER, SI INTEGER, SV INTEGER, KS INTEGER, NL INTEGER, SL INTEGER) AS BEGIN INSERT INTO XB (ID, V) VALUES (:A, -1); R = 0; BEGIN INSERT INTO XB (ID, V) SELECT ID, V FROM XA WHERE ID <= 10; R = 1; WHEN ANY DO R = -1; END SELECT COUNT(*), SUM(ID), SUM(V), COUNT(S) FROM XB INTO :N, :SI, :SV, :KS; SELECT COUNT(*), SUM(N) FROM XL INTO :NL, :SL; SUSPEND; END", vec![vec!["7"], vec!["70"]]),
+        // a statement undone half way, and where the records stored AFTER it lie: read back in the
+        // order of the pages
+        ("P_X_UNDO", "(A INTEGER, B INTEGER) RETURNS (ID INTEGER) AS BEGIN INSERT INTO XW (ID, PAD) SELECT ID, RPAD('w', 1200 + ID, 'w') FROM XA WHERE ID <= 7; INSERT INTO XW (ID, PAD) VALUES (:A, 'dup'); BEGIN INSERT INTO XW (ID, PAD) SELECT ID, RPAD('u', 1400, 'u') FROM XA WHERE ID > 7; WHEN ANY DO ID = -1; END INSERT INTO XW (ID, PAD) SELECT ID + 100, RPAD('x', 900 + ID * 20, 'x') FROM XA WHERE ID <= :B; BEGIN INSERT INTO XW (ID, PAD) VALUES (200, 'a'); INSERT INTO XW (ID, PAD) VALUES (201, RPAD('b', 1300, 'b')); INSERT INTO XW (ID, PAD) VALUES (:A, 'dup again'); WHEN ANY DO ID = -2; END INSERT INTO XW (ID, PAD) VALUES (300, RPAD('c', 700, 'c')); FOR SELECT ID FROM XW INTO :ID DO SUSPEND; END", vec![vec!["25", "12"], vec!["9", "20"], vec!["500", "5"]]),
         ("P_X_SELF", "(A INTEGER) RETURNS (N INTEGER) AS BEGIN INSERT INTO XA (ID, V) SELECT ID + 100, V FROM XA WHERE ID <= :A; SELECT COUNT(*) FROM XA INTO :N; SUSPEND; END", vec![vec!["3"]]),
         // strings into a DATE, a TIME, a TIMESTAMP: the defaults, the engine's spellings, what is no date
         ("P_TM", "(A VARCHAR(30), B VARCHAR(30), C VARCHAR(30)) RETURNS (ID INTEGER, D DATE, T TIME, TS TIMESTAMP) AS BEGIN INSERT INTO TM (ID) VALUES (1); INSERT INTO TM (ID, D, T, TS) VALUES (2, :A, :B, :C); UPDATE TM SET TS = :A WHERE ID = 1; FOR SELECT ID, D, T, TS FROM TM ORDER BY ID INTO :ID, :D, :T, :TS DO SUSPEND; END",
@@ -626,12 +631,10 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     for r in &raised {
         eprintln!("  both raise: {}", r);
     }
-    // the two refusals known: an INSERT .. SELECT from the
-    // relation it stores into (the engine's cursor is lazy, this one is
-    // not); a relation read after a store into it was undone (where the
-    // next record lands is not followed past an undo). A new one is a
-    // regression
-    assert_eq!(refused.len(), 2, "{:?}", refused);
+    // the one refusal known: an INSERT .. SELECT from the relation it
+    // stores into (the engine's cursor is lazy, this one is not). A new
+    // one is a regression
+    assert_eq!(refused.len(), 1, "{:?}", refused);
     // and the writes that break a constraint leave BOTH with the engine's
     // error, word for word: a duplicate primary key stored, a NULL for
     // the key, an UPDATE colliding on its way, a duplicate in a unique
@@ -653,8 +656,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
-    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_DUP[\"7\"]")), "{:?}", refused);
-    assert!(requests >= 179 && messages >= 4785);
+    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[")), "{:?}", refused);
+    assert!(requests >= 182 && messages >= 4880);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

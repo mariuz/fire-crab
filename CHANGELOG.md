@@ -13,6 +13,28 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — an undone store is followed on the pages
+
+### Converted
+- `fire_crab_exe::undo_to`: a statement or a block undone used to end
+  what the executor knew of where records lie (the engine takes an
+  undone record off its page - `VIO_backout`, `delete_record`). Where
+  everything undone is a record stored since the savepoint, each is now
+  deleted from the executor's private copy of the pages
+  (`dpm::delete_version`, in record-number order), and the records
+  stored afterwards go where the engine puts them.
+
+### Fixed
+- After an undo every relation the request had stored into - placed or
+  not - was marked as one whose scan order is unknown, and refused to be
+  read. Only the unplaced are.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_X_UNDO` - a wide table (a few records to a page), an INSERT ..
+  SELECT undone half way, more stores, a block undone, and the table
+  read back in the order of its pages: 182 requests, 181 agree.
+
 ## 2026-12-15 — a double divided by zero raises the engine's error
 
 ### Converted
