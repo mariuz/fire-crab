@@ -181,6 +181,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             times alone right after: `semchk` 2f (another attachment's DDL - the engine's own answer
             carried a warning line) and `numericwhere` *param double miss* (no output where an empty
             result was wanted). Both under the sweep's load; read the next red one of either.
+      - [ ] `qa/serve-real-battery-svc-stats.sh` went red ONCE in a sweep (2026-12-15, sweep 47): *fcsvc
+            text differs between servers* - the ENGINE's side of the header report read as `REFUSED: item
+            64 has no length word` (the test's client took a service answer cut short). Green four times
+            alone right after, 16 of 16. Under the sweep's load; read the next red one.
       - [ ] a GTT's rows are still in the shared file, deleted when the LAST attachment detaches: two
             attachments at once see each other's committed PRESERVE ROWS, and a server killed mid-session
             leaves them. They want to be the attachment's own (the engine's `rel_instance_id` pages).
@@ -249,9 +253,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             record whose key goes away and comes back to a key an older version holds gets a second node,
             where these write the entries of the state the record ends in. Pinned in
             `a_new_record_goes_where_the_engine_puts_it` (`a key that comes back`: 49 nodes, no undo
-            needed). To convert it the executor has to keep the engine's savepoints as they are - a
-            block's, a statement's under a handler, a `ForNode`'s when the savepoint under it has changes,
-            a called procedure's and a trigger's - and which of them holds a record's undo data.
+            needed). The executor keeps the engine's savepoints now (`Save`: a block's, a statement's
+            under a handler, a `ForNode`'s when the savepoint under it has changes, a trigger's); what is
+            left is which of them holds a record's undo data, and the collecting at a merge and an undo.
       - [ ] `fire_crab_dsql`: `UPDATE OR INSERT` with a subquery among its VALUES refuses - the engine compiles
             the value list twice and the modify's copy of the subquery takes its own contexts.
       - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures

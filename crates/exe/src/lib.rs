@@ -5334,6 +5334,45 @@ pub enum PageOp {
     Backout { rel: u16, recno: u64, image: Vec<u8> },
 }
 
+/// What a write replaced in the executor's own state.
+enum Journal {
+    /// a record of the overlay: what it held (`None`: it was not there)
+    Overlay(u16, u64, Option<Option<std::sync::Arc<Vec<Value>>>>),
+    /// the values of a change in the list, rewritten where it stands (a
+    /// record stored without a place, then changed or erased)
+    Row(usize, Option<Vec<Value>>),
+}
+
+/// Where the engine opens a savepoint in a request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SaveKind {
+    /// `BlockNode::execute`: every `blr_block`, on its way in
+    Block,
+    /// `SavepointEncloseNode`: `blr_start_savepoint`, which DSQL puts
+    /// around each writing statement of a block that has handlers
+    Statement,
+    /// `ForNode::execute`: a cursor's loop - ONLY WHEN the savepoint it
+    /// opens under already has changes (`Savepoint::hasChanges`)
+    For,
+    /// `EXE_start`: a trigger's request
+    Call,
+}
+
+/// One of the engine's savepoints, as the request holds it. An error is
+/// undone by the block that handles it, which rolls back the savepoints
+/// ABOVE its own (`BlockNode::execute`) - a failing statement's, an inner
+/// block's whose handler failed, a loop's with all its rows - and a
+/// trigger's request by `EXE_start` itself. A savepoint that ends well is
+/// released into the one under it, which then has its changes.
+struct Save {
+    /// a loop over a savepoint with no changes opens none
+    started: bool,
+    /// something was written under it (`hasChanges`)
+    changed: bool,
+    /// where the change list and the journal stood when it opened
+    mark: (usize, usize),
+}
+
 impl PageOp {
     /// Do it, under transaction `tx`. A store answers the record number
     /// the record was given.
@@ -5852,6 +5891,14 @@ struct Exec<'a> {
     placement_lost: bool,
     /// everything done to that copy, in order ([PageOp])
     page_ops: Vec<PageOp>,
+    /// what the overlay and the change list held before each write, for a
+    /// savepoint to go back to ([Exec::undo_to])
+    journal: Vec<Journal>,
+    /// THE ENGINE'S SAVEPOINTS, as the request has them open ([Save])
+    saves: Vec<Save>,
+    /// whether anything was written under no savepoint of the request's
+    /// own - into the one the request runs in
+    base_changed: bool,
     /// counts every write and every undo: "did anything change since"
     write_seq: u64,
     /// the scan being opened is a writing loop's own source: the ORDER
@@ -6128,6 +6175,9 @@ fn bind_and_execute_mode_inner(
         placeable: Default::default(),
         placement_lost: false,
         page_ops: Vec::new(),
+        journal: Vec::new(),
+        saves: Vec::new(),
+        base_changed: false,
         write_seq: 0,
         write_scan: false,
         gen_overlay: std::collections::BTreeMap::new(),
@@ -6368,6 +6418,8 @@ impl<'a> Exec<'a> {
                 let open = self.open_rses.len();
                 self.open_rses.push(reads);
                 let direct = matches!(**body, Stmt::Store { .. });
+                // (an error leaves the loop's savepoint to the block that handles it)
+                let save = self.save_enter(SaveKind::For);
                 for binding in bindings {
                     let depth = self.frames.len();
                     self.frames.extend(binding);
@@ -6396,6 +6448,7 @@ impl<'a> Exec<'a> {
                         break; // continue targets an outer loop: propagate
                     }
                 }
+                self.save_leave(save);
                 self.open_rses.truncate(open);
             }
             Stmt::Loop(label, body) => {
@@ -6436,10 +6489,9 @@ impl<'a> Exec<'a> {
                 // had released theirs into the block's, and stay. Its own
                 // savepoint goes only if the error leaves the block (no
                 // handler, or the handler failed), where the next block out
-                // rolls it back with the rest.
-                let mark = (!self.changes.is_empty() || !self.overlay.is_empty())
-                    .then(|| (self.overlay.clone(), self.changes.clone()));
-                let (changes_before, depth_before) = (self.write_seq, self.for_depth);
+                // rolls it back with the rest ([Save]).
+                let depth_before = self.for_depth;
+                let block = self.save_enter(SaveKind::Block);
                 let mut result = self.stmt(action);
                 if let Err(e) = result {
                     self.for_depth = depth_before;
@@ -6448,6 +6500,9 @@ impl<'a> Exec<'a> {
                         .flatten();
                     result = match caught {
                         Some((_, handler)) => {
+                            // "undo all savepoints up to, but not
+                            // including, the savepoint of this block"
+                            self.save_rollback(block + 1);
                             self.leaving = None;
                             self.continuing = None;
                             self.stmt(handler)
@@ -6455,21 +6510,15 @@ impl<'a> Exec<'a> {
                         None => Err(e),
                     };
                 }
-                if result.is_err() && self.write_seq != changes_before {
-                    self.undo_to(mark);
-                }
+                // an error that leaves the block leaves its savepoint open,
+                // for the block that handles it to roll back with the rest
                 result?;
+                self.save_leave(block);
             }
             Stmt::Savepoint(inner) => {
-                let mark = (!self.changes.is_empty() || !self.overlay.is_empty())
-                    .then(|| (self.overlay.clone(), self.changes.clone()));
-                let changes_before = self.write_seq;
-                if let Err(e) = self.stmt(inner) {
-                    if self.write_seq != changes_before {
-                        self.undo_to(mark);
-                    }
-                    return Err(e);
-                }
+                let save = self.save_enter(SaveKind::Statement);
+                self.stmt(inner)?;
+                self.save_leave(save);
             }
             Stmt::Modify { relation, org, sets } => {
                 let (rel, recno, mut row) = self.row_to_write(relation, *org)?;
@@ -6505,11 +6554,11 @@ impl<'a> Exec<'a> {
                 self.constraints(rel, relation, &w, Some(&before), Some(&row))?;
                 if recno >= NEW_RECORD {
                     // a record this request stored: it is stored as changed
-                    self.changes[(recno - NEW_RECORD) as usize].row = Some(row.clone());
+                    self.change_row((recno - NEW_RECORD) as usize, Some(row.clone()));
                 } else {
                     self.follow(rel, recno, Some(&row));
                     self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: Some(row.clone()), placed: None });
-                    self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row.clone())));
+                    self.overlay_put(rel, recno, Some(std::sync::Arc::new(row.clone())));
                 }
                 self.forget_reads();
                 self.fire(&w, relation, false, 2, Some(&before), Some(&mut row))?;
@@ -6594,13 +6643,14 @@ impl<'a> Exec<'a> {
                 match placed {
                     // it has a record number like any other: later reads find it there
                     Some(recno) => {
-                        self.overlay.entry(rel).or_default().insert(recno, Some(std::sync::Arc::new(row.clone())));
+                        self.overlay_put(rel, recno, Some(std::sync::Arc::new(row.clone())));
                     }
                     None => {
                         self.stored.insert(rel);
                     }
                 }
                 self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(row.clone()), placed });
+                self.wrote();
                 self.forget_reads();
                 self.fire(&w, relation, false, 1, None, Some(&mut row))?;
                 self.affected.modified += 1;
@@ -6613,11 +6663,11 @@ impl<'a> Exec<'a> {
                 self.constraints(rel, relation, &w, Some(&before), None)?;
                 if recno >= NEW_RECORD {
                     // a record this request stored: it is not stored at all
-                    self.changes[(recno - NEW_RECORD) as usize].row = None;
+                    self.change_row((recno - NEW_RECORD) as usize, None);
                 } else {
                     self.follow(rel, recno, None);
                     self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: None, placed: None });
-                    self.overlay.entry(rel).or_default().insert(recno, None);
+                    self.overlay_put(rel, recno, None);
                 }
                 self.forget_reads();
                 self.fire(&w, relation, false, 3, Some(&before), None)?;
@@ -8312,12 +8362,65 @@ impl<'a> Exec<'a> {
         Ok((rel, recno, row))
     }
 
+    /// A record of the overlay written, what it replaced kept.
+    fn overlay_put(&mut self, rel: u16, recno: u64, row: Option<std::sync::Arc<Vec<Value>>>) {
+        let before = self.overlay.entry(rel).or_default().insert(recno, row);
+        self.journal.push(Journal::Overlay(rel, recno, before));
+        self.wrote();
+    }
+
+    /// A change of the list given other values, the ones it had kept.
+    fn change_row(&mut self, at: usize, row: Option<Vec<Value>>) {
+        let before = std::mem::replace(&mut self.changes[at].row, row);
+        self.journal.push(Journal::Row(at, before));
+        self.wrote();
+    }
+
+    /// The savepoint a write goes under has changes now.
+    fn wrote(&mut self) {
+        match self.saves.iter_mut().rev().find(|s| s.started) {
+            Some(save) => save.changed = true,
+            None => self.base_changed = true,
+        }
+    }
+
+    /// The engine opens a savepoint here ([SaveKind]); its place in
+    /// `saves` is returned, to leave it by or to roll back to.
+    fn save_enter(&mut self, kind: SaveKind) -> usize {
+        let started = match kind {
+            SaveKind::For => self.saves.iter().rev().find(|s| s.started).map_or(self.base_changed, |s| s.changed),
+            _ => true,
+        };
+        self.saves.push(Save { started, changed: false, mark: (self.changes.len(), self.journal.len()) });
+        self.saves.len() - 1
+    }
+
+    /// What was opened at `at` ended well: it, and any left open above
+    /// it, are released - their changes are the next one's down.
+    fn save_leave(&mut self, at: usize) {
+        while self.saves.len() > at {
+            let save = self.saves.pop().expect("a savepoint");
+            if save.started && save.changed {
+                self.wrote();
+            }
+        }
+    }
+
+    /// The savepoints from `from` up are rolled back: what was written
+    /// under them is undone.
+    fn save_rollback(&mut self, from: usize) {
+        let mark = self.saves.iter().skip(from).find(|s| s.started).map(|s| s.mark);
+        self.saves.truncate(from);
+        if let Some(mark) = mark {
+            if self.changes.len() > mark.0 || self.journal.len() > mark.1 {
+                self.undo_to(mark);
+            }
+        }
+    }
+
     /// Back to a savepoint: the overlay and the change list as they were
-    /// (`None` = nothing had been written yet).
-    fn undo_to(
-        &mut self,
-        mark: Option<(std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>, Vec<Change>)>,
-    ) {
+    /// when the change list and the journal stood at `mark`.
+    fn undo_to(&mut self, mark: (usize, usize)) {
         // The engine undoes a savepoint record by record, in record-number
         // order (VerbAction::undo over its bitmap), and where the next
         // record goes depends on what that leaves of the pages. Followed
@@ -8333,7 +8436,14 @@ impl<'a> Exec<'a> {
             Rewrite(Option<std::sync::Arc<Vec<Value>>>),
             Backout,
         }
-        let kept = mark.as_ref().map_or(0, |m| m.1.len());
+        let kept = mark.0;
+        // what the overlay held at the mark of a record written since
+        let mut held: std::collections::HashMap<(u16, u64), &Option<Option<std::sync::Arc<Vec<Value>>>>> = Default::default();
+        for j in &self.journal[mark.1.min(self.journal.len())..] {
+            if let Journal::Overlay(rel, recno, before) = j {
+                held.entry((*rel, *recno)).or_insert(before);
+            }
+        }
         let followed = !self.placement_lost && {
             let undone = &self.changes[kept.min(self.changes.len())..];
             let mut todo: std::collections::BTreeMap<(u16, u64), Undo> = Default::default();
@@ -8345,10 +8455,9 @@ impl<'a> Exec<'a> {
                         todo.insert((rel, at), Undo::Delete);
                     }
                     (Some(rel), Some(r), _) => {
-                        let before = mark.as_ref().and_then(|m| m.0.get(&rel)).and_then(|w| w.get(&r));
-                        todo.entry((rel, r)).or_insert(match before {
-                            Some(row) => Undo::Rewrite(row.clone()),
-                            None => Undo::Backout,
+                        todo.entry((rel, r)).or_insert(match held.get(&(rel, r)) {
+                            Some(Some(row)) => Undo::Rewrite(row.clone()),
+                            _ => Undo::Backout,
                         });
                     }
                     _ => ok = false,
@@ -8383,16 +8492,31 @@ impl<'a> Exec<'a> {
                 None => todo.is_empty(),
             }
         };
-        match mark {
-            Some((o, c)) => {
-                self.overlay = o;
-                self.changes = c;
-            }
-            None => {
-                self.overlay.clear();
-                self.changes.clear();
+        drop(held);
+        for j in self.journal.drain(mark.1.min(self.journal.len())..).rev() {
+            match j {
+                Journal::Overlay(rel, recno, before) => {
+                    let Some(records) = self.overlay.get_mut(&rel) else { continue };
+                    match before {
+                        Some(row) => {
+                            records.insert(recno, row);
+                        }
+                        None => {
+                            records.remove(&recno);
+                            if records.is_empty() {
+                                self.overlay.remove(&rel);
+                            }
+                        }
+                    }
+                }
+                Journal::Row(at, row) => {
+                    if let Some(change) = self.changes.get_mut(at) {
+                        change.row = row;
+                    }
+                }
             }
         }
+        self.changes.truncate(kept);
         self.stored = self
             .changes
             .iter()
@@ -9062,7 +9186,14 @@ impl<'a> Exec<'a> {
                 (self.leaving.take(), self.continuing.take()),
             );
             self.trigger_depth += 1;
+            // the trigger's request runs under a savepoint of its own, and
+            // an error it ends in undoes that before it goes on up (EXE_start)
+            let call = self.save_enter(SaveKind::Call);
             result = self.stmt(&t.body);
+            match result {
+                Ok(()) => self.save_leave(call),
+                Err(_) => self.save_rollback(call),
+            }
             self.trigger_depth -= 1;
             let frames = std::mem::replace(&mut self.frames, saved.0);
             self.variables = saved.1;

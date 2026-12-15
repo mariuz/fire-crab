@@ -401,6 +401,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     eng.exec("CREATE TABLE XW (ID INTEGER, PAD VARCHAR(1500), CONSTRAINT XW_ID UNIQUE (ID))").unwrap();
     // ...and one with records already there, changed and erased by what is then undone
     eng.exec("CREATE TABLE XV (ID INTEGER, PAD VARCHAR(1500), CONSTRAINT XV_ID UNIQUE (ID))").unwrap();
+    // ...and one for what a loop stored when an error ends it
+    eng.exec("CREATE TABLE XF (ID INTEGER, PAD VARCHAR(900))").unwrap();
     eng.exec("EXECUTE BLOCK AS DECLARE I INTEGER = 1; BEGIN WHILE (I <= 24) DO BEGIN INSERT INTO XV VALUES (:I, RPAD('v', 500 + MOD(:I, 5) * 150, 'v')); I = I + 1; END END").unwrap();
     // strings into temporals: by a default and by the statement
     eng.exec("CREATE TABLE TM (ID INTEGER, D DATE DEFAULT '2020-01-02', T TIME DEFAULT '12:34:56.7', TS TIMESTAMP DEFAULT '4-MAR-2021 05:06')").unwrap();
@@ -546,6 +548,17 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // handler fails as well - and ALL the block wrote is undone, by the block around it. (The run
         // with no duplicate undoes nothing.) Then new records are stored
         ("P_X_UNDO2", "(A INTEGER, B INTEGER) RETURNS (ID INTEGER, L INTEGER) AS BEGIN UPDATE XV SET PAD = RPAD('p', 900, 'p') WHERE ID IN (2, 3, 20); INSERT INTO XV (ID, PAD) VALUES (50, RPAD('n', 800, 'n')); DELETE FROM XV WHERE ID = 21; BEGIN BEGIN UPDATE XV SET PAD = PAD || RPAD('g', 300, 'g') WHERE ID <= :B; UPDATE XV SET PAD = 's' WHERE ID BETWEEN 12 AND 14; DELETE FROM XV WHERE ID BETWEEN 15 AND 17; DELETE FROM XV WHERE ID = 50; INSERT INTO XV (ID, PAD) VALUES (60, RPAD('i', 1000, 'i')); UPDATE XV SET PAD = 'short' WHERE ID = 60; UPDATE XV SET PAD = RPAD('t', 1400, 't') WHERE ID = 20; INSERT INTO XV (ID, PAD) VALUES (:A, 'dup'); WHEN ANY DO L = 1 / (:B - :B); END WHEN ANY DO ID = -1; END INSERT INTO XV (ID, PAD) SELECT ID + 100, RPAD('x', 700 + ID * 25, 'x') FROM XA WHERE ID <= 9; FOR SELECT ID, CHAR_LENGTH(PAD) FROM XV INTO :ID, :L DO SUSPEND; END", vec![vec!["5", "8"], vec!["24", "3"], vec!["999", "6"]]),
+        // A LOOP'S SAVEPOINT. The engine opens one for a cursor's loop only when the savepoint under
+        // it already has changes (ForNode::execute, `hasChanges`); each turn of a FOR SELECT is a
+        // block of its own. So when an error ends the loop and the block around handles it, the rows
+        // of the turns BEFORE the failing one stay if nothing was written before the loop (A = 0: they
+        // went straight under the handling block) and go if something was (A = 1: they are under the
+        // loop's savepoint, which is above the block's). Measured: 2 rows left, and 1
+        ("P_X_FORSP", "(A INTEGER) RETURNS (ID INTEGER) AS DECLARE I INTEGER; DECLARE K INTEGER; BEGIN BEGIN IF (A = 1) THEN INSERT INTO XF VALUES (100, RPAD('f', 700, 'f')); FOR SELECT ID FROM XA WHERE ID <= 20 ORDER BY ID INTO :I DO BEGIN INSERT INTO XF VALUES (:I, RPAD('l', 500 + :I * 10, 'l')); IF (I = 13) THEN K = 1 / (I - 13); END WHEN ANY DO K = 0; END INSERT INTO XF (ID, PAD) SELECT ID + 200, RPAD('a', 300 + ID * 20, 'a') FROM XA WHERE ID <= 12; FOR SELECT ID FROM XF INTO :ID DO SUSPEND; END", vec![vec!["0"], vec!["1"]]),
+        // the same loop with the handler INSIDE each turn: nothing but the failing statement is undone,
+        // and that one wrote nothing; and with the error in a statement that had written (the second
+        // INSERT of a turn divides by zero on its second row)
+        ("P_X_FORSP2", "(A INTEGER) RETURNS (ID INTEGER) AS DECLARE I INTEGER; DECLARE K INTEGER; BEGIN IF (A = 1) THEN INSERT INTO XF VALUES (100, RPAD('f', 700, 'f')); FOR SELECT ID FROM XA WHERE ID <= 20 ORDER BY ID INTO :I DO BEGIN INSERT INTO XF VALUES (:I, RPAD('l', 500 + :I * 10, 'l')); INSERT INTO XF (ID, PAD) SELECT ID + 1000 / (:I - 13 + ID - ID), 'second' FROM XA WHERE ID <= 2; WHEN ANY DO K = 0; END FOR SELECT ID FROM XF INTO :ID DO SUSPEND; END", vec![vec!["0"], vec!["1"]]),
         ("P_X_SELF", "(A INTEGER) RETURNS (N INTEGER) AS BEGIN INSERT INTO XA (ID, V) SELECT ID + 100, V FROM XA WHERE ID <= :A; SELECT COUNT(*) FROM XA INTO :N; SUSPEND; END", vec![vec!["3"]]),
         // strings into a DATE, a TIME, a TIMESTAMP: the defaults, the engine's spellings, what is no date
         ("P_TM", "(A VARCHAR(30), B VARCHAR(30), C VARCHAR(30)) RETURNS (ID INTEGER, D DATE, T TIME, TS TIMESTAMP) AS BEGIN INSERT INTO TM (ID) VALUES (1); INSERT INTO TM (ID, D, T, TS) VALUES (2, :A, :B, :C); UPDATE TM SET TS = :A WHERE ID = 1; FOR SELECT ID, D, T, TS FROM TM ORDER BY ID INTO :ID, :D, :T, :TS DO SUSPEND; END",
@@ -666,7 +679,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[")), "{:?}", refused);
-    assert!(requests >= 185 && messages >= 4970);
+    assert!(requests >= 189 && messages >= 5140);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

@@ -13,6 +13,37 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the engine's savepoints, as a request holds them
+
+### Fixed
+- A cursor's loop under a block that handles its error kept the rows
+  of the turns before the failing one, always. The engine keeps them
+  only when nothing had been written before the loop: `ForNode::execute`
+  opens a savepoint for the loop when the one under it has changes
+  (`Savepoint::hasChanges`), and the handling block rolls back every
+  savepoint above its own. Measured with isql (2 rows left, and 1), and
+  in the comparison: `P_X_FORSP["1"]` sent 26 messages where the engine
+  sends 14.
+
+### Converted
+- `fire_crab_exe`: the savepoints the engine opens in a request, kept
+  as a stack (`Save`, `SaveKind`) - a `blr_block`'s, a
+  `blr_start_savepoint` statement's, a loop's when there are changes
+  under it, a trigger's request's (`EXE_start`). One that ends well is
+  released into the one under it; the block that handles an error rolls
+  back those above its own, a failing trigger its own. An error that
+  leaves a block no longer undoes there: the savepoint stays open for
+  whoever handles it, as the engine's does.
+- The state a savepoint goes back to is no longer a copy of the overlay
+  and the change list taken at every block and statement, but a journal
+  of what each write replaced.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_X_FORSP` (a loop ended by an error, with and without a write
+  before it) and `P_X_FORSP2` (the handler inside each turn, the error
+  in a statement that had written): 189 requests, 188 agree.
+
 ## 2026-12-15 — the page work of a request, replayed with what it undid
 
 ### Converted
