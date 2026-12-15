@@ -226,7 +226,9 @@ of built-in functions under a handler, EXTRACT, `||` over exact
 numbers, CASTs that round and CASTs that overflow, and a
 double divided by zero. `a_request_written_under_a_transaction_of_the_callers`
 writes one request's work under a transaction left active, made dead and
-committed, and has the engine read each. The first run
+committed, and has the engine read each; `qa/serve-real-exeprocwrite.sh`
+is the same route through the wire server, session by session against
+the engine. The first run
 of this test had three more refusals - procedures with `WHEN ANY DO` -
 and `blr_block` was converted from it; then the procedures that write.
 

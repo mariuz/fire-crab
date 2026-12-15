@@ -6653,6 +6653,34 @@ pub fn execute_writing_whole(file: &fire_crab_ods::Image, page_size: usize, requ
     Ok(Writing { sends, changes, generators, pages: PAGE_OPS.with(|g| g.take()) })
 }
 
+thread_local! {
+    /// set while a server's request runs: see [execute_writing_values]
+    static ANY_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [execute_writing_whole] with the arguments already typed - what the
+/// wire server binds.
+///
+/// Its page work is followed over a relation as it LIES - old versions
+/// behind its records, the stubs of deletes - where every head is a
+/// committed version ([ANY_LAYOUT]); the tools' entries follow only a
+/// relation with nothing to collect, where the file can be compared
+/// with the engine's page for page.
+pub fn execute_writing_values(file: &fire_crab_ods::Image, page_size: usize, request: &Request, args: &[Value]) -> Result<Writing, String> {
+    let prev = INCOMPARABLE.with(|f| f.replace(false));
+    let layout = ANY_LAYOUT.with(|a| a.replace(true));
+    let out = bind_and_execute_mode_inner(file, page_size, request, args, false);
+    ANY_LAYOUT.with(|a| a.set(layout));
+    let hit = INCOMPARABLE.with(|f| f.replace(prev));
+    let generators = GENERATORS.with(|g| g.take());
+    let pages = PAGE_OPS.with(|g| g.take());
+    if hit {
+        return Err("a comparison outside this executor".into());
+    }
+    let (sends, changes) = out?;
+    Ok(Writing { sends, changes, generators, pages })
+}
+
 /// The generators a request advanced ([execute_writing_generators]),
 /// written to their pages.
 pub fn apply_generators(file: &mut fire_crab_ods::Image, page_size: usize, generators: &[(i64, i64)]) -> Result<(), String> {
@@ -9163,6 +9191,13 @@ impl<'a> Exec<'a> {
             return s;
         }
         let s = TipChain::read(self.file, self.page_size).is_some_and(|tips| {
+            // A SERVER'S request ([execute_writing_values]) is not asked
+            // to lay the file as the engine would after collecting
+            // garbage - only to change the records it read: enough that
+            // every head is a committed version
+            if ANY_LAYOUT.with(|a| a.get()) {
+                return fire_crab_ods::dpm::heads_committed(self.file, self.page_size, rel, &tips);
+            }
             let seen = visible_rows_now(self.file, self.page_size, rel, &[], &tips).len();
             fire_crab_ods::dpm::plain_records(self.file, self.page_size, rel) == Some(seen)
         });
@@ -9185,6 +9220,9 @@ impl<'a> Exec<'a> {
         // the engine rewrites its own version in place
         let again = self.overlay.get(&rel).is_some_and(|w| w.contains_key(&recno));
         if !self.settled(rel) {
+            if std::env::var("FC_EXE_TRACE").is_ok() {
+                eprintln!("[exe] page work lost: relation {} is not settled", rel);
+            }
             self.placement_lost = true;
             return;
         }
@@ -9202,9 +9240,15 @@ impl<'a> Exec<'a> {
             })
         })();
         let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
-        match op {
-            Some(op) if op.run(scratch, page_size, 0, &mut self.place_hints).is_ok() => self.page_ops.push(op),
-            _ => self.placement_lost = true,
+        let ran = op.as_ref().map(|op| op.run(scratch, page_size, 0, &mut self.place_hints));
+        match (op, ran) {
+            (Some(op), Some(Ok(_))) => self.page_ops.push(op),
+            (_, ran) => {
+                if std::env::var("FC_EXE_TRACE").is_ok() {
+                    eprintln!("[exe] page work lost at record {} of relation {}: {:?}", recno, rel, ran.map(|r| r.err()));
+                }
+                self.placement_lost = true
+            }
         }
     }
 

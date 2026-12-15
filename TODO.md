@@ -293,15 +293,24 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] `fire_crab_exe`: CAST to an integer type from a DECFLOAT that does not fit, and to INT128,
             still say *integer overflow* - unprobed against the engine (the integer and scaled sources
             were, `P_CAST_OVF`).
-      - [ ] THE WIRE SERVER SERVING A WRITING PROCEDURE THROUGH THE EXECUTOR. In: `apply_writing_under`
-            (2026-12-15) - the page work under a transaction of the caller's. To do, the server's side
-            (`try_procedure_blr_at` parses read-only today and a writing body falls to the source
-            interpreter): run `execute_writing_whole` under `with_read_view(db.own_tx(),
-            db.view_snapshot())`, on the session's `work_copy()`, under `write_tx()`; what the
-            server keeps beside the pages for a statement of its own (row counts, the statement's
-            window, locks on the rows met, constraint and trigger bookkeeping it would otherwise do
-            itself) must be found first - and a request whose page work was not followed
-            (`pages: None`) stays the interpreter's. Generators are written at once either way.
+      - [ ] THE WIRE SERVER SERVING A WRITING PROCEDURE THROUGH THE EXECUTOR: a first slice is in
+            (2026-12-15, `try_procedure_blr_writing`, `qa/serve-real-exeprocwrite.sh`). Its edges, in
+            the order they cost answers:
+            1. A DEAD HEAD. A relation where some record heads in a dead (or active) transaction's
+               version is declined - and a rollback, or this server's undo of a failed statement,
+               leaves those. The engine backs the dead version out first (`VIO_backout`): the request
+               must emit a `PageOp::Backout` carrying the VISIBLE version's whole image (the one the
+               scan decoded, not the head's - a back version may be a delta) before its Modify /
+               Erase, and `IndexRefs` must take that version as the one behind (`replaced` reads the
+               head from the file today).
+            2. A transaction that HAS WRITTEN (or a savepoint / block open): a record the
+               transaction already changed must be rewritten in place (`PageOp::Rewrite`), which the
+               request decides from its own overlay only - it has to learn the head's transaction.
+            3. A body that suspends (EXECUTE PROCEDURE stops at the first row; SELECT FROM a writing
+               procedure is not routed at all), and generators (this server's generator cache).
+            4. What the server keeps beside the pages was NOT searched for exhaustively: record
+               counters (MON$), the statement's affected-row counts for `isc_info_sql_records`.
+               The sweep found no gate that minds.
       - [ ] `fire_crab_exe`: integers carry no WIDTH; arithmetic past BIGINT and a narrowing
             ASSIGNMENT or CAST ask the node's descriptor instead (2026-12-15). Still by the value
             alone: a call's arguments, a store's and a modify's fields (`coerce_num`'s other callers);

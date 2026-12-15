@@ -13,6 +13,56 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the wire server serves a writing procedure through the executor
+
+### Converted
+- `fcwire`: `EXECUTE PROCEDURE` of a body that WRITES runs through
+  `fire_crab_exe` (`try_procedure_blr_writing`), after the read-only
+  route declines and before the source interpreter: the request runs
+  against the image under the attachment's reader view
+  (`execute_writing_values`), its page work is replayed into the
+  statement's working copy under the transaction the statement reserves
+  (`apply_writing_under`), and the copy is installed - as every writing
+  statement of the server does with its own work. Bodies the source
+  interpreter refuses whole (*outside this server's PSQL surface* - a
+  loop of INSERTs, ROW_COUNT, nested handlers) are answered now.
+- A FIRST SLICE, and its edges are refusals, not guesses - anything
+  outside is the source path's as before, with nothing written:
+  the transaction has written nothing yet and no savepoint or block is
+  open; the body neither suspends nor draws a generator; every page
+  operation was followed; and every record of the relations written
+  HEADS in a committed version (`dpm::heads_committed`).
+- `fire_crab_exe::execute_writing_values`: the typed-argument entry. Its
+  page work is followed over a relation as it lies - old versions behind
+  the records, stubs of deletes - where the tools' entries still ask for
+  a relation with nothing to collect (their files are compared with the
+  engine's page for page).
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh` (13 checks): two files from one
+  script, the same sessions on the engine and through fire-crab -
+  committed; read back inside the transaction; a block undone under a
+  handler; a second procedure over what the others left; ROLLED BACK;
+  an unhandled error. Teeth: the log shows the executor served the five
+  calls that write. Both edges pinned. Then the engine reads the file
+  fire-crab wrote, and `gfix -v -full` is clean on it.
+
+### Fixed before it shipped
+- Sweep 59 caught the route answering a call it had written NOTHING
+  for (`serve-real-dblparam`, three cells): a body that only stores,
+  over a relation whose page work is not followed, yields a change with
+  no page operation and no "lost" mark (`Exec::place` returns None
+  there by design - the tools apply such a store another way). The
+  route declines a `Writing` with any store that was not placed; the
+  new gate pins it by name (cell 7 and its teeth).
+
+### Recorded
+- The largest edge: a relation holding the versions of a DEAD
+  transaction at the head of its records is declined - and this
+  server's own undo of a failed statement leaves exactly those, as a
+  rollback does. The engine backs such a version out before it writes
+  (TODO).
+
 ## 2026-12-15 — a request's work under the caller's transaction
 
 ### Added

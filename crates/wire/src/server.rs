@@ -129786,20 +129786,35 @@ fn try_procedure_blr_at(
     let Some(db) = database.as_ref() else {
         return BlrProcOutcome::Outside;
     };
-    let Ok(blr) = fire_crab_exe::procedure_blr(&db.bytes(), db.page_size, name) else {
+    let (blr, bound_args) = match proc_blr_prepare(db, name, args, lit_ok) {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let args = &bound_args[..];
+    let Ok(req) = fire_crab_exe::parse(&blr) else {
         return BlrProcOutcome::Outside;
     };
+    proc_blr_run(db, name, req, args, first_only)
+}
+
+/// A procedure's BLR and its arguments bound as the source path binds
+/// them - the head of [try_procedure_blr_at], shared with the writing
+/// route. `Err` is the outcome that ends the attempt.
+fn proc_blr_prepare(db: &Database, name: &str, args: &[Value], lit_ok: bool) -> Result<(Vec<u8>, Vec<Value>), BlrProcOutcome> {
+    let Ok(blr) = fire_crab_exe::procedure_blr(&db.bytes(), db.page_size, name) else {
+        return Err(BlrProcOutcome::Outside);
+    };
     if *db.meta_memo("blrcoll-proc", name, || blr_reads_collated_relation(db, &blr)) {
-        return BlrProcOutcome::Outside; // a COLLATION decides in there
+        return Err(BlrProcOutcome::Outside); // a COLLATION decides in there
     }
     if !lit_ok && blr_has_non_ascii_literal(&blr) {
-        return BlrProcOutcome::Outside;
+        return Err(BlrProcOutcome::Outside);
     }
     // THE SAME BINDING AS THE SOURCE PATH, or the two disagree about
     // one call: the truncation raise is typed, everything else falls
     // to the source interpreter to refuse in its own words
     let bound_args = match load_procedure(db, name) {
-        Some(meta) if body_declares_collated_slot(Some(db), &meta) => return BlrProcOutcome::Outside,
+        Some(meta) if body_declares_collated_slot(Some(db), &meta) => return Err(BlrProcOutcome::Outside),
         Some(meta) => {
             // fill omitted trailing defaults, then REQUIRE an exact arity -
             // bind_proc_args zips and would otherwise silently drop extra
@@ -129807,21 +129822,23 @@ fn try_procedure_blr_at(
             // mismatch falls to the source path, which answers the vector.
             let filled = with_proc_defaults(&meta, args, None);
             if filled.len() != meta.ins.len() {
-                return BlrProcOutcome::Outside;
+                return Err(BlrProcOutcome::Outside);
             }
             match bind_proc_args(name, &meta, &filled, args.len()) {
-                Ok(b) if text_not_ascii(&b, &meta.ins) => return BlrProcOutcome::Outside,
+                Ok(b) if text_not_ascii(&b, &meta.ins) => return Err(BlrProcOutcome::Outside),
                 Ok(b) => b,
-                Err(ProcErr { status: Some(ev), .. }) => return BlrProcOutcome::Runtime(ev),
-                Err(_) => return BlrProcOutcome::Outside,
+                Err(ProcErr { status: Some(ev), .. }) => return Err(BlrProcOutcome::Runtime(ev)),
+                Err(_) => return Err(BlrProcOutcome::Outside),
             }
         }
-        None => return BlrProcOutcome::Outside,
+        None => return Err(BlrProcOutcome::Outside),
     };
-    let args = &bound_args[..];
-    let Ok(req) = fire_crab_exe::parse(&blr) else {
-        return BlrProcOutcome::Outside;
-    };
+    Ok((blr, bound_args))
+}
+
+/// A parsed, read-only procedure request run and answered - the middle
+/// of [try_procedure_blr_at].
+fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[Value], first_only: bool) -> BlrProcOutcome {
     if fire_crab_exe::shape(&req).collated_cast {
         // an inline COLLATE: the executor compares bytes, the source
         // interpreter carries the collation (see Shape::collated_cast)
@@ -129863,6 +129880,13 @@ fn try_procedure_blr_at(
                 };
             }
         };
+    proc_blr_outcome(db, name, &req, sends)
+}
+
+/// What a procedure's request SENT, as the rows and the final output
+/// state the wire answers with - the tail of [try_procedure_blr_at],
+/// shared with the writing route.
+fn proc_blr_outcome(db: &Database, name: &str, req: &fire_crab_exe::Request, sends: Vec<(u8, Vec<Value>)>) -> BlrProcOutcome {
     // message 1: (value, null-flag) pairs + the EOF short; a row is
     // a send with EOF = 1, the EOF = 0 send carries the final state
     let Some(out_slots) =
@@ -129921,6 +129945,116 @@ fn try_procedure_blr_at(
         }
     }
     BlrProcOutcome::Rows(rows, finals)
+}
+
+/// A PROCEDURE THAT WRITES, through the BLR executor: the request runs
+/// against the image under this attachment's reader view, its page work
+/// is replayed into the statement's working copy under the transaction
+/// the statement reserves (`fire_crab_exe::apply_writing_under`), and
+/// the copy installed - what every writing statement of this server
+/// does with its own work. The engine's EXECUTE PROCEDURE, so far as
+/// this first slice takes it:
+///
+///   * the transaction HAS WRITTEN NOTHING YET and no undo window is
+///     open - a record this transaction already changed is rewritten in
+///     place by the engine, which the request's page work does not know
+///     to do across statements;
+///   * the body does not SUSPEND (EXECUTE PROCEDURE stops a selectable
+///     body at its first row, and what it wrote by then is another
+///     question) and draws no generator (this server's generator cache
+///     is not the executor's);
+///   * every page operation was followed (`pages`).
+///
+/// Anything else - and any error that is not one of the executor's
+/// typed runtime classes - is `Outside`: NOTHING was written, and the
+/// source interpreter runs the call as before.
+fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: &[Value]) -> BlrProcOutcome {
+    let Some(db) = database.as_mut() else {
+        return BlrProcOutcome::Outside;
+    };
+    // why the route was not taken, for the trace
+    let out = |why: &str| {
+        if trace_on() {
+            eprintln!("[srv] exe_proc_write declined {}: {}", name, why);
+        }
+        BlrProcOutcome::Outside
+    };
+    // (a statement's own window is open here and is transparent - its
+    // undo is dropping the working copy; what counts is an id anybody
+    // wrote under, and a window records are written under)
+    if db.tx.is_some() || db.owning_window().is_some() || db.windows.iter().any(|w| w.tx.is_some()) {
+        return out("the transaction has written, or a savepoint or a block is open");
+    }
+    let (blr, bound_args) = match proc_blr_prepare(db, name, args, false) {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let req = match fire_crab_exe::parse_writing(&blr) {
+        Ok(r) => r,
+        Err(e) => return out(&e),
+    };
+    if !req.writes || req.uses_generators || fire_crab_exe::shape(&req).collated_cast {
+        return out("not a writing request, or a generator, or a collated cast");
+    }
+    fire_crab_exe::set_session_zone(session_zone_id());
+    let image = db.bytes();
+    let page_size = db.page_size;
+    let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
+        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args)
+    });
+    let written = match written {
+        Ok(w) => w,
+        Err(e) => {
+            return match e.as_str() {
+                "integer divide by zero" => BlrProcOutcome::Runtime(EvalErr::DivideByZero),
+                "integer overflow" => BlrProcOutcome::Runtime(EvalErr::IntegerOverflow),
+                fire_crab_exe::INT128_NARROWED => BlrProcOutcome::Runtime(EvalErr::IntegerOverflowArith),
+                "numeric value is out of range" => BlrProcOutcome::Runtime(EvalErr::NumericOutOfRange),
+                _ => out(&e),
+            };
+        }
+    };
+    let Some(pages) = written.pages.as_ref().map(|p| p.len()) else {
+        return out("its page work was not followed");
+    };
+    if !written.generators.is_empty() {
+        return out("a generator drawn");
+    }
+    // A record the request stored WITHOUT a page operation (the relation
+    // was not one its page work is followed over): the operations are
+    // not all of what it did, and replaying them would lose the record
+    if written.changes.iter().any(|c| c.recno.is_none() && c.placed.is_none()) {
+        return out("a record stored that was not placed");
+    }
+    // (a procedure without outputs sends no message 1: nothing to decode)
+    let outcome = if req.messages.iter().any(|(n, s)| *n == 1 && s.len() >= 3) {
+        proc_blr_outcome(db, name, &req, written.sends.clone())
+    } else {
+        BlrProcOutcome::Rows(Vec::new(), Vec::new())
+    };
+    match &outcome {
+        BlrProcOutcome::Rows(rows, _) if rows.is_empty() => {}
+        _ => return out("a body that suspends, or outputs this route does not answer"),
+    }
+    if pages > 0 {
+        let (mut work, tx) = match db.work_copy_with_tx() {
+            Ok(w) => w,
+            // a read-only transaction or database, a writer in the way:
+            // the source path answers those in the engine's words
+            Err(e) => return out(&e),
+        };
+        if let Err(e) = fire_crab_exe::apply_writing_under(&mut work, page_size, &written, tx) {
+            // the copy is dropped: nothing was written, no id burned
+            return out(&e);
+        }
+        db.install_dirty(work);
+        db.adopt_tx(tx);
+        db.refresh_reader_view();
+    }
+    if trace_on() {
+        eprintln!("[srv] exe_proc_write served {}: {} page operation(s), {} change(s)", name, pages, written.changes.len());
+    }
+    outcome
 }
 
 /// Run a PLAIN FUNCTION through the BLR executor - the mirror of
@@ -142782,6 +142916,23 @@ fn after_auth(
                         }
                         BlrProcOutcome::Outside => {}
                     }
+                    // ...and a body that WRITES, through the executor too
+                    // where its first slice takes it
+                    match try_procedure_blr_writing(&mut database, &pname, &pargs) {
+                        BlrProcOutcome::Rows(_, finals) => {
+                            plan = std::rc::Rc::new(Plan::ProcCall { cols: pcols, values: finals });
+                            respond(&mut s, &mut enc, resp_tx)?;
+                            continue;
+                        }
+                        BlrProcOutcome::Runtime(e) => {
+                            let e = runtime_with_position(
+                                &mut database, &pname, &pargs, &ctx, e, true,
+                            );
+                            respond_eval_error(&mut s, &mut enc, &e)?;
+                            continue;
+                        }
+                        BlrProcOutcome::Outside => {}
+                    }
                     match run_procedure(&mut database, &pname, &pargs, &ctx, true) {
                         Ok((values, _rows)) => {
                             plan = std::rc::Rc::new(Plan::ProcCall { cols: pcols, values });
@@ -145439,7 +145590,25 @@ fn after_auth(
                         }
                         BlrProcOutcome::Outside => {}
                     }
-                    match run_procedure(&mut database, &pname, &pargs, &ctx, true) {
+                    // ...and a body that WRITES, through the executor too
+                    // where its first slice takes it
+                    // (its answer goes out as the source path's does, below)
+                    let wrote = match try_procedure_blr_writing(&mut database, &pname, &pargs) {
+                        BlrProcOutcome::Rows(_, finals) => Some(finals),
+                        BlrProcOutcome::Runtime(e) => {
+                            let e = runtime_with_position(
+                                &mut database, &pname, &pargs, &ctx, e, true,
+                            );
+                            respond_eval_error(&mut s, &mut enc, &e)?;
+                            continue;
+                        }
+                        BlrProcOutcome::Outside => None,
+                    };
+                    let ran = match wrote {
+                        Some(values) => Ok((values, Default::default())),
+                        None => run_procedure(&mut database, &pname, &pargs, &ctx, true),
+                    };
+                    match ran {
                         Ok((mut values, _rows)) => {
                             if std::env::var("FC_SRV_TRACE").is_ok() {
                                 eprintln!("[srv] op_execute2 {} -> {:?}", pname, values);

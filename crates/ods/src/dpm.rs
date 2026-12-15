@@ -1479,6 +1479,37 @@ pub fn plain_records(file: &Image, page_size: usize, rel: u16) -> Option<usize> 
     Some(n)
 }
 
+/// Whether every record of a relation HEADS in a committed version: no
+/// primary version on its pages was written by a transaction that is
+/// active, dead or in limbo. What is behind a head (back versions, the
+/// stubs of committed deletes, fragments, blobs) does not matter to a
+/// writer that changes the head it read - only that the head IS what a
+/// reader of committed data sees.
+pub fn heads_committed(file: &Image, page_size: usize, rel: u16, tips: &crate::tra::TipChain) -> bool {
+    for dp in crate::pointer::relation_data_pages(file, page_size, rel) {
+        let Some(p) = crate::page_at(file, page_size, dp) else { return false };
+        if p[0] != PageType::Data as u8 {
+            return false;
+        }
+        for i in 0..u16_at(p, 22) as usize {
+            let off = u16_at(p, DPG_RPT_OFFSET + i * 4) as usize;
+            if off == 0 {
+                continue;
+            }
+            let flags = u16_at(p, off + 10);
+            // a back version, a fragment, a blob: not a head
+            if flags & (2 | 4 | 16) != 0 {
+                continue;
+            }
+            // (a 64-bit transaction number - rhd_long_tranum - is not read here)
+            if flags & 1024 != 0 || tips.state(u64::from(u32_at(p, off))) != Some(crate::tip::TxState::Committed) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Where a record number lies: the data page of its sequence, and the line.
 pub fn page_of(file: &Image, page_size: usize, rel: u16, recno: u64) -> Option<(u32, u16)> {
     let per_dp = crate::format::max_recs_per_dp(page_size);
