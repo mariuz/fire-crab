@@ -582,6 +582,11 @@ pub enum Condition {
 /// two entries long. Any other error is not surfaced by a caller (it
 /// falls back to another route), so letting it through is safe.
 const CHECK_VIOLATED: &str = "check_constraint";
+/// The error of an INT128-TYPED value narrowed into an integer that
+/// cannot hold it - `isc_arith_except` + `isc_exception_integer_overflow`
+/// (`Int128::overflow`), where an INT64 one narrowed is *numeric value
+/// is out of range* and a sum past BIGINT the bare integer overflow.
+pub const INT128_NARROWED: &str = "integer overflow of an INT128 narrowed";
 const FLOAT_DIVIDE_BY_ZERO: &str = "arithmetic exception, numeric overflow, or string truncation -Floating-point divide by zero.  The code attempted to divide a floating-point value by zero.";
 
 pub fn is_runtime_error(e: &str) -> bool {
@@ -595,6 +600,9 @@ pub fn is_runtime_error(e: &str) -> bool {
         || e.starts_with("validation error for column ")
         || e.starts_with("Operation violates CHECK constraint ")
         || e.starts_with(FLOAT_DIVIDE_BY_ZERO)
+        // an INT128 value its target cannot hold (Int128::toInt64 /
+        // toInteger): isc_arith_except with the integer overflow
+        || e == INT128_NARROWED
         // what a built-in function is given that the engine answers with
         // a data exception (class 22): a negative count or pad length, a
         // DATEADD out of range. The text is this executor's, the error is
@@ -3676,6 +3684,11 @@ fn coerce_approx(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     }
 }
 
+/// [coerce_num]'s refusal of an INT128-backed value that does not fit:
+/// which error it is depends on the TYPE of what was narrowed, which an
+/// assignment looks up ([Exec::narrowing_error]) and no other caller.
+const NARROWED_UNKNOWN: &str = "a value past BIGINT narrowed into an integer - unconverted";
+
 fn coerce_num(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     let (raw, from) = match num_parts(&v) {
         Some(p) => p,
@@ -3703,7 +3716,7 @@ fn coerce_num(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
                 // product answered *numeric value is out of range*,
                 // P_MUL_WIDE). Which, this executor cannot tell: declined
                 if matches!(v, Value::Int128(..)) {
-                    return Err("a value past BIGINT narrowed into an integer - unconverted".into());
+                    return Err(NARROWED_UNKNOWN.into());
                 }
                 return Err("numeric value is out of range".into());
             }
@@ -6710,7 +6723,11 @@ impl<'a> Exec<'a> {
                 };
                 let v = coerce_bool(v, tslot.as_ref())?;
                 let v = coerce_approx(v, tslot.as_ref())?;
-                let v = coerce_num(v, tslot.as_ref())?;
+                let v = match coerce_num(v, tslot.as_ref()) {
+                    Ok(v) => v,
+                    Err(e) if e == "numeric value is out of range" || e == NARROWED_UNKNOWN => return Err(self.narrowing_error(from)),
+                    Err(e) => return Err(e),
+                };
                 let v = coerce_text(v, tslot.as_ref())?;
                 let v = coerce_temporal(v, tslot.as_ref())?;
                 match to {
@@ -8737,6 +8754,26 @@ impl<'a> Exec<'a> {
         let rel = resolve_relation(self.file, self.page_size, relation)
             .ok_or_else(|| format!("relation {} not found", relation))?;
         Ok((rel, recno, row))
+    }
+
+    /// The type of an expression where its VALUE does not say it - an
+    /// integer here carries no width. INT128 where a factor is a BIGINT
+    /// (DSC_multiply_result) or a term an INT128.
+    fn int128_typed(&self, e: &Expr) -> Option<bool> {
+        let d = expr_desc(self.file, self.page_size, &self.msg_slots, &self.var_slots, &self.frames, e)?;
+        Some(d.dtype == fire_crab_ods::format::dtype::INT128)
+    }
+
+    /// The error of a value its integer target cannot hold: the
+    /// conversion's *numeric value is out of range* - or, of an
+    /// INT128-typed one, the integer overflow under isc_arith_except
+    /// (`Int128::toInt64`). A type this executor cannot derive declines.
+    fn narrowing_error(&self, from: &Expr) -> String {
+        match self.int128_typed(from) {
+            Some(true) => INT128_NARROWED.into(),
+            Some(false) => "numeric value is out of range".into(),
+            None => NARROWED_UNKNOWN.into(),
+        }
     }
 
     /// A record of the overlay written, what it replaced kept.
@@ -11229,18 +11266,28 @@ impl<'a> Exec<'a> {
                 // overflow is the engine's error, not a silent widen.
                 if let (Value::Int(a), Value::Int(b)) = (&lv, &rv) {
                     let (a, b) = (*a, *b);
+                    // PAST BIGINT the node's TYPE decides: an INT128 node
+                    // (a BIGINT factor - DSC_multiply_result; an INT128
+                    // term) holds the value, an INT64 one is the engine's
+                    // integer overflow (a product of two INTEGERs cannot
+                    // get here). The type is looked up only then
+                    let wide = match *verb {
+                        blr::ADD => a.checked_add(b).is_none().then(|| a as i128 + b as i128),
+                        blr::SUBTRACT => a.checked_sub(b).is_none().then(|| a as i128 - b as i128),
+                        blr::MULTIPLY => a.checked_mul(b).is_none().then(|| a as i128 * b as i128),
+                        _ => None,
+                    };
+                    if let Some(wide) = wide {
+                        return match self.int128_typed(e) {
+                            Some(true) => Ok(Value::Int128(wide, 0)),
+                            Some(false) => Err("integer overflow".into()),
+                            None => Err("arithmetic past BIGINT of a type not derived - unconverted".into()),
+                        };
+                    }
                     Value::Int(match *verb {
                         blr::ADD => a.checked_add(b).ok_or("integer overflow")?,
                         blr::SUBTRACT => a.checked_sub(b).ok_or("integer overflow")?,
-                        // A product past BIGINT is NOT the engine's integer
-                        // overflow: a BIGINT factor makes the node an INT128
-                        // one (ArithmeticNode::multiply2, FLAG_INT128), and
-                        // the product is a value - 1.6e19 to a DOUBLE, or
-                        // divided back into range - until something narrows
-                        // it, which is another error again (Int128::toInt64).
-                        // This executor's integers carry no width to tell
-                        // by, so it declines (P_MUL_WIDE, 2026-12-15)
-                        blr::MULTIPLY => a.checked_mul(b).ok_or("a product past BIGINT (the engine's INT128) - unconverted")?,
+                        blr::MULTIPLY => a.checked_mul(b).ok_or("integer overflow")?,
                         // integer division truncates toward zero; zero
                         // divisor is the engine's runtime error
                         blr::DIVIDE => {

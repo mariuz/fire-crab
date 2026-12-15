@@ -129853,6 +129853,9 @@ fn try_procedure_blr_at(
                     "integer overflow" => {
                         BlrProcOutcome::Runtime(EvalErr::IntegerOverflow)
                     }
+                    fire_crab_exe::INT128_NARROWED => {
+                        BlrProcOutcome::Runtime(EvalErr::IntegerOverflowArith)
+                    }
                     "numeric value is out of range" => {
                         BlrProcOutcome::Runtime(EvalErr::NumericOutOfRange)
                     }
@@ -129995,6 +129998,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
             return match e.as_str() {
                 "integer divide by zero" => FnBlrOutcome::Runtime(EvalErr::DivideByZero),
                 "integer overflow" => FnBlrOutcome::Runtime(EvalErr::IntegerOverflow),
+                fire_crab_exe::INT128_NARROWED => FnBlrOutcome::Runtime(EvalErr::IntegerOverflowArith),
                 "numeric value is out of range" => {
                     FnBlrOutcome::Runtime(EvalErr::NumericOutOfRange)
                 }

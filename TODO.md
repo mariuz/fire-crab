@@ -191,6 +191,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             (up to three times, printing a NOTE) when it refuses; fire-crab's answer is never asked
             twice. Open: WHICH gate of the sweep makes the engine refuse its own employee.fdb, and
             whether the cut-short answer of sweep 47 is the test client's reading (`fcsvc`).
+      - [ ] `fire-crab-cxx --test live`: ONCE (2026-12-15) cargo printed *test failed* AFTER `test
+            result: ok. 1 passed` for `the_engines_executor_...` - the process ended badly after its
+            tests had passed (the linked engine's shutdown, presumably; the output was filtered and the
+            signal not kept). Three runs right after ended with rc=0. Keep the whole output next time.
       - [ ] a GTT's rows are still in the shared file, deleted when the LAST attachment detaches: two
             attachments at once see each other's committed PRESERVE ROWS, and a server killed mid-session
             leaves them. They want to be the attachment's own (the engine's `rel_instance_id` pages).
@@ -289,14 +293,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] `fire_crab_exe`: CAST to an integer type from a DECFLOAT that does not fit, and to INT128,
             still say *integer overflow* - unprobed against the engine (the integer and scaled sources
             were, `P_CAST_OVF`).
-      - [ ] `fire_crab_exe`: integers carry no WIDTH. A product past BIGINT is declined (2026-12-15)
-            because the engine's answer depends on the operands' types: INT128 arithmetic where a
-            factor is a BIGINT (a value; narrowed past range it is `isc_arith_except` +
-            `isc_exception_integer_overflow`, `Int128::toInt64`), the INT64 path's bare integer
-            overflow otherwise. Seen and NOT explained: `R = A * B` (BIGINT * INTEGER, 1.2e19) into a
-            BIGINT answers *numeric value is out of range*, where `A * B * B` (1.6e28) answers the
-            INT128 narrowing's error. Converting it wants the node's descriptor at evaluation
-            (`arith_desc` has it at the parse).
+      - [ ] `fire_crab_exe`: integers carry no WIDTH; arithmetic past BIGINT and a narrowing
+            ASSIGNMENT ask the node's descriptor instead (2026-12-15). Still by the value alone: a CAST
+            of an INT128-typed value that fits BIGINT but not its target (`CAST(A * B AS INTEGER)` -
+            *numeric value is out of range* here, the INT128 narrowing's error in the engine), a call's
+            arguments, a store's fields. And an INT128 assigned to a DOUBLE is declined
+            (`Int128::toDouble` sums its words in doubles; not shown to round as a cast does).
       - [ ] `fire_crab_exe`: a number assigned to text that does NOT fit, and a double or a temporal
             assigned to text, are declined (an exact number that fits is converted, 2026-12-15): the
             engine's string truncation vector names both lengths.

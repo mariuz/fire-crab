@@ -13,6 +13,35 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — INT128 arithmetic by the node's type
+
+### Converted
+- `fire_crab_exe`: arithmetic past BIGINT asks the node's TYPE (its
+  descriptor, derived only when an i64 operation overflows): an INT128
+  node - a BIGINT factor (`DSC_multiply_result`), an INT128 term - holds
+  the value, as the engine's `Int128` does; an INT64 one is the bare
+  integer overflow. The product past BIGINT, declined since this
+  morning, is computed.
+- An assignment that narrows asks the same: an INT128-TYPED value its
+  integer target cannot hold - past BIGINT, or `I = A * B` of a BIGINT
+  and an INTEGER that merely leaves INTEGER - is `isc_arith_except` +
+  integer overflow (`Int128::toInt64` / `toInteger`), a new runtime
+  class (`INT128_NARROWED`) a handler catches and the wire server maps
+  to the vector it already had (`EvalErr::IntegerOverflowArith`); an
+  INT64-typed one stays *numeric value is out of range*.
+
+### Corrected
+- The "unexplained" *numeric value is out of range* of a BIGINT *
+  INTEGER product recorded this morning was the TEST's: its second
+  argument did not fit the INTEGER parameter. The engine's source and
+  its answers agree.
+
+### Tests
+- `P_MUL_WIDE` (eleven runs: products held and divided back, sums and
+  differences over them, narrowed into BIGINT and into INTEGER),
+  `P_ARITH_ERR`, `P_NUM_TEXT`: 247 requests, 243 agree, 4 refused, 55
+  in the error both raise.
+
 ## 2026-12-15 — a number assigned to text
 
 ### Converted
