@@ -5457,6 +5457,11 @@ pub enum PageOp {
     /// an undone change or erase: `VIO_backout` to the version behind,
     /// whose data is `image`
     Backout { rel: u16, recno: u64, image: Vec<u8> },
+    /// BEFORE A WRITE, the version of a DEAD transaction at the record's
+    /// head backed out (`VIO_chase_record_version` meeting `tra_dead`:
+    /// `VIO_backout`) to the version behind it - the one the request
+    /// read - whose data is `image`
+    Clear { rel: u16, recno: u64, image: Vec<u8> },
     /// an undone change of a record the request had written before: the
     /// savepoint's undo data written back (`VIO_update_in_place`)
     Restore { rel: u16, recno: u64, format_no: u8, image: Option<Vec<u8>> },
@@ -5550,7 +5555,7 @@ impl PageOp {
                 let (page, line) = at(file, *rel, *recno)?;
                 dpm::delete_version(file, page_size, *rel, page, line, hints.entry(*rel).or_default())?;
             }
-            PageOp::Backout { rel, recno, image } => {
+            PageOp::Backout { rel, recno, image } | PageOp::Clear { rel, recno, image } => {
                 let (page, line) = at(file, *rel, *recno)?;
                 dpm::backout(file, page_size, *rel, page, line, image, hints.entry(*rel).or_default())?;
             }
@@ -5671,6 +5676,12 @@ struct IndexRefs<'a> {
     levels: Vec<std::collections::BTreeMap<u16, VerbAction>>,
     /// (relation, index, key, record) -> entries put in less taken out
     count: std::collections::BTreeMap<(u16, usize, Vec<u8>, u64), i64>,
+    /// the records whose dead head was backed out first ([PageOp::Clear]):
+    /// the version behind the record's first write is THIS one, not the
+    /// one at its line in the file. (The dead version's own entries are
+    /// left in the index, as a rollback leaves them: an entry more than
+    /// the versions account for is what the index allows.)
+    cleared: std::collections::HashMap<(u16, u64), Vec<Value>>,
 }
 
 /// `VerbAction`: what one savepoint knows of one relation.
@@ -5690,6 +5701,7 @@ impl<'a> IndexRefs<'a> {
             behind: Default::default(),
             levels: vec![Default::default()],
             count: Default::default(),
+            cleared: Default::default(),
         }
     }
 
@@ -5846,6 +5858,12 @@ impl<'a> IndexRefs<'a> {
             }
             // the undoing is the rollback's, and followed there
             PageOp::Delete { .. } | PageOp::Backout { .. } | PageOp::Restore { .. } => {}
+            PageOp::Clear { rel, recno, image } => {
+                if self.indexed(*rel)? {
+                    let row = format::decode_record(image, &self.shapes[rel].0);
+                    self.cleared.insert((*rel, *recno), row);
+                }
+            }
             PageOp::Store { rel, recno, image, .. } => {
                 if !self.indexed(*rel)? {
                     return Ok(());
@@ -5892,6 +5910,10 @@ impl<'a> IndexRefs<'a> {
         use fire_crab_ods::{dpm, format};
         if let Some(row) = self.current.get(&(rel, recno)) {
             return Ok((true, row.clone()));
+        }
+        if let Some(row) = self.cleared.get(&(rel, recno)) {
+            self.behind.insert((rel, recno), Some(row.clone()));
+            return Ok((false, Some(row.clone())));
         }
         let old = dpm::page_of(self.file, self.page_size, rel, recno)
             .and_then(|(page, line)| dpm::whole_image(self.file, self.page_size, rel, page, line))
@@ -6293,6 +6315,9 @@ struct Exec<'a> {
     scratch: Option<fire_crab_ods::Image>,
     place_hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints>,
     placeable: std::collections::HashMap<u16, bool>,
+    /// the records whose dead head the request backed out before writing
+    /// ([PageOp::Clear]), and the data of the version they went back to
+    cleared: std::collections::HashMap<(u16, u64), Vec<u8>>,
     placement_lost: bool,
     /// everything done to that copy, in order ([PageOp])
     page_ops: Vec<PageOp>,
@@ -6586,6 +6611,7 @@ fn bind_and_execute_mode_inner(
         scratch: None,
         place_hints: Default::default(),
         placeable: Default::default(),
+        cleared: Default::default(),
         placement_lost: false,
         page_ops: Vec::new(),
         journal: Vec::new(),
@@ -8965,9 +8991,13 @@ impl<'a> Exec<'a> {
                     use fire_crab_ods::{dpm, format};
                     let op = match what {
                         Undo::Delete => Some(PageOp::Delete { rel, recno }),
-                        Undo::Backout => dpm::page_of(file, page_size, rel, recno)
-                            .and_then(|(p, l)| dpm::whole_image(file, page_size, rel, p, l))
-                            .map(|image| PageOp::Backout { rel, recno, image }),
+                        Undo::Backout => match self.cleared.get(&(rel, recno)) {
+                            // (a dead head was backed out first: THAT
+                            // version is behind, not the file's line)
+                            Some(image) => Some(image.clone()),
+                            None => dpm::page_of(file, page_size, rel, recno).and_then(|(p, l)| dpm::whole_image(file, page_size, rel, p, l)),
+                        }
+                        .map(|image| PageOp::Backout { rel, recno, image }),
                         Undo::Rewrite(row) => format::relation_formats(file, page_size, rel).into_iter().max_by_key(|(n, _)| *n).and_then(|(format_no, descs)| {
                             let image = match row {
                                 Some(row) => Some(format::encode_record(&descs, row)?),
@@ -9193,16 +9223,88 @@ impl<'a> Exec<'a> {
         let s = TipChain::read(self.file, self.page_size).is_some_and(|tips| {
             // A SERVER'S request ([execute_writing_values]) is not asked
             // to lay the file as the engine would after collecting
-            // garbage - only to change the records it read: enough that
-            // every head is a committed version
+            // garbage - only to change the records it read, and each of
+            // those is looked at as it is written ([Exec::head_for_write])
             if ANY_LAYOUT.with(|a| a.get()) {
-                return fire_crab_ods::dpm::heads_committed(self.file, self.page_size, rel, &tips);
+                return true;
             }
             let seen = visible_rows_now(self.file, self.page_size, rel, &[], &tips).len();
             fire_crab_ods::dpm::plain_records(self.file, self.page_size, rel) == Some(seen)
         });
         self.placeable.insert(rel, s);
         s
+    }
+
+    /// WHAT IS AT A RECORD'S HEAD when a server's request first writes it.
+    /// Nothing to do: the committed version the request read - written
+    /// over as it is. Or the versions of DEAD transactions over it (a
+    /// rollback's, a failed statement's - and one over another, where a
+    /// writer wrote over a dead version without backing it out): the
+    /// engine backs a dead version out before it writes, and what is
+    /// answered is the data of each version the record goes back to in
+    /// turn, the last of them the one the request read ([PageOp::Clear]).
+    /// Anything else is not this route's: an ACTIVE or limbo head
+    /// (another writer - a wait, or a conflict), a committed head the
+    /// reader's SNAPSHOT does not see (the engine's update conflict).
+    fn head_for_write(&self, rel: u16, recno: u64) -> Result<Vec<Vec<u8>>, String> {
+        use fire_crab_ods::{dpm, tip::TxState, tra};
+        let record = |page: u32, line: u16| {
+            fire_crab_ods::page_at(self.file, self.page_size, page)
+                .and_then(fire_crab_ods::data::DataPage::decode)
+                .and_then(|dp| dp.record(line))
+        };
+        let (page, line) = dpm::page_of(self.file, self.page_size, rel, recno).ok_or("its line is not found")?;
+        let head = record(page, line).ok_or("its line is empty")?;
+        let tips = TipChain::read(self.file, self.page_size).ok_or("no transaction inventory")?;
+        let (own, snap) = READ_AS.with(|r| r.borrow().clone()).unwrap_or((tra::OwnTx::none(), None));
+        let seen = tra::visible_version_2pc(self.file, self.page_size, &head, &tips, &own, false, snap.as_ref())
+            .ok()
+            .flatten()
+            .ok_or("no version of it is the reader's")?;
+        if seen.walked == 0 {
+            return match tips.state(head.transaction) {
+                Some(TxState::Committed) => Ok(Vec::new()),
+                _ if head.transaction == 0 => Ok(Vec::new()),
+                _ => Err("its head is another transaction's, not ended".into()),
+            };
+        }
+        if seen.walked > 8 {
+            return Err("more versions over the one read than are followed".into());
+        }
+        // every version over the one read: a dead transaction's
+        let mut over = vec![head.transaction];
+        let mut at = (head.back_page, head.back_line);
+        for _ in 1..seen.walked {
+            let r = record(at.0, at.1).ok_or("a version behind its head is not read")?;
+            over.push(r.transaction);
+            at = (r.back_page, r.back_line);
+        }
+        for (i, tx) in over.iter().enumerate() {
+            match tips.state(*tx) {
+                Some(TxState::Dead) if !over[..i].contains(tx) => {}
+                Some(TxState::Dead) => return Err("a dead transaction's versions, one over another".into()),
+                Some(TxState::Committed) => return Err("a committed version the reader's snapshot does not see".into()),
+                _ => return Err("a version over the one read is another transaction's, not ended".into()),
+            }
+        }
+        // the data of each version the record goes back to: the dead ones
+        // under the head (read as their own transaction reads), then the
+        // one the request read
+        let mut images = Vec::new();
+        for (i, tx) in over.iter().enumerate().skip(1) {
+            let v = tra::visible_version_2pc(self.file, self.page_size, &head, &tips, &tra::OwnTx::one(*tx), false, None)
+                .ok()
+                .flatten()
+                .filter(|v| v.walked as usize == i && v.txn == *tx)
+                .ok_or("a dead version behind its head is not read whole")?;
+            let mut image = v.image;
+            dpm::trim_to_format(self.file, self.page_size, rel, v.format, &mut image);
+            images.push(image);
+        }
+        let mut image = seen.image;
+        dpm::trim_to_format(self.file, self.page_size, rel, seen.format, &mut image);
+        images.push(image);
+        Ok(images)
     }
 
     /// A changed or an erased record, done in the private copy too
@@ -9225,6 +9327,36 @@ impl<'a> Exec<'a> {
             }
             self.placement_lost = true;
             return;
+        }
+        // a server's request, at a record's first write: the head must be
+        // the version the request read - or a dead one over it, backed
+        // out first
+        if !again && ANY_LAYOUT.with(|a| a.get()) && !self.cleared.contains_key(&(rel, recno)) {
+            match self.head_for_write(rel, recno) {
+                Ok(images) => {
+                    for image in images {
+                        let op = PageOp::Clear { rel, recno, image: image.clone() };
+                        let page_size = self.page_size;
+                        let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
+                        if let Err(e) = op.run(scratch, page_size, 0, &mut self.place_hints) {
+                            if std::env::var("FC_EXE_TRACE").is_ok() {
+                                eprintln!("[exe] page work lost backing record {} of relation {} out: {}", recno, rel, e);
+                            }
+                            self.placement_lost = true;
+                            return;
+                        }
+                        self.page_ops.push(op);
+                        self.cleared.insert((rel, recno), image);
+                    }
+                }
+                Err(why) => {
+                    if std::env::var("FC_EXE_TRACE").is_ok() {
+                        eprintln!("[exe] page work lost at record {} of relation {}: {}", recno, rel, why);
+                    }
+                    self.placement_lost = true;
+                    return;
+                }
+            }
         }
         let page_size = self.page_size;
         let op = (|| {

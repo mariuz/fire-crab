@@ -296,13 +296,13 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] THE WIRE SERVER SERVING A WRITING PROCEDURE THROUGH THE EXECUTOR: a first slice is in
             (2026-12-15, `try_procedure_blr_writing`, `qa/serve-real-exeprocwrite.sh`). Its edges, in
             the order they cost answers:
-            1. A DEAD HEAD. A relation where some record heads in a dead (or active) transaction's
-               version is declined - and a rollback, or this server's undo of a failed statement,
-               leaves those. The engine backs the dead version out first (`VIO_backout`): the request
-               must emit a `PageOp::Backout` carrying the VISIBLE version's whole image (the one the
-               scan decoded, not the head's - a back version may be a delta) before its Modify /
-               Erase, and `IndexRefs` must take that version as the one behind (`replaced` reads the
-               head from the file today).
+            1. ~~A DEAD HEAD~~ - done 2026-12-15 (`PageOp::Clear`, `Exec::head_for_write`). Left of
+               it: a dead DELETED stub in the middle of stacked dead versions, more than eight
+               versions over the one read, and one dead transaction's versions one over another are
+               declined; the dead versions' index entries are not taken out (the engine's
+               `VIO_backout` does); an update conflict (a committed head the snapshot does not see,
+               an active head) is declined to the source path, which refuses these bodies - the
+               engine's conflict error is not answered.
             2. A transaction that HAS WRITTEN (or a savepoint / block open): a record the
                transaction already changed must be rewritten in place (`PageOp::Rewrite`), which the
                request decides from its own overlay only - it has to learn the head's transaction.

@@ -18,8 +18,10 @@
 #   * read back INSIDE the transaction, before the commit;
 #   * a block the body undoes (an error caught two blocks out);
 #   * an error nobody catches - the engine's words, nothing left behind;
+#   * over what the rollback left: the dead versions backed out first
+#     (PageOp::Clear), as the engine does;
 #   * and the slice's edges, pinned: a transaction that has written, a
-#     table still holding a rolled-back transaction's versions.
+#     record committed after the reader's snapshot began.
 #
 # Then the ENGINE reads the file fire-crab wrote, and validates it.
 #
@@ -106,7 +108,7 @@ EOF
 cp "$DBE" "$DBF"
 chmod 666 "$DBE" "$DBF"
 
-FC_SRV_TRACE=1 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >"$LOG" 2>&1 &
+FC_SRV_TRACE=1 FC_EXE_TRACE=1 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >"$LOG" 2>&1 &
 srv=$!
 trap 'kill $srv 2>/dev/null; rm -f "$DBE" "$DBF"' EXIT
 i=0; while [ $i -lt 20 ]; do
@@ -166,32 +168,39 @@ $STATE
 COMMIT;
 $STATE"
 
-# A STORE ALONE over the dead versions 5 left: the executor's page work
-# is not followed there, and it must DECLINE - not answer with nothing
-# written (it did: sweep 59, serve-real-dblparam). The source path stores.
-d0=$(grep -ac "exe_proc_write declined P_INS: a record stored that was not placed" "$LOG")
-both "7 a store alone, over a rolled-back transaction's versions" "EXECUTE PROCEDURE P_INS(70001, 2.5);
+# OVER A ROLLED-BACK TRANSACTION'S VERSIONS (5 left them at the head of
+# its records, updated and deleted): the engine backs a dead version
+# out before it writes, and so does the request (PageOp::Clear)
+c0=$(grep -a "exe_proc_write served" "$LOG" | grep -avc " 0 dead version")
+both "7 a store alone, over what the rollback left" "EXECUTE PROCEDURE P_INS(70001, 2.5);
 SELECT ID, K, S FROM W WHERE ID = 70001;
 COMMIT;
 SELECT ID, K, S FROM W WHERE ID = 70001;"
-d1=$(grep -ac "exe_proc_write declined P_INS: a record stored that was not placed" "$LOG")
+both "8 updates and deletes over the dead versions, committed" "EXECUTE PROCEDURE P_UPD(5);
+$STATE
+COMMIT;
+$STATE"
+both "9 the same, with a block undone over them, then rolled back again" "EXECUTE PROCEDURE P_ERR(4);
+$STATE
+ROLLBACK;
+$STATE"
+both "10 and once more over those, committed" "EXECUTE PROCEDURE P_OUT(9);
+COMMIT;
+$STATE"
+c1=$(grep -a "exe_proc_write served" "$LOG" | grep -avc " 0 dead version")
+after2=$(served)
 ran=$((ran + 1))
-if [ "$d1" -gt "$d0" ]; then echo "OK   teeth: that store was declined by the executor's route, by name"
-else echo "DIFF teeth: the store of 7 was not declined as 'not placed'"; grep -a "exe_proc_write.*P_INS" "$LOG" | tail -3 | sed 's/^/     /'; fail=1; fi
-
-# TEETH: the executor served every call of 1-5
-ran=$((ran + 1))
-if [ $((after - before)) -eq 5 ]; then
-    echo "OK   teeth: the executor served the 5 calls that write (1 - 5)"
+if [ $((after2 - before)) -eq 9 ] && [ $((c1 - c0)) -ge 2 ]; then
+    echo "OK   teeth: the executor served all 9 calls that write, $((c1 - c0)) of them backing dead versions out"
 else
-    echo "DIFF teeth: the executor served $((after - before)) calls, 5 expected"
+    echo "DIFF teeth: served $((after2 - before)) of 9, $((c1 - c0)) backing dead versions out (2 or more expected)"
     grep -a "exe_proc_write" "$LOG" | tail -8 | sed 's/^/     /'
     fail=1
 fi
 
-# THE SLICE'S EDGES, pinned - on fire-crab alone, and each leaves nothing.
-# Outside them the call is the source interpreter's, which does not run
-# these bodies: the client is refused, as it was before this route.
+# THE SLICE'S EDGE, pinned - on fire-crab alone, and it leaves nothing.
+# Outside it the call is the source interpreter's, which does not run
+# this body: the client is refused, as it was before this route.
 edge() { # <label> <session> <why, in the log>
     local fc n0 n1
     n0=$(grep -ac "exe_proc_write declined.*$3" "$LOG")
@@ -205,15 +214,36 @@ $2")
         echo "DIFF edge: $1 - expected a refusal for '$3'"; echo "     fc: $(printf '%s' "$fc" | cut -c1-200)"; fail=1
     fi
 }
-# (5 left the versions of a dead transaction at the head of its records -
-# and so does any statement of this server that failed and was undone:
-# the engine backs those out before it writes, and PageOp::Backout is
-# not asked for that yet. The largest edge of the slice.)
-edge "a table with a rolled-back transaction's versions" "EXECUTE PROCEDURE P_UPD(19);
-ROLLBACK;" "its page work was not followed"
 edge "a transaction that has written" "INSERT INTO LG VALUES (0, 'own');
 EXECUTE PROCEDURE P_OUT(1);
 ROLLBACK;" "the transaction has written"
+
+# A RECORD COMMITTED UNDER THE READER'S FEET: a snapshot transaction
+# that has read, another session committing a change to a record, and
+# the procedure then writing that record. The engine raises an update
+# conflict; the request - which read the OLDER version, its snapshot's -
+# must not write over the newer one. It declines, by name.
+s0=$(grep -ac "\[exe\] page work lost.*snapshot does not see" "$LOG")
+F="$D/fc-exeprocwrite-$PORT.fifo"; rm -f "$F"; mkfifo "$F"
+"$ISQL" -q -b -user "$U" -pas "$P" "127.0.0.1/$PORT:$DBF" <"$F" >"$F.out" 2>&1 &
+ipid=$!
+exec 3>"$F"
+printf 'SET HEADING OFF;\nSELECT COUNT(*) FROM LG;\n' >&3
+sleep 1
+run "127.0.0.1/$PORT:$DBF" "UPDATE W SET K = K + 1 WHERE ID = 2; COMMIT;" >/dev/null
+printf 'EXECUTE PROCEDURE P_OUT(1);\nROLLBACK;\nQUIT;\n' >&3
+exec 3>&-
+wait $ipid 2>/dev/null
+s1=$(grep -ac "\[exe\] page work lost.*snapshot does not see" "$LOG")
+ran=$((ran + 1))
+if [ "$s1" -gt "$s0" ] && grep -q "Statement failed" "$F.out"; then
+    echo "OK   edge: a record committed after the snapshot began is not written over - declined"
+else
+    echo "DIFF edge: the snapshot's reader was not declined ($s0 -> $s1)"; tr '\n' '|' <"$F.out" | cut -c1-300; echo; fail=1
+fi
+rm -f "$F" "$F.out"
+# (the engine's file takes the same committed change, for the last read)
+run "$DBE" "UPDATE W SET K = K + 1 WHERE ID = 2; COMMIT;" >/dev/null
 
 # THE ENGINE READS WHAT FIRE-CRAB WROTE: the server stops, and the
 # engine opens its file

@@ -13,6 +13,38 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a dead version backed out before a write
+
+### Converted
+- `PageOp::Clear`: at a record's first write, a server's request looks
+  at what is at its head (`Exec::head_for_write`). The versions of DEAD
+  transactions over the version it read - a rollback's, a failed
+  statement's, and one over another where this server's source path
+  wrote over a dead version - are backed out first, one by one
+  (`dpm::backout`), as the engine does on meeting `tra_dead`
+  (`VIO_chase_record_version` -> `VIO_backout`). The index bookkeeping
+  (`IndexRefs`) and a savepoint's undo take the version backed out TO
+  as the one behind the record. The dead versions' index entries stay,
+  as a rollback leaves them.
+- With that the relation-wide condition of the first slice (every head
+  committed) is gone: a table that has seen a rollback is served.
+
+### Fixed
+- A HOLE IN THE FIRST SLICE (6728db8): a SNAPSHOT transaction that had
+  read, a record another session then committed a change to, and the
+  procedure writing that record - the request read its snapshot's older
+  version and would have written over the newer one (the engine raises
+  an update conflict). `head_for_write` declines a committed head the
+  reader does not see; the gate pins it with two sessions.
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh`, 15 checks now: after the rollback,
+  a store alone, updates and deletes over the dead versions, a block
+  undone over them and rolled back again, and once more over those -
+  each the engine's answer. Teeth: nine calls served, two or more
+  backing dead versions out. The engine reads fire-crab's file;
+  `gfix -v -full` clean.
+
 ## 2026-12-15 — the wire server serves a writing procedure through the executor
 
 ### Converted

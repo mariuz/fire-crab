@@ -130052,7 +130052,14 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
         db.refresh_reader_view();
     }
     if trace_on() {
-        eprintln!("[srv] exe_proc_write served {}: {} page operation(s), {} change(s)", name, pages, written.changes.len());
+        let cleared = written.pages.iter().flatten().filter(|op| matches!(op, fire_crab_exe::PageOp::Clear { .. })).count();
+        eprintln!(
+            "[srv] exe_proc_write served {}: {} page operation(s), {} dead version(s) backed out, {} change(s)",
+            name,
+            pages,
+            cleared,
+            written.changes.len()
+        );
     }
     outcome
 }
