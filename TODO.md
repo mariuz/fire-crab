@@ -277,8 +277,19 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             are only ever low / high ends and can be left out.
       - [ ] `fire_crab_exe`: the errors worded *...: the engine's 22nnn* (a negative pad length or count, a
             DATEADD out of range, MOD by zero) are caught by a handler now, but an UNHANDLED one still
-            carries this executor's text, not the engine's message; and `blr_extract` (EXTRACT) is not
-            converted in the executor at all (*value verb 159*).
+            carries this executor's text, not the engine's message.
+      - [ ] `fire_crab_exe`: EXTRACT is converted for DATE / TIME / TIMESTAMP (2026-12-15); open are the
+            time zone parts, a value WITH a time zone, and a part the value has not (the engine's
+            `isc_invalid_extractpart_date` / `_time`, which a handler would catch - a refusal here).
+      - [ ] `fire_crab_exe`: `||` over a SCALED number, a double or a temporal (`EXTRACT(SECOND ..) ||
+            '/'`; an integer IS converted) answers *concatenation over a non-text value* - worded as an
+            error, not as a refusal, where the engine concatenates the value's text: the comparison
+            shows it as a DIFFERENCE. Convert (the engine's `ConcatenateNode` casts each side to text;
+            a scaled integer's text is `integer_to_text` of cvt.cpp) or at least refuse.
+      - [ ] `tests/live.rs`: a DATE / TIME / TIMESTAMP INPUT parameter reaches the Rust executor as the
+            text it was given (`Value::Text`), where the engine's message holds the temporal - a function
+            that looks at the value's kind (EXTRACT) refuses it until it is assigned to a variable. Find
+            whether this is the test's way of filling the message or the executor's reading of it.
       - [ ] `fire_crab_exe::apply_changes` (the writer without the page work) still writes the entries
             of the state a record ends in, not the engine's reference counts (`IndexRefs`, which
             `apply_writing` follows); and `IndexRefs` knows a trigger's savepoint but no called

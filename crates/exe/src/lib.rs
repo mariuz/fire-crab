@@ -1130,6 +1130,16 @@ impl<'a> P<'a> {
                 }
                 Ok(Expr::Function(pkg, name, args))
             }
+            159 => {
+                // blr_extract: the part's code, then the temporal. Carried
+                // as a system function of two arguments, the part a literal
+                let part = self.u8()?;
+                if !matches!(part, 0..=9 | 13) {
+                    return Err("EXTRACT of a time zone part unconverted".into());
+                }
+                let arg = self.expr()?;
+                Ok(Expr::SysFn("EXTRACT".into(), vec![Expr::Literal(Value::Int(part as i64)), arg]))
+            }
             186 => {
                 // blr_sys_function: counted name, counted arguments
                 let name = self.counted_name()?;
@@ -2250,6 +2260,55 @@ fn sf_datediff(part: u8, a: &Value, b: &Value) -> Result<Value, String> {
     })
 }
 
+/// EXTRACT (`ExtractNode::execute`): a SMALLINT, but SECOND - an INTEGER
+/// scaled by four, the seconds with their fraction - and MILLISECOND -
+/// the fraction alone, scaled by one. WEEKDAY counts from Sunday = 0,
+/// YEARDAY from 0, WEEK is ISO 8601's (the week of the date's
+/// Thursday). The time zone parts, and a value with a time zone, are
+/// not converted.
+fn sf_extract(part: &Value, v: &Value) -> Result<Value, String> {
+    let Value::Int(part) = part else {
+        return Err("an EXTRACT part of another kind unconverted".into());
+    };
+    if !matches!(part, 0..=9 | 13) {
+        // (before the NULL: the time zone's name is no SMALLINT)
+        return Err("EXTRACT of a time zone part unconverted".into());
+    }
+    let (date, time) = match v {
+        Value::Null => return Ok(Value::Null),
+        Value::Date(d) => (Some(*d), None),
+        Value::Time(t) => (None, Some(*t)),
+        Value::Timestamp(d, t) => (Some(*d), Some(*t)),
+        _ => return Err("EXTRACT from a value that is no DATE, TIME or TIMESTAMP unconverted".into()),
+    };
+    let of_date = || date.ok_or_else(|| String::from("EXTRACT of a date part from a TIME unconverted"));
+    let of_time = || time.ok_or_else(|| String::from("EXTRACT of a time part from a DATE unconverted"));
+    Ok(match part {
+        0 => Value::Int(sf_ods_to_ymd(of_date()?).0),
+        1 => Value::Int(sf_ods_to_ymd(of_date()?).1 as i64),
+        2 => Value::Int(sf_ods_to_ymd(of_date()?).2 as i64),
+        13 => Value::Int((sf_ods_to_ymd(of_date()?).1 as i64 - 1) / 3 + 1),
+        3 => Value::Int(of_time()? as i64 / 36_000_000),
+        4 => Value::Int(of_time()? as i64 / 600_000 % 60),
+        5 => Value::Scaled(of_time()? as i64 % 600_000, -4),
+        8 => Value::Scaled(of_time()? as i64 % 10_000, -1),
+        // day 0 of the count (1858-11-17) was a Wednesday
+        6 => Value::Int((of_date()? as i64 + 3).rem_euclid(7)),
+        7 => {
+            let d = of_date()?;
+            Value::Int((d - sf_ymd_to_ods(sf_ods_to_ymd(d).0, 1, 1)?) as i64)
+        }
+        9 => {
+            let d = of_date()? as i64;
+            // this week's Thursday, and the weeks of ITS year before it
+            let thursday = d + 3 - (d + 2).rem_euclid(7);
+            let jan1 = sf_ymd_to_ods(sf_ods_to_ymd(thursday as i32).0, 1, 1)? as i64;
+            Value::Int((thursday - jan1) / 7 + 1)
+        }
+        _ => return Err("EXTRACT of a time zone part unconverted".into()),
+    })
+}
+
 fn sf_first_last_day(part: u8, v: &Value, last: bool) -> Result<Value, String> {
     let (d, t) = match v {
         Value::Date(d) => (*d, None),
@@ -2846,6 +2905,7 @@ fn sys_fn(name: &str, args: &[Value]) -> Result<Value, String> {
             let count = if part <= 2 || part == 9 { sf_int_rounded(arg(0)?)? } else { 0 };
             sf_dateadd(count, part, arg(2)?, arg(0)?)?
         }
+        "EXTRACT" => sf_extract(arg(0)?, arg(1)?)?,
         "DATEDIFF" => sf_datediff(sf_part(arg(0)?)?, arg(1)?, arg(2)?)?,
         "FIRST_DAY" => sf_first_last_day(sf_part(arg(0)?)?, arg(1)?, false)?,
         "LAST_DAY" => sf_first_last_day(sf_part(arg(0)?)?, arg(1)?, true)?,
@@ -4838,6 +4898,13 @@ fn sysfn_desc(
                 Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
             }
         }
+        // ExtractNode::getDesc: SECOND and MILLISECOND are INTEGERs (scaled),
+        // the others SMALLINT (the time zone's name is not converted)
+        "EXTRACT" => match args.first() {
+            Some(Expr::Literal(Value::Int(5 | 8))) => Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 }),
+            Some(Expr::Literal(Value::Int(12))) => None,
+            _ => Some(SlotDesc { dtype: dtype::SHORT, len: 2, charset: 0, coll: 0 }),
+        },
         // DATEADD is its temporal; DATEDIFF is INT64 (makeDateAdd/Diff)
         "DATEADD" => arg(2),
         "DATEDIFF" => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),

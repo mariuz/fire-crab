@@ -13,6 +13,34 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — EXTRACT in the executor
+
+### Converted
+- `fire_crab_exe`: `blr_extract` (`ExtractNode`) - YEAR, MONTH, DAY,
+  QUARTER, WEEKDAY, YEARDAY, WEEK (ISO 8601), HOUR, MINUTE as SMALLINT,
+  SECOND as an INTEGER scaled by four and MILLISECOND scaled by one, of
+  a DATE, a TIME or a TIMESTAMP; NULL of NULL. A request with EXTRACT
+  refused whole before (*value verb 159*). The time zone parts, a value
+  with a time zone, and a part its value has not (HOUR of a DATE - the
+  engine's error) still refuse.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_EXTRACT` - every part, of a leap day, of year ends whose ISO week
+  is the other year's, of 0001-01-01 and 9999-12-31, and the scaled
+  parts in sums: 200 requests, 198 agree.
+- `qa/serve-real-exeselect.sh`, section 59: the four `EXTRACT(QUARTER
+  ..)` cells said the BLR path DECLINES; it serves them now, to the
+  engine's answers, and the cells say so. The sweep found it - and that
+  `EXTRACT(TIMEZONE_NAME FROM NULL)` was served too: the time zone parts
+  refuse at the parse now, before a NULL can answer for them.
+
+### Recorded
+- The executor's `||` over a SCALED number (an integer is converted)
+  ends the request with an error of its own wording where the engine
+  concatenates; and the live test's
+  temporal INPUT parameters reach the executor as text (TODO).
+
 ## 2026-12-15 — a handler catches what a built-in function refuses
 
 ### Fixed
