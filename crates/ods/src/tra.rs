@@ -452,6 +452,28 @@ impl Drop for ReaderViewGuard {
     }
 }
 
+thread_local! {
+    static NTH_BEHIND: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// THE VERSION `n` STEPS BEHIND A RECORD'S HEAD (0: the head), whole and
+/// whoever wrote it - the same walk as a reader's, deltas rebuilt on the
+/// way, stopped by count instead of by who sees what. What a writer
+/// backing a dead version out needs of the one it uncovers
+/// (`dpm::backout`). None: no such version, or a deleted stub.
+pub fn version_behind(
+    file: &crate::Image,
+    page_size: usize,
+    head: &crate::data::RecordHeader,
+    tips: &TipChain,
+    n: u32,
+) -> Option<VisibleVersion> {
+    let prev = NTH_BEHIND.with(|c| c.replace(Some(n)));
+    let v = visible_version_2pc(file, page_size, head, tips, &OwnTx::none(), false, None);
+    NTH_BEHIND.with(|c| c.set(prev));
+    v.ok().flatten().filter(|v| v.walked == n)
+}
+
 pub fn visible_version(
     file: &crate::Image,
     page_size: usize,
@@ -527,11 +549,17 @@ pub fn visible_version_2pc_prefix(
         // committed for number 0). The rows that carry it are the ones
         // only the system transaction may write, `RDB$PAGES` first
         // among them, so reading it as active would hide the catalog.
-        let counts = own.contains(current.transaction)
-            || current.transaction == 0
-            || (tips.state(current.transaction) == Some(TxState::Committed)
-                && snap.is_none_or(|s| s.sees(current.transaction)))
-            || (own.any_active && tips.state(current.transaction) == Some(TxState::Active));
+        let counts = match NTH_BEHIND.with(|n| n.get()) {
+            // ([version_behind]: the version that many steps back, whoever wrote it)
+            Some(n) => walked == n,
+            None => {
+                own.contains(current.transaction)
+                    || current.transaction == 0
+                    || (tips.state(current.transaction) == Some(TxState::Committed)
+                        && snap.is_none_or(|s| s.sees(current.transaction)))
+                    || (own.any_active && tips.state(current.transaction) == Some(TxState::Active))
+            }
+        };
         if counts {
             if current.flags & flags::DELETED != 0 {
                 return Ok(None); // the reader's row is a deleted stub

@@ -129982,14 +129982,14 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     // (a statement's own window is open here and is transparent - its
     // undo is dropping the working copy; what counts is an id anybody
     // wrote under, and a window records are written under)
-    // A transaction that HAS written is served too: the request reads
-    // as it (the reader's view) and its work goes under the same id -
-    // but a record whose head is the transaction's own is the request's
-    // to decline ([fire_crab_exe] `head_for_write`: the engine rewrites
-    // that version in place, and its undo is the earlier statement's)
-    if db.owning_window().is_some() || db.windows.iter().any(|w| w.tx.is_some()) {
-        return out("a savepoint or a block is open");
-    }
+    // A transaction that HAS written is served too, and a savepoint open
+    // around the call: the request reads as the attachment (the reader's
+    // view carries every id of its own) and its work goes under the id
+    // the statement writes under - the transaction's, or the innermost
+    // savepoint's. A head of that id is rewritten in place; one of
+    // another id of the attachment's gets a new version over it
+    // ([fire_crab_exe] `head_for_write`).
+    let write_tx = db.write_tx().map(u64::from);
     let (blr, bound_args) = match proc_blr_prepare(db, name, args, false) {
         Ok(p) => p,
         Err(o) => return o,
@@ -130005,7 +130005,7 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     let image = db.bytes();
     let page_size = db.page_size;
     let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
-        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args, true)
+        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args, true, write_tx)
     });
     let written = match written {
         Ok(w) => w,

@@ -181,6 +181,11 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             times alone right after: `semchk` 2f (another attachment's DDL - the engine's own answer
             carried a warning line) and `numericwhere` *param double miss* (no output where an empty
             result was wanted). Both under the sweep's load; read the next red one of either.
+      - [ ] `qa/serve-real-ddlmeta.sh` went red ONCE in a sweep (2026-12-15, sweep 67): cell 7
+            *ALTER TABLE ADD: INT128 max ...* - "THE ENGINE ANSWERS [], not the pinned [...]": the
+            REFERENCE's answer came back empty, fire-crab's was not in question. Green three times
+            alone (108 checks). The machine was loaded (sweep 1497 s). Not chased; if it comes
+            back, ask the reference again as `qa/svc-stats.sh` does.
       - [ ] `qa/serve-real-battery-svc-stats.sh` went red ONCE in a sweep (2026-12-15, sweep 47): *fcsvc
             text differs between servers* - the ENGINE's side of the header report read as `REFUSED: item
             64 has no length word` (the test's client took a service answer cut short). Green four times
@@ -297,16 +302,15 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             (2026-12-15, `try_procedure_blr_writing`, `qa/serve-real-exeprocwrite.sh`). Its edges, in
             the order they cost answers:
             1. ~~A DEAD HEAD~~ - done 2026-12-15 (`PageOp::Clear`, `Exec::head_for_write`). Left of
-               it: a dead DELETED stub in the middle of stacked dead versions, more than eight
-               versions over the one read, and one dead transaction's versions one over another are
-               declined; the dead versions' index entries are not taken out (the engine's
+               it: a dead DELETED stub in the middle of stacked dead versions and more than eight
+               versions over the one read are declined; the dead versions' index entries are not taken out (the engine's
                `VIO_backout` does); the update conflict of a committed head the snapshot does not see IS answered
                (2026-12-15, `Exec::conflict`).
             2. A transaction that has written is served, its own versions of earlier statements
                included (2026-12-15, `Head::Own`). Left: an own version of an OLDER FORMAT is
-               declined; the key an overwritten own version alone had stays in the index; a
-               savepoint or a block open around the call (windows with ids of their own) is
-               declined whole.
+               declined; the key an overwritten own version alone had stays in the index.
+               Savepoints around the call are served (2026-12-15, `write_tx`); a call from INSIDE
+               a body (an autonomous block, a nested procedure) never reaches this route.
             3. A body that suspends is served for EXECUTE PROCEDURE (2026-12-15, halted at its
                first row). `SELECT ... FROM` a writing procedure is not routed at all (every row,
                and the rows a failing body owes before its error); generators (this server's

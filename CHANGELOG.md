@@ -13,6 +13,27 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a writing procedure under a savepoint
+
+### Converted
+- `try_procedure_blr_writing` serves a call with SAVEPOINTS open
+  around it. This server writes a savepoint's records under an id of
+  its own, so the request is told the id its work goes under
+  (`write_tx` of `execute_writing_values`): a head of THAT id is
+  rewritten in place, a head of another id of the attachment's - a
+  record written outside the savepoint - gets a new version over it,
+  which undoing the savepoint takes away again.
+- `tra::version_behind`: the version n steps behind a record's head,
+  whole, whoever wrote it. Backing dead versions out no longer declines
+  one dead id appearing twice over the version read (a savepoint
+  released into its transaction, written over again, all rolled back).
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh` (29 checks): procedures under a
+  savepoint over writes made outside it, undone to the savepoint and
+  carried on; savepoints nested, one released, one undone, the whole
+  rolled back; and over what that left. Teeth: twelve calls served.
+
 ## 2026-12-15 — the transaction's own version, written again
 
 ### Converted

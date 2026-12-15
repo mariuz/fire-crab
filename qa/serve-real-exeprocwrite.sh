@@ -22,6 +22,7 @@
 #     (PageOp::Clear), as the engine does;
 #   * in a transaction that has written already;
 #   * over records the transaction wrote in an earlier statement;
+#   * with savepoints open around the call, undone and released;
 #   * a body that suspends; the update conflict of a snapshot.
 #
 # Then the ENGINE reads the file fire-crab wrote, and validates it.
@@ -323,6 +324,48 @@ o1=$(served)
 ran=$((ran + 1))
 if [ $((o1 - o0)) -eq 9 ]; then echo "OK   teeth: the executor served the 9 calls over the transaction's own versions"
 else echo "DIFF teeth: served $((o1 - o0)) of 9 calls over the transaction's own versions"; grep -a "exe_proc_write\|\[exe\]" "$LOG" | tail -8 | sed 's/^/     /'; fail=1; fi
+
+# A SAVEPOINT OPEN AROUND THE CALL: the work goes under the savepoint's
+# own id here, a record written outside it gets a new version over it,
+# and undoing the savepoint takes the procedure's work away - and
+# nothing else
+v0=$(served)
+both "18 under a savepoint, over writes made outside it; undone to it" "UPDATE W SET K = K + 11 WHERE ID BETWEEN 100 AND 130;
+EXECUTE PROCEDURE P_OUT(4);
+SAVEPOINT A;
+EXECUTE PROCEDURE P_ERR(20);
+EXECUTE PROCEDURE P_OUT(5);
+EXECUTE PROCEDURE P_UPD(23);
+$STATE
+ROLLBACK TO A;
+$STATE
+EXECUTE PROCEDURE P_ERR(22);
+$STATE
+COMMIT;
+$STATE"
+both "19 savepoints nested, one released, one undone; rolled back whole" "SAVEPOINT A;
+EXECUTE PROCEDURE P_OUT(6);
+SAVEPOINT B;
+EXECUTE PROCEDURE P_ERR(24);
+RELEASE SAVEPOINT B;
+EXECUTE PROCEDURE P_OUT(6);
+SAVEPOINT C;
+EXECUTE PROCEDURE P_UPD(29);
+ROLLBACK TO C;
+EXECUTE PROCEDURE P_ERR(26);
+$STATE
+ROLLBACK;
+$STATE"
+both "20 and over what all that left" "SAVEPOINT A;
+EXECUTE PROCEDURE P_UPD(31);
+RELEASE SAVEPOINT A;
+EXECUTE PROCEDURE P_ERR(28);
+COMMIT;
+$STATE"
+v1=$(served)
+ran=$((ran + 1))
+if [ $((v1 - v0)) -eq 12 ]; then echo "OK   teeth: the executor served the 12 calls around savepoints"
+else echo "DIFF teeth: served $((v1 - v0)) of 12 calls around savepoints"; grep -a "exe_proc_write\|\[exe\]" "$LOG" | tail -8 | sed 's/^/     /'; fail=1; fi
 
 # A RECORD COMMITTED UNDER THE READER'S FEET: a snapshot transaction
 # that has read, another session committing a change to a record, and

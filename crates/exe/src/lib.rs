@@ -6706,6 +6706,13 @@ pub fn execute_writing_whole(file: &fire_crab_ods::Image, page_size: usize, requ
 thread_local! {
     /// set while a server's request runs: see [execute_writing_values]
     static ANY_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// ...and the id its records will be written under, where one is
+    /// reserved already (`write_tx` of [execute_writing_values]): the
+    /// transaction's, or that of the savepoint open around the call. A
+    /// head of THAT id is rewritten in place; one of another id of the
+    /// transaction's (written outside the savepoint) gets a new version
+    /// over it, which undoing the savepoint takes away again.
+    static WRITE_AS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// [execute_writing_whole] with the arguments already typed - what the
@@ -6726,10 +6733,13 @@ pub fn execute_writing_values(
     request: &Request,
     args: &[Value],
     halt_at_stall: bool,
+    write_tx: Option<u64>,
 ) -> Result<Writing, String> {
     let prev = INCOMPARABLE.with(|f| f.replace(false));
     let layout = ANY_LAYOUT.with(|a| a.replace(true));
+    let writer = WRITE_AS.with(|w| w.replace(write_tx));
     let out = bind_and_execute_mode_inner(file, page_size, request, args, halt_at_stall);
+    WRITE_AS.with(|w| w.set(writer));
     ANY_LAYOUT.with(|a| a.set(layout));
     let hit = INCOMPARABLE.with(|f| f.replace(prev));
     let generators = GENERATORS.with(|g| g.take());
@@ -9307,6 +9317,7 @@ impl<'a> Exec<'a> {
                 // THE TRANSACTION'S OWN, of an earlier statement: the
                 // engine writes such a version again in place
                 // (`VIO_update_in_place`), and an undo writes it back
+                _ if own.contains(head.transaction) && WRITE_AS.with(|w| w.get()) != Some(head.transaction) => Ok(Head::Read(Vec::new())),
                 _ if own.contains(head.transaction) => {
                     let formats = fire_crab_ods::format::relation_formats(self.file, self.page_size, rel);
                     let (newest, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("relation has no format")?;
@@ -9333,24 +9344,21 @@ impl<'a> Exec<'a> {
             over.push(r.transaction);
             at = (r.back_page, r.back_line);
         }
-        for (i, tx) in over.iter().enumerate() {
+        for tx in &over {
             match tips.state(*tx) {
-                Some(TxState::Dead) if !over[..i].contains(tx) => {}
-                Some(TxState::Dead) => return Err("a dead transaction's versions, one over another".into()),
+                Some(TxState::Dead) => {}
                 // the engine's update conflict ([Exec::conflict] raises it)
                 Some(TxState::Committed) => return Err(format!("{}{}", UPDATE_CONFLICT, tx)),
                 _ => return Err("a version over the one read is another transaction's, not ended".into()),
             }
         }
         // the data of each version the record goes back to: the dead ones
-        // under the head (read as their own transaction reads), then the
+        // under the head ([tra::version_behind]), then the
         // one the request read
         let mut images = Vec::new();
         for (i, tx) in over.iter().enumerate().skip(1) {
-            let v = tra::visible_version_2pc(self.file, self.page_size, &head, &tips, &tra::OwnTx::one(*tx), false, None)
-                .ok()
-                .flatten()
-                .filter(|v| v.walked as usize == i && v.txn == *tx)
+            let v = tra::version_behind(self.file, self.page_size, &head, &tips, i as u32)
+                .filter(|v| v.txn == *tx)
                 .ok_or("a dead version behind its head is not read whole")?;
             let mut image = v.image;
             dpm::trim_to_format(self.file, self.page_size, rel, v.format, &mut image);
