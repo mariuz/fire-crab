@@ -13,6 +13,31 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a product past BIGINT is not an overflow
+
+### Fixed
+- `fire_crab_exe`: `A * B` of two integers whose product leaves BIGINT
+  raised *integer overflow*. The engine raises nothing there: a BIGINT
+  factor makes the multiplication an INT128 one
+  (`ArithmeticNode::multiply2`, `FLAG_INT128`), and the product is a
+  value - `1.6e19` assigned to a DOUBLE, `2000000000` once divided back
+  - until something narrows it, and that is another error
+  (`Int128::toInt64`). This executor's integers carry no width, so it
+  DECLINES the product now and the typed interpreter answers. Found by
+  `P_MUL_WIDE`; the sum and the difference past BIGINT are the engine's
+  bare *Integer overflow*, as they were.
+- `fire_crab_exe::execute` (the text-argument entry of the CLI and the
+  tests; the server binds values): a DATE, TIME or TIMESTAMP argument
+  was bound as its text. It is bound as the temporal the string names.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_EXTRACT_ARG` (temporal parameters used directly), `P_ARITH_ERR`
+  (division and MOD by nought, a sum and a difference past BIGINT, a sum
+  an INTEGER cannot hold - UNHANDLED, the engine's words compared),
+  `P_MUL_WIDE`: 238 requests, 231 agree, 7 refused (five of them the
+  products), 50 in the error both raise.
+
 ## 2026-12-15 — a number beside text, and a CAST that rounds or overflows
 
 ### Converted

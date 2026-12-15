@@ -6375,6 +6375,14 @@ fn text_args(request: &Request, args: &[String]) -> Result<Vec<Value>, String> {
                     a.parse::<i64>()
                         .map_err(|_| format!("argument {} is not an integer", i + 1))?,
                 ),
+                // a DATE, a TIME or a TIMESTAMP the string names is bound as
+                // one - what the engine's message holds, and what a function
+                // that looks at the value's kind (EXTRACT) must be given. A
+                // string that names none stays text: the body's own use of it
+                // answers, as before
+                blr::DT_SQL_DATE | blr::DT_SQL_TIME | blr::DT_TIMESTAMP => {
+                    coerce_temporal(Value::Text(a.clone()), Some(slot)).unwrap_or_else(|_| Value::Text(a.clone()))
+                }
                 _ => Value::Text(a.clone()),
             });
         }
@@ -11204,7 +11212,15 @@ impl<'a> Exec<'a> {
                     Value::Int(match *verb {
                         blr::ADD => a.checked_add(b).ok_or("integer overflow")?,
                         blr::SUBTRACT => a.checked_sub(b).ok_or("integer overflow")?,
-                        blr::MULTIPLY => a.checked_mul(b).ok_or("integer overflow")?,
+                        // A product past BIGINT is NOT the engine's integer
+                        // overflow: a BIGINT factor makes the node an INT128
+                        // one (ArithmeticNode::multiply2, FLAG_INT128), and
+                        // the product is a value - 1.6e19 to a DOUBLE, or
+                        // divided back into range - until something narrows
+                        // it, which is another error again (Int128::toInt64).
+                        // This executor's integers carry no width to tell
+                        // by, so it declines (P_MUL_WIDE, 2026-12-15)
+                        blr::MULTIPLY => a.checked_mul(b).ok_or("a product past BIGINT (the engine's INT128) - unconverted")?,
                         // integer division truncates toward zero; zero
                         // divisor is the engine's runtime error
                         blr::DIVIDE => {

@@ -288,12 +288,21 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             SELECT of one is the interpreter's.
       - [ ] `fire_crab_exe`: CAST to an integer type from a DECFLOAT that does not fit, and to INT128,
             still say *integer overflow* - unprobed against the engine (the integer and scaled sources
-            were, `P_CAST_OVF`); an UNHANDLED *integer overflow* / *integer divide by zero* of
-            arithmetic is not in the live comparison either (only under a handler).
-      - [ ] `tests/live.rs`: a DATE / TIME / TIMESTAMP INPUT parameter reaches the Rust executor as the
-            text it was given (`Value::Text`), where the engine's message holds the temporal - a function
-            that looks at the value's kind (EXTRACT) refuses it until it is assigned to a variable. Find
-            whether this is the test's way of filling the message or the executor's reading of it.
+            were, `P_CAST_OVF`).
+      - [ ] `fire_crab_exe`: integers carry no WIDTH. A product past BIGINT is declined (2026-12-15)
+            because the engine's answer depends on the operands' types: INT128 arithmetic where a
+            factor is a BIGINT (a value; narrowed past range it is `isc_arith_except` +
+            `isc_exception_integer_overflow`, `Int128::toInt64`), the INT64 path's bare integer
+            overflow otherwise. Seen and NOT explained: `R = A * B` (BIGINT * INTEGER, 1.2e19) into a
+            BIGINT answers *numeric value is out of range*, where `A * B * B` (1.6e28) answers the
+            INT128 narrowing's error. Converting it wants the node's descriptor at evaluation
+            (`arith_desc` has it at the parse).
+      - [ ] `fire_crab_exe`: an INTEGER assigned to a VARCHAR variable answers *text assignment outside
+            this executor* - worded as an error, where it is a refusal (seen in a first `P_MUL_WIDE`).
+            Convert (the integer's text) or word it *unconverted*.
+      - [ ] the wire server maps the executor's *MOD by zero* text to no engine vector (it falls back
+            to the interpreter); unhandled, the engine's is `isc_arith_except` + integer divide by
+            zero, as `P_ARITH_ERR` shows.
       - [ ] `fire_crab_exe::apply_changes` (the writer without the page work) still writes the entries
             of the state a record ends in, not the engine's reference counts (`IndexRefs`, which
             `apply_writing` follows); and `IndexRefs` knows a trigger's savepoint but no called
