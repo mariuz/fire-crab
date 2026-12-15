@@ -595,6 +595,11 @@ pub fn is_runtime_error(e: &str) -> bool {
         || e.starts_with("validation error for column ")
         || e.starts_with("Operation violates CHECK constraint ")
         || e.starts_with(FLOAT_DIVIDE_BY_ZERO)
+        // what a built-in function is given that the engine answers with
+        // a data exception (class 22): a negative count or pad length, a
+        // DATEADD out of range. The text is this executor's, the error is
+        // one a handler catches all the same
+        || e.contains(": the engine's 22")
 }
 
 /// An assignment target.

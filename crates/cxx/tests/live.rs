@@ -580,6 +580,9 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         ("P_EXC_DBL", "(A INTEGER) RETURNS (F DOUBLE PRECISION) AS BEGIN F = 1.0e0 / A; SUSPEND; WHEN ANY DO BEGIN F = -1; SUSPEND; END END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_DBLU", "(A INTEGER) RETURNS (F DOUBLE PRECISION) AS BEGIN F = 2.5e0 / A; SUSPEND; END", vec![vec!["4"], vec!["0"]]),
         ("P_EXC_OVF", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN R = 2147483647 + A; SUSPEND; WHEN ANY DO BEGIN R = -11; SUSPEND; END END", vec![vec!["0"], vec!["1"]]),
+        // what a built-in function refuses of its arguments is an error a handler catches: a pad to a
+        // negative length, a negative count, a date past the calendar
+        ("P_EXC_FN", "(A INTEGER) RETURNS (R INTEGER) AS BEGIN BEGIN R = CHAR_LENGTH(RPAD('z', :A, 'z')); SUSPEND; WHEN ANY DO BEGIN R = -1; SUSPEND; END END BEGIN R = CHAR_LENGTH(LPAD('z', :A * 2, 'yz')); SUSPEND; WHEN ANY DO BEGIN R = -2; SUSPEND; END END BEGIN R = CHAR_LENGTH(LEFT('abcdef', :A)); SUSPEND; WHEN ANY DO BEGIN R = -3; SUSPEND; END END BEGIN R = CHAR_LENGTH(RIGHT('abcdef', :A + 1)); SUSPEND; WHEN ANY DO BEGIN R = -4; SUSPEND; END END BEGIN R = DATEDIFF(DAY FROM DATE '2000-01-01' TO DATEADD(:A * 4000 YEAR TO DATE '2000-01-01')); SUSPEND; WHEN ANY DO BEGIN R = -5; SUSPEND; END END BEGIN R = MOD(7, :A - 3); SUSPEND; WHEN ANY DO BEGIN R = -6; SUSPEND; END END END", vec![vec!["3"], vec!["-2"], vec!["0"]]),
         ("P_EXC_CONV", "(S VARCHAR(10)) RETURNS (R INTEGER) AS BEGIN R = CAST(S AS INTEGER); SUSPEND; WHEN ANY DO BEGIN R = -12; SUSPEND; END END", vec![vec!["42"], vec!["4x"]]),
         ("P_JOIN", "(A INTEGER) RETURNS (X INTEGER, Y INTEGER) AS BEGIN FOR SELECT A.ID, B.ID FROM T A JOIN T B ON B.K = A.K AND B.ID > A.ID WHERE A.ID <= :A ORDER BY 1, 2 INTO :X, :Y DO SUSPEND; END", vec![vec!["5"]]),
     ];
@@ -688,7 +691,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_CURSELF[")), "{:?}", refused);
-    assert!(requests >= 193 && messages >= 5230);
+    assert!(requests >= 196 && messages >= 5250);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

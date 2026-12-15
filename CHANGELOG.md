@@ -13,6 +13,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a handler catches what a built-in function refuses
+
+### Fixed
+- `fire_crab_exe::is_runtime_error`: an argument a built-in function
+  answers with a data exception (a pad to a negative length, a negative
+  LEFT / RIGHT count, a DATEADD out of range - the errors this executor
+  words as *the engine's 22...*) ended the request past any `WHEN ANY`
+  around it, where the engine's handler catches it. It is a runtime
+  error now; the text an unhandled one carries is still this
+  executor's, not the engine's.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_EXC_FN` - six functions each under a handler, with arguments that
+  are fine, negative and zero: 196 requests, 194 agree.
+- `qa/svc-stats.sh`: the reference engine refused its statistics
+  service in two sweeps of four (both under load, the gate green alone);
+  it is asked again, with a NOTE, where it refuses. fire-crab's answer is
+  not retried.
+
 ## 2026-12-15 — an UPDATE and a DELETE under an open cursor
 
 ### Converted

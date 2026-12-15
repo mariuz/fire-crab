@@ -210,7 +210,7 @@ each message it sends comes back as a line. The message layouts are the
 compiled `MessageNode`'s own `Format`, so nothing about alignment is
 restated on this side. `tests/live.rs` gives the same bytes - a
 procedure's `RDB$PROCEDURE_BLR` - to `fire_crab_exe` and compares the
-messages: 191 of 193 requests agree whole (2026-12-15) - thirty-seven
+messages: 194 of 196 requests agree whole (2026-12-15) - thirty-seven
 of them in the ERROR both raise, word for word - and the other two are
 requests the Rust executor refuses (an INSERT .. SELECT from the
 relation it stores into, an UPDATE under a cursor over the relation it

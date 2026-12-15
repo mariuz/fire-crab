@@ -185,6 +185,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             text differs between servers* - the ENGINE's side of the header report read as `REFUSED: item
             64 has no length word` (the test's client took a service answer cut short). Green four times
             alone right after, 16 of 16. Under the sweep's load; read the next red one.
+            The next one (sweep 50, the same day): the engine's side again, this time `REFUSED: service
+            start failed, gds 335544344` (an I/O error opening the sample database); fire-crab's text was
+            whole, and the gate was green six times alone. `qa/svc-stats.sh` now asks the REFERENCE again
+            (up to three times, printing a NOTE) when it refuses; fire-crab's answer is never asked
+            twice. Open: WHICH gate of the sweep makes the engine refuse its own employee.fdb, and
+            whether the cut-short answer of sweep 47 is the test client's reading (`fcsvc`).
       - [ ] a GTT's rows are still in the shared file, deleted when the LAST attachment detaches: two
             attachments at once see each other's committed PRESERVE ROWS, and a server killed mid-session
             leaves them. They want to be the attachment's own (the engine's `rel_instance_id` pages).
@@ -269,9 +275,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             record's into the update's), and those records are the request's buffers, living from row
             to row - so the graph depends on which buffer a statement reuses. Pointer pages and the TIP
             are only ever low / high ends and can be left out.
-      - [ ] `fire_crab_exe`: `RPAD` / `LPAD` to a NEGATIVE length ends the request with *a negative pad
-            length: the engine's 22011* - a refusal's text, so a `WHEN ANY` around it does not catch what
-            the engine's handler does (seen writing `P_X_CUR`, 2026-12-15). Raise the engine's error.
+      - [ ] `fire_crab_exe`: the errors worded *...: the engine's 22nnn* (a negative pad length or count, a
+            DATEADD out of range, MOD by zero) are caught by a handler now, but an UNHANDLED one still
+            carries this executor's text, not the engine's message; and `blr_extract` (EXTRACT) is not
+            converted in the executor at all (*value verb 159*).
       - [ ] `fire_crab_exe::apply_changes` (the writer without the page work) still writes the entries
             of the state a record ends in, not the engine's reference counts (`IndexRefs`, which
             `apply_writing` follows); and `IndexRefs` knows a trigger's savepoint but no called
