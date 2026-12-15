@@ -13,6 +13,47 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the page work of a request, replayed with what it undid
+
+### Converted
+- `fire_crab_exe::PageOp`, `Writing`, `execute_writing_whole`,
+  `apply_writing`: the executor keeps what it did to the pages in order
+  - `DPM_store`, `VIO_modify`, `VIO_erase`, `VIO_update_in_place`, and
+  the undoing (`VIO_backout` of a stored record, of a changed one, the
+  undo data written back) - and `apply_writing` replays that into the
+  file under one transaction. `apply_changes` wrote the records as the
+  request left them, so a file it wrote after an undo did not lie as
+  the engine's: records stored and taken off their pages again leave
+  the next ones elsewhere.
+
+### Corrected
+- The entry below said `P_X_UNDO2` undid a block of changes, erases and
+  stores. It did not: an error a block HANDLES undoes the statement
+  that failed, alone (`BlockNode::execute` rolls back the savepoints
+  above the block's own) - both engines agreed on that, and so the
+  undo of a change and of an erase had not been compared at all. The
+  procedure's block now has a handler that fails too, which undoes the
+  block whole, and still agrees; and the layout test below compares
+  those paths byte for byte.
+
+### Tests
+- `a_new_record_goes_where_the_engine_puts_it` writes through
+  `apply_writing`, with six workloads more (each bare and indexed, 50
+  runs in all, every one lying the same in both files): a store undone
+  statement by statement, an UPDATE undone half way, a block of changes
+  and erases undone, records written before the block and again in it,
+  two blocks and a statement undone in one request (2179 page
+  operations for the 349 changes left). A workload named as undoing
+  must have done more to the pages than it leaves.
+- PINNED, a difference found by this: the engine's index holds
+  duplicate nodes as a count of references
+  (`VerbAction::garbageCollectIdxLite`), so a record whose key goes
+  away and comes back to its committed version's key has two nodes of
+  it; `apply_writing` and `apply_changes` write one. The workload
+  `a key that comes back` asserts exactly that difference (forty-nine
+  nodes, in the two indexes the column is in) until it is converted.
+  It does not need an undo, and was there before this entry.
+
 ## 2026-12-15 — an undone change and an undone erase are followed too
 
 ### Converted
@@ -30,8 +71,9 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `P_X_UNDO2` - a table of twenty-four records over several pages;
   some changed, one stored and one erased before a block in which
   records are grown, shrunk, erased, changed a second time, stored and
-  changed, all undone; nine more stored; the table read in page order:
-  185 requests, 184 agree.
+  changed; nine more stored; the table read in page order:
+  185 requests, 184 agree. (As committed this undid the block's last
+  statement alone - see the correction in the entry above.)
 
 ## 2026-12-15 — an undone store is followed on the pages
 
@@ -52,7 +94,7 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 ### Tests
 - `the_engines_executor_against_the_rust_executor_on_one_request`:
   `P_X_UNDO` - a wide table (a few records to a page), an INSERT ..
-  SELECT undone half way, more stores, a block undone, and the table
+  SELECT undone half way, more stores, a failing statement undone, and the table
   read back in the order of its pages: 182 requests, 181 agree.
 
 ## 2026-12-15 — a double divided by zero raises the engine's error

@@ -541,8 +541,11 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // order of the pages
         ("P_X_UNDO", "(A INTEGER, B INTEGER) RETURNS (ID INTEGER) AS BEGIN INSERT INTO XW (ID, PAD) SELECT ID, RPAD('w', 1200 + ID, 'w') FROM XA WHERE ID <= 7; INSERT INTO XW (ID, PAD) VALUES (:A, 'dup'); BEGIN INSERT INTO XW (ID, PAD) SELECT ID, RPAD('u', 1400, 'u') FROM XA WHERE ID > 7; WHEN ANY DO ID = -1; END INSERT INTO XW (ID, PAD) SELECT ID + 100, RPAD('x', 900 + ID * 20, 'x') FROM XA WHERE ID <= :B; BEGIN INSERT INTO XW (ID, PAD) VALUES (200, 'a'); INSERT INTO XW (ID, PAD) VALUES (201, RPAD('b', 1300, 'b')); INSERT INTO XW (ID, PAD) VALUES (:A, 'dup again'); WHEN ANY DO ID = -2; END INSERT INTO XW (ID, PAD) VALUES (300, RPAD('c', 700, 'c')); FOR SELECT ID FROM XW INTO :ID DO SUSPEND; END", vec![vec!["25", "12"], vec!["9", "20"], vec!["500", "5"]]),
         // the same with records that were there: some changed before the block, then inside it records
-        // grown, shrunk, erased, changed a second time, stored and changed - all undone - and new ones stored
-        ("P_X_UNDO2", "(A INTEGER, B INTEGER) RETURNS (ID INTEGER, L INTEGER) AS BEGIN UPDATE XV SET PAD = RPAD('p', 900, 'p') WHERE ID IN (2, 3, 20); INSERT INTO XV (ID, PAD) VALUES (50, RPAD('n', 800, 'n')); DELETE FROM XV WHERE ID = 21; BEGIN UPDATE XV SET PAD = PAD || RPAD('g', 300, 'g') WHERE ID <= :B; UPDATE XV SET PAD = 's' WHERE ID BETWEEN 12 AND 14; DELETE FROM XV WHERE ID BETWEEN 15 AND 17; DELETE FROM XV WHERE ID = 50; INSERT INTO XV (ID, PAD) VALUES (60, RPAD('i', 1000, 'i')); UPDATE XV SET PAD = 'short' WHERE ID = 60; UPDATE XV SET PAD = RPAD('t', 1400, 't') WHERE ID = 20; INSERT INTO XV (ID, PAD) VALUES (:A, 'dup'); WHEN ANY DO ID = -1; END INSERT INTO XV (ID, PAD) SELECT ID + 100, RPAD('x', 700 + ID * 25, 'x') FROM XA WHERE ID <= 9; FOR SELECT ID, CHAR_LENGTH(PAD) FROM XV INTO :ID, :L DO SUSPEND; END", vec![vec!["5", "8"], vec!["24", "3"], vec!["999", "6"]]),
+        // grown, shrunk, erased, changed a second time, stored and changed, and a key stored twice. An
+        // error a block handles undoes the failing statement alone (BlockNode::execute), so the block's
+        // handler fails as well - and ALL the block wrote is undone, by the block around it. (The run
+        // with no duplicate undoes nothing.) Then new records are stored
+        ("P_X_UNDO2", "(A INTEGER, B INTEGER) RETURNS (ID INTEGER, L INTEGER) AS BEGIN UPDATE XV SET PAD = RPAD('p', 900, 'p') WHERE ID IN (2, 3, 20); INSERT INTO XV (ID, PAD) VALUES (50, RPAD('n', 800, 'n')); DELETE FROM XV WHERE ID = 21; BEGIN BEGIN UPDATE XV SET PAD = PAD || RPAD('g', 300, 'g') WHERE ID <= :B; UPDATE XV SET PAD = 's' WHERE ID BETWEEN 12 AND 14; DELETE FROM XV WHERE ID BETWEEN 15 AND 17; DELETE FROM XV WHERE ID = 50; INSERT INTO XV (ID, PAD) VALUES (60, RPAD('i', 1000, 'i')); UPDATE XV SET PAD = 'short' WHERE ID = 60; UPDATE XV SET PAD = RPAD('t', 1400, 't') WHERE ID = 20; INSERT INTO XV (ID, PAD) VALUES (:A, 'dup'); WHEN ANY DO L = 1 / (:B - :B); END WHEN ANY DO ID = -1; END INSERT INTO XV (ID, PAD) SELECT ID + 100, RPAD('x', 700 + ID * 25, 'x') FROM XA WHERE ID <= 9; FOR SELECT ID, CHAR_LENGTH(PAD) FROM XV INTO :ID, :L DO SUSPEND; END", vec![vec!["5", "8"], vec!["24", "3"], vec!["999", "6"]]),
         ("P_X_SELF", "(A INTEGER) RETURNS (N INTEGER) AS BEGIN INSERT INTO XA (ID, V) SELECT ID + 100, V FROM XA WHERE ID <= :A; SELECT COUNT(*) FROM XA INTO :N; SUSPEND; END", vec![vec!["3"]]),
         // strings into a DATE, a TIME, a TIMESTAMP: the defaults, the engine's spellings, what is no date
         ("P_TM", "(A VARCHAR(30), B VARCHAR(30), C VARCHAR(30)) RETURNS (ID INTEGER, D DATE, T TIME, TS TIMESTAMP) AS BEGIN INSERT INTO TM (ID) VALUES (1); INSERT INTO TM (ID, D, T, TS) VALUES (2, :A, :B, :C); UPDATE TM SET TS = :A WHERE ID = 1; FOR SELECT ID, D, T, TS FROM TM ORDER BY ID INTO :ID, :D, :T, :TS DO SUSPEND; END",
@@ -1037,7 +1040,8 @@ fn a_foreign_keys_index_is_written_as_the_engine_writes_it() {
 /// WHERE A RECORD GOES. `ods::dpm` is dpm.epp's store and update paths
 /// converted; here each of several workloads of INSERTs, UPDATEs and
 /// DELETEs runs from one starting file
-/// through the engine and through `fire_crab_exe` + `apply_changes`, and
+/// through the engine and through `fire_crab_exe` + `apply_writing` (the
+/// request's page work replayed in order, what was undone with it), and
 /// the relation must then LIE the same in both files: the same data pages
 /// in the same pointer slots with the same bits, every record on the same
 /// line at the same offset with the same compressed bytes.
@@ -1078,6 +1082,19 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         ("insert then update", 300, "", "DECLARE I INTEGER = 10001; BEGIN WHILE (I <= 10000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET S = S || 'grown' WHERE ID > 10000 AND MOD(ID, 2) = 0 AND CHAR_LENGTH(S) < 150; UPDATE W SET S = 'cut' WHERE ID > 10000 AND MOD(ID, 5) = 0; END".to_string(), "400"),
         ("insert then delete", 300, "", "DECLARE I INTEGER = 10001; BEGIN WHILE (I <= 10000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END DELETE FROM W WHERE ID > 10000 AND MOD(ID, 3) = 0; INSERT INTO W (ID, K, S) VALUES (20001, 1, 'after'); END".to_string(), "400"),
         ("update then delete then insert", 500, "", format!("DECLARE I INTEGER = 10001; BEGIN UPDATE W SET K = -K WHERE ID < 200; DELETE FROM W WHERE ID > 400; WHILE (I <= 10000 + :A) DO BEGIN {} I = I + 1; END END", wide), "300"),
+    ]);
+    // WHAT WAS UNDONE leaves its marks: records stored and taken off their pages again, records
+    // changed and erased and put back - and the records stored afterwards lie where those marks
+    // put them. An error a block handles undoes the statement that failed, alone; a block whose
+    // handler fails as well is undone whole (BlockNode::execute)
+    cases.extend([
+        ("a store undone, statement by statement", 300, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN I = 10001; WHILE (I <= 10100) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END BEGIN BEGIN I = 10101; WHILE (I <= 10400) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "250"),
+        ("an update undone half way", 500, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN BEGIN UPDATE W SET K = 1000 / (300 - ID), S = S || :A WHERE CHAR_LENGTH(S) < 150; WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "200"),
+        ("a block of changes and erases undone", 500, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN BEGIN BEGIN UPDATE W SET S = S || 'grown by the block' WHERE MOD(ID, 3) = 0 AND CHAR_LENGTH(S) < 150; DELETE FROM W WHERE MOD(ID, 7) = 0; UPDATE W SET S = 'z' WHERE MOD(ID, 4) = 0; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "300"),
+        ("written before, written again, undone", 500, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN UPDATE W SET K = -K, S = S || 'before' WHERE MOD(ID, 5) = 0 AND CHAR_LENGTH(S) < 150; DELETE FROM W WHERE MOD(ID, 11) = 0; I = 10001; WHILE (I <= 10080) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END BEGIN BEGIN UPDATE W SET S = S || 'grown by the block' WHERE MOD(ID, 3) = 0 AND CHAR_LENGTH(S) < 150; DELETE FROM W WHERE MOD(ID, 7) = 0; UPDATE W SET S = 'z' WHERE MOD(ID, 4) = 0; I = 10081; WHILE (I <= 10150) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END DELETE FROM W WHERE ID BETWEEN 10040 AND 10100; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "300"),
+        // (pinned below: the engine's duplicate index nodes)
+        ("a key that comes back", 400, "", "BEGIN UPDATE W SET K = K + :A WHERE ID < 100; UPDATE W SET K = K - :A WHERE ID < 50; END".to_string(), "1"),
+        ("undone twice", 400, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN I = 10001; WHILE (I <= 10050) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET K = K + 1 WHERE ID < 100; BEGIN BEGIN UPDATE W SET S = S || 'again and longer' WHERE ID < 200 AND CHAR_LENGTH(S) < 150; DELETE FROM W WHERE ID > 10020; DELETE FROM W WHERE ID BETWEEN 250 AND 300; I = 10051; WHILE (I <= 10200) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET K = 0 WHERE ID > 10100; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END BEGIN BEGIN I = 10051; WHILE (I <= 10120) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END DELETE FROM W WHERE ID < 50; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END BEGIN UPDATE W SET K = 5000 + 1000 / (350 - ID); WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "200"),
     ]);
     let mut alike = 0;
     let mut entries = 0;
@@ -1121,8 +1138,13 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         let (mut img, ps) = image(&by_rust);
         let blr = fire_crab_exe::procedure_blr(&img, ps, "P_INS").unwrap();
         let request = fire_crab_exe::parse_writing(&blr).unwrap();
-        let (_, changes) = fire_crab_exe::execute_writing(&img, ps, &request, &[n.to_string()]).unwrap_or_else(|e| panic!("{}: {}", name, e));
-        fire_crab_exe::apply_changes(&mut img, ps, &changes).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        let written = fire_crab_exe::execute_writing_whole(&img, ps, &request, &[n.to_string()]).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        assert!(written.pages.is_some(), "{}: the page work was not followed", name);
+        fire_crab_exe::apply_writing(&mut img, ps, &written).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        let changes = &written.changes;
+        // a workload that undoes did undo: more was done to the pages than is left to show
+        let page_ops = written.pages.as_ref().map_or(0, |p| p.len());
+        assert!(!name.contains("undone") || page_ops > changes.len(), "{}: nothing was undone ({} page operations, {} changes)", name, page_ops, changes.len());
         std::fs::write(&by_rust, img.to_bytes()).unwrap();
 
         let (mut theirs, mut ours) = (layout(&by_engine, rel), layout(&by_rust, rel));
@@ -1154,6 +1176,19 @@ fn a_new_record_goes_where_the_engine_puts_it() {
             for id in 0..4u8 {
                 let (x, y) = (ods::btr::walk_index_leaves(&a, pa, rel, id).expect("the engine's index"), ods::btr::walk_index_leaves(&b, pb, rel, id).expect("rust's index"));
                 let d = x.iter().zip(y.iter()).position(|(p, q)| p != q);
+                // A KNOWN DIFFERENCE, PINNED. The engine's index holds DUPLICATE nodes as a count of
+                // references (`VerbAction::garbageCollectIdxLite`: "btr.cpp:insert_node() allows
+                // duplicate nodes which work as an index entry reference counter"): a record whose
+                // key goes away and comes back to the key its committed version has gets a second
+                // node of that key, where `apply_writing` writes the entries of the state a record
+                // ends in. Forty-nine records here, in the two indexes K is in - and nothing else
+                if name.starts_with("a key that comes back") && (id == 0 || id == 2) {
+                    let mut once = x.clone();
+                    once.dedup();
+                    assert!(x.len() == y.len() + 49 && once == y, "{}: index {}: the pinned difference changed - {} entries in the engine's file, {} in rust's", name, id, x.len(), y.len());
+                    entries += y.len();
+                    continue;
+                }
                 assert!(x == y, "{}: index {} holds {} entries in the engine's file, {} in rust's; first difference at {:?}: {:?} / {:?}", name, id, x.len(), y.len(), d, d.map(|i| &x[i]), d.map(|i| &y[i]));
                 entries += y.len();
             }
@@ -1163,7 +1198,7 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         }
         let at = theirs.iter().zip(ours.iter()).position(|(a, b)| a != b);
         let same = theirs == ours;
-        eprintln!("  {}: {} changes, {} lines of layout, {}", name, changes.len(), ours.len(), if same { "the same in both files".to_string() } else { format!("DIFFERENT at {:?}", at) });
+        eprintln!("  {}: {} changes of {} page operations, {} lines of layout, {}", name, changes.len(), page_ops, ours.len(), if same { "the same in both files".to_string() } else { format!("DIFFERENT at {:?}", at) });
         if !same {
             if let Ok(dir) = std::env::var("FC_LAYOUT_DUMP") {
                 let tag: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();

@@ -237,11 +237,21 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             and agrees) are open; a store gives a column it leaves out its DEFAULT (`makeDefaults`) and
             an identity column its generator's next value (the generators a request advanced come
             back from `execute_writing_generators`, for the caller to write with `apply_generators`
-            whatever becomes of the changes); a string given to a DATE / TIME / TIMESTAMP
+            whatever becomes of the changes); what a statement or a block undid is followed on the pages
+            (`undo_to`) and replayed with the rest (`execute_writing_whole` + `apply_writing`: the file
+            lies as the engine's after stores, changes and erases undone); a string given to a DATE / TIME / TIMESTAMP
             column is converted (`exe::cvt_datetime`, the server's own conversion moved under it) -
             one that names the clock ('NOW', 'TODAY', a date without its year) or a year out of
             range refuses; then a caller - the
             wire server - serving a writing procedure through this route.
+      - [ ] `fire_crab_exe::apply_writing` / `apply_changes`: the engine's index holds DUPLICATE nodes as a
+            count of references (`VerbAction::garbageCollectIdxLite`, `mergeTo`, `undo` - Savepoint.cpp): a
+            record whose key goes away and comes back to a key an older version holds gets a second node,
+            where these write the entries of the state the record ends in. Pinned in
+            `a_new_record_goes_where_the_engine_puts_it` (`a key that comes back`: 49 nodes, no undo
+            needed). To convert it the executor has to keep the engine's savepoints as they are - a
+            block's, a statement's under a handler, a `ForNode`'s when the savepoint under it has changes,
+            a called procedure's and a trigger's - and which of them holds a record's undo data.
       - [ ] `fire_crab_dsql`: `UPDATE OR INSERT` with a subquery among its VALUES refuses - the engine compiles
             the value list twice and the modify's copy of the subquery takes its own contexts.
       - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures

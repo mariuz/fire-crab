@@ -128,7 +128,10 @@ right-hand columns are the bridges' state TODAY and the next step.
    several segments and of a relation to itself too. A store fills
    a DEFAULT and an identity column. A store runs
    under an open cursor that does not read its relation (INSERT ..
-   SELECT, FOR SELECT .. DO INSERT). Next: the cursor that does read it
+   SELECT, FOR SELECT .. DO INSERT). What a statement or a block
+   undid is followed on the pages, and the file written lies as the
+   engine's (`apply_writing`). Next: the index's duplicate nodes (a
+   key that comes back - pinned), the cursor that does read it
    (a lazy fetch), then the wire server serving a writing procedure
    through this route. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.

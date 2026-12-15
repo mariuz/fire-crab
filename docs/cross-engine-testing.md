@@ -269,7 +269,7 @@ the second, and one of them changes a record twice - neither is
 followed by `apply_changes`.
 
 One request over a settled table is. `a_new_record_goes_where_the_engine_puts_it`
-runs nineteen workloads - INSERTs into an empty table, after 300 rows,
+runs twenty-five workloads - INSERTs into an empty table, after 300 rows,
 5000 narrow rows, into the holes a DELETE and a sweep left, onto pages a
 DELETE emptied; an UPDATE whose old versions are short differences, one
 that makes every row longer than its page has room for (fragments), one
@@ -279,12 +279,20 @@ stored new (their ends on pages of their own, `store_big_record`) and
 short records UPDATEd to that length; records WRITTEN TWICE by the one
 transaction (updated twice, grown and then cut, updated and then
 deleted, stored and then updated or deleted - the engine rewrites its
-own version where it lies) - through the engine and
-through `apply_changes`, whose writes go through `ods::dpm`, dpm.epp's
-store and update paths converted - and each of them again over the
+own version where it lies); and WHAT WAS UNDONE (a store undone
+statement by statement, an UPDATE undone half way, a block of changes
+and erases undone whole - its handler failing too, since an error a
+block handles undoes the failing statement alone - records written
+before the block and again in it, two blocks and a statement undone in
+one request: 2179 page operations for the 349 changes left) - through
+the engine and through `apply_writing`, which replays the request's
+page work in order, the undone with its undoing, through `ods::dpm`,
+dpm.epp's store and update paths converted - and each of them again over the
 same table with four indexes on it (ascending, descending, two
 segments, unique), where the index entries of both files are then compared as
-well: 66448 of them, the same keys naming the same record numbers, and
+well: 83309 of them, the same keys naming the same record numbers (one
+difference is pinned there: the engine's duplicate nodes for a key that
+comes back - forty-nine, asserted), and
 `gfix -v -full` clean on every file Rust wrote. The relation must
 then LIE the same in both files, and does: the same data pages in the
 same pointer-page slots with the same per-slot bits and `ppg_min_space`,

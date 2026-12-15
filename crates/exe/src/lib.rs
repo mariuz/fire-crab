@@ -5312,6 +5312,171 @@ pub struct Change {
     pub placed: Option<u64>,
 }
 
+/// One thing a request did to a relation's pages, as the engine's data
+/// page manager would have done it: the page work of a request in the
+/// order it was done - INCLUDING what was later undone and the undoing
+/// of it, which leave their marks on where later records go.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PageOp {
+    /// `DPM_store`
+    Store { rel: u16, format_no: u8, image: Vec<u8> },
+    /// `VIO_modify`: a new version, the old one behind it
+    Modify { rel: u16, recno: u64, format_no: u8, image: Vec<u8> },
+    /// `VIO_erase`: a deleted stub, the old version behind it
+    Erase { rel: u16, recno: u64 },
+    /// `VIO_update_in_place`: the transaction's own version written again
+    /// (`None`: as a deleted stub)
+    Rewrite { rel: u16, recno: u64, format_no: u8, image: Option<Vec<u8>> },
+    /// an undone store: `VIO_backout` of a record with nothing behind it
+    Delete { rel: u16, recno: u64 },
+    /// an undone change or erase: `VIO_backout` to the version behind,
+    /// whose data is `image`
+    Backout { rel: u16, recno: u64, image: Vec<u8> },
+}
+
+impl PageOp {
+    /// Do it, under transaction `tx`. A store answers the record number
+    /// the record was given.
+    fn run(
+        &self,
+        file: &mut fire_crab_ods::Image,
+        page_size: usize,
+        tx: u32,
+        hints: &mut std::collections::HashMap<u16, fire_crab_ods::dpm::Hints>,
+    ) -> Result<Option<u64>, String> {
+        use fire_crab_ods::dpm;
+        let at = |file: &fire_crab_ods::Image, rel: u16, recno: u64| {
+            dpm::page_of(file, page_size, rel, recno).ok_or_else(|| format!("record {} of relation {} has no data page", recno, rel))
+        };
+        match self {
+            PageOp::Store { rel, format_no, image } => {
+                let at = dpm::store(file, page_size, *rel, *format_no, image, tx, hints.entry(*rel).or_default())?;
+                return Ok(dpm::record_number(file, page_size, at.page_no, at.slot));
+            }
+            PageOp::Modify { rel, recno, format_no, image } => {
+                let (page, line) = at(file, *rel, *recno)?;
+                dpm::modify(file, page_size, *rel, tx, page, line, image, *format_no, hints.entry(*rel).or_default())?;
+            }
+            PageOp::Erase { rel, recno } => {
+                let (page, line) = at(file, *rel, *recno)?;
+                dpm::erase(file, page_size, *rel, tx, page, line, hints.entry(*rel).or_default())?;
+            }
+            PageOp::Rewrite { rel, recno, format_no, image } => {
+                let (page, line) = at(file, *rel, *recno)?;
+                dpm::rewrite(file, page_size, *rel, page, line, image.as_deref(), *format_no, hints.entry(*rel).or_default())?;
+            }
+            PageOp::Delete { rel, recno } => {
+                let (page, line) = at(file, *rel, *recno)?;
+                dpm::delete_version(file, page_size, *rel, page, line, hints.entry(*rel).or_default())?;
+            }
+            PageOp::Backout { rel, recno, image } => {
+                let (page, line) = at(file, *rel, *recno)?;
+                dpm::backout(file, page_size, *rel, page, line, image, hints.entry(*rel).or_default())?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// What a writing request did ([execute_writing_whole]).
+pub struct Writing {
+    pub sends: Vec<(u8, Vec<Value>)>,
+    /// the records as the request left them
+    pub changes: Vec<Change>,
+    /// the generators it advanced, and where each stands
+    pub generators: Vec<(i64, i64)>,
+    /// its page work in order, when all of it was followed (`None`: a
+    /// record was stored whose place the executor did not know)
+    pub pages: Option<Vec<PageOp>>,
+}
+
+/// WRITE what a request did into the image it ran against
+/// ([execute_writing_whole]): its page work replayed as it was done -
+/// the undone part with it, so that every record lies where the engine
+/// leaves it - under one new committed transaction, the index entries of
+/// the records as they ended, and the generators. Without the page work
+/// (`pages` is `None`) it is [apply_changes]. The transaction's number
+/// is returned (0: nothing was written).
+pub fn apply_writing(file: &mut fire_crab_ods::Image, page_size: usize, w: &Writing) -> Result<u32, String> {
+    use fire_crab_ods::{dml, format};
+    let Some(pages) = &w.pages else {
+        let tx = apply_changes(file, page_size, &w.changes)?;
+        apply_generators(file, page_size, &w.generators)?;
+        return Ok(tx);
+    };
+    apply_generators(file, page_size, &w.generators)?;
+    if pages.is_empty() {
+        return Ok(0);
+    }
+    // the index entries, decided on the image as it is before the pages
+    // are written: a stored record's keys as it ended, a changed
+    // record's where its key ended different ([apply_changes] says why)
+    let mut last: std::collections::HashMap<(&str, u64), usize> = Default::default();
+    for (i, c) in w.changes.iter().enumerate() {
+        if let Some(r) = c.recno {
+            last.insert((c.relation.as_str(), r), i);
+        }
+    }
+    let stored_at: std::collections::HashSet<(&str, u64)> =
+        w.changes.iter().filter_map(|c| c.placed.map(|r| (c.relation.as_str(), r))).collect();
+    let mut seen: std::collections::HashSet<(&str, u64)> = Default::default();
+    let mut shapes: std::collections::HashMap<&str, (u16, Vec<format::Descriptor>, Vec<PlainIndex>)> = Default::default();
+    let mut entries: Vec<(u16, PlainIndex, Vec<u8>, u64)> = Vec::new();
+    for c in &w.changes {
+        if !shapes.contains_key(c.relation.as_str()) {
+            let rel = resolve_relation(file, page_size, &c.relation).ok_or_else(|| format!("relation {} not found", c.relation))?;
+            let (_, descs) = format::relation_formats(file, page_size, rel).into_iter().max_by_key(|(n, _)| *n).ok_or("relation has no format")?;
+            let ixs = plain_indexes(file, page_size, rel, &descs).map_err(|e| format!("relation {}: {}", c.relation, e))?;
+            shapes.insert(c.relation.as_str(), (rel, descs, ixs));
+        }
+        let (rel, descs, ixs) = &shapes[c.relation.as_str()];
+        if ixs.is_empty() {
+            continue;
+        }
+        let Some(recno) = c.recno.or(c.placed) else {
+            if c.row.is_some() {
+                return Err(format!("a new record of {} without its place", c.relation));
+            }
+            continue;
+        };
+        let key = (c.relation.as_str(), recno);
+        let ended = match last.get(&key) {
+            Some(&j) => &w.changes[j].row,
+            None => &c.row,
+        };
+        let Some(ended) = ended else { continue };
+        match c.recno {
+            None => {
+                for ix in ixs {
+                    entries.push((*rel, ix.clone(), ix.key(ended)?, recno));
+                }
+            }
+            Some(_) if stored_at.contains(&key) || !seen.insert(key) => {}
+            Some(_) => {
+                let old = fire_crab_ods::dpm::page_of(file, page_size, *rel, recno)
+                    .and_then(|(page, line)| fire_crab_ods::dpm::whole_image(file, page_size, *rel, page, line))
+                    .map(|image| format::decode_record(&image, descs))
+                    .ok_or_else(|| format!("record {} of {} is not read - its index entries are not written", recno, c.relation))?;
+                for ix in ixs {
+                    let k = ix.key(ended)?;
+                    if ix.key(&old)? != k {
+                        entries.push((*rel, ix.clone(), k, recno));
+                    }
+                }
+            }
+        }
+    }
+    let tx = dml::begin_committed_tx(file, page_size)?;
+    let mut hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints> = Default::default();
+    for op in pages {
+        op.run(file, page_size, tx, &mut hints)?;
+    }
+    for (rel, ix, key, recno) in entries {
+        ix.insert(file, page_size, rel, &key, recno)?;
+    }
+    Ok(tx)
+}
+
 /// WRITE a request's changes into a database image, under one new
 /// committed transaction (its number is returned; 0 when there was
 /// nothing to write): a changed record's new version in its place with
@@ -5685,6 +5850,8 @@ struct Exec<'a> {
     place_hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints>,
     placeable: std::collections::HashMap<u16, bool>,
     placement_lost: bool,
+    /// everything done to that copy, in order ([PageOp])
+    page_ops: Vec<PageOp>,
     /// counts every write and every undo: "did anything change since"
     write_seq: u64,
     /// the scan being opened is a writing loop's own source: the ORDER
@@ -5960,6 +6127,7 @@ fn bind_and_execute_mode_inner(
         place_hints: Default::default(),
         placeable: Default::default(),
         placement_lost: false,
+        page_ops: Vec::new(),
         write_seq: 0,
         write_scan: false,
         gen_overlay: std::collections::BTreeMap::new(),
@@ -5981,12 +6149,15 @@ fn bind_and_execute_mode_inner(
     };
     ex.stmt(&request.body)?;
     GENERATORS.with(|g| *g.borrow_mut() = ex.gen_overlay.iter().map(|(k, v)| (*k, *v)).collect());
+    PAGE_OPS.with(|g| *g.borrow_mut() = (!ex.placement_lost).then(|| std::mem::take(&mut ex.page_ops)));
     Ok((ex.sends, ex.changes))
 }
 
 thread_local! {
     /// the generators the last request advanced, and what to
     static GENERATORS: std::cell::RefCell<Vec<(i64, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// the page work of the last request, if all of it was followed
+    static PAGE_OPS: std::cell::RefCell<Option<Vec<PageOp>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// [execute_writing], and the generators the request advanced with the
@@ -6010,6 +6181,13 @@ pub fn execute_writing_generators(
     }
     let (sends, changes) = out?;
     Ok((sends, changes, GENERATORS.with(|g| g.take())))
+}
+
+/// [execute_writing_generators], and the request's page work
+/// ([Writing]) - what [apply_writing] writes.
+pub fn execute_writing_whole(file: &fire_crab_ods::Image, page_size: usize, request: &Request, args: &[String]) -> Result<Writing, String> {
+    let (sends, changes, generators) = execute_writing_generators(file, page_size, request, args)?;
+    Ok(Writing { sends, changes, generators, pages: PAGE_OPS.with(|g| g.take()) })
 }
 
 /// The generators a request advanced ([execute_writing_generators]),
@@ -8181,23 +8359,25 @@ impl<'a> Exec<'a> {
             ok && match self.scratch.as_mut() {
                 Some(scratch) => todo.iter().all(|(&(rel, recno), what)| {
                     use fire_crab_ods::{dpm, format};
-                    let hints = self.place_hints.entry(rel).or_default();
-                    let Some((page, line)) = dpm::page_of(scratch, page_size, rel, recno) else { return false };
-                    match what {
-                        Undo::Delete => dpm::delete_version(scratch, page_size, rel, page, line, hints).is_ok(),
+                    let op = match what {
+                        Undo::Delete => Some(PageOp::Delete { rel, recno }),
                         Undo::Backout => dpm::page_of(file, page_size, rel, recno)
                             .and_then(|(p, l)| dpm::whole_image(file, page_size, rel, p, l))
-                            .is_some_and(|image| dpm::backout(scratch, page_size, rel, page, line, &image, hints).is_ok()),
-                        Undo::Rewrite(row) => format::relation_formats(file, page_size, rel).into_iter().max_by_key(|(n, _)| *n).is_some_and(|(format_no, descs)| {
+                            .map(|image| PageOp::Backout { rel, recno, image }),
+                        Undo::Rewrite(row) => format::relation_formats(file, page_size, rel).into_iter().max_by_key(|(n, _)| *n).and_then(|(format_no, descs)| {
                             let image = match row {
-                                Some(row) => match format::encode_record(&descs, row) {
-                                    Some(i) => Some(i),
-                                    None => return false,
-                                },
+                                Some(row) => Some(format::encode_record(&descs, row)?),
                                 None => None,
                             };
-                            dpm::rewrite(scratch, page_size, rel, page, line, image.as_deref(), format_no, hints).is_ok()
+                            Some(PageOp::Rewrite { rel, recno, format_no, image })
                         }),
+                    };
+                    match op {
+                        Some(op) if op.run(scratch, page_size, 0, &mut self.place_hints).is_ok() => {
+                            self.page_ops.push(op);
+                            true
+                        }
+                        _ => false,
                     }
                 }),
                 None => todo.is_empty(),
@@ -8418,23 +8598,22 @@ impl<'a> Exec<'a> {
             return;
         }
         let page_size = self.page_size;
-        let done = (|| {
+        let op = (|| {
             let (format_no, descs) = format::relation_formats(self.file, page_size, rel).into_iter().max_by_key(|(n, _)| *n)?;
             let image = match row {
                 Some(row) => Some(format::encode_record(&descs, row)?),
                 None => None,
             };
-            let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
-            let (page_no, line) = dpm::page_of(scratch, page_size, rel, recno)?;
-            let hints = self.place_hints.entry(rel).or_default();
-            match image {
-                _ if again => dpm::rewrite(scratch, page_size, rel, page_no, line, image.as_deref(), format_no, hints).ok(),
-                Some(image) => dpm::modify(scratch, page_size, rel, 0, page_no, line, &image, format_no, hints).ok(),
-                None => dpm::erase(scratch, page_size, rel, 0, page_no, line, hints).ok(),
-            }
+            Some(match image {
+                _ if again => PageOp::Rewrite { rel, recno, format_no, image },
+                Some(image) => PageOp::Modify { rel, recno, format_no, image },
+                None => PageOp::Erase { rel, recno },
+            })
         })();
-        if done.is_none() {
-            self.placement_lost = true;
+        let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
+        match op {
+            Some(op) if op.run(scratch, page_size, 0, &mut self.place_hints).is_ok() => self.page_ops.push(op),
+            _ => self.placement_lost = true,
         }
     }
 
@@ -8454,10 +8633,13 @@ impl<'a> Exec<'a> {
         let image = format::encode_record(&descs, row)?;
         let page_size = self.page_size;
         let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
-        let hints = self.place_hints.entry(rel).or_default();
-        match dpm::store(scratch, page_size, rel, format_no, &image, 0, hints) {
-            Ok(at) => dpm::record_number(scratch, page_size, at.page_no, at.slot),
-            Err(_) => {
+        let op = PageOp::Store { rel, format_no, image };
+        match op.run(scratch, page_size, 0, &mut self.place_hints) {
+            Ok(Some(recno)) => {
+                self.page_ops.push(op);
+                Some(recno)
+            }
+            _ => {
                 self.placement_lost = true;
                 None
             }
