@@ -10800,6 +10800,23 @@ impl<'a> Exec<'a> {
                             }
                             return Ok(mk_num(r, slot.scale));
                         }
+                        // A SCALED value rounds to the slot's scale, half
+                        // away from nought (cvt.cpp's CVT_get_long /
+                        // CVT_get_int64), and one the target cannot hold
+                        // is the conversion's error - *numeric value is
+                        // out of range*, not arithmetic's integer overflow
+                        if let Value::Scaled(raw, from) = &v {
+                            let r = exe_rescale(*raw as i128, *from, slot.scale).ok_or("numeric value is out of range")?;
+                            let fits = match slot.dtype {
+                                blr::DT_SHORT => i16::try_from(r).is_ok(),
+                                blr::DT_LONG => i32::try_from(r).is_ok(),
+                                _ => i64::try_from(r).is_ok(),
+                            };
+                            if !fits {
+                                return Err("numeric value is out of range".into());
+                            }
+                            return Ok(mk_num(r, slot.scale));
+                        }
                         // text parses (the engine's string-to-number
                         // conversion; a bad string is its 22018)
                         let n = match &v {
@@ -10831,14 +10848,16 @@ impl<'a> Exec<'a> {
                         // 225.00, not 225 (a lazy Int here answered 226.5
                         // for `decfloat + CAST(225 AS NUMERIC(10,2))`);
                         // scale 0 still answers Int, as before
-                        let r = exe_rescale(n as i128, 0, slot.scale).ok_or("integer overflow")?;
+                        let r = exe_rescale(n as i128, 0, slot.scale).ok_or("numeric value is out of range")?;
                         let fits = match slot.dtype {
                             blr::DT_SHORT => i16::try_from(r).is_ok(),
                             blr::DT_LONG => i32::try_from(r).is_ok(),
                             _ => i64::try_from(r).is_ok(),
                         };
                         if !fits {
-                            return Err("integer overflow".into());
+                            // (the conversion's error; the engine's live
+                            // answer, P_CAST_OVF 2026-12-15)
+                            return Err("numeric value is out of range".into());
                         }
                         mk_num(r, slot.scale)
                     }
@@ -11105,12 +11124,22 @@ impl<'a> Exec<'a> {
                     // the engine coerces at EVAL time (EVL_concatenate
                     // converts each side): an integer renders in plain
                     // decimal beside text - the CAST arm's law, not a
-                    // refusal (a scaled/double/temporal beside text
-                    // stays declined, as a CAST of one is)
+                    // refusal - and a scaled one with its point where
+                    // the scale puts it (cvt.cpp's integer_to_text:
+                    // `0.0050`, `-0.5`, zeros appended for a scale above
+                    // nought). A double or a temporal beside text stays
+                    // declined, as a CAST of one is - and declined is
+                    // what it says, not an error of the request's
                     let text = |v: &Value| match v {
                         Value::Text(t) => Ok(t.clone()),
                         Value::Int(n) => Ok(n.to_string()),
-                        _ => Err("concatenation over a non-text value".to_string()),
+                        Value::Scaled(raw, sc) if *sc >= 0 => Ok(format!("{}{}", raw, "0".repeat(*sc as usize))),
+                        Value::Scaled(raw, sc) => {
+                            let digits = (-(*sc as i32)) as usize;
+                            let (abs, pow) = (raw.unsigned_abs() as u128, 10u128.pow(digits as u32));
+                            Ok(format!("{}{}.{:0width$}", if *raw < 0 { "-" } else { "" }, abs / pow, abs % pow, width = digits))
+                        }
+                        _ => Err("concatenation over a value that is no text and no exact number - unconverted".to_string()),
                     };
                     return Ok(Value::Text(format!("{}{}", text(&lv)?, text(&rv)?)));
                 }

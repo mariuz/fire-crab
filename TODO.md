@@ -281,11 +281,15 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       - [ ] `fire_crab_exe`: EXTRACT is converted for DATE / TIME / TIMESTAMP (2026-12-15); open are the
             time zone parts, a value WITH a time zone, and a part the value has not (the engine's
             `isc_invalid_extractpart_date` / `_time`, which a handler would catch - a refusal here).
-      - [ ] `fire_crab_exe`: `||` over a SCALED number, a double or a temporal (`EXTRACT(SECOND ..) ||
-            '/'`; an integer IS converted) answers *concatenation over a non-text value* - worded as an
-            error, not as a refusal, where the engine concatenates the value's text: the comparison
-            shows it as a DIFFERENCE. Convert (the engine's `ConcatenateNode` casts each side to text;
-            a scaled integer's text is `integer_to_text` of cvt.cpp) or at least refuse.
+      - [ ] `fire_crab_exe`: `||` over a DOUBLE or a temporal refuses (integers and scaled numbers
+            concatenate, 2026-12-15): the engine's text of a double and of a date / time are the
+            conversions still to take. And the DESCRIPTOR of a concatenation with a number beside it
+            (`arith_desc`) is still none - a SlotDesc carries no scale to size the text by - so a
+            SELECT of one is the interpreter's.
+      - [ ] `fire_crab_exe`: CAST to an integer type from a DECFLOAT that does not fit, and to INT128,
+            still say *integer overflow* - unprobed against the engine (the integer and scaled sources
+            were, `P_CAST_OVF`); an UNHANDLED *integer overflow* / *integer divide by zero* of
+            arithmetic is not in the live comparison either (only under a handler).
       - [ ] `tests/live.rs`: a DATE / TIME / TIMESTAMP INPUT parameter reaches the Rust executor as the
             text it was given (`Value::Text`), where the engine's message holds the temporal - a function
             that looks at the value's kind (EXTRACT) refuses it until it is assigned to a variable. Find

@@ -587,6 +587,14 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // other year's, a leap day, the first day of the engine's calendar - and the scaled ones in sums
         ("P_EXTRACT", "(D DATE, T TIME, S TIMESTAMP) RETURNS (K VARCHAR(12), A INTEGER, B INTEGER, C NUMERIC(18, 4)) AS DECLARE DD DATE; DECLARE TT TIME; DECLARE SS TIMESTAMP; BEGIN DD = D; TT = T; SS = S; K = 'year'; A = EXTRACT(YEAR FROM DD); B = EXTRACT(YEAR FROM SS); C = A + B; SUSPEND; K = 'month'; A = EXTRACT(MONTH FROM DD); B = EXTRACT(MONTH FROM SS); C = A + B; SUSPEND; K = 'day'; A = EXTRACT(DAY FROM DD); B = EXTRACT(DAY FROM SS); C = A + B; SUSPEND; K = 'quarter'; A = EXTRACT(QUARTER FROM DD); B = EXTRACT(QUARTER FROM SS); C = A + B; SUSPEND; K = 'weekday'; A = EXTRACT(WEEKDAY FROM DD); B = EXTRACT(WEEKDAY FROM SS); C = A + B; SUSPEND; K = 'yearday'; A = EXTRACT(YEARDAY FROM DD); B = EXTRACT(YEARDAY FROM SS); C = A + B; SUSPEND; K = 'week'; A = EXTRACT(WEEK FROM DD); B = EXTRACT(WEEK FROM SS); C = A + B; SUSPEND; K = 'hour'; A = EXTRACT(HOUR FROM TT); B = EXTRACT(HOUR FROM SS); C = A + B; SUSPEND; K = 'minute'; A = EXTRACT(MINUTE FROM TT); B = EXTRACT(MINUTE FROM SS); C = A + B; SUSPEND; K = 'second'; C = EXTRACT(SECOND FROM TT); A = EXTRACT(SECOND FROM SS); B = EXTRACT(SECOND FROM SS) * 10000; SUSPEND; K = 'millisecond'; C = EXTRACT(MILLISECOND FROM TT); A = EXTRACT(MILLISECOND FROM SS); B = EXTRACT(MILLISECOND FROM SS) * 10; SUSPEND; K = 'sums'; C = EXTRACT(SECOND FROM TT) + EXTRACT(MILLISECOND FROM SS) + EXTRACT(DAY FROM DD); A = EXTRACT(YEAR FROM DD) * 100 + EXTRACT(MONTH FROM DD); B = EXTRACT(HOUR FROM SS) * 3600 + EXTRACT(MINUTE FROM SS) * 60; SUSPEND; END",
             vec![vec!["2024-02-29", "23:59:59.9999", "1999-01-01 00:00:00.0001"], vec!["2021-01-03", "00:00:00", "2020-12-31 12:34:56.7891"], vec!["0001-01-01", "07:08:09.0050", "9999-12-31 23:59:59.9999"], vec!["2026-12-28", "12:00:00.5", "2027-01-01 01:02:03.04"]]),
+        // || over exact numbers: an integer, a scaled one (below one, negative, a whole), a NUMERIC
+        // variable, a product, a quotient, and a scale above nought there is no way to write in SQL
+        ("P_CONCAT", "(A INTEGER, T TIME) RETURNS (V VARCHAR(60)) AS DECLARE N NUMERIC(9, 3); DECLARE B NUMERIC(18, 6); DECLARE TT TIME; BEGIN TT = T; N = A / 8.000; B = -N / 1000; V = A || '|' || N || '|' || B; SUSPEND; V = EXTRACT(SECOND FROM TT) || '/' || EXTRACT(MILLISECOND FROM TT) || '/' || EXTRACT(HOUR FROM TT); SUSPEND; V = (N * B) || ':' || (N - A) || ':' || (A * 1.50) || ':' || (0.00 * A); SUSPEND; V = 'x' || CAST(A AS NUMERIC(4, 1)) || 'y' || (N / 3) || 'z' || (-0.05) || (B * 0); SUSPEND; END",
+            vec![vec!["5", "00:00:00.0050"], vec!["-3", "23:59:59.9999"], vec!["0", "12:30:07.5"], vec!["900", "01:02:03"]]),
+        // a CAST its target cannot hold: the error's own words, unhandled - a narrower integer, a
+        // NUMERIC of fewer digits, a scaled value, a BIGINT scaled up past its range
+        ("P_CAST_OVF", "(A BIGINT, W INTEGER) RETURNS (R BIGINT) AS DECLARE N NUMERIC(18, 2); BEGIN N = A / 4.00; IF (W = 1) THEN R = CAST(A AS SMALLINT); IF (W = 2) THEN R = CAST(A AS NUMERIC(4, 1)) * 10; IF (W = 3) THEN R = CAST(A AS INTEGER); IF (W = 4) THEN R = CAST(N AS SMALLINT); IF (W = 5) THEN R = CAST(N AS NUMERIC(9, 4)); IF (W = 6) THEN R = CAST(A AS NUMERIC(18, 6)); SUSPEND; END",
+            vec![vec!["12", "1"], vec!["40000", "1"], vec!["-40000", "1"], vec!["1000000", "2"], vec!["3000000000", "3"], vec!["1000000", "4"], vec!["9000000000", "5"], vec!["9000000000000000", "6"], vec!["90000", "6"], vec!["10", "4"], vec!["-10", "4"], vec!["6", "4"], vec!["-6", "4"], vec!["7", "5"], vec!["-130000", "4"], vec!["131070", "4"]]),
         ("P_EXC_CONV", "(S VARCHAR(10)) RETURNS (R INTEGER) AS BEGIN R = CAST(S AS INTEGER); SUSPEND; WHEN ANY DO BEGIN R = -12; SUSPEND; END END", vec![vec!["42"], vec!["4x"]]),
         ("P_JOIN", "(A INTEGER) RETURNS (X INTEGER, Y INTEGER) AS BEGIN FOR SELECT A.ID, B.ID FROM T A JOIN T B ON B.K = A.K AND B.ID > A.ID WHERE A.ID <= :A ORDER BY 1, 2 INTO :X, :Y DO SUSPEND; END", vec![vec!["5"]]),
     ];
@@ -639,6 +647,13 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
             a.extend(args.iter());
             let cpp = cxx::call_text("live.request", &a).unwrap_or_else(|e| format!("ERR {}", e));
             let rust = rust_request(&img, ps, &blr, args).unwrap_or_else(|e| format!("ERR {}", e));
+            // the executor names the conversion's overflow by its second line; the server puts the
+            // engine's first line before it (isc_arith_except), and so does this comparison
+            let rust = if rust == "ERR numeric value is out of range" {
+                String::from("ERR arithmetic exception, numeric overflow, or string truncation -numeric value is out of range")
+            } else {
+                rust
+            };
             requests += 1;
             messages += cpp.lines().count();
             // what fire-crab's executor does not run yet it REFUSES, and
@@ -686,8 +701,9 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // NULL given where the default would have done; five strings that
     // are no date, no time, or a date with a time
     // ...and seven of keys of two segments, four of a tree's; a double
-    // divided by zero
-    assert_eq!(raised.len(), 37, "{:?}", raised);
+    // divided by zero; and eight CASTs their target cannot hold
+    assert_eq!(raised.len(), 45, "{:?}", raised);
+    assert_eq!(raised.iter().filter(|r| r.starts_with("P_CAST_OVF[") && r.ends_with("-numeric value is out of range")).count(), 8);
     assert_eq!(raised.iter().filter(|r| r.starts_with("P_TM[") && r.contains("conversion error from string")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("\"AH_G\"") && r.ends_with("-At trigger \"PUBLIC\".\"CHECK_7\"\nAt trigger \"PUBLIC\".\"CHECK_6\"")).count(), 2, "{:?}", raised);
     assert_eq!(raised.iter().filter(|r| r.contains("Operation violates CHECK constraint")).count(), 6);
@@ -695,7 +711,7 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
     assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_CURSELF[")), "{:?}", refused);
-    assert!(requests >= 200 && messages >= 5300);
+    assert!(requests >= 220 && messages >= 5350);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

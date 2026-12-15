@@ -13,6 +13,31 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a number beside text, and a CAST that rounds or overflows
+
+### Converted
+- `fire_crab_exe`: `||` over a SCALED number - its text is cvt.cpp's
+  `integer_to_text` (`0.0050`, `-0.625000`, the point where the scale
+  puts it). It ended the request with an error of the executor's own
+  wording; a double or a temporal beside text still does not
+  concatenate, and says *unconverted* now - a refusal, not an error.
+- `fire_crab_exe`: CAST of a scaled value to SMALLINT / INTEGER /
+  BIGINT / a NUMERIC of another scale - rounded half away from nought.
+  It was *cast to integer unconverted for this value*.
+
+### Fixed
+- `fire_crab_exe`: a CAST its integer target cannot hold raised
+  *integer overflow* (arithmetic's error); the engine raises the
+  conversion's - *arithmetic exception, numeric overflow, or string
+  truncation - numeric value is out of range*. Found by `P_CAST_OVF`.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_CONCAT` (integers, scaled values below one, negative, products and
+  quotients, EXTRACT's scaled parts beside text) and `P_CAST_OVF`
+  (sixteen runs: eight overflow in the engine's words, the others
+  round): 220 requests, 218 agree, 45 of them in the error both raise.
+
 ## 2026-12-15 — EXTRACT in the executor
 
 ### Converted
