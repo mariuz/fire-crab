@@ -71,7 +71,7 @@ c=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SETUP" 2>&1 | eno
 check "the message-override routines build on both" "$c" "$e"
 
 # fc RUNS its own procedures/functions: override vs catalog default
-cat > "$D/m.sql" <<'SQL'
+cat > "$D/excmsg-m.sql" <<'SQL'
 SET LIST ON;
 SELECT R FROM PLIT(-1);
 SELECT R FROM PDEF(-1);
@@ -80,13 +80,13 @@ SELECT FLIT(-2) R FROM RDB$DATABASE;
 SELECT R FROM PNOSPACE(-1);
 SELECT R FROM PLIT(5);
 SQL
-rows_of() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/m.sql" 2>&1 | enorm; }
+rows_of() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/excmsg-m.sql" 2>&1 | enorm; }
 check "override / default / doubled-quote / no-space / function message, fc runs its own" \
     "$(rows_of "127.0.0.1/$PORT:$A")" "$(rows_of "127.0.0.1/$REAL:$B")"
 
 # the ENGINE runs fc's stored BLR: the procedures AND the trigger fired on INSERT
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
-cat > "$D/m.sql" <<'SQL'
+cat > "$D/excmsg-m.sql" <<'SQL'
 SET LIST ON;
 SELECT R FROM PLIT(-1);
 SELECT FLIT(-9) R FROM RDB$DATABASE;
@@ -94,8 +94,8 @@ INSERT INTO T VALUES (1, 5);
 INSERT INTO T VALUES (2, -3);
 SELECT COUNT(*) C FROM T;
 SQL
-efile=$("$ISQL" -q -user "$U" -pas "$P" "$B" -i "$D/m.sql" 2>&1 | enorm)
-cfile=$("$ISQL" -q -user "$U" -pas "$P" "$A" -i "$D/m.sql" 2>&1 | enorm)
+efile=$("$ISQL" -q -user "$U" -pas "$P" "$B" -i "$D/excmsg-m.sql" 2>&1 | enorm)
+cfile=$("$ISQL" -q -user "$U" -pas "$P" "$A" -i "$D/excmsg-m.sql" 2>&1 | enorm)
 check "the ENGINE runs fc's stored override BLR (procedures + trigger)" "$cfile" "$efile"
 ran=$((ran + 1))
 if echo "$cfile" | grep -q 'trigger override msg'; then echo "OK   trigger override fired via fc's stored BLR"; else

@@ -89,11 +89,11 @@ check "omitted defaults filled; provided ones used; string / negative / multi" \
     "$(rows_of "127.0.0.1/$PORT:$A")" "$(rows_of "127.0.0.1/$REAL:$B")"
 
 # missing a REQUIRED (non-defaulted) parameter: byte-exact mismatch vector
-cat > "$D/m.sql" <<'SQL'
+cat > "$D/procdefault-m.sql" <<'SQL'
 SET LIST ON;
 SELECT R FROM PA;
 SQL
-mm() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/m.sql" 2>&1 | norm; }
+mm() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/procdefault-m.sql" 2>&1 | norm; }
 check "a call missing a required parameter: byte-exact mismatch" \
     "$(mm "127.0.0.1/$PORT:$A")" "$(mm "127.0.0.1/$REAL:$B")"
 

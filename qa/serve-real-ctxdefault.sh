@@ -95,12 +95,12 @@ check "fc serves the login/role context defaults, and a provided arg wins" \
     "$(srvof "127.0.0.1/$PORT:$A")" "$(srvof "127.0.0.1/$REAL:$B")"
 
 # a missing REQUIRED argument is the byte-exact vector; too many refuses
-cat > "$D/m.sql" <<'SQL'
+cat > "$D/ctxdefault-m.sql" <<'SQL'
 SET LIST ON;
 SELECT FU() R FROM RDB$DATABASE;
 SELECT FU(1,'a','b') R FROM RDB$DATABASE;
 SQL
-mof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/m.sql" 2>&1 | norm; }
+mof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/ctxdefault-m.sql" 2>&1 | norm; }
 check "missing-required / too-many context-default calls: byte-exact" \
     "$(mof "127.0.0.1/$PORT:$A")" "$(mof "127.0.0.1/$REAL:$B")"
 

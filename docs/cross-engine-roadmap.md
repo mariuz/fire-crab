@@ -148,8 +148,8 @@ right-hand columns are the bridges' state TODAY and the next step.
    which are backed out first as the engine does -
    `qa/serve-real-exeprocwrite.sh`. Its edges are next: a record the
    transaction itself wrote in an earlier statement, a savepoint open
-   around the call; a body that suspends; the engine's
-   update-conflict answer); the cursor that reads what its loop writes (a
+   around the call; a body that suspends; the position line of an
+   error, from the debug blob); the cursor that reads what its loop writes (a
    lazy fetch); what is still declined in expressions (a double or a
    temporal as text, the string truncation vector, the time zone
    parts); and the cache's precedences in `find_space` (a back version

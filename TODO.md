@@ -300,20 +300,21 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
                it: a dead DELETED stub in the middle of stacked dead versions, more than eight
                versions over the one read, and one dead transaction's versions one over another are
                declined; the dead versions' index entries are not taken out (the engine's
-               `VIO_backout` does); an update conflict (a committed head the snapshot does not see,
-               an active head) is declined to the source path, which refuses these bodies - the
-               engine's conflict error is not answered.
+               `VIO_backout` does); the update conflict of a committed head the snapshot does not see IS answered
+               (2026-12-15, `Exec::conflict`).
             2. A transaction that has written is served (2026-12-15) - except a record whose head
                is ITS OWN version from an earlier statement: that wants `PageOp::Rewrite` on the
                first write, the savepoint undo restoring the earlier statement's image (not a
                backout), and `IndexRefs` taking an own version as undo data whose key may have to
                come OUT of the index (its count goes negative - today an error). A savepoint or a
                block open around the call (windows with ids of their own) is declined whole.
-            5. COST, not measured: a call the route declines late has run the request once (a
-               private copy of the image for its page work) before the source path runs it again.
-               Sweeps 62/63 showed the procedure-heavy gates slower (battery-dsql-proc-blr 570 s,
-               fkaction 347 s, against ~420 / ~210) though the machine was also loaded in 61/62 and
-               the battery alone took 300 s. Measure on a quiet machine; decline earlier if real.
+            5. COST: measured 2026-12-15 on a quiet machine - `fkaction` alone 100 s, the battery
+               alone 300 s; the slow sweeps 61/62 were the machine's load, not this route.
+            6. THE POSITION LINE (`-At procedure "P" line: L, col: C`) of an error the route raises
+               is recovered by re-running the body in the source interpreter
+               (`runtime_with_position`) - absent where that cannot run the body. Wanted: the BLR
+               offset of the raising statement mapped through the debug blob (`fb_dbg_map_src2blr`).
+               An ACTIVE head (another writer, not ended) is still declined - the engine waits.
             3. A body that suspends (EXECUTE PROCEDURE stops at the first row; SELECT FROM a writing
                procedure is not routed at all), and generators (this server's generator cache).
             4. What the server keeps beside the pages was NOT searched for exhaustively: record

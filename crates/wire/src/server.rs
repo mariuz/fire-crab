@@ -130015,7 +130015,10 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
                 "integer overflow" => BlrProcOutcome::Runtime(EvalErr::IntegerOverflow),
                 fire_crab_exe::INT128_NARROWED => BlrProcOutcome::Runtime(EvalErr::IntegerOverflowArith),
                 "numeric value is out of range" => BlrProcOutcome::Runtime(EvalErr::NumericOutOfRange),
-                _ => out(&e),
+                _ => match e.strip_prefix(fire_crab_exe::UPDATE_CONFLICT).and_then(|n| n.parse::<u64>().ok()) {
+                    Some(tx) => BlrProcOutcome::Runtime(EvalErr::UpdateConflict(tx)),
+                    None => out(&e),
+                },
             };
         }
     };

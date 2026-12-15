@@ -76,11 +76,11 @@ vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/v.sql" 2>&1 | norm; }
 check "the twelve values over DOUBLE columns (a NULL-Y row dropped)" \
     "$(vof "127.0.0.1/$PORT:$A")" "$(vof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/m.sql" <<'SQL'
+cat > "$D/statagg2-m.sql" <<'SQL'
 SET LIST ON;
 SELECT CORR(N,I) A, REGR_SLOPE(N,I) B, COVAR_POP(N,I) C, REGR_SXX(N,I) D, REGR_AVGX(I,I) E FROM T;
 SQL
-mof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/m.sql" 2>&1 | norm; }
+mof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/statagg2-m.sql" 2>&1 | norm; }
 check "over INTEGER and NUMERIC operands" \
     "$(mof "127.0.0.1/$PORT:$A")" "$(mof "127.0.0.1/$REAL:$B")"
 
@@ -97,12 +97,12 @@ INSERT INTO M VALUES (3.30, 9.90, 2);
 COMMIT;'
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SETM" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SETM" >/dev/null 2>&1
-cat > "$D/mm.sql" <<'SQL'
+cat > "$D/statagg2-mm.sql" <<'SQL'
 SET LIST ON;
 SELECT REGR_AVGY(Y,X) A, CORR(Y,X) B, REGR_SXX(Y,X) C, COVAR_POP(Y,X) D, REGR_SLOPE(Y,X) E, REGR_INTERCEPT(Y,X) F FROM M;
 SELECT G, REGR_INTERCEPT(Y,X) I, CORR(Y,X) C FROM M GROUP BY G ORDER BY G;
 SQL
-mmof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/mm.sql" 2>&1 | norm; }
+mmof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/statagg2-mm.sql" 2>&1 | norm; }
 check "scaled-NUMERIC conversion (raw/100) and fused REGR_INTERCEPT, last-bit" \
     "$(mmof "127.0.0.1/$PORT:$A")" "$(mmof "127.0.0.1/$REAL:$B")"
 

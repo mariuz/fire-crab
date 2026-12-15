@@ -81,12 +81,12 @@ rows_of() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/q-$PORT.sql" 2>&1 | norm
 check "omitted defaults filled; provided used; string / multi-default" \
     "$(rows_of "127.0.0.1/$PORT:$A")" "$(rows_of "127.0.0.1/$REAL:$B")"
 
-cat > "$D/m.sql" <<'SQL'
+cat > "$D/funcdefault-m.sql" <<'SQL'
 SET LIST ON;
 SELECT FA() R FROM RDB$DATABASE;
 SELECT FA(1, 2, 3) R FROM RDB$DATABASE;
 SQL
-mm() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/m.sql" 2>&1 | norm; }
+mm() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/funcdefault-m.sql" 2>&1 | norm; }
 check "byte-exact arity vectors: too few (no-default) and too many" \
     "$(mm "127.0.0.1/$PORT:$A")" "$(mm "127.0.0.1/$REAL:$B")"
 

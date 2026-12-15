@@ -13,6 +13,43 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the update conflict of a writing procedure
+
+### Converted
+- A server's writing request raises the engine's UPDATE CONFLICT where
+  the engine does - at the write (`Exec::conflict`, before the change
+  is made): over the version the request read lies one committed after
+  the reader's snapshot began. It is a runtime error of the request
+  (`fire_crab_exe::UPDATE_CONFLICT`), so a `WHEN ANY` of the body
+  catches it and the body goes on; uncaught, the server answers
+  `isc_deadlock` / `isc_update_conflict` / `isc_concurrent_transaction`
+  with the number of the committed transaction. Until now the call was
+  declined to the source interpreter.
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh` (19 checks): two sessions at once on
+  each file - a snapshot that has read, a commit under it, then the
+  procedure: uncaught (the conflict's three lines) and caught by the
+  body's handler (-7, and the work before the block kept). The engine's
+  side goes through the engine's server: an embedded isql holds its
+  file alone, and the first version of this cell compared against a
+  commit that had silently not happened.
+
+### Harness
+- Five gates (`ctxdefault`, `excmsg`, `funcdefault`, `procdefault`,
+  `statagg2`) wrote one scratch script, `/tmp/fbhandson/m.sql`, and a
+  sweep runs them side by side: sweep 64 had `ctxdefault` run another
+  gate's script against one of its two servers (one DIFF, "got" and
+  "want" from different scripts). Each has its own file name now; the
+  five run together are green.
+
+### Recorded
+- The engine's `-At procedure ... line, col` line is missing from the
+  uncaught conflict: the position is recovered by re-running the body
+  in the source interpreter, which does not run this one. The gate
+  compares without that line and says so (TODO: BLR offset -> the
+  debug blob's `fb_dbg_map_src2blr`).
+
 ## 2026-12-15 — a writing procedure in a transaction that has written
 
 ### Converted

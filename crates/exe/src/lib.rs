@@ -589,6 +589,12 @@ const CHECK_VIOLATED: &str = "check_constraint";
 pub const INT128_NARROWED: &str = "integer overflow of an INT128 narrowed";
 const FLOAT_DIVIDE_BY_ZERO: &str = "arithmetic exception, numeric overflow, or string truncation -Floating-point divide by zero.  The code attempted to divide a floating-point value by zero.";
 
+/// The engine's `isc_deadlock` / `isc_update_conflict` /
+/// `isc_concurrent_transaction`, as a writing request raises it: this,
+/// then the number of the transaction whose committed version the
+/// reader's snapshot does not see.
+pub const UPDATE_CONFLICT: &str = "update conflicts with concurrent update: concurrent transaction number is ";
+
 pub fn is_runtime_error(e: &str) -> bool {
     matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range")
         || e.starts_with("conversion error from string ")
@@ -603,6 +609,8 @@ pub fn is_runtime_error(e: &str) -> bool {
         // an INT128 value its target cannot hold (Int128::toInt64 /
         // toInteger): isc_arith_except with the integer overflow
         || e == INT128_NARROWED
+        // a record changed and committed after the reader's snapshot began
+        || e.starts_with(UPDATE_CONFLICT)
         // what a built-in function is given that the engine answers with
         // a data exception (class 22): a negative count or pad length, a
         // DATEADD out of range. The text is this executor's, the error is
@@ -7030,6 +7038,7 @@ impl<'a> Exec<'a> {
                     // a record this request stored: it is stored as changed
                     self.change_row((recno - NEW_RECORD) as usize, Some(row.clone()));
                 } else {
+                    self.conflict(rel, recno)?;
                     self.follow(rel, recno, Some(&row));
                     self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: Some(row.clone()), placed: None });
                     self.overlay_put(rel, recno, Some(std::sync::Arc::new(row.clone())));
@@ -7139,6 +7148,7 @@ impl<'a> Exec<'a> {
                     // a record this request stored: it is not stored at all
                     self.change_row((recno - NEW_RECORD) as usize, None);
                 } else {
+                    self.conflict(rel, recno)?;
                     self.follow(rel, recno, None);
                     self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: None, placed: None });
                     self.overlay_put(rel, recno, None);
@@ -9284,7 +9294,8 @@ impl<'a> Exec<'a> {
             match tips.state(*tx) {
                 Some(TxState::Dead) if !over[..i].contains(tx) => {}
                 Some(TxState::Dead) => return Err("a dead transaction's versions, one over another".into()),
-                Some(TxState::Committed) => return Err("a committed version the reader's snapshot does not see".into()),
+                // the engine's update conflict ([Exec::conflict] raises it)
+                Some(TxState::Committed) => return Err(format!("{}{}", UPDATE_CONFLICT, tx)),
                 _ => return Err("a version over the one read is another transaction's, not ended".into()),
             }
         }
@@ -9306,6 +9317,26 @@ impl<'a> Exec<'a> {
         dpm::trim_to_format(self.file, self.page_size, rel, seen.format, &mut image);
         images.push(image);
         Ok(images)
+    }
+
+    /// THE UPDATE CONFLICT of a server's request, raised where the engine
+    /// raises it - at the write, where a handler of the body can catch
+    /// it: over the version the request read lies one COMMITTED after
+    /// the reader's snapshot began (`prepare_update`: `isc_deadlock`,
+    /// `isc_update_conflict`). Everything else [Exec::head_for_write]
+    /// finds is [Exec::follow]'s to act on.
+    fn conflict(&mut self, rel: u16, recno: u64) -> Result<(), String> {
+        if !ANY_LAYOUT.with(|a| a.get())
+            || self.placement_lost
+            || self.cleared.contains_key(&(rel, recno))
+            || self.overlay.get(&rel).is_some_and(|w| w.contains_key(&recno))
+        {
+            return Ok(());
+        }
+        match self.head_for_write(rel, recno) {
+            Err(e) if e.starts_with(UPDATE_CONFLICT) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// A changed or an erased record, done in the private copy too

@@ -34,6 +34,7 @@ FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 ISQL="${ISQL:-isql}"
 GFIX="${GFIX:-gfix}"
 PORT="${1:-4741}"
+REAL="${FC_REAL_PORT:-3050}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 D=/tmp/fbhandson
 DBE="$D/fc-exeprocwrite-e.fdb"
@@ -73,6 +74,18 @@ END^
 /* nothing but a store */
 CREATE PROCEDURE P_INS (A INTEGER, B NUMERIC(9,2)) AS
 BEGIN INSERT INTO W VALUES (:A, :B * 100, 'ins'); END^
+/* a write whose error the body catches, and goes on writing */
+CREATE PROCEDURE P_CATCH (A INTEGER) RETURNS (L INTEGER) AS
+BEGIN
+  L = 0;
+  UPDATE W SET K = K + 1000 WHERE ID = 3;
+  BEGIN
+    UPDATE W SET K = K + 1000 WHERE ID <= 2;
+    L = 1;
+  WHEN ANY DO L = -7;
+  END
+  INSERT INTO LG VALUES (:A, 'catch');
+END^
 /* output parameters after the writes */
 CREATE PROCEDURE P_OUT (A INTEGER) RETURNS (N INTEGER, M INTEGER) AS
 BEGIN
@@ -243,30 +256,41 @@ ROLLBACK;" "its page work was not followed"
 
 # A RECORD COMMITTED UNDER THE READER'S FEET: a snapshot transaction
 # that has read, another session committing a change to a record, and
-# the procedure then writing that record. The engine raises an update
-# conflict; the request - which read the OLDER version, its snapshot's -
-# must not write over the newer one. It declines, by name.
-s0=$(grep -ac "\[exe\] page work lost.*snapshot does not see" "$LOG")
-F="$D/fc-exeprocwrite-$PORT.fifo"; rm -f "$F"; mkfifo "$F"
-"$ISQL" -q -b -user "$U" -pas "$P" "127.0.0.1/$PORT:$DBF" <"$F" >"$F.out" 2>&1 &
-ipid=$!
-exec 3>"$F"
-printf 'SET HEADING OFF;\nSELECT COUNT(*) FROM LG;\n' >&3
-sleep 1
-run "127.0.0.1/$PORT:$DBF" "UPDATE W SET K = K + 1 WHERE ID = 2; COMMIT;" >/dev/null
-printf 'EXECUTE PROCEDURE P_OUT(1);\nROLLBACK;\nQUIT;\n' >&3
-exec 3>&-
-wait $ipid 2>/dev/null
-s1=$(grep -ac "\[exe\] page work lost.*snapshot does not see" "$LOG")
-ran=$((ran + 1))
-if [ "$s1" -gt "$s0" ] && grep -q "Statement failed" "$F.out"; then
-    echo "OK   edge: a record committed after the snapshot began is not written over - declined"
-else
-    echo "DIFF edge: the snapshot's reader was not declined ($s0 -> $s1)"; tr '\n' '|' <"$F.out" | cut -c1-300; echo; fail=1
-fi
-rm -f "$F" "$F.out"
-# (the engine's file takes the same committed change, for the last read)
-run "$DBE" "UPDATE W SET K = K + 1 WHERE ID = 2; COMMIT;" >/dev/null
+# the procedure then writing that record. The request read the OLDER
+# version, its snapshot's, and must not write over the newer one: the
+# engine's update conflict, raised at the write - and caught by a
+# handler of the body, where there is one. (The transaction number in
+# the message is each file's own. Two sessions at once on the engine's
+# file want the engine's SERVER - an embedded isql holds its file
+# alone - so these are the last cells to touch that file.)
+under() { # <conn> <procedure call>
+    local F="$D/fc-exeprocwrite-$PORT.fifo" ipid
+    rm -f "$F"; mkfifo "$F"
+    "$ISQL" -q -b -user "$U" -pas "$P" "$1" <"$F" >"$F.out" 2>&1 &
+    ipid=$!
+    exec 3>"$F"
+    printf 'SET HEADING OFF;\nSELECT COUNT(*) FROM LG WHERE ID < 0;\n' >&3
+    sleep 1
+    run "$1" "UPDATE W SET K = K + 1 WHERE ID = 2; COMMIT;" >/dev/null
+    printf '%s\nSELECT K FROM W WHERE ID = 3;\nROLLBACK;\nQUIT;\n' "$2" >&3
+    exec 3>&-
+    wait $ipid 2>/dev/null
+    sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/transaction number is [0-9]*/transaction number is N/' "$F.out" | grep -v '^$' | tr '\n' '|'
+    rm -f "$F" "$F.out"
+}
+for call in "EXECUTE PROCEDURE P_OUT(1);" "EXECUTE PROCEDURE P_CATCH(1);"; do
+    eng=$(under "127.0.0.1/$REAL:$DBE" "$call"); fc=$(under "127.0.0.1/$PORT:$DBF" "$call")
+    ran=$((ran + 1))
+    # RECORDED: the engine's `-At procedure ... line: L, col: C` is not
+    # answered where the source interpreter cannot run the body (the
+    # position is recovered by re-running there; the BLR executor does
+    # not map its offset through the debug blob yet). Compared without.
+    note=""
+    [ "$eng" != "$fc" ] && note=" (recorded: without the engine's position line)"
+    eng=$(printf '%s' "$eng" | sed 's/-At procedure [^|]*|//'); fc=$(printf '%s' "$fc" | sed 's/-At procedure [^|]*|//')
+    if [ "$eng" = "$fc" ] && [ -n "$eng" ]; then echo "OK   under a snapshot, $call$note [$(printf '%s' "$eng" | cut -c1-150)]"
+    else echo "DIFF under a snapshot, $call"; echo "     engine: $eng"; echo "     fc:     $fc"; fail=1; fi
+done
 
 # THE ENGINE READS WHAT FIRE-CRAB WROTE: the server stops, and the
 # engine opens its file
