@@ -51,6 +51,7 @@ shift $((OPTIND - 1))
 [ -d "$SUITE/tests" ] || { echo "FAIL no suite at $SUITE"; exit 1; }
 
 mkdir -p "$QA" "$OUT"
+rm -f "$OUT/server-died.txt"
 # the suite, copied: the plugin writes beside it, and the checkout is a
 # submodule nobody edits
 rsync -a --delete --exclude .git "$SUITE/" "$QA/firebird-qa/"
@@ -61,16 +62,44 @@ rsync -a --delete --exclude .git "$SUITE/" "$QA/firebird-qa/"
 # session dies before a test runs. The rig's conftest lets that one
 # refusal pass: the directory is there and empty, which is what the
 # plugin wanted of it.
+#
+# And the sessions here run SIDE BY SIDE, one per test file, which the
+# plugin was not written for. Two things of its own tripped over that,
+# and both read as failures of whatever was being tested:
+#   - every session removed and re-made that `qa` directory as it
+#     began, under the sessions already running (and two at once died
+#     on each other's rmdir). The rig leaves a directory that is there
+#     alone; the runner empties it once, before the first session.
+#   - the cache of empty databases was written with a plain copy, and
+#     a session reading it meanwhile got half a file ("File size is
+#     less than expected" at a test's first attach). Written beside and
+#     renamed into place now, and once: the plugin's own bookkeeping
+#     never finds what it stored in the same session, so it stored
+#     again before every test.
 cat > "$QA/firebird-qa/conftest.py" <<'PY'
+import os, shutil, tempfile
 import firebird.qa.plugin as _p
 _remove_dir = _p.remove_dir
 def remove_dir(path):
+    if path.name == 'qa' and path.is_dir():
+        return
     try:
         _remove_dir(path)
-    except PermissionError:
-        if not (path.exists() and not any(path.iterdir())):
-            raise
+    except (PermissionError, FileNotFoundError):
+        pass
 _p.remove_dir = remove_dir
+def store_db(self, src_path, page_size=None, sql_dialect=None, charset=None):
+    ods = _p._vars_['ods']
+    stem = f"db-{ods[0]}.{ods[1]}-{page_size}-{sql_dialect}-{charset}"
+    dst = self.cache / (stem + '.fdb')
+    if not dst.exists():
+        fd, tmp = tempfile.mkstemp(dir=self.cache, suffix='.tmp')
+        os.close(fd)
+        shutil.copyfile(src_path, tmp)
+        os.chmod(tmp, 0o666)
+        os.replace(tmp, dst)
+    self.databases[stem] = dst
+_p.DbCache.store_db = store_db
 PY
 EMP="$QA/employee.fdb"
 cp /opt/firebird/examples/empbuild/employee.fdb "$EMP" 2>/dev/null || { echo "FAIL no employee.fdb to copy"; exit 1; }
@@ -94,7 +123,12 @@ fi
 split -d -n "r/$JOBS" "$OUT/files.txt" "$OUT/slice."
 
 run_side() { # <side: fc|engine>
-    local side=$1 pids="" i=0 port srv
+    local side=$1 pids="" i=0 port srv qadir
+    # the plugin's `qa` directory beside the side's employee.fdb, made
+    # (or emptied) ONCE here - see the rig's conftest above
+    qadir="$QA/qa"; [ "$side" = engine ] && qadir=/opt/firebird/examples/empbuild/qa
+    mkdir -p "$qadir" 2>/dev/null; chmod 0777 "$qadir" 2>/dev/null
+    find "$qadir" -mindepth 1 -delete 2>/dev/null
     for s in "$OUT"/slice.*; do
         [ -s "$s" ] || continue
         i=$((i + 1))
@@ -102,21 +136,37 @@ run_side() { # <side: fc|engine>
             conf="$OUT/driver-$side-$i.conf"
             if [ "$side" = fc ]; then
                 port=$((4600 + i))
-                FC_DATABASES_CONF="$QA/fc-databases.conf" FC_ISQL="${ISQL:-isql}" \
-                    "$FCWIRE" serve "127.0.0.1:$port" "$U" "$P" >"$OUT/fcwire-$i.log" 2>&1 &
-                srv=$!
+                # the slice's server, startable AGAIN: a test that kills
+                # it (two did, by memory: 7 and 14 GB before the kernel
+                # stepped in) must cost its own file, not every file
+                # behind it in the slice - 426 of them, the first time.
+                # Address space is capped so that a runaway dies alone.
+                start_srv() {
+                    ( ulimit -v $((6 * 1024 * 1024)); FC_DATABASES_CONF="$QA/fc-databases.conf" FC_ISQL="${ISQL:-isql}" \
+                        exec "$FCWIRE" serve "127.0.0.1:$port" "$U" "$P" ) >>"$OUT/fcwire-$i.log" 2>&1 &
+                    srv=$!
+                    sleep 0.5
+                }
+                : >"$OUT/fcwire-$i.log"
+                start_srv
                 trap 'kill $srv 2>/dev/null' EXIT
-                sleep 0.5
             else
                 port=$REAL
             fi
+            # THE PORT GOES IN THE HOST. The plugin builds the address
+            # it hands the command-line tools (isql, gbak, gfix, gstat,
+            # fbsvcmgr) as `<host>:<path>` and never adds the port, so
+            # with `port =` set apart every tool went to the DEFAULT
+            # port - the engine's - and a test driven through isql
+            # passed on the engine whichever server it was meant for.
+            # The first measurements made with this runner (2133 of
+            # 2894, "73.7%") were of that mixture and mean nothing.
             cat > "$conf" <<CONF
 [firebird.driver]
 servers = $side
 
 [$side]
-host = 127.0.0.1
-port = $port
+host = 127.0.0.1/$port
 user = $U
 password = $P
 CONF
@@ -134,6 +184,11 @@ CONF
             n=0
             while read -r f; do
                 n=$((n + 1))
+                if [ "$side" = fc ] && ! kill -0 "$srv" 2>/dev/null; then
+                    echo "$last" >>"$OUT/server-died.txt"
+                    start_srv
+                fi
+                last=$f
                 x="$OUT/$side-$i/$n.xml"
                 # IN A SESSION OF ITS OWN, and the whole session is ended
                 # when the file is done. A test that times out leaves its
@@ -229,6 +284,7 @@ with open(f"{out}/failing.txt", "w") as f:
         f.write(f"{fc[tid]:7} {tid}{mark}\n")
 PY
 echo "ran in ${SECONDS}s; failing ids: $OUT/failing.txt; logs: $OUT"
+[ -s "$OUT/server-died.txt" ] && { echo "fcwire DIED during (restarted after):"; sed 's/^/    /' "$OUT/server-died.txt"; }
 # nothing of a test should outlive it (each ran in its own session,
 # ended above): say so if something did
 ps -eo pid,etimes,args | grep -c "[/]tmp/pytest-of\|[a]ction_trace_start" | sed 's/^/stray test processes left: /'

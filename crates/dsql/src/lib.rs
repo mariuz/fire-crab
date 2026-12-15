@@ -18895,6 +18895,26 @@ impl<'a> P<'a> {
             }
             let rel = rel.clone();
             self.i += 1;
+            // INSERT INTO rel DEFAULT VALUES; - a store with NO
+            // assignment at all (the defaults are the engine's own
+            // work at the store, not the statement's)
+            if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "DEFAULT")
+                && matches!(self.t.get(self.i + 1), Some(Tok::Ident(w)) if w == "VALUES")
+                && matches!(self.t.get(self.i + 2), Some(Tok::Semi))
+            {
+                self.i += 3;
+                let st = Stream {
+                    name: rel,
+                    alias: None,
+                    derived: None,
+                    sub: self.in_sub,
+                    cur: None,
+                    proc_args: None,
+                    using: Vec::new(),};
+                self.streams.push(st.clone());
+                let ctx = (self.streams.len() - 1) as u8 + self.base;
+                return Some(TrigStmt::Insert(st, ctx, Vec::new(), Vec::new()));
+            }
             if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
                 return None;
             }
@@ -20374,11 +20394,26 @@ pub fn compile_computed_hex(sql: &str) -> Option<String> {
 ///     BEFORE|AFTER INSERT|UPDATE|DELETE [POSITION <n>] AS
 ///   BEGIN <statements> END
 pub fn compile_trigger(sql: &str) -> Option<Vec<u8>> {
+    compile_trigger_rows(sql, true)
+}
+
+/// [compile_trigger] for a DATABASE trigger (`ON CONNECT`, `ON
+/// TRANSACTION START`, ..): the same block, but no row fired it, so the
+/// two implicit contexts OLD and NEW are not there and the body's first
+/// stream is context 0, not 2 (probed: an ON DISCONNECT body's
+/// `blr_store` names its relation at context 0). The header is still
+/// written `FOR <relation> BEFORE INSERT` - any relation; it only
+/// satisfies the parser.
+pub fn compile_db_trigger(sql: &str) -> Option<Vec<u8>> {
+    compile_trigger_rows(sql, false)
+}
+
+fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
     let toks = lex(sql.trim().trim_end_matches(';'))?;
     let mut p = P {
         t: &toks,
         i: 0,
-        streams: vec![
+        streams: if !row { Vec::new() } else { vec![
             Stream {
                 name: "OLD".to_string(),
                 alias: None,
@@ -20395,9 +20430,9 @@ pub fn compile_trigger(sql: &str) -> Option<Vec<u8>> {
                 cur: None,
                 proc_args: None,
                 using: Vec::new(),},
-        ],
+        ] },
         base: 0,
-        outer: Some(2),
+        outer: Some(if row { 2 } else { 0 }),
         sub: None,
         agg_map: Vec::new(),
         agg_mode: false,

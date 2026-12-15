@@ -1503,7 +1503,7 @@ fn respond_write_failed(
 /// a held isql whose next SELECT after a `gfix -shut -force 0` printed
 /// `SQLSTATE = 08003 / connection shutdown / -Database is shutdown.`:
 /// `isc_att_shutdown` with `isc_att_shut_db_down` as the reason item.
-fn respond_kicked(s: &mut TcpStream, enc: &mut Option<Rc4>) -> std::io::Result<()> {
+fn respond_kicked(s: &mut TcpStream, enc: &mut Option<Rc4>, why: i32) -> std::io::Result<()> {
     let mut w = W::default();
     w.int(OP_RESPONSE)
         .int(0)
@@ -1513,7 +1513,7 @@ fn respond_kicked(s: &mut TcpStream, enc: &mut Option<Rc4>) -> std::io::Result<(
         .int(1) // isc_arg_gds
         .int(GDS_ATT_SHUTDOWN)
         .int(1) // isc_arg_gds
-        .int(GDS_ATT_SHUT_DB_DOWN)
+        .int(why)
         .int(0); // isc_arg_end
     w.send(s, enc)
 }
@@ -1574,6 +1574,8 @@ const GDS_ATT_SHUTDOWN: i32 = 335544856;
 /// `isc_att_shut_db_down` - "Database is shutdown." - ...with this as
 /// the reason item behind it (measured on a held isql).
 const GDS_ATT_SHUT_DB_DOWN: i32 = 335545132;
+/// `isc_att_shut_killed` - "Killed by database administrator."
+const GDS_ATT_SHUT_KILLED: i32 = 335545130;
 
 /// `isc_db_corrupt` - "database file appears corrupt (@1)": the head of
 /// the vector a verify attach fails with when the file's TRANSACTION
@@ -4166,6 +4168,9 @@ struct DbGate {
     /// bumped by a forced shutdown; an attachment whose recorded value
     /// is older has been kicked
     kick_gen: std::sync::atomic::AtomicU64,
+    /// the attachments a `DELETE FROM MON$ATTACHMENTS` named, by id:
+    /// each finds itself here at its next request
+    killed: std::sync::Mutex<Vec<i32>>,
 }
 
 /// One listener's AUXILIARY CONNECTION - the second socket an event
@@ -4779,6 +4784,22 @@ impl Database {
     fn kicked(&self) -> bool {
         self.my_kick_gen
             < self.attachments.kick_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Why this attachment's next request answers `isc_att_shutdown`,
+    /// when it does: the database was shut down under it ([kicked]), or
+    /// an administrator deleted its row from `MON$ATTACHMENTS`.
+    fn kick_reason(&self) -> Option<i32> {
+        if self.kicked() {
+            return Some(GDS_ATT_SHUT_DB_DOWN);
+        }
+        let me = session_info().attach_id?;
+        self.attachments
+            .killed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&me)
+            .then_some(GDS_ATT_SHUT_KILLED)
     }
 
     /// The header's shutdown mode - `hdr_shutdown_mode`, the byte at
@@ -11147,6 +11168,9 @@ AlterDomainRename {
     /// holds, on every object (`GrantRevokeNode`, `isGrant` false and
     /// no object named)
     RevokeAll { grantees: Vec<String> },
+    /// `DELETE FROM MON$ATTACHMENTS [WHERE ..]`: the attachments named
+    /// are told to go ([plan_kill_attachments]).
+    KillAttachments { which: KillWhich },
     Grant {
         table: String,
         grantees: Vec<String>,
@@ -19924,8 +19948,15 @@ fn db_triggers(db: &Database, event: i64) -> Option<Vec<TrigDef>> {
     for t in out.iter_mut() {
         let (body, _) = trig_body_of(t)?;
         // no row fired this, so the table a DML trigger may not name has
-        // no counterpart here: any relation is another one
-        if !trig_body_inlineable(&body, "") {
+        // no counterpart here: any relation is another one. And NO
+        // STATEMENT IS RUNNING where these fire, so the two things a
+        // relation's trigger may not hold - an autonomous block, a
+        // statement built at run time - have nothing to collide with:
+        // there is no working copy above them
+        if !db_trig_body_runnable(&body) {
+            if std::env::var("FC_SRV_TRACE").is_ok() {
+                eprintln!("[srv] database trigger {}: a statement of its body is not one this frame runs", t.name);
+            }
             return None;
         }
         let mut names: Vec<&String> = Vec::new();
@@ -21129,6 +21160,29 @@ fn trig_body_inlineable(s: &TrigStmt, table: &str) -> bool {
                 && handlers.iter().all(|(_, h)| trig_body_inlineable(h, table))
         }
         _ => false,
+    }
+}
+
+/// The values text of a PSQL `INSERT INTO <t> DEFAULT VALUES` (no SQL
+/// value list can read so: it is not an expression).
+const STORE_DEFAULT_VALUES: &str = "\u{1}DEFAULT VALUES";
+
+/// [trig_body_inlineable] for a DATABASE trigger's body: the same
+/// statements, and `IN AUTONOMOUS TRANSACTION DO` and `EXECUTE
+/// STATEMENT` with them (what an ON CONNECT body that keeps a log of
+/// sessions is made of).
+fn db_trig_body_runnable(s: &TrigStmt) -> bool {
+    match s {
+        TrigStmt::Autonomous { body, .. } => db_trig_body_runnable(body),
+        TrigStmt::ExecStmt { .. } | TrigStmt::DmlInto { .. } => true,
+        TrigStmt::ForSelect { body, .. } | TrigStmt::While { body, .. } => db_trig_body_runnable(body),
+        TrigStmt::If { then, otherwise, .. } => {
+            db_trig_body_runnable(then) && otherwise.as_deref().is_none_or(db_trig_body_runnable)
+        }
+        TrigStmt::Block { stmts, handlers, .. } => {
+            stmts.iter().all(db_trig_body_runnable) && handlers.iter().all(|(_, h)| db_trig_body_runnable(h))
+        }
+        other => trig_body_inlineable(other, ""),
     }
 }
 
@@ -25127,6 +25181,32 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
         // elements are not taken here (their wire form is per-element
         // variable): both refuse rather than make a scalar column
         (_, _) if !dims.is_empty() && !matches!(base.as_str(), "SMALLINT" | "INTEGER" | "INT" | "BIGINT" | "FLOAT" | "DOUBLE PRECISION" | "DATE" | "TIME" | "TIMESTAMP" | "CHAR" | "CHARACTER" | "NUMERIC" | "DECIMAL") => None,
+        // ...and a QUOTED domain name (`P "position"`, the employee
+        // sample's own `"POSITION" "POSITION"`): the name as written
+        // between the quotes (a quoted type text keeps its case)
+        (q, []) if q.len() > 2 && q.starts_with('"') && q.ends_with('"') && !q[1..q.len() - 1].contains('"') => {
+            let dom = q.to_string(); // quoted: `ods::ddl` keeps its case
+            Some(fire_crab_ods::ddl::ColumnDef {
+                name: name.to_string(),
+                field_type: 0,
+                dtype: 0,
+                length: 0,
+                scale: 0,
+                sub_type: 0,
+                dims: Vec::new(),
+                segment_length: None,
+                charset_id: None,
+                char_len: None,
+                precision: None,
+                not_null,
+                not_null_constraint: not_null,
+                not_null_at: 0,
+                default: None,
+                domain: Some(dom),
+                identity: None,
+                computed: None,
+            })
+        }
         (dom, []) if ident_ok(dom) => Some(fire_crab_ods::ddl::ColumnDef {
             name: name.to_string(),
             field_type: 0,
@@ -28105,7 +28185,44 @@ fn parse_trig_stmt(
         if !up["INSERT".len()..into_kw].trim().is_empty() {
             return None;
         }
+        // `INSERT INTO <t> [(<cols>)] SELECT ..`: there is no VALUES to
+        // take apart, and nothing here needs to - the statement is kept
+        // AS WRITTEN and read by the planner the top level uses, its
+        // `:variables` written in when it runs (a [TrigStmt::DmlInto]
+        // with nothing to take back)
+        {
+            let masked = mask_literals(&up);
+            if find_word(&masked, "VALUES", into_kw).is_none() && find_word(&masked, "SELECT", into_kw).is_some() {
+                let mut binds: Vec<(String, u16)> = Vec::new();
+                for name in named_refs(text) {
+                    let slot = vars.iter().position(|v| *v == name)? as u16;
+                    if !binds.iter().any(|(n, _)| *n == name) {
+                        binds.push((name, slot));
+                    }
+                }
+                return Some(TrigStmt::DmlInto { sql: (text.trim().to_string(), binds), into: Vec::new(), src_off: start });
+            }
+        }
         let values_kw = find_word(&up, "VALUES", into_kw + "INTO".len())?;
+        // `INSERT INTO <t> DEFAULT VALUES`: no list and no values, the
+        // statement's whole tail is the two words. Kept as a store whose
+        // values text is [STORE_DEFAULT_VALUES], which the two renders
+        // spell back as the statement it was.
+        if let Some(def_kw) = find_word(&up, "DEFAULT", into_kw + "INTO".len()) {
+            if def_kw < values_kw
+                && up[def_kw + "DEFAULT".len()..values_kw].trim().is_empty()
+                && up[values_kw + "VALUES".len()..].trim().is_empty()
+            {
+                let table = canon_ident(&text[into_kw + "INTO".len()..def_kw])?;
+                return Some(TrigStmt::Store {
+                    table,
+                    cols: Vec::new(),
+                    exprs: Vec::new(),
+                    raw: Some((STORE_DEFAULT_VALUES.to_string(), Vec::new())),
+                    src_off: start,
+                });
+            }
+        }
         let paren = text.find('(');
         let listed = matches!(paren, Some(o) if o < values_kw);
         let (head_end, tail_start, cols) = if listed {
@@ -29191,14 +29308,15 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
     let as_kw = find_word(&masked, "AS", trig_kw + "TRIGGER".len())?;
     let (head_plan, _) = plan_create_trigger_strict(&format!("{} AS BEGIN END", &s[..as_kw]), db)?;
     let Plan::CreateTrigger { table, mut def } = head_plan else { return None };
-    if table.is_empty() {
-        return None; // a database trigger has no NEW/OLD to check here
-    }
+    // A DATABASE TRIGGER (no table) has no row: neither context exists,
+    // and its body is compiled as any trigger's is - a block, the two
+    // implicit contexts simply never named
+    let db_trigger = table.is_empty();
     let dbr = db.as_ref()?;
-    let columns = dbr.columns(&table);
+    let columns = if db_trigger { Default::default() } else { dbr.columns(&table) };
     let head = &masked[trig_kw..as_kw];
     let before = find_word(head, "BEFORE", 0).is_some();
-    let ev = |w: &str| find_word(head, w, 0).is_some();
+    let ev = |w: &str| !db_trigger && find_word(head, w, 0).is_some();
     let (old_ok, new_ok) = (ev("UPDATE") || ev("DELETE"), ev("INSERT") || ev("UPDATE"));
     // every NEW.<col> / OLD.<col>: a column of the table, a context the
     // events give, and NEW assigned only BEFORE an INSERT or UPDATE
@@ -29291,19 +29409,37 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
     if bare_var_in_dml(&s[begin_kw..], &declared_names(&s[as_kw..begin_kw]), &columns_of) {
         return None; // the engine's -206 on the bare name
     }
-    let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+    // (the compiler wants a relation in the header; a database trigger
+    // borrows one it cannot name a column of)
+    let quoted = if db_trigger {
+        "\"RDB$DATABASE\"".to_string()
+    } else {
+        format!("\"{}\"", table.replace('"', "\"\""))
+    };
     let body_text = expand_listless_inserts(&s[as_kw..], dbr)?;
     let synth = format!("CREATE TRIGGER X FOR {} BEFORE INSERT {}", quoted, body_text);
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
     let cs = db_default_charset(&dbr.bytes(), dbr.page_size);
     fire_crab_dsql::set_default_charset(cs as u16, fire_crab_ods::intl::bytes_per_char(cs) as u16);
-    let blr = fire_crab_dsql::compile_trigger(&synth);
+    let blr = if db_trigger {
+        fire_crab_dsql::compile_db_trigger(&synth)
+    } else {
+        fire_crab_dsql::compile_trigger(&synth)
+    };
     fire_crab_dsql::set_default_charset(0, 1);
     fire_crab_dsql::set_catalog(Vec::new());
     def.blr = blr?;
     // every name the BLR carries must resolve, as the engine's compiler
     // checks (a table, a column, a procedure, a sequence, an exception)
-    fire_crab_ods::ddl::blr_names_resolve(&dbr.bytes(), dbr.page_size, &def.blr, &def.name, Some(&table), true).ok()?;
+    fire_crab_ods::ddl::blr_names_resolve(
+        &dbr.bytes(),
+        dbr.page_size,
+        &def.blr,
+        &def.name,
+        (!db_trigger).then_some(table.as_str()),
+        true,
+    )
+    .ok()?;
     def.source = raw_source(s, &s[as_kw..]);
     def.debug = Vec::new();
     Some((Plan::CreateTrigger { table, def }, Vec::new()))
@@ -31091,7 +31227,15 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
             });
             continue;
         }
+        // the column's own key may name its index too (`ID INT PRIMARY
+        // KEY USING INDEX T_PK`, `.. UNIQUE USING DESC INDEX T_UK`): cut
+        // out here, where the table-level clause's reader can be asked
+        let (cut_item, col_index) = cut_column_using_index(item)?;
+        let item = cut_item.as_str();
         let (mut col, col_key) = parse_column_def(item)?;
+        if col_index.is_some() && col_key.is_none() {
+            return None; // a USING INDEX with no key to back
+        }
         // WHERE this column's own inline key clause stands, in the
         // ORIGINAL item's coordinates (a `CONSTRAINT <name>` prefix
         // ahead of it does not move the ordering)
@@ -31127,7 +31271,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                         name: kname,
                         columns: vec![col.name.clone()],
                         primary,
-                        index: None,
+                        index: col_index,
                     },
                 ),
                 place: fire_crab_ods::ddl::ConstraintPlace::Inline {
@@ -31403,6 +31547,46 @@ fn strip_using_index(t: &str) -> Option<(&str, Option<(String, bool)>)> {
     Some((t[..at].trim_end(), Some((name, desc))))
 }
 
+/// A COLUMN's inline key with its index named: `.. PRIMARY KEY USING
+/// [ASC | DESC] INDEX <name> ..`. The item without the clause, and the
+/// index ([strip_using_index]'s reading of it); the item as it is when
+/// there is none. The outer None is a USING that does not follow a key
+/// or does not parse.
+fn cut_column_using_index(item: &str) -> Option<(String, Option<(String, bool)>)> {
+    let up = item.to_ascii_uppercase();
+    let masked = mask_literals(&up);
+    let Some(at) = find_word_depth0(&masked, "USING", 0) else {
+        return Some((item.to_string(), None));
+    };
+    let before = masked[..at].trim_end();
+    if !(before.ends_with("PRIMARY KEY") || before.ends_with("UNIQUE")) {
+        return None;
+    }
+    // the clause runs to the index's name: USING [dir] INDEX <name>
+    let mut end = at + "USING".len();
+    let mut seen_index = false;
+    loop {
+        let rest = &item[end..];
+        let lead = rest.len() - rest.trim_start().len();
+        let word_len = rest.trim_start().find(char::is_whitespace).unwrap_or(rest.trim_start().len());
+        if word_len == 0 {
+            return None;
+        }
+        let word = &rest[lead..lead + word_len];
+        end += lead + word_len;
+        if seen_index {
+            break;
+        }
+        match word.to_ascii_uppercase().as_str() {
+            "ASC" | "ASCENDING" | "DESC" | "DESCENDING" => {}
+            "INDEX" => seen_index = true,
+            _ => return None,
+        }
+    }
+    let (_, index) = strip_using_index(&item[at..end])?;
+    Some((format!("{} {}", item[..at].trim_end(), item[end..].trim_start()).trim().to_string(), index))
+}
+
 /// Parse one table-level `[CONSTRAINT <name>] PRIMARY KEY|UNIQUE
 /// (<cols>)` clause from an already-uppercased CREATE TABLE item.
 /// None if the item is something else (a column definition or another
@@ -31577,6 +31761,28 @@ fn inline_references_span_from(masked: &str, from: usize) -> Option<(usize, usiz
         };
         p = end;
     }
+    // ...and LAST its index, named (`parse.y`: the actions, then
+    // `constraint_index_opt`): USING [ASC | DESC] INDEX <name>
+    let u = skip_ws(p);
+    if starts_with_word(&masked[u..], "USING") {
+        let mut w = skip_ws(u + "USING".len());
+        for dir in ["ASCENDING", "DESCENDING", "ASC", "DESC"] {
+            if starts_with_word(&masked[w..], dir) {
+                w = skip_ws(w + dir.len());
+                break;
+            }
+        }
+        if starts_with_word(&masked[w..], "INDEX") {
+            let n = skip_ws(w + "INDEX".len());
+            let mut e = n;
+            while e < b.len() && is_ident_byte(b[e]) {
+                e += 1;
+            }
+            if e > n {
+                p = e;
+            }
+        }
+    }
     Some((start, p))
 }
 
@@ -31610,6 +31816,7 @@ fn parse_inline_references(
         t = rest[end..].trim_start();
     }
     let after = t.strip_prefix("REFERENCES")?;
+    let (after, index) = strip_using_index(after)?;
     let (ref_table, ref_columns, on_update, on_delete) = parse_references_tail(after)?;
     Some(fire_crab_ods::ddl::ForeignKeyDef {
         name,
@@ -31619,7 +31826,7 @@ fn parse_inline_references(
         on_update,
         on_delete,
         place: fire_crab_ods::ddl::ConstraintPlace::Inline { col, at },
-        index: None,
+        index,
     })
 }
 
@@ -42775,9 +42982,110 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
     ))
 }
 
+/// Which attachments a `DELETE FROM MON$ATTACHMENTS` names. The one
+/// that runs it is never among them, whatever the WHERE says
+/// (`Monitoring.cpp`: a row for the current attachment is not erased).
+#[derive(Clone, Debug, PartialEq)]
+enum KillWhich {
+    /// no WHERE, `<> CURRENT_CONNECTION`, or a test of the system flag
+    /// (this server has no system attachment to spare)
+    Others,
+    /// `MON$ATTACHMENT_ID = <n>`
+    Id(i64),
+    /// `MON$ATTACHMENT_ID <> <n>`
+    NotId(i64),
+    /// `= CURRENT_CONNECTION`: a row matched, and nobody killed
+    Me,
+}
+
+/// Parse `DELETE FROM MON$ATTACHMENTS [<alias>] [WHERE <cond>]` - the
+/// way a connection is KILLED. The conditions read are the ones this
+/// statement is written with in practice: none at all, the attachment
+/// id compared (`=`, `<>`, `!=`) with `CURRENT_CONNECTION` or a number,
+/// and `MON$SYSTEM_FLAG IS DISTINCT FROM 1`. Anything else is left
+/// refused rather than guessed at - a wrong guess here hangs up on the
+/// wrong client.
+fn plan_kill_attachments(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let toks = user_ddl_tokens(sql)?;
+    let up: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    if up.len() < 3 || up[..3] != ["DELETE", "FROM", "MON$ATTACHMENTS"] {
+        return None;
+    }
+    let mut at = 3;
+    let mut alias: Option<&str> = None;
+    if up.get(at).is_some_and(|t| t != "WHERE") {
+        alias = Some(up[at].as_str());
+        at += 1;
+    }
+    if at == up.len() {
+        return Some((Plan::KillAttachments { which: KillWhich::Others }, Vec::new()));
+    }
+    if up[at] != "WHERE" {
+        return None;
+    }
+    // the condition, its column unqualified
+    let mut c: Vec<&str> = up[at + 1..].iter().map(|s| s.as_str()).collect();
+    if c.len() > 2 && c[1] == "." && (Some(c[0]) == alias || c[0] == "MON$ATTACHMENTS") {
+        c.drain(..2);
+    }
+    let which = match c.as_slice() {
+        ["MON$SYSTEM_FLAG", "IS", "DISTINCT", "FROM", "1"] | ["MON$SYSTEM_FLAG", "=", "0"] => KillWhich::Others,
+        ["MON$ATTACHMENT_ID", op @ ..] => {
+            // `!=` and `<>` may arrive as one token or two
+            let (ne, rest) = match op {
+                ["=", rest @ ..] => (false, rest),
+                ["<>", rest @ ..] | ["!=", rest @ ..] => (true, rest),
+                ["<", ">", rest @ ..] | ["!", "=", rest @ ..] => (true, rest),
+                _ => return None,
+            };
+            match (ne, rest) {
+                (true, ["CURRENT_CONNECTION"]) => KillWhich::Others,
+                (false, ["CURRENT_CONNECTION"]) => KillWhich::Me,
+                (ne, [n]) => {
+                    let n: i64 = n.parse().ok()?;
+                    if ne { KillWhich::NotId(n) } else { KillWhich::Id(n) }
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((Plan::KillAttachments { which }, Vec::new()))
+}
+
+/// Run a [Plan::KillAttachments]: every attachment it names (never the
+/// caller's) leaves `MON$ATTACHMENTS` now and is on the gate's list of
+/// the killed, where its own thread finds it at its next request
+/// ([Database::kick_reason]). Answers how many.
+fn kill_attachments(db: &Database, me: i32, which: &KillWhich) -> i32 {
+    let mut reg = db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner());
+    let hit = |id: i32| match which {
+        KillWhich::Others => true,
+        KillWhich::Id(n) => i64::from(id) == *n,
+        KillWhich::NotId(n) => i64::from(id) != *n,
+        KillWhich::Me => id == me,
+    };
+    // THE COUNT IS OF THE ROWS THE WHERE MATCHED, the caller's own
+    // among them (measured: `.. WHERE MON$ATTACHMENT_ID =
+    // CURRENT_CONNECTION` answers 1 row affected and kills nobody). The
+    // engine's count also holds its two SYSTEM attachments (the cache
+    // writer, the garbage collector) where the WHERE lets them through;
+    // this server has neither, so an unqualified DELETE counts two
+    // fewer here - recorded, not imitated.
+    let matched = reg.iter().filter(|a| hit(a.id)).count() as i32;
+    let gone: Vec<i32> = reg.iter().map(|a| a.id).filter(|&id| id != me && hit(id)).collect();
+    reg.retain(|a| !gone.contains(&a.id));
+    drop(reg);
+    db.attachments.killed.lock().unwrap_or_else(|e| e.into_inner()).extend(gone.iter().copied());
+    matched
+}
+
 /// Parse `DELETE FROM <t> [WHERE <pred>]` and resolve it. Same
 /// contract as `plan_update`: None means SQL error, never a fallback.
 fn plan_delete(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    if let Some(p) = plan_kill_attachments(sql) {
+        return Some(p);
+    }
     // the ORDER BY / ROWS tail, as [plan_update]'s
     if let Some(p) = plan_dml_limited(sql, db_outer, false) {
         return p;
@@ -43821,6 +44129,11 @@ fn execute_dml(
     if let Plan::SetTimeZone { zone } = plan {
         SESSION_ZONE.with(|c| c.set(*zone));
         return Ok((0, 0, 0));
+    }
+    // ...and neither does a kill: it is said to the other sessions
+    if let Plan::KillAttachments { which } = plan {
+        let n = database.as_ref().map_or(0, |db| kill_attachments(db, ctx.attach_id, which));
+        return Ok((0, 0, n));
     }
     if let Plan::SetTimeZoneRefused(e) = plan {
         return Err(ExecErr::Eval(e.clone()));
@@ -81273,7 +81586,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         // MergeNode::dsqlPass: TYPE_INSERT without RETURNING (StmtNodes.cpp:7646)
         Plan::Merge { .. } => describe_dml(2, params, att),
         Plan::Update { .. } => describe_dml(3, params, att), // isc_info_sql_stmt_update
-        Plan::Delete { .. } => describe_dml(4, params, att), // isc_info_sql_stmt_delete
+        Plan::Delete { .. } | Plan::KillAttachments { .. } => describe_dml(4, params, att), // isc_info_sql_stmt_delete
         Plan::ViewTrig { action, .. } => describe_dml(view_trig_stmt_type(*action), params, att),
         Plan::Project { cols, .. } => build_describe(cols, params, att),
         Plan::Join { cols, .. } | Plan::JoinGroup { cols, .. } => build_describe(cols, params, att),
@@ -81362,7 +81675,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         }
         Plan::Insert { .. } | Plan::InsertRefused(_) | Plan::UpdateOrInsert { .. } | Plan::Merge { .. } => 2,
         Plan::Update { .. } => 3,
-        Plan::Delete { .. } => 4,
+        Plan::Delete { .. } | Plan::KillAttachments { .. } => 4,
         Plan::ViewTrig { action, .. } => view_trig_stmt_type(*action),
         Plan::CreateTable { .. } | Plan::CreateIndex { .. } | Plan::DropTable { .. }
         | Plan::DropIndex { .. }
@@ -85582,7 +85895,7 @@ fn emit_rows_inner(
         | Plan::SetTimeZoneRefused(_)
         | Plan::InsertSelect { .. }
         | Plan::Insert { .. } | Plan::InsertRefused(_) | Plan::UpdateOrInsert { .. } | Plan::Merge { .. }
-        | Plan::Update { .. } | Plan::Delete { .. } | Plan::ViewTrig { .. }
+        | Plan::Update { .. } | Plan::Delete { .. } | Plan::KillAttachments { .. } | Plan::ViewTrig { .. }
         | Plan::CreateTable { .. } | Plan::CreateIndex { .. } | Plan::DropTable { .. }
         | Plan::DropIndex { .. }
         | Plan::CreateSequence { .. } | Plan::DropSequence { .. }
@@ -127995,6 +128308,11 @@ fn exec_psql_stmt_inner(
                 cursor_field_guard(f, *n as usize)?;
             }
             let sql = subst_body_query(text, binds, f).ok_or(PsqlStop::Unsupported)?;
+            // a statement kept as written that RETURNS nothing (an
+            // `INSERT .. SELECT`): the ordinary write, and its count
+            if into.is_empty() && split_returning(&sql).1.is_none() {
+                return run_body_dml(&sql, db, ctx, DmlKind::Insert).map(|n| set_row_count(f, n));
+            }
             let (count, rows) = run_body_returning(&sql, db, ctx)?;
             // a blob the statement returned is one it has just stored
             if let Some(d) = db.as_ref() {
@@ -128507,7 +128825,9 @@ fn exec_psql_stmt_inner(
             // would mean inventing one
             // the names are canonical and the text is PARSED AGAIN:
             // spelled through [render_canon_ref]
-            let sql = if cols.is_empty() {
+            let sql = if values == STORE_DEFAULT_VALUES {
+                format!("INSERT INTO {} DEFAULT VALUES", render_canon_ref(table))
+            } else if cols.is_empty() {
                 format!("INSERT INTO {} VALUES ({})", render_canon_ref(table), values)
             } else {
                 format!(
@@ -134401,7 +134721,9 @@ impl VerdictCx<'_> {
                         }
                     }
                 };
-                let sql = if cols.is_empty() {
+                let sql = if values == STORE_DEFAULT_VALUES {
+                    format!("INSERT INTO {} DEFAULT VALUES", render_canon_ref(table))
+                } else if cols.is_empty() {
                     format!("INSERT INTO {} VALUES ({})", render_canon_ref(table), values)
                 } else {
                     format!(
@@ -141554,7 +141876,7 @@ fn after_auth(
     if let Err(e) = fire_db_triggers(&mut database, &SessionCtx { user, attach_id }, DB_TRIG_CONNECT)
     {
         if std::env::var("FC_SRV_TRACE").is_ok() {
-            eprintln!("[srv] ON CONNECT refused the attach");
+            eprintln!("[srv] ON CONNECT refused the attach: {}", e);
         }
         let mut w = W::default();
         w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
@@ -141859,8 +142181,8 @@ fn after_auth(
                 // because answering before consuming the op's arguments
                 // desyncs the stream (the Inc411 lesson, the other way
                 // around).
-                if database.as_ref().is_some_and(|d| d.kicked()) {
-                    respond_kicked(&mut s, &mut enc)?;
+                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
+                    respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
                 // A HANDLE OF ITS OWN. The client may hold several
@@ -141930,8 +142252,8 @@ fn after_auth(
                     continue;
                 }
                 // kicked by a forced shutdown: the engine's vector, no work
-                if database.as_ref().is_some_and(|d| d.kicked()) {
-                    respond_kicked(&mut s, &mut enc)?;
+                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
+                    respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
                 // a PREPARED transaction takes no more statements - only
@@ -142117,8 +142439,8 @@ fn after_auth(
                     continue;
                 }
                 // kicked by a forced shutdown: the engine's vector, no work
-                if database.as_ref().is_some_and(|d| d.kicked()) {
-                    respond_kicked(&mut s, &mut enc)?;
+                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
+                    respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
                 // a PREPARED transaction takes no more statements
@@ -142258,8 +142580,8 @@ fn after_auth(
                     eprintln!("[srv] prepare sql = {:?}", stmt_sql);
                 }
                 // kicked by a forced shutdown: the engine's vector, no work
-                if database.as_ref().is_some_and(|d| d.kicked()) {
-                    respond_kicked(&mut s, &mut enc)?;
+                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
+                    respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
                 last_dml = (0, 0, 0);
@@ -142930,8 +143252,8 @@ fn after_auth(
                     }
                 }
                 // kicked by a forced shutdown: the engine's vector, no work
-                if database.as_ref().is_some_and(|d| d.kicked()) {
-                    respond_kicked(&mut s, &mut enc)?;
+                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
+                    respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
                 // a PREPARED transaction takes no more statements
@@ -142988,6 +143310,7 @@ fn after_auth(
                         | Plan::Savepoint { .. }
                         | Plan::Update { .. }
                         | Plan::Delete { .. }
+                        | Plan::KillAttachments { .. }
                         | Plan::ViewTrig { .. }
                         | Plan::CreateTable { .. }
                         | Plan::CreateIndex { .. }
@@ -144298,8 +144621,8 @@ fn after_auth(
                     eprintln!("[srv] fetch: {:?} (want {}, op {} pos {})", stmt_sql.trim(), want, fop, fpos);
                 }
                 // kicked by a forced shutdown: the engine's vector, no work
-                if database.as_ref().is_some_and(|d| d.kicked()) {
-                    respond_kicked(&mut s, &mut enc)?;
+                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
+                    respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
                 // A SCROLLABLE CURSOR scrolls over its materialised result
@@ -146375,9 +146698,9 @@ fn after_auth(
                     inline_sizes.insert(cur_stmt, n.max(0) as u32);
                 }
                 // kicked by a forced shutdown: the engine's vector, no work
-                if database.as_ref().is_some_and(|d| d.kicked()) {
+                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
                     let _ = (&exec2_args, &out_fmt);
-                    respond_kicked(&mut s, &mut enc)?;
+                    respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
                 // a PREPARED transaction takes no more statements

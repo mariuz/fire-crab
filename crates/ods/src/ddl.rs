@@ -1603,7 +1603,7 @@ pub fn alter_table_add_columns(
     for (col, format_default) in batch {
     let (col, domain_source): (ColumnDef, Option<String>) = match &col.domain {
         Some(dname) => {
-            let dname = dname.trim().trim_matches('"').to_ascii_uppercase();
+            let dname = domain_ref_name(dname);
             let dt = resolve_domain_type(file, page_size, &dname)
                 .ok_or_else(|| format!("Domain {} is not defined", dname))?;
             // the domain's own NOT NULL would need existing rows
@@ -5108,7 +5108,7 @@ pub fn create_table(
     let mut gen_idx: u64 = 0;
     for c in cols {
         if let Some(dname) = &c.domain {
-            let dname = dname.trim().trim_matches('"').to_ascii_uppercase();
+            let dname = domain_ref_name(dname);
             let dt = resolve_domain_type(file, page_size, &dname)
                 .ok_or_else(|| format!("Domain {} is not defined", dname))?;
             let mut rc = c.clone();
@@ -12421,6 +12421,16 @@ enum CtxBind {
 /// (a recursive call names it before it exists) and `own_relation` a
 /// trigger's table (contexts 0 and 1, OLD and NEW). Err names the first
 /// name that does not resolve.
+/// A column's domain as the planner hands it: a bare name is the
+/// catalog's uppercase, a `"quoted"` one is itself.
+fn domain_ref_name(written: &str) -> String {
+    let w = written.trim();
+    match w.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        Some(q) => q.replace("\"\"", "\""),
+        None => w.to_ascii_uppercase(),
+    }
+}
+
 pub fn blr_names_resolve(
     file: &crate::Image,
     page_size: usize,

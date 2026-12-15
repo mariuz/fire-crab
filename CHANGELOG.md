@@ -13,6 +13,62 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the upstream suite, measured honestly; connect triggers, killed connections
+
+### Corrected
+- **The first upstream numbers were not fire-crab's.** The suite's plugin
+  builds the address it hands the command-line tools (`isql`, `gbak`,
+  `gfix`, `gstat`, `fbsvcmgr`) as `<host>:<path>` and never adds the
+  port, so with the port set apart in the driver's configuration every
+  tool went to the default port - the ENGINE's - and a test driven
+  through isql passed on the engine whichever server it was meant for.
+  "2133 of 2894 (73.7%)", "392 fail here only" and "41 of them pass
+  now", in the two entries below and in commit 4c5efa9, measured that
+  mixture. `qa/upstream-qa.sh` puts the port in the host now, and the
+  whole suite run again says: **fire-crab passes 870 of 2897 tests that
+  ran (30.0%)**. The engine's 2485 of 2899 (85.7%) stands.
+- Two tests ran the server out of memory (`core_5647`: DDL by EXECUTE
+  STATEMENT in a loop of autonomous transactions, 7 GB; `gh_6825`,
+  14 GB) and the kernel killed it - and with it every file behind them
+  in their slices, 426 of them. The runner starts a slice's server
+  again when it is gone, names the test it died under, and caps its
+  address space. Both are open.
+- The rig ran its sessions side by side over two things the plugin
+  keeps for one: every session removed and re-made the `qa` directory
+  under the others, and the cache of empty databases was written with a
+  plain copy that a neighbour could read half of ("File size is less
+  than expected"). The rig's conftest leaves the directory alone and
+  writes the cache beside and renames it.
+
+### Converted
+- **A database trigger's body** may hold `IN AUTONOMOUS TRANSACTION DO`,
+  `EXECUTE STATEMENT`, `INSERT .. DEFAULT VALUES` and `INSERT .. SELECT`
+  (nothing holds a working copy where these fire). An ON CONNECT trigger
+  that logs the session - the suite's usual one - REFUSED EVERY ATTACH
+  to its database. And such a trigger can be CREATED here: compiled by
+  the DSQL compiler (`compile_db_trigger`: no OLD/NEW contexts, the
+  first stream is context 0), its BLR the engine's byte for byte.
+- `INSERT INTO <t> DEFAULT VALUES` in PSQL, interpreted and compiled
+  (`blr_store` with an empty statement).
+- **`DELETE FROM MON$ATTACHMENTS`** kills: no WHERE, the attachment id
+  compared with `CURRENT_CONNECTION` or a number, the system flag. The
+  killed connection's next request answers `isc_att_shutdown` /
+  `isc_att_shut_killed`; its row is gone at once. Recorded: the count
+  of an unqualified DELETE is two short of the engine's, which counts
+  its two system attachments; the killed connection's transaction ends
+  when its client next speaks, not at the kill.
+- A COLUMN's key or reference naming its index (`ID INT PRIMARY KEY
+  USING INDEX T_PK`, `.. REFERENCES P USING DESC INDEX T_FK`): 115
+  refusals in the run. A QUOTED domain as a column's type (`P
+  "position"`).
+
+### Tests
+- `qa/serve-real-kill.sh` (21 checks, three connections of the python
+  driver against both servers); `qa/serve-real-suiteddl.sh` (the DDL
+  spellings, catalog compared).
+- `qa/upstream-refusals.py`: for each test of a traced run, the FIRST
+  statement refused, grouped by shape - the list to work from.
+
 ## 2026-12-15 — the service manager the suite's plugin drives
 
 ### Fixed

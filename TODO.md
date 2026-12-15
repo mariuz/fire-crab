@@ -49,30 +49,36 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 
 ## The upstream suite (`qa/upstream-qa.sh`)
 
-Measured 2026-12-15 on this box, both sides: **fire-crab 2133 of 2894 (73.7%), the engine 2485 of 2899
-(85.7%)**; 392 tests fail HERE ONLY - that list (`failing.txt`, the lines marked `[engine passes]`) is the
-backlog. 369 fail on the engine too (the box: `databases.conf` is root's, replication is not set up, and
-the `arno/optimizer` tests' own helper is missing) and are nobody's to fix here. After the users and
-service-manager batch, 41 of the 392 pass; of the rest:
+Measured 2026-12-15 on this box: **fire-crab passes 870 of 2897 (30.0%), the engine 2485 of 2899 (85.7%)**.
+(The 73.7% first written here was wrong: the plugin sent every isql / gbak / gfix to the engine's port - see
+the changelog.) Most failures are a statement REFUSED, and what follows from it. `FC_SRV_TRACE=1
+qa/upstream-qa.sh -o DIR; qa/upstream-refusals.py DIR` lists each test's FIRST refusal by shape; of 1196
+tests that met one:
 
-- [ ] ~140 reach their assertion and differ in OUTPUT - one behaviour each (the long tail). Work the list.
-- [ ] Trace sessions (`isc_action_svc_trace_start`, `act.trace`): 32 refusals, ~20 tests.
-- [ ] ON CONNECT / ON DISCONNECT database triggers refuse the attach (21).
-- [ ] `WITH LOCK SKIP LOCKED` inside PSQL (18 refusals, the read-consistency restart tests).
-- [ ] `con.info.get_table_access_stats()` (9): the per-table statistics info item.
-- [ ] `local_backup` / `local_restore` (the backup as a STREAM over the service, 9); `isc_spb_bkp_stat`.
+- [ ] `CREATE OR ALTER PROCEDURE` / `FUNCTION` / `TRIGGER` / `PACKAGE` bodies outside the PSQL surface
+      (86 + 11 + 12 + 24, and `EXECUTE BLOCK` 17): the long tail of PSQL. Work it by body.
+- [ ] The server DIES of memory under `tests/bugs/core_5647_test.py` (DDL by EXECUTE STATEMENT in a loop of
+      autonomous transactions) and `gh_6825_test.py`. Find the growth.
+- [ ] Service starts not framed (21): trace sessions (action 22), validate / repair, `local_backup`.
+- [ ] A self-referencing CTE beside another CTE (14).
+- [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and
+      everything that reads the view after.
+- [ ] `CREATE COLLATION` with attributes (`'NUMERIC-SORT=1'`, `'LOCALE=..'`, 25) and a USER collation in a
+      column's or domain's COLLATE (12): needs the comparison to honour a catalog collation.
+- [ ] `INSERT INTO t SELECT ..` shapes refused (17); `SELECT 'point' msg, p.* FROM proc` (9).
+- [ ] DDL privileges: `GRANT CREATE TABLE / ALTER ANY .. / DROP ANY ..` (~50), `CREATE OR ALTER MAPPING`.
+- [ ] `ALTER DATABASE ENCRYPT`, `.. SET LINGER`; `CREATE LOCAL TEMPORARY TABLE`; `SET BIND OF`;
+      `ALTER CHARACTER SET`; `COMMENT ON PARAMETER`; `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and
+      `EXECUTE STATEMENT .. ON EXTERNAL` in PSQL.
+- [ ] A refusal is `Dynamic SQL Error` and nothing else, where the engine names the token or the object:
+      a test that EXPECTS an error fails on the text. (The unknown domain of a column, for one.)
+- [ ] Killed connections: the victim's transaction should end AT the kill; the affected-rows count.
 - [ ] Users, what is left: the store is the PROCESS's (persist it); who may run a user statement is not
-      checked; effect at once, not at commit; execute-time WARNINGS (`ALL on ALL is not granted`); `ALTER
-      USER` of the user the server was started with; `SEC$DB_CREATORS`, mappings. Next behind the fixture:
-      PRIVILEGE CHECKS for an ordinary user (`no permission for SELECT access to TABLE ...`), system
-      privileges (functional/syspriv), `SHOW GRANTS`.
+      checked; effect at once, not at commit; execute-time WARNINGS; `SEC$DB_CREATORS`, mappings; PRIVILEGE
+      CHECKS for an ordinary user, system privileges (functional/syspriv), `SHOW GRANTS`.
 - [ ] Service properties not converted: the SQL dialect, deny-new-attachments / -transactions, replica mode;
-      validate / repair through the service (actions 30, 3); `MON$PAGE_BUFFERS` where the header says 0.
-- [ ] Single statements: `ALTER DATABASE ENCRYPT`, `CREATE SCHEMA "..."` quoted, `unlist(... returning
-      <type>)`, `CAST(... AS TIME WITH TIME ZONE FORMAT ...)`, `ALTER SESSION RESET`, `generate_series` as
-      an INSERT source, `mon$auto_commit`, `set_cursor_name`, `SYSTEM.CLIENT_VERSION`.
-- [ ] The explained plan (`isc_info_sql_explain_plan`) answers nothing. It is NOT in the 392 only because
-      the suite's own helper fails first on this box; it needs the optimizer's cost-based join order.
+      `MON$PAGE_BUFFERS` where the header says 0.
+- [ ] The explained plan (`isc_info_sql_explain_plan`) answers nothing; needs the cost-based join order.
 
 ## Decisions waiting for an owner
 
