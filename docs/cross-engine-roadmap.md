@@ -67,7 +67,7 @@ right-hand columns are the bridges' state TODAY and the next step.
 |---|---|---|---|
 | `src/dsql` parser, `pass1`, `gen` (SQL -> BLR) | `dsql` | L2 today (`RDB$VIEW_BLR`, the BLR of a prepared statement). Next L4: `DsqlStatement` BLR straight from the linked engine for ANY statement | R2: none sensible (the parser is one unit); R4 |
 | `par.cpp`, `blp.h` BLR parse | `ods::blr` | L3: `PAR_blr` needs a pool and a `CompilerScratch` - L4 | R2: BLR pretty-print (`fb_print_blr` path) |
-| `cmp.cpp`, `Statement`, node classes (`ExprNodes`, `StmtNodes`, `BoolNodes`, `AggNodes`, `WinNodes`) | `exe` | **L5 done**: `live.request` - compile BLR, run the request, read every message - beside `exe` on the same bytes and on `dsql`'s. `blr_block` with WHEN ANY converted from what it showed. A searched UPDATE / DELETE, INSERT .. VALUES, ROW_COUNT and the statement savepoint converted too (against an overlay, `execute_writing`), and `apply_changes` writes the result into the file, which the engine reads as its own. Next: `exe`'s remaining refusals (a write under a cursor, to a constrained or an indexed table; handler conditions other than ANY; floating-point errors) | R2 per node `execute` is virtual (no cross-object call): replace through a source hook or R4 |
+| `cmp.cpp`, `Statement`, node classes (`ExprNodes`, `StmtNodes`, `BoolNodes`, `AggNodes`, `WinNodes`) | `exe` | **L5 done**: `live.request` - compile BLR, run the request, read every message - beside `exe` on the same bytes and on `dsql`'s. `blr_block` with WHEN ANY converted from what it showed. A searched UPDATE / DELETE, INSERT .. VALUES, ROW_COUNT and the statement savepoint converted too (against an overlay, `execute_writing`), and `apply_changes` writes the result into the file, which the engine reads as its own. Writes under an open cursor, to constrained and indexed tables, the engine's savepoints, EXTRACT, exact numbers as text, and INT128 arithmetic typed by the node are converted since (270 requests compared, 266 agree, 2026-12-15). Next: `exe`'s remaining refusals - a cursor that reads what its loop writes (the lazy fetch), handler conditions other than ANY, a double or a temporal as text, string truncation's vector | R2 per node `execute` is virtual (no cross-object call): replace through a source hook or R4 |
 | `evl.cpp`, `mov.cpp`, `cvt.cpp`, `cvt2.cpp`, `common/cvt.cpp`, `CvtFormat` conversions and comparison | `ods::format`, `wire` casts | **L1/L2 done** for text forms. Next L3: `CVT_move` / `CVT2_compare` over two descriptors - the conversion matrix cell by cell | **R2 next**: `CVT2_compare`, `CVT_get_*` are free functions called everywhere - the highest-yield replacements |
 | `SysFunction.cpp` built-ins | `wire` (textual evaluator), `exe` | **L2 done** (`eval`); R1 beside them | R2: each `eval*` is static - replace via the function table (`SysFunction::functions[]` entries are pointers: patchable at load) |
 | `common/DecFloat.cpp`, `Int128.cpp`, `BigInteger` | `ods::{decfloat,decmath}` | **L1/L2 done** (text, arithmetic, math) | R2 next: `DecimalStatus`-taking members of `Decimal128` (layout is two u64) |
@@ -132,11 +132,20 @@ right-hand columns are the bridges' state TODAY and the next step.
    undid is followed on the pages, and the file written lies as the
    engine's (`apply_writing`); the request holds the engine's
    savepoints (a loop's only over changes). The index entries written are the
-   engine's reference counts (`IndexRefs`). Next: the cache's
-   precedences in `find_space` (a back version after a backout -
-   pinned), the cursor that does read it
-   (a lazy fetch), then the wire server serving a writing procedure
-   through this route. Unlocks DPM, VIO, BTR key building, the executor and
+   engine's reference counts (`IndexRefs`). The expressions the
+   comparison then tripped over are converted as it found them
+   (2026-12-15): a built-in function's error under a handler, EXTRACT,
+   `||` and an assignment of an exact number as text, a CAST that
+   rounds or overflows, and arithmetic past BIGINT - typed by the
+   node's descriptor as the engine types it (INT128 where a factor is
+   a BIGINT), with the narrowing's own error. Next, in this order: the
+   wire server serving a writing procedure through this route (the
+   point of it all); the cursor that reads what its loop writes (a
+   lazy fetch); what is still declined in expressions (a double or a
+   temporal as text, the string truncation vector, the time zone
+   parts); and the cache's precedences in `find_space` (a back version
+   after a backout - pinned; read 2026-12-15 and found to hang on the
+   request's record buffers, so it waits). Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.
 2. **R2 breadth**: `CVT2_compare` and the `CVT_get_*` family, `Decimal128`
    arithmetic (`Compressor`, `Difference`, `IndexNode` and `IndexJumpNode` are done) - each a line
