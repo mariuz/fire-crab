@@ -605,6 +605,9 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // a BIGINT product is an INT128: past BIGINT's range it is no error until something narrows it
         ("P_MUL_WIDE", "(A BIGINT, B INTEGER, W INTEGER) RETURNS (D DOUBLE PRECISION, R BIGINT) AS BEGIN IF (W = 1) THEN D = A * 4000000000; IF (W = 2) THEN R = (A * 4000000000) / 8000000000; IF (W = 3) THEN R = A * B * B; IF (W = 4) THEN R = A * B; SUSPEND; END",
             vec![vec!["4000000000", "2000000000", "1"], vec!["4000000000", "2000000000", "2"], vec!["4000000000", "2000000000", "3"], vec!["4000000000", "2000000000", "4"], vec!["4000000000", "3000000000", "4"], vec!["-5", "7", "3"]]),
+        // a number assigned to text: a VARCHAR, a CHAR that pads, an output parameter, a scaled one
+        ("P_NUM_TEXT", "(A BIGINT) RETURNS (V VARCHAR(20), C CHAR(12), L INTEGER) AS DECLARE N NUMERIC(9, 3); DECLARE S VARCHAR(8); BEGIN N = A / 8.000; V = A; C = N; S = A * 2; L = CHAR_LENGTH(S || '|' || C || '|'); SUSPEND; V = N; C = -A; S = N / 1; L = CHAR_LENGTH(S); SUSPEND; END",
+            vec![vec!["5"], vec!["-3"], vec!["0"], vec!["123456"], vec!["9223372036854775807"]]),
         ("P_EXC_CONV", "(S VARCHAR(10)) RETURNS (R INTEGER) AS BEGIN R = CAST(S AS INTEGER); SUSPEND; WHEN ANY DO BEGIN R = -12; SUSPEND; END END", vec![vec!["42"], vec!["4x"]]),
         ("P_JOIN", "(A INTEGER) RETURNS (X INTEGER, Y INTEGER) AS BEGIN FOR SELECT A.ID, B.ID FROM T A JOIN T B ON B.K = A.K AND B.ID > A.ID WHERE A.ID <= :A ORDER BY 1, 2 INTO :X, :Y DO SUSPEND; END", vec![vec!["5"]]),
     ];
@@ -703,7 +706,9 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     // products past BIGINT - the engine's INT128, a value there or an
     // error of the narrowing, which this executor's widthless integers
     // cannot tell apart. A new one is a regression
-    assert_eq!(refused.len(), 7, "{:?}", refused);
+    // ...and two of P_NUM_TEXT: a number longer than the text it is
+    // assigned to, an INT128 quotient narrowed (both the engine's errors)
+    assert_eq!(refused.len(), 9, "{:?}", refused);
     // and the writes that break a constraint leave BOTH with the engine's
     // error, word for word: a duplicate primary key stored, a NULL for
     // the key, an UPDATE colliding on its way, a duplicate in a unique
@@ -728,8 +733,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
-    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_CURSELF[") || r.contains("a product past BIGINT")), "{:?}", refused);
-    assert!(requests >= 238 && messages >= 5370);
+    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_CURSELF[") || r.contains("a product past BIGINT") || r.starts_with("P_NUM_TEXT[")), "{:?}", refused);
+    assert!(requests >= 243 && messages >= 5385);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

@@ -3493,6 +3493,18 @@ fn coerce_arg(v: Value, slot: &MsgSlot) -> Result<Value, String> {
 /// fit) - is NOT this executor's to convert: it refuses, and the source
 /// interpreter, which casts into the declared type and knows the
 /// statement's position, answers it.
+/// The text of a scaled integer (cvt.cpp's `integer_to_text`): the point
+/// where the scale puts it, `0.0050`, `-0.5`; zeros appended for a scale
+/// above nought.
+fn scaled_text(raw: i64, sc: i8) -> String {
+    if sc >= 0 {
+        return format!("{}{}", raw, "0".repeat(sc as usize));
+    }
+    let digits = (-(sc as i32)) as usize;
+    let (abs, pow) = (raw.unsigned_abs() as u128, 10u128.pow(digits as u32));
+    format!("{}{}.{:0width$}", if raw < 0 { "-" } else { "" }, abs / pow, abs % pow, width = digits)
+}
+
 fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     let Some(slot) = slot else { return Ok(v) };
     let (pad, bytes) = match slot.dtype {
@@ -3500,18 +3512,23 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
         blr::DT_VARYING | blr::DT_VARYING2 => (false, slot.length as usize),
         _ => return Ok(v),
     };
-    let t = match v {
+    let (t, number) = match v {
         Value::Null => return Ok(v),
-        Value::Text(t) => t,
-        _ => return Err("text assignment outside this executor".into()),
+        Value::Text(t) => (t, false),
+        // an exact number is its text (cvt.cpp's integer_to_text), where
+        // it fits; one that does not is the engine's string truncation,
+        // left to the interpreter
+        Value::Int(n) => (n.to_string(), true),
+        Value::Scaled(raw, sc) => (scaled_text(raw, sc), true),
+        _ => return Err("an assignment to text of a value that is no text and no exact number - unconverted".into()),
     };
     let bpc = fire_crab_ods::intl::bytes_per_char(fire_crab_ods::intl::charset_id(slot.ttype as i16))
         .max(1) as usize;
     let width = bytes / bpc;
     let chars: Vec<char> = t.chars().collect();
     let mut out: String = if chars.len() > width {
-        if chars[width..].iter().any(|&c| c != ' ') {
-            return Err("text assignment outside this executor".into());
+        if number || chars[width..].iter().any(|&c| c != ' ') {
+            return Err("an assignment to text past its width - unconverted".into());
         }
         chars[..width].iter().collect()
     } else {
@@ -3680,6 +3697,14 @@ fn coerce_num(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
                 _ => i64::try_from(r).is_ok(),
             };
             if !fits {
+                // An INT128 value narrowed is ANOTHER error in the engine
+                // (Int128::toInt64 / toInteger: isc_arith_except with the
+                // integer overflow) - and not always (a BIGINT * INTEGER
+                // product answered *numeric value is out of range*,
+                // P_MUL_WIDE). Which, this executor cannot tell: declined
+                if matches!(v, Value::Int128(..)) {
+                    return Err("a value past BIGINT narrowed into an integer - unconverted".into());
+                }
                 return Err("numeric value is out of range".into());
             }
             Ok(mk_num(r, slot.scale))
@@ -11141,12 +11166,7 @@ impl<'a> Exec<'a> {
                     let text = |v: &Value| match v {
                         Value::Text(t) => Ok(t.clone()),
                         Value::Int(n) => Ok(n.to_string()),
-                        Value::Scaled(raw, sc) if *sc >= 0 => Ok(format!("{}{}", raw, "0".repeat(*sc as usize))),
-                        Value::Scaled(raw, sc) => {
-                            let digits = (-(*sc as i32)) as usize;
-                            let (abs, pow) = (raw.unsigned_abs() as u128, 10u128.pow(digits as u32));
-                            Ok(format!("{}{}.{:0width$}", if *raw < 0 { "-" } else { "" }, abs / pow, abs % pow, width = digits))
-                        }
+                        Value::Scaled(raw, sc) => Ok(scaled_text(*raw, *sc)),
                         _ => Err("concatenation over a value that is no text and no exact number - unconverted".to_string()),
                     };
                     return Ok(Value::Text(format!("{}{}", text(&lv)?, text(&rv)?)));

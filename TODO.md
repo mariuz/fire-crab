@@ -297,9 +297,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             BIGINT answers *numeric value is out of range*, where `A * B * B` (1.6e28) answers the
             INT128 narrowing's error. Converting it wants the node's descriptor at evaluation
             (`arith_desc` has it at the parse).
-      - [ ] `fire_crab_exe`: an INTEGER assigned to a VARCHAR variable answers *text assignment outside
-            this executor* - worded as an error, where it is a refusal (seen in a first `P_MUL_WIDE`).
-            Convert (the integer's text) or word it *unconverted*.
+      - [ ] `fire_crab_exe`: a number assigned to text that does NOT fit, and a double or a temporal
+            assigned to text, are declined (an exact number that fits is converted, 2026-12-15): the
+            engine's string truncation vector names both lengths.
       - [ ] the wire server maps the executor's *MOD by zero* text to no engine vector (it falls back
             to the interpreter); unhandled, the engine's is `isc_arith_except` + integer divide by
             zero, as `P_ARITH_ERR` shows.

@@ -13,6 +13,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a number assigned to text
+
+### Converted
+- `fire_crab_exe`: an integer or a scaled number assigned to a VARCHAR
+  or CHAR variable or output is its text (`integer_to_text`; a CHAR
+  pads), where it fits. It was refused - in words the live comparison
+  read as an error. One that does not fit (the engine's string
+  truncation) is declined, and says *unconverted*.
+
+### Fixed
+- `fire_crab_exe`: a value past BIGINT (INT128-backed) narrowed into an
+  integer variable raised *numeric value is out of range*; the engine's
+  `Int128::toInteger` / `toInt64` raise the integer overflow under
+  `isc_arith_except` - and not in every case seen. Declined, like the
+  product past BIGINT.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_NUM_TEXT` - 243 requests, 234 agree, 9 refused.
+
 ## 2026-12-15 — a product past BIGINT is not an overflow
 
 ### Fixed
