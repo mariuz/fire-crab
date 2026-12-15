@@ -1228,6 +1228,22 @@ pub fn delete_version(file: &mut Image, page_size: usize, rel: u16, page_no: u32
     delete_tail(file, page_size, rel, flags, next, hints)
 }
 
+/// The data of the record on a line, whole (its pieces gathered, the
+/// compression undone, a tail past its format's length that is only fill
+/// dropped): what [backout] is given of the version a record goes back to.
+pub fn whole_image(file: &Image, page_size: usize, rel: u16, page_no: u32, line: u16) -> Option<Vec<u8>> {
+    let dp = crate::page_at(file, page_size, page_no).and_then(crate::data::DataPage::decode)?;
+    let head = dp.record(line)?;
+    let mut image = crate::data::assembled_image(file, page_size, &head)?;
+    let length = crate::relation_formats(file, page_size, rel)
+        .iter()
+        .find(|(n, _)| *n == head.format)
+        .and_then(|(_, descs)| descs.iter().filter(|d| d.offset != 0).last())
+        .map_or(0, |d| d.offset as usize + d.length as usize);
+    crate::dml::trim_fill_tail(&mut image, length);
+    Some(image)
+}
+
 /// `VIO_backout`'s page work for a version with one behind it: the
 /// version of a transaction that never committed goes, and the one
 /// behind is the record again. `image` is that version's data, whole.

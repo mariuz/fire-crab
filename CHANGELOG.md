@@ -13,6 +13,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — an undone change and an undone erase are followed too
+
+### Converted
+- `fire_crab_exe::undo_to`, the rest of `VerbAction::undo`: a record
+  the request had written before the savepoint is rewritten as it was
+  then (the savepoint's undo data, `VIO_update_in_place` -
+  `dpm::rewrite`); one first changed or erased since goes back to the
+  version behind it (`VIO_backout` - `dpm::backout`, given the old
+  version's data from the image the request started on,
+  `dpm::whole_image`). With the stores of the entry below, every undo
+  is followed, record by record in record-number order.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_X_UNDO2` - a table of twenty-four records over several pages;
+  some changed, one stored and one erased before a block in which
+  records are grown, shrunk, erased, changed a second time, stored and
+  changed, all undone; nine more stored; the table read in page order:
+  185 requests, 184 agree.
+
 ## 2026-12-15 — an undone store is followed on the pages
 
 ### Converted
