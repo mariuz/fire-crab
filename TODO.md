@@ -302,19 +302,11 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
                declined; the dead versions' index entries are not taken out (the engine's
                `VIO_backout` does); the update conflict of a committed head the snapshot does not see IS answered
                (2026-12-15, `Exec::conflict`).
-            2. A transaction that has written is served (2026-12-15) - except a record whose head
-               is ITS OWN version from an earlier statement: that wants `PageOp::Rewrite` on the
-               first write, the savepoint undo restoring the earlier statement's image (not a
-               backout), and `IndexRefs` taking an own version as undo data whose key may have to
-               come OUT of the index (its count goes negative - today an error). A savepoint or a
-               block open around the call (windows with ids of their own) is declined whole.
-            5. COST: measured 2026-12-15 on a quiet machine - `fkaction` alone 100 s, the battery
-               alone 300 s; the slow sweeps 61/62 were the machine's load, not this route.
-            6. THE POSITION LINE (`-At procedure "P" line: L, col: C`) of an error the route raises
-               is recovered by re-running the body in the source interpreter
-               (`runtime_with_position`) - absent where that cannot run the body. Wanted: the BLR
-               offset of the raising statement mapped through the debug blob (`fb_dbg_map_src2blr`).
-               An ACTIVE head (another writer, not ended) is still declined - the engine waits.
+            2. A transaction that has written is served, its own versions of earlier statements
+               included (2026-12-15, `Head::Own`). Left: an own version of an OLDER FORMAT is
+               declined; the key an overwritten own version alone had stays in the index; a
+               savepoint or a block open around the call (windows with ids of their own) is
+               declined whole.
             3. A body that suspends is served for EXECUTE PROCEDURE (2026-12-15, halted at its
                first row). `SELECT ... FROM` a writing procedure is not routed at all (every row,
                and the rows a failing body owes before its error); generators (this server's

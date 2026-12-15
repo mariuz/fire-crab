@@ -13,6 +13,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the transaction's own version, written again
+
+### Converted
+- A server's request writing a record whose head is THE TRANSACTION'S
+  OWN version of an earlier statement (`Head::Own`) rewrites it in
+  place (`PageOp::Rewrite` - the engine's `VIO_update_in_place`), as it
+  does a record it wrote itself; a block of the body undone writes the
+  earlier statement's version back (`PageOp::Restore`), not a backout.
+  The index entries follow as for any change over the version read;
+  the key an overwritten own version alone had is left in the index
+  (the engine takes it out when the statement's savepoint is released
+  into the transaction's).
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh` (25 checks): the same procedure twice
+  in one transaction, then procedures over the client's own UPDATE,
+  DELETE and INSERT - with a block undone over those records -
+  committed; the same rolled back; and again over what the rollback
+  left. Teeth: nine calls served.
+
 ## 2026-12-15 — a writing procedure that suspends, executed
 
 ### Converted

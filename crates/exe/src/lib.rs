@@ -589,6 +589,17 @@ const CHECK_VIOLATED: &str = "check_constraint";
 pub const INT128_NARROWED: &str = "integer overflow of an INT128 narrowed";
 const FLOAT_DIVIDE_BY_ZERO: &str = "arithmetic exception, numeric overflow, or string truncation -Floating-point divide by zero.  The code attempted to divide a floating-point value by zero.";
 
+/// What is at a record's head when a server's request first writes it
+/// (`Exec::head_for_write`).
+enum Head {
+    /// the version the request read, under these - the data of each
+    /// version the record goes back to as a dead one over it is backed
+    /// out (none: it IS the head)
+    Read(Vec<Vec<u8>>),
+    /// the transaction's own version of an earlier statement, as it is
+    Own(Vec<Value>),
+}
+
 /// The engine's `isc_deadlock` / `isc_update_conflict` /
 /// `isc_concurrent_transaction`, as a writing request raises it: this,
 /// then the number of the transaction whose committed version the
@@ -6326,6 +6337,10 @@ struct Exec<'a> {
     /// the records whose dead head the request backed out before writing
     /// ([PageOp::Clear]), and the data of the version they went back to
     cleared: std::collections::HashMap<(u16, u64), Vec<u8>>,
+    /// the records whose head was THE TRANSACTION'S OWN when the request
+    /// first wrote them (an earlier statement's version), as they were:
+    /// written again in place, and what an undo writes back
+    owned: std::collections::HashMap<(u16, u64), std::sync::Arc<Vec<Value>>>,
     placement_lost: bool,
     /// everything done to that copy, in order ([PageOp])
     page_ops: Vec<PageOp>,
@@ -6620,6 +6635,7 @@ fn bind_and_execute_mode_inner(
         place_hints: Default::default(),
         placeable: Default::default(),
         cleared: Default::default(),
+        owned: Default::default(),
         placement_lost: false,
         page_ops: Vec::new(),
         journal: Vec::new(),
@@ -8998,7 +9014,12 @@ impl<'a> Exec<'a> {
                     (Some(rel), Some(r), _) => {
                         todo.entry((rel, r)).or_insert(match held.get(&(rel, r)) {
                             Some(Some(row)) => Undo::Rewrite(row.clone()),
-                            _ => Undo::Backout,
+                            // (the transaction's own version of an earlier
+                            // statement: written back, not backed out)
+                            _ => match self.owned.get(&(rel, r)) {
+                                Some(row) => Undo::Rewrite(Some(row.clone())),
+                                None => Undo::Backout,
+                            },
                         });
                     }
                     _ => ok = false,
@@ -9266,7 +9287,7 @@ impl<'a> Exec<'a> {
     /// Anything else is not this route's: an ACTIVE or limbo head
     /// (another writer - a wait, or a conflict), a committed head the
     /// reader's SNAPSHOT does not see (the engine's update conflict).
-    fn head_for_write(&self, rel: u16, recno: u64) -> Result<Vec<Vec<u8>>, String> {
+    fn head_for_write(&self, rel: u16, recno: u64) -> Result<Head, String> {
         use fire_crab_ods::{dpm, tip::TxState, tra};
         let record = |page: u32, line: u16| {
             fire_crab_ods::page_at(self.file, self.page_size, page)
@@ -9283,9 +9304,21 @@ impl<'a> Exec<'a> {
             .ok_or("no version of it is the reader's")?;
         if seen.walked == 0 {
             return match tips.state(head.transaction) {
-                Some(TxState::Committed) => Ok(Vec::new()),
-                _ if head.transaction == 0 => Ok(Vec::new()),
-                _ if own.contains(head.transaction) => Err("its head is the transaction's own, of an earlier statement".into()),
+                // THE TRANSACTION'S OWN, of an earlier statement: the
+                // engine writes such a version again in place
+                // (`VIO_update_in_place`), and an undo writes it back
+                _ if own.contains(head.transaction) => {
+                    let formats = fire_crab_ods::format::relation_formats(self.file, self.page_size, rel);
+                    let (newest, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("relation has no format")?;
+                    if *newest != seen.format {
+                        return Err("the transaction's own version, of an older format".into());
+                    }
+                    let mut image = seen.image;
+                    dpm::trim_to_format(self.file, self.page_size, rel, seen.format, &mut image);
+                    Ok(Head::Own(fire_crab_ods::format::decode_record(&image, descs)))
+                }
+                Some(TxState::Committed) => Ok(Head::Read(Vec::new())),
+                _ if head.transaction == 0 => Ok(Head::Read(Vec::new())),
                 _ => Err("its head is another transaction's, not ended".into()),
             };
         }
@@ -9326,7 +9359,7 @@ impl<'a> Exec<'a> {
         let mut image = seen.image;
         dpm::trim_to_format(self.file, self.page_size, rel, seen.format, &mut image);
         images.push(image);
-        Ok(images)
+        Ok(Head::Read(images))
     }
 
     /// THE UPDATE CONFLICT of a server's request, raised where the engine
@@ -9362,7 +9395,7 @@ impl<'a> Exec<'a> {
         }
         // a record the request already wrote - stored, or changed before:
         // the engine rewrites its own version in place
-        let again = self.overlay.get(&rel).is_some_and(|w| w.contains_key(&recno));
+        let mut again = self.overlay.get(&rel).is_some_and(|w| w.contains_key(&recno));
         if !self.settled(rel) {
             if std::env::var("FC_EXE_TRACE").is_ok() {
                 eprintln!("[exe] page work lost: relation {} is not settled", rel);
@@ -9375,7 +9408,13 @@ impl<'a> Exec<'a> {
         // out first
         if !again && ANY_LAYOUT.with(|a| a.get()) && !self.cleared.contains_key(&(rel, recno)) {
             match self.head_for_write(rel, recno) {
-                Ok(images) => {
+                // the transaction's own version: rewritten in place, as
+                // one the request wrote before is
+                Ok(Head::Own(row)) => {
+                    self.owned.insert((rel, recno), std::sync::Arc::new(row));
+                    again = true;
+                }
+                Ok(Head::Read(images)) => {
                     for image in images {
                         let op = PageOp::Clear { rel, recno, image: image.clone() };
                         let page_size = self.page_size;

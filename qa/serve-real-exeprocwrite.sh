@@ -21,9 +21,8 @@
 #   * over what the rollback left: the dead versions backed out first
 #     (PageOp::Clear), as the engine does;
 #   * in a transaction that has written already;
-#   * and the slice's edges, pinned: a record the transaction wrote in
-#     an earlier statement, a record committed after the reader's
-#     snapshot began.
+#   * over records the transaction wrote in an earlier statement;
+#   * a body that suspends; the update conflict of a snapshot.
 #
 # Then the ENGINE reads the file fire-crab wrote, and validates it.
 #
@@ -295,10 +294,35 @@ w1=$(served)
 ran=$((ran + 1))
 if [ $((w1 - w0)) -eq 4 ]; then echo "OK   teeth: the executor served the 4 calls in transactions that had written"
 else echo "DIFF teeth: served $((w1 - w0)) of 4 calls in transactions that had written"; grep -a "exe_proc_write" "$LOG" | tail -5 | sed 's/^/     /'; fail=1; fi
-# ...but not a record the transaction wrote in an earlier statement
-edge "a record the transaction has written already" "EXECUTE PROCEDURE P_OUT(1);
+# ...AND RECORDS THE TRANSACTION WROTE IN AN EARLIER STATEMENT: its own
+# version is written again in place (PageOp::Rewrite), and a block
+# undone writes the earlier statement's back (PageOp::Restore)
+o0=$(served)
+both "15 the same procedure twice, then over the client's own writes; committed" "EXECUTE PROCEDURE P_OUT(1);
 EXECUTE PROCEDURE P_OUT(1);
-ROLLBACK;" "its page work was not followed"
+UPDATE W SET K = K + 7, S = S || ' mine' WHERE ID BETWEEN 100 AND 130;
+DELETE FROM W WHERE ID = 140;
+INSERT INTO W VALUES (150150, 4, 'mine');
+EXECUTE PROCEDURE P_ERR(10);
+EXECUTE PROCEDURE P_UPD(13);
+$STATE
+COMMIT;
+$STATE"
+both "16 the same, rolled back" "EXECUTE PROCEDURE P_OUT(2);
+UPDATE W SET K = K + 7 WHERE ID BETWEEN 100 AND 130;
+EXECUTE PROCEDURE P_ERR(12);
+EXECUTE PROCEDURE P_OUT(3);
+$STATE
+ROLLBACK;
+$STATE"
+both "17 and over what that rollback left" "EXECUTE PROCEDURE P_ERR(14);
+EXECUTE PROCEDURE P_ERR(16);
+COMMIT;
+$STATE"
+o1=$(served)
+ran=$((ran + 1))
+if [ $((o1 - o0)) -eq 9 ]; then echo "OK   teeth: the executor served the 9 calls over the transaction's own versions"
+else echo "DIFF teeth: served $((o1 - o0)) of 9 calls over the transaction's own versions"; grep -a "exe_proc_write\|\[exe\]" "$LOG" | tail -8 | sed 's/^/     /'; fail=1; fi
 
 # A RECORD COMMITTED UNDER THE READER'S FEET: a snapshot transaction
 # that has read, another session committing a change to a record, and

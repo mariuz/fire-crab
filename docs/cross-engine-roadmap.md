@@ -146,8 +146,7 @@ right-hand columns are the bridges' state TODAY and the next step.
    of the server's side: EXECUTE PROCEDURE of a writing body, over
    records whose head is the version read or dead versions over it,
    which are backed out first as the engine does -
-   `qa/serve-real-exeprocwrite.sh`. Its edges are next: a record the
-   transaction itself wrote in an earlier statement, a savepoint open
+   `qa/serve-real-exeprocwrite.sh`. Its edges are next: a savepoint open
    around the call; SELECT from a writing procedure; the position line
    of an error, from the debug blob); the cursor that reads what its loop writes (a
    lazy fetch); what is still declined in expressions (a double or a
