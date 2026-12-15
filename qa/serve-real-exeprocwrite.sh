@@ -86,6 +86,35 @@ BEGIN
   END
   INSERT INTO LG VALUES (:A, 'catch');
 END^
+/* a body that SUSPENDS: EXECUTE PROCEDURE stops at the first row, and
+   what comes after it is never run */
+CREATE PROCEDURE P_SUS (A INTEGER) RETURNS (N INTEGER) AS
+BEGIN
+  UPDATE W SET K = K + 5000 WHERE ID = 280 + :A;
+  INSERT INTO LG VALUES (:A, 'sus1');
+  N = 1;
+  SUSPEND;
+  UPDATE W SET K = K + 9000 WHERE ID = 290;
+  INSERT INTO LG VALUES (:A, 'sus2');
+  N = 2;
+  SUSPEND;
+END^
+/* ...the first row out of a loop, inside a block with a handler
+   (the loop writes another table than its cursor reads: a cursor over
+   the relation written is the executor's to decline - TODO) */
+CREATE PROCEDURE P_SUSL (A INTEGER) RETURNS (N INTEGER) AS
+BEGIN
+  UPDATE W SET K = K + 3000 WHERE ID = 260 + :A;
+  BEGIN
+    FOR SELECT ID FROM W WHERE ID BETWEEN 270 AND 275 ORDER BY ID INTO :N DO
+    BEGIN
+      INSERT INTO LG VALUES (:N + :A, 'susl');
+      SUSPEND;
+    END
+  WHEN ANY DO N = -1;
+  END
+  INSERT INTO LG VALUES (:A, 'never');
+END^
 /* output parameters after the writes */
 CREATE PROCEDURE P_OUT (A INTEGER) RETURNS (N INTEGER, M INTEGER) AS
 BEGIN
@@ -229,6 +258,23 @@ $2")
         echo "DIFF edge: $1 - expected a refusal for '$3'"; echo "     fc: $(printf '%s' "$fc" | cut -c1-200)"; fail=1
     fi
 }
+# A BODY THAT SUSPENDS: stopped at its first row
+u0=$(served)
+both "13 a body that suspends: its first row, and no more of it" "EXECUTE PROCEDURE P_SUS(1);
+$STATE
+COMMIT;
+$STATE"
+both "14 the first row out of a loop in a block; rolled back, then committed" "EXECUTE PROCEDURE P_SUSL(1);
+$STATE
+ROLLBACK;
+EXECUTE PROCEDURE P_SUSL(2);
+COMMIT;
+$STATE"
+u1=$(served)
+ran=$((ran + 1))
+if [ $((u1 - u0)) -eq 3 ]; then echo "OK   teeth: the executor served the 3 calls of bodies that suspend"
+else echo "DIFF teeth: served $((u1 - u0)) of 3 calls of bodies that suspend"; grep -a "exe_proc_write" "$LOG" | tail -4 | sed 's/^/     /'; fail=1; fi
+
 # A TRANSACTION THAT HAS WRITTEN: the request reads as it, and writes
 # under the same transaction - records it has not written before
 w0=$(served)

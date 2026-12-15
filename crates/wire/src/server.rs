@@ -130005,7 +130005,7 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     let image = db.bytes();
     let page_size = db.page_size;
     let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
-        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args)
+        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args, true)
     });
     let written = match written {
         Ok(w) => w,
@@ -130040,9 +130040,12 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     } else {
         BlrProcOutcome::Rows(Vec::new(), Vec::new())
     };
+    // (a body that suspends stopped at its first row - EXECUTE
+    // PROCEDURE's way: that row is the answer, and what was written up
+    // to it is what was written)
     match &outcome {
-        BlrProcOutcome::Rows(rows, _) if rows.is_empty() => {}
-        _ => return out("a body that suspends, or outputs this route does not answer"),
+        BlrProcOutcome::Rows(rows, _) if rows.len() <= 1 => {}
+        _ => return out("outputs this route does not answer"),
     }
     if pages > 0 {
         let (mut work, tx) = match db.work_copy_with_tx() {
@@ -142934,8 +142937,9 @@ fn after_auth(
                     // ...and a body that WRITES, through the executor too
                     // where its first slice takes it
                     match try_procedure_blr_writing(&mut database, &pname, &pargs) {
-                        BlrProcOutcome::Rows(_, finals) => {
-                            plan = std::rc::Rc::new(Plan::ProcCall { cols: pcols, values: finals });
+                        BlrProcOutcome::Rows(rows, finals) => {
+                            let values = rows.into_iter().next().unwrap_or(finals);
+                            plan = std::rc::Rc::new(Plan::ProcCall { cols: pcols, values });
                             respond(&mut s, &mut enc, resp_tx)?;
                             continue;
                         }
@@ -145609,7 +145613,7 @@ fn after_auth(
                     // where its first slice takes it
                     // (its answer goes out as the source path's does, below)
                     let wrote = match try_procedure_blr_writing(&mut database, &pname, &pargs) {
-                        BlrProcOutcome::Rows(_, finals) => Some(finals),
+                        BlrProcOutcome::Rows(rows, finals) => Some(rows.into_iter().next().unwrap_or(finals)),
                         BlrProcOutcome::Runtime(e) => {
                             let e = runtime_with_position(
                                 &mut database, &pname, &pargs, &ctx, e, true,

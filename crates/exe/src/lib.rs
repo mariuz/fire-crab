@@ -6700,10 +6700,20 @@ thread_local! {
 /// committed version ([ANY_LAYOUT]); the tools' entries follow only a
 /// relation with nothing to collect, where the file can be compared
 /// with the engine's page for page.
-pub fn execute_writing_values(file: &fire_crab_ods::Image, page_size: usize, request: &Request, args: &[Value]) -> Result<Writing, String> {
+///
+/// `halt_at_stall` is `EXECUTE PROCEDURE`'s way with a body that
+/// suspends ([bind_and_execute_mode]): the request stops at its first
+/// output, and what it wrote up to there is what it wrote.
+pub fn execute_writing_values(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    request: &Request,
+    args: &[Value],
+    halt_at_stall: bool,
+) -> Result<Writing, String> {
     let prev = INCOMPARABLE.with(|f| f.replace(false));
     let layout = ANY_LAYOUT.with(|a| a.replace(true));
-    let out = bind_and_execute_mode_inner(file, page_size, request, args, false);
+    let out = bind_and_execute_mode_inner(file, page_size, request, args, halt_at_stall);
     ANY_LAYOUT.with(|a| a.set(layout));
     let hit = INCOMPARABLE.with(|f| f.replace(prev));
     let generators = GENERATORS.with(|g| g.take());

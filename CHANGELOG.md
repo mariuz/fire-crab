@@ -13,6 +13,21 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — a writing procedure that suspends, executed
+
+### Converted
+- `EXECUTE PROCEDURE` of a writing body that SUSPENDS is the executor's
+  too: `execute_writing_values` takes `halt_at_stall`, the request
+  stops at its first output as the engine's does, that row is the
+  answer, and what was written up to it is what is written - the
+  statements after the first SUSPEND never run.
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh` (22 checks): a body with writes on
+  both sides of its first SUSPEND; the first row out of a loop inside a
+  block with a handler, rolled back and committed. Teeth: three calls
+  served.
+
 ## 2026-12-15 — the update conflict of a writing procedure
 
 ### Converted

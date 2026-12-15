@@ -315,8 +315,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
                (`runtime_with_position`) - absent where that cannot run the body. Wanted: the BLR
                offset of the raising statement mapped through the debug blob (`fb_dbg_map_src2blr`).
                An ACTIVE head (another writer, not ended) is still declined - the engine waits.
-            3. A body that suspends (EXECUTE PROCEDURE stops at the first row; SELECT FROM a writing
-               procedure is not routed at all), and generators (this server's generator cache).
+            3. A body that suspends is served for EXECUTE PROCEDURE (2026-12-15, halted at its
+               first row). `SELECT ... FROM` a writing procedure is not routed at all (every row,
+               and the rows a failing body owes before its error); generators (this server's
+               generator cache) are declined.
             4. What the server keeps beside the pages was NOT searched for exhaustively: record
                counters (MON$), the statement's affected-row counts for `isc_info_sql_records`.
                The sweep found no gate that minds.
