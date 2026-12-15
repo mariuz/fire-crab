@@ -128,7 +128,7 @@ right-hand columns are the bridges' state TODAY and the next step.
    several segments and of a relation to itself too. A store fills
    a DEFAULT and an identity column. A store runs
    under an open cursor that does not read its relation (INSERT ..
-   SELECT, FOR SELECT .. DO INSERT). What a statement or a block
+   SELECT, FOR SELECT .. DO INSERT), and so do an UPDATE and a DELETE. What a statement or a block
    undid is followed on the pages, and the file written lies as the
    engine's (`apply_writing`); the request holds the engine's
    savepoints (a loop's only over changes). The index entries written are the

@@ -236,7 +236,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             open cursor runs (INSERT .. SELECT, FOR SELECT .. DO INSERT) unless a cursor around it
             reads the relation stored into, or calls a function - the engine fetches lazily and would
             see the new records, this executor has the rows before the first store; an UPDATE or a
-            DELETE under an open cursor, a subquery in a writing loop, and a trigger's UPDATE / DELETE
+            DELETE under an open cursor runs by the same rule (FOR SELECT .. DO UPDATE .. of a relation
+            the cursor does not read); a cursor whose rse reads VARIABLES its loop changes is not looked
+            for (the engine evaluates at each fetch); a subquery in a writing loop, and a trigger's UPDATE / DELETE
             of a relation an outer cursor reads (NOT refused - the cascade down a tree depends on it,
             and agrees) are open; a store gives a column it leaves out its DEFAULT (`makeDefaults`) and
             an identity column its generator's next value (the generators a request advanced come
@@ -255,6 +257,21 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             version stored after a backout, undone`: one data page more in the engine's file). To
             convert: the `CCH_precedence` calls of dpm.epp / vio.cpp on the store, update and backout
             paths, as a graph kept with the hints, and when the cache forgets them (a page written).
+            Read so far (2026-12-15): `CCH_precedence(window, page)` makes `page` the HIGH one (written
+            first); `CCH_get_related` gathers what must be written AFTER a page (limit 256); a back
+            version's page is high of its record's (`DPM_update` popping the stack), and a deleted
+            version's page is LOW of the page it was unhooked from (`DPM_delete(rpb, prior_page)` -
+            `delete_record` in `VIO_backout` and `VIO_update_in_place`), which is what the next
+            `find_space` then skips; a cycle is broken by WRITING the low page (`write_buffer`: its high
+            pages first, each written page losing its low side and its dirty mark; a clean high page
+            makes no precedence). Not simple: a `Record` carries a precedence stack of its own
+            (`getPrecedence`: `find_space` pushes the page it found, `VIO_modify` merges the new
+            record's into the update's), and those records are the request's buffers, living from row
+            to row - so the graph depends on which buffer a statement reuses. Pointer pages and the TIP
+            are only ever low / high ends and can be left out.
+      - [ ] `fire_crab_exe`: `RPAD` / `LPAD` to a NEGATIVE length ends the request with *a negative pad
+            length: the engine's 22011* - a refusal's text, so a `WHEN ANY` around it does not catch what
+            the engine's handler does (seen writing `P_X_CUR`, 2026-12-15). Raise the engine's error.
       - [ ] `fire_crab_exe::apply_changes` (the writer without the page work) still writes the entries
             of the state a record ends in, not the engine's reference counts (`IndexRefs`, which
             `apply_writing` follows); and `IndexRefs` knows a trigger's savepoint but no called

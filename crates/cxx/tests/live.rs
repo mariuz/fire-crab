@@ -559,6 +559,14 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
         // and that one wrote nothing; and with the error in a statement that had written (the second
         // INSERT of a turn divides by zero on its second row)
         ("P_X_FORSP2", "(A INTEGER) RETURNS (ID INTEGER) AS DECLARE I INTEGER; DECLARE K INTEGER; BEGIN IF (A = 1) THEN INSERT INTO XF VALUES (100, RPAD('f', 700, 'f')); FOR SELECT ID FROM XA WHERE ID <= 20 ORDER BY ID INTO :I DO BEGIN INSERT INTO XF VALUES (:I, RPAD('l', 500 + :I * 10, 'l')); INSERT INTO XF (ID, PAD) SELECT ID + 1000 / (:I - 13 + ID - ID), 'second' FROM XA WHERE ID <= 2; WHEN ANY DO K = 0; END FOR SELECT ID FROM XF INTO :ID DO SUSPEND; END", vec![vec!["0"], vec!["1"]]),
+        // AN UPDATE AND A DELETE UNDER AN OPEN CURSOR: FOR SELECT .. DO UPDATE .. of another relation
+        // than the cursor reads - records changed, grown, erased and stored turn by turn, a statement
+        // that fails in one turn under a handler, and the tables read back in the order of their pages
+        ("P_X_CUR", "(A INTEGER) RETURNS (ID INTEGER, L INTEGER) AS DECLARE I INTEGER; DECLARE V INTEGER; DECLARE K INTEGER; BEGIN FOR SELECT ID, V FROM XA WHERE ID <= :A ORDER BY V DESC INTO :I, :V DO BEGIN UPDATE XV SET PAD = PAD || RPAD('c', :I * 20, 'c') WHERE ID = :I OR ID = :I + 12; IF (MOD(I, 4) = 0) THEN DELETE FROM XV WHERE ID = :I - 1; INSERT INTO XF VALUES (:V, RPAD('f', 300 + :I * 30, 'f')); IF (MOD(I, 3) = 0) THEN UPDATE XF SET PAD = 'short' WHERE ID < :V + 20; BEGIN UPDATE XV SET PAD = RPAD('z', 200 + 0 * (1000 / (:I - 5)), 'z') WHERE ID >= 20; WHEN ANY DO K = 0; END END FOR SELECT ID, CHAR_LENGTH(PAD) FROM XV INTO :ID, :L DO SUSPEND; FOR SELECT ID, CHAR_LENGTH(PAD) FROM XF INTO :ID, :L DO SUSPEND; END", vec![vec!["3"], vec!["12"]]),
+        // ...and a loop in a loop, the write two cursors down
+        ("P_X_CUR2", "(A INTEGER) RETURNS (ID INTEGER, L INTEGER) AS DECLARE I INTEGER; DECLARE J INTEGER; BEGIN FOR SELECT ID FROM XA WHERE ID <= :A INTO :I DO FOR SELECT ID FROM XA WHERE ID BETWEEN :I AND :I + 1 INTO :J DO BEGIN UPDATE XV SET PAD = PAD || 'ab' WHERE ID = :J; DELETE FROM XF WHERE ID = :J; INSERT INTO XF VALUES (:J + 1, 'n'); END FOR SELECT ID, CHAR_LENGTH(PAD) FROM XV INTO :ID, :L DO SUSPEND; FOR SELECT ID, CHAR_LENGTH(PAD) FROM XF INTO :ID, :L DO SUSPEND; END", vec![vec!["6"]]),
+        // the cursor that READS what its loop writes is refused: the engine's fetch would see it
+        ("P_X_CURSELF", "(A INTEGER) RETURNS (N INTEGER) AS DECLARE I INTEGER; BEGIN FOR SELECT ID FROM XV WHERE ID <= :A INTO :I DO UPDATE XV SET ID = ID + 100 WHERE ID = :I + 1; SELECT COUNT(*) FROM XV WHERE ID > 100 INTO :N; SUSPEND; END", vec![vec!["6"]]),
         ("P_X_SELF", "(A INTEGER) RETURNS (N INTEGER) AS BEGIN INSERT INTO XA (ID, V) SELECT ID + 100, V FROM XA WHERE ID <= :A; SELECT COUNT(*) FROM XA INTO :N; SUSPEND; END", vec![vec!["3"]]),
         // strings into a DATE, a TIME, a TIMESTAMP: the defaults, the engine's spellings, what is no date
         ("P_TM", "(A VARCHAR(30), B VARCHAR(30), C VARCHAR(30)) RETURNS (ID INTEGER, D DATE, T TIME, TS TIMESTAMP) AS BEGIN INSERT INTO TM (ID) VALUES (1); INSERT INTO TM (ID, D, T, TS) VALUES (2, :A, :B, :C); UPDATE TM SET TS = :A WHERE ID = 1; FOR SELECT ID, D, T, TS FROM TM ORDER BY ID INTO :ID, :D, :T, :TS DO SUSPEND; END",
@@ -653,10 +661,11 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     for r in &raised {
         eprintln!("  both raise: {}", r);
     }
-    // the one refusal known: an INSERT .. SELECT from the relation it
-    // stores into (the engine's cursor is lazy, this one is not). A new
-    // one is a regression
-    assert_eq!(refused.len(), 1, "{:?}", refused);
+    // the two refusals known: an INSERT .. SELECT from the relation it
+    // stores into, and an UPDATE under a cursor over the relation it
+    // changes (the engine's cursor is lazy, this one is not). A new one
+    // is a regression
+    assert_eq!(refused.len(), 2, "{:?}", refused);
     // and the writes that break a constraint leave BOTH with the engine's
     // error, word for word: a duplicate primary key stored, a NULL for
     // the key, an UPDATE colliding on its way, a duplicate in a unique
@@ -678,8 +687,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
-    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[")), "{:?}", refused);
-    assert!(requests >= 189 && messages >= 5140);
+    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_CURSELF[")), "{:?}", refused);
+    assert!(requests >= 193 && messages >= 5230);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)
     let changes = CHANGES.with(|c| c.get());

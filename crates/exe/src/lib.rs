@@ -8606,11 +8606,21 @@ impl<'a> Exec<'a> {
 
     /// The committed-visibility scan of one relation.
     /// The row a modify or an erase is about to write: the frame its
-    /// loop is on. A write under ANOTHER open loop refuses - the engine
-    /// fetches that outer cursor's rows one at a time, after this write.
+    /// loop is on. A write under ANOTHER open loop - `FOR SELECT .. DO
+    /// UPDATE ..` - is the same here as in the engine unless that cursor
+    /// READS what is written: the engine fetches its rows one at a time,
+    /// after this write, and this executor has them all before the
+    /// first. So it refuses where a cursor around the writing loop names
+    /// the relation anywhere in its rse, or calls a function (which may
+    /// read anything) - the rule a store under a cursor goes by.
     fn row_to_write(&mut self, relation: &str, context: u8) -> Result<(u16, u64, Vec<Value>), String> {
         if self.for_depth != 1 {
-            return Err("a write under an open cursor unconverted".into());
+            let named = format!("{:?}", relation);
+            // (the last one open is the writing loop's own)
+            let around = &self.open_rses[..self.open_rses.len().saturating_sub(1)];
+            if around.iter().any(|t| t.contains(named.as_str()) || t.contains("Function(")) {
+                return Err("a write under a cursor that reads the relation written - unconverted".into());
+            }
         }
         let f = self
             .frames

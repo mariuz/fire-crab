@@ -13,6 +13,32 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — an UPDATE and a DELETE under an open cursor
+
+### Converted
+- `fire_crab_exe`: `FOR SELECT .. DO UPDATE ..` / `DELETE ..` - a
+  writing loop under another open cursor - runs where no cursor around
+  it reads the relation written (named in its rse, or a function
+  called there): the engine fetches the outer rows one at a time and
+  this executor has them before the first write, which is the same
+  unless they read what is written. The rule a store under a cursor
+  goes by; where it does not hold the request refuses, as before.
+
+### Tests
+- `the_engines_executor_against_the_rust_executor_on_one_request`:
+  `P_X_CUR` (a loop that changes, grows, erases and stores in two other
+  tables turn by turn, one statement failing under a handler in some
+  turns; both tables read back in page order), `P_X_CUR2` (a loop in a
+  loop), `P_X_CURSELF` (the cursor reads what is written: refused, the
+  second known refusal): 193 requests, 191 agree.
+
+### Recorded
+- What was read of the cache's precedence graph for the pinned
+  back-version difference (TODO): it is not only pages - a `Record`
+  carries a precedence stack from row to row.
+- `RPAD` to a negative length is refused with a text of this
+  executor's, not raised as the engine's error for a handler (TODO).
+
 ## 2026-12-15 — the index counts references
 
 ### Converted
