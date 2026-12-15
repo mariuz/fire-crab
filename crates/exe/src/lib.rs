@@ -5318,8 +5318,9 @@ pub struct Change {
 /// of it, which leave their marks on where later records go.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PageOp {
-    /// `DPM_store`
-    Store { rel: u16, format_no: u8, image: Vec<u8> },
+    /// `DPM_store`; `recno` is the number the record was given, and must
+    /// be given again
+    Store { rel: u16, recno: u64, format_no: u8, image: Vec<u8> },
     /// `VIO_modify`: a new version, the old one behind it
     Modify { rel: u16, recno: u64, format_no: u8, image: Vec<u8> },
     /// `VIO_erase`: a deleted stub, the old version behind it
@@ -5332,6 +5333,22 @@ pub enum PageOp {
     /// an undone change or erase: `VIO_backout` to the version behind,
     /// whose data is `image`
     Backout { rel: u16, recno: u64, image: Vec<u8> },
+    /// an undone change of a record the request had written before: the
+    /// savepoint's undo data written back (`VIO_update_in_place`)
+    Restore { rel: u16, recno: u64, format_no: u8, image: Option<Vec<u8>> },
+    /// not page work: one of the engine's savepoints opened, released
+    /// into the one under it, or - the `n` on top, merged into one -
+    /// rolled back. The undoing that follows a rollback is in the list;
+    /// the savepoints say what the INDEXES are left with ([IndexRefs]).
+    Save(SaveOp),
+}
+
+/// What became of a savepoint ([PageOp::Save]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SaveOp {
+    Start,
+    Release,
+    Rollback(usize),
 }
 
 /// What a write replaced in the executor's own state.
@@ -5388,10 +5405,11 @@ impl PageOp {
             dpm::page_of(file, page_size, rel, recno).ok_or_else(|| format!("record {} of relation {} has no data page", recno, rel))
         };
         match self {
-            PageOp::Store { rel, format_no, image } => {
+            PageOp::Store { rel, format_no, image, .. } => {
                 let at = dpm::store(file, page_size, *rel, *format_no, image, tx, hints.entry(*rel).or_default())?;
                 return Ok(dpm::record_number(file, page_size, at.page_no, at.slot));
             }
+            PageOp::Save(_) => {}
             PageOp::Modify { rel, recno, format_no, image } => {
                 let (page, line) = at(file, *rel, *recno)?;
                 dpm::modify(file, page_size, *rel, tx, page, line, image, *format_no, hints.entry(*rel).or_default())?;
@@ -5400,7 +5418,7 @@ impl PageOp {
                 let (page, line) = at(file, *rel, *recno)?;
                 dpm::erase(file, page_size, *rel, tx, page, line, hints.entry(*rel).or_default())?;
             }
-            PageOp::Rewrite { rel, recno, format_no, image } => {
+            PageOp::Rewrite { rel, recno, format_no, image } | PageOp::Restore { rel, recno, format_no, image } => {
                 let (page, line) = at(file, *rel, *recno)?;
                 dpm::rewrite(file, page_size, *rel, page, line, image.as_deref(), *format_no, hints.entry(*rel).or_default())?;
             }
@@ -5448,72 +5466,311 @@ pub fn apply_writing(file: &mut fire_crab_ods::Image, page_size: usize, w: &Writ
         return Ok(0);
     }
     // the index entries, decided on the image as it is before the pages
-    // are written: a stored record's keys as it ended, a changed
-    // record's where its key ended different ([apply_changes] says why)
-    let mut last: std::collections::HashMap<(&str, u64), usize> = Default::default();
-    for (i, c) in w.changes.iter().enumerate() {
-        if let Some(r) = c.recno {
-            last.insert((c.relation.as_str(), r), i);
+    // are written
+    let mut refs = IndexRefs::new(file, page_size);
+    for op in pages {
+        refs.see(op)?;
+    }
+    let entries = refs.entries()?;
+    let tx = dml::begin_committed_tx(file, page_size)?;
+    let mut hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints> = Default::default();
+    for op in pages {
+        let got = op.run(file, page_size, tx, &mut hints)?;
+        if let PageOp::Store { rel, recno, .. } = op {
+            if got != Some(*recno) {
+                return Err(format!("a new record of relation {} read as record {} was stored as {:?}", rel, recno, got));
+            }
         }
     }
-    let stored_at: std::collections::HashSet<(&str, u64)> =
-        w.changes.iter().filter_map(|c| c.placed.map(|r| (c.relation.as_str(), r))).collect();
-    let mut seen: std::collections::HashSet<(&str, u64)> = Default::default();
-    let mut shapes: std::collections::HashMap<&str, (u16, Vec<format::Descriptor>, Vec<PlainIndex>)> = Default::default();
-    let mut entries: Vec<(u16, PlainIndex, Vec<u8>, u64)> = Vec::new();
-    for c in &w.changes {
-        if !shapes.contains_key(c.relation.as_str()) {
-            let rel = resolve_relation(file, page_size, &c.relation).ok_or_else(|| format!("relation {} not found", c.relation))?;
-            let (_, descs) = format::relation_formats(file, page_size, rel).into_iter().max_by_key(|(n, _)| *n).ok_or("relation has no format")?;
-            let ixs = plain_indexes(file, page_size, rel, &descs).map_err(|e| format!("relation {}: {}", c.relation, e))?;
-            shapes.insert(c.relation.as_str(), (rel, descs, ixs));
+    for (rel, ix, key, recno) in entries {
+        ix.insert_reference(file, page_size, rel, &key, recno)?;
+    }
+    Ok(tx)
+}
+
+/// THE INDEX ENTRIES A REQUEST LEAVES. The engine's index holds an entry
+/// for every key a version of a record has, and holds one TWICE when it
+/// was written twice: "btr.cpp:insert_node() allows duplicate nodes which
+/// work as an index entry reference counter" (Savepoint.cpp). So what is
+/// left is not the keys of the records as they ended, but what was put in
+/// and what was taken out on the way:
+///
+/// - a store puts in the record's keys, a change the new key where it is
+///   not the key of the version it replaces (`IDX_store`, `IDX_modify`);
+/// - a version the transaction wrote and then wrote over is KEPT AS UNDO
+///   DATA by the savepoint that first sees it so (`verb_post`), and its
+///   key is taken out when that savepoint is released into one that had
+///   the record already - or at once, when the savepoint itself had -
+///   unless the version now current, or the one the record goes back to
+///   under the next savepoint, has that key
+///   (`VerbAction::garbageCollectIdxLite`); released into a savepoint
+///   that had not seen the record, the undo data is handed down
+///   (`VerbAction::mergeTo`), and a whole savepoint is where the one
+///   under it has nothing of the relation (`Savepoint::rollforward`);
+/// - a savepoint rolled back takes out the key of each version it
+///   discards that no version staying has (`VerbAction::undo`:
+///   `VIO_backout`, or the undo data written back and
+///   `VIO_garbage_collect_idx`).
+///
+/// This follows a request's page work and savepoints ([PageOp]) and
+/// answers the entries to write.
+struct IndexRefs<'a> {
+    file: &'a fire_crab_ods::Image,
+    page_size: usize,
+    /// a relation's newest format and its indexes (none: not followed)
+    shapes: std::collections::HashMap<u16, (Vec<fire_crab_ods::format::Descriptor>, Vec<PlainIndex>)>,
+    /// the records the request has written, as they are (`None`: erased)
+    current: std::collections::HashMap<(u16, u64), Option<Vec<Value>>>,
+    /// ...and the version behind each (`None`: stored by the request)
+    behind: std::collections::HashMap<(u16, u64), Option<Vec<Value>>>,
+    /// the savepoints, the request's own first: per relation the records
+    /// seen and the undo data kept
+    levels: Vec<std::collections::BTreeMap<u16, VerbAction>>,
+    /// (relation, index, key, record) -> entries put in less taken out
+    count: std::collections::BTreeMap<(u16, usize, Vec<u8>, u64), i64>,
+}
+
+/// `VerbAction`: what one savepoint knows of one relation.
+#[derive(Default)]
+struct VerbAction {
+    records: std::collections::BTreeSet<u64>,
+    undo: std::collections::BTreeMap<u64, Vec<Value>>,
+}
+
+impl<'a> IndexRefs<'a> {
+    fn new(file: &'a fire_crab_ods::Image, page_size: usize) -> Self {
+        IndexRefs {
+            file,
+            page_size,
+            shapes: Default::default(),
+            current: Default::default(),
+            behind: Default::default(),
+            levels: vec![Default::default()],
+            count: Default::default(),
         }
-        let (rel, descs, ixs) = &shapes[c.relation.as_str()];
-        if ixs.is_empty() {
-            continue;
+    }
+
+    /// Whether the relation has indexes to follow.
+    fn indexed(&mut self, rel: u16) -> Result<bool, String> {
+        if !self.shapes.contains_key(&rel) {
+            let (_, descs) = fire_crab_ods::format::relation_formats(self.file, self.page_size, rel)
+                .into_iter()
+                .max_by_key(|(n, _)| *n)
+                .ok_or("relation has no format")?;
+            let indexes = plain_indexes(self.file, self.page_size, rel, &descs).map_err(|e| format!("relation {}: {}", rel, e))?;
+            self.shapes.insert(rel, (descs, indexes));
         }
-        let Some(recno) = c.recno.or(c.placed) else {
-            if c.row.is_some() {
-                return Err(format!("a new record of {} without its place", c.relation));
+        Ok(!self.shapes[&rel].1.is_empty())
+    }
+
+    fn keys(&self, rel: u16, row: &[Value]) -> Result<Vec<Vec<u8>>, String> {
+        self.shapes[&rel].1.iter().map(|ix| ix.key(row)).collect()
+    }
+
+    fn put(&mut self, rel: u16, recno: u64, keys: Vec<Vec<u8>>, mine: &[Option<&Vec<Vec<u8>>>], by: i64) {
+        for (i, key) in keys.into_iter().enumerate() {
+            if mine.iter().flatten().any(|other| other[i] == key) {
+                continue;
             }
-            continue;
+            *self.count.entry((rel, i, key, recno)).or_default() += by;
+        }
+    }
+
+    /// `verb_post`: the savepoint on top sees a record written; `old` is
+    /// the version written over, when that was the transaction's own.
+    fn post(&mut self, rel: u16, recno: u64, old: Option<Vec<Value>>) -> Result<(), String> {
+        let action = self.levels.last_mut().expect("a savepoint").entry(rel).or_default();
+        if action.records.insert(recno) {
+            if let Some(old) = old {
+                action.undo.insert(recno, old);
+            }
+            return Ok(());
+        }
+        let Some(old) = old else { return Ok(()) };
+        // "Double update us posting. The old_data will not be used, so
+        // make sure we garbage collect"
+        let before = action.undo.get(&recno).cloned();
+        self.collect_lite(rel, recno, &old, before)
+    }
+
+    /// `garbageCollectIdxLite`: the key of `going` is taken out unless
+    /// the current version has it, or the one before - the undo data
+    /// `before` if there is any, the version behind the record if not.
+    fn collect_lite(&mut self, rel: u16, recno: u64, going: &[Value], before: Option<Vec<Value>>) -> Result<(), String> {
+        let next = match self.current.get(&(rel, recno)) {
+            Some(Some(row)) => Some(self.keys(rel, row)?),
+            _ => None,
         };
-        let key = (c.relation.as_str(), recno);
-        let ended = match last.get(&key) {
-            Some(&j) => &w.changes[j].row,
-            None => &c.row,
+        let prev = match (&before, self.behind.get(&(rel, recno))) {
+            (Some(row), _) => Some(self.keys(rel, row)?),
+            (None, Some(Some(row))) => Some(self.keys(rel, row)?),
+            _ => None,
         };
-        let Some(ended) = ended else { continue };
-        match c.recno {
-            None => {
-                for ix in ixs {
-                    entries.push((*rel, ix.clone(), ix.key(ended)?, recno));
+        let keys = self.keys(rel, going)?;
+        self.put(rel, recno, keys, &[next.as_ref(), prev.as_ref()], -1);
+        Ok(())
+    }
+
+    /// `Savepoint::rollforward`: the one on top into the one under it.
+    fn release(&mut self) -> Result<(), String> {
+        if self.levels.len() < 2 {
+            return Err("a savepoint released that was not opened".into());
+        }
+        let top = self.levels.pop().expect("a savepoint");
+        for (rel, action) in top {
+            let under = self.levels.last_mut().expect("a savepoint");
+            let Some(next) = under.get_mut(&rel) else {
+                // "next savepoint didn't touch this table yet - send whole action"
+                under.insert(rel, action);
+                continue;
+            };
+            let mut going = Vec::new();
+            for (recno, old) in action.undo {
+                if next.records.contains(&recno) {
+                    going.push((recno, old, next.undo.get(&recno).cloned()));
+                } else {
+                    next.undo.insert(recno, old);
                 }
             }
-            Some(_) if stored_at.contains(&key) || !seen.insert(key) => {}
-            Some(_) => {
-                let old = fire_crab_ods::dpm::page_of(file, page_size, *rel, recno)
-                    .and_then(|(page, line)| fire_crab_ods::dpm::whole_image(file, page_size, *rel, page, line))
-                    .map(|image| format::decode_record(&image, descs))
-                    .ok_or_else(|| format!("record {} of {} is not read - its index entries are not written", recno, c.relation))?;
-                for ix in ixs {
-                    let k = ix.key(ended)?;
-                    if ix.key(&old)? != k {
-                        entries.push((*rel, ix.clone(), k, recno));
+            next.records.extend(action.records);
+            for (recno, old, before) in going {
+                self.collect_lite(rel, recno, &old, before)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `VerbAction::undo`, for the savepoint on top.
+    fn rollback(&mut self) -> Result<(), String> {
+        if self.levels.len() < 2 {
+            return Err("a savepoint rolled back that was not opened".into());
+        }
+        let top = self.levels.pop().expect("a savepoint");
+        for (rel, action) in top {
+            for recno in action.records {
+                let at = (rel, recno);
+                let dead = self.current.get(&at).cloned().flatten();
+                let behind = match self.behind.get(&at) {
+                    Some(Some(row)) => Some(self.keys(rel, row)?),
+                    _ => None,
+                };
+                match action.undo.get(&recno) {
+                    None => {
+                        // VIO_backout: the transaction's version goes
+                        self.current.remove(&at);
+                        self.behind.remove(&at);
+                        if let Some(dead) = dead {
+                            let keys = self.keys(rel, &dead)?;
+                            self.put(rel, recno, keys, &[behind.as_ref()], -1);
+                        }
+                    }
+                    Some(old) => {
+                        // the undo data written back; what it replaces
+                        // is collected against every version staying -
+                        // on the pages, and in the savepoints' undo data
+                        let mut staying = vec![self.keys(rel, old)?];
+                        for level in &self.levels {
+                            if let Some(row) = level.get(&rel).and_then(|a| a.undo.get(&recno)) {
+                                staying.push(self.keys(rel, row)?);
+                            }
+                        }
+                        self.current.insert(at, Some(old.clone()));
+                        if let Some(dead) = dead {
+                            let keys = self.keys(rel, &dead)?;
+                            let mut mine: Vec<Option<&Vec<Vec<u8>>>> = staying.iter().map(Some).collect();
+                            mine.push(behind.as_ref());
+                            self.put(rel, recno, keys, &mine, -1);
+                        }
                     }
                 }
             }
         }
+        Ok(())
     }
-    let tx = dml::begin_committed_tx(file, page_size)?;
-    let mut hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints> = Default::default();
-    for op in pages {
-        op.run(file, page_size, tx, &mut hints)?;
+
+    /// One thing the request did.
+    fn see(&mut self, op: &PageOp) -> Result<(), String> {
+        use fire_crab_ods::format;
+        match op {
+            PageOp::Save(SaveOp::Start) => self.levels.push(Default::default()),
+            PageOp::Save(SaveOp::Release) => self.release()?,
+            PageOp::Save(SaveOp::Rollback(n)) => {
+                // "Merge all savepoints (except the given one) into a single one"
+                for _ in 1..*n {
+                    self.release()?;
+                }
+                self.rollback()?;
+            }
+            // the undoing is the rollback's, and followed there
+            PageOp::Delete { .. } | PageOp::Backout { .. } | PageOp::Restore { .. } => {}
+            PageOp::Store { rel, recno, image, .. } => {
+                if !self.indexed(*rel)? {
+                    return Ok(());
+                }
+                let row = format::decode_record(image, &self.shapes[rel].0);
+                let keys = self.keys(*rel, &row)?;
+                self.put(*rel, *recno, keys, &[], 1);
+                self.current.insert((*rel, *recno), Some(row));
+                self.behind.insert((*rel, *recno), None);
+                self.post(*rel, *recno, None)?;
+            }
+            PageOp::Modify { rel, recno, image, .. } | PageOp::Rewrite { rel, recno, image: Some(image), .. } => {
+                if !self.indexed(*rel)? {
+                    return Ok(());
+                }
+                let at = (*rel, *recno);
+                let row = format::decode_record(image, &self.shapes[rel].0);
+                let old = self.replaced(*rel, *recno)?;
+                let mine = match &old.1 {
+                    Some(row) => Some(self.keys(*rel, row)?),
+                    None => None,
+                };
+                let keys = self.keys(*rel, &row)?;
+                self.put(*rel, *recno, keys, &[mine.as_ref()], 1);
+                self.current.insert(at, Some(row));
+                self.post(*rel, *recno, if old.0 { old.1 } else { None })?;
+            }
+            PageOp::Erase { rel, recno } | PageOp::Rewrite { rel, recno, image: None, .. } => {
+                if !self.indexed(*rel)? {
+                    return Ok(());
+                }
+                let old = self.replaced(*rel, *recno)?;
+                self.current.insert((*rel, *recno), None);
+                self.post(*rel, *recno, if old.0 { old.1 } else { None })?;
+            }
+        }
+        Ok(())
     }
-    for (rel, ix, key, recno) in entries {
-        ix.insert(file, page_size, rel, &key, recno)?;
+
+    /// The version a write replaces: whether it is the transaction's own,
+    /// and its values (none: an erased one). A record's first write has
+    /// the version on the pages behind it from then on.
+    fn replaced(&mut self, rel: u16, recno: u64) -> Result<(bool, Option<Vec<Value>>), String> {
+        use fire_crab_ods::{dpm, format};
+        if let Some(row) = self.current.get(&(rel, recno)) {
+            return Ok((true, row.clone()));
+        }
+        let old = dpm::page_of(self.file, self.page_size, rel, recno)
+            .and_then(|(page, line)| dpm::whole_image(self.file, self.page_size, rel, page, line))
+            .map(|image| format::decode_record(&image, &self.shapes[&rel].0))
+            .ok_or_else(|| format!("record {} of relation {} is not read - its index entries are not written", recno, rel))?;
+        self.behind.insert((rel, recno), Some(old.clone()));
+        Ok((false, Some(old)))
     }
-    Ok(tx)
+
+    /// The entries to write: every one put in and not taken out again.
+    fn entries(self) -> Result<Vec<(u16, PlainIndex, Vec<u8>, u64)>, String> {
+        let mut out = Vec::new();
+        for ((rel, i, key, recno), n) in self.count {
+            if n < 0 {
+                return Err(format!("an index entry of record {} of relation {} taken out that was not put in", recno, rel));
+            }
+            for _ in 0..n {
+                out.push((rel, self.shapes[&rel].1[i].clone(), key.clone(), recno));
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// WRITE a request's changes into a database image, under one new
@@ -5743,6 +6000,11 @@ impl PlainIndex {
 
     fn insert(&self, file: &mut fire_crab_ods::Image, page_size: usize, rel: u16, key: &[u8], recno: u64) -> Result<(), String> {
         fire_crab_ods::btw::insert_index_entry(file, page_size, rel, self.id, key, recno, false, self.descending)
+    }
+
+    /// ...a second time if it is there (`btw::insert_index_reference`).
+    fn insert_reference(&self, file: &mut fire_crab_ods::Image, page_size: usize, rel: u16, key: &[u8], recno: u64) -> Result<(), String> {
+        fire_crab_ods::btw::insert_index_reference(file, page_size, rel, self.id, key, recno, self.descending)
     }
 }
 
@@ -8392,6 +8654,9 @@ impl<'a> Exec<'a> {
             _ => true,
         };
         self.saves.push(Save { started, changed: false, mark: (self.changes.len(), self.journal.len()) });
+        if started {
+            self.page_ops.push(PageOp::Save(SaveOp::Start));
+        }
         self.saves.len() - 1
     }
 
@@ -8400,6 +8665,9 @@ impl<'a> Exec<'a> {
     fn save_leave(&mut self, at: usize) {
         while self.saves.len() > at {
             let save = self.saves.pop().expect("a savepoint");
+            if save.started {
+                self.page_ops.push(PageOp::Save(SaveOp::Release));
+            }
             if save.started && save.changed {
                 self.wrote();
             }
@@ -8410,6 +8678,10 @@ impl<'a> Exec<'a> {
     /// under them is undone.
     fn save_rollback(&mut self, from: usize) {
         let mark = self.saves.iter().skip(from).find(|s| s.started).map(|s| s.mark);
+        let started = self.saves.iter().skip(from).filter(|s| s.started).count();
+        if started > 0 {
+            self.page_ops.push(PageOp::Save(SaveOp::Rollback(started)));
+        }
         self.saves.truncate(from);
         if let Some(mark) = mark {
             if self.changes.len() > mark.0 || self.journal.len() > mark.1 {
@@ -8478,7 +8750,7 @@ impl<'a> Exec<'a> {
                                 Some(row) => Some(format::encode_record(&descs, row)?),
                                 None => None,
                             };
-                            Some(PageOp::Rewrite { rel, recno, format_no, image })
+                            Some(PageOp::Restore { rel, recno, format_no, image })
                         }),
                     };
                     match op {
@@ -8757,11 +9029,14 @@ impl<'a> Exec<'a> {
         let image = format::encode_record(&descs, row)?;
         let page_size = self.page_size;
         let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
-        let op = PageOp::Store { rel, format_no, image };
+        let mut op = PageOp::Store { rel, recno: 0, format_no, image };
         match op.run(scratch, page_size, 0, &mut self.place_hints) {
-            Ok(Some(recno)) => {
+            Ok(Some(at)) => {
+                if let PageOp::Store { recno, .. } = &mut op {
+                    *recno = at;
+                }
                 self.page_ops.push(op);
-                Some(recno)
+                Some(at)
             }
             _ => {
                 self.placement_lost = true;

@@ -13,6 +13,46 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — the index counts references
+
+### Converted
+- `fire_crab_exe::IndexRefs`: the index entries a request leaves, as the
+  engine comes to them. Its index holds an entry twice when a key was
+  written twice ("btr.cpp:insert_node() allows duplicate nodes which
+  work as an index entry reference counter"), so what is left is what
+  was put in (`IDX_store`, `IDX_modify`) less what was taken out: the
+  key of a version written over, when the savepoint holding it as undo
+  data is released into one that had the record
+  (`VerbAction::mergeTo`, `garbageCollectIdxLite` - or at once, on a
+  second write under one savepoint, `verb_post`), and the key of each
+  version a rollback discards that no staying version has
+  (`VerbAction::undo`). `apply_writing` follows the request's page
+  work and savepoints (`PageOp::Save`) through it.
+- `ods::btw::insert_index_reference`: an entry put in a second time if
+  it is there, as `insert_node` does. `insert_index_entry` keeps one,
+  and the server's writers go on using it.
+
+### Fixed
+- The difference pinned two entries below is gone: a record whose key
+  goes away and comes back to its committed version's key is in the
+  index twice in Rust's file too.
+
+### Tests
+- `a_new_record_goes_where_the_engine_puts_it`: twenty-nine workloads,
+  each bare and indexed. New: a key that comes back; keys back and
+  forth over five statements and a DELETE; the same under a handler
+  with stores and a loop; keys back and forth in blocks that are
+  undone; and `undone twice` has its key-returning statement back.
+  91097 index entries alike, the engine's duplicates among them.
+- PINNED, found by one of these: where a BACK VERSION goes after a
+  backout. The engine's `find_space` will not put one on a secondary
+  page that would close a circle in the cache's precedence graph
+  (`CCH_get_related`), and takes a new page; `ods::dpm` keeps no
+  precedences. `a back version stored after a backout, undone` asserts
+  the difference (one data page more in the engine's file; the indexes
+  the same) until that is converted.
+- `FC_ONLY=<part of a name>` runs the workloads so named alone.
+
 ## 2026-12-15 — the engine's savepoints, as a request holds them
 
 ### Fixed

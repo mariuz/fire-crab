@@ -1105,15 +1105,28 @@ fn a_new_record_goes_where_the_engine_puts_it() {
         ("an update undone half way", 500, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN BEGIN UPDATE W SET K = 1000 / (300 - ID), S = S || :A WHERE CHAR_LENGTH(S) < 150; WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "200"),
         ("a block of changes and erases undone", 500, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN BEGIN BEGIN UPDATE W SET S = S || 'grown by the block' WHERE MOD(ID, 3) = 0 AND CHAR_LENGTH(S) < 150; DELETE FROM W WHERE MOD(ID, 7) = 0; UPDATE W SET S = 'z' WHERE MOD(ID, 4) = 0; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "300"),
         ("written before, written again, undone", 500, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN UPDATE W SET K = -K, S = S || 'before' WHERE MOD(ID, 5) = 0 AND CHAR_LENGTH(S) < 150; DELETE FROM W WHERE MOD(ID, 11) = 0; I = 10001; WHILE (I <= 10080) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END BEGIN BEGIN UPDATE W SET S = S || 'grown by the block' WHERE MOD(ID, 3) = 0 AND CHAR_LENGTH(S) < 150; DELETE FROM W WHERE MOD(ID, 7) = 0; UPDATE W SET S = 'z' WHERE MOD(ID, 4) = 0; I = 10081; WHILE (I <= 10150) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END DELETE FROM W WHERE ID BETWEEN 10040 AND 10100; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "300"),
-        // (pinned below: the engine's duplicate index nodes)
+        // THE INDEX COUNTS REFERENCES: a key that goes away and comes back to the one the committed
+        // version has is in the index twice (`IndexRefs`)
         ("a key that comes back", 400, "", "BEGIN UPDATE W SET K = K + :A WHERE ID < 100; UPDATE W SET K = K - :A WHERE ID < 50; END".to_string(), "1"),
-        ("undone twice", 400, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN I = 10001; WHILE (I <= 10050) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET K = K + 1 WHERE ID < 100; BEGIN BEGIN UPDATE W SET S = S || 'again and longer' WHERE ID < 200 AND CHAR_LENGTH(S) < 150; DELETE FROM W WHERE ID > 10020; DELETE FROM W WHERE ID BETWEEN 250 AND 300; I = 10051; WHILE (I <= 10200) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET K = 0 WHERE ID > 10100; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END BEGIN BEGIN I = 10051; WHILE (I <= 10120) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END DELETE FROM W WHERE ID < 50; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END BEGIN UPDATE W SET K = 5000 + 1000 / (350 - ID); WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "200"),
+        ("keys back and forth", 400, "", "BEGIN UPDATE W SET K = K + :A WHERE ID < 100; UPDATE W SET K = K - :A WHERE ID < 50; UPDATE W SET K = K + 7 WHERE ID < 25; UPDATE W SET K = K - 7 WHERE ID BETWEEN 10 AND 80; UPDATE W SET K = K + 7 WHERE ID BETWEEN 60 AND 90; DELETE FROM W WHERE ID BETWEEN 40 AND 45 OR ID BETWEEN 15 AND 18; END".to_string(), "1"),
+        ("keys back and forth under a handler", 400, "", "DECLARE I INTEGER; DECLARE J INTEGER; BEGIN BEGIN I = 10001; WHILE (I <= 10060) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET K = K + :A WHERE ID < 100 OR ID > 10030; UPDATE W SET K = K - :A WHERE ID < 50 OR ID > 10040; I = 20; WHILE (I <= 70) DO BEGIN UPDATE W SET K = K + 3 WHERE ID = :I; UPDATE W SET K = K - 3 WHERE ID = :I + 1; I = I + 1; END DELETE FROM W WHERE ID BETWEEN 30 AND 35 OR ID > 10055; WHEN ANY DO J = 0; END UPDATE W SET K = K + :A WHERE ID BETWEEN 45 AND 55; END".to_string(), "1"),
+        ("keys back and forth, undone", 400, "", "DECLARE I INTEGER; DECLARE J INTEGER; BEGIN UPDATE W SET K = K + :A WHERE ID < 100; BEGIN BEGIN UPDATE W SET K = K - :A WHERE ID < 50; UPDATE W SET K = K + 3 WHERE ID < 30; UPDATE W SET K = K - 3 WHERE ID < 20; DELETE FROM W WHERE ID < 10; I = 10001; WHILE (I <= 10040) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET K = K + 1 WHERE ID > 10020; J = 1 / (:A - :A); WHEN ANY DO J = 1 / (:A - :A); END WHEN ANY DO J = 0; END UPDATE W SET K = K - :A WHERE ID BETWEEN 60 AND 70; BEGIN BEGIN UPDATE W SET K = K + :A WHERE ID BETWEEN 65 AND 99; J = 1 / (:A - :A); WHEN ANY DO J = 1 / (:A - :A); END WHEN ANY DO J = 0; END BEGIN UPDATE W SET K = 1000 / (80 - ID) WHERE ID > 50; WHEN ANY DO J = 0; END END".to_string(), "1"),
+        // PINNED, a difference in where a BACK VERSION goes: after a backout the engine will not put
+        // one on a secondary page that the record's own page has to be written before (`find_space`
+        // skips what `CCH_get_related` names - "avoid creating circle in precedence graph") and takes
+        // a new page; `ods::dpm` does not keep the cache's precedences. The indexes are the same
+        ("a back version stored after a backout, undone", 400, "", "DECLARE I INTEGER; DECLARE J INTEGER; BEGIN UPDATE W SET K = K + :A WHERE ID < 100; BEGIN BEGIN UPDATE W SET K = K - :A WHERE ID < 50; UPDATE W SET K = K + 3 WHERE ID < 30; UPDATE W SET K = K - 3 WHERE ID < 20; DELETE FROM W WHERE ID < 10; I = 10001; WHILE (I <= 10040) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET K = K + 1 WHERE ID > 10020; J = 1 / (:A - :A); WHEN ANY DO J = 1 / (:A - :A); END WHEN ANY DO J = 0; END BEGIN BEGIN UPDATE W SET K = K + :A WHERE ID BETWEEN 65 AND 120; J = 1 / (:A - :A); WHEN ANY DO J = 1 / (:A - :A); END WHEN ANY DO J = 0; END BEGIN UPDATE W SET K = 1000 / (80 - ID) WHERE ID > 50; WHEN ANY DO J = 0; END END".to_string(), "1"),
+        ("undone twice", 400, "", "DECLARE I INTEGER; DECLARE K INTEGER; BEGIN I = 10001; WHILE (I <= 10050) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET K = K + 1 WHERE ID < 100; BEGIN BEGIN UPDATE W SET S = S || 'again and longer' WHERE ID < 200 AND CHAR_LENGTH(S) < 150; DELETE FROM W WHERE ID > 10020; DELETE FROM W WHERE ID BETWEEN 250 AND 300; I = 10051; WHILE (I <= 10200) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END UPDATE W SET K = 0 WHERE ID > 10100; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END BEGIN BEGIN I = 10051; WHILE (I <= 10120) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END DELETE FROM W WHERE ID < 50; K = 1 / (:A - :A); WHEN ANY DO K = 1 / (:A - :A); END WHEN ANY DO K = 0; END BEGIN UPDATE W SET K = 1000 / (350 - ID); WHEN ANY DO K = 0; END I = 30001; WHILE (I <= 30000 + :A) DO BEGIN INSERT INTO W (ID, K, S) VALUES (:I, :I, RPAD('x', MOD(:I * 37, 180), 'y')); I = I + 1; END END".to_string(), "200"),
     ]);
     let mut alike = 0;
+    let mut pinned = 0;
     let mut entries = 0;
     // every workload twice: over the bare table, and with four indexes
     // on it - whose entries must then be the same in both files too
-    let runs: Vec<(bool, &(&str, u32, &str, String, &str))> = cases.iter().map(|c| (false, c)).chain(cases.iter().map(|c| (true, c))).collect();
+    // (FC_ONLY=<part of a name> runs the workloads so named alone)
+    let only = std::env::var("FC_ONLY").ok();
+    let runs: Vec<(bool, &(&str, u32, &str, String, &str))> =
+        cases.iter().map(|c| (false, c)).chain(cases.iter().map(|c| (true, c))).filter(|(_, c)| only.as_ref().is_none_or(|o| c.0.contains(o.as_str()))).collect();
     for (indexed, (name, seeded, delete, insert, n)) in &runs {
         let name = &format!("{}{}", name, if *indexed { ", indexed" } else { "" });
         let (seed, by_engine, by_rust) = (path("seed"), path("engine"), path("rust"));
@@ -1189,19 +1202,6 @@ fn a_new_record_goes_where_the_engine_puts_it() {
             for id in 0..4u8 {
                 let (x, y) = (ods::btr::walk_index_leaves(&a, pa, rel, id).expect("the engine's index"), ods::btr::walk_index_leaves(&b, pb, rel, id).expect("rust's index"));
                 let d = x.iter().zip(y.iter()).position(|(p, q)| p != q);
-                // A KNOWN DIFFERENCE, PINNED. The engine's index holds DUPLICATE nodes as a count of
-                // references (`VerbAction::garbageCollectIdxLite`: "btr.cpp:insert_node() allows
-                // duplicate nodes which work as an index entry reference counter"): a record whose
-                // key goes away and comes back to the key its committed version has gets a second
-                // node of that key, where `apply_writing` writes the entries of the state a record
-                // ends in. Forty-nine records here, in the two indexes K is in - and nothing else
-                if name.starts_with("a key that comes back") && (id == 0 || id == 2) {
-                    let mut once = x.clone();
-                    once.dedup();
-                    assert!(x.len() == y.len() + 49 && once == y, "{}: index {}: the pinned difference changed - {} entries in the engine's file, {} in rust's", name, id, x.len(), y.len());
-                    entries += y.len();
-                    continue;
-                }
                 assert!(x == y, "{}: index {} holds {} entries in the engine's file, {} in rust's; first difference at {:?}: {:?} / {:?}", name, id, x.len(), y.len(), d, d.map(|i| &x[i]), d.map(|i| &y[i]));
                 entries += y.len();
             }
@@ -1210,8 +1210,16 @@ fn a_new_record_goes_where_the_engine_puts_it() {
             assert!(out.status.success() && text.trim().is_empty(), "{}: gfix -v -full: {}", name, text);
         }
         let at = theirs.iter().zip(ours.iter()).position(|(a, b)| a != b);
-        let same = theirs == ours;
-        eprintln!("  {}: {} changes of {} page operations, {} lines of layout, {}", name, changes.len(), page_ops, ours.len(), if same { "the same in both files".to_string() } else { format!("DIFFERENT at {:?}", at) });
+        let mut same = theirs == ours;
+        if name.starts_with("a back version stored after a backout") {
+            // the pinned difference: one data page more in the engine's file, and nothing else known
+            let pages = |v: &[String]| v.iter().filter(|l| l.starts_with("  dp")).count();
+            assert!(!same && pages(&theirs) == pages(&ours) + 1, "{}: the pinned difference changed ({} data pages in the engine's file, {} in rust's)", name, pages(&theirs), pages(&ours));
+            pinned += 1;
+            same = true;
+        }
+        let pinned_now = name.starts_with("a back version stored after a backout");
+        eprintln!("  {}: {} changes of {} page operations, {} lines of layout, {}", name, changes.len(), page_ops, ours.len(), if pinned_now { "PINNED: the engine's file has one data page more".to_string() } else if same { "the same in both files".to_string() } else { format!("DIFFERENT at {:?}", at) });
         if !same {
             if let Ok(dir) = std::env::var("FC_LAYOUT_DUMP") {
                 let tag: String = name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
@@ -1233,6 +1241,6 @@ fn a_new_record_goes_where_the_engine_puts_it() {
             let _ = std::fs::remove_file(p);
         }
     }
-    eprintln!("a_new_record_goes_where_the_engine_puts_it: {} of {} workloads lie the same; {} index entries alike", alike, runs.len(), entries);
+    eprintln!("a_new_record_goes_where_the_engine_puts_it: {} of {} workloads lie the same, {} with a pinned difference; {} index entries alike", alike - pinned, runs.len(), pinned, entries);
     assert_eq!(alike, runs.len());
 }

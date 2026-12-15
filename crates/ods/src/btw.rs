@@ -872,6 +872,42 @@ pub fn insert_index_entry_checked(
     descending: bool,
     still_keys: &dyn Fn(&crate::Image, u64) -> bool,
 ) -> Result<(), String> {
+    insert_entry(file, page_size, rel, index_id, key, recno, unique, descending, still_keys, false)
+}
+
+/// An entry put in AS THE ENGINE PUTS IT, a second time if it is there:
+/// "btr.cpp:insert_node() allows duplicate nodes which work as an index
+/// entry reference counter" (Savepoint.cpp). A record whose key goes away
+/// and comes back to the key an older version of it has is in the index
+/// twice under that key, and one of the two goes with the old version.
+/// [insert_index_entry] keeps one; this is for the writer that follows
+/// the engine's count (`fire_crab_exe::apply_writing`). No unique check:
+/// the caller has made it.
+pub fn insert_index_reference(
+    file: &mut crate::Image,
+    page_size: usize,
+    rel: u16,
+    index_id: u8,
+    key: &[u8],
+    recno: u64,
+    descending: bool,
+) -> Result<(), String> {
+    insert_entry(file, page_size, rel, index_id, key, recno, false, descending, &|_, _| true, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_entry(
+    file: &mut crate::Image,
+    page_size: usize,
+    rel: u16,
+    index_id: u8,
+    key: &[u8],
+    recno: u64,
+    unique: bool,
+    descending: bool,
+    still_keys: &dyn Fn(&crate::Image, u64) -> bool,
+    again: bool,
+) -> Result<(), String> {
     // a DESCENDING index orders its (complemented) keys by a different
     // rule where one is a prefix of another - see `node_cmp_desc`
     let cmp = |k: &[u8], r: u64, n: &BtNode| {
@@ -932,7 +968,7 @@ pub fn insert_index_entry_checked(
     // an identical (key, recno) is already ours - an entry left behind
     // by an earlier version of the same record (entries outlive record
     // versions); nothing to do
-    if content.nodes.iter().any(|n| n.key == key && n.recno == recno) {
+    if !again && content.nodes.iter().any(|n| n.key == key && n.recno == recno) {
         return Ok(());
     }
     // unique violation = the same non-NULL key under a DIFFERENT,

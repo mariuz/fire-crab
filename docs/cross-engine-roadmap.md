@@ -131,8 +131,10 @@ right-hand columns are the bridges' state TODAY and the next step.
    SELECT, FOR SELECT .. DO INSERT). What a statement or a block
    undid is followed on the pages, and the file written lies as the
    engine's (`apply_writing`); the request holds the engine's
-   savepoints (a loop's only over changes). Next: the index's duplicate nodes (a
-   key that comes back - pinned), the cursor that does read it
+   savepoints (a loop's only over changes). The index entries written are the
+   engine's reference counts (`IndexRefs`). Next: the cache's
+   precedences in `find_space` (a back version after a backout -
+   pinned), the cursor that does read it
    (a lazy fetch), then the wire server serving a writing procedure
    through this route. Unlocks DPM, VIO, BTR key building, the executor and
    the optimizer's costs.

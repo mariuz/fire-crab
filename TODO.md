@@ -248,14 +248,17 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             one that names the clock ('NOW', 'TODAY', a date without its year) or a year out of
             range refuses; then a caller - the
             wire server - serving a writing procedure through this route.
-      - [ ] `fire_crab_exe::apply_writing` / `apply_changes`: the engine's index holds DUPLICATE nodes as a
-            count of references (`VerbAction::garbageCollectIdxLite`, `mergeTo`, `undo` - Savepoint.cpp): a
-            record whose key goes away and comes back to a key an older version holds gets a second node,
-            where these write the entries of the state the record ends in. Pinned in
-            `a_new_record_goes_where_the_engine_puts_it` (`a key that comes back`: 49 nodes, no undo
-            needed). The executor keeps the engine's savepoints now (`Save`: a block's, a statement's
-            under a handler, a `ForNode`'s when the savepoint under it has changes, a trigger's); what is
-            left is which of them holds a record's undo data, and the collecting at a merge and an undo.
+      - [ ] `ods::dpm`: where a BACK VERSION goes after a backout. `find_space` (dpm.epp) skips a secondary
+            page that `CCH_get_related` names for the record's own page - "avoid creating circle in
+            precedence graph" - and extends the relation; `ods::dpm` keeps none of the cache's
+            precedences and uses the page. Pinned in `a_new_record_goes_where_the_engine_puts_it` (`a back
+            version stored after a backout, undone`: one data page more in the engine's file). To
+            convert: the `CCH_precedence` calls of dpm.epp / vio.cpp on the store, update and backout
+            paths, as a graph kept with the hints, and when the cache forgets them (a page written).
+      - [ ] `fire_crab_exe::apply_changes` (the writer without the page work) still writes the entries
+            of the state a record ends in, not the engine's reference counts (`IndexRefs`, which
+            `apply_writing` follows); and `IndexRefs` knows a trigger's savepoint but no called
+            procedure's - the executor runs none that write.
       - [ ] `fire_crab_dsql`: `UPDATE OR INSERT` with a subquery among its VALUES refuses - the engine compiles
             the value list twice and the modify's copy of the subquery takes its own contexts.
       - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures
