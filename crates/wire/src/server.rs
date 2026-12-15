@@ -129956,6 +129956,60 @@ fn proc_blr_outcome(db: &Database, name: &str, req: &fire_crab_exe::Request, sen
     BlrProcOutcome::Rows(rows, finals)
 }
 
+/// THE GENERATORS A REQUEST ADVANCED, MADE TO STAND: each value on its
+/// page (in `work`, the statement's copy, where there is one - else in
+/// a copy of its own, installed here) and told to the innermost window
+/// ([burn_generator]), which writes it forward again over whatever an
+/// undo leaves. By id, as the request knows them; the window wants the
+/// name.
+fn exe_generators_stand(db: &mut Database, generators: &[(i64, i64)], work: Option<&mut fire_crab_ods::Image>) -> Result<(), String> {
+    if generators.is_empty() {
+        return Ok(());
+    }
+    let mut named = Vec::new();
+    for (id, value) in generators {
+        let name = generator_name_of(db, *id).ok_or_else(|| format!("generator {} has no name in the catalog", id))?;
+        named.push((name, *id, *value));
+    }
+    match work {
+        Some(work) => {
+            for (_, id, value) in &named {
+                fire_crab_ods::gen::write(work, db.page_size, *id, *value)?;
+            }
+        }
+        None => {
+            let mut own = db.work_copy()?;
+            for (_, id, value) in &named {
+                fire_crab_ods::gen::write(&mut own, db.page_size, *id, *value)?;
+            }
+            db.install_dirty(own);
+        }
+    }
+    for (name, _, value) in &named {
+        burn_generator(db, name, *value);
+    }
+    Ok(())
+}
+
+/// A generator's name by its id (its slot in the generator vector).
+fn generator_name_of(db: &Database, id: i64) -> Option<String> {
+    let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$GENERATORS")?;
+    let formats = select_formats(db, "RDB$GENERATORS", rel);
+    let cols = relation_columns(&db.bytes(), db.page_size, "RDB$GENERATORS");
+    let field = |n: &str| cols.iter().find(|c| c.name.eq_ignore_ascii_case(n)).map(|c| c.field_id as usize);
+    let name_fid = field("RDB$GENERATOR_NAME")?;
+    let id_fid = field("RDB$GENERATOR_ID")?;
+    let mut found = None;
+    for_each_catalog_record(db, rel, &formats, usize::MAX, |row| {
+        if found.is_none() && matches!(row.get(id_fid), Some(Value::Int(v)) if *v == id) {
+            if let Some(Value::Text(n)) = row.get(name_fid) {
+                found = Some(n.trim_end_matches(' ').to_string());
+            }
+        }
+    });
+    found
+}
+
 /// A PROCEDURE THAT WRITES, through the BLR executor: the request runs
 /// against the image under this attachment's reader view, its page work
 /// is replayed into the statement's working copy under the transaction
@@ -130007,8 +130061,14 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
         Ok(r) => r,
         Err(e) => return out(&e),
     };
-    if !req.writes || req.uses_generators || fire_crab_exe::shape(&req).collated_cast {
-        return out("not a writing request, or a generator, or a collated cast");
+    if !req.writes || fire_crab_exe::shape(&req).collated_cast {
+        return out("not a writing request, or a collated cast");
+    }
+    // A generator SET pending in the transaction (`SET GENERATOR`, a
+    // RESTART - [Database::gen_cache]) is where its draws are answered
+    // from, and the request reads the page: the source path's
+    if req.uses_generators && !db.gen_cache.is_empty() {
+        return out("a generator set pending in the transaction");
     }
     fire_crab_exe::set_session_zone(session_zone_id());
     let image = db.bytes();
@@ -130018,7 +130078,17 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     });
     let written = match written {
         Ok(w) => w,
-        Err(e) => {
+        Err(failed) => {
+            let e = failed.error;
+            // THE GENERATORS IT ADVANCED STAND, whatever it raised - and
+            // the caller recovers an error's position by running the
+            // body AGAIN in the source interpreter
+            // ([runtime_with_position]), which would draw them a second
+            // time. So a request that raised after a draw is the source
+            // path's whole: it runs the body once, and draws for itself.
+            if !failed.generators.is_empty() {
+                return out("it raised after advancing a generator");
+            }
             return match e.as_str() {
                 "integer divide by zero" => BlrProcOutcome::Runtime(EvalErr::DivideByZero),
                 "integer overflow" => BlrProcOutcome::Runtime(EvalErr::IntegerOverflow),
@@ -130034,8 +130104,9 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     let Some(pages) = written.pages.as_ref().map(|p| p.len()) else {
         return out("its page work was not followed");
     };
-    if !written.generators.is_empty() {
-        return out("a generator drawn");
+    if !written.generators.is_empty() && !db.gen_cache.is_empty() {
+        // (an identity column's, found only as its relation was written)
+        return out("a generator drawn with a set pending in the transaction");
     }
     // A record the request stored WITHOUT a page operation (the relation
     // was not one its page work is followed over): the operations are
@@ -130068,9 +130139,19 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
             // the copy is dropped: nothing was written, no id burned
             return out(&e);
         }
+        // (apply_writing_under wrote the generators to their page in the
+        // copy; the window is told, so that undoing it writes them forward)
+        if let Err(e) = exe_generators_stand(db, &written.generators, Some(&mut work)) {
+            return out(&e);
+        }
         db.install_dirty(work);
         db.adopt_tx(tx);
         db.refresh_reader_view();
+    } else if !written.generators.is_empty() {
+        // nothing written but a generator drawn: its page, and no transaction
+        if let Err(e) = exe_generators_stand(db, &written.generators, None) {
+            return out(&e);
+        }
     }
     if trace_on() {
         let cleared = written.pages.iter().flatten().filter(|op| matches!(op, fire_crab_exe::PageOp::Clear { .. })).count();

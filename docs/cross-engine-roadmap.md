@@ -152,7 +152,7 @@ right-hand columns are the bridges' state TODAY and the next step.
    `SELECT`), and with the engine's
    update conflict raised at the write where a snapshot does not see a
    committed head. Next, in this order: what that route still declines
-   (generators; a head another
+   (a request that raises after advancing a generator; a head another
    transaction holds, where the engine waits; the position line of an
    error, which wants the BLR offset mapped through the debug blob);
    the cursor that reads what its loop writes (a lazy fetch); the

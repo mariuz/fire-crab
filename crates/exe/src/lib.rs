@@ -6660,8 +6660,11 @@ fn bind_and_execute_mode_inner(
         halt_at_stall,
         sort_fields: SortFields::default(),
     };
-    ex.stmt(&request.body)?;
+    // (the generators first: a request that RAISES has advanced them
+    // all the same - they are no part of what an error undoes)
+    let ran = ex.stmt(&request.body);
     GENERATORS.with(|g| *g.borrow_mut() = ex.gen_overlay.iter().map(|(k, v)| (*k, *v)).collect());
+    ran?;
     PAGE_OPS.with(|g| *g.borrow_mut() = (!ex.placement_lost).then(|| std::mem::take(&mut ex.page_ops)));
     Ok((ex.sends, ex.changes))
 }
@@ -6734,7 +6737,7 @@ pub fn execute_writing_values(
     args: &[Value],
     halt_at_stall: bool,
     write_tx: Option<u64>,
-) -> Result<Writing, String> {
+) -> Result<Writing, Failed> {
     let prev = INCOMPARABLE.with(|f| f.replace(false));
     let layout = ANY_LAYOUT.with(|a| a.replace(true));
     let writer = WRITE_AS.with(|w| w.replace(write_tx));
@@ -6745,10 +6748,22 @@ pub fn execute_writing_values(
     let generators = GENERATORS.with(|g| g.take());
     let pages = PAGE_OPS.with(|g| g.take());
     if hit {
-        return Err("a comparison outside this executor".into());
+        // (not an error of the request's: its caller runs it elsewhere,
+        // and nothing of this run counts)
+        return Err(Failed { error: "a comparison outside this executor".into(), generators: Vec::new() });
     }
-    let (sends, changes) = out?;
-    Ok(Writing { sends, changes, generators, pages })
+    match out {
+        Ok((sends, changes)) => Ok(Writing { sends, changes, generators, pages }),
+        Err(error) => Err(Failed { error, generators }),
+    }
+}
+
+/// A server's request that raised ([execute_writing_values]): the error,
+/// and the generators it had advanced by then - which stand, as the
+/// engine's do (a generator is no part of what an error undoes).
+pub struct Failed {
+    pub error: String,
+    pub generators: Vec<(i64, i64)>,
 }
 
 /// The generators a request advanced ([execute_writing_generators]),

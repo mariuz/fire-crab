@@ -314,8 +314,11 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
             3. A body that suspends is served for EXECUTE PROCEDURE (2026-12-15, halted at its
                first row). `SELECT ... FROM` a writing procedure is served too (2026-12-15) - not one
                that raises (the rows it owes before its error are the source path's), nor under a
-               row cap; generators (this server's
-               generator cache) are declined.
+               row cap; generators are served (2026-12-15) - not with a generator SET pending in the
+               transaction, and not a request that RAISES after a draw: that one is the source
+               path's whole, and where the source path does not run the body the client is refused
+               while the engine answers the error with the generator advanced. Wants the position
+               line without a second run (item 6), then the draws can stand here.
             4. What the server keeps beside the pages was NOT searched for exhaustively: record
                counters (MON$), the statement's affected-row counts for `isc_info_sql_records`.
                The sweep found no gate that minds.

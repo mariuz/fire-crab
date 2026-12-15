@@ -13,6 +13,34 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-15 — generators in a writing procedure
+
+### Converted
+- `try_procedure_blr_writing` serves a body that advances generators -
+  named (`GEN_ID`, `NEXT VALUE FOR`) and an identity column's: each
+  value goes to its page in the statement's copy and is told to the
+  innermost window (`exe_generators_stand` -> `burn_generator`), so it
+  stands through a rollback and a savepoint undone, as the engine's
+  does. Declined: a generator SET pending in the transaction (its draws
+  are answered from the transaction's cache, and the request reads the
+  page).
+- `fire_crab_exe::execute_writing_values` answers a `Failed` on error:
+  the error and the generators advanced by then.
+
+### Fixed
+- A request that RAISED after an identity column's draw was answered
+  with the error and the draw lost (the route asked only whether the
+  body NAMES a generator). Such a request is declined whole now - the
+  caller recovers an error's position by running the body again in the
+  source interpreter, which would draw twice; the source path runs it
+  once and draws for itself.
+
+### Tests
+- `qa/serve-real-exeprocwrite.sh` (35 checks): a sequence drawn two
+  ways and an identity column, rolled back - they stand; committed, and
+  under a savepoint undone. Teeth: three served. Edge pinned: a request
+  that raises after a draw.
+
 ## 2026-12-15 — SELECT from a writing procedure
 
 ### Converted
