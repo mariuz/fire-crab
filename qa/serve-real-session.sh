@@ -15,8 +15,8 @@
 #   WIRE_ENCRYPTED           TRUE under isql's default ChaCha64
 #   MON$CLIENT_VERSION       the dpb's isc_dpb_client_version (80)
 # The ids, ports and pids differ between the twins, so a cell compares
-# what they EQUAL, not what they are. Still recorded (a transaction has
-# no id here before its first write): CURRENT_TRANSACTION, TRANSACTION_ID.
+# what they EQUAL, not what they are. CURRENT_TRANSACTION and
+# TRANSACTION_ID before the first write: promoted 2026-12-17 (curtx).
 #
 #   qa/serve-real-session.sh [port]
 set -u
@@ -144,13 +144,11 @@ else
     echo "SKIP section 4: node-firebird not resolvable (NODE_PATH=/home/ubuntu/work)"
 fi
 
-echo "--- 5 RECORDED: a transaction has no id here before its first write"
-rec "5 RECORDED CURRENT_TRANSACTION" "SELECT CURRENT_TRANSACTION > 0 AS P FROM RDB\$DATABASE;" \
-    ' P|=======|<true>|' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error|'
+echo "--- 5 a transaction's id before its first write"
+both "5 (promoted 2026-12-17) CURRENT_TRANSACTION" "SELECT CURRENT_TRANSACTION > 0 AS P FROM RDB\$DATABASE;"
 both "5 (promoted 2026-10-04) a HAVING over a session keyword" \
     "SELECT COUNT(*) AS N FROM T GROUP BY ID HAVING CURRENT_USER = 'SYSDBA' AND CURRENT_CONNECTION > 0;"
-rec "5 RECORDED TRANSACTION_ID" "SELECT $(GC TRANSACTION_ID) IS NOT NULL AS P FROM RDB\$DATABASE;" \
-    ' P|=======|<true>|' ' P|=======|<false>|'
+both "5 (promoted 2026-12-17) TRANSACTION_ID" "SELECT $(GC TRANSACTION_ID) IS NOT NULL AS P FROM RDB\$DATABASE;"
 
 echo "--- panic check"
 ran=$((ran + 1))
