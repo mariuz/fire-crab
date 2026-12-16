@@ -57,6 +57,21 @@ runs:
         /opt/firebird/bin/isql -z -q -user SYSDBA -password masterkey 127.0.0.1/3050:employee <<< "select rdb\$get_context('SYSTEM', 'ENGINE_VERSION') from rdb\$database;"
         echo "/opt/firebird/bin" >> "$GITHUB_PATH"
         echo "ISQL=/opt/firebird/bin/isql" >> "$GITHUB_ENV"
+        # THE CLIENT LIBRARY IS THIS BUILD'S, for every client that looks
+        # one up by name (the python driver does): first in the loader's
+        # list, and named outright for the driver
+        echo /opt/firebird/lib | sudo tee /etc/ld.so.conf.d/000-firebird.conf >/dev/null && sudo ldconfig
+        echo "LD_LIBRARY_PATH=/opt/firebird/lib" >> "$GITHUB_ENV"
+        ldconfig -p | grep fbclient || true
+
+    - name: The engine's source, where one gate pins a table against it
+      shell: bash
+      run: |
+        # (qa/lck-reserving-matrix.sh reads src/lock/lock.cpp)
+        git clone -q --filter=blob:none --no-checkout https://github.com/FirebirdSQL/firebird.git ~/firebird-src
+        git -C ~/firebird-src sparse-checkout set src/lock
+        git -C ~/firebird-src checkout -q "${{ inputs.commit }}"
+        echo "FB_SRC=$HOME/firebird-src" >> "$GITHUB_ENV"
 
     - name: The clients the gates drive
       shell: bash
@@ -64,5 +79,6 @@ runs:
         mkdir -p ~/fcqa && cd ~/fcqa
         npm install --silent --no-audit --no-fund node-firebird@2.17.1
         python3 -m venv pyvenv && pyvenv/bin/pip install -q firebird-driver==2.0.3
+        pyvenv/bin/python -c "from firebird.driver import connect; c = connect('127.0.0.1/3050:employee', user='SYSDBA', password='masterkey'); print('python driver, client library', c.info.firebird_version if hasattr(c.info, 'firebird_version') else c.info.server_version)"
         echo "NODE_PATH=$HOME/fcqa/node_modules" >> "$GITHUB_ENV"
         echo "FCPY=$HOME/fcqa/pyvenv/bin/python" >> "$GITHUB_ENV"
