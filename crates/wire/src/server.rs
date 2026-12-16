@@ -130886,7 +130886,7 @@ thread_local! {
     /// remembers a text that keeps the literal route, so a refusal is not
     /// planned again at every step.
     #[allow(clippy::type_complexity)]
-    static BOUND_SCALARS: std::cell::RefCell<std::collections::HashMap<(u64, u8, String, String), Option<std::rc::Rc<Plan>>>> =
+    static BOUND_SCALARS: std::cell::RefCell<std::collections::HashMap<((usize, u64), u8, String, String), Option<std::rc::Rc<Plan>>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 
 }
@@ -130927,7 +130927,7 @@ fn eval_raw_scalar_bound(
         return None;
     }
     let (out, args) = bound_body_text(text, binds, f)?;
-    let gen = db.as_ref().map_or(0, |d| d.meta.generation());
+    let gen = db.as_ref().map_or((0, 0), db_cache_id);
     let key = (gen, att, format!("{:?}", dest), out);
     let cached = BOUND_SCALARS.with(|m| m.borrow().get(&key).cloned());
     let plan = match cached {
@@ -134088,6 +134088,26 @@ fn replan_template(sql: &str, database: &Option<Database>) -> std::rc::Rc<Plan> 
     std::rc::Rc::new(p)
 }
 
+/// WHICH DATABASE, AT WHICH SCHEMA, a thread-local cache entry is about.
+/// A connection thread is POOLED - it serves one session, then another,
+/// possibly on another file - so a generation alone would let one
+/// database's entry answer another's at the same count. The metadata
+/// cache is one per file for the life of the process ([crate::mdc]'s
+/// registry never drops one), and a file replaced underneath moves its
+/// generation, so (its address, its generation) names one schema.
+fn db_cache_id(db: &Database) -> (usize, u64) {
+    (std::sync::Arc::as_ptr(&db.meta) as usize, db.meta.generation())
+}
+
+thread_local! {
+    /// [exe_select]'s compiled requests - or the reason it declined - by
+    /// (schema generation, attachment set, text, described types)
+    #[allow(clippy::type_complexity)]
+    static EXE_SELECT_REQS: std::cell::RefCell<
+        std::collections::HashMap<((usize, u64), u8, String, String), Result<std::rc::Rc<fire_crab_exe::Request>, String>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// A SELECT SERVED BY THE BLR PATH - SQL -> fire-crab-dsql's BLR ->
 /// fire-crab-exe's record sources -> rows - instead of this crate's
 /// interpreter: item 3 of docs/full-conversion-plan.md, moving SQL
@@ -134198,6 +134218,34 @@ fn exe_select(
         };
         in_vals.push(v);
     }
+    // A LIMBO transaction's record raises on the engine ("record from
+    // transaction N is stuck in limbo") where the executor's visibility
+    // walk reads past it (limbo under the switch) - transaction state, so
+    // asked at every execution, outside the compiled request's cache
+    if !fire_crab_ods::tra::limbo_ids(&db.bytes(), db.page_size).is_empty() {
+        return decline("a limbo transaction");
+    }
+    // THE COMPILED REQUEST IS KEPT per (schema generation, attachment set,
+    // text, the described inputs and outputs): everything from the
+    // synthetic procedure to the shape checks reads only those - the
+    // compile, the catalog, the BLR decode and the parse were 70% of a
+    // `SELECT 1 FROM RDB$DATABASE`'s CPU, at every execution. A decline
+    // is kept the same way, its reason with it.
+    let key = (
+        db_cache_id(db),
+        CURRENT_ATT_CS.with(|c| c.get()),
+        text.to_string(),
+        format!(
+            "{:?}|{:?}",
+            params.iter().map(|d| (d.dtype, d.scale, d.length, d.sub_type)).collect::<Vec<_>>(),
+            cols.iter().map(|c| (c.sql_type, c.scale, c.length, c.sub_type, c.relation.is_some())).collect::<Vec<_>>()
+        ),
+    );
+    let cached = EXE_SELECT_REQS.with(|m| m.borrow().get(&key).cloned());
+    let compiled_req = match cached {
+        Some(r) => r,
+        None => {
+            let built = (|| -> Result<fire_crab_exe::Request, String> {
     let mut decls = Vec::with_capacity(cols.len());
     let mut slots = Vec::with_capacity(cols.len());
     for (i, c) in cols.iter().enumerate() {
@@ -134242,7 +134290,7 @@ fn exe_select(
                 // BLOB_APPEND's 0:0) - only a STORED column's blob,
                 // which the id fetches from the file, serves
                 if c.relation.is_none() {
-                    return decline("a computed blob output");
+                    return Err("a computed blob output".to_string());
                 }
                 if st == 0 && cs == 0 {
                     "BLOB".to_string()
@@ -134252,13 +134300,13 @@ fn exe_select(
                         .ok()
                         .and_then(charset_sql_name)
                     else {
-                        return decline("a blob output in an unnamed set");
+                        return Err("a blob output in an unnamed set".to_string());
                     };
                     format!("BLOB SUB_TYPE TEXT CHARACTER SET {}", name)
                 } else if cs == 0 {
                     format!("BLOB SUB_TYPE {}", st)
                 } else {
-                    return decline("a blob output of unprobed shape");
+                    return Err("a blob output of unprobed shape".to_string());
                 }
             }
             // A TEXT OUTPUT IN ITS OWN SET: a plain column's ttype (the
@@ -134269,7 +134317,7 @@ fn exe_select(
             448 | 452 => {
                 let (cs, chars) = if c.sub_type >= 0 {
                     if fire_crab_ods::intl::collation_id(c.sub_type as i16) != 0 {
-                        return decline("a collated text output");
+                        return Err("a collated text output".to_string());
                     }
                     let cs = fire_crab_ods::intl::charset_id(c.sub_type as i16);
                     let bpc = fire_crab_ods::intl::bytes_per_char(cs).max(1) as i32;
@@ -134285,15 +134333,15 @@ fn exe_select(
                     // decline (slice 6)
                     (fire_crab_ods::intl::CS_UTF8, c.length)
                 } else {
-                    return decline("a text output in the attachment's set");
+                    return Err("a text output in the attachment's set".to_string());
                 };
                 let Some(name) = charset_sql_name(cs).filter(|_| matches!(cs, 0 | 2..=4)) else {
-                    return decline("a text output in a codepage set");
+                    return Err("a text output in a codepage set".to_string());
                 };
                 let kw = if c.sql_type & !1 == 448 { "VARCHAR" } else { "CHAR" };
                 format!("{}({}) CHARACTER SET {}", kw, chars.max(1), name)
             }
-            other => return decline(&format!("output type {}", other)),
+            other => return Err(format!("output type {}", other)),
         };
         decls.push(format!("FC$O{} {}", i, ty));
         slots.push(format!(":FC$O{}", i));
@@ -134302,7 +134350,7 @@ fn exe_select(
     // the executor has no branch transcode - decline to the
     // interpreter, which moves NONE bytes into the union's set
     if union_serves_unmoved(plan) {
-        return decline("a union branch the executor would not move");
+        return Err("a union branch the executor would not move".to_string());
     }
     let ins = if in_decls.is_empty() { String::new() } else { format!("({}) ", in_decls.join(", ")) };
     let synth = format!(
@@ -134316,9 +134364,9 @@ fn exe_select(
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(database, &synth));
     let compiled = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &funcs);
     fire_crab_dsql::set_catalog(Vec::new());
-    let Some(compiled) = compiled else { return decline("compile") };
+    let Some(compiled) = compiled else { return Err("compile".to_string()) };
     if compiled.calls_user_fn || compiled.outs.len() != cols.len() || compiled.ins.len() != params.len() {
-        return decline("compile shape");
+        return Err("compile shape".to_string());
     }
     // The WITHIN GROUP aggregates ride below: the executor folds the
     // ordered-set percentiles (slice 72) and the hypothetical-set
@@ -134334,7 +134382,7 @@ fn exe_select(
     // a COLLATED column ([blr_reads_collated_relation]) and for a codepage
     // set, which orders by its BYTES (WIN1252's 0xE9 against 'z')
     if blr_reads_collated_relation(db, &compiled.blob) {
-        return decline("a collated relation");
+        return Err("a collated relation".to_string());
     }
     // THE EXECUTOR READS THE COMMITTED IMAGE: a transaction that has
     // written sees its own rows here and not there (a SELECT after an UPDATE
@@ -134350,12 +134398,10 @@ fn exe_select(
     // A LIMBO transaction's record raises on the engine ("record from
     // transaction N is stuck in limbo") where the executor's visibility
     // walk reads past it (limbo under the switch)
-    if !fire_crab_ods::tra::limbo_ids(&db.bytes(), db.page_size).is_empty() {
-        return decline("a limbo transaction");
-    }
+
     match fire_crab_ods::blr::decode(&compiled.blob) {
         Ok(decoded) if decoded.relations.iter().any(|n| is_view(db, n.trim_end())) => {
-            return decline("a view");
+            return Err("a view".to_string());
         }
         // a VIRTUAL relation (RDB$RELATION_TYPE 3, read from the engine)
         // has no records in the file - its rows are computed - and a
@@ -134370,10 +134416,10 @@ fn exe_select(
                         .is_some_and(|id| gtt_relations(db).iter().any(|(g, _)| *g == id))
             }) =>
         {
-            return decline("a virtual or temporary relation");
+            return Err("a virtual or temporary relation".to_string());
         }
         Ok(_) => {}
-        Err(_) => return decline("an undecodable BLR"),
+        Err(_) => return Err("an undecodable BLR".to_string()),
     }
     // ...and the BLR's relation list does not name a view joined to a table
     // (viewjoin answered COUNT 0 under the switch): every identifier the
@@ -134398,7 +134444,7 @@ fn exe_select(
     }
     idents.push(cur);
     if idents.iter().any(|n| !n.is_empty() && is_view(db, n)) {
-        return decline("a view");
+        return Err("a view".to_string());
     }
     // ...and a VIRTUAL or TEMPORARY relation the same way: joined to a user
     // table, RDB$TIME_ZONES is not in the BLR's relation list either (the
@@ -134411,16 +134457,16 @@ fn exe_select(
             || fire_crab_ods::resolve_relation(&image, db.page_size, n)
                 .is_some_and(|id| gtt_relations(db).iter().any(|(g, _)| *g == id))
     }) {
-        return decline("a virtual or temporary relation");
+        return Err("a virtual or temporary relation".to_string());
     }
     if blr_reads_codepage_relation(db, &compiled.blob) {
-        return decline("a codepage relation");
+        return Err("a codepage relation".to_string());
     }
     // A NON-ASCII LITERAL under a non-UTF8 attachment is bytes of the
     // ATTACHMENT's set (NONE / WIN1252: 'é' is one byte), where dsql spells
     // the text as UTF-8 (litcs / xlit under the switch: OCTET_LENGTH 6 for 4)
     if !text.is_ascii() && CURRENT_ATT_CS.with(|c| c.get()) != fire_crab_ods::intl::CS_UTF8 {
-        return decline("a non-ASCII text under a non-UTF8 attachment");
+        return Err("a non-ASCII text under a non-UTF8 attachment".to_string());
     }
     // ...and beside NONE / OCTETS text a non-ASCII literal compares by its
     // BYTES on the engine, where the executor compares decoded characters
@@ -134439,7 +134485,7 @@ fn exe_select(
     // bytes, this executor concatenates decoded characters (concatcs:
     // OCTET_LENGTH 5 for the engine's 6 under UTF8 and 4 under NONE)
     if codepage_cast {
-        return decline("a cast to a codepage set");
+        return Err("a cast to a codepage set".to_string());
     }
     if !text.is_ascii() || octet_length {
         let image = db.bytes();
@@ -134462,15 +134508,15 @@ fn exe_select(
         // (an OCTET_LENGTH beside such bytes counts them on the engine,
         // the decoded characters' UTF-8 here - the same decline)
         if rel_byteish || (!text.is_ascii() && byteish(db_default_cs(db) as u8)) {
-            return decline("a non-ASCII text or OCTET_LENGTH beside NONE / OCTETS bytes");
+            return Err("a non-ASCII text or OCTET_LENGTH beside NONE / OCTETS bytes".to_string());
         }
     }
     let req = match fire_crab_exe::parse(&compiled.blob) {
         Ok(r) => r,
-        Err(e) => return decline(&format!("parse ({})", e)),
+        Err(e) => return Err(format!("parse ({})", e)),
     };
     if req.uses_generators {
-        return decline("generators");
+        return Err("generators".to_string());
     }
     // A TEXT LITERAL AGAINST A NON-TEXT COLUMN is converted when the engine
     // compiles the request: `N = 'x'` raises 22018 over an EMPTY indexed
@@ -134489,19 +134535,19 @@ fn exe_select(
         };
         let shape = fire_crab_exe::shape(&req);
         if shape.negates {
-            return decline("a negated value");
+            return Err("a negated value".to_string());
         }
         if shape.row_reading_window {
-            return decline("a window");
+            return Err("a window".to_string());
         }
         if shape.collated_cast {
-            return decline("a collated cast");
+            return Err("a collated cast".to_string());
         }
         if shape.non_literal_pattern {
-            return decline("a non-literal pattern");
+            return Err("a non-literal pattern".to_string());
         }
         if shape.text_coalesce {
-            return decline("a COALESCE over text");
+            return Err("a COALESCE over text".to_string());
         }
         // a field's declared descriptor, the newest format's
         let field_desc = |rel: &str, field: &str| -> Option<Descriptor> {
@@ -134520,24 +134566,41 @@ fn exe_select(
         // (textcolcmp under the switch) - so the route declines
         for ((r1, f1), (r2, f2)) in &shape.field_cmps {
             let (Some(a), Some(b)) = (field_desc(r1, f1), field_desc(r2, f2)) else {
-                return decline("a field comparison over an unresolved field");
+                return Err("a field comparison over an unresolved field".to_string());
             };
             let text = |d: &Descriptor| matches!(col_kind(d), Some(ColKind::Text));
             if text(&a) != text(&b) {
-                return decline("a text field against a non-text one");
+                return Err("a text field against a non-text one".to_string());
             }
         }
         for (rel, field, lit) in shape.text_cmps {
             let Some(d) = field_desc(&rel, &field) else {
-                return decline("a text literal against an unresolved field");
+                return Err("a text literal against an unresolved field".to_string());
             };
             match col_kind(&d) {
                 Some(ColKind::Text) => {}
                 Some(ColKind::Int) if plain_decimal(&lit) => {}
-                _ => return decline("a text literal against a non-text column"),
+                _ => return Err("a text literal against a non-text column".to_string()),
             }
         }
     }
+                Ok(req)
+            })()
+            .map(std::rc::Rc::new);
+            EXE_SELECT_REQS.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 256 {
+                    m.clear();
+                }
+                m.insert(key, built.clone());
+            });
+            built
+        }
+    };
+    let req = match compiled_req {
+        Ok(r) => r,
+        Err(why) => return decline(&why),
+    };
     let sends = match fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
         // the executor's AT TIME ZONE reads the session zone from its
         // own thread-local (slice 70) - set on EVERY run, since pooled

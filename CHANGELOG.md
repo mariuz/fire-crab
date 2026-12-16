@@ -14,6 +14,23 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-16 — a compiled request is kept
+
+### Added
+- **THE BLR ROUTE KEEPS ITS COMPILED REQUEST.** `exe_select` built the
+  synthetic `FC$SELECT` procedure, compiled it to BLR, read the catalog,
+  decoded and parsed the request and ran a dozen shape checks at EVERY
+  execution - 70% of a `SELECT 1 FROM RDB$DATABASE`'s CPU. The request
+  (or the reason it declined) is now kept per (database, schema
+  generation, attachment set, text, described types); only the limbo
+  check, the binding and the run happen per execution. Server CPU per
+  statement: `SELECT 1` 156 us to 80, a primary-key lookup 210 to 160,
+  an indexed `COUNT(*)` 356 to 126.
+- The thread-local caches now name their DATABASE as well as its
+  generation (`db_cache_id`): a connection thread is pooled across
+  sessions and files, and a generation count alone could let one file's
+  entry answer another's.
+
 ## 2026-12-16 — a plan is answered
 
 ### Added
