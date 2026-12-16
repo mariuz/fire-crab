@@ -11478,6 +11478,10 @@ AlterDomainRename {
         /// step). Each bumps its generator at execute and stores the new
         /// value into the field.
         gen_fields: Vec<(usize, String, Option<i64>)>,
+        /// VALUE EXPRESSIONS THAT DRAW ([InsVal::GenExpr]): (field id, the
+        /// tree over its draws' slots, the draws in evaluation order).
+        /// Drawn and evaluated at execute, item by item.
+        gen_exprs: Vec<(usize, Expr, Vec<GenCol>)>,
         /// generator draws WASTED: a base table's IDENTITY column whose
         /// value an INSERT THROUGH A VIEW supplied itself still draws the
         /// base generator, and discards the draw (measured 2026-09-01:
@@ -24259,6 +24263,12 @@ enum InsVal {
     /// `GenId(name, step)`: `None` step = `NEXT VALUE FOR` (use the
     /// sequence's own increment), `Some(n)` = `GEN_ID(name, n)`.
     GenId(String, Option<i64>),
+    /// A VALUE EXPRESSION THAT DRAWS: `GEN_ID(G, 0) + 10`, `NEXT VALUE FOR
+    /// S * 2`. Neither folded at prepare (a draw belongs to the execute,
+    /// and to every execute) nor a bare [InsVal::GenId]: its draws are
+    /// given value slots ([assign_gen_slots], the select list's order and
+    /// laziness rules) and the tree is evaluated over them at execute.
+    GenExpr(RawExpr),
     /// the `DEFAULT` keyword in a VALUES list. The column takes its
     /// column DEFAULT - or, for an identity column, the backing
     /// generator. It is the sanctioned escape from the ALWAYS rule
@@ -39635,6 +39645,12 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                 // ('a?b' || 'c')` is a constant expression, not a
                 // parameter, and diverting it here would refuse a shape
                 // that has always worked
+                // AN EXPRESSION THAT DRAWS FROM A GENERATOR ([InsVal::GenExpr])
+                _ if !mask_literals(&part_text).contains('?')
+                    && parse_raw_expr_any(part_text.trim()).is_some_and(|r| raw_contains_gen(&r)) =>
+                {
+                    InsVal::GenExpr(parse_raw_expr_any(part_text.trim())?)
+                }
                 _ if mask_literals(&part_text).contains('?') => {
                     let mut raw = parse_raw_expr_any(part_text.trim())?;
                     if !raw_has_param(&raw) {
@@ -39882,6 +39898,8 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
     // column is known, because the column types the parameter
     let mut param_exprs: Vec<(usize, Expr)> = Vec::new();
     let mut gen_fields = Vec::new();
+    // value expressions that draw, in VALUES order ([InsVal::GenExpr])
+    let mut gen_exprs: Vec<(usize, Expr, Vec<GenCol>)> = Vec::new();
     let mut params = vec![None; nparams];
     for (rc, v) in targets.iter().zip(&vals) {
         let fid = rc.field_id as usize;
@@ -39934,6 +39952,21 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
             // USER VALUE is about to discard: whether the engine still
             // draws from that OTHER sequence is UNPROBED, so refuse
             // rather than guess which way the sequence moves
+            InsVal::GenExpr(..) if discarded => return None,
+            InsVal::GenExpr(raw) => {
+                let d = descs.get(fid)?;
+                if d.dtype == dtype::BLOB || d.dtype == dtype::ARRAY {
+                    return None;
+                }
+                let mut raw = raw.clone();
+                let mut cols = Vec::new();
+                assign_gen_slots(&mut raw, db, 0, &mut cols)?;
+                let e = resolve_expr(&raw, &[], &[])?;
+                // the tree must TYPE: an untyped one would answer the eval
+                // fallthrough's NULL and store it
+                e.type_of(&[])?;
+                gen_exprs.push((fid, e, cols));
+            }
             InsVal::GenId(..) if discarded => return None,
             InsVal::GenId(name, step) => {
                 let d = descs.get(fid)?;
@@ -39976,6 +40009,14 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
         }
         generator_info(db, gen_name)?;
         gen_fields.push((*fid, gen_name.clone(), None));
+    }
+    // DRAWS IN TWO KINDS - a bare generator item or an identity column
+    // beside an expression that draws: the engine evaluates the VALUES
+    // items in order and an identity's draw where it fills the column,
+    // and this server draws the two kinds in two passes - refused, not
+    // reordered by guess
+    if !gen_exprs.is_empty() && !gen_fields.is_empty() {
+        return None;
     }
     let params: Vec<Descriptor> = params.into_iter().collect::<Option<_>>()?;
     // the table's CHECK constraints; a check this server cannot
@@ -40021,6 +40062,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
             triggers: insert_triggers,
             trig_cols: columns.clone(),
             gen_fields,
+            gen_exprs,
             wasted_gens: Vec::new(),
             checks,
             domain_checks,
@@ -40253,7 +40295,7 @@ fn build_insert_image(
     // ones OVERRIDING USER VALUE discards, so those stay NULL-flagged
     // here and are filled by insert_defaults / the generator at execute.
     for &(rc, v) in landing {
-        if matches!(v, InsVal::Param(_) | InsVal::ParamExpr(_) | InsVal::GenId(..)) {
+        if matches!(v, InsVal::Param(_) | InsVal::ParamExpr(_) | InsVal::GenId(..) | InsVal::GenExpr(_)) {
             continue; // stays NULL-flagged; execute binds/advances the value
         }
         let fid = rc.field_id as usize;
@@ -40427,7 +40469,7 @@ fn set_value_wireparam(d: &Descriptor, v: &InsVal) -> Option<WireParam> {
         // DEFAULT-valued column out of the image targets so the column
         // falls to insert_defaults / the identity generator. This arm is
         // the belt-and-braces refusal if it ever did.
-        InsVal::Param(_) | InsVal::ParamExpr(_) | InsVal::GenId(..) | InsVal::Default => {
+        InsVal::Param(_) | InsVal::ParamExpr(_) | InsVal::GenId(..) | InsVal::GenExpr(_) | InsVal::Default => {
             return None
         }
     })
@@ -45872,7 +45914,7 @@ fn execute_dml_collecting_inner(
             )?;
             (0, 0, 0)
         }
-        Plan::Insert { rel, table, format_no, image, descs, index_ops, param_fields, param_exprs, triggers, trig_cols, gen_fields, wasted_gens, not_null, checks, domain_checks, fk_refs, default_fields, blob_lits } => {
+        Plan::Insert { rel, table, format_no, image, descs, index_ops, param_fields, param_exprs, triggers, trig_cols, gen_fields, gen_exprs, wasted_gens, not_null, checks, domain_checks, fk_refs, default_fields, blob_lits } => {
             let mut image = image.clone();
             // MATERIALISE the temporary blobs the parameters name (blb::move):
             // the closed temp blob's segments land in THIS relation's pages
@@ -45969,6 +46011,29 @@ fn execute_dml_collecting_inner(
             for name in wasted_gens {
                 let (id, incr) = generator_info(db, name).ok_or("no such generator")?;
                 gen_bump_through_cache(db, &mut work, name, id, incr)?;
+            }
+            // VALUE EXPRESSIONS THAT DRAW, item by item: each draw in the
+            // order [assign_gen_slots] gave it, then the tree over them
+            for (fid, e, draws) in gen_exprs {
+                let mut vals = vec![Value::Null; draws.len()];
+                for g in draws {
+                    let (id, incr) = generator_info(db, &g.name).ok_or("no such generator")?;
+                    let v = gen_bump_through_cache(db, &mut work, &g.name, id, g.step.unwrap_or(incr))?;
+                    *vals.get_mut(g.value_index).ok_or("generator slot out of range")? = Value::Int(v);
+                }
+                let d = descs.get(*fid).ok_or("field beyond format")?;
+                let v = e.eval(&vals).map_err(ExecErr::Eval)?;
+                let wp = expr_value_to_wireparam(e, &v, &[]).ok_or("a value that does not match its column")?;
+                match encode_wire_value(d, &wp)
+                    .ok_or_else(|| fit_or(d, &wp, "a value that does not match its column"))?
+                {
+                    None => {}
+                    Some(bytes) => {
+                        let at = d.offset as usize;
+                        image[at..at + bytes.len()].copy_from_slice(&bytes);
+                        image[fid / 8] &= !(1 << (fid % 8));
+                    }
+                }
             }
             for (fid, name, step) in gen_fields {
                 let (id, incr) = generator_info(db, name).ok_or("no such generator")?;
@@ -63618,8 +63683,13 @@ fn plan_insert_view_inner(
     }
     let (mut plan, params) = plan_insert(&sql, db_opt)?;
     match &mut plan {
-        Plan::Insert { checks, gen_fields, wasted_gens, .. } => {
+        Plan::Insert { checks, gen_fields, gen_exprs, wasted_gens, .. } => {
             checks.extend(view_check_list(db, vt, true)?);
+            // a drawing expression beside a view's wasted identity draw:
+            // which the engine makes first is unprobed - refuse
+            if !gen_exprs.is_empty() {
+                return None;
+            }
             // IDENTITY THROUGH A VIEW (measured 2026-09-01): a base
             // identity column the statement SUPPLIES a value for still
             // draws the base generator, and the draw is discarded -
@@ -162226,7 +162296,7 @@ mod tests {
             index_ops: Vec::new(),
             param_fields: Vec::new(),
             param_exprs: Vec::new(),
-            gen_fields: Vec::new(), wasted_gens: Vec::new(),
+            gen_fields: Vec::new(), gen_exprs: Vec::new(), wasted_gens: Vec::new(),
             not_null: Vec::new(),
             checks: Vec::new(),
             domain_checks: Vec::new(),
@@ -162406,7 +162476,7 @@ mod tests {
                 index_ops: Vec::new(),
                 param_fields: Vec::new(),
                 param_exprs: Vec::new(),
-                gen_fields: Vec::new(), wasted_gens: Vec::new(),
+                gen_fields: Vec::new(), gen_exprs: Vec::new(), wasted_gens: Vec::new(),
                 not_null: Vec::new(),
                 checks: Vec::new(),
                 domain_checks: Vec::new(),

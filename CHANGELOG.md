@@ -66,6 +66,16 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `qa/serve-real-plantemplate.sh` (6 cells: the rows changed between two
   prepares of one text, the route serving and declining; with the re-plan
   removed the two declining cells answer the first prepare's rows).
+- **AN INSERT VALUES ITEM THAT DRAWS INSIDE AN EXPRESSION** -
+  `GEN_ID(G, 1) + 10`, `NEXT VALUE FOR S * 2`, two draws in one item, a
+  draw beside a subquery - was refused at prepare (only a bare draw was
+  converted; `qa/bench.sh`'s INSERT line failed on it). Its draws take
+  value slots in the select list's order and laziness rules and the tree
+  is evaluated over them at execute (`InsVal::GenExpr`); beside a bare
+  draw or an identity column it still refuses (the order of the two kinds
+  is unprobed). `qa/serve-real-genexprinsert.sh` (11 cells, the generators
+  pinned after each - a duplicate key, an out-of-range value and a
+  rollback keep the draw, as the engine does).
 - **SPEED ON THE PAGE**: `qa/bench.sh` run three times on the runner
   after every push and every night (the median of each cell), the ratio
   fire-crab / engine per statement and its geometric mean run by run

@@ -208,8 +208,9 @@ What it takes to make it a workflow, in the order to do it:
             it: a plan that read rows is a template now (68 ms to 20, `IN (SELECT ..)` 18 to 2)
       - [ ] a correlated EXISTS builds a hash probe of the inner table per statement
             (`build_any_probe`) where the engine walks T_K - 20 ms against 3.3 ms
-      - [ ] a key lookup 0.46 ms against 0.19 ms; `INSERT one row + COMMIT` FAILS on fire-crab in
-            `qa/bench.sh`
+      - [ ] a key lookup 0.46 ms against 0.19 ms
+      - [x] `INSERT one row + COMMIT` FAILED on fire-crab in `qa/bench.sh`: a VALUES item that draws
+            inside an expression (`GEN_ID(G, 0) + (..)`) was refused - converted, 13.5 ms against 10
 
 ## Decisions waiting for an owner
 
