@@ -42168,16 +42168,11 @@ fn encode_wire_value(d: &Descriptor, wp: &WireParam) -> Option<Option<Vec<u8>>> 
                 // refusal here (the engine raises its decfloat
                 // invalid-operation / overflow vector - message shape
                 // recorded, not matched).
-                dtype::DEC128 | dtype::DEC64
-                    if text.to_ascii_lowercase().contains("nan")
-                        && !text.eq_ignore_ascii_case("nan") =>
-                {
-                    // a SIGNED / signalling / payload-carrying NaN ('-nan',
-                    // 'sNaN', 'nan123') is stored by the engine as written;
-                    // our Dec::Nan carries none of that and would quietly
-                    // store a plain NaN - refuse rather than lose it
-                    return None;
-                }
+                // a SIGNED / signalling / payload-carrying NaN ('-nan',
+                // 'sNaN', '-sNaN12') is stored by the engine as written,
+                // and [Dec::Nan] carries all three into the encoding
+                // (measured on 2182: `CAST('-sNaN12' AS DECFLOAT(16))`
+                // into a DECFLOAT(16) reads back -sNaN12)
                 dtype::DEC128 => Some(text_to_dec128_clamped(text).ok()?.to_le_bytes().to_vec()),
                 dtype::DEC64 => {
                     let bits = text_to_dec128_clamped(text).ok()?;
@@ -106741,15 +106736,13 @@ fn value_to_wireparam(v: &Value) -> Option<WireParam> {
         // DEC128 / DEC64 arms). This is what lets a `?` inside an
         // expression reach a DECFLOAT column - `(DF) VALUES (? / 3)`
         // bound 10 stores 3.333333333333333333333333333333333, the
-        // decimal division the engine does. A non-finite result has no
-        // decimal text and still refuses.
-        Value::DecFloat16(_) | Value::DecFloat34(_) => {
-            let t = v.render();
-            if t.contains("NaN") || t.contains("nan") || t.contains("Inf") || t.contains("inf") {
-                return None;
-            }
-            WireParam::Text(t)
-        }
+        // decimal division the engine does. A NON-FINITE value travels as
+        // its decNumber spelling too (`Infinity`, `-Infinity`, `NaN`,
+        // `sNaN`, a payload) - the encoder's grammar reads them - so
+        // `INSERT .. VALUES (CAST('Inf' AS DECFLOAT(34)))` stores the
+        // Infinity the engine stores (measured on 2182, with and without
+        // `SET DECFLOAT TRAPS`; this server refused it).
+        Value::DecFloat16(_) | Value::DecFloat34(_) => WireParam::Text(v.render()),
         _ => return None,
     })
 }
@@ -113459,13 +113452,13 @@ fn dml_subq_literal(v: &Value) -> Option<String> {
     }
     // a DECFLOAT has no bare literal spelling that keeps its type - the
     // digits read back as a scaled numeric - so it travels as a CAST over
-    // its EXACT decimal text, the shape [corr_literal] already uses. NaN
-    // and the infinities have no text the CVT grammar takes.
+    // its EXACT decimal text, the shape [corr_literal] already uses.
+    // a special (`Infinity`, `-sNaN12`) spells itself here too: the
+    // CAST's decNumber grammar reads every special the render writes
+    // (measured on 2182: `INSERT .. SELECT CAST('-Inf' AS DECFLOAT(16))`
+    // stores -Infinity; this refused it)
     if matches!(v, Value::DecFloat16(_) | Value::DecFloat34(_)) {
         let t = v.render();
-        if t.contains("NaN") || t.contains("nan") || t.contains("Inf") || t.contains("inf") {
-            return None;
-        }
         let w = if matches!(v, Value::DecFloat16(_)) { 16 } else { 34 };
         return Some(format!("CAST('{}' AS DECFLOAT({}))", t, w));
     }

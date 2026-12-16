@@ -291,11 +291,11 @@ botherr "insert text abc"     "INSERT INTO PBW (ID, D34) VALUES (207, ?)" '["abc
 botherr "insert text padded"  "INSERT INTO PBW (ID, D34) VALUES (208, ?)" '["  1.5  "]'
 botherr "insert text 1e400 D16 overflow" "INSERT INTO PBW (ID, D16) VALUES (209, ?)" '["1e400"]'
 # NaN flavours the engine stores as written (sign / signalling / payload)
-# and fc cannot carry: refuse rather than store a plain NaN
-refuses_fc() { local f; f=$(node_run "$PORT" "$FC" "$2" "$3"); if [ "$f" = "ERR" ]; then echo "OK   $1 (fc refuses, deferred)"; else echo "FAIL $1 (fc should refuse)"; echo "     fc: $f"; fail=1; fi; }
-refuses_fc "insert text sNaN"     "INSERT INTO PBW (ID, D34) VALUES (218, ?)" '["sNaN"]'
-refuses_fc "insert text -nan"     "INSERT INTO PBW (ID, D16) VALUES (219, ?)" '["-nan"]'
-refuses_fc "insert text nan123"   "INSERT INTO PBW (ID, D34) VALUES (220, ?)" '["nan123"]'
+# - and so does fc, since Dec::Nan carries all three (2026-12-16; these
+# were deferred refusals; qa/serve-real-dfspecial.sh)
+store "insert text sNaN"     "INSERT INTO PBW (ID, D34) VALUES (218, ?)" '["sNaN"]'
+store "insert text -nan"     "INSERT INTO PBW (ID, D16) VALUES (219, ?)" '["-nan"]'
+store "insert text nan123"   "INSERT INTO PBW (ID, D34) VALUES (220, ?)" '["nan123"]'
 store "insert text plain NaN"     "INSERT INTO PBW (ID, D34, D16) VALUES (221, ?, ?)" '["NaN","nan"]'
 agree "stored table rendered"           "select id, cast(d34 as varchar(60)) a, cast(d16 as varchar(60)) b from pbw order by id;"
 agree "stored row count"                "select count(*) from pbw;"

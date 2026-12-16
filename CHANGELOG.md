@@ -55,6 +55,16 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   length) and the exact zero off it; the interpreter resolves the same
   way. `qa/serve-real-negzero.sh` (12 cells; the previous binary differs
   in 7), and serve-real-dftraps.sh's recorded cell 4 is promoted.
+- **A DECFLOAT SPECIAL IS A VALUE A ROW STORES.** `INSERT .. VALUES
+  (CAST('Inf' AS DECFLOAT(34)))`, a `-sNaN12` into a DECFLOAT(16), an
+  UPDATE's SET of a -Infinity, an INSERT .. SELECT of one, a special into
+  a VARCHAR: the engine stores each as written, with `SET DECFLOAT TRAPS`
+  armed or not; this server refused all of them at prepare. Three
+  refusals went - the constant's wire form, the encoder's signed/
+  signalling NaN arm (written before `Dec::Nan` carried sign, signal and
+  payload) and the INSERT .. SELECT literal writer (a CAST over the
+  special's text reads back). `qa/serve-real-dfspecial.sh` (8 cells; the
+  previous binary differs in 6).
 
 ## 2026-12-16 — a plan is answered
 
