@@ -82,6 +82,15 @@ tests that met one:
       and with a specific-attributes string (`'NUMERIC-SORT=1'`, 23).
 - [ ] Scalar subselects in a routine: `LIST()` (measured: blr_agg_list, the value, the delimiter - a
       written `','` when omitted). An aggregate over an expression is in.
+- [ ] NO PLAN IS EVER ANSWERED - the largest single cluster (measured 2026-12-16): `isc_info_sql_get_plan`
+      answers an empty string and `isc_info_sql_explain_plan` nothing, so `SET PLAN ON`, `SET PLANONLY`,
+      `SET EXPLAIN` and the driver's `.plan` / `.detailed_plan` print nothing. 308 upstream test files have a
+      plan in their expected output (141 the legacy `PLAN (..)` line, 171 the explained tree); 57 fail
+      outright on `detailed_plan` being None. First step: the legacy line for what this server really
+      does - NATURAL, INDEX (..), ORDER, JOIN, SORT - in the engine's spelling (`PLAN ("PUBLIC"."T" NATURAL)`).
+- [ ] The TRACE service (`isc_action_svc_trace_start`, 33 refused starts, 26 tests on `act.trace`).
+- [ ] A recursive CTE BESIDE another CTE (16 tests' first refusal): only the one-CTE WITH binds its
+      accumulated rows; `plan_over_source` takes a single bound source.
 - [ ] DDL PRIVILEGES ARE RECORDED, NOT HONOURED: `GRANT CREATE TABLE TO U` writes the engine's
       RDB$USER_PRIVILEGES row but not the `SQL$TABLES` security class's ACL (so the ENGINE, opening the
       file, does not honour it) and this server checks no DDL privilege at all. A REVOKE of what was never

@@ -377,7 +377,7 @@ pin "8 insert under an expression index (promoted 2026-10-05, serve-real-exprind
 pin "8 insert under a partial unique index (promoted 2026-10-05)" "INSERT INTO EX3 VALUES (1); SELECT * FROM EX3; ROLLBACK;" "A|1"
 refused "8 insert under a DECFLOAT unique index" "INSERT INTO DFC VALUES (1.5); SELECT * FROM DFC; ROLLBACK;" "X|1.5"
 refused "8 insert under a TIME WITH TIME ZONE index" "INSERT INTO X3 VALUES (TIME '10:00:00 UTC'); SELECT COUNT(*) FROM X3; ROLLBACK;" "COUNT|1"
-refused "8 computed by over a numeric" "CREATE TABLE C1 (X NUMERIC(10,2), Y COMPUTED BY (X * 2)); COMMIT; SELECT COUNT(*) FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'C1';" "COUNT|1"
+pin "8 computed by over a numeric (promoted 2026-12-16)" "CREATE TABLE C1 (X NUMERIC(10,2), Y COMPUTED BY (X * 2)); COMMIT; SELECT COUNT(*) FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'C1';" "COUNT|1"
 refused "8 computed by a concatenation" "CREATE TABLE C4 (X INTEGER, W COMPUTED BY (X || 'a')); COMMIT; SELECT COUNT(*) FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'C4';" "COUNT|1"
 refused "8 computed by a function" "CREATE TABLE C13 (X INTEGER, W COMPUTED BY (COALESCE(X, 0))); COMMIT; SELECT COUNT(*) FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'C13';" "COUNT|1"
 refused "8 generated always as over another generated column" "CREATE TABLE C2 (X INTEGER, Y GENERATED ALWAYS AS (X * 2), Z GENERATED ALWAYS AS (Y + 1)); COMMIT; SELECT COUNT(*) FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'C2';" "COUNT|1"
