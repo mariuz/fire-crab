@@ -28,7 +28,11 @@ jobs:
         run: cargo build --release
       - uses: ./.github/actions/engine
       - name: Workspace tests
-        run: cargo test --release --workspace 2>&1 | grep -E "^test result|FAILED|failed|panicked|^error" | grep -v "test result: ok" ; test "${PIPESTATUS[0]}" = 0
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release --workspace 2>&1 | tee "$RUNNER_TEMP/tests.log" | grep -E "^test result|FAILED|panicked|^error" || true
+          ! grep -qE "^test result: FAILED|^error" "$RUNNER_TEMP/tests.log"
       - name: The quick tier
         run: bash qa/sweep.sh -x 30 -o "$RUNNER_TEMP/sweep.log"
       - name: Keep the log
