@@ -250,12 +250,19 @@ What it takes to make it a workflow, in the order to do it:
       not recur in the two `-j 8` sweeps of 2026-12-12; `qa/sweep.sh` still probes the engine before and after.
 - [ ] **SPEED, beside the engine** (`qa/bench.sh`; 2026-12-12 after the catalog memo: small statements
       4-5x the engine, scans 2-5x, and these far worse):
-      - [ ] a PSQL expression the body grammar cannot hold is answered as `SELECT <expr> FROM RDB$DATABASE`,
+      - [x] a PSQL expression the body grammar cannot hold is answered as `SELECT <expr> FROM RDB$DATABASE`,
             PLANNED AGAIN every evaluation with the variables substituted as text (`eval_raw_scalar_to`):
-            a 10000-step loop was 660 ms, is 364 since `resolve_relation` stopped copying the relation
-            list per call (half of each step), the engine 2.5-8. What is left has NO single hot spot - it
-            is the textual planner end to end (split, mask, parse, project), 36 us a step. Compile once,
-            bind the variables.
+            planned once and bound now where every variable it reads is a declared integer
+            (`eval_raw_scalar_bound`, `qa/serve-real-boundvalue.sh`): the 10000-step loop 358 ms to 56
+            (the engine 2.5). Left: variables of other types (text needs its set carried, NUMERIC its
+            scale), a text with a string literal, conditions (`eval_raw_cond`), and the body's QUERIES
+            (the item above)
+      - [ ] three divergences `qa/serve-real-boundvalue.sh` records, older than it: a DECFLOAT(34) target
+            over `POWER(I + 1, 0.5)` / `MOD(I, 3) / 3.0` refuses; `MOD(I, 2) || '/' || ROUND(N * I, 0)`
+            with N NUMERIC(9,2) concatenates 8.00 (the engine 8); `ABS(I) + (SELECT V FROM T WHERE ID =
+            :I)` in a body refuses
+      - [ ] a BARE `?` as a built-in function's argument (`SELECT MOD(?, 7) ..`) is refused; the engine
+            types it from the function (3 for [10]). `CAST(? AS T)` as the argument is converted
       - [x] `x IN (SELECT ...)` over an invariant set is a hash probe (81 ms -> 30, engine 6). What is
             left there is the outer scan itself and a `format!` per probed key.
       - [ ] `D IN (SELECT ID ...)` (a DATE against integers): the engine raises 22018 *conversion error*,

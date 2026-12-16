@@ -71,6 +71,19 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `RDB$INDICES` and the constraints for the index names it prints - a
   third of a key lookup. Primary key lookup 1.2 ms to 0.7, a secondary
   index lookup 2.3 to 0.7 (the engine 0.3).
+- **A BODY'S VALUE IS PLANNED ONCE, ITS VARIABLES BOUND.** A PSQL value
+  the body's arithmetic cannot hold (a built-in function, a CASE) was
+  planned as text at every evaluation with the variables written in as
+  literals. Where every variable it reads is a declared SMALLINT /
+  INTEGER / BIGINT it is spelled `CAST(? AS <type>)`, planned once per
+  text and bound per step (`eval_raw_scalar_bound`): a 10000-step
+  `A = A + MOD(I, 7)` loop 358 ms to 56 (the engine 2.5).
+- A built-in function whose argument is `CAST(? AS <type>)` - `SELECT
+  MOD(CAST(? AS INTEGER), 7) ..`, `SUBSTRING(.. FROM CAST(? AS INTEGER))`,
+  `ROUND(CAST(? AS NUMERIC(9,3)), 1)` - was refused at prepare; the cast
+  types the slot and the function keeps its own law.
+  `qa/serve-real-boundvalue.sh` (20 cells; the previous binary differs
+  in 7 of section 2; three older divergences recorded).
 - **AN INSERT VALUES ITEM THAT DRAWS INSIDE AN EXPRESSION** -
   `GEN_ID(G, 1) + 10`, `NEXT VALUE FOR S * 2`, two draws in one item, a
   draw beside a subquery - was refused at prepare (only a bare draw was

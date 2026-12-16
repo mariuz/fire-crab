@@ -96595,6 +96595,22 @@ fn raw_value_param_free(e: &RawExpr) -> bool {
     raw_params_only_in_conditions(e).is_some()
 }
 
+/// A built-in function call whose every ARGUMENT that carries a `?`
+/// carries it as `CAST(? AS <type>)` itself - `MOD(CAST(? AS INTEGER),
+/// 7)`, `ABS(CAST(? AS BIGINT))`: the cast types the slot, the literal
+/// resolver the function ([with_ambient_sink]). The engine prepares these
+/// (measured on 2182: `SELECT MOD(CAST(? AS INTEGER), 7) FROM
+/// RDB$DATABASE` describes one LONG input and answers 3 for [10]); this
+/// server refused them. A `?` anywhere deeper keeps the refusal.
+fn raw_func_params_cast(e: &RawExpr) -> bool {
+    let RawExpr::Func(_, args) = e else { return false };
+    args.iter().any(raw_has_param)
+        && args.iter().all(|a| match a {
+            RawExpr::Cast(inner, _) if matches!(**inner, RawExpr::Param(_)) => true,
+            other => !raw_has_param(other),
+        })
+}
+
 /// How many `?`s `e` carries, when EVERY one sits in a condition (an
 /// IIF or CASE condition, a boolean expression) - None when any `?` is at
 /// a value position: the item itself, an operand, a conditional's branch.
@@ -99859,7 +99875,7 @@ fn resolve_proj_expr_body(
         }
         // a BUILT-IN FUNCTION whose every `?` is in a condition: the
         // literal resolver, with this sink lent to its conditions
-        RawExpr::Func(..) if raw_value_param_free(raw) => {
+        RawExpr::Func(..) if raw_value_param_free(raw) || raw_func_params_cast(raw) => {
             with_ambient_sink(sink, || resolve_expr(raw, columns, descs))?
         }
         // a bare `?` (untyped), or a parameter in a shape this first
@@ -100044,6 +100060,34 @@ fn resolve_expr_inner(
             resolve_expr(b, columns, descs)?,
             descs,
         ),
+        // A TYPED `?` UNDER A LENT SINK ([with_ambient_sink]): a built-in
+        // function's argument written `CAST(? AS <type>)` is typed by its
+        // cast, exactly as the projection router types it
+        // ([resolve_proj_expr_body]), and the function keeps the literal
+        // resolver's law. Without a lent sink it refuses below, as every
+        // `?` outside the projection does.
+        RawExpr::Cast(e, t)
+            if matches!(**e, RawExpr::Param(_)) && AMBIENT_SINK.with(|a| a.borrow().is_some()) =>
+        {
+            let RawExpr::Param(i) = **e else { return None };
+            let d = cast_target_descriptor(t)?;
+            if i == usize::MAX {
+                return None;
+            }
+            AMBIENT_SINK.with(|a| {
+                let mut a = a.borrow_mut();
+                let sink = a.as_mut()?;
+                if sink.len() <= i {
+                    sink.resize(i + 1, None);
+                }
+                sink[i] = Some(d);
+                Some(())
+            })?;
+            if matches!(t, CastTarget::Numeric { .. }) {
+                mix_note(MIX_IMPL);
+            }
+            Expr::Cast(Box::new(Expr::Param(i)), *t, fire_crab_ods::intl::CS_UTF8)
+        }
         RawExpr::Cast(e, t) => {
             if let Some(fid) = blob_col_cast(e, t, columns, descs) {
                 return Some(Expr::Cast(
@@ -130820,6 +130864,9 @@ fn eval_raw_scalar_to(
     for (_, n) in binds {
         cursor_field_guard(f, *n as usize)?;
     }
+    if let Some(answered) = eval_raw_scalar_bound(text, binds, f, db, ctx, dest) {
+        return answered;
+    }
     let expr = subst_body_query(text, binds, f).ok_or(PsqlStop::Unsupported)?;
     let sql = format!("SELECT {} FROM RDB$DATABASE", expr);
     let (plan, calls) = psql_plan_into(&sql, db, &[dest])?;
@@ -130831,6 +130878,181 @@ fn eval_raw_scalar_to(
         .and_then(|mut r| (!r.is_empty()).then(|| r.swap_remove(0)))
         .map(|v| (v, cs))
         .ok_or(PsqlStop::Unsupported)
+}
+
+thread_local! {
+    /// [eval_raw_scalar_bound]'s plans, by (schema generation, attachment
+    /// set, the destination's fold, the parameterised text)
+    #[allow(clippy::type_complexity)]
+    static BOUND_SCALARS: std::cell::RefCell<std::collections::HashMap<(u64, u8, String, String), std::rc::Rc<Plan>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A BODY'S VALUE PLANNED ONCE, ITS VARIABLES BOUND. [eval_raw_scalar_to]
+/// writes every variable into the text as a literal and plans the text -
+/// at every evaluation, since the literal changes: a 10000-step loop
+/// over `A = A + MOD(I, 7)` was 36 us a step of planning (the engine's
+/// 0.25). Where every variable the text reads is a declared SMALLINT,
+/// INTEGER or BIGINT holding an integer or NULL, it is spelled `CAST(?
+/// AS <its type>)` instead - the variable's own type, which the literal
+/// only approximated - planned once per text and bound per evaluation.
+///
+/// Only a text this spelling cannot change: ASCII, no string literal
+/// (a literal's set is the body's, [subst_body_query_pass]), no row of a
+/// trigger, no variable of another kind. A plan that read rows (a
+/// subquery folded, a clock) or calls a user function is not kept and
+/// not used. `None`: the literal route answers.
+fn eval_raw_scalar_bound(
+    text: &str,
+    binds: &[(String, u16)],
+    f: &PsqlFrame,
+    db: &mut Option<Database>,
+    ctx: &SessionCtx,
+    dest: Option<CastTarget>,
+) -> Option<Result<(Value, SrcCs), PsqlStop>> {
+    if binds.is_empty() || !text.is_ascii() || text.contains('\'') || f.trig.is_some() {
+        return None;
+    }
+    // a query of its own, or a window: the prepare-time lints
+    // [psql_plan_into] makes are the literal route's
+    let up = text.to_ascii_uppercase();
+    if find_word(&up, "SELECT", 0).is_some() || find_word(&up, "OVER", 0).is_some() {
+        return None;
+    }
+    let att = CURRENT_ATT_CS.with(|c| c.get());
+    if f.cast_cs.is_some_and(|c| c != att) {
+        return None;
+    }
+    // the text with every `:var` a typed parameter, and the values in
+    // the order the marks are written
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 24 * binds.len());
+    let mut args: Vec<WireParam> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b':' && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$') {
+                j += 1;
+            }
+            let name = text[i + 1..j].to_ascii_uppercase();
+            let (_, slot) = binds.iter().find(|(n, _)| *n == name)?;
+            let slot = *slot as usize;
+            let ty = match f.types.get(slot).copied().flatten()? {
+                CastTarget::Int { bytes: 2 } => "SMALLINT",
+                CastTarget::Int { bytes: 4 } => "INTEGER",
+                CastTarget::Int { bytes: 8 } => "BIGINT",
+                _ => return None,
+            };
+            args.push(match f.vars.get(slot).unwrap_or(&Value::Null) {
+                Value::Int(n) => WireParam::Int(*n, 0),
+                Value::Null => WireParam::Null,
+                _ => return None,
+            });
+            out.push_str("CAST(? AS ");
+            out.push_str(ty);
+            out.push(')');
+            i = j;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    let gen = db.as_ref().map_or(0, |d| d.meta.generation());
+    let key = (gen, att, format!("{:?}", dest), out);
+    let cached = BOUND_SCALARS.with(|m| m.borrow().get(&key).cloned());
+    let plan = match cached {
+        Some(p) => p,
+        None => {
+            let sql = format!("SELECT {} FROM RDB$DATABASE", key.3);
+            // what the plan read is asked of THIS plan alone, and the
+            // flag of whatever is being planned around it is kept
+            let outer_read = took_plan_read_rows();
+            let planned = psql_plan_params(&sql, db, dest, args.len());
+            let read = took_plan_read_rows();
+            if outer_read {
+                note_plan_read_rows();
+            }
+            let (plan, calls) = planned?;
+            if read || !calls.is_empty() {
+                return None;
+            }
+            let plan = std::rc::Rc::new(plan);
+            BOUND_SCALARS.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 512 {
+                    m.clear();
+                }
+                m.insert(key, plan.clone());
+            });
+            plan
+        }
+    };
+    let bound = if plan_has_proj_param(&plan) { bind_plan_params(&plan, &args)? } else { (*plan).clone() };
+    let cs = plan_out_cs(&bound).first().copied().flatten();
+    // a RAISE is the body's error; a step this plan cannot answer is the
+    // literal route's to answer, not a refusal of the body
+    let rows = match psql_rows(&bound, &[], db, ctx) {
+        Ok(r) => r,
+        Err(PsqlStop::Unsupported) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let v = rows.into_iter().next().and_then(|mut r| (!r.is_empty()).then(|| r.swap_remove(0)))?;
+    Some(Ok((v, cs)))
+}
+
+/// [psql_plan_into] for a text whose `?` marks are the body's variables
+/// ([eval_raw_scalar_bound]): every mark must be described, and there
+/// must be exactly `marks` of them. None where the planner refuses -
+/// the literal route then answers, with its own verdicts.
+fn psql_plan_params(
+    sql: &str,
+    db: &Option<Database>,
+    dest: Option<CastTarget>,
+    marks: usize,
+) -> Option<(Plan, Vec<FnCall>)> {
+    let outer = FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let outer_refusal = PREPARE_REFUSAL.with(|r| r.borrow_mut().take());
+    let mut sink: Vec<Option<Descriptor>> = Vec::new();
+    if let Some(t @ (CastTarget::DecFloat { .. } | CastTarget::Numeric { bytes: 16, .. })) = dest {
+        if let Some(Proj::Items(items)) = split_query(sql).and_then(|(p, ..)| parse_projection(p)) {
+            if let Some(it) = items.first() {
+                let raw = match it {
+                    SelItem::Col(c, _) => Some(RawExpr::Col(c.clone())),
+                    SelItem::Expr(raw, ..) => Some(raw.clone()),
+                    _ => None,
+                };
+                if let Some(raw) = raw {
+                    PENDING_ITEM_FOLDS.with(|p| *p.borrow_mut() = Some(vec![(raw, ItemFold::To(t))]));
+                }
+            }
+        }
+    } else if dest.is_some() {
+        if let Some(Proj::Items(items)) = split_query(sql).and_then(|(p, ..)| parse_projection(p)) {
+            if let Some(it) = items.first() {
+                let raw = match it {
+                    SelItem::Col(c, _) => Some(RawExpr::Col(c.clone())),
+                    SelItem::Expr(raw, ..) => Some(raw.clone()),
+                    _ => None,
+                };
+                if let Some(raw) = raw {
+                    PENDING_ITEM_FOLDS.with(|p| *p.borrow_mut() = Some(vec![(raw, ItemFold::Runtime)]));
+                }
+            }
+        }
+    }
+    let plan = plan_query_inner(sql, db, &mut sink);
+    PENDING_ITEM_FOLDS.with(|p| p.borrow_mut().take());
+    PREPARE_REFUSAL.with(|r| *r.borrow_mut() = outer_refusal);
+    let calls = FN_CALLS.with(|l| std::mem::replace(&mut *l.borrow_mut(), outer));
+    if trace_on() && (plan.is_none() || sink.len() != marks || sink.iter().any(Option::is_none)) {
+        eprintln!("[srv] bound body value declined ({} marks, {} described): {:?}", marks, sink.len(), sql);
+    }
+    let plan = plan?;
+    if sink.len() != marks || sink.iter().any(Option::is_none) {
+        return None;
+    }
+    Some((plan, calls))
 }
 
 /// The character set each projected column of a plan is spelled in -
