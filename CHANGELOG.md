@@ -34,6 +34,13 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   the workload's database built on both servers. Measured: the engine
   refuses nothing; fire-crab refuses 359 statements and builds 39 of 57
   tables, 5 of 99 views, 28 of 117 procedures.
+- **A STATEMENT'S FIXED COST, 8 ms to 0.4 ms.** The first figures on the
+  page pointed at it: a prepared `SELECT 1 FROM RDB$DATABASE` took 7.9 ms
+  an execute (the engine 0.03 ms). The dsql compiler's catalog walked
+  `RDB$FIELDS` once per WORD of the text on every compile; it is one table
+  now, held in the metadata cache until DDL (`domain_type_table`). 500
+  statements through isql: 4.15 s to 0.42 s (the engine 0.23 s). And the
+  wire reads ahead: one `recv` for what arrived, not one per 4-byte field.
 - **SPEED ON THE PAGE**: `qa/bench.sh` run three times on the runner
   after every push and every night (the median of each cell), the ratio
   fire-crab / engine per statement and its geometric mean run by run

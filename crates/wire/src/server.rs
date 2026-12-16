@@ -175,7 +175,15 @@ thread_local! {
     /// REMOTE_deflate around the crypt plugin in packet_receive/send).
     static ZIN: std::cell::RefCell<Option<crate::zlib::Inflater>> = const { std::cell::RefCell::new(None) };
     static ZOUT_HEADER_SENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// THE BYTES READ AHEAD off this connection's socket and not yet
+    /// asked for, RAW (as they arrived: neither decrypted nor inflated -
+    /// both happen as [read_n] hands them out, so a cipher armed between
+    /// two packets still starts at the right byte), and how far into
+    /// them the reader is.
+    static RIN: std::cell::RefCell<(Vec<u8>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
 }
+/// What one `recv` may bring.
+const RIN_CHUNK: usize = 16 * 1024;
 
 /// Turn wire compression on for this connection (after the accept packet)
 fn enable_wire_compression() {
@@ -186,8 +194,41 @@ fn enable_wire_compression() {
 fn read_n(s: &mut TcpStream, dec: &mut Option<Rc4>, n: usize) -> std::io::Result<Vec<u8>> {
     let compressed = ZIN.with(|z| z.borrow().is_some());
     if !compressed {
-        let mut b = vec![0u8; n];
-        s.read_exact(&mut b)?;
+        // out of what one `recv` brought, not one `recv` per field: a
+        // statement's packets are some forty 4-byte fields, and this
+        // asked the kernel for each of them
+        let b = RIN.with(|r| -> std::io::Result<Vec<u8>> {
+            let (buf, at) = &mut *r.borrow_mut();
+            while buf.len() - *at < n {
+                if *at > 0 {
+                    buf.drain(..*at);
+                    *at = 0;
+                }
+                let have = buf.len();
+                buf.resize(have + n.max(RIN_CHUNK), 0);
+                let got = loop {
+                    match s.read(&mut buf[have..]) {
+                        Ok(g) => break g,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            buf.truncate(have);
+                            return Err(e);
+                        }
+                    }
+                };
+                buf.truncate(have + got);
+                if got == 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+                }
+            }
+            let out = buf[*at..*at + n].to_vec();
+            *at += n;
+            if *at == buf.len() {
+                buf.clear();
+                *at = 0;
+            }
+            Ok(out)
+        })?;
         let plain = match dec {
             Some(c) => c.transform(&b),
             None => b,
@@ -201,12 +242,26 @@ fn read_n(s: &mut TcpStream, dec: &mut Option<Rc4>, n: usize) -> std::io::Result
         if have >= n {
             return Ok(ZIN.with(|z| z.borrow_mut().as_mut().unwrap().out.drain(..n).collect()));
         }
-        let mut buf = vec![0u8; 8192];
-        let got = s.read(&mut buf)?;
-        if got == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "peer closed"));
-        }
-        buf.truncate(got);
+        // what was read ahead before compression was agreed comes first:
+        // it is the head of the compressed stream, still undecrypted
+        let ahead: Vec<u8> = RIN.with(|r| {
+            let (buf, at) = &mut *r.borrow_mut();
+            let rest = buf[*at..].to_vec();
+            buf.clear();
+            *at = 0;
+            rest
+        });
+        let buf = if !ahead.is_empty() {
+            ahead
+        } else {
+            let mut buf = vec![0u8; 8192];
+            let got = s.read(&mut buf)?;
+            if got == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "peer closed"));
+            }
+            buf.truncate(got);
+            buf
+        };
         let plain = match dec {
             Some(c) => c.transform(&buf),
             None => buf,
@@ -32740,17 +32795,21 @@ fn dsql_catalog_for(
     // by one (`P D_DATE`, `TYPE OF D_DATE`)
     let mut domains: Vec<(String, fire_crab_dsql::TypeSpec)> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // EVERY DOMAIN, ONE WALK, HELD UNTIL DDL. This asked `RDB$FIELDS`
+    // about each word of the text in turn - a walk of the relation per
+    // word, on every compile, and a prepared SELECT compiles at each
+    // execute: measured, 7.9 ms of the 8 ms a prepared `SELECT 1 FROM
+    // RDB$DATABASE` took (the engine: 0.03 ms).
+    let domain_table = db.meta_memo("dsql-domains", "", || {
+        fire_crab_ods::ddl::domain_type_table(&db.bytes(), db.page_size)
+    });
     for word in masked.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) {
         if word.is_empty() || !seen.insert(word) {
             continue;
         }
         if !word.as_bytes()[0].is_ascii_digit() {
-            if let Some((ft, len, scale, _)) = fire_crab_ods::ddl::domain_type_info(&db.bytes(), db.page_size, word) {
-                let charset = if matches!(ft, 14 | 37) {
-                    fire_crab_ods::ddl::domain_charset_id(&db.bytes(), db.page_size, word).map(|c| c as u16)
-                } else {
-                    None
-                };
+            if let Some(&((ft, len, scale, _), cs)) = domain_table.get(word) {
+                let charset = if matches!(ft, 14 | 37) { cs.map(|c| c as u16) } else { None };
                 if ft != 261 {
                     domains.push((word.to_string(), fire_crab_dsql::TypeSpec { blr_type: ft as u8, length: len, scale, charset }));
                 }

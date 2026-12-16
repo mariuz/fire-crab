@@ -187,9 +187,10 @@ What it takes to make it a workflow, in the order to do it:
       sweep ("Your user name and password are not defined", 46 times, 80 gates red or timed out); every
       run on the cached engine since is clean. `firebird.log` is kept as an artifact for the next one.
 - [ ] THE BENCHMARK'S FIRST FIGURES (median of three on a runner): 5.5x the engine's time as a geometric
-      mean; an EXECUTE BLOCK loop 123x and 50x, a single-row lookup 19x to 29x, scans and aggregates 2x
-      to 5x; `INSERT one row + COMMIT` fails. The per-statement cost of a round trip is the first thing
-      to look at - `SELECT 1 FROM RDB$DATABASE` is 5 ms here and 0.3 ms there.
+      mean. The fixed cost per statement was the first thing (a walk of `RDB$FIELDS` per word, per
+      execute - gone, 8 ms to 0.4 ms). Left, on one pass here after it: correlated EXISTS 39x and 200
+      lookups in an EXECUTE BLOCK loop 46x (the same per-row cost, inside one statement); a key lookup
+      4x to 6x; scans and aggregates 2x to 3x; `INSERT one row + COMMIT` FAILS on fire-crab.
 
 ## Decisions waiting for an owner
 

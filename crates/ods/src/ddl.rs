@@ -2761,6 +2761,53 @@ pub fn field_type_to_dtype(ft: i16) -> Option<u8> {
     })
 }
 
+/// EVERY domain's `(field_type, byte length, scale, sub_type)` and
+/// character set in ONE walk of `RDB$FIELDS`, keyed by the name in
+/// capitals - what [domain_type_info] and [domain_charset_id] answer one
+/// name and one walk at a time. A caller that asks about every word of
+/// a statement (the dsql compiler's catalog) takes this once and holds
+/// it until DDL. The two keep their own rules for a name met twice: the
+/// type is the LAST row's, the set the last row's that has one.
+pub fn domain_type_table(
+    file: &crate::Image,
+    page_size: usize,
+) -> std::collections::HashMap<String, ((i16, u16, i8, i16), Option<i64>)> {
+    let mut out = std::collections::HashMap::new();
+    let Some(rel) = crate::resolve_relation(file, page_size, "RDB$FIELDS") else { return out };
+    let Some(formats) = system_relation_formats(file, page_size, "RDB$FIELDS") else { return out };
+    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return out };
+    let cols = relation_columns(file, page_size, "RDB$FIELDS");
+    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+    let (Some(name_f), Some(ft_f), Some(len_f), Some(sc_f), Some(sub_f)) = (
+        fid("RDB$FIELD_NAME"),
+        fid("RDB$FIELD_TYPE"),
+        fid("RDB$FIELD_LENGTH"),
+        fid("RDB$FIELD_SCALE"),
+        fid("RDB$FIELD_SUB_TYPE"),
+    ) else {
+        return out;
+    };
+    let cs_f = fid("RDB$CHARACTER_SET_ID");
+    walk_rows(file, page_size, rel, descs, |v| {
+        let Some(Value::Text(t)) = v.get(name_f) else { return };
+        let geti = |f: usize| match v.get(f) {
+            Some(Value::Int(i)) => *i,
+            _ => 0,
+        };
+        let ty = (geti(ft_f) as i16, geti(len_f) as u16, geti(sc_f) as i8, geti(sub_f) as i16);
+        let cs = match cs_f.and_then(|f| v.get(f)) {
+            Some(Value::Int(i)) => Some(*i),
+            _ => None,
+        };
+        let e = out.entry(t.trim_end().to_ascii_uppercase()).or_insert((ty, None));
+        e.0 = ty;
+        if cs.is_some() {
+            e.1 = cs;
+        }
+    });
+    out
+}
+
 /// A domain's current `(field_type, byte length, scale, sub_type)` off its
 /// `RDB$FIELDS` row.
 pub fn domain_type_info(file: &crate::Image, page_size: usize, name: &str) -> Option<(i16, u16, i8, i16)> {
