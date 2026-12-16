@@ -129856,6 +129856,20 @@ fn exec_psql_stmt_inner(
         // -313 the engine raises at prepare).
         TrigStmt::SelectInto { sql, into, binds, src_off, .. } => {
             let dests: Vec<Option<CastTarget>> = into.iter().map(|n| f.types.get(*n as usize).copied().flatten()).collect();
+            // bound and served by the BLR route where it can be
+            // ([select_into_bound]); the same INTO contract below
+            if let Some((rows, cs, projected)) = select_into_bound(sql, binds, f, db, &dests) {
+                if projected != 0 && projected == into.len() && rows.len() <= 1 {
+                    match rows.into_iter().next() {
+                        None => set_row_count(f, 0),
+                        Some(row) => {
+                            assign_into(f, into, row, &cs)?;
+                            set_row_count(f, 1);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             let sql = subst_body_query(sql, binds, f).ok_or(PsqlStop::Unsupported)?;
             let (plan, calls) = psql_plan_into(&sql, db, &dests)?;
             // A PLAN THAT PROJECTS NOTHING IS A MISREAD, not a count: no
@@ -131051,7 +131065,7 @@ fn eval_raw_scalar_bound(
             if outer_read {
                 note_plan_read_rows();
             }
-            let plan = planned.filter(|(_, calls)| !read && calls.is_empty()).map(|(p, _)| std::rc::Rc::new(p));
+            let plan = planned.filter(|(_, calls, _)| !read && calls.is_empty()).map(|(p, ..)| std::rc::Rc::new(p));
             BOUND_SCALARS.with(|m| {
                 let mut m = m.borrow_mut();
                 if m.len() >= 512 {
@@ -131073,6 +131087,94 @@ fn eval_raw_scalar_bound(
     };
     let v = rows.into_iter().next().and_then(|mut r| (!r.is_empty()).then(|| r.swap_remove(0)))?;
     Some(Ok((v, cs)))
+}
+
+thread_local! {
+    /// [select_into_bound]'s plans - the interpreter's, for the columns
+    /// and their sets, and the marks it described - or None where the
+    /// bound form is not taken, by (schema, attachment set, the
+    /// destinations, the bound text)
+    #[allow(clippy::type_complexity)]
+    static BOUND_INTO: std::cell::RefCell<
+        std::collections::HashMap<((usize, u64), u8, String, String), Option<std::rc::Rc<(Plan, Vec<Descriptor>)>>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A BODY'S `SELECT .. INTO` ANSWERED BY THE BLR ROUTE, ITS VARIABLES
+/// BOUND. The literal route writes every variable into the text and plans
+/// it at every step (60 us a step of a 200-lookup loop, the engine's 3.6),
+/// and binding the variables for the INTERPRETER loses the index - its
+/// `choose_index` runs at prepare and reads no parameter (the loop went
+/// 12 ms to 1198). The BLR executor reads a parameter key at execute, and
+/// [exe_select] keeps its compiled request per text: the statement is
+/// planned once per text (for its columns, their sets and the marks'
+/// types) and each step binds the variables and runs the kept request.
+///
+/// The same texts [eval_raw_scalar_bound] takes (ASCII, no string
+/// literal, no trigger row, every variable a declared integer), held to
+/// the prepare-time lints [psql_plan_into] makes, with no destination
+/// whose literal fold differs ([ItemFold::To]) and no user function.
+/// `None` - the literal route answers, as it did: a statement the route
+/// declines, at any step, is never this function's to refuse or raise.
+fn select_into_bound(
+    sql: &str,
+    binds: &[(String, u16)],
+    f: &PsqlFrame,
+    db: &mut Option<Database>,
+    dests: &[Option<CastTarget>],
+) -> Option<(Vec<Vec<Value>>, Vec<SrcCs>, usize)> {
+    if binds.is_empty() || !sql.is_ascii() || sql.contains('\'') || f.trig.is_some() {
+        return None;
+    }
+    if std::env::var("FC_EXEC_SELECT").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    if dests.iter().any(|d| matches!(d, Some(CastTarget::DecFloat { .. } | CastTarget::Numeric { bytes: 16, .. }))) {
+        return None;
+    }
+    let att = CURRENT_ATT_CS.with(|c| c.get());
+    if f.cast_cs.is_some_and(|c| c != att) {
+        return None;
+    }
+    let (out, args) = bound_body_text(sql, binds, f)?;
+    let gen = db.as_ref().map_or((0, 0), db_cache_id);
+    let key = (gen, att, format!("{:?}", dests), out);
+    let cached = BOUND_INTO.with(|m| m.borrow().get(&key).cloned());
+    let planned = match cached {
+        Some(p) => p?,
+        None => {
+            let text = &key.3;
+            let up = text.to_ascii_uppercase();
+            let linted = find_word(&up, "OVER", 0).is_none()
+                && limit_lint_scan_db(text, db).err.is_none()
+                && window_frame_lint(text).is_none()
+                && first_unresolved_qualifier(text, db).is_none();
+            let outer_read = took_plan_read_rows();
+            let p = linted
+                .then(|| psql_plan_params(text, db, dests, args.len()))
+                .flatten()
+                .filter(|(_, calls, _)| calls.is_empty())
+                .map(|(p, _, d)| std::rc::Rc::new((p, d)));
+            took_plan_read_rows();
+            if outer_read {
+                note_plan_read_rows();
+            }
+            BOUND_INTO.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 512 {
+                    m.clear();
+                }
+                m.insert(key.clone(), p.clone());
+            });
+            p?
+        }
+    };
+    let (plan, params) = &*planned;
+    let projected = output_cols_of(plan).len();
+    match exe_select(plan, &key.3, db, &args, params)? {
+        Plan::ProcRows { rows, .. } => Some((rows, plan_out_cs(plan), projected)),
+        _ => None,
+    }
 }
 
 /// A body text with every `:var` a typed parameter - `CAST(? AS
@@ -131126,7 +131228,7 @@ fn psql_plan_params(
     db: &Option<Database>,
     dests: &[Option<CastTarget>],
     marks: usize,
-) -> Option<(Plan, Vec<FnCall>)> {
+) -> Option<(Plan, Vec<FnCall>, Vec<Descriptor>)> {
     let outer = FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     let outer_refusal = PREPARE_REFUSAL.with(|r| r.borrow_mut().take());
     let mut sink: Vec<Option<Descriptor>> = Vec::new();
@@ -131163,7 +131265,7 @@ fn psql_plan_params(
     if sink.len() != marks || sink.iter().any(Option::is_none) {
         return None;
     }
-    Some((plan, calls))
+    Some((plan, calls, sink.into_iter().flatten().collect()))
 }
 
 /// The character set each projected column of a plan is spelled in -

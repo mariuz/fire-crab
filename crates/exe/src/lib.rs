@@ -8869,16 +8869,23 @@ impl<'a> Exec<'a> {
         // whole for every outer row: 2000 outer rows over 20000 took most
         // of a minute where the engine takes 4 ms.
         let bound: Vec<u8> = self.frames.iter().map(|f| f.context).collect();
-        let key_value = |e: &Expr| match e {
-            Expr::Literal(_) | Expr::Parameter(..) => true,
-            // ...or any expression over such streams alone (`U.ID + 1`)
-            _ => {
-                let mut cs = Vec::new();
-                expr_contexts(e, &mut cs).is_some()
-                    && !cs.is_empty()
-                    && cs.iter().all(|c| *c != context && bound.contains(c))
+        fn key_value(e: &Expr, context: u8, bound: &[u8]) -> bool {
+            match e {
+                Expr::Literal(_) | Expr::Parameter(..) => true,
+                // ...or a CAST of one - a PSQL body's variable bound as
+                // `CAST(? AS INTEGER)` (the wire's bound SELECT INTO): the
+                // engine's optimizer takes any invariant as the key
+                Expr::Cast(_, inner) => key_value(inner, context, bound),
+                // ...or any expression over such streams alone (`U.ID + 1`)
+                _ => {
+                    let mut cs = Vec::new();
+                    expr_contexts(e, &mut cs).is_some()
+                        && !cs.is_empty()
+                        && cs.iter().all(|c| *c != context && bound.contains(c))
+                }
             }
-        };
+        }
+        let key_value = |e: &Expr| key_value(e, context, &bound);
         let Some(rel) = resolve_relation(self.file, self.page_size, name) else { return Ok(None) };
         let formats = relation_or_system_formats(self.file, self.page_size, rel, name);
         let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return Ok(None) };
@@ -9076,14 +9083,11 @@ impl<'a> Exec<'a> {
         recnos.sort_unstable();
         recnos.dedup();
         let tips = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
-        let per_dp = fire_crab_ods::format::max_recs_per_dp(self.page_size);
-        let pages: std::collections::HashMap<u32, u32> = fire_crab_ods::relation_data_pages(self.file, self.page_size, rel)
-            .into_iter()
-            .filter_map(|no| {
-                let dp = fire_crab_ods::page_at(self.file, self.page_size, no).and_then(DataPage::decode)?;
-                Some((dp.sequence, no))
-            })
-            .collect();
+        // a record's page is its pointer page's slot (`dpm::page_of`) - not
+        // a map of every data page of the relation, each decoded, built to
+        // fetch the one row a key lookup found (two fifths of a body's
+        // 20000-lookup loop)
+        let page_of = |recno: u64| fire_crab_ods::dpm::page_of(self.file, self.page_size, rel, recno);
         let newest_defaults = self.newest_defaults(rel);
         let (own, snap) = READ_AS.with(|r| match &*r.borrow() {
             Some((o, s)) => (o.clone(), s.clone()),
@@ -9091,9 +9095,9 @@ impl<'a> Exec<'a> {
         });
         let mut out = Vec::new();
         for recno in recnos {
-            let Some(&page_no) = pages.get(&((recno / per_dp) as u32)) else { continue };
+            let Some((page_no, line)) = page_of(recno) else { continue };
             let Some(dp) = fire_crab_ods::page_at(self.file, self.page_size, page_no).and_then(DataPage::decode) else { continue };
-            let Some(r) = dp.record((recno % per_dp) as u16) else { continue };
+            let Some(r) = dp.record(line) else { continue };
             // the SCAN's filter exactly (ods::tra::visible_rows_as): a chain
             // head only - NOT `is_primary_record`, which also turns away a
             // DELETE STUB whose back version is the row a savepoint undo

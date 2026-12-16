@@ -30,6 +30,23 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   generation (`db_cache_id`): a connection thread is pooled across
   sessions and files, and a generation count alone could let one file's
   entry answer another's.
+- **A BODY'S `SELECT .. INTO` IS BOUND, AND THE BLR ROUTE ANSWERS IT.**
+  It was planned at every step with each variable written in as a
+  literal. Where every variable it reads is a declared integer (the
+  texts the bound scalars take), it is planned once per text with the
+  variables as `CAST(? AS <type>)` and run by the kept compiled request
+  (`select_into_bound`); a step the route declines is the literal
+  route's, as before. Three things it needed in the executor and the
+  ods: a CAST of a parameter keys an index (`keyed_scan`); a row an
+  index found is fetched by its pointer page's slot (`fetch_by_recno`
+  built a map of EVERY data page of the relation, each decoded, for one
+  row); and the B-tree descent and leaf walk start from the page's
+  JUMP TABLE where the bound allows (`BtreePage::jump_start` - the walk
+  read every node of every page on the way). `qa/bench.sh`: 200 lookups
+  in a body 13 ms to 6.8, a join on a primary key 30 to 13.5, a
+  correlated EXISTS 20 to 13.4, an UPDATE by key + COMMIT 10 to 1.8.
+  `qa/serve-real-boundinto.sh` (13 cells, the INTO contract and the
+  indexes of each kind; a guard - the previous binary passes it too).
 
 ### Fixed
 - **TWO DDL OVER-ACCEPTANCES** of the 2026-12-12 re-measure, each of

@@ -179,6 +179,56 @@ impl<'a> BtreePage<'a> {
     pub fn bytes(&self) -> &'a [u8] {
         self.page
     }
+
+    /// Where a search for the first key at or past `target` may START on
+    /// this page: the jump node's target offset and the key bytes it
+    /// carries (the node's prefix), or None for the first node. The
+    /// engine's `findNodeInLeaf` / `findPageInDuplicates` read the jump
+    /// table the same way (btr.cpp).
+    ///
+    /// A jump node's key J is the bytes its node N shares with the node
+    /// before it - a prefix of both. Only where J is STRICTLY BELOW the
+    /// target AT A BYTE THEY DIFFER IN is every key from N back (N's
+    /// predecessor included) below the target too, so N may be skipped
+    /// to, and N itself is a candidate (a descent's `chosen`). J a prefix
+    /// of the target says nothing about N - that entry is passed over,
+    /// a later one may still qualify; J past the target ends the walk.
+    /// Ascending keys only: a descending index orders by
+    /// `btw::key_cmp_desc`, and its pages keep the linear walk.
+    pub fn jump_start(&self, target: &[u8]) -> Option<(usize, Vec<u8>)> {
+        let bytes = self.page;
+        let first = self.first_node();
+        let mut at = BTR_NODES_OFFSET;
+        let mut key: Vec<u8> = Vec::new();
+        let mut best: Option<(usize, usize)> = None; // (node offset, key length)
+        let mut best_key: Vec<u8> = Vec::new();
+        for _ in 0..self.jump_count {
+            if at >= first {
+                break;
+            }
+            let j = read_jump_node(bytes, at)?;
+            if (j.prefix as usize) > key.len() || (j.offset as usize) < first || (j.offset as usize) >= bytes.len() {
+                return None; // not a table this reader understands
+            }
+            key.truncate(j.prefix as usize);
+            key.extend_from_slice(&bytes[j.data_at..j.next_at]);
+            match key.iter().zip(target).find(|(a, b)| a != b) {
+                Some((a, b)) if a < b => {
+                    best = Some((j.offset as usize, key.len()));
+                    best_key.clear();
+                    best_key.extend_from_slice(&key);
+                }
+                Some(_) => break, // past the target
+                None if key.len() > target.len() => break, // the target is its prefix: past it
+                None => {} // a prefix of the target (or equal): no word on N
+            }
+            at = j.next_at;
+        }
+        let (off, len) = best?;
+        // the node must decompress from exactly these bytes
+        let node = read_node(bytes, off, self.level == 0)?;
+        (node.prefix as usize == len).then_some((off, best_key))
+    }
 }
 
 /// One decoded index node (btn.h readNode).
@@ -863,11 +913,17 @@ pub fn for_each_in_range(
     // child whose range can hold it. With no lower bound the descent is
     // down the leftmost spine, which is where `walk_index_leaves`
     // starts too.
+    // the jump table, where the bound allows it ([BtreePage::jump_start])
+    let start = |page: &BtreePage| -> (usize, Vec<u8>) {
+        match lo {
+            Some((lo_key, _)) if !descending => page.jump_start(lo_key).unwrap_or((page.first_node(), Vec::new())),
+            _ => (page.first_node(), Vec::new()),
+        }
+    };
     let mut page = get(root_no)?;
     while page.level > 0 {
         let bytes = page.bytes();
-        let mut at = page.first_node();
-        let mut node_key: Vec<u8> = Vec::new();
+        let (mut at, mut node_key) = start(&page);
         let mut chosen: Option<u32> = None;
         loop {
             let node = read_node(bytes, at, false)?;
@@ -910,11 +966,15 @@ pub fn for_each_in_range(
     }
 
     // Walk the leaf level, keeping what the bounds admit and stopping
-    // at the first key past the upper one.
-    let mut leaf_key: Vec<u8> = Vec::new();
+    // at the first key past the upper one - the first leaf from the jump
+    // table's start, its siblings from their first node.
+    let (mut first_at, mut leaf_key) = start(&page);
     loop {
         let bytes = page.bytes();
-        let mut at = page.first_node();
+        let mut at = std::mem::replace(&mut first_at, usize::MAX);
+        if at == usize::MAX {
+            at = page.first_node();
+        }
         loop {
             let node = read_node(bytes, at, true)?;
             if node.is_end_level {
@@ -1098,6 +1158,49 @@ mod tests {
             assert_eq!(recnos_of(lookup_key(&file, page_size, rel, 0, &key(n), false)), vec![n as u64]);
         }
         assert_eq!(walk_index_leaves(&file, page_size, rel, 0).unwrap().len(), 1100);
+        // THE JUMP TABLE AS A START (BtreePage::jump_start): every key the
+        // linear walk finds, found through it - each present key, the
+        // absent ones between (the keys step by 7), a target a jump key is
+        // a PREFIX of and one that is a prefix of a jump key, and ranges
+        let all: Vec<(Vec<u8>, u64)> = {
+            let mut v = Vec::new();
+            for_each_in_range(&file, page_size, rel, 0, None, None, false, |k, r| {
+                v.push((k.to_vec(), r));
+                true
+            })
+            .unwrap();
+            v
+        };
+        assert_eq!(all.len(), 1100);
+        assert!(bp.jump_start(&key(1099)).is_some(), "a late key starts past the first node");
+        let linear = |lo: &[u8], hi: &[u8]| -> Vec<u64> {
+            all.iter().filter(|(k, _)| k.as_slice() >= lo && k.as_slice() <= hi).map(|(_, r)| *r).collect()
+        };
+        for n in 0..1100u32 {
+            assert_eq!(recnos_of(lookup_key(&file, page_size, rel, 0, &key(n), false)), vec![n as u64], "key {}", n);
+            let absent = format!("key {:05}", n * 7 + 3).into_bytes();
+            assert_eq!(recnos_of(lookup_key(&file, page_size, rel, 0, &absent, false)), Vec::<u64>::new());
+        }
+        for (lo, hi) in [
+            ("key 0", "key 1"),
+            ("key 03", "key 04"),
+            ("key 0350", "key 0351"),
+            ("key 07", "key 07~"),
+            ("key 076", "key 0770"),
+            ("k", "key 00100"),
+            ("key 05", "kez"),
+        ] {
+            let got = recnos_of(lookup_range(
+                &file,
+                page_size,
+                rel,
+                0,
+                Some((lo.as_bytes(), true)),
+                Some((hi.as_bytes(), true)),
+                false,
+            ));
+            assert_eq!(got, linear(lo.as_bytes(), hi.as_bytes()), "[{}, {}]", lo, hi);
+        }
 
         // the codec itself: sizes, both forms of prefix and length
         assert_eq!(jump_node_size(0, 0), 4);
