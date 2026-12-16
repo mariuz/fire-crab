@@ -1069,7 +1069,21 @@ pub fn relation_formats(
         .collect()
 }
 
+/// RDB$FORMATS read for one relation - memoised ([crate::memo]): it is a
+/// walk of every RDB$FORMATS data page and a blob read per format, asked
+/// at every execution of a compiled request (a fifth of a body's lookup
+/// step), and its answer changes only when those pages do.
 fn scan_formats(
+    file: &crate::Image,
+    page_size: usize,
+    relation: u16,
+    want_defaults: bool,
+) -> Vec<(u8, Vec<Descriptor>, Vec<(usize, Value)>)> {
+    let key = format!("{}:{}", relation, want_defaults);
+    crate::memo::memo(file, "format::scan_formats", &key, || scan_formats_uncached(file, page_size, relation, want_defaults))
+}
+
+fn scan_formats_uncached(
     file: &crate::Image,
     page_size: usize,
     relation: u16,

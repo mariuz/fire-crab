@@ -59,6 +59,10 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   here but COALESCE's. `MOD(CAST(? AS INTEGER), 7)` describes LONG now
   (was INT64). `qa/serve-real-funcparam.sh` (33 cells; the previous
   binary differs in 29).
+- RDB$FORMATS is read once per relation while its pages stand
+  (`format::scan_formats` memoised, [ods::memo]): every execution of a
+  compiled request walked every RDB$FORMATS data page and read a blob per
+  format - 12% of a body's lookup step, 3% now.
 
 ### Fixed
 - **TWO DDL OVER-ACCEPTANCES** of the 2026-12-12 re-measure, each of
