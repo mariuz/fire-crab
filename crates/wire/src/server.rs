@@ -60482,13 +60482,29 @@ fn plan_view(db: &Option<Database>, dbr: &Database, name: &str) -> Option<(Plan,
     // 1.234567890123456789012345678901235E+34 (the top-level statement
     // folds all five: 0.1, 1.1, 0.1, 0 and 22000); a COMPUTED BY of the
     // first, third and fourth alike.
-    let inner = with_runtime_double_casts(|| plan_query_inner_ctx(body, db, &mut vparams, true))?;
+    let mut inner = with_runtime_double_casts(|| plan_query_inner_ctx(body, db, &mut vparams, true))?;
     if !vparams.is_empty() || matches!(inner, Plan::Refused) {
         return None;
     }
     let mut cols = output_cols_of(&inner);
     if cols.is_empty() {
         return None;
+    }
+    // A `SELECT *` VIEW KEEPS THE COLUMNS IT WAS CREATED WITH: the engine
+    // expands the star once, at CREATE, into the view's own fields - an
+    // `ALTER TABLE .. ADD` on the base afterwards adds nothing to the view
+    // (measured on 2182: `SELECT * FROM V` still answers the two columns).
+    // Re-read from its source text the star named the base's columns as
+    // they are NOW, the counts no longer agreed and every read refused.
+    // The star is spelled as the view's base fields and planned again.
+    if !vd.cols.is_empty() && vd.cols.len() != cols.len() {
+        let body2 = star_as_view_bases(dbr, name, body)?;
+        vparams.clear();
+        inner = with_runtime_double_casts(|| plan_query_inner_ctx(&body2, db, &mut vparams, true))?;
+        if !vparams.is_empty() || matches!(inner, Plan::Refused) {
+            return None;
+        }
+        cols = output_cols_of(&inner);
     }
     // The view IS the relation of every column it serves - including
     // one whose body item is an EXPRESSION (probed: V2 over `X + 1`
@@ -60526,6 +60542,33 @@ fn plan_view(db: &Option<Database>, dbr: &Database, name: &str) -> Option<(Plan,
         }
     }
     Some((inner, cols))
+}
+
+/// A view body `SELECT * FROM <one relation> ..` with its star spelled as
+/// the view's base fields, in the view's field order ([view_field_bases])
+/// - the columns the star named when the view was created. None for any
+/// other select list, a FROM with a join or a list, or a view column
+/// with no base field.
+fn star_as_view_bases(db: &Database, view: &str, body: &str) -> Option<String> {
+    let (proj, table, ..) = split_query(body)?;
+    if proj.trim() != "*" {
+        return None;
+    }
+    let up = mask_literals(&table.to_ascii_uppercase());
+    if up.contains(',') || up.contains('(') || find_word(&up, "JOIN", 0).is_some() {
+        return None;
+    }
+    let bases = view_field_bases(db, view)?;
+    let names: Option<Vec<String>> = bases
+        .into_iter()
+        .map(|(_, b)| b.map(|b| format!("\"{}\"", b.replace('"', "\"\""))))
+        .collect();
+    let names = names?;
+    if names.is_empty() {
+        return None;
+    }
+    let at = proj.as_ptr() as usize - body.as_ptr() as usize;
+    Some(format!("{}{}{}", &body[..at], names.join(", "), &body[at + proj.len()..]))
 }
 
 /// The statement with its FROM item replaced by a bare `<name>` - the

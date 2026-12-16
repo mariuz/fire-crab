@@ -60,8 +60,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         moot); op_info_transaction's `next + 1` prediction before any id; `RDB$RECORD_VERSION` is refused in
         every form (new).
 - [ ] **P2** Then the refusals: `RDB$DB_KEY` and `WHERE CURRENT OF`; a mixed multi-clause `ALTER TABLE`;
-      `ALTER COLUMN TYPE` on an indexed column (new); a `SELECT *` view after `ALTER TABLE ADD` on its base
-      (unreadable - new, wider than recorded); CTE shapes; scalar subqueries over non-exact types; the refused DDL list.
+      `ALTER COLUMN TYPE` on an indexed column (new); CTE shapes; scalar subqueries over non-exact types; the refused DDL list.
 - [ ] **P2** `SET PLAN ON` / `SET EXPLAIN ON` print a plan for a single-table statement only (2026-12-16,
       `qa/serve-real-planline.sh`); joins, aggregates, views and the Sort node are left.
 - [ ] **P2** `RDB$DEBUG_INFO` for routines; the bare `42000` messages (list in the roadmap).

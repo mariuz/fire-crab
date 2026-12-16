@@ -61,6 +61,14 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `-(-(3))`, `-(-0.0e0)` were described with no name; the engine's parser
   folds every minus into the literal under it and names it CONSTANT
   (`neg_chain_literal`; `qa/serve-real-negzero.sh` cell 4).
+- **A `SELECT *` VIEW KEEPS THE COLUMNS IT WAS CREATED WITH.** After an
+  `ALTER TABLE .. ADD` on its base, every read of the view refused: it was
+  re-read from its source text, where the star named the base's columns
+  as they are now, and the count no longer agreed with the view's own
+  fields. The engine expanded the star once, at CREATE. The star is
+  spelled as the view's base fields (`RDB$BASE_FIELD`) when the counts
+  differ (`star_as_view_bases`). `qa/serve-real-viewstar.sh` (8 cells; the
+  previous binary differs in 6).
 
 ## 2026-12-16 — a compiled request is kept
 
