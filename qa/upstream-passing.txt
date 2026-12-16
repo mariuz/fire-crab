@@ -15,6 +15,7 @@ tests.bugs.core_0091_test::test_1
 tests.bugs.core_0099_test::test_1
 tests.bugs.core_0101_test::test_1
 tests.bugs.core_0104_test::test_1
+tests.bugs.core_0116_test::test_1
 tests.bugs.core_0117_test::test_1
 tests.bugs.core_0119_test::test_2
 tests.bugs.core_0143_test::test_1
@@ -83,6 +84,7 @@ tests.bugs.core_1347_test::test_1
 tests.bugs.core_1356_test::test_1
 tests.bugs.core_1363_test::test_1
 tests.bugs.core_1371_test::test_1
+tests.bugs.core_1401_test::test_1
 tests.bugs.core_1409_test::test_1
 tests.bugs.core_1428_test::test_1
 tests.bugs.core_1431_test::test_1
@@ -175,6 +177,7 @@ tests.bugs.core_2741_test::test_1
 tests.bugs.core_2755_test::test_1
 tests.bugs.core_2766_test::test_1
 tests.bugs.core_2787_test::test_1
+tests.bugs.core_2796_test::test_1
 tests.bugs.core_2804_test::test_1
 tests.bugs.core_2811_test::test_1
 tests.bugs.core_2871_test::test_1
@@ -347,6 +350,7 @@ tests.bugs.core_5133_test::test_2
 tests.bugs.core_5143_test::test_1
 tests.bugs.core_5149_test::test_1
 tests.bugs.core_5155_test::test_1
+tests.bugs.core_5161_test::test_1
 tests.bugs.core_5166_test::test_1
 tests.bugs.core_5217_test::test_1
 tests.bugs.core_5229_test::test_1
@@ -377,6 +381,7 @@ tests.bugs.core_5569_test::test_1
 tests.bugs.core_5570_test::test_1
 tests.bugs.core_5579_test::test_1
 tests.bugs.core_5620_test::test_1
+tests.bugs.core_5647_test::test_1
 tests.bugs.core_5685_test::test_1
 tests.bugs.core_5705_test::test_1
 tests.bugs.core_5710_test::test_1
@@ -420,11 +425,13 @@ tests.bugs.core_6216_test::test_1
 tests.bugs.core_6227_test::test_1
 tests.bugs.core_6237_test::test_1
 tests.bugs.core_6241_test::test_1
+tests.bugs.core_6248_test::test_1
 tests.bugs.core_6251_test::test_1
 tests.bugs.core_6252_test::test_1
 tests.bugs.core_6262_test::test_1
 tests.bugs.core_6264_test::test_1
 tests.bugs.core_6272_test::test_1
+tests.bugs.core_6279_test::test_1
 tests.bugs.core_6282_test::test_1
 tests.bugs.core_6300_test::test_1
 tests.bugs.core_6310_test::test_1
@@ -442,6 +449,7 @@ tests.bugs.core_6438_test::test_1
 tests.bugs.core_6444_test::test_1
 tests.bugs.core_6452_test::test_1
 tests.bugs.core_6453_test::test_1
+tests.bugs.core_6474_test::test_1
 tests.bugs.core_6486_test::test_1
 tests.bugs.core_6487_test::test_1
 tests.bugs.core_6504_test::test_1
@@ -476,6 +484,7 @@ tests.bugs.gh_7064_test::test_1
 tests.bugs.gh_7128_test::test_1
 tests.bugs.gh_7133_test::test_1
 tests.bugs.gh_7183_test::test_1
+tests.bugs.gh_7188_test::test_1
 tests.bugs.gh_7200_test::test_1
 tests.bugs.gh_7239_test::test_1
 tests.bugs.gh_7243_test::test_1
@@ -525,6 +534,8 @@ tests.bugs.gh_8278_test::test_1
 tests.bugs.gh_8304_test::test_1
 tests.bugs.gh_8310_test::test_1
 tests.bugs.gh_8437_test::test_1
+tests.bugs.gh_8444_test::test_1
+tests.bugs.gh_8450_test::test_1
 tests.bugs.gh_8462_test::test_1
 tests.bugs.gh_8520_test::test_1
 tests.bugs.gh_8554_test::test_1
@@ -533,6 +544,7 @@ tests.bugs.gh_8592_test::test_1
 tests.bugs.gh_8601_test::test_1
 tests.bugs.gh_8799_test::test_1
 tests.bugs.gh_8871_test::test_1
+tests.bugs.gh_8890_test::test_1
 tests.bugs.gh_8911_test::test_1
 tests.bugs.gh_8914_test::test_1
 tests.bugs.gh_8933_test::test_1
@@ -560,6 +572,7 @@ tests.functional.arno.derived_tables.test_26::test_1
 tests.functional.arno.derived_tables.test_27::test_1
 tests.functional.arno.indices.test_starting_with_01::test_1
 tests.functional.arno.indices.test_starting_with_02::test_1
+tests.functional.arno.optimizer.test_opt_avoid_index_usage::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_01::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_02::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_03::test_1
@@ -889,6 +902,8 @@ tests.functional.table.alter.test_11::test_1
 tests.functional.table.create.test_04::test_1
 tests.functional.table.create.test_05::test_1
 tests.functional.table.create.test_06::test_1
+tests.functional.table.external.external_file_access_allowed_test::test_1
+tests.functional.table.external.external_file_access_denied_test::test_1
 tests.functional.tabloid.test_657d86fe::test_1
 tests.functional.tabloid.test_721329f0::test_1
 tests.functional.tabloid.test_7641d759::test_1

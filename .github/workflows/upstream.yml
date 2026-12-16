@@ -1,4 +1,4 @@
-# EVERY WEEK, and on request: FIREBIRD'S OWN QA SUITE
+# EVERY WEEK, on request, and FOR EVERY TAGGED VERSION: FIREBIRD'S OWN QA SUITE
 # (FirebirdSQL/firebird-qa, at a pinned commit) against fire-crab - the
 # measure of what is left. Most of it does not pass yet, so the run is
 # held to a BASELINE instead: qa/upstream-passing.txt, the ids known to
@@ -11,6 +11,9 @@ name: upstream
 on:
   schedule:
     - cron: "41 3 * * 6"
+  # and for every version: a tag is measured in full
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       engine:
@@ -89,7 +92,7 @@ jobs:
 
   page:
     needs: suite
-    if: always() && github.ref == 'refs/heads/master'
+    if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read
       pages: write

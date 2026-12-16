@@ -76,3 +76,44 @@ jobs:
       name: quick
       artifact: status
       file: status.json
+
+  # HOW FAST, BESIDE THE ENGINE (qa/bench.sh): the same statements timed
+  # on both servers on this runner. A shared runner is not a quiet box -
+  # what is kept and drawn is the RATIO, which the noise mostly cancels in.
+  perf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - uses: ./.github/actions/engine
+      - name: The benchmark
+        run: |
+          set -o pipefail
+          # three times, the median of each cell kept: one pass on a shared
+          # runner is too noisy to draw
+          for i in 1 2 3; do bash qa/bench.sh > "$RUNNER_TEMP/bench$i.txt"; done
+          cp "$RUNNER_TEMP/bench2.txt" "$RUNNER_TEMP/bench.txt"; cat "$RUNNER_TEMP/bench.txt"
+          python3 qa/bench-data.py "$RUNNER_TEMP"/bench[123].txt > "$RUNNER_TEMP/perf.json"
+          { echo "## Speed beside the engine (ms per statement)"; echo; echo '```'; cat "$RUNNER_TEMP/bench.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: perf
+          path: |
+            ${{ runner.temp }}/perf.json
+            ${{ runner.temp }}/bench*.txt
+
+  perf-page:
+    needs: [perf, page]
+    if: always() && needs.perf.result == 'success' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/page.yml
+    with:
+      name: perf
+      artifact: perf
+      file: perf.json

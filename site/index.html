@@ -9,11 +9,11 @@
 :root{
   --page:#f9f9f9;--surface:#fff;--ink:#191919;--ink2:#666;--line:#e7e7e7;--axis:#c2c2c2;
   --blue:#257de0;--blue-soft:#cce3fd;--good:#0aac23;--good-ink:#006c10;--warn:#fbb315;--serious:#f18a59;--crit:#dc3c3d;
-  --chip:#f1f1f1;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --chip:#f1f1f1;--aqua:#00b894;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 }
 @media (prefers-color-scheme:dark){:root{
   --page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--line:#303030;--axis:#474747;
-  --blue:#338ced;--blue-soft:#0e3d7e;--good-ink:#53c556;--chip:#262626;
+  --blue:#338ced;--blue-soft:#0e3d7e;--good-ink:#53c556;--chip:#262626;--aqua:#00a888;
 }}
 *{box-sizing:border-box}
 body{margin:0;background:var(--page);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -64,6 +64,9 @@ pre.first{margin:6px 0 0;font:12px/1.4 var(--mono);color:var(--ink2);white-space
 .hb .track{height:18px;background:var(--chip);border-radius:4px}
 .hb .fill{height:100%;background:var(--blue);border-radius:0 4px 4px 0}
 .hb .val{font-variant-numeric:tabular-nums}
+.legend{display:flex;gap:16px;font-size:13px;color:var(--ink2);margin-bottom:8px;flex-wrap:wrap}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:12px;height:12px;border-radius:3px;display:inline-block}
 svg text{fill:var(--ink2);font-size:11px;font-family:inherit}
 #tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--surface);font-size:12px;padding:6px 9px;border-radius:6px;display:none;z-index:5;line-height:1.4}
 footer{margin-top:44px;color:var(--ink2);font-size:13px;border-top:1px solid var(--line);padding-top:16px}
@@ -100,6 +103,18 @@ footer{margin-top:44px;color:var(--ink2);font-size:13px;border-top:1px solid var
   <h2>The upstream test suite</h2>
   <p class="lead">Firebird's own QA suite (<a href="https://github.com/FirebirdSQL/firebird-qa">firebird-qa</a>) run against fire-crab, and against the reference engine build for scale. This is the measure of what is left.</p>
   <div class="card" id="upstream"></div>
+</section>
+
+<section id="perf-sec" hidden>
+  <h2>Speed beside the engine</h2>
+  <p class="lead">The same statements timed on both servers on the same machine, one session each (<code>qa/bench.sh</code>). The figure is the ratio fire-crab / Firebird: at 1× they take the same time. Runners are shared machines, so read the ratio, not the milliseconds.</p>
+  <div class="card">
+    <div class="legend" id="perf-legend"></div>
+    <div id="perf-bars"></div>
+    <details style="margin-top:10px"><summary style="cursor:pointer;font-size:14px">As a table, in milliseconds</summary><table id="perf-table" style="margin-top:6px"></table></details>
+    <p class="muted" id="perf-note" style="font-size:13px;margin:8px 0 0"></p>
+  </div>
+  <div class="card" style="margin-top:12px"><div class="muted" style="font-size:13px;margin-bottom:6px">Run by run: the geometric mean of the ratios (lower is faster; 1× is the engine)</div><div id="perf-trend"></div></div>
 </section>
 
 <section id="oltp-sec" hidden>
@@ -146,7 +161,7 @@ function showTip(e,html){tip.innerHTML=html;tip.style.display='block';const w=ti
 const hideTip=()=>tip.style.display='none';
 
 (async()=>{
-  const [full,quick,hist,up,oltp]=await Promise.all(['full','quick','history','upstream','oltp'].map(n=>get(`data/${n}.json`)));
+  const [full,quick,hist,up,oltp,perf,perfHist]=await Promise.all(['full','quick','history','upstream','oltp','perf','perf-history'].map(n=>get(`data/${n}.json`)));
   const main=full||quick;
   if(!main){$('#verdict').innerHTML='<span class="ic">–</span><div>No run has been published yet.</div>';return}
   const repo=`https://github.com/${main.repo}`;
@@ -206,6 +221,37 @@ const hideTip=()=>tip.style.display='none';
     $('#upstream').innerHTML=row('fire-crab',up.fire_crab)+row('Firebird 6',up.engine)+`<p class="muted" style="font-size:13px;margin:8px 0 0">Measured ${esc(up.measured)}${up.run_url?` (<a href="${up.run_url}">run</a>)`:''}. The engine itself does not pass every test of its suite on one box, which is why it is shown. ${esc(up.note||'')}</p>`
       +(up.baseline!=null?`<p style="font-size:14px;margin:10px 0 0">${up.regressions.length?`<span class="st"><span class="dot" style="background:var(--crit)"></span>✕ <b>${up.regressions.length} regression${up.regressions.length>1?'s':''}</b></span> against the baseline of ${fmt(up.baseline)} passing tests: ${up.regressions.slice(0,8).map(t=>'<code>'+esc(t.replace(/^tests\./,''))+'</code>').join(', ')}${up.regressions.length>8?' …':''}`:`<span class="st"><span class="dot" style="background:var(--good)"></span>✓ no regression</span> against the baseline of ${fmt(up.baseline)} passing tests`}${up.news?` · ${fmt(up.news)} newly passing`:''}</p>`:'')
       +(up.groups?`<details style="margin-top:10px"><summary style="cursor:pointer;font-size:14px">By test directory</summary><table style="margin-top:6px"><tr><th>Directory</th><th class="num">Pass</th><th class="num">Fail</th><th class="num">Error</th><th class="num">Skipped</th><th style="width:30%"></th></tr>${up.groups.map(g=>{const n=g.passed+g.failed+g.error;return `<tr><td><code>${esc(g.name)}</code></td><td class="num">${g.passed}</td><td class="num">${g.failed}</td><td class="num">${g.error}</td><td class="num">${g.skipped}</td><td><div class="bar" style="margin-top:6px"><i style="width:${pct(g.passed,n)}%;background:var(--blue)"></i></div></td></tr>`}).join('')}</table></details>`:'')}
+
+  // speed beside the engine
+  if(perf&&perf.rows.length){$('#perf-sec').hidden=false;
+    const xr=r=>r>=10?r.toFixed(0):r>=1?r.toFixed(1):r.toFixed(2), say=r=>r>=1.05?xr(r)+'× slower':r<=0.95?xr(1/r)+'× faster':'the same';
+    $('#perf-legend').innerHTML='<span><i class="sw" style="background:var(--blue)"></i>fire-crab slower than Firebird</span><span><i class="sw" style="background:var(--aqua)"></i>fire-crab faster</span><span>the line is 1× (the same time); the scale is logarithmic</span>';
+    const rows=perf.rows, ok=rows.filter(r=>r.ratio), W=Math.max(340,$('#perf-bars').clientWidth), narrow=W<620, LBL=narrow?0:300, VAL=96, PW=W-LBL-VAL, RH=narrow?40:24, H=rows.length*RH+26;
+    const lo=Math.min(0.5,...ok.map(r=>r.ratio)), hi=Math.max(2,...ok.map(r=>r.ratio)), l0=Math.log10(lo)-.05, l1=Math.log10(hi)+.05, x=v=>LBL+PW*(Math.log10(v)-l0)/(l1-l0), x1=x(1);
+    let g='';[0.1,0.5,1,2,5,10,20,50,100].filter(v=>Math.log10(v)>l0&&Math.log10(v)<l1).forEach(v=>{g+=`<line x1="${x(v)}" x2="${x(v)}" y1="0" y2="${H-22}" stroke="${v===1?'var(--axis)':'var(--line)'}" stroke-width="${v===1?1.5:1}"/><text x="${x(v)}" y="${H-6}" text-anchor="middle">${v}×</text>`});
+    g+=rows.map((r,i)=>{const y=i*RH+(narrow?18:3), bh=narrow?12:16, name=`<text x="${narrow?0:LBL-10}" y="${narrow?i*RH+12:y+12}" text-anchor="${narrow?'start':'end'}" style="fill:var(--ink);font-size:12.5px">${esc(r.label)}</text>`;
+      if(!r.ratio)return name+`<text x="${x1+6}" y="${y+12}" style="font-size:12px">${r.failed?'fails on fire-crab':'too short to time on this run'}</text>`;
+      const a=Math.min(x1,x(r.ratio)), w=Math.max(2,Math.abs(x(r.ratio)-x1)), slow=r.ratio>=1;
+      return name+`<rect x="${a}" y="${y}" width="${w}" height="${bh}" rx="3" fill="${slow?'var(--blue)':'var(--aqua)'}" data-i="${i}"/><text x="${slow?a+w+6:x1+6}" y="${y+12}" text-anchor="start" style="fill:var(--ink);font-size:12px">${say(r.ratio)}</text><rect x="0" y="${i*RH}" width="${W}" height="${RH}" fill="transparent" data-i="${i}"/>`}).join('');
+    $('#perf-bars').innerHTML=`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="display:block;max-width:100%" role="img" aria-label="Time on fire-crab relative to Firebird, per statement">${g}</svg>`;
+    $('#perf-bars').addEventListener('mousemove',e=>{const i=e.target.dataset&&e.target.dataset.i;if(i==null)return hideTip();const r=rows[i];showTip(e,`<b>${esc(r.label)}</b><br>Firebird ${r.engine.toFixed(2)} ms · fire-crab ${r.fc.toFixed(2)} ms<br>${say(r.ratio)}`)});
+    $('#perf-bars').addEventListener('mouseleave',hideTip);
+    $('#perf-table').innerHTML='<tr><th>Statement</th><th class="num">Firebird, ms</th><th class="num">fire-crab, ms</th><th class="num">Ratio</th></tr>'+rows.map(r=>`<tr><td>${esc(r.label)}</td><td class="num">${r.engine.toFixed(2)}</td><td class="num">${r.failed?'failed':r.fc.toFixed(2)}</td><td class="num">${r.ratio?xr(r.ratio)+'×':'–'}</td></tr>`).join('');
+    $('#perf-note').innerHTML=`Measured ${day(perf.when)} at <code>${perf.commit.slice(0,7)}</code>${perf.ref&&/^v\d/.test(perf.ref)?` (version ${esc(perf.ref)})`:''}${perf.run_url?` · <a href="${perf.run_url}">run</a>`:''}. Geometric mean over ${perf.measured} statements: <b>${xr(perf.geomean)}×</b>; faster than the engine on ${perf.faster}.`;
+    const ph=(perfHist||[]).filter(p=>p.geomean);
+    if(ph.length<2)$('#perf-trend').innerHTML=`<p class="muted" style="margin:0">${ph.length?`One run so far: ${xr(ph[0].geomean)}× on ${day(ph[0].when)}. The line starts with the next one.`:'The line starts with the first run.'}</p>`;
+    else{const TW=Math.max(340,$('#perf-trend').clientWidth),TH=200,L=48,R=70,T=14,B=28,xs=i=>L+(TW-L-R)*i/(ph.length-1),mx=Math.max(...ph.map(p=>p.geomean),1.2)*1.1,ys=v=>T+(TH-T-B)*(1-v/mx);
+      let tg='';for(let k=0;k<=4;k++){const v=mx*k/4;tg+=`<line x1="${L}" x2="${TW-R}" y1="${ys(v)}" y2="${ys(v)}" stroke="var(--line)"/><text x="${L-8}" y="${ys(v)+4}" text-anchor="end">${xr(v)}×</text>`}
+      tg+=`<line x1="${L}" x2="${TW-R}" y1="${ys(1)}" y2="${ys(1)}" stroke="var(--axis)" stroke-dasharray="4 3"/><text x="${TW-R+6}" y="${ys(1)+4}">the engine</text>`;
+      const last=ph[ph.length-1];
+      $('#perf-trend').innerHTML=`<svg viewBox="0 0 ${TW} ${TH}" width="${TW}" height="${TH}" style="display:block;max-width:100%" role="img" aria-label="Geometric mean ratio per run">${tg}
+        <text x="${L}" y="${TH-6}">${day(ph[0].when)}</text><text x="${TW-R}" y="${TH-6}" text-anchor="end">${day(last.when)}</text>
+        <path d="${ph.map((p,i)=>(i?'L':'M')+xs(i).toFixed(1)+' '+ys(p.geomean).toFixed(1)).join(' ')}" fill="none" stroke="var(--blue)" stroke-width="2" stroke-linejoin="round"/>
+        ${ph.map((p,i)=>`<circle cx="${xs(i)}" cy="${ys(p.geomean)}" r="${p.ref&&/^v\d/.test(p.ref)?5:4}" fill="var(--blue)" stroke="var(--surface)" stroke-width="2"/>${p.ref&&/^v\d/.test(p.ref)?`<text x="${xs(i)}" y="${ys(p.geomean)-10}" text-anchor="middle">${esc(p.ref)}</text>`:''}`).join('')}
+        <text x="${xs(ph.length-1)+10}" y="${ys(last.geomean)-8}" style="fill:var(--ink);font-size:12px;font-weight:600">${xr(last.geomean)}×</text>
+        <rect x="${L}" y="${T}" width="${TW-L-R}" height="${TH-T-B}" fill="transparent" id="phit"/></svg>`;
+      const hit=$('#phit');hit.addEventListener('mousemove',e=>{const r=hit.getBoundingClientRect(),p=ph[Math.max(0,Math.min(ph.length-1,Math.round((e.clientX-r.left)/r.width*(ph.length-1))))];showTip(e,`<b>${day(p.when)}</b> · ${p.ref&&/^v\d/.test(p.ref)?esc(p.ref):p.commit}<br>${xr(p.geomean)}× the engine's time (geometric mean)<br>faster on ${p.faster} of ${p.measured} statements`)});hit.addEventListener('mouseleave',hideTip)}
+  }
 
   // OLTP-EMUL
   if(oltp){$('#oltp-sec').hidden=false;

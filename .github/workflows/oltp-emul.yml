@@ -1,4 +1,4 @@
-# EVERY WEEK, and on request: OLTP-EMUL (FirebirdSQL/oltp-emul, the
+# EVERY WEEK, on request, and FOR EVERY TAGGED VERSION: OLTP-EMUL (FirebirdSQL/oltp-emul, the
 # engine project's own OLTP workload, at a pinned commit). So far its
 # FIRST STEP: the workload's database - tables, views, triggers, stored
 # procedures - built on the reference engine and on fire-crab, and what
@@ -10,6 +10,9 @@ name: oltp-emul
 on:
   schedule:
     - cron: "23 4 * * 0"
+  # and for every version: a tag is measured in full
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       commit:
@@ -55,7 +58,7 @@ jobs:
 
   page:
     needs: build-phase
-    if: always() && github.ref == 'refs/heads/master'
+    if: always() && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read
       pages: write

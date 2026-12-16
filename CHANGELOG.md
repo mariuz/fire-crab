@@ -34,6 +34,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   the workload's database built on both servers. Measured: the engine
   refuses nothing; fire-crab refuses 359 statements and builds 39 of 57
   tables, 5 of 99 views, 28 of 117 procedures.
+- **SPEED ON THE PAGE**: `qa/bench.sh` run three times on the runner
+  after every push and every night (the median of each cell), the ratio
+  fire-crab / engine per statement and its geometric mean run by run
+  (`qa/bench-data.py`).
+- Every TAGGED VERSION (`v*`) runs the whole sweep, the upstream suite,
+  OLTP-EMUL and the benchmark, and publishes them.
 - CI: the ENGINE-IN-ENGINE tests run (the UDR module, the hybrid engine,
   `crates/cxx` with the engine linked - a skip fails the run), and the
   cached engine no longer dies on a symlink into its build tree.

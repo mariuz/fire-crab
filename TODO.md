@@ -68,7 +68,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 
 ## The upstream suite (`qa/upstream-qa.sh`)
 
-Measured 2026-12-16 on this box: **fire-crab passes 914 of 2893 (31.6%)** (870 of 2897, 30.0%, the day before); **the engine 2485 of 2899 (85.7%)**, measured 2026-12-15.
+Measured 2026-12-16 by the `upstream` workflow: **fire-crab passes 927 of 2893 (32.0%)** (914, 31.6%, on this box the same day; 870 of 2897, 30.0%, the day before); **the engine 2485 of 2899 (85.7%)**, measured 2026-12-15.
 (The 73.7% first written here was wrong: the plugin sent every isql / gbak / gfix to the engine's port - see
 the changelog.) Most failures are a statement REFUSED, and what follows from it. `FC_SRV_TRACE=1
 qa/upstream-qa.sh -o DIR; qa/upstream-refusals.py DIR` lists each test's FIRST refusal by shape; of 1196
@@ -146,9 +146,9 @@ tests that met one:
       `MON$PAGE_BUFFERS` where the header says 0.
 - [ ] The explained plan (`isc_info_sql_explain_plan`) answers nothing; needs the cost-based join order.
 
-### The upstream suite in GitHub Actions (2026-12-16: `upstream.yml` is written - weekly and on request,
-### baseline `qa/upstream-passing.txt`, `qa/upstream-report.py`; steps 1, 3, 4 and 5 below. NOT YET RUN on a
-### runner: the baseline is this box's and the first run will say which of its ids a runner does not pass)
+### The upstream suite in GitHub Actions (2026-12-16: `upstream.yml` runs - weekly, on request and for every
+### tagged version; baseline `qa/upstream-passing.txt`. First run on a runner: 927 of 2893 (32.0%), 4 slices,
+### no regression against this box's 912, 15 newly passing, three server deaths. Left below: 2's timing table, 6)
 
 The sweep is in the actions (`ci.yml`, `nightly.yml`); the upstream suite is still run by hand on one box.
 What it takes to make it a workflow, in the order to do it:
