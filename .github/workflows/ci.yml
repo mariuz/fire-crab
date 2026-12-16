@@ -37,7 +37,11 @@ jobs:
         run: |
           set -o pipefail
           cargo test --release --workspace 2>&1 | tee "$RUNNER_TEMP/tests.log" | grep -E "^test result|FAILED|panicked|^error" || true
-          ! grep -qE "^test result: FAILED|^error" "$RUNNER_TEMP/tests.log"
+          # a failure says WHY here, not only that it happened
+          if grep -qE "^test result: FAILED|^error" "$RUNNER_TEMP/tests.log"; then
+            grep -aE -A60 "^---- .* ----$" "$RUNNER_TEMP/tests.log" | cut -c1-2000 | head -300
+            exit 1
+          fi
       - name: The quick tier
         shell: bash
         run: set -o pipefail; bash qa/sweep.sh -x 30 -o "$RUNNER_TEMP/sweep.log" | tee "$RUNNER_TEMP/sweep.out"
@@ -62,6 +66,7 @@ jobs:
             ${{ runner.temp }}/sweep.log
             /tmp/firebird-server.log
             /opt/firebird/firebird.log
+            ${{ runner.temp }}/tests.log
           if-no-files-found: ignore
 
   page:
