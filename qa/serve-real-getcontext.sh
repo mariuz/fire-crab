@@ -17,7 +17,7 @@
 # now match the engine exactly. An unknown key raises the engine's own
 # message. A key that is VALID but bound to this connection/transaction/
 # transaction or database that fire-crab has no faithful source for
-# (TRANSACTION_ID, DB_FILE_ID, DB_GUID, the commit numbers) answers NULL
+# (DB_FILE_ID, DB_GUID, the commit numbers) answers NULL
 # rather than raise or fabricate a value - a recorded divergence. The
 # session's own keys answer (qa/serve-real-session.sh). RDB$SET_CONTEXT
 # / GET of USER_SESSION was already correct and is a regression control.
@@ -75,8 +75,9 @@ for k in DATABASE_NAME REPLICA GDS_VERSION FOOBAR NOPE; do
 done
 echo "-- valid-but-deferred keys: fc answers NULL (honest), never a raise --"
 # (DB_NAME, SESSION_ID, CLIENT_*, WIRE_ENCRYPTED and WIRE_CRYPT_PLUGIN
-# answer since 2026-10-04 - qa/serve-real-session.sh owns them)
-for k in REPLICA_MODE TRANSACTION_ID DB_FILE_ID DB_GUID SNAPSHOT_NUMBER GLOBAL_CN; do
+# answer since 2026-10-04 - qa/serve-real-session.sh owns them; TRANSACTION_ID
+# since 2026-12-16 - qa/serve-real-curtx.sh owns it)
+for k in REPLICA_MODE DB_FILE_ID DB_GUID SNAPSHOT_NUMBER GLOBAL_CN; do
     fc_null "$k"
 done
 echo "-- REPLICA_MODE is a VALID key: NULL on BOTH, must not raise --"

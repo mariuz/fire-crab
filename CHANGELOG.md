@@ -14,6 +14,24 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-16 — the transaction's own id
+
+### Fixed
+- **A TRANSACTION HAS AN ID BEFORE ITS FIRST WRITE.** The engine numbers
+  a transaction when it starts; this server reserves the number at the
+  first write, so `CURRENT_TRANSACTION` refused in every form (after an
+  INSERT too) and `RDB$GET_CONTEXT('SYSTEM', 'TRANSACTION_ID')` answered
+  NULL - a wrong answer. A statement that names the id now reserves it if
+  no write has (`prime_ctx_tx`, at prepare and at execute): the number the
+  first write would have taken, the one the transaction then writes and
+  commits under, listed in `MON$TRANSACTIONS` at once. `CURRENT_TRANSACTION`
+  is a value in a select list, a WHERE, an INSERT's VALUES (evaluated at
+  execute, never folded into a cached plan) and a PSQL body; inside an
+  autonomous block it is the block's own id. `qa/serve-real-curtx.sh`
+  (11 cells; the previous binary differs in all 11) compares what the id
+  equals - the two servers number differently. getcontext's TRANSACTION_ID
+  NULL cell moved there.
+
 ## 2026-12-16 — a compiled request is kept
 
 ### Added

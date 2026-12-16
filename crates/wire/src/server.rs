@@ -4711,6 +4711,20 @@ impl Database {
         Ok((work, tx as u32))
     }
 
+    /// Reserve the transaction's own id before its first write, for a
+    /// statement that asks for it ([prime_ctx_tx]): the id a first write
+    /// would have reserved, ACTIVE in the TIP and adopted the same way.
+    fn reserve_ctx_tx(&mut self) -> Result<u32, String> {
+        let mut work = self.work_copy()?;
+        let tx = fire_crab_ods::dml::begin_active_tx(&mut work, self.page_size)?;
+        if tx > u32::MAX as u64 {
+            return Err("64-bit transaction ids (rhde) not supported yet".into());
+        }
+        self.install_dirty(work);
+        self.adopt_tx(tx as u32);
+        Ok(tx as u32)
+    }
+
     /// This transaction is real from here on: it owns its id in the
     /// file AND holds the lock on it, which is what another writer
     /// waits on when it meets one of its versions.
@@ -23758,12 +23772,13 @@ fn text_sub_type(e: &Expr, descs: &[Descriptor]) -> i32 {
 fn build_expr_col_from(e: Expr, name: &str, descs: &[Descriptor]) -> Option<ProjCol> {
     // USER / CURRENT_USER / CURRENT_ROLE: VARCHAR(63) CHARACTER SET UTF8
     // (252 bytes), named USER / ROLE, no relation (SQLDA measured)
-    if matches!(e, Expr::CtxConn) {
+    if matches!(e, Expr::CtxConn | Expr::CtxTx) {
+        let fname = if matches!(e, Expr::CtxTx) { "CURRENT_TRANSACTION" } else { "CURRENT_CONNECTION" };
         let d = Descriptor { dtype: dtype::INT64, scale: 0, length: 8, sub_type: 0, flags: 0, offset: 0 };
         let (wire, sql_type, length, scale, sub_type) = wire_for(&d);
         return Some(ProjCol {
             name: name.to_string(),
-            fname: Some("CURRENT_CONNECTION".to_string()),
+            fname: Some(fname.to_string()),
             relation: None,
             rel_alias: None,
             field_id: 0,
@@ -39664,6 +39679,17 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                     && parse_raw_expr_any(part_text.trim()).is_some_and(|r| raw_contains_gen(&r)) =>
                 {
                     InsVal::GenExpr(parse_raw_expr_any(part_text.trim())?)
+                }
+                // AN EXPRESSION NAMING THE TRANSACTION'S ID is evaluated
+                // at EXECUTE like a parameter's, never folded at prepare:
+                // a prepared INSERT run again in a later transaction (or
+                // a cached plan of the same text) carries THAT one's id
+                _ if parse_raw_expr_any(part_text.trim())
+                    .is_some_and(|r| raw_any(&r, &|x| matches!(x, RawExpr::CtxTx))) =>
+                {
+                    let mut raw = parse_raw_expr_any(part_text.trim())?;
+                    renumber_raw_params(&mut raw, &mut nparams);
+                    InsVal::ParamExpr(raw)
                 }
                 _ if mask_literals(&part_text).contains('?') => {
                     let mut raw = parse_raw_expr_any(part_text.trim())?;
@@ -72106,7 +72132,8 @@ fn expr_nullable(e: &Expr, is_nn: &dyn Fn(usize) -> bool) -> bool {
         | Expr::TsTzLit(..)
         // a session always has an id (measured: CURRENT_CONNECTION + 1
         // describes NOT NULL)
-        | Expr::CtxConn => false,
+        | Expr::CtxConn
+        | Expr::CtxTx => false,
         Expr::Neg(a)
         | Expr::Cast(a, ..)
         | Expr::TextNum(a, _)
@@ -73256,6 +73283,7 @@ fn raw_is_constant(e: &RawExpr) -> bool {
         | RawExpr::TsLit(..)
         | RawExpr::CtxUser
         | RawExpr::CtxConn
+        | RawExpr::CtxTx
         | RawExpr::CtxRole => true,
         RawExpr::Neg(a) => raw_is_constant(a),
         RawExpr::Bin(a, _, b) | RawExpr::Concat(a, b) => raw_is_constant(a) && raw_is_constant(b),
@@ -88750,6 +88778,71 @@ fn session_info() -> SessionInfo {
     SESSION_INFO.with(|s| s.borrow().clone())
 }
 
+thread_local! {
+    /// THE TRANSACTION'S ID as `CURRENT_TRANSACTION` and the SYSTEM key
+    /// TRANSACTION_ID answer it: set before every statement from the
+    /// attachment's transaction ([prime_ctx_tx]), and for the length of
+    /// an autonomous block to the block's own ([CurTxScope]). None: no id
+    /// this server can name truthfully - the form refuses (the key
+    /// answers NULL).
+    static CUR_TX: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// [CUR_TX] set for a scope and put back at its end, however it ends.
+struct CurTxScope(Option<u32>);
+
+impl CurTxScope {
+    fn set(tx: Option<u32>) -> CurTxScope {
+        CurTxScope(CUR_TX.with(|c| c.replace(tx)))
+    }
+}
+
+impl Drop for CurTxScope {
+    fn drop(&mut self) {
+        CUR_TX.with(|c| c.set(self.0));
+    }
+}
+
+/// Publish this attachment's transaction id for the statement about to
+/// be prepared or run ([CUR_TX]). The engine numbers a transaction when
+/// it STARTS; this server reserves the number at the first write. A
+/// statement that NAMES the id (`CURRENT_TRANSACTION`, the SYSTEM key
+/// `TRANSACTION_ID`) before any write reserves it now, exactly as that
+/// write would have - the same number the transaction then keeps for
+/// its writes and its COMMIT. A read-only transaction, one whose first
+/// write was a savepoint's or a block's, and a statement that names
+/// neither keep what they have (None: refused, NULL).
+fn prime_ctx_tx(database: &mut Option<Database>, text: &str) {
+    let Some(db) = database.as_mut() else {
+        CUR_TX.with(|c| c.set(None));
+        return;
+    };
+    let reserved = db.tx.is_none()
+        && db.owning_window().is_none()
+        && !db.read_only
+        && names_tx_id(text)
+        && db.reserve_ctx_tx().is_ok();
+    let tx = if db.under_autonomous() { None } else { db.tx };
+    CUR_TX.with(|c| c.set(tx));
+    // MON$TRANSACTIONS was published for this request before the id
+    // existed: publish it again, or the statement that reserved it
+    // cannot find itself there
+    if reserved {
+        if let Some(id) = session_info().attach_id {
+            publish_txs(database, id);
+        }
+    }
+}
+
+/// Does this text spell `CURRENT_TRANSACTION` or `TRANSACTION_ID` at
+/// all (case aside)? Over-answering only reserves an id early.
+fn names_tx_id(text: &str) -> bool {
+    let b = text.as_bytes();
+    [&b"CURRENT_TRANSACTION"[..], &b"TRANSACTION_ID"[..]]
+        .iter()
+        .any(|n| b.len() >= n.len() && b.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+}
+
 fn session_zone_id() -> u16 {
     if let Some(z) = SESSION_ZONE.with(|c| c.get()) {
         return z;
@@ -90421,6 +90514,8 @@ enum RawExpr {
     CtxUser,
     /// `CURRENT_CONNECTION`: the attachment's id
     CtxConn,
+    /// `CURRENT_TRANSACTION`: the transaction's id ([CUR_TX])
+    CtxTx,
     /// `CURRENT_ROLE`: the attachment's role (NONE when none)
     CtxRole,
     /// `<value> COLLATE <name>` - an EXPLICIT collation on an
@@ -93044,6 +93139,10 @@ fn expr_atom_bare(b: &[char], pos: &mut usize) -> Option<RawExpr> {
                         "CURRENT_CONNECTION" if session_info().attach_id.is_some() => {
                             return Some(RawExpr::CtxConn)
                         }
+                        // ...and the transaction's, where it has one
+                        "CURRENT_TRANSACTION" if CUR_TX.with(|c| c.get()).is_some() => {
+                            return Some(RawExpr::CtxTx)
+                        }
                         _ => {}
                     }
                 }
@@ -93092,7 +93191,7 @@ fn raw_bad_substring_len(e: &RawExpr) -> Option<i64> {
     match e {
         RawExpr::Param(_) | RawExpr::Subq(_) => None,
         RawExpr::Subscript(_, subs) => walk_all(subs),
-        RawExpr::CtxUser | RawExpr::CtxRole | RawExpr::CtxConn => None,
+        RawExpr::CtxUser | RawExpr::CtxRole | RawExpr::CtxConn | RawExpr::CtxTx => None,
         // the wrapper decides nothing about literals; walk through it
         RawExpr::Collate(inner, _) => raw_bad_substring_len(inner),
         RawExpr::UserFn(_, args) => walk_all(args),
@@ -100302,6 +100401,7 @@ fn resolve_expr_inner(
         RawExpr::Bool(b) => Expr::Bool(*b),
         RawExpr::CtxUser => Expr::CtxUser,
         RawExpr::CtxConn => Expr::CtxConn,
+        RawExpr::CtxTx => Expr::CtxTx,
         RawExpr::CtxRole => Expr::CtxRole,
         // the bare-column-as-condition marker resolves ONLY at the two
         // sites that check the tested side is BOOLEAN; anywhere else it
@@ -101213,6 +101313,9 @@ enum Expr {
     /// `CURRENT_CONNECTION` - the attachment's id, BIGINT NOT NULL named
     /// CURRENT_CONNECTION (SQLDA measured on 2196)
     CtxConn,
+    /// `CURRENT_TRANSACTION` - the transaction's id ([CUR_TX]), BIGINT
+    /// NOT NULL named CURRENT_TRANSACTION
+    CtxTx,
     /// `CURRENT_ROLE` - VARCHAR(63) UTF8 named ROLE, NONE when no role
     CtxRole,
     /// one element of the ARRAY column `fid`: the subscripts, and the
@@ -108225,7 +108328,7 @@ impl Expr {
             Expr::BlobText(..) => Some(ExprType::Text),
             Expr::ArrayElem { elem, .. } => expr_type_of_desc(elem).map(|(t, _)| t),
             Expr::CtxUser | Expr::CtxRole => Some(ExprType::Text),
-            Expr::CtxConn => Some(ExprType::Int),
+            Expr::CtxConn | Expr::CtxTx => Some(ExprType::Int),
             // a BINARY literal is TEXT, at charset OCTETS
             Expr::Hex(_) => Some(ExprType::Text),
             // a `?` is untyped on its own - it is always wrapped by the
@@ -109092,7 +109195,7 @@ impl Expr {
         match self {
             Expr::BlobOf(..) => None,
             Expr::CtxUser | Expr::CtxRole => None,
-            Expr::CtxConn => Some(NumRank::I64),
+            Expr::CtxConn | Expr::CtxTx => Some(NumRank::I64),
             // an array element ranks by the element's stored dtype, as
             // a column does by its own
             Expr::ArrayElem { elem, .. } => match elem.dtype {
@@ -109469,6 +109572,12 @@ impl Expr {
             Expr::CtxUser => Value::Text(CURRENT_USER_NAME.with(|u| u.borrow().clone())),
             Expr::CtxRole => Value::Text("NONE".into()),
             Expr::CtxConn => Value::Int(session_info().attach_id.unwrap_or(0) as i64),
+            // planned only where an id was published; a plan run where
+            // none is refuses rather than answer a number
+            Expr::CtxTx => match CUR_TX.with(|c| c.get()) {
+                Some(t) => Value::Int(i64::from(t)),
+                None => return Err(EvalErr::Unsupported),
+            },
             // three-valued: UNKNOWN is the SQL NULL of the boolean type
             Expr::Cond(c) => match c.eval(values)? {
                 Some(b) => Value::Bool(b),
@@ -112034,8 +112143,11 @@ impl Expr {
                                 // truthfully: a NULL (not a raise, not a
                                 // fabricated value). Recorded for the
                                 // session/tx thread-local follow-up.
+                                "TRANSACTION_ID" => match CUR_TX.with(|c| c.get()) {
+                                    Some(t) => Value::Text(t.to_string()),
+                                    None => Value::Null,
+                                },
                                 "REPLICA_MODE"
-                                | "TRANSACTION_ID"
                                 | "DB_FILE_ID"
                                 | "DB_GUID"
                                 | "SNAPSHOT_NUMBER"
@@ -120389,7 +120501,7 @@ fn parse_projection(proj: &str) -> Option<Proj> {
         // the bare clock keywords LOOK like column names but are
         // expressions - route them to the expression parser before the
         // ident path reads them as a (nonexistent) column
-        let clock_kw = ["CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP", "CURRENT_USER", "USER", "CURRENT_ROLE", "CURRENT_CONNECTION"]
+        let clock_kw = ["CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP", "CURRENT_USER", "USER", "CURRENT_ROLE", "CURRENT_CONNECTION", "CURRENT_TRANSACTION"]
             .iter()
             .any(|k| body.trim().eq_ignore_ascii_case(k));
         if clock_kw {
@@ -120649,6 +120761,7 @@ fn default_expr_name(raw: &RawExpr) -> String {
         RawExpr::CtxUser => "USER",
         RawExpr::CtxRole => "ROLE",
         RawExpr::CtxConn => "CURRENT_CONNECTION",
+        RawExpr::CtxTx => "CURRENT_TRANSACTION",
         // `S COLLATE X` describes as CAST, name and alias both -
         // the engine builds a CastNode for it (measured)
         RawExpr::Collate(..) => "CAST",
@@ -121517,6 +121630,7 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
                     upper.as_str(),
                     "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP"
                         | "CURRENT_USER" | "USER" | "CURRENT_ROLE" | "CURRENT_CONNECTION"
+                        | "CURRENT_TRANSACTION"
                 ) {
                     out.push(Tok::FnExpr(parse_raw_expr_any(word)?));
                     continue;
@@ -130172,6 +130286,8 @@ fn run_autonomous(
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!("[srv] autonomous transaction {} opened", tx_opened);
     }
+    // inside the block, CURRENT_TRANSACTION is the BLOCK's id
+    let _cur_tx = CurTxScope::set(Some(tx_opened as u32));
     if let Some(d) = db.as_ref() {
         d.refresh_reader_view(); // the block's own ids, not the outer's
     }
@@ -140764,7 +140880,7 @@ fn expr_no_raise(e: &Expr, descs: &[Descriptor]) -> bool {
         Expr::BlobOf(..) => false,
         // an array element read can raise (a subscript out of bounds)
         Expr::ArrayElem { .. } => false,
-        Expr::CtxUser | Expr::CtxRole | Expr::CtxConn => true,
+        Expr::CtxUser | Expr::CtxRole | Expr::CtxConn | Expr::CtxTx => true,
         // a literal never raises
         Expr::Hex(_) => true,
         // a parameter's value is substituted before eval; the CAST above
@@ -143831,6 +143947,7 @@ fn after_auth(
                 // client named (the OO client takes this field as its
                 // live transaction and drops the object on a 0,
                 // client/interface.cpp:3802)
+                prime_ctx_tx(&mut database, &text);
                 let resp_tx = started_tx.unwrap_or(op_tr);
                 let (ddl_kw, dml_kw) = immediate_verb(&text);
                 clear_corr_registry(); // as a prepare does
@@ -144092,6 +144209,7 @@ fn after_auth(
                     respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
+                prime_ctx_tx(&mut database, &stmt_sql);
                 last_dml = (0, 0, 0);
                 bound_args.clear();
                 // A STATEMENT THE CLIENT SENDS STARTS WITH NO SUBQUERY
@@ -144785,6 +144903,7 @@ fn after_auth(
                 if !switch_named_tx(&mut database, op_tr, &mut s, &mut enc)? {
                     continue;
                 }
+                prime_ctx_tx(&mut database, &stmt_sql);
                 // what the answer's object field carries: the
                 // transaction the client named - the OO client reads it
                 // back as its live transaction (client/interface.cpp:3802)
@@ -148256,6 +148375,7 @@ fn after_auth(
                 if !switch_named_tx(&mut database, op_tr, &mut s, &mut enc)? {
                     continue;
                 }
+                prime_ctx_tx(&mut database, &stmt_sql);
                 // what the answer's object field carries: the
                 // transaction the client named - the OO client reads it
                 // back as its live transaction (client/interface.cpp:3802)
