@@ -66,6 +66,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `qa/serve-real-plantemplate.sh` (6 cells: the rows changed between two
   prepares of one text, the route serving and declining; with the re-plan
   removed the two declining cells answer the first prepare's rows).
+- THE PLAN LINE is built only for a request that asks for it
+  (`isc_info_sql_get_plan` / `_explain_plan`): every prepare walked
+  `RDB$INDICES` and the constraints for the index names it prints - a
+  third of a key lookup. Primary key lookup 1.2 ms to 0.7, a secondary
+  index lookup 2.3 to 0.7 (the engine 0.3).
 - **AN INSERT VALUES ITEM THAT DRAWS INSIDE AN EXPRESSION** -
   `GEN_ID(G, 1) + 10`, `NEXT VALUE FOR S * 2`, two draws in one item, a
   draw beside a subquery - was refused at prepare (only a bare draw was

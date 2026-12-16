@@ -58878,6 +58878,21 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, S
     .unwrap_or_default()
 }
 
+/// [note_plan_text] where the request ASKS for a plan
+/// (`isc_info_sql_get_plan`, `isc_info_sql_explain_plan`), and an empty
+/// one otherwise: the line costs catalog walks (an index's name, its
+/// constraint), which were a third of a key lookup's prepare that never
+/// read it. Each request that does ask builds it again for its own
+/// statement, so nothing reads a line another statement left.
+fn note_plan_text_for(items: &[u8], plan: &Plan, db: &Option<Database>, sql: &str) {
+    if items.iter().any(|i| matches!(*i, 22 | 26)) {
+        note_plan_text(plan, db, sql);
+    } else {
+        PLAN_TEXT.with(|p| p.borrow_mut().clear());
+        EXPLAIN_TEXT.with(|p| p.borrow_mut().clear());
+    }
+}
+
 /// Leave the statement's plan line where the info builders read it.
 fn note_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) {
     let (t, e) = legacy_plan_text(plan, db, sql);
@@ -143434,7 +143449,7 @@ fn after_auth(
                 {
                     // SET GENERATOR / SET STATISTICS - DDL that begins with
                     // SET, so it is not caught by the DDL/DML verb list
-                    note_plan_text(&p, &database, &stmt_sql);
+                    note_plan_text_for(&prep_items, &p, &database, &stmt_sql);
                     let describe =
                         answer_prepare(&prep_items, &p, &ps, att_cs, stmt_for_update(&stmt_sql));
                     plan = p;
@@ -143555,7 +143570,7 @@ fn after_auth(
                         }
                         Some((p, ps)) => {
                             // DDL is not cached, so this pair is owned
-                            note_plan_text(&p, &database, &stmt_sql);
+                            note_plan_text_for(&prep_items, &p, &database, &stmt_sql);
                             let describe = answer_prepare(
                                 &prep_items,
                                 &p,
@@ -143805,7 +143820,7 @@ fn after_auth(
                         }
                         Some((p, ps)) => {
                             // adopted, not copied - both are already Rc
-                            note_plan_text(&p, &database, &client_sql);
+                            note_plan_text_for(&prep_items, &p, &database, &client_sql);
                             let describe = answer_prepare(
                                 &prep_items,
                                 &p,
@@ -143942,7 +143957,7 @@ fn after_auth(
                     } else {
                         plan = p;
                         stmt_params = ps;
-                        note_plan_text(&plan, &database, &stmt_sql);
+                        note_plan_text_for(&prep_items, &plan, &database, &stmt_sql);
                         let describe = answer_prepare(
                             &prep_items,
                             &*plan,
@@ -145064,7 +145079,7 @@ fn after_auth(
                 }
                 // `stmt_sql` is this HANDLE's text - [switch_stmt] restored
                 // it at the use_stmt! above, beside the plan
-                note_plan_text(&plan, &database, &stmt_sql);
+                note_plan_text_for(&items, &plan, &database, &stmt_sql);
                 let info = answer_info_sql(&items, &*plan, last_dml, stmt_for_update(&stmt_sql));
                 let mut w = W::default();
                 w.int(OP_RESPONSE).int(0).int(0).int(0).bytes(&info).int(0);
