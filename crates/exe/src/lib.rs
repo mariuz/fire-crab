@@ -6534,7 +6534,7 @@ struct Exec<'a> {
 /// [Exec::build_any_probe].
 struct AnyProbe {
     outer_key: Expr,
-    table: std::collections::HashMap<String, Vec<usize>>,
+    table: std::collections::HashMap<HKey, Vec<usize>>,
     /// the one kind ([hash_key]'s first character) every key is of
     kind: char,
     /// a row whose key is NULL was seen (it is in no bucket)
@@ -7557,7 +7557,7 @@ impl<'a> Exec<'a> {
                             let mut next = Vec::new();
                             match probe {
                                 Some((left_key, right_key)) if !acc_ctx.is_empty() => {
-                                    let mut table: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+                                    let mut table: std::collections::HashMap<HKey, Vec<usize>> = std::collections::HashMap::new();
                                     let mut hashable = true;
                                     for (i, sb) in side.iter().enumerate() {
                                         let v = self.with_binding(sb, |ex| ex.eval(&right_key))?;
@@ -7572,12 +7572,12 @@ impl<'a> Exec<'a> {
                                     // unorderable pair, which the nested loop
                                     // turns into a failed run - so it falls back
                                     let kinds: std::collections::HashSet<char> =
-                                        table.keys().filter_map(|k| k.chars().next()).collect();
+                                        table.keys().map(|k| k.kind()).collect();
                                     if hashable {
                                         for b in &acc {
                                             let v = self.with_binding(b, |ex| ex.eval(&left_key))?;
                                             match hash_key(&v) {
-                                                Some(Some(k)) if !kinds.is_empty() && !kinds.contains(&k.chars().next().unwrap_or(' ')) => {
+                                                Some(Some(k)) if !kinds.is_empty() && !kinds.contains(&k.kind()) => {
                                                     hashable = false;
                                                     break;
                                                 }
@@ -10444,7 +10444,7 @@ impl<'a> Exec<'a> {
         let v = self.eval(&probe.outer_key)?;
         match hash_key(&v) {
             Some(None) => Ok(Some(false)), // NULL equals nothing
-            Some(Some(k)) if k.chars().next() == Some(probe.kind) => {
+            Some(Some(k)) if k.kind() == probe.kind => {
                 if let Some(ix) = probe.table.get(&k) {
                     for &i in ix {
                         if self.with_binding(&rows[i], |ex| ex.bool_eval(filter))? == Some(true) {
@@ -10478,7 +10478,7 @@ impl<'a> Exec<'a> {
         let Some((a_key, b_key)) = equi_key(on, &a_ctx, &b_ctx) else { return Ok(None) };
         let (drive_key, hash_key_expr, hashed) =
             if drive_right { (b_key, a_key, side_a) } else { (a_key, b_key, side_b) };
-        let mut table: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        let mut table: std::collections::HashMap<HKey, Vec<usize>> = std::collections::HashMap::new();
         for (i, sb) in hashed.iter().enumerate() {
             let v = self.with_binding(sb, |ex| ex.eval(&hash_key_expr))?;
             match hash_key(&v) {
@@ -10487,7 +10487,7 @@ impl<'a> Exec<'a> {
                 None => return Ok(None),
             }
         }
-        let kinds: std::collections::HashSet<char> = table.keys().filter_map(|k| k.chars().next()).collect();
+        let kinds: std::collections::HashSet<char> = table.keys().map(|k| k.kind()).collect();
         if kinds.len() > 1 {
             return Ok(None);
         }
@@ -10508,7 +10508,7 @@ impl<'a> Exec<'a> {
         Ok(match hash_key(&v) {
             Some(None) => &[],
             Some(Some(k)) => match p.kind {
-                Some(c) if k.chars().next() != Some(c) => all,
+                Some(c) if k.kind() != c => all,
                 _ => p.table.get(&k).map(|v| v.as_slice()).unwrap_or(&[]),
             },
             None => all,
@@ -10531,14 +10531,14 @@ impl<'a> Exec<'a> {
             return Ok(None); // a context number bound on both sides
         }
         let Some((outer_key, inner_key)) = equi_key(c, &outer, &inner) else { return Ok(None) };
-        let mut table: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        let mut table: std::collections::HashMap<HKey, Vec<usize>> = std::collections::HashMap::new();
         let mut kind: Option<char> = None;
         let mut nulls = false;
         for (i, row) in rows.iter().enumerate() {
             let v = self.with_binding(row, |ex| ex.eval(&inner_key))?;
             match hash_key(&v) {
                 Some(Some(k)) => {
-                    let Some(ch) = k.chars().next() else { return Ok(None) };
+                    let ch = k.kind();
                     if *kind.get_or_insert(ch) != ch {
                         return Ok(None);
                     }
@@ -10645,7 +10645,7 @@ impl<'a> Exec<'a> {
             // their hash texts while every one is of ONE kind ([hash_key];
             // None once a value is not, and the walk over `seen` decides)
             #[allow(clippy::type_complexity)]
-            CountDistinct(Vec<Value>, Option<(std::collections::HashSet<String>, Option<char>)>),
+            CountDistinct(Vec<Value>, Option<(std::collections::HashSet<HKey>, Option<char>)>),
             // exact folds carry (raw, scale) at the SOURCE's scale, so a
             // SUM over DECIMAL(12,2) stays a scale-2 number (probed on
             // the employee sample: SUB_TOT_BUDGET's SUM(budget) is
@@ -10725,7 +10725,7 @@ impl<'a> Exec<'a> {
         // the hash does not canonicalise, falls back to comparing with
         // every group in turn. That walk was most of a 100-group GROUP BY.
         #[allow(clippy::type_complexity)]
-        let mut by_hash: Option<std::collections::HashMap<Vec<Option<String>>, usize>> = Some(Default::default());
+        let mut by_hash: Option<std::collections::HashMap<Vec<Option<HKey>>, usize>> = Some(Default::default());
         let mut kinds: Vec<Option<char>> = vec![None; agg.group_by.len()];
         for binding in source_bindings {
             let depth = self.frames.len();
@@ -10754,12 +10754,12 @@ impl<'a> Exec<'a> {
             if keys.iter().any(|k| matches!(k, Value::TimeTz(..) | Value::TimestampTz(..))) {
                 return Err("GROUP BY a WITH TIME ZONE key unconverted".into());
             }
-            let hashed: Option<Vec<Option<String>>> = by_hash.as_ref().and_then(|_| {
+            let hashed: Option<Vec<Option<HKey>>> = by_hash.as_ref().and_then(|_| {
                 keys.iter()
                     .zip(kinds.iter_mut())
                     .map(|(k, kind)| {
                         let h = hash_key(k)?;
-                        if let Some(c) = h.as_ref().and_then(|t| t.chars().next()) {
+                        if let Some(c) = h.as_ref().map(|t| t.kind()) {
                             match kind {
                                 None => *kind = Some(c),
                                 Some(p) if *p == c => {}
@@ -10967,8 +10967,8 @@ impl<'a> Exec<'a> {
                         if let (Some(v), Some((set, kind))) = (op.as_ref(), ix.as_mut()) {
                             match hash_key(v) {
                                 Some(None) => known = Some(true), // NULL: not counted
-                                Some(Some(t)) if kind.is_none_or(|k| t.starts_with(k)) => {
-                                    *kind = t.chars().next();
+                                Some(Some(t)) if kind.is_none_or(|k| t.kind() == k) => {
+                                    *kind = Some(t.kind());
                                     if set.insert(t) {
                                         seen.push(v.clone());
                                     }
@@ -12236,7 +12236,7 @@ impl<'a> Exec<'a> {
                             // NULL equals nothing: every comparison is
                             // unknown, and the fold answers false
                             Some(None) => return Ok(Some(false)),
-                            Some(Some(k)) if k.chars().next() == Some(probe.kind) => {
+                            Some(Some(k)) if Some(k.kind()) == Some(probe.kind) => {
                                 if let (Some(ix), Some(c)) = (probe.table.get(&k), comparison) {
                                     for &i in ix {
                                         if self.with_binding(&rows[i], |ex| ex.bool_eval(c))? == Some(true) {
@@ -12270,7 +12270,7 @@ impl<'a> Exec<'a> {
                                 let v = self.eval(&probe.outer_key)?;
                                 match hash_key(&v) {
                                     Some(None) => return Ok(Some(false)),
-                                    Some(Some(k)) if k.chars().next() == Some(probe.kind) => {
+                                    Some(Some(k)) if Some(k.kind()) == Some(probe.kind) => {
                                         return Ok(Some(!probe.nulls && !probe.table.contains_key(&k)));
                                     }
                                     _ => {}
@@ -12545,7 +12545,7 @@ fn expr_contexts(e: &Expr, out: &mut Vec<u8>) -> Option<()> {
 /// An outer join step's probe: see [Exec::outer_probe].
 struct OuterProbe {
     drive_key: Expr,
-    table: std::collections::HashMap<String, Vec<usize>>,
+    table: std::collections::HashMap<HKey, Vec<usize>>,
     kind: Option<char>,
 }
 
@@ -12583,7 +12583,7 @@ fn equi_key(on: &Bool, left: &[u8], right: &[u8]) -> Option<(Expr, Expr)> {
 /// (the step then falls back to the nested loop). Exact numerics reduce to
 /// their shortest (raw, scale) so 2 and 2.00 meet; text drops its trailing
 /// blanks, as the comparison does.
-fn hash_key(v: &Value) -> Option<Option<String>> {
+fn hash_key(v: &Value) -> Option<Option<HKey>> {
     Some(Some(match v {
         Value::Null => return Some(None),
         Value::Int(_) | Value::Scaled(..) | Value::Int128(..) => {
@@ -12595,18 +12595,48 @@ fn hash_key(v: &Value) -> Option<Option<String>> {
             if r == 0 {
                 s = 0;
             }
-            format!("n{}e{}", r, s)
+            HKey::Num(r, s)
         }
-        Value::Text(t) => format!("t{}", t.trim_end_matches(' ')),
-        Value::Date(d) => format!("d{}", d),
-        Value::Time(t) => format!("m{}", t),
-        Value::Timestamp(d, t) => format!("s{}:{}", d, t),
+        Value::Text(t) => HKey::Text(t.trim_end_matches(' ').to_string()),
+        Value::Date(d) => HKey::Date(*d),
+        Value::Time(t) => HKey::Time(*t),
+        Value::Timestamp(d, t) => HKey::Stamp(*d, *t),
         // zoned keys hash by UTC instant, the equality value_cmp uses - the
         // zone spelling is not part of the key, so +02:00 meets UTC
-        Value::TimeTz(t, _) => format!("z{}", t),
-        Value::TimestampTz(d, t, _) => format!("Z{}:{}", d, t),
+        Value::TimeTz(t, _) => HKey::TimeTz(*t),
+        Value::TimestampTz(d, t, _) => HKey::StampTz(*d, *t),
         _ => return None,
     }))
+}
+
+/// [hash_key]'s key: the canonical value itself, where it was a
+/// formatted string - one allocation and a format per probe, which was a
+/// third of a correlated EXISTS's time. Each kind keeps its own variant,
+/// so no two kinds meet (the string's prefix letter did the same).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum HKey {
+    Num(i128, i8),
+    Text(String),
+    Date(i32),
+    Time(u32),
+    Stamp(i32, u32),
+    TimeTz(u32),
+    StampTz(i32, u32),
+}
+
+impl HKey {
+    /// the kind letter the string key began with
+    fn kind(&self) -> char {
+        match self {
+            HKey::Num(..) => 'n',
+            HKey::Text(_) => 't',
+            HKey::Date(_) => 'd',
+            HKey::Time(_) => 'm',
+            HKey::Stamp(..) => 's',
+            HKey::TimeTz(_) => 'z',
+            HKey::StampTz(..) => 'Z',
+        }
+    }
 }
 
 /// A relation's formats: RDB$FORMATS' for a user relation, the built-in

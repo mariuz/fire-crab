@@ -261,6 +261,15 @@ What it takes to make it a workflow, in the order to do it:
             over `POWER(I + 1, 0.5)` / `MOD(I, 3) / 3.0` refuses; `MOD(I, 2) || '/' || ROUND(N * I, 0)`
             with N NUMERIC(9,2) concatenates 8.00 (the engine 8); `ABS(I) + (SELECT V FROM T WHERE ID =
             :I)` in a body refuses
+      - [ ] a body's `SELECT .. WHERE K = :I INTO ..` is planned per step with the value as a literal
+            (60 us a step, the engine 3.6). Binding it as `CAST(? AS INTEGER)` was tried: the plan
+            LOSES ITS INDEX - `choose_index` runs at prepare and takes no parameters - and the
+            200-lookup loop went 12 ms to 1198. It wants a key the interpreter's index access reads
+            at execute, or the BLR route (`exe_select`) with its compiled procedure cached per text
+            (it recompiles per call today, about 0.5 ms)
+      - [ ] correlated EXISTS is still 5x: the executor materialises the inner relation's rows
+            whole (20000 `Vec<Value>`s built and dropped, a third of the time in malloc/free)
+            where the engine probes the index per outer row
       - [ ] a BARE `?` as a built-in function's argument (`SELECT MOD(?, 7) ..`) is refused; the engine
             types it from the function (3 for [10]). `CAST(? AS T)` as the argument is converted
       - [x] `x IN (SELECT ...)` over an invariant set is a hash probe (81 ms -> 30, engine 6). What is

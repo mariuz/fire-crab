@@ -71,6 +71,16 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `RDB$INDICES` and the constraints for the index names it prints - a
   third of a key lookup. Primary key lookup 1.2 ms to 0.7, a secondary
   index lookup 2.3 to 0.7 (the engine 0.3).
+- **A HASH KEY IS THE VALUE, NOT A STRING.** The executor's semi-join,
+  `= ANY` probe, outer-join probe, GROUP BY index and COUNT(DISTINCT)
+  set keyed every value as a formatted string (`n42e0`) - an allocation
+  and a format per row, a third of a correlated EXISTS's time. The key
+  is now an enum of the canonical value (`HKey`), each kind its own
+  variant, so no two kinds meet: correlated EXISTS 19.6 ms to 16.3, the
+  answers unchanged.
+- A body value that keeps the literal route is remembered as such:
+  `eval_raw_scalar_bound` no longer plans a refused text again at every
+  step.
 - **A BODY'S VALUE IS PLANNED ONCE, ITS VARIABLES BOUND.** A PSQL value
   the body's arithmetic cannot hold (a built-in function, a CASE) was
   planned as text at every evaluation with the variables written in as

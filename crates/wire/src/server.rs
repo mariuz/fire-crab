@@ -129746,8 +129746,8 @@ fn exec_psql_stmt_inner(
         // (so an empty result still refuses a mismatched list, the
         // -313 the engine raises at prepare).
         TrigStmt::SelectInto { sql, into, binds, src_off, .. } => {
-            let sql = subst_body_query(sql, binds, f).ok_or(PsqlStop::Unsupported)?;
             let dests: Vec<Option<CastTarget>> = into.iter().map(|n| f.types.get(*n as usize).copied().flatten()).collect();
+            let sql = subst_body_query(sql, binds, f).ok_or(PsqlStop::Unsupported)?;
             let (plan, calls) = psql_plan_into(&sql, db, &dests)?;
             // A PLAN THAT PROJECTS NOTHING IS A MISREAD, not a count: no
             // SELECT has zero columns, and `SELECT R FROM PY((-2) - 1)`
@@ -130882,10 +130882,13 @@ fn eval_raw_scalar_to(
 
 thread_local! {
     /// [eval_raw_scalar_bound]'s plans, by (schema generation, attachment
-    /// set, the destination's fold, the parameterised text)
+    /// set, the destination's fold, the parameterised text). None
+    /// remembers a text that keeps the literal route, so a refusal is not
+    /// planned again at every step.
     #[allow(clippy::type_complexity)]
-    static BOUND_SCALARS: std::cell::RefCell<std::collections::HashMap<(u64, u8, String, String), std::rc::Rc<Plan>>> =
+    static BOUND_SCALARS: std::cell::RefCell<std::collections::HashMap<(u64, u8, String, String), Option<std::rc::Rc<Plan>>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+
 }
 
 /// A BODY'S VALUE PLANNED ONCE, ITS VARIABLES BOUND. [eval_raw_scalar_to]
@@ -130923,8 +130926,52 @@ fn eval_raw_scalar_bound(
     if f.cast_cs.is_some_and(|c| c != att) {
         return None;
     }
-    // the text with every `:var` a typed parameter, and the values in
-    // the order the marks are written
+    let (out, args) = bound_body_text(text, binds, f)?;
+    let gen = db.as_ref().map_or(0, |d| d.meta.generation());
+    let key = (gen, att, format!("{:?}", dest), out);
+    let cached = BOUND_SCALARS.with(|m| m.borrow().get(&key).cloned());
+    let plan = match cached {
+        Some(p) => p?,
+        None => {
+            let sql = format!("SELECT {} FROM RDB$DATABASE", key.3);
+            // what the plan read is asked of THIS plan alone, and the
+            // flag of whatever is being planned around it is kept
+            let outer_read = took_plan_read_rows();
+            let planned = psql_plan_params(&sql, db, &[dest], args.len());
+            let read = took_plan_read_rows();
+            if outer_read {
+                note_plan_read_rows();
+            }
+            let plan = planned.filter(|(_, calls)| !read && calls.is_empty()).map(|(p, _)| std::rc::Rc::new(p));
+            BOUND_SCALARS.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 512 {
+                    m.clear();
+                }
+                m.insert(key, plan.clone());
+            });
+            plan?
+        }
+    };
+    let bound = if plan_has_proj_param(&plan) { bind_plan_params(&plan, &args)? } else { (*plan).clone() };
+    let cs = plan_out_cs(&bound).first().copied().flatten();
+    // a RAISE is the body's error; a step this plan cannot answer is the
+    // literal route's to answer, not a refusal of the body
+    let rows = match psql_rows(&bound, &[], db, ctx) {
+        Ok(r) => r,
+        Err(PsqlStop::Unsupported) => return None,
+        Err(e) => return Some(Err(e)),
+    };
+    let v = rows.into_iter().next().and_then(|mut r| (!r.is_empty()).then(|| r.swap_remove(0)))?;
+    Some(Ok((v, cs)))
+}
+
+/// A body text with every `:var` a typed parameter - `CAST(? AS
+/// SMALLINT|INTEGER|BIGINT)` - and the values in the order the marks
+/// are written, for [eval_raw_scalar_bound].
+/// None unless every variable read is a declared integer holding an
+/// integer or NULL: any other kind keeps the literal route.
+fn bound_body_text(text: &str, binds: &[(String, u16)], f: &PsqlFrame) -> Option<(String, Vec<WireParam>)> {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 24 * binds.len());
     let mut args: Vec<WireParam> = Vec::new();
@@ -130958,47 +131005,7 @@ fn eval_raw_scalar_bound(
             i += 1;
         }
     }
-    let gen = db.as_ref().map_or(0, |d| d.meta.generation());
-    let key = (gen, att, format!("{:?}", dest), out);
-    let cached = BOUND_SCALARS.with(|m| m.borrow().get(&key).cloned());
-    let plan = match cached {
-        Some(p) => p,
-        None => {
-            let sql = format!("SELECT {} FROM RDB$DATABASE", key.3);
-            // what the plan read is asked of THIS plan alone, and the
-            // flag of whatever is being planned around it is kept
-            let outer_read = took_plan_read_rows();
-            let planned = psql_plan_params(&sql, db, dest, args.len());
-            let read = took_plan_read_rows();
-            if outer_read {
-                note_plan_read_rows();
-            }
-            let (plan, calls) = planned?;
-            if read || !calls.is_empty() {
-                return None;
-            }
-            let plan = std::rc::Rc::new(plan);
-            BOUND_SCALARS.with(|m| {
-                let mut m = m.borrow_mut();
-                if m.len() >= 512 {
-                    m.clear();
-                }
-                m.insert(key, plan.clone());
-            });
-            plan
-        }
-    };
-    let bound = if plan_has_proj_param(&plan) { bind_plan_params(&plan, &args)? } else { (*plan).clone() };
-    let cs = plan_out_cs(&bound).first().copied().flatten();
-    // a RAISE is the body's error; a step this plan cannot answer is the
-    // literal route's to answer, not a refusal of the body
-    let rows = match psql_rows(&bound, &[], db, ctx) {
-        Ok(r) => r,
-        Err(PsqlStop::Unsupported) => return None,
-        Err(e) => return Some(Err(e)),
-    };
-    let v = rows.into_iter().next().and_then(|mut r| (!r.is_empty()).then(|| r.swap_remove(0)))?;
-    Some(Ok((v, cs)))
+    Some((out, args))
 }
 
 /// [psql_plan_into] for a text whose `?` marks are the body's variables
@@ -131008,37 +131015,32 @@ fn eval_raw_scalar_bound(
 fn psql_plan_params(
     sql: &str,
     db: &Option<Database>,
-    dest: Option<CastTarget>,
+    dests: &[Option<CastTarget>],
     marks: usize,
 ) -> Option<(Plan, Vec<FnCall>)> {
     let outer = FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     let outer_refusal = PREPARE_REFUSAL.with(|r| r.borrow_mut().take());
     let mut sink: Vec<Option<Descriptor>> = Vec::new();
-    if let Some(t @ (CastTarget::DecFloat { .. } | CastTarget::Numeric { bytes: 16, .. })) = dest {
+    // each item's fold by its destination, as [psql_plan_into] posts it
+    if dests.iter().any(Option::is_some) {
         if let Some(Proj::Items(items)) = split_query(sql).and_then(|(p, ..)| parse_projection(p)) {
-            if let Some(it) = items.first() {
-                let raw = match it {
-                    SelItem::Col(c, _) => Some(RawExpr::Col(c.clone())),
-                    SelItem::Expr(raw, ..) => Some(raw.clone()),
-                    _ => None,
-                };
-                if let Some(raw) = raw {
-                    PENDING_ITEM_FOLDS.with(|p| *p.borrow_mut() = Some(vec![(raw, ItemFold::To(t))]));
-                }
-            }
-        }
-    } else if dest.is_some() {
-        if let Some(Proj::Items(items)) = split_query(sql).and_then(|(p, ..)| parse_projection(p)) {
-            if let Some(it) = items.first() {
-                let raw = match it {
-                    SelItem::Col(c, _) => Some(RawExpr::Col(c.clone())),
-                    SelItem::Expr(raw, ..) => Some(raw.clone()),
-                    _ => None,
-                };
-                if let Some(raw) = raw {
-                    PENDING_ITEM_FOLDS.with(|p| *p.borrow_mut() = Some(vec![(raw, ItemFold::Runtime)]));
-                }
-            }
+            let folds: Vec<(RawExpr, ItemFold)> = items
+                .iter()
+                .zip(dests)
+                .filter_map(|(it, d)| {
+                    let raw = match it {
+                        SelItem::Col(c, _) => RawExpr::Col(c.clone()),
+                        SelItem::Expr(raw, ..) => raw.clone(),
+                        _ => return None,
+                    };
+                    let fold = match (*d)? {
+                        t @ (CastTarget::DecFloat { .. } | CastTarget::Numeric { bytes: 16, .. }) => ItemFold::To(t),
+                        _ => ItemFold::Runtime,
+                    };
+                    Some((raw, fold))
+                })
+                .collect();
+            PENDING_ITEM_FOLDS.with(|p| *p.borrow_mut() = Some(folds));
         }
     }
     let plan = plan_query_inner(sql, db, &mut sink);
