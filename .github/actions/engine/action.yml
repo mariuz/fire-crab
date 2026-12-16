@@ -30,7 +30,9 @@ runs:
     - name: What the engine links and the gates use
       shell: bash
       run: |
-        sudo apt-get update -qq
+        # a runner's third-party package lists fail now and then (a 403 from
+        # one of them failed a whole run); what is installed here is Ubuntu's
+        sudo apt-get update -qq || true
         sudo apt-get install -y -qq libicu-dev libncurses-dev libedit-dev zlib1g-dev >/dev/null
 
     - name: Build the engine (first run only, about half an hour)
