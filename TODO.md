@@ -177,6 +177,20 @@ What it takes to make it a workflow, in the order to do it:
 - [ ] 6. ON A PULL REQUEST, A SLICE: the directories that are nearly whole (pick them from step 2's
       per-directory table) as a ten-minute job beside the quick tier, with the same baseline rule.
 
+### The actions, what they have shown (2026-12-16)
+
+- [ ] `the_engines_executor_against_the_rust_executor_on_one_request` (crates/cxx, engine linked) FAILED ONCE
+      on a runner ("the executors differ") and passed on the runs before and after it, and here. The log of
+      that run kept only the test's name; `ci.yml` prints a failing test's output now. Unexplained until
+      it happens again.
+- [ ] THE RUN THAT BUILDS THE ENGINE (a cache miss) had the engine refuse logins at random through the
+      sweep ("Your user name and password are not defined", 46 times, 80 gates red or timed out); every
+      run on the cached engine since is clean. `firebird.log` is kept as an artifact for the next one.
+- [ ] THE BENCHMARK'S FIRST FIGURES (median of three on a runner): 5.5x the engine's time as a geometric
+      mean; an EXECUTE BLOCK loop 123x and 50x, a single-row lookup 19x to 29x, scans and aggregates 2x
+      to 5x; `INSERT one row + COMMIT` fails. The per-statement cost of a round trip is the first thing
+      to look at - `SELECT 1 FROM RDB$DATABASE` is 5 ms here and 0.3 ms there.
+
 ## Decisions waiting for an owner
 
 - [ ] **Which engine build is the reference?** Item 2 of the roadmap says LI-T6.0.0.2182 and that is what
