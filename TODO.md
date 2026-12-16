@@ -28,7 +28,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         (2026-12-12). Left: the same behind a view or a derived table;
   - [x] a `BEFORE UPDATE` trigger that moves a referenced key bypassed the FK check and its action (an orphan)
         - `qa/serve-real-fktrigkey.sh` (2026-12-12);
-  - [ ] a failing DML with `GEN_ID` in its WHERE draws the whole table's values (the engine: up to the failing row);
+  - [ ] `GEN_ID` in a WHERE is REFUSED in SELECT, UPDATE and DELETE alike (re-measured 2026-12-16 - no longer the
+        whole-table draw recorded 2026-12-12): the engine draws per row in scan order and keeps the draws when a
+        later row fails (`UPDATE .. WHERE GEN_ID(G, 1) > 0 AND 100 / V > 0` over 4 rows with V = 0 second: 22012,
+        the generator at 2);
   - [x] over-acceptances in DDL: a duplicate key set on `ALTER TABLE ADD CONSTRAINT` and a reserved word as a
         constraint's name (`CONSTRAINT CONSTRAINT CHECK`) - `qa/serve-real-ddlkeyset.sh` (2026-12-16).
         (`DEFAULT 'abc'` on an INTEGER is NOT one: the engine creates the table too.)

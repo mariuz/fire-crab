@@ -507,7 +507,7 @@ bare '11 REFUSED BARE: a TIMESTAMP with an offset' 'INSERT INTO TT (TSP) VALUES 
 bare '11 REFUSED BARE: a TIMESTAMP with a region' 'INSERT INTO TT (TSP) VALUES ('\''2020-01-01 10:00 Europe/Paris'\''); ROLLBACK;' ''
 bare '11 REFUSED BARE: a TIMESTAMP with a negative offset' 'INSERT INTO TT (TSP) VALUES ('\''2020-01-01 -03:00'\''); ROLLBACK;' ''
 bare '11 REFUSED BARE: '\''0e999'\'' into an INTEGER stores 0' 'INSERT INTO TT (I) VALUES ('\''0e999'\''); ROLLBACK;' ''
-bare '11 REFUSED BARE: '\''snan'\'' into a DECFLOAT stores sNaN' 'INSERT INTO TT (DC) VALUES ('\''snan'\''); ROLLBACK;' ''
+pin '11 answered (2026-12-16, qa/serve-real-dfspecial.sh): '\''snan'\'' into a DECFLOAT stores sNaN' 'INSERT INTO TT (DC) VALUES ('\''snan'\''); ROLLBACK;' ''
 bare '11 REFUSED BARE (22009 region AM): a TIME with AM' 'INSERT INTO TT (TM) VALUES ('\''10:00 AM'\''); ROLLBACK;' 'Statement failed, SQLSTATE = 22009|Invalid time zone region: AM'
 bare '11 REFUSED BARE (22009 region .00): a TIME with dots' 'INSERT INTO TT (TM) VALUES ('\''10.00.00'\''); ROLLBACK;' 'Statement failed, SQLSTATE = 22009|Invalid time zone region: .00'
 bare '11 REFUSED BARE (22009 offset): a date into a TIME' 'INSERT INTO TT (TM) VALUES ('\''2020-13-01'\''); ROLLBACK;' 'Statement failed, SQLSTATE = 22009|Invalid time zone offset: -13-01 - must use format +/-hours:minutes and be between -14:00 and +14:00'
