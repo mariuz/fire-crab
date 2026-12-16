@@ -133756,6 +133756,29 @@ fn union_serves_unmoved(p: &Plan) -> bool {
     }
 }
 
+/// A text [exe_select] could serve at all: a SELECT, one statement.
+fn route_shaped_select(sql: &str) -> bool {
+    let text = sql.trim().trim_end_matches(';').trim();
+    text.get(..6).is_some_and(|k| k.eq_ignore_ascii_case("SELECT")) && !mask_literals(text).contains(';')
+}
+
+/// May a plan that read rows stand in as a TEMPLATE for later prepares of
+/// its text ([stmc::DbStatements::plan_or_template])? Not a refusal, and
+/// not a plan over a selectable procedure: those are served from the plan
+/// itself, never by [exe_select].
+fn plan_templatable(p: &Plan) -> bool {
+    !matches!(p, Plan::Refused | Plan::RefusedEval(_)) && !plan_has_procselect(p)
+}
+
+/// A TEMPLATE planned again: the interpreter is about to read the plan's
+/// folded rows, which are an earlier prepare's.
+fn replan_template(sql: &str, database: &Option<Database>) -> std::rc::Rc<Plan> {
+    clear_plan_read_rows();
+    let (p, _) = plan_query(sql, database);
+    clear_plan_read_rows();
+    std::rc::Rc::new(p)
+}
+
 /// A SELECT SERVED BY THE BLR PATH - SQL -> fire-crab-dsql's BLR ->
 /// fire-crab-exe's record sources -> rows - instead of this crate's
 /// interpreter: item 3 of docs/full-conversion-plan.md, moving SQL
@@ -142605,6 +142628,10 @@ fn after_auth(
     // re-prepares every statement text, which is why no gate did.
     let mut prepared_plans: std::collections::HashMap<i32, std::rc::Rc<Plan>> =
         std::collections::HashMap::new();
+    // the handles whose plan is a TEMPLATE ([stmc::DbStatements::
+    // plan_or_template]): right for the describe and the BLR route,
+    // planned again before the interpreter reads it ([replan_template])
+    let mut stale_plans: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut bound_args: Vec<WireParam> = Vec::new();
     let mut last_dml = (0i32, 0i32, 0i32); // (inserted, updated, deleted)
     // The five locals above are the LIVE statement's working set;
@@ -143234,6 +143261,7 @@ fn after_auth(
                 // the recorded plan is stale: the next execute must record
                 // the NEW one rather than restore the old
                 prepared_plans.remove(&h);
+                stale_plans.remove(&h);
                 // a warning the previous prepare posted and never sent
                 // (it failed) must not ride this one's response
                 PREPARE_WARNINGS.with(|p| p.borrow_mut().clear());
@@ -143770,10 +143798,13 @@ fn after_auth(
                     // planner that would have taken the flag
                     SEMANTIC_SCAN_ARMED.with(|a| a.set(true));
                     LEX_USER_FNS.with(|a| a.set(calls_fn));
-                    let (p, ps) = timed("plan(select)", || match database.as_ref() {
+                    // A PLAN THAT READ ROWS IS KEPT AS A TEMPLATE where the
+                    // BLR route may serve the text ([replan_template])
+                    let templ_ok = row_window.is_none() && route_shaped_select(&stmt_sql);
+                    let (p, ps, stale) = timed("plan(select)", || match database.as_ref() {
                         Some(db) if !calls_fn => db
                             .stmts
-                            .plan_if(
+                            .plan_or_template(
                                 gen,
                                 &stmt_sql,
                                 || {
@@ -143781,13 +143812,17 @@ fn after_auth(
                                     Some(plan_query(&stmt_sql, &database))
                                 },
                                 || plan_cacheable(),
+                                |p| templ_ok && plan_templatable(p),
                             )
                             .expect("the planner answers every text"),
                         _ => {
                             let (p, ps) = plan_query(&stmt_sql, &database);
-                            (std::rc::Rc::new(p), std::rc::Rc::new(ps))
+                            (std::rc::Rc::new(p), std::rc::Rc::new(ps), false)
                         }
                     });
+                    if stale {
+                        stale_plans.insert(cur_stmt);
+                    }
                     SEMANTIC_SCAN_ARMED.with(|a| a.set(false));
                     LEX_USER_FNS.with(|a| a.set(false));
                     fn_calls = std::rc::Rc::new(FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut())));
@@ -144700,6 +144735,21 @@ fn after_auth(
                 } else if let Some(p) = (!plan_has_procselect(&plan))
                     .then(|| exe_select(&plan, &stmt_sql, &database, &bound_args, &stmt_params))
                     .flatten()
+                    .or_else(|| {
+                        // the route declined a TEMPLATE: the interpreter
+                        // below reads the plan's own rows, so it is
+                        // planned now, and its parameters bound again
+                        if stale_plans.remove(&cur_stmt) {
+                            plan = replan_template(&stmt_sql, &database);
+                            prepared_plans.insert(cur_stmt, plan.clone());
+                            if plan_has_proj_param(&plan) {
+                                if let Some(p) = bind_plan_params(&plan, &bound_args) {
+                                    plan = std::rc::Rc::new(p);
+                                }
+                            }
+                        }
+                        None
+                    })
                 {
                     // THE BLR PATH SERVES IT ([exe_select], FC_EXEC_SELECT)
                     plan = std::rc::Rc::new(p);
@@ -145993,6 +146043,7 @@ fn after_auth(
                 if how == 2 {
                     stmts.remove(&h);
                     prepared_plans.remove(&h);
+                    stale_plans.remove(&h);
                     if h == cur_stmt {
                         stmt_sql.clear();
                         plan = std::rc::Rc::new(Plan::Scalar(ScalarVal::Fixed(Some(FIXED_ANSWER)), "CONSTANT".to_string(), None, ScalarTy::int64()));
@@ -147343,6 +147394,12 @@ fn after_auth(
                     None => {
                         prepared_plans.insert(h, plan.clone());
                     }
+                }
+                // this arm never takes the BLR route: a template is
+                // planned again before anything reads it
+                if stale_plans.remove(&h) {
+                    plan = replan_template(&stmt_sql, &database);
+                    prepared_plans.insert(h, plan.clone());
                 }
                 let op_tr = read_int(&mut s, &mut dec)?;
                 let in_blr = read_wire_bytes(&mut s, &mut dec)?; // input blr

@@ -4152,203 +4152,252 @@ struct SortFields {
 /// descended into (a correlated EXISTS references the outer streams);
 /// each sort site keeps only its own frames' contexts.
 fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
-    struct W {
-        out: SortFields,
-    }
-    impl W {
-        fn field(&mut self, c: u8, name: &str) {
-            self.out.names.entry(c).or_default().insert(name.to_ascii_uppercase());
-        }
-        fn fid(&mut self, c: u8, slot: u16) {
-            self.out.slots.entry(c).or_default().insert(slot);
-        }
-        fn expr(&mut self, e: &Expr) {
-            match e {
-                Expr::Field(c, n) => self.field(*c, n),
-                Expr::Fid(c, s) => self.fid(*c, *s),
-                Expr::Arith(_, a, b) => {
-                    self.expr(a);
-                    self.expr(b);
-                }
-                Expr::Negate(a)
-                | Expr::CaseMap(_, a)
-                | Expr::StrLen(_, a)
-                | Expr::Trim(_, a)
-                | Expr::Cast(_, a) => self.expr(a),
-                Expr::AtTz(a, z) => {
-                    self.expr(a);
-                    if let Some(zz) = z {
-                        self.expr(zz);
-                    }
-                }
-                Expr::GenId(_, a) => {
-                    if let Some(x) = a {
-                        self.expr(x);
-                    }
-                }
-                Expr::Substr(a, b, c) => {
-                    self.expr(a);
-                    self.expr(b);
-                    self.expr(c);
-                }
-                Expr::Coalesce(v) | Expr::Function(_, _, v) | Expr::SysFn(_, v) => {
-                    v.iter().for_each(|x| self.expr(x));
-                }
-                Expr::Decode(a, c, r) => {
-                    self.expr(a);
-                    c.iter().for_each(|x| self.expr(x));
-                    r.iter().for_each(|x| self.expr(x));
-                }
-                Expr::ValueIf(c, a, b) => {
-                    self.boolean(c);
-                    self.expr(a);
-                    self.expr(b);
-                }
-                Expr::Via(r, a, b) => {
-                    self.rse(r);
-                    self.expr(a);
-                    self.expr(b);
-                }
-                Expr::BoolAsValue(b) => self.boolean(b),
-                Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::TriggerAction => {}
-            }
-        }
-        fn boolean(&mut self, b: &Bool) {
-            match b {
-                Bool::Cmp(_, x, y) | Bool::Like(x, y) | Bool::Starting(x, y) => {
-                    self.expr(x);
-                    self.expr(y);
-                }
-                Bool::And(x, y) | Bool::Or(x, y) => {
-                    self.boolean(x);
-                    self.boolean(y);
-                }
-                Bool::Not(x) => self.boolean(x),
-                Bool::Missing(x) => self.expr(x),
-                Bool::InList(x, v) => {
-                    self.expr(x);
-                    v.iter().for_each(|y| self.expr(y));
-                }
-                Bool::Between(x, lo, hi) => {
-                    self.expr(x);
-                    self.expr(lo);
-                    self.expr(hi);
-                }
-                Bool::Any(r) | Bool::UniqueRse(r) => self.rse(r),
-                Bool::Quantified { rse, .. } => self.rse(rse),
-            }
-        }
-        fn rse(&mut self, r: &Rse) {
-            self.stream(&r.stream);
-            if let Some(b) = &r.boolean {
-                self.boolean(b);
-            }
-            r.sort.iter().for_each(|k| self.expr(&k.expr));
-            r.project.iter().for_each(|x| self.expr(x));
-            for x in r.first.iter().chain(r.skip.iter()) {
-                self.expr(x);
-            }
-        }
-        fn stream(&mut self, s: &Stream) {
-            match s {
-                Stream::Relation { .. } => {}
-                Stream::Aggregate(a) => {
-                    self.rse(&a.source);
-                    a.group_by.iter().for_each(|x| self.expr(x));
-                    for (_, m) in &a.map {
-                        match m {
-                            MapItem::Agg(_, Some(x)) | MapItem::Value(x) => self.expr(x),
-                            MapItem::Fn(_, v) => v.iter().for_each(|x| self.expr(x)),
-                            MapItem::List { value, delim, order, .. } => {
-                                self.expr(value);
-                                self.expr(delim);
-                                order.iter().for_each(|k| self.expr(&k.expr));
-                            }
-                            MapItem::Hypo { args, order, .. } => {
-                                args.iter().for_each(|x| self.expr(x));
-                                order.iter().for_each(|k| self.expr(&k.expr));
-                            }
-                            MapItem::Agg(_, None) => {}
-                        }
-                    }
-                }
-                Stream::Join { streams, on, .. } => {
-                    for j in streams {
-                        match j {
-                            JoinSource::Rel(_) => {}
-                            JoinSource::Nested(n) => self.stream(n),
-                        }
-                    }
-                    if let Some(b) = on {
-                        self.boolean(b);
-                    }
-                }
-                Stream::Derived(r) => self.rse(r),
-                Stream::Union { branches, .. } => {
-                    for (r, m) in branches {
-                        self.rse(r);
-                        m.iter().for_each(|(_, x)| self.expr(x));
-                    }
-                }
-                Stream::Recurse { anchor, anchor_map, rec_boolean, rec_map, .. } => {
-                    self.rse(anchor);
-                    anchor_map.iter().chain(rec_map.iter()).for_each(|(_, x)| self.expr(x));
-                    if let Some(b) = rec_boolean {
-                        self.boolean(b);
-                    }
-                }
-                Stream::Window { source, windows } => {
-                    self.rse(source);
-                    for w in windows {
-                        w.partition.iter().for_each(|x| self.expr(x));
-                        w.order.iter().for_each(|k| self.expr(&k.expr));
-                        for (_, it) in &w.map {
-                            match it {
-                                WinItem::Agg(_, Some(x)) | WinItem::Value(x) => self.expr(x),
-                                WinItem::Fn(_, v) => v.iter().for_each(|x| self.expr(x)),
-                                WinItem::Agg(_, None) => {}
-                            }
-                        }
-                        if let Some(f) = &w.frame {
-                            for b in [&f.start, &f.end] {
-                                if let Some(v) = &b.value {
-                                    self.expr(v);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        fn stmt(&mut self, s: &Stmt) {
-            match s {
-                Stmt::Begin(v) => v.iter().for_each(|x| self.stmt(x)),
-                Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) => self.stmt(x),
-                Stmt::For(_, r, b) => {
-                    self.rse(r);
-                    self.stmt(b);
-                }
-                Stmt::Block(a, hs) => {
-                    self.stmt(a);
-                    hs.iter().for_each(|(_, h)| self.stmt(h));
-                }
-                Stmt::Assign(x, _) => self.expr(x),
-                Stmt::If(c, a, b) => {
-                    self.boolean(c);
-                    self.stmt(a);
-                    if let Some(x) = b {
-                        self.stmt(x);
-                    }
-                }
-                Stmt::Modify { sets, .. } | Stmt::Store { sets, .. } => sets.iter().for_each(|(x, _)| self.expr(x)),
-                Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::Erase { .. } | Stmt::CheckViolated | Stmt::InitVariable(_) => {}
-            }
-        }
-    }
-    let mut w = W { out: SortFields::default() };
+    let mut w = FieldWalker::default();
     w.rse(rse);
     w.stmt(body);
     w.out
+}
+
+/// The walk behind [collect_sort_fields] and [RequestNeeds]: every field
+/// a tree references, per context, and the contexts a MODIFY or ERASE
+/// writes through (whose whole record is the before image).
+#[derive(Default)]
+struct FieldWalker {
+    out: SortFields,
+    whole: std::collections::HashSet<u8>,
+    /// the names as the BLR spells them - `out` folds them for the sort
+    /// map, and a quoted `"a"` beside A is another field
+    exact: std::collections::HashMap<u8, std::collections::HashSet<String>>,
+}
+
+/// WHAT ONE REQUEST TREE READS OF EACH STREAM: the fields its
+/// expressions name, per context - the engine's csb_fields - and the
+/// contexts read whole (a MODIFY's or ERASE's, whose record is the
+/// before image the triggers, the constraints and the write itself
+/// take). A scan decodes only these ([Exec::wanted]). Contexts are
+/// numbered per request, so a trigger's tree, run inside the same
+/// [Exec], brings its own ([Exec::fire]).
+#[derive(Default)]
+struct RequestNeeds {
+    /// `names` exact, as [FieldWalker::exact]
+    fields: SortFields,
+    whole: std::collections::HashSet<u8>,
+    /// (context, relation) -> the field ids a scan decodes; None: all
+    #[allow(clippy::type_complexity)]
+    masks: std::cell::RefCell<std::collections::HashMap<(u8, String), Option<std::rc::Rc<Vec<bool>>>>>,
+}
+
+fn request_needs(body: &Stmt) -> std::rc::Rc<RequestNeeds> {
+    let mut w = FieldWalker::default();
+    w.stmt(body);
+    let fields = SortFields { names: w.exact, slots: w.out.slots };
+    std::rc::Rc::new(RequestNeeds { fields, whole: w.whole, masks: Default::default() })
+}
+
+/// `FC_EXE_DECODE_ALL=1` decodes every field of every scanned row, as
+/// before [RequestNeeds] - to tell a wrong NULL from its cause.
+fn decode_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var_os("FC_EXE_DECODE_ALL").is_some())
+}
+
+impl FieldWalker {
+    fn field(&mut self, c: u8, name: &str) {
+        self.exact.entry(c).or_default().insert(name.to_string());
+        self.out.names.entry(c).or_default().insert(name.to_ascii_uppercase());
+    }
+    fn fid(&mut self, c: u8, slot: u16) {
+        self.out.slots.entry(c).or_default().insert(slot);
+    }
+    fn expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Field(c, n) => self.field(*c, n),
+            Expr::Fid(c, s) => self.fid(*c, *s),
+            Expr::Arith(_, a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::Negate(a)
+            | Expr::CaseMap(_, a)
+            | Expr::StrLen(_, a)
+            | Expr::Trim(_, a)
+            | Expr::Cast(_, a) => self.expr(a),
+            Expr::AtTz(a, z) => {
+                self.expr(a);
+                if let Some(zz) = z {
+                    self.expr(zz);
+                }
+            }
+            Expr::GenId(_, a) => {
+                if let Some(x) = a {
+                    self.expr(x);
+                }
+            }
+            Expr::Substr(a, b, c) => {
+                self.expr(a);
+                self.expr(b);
+                self.expr(c);
+            }
+            Expr::Coalesce(v) | Expr::Function(_, _, v) | Expr::SysFn(_, v) => {
+                v.iter().for_each(|x| self.expr(x));
+            }
+            Expr::Decode(a, c, r) => {
+                self.expr(a);
+                c.iter().for_each(|x| self.expr(x));
+                r.iter().for_each(|x| self.expr(x));
+            }
+            Expr::ValueIf(c, a, b) => {
+                self.boolean(c);
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::Via(r, a, b) => {
+                self.rse(r);
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::BoolAsValue(b) => self.boolean(b),
+            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::TriggerAction => {}
+        }
+    }
+    fn boolean(&mut self, b: &Bool) {
+        match b {
+            Bool::Cmp(_, x, y) | Bool::Like(x, y) | Bool::Starting(x, y) => {
+                self.expr(x);
+                self.expr(y);
+            }
+            Bool::And(x, y) | Bool::Or(x, y) => {
+                self.boolean(x);
+                self.boolean(y);
+            }
+            Bool::Not(x) => self.boolean(x),
+            Bool::Missing(x) => self.expr(x),
+            Bool::InList(x, v) => {
+                self.expr(x);
+                v.iter().for_each(|y| self.expr(y));
+            }
+            Bool::Between(x, lo, hi) => {
+                self.expr(x);
+                self.expr(lo);
+                self.expr(hi);
+            }
+            Bool::Any(r) | Bool::UniqueRse(r) => self.rse(r),
+            Bool::Quantified { rse, .. } => self.rse(rse),
+        }
+    }
+    fn rse(&mut self, r: &Rse) {
+        self.stream(&r.stream);
+        if let Some(b) = &r.boolean {
+            self.boolean(b);
+        }
+        r.sort.iter().for_each(|k| self.expr(&k.expr));
+        r.project.iter().for_each(|x| self.expr(x));
+        for x in r.first.iter().chain(r.skip.iter()) {
+            self.expr(x);
+        }
+    }
+    fn stream(&mut self, s: &Stream) {
+        match s {
+            Stream::Relation { .. } => {}
+            Stream::Aggregate(a) => {
+                self.rse(&a.source);
+                a.group_by.iter().for_each(|x| self.expr(x));
+                for (_, m) in &a.map {
+                    match m {
+                        MapItem::Agg(_, Some(x)) | MapItem::Value(x) => self.expr(x),
+                        MapItem::Fn(_, v) => v.iter().for_each(|x| self.expr(x)),
+                        MapItem::List { value, delim, order, .. } => {
+                            self.expr(value);
+                            self.expr(delim);
+                            order.iter().for_each(|k| self.expr(&k.expr));
+                        }
+                        MapItem::Hypo { args, order, .. } => {
+                            args.iter().for_each(|x| self.expr(x));
+                            order.iter().for_each(|k| self.expr(&k.expr));
+                        }
+                        MapItem::Agg(_, None) => {}
+                    }
+                }
+            }
+            Stream::Join { streams, on, .. } => {
+                for j in streams {
+                    match j {
+                        JoinSource::Rel(_) => {}
+                        JoinSource::Nested(n) => self.stream(n),
+                    }
+                }
+                if let Some(b) = on {
+                    self.boolean(b);
+                }
+            }
+            Stream::Derived(r) => self.rse(r),
+            Stream::Union { branches, .. } => {
+                for (r, m) in branches {
+                    self.rse(r);
+                    m.iter().for_each(|(_, x)| self.expr(x));
+                }
+            }
+            Stream::Recurse { anchor, anchor_map, rec_boolean, rec_map, .. } => {
+                self.rse(anchor);
+                anchor_map.iter().chain(rec_map.iter()).for_each(|(_, x)| self.expr(x));
+                if let Some(b) = rec_boolean {
+                    self.boolean(b);
+                }
+            }
+            Stream::Window { source, windows } => {
+                self.rse(source);
+                for w in windows {
+                    w.partition.iter().for_each(|x| self.expr(x));
+                    w.order.iter().for_each(|k| self.expr(&k.expr));
+                    for (_, it) in &w.map {
+                        match it {
+                            WinItem::Agg(_, Some(x)) | WinItem::Value(x) => self.expr(x),
+                            WinItem::Fn(_, v) => v.iter().for_each(|x| self.expr(x)),
+                            WinItem::Agg(_, None) => {}
+                        }
+                    }
+                    if let Some(f) = &w.frame {
+                        for b in [&f.start, &f.end] {
+                            if let Some(v) = &b.value {
+                                self.expr(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Begin(v) => v.iter().for_each(|x| self.stmt(x)),
+            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) => self.stmt(x),
+            Stmt::For(_, r, b) => {
+                self.rse(r);
+                self.stmt(b);
+            }
+            Stmt::Block(a, hs) => {
+                self.stmt(a);
+                hs.iter().for_each(|(_, h)| self.stmt(h));
+            }
+            Stmt::Assign(x, _) => self.expr(x),
+            Stmt::If(c, a, b) => {
+                self.boolean(c);
+                self.stmt(a);
+                if let Some(x) = b {
+                    self.stmt(x);
+                }
+            }
+            Stmt::Modify { sets, org, .. } => {
+                self.whole.insert(*org);
+                sets.iter().for_each(|(x, _)| self.expr(x))
+            }
+            Stmt::Store { sets, .. } => sets.iter().for_each(|(x, _)| self.expr(x)),
+            Stmt::Erase { context, .. } => {
+                self.whole.insert(*context);
+            }
+            Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::CheckViolated | Stmt::InitVariable(_) => {}
+        }
+    }
 }
 
 /// Derive an expression's sort descriptor (dtype, dsc_length, ttype):
@@ -6466,6 +6515,8 @@ struct Exec<'a> {
     /// Stmt::For. Sorts filter it to their frames' contexts for the
     /// sort map's data fields.
     sort_fields: SortFields,
+    /// what the running tree reads of each stream ([RequestNeeds])
+    needs: std::rc::Rc<RequestNeeds>,
     /// A quantified subquery's rows, by the address of its node in the
     /// request tree, when its stream is invariant (`None`: it is not) -
     /// see [Bool::Quantified]'s evaluation. The tree is borrowed for the
@@ -6759,6 +6810,7 @@ fn bind_and_execute_mode_inner(
         any_seen: std::collections::HashMap::new(),
         halt_at_stall,
         sort_fields: SortFields::default(),
+        needs: request_needs(&request.body),
     };
     // (the generators first: a request that RAISES has advanced them
     // all the same - they are no part of what an error undoes)
@@ -7441,7 +7493,10 @@ impl<'a> Exec<'a> {
                 let rows = if plan_indices.is_empty() {
                     match self.keyed_scan(name, *context, boolean)? {
                         Some(rows) => rows,
-                        None => self.scan_relation(name)?,
+                        None => {
+                            let w = self.wanted(*context, name);
+                            self.scan_relation_wanted(name, w.as_deref().map(|v| v.as_slice()))?
+                        }
                     }
                 } else {
                     // PLAN (T INDEX (...)): the BitmapTableScan -
@@ -8589,8 +8644,10 @@ impl<'a> Exec<'a> {
     /// recurses (the chain's left-nested inner node).
     fn open_source(&mut self, src: &JoinSource) -> Result<Vec<Vec<StreamFrame>>, String> {
         match src {
-            JoinSource::Rel(js) => Ok(self
-                .scan_relation(&js.name)?
+            JoinSource::Rel(js) => Ok({
+                let w = self.wanted(js.context, &js.name);
+                self.scan_relation_wanted(&js.name, w.as_deref().map(|v| v.as_slice()))?
+            }
                 .into_iter()
                 .map(|hit| {
                     vec![StreamFrame {
@@ -10120,6 +10177,7 @@ impl<'a> Exec<'a> {
                 std::mem::replace(&mut self.for_depth, 0),
                 (self.leaving.take(), self.continuing.take()),
             );
+            let outer_needs = std::mem::replace(&mut self.needs, request_needs(&t.body));
             self.trigger_depth += 1;
             // the trigger's request runs under a savepoint of its own, and
             // an error it ends in undoes that before it goes on up (EXE_start)
@@ -10130,6 +10188,7 @@ impl<'a> Exec<'a> {
                 Err(_) => self.save_rollback(call),
             }
             self.trigger_depth -= 1;
+            self.needs = outer_needs;
             let frames = std::mem::replace(&mut self.frames, saved.0);
             self.variables = saved.1;
             self.var_slots = saved.2;
@@ -10197,7 +10256,52 @@ impl<'a> Exec<'a> {
         ))
     }
 
+    /// The fields of `name` the running tree reads through `context`, as
+    /// a decode mask by field id - None where the whole record is read:
+    /// a MODIFY's or ERASE's context, a COMPUTED BY column among those
+    /// named (its expression reads other fields of the row), a name the
+    /// catalog does not know.
+    fn wanted(&mut self, context: u8, name: &str) -> Option<std::rc::Rc<Vec<bool>>> {
+        if decode_all() || self.needs.whole.contains(&context) {
+            return None;
+        }
+        let key = (context, name.to_string());
+        if let Some(m) = self.needs.masks.borrow().get(&key) {
+            return m.clone();
+        }
+        let needs = self.needs.clone();
+        let mut mask: Option<Vec<bool>> = Some(Vec::new());
+        let mut set = |mask: &mut Option<Vec<bool>>, fid: usize| {
+            if let Some(m) = mask.as_mut() {
+                if m.len() <= fid {
+                    m.resize(fid + 1, false);
+                }
+                m[fid] = true;
+            }
+        };
+        if let Some(names) = needs.fields.names.get(&context) {
+            for n in names {
+                match self.field_entry(name, n) {
+                    Ok((fid, None)) => set(&mut mask, fid),
+                    _ => mask = None,
+                }
+            }
+        }
+        if let Some(slots) = needs.fields.slots.get(&context) {
+            for s in slots {
+                set(&mut mask, *s as usize);
+            }
+        }
+        let mask = mask.map(std::rc::Rc::new);
+        needs.masks.borrow_mut().insert(key, mask.clone());
+        mask
+    }
+
     fn scan_relation(&mut self, name: &str) -> Result<Vec<RowHit>, String> {
+        self.scan_relation_wanted(name, None)
+    }
+
+    fn scan_relation_wanted(&mut self, name: &str, wanted: Option<&[bool]>) -> Result<Vec<RowHit>, String> {
         let rel = resolve_relation(self.file, self.page_size, name)
             .ok_or_else(|| format!("relation {} not found", name))?;
         if self.stored.contains(&rel) && !self.write_scan {
@@ -10226,12 +10330,10 @@ impl<'a> Exec<'a> {
         let mut rows: Vec<RowHit> = Vec::new();
         visible_rows_now_each(self.file, self.page_size, rel, &tips, &mut |vr| {
             rows.push(RowHit {
-                row: fire_crab_ods::format::present_record(
-                    &vr.image,
-                    vr.format,
-                    &formats,
-                    &newest_defaults,
-                ),
+                row: match wanted {
+                    Some(w) => fire_crab_ods::format::present_record_wanted(&vr.image, vr.format, &formats, &newest_defaults, w),
+                    None => fire_crab_ods::format::present_record(&vr.image, vr.format, &formats, &newest_defaults),
+                },
                 recno: vr.recno,
                 txn: vr.txn,
             })
@@ -10539,8 +10641,11 @@ impl<'a> Exec<'a> {
         }
         enum Fold {
             Count(i64),
-            // COUNT(DISTINCT x): the distinct non-NULL values seen
-            CountDistinct(Vec<Value>),
+            // COUNT(DISTINCT x): the distinct non-NULL values seen, and
+            // their hash texts while every one is of ONE kind ([hash_key];
+            // None once a value is not, and the walk over `seen` decides)
+            #[allow(clippy::type_complexity)]
+            CountDistinct(Vec<Value>, Option<(std::collections::HashSet<String>, Option<char>)>),
             // exact folds carry (raw, scale) at the SOURCE's scale, so a
             // SUM over DECIMAL(12,2) stays a scale-2 number (probed on
             // the employee sample: SUB_TOT_BUDGET's SUM(budget) is
@@ -10584,7 +10689,7 @@ impl<'a> Exec<'a> {
                     let f = match item {
                         MapItem::Agg(v, _) => match *v {
                             blr::AGG_COUNT | blr::AGG_COUNT2 => Fold::Count(0),
-                            blr::AGG_COUNT_DISTINCT => Fold::CountDistinct(Vec::new()),
+                            blr::AGG_COUNT_DISTINCT => Fold::CountDistinct(Vec::new(), Some(Default::default())),
                             blr::AGG_TOTAL => Fold::Sum(None),
                             blr::AGG_AVERAGE => Fold::Avg(None),
                             blr::AGG_MIN => Fold::Min(None),
@@ -10613,6 +10718,15 @@ impl<'a> Exec<'a> {
                 .collect(),
         };
         let mut groups: Vec<Acc> = Vec::new();
+        // THE GROUPS BY THEIR KEYS' HASH ([hash_key], [value_cmp]'s
+        // equality), while every key position holds ONE kind of value -
+        // two kinds may still compare equal (an integer and its text),
+        // which no hash text says, so the first mixed position, or a key
+        // the hash does not canonicalise, falls back to comparing with
+        // every group in turn. That walk was most of a 100-group GROUP BY.
+        #[allow(clippy::type_complexity)]
+        let mut by_hash: Option<std::collections::HashMap<Vec<Option<String>>, usize>> = Some(Default::default());
+        let mut kinds: Vec<Option<char>> = vec![None; agg.group_by.len()];
         for binding in source_bindings {
             let depth = self.frames.len();
             self.frames.extend(binding);
@@ -10640,10 +10754,33 @@ impl<'a> Exec<'a> {
             if keys.iter().any(|k| matches!(k, Value::TimeTz(..) | Value::TimestampTz(..))) {
                 return Err("GROUP BY a WITH TIME ZONE key unconverted".into());
             }
-            let gi = match groups.iter().position(|g| {
-                g.keys.len() == keys.len()
-                    && g.keys.iter().zip(&keys).all(|(a, b)| group_eq(a, b))
-            }) {
+            let hashed: Option<Vec<Option<String>>> = by_hash.as_ref().and_then(|_| {
+                keys.iter()
+                    .zip(kinds.iter_mut())
+                    .map(|(k, kind)| {
+                        let h = hash_key(k)?;
+                        if let Some(c) = h.as_ref().and_then(|t| t.chars().next()) {
+                            match kind {
+                                None => *kind = Some(c),
+                                Some(p) if *p == c => {}
+                                Some(_) => return None,
+                            }
+                        }
+                        Some(h)
+                    })
+                    .collect()
+            });
+            if hashed.is_none() {
+                by_hash = None;
+            }
+            let found = match (&by_hash, &hashed) {
+                (Some(ix), Some(h)) => ix.get(h).copied(),
+                _ => groups.iter().position(|g| {
+                    g.keys.len() == keys.len()
+                        && g.keys.iter().zip(&keys).all(|(a, b)| group_eq(a, b))
+                }),
+            };
+            let gi = match found {
                 Some(i) => {
                     // (slice 67) the single decfloat key's representative
                     // is the record-greatest cohort member (the grouping
@@ -10686,6 +10823,9 @@ impl<'a> Exec<'a> {
                 }
                 None => {
                     groups.push(new_acc(keys.clone(), &agg.map));
+                    if let (Some(ix), Some(h)) = (by_hash.as_mut(), hashed) {
+                        ix.insert(h, groups.len() - 1);
+                    }
                     groups.len() - 1
                 }
             };
@@ -10819,11 +10959,25 @@ impl<'a> Exec<'a> {
                             *n += 1;
                         }
                     }
-                    (Fold::CountDistinct(seen), _, op) => {
+                    (Fold::CountDistinct(seen, ix), _, op) => {
                         // a DECFLOAT dedups by the dedup law, anything
                         // else the way DISTINCT's rows do; a double
                         // beside one refuses (the coercion renders)
-                        if let Some(v) = op {
+                        let mut known: Option<bool> = None;
+                        if let (Some(v), Some((set, kind))) = (op.as_ref(), ix.as_mut()) {
+                            match hash_key(v) {
+                                Some(None) => known = Some(true), // NULL: not counted
+                                Some(Some(t)) if kind.is_none_or(|k| t.starts_with(k)) => {
+                                    *kind = t.chars().next();
+                                    if set.insert(t) {
+                                        seen.push(v.clone());
+                                    }
+                                    known = Some(true);
+                                }
+                                _ => *ix = None,
+                            }
+                        }
+                        if let (None, Some(v)) = (known, op) {
                             if !matches!(v, Value::Null)
                                 && seen.iter().any(|s| dec_mixed_approx(s, &v))
                             {
@@ -11057,7 +11211,7 @@ impl<'a> Exec<'a> {
             for (slot, fold) in g.slots {
                 row[slot as usize] = match fold {
                     Fold::Count(n) => Value::Int(n),
-                    Fold::CountDistinct(seen) => Value::Int(seen.len() as i64),
+                    Fold::CountDistinct(seen, _) => Value::Int(seen.len() as i64),
                     Fold::Sum(v) => v.map(|(r, s)| mk_num(r, s)).unwrap_or(Value::Null),
                     // the average is taken AT THE SOURCE'S SCALE by an
                     // integer division truncating toward zero, like the
@@ -11864,32 +12018,7 @@ impl<'a> Exec<'a> {
                 // ONE lookup by borrowed names: this is asked for every
                 // field of every row, and building an owned (relation,
                 // name) key each time was three allocations a field
-                let known = self.field_ids.get(&*rel_name).and_then(|m| m.get(name.as_str())).cloned();
-                let (fid, stored) = match known {
-                    Some(k) => k,
-                    None => {
-                        let cols = relation_columns(self.file, self.page_size, &rel_name);
-                        // EXACT: a BLR field name is the catalog's own spelling
-                        // (`"a"` beside A are two fields - a case-blind first
-                        // match read A for "a", review-caught)
-                        let col = cols
-                            .iter()
-                            .find(|c| c.name == *name)
-                            .ok_or_else(|| format!("field {} unknown", name))?;
-                        let f = col.field_id as usize;
-                        // A COMPUTED BY column has NO record bytes: its stored
-                        // expression is evaluated over THIS row, with context 0
-                        // bound to the relation - the engine's own numbering in
-                        // RDB$COMPUTED_BLR (probed on the employee sample:
-                        // EMPLOYEE.FULL_NAME is `last_name || ', ' || first_name`
-                        // as `blr_field 0`, and a slot read answered NULL for
-                        // every manager in ORG_CHART)
-                        let c = computed_field_blr(self.file, self.page_size, &rel_name, name)
-                            .map(|b| parse_value_blr(&b).map(std::rc::Rc::new));
-                        self.field_ids.entry(rel_name.to_string()).or_default().insert(name.clone(), (f, c.clone()));
-                        (f, c)
-                    }
-                };
+                let (fid, stored) = self.field_entry(&rel_name, name)?;
                 match stored {
                     None => self.frames[fi].row.get(fid).cloned().unwrap_or(Value::Null),
                     Some(Err(e)) => return Err(format!("computed field {}: {}", name, e)),
@@ -11901,6 +12030,39 @@ impl<'a> Exec<'a> {
                         v?
                     }
                 }
+            }
+        })
+    }
+
+    /// A field of a relation by its BLR name: its field id, and - for a
+    /// COMPUTED BY column - its stored expression. Cached per (relation,
+    /// name): asked for every field of every row.
+    #[allow(clippy::type_complexity)]
+    fn field_entry(&mut self, rel_name: &str, name: &str) -> Result<(usize, Option<Result<std::rc::Rc<Expr>, String>>), String> {
+        let known = self.field_ids.get(rel_name).and_then(|m| m.get(name)).cloned();
+        Ok(match known {
+            Some(k) => k,
+            None => {
+                let cols = relation_columns(self.file, self.page_size, rel_name);
+                // EXACT: a BLR field name is the catalog's own spelling
+                // (`"a"` beside A are two fields - a case-blind first
+                // match read A for "a", review-caught)
+                let col = cols
+                    .iter()
+                    .find(|c| c.name == *name)
+                    .ok_or_else(|| format!("field {} unknown", name))?;
+                let f = col.field_id as usize;
+                // A COMPUTED BY column has NO record bytes: its stored
+                // expression is evaluated over THIS row, with context 0
+                // bound to the relation - the engine's own numbering in
+                // RDB$COMPUTED_BLR (probed on the employee sample:
+                // EMPLOYEE.FULL_NAME is `last_name || ', ' || first_name`
+                // as `blr_field 0`, and a slot read answered NULL for
+                // every manager in ORG_CHART)
+                let c = computed_field_blr(self.file, self.page_size, rel_name, name)
+                    .map(|b| parse_value_blr(&b).map(std::rc::Rc::new));
+                self.field_ids.entry(rel_name.to_string()).or_default().insert(name.to_string(), (f, c.clone()));
+                (f, c)
             }
         })
     }

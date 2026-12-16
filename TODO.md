@@ -196,11 +196,18 @@ What it takes to make it a workflow, in the order to do it:
       - [ ] A BODY'S STATEMENT IS PLANNED AT EVERY ITERATION (`psql_plan_into`: three lint scans and
             the planner, about 65 us a turn against the engine's 3 us). It wants planning once per
             body statement, with the variables as parameters
-      - [ ] A SCAN DECODES EVERY FIELD OF EVERY ROW INTO A `Vec<Value>` (`scan_relation`,
-            `present_record`) and frees it - `COUNT(*)` over 20000 rows 10.9 ms against 3.8 ms; scans,
-            aggregates and joins sit 2x to 3x there. It wants the fields a statement reads, no more
+      - [x] A SCAN DECODED EVERY FIELD OF EVERY ROW (`scan_relation`, `present_record`) - only the
+            fields the request reads now (`RequestNeeds`); `COUNT(*)` 10.3 ms to 8.8. What is left of a
+            scan is the row MATERIALISED: an image `Vec`, a row `Vec`, an `Arc` and a binding `Vec` per
+            row, built and freed before the aggregate reads them (3.3 ms on the engine). It wants a
+            streaming record source, not a collected one
+      - [x] GROUP BY compared every row with every group; `COUNT(DISTINCT)` every value with every
+            value seen - hashed (29 ms to 8, 21 to 12.6)
+      - [x] a correlated EXISTS was PLANNED AGAIN AT EVERY PREPARE by the interpreter (it folds the
+            subquery into a lookup table, so the plan was never cached), and then the route answered
+            it: a plan that read rows is a template now (68 ms to 20, `IN (SELECT ..)` 18 to 2)
       - [ ] a correlated EXISTS builds a hash probe of the inner table per statement
-            (`build_any_probe`) where the engine walks T_K - 23 ms against 3.8 ms
+            (`build_any_probe`) where the engine walks T_K - 20 ms against 3.3 ms
       - [ ] a key lookup 0.46 ms against 0.19 ms; `INSERT one row + COMMIT` FAILS on fire-crab in
             `qa/bench.sh`
 

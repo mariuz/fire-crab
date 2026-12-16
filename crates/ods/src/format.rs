@@ -1635,3 +1635,36 @@ pub fn present_record(
     let values = present_through(decode_record(image, stored), stored, newest);
     fill_format_defaults(values, newest.len(), newest_defaults)
 }
+
+/// [present_record] for a reader that will look at SOME fields only:
+/// a field id whose `wanted` entry is false (or past its end) is not
+/// decoded and reads as NULL. A scan that counts rows or tests one
+/// column decoded and freed every other one of every row - two thirds
+/// of a `COUNT(*)` over a 20,000-row table. The engine's own record
+/// stays bytes until a field is asked for (EVL_field); this is the
+/// nearest a decoded row comes to that.
+pub fn present_record_wanted(
+    image: &[u8],
+    format: u8,
+    formats: &[(u8, Vec<Descriptor>)],
+    newest_defaults: &[(usize, Value)],
+    wanted: &[bool],
+) -> Vec<Value> {
+    let newest: &[Descriptor] = formats
+        .iter()
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, d)| d.as_slice())
+        .unwrap_or(&[]);
+    let stored: &[Descriptor] = formats
+        .iter()
+        .find(|(n, _)| *n == format)
+        .map(|(_, d)| d.as_slice())
+        .unwrap_or(newest);
+    let decoded: Vec<Value> = stored
+        .iter()
+        .enumerate()
+        .map(|(i, d)| if wanted.get(i).copied().unwrap_or(false) { decode_field(image, d, i) } else { Value::Null })
+        .collect();
+    let values = present_through(decoded, stored, newest);
+    fill_format_defaults(values, newest.len(), newest_defaults)
+}

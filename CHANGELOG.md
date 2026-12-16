@@ -44,6 +44,28 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 - A BODY'S QUERY no longer asks `RDB$RELATIONS` for each FROM item's
   schema at every plan (`relation_schema`, held until DDL): a 200-lookup
   EXECUTE BLOCK loop 47 ms to 13 ms, a correlated EXISTS 140 ms to 23 ms.
+- **A SCAN DECODES WHAT THE REQUEST READS.** The executor decoded every
+  field of every row it scanned and freed them - two thirds of a
+  `COUNT(*)`. Each request tree now names, per stream, the fields its
+  expressions read (the engine's csb_fields); a scan decodes those, and a
+  MODIFY's or ERASE's stream, a COMPUTED BY column and a trigger's own
+  tree keep the whole record (`RequestNeeds`, `FC_EXE_DECODE_ALL=1` turns
+  it off). `COUNT(*)` over 20,000 rows 10.3 ms to 8.8.
+- GROUP BY finds a row's group by its keys' hash, not by comparing with
+  every group (while each key position holds one kind of value): 100
+  groups over 20,000 rows 29 ms to 8 (the engine 12). `COUNT(DISTINCT)`
+  the same way: 21 ms to 12.6.
+- **A PLAN THAT READ ROWS IS KEPT AS A TEMPLATE.** The interpreter folds a
+  correlated EXISTS or an `IN (SELECT ..)` into a lookup table at prepare,
+  so such a plan was never cached and was made again at every prepare -
+  and then the BLR route answered the statement reading the rows itself.
+  A later prepare of the same text under the same schema takes the first
+  plan for its describe; where the route declines, the plan is made again
+  before the interpreter reads it (`plan_or_template`, `replan_template`).
+  Correlated EXISTS 68 ms to 20, `IN (SELECT ..)` 18 ms to 2.
+  `qa/serve-real-plantemplate.sh` (6 cells: the rows changed between two
+  prepares of one text, the route serving and declining; with the re-plan
+  removed the two declining cells answer the first prepare's rows).
 - **SPEED ON THE PAGE**: `qa/bench.sh` run three times on the runner
   after every push and every night (the median of each cell), the ratio
   fire-crab / engine per statement and its geometric mean run by run
