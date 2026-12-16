@@ -52,6 +52,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       the same final table contents as on the engine; (3) N sessions, which needs the lock manager and
       MVCC phases above; (4) the score beside the engine's on the same box, and both on the status page;
       (5) a scheduled workflow, as the upstream suite's plan below.
+      2026-12-16: step (1) is measured, `qa/oltp-emul.sh`, weekly in `oltp-emul.yml` and on the status page.
+      The engine builds all of it; here 359 statements are refused (174 in the DDL script) and the database
+      ends with 39 of 57 tables, 5 of 99 views, 28 of 117 procedures, 7 of 32 functions. Next: rank the
+      refusals by the statement's first words (the vectors are bare `42000 Dynamic SQL Error`).
 - [ ] **P3** System packages, batch API, `ON EXTERNAL`, UDR / plugins, trace, encryption, replication,
       Windows / XNET, external tables.
 - [ ] **P4** A Rust fbclient; standalone isql / gbak / gfix / gsec / nbackup; decide on gpre / qli.
@@ -136,7 +140,9 @@ tests that met one:
       `MON$PAGE_BUFFERS` where the header says 0.
 - [ ] The explained plan (`isc_info_sql_explain_plan`) answers nothing; needs the cost-based join order.
 
-### The upstream suite in GitHub Actions - the plan (2026-12-16; nothing of it is built)
+### The upstream suite in GitHub Actions (2026-12-16: `upstream.yml` is written - weekly and on request,
+### baseline `qa/upstream-passing.txt`, `qa/upstream-report.py`; steps 1, 3, 4 and 5 below. NOT YET RUN on a
+### runner: the baseline is this box's and the first run will say which of its ids a runner does not pass)
 
 The sweep is in the actions (`ci.yml`, `nightly.yml`); the upstream suite is still run by hand on one box.
 What it takes to make it a workflow, in the order to do it:

@@ -1,0 +1,101 @@
+# EVERY WEEK, and on request: FIREBIRD'S OWN QA SUITE
+# (FirebirdSQL/firebird-qa, at a pinned commit) against fire-crab - the
+# measure of what is left. Most of it does not pass yet, so the run is
+# held to a BASELINE instead: qa/upstream-passing.txt, the ids known to
+# pass. Red only when one of those stops passing, after the files
+# holding them were run a second time (a parallel run's failures are not
+# all steady). What passes newly is listed in the summary, and the
+# artifact's upstream-passing.txt is the baseline to commit.
+name: upstream
+
+on:
+  schedule:
+    - cron: "41 3 * * 6"
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: the reference engine too (doubles the time; when the suite or the engine is bumped)
+        type: boolean
+        default: false
+      suite:
+        description: FirebirdSQL/firebird-qa commit
+        default: fad590496feed1a4540e6e72e31107a8cec66f0c
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      SUITE_COMMIT: ${{ inputs.suite || 'fad590496feed1a4540e6e72e31107a8cec66f0c' }}
+      FC_SRV_TRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - uses: ./.github/actions/engine
+      - name: The suite and what runs it
+        run: |
+          mkdir -p ~/firebird-qa && cd ~/firebird-qa
+          git init -q && git remote add origin https://github.com/FirebirdSQL/firebird-qa.git
+          git fetch -q --depth 1 origin "$SUITE_COMMIT" && git checkout -q FETCH_HEAD
+          # the versions measured on the development box; pytest 9 breaks --forked
+          python3 -m venv ~/qavenv
+          ~/qavenv/bin/pip install -q firebird-qa==0.22.2 firebird-driver==2.0.3 pytest==8.4.2 pytest-timeout==2.4.0 pytest-forked==1.7.5
+          echo "FC_QA_SUITE=$HOME/firebird-qa" >> "$GITHUB_ENV"
+          echo "FC_QA_VENV=$HOME/qavenv" >> "$GITHUB_ENV"
+      - name: The whole suite
+        run: |
+          set -o pipefail; mkdir -p "$RUNNER_TEMP/up"
+          bash qa/upstream-qa.sh ${{ inputs.engine && '-e' || '' }} -j "$(nproc)" -o "$RUNNER_TEMP/up" | tee "$RUNNER_TEMP/up/summary.txt"
+      - name: Regressions, run a second time
+        run: |
+          python3 qa/upstream-report.py "$RUNNER_TEMP/up" --regressed "$RUNNER_TEMP/regressed.txt" > /dev/null || true
+          if [ -s "$RUNNER_TEMP/regressed.txt" ]; then
+            echo "$(wc -l < "$RUNNER_TEMP/regressed.txt") file(s) hold a regression; running them again"
+            # shellcheck disable=SC2046
+            bash qa/upstream-qa.sh -j 2 -o "$RUNNER_TEMP/up2" $(head -200 "$RUNNER_TEMP/regressed.txt") | tail -5
+          fi
+      - name: Against the baseline
+        run: |
+          also=""; [ -d "$RUNNER_TEMP/up2" ] && also="--also $RUNNER_TEMP/up2"
+          rc=0
+          # shellcheck disable=SC2086
+          python3 qa/upstream-report.py "$RUNNER_TEMP/up" $also --json "$RUNNER_TEMP/up/upstream.json" \
+            --passing "$RUNNER_TEMP/up/upstream-passing.txt" > "$RUNNER_TEMP/up/report.md" || rc=$?
+          cat "$RUNNER_TEMP/up/report.md" >> "$GITHUB_STEP_SUMMARY"
+          head -4 "$RUNNER_TEMP/up/report.md"
+          python3 qa/upstream-refusals.py "$RUNNER_TEMP/up" 40 > "$RUNNER_TEMP/up/refusals.txt" 2>&1 || true
+          exit $rc
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream
+          path: |
+            ${{ runner.temp }}/up/upstream.json
+            ${{ runner.temp }}/up/upstream-passing.txt
+            ${{ runner.temp }}/up/report.md
+            ${{ runner.temp }}/up/summary.txt
+            ${{ runner.temp }}/up/failing.txt
+            ${{ runner.temp }}/up/refusals.txt
+            ${{ runner.temp }}/up/server-died.txt
+            ${{ runner.temp }}/up/fc-*/*.xml
+            ${{ runner.temp }}/up/engine-*/*.xml
+          if-no-files-found: ignore
+
+  page:
+    needs: suite
+    if: always() && github.ref == 'refs/heads/master'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/page.yml
+    with:
+      name: upstream
+      artifact: upstream
+      file: upstream.json

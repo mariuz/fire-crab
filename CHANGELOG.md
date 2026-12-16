@@ -25,6 +25,15 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `qa/site-data.py` reads a sweep log into the page's data;
   `qa/site-build.sh` carries the other tier and the history over from
   the live page.
+- **THE UPSTREAM SUITE AS A WORKFLOW** (`upstream.yml`, weekly and on
+  request): FirebirdSQL/firebird-qa at a pinned commit against fire-crab,
+  held to a baseline of the ids known to pass (`qa/upstream-passing.txt`,
+  912) - red only for a baseline id that fails twice; what passes newly
+  is listed. `qa/upstream-report.py` writes the summary and the page's data.
+- **OLTP-EMUL, STEP ONE** (`qa/oltp-emul.sh`, `oltp-emul.yml` weekly):
+  the workload's database built on both servers. Measured: the engine
+  refuses nothing; fire-crab refuses 359 statements and builds 39 of 57
+  tables, 5 of 99 views, 28 of 117 procedures.
 - CI: the ENGINE-IN-ENGINE tests run (the UDR module, the hybrid engine,
   `crates/cxx` with the engine linked - a skip fails the run), and the
   cached engine no longer dies on a symlink into its build tree.

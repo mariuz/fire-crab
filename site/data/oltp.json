@@ -1,0 +1,89 @@
+{
+ "when": "2026-12-16T12:21:04Z",
+ "step": "build",
+ "scripts": [
+  {
+   "name": "oltp30_DDL",
+   "engine_failed": 0,
+   "fc_failed": 174,
+   "engine_rc": "0",
+   "fc_rc": "1"
+  },
+  {
+   "name": "oltp30_sp",
+   "engine_failed": 0,
+   "fc_failed": 28,
+   "engine_rc": "0",
+   "fc_rc": "1"
+  },
+  {
+   "name": "oltp_common_sp",
+   "engine_failed": 0,
+   "fc_failed": 42,
+   "engine_rc": "0",
+   "fc_rc": "1"
+  },
+  {
+   "name": "oltp_misc_debug",
+   "engine_failed": 0,
+   "fc_failed": 31,
+   "engine_rc": "0",
+   "fc_rc": "1"
+  },
+  {
+   "name": "oltp_main_filling",
+   "engine_failed": 0,
+   "fc_failed": 84,
+   "engine_rc": "0",
+   "fc_rc": "1"
+  }
+ ],
+ "refusals": [
+  {
+   "sqlstate": "42000",
+   "message": "Dynamic SQL Error",
+   "count": 275
+  },
+  {
+   "sqlstate": "42S02",
+   "message": "Dynamic SQL Error | -SQL error code = -N",
+   "count": 81
+  },
+  {
+   "sqlstate": "42S02",
+   "message": "unsuccessful metadata update | -ALTER TABLE \"\u2026\".\"\u2026\" failed",
+   "count": 2
+  },
+  {
+   "sqlstate": "42000",
+   "message": "unsuccessful metadata update | -ALTER TABLE \"\u2026\".\"\u2026\" failed",
+   "count": 1
+  }
+ ],
+ "objects": {
+  "engine": {
+   "tables": 57,
+   "views": 99,
+   "procedures": 117,
+   "functions": 32,
+   "triggers": 6,
+   "indices": 98,
+   "generators": 7,
+   "exceptions": 25,
+   "domains": 22
+  },
+  "fire_crab": {
+   "tables": 39,
+   "views": 5,
+   "procedures": 28,
+   "functions": 7,
+   "triggers": 3,
+   "indices": 50,
+   "generators": 7,
+   "exceptions": 25,
+   "domains": 16
+  }
+ },
+ "server_died": [],
+ "commit": "9d5376799b3d5c2c7d3da119f602c0aec3cf747c"
+}

@@ -102,6 +102,15 @@ footer{margin-top:44px;color:var(--ink2);font-size:13px;border-top:1px solid var
   <div class="card" id="upstream"></div>
 </section>
 
+<section id="oltp-sec" hidden>
+  <h2>OLTP-EMUL</h2>
+  <p class="lead">The Firebird project's own OLTP workload (<a href="https://github.com/FirebirdSQL/oltp-emul">oltp-emul</a>): a business-document schema driven by many concurrent sessions. Before a session can run, its database has to build. This is that first step, on both servers; the score follows when the build is whole.</p>
+  <div class="two">
+    <div class="card"><div class="muted" style="font-size:13px;margin-bottom:4px">Objects the build scripts leave in the database</div><table id="oltp-obj"></table></div>
+    <div class="card"><div class="muted" style="font-size:13px;margin-bottom:4px">Statements refused, per build script</div><table id="oltp-scr"></table><div id="oltp-why"></div></div>
+  </div>
+</section>
+
 <section>
   <h2>Known differences</h2>
   <p class="lead">Gates that are red for a recorded reason. The run is only a failure when something <em>else</em> goes red, or one of these counts moves.</p>
@@ -137,7 +146,7 @@ function showTip(e,html){tip.innerHTML=html;tip.style.display='block';const w=ti
 const hideTip=()=>tip.style.display='none';
 
 (async()=>{
-  const [full,quick,hist,up]=await Promise.all(['full','quick','history','upstream'].map(n=>get(`data/${n}.json`)));
+  const [full,quick,hist,up,oltp]=await Promise.all(['full','quick','history','upstream','oltp'].map(n=>get(`data/${n}.json`)));
   const main=full||quick;
   if(!main){$('#verdict').innerHTML='<span class="ic">–</span><div>No run has been published yet.</div>';return}
   const repo=`https://github.com/${main.repo}`;
@@ -194,7 +203,16 @@ const hideTip=()=>tip.style.display='none';
 
   // upstream
   if(up){const row=(name,o,note)=>`<div class="hb"><div>${name}</div><div class="track"><div class="fill" style="width:${pct(o.passed,o.total)}%"></div></div><div class="val"><b>${pct(o.passed,o.total).toFixed(1)}%</b> <span class="muted">${fmt(o.passed)} / ${fmt(o.total)}</span></div></div>`;
-    $('#upstream').innerHTML=row('fire-crab',up.fire_crab)+row('Firebird 6',up.engine)+`<p class="muted" style="font-size:13px;margin:8px 0 0">Measured ${esc(up.measured)}. The engine itself does not pass every test of its suite on one box, which is why it is shown. ${esc(up.note||'')}</p>`}
+    $('#upstream').innerHTML=row('fire-crab',up.fire_crab)+row('Firebird 6',up.engine)+`<p class="muted" style="font-size:13px;margin:8px 0 0">Measured ${esc(up.measured)}${up.run_url?` (<a href="${up.run_url}">run</a>)`:''}. The engine itself does not pass every test of its suite on one box, which is why it is shown. ${esc(up.note||'')}</p>`
+      +(up.baseline!=null?`<p style="font-size:14px;margin:10px 0 0">${up.regressions.length?`<span class="st"><span class="dot" style="background:var(--crit)"></span>✕ <b>${up.regressions.length} regression${up.regressions.length>1?'s':''}</b></span> against the baseline of ${fmt(up.baseline)} passing tests: ${up.regressions.slice(0,8).map(t=>'<code>'+esc(t.replace(/^tests\./,''))+'</code>').join(', ')}${up.regressions.length>8?' …':''}`:`<span class="st"><span class="dot" style="background:var(--good)"></span>✓ no regression</span> against the baseline of ${fmt(up.baseline)} passing tests`}${up.news?` · ${fmt(up.news)} newly passing`:''}</p>`:'')
+      +(up.groups?`<details style="margin-top:10px"><summary style="cursor:pointer;font-size:14px">By test directory</summary><table style="margin-top:6px"><tr><th>Directory</th><th class="num">Pass</th><th class="num">Fail</th><th class="num">Error</th><th class="num">Skipped</th><th style="width:30%"></th></tr>${up.groups.map(g=>{const n=g.passed+g.failed+g.error;return `<tr><td><code>${esc(g.name)}</code></td><td class="num">${g.passed}</td><td class="num">${g.failed}</td><td class="num">${g.error}</td><td class="num">${g.skipped}</td><td><div class="bar" style="margin-top:6px"><i style="width:${pct(g.passed,n)}%;background:var(--blue)"></i></div></td></tr>`}).join('')}</table></details>`:'')}
+
+  // OLTP-EMUL
+  if(oltp){$('#oltp-sec').hidden=false;
+    const eo=oltp.objects.engine,fo=oltp.objects.fire_crab;
+    $('#oltp-obj').innerHTML='<tr><th></th><th class="num">Firebird 6</th><th class="num">fire-crab</th><th style="width:34%"></th></tr>'+Object.keys(eo).map(k=>`<tr><td>${esc(k)}</td><td class="num">${fmt(eo[k])}</td><td class="num">${fmt(fo[k]||0)}</td><td><div class="bar" style="margin-top:6px"><i style="width:${Math.min(100,pct(fo[k]||0,eo[k]))}%;background:var(--blue)"></i></div></td></tr>`).join('');
+    $('#oltp-scr').innerHTML='<tr><th>Script</th><th class="num">Firebird 6</th><th class="num">fire-crab</th></tr>'+oltp.scripts.map(x=>`<tr><td><code>${esc(x.name)}.sql</code>${x.fc_rc==='137'?' <span class="muted">(timed out)</span>':''}</td><td class="num">${x.engine_failed}</td><td class="num">${fmt(x.fc_failed)}</td></tr>`).join('');
+    $('#oltp-why').innerHTML=`<details style="margin-top:8px"><summary style="cursor:pointer;font-size:14px">What fire-crab refused, by kind</summary><table>${oltp.refusals.slice(0,15).map(r=>`<tr><td class="num">${r.count}</td><td><code>${esc(r.sqlstate)}</code> ${esc(r.message)}</td></tr>`).join('')}</table></details><p class="muted" style="font-size:13px;margin:8px 0 0">Measured ${day(oltp.when)}${oltp.commit?` at <code>${oltp.commit.slice(0,7)}</code>`:''}.</p>`}
 
   // known differences
   const kn=main.gates.filter(g=>g.known);

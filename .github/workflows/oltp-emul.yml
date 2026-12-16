@@ -1,0 +1,67 @@
+# EVERY WEEK, and on request: OLTP-EMUL (FirebirdSQL/oltp-emul, the
+# engine project's own OLTP workload, at a pinned commit). So far its
+# FIRST STEP: the workload's database - tables, views, triggers, stored
+# procedures - built on the reference engine and on fire-crab, and what
+# each ends up holding (qa/oltp-emul.sh). A measure, never red for what
+# fire-crab refuses; the sessions and the score follow when the build
+# is whole.
+name: oltp-emul
+
+on:
+  schedule:
+    - cron: "23 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: FirebirdSQL/oltp-emul commit
+        default: e9b158e88b1a9814a3f62b49ca4ded084d2a8364
+
+permissions:
+  contents: read
+
+jobs:
+  build-phase:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      OLTP_COMMIT: ${{ inputs.commit || 'e9b158e88b1a9814a3f62b49ca4ded084d2a8364' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - uses: ./.github/actions/engine
+      - name: OLTP-EMUL
+        run: |
+          mkdir -p ~/oltp-emul && cd ~/oltp-emul
+          git init -q && git remote add origin https://github.com/FirebirdSQL/oltp-emul.git
+          git fetch -q --depth 1 origin "$OLTP_COMMIT" && git checkout -q FETCH_HEAD
+      - name: Its database, built on both servers
+        run: |
+          set -o pipefail; mkdir -p "$RUNNER_TEMP/oltp"
+          bash qa/oltp-emul.sh -o "$RUNNER_TEMP/oltp" ~/oltp-emul | tee "$RUNNER_TEMP/oltp/summary.txt"
+          { echo "## OLTP-EMUL: the build"; echo; echo '```'; cat "$RUNNER_TEMP/oltp/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          test -s "$RUNNER_TEMP/oltp/oltp-emul.json"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oltp-emul
+          path: |
+            ${{ runner.temp }}/oltp/oltp-emul.json
+            ${{ runner.temp }}/oltp/summary.txt
+            ${{ runner.temp }}/oltp/*.log
+          if-no-files-found: ignore
+
+  page:
+    needs: build-phase
+    if: always() && github.ref == 'refs/heads/master'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/page.yml
+    with:
+      name: oltp
+      artifact: oltp-emul
+      file: oltp-emul.json

@@ -61,43 +61,18 @@ jobs:
           path: |
             ${{ runner.temp }}/sweep.log
             /tmp/firebird-server.log
+            /opt/firebird/firebird.log
           if-no-files-found: ignore
 
-  # THE STATUS PAGE (site/, GitHub Pages): this run's counts put into it
-  # and published - also when the sweep found news, which is what the
-  # page is for.
   page:
     needs: quick
     if: always() && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pages: write
       id-token: write
-    concurrency:
-      group: pages
-      cancel-in-progress: false
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        id: status
-        continue-on-error: true
-        with:
-          name: status
-          path: ${{ runner.temp }}/status
-      - name: Build the page
-        id: build
-        run: |
-          [ -s "$RUNNER_TEMP/status/status.json" ] || { echo "no sweep ran: the page stays as it is"; exit 0; }
-          bash qa/site-build.sh quick "$RUNNER_TEMP/status/status.json" "$RUNNER_TEMP/site"
-          echo "built=1" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-pages-artifact@v3
-        if: steps.build.outputs.built == '1'
-        with:
-          path: ${{ runner.temp }}/site
-      - uses: actions/deploy-pages@v4
-        if: steps.build.outputs.built == '1'
-        id: deploy
+    uses: ./.github/workflows/page.yml
+    with:
+      name: quick
+      artifact: status
+      file: status.json

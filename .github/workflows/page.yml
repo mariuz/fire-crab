@@ -1,0 +1,55 @@
+# THE STATUS PAGE (site/, GitHub Pages), published by the workflow that
+# has something new for it: one data file - a sweep's, the upstream
+# suite's, OLTP-EMUL's - put into the page beside what it already shows.
+# Called also when the run found news, which is what the page is for.
+name: page
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: the data file this run brings - full, quick, upstream or oltp
+        required: true
+        type: string
+      artifact:
+        description: the artifact holding it
+        required: true
+        type: string
+      file:
+        description: its file name inside the artifact
+        required: true
+        type: string
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/in
+      - name: Build the page
+        id: build
+        run: |
+          [ -s "$RUNNER_TEMP/in/${{ inputs.file }}" ] || { echo "the run left no data: the page stays as it is"; exit 0; }
+          bash qa/site-build.sh "${{ inputs.name }}" "$RUNNER_TEMP/in/${{ inputs.file }}" "$RUNNER_TEMP/site"
+          echo "built=1" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.build.outputs.built == '1'
+        with:
+          path: ${{ runner.temp }}/site
+      - uses: actions/deploy-pages@v4
+        if: steps.build.outputs.built == '1'
+        id: deploy
