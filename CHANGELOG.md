@@ -14,6 +14,38 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-16 — the sweep on every push; EXECUTE STATEMENT with its own transaction
+
+### Added
+- **CI** (`.github/workflows`): every push and pull request builds, runs
+  the workspace's tests and the QUICK TIER of the sweep (the 480 gates
+  whose last full run took under 30 s - ten minutes on a four-core
+  runner); every night, and on request, the whole sweep. A run is red
+  only when the sweep reports news. The reference engine is BUILT FROM
+  SOURCE at the commit LI-T6.0.0.2182 was cut from (FirebirdSQL/firebird
+  `3e1aacb`) and kept in the Actions cache: no engine binary is
+  published or fetched, and the build reports the version the gates
+  were measured on.
+- What the first runs found, none of it the server's on this client:
+  the runner image carries an OLDER `libfbclient` that the python driver
+  picked up, and that library cannot attach to fcwire at all (recorded
+  in `TODO.md` - a real finding about older clients); one gate reads
+  the engine's `src/lock/lock.cpp`; and `svcprops` asked the engine for
+  a second shutdown while its service was still "busy" answering the
+  first with an error - the gate asks again now.
+
+### Converted
+- **`EXECUTE STATEMENT .. WITH AUTONOMOUS TRANSACTION`** and `WITH
+  COMMON TRANSACTION` in a routine, with and without parameters and
+  `INTO`: `blr_exec_stmt_tran_clone` 1 | 2 after the text, byte for byte
+  (a fourth section of `qa/serve-real-routinedecl.sh`). Some fifteen
+  refused routines of the upstream suite were this one clause.
+
+### Guarded
+- `WITH CALLER PRIVILEGES`, and the FOR form with a transaction of its
+  own, stay refused: the first is not what this server does, the second
+  its interpreter does not run.
+
 ## v0.1.0 — 2026-12-16
 
 The first tagged version: everything converted so far, as the crates'

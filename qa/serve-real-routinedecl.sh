@@ -11,6 +11,8 @@
 #      blr_not_nullable), the catalog row keeps it too (FIELD_SOURCE,
 #      MECHANISM, RELATION_NAME / FIELD_NAME, NULL_FLAG), and a
 #      domain's NOT NULL and CHECK hold the argument as it arrives;
+#   3. `EXECUTE STATEMENT .. WITH AUTONOMOUS | COMMON TRANSACTION`, with
+#      and without parameters and INTO (blr_exec_stmt_tran_clone 1 | 2);
 #   2. `WHEN .. DO` closing the routine's OWN block; a function called
 #      as a statement (`RDB$SET_CONTEXT(..);`); `INSERT INTO T VALUES`
 #      with no column list in a procedure; `SELECT FIRST (n) .. INTO`.
@@ -143,5 +145,25 @@ select * from t order by a;
 select * from log order by n;
 select trim(rdb$trigger_name) n, cast(rdb$trigger_source as varchar(300)) s from rdb$triggers where rdb$system_flag = 0 order by 1;
 Q
-echo "ran 3 sections"
+section exec-statement 0 3 3<<'E' 4<<'Q'
+create table t (a int, b int);
+create table log (n int, s varchar(20));
+insert into t values (1, 10);
+insert into t values (2, 20);
+E
+set term ^;
+create procedure e1 returns (n int) as begin execute statement 'insert into log values (1, ''auto'')' with autonomous transaction; execute statement 'select count(*) from log' into n; suspend; end^
+create procedure e2 returns (x int) as declare s varchar(60) = 'select max(b) from t'; begin execute statement (s) with common transaction into x; suspend; execute statement s with autonomous transaction into x; suspend; end^
+create procedure e3 (k int) returns (x int) as begin execute statement ('update t set b = b + ? where a = ?') (100, k) with autonomous transaction; select b from t where a = :k into x; suspend; end^
+set term ;^
+commit;
+select * from e1;
+rollback;
+select * from log;
+select * from e2;
+select * from e3(2);
+rollback;
+select * from t order by a;
+Q
+echo "ran 4 sections"
 exit $fail

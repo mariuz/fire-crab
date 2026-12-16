@@ -45,8 +45,16 @@ for p in (path, fbk, rest):
 d = driver_config.register_database('d'); d.server.value='s'; d.database.value=path
 r = driver_config.register_database('r'); r.server.value='s'; r.database.value=rest
 def show(label, f):
-    try: print(label, f())
-    except Exception as e: print(label, 'ERR', str(e).replace(path,'<db>').replace(rest,'<rest>').replace(fbk,'<fbk>').splitlines()[:3])
+    # (a service that has just ANSWERED WITH AN ERROR is still "busy" for
+    # a moment on the engine; a start that meets that is asked again -
+    # on a slower box step 10 reported the wait instead of the shutdown)
+    import time
+    for _ in range(50):
+        try: print(label, f()); return
+        except Exception as e:
+            if 'Service is currently busy' in str(e): time.sleep(0.2); continue
+            print(label, 'ERR', str(e).replace(path,'<db>').replace(rest,'<rest>').replace(fbk,'<fbk>').splitlines()[:3]); return
+    print(label, 'ERR service stayed busy')
 con = create_database('d'); con.execute_immediate('create table t (id int)'); con.commit()
 con.execute_immediate('insert into t values (7)'); con.commit(); con.close()
 def q(db, sql):

@@ -27927,12 +27927,12 @@ fn parse_trig_stmt(
         let operand_end = into_kw.unwrap_or(text.len());
         let (operand_end, autonomous) = match find_word(&masked, "WITH", after) {
             Some(w) if w < operand_end => {
-                if masked[w + "WITH".len()..operand_end].split_whitespace().collect::<Vec<_>>()
-                    != ["AUTONOMOUS", "TRANSACTION"]
-                {
-                    return None;
+                // (COMMON TRANSACTION is the default said aloud)
+                match masked[w + "WITH".len()..operand_end].split_whitespace().collect::<Vec<_>>().as_slice() {
+                    ["AUTONOMOUS", "TRANSACTION"] => (w, true),
+                    ["COMMON", "TRANSACTION"] => (w, false),
+                    _ => return None,
                 }
-                (w, true)
             }
             _ => (operand_end, false),
         };

@@ -59,7 +59,8 @@ tests that met one:
       top-level `WHEN`; a function call as a statement; list-less `INSERT`, `SELECT FIRST (n) .. INTO` in
       procedures (2026-12-16, `qa/serve-real-routinedecl.sh`; refused routines 634 -> 278 over the 908 files).
 - [ ] Routine BODIES, what is left (278 distinct, by where the compiler stops): `EXECUTE STATEMENT` forms
-      (`(..)` with parameters, `WITH AUTONOMOUS / CALLER PRIVILEGES`, ~30), FOR SELECT shapes (~20),
+      (`WITH CALLER PRIVILEGES`, `ON EXTERNAL`, the FOR form with a transaction of its own, expressions as
+      parameters; `WITH AUTONOMOUS | COMMON TRANSACTION` is in since 2026-12-16), FOR SELECT shapes (~20),
       `RDB$SET_CONTEXT` with a subselect or expression argument (13), `UPDATE OR INSERT` (6), `EXCEPTION ..
       USING (..)`, `SET TIME ZONE`, `LOCALTIME`, `BREAK`; `SQL SECURITY DEFINER / INVOKER` (needs the body
       to RUN as its owner, not only the flag); packages (29 tests' first refusal); UDR `EXTERNAL NAME`.
@@ -71,6 +72,12 @@ tests that met one:
 - [ ] The server still dies under `tests/bugs/core_5488_running_sttm_test.py` and `core_5658_test.py`
       (not memory: 78 MB when the file began). An UPDATE / DELETE over wide rows is 7 KB a row (144 MB for
       20,000 `VARCHAR(32000)` rows). `gh_8665` adds 320 MB that stays.
+- [ ] AN OLDER CLIENT LIBRARY CANNOT ATTACH (found by CI, 2026-12-16): the GitHub runner's own
+      `libfbclient.so.2` (Ubuntu 24.04's package, not this build's) fails every python-driver attach to
+      fcwire with "Invalid clumplet buffer structure: path length doesn't match with clumplet", while the
+      same library attaches to the engine. `ClumpletReader::getPath` is read for the server's plugin list
+      and key types (`remote.cpp`): something this server sends there is one byte off for a stricter
+      reader. Reproduce with that package's library and compare the accept data byte for byte.
 - [ ] Service starts not framed (21): trace sessions (action 22), validate / repair, `local_backup`.
 - [ ] A self-referencing CTE beside another CTE (14).
 - [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and

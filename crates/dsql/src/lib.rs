@@ -11854,6 +11854,10 @@ enum TrigStmt {
         user: Option<Val>,
         pwd: Option<Val>,
         role: Option<Val>,
+        /// `WITH AUTONOMOUS TRANSACTION` (1) / `WITH COMMON TRANSACTION`
+        /// (2): blr_exec_stmt_tran_clone and that byte, after the sql
+        /// and before the parameters (measured on 2182)
+        tra: Option<u8>,
         run: Option<(u8, Box<TrigStmt>)>,
     },
     /// INSERT INTO tgt (cols) SELECT ... - a marks(1, 4)-stamped
@@ -12580,6 +12584,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             user,
             pwd,
             role,
+            tra,
             run,
         } => {
             if let Some((label, _)) = run {
@@ -12608,6 +12613,10 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                     out.push(tag);
                     emit_val(out, v);
                 }
+            }
+            if let Some(t) = tra {
+                out.push(9); // blr_exec_stmt_tran_clone
+                out.push(*t);
             }
             if !ins.is_empty() {
                 let named = ins[0].0.is_some();
@@ -15560,9 +15569,26 @@ impl<'a> P<'a> {
     /// ON EXTERNAL <v>, AS USER <v>, PASSWORD <v>, ROLE <v>.
     fn exec_stmt_mods(
         &mut self,
-    ) -> Option<(Option<Val>, Option<Val>, Option<Val>, Option<Val>)> {
+    ) -> Option<(Option<Val>, Option<Val>, Option<Val>, Option<Val>, Option<u8>)> {
         let (mut ds, mut user, mut pwd, mut role) = (None, None, None, None);
+        let mut tra: Option<u8> = None;
         loop {
+            // WITH AUTONOMOUS | COMMON TRANSACTION (CALLER PRIVILEGES
+            // stays refused: the server does not run the text with the
+            // routine's own rights)
+            if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "WITH") {
+                let which = match self.t.get(self.i + 1) {
+                    Some(Tok::Ident(w)) if w == "AUTONOMOUS" => 1,
+                    Some(Tok::Ident(w)) if w == "COMMON" => 2,
+                    _ => return None,
+                };
+                if !matches!(self.t.get(self.i + 2), Some(Tok::Ident(w)) if w == "TRANSACTION") || tra.is_some() {
+                    return None;
+                }
+                self.i += 3;
+                tra = Some(which);
+                continue;
+            }
             if self.kw("ON") {
                 if !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "EXTERNAL")
                     || ds.is_some()
@@ -15597,7 +15623,12 @@ impl<'a> P<'a> {
                 break;
             }
         }
-        Some((ds, user, pwd, role))
+        // (where the transaction byte sits among a data source's, a
+        // user's and a role's is unmeasured)
+        if tra.is_some() && (ds.is_some() || user.is_some() || pwd.is_some() || role.is_some()) {
+            return None;
+        }
+        Some((ds, user, pwd, role, tra))
     }
 
     /// An optional RETURNING col [, ...] INTO :v [, ...] tail on a
@@ -18587,7 +18618,12 @@ impl<'a> P<'a> {
                     return None;
                 }
                 let (sql, ins) = self.exec_stmt_sql_arg()?;
-                let (data_src, user, pwd, role) = self.exec_stmt_mods()?;
+                let (data_src, user, pwd, role, tra) = self.exec_stmt_mods()?;
+                // (the LOOP form with a transaction of its own stays
+                // refused: the server's interpreter does not run it)
+                if tra.is_some() {
+                    return None;
+                }
                 let full = !ins.is_empty()
                     || data_src.is_some()
                     || user.is_some()
@@ -18634,6 +18670,7 @@ impl<'a> P<'a> {
                         user,
                         pwd,
                         role,
+                        tra,
                         run: Some((label, body)),
                     });
                 }
@@ -18686,8 +18723,9 @@ impl<'a> P<'a> {
                 // parameters; then the optional modifiers - either
                 // of which forces the FULL blr_exec_stmt form
                 let (sql, ins) = self.exec_stmt_sql_arg()?;
-                let (data_src, user, pwd, role) = self.exec_stmt_mods()?;
+                let (data_src, user, pwd, role, tra) = self.exec_stmt_mods()?;
                 let full = !ins.is_empty()
+                    || tra.is_some()
                     || data_src.is_some()
                     || user.is_some()
                     || pwd.is_some()
@@ -18733,6 +18771,7 @@ impl<'a> P<'a> {
                         user,
                         pwd,
                         role,
+                        tra,
                         run: None,
                     });
                 }
