@@ -46,10 +46,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
   - [x] DECFLOAT: a special (`Inf`, a signed sNaN with a payload) is a value a row stores - VALUES, UPDATE, INSERT ..
         SELECT, a VARCHAR column, traps or none - `qa/serve-real-dfspecial.sh` (2026-12-16; it was refused at
         prepare, traps or none);
-  - [ ] DECFLOAT: a special into an INTEGER / DOUBLE column is a refusal (bare 42000) where the engine raises per
-        row (22000 *invalid operation*; 22003 *Floating-point overflow* for an Infinity into a DOUBLE) - the INSERT
-        constant fold has no error carrier; `-(-0.0e0)` is described with no name where the engine names it
-        CONSTANT;
+  - [x] DECFLOAT: a special into an INTEGER / DOUBLE column raises or converts under the traps, as the engine's
+        assignment does - `qa/serve-real-dfstore.sh` (2026-12-16; it was a bare 42000 at prepare);
+  - [ ] `-(-0.0e0)` is described with no name where the engine names it CONSTANT;
   - [ ] `SET BLOB ALL` over `RDB$PROCEDURE_BLR` fails here ("filter not found to convert type 2 to type 1": no
         BLR-to-text filter), and `HASH(<blob>)` refuses;
   - [x] a transaction has no id before its first write: `CURRENT_TRANSACTION` refused in every form and

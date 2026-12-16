@@ -31,6 +31,16 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   (11 cells; the previous binary differs in all 11) compares what the id
   equals - the two servers number differently. getcontext's TRANSACTION_ID
   NULL cell moved there.
+- **A DECFLOAT SPECIAL STORED INTO A NUMERIC COLUMN IS CONVERTED, OR
+  RAISES.** An Infinity or a NaN into an INTEGER / BIGINT / NUMERIC /
+  DOUBLE / FLOAT column was refused at prepare (a bare 42000: the INSERT's
+  constant fold had no error carrier, UPDATE's SET answered "does not
+  fit"). The engine converts it under the session's traps: into an exact
+  column 22000 under the Invalid trap and 0 without; into a DOUBLE an
+  Infinity is the bare 22003 under the Overflow trap and the signed
+  infinity without, a NaN 22000 / NaN (`df_special_store`). The INSERT
+  carries the raise to execute as a subquery's raise is carried.
+  `qa/serve-real-dfstore.sh` (15 cells; the previous binary differs in 13).
 
 ## 2026-12-16 — a compiled request is kept
 

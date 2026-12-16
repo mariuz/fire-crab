@@ -39592,6 +39592,26 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
         // each value is ASSIGNED TO ITS COLUMN, whose type decides the
         // literal fold ([ItemFold]): the destination per position, read
         // ahead of the target-list resolution below
+        let dest_dtypes: Vec<u8> = db
+            .as_ref()
+            .and_then(|dbr| {
+                let meta = dbr.relation_meta(table)?;
+                let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+                let fids: Vec<usize> = match &collist {
+                    Some(names) => names
+                        .iter()
+                        .map(|n| find_col(&meta.columns, n).map(|rc| rc.field_id as usize))
+                        .collect::<Option<_>>()?,
+                    None => meta
+                        .columns
+                        .iter()
+                        .map(|c| c.field_id as usize)
+                        .filter(|f| !is_computed_fid(descs, *f))
+                        .collect(),
+                };
+                fids.iter().map(|f| descs.get(*f).map(|d| d.dtype)).collect()
+            })
+            .unwrap_or_default();
         let dest_folds: Vec<ItemFold> = db
             .as_ref()
             .and_then(|dbr| {
@@ -39731,9 +39751,26 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                     if !typed && matches!(v, Value::Null) {
                         return None;
                     }
+                    // a DECFLOAT special into a numeric column raises at
+                    // EXECUTE, the first in the list's order
+                    // ([df_special_store_error]) - the carrier a
+                    // subquery's raise already uses
+                    let special = match dest_dtypes.get(part_no).map(|t| df_special_store(&v, *t)) {
+                        Some(Err(err)) => {
+                            if subq_raise.is_none() {
+                                subq_raise = Some(err);
+                            }
+                            None
+                        }
+                        Some(Ok(wp)) => wp,
+                        None => None,
+                    };
                     if std::env::var("FC_SRV_TRACE").is_ok() {
                         eprintln!("[srv] insert const-expr {:?} -> {}", part_text, v.render());
                     }
+                    if let Some(wp) = special {
+                        InsVal::Wire(wp)
+                    } else {
                     let wp = expr_value_to_wireparam(&e, &v, &[])?;
                     // an INT128-TYPED value keeps the 128-bit shape even
                     // when it fits i64: the shape is what tells the store
@@ -39759,6 +39796,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                         InsVal::ApproxConst(Some(wp), text)
                     } else {
                         InsVal::Wire(wp)
+                    }
                     }
                     }
                 }
@@ -46763,7 +46801,9 @@ fn execute_dml_collecting_inner(
                             }
                             continue;
                         }
+                        let special = df_special_store(&v, d.dtype).map_err(ExecErr::Eval)?;
                         let wp = match (&v, d.dtype) {
+                            _ if special.is_some() => special.clone().unwrap_or(WireParam::Null),
                             (Value::Bool(b), dtype::TEXT | dtype::VARYING) => {
                                 WireParam::Text((if *b { "TRUE" } else { "FALSE" }).to_string())
                             }
@@ -47697,6 +47737,48 @@ fn wire_value_fit_error(d: &Descriptor, wp: &WireParam) -> Option<EvalErr> {
 /// source that does not fit an exact column is the engine's prefixed
 /// *Integer overflow*, not *numeric value is out of range*
 /// ([EvalErr::IntegerOverflowArith]).
+/// A DECFLOAT SPECIAL STORED INTO A NUMERIC COLUMN, as the engine's
+/// assignment converts it under the session's traps (measured on 2182):
+///
+///  * into an exact column (SMALLINT .. INT128, NUMERIC) any special is
+///    an invalid operation - the bare 22000 under the Invalid trap, 0
+///    without it;
+///  * into a DOUBLE / FLOAT an Infinity overflows - the bare 22003
+///    *Floating-point overflow* under the Overflow trap, the signed IEEE
+///    infinity without it - and a NaN (quiet or signalling, either sign)
+///    is invalid - 22000 under the Invalid trap, the IEEE NaN without it.
+///
+/// Ok(None): not a special, or a column that takes it as itself (DECFLOAT,
+/// text); Ok(Some(wp)): the value that lands instead.
+fn df_special_store(v: &Value, dtype: u8) -> Result<Option<WireParam>, EvalErr> {
+    use fire_crab_ods::decfloat::Dec;
+    let approx = matches!(dtype, dtype::DOUBLE | dtype::REAL);
+    let exact = matches!(dtype, dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128);
+    if !approx && !exact {
+        return Ok(None);
+    }
+    let Some(dec) = dec_of(v) else { return Ok(None) };
+    let traps = DECFLOAT_TRAPS.with(|t| t.get());
+    let invalid = || {
+        if traps & DF_TRAP_INVALID != 0 {
+            Err(EvalErr::DecfloatInvalidOperation)
+        } else {
+            Ok(())
+        }
+    };
+    match dec {
+        Dec::Finite { .. } => Ok(None),
+        _ if exact => invalid().map(|()| Some(WireParam::Int(0, 0))),
+        Dec::Infinity { neg } => {
+            if traps & DF_TRAP_OVERFLOW != 0 {
+                return Err(EvalErr::FloatOverflowBare);
+            }
+            Ok(Some(WireParam::Double(if neg { f64::NEG_INFINITY } else { f64::INFINITY })))
+        }
+        Dec::Nan { .. } => invalid().map(|()| Some(WireParam::Double(f64::NAN))),
+    }
+}
+
 fn fit_or_src(d: &Descriptor, wp: &WireParam, int128_src: bool, msg: &str) -> ExecErr {
     match wire_value_fit_error(d, wp) {
         Some(EvalErr::NumericOutOfRange) if int128_src => match wp {
