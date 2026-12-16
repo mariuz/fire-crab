@@ -9531,6 +9531,12 @@ fn mon_rows(
     rel: u16,
     formats: &[(u8, Vec<Descriptor>)],
 ) -> Option<Vec<Vec<Value>>> {
+    // every virtual relation is a SYSTEM one (relations.h, `rel_virtual`),
+    // below USER_DEF_REL_INIT_ID (ods.h: 128): a user table's scan asks
+    // none of the names below - it asked a dozen, every scan
+    if rel >= 128 {
+        return None;
+    }
     let image = db.bytes();
     // the relation is named by its ID here, so the name is resolved the
     // other way round - one lookup, and only for a file that HAS the
