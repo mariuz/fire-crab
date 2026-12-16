@@ -38,11 +38,20 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 - [ ] **P2** Then the refusals: `RDB$DB_KEY` and `WHERE CURRENT OF`; a mixed multi-clause `ALTER TABLE`;
       `ALTER COLUMN TYPE` on an indexed column (new); a `SELECT *` view after `ALTER TABLE ADD` on its base
       (unreadable - new, wider than recorded); CTE shapes; scalar subqueries over non-exact types; the refused DDL list.
-- [ ] **P2** `SET PLAN ON` prints no plan - until it does no plan bullet is measurable through isql.
+- [ ] **P2** `SET PLAN ON` / `SET EXPLAIN ON` print a plan for a single-table statement only (2026-12-16,
+      `qa/serve-real-planline.sh`); joins, aggregates, views and the Sort node are left.
 - [ ] **P2** `RDB$DEBUG_INFO` for routines; the bare `42000` messages (list in the roadmap).
 - [ ] **P2** Services: `action_db_stats` answers a malformed status vector (new); a restore of a backup holding a
       quoted lower-case domain fails (new); REPAIR / VALIDATE / PROPERTIES / users / trace / log.
 - [ ] **P2** MON$: system attachments, IO / record / memory statistics.
+- [ ] **P3** OLTP-EMUL (FirebirdSQL/oltp-emul, the engine project's own OLTP workload: many concurrent isql
+      sessions over a business-document schema, scored in business actions per minute, with memory
+      peaks from `MON$MEMORY_USAGE`; what firebirdtest.com charts per build). In order: (1) its schema and
+      stored procedures BUILD on fire-crab - a DDL / PSQL surface check of its own, expected to stop on
+      packages-free but trigger- and GTT-heavy code; (2) ONE session runs the workload to the end with
+      the same final table contents as on the engine; (3) N sessions, which needs the lock manager and
+      MVCC phases above; (4) the score beside the engine's on the same box, and both on the status page;
+      (5) a scheduled workflow, as the upstream suite's plan below.
 - [ ] **P3** System packages, batch API, `ON EXTERNAL`, UDR / plugins, trace, encryption, replication,
       Windows / XNET, external tables.
 - [ ] **P4** A Rust fbclient; standalone isql / gbak / gfix / gsec / nbackup; decide on gpre / qli.

@@ -86,7 +86,7 @@ svc() { # <mgr> <args...> -> "output|rc=N", elapsed seconds normalized
     local out rc
     out=$("$FBSVCMGR" "$mgr" user "$U" password "$P" "$@" 2>&1); rc=$?
     printf '%s|rc=%s' \
-        "$(printf '%s' "$out" | sed 's/elapsed\t[0-9]* sec/elapsed\tN sec/' | tr '\n' '|')" "$rc"
+        "$(printf '%s' "$out" | sed 's/elapsed\t-\?[0-9]* sec/elapsed\tN sec/' | tr '\n' '|')" "$rc"
 }
 EMGR="localhost:service_mgr"
 FMGR="127.0.0.1/$PORT:service_mgr"

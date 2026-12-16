@@ -1,0 +1,7 @@
+{
+  "measured": "2026-12-16",
+  "suite": "FirebirdSQL/firebird-qa",
+  "fire_crab": {"passed": 914, "total": 2893},
+  "engine": {"passed": 2485, "total": 2899, "measured": "2026-12-15"},
+  "note": "Run by hand on the development box (qa/upstream-qa.sh); not yet a workflow."
+}

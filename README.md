@@ -4,6 +4,8 @@ An incremental conversion of the [Firebird](https://github.com/FirebirdSQL/fireb
 database engine from C++ to Rust — started bottom-up from the storage layer,
 tested differentially against the real engine from the first commit.
 
+**Status and test results, updated after every CI run: <https://mariuz.github.io/fire-crab/>**
+
 ## What this is (and is not)
 
 Firebird's engine is on the order of a million lines of C++ with thirty years

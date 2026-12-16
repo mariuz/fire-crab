@@ -17,6 +17,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 ## 2026-12-16 — a plan is answered
 
 ### Added
+- **A STATUS PAGE** (`site/`, GitHub Pages, https://mariuz.github.io/fire-crab/),
+  rebuilt by the actions after every run: the verdict of the last run,
+  cells and gates agreeing with the engine, unit and engine-in-engine
+  tests, the roadmap's phases, the upstream suite's figure, the known
+  differences with their reasons, and every gate, searchable.
+  `qa/site-data.py` reads a sweep log into the page's data;
+  `qa/site-build.sh` carries the other tier and the history over from
+  the live page.
+- CI: the ENGINE-IN-ENGINE tests run (the UDR module, the hybrid engine,
+  `crates/cxx` with the engine linked - a skip fails the run), and the
+  cached engine no longer dies on a symlink into its build tree.
 - **THE LEGACY PLAN LINE** (`isc_info_sql_get_plan`, what `SET PLAN ON`
   and `SET PLANONLY` print). Every statement was answered an empty
   string; 308 files of the upstream suite have a plan in their expected
