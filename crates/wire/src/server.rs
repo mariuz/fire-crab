@@ -33368,7 +33368,9 @@ fn plan_create_collation(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     if toks.len() < 5 || !toks[0].eq_ignore_ascii_case("CREATE") || !toks[1].eq_ignore_ascii_case("COLLATION") {
         return None;
     }
-    let name = unquote_ident(toks[2])?;
+    // CANONICAL names: a bare `name_coll` is NAME_COLL in the catalogue (it
+    // was stored as written, and then no COLLATE ever found it)
+    let name = canon_ident(toks[2])?;
     if !toks[3].eq_ignore_ascii_case("FOR") {
         return None;
     }
@@ -33380,10 +33382,26 @@ fn plan_create_collation(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         if b.eq_ignore_ascii_case("EXTERNAL") {
             return None; // an external collation module - out of surface
         }
-        base = unquote_ident(b)?;
+        base = canon_ident(b)?;
         i += 2;
+    } else {
+        // no FROM: the new name must itself be a collation the character
+        // set has installed (measured: `CREATE COLLATION C5 FOR UTF8` is
+        // "Collation C5 not installed for character set"), and those all
+        // exist already - nothing this server can make
+        return None;
     }
     let (mut pad, mut ci, mut ai) = (true, false, false);
+    // FROM a collation that is itself derived: the new one takes that
+    // one's attributes and ITS base (measured: `FROM UNICODE_CI` stores
+    // base UNICODE, attributes 3)
+    if charset_id == 4 {
+        match base.as_str() {
+            "UNICODE_CI" => { base = "UNICODE".into(); ci = true; }
+            "UNICODE_CI_AI" => { base = "UNICODE".into(); ci = true; ai = true; }
+            _ => {}
+        }
+    }
     while let Some(t) = toks.get(i) {
         let t = t.trim_end_matches(';');
         let next = toks.get(i + 1).map(|x| x.trim_end_matches(';').to_ascii_uppercase());
@@ -33412,7 +33430,7 @@ fn plan_drop_collation(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     if toks.len() != 3 || !toks[0].eq_ignore_ascii_case("DROP") || !toks[1].eq_ignore_ascii_case("COLLATION") {
         return None;
     }
-    Some((Plan::DropCollation { name: unquote_ident(toks[2])? }, Vec::new()))
+    Some((Plan::DropCollation { name: canon_ident(toks[2].trim_end_matches(';'))? }, Vec::new()))
 }
 
 /// The pieces of a `CREATE`/`ALTER MAPPING` this server writes to

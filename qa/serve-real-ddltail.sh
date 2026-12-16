@@ -201,5 +201,22 @@ CREATE TABLE SALARY_HISTORY (
 insert into salary_history (empno, change_date, old_salary, new_salary, updater_id) values (1, '2020-01-02', 1000, 1100.50, 'x');
 select * from salary_history;
 Q
-echo "ran 5 sections"
+# 6. CREATE COLLATION's catalog row: the name CANONICAL (a bare name_coll
+#    was stored as written, and no COLLATE found it - the first statement
+#    OLTP-EMUL's schema trips on), and FROM a derived collation taking
+#    that one's attributes and base.
+section collations 0 3<<'E' 4<<'Q'
+create table zz (a int);
+E
+create collation name_coll for utf8 from unicode case insensitive;
+create collation "Mixed" for utf8 from unicode_ci;
+create collation c3 for utf8 from unicode_ci_ai;
+create collation c4 for utf8 from unicode_ci accent insensitive no pad;
+commit;
+select rdb$collation_name, rdb$collation_attributes, rdb$base_collation_name, rdb$character_set_id from rdb$collations where rdb$system_flag = 0 order by 1;
+drop collation name_coll;
+commit;
+select rdb$collation_name from rdb$collations where rdb$system_flag = 0 order by 1;
+Q
+echo "ran 6 sections"
 exit $fail

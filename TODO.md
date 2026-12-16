@@ -54,8 +54,14 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       (5) a scheduled workflow, as the upstream suite's plan below.
       2026-12-16: step (1) is measured, `qa/oltp-emul.sh`, weekly in `oltp-emul.yml` and on the status page.
       The engine builds all of it; here 359 statements are refused (174 in the DDL script) and the database
-      ends with 39 of 57 tables, 5 of 99 views, 28 of 117 procedures, 7 of 32 functions. Next: rank the
-      refusals by the statement's first words (the vectors are bare `42000 Dynamic SQL Error`).
+      ends with 39 of 57 tables, 5 of 99 views, 28 of 117 procedures, 7 of 32 functions. Ranked (`FC_SRV_TRACE=1`):
+      THE FIRST BLOCKER IS A USER-DEFINED COLLATION AS A COLUMN'S - `create domain dm_name as varchar(80)
+      character set utf8 collate name_coll` is refused (`collation_name_id` knows the four built-in UTF8
+      ones by id; a user collation needs the RDB$COLLATIONS lookup and its base + attributes carried
+      wherever 3 / 4 are tested today), and `create collation .. 'NUMERIC-SORT=1'` (a specific-attributes
+      string). Five domains fall with them, then the tables typed by those, then 229 `create or alter`
+      views / functions / procedures over those tables. After that: `return <boolean expression>` and
+      `return fn(..)` in a function body, `for with .. select`, `execute statement (..) (..)`.
 - [ ] **P3** System packages, batch API, `ON EXTERNAL`, UDR / plugins, trace, encryption, replication,
       Windows / XNET, external tables.
 - [ ] **P4** A Rust fbclient; standalone isql / gbak / gfix / gsec / nbackup; decide on gpre / qli.
