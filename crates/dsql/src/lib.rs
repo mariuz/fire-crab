@@ -3013,7 +3013,9 @@ impl<'a> P<'a> {
         }
         self.i += 1;
         let v = self.val()?;
-        if !matches!(v, Val::InParam(_) | Val::LocalVar(_)) {
+        // (a parenthesised literal is the literal - measured on 2182:
+        // `FIRST (1)` is blr_first over blr_literal long 1)
+        if !matches!(v, Val::InParam(_) | Val::LocalVar(_) | Val::Int(_)) {
             return None; // general limit expressions: unprobed
         }
         if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
@@ -11067,6 +11069,9 @@ struct BodyOut {
     /// sub_type 2, precision 12), which the descriptor alone loses
     in_decls: Vec<Option<(i16, i16)>>,
     out_decls: Vec<Option<(i16, i16)>>,
+    /// parallel to `ins` / `outs`: how each type was written ([DeclType])
+    in_types: Vec<DeclType>,
+    out_types: Vec<DeclType>,
     /// parallel to `ins`: an input parameter's DEFAULT value SOURCE
     /// (`5`, `'x'`, `NULL`), or None. Procedures only, literals only -
     /// the wire turns the source into RDB$DEFAULT_SOURCE / VALUE.
@@ -11088,6 +11093,122 @@ struct BodyOut {
 /// The NUMERIC(p, s) / DECIMAL(p, s) spelling at the parser's position,
 /// as (RDB$FIELD_SUB_TYPE 1|2, RDB$FIELD_PRECISION p); None for any
 /// other type.
+/// HOW A DECLARED TYPE WAS WRITTEN, where the engine's BLR keeps the
+/// writing and not the type: a parameter or variable declared by a
+/// DOMAIN's name, `TYPE OF <domain>`, `TYPE OF COLUMN <rel>.<col>`, and
+/// a trailing `NOT NULL`. Measured (2182) - the descriptor's place in
+/// the message and in `blr_declare` holds, instead of the type's bytes,
+///   blr_domain_name <1 full | 0 type-of> <len> <name>
+///   blr_column_name 0 <len> <rel> <len> <col>
+/// each behind a `blr_not_nullable` when NOT NULL was said.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeclType {
+    pub written: Option<Written>,
+    pub not_null: bool,
+}
+
+impl DeclType {
+    /// A FULL domain or a NOT NULL: the engine checks such an input as
+    /// it arrives and starts such a variable with `blr_init_variable`.
+    pub fn checks(&self) -> bool {
+        self.not_null || matches!(self.written, Some(Written::Domain { full: true, .. }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Written {
+    Domain { name: String, full: bool },
+    Column { rel: String, col: String },
+}
+
+thread_local! {
+    /// the DOMAINS a declaration may name, with their types - set by
+    /// the caller as the catalog is ([set_domains])
+    static DOMAINS: std::cell::RefCell<Vec<(String, TypeSpec)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The domains a routine's declarations may name (`P D_DATE`, `TYPE OF
+/// D_DATE`), each with its type. Empty leaves those spellings refused.
+pub fn set_domains(domains: Vec<(String, TypeSpec)>) {
+    DOMAINS.with(|d| *d.borrow_mut() = domains);
+}
+
+fn domain_spec(name: &str) -> Option<TypeSpec> {
+    DOMAINS.with(|d| d.borrow().iter().find(|(n, _)| n == name).map(|(_, t)| *t))
+}
+
+fn emit_decl(out: &mut Vec<u8>, d: Dsc, t: &DeclType) {
+    if t.not_null {
+        out.push(20); // blr_not_nullable
+    }
+    match &t.written {
+        None => emit_dsc(out, d),
+        Some(Written::Domain { name, full }) => {
+            out.push(18); // blr_domain_name
+            out.push(u8::from(*full));
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+        }
+        Some(Written::Column { rel, col }) => {
+            out.push(21); // blr_column_name
+            out.push(0); // blr_domain_type_of
+            out.push(rel.len() as u8);
+            out.extend_from_slice(rel.as_bytes());
+            out.push(col.len() as u8);
+            out.extend_from_slice(col.as_bytes());
+        }
+    }
+}
+
+impl P<'_> {
+    /// A DECLARATION's type: [P::cast_target], or one of the spellings
+    /// [DeclType] keeps, then an optional `NOT NULL`.
+    fn decl_type(&mut self) -> Option<(Dsc, DeclType)> {
+        let word = |p: &Self, k: usize, w: &str| matches!(p.t.get(p.i + k), Some(Tok::Ident(x)) if x == w);
+        let mut dt = DeclType::default();
+        let dsc = if word(self, 0, "TYPE") && word(self, 1, "OF") {
+            self.i += 2;
+            if word(self, 0, "COLUMN") {
+                self.i += 1;
+                let (Some(Tok::Ident(rel)), Some(Tok::Dot), Some(Tok::Ident(col))) =
+                    (self.t.get(self.i), self.t.get(self.i + 1), self.t.get(self.i + 2))
+                else {
+                    return None;
+                };
+                let spec = CATALOG.with(|c| {
+                    c.borrow()
+                        .iter()
+                        .find(|(r, _)| r == rel)
+                        .and_then(|(_, cols)| cols.iter().find(|(n, _)| n == col).and_then(|(_, t)| *t))
+                })?;
+                dt.written = Some(Written::Column { rel: rel.clone(), col: col.clone() });
+                self.i += 3;
+                spec.dsc()
+            } else {
+                let Some(Tok::Ident(name)) = self.t.get(self.i) else { return None };
+                let spec = domain_spec(name)?;
+                dt.written = Some(Written::Domain { name: name.clone(), full: false });
+                self.i += 1;
+                spec.dsc()
+            }
+        } else if let Some((name, spec)) = match self.t.get(self.i) {
+            Some(Tok::Ident(name)) => domain_spec(name).map(|s| (name.clone(), s)),
+            _ => None,
+        } {
+            dt.written = Some(Written::Domain { name, full: true });
+            self.i += 1;
+            spec.dsc()
+        } else {
+            self.cast_target()?
+        };
+        if word(self, 0, "NOT") && word(self, 1, "NULL") {
+            self.i += 2;
+            dt.not_null = true;
+        }
+        Some((dsc, dt))
+    }
+}
+
 fn numeric_decl(p: &P) -> Option<(i16, i16)> {
     let Some(Tok::Ident(w)) = p.t.get(p.i) else { return None };
     let sub = match w.as_str() {
@@ -11104,6 +11225,90 @@ fn numeric_decl(p: &P) -> Option<(i16, i16)> {
     }
 }
 
+static GDS_KNOWN: std::sync::OnceLock<fn(&str) -> bool> = std::sync::OnceLock::new();
+
+/// Who knows the engine's GDSCODE symbols (`ARITH_EXCEPT`, ..): the
+/// table lives with the server's status codes, not here. Until one is
+/// set, every name is taken.
+pub fn set_gds_validator(known: fn(&str) -> bool) {
+    let _ = GDS_KNOWN.set(known);
+}
+
+impl P<'_> {
+    /// The `WHEN <codes> DO <statement>` sections that may close a
+    /// block - a nested one ([TrigStmt::HandledBlock]) and a routine's
+    /// own outermost one alike.
+    fn handlers(&mut self) -> Option<Vec<(Vec<HandlerCode>, TrigStmt)>> {
+        let mut handlers: Vec<(Vec<HandlerCode>, TrigStmt)> = Vec::new();
+        while self.kw("WHEN") {
+            // one WHEN may guard SEVERAL conditions, comma-separated
+            // (WHEN EXCEPTION A, EXCEPTION B DO ...); the server
+            // interpreter already splits on the comma, and the BLR
+            // carries them as one error-handler with a count
+            let mut codes: Vec<HandlerCode> = Vec::new();
+            loop {
+                let code = if self.kw("ANY") {
+                    HandlerCode::Any
+                } else if self.kw("EXCEPTION") {
+                    let Some(Tok::Ident(n)) = self.t.get(self.i) else {
+                        return None;
+                    };
+                    let n = n.clone();
+                    self.i += 1;
+                    HandlerCode::Exception(n)
+                } else if self.kw("GDSCODE") {
+                    let Some(Tok::Ident(n)) = self.t.get(self.i) else {
+                        return None;
+                    };
+                    let n = n.clone();
+                    // an unknown symbol is the engine's "status code @1
+                    // unknown" at CREATE: refuse it ([set_gds_validator])
+                    if GDS_KNOWN.get().is_some_and(|known| !known(&n)) {
+                        return None;
+                    }
+                    self.i += 1;
+                    HandlerCode::Gds(n)
+                } else if self.kw("SQLCODE") {
+                    let neg = matches!(self.t.get(self.i), Some(Tok::Minus));
+                    if neg {
+                        self.i += 1;
+                    }
+                    let Some(Tok::Int(v)) = self.t.get(self.i) else {
+                        return None;
+                    };
+                    let v = i16::try_from(*v).ok()?;
+                    self.i += 1;
+                    HandlerCode::SqlCode(if neg { -v } else { v })
+                } else if self.kw("SQLSTATE") {
+                    let Some(Tok::Str(s)) = self.t.get(self.i) else {
+                        return None;
+                    };
+                    let s = s.clone();
+                    self.i += 1;
+                    HandlerCode::SqlState(s)
+                } else {
+                    return None;
+                };
+                codes.push(code);
+                if matches!(self.t.get(self.i), Some(Tok::Comma)) {
+                    self.i += 1;
+                    continue;
+                }
+                break;
+            }
+            if !self.kw("DO") {
+                return None;
+            }
+            // a handler's body may itself carry handlers - the
+            // nested block emits blr_block again, WITH its own
+            // error-handler section (probed)
+            let h = self.trig_stmt()?;
+            handlers.push((codes, h));
+        }
+        Some(handlers)
+    }
+}
+
 fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     // optional INPUT parameters: message 0, one dsc + null-flag short
     // per parameter, NO EOF slot
@@ -11111,6 +11316,9 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     let mut in_defaults: Vec<Option<String>> = Vec::new();
     let mut in_decls: Vec<Option<(i16, i16)>> = Vec::new();
     let mut out_decls: Vec<Option<(i16, i16)>> = Vec::new();
+    let mut in_types: Vec<DeclType> = Vec::new();
+    let mut out_types: Vec<DeclType> = Vec::new();
+    let mut local_types: Vec<DeclType> = Vec::new();
     if matches!(p.t.get(p.i), Some(Tok::LParen)) {
         p.i += 1;
         // `()` - an EMPTY list, the same as none (a function may say it)
@@ -11127,7 +11335,8 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
             let name = name.clone();
             p.i += 1;
             in_decls.push(numeric_decl(p));
-            let dsc = p.cast_target()?;
+            let (dsc, written) = p.decl_type()?;
+            in_types.push(written);
             // optional DEFAULT / = <literal>. Procedures only (a function
             // parameter default is refused for now); a literal only
             // (integer, optionally signed; string; NULL) - an expression
@@ -11173,7 +11382,8 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         if !p.kw("RETURNS") {
             return None;
         }
-        let dsc = p.cast_target()?;
+        let (dsc, written) = p.decl_type()?;
+        out_types.push(written);
         params.push((String::new(), dsc));
         if matches!(p.t.get(p.i), Some(Tok::Ident(w)) if w == "DETERMINISTIC")
         {
@@ -11195,7 +11405,8 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
             let name = name.clone();
             p.i += 1;
             out_decls.push(numeric_decl(p));
-            let dsc = p.cast_target()?;
+            let (dsc, written) = p.decl_type()?;
+            out_types.push(written);
             params.push((name, dsc));
             match p.t.get(p.i)? {
                 Tok::Comma => p.i += 1,
@@ -11275,7 +11486,8 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         if scroll {
             return None;
         }
-        let dsc = p.cast_target()?;
+        let (dsc, written) = p.decl_type()?;
+        local_types.push(written);
         p.local_vars.push(name);
         let init = if matches!(p.t.get(p.i), Some(Tok::Cmp(CmpOp::Eql))) {
             p.i += 1;
@@ -11294,8 +11506,13 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         return None;
     }
     let mut stmts: Vec<TrigStmt> = Vec::new();
-    while !p.kw("END") {
+    while !matches!(p.t.get(p.i), Some(Tok::Ident(w)) if w == "END" || w == "WHEN") {
         stmts.push(p.trig_stmt()?);
+    }
+    // the routine's OWN block may end in handlers, as any block may
+    let top_handlers = p.handlers()?;
+    if !p.kw("END") {
+        return None;
     }
     if sub {
         // a spare ; may follow a subroutine's END
@@ -11315,8 +11532,8 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         out.push(blr::MESSAGE);
         out.push(0);
         out.extend_from_slice(&((2 * inputs.len()) as u16).to_le_bytes());
-        for (_, d) in &inputs {
-            emit_dsc(&mut out, *d);
+        for ((_, d), t) in inputs.iter().zip(&in_types) {
+            emit_decl(&mut out, *d, t);
             out.push(blr::SHORT);
             out.push(0);
         }
@@ -11326,8 +11543,8 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     out.push(blr::MESSAGE);
     out.push(1);
     out.extend_from_slice(&((2 * n + 1) as u16).to_le_bytes());
-    for (_, d) in &params {
-        emit_dsc(&mut out, *d);
+    for ((_, d), t) in params.iter().zip(&out_types) {
+        emit_decl(&mut out, *d, t);
         out.push(blr::SHORT);
         out.push(0);
     }
@@ -11341,12 +11558,33 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         out.push(0);
     }
     out.push(blr::BEGIN);
+    // an input declared by a domain, or NOT NULL, is READ once so that
+    // the engine checks it (`DsqlCompilerScratch.cpp`: "to validate
+    // input parameters we need only to read its value. Assigning it to
+    // null is an easy way")
+    for (i, t) in in_types.iter().enumerate() {
+        if t.checks() {
+            out.push(blr::ASSIGNMENT);
+            out.push(blr::PARAMETER2);
+            out.push(0);
+            out.extend_from_slice(&((2 * i) as u16).to_le_bytes());
+            out.extend_from_slice(&((2 * i + 1) as u16).to_le_bytes());
+            out.push(blr::NULL);
+        }
+    }
     // outputs then locals, ONE variable space, INTERLEAVED
     // declare/init per variable (probed procedure style)
     for (vi, (_, d)) in params.iter().enumerate() {
         out.push(blr::DECLARE);
         out.extend_from_slice(&(vi as u16).to_le_bytes());
-        emit_dsc(&mut out, *d);
+        emit_decl(&mut out, *d, &out_types[vi]);
+        if out_types[vi].checks() {
+            // (`putLocalVariableInit`: a full domain or a NOT NULL
+            // starts as its own default, not as NULL)
+            out.push(184); // blr_init_variable
+            out.extend_from_slice(&(vi as u16).to_le_bytes());
+            continue;
+        }
         out.push(blr::ASSIGNMENT);
         out.push(blr::NULL);
         out.push(blr::VARIABLE);
@@ -11364,7 +11602,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
                 let vi = var_base + li;
                 out.push(blr::DECLARE);
                 out.extend_from_slice(&(vi as u16).to_le_bytes());
-                emit_dsc(&mut out, locals[*li].0);
+                emit_decl(&mut out, locals[*li].0, &local_types[*li]);
             }
             DeclItem::Cur(ci) => {
                 emit_cursor_decl(&mut out, &p.cursor_decls[*ci]);
@@ -11375,6 +11613,11 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         }
     }
     for (li, (_, init)) in locals.iter().enumerate() {
+        if init.is_none() && local_types[li].checks() {
+            out.push(184); // blr_init_variable
+            out.extend_from_slice(&((var_base + li) as u16).to_le_bytes());
+            continue;
+        }
         out.push(blr::ASSIGNMENT);
         match init {
             Some(v) => emit_val(&mut out, v),
@@ -11390,7 +11633,16 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     }
     out.push(blr::LABEL);
     out.push(0);
-    out.push(blr::BEGIN);
+    // measured (2182): `AS BEGIN <s> WHEN ANY DO <h> END` is the label
+    // over blr_block / blr_begin <s> blr_end / the handlers / blr_end -
+    // the handled block in the plain begin's place
+    let handled = !top_handlers.is_empty();
+    if handled {
+        let body = std::mem::take(&mut stmts);
+        emit_trig_stmt(&mut out, &TrigStmt::HandledBlock(body, top_handlers));
+    } else {
+        out.push(blr::BEGIN);
+    }
     // AN EMPTY BODY (`AS BEGIN END`) has no statement list at all - the
     // block is its wrapper alone (measured on 2196: P1 is `label 0, begin,
     // end, end` where a one-statement body is `label 0, begin, begin ..,
@@ -11402,7 +11654,9 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         }
         out.push(blr::END);
     }
-    out.push(blr::END);
+    if !handled {
+        out.push(blr::END);
+    }
     out.push(blr::END);
     if func {
         emit_send_ret(&mut out);
@@ -11417,6 +11671,8 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         in_defaults,
         in_decls,
         out_decls,
+        in_types,
+        out_types,
         outs: params,
         selectable: p.saw_suspend,
         deterministic,
@@ -13223,9 +13479,9 @@ impl<'a> P<'a> {
         if self.kw("SKIP") {
             skip = Some(self.limit_operand()?);
         }
-        if !is_for && (first.is_some() || skip.is_some()) {
-            return None; // FIRST/SKIP in the singular form: unprobed
-        }
+        // (the singular form carries them the same way - measured on
+        // 2182: `SELECT FIRST (1) A FROM T INTO X` is blr_for /
+        // blr_singular over an rse with its blr_first)
         // SELECT DISTINCT - blr_project over the select columns
         // after the boolean (probed); beside a UNION it is the
         // FIRST branch's (slice 46), beside everything else
@@ -18236,6 +18492,7 @@ impl<'a> P<'a> {
     }
 
     fn trig_stmt(&mut self) -> Option<TrigStmt> {
+        note_stmt(self.t, self.i);
         // an optional loop label: `<name>: <WHILE|FOR ...>`
         if let (Some(Tok::Ident(x)), Some(Tok::Colon)) = (self.t.get(self.i), self.t.get(self.i + 1)) {
             if !is_keyword(x) {
@@ -18261,67 +18518,7 @@ impl<'a> P<'a> {
             // WHEN <code> DO <stmt>, repeatable: one error-handler
             // section per WHEN (probed sequential); a handler's body
             // may be a plain statement or a BEGIN..END block
-            let mut handlers: Vec<(Vec<HandlerCode>, TrigStmt)> = Vec::new();
-            while self.kw("WHEN") {
-                // one WHEN may guard SEVERAL conditions, comma-separated
-                // (WHEN EXCEPTION A, EXCEPTION B DO ...); the server
-                // interpreter already splits on the comma, and the BLR
-                // carries them as one error-handler with a count
-                let mut codes: Vec<HandlerCode> = Vec::new();
-                loop {
-                    let code = if self.kw("ANY") {
-                        HandlerCode::Any
-                    } else if self.kw("EXCEPTION") {
-                        let Some(Tok::Ident(n)) = self.t.get(self.i) else {
-                            return None;
-                        };
-                        let n = n.clone();
-                        self.i += 1;
-                        HandlerCode::Exception(n)
-                    } else if self.kw("GDSCODE") {
-                        let Some(Tok::Ident(n)) = self.t.get(self.i) else {
-                            return None;
-                        };
-                        let n = n.clone();
-                        self.i += 1;
-                        HandlerCode::Gds(n)
-                    } else if self.kw("SQLCODE") {
-                        let neg = matches!(self.t.get(self.i), Some(Tok::Minus));
-                        if neg {
-                            self.i += 1;
-                        }
-                        let Some(Tok::Int(v)) = self.t.get(self.i) else {
-                            return None;
-                        };
-                        let v = i16::try_from(*v).ok()?;
-                        self.i += 1;
-                        HandlerCode::SqlCode(if neg { -v } else { v })
-                    } else if self.kw("SQLSTATE") {
-                        let Some(Tok::Str(s)) = self.t.get(self.i) else {
-                            return None;
-                        };
-                        let s = s.clone();
-                        self.i += 1;
-                        HandlerCode::SqlState(s)
-                    } else {
-                        return None;
-                    };
-                    codes.push(code);
-                    if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                        self.i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                if !self.kw("DO") {
-                    return None;
-                }
-                // a handler's body may itself carry handlers - the
-                // nested block emits blr_block again, WITH its own
-                // error-handler section (probed)
-                let h = self.trig_stmt()?;
-                handlers.push((codes, h));
-            }
+            let handlers = self.handlers()?;
             if !self.kw("END") {
                 return None;
             }
@@ -19694,6 +19891,19 @@ impl<'a> P<'a> {
             }
             return Some(TrigStmt::Update(st, org_ctx, new_ctx, sets, wher, ret));
         }
+        // `F(...);` - a function called for its effect alone
+        // (`RDB$SET_CONTEXT(..)`): parse.y's exec_function, an
+        // assignment whose target is blr_null (measured)
+        if let (Some(Tok::Ident(f)), Some(Tok::LParen)) = (self.t.get(self.i), self.t.get(self.i + 1)) {
+            if !is_keyword(f) || f.starts_with("RDB$") {
+                let from = self.val()?;
+                if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
+                    return None;
+                }
+                self.i += 1;
+                return Some(TrigStmt::Assign(from, Val::Null));
+            }
+        }
         // NEW.col = <value>;
         let Some(Tok::Ident(q)) = self.t.get(self.i) else {
             return None;
@@ -20229,6 +20439,10 @@ pub fn set_default_charset(charset: u16, bytes_per_char: u16) {
 /// procedures) a body may read, so a bare name across two streams binds
 /// the way the engine's resolves it. Cleared with an empty list.
 pub fn set_catalog(entries: Vec<(String, Vec<String>)>) {
+    if entries.is_empty() {
+        // the catalog cleared: the domains that rode with it go too
+        DOMAINS.with(|d| d.borrow_mut().clear());
+    }
     set_catalog_typed(
         entries
             .into_iter()
@@ -20523,6 +20737,8 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
         Sub(usize),
     }
     let mut decl_seq: Vec<TDecl> = Vec::new();
+    // how each local's type was written ([DeclType]), parallel to `declares`
+    let mut decl_types: Vec<DeclType> = Vec::new();
     while p.kw("DECLARE") {
         // subroutines declare in trigger bodies too - the same
         // grouped-declare slots cursors take (probed)
@@ -20552,7 +20768,15 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
         if scroll {
             return None;
         }
-        let dsc = p.cast_target()?;
+        let (dsc, written) = p.decl_type()?;
+        // A TRIGGER's local typed by the catalog, or NOT NULL, stays
+        // refused: the bytes below are the engine's, but the server's
+        // trigger frames carry no variable rules and no domain defaults
+        // yet (a routine's do), so the body would run unvalidated
+        if written != DeclType::default() {
+            return None;
+        }
+        decl_types.push(written);
         p.local_vars.push(name);
         let init = if matches!(p.t.get(p.i), Some(Tok::Cmp(CmpOp::Eql))) {
             p.i += 1;
@@ -20571,8 +20795,13 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
         return None;
     }
     let mut stmts = Vec::new();
-    while !p.kw("END") {
+    while !matches!(p.t.get(p.i), Some(Tok::Ident(w)) if w == "END" || w == "WHEN") {
         stmts.push(p.trig_stmt()?);
+    }
+    // the trigger's OWN block may end in handlers, as a routine's may
+    let top_handlers = p.handlers()?;
+    if !p.kw("END") {
+        return None;
     }
     if p.i != p.t.len() {
         return None;
@@ -20587,13 +20816,18 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
             TDecl::Var(vi) => {
                 out.push(blr::DECLARE);
                 out.extend_from_slice(&(*vi as u16).to_le_bytes());
-                emit_dsc(&mut out, declares[*vi].0);
+                emit_decl(&mut out, declares[*vi].0, &decl_types[*vi]);
             }
             TDecl::Cur(ci) => emit_cursor_decl(&mut out, &p.cursor_decls[*ci]),
             TDecl::Sub(si) => out.extend_from_slice(&p.sub_decls[*si]),
         }
     }
     for (vi, (_, init)) in declares.iter().enumerate() {
+        if init.is_none() && decl_types[vi].checks() {
+            out.push(184); // blr_init_variable ([body_compile])
+            out.extend_from_slice(&(vi as u16).to_le_bytes());
+            continue;
+        }
         out.push(blr::ASSIGNMENT);
         match init {
             Some(v) => emit_val(&mut out, v),
@@ -20602,16 +20836,22 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
         out.push(blr::VARIABLE);
         out.extend_from_slice(&(vi as u16).to_le_bytes());
     }
-    out.extend_from_slice(&[blr::LABEL, 0, blr::BEGIN]);
-    // an empty body is its block's wrapper alone (see the routine's)
-    if !stmts.is_empty() {
+    out.extend_from_slice(&[blr::LABEL, 0]);
+    if !top_handlers.is_empty() {
+        // the handled block in the plain begin's place ([body_compile])
+        emit_trig_stmt(&mut out, &TrigStmt::HandledBlock(stmts, top_handlers));
+    } else {
         out.push(blr::BEGIN);
-        for st in &stmts {
-            emit_trig_stmt(&mut out, st);
+        // an empty body is its block's wrapper alone (see the routine's)
+        if !stmts.is_empty() {
+            out.push(blr::BEGIN);
+            for st in &stmts {
+                emit_trig_stmt(&mut out, st);
+            }
+            out.push(blr::END);
         }
         out.push(blr::END);
     }
-    out.push(blr::END);
     out.push(blr::END);
     out.push(blr::EOC);
     Some(out)
@@ -20648,6 +20888,8 @@ pub struct ProcParamMeta {
     /// for outputs and undefaulted inputs. The wire turns it into the
     /// stored RDB$DEFAULT_SOURCE / VALUE.
     pub default: Option<String>,
+    /// a domain's name, TYPE OF, NOT NULL - how the type was written
+    pub decl: DeclType,
 }
 
 /// A declared NUMERIC/DECIMAL spelling overrides the descriptor's guess
@@ -20704,6 +20946,7 @@ fn dsc_to_meta(name: &str, d: &Dsc) -> ProcParamMeta {
             _ => None,
         },
         default: None,
+        decl: DeclType::default(),
         charset: match d {
             Dsc::TextCs(_, cs) | Dsc::VaryingCs(_, cs) => Some(*cs),
             Dsc::Blob { charset: Some(cs), .. } => Some(*cs),
@@ -20752,10 +20995,56 @@ pub struct ProcCompiled {
     pub locked_tables: Vec<String>,
 }
 
+thread_local! {
+    /// WHERE A COMPILE STOPPED, for whoever asks why a body was refused:
+    /// the furthest statement the PSQL parser STARTED, as its first
+    /// tokens. A compile answers `None` and nothing else; the statement
+    /// it was reading when it gave up is nearly always the one it could
+    /// not read (kept only under `FC_SRV_TRACE`).
+    static STMT_MARK: std::cell::RefCell<(usize, String)> = const { std::cell::RefCell::new((0, String::new())) };
+}
+
+fn stmt_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FC_SRV_TRACE").is_ok())
+}
+
+fn note_stmt(t: &[Tok], i: usize) {
+    if !stmt_trace() {
+        return;
+    }
+    STMT_MARK.with(|m| {
+        let mut m = m.borrow_mut();
+        if i >= m.0 {
+            *m = (i, format!("{:?}", &t[i.min(t.len())..(i + 14).min(t.len())]));
+        }
+    });
+}
+
+/// The statement the last refused compile on this thread stopped in
+/// (empty when tracing is off or no statement was reached).
+pub fn last_stop() -> String {
+    STMT_MARK.with(|m| m.borrow().1.clone())
+}
+
 /// [compile_procedure] with the catalog metadata kept - None exactly
 /// when compile_procedure refuses, so the DDL surface and the BLR
 /// oracle can never drift.
 fn compile_routine_full(
+    sql: &str,
+    is_function: bool,
+    pkg: Option<(&str, &[(String, usize)])>,
+    plain_funcs: &[(String, usize, usize)],
+) -> Option<ProcCompiled> {
+    STMT_MARK.with(|m| *m.borrow_mut() = (0, String::new()));
+    let r = compile_routine_full_inner(sql, is_function, pkg, plain_funcs);
+    if r.is_none() && stmt_trace() {
+        eprintln!("[dsql] routine refused; the last statement begun: {}", last_stop());
+    }
+    r
+}
+
+fn compile_routine_full_inner(
     sql: &str,
     is_function: bool,
     pkg: Option<(&str, &[(String, usize)])>,
@@ -20812,10 +21101,12 @@ fn compile_routine_full(
             .iter()
             .zip(bo.in_defaults.iter())
             .zip(bo.in_decls.iter().chain(std::iter::repeat(&None)))
-            .map(|(((n, d), def), decl)| {
+            .enumerate()
+            .map(|(i, (((n, d), def), decl))| {
                 let mut m = dsc_to_meta(n, d);
                 m.default = def.clone();
                 apply_decl(&mut m, decl);
+                m.decl = bo.in_types.get(i).cloned().unwrap_or_default();
                 m
             })
             .collect(),
@@ -20823,9 +21114,11 @@ fn compile_routine_full(
             .outs
             .iter()
             .zip(bo.out_decls.iter().chain(std::iter::repeat(&None)))
-            .map(|((n, d), decl)| {
+            .enumerate()
+            .map(|(i, ((n, d), decl))| {
                 let mut m = dsc_to_meta(n, d);
                 apply_decl(&mut m, decl);
+                m.decl = bo.out_types.get(i).cloned().unwrap_or_default();
                 m
             })
             .collect(),
@@ -23627,9 +23920,6 @@ mod tests {
         for sql in [
             // FIRST :param without parens is an ENGINE syntax error
             "CREATE PROCEDURE X (I1 INTEGER) RETURNS (R1 INTEGER) AS BEGIN FOR SELECT FIRST :I1 ID FROM T INTO :R1 DO SUSPEND; END",
-            // FIRST/SKIP in the singular form and over aggregates:
-            // unprobed placements
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN SELECT FIRST 1 ID FROM T INTO :R1; END",
         ] {
             assert!(compile_procedure(sql).is_none(), "{sql} was compiled");
         }

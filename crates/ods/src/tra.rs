@@ -739,8 +739,31 @@ pub fn visible_rows_as(
     snap: Option<&Snapshot>,
     strict: bool,
 ) -> Result<Vec<VisibleRow>, u64> {
-    let recs_per_dp = crate::format::max_recs_per_dp(page_size);
     let mut out = Vec::new();
+    visible_rows_each(file, page_size, relation, descs, tips, own, snap, strict, &mut |r| out.push(r))?;
+    Ok(out)
+}
+
+/// [visible_rows_as], ONE ROW AT A TIME: each visible row is handed to
+/// `each` and is the caller's to keep or drop. A row carries its whole
+/// record IMAGE, the record's full declared length - 32 KB for a row of
+/// one VARCHAR(32000) holding a single character - so a reader that
+/// wants the VALUES must not hold every image at once: collected, a
+/// scan of 200,000 such rows was 6 GB (the upstream suite's core_2966,
+/// which the kernel ended the server for).
+#[allow(clippy::too_many_arguments)]
+pub fn visible_rows_each(
+    file: &crate::Image,
+    page_size: usize,
+    relation: u16,
+    descs: &[Descriptor],
+    tips: &TipChain,
+    own: &OwnTx,
+    snap: Option<&Snapshot>,
+    strict: bool,
+    each: &mut dyn FnMut(VisibleRow),
+) -> Result<(), u64> {
+    let recs_per_dp = crate::format::max_recs_per_dp(page_size);
 
     for dp_no in relation_data_pages(file, page_size, relation) {
         let Some(dp) = crate::page_at(file, page_size, dp_no)
@@ -765,7 +788,7 @@ pub fn visible_rows_as(
             else {
                 continue;
             };
-            out.push(VisibleRow {
+            each(VisibleRow {
                 recno,
                 values: decode_record(&v.image, descs),
                 format: v.format,
@@ -776,7 +799,7 @@ pub fn visible_rows_as(
             });
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Header-vs-TIP invariants a healthy database file satisfies; each

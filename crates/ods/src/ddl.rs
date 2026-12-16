@@ -13847,8 +13847,37 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
 }
 
 /// One parameter of a CREATE PROCEDURE, in the catalog's own terms.
+/// HOW A PARAMETER'S TYPE WAS WRITTEN, when not as a plain type - the
+/// catalog keeps the writing. Measured (2182) on RDB$PROCEDURE_PARAMETERS:
+///   `p D_DATE`               FIELD_SOURCE the domain, MECHANISM 0, no RDB$n made
+///   `p TYPE OF D_VC10`       FIELD_SOURCE the domain, MECHANISM 1
+///   `p TYPE OF COLUMN T.C`   FIELD_SOURCE the column's own, MECHANISM 1,
+///                            RELATION_NAME / FIELD_NAME the column
+///   `p INT NOT NULL`         an RDB$n as ever, NULL_FLAG 1
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParamDecl {
+    pub domain: Option<String>,
+    pub type_of: bool,
+    pub column: Option<(String, String)>,
+    pub not_null: bool,
+}
+
+impl ParamDecl {
+    /// (the existing field source the row binds, if any; the row's extra values)
+    fn source(&self, file: &crate::Image, page_size: usize) -> Result<Option<String>, String> {
+        if let Some((r, f)) = &self.column {
+            return relation_field_source(file, page_size, r, f)
+                .map(Some)
+                .ok_or_else(|| format!("TYPE OF COLUMN {}.{}: no such column", r, f));
+        }
+        Ok(self.domain.clone())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcParamDef {
+    /// how the type was written ([ParamDecl]); the default is a plain type
+    pub decl: ParamDecl,
     pub name: String,
     pub field_type: i16,
     pub length: u16,
@@ -14016,7 +14045,10 @@ pub fn create_procedure_with_id(
             // made with every other global field before the procedure
             let (dom, pre_existing) = match restore_param_source(&p.name) {
                 Some(s) => (s, true),
-                None => (format!("RDB${}", next_domain_number(file, page_size)?), false),
+                None => match p.decl.source(file, page_size)? {
+                    Some(s) => (s, true),
+                    None => (format!("RDB${}", next_domain_number(file, page_size)?), false),
+                },
             };
             let mut field_vals: Vec<(&str, SysVal<'_>)> = vec![
                 ("RDB$FIELD_NAME", SysVal::S(&dom)),
@@ -14069,9 +14101,16 @@ pub fn create_procedure_with_id(
                 ("RDB$PARAMETER_TYPE", SysVal::I(ptype)),
                 ("RDB$FIELD_SOURCE", SysVal::S(&dom)),
                 ("RDB$FIELD_SOURCE_SCHEMA_NAME", SysVal::S("PUBLIC")),
-                ("RDB$PARAMETER_MECHANISM", SysVal::I(0)),
+                ("RDB$PARAMETER_MECHANISM", SysVal::I(i64::from(p.decl.type_of))),
                 ("RDB$SYSTEM_FLAG", SysVal::I(0)),
             ];
+            if p.decl.not_null {
+                prm_vals.push(("RDB$NULL_FLAG", SysVal::I(1)));
+            }
+            if let Some((r, f)) = &p.decl.column {
+                prm_vals.push(("RDB$RELATION_NAME", SysVal::S(r)));
+                prm_vals.push(("RDB$FIELD_NAME", SysVal::S(f)));
+            }
             if let Some((pk, _)) = package {
                 prm_vals.push(("RDB$PACKAGE_NAME", SysVal::S(pk)));
             }
@@ -14888,6 +14927,8 @@ pub fn patch_relation_dbkey_length(
 /// the RETURN argument (RDB$RETURN_ARGUMENT names it on the header row).
 #[derive(Clone, Debug)]
 pub struct FnArgDef {
+    /// how the type was written ([ParamDecl])
+    pub decl: ParamDecl,
     pub name: Option<String>,
     pub position: i64,
     pub field_type: i16,
@@ -15089,8 +15130,11 @@ pub fn restore_carried_function(
             sys_insert(file, page_size, "RDB$FUNCTION_ARGUMENTS", arel, &avals)?;
             continue;
         }
-        let domain_num = next_domain_number(file, page_size)?;
-        let dom = format!("RDB${}", domain_num);
+        let bound = a.decl.source(file, page_size)?;
+        let dom = match &bound {
+            Some(s) => s.clone(),
+            None => format!("RDB${}", next_domain_number(file, page_size)?),
+        };
         let mut field_vals: Vec<(&str, SysVal<'_>)> = vec![
             ("RDB$FIELD_NAME", SysVal::S(&dom)),
             ("RDB$FIELD_TYPE", SysVal::I(a.field_type as i64)),
@@ -15118,18 +15162,24 @@ pub fn restore_carried_function(
         if a.field_type == 261 {
             blob_domain_vals(&mut field_vals, a.sub_type, a.charset, a.segment);
         }
-        let fdrel = crate::resolve_relation(file, page_size, "RDB$FIELDS")
-            .ok_or("no RDB$FIELDS relation")?;
-        sys_insert(file, page_size, "RDB$FIELDS", fdrel, &field_vals)?;
+        if bound.is_none() {
+            let fdrel = crate::resolve_relation(file, page_size, "RDB$FIELDS")
+                .ok_or("no RDB$FIELDS relation")?;
+            sys_insert(file, page_size, "RDB$FIELDS", fdrel, &field_vals)?;
+        }
         let mut avals: Vec<(&str, SysVal<'_>)> = vec![
             ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
             ("RDB$FUNCTION_NAME", SysVal::S(&want)),
             ("RDB$ARGUMENT_POSITION", SysVal::I(a.position)),
             ("RDB$FIELD_SOURCE", SysVal::S(&dom)),
             ("RDB$FIELD_SOURCE_SCHEMA_NAME", SysVal::S("PUBLIC")),
-            ("RDB$ARGUMENT_MECHANISM", SysVal::I(0)),
+            ("RDB$ARGUMENT_MECHANISM", SysVal::I(i64::from(a.decl.type_of))),
             ("RDB$SYSTEM_FLAG", SysVal::I(0)),
         ];
+        if let Some((r, f)) = &a.decl.column {
+            avals.push(("RDB$RELATION_NAME", SysVal::S(r)));
+            avals.push(("RDB$FIELD_NAME", SysVal::S(f)));
+        }
         if a.mech >= 0 {
             // a PSQL function's argument has no RDB$MECHANISM (NULL, probed); a UDF's is carried
             avals.push(("RDB$MECHANISM", SysVal::I(a.mech)));
@@ -15137,7 +15187,7 @@ pub fn restore_carried_function(
         if let Some(an) = &a.name {
             avals.push(("RDB$ARGUMENT_NAME", SysVal::S(an.as_str())));
         }
-        if a.null_flag {
+        if a.null_flag || a.decl.not_null {
             avals.push(("RDB$NULL_FLAG", SysVal::I(1)));
         }
         if let Some((pk, _)) = package {

@@ -55,10 +55,22 @@ the changelog.) Most failures are a statement REFUSED, and what follows from it.
 qa/upstream-qa.sh -o DIR; qa/upstream-refusals.py DIR` lists each test's FIRST refusal by shape; of 1196
 tests that met one:
 
-- [ ] `CREATE OR ALTER PROCEDURE` / `FUNCTION` / `TRIGGER` / `PACKAGE` bodies outside the PSQL surface
-      (86 + 11 + 12 + 24, and `EXECUTE BLOCK` 17): the long tail of PSQL. Work it by body.
-- [ ] The server DIES of memory under `tests/bugs/core_5647_test.py` (DDL by EXECUTE STATEMENT in a loop of
-      autonomous transactions) and `gh_6825_test.py`. Find the growth.
+- [x] Routine HEADERS: parameters / returns / locals typed by a domain, `TYPE OF [COLUMN]`, `NOT NULL`;
+      top-level `WHEN`; a function call as a statement; list-less `INSERT`, `SELECT FIRST (n) .. INTO` in
+      procedures (2026-12-16, `qa/serve-real-routinedecl.sh`; refused routines 634 -> 278 over the 908 files).
+- [ ] Routine BODIES, what is left (278 distinct, by where the compiler stops): `EXECUTE STATEMENT` forms
+      (`(..)` with parameters, `WITH AUTONOMOUS / CALLER PRIVILEGES`, ~30), FOR SELECT shapes (~20),
+      `RDB$SET_CONTEXT` with a subselect or expression argument (13), `UPDATE OR INSERT` (6), `EXCEPTION ..
+      USING (..)`, `SET TIME ZONE`, `LOCALTIME`, `BREAK`; `SQL SECURITY DEFINER / INVOKER` (needs the body
+      to RUN as its owner, not only the flag); packages (29 tests' first refusal); UDR `EXTERNAL NAME`.
+- [ ] A TRIGGER's local typed by a domain / `TYPE OF` / `NOT NULL` (the BLR is right and refused: trigger
+      frames have no variable rules or domain defaults), and a function call as a statement in a trigger
+      (not inlineable: the UPDATE that fires it refuses).
+- [ ] A domain's rule broken by a write to an OUTPUT parameter raises without the engine's `line: N, col: M`.
+- [x] The death by memory: a full scan held every record image (`core_2966`, 6 GB) - fixed 2026-12-16.
+- [ ] The server still dies under `tests/bugs/core_5488_running_sttm_test.py` and `core_5658_test.py`
+      (not memory: 78 MB when the file began). An UPDATE / DELETE over wide rows is 7 KB a row (144 MB for
+      20,000 `VARCHAR(32000)` rows). `gh_8665` adds 320 MB that stays.
 - [ ] Service starts not framed (21): trace sessions (action 22), validate / repair, `local_backup`.
 - [ ] A self-referencing CTE beside another CTE (14).
 - [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and

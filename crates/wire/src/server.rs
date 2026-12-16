@@ -7982,6 +7982,7 @@ fn run_gbak_restore_core(
                         format!("parameter {}: its domain {} is not in the file", pp.name, pp.source)
                     })?;
                 Ok(fire_crab_ods::ddl::ProcParamDef {
+        decl: Default::default(),
                     name: pp.name.clone(),
                     field_type: *ft as i16,
                     length: *len as u16,
@@ -8053,6 +8054,7 @@ fn run_gbak_restore_core(
                     (*ft, *len, *sc, *st, false, None)
                 };
                 args.push(fire_crab_ods::ddl::FnArgDef {
+        decl: Default::default(),
                     name: a.name.clone(),
                     position: a.position,
                     field_type: ft as i16,
@@ -32612,12 +32614,31 @@ fn dsql_catalog_for(
     db: &Option<Database>,
     sql: &str,
 ) -> Vec<(String, Vec<(String, Option<fire_crab_dsql::TypeSpec>)>)> {
+    // (every compile comes through here: the compiler learns who knows
+    // the GDSCODE symbols)
+    fire_crab_dsql::set_gds_validator(crate::gdscodes::is_gds_code);
     let Some(db) = db.as_ref() else { return Vec::new() };
     let masked = mask_literals(&sql.to_ascii_uppercase());
     let mut out: Vec<(String, Vec<(String, Option<fire_crab_dsql::TypeSpec>)>)> = Vec::new();
+    // the DOMAINS the text names ride along: a declaration may be typed
+    // by one (`P D_DATE`, `TYPE OF D_DATE`)
+    let mut domains: Vec<(String, fire_crab_dsql::TypeSpec)> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for word in masked.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) {
-        if word.is_empty() || out.iter().any(|(n, _)| n == word) {
+        if word.is_empty() || !seen.insert(word) {
             continue;
+        }
+        if !word.as_bytes()[0].is_ascii_digit() {
+            if let Some((ft, len, scale, _)) = fire_crab_ods::ddl::domain_type_info(&db.bytes(), db.page_size, word) {
+                let charset = if matches!(ft, 14 | 37) {
+                    fire_crab_ods::ddl::domain_charset_id(&db.bytes(), db.page_size, word).map(|c| c as u16)
+                } else {
+                    None
+                };
+                if ft != 261 {
+                    domains.push((word.to_string(), fire_crab_dsql::TypeSpec { blr_type: ft as u8, length: len, scale, charset }));
+                }
+            }
         }
         if fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, word).is_some() {
             // the current format's descriptors are indexed by FIELD ID
@@ -32646,6 +32667,7 @@ fn dsql_catalog_for(
             out.push((word.to_string(), meta.outs.iter().map(|p| (p.name.clone(), None)).collect()));
         }
     }
+    fire_crab_dsql::set_domains(domains);
     out
 }
 
@@ -32746,8 +32768,13 @@ fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<
     let plain_funcs = plain_function_arities(db);
     // the compiler resolves a bare column across streams through the
     // catalog of the tables and procedures the body names
-    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, sql));
-    let c = with_routine_default_cs(|| fire_crab_dsql::compile_procedure_full_with_funcs(sql, &plain_funcs));
+    // `INSERT INTO T VALUES (..)` compiles as if its column list were
+    // written ([expand_listless_inserts]); the stored source stays the
+    // client's own text
+    let expanded = db.as_ref().and_then(|d| expand_listless_inserts(sql, d));
+    let compiled_text: &str = expanded.as_deref().unwrap_or(sql);
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, compiled_text));
+    let c = with_routine_default_cs(|| fire_crab_dsql::compile_procedure_full_with_funcs(compiled_text, &plain_funcs));
     fire_crab_dsql::set_catalog(Vec::new());
     let mut c = c?;
     let params: Vec<String> = c.ins.iter().chain(c.outs.iter()).map(|m| m.name.clone()).collect();
@@ -32756,6 +32783,15 @@ fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<
     }
     if !routine_locked_ok(db, &c.locked_tables) {
         return None;
+    }
+    // (a body compiled from its expanded spelling: the header before the
+    // body is the same text, so the body starts at the same offset)
+    if expanded.is_some() {
+        if let Some(off) = compiled_text.find(c.source.as_str()) {
+            if let Some(tail) = sql.get(off..) {
+                c.source = tail.trim_end().trim_end_matches(';').to_string();
+            }
+        }
     }
     // the stored source is the client's text, comments included
     c.source = raw_source(sql, &c.source);
@@ -32770,6 +32806,7 @@ fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<
         return None;
     }
     let conv = |m: &fire_crab_dsql::ProcParamMeta| fire_crab_ods::ddl::ProcParamDef {
+        decl: param_decl_of(m),
         // an input parameter DEFAULT (procedures only); outputs carry none
         default: m.default.as_deref().and_then(proc_default_of),
         name: m.name.clone(),
@@ -33054,8 +33091,20 @@ fn with_routine_default_cs<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// A compiled parameter's [fire_crab_dsql::DeclType] as the catalog
+/// writer's [fire_crab_ods::ddl::ParamDecl].
+fn param_decl_of(m: &fire_crab_dsql::ProcParamMeta) -> fire_crab_ods::ddl::ParamDecl {
+    use fire_crab_dsql::Written;
+    let (domain, type_of, column) = match &m.decl.written {
+        None => (None, false, None),
+        Some(Written::Domain { name, full }) => (Some(name.clone()), !full, None),
+        Some(Written::Column { rel, col }) => (None, true, Some((rel.clone(), col.clone()))),
+    };
+    fire_crab_ods::ddl::ParamDecl { domain, type_of, column, not_null: m.decl.not_null }
+}
 fn proc_param_of(m: &fire_crab_dsql::ProcParamMeta) -> fire_crab_ods::ddl::ProcParamDef {
     fire_crab_ods::ddl::ProcParamDef {
+        decl: param_decl_of(m),
         // an output param never has one (the parser captures input defaults only)
         default: param_default_marker(m.default.as_deref()),
         name: m.name.clone(), field_type: m.field_type,
@@ -33067,6 +33116,7 @@ fn proc_param_of(m: &fire_crab_dsql::ProcParamMeta) -> fire_crab_ods::ddl::ProcP
 }
 fn fn_arg_of(m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool) -> fire_crab_ods::ddl::FnArgDef {
     fire_crab_ods::ddl::FnArgDef {
+        decl: param_decl_of(m),
         name: if named { Some(m.name.to_ascii_uppercase()) } else { None },
         position, field_type: m.field_type, length: m.length, scale: m.scale,
         sub_type: m.sub_type, null_flag: false,
@@ -33133,6 +33183,7 @@ fn plan_create_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     // cannot encode (a > i32 integer) to None, so the loop below refuses the
     // whole CREATE for an un-encodable one, matching the standalone paths.
     let conv = |m: &fire_crab_dsql::ProcParamMeta| fire_crab_ods::ddl::ProcParamDef {
+        decl: param_decl_of(m),
         default: m.default.as_deref().and_then(proc_default_of),
         name: m.name.clone(), field_type: m.field_type,
         length: m.length, scale: m.scale, sub_type: m.sub_type,
@@ -33141,6 +33192,7 @@ fn plan_create_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         segment: m.segment,
     };
     let fnarg = |m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool| fire_crab_ods::ddl::FnArgDef {
+        decl: param_decl_of(m),
         name: if named { Some(m.name.to_ascii_uppercase()) } else { None },
         position, field_type: m.field_type, length: m.length, scale: m.scale,
         sub_type: m.sub_type, null_flag: false,
@@ -33700,7 +33752,10 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
         __pf.retain(|(n, _, _)| *n != sig.0);
         __pf.push(sig);
     }
-    let c = with_routine_default_cs(|| fire_crab_dsql::compile_function_full_with_funcs(s, &__pf))?;
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, s));
+    let c = with_routine_default_cs(|| fire_crab_dsql::compile_function_full_with_funcs(s, &__pf));
+    fire_crab_dsql::set_catalog(Vec::new());
+    let c = c?;
     let params: Vec<String> = c.ins.iter().map(|m| m.name.clone()).collect();
     if !routine_names_ok(s, db, &c.blob, &c.name, &params) {
         return None;
@@ -33722,6 +33777,7 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
     let as_at = find_word(&up, "AS", fk).unwrap_or(up.len());
     let deterministic = find_word(&up[..as_at], "DETERMINISTIC", fk).is_some();
     let arg = |m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool| fire_crab_ods::ddl::FnArgDef {
+        decl: param_decl_of(m),
         name: if named { Some(m.name.to_ascii_uppercase()) } else { None },
         position,
         field_type: m.field_type,
@@ -122638,6 +122694,30 @@ struct ProcParam {
     /// engine compiled it in ([decode_param_default_blr]); `None` when
     /// that is not known
     default_cs: SrcCs,
+    /// what a parameter typed by a DOMAIN's own name must satisfy - the
+    /// domain's NOT NULL and CHECK ([param_domain_rule])
+    rule: Option<VarRule>,
+}
+
+/// What a parameter declared by a domain's NAME is held to: the
+/// domain's NOT NULL and its CHECK, as a local of that domain is
+/// ([catalog_decl_type]). Measured on 2182: `P (X DM_NN)` called with
+/// NULL, and `P (X D_CHK)` over `CHECK (VALUE > 0)` called with -3, are
+/// "validation error for variable "X", value .." at the routine's
+/// frame; a `TYPE OF` parameter (mechanism 1) takes the type alone. An
+/// invented `RDB$n` source is a plain type. `Err` when the CHECK is one
+/// this server's predicate reader does not take - the routine then does
+/// not load, rather than run unvalidated.
+fn param_domain_rule(db: &Database, var: &str, source: &str, type_of: bool, desc: &Descriptor) -> Result<Option<VarRule>, ()> {
+    if type_of || source.starts_with("RDB$") {
+        return Ok(None);
+    }
+    let Some((_, dnn, check, _)) = domain_row_of(db, source) else { return Ok(None) };
+    let check = match check {
+        None => None,
+        Some(src) => Some(var_check_predicate(&src, desc).ok_or(())?),
+    };
+    Ok((dnn || check.is_some()).then(|| VarRule { var: var.to_string(), not_null: dnn, check }))
 }
 
 /// A procedure as the catalog describes it.
@@ -122954,6 +123034,9 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
     // (parameter type 0=in/1=out, number, name, field source, defaulted,
     //  decoded default value, declared NOT NULL)
     let mut raw: Vec<(i64, i64, String, String, bool, Option<(DefaultVal, SrcCs)>, bool)> = Vec::new();
+    // the parameters written `TYPE OF ..` (RDB$PARAMETER_MECHANISM 1)
+    let mut type_of_params: Vec<(i64, i64)> = Vec::new();
+    let cmech_f = cfid("RDB$PARAMETER_MECHANISM");
     let pname_f = cfid("RDB$PARAMETER_NAME")?;
     // RDB$NULL_FLAG on the PARAMETER row: the engine announces a
     // declared-NOT NULL argument's slot as NOT NULL, exactly as it does
@@ -122992,6 +123075,9 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
                 _ => None,
             };
             let not_null = matches!(cnull_f.and_then(|i| v.get(i)), Some(Value::Int(1)));
+            if matches!(cmech_f.and_then(|i| v.get(i)), Some(Value::Int(1))) {
+                type_of_params.push((*typ as i64, *num as i64));
+            }
             raw.push((
                 *typ as i64,
                 *num as i64,
@@ -123051,7 +123137,7 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
     let mut ins: Vec<ProcParam> = Vec::new();
     let mut outs: Vec<ProcParam> = Vec::new();
     raw.sort_by_key(|(t, n, _, _, _, _, _)| (*t, *n));
-    for (typ, _, pnm, fs, defaulted, defval, not_null) in raw {
+    for (typ, pnum, pnm, fs, defaulted, defval, not_null) in raw {
         // the native no-op body reads NOTHING, so its DEFAULTED inputs
         // are simply omittable - the engine binds their defaults
         // (ATTACHMENT_ID = the current one) and answers NONE [] either
@@ -123082,7 +123168,8 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
             let cs = fire_crab_ods::ddl::domain_charset_id(&db.bytes(), db.page_size, &fs).unwrap_or(0);
             !byte_order_coll(cs as u8, c as u8)
         });
-        let p = ProcParam { name: pnm, desc, collated, default, default_ctx, default_cs };
+        let rule = param_domain_rule(db, &pnm, &fs, type_of_params.contains(&(typ, pnum)), &desc).ok()?;
+        let p = ProcParam { name: pnm, desc, collated, default, default_ctx, default_cs, rule };
         if typ == 0 {
             ins.push(p)
         } else {
@@ -132937,6 +133024,8 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
     let mut raw: Vec<(i64, String, String, Option<(DefaultVal, SrcCs)>)> = Vec::new();
     // the positions declared NOT NULL (`N NUMERIC(9,2) NOT NULL`)
     let mut not_null_pos: Vec<i64> = Vec::new();
+    let mut type_of_pos: Vec<i64> = Vec::new();
+    let amech_f = afid("RDB$ARGUMENT_MECHANISM");
     for_each_catalog_record(db, 15, &afmts, usize::MAX, |v| {
         let hit = matches!(v.get(an_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
         if !hit || !row_visible(v, aschema_f, apkg_f) {
@@ -132954,6 +133043,9 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
             };
             if matches!(anull_f.and_then(|i| v.get(i)), Some(Value::Int(1))) {
                 not_null_pos.push(*pos);
+            }
+            if matches!(amech_f.and_then(|i| v.get(i)), Some(Value::Int(1))) {
+                type_of_pos.push(*pos);
             }
             raw.push((*pos, pname, fs.trim_end().to_string(), defval));
         }
@@ -133006,7 +133098,7 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
             !byte_order_coll(cs as u8, c as u8)
         });
         if pos == 0 {
-            outs.push(ProcParam { name: "RETURN".into(), desc, collated, default: None, default_ctx: None, default_cs: None });
+            outs.push(ProcParam { name: "RETURN".into(), desc, collated, default: None, default_ctx: None, default_cs: None, rule: None });
         } else {
             let default_cs = defval.as_ref().and_then(|(_, c)| *c);
             let (default, default_ctx) = split_default(defval.map(|(d, _)| d));
@@ -133019,7 +133111,8 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
             if not_null_pos.contains(&pos) {
                 desc.flags |= PARAM_NOT_NULL;
             }
-            ins.push(ProcParam { name: pname, desc, collated, default, default_ctx, default_cs });
+            let rule = param_domain_rule(db, &pname, &fs, type_of_pos.contains(&pos), &desc).ok()?;
+            ins.push(ProcParam { name: pname, desc, collated, default, default_ctx, default_cs, rule });
         }
     }
     if outs.len() != 1 {
@@ -134246,7 +134339,8 @@ fn body_prepare(database: Option<&Database>, name: &str, meta: &ProcMeta) -> Res
     let mut types: Vec<Option<CastTarget>> =
         meta.ins.iter().chain(meta.outs.iter()).map(|p| slot_cast_target(&p.desc)).collect();
     let params_at = types.len();
-    let mut rules: Vec<Option<VarRule>> = vec![None; params_at];
+    let mut rules: Vec<Option<VarRule>> =
+        meta.ins.iter().chain(meta.outs.iter()).map(|p| p.rule.clone()).collect();
     // what a local of a DOMAIN with a default and no initialiser starts as
     let mut domain_defaults: Vec<(String, String)> = Vec::new();
     for (n, text) in &locals {
@@ -135087,7 +135181,14 @@ fn run_body_source(
     // `SELECT F3(N) FROM T` delivered the NULL row's call where the engine
     // raises (measured 2026-10-03, identical on the previous binary).
     for (param, v) in meta.ins.iter().zip(bound.iter()) {
-        if param.desc.flags & PARAM_NOT_NULL != 0 && matches!(v, Value::Null) {
+        // ..and an input typed by a DOMAIN is held to the domain as it
+        // arrives ([param_domain_rule])
+        let domain_bad = param.rule.as_ref().is_some_and(|r| match (v, &r.check) {
+            (Value::Null, _) => r.not_null,
+            (_, Some(p)) => p.matches(std::slice::from_ref(v)).unwrap_or(false),
+            (_, None) => false,
+        });
+        if (param.desc.flags & PARAM_NOT_NULL != 0 && matches!(v, Value::Null)) || domain_bad {
             // the routine's frame, with NO line - the raise is at entry,
             // before a statement: `At function "PUBLIC"."F3"` (measured)
             let at = if name == ANONYMOUS_BLOCK {
@@ -135105,7 +135206,7 @@ fn run_body_source(
                 status: Some(wrap_at_procedure(
                     EvalErr::NotValidVar {
                         var: format!("\"{}\"", param.name),
-                        value: validation_value_text(&Value::Null),
+                        value: validation_value_text(v),
                     },
                     at,
                 )),
@@ -135771,7 +135872,7 @@ fn parse_execute_block_select(
         outs: out_names
             .iter()
             .zip(out_descs.iter())
-            .map(|(n, d)| ProcParam { name: n.clone(), desc: *d, collated: false, default: None, default_ctx: None, default_cs: None })
+            .map(|(n, d)| ProcParam { name: n.clone(), desc: *d, collated: false, default: None, default_ctx: None, default_cs: None, rule: None })
             .collect(),
         source: body.to_string(),
         body_at: Some(at),
@@ -135881,7 +135982,7 @@ fn block_in_params(names: &[String], descs: &[Descriptor]) -> Vec<ProcParam> {
     names
         .iter()
         .zip(descs.iter())
-        .map(|(n, d)| ProcParam { name: n.clone(), desc: *d, collated: false, default: None, default_ctx: None, default_cs: None })
+        .map(|(n, d)| ProcParam { name: n.clone(), desc: *d, collated: false, default: None, default_ctx: None, default_cs: None, rule: None })
         .collect()
 }
 
@@ -143957,7 +144058,7 @@ fn after_auth(
                         outs: out_names
                             .iter()
                             .zip(out_descs.iter())
-                            .map(|(n, d)| ProcParam { name: n.clone(), desc: *d, collated: false, default: None, default_ctx: None, default_cs: None })
+                            .map(|(n, d)| ProcParam { name: n.clone(), desc: *d, collated: false, default: None, default_ctx: None, default_cs: None, rule: None })
                             .collect(),
                         source,
                         body_at: Some(body_at),

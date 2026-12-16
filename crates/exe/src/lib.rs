@@ -3850,6 +3850,27 @@ fn visible_rows_now(
     })
 }
 
+/// [visible_rows_now] one row at a time
+/// ([fire_crab_ods::tra::visible_rows_each]): the row's image is the
+/// closure's to drop, so a scan holds what it keeps and nothing else.
+fn visible_rows_now_each(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    rel: u16,
+    tips: &TipChain,
+    each: &mut dyn FnMut(fire_crab_ods::tra::VisibleRow),
+) {
+    READ_AS.with(|r| {
+        let none = fire_crab_ods::tra::OwnTx::none();
+        let b = r.borrow();
+        let (own, snap) = match &*b {
+            None => (&none, None),
+            Some((own, snap)) => (own, snap.as_ref()),
+        };
+        let _ = fire_crab_ods::tra::visible_rows_each(file, page_size, rel, &[], tips, own, snap, false, each);
+    })
+}
+
 thread_local! {
     /// nested blr_function2 call depth, to bound recursion (each nested
     /// call builds a FRESH Exec, so the guard cannot live on the struct)
@@ -8625,20 +8646,21 @@ impl<'a> Exec<'a> {
         // index-driven read of an old row must re-scale and default-fill
         // it too
         let newest_defaults = self.newest_defaults(rel);
-        let rows: Vec<RowHit> = visible_rows_now(self.file, self.page_size, rel, &[], &tips)
-            .into_iter()
-            .filter(|vr| bitmap.contains(&vr.recno))
-            .map(|vr| RowHit {
-                row: fire_crab_ods::format::present_record(
-                    &vr.image,
-                    vr.format,
-                    &formats,
-                    &newest_defaults,
-                ),
-                recno: vr.recno,
-                txn: vr.txn,
-            })
-            .collect();
+        let mut rows: Vec<RowHit> = Vec::new();
+        visible_rows_now_each(self.file, self.page_size, rel, &tips, &mut |vr| {
+            if bitmap.contains(&vr.recno) {
+                rows.push(RowHit {
+                    row: fire_crab_ods::format::present_record(
+                        &vr.image,
+                        vr.format,
+                        &formats,
+                        &newest_defaults,
+                    ),
+                    recno: vr.recno,
+                    txn: vr.txn,
+                })
+            }
+        });
         // the lazy 22003 the scan above explains
         if rows.iter().any(|h| h.row.iter().any(|v| matches!(v, Value::OutOfRange))) {
             return Err("an out-of-range presentation unconverted".into());
@@ -9456,7 +9478,8 @@ impl<'a> Exec<'a> {
             if ANY_LAYOUT.with(|a| a.get()) {
                 return true;
             }
-            let seen = visible_rows_now(self.file, self.page_size, rel, &[], &tips).len();
+            let mut seen = 0usize;
+            visible_rows_now_each(self.file, self.page_size, rel, &tips, &mut |_| seen += 1);
             fire_crab_ods::dpm::plain_records(self.file, self.page_size, rel) == Some(seen)
         });
         self.placeable.insert(rel, s);
@@ -10198,9 +10221,11 @@ impl<'a> Exec<'a> {
         // wrong numbers where a client SELECT over the same file read
         // right ones.
         let newest_defaults = self.newest_defaults(rel);
-        let rows: Vec<RowHit> = visible_rows_now(self.file, self.page_size, rel, &[], &tips)
-            .into_iter()
-            .map(|vr| RowHit {
+        // (each row PRESENTED as it is read and its image dropped: the
+        // image is the record's full declared length, the values are not)
+        let mut rows: Vec<RowHit> = Vec::new();
+        visible_rows_now_each(self.file, self.page_size, rel, &tips, &mut |vr| {
+            rows.push(RowHit {
                 row: fire_crab_ods::format::present_record(
                     &vr.image,
                     vr.format,
@@ -10210,7 +10235,7 @@ impl<'a> Exec<'a> {
                 recno: vr.recno,
                 txn: vr.txn,
             })
-            .collect();
+        });
         // an old row whose value the newest format cannot PRESENT rides as
         // OutOfRange; the engine raises 22003 LAZILY, only where that value
         // is used - which this executor does not track (`COUNT(N)` counted

@@ -363,7 +363,7 @@ pin     $'7 an explicit NOT NULL on a local' $'SET TERM ^;\nEXECUTE BLOCK RETURN
 pin     $'7 DECLARE ... DEFAULT' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE X INTEGER DEFAULT 6; BEGIN R = X; SUSPEND; END^\nSET TERM ;^' $'R|6'
 pin     $'7 a FETCH into a CHECK domain local validates too' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE X DSMALL; DECLARE C CURSOR FOR (SELECT ID FROM T1 ORDER BY ID); BEGIN OPEN C; FETCH C INTO :X; R = X; SUSPEND; FETCH C INTO :X; FETCH C INTO :X; R = X; SUSPEND; CLOSE C; END^\nSET TERM ;^' $'R|1|Statement failed, SQLSTATE = 42000|validation error for variable "X", value "3"|-At block line: 1, col: 174'
 pin     $'7 in a stored procedure' $'SELECT * FROM PDOM(3);\nSELECT * FROM PDOM(-3);' $'R|3|R|Statement failed, SQLSTATE = 42000|validation error for variable "X", value "-3"|-At procedure "PUBLIC"."PDOM" line: 1, col: 80'
-refused $'7 a DOMAIN-typed output of a block' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R DPOS) AS BEGIN R = 3; SUSPEND; END^\nSET TERM ;^' $'R|3'
+pin     $'7 a DOMAIN-typed output of a block' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R DPOS) AS BEGIN R = 3; SUSPEND; END^\nSET TERM ;^' $'R|3'
 echo $'--- 8. DML ... RETURNING ... INTO'
 pin     $'8 INSERT ... RETURNING INTO, ROW_COUNT 1' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (C INTEGER, RC INTEGER) AS BEGIN INSERT INTO T1 (ID, BI) VALUES (9, 90) RETURNING BI INTO :C; RC = ROW_COUNT; SUSPEND; END^\nSET TERM ;^\nROLLBACK;' $'C RC|90 1'
 pin     $'8 an UPDATE that matched nothing leaves the slot alone, ROW_COUNT 0' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (C INTEGER, RC INTEGER) AS BEGIN C = 5; UPDATE T1 SET BI = BI + 1 WHERE ID = 100 RETURNING BI INTO :C; RC = ROW_COUNT; SUSPEND; END^\nSET TERM ;^\nROLLBACK;' $'C RC|5 0'

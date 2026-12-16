@@ -188,6 +188,13 @@ CONF
                     echo "$last" >>"$OUT/server-died.txt"
                     start_srv
                 fi
+                # WHAT THE SERVER HOLDS as each file begins (kB resident):
+                # the two deaths by memory did not reproduce with the
+                # named tests run alone (51 MB), so the growth is over
+                # the files before them - this is the trail to it
+                if [ "$side" = fc ]; then
+                    echo "$(awk '/VmRSS/{print $2}' "/proc/$srv/status" 2>/dev/null) $f" >>"$OUT/rss-$i.txt"
+                fi
                 last=$f
                 x="$OUT/$side-$i/$n.xml"
                 # IN A SESSION OF ITS OWN, and the whole session is ended

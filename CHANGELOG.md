@@ -13,6 +13,70 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-16 — how a routine's declarations are written; a scan that held every record image
+
+The largest group of first refusals in the upstream suite was routine
+bodies. A rerun of the 908 failing files that define one, with the
+compiler now saying where it stopped (`[dsql] routine refused; the last
+statement begun: ..` under `FC_SRV_TRACE`), found 634 distinct refused
+routines - 299 of them before any statement: the header.
+
+### Converted
+- **A parameter, a return value or a local typed by the catalog**: a
+  DOMAIN's name (`P D_DATE`), `TYPE OF <domain>`, `TYPE OF COLUMN
+  <rel>.<col>`, and `NOT NULL` on any of them - in procedures, functions
+  and EXECUTE BLOCK. The BLR keeps the writing where the engine's does
+  (`blr_domain_name` full / type-of, `blr_column_name`,
+  `blr_not_nullable`; such an input is read once on entry so that it is
+  checked, such a variable starts with `blr_init_variable`), and so does
+  the catalog: `RDB$FIELD_SOURCE` the domain or the column's own source
+  and no invented `RDB$n`, `RDB$PARAMETER_MECHANISM` /
+  `RDB$ARGUMENT_MECHANISM` 1 for `TYPE OF`, `RDB$RELATION_NAME` /
+  `RDB$FIELD_NAME` for a column, `RDB$NULL_FLAG`. A domain's NOT NULL
+  and CHECK hold the argument as it arrives ("validation error for
+  variable "X", value "-3"" at the routine's frame) and every write to
+  an output of that domain.
+- **`WHEN .. DO` closing the routine's own block** (a procedure's, a
+  function's, a trigger's): the handled block in the plain begin's
+  place.
+- **A function called as a statement** in a routine
+  (`RDB$SET_CONTEXT('USER_SESSION', 'K', 1);`): parse.y's
+  `exec_function`, an assignment to `blr_null`.
+- **`INSERT INTO T VALUES (..)` with no column list** in a procedure
+  (triggers had it), and **`SELECT FIRST (n) [SKIP (m)] .. INTO`** - the
+  singular select with a row limit, and a parenthesised literal limit.
+- `qa/serve-real-routinedecl.sh`: three sections, each a differential
+  probe of results and catalog rows, and then THE ENGINE READS BOTH
+  FILES' stored BLR - 18 routines, byte for byte.
+
+### Fixed
+- **A full scan held every record's image at once.** A row comes off
+  the page as its whole declared length - 32 KB for a row of one
+  `VARCHAR(32000)` holding a single character - and the executor's scan
+  collected all of them before turning any into values: `SELECT
+  COUNT(*)` over 20,000 such rows peaked at 644 MB, and the suite's
+  `core_2966` (200,000 rows) at 6 GB, where the kernel ended the
+  server. The scan now takes one row at a time
+  (`tra::visible_rows_each`) and drops the image as soon as the row is
+  presented: 22 MB. This is the death the last entry put on
+  `core_5647` and `gh_6825` - those were only the tests running when
+  the server went; run alone they peak at 51 MB. The runner now records
+  what the server holds as each file begins (`rss-<slice>.txt`), which
+  is how the real one was found.
+
+### Guarded
+- A TRIGGER's local typed by the catalog or declared NOT NULL stays
+  refused: the compiler emits the engine's bytes for it, but a trigger's
+  frame carries no variable rules and no domain defaults yet, so the
+  body would run unvalidated.
+
+### Measured
+- Of the 908 files, the distinct routines the compiler refuses fell
+  from 634 to 278, and those refused before any statement from 299 to
+  one. Seventeen more of their tests pass; most of the rest now reach
+  their NEXT refusal (a long tail: `EXECUTE STATEMENT` forms, FOR SELECT
+  shapes, `UPDATE OR INSERT`, `SQL SECURITY`, packages).
+
 ## 2026-12-15 — the upstream suite, measured honestly; connect triggers, killed connections
 
 ### Corrected
