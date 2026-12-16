@@ -14,6 +14,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-16 — a plan is answered
+
+### Added
+- **THE LEGACY PLAN LINE** (`isc_info_sql_get_plan`, what `SET PLAN ON`
+  and `SET PLANONLY` print). Every statement was answered an empty
+  string; 308 files of the upstream suite have a plan in their expected
+  output. A SELECT over one stored table now says what this server
+  does - `PLAN ("PUBLIC"."T" NATURAL)`, `INDEX ("PUBLIC"."I1", ..)`,
+  `ORDER "PUBLIC"."I"`, `PLAN SORT (..)` - in the engine's spelling
+  (an alias alone when one is written, `"SYSTEM"` for a system table).
+  Every other shape still answers nothing.
+- `qa/serve-real-planline.sh`: 25 statements whose line is the
+  engine's, and 10 RECORDED where the two optimizers choose differently
+  - which is the list the line was worth having for: this server uses
+  no index for `IS NULL`, an `IN` list, `STARTING WITH` / `LIKE 'x%'`,
+  a column qualified by its alias, never two indexes at once, prefers
+  the single-column index to the compound one that covers the whole
+  predicate, and sorts where the engine walks a bounded index in order.
+
 ## 2026-12-16 — the sweep on every push; EXECUTE STATEMENT with its own transaction
 
 ### Added

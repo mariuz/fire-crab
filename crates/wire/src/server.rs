@@ -58557,6 +58557,89 @@ fn find_depth0_for_update(up: &str) -> Option<usize> {
 /// A `WITH` statement is typed by its MAIN select: a plain CTE is 12,
 /// `WITH C AS (...) SELECT DISTINCT ... FOR UPDATE` is 1, and a
 /// `DISTINCT` inside the CTE BODY leaves it at 12.
+/// THE LEGACY PLAN LINE - `isc_info_sql_get_plan`, what `SET PLAN ON`
+/// prints - for the one shape this server describes so far: a SELECT
+/// over ONE stored table, read naturally, through an index, or in an
+/// index's order, with or without a sort above it.
+///
+/// It says what THIS server does, in the engine's spelling (measured on
+/// 2182): `PLAN ("PUBLIC"."T" NATURAL)`, `.. INDEX ("PUBLIC"."I1",
+/// "PUBLIC"."I2")` (one name per band, in band order), `.. ORDER
+/// "PUBLIC"."I"`, `PLAN SORT (..)` when the rows are sorted after the
+/// read; an aliased table is its alias alone (`"C" NATURAL`), a system
+/// table is under `"SYSTEM"`. Everything else - joins, aggregates,
+/// DISTINCT, views, derived tables, DML, a parameterised filter whose
+/// band is only chosen at execute, an ordered walk that is also bounded
+/// - answers the empty string, as every statement did before.
+fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> String {
+    (|| -> Option<String> {
+        let db = db.as_ref()?;
+        let Plan::Project { index, defer, order_by, windows, .. } = plan else { return None };
+        if !windows.is_empty() || defer.is_some() {
+            return None;
+        }
+        let (proj, table, _where, group, having, _order) = split_query(sql)?;
+        if group.is_some() || having.is_some() {
+            return None;
+        }
+        let up_proj = mask_literals(&proj.to_ascii_uppercase());
+        if find_word(&up_proj, "DISTINCT", 0).is_some() || up_proj.contains('(') && find_word(&up_proj, "SELECT", 0).is_some() {
+            return None;
+        }
+        // `T`, `T A`, `T AS A` - nothing joined, nothing derived
+        let words: Vec<&str> = table.split_whitespace().collect();
+        let (tname, alias) = match words.as_slice() {
+            [t] => (*t, None),
+            [t, a] => (*t, Some(*a)),
+            [t, k, a] if k.eq_ignore_ascii_case("AS") => (*t, Some(*a)),
+            _ => return None,
+        };
+        if tname.contains(|c: char| matches!(c, '(' | ',' | '.')) {
+            return None;
+        }
+        let tname = canon_ident(tname)?;
+        if is_view(db, &tname) {
+            return None;
+        }
+        let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, &tname)?;
+        let schema = if rel < 128 { "SYSTEM" } else { "PUBLIC" };
+        let who = match alias {
+            Some(a) => format!("\"{}\"", canon_ident(a)?),
+            None => format!("\"{}\".\"{}\"", schema, tname),
+        };
+        let ix = |id: u8| -> Option<String> {
+            let (name, _) = index_error_names(db, &tname, id)?;
+            Some(format!("\"{}\".\"{}\"", schema, name))
+        };
+        let (access, sorted) = match index {
+            None => ("NATURAL".to_string(), !order_by.is_empty()),
+            Some(acc) if acc.navigate() => {
+                let p = &acc.picks[0];
+                if p.lo.is_some() || p.hi.is_some() {
+                    return None;
+                }
+                (format!("ORDER {}", ix(p.op.id)?), false)
+            }
+            Some(acc) => {
+                let names: Option<Vec<String>> = acc.picks.iter().map(|p| ix(p.op.id)).collect();
+                (format!("INDEX ({})", names?.join(", ")), !order_by.is_empty())
+            }
+        };
+        Some(if sorted {
+            format!("\nPLAN SORT ({} {})", who, access)
+        } else {
+            format!("\nPLAN ({} {})", who, access)
+        })
+    })()
+    .unwrap_or_default()
+}
+
+/// Leave the statement's plan line where the info builders read it.
+fn note_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) {
+    let t = legacy_plan_text(plan, db, sql);
+    PLAN_TEXT.with(|p| *p.borrow_mut() = t);
+}
+
 fn stmt_for_update(sql: &str) -> bool {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = mask_literals(&s.to_ascii_uppercase());
@@ -82497,7 +82580,10 @@ fn answer_prepare(
         match items[i] {
             21 => int_item(&mut d, 21, stmt_type_announced(plan, for_update)),
             27 => int_item(&mut d, 27, stmt_flags_of(plan)), // isc_info_sql_stmt_flags
-            22 => str_item(&mut d, 22, ""), // isc_info_sql_get_plan
+            22 => {
+                let t = PLAN_TEXT.with(|p| p.borrow().clone());
+                str_item(&mut d, 22, &t) // isc_info_sql_get_plan
+            }
             6 => int_item(&mut d, 6, out_vars.len() as i32), // num_variables
             tag @ (4 | 5) => {
                 // collect the per-var item template up to describe_end
@@ -82608,8 +82694,10 @@ fn answer_info_sql(
                 d.extend_from_slice(&stmt_flags_of(plan).to_le_bytes());
             }
             22 => {
+                let t = PLAN_TEXT.with(|p| p.borrow().clone());
                 d.push(22);
-                d.extend_from_slice(&0u16.to_le_bytes());
+                d.extend_from_slice(&(t.len() as u16).to_le_bytes());
+                d.extend_from_slice(t.as_bytes());
             }
             _ => {}
         }
@@ -88007,6 +88095,11 @@ thread_local! {
     /// a call with the wrong argument count): [plan_query] answers it
     /// in place of the generic refusal when the text does not plan
     static PREPARE_REFUSAL: std::cell::RefCell<Option<EvalErr>> = std::cell::RefCell::new(None);
+    /// the statement's LEGACY PLAN line ([legacy_plan_text]), computed by
+    /// the caller that holds the database and the text, for the info
+    /// builders below it ([answer_prepare], [answer_info_sql]); empty
+    /// when this server does not describe the statement's access
+    static PLAN_TEXT: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
     /// set while a UNION branch or an aggregate argument resolves: a
     /// numeric literal there is NOT under an assignment to its target, so
     /// the engine never re-reads its text - `CAST(1e30 AS NUMERIC(38,6))`
@@ -143040,6 +143133,7 @@ fn after_auth(
                 {
                     // SET GENERATOR / SET STATISTICS - DDL that begins with
                     // SET, so it is not caught by the DDL/DML verb list
+                    note_plan_text(&p, &database, &stmt_sql);
                     let describe =
                         answer_prepare(&prep_items, &p, &ps, att_cs, stmt_for_update(&stmt_sql));
                     plan = p;
@@ -143160,6 +143254,7 @@ fn after_auth(
                         }
                         Some((p, ps)) => {
                             // DDL is not cached, so this pair is owned
+                            note_plan_text(&p, &database, &stmt_sql);
                             let describe = answer_prepare(
                                 &prep_items,
                                 &p,
@@ -143409,6 +143504,7 @@ fn after_auth(
                         }
                         Some((p, ps)) => {
                             // adopted, not copied - both are already Rc
+                            note_plan_text(&p, &database, &stmt_sql);
                             let describe = answer_prepare(
                                 &prep_items,
                                 &p,
@@ -143538,6 +143634,7 @@ fn after_auth(
                     } else {
                         plan = p;
                         stmt_params = ps;
+                        note_plan_text(&plan, &database, &stmt_sql);
                         let describe = answer_prepare(
                             &prep_items,
                             &*plan,
@@ -144644,6 +144741,7 @@ fn after_auth(
                 }
                 // `stmt_sql` is this HANDLE's text - [switch_stmt] restored
                 // it at the use_stmt! above, beside the plan
+                note_plan_text(&plan, &database, &stmt_sql);
                 let info = answer_info_sql(&items, &*plan, last_dml, stmt_for_update(&stmt_sql));
                 let mut w = W::default();
                 w.int(OP_RESPONSE).int(0).int(0).int(0).bytes(&info).int(0);

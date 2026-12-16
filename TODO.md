@@ -82,12 +82,15 @@ tests that met one:
       and with a specific-attributes string (`'NUMERIC-SORT=1'`, 23).
 - [ ] Scalar subselects in a routine: `LIST()` (measured: blr_agg_list, the value, the delimiter - a
       written `','` when omitted). An aggregate over an expression is in.
-- [ ] NO PLAN IS EVER ANSWERED - the largest single cluster (measured 2026-12-16): `isc_info_sql_get_plan`
-      answers an empty string and `isc_info_sql_explain_plan` nothing, so `SET PLAN ON`, `SET PLANONLY`,
-      `SET EXPLAIN` and the driver's `.plan` / `.detailed_plan` print nothing. 308 upstream test files have a
-      plan in their expected output (141 the legacy `PLAN (..)` line, 171 the explained tree); 57 fail
-      outright on `detailed_plan` being None. First step: the legacy line for what this server really
-      does - NATURAL, INDEX (..), ORDER, JOIN, SORT - in the engine's spelling (`PLAN ("PUBLIC"."T" NATURAL)`).
+- [ ] THE PLAN, what is left (2026-12-16; 308 upstream files expect one - 141 the legacy line, 171 the
+      explained tree, 57 failing outright on `detailed_plan` being None): the legacy line is answered for
+      a SELECT over ONE stored table (`qa/serve-real-planline.sh`). Not yet: joins (`JOIN` / `HASH` /
+      `MERGE`), aggregates and DISTINCT, views and derived tables, subqueries, unions, DML, a `?` filter;
+      and the EXPLAINED plan (`isc_info_sql_explain_plan`) not at all.
+- [ ] THE OPTIMIZER'S DIFFERENCES the plan line shows (each a `differs` cell of the same gate): no index
+      for `IS NULL`, an `IN` list, `STARTING WITH` / `LIKE 'x%'`, a column qualified by its alias; never two
+      indexes for one AND; the compound index that covers the whole predicate is passed over for a
+      single-column one; an ORDER BY over a bounded index range sorts where the engine walks in order.
 - [ ] The TRACE service (`isc_action_svc_trace_start`, 33 refused starts, 26 tests on `act.trace`).
 - [ ] A recursive CTE BESIDE another CTE (16 tests' first refusal): only the one-CTE WITH binds its
       accumulated rows; `plan_over_source` takes a single bound source.
