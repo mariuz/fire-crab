@@ -272,7 +272,9 @@ What it takes to make it a workflow, in the order to do it:
             PLANNED AGAIN every evaluation with the variables substituted as text (`eval_raw_scalar_to`):
             planned once and bound now where every variable it reads is a declared integer
             (`eval_raw_scalar_bound`, `qa/serve-real-boundvalue.sh`): the 10000-step loop 358 ms to 56
-            (the engine 2.5). Left: variables of other types (text needs its set carried, NUMERIC its
+            (the engine 2.5), and to 18 once the value stopped scanning RDB$DATABASE (2026-12-16;
+            what is left is per step: the bound text and its key built, the cache asked, the
+            column cloned to bind). Left: variables of other types (text needs its set carried, NUMERIC its
             scale), a text with a string literal, conditions (`eval_raw_cond`), and the body's QUERIES
             (the item above)
       - [ ] three divergences `qa/serve-real-boundvalue.sh` records, older than it: a DECFLOAT(34) target

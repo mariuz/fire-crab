@@ -131236,8 +131236,20 @@ fn eval_raw_scalar_bound(
             plan?
         }
     };
+    let cs = plan_out_cs(&plan).first().copied().flatten();
+    // THE ONE ROW OF RDB$DATABASE IS NOT READ for a value that reads none
+    // of its fields: the scan - the relation resolved, its row fetched
+    // and decoded, the virtual tables asked whether it is one of them -
+    // was three fifths of a 10000-step loop's `A = A + MOD(I, 7)`, and
+    // binding cloned the whole plan to substitute one column's marks
+    if let Some(answer) = rdb_database_const(&plan, &args) {
+        return match answer {
+            Ok(v) => Some(Ok((v, cs))),
+            Err(EvalErr::Unsupported) => None,
+            Err(e) => Some(Err(psql_raise(e))),
+        };
+    }
     let bound = if plan_has_proj_param(&plan) { bind_plan_params(&plan, &args)? } else { (*plan).clone() };
-    let cs = plan_out_cs(&bound).first().copied().flatten();
     // a RAISE is the body's error; a step this plan cannot answer is the
     // literal route's to answer, not a refusal of the body
     let rows = match psql_rows(&bound, &[], db, ctx) {
@@ -131335,6 +131347,34 @@ fn select_into_bound(
         Plan::ProcRows { rows, .. } => Some((rows, plan_out_cs(plan), projected)),
         _ => None,
     }
+}
+
+/// `SELECT <value> FROM RDB$DATABASE` answered without its row: a bare
+/// projection of ONE column over relation 1 (RDB$DATABASE in every ODS,
+/// and it has exactly one row), no filter, order, index, generator or
+/// window, whose expression reads no field ([expr_has_col]) - its marks
+/// bound from `args`, evaluated over no row, as the invariant pass
+/// evaluates such a term. None: the plan is not that shape and runs as
+/// it is.
+fn rdb_database_const(plan: &Plan, args: &[WireParam]) -> Option<Result<Value, EvalErr>> {
+    let Plan::Project { rel: 1, cols, filter: None, order_by, gen_cols, index: None, defer: None, windows, .. } = plan
+    else {
+        return None;
+    };
+    if !order_by.is_empty() || !gen_cols.is_empty() || !windows.is_empty() || cols.len() != 1 {
+        return None;
+    }
+    let e = cols[0].expr.as_ref()?;
+    if expr_has_col(e) {
+        return None;
+    }
+    // the column alone is bound, as [bind_plan_params] binds it
+    if !expr_has_param(e) {
+        return Some(cols[0].value_of(&[]));
+    }
+    let mut c = cols[0].clone();
+    c.expr = Some(subst_params_expr(e, args)?);
+    Some(c.value_of(&[]))
 }
 
 /// A body text with every `:var` a typed parameter - `CAST(? AS

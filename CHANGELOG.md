@@ -63,6 +63,15 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   (`format::scan_formats` memoised, [ods::memo]): every execution of a
   compiled request walked every RDB$FORMATS data page and read a blob per
   format - 12% of a body's lookup step, 3% now.
+- **A BODY'S BOUND VALUE READS NO ROW IT DOES NOT NEED.** A PSQL value
+  the body grammar cannot hold is answered as `SELECT <value> FROM
+  RDB$DATABASE`; bound, it still scanned RDB$DATABASE at every step (the
+  relation resolved, its row fetched and decoded, the virtual tables asked
+  whether it was one of them) and cloned the whole plan to bind one
+  column. A one-column projection over RDB$DATABASE that reads none of its
+  fields is now evaluated over no row, its column alone bound
+  (`rdb_database_const`). `qa/bench.sh`: the 10000-step loop 61 ms to 18,
+  the 200-lookup loop 6.8 to 4.8.
 
 ### Fixed
 - **TWO DDL OVER-ACCEPTANCES** of the 2026-12-12 re-measure, each of

@@ -119,7 +119,7 @@ param "2 NULL" "SELECT MOD(CAST(? AS INTEGER), 7) AS M FROM RDB\$DATABASE" "[nul
 param "2 SUBSTRING's position" "SELECT SUBSTRING('abcdef' FROM CAST(? AS INTEGER) FOR 2) AS M FROM RDB\$DATABASE" "[3]"
 param "2 ROUND over a NUMERIC cast" "SELECT ROUND(CAST(? AS NUMERIC(9,3)), 1) AS M FROM RDB\$DATABASE" "[2.675]"
 param "2 over a table's rows" "SELECT ID, MOD(V, CAST(? AS INTEGER)) AS M FROM T ORDER BY ID" "[3]"
-paramrec "2 a BARE ? as a function's argument (the engine types it)" "SELECT MOD(?, 7) AS M FROM RDB\$DATABASE" "[10]" "3" "ERR"
+param "2 a BARE ? as a function's argument (the engine types it) - 2026-12-16, qa/serve-real-funcparam.sh" "SELECT MOD(?, 7) AS M FROM RDB\$DATABASE" "[10]"
 
 echo "boundvalue: $ran cells"
 [ $fail -eq 0 ] && echo "PASS" || echo "FAIL"
