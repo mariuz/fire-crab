@@ -2395,6 +2395,32 @@ fn respond_ddl_meta(
             return Ok(true);
         }
     }
+    // COMMENT ON A PARAMETER THAT IS NOT THERE (measured on 2182). With
+    // the kind written: "unsuccessful metadata update / COMMENT ON
+    // "R".P failed / Parameter P in procedure|function "R" not found"
+    // (DYN 146 / 278). Without it the lookup itself fails, before the
+    // update is one: "COMMENT ON "R".P failed / Parameter P of routine
+    // "R" not found" (DYN 279), no first line.
+    if let (Some(rest), Plan::Comment { .. }) = (err_text.strip_prefix("Parameter "), plan) {
+        if let Some(body) = rest.strip_suffix(" not found") {
+            let hit = [(" in procedure ", 336068754, true), (" in function ", 336068886, true), (" of routine ", 336068887, false)]
+                .into_iter()
+                .find_map(|(sep, code, meta)| body.split_once(sep).map(|(p, r)| (p.trim(), r.trim(), code, meta)));
+            if let Some((param, routine, code, meta)) = hit {
+                let quoted = format!("\"{}\"", routine);
+                let mut w = W::default();
+                w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+                if meta {
+                    w.int(1).int(GDS_NO_META_UPDATE);
+                }
+                w.int(1).int(336397259).int(2).bytes(format!("{}.{}", quoted, param).as_bytes())
+                    .int(1).int(code).int(2).bytes(param.as_bytes()).int(2).bytes(quoted.as_bytes())
+                    .int(0);
+                w.send(s, enc)?;
+                return Ok(true);
+            }
+        }
+    }
     // A FOREIGN KEY ACROSS THE PERSISTENT / TEMPORARY LINE (DYN 232, "@1
     // cannot reference @2", SQLSTATE HY000): the two operands arrive
     // spelled and quoted by the writer, and ride as two string arguments
@@ -35411,7 +35437,10 @@ fn plan_create_domain(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let mut tail = tail.trim();
     // an optional AS between the name and the type
     let up_tail = tail.to_ascii_uppercase();
-    if up_tail == "AS" || up_tail.starts_with("AS ") {
+    // (any white space ends the word: a dump writes `AS` and the type on
+    // separate lines, and that was refused - 75 of the upstream suite's
+    // CREATE DOMAINs)
+    if up_tail == "AS" || (up_tail.starts_with("AS") && up_tail[2..].starts_with(char::is_whitespace)) {
         tail = tail[2..].trim();
     }
     let (tail_wo_check, check_src) = split_domain_check(tail);
@@ -35485,6 +35514,31 @@ fn plan_comment(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     // the object kind - the first word after ON. TABLE / COLUMN /
     // INDEX / SEQUENCE / GENERATOR (the last two synonyms)
     let first = first_word_at(&masked, kind_start)?;
+    // COMMENT ON [PROCEDURE | FUNCTION] PARAMETER <routine>.<parameter>
+    {
+        let words: Vec<&str> = masked[kind_start..].split_whitespace().take(2).collect();
+        let lead = match words.as_slice() {
+            ["PARAMETER", ..] => Some((None, 1)),
+            ["PROCEDURE", "PARAMETER"] => Some((Some(true), 2)),
+            ["FUNCTION", "PARAMETER"] => Some((Some(false), 2)),
+            _ => None,
+        };
+        if let Some((kind, _)) = lead {
+            let pk = find_word(&masked, "PARAMETER", kind_start)?;
+            let after = pk + "PARAMETER".len();
+            let is_kw = find_word(&masked, "IS", after)?;
+            let text_str = s[is_kw + "IS".len()..].trim();
+            let text = if text_str.eq_ignore_ascii_case("NULL") {
+                None
+            } else {
+                Some(parse_string_literal(text_str)?)
+            };
+            let (r, p) = split_qualified(s[after..is_kw].trim())?;
+            let target =
+                fire_crab_ods::ddl::CommentTarget::Parameter(kind, canon_ident(&r)?, canon_ident(&p)?);
+            return Some((Plan::Comment { target, text }, Vec::new()));
+        }
+    }
     let kind = [
         "TABLE", "VIEW", "COLUMN", "INDEX", "SEQUENCE", "GENERATOR", "EXCEPTION", "ROLE", "DOMAIN",
         "PROCEDURE", "FUNCTION", "DATABASE",
@@ -91803,6 +91857,15 @@ fn expr_atom_bare(b: &[char], pos: &mut usize) -> Option<RawExpr> {
                 });
             }
             let text: String = b[start..*pos].iter().collect();
+            // `1.` - an exact numeric of scale 0 ([numeric_tok])
+            if b.get(*pos) == Some(&'.')
+                && !b.get(*pos + 1).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '_' | '$' | '"'))
+            {
+                if let Ok(n) = text.parse::<i64>() {
+                    *pos += 1;
+                    return Some(RawExpr::Dec(n, 0));
+                }
+            }
             match text.parse::<i64>() {
                 Ok(n) => Some(RawExpr::Int(n)),
                 // a magnitude past i64 up to i128::MAX is an INT128
@@ -120157,6 +120220,18 @@ fn numeric_tok(s: &str, b: &[u8], start: usize, i: &mut usize) -> Option<Tok> {
     // (a NUMERIC(38,0) key) next, and past i128::MAX the engine promotes
     // the compare to DECFLOAT(34) - carried as its encoded decimal128 bits
     let lit = &s[start..*i];
+    // `1.` IS AN EXACT NUMERIC OF SCALE 0 (measured: a select list
+    // describes it INT64 scale 0, and `7./2` INT128 as every NUMERIC
+    // division): a point with nothing of a number or a name after it
+    // belongs to the literal
+    if b.get(*i) == Some(&b'.')
+        && !b.get(*i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'$' | b'"'))
+    {
+        if let Ok(n) = lit.parse::<i64>() {
+            *i += 1;
+            return Some(Tok::Dec(n, 0));
+        }
+    }
     Some(match lit.parse::<i64>() {
         Ok(n) => Tok::Int(n),
         Err(_) => match lit.parse::<i128>() {

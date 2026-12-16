@@ -1645,6 +1645,14 @@ fn lex(sql: &str) -> Option<Vec<Tok>> {
                 } else {
                     let n: i64 = b[start..i].iter().collect::<String>().parse().ok()?;
                     out.push(Tok::Int(n));
+                    // `1.` IS THE INTEGER: a point with no digit after it
+                    // adds no scale (measured: `1. / 3` stores two
+                    // blr_long literals of scale 0)
+                    if b.get(i) == Some(&'.')
+                        && !b.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '$' || *c == '"')
+                    {
+                        i += 1;
+                    }
                 }
                 // an EXPONENT literal (`1e308`, `1.5E-3`): the mantissa
                 // just lexed plus e/E, an optional sign and digits - kept
@@ -1890,6 +1898,9 @@ struct P<'a> {
     /// local variable names declared in a trigger body, in
     /// declaration order; a bare name resolves here FIRST
     local_vars: Vec<String>,
+    /// set while an INSERT's VALUES list is read: a bare name is not a
+    /// variable there
+    no_bare: bool,
     /// the next free label number (0 is the body wrapper's)
     next_label: u8,
     /// labels of the loops enclosing the statement being parsed, innermost
@@ -2017,6 +2028,7 @@ impl<'a> P<'a> {
             win_found: Vec::new(),
             in_params: Vec::new(),
             local_vars: Vec::new(),
+            no_bare: false,
             next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -3764,6 +3776,7 @@ impl<'a> P<'a> {
                 // subquery or DML WHERE a bare name is a COLUMN and
                 // a variable needs its colon
                 if self.sub.is_none()
+                    && !self.no_bare
                     && !matches!(self.t.get(self.i), Some(Tok::Dot))
                 {
                     if let Some(vi) =
@@ -7670,6 +7683,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -7836,6 +7850,7 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -19261,17 +19276,26 @@ impl<'a> P<'a> {
             }
             self.i += 1;
             let mut vals = Vec::new();
-            loop {
-                vals.push(self.val()?);
-                match self.t.get(self.i)? {
-                    Tok::Comma => self.i += 1,
-                    Tok::RParen => {
-                        self.i += 1;
-                        break;
+            // A VALUES LIST READS NO BARE VARIABLE: `values (rpad(s, 3))`
+            // with `s` a local is the engine's -206 "Column unknown S"
+            // (measured) - a variable needs its colon there, as in every
+            // other DML position. Refused; it used to compile.
+            self.no_bare = true;
+            let parsed = (|| {
+                loop {
+                    vals.push(self.val()?);
+                    match self.t.get(self.i)? {
+                        Tok::Comma => self.i += 1,
+                        Tok::RParen => {
+                            self.i += 1;
+                            return Some(());
+                        }
+                        _ => return None,
                     }
-                    _ => return None,
                 }
-            }
+            })();
+            self.no_bare = false;
+            parsed?;
             if vals.len() != cols.len() {
                 return None;
             }
@@ -19994,6 +20018,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -20088,6 +20113,7 @@ pub fn compile_computed(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -20169,6 +20195,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -20270,6 +20297,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -20563,6 +20591,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -20693,6 +20722,7 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -23956,6 +23986,16 @@ mod tests {
 
     #[test]
     fn slice_ten_refusals() {
+        // a bare variable in an INSERT's VALUES is the engine's -206
+        assert!(compile_procedure(
+            "CREATE PROCEDURE A11 AS DECLARE S VARCHAR(10) = 'x'; BEGIN INSERT INTO TS (S) VALUES (RPAD(S, 36, 'y')); END"
+        )
+        .is_none());
+        // (with its colon it compiles)
+        assert!(compile_procedure(
+            "CREATE PROCEDURE A11 AS DECLARE S VARCHAR(10) = 'x'; BEGIN INSERT INTO TS (S) VALUES (RPAD(:S, 36, 'y')); END"
+        )
+        .is_some());
         for sql in [
             // FIRST :param without parens is an ENGINE syntax error
             "CREATE PROCEDURE X (I1 INTEGER) RETURNS (R1 INTEGER) AS BEGIN FOR SELECT FIRST :I1 ID FROM T INTO :R1 DO SUSPEND; END",

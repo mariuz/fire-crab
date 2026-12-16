@@ -41,6 +41,21 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   (a fourth section of `qa/serve-real-routinedecl.sh`). Some fifteen
   refused routines of the upstream suite were this one clause.
 
+- **`CREATE DOMAIN` the way a dump writes it**: `AS` and the type on
+  separate lines, each clause on its own. The word `AS` was only read
+  before a space, so 75 of the routine files' domains were refused
+  outright. **`COMMENT ON [PROCEDURE | FUNCTION] PARAMETER r.p`** (23):
+  the parameter's catalog row, procedures before functions when no kind
+  is written, and the engine's three "not found" answers. **`1.`** - a
+  point with no digit after it - is blr_long in a routine and an exact
+  numeric of scale 0 in a select list (`7./2` describes INT128). All in
+  `qa/serve-real-ddltail.sh`.
+
+### Fixed
+- A BARE VARIABLE IN AN INSERT'S VALUES COMPILED: `values (rpad(s, 3))`
+  with `s` a local is the engine's -206 "Column unknown". Refused now
+  (not yet in the engine's words - the compiler keeps no positions).
+
 ### Guarded
 - `WITH CALLER PRIVILEGES`, and the FOR form with a transaction of its
   own, stay refused: the first is not what this server does, the second

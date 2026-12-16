@@ -7158,6 +7158,12 @@ pub enum CommentTarget {
     Role(String),
     /// `COMMENT ON DOMAIN <name>` - the `RDB$FIELDS` row
     Domain(String),
+    /// `COMMENT ON [PROCEDURE | FUNCTION] PARAMETER <routine>.<name>` -
+    /// the `RDB$PROCEDURE_PARAMETERS` / `RDB$FUNCTION_ARGUMENTS` row.
+    /// The kind is `Some(true)` for PROCEDURE, `Some(false)` for
+    /// FUNCTION and None when unwritten: the engine then looks among the
+    /// procedures first and the functions after (CommentOnNode).
+    Parameter(Option<bool>, String, String),
     /// `COMMENT ON PROCEDURE <name>` - the plain `RDB$PROCEDURES` row
     Procedure(String),
     /// `COMMENT ON FUNCTION <name>` - the plain `RDB$FUNCTIONS` row
@@ -7343,6 +7349,46 @@ pub fn comment_on(
             patch_sys_row(file, page_size, "RDB$FIELDS", frel,
                 move |v| text_eq(v.get(name_fid), &nm),
                 &[("RDB$DESCRIPTION", value)])?;
+        }
+        CommentTarget::Parameter(kind, routine, param) => {
+            let (routine, param) = (routine.trim().to_string(), param.trim().to_string());
+            // (rel name, its routine-name column, its parameter-name column)
+            let tables: [(bool, &str, &str, &str); 2] = [
+                (true, "RDB$PROCEDURE_PARAMETERS", "RDB$PROCEDURE_NAME", "RDB$PARAMETER_NAME"),
+                (false, "RDB$FUNCTION_ARGUMENTS", "RDB$FUNCTION_NAME", "RDB$ARGUMENT_NAME"),
+            ];
+            let mut done = false;
+            for (is_proc, rel_name, rcol, pcol) in tables {
+                if kind.is_some_and(|k| k != is_proc) {
+                    continue;
+                }
+                let rel = crate::resolve_relation(file, page_size, rel_name)
+                    .ok_or_else(|| format!("{} not found", rel_name))?;
+                let r_fid = sys_fid(file, page_size, rel_name, rcol)?;
+                let p_fid = sys_fid(file, page_size, rel_name, pcol)?;
+                let pkg_fid = sys_fid(file, page_size, rel_name, "RDB$PACKAGE_NAME")?;
+                let (r, q) = (routine.clone(), param.clone());
+                let pred = move |v: &[Value]| {
+                    text_is(v.get(r_fid), &r)
+                        && text_is(v.get(p_fid), &q)
+                        && !matches!(v.get(pkg_fid), Some(Value::Text(_)))
+                };
+                if find_sys_row_slot(file, page_size, rel_name, rel, &pred).is_none() {
+                    continue;
+                }
+                let value = description_blob(file, page_size, rel, text)?;
+                patch_sys_row(file, page_size, rel_name, rel, pred, &[("RDB$DESCRIPTION", value)])?;
+                done = true;
+                break;
+            }
+            if !done {
+                // the three spellings are the engine's (DYN 146 / 278 / 279)
+                return Err(match kind {
+                    Some(true) => format!("Parameter {} in procedure {} not found", param, routine),
+                    Some(false) => format!("Parameter {} in function {} not found", param, routine),
+                    None => format!("Parameter {} of routine {} not found", param, routine),
+                });
+            }
         }
         CommentTarget::Procedure(name) => {
             let name = name.trim().trim_matches('"').to_ascii_uppercase();

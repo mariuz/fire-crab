@@ -72,6 +72,16 @@ tests that met one:
 - [ ] The server still dies under `tests/bugs/core_5488_running_sttm_test.py` and `core_5658_test.py`
       (not memory: 78 MB when the file began). An UPDATE / DELETE over wide rows is 7 KB a row (144 MB for
       20,000 `VARCHAR(32000)` rows). `gh_8665` adds 320 MB that stays.
+- [ ] THE COMPILER KEEPS NO SOURCE MAP: a routine created through this server stores no RDB$DEBUG_INFO, so
+      an error raised inside it arrives without the engine's `-At procedure .. line: N, col: M` (16 tests of
+      the routine subset miss such a line, 6 of them differ in nothing else), and a compile error cannot
+      say `At line N, column M` (a bare variable in VALUES is refused generically, not as -206). Needs
+      token positions in `crates/dsql`'s lexer and a (position, BLR offset) entry per statement.
+- [ ] CREATE DOMAIN, what still refuses: a `DATE '..'` literal in a CHECK's BETWEEN, `char varying` with no
+      length, DECFLOAT and INT128 defaults past INT64. COMMENT ON PACKAGE. CREATE COLLATION `FROM EXTERNAL`
+      and with a specific-attributes string (`'NUMERIC-SORT=1'`, 23).
+- [ ] Scalar subselects in a routine: an aggregate over an EXPRESSION (`(select sum(a / b) from t)`) and
+      `LIST()` - the BLR is measured (blr_agg_total over the expression; blr_agg_list value, delimiter).
 - [ ] AN OLDER CLIENT LIBRARY CANNOT ATTACH (found by CI, 2026-12-16): the GitHub runner's own
       `libfbclient.so.2` (Ubuntu 24.04's package, not this build's) fails every python-driver attach to
       fcwire with "Invalid clumplet buffer structure: path length doesn't match with clumplet", while the
