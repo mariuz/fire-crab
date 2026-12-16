@@ -61,6 +61,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   (`return (select sum(a / b) from t);`), stored BLR the engine's - a
   fifth section of `qa/serve-real-routinedecl.sh`.
 
+### Measured
+- The upstream suite, whole, after the above: **914 of 2893 tests that
+  ran pass (31.6%)**, from 870 of 2897 (30.0%) a day earlier. The server
+  died under three files (`core_5488_running_sttm`, `core_6458`,
+  `gh_8673`) and was restarted each time.
+
 ### Fixed
 - A BARE VARIABLE IN AN INSERT'S VALUES COMPILED: `values (rpad(s, 3))`
   with `s` a local is the engine's -206 "Column unknown". Refused now

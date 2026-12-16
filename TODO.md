@@ -49,7 +49,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 
 ## The upstream suite (`qa/upstream-qa.sh`)
 
-Measured 2026-12-15 on this box: **fire-crab passes 870 of 2897 (30.0%), the engine 2485 of 2899 (85.7%)**.
+Measured 2026-12-16 on this box: **fire-crab passes 914 of 2893 (31.6%)** (870 of 2897, 30.0%, the day before); **the engine 2485 of 2899 (85.7%)**, measured 2026-12-15.
 (The 73.7% first written here was wrong: the plugin sent every isql / gbak / gfix to the engine's port - see
 the changelog.) Most failures are a statement REFUSED, and what follows from it. `FC_SRV_TRACE=1
 qa/upstream-qa.sh -o DIR; qa/upstream-refusals.py DIR` lists each test's FIRST refusal by shape; of 1196
