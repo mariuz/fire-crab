@@ -12977,6 +12977,102 @@ pub fn grant_table(
     advance_oldest_transactions(file, page_size)
 }
 
+/// `GRANT CREATE | ALTER ANY | DROP ANY | ALL <object kind> TO ..` and its
+/// REVOKE: the DDL privileges, one `RDB$USER_PRIVILEGES` row per letter
+/// (`C` / `L` / `O`) against the kind's `SQL$..` security name, with the
+/// kind's object type and - for a schema-bound kind - `PUBLIC` (measured
+/// on 2182; roles, filters, schemas and the database carry no schema).
+/// A grantee is `(name, user type)`: 8 a user, 13 a role. A second grant
+/// of the same privilege writes nothing.
+///
+/// NOT WRITTEN: the `SQL$..` security class's ACL, which is what the
+/// engine itself consults - this server enforces no DDL privilege, and a
+/// file handed to the engine would show the grant without honouring it.
+/// A REVOKE of what was never granted is the engine's WARNING and a
+/// success; here it is an error (recorded).
+pub fn grant_ddl(
+    file: &mut crate::Image,
+    page_size: usize,
+    letters: &[char],
+    sql_name: &str,
+    object_type: i64,
+    schema_bound: bool,
+    grantees: &[(String, i64)],
+    grant_option: bool,
+    revoke: bool,
+    option_only: bool,
+) -> Result<(), String> {
+    let upriv = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")
+        .ok_or("no RDB$USER_PRIVILEGES relation")?;
+    let rn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
+    let u_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER")?;
+    let p_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$PRIVILEGE")?;
+    let ot_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
+    for (grantee, user_type) in grantees {
+        for &letter in letters {
+            let present = priv_row_present(file, page_size, sql_name, grantee, letter, None);
+            if revoke {
+                if !present {
+                    return Err(format!("{} on {} is not granted to {}", letter, sql_name, grantee));
+                }
+                let (g, t, l) = (grantee.clone(), sql_name.to_string(), letter.to_string());
+                let matches_row = move |v: &[Value]| {
+                    text_is(v.get(rn_f), &t)
+                        && text_eq(v.get(u_f), &g)
+                        && text_eq(v.get(p_f), &l)
+                        && matches!(v.get(ot_f), Some(Value::Int(o)) if *o == object_type)
+                };
+                if option_only {
+                    patch_sys_row(file, page_size, "RDB$USER_PRIVILEGES", upriv, matches_row,
+                        &[("RDB$GRANT_OPTION", SysVal::I(0))])?;
+                } else {
+                    delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", matches_row)?;
+                }
+            } else if !present {
+                let letter = letter.to_string();
+                let mut row = vec![
+                    ("RDB$USER", SysVal::S(grantee)),
+                    ("RDB$GRANTOR", SysVal::S(OWNER)),
+                    ("RDB$PRIVILEGE", SysVal::S(&letter)),
+                    ("RDB$GRANT_OPTION", SysVal::I(if grant_option { 1 } else { 0 })),
+                    ("RDB$RELATION_NAME", SysVal::S(sql_name)),
+                    ("RDB$USER_TYPE", SysVal::I(*user_type)),
+                    ("RDB$OBJECT_TYPE", SysVal::I(object_type)),
+                ];
+                if schema_bound {
+                    row.push(("RDB$RELATION_SCHEMA_NAME", SysVal::S("PUBLIC")));
+                }
+                sys_insert(file, page_size, "RDB$USER_PRIVILEGES", upriv, &row)?;
+            }
+        }
+    }
+    advance_oldest_transactions(file, page_size)
+}
+
+/// Whether `RDB$ROLES` holds a role of this name (a grantee written with
+/// no kind is a role when one exists - measured).
+pub fn role_named(file: &crate::Image, page_size: usize, name: &str) -> bool {
+    let (Some(rel), Some(formats)) = (
+        crate::resolve_relation(file, page_size, "RDB$ROLES"),
+        system_relation_formats(file, page_size, "RDB$ROLES"),
+    ) else {
+        return false;
+    };
+    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else {
+        return false;
+    };
+    let Ok(n_f) = sys_fid(file, page_size, "RDB$ROLES", "RDB$ROLE_NAME") else {
+        return false;
+    };
+    let mut hit = false;
+    walk_rows(file, page_size, rel, descs, |v| {
+        if text_is(v.get(n_f), name) {
+            hit = true;
+        }
+    });
+    hit
+}
+
 /// A procedure's `(RDB$OWNER_NAME, RDB$SECURITY_CLASS)` from `RDB$PROCEDURES`.
 fn procedure_owner_class(file: &crate::Image, page_size: usize, proc: &str) -> Option<(String, String)> {
     let rel = crate::resolve_relation(file, page_size, "RDB$PROCEDURES")?;

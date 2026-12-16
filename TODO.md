@@ -82,6 +82,11 @@ tests that met one:
       and with a specific-attributes string (`'NUMERIC-SORT=1'`, 23).
 - [ ] Scalar subselects in a routine: `LIST()` (measured: blr_agg_list, the value, the delimiter - a
       written `','` when omitted). An aggregate over an expression is in.
+- [ ] DDL PRIVILEGES ARE RECORDED, NOT HONOURED: `GRANT CREATE TABLE TO U` writes the engine's
+      RDB$USER_PRIVILEGES row but not the `SQL$TABLES` security class's ACL (so the ENGINE, opening the
+      file, does not honour it) and this server checks no DDL privilege at all. A REVOKE of what was never
+      granted is the engine's warning and a success; here an error. A list (`create view, create sequence`),
+      a non-user grantee and CREATE DATABASE refuse generically, not with the engine's vectors.
 - [ ] AN OLDER CLIENT LIBRARY CANNOT ATTACH (found by CI, 2026-12-16): the GitHub runner's own
       `libfbclient.so.2` (Ubuntu 24.04's package, not this build's) fails every python-driver attach to
       fcwire with "Invalid clumplet buffer structure: path length doesn't match with clumplet", while the

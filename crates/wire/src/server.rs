@@ -11196,6 +11196,20 @@ AlterDomainRename {
     /// holds, on every object (`GrantRevokeNode`, `isGrant` false and
     /// no object named)
     RevokeAll { grantees: Vec<String> },
+    /// `GRANT | REVOKE` of a DDL privilege ([plan_grant_ddl]): the
+    /// letters, the kind's `SQL$..` name, object type and whether it is
+    /// schema-bound; each grantee with its written kind (None = a role
+    /// if one of that name exists, else a user)
+    GrantDdl {
+        letters: Vec<char>,
+        sql_name: &'static str,
+        object_type: i64,
+        schema_bound: bool,
+        grantees: Vec<(String, Option<i64>)>,
+        grant_option: bool,
+        revoke: bool,
+        option_only: bool,
+    },
     /// `DELETE FROM MON$ATTACHMENTS [WHERE ..]`: the attachments named
     /// are told to go ([plan_kill_attachments]).
     KillAttachments { which: KillWhich },
@@ -35914,6 +35928,118 @@ fn plan_revoke_all(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     Some((Plan::RevokeAll { grantees }, Vec::new()))
 }
 
+/// `GRANT {CREATE | ALTER ANY | DROP ANY | ALL [PRIVILEGES]} <kind> TO
+/// <grantee> [, ..] [WITH GRANT OPTION]` and `REVOKE [GRANT OPTION FOR]
+/// .. FROM ..` - the DDL privileges. One privilege a statement (a list
+/// is the engine's -104). `ALTER | DROP DATABASE` is the kind with no
+/// ANY; CREATE DATABASE lives in the security database and is refused,
+/// as is any grantee that is not a user or a role, and GRANTED BY.
+fn plan_grant_ddl(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let toks = user_ddl_tokens(sql)?;
+    let up: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    let w = |i: usize| up.get(i).map(|s| s.as_str());
+    let revoke = match w(0)? {
+        "GRANT" => false,
+        "REVOKE" => true,
+        _ => return None,
+    };
+    let mut at = 1;
+    let mut option_only = false;
+    if revoke && w(1) == Some("GRANT") && w(2) == Some("OPTION") && w(3) == Some("FOR") {
+        option_only = true;
+        at = 4;
+    }
+    let (letters, mut any): (Vec<char>, bool) = match w(at)? {
+        "CREATE" => (vec!['C'], false),
+        "ALTER" => (vec!['L'], true),
+        "DROP" => (vec!['O'], true),
+        "ALL" => (vec!['C', 'L', 'O'], false),
+        _ => return None,
+    };
+    let all = w(at) == Some("ALL");
+    at += 1;
+    if all && w(at) == Some("PRIVILEGES") {
+        at += 1;
+    }
+    let database = w(at) == Some("DATABASE");
+    if any && !database {
+        if w(at) != Some("ANY") {
+            return None;
+        }
+        at += 1;
+    }
+    any = false;
+    let _ = any;
+    let (object_type, sql_name, schema_bound): (i64, &'static str, bool) = match w(at)? {
+        // CREATE DATABASE (and so ALL) is the security database's
+        "DATABASE" if !all && letters != ['C'] => (21, "SQL$DATABASE", false),
+        "TABLE" => (22, "SQL$TABLES", true),
+        "VIEW" => (23, "SQL$VIEWS", true),
+        "PROCEDURE" => (24, "SQL$PROCEDURES", true),
+        "FUNCTION" => (25, "SQL$FUNCTIONS", true),
+        "PACKAGE" => (26, "SQL$PACKAGES", true),
+        "GENERATOR" | "SEQUENCE" => (27, "SQL$GENERATORS", true),
+        "DOMAIN" => (28, "SQL$DOMAINS", true),
+        "EXCEPTION" => (29, "SQL$EXCEPTIONS", true),
+        "ROLE" => (30, "SQL$ROLES", false),
+        "CHARACTER" if w(at + 1) == Some("SET") => {
+            at += 1;
+            (31, "SQL$CHARSETS", true)
+        }
+        "COLLATION" => (32, "SQL$COLLATIONS", true),
+        "FILTER" => (33, "SQL$FILTERS", false),
+        "SCHEMA" => (39, "SQL$SCHEMAS", false),
+        _ => return None,
+    };
+    at += 1;
+    if w(at) != Some(if revoke { "FROM" } else { "TO" }) {
+        return None;
+    }
+    at += 1;
+    let mut grantees = Vec::new();
+    let mut grant_option = false;
+    loop {
+        let kind = match w(at) {
+            Some("USER") if at + 1 < toks.len() && !matches!(w(at + 1), Some("," | "WITH")) => {
+                at += 1;
+                Some(8)
+            }
+            Some("ROLE") if at + 1 < toks.len() && !matches!(w(at + 1), Some("," | "WITH")) => {
+                at += 1;
+                Some(13)
+            }
+            _ => None,
+        };
+        let t = toks.get(at)?;
+        if t.starts_with('\'') || matches!(t.as_str(), "(" | ")" | "," | "=") {
+            return None;
+        }
+        // any other grantee kind (a routine, a trigger, a view, ..) is
+        // two words here and falls out below
+        grantees.push((
+            match t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+                Some(q) => q.replace("\"\"", "\""),
+                None => t.to_uppercase(),
+            },
+            kind,
+        ));
+        at += 1;
+        match w(at) {
+            None => break,
+            Some(",") => at += 1,
+            Some("WITH") if !revoke && w(at + 1) == Some("GRANT") && w(at + 2) == Some("OPTION") && up.len() == at + 3 => {
+                grant_option = true;
+                break;
+            }
+            Some(_) => return None,
+        }
+    }
+    Some((
+        Plan::GrantDdl { letters, sql_name, object_type, schema_bound, grantees, grant_option, revoke, option_only },
+        Vec::new(),
+    ))
+}
+
 fn plan_grant_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
@@ -45254,6 +45380,22 @@ fn execute_dml_collecting_inner(
         }
         Plan::RevokeAll { grantees } => {
             fire_crab_ods::ddl::revoke_all_on_all(&mut work, db.page_size, grantees)?;
+            (0, 0, 0)
+        }
+        Plan::GrantDdl { letters, sql_name, object_type, schema_bound, grantees, grant_option, revoke, option_only } => {
+            let resolved: Vec<(String, i64)> = grantees
+                .iter()
+                .map(|(n, k)| {
+                    let k = k.unwrap_or_else(|| {
+                        if fire_crab_ods::ddl::role_named(&work, db.page_size, n) { 13 } else { 8 }
+                    });
+                    (n.clone(), k)
+                })
+                .collect();
+            fire_crab_ods::ddl::grant_ddl(
+                &mut work, db.page_size, letters, sql_name, *object_type, *schema_bound,
+                &resolved, *grant_option, *revoke, *option_only,
+            )?;
             (0, 0, 0)
         }
         Plan::GrantRole {
@@ -81680,7 +81822,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -81807,7 +81949,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -86026,7 +86168,7 @@ fn emit_rows_inner(
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -125212,6 +125354,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                     .or_else(|| plan_grant_procedure(text))
                     .or_else(|| plan_grant_usage(text))
                     .or_else(|| plan_revoke_all(text))
+                    .or_else(|| plan_grant_ddl(text))
                     .or_else(|| plan_grant(text))
                     .or_else(|| plan_grant_role(text))
                     .or_else(|| plan_recreate(text, database))
@@ -142857,6 +143000,7 @@ fn after_auth(
                         .or_else(|| plan_grant_procedure(&stmt_sql))
                         .or_else(|| plan_grant_usage(&stmt_sql))
                         .or_else(|| plan_revoke_all(&stmt_sql))
+                        .or_else(|| plan_grant_ddl(&stmt_sql))
                         .or_else(|| plan_grant(&stmt_sql))
                         .or_else(|| plan_grant_role(&stmt_sql))
                         .or_else(|| plan_recreate(&stmt_sql, &database))
@@ -143520,6 +143664,7 @@ fn after_auth(
                         | Plan::Grant { .. }
                         | Plan::GrantRole { .. }
                         | Plan::RevokeAll { .. }
+                        | Plan::GrantDdl { .. }
                         | Plan::GrantProcedure { .. }
                         | Plan::GrantUsage { .. }
                         | Plan::AlterTableAdd { .. }

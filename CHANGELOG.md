@@ -51,6 +51,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   numeric of scale 0 in a select list (`7./2` describes INT128). All in
   `qa/serve-real-ddltail.sh`.
 
+- **DDL privileges**: `GRANT | REVOKE {CREATE | ALTER ANY | DROP ANY |
+  ALL} <kind> TO | FROM <users, roles> [WITH GRANT OPTION]` and `ALTER |
+  DROP DATABASE` - the statement was refused whole. The
+  `RDB$USER_PRIVILEGES` rows are the engine's (letter, `SQL$` name,
+  object type, schema; a bare grantee is a role when one exists). The
+  rows only: no ACL is written and nothing is enforced - see `TODO.md`.
 - **An aggregate over an expression in a routine's scalar subselect**
   (`return (select sum(a / b) from t);`), stored BLR the engine's - a
   fifth section of `qa/serve-real-routinedecl.sh`.

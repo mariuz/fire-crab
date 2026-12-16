@@ -13,6 +13,11 @@
 #      exact numeric of scale 0 in a select list. (That a bare variable
 #      in an INSERT's VALUES is refused, the engine's -206, is pinned by
 #      the compiler's own test: the two errors are not spelled alike.)
+#   4. GRANT / REVOKE of a DDL privilege - CREATE, ALTER ANY, DROP ANY,
+#      ALL over a kind of object, to users and roles, WITH GRANT OPTION:
+#      the RDB$USER_PRIVILEGES rows (letter, SQL$ name, object type,
+#      schema). The whole statement was refused. What this does NOT
+#      cover: the SQL$ class's ACL and any enforcement (TODO.md).
 #
 # One qa/probe.sh run per section: the fixture built by the engine, the
 # statements run on both, results and catalog rows compared.
@@ -125,5 +130,41 @@ execute procedure a12;
 select * from ts;
 select 1., 7./2, 1.0, 3. * 2 from rdb$database;
 Q
-echo "ran 3 sections"
+section ddl-privileges 0 3<<'E' 4<<'Q'
+create role r1;
+E
+grant create table to user u1;
+grant create procedure to u2;
+grant create function to u2 with grant option;
+grant create role to u01;
+grant create package to role r1;
+grant alter any table to u1;
+grant drop any view to u1;
+grant all privileges table to u4;
+revoke create procedure from u2;
+revoke grant option for create function from u2;
+grant alter database to u5;
+grant create schema to u6;
+grant create table to r1;
+grant create table to r1;
+grant alter any sequence to u1, user u2, role r1 with grant option;
+grant drop any generator to u1;
+grant all character set to u3;
+grant create collation to u3;
+grant create filter to u3;
+grant drop database to u3;
+grant create exception to public;
+grant alter any domain to u9;
+revoke alter any domain from u9;
+revoke grant option for alter any sequence from u2;
+grant alter any role to u3;
+grant drop any schema to u3;
+revoke all table from u4;
+commit;
+set list on;
+select rdb$user, rdb$grantor, rdb$privilege, rdb$grant_option, rdb$relation_name, rdb$field_name, rdb$user_type, rdb$object_type, rdb$relation_schema_name
+  from rdb$user_privileges where rdb$relation_name starting with 'SQL$' and rdb$user <> 'SYSDBA'
+ order by rdb$user, rdb$relation_name, rdb$privilege;
+Q
+echo "ran 4 sections"
 exit $fail
