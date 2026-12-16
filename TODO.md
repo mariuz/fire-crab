@@ -229,8 +229,9 @@ What it takes to make it a workflow, in the order to do it:
       - [x] a correlated EXISTS was PLANNED AGAIN AT EVERY PREPARE by the interpreter (it folds the
             subquery into a lookup table, so the plan was never cached), and then the route answered
             it: a plan that read rows is a template now (68 ms to 20, `IN (SELECT ..)` 18 to 2)
-      - [ ] a correlated EXISTS builds a hash probe of the inner table per statement
-            (`build_any_probe`) where the engine walks T_K - 20 ms against 3.3 ms
+      - [x] a correlated EXISTS built a hash probe of the inner table per statement
+            (`build_any_probe`) where the engine walks T_K - an index equality stays per row now
+            (`keyed_contexts`, 2026-12-17): 20 ms to 13.3 against 3.9
       - [x] a key lookup: every prepare built the PLAN LINE (an index's name and constraint from the
             catalog) whether the client asked for it or not - only when asked now; 1.2 / 2.3 ms to
             0.7 (the engine 0.3)
@@ -292,9 +293,9 @@ What it takes to make it a workflow, in the order to do it:
             the executor costs per run - the request's formats and defaults read again
             (`relation_formats`, `computed_field_blr`), a fifth of a step; the interpreter's own
             `choose_index` still reads no parameter
-      - [ ] correlated EXISTS is still 3.6x (13.4 ms, 2026-12-16; was 5x): the executor materialises the inner relation's rows
-            whole (20000 `Vec<Value>`s built and dropped, a third of the time in malloc/free)
-            where the engine probes the index per outer row
+      - [ ] correlated EXISTS is still 3.4x (13.3 ms, 2026-12-17) though it probes the index per outer row now:
+            each probe re-opens the rse - the relation resolved by name, its formats and columns cloned,
+            the TIP chain read, a fetch per hit - about 12 us where the engine spends 4
       - [x] a BARE `?` as a built-in function's argument is typed the way the engine's `setParams`
             callback types it (`MOD(?, 7)` LONG, `ABS(?)` DOUBLE, ..) - `qa/serve-real-funcparam.sh`
             (2026-12-16). Left: a function over such a NOT NULL slot describes its OUTPUT nullable

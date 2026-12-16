@@ -42,6 +42,20 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   carries the raise to execute as a subquery's raise is carried.
   `qa/serve-real-dfstore.sh` (15 cells; the previous binary differs in 13).
 
+### Faster
+- **AN INDEXED EXISTS IS PROBED THROUGH THE INDEX.** A correlated `EXISTS
+  (SELECT .. FROM R WHERE R.K = <outer>)` read and hashed all of R after
+  its first eight openings, even when R had an index on K. The executor
+  remembers the stream contexts an index equality has served
+  (`keyed_contexts`) and keeps such an EXISTS per row; an unindexed R is
+  still hashed. Each per-row lookup also stopped paying for two things:
+  the index root page was found by walking every page of the file
+  (`find_index_root` now asks the memo's page-kind index, which knows the
+  `pag_root` pages as it knows the TIP and pointer pages), and the
+  relation's format defaults were re-read for every fetched record (now
+  once per run). `qa/bench.sh`: correlated EXISTS 20 ms to 13.3 (the
+  engine 3.9).
+
 ## 2026-12-16 — a compiled request is kept
 
 ### Added

@@ -36,7 +36,7 @@ struct Rec {
     pages: Vec<u32>,
     whole: bool,
     /// it asked WHICH pages are TIP pages / pointer pages
-    kinds: [bool; 2],
+    kinds: [bool; NKINDS],
 }
 
 struct Entry {
@@ -44,7 +44,7 @@ struct Entry {
     /// same bytes, and nothing else needs looking at
     stamp: Cell<u64>,
     /// the generation of the TIP / pointer page SET it was computed over
-    kinds: [Option<u64>; 2],
+    kinds: [Option<u64>; NKINDS],
     num_pages: usize,
     ddl_tx: Option<u64>,
     view: Option<crate::tra::OwnTx>,
@@ -107,8 +107,9 @@ impl Drop for Recording {
                 if let Some(outer) = r.last_mut() {
                     outer.pages.extend(mine.pages);
                     outer.whole |= mine.whole;
-                    outer.kinds[0] |= mine.kinds[0];
-                    outer.kinds[1] |= mine.kinds[1];
+                    for k in 0..NKINDS {
+                        outer.kinds[k] |= mine.kinds[k];
+                    }
                 }
             }
         });
@@ -123,7 +124,7 @@ fn valid(e: &Entry, file: &Image, view: &Option<crate::tra::OwnTx>) -> bool {
         return true;
     }
     let ok = e.num_pages == file.num_pages()
-        && (0..2).all(|k| e.kinds[k].is_none_or(|g| kind_generation(file, k) == g))
+        && (0..NKINDS).all(|k| e.kinds[k].is_none_or(|g| kind_generation(file, k) == g))
         && e.deps.iter().all(|(n, was)| match (file.page_arc(*n), was) {
             (Some(now), Some(was)) => Arc::ptr_eq(now, was),
             (None, None) => true,
@@ -153,18 +154,26 @@ struct KindIndex {
     page_size: usize,
     held: Vec<Arc<[u8]>>,
     /// page numbers, ascending - the order the whole-file scan gave
-    sets: [Vec<u32>; 2],
+    sets: [Vec<u32>; NKINDS],
     /// changes whenever a set's membership does; never reused
-    gens: [u64; 2],
+    gens: [u64; NKINDS],
 }
 
 pub(crate) const KIND_TIP: usize = 0;
 pub(crate) const KIND_POINTER: usize = 1;
-const KIND_BYTE: [u8; 2] = [crate::PageType::TransactionInventory as u8, crate::PageType::Pointer as u8];
+/// index root pages (`pag_root`) - one per relation, found by
+/// [crate::btr::find_index_root] for every index lookup
+pub(crate) const KIND_ROOT: usize = 2;
+const NKINDS: usize = 3;
+const KIND_BYTE: [u8; NKINDS] = [
+    crate::PageType::TransactionInventory as u8,
+    crate::PageType::Pointer as u8,
+    crate::PageType::IndexRoot as u8,
+];
 
 thread_local! {
     static KINDS: RefCell<KindIndex> = const { RefCell::new(KindIndex {
-        stamp: 0, page_size: 0, held: Vec::new(), sets: [Vec::new(), Vec::new()], gens: [0, 0],
+        stamp: 0, page_size: 0, held: Vec::new(), sets: [Vec::new(), Vec::new(), Vec::new()], gens: [0, 0, 0],
     }) };
 }
 
@@ -183,11 +192,11 @@ fn sync_kinds(ix: &mut KindIndex, file: &Image) {
     let arcs = file.page_arcs();
     let ps = file.page_size();
     let same_size = ix.page_size == ps;
-    let mut changed = [false; 2];
+    let mut changed = [false; NKINDS];
     // pages the image no longer has
     if ix.held.len() > arcs.len() {
         let n = arcs.len() as u32;
-        for k in 0..2 {
+        for k in 0..NKINDS {
             let before = ix.sets[k].len();
             ix.sets[k].retain(|p| *p < n);
             changed[k] |= ix.sets[k].len() != before;
@@ -200,7 +209,7 @@ fn sync_kinds(ix: &mut KindIndex, file: &Image) {
             continue;
         }
         let kind = kind_of(now, ps);
-        for k in 0..2 {
+        for k in 0..NKINDS {
             let at = ix.sets[k].binary_search(&(i as u32));
             match (kind == Some(k), at) {
                 (true, Err(pos)) => {
@@ -220,7 +229,7 @@ fn sync_kinds(ix: &mut KindIndex, file: &Image) {
             ix.held.push(now.clone());
         }
     }
-    for k in 0..2 {
+    for k in 0..NKINDS {
         if changed[k] {
             ix.gens[k] = next_stamp();
         }
@@ -276,8 +285,9 @@ pub fn memo<T: Clone + 'static>(file: &Image, what: &'static str, arg: &str, com
             RECS.with(|r| {
                 if let Some(top) = r.borrow_mut().last_mut() {
                     top.pages.extend(e.deps.iter().map(|(n, _)| *n));
-                    top.kinds[0] |= e.kinds[0].is_some();
-                    top.kinds[1] |= e.kinds[1].is_some();
+                    for k in 0..NKINDS {
+                        top.kinds[k] |= e.kinds[k].is_some();
+                    }
                 }
             });
         }
@@ -297,7 +307,7 @@ pub fn memo<T: Clone + 'static>(file: &Image, what: &'static str, arg: &str, com
     if whole || pages.is_empty() {
         return value;
     }
-    let kinds = [0, 1].map(|k| asked[k].then(|| kind_generation(file, k)));
+    let kinds = [0, 1, 2].map(|k| asked[k].then(|| kind_generation(file, k)));
     pages.sort_unstable();
     pages.dedup();
     let deps = pages.into_iter().map(|n| (n, file.page_arc(n).cloned())).collect();

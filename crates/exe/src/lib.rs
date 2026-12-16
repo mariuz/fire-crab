@@ -6528,6 +6528,13 @@ struct Exec<'a> {
     any_probes: std::collections::HashMap<usize, Option<std::rc::Rc<AnyProbe>>>,
     /// how often an EXISTS node has been evaluated ([Exec::any_by_probe])
     any_seen: std::collections::HashMap<usize, u32>,
+    /// each relation's newest format defaults ([Exec::newest_defaults]),
+    /// read once per run rather than once per fetched record - forgotten
+    /// with the other reads at a write
+    defaults: std::cell::RefCell<std::collections::HashMap<u16, std::rc::Rc<Vec<(usize, Value)>>>>,
+    /// the stream contexts an index EQUALITY has served ([Exec::keyed_scan]):
+    /// an EXISTS over one of them stays per-row ([Exec::any_by_probe])
+    keyed_contexts: std::collections::HashSet<u8>,
 }
 
 /// An invariant subquery's rows hashed for `outer = ANY (rows)` - see
@@ -6808,6 +6815,8 @@ fn bind_and_execute_mode_inner(
         invariant_rows: std::collections::HashMap::new(),
         any_probes: std::collections::HashMap::new(),
         any_seen: std::collections::HashMap::new(),
+        defaults: std::cell::RefCell::new(std::collections::HashMap::new()),
+        keyed_contexts: std::collections::HashSet::new(),
         halt_at_stall,
         sort_fields: SortFields::default(),
         needs: request_needs(&request.body),
@@ -8944,6 +8953,7 @@ impl<'a> Exec<'a> {
                 let seg = btw::KeySeg { itype: segs[0].1, value: &key_value, scale: d.scale, charset: 0 };
                 let Some((key, _)) = btw::build_index_key(&[seg], desc) else { continue };
                 let Some(hits) = fire_crab_ods::btr::lookup_key(self.file, self.page_size, rel, e.id, &key, desc) else { continue };
+                self.keyed_contexts.insert(context);
                 return Ok(Some(self.fetch_by_recno(rel, &formats, hits.into_iter().map(|(_, n)| n).collect())?));
             }
         }
@@ -9774,6 +9784,7 @@ impl<'a> Exec<'a> {
         self.invariant_rows.clear();
         self.any_probes.clear();
         self.any_seen.clear();
+        self.defaults.borrow_mut().clear();
     }
 
     /// Whether this executor writes `relation`, decided from the catalog
@@ -10402,12 +10413,19 @@ impl<'a> Exec<'a> {
     /// The newest RDB$FORMATS default section of a relation - the values
     /// a record shorter than the newest format shows for the fields it
     /// does not carry (an `ALTER TABLE ... ADD ... DEFAULT` after rows).
-    fn newest_defaults(&self, rel: u16) -> Vec<(usize, Value)> {
-        fire_crab_ods::relation_format_defaults(self.file, self.page_size, rel)
-            .into_iter()
-            .max_by_key(|(n, _)| *n)
-            .map(|(_, d)| d)
-            .unwrap_or_default()
+    fn newest_defaults(&self, rel: u16) -> std::rc::Rc<Vec<(usize, Value)>> {
+        if let Some(d) = self.defaults.borrow().get(&rel) {
+            return d.clone();
+        }
+        let d = std::rc::Rc::new(
+            fire_crab_ods::relation_format_defaults(self.file, self.page_size, rel)
+                .into_iter()
+                .max_by_key(|(n, _)| *n)
+                .map(|(_, d)| d)
+                .unwrap_or_default(),
+        );
+        self.defaults.borrow_mut().insert(rel, d.clone());
+        d
     }
 
     /// `EXISTS (SELECT .. FROM R WHERE R.k = <outer> [AND ..])` AS A PROBE:
@@ -10430,6 +10448,16 @@ impl<'a> Exec<'a> {
             || rse.singular
         {
             return Ok(None);
+        }
+        // AN INDEXED EQUALITY STAYS PER ROW: the first openings went
+        // through [Exec::keyed_scan], one index lookup each, which beats
+        // reading and hashing the whole relation once (1000 outer rows over
+        // a 10000-row R with an index on the key: 12.5 ms per row, 17.5 by
+        // the hash, the engine 4)
+        if let Stream::Relation { context, .. } = &rse.stream {
+            if self.keyed_contexts.contains(context) {
+                return Ok(None);
+            }
         }
         let key = rse as *const Rse as usize;
         let seen = self.any_seen.entry(key).or_insert(0);

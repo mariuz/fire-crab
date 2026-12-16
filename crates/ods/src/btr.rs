@@ -732,10 +732,15 @@ pub fn find_index_root<'a>(
     page_size: usize,
     relation: u16,
 ) -> Option<IndexRootPage<'a>> {
-    file.pages()
-        .filter(|p| p[0] == PageType::IndexRoot as u8)
-        .filter_map(IndexRootPage::decode)
-        .find(|irt| irt.relation == relation)
+    // the index root pages the page-kind index knows ([crate::memo]) -
+    // what filtering `file.pages()` on the type byte finds, in the same
+    // order, without walking the whole file once per lookup (a fifth of
+    // a correlated EXISTS probed through an index)
+    let _ = page_size;
+    crate::memo::pages_of_kind(file, crate::memo::KIND_ROOT)
+        .into_iter()
+        .filter_map(|n| file.page(n))
+        .find_map(|p| IndexRootPage::decode(p).filter(|irt| irt.relation == relation))
 }
 
 /// Walk one index's leaf level in order, yielding `(key, recno)` with
