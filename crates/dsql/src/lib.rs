@@ -3587,6 +3587,13 @@ impl<'a> P<'a> {
             // A = -1 stores the negative literal, no blr_negate);
             // before anything else, blr_negate survives
             return Some(match self.val_unary()? {
+                // ...but a ZERO has no negative integer: the engine stores
+                // `-0` as a DOUBLE literal carrying its text, `-0.00` too
+                // (measured on 2182: blr_literal blr_double "-0" /
+                // "-0.00", for an assignment and under a CAST alike), and
+                // a DECFLOAT cast of it keeps the sign and the scale
+                Val::Int(0) | Val::Int64(0) => Val::DoubleLit("-0".into()),
+                Val::Dec(0, sc) if sc < 0 => Val::DoubleLit(format!("-0.{}", "0".repeat((-sc) as usize))),
                 Val::Int(n) => Val::Int(n.checked_neg()?),
                 Val::Int64(n) => Val::Int64(n.checked_neg()?),
                 Val::Dec(r, sc) => Val::Dec(r.checked_neg()?, sc),
@@ -6554,7 +6561,60 @@ fn is_rec_order_fn(w: &str) -> bool {
 
 // -------------------------------------------------------------- emitter
 
+thread_local! {
+    /// Is every node between the expression's root and here a DECFLOAT
+    /// spine - a cast to DECFLOAT, a minus, arithmetic, COALESCE, a
+    /// conditional's branch? See [emit_val].
+    static DF_CHAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// A negated zero literal's text (`-0`, `-0.00`, as [P::val_unary] folds
+/// it) as the exact zero it is everywhere but on a DECFLOAT spine.
+fn neg_zero_exact(text: &str) -> Option<Val> {
+    let rest = text.strip_prefix("-0")?;
+    if rest.is_empty() {
+        return Some(Val::Int(0));
+    }
+    let zeros = rest.strip_prefix('.')?;
+    (!zeros.is_empty() && zeros.bytes().all(|c| c == b'0')).then(|| Val::Dec(0, -(zeros.len() as i8)))
+}
+
+/// THE NEGATED ZERO LITERAL IS TYPED BY WHERE IT STANDS (measured on
+/// 2182): the engine stores `-0` as a double literal carrying its text,
+/// and where every node above it up to the statement's root is a
+/// DECFLOAT spine (`CAST(-0 AS DECFLOAT(16))`, `COALESCE(<that>, 1)`,
+/// `<that> * 1`, an assignment) it converts as that text - -0, -0.00 -
+/// while under a cast to anything else, a concatenation, a function or a
+/// comparison it is the exact zero (`CAST(CAST(-0 AS DECFLOAT(16)) AS
+/// VARCHAR(10))` is '0', where a COMPUTED -0 renders '-0'). Off the spine
+/// the literal is written as that exact zero.
 fn emit_val(out: &mut Vec<u8>, v: &Val) {
+    let ok = DF_CHAIN.with(|c| c.get());
+    if !ok {
+        if let Val::DoubleLit(t) = v {
+            if let Some(z) = neg_zero_exact(t) {
+                return emit_val_node(out, &z);
+            }
+        }
+    }
+    let spine = ok
+        && matches!(
+            v,
+            Val::Cast(Dsc::Dec64 | Dsc::Dec128, _)
+                | Val::Neg(_)
+                | Val::Add(..)
+                | Val::Sub(..)
+                | Val::Mul(..)
+                | Val::Div(..)
+                | Val::Coalesce(_)
+                | Val::ValueIf(..)
+        );
+    DF_CHAIN.with(|c| c.set(spine));
+    emit_val_node(out, v);
+    DF_CHAIN.with(|c| c.set(ok));
+}
+
+fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
     match v {
         Val::Field(ctx, name) => {
             out.push(blr::FIELD);
@@ -6901,6 +6961,13 @@ fn emit_val(out: &mut Vec<u8>, v: &Val) {
 }
 
 fn emit_bool(out: &mut Vec<u8>, b: &Bool) {
+    // a comparison's operands are off any DECFLOAT spine ([emit_val])
+    let ok = DF_CHAIN.with(|c| c.replace(false));
+    emit_bool_node(out, b);
+    DF_CHAIN.with(|c| c.set(ok));
+}
+
+fn emit_bool_node(out: &mut Vec<u8>, b: &Bool) {
     match b {
         Bool::And(l, r) => {
             out.push(blr::AND);

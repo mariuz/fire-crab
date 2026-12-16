@@ -41,6 +41,20 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   <reserved word>` is the parser's -104 at that word: `CONSTRAINT
   CONSTRAINT CHECK (..)` was created here. `qa/serve-real-ddlkeyset.sh`
   (14 cells; the previous binary differs in 10).
+- **A NEGATED ZERO LITERAL KEEPS ITS SIGN.** The engine stores `-0` as a
+  double literal carrying its text (`blr_literal blr_double "-0"`,
+  "-0.00" for `-0.00`), so `CAST(-0 AS DECFLOAT(16))` is -0 and
+  `CAST(-0.00 AS DECFLOAT(34))` -0.00; this server folded the minus into
+  the integer and answered 0 - on the interpreter, the BLR route and in
+  a stored routine. The literal is typed by WHERE IT STANDS: only on a
+  DECFLOAT spine (a DECFLOAT cast, a minus, arithmetic, COALESCE, a
+  conditional's branch, up to the item or the assignment) does it convert
+  as its text; under a VARCHAR cast, a `||` or a comparison it is the
+  exact zero ('0', where a computed -0 renders '-0'). dsql emits the
+  engine's literal on the spine (a procedure's BLR is the engine's
+  length) and the exact zero off it; the interpreter resolves the same
+  way. `qa/serve-real-negzero.sh` (12 cells; the previous binary differs
+  in 7), and serve-real-dftraps.sh's recorded cell 4 is promoted.
 
 ## 2026-12-16 — a plan is answered
 

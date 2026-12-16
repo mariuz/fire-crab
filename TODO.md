@@ -37,9 +37,17 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         name that already exists answers a bare 42000 where the engine answers 23000 naming
         `RDB$RELATION_CONSTRAINTS`' key;
   - [ ] UTF8's default collation pads on the engine, trims here; the codepage hole is STORED here (22018 there);
-  - [ ] DECFLOAT: the minus of a negated zero literal; GROUP BY a NaN raises 22000 here; a special is refused on
-        INSERT under `SET DECFLOAT TRAPS TO`;
-  - [ ] a transaction has no id before its first write (`CURRENT_TRANSACTION` refuses).
+  - [x] DECFLOAT: the minus of a negated zero literal - `CAST(-0 AS DECFLOAT(16))` is -0 (the engine stores `-0`
+        as a double literal carrying its text) - `qa/serve-real-negzero.sh` (2026-12-16). GROUP BY a NaN raises
+        22000 on BOTH now (re-measured 2026-12-16);
+  - [ ] DECFLOAT: a special (`Inf`, `NaN`) is refused on INSERT under `SET DECFLOAT TRAPS TO ..` (the engine stores
+        it); `-(-0.0e0)` is described with no name where the engine names it CONSTANT;
+  - [ ] `SET BLOB ALL` over `RDB$PROCEDURE_BLR` fails here ("filter not found to convert type 2 to type 1": no
+        BLR-to-text filter), and `HASH(<blob>)` refuses;
+  - [ ] a transaction has no id before its first write: `CURRENT_TRANSACTION` refuses in every form (after an
+        INSERT too) and `RDB$GET_CONTEXT('SYSTEM', 'TRANSACTION_ID')` answers NULL - a WRONG ANSWER (re-measured
+        2026-12-16). The id is reserved at the first write ([Database::adopt_tx]); op_info_transaction answers a
+        prediction (`next + 1`) that another attachment's write can make wrong. Wants the id at start.
 - [ ] **P2** Then the refusals: `RDB$DB_KEY` and `WHERE CURRENT OF`; a mixed multi-clause `ALTER TABLE`;
       `ALTER COLUMN TYPE` on an indexed column (new); a `SELECT *` view after `ALTER TABLE ADD` on its base
       (unreadable - new, wider than recorded); CTE shapes; scalar subqueries over non-exact types; the refused DDL list.

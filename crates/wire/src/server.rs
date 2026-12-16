@@ -94493,6 +94493,18 @@ fn resolve_raw_cond(
     columns: &[RelationColumn],
     descs: &[Descriptor],
 ) -> Option<Cond2> {
+    // a comparison's operands are off any DECFLOAT spine ([resolve_expr])
+    let ok = DF_SPINE.with(|f| f.replace(false));
+    let r = resolve_raw_cond_spined(c, columns, descs);
+    DF_SPINE.with(|f| f.set(ok));
+    r
+}
+
+fn resolve_raw_cond_spined(
+    c: &RawCond,
+    columns: &[RelationColumn],
+    descs: &[Descriptor],
+) -> Option<Cond2> {
     // a lent sink: this condition's `?`s are typed as the sink router
     // types them ([with_ambient_sink]); a `?`-free one resolves as ever
     if raw_cond_has_param(c) {
@@ -95026,6 +95038,35 @@ fn claim_pattern_rung(
 }
 
 fn resolve_expr(
+    raw: &RawExpr,
+    columns: &[RelationColumn],
+    descs: &[Descriptor],
+) -> Option<Expr> {
+    // the DECFLOAT spine a negated zero literal is typed by
+    // ([negated_zero_literal]; dsql's emit_val holds the same law)
+    let ok = DF_SPINE.with(|c| c.get());
+    let spine = ok
+        && matches!(
+            raw,
+            RawExpr::Cast(_, CastTarget::DecFloat { .. })
+                | RawExpr::Neg(_)
+                | RawExpr::Bin(..)
+                | RawExpr::Coalesce(_)
+                | RawExpr::Iif(..)
+        );
+    DF_SPINE.with(|c| c.set(spine));
+    let r = resolve_expr_spined(raw, columns, descs);
+    DF_SPINE.with(|c| c.set(ok));
+    r
+}
+
+thread_local! {
+    /// Is every node above the one being resolved a DECFLOAT spine? See
+    /// [resolve_expr] and [negated_zero_literal].
+    static DF_SPINE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn resolve_expr_spined(
     raw: &RawExpr,
     columns: &[RelationColumn],
     descs: &[Descriptor],
@@ -96635,6 +96676,24 @@ fn raw_param_in_condition(e: &RawExpr) -> bool {
 /// condition, so the tree resolves to the literal twin's shape.
 fn raw_value_param_free(e: &RawExpr) -> bool {
     raw_params_only_in_conditions(e).is_some()
+}
+
+/// An ODD number of minuses over an exact zero literal - `-0`, `-(0)`,
+/// `-0.00`, `- - -0` - and the literal's scale; None for anything else
+/// (an even count is +0, which the value already is).
+fn negated_zero_literal(e: &RawExpr) -> Option<i8> {
+    let (mut e, mut negs) = (e, 0u32);
+    while let RawExpr::Neg(a) = e {
+        e = a;
+        negs += 1;
+    }
+    let scale = match e {
+        RawExpr::Int(0) => 0,
+        RawExpr::Int128(0) => 0,
+        RawExpr::Dec(0, s) => *s,
+        _ => return None,
+    };
+    (negs % 2 == 1).then_some(scale)
 }
 
 /// A built-in function call whose every ARGUMENT that carries a `?`
@@ -100108,6 +100167,21 @@ fn resolve_expr_inner(
         // ([resolve_proj_expr_body]), and the function keeps the literal
         // resolver's law. Without a lent sink it refuses below, as every
         // `?` outside the projection does.
+        // A NEGATED ZERO LITERAL CAST TO DECFLOAT keeps its sign: the
+        // engine folds the minus into the literal's text and converts the
+        // text, so `CAST(-0 AS DECFLOAT(16))`, `CAST(-(0) AS ..)` and
+        // `CAST(-0.00 AS DECFLOAT(34))` are -0 and -0.00 (measured on
+        // 2182; the integer and NUMERIC casts are 0) - on a DECFLOAT
+        // spine only ([resolve_expr]): under a VARCHAR cast, a `||` or a
+        // comparison the literal is the exact zero ('0'). Here the minus
+        // was applied to the integer value, which has no negative zero.
+        RawExpr::Cast(e, t @ CastTarget::DecFloat { .. })
+            if negated_zero_literal(e).is_some() && DF_SPINE.with(|c| c.get()) =>
+        {
+            let scale = negated_zero_literal(e).unwrap_or(0);
+            let bits = fire_crab_ods::decfloat::encode_dec128(true, 0, scale as i32);
+            return resolve_expr(&RawExpr::Cast(Box::new(RawExpr::DecFloat34(bits)), *t), columns, descs);
+        }
         RawExpr::Cast(e, t)
             if matches!(**e, RawExpr::Param(_)) && AMBIENT_SINK.with(|a| a.borrow().is_some()) =>
         {
