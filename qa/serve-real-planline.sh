@@ -19,7 +19,7 @@ HERE="$(dirname "$0")"
 PORT="${1:-4762}"
 T=$(mktemp -d /tmp/fc-planline.XXXXXX)
 trap 'find "$T" -type f -delete; rmdir "$T" 2>/dev/null' EXIT
-fail=0; ran=0
+fail=0; ran=0; PRE=""
 cat > "$T/setup.sql" <<'E'
 create table t (id int primary key, a int, b varchar(10), c int);
 create index t_a on t (a);
@@ -34,13 +34,13 @@ insert into u values (1, 1);
 commit;
 E
 run() { # <statement> -> "SAME" or the two lines
-    printf 'set planonly on;\n%s\n' "$1" > "$T/q.sql"
+    printf '%sset planonly on;\n%s\n' "$PRE" "$1" > "$T/q.sql"
     bash "$HERE/probe.sh" planline "$PORT" "$T/setup.sql" "$T/q.sql" 2>&1 | /usr/bin/grep -v '^ *$'
 }
 same() {
     ran=$((ran + 1)); local out; out=$(run "$1")
-    if [ "$(printf '%s\n' "$out" | head -1)" = SAME ] && printf '%s\n' "$out" | /usr/bin/grep -q 'PLAN '; then
-        echo "OK   $1 [$(printf '%s\n' "$out" | /usr/bin/grep -m1 'PLAN ' | sed 's/^ *//')]"
+    if [ "$(printf '%s\n' "$out" | head -1)" = SAME ] && printf '%s\n' "$out" | /usr/bin/grep -q 'PLAN \|Select Expression'; then
+        echo "OK   $PRE$1 [$(printf '%s\n' "$out" | /usr/bin/grep 'PLAN \|-> ' | tail -1 | sed 's/^ *//')]"
     else echo "FAIL $1"; printf '%s\n' "$out" | sed 's/^/     /' | head -8; fail=1; fi
 }
 differs() {
@@ -50,7 +50,7 @@ differs() {
     elif printf '%s\n' "$out" | /usr/bin/grep -q 'SQLSTATE'; then
         echo "FAIL $1 - an error, not a plan"; printf '%s\n' "$out" | sed 's/^/     /' | head -8; fail=1
     else
-        echo "OK   $1 (recorded: engine [$(printf '%s\n' "$out" | /usr/bin/grep -m1 'PLAN ' | sed 's/^ *//')], this server [$(printf '%s\n' "$out" | sed -n '/--- fire-crab/,$p' | /usr/bin/grep -m1 'PLAN ' | sed 's/^ *//')])"
+        echo "OK   $PRE$1 (recorded: engine [$(printf '%s\n' "$out" | /usr/bin/grep -m1 'PLAN ' | sed 's/^ *//')], this server [$(printf '%s\n' "$out" | sed -n '/--- fire-crab/,$p' | /usr/bin/grep -m1 'PLAN ' | sed 's/^ *//')])"
     fi
 }
 
@@ -99,5 +99,27 @@ differs "select id, a + 1 from t where c is null;"   # IS NULL through an index
 differs "select * from t where a is null;"
 differs "select * from t where a in (10, 20);"       # an IN list as bands
 differs "select first 2 * from t order by id desc;"  # nothing described
+
+# THE EXPLAINED PLAN (isc_info_sql_explain_plan), for the part of it that
+# has no sort node: the tree is the engine's, line for line
+PRE="set explain on; "
+same "select * from t;"
+same "select * from t x;"
+same "select * from t where id = 2;"
+same "select * from t where a = 10;"
+same "select * from t where a > 5 and a < 30;"
+same "select * from t where a > 5;"
+same "select * from t where a = 10 or id = 3;"
+same "select * from t where c = 6;"
+same "select * from u where k = 1;"
+same "select * from rdb\$database;"
+same "select * from t where a <> 10;"
+same "update t set c = c where id = 2;"
+same "delete from t;"
+# unanswered: a Sort node carries the engine's record and key lengths, a
+# compound index its matched segment count
+differs "select * from t order by id;"
+differs "select * from t where a = 10 order by b;"
+differs "select * from t where b = 'x';"
 echo "ran $ran checks"
 exit $fail

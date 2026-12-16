@@ -58571,13 +58571,24 @@ fn find_depth0_for_update(up: &str) -> Option<usize> {
 /// DISTINCT, views, derived tables, DML, a parameterised filter whose
 /// band is only chosen at execute, an ordered walk that is also bounded
 /// - answers the empty string, as every statement did before.
-fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> String {
-    (|| -> Option<String> {
+///
+/// THE EXPLAINED PLAN (`isc_info_sql_explain_plan`, `SET EXPLAIN ON`, the
+/// driver's `.detailed_plan`) comes out of the same reading, for the
+/// part of it that has no sort: `Select Expression`, a `Filter` when
+/// there is a WHERE, then `Table .. Full Scan` or `Table .. Access By ID`
+/// over a `Bitmap` of one index scan, or a `Bitmap Or` of two. A scan of
+/// a ONE-segment index is `Unique Scan`, `Range Scan (full match)` or
+/// `Range Scan (lower bound: 1/1[, upper bound: 1/1])`. A sort node
+/// carries the engine's sort record and key lengths, which this server
+/// does not compute - so a sorted or index-ordered read, a compound
+/// index and a third band leave the explained plan unanswered.
+fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, String) {
+    (|| -> Option<(String, String)> {
         let db = db.as_ref()?;
         let no_order: Vec<OrderKey> = Vec::new();
         // the table as written - `T`, `T A`, `T AS A` - and the access
-        let (table, index, order_by): (String, &Option<IndexAccess>, &Vec<OrderKey>) = match plan {
-            Plan::Project { index, defer, order_by, windows, .. } => {
+        let (table, index, order_by, filtered): (String, &Option<IndexAccess>, &Vec<OrderKey>, bool) = match plan {
+            Plan::Project { index, defer, order_by, windows, filter, .. } => {
                 if !windows.is_empty() || defer.is_some() {
                     return None;
                 }
@@ -58591,11 +58602,11 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> String {
                 {
                     return None;
                 }
-                (table.to_string(), index, order_by)
+                (table.to_string(), index, order_by, filter.is_some())
             }
             // a searched UPDATE / DELETE reads before it writes (measured:
             // the same line a SELECT of those rows prints)
-            Plan::Update { index, defer, .. } | Plan::Delete { index, defer, .. } => {
+            Plan::Update { index, defer, filter, .. } | Plan::Delete { index, defer, filter, .. } => {
                 if defer.is_some() {
                     return None;
                 }
@@ -58612,7 +58623,7 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> String {
                 // (a RETURNING, a PLAN or ROWS clause written after an
                 // unfiltered DELETE's table is three words or more, and
                 // falls out below)
-                (st[from..stop].trim().to_string(), index, &no_order)
+                (st[from..stop].trim().to_string(), index, &no_order, filter.is_some())
             }
             _ => return None,
         };
@@ -58654,19 +58665,82 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> String {
                 (format!("INDEX ({})", names?.join(", ")), !order_by.is_empty())
             }
         };
-        Some(if sorted {
+        let legacy = if sorted {
             format!("\nPLAN SORT ({} {})", who, access)
         } else {
             format!("\nPLAN ({} {})", who, access)
-        })
+        };
+        let explained = (|| -> Option<String> {
+            if sorted || index.as_ref().is_some_and(|a| a.navigate()) {
+                return None;
+            }
+            let table = match alias {
+                Some(a) => format!("Table \"{}\".\"{}\" as \"{}\"", schema, tname, canon_ident(a)?),
+                None => format!("Table \"{}\".\"{}\"", schema, tname),
+            };
+            let mut lines = vec!["Select Expression".to_string()];
+            let mut depth = 1usize;
+            let mut push = |lines: &mut Vec<String>, depth: usize, t: String| {
+                lines.push(format!("{}-> {}", "    ".repeat(depth), t));
+            };
+            if filtered {
+                push(&mut lines, depth, "Filter".into());
+                depth += 1;
+            }
+            match index {
+                None => push(&mut lines, depth, format!("{} Full Scan", table)),
+                Some(acc) => {
+                    let scans: Option<Vec<String>> = acc
+                        .picks
+                        .iter()
+                        .map(|p| {
+                            if p.op.segs.len() != 1 {
+                                return None;
+                            }
+                            let kind = match (&p.lo, &p.hi) {
+                                (Some((l, true)), Some((h, true))) if l == h => {
+                                    if p.op.unique { "Unique Scan".to_string() } else { "Range Scan (full match)".to_string() }
+                                }
+                                _ if p.op.descending => return None,
+                                (Some(_), Some(_)) => "Range Scan (lower bound: 1/1, upper bound: 1/1)".to_string(),
+                                (Some(_), None) => "Range Scan (lower bound: 1/1)".to_string(),
+                                (None, Some(_)) => "Range Scan (upper bound: 1/1)".to_string(),
+                                (None, None) => return None,
+                            };
+                            Some(format!("Index {} {}", ix(p.op.id)?, kind))
+                        })
+                        .collect();
+                    let scans = scans?;
+                    push(&mut lines, depth, format!("{} Access By ID", table));
+                    match scans.as_slice() {
+                        [one] => {
+                            push(&mut lines, depth + 1, "Bitmap".into());
+                            push(&mut lines, depth + 2, one.clone());
+                        }
+                        [a, b] => {
+                            push(&mut lines, depth + 1, "Bitmap Or".into());
+                            for x in [a, b] {
+                                push(&mut lines, depth + 2, "Bitmap".into());
+                                push(&mut lines, depth + 3, x.clone());
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Some(format!("\n{}", lines.join("\n")))
+        })()
+        .unwrap_or_default();
+        Some((legacy, explained))
     })()
     .unwrap_or_default()
 }
 
 /// Leave the statement's plan line where the info builders read it.
 fn note_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) {
-    let t = legacy_plan_text(plan, db, sql);
+    let (t, e) = legacy_plan_text(plan, db, sql);
     PLAN_TEXT.with(|p| *p.borrow_mut() = t);
+    EXPLAIN_TEXT.with(|p| *p.borrow_mut() = e);
 }
 
 fn stmt_for_update(sql: &str) -> bool {
@@ -82613,6 +82687,13 @@ fn answer_prepare(
                 let t = PLAN_TEXT.with(|p| p.borrow().clone());
                 str_item(&mut d, 22, &t) // isc_info_sql_get_plan
             }
+            26 => {
+                // isc_info_sql_explain_plan - only when there is one
+                let t = EXPLAIN_TEXT.with(|p| p.borrow().clone());
+                if !t.is_empty() {
+                    str_item(&mut d, 26, &t)
+                }
+            }
             6 => int_item(&mut d, 6, out_vars.len() as i32), // num_variables
             tag @ (4 | 5) => {
                 // collect the per-var item template up to describe_end
@@ -82727,6 +82808,14 @@ fn answer_info_sql(
                 d.push(22);
                 d.extend_from_slice(&(t.len() as u16).to_le_bytes());
                 d.extend_from_slice(t.as_bytes());
+            }
+            26 => {
+                let t = EXPLAIN_TEXT.with(|p| p.borrow().clone());
+                if !t.is_empty() {
+                    d.push(26);
+                    d.extend_from_slice(&(t.len() as u16).to_le_bytes());
+                    d.extend_from_slice(t.as_bytes());
+                }
             }
             _ => {}
         }
@@ -88129,6 +88218,8 @@ thread_local! {
     /// builders below it ([answer_prepare], [answer_info_sql]); empty
     /// when this server does not describe the statement's access
     static PLAN_TEXT: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
+    /// and its EXPLAINED plan, likewise; empty = unanswered
+    static EXPLAIN_TEXT: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
     /// set while a UNION branch or an aggregate argument resolves: a
     /// numeric literal there is NOT under an assignment to its target, so
     /// the engine never re-reads its text - `CAST(1e30 AS NUMERIC(38,6))`

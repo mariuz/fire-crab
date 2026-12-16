@@ -85,8 +85,9 @@ tests that met one:
 - [ ] THE PLAN, what is left (2026-12-16; 308 upstream files expect one - 141 the legacy line, 171 the
       explained tree, 57 failing outright on `detailed_plan` being None): the legacy line is answered for
       a SELECT over ONE stored table (`qa/serve-real-planline.sh`). Not yet: joins (`JOIN` / `HASH` /
-      `MERGE`), aggregates and DISTINCT, views and derived tables, subqueries, unions, DML, a `?` filter;
-      and the EXPLAINED plan (`isc_info_sql_explain_plan`) not at all.
+      `MERGE`), aggregates and DISTINCT, views and derived tables, subqueries, unions, INSERT / MERGE, a `?`
+      filter; and in the EXPLAINED plan, which is answered for the same statements, anything with a Sort
+      node (it prints the sort's record and key lengths) or a compound index (`partial match: 1/2`).
 - [ ] THE OPTIMIZER'S DIFFERENCES the plan line shows (each a `differs` cell of the same gate): no index
       for `IS NULL`, an `IN` list, `STARTING WITH` / `LIKE 'x%'`, a column qualified by its alias; never two
       indexes for one AND; the compound index that covers the whole predicate is passed over for a

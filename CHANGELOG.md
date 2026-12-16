@@ -25,8 +25,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `ORDER "PUBLIC"."I"`, `PLAN SORT (..)` - in the engine's spelling
   (an alias alone when one is written, `"SYSTEM"` for a system table).
   Every other shape still answers nothing.
-- `qa/serve-real-planline.sh`: 25 statements whose line is the
-  engine's, and 10 RECORDED where the two optimizers choose differently
+- The same line for a searched UPDATE and DELETE (the read before the
+  write; an aliased target is its alias).
+- **THE EXPLAINED PLAN** (`isc_info_sql_explain_plan`, `SET EXPLAIN ON`,
+  the driver's `.detailed_plan`, which 57 upstream tests fail on for
+  being None) for the part of it with no sort node: `Select Expression`,
+  `Filter`, `Table .. Full Scan` or `Access By ID` over a `Bitmap` /
+  `Bitmap Or` of `Index .. Unique Scan | Range Scan (full match | lower
+  bound: 1/1 ..)`. Unanswered where the tree has a Sort (the engine's
+  record and key lengths) or a compound index.
+- `qa/serve-real-planline.sh` (57 cells): 31 statements whose line is the
+  engine's, 13 whose explained tree is, and 13 RECORDED where the two optimizers choose differently
   - which is the list the line was worth having for: this server uses
   no index for `IS NULL`, an `IN` list, `STARTING WITH` / `LIKE 'x%'`,
   a column qualified by its alias, never two indexes at once, prefers
