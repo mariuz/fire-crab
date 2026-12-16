@@ -3755,6 +3755,70 @@ fn column_type_change_extended(old: &Descriptor, new: &ColumnDef, (old_sub, old_
     }
 }
 
+/// The engine's name for a dtype in DYN 209 (`DSC_dtype_names`,
+/// common/dsc.cpp), indexed by the same dtype numbers.
+fn dsc_dtype_name(dtype: u8) -> &'static str {
+    const NAMES: [&str; 27] = [
+        "<dtype_unknown>", "CHAR", "CSTRING", "VARCHAR", "<dtype_4>", "<dtype_5>", "<packed>", "<byte>",
+        "SMALLINT", "INTEGER", "<quad>", "FLOAT", "DOUBLE PRECISION", "<d_float>", "DATE", "TIME",
+        "TIMESTAMP", "BLOB", "ARRAY", "BIGINT", "DB_KEY", "BOOLEAN", "DECFLOAT(16)", "DECFLOAT(34)",
+        "INT128", "TIME WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE",
+    ];
+    NAMES.get(dtype as usize).copied().unwrap_or("<unknown>")
+}
+
+/// The engine's refusal of a retype by its DTYPES alone
+/// (AlterDomainNode::checkUpdate, DdlNodes.epp), ported case for case:
+/// 209 - DYN 209 *Conversion from base type @2 to @3 is not supported*,
+/// 210 - DYN 210 *from a character type to a non-character type*. None
+/// where the pair passes there (a length, scale or precision check may
+/// still refuse it, with its own message) or where the engine's answer is
+/// another one (a BLOB, an ARRAY, its assert-guarded MODIFY failure).
+fn engine_retype_dtype_refusal(old: u8, new: u8) -> Option<u16> {
+    use crate::format::dtype::*;
+    const CSTRING: u8 = 2;
+    const D_FLOAT: u8 = 13;
+    let text = |d: u8| matches!(d, TEXT | VARYING | CSTRING);
+    let temporal = |d: u8| matches!(d, SQL_DATE | SQL_TIME | SQL_TIME_TZ | TIMESTAMP | TIMESTAMP_TZ);
+    let numeric = |d: u8| matches!(d, INT64 | LONG | SHORT | D_FLOAT | DOUBLE | REAL | DEC64 | DEC128 | INT128);
+    let refuse = |bad: bool| bad.then_some(209u16);
+    if text(old) {
+        return (temporal(new) || numeric(new) || new == BOOLEAN).then_some(210);
+    }
+    if text(new) {
+        return None; // a length check, from any of the families below
+    }
+    if temporal(old) {
+        return match new {
+            SQL_DATE => refuse(matches!(old, SQL_TIME | SQL_TIME_TZ | TIMESTAMP_TZ)),
+            SQL_TIME => refuse(matches!(old, SQL_DATE | SQL_TIME_TZ | TIMESTAMP_TZ)),
+            SQL_TIME_TZ => refuse(matches!(old, SQL_DATE | SQL_TIME | TIMESTAMP)),
+            TIMESTAMP => refuse(matches!(old, SQL_TIME | SQL_TIME_TZ | TIMESTAMP_TZ)),
+            TIMESTAMP_TZ => refuse(matches!(old, SQL_DATE | SQL_TIME | SQL_TIME_TZ | TIMESTAMP)),
+            BLOB | ARRAY => None,
+            _ => Some(209),
+        };
+    }
+    if numeric(old) {
+        return match new {
+            _ if temporal(new) => Some(209),
+            SHORT => refuse(old != SHORT),
+            LONG => refuse(!matches!(old, LONG | SHORT)),
+            REAL => refuse(!matches!(old, REAL | SHORT)),
+            INT64 => refuse(!matches!(old, INT64 | LONG | SHORT)),
+            DOUBLE | D_FLOAT => refuse(!matches!(old, DOUBLE | D_FLOAT | REAL | SHORT | LONG)),
+            DEC64 => refuse(!matches!(old, SHORT | LONG | REAL | D_FLOAT | DOUBLE | DEC64)),
+            DEC128 => refuse(!matches!(old, SHORT | LONG | INT64 | REAL | D_FLOAT | DOUBLE | DEC64 | DEC128 | INT128)),
+            INT128 => refuse(!matches!(old, SHORT | LONG | INT64 | INT128)),
+            _ => None,
+        };
+    }
+    if old == BOOLEAN {
+        return refuse(new != BOOLEAN);
+    }
+    None
+}
+
 fn type_change_supported(old: &Descriptor, new: &ColumnDef) -> bool {
     use crate::format::dtype;
     // integer family: same or wider, both scale 0
@@ -3821,6 +3885,24 @@ pub fn alter_table_alter_column_type(
             && indices_containing(file, page_size, &table, &col_up)?.is_empty()
             && column_dependent(file, page_size, &table, &col_up)?.is_none())
     {
+        // the engine refuses the pair itself: its reason, its type names
+        match engine_retype_dtype_refusal(old_desc.dtype, new_col.dtype) {
+            Some(209) => {
+                return Err(format!(
+                    "cannot change datatype for {}; conversion from base type {} to {} is not supported",
+                    col_up,
+                    dsc_dtype_name(old_desc.dtype),
+                    dsc_dtype_name(new_col.dtype)
+                ))
+            }
+            Some(_) => {
+                return Err(format!(
+                    "cannot change datatype for column {} from a character type to a non-character type",
+                    col_up
+                ))
+            }
+            None => {}
+        }
         return Err(format!(
             "cannot change datatype for {}; conversion not supported",
             col_name

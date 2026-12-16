@@ -69,6 +69,16 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   spelled as the view's base fields (`RDB$BASE_FIELD`) when the counts
   differ (`star_as_view_bases`). `qa/serve-real-viewstar.sh` (8 cells; the
   previous binary differs in 6).
+- **A RETYPE THE ENGINE REFUSES IS REFUSED WITH ITS REASON.** `ALTER
+  TABLE .. ALTER c TYPE t` that the engine refuses answered a bare 42000.
+  The engine's dtype checks (AlterDomainNode::checkUpdate) are ported
+  case for case (`engine_retype_dtype_refusal`), giving DYN 209 *Conversion
+  from base type INTEGER to SMALLINT is not supported* with the engine's
+  type names and DYN 210 *from a character type to a non-character type*.
+  A primary-key column's JRD 218 *Cannot update index segment used by an
+  Integrity Constraint* now goes out under the ALTER TABLE wrapper as well.
+  `qa/serve-real-retype.sh` (7 cells; the previous binary differs in 6);
+  a ddlref cell is promoted.
 
 ## 2026-12-16 — a compiled request is kept
 

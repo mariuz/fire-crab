@@ -2636,9 +2636,36 @@ fn respond_ddl_meta(
     // (42S21), DYN 206 referenced in a view / check / computed column,
     // JRD 218 an index segment of an integrity constraint, DYN 285 not an
     // identity column (42000)
-    if let Plan::AlterColumnRename { table, column, .. } | Plan::AlterColumnIdentity { table, column, .. } = plan {
+    // ...and a RETYPE the engine refuses (measured on 2182): DYN 209 for a
+    // base-type pair it does not convert, naming the column quoted and
+    // both types (`Cannot change datatype for "V". Conversion from base
+    // type INTEGER to SMALLINT is not supported.`), JRD 218 for a column
+    // of a PRIMARY KEY / UNIQUE / FOREIGN KEY index
+    if let Plan::AlterColumnRename { table, column, .. }
+    | Plan::AlterColumnIdentity { table, column, .. }
+    | Plan::AlterColumnType { table, column, .. } = plan
+    {
         let qt = format!("\"PUBLIC\".\"{}\"", table.trim_end());
-        let reason: Option<(i32, Vec<String>)> = if lc.ends_with("is not an identity column") {
+        let retype = matches!(plan, Plan::AlterColumnType { .. });
+        let dyn209 = err_text
+            .strip_prefix("cannot change datatype for ")
+            .and_then(|r| r.split_once("; conversion from base type "))
+            .and_then(|(c, r)| r.strip_suffix(" is not supported").map(|r| (c, r)))
+            .and_then(|(c, r)| r.split_once(" to ").map(|(o, n)| (c, o, n)));
+        let reason: Option<(i32, Vec<String>)> = if let (true, Some((c, o, n))) = (retype, dyn209) {
+            Some((336068817, vec![format!("\"{}\"", c), o.to_string(), n.to_string()]))
+        } else if let (true, Some(c)) = (
+            retype,
+            err_text
+                .strip_prefix("cannot change datatype for column ")
+                .and_then(|r| r.strip_suffix(" from a character type to a non-character type")),
+        ) {
+            Some((336068818, vec![format!("\"{}\"", c)]))
+        } else if retype && lc.starts_with("cannot update index segment used by an integrity constraint") {
+            Some((335544538, Vec::new()))
+        } else if retype {
+            None
+        } else if lc.ends_with("is not an identity column") {
             Some((336068893, vec![column.clone()]))
         } else if lc.contains("does not exist in table/view") {
             Some((336068784, vec![column.clone(), qt.clone()]))
