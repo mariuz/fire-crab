@@ -1,9 +1,10 @@
 # Changelog
 
-fire-crab has no version numbers yet — the unit of progress is the
-**increment**: one converted piece with its differential gate against the
-live C++ engine, one commit each. This file groups those increments by
-day and theme, newest first. The full per-increment record is the git
+The unit of progress is the **increment**: one converted piece with its
+differential gate against the live C++ engine, one commit each. This
+file groups those increments by day and theme, newest first. A
+**version** is a tag over a verified state of them - the first is
+v0.1.0 (2026-12-16), which takes in every entry below its heading. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -12,6 +13,21 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.1.0 — 2026-12-16
+
+The first tagged version: everything converted so far, as the crates'
+`0.1.0` has said all along. Where it stands, measured on Firebird
+6.0.0.2182:
+
+- **the differential sweep** (`qa/sweep.sh`): 557 gates, 28,950 checks
+  the same as the engine; 12 gates recorded red (95 lines: six need an
+  engine build this box lacks, six are open);
+- **the upstream suite** (`qa/upstream-qa.sh` over firebird-qa): 870 of
+  2897 tests pass (30.0%) where the engine passes 2485 of 2899 (85.7%),
+  before this version's last entry, which adds seventeen;
+- what is refused is refused, not answered wrongly: a statement outside
+  the converted surface is an error, and `TODO.md` lists what is left.
 
 ## 2026-12-16 — how a routine's declarations are written; a scan that held every record image
 
