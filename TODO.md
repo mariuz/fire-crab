@@ -126,6 +126,35 @@ tests that met one:
       `MON$PAGE_BUFFERS` where the header says 0.
 - [ ] The explained plan (`isc_info_sql_explain_plan`) answers nothing; needs the cost-based join order.
 
+### The upstream suite in GitHub Actions - the plan (2026-12-16; nothing of it is built)
+
+The sweep is in the actions (`ci.yml`, `nightly.yml`); the upstream suite is still run by hand on one box.
+What it takes to make it a workflow, in the order to do it:
+
+- [ ] 1. THE RIG ON A RUNNER. A third workflow, `upstream.yml`: `workflow_dispatch` first, a weekly cron
+      once it is steady. The `engine` action as it is; then FirebirdSQL/firebird-qa cloned at a PINNED commit
+      (the paper's submodule is at `fad5904`, 2026-09-15 - an input, as the engine's commit is), a venv with
+      the versions measured here (`firebird-qa` 0.22.2, `pytest` 8.4.2 - 9 breaks `--forked` - and
+      `pytest-timeout`), `FC_QA_SUITE` / `FC_QA_VENV` pointing at both. `qa/upstream-qa.sh` already keeps its
+      rig outside the checkout; what it assumes of the box is the engine's `examples/empbuild/qa` directory,
+      which on a runner is the runner's own (the engine is installed as the user the job runs as).
+- [ ] 2. A FIRST RUN TO SEE WHAT A RUNNER DOES TO IT: `-j 4` on four cores and 16 GB (here: `-j 8`, 1493 s,
+      a slice's server at 830 MB, three server deaths that differ from run to run). Expected: 45 to 60
+      minutes, inside the 6 h a job may take; the 6 GB `ulimit -v` per slice stays.
+- [ ] 3. A BASELINE, NOT A PERCENTAGE. The run cannot be red for failing 1979 tests. Commit
+      `qa/upstream-passing.txt` - the ids that pass - and make the job red only for an id in it that no
+      longer passes (twice in a row within the job, re-running just those: the deaths are not steady), and
+      print the ids that pass and are NOT in it as the news to commit. The same shape as `qa/known-red.txt`
+      for the sweep, read the other way round.
+- [ ] 4. THE FIGURE WHERE IT IS READ: the job summary (`$GITHUB_STEP_SUMMARY`) carries passed / failed /
+      error per directory and the delta against the baseline; the junit files, the failing ids and the
+      `FC_SRV_TRACE` refusal ranking (`qa/upstream-refusals.py`) go up as an artifact, so the next thing to
+      convert is chosen from the run and not from a box.
+- [ ] 5. THE ENGINE'S SIDE, SELDOM: `-e` doubles the time and the engine's 85.7% moves only when the
+      suite's pin or the engine's commit does - a `workflow_dispatch` input, run when either is bumped.
+- [ ] 6. ON A PULL REQUEST, A SLICE: the directories that are nearly whole (pick them from step 2's
+      per-directory table) as a ten-minute job beside the quick tier, with the same baseline rule.
+
 ## Decisions waiting for an owner
 
 - [ ] **Which engine build is the reference?** Item 2 of the roadmap says LI-T6.0.0.2182 and that is what

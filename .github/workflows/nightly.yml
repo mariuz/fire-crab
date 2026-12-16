@@ -21,6 +21,7 @@ jobs:
       - name: Build
         run: cargo build --release
       - uses: ./.github/actions/engine
+      - uses: ./.github/actions/engine-in-engine
       - name: The whole sweep
         run: bash qa/sweep.sh -o "$RUNNER_TEMP/sweep.log"
       - name: Keep the log

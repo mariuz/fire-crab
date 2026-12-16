@@ -3,6 +3,10 @@
 # each one the same statements run on fire-crab and on the reference
 # engine. The run is red only when the sweep reports NEWS: a gate that
 # went red and is not in qa/known-red.txt, or one whose count moved.
+#
+# The engine-in-engine tests run too: the UDR module and the hybrid engine
+# are built (their two gates are in the quick tier and SKIP without them),
+# and the engine-linked tests of crates/cxx must run, not skip.
 name: ci
 
 on:
@@ -27,6 +31,7 @@ jobs:
       - name: Build
         run: cargo build --release
       - uses: ./.github/actions/engine
+      - uses: ./.github/actions/engine-in-engine
       - name: Workspace tests
         shell: bash
         run: |

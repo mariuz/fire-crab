@@ -1,0 +1,33 @@
+name: Engine in engine
+description: >
+  The three places where the two engines share one process, built so
+  that their tests RUN instead of skipping: fire-crab's Rust loaded into
+  the Firebird engine as a UDR module (qa/serve-real-udr.sh), the
+  Firebird engine relinked with fire-crab functions in place of its own
+  (qa/serve-real-hybrid.sh), and the engine's own C++ linked into
+  fire-crab's tests (crates/cxx). Needs the Reference engine action
+  before it: FIREBIRD_BUILD is the tree that one keeps.
+
+runs:
+  using: composite
+  steps:
+    - name: Rust inside the engine - the UDR module and its root
+      shell: bash
+      run: |
+        bash qa/udr-build.sh
+        test -f target/udr-root/plugins/udr/libfcudr.so
+
+    - name: Rust replacing parts of the engine - the hybrid
+      shell: bash
+      run: |
+        bash qa/hybrid-engine.sh "$FIREBIRD_BUILD"
+        test -f target/hybrid-root/plugins/libEngine14.so
+
+    - name: The engine's C++ inside fire-crab's tests
+      shell: bash
+      run: |
+        set -o pipefail
+        # --nocapture: a test that skips says so, and a skip is a failure here
+        cargo test --release -p fire-crab-cxx -- --nocapture 2>&1 | tee "$RUNNER_TEMP/cxx.log" | grep -aE "^test |^skipped: |panicked|^error" || true
+        ! grep -aqE "^test result: FAILED|^error|^skipped: " "$RUNNER_TEMP/cxx.log"
+        grep -aq "^test result: ok" "$RUNNER_TEMP/cxx.log"
