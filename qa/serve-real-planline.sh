@@ -80,6 +80,14 @@ same "select * from t where a between 1 and 15;"
 same "select * from t where id = 1 and a = 10;"
 same "select * from t where a <> 10;"
 
+# a searched UPDATE / DELETE reads before it writes
+same "update t set c = c where id = 2;"
+same "update t set c = c;"
+same "update t x set c = c where a = 10;"
+same "delete from t where a = 20;"
+same "delete from t;"
+same "delete from u x where k = 5;"
+
 # the optimizer's differences, one line each
 differs "select * from t as x where x.a = 10;"       # a column qualified by the alias: no index
 differs "select * from t where b = 'x' and a = 10;"  # the compound index that covers both

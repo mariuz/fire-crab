@@ -58574,19 +58574,48 @@ fn find_depth0_for_update(up: &str) -> Option<usize> {
 fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> String {
     (|| -> Option<String> {
         let db = db.as_ref()?;
-        let Plan::Project { index, defer, order_by, windows, .. } = plan else { return None };
-        if !windows.is_empty() || defer.is_some() {
-            return None;
-        }
-        let (proj, table, _where, group, having, _order) = split_query(sql)?;
-        if group.is_some() || having.is_some() {
-            return None;
-        }
-        let up_proj = mask_literals(&proj.to_ascii_uppercase());
-        if find_word(&up_proj, "DISTINCT", 0).is_some() || up_proj.contains('(') && find_word(&up_proj, "SELECT", 0).is_some() {
-            return None;
-        }
-        // `T`, `T A`, `T AS A` - nothing joined, nothing derived
+        let no_order: Vec<OrderKey> = Vec::new();
+        // the table as written - `T`, `T A`, `T AS A` - and the access
+        let (table, index, order_by): (String, &Option<IndexAccess>, &Vec<OrderKey>) = match plan {
+            Plan::Project { index, defer, order_by, windows, .. } => {
+                if !windows.is_empty() || defer.is_some() {
+                    return None;
+                }
+                let (proj, table, _where, group, having, _order) = split_query(sql)?;
+                if group.is_some() || having.is_some() {
+                    return None;
+                }
+                let up_proj = mask_literals(&proj.to_ascii_uppercase());
+                if find_word(&up_proj, "DISTINCT", 0).is_some()
+                    || up_proj.contains('(') && find_word(&up_proj, "SELECT", 0).is_some()
+                {
+                    return None;
+                }
+                (table.to_string(), index, order_by)
+            }
+            // a searched UPDATE / DELETE reads before it writes (measured:
+            // the same line a SELECT of those rows prints)
+            Plan::Update { index, defer, .. } | Plan::Delete { index, defer, .. } => {
+                if defer.is_some() {
+                    return None;
+                }
+                let st = sql.trim().trim_end_matches(';').trim();
+                let masked = mask_literals(&st.to_ascii_uppercase());
+                let (from, stop) = if find_word(&masked, "UPDATE", 0) == Some(0) {
+                    ("UPDATE".len(), find_word(&masked, "SET", 0)?)
+                } else if find_word(&masked, "DELETE", 0) == Some(0) {
+                    let f = find_word(&masked, "FROM", 0)?;
+                    (f + "FROM".len(), find_word(&masked, "WHERE", f).unwrap_or(st.len()))
+                } else {
+                    return None;
+                };
+                // (a RETURNING, a PLAN or ROWS clause written after an
+                // unfiltered DELETE's table is three words or more, and
+                // falls out below)
+                (st[from..stop].trim().to_string(), index, &no_order)
+            }
+            _ => return None,
+        };
         let words: Vec<&str> = table.split_whitespace().collect();
         let (tname, alias) = match words.as_slice() {
             [t] => (*t, None),
@@ -143504,7 +143533,7 @@ fn after_auth(
                         }
                         Some((p, ps)) => {
                             // adopted, not copied - both are already Rc
-                            note_plan_text(&p, &database, &stmt_sql);
+                            note_plan_text(&p, &database, &client_sql);
                             let describe = answer_prepare(
                                 &prep_items,
                                 &p,
