@@ -57997,6 +57997,48 @@ fn token_unknown_verdict(sql: &str) -> Option<EvalErr> {
     Some(EvalErr::TokenUnknown { line, col, token: sql[at..at + 1].to_string() })
 }
 
+/// A RESERVED WORD WHERE A CONSTRAINT'S NAME STANDS is the parser's
+/// -104, Token unknown at that word: the grammar reads a name after
+/// `CONSTRAINT` and nothing else, so `CONSTRAINT CONSTRAINT CHECK (..)`
+/// (measured on 2182: Token unknown at the second CONSTRAINT, table- and
+/// column-level alike) and `CONSTRAINT CHECK (..)` (at CHECK) are
+/// refused, where this server created the first and refused the second
+/// bare. A QUOTED `"CONSTRAINT"` is a name like any other (the engine
+/// creates it). CREATE / RECREATE / ALTER TABLE only.
+fn constraint_name_word(sql: &str) -> Option<EvalErr> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let head: Vec<&str> = up.split_whitespace().take(3).collect();
+    let table_ddl = match head.as_slice() {
+        ["CREATE" | "RECREATE" | "ALTER", "TABLE", ..] => true,
+        ["CREATE", "OR", "ALTER"] => up.split_whitespace().nth(3) == Some("TABLE"),
+        _ => false,
+    };
+    if !table_ddl {
+        return None;
+    }
+    let b = up.as_bytes();
+    let mut from = 0;
+    while let Some(k) = find_word(&up, "CONSTRAINT", from) {
+        from = k + "CONSTRAINT".len();
+        let mut a = from;
+        while a < b.len() && b[a].is_ascii_whitespace() {
+            a += 1;
+        }
+        let mut e = a;
+        while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_' || b[e] == b'$') {
+            e += 1;
+        }
+        if e == a || !b[a].is_ascii_alphabetic() {
+            continue;
+        }
+        if RESERVED_WORDS.binary_search(&&up[a..e]).is_ok() {
+            let (line, col) = text_line_col(sql, &sql[a..e])?;
+            return Some(EvalErr::TokenUnknown { line, col, token: sql[a..e].to_string() });
+        }
+    }
+    None
+}
+
 /// A BARE `*` beside another item of the outermost select list is the
 /// parser's: Token unknown at that `*`, or - the `*` first - at the comma
 /// after it (measured on 2182: `SELECT UNICODE_CHAR(65), * FROM T1` is
@@ -143762,7 +143804,9 @@ fn after_auth(
                     } else {
                         // an object in a schema that does not exist: refused
                         // here, at prepare ([ddl_unknown_schema])
-                        ddl_unknown_schema(&stmt_sql, &database).map(|e| (Plan::RefusedEval(e), Vec::new()))
+                        ddl_unknown_schema(&stmt_sql, &database)
+                            .or_else(|| constraint_name_word(&stmt_sql))
+                            .map(|e| (Plan::RefusedEval(e), Vec::new()))
                     };
                     // a COLLATE with no CHARACTER SET, and a routine's
                     // unqualified text parameter, resolve against the

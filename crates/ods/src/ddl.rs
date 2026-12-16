@@ -6990,8 +6990,26 @@ pub fn alter_table_add_key(
             return Err(format!("unknown column {}", c));
         }
     }
+    // ONE SET OF COLUMNS, ONE KEY - the CREATE TABLE law (DYN 126) holds
+    // for a key added later too: `ALTER TABLE A ADD CONSTRAINT UQ UNIQUE
+    // (ID)` beside the primary key on ID is refused by the engine, and so
+    // is `UNIQUE (B, A)` beside `PRIMARY KEY (A, B)` in the same ALTER
+    // (each clause sees the ones before it, and the statement fails
+    // whole). fire-crab wrote the second constraint and its index.
+    let mut set = key.columns.clone();
+    set.sort();
+    let existing = if key.primary { find_partner_key(file, page_size, &name, &[]) } else { None };
+    if existing.is_none()
+        && table_key_indexes(file, page_size, &name).iter().any(|ix| {
+            let mut segs = index_segment_names(file, page_size, ix);
+            segs.sort();
+            segs == set
+        })
+    {
+        return Err(SAME_KEY_COLUMNS_MSG.to_string());
+    }
     if key.primary {
-        if find_partner_key(file, page_size, &name, &[]).is_some() {
+        if existing.is_some() {
             return Err(format!("table {} already has a primary key", name));
         }
         for c in &key.columns {
@@ -9085,6 +9103,34 @@ fn find_partner_key(
                     .all(|(a, b)| a == b)
         })
         .map(|(_, cn, ix)| (cn, ix))
+}
+
+/// The backing index of every PRIMARY KEY / UNIQUE constraint of `table`.
+fn table_key_indexes(file: &crate::Image, page_size: usize, table: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(rel) = crate::resolve_relation(file, page_size, "RDB$RELATION_CONSTRAINTS") else { return out };
+    let Some(formats) = system_relation_formats(file, page_size, "RDB$RELATION_CONSTRAINTS") else { return out };
+    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return out };
+    let cols = relation_columns(file, page_size, "RDB$RELATION_CONSTRAINTS");
+    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+    let (Some(ct_f), Some(rn_f), Some(ix_f)) = (fid("RDB$CONSTRAINT_TYPE"), fid("RDB$RELATION_NAME"), fid("RDB$INDEX_NAME")) else {
+        return out;
+    };
+    let want = table.trim().to_string();
+    walk_rows(file, page_size, rel, descs, |values| {
+        let txt = |i: usize| match values.get(i) {
+            Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+            _ => None,
+        };
+        if txt(rn_f).as_deref() == Some(want.as_str())
+            && matches!(txt(ct_f).as_deref(), Some("PRIMARY KEY" | "UNIQUE"))
+        {
+            if let Some(ix) = txt(ix_f) {
+                out.push(ix);
+            }
+        }
+    });
+    out
 }
 
 /// An index's columns in key order, from RDB$INDEX_SEGMENTS.

@@ -31,6 +31,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   sessions and files, and a generation count alone could let one file's
   entry answer another's.
 
+### Fixed
+- **TWO DDL OVER-ACCEPTANCES** of the 2026-12-12 re-measure, each of
+  which left a schema the engine never writes. `ALTER TABLE .. ADD
+  CONSTRAINT .. UNIQUE|PRIMARY KEY` over a set of columns another key of
+  the table already keys is DYN 126 on the engine (the set, not the
+  order; a multi-clause ALTER fails whole) - CREATE TABLE refused it,
+  ALTER wrote the second constraint and its index. And `CONSTRAINT
+  <reserved word>` is the parser's -104 at that word: `CONSTRAINT
+  CONSTRAINT CHECK (..)` was created here. `qa/serve-real-ddlkeyset.sh`
+  (14 cells; the previous binary differs in 10).
+
 ## 2026-12-16 — a plan is answered
 
 ### Added

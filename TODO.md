@@ -29,8 +29,13 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
   - [x] a `BEFORE UPDATE` trigger that moves a referenced key bypassed the FK check and its action (an orphan)
         - `qa/serve-real-fktrigkey.sh` (2026-12-12);
   - [ ] a failing DML with `GEN_ID` in its WHERE draws the whole table's values (the engine: up to the failing row);
-  - [ ] over-acceptances in DDL: a duplicate key set on `ALTER TABLE ADD CONSTRAINT`, `DEFAULT 'abc'` on an
-        INTEGER, `CONSTRAINT CONSTRAINT CHECK`; a leaked generator and an extra NOT NULL row on an identity PK;
+  - [x] over-acceptances in DDL: a duplicate key set on `ALTER TABLE ADD CONSTRAINT` and a reserved word as a
+        constraint's name (`CONSTRAINT CONSTRAINT CHECK`) - `qa/serve-real-ddlkeyset.sh` (2026-12-16).
+        (`DEFAULT 'abc'` on an INTEGER is NOT one: the engine creates the table too.)
+  - [ ] a leaked generator and an extra NOT NULL row on an identity PK; an unnamed constraint's `INTEG_n` after
+        a FAILED unnamed `ADD UNIQUE` (the engine draws the number anyway: INTEG_14 there, 13 here); a constraint
+        name that already exists answers a bare 42000 where the engine answers 23000 naming
+        `RDB$RELATION_CONSTRAINTS`' key;
   - [ ] UTF8's default collation pads on the engine, trims here; the codepage hole is STORED here (22018 there);
   - [ ] DECFLOAT: the minus of a negated zero literal; GROUP BY a NaN raises 22000 here; a special is refused on
         INSERT under `SET DECFLOAT TRAPS TO`;
