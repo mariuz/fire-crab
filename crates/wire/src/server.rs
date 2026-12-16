@@ -147593,9 +147593,12 @@ fn after_auth(
                 // (its built-in); everything else is isc_nofilter(from, to)
                 // (probed: -5 -> 1, 0 -> -5 and 1 -> -7 refuse; -5 -> 0,
                 // 0 -> 1 and 1 -> 0 read through). The internal filters
-                // of the system sub_types (BLR, ACL, ... -> text) are not
-                // mirrored: a bpb naming one on a user blob refuses here.
+                // of the system sub_types are mirrored one by one: BLR
+                // (2) -> TEXT is filter_blr, the BLR pretty printer
+                // (filters.cpp, gds.cpp fb_print_blr) - `SET BLOB ALL`
+                // over RDB$PROCEDURE_BLR; the others (ACL, ...) refuse.
                 let (bpb_from, bpb_to) = bpb_conversion(&bpb);
+                let mut blr_filter = false;
                 if bpb_from.is_some() || bpb_to.is_some() {
                     let stored: i32 = if rel == 0 {
                         0
@@ -147607,7 +147610,8 @@ fn after_auth(
                     };
                     let from = bpb_from.unwrap_or(stored);
                     let to = bpb_to.unwrap_or(from);
-                    if from != to && to != 0 && !(from == 0 && to == 1) {
+                    blr_filter = from == 2 && to == 1;
+                    if from != to && to != 0 && !(from == 0 && to == 1) && !blr_filter {
                         respond_eval_error(&mut s, &mut enc, &EvalErr::NoFilter(from, to))?;
                         continue;
                     }
@@ -147668,6 +147672,24 @@ fn after_auth(
                             }
                         })
                     })
+                };
+                // filter_blr: the BLR read as ONE segment, printed a
+                // line per segment of the filtered (segmented) blob
+                let content = if blr_filter {
+                    content.map(|rb| {
+                        let segs = fire_crab_blb::blr_print::filter_blr(&rb.segs, rb.stream, rb.length);
+                        ReadBlob {
+                            count: segs.len() as u32,
+                            max_segment: segs.iter().map(|x| x.len()).max().unwrap_or(0) as u16,
+                            length: segs.iter().map(|x| x.len() as u64).sum(),
+                            segs,
+                            stream: false,
+                            idx: 0,
+                            off: 0,
+                        }
+                    })
+                } else {
+                    content
                 };
                 match content {
                     Some(rb) => {

@@ -76,6 +76,8 @@
 //! read path (`ods::format::read_blob`) remains in place; this crate
 //! is the full conversion that will absorb it.
 
+pub mod blr_print;
+
 use fire_crab_ods::{allocate_page, insert_blob_slot, DataPage};
 
 /// Slot-flags bits (`ods.h` rhd_* - the blob slot reuses the record

@@ -14,6 +14,27 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-17 — a BLR blob reads as text
+
+### Converted
+- **THE BLR PRETTY PRINTER IS THE SUB_TYPE 2 -> 1 BLOB FILTER.** isql's
+  `SET BLOB ALL` over `RDB$PROCEDURE_BLR` (or any BLR column: trigger,
+  view, function, computed, default, validation) opens the blob with a
+  bpb asking for TEXT; the engine answers through `filter_blr`
+  (filters.cpp), which reads the BLR in one segment and runs
+  `fb_print_blr` (gds.cpp) over it, each printed line one segment. This
+  server had no such filter and answered `filter not found to convert
+  type 2 to type 1`. `fire_crab_blb::blr_print` ports the printer
+  table-driven as the engine has it: `blp.h`'s verb table, the per-verb
+  op-code formats and one interpreter (`blr_print_verb`), the condition,
+  data type, join and sub-code printers, the engine's integer widths
+  (a byte read back as SCHAR, a word as SSHORT), and its error lines
+  (`*** blr operator N is undefined ***`, a missing `blr_eoc`) with the
+  lines printed before the fault kept. `qa/serve-real-blrprint.sh`
+  (22 cells: procedures, triggers, CHECK constraints, views, functions,
+  computed / default / validation BLR, the engine's own bytes and bodies
+  compiled on each side; the previous binary differs in 20).
+
 ## 2026-12-16 — the transaction's own id
 
 ### Fixed
