@@ -186,11 +186,23 @@ What it takes to make it a workflow, in the order to do it:
 - [ ] THE RUN THAT BUILDS THE ENGINE (a cache miss) had the engine refuse logins at random through the
       sweep ("Your user name and password are not defined", 46 times, 80 gates red or timed out); every
       run on the cached engine since is clean. `firebird.log` is kept as an artifact for the next one.
-- [ ] THE BENCHMARK'S FIRST FIGURES (median of three on a runner): 5.5x the engine's time as a geometric
-      mean. The fixed cost per statement was the first thing (a walk of `RDB$FIELDS` per word, per
-      execute - gone, 8 ms to 0.4 ms). Left, on one pass here after it: correlated EXISTS 39x and 200
-      lookups in an EXECUTE BLOCK loop 46x (the same per-row cost, inside one statement); a key lookup
-      4x to 6x; scans and aggregates 2x to 3x; `INSERT one row + COMMIT` FAILS on fire-crab.
+- [ ] SPEED, WHERE THE TIME GOES NOW (2026-12-16; the runner's first figures were 5.5x the engine's time
+      as a geometric mean). Found by stopping the server under gdb forty times while a client loops:
+      - [x] a statement's fixed cost: `RDB$FIELDS` walked once per word of the text at every execute
+            (7.9 ms of 8) - one table in the metadata cache now; 500 `SELECT 1` 4.15 s to 0.42 s
+      - [x] a body's query asked `RDB$RELATIONS` for each FROM item's schema at every plan
+            (`relation_schema`, two thirds of a 200-lookup loop) - held until DDL; that loop 47 ms to
+            13 ms, a correlated EXISTS 140 ms to 23 ms (the engine 0.6 ms and 3.8 ms)
+      - [ ] A BODY'S STATEMENT IS PLANNED AT EVERY ITERATION (`psql_plan_into`: three lint scans and
+            the planner, about 65 us a turn against the engine's 3 us). It wants planning once per
+            body statement, with the variables as parameters
+      - [ ] A SCAN DECODES EVERY FIELD OF EVERY ROW INTO A `Vec<Value>` (`scan_relation`,
+            `present_record`) and frees it - `COUNT(*)` over 20000 rows 10.9 ms against 3.8 ms; scans,
+            aggregates and joins sit 2x to 3x there. It wants the fields a statement reads, no more
+      - [ ] a correlated EXISTS builds a hash probe of the inner table per statement
+            (`build_any_probe`) where the engine walks T_K - 23 ms against 3.8 ms
+      - [ ] a key lookup 0.46 ms against 0.19 ms; `INSERT one row + COMMIT` FAILS on fire-crab in
+            `qa/bench.sh`
 
 ## Decisions waiting for an owner
 

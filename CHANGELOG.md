@@ -41,6 +41,9 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   now, held in the metadata cache until DDL (`domain_type_table`). 500
   statements through isql: 4.15 s to 0.42 s (the engine 0.23 s). And the
   wire reads ahead: one `recv` for what arrived, not one per 4-byte field.
+- A BODY'S QUERY no longer asks `RDB$RELATIONS` for each FROM item's
+  schema at every plan (`relation_schema`, held until DDL): a 200-lookup
+  EXECUTE BLOCK loop 47 ms to 13 ms, a correlated EXISTS 140 ms to 23 ms.
 - **SPEED ON THE PAGE**: `qa/bench.sh` run three times on the runner
   after every push and every night (the median of each cell), the ratio
   fire-crab / engine per statement and its geometric mean run by run

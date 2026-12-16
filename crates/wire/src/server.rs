@@ -63826,6 +63826,12 @@ fn wrap_returning_view(
 /// qualifier or by a 3-part column reference; an unqualified query never
 /// reaches here. Accepted cost.
 fn relation_schema(db: &Database, name: &str) -> Option<String> {
+    // held until DDL: this is asked for every FROM item of every text a
+    // PSQL body plans, and each answer was a walk of RDB$RELATIONS -
+    // measured as two thirds of a 200-lookup EXECUTE BLOCK loop
+    (*db.meta_memo("rel-schema", name, || relation_schema_read(db, name))).clone()
+}
+fn relation_schema_read(db: &Database, name: &str) -> Option<String> {
     let want_rel = rel_row_name(db, name);
     let (rcols, rdescs) = sys_rel(db, "RDB$RELATIONS")?;
     let fid = |n: &str| rcols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
