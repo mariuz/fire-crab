@@ -80,8 +80,8 @@ tests that met one:
 - [ ] CREATE DOMAIN, what still refuses: a `DATE '..'` literal in a CHECK's BETWEEN, `char varying` with no
       length, DECFLOAT and INT128 defaults past INT64. COMMENT ON PACKAGE. CREATE COLLATION `FROM EXTERNAL`
       and with a specific-attributes string (`'NUMERIC-SORT=1'`, 23).
-- [ ] Scalar subselects in a routine: an aggregate over an EXPRESSION (`(select sum(a / b) from t)`) and
-      `LIST()` - the BLR is measured (blr_agg_total over the expression; blr_agg_list value, delimiter).
+- [ ] Scalar subselects in a routine: `LIST()` (measured: blr_agg_list, the value, the delimiter - a
+      written `','` when omitted). An aggregate over an expression is in.
 - [ ] AN OLDER CLIENT LIBRARY CANNOT ATTACH (found by CI, 2026-12-16): the GitHub runner's own
       `libfbclient.so.2` (Ubuntu 24.04's package, not this build's) fails every python-driver attach to
       fcwire with "Invalid clumplet buffer structure: path length doesn't match with clumplet", while the

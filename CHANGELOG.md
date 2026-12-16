@@ -51,6 +51,10 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   numeric of scale 0 in a select list (`7./2` describes INT128). All in
   `qa/serve-real-ddltail.sh`.
 
+- **An aggregate over an expression in a routine's scalar subselect**
+  (`return (select sum(a / b) from t);`), stored BLR the engine's - a
+  fifth section of `qa/serve-real-routinedecl.sh`.
+
 ### Fixed
 - A BARE VARIABLE IN AN INSERT'S VALUES COMPILED: `values (rpad(s, 3))`
   with `s` a local is the engine's -206 "Column unknown". Refused now

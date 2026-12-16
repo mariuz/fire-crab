@@ -3106,6 +3106,7 @@ impl<'a> P<'a> {
         // call is a full EXPRESSION: record its token span here and
         // jump-parse it AFTER the stream binds (the two-phase parse)
         let mut expr_span: Option<(usize, usize)> = None;
+        let mut agg_span: Option<(usize, usize)> = None;
         if need_col {
             let item_start = self.i;
             // find the item's end: the depth-0 FROM
@@ -3169,6 +3170,29 @@ impl<'a> P<'a> {
                 {
                     self.i += 1;
                     None
+                } else if !matches!(
+                    (self.t.get(self.i), self.t.get(self.i + 1), self.t.get(self.i + 2), self.t.get(self.i + 3)),
+                    (Some(Tok::Ident(_)), Some(Tok::RParen), _, _)
+                        | (Some(Tok::Ident(_)), Some(Tok::Dot), Some(Tok::Ident(_)), Some(Tok::RParen))
+                ) {
+                    // AN EXPRESSION UNDER THE AGGREGATE (`sum(a / b)`): its
+                    // tokens, to the call's own paren, are read once the
+                    // stream is bound - the verb's operand is then the
+                    // whole expression (measured: blr_agg_total blr_divide
+                    // field field)
+                    let start = self.i;
+                    let mut depth = 0usize;
+                    loop {
+                        match self.t.get(self.i)? {
+                            Tok::LParen => depth += 1,
+                            Tok::RParen if depth == 0 => break,
+                            Tok::RParen => depth -= 1,
+                            _ => {}
+                        }
+                        self.i += 1;
+                    }
+                    agg_span = Some((start, self.i));
+                    None
                 } else {
                     let Some(Tok::Ident(c)) = self.t.get(self.i) else {
                         return None;
@@ -3195,6 +3219,7 @@ impl<'a> P<'a> {
                 }
                 self.i += 1;
                 let verb = match (a.as_str(), distinct) {
+                    ("COUNT", false) if agg_span.is_some() => blr::AGG_COUNT2,
                     ("COUNT", false) if arg.is_none() => blr::AGG_COUNT,
                     ("COUNT", false) => blr::AGG_COUNT2,
                     ("COUNT", true) => blr::AGG_COUNT_DISTINCT,
@@ -3285,6 +3310,17 @@ impl<'a> P<'a> {
             };
             let agg = match agg_raw {
                 None => None,
+                Some((verb, None)) if agg_span.is_some() => {
+                    let (start, end) = agg_span?;
+                    let cur = self.i;
+                    self.i = start;
+                    let v = self.val()?;
+                    if self.i != end {
+                        return None;
+                    }
+                    self.i = cur;
+                    Some((verb, Some(v), agg_slot))
+                }
                 Some((verb, None)) => Some((verb, None, agg_slot)),
                 Some((verb, Some((q, n)))) => {
                     Some((verb, Some(self.field(q.as_deref(), &n)?), agg_slot))

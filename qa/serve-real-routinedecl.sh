@@ -13,6 +13,8 @@
 #      domain's NOT NULL and CHECK hold the argument as it arrives;
 #   3. `EXECUTE STATEMENT .. WITH AUTONOMOUS | COMMON TRANSACTION`, with
 #      and without parameters and INTO (blr_exec_stmt_tran_clone 1 | 2);
+#   4. an aggregate over an EXPRESSION in a scalar subselect
+#      (`(select sum(a / b) from t)`);
 #   2. `WHEN .. DO` closing the routine's OWN block; a function called
 #      as a statement (`RDB$SET_CONTEXT(..);`); `INSERT INTO T VALUES`
 #      with no column list in a procedure; `SELECT FIRST (n) .. INTO`.
@@ -165,5 +167,21 @@ select * from e3(2);
 rollback;
 select * from t order by a;
 Q
-echo "ran 4 sections"
+section subselect-aggregates 0 4 3<<'E' 4<<'Q'
+create table t (a int, b int);
+insert into t values (1, 10);
+insert into t values (2, 20);
+insert into t values (7, 3);
+E
+set term ^;
+create function q2 returns double precision as begin return (select sum(a / b) from t); end^
+create function q6 (k int) returns bigint as begin return (select count(a + b) from t where a >= :k); end^
+create procedure q7 returns (m int, n numeric(18,2)) as begin m = (select max(a * b + 1) from t); n = (select avg(b - a) from t where b > 10); suspend; end^
+create function q8 returns int as begin return (select min(abs(a - 5)) from t); end^
+set term ;^
+commit;
+select q2(), q6(2), q8() from rdb$database;
+select * from q7;
+Q
+echo "ran 5 sections"
 exit $fail
