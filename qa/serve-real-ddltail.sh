@@ -18,6 +18,11 @@
 #      the RDB$USER_PRIVILEGES rows (letter, SQL$ name, object type,
 #      schema). The whole statement was refused. What this does NOT
 #      cover: the SQL$ class's ACL and any enforcement (TODO.md).
+#   5. COMPUTED BY over exact numerics WITH A SCALE - `(new_salary /
+#      old_salary) * 100`, the employee script's SALARY_HISTORY, which
+#      failed the setup of 18 tests: the result's scale, storage, sub
+#      type and precision by the engine's rules, over a 21-expression
+#      matrix, and the values the columns then read.
 #
 # One qa/probe.sh run per section: the fixture built by the engine, the
 # statements run on both, results and catalog rows compared.
@@ -166,5 +171,35 @@ select rdb$user, rdb$grantor, rdb$privilege, rdb$grant_option, rdb$relation_name
   from rdb$user_privileges where rdb$relation_name starting with 'SQL$' and rdb$user <> 'SYSDBA'
  order by rdb$user, rdb$relation_name, rdb$privilege;
 Q
-echo "ran 4 sections"
+section computed-scaled 0 3<<'E' 4<<'Q'
+CREATE DOMAIN EMPNO AS SMALLINT;
+CREATE DOMAIN CHANGE_DATE AS TIMESTAMP DEFAULT 'NOW' NOT NULL;
+CREATE DOMAIN OLD_SALARY AS NUMERIC(10,2) DEFAULT 0 NOT NULL;
+CREATE DOMAIN NEW_SALARY AS DOUBLE PRECISION;
+CREATE DOMAIN UPDATER_ID AS VARCHAR(20) NOT NULL;
+E
+create table m (s numeric(4,2), l numeric(9,3), q numeric(10,2), q2 numeric(18,4), h numeric(38,2), i int, b bigint, sm smallint, d decimal(9,2),
+ c01 computed by (q/q), c02 computed by ((q/q) * 100), c03 computed by (q*q), c04 computed by (q+q), c05 computed by (q-i),
+ c06 computed by (s*s), c07 computed by (s+s), c08 computed by (s/i), c09 computed by (l*i), c10 computed by (l+l), c11 computed by (l/l),
+ c12 computed by (q+l), c13 computed by (q*b), c14 computed by (h+q), c15 computed by (h*i), c16 computed by (s*sm), c17 computed by (s+1),
+ c20 computed by (d*d), c21 computed by (d+i), c22 computed by (q2-q), c25 computed by (q*100));
+commit;
+select rf.rdb$field_name n, f.rdb$field_type t, f.rdb$field_length l, f.rdb$field_scale s, f.rdb$field_sub_type st, f.rdb$field_precision p from rdb$relation_fields rf join rdb$fields f on f.rdb$field_name = rf.rdb$field_source where rf.rdb$relation_name = 'M' and rf.rdb$field_name starting with 'C' order by 1;
+insert into m (s, l, q, q2, h, i, b, sm, d) values (1.25, 3.125, 1234.56, 77.1234, 99.99, 7, 5000000000, 3, 10.50);
+insert into m (s, l, q, q2, h, i, b, sm, d) values (-2.50, 100.001, 0.07, 1.0001, -5.25, -3, 2, -2, 0.33);
+insert into m (i) values (1);
+set list on;
+select * from m;
+CREATE TABLE SALARY_HISTORY (
+    EMPNO           EMPNO                       ,
+    CHANGE_DATE     CHANGE_DATE                         ,
+    OLD_SALARY      OLD_SALARY                                ,
+    NEW_SALARY      OLD_SALARY                                ,
+    PERCENT_CHANGE  COMPUTED BY ((new_salary/old_salary) * 100),
+    UPDATER_ID      UPDATER_ID                               
+);
+insert into salary_history (empno, change_date, old_salary, new_salary, updater_id) values (1, '2020-01-02', 1000, 1100.50, 'x');
+select * from salary_history;
+Q
+echo "ran 5 sections"
 exit $fail

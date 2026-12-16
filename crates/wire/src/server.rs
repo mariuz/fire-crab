@@ -24640,6 +24640,43 @@ fn computed_kind(
     })
 }
 
+/// The result type of EXACT arithmetic with a scale in it, in dialect 3
+/// (measured on 2182 over a 25-expression matrix of NUMERIC(4,2),
+/// (9,3), (10,2), (38,2), DECIMAL(9,2), SMALLINT, INTEGER, BIGINT):
+///   - the SCALE: the smaller of the two for `+` and `-`, their SUM for
+///     `*` and `/`;
+///   - the STORAGE: INT128 when an operand is INT128, or when a `*` or a
+///     `/` has a 64-bit operand; BIGINT otherwise (`+` and `-` of two
+///     64-bit values stay 64-bit);
+///   - the SUB TYPE: the larger of the operands' - except a 64-bit
+///     DIVISION, which is 0;
+///   - precision 18 / 38.
+/// `ty_of` answers a column's (bytes 2|4|8|16, scale, sub type); an
+/// integer literal is 4 or 8 bytes, scale 0. Anything else - a DOUBLE, a
+/// text, a scaled literal - is not this function's and answers None.
+fn infer_computed_scaled(
+    e: &fire_crab_ods::expr::Expr,
+    ty_of: &dyn Fn(&str) -> Option<(u8, i8, i16)>,
+) -> Option<(u8, i8, i16)> {
+    use fire_crab_ods::expr::Expr;
+    Some(match e {
+        Expr::Field { name, .. } => ty_of(name)?,
+        Expr::IntLiteral(_) => (4, 0, 0),
+        Expr::Int64Literal(_) => (8, 0, 0),
+        Expr::Add(l, r) | Expr::Subtract(l, r) => {
+            let (a, b) = (infer_computed_scaled(l, ty_of)?, infer_computed_scaled(r, ty_of)?);
+            (if a.0 == 16 || b.0 == 16 { 16 } else { 8 }, a.1.min(b.1), a.2.max(b.2))
+        }
+        Expr::Multiply(l, r) | Expr::Divide(l, r) => {
+            let (a, b) = (infer_computed_scaled(l, ty_of)?, infer_computed_scaled(r, ty_of)?);
+            let bytes = if a.0 >= 8 || b.0 >= 8 { 16 } else { 8 };
+            let sub = if bytes == 8 && matches!(e, Expr::Divide(..)) { 0 } else { a.2.max(b.2) };
+            (bytes, a.1.checked_add(b.1)?, sub)
+        }
+        _ => return None,
+    })
+}
+
 /// The result type of a computed expression OUTSIDE the exact-integer
 /// surface, by the engine's rules as measured on the employee sample:
 ///   `last_name || ', ' || first_name` (VARCHAR(20), VARCHAR(15)) is
@@ -31373,7 +31410,46 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                 char_len: None,
                 charset_id: None,
             },
-            None => infer_computed_wide(&expr, &kind_of)?,
+            None => match infer_computed_wide(&expr, &kind_of) {
+                Some(w) => w,
+                None => {
+                    // exact arithmetic with a scale in it
+                    let ty_of = |name: &str| -> Option<(u8, i8, i16)> {
+                        use fire_crab_ods::format::dtype;
+                        let c = cols.iter().find(|c| c.name == name)?;
+                        if c.computed.is_some() {
+                            return None;
+                        }
+                        if let Some(dom) = &c.domain {
+                            let db = db?;
+                            let (ft, _len, scale, sub) =
+                                fire_crab_ods::ddl::domain_type_info(&db.bytes(), db.page_size, dom)?;
+                            let bytes = match ft { 7 => 2, 8 => 4, 16 => 8, 26 => 16, _ => return None };
+                            return Some((bytes, scale as i8, sub as i16));
+                        }
+                        let bytes = match c.dtype {
+                            dtype::SHORT => 2,
+                            dtype::LONG => 4,
+                            dtype::INT64 => 8,
+                            dtype::INT128 => 16,
+                            _ => return None,
+                        };
+                        Some((bytes, c.scale, c.sub_type))
+                    };
+                    let (bytes, scale, sub_type) = infer_computed_scaled(&expr, &ty_of)?;
+                    let wide128 = bytes == 16;
+                    WideTy {
+                        field_type: if wide128 { 26 } else { 16 },
+                        dtype: if wide128 { fire_crab_ods::format::dtype::INT128 } else { fire_crab_ods::format::dtype::INT64 },
+                        length: if wide128 { 16 } else { 8 },
+                        scale,
+                        sub_type,
+                        precision: Some(if wide128 { 38 } else { 18 }),
+                        char_len: None,
+                        charset_id: None,
+                    }
+                }
+            },
         };
         let c = &mut cols[*idx];
         c.field_type = wide.field_type;

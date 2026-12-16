@@ -57,6 +57,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `RDB$USER_PRIVILEGES` rows are the engine's (letter, `SQL$` name,
   object type, schema; a bare grantee is a role when one exists). The
   rows only: no ACL is written and nothing is enforced - see `TODO.md`.
+- **`COMPUTED BY` over exact numerics with a scale**: `(new_salary /
+  old_salary) * 100` - the employee script's SALARY_HISTORY, whose
+  refusal failed the setup of 18 upstream tests. Scale (the smaller for
+  `+ -`, the sum for `* /`), storage (INT128 once a `*` or `/` meets 64
+  bits), sub type and precision as measured over a 21-expression
+  matrix; the values read the same.
 - **An aggregate over an expression in a routine's scalar subselect**
   (`return (select sum(a / b) from t);`), stored BLR the engine's - a
   fifth section of `qa/serve-real-routinedecl.sh`.
