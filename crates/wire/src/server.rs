@@ -23623,6 +23623,13 @@ fn blob_binary_text(b: &[u8]) -> Vec<u8> {
 /// string of any set but OCTETS.
 fn binary_blob_to_text(e: Expr, t: &CastTarget, descs: &[Descriptor]) -> Expr {
     let octets = matches!(t, CastTarget::Text { cs: Some(fire_crab_ods::intl::CS_OCTETS), .. });
+    // a SYSTEM sub_type (BLR, ACL, ...) into OCTETS is its stored bytes,
+    // unfiltered ([blob_text_of] reads the OCTETS request so)
+    if let (true, Expr::BlobText(fid, _)) = (octets, &e) {
+        if descs.get(*fid).is_some_and(|d| d.sub_type > 1) {
+            return Expr::BlobText(*fid, fire_crab_ods::intl::CS_OCTETS);
+        }
+    }
     if matches!(t, CastTarget::Text { .. }) && !octets && blob_result(&e, descs).is_some_and(|(sub, _)| sub == 0) {
         Expr::Func(SysFn::BlobBinText, vec![e])
     } else {
@@ -89173,15 +89180,33 @@ fn blob_text_of(rel: u16, num: u64, cs: u8) -> Result<String, EvalErr> {
     };
     let b = fire_crab_blb::read_blob(&image, page_size, rel, num).map_err(|_| EvalErr::Unsupported)?;
     let st = b.header.sub_type as i16 as i32;
-    if !matches!(st, 0 | 1) {
+    // A SYSTEM SUB_TYPE READ AS TEXT (measured on 2182): into OCTETS it is
+    // the stored bytes, unfiltered - `CAST(RDB$VIEW_BLR AS VARCHAR(n)
+    // CHARACTER SET OCTETS)` is the BLR, `RDB$ACL` the ACL; into any other
+    // set the blob goes through its filter to TEXT, so BLR (2) is the
+    // pretty printer's lines run together (filter_blr, one segment a
+    // line) and the rest refuse isc_nofilter(st, 1)
+    let filtered;
+    let bytes = if matches!(st, 0 | 1) {
+        b.content()
+    } else if cs == 1 {
+        return Ok(fire_crab_ods::intl::carrier_decode(&b.content()));
+    } else if st == 2 {
+        let segs: Vec<Vec<u8>> = if b.header.is_stream() {
+            vec![b.content()]
+        } else {
+            b.segments().map(|x| x.to_vec()).collect()
+        };
+        filtered = fire_crab_blb::blr_print::filter_blr(&segs, b.header.is_stream(), b.header.length as u64).concat();
+        filtered
+    } else {
         return Err(EvalErr::NoFilter(st, 1));
-    }
+    };
     // the stored bytes are in the COLUMN's character set: a byte
     // carrier's are its carrier chars (one per octet), a tabled
     // single-byte page's go through its table, and UTF8's are read as
     // UTF-8. Reading every blob as UTF-8 destroyed a WIN1252 or NONE
     // blob's high bytes.
-    let bytes = b.content();
     Ok(if fire_crab_ods::intl::byte_carrier(cs) {
         fire_crab_ods::intl::carrier_decode(&bytes)
     } else if let Some(t) = fire_crab_ods::intl::decode_text(cs, &bytes) {

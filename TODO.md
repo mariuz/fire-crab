@@ -53,9 +53,10 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
   - [x] `SET BLOB ALL` over `RDB$PROCEDURE_BLR` failed here ("filter not found to convert type 2 to type 1": no
         BLR-to-text filter) - the engine's BLR printer is the sub_type 2 -> 1 filter now (`blr_print.rs`),
         `qa/serve-real-blrprint.sh` (2026-12-17). Left: the other system sub_types' filters (ACL 3, format 6,
-        transaction description 7, debug info 9) still refuse; `CAST(<a BLR blob> AS VARCHAR(n) CHARACTER SET
-        OCTETS)` refuses with isc_nofilter(2, 1) where the engine answers the raw bytes. Found compiling the
-        gate's bodies here: `CREATE VIEW .. ORDER BY` and `EXCEPTION e USING (..)` refuse (a bare 42000), as
+        transaction description 7, debug info 9) still refuse; a CAST of a system blob into OCTETS is its bytes and a BLR's
+        into text the printer's (2026-12-17, `qa/serve-real-viewsort.sh`); `CAST(.. AS VARBINARY(n))` and
+        `CHAR_LENGTH` over one still refuse. Found compiling the gate's bodies here: `CREATE VIEW .. ORDER BY`
+        (in since 2026-12-17) and `EXCEPTION e USING (..)` refuse (a bare 42000), as
         does `RETURN CASE .. ELSE COALESCE(..) END` in a function; and a `WHILE` after a `FOR SELECT` whose
         body is one statement is `blr_label 2` here, `blr_label 1` on the engine (the stored bytes differ);
   - [ ] `HASH(<blob>)` refuses;

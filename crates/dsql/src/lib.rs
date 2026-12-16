@@ -8080,8 +8080,44 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
     } else {
         None
     };
+    // ORDER BY: kept in the view's rse as blr_sort, after the boolean and
+    // before DISTINCT's projection (measured off RDB$VIEW_BLR on 2182:
+    // `ORDER BY ID` is `46 01 48 <field>`, a position names its select
+    // item, NULLS FIRST / LAST the B2 / B4 before the direction)
+    let mut sort: Vec<(bool, Val)> = Vec::new();
+    if p.kw("ORDER") {
+        if !p.kw("BY") {
+            return None;
+        }
+        loop {
+            let key = match p.t.get(p.i) {
+                Some(Tok::Int(n)) => {
+                    let (q, c) = sel_cols.as_ref()?.get((*n as usize).checked_sub(1)?)?.clone();
+                    p.i += 1;
+                    p.field(q.as_deref(), &c)?
+                }
+                _ => p.val()?,
+            };
+            let descending = if p.kw("DESC") {
+                true
+            } else {
+                let _ = p.kw("ASC");
+                false
+            };
+            let key = p.nulls_placement(key)?;
+            sort.push((descending, key));
+            if matches!(p.t.get(p.i), Some(Tok::Comma)) {
+                p.i += 1;
+            } else {
+                break;
+            }
+        }
+    }
     if p.i != p.t.len() {
         return None; // trailing clauses are outside this slice
+    }
+    if sort.iter().any(|(_, k)| val_has_subq(k)) {
+        return None; // a subquery in a sort key: its context order is unmeasured
     }
 
     let n_outer = p.outer.unwrap_or(p.streams.len());
@@ -8189,7 +8225,14 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
         out.push(blr::BOOLEAN);
         emit_bool(&mut out, b);
     }
-    // probed order: the boolean first, then the projection
+    if !sort.is_empty() {
+        out.push(blr::SORT);
+        out.push(sort.len() as u8);
+        for (desc, k) in &sort {
+            emit_sort_key(&mut out, *desc, k);
+        }
+    }
+    // probed order: the boolean first, then the sort, then the projection
     if let Some(vals) = &project {
         out.push(blr::PROJECT);
         out.push(vals.len() as u8);
@@ -24243,7 +24286,6 @@ mod tests {
         // shapes this slice has NOT verified against the engine refuse
         // rather than guess
         for sql in [
-            "SELECT ID FROM T ORDER BY ID",          // trailing clause
             "UPDATE T SET A = 1",                    // not a SELECT
             "SELECT COUNT(*) FROM T",                // aggregates
             // a BARE field in a multi-stream statement: the engine
@@ -24293,6 +24335,10 @@ mod tests {
         ] {
             assert!(compile_view_select(sql).is_none(), "{sql} was compiled");
         }
+        // ORDER BY is the view rse's blr_sort, after the boolean (measured
+        // off RDB$VIEW_BLR on 2182, qa/serve-real-viewsort.sh)
+        let o = compile_view_select("SELECT ID FROM T ORDER BY ID").expect("ORDER BY");
+        assert!(o.windows(3).any(|w| w == [blr::SORT, 1, blr::ASCENDING]), "{o:02X?}");
         // a CAST to the approximate kinds is the dtype byte alone -
         // blr_float 10, blr_double 27 (measured: a view over CAST(A AS
         // FLOAT) / REAL / DOUBLE PRECISION stores the engine's bytes)

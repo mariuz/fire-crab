@@ -42,6 +42,20 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   *expression evaluation not supported / Strings cannot be negated
   (applied the minus operator) in dialect 3* (`raw_negates_text`;
   `qa/serve-real-negzero.sh` cell 5, the previous binary differs).
+- **A VIEW KEEPS ITS ORDER BY.** `CREATE VIEW v AS SELECT .. ORDER BY ..`
+  was refused (a bare 42000); the engine stores the sort in the view's rse.
+  `compile_view_select` emits it as the engine does: blr_sort after the
+  boolean and before DISTINCT's projection, a position naming its select
+  item, NULLS FIRST / LAST as B2 / B4 before the direction. Six shapes,
+  each created on each side, store the same RDB$VIEW_BLR byte for byte,
+  and read back in the engine's order (`qa/serve-real-viewsort.sh`;
+  `qa/dsql-view-blr.sh`'s ORDER BY refusal flipped to two checks).
+- **A SYSTEM BLOB READS THROUGH CAST.** `CAST(RDB$VIEW_BLR AS VARCHAR(n)
+  CHARACTER SET OCTETS)` is the stored BLR on the engine and `RDB$ACL`
+  the stored ACL; into any other set a BLR blob goes through its filter
+  to TEXT, the pretty printer's lines run together. This server refused
+  both with isc_nofilter(2, 1) / (3, 1). The other system sub_types still
+  refuse into text, as on the engine.
 
 ## 2026-12-16 — the transaction's own id
 
