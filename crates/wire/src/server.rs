@@ -71227,6 +71227,17 @@ fn plan_query_inner_at_body(
     if let Proj::Items(items) = &proj {
         for it in items {
             if let SelItem::Expr(raw, ..) = it {
+                // a minus over TEXT (`-('4')`, `-('a' || 'b')`): the
+                // engine's dialect-3 refusal at prepare, measured on 2182 -
+                // Dynamic SQL Error / expression evaluation not supported /
+                // Strings cannot be negated (applied the minus operator)
+                if raw_negates_text(raw) {
+                    return Some(Plan::RefusedEval(EvalErr::Status(vec![
+                        StatusItem::Gds(GDS_DSQL_ERROR),
+                        StatusItem::Gds(335544606),  // isc_expression_eval_err
+                        StatusItem::Gds(336397255), // isc_dsql_nostring_neg_dial3
+                    ])));
+                }
                 if let Some(n) = raw_bad_substring_len(raw) {
                     // the describe reads it through CVT_get_long first, so
                     // one past INTEGER is 22003, never a length error
@@ -93331,6 +93342,24 @@ fn expr_atom_bare(b: &[char], pos: &mut usize) -> Option<RawExpr> {
 /// the matching refusal must happen at prepare; a negative length that
 /// only materialises per row (a column, a parameter) raises mid-cursor
 /// instead, which is also what the engine does then.
+/// A minus whose operand is TEXT by its form - a string literal, a
+/// concatenation, a CAST to a character type - anywhere in `e` outside a
+/// subquery. Dialect 3 has no negation of a string (ArithmeticNode /
+/// NegateNode::make, `isc_dsql_nostring_neg_dial3`).
+fn raw_negates_text(e: &RawExpr) -> bool {
+    let text = |a: &RawExpr| {
+        matches!(a, RawExpr::Str(_) | RawExpr::Concat(..))
+            || matches!(a, RawExpr::Cast(_, CastTarget::Text { .. }))
+    };
+    match e {
+        RawExpr::Neg(a) => text(a) || raw_negates_text(a),
+        RawExpr::Bin(a, _, b) | RawExpr::Concat(a, b) => raw_negates_text(a) || raw_negates_text(b),
+        RawExpr::Cast(a, _) | RawExpr::Collate(a, _) => raw_negates_text(a),
+        RawExpr::Func(_, v) | RawExpr::Coalesce(v) => v.iter().any(raw_negates_text),
+        _ => false,
+    }
+}
+
 fn raw_bad_substring_len(e: &RawExpr) -> Option<i64> {
     let neg_literal = |a: &RawExpr| match a {
         RawExpr::Neg(inner) => match **inner {

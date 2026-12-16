@@ -35,6 +35,14 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   computed / default / validation BLR, the engine's own bytes and bodies
   compiled on each side; the previous binary differs in 20).
 
+### Fixed
+- **A MINUS OVER TEXT IS THE DIALECT-3 REFUSAL.** `-('4')`, `-'4'`,
+  `-('a' || 'b')`, a minus over a CAST to a character type, anywhere in a
+  select item, answered a bare 42000; the engine refuses at prepare with
+  *expression evaluation not supported / Strings cannot be negated
+  (applied the minus operator) in dialect 3* (`raw_negates_text`;
+  `qa/serve-real-negzero.sh` cell 5, the previous binary differs).
+
 ## 2026-12-16 — the transaction's own id
 
 ### Fixed

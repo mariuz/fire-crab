@@ -88,6 +88,13 @@ both "4 -(-0.0e0), -(-1), -(-(3)) describe as CONSTANT" "SET SQLDA_DISPLAY ON;
 SELECT -(-0.0e0) FROM RDB\$DATABASE;
 SELECT -(-1) FROM RDB\$DATABASE;
 SELECT -(-(3)) FROM RDB\$DATABASE;" "name: CONSTANT alias: CONSTANT"
+echo "--- 5 a minus over TEXT is the dialect-3 refusal, at prepare"
+both "5 -('4'), -'4', -('a' || 'b'), -(CAST(2 AS VARCHAR(3))), ABS(-('4'))" "SELECT -('4') FROM RDB\$DATABASE;
+SELECT -'4' FROM RDB\$DATABASE;
+SELECT -('a' || 'b') FROM RDB\$DATABASE;
+SELECT 1 + -(CAST(2 AS VARCHAR(3))) FROM RDB\$DATABASE;
+SELECT ABS(-('4')) FROM RDB\$DATABASE;
+SELECT -(CAST('2' AS INTEGER)) FROM RDB\$DATABASE;" "Strings cannot be negated (applied the minus operator) in dialect 3"
 echo "negzero: $ran cells"
 [ $fail -eq 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

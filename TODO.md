@@ -49,7 +49,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
   - [x] DECFLOAT: a special into an INTEGER / DOUBLE column raises or converts under the traps, as the engine's
         assignment does - `qa/serve-real-dfstore.sh` (2026-12-16; it was a bare 42000 at prepare);
   - [x] `-(-0.0e0)` (a minus over a negated literal, any depth) is named CONSTANT - `qa/serve-real-negzero.sh` cell 4
-        (2026-12-17). Left: `-('4')` refuses bare where the engine names *Strings cannot be negated*;
+        (2026-12-17); a minus over text (`-('4')`) is the engine's *Strings cannot be negated*, cell 5;
   - [x] `SET BLOB ALL` over `RDB$PROCEDURE_BLR` failed here ("filter not found to convert type 2 to type 1": no
         BLR-to-text filter) - the engine's BLR printer is the sub_type 2 -> 1 filter now (`blr_print.rs`),
         `qa/serve-real-blrprint.sh` (2026-12-17). Left: the other system sub_types' filters (ACL 3, format 6,
