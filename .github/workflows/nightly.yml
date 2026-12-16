@@ -1,0 +1,34 @@
+# EVERY NIGHT, and on request: THE WHOLE SWEEP - every qa/serve-real-*.sh
+# gate against the reference engine (about an hour on a four-core
+# runner). Red only when the sweep reports news; the log is kept.
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - uses: ./.github/actions/engine
+      - name: The whole sweep
+        run: bash qa/sweep.sh -o "$RUNNER_TEMP/sweep.log"
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-full
+          path: |
+            ${{ runner.temp }}/sweep.log
+            /tmp/firebird-server.log
+          if-no-files-found: ignore
