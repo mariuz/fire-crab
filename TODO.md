@@ -288,8 +288,12 @@ What it takes to make it a workflow, in the order to do it:
       - [ ] correlated EXISTS is still 3.6x (13.4 ms, 2026-12-16; was 5x): the executor materialises the inner relation's rows
             whole (20000 `Vec<Value>`s built and dropped, a third of the time in malloc/free)
             where the engine probes the index per outer row
-      - [ ] a BARE `?` as a built-in function's argument (`SELECT MOD(?, 7) ..`) is refused; the engine
-            types it from the function (3 for [10]). `CAST(? AS T)` as the argument is converted
+      - [x] a BARE `?` as a built-in function's argument is typed the way the engine's `setParams`
+            callback types it (`MOD(?, 7)` LONG, `ABS(?)` DOUBLE, ..) - `qa/serve-real-funcparam.sh`
+            (2026-12-16). Left: a function over such a NOT NULL slot describes its OUTPUT nullable
+            here (the engine: not); a sibling this cannot type before resolution (a column, a
+            call) keeps the refusal; the callbacks that leave a `?` unknown are the engine's -804
+            *Data type unknown*, a bare 42000 here
       - [x] `x IN (SELECT ...)` over an invariant set is a hash probe (81 ms -> 30, engine 6). What is
             left there is the outer scan itself and a `format!` per probed key.
       - [ ] `D IN (SELECT ID ...)` (a DATE against integers): the engine raises 22018 *conversion error*,

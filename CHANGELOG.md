@@ -47,6 +47,18 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   correlated EXISTS 20 to 13.4, an UPDATE by key + COMMIT 10 to 1.8.
   `qa/serve-real-boundinto.sh` (13 cells, the INTO contract and the
   indexes of each kind; a guard - the previous binary passes it too).
+- **A BARE `?` AS A BUILT-IN FUNCTION'S ARGUMENT** is typed by the
+  function, the way the engine's `setParams` callback types an unknown
+  argument (SysFunction.cpp): DOUBLE for the trigonometric functions,
+  DOUBLE or DECFLOAT(34) by the siblings for ABS / CEILING / EXP / LN /
+  LOG / POWER / SIGN / SQRT, LONG for ASCII_CHAR, BIN_SHL, ROUND's scale
+  and LPAD's length, the widest exact sibling for BIN_AND and MOD,
+  DECFLOAT(16|34) for QUANTIZE and its kin - each slot NOT nullable but
+  MOD's, as measured. `SELECT MOD(?, 7)` answers 3 for [10] and a bound
+  9.5 is rounded into its LONG slot first; every one of them was refused
+  here but COALESCE's. `MOD(CAST(? AS INTEGER), 7)` describes LONG now
+  (was INT64). `qa/serve-real-funcparam.sh` (33 cells; the previous
+  binary differs in 29).
 
 ### Fixed
 - **TWO DDL OVER-ACCEPTANCES** of the 2026-12-12 re-measure, each of

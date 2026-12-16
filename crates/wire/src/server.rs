@@ -22603,6 +22603,14 @@ fn int_func_form(e: &Expr, descs: &[Descriptor]) -> Option<(Wire, i32, i32)> {
     // `MOD(10, 3)` types LONG like the engine and not the 8-byte default
     let src_dtype = |i: usize| match args.get(i) {
         Some(Expr::Col(fid)) => descs.get(*fid).map(|d| d.dtype),
+        // a CAST to an integer is of the width it names: `MOD(CAST(? AS
+        // INTEGER), 7)` - and a bare `MOD(?, 7)`, typed as that cast - is
+        // LONG on the engine (makeMod), where this fell through to INT64
+        Some(Expr::Cast(_, CastTarget::Int { bytes }, ..)) => Some(match bytes {
+            2 => dtype::SHORT,
+            4 => dtype::LONG,
+            _ => dtype::INT64,
+        }),
         Some(Expr::Int(n)) => {
             Some(if i32::try_from(*n).is_ok() { dtype::LONG } else { dtype::INT64 })
         }
@@ -96691,6 +96699,133 @@ fn negated_zero_literal(e: &RawExpr) -> Option<i8> {
     (negs % 2 == 1).then_some(scale)
 }
 
+/// What a raw argument is, for a sibling `?`'s typing: the kinds the
+/// engine's `setParams` callbacks look at (SysFunction.cpp). None: not
+/// known before resolution (a column, a call) - the caller refuses.
+#[derive(Clone, Copy, PartialEq)]
+enum ArgKind {
+    /// an exact integer of this storage width
+    Int(u8),
+    /// an exact numeric with a scale (`1.5`)
+    Exact,
+    /// INT128 - `isDecOrInt128` counts it with the DECFLOATs
+    Int128,
+    Approx,
+    DecFloat { wide: bool },
+    /// another bare `?` - unknown, as this one is
+    Unknown,
+}
+
+fn raw_arg_kind(a: &RawExpr) -> Option<ArgKind> {
+    Some(match a {
+        RawExpr::Param(_) => ArgKind::Unknown,
+        RawExpr::Int(n) => ArgKind::Int(if i32::try_from(*n).is_ok() { 4 } else { 8 }),
+        RawExpr::Int128(_) => ArgKind::Int128,
+        RawExpr::Dec(..) => ArgKind::Exact,
+        RawExpr::Double(_) => ArgKind::Approx,
+        RawExpr::DecFloat34(_) => ArgKind::DecFloat { wide: true },
+        RawExpr::Neg(x) => raw_arg_kind(x)?,
+        RawExpr::Cast(_, t) => match t {
+            CastTarget::Int { bytes } => ArgKind::Int(*bytes),
+            CastTarget::Numeric { bytes: 16, .. } => ArgKind::Int128,
+            CastTarget::Numeric { .. } => ArgKind::Exact,
+            CastTarget::Approx | CastTarget::Float => ArgKind::Approx,
+            CastTarget::DecFloat { wide } => ArgKind::DecFloat { wide: *wide },
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// The arguments of a built-in call with each BARE `?` cast to the type
+/// the engine's `setParams` callback gives an unknown argument of that
+/// function (SysFunction.cpp, the functions[] table) - measured on 2182
+/// with `SET SQLDA_DISPLAY ON`: `MOD(?, 7)` describes LONG, `ABS(?)`,
+/// `ROUND(?, 2)` and `POWER(?, 2)` DOUBLE. None - the call keeps its
+/// refusal - for a function whose callback leaves the argument unknown
+/// (UPPER, SUBSTRING, CHAR_LENGTH, LPAD's first, TRIM: the engine's -804
+/// *Data type unknown*) or reads a sibling this cannot type yet.
+fn bare_func_param_types(f: SysFn, args: &[RawExpr]) -> Option<Vec<RawExpr>> {
+    let kinds: Vec<Option<ArgKind>> = args.iter().map(raw_arg_kind).collect();
+    // every sibling known, or None
+    let others = |i: usize| -> Option<Vec<ArgKind>> {
+        kinds.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, k)| *k).collect()
+    };
+    let target = |i: usize| -> Option<CastTarget> {
+        use SysFn::*;
+        Some(match f {
+            // setParamsDouble
+            Acos | Acosh | Asin | Asinh | Atan | Atanh | Atan2 | Cos | Cosh | Cot | Sin | Sinh | Tan | Tanh => {
+                CastTarget::Approx
+            }
+            // setParamsDblDec: DOUBLE unless a DECFLOAT / INT128 sibling
+            // and no approximate one (areParamsDouble)
+            Abs | Ceil | Ceiling | Exp | Floor | Ln | Log | Log10 | Power | Sign | Sqrt => {
+                let o = others(i)?;
+                let approx = o.contains(&ArgKind::Approx);
+                let dec = o.iter().any(|k| matches!(k, ArgKind::DecFloat { .. } | ArgKind::Int128));
+                if dec && !approx {
+                    CastTarget::DecFloat { wide: true }
+                } else {
+                    CastTarget::Approx
+                }
+            }
+            // setParamsInteger
+            AsciiChar | UnicodeChar | BinShl | BinShr => CastTarget::Int { bytes: 4 },
+            // setParamsRoundTrunc
+            Round | Trunc => match i {
+                0 => CastTarget::Approx,
+                _ => CastTarget::Int { bytes: 4 },
+            },
+            // setParamsSecondInteger: the second only
+            Left | Right | Lpad | Rpad if i == 1 => CastTarget::Int { bytes: 4 },
+            // setParamsBin: the widest exact sibling, LONG at least
+            BinAnd | BinOr | BinXor | BinNot => {
+                let mut bytes = 4u8;
+                for k in others(i)? {
+                    match k {
+                        ArgKind::Int(b) => bytes = bytes.max(b),
+                        ArgKind::Unknown | ArgKind::Approx => {}
+                        _ => return None,
+                    }
+                }
+                CastTarget::Int { bytes }
+            }
+            // setParamsFromList (makeFromList over the known siblings):
+            // integers only here - their widest
+            Mod => {
+                let mut bytes = 0u8;
+                for k in others(i)? {
+                    match k {
+                        ArgKind::Int(b) => bytes = bytes.max(b),
+                        _ => return None,
+                    }
+                }
+                if bytes == 0 {
+                    return None; // all unknown: the engine's -804
+                }
+                CastTarget::Int { bytes }
+            }
+            // setParamsDecFloat: DECFLOAT(16) only beside a DECFLOAT(16)
+            // and no DECFLOAT(34) (areParamsDec64)
+            Quantize | NormalizeDecfloat | CompareDecfloat | TotalOrder => {
+                let o = others(i)?;
+                let narrow = o.contains(&ArgKind::DecFloat { wide: false });
+                let wide = o.contains(&ArgKind::DecFloat { wide: true });
+                CastTarget::DecFloat { wide: !(narrow && !wide) }
+            }
+            _ => return None,
+        })
+    };
+    args.iter()
+        .enumerate()
+        .map(|(i, a)| match a {
+            RawExpr::Param(_) => Some(RawExpr::Cast(Box::new(a.clone()), target(i)?)),
+            other => Some(other.clone()),
+        })
+        .collect()
+}
+
 /// A built-in function call whose every ARGUMENT that carries a `?`
 /// carries it as `CAST(? AS <type>)` itself - `MOD(CAST(? AS INTEGER),
 /// 7)`, `ABS(CAST(? AS BIGINT))`: the cast types the slot, the literal
@@ -99973,6 +100108,31 @@ fn resolve_proj_expr_body(
         // literal resolver, with this sink lent to its conditions
         RawExpr::Func(..) if raw_value_param_free(raw) || raw_func_params_cast(raw) => {
             with_ambient_sink(sink, || resolve_expr(raw, columns, descs))?
+        }
+        // a BARE `?` as a built-in function's argument: typed the way the
+        // engine's `setParams` callback types it ([bare_func_param_types]),
+        // which is what binding it means - the value moves into that slot
+        // - so it resolves as the CAST of the slot it is
+        RawExpr::Func(f, args) if args.iter().any(|a| matches!(a, RawExpr::Param(_))) => {
+            let typed = RawExpr::Func(*f, bare_func_param_types(*f, args)?);
+            if !raw_func_params_cast(&typed) {
+                return None;
+            }
+            let e = with_ambient_sink(sink, || resolve_expr(&typed, columns, descs))?;
+            // the callbacks' `makeDouble()` / `makeLong()` clear the
+            // descriptor's flags: those slots describe NOT nullable
+            // (measured: `ABS(?)` is `480 DOUBLE`, no Nullable) - all but
+            // the list typing's (`MOD(?, 7)` is `496 LONG Nullable`)
+            if *f != SysFn::Mod {
+                for a in args {
+                    if let RawExpr::Param(i) = a {
+                        if let Some(Some(d)) = sink.get_mut(*i) {
+                            d.flags |= PARAM_NOT_NULL;
+                        }
+                    }
+                }
+            }
+            e
         }
         // a bare `?` (untyped), or a parameter in a shape this first
         // slice does not carry, refuses
