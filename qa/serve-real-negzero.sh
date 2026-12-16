@@ -83,6 +83,11 @@ both "3 an EXECUTE BLOCK" "SET TERM ^;
 EXECUTE BLOCK RETURNS (D DECFLOAT(16)) AS BEGIN D = CAST(-0 AS DECFLOAT(16)); SUSPEND; END^
 SET TERM ;^" "D|-0|"
 
+echo "--- 4 a minus over a negated literal is still a literal"
+both "4 -(-0.0e0), -(-1), -(-(3)) describe as CONSTANT" "SET SQLDA_DISPLAY ON;
+SELECT -(-0.0e0) FROM RDB\$DATABASE;
+SELECT -(-1) FROM RDB\$DATABASE;
+SELECT -(-(3)) FROM RDB\$DATABASE;" "name: CONSTANT alias: CONSTANT"
 echo "negzero: $ran cells"
 [ $fail -eq 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

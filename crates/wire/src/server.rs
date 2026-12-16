@@ -120835,6 +120835,18 @@ fn split_alias(item: &str) -> (&str, Option<&str>) {
 /// names them by the operation (e.g. `ADD`, `MULTIPLY`, `CONSTANT`); a
 /// close-enough default keeps describe well-formed (tests that check the
 /// value alias it).
+/// A literal under any number of unary minuses - what the engine's parser
+/// folds into one literal ([default_expr_name] names it CONSTANT).
+fn neg_chain_literal(e: &RawExpr) -> bool {
+    match e {
+        RawExpr::Neg(a) => neg_chain_literal(a),
+        RawExpr::Int(_) | RawExpr::Dec(..) | RawExpr::Double(_) | RawExpr::Str(_) | RawExpr::Bool(_) | RawExpr::Null => {
+            true
+        }
+        _ => false,
+    }
+}
+
 fn default_expr_name(raw: &RawExpr) -> String {
     match raw {
         RawExpr::Param(_) => "",
@@ -120900,19 +120912,10 @@ fn default_expr_name(raw: &RawExpr) -> String {
         // the engine leaves a unary-minus column unnamed (blank header)
         // a NEGATED LITERAL is still a constant (probed: `-3` describes
         // as CONSTANT), while negating anything else describes BLANK
-        RawExpr::Neg(a)
-            if matches!(
-                **a,
-                RawExpr::Int(_)
-                    | RawExpr::Dec(..)
-                    | RawExpr::Double(_)
-                    | RawExpr::Str(_)
-                    | RawExpr::Bool(_)
-                    | RawExpr::Null
-            ) =>
-        {
-            "CONSTANT"
-        }
+        // ...and so is a minus over a negated one, at any depth: the
+        // parser folds each minus into the literal under it (measured:
+        // `-(-1)`, `-(-(3))`, `-(-0.0e0)` all describe as CONSTANT)
+        RawExpr::Neg(a) if neg_chain_literal(a) => "CONSTANT",
         RawExpr::Neg(_) => "",
         RawExpr::Int(_) | RawExpr::Int128(_) | RawExpr::DecFloat34(_) | RawExpr::Dec(..)
         | RawExpr::Double(_) | RawExpr::Str(_) | RawExpr::Bool(_) | RawExpr::BareTrue

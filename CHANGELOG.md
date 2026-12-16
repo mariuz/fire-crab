@@ -56,6 +56,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   once per run). `qa/bench.sh`: correlated EXISTS 20 ms to 13.3 (the
   engine 3.9).
 
+### Fixed
+- **A MINUS OVER A NEGATED LITERAL IS STILL A LITERAL.** `-(-1)`,
+  `-(-(3))`, `-(-0.0e0)` were described with no name; the engine's parser
+  folds every minus into the literal under it and names it CONSTANT
+  (`neg_chain_literal`; `qa/serve-real-negzero.sh` cell 4).
+
 ## 2026-12-16 — a compiled request is kept
 
 ### Added
