@@ -63,6 +63,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A UNION ALL BRANCH OVER A DERIVED TABLE DELIVERS THE ROWS BEFORE A
+  RAISER.** The branch's record source materialises, and its projection
+  now runs per row as each is delivered, as the engine's does.
+  `SELECT N, 10 / (N - 2) FROM (<1, 2>) UNION ALL ..` sends `1 -10` and
+  then 22012; before, the error came alone. This also covers a CTE or a
+  recursive walk read so (`qa/serve-real-unionstream.sh`, new).
 - **A PROCEDURE CALL OVER A PRECEDING STREAM'S COLUMN.** `S1 S JOIN
   GEN(S.ID) G ON ..`, `S1 S, GEN(S.ID) G` and `S1 S LEFT JOIN GEN(S.ID -
   1) G ON ..` are an implicit LATERAL on the engine and now answer. They

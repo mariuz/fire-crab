@@ -165,9 +165,11 @@ tests that met one:
       walk): `plan_walks_literal` respells each walk as a typed literal rowset
       (`qa/serve-real-walklit.sh`). Left: a walk whose body reads ANOTHER CTE; a UNION over the walk
       describes `name: ID` where the engine says blank and nullable.
-- [ ] A TOP-LEVEL UNION WHOSE BRANCH RAISES loses the rows before the error: `SELECT N, 10 / (N - 2)
+- [x] A TOP-LEVEL UNION WHOSE BRANCH RAISES loses the rows before the error: `SELECT N, 10 / (N - 2)
       FROM (<1, 2>) UNION ALL SELECT 1, 0 ..` sends `1 -10` then 22012 on the engine and the error
       alone here (the branches are evaluated before the first fetch). A CTE read once streams.
+      DONE 2026-12-17: a derived branch streams its projection (`qa/serve-real-unionstream.sh`);
+      a sorted or windowed derived branch still collects first.
 - [ ] DDL PRIVILEGES ARE RECORDED, NOT HONOURED: `GRANT CREATE TABLE TO U` writes the engine's
       RDB$USER_PRIVILEGES row but not the `SQL$TABLES` security class's ACL (so the ENGINE, opening the
       file, does not honour it) and this server checks no DDL privilege at all. A REVOKE of what was never

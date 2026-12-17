@@ -68708,6 +68708,32 @@ fn branch_rows_each(
     // DERIVED TABLE does not arrive here with its generator intact -
     // [classify_derived_gen] decides that shape and strips the column
     // first, which is why the unreferenced case still answers.
+    // A DERIVED TABLE's record source materialises; ITS projection runs
+    // per row on the way out, as a Project's does below - so a UNION ALL
+    // branch over a derived table (or a CTE spliced in as one) delivers
+    // the rows before a raiser, as the engine's does (measured on 2182:
+    // `SELECT N, 10 / (N - 2) FROM (<1, 2>) UNION ALL ..` sends `1 -10`
+    // and then 22012, where collecting the branch raised before any row).
+    // Unsorted and window-free only; the rest stays on the collecting
+    // path with the other blocking shapes.
+    if let Plan::Derived { inner, cols, filter, windows, order_by, .. } = plan {
+        if windows.is_empty() && order_by.is_empty() {
+            let rows = branch_rows_res(inner, db, args)?;
+            let filtered = RowSource::Filter {
+                input: Box::new(RowSource::Rows(rows)),
+                pred: bind_filter_eval(filter, args)?,
+            }
+            .rows(db)?;
+            for values in &filtered {
+                let mut row = Vec::with_capacity(cols.len());
+                for c in cols {
+                    row.push(c.value_of(values)?);
+                }
+                sink(row)?;
+            }
+            return Ok(());
+        }
+    }
     if matches!(plan, Plan::Project { windows, gen_cols, .. } if !windows.is_empty() || !gen_cols.is_empty())
     {
         for row in branch_rows_res(plan, db, args)? {
