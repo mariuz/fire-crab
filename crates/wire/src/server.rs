@@ -15396,7 +15396,7 @@ fn expr_reads(e: &Expr, f: &dyn Fn(usize) -> bool) -> bool {
             hit
         }
         Expr::BlobOf(a, _) => expr_reads(a, f),
-        Expr::GenVal(_) => true,
+        Expr::GenVal(_) | Expr::GenDraw(..) => true,
         // the per-row coercion wrappers read whatever they wrap - a
         // wrapped COLUMN must keep its term row-DEPENDENT, or the
         // invariant pass would raise a value-gated 22018 over no row
@@ -43429,13 +43429,27 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
                         Some(folded)
                     })
                     .and_then(|t| parse_predicate(&t, &mut next_param))
-                    .and_then(|raw| resolve_predicate(raw, &columns, descs, &mut params))
+                    // a WHERE's GEN_ID draws per scanned row ([Expr::GenDraw])
+                    .and_then(|raw| with_gen_draws(db, || resolve_predicate(raw, &columns, descs, &mut params)))
                     // the engine's own keyable columns: an unconvertible
                     // literal on one of them raises at OPEN
                     .map(|p| p.with_keys(index_key_fids(db, rel, descs)).with_unindexed(unindexed_fids(db, rel, descs)))?,
             )
         }
     };
+    // A WHERE THAT DRAWS ([Expr::GenDraw]) is answered over the natural
+    // walk only: on an indexed relation the engine keys the index with
+    // the draw and re-tests the row with another (measured: `DELETE FROM
+    // TP WHERE ID = GEN_ID(G1, 1)` over a primary key draws 2 and deletes
+    // nothing, where a walk deletes every row) - and the SET list drawing
+    // the same generator interleaves with it row by row
+    let drawn = draws_resolved(filter.is_some());
+    if !drawn.is_empty()
+        && (!index_key_fids(db, rel, descs).is_empty()
+            || sets.iter().any(|(_, sv)| matches!(sv, SetVal::Gen(n, _) if drawn.contains(&n.to_ascii_uppercase()))))
+    {
+        return None;
+    }
     let params: Vec<Descriptor> = params.into_iter().collect::<Option<_>>()?;
     // A SET-LIST DRAW BESIDE A UNIQUE KEY THIS STATEMENT REWRITES.
     // The engine draws AS IT WRITES each row, so a duplicate-key raise on
@@ -43769,13 +43783,18 @@ fn plan_delete(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
                         Some(folded)
                     })
                     .and_then(|t| parse_predicate(&t, &mut next_param))
-                    .and_then(|raw| resolve_predicate(raw, &columns, descs, &mut params))
+                    // a WHERE's GEN_ID draws per scanned row ([Expr::GenDraw])
+                    .and_then(|raw| with_gen_draws(db, || resolve_predicate(raw, &columns, descs, &mut params)))
                     // the engine's own keyable columns: an unconvertible
                     // literal on one of them raises at OPEN
                     .map(|p| p.with_keys(index_key_fids(db, rel, descs)).with_unindexed(unindexed_fids(db, rel, descs)))?,
             )
         }
     };
+    // a drawing WHERE over the natural walk only (see [plan_update])
+    if !draws_resolved(filter.is_some()).is_empty() && !index_key_fids(db, rel, descs).is_empty() {
+        return None;
+    }
     let params: Vec<Descriptor> = params.into_iter().collect::<Option<_>>()?;
     // the trigger guard: a user trigger whose body is outside this
     // server's PSQL surface, or an FK AFTER DELETE action trigger whose
@@ -71561,7 +71580,7 @@ fn plan_query_inner_at_body(
             })
             .and_then(|t| parse_predicate(&t, &mut next_param))
             .or_else(|| cond_where_fallback(ws))
-            .and_then(|raw| resolve_predicate(raw, &columns, &descs, params))
+            .and_then(|raw| with_gen_draws(db, || resolve_predicate(raw, &columns, &descs, params)))
             // the engine's own keyable columns: an unconvertible literal
             // on one of them raises at OPEN
             .map(|p| p.with_keys(index_key_fids(db, rel, &descs)).with_unindexed(unindexed_fids(db, rel, &descs)))
@@ -71573,6 +71592,20 @@ fn plan_query_inner_at_body(
             }
         },
     };
+    // a WHERE that draws ([Expr::GenDraw]) is answered where the filter
+    // runs once per scanned row, in scan order: a plain projection. An
+    // aggregate (this server evaluated COUNT's filter twice per row) and
+    // a select list drawing beside it with no sort between (the engine
+    // interleaves the two per row: measured W = 17, 19 where this
+    // advanced the list after the whole filter) refuse - unconverted.
+    // A select list drawing a generator of its own is answered.
+    let drawn = draws_resolved(where_s.is_some());
+    let filter_draws = !drawn.is_empty();
+    // ...and only over the natural walk: an indexed relation's engine
+    // keys the index with a draw ([plan_update]'s note)
+    if filter_draws && !index_key_fids(db, rel, &descs).is_empty() {
+        return None;
+    }
     // The reconstructed gatekeeper statement. `SELECT 1` deliberately:
     // fcopt ignores the select list (probed), and a folded string
     // literal could itself contain " FROM ". ORDER BY rides along
@@ -71835,6 +71868,9 @@ fn plan_query_inner_at_body(
                             _ => ScalarTy::int64(),
                         },
                     };
+                    if filter_draws {
+                        return None;
+                    }
                     return Some(Plan::Scalar(
                         ScalarVal::Agg(Box::new(AggPlan {
                             rel,
@@ -72149,12 +72185,20 @@ fn plan_query_inner_at_body(
             // branch: the deferred re-plan must not see `(SELECT`
             sql: opt_sql.clone(),
         });
+        // (a select list drawing OTHER generators is the same either way)
+        let shared = gen_cols.iter().any(|g| drawn.contains(&g.name.to_ascii_uppercase()));
+        if filter_draws && (!windows.is_empty() || (shared && order_by.is_empty())) {
+            return None;
+        }
         let mut cols = cols;
         mark_not_null_cols(&mut cols, db, table);
         return Some(Plan::Project {
             rel, formats, cols, filter, order_by, gen_cols, index, defer,
             windows, win_base,
         });
+    }
+    if filter_draws {
+        return None;
     }
 
     // grouped query: GROUP BY, or a multi-aggregate global projection
@@ -85674,6 +85718,75 @@ fn strip_gen_cols(plan: &Plan) -> Plan {
     out
 }
 
+thread_local! {
+    /// Set while a planner resolves a filter whose generators may draw
+    /// as it is evaluated ([Expr::GenDraw]); elsewhere an unslotted
+    /// generator still refuses.
+    /// (the database the planner holds: an unknown generator refuses at
+    /// prepare, as the engine's does)
+    static GEN_DRAW_OK: std::cell::Cell<Option<*const Database>> = const { std::cell::Cell::new(None) };
+    /// The generators the last [with_gen_draws] resolved a draw of
+    /// (upper-cased; empty: none). The planner's
+    /// question for the shapes that evaluate a filter other than once per
+    /// scanned row, in scan order, before the select list.
+    static GEN_DRAW_SEEN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The running value and increment of every generator a filter has
+    /// drawn in this op, by upper-cased name: where the next draw - and
+    /// a select list's advance after it ([advance_generators]) -
+    /// continues from. Persisted, and emptied, by [drain_gen_draws].
+    static GEN_RUN: std::cell::RefCell<std::collections::HashMap<String, (i64, i64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The generators the last [with_gen_draws] resolved draws of, taken -
+/// none when it did not run (`ran` false: the statement had no filter).
+fn draws_resolved(ran: bool) -> Vec<String> {
+    let names = GEN_DRAW_SEEN.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if ran { names } else { Vec::new() }
+}
+
+/// Resolve a filter with generator draws allowed ([GEN_DRAW_OK]).
+fn with_gen_draws<T>(db: &Database, f: impl FnOnce() -> T) -> T {
+    let prev = GEN_DRAW_OK.with(|c| c.replace(Some(db as *const Database)));
+    GEN_DRAW_SEEN.with(|c| c.borrow_mut().clear());
+    let out = f();
+    GEN_DRAW_OK.with(|c| c.set(prev));
+    out
+}
+
+/// The running value of `name` in this op ([GEN_RUN]), read from the
+/// database the op holds ([SUBQ_DB]) the first time.
+fn gen_run_entry(db: &Database, name: &str) -> (i64, i64) {
+    let base = gen_cached(db, name).or_else(|| read_generator_value(db, name)).unwrap_or(0);
+    let incr = generator_info(db, name).map(|(_, i)| i).unwrap_or(1);
+    (base, incr)
+}
+
+/// One draw of [Expr::GenDraw]: the generator's next value, `step` past
+/// its running one (NEXT VALUE FOR: its own increment).
+fn gen_draw(name: &str, step: Option<i64>) -> Result<i64, EvalErr> {
+    let key = name.to_ascii_uppercase();
+    let have = GEN_RUN.with(|m| m.borrow().get(&key).copied());
+    let (base, incr) = match have {
+        Some(e) => e,
+        None => {
+            let ptr = SUBQ_DB.with(|c| c.get()).ok_or(EvalErr::Unsupported)?;
+            // SAFETY: armed by a [SubqDbGuard] over the database the op
+            // holds for as long as this evaluation runs
+            let db_opt: &Option<Database> = unsafe { &*ptr };
+            gen_run_entry(db_opt.as_ref().ok_or(EvalErr::Unsupported)?, name)
+        }
+    };
+    let v = base.wrapping_add(step.unwrap_or(incr));
+    GEN_RUN.with(|m| m.borrow_mut().insert(key, (v, incr)));
+    Ok(v)
+}
+
+/// The draws a filter made in this op, as generator writes - emptied.
+fn drain_gen_draws() -> Vec<(String, i64)> {
+    GEN_RUN.with(|m| m.borrow_mut().drain().map(|(k, (v, _))| (k, v)).collect())
+}
+
 fn advance_generators(
     db: &Database,
     slots: &[(usize, String, Option<i64>)],
@@ -85690,11 +85803,11 @@ fn advance_generators(
         let key = name.to_ascii_uppercase();
         if !running.contains_key(&key) {
             // the transaction cache first, like every generator read -
-            // see [GenWindow]
-            let base = gen_cached(db, name)
-                .or_else(|| read_generator_value(db, name))
-                .unwrap_or(0);
-            let gi = generator_info(db, name).map(|(_, i)| i).unwrap_or(1);
+            // see [GenWindow]; a generator this op's filter already drew
+            // continues from its draws ([GEN_RUN])
+            let (base, gi) = GEN_RUN
+                .with(|m| m.borrow().get(&key).copied())
+                .unwrap_or_else(|| gen_run_entry(db, name));
             running.insert(key.clone(), base);
             incr.insert(key, gi);
         }
@@ -85712,6 +85825,16 @@ fn advance_generators(
             values[*idx] = Value::Int(*v);
         }
     }
+    // the filter's running values move on with the advance, so the
+    // op's drain persists the last of them
+    GEN_RUN.with(|m| {
+        let mut m = m.borrow_mut();
+        for (k, v) in &running {
+            if let Some(e) = m.get_mut(k) {
+                e.0 = *v;
+            }
+        }
+    });
     running.into_iter().collect()
 }
 
@@ -90213,7 +90336,7 @@ fn expr_contains_genval(e: &Expr) -> bool {
         }
     }
     match e {
-        Expr::GenVal(_) => true,
+        Expr::GenVal(_) | Expr::GenDraw(..) => true,
         Expr::Neg(a) | Expr::Cast(a, _, _) => expr_contains_genval(a),
         Expr::Bin(a, _, b) | Expr::Concat(a, b) | Expr::NullIf(a, b) => {
             expr_contains_genval(a) || expr_contains_genval(b)
@@ -100605,6 +100728,16 @@ fn resolve_expr_inner(
         // fills; one that never got a slot ([assign_gen_slots] runs
         // only on the Project select list) refuses the statement
         RawExpr::Gen { slot: Some(i), .. } => Expr::GenVal(*i),
+        // ...except in a filter that draws as it evaluates
+        // ([GEN_DRAW_OK], [Expr::GenDraw])
+        RawExpr::Gen { slot: None, name, step } if GEN_DRAW_OK.with(|c| c.get()).is_some() => {
+            // SAFETY: set by [with_gen_draws] over the planner's borrow,
+            // for the length of this resolution
+            let db: &Database = unsafe { &*GEN_DRAW_OK.with(|c| c.get())? };
+            generator_info(db, name)?;
+            GEN_DRAW_SEEN.with(|c| c.borrow_mut().push(name.to_ascii_uppercase()));
+            Expr::GenDraw(name.clone(), *step)
+        }
         RawExpr::Gen { slot: None, .. } => return None,
         // a correlated subquery: its outer references bind HERE, in the
         // enclosing row's columns ([resolve_corr_sub])
@@ -101681,6 +101814,15 @@ enum Expr {
     /// INT64 always (the engine declares every NEXT VALUE/GEN_ID
     /// expression INT64, probed)
     GenVal(usize),
+    /// A generator DRAWN WHERE IT IS EVALUATED - a WHERE's `GEN_ID(g, n)`
+    /// or `NEXT VALUE FOR g` (`None` step). The engine evaluates the
+    /// boolean per scanned row, lazily (an AND's right side only after a
+    /// TRUE left), and every evaluation draws (measured on 2182: `WHERE
+    /// GEN_ID(G, 1) > 0` over 4 rows leaves G at 4; `.. > 6` from 4 draws
+    /// 5..8 and keeps rows 7 and 8; a row that raises after its draw
+    /// keeps it). So the draw is the evaluator's, not a slot filled
+    /// ahead - [gen_draw], persisted by [drain_gen_draws].
+    GenDraw(String, Option<i64>),
     Int(i64),
     /// an integer literal too WIDE for i64 - a NUMERIC(38,0)/INT128
     /// magnitude, up to i128::MAX. It evaluates to `Value::Int128` and
@@ -108661,7 +108803,7 @@ impl Expr {
             Expr::CorrSub { desc: Some(pc), .. } if matches!(pc.sql_type & !1, 32760 | 32762) => None,
             Expr::CorrSub { ty, .. } => Some(*ty),
             // a generator's value is a plain INT64, whatever wraps it
-            Expr::GenVal(_) => Some(ExprType::Int),
+            Expr::GenVal(_) | Expr::GenDraw(..) => Some(ExprType::Int),
             // a conditional's type comes from its branches TOGETHER: a
             // NULL branch is untyped and defers to its siblings, and ANY
             // exact-numeric branch beside integer ones makes the whole
@@ -109402,7 +109544,7 @@ impl Expr {
         match self {
             Expr::Lookup { scale, .. } => Some(*scale),
             Expr::CorrSub { scale, .. } => Some(*scale),
-            Expr::GenVal(_) => Some(0),
+            Expr::GenVal(_) | Expr::GenDraw(..) => Some(0),
             Expr::Col(fid) => {
                 let d = descs.get(*fid)?;
                 if matches!(col_kind(d), Some(ColKind::Int)) {
@@ -109533,7 +109675,7 @@ impl Expr {
             // the inner table's own columns and folds
             Expr::Lookup { .. } => Some(NumRank::I64),
             Expr::CorrSub { rank, .. } => *rank,
-            Expr::GenVal(_) => Some(NumRank::I64),
+            Expr::GenVal(_) | Expr::GenDraw(..) => Some(NumRank::I64),
             // the widest branch decides the width, so a value from any
             // branch fits the announced column
             // an APPROXIMATE or BOOLEAN value has no exact rank - width
@@ -110059,6 +110201,7 @@ impl Expr {
                 _ => Value::Null,
             },
             Expr::GenVal(i) => values.get(*i).cloned().unwrap_or(Value::Null),
+            Expr::GenDraw(name, step) => Value::Int(gen_draw(name, *step)?),
             // the per-row text-to-number coercion (see the variant):
             // NULL is UNKNOWN downstream, an exact spelling compares
             // exactly through num_cmp, a double one through the
@@ -121970,6 +122113,9 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
                 if sysfn_named(&upper).is_some()
                     || user_fn
                     || matches!(upper.as_str(), "CAST" | "COALESCE" | "NULLIF" | "IIF" | "DECODE" | "FC$CORR")
+                    // a draw - resolved only where a filter may draw
+                    // ([GEN_DRAW_OK]); elsewhere it refuses as before
+                    || upper == "GEN_ID"
                 {
                     let mut j = i;
                     while j < b.len() && b[j].is_ascii_whitespace() {
@@ -141197,6 +141343,8 @@ fn expr_no_raise(e: &Expr, descs: &[Descriptor]) -> bool {
         // an unparsable or ruleless zone raises per row (22009), so this
         // is never raise-free
         Expr::AtTimeZone(..) => false,
+        // a draw is a side effect: never moved out of its evaluation order
+        Expr::GenDraw(..) => false,
         // minting a blob reads its operand's blob and can raise (a user
         // sub_type has no filter to text)
         Expr::BlobOf(..) => false,
@@ -144018,6 +144166,9 @@ fn after_auth(
             bump_exec_epoch();
         }
         let _subq_db = SubqDbGuard::arm(&database);
+        // a filter's generator draws are not transactional and survive
+        // the statement that made them, however it ended ([GEN_RUN])
+        persist_generators(database.as_mut(), &drain_gen_draws());
         // the PREVIOUS op's computed blobs (a LIST result) become
         // resolvable temp blobs before anything this op does can ask for
         // them, and the mint re-arms for this op (see BLOB_MINT)

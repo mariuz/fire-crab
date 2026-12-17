@@ -28,10 +28,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         (2026-12-12). Left: the same behind a view or a derived table;
   - [x] a `BEFORE UPDATE` trigger that moves a referenced key bypassed the FK check and its action (an orphan)
         - `qa/serve-real-fktrigkey.sh` (2026-12-12);
-  - [ ] `GEN_ID` in a WHERE is REFUSED in SELECT, UPDATE and DELETE alike (re-measured 2026-12-16 - no longer the
-        whole-table draw recorded 2026-12-12): the engine draws per row in scan order and keeps the draws when a
-        later row fails (`UPDATE .. WHERE GEN_ID(G, 1) > 0 AND 100 / V > 0` over 4 rows with V = 0 second: 22012,
-        the generator at 2);
+  - [x] `GEN_ID` in a WHERE draws per row in scan order, lazily, and keeps its draws when a later row fails -
+        SELECT, UPDATE and DELETE (2026-12-17, `qa/serve-real-genwhere.sh`). Left: a drawing WHERE on an INDEXED
+        relation (the engine keys the index with a draw); `NEXT VALUE FOR` in a WHERE; a select / SET list
+        drawing the WHERE's generator with no sort between; an aggregate over a drawing WHERE; an UPDATE whose
+        later row fails NOT NULL / CHECK draws for every matched row here (the engine stops at the row); the
+        engine's "generator not defined" text for an unknown one (a bare 42000 here);
   - [x] over-acceptances in DDL: a duplicate key set on `ALTER TABLE ADD CONSTRAINT` and a reserved word as a
         constraint's name (`CONSTRAINT CONSTRAINT CHECK`) - `qa/serve-real-ddlkeyset.sh` (2026-12-16).
         (`DEFAULT 'abc'` on an INTEGER is NOT one: the engine creates the table too.)

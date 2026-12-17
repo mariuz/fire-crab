@@ -572,21 +572,40 @@ dbound "a WHERE draw whose row 2 divides by zero" 2 3 \
 dbound "a SET-list draw behind an item that raises on row 3" 2 3 \
     "UPDATE TNN SET ID = 1 / (ID - 3), V = GEN_ID(G1,1)"
 
+# --- a compound WHERE: the draw is the evaluator's (since 2026-12-17) ---
+# The engine evaluates the boolean lazily per row - an AND's right side
+# only after a TRUE left, an OR's only after a FALSE one - and a draw
+# inside a larger expression draws as that expression is evaluated.
+# These refused until the WHERE's draw moved into the evaluator
+# (qa/serve-real-genwhere.sh has the SELECT forms).
+dsame "a draw beside AND, never reached" \
+    "DELETE FROM T WHERE ID > 99 AND ID = GEN_ID(G1,1);
+COMMIT;"
+dteeth "an AND short-circuits: no row reaches the draw -> 0" G1 0 \
+    "DELETE FROM T WHERE ID > 99 AND ID = GEN_ID(G1,1);
+COMMIT;"
+dsame "a draw beside OR, never reached" \
+    "DELETE FROM T WHERE ID < 99 OR ID = GEN_ID(G1,1);
+COMMIT;"
+dteeth "an OR short-circuits: every row is TRUE first -> 0" G1 0 \
+    "DELETE FROM T WHERE ID < 99 OR ID = GEN_ID(G1,1);
+COMMIT;"
+dsame "a draw buried in a larger WHERE expression" \
+    "DELETE FROM T WHERE ID = 99 + GEN_ID(G1,1);
+COMMIT;"
+dteeth "a buried draw: once per row -> 5" G1 5 \
+    "DELETE FROM T WHERE ID = 99 + GEN_ID(G1,1);
+COMMIT;"
+
 # --- WHERE fire-crab REFUSES --------------------------------------------
 drefuse "a WHERE draw on an INDEXED relation (the engine's count is path-dependent)" \
     G1 "DELETE FROM TP WHERE ID = GEN_ID(G1,1)"
 drefuse "a WHERE draw on an INDEXED relation, the UPDATE spelling" \
     G1 "UPDATE TP SET V = 1 WHERE ID = GEN_ID(G1,1)"
-drefuse "a draw beside AND (the engine short-circuits)" \
-    G1 "DELETE FROM T WHERE ID > 99 AND ID = GEN_ID(G1,1)"
-drefuse "a draw beside OR" \
-    G1 "DELETE FROM T WHERE ID < 99 OR ID = GEN_ID(G1,1)"
 drefuse "the SAME sequence in the SET list and the WHERE (the draws interleave)" \
     G1 "UPDATE T SET V = GEN_ID(G1,1) WHERE ID = GEN_ID(G1,1)"
 drefuse "a draw buried in a larger SET expression" \
     G1 "UPDATE T SET V = GEN_ID(G1,1) + 100"
-drefuse "a draw buried in a larger WHERE expression" \
-    G1 "DELETE FROM T WHERE ID = 99 + GEN_ID(G1,1)"
 drefuse "a draw in a RETURNING clause" \
     G2 "UPDATE T SET V = 1 RETURNING GEN_ID(G2,1)"
 drefuse "a drawing SET list that rewrites a UNIQUE key over more than one row" \

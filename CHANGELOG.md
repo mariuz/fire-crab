@@ -14,6 +14,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-17 — a WHERE that draws
+
+- **`GEN_ID` IN A WHERE DRAWS PER ROW.** It was refused - a bare 42000 -
+  in SELECT, UPDATE and DELETE alike. The engine evaluates the boolean
+  once per scanned row, lazily, and every evaluation draws; the draws
+  are not transactional, so a ROLLBACK keeps them and so does a
+  statement that raises on a later row. The draw is now the evaluator's
+  ([Expr::GenDraw]): the AND/OR/CASE laziness, the scan order and an
+  indexed conjunct's narrowing come from the evaluation itself, and the
+  op loop persists what was drawn. Answered over the natural walk only:
+  on an INDEXED relation the engine keys the index with one draw and
+  re-tests the row with another (`DELETE FROM TP WHERE ID = GEN_ID(G, 1)`
+  over a primary key draws 2 and deletes nothing, where a walk deletes
+  every row), so that refuses, as do a select list or SET list drawing
+  the WHERE's own generator (the engine interleaves the two per row) and
+  an aggregate over a drawing WHERE (`qa/serve-real-genwhere.sh`, 12
+  cells; `serve-real-genwrite.sh`'s AND / OR / buried-expression cells
+  now compared with the engine's counts instead of pinned as refusals).
+
 ## 2026-12-17 — a failed constraint keeps its number
 
 ### Fixed
