@@ -189,8 +189,9 @@ tests that met one:
 - [ ] `INSERT INTO t SELECT ..` shapes refused (17): WITH / WITH RECURSIVE before the SELECT, a selectable
       procedure source and an unknown table's -204 answer since 2026-12-17 (`qa/serve-real-insertsrc.sh`);
       re-measure what is left. `SELECT 'point' msg, p.* FROM proc` (9) answers since 2026-12-17, and a
-      procedure in a join (`qa/serve-real-procjoin.sh`). Left: a call over a preceding stream's column
-      (`S1 S JOIN GEN(S.ID) G`, lateral).
+      procedure in a join (`qa/serve-real-procjoin.sh`); a call over a preceding stream's column
+      (`S1 S JOIN GEN(S.ID) G`, an implicit lateral) since 2026-12-17. Left: GROUP BY or FIRST over a
+      LATERAL (the planner's own limit, explicit LATERAL included).
 - [ ] DDL privileges: `GRANT CREATE TABLE / ALTER ANY .. / DROP ANY ..` (~50), `CREATE OR ALTER MAPPING`.
 - [ ] `ALTER DATABASE ENCRYPT`, `.. SET LINGER`; `CREATE LOCAL TEMPORARY TABLE`; `SET BIND OF`;
       `ALTER CHARACTER SET`; `COMMENT ON PARAMETER`; `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and

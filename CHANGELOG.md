@@ -63,6 +63,16 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A PROCEDURE CALL OVER A PRECEDING STREAM'S COLUMN.** `S1 S JOIN
+  GEN(S.ID) G ON ..`, `S1 S, GEN(S.ID) G` and `S1 S LEFT JOIN GEN(S.ID -
+  1) G ON ..` are an implicit LATERAL on the engine and now answer. They
+  are respelled as the LATERAL this server plans (`splice_lateral_call`).
+  An explicit `CROSS JOIN LATERAL (SELECT .. FROM GEN(S.ID))` answers
+  too: the per-row call runs with the session
+  (`materialise_lateral_procs`). `CAST(NULL AS t)` is taken as a NULL
+  call argument, which the describe stand-in needed. GROUP BY and FIRST
+  over the lateral stay refused (`qa/serve-real-procjoin.sh` sections 3
+  and 4).
 - **`TYPE OF COLUMN`.** `CAST(x AS TYPE OF COLUMN T.C)` now reads (the
   column's domain, as a TYPE OF); before, it was refused. A CAST, routine
   parameter or local naming no such column, or no such table, answers

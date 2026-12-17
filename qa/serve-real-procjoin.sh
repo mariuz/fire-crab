@@ -12,8 +12,10 @@
 #   base only), which also failed for the derived-table spelling.
 #
 # A call taking a preceding stream's column (`S1 S JOIN GEN(S.ID) G`) is
-# a lateral reference the engine answers; it stays refused here (section
-# 3), never answered wrong.
+# an implicit LATERAL on the engine: respelled as one here
+# ([splice_lateral_call]) and run per outer row with the session
+# ([materialise_lateral_procs]) - section 3. GROUP BY and FIRST over it
+# stay refused (section 4), never answered wrong.
 #
 # Twin databases from one fixture; every script runs on both and the
 # isql output must match. Then the engine's gfix reads the fc file.
@@ -90,8 +92,18 @@ both "2 two calls joined" "SELECT A.K, B.K FROM GEN(2) A JOIN GEN(3) B ON B.K = 
 both "2 the derived-table spelling, the procedure on the right" "SELECT 'a' MSG, S.ID, P.X FROM S1 S CROSS JOIN (SELECT * FROM P1) P ORDER BY S.ID, P.X;"
 both "2 a body that raises after a row, as a join side" "SELECT S.ID, P.X FROM S1 S, PE P ORDER BY 1;" "22012"
 
-echo "--- 3 RECORDED: a call over a preceding stream's column, refused here"
-refused "3 JOIN GEN(S.ID)" "SELECT S.ID, G.K FROM S1 S JOIN GEN(S.ID) G ON 1 = 1 ORDER BY 1, 2;"
+echo "--- 3 a call over a preceding stream's column: an implicit LATERAL"
+both "3 JOIN ON, a comma list with a WHERE, an explicit LATERAL" "SELECT S.ID, G.K FROM S1 S JOIN GEN(S.ID) G ON 1 = 1 ORDER BY 1, 2;
+SELECT S.ID, G.K, G.R FROM S1 S, GEN(S.ID) G WHERE G.K > S.ID - 2 ORDER BY 1, 2;
+SELECT S.ID, G.K FROM S1 S CROSS JOIN LATERAL (SELECT K FROM GEN(S.ID)) G ORDER BY 1, 2;" "9 9 r9"
+both "3 LEFT JOIN pads a row the call answers nothing for" "SELECT S.ID, G.K FROM S1 S LEFT JOIN GEN(S.ID - 1) G ON G.K = 1 ORDER BY 1, 2;
+SELECT S.ID, G.K FROM S1 S LEFT JOIN GEN(S.ID - 1) G ON 1 = 1 ORDER BY 1, 2;" "1 <null>"
+both "3 an ON naming both sides, a text column" "SELECT S.ID, G.K FROM S1 S JOIN GEN(S.ID) G ON G.K = S.ID - 1 WHERE S.ID > 1 ORDER BY 1;
+SELECT S.V, G.R FROM S1 S, GEN(S.ID) G WHERE G.K = 1 ORDER BY 1;" "z r1"
+
+echo "--- 4 RECORDED: answered on the engine, refused here (the LATERAL planner's own limits)"
+refused "4 GROUP BY over the lateral call" "SELECT S.ID, SUM(G.K) FROM S1 S JOIN GEN(S.ID) G ON 1 = 1 GROUP BY S.ID ORDER BY 1;"
+refused "4 FIRST over it" "SELECT FIRST 2 S.ID, G.K FROM S1 S, GEN(S.ID) G ORDER BY 2 DESC, 1;"
 
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
 ran=$((ran + 1))
@@ -103,8 +115,8 @@ else
     fail=1
 fi
 echo "procjoin: $ran cells"
-if [ "$ran" -lt 12 ]; then
-    echo "DIFF only $ran checks ran (expected at least 12) - did one silently skip?"
+if [ "$ran" -lt 16 ]; then
+    echo "DIFF only $ran checks ran (expected at least 16) - did one silently skip?"
     fail=1
 fi
 [ $fail -eq 0 ] && echo PASS || echo FAIL

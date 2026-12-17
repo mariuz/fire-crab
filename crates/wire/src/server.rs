@@ -25361,10 +25361,93 @@ fn burn_create_prefix(db: &mut Database, name: &str, prefix: &CreatePrefix) {
 /// NAME(<args>))`, followed by the name as its alias when it has none -
 /// only when the FROM lists more than one item (a lone call is the
 /// procedure path's). None when there is no such call.
+/// A PROCEDURE CALL OVER A PRECEDING STREAM'S COLUMN - `T A, P(A.X) G`,
+/// `T A [INNER] JOIN P(A.X) G ON c`, `T A LEFT JOIN P(A.X) G ON c` - is an
+/// implicit LATERAL on the engine (measured on 2182: each answers, the
+/// call run per outer row, a LEFT one padding a row the call answers
+/// nothing for). Respelled as the LATERAL this server plans ([plan_lateral]):
+/// `T A CROSS JOIN LATERAL (SELECT * FROM P(A.X) G [WHERE c]) G`, or for
+/// a LEFT join `.. LEFT JOIN LATERAL (..) G ON TRUE`. Exactly two FROM
+/// items, the call second and aliased or named, and its arguments naming
+/// the first item's alias; anything else is left to the other splices.
+fn splice_lateral_call(sql: &str, at: usize, table_s: &str, db: &Database) -> Option<String> {
+    let up = mask_literals(&table_s.to_ascii_uppercase());
+    let items = split_top_level_commas(table_s);
+    let (base, right, cond, left) = if items.len() == 2 {
+        (items[0].trim(), items[1].trim(), None, false)
+    } else if items.len() == 1 {
+        let j = find_word_depth0(&up, "JOIN", 0)?;
+        if find_word_depth0(&up, "JOIN", j + 4).is_some() {
+            return None;
+        }
+        let head = table_s[..j].trim_end();
+        let hu = head.to_ascii_uppercase();
+        let (base, left) = if let Some(b) = hu.strip_suffix(" LEFT OUTER") {
+            (&head[..b.len()], true)
+        } else if let Some(b) = hu.strip_suffix(" LEFT") {
+            (&head[..b.len()], true)
+        } else if let Some(b) = hu.strip_suffix(" INNER") {
+            (&head[..b.len()], false)
+        } else {
+            let last = hu.rsplit(char::is_whitespace).next().unwrap_or("");
+            if matches!(last, "RIGHT" | "FULL" | "OUTER" | "CROSS" | "NATURAL") {
+                return None;
+            }
+            (head, false)
+        };
+        let tail = &table_s[j + 4..];
+        let tu = &up[j + 4..];
+        let on = find_word_depth0(tu, "ON", 0)?;
+        (base.trim(), tail[..on].trim(), Some(tail[on + 2..].trim()), left)
+    } else {
+        return None;
+    };
+    let (name, args, alias) = split_proc_call(right)?;
+    let args = args?;
+    load_procedure(db, name.split('(').next()?)?;
+    let bref = parse_table_ref(base)?;
+    if bref.schema.is_some() || bref.table.starts_with('(') {
+        return None;
+    }
+    let outer = bref.key().to_string();
+    // the arguments name the first item: `<alias>.` at a word start
+    let au = mask_literals(&args.to_ascii_uppercase());
+    let needle = format!("{}.", outer.to_ascii_uppercase());
+    let names_outer = au.match_indices(&needle).any(|(i, _)| {
+        i == 0 || !au.as_bytes()[i - 1].is_ascii_alphanumeric() && au.as_bytes()[i - 1] != b'_' && au.as_bytes()[i - 1] != b'$'
+    });
+    if !names_outer {
+        return None;
+    }
+    let lat_alias = alias.unwrap_or_else(|| name.clone());
+    if !ident_ok(&lat_alias) {
+        return None;
+    }
+    let call_end = right.find('(').and_then(|o| matching_paren(right.as_bytes(), o))? + 1;
+    let call = &right[..call_end];
+    let inner = match cond {
+        Some(c) if !c.eq_ignore_ascii_case("TRUE") => format!("SELECT * FROM {} {} WHERE {}", call, lat_alias, c),
+        _ => format!("SELECT * FROM {} {}", call, lat_alias),
+    };
+    let from = if left {
+        format!("{} LEFT JOIN LATERAL ({}) {} ON TRUE", base, inner, lat_alias)
+    } else {
+        format!("{} CROSS JOIN LATERAL ({}) {}", base, inner, lat_alias)
+    };
+    let rw = format!("{}{}{}", &sql[..at], from, &sql[at + table_s.len()..]);
+    if std::env::var("FC_SRV_TRACE").is_ok() {
+        eprintln!("[srv] plan: implicit LATERAL call respelled {:?}", rw);
+    }
+    Some(rw)
+}
+
 fn splice_procedure_calls_text(sql: &str, table_s: &str, db: &Database) -> Option<String> {
     let (h, t) = (sql.as_ptr() as usize, table_s.as_ptr() as usize);
     if t < h || t + table_s.len() > h + sql.len() {
         return None;
+    }
+    if let Some(rw) = splice_lateral_call(sql, t - h, table_s, db) {
+        return Some(rw);
     }
     let base = t - h;
     let up = mask_literals(&table_s.to_ascii_uppercase());
@@ -61135,6 +61218,37 @@ fn parse_proc_args(text: &str) -> Option<Vec<Value>> {
 /// A literal the CAST itself would overflow is not taken - that is the
 /// CAST's own 22003, which an argument list of values cannot carry - and
 /// neither is any other target or operand.
+/// `CAST(NULL AS <type>)` as a call argument: a NULL, whatever the type
+/// (the parameter's own type decides the value it binds) - the spelling
+/// a LATERAL subquery's describe stand-in gives an outer column
+/// ([subst_lateral]), so `LATERAL (SELECT .. FROM P(S.ID))` plans.
+fn cast_null_arg(t: &str) -> bool {
+    // ...and that NULL in plain integer arithmetic, `CAST(NULL AS ..) - 1`
+    // (`GEN(S.ID - 1)`'s stand-in): NULL whichever side it stands on
+    let up0 = t.trim().to_ascii_uppercase();
+    if up0.starts_with("CAST") {
+        if let Some(close) = up0.find('(').and_then(|o| matching_paren(up0.as_bytes(), o)) {
+            let rest = up0[close + 1..].trim();
+            if !rest.is_empty() {
+                let op_ok = rest.starts_with(['+', '-', '*', '/']) && rest[1..].trim().parse::<i64>().is_ok();
+                return op_ok && cast_null_arg(&up0[..close + 1]);
+            }
+        }
+    } else if let Some(c) = up0.find("CAST") {
+        let lhs = up0[..c].trim();
+        if lhs.ends_with(['+', '-', '*', '/']) && lhs[..lhs.len() - 1].trim().parse::<i64>().is_ok() {
+            return cast_null_arg(&up0[c..]);
+        }
+        return false;
+    }
+    let up = t.to_ascii_uppercase();
+    let Some(inner) = up.strip_prefix("CAST").and_then(|r| r.trim_start().strip_prefix('(')).and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    let Some(as_at) = find_word(inner, "AS", 0) else { return false };
+    inner[..as_at].trim() == "NULL" && !inner[as_at + 2..].trim().is_empty()
+}
+
 fn cast_int_literal_arg(t: &str) -> Option<i64> {
     let up = t.to_ascii_uppercase();
     let inner = up.strip_prefix("CAST")?.trim_start().strip_prefix('(')?.strip_suffix(')')?;
@@ -61338,7 +61452,7 @@ fn parse_call_args(text: &str, allow_placeholder: bool) -> Option<Vec<Option<Val
                 Some(None)
             } else if t.eq_ignore_ascii_case("DEFAULT") {
                 Some(Some(default_arg_marker()))
-            } else if t.eq_ignore_ascii_case("NULL") {
+            } else if t.eq_ignore_ascii_case("NULL") || cast_null_arg(t) {
                 Some(Some(Value::Null))
             } else if let Ok(n) = t.parse::<i64>() {
                 Some(Some(Value::Int(n)))
@@ -67841,6 +67955,72 @@ fn materialise_bound_src(src: &mut RowSource, db: &Database, args: &[WireParam])
         }
         _ => false,
     }
+}
+
+/// A top-level [Plan::Lateral] whose subquery CALLS A SELECTABLE
+/// PROCEDURE over the outer row (`S1 S CROSS JOIN LATERAL (SELECT K FROM
+/// GEN(S.ID)) G`, or the implicit `S1 S JOIN GEN(S.ID) G ON ..` respelled
+/// so): the per-row plan is a procedure select, which runs only with the
+/// session ([materialise_procedures]) - [lateral_rows] has none and
+/// answered Unsupported. Measured on 2182, the engine answers each shape.
+/// None when the subquery reads no procedure (the ordinary path) or a
+/// step does not materialise.
+fn materialise_lateral_procs(
+    plan: &Plan,
+    database: &mut Option<Database>,
+    ctx: &SessionCtx,
+    args: &[WireParam],
+) -> Option<Plan> {
+    let Plan::Lateral {
+        base, base_width, outer_alias, outer_cols, outer_descs, subquery, left, lat_width, cols, filter, order_by,
+    } = plan
+    else {
+        return None;
+    };
+    let outer = base.rows(database.as_ref()?).ok()?;
+    let mut combined: Vec<Vec<Value>> = Vec::new();
+    let mut any_proc = false;
+    for orow in &outer {
+        let sub_sql = subst_lateral(subquery, outer_alias, outer_cols, outer_descs, Some(orow))?;
+        let mut ip: Vec<Option<Descriptor>> = Vec::new();
+        let mut iplan = plan_query_inner(&sub_sql, database, &mut ip)?;
+        if plan_has_procselect(&iplan) {
+            any_proc = true;
+            materialise_procedures(&mut iplan, database, ctx, args, None).ok()?;
+        } else if !any_proc {
+            // the first row reads no procedure: not this path's shape
+            return None;
+        }
+        let lat_rows = branch_rows_res(&iplan, database.as_ref()?, &[]).ok()?;
+        let mut prefix = orow.clone();
+        prefix.resize(*base_width, Value::Null);
+        if lat_rows.is_empty() {
+            if *left {
+                let mut r = prefix;
+                r.resize(base_width + lat_width, Value::Null);
+                combined.push(r);
+            }
+        } else {
+            for lr in lat_rows {
+                let mut r = prefix.clone();
+                r.extend(lr);
+                r.resize(base_width + lat_width, Value::Null);
+                combined.push(r);
+            }
+        }
+    }
+    let dbr = database.as_ref()?;
+    let pred = bind_filter_eval(filter, args).ok()?;
+    let rows = RowSource::Sort {
+        input: Box::new(RowSource::Filter { input: Box::new(RowSource::Rows(combined)), pred }),
+        keys: order_by.to_vec(),
+        rec: SortRecSpec::none(),
+    }
+    .rows(dbr)
+    .ok()?;
+    let rows: Vec<Vec<Value>> = rows.iter().map(|v| cols.iter().map(|c| c.value_of(v)).collect()).collect::<Result<_, _>>().ok()?;
+    let cols: Vec<ProjCol> = cols.iter().enumerate().map(|(i, c)| ProjCol { field_id: i, expr: None, ..c.clone() }).collect();
+    Some(Plan::Rows { cols, rows })
 }
 
 fn materialise_laterals(
@@ -149272,6 +149452,14 @@ fn after_auth(
                 // FIRST prepared happily and only died here.
                 if std::env::var("FC_SRV_TRACE").is_ok() {
                     eprintln!("[srv] fetch plan = {}", plan_kind(&plan));
+                }
+                // ...a LATERAL over a PROCEDURE CALL runs the call per
+                // outer row, which needs the session ([materialise_lateral_procs])
+                if want > 0 && matches!(&*plan, Plan::Lateral { .. }) {
+                    let ctx = SessionCtx { user, attach_id };
+                    if let Some(m) = materialise_lateral_procs(&plan, &mut database, &ctx, &bound_args) {
+                        plan = std::rc::Rc::new(m);
+                    }
                 }
                 if want > 0 && !matches!(&*plan, Plan::Rows { .. }) {
                     if let Some(m) = materialise_laterals(&plan, &database, &bound_args) {
