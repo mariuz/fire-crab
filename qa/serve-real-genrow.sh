@@ -337,7 +337,7 @@ done
 # whose eager slot-filling would give WRONG VALUES rather than an
 # outage: the engine bumps lazily in a CASE (an untaken branch does not
 # advance), per matching row in a WHERE, per compared row in an ORDER
-# BY, only for EMITTED rows under FIRST, and 19-bumps-for-5-rows
+# BY (a WHERE's draw is answered now, above), only for EMITTED rows under FIRST, and 19-bumps-for-5-rows
 # messily under GROUP BY, TWICE PER ROW under DISTINCT. `FIRST 2 NEXT
 # VALUE FOR SEQ` used to ANSWER here - every value NULL and the sequence
 # never moved; it answers right now (the FIRST / SKIP / ROWS checks
@@ -348,8 +348,13 @@ done
 # reach the key through the ProjCol and ANSWERED with wrong rows and a
 # diverged stored value before an adversarial pass caught them (the
 # sort ran over slots the advance had not filled).
-for st in "SELECT X FROM SRC WHERE NEXT VALUE FOR SEQ > 0" \
-          "SELECT X FROM SRC ORDER BY NEXT VALUE FOR SEQ" \
+# (a WHERE's draw is the evaluator's since 2026-12-17 - per scanned row,
+#  as the engine draws; compared on both sides, which keeps the twins in
+#  lockstep: qa/serve-real-genwhere.sh has the law)
+check "a WHERE draws per scanned row" \
+    "$(fc_rows 'SELECT X FROM SRC WHERE NEXT VALUE FOR SEQ > 0')" \
+    "$(en_rows 'SELECT X FROM SRC WHERE NEXT VALUE FOR SEQ > 0')"
+for st in "SELECT X FROM SRC ORDER BY NEXT VALUE FOR SEQ" \
           "SELECT NEXT VALUE FOR SEQ, X FROM SRC ORDER BY 1 DESC" \
           "SELECT NEXT VALUE FOR SEQ AS A, X FROM SRC ORDER BY A DESC" \
           "SELECT (NEXT VALUE FOR SEQ) + 0 AS A, X FROM SRC ORDER BY 1" \
