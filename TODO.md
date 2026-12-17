@@ -152,8 +152,9 @@ tests that met one:
 - [ ] A recursive CTE BESIDE another CTE (16 tests' first refusal): only the one-CTE WITH binds its
       accumulated rows; `plan_over_source` takes a single bound source. PARTLY DONE 2026-12-17: plain
       CTEs that name no CTE but the walk are spliced in as derived tables, a lone derived table over
-      the walk plans inside-out, an unused CTE warns. Left: the walk inside a JOINED derived table
-      (`FROM (SELECT N FROM R) S JOIN T`), two recursive CTEs, plain CTEs naming each other.
+      the walk plans inside-out, an unused CTE warns. A joined one too. Left: two derived tables over
+      the walk, or one beside the walk itself (two bound sources), two recursive CTEs, plain CTEs naming
+      each other.
 - [ ] DDL PRIVILEGES ARE RECORDED, NOT HONOURED: `GRANT CREATE TABLE TO U` writes the engine's
       RDB$USER_PRIVILEGES row but not the `SQL$TABLES` security class's ACL (so the ENGINE, opening the
       file, does not honour it) and this server checks no DDL privilege at all. A REVOKE of what was never

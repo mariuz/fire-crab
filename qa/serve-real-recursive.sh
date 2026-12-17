@@ -619,9 +619,21 @@ both "...the walk's own rows, in its order" \
      "WITH RECURSIVE C AS (SELECT ID, PARENT FROM TREE WHERE PARENT IS NULL
         UNION ALL SELECT T2.ID, T2.PARENT FROM TREE T2 JOIN C ON T2.PARENT = C.ID),
         S AS (SELECT ID FROM C) SELECT ID FROM S"
-gap "...joined to a table: the bound rows do not reach a joined side" \
+both "...joined to a table, the derived side first" \
      "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 5),
         S AS (SELECT N FROM C) SELECT S.N, T.ID FROM S JOIN TREE T ON T.ID = S.N ORDER BY 1"
+both "...LEFT JOINed from a table, filtered inside" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 5)
+      SELECT T.ID, S.N FROM TREE T LEFT JOIN (SELECT N FROM C WHERE N > 1) S ON T.ID = S.N ORDER BY 1"
+both "...a column list on the joined side, aggregated over the join" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 4),
+        S (K) AS (SELECT N * 2 FROM C) SELECT COUNT(*), SUM(T.ID) FROM TREE T JOIN S ON S.K = T.ID"
+gap "...beside the walk itself in the same FROM" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 3)
+      SELECT S.A, C.N FROM (SELECT N AS A FROM C) S JOIN C ON C.N = S.A"
+gap "...two derived tables over the walk" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 4)
+      SELECT S.N FROM (SELECT N FROM C) S JOIN (SELECT N FROM C) Q ON Q.N = S.N"
 
 engine_errs "a recursion that never terminates" \
      "WITH RECURSIVE C AS (SELECT 1 AS N FROM RDB\$DATABASE
@@ -638,8 +650,8 @@ engine_errs "UNION rather than UNION ALL" \
         UNION SELECT N+1 FROM C WHERE N < 3) SELECT N FROM C"
 
 rm -f "$A" "$B"
-if [ "$ran" -lt 87 ]; then
-    echo "DIFF only $ran checks ran (expected at least 87) - did one silently skip?"
+if [ "$ran" -lt 91 ]; then
+    echo "DIFF only $ran checks ran (expected at least 91) - did one silently skip?"
     fail=1
 fi
 exit $fail

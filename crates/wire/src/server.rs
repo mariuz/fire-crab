@@ -69338,13 +69338,96 @@ fn plan_query_inner_at_body(
                 // inner query is planned over them, materialised, and the
                 // outer planned over ITS rows under the alias. Measured on
                 // 2182: 10..50 and SUM 30, where this refused both.
+                // ...and the same derived table as one SIDE OF A JOIN: its
+                // materialised rows bind the way the walk's own do there
+                // (measured: `FROM (SELECT N FROM R) S JOIN T ON ..` is the
+                // engine's join over 1..5). Exactly one derived item reads
+                // the walk, and nothing else in the FROM names it.
                 let over_derived = split_query(&final_sql).and_then(|(_, t, ..)| {
-                    let (inner_sql, alias, declared) = parse_derived_table(t)?;
-                    if !from_names(inner_sql).iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                    let tb = t.as_bytes();
+                    let mut found: Option<(usize, usize)> = None;
+                    let mut depth = 0i32;
+                    let mut k = 0usize;
+                    while k < tb.len() {
+                        match tb[k] {
+                            b'\'' | b'"' => {
+                                k = quoted_span_end(tb, k);
+                                continue;
+                            }
+                            b'(' if depth == 0 => {
+                                let close = matching_paren(tb, k)?;
+                                // the alias (and its column list) that follows
+                                let mut e = close + 1;
+                                while e < tb.len() && tb[e].is_ascii_whitespace() {
+                                    e += 1;
+                                }
+                                if t[e..].len() >= 3 && t[e..e + 3].eq_ignore_ascii_case("AS ") {
+                                    e += 3;
+                                    while e < tb.len() && tb[e].is_ascii_whitespace() {
+                                        e += 1;
+                                    }
+                                }
+                                let a0 = e;
+                                while e < tb.len() && (tb[e].is_ascii_alphanumeric() || matches!(tb[e], b'_' | b'$')) {
+                                    e += 1;
+                                }
+                                let kw = matches!(
+                                    t[a0..e].to_ascii_uppercase().as_str(),
+                                    "JOIN" | "LEFT" | "RIGHT" | "FULL" | "INNER" | "CROSS" | "NATURAL" | "ON" | "USING"
+                                        | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "PLAN" | "ROWS" | "OFFSET" | "FETCH" | "UNION"
+                                );
+                                let inner_reads = from_names(&t[k + 1..close])
+                                    .iter()
+                                    .filter(|n| n.eq_ignore_ascii_case(name))
+                                    .count();
+                                if kw || e == a0 {
+                                    // an unnamed derived table: nothing to bind
+                                    // the materialised rows under
+                                    if inner_reads > 0 {
+                                        return None;
+                                    }
+                                    k = close + 1;
+                                    continue;
+                                }
+                                let mut f = e;
+                                while f < tb.len() && tb[f].is_ascii_whitespace() {
+                                    f += 1;
+                                }
+                                if tb.get(f) == Some(&b'(') {
+                                    e = matching_paren(tb, f)? + 1;
+                                }
+                                if inner_reads > 0 {
+                                    if found.is_some() {
+                                        return None;
+                                    }
+                                    found = Some((k, e));
+                                }
+                                // past the alias and its column list, which
+                                // is no derived table of its own
+                                k = e;
+                                continue;
+                            }
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    let (k, e) = found?;
+                    let (inner_sql, alias, declared) = parse_derived_table(&t[k..e])?;
+                    // the walk named nowhere else in the FROM
+                    let total = from_names(t).iter().filter(|n| n.eq_ignore_ascii_case(name)).count();
+                    let inside = from_names(inner_sql).iter().filter(|n| n.eq_ignore_ascii_case(name)).count();
+                    if total != inside {
                         return None;
                     }
                     let off = t.as_ptr() as usize - final_sql.as_ptr() as usize;
-                    let outer_sql = format!("{}{}{}", &final_sql[..off], render_canon_ref(&alias), &final_sql[off + t.len()..]);
+                    let outer_sql = format!(
+                        "{}{}{}",
+                        &final_sql[..off + k],
+                        render_canon_ref(&alias),
+                        &final_sql[off + e..]
+                    );
                     Some((inner_sql.to_string(), alias, declared, outer_sql))
                 });
                 let plan = if let Some((inner_sql, alias, declared, outer_sql)) = over_derived {
@@ -69374,12 +69457,14 @@ fn plan_query_inner_at_body(
                     // reach: refused, never the 42S02 the engine does not
                     // raise (it answers `FROM (SELECT N FROM R) S JOIN T`)
                     let unreached = split_query(&final_sql).is_some_and(|(_, t, ..)| {
-                        from_names(t).iter().any(|n| n.eq_ignore_ascii_case(name))
-                            && !parse_from(t).is_some_and(|(from, join)| {
-                                std::iter::once(&from)
-                                    .chain(join.iter().map(|(_, r, _, _)| r))
-                                    .any(|tr| tr.schema.is_none() && tr.table.eq_ignore_ascii_case(name))
-                            })
+                        let total = from_names(t).iter().filter(|n| n.eq_ignore_ascii_case(name)).count();
+                        let top = parse_from(t).map_or(0, |(from, join)| {
+                            std::iter::once(&from)
+                                .chain(join.iter().map(|(_, r, _, _)| r))
+                                .filter(|tr| tr.schema.is_none() && tr.table.eq_ignore_ascii_case(name))
+                                .count()
+                        });
+                        total > top
                     });
                     if unreached {
                         return Some({ if trace { eprintln!("[srv] recursive CTE refused: the walk is read inside a joined derived table"); } Plan::Refused });

@@ -54,7 +54,10 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   GROUP BY inside and FIRST/SKIP outside, all the engine's
   (`qa/serve-real-recursive.sh`, 5 cells; `qa/serve-real-qshape.sh` 15,
   four refusals promoted). Such a derived table as one SIDE of a join
-  stays refused: it would have been the 42S02 the engine does not raise.
+  binds the same way, the walk's own place in a join: joined, LEFT JOINed
+  from a table, a column list aggregated over the join (3 cells). Two
+  derived tables over the walk, or one beside the walk itself, refuse
+  (2 recorded gaps): they had been the 42S02 the engine does not raise.
 - **RECURSIVE AFTER A COMMA IS THE PARSER'S -104.** `WITH X AS (..),
   RECURSIVE R AS (..)` answered a bare 42000; the engine's grammar takes
   RECURSIVE only after WITH (Token unknown at the word, column measured).
