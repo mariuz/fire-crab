@@ -32,7 +32,7 @@ jobs:
       cancel-in-progress: false
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -54,8 +54,22 @@ jobs:
           # of one name, and the deployment refuses to choose
           name: github-pages-${{ inputs.name }}
           path: ${{ runner.temp }}/site
+      # The deployment looks the artifact up by name in the run's list,
+      # which can lag the upload by a moment: nightly 50009917020 asked
+      # 0.3 s after the upload, found the run's 3 other artifacts and
+      # "No artifacts named github-pages-full". So a failed first try
+      # waits and tries once more; only that second failure fails the job.
       - uses: actions/deploy-pages@v4
         if: steps.build.outputs.built == '1'
         id: deploy
+        continue-on-error: true
+        with:
+          artifact_name: github-pages-${{ inputs.name }}
+      - name: Let the artifact list catch up
+        if: steps.build.outputs.built == '1' && steps.deploy.outcome == 'failure'
+        run: sleep 20
+      - uses: actions/deploy-pages@v4
+        if: steps.build.outputs.built == '1' && steps.deploy.outcome == 'failure'
+        id: deploy2
         with:
           artifact_name: github-pages-${{ inputs.name }}
