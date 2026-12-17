@@ -63,6 +63,13 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A TEXT TYPE WITHOUT A LENGTH.** `VARCHAR`, `CHAR VARYING`, `CHARACTER
+  VARYING`, `NCHAR VARYING` and `NATIONAL CHAR VARYING` written without a
+  length are 255 characters, as on the engine, in a domain, a table
+  column and a CAST; `CAST(.. AS CHAR)` is CHAR(1). Before, all were
+  refused. An unsized `VARCHAR` domain had answered *Token unknown*
+  since the CREATE DOMAIN check earlier the same day; a built-in type
+  word is now never that error (`qa/serve-real-unsized.sh`, new).
 - **A UNION ALL BRANCH OVER A DERIVED TABLE DELIVERS THE ROWS BEFORE A
   RAISER.** The branch's record source materialises, and its projection
   now runs per row as each is delivered, as the engine's does.

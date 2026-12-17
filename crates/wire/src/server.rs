@@ -26013,6 +26013,38 @@ fn collation_name_id(charset: u8, name: &str) -> Option<u8> {
     })
 }
 
+/// A VARYING TEXT TYPE WRITTEN WITHOUT A LENGTH is 255 characters on the
+/// engine (measured on 2182: `VARCHAR`, `CHAR VARYING`, `CHARACTER
+/// VARYING`, `NCHAR VARYING`, `NATIONAL CHAR VARYING` - RDB$CHARACTER_LENGTH
+/// 255, in a domain, a table column and a CAST alike). Spelled out as
+/// `(255)` after the type words, at the head of `ty` only; anything else
+/// is returned as written.
+fn size_unsized_varying(ty: &str) -> String {
+    let up = ty.to_ascii_uppercase();
+    let words: Vec<&str> = up.split_whitespace().take(4).collect();
+    let n = match words.as_slice() {
+        ["NATIONAL", "CHAR" | "CHARACTER", "VARYING", ..] => 3,
+        ["CHAR" | "CHARACTER" | "NCHAR", "VARYING", ..] => 2,
+        ["VARCHAR", ..] => 1,
+        _ => return ty.to_string(),
+    };
+    // the byte offset just past the n-th word
+    let mut end = 0usize;
+    for _ in 0..n {
+        let rest = &up[end..];
+        let skip = rest.len() - rest.trim_start().len();
+        let w = rest.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+        end += skip + w.len();
+    }
+    // `VARCHAR(10)` / `VARYING (10)` already carry one; a word glued to the
+    // type (`VARCHARX`) is no type at all
+    let after = up[end..].trim_start();
+    if after.starts_with('(') || words[n - 1].len() != up[..end].split_whitespace().last().unwrap_or("").len() {
+        return ty.to_string();
+    }
+    format!("{}(255){}", &ty[..end], &ty[end..])
+}
+
 fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option<(String, bool)>)> {
     use fire_crab_ods::format::dtype;
     let item = item.trim();
@@ -26020,7 +26052,8 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     // name, blank and all, and `"a"` is stored as `a` beside A
     let (name_c, name_end) = scan_canon_ref(item, 0, 1, false)?;
     let name: &str = name_c.as_str();
-    let ty_orig = item[name_end..].trim_start();
+    let sized = size_unsized_varying(item[name_end..].trim_start());
+    let ty_orig = sized.as_str();
     if ty_orig.is_empty() {
         return None;
     }
@@ -36799,7 +36832,14 @@ fn plan_create_domain(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     // CREATED a domain with RDB$FIELD_TYPE 0 from it.
     if col.domain.is_some() {
         let w = tail.split(|c: char| c.is_whitespace() || c == '(' || c == ';').next().unwrap_or("");
-        if w.is_empty() || w.starts_with('"') || w.eq_ignore_ascii_case("TYPE") {
+        // a TYPE WORD this parser did not take is a refusal of this
+        // server's, never the engine's syntax error
+        const TYPE_WORDS: &[&str] = &[
+            "SMALLINT", "INTEGER", "INT", "BIGINT", "INT128", "FLOAT", "DOUBLE", "REAL", "DECIMAL", "NUMERIC", "DEC",
+            "DECFLOAT", "DATE", "TIME", "TIMESTAMP", "CHAR", "CHARACTER", "VARCHAR", "NCHAR", "NATIONAL", "BLOB",
+            "BOOLEAN", "BINARY", "VARBINARY", "LONG",
+        ];
+        if w.is_empty() || w.starts_with('"') || w.eq_ignore_ascii_case("TYPE") || TYPE_WORDS.iter().any(|t| t.eq_ignore_ascii_case(w)) {
             return Some((Plan::Refused, Vec::new()));
         }
         let Some((line, col_no)) = text_line_col(sql, &tail[..w.len()]) else {
@@ -96912,28 +96952,47 @@ fn parse_cast_target(b: &[char], pos: &mut usize) -> Option<CastTarget> {
     // OCTETS (parse.y: binary_character_type), with no set or collation
     // of their own to write
     let binary = matches!(ku.as_str(), "BINARY" | "VARBINARY");
-    let pad = match ku.as_str() {
+    let mut pad = match ku.as_str() {
         "VARCHAR" | "VARBINARY" => false,
         "CHAR" | "CHARACTER" | "BINARY" => true,
         _ => return None,
     };
-    // a required (n) width
-    skip_ws(b, pos);
-    if b.get(*pos) != Some(&'(') {
-        return None;
+    // `CHAR VARYING` / `CHARACTER VARYING` is VARCHAR
+    if matches!(ku.as_str(), "CHAR" | "CHARACTER") {
+        let mut p = *pos;
+        skip_ws(b, &mut p);
+        if word_is(b, p, "VARYING") {
+            *pos = p + "VARYING".len();
+            pad = false;
+        }
     }
-    *pos += 1;
+    // a (n) width - required, except that a VARYING TEXT type written
+    // without one is 255 characters (measured on 2182: `CAST('abc' AS
+    // CHAR VARYING)` answers, and a domain or column so spelled stores
+    // RDB$CHARACTER_LENGTH 255 - [size_unsized_varying])
     skip_ws(b, pos);
-    let ds = *pos;
-    while *pos < b.len() && b[*pos].is_ascii_digit() {
+    // ...and a fixed CHAR without one is CHAR(1) (measured: `CAST('abc'
+    // AS CHAR)` is 22001 *expected length 1, actual 3*)
+    let len: usize = if b.get(*pos) != Some(&'(') {
+        if binary {
+            return None;
+        }
+        if pad { 1 } else { 255 }
+    } else {
         *pos += 1;
-    }
-    let len: usize = b[ds..*pos].iter().collect::<String>().parse().ok()?;
-    skip_ws(b, pos);
-    if b.get(*pos) != Some(&')') {
-        return None;
-    }
-    *pos += 1;
+        skip_ws(b, pos);
+        let ds = *pos;
+        while *pos < b.len() && b[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        let len: usize = b[ds..*pos].iter().collect::<String>().parse().ok()?;
+        skip_ws(b, pos);
+        if b.get(*pos) != Some(&')') {
+            return None;
+        }
+        *pos += 1;
+        len
+    };
     if binary {
         if len == 0 || len > 32767 || len > if pad { 32767 } else { 32765 } {
             return None;
