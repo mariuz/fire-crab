@@ -181,7 +181,9 @@ tests that met one:
       everything that reads the view after.
 - [ ] `CREATE COLLATION` with attributes (`'NUMERIC-SORT=1'`, `'LOCALE=..'`, 25) and a USER collation in a
       column's or domain's COLLATE (12): needs the comparison to honour a catalog collation.
-- [ ] `INSERT INTO t SELECT ..` shapes refused (17); `SELECT 'point' msg, p.* FROM proc` (9).
+- [ ] `INSERT INTO t SELECT ..` shapes refused (17): WITH / WITH RECURSIVE before the SELECT, a selectable
+      procedure source and an unknown table's -204 answer since 2026-12-17 (`qa/serve-real-insertsrc.sh`);
+      re-measure what is left. `SELECT 'point' msg, p.* FROM proc` (9).
 - [ ] DDL privileges: `GRANT CREATE TABLE / ALTER ANY .. / DROP ANY ..` (~50), `CREATE OR ALTER MAPPING`.
 - [ ] `ALTER DATABASE ENCRYPT`, `.. SET LINGER`; `CREATE LOCAL TEMPORARY TABLE`; `SET BIND OF`;
       `ALTER CHARACTER SET`; `COMMENT ON PARAMETER`; `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and

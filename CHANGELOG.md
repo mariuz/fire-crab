@@ -63,6 +63,18 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **THE SOURCES AN `INSERT .. SELECT` READS.**
+  - `INSERT INTO t WITH <ctes> SELECT ..` (WITH RECURSIVE too) answers;
+    the head split had found the CTE's SELECT first and refused it.
+  - A selectable procedure as the source inserts its rows. Its body runs
+    first, as a SELECT's does (`materialise_procedures` in
+    `insert_select`), and a body that raises answers its own vector.
+  - An unknown table in the source is the engine's -204 placed in the
+    WHOLE statement (`STMT_OUTER`; the source alone gave column 22 where
+    the engine says 37). One in a subquery or a CTE is the same -204,
+    where it had been a bare 42000.
+  - `qa/serve-real-insertsrc.sh`, new, 9 cells plus gfix; the previous
+    binary differs in eight.
 - **A FAILED CREATE TABLE LEAVES SPENT WHAT THE ENGINE'S DID.** The
   engine works the clauses in text order (`CreateRelationNode::execute`).
   Each column stores its domain, its identity sequence and its row, then

@@ -22343,7 +22343,7 @@ fn text_line_col(hay: &str, part: &str) -> Option<(i64, i64)> {
     // (`SELECT X FROM (SELECT ID AS X FROM NOSUCHTAB) D`, measured on
     // 2182). Rewritten text is never inside that buffer and keeps the
     // slice-relative answer the callers already treat as theirs.
-    if let Some(r) = STMT_TEXT.with(|t| {
+    let placed = |t: &std::cell::RefCell<Option<(usize, String)>>| {
         let t = t.borrow();
         let (o, full) = t.as_ref()?;
         if p >= *o && p + part.len() <= *o + full.len() {
@@ -22351,7 +22351,8 @@ fn text_line_col(hay: &str, part: &str) -> Option<(i64, i64)> {
         } else {
             None
         }
-    }) {
+    };
+    if let Some(r) = STMT_OUTER.with(placed).or_else(|| STMT_TEXT.with(placed)) {
         return Some(r);
     }
     let at = p - h;
@@ -39823,8 +39824,38 @@ fn plan_insert_select(
             .collect();
         PENDING_ITEM_FOLDS.with(|p| *p.borrow_mut() = Some(folds));
     }
+    // positions in the source are the whole statement's ([STMT_OUTER])
+    // - only at the top: a body's statement is already placed by the
+    // text [STMT_TEXT] holds
+    let top = STMT_TEXT.with(|t| t.borrow().is_none());
+    let outer_set = top && STMT_OUTER.with(|t| {
+        let mut t = t.borrow_mut();
+        if t.is_none() {
+            *t = Some((s.as_ptr() as usize, s.to_string()));
+            true
+        } else {
+            false
+        }
+    });
     let src = plan_query_inner(s[sel..].trim(), db, &mut sink);
+    if outer_set {
+        STMT_OUTER.with(|t| *t.borrow_mut() = None);
+    }
     PENDING_ITEM_FOLDS.with(|p| p.borrow_mut().take());
+    // A GENERIC REFUSAL OVER A SOURCE THAT NAMES AN UNKNOWN RELATION -
+    // in a subquery, a CTE, a derived table - is the engine's -204 at
+    // that name, placed in the whole statement (measured: `INSERT INTO T3
+    // SELECT ID, (SELECT COUNT(*) FROM NOSUCH2) FROM S1` is column 49);
+    // the same upgrade a bare SELECT's refusal gets
+    if matches!(src, None | Some(Plan::Refused)) {
+        if let Some((start, len, quoted)) = first_unknown_relation(s, dbr) {
+            let part = &s[start..start + len];
+            if let Some((line, col)) = text_line_col(s, part) {
+                let name = if quoted { format!("\"{}\"", part) } else { format!("\"{}\"", part.to_ascii_uppercase()) };
+                return Some((Plan::RefusedEval(EvalErr::TableUnknown { name, line, col }), Vec::new()));
+            }
+        }
+    }
     let src = src?;
     // A SOURCE THE PLANNER REFUSED refuses the INSERT at prepare too. A
     // derived-table source whose outer clauses do not resolve comes back
@@ -39926,8 +39957,17 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
             return planned;
         }
     }
-    // `INSERT ... SELECT` instead of `INSERT ... VALUES`
-    if let Some(sel) = find_word(&masked, "SELECT", into + "INTO".len()) {
+    // `INSERT ... SELECT` instead of `INSERT ... VALUES` - or `INSERT ..
+    // WITH <ctes> SELECT`, whose source starts at the WITH (measured: it
+    // answers on the engine; the first SELECT found was the CTE's, and
+    // the head split refused the statement)
+    let sel_kw = find_word(&masked, "SELECT", into + "INTO".len()).map(|sel| {
+        match find_word(&masked, "WITH", into + "INTO".len()) {
+            Some(w) if w < sel && split_insert_head(s[into + "INTO".len()..w].trim()).is_some() => w,
+            _ => sel,
+        }
+    });
+    if let Some(sel) = sel_kw {
         let vals = find_word(&masked, "VALUES", into + "INTO".len());
         if vals.is_none_or(|v| sel < v) {
             // the source query's FIRST/SKIP beside ROWS is the engine's
@@ -89674,6 +89714,13 @@ thread_local! {
     /// the buffer it came from, so a position measured on a borrowed
     /// slice of it can be placed in the whole ([text_line_col])
     static STMT_TEXT: std::cell::RefCell<Option<(usize, String)>> = std::cell::RefCell::new(None);
+    /// The text a statement's position is counted in when that is WIDER
+    /// than [STMT_TEXT]'s: an `INSERT .. SELECT` plans its source as the
+    /// outermost query (its lints are the source's), yet the engine
+    /// places an unknown table in the source by the whole INSERT
+    /// (measured: `INSERT INTO T3 SELECT X, X * 2 FROM P1` is column 37,
+    /// where the source alone says 22). Read by [text_line_col] only.
+    static STMT_OUTER: std::cell::RefCell<Option<(usize, String)>> = const { std::cell::RefCell::new(None) };
     /// the CTEs the statement being prepared declares and never reads:
     /// the engine answers the rows AND posts one "CTE is not used"
     /// warning per name in the prepare's status vector. Cleared with
@@ -128073,6 +128120,22 @@ fn insert_select(
     ctx: &SessionCtx,
     mut affected: Option<&mut Affected>,
 ) -> Result<i32, ExecErr> {
+    // A SELECTABLE PROCEDURE IN THE SOURCE runs first, as a SELECT's
+    // does in op_execute ([materialise_procedures]): its body needs the
+    // database mutably and the session, which the row walk below does not
+    // hold (measured: `INSERT INTO T3 SELECT X, X * 2 FROM P1` inserts
+    // P1's rows on the engine; here it failed at execute)
+    let mut materialised = src.clone();
+    let (src, from_proc) = match materialise_procedures(&mut materialised, database, ctx, args, None) {
+        Ok(true) => (&materialised, true),
+        Ok(false) => (src, false),
+        Err(e) => {
+            return Err(match e.status {
+                Some(ev) => ExecErr::Eval(ev),
+                None => ExecErr::Text(e.text),
+            })
+        }
+    };
     let rows = {
         let db = database.as_ref().ok_or("no database attached")?;
         // `args` reaches the source now: a WHERE-clause `?` binds here
@@ -128086,8 +128149,14 @@ fn insert_select(
         } else {
             src
         };
-        branch_rows(src, db, args)
-            .ok_or("the SELECT feeding this INSERT is not one this server can run")?
+        // a body that RAISED is its own answer (the 22012 of a divide
+        // after a row - measured: the engine inserts nothing and answers
+        // the raise)
+        match branch_rows_res(src, db, args) {
+            Ok(rows) => rows,
+            Err(e) if from_proc && !matches!(e, EvalErr::Unsupported) => return Err(ExecErr::Eval(e)),
+            Err(_) => return Err("the SELECT feeding this INSERT is not one this server can run".into()),
+        }
     };
 
     // ALL-OR-NOTHING, AND ITS OWN TRANSACTION FOR IT: this statement
