@@ -122,12 +122,14 @@ both "1b a FOREIGN KEY to a new key"           "CREATE TABLE P (K INTEGER NOT NU
 # the key (recorded as a bare Dynamic SQL Error until 2026-10-04 -
 # serve-real-keydup.sh)
 both "1b a duplicate over the row: the UNIQUE fails, nothing stays" "INSERT INTO T VALUES (1); COMMIT; ALTER TABLE T ADD Z INTEGER, ADD CONSTRAINT U9 UNIQUE (ID); COMMIT; $KEYS"
-echo "--- 4 a DROP beside an ADD; RECORDED - a CHECK or a COMPUTED column over a column added beside it"
+echo "--- 4 a DROP beside an ADD; a CHECK or a COMPUTED column over a column added beside it"
 # (answered since 2026-12-17: each clause in order, one format -
 # qa/serve-real-altermix.sh has the mixes)
 both "4 DROP beside ADD"                     "ALTER TABLE T ADD H INTEGER, DROP ID;"
-recorded "4 a CHECK over a column added beside it" "ALTER TABLE T ADD H INTEGER, ADD CONSTRAINT CK5 CHECK (H > 0);"
-recorded "4 a COMPUTED column over one added beside it" "ALTER TABLE T ADD K INTEGER, ADD L COMPUTED BY (K + 1);"
+# (a clause over a column an earlier one adds plans when it runs, since
+# 2026-12-17)
+both "4 a CHECK over a column added beside it" "ALTER TABLE T ADD H INTEGER, ADD CONSTRAINT CK5 CHECK (H > 0);"
+both "4 a COMPUTED column over one added beside it" "ALTER TABLE T ADD K INTEGER, ADD L COMPUTED BY (K + 1); INSERT INTO T (ID, K) VALUES (5, 41);"
 
 echo "--- 5 a SIBLING transaction's snapshot keeps the catalog row it reads"
 # isql (AUTODDL ON) runs each DDL statement in a transaction of its own

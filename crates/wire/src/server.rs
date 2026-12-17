@@ -11442,6 +11442,11 @@ AlterDomainRename {
         table: String,
         steps: Vec<Plan>,
     },
+    /// a step of [Plan::AlterTableSeq] that names a column an EARLIER
+    /// clause of the statement adds: planned when it runs, against the
+    /// image the steps before it made (a CHECK or a COMPUTED BY over the
+    /// new column, an ALTER of it)
+    AlterTableLate { sql: String },
     /// the closing step of [Plan::AlterTableSeq]: the versions past `base`
     /// become `base + 1` ([fire_crab_ods::ddl::squash_formats])
     AlterTableSquash {
@@ -36644,19 +36649,45 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
     let mut cons = Vec::new();
     let mut cons_text: Vec<String> = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
     for c in cuts.iter().copied().chain(std::iter::once(s.len())) {
         let part = s[from..c].trim();
         from = c + 1;
         let part_up = mask_literals(&part.to_ascii_uppercase());
         let one = format!("{} {}", head, part);
-        let (plan, _) = plan_alter_table_add(&one, db)
-            .or_else(|| plan_alter_table_drop(&one))
-            .or_else(|| plan_alter_table_alter_type(&one))
-            .or_else(|| plan_alter_column_null(&one))
-            .or_else(|| plan_alter_column_default(&one))
-            .or_else(|| plan_alter_column_position(&one))
-            .or_else(|| plan_alter_column_rename(&one))?;
+        // a clause over a column an EARLIER clause adds plans when it
+        // runs (measured: `ADD H, ADD CONSTRAINT CK5 CHECK (H > 0)` and
+        // `ADD K, ADD L COMPUTED BY (K + 1)` answer on the engine); one
+        // that names no such column must plan now, so a misspelt clause
+        // is still refused at prepare
+        let names_added = added.iter().any(|a: &String| find_word(&part_up, a, 0).is_some_and(|k| k > 0));
+        let planned = plan_alter_table_clause(&one, db)
+            .filter(|(p, _)| !(names_added && matches!(p, Plan::RefusedEval(_) | Plan::Refused)));
+        let plan = match planned {
+            Some((Plan::AlterTableAdd { col, .. }, _)) if names_added && col.computed.is_some() => {
+                Plan::AlterTableLate { sql: one }
+            }
+            Some((p, _)) => p,
+            None if names_added => {
+                if find_word(&part_up, "CONSTRAINT", 0).is_some()
+                    || find_word(&part_up, "CHECK", 0).is_some()
+                    || find_word(&part_up, "UNIQUE", 0).is_some()
+                    || find_word(&part_up, "FOREIGN", 0).is_some()
+                    || find_word(&part_up, "PRIMARY", 0).is_some()
+                {
+                    cons_text.push(part_up.clone());
+                    cons.push(Plan::AlterTableLate { sql: one });
+                    continue;
+                }
+                Plan::AlterTableLate { sql: one }
+            }
+            None => return None,
+        };
+        if let Plan::AlterTableAdd { col, .. } = &plan {
+            added.push(col.name.trim().to_ascii_uppercase());
+        }
         match plan {
+            Plan::AlterTableLate { .. } => cols.push(plan),
             Plan::AlterTableAddKey { .. }
             | Plan::AlterTableAddFk { .. }
             | Plan::AlterTableAddCheck { .. }
@@ -36691,6 +36722,18 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
     }
     cols.extend(cons);
     Some((Plan::AlterTableSeq { table, steps: cols }, Vec::new()))
+}
+
+/// One clause of an ALTER TABLE, as its own single-clause statement - the
+/// planners [plan_alter_table_mixed] composes.
+fn plan_alter_table_clause(one: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    plan_alter_table_add(one, db)
+        .or_else(|| plan_alter_table_drop(one))
+        .or_else(|| plan_alter_table_alter_type(one))
+        .or_else(|| plan_alter_column_null(one))
+        .or_else(|| plan_alter_column_default(one))
+        .or_else(|| plan_alter_column_position(one))
+        .or_else(|| plan_alter_column_rename(one))
 }
 
 fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
@@ -45302,6 +45345,34 @@ fn execute_dml_collecting_inner(
         let squash = base.map(|base| Plan::AlterTableSquash { table: table.clone(), base });
         SEQ_FAILED_STEP.with(|c| c.borrow_mut().take());
         for step in steps.iter().chain(squash.as_ref()) {
+            let late;
+            let step = match step {
+                Plan::AlterTableLate { sql } => {
+                    late = plan_alter_table_clause(sql, database).map(|(p, _)| p);
+                    match &late {
+                        Some(p) if !matches!(p, Plan::Refused | Plan::RefusedEval(_)) => p,
+                        other => {
+                            let e: ExecErr = match other {
+                                Some(Plan::RefusedEval(e)) => ExecErr::Eval(e.clone()),
+                                _ => ExecErr::Text("an ALTER TABLE clause outside this server's surface".into()),
+                            };
+                            if let (Some(img), Some(db)) = (before, database.as_mut()) {
+                                db.shared.publish_image(img);
+                                if let Some((a, win)) = marks {
+                                    db.ddl_deferred.truncate(a);
+                                    if let (Some((r, d)), Some(w)) = (win, db.windows.last_mut()) {
+                                        w.residue.truncate(r);
+                                        w.deferred.truncate(d);
+                                    }
+                                }
+                                db.invalidate_meta();
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                s => s,
+            };
             if let Err(e) = execute_dml_collecting(step, database, args, ctx, affected.as_deref_mut()) {
                 SEQ_FAILED_STEP.with(|c| *c.borrow_mut() = Some(step.clone()));
                 if let (Some(img), Some(db)) = (before, database.as_mut()) {
@@ -46099,6 +46170,7 @@ fn execute_dml_collecting_inner(
             (0, 0, 0)
         }
         Plan::AlterTableSeq { .. } => unreachable!("run step by step before the working copy"),
+        Plan::AlterTableLate { .. } => unreachable!("planned by the sequence that holds it"),
         Plan::AlterTableDropConstraint { table, constraint } => {
             fire_crab_ods::ddl::alter_table_drop_constraint(
                 &mut work, db.page_size, table, constraint,
@@ -83102,7 +83174,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
-        | Plan::AlterTableSeq { .. } | Plan::AlterTableSquash { .. }
+        | Plan::AlterTableSeq { .. } | Plan::AlterTableSquash { .. } | Plan::AlterTableLate { .. }
         | Plan::AlterTableAddKey { .. } | Plan::AlterTableAddCheck { .. } | Plan::CreateTrigger { .. } | Plan::AlterTableDropConstraint { .. }
         | Plan::AlterTableDrop { .. }
         | Plan::AlterColumnType { .. } | Plan::AlterColumnNull { .. } | Plan::AlterColumnDefault { .. } | Plan::AlterColumnRestart { .. } | Plan::AlterColumnGenerated { .. } | Plan::AlterColumnDropIdentity { .. } | Plan::AlterColumnPosition { .. } | Plan::AlterColumnRename { .. } | Plan::AlterColumnIdentity { .. } => {
@@ -83230,7 +83302,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
-        | Plan::AlterTableSeq { .. } | Plan::AlterTableSquash { .. }
+        | Plan::AlterTableSeq { .. } | Plan::AlterTableSquash { .. } | Plan::AlterTableLate { .. }
         | Plan::AlterTableAddKey { .. } | Plan::AlterTableAddCheck { .. } | Plan::CreateTrigger { .. } | Plan::AlterTableDropConstraint { .. }
         | Plan::AlterTableDrop { .. }
         | Plan::AlterColumnType { .. } | Plan::AlterColumnNull { .. } | Plan::AlterColumnDefault { .. } | Plan::AlterColumnRestart { .. } | Plan::AlterColumnGenerated { .. } | Plan::AlterColumnDropIdentity { .. } | Plan::AlterColumnPosition { .. } | Plan::AlterColumnRename { .. } | Plan::AlterColumnIdentity { .. } => 5,
@@ -87549,7 +87621,7 @@ fn emit_rows_inner(
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
-        | Plan::AlterTableSeq { .. } | Plan::AlterTableSquash { .. }
+        | Plan::AlterTableSeq { .. } | Plan::AlterTableSquash { .. } | Plan::AlterTableLate { .. }
         | Plan::AlterTableAddKey { .. } | Plan::AlterTableAddCheck { .. } | Plan::CreateTrigger { .. } | Plan::AlterTableDropConstraint { .. }
         | Plan::AlterTableDrop { .. }
         | Plan::AlterColumnType { .. } | Plan::AlterColumnNull { .. } | Plan::AlterColumnDefault { .. } | Plan::AlterColumnRestart { .. } | Plan::AlterColumnGenerated { .. } | Plan::AlterColumnDropIdentity { .. } | Plan::AlterColumnPosition { .. } | Plan::AlterColumnRename { .. } | Plan::AlterColumnIdentity { .. }
@@ -145964,6 +146036,7 @@ fn after_auth(
                         | Plan::AlterTableAddMany { .. }
                         | Plan::AlterTableSeq { .. }
                         | Plan::AlterTableSquash { .. }
+                        | Plan::AlterTableLate { .. }
                         | Plan::AlterTableAddFk { .. }
                         | Plan::AlterTableAddKey { .. }
                         | Plan::AlterTableAddCheck { .. }

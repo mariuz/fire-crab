@@ -77,7 +77,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   `RDB$RELATIONS.RDB$FORMAT` patched). A constraint naming a column the
   same statement drops is the engine's error and refuses here
   (`qa/serve-real-altermix.sh`, 15 cells and gfix;
-  `qa/serve-real-altermulti.sh` 4 promoted).
+  `qa/serve-real-altermulti.sh` 4 promoted). A clause over a column an
+  EARLIER clause adds - `ADD H, ADD CONSTRAINT CK5 CHECK (H > 0)`, `ADD
+  K, ADD L COMPUTED BY (K + 1)` - is planned when it runs, against the
+  image the steps before it made (`Plan::AlterTableLate`; altermulti 4,
+  two recorded refusals promoted, catalog and gfix compared).
 - **A CHARACTER A COLUMN'S SET CANNOT HOLD IS THE ENGINE'S 22018.** 'Ā' or
   '₹' into a WIN1252 column, Cyrillic into ISO8859_2, 'Ω' into KOI8R: the
   engine raises *Cannot transliterate character between character sets*
