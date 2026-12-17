@@ -52787,6 +52787,9 @@ fn plan_lateral(
         return None;
     }
     let null_sub = subst_lateral(&sub, &outer_alias, &columns, &outer_descs, None)?;
+    // the describe plans the subquery as a derived table of a join, which
+    // the planner's UNLIST respelling does not reach: done here
+    let null_sub = rewrite_unlist(&null_sub, db_all).map(|(r, _)| r).unwrap_or(null_sub);
     let describe_from = format!("{} , ({}) {}", base_s, null_sub, lat_alias);
     let (from, join) = parse_from(&describe_from)?;
     let planned = plan_join(
@@ -70899,6 +70902,183 @@ fn plan_query_inner_at(
     }
 }
 
+/// `UNLIST(<text> [, <separator>] [RETURNING <type>]) [AS] <alias>
+/// [(<column>)]` in a FROM: Firebird 6's table-valued function, one row
+/// per item of the text split at the separator. Measured on 2182:
+/// - the separator defaults to `,`; an EMPTY item is skipped (`'a,b,,c,'`
+///   is a, b, c); an empty separator yields the whole text as one item;
+///   a NULL or empty text yields no row;
+/// - the column is VARCHAR(32) unless RETURNING names a type, each item
+///   CAST to it (`RETURNING INT` over `'1,x'` answers the header, then
+///   22018 for "x"); described NOT NULL;
+/// - the column is named by the alias list, else UNLIST.
+///
+/// With its arguments evaluable on their own (literals, or the literals a
+/// per-row LATERAL re-plan has spliced in), the call is respelled as the
+/// derived table of those rows: `(SELECT CAST('a' AS <type>) AS "<col>"
+/// FROM RDB$DATABASE UNION ALL ..) <alias>`. Arguments naming another
+/// stream stand as written and refuse. None where nothing was respelled.
+fn rewrite_unlist(sql: &str, db: &Option<Database>) -> Option<(String, Option<String>)> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let k = find_word(&up, "UNLIST", 0)?;
+    let b = sql.as_bytes();
+    let mut o = k + "UNLIST".len();
+    while o < b.len() && b[o].is_ascii_whitespace() {
+        o += 1;
+    }
+    if b.get(o) != Some(&b'(') {
+        return None;
+    }
+    // FROM / a comma / JOIN before it: the table function, not a name
+    let before = up[..k].trim_end();
+    if !(before.ends_with("FROM") || before.ends_with(',') || before.ends_with("JOIN")) {
+        return None;
+    }
+    let close = matching_paren(b, o)?;
+    let inner = &sql[o + 1..close];
+    let inner_up = &up[o + 1..close];
+    let (args_s, ty) = match find_word_depth0(inner_up, "RETURNING", 0) {
+        Some(r) => (&inner[..r], inner[r + "RETURNING".len()..].trim().to_string()),
+        None => (inner, "VARCHAR(32)".to_string()),
+    };
+    if ty.is_empty() || ty.contains('?') || args_s.contains('?') {
+        return None;
+    }
+    let args = split_top_level_commas(args_s);
+    let (text_e, sep_e) = match args.as_slice() {
+        [t] => (t.trim(), "','"),
+        [t, sp] => (t.trim(), sp.trim()),
+        _ => return None,
+    };
+    // the arguments' values, through the planner
+    let probe = format!(
+        "SELECT CAST({} AS VARCHAR(32765)), CAST({} AS VARCHAR(32765)) FROM RDB$DATABASE",
+        text_e, sep_e
+    );
+    let dbr = db.as_ref()?;
+    let mut ip: Vec<Option<Descriptor>> = Vec::new();
+    let row = plan_query_inner(&probe, db, &mut ip)
+        .and_then(|plan| branch_rows_res(&plan, dbr, &[]).ok())
+        .and_then(|rows| rows.into_iter().next());
+    let Some(row) = row else {
+        // arguments over another stream: a LATERAL of the call, each
+        // outer row's values spliced in by its per-row re-plan, where the
+        // call is in a FROM of its own ([plan_lateral])
+        let before = up[..k].trim_end();
+        if before.ends_with("FROM") || up[k..].contains("LATERAL") {
+            return None;
+        }
+        let mut j = close + 1;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let mut end = j;
+        if up[j..].starts_with("AS ") {
+            end = j + 3;
+        }
+        let (alias, ae) = scan_canon_ref(sql, end, 1, true)
+            .filter(|(a, _)| sql.as_bytes().get(end) == Some(&b'"') || RESERVED_WORDS.binary_search(&a.as_str()).is_err())
+            .map(|(_, e)| (sql[end..e].trim().to_string(), e))?;
+        let mut e2 = ae;
+        while e2 < b.len() && b[e2].is_ascii_whitespace() {
+            e2 += 1;
+        }
+        let tail_end = if b.get(e2) == Some(&b'(') { matching_paren(b, e2)? + 1 } else { ae };
+        let rw = format!(
+            "{}LATERAL (SELECT * FROM UNLIST{} AS {}{}) {}{}",
+            &sql[..k],
+            &sql[o..close + 1],
+            alias,
+            &sql[ae..tail_end],
+            alias,
+            &sql[tail_end..]
+        );
+        return Some((rw, None));
+    };
+    let as_text = |v: &Value| -> Option<Option<String>> {
+        match v {
+            Value::Null => Some(None),
+            Value::Text(t) => Some(Some(t.clone())),
+            _ => None,
+        }
+    };
+    let text = as_text(row.first()?)?;
+    let sep = as_text(row.get(1)?)?;
+    // under a NONE attachment a non-ASCII value would be re-spelled
+    // through the statement's one-char-per-byte text: refused
+    let none_att = CURRENT_ATT_CS.with(|a| a.get()) == 0;
+    // the alias and its column list after the call
+    let mut j = close + 1;
+    let ws = |j: &mut usize| {
+        while *j < b.len() && b[*j].is_ascii_whitespace() {
+            *j += 1;
+        }
+    };
+    ws(&mut j);
+    if up[j..].starts_with("AS") && up.as_bytes().get(j + 2).is_some_and(|c| c.is_ascii_whitespace() || *c == b'"') {
+        j += 2;
+        ws(&mut j);
+    }
+    let (alias, after_alias) = match scan_canon_ref(sql, j, 1, false) {
+        Some((a, e)) if sql.as_bytes()[j] == b'"' || RESERVED_WORDS.binary_search(&a.as_str()).is_err() => (Some(sql[j..e].to_string()), e),
+        _ => (None, j),
+    };
+    let mut j2 = after_alias;
+    ws(&mut j2);
+    let (col, end) = if alias.is_some() && b.get(j2) == Some(&b'(') {
+        let c = matching_paren(b, j2)?;
+        let name = sql[j2 + 1..c].trim();
+        if name.contains(',') || name.is_empty() {
+            return None;
+        }
+        (name.to_string(), c + 1)
+    } else {
+        ("UNLIST".to_string(), after_alias)
+    };
+    let col_q = if col.starts_with('"') { col.clone() } else { format!("\"{}\"", col.to_ascii_uppercase()) };
+    let items: Vec<String> = match (&text, &sep) {
+        (Some(t), Some(sp)) if sp.is_empty() => {
+            if t.is_empty() { Vec::new() } else { vec![t.clone()] }
+        }
+        (Some(t), Some(sp)) => t.split(sp.as_str()).filter(|i| !i.is_empty()).map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    if items.len() > 1024 || (none_att && items.iter().any(|i| !i.is_ascii())) {
+        return None;
+    }
+    // RETURNING a type an item does not convert to: the engine raises
+    // before the first row is sent (measured: `'1,x' RETURNING INT` is
+    // the header and 22018 "x", no 1) - the failing item alone answers
+    let mut items = items;
+    if find_word_depth0(inner_up, "RETURNING", 0).is_some() {
+        for i in &items {
+            let one = format!("SELECT CAST('{}' AS {}) FROM RDB$DATABASE", i.replace('\'', "''"), ty);
+            let mut ip: Vec<Option<Descriptor>> = Vec::new();
+            let ok = plan_query_inner(&one, db, &mut ip).map(|p| branch_rows_res(&p, dbr, &[]).is_ok()).unwrap_or(true);
+            if !ok {
+                items = vec![i.clone()];
+                break;
+            }
+        }
+    }
+    let body = if items.is_empty() {
+        format!("SELECT CAST(NULL AS {}) AS {} FROM RDB$DATABASE WHERE 1 = 0", ty, col_q)
+    } else {
+        items
+            .iter()
+            .map(|i| format!("SELECT CAST('{}' AS {}) AS {} FROM RDB$DATABASE", i.replace('\'', "''"), ty, col_q))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ")
+    };
+    let alias_s = alias.unwrap_or_else(|| "UNLIST".to_string());
+    let rw = format!("{}({}) {}{}", &sql[..k], body, alias_s, &sql[end..]);
+    if std::env::var("FC_SRV_TRACE").is_ok() {
+        eprintln!("[srv] plan: UNLIST respelled {:?}", rw);
+    }
+    let col_name = if col.starts_with('"') { col.trim_matches('"').replace("\"\"", "\"") } else { col.to_ascii_uppercase() };
+    Some((rw, Some(col_name)))
+}
+
 fn plan_query_inner_at_body(
     sql: &str,
     db: &Option<Database>,
@@ -70915,6 +71095,27 @@ fn plan_query_inner_at_body(
     PLAN_BODY_DEPTH.with(|d| d.set(d.get() + 1));
     let _depth = Depth;
     let trace = std::env::var("FC_SRV_TRACE").is_ok();
+    // UNLIST(..) in a FROM, its arguments known: the rows it yields
+    // ([rewrite_unlist])
+    if let Some((rw, col)) = rewrite_unlist(sql, db) {
+        let mut plan = plan_query_inner_at_body(&rw, db, params, in_view, base)?;
+        // the column describes as a FIELD of that name, not the CAST
+        // the respelling made of it (measured: `name: X alias: X`)
+        if let Some(col) = col {
+            let mut p = &mut plan;
+            while let Plan::Modified { inner, .. } = p {
+                p = inner;
+            }
+            if let Plan::Project { cols, .. } | Plan::Join { cols, .. } | Plan::Derived { cols, .. } = p {
+                for c in cols.iter_mut() {
+                    if c.name == col {
+                        c.fname = Some(col.clone());
+                    }
+                }
+            }
+        }
+        return Some(plan);
+    }
     {
         let up = sql.trim().trim_end_matches(';').trim().to_ascii_uppercase();
         // COMMIT / ROLLBACK [WORK] [RETAIN [SNAPSHOT]] (parse.y:6200):

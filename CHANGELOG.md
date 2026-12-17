@@ -63,6 +63,15 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **UNLIST.** Firebird 6's table-valued function answers as on the
+  engine: `SELECT * FROM UNLIST('a,b,,c' [, sep] [RETURNING type]) AS
+  A(X)` gives one row per non-empty item. The column is VARCHAR(32)
+  unless RETURNING names a type, and it describes as a field named by
+  the alias list (else UNLIST). A conversion error raises before the
+  first row. Over another stream's column (`FROM S1 S, UNLIST(S.V)`) it
+  is an implicit LATERAL. The call is respelled as the derived table of
+  its rows (`rewrite_unlist`). It was the most frequent refused SELECT in
+  the upstream suite (411) (`qa/serve-real-unlist.sh`).
 - **GROUPING, FIRST, DISTINCT OR A DERIVED TABLE OVER A LATERAL PROCEDURE
   CALL.** `SELECT S.ID, SUM(G.K) FROM S1 S JOIN GEN(S.ID) G ON 1 = 1
   GROUP BY S.ID`, `FIRST 2 .. FROM S1 S, GEN(S.ID) G` and the like now
