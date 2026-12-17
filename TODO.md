@@ -30,7 +30,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         - `qa/serve-real-fktrigkey.sh` (2026-12-12);
   - [x] `GEN_ID` in a WHERE draws per row in scan order, lazily, and keeps its draws when a later row fails -
         SELECT, UPDATE and DELETE (2026-12-17, `qa/serve-real-genwhere.sh`). Left: a drawing WHERE on an INDEXED
-        relation (the engine keys the index with a draw); `NEXT VALUE FOR` in a WHERE; a select / SET list
+        relation (the engine keys the index with a draw); a select / SET list
         drawing the WHERE's generator with no sort between; an aggregate over a drawing WHERE; an UPDATE whose
         later row fails NOT NULL / CHECK draws for every matched row here (the engine stops at the row); the
         engine's "generator not defined" text for an unknown one (a bare 42000 here);

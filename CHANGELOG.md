@@ -32,6 +32,9 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   an aggregate over a drawing WHERE (`qa/serve-real-genwhere.sh`, 12
   cells; `serve-real-genwrite.sh`'s AND / OR / buried-expression cells
   now compared with the engine's counts instead of pinned as refusals).
+- **...AND SO DOES `NEXT VALUE FOR`.** The phrase lexes whole in a WHERE
+  now (a column named NEXT stays a column) and draws by the sequence's
+  own increment (`qa/serve-real-genwhere.sh` section 1, 14 cells).
 
 ## 2026-12-17 — a failed constraint keeps its number
 

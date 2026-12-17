@@ -121963,6 +121963,36 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
                 }
                 let word = &s[start..i];
                 let upper = word.to_ascii_uppercase();
+                // `NEXT VALUE FOR <sequence>` lexes whole, as a call does
+                // - a draw, resolved only where a filter may draw
+                // ([GEN_DRAW_OK]). A column named NEXT is none of this:
+                // the phrase must follow, else the word stays a name.
+                if upper == "NEXT" {
+                    let skip = |mut k: usize| {
+                        while k < b.len() && b[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        k
+                    };
+                    let kw = |k: usize, w: &str| {
+                        s.get(k..k + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w))
+                            && !b.get(k + w.len()).is_some_and(|c| is_ident_byte(*c))
+                    };
+                    let v = skip(i);
+                    if kw(v, "VALUE") {
+                        let f = skip(v + 5);
+                        if kw(f, "FOR") {
+                            let n = skip(f + 3);
+                            if let Some((_, end)) = scan_canon_ref(s, n, 2, false) {
+                                if let Some(raw @ RawExpr::Gen { .. }) = parse_raw_expr_any(&s[start..end]) {
+                                    out.push(Tok::FnExpr(raw));
+                                    i = end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
                 // `COL[i, ...]`: an ARRAY-element reference. A bare
                 // subscript in a search condition (WHERE/HAVING/ON) used
                 // to die here - `[` is not a byte this tokenizer knew, so
