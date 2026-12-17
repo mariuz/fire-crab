@@ -63,6 +63,13 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **`TYPE OF COLUMN`.** `CAST(x AS TYPE OF COLUMN T.C)` now reads (the
+  column's domain, as a TYPE OF); before, it was refused. A CAST, routine
+  parameter or local naming no such column, or no such table, answers
+  the engine's DYN 176 *column @1 does not exist in table/view @2*
+  (42S22). `TYPE OF` where a table column or a domain is defined is the
+  engine's -104 *Token unknown* at the word its grammar stops on
+  (`qa/serve-real-unkdomain.sh` section 5).
 - **A ROUTINE'S PARAMETER OR LOCAL OVER A DOMAIN THAT DOES NOT EXIST.**
   CREATE [OR ALTER] / RECREATE / ALTER PROCEDURE and FUNCTION, and
   EXECUTE BLOCK, now answer the engine's -607 *Specified domain or source

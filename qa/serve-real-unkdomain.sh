@@ -105,8 +105,18 @@ SET TERM ;^
 COMMIT;
 SELECT RDB\$PROCEDURE_NAME FROM RDB\$PROCEDURES WHERE RDB\$PROCEDURE_NAME STARTING 'PQ' ORDER BY 1;" "PQ7"
 
-echo "--- 5 TYPE OF COLUMN (RECORDED: refused on both), COLLATE and CHARACTER SET"
-refused "5 CAST .. TYPE OF COLUMN of a missing column" "SELECT CAST(1 AS TYPE OF COLUMN S1.NOPE) FROM RDB\$DATABASE;"
+echo "--- 5 TYPE OF COLUMN, COLLATE and CHARACTER SET"
+both "5 TYPE OF COLUMN: a CAST that reads, a CAST and routines naming no column" "SELECT CAST('7' AS TYPE OF COLUMN S1.ID) + 1 AS N FROM RDB\$DATABASE;
+SELECT CAST(1 AS TYPE OF COLUMN S1.NOPE) FROM RDB\$DATABASE;
+SELECT CAST(1 AS TYPE OF COLUMN NOTAB.ID) FROM RDB\$DATABASE;
+SET TERM ^;
+CREATE PROCEDURE PT (A TYPE OF COLUMN S1.NOPE) AS BEGIN END^
+CREATE PROCEDURE PT2 AS DECLARE X TYPE OF COLUMN S1.NOPE; BEGIN END^
+EXECUTE BLOCK AS DECLARE X TYPE OF COLUMN NOTAB.ID; BEGIN END^
+SET TERM ;^" "-column \"NOPE\" does not exist in table/view \"PUBLIC\".\"S1\""
+both "5 TYPE OF where a table column or a domain is defined" "CREATE TABLE U3 (A TYPE OF COLUMN S1.NOPE);
+ALTER TABLE S1 ADD Q TYPE OF COLUMN S1.ID;
+CREATE DOMAIN D9 AS TYPE OF COLUMN S1.ID;" "-Token unknown - line 1, column 21"
 both "5 COLLATE on an INTEGER" "CREATE TABLE U4 (A INTEGER COLLATE NOSUCHCOLL);"
 both "5 ...an unknown CHARACTER SET" "CREATE TABLE U5 (A VARCHAR(5) CHARACTER SET NOSUCHCS);"
 
@@ -120,8 +130,8 @@ else
     fail=1
 fi
 echo "unkdomain: $ran cells"
-if [ "$ran" -lt 15 ]; then
-    echo "DIFF only $ran checks ran (expected at least 15) - did one silently skip?"
+if [ "$ran" -lt 16 ]; then
+    echo "DIFF only $ran checks ran (expected at least 16) - did one silently skip?"
     fail=1
 fi
 [ $fail -eq 0 ] && echo PASS || echo FAIL

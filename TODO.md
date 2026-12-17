@@ -199,7 +199,8 @@ tests that met one:
       a test that EXPECTS an error fails on the text. (The unknown domain of a column, a CAST to one,
       an unknown CHARACTER SET / COLLATE / introducer answer the engine's since 2026-12-17:
       `qa/serve-real-unkdomain.sh`, `qa/serve-real-ddlcharset.sh`.) Left: a procedure parameter or
-      EXECUTE BLOCK variable over an unknown domain, `TYPE OF COLUMN` of a missing column.
+      EXECUTE BLOCK variable over an unknown domain, `TYPE OF COLUMN` of a missing column (both answer
+      since 2026-12-17).
 - [ ] Killed connections: the victim's transaction should end AT the kill; the affected-rows count.
 - [ ] Users, what is left: the store is the PROCESS's (persist it); who may run a user statement is not
       checked; effect at once, not at commit; execute-time WARNINGS; `SEC$DB_CREATORS`, mappings; PRIVILEGE

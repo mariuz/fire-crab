@@ -24741,6 +24741,118 @@ fn check_source_fields<'a>(source: &str, cols: impl Iterator<Item = &'a str>) ->
     out
 }
 
+/// `TYPE OF` WHERE A TABLE COLUMN OR A DOMAIN IS DEFINED: the engine's
+/// grammar takes it in a routine's parameters and locals and in a CAST,
+/// never there (measured on 2182): a column `A TYPE OF ..` reads `TYPE` as
+/// a domain name and stops at `OF` - -104 *Token unknown* at it, in CREATE
+/// TABLE and ALTER TABLE ADD alike; `CREATE DOMAIN D AS TYPE OF ..` stops
+/// at `TYPE`. Last in the DDL chain: only a statement every planner
+/// refused is judged.
+fn ddl_type_of_plan(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let words: Vec<&str> = up.split_whitespace().take(4).collect();
+    let token_at = |at: usize, len: usize| -> Option<(Plan, Vec<Descriptor>)> {
+        let (line, col) = text_line_col(sql, &sql[at..at + len])?;
+        Some((
+            Plan::RefusedEval(EvalErr::TokenUnknown { line, col, token: sql[at..at + len].to_string() }),
+            Vec::new(),
+        ))
+    };
+    match words.as_slice() {
+        ["CREATE", "DOMAIN", ..] => {
+            let d = find_word(&up, "DOMAIN", 0)? + 6;
+            let rest = &up[d..];
+            let name_end = d + (rest.len() - rest.trim_start().len());
+            let after_name = name_end + up[name_end..].find(char::is_whitespace)?;
+            let mut k = after_name + (up[after_name..].len() - up[after_name..].trim_start().len());
+            if up[k..].starts_with("AS") && up[k + 2..].starts_with(char::is_whitespace) {
+                k += 2;
+                k += up[k..].len() - up[k..].trim_start().len();
+            }
+            if find_word(&up, "TYPE", k) == Some(k) {
+                return token_at(k, 4);
+            }
+            None
+        }
+        ["CREATE", "TABLE", ..] | ["ALTER", "TABLE", _, "ADD"] => {
+            // the column definitions: `<name> TYPE OF ..`
+            let mut from = 0;
+            while let Some(t) = find_word(&up, "TYPE", from) {
+                from = t + 4;
+                let r = &up[from..];
+                let o = from + (r.len() - r.trim_start().len());
+                if find_word(&up, "OF", o) != Some(o) {
+                    continue;
+                }
+                // TYPE stands where a column's type goes: after a name that
+                // follows `(`, `,`, ADD or ADD COLUMN
+                let before = up[..t].trim_end();
+                let prev = before.rsplit(|c: char| c.is_whitespace() || c == '(' || c == ',').next().unwrap_or("");
+                let lead = before[..before.len() - prev.len()].trim_end();
+                if prev.is_empty() || !(lead.ends_with('(') || lead.ends_with(',') || lead.ends_with(" ADD") || lead.ends_with(" COLUMN")) {
+                    continue;
+                }
+                return token_at(o, 2);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The engine's -607 / DYN 176 *column @1 does not exist in table/view @2*
+/// for a `TYPE OF COLUMN` that names no column (42S22; a table that does
+/// not exist is named the same way - measured on 2182).
+fn type_of_column_missing_items(col: &str, table: &str) -> Vec<StatusItem> {
+    vec![
+        StatusItem::Gds(GDS_DSQL_ERROR),
+        StatusItem::Gds(GDS_SQLERR),
+        StatusItem::Num(-607),
+        StatusItem::Gds(335544570), // isc_dsql_command_err
+        StatusItem::Gds(336068784), // DYN 176
+        StatusItem::Str(format!("\"{}\"", col)),
+        StatusItem::Str(format!("\"PUBLIC\".\"{}\"", table)),
+    ]
+}
+
+/// The fault of one `TYPE OF COLUMN <t>.<c>` spelled in `rest` (the text
+/// after `COLUMN`), as the status items after any wrapper - None when the
+/// column is there, or for a spelling this does not judge (quoted names).
+fn type_of_column_fault(rest: &str, db: &Database) -> Option<Vec<StatusItem>> {
+    let w = rest.trim_start().split(|c: char| c.is_whitespace() || c == ';' || c == ',' || c == ')' || c == '=').next()?;
+    let (t, c) = w.split_once('.')?;
+    let plain = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+    if !plain(t) || !plain(c) {
+        return None;
+    }
+    let (t, c) = (t.to_ascii_uppercase(), c.to_ascii_uppercase());
+    match fire_crab_ods::ddl::relation_field_source(&db.bytes(), db.page_size, &t, &c) {
+        Some(_) => None,
+        None => Some(type_of_column_missing_items(&c, &t)),
+    }
+}
+
+/// The first `CAST(.. AS TYPE OF COLUMN <t>.<c>)` naming no column.
+fn unknown_cast_type_of_column(sql: &str, db: &Database) -> Option<Vec<StatusItem>> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let mut from = 0;
+    while let Some(at) = find_word(&up, "CAST", from) {
+        from = at + 4;
+        let rest = up[from..].trim_start();
+        if !rest.starts_with('(') {
+            continue;
+        }
+        let open = up.len() - rest.len();
+        let Some(close) = matching_paren(up.as_bytes(), open) else { continue };
+        let inner = &up[open + 1..close];
+        let Some(k) = inner.rfind(" TYPE OF COLUMN ") else { continue };
+        if let Some(items) = type_of_column_fault(&inner[k + " TYPE OF COLUMN ".len()..], db) {
+            return Some(items);
+        }
+    }
+    None
+}
+
 /// The engine's -607 *Specified domain or source column @1 does not exist*
 /// after *Dynamic SQL Error* (isc_dsql_domain_not_found).
 fn domain_not_found_items(d: &str) -> Vec<StatusItem> {
@@ -24778,14 +24890,14 @@ fn routine_domain_plan(sql: &str, db: &Database) -> Option<(Plan, Vec<Descriptor
     if name.is_empty() {
         return None;
     }
-    let (d, local) = routine_unknown_domain(sql, db)?;
+    let (items, local) = routine_unknown_domain(sql, db)?;
     let mut v = Vec::new();
     if local {
         v.push(StatusItem::Gds(GDS_NO_META_UPDATE));
     }
     v.push(StatusItem::Gds(verb));
     v.push(StatusItem::Str(format!("\"PUBLIC\".\"{}\"", name)));
-    v.extend(domain_not_found_items(&d));
+    v.extend(items);
     Some((Plan::RefusedEval(EvalErr::Status(v)), Vec::new()))
 }
 
@@ -24793,7 +24905,7 @@ fn routine_domain_plan(sql: &str, db: &Database) -> Option<(Plan, Vec<Descriptor
 /// EXECUTE BLOCK / CREATE PROCEDURE / CREATE FUNCTION typed by a name that
 /// is no data type and no domain of the database (plain or `TYPE OF`) -
 /// that name. Quoted names and `TYPE OF COLUMN` are left alone.
-fn routine_unknown_domain(sql: &str, db: &Database) -> Option<(String, bool)> {
+fn routine_unknown_domain(sql: &str, db: &Database) -> Option<(Vec<StatusItem>, bool)> {
     const TYPES: &[&str] = &[
         "SMALLINT", "INTEGER", "INT", "BIGINT", "INT128", "FLOAT", "DOUBLE", "REAL", "DECIMAL", "NUMERIC",
         "DECFLOAT", "DATE", "TIME", "TIMESTAMP", "CHAR", "CHARACTER", "VARCHAR", "NCHAR", "NATIONAL",
@@ -24864,6 +24976,11 @@ fn routine_unknown_domain(sql: &str, db: &Database) -> Option<(String, bool)> {
             }
             ty = toks.next().unwrap_or("");
             if ty == "COLUMN" {
+                // a column that is not there: DYN 176 (measured)
+                let rest: Vec<&str> = toks.collect();
+                if let Some(items) = type_of_column_fault(&rest.join(" "), db) {
+                    return Some((items, k >= header_defs));
+                }
                 continue;
             }
         }
@@ -24877,7 +24994,7 @@ fn routine_unknown_domain(sql: &str, db: &Database) -> Option<(String, bool)> {
             continue;
         }
         if !fire_crab_ods::ddl::domain_exists(&db.bytes(), db.page_size, ty) {
-            return Some((ty.to_string(), k >= header_defs));
+            return Some((domain_not_found_items(ty), k >= header_defs));
         }
     }
     None
@@ -28376,7 +28493,26 @@ fn rewrite_domain_casts(sql: &str, db: &Option<Database>) -> Option<String> {
         let (type_of, name_text) = match tu.strip_prefix("TYPE") {
             Some(r) if r.starts_with(char::is_whitespace) && r.trim_start().starts_with("OF") => {
                 let r2 = r.trim_start()[2..].trim_start();
-                if !r.trim_start()[2..].starts_with(char::is_whitespace) || r2.starts_with("COLUMN") {
+                if !r.trim_start()[2..].starts_with(char::is_whitespace) {
+                    continue;
+                }
+                // `TYPE OF COLUMN <table>.<column>`: the column's own
+                // domain, as a TYPE OF (measured on 2182: `CAST('7' AS
+                // TYPE OF COLUMN S1.ID) + 1` is 8; it was refused here)
+                if let Some(rc) = r2.strip_prefix("COLUMN").filter(|x| x.starts_with(char::is_whitespace)) {
+                    let Some((t, c)) = rc.trim().split_once('.') else { continue };
+                    let (t, c) = (t.trim(), c.trim());
+                    let plain = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+                    if !plain(t) || !plain(c) {
+                        continue;
+                    }
+                    let Some(src) = fire_crab_ods::ddl::relation_field_source(&dbr.bytes(), dbr.page_size, t, c) else { continue };
+                    let Some(spelled) = domain_type_spelling(dbr, src.trim_end(), true) else { continue };
+                    out.push_str(&sql[last..as_at + 2]);
+                    out.push(' ');
+                    out.push_str(&spelled);
+                    last = close;
+                    changed = true;
                     continue;
                 }
                 (true, &target[target.len() - r2.len()..])
@@ -60860,6 +60996,9 @@ fn plan_query_outer(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>)
                 Vec::new(),
             );
         }
+        if let Some(items) = unknown_cast_type_of_column(sql, dbr) {
+            return (Plan::RefusedEval(EvalErr::Status(items)), Vec::new());
+        }
         if let Some(dom) = unknown_cast_domain(sql, dbr) {
             return (
                 Plan::RefusedEval(EvalErr::Status(vec![
@@ -71240,8 +71379,8 @@ fn plan_query_inner_at_body(
     // ...and a parameter or variable over a domain that does not exist is
     // the engine's -607 at prepare (measured: `DECLARE X NOSUCHDOM`)
     if let Some(dbr) = db.as_ref() {
-        if let Some((d, _)) = routine_unknown_domain(sql, dbr) {
-            return Some(Plan::RefusedEval(EvalErr::Status(domain_not_found_items(&d))));
+        if let Some((items, _)) = routine_unknown_domain(sql, dbr) {
+            return Some(Plan::RefusedEval(EvalErr::Status(items)));
         }
     }
     if let Some(p) = parse_execute_block_select(sql, db, params) {
@@ -146667,6 +146806,7 @@ fn after_auth(
                         // there answers the engine's own vector
                         .or_else(|| database.as_ref().and_then(|d| ddl_charset_plan(&stmt_sql, d)))
                         .or_else(|| database.as_ref().and_then(|d| routine_domain_plan(&stmt_sql, d)))
+                        .or_else(|| ddl_type_of_plan(&stmt_sql))
                         // one shape for every branch: the loop adopts an
                         // Rc, whether it came from a planner or a cache
                         .map(|(p, ps)| (std::rc::Rc::new(p), std::rc::Rc::new(ps)));
