@@ -490,7 +490,7 @@ pin "7b ALTER TABLE ADD referencing a missing table" "ALTER TABLE PA ADD CONSTRA
 pin "7b a foreign key to a VIEW" "CREATE TABLE PV (A INTEGER REFERENCES V1(ID));" "$META|-CREATE TABLE \"PUBLIC\".\"PV\" failed|-attempt to reference a view (\"PUBLIC\".\"V1\") in a foreign key"
 refused "7b RECORDED ...through ALTER TABLE ADD <column> REFERENCES (the inline form)" "ALTER TABLE PA ADD B INTEGER REFERENCES V1(ID);" "$META|-ALTER TABLE \"PUBLIC\".\"PA\" failed|-attempt to reference a view (\"PUBLIC\".\"V1\") in a foreign key"
 pin "7b a GTT whose key column is not a key: the partner check comes first" "CREATE GLOBAL TEMPORARY TABLE GU (A INTEGER REFERENCES T2(ID), B INTEGER REFERENCES TP(ID));" "$(gttp GU 'global temporary table "PUBLIC"."GU" of type ON COMMIT DELETE ROWS cannot reference persistent table "PUBLIC"."T2"')"
-differs "7b RECORDED a refused statement draws no INTEG_n here (the engine's did)" "CREATE TABLE PN (A INTEGER, UNIQUE (A)); COMMIT; SELECT RDB\$CONSTRAINT_NAME FROM RDB\$RELATION_CONSTRAINTS WHERE RDB\$RELATION_NAME = 'PN';" "RDB\$CONSTRAINT_NAME|INTEG_60" "RDB\$CONSTRAINT_NAME|INTEG_48"
+differs "7b RECORDED two refused statements draw no INTEG_n here (the engine's did; the failed ones keep theirs since 2026-12-17)" "CREATE TABLE PN (A INTEGER, UNIQUE (A)); COMMIT; SELECT RDB\$CONSTRAINT_NAME FROM RDB\$RELATION_CONSTRAINTS WHERE RDB\$RELATION_NAME = 'PN';" "RDB\$CONSTRAINT_NAME|INTEG_60" "RDB\$CONSTRAINT_NAME|INTEG_58"
 
 echo "--- 8. ALTER PROCEDURE / CREATE OR ALTER PROCEDURE KEEP THE BODY'S DEPENDENCY ROWS"
 DEPS='SELECT RDB$DEPENDENT_NAME, RDB$DEPENDED_ON_NAME FROM RDB$DEPENDENCIES WHERE RDB$DEPENDENT_NAME = '

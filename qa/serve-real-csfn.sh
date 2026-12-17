@@ -519,7 +519,7 @@ pin "8 HASH(_UTF8 'ÀÉ')" WIN1252 "SET LIST ON; SELECT HASH(_UTF8 'ÀÉ') H FRO
 pin "8 LOWER(_WIN1252 'ÄÖÜ') - the UTF8 bytes read as WIN1252 chars, lowered, shipped as UTF8" UTF8 "SET LIST ON; SELECT LOWER(_WIN1252 'ÄÖÜ') L FROM RDB\$DATABASE;" "L <c3><a3><e2><80><9e><c3><a3><e2><80><93><c3><a3><c5><93>"
 pin "8 UPPER(_NONE 'äöü') - NONE cases ASCII only" NONE "SET LIST ON; SELECT UPPER(_NONE 'äöü') L FROM RDB\$DATABASE;" "L <c3><a4><c3><b6><c3><bc>"
 pin "8 POSITION(_WIN1252 'É' IN W1)" UTF8 "SET LIST ON; SELECT ID, POSITION(_WIN1252 'É' IN W1) P FROM TU ORDER BY ID;" "ID 1|P 0|ID 2|P 3|ID 3|P 0|ID 4|P <null>"
-differs "8 HASH('a', 'b') is the engine's syntax error, a bare 42000 here" NONE "SET LIST ON; SELECT HASH('a', 'b') H FROM RDB\$DATABASE;"
+same "8 HASH('a', 'b') is the engine's syntax error, the token named (agrees since 2026-12-17)" NONE "SET LIST ON; SELECT HASH('a', 'b') H FROM RDB\$DATABASE;"
 differs "8 HASH() likewise" NONE "SET LIST ON; SELECT HASH() H FROM RDB\$DATABASE;"
 differs "8 HASH('abc' USING) - no algorithm at all - is the engine's syntax error, a bare 42000 here" NONE "SET LIST ON; SELECT HASH('abc' USING) H FROM RDB\$DATABASE;"
 differs "8 HASH('abc' USING 'CRC32') - a string, not a name - likewise" NONE "SET LIST ON; SELECT HASH('abc' USING 'CRC32') H FROM RDB\$DATABASE;"
