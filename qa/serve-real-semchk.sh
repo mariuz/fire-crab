@@ -778,10 +778,10 @@ pin  "5c ...nor joined" "with c as (select 1 x from rdb\$database) select id fro
 pin  "5c ...nor comma-joined" "with c as (select 1 x from rdb\$database), d as (select 2 y from rdb\$database) select * from c, t1 with lock;" "$R104|-WITH LOCK can be used only with a single physical table"
 pin  "5c ...nor a recursive one" "with recursive r (n) as (select 1 from rdb\$database union all select r.n + 1 from r where r.n < 3) select * from r with lock;" "$R104|-WITH LOCK can be used only with a single physical table"
 pin  "5c ...an unknown table under a WITH is the -204" "with c as (select 1 x from rdb\$database) select * from nosuch with lock;" "Statement failed, SQLSTATE = 42S02|Dynamic SQL Error|-SQL error code = -204|-Table unknown|-\"NOSUCH\"|-At line 1, column 56"
-refused "5c RECORDED a PLAN over a user table (the planner does not take a PLAN)" "select id from t1 plan (t1 natural) with lock;"
-refused "5c RECORDED ...with a WHERE" "select id from t1 where id = 1 plan (t1 natural) with lock;"
+same "5c a PLAN over a user table, locked (answers since the PLAN chunk: [honour_plan_clause])" "select id from t1 plan (t1 natural) with lock;"
+same "5c ...with a WHERE" "select id from t1 where id = 1 plan (t1 natural) with lock;"
 pin  "5c RECORDED a CTE read only by a subquery, locked (answers since the qshape chunk)" "with c as (select 1 x from rdb\$database) select id from t1 where id in (select x from c) with lock;" "ID|1"
-err_differs "5c RECORDED a PLAN ahead of the WHERE (the engine's parser refuses it)" "select * from t1 t plan (t natural) where t.id = 1 with lock;" "Token unknown"
+same "5c a PLAN ahead of the WHERE is the parser's Token unknown" "select * from t1 t plan (t natural) where t.id = 1 with lock;"
 
 SESS_FRESH=0
 echo "--- 1c. a star over a join inside a derived table"

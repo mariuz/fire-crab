@@ -360,8 +360,9 @@ done
 # statement now fails at PREPARE, which is where the engine fails an
 # unsupported one, so the client gets a plain SQL error and carries on.
 # (the refused probe was LIST(S) until the LIST chunk shipped it - an
-# explicit PLAN clause is the standing refusal now)
-out=$(printf 'SET HEADING OFF;\nSELECT A FROM T PLAN (T NATURAL);\nSELECT A FROM T ORDER BY ID;\nSELECT COUNT(*) FROM T;\n' |
+# explicit PLAN clause until that chunk; a PLAN naming a missing index -
+# the engine's error cites a BLR offset - is the standing refusal now)
+out=$(printf 'SET HEADING OFF;\nSELECT A FROM T WHERE ID = 1 PLAN (T INDEX (NO_SUCH_INDEX));\nSELECT A FROM T ORDER BY ID;\nSELECT COUNT(*) FROM T;\n' |
       "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" 2>&1)
 flat=$(printf '%s' "$out" | tr -s ' \n' ' ')
 case "$flat" in
@@ -373,7 +374,7 @@ esac
 # the two statements AFTER the refusal must still have been answered
 # the values from the two statements AFTER the refusal must be there -
 # checked as a count of answered rows rather than a brittle glob
-after=$(printf 'SET HEADING OFF;\nSELECT A FROM T PLAN (T NATURAL);\nSELECT A FROM T WHERE A IS NOT NULL ORDER BY ID;\n' |
+after=$(printf 'SET HEADING OFF;\nSELECT A FROM T WHERE ID = 1 PLAN (T INDEX (NO_SUCH_INDEX));\nSELECT A FROM T WHERE A IS NOT NULL ORDER BY ID;\n' |
         "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" 2>&1 |
         grep -cE '^ *[0-9]+ *$')
 if [ "$after" -ge 2 ]; then

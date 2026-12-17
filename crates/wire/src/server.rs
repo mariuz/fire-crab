@@ -70970,6 +70970,250 @@ fn plan_query_inner_at(
     }
 }
 
+/// An explicit `PLAN` clause on a SELECT. The engine follows it; this
+/// server plans its own way, so the clause is checked the way the engine
+/// checks it, then dropped when the rows cannot differ. Measured on 2182:
+/// - a stream name the FROM does not have is 42S02 "there is no alias or
+///   table named "X" at this scope level" (the DSQL pass, first);
+/// - a FROM stream the plan leaves out is HY000 "table or procedure
+///   "PUBLIC"."C" is not referenced in plan";
+/// - an INDEX of another table, or one no predicate of the statement can
+///   use (no WHERE / ON at all), is 42000 "index "PUBLIC"."I" cannot be
+///   used in the specified plan", and so is an ORDER item without an
+///   ORDER BY;
+/// - a valid plan answers the statement's rows.
+/// Dropped only where the plan cannot change the answer: a single
+/// stream read NATURAL or by INDEX (a bitmap, record order), or several
+/// streams under an ORDER BY or an aggregate-only select list. Anything
+/// else stays as written (refused): a derived table or procedure in the
+/// FROM, a quoted name, an index this reader cannot judge.
+fn honour_plan_clause(sql: &str, db: &Option<Database>) -> Option<Result<String, EvalErr>> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let p = find_word_depth0(&up, "PLAN", 0)?;
+    let b = sql.as_bytes();
+    let mut j = p + 4;
+    while j < b.len() && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    let mut k = j;
+    while k < b.len() && b[k].is_ascii_alphabetic() {
+        k += 1;
+    }
+    let lead = &up[j..k];
+    if !lead.is_empty() && !["JOIN", "MERGE", "HASH", "SORT"].contains(&lead) {
+        return None;
+    }
+    while k < b.len() && b[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    if b.get(k) != Some(&b'(') {
+        return None;
+    }
+    let end = matching_paren(b, k)? + 1;
+    // the grammar puts PLAN after WHERE / GROUP BY / HAVING / WINDOW:
+    // one of those after it is the parser's Token unknown at that word
+    // (measured: `FROM T1 T PLAN (T NATURAL) WHERE ..`)
+    {
+        let mut n = end;
+        while n < b.len() && b[n].is_ascii_whitespace() {
+            n += 1;
+        }
+        let mut e = n;
+        while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_' || b[e] == b'$') {
+            e += 1;
+        }
+        if ["WHERE", "GROUP", "HAVING", "WINDOW"].contains(&&up[n..e]) {
+            let line = sql[..n].matches('\n').count() as i64 + 1;
+            let col = sql[..n].rsplit('\n').next().map(|l| l.chars().count()).unwrap_or(0) as i64 + 1;
+            return Some(Err(EvalErr::TokenUnknown { line, col, token: sql[n..e].to_string() }));
+        }
+    }
+    let plan_up = &up[p..end];
+    if plan_up.contains('X') && sql[p..end].contains('"') {
+        return None; // a quoted name
+    }
+    let order_by = find_word_depth0(&up, "ORDER", 0).filter(|o| up[*o..].trim_start_matches("ORDER").trim_start().starts_with("BY"));
+    if order_by.is_some_and(|o| o < p) {
+        // after ORDER BY it is the grammar's Token unknown, at the word
+        // as written (measured: `.. ORDER BY ID PLAN (..)`)
+        let line = sql[..p].matches('\n').count() as i64 + 1;
+        let col = sql[..p].rsplit('\n').next().map(|l| l.chars().count()).unwrap_or(0) as i64 + 1;
+        return Some(Err(EvalErr::TokenUnknown { line, col, token: sql[p..p + 4].to_string() }));
+    }
+    // the plan's leaves: (stream, INDEX names, ORDER index)
+    let toks: Vec<String> = plan_up[4..]
+        .replace('(', " ( ")
+        .replace(')', " ) ")
+        .replace(',', " , ")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let tok = |i: usize| toks.get(i).map(String::as_str);
+    let index_list = |i: &mut usize| -> Option<Vec<String>> {
+        if tok(*i) != Some("(") {
+            return None;
+        }
+        *i += 1;
+        let mut out = Vec::new();
+        loop {
+            let w = tok(*i)?;
+            *i += 1;
+            match w {
+                ")" => return Some(out),
+                "," => {}
+                "(" => return None,
+                n => out.push(n.to_string()),
+            }
+        }
+    };
+    let mut leaves: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(w) = tok(i) {
+        i += 1;
+        match w {
+            "(" | ")" | "," | "JOIN" | "MERGE" | "HASH" | "SORT" => names.clear(),
+            "NATURAL" | "INDEX" | "ORDER" => {
+                if names.len() != 1 {
+                    return None; // a view's inner stream, or no stream
+                }
+                let stream = names.pop()?;
+                let (idx, ord) = match w {
+                    "NATURAL" => (Vec::new(), None),
+                    "INDEX" => (index_list(&mut i)?, None),
+                    _ => {
+                        let o = tok(i)?.to_string();
+                        i += 1;
+                        let idx = if tok(i) == Some("INDEX") {
+                            i += 1;
+                            index_list(&mut i)?
+                        } else {
+                            Vec::new()
+                        };
+                        (idx, Some(o))
+                    }
+                };
+                leaves.push((stream, idx, ord));
+            }
+            n => names.push(n.to_string()),
+        }
+    }
+    if leaves.is_empty() {
+        return None;
+    }
+    // the FROM's streams: `<table> [AS] [<alias>]` split at commas and JOINs
+    let from = find_word_depth0(&up, "FROM", 0)?;
+    let from_end = ["WHERE", "GROUP", "HAVING", "PLAN", "ORDER", "ROWS", "WINDOW", "UNION", "FOR", "WITH", "OFFSET", "FETCH"]
+        .iter()
+        .filter_map(|w| find_word_depth0(&up, w, from + 4))
+        .min()
+        .unwrap_or(up.len());
+    let from_s = &up[from + 4..from_end];
+    if from_s.contains('(') || from_s.contains('X') && sql[from + 4..from_end].contains('"') {
+        return None;
+    }
+    let mut streams: Vec<(String, String)> = Vec::new(); // (alias, table)
+    let mut ons: Vec<&str> = Vec::new();
+    let joined = from_s
+        .replace(',', " \u{2} ")
+        .replace(" JOIN ", " \u{2} ");
+    for item in joined.split('\u{2}') {
+        let mut ws: Vec<&str> = item.split_whitespace().collect();
+        if let Some(on) = ws.iter().position(|w| *w == "ON" || *w == "USING") {
+            ons.push("ON");
+            ws.truncate(on);
+        }
+        while ws.last().is_some_and(|w| ["LEFT", "RIGHT", "FULL", "INNER", "CROSS", "OUTER", "NATURAL"].contains(w)) {
+            ws.pop();
+        }
+        match ws.as_slice() {
+            [t] => streams.push((t.to_string(), t.to_string())),
+            [t, a] | [t, "AS", a] => streams.push((a.to_string(), t.to_string())),
+            _ => return None,
+        }
+    }
+    // 1. every plan stream names a FROM stream
+    for (s, ..) in &leaves {
+        if !streams.iter().any(|(a, _)| a == s) {
+            return Some(Err(EvalErr::Bare(
+                GDS_DSQL_ERROR,
+                vec![
+                    ErrArg::Gds(GDS_SQLERR),
+                    ErrArg::Num(-104),
+                    ErrArg::Gds(GDS_DSQL_COMMAND_ERR),
+                    ErrArg::Gds(335544635),
+                    ErrArg::Str(format!("\"{}\"", s)),
+                ],
+            )));
+        }
+    }
+    // 2. every FROM stream is in the plan
+    for (a, t) in &streams {
+        if !leaves.iter().any(|(s, ..)| s == a) {
+            return Some(Err(EvalErr::Bare(335544637, vec![ErrArg::Str(format!("\"PUBLIC\".\"{}\"", t))])));
+        }
+    }
+    if leaves.len() != streams.len() {
+        return None;
+    }
+    // 3. the indices
+    let has_pred = find_word_depth0(&up, "WHERE", 0).is_some() || !ons.is_empty();
+    let unused = |ix: &str| EvalErr::Bare(335544642, vec![ErrArg::Str(format!("\"PUBLIC\".\"{}\"", ix))]);
+    let dbr = db.as_ref()?;
+    for (s, idx, ord) in &leaves {
+        if let Some(o) = ord {
+            if order_by.is_none() {
+                return Some(Err(unused(o)));
+            }
+            return None;
+        }
+        let table = &streams.iter().find(|(a, _)| a == s)?.1;
+        for ix in idx {
+            let q = format!(
+                "SELECT TRIM(I.RDB$RELATION_NAME), TRIM(S.RDB$FIELD_NAME) FROM RDB$INDICES I LEFT JOIN RDB$INDEX_SEGMENTS S ON S.RDB$INDEX_NAME = I.RDB$INDEX_NAME AND S.RDB$FIELD_POSITION = 0 WHERE I.RDB$INDEX_NAME = '{}'",
+                ix.replace('\'', "''")
+            );
+            let mut ip: Vec<Option<Descriptor>> = Vec::new();
+            let rows = branch_rows_res(&plan_query_inner(&q, db, &mut ip)?, dbr, &[]).ok()?;
+            let row = rows.into_iter().next()?; // a missing index: the engine's BLR offset, not spelt here
+            let (Some(Value::Text(rel)), seg) = (row.first(), row.get(1)) else { return None };
+            if rel.trim_end() != table {
+                return Some(Err(unused(ix)));
+            }
+            if !has_pred {
+                return Some(Err(unused(ix)));
+            }
+            let Some(Value::Text(seg)) = seg else { return None }; // an expression index
+            let seg = seg.trim_end();
+            let rest = &up[from_end.min(up.len())..];
+            let q1 = format!("{}.{}", s, seg);
+            let used = up.contains(&q1) || (streams.len() == 1 && find_word(rest, seg, 0).is_some());
+            if !used {
+                // its key column named nowhere past the FROM: no
+                // predicate can use it (measured: `FROM C WHERE NAME =
+                // 'red' PLAN (C INDEX (<the ID key>))`)
+                if find_word(rest, seg, 0).is_none() {
+                    return Some(Err(unused(ix)));
+                }
+                return None;
+            }
+        }
+    }
+    // 4. the rows cannot depend on the plan's order
+    let single = leaves.len() == 1;
+    let sel_end = from;
+    let proj = up[..sel_end].trim_start().trim_start_matches("SELECT").trim_start();
+    let aggregate_only = find_word_depth0(&up, "GROUP", 0).is_none()
+        && split_top_level_commas(proj).iter().all(|it| {
+            let t = it.trim();
+            ["COUNT", "SUM", "MIN", "MAX", "AVG", "LIST"].iter().any(|a| t.starts_with(a) && t[a.len()..].trim_start().starts_with('('))
+        });
+    if !(single || order_by.is_some() || aggregate_only) {
+        return None;
+    }
+    Some(Ok(format!("{}{}", &sql[..p], &sql[end..])))
+}
+
 /// `UNLIST(<text> [, <separator>] [RETURNING <type>]) [AS] <alias>
 /// [(<column>)]` in a FROM: Firebird 6's table-valued function, one row
 /// per item of the text split at the separator. Measured on 2182:
@@ -71165,6 +71409,13 @@ fn plan_query_inner_at_body(
     let trace = std::env::var("FC_SRV_TRACE").is_ok();
     // UNLIST(..) in a FROM, its arguments known: the rows it yields
     // ([rewrite_unlist])
+    // an explicit PLAN, checked as the engine checks it and dropped
+    // where the rows cannot differ ([honour_plan_clause])
+    match honour_plan_clause(sql, db) {
+        Some(Ok(rw)) => return plan_query_inner_at_body(&rw, db, params, in_view, base),
+        Some(Err(e)) => return Some(Plan::RefusedEval(e)),
+        None => {}
+    }
     if let Some((rw, col)) = rewrite_unlist(sql, db) {
         let mut plan = plan_query_inner_at_body(&rw, db, params, in_view, base)?;
         // the column describes as a FIELD of that name, not the CAST

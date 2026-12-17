@@ -229,7 +229,7 @@ pin  "4 CONTROL a window's ORDER BY is not the member's" "select id, row_number(
 echo "--- 5. recorded, not fixed: shapes this server refuses where the engine answers"
 pin  "5 a CTE whose main query is a UNION (answers since the qshape chunk: a CTE is spliced into every union member)" "with c as (select id from t1) select first 1 id from c union all select id from t2;" "ID|1|1|2|3|4|5|6"
 refused "5 ...with the union's own ROWS" "with c as (select id from t1) select id from c union all select id from t2 rows 3;"
-refused "5 a PLAN clause in a member" "select id from t1 plan (t1 natural) union select id from t2;"
+same "5 a PLAN clause in a member (answers since the PLAN chunk)" "select id from t1 plan (t1 natural) union select id from t2;"
 
 echo "--- 6. a limited member's expression column is nameless (it was ADD, UPPER, ..)"
 pin  "6 FIRST over a + 1" "select first 1 a + 1 from t1 union all select x * 2 from t2;" "11|10|12|<null>|16|18|20"

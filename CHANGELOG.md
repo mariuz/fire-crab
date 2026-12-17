@@ -63,6 +63,16 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **AN EXPLICIT PLAN.** A SELECT's `PLAN (..)` is checked as the engine
+  checks it. An unknown stream is 42S02 "no alias or table named". A
+  FROM stream the plan leaves out is "not referenced in plan". An index
+  of another table, with no predicate to serve, or an ORDER item
+  without ORDER BY is "cannot be used in the specified plan". PLAN
+  after ORDER BY, or before WHERE, is Token unknown. A valid plan is
+  dropped where the rows cannot differ: a single stream, or several
+  under an ORDER BY or an aggregate-only list. Before, every PLAN was
+  refused (141 statements upstream) (`honour_plan_clause`,
+  `qa/serve-real-plan.sh`).
 - **A TYPED LITERAL ITS TEXT IS NO VALUE OF.** `DATE '2020-13-45'`,
   `TIMESTAMP 'NOW'`, `DATE 'TODAY'` and the like raise the engine's 22018
   "conversion error from string" at prepare. A CAST takes the special
