@@ -28387,6 +28387,8 @@ fn entry_strip_comments(text: &str) -> String {
 /// table for, whose octets are not of that set, or whose text's set is
 /// not known (`enc` None) stands as written, for the parsers to refuse.
 fn rewrite_alt_literals(sql: &str, enc: Option<u8>) -> Option<String> {
+    INTRODUCED_OCTETS.with(|s| s.borrow_mut().clear());
+    INTRODUCED_SRC_UP.with(|s| *s.borrow_mut() = sql.to_ascii_uppercase());
     if !sql.contains('_') && !sql.contains("q'") && !sql.contains("Q'") {
         return None;
     }
@@ -28520,6 +28522,22 @@ fn introduced_literal_at(sql: &str, i: usize, enc: Option<u8>) -> Option<(String
                     return Some((sql[k..end].to_string(), end));
                 }
             }
+            // ...and `_octets 'ab'` in a QUERY is the binary literal of
+            // the text's octets (measured: `SELECT _OCTETS 'ab'` answers
+            // 6162 under CONSTANT); a write keeps it as written, for the
+            // blob writer above
+            let head = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+            if b.get(k) == Some(&b'\'') && (head.eq_ignore_ascii_case("SELECT") || head.eq_ignore_ascii_case("WITH")) {
+                let end = quoted_span_end(b, k);
+                if end > k + 1 && b[end - 1] == b'\'' {
+                    let text = sql[k + 1..end - 1].replace("''", "'");
+                    let bytes = blob_bytes_in(&text, enc?).ok()?;
+                    if !bytes.is_empty() {
+                        let hex: String = bytes.iter().map(|b| format!("{:02X}", b)).collect();
+                        return Some((format!("x'{}'", hex), end));
+                    }
+                }
+            }
         }
         return None;
     }
@@ -28547,6 +28565,18 @@ fn introduced_literal_at(sql: &str, i: usize, enc: Option<u8>) -> Option<(String
     Some((typed_octets_literal(&octets, cs)?, end))
 }
 
+thread_local! {
+    /// the octets of each INTRODUCED literal the statement's respelling
+    /// ([typed_octets_literal]) turned into a CAST: the engine names an
+    /// introduced literal CONSTANT, not CAST (measured on 2182: `SELECT
+    /// _UTF8 'abc'` is column CONSTANT, name and alias), so the naming
+    /// ([default_expr_name]) asks here. Cleared per statement by
+    /// [rewrite_alt_literals].
+    static INTRODUCED_OCTETS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// the statement's text, uppercased, as [rewrite_alt_literals] got it
+    static INTRODUCED_SRC_UP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 /// `octets`, a value of set `cs`, as the typed text expression the
 /// planner reads back as exactly that value in exactly that set - the
 /// spelling [typed_text_literal] gives a value it holds as text, for
@@ -28569,6 +28599,13 @@ fn typed_octets_literal(octets: &[u8], cs: u8) -> Option<String> {
         return None;
     };
     SLOT_TYPED.with(|c| c.set(true));
+    // ...unless the statement spells that same binary literal itself (an
+    // explicit `CAST(x'..' AS ..)` beside it is named CAST, and the two
+    // could not be told apart past the parse)
+    let hex_up: String = octets.iter().map(|b| format!("{:02X}", b)).collect();
+    if !INTRODUCED_SRC_UP.with(|s| s.borrow().contains(&format!("X'{}'", hex_up))) {
+        INTRODUCED_OCTETS.with(|s| s.borrow_mut().push(octets.to_vec()));
+    }
     Some(if octets.is_empty() {
         format!("CAST('' AS VARCHAR(1) CHARACTER SET {})", name)
     } else {
@@ -123500,6 +123537,12 @@ fn default_expr_name(raw: &RawExpr) -> String {
         // a scaled literal past INT64 is a CONSTANT, whatever carries it
         e if wide_scaled_literal(e) => "CONSTANT",
         RawExpr::Neg(a) if wide_scaled_literal(a) => "CONSTANT",
+        // an introducer's respelling is still the literal it was
+        RawExpr::Cast(a, CastTarget::Text { .. })
+            if matches!(&**a, RawExpr::Hex(h) if INTRODUCED_OCTETS.with(|s| s.borrow().contains(h))) =>
+        {
+            "CONSTANT"
+        }
         RawExpr::Cast(_, _) => "CAST",
         RawExpr::Coalesce(_) => "COALESCE",
         // the engine compiles NULLIF into a CASE and the header says so

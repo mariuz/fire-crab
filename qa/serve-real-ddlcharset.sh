@@ -98,6 +98,16 @@ both "4 ...and it holds" "INSERT INTO U12 (A, B) VALUES (NULL, 1);
 INSERT INTO U12 (A, B) VALUES (1, 1);
 SELECT * FROM U12;" "1 1 0"
 
+echo "--- 5 an introduced literal is named CONSTANT"
+both "5 _UTF8, _WIN1252, _OCTETS text: name and value; described; in a derived table and a WHERE" "SELECT _UTF8 'abc' FROM RDB\$DATABASE;
+SELECT _WIN1252 'abc', _OCTETS 'ab' FROM RDB\$DATABASE;
+SELECT _OCTETS 'a''b', CHAR_LENGTH(_OCTETS 'xyz') FROM RDB\$DATABASE;
+SET SQLDA_DISPLAY ON;
+SELECT _UTF8 'abc' FROM RDB\$DATABASE;
+SET SQLDA_DISPLAY OFF;
+SELECT X FROM (SELECT _UTF8 'q' X FROM RDB\$DATABASE);
+SELECT _UTF8 'a' || 'b' FROM RDB\$DATABASE;" "name: CONSTANT alias: CONSTANT"
+
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
 ran=$((ran + 1))
 g=$("$GFIX" -v -full -user "$U" -pas "$P" "$FC" 2>&1)
@@ -108,8 +118,8 @@ else
     fail=1
 fi
 echo "ddlcharset: $ran cells"
-if [ "$ran" -lt 11 ]; then
-    echo "DIFF only $ran checks ran (expected at least 11) - did one silently skip?"
+if [ "$ran" -lt 12 ]; then
+    echo "DIFF only $ran checks ran (expected at least 12) - did one silently skip?"
     fail=1
 fi
 [ $fail -eq 0 ] && echo PASS || echo FAIL

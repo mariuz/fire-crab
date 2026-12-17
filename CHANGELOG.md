@@ -63,6 +63,10 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **AN INTRODUCED LITERAL IS NAMED CONSTANT.** `SELECT _UTF8 'abc'`
+  describes as CONSTANT (name and alias), as on the engine, not as the
+  CAST it is respelled into. `_OCTETS 'ab'` in a query is the binary
+  literal 6162; it was refused (`qa/serve-real-ddlcharset.sh` 5).
 - **HASH / CRYPT_HASH OF A SYSTEM-SUBTYPE BLOB** (a BLR, an ACL) hashes
   its stored bytes, as on the engine; before it was refused
   (`qa/serve-real-viewsort.sh` 3). The first try answered wrong hashes,

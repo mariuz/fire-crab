@@ -51,7 +51,8 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         UNION, =, IN, joins and COUNT(DISTINCT) on both routes all agree now); the codepage HOLE transliterates
         to U+0000 on the engine and keeps its C1 point here (`qa/serve-real-codepages.sh` 3, recorded: the
         tables stay bijections for byte-carrier delivery - a transliterating decode would be a second table
-        path); an introduced literal is named CONSTANT on the engine and CAST here;
+        path); an introduced literal is named CONSTANT, as on the engine, since 2026-12-17 (ddlcharset 5),
+        except beside an explicit `CAST(x'..')` of the same octets in one statement (both CAST there);
   - [x] DECFLOAT: the minus of a negated zero literal - `CAST(-0 AS DECFLOAT(16))` is -0 (the engine stores `-0`
         as a double literal carrying its text) - `qa/serve-real-negzero.sh` (2026-12-16). GROUP BY a NaN raises
         22000 on BOTH now (re-measured 2026-12-16);
