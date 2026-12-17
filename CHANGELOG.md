@@ -26,6 +26,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   failed statement's work image and the draws with it, so it reused the
   numbers (INTEG_2 / RDB$1 where the engine says INTEG_3 / RDB$2).
   `keep_constraint_name_draw`; `qa/serve-real-conname.sh` cell 4.
+- **THE PARSER'S REFUSAL COMES FIRST.** `HASH(B, CRC32)` is -104 *Token
+  unknown* at the comma on the engine - HASH takes one operand or `USING`
+  an algorithm - and this server resolved `CRC32` as a column, -206. The
+  HASH comma joins `token_unknown_verdict`, and a refusal planned at
+  prepare yields to the parser's (`qa/serve-real-parsetok.sh`, 3 cells).
 
 ## 2026-12-17 — a BLR blob reads as text
 

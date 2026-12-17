@@ -58191,6 +58191,40 @@ fn token_unknown_verdict(sql: &str) -> Option<EvalErr> {
             found = Some(found.map_or(at, |f| f.min(at)));
         }
     }
+    // HASH takes one operand, or one and `USING <algorithm>` (parse.y
+    // system_function_special_syntax): a comma after the first operand is
+    // Token unknown at the comma (measured: `HASH(B, CRC32)` names ","
+    // at its column, where this server resolved CRC32 as a column, -206)
+    let mut from = 0;
+    while let Some(k) = find_word(&up, "HASH", from) {
+        from = k + 4;
+        if k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_' || b[k - 1] == b'$') {
+            continue;
+        }
+        let o = ws(from);
+        if b.get(o) != Some(&b'(') {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut j = o;
+        while j < b.len() {
+            match b[j] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                b',' if depth == 1 => {
+                    found = Some(found.map_or(j, |f| f.min(j)));
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
     let at = match found {
         Some(at) => at,
         None => bare_star_token(sql)?,
@@ -59347,6 +59381,12 @@ fn plan_query(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>) {
     // would have raised ([diagnose_refusal])
     if armed && matches!(out.0, Plan::Refused) {
         if let Some(e) = diagnose_refusal(sql, db) {
+            out = (Plan::RefusedEval(e), Vec::new());
+        }
+    } else if armed && matches!(out.0, Plan::RefusedEval(_)) {
+        // the PARSER's refusal comes before every semantic one: a refusal
+        // planned at prepare (a -206 column, ...) yields to it
+        if let Some(e) = token_unknown_verdict(sql) {
             out = (Plan::RefusedEval(e), Vec::new());
         }
     } else if armed && !matches!(out.0, Plan::RefusedEval(_)) {

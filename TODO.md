@@ -58,7 +58,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         (in since 2026-12-17), `EXCEPTION e USING (..)` and `RETURN CASE .. ELSE COALESCE(..) END` (both in
         since 2026-12-17, `qa/serve-real-bodyforms.sh`; left: `ELSE COALESCE(<an INTEGER parameter>, 0)`); a loop's `blr_label` is its depth, as on the
         engine (2026-12-17, bodyforms cell 4);
-  - [ ] `HASH(<blob>)` refuses;
+  - [x] `HASH(<blob>)` answers; `HASH(B, CRC32)` is the engine's -104 at the comma (2026-12-17, `qa/serve-real-parsetok.sh`);
   - [x] a transaction has no id before its first write: `CURRENT_TRANSACTION` refused in every form and
         `RDB$GET_CONTEXT('SYSTEM', 'TRANSACTION_ID')` answered NULL - a statement naming the id reserves it now
         (`prime_ctx_tx`), `qa/serve-real-curtx.sh` (2026-12-16). Left: a READ ONLY transaction still has no id
