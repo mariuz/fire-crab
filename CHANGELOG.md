@@ -63,6 +63,14 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **GROUP BY, HAVING OR AN AGGREGATE OVER A LATERAL.** `SELECT A.ID,
+  COUNT(*) FROM T A, LATERAL (..) X GROUP BY A.ID` answers as on the
+  engine, values and describe. It is planned as the grouping over a
+  derived wrapper of the join (`lateral_group_wrap`). A name both sides
+  carry is projected under a prefix and keeps its own header. Before, an
+  aggregate was refused, and a GROUP BY without one was silently ignored
+  (the rows came back ungrouped) (`qa/serve-real-lateral.sh`,
+  `qa/serve-real-derived.sh`).
 - **AN INTRODUCED LITERAL IS NAMED CONSTANT.** `SELECT _UTF8 'abc'`
   describes as CONSTANT (name and alias), as on the engine, not as the
   CAST it is respelled into. `_OCTETS 'ab'` in a query is the binary

@@ -52595,6 +52595,164 @@ fn parse_lateral_from(table_s: &str) -> Option<(&str, String, String, String, bo
     Some((base_s, outer_alias, sub, lat_alias, left))
 }
 
+/// A GROUP BY / HAVING over a LATERAL: the engine aggregates the joined
+/// rows (measured on 2182: `SELECT S.ID, COUNT(*) FROM S1 S CROSS JOIN
+/// LATERAL (SELECT ID FROM S1 Q WHERE Q.ID <= S.ID) X GROUP BY S.ID`
+/// answers 1 1 / 2 2 / 9 3), where [plan_lateral] plans no grouping and
+/// the statement was refused. Planned as the grouping over a derived
+/// table that holds the lateral join and its WHERE - `SELECT <proj> FROM
+/// (SELECT * FROM <from> [WHERE ..]) FC$L GROUP BY ..` - with the outer
+/// and lateral aliases' qualifiers respelled to the wrapper's; the
+/// LATERAL inside is materialised at fetch ([materialise_laterals]).
+/// The wrapper projects each side's columns as `"<ALIAS>$<COL>"`, so a
+/// name both sides carry stays two columns; a qualified reference is
+/// respelled to its column, an unqualified one must name a column the
+/// wrapper has. An aggregate without GROUP BY comes here too (`SELECT
+/// COUNT(*), MAX(X.N) FROM .. LATERAL ..`). Declined where the statement
+/// carries a `?` or the lateral reads a procedure.
+#[allow(clippy::too_many_arguments)]
+fn lateral_group_wrap(
+    proj_s: &str,
+    table_s: &str,
+    where_s: Option<&str>,
+    group_s: Option<&str>,
+    having_s: Option<&str>,
+    order_s: Option<&str>,
+    db_all: &Option<Database>,
+    params: &mut Vec<Option<Descriptor>>,
+) -> Option<Plan> {
+    let all = [Some(proj_s), Some(table_s), where_s, group_s, having_s, order_s];
+    if all.iter().flatten().any(|t| t.contains('?')) {
+        return None;
+    }
+    let (base_s, outer_alias, sub, lat_alias, _) = parse_lateral_from(table_s)?;
+    let dbr = db_all.as_ref()?;
+    let bref = parse_table_ref(base_s)?;
+    let outer_cols = dbr.columns(&bref.table);
+    if outer_cols.is_empty() {
+        return None;
+    }
+    // a lateral over a PROCEDURE is run per row with the session
+    // ([materialise_lateral_procs]), which a LATERAL nested in a derived
+    // table does not reach: declined, never described and then failed
+    {
+        let rel = resolve_relation(&dbr.bytes(), dbr.page_size, &bref.table)?;
+        let descs: Vec<Descriptor> = relation_formats(&dbr.bytes(), dbr.page_size, rel)
+            .into_iter()
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, d)| d)
+            .unwrap_or_default();
+        let null_sub = subst_lateral(&sub, &outer_alias, &outer_cols, &descs, None)?;
+        let mut ip: Vec<Option<Descriptor>> = Vec::new();
+        if plan_has_procselect(&plan_query_inner(&null_sub, db_all, &mut ip)?) {
+            return None;
+        }
+    }
+    let star = match where_s {
+        Some(w) => format!("SELECT * FROM {} WHERE {}", table_s, w),
+        None => format!("SELECT * FROM {}", table_s),
+    };
+    let mut ip: Vec<Option<Descriptor>> = Vec::new();
+    let names: Vec<String> =
+        output_cols_of(&plan_query_inner(&star, db_all, &mut ip)?).iter().map(|c| c.name.trim_end().to_string()).collect();
+    let n_outer = outer_cols.len();
+    if names.len() <= n_outer || names.iter().any(|n| n.contains('"') || n.contains('$')) {
+        return None;
+    }
+    // the wrapper projects each side's columns under `<alias>$<column>`,
+    // so a name both sides carry stays two columns
+    let (oa, la) = (outer_alias.to_ascii_uppercase(), lat_alias.to_ascii_uppercase());
+    // only a name BOTH sides carry is prefixed; the rest keep their own
+    let shared: std::collections::HashSet<String> = {
+        let (o, l) = names.split_at(n_outer);
+        o.iter().filter(|n| l.contains(n)).cloned().collect()
+    };
+    let spelled = |au: &str, n: &str| -> String {
+        if shared.contains(n) { format!("{}${}", au, n) } else { n.to_string() }
+    };
+    let items: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let a = if i < n_outer { (&outer_alias, &oa) } else { (&lat_alias, &la) };
+            format!("{}.\"{}\" AS \"{}\"", a.0, n, spelled(a.1, n))
+        })
+        .collect();
+    let inner = match where_s {
+        Some(w) => format!("SELECT {} FROM {} WHERE {}", items.join(", "), table_s, w),
+        None => format!("SELECT {} FROM {}", items.join(", "), table_s),
+    };
+    // `<alias>.<name>` (bare or quoted) at a word start, outside
+    // literals, becomes `FC$L."<ALIAS>$<NAME>"`; a column named WITHOUT
+    // its alias is left as written, and an ambiguous or missing one then
+    // fails to plan (a refusal)
+    let requal = |t: &str| -> Option<String> {
+        let mut out = t.to_string();
+        for au in [&oa, &la] {
+            let masked = mask_literals(&out.to_ascii_uppercase());
+            let needle = format!("{}.", au);
+            let mut hits: Vec<usize> = masked
+                .match_indices(&needle)
+                .map(|(i, _)| i)
+                .filter(|&i| {
+                    i == 0 || {
+                        let c = masked.as_bytes()[i - 1];
+                        !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.' || c == b'"')
+                    }
+                })
+                .collect();
+            hits.reverse();
+            for i in hits {
+                let after = i + needle.len();
+                let rest = &out[after..];
+                let (name, len) = if let Some(q) = rest.strip_prefix('"') {
+                    let close = q.find('"')?;
+                    (q[..close].to_string(), close + 2)
+                } else {
+                    let len = rest.bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$').count();
+                    if len == 0 {
+                        return None; // `A.*` and the like
+                    }
+                    (rest[..len].to_ascii_uppercase(), len)
+                };
+                out.replace_range(i..after + len, &format!("FC$L.\"{}\"", spelled(au, &name)));
+            }
+        }
+        Some(out)
+    };
+    // a bare select item over a PREFIXED column keeps its own name as
+    // its header: `S.ID` is column ID, not S$ID
+    let mut proj_items: Vec<String> = Vec::new();
+    for item in split_top_level_commas(proj_s) {
+        let t = item.trim();
+        let mut r = requal(t)?;
+        if let Some((a, c)) = t.split_once('.') {
+            let c = c.trim_matches('"');
+            let bare = !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+            let au = a.trim().to_ascii_uppercase();
+            let cu = if t.contains('"') { c.to_string() } else { c.to_ascii_uppercase() };
+            if bare && (au == oa || au == la) && shared.contains(&cu) {
+                r = format!("{} AS \"{}\"", r, cu);
+            }
+        }
+        proj_items.push(r);
+    }
+    let mut rw = format!("SELECT {} FROM ({}) FC$L", proj_items.join(", "), inner);
+    if let Some(g) = group_s {
+        rw.push_str(&format!(" GROUP BY {}", requal(g)?));
+    }
+    if let Some(h) = having_s {
+        rw.push_str(&format!(" HAVING {}", requal(h)?));
+    }
+    if let Some(o) = order_s {
+        rw.push_str(&format!(" ORDER BY {}", requal(o)?));
+    }
+    if std::env::var("FC_SRV_TRACE").is_ok() {
+        eprintln!("[srv] plan: GROUP BY over a LATERAL respelled {:?}", rw);
+    }
+    plan_query_inner(&rw, db_all, params)
+}
+
 /// Plan a LATERAL derived table (see [Plan::Lateral]). Reuses the ordinary
 /// join planner for column/describe resolution by standing the correlated
 /// subquery in as a plain derived side with its outer references replaced
@@ -73587,6 +73745,17 @@ fn plan_query_inner_at_body(
     // per outer row. Detected before parse_from, which reads LATERAL as a
     // (nonexistent) table name.
     if find_word_depth0(&mask_literals(&table_s.to_ascii_uppercase()), "LATERAL", 0).is_some() {
+        let aggregated = match &proj {
+            Proj::Items(items) => items.iter().any(|it| match it {
+                SelItem::Agg(..) => true,
+                SelItem::Expr(e, ..) => raw_has_agg(e),
+                _ => false,
+            }),
+            Proj::Star => false,
+        };
+        if group_s.is_some() || having_s.is_some() || aggregated {
+            return lateral_group_wrap(proj_s, table_s, where_s, group_s, having_s, order_s, db_all, params);
+        }
         return plan_lateral(&proj, table_s, where_s, order_s, db, db_all, proj_params, params);
     }
     let Some((left, join)) = parse_from(table_s) else {

@@ -448,12 +448,9 @@ both "a star over a table"               "SELECT * FROM (SELECT * FROM EMP) Z OR
 both "an ALIASED JOIN side"              "SELECT COUNT(*) FROM EMP A JOIN (SELECT 1+1 AS E FROM EMP) Z ON 1=1"
 both "a DECLARED list on a JOIN side"    "SELECT COUNT(*) FROM EMP A JOIN (SELECT 1+1 FROM EMP) Z (E) ON 1=1"
 both "an aliased LATERAL side"           "SELECT * FROM EMP A, LATERAL (SELECT A.ID + 1 AS E FROM RDB\$DATABASE) Z ORDER BY A.ID"
-# RECORDED, pre-existing and unrelated to naming: an AGGREGATE over a
-# LATERAL refuses here where the engine answers. Measured on BOTH this
-# binary and 7a66881, so this chunk neither caused nor fixed it; the cell
-# is here so it cannot be re-discovered as if it were new, and it turns
-# red the day fire-crab answers it.
-refuses "COUNT(*) over a LATERAL (engine answers)" \
+# an AGGREGATE over a LATERAL answers (2026-12-17, the grouping over a
+# derived wrapper of the join - [lateral_group_wrap]); it was refused
+both "COUNT(*) over a LATERAL" \
         "SELECT COUNT(*) FROM EMP A, LATERAL (SELECT A.ID + 1 AS E FROM RDB\$DATABASE) Z"
 
 # --- 6. the refusals, each for a stated reason ------------------------

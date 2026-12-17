@@ -197,8 +197,10 @@ tests that met one:
       procedure source and an unknown table's -204 answer since 2026-12-17 (`qa/serve-real-insertsrc.sh`);
       re-measure what is left. `SELECT 'point' msg, p.* FROM proc` (9) answers since 2026-12-17, and a
       procedure in a join (`qa/serve-real-procjoin.sh`); a call over a preceding stream's column
-      (`S1 S JOIN GEN(S.ID) G`, an implicit lateral) since 2026-12-17. Left: GROUP BY or FIRST over a
-      LATERAL (the planner's own limit, explicit LATERAL included).
+      (`S1 S JOIN GEN(S.ID) G`, an implicit lateral) since 2026-12-17. GROUP BY / HAVING / an aggregate
+      over a LATERAL answers since 2026-12-17 (`qa/serve-real-lateral.sh`; it had silently IGNORED a GROUP
+      BY). Left: grouping or FIRST over a lateral PROCEDURE call (a nested LATERAL has no session); an
+      ambiguous unqualified name is a bare 42000, not the engine's 42702.
 - [ ] DDL privileges: `GRANT CREATE TABLE / ALTER ANY .. / DROP ANY ..` (~50), `CREATE OR ALTER MAPPING`.
 - [ ] `ALTER DATABASE ENCRYPT`; `CREATE LOCAL TEMPORARY TABLE`; `SET BIND OF`; `ALTER CHARACTER SET`
       (measured: the new default collation reaches a CAST and a new column, so it needs collation

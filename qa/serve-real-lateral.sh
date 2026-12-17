@@ -207,21 +207,17 @@ desc "an expression over a fixed col"  "SELECT X.W + 1 FROM T A, LATERAL (SELECT
 desc "COALESCE over the LEFT form"     "SELECT COALESCE(X.W, 0) FROM T A LEFT JOIN LATERAL (SELECT W FROM NN WHERE K = A.ID) X ON TRUE"
 desc "base and lateral columns both"   "SELECT A.ID, X.W FROM T A, LATERAL (SELECT W FROM NN WHERE K = A.ID) X"
 
-echo "--- recorded boundary: an aggregate applied DIRECTLY to the join ------"
-# The engine answers this; fire-crab refuses at PREPARE. A refusal is a
-# boundary we accept - a wrong answer, or a prepare that succeeds and then
-# fails at fetch, is not. Spelled through a derived table it IS served
-# (checked above), so nothing here is unreachable.
-ran=$((ran + 1))
-direct=$(query "SELECT COUNT(*) AS C FROM T A, LATERAL (SELECT U.W FROM U WHERE U.UG = A.G) X" 127.0.0.1 "$PORT" "$A")
-case "$direct" in
-    ERR*) echo "OK   direct aggregate over the lateral join refuses cleanly: $direct" ;;
-    *)    echo "DIFF direct aggregate: expected a refusal, got '$direct' - if this now"
-          echo "     answers, check it against the engine and move it into the"
-          echo "     composition block above rather than deleting this check"
-          fail=1 ;;
-esac
+echo "--- an aggregate applied DIRECTLY to the join ------------------------"
+# planned as the grouping over a derived wrapper of the join
+# ([lateral_group_wrap]); a name both sides carry is projected prefixed
+both "direct COUNT over the lateral join" "SELECT COUNT(*) AS C FROM T A, LATERAL (SELECT U.W FROM U WHERE U.UG = A.G) X"
+both "GROUP BY the outer column"     "SELECT A.ID, COUNT(*) AS C, SUM(X.W) AS S FROM T A, LATERAL (SELECT U.W FROM U WHERE U.UG = A.G) X GROUP BY A.ID ORDER BY A.ID"
+both "WHERE, HAVING, ORDER BY an aggregate" "SELECT A.G, MAX(X.W) AS M FROM T A, LATERAL (SELECT U.W FROM U WHERE U.UG <= A.G) X WHERE A.ID > 1 GROUP BY A.G HAVING MAX(X.W) > 100 ORDER BY M DESC"
+both "LEFT JOIN LATERAL, COUNT of a lateral column" "SELECT A.ID, COUNT(X.W) AS C FROM T A LEFT JOIN LATERAL (SELECT U.W FROM U WHERE U.UG = A.G) X ON TRUE GROUP BY A.ID ORDER BY A.ID"
+both "a name both sides carry, an expression key" "SELECT A.ID, X.ID AS XID FROM T A, LATERAL (SELECT T2.ID FROM T T2 WHERE T2.ID <= A.ID) X GROUP BY A.ID, X.ID ORDER BY 1, 2"
+both "the big join, grouped"        "SELECT A.ID / 100 AS K, COUNT(*) AS C, SUM(X.V) AS S FROM BIG A, LATERAL (SELECT S.N * A.ID AS V FROM SIX S) X GROUP BY A.ID / 100 ORDER BY 1"
+desc "a grouped lateral's describe" "SELECT A.G, COUNT(*) FROM T A, LATERAL (SELECT W FROM NN WHERE K = A.ID) X GROUP BY A.G"
 
 echo "ran $ran checks"
-[ "$ran" -ge 35 ] || { echo "FAIL only $ran checks ran"; fail=1; }
+[ "$ran" -ge 41 ] || { echo "FAIL only $ran checks ran"; fail=1; }
 exit $fail
