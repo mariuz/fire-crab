@@ -57,8 +57,8 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         into text the printer's (2026-12-17, `qa/serve-real-viewsort.sh`); `CAST(.. AS VARBINARY(n))` and
         `CHAR_LENGTH` over one still refuse. Found compiling the gate's bodies here: `CREATE VIEW .. ORDER BY`
         (in since 2026-12-17), `EXCEPTION e USING (..)` and `RETURN CASE .. ELSE COALESCE(..) END` (both in
-        since 2026-12-17, `qa/serve-real-bodyforms.sh`; left: `ELSE COALESCE(<an INTEGER parameter>, 0)`); and a `WHILE` after a `FOR SELECT` whose
-        body is one statement is `blr_label 2` here, `blr_label 1` on the engine (the stored bytes differ);
+        since 2026-12-17, `qa/serve-real-bodyforms.sh`; left: `ELSE COALESCE(<an INTEGER parameter>, 0)`); a loop's `blr_label` is its depth, as on the
+        engine (2026-12-17, bodyforms cell 4);
   - [ ] `HASH(<blob>)` refuses;
   - [x] a transaction has no id before its first write: `CURRENT_TRANSACTION` refused in every form and
         `RDB$GET_CONTEXT('SYSTEM', 'TRANSACTION_ID')` answered NULL - a statement naming the id reserves it now

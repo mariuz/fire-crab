@@ -69,6 +69,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   (4 cells: the stored BLR of every body byte for byte, the raises and
   the answers; the previous binary differs in all 4). Left: a COALESCE
   over an integer parameter in a branch (`ELSE COALESCE(A, 0)`) refuses.
+- **A LOOP'S LABEL IS ITS DEPTH.** The engine numbers `blr_label` by the
+  loop level (`dsqlScratch->loopLevel`, StmtNodes.cpp), so sibling loops
+  share label 1 and only a nested loop takes 2; this compiler counted
+  every loop, so a WHILE after a FOR SELECT stored `blr_label 2` / `blr_leave
+  2`. The stored bytes differed; what ran did not. `qa/serve-real-bodyforms.sh`
+  cell 4 (four shapes, a labelled LEAVE across nested loops included).
 
 ## 2026-12-16 — the transaction's own id
 

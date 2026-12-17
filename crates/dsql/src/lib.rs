@@ -15340,6 +15340,7 @@ impl<'a> P<'a> {
             self.loop_labels.push((self.pending_loop_label.take(), label));
             let body_opt = self.trig_stmt();
             self.loop_labels.pop();
+            self.next_label = label; // a label is the loop DEPTH (loopLevel), not a count
             let body = body_opt?;
             if cursor.is_some() {
                 self.for_cursors.pop();
@@ -18369,6 +18370,7 @@ impl<'a> P<'a> {
         self.loop_labels.push((self.pending_loop_label.take(), label));
         let body_opt = self.trig_stmt();
         self.loop_labels.pop();
+        self.next_label = label; // a label is the loop DEPTH (loopLevel), not a count
         let do_stmt = Some(Box::new(body_opt?));
         // the cte references' FROM slots and tower triples, in
         // reference order (slice 52); legacy is one slot, one tower
@@ -18849,6 +18851,7 @@ impl<'a> P<'a> {
                 self.loop_labels.push((self.pending_loop_label.take(), label));
                 let body_opt = self.trig_stmt();
                 self.loop_labels.pop();
+                self.next_label = label; // a label is the loop DEPTH (loopLevel), not a count
                 let body = Box::new(body_opt?);
                 if full {
                     return Some(TrigStmt::ExecStmtFull {
@@ -19310,10 +19313,12 @@ impl<'a> P<'a> {
                 Some(b) => Box::new(b),
                 None => {
                     self.loop_labels.pop();
+                    self.next_label = label; // a label is the loop DEPTH (loopLevel), not a count
                     return None;
                 }
             };
             self.loop_labels.pop();
+            self.next_label = label; // a label is the loop DEPTH (loopLevel), not a count
             return Some(TrigStmt::While(label, cond, body));
         }
         // <var> = <value>; - a local-variable assignment
