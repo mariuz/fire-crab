@@ -103324,6 +103324,26 @@ fn resolve_expr_inner(
                     }
                 }
             }
+            // ...and HASH / CRYPT_HASH over one hash its STORED BYTES
+            // (measured on 2182: HASH(RDB$FUNCTION_BLR) is the hash of the
+            // bytes a CAST to VARBINARY shows, as CRYPT_HASH's SHA256 is)
+            if let (SysFn::Hash(_) | SysFn::CryptHash(..), [RawExpr::Col(name)]) = (f, args.as_slice()) {
+                if let Some(rc) = find_col(columns, name) {
+                    let fid = rc.field_id as usize;
+                    if descs.get(fid).is_some_and(|d| d.dtype == dtype::BLOB && d.sub_type > 1) && !is_computed_fid(descs, fid) {
+                        // the set stamped here, as resolution stamps it
+                        // for a text operand ([SysFn::HashCs]): the
+                        // OCTETS characters hash as the bytes they are
+                        let oct = fire_crab_ods::intl::CS_OCTETS;
+                        let g = match f {
+                            SysFn::Hash(kind) => SysFn::HashCs(*kind, oct),
+                            SysFn::CryptHash(algo, _) => SysFn::CryptHash(*algo, oct),
+                            _ => *f,
+                        };
+                        return Some(Expr::Func(g, vec![Expr::BlobText(fid, oct)]));
+                    }
+                }
+            }
             if let (SysFn::OctetLength, [RawExpr::Col(name)]) = (f, args.as_slice()) {
                 let rc = find_col(columns, name);
                 if let Some(d) = rc.and_then(|rc| descs.get(rc.field_id as usize)) {

@@ -63,6 +63,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **HASH / CRYPT_HASH OF A SYSTEM-SUBTYPE BLOB** (a BLR, an ACL) hashes
+  its stored bytes, as on the engine; before it was refused
+  (`qa/serve-real-viewsort.sh` 3). The first try answered wrong hashes,
+  because the OCTETS characters were hashed as UTF-8, so the charset is
+  stamped where the special case builds the call.
 - **A CASE / IIF BRANCH NAMING A ROUTINE'S PARAMETER OR LOCAL.** It is
   typed by the declared type, so `RETURN CASE WHEN X > 5 THEN 1 ELSE X
   END`, `.. ELSE COALESCE(X, 0)`, a local in the COALESCE and an IIF
