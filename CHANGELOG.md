@@ -63,6 +63,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A CASE / IIF BRANCH NAMING A ROUTINE'S PARAMETER OR LOCAL.** It is
+  typed by the declared type, so `RETURN CASE WHEN X > 5 THEN 1 ELSE X
+  END`, `.. ELSE COALESCE(X, 0)`, a local in the COALESCE and an IIF
+  over one now compile. The stored BLR is byte-identical to the
+  engine's, and before the routine was refused. IIF types its branches
+  as the CASE it is (`qa/serve-real-bodyforms.sh` 5).
 - **SET GENERATOR / ALTER SEQUENCE OF A SEQUENCE THAT IS NOT THERE.**
   These now answer the engine's vector, "unsuccessful metadata update /
   SET GENERATOR | ALTER SEQUENCE "PUBLIC"."G" failed / Sequence

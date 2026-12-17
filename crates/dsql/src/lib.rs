@@ -1898,6 +1898,11 @@ struct P<'a> {
     /// local variable names declared in a trigger body, in
     /// declaration order; a bare name resolves here FIRST
     local_vars: Vec<String>,
+    /// a routine's DECLARED types by name - its inputs, outputs and
+    /// locals - so a CASE / IIF / COALESCE branch naming one types by
+    /// its declaration ([P::branch_dsc]); a name not here refuses as
+    /// before (trigger locals, cursor-bound names)
+    var_dscs: std::collections::HashMap<String, Dsc>,
     /// set while an INSERT's VALUES list is read: a bare name is not a
     /// variable there
     no_bare: bool,
@@ -2028,6 +2033,7 @@ impl<'a> P<'a> {
             win_found: Vec::new(),
             in_params: Vec::new(),
             local_vars: Vec::new(),
+            var_dscs: Default::default(),
             no_bare: false,
             next_label: 1,
             loop_labels: Vec::new(),
@@ -4338,7 +4344,8 @@ impl<'a> P<'a> {
                 }
                 self.i += 1;
                 let b = self.val()?;
-                let dsc = self.unify_branches(&[&a, &b])?;
+                // typed as the CASE it is ([P::case_branch_dsc])
+                let dsc = self.unify_branches_typed(&[&a, &b], Self::case_branch_dsc)?;
                 Val::Cast(
                     dsc,
                     Box::new(Val::ValueIf(Box::new(c), Box::new(a), Box::new(b))),
@@ -5020,6 +5027,12 @@ impl<'a> P<'a> {
             }
             Val::Null => BranchDsc::Skip,
             Val::Cast(d, _) => dsc_to_branch(*d)?,
+            // a routine's parameter or local: its DECLARED type
+            Val::InParam(i) => dsc_to_branch(*self.var_dscs.get(self.in_params.get(*i as usize)?)?)?,
+            Val::LocalVar(i) => {
+                let name = self.local_vars.get(*i as usize).filter(|n| !n.is_empty())?;
+                dsc_to_branch(*self.var_dscs.get(name)?)?
+            }
             Val::Field(ctx, name) => {
                 let d = typing_of(v).or_else(|| self.field_dsc(*ctx, name))?;
                 dsc_to_branch(d)?
@@ -7798,6 +7811,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
@@ -7965,6 +7979,7 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
@@ -11546,6 +11561,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         }
     }
     p.in_params = inputs.iter().map(|(n, _)| n.clone()).collect();
+    p.var_dscs = inputs.iter().map(|(n, d)| (n.clone(), *d)).collect();
     // RETURNS: optional (name TYPE, ...) list for procedures - a
     // function takes ONE bare type, its return slot UNNAMED (probed:
     // the subfunc_decl carries an empty output name)
@@ -11596,6 +11612,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     // reserve the slots between: no declares emitted for them, yet
     // locals number past them. A function's slot 0 is its unnamed
     // return. Top-level bodies do NOT reserve (all probed).
+    p.var_dscs.extend(params.iter().filter(|(n, _)| !n.is_empty()).map(|(n, d)| (n.clone(), *d)));
     p.local_vars = {
         let mut v: Vec<String> =
             params.iter().map(|(n, _)| n.clone()).collect();
@@ -11661,6 +11678,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         }
         let (dsc, written) = p.decl_type()?;
         local_types.push(written);
+        p.var_dscs.insert(name.clone(), dsc);
         p.local_vars.push(name);
         let init = if matches!(p.t.get(p.i), Some(Tok::Cmp(CmpOp::Eql))) {
             p.i += 1;
@@ -20222,6 +20240,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
@@ -20317,6 +20336,7 @@ pub fn compile_computed(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
@@ -20399,6 +20419,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
@@ -20501,6 +20522,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
@@ -20795,6 +20817,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
@@ -20926,6 +20949,7 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
         win_found: Vec::new(),
         in_params: Vec::new(),
         local_vars: Vec::new(),
+        var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
             loop_labels: Vec::new(),
