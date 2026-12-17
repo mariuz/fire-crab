@@ -63,6 +63,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A WRITE THAT RAISES STOPS THE WHERE'S DRAWS AT ITS ROW.** The engine
+  tests and writes row by row. An UPDATE whose NOT NULL fails at the
+  second kept row leaves a WHERE's generator at 2 draws, not 3, and one
+  failing at its first kept row leaves 1. This server compared every row
+  first and then wrote, so the draws for rows after the failing one
+  stood. Each kept row's draws are now recorded on both routes (the
+  collecting walk's `GEN_FILTER_TRAIL`, the evaluator's
+  `GEN_RUN_TRAIL`), and a raise in the write walk puts the WHERE's
+  generators back to that row's. A raise in the WHERE itself, or after
+  the walk, keeps every draw (`qa/serve-real-genwhere.sh` 3, three
+  cells; the previous binary differs in two).
 - **ONE ALTER TABLE, ANY MIX OF CLAUSES, ONE FORMAT.** Only ADD clauses
   went together; `ADD D, DROP C`, an ADD beside `ALTER .. TYPE` / `TO` /
   `SET DEFAULT`, a DROP beside a constraint clause each refused with a

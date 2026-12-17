@@ -40,6 +40,9 @@ CREATE SEQUENCE G1; CREATE SEQUENCE G2; CREATE SEQUENCE G3; CREATE SEQUENCE G4;
 CREATE SEQUENCE G5; CREATE SEQUENCE G6; CREATE SEQUENCE G7; CREATE SEQUENCE G8;
 CREATE SEQUENCE G9; CREATE SEQUENCE H9; CREATE SEQUENCE R1; CREATE SEQUENCE R2;
 CREATE SEQUENCE S1 INCREMENT BY 3; CREATE SEQUENCE S2;
+CREATE TABLE UW (ID INTEGER, V INTEGER NOT NULL, W INTEGER CHECK (W < 3));
+INSERT INTO UW VALUES (1, 1, 0); INSERT INTO UW VALUES (2, 2, 0); INSERT INTO UW VALUES (3, 3, 0);
+CREATE SEQUENCE W1; CREATE SEQUENCE W2; CREATE SEQUENCE W3;
 CREATE TABLE TX (ID INTEGER, NEXT INTEGER);
 INSERT INTO TX VALUES (1, 5); INSERT INTO TX VALUES (2, 6); INSERT INTO TX VALUES (3, 7);
 COMMIT;\n" "$REAL" "$ENG" "$U" "$P" | "$ISQL" -q -b > "/tmp/genwhere-build-$PORT.log" 2>&1
@@ -107,6 +110,15 @@ both "3 a DELETE that deletes nothing drew for every row; a ROLLBACK keeps the d
 ROLLBACK;
 SELECT GEN_ID(G7, 0) AS G FROM RDB\$DATABASE;
 SELECT COUNT(*) AS N FROM T;" "G|4|N|4"
+# ...AND A WRITE THAT RAISES STOPS THE DRAWS AT ITS ROW: the engine tests
+# and writes row by row, so the rows after the failing one are never
+# compared (this server drew for every row first, then wrote)
+both "3 an UPDATE whose NOT NULL fails at the second kept row: two draws, not three" "UPDATE UW SET V = NULLIF(ID, 2) WHERE GEN_ID(W1, 1) > 0;
+SELECT GEN_ID(W1, 0) AS G FROM RDB\$DATABASE;" "G|2"
+both "3 ...a CHECK failing at the third: three" "UPDATE UW SET W = ID WHERE GEN_ID(W2, 1) > 0;
+SELECT GEN_ID(W2, 0) AS G FROM RDB\$DATABASE;" "G|3"
+both "3 ...a column compared with the draw (the collecting walk), failing at its first kept row" "UPDATE UW SET V = NULL WHERE ID < GEN_ID(W3, 1) + 1;
+SELECT GEN_ID(W3, 0) AS G FROM RDB\$DATABASE;"
 both "3 a sort between: the filter draws first, the select list after the sort" "SELECT ID, GEN_ID(G8, 1) AS P FROM T WHERE GEN_ID(G8, 1) > 0 ORDER BY ID DESC;
 SELECT GEN_ID(G8, 0) AS G FROM RDB\$DATABASE;" "ID P|4 5|3 6|2 7|1 8|G|8"
 both "3 the select list drawing ANOTHER generator beside it" "SELECT ID, GEN_ID(H9, 1) AS P FROM T WHERE GEN_ID(G9, 1) > 2;

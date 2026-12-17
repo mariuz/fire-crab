@@ -44346,6 +44346,9 @@ fn collect_dml_targets_drawing(
 ) -> Result<(Vec<(u32, u16, u8, Vec<u8>)>, Option<i64>), ExecErr> {
     let fc_defaults = newest_format_defaults(db, rel);
     let (id, incr) = generator_info(db, &g.name).ok_or("no such generator")?;
+    // the value each KEPT row was compared with: a write that fails at
+    // the k-th kept row leaves the generator there ([GEN_FILTER_TRAIL])
+    let mut trail: Vec<i64> = Vec::new();
     let step = g.step.unwrap_or(incr);
     // a cached name draws in the cache, never in `work` - the caller
     // writes `last` back to whichever side drew (see [GenWindow])
@@ -44387,10 +44390,39 @@ fn collect_dml_targets_drawing(
             };
             if keep {
                 out.push((dp_no, r.slot, format, image));
+                trail.push(drawn);
             }
         }
     }
+    GEN_FILTER_TRAIL.with(|t| *t.borrow_mut() = Some((g.name.clone(), trail)));
     Ok((out, last))
+}
+
+thread_local! {
+    /// A drawing WHERE's draws per kept row ([collect_dml_targets_drawing]),
+    /// for the op that runs it. THE ENGINE STOPS AT THE ROW THAT FAILS: a
+    /// `NOT NULL` or CHECK raised writing the k-th kept row leaves the
+    /// generator at that row's draw, the rows after it never compared
+    /// (measured on 2182: `UPDATE U1 SET V = NULLIF(ID, 2) WHERE
+    /// GEN_ID(GU, 1) > 0` over three rows raises at the second and
+    /// leaves GU at 2; this server had drawn all three). The op's error
+    /// path takes it and re-burns that value ([gen_filter_failed_at]); a
+    /// statement that runs to its end clears it.
+    static GEN_FILTER_TRAIL: std::cell::RefCell<Option<(String, Vec<i64>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The generator of a drawing WHERE whose write raised at kept row `at`:
+/// put back to that row's draw ([GEN_FILTER_TRAIL]). Nothing when the
+/// statement drew no such trail, or `at` lies past it (a raise after the
+/// writes - the whole trail stands, as already burnt).
+fn gen_filter_failed_at(db: &mut Database, at: i32) {
+    let Some((name, trail)) = GEN_FILTER_TRAIL.with(|t| t.borrow_mut().take()) else { return };
+    let Some(v) = usize::try_from(at).ok().and_then(|i| trail.get(i)).copied() else { return };
+    if gen_cached(db, &name).is_some() {
+        db.gen_cache.insert(name.to_ascii_uppercase(), v);
+    } else {
+        burn_generator(db, &name, v);
+    }
 }
 
 /// The transaction blocking this write, if one is.
@@ -44697,10 +44729,43 @@ fn collect_dml_targets(
                 }
                 out.push((dp_no, r.slot, format, image));
                 dml_progress_set(out.len());
+                // the WHERE's draws so far, per kept row ([GEN_RUN_TRAIL])
+                if GEN_RUN.with(|m| !m.borrow().is_empty()) {
+                    let snap = GEN_RUN.with(|m| m.borrow().clone());
+                    GEN_RUN_TRAIL.with(|t| {
+                        let mut t = t.borrow_mut();
+                        t.resize(out.len() - 1, snap.clone());
+                        t.push(snap);
+                    });
+                }
             }
         }
     }
     Ok(out)
+}
+
+thread_local! {
+    /// [GEN_FILTER_TRAIL] for a WHERE the evaluator draws in ([GEN_RUN]):
+    /// the running generators after each kept row. A write that raises
+    /// at kept row k puts the WHERE's generators back to entry k - the
+    /// rows after it were never compared on the engine.
+    static GEN_RUN_TRAIL: std::cell::RefCell<Vec<std::collections::HashMap<String, (i64, i64)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [GEN_RUN_TRAIL]'s entry `at` put back over the running generators
+/// (only the names it holds: a SET list's own draws stay); nothing past
+/// the trail - a raise in the WHERE itself keeps every draw it made.
+fn gen_run_failed_at(at: i32) {
+    let snap = GEN_RUN_TRAIL.with(|t| usize::try_from(at).ok().and_then(|i| t.borrow().get(i).cloned()));
+    if let Some(snap) = snap {
+        GEN_RUN.with(|m| {
+            let mut m = m.borrow_mut();
+            for (k, v) in snap {
+                m.insert(k, v);
+            }
+        });
+    }
 }
 
 thread_local! {
@@ -47332,6 +47397,9 @@ fn execute_dml_collecting_inner(
                     }
                 }
             }
+            // the write walk ran to its end: a raise after it keeps every draw
+            GEN_FILTER_TRAIL.with(|t| t.borrow_mut().take());
+            GEN_RUN_TRAIL.with(|t| t.borrow_mut().clear());
             // THE WRITE WALK ENFORCES UNIQUENESS ROW AT A TIME, IN
             // RECORD-NUMBER ORDER (probed P1-P4/P10): each row is
             // rewritten and its changed index keys inserted BEFORE the
@@ -47593,6 +47661,9 @@ fn execute_dml_collecting_inner(
                     }
                 }
             }
+            // the write walk ran to its end: a raise after it keeps every draw
+            GEN_FILTER_TRAIL.with(|t| t.borrow_mut().take());
+            GEN_RUN_TRAIL.with(|t| t.borrow_mut().clear());
             // AFTER DELETE TRIGGERS run once the rows are gone; OLD is
             // what they read (an assignment refuses - the row is
             // already deleted), and a RAISE stops the statement
@@ -146444,6 +146515,8 @@ fn after_auth(
                         dml_fn_prepass(&mut database, &plan, &fn_calls, &bound_args, &SessionCtx { user, attach_id })
                             .map(|vals| FN_DML_VALS.with(|m| *m.borrow_mut() = vals))
                     };
+                    GEN_FILTER_TRAIL.with(|t| t.borrow_mut().take());
+                    GEN_RUN_TRAIL.with(|t| t.borrow_mut().clear());
                     let executed = match prepass {
                         Ok(()) => timed("execute", || {
                             execute_dml(&*plan, &mut database, &bound_args, &SessionCtx { user, attach_id })
@@ -146470,6 +146543,16 @@ fn after_auth(
                                 (ExecErr::Eval(_), Plan::Delete { .. }) => (0, 0, dml_progress()),
                                 _ => (0, 0, 0),
                             };
+                            if let (ExecErr::Eval(_), Plan::Update { gen_filter: Some(_), .. } | Plan::Delete { gen_filter: Some(_), .. }, Some(d)) =
+                                (&e, &*plan, database.as_mut())
+                            {
+                                gen_filter_failed_at(d, dml_progress());
+                            }
+                            if let (ExecErr::Eval(_), Plan::Update { .. } | Plan::Delete { .. }) = (&e, &*plan) {
+                                gen_run_failed_at(dml_progress());
+                            }
+                            GEN_FILTER_TRAIL.with(|t| t.borrow_mut().take());
+                            GEN_RUN_TRAIL.with(|t| t.borrow_mut().clear());
                             if std::env::var("FC_SRV_TRACE").is_ok() {
                                 eprintln!("[srv] dml failed: {}", e);
                             }
