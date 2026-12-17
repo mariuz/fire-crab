@@ -55,6 +55,8 @@ echo "--- 2 the forms the grammar has"
 both "2 HASH(x USING CRC32), HASH(x), CRYPT_HASH(x USING SHA256)" "SELECT HASH(B USING CRC32), HASH(V), CRYPT_HASH(B USING SHA256) IS NOT NULL FROM T WHERE ID = 1;" "-1035918283 49 <true>"
 both "2 an unknown column alone is still -206" "SELECT NOSUCH FROM T;" "-Column unknown"
 
+both "4 RECURSIVE after a comma in a WITH list is the parser's -104 at the word" "WITH X AS (SELECT 1 AS A FROM RDB\$DATABASE), RECURSIVE R AS (SELECT 1 AS N FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM R WHERE N < 3) SELECT N FROM R;" "Token unknown - line 1, column 46|-RECURSIVE"
+
 echo "parsetok: $ran cells"
 [ $fail -eq 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

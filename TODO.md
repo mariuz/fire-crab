@@ -146,7 +146,10 @@ tests that met one:
       single-column one; an ORDER BY over a bounded index range sorts where the engine walks in order.
 - [ ] The TRACE service (`isc_action_svc_trace_start`, 33 refused starts, 26 tests on `act.trace`).
 - [ ] A recursive CTE BESIDE another CTE (16 tests' first refusal): only the one-CTE WITH binds its
-      accumulated rows; `plan_over_source` takes a single bound source.
+      accumulated rows; `plan_over_source` takes a single bound source. PARTLY DONE 2026-12-17: plain
+      CTEs that name no other CTE are spliced in as derived tables and the walk answers. Left: a CTE
+      that READS the recursive one (`S AS (SELECT .. FROM R)`), and an unused CTE beside it (the
+      engine's -104 warning, which the one-CTE path does not raise).
 - [ ] DDL PRIVILEGES ARE RECORDED, NOT HONOURED: `GRANT CREATE TABLE TO U` writes the engine's
       RDB$USER_PRIVILEGES row but not the `SQL$TABLES` security class's ACL (so the ENGINE, opening the
       file, does not honour it) and this server checks no DDL privilege at all. A REVOKE of what was never
@@ -159,7 +162,8 @@ tests that met one:
       and key types (`remote.cpp`): something this server sends there is one byte off for a stricter
       reader. Reproduce with that package's library and compare the accept data byte for byte.
 - [ ] Service starts not framed (21): trace sessions (action 22), validate / repair, `local_backup`.
-- [ ] A self-referencing CTE beside another CTE (14).
+- [ ] A self-referencing CTE beside another CTE (14): see the recursive-CTE line above (the plain-CTE
+      half answers since 2026-12-17).
 - [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and
       everything that reads the view after.
 - [ ] `CREATE COLLATION` with attributes (`'NUMERIC-SORT=1'`, `'LOCALE=..'`, 25) and a USER collation in a

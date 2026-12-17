@@ -35,6 +35,20 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 - **...AND SO DOES `NEXT VALUE FOR`.** The phrase lexes whole in a WHERE
   now (a column named NEXT stays a column) and draws by the sequence's
   own increment (`qa/serve-real-genwhere.sh` section 1, 14 cells).
+- **A RECURSIVE CTE BESIDE PLAIN ONES ANSWERS.** Only the one-CTE WITH binds
+  a walk's accumulated rows, so a `WITH RECURSIVE` that also declared a
+  plain CTE refused. When the self-referencing CTE is the only one, names
+  no other CTE, every CTE is read, and the others name none of the list,
+  the others are spliced into the main query as derived tables and the
+  walk plans as before: joined, LEFT JOINed to a grouped CTE, cross-joined
+  (`qa/serve-real-recursive.sh`, 4 new cells and a closed gap, plus one
+  recorded join-driver divergence like its table twin). A CTE over the
+  walk stays refused.
+- **RECURSIVE AFTER A COMMA IS THE PARSER'S -104.** `WITH X AS (..),
+  RECURSIVE R AS (..)` answered a bare 42000; the engine's grammar takes
+  RECURSIVE only after WITH (Token unknown at the word, column measured).
+  The verdict now names a whole word token, not its first character
+  (`qa/serve-real-parsetok.sh` 4).
 - **COUNT(DISTINCT) OVER UTF8 TEXT ON THE BLR ROUTE.** fire-crab-exe keyed
   every text by its trimmed value, so 'a', 'a ' and 'a  ' were one; the
   engine's aggregate-distinct sort keys a UTF8 text under the set's own

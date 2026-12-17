@@ -58208,6 +58208,40 @@ fn token_unknown_verdict(sql: &str) -> Option<EvalErr> {
             found = Some(found.map_or(at, |f| f.min(at)));
         }
     }
+    // RECURSIVE belongs right after WITH and nowhere else in its list
+    // (parse.y with_clause): after a comma it is Token unknown at the
+    // word (measured: `WITH X AS (..), RECURSIVE R AS (..)` names
+    // RECURSIVE at its column; this server read it as the list's mark)
+    if up.trim_start().starts_with("WITH") {
+        let mut depth = 0i32;
+        let mut last_comma = false;
+        let mut j = 0;
+        while j < b.len() {
+            match b[j] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b',' if depth == 0 => {
+                    last_comma = true;
+                    j += 1;
+                    continue;
+                }
+                c if c.is_ascii_whitespace() => {
+                    j += 1;
+                    continue;
+                }
+                _ => {
+                    if last_comma && depth == 0 && up[j..].starts_with("RECURSIVE")
+                        && !b.get(j + 9).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$')
+                    {
+                        found = Some(found.map_or(j, |f| f.min(j)));
+                        break;
+                    }
+                }
+            }
+            last_comma = false;
+            j += 1;
+        }
+    }
     // HASH takes one operand, or one and `USING <algorithm>` (parse.y
     // system_function_special_syntax): a comma after the first operand is
     // Token unknown at the comma (measured: `HASH(B, CRC32)` names ","
@@ -58246,8 +58280,14 @@ fn token_unknown_verdict(sql: &str) -> Option<EvalErr> {
         Some(at) => at,
         None => bare_star_token(sql)?,
     };
-    let (line, col) = text_line_col(sql, &sql[at..at + 1])?;
-    Some(EvalErr::TokenUnknown { line, col, token: sql[at..at + 1].to_string() })
+    // a word is the token whole; anything else its one character
+    let end = if b[at].is_ascii_alphabetic() {
+        at + b[at..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'$').count()
+    } else {
+        at + 1
+    };
+    let (line, col) = text_line_col(sql, &sql[at..end])?;
+    Some(EvalErr::TokenUnknown { line, col, token: sql[at..end].to_string() })
 }
 
 /// A RESERVED WORD WHERE A CONSTRAINT'S NAME STANDS is the parser's
@@ -61602,7 +61642,12 @@ fn parse_with(sql: &str) -> Option<(Vec<(String, ViewDef)>, String, bool)> {
             return None;
         }
         let mut name: String = t[start..i].to_string();
-        // `WITH RECURSIVE` marks the whole list; the name follows it
+        // `WITH RECURSIVE` marks the whole list; the name follows it -
+        // right after WITH only (after a comma the parser's -104 at the
+        // word: [token_unknown_verdict])
+        if name.eq_ignore_ascii_case("RECURSIVE") && !ctes.is_empty() {
+            return None;
+        }
         if name.eq_ignore_ascii_case("RECURSIVE") {
             recursive = true;
             skip_ws(b, &mut i);
@@ -68915,6 +68960,54 @@ fn plan_query_inner_at_body(
                 });
                 return Some(Plan::Refused);
             }
+            // A SELF-REFERENCING CTE BESIDE PLAIN ONES: when it is the only
+            // one, names no other CTE, and no other CTE names any of the
+            // list, the others are ordinary derived tables of the main
+            // query - spliced in as such, which leaves the one-CTE WITH
+            // the fixpoint below binds. Measured on 2182: `WITH X AS
+            // (SELECT ID FROM T WHERE ID > 1), R AS (<tree walk>) SELECT
+            // .. FROM R JOIN X ..` answers the walk's rows X keeps. A
+            // CTE over R stays refused (spliced, it reads R from inside a
+            // derived table, which the bound rows do not reach).
+            let (ctes, main) = {
+                let used0 = cte_used(&ctes, &main);
+                let selfref: Vec<usize> = (0..ctes.len())
+                    .filter(|&i| {
+                        used0[i]
+                            && split_recursive_body(&ctes[i].1.source)
+                                .is_some_and(|(_, rec)| bound_refs(&rec, &ctes[i].0) > 0)
+                    })
+                    .collect();
+                let names_cte = |i: usize, skip_self: bool| {
+                    from_names(&ctes[i].1.source)
+                        .iter()
+                        .any(|n| idx_of(n).is_some() && !(skip_self && n.eq_ignore_ascii_case(&ctes[i].0)))
+                };
+                match selfref.as_slice() {
+                    [r] if recursive
+                        && ctes.len() > 1
+                        && !names_cte(*r, true)
+                        && (0..ctes.len()).filter(|i| i != r).all(|i| !names_cte(i, false))
+                        // an UNUSED one is the engine's warning, which the
+                        // one-CTE path below has no list to raise from
+                        && used0.iter().all(|u| *u) =>
+                    {
+                        let others: Vec<(String, ViewDef)> =
+                            ctes.iter().enumerate().filter(|(i, _)| i != r).map(|(_, c)| c.clone()).collect();
+                        match splice_ctes_deep(&main, &others, true) {
+                            Some(m) => {
+                                if trace {
+                                    eprintln!("[srv] plan: CTEs beside the recursive one spliced as {:?}", m);
+                                }
+                                (vec![ctes[*r].clone()], m)
+                            }
+                            None => (ctes, main),
+                        }
+                    }
+                    _ => (ctes, main),
+                }
+            };
+            let cte_names: Vec<String> = ctes.iter().map(|(n, _)| n.to_ascii_uppercase()).collect();
             // WHICH CTEs THE STATEMENT READS, and the aliases its main
             // query binds at its own level - both read off the text as
             // written, before the bodies are spliced ([cte_used],

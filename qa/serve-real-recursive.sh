@@ -531,15 +531,15 @@ differs "WHERE 1=1 names neither stream"          "$TRW SELECT M.MID FROM C R JO
 both "the table written FIRST"            "$TRW SELECT M.MID FROM JM M JOIN C R ON M.ID = R.ID"
 both "LEFT JOIN from the walk"            "$TRW SELECT R.ID, M.MID FROM C R LEFT JOIN JM M ON M.ID = R.ID"
 both "ORDER BY collapses it"              "$TRW SELECT M.MID FROM C R JOIN JM M ON M.ID = R.ID ORDER BY M.MID"
-# ...and a RECORDED CAPABILITY GAP found while measuring the above: the walk
-# joined to ANOTHER CTE refuses at PREPARE where the engine answers. Joined
-# to a TABLE, a DERIVED TABLE or a VIEW it answers, so it is the second CTE
-# that is not servable rather than the join. Pre-existing on `ae84769`.
-gap "a recursive CTE JOINED to another CTE" \
+# ...and the walk joined to ANOTHER CTE, which refused at PREPARE (a
+# recorded gap from `ae84769`) until 2026-12-17 spliced the plain CTE in
+# as a derived table: it answers now, and walk-first is the SAME
+# driver-order divergence as the table cells above, the other order agrees.
+differs "a recursive CTE JOINED to another CTE" \
      "WITH RECURSIVE C AS (SELECT ID, PARENT FROM TREE WHERE PARENT IS NULL
         UNION ALL SELECT T2.ID, T2.PARENT FROM TREE T2 JOIN C ON T2.PARENT = C.ID),
         Q AS (SELECT MID, ID FROM JM) SELECT Q.MID FROM C R JOIN Q ON Q.ID = R.ID"
-gap "...the two written the other way round" \
+both "...the two written the other way round" \
      "WITH RECURSIVE C AS (SELECT ID, PARENT FROM TREE WHERE PARENT IS NULL
         UNION ALL SELECT T2.ID, T2.PARENT FROM TREE T2 JOIN C ON T2.PARENT = C.ID),
         Q AS (SELECT MID, ID FROM JM) SELECT Q.MID FROM Q JOIN C R ON Q.ID = R.ID"
@@ -577,6 +577,34 @@ both "a cycle raises the same 54001" "WITH RECURSIVE C AS (SELECT ID, PARENT FRO
 # own call sites, silently disabled the first cell added above it - bash
 # runs top to bottom, so the call was "command not found" and the cell did
 # nothing while the gate still reported OK for everything else.
+# A SELF-REFERENCING CTE BESIDE PLAIN ONES (2026-12-17): when it is the
+# only one, names no other CTE, and the others name none of the list,
+# they are derived tables of the main query - answered. A CTE OVER the
+# recursive one, and an unused one beside it (the engine's warning),
+# stay refused.
+both "beside a plain CTE the main query joins" \
+     "WITH RECURSIVE X AS (SELECT ID FROM ORG WHERE ID > 1),
+        R AS (SELECT ID, PARENT, 0 AS LVL FROM ORG WHERE PARENT IS NULL
+          UNION ALL SELECT O.ID, O.PARENT, R.LVL + 1 FROM ORG O JOIN R ON O.PARENT = R.ID)
+      SELECT R.ID, R.LVL FROM R JOIN X ON X.ID = R.ID ORDER BY 1"
+both "beside a grouped CTE, LEFT JOINed" \
+     "WITH RECURSIVE R AS (SELECT ID, PARENT, 0 AS LVL FROM ORG WHERE PARENT IS NULL
+          UNION ALL SELECT O.ID, O.PARENT, R.LVL + 1 FROM ORG O JOIN R ON O.PARENT = R.ID),
+        K AS (SELECT PARENT, COUNT(*) AS N FROM ORG GROUP BY PARENT)
+      SELECT R.ID, R.LVL, K.N FROM R LEFT JOIN K ON K.PARENT = R.ID ORDER BY 1"
+both "beside a CTE with a column list, in the walk's own order" \
+     "WITH RECURSIVE X (XID) AS (SELECT MIN(ID) FROM ORG),
+        R AS (SELECT ID, PARENT, 0 AS LVL FROM ORG WHERE PARENT IS NULL
+          UNION ALL SELECT O.ID, O.PARENT, R.LVL + 1 FROM ORG O JOIN R ON O.PARENT = R.ID)
+      SELECT R.ID FROM R, X WHERE R.ID > X.XID"
+both "a counter beside a plain CTE, CROSS JOINed" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 3),
+        Z AS (SELECT 7 AS K FROM RDB\$DATABASE)
+      SELECT C.N, Z.K FROM C CROSS JOIN Z ORDER BY 1"
+gap "a CTE over the recursive one" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 5),
+        S AS (SELECT N * 10 AS M FROM C) SELECT M FROM S ORDER BY M"
+
 engine_errs "a recursion that never terminates" \
      "WITH RECURSIVE C AS (SELECT 1 AS N FROM RDB\$DATABASE
         UNION ALL SELECT N+1 FROM C) SELECT N FROM C"
@@ -592,8 +620,8 @@ engine_errs "UNION rather than UNION ALL" \
         UNION SELECT N+1 FROM C WHERE N < 3) SELECT N FROM C"
 
 rm -f "$A" "$B"
-if [ "$ran" -lt 77 ]; then
-    echo "DIFF only $ran checks ran (expected at least 77) - did one silently skip?"
+if [ "$ran" -lt 82 ]; then
+    echo "DIFF only $ran checks ran (expected at least 82) - did one silently skip?"
     fail=1
 fi
 exit $fail
