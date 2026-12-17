@@ -37,6 +37,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   write side a read-only transaction refuses. Its id is reserved like any
   other's; its writes are still the engine's 25006 (`qa/serve-real-curtx.sh`
   section 4, MON$TRANSACTIONS' read-only row included).
+- **`CAST(.. AS VARBINARY(n) | BINARY(n))` IS SERVED.** The grammar's
+  binary types (CHAR / VARCHAR in OCTETS) were no cast target here, so
+  every such statement refused; they describe and answer as the engine's
+  (sqltype 448 / 452, charset OCTETS). And `CHAR_LENGTH` over a system
+  sub_type is its octet count, as on the engine (`qa/serve-real-viewsort.sh`
+  cell 3).
 
 ## 2026-12-17 — a BLR blob reads as text
 

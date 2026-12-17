@@ -94679,9 +94679,13 @@ fn parse_cast_target(b: &[char], pos: &mut usize) -> Option<CastTarget> {
             },
         });
     }
+    // BINARY(n) / VARBINARY(n) are CHAR(n) / VARCHAR(n) CHARACTER SET
+    // OCTETS (parse.y: binary_character_type), with no set or collation
+    // of their own to write
+    let binary = matches!(ku.as_str(), "BINARY" | "VARBINARY");
     let pad = match ku.as_str() {
-        "VARCHAR" => false,
-        "CHAR" | "CHARACTER" => true,
+        "VARCHAR" | "VARBINARY" => false,
+        "CHAR" | "CHARACTER" | "BINARY" => true,
         _ => return None,
     };
     // a required (n) width
@@ -94701,6 +94705,12 @@ fn parse_cast_target(b: &[char], pos: &mut usize) -> Option<CastTarget> {
         return None;
     }
     *pos += 1;
+    if binary {
+        if len == 0 || len > 32767 || len > if pad { 32767 } else { 32765 } {
+            return None;
+        }
+        return Some(CastTarget::Text { len, pad, synthetic: false, cs: Some(fire_crab_ods::intl::CS_OCTETS) });
+    }
     // `CHARACTER SET <name>` and, after it, `COLLATE <name>` - the two
     // optional tails a TEXT cast target takes. Both are read here so a
     // spelling this server cannot serve REFUSES rather than answering
@@ -100946,6 +100956,18 @@ fn resolve_expr_inner(
             // resolves (a blob has no expression type here), so the
             // length is recognised on the RAW shape and reads the
             // stored blob at eval ([SysFn::BlobOctetLength])
+            // CHAR_LENGTH over a SYSTEM sub_type (BLR, ACL ..): no text
+            // filter is asked, its characters are its octets (measured on
+            // 2182: CHAR_LENGTH(RDB$VIEW_BLR) = OCTET_LENGTH) - read as
+            // OCTETS ([blob_text_of])
+            if let (SysFn::CharLength, [RawExpr::Col(name)]) = (f, args.as_slice()) {
+                if let Some(rc) = find_col(columns, name) {
+                    let fid = rc.field_id as usize;
+                    if descs.get(fid).is_some_and(|d| d.dtype == dtype::BLOB && d.sub_type > 1) && !is_computed_fid(descs, fid) {
+                        return Some(Expr::Func(SysFn::CharLength, vec![Expr::BlobText(fid, fire_crab_ods::intl::CS_OCTETS)]));
+                    }
+                }
+            }
             if let (SysFn::OctetLength, [RawExpr::Col(name)]) = (f, args.as_slice()) {
                 let rc = find_col(columns, name);
                 if let Some(d) = rc.and_then(|rc| descs.get(rc.field_id as usize)) {

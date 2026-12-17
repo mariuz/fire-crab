@@ -54,7 +54,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         `qa/serve-real-blrprint.sh` (2026-12-17). Left: the other system sub_types' filters (ACL 3, format 6,
         transaction description 7, debug info 9) still refuse; a CAST of a system blob into OCTETS is its bytes and a BLR's
         into text the printer's (2026-12-17, `qa/serve-real-viewsort.sh`); `CAST(.. AS VARBINARY(n))` and
-        `CHAR_LENGTH` over one still refuse. Found compiling the gate's bodies here: `CREATE VIEW .. ORDER BY`
+        `CHAR_LENGTH` over one answer too. Found compiling the gate's bodies here: `CREATE VIEW .. ORDER BY`
         (in since 2026-12-17), `EXCEPTION e USING (..)` and `RETURN CASE .. ELSE COALESCE(..) END` (both in
         since 2026-12-17, `qa/serve-real-bodyforms.sh`; left: `ELSE COALESCE(<an INTEGER parameter>, 0)`); a loop's `blr_label` is its depth, as on the
         engine (2026-12-17, bodyforms cell 4);
