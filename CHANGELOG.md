@@ -56,6 +56,19 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   to TEXT, the pretty printer's lines run together. This server refused
   both with isc_nofilter(2, 1) / (3, 1). The other system sub_types still
   refuse into text, as on the engine.
+- **`EXCEPTION .. USING (..)` COMPILES.** A routine raising an exception
+  with parameters was refused (a bare 42000); it is blr_abort with
+  blr_exception_params - the name, a word count, the values - and the
+  raise fills @1, @2 .. (`*** null ***` for a NULL), which the runtime
+  already did for a body the engine compiled.
+- **A FUNCTION CALL IN A SEARCHED CASE'S BRANCH COMPILES.** `RETURN CASE
+  WHEN .. THEN 'pos' ELSE COALESCE(NULL, 'neg') END` (or UPPER, or a
+  concatenation, in any branch) was refused in a routine: the branch was
+  typed by the narrow CASE typer. It is typed by the union column laws
+  now, as the engine's MAKE_desc_from_list does. `qa/serve-real-bodyforms.sh`
+  (4 cells: the stored BLR of every body byte for byte, the raises and
+  the answers; the previous binary differs in all 4). Left: a COALESCE
+  over an integer parameter in a branch (`ELSE COALESCE(A, 0)`) refuses.
 
 ## 2026-12-16 — the transaction's own id
 

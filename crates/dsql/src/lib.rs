@@ -5178,6 +5178,18 @@ impl<'a> P<'a> {
     /// FF13-FF22). Everything else falls back to [P::branch_dsc], keeping
     /// the existing FILTER surface byte-identical; anything untyped
     /// refuses (fail-closed).
+    /// What a searched CASE's branch contributes to its CAST: a case-folding,
+    /// a concatenation or a COALESCE by the union column laws (measured on
+    /// 2182 off RDB$FUNCTION_BLR: `CASE .. THEN 'pos' ELSE COALESCE(NULL,
+    /// 'neg') END`, `.. ELSE UPPER('neg')`, `.. ELSE COALESCE(A, 0)` store
+    /// the engine's bytes), everything else [P::branch_dsc] as before.
+    fn case_branch_dsc(&self, v: &Val) -> Option<BranchDsc> {
+        match v {
+            Val::Upper(..) | Val::Lower(..) | Val::Concat(..) | Val::Coalesce(..) => self.union_branch_dsc(v),
+            other => self.branch_dsc(other),
+        }
+    }
+
     fn filter_branch_dsc(&self, v: &Val) -> Option<BranchDsc> {
         match v {
             Val::SysFn(name, args) if name == "MOD" => {
@@ -5534,7 +5546,7 @@ impl<'a> P<'a> {
             }
             let mut branches: Vec<&Val> = arms.iter().map(|(_, v)| v).collect();
             branches.push(&els);
-            let dsc = self.unify_branches(&branches)?;
+            let dsc = self.unify_branches_typed(&branches, Self::case_branch_dsc)?;
             let mut tree = els;
             for (c, v) in arms.into_iter().rev() {
                 tree = Val::ValueIf(Box::new(c), Box::new(v), Box::new(tree));
@@ -11938,6 +11950,9 @@ enum TrigStmt {
     ExecProc(String, Vec<Val>, Vec<u16>),
     /// EXCEPTION name; - blr_abort by name
     ExceptionRaise(String, Option<String>),
+    /// `EXCEPTION <name> USING (<v>, ..)`: blr_abort with condition 7
+    /// (blr_exception_params), the name, a word count, the values
+    ExceptionUsing(String, Vec<Val>),
     /// a bare `EXCEPTION;` inside a handler - RE-RAISE the caught
     /// exception: blr_abort with condition 5 (blr_raise), no name
     /// (probed from the engine's stored BLR for `WHEN ... DO EXCEPTION;`)
@@ -12379,6 +12394,7 @@ fn emit_trig_stmt(out: &mut Vec<u8>, st: &TrigStmt) {
                 | TrigStmt::UpdateOrInsert { .. }
                 | TrigStmt::Merge { .. }
                 | TrigStmt::ExceptionRaise(..)
+                | TrigStmt::ExceptionUsing(..)
                 | TrigStmt::ExceptionReraise
                 | TrigStmt::ExecSql(..)
                 | TrigStmt::ExecInto { .. }
@@ -12526,6 +12542,18 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                     out.extend_from_slice(&(msg.len() as u16).to_le_bytes());
                     out.extend_from_slice(msg.as_bytes());
                 }
+            }
+        }
+        TrigStmt::ExceptionUsing(name, args) => {
+            // measured off RDB$PROCEDURE_BLR on 2182: `blr_abort,
+            // blr_exception_params, 2, 'E','1', 2,0, <v1>, <v2>`
+            out.push(blr::ABORT);
+            out.push(7);
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            for a in args {
+                emit_val(out, a);
             }
         }
         TrigStmt::ExceptionReraise => {
@@ -19069,6 +19097,31 @@ impl<'a> P<'a> {
             } else {
                 None
             };
+            // `USING (<values>)` - the engine's grammar takes it only
+            // after a bare name (`EXCEPTION E 'msg' USING (..)` is -104)
+            if message.is_none() && self.kw("USING") {
+                if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
+                    return None;
+                }
+                self.i += 1;
+                let mut args = Vec::new();
+                loop {
+                    args.push(self.val()?);
+                    match self.t.get(self.i) {
+                        Some(Tok::Comma) => self.i += 1,
+                        Some(Tok::RParen) => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+                if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
+                    return None;
+                }
+                self.i += 1;
+                return Some(TrigStmt::ExceptionUsing(name, args));
+            }
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                 return None;
             }

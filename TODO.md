@@ -56,8 +56,8 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         transaction description 7, debug info 9) still refuse; a CAST of a system blob into OCTETS is its bytes and a BLR's
         into text the printer's (2026-12-17, `qa/serve-real-viewsort.sh`); `CAST(.. AS VARBINARY(n))` and
         `CHAR_LENGTH` over one still refuse. Found compiling the gate's bodies here: `CREATE VIEW .. ORDER BY`
-        (in since 2026-12-17) and `EXCEPTION e USING (..)` refuse (a bare 42000), as
-        does `RETURN CASE .. ELSE COALESCE(..) END` in a function; and a `WHILE` after a `FOR SELECT` whose
+        (in since 2026-12-17), `EXCEPTION e USING (..)` and `RETURN CASE .. ELSE COALESCE(..) END` (both in
+        since 2026-12-17, `qa/serve-real-bodyforms.sh`; left: `ELSE COALESCE(<an INTEGER parameter>, 0)`); and a `WHILE` after a `FOR SELECT` whose
         body is one statement is `blr_label 2` here, `blr_label 1` on the engine (the stored bytes differ);
   - [ ] `HASH(<blob>)` refuses;
   - [x] a transaction has no id before its first write: `CURRENT_TRANSACTION` refused in every form and
@@ -113,7 +113,7 @@ tests that met one:
       (`WITH CALLER PRIVILEGES`, `ON EXTERNAL`, the FOR form with a transaction of its own, expressions as
       parameters; `WITH AUTONOMOUS | COMMON TRANSACTION` is in since 2026-12-16), FOR SELECT shapes (~20),
       `RDB$SET_CONTEXT` with a subselect or expression argument (13), `UPDATE OR INSERT` (6), `EXCEPTION ..
-      USING (..)`, `SET TIME ZONE`, `LOCALTIME`, `BREAK`; `SQL SECURITY DEFINER / INVOKER` (needs the body
+      USING (..)` (in since 2026-12-17), `SET TIME ZONE`, `LOCALTIME`, `BREAK`; `SQL SECURITY DEFINER / INVOKER` (needs the body
       to RUN as its owner, not only the flag); packages (29 tests' first refusal); UDR `EXTERNAL NAME`.
 - [ ] A TRIGGER's local typed by a domain / `TYPE OF` / `NOT NULL` (the BLR is right and refused: trigger
       frames have no variable rules or domain defaults), and a function call as a statement in a trigger
