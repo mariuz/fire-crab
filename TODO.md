@@ -143,7 +143,7 @@ tests that met one:
       token positions in `crates/dsql`'s lexer and a (position, BLR offset) entry per statement.
 - [ ] CREATE DOMAIN, what still refuses: (a `DATE '..'` literal in a CHECK's BETWEEN, `char varying` with
       no length, DECFLOAT and INT128 defaults past INT64 all answer since 2026-12-17,
-      `qa/serve-real-unsized.sh`). COMMENT ON PACKAGE. CREATE COLLATION `FROM EXTERNAL`
+      `qa/serve-real-unsized.sh`). (COMMENT ON PACKAGE answers since 2026-12-17, `qa/serve-real-commentpkg.sh`.) CREATE COLLATION `FROM EXTERNAL`
       and with a specific-attributes string (`'NUMERIC-SORT=1'`, 23).
 - [ ] Scalar subselects in a routine: `LIST()` (measured: blr_agg_list, the value, the delimiter - a
       written `','` when omitted). An aggregate over an expression is in.

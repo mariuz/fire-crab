@@ -7386,6 +7386,9 @@ pub enum CommentTarget {
     Function(String),
     /// `COMMENT ON DATABASE` - the single `RDB$DATABASE` row (no name)
     Database,
+    /// `COMMENT ON PACKAGE <name>` - the `RDB$PACKAGES` row (header and
+    /// body share it)
+    Package(String),
 }
 
 /// A `RDB$DESCRIPTION` cell value from comment text: a text blob written
@@ -7637,6 +7640,20 @@ pub fn comment_on(
             patch_sys_row(file, page_size, "RDB$FUNCTIONS", frel,
                 move |v| text_eq(v.get(name_fid), &nm) && !matches!(v.get(pkg_fid), Some(Value::Text(_))),
                 &[("RDB$DESCRIPTION", value)])?;
+        }
+        CommentTarget::Package(name) => {
+            let name = name.trim().to_string();
+            let prel = crate::resolve_relation(file, page_size, "RDB$PACKAGES")
+                .ok_or("RDB$PACKAGES not found")?;
+            let name_fid = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")?;
+            let nm = name.clone();
+            let pred = move |v: &[Value]| text_is(v.get(name_fid), &nm);
+            if find_sys_row_slot(file, page_size, "RDB$PACKAGES", prel, &pred).is_none() {
+                // DYN 256, the name schema-qualified (measured on 2182)
+                return Err(format!("Package \"PUBLIC\".\"{}\" not found", name));
+            }
+            let value = description_blob(file, page_size, prel, text)?;
+            patch_sys_row(file, page_size, "RDB$PACKAGES", prel, pred, &[("RDB$DESCRIPTION", value)])?;
         }
         CommentTarget::Database => {
             // the singleton RDB$DATABASE row - the description blob is owned

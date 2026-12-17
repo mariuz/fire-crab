@@ -2511,6 +2511,21 @@ fn respond_ddl_meta(
             }
         }
     }
+    // COMMENT ON A PACKAGE THAT IS NOT THERE (DYN 256, measured on 2182):
+    // "unsuccessful metadata update / COMMENT ON "PUBLIC"."P" failed /
+    // Package "PUBLIC"."P" not found", 42000
+    if let (Some(rest), Plan::Comment { .. }) = (err_text.strip_prefix("Package "), plan) {
+        if let Some(qn) = rest.strip_suffix(" not found") {
+            let mut w = W::default();
+            w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+            w.int(1).int(GDS_NO_META_UPDATE)
+                .int(1).int(336397259).int(2).bytes(qn.as_bytes())
+                .int(1).int(336068864).int(2).bytes(qn.as_bytes())
+                .int(0);
+            w.send(s, enc)?;
+            return Ok(true);
+        }
+    }
     // A FOREIGN KEY ACROSS THE PERSISTENT / TEMPORARY LINE (DYN 232, "@1
     // cannot reference @2", SQLSTATE HY000): the two operands arrive
     // spelled and quoted by the writer, and ride as two string arguments
@@ -36943,7 +36958,7 @@ fn plan_comment(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     }
     let kind = [
         "TABLE", "VIEW", "COLUMN", "INDEX", "SEQUENCE", "GENERATOR", "EXCEPTION", "ROLE", "DOMAIN",
-        "PROCEDURE", "FUNCTION", "DATABASE",
+        "PROCEDURE", "FUNCTION", "DATABASE", "PACKAGE",
     ]
     .into_iter()
     .find(|k| find_word(&masked, k, kind_start) == Some(first))?;
@@ -36997,6 +37012,7 @@ fn plan_comment(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             let name = unquote_ident(target_str)?;
             fire_crab_ods::ddl::CommentTarget::Function(name)
         }
+        "PACKAGE" => fire_crab_ods::ddl::CommentTarget::Package(canon_ident(target_str)?),
         "DATABASE" => {
             // COMMENT ON DATABASE has no object name
             if !target_str.is_empty() {
