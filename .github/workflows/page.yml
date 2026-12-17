@@ -27,6 +27,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
+      actions: read
     concurrency:
       group: pages
       cancel-in-progress: false
@@ -34,8 +35,8 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           name: ${{ inputs.artifact }}
@@ -46,7 +47,7 @@ jobs:
           [ -s "$RUNNER_TEMP/in/${{ inputs.file }}" ] || { echo "the run left no data: the page stays as it is"; exit 0; }
           bash qa/site-build.sh "${{ inputs.name }}" "$RUNNER_TEMP/in/${{ inputs.file }}" "$RUNNER_TEMP/site"
           echo "built=1" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         if: steps.build.outputs.built == '1'
         with:
           # one name per data file: a workflow with two publications (a
@@ -54,12 +55,14 @@ jobs:
           # of one name, and the deployment refuses to choose
           name: github-pages-${{ inputs.name }}
           path: ${{ runner.temp }}/site
+          # v4 on leaves dotfiles out unless asked; the site's .nojekyll is one
+          include-hidden-files: true
       # The deployment looks the artifact up by name in the run's list,
       # which can lag the upload by a moment: nightly 50009917020 asked
       # 0.3 s after the upload, found the run's 3 other artifacts and
       # "No artifacts named github-pages-full". So a failed first try
       # waits and tries once more; only that second failure fails the job.
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v5
         if: steps.build.outputs.built == '1'
         id: deploy
         continue-on-error: true
@@ -68,7 +71,7 @@ jobs:
       - name: Let the artifact list catch up
         if: steps.build.outputs.built == '1' && steps.deploy.outcome == 'failure'
         run: sleep 20
-      - uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v5
         if: steps.build.outputs.built == '1' && steps.deploy.outcome == 'failure'
         id: deploy2
         with:

@@ -35,7 +35,7 @@ jobs:
       SUITE_COMMIT: ${{ inputs.suite || 'fad590496feed1a4540e6e72e31107a8cec66f0c' }}
       FC_SRV_TRACE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release
@@ -75,7 +75,7 @@ jobs:
           exit $rc
       - name: Keep the results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: upstream
           path: |
@@ -97,6 +97,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
+      actions: read
     uses: ./.github/workflows/page.yml
     with:
       name: upstream

@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release
@@ -34,7 +34,7 @@ jobs:
           [ -s "$RUNNER_TEMP/sweep.log" ] || exit 0
           python3 qa/site-data.py --tier full --log "$RUNNER_TEMP/sweep.log" --summary "$RUNNER_TEMP/sweep.out" \
             --tests "$RUNNER_TEMP/tests.log" --cxx "$RUNNER_TEMP/cxx.log" > "$RUNNER_TEMP/status.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: status
@@ -42,7 +42,7 @@ jobs:
           if-no-files-found: ignore
       - name: Keep the log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sweep-full
           path: |
@@ -58,6 +58,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
+      actions: read
     uses: ./.github/workflows/page.yml
     with:
       name: full
@@ -71,7 +72,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release
@@ -85,7 +86,7 @@ jobs:
           cp "$RUNNER_TEMP/bench2.txt" "$RUNNER_TEMP/bench.txt"; cat "$RUNNER_TEMP/bench.txt"
           python3 qa/bench-data.py "$RUNNER_TEMP"/bench[123].txt > "$RUNNER_TEMP/perf.json"
           { echo "## Speed beside the engine (ms per statement)"; echo; echo '```'; cat "$RUNNER_TEMP/bench.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: perf
           path: |
@@ -99,6 +100,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
+      actions: read
     uses: ./.github/workflows/page.yml
     with:
       name: perf

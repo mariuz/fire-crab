@@ -20,7 +20,7 @@ runs:
     # and not only when every later step of the job passes.
     - name: Engine from the cache
       id: cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: |
           ~/firebird-built
@@ -60,7 +60,7 @@ runs:
 
     - name: Keep the build
       if: steps.cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: |
           ~/firebird-built
@@ -104,6 +104,12 @@ runs:
         git -C ~/firebird-src sparse-checkout set src/lock
         git -C ~/firebird-src checkout -q "${{ inputs.commit }}"
         echo "FB_SRC=$HOME/firebird-src" >> "$GITHUB_ENV"
+
+    # the gates' node-firebird client runs on a current Node, not the
+    # runner image's own
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '24'
 
     - name: The clients the gates drive
       shell: bash

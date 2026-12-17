@@ -29,7 +29,7 @@ jobs:
     env:
       OLTP_COMMIT: ${{ inputs.commit || 'e9b158e88b1a9814a3f62b49ca4ded084d2a8364' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release
@@ -47,7 +47,7 @@ jobs:
           test -s "$RUNNER_TEMP/oltp/oltp-emul.json"
       - name: Keep the results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: oltp-emul
           path: |
@@ -63,6 +63,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
+      actions: read
     uses: ./.github/workflows/page.yml
     with:
       name: oltp
