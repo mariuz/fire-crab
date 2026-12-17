@@ -2389,6 +2389,28 @@ fn respond_ddl_meta(
         object,
         inner: Box::new(EvalErr::Status(inner)),
     };
+    // A COLUMN OVER A DOMAIN THAT DOES NOT EXIST (measured on 2182, CREATE
+    // TABLE and ALTER TABLE ADD alike): *Specified domain or source column
+    // @1 does not exist* (isc_dsql_domain_not_found) after -607 *Invalid
+    // command*, inside the verb's wrapper - 42000. The writer's text is
+    // "Domain <name> is not defined" ([fire_crab_ods::ddl])
+    if let Some(dom) = err_text.strip_prefix("Domain ").and_then(|r| r.strip_suffix(" is not defined")) {
+        if let Some((verb, object)) = verb_of(plan) {
+            let e = ddl_failed(
+                verb,
+                object,
+                vec![
+                    StatusItem::Gds(GDS_SQLERR),
+                    StatusItem::Num(-607),
+                    StatusItem::Gds(335544570), // isc_dsql_command_err
+                    StatusItem::Gds(335544641), // isc_dsql_domain_not_found
+                    StatusItem::Str(format!("\"PUBLIC\".\"{}\"", dom.trim().trim_matches('"'))),
+                ],
+            );
+            respond_eval_error(s, enc, &e)?;
+            return Ok(true);
+        }
+    }
     if let Plan::CreateTable { name, cols, .. } = plan {
         let dup = cols.iter().enumerate().find_map(|(i, c)| cols[..i].iter().any(|p| p.name == c.name).then_some(&c.name));
         if let (Some(col), "duplicate key in unique index") = (dup, err_text) {
@@ -24718,6 +24740,77 @@ fn check_source_fields<'a>(source: &str, cols: impl Iterator<Item = &'a str>) ->
     out
 }
 
+/// The first `CAST(<x> AS <name>)` / `CAST(<x> AS TYPE OF <name>)` whose
+/// target is no built-in type and no domain of the database - its name,
+/// canonical. Quoted names and `TYPE OF COLUMN` are left to the planner.
+fn unknown_cast_domain(sql: &str, db: &Database) -> Option<String> {
+    const TYPES: &[&str] = &[
+        "SMALLINT", "INTEGER", "INT", "BIGINT", "INT128", "FLOAT", "DOUBLE", "REAL", "DECIMAL", "NUMERIC",
+        "DECFLOAT", "DATE", "TIME", "TIMESTAMP", "CHAR", "CHARACTER", "VARCHAR", "NCHAR", "NATIONAL",
+        "BLOB", "BOOLEAN", "BINARY", "VARBINARY", "LONG",
+    ];
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let b = up.as_bytes();
+    let mut from = 0;
+    while let Some(at) = find_word(&up, "CAST", from) {
+        from = at + 4;
+        let mut k = from;
+        while k < b.len() && b[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if b.get(k) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = matching_paren(b, k) else { continue };
+        // the AS at the cast's own depth, the last one
+        let (mut depth, mut as_at) = (0i32, None);
+        let mut i = k + 1;
+        while i < close {
+            match b[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {
+                    if depth == 0 && up[i..].starts_with("AS") && (i == 0 || !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_')
+                        && b.get(i + 2).is_some_and(|c| c.is_ascii_whitespace())
+                    {
+                        as_at = Some(i);
+                    }
+                }
+            }
+            i += 1;
+        }
+        let Some(a) = as_at else { continue };
+        let mut words = up[a + 2..close].split_whitespace();
+        let mut w = words.next().unwrap_or("");
+        if w == "TYPE" {
+            if words.next() != Some("OF") {
+                continue;
+            }
+            w = words.next().unwrap_or("");
+            if w == "COLUMN" {
+                continue;
+            }
+        }
+        let w = w.split(|c: char| c == '(' || c == ')').next().unwrap_or("");
+        if w.is_empty() || w.starts_with('"') || TYPES.contains(&w) || !w.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$') {
+            continue;
+        }
+        if !fire_crab_ods::ddl::domain_exists(&db.bytes(), db.page_size, w) {
+            return Some(w.to_string());
+        }
+    }
+    None
+}
+
+/// Whether a column's domain reference names `d` (a writer's error
+/// text spells the name canonical and bare).
+fn domain_ref_name_eq(reference: &str, d: &str) -> bool {
+    let r = reference.trim();
+    let r = r.strip_prefix("TYPE OF ").unwrap_or(r).trim();
+    let r = r.rsplit('.').next().unwrap_or(r).trim_matches('"');
+    r.eq_ignore_ascii_case(d.trim().trim_matches('"'))
+}
+
 /// The part of a CREATE TABLE the engine had worked through when it
 /// raised: the first `k` columns with their inline constraints, and the
 /// table-level clauses not yet (they are named at the end). Run on a
@@ -36091,6 +36184,25 @@ fn plan_create_domain(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     if key.is_some() {
         return None; // a domain has no PRIMARY KEY / UNIQUE
     }
+    // A DOMAIN IS BUILT ON A DATA TYPE, never on another domain: the word
+    // where the type belongs is the engine's -104 *Token unknown* when it
+    // is no type (measured on 2182: `CREATE DOMAIN D1 AS NOSUCHDOM` and
+    // `CREATE DOMAIN D2 AS D0` over a real D0 both, at the word). The
+    // column parser reads it as a domain reference - and this server had
+    // CREATED a domain with RDB$FIELD_TYPE 0 from it.
+    if col.domain.is_some() {
+        let w = tail.split(|c: char| c.is_whitespace() || c == '(' || c == ';').next().unwrap_or("");
+        if w.is_empty() || w.starts_with('"') || w.eq_ignore_ascii_case("TYPE") {
+            return Some((Plan::Refused, Vec::new()));
+        }
+        let Some((line, col_no)) = text_line_col(sql, &tail[..w.len()]) else {
+            return Some((Plan::Refused, Vec::new()));
+        };
+        return Some((
+            Plan::RefusedEval(EvalErr::TokenUnknown { line, col: col_no, token: w.to_string() }),
+            Vec::new(),
+        ));
+    }
     let check = match &check_src {
         None => None,
         Some((src, check_at)) => {
@@ -46077,7 +46189,18 @@ fn execute_dml_collecting_inner(
                     .iter()
                     .enumerate()
                     .find_map(|(k, c)| cols[..k].iter().any(|p| p.name == c.name).then_some(k));
-                match dup.and_then(|k| create_prefix(&cols, constraints, fks, k, Some(k), *relation_type)) {
+                // ...and a column over a domain that does not exist fails
+                // at that column, the ones before it drawn
+                let missing_dom = e
+                    .strip_prefix("Domain ")
+                    .and_then(|r| r.strip_suffix(" is not defined"))
+                    .and_then(|d| cols.iter().position(|c| c.domain.as_deref().is_some_and(|cd| domain_ref_name_eq(cd, d))));
+                let prefix = match (dup, missing_dom) {
+                    (Some(k), _) => create_prefix(&cols, constraints, fks, k, Some(k), *relation_type),
+                    (None, Some(k)) => create_prefix(&cols, constraints, fks, k, None, *relation_type),
+                    _ => None,
+                };
+                match prefix {
                     Some(prefix) => burn_create_prefix(db, name, &prefix),
                     None => keep_constraint_name_draw(db, &work),
                 }
@@ -46707,6 +46830,22 @@ fn execute_dml_collecting_inner(
             (0, 0, 0)
         }
         Plan::AlterColumnType { table, column, col } => {
+            // a TYPE that names no domain the database has is the engine's
+            // *Specified domain or source column @1 does not exist*
+            // (measured: `ALTER TABLE S1 ALTER V TYPE NOSUCHDOM`), not a
+            // conversion refusal ([respond_ddl_meta] spells the vector);
+            // the column must exist first (DYN 176 names it otherwise)
+            if let Some(d) = col.domain.as_deref() {
+                let bare = d.trim();
+                let bare = bare.strip_prefix("TYPE OF ").unwrap_or(bare).trim();
+                let bare = bare.rsplit('.').next().unwrap_or(bare);
+                if !bare.starts_with('"')
+                    && db.columns(table).iter().any(|c| c.name == *column)
+                    && !fire_crab_ods::ddl::domain_exists(&work, db.page_size, &bare.to_ascii_uppercase())
+                {
+                    return Err(format!("Domain {} is not defined", bare.to_ascii_uppercase()).into());
+                }
+            }
             let mut col = col.clone();
             apply_db_charset(std::slice::from_mut(&mut col), db_default_charset(&work, db.page_size));
             fire_crab_ods::ddl::alter_table_alter_column_type(
@@ -60313,6 +60452,23 @@ fn plan_query_outer(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>)
                 };
                 return (Plan::RefusedEval(EvalErr::TableUnknown { name, line, col }), Vec::new());
             }
+        }
+        // ...and a CAST to a domain that does not exist is the engine's
+        // -607 *Specified domain or source column @1 does not exist*
+        // (measured on 2182: `CAST(1 AS NOSUCHDOM)` and `CAST(1 AS TYPE
+        // OF NOSUCHDOM)`, 42000)
+        if let Some(dom) = unknown_cast_domain(sql, dbr) {
+            return (
+                Plan::RefusedEval(EvalErr::Status(vec![
+                    StatusItem::Gds(GDS_DSQL_ERROR),
+                    StatusItem::Gds(GDS_SQLERR),
+                    StatusItem::Num(-607),
+                    StatusItem::Gds(335544570), // isc_dsql_command_err
+                    StatusItem::Gds(335544641), // isc_dsql_domain_not_found
+                    StatusItem::Str(format!("\"PUBLIC\".\"{}\"", dom)),
+                ])),
+                Vec::new(),
+            );
         }
     }
     outcome

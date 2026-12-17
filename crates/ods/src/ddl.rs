@@ -2173,7 +2173,7 @@ pub fn rename_domain(
 }
 
 /// Whether an `RDB$FIELDS` domain of this name exists.
-fn domain_exists(file: &crate::Image, page_size: usize, name: &str) -> bool {
+pub fn domain_exists(file: &crate::Image, page_size: usize, name: &str) -> bool {
     let (Some(rel), Some(formats)) = (
         crate::resolve_relation(file, page_size, "RDB$FIELDS"),
         system_relation_formats(file, page_size, "RDB$FIELDS"),

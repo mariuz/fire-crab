@@ -63,6 +63,16 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A DOMAIN THAT DOES NOT EXIST, AND A DOMAIN BUILT ON NO DATA TYPE.**
+  A column over an unknown domain (CREATE TABLE, ALTER TABLE ADD, ALTER
+  .. TYPE) and a CAST to one now answer the engine's -607 *Specified
+  domain or source column @1 does not exist*, inside the verb's wrapper
+  where there is one. A failed CREATE TABLE leaves the earlier columns'
+  draws spent, as the engine's does. `CREATE DOMAIN D AS <no type>` (an
+  unknown name, an existing domain, no AS) is the engine's -104 *Token
+  unknown* at the word. Before this, this server CREATED such a domain,
+  with RDB$FIELD_TYPE 0 (`qa/serve-real-unkdomain.sh`, new, 12 cells
+  plus gfix; the previous binary differs in five).
 - **A SELECTABLE PROCEDURE BESIDE OTHER ITEMS, AND AMONG OTHER FROM
   ITEMS.** `SELECT 'point' MSG, P.* FROM P1 P` (a qualified star over a
   procedure is its output parameters) and a procedure as a JOIN side or
