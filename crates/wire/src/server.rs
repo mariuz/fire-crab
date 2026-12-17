@@ -1949,6 +1949,8 @@ fn ddl_relation_target(plan: &Plan) -> Option<&str> {
         Plan::DropTable { name } => Some(name),
         Plan::AlterTableAdd { table, .. }
         | Plan::AlterTableAddMany { table, .. }
+        | Plan::AlterTableSeq { table, .. }
+        | Plan::AlterTableSquash { table, .. }
         | Plan::AlterTableAddFk { table, .. }
         | Plan::AlterTableDropConstraint { table, .. }
         | Plan::AlterTableAddCheck { table, .. }
@@ -2315,12 +2317,23 @@ fn ddl_savepoint_vector(text: &str, sp: &str) -> Option<EvalErr> {
 /// falls back to the generic vector when not). A duplicate is the one
 /// reason shared, uniform, and measured across all four object types;
 /// the drop-missing reasons are irregular per type and stay generic.
+thread_local! {
+    /// The step of an [Plan::AlterTableSeq] that failed: its own plan
+    /// decides the error's vector, as it would have alone.
+    static SEQ_FAILED_STEP: std::cell::RefCell<Option<Plan>> = const { std::cell::RefCell::new(None) };
+}
+
 fn respond_ddl_meta(
     s: &mut TcpStream,
     enc: &mut Option<Rc4>,
     plan: &Plan,
     err_text: &str,
 ) -> std::io::Result<bool> {
+    if matches!(plan, Plan::AlterTableSeq { .. }) {
+        if let Some(step) = SEQ_FAILED_STEP.with(|c| c.borrow_mut().take()) {
+            return respond_ddl_meta(s, enc, &step, err_text);
+        }
+    }
     let q = |n: &str| {
         format!("\"PUBLIC\".\"{}\"", n.trim().trim_matches('"').to_ascii_uppercase())
     };
@@ -11418,6 +11431,22 @@ AlterDomainRename {
         /// after every column ([Plan::AlterTableAddKey] / `AddFk` /
         /// `AddCheck` only)
         then: Vec<Plan>,
+    },
+    /// `ALTER TABLE <table> <clause>, <clause> ..` mixing kinds (an ADD
+    /// beside a DROP, an ALTER, a constraint): each clause's own
+    /// single-clause plan, run in order on one working image, the
+    /// constraint clauses after the column ones, then the format versions
+    /// they made collapsed into ONE ([Plan::AlterTableSquash]) - the
+    /// engine's one statement makes one
+    AlterTableSeq {
+        table: String,
+        steps: Vec<Plan>,
+    },
+    /// the closing step of [Plan::AlterTableSeq]: the versions past `base`
+    /// become `base + 1` ([fire_crab_ods::ddl::squash_formats])
+    AlterTableSquash {
+        table: String,
+        base: i64,
     },
     /// `ALTER TABLE <table> ADD [CONSTRAINT <name>] FOREIGN KEY (...)
     /// REFERENCES ...`: add a foreign key to an existing table - the FK
@@ -36553,6 +36582,117 @@ fn plan_alter_table_multi(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
     Some((Plan::AlterTableAddMany { table, cols, then }, Vec::new()))
 }
 
+/// `ALTER TABLE <t> <clause>, <clause> ..` of MIXED kinds - an ADD beside
+/// a DROP, an `ALTER [COLUMN]`, a constraint added or dropped. The engine
+/// takes any mix in one statement, under one new format, with positions
+/// keeping the gaps a DROP leaves (measured on 2182: `ADD D, DROP C`,
+/// `ADD E .., ALTER B TYPE ..`, `DROP D, ADD CONSTRAINT .. PRIMARY KEY`,
+/// `ALTER B TO BB, ADD F`, `ADD G, ALTER G SET DEFAULT 5`, `ADD
+/// CONSTRAINT .. UNIQUE, DROP CONSTRAINT ..`: five column-changing
+/// statements take a table from format 1 to 6, and the positions are
+/// the single statements' in sequence). Each clause plans as its own
+/// single-clause statement; a clause that does not refuses the whole.
+/// The constraint clauses run after the column ones, the order
+/// [plan_alter_table_multi] measured for ADD.
+fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let s = sql.trim().trim_end_matches(';').trim();
+    let up = s.to_ascii_uppercase();
+    let masked = mask_literals(&up);
+    if find_word(&masked, "ALTER", 0) != Some(0) {
+        return None;
+    }
+    let table_kw = find_word(&masked, "TABLE", "ALTER".len())?;
+    if masked[..table_kw].trim() != "ALTER" {
+        return None;
+    }
+    // the table's name: one bare or delimited identifier
+    let b = s.as_bytes();
+    let mut i = table_kw + "TABLE".len();
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let name_start = i;
+    if b.get(i) == Some(&b'"') {
+        i = quoted_span_end(b, i);
+    } else {
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$')) {
+            i += 1;
+        }
+    }
+    if i == name_start || b.get(i) == Some(&b'.') {
+        return None;
+    }
+    let table = canon_ident(&s[name_start..i])?;
+    let head = &s[..i];
+    let mb = masked.as_bytes();
+    let mut cuts = Vec::new();
+    let (mut depth, mut in_dq) = (0i32, false);
+    for (k, &c) in mb.iter().enumerate().skip(i) {
+        match c {
+            b'"' => in_dq = !in_dq,
+            b'(' if !in_dq => depth += 1,
+            b')' if !in_dq => depth -= 1,
+            b',' if !in_dq && depth == 0 => cuts.push(k),
+            _ => {}
+        }
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut from = i;
+    let mut cols = Vec::new();
+    let mut cons = Vec::new();
+    let mut cons_text: Vec<String> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for c in cuts.iter().copied().chain(std::iter::once(s.len())) {
+        let part = s[from..c].trim();
+        from = c + 1;
+        let part_up = mask_literals(&part.to_ascii_uppercase());
+        let one = format!("{} {}", head, part);
+        let (plan, _) = plan_alter_table_add(&one, db)
+            .or_else(|| plan_alter_table_drop(&one))
+            .or_else(|| plan_alter_table_alter_type(&one))
+            .or_else(|| plan_alter_column_null(&one))
+            .or_else(|| plan_alter_column_default(&one))
+            .or_else(|| plan_alter_column_position(&one))
+            .or_else(|| plan_alter_column_rename(&one))?;
+        match plan {
+            Plan::AlterTableAddKey { .. }
+            | Plan::AlterTableAddFk { .. }
+            | Plan::AlterTableAddCheck { .. }
+            | Plan::AlterTableDropConstraint { .. } => {
+                cons_text.push(part_up);
+                cons.push(plan)
+            }
+            Plan::AlterTableAdd { ref col, .. } if col.computed.is_none() => cols.push(plan),
+            Plan::AlterTableDrop { ref column, .. } => {
+                dropped.push(column.trim().to_ascii_uppercase());
+                cols.push(plan)
+            }
+            Plan::AlterColumnType { .. }
+            | Plan::AlterColumnNull { .. }
+            | Plan::AlterColumnDefault { .. }
+            | Plan::AlterColumnPosition { .. }
+            | Plan::AlterColumnRename { .. } => cols.push(plan),
+            _ => return None,
+        }
+    }
+    // A CONSTRAINT NAMING A COLUMN THE SAME STATEMENT DROPS is the
+    // engine's error (measured: `ADD CONSTRAINT CK_D CHECK (D > 0), DROP
+    // D` is 42S22 *column "D" is not defined*, `DROP CONSTRAINT PK, DROP
+    // ID` *CONSTRAINT PK does not exist*): run here the constraints-last
+    // order would have answered the first with a CHECK over a column
+    // that is gone. Refused, never answered.
+    if dropped.iter().any(|d| cons_text.iter().any(|t| find_word(t, d, 0).is_some())) {
+        return None;
+    }
+    if !dropped.is_empty() && cons_text.iter().any(|t| find_word(t, "DROP", 0).is_some()) {
+        return None;
+    }
+    cols.extend(cons);
+    Some((Plan::AlterTableSeq { table, steps: cols }, Vec::new()))
+}
+
 fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
@@ -45139,6 +45279,47 @@ fn execute_dml_collecting_inner(
     if let Plan::Returning { inner, .. } = plan {
         return execute_dml_collecting(inner, database, args, ctx, affected);
     }
+    if let Plan::AlterTableSeq { table, steps } = plan {
+        // ONE STATEMENT, AS THE RECREATE ABOVE IS ONE: every step runs on
+        // the published image in turn, and a step that fails puts the
+        // image from before the first back - with the residue and
+        // deferred work the earlier steps appended. The transaction's id
+        // is drawn first, for the reason RECREATE gives.
+        if let Some(db) = database.as_mut() {
+            if db.write_tx().is_none() {
+                let (w, tx) = db.work_copy_with_tx()?;
+                db.install_dirty(w);
+                db.adopt_tx(tx);
+            }
+        }
+        let before = database.as_ref().map(|d| d.bytes());
+        let marks = database
+            .as_ref()
+            .map(|d| (d.ddl_deferred.len(), d.windows.last().map(|w| (w.residue.len(), w.deferred.len()))));
+        let base = database
+            .as_ref()
+            .and_then(|d| fire_crab_ods::ddl::relation_format_no(&d.bytes(), d.page_size, table));
+        let squash = base.map(|base| Plan::AlterTableSquash { table: table.clone(), base });
+        SEQ_FAILED_STEP.with(|c| c.borrow_mut().take());
+        for step in steps.iter().chain(squash.as_ref()) {
+            if let Err(e) = execute_dml_collecting(step, database, args, ctx, affected.as_deref_mut()) {
+                SEQ_FAILED_STEP.with(|c| *c.borrow_mut() = Some(step.clone()));
+                if let (Some(img), Some(db)) = (before, database.as_mut()) {
+                    db.shared.publish_image(img);
+                    if let Some((a, win)) = marks {
+                        db.ddl_deferred.truncate(a);
+                        if let (Some((r, d)), Some(w)) = (win, db.windows.last_mut()) {
+                            w.residue.truncate(r);
+                            w.deferred.truncate(d);
+                        }
+                    }
+                    db.invalidate_meta();
+                }
+                return Err(e);
+            }
+        }
+        return Ok((0, 0, 0));
+    }
     if let Plan::Recreate(inner) = plan {
         // RECREATE VIEW over a TABLE is the missing-view -607 "View @1
         // does not exist" (42S02) under the RECREATE verb, and the table
@@ -45913,6 +46094,11 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::alter_table_add_foreign_key(&mut work, db.page_size, table, fk)?;
             (0, 0, 0)
         }
+        Plan::AlterTableSquash { table, base } => {
+            fire_crab_ods::ddl::squash_formats(&mut work, db.page_size, table, *base)?;
+            (0, 0, 0)
+        }
+        Plan::AlterTableSeq { .. } => unreachable!("run step by step before the working copy"),
         Plan::AlterTableDropConstraint { table, constraint } => {
             fire_crab_ods::ddl::alter_table_drop_constraint(
                 &mut work, db.page_size, table, constraint,
@@ -82916,6 +83102,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
+        | Plan::AlterTableSeq { .. } | Plan::AlterTableSquash { .. }
         | Plan::AlterTableAddKey { .. } | Plan::AlterTableAddCheck { .. } | Plan::CreateTrigger { .. } | Plan::AlterTableDropConstraint { .. }
         | Plan::AlterTableDrop { .. }
         | Plan::AlterColumnType { .. } | Plan::AlterColumnNull { .. } | Plan::AlterColumnDefault { .. } | Plan::AlterColumnRestart { .. } | Plan::AlterColumnGenerated { .. } | Plan::AlterColumnDropIdentity { .. } | Plan::AlterColumnPosition { .. } | Plan::AlterColumnRename { .. } | Plan::AlterColumnIdentity { .. } => {
@@ -83043,6 +83230,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
+        | Plan::AlterTableSeq { .. } | Plan::AlterTableSquash { .. }
         | Plan::AlterTableAddKey { .. } | Plan::AlterTableAddCheck { .. } | Plan::CreateTrigger { .. } | Plan::AlterTableDropConstraint { .. }
         | Plan::AlterTableDrop { .. }
         | Plan::AlterColumnType { .. } | Plan::AlterColumnNull { .. } | Plan::AlterColumnDefault { .. } | Plan::AlterColumnRestart { .. } | Plan::AlterColumnGenerated { .. } | Plan::AlterColumnDropIdentity { .. } | Plan::AlterColumnPosition { .. } | Plan::AlterColumnRename { .. } | Plan::AlterColumnIdentity { .. } => 5,
@@ -87361,6 +87549,7 @@ fn emit_rows_inner(
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
+        | Plan::AlterTableSeq { .. } | Plan::AlterTableSquash { .. }
         | Plan::AlterTableAddKey { .. } | Plan::AlterTableAddCheck { .. } | Plan::CreateTrigger { .. } | Plan::AlterTableDropConstraint { .. }
         | Plan::AlterTableDrop { .. }
         | Plan::AlterColumnType { .. } | Plan::AlterColumnNull { .. } | Plan::AlterColumnDefault { .. } | Plan::AlterColumnRestart { .. } | Plan::AlterColumnGenerated { .. } | Plan::AlterColumnDropIdentity { .. } | Plan::AlterColumnPosition { .. } | Plan::AlterColumnRename { .. } | Plan::AlterColumnIdentity { .. }
@@ -127068,6 +127257,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                     .or_else(|| plan_alter_domain(text))
                     .or_else(|| plan_alter_index(text))
                     .or_else(|| plan_alter_table_multi(text, database))
+                    .or_else(|| plan_alter_table_mixed(text, database))
                     .or_else(|| plan_alter_table_add(text, database))
                     .or_else(|| plan_alter_table_drop(text))
                     .or_else(|| plan_alter_table_alter_type(text))
@@ -145139,6 +145329,7 @@ fn after_auth(
                         .or_else(|| plan_alter_domain(&stmt_sql))
                         .or_else(|| plan_alter_index(&stmt_sql))
                         .or_else(|| plan_alter_table_multi(&stmt_sql, &database))
+                        .or_else(|| plan_alter_table_mixed(&stmt_sql, &database))
                         .or_else(|| plan_alter_table_add(&stmt_sql, &database))
                         .or_else(|| plan_alter_table_drop(&stmt_sql))
                         .or_else(|| plan_alter_table_alter_type(&stmt_sql))
@@ -145771,6 +145962,8 @@ fn after_auth(
                         | Plan::GrantUsage { .. }
                         | Plan::AlterTableAdd { .. }
                         | Plan::AlterTableAddMany { .. }
+                        | Plan::AlterTableSeq { .. }
+                        | Plan::AlterTableSquash { .. }
                         | Plan::AlterTableAddFk { .. }
                         | Plan::AlterTableAddKey { .. }
                         | Plan::AlterTableAddCheck { .. }

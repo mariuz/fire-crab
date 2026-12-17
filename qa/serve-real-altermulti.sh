@@ -122,8 +122,10 @@ both "1b a FOREIGN KEY to a new key"           "CREATE TABLE P (K INTEGER NOT NU
 # the key (recorded as a bare Dynamic SQL Error until 2026-10-04 -
 # serve-real-keydup.sh)
 both "1b a duplicate over the row: the UNIQUE fails, nothing stays" "INSERT INTO T VALUES (1); COMMIT; ALTER TABLE T ADD Z INTEGER, ADD CONSTRAINT U9 UNIQUE (ID); COMMIT; $KEYS"
-echo "--- 4 RECORDED - a clause that is not an ADD, or a COMPUTED column beside others"
-recorded "4 DROP beside ADD"                 "ALTER TABLE T ADD H INTEGER, DROP ID;"
+echo "--- 4 a DROP beside an ADD; RECORDED - a CHECK or a COMPUTED column over a column added beside it"
+# (answered since 2026-12-17: each clause in order, one format -
+# qa/serve-real-altermix.sh has the mixes)
+both "4 DROP beside ADD"                     "ALTER TABLE T ADD H INTEGER, DROP ID;"
 recorded "4 a CHECK over a column added beside it" "ALTER TABLE T ADD H INTEGER, ADD CONSTRAINT CK5 CHECK (H > 0);"
 recorded "4 a COMPUTED column over one added beside it" "ALTER TABLE T ADD K INTEGER, ADD L COMPUTED BY (K + 1);"
 

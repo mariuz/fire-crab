@@ -1069,6 +1069,37 @@ pub fn relation_formats(
         .collect()
 }
 
+/// The NEWEST format of a relation as its raw `RDB$DESCRIPTOR` blob
+/// bytes (descriptors and default section both), with its number - what
+/// a statement collapsing several format versions into one re-stores
+/// under a new number ([crate::ddl::squash_formats]).
+pub fn newest_format_blob(file: &crate::Image, page_size: usize, relation: u16) -> Option<(u8, Vec<u8>)> {
+    let sys = formats_table_format();
+    let tips = crate::tra::TipChain::read(file, page_size);
+    let mut best: Option<(u8, Vec<u8>)> = None;
+    for dp_no in relation_data_pages(file, page_size, REL_FORMATS) {
+        let Some(dp) = crate::page_at(file, page_size, dp_no).and_then(DataPage::decode) else {
+            continue;
+        };
+        for r in dp.records() {
+            let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else {
+                continue;
+            };
+            let row = decode_record(&image, &sys);
+            let (Value::Int(rel_id), Value::Int(fmt_no), Value::Blob(_, blob_recno)) = (&row[0], &row[1], &row[2]) else {
+                continue;
+            };
+            if *rel_id as u16 != relation || best.as_ref().is_some_and(|(n, _)| *n as i64 >= *fmt_no) {
+                continue;
+            }
+            if let Some(blob) = read_blob(file, page_size, REL_FORMATS, *blob_recno, true) {
+                best = Some((*fmt_no as u8, blob));
+            }
+        }
+    }
+    best
+}
+
 /// RDB$FORMATS read for one relation - memoised ([crate::memo]): it is a
 /// walk of every RDB$FORMATS data page and a blob read per format, asked
 /// at every execution of a compiled request (a fifth of a body's lookup

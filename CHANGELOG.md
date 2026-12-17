@@ -63,6 +63,21 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **ONE ALTER TABLE, ANY MIX OF CLAUSES, ONE FORMAT.** Only ADD clauses
+  went together; `ADD D, DROP C`, an ADD beside `ALTER .. TYPE` / `TO` /
+  `SET DEFAULT`, a DROP beside a constraint clause each refused with a
+  bare 42000 where the engine answers under ONE new format (five such
+  statements take a table from format 1 to 6), positions keeping a
+  DROP's gaps. Each clause now plans as its own single-clause statement
+  and runs in order on one image, the constraint clauses after the
+  column ones. A failing step puts the image back, and its own vector
+  answers (the 22006 of a NOT NULL over a row). Then the format versions
+  the steps made collapse into one (`ods::ddl::squash_formats`: deleted
+  as catalog stubs, the newest descriptor re-stored as `base + 1`,
+  `RDB$RELATIONS.RDB$FORMAT` patched). A constraint naming a column the
+  same statement drops is the engine's error and refuses here
+  (`qa/serve-real-altermix.sh`, 15 cells and gfix;
+  `qa/serve-real-altermulti.sh` 4 promoted).
 - **A CHARACTER A COLUMN'S SET CANNOT HOLD IS THE ENGINE'S 22018.** 'Ā' or
   '₹' into a WIN1252 column, Cyrillic into ISO8859_2, 'Ω' into KOI8R: the
   engine raises *Cannot transliterate character between character sets*

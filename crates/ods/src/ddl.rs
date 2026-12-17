@@ -1956,6 +1956,62 @@ pub fn alter_table_add_columns(
     Ok(())
 }
 
+/// ONE STATEMENT, ONE FORMAT: an `ALTER TABLE` of several clauses run as
+/// a sequence of single-clause steps leaves one format version per step;
+/// the engine's one statement makes ONE (measured on 2182: `ADD D, DROP
+/// C` takes a table from format 1 to 2, five such statements end at 6).
+/// The versions past `base` are deleted (normal MVCC stubs, as every
+/// catalog delete here) and the newest one's descriptor is stored again
+/// as `base + 1`, with `RDB$RELATIONS.RDB$FORMAT` patched to match. No
+/// record carries a version this removes: the steps rewrite no rows.
+pub fn squash_formats(file: &mut crate::Image, page_size: usize, table: &str, base: i64) -> Result<(), String> {
+    let table = table.trim().to_string();
+    let rel = crate::resolve_relation(file, page_size, &table).ok_or_else(|| format!("table {} not found", table))?;
+    let (newest, payload) =
+        crate::format::newest_format_blob(file, page_size, rel).ok_or("relation has no format")?;
+    if newest as i64 <= base + 1 {
+        return Ok(());
+    }
+    let fid_rel = sys_fid(file, page_size, "RDB$FORMATS", "RDB$RELATION_ID")?;
+    let fid_fmt = sys_fid(file, page_size, "RDB$FORMATS", "RDB$FORMAT")?;
+    delete_catalog_rows(file, page_size, "RDB$FORMATS", move |v| {
+        int_eq(v.get(fid_rel), rel as i64) && matches!(v.get(fid_fmt), Some(Value::Int(n)) if *n > base)
+    })?;
+    let blob = dml::insert_blob(file, page_size, 8, &[payload], 6)?;
+    sys_insert(
+        file,
+        page_size,
+        "RDB$FORMATS",
+        8,
+        &[
+            ("RDB$RELATION_ID", SysVal::I(rel as i64)),
+            ("RDB$FORMAT", SysVal::I(base + 1)),
+            ("RDB$DESCRIPTOR", SysVal::B(blob_id_bytes(8, blob))),
+        ],
+    )?;
+    let (rel_page, rel_slot, mut rel_image, rec_format) =
+        find_relations_row(file, page_size, &table).ok_or("RDB$RELATIONS row not found")?;
+    let sys_formats =
+        system_relation_formats(file, page_size, "RDB$RELATIONS").ok_or("no RDB$RELATIONS format")?;
+    let (_, rel_descs) = sys_formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
+    let fid = sys_fid(file, page_size, "RDB$RELATIONS", "RDB$FORMAT")?;
+    let d = rel_descs.get(fid).ok_or("field beyond format")?;
+    let bytes = encode_sys_value(d, &SysVal::I(base + 1))?;
+    let at = d.offset as usize;
+    rel_image.get_mut(at..at + bytes.len()).ok_or("image shorter than format")?.copy_from_slice(&bytes);
+    rel_image[fid / 8] &= !(1 << (fid % 8));
+    dml::update_records(file, page_size, 6, &[(rel_page, rel_slot, rel_image)], rec_format)?;
+    advance_oldest_transactions(file, page_size)?;
+    Ok(())
+}
+
+/// The current format number of a table (`RDB$RELATIONS.RDB$FORMAT`'s
+/// value: its newest RDB$FORMATS version), None for an unknown one.
+pub fn relation_format_no(file: &crate::Image, page_size: usize, table: &str) -> Option<i64> {
+    let rel = crate::resolve_relation(file, page_size, table.trim())?;
+    crate::format::relation_formats(file, page_size, rel).iter().map(|(n, _)| *n as i64).max()
+}
+
 /// A field's `RDB$FIELD_LENGTH`: the byte length, which for a `VARCHAR` is
 /// the character count, not the `+2` count-word storage length a
 /// [ColumnDef]'s `length` carries. A `CHAR`'s length is already the count;
