@@ -38,9 +38,13 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
   - [x] over-acceptances in DDL: a duplicate key set on `ALTER TABLE ADD CONSTRAINT` and a reserved word as a
         constraint's name (`CONSTRAINT CONSTRAINT CHECK`) - `qa/serve-real-ddlkeyset.sh` (2026-12-16).
         (`DEFAULT 'abc'` on an INTEGER is NOT one: the engine creates the table too.)
-  - [ ] a leaked generator and an extra NOT NULL row on an identity PK; an unnamed constraint's `INTEG_n` after
-        a FAILED unnamed `ADD UNIQUE` is numbered past it (2026-12-17, conname cell 4); a constraint
-        name that already exists is the engine's 42S11 / 23000 (2026-12-17, `qa/serve-real-conname.sh`);
+  - [x] a leaked generator and an extra NOT NULL row on an identity PK - a failed CREATE TABLE keeps the draws
+        of the prefix the engine reached, an identity column writes no NOT NULL row, and a CHECK over an
+        unknown column is the engine's -206 (2026-12-17, `qa/serve-real-createfail.sh`); an unnamed
+        constraint's `INTEG_n` after a FAILED unnamed `ADD UNIQUE` is numbered past it (2026-12-17, conname
+        cell 4); a constraint name that already exists is the engine's 42S11 / 23000 (2026-12-17,
+        `qa/serve-real-conname.sh`). Left: a failed CREATE's security class `SQL$<n>` and CHECK_<n> trigger
+        names are not kept spent (not measured);
   - [ ] UTF8's default collation pads on the engine, trims here (re-measured 2026-12-17: DISTINCT, GROUP BY,
         UNION, =, IN, joins and COUNT(DISTINCT) on both routes all agree now); the codepage HOLE transliterates
         to U+0000 on the engine and keeps its C1 point here (`qa/serve-real-codepages.sh` 3, recorded: the

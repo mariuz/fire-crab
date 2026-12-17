@@ -1899,8 +1899,10 @@ pub fn alter_table_add_columns(
     sys_insert(file, page_size, "RDB$RELATION_FIELDS", 5, &rf_vals)?;
     // an explicit NOT NULL is a constraint: an INTEG_<n> NOT NULL row
     // naming the field (measured: `add x integer not null` then `add y
-    // integer default 5 not null` are INTEG_1 X and INTEG_2 Y)
-    if col.not_null {
+    // integer default 5 not null` are INTEG_1 X and INTEG_2 Y); an
+    // IDENTITY column's is not one (measured: `add id2 integer generated
+    // by default as identity not null` writes NULL_FLAG 1 and no row)
+    if col.not_null && col.identity.is_none() {
         let cname = next_integ_name(file, page_size)?;
         sys_row_by_name(file, page_size, "RDB$RELATION_CONSTRAINTS", &[
             ("RDB$CONSTRAINT_NAME", SysVal::S(&cname)),
@@ -5895,7 +5897,12 @@ fn constraint_steps(
     let mut inline: Vec<(usize, usize, ConstraintStep)> =
         Vec::with_capacity(cols.len() + constraints.len() + fks.len());
     for (i, c) in cols.iter().enumerate() {
-        if c.not_null_constraint {
+        // AN IDENTITY COLUMN HAS NO NOT NULL ROW, whatever implies it -
+        // its own `NOT NULL` or a PRIMARY KEY (measured on 2182: `C
+        // INTEGER GENERATED ALWAYS AS IDENTITY NOT NULL` and `ID ..
+        // IDENTITY PRIMARY KEY` write NULL_FLAG 1 and no INTEG_<n>; the
+        // key is INTEG_1)
+        if c.not_null_constraint && c.identity.is_none() {
             inline.push((i, c.not_null_at, ConstraintStep::NotNull(i)));
         }
     }

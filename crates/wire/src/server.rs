@@ -11263,7 +11263,12 @@ enum Plan {
     /// today: a SECOND PRIMARY KEY ("Attempt to define a second PRIMARY
     /// KEY for the same table", 42S11), which refused bare at prepare.
     /// Nothing is written.
-    CreateTableRefused { name: String, inner: EvalErr },
+    CreateTableRefused {
+        name: String,
+        inner: EvalErr,
+        /// what the engine had drawn when it raised ([CreatePrefix])
+        burn: Option<Box<CreatePrefix>>,
+    },
     /// An `INSERT .. VALUES` whose literal the engine cannot store in its
     /// column: PREPARE succeeds and EXECUTE raises (the two-phase rig,
     /// measured on 2182) - "conversion error from string ..." (22018),
@@ -24712,6 +24717,110 @@ fn check_source_fields<'a>(source: &str, cols: impl Iterator<Item = &'a str>) ->
     out
 }
 
+/// The part of a CREATE TABLE the engine had worked through when it
+/// raised: the first `k` columns with their inline constraints, and the
+/// table-level clauses not yet (they are named at the end). Run on a
+/// scratch image, its non-transactional draws are what stay spent
+/// ([burn_create_prefix]).
+#[derive(Clone)]
+struct CreatePrefix {
+    cols: Vec<fire_crab_ods::ddl::ColumnDef>,
+    constraints: Vec<fire_crab_ods::ddl::TableConstraint>,
+    fks: Vec<fire_crab_ods::ddl::ForeignKeyDef>,
+    relation_type: i64,
+}
+
+/// [CreatePrefix] of the first `k` columns; `stored_dup` the column that
+/// failed STORING its row - its domain and identity sequence drew first,
+/// its inline constraints never (carried under a name no column has).
+/// None when nothing would draw.
+fn create_prefix(
+    cols: &[fire_crab_ods::ddl::ColumnDef],
+    constraints: &[fire_crab_ods::ddl::TableConstraint],
+    fks: &[fire_crab_ods::ddl::ForeignKeyDef],
+    k: usize,
+    stored_dup: Option<usize>,
+    relation_type: i64,
+) -> Option<Box<CreatePrefix>> {
+    use fire_crab_ods::ddl::ConstraintPlace;
+    let before = |p: &ConstraintPlace| matches!(p, ConstraintPlace::Inline { col, .. } if *col < k);
+    let mut pcols: Vec<_> = cols.get(..k)?.to_vec();
+    if let Some(d) = stored_dup {
+        let mut c = cols.get(d)?.clone();
+        c.name = format!("FC$DUP{}", d);
+        c.not_null_constraint = false;
+        pcols.push(c);
+    }
+    if pcols.is_empty() {
+        return None;
+    }
+    Some(Box::new(CreatePrefix {
+        cols: pcols,
+        constraints: constraints.iter().filter(|c| before(&c.place)).cloned().collect(),
+        fks: fks.iter().filter(|f| before(&f.place)).cloned().collect(),
+        relation_type,
+    }))
+}
+
+/// Draw a [CreatePrefix] on a scratch image and keep only its counters
+/// ([keep_constraint_name_draw]).
+fn burn_create_prefix(db: &mut Database, name: &str, prefix: &CreatePrefix) {
+    let Ok(mut scratch) = db.work_copy() else { return };
+    let mut cols = prefix.cols.clone();
+    apply_db_charset(&mut cols, db_default_charset(&scratch, db.page_size));
+    let _ = fire_crab_ods::ddl::create_table(
+        &mut scratch,
+        db.page_size,
+        name,
+        &cols,
+        &prefix.constraints,
+        &prefix.fks,
+        prefix.relation_type,
+    );
+    keep_constraint_name_draw(db, &scratch);
+}
+
+/// The first name a CHECK reads that is none of `visible`, as the
+/// engine's -206 placed in the statement as sent ([text_line_col]).
+/// Only what the pinned condition parser reads (a subquery's names are
+/// another relation's, and a reserved word is a context variable), and
+/// only a bare name met in the source once the source itself is met in
+/// the statement once - anything else stays with the compilers.
+fn check_unknown_column(sql: &str, source: &str, visible: &[&str]) -> Option<EvalErr> {
+    let up = mask_literals(&source.to_ascii_uppercase());
+    if find_word(&up, "SELECT", 0).is_some() {
+        return None;
+    }
+    let cond = parse_cond(source.get("CHECK".len()..)?)?;
+    let mut refs: Vec<String> = Vec::new();
+    for e in cond.operands() {
+        for f in e.field_refs() {
+            if !refs.contains(&f) {
+                refs.push(f);
+            }
+        }
+    }
+    let first = refs
+        .iter()
+        .filter(|r| !visible.iter().any(|v| v == r))
+        .filter(|r| RESERVED_WORDS.binary_search(&r.as_str()).is_err())
+        .map(|r| (find_word(&up, r, "CHECK".len()), r))
+        .filter_map(|(at, r)| at.map(|a| (a, r)))
+        .min_by_key(|(a, _)| *a)?;
+    let mut hits = sql.match_indices(source);
+    let (off, _) = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    let (at, r) = first;
+    if !r.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'$') {
+        return None;
+    }
+    let part = &sql[off + at..off + at + r.len()];
+    let (line, col) = text_line_col(sql, part)?;
+    Some(EvalErr::ColumnUnknown { name: format!("\"{}\"", r), line, col })
+}
+
 /// A comparison between a plain exact-integer column and a text literal
 /// that is not a number: the engine refuses it when the CHECK compiles.
 fn cond_int_vs_text(cond: &fire_crab_ods::expr::Cond, cols: &[fire_crab_ods::ddl::ColumnDef]) -> bool {
@@ -31314,9 +31423,10 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
     let mut fks: Vec<fire_crab_ods::ddl::ForeignKeyDef> = Vec::new();
     // computed columns: (index into cols, verbatim `(expr)` source text)
     let mut computed_items: Vec<(usize, String)> = Vec::new();
-    // CHECK constraints: (index into constraints, verbatim source) -
-    // compiled below, once every column's type is known
-    let mut check_items: Vec<(usize, String)> = Vec::new();
+    // CHECK constraints: (index into constraints, verbatim source, the
+    // columns declared BEFORE it) - compiled below, once every column's
+    // type is known
+    let mut check_items: Vec<(usize, String, usize)> = Vec::new();
     // WHERE a table-level clause stands in the column list. The
     // keys/CHECKs and the FOREIGN KEYs travel in two separate vectors,
     // so neither vector's own order can say which of the two was
@@ -31355,7 +31465,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
         // after the column loop (it may reference columns declared
         // after it).
         if let Some((cname, source)) = parse_check_clause(item) {
-            check_items.push((constraints.len(), source.clone()));
+            check_items.push((constraints.len(), source.clone(), cols.len()));
             constraints.push(fire_crab_ods::ddl::TableConstraint {
                 kind: fire_crab_ods::ddl::ConstraintKind::Check(
                     fire_crab_ods::ddl::CheckDef {
@@ -31515,7 +31625,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                     continue;
                 }
                 let (cname, source) = parse_check_clause(item[*start..*end].trim())?;
-                check_items.push((constraints.len(), source.clone()));
+                check_items.push((constraints.len(), source.clone(), cols.len()));
                 constraints.push(fire_crab_ods::ddl::TableConstraint {
                     kind: fire_crab_ods::ddl::ConstraintKind::Check(
                         fire_crab_ods::ddl::CheckDef {
@@ -31736,7 +31846,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
     // parse, type-check the comparison operands (int surface only),
     // rewrite field references to context 1 (NEW - the trigger's), and
     // build the if-failed-raise trigger BLR
-    for (idx, source) in &check_items {
+    for (idx, source, cols_before) in &check_items {
         // AN INLINE CHECK SEES ONLY THE COLUMNS DECLARED SO FAR (the
         // engine's -206 on a later column, measured) - the visible
         // prefix bounds both compilers below
@@ -31744,6 +31854,34 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
             fire_crab_ods::ddl::ConstraintPlace::Inline { col, .. } => col + 1,
             fire_crab_ods::ddl::ConstraintPlace::Table { .. } => cols.len(),
         };
+        // A NAME THAT IS NO VISIBLE COLUMN is the engine's -206 *Column
+        // unknown* at its first character, inside the CREATE TABLE
+        // wrapper (measured on 2182: `CONSTRAINT C CHECK (NOSUCH > 0)` at
+        // line 1, column 106; an inline check over a LATER column the
+        // same). This server had compiled the first into the table.
+        // The steps before it still draw (`ID .. IDENTITY PRIMARY KEY`
+        // beside it leaves INTEG_<n> and the identity's RDB$<n> spent on
+        // the engine): the check is marked, and fails where it is written
+        // ([Plan::CreateTable] `fail`). The first such check is the answer.
+        let visible_names: Vec<&str> = cols.iter().take(visible).map(|c| c.name.as_str()).collect();
+        if let Some(e) = check_unknown_column(sql, source, &visible_names) {
+            // THE ENGINE WORKS THE CLAUSES IN TEXT ORDER (CreateRelationNode
+            // ::execute): a column stores its domain, its identity sequence
+            // and its row, then names its inline constraints; a table-level
+            // CHECK compiles where it stands, and table-level constraints
+            // are named only at the end. So what this failure leaves spent
+            // is what the columns BEFORE it drew - an inline check fails
+            // before its own column stores (measured: `A INTEGER NOT NULL
+            // CHECK (B > 0), B ..` spends nothing; `A .. NOT NULL, B ..
+            // CHECK (B > 0), CHECK (Q > 0), C .. UNIQUE` spends two
+            // domains and two INTEG_<n>, no index) ([CreatePrefix])
+            let k = match constraints[*idx].place {
+                fire_crab_ods::ddl::ConstraintPlace::Inline { col, .. } => col,
+                fire_crab_ods::ddl::ConstraintPlace::Table { .. } => *cols_before,
+            };
+            let burn = create_prefix(&cols, &constraints, &fks, k, None, relation_type);
+            return Some((Plan::CreateTableRefused { name, inner: e, burn }, Vec::new()));
+        }
         // the pinned int/NONE-text compiler first ...
         let pinned = || -> Option<(Vec<u8>, Vec<String>)> {
             let cond = parse_cond(&source["CHECK".len()..])?;
@@ -31857,6 +31995,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                     Plan::CreateTableRefused {
                         name,
                         inner: EvalErr::Status(vec![StatusItem::Gds(335544548)]), // isc_primary_key_exists
+                        burn: None,
                     },
                     Vec::new(),
                 ));
@@ -45763,7 +45902,21 @@ fn execute_dml_collecting_inner(
                 fks,
                 *relation_type,
             ) {
-                keep_constraint_name_draw(db, &work);
+                // A DUPLICATE COLUMN fails storing its row, after its
+                // domain (and its identity sequence) drew and after every
+                // column before it named its inline constraints (measured:
+                // `ID .. IDENTITY PRIMARY KEY, ID INTEGER` leaves both
+                // domains, the sequence's name and id, INTEG_<n> and the
+                // key's index name spent) - this writer draws in bulk and
+                // fails elsewhere, so the prefix is drawn again on its own
+                let dup = cols
+                    .iter()
+                    .enumerate()
+                    .find_map(|(k, c)| cols[..k].iter().any(|p| p.name == c.name).then_some(k));
+                match dup.and_then(|k| create_prefix(&cols, constraints, fks, k, Some(k), *relation_type)) {
+                    Some(prefix) => burn_create_prefix(db, name, &prefix),
+                    None => keep_constraint_name_draw(db, &work),
+                }
                 return Err(e.into());
             }
             (0, 0, 0)
@@ -45887,7 +46040,10 @@ fn execute_dml_collecting_inner(
         // VIEW of a name the catalog holds is "Table @1 already exists"
         // (42S01), ALTER VIEW of a name that is not a view is "View @1
         // not found", RECREATE VIEW over a table "View @1 does not exist"
-        Plan::CreateTableRefused { name, inner } => {
+        Plan::CreateTableRefused { name, inner, burn } => {
+            if let Some(prefix) = burn {
+                burn_create_prefix(db, name, prefix);
+            }
             return Err(ExecErr::Eval(EvalErr::DdlFailed {
                 verb: 336397286, // isc_dsql_create_table_failed
                 object: format!("\"PUBLIC\".\"{}\"", name.trim_end()),
@@ -152545,8 +152701,12 @@ fn gen_id_increment(
 fn keep_constraint_name_draw(db: &mut Database, work: &fire_crab_ods::Image) {
     // ...and its backing index's `RDB$<n>`, drawn from RDB$INDEX_NAME
     // (measured: RDB$2 for the next one there, RDB$1 here)
+    // ...and an identity column's generator: its `RDB$<n>` name off
+    // RDB$GENERATOR_NAME and its id off the MASTER generator (measured: a
+    // CREATE of `ID .. IDENTITY PRIMARY KEY` failing at a CHECK leaves
+    // RDB$3 / id 16 spent there), and a column's auto-domain `RDB$<n>`
     let mut writes = Vec::new();
-    for name in ["RDB$CONSTRAINT_NAME", "RDB$INDEX_NAME"] {
+    for name in ["RDB$CONSTRAINT_NAME", "RDB$INDEX_NAME", "RDB$GENERATOR_NAME", "RDB$FIELD_NAME"] {
         let Some(id) = generator_id(db, name) else { continue };
         let drawn = fire_crab_ods::gen::read(work, db.page_size, id);
         let cur = fire_crab_ods::gen::read(&db.bytes(), db.page_size, id);
@@ -152555,6 +152715,16 @@ fn keep_constraint_name_draw(db: &mut Database, work: &fire_crab_ods::Image) {
         }
     }
     persist_generators(Some(db), &writes);
+    // the MASTER generator has no catalog row to write it by name
+    let master = fire_crab_ods::gen::MASTER;
+    let drawn = fire_crab_ods::gen::read(work, db.page_size, master);
+    if drawn > fire_crab_ods::gen::read(&db.bytes(), db.page_size, master) {
+        if let Ok(mut w) = db.work_copy() {
+            if write_generator_value(&mut w, db.page_size, master, drawn).is_ok() {
+                db.install_dirty(w);
+            }
+        }
+    }
 }
 
 fn read_generator_value(db: &Database, name: &str) -> Option<i64> {

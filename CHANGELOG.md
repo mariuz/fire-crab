@@ -63,6 +63,30 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A FAILED CREATE TABLE LEAVES SPENT WHAT THE ENGINE'S DID.** The
+  engine works the clauses in text order (`CreateRelationNode::execute`).
+  Each column stores its domain, its identity sequence and its row, then
+  names its inline constraints. A table-level CHECK compiles where it
+  stands, and table-level constraints are named at the end. Every name
+  and id comes off a non-transactional generator (RDB$FIELD_NAME,
+  RDB$GENERATOR_NAME, the MASTER id, RDB$CONSTRAINT_NAME,
+  RDB$INDEX_NAME), so a failure leaves its draws spent: a duplicate
+  column after everything before it plus its own domain and sequence,
+  and a CHECK after the columns before it. This server draws a table's
+  names in bulk. A failure now draws the prefix the engine reached again,
+  on a scratch image (`create_prefix` / `burn_create_prefix`), and keeps
+  those counters.
+- **A CHECK OVER A COLUMN THE TABLE DOES NOT HAVE IS REFUSED.**
+  `CONSTRAINT C CHECK (NOSUCH > 0)` was compiled into the table here. It
+  is now the engine's -206 *Column unknown* at the name, line and column
+  placed in the statement as sent, inside the CREATE TABLE wrapper. An
+  inline CHECK over a later column gets the same answer, where it had
+  been a bare 42000.
+- **AN IDENTITY COLUMN WRITES NO NOT NULL CONSTRAINT ROW.** Whatever
+  implies the NOT NULL (its own clause, a PRIMARY KEY, an ADD), the engine
+  sets NULL_FLAG and writes no INTEG_<n>. This server wrote one, which
+  shifted every later name (`qa/serve-real-createfail.sh`, new, 11
+  cells; the previous binary differs in six).
 - **ALTER TABLE OF A MISSING COLUMN OR CONSTRAINT NAMES IT.** The
   engine wraps these in *unsuccessful metadata update / ALTER TABLE @1
   failed* and names the miss: DYN 176 *column @1 does not exist in
