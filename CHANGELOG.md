@@ -14,6 +14,19 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-17 — a failed constraint keeps its number
+
+### Fixed
+- **A FAILED UNNAMED CONSTRAINT STILL DREW ITS NAME.** The engine numbers
+  `INTEG_<n>` and the backing index's `RDB$<n>` off two system generators
+  (RDB$CONSTRAINT_NAME, RDB$INDEX_NAME), and generators are not
+  transactional: after `ALTER TABLE T ADD UNIQUE (V)` fails over duplicate
+  values - or a CREATE TABLE fails after its NOT NULL drew - the next
+  unnamed constraint is numbered past it. This server discarded the
+  failed statement's work image and the draws with it, so it reused the
+  numbers (INTEG_2 / RDB$1 where the engine says INTEG_3 / RDB$2).
+  `keep_constraint_name_draw`; `qa/serve-real-conname.sh` cell 4.
+
 ## 2026-12-17 — a BLR blob reads as text
 
 ### Converted

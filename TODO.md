@@ -36,7 +36,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         constraint's name (`CONSTRAINT CONSTRAINT CHECK`) - `qa/serve-real-ddlkeyset.sh` (2026-12-16).
         (`DEFAULT 'abc'` on an INTEGER is NOT one: the engine creates the table too.)
   - [ ] a leaked generator and an extra NOT NULL row on an identity PK; an unnamed constraint's `INTEG_n` after
-        a FAILED unnamed `ADD UNIQUE` (the engine draws the number anyway: INTEG_14 there, 13 here); a constraint
+        a FAILED unnamed `ADD UNIQUE` is numbered past it (2026-12-17, conname cell 4); a constraint
         name that already exists is the engine's 42S11 / 23000 (2026-12-17, `qa/serve-real-conname.sh`);
   - [ ] UTF8's default collation pads on the engine, trims here; the codepage hole is STORED here (22018 there);
   - [x] DECFLOAT: the minus of a negated zero literal - `CAST(-0 AS DECFLOAT(16))` is -0 (the engine stores `-0`

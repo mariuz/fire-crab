@@ -45355,7 +45355,9 @@ fn execute_dml_collecting_inner(
         Plan::CreateTable { name, cols, constraints, fks, relation_type } => {
             let mut cols = cols.clone();
             apply_db_charset(&mut cols, db_default_charset(&work, db.page_size));
-            fire_crab_ods::ddl::create_table(
+            // a CREATE that fails after drawing (a constraint named like an
+            // index that exists, after a NOT NULL's INTEG_<n>) keeps the draw
+            if let Err(e) = fire_crab_ods::ddl::create_table(
                 &mut work,
                 db.page_size,
                 name,
@@ -45363,7 +45365,10 @@ fn execute_dml_collecting_inner(
                 constraints,
                 fks,
                 *relation_type,
-            )?;
+            ) {
+                keep_constraint_name_draw(db, &work);
+                return Err(e.into());
+            }
             (0, 0, 0)
         }
         Plan::CreateIndex { table, name, unique, descending, expr: Some(src), .. } => {
@@ -45850,6 +45855,7 @@ fn execute_dml_collecting_inner(
                 match step {
                     Plan::AlterTableAddKey { table, key } => {
                         if let Err(e) = fire_crab_ods::ddl::alter_table_add_key(&mut work, db.page_size, table, key) {
+                            keep_constraint_name_draw(db, &work);
                             let obj = format!("\"PUBLIC\".\"{}\"", table.trim_end());
                             return Err(dup_key_build_err(&work, db.page_size, table, &key.columns, &e, ALTER_TABLE_FAILED, obj, None)
                                 .unwrap_or_else(|| e.into()));
@@ -45966,6 +45972,7 @@ fn execute_dml_collecting_inner(
         }
         Plan::AlterTableAddKey { table, key } => {
             if let Err(e) = fire_crab_ods::ddl::alter_table_add_key(&mut work, db.page_size, table, key) {
+                keep_constraint_name_draw(db, &work);
                 let obj = format!("\"PUBLIC\".\"{}\"", table.trim_end());
                 return Err(dup_key_build_err(&work, db.page_size, table, &key.columns, &e, ALTER_TABLE_FAILED, obj, None)
                     .unwrap_or_else(|| e.into()));
@@ -151616,6 +151623,27 @@ fn gen_id_increment(
 /// `gpg_sequence` (@16) rather than routing through `RDB$PAGES`. A
 /// generator that exists but whose page has never been written reads 0
 /// (the engine's zero-initialised slot); an unknown name reads NULL.
+/// A DDL statement that FAILED still drew its generated `INTEG_<n>`
+/// name: the engine's counter (the system generator RDB$CONSTRAINT_NAME)
+/// is non-transactional, so after `ALTER TABLE T ADD UNIQUE (V)` fails
+/// over duplicate values the next unnamed constraint is INTEG_<n+1>
+/// (measured on 2182: INTEG_3 there, INTEG_2 here). The failed statement's
+/// work image is discarded; its counter is kept.
+fn keep_constraint_name_draw(db: &mut Database, work: &fire_crab_ods::Image) {
+    // ...and its backing index's `RDB$<n>`, drawn from RDB$INDEX_NAME
+    // (measured: RDB$2 for the next one there, RDB$1 here)
+    let mut writes = Vec::new();
+    for name in ["RDB$CONSTRAINT_NAME", "RDB$INDEX_NAME"] {
+        let Some(id) = generator_id(db, name) else { continue };
+        let drawn = fire_crab_ods::gen::read(work, db.page_size, id);
+        let cur = fire_crab_ods::gen::read(&db.bytes(), db.page_size, id);
+        if drawn > cur {
+            writes.push((name.to_string(), drawn));
+        }
+    }
+    persist_generators(Some(db), &writes);
+}
+
 fn read_generator_value(db: &Database, name: &str) -> Option<i64> {
     let id = generator_id(db, name)?;
     // a generator whose page has not been allocated yet reads 0 - the
