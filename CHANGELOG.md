@@ -63,6 +63,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A SELECTABLE PROCEDURE BESIDE OTHER ITEMS, AND AMONG OTHER FROM
+  ITEMS.** `SELECT 'point' MSG, P.* FROM P1 P` (a qualified star over a
+  procedure is its output parameters) and a procedure as a JOIN side or
+  comma-list item, with or without arguments, now answer. The procedure
+  is read as a derived table over the call (`splice_procedure_refs`,
+  `splice_procedure_calls_text`). A procedure on the RIGHT of a join was
+  never run before the fetch: `materialise_procedures` and
+  `plan_has_procselect` walked only the join's base, so the hand-written
+  derived-table spelling failed too. A call over a preceding stream's
+  column (`JOIN GEN(S.ID)`) stays refused (`qa/serve-real-procjoin.sh`,
+  new, 11 cells plus gfix; the previous binary differs in ten).
 - **THE SOURCES AN `INSERT .. SELECT` READS.**
   - `INSERT INTO t WITH <ctes> SELECT ..` (WITH RECURSIVE too) answers;
     the head split had found the CTE's SELECT first and refused it.

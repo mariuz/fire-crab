@@ -24781,6 +24781,130 @@ fn burn_create_prefix(db: &mut Database, name: &str, prefix: &CreatePrefix) {
     keep_constraint_name_draw(db, &scratch);
 }
 
+/// `sql` with every depth-0 `NAME(<args>)` in its FROM text `table_s`
+/// that calls a SELECTABLE PROCEDURE respelled `(SELECT * FROM
+/// NAME(<args>))`, followed by the name as its alias when it has none -
+/// only when the FROM lists more than one item (a lone call is the
+/// procedure path's). None when there is no such call.
+fn splice_procedure_calls_text(sql: &str, table_s: &str, db: &Database) -> Option<String> {
+    let (h, t) = (sql.as_ptr() as usize, table_s.as_ptr() as usize);
+    if t < h || t + table_s.len() > h + sql.len() {
+        return None;
+    }
+    let base = t - h;
+    let up = mask_literals(&table_s.to_ascii_uppercase());
+    let b = up.as_bytes();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    const NOT_ALIAS: &[&str] = &[
+        "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "ON", "USING", "WHERE", "GROUP",
+        "HAVING", "ORDER", "ROWS", "FETCH", "OFFSET", "PLAN", "UNION", "FOR", "WITH", "WINDOW",
+    ];
+    let mut splices: Vec<(usize, usize, String)> = Vec::new();
+    let (mut depth, mut i) = (0i32, 0usize);
+    let mut items = 1usize;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b',' if depth == 0 => items += 1,
+            _ => {}
+        }
+        if depth == 0 && c.is_ascii_alphabetic() && (i == 0 || !(is_ident(b[i - 1]) || b[i - 1] == b'.' || b[i - 1] == b'"')) {
+            let mut e = i;
+            while e < b.len() && is_ident(b[e]) {
+                e += 1;
+            }
+            let word = &up[i..e];
+            let mut k = e;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if b.get(k) == Some(&b'(') && db.columns(word).is_empty() {
+                if let Some(meta) = load_procedure(db, word) {
+                    if meta.outs.is_empty() || meta.prc_type == Some(2) {
+                        return None;
+                    }
+                    let close = matching_paren(b, k)?;
+                    let mut n = close + 1;
+                    while n < b.len() && b[n].is_ascii_whitespace() {
+                        n += 1;
+                    }
+                    let mut ne = n;
+                    while ne < b.len() && is_ident(b[ne]) {
+                        ne += 1;
+                    }
+                    let next = &up[n..ne];
+                    let aliased = b.get(n) == Some(&b'"') || (!next.is_empty() && !NOT_ALIAS.contains(&next));
+                    let mut text = format!("(SELECT * FROM {})", &table_s[i..close + 1]);
+                    if !aliased {
+                        text.push(' ');
+                        text.push_str(&render_canon_ref(word));
+                    }
+                    splices.push((base + i, close + 1 - i, text));
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i = e;
+            continue;
+        }
+        i += 1;
+    }
+    let joined = find_word_depth0(&up, "JOIN", 0).is_some();
+    if splices.is_empty() || (items < 2 && !joined) {
+        return None;
+    }
+    let mut out = sql.to_string();
+    splices.sort_by(|a, b| b.0.cmp(&a.0));
+    for (at, len, text) in splices {
+        out = format!("{}{}{}", &out[..at], text, &out[at + len..]);
+    }
+    Some(out)
+}
+
+/// `sql` with every join side that is a SELECTABLE PROCEDURE call
+/// respelled `(SELECT * FROM <call>) <key>`; None when no side is one
+/// (or one cannot be placed in `sql`).
+fn splice_procedure_refs(sql: &str, refs: &[&TableRef<'_>], db: &Database) -> Option<String> {
+    let mut splices: Vec<(usize, usize, String)> = Vec::new();
+    for tr in refs {
+        if tr.table.starts_with('(') || tr.schema.is_some() || !db.columns(&tr.table).is_empty() || view_of(db, &tr.table).is_some() {
+            continue;
+        }
+        let Some(meta) = load_procedure(db, &tr.table) else { continue };
+        if meta.outs.is_empty() || meta.prc_type == Some(2) {
+            continue;
+        }
+        let (h, w) = (sql.as_ptr() as usize, tr.whole.as_ptr() as usize);
+        let (sp, wl) = (tr.span.as_ptr() as usize, tr.whole.len());
+        if w < h || w + wl > h + sql.len() || sp < w || sp + tr.span.len() > w + wl {
+            return None;
+        }
+        // the call: its name, and its argument list when one follows
+        let name_end = sp - w + tr.span.len();
+        let rest = &tr.whole[name_end..];
+        let call_len = if rest.trim_start().starts_with('(') {
+            let open = name_end + (rest.len() - rest.trim_start().len());
+            let close = matching_paren(tr.whole.as_bytes(), open)?;
+            close + 1
+        } else {
+            name_end
+        };
+        let call = &tr.whole[sp - w..call_len];
+        splices.push((w - h, wl, format!("(SELECT * FROM {}) {}", call, render_canon_ref(tr.key()))));
+    }
+    if splices.is_empty() {
+        return None;
+    }
+    let mut out = sql.to_string();
+    splices.sort_by(|a, b| b.0.cmp(&a.0));
+    for (at, len, text) in splices {
+        out = format!("{}{}{}", &out[..at], text, &out[at + len..]);
+    }
+    Some(out)
+}
+
 /// The first name a CHECK reads that is none of `visible`, as the
 /// engine's -206 placed in the statement as sent ([text_line_col]).
 /// Only what the pinned condition parser reads (a subquery's names are
@@ -60791,6 +60915,16 @@ fn expand_qualified_stars(proj_s: &str, table_s: &str, db: &Database, db_opt: &O
             }
         } else if let Some(v) = view_of(db, &tr.table) {
             v.cols
+        } else if let Some(m) = db
+            .columns(&tr.table)
+            .is_empty()
+            .then(|| tr.table.split('(').next().unwrap_or("").trim().to_string())
+            .and_then(|pname| load_procedure(db, &pname))
+        {
+            // A SELECTABLE PROCEDURE's star is its output parameters in
+            // order (measured on 2182: `SELECT 'point' MSG, P.* FROM P1 P`
+            // is MSG, X; `.. S.*, P.* FROM S1 S, P1 P` is MSG, ID, V, X)
+            m.outs.iter().map(|o| o.name.clone()).collect()
         } else {
             db.columns(&tr.table).iter().map(|c| c.name.clone()).collect()
         };
@@ -66633,9 +66767,11 @@ fn plan_has_procselect(plan: &Plan) -> bool {
         | Plan::Modified { inner, .. }
         | Plan::Returning { inner, .. } => plan_has_procselect(inner),
         Plan::Union { branches, .. } => branches.iter().any(plan_has_procselect),
-        Plan::Join { base, .. } | Plan::JoinGroup { base, .. } | Plan::Lateral { base, .. } => {
-            plan_has_procselect_src(base)
+        // every side of a join ([materialise_procedures] walks them all)
+        Plan::Join { base, parts, .. } | Plan::JoinGroup { base, parts, .. } => {
+            plan_has_procselect_src(base) || parts.iter().any(|p| plan_has_procselect_src(&p.src))
         }
+        Plan::Lateral { base, .. } => plan_has_procselect_src(base),
         _ => false,
     }
 }
@@ -66858,9 +66994,18 @@ fn materialise_procedures(
         // grouped fold consumes the whole of them, so the number of rows
         // the CONSUMER wants says nothing about how many the BODY must
         // produce
-        Plan::Join { base, .. } | Plan::JoinGroup { base, .. } | Plan::Lateral { base, .. } => {
-            materialise_procedures_src(base, database, ctx, params)
+        // EVERY SIDE, not the base alone: a procedure on the RIGHT of a
+        // join (`S1 S, (SELECT * FROM P1) P`, `S1 S JOIN GEN(3) G ON ..`)
+        // reached the fetch as a ProcSelect and raised (measured: the
+        // engine answers both; only the left-side spelling did here)
+        Plan::Join { base, parts, .. } | Plan::JoinGroup { base, parts, .. } => {
+            let mut any = materialise_procedures_src(base, database, ctx, params)?;
+            for part in parts.iter_mut() {
+                any |= materialise_procedures_src(&mut part.src, database, ctx, params)?;
+            }
+            Ok(any)
         }
+        Plan::Lateral { base, .. } => materialise_procedures_src(base, database, ctx, params),
         _ => Ok(false),
     }
 }
@@ -70551,6 +70696,17 @@ fn plan_query_inner_at_body(
     // ([expand_qualified_stars]) - the statement is re-planned over the
     // explicit list, which every later stage already knows
     if let Some(dbr) = db.as_ref() {
+        // a procedure CALL among several FROM items is read as a derived
+        // table first ([splice_procedure_calls_text]): the star below
+        // cannot expand over a FROM it cannot parse
+        if parse_from(table_s).is_none() {
+            if let Some(rw) = splice_procedure_calls_text(sql, table_s, dbr) {
+                if trace {
+                    eprintln!("[srv] plan: procedure calls in the FROM read as derived tables: {:?}", rw);
+                }
+                return plan_query_inner_at_body(&rw, db, params, in_view, base).map(downgrade_rewritten);
+            }
+        }
         if let Some(expanded) = expand_qualified_stars(proj_s, table_s, dbr, db) {
             let (h, p) = (sql.as_ptr() as usize, proj_s.as_ptr() as usize);
             if p >= h && p + proj_s.len() <= h + sql.len() {
@@ -72227,8 +72383,33 @@ fn plan_query_inner_at_body(
     }
     let Some((left, join)) = parse_from(table_s) else {
         if trace { eprintln!("[srv] plan: FROM parse failed for {:?}", table_s); }
+        // ...a procedure CALL with arguments among several FROM items is
+        // what the FROM parser cannot read: each becomes a derived table
+        // over the call, and the statement plans again
+        if let Some(rw) = splice_procedure_calls_text(sql, table_s, db) {
+            if trace {
+                eprintln!("[srv] plan: procedure calls in the FROM read as derived tables: {:?}", rw);
+            }
+            params.clear();
+            return plan_query_inner(&rw, db_all, params).map(downgrade_rewritten);
+        }
         return None;
     };
+    // A SELECTABLE PROCEDURE AMONG THE JOIN'S SIDES is read as a derived
+    // table over the call - the shape the derived-table join already
+    // plans and [materialise_procedures] already runs (measured on 2182:
+    // `.. FROM S1 S, P1 P` crosses S1 with P1's rows, `P1 P JOIN S1 S ON
+    // S.ID < P.X` joins them; both refused here)
+    if !join.is_empty() {
+        let refs: Vec<&TableRef<'_>> = std::iter::once(&left).chain(join.iter().map(|(_, r, _, _)| r)).collect();
+        if let Some(rw) = splice_procedure_refs(sql, &refs, db) {
+            if trace {
+                eprintln!("[srv] plan: procedures in the join read as derived tables: {:?}", rw);
+            }
+            params.clear();
+            return plan_query_inner(&rw, db_all, params).map(downgrade_rewritten);
+        }
+    }
     if !join.is_empty() {
         // A join supports projections, WHERE, GROUP BY/HAVING and ORDER
         // BY, over any number of tables in the chain. A lone unaliased
