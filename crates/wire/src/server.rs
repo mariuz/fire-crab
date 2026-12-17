@@ -4786,7 +4786,9 @@ impl Database {
     /// statement that asks for it ([prime_ctx_tx]): the id a first write
     /// would have reserved, ACTIVE in the TIP and adopted the same way.
     fn reserve_ctx_tx(&mut self) -> Result<u32, String> {
-        let mut work = self.work_copy()?;
+        // a READ ONLY transaction is numbered like any other (its writes
+        // are what is refused, not its id); a read-only FILE still is not
+        let mut work = if self.read_only && !self.is_read_only() { self.work_copy_unchecked()? } else { self.work_copy()? };
         let tx = fire_crab_ods::dml::begin_active_tx(&mut work, self.page_size)?;
         if tx > u32::MAX as u64 {
             return Err("64-bit transaction ids (rhde) not supported yet".into());
@@ -89078,9 +89080,11 @@ fn prime_ctx_tx(database: &mut Option<Database>, text: &str) {
         CUR_TX.with(|c| c.set(None));
         return;
     };
+    // a READ ONLY transaction is numbered too (measured on 2182: its
+    // CURRENT_TRANSACTION and TRANSACTION_ID answer) - its id is the TIP's
+    // like any other, only its writes are refused
     let reserved = db.tx.is_none()
         && db.owning_window().is_none()
-        && !db.read_only
         && names_tx_id(text)
         && db.reserve_ctx_tx().is_ok();
     let tx = if db.under_autonomous() { None } else { db.tx };

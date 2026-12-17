@@ -31,6 +31,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   an algorithm - and this server resolved `CRC32` as a column, -206. The
   HASH comma joins `token_unknown_verdict`, and a refusal planned at
   prepare yields to the parser's (`qa/serve-real-parsetok.sh`, 3 cells).
+- **A READ ONLY TRANSACTION HAS AN ID.** `SET TRANSACTION READ ONLY` then
+  `CURRENT_TRANSACTION` refused and `TRANSACTION_ID` was NULL: the id is
+  reserved by its first use (`prime_ctx_tx`), and that path took the
+  write side a read-only transaction refuses. Its id is reserved like any
+  other's; its writes are still the engine's 25006 (`qa/serve-real-curtx.sh`
+  section 4, MON$TRANSACTIONS' read-only row included).
 
 ## 2026-12-17 — a BLR blob reads as text
 
