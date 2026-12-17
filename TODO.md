@@ -62,8 +62,8 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
   - [x] a transaction has no id before its first write: `CURRENT_TRANSACTION` refused in every form and
         `RDB$GET_CONTEXT('SYSTEM', 'TRANSACTION_ID')` answered NULL - a statement naming the id reserves it now
         (`prime_ctx_tx`), `qa/serve-real-curtx.sh` (2026-12-16). A READ ONLY transaction is numbered too
-        (2026-12-17, curtx section 4). Left: `DEFAULT CURRENT_TRANSACTION` and a body's use when the
-        statement text does not name it (a trigger fired by a write - the write reserves first, so mostly
+        (2026-12-17, curtx section 4), and `DEFAULT CURRENT_TRANSACTION` stores the writer's id (section
+        5). Left: a body's use when the statement text does not name it (a trigger fired by a write - the write reserves first, so mostly
         moot); op_info_transaction's `next + 1` prediction before any id; `RDB$RECORD_VERSION` is refused in
         every form (new).
 - [ ] **P2** Then the refusals: `RDB$DB_KEY` and `WHERE CURRENT OF`; a mixed multi-clause `ALTER TABLE`;

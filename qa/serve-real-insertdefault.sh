@@ -14,8 +14,8 @@
 # defaults evaluate from the attachment (inc 129): USER is the
 # validated login upper-cased, CURRENT_ROLE is 'NONE' (no roles here,
 # same as a role-less engine attachment), CURRENT_CONNECTION the
-# attachment id, CURRENT_TRANSACTION the id the row's own insert
-# allocates.
+# attachment id, CURRENT_TRANSACTION the id of the transaction the row
+# is written under (qa/serve-real-curtx.sh section 5).
 #
 # The differential is the engine, four ways:
 #   1. fire-crab INSERTs omitting defaulted columns on one engine-made

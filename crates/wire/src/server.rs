@@ -46246,17 +46246,13 @@ fn execute_dml_collecting_inner(
                     DefaultVal::User => WireParam::Text(ctx.user.to_ascii_uppercase()),
                     DefaultVal::Role => WireParam::Text("NONE".into()),
                     DefaultVal::Connection => WireParam::Int(ctx.attach_id as i64, 0),
-                    // the id this row's own insert_record will allocate
-                    // (hdr_next_transaction @40, +1 - nothing else
-                    // allocates between here and the store)
-                    DefaultVal::Transaction => WireParam::Int(
-                        (u64::from_le_bytes(
-                            work.page(0).and_then(|p0| p0.get(40..48))
-                                .and_then(|b| b.try_into().ok())
-                                .ok_or("header unreadable")?,
-                        ) + 1) as i64,
-                        0,
-                    ),
+                    // the id the row itself is written under - the
+                    // transaction's ([Database::work_copy_with_tx]), as
+                    // the engine stores it (measured on 2182: every row a
+                    // transaction inserts carries its CURRENT_TRANSACTION)
+                    DefaultVal::Transaction => {
+                        WireParam::Int(i64::from(stmt_tx.ok_or("no transaction id for the row")?), 0)
+                    }
                 };
                 // A TEXT DEFAULT OF A BLOB COLUMN is a blob of this
                 // relation, made per row the way a literal in VALUES is:

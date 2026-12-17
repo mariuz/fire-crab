@@ -43,6 +43,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   (sqltype 448 / 452, charset OCTETS). And `CHAR_LENGTH` over a system
   sub_type is its octet count, as on the engine (`qa/serve-real-viewsort.sh`
   cell 3).
+- **`DEFAULT CURRENT_TRANSACTION` STORES THE WRITER'S ID.** It stored the
+  file header's next id plus one - the law of a server whose every row
+  committed under a transaction of its own - so a row never matched the
+  `CURRENT_TRANSACTION` of the transaction that wrote it. It stores the
+  id the row is written under (`qa/serve-real-curtx.sh` section 5).
 
 ## 2026-12-17 — a BLR blob reads as text
 
