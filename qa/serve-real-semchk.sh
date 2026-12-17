@@ -550,8 +550,8 @@ pin  "4 RECORDED R LEFT JOIN T3 USING (K) (answers since the qshape chunk)" "$RB
 refused "4 RECORDED two recursive members" "$RB select r.n + 1 from r where r.n < 2 union all select r.n + 10 from r where r.n < 2) select * from r;"
 refused "4 RECORDED FIRST 1 in a member" "$RB select first 1 r.n + 1 from r where r.n < 3) select * from r;"
 refused "4 RECORDED a subquery beside the reference" "$RB select r.n + 1 from r where r.n < 3 and r.n in (select k from t3)) select * from r;"
-refused "4 RECORDED two recursive CTEs, one read" "$RB select r.n + 1 from r where r.n < 3), s (m) as (select 1 from rdb\$database union all select s.m + 1 from s where s.m < 3) select * from r;"
-refused "4 RECORDED a sound recursive CTE left unread (the engine warns and answers)" "$RB select r.n + 1 from r inner join t3 on t3.k = r.n where r.n < 3) select 1 from rdb\$database;"
+same "4 two recursive CTEs, one read" "$RB select r.n + 1 from r where r.n < 3), s (m) as (select 1 from rdb\$database union all select s.m + 1 from s where s.m < 3) select * from r;"
+same "4 a sound recursive CTE left unread (the engine warns and answers)" "$RB select r.n + 1 from r inner join t3 on t3.k = r.n where r.n < 3) select 1 from rdb\$database;"
 # (agrees since 2026-12-17: the plain R beside the recursive one is
 # passed as an unused CTE, which is the engine's alias conflict)
 same "4 a second R after a sound one" "$RB select r.n + 1 from r where r.n < 3), r as (select 2 from rdb\$database) select * from r;"

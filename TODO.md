@@ -180,8 +180,8 @@ tests that met one:
       and key types (`remote.cpp`): something this server sends there is one byte off for a stricter
       reader. Reproduce with that package's library and compare the accept data byte for byte.
 - [ ] Service starts not framed (21): trace sessions (action 22), validate / repair, `local_backup`.
-- [ ] A self-referencing CTE beside another CTE (14): see the recursive-CTE line above (the plain-CTE
-      half answers since 2026-12-17).
+- [x] A self-referencing CTE beside another CTE (14): see the recursive-CTE line above (the plain-CTE
+      half answers since 2026-12-17, the rest since 2026-12-17 through `plan_walks_literal`).
 - [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and
       everything that reads the view after.
 - [ ] `CREATE COLLATION` with attributes (`'NUMERIC-SORT=1'`, `'LOCALE=..'`, 25) and a USER collation in a
@@ -196,7 +196,10 @@ tests that met one:
       `ALTER CHARACTER SET`; `COMMENT ON PARAMETER`; `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and
       `EXECUTE STATEMENT .. ON EXTERNAL` in PSQL.
 - [ ] A refusal is `Dynamic SQL Error` and nothing else, where the engine names the token or the object:
-      a test that EXPECTS an error fails on the text. (The unknown domain of a column, for one.)
+      a test that EXPECTS an error fails on the text. (The unknown domain of a column, a CAST to one,
+      an unknown CHARACTER SET / COLLATE / introducer answer the engine's since 2026-12-17:
+      `qa/serve-real-unkdomain.sh`, `qa/serve-real-ddlcharset.sh`.) Left: a procedure parameter or
+      EXECUTE BLOCK variable over an unknown domain, `TYPE OF COLUMN` of a missing column.
 - [ ] Killed connections: the victim's transaction should end AT the kill; the affected-rows count.
 - [ ] Users, what is left: the store is the PROCESS's (persist it); who may run a user statement is not
       checked; effect at once, not at commit; execute-time WARNINGS; `SEC$DB_CREATORS`, mappings; PRIVILEGE

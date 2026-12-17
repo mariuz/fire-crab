@@ -313,7 +313,7 @@ pin     $'5 a TIMESTAMP parameter, a TIME return' $'SELECT FTS(TIMESTAMP \'2024-
 pin     $'5 a selectable procedure over a DATE parameter, and EXECUTE PROCEDURE of it' $'SELECT * FROM PDT(DATE \'2024-12-31\');\nEXECUTE PROCEDURE PDT(DATE \'2024-12-31\');' $'R Y|2025-01-01 2024|R Y|2025-01-01 2024'
 pin     $'5 a DATE function called in a block' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R DATE) AS BEGIN R = G7F(DATE \'2020-02-02\'); SUSPEND; END^\nSET TERM ;^' $'R|2020-02-02'
 refused $'5 a selectable procedure in a scalar subquery' $'SELECT (SELECT MAX(SQ) FROM PSQ(3)) AS M FROM RDB$DATABASE;' $'M|9'
-refused $'5 a selectable procedure joined to a table' $'SELECT T1.ID, P.SQ FROM T1 JOIN PSQ(3) P ON P.I = T1.ID ORDER BY 1;' $'ID SQ|1 1|2 4|3 9'
+pin     $'5 a selectable procedure joined to a table' $'SELECT T1.ID, P.SQ FROM T1 JOIN PSQ(3) P ON P.I = T1.ID ORDER BY 1;' $'ID SQ|1 1|2 4|3 9'
 refused $'5 a CAST argument that is not a numeric literal' $'SELECT * FROM PSQ(CAST(\'2\' AS INTEGER));' $'I SQ|1 1|2 4'
 refused $'5 a sub-function (DECLARE FUNCTION)' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE FUNCTION SQ(X INTEGER) RETURNS INTEGER AS BEGIN RETURN X*X; END BEGIN R = SQ(7); SUSPEND; END^\nSET TERM ;^' $'R|49'
 refused $'5 a sub-procedure (DECLARE PROCEDURE)' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE PROCEDURE PP(X INTEGER) RETURNS (Y INTEGER) AS BEGIN Y = X + 1; SUSPEND; END BEGIN SELECT Y FROM PP(4) INTO :R; SUSPEND; END^\nSET TERM ;^' $'R|5'

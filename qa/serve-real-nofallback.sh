@@ -271,7 +271,9 @@ answers "SELECT G.K FROM GEN(5) G WHERE G.K > 2"
 #
 # A law-safe refusal rather than a wrong answer, which is why it is
 # recorded here instead of being left to a comment nobody re-measures.
-refuses "SELECT G.K, T.S FROM GEN(3) G JOIN T ON T.ID = G.K"
+# (answers since 2026-12-17: a procedure on either side of a join is
+# read as a derived table over the call - qa/serve-real-procjoin.sh)
+answers "SELECT G.K, T.S FROM GEN(3) G JOIN T ON T.ID = G.K"
 
 # ...AND THE SAME ROOT REFUSES A CALL INSIDE A SUBQUERY. All four of
 # these fail in ONE place: `parse_table_ref` deliberately answers None

@@ -483,9 +483,9 @@ differs "12 a two-column IN subquery as a value is the engine's 07002; this serv
 
 refused "12 a union of parenthesised members as an IN operand" "select * from pp where id in ((select k from qq) union (select 2 from rdb\$database)) order by 1;"
 refused "12 IN ((SELECT .. ROWS 1)), the engine's one-item list" "select * from pp where id in ((select k from qq rows 1));"
-refused "12 a recursive CTE read by a subquery of the final query" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5) select sum(n), (select count(*) from r) from r;"
-refused "12 ...shadowing a base table of its name (read the table's rows)" "with recursive rs (n) as (select 1 from rdb\$database union all select n + 1 from rs where n < 5) select sum(n), (select count(*) from rs) from rs;"
-refused "12 ...in an IN subquery" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5) select n from r where n in (select n * 2 from r) order by 1;"
+pin  "12 a recursive CTE read by a subquery of the final query" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5) select sum(n), (select count(*) from r) from r;" "SUM COUNT|15 5"
+pin  "12 ...shadowing a base table of its name (read the table's rows)" "with recursive rs (n) as (select 1 from rdb\$database union all select n + 1 from rs where n < 5) select sum(n), (select count(*) from rs) from rs;" "SUM COUNT|15 5"
+pin  "12 ...in an IN subquery" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5) select n from r where n in (select n * 2 from r) order by 1;" "N|2|4"
 refused "12 a USING step after a USING step" "select * from pp left join (select k, w from qq) b using (k) left join rs using (k) order by 1;"
 refused "12 a NATURAL step after a FULL USING step" "select * from pp full join qq using (k) natural join rs order by 1, 2;"
 
