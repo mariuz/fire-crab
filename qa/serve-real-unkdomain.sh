@@ -80,16 +80,35 @@ CREATE DOMAIN D2 AS D0;
 CREATE DOMAIN D3 NOSUCHDOM;" "-Token unknown - line 1, column 18"
 both "3 ...none of them was created" "COMMIT; SELECT RDB\$FIELD_NAME, RDB\$FIELD_TYPE FROM RDB\$FIELDS WHERE RDB\$FIELD_NAME STARTING 'D' ORDER BY 1;" "D0 8"
 
-echo "--- 4 RECORDED: refused on both, the engine with its reason"
-refused "4 a procedure parameter over an unknown domain" "SET TERM ^;
+echo "--- 4 a routine's parameter or local over an unknown domain"
+both "4 a procedure's input, output, TYPE OF input and local" "SET TERM ^;
 CREATE PROCEDURE PQ (A NOSUCHDOM) AS BEGIN END^
-SET TERM ;^"
-refused "4 an EXECUTE BLOCK variable over one" "SET TERM ^;
+CREATE PROCEDURE PQ2 (A INTEGER) RETURNS (B NOSUCH2) AS BEGIN END^
+CREATE PROCEDURE PQ4 (A TYPE OF NOSUCH4) AS BEGIN END^
+CREATE PROCEDURE PQ3 AS DECLARE VARIABLE X NOSUCH3; BEGIN END^
+SET TERM ;^" "-CREATE PROCEDURE \"PUBLIC\".\"PQ3\" failed"
+both "4 a function's RETURNS and input; CREATE OR ALTER, RECREATE" "SET TERM ^;
+CREATE FUNCTION FQ (A INTEGER) RETURNS NOSUCH5 AS BEGIN RETURN 1; END^
+CREATE FUNCTION FQ2 (A NOSUCH6) RETURNS INTEGER AS BEGIN RETURN 1; END^
+CREATE OR ALTER PROCEDURE PQ5 (A NOSUCH9) AS BEGIN END^
+RECREATE PROCEDURE PQ6 (A NOSUCH10) AS BEGIN END^
+SET TERM ;^" "RECREATE PROCEDURE \"PUBLIC\".\"PQ6\" failed"
+both "4 an EXECUTE BLOCK's variable, input and output" "SET TERM ^;
 EXECUTE BLOCK AS DECLARE X NOSUCHDOM; BEGIN END^
-SET TERM ;^"
-refused "4 CAST .. TYPE OF COLUMN of a missing column" "SELECT CAST(1 AS TYPE OF COLUMN S1.NOPE) FROM RDB\$DATABASE;"
-refused "4 COLLATE on an INTEGER; an unknown CHARACTER SET" "CREATE TABLE U4 (A INTEGER COLLATE NOSUCHCOLL);"
-refused "4 ...an unknown CHARACTER SET" "CREATE TABLE U5 (A VARCHAR(5) CHARACTER SET NOSUCHCS);"
+EXECUTE BLOCK (A NOSUCH7 = ?) AS BEGIN END^
+EXECUTE BLOCK RETURNS (R NOSUCH8) AS BEGIN R = 1; SUSPEND; END^
+SET TERM ;^" "NOSUCH8"
+both "4 ...real domains still type them" "SET TERM ^;
+CREATE PROCEDURE PQ7 (A D0, B TYPE OF D0) RETURNS (C D0) AS DECLARE X D0; DECLARE Y TYPE OF COLUMN S1.ID; BEGIN C = A; SUSPEND; END^
+EXECUTE BLOCK RETURNS (R D0) AS DECLARE X D0 = 4; BEGIN R = X; SUSPEND; END^
+SET TERM ;^
+COMMIT;
+SELECT RDB\$PROCEDURE_NAME FROM RDB\$PROCEDURES WHERE RDB\$PROCEDURE_NAME STARTING 'PQ' ORDER BY 1;" "PQ7"
+
+echo "--- 5 TYPE OF COLUMN (RECORDED: refused on both), COLLATE and CHARACTER SET"
+refused "5 CAST .. TYPE OF COLUMN of a missing column" "SELECT CAST(1 AS TYPE OF COLUMN S1.NOPE) FROM RDB\$DATABASE;"
+both "5 COLLATE on an INTEGER" "CREATE TABLE U4 (A INTEGER COLLATE NOSUCHCOLL);"
+both "5 ...an unknown CHARACTER SET" "CREATE TABLE U5 (A VARCHAR(5) CHARACTER SET NOSUCHCS);"
 
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
 ran=$((ran + 1))
@@ -101,8 +120,8 @@ else
     fail=1
 fi
 echo "unkdomain: $ran cells"
-if [ "$ran" -lt 13 ]; then
-    echo "DIFF only $ran checks ran (expected at least 13) - did one silently skip?"
+if [ "$ran" -lt 15 ]; then
+    echo "DIFF only $ran checks ran (expected at least 15) - did one silently skip?"
     fail=1
 fi
 [ $fail -eq 0 ] && echo PASS || echo FAIL

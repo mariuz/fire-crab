@@ -63,6 +63,15 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A ROUTINE'S PARAMETER OR LOCAL OVER A DOMAIN THAT DOES NOT EXIST.**
+  CREATE [OR ALTER] / RECREATE / ALTER PROCEDURE and FUNCTION, and
+  EXECUTE BLOCK, now answer the engine's -607 *Specified domain or source
+  column @1 does not exist* for an input, an output, a function's RETURNS
+  or a `DECLARE` local, plain or `TYPE OF`. Before, they answered a bare
+  42000. A parameter fails as the statement compiles; a local fails as
+  it runs, under *unsuccessful metadata update*. Cursor declarations are
+  not read as types. (`qa/serve-real-unkdomain.sh` section 4, and two
+  COLLATE / CHARACTER SET cells promoted to `both`.)
 - **A RECURSIVE CTE WHERE ITS BOUND ROWS DID NOT REACH.** Two recursive
   CTEs, two derived tables over one walk, a derived table beside the walk
   itself, a scalar, IN or EXISTS subquery reading it, a UNION with it,

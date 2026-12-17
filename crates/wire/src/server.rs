@@ -24741,6 +24741,148 @@ fn check_source_fields<'a>(source: &str, cols: impl Iterator<Item = &'a str>) ->
     out
 }
 
+/// The engine's -607 *Specified domain or source column @1 does not exist*
+/// after *Dynamic SQL Error* (isc_dsql_domain_not_found).
+fn domain_not_found_items(d: &str) -> Vec<StatusItem> {
+    vec![
+        StatusItem::Gds(GDS_DSQL_ERROR),
+        StatusItem::Gds(GDS_SQLERR),
+        StatusItem::Num(-607),
+        StatusItem::Gds(335544570), // isc_dsql_command_err
+        StatusItem::Gds(335544641), // isc_dsql_domain_not_found
+        StatusItem::Str(format!("\"PUBLIC\".\"{}\"", d)),
+    ]
+}
+
+/// A `[CREATE [OR ALTER] | RECREATE | ALTER] PROCEDURE / FUNCTION` every
+/// planner refused whose parameter or local is typed by a domain that
+/// does not exist: *<VERB> @1 failed* then [domain_not_found_items]
+/// (measured on 2182, 42000). A PARAMETER fails as the statement compiles,
+/// so nothing goes before the verb; a LOCAL fails as it runs, under
+/// *unsuccessful metadata update*.
+fn routine_domain_plan(sql: &str, db: &Database) -> Option<(Plan, Vec<Descriptor>)> {
+    let up = mask_literals(&sql.trim().to_ascii_uppercase());
+    let w: Vec<&str> = up.split_whitespace().take(5).collect();
+    let (verb, name) = match w.as_slice() {
+        ["CREATE", "OR", "ALTER", "PROCEDURE", n] => (336397267, *n),
+        ["CREATE", "OR", "ALTER", "FUNCTION", n] => (336397262, *n),
+        ["RECREATE", "PROCEDURE", n, ..] => (336397269, *n),
+        ["RECREATE", "FUNCTION", n, ..] => (336397264, *n),
+        ["ALTER", "PROCEDURE", n, ..] => (336397266, *n),
+        ["ALTER", "FUNCTION", n, ..] => (336397261, *n),
+        ["CREATE", "PROCEDURE", n, ..] => (336397265, *n),
+        ["CREATE", "FUNCTION", n, ..] => (336397260, *n),
+        _ => return None,
+    };
+    let name = name.split('(').next()?.trim_matches('"');
+    if name.is_empty() {
+        return None;
+    }
+    let (d, local) = routine_unknown_domain(sql, db)?;
+    let mut v = Vec::new();
+    if local {
+        v.push(StatusItem::Gds(GDS_NO_META_UPDATE));
+    }
+    v.push(StatusItem::Gds(verb));
+    v.push(StatusItem::Str(format!("\"PUBLIC\".\"{}\"", name)));
+    v.extend(domain_not_found_items(&d));
+    Some((Plan::RefusedEval(EvalErr::Status(v)), Vec::new()))
+}
+
+/// The first parameter, RETURNS type or `DECLARE [VARIABLE]` local of an
+/// EXECUTE BLOCK / CREATE PROCEDURE / CREATE FUNCTION typed by a name that
+/// is no data type and no domain of the database (plain or `TYPE OF`) -
+/// that name. Quoted names and `TYPE OF COLUMN` are left alone.
+fn routine_unknown_domain(sql: &str, db: &Database) -> Option<(String, bool)> {
+    const TYPES: &[&str] = &[
+        "SMALLINT", "INTEGER", "INT", "BIGINT", "INT128", "FLOAT", "DOUBLE", "REAL", "DECIMAL", "NUMERIC",
+        "DECFLOAT", "DATE", "TIME", "TIMESTAMP", "CHAR", "CHARACTER", "VARCHAR", "NCHAR", "NATIONAL",
+        "BLOB", "BOOLEAN", "BINARY", "VARBINARY", "LONG", "CSTRING",
+    ];
+    let up = mask_literals(&sql.trim().to_ascii_uppercase());
+    let start = if up.starts_with("EXECUTE") {
+        let b = find_word(&up, "BLOCK", 0)?;
+        if up["EXECUTE".len()..b].trim() != "" {
+            return None;
+        }
+        b + 5
+    } else if up.starts_with("CREATE") || up.starts_with("RECREATE") || up.starts_with("ALTER") {
+        let k = find_word(&up, "PROCEDURE", 0).or_else(|| find_word(&up, "FUNCTION", 0))?;
+        if !matches!(up[..k].split_whitespace().collect::<Vec<_>>().as_slice(), ["CREATE"] | ["RECREATE"] | ["ALTER"] | ["CREATE", "OR", "ALTER"]) {
+            return None;
+        }
+        k
+    } else {
+        return None;
+    };
+    let as_at = find_word(&up, "AS", start)?;
+    let body = find_word(&up, "BEGIN", as_at).unwrap_or(up.len());
+    let mut defs: Vec<&str> = Vec::new();
+    // the header: every parenthesised list, and a function's RETURNS type
+    let hb = up[..as_at].as_bytes();
+    let mut i = start;
+    while i < as_at {
+        if hb[i] == b'(' {
+            let close = matching_paren(hb, i)?;
+            defs.extend(split_top_level_commas(&up[i + 1..close]));
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    if let Some(r) = find_word(&up[..as_at], "RETURNS", start) {
+        let rest = up[r + 7..as_at].trim_start();
+        if !rest.starts_with('(') {
+            defs.push(&up[r + 7..as_at]);
+        }
+    }
+    let header_defs = defs.len();
+    // the locals before the body
+    for decl in up[as_at + 2..body].split(';') {
+        let t = decl.trim_start();
+        let Some(rest) = t.strip_prefix("DECLARE") else { continue };
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("VARIABLE ").unwrap_or(rest);
+        defs.push(rest);
+    }
+    for (k, def) in defs.iter().enumerate() {
+        // a cursor (`C [NO] SCROLL CURSOR FOR ..`) has no type
+        if def.split_whitespace().any(|t| t == "CURSOR") {
+            continue;
+        }
+        let mut toks = def.split_whitespace();
+        // a function's RETURNS carries no name
+        let is_ret = k + 1 == header_defs
+            && find_word(&up[..as_at], "RETURNS", start).is_some_and(|r| !up[r + 7..as_at].trim_start().starts_with('('));
+        if !is_ret {
+            toks.next(); // the name
+        }
+        let mut ty = toks.next().unwrap_or("");
+        if ty == "TYPE" {
+            if toks.next() != Some("OF") {
+                continue;
+            }
+            ty = toks.next().unwrap_or("");
+            if ty == "COLUMN" {
+                continue;
+            }
+        }
+        let ty = ty.split(|c: char| c == '(' || c == ';' || c == ',').next().unwrap_or("");
+        if ty.is_empty()
+            || ty.starts_with('"')
+            || TYPES.contains(&ty)
+            || matches!(ty, "CURSOR" | "PROCEDURE" | "FUNCTION")
+            || !ty.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$')
+        {
+            continue;
+        }
+        if !fire_crab_ods::ddl::domain_exists(&db.bytes(), db.page_size, ty) {
+            return Some((ty.to_string(), k >= header_defs));
+        }
+    }
+    None
+}
+
 /// A COLUMN OR DOMAIN DEFINITION NAMING A CHARACTER SET OR COLLATION THAT
 /// IS NOT THERE - the engine's -204 vectors for a DDL statement this
 /// server's planners refused (measured on 2182):
@@ -71095,6 +71237,13 @@ fn plan_query_inner_at_body(
     }
     // EXECUTE BLOCK is a body with no DDL around it - prepared like any
     // statement, run at execute because it may write.
+    // ...and a parameter or variable over a domain that does not exist is
+    // the engine's -607 at prepare (measured: `DECLARE X NOSUCHDOM`)
+    if let Some(dbr) = db.as_ref() {
+        if let Some((d, _)) = routine_unknown_domain(sql, dbr) {
+            return Some(Plan::RefusedEval(EvalErr::Status(domain_not_found_items(&d))));
+        }
+    }
     if let Some(p) = parse_execute_block_select(sql, db, params) {
         return Some(p);
     }
@@ -146517,6 +146666,7 @@ fn after_auth(
                         // names a character set or collation that is not
                         // there answers the engine's own vector
                         .or_else(|| database.as_ref().and_then(|d| ddl_charset_plan(&stmt_sql, d)))
+                        .or_else(|| database.as_ref().and_then(|d| routine_domain_plan(&stmt_sql, d)))
                         // one shape for every branch: the loop adopts an
                         // Rc, whether it came from a planner or a cache
                         .map(|(p, ps)| (std::rc::Rc::new(p), std::rc::Rc::new(ps)));
@@ -166822,7 +166972,12 @@ mod tests {
     /// list has been read (both measured).
     #[test]
     fn an_inline_check_may_not_name_a_later_column() {
-        assert!(plan_create_table("CREATE TABLE Y9 (A INTEGER CHECK (B > 0), B INTEGER)", None).is_none());
+        // refused AT EXECUTE, with the engine's -206 inside the CREATE TABLE
+        // wrapper (qa/serve-real-createfail.sh)
+        assert!(matches!(
+            plan_create_table("CREATE TABLE Y9 (A INTEGER CHECK (B > 0), B INTEGER)", None),
+            Some((Plan::CreateTableRefused { inner: EvalErr::ColumnUnknown { .. }, .. }, _))
+        ));
         assert!(plan_create_table("CREATE TABLE Y9B (A INTEGER, B INTEGER CHECK (A > 0))", None).is_some());
         assert!(plan_create_table("CREATE TABLE Y9C (A INTEGER, CHECK (B > 0), B INTEGER)", None).is_some());
         assert!(plan_create_table("CREATE TABLE Y9D (A INTEGER CHECK (A > 0), B INTEGER)", None).is_some());
