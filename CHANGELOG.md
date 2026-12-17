@@ -4,7 +4,8 @@ The unit of progress is the **increment**: one converted piece with its
 differential gate against the live C++ engine, one commit each. This
 file groups those increments by day and theme, newest first. A
 **version** is a tag over a verified state of them - the first is
-v0.1.0 (2026-12-16), which takes in every entry below its heading. The full per-increment record is the git
+v0.1.0 (2026-12-16), which takes in every entry below its heading; v0.2.0
+(2026-12-17) takes in those between the two. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -13,6 +14,23 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.2.0 — 2026-12-17
+
+The second tagged version: everything above v0.1.0's heading. Where it
+stands, measured on Firebird 6.0.0.2182:
+
+- **the differential sweep** (`qa/sweep.sh`): 591 gates, 29,421 checks
+  the same as the engine; the same 12 gates recorded red (95 lines: six
+  need an engine build this box lacks, six are open);
+- **the upstream suite** (`qa/upstream-qa.sh` over firebird-qa): 927 of
+  2893 tests pass (32.0%) on the `upstream` workflow's last run
+  (2026-12-16), before most of this version. Since then it adds UNLIST
+  (411 refused statements in that run), explicit PLANs (141), views over
+  `SELECT *` and aggregates, and SET BIND (over 200 uses); the suite
+  has not been re-measured over them;
+- what is refused is refused, not answered wrongly: a statement outside
+  the converted surface is an error, and `TODO.md` lists what is left.
 
 ## 2026-12-17 — a WHERE that draws
 
