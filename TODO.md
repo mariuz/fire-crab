@@ -40,7 +40,11 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
   - [ ] a leaked generator and an extra NOT NULL row on an identity PK; an unnamed constraint's `INTEG_n` after
         a FAILED unnamed `ADD UNIQUE` is numbered past it (2026-12-17, conname cell 4); a constraint
         name that already exists is the engine's 42S11 / 23000 (2026-12-17, `qa/serve-real-conname.sh`);
-  - [ ] UTF8's default collation pads on the engine, trims here; the codepage hole is STORED here (22018 there);
+  - [ ] UTF8's default collation pads on the engine, trims here (re-measured 2026-12-17: DISTINCT, GROUP BY,
+        UNION, =, IN, joins and COUNT(DISTINCT) on both routes all agree now); the codepage HOLE transliterates
+        to U+0000 on the engine and keeps its C1 point here (`qa/serve-real-codepages.sh` 3, recorded: the
+        tables stay bijections for byte-carrier delivery - a transliterating decode would be a second table
+        path); an introduced literal is named CONSTANT on the engine and CAST here;
   - [x] DECFLOAT: the minus of a negated zero literal - `CAST(-0 AS DECFLOAT(16))` is -0 (the engine stores `-0`
         as a double literal carrying its text) - `qa/serve-real-negzero.sh` (2026-12-16). GROUP BY a NaN raises
         22000 on BOTH now (re-measured 2026-12-16);
@@ -147,9 +151,9 @@ tests that met one:
 - [ ] The TRACE service (`isc_action_svc_trace_start`, 33 refused starts, 26 tests on `act.trace`).
 - [ ] A recursive CTE BESIDE another CTE (16 tests' first refusal): only the one-CTE WITH binds its
       accumulated rows; `plan_over_source` takes a single bound source. PARTLY DONE 2026-12-17: plain
-      CTEs that name no other CTE are spliced in as derived tables and the walk answers. Left: a CTE
-      that READS the recursive one (`S AS (SELECT .. FROM R)`), and an unused CTE beside it (the
-      engine's -104 warning, which the one-CTE path does not raise).
+      CTEs that name no CTE but the walk are spliced in as derived tables, a lone derived table over
+      the walk plans inside-out, an unused CTE warns. Left: the walk inside a JOINED derived table
+      (`FROM (SELECT N FROM R) S JOIN T`), two recursive CTEs, plain CTEs naming each other.
 - [ ] DDL PRIVILEGES ARE RECORDED, NOT HONOURED: `GRANT CREATE TABLE TO U` writes the engine's
       RDB$USER_PRIVILEGES row but not the `SQL$TABLES` security class's ACL (so the ENGINE, opening the
       file, does not honour it) and this server checks no DDL privilege at all. A REVOKE of what was never

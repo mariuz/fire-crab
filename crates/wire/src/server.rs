@@ -27447,6 +27447,22 @@ fn introduced_literal_at(sql: &str, i: usize, enc: Option<u8>) -> Option<(String
     // ... VALUES (5, _octets 'abc')` landed as a text blob once this
     // respelled it as a CAST)
     if fire_crab_ods::intl::byte_carrier(cs) && cs != fire_crab_ods::intl::CS_NONE {
+        // ...but `_octets x'..'` IS the binary literal `x'..'` - a CHAR
+        // of OCTETS, named CONSTANT (measured on 2182: `SELECT _OCTETS
+        // x'41'` answers 41 under CONSTANT, and a CAST of it into WIN1252
+        // stores the octet), where this read `_OCTETS` as a column (-206)
+        if cs == fire_crab_ods::intl::CS_OCTETS {
+            let mut k = j;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if matches!(b.get(k), Some(b'x' | b'X')) && b.get(k + 1) == Some(&b'\'') {
+                let end = quoted_span_end(b, k + 1);
+                if end > k + 2 && b[end - 1] == b'\'' {
+                    return Some((sql[k..end].to_string(), end));
+                }
+            }
+        }
         return None;
     }
     let mut k = j;
@@ -47754,6 +47770,12 @@ enum TextFit {
     /// every write path: UPDATE, INSERT, INSERT .. SELECT, MERGE,
     /// RETURNING, a bound `?`, and CHAR as well as VARCHAR)
     TooLong { expected: usize, actual: usize },
+    /// the engine's 22018 *Cannot transliterate character between
+    /// character sets*: a character of a real source set with no image in
+    /// a real destination set ('Ā' into a WIN1252 column - measured on
+    /// 2182 for INSERT VALUES, INSERT .. SELECT, a concatenation and
+    /// UPDATE, all at execute)
+    Translit,
     Other,
 }
 
@@ -47826,6 +47848,7 @@ fn wire_value_fit_error(d: &Descriptor, wp: &WireParam) -> Option<EvalErr> {
             expected: expected as i64,
             actual: actual as i64,
         }),
+        Err(TextFit::Translit) => Some(EvalErr::TransliterationFailed),
         _ => None,
     }
 }
@@ -47940,11 +47963,10 @@ fn text_bytes_for_r(
     // a TABLED single-byte column (WIN1252, ISO8859_1) stores its
     // codepage's bytes, not UTF-8 - 'é' into a WIN1252 column is the one
     // byte 0xE9, exactly what the engine wrote and reads back. A
-    // character with no image in the set answers None: the engine raises
-    // SQLSTATE 22018 (*Cannot transliterate character between character
-    // sets*) at execute, this server refuses at prepare - both reject,
-    // and the row never lands (recorded boundary, same shape as the
-    // numeric-overflow refusals).
+    // character with no image in the set is [TextFit::Translit]: the
+    // engine's SQLSTATE 22018 (*Cannot transliterate character between
+    // character sets*), raised with its own vector on every write path
+    // ([wire_value_fit_error]) - a bare 42000 here until 2026-12-17.
     let encoded: Vec<u8>;
     let dest_cs = fire_crab_ods::intl::charset_id(d.sub_type);
     let b: &[u8] = if fire_crab_ods::intl::byte_carrier(src_cs) {
@@ -47972,7 +47994,7 @@ fn text_bytes_for_r(
         &encoded
     } else {
         match fire_crab_ods::intl::encode_text(dest_cs, text) {
-            Err(_) => return Err(TextFit::Other),
+            Err(_) => return Err(TextFit::Translit),
             Ok(Some(v)) => {
                 encoded = v;
                 &encoded
@@ -68968,8 +68990,14 @@ fn plan_query_inner_at_body(
             // (SELECT ID FROM T WHERE ID > 1), R AS (<tree walk>) SELECT
             // .. FROM R JOIN X ..` answers the walk's rows X keeps. A
             // CTE over R stays refused (spliced, it reads R from inside a
-            // derived table, which the bound rows do not reach).
-            let (ctes, main) = {
+            // derived table, which the bound rows do not reach). The
+            // statement is rewritten as the one-CTE WITH over the spliced
+            // main query and planned again; an UNUSED plain CTE is then
+            // passed as the engine passes it - last, its "is not used"
+            // warning on the successful prepare, or the refusal it makes
+            // with the warnings attached (measured: one, two either side
+            // of the walk, a miscounted column list).
+            {
                 let used0 = cte_used(&ctes, &main);
                 let selfref: Vec<usize> = (0..ctes.len())
                     .filter(|&i| {
@@ -68983,31 +69011,57 @@ fn plan_query_inner_at_body(
                         .iter()
                         .any(|n| idx_of(n).is_some() && !(skip_self && n.eq_ignore_ascii_case(&ctes[i].0)))
                 };
-                match selfref.as_slice() {
-                    [r] if recursive
+                if let [r] = selfref.as_slice() {
+                    let r = *r;
+                    if recursive
                         && ctes.len() > 1
-                        && !names_cte(*r, true)
-                        && (0..ctes.len()).filter(|i| i != r).all(|i| !names_cte(i, false))
-                        // an UNUSED one is the engine's warning, which the
-                        // one-CTE path below has no list to raise from
-                        && used0.iter().all(|u| *u) =>
+                        && !names_cte(r, true)
+                        // the others may read the walk (a derived table over
+                        // it, planned below) but no other CTE of the list
+                        && (0..ctes.len()).filter(|i| *i != r).all(|i| {
+                            !from_names(&ctes[i].1.source)
+                                .iter()
+                                .any(|n| idx_of(n).is_some_and(|k| k != r))
+                        })
                     {
-                        let others: Vec<(String, ViewDef)> =
-                            ctes.iter().enumerate().filter(|(i, _)| i != r).map(|(_, c)| c.clone()).collect();
-                        match splice_ctes_deep(&main, &others, true) {
-                            Some(m) => {
-                                if trace {
-                                    eprintln!("[srv] plan: CTEs beside the recursive one spliced as {:?}", m);
-                                }
-                                (vec![ctes[*r].clone()], m)
+                        // the used plain ones spliced, the unused ones
+                        // warned on as the engine passes them: LAST, after
+                        // the main query planned ([unused_ctes_verdict])
+                        let others: Vec<(String, ViewDef)> = ctes
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != r && used0[*i])
+                            .map(|(_, c)| c.clone())
+                            .collect();
+                        if let Some(m) = splice_ctes_deep(&main, &others, true) {
+                            let (name, def) = &ctes[r];
+                            let cols = if def.cols.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", def.cols.join(", "))
+                            };
+                            let rw = format!("WITH RECURSIVE {}{} AS ({}) {}", name, cols, def.source, m);
+                            if trace {
+                                eprintln!("[srv] plan: CTEs beside the recursive one spliced as {:?}", rw);
                             }
-                            None => (ctes, main),
+                            let planned = plan_query_inner(&rw, db, params);
+                            match planned {
+                                Some(Plan::Refused) | Some(Plan::RefusedEval(_)) | None => return planned,
+                                _ => {}
+                            }
+                            let main_aliases = main_level_aliases(&main, &cte_names);
+                            return match unused_ctes_verdict(&ctes, &used0, &main_aliases, db) {
+                                Ok(warnings) => {
+                                    PREPARE_WARNINGS.with(|p| *p.borrow_mut() = warnings);
+                                    planned
+                                }
+                                Err(Some(e)) => Some(Plan::RefusedEval(e)),
+                                Err(None) => Some(Plan::Refused),
+                            };
                         }
                     }
-                    _ => (ctes, main),
                 }
-            };
-            let cte_names: Vec<String> = ctes.iter().map(|(n, _)| n.to_ascii_uppercase()).collect();
+            }
             // WHICH CTEs THE STATEMENT READS, and the aliases its main
             // query binds at its own level - both read off the text as
             // written, before the bodies are spliced ([cte_used],
@@ -69277,15 +69331,61 @@ fn plan_query_inner_at_body(
                 // over a plain CTE or a derived table always agreed.)
                 // the CTE's name IS the binding alias (probed: a bare
                 // recursive CTE R answers relation_alias R)
-                let plan = plan_over_source(
-                    &final_sql,
-                    name,
-                    &cols,
-                    BoundSrc::Rows(acc),
-                    db,
-                    params,
-                    Some(name),
-                );
+                // A FINAL QUERY OVER ONE DERIVED TABLE THAT READS THE WALK
+                // (`SELECT .. FROM (SELECT N * 10 M FROM R) S`, or a CTE
+                // over the walk spliced into that shape above): the bound
+                // rows reach only the FROM they are planned for, so the
+                // inner query is planned over them, materialised, and the
+                // outer planned over ITS rows under the alias. Measured on
+                // 2182: 10..50 and SUM 30, where this refused both.
+                let over_derived = split_query(&final_sql).and_then(|(_, t, ..)| {
+                    let (inner_sql, alias, declared) = parse_derived_table(t)?;
+                    if !from_names(inner_sql).iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                        return None;
+                    }
+                    let off = t.as_ptr() as usize - final_sql.as_ptr() as usize;
+                    let outer_sql = format!("{}{}{}", &final_sql[..off], render_canon_ref(&alias), &final_sql[off + t.len()..]);
+                    Some((inner_sql.to_string(), alias, declared, outer_sql))
+                });
+                let plan = if let Some((inner_sql, alias, declared, outer_sql)) = over_derived {
+                    let mut ip: Vec<Option<Descriptor>> = Vec::new();
+                    let Some(inner) = plan_over_source(&inner_sql, name, &cols, BoundSrc::Rows(acc), db, &mut ip, Some(name))
+                        .filter(|p| ip.is_empty() && !matches!(p, Plan::Refused))
+                    else {
+                        return Some({ if trace { eprintln!("[srv] recursive CTE refused: a derived table over the walk does not plan"); } Plan::Refused });
+                    };
+                    if let Plan::RefusedEval(e) = &inner {
+                        return Some(Plan::RefusedEval(e.clone()));
+                    }
+                    let mut icols = output_cols_of(&inner);
+                    if let Some(e) = derived_columns_verdict(&mut icols, &declared, &alias) {
+                        return Some(Plan::RefusedEval(e));
+                    }
+                    let Some(irows) = branch_rows(&inner, dbr, &[]) else {
+                        return Some({ if trace { eprintln!("[srv] recursive CTE refused: a derived table over the walk does not materialise"); } Plan::Refused });
+                    };
+                    if trace {
+                        eprintln!("[srv] plan: derived table {} over the walk, outer {:?}", alias, outer_sql);
+                    }
+                    plan_over_source(&outer_sql, &alias, &icols, BoundSrc::Rows(irows), db, params, Some(&alias))
+                } else {
+                    // the walk read ONLY from inside a derived table that
+                    // is one side of a join is out of the bound rows'
+                    // reach: refused, never the 42S02 the engine does not
+                    // raise (it answers `FROM (SELECT N FROM R) S JOIN T`)
+                    let unreached = split_query(&final_sql).is_some_and(|(_, t, ..)| {
+                        from_names(t).iter().any(|n| n.eq_ignore_ascii_case(name))
+                            && !parse_from(t).is_some_and(|(from, join)| {
+                                std::iter::once(&from)
+                                    .chain(join.iter().map(|(_, r, _, _)| r))
+                                    .any(|tr| tr.schema.is_none() && tr.table.eq_ignore_ascii_case(name))
+                            })
+                    });
+                    if unreached {
+                        return Some({ if trace { eprintln!("[srv] recursive CTE refused: the walk is read inside a joined derived table"); } Plan::Refused });
+                    }
+                    plan_over_source(&final_sql, name, &cols, BoundSrc::Rows(acc), db, params, Some(name))
+                };
                 let Some(plan) = plan else {
                     return Some({ if trace { eprintln!("[srv] recursive CTE refused: the final query does not plan over the accumulated rows"); } Plan::Refused });
                 };

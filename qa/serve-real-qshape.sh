@@ -63,8 +63,9 @@
 #      NUMERIC(10,2) scale -2, a VARCHAR(5) beside a VARCHAR(20) is 20
 #      wide), and a DATE beside a TIMESTAMP is the prepare's HY004 -104
 #      "Datatypes are not comparable in expression COALESCE". A recursive
-#      CTE beside another CTE is refused while read (it read a same-named
-#      base table's rows).
+#      CTE beside another CTE was refused while read (it read a same-named
+#      base table's rows); since 2026-12-17 the plain CTEs are spliced in
+#      and these cells answer the engine's rows.
 #
 # Section 12 RECORDS what stays refused (or answers with another error),
 # each cell checked to still refuse. `CONTROL` cells agreed before this
@@ -546,10 +547,10 @@ npin "15 ...described INT64 scale -2, COALESCE" "select k from ib join nk using 
 pin  "15 DATE beside TIMESTAMP has no common type: HY004" "select * from (select * from da full join ts using (k)) d order by 2;" "Statement failed, SQLSTATE = HY004|SQL error code = -104|-Datatypes are not comparable in expression COALESCE"
 pin  "15 ...the bare merged name" "select k from da full join ts using (k);" "Statement failed, SQLSTATE = HY004|SQL error code = -104|-Datatypes are not comparable in expression COALESCE"
 pin  "15 ...NATURAL under a star" "select * from da natural full join ts;" "Statement failed, SQLSTATE = HY004|SQL error code = -104|-Datatypes are not comparable in expression COALESCE"
-refused "15 a later CTE reading a recursive one that shadows a table" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5), s as (select n * 2 m from r) select sum(m) from s;"
-refused "15 ...filtering it" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5), s as (select n from r where n > 2) select * from s order by 1;"
-refused "15 CONTROL ...with no table of its name, refused before too" "with recursive q (n) as (select 1 from rdb\$database union all select n + 1 from q where n < 5), s as (select n from q) select count(*) from s;"
-refused "15 ...read directly, an unread sibling beside it" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 4), s as (select 1 x from rdb\$database) select * from r order by 1;"
+pin "15 a later CTE reading a recursive one that shadows a table" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5), s as (select n * 2 m from r) select sum(m) from s;" "SUM|30"
+pin "15 ...filtering it" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5), s as (select n from r where n > 2) select * from s order by 1;" "N|3|4|5"
+pin "15 CONTROL ...with no table of its name" "with recursive q (n) as (select 1 from rdb\$database union all select n + 1 from q where n < 5), s as (select n from q) select count(*) from s;" "COUNT|5"
+pin "15 ...read directly, an unread sibling beside it: the warning" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 4), s as (select 1 x from rdb\$database) select * from r order by 1;" "SQL warning code = -104|-CTE \"S\" is not used in query|N|1|2|3|4"
 pin  "15 CONTROL the recursive CTE alone" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5) select sum(n) from r;" "SUM|15"
 
 echo "--- panic check"

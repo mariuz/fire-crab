@@ -42,13 +42,36 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   the others are spliced into the main query as derived tables and the
   walk plans as before: joined, LEFT JOINed to a grouped CTE, cross-joined
   (`qa/serve-real-recursive.sh`, 4 new cells and a closed gap, plus one
-  recorded join-driver divergence like its table twin). A CTE over the
-  walk stays refused.
+  recorded join-driver divergence like its table twin). An unused plain
+  CTE beside the walk warns as the engine does, or refuses with the warning
+  when it cannot stand (`qa/serve-real-parsetok.sh` 5).
+- **A DERIVED TABLE OVER THE WALK, AND A CTE OVER IT.** The walk's rows bind
+  the final query's own FROM only, so `SELECT .. FROM (SELECT N * 2 M FROM
+  R) S` refused, and so did `S AS (SELECT .. FROM R)` (spliced, the same
+  shape). The final query over one derived table that reads the walk plans
+  the inner query over the walk's rows, materialises it, and plans the
+  outer over those rows under the alias: SUM 30, 3/4/5, a column list,
+  GROUP BY inside and FIRST/SKIP outside, all the engine's
+  (`qa/serve-real-recursive.sh`, 5 cells; `qa/serve-real-qshape.sh` 15,
+  four refusals promoted). Such a derived table as one SIDE of a join
+  stays refused: it would have been the 42S02 the engine does not raise.
 - **RECURSIVE AFTER A COMMA IS THE PARSER'S -104.** `WITH X AS (..),
   RECURSIVE R AS (..)` answered a bare 42000; the engine's grammar takes
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A CHARACTER A COLUMN'S SET CANNOT HOLD IS THE ENGINE'S 22018.** 'Ā' or
+  '₹' into a WIN1252 column, Cyrillic into ISO8859_2, 'Ω' into KOI8R: the
+  engine raises *Cannot transliterate character between character sets*
+  on every write path (INSERT VALUES, INSERT .. SELECT, a concatenation,
+  UPDATE - measured), and this server refused with a bare 42000. The text
+  fit now names the reason (`TextFit::Translit`) and every DML site's
+  error carries it (`qa/serve-real-xlit.sh` 3, four cells tightened or
+  new; `qa/serve-real-codepages.sh` 3 promoted).
+- **`_OCTETS x'..'` IS THE BINARY LITERAL.** It read `_OCTETS` as a column
+  (-206); the introducer over a hex literal is that literal, a CHAR of
+  OCTETS named CONSTANT (`qa/serve-real-xlit.sh`). `_OCTETS '..'` keeps
+  its blob-writer reading.
 - **COUNT(DISTINCT) OVER UTF8 TEXT ON THE BLR ROUTE.** fire-crab-exe keyed
   every text by its trimmed value, so 'a', 'a ' and 'a  ' were one; the
   engine's aggregate-distinct sort keys a UTF8 text under the set's own

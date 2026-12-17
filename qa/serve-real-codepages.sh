@@ -111,8 +111,8 @@ else
 fi
 
 echo "--- 3 what the set cannot hold, and the other attachments"
-rec "3 RECORDED a character outside the set: the engine's 22018 at execute, a refusal at prepare here (every tabled set)" \
-    "INSERT INTO T (ID, K8) VALUES (9, 'Ω'); ROLLBACK;" 'Statement failed, SQLSTATE = 22018|arithmetic exception, numeric overflow, or string truncation|-Cannot transliterate character between character sets|X|======|DONE|' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error|X|======|DONE|'
+both "3 a character outside the set: the engine's 22018 on both (a bare 42000 here until 2026-12-17)" \
+    "INSERT INTO T (ID, K8) VALUES (9, 'Ω'); ROLLBACK;"
 both "3 CAST into a set: the bytes, its case law, its 22018" "SELECT CAST('Çü' AS VARCHAR(3) CHARACTER SET DOS437) A, OCTET_LENGTH(CAST('Çü' AS VARCHAR(3) CHARACTER SET DOS437)) B, HEX_ENCODE(CAST(CAST('Жук' AS VARCHAR(3) CHARACTER SET KOI8R) AS VARCHAR(3) CHARACTER SET OCTETS)) C, UPPER(CAST('жук' AS VARCHAR(3) CHARACTER SET DOS866)) D FROM RDB\$DATABASE; SELECT CAST('Ω' AS VARCHAR(3) CHARACTER SET KOI8R) FROM RDB\$DATABASE;"
 both "3 a comparison against a character outside the set raises 22018 (=, >, IN, <>)" "SELECT COUNT(*) FROM T WHERE K8 = 'Ω'; SELECT COUNT(*) FROM T WHERE K8 > 'Ω'; SELECT COUNT(*) FROM T WHERE K8 IN ('Ω', 'Мир'); SELECT COUNT(*) FROM T WHERE K8 <> 'Ω';"
 rec "3 RECORDED a codepage HOLE: the engine transliterates it to U+0000 and refuses U+0081, this server keeps it at its C1 point (the tables stay bijections for byte-carrier delivery)" \

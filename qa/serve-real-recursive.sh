@@ -601,9 +601,27 @@ both "a counter beside a plain CTE, CROSS JOINed" \
      "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 3),
         Z AS (SELECT 7 AS K FROM RDB\$DATABASE)
       SELECT C.N, Z.K FROM C CROSS JOIN Z ORDER BY 1"
-gap "a CTE over the recursive one" \
+both "a CTE over the recursive one" \
      "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 5),
         S AS (SELECT N * 10 AS M FROM C) SELECT M FROM S ORDER BY M"
+# ...which is the final query over ONE DERIVED TABLE reading the walk: the
+# inner query is planned over the walk's rows, the outer over its rows
+both "a derived table over the walk" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 5)
+      SELECT SUM(M) FROM (SELECT N * 2 M FROM C) S"
+both "...a column list on it, filtered and sorted" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 5),
+        S (Q) AS (SELECT N FROM C WHERE N > 2) SELECT Q, Q * 2 FROM S WHERE Q < 5 ORDER BY Q DESC"
+both "...grouped inside, FIRST/SKIP outside" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 5),
+        S AS (SELECT N, COUNT(*) K FROM C GROUP BY N) SELECT FIRST 2 SKIP 1 N, K FROM S"
+both "...the walk's own rows, in its order" \
+     "WITH RECURSIVE C AS (SELECT ID, PARENT FROM TREE WHERE PARENT IS NULL
+        UNION ALL SELECT T2.ID, T2.PARENT FROM TREE T2 JOIN C ON T2.PARENT = C.ID),
+        S AS (SELECT ID FROM C) SELECT ID FROM S"
+gap "...joined to a table: the bound rows do not reach a joined side" \
+     "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 5),
+        S AS (SELECT N FROM C) SELECT S.N, T.ID FROM S JOIN TREE T ON T.ID = S.N ORDER BY 1"
 
 engine_errs "a recursion that never terminates" \
      "WITH RECURSIVE C AS (SELECT 1 AS N FROM RDB\$DATABASE
@@ -620,8 +638,8 @@ engine_errs "UNION rather than UNION ALL" \
         UNION SELECT N+1 FROM C WHERE N < 3) SELECT N FROM C"
 
 rm -f "$A" "$B"
-if [ "$ran" -lt 82 ]; then
-    echo "DIFF only $ran checks ran (expected at least 82) - did one silently skip?"
+if [ "$ran" -lt 87 ]; then
+    echo "DIFF only $ran checks ran (expected at least 87) - did one silently skip?"
     fail=1
 fi
 exit $fail

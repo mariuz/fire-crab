@@ -57,6 +57,11 @@ both "2 an unknown column alone is still -206" "SELECT NOSUCH FROM T;" "-Column 
 
 both "4 RECURSIVE after a comma in a WITH list is the parser's -104 at the word" "WITH X AS (SELECT 1 AS A FROM RDB\$DATABASE), RECURSIVE R AS (SELECT 1 AS N FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM R WHERE N < 3) SELECT N FROM R;" "Token unknown - line 1, column 46|-RECURSIVE"
 
+echo "--- 5 an UNUSED CTE beside a recursive one: the engine's warnings, passed last"
+both "5 one unused CTE warns, the walk answers" "WITH RECURSIVE R AS (SELECT 1 AS N FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM R WHERE N < 3), U AS (SELECT 1 AS Z FROM RDB\$DATABASE) SELECT N FROM R;" '-CTE "U" is not used in query|N|1|2|3'
+both "5 two, in declaration order, either side of the walk" "WITH RECURSIVE U AS (SELECT 1 AS Z FROM RDB\$DATABASE), R AS (SELECT 1 AS N FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM R WHERE N < 3), V AS (SELECT 2 AS Z FROM RDB\$DATABASE) SELECT N FROM R;" '-CTE "U" is not used in query|-CTE "V" is not used in query'
+both "5 an unused CTE that cannot stand is the refusal, warnings attached" "WITH RECURSIVE R AS (SELECT 1 AS N FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM R WHERE N < 3), U (A, B) AS (SELECT 1 FROM RDB\$DATABASE) SELECT N FROM R;" "has more columns than the number of items"
+
 echo "parsetok: $ran cells"
 [ $fail -eq 0 ] && echo "PASS" || echo "FAIL"
 exit $fail

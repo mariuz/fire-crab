@@ -173,13 +173,15 @@ else
 fi
 
 # --- 3. the unmappable character ---------------------------------------
-# the engine raises SQLSTATE 22018 (Cannot transliterate) at execute;
-# fire-crab refuses at prepare - both reject, and the row never lands
+# the engine raises SQLSTATE 22018 (Cannot transliterate) - and so does
+# fire-crab since 2026-12-17 (a bare 42000 before): both reject with the
+# same vector, and the row never lands
+fc_22018() { printf '%s;\n' "$1" | "$ISQL" -q -b -ch UTF8 -user "$U" -pas "$P" "127.0.0.1/$PORT:$FC" 2>&1 | grep -c "SQLSTATE = 22018"; }
 ran=$((ran + 1))
-r=$(node_q "INSERT INTO XL VALUES (9, '₹', 'x')")
+r=$(fc_22018 "INSERT INTO XL VALUES (9, '₹', 'x')")
 e=$(printf "INSERT INTO XL VALUES (9, '₹', 'x');\n" | "$ISQL" -q -b -ch UTF8 -user "$U" -pas "$P" "$RE" 2>&1 | grep -c "SQLSTATE = 22018")
-if [ "$r" = "ERR" ] && [ "$e" -ge 1 ]; then
-    echo "OK   an unmappable character: fc refuses, the engine raises 22018"
+if [ "$r" -ge 1 ] && [ "$e" -ge 1 ]; then
+    echo "OK   an unmappable character: 22018 on both"
 else
     echo "DIFF unmappable: fc [$r], engine 22018-count $e"
     fail=1
@@ -377,12 +379,32 @@ else
     fail=1
 fi
 
+# ...THE SAME 22018 ON EVERY WRITE PATH (2026-12-17): INSERT .. SELECT, a
+# concatenation, UPDATE - each a bare 42000 here before
+for st in "INSERT INTO XL SELECT 9, '₹', 'x' FROM RDB\$DATABASE" \
+          "INSERT INTO XL VALUES (9, '₹' || '', 'x')" \
+          "UPDATE XL SET W = '₹' WHERE ID = 1"; do
+    ran=$((ran + 1))
+    r=$(fc_22018 "$st")
+    e=$(printf '%s;\n' "$st" | "$ISQL" -q -b -ch UTF8 -user "$U" -pas "$P" "$RE" 2>&1 | grep -c "SQLSTATE = 22018")
+    if [ "$r" -ge 1 ] && [ "$e" -ge 1 ]; then
+        echo "OK   22018 on both: $st"
+    else
+        echo "DIFF $st: fc 22018-count $r, engine $e"
+        fail=1
+    fi
+done
+# `_OCTETS x'..'` IS the binary literal x'..' (it read `_OCTETS` as a
+# column, -206): its octet CAST into the codepage is the stored byte
+twin "_OCTETS x'E9' cast into WIN1252 is the codepage's é" \
+    "SELECT CAST(_OCTETS x'E9' AS VARCHAR(1) CHARACTER SET WIN1252), OCTET_LENGTH(_OCTETS x'4142') FROM RDB\$DATABASE"
+
 # the unmappable pair: Cyrillic has no image in Latin-2 - both refuse
 ran=$((ran + 1))
-r=$(node_q "INSERT INTO XC VALUES (9, 'x', 'x', 'жук')")
+r=$(fc_22018 "INSERT INTO XC VALUES (9, 'x', 'x', 'жук')")
 e=$(printf "INSERT INTO XC VALUES (9, 'x', 'x', 'жук');\n" | "$ISQL" -q -b -ch UTF8 -user "$U" -pas "$P" "$RE" 2>&1 | grep -c "SQLSTATE = 22018")
-if [ "$r" = "ERR" ] && [ "$e" -ge 1 ]; then
-    echo "OK   Cyrillic into ISO8859_2: fc refuses, the engine raises 22018"
+if [ "$r" -ge 1 ] && [ "$e" -ge 1 ]; then
+    echo "OK   Cyrillic into ISO8859_2: 22018 on both"
 else
     echo "DIFF cross-set unmappable: fc [$r], engine 22018-count $e"
     fail=1
@@ -569,8 +591,8 @@ fi
 
 kill $srv 2>/dev/null; srv=""
 rm -f "$RE" "$FC"
-if [ "$ran" -lt 58 ]; then
-    echo "DIFF only $ran checks ran (expected at least 58) - did one silently skip?"
+if [ "$ran" -lt 62 ]; then
+    echo "DIFF only $ran checks ran (expected at least 62) - did one silently skip?"
     fail=1
 fi
 exit $fail
