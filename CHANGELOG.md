@@ -63,6 +63,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A TYPED LITERAL ITS TEXT IS NO VALUE OF.** `DATE '2020-13-45'`,
+  `TIMESTAMP 'NOW'`, `DATE 'TODAY'` and the like raise the engine's 22018
+  "conversion error from string" at prepare. A CAST takes the special
+  words; a literal does not. Before, they got a bare 42000
+  (`typed_literal_verdict`, `qa/serve-real-dfliteral.sh` 4).
 - **UNLIST.** Firebird 6's table-valued function answers as on the
   engine: `SELECT * FROM UNLIST('a,b,,c' [, sep] [RETURNING type]) AS
   A(X)` gives one row per non-empty item. The column is VARCHAR(32)

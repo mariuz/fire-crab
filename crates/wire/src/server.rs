@@ -60156,6 +60156,71 @@ fn grammar_word_verdict(sql: &str) -> Option<EvalErr> {
     None
 }
 
+/// A typed literal `DATE | TIME | TIMESTAMP '<text>'` whose text is no
+/// value of that type: the engine's 22018 "conversion error from string
+/// "<text>"" at prepare, where this server's refusal was a bare 42000.
+/// Measured on 2182 for `'2020-13-45'`, `'abc'` and the special words a
+/// CAST takes but a LITERAL does not (`TIMESTAMP 'NOW'`, `TIME 'now'`,
+/// `DATE 'TODAY'`, `'Yesterday'`, `TIMESTAMP 'TODAY'`, also in a WHERE).
+/// Text with a zone (a `/`, a `+`, or letters beside digits) is not
+/// judged: it may be a WITH TIME ZONE literal, which this reader does not
+/// type.
+fn typed_literal_verdict(sql: &str) -> Option<EvalErr> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let b = sql.as_bytes();
+    for (w, kind) in [("TIMESTAMP", TKind::Timestamp), ("DATE", TKind::Date), ("TIME", TKind::Time)] {
+        let mut from = 0;
+        while let Some(at) = find_word(&up, w, from) {
+            from = at + w.len();
+            let mut j = from;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if b.get(j) != Some(&b'\'') {
+                continue;
+            }
+            // `AS DATE '..'` is no literal (nothing spells that), and a
+            // name qualified `X.DATE` is not either
+            if at > 0 && b[at - 1] == b'.' {
+                continue;
+            }
+            let mut k = j + 1;
+            let mut text = String::new();
+            loop {
+                match b.get(k) {
+                    None => return None,
+                    Some(b'\'') if b.get(k + 1) == Some(&b'\'') => {
+                        text.push('\'');
+                        k += 2;
+                    }
+                    Some(b'\'') => break,
+                    Some(_) => {
+                        let c = sql[k..].chars().next()?;
+                        text.push(c);
+                        k += c.len_utf8();
+                    }
+                }
+            }
+            let t = text.trim();
+            let zoned = t.contains('/')
+                || t.contains('+')
+                || (t.chars().any(|c| c.is_ascii_digit()) && t.chars().any(|c| c.is_ascii_alphabetic()));
+            if zoned || !t.is_ascii() {
+                continue;
+            }
+            let special = ["NOW", "TODAY", "TOMORROW", "YESTERDAY"].contains(&t.to_ascii_uppercase().as_str());
+            let bad = special || {
+                let e = Expr::Cast(Box::new(Expr::Col(0)), CastTarget::Temporal(kind), fire_crab_ods::intl::CS_UTF8);
+                e.eval(&[Value::Text(text.clone())]).is_err()
+            };
+            if bad {
+                return Some(EvalErr::ConversionError(Some(text)));
+            }
+        }
+    }
+    None
+}
+
 fn diagnose_refusal(sql: &str, dbo: &Option<Database>) -> Option<EvalErr> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| diagnose_refusal_inner(sql, dbo))).ok().flatten()
 }
@@ -60174,6 +60239,9 @@ fn diagnose_refusal_inner(sql: &str, dbo: &Option<Database>) -> Option<EvalErr> 
         return Some(e);
     }
     if let Some(e) = grammar_word_verdict(sql) {
+        return Some(e);
+    }
+    if let Some(e) = typed_literal_verdict(sql) {
         return Some(e);
     }
     let body = sql.trim_start();

@@ -17,6 +17,9 @@
 #    float overflow*. fire-crab refused them all as conversion errors.
 # 3. SUM / AVG over a +Infinity and a -Infinity row raise *Decimal float
 #    invalid operation* (grouped and windowed too); fire-crab answered NaN.
+# 4. A typed DATE / TIME / TIMESTAMP literal whose text is no value of its
+#    type ('NOW' and 'TODAY' among them: a CAST takes those, a literal
+#    does not) is 22018 at prepare; fire-crab's refusal was a bare 42000.
 #
 # BOUNDARY (recorded, not gated): the engine's own decimal-to-DOUBLE literal
 # conversion is imprecise near DOUBLE's lower limit - `1e-307` renders
@@ -115,6 +118,15 @@ agree "SUM(+Inf, 1) is Infinity"     "SELECT SUM(A) FROM T WHERE ID IN (5, 6);"
 agree "SUM(NaN, 5) is NaN"           "SELECT SUM(A) FROM T WHERE ID IN (3, 4);"
 agree "SUM(+Inf, +Inf)"              "SELECT SUM(A) FROM T WHERE ID IN (1, 5);"
 agree "MIN/MAX over infinities"      "SELECT MIN(A), MAX(A) FROM T WHERE ID IN (1, 2, 3);"
+
+echo "-- 4. a typed DATE / TIME / TIMESTAMP literal its text is no value of: 22018 at prepare --"
+# a CAST takes 'NOW' and 'TODAY'; a literal does not (measured on 2182);
+# this server's refusal was a bare 42000 ([typed_literal_verdict])
+for l in "DATE '2020-13-45'" "DATE 'abc'" "TIMESTAMP 'NOW'" "TIME 'now'" "DATE 'Yesterday'" "TIMESTAMP 'TODAY'" "DATE 'TOMORROW'"; do
+    agree "$l" "SELECT $l FROM RDB\$DATABASE;"
+done
+agree "DATE 'TODAY' in a WHERE, in an INSERT's select" "SELECT 1 FROM RDB\$DATABASE WHERE CURRENT_DATE > DATE 'TODAY'; INSERT INTO W (ID) SELECT 1 FROM RDB\$DATABASE WHERE DATE 'TODAY' IS NULL;"
+agree "the controls: good literals, and the words inside a string" "SELECT DATE '2020-01-02', TIME '10:00:01', TIMESTAMP '2020-01-02 10:00', 'DATE ''NOW''' FROM RDB\$DATABASE;"
 
 kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
 [ $fail = 0 ] && echo "PASS dfliteral" || echo "FAIL dfliteral"
