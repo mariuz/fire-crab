@@ -63,6 +63,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **SET GENERATOR / ALTER SEQUENCE OF A SEQUENCE THAT IS NOT THERE.**
+  These now answer the engine's vector, "unsuccessful metadata update /
+  SET GENERATOR | ALTER SEQUENCE "PUBLIC"."G" failed / Sequence
+  "PUBLIC"."G" not found" (DYN 214), where they answered a bare Dynamic
+  SQL Error (`qa/serve-real-ddlmeta.sh` 13).
 - **ALTER DATABASE SET LINGER TO n / DROP LINGER.** Writes
   RDB$DATABASE.RDB$LINGER. DROP stores 0, and a ROLLBACK leaves the
   value as the engine does (`qa/serve-real-catalognotes.sh` section 2).

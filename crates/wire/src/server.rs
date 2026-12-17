@@ -2980,6 +2980,24 @@ fn respond_ddl_meta(
     // ALTER SEQUENCE ... INCREMENT BY 0 (measured): "unsuccessful
     // metadata update / ALTER SEQUENCE @1 failed / INCREMENT BY 0 is an
     // illegal option for sequence @1"
+    // SET GENERATOR / ALTER SEQUENCE OF ONE THAT IS NOT THERE (measured on
+    // 2182): "unsuccessful metadata update / SET GENERATOR | ALTER
+    // SEQUENCE "PUBLIC"."G" failed / Sequence "PUBLIC"."G" not found"
+    // (DYN 214); this answered a bare "Dynamic SQL Error"
+    if lc == "no such generator" {
+        if let Plan::SetGenerator { name, mode, .. } = plan {
+            let qn = format!("\"PUBLIC\".\"{}\"", name.trim());
+            let verb = if matches!(mode, GenWrite::Absolute(_)) { 336397325 } else { 336397323 };
+            let mut w = W::default();
+            w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+            w.int(1).int(GDS_NO_META_UPDATE)
+                .int(1).int(verb).int(2).bytes(qn.as_bytes())
+                .int(1).int(336068822).int(2).bytes(qn.as_bytes()) // isc_dyn_gen_not_found
+                .int(0);
+            w.send(s, enc)?;
+            return Ok(true);
+        }
+    }
     if lc.contains("increment by 0 is an illegal option") {
         if let Plan::SetGenerator { name, .. } = plan {
             let qn = format!("\"PUBLIC\".\"{}\"", name.trim());

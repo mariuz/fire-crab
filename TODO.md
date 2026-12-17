@@ -34,7 +34,9 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         drawing the WHERE's generator with no sort between; an aggregate over a drawing WHERE; an UPDATE whose
         later row fails NOT NULL / CHECK stops its draws at that row since 2026-12-17 (the op loop's path; a
         body's DML and EXECUTE BLOCK still keep every draw); the
-        engine's "generator not defined" text for an unknown one (a bare 42000 here);
+        engine's "generator not defined" text for an unknown one in a SELECT / INSERT (a bare 42000 here:
+        the engine's `invalid request BLR at offset N` needs its BLR's layout; SET GENERATOR / ALTER
+        SEQUENCE / DROP SEQUENCE of one answer the engine's vector since 2026-12-17, ddlmeta 13);
   - [x] over-acceptances in DDL: a duplicate key set on `ALTER TABLE ADD CONSTRAINT` and a reserved word as a
         constraint's name (`CONSTRAINT CONSTRAINT CHECK`) - `qa/serve-real-ddlkeyset.sh` (2026-12-16).
         (`DEFAULT 'abc'` on an INTEGER is NOT one: the engine creates the table too.)
