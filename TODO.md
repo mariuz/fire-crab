@@ -132,7 +132,8 @@ tests that met one:
       Left from those: a PLAN naming a MISSING index (the engine's "invalid request BLR at offset N"); a
       PLAN over several streams with neither ORDER BY nor an aggregate-only list (the order is the plan's);
       a star view whose streams share a name (the engine's catalog unique-key violation, a bare 42000
-      here); views refused at "no output columns" (34) and at the SELECT's plan (39); a GROUPED view over a join or
+      here); SET BIND for an INPUT parameter, and the type pairs beyond the measured ones (`qa/serve-real-setbind.sh`);
+      views refused at "no output columns" (34) and at the SELECT's plan (39); a GROUPED view over a join or
       with DISTINCT / ORDER BY / FIRST beside it (one-stream aggregate views are in, `qa/serve-real-viewagg.sh`); hex numeric literals
       (`0x80000000`, 12; three tokenizers to teach).
 - [ ] Routine BODIES, what is left (278 distinct, by where the compiler stops): `EXECUTE STATEMENT` forms

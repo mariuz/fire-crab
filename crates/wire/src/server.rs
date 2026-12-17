@@ -3960,8 +3960,11 @@ fn build_describe(cols: &[ProjCol], params: &[Descriptor], att: AttCs) -> Vec<u8
         // charset in `scale` ([wire_for]), and a BINARY blob (sub_type
         // 0) has none to convert.
         let scale = blob_out_charset(c, &att);
+        // the session's SET BIND rules have the last word
+        let (sql_type, sub_type, scale, length) =
+            bind_describe(c.sql_type, c.sub_type, c.scale, c.length).unwrap_or((c.sql_type, sub_type, scale, length));
         int_item(&mut d, 9, (i + 1) as i32); // sqlda_seq
-        int_item(&mut d, 11, c.sql_type); // type
+        int_item(&mut d, 11, sql_type); // type
         int_item(&mut d, 12, sub_type); // sub_type (blob text/binary, text ttype)
         int_item(&mut d, 13, scale); // scale (client divides scaled ints)
         int_item(&mut d, 14, length); // length
@@ -12093,6 +12096,9 @@ AlterDomainRename {
         traps: Option<u8>,
         round: Option<fire_crab_ods::decfloat::Rounding>,
     },
+    /// `SET BIND OF <type> TO <type>` - one more coercion rule for the
+    /// session's output messages ([SESSION_BINDS], [bind_describe]).
+    SetBind(BindRule),
 }
 
 /// One SUSPENDED transaction's whole state - everything in [Database]
@@ -38837,6 +38843,219 @@ fn plan_set_decfloat(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     }
 }
 
+/// What a `SET BIND` rule matches: the described SQL type of an output
+/// column (jrd/Coercion.cpp CoercionRule::match). A bare DECFLOAT names
+/// both widths and `TIME ZONE` both zoned types (the inexact match, no
+/// precision given); TIMESTAMP WITH TIME ZONE and TIME WITH TIME ZONE
+/// each name only their own (measured); INT128 and BIGINT any scale;
+/// NUMERIC(p[, s]) / DECIMAL(p[, s]) the integer type the precision
+/// picks, of that sub_type, a scale named in it compared too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BindFrom {
+    Decfloat(Option<i32>),
+    Int128,
+    Exact { sql_type: i32, sub_type: i32, scale: Option<i32> },
+    Bigint,
+    Zoned(i32),
+    ZonedAny,
+    Boolean,
+}
+
+/// What a `SET BIND` rule turns the column into.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BindTo {
+    Native,
+    Legacy,
+    /// CHAR, CHAR(n), VARCHAR(n): `None` = the source's text length
+    /// (DSC_string_length), in CHARACTER SET NONE
+    Text { len: Option<i32>, varying: bool },
+    Double,
+    /// NUMERIC(18[, s]) / DECIMAL(18[, s])
+    Numeric18 { sub_type: i32, scale: Option<i32> },
+    Timestamp,
+    Time,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BindRule {
+    from: BindFrom,
+    to: BindTo,
+}
+
+impl BindFrom {
+    fn matches(self, sql_type: i32, sub_type: i32, scale: i32) -> bool {
+        match (self, sql_type & !1) {
+            (BindFrom::Decfloat(None), 32760 | 32762) => true,
+            (BindFrom::Decfloat(Some(t)), x) => x == t,
+            (BindFrom::Int128, 32752) => true,
+            (BindFrom::Exact { sql_type: t, sub_type: s, scale: k }, x) => {
+                x == t && sub_type == s && k.is_none_or(|k| k == scale)
+            }
+            (BindFrom::Bigint, 580) => true,
+            (BindFrom::Zoned(t), x) => x == t,
+            (BindFrom::ZonedAny, 32754 | 32756) => true,
+            (BindFrom::Boolean, 32764) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The engine's estimated text length of a value of this described type
+/// (dsc.cpp DSC_string_length over _DSC_convert_to_text_length).
+/// The scale is already 0 by then - CoercionRule::coerce zeroes it for
+/// a text target before it takes the length (measured: NUMERIC(18,2)
+/// to CHAR is 20 wide, NUMERIC(38,1) 47).
+fn bind_text_length(sql_type: i32) -> i32 {
+    match sql_type & !1 {
+        580 => 20,
+        32752 => 47,
+        32760 => 23,
+        32762 => 42,
+        32754 => 58,
+        32756 => 46,
+        32764 => 5,
+        _ => 0,
+    }
+}
+
+/// A described output column under the session's `SET BIND` rules: the
+/// newest rule matching it decides (CoercionArray::coerce walks down);
+/// NATIVE leaves it as it is; LEGACY changes only the types it knows and
+/// otherwise lets an older rule try. `(type, sub_type, scale, length)`,
+/// the nullable bit kept. `None` = no rule touched it.
+fn bind_describe(sql_type: i32, sub_type: i32, scale: i32, length: i32) -> Option<(i32, i32, i32, i32)> {
+    let null = sql_type & 1;
+    let base = sql_type & !1;
+    SESSION_BINDS.with(|b| {
+        for r in b.borrow().iter().rev() {
+            if !r.from.matches(sql_type, sub_type, scale) {
+                continue;
+            }
+            let exact = matches!(base, 580 | 32752);
+            return match r.to {
+                BindTo::Native => None,
+                BindTo::Legacy => match base {
+                    32760 | 32762 => Some((480 | null, 0, 0, 8)),
+                    32756 => Some((560 | null, 0, 0, 4)),
+                    32754 => Some((510 | null, 0, 0, 8)),
+                    32752 => Some((580 | null, sub_type, scale, 8)),
+                    32764 => Some((452 | null, 0, 0, 5)),
+                    _ => continue,
+                },
+                BindTo::Text { len, varying } => {
+                    let n = len.unwrap_or_else(|| bind_text_length(sql_type));
+                    Some((if varying { 448 } else { 452 } | null, 0, 0, n))
+                }
+                BindTo::Double => Some((480 | null, 0, 0, 8)),
+                BindTo::Numeric18 { sub_type: s, scale: k } => {
+                    let sc = k.unwrap_or(if exact { scale } else { 0 });
+                    Some((580 | null, s, sc, 8))
+                }
+                BindTo::Timestamp => Some((510 | null, 0, 0, 8)),
+                BindTo::Time => Some((560 | null, 0, 0, 4)),
+            };
+        }
+        None
+    })
+}
+
+/// `SET BIND OF <type> TO {<type> | LEGACY | NATIVE}` (parse.y
+/// set_bind; jrd/Coercion.cpp). The source and target types this server
+/// converts are the ones measured; anything else declines, and the
+/// statement stays refused.
+fn plan_set_bind(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let up = sql.trim().trim_end_matches(';').trim().to_ascii_uppercase();
+    let rest = up.strip_prefix("SET")?.trim_start();
+    let rest = rest.strip_prefix("BIND")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix("OF")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    // the last standalone TO splits source and target
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let k = words.iter().rposition(|w| *w == "TO")?;
+    let norm = |ws: &[&str]| -> String {
+        let j = ws.join(" ");
+        let j = j.replace(" (", "(").replace("( ", "(").replace(" )", ")").replace(" ,", ",").replace(", ", ",");
+        j
+    };
+    let from_s = norm(&words[..k]);
+    let to_s = norm(&words[k + 1..]);
+    let num = |s: &str, kw: &str| -> Option<(i32, Option<i32>)> {
+        let inner = s.strip_prefix(kw)?.strip_prefix('(')?.strip_suffix(')')?;
+        let mut it = inner.split(',');
+        let p: i32 = it.next()?.trim().parse().ok()?;
+        let sc = match it.next() {
+            Some(x) => Some(-x.trim().parse::<i32>().ok()?),
+            None => None,
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        Some((p, sc))
+    };
+    let from = match from_s.as_str() {
+        "DECFLOAT" => BindFrom::Decfloat(None),
+        "DECFLOAT(16)" => BindFrom::Decfloat(Some(32760)),
+        "DECFLOAT(34)" => BindFrom::Decfloat(Some(32762)),
+        "INT128" => BindFrom::Int128,
+        "BIGINT" => BindFrom::Bigint,
+        "BOOLEAN" => BindFrom::Boolean,
+        "TIMESTAMP WITH TIME ZONE" => BindFrom::Zoned(32754),
+        "TIME WITH TIME ZONE" => BindFrom::Zoned(32756),
+        "TIME ZONE" => BindFrom::ZonedAny,
+        s => {
+            let (sub, (p, sc)) = if let Some(x) = num(s, "NUMERIC") {
+                (1, x)
+            } else {
+                (2, num(s, "DECIMAL")?)
+            };
+            let t = match p {
+                10..=18 => 580,
+                19..=38 => 32752,
+                _ => return None,
+            };
+            BindFrom::Exact { sql_type: t, sub_type: sub, scale: sc }
+        }
+    };
+    let zoned = matches!(from, BindFrom::ZonedAny | BindFrom::Zoned(_));
+    let to = match to_s.as_str() {
+        "NATIVE" => BindTo::Native,
+        "LEGACY" => BindTo::Legacy,
+        "CHAR" => BindTo::Text { len: None, varying: false },
+        "DOUBLE PRECISION" => BindTo::Double,
+        "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" if zoned => BindTo::Timestamp,
+        "TIME" | "TIME WITHOUT TIME ZONE" if zoned => BindTo::Time,
+        s => {
+            if let Some(n) = s.strip_prefix("CHAR(").or_else(|| s.strip_prefix("VARCHAR(")) {
+                let n: i32 = n.strip_suffix(')')?.trim().parse().ok()?;
+                if !(1..=32765).contains(&n) {
+                    return None;
+                }
+                BindTo::Text { len: Some(n), varying: s.starts_with('V') }
+            } else {
+                let (sub, (p, sc)) = if let Some(x) = num(s, "NUMERIC") {
+                    (1, x)
+                } else {
+                    (2, num(s, "DECIMAL")?)
+                };
+                if !(10..=18).contains(&p) || from == BindFrom::Boolean || zoned {
+                    return None;
+                }
+                BindTo::Numeric18 { sub_type: sub, scale: sc }
+            }
+        }
+    };
+    if to == BindTo::Double && (zoned || from == BindFrom::Boolean) {
+        return None;
+    }
+    Some((Plan::SetBind(BindRule { from, to }), Vec::new()))
+}
+
 /// `SET TIME ZONE {'<zone>' | LOCAL}` - the session zone
 /// (StmtNodes.cpp:10980). An unresolvable zone answers the engine's own
 /// 22009 through the ordinary refusal channel.
@@ -42623,6 +42842,10 @@ enum OutReq {
     Int64(i8),
     Double,
     Float,
+    /// blr_timestamp / blr_sql_time - converted to only from a zoned
+    /// value (SET BIND OF TIMESTAMP WITH TIME ZONE TO LEGACY)
+    Timestamp,
+    Time,
     Other,
 }
 
@@ -42712,7 +42935,9 @@ fn parse_out_blr(b: &[u8]) -> Option<Vec<OutSlot>> {
             10 => OutSlot { text: None, fixed: false, req: OutReq::Float },
             // no-operand dtypes: float/d_float/double, date/time/
             // timestamp, bool, dec64/dec128, the tz forms
-            11 | 12 | 13 | 35 | 23 | 24 | 25 | 28 | 29 | 30 | 31 => {
+            35 => OutSlot { text: None, fixed: false, req: OutReq::Timestamp },
+            13 => OutSlot { text: None, fixed: false, req: OutReq::Time },
+            11 | 12 | 23 | 24 | 25 | 28 | 29 | 30 | 31 => {
                 OutSlot { text: None, fixed: false, req: OutReq::Other }
             }
             17 => {
@@ -46265,6 +46490,16 @@ fn execute_dml(
     }
     if let Plan::SetTimeZoneRefused(e) = plan {
         return Err(ExecErr::Eval(e.clone()));
+    }
+    if let Plan::SetBind(rule) = plan {
+        SESSION_BINDS.with(|b| {
+            let mut b = b.borrow_mut();
+            // a rule for the same source replaces the older one
+            // (CoercionArray::setRule), and the newest is tried first
+            b.retain(|r| r.from != rule.from);
+            b.push(*rule);
+        });
+        return Ok((0, 0, 0));
     }
     if let Plan::SetDecfloat { traps, round } = plan {
         if let Some(m) = traps {
@@ -85727,6 +85962,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::Savepoint { .. }
         | Plan::SetTimeZone { .. }
         | Plan::SetDecfloat { .. }
+        | Plan::SetBind(_)
         | Plan::SetTimeZoneRefused(_) => build_describe(&[], params, att),
     }
 }
@@ -85754,7 +85990,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         Plan::TxControl { rollback, .. } => if *rollback { 11 } else { 10 },
         // isc_info_sql_stmt_ddl: what the engine reports for EVERY
         // session-management statement (dsql.cpp:887)
-        Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetTimeZoneRefused(_) => 5,
+        Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetTimeZoneRefused(_) => 5,
         Plan::Savepoint { .. } => 14,
         Plan::Union { .. }
         | Plan::ProcSelect { .. }
@@ -85861,7 +86097,7 @@ fn stmt_flags_of(plan: &Plan) -> i32 {
     const FLAG_REPEAT_EXECUTE: i32 = 2;
     let ty = stmt_type_of(plan);
     // session management reports the DDL type but is not DDL
-    let session_mgmt = matches!(plan, Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetTimeZoneRefused(_));
+    let session_mgmt = matches!(plan, Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetTimeZoneRefused(_));
     if ty == 5 && !session_mgmt {
         return 0;
     }
@@ -86248,8 +86484,10 @@ fn answer_prepare(
             // the way out, so the storage charset would name bytes the
             // client never receives
             let scale = blob_out_charset(&c, &att);
+            let (sql_type, sub_type, scale, length) =
+                bind_describe(c.sql_type, c.sub_type, c.scale, c.length).unwrap_or((c.sql_type, sub_type, scale, length));
             Var {
-                sql_type: c.sql_type,
+                sql_type,
                 sub_type,
                 scale,
                 length,
@@ -90115,6 +90353,7 @@ fn emit_rows_inner(
         | Plan::Savepoint { .. }
         | Plan::SetTimeZone { .. }
         | Plan::SetDecfloat { .. }
+        | Plan::SetBind(_)
         | Plan::SetTimeZoneRefused(_)
         | Plan::InsertSelect { .. }
         | Plan::Insert { .. } | Plan::InsertRefused(_) | Plan::UpdateOrInsert { .. } | Plan::Merge { .. }
@@ -91392,6 +91631,8 @@ enum OutLayout {
     Double,
     Float,
     Text { len: usize, fixed: bool },
+    Timestamp,
+    Time,
 }
 
 /// THE CLIENT'S OUTPUT TYPE IS THE TYPE OF THE ROW IT READS. A statement
@@ -91432,6 +91673,11 @@ fn out_coercion(c: &ProjCol, sl: &OutSlot) -> Option<(CastTarget, OutLayout)> {
         (OutReq::Int64(s), _) => Some((exact(8, s), OutLayout::Int64)),
         (OutReq::Double, _) => Some((CastTarget::Approx, OutLayout::Double)),
         (OutReq::Float, _) => Some((CastTarget::Float, OutLayout::Float)),
+        (OutReq::Timestamp, Wire::TimestampTz | Wire::TimeTz) => {
+            Some((CastTarget::Temporal(TKind::Timestamp), OutLayout::Timestamp))
+        }
+        (OutReq::Time, Wire::TimestampTz | Wire::TimeTz) => Some((CastTarget::Temporal(TKind::Time), OutLayout::Time)),
+        (OutReq::Timestamp | OutReq::Time, _) => None,
         (OutReq::Other, Wire::Text | Wire::Varying) => None,
         (OutReq::Other, _) => {
             let (len, _) = sl.text?;
@@ -91532,6 +91778,15 @@ fn encode_row_body(
                 }
                 OutLayout::Float => {
                     w.raw(&(approx_of(&got).ok_or(EvalErr::NumericOutOfRange)? as f32).to_be_bytes());
+                }
+                OutLayout::Timestamp => {
+                    let Value::Timestamp(d, t) = got else { return Err(EvalErr::ConversionError(None)) };
+                    w.raw(&d.to_be_bytes());
+                    w.raw(&t.to_be_bytes());
+                }
+                OutLayout::Time => {
+                    let Value::Time(t) = got else { return Err(EvalErr::ConversionError(None)) };
+                    w.raw(&t.to_be_bytes());
                 }
                 OutLayout::Text { len, fixed } => {
                     let mut b = got.render().into_bytes();
@@ -92197,6 +92452,8 @@ thread_local! {
     /// default. An untrapped condition answers its special value - x / 0
     /// a signed Infinity, 0 / 0 NaN, an overflow Infinity (measured)
     static DECFLOAT_TRAPS: std::cell::Cell<u8> = const { std::cell::Cell::new(7) };
+    /// The session's `SET BIND` rules, oldest first ([bind_describe]).
+    static SESSION_BINDS: std::cell::RefCell<Vec<BindRule>> = const { std::cell::RefCell::new(Vec::new()) };
     /// THIS CONNECTION'S OWN FACTS, for `CURRENT_CONNECTION` and the
     /// SYSTEM context keys bound to the session. A connection is one
     /// thread ([handle]), so the connect block's client identity, the
@@ -129848,6 +130105,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
     plan_set_generator(text)
         .or_else(|| plan_set_time_zone(text))
         .or_else(|| plan_set_decfloat(text))
+        .or_else(|| plan_set_bind(text))
         .or_else(|| plan_set_statistics(text))
         .or_else(|| {
             if ddl_kw {
@@ -147905,6 +148163,7 @@ fn after_auth(
                 if let Some((p, ps)) = plan_set_generator(&stmt_sql)
                     .or_else(|| plan_set_time_zone(&stmt_sql))
                     .or_else(|| plan_set_decfloat(&stmt_sql))
+                    .or_else(|| plan_set_bind(&stmt_sql))
                     .or_else(|| plan_set_statistics(&stmt_sql))
                     .map(|(p, ps)| (std::rc::Rc::new(p), std::rc::Rc::new(ps)))
                 {
@@ -148657,6 +148916,7 @@ fn after_auth(
                         | Plan::SetGenerator { .. }
                         | Plan::SetTimeZone { .. }
                         | Plan::SetDecfloat { .. }
+        | Plan::SetBind(_)
                         | Plan::SetTimeZoneRefused(_)
                 ) {
                     // DML and DDL execute here (not at fetch): write the
@@ -161060,7 +161320,7 @@ mod tests {
         let got = parse_out_blr(&blr(&[&[16, 0xFE], &[27], &[10], &[7, 0], &[35]])).unwrap();
         assert_eq!(
             got.iter().map(|s| s.req).collect::<Vec<_>>(),
-            vec![OutReq::Int64(-2), OutReq::Double, OutReq::Float, OutReq::Short(0), OutReq::Other]
+            vec![OutReq::Int64(-2), OutReq::Double, OutReq::Float, OutReq::Short(0), OutReq::Timestamp]
         );
         // blr_varying2 carries its charset word (libfbclient's form)
         let got = parse_out_blr(&blr(&[&[38, 4, 0, 24, 0]])).unwrap();

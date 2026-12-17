@@ -63,6 +63,18 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **SET BIND OF <type> TO <type>.** The session's coercion rules for
+  output messages (jrd/Coercion.cpp): DECFLOAT, INT128, BIGINT,
+  NUMERIC / DECIMAL(p[, s]), BOOLEAN and the zoned types, to LEGACY,
+  NATIVE, CHAR, CHAR(n), VARCHAR(n), DOUBLE PRECISION, NUMERIC /
+  DECIMAL(18[, s]), or a zoned value to plain TIMESTAMP / TIME in the
+  session zone. The newest rule naming a column wins; TIMESTAMP WITH
+  TIME ZONE and TIME WITH TIME ZONE each name only their own type, `TIME
+  ZONE` both; CHAR's width is the engine's text width with the scale
+  zeroed first. The describe changes and the row follows through the
+  output-coercion path. Before, every SET BIND was refused (over 200
+  uses in the upstream suite). Output only for now
+  (`qa/serve-real-setbind.sh`).
 - **A GROUPED OR AGGREGATE VIEW.** `CREATE VIEW V AS SELECT COUNT(*) C,
   X FROM T GROUP BY X` and its kin are created as on the engine:
   COUNT / SUM / MIN / MAX / AVG / COUNT(DISTINCT), an expression over
