@@ -34984,6 +34984,10 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     // the compilers read unqualified names; the BLR is the same
     // ([strip_public_qualifiers]) and the stored source stays as written
     let compiled = strip_public_qualifiers(select);
+    // a `*` / `X.*` item is its FROM items' columns, each a field of its
+    // stream - the compiler takes no star ([view_stars_written_out]); the
+    // stored source keeps the star as written
+    let compiled = view_stars_written_out(&compiled, dbr).unwrap_or(compiled);
     let Some(col_blrs) = fire_crab_dsql::compile_view_columns(&compiled) else {
         tr("the column BLR (outside the dsql crate's surface)");
         return None;
@@ -35042,6 +35046,59 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
 /// A projection without its leading result modifiers - `FIRST <n>`,
 /// `SKIP <n>` (a literal, a `?`, a `:name`, or a parenthesised
 /// expression) in either order, then `DISTINCT` or `ALL`.
+/// A view body's `*` and `X.*` select items written out as the FROM
+/// items' columns in declared order, each qualified by its stream
+/// (`"A"."ID"`), for the column-BLR compiler, which takes no star. None
+/// where there is no star, or where one cannot be written out here: a
+/// derived table, procedure or view in the FROM is left to refuse as
+/// before, and so is a NATURAL / USING join (it merges columns).
+fn view_stars_written_out(select: &str, db: &Database) -> Option<String> {
+    let (proj, table_s, ..) = split_query(select)?;
+    let up_from = mask_literals(&table_s.to_ascii_uppercase());
+    if find_word(&up_from, "NATURAL", 0).is_some() || find_word(&up_from, "USING", 0).is_some() {
+        return None;
+    }
+    let items_s = strip_select_modifiers(proj);
+    let items = split_top_level_commas(items_s);
+    let is_star = |t: &str| t == "*" || (t.len() > 2 && t.ends_with(".*"));
+    if !items.iter().any(|i| is_star(i.trim())) {
+        return None;
+    }
+    let (base, joins) = parse_from(table_s)?;
+    let trs: Vec<&TableRef<'_>> = std::iter::once(&base).chain(joins.iter().map(|(_, r, _, _)| r)).collect();
+    let cols_of = |tr: &TableRef<'_>| -> Option<Vec<String>> {
+        if tr.table.starts_with('(') {
+            return None;
+        }
+        let mut cols = db.columns(&tr.table).to_vec();
+        if cols.is_empty() {
+            return None;
+        }
+        cols.sort_by_key(|c| c.position);
+        let q = tr.key().replace('"', "\"\"");
+        Some(cols.iter().map(|c| format!("\"{}\".\"{}\"", q, c.name.replace('"', "\"\""))).collect())
+    };
+    let mut out: Vec<String> = Vec::new();
+    for it in &items {
+        let t = it.trim();
+        if t == "*" {
+            for tr in &trs {
+                out.extend(cols_of(tr)?);
+            }
+        } else if is_star(t) {
+            let q = canon_ident(t[..t.len() - 2].trim())?;
+            let tr = trs.iter().find(|tr| tr.key() == q)?;
+            out.extend(cols_of(tr)?);
+        } else {
+            out.push(t.to_string());
+        }
+    }
+    // the item list sits inside `select`; splice the written-out one in
+    let start = items_s.as_ptr() as usize - select.as_ptr() as usize;
+    let end = start + items_s.len();
+    Some(format!("{}{} {}", &select[..start], out.join(", "), &select[end..]))
+}
+
 fn strip_select_modifiers(proj: &str) -> &str {
     let mut rest = proj.trim_start();
     let word_at = |s: &str, w: &str| {

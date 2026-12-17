@@ -126,6 +126,14 @@ tests that met one:
 - [x] Routine HEADERS: parameters / returns / locals typed by a domain, `TYPE OF [COLUMN]`, `NOT NULL`;
       top-level `WHEN`; a function call as a statement; list-less `INSERT`, `SELECT FIRST (n) .. INTO` in
       procedures (2026-12-16, `qa/serve-real-routinedecl.sh`; refused routines 634 -> 278 over the 908 files).
+- [x] Read from the 2026-12-16 run's refusal log (2026-12-17): UNLIST (411 refused SELECTs,
+      `qa/serve-real-unlist.sh`), an explicit PLAN (141, `qa/serve-real-plan.sh`), a VIEW over `SELECT *`
+      (~70 view DDLs, `qa/serve-real-viewstar.sh`), typed literals like `TIMESTAMP 'NOW'` (22018, ~30).
+      Left from those: a PLAN naming a MISSING index (the engine's "invalid request BLR at offset N"); a
+      PLAN over several streams with neither ORDER BY nor an aggregate-only list (the order is the plan's);
+      a star view whose streams share a name (the engine's catalog unique-key violation, a bare 42000
+      here); views refused at "no output columns" (34) and at the SELECT's plan (39); hex numeric literals
+      (`0x80000000`, 12; three tokenizers to teach).
 - [ ] Routine BODIES, what is left (278 distinct, by where the compiler stops): `EXECUTE STATEMENT` forms
       (`WITH CALLER PRIVILEGES`, `ON EXTERNAL`, the FOR form with a transaction of its own, expressions as
       parameters; `WITH AUTONOMOUS | COMMON TRANSACTION` is in since 2026-12-16), FOR SELECT shapes (~20),

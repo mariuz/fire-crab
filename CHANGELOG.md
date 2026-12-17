@@ -63,6 +63,13 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A VIEW OVER SELECT \*.** `CREATE VIEW V AS SELECT * FROM T` (also
+  `X.*` in a join, `DISTINCT *`, and a column list over a star) is
+  created as on the engine. RDB$VIEW_BLR and RDB$RELATION_FIELDS match
+  it byte for byte. The column-BLR compiler takes no star, so it is
+  written out as the FROM items' columns (`view_stars_written_out`); the
+  stored source keeps the star. Before, every star view was refused
+  (`qa/serve-real-viewstar.sh`).
 - **AN EXPLICIT PLAN.** A SELECT's `PLAN (..)` is checked as the engine
   checks it. An unknown stream is 42S02 "no alias or table named". A
   FROM stream the plan leaves out is "not referenced in plan". An index
