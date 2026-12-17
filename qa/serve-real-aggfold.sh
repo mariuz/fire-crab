@@ -302,7 +302,7 @@ recorded "8 INSERT VALUES (.., (SELECT <NaN>)) is refused here" "INSERT INTO R2 
 echo "--- 9. RECORDED: PSQL and view spellings (refused here)"
 pin "9 EXECUTE BLOCK RETURNS (R INT128) (promoted: dsql compiles INT128)" "SET TERM ^; EXECUTE BLOCK RETURNS (R INT128) AS BEGIN R = 1; SUSPEND; END^ SET TERM ;^" "R|1"
 pin "9 EXECUTE BLOCK: SUM INTO an INT128 raises there (promoted)" "SET TERM ^; EXECUTE BLOCK RETURNS (R INT128) AS BEGIN SELECT SUM(H) FROM P WHERE ID IN (2, 4) INTO :R; SUSPEND; END^ SET TERM ;^" "R|$IOV|-At block line: 1, col: 43"
-recorded "9 CREATE VIEW over a GROUP BY" "CREATE VIEW VWG AS SELECT G, SUM(ID) S FROM P GROUP BY G; SELECT * FROM VWG ORDER BY G;" "G S|1 10|2 26"
+pin "9 CREATE VIEW over a GROUP BY (promoted: the aggregate-view chunk)" "CREATE VIEW VWG AS SELECT G, SUM(ID) S FROM P GROUP BY G; SELECT * FROM VWG ORDER BY G;" "G S|1 10|2 26"
 
 echo "--- panic check"
 ran=$((ran + 1))

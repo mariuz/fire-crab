@@ -7796,6 +7796,137 @@ fn emit_relation3(out: &mut Vec<u8>, name: &str) {
 /// list item: `None` for a plain (qualified) column, `Some(blr)` for an
 /// expression. `None` overall when the SELECT is outside the converted
 /// surface (a UNION, `*`, an item this compiler cannot parse).
+/// A GROUPED or aggregate view: its RDB$VIEW_BLR and one computed BLR
+/// per column, or None outside this slice. Measured on 2182
+/// (`SELECT COUNT(*) C, X FROM T GROUP BY X` and kin):
+/// - the view's rse is `blr_rse 1, blr_aggregate <ctx>, <the inner rse:
+///   the stream, the WHERE as its boolean, blr_end>, blr_group_by <keys>,
+///   blr_map <entries>, [the HAVING as a boolean], blr_end`;
+/// - the map holds each aggregate call and each column read outside an
+///   aggregate, in the select list's order (depth first), then the
+///   HAVING's, each once;
+/// - EVERY column, a plain group key too, is a computed BLR over the
+///   aggregate context (`blr_fid <ctx>, <slot>`), an expression around
+///   it kept (`SUM(Y) + 1` is blr_add over its slot).
+/// The statement compiler's singular SELECT builds exactly that rse and
+/// map ([P::select_stmt]); its pieces are emitted here as a view's. One
+/// stream only: a join, DISTINCT, ORDER BY, FIRST / SKIP, a window or a
+/// UNION is not this slice.
+pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    // the singular form takes an INTO: one throw-away local per column
+    // (the INTO leaves no trace in the rse or the map)
+    let targets: Vec<String> = (0..ncols).map(|i| format!("FC_VIEW_COLUMN_{}", i)).collect();
+    if ncols == 0 {
+        return None;
+    }
+    let text = format!("{} INTO {};", sql.trim().trim_end_matches(';'), targets.join(", "));
+    let toks = lex(&text)?;
+    let mut p = P {
+        t: &toks,
+        i: 0,
+        streams: Vec::new(),
+        base: 1,
+        outer: None,
+        sub: None,
+        agg_map: Vec::new(),
+        agg_mode: false,
+        win_cap: None,
+        win_found: Vec::new(),
+        in_params: Vec::new(),
+        local_vars: Vec::new(),
+        var_dscs: Default::default(),
+        no_bare: false,
+        next_label: 1,
+            loop_labels: Vec::new(),
+            package: None,
+            pkg_members: Vec::new(),
+            plain_funcs: Vec::new(),
+            saw_user_fn: false,
+            saw_hypo_agg: false,
+            saw_percentile: false,
+            saw_at_tz: false,
+            locked_tables: Vec::new(),
+            pending_loop_label: None,
+        proc: None,
+        agg_fid_ctx: 1,
+        rec_fid_ctxs: Vec::new(),
+        rec_col_dsc: Vec::new(),
+        domain_value: false,
+        cursors: Vec::new(),
+        cursor_decls: Vec::new(),
+        for_cursors: Vec::new(),
+        merge_scope: None,
+        in_func: false,
+        in_sub: false,
+        saw_suspend: false,
+        host: None,
+        ctes: Vec::new(),
+        sub_decls: Vec::new(),
+        sub_procs: Vec::new(),
+        sub_funcs: Vec::new(),
+    };
+    if !p.kw("SELECT") {
+        return None;
+    }
+    p.local_vars = targets;
+    let TrigStmt::ForSel(fs) = p.select_stmt(false)? else {
+        return None;
+    };
+    if p.i != p.t.len() {
+        return None;
+    }
+    let fs = *fs;
+    if !fs.aggregate
+        || fs.union_.is_some()
+        || !fs.joins.is_empty()
+        || !fs.windows.is_empty()
+        || fs.distinct
+        || fs.plan.is_some()
+        || fs.first.is_some()
+        || fs.skip.is_some()
+        || !fs.sort.is_empty()
+        || fs.cursor.is_some()
+        || fs.lock
+        || fs.recurse.is_some()
+        || fs.stream.derived.is_some()
+        || fs.col_vals.len() != ncols
+    {
+        return None;
+    }
+    let mut out = vec![blr::VERSION5, blr::RSE, 1, blr::AGGREGATE, fs.agg_ctx, blr::RSE, 1];
+    emit_stream(&mut out, &fs.stream, fs.ctx);
+    if let Some(b) = &fs.boolean {
+        out.push(blr::BOOLEAN);
+        emit_bool(&mut out, b);
+    }
+    out.push(blr::END);
+    out.push(blr::GROUP_BY);
+    out.push(fs.group_keys.len() as u8);
+    for k in &fs.group_keys {
+        emit_val(&mut out, k);
+    }
+    out.push(blr::MAP);
+    out.extend_from_slice(&(fs.map.len() as u16).to_le_bytes());
+    emit_map_entries(&mut out, &fs.map);
+    if let Some(h) = &fs.having {
+        out.push(blr::BOOLEAN);
+        emit_bool(&mut out, h);
+    }
+    out.push(blr::END);
+    out.push(blr::EOC);
+    let cols = fs
+        .col_vals
+        .iter()
+        .map(|v| {
+            let mut b = vec![blr::VERSION5];
+            emit_val(&mut b, v);
+            b.push(blr::EOC);
+            b
+        })
+        .collect();
+    Some((out, cols))
+}
+
 pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
     let toks = lex(sql.trim().trim_end_matches(';'))?;
     let mut p = P {
@@ -24694,3 +24825,4 @@ mod employee_sample_bodies {
         assert!(!hyp.uses_percentile, "a hypothetical sets no percentile flag");
     }
 }
+

@@ -34988,9 +34988,19 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     // stream - the compiler takes no star ([view_stars_written_out]); the
     // stored source keeps the star as written
     let compiled = view_stars_written_out(&compiled, dbr).unwrap_or(compiled);
-    let Some(col_blrs) = fire_crab_dsql::compile_view_columns(&compiled) else {
-        tr("the column BLR (outside the dsql crate's surface)");
-        return None;
+    // a GROUPED / aggregate view: the rse over the aggregate context, and
+    // EVERY column (a plain group key too) a computed BLR over its map
+    // ([fire_crab_dsql::compile_view_aggregate])
+    let agg = fire_crab_dsql::compile_view_aggregate(&compiled, out_cols.len());
+    let col_blrs = match &agg {
+        Some((_, c)) => c.iter().cloned().map(Some).collect(),
+        None => match fire_crab_dsql::compile_view_columns(&compiled) {
+            Some(c) => c,
+            None => {
+                tr("the column BLR (outside the dsql crate's surface)");
+                return None;
+            }
+        },
     };
     if col_blrs.len() != out_cols.len() {
         tr("the select-list item count");
@@ -35006,7 +35016,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         if name.is_empty() {
             return None; // an unaliased expression needs a column list (the engine refuses too)
         }
-        let plain = c.expr.is_none() && c.relation.is_some() && c.fname.is_some();
+        let plain = agg.is_none() && c.expr.is_none() && c.relation.is_some() && c.fname.is_some();
         if plain {
             let base_table = c.relation.clone().unwrap_or_default();
             let base_field = c.fname.clone().unwrap_or_default();
@@ -35036,9 +35046,15 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
             fields.push(fire_crab_ods::ddl::ViewFieldSpec { name, base: None, expr: Some(col), computed_blr: Some(cblr) });
         }
     }
-    let Some(blr) = fire_crab_dsql::compile_view_select(&compiled) else {
-        tr("the BLR (outside the dsql crate's surface)");
-        return None;
+    let blr = match agg {
+        Some((b, _)) => b,
+        None => match fire_crab_dsql::compile_view_select(&compiled) {
+            Some(b) => b,
+            None => {
+                tr("the BLR (outside the dsql crate's surface)");
+                return None;
+            }
+        },
     };
     Some((Plan::CreateView { name, blr, source: select.to_string(), fields, contexts }, Vec::new()))
 }

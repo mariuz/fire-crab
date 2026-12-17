@@ -63,6 +63,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A GROUPED OR AGGREGATE VIEW.** `CREATE VIEW V AS SELECT COUNT(*) C,
+  X FROM T GROUP BY X` and its kin are created as on the engine:
+  COUNT / SUM / MIN / MAX / AVG / COUNT(DISTINCT), an expression over
+  aggregates, WHERE, HAVING, and GROUP BY an expression. RDB$VIEW_BLR is
+  blr_aggregate over the inner rse with its group-by and map. Every
+  column, a plain group key too, is a computed column over the
+  aggregate context. Byte for byte, and so are the column types and
+  the describe. Before, every one was refused, even `SELECT COUNT(*)`.
+  The statement compiler's singular SELECT builds the rse and map; the
+  view path emits them (`compile_view_aggregate`,
+  `qa/serve-real-viewagg.sh`). One stream only for now.
 - **A VIEW OVER SELECT \*.** `CREATE VIEW V AS SELECT * FROM T` (also
   `X.*` in a join, `DISTINCT *`, and a column list over a star) is
   created as on the engine. RDB$VIEW_BLR and RDB$RELATION_FIELDS match
