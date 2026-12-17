@@ -1,5 +1,7 @@
 #!/bin/bash
-# COMMENT ON PACKAGE: the RDB$PACKAGES row's description.
+# STATEMENTS THAT ONLY WRITE A CATALOG CELL: COMMENT ON PACKAGE (the
+# RDB$PACKAGES row's description) and ALTER DATABASE SET / DROP LINGER
+# (RDB$DATABASE.RDB$LINGER).
 #
 # Measured on 2182: the comment lands on the one row the header and body
 # share; IS NULL clears it; a system package (RDB$TIME_ZONE_UTIL) takes
@@ -8,10 +10,17 @@
 # quoted lower-case name is its own name. The statement was refused here
 # (`CommentTarget::Package`).
 #
+# LINGER (measured on 2182): NULL on a new file, `SET LINGER TO 30` is
+# 30, `DROP LINGER` stores 0 (not NULL), and a ROLLBACK does not undo it
+# - the engine writes RDB$DATABASE outside the user's transaction
+# (`Plan::AlterDatabaseLinger`). The cell ends with a DROP: a linger
+# left on the engine's file keeps it open past the gate, and the next
+# run's CREATE DATABASE of that path is "object DATABASE is in use".
+#
 # Twin databases from one fixture; every script runs on both and the
 # isql output must match. Then the engine's gfix reads the fc file.
 #
-#   qa/serve-real-commentpkg.sh [port]
+#   qa/serve-real-catalognotes.sh [port]
 set -u
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 ISQL="${ISQL:-isql}"
@@ -20,7 +29,7 @@ PORT="${1:-4798}"
 REAL="${FC_REAL_PORT:-3050}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 D="/tmp/fbhandson"
-ENG="$D/commentpkg-eng-$PORT.fdb"; FC="$D/commentpkg-fc-$PORT.fdb"
+ENG="$D/catalognotes-eng-$PORT.fdb"; FC="$D/catalognotes-fc-$PORT.fdb"
 mkdir -p "$D"; rm -f "$ENG" "$FC"
 printf "CREATE DATABASE '127.0.0.1/%s:%s' USER '%s' PASSWORD '%s';
 CREATE TABLE S1 (ID INTEGER, V VARCHAR(10));
@@ -31,11 +40,11 @@ SET TERM ^;
 CREATE PACKAGE PK AS BEGIN PROCEDURE P1 (A INTEGER); END^
 CREATE PACKAGE BODY PK AS BEGIN PROCEDURE P1 (A INTEGER) AS BEGIN END END^
 SET TERM ;^
-COMMIT;\n" "$REAL" "$ENG" "$U" "$P" | "$ISQL" -q -b > "/tmp/commentpkg-build-$PORT.log" 2>&1
-[ -s "$ENG" ] || { echo "FAIL fixture not created"; sed 's/^/   /' "/tmp/commentpkg-build-$PORT.log"; exit 1; }
+COMMIT;\n" "$REAL" "$ENG" "$U" "$P" | "$ISQL" -q -b > "/tmp/catalognotes-build-$PORT.log" 2>&1
+[ -s "$ENG" ] || { echo "FAIL fixture not created"; sed 's/^/   /' "/tmp/catalognotes-build-$PORT.log"; exit 1; }
 cp "$ENG" "$FC"; chmod 666 "$FC"
-"$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" > "/tmp/fc-serve-commentpkg-$PORT.log" 2>&1 & srv=$!
-trap 'kill $srv 2>/dev/null; rm -f "$ENG" "$FC" "/tmp/commentpkg-build-$PORT.log"' EXIT
+"$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" > "/tmp/fc-serve-catalognotes-$PORT.log" 2>&1 & srv=$!
+trap 'kill $srv 2>/dev/null; rm -f "$ENG" "$FC" "/tmp/catalognotes-build-$PORT.log"' EXIT
 i=0; while [ $i -lt 20 ]; do
     kill -0 $srv 2>/dev/null || break
     ( exec 3<>"/dev/tcp/127.0.0.1/$PORT" ) 2>/dev/null && break
@@ -70,6 +79,19 @@ COMMENT ON PACKAGE \"PK\" IS 'again';
 COMMENT ON PACKAGE RDB\$TIME_ZONE_UTIL IS 'x';
 COMMIT;
 SELECT RDB\$PACKAGE_NAME, CAST(RDB\$DESCRIPTION AS VARCHAR(40)) FROM RDB\$PACKAGES WHERE RDB\$DESCRIPTION IS NOT NULL ORDER BY 1;" "Package \"PUBLIC\".\"NOPK\" not found"
+echo "--- 2 ALTER DATABASE SET / DROP LINGER"
+both "2 NULL, set, dropped, a rolled-back set" "SELECT RDB\$LINGER FROM RDB\$DATABASE;
+ALTER DATABASE SET LINGER TO 30;
+COMMIT;
+SELECT RDB\$LINGER FROM RDB\$DATABASE;
+ALTER DATABASE DROP LINGER;
+COMMIT;
+SELECT RDB\$LINGER FROM RDB\$DATABASE;
+ALTER DATABASE SET LINGER TO 5;
+ROLLBACK;
+SELECT RDB\$LINGER FROM RDB\$DATABASE;
+ALTER DATABASE DROP LINGER;
+COMMIT;" "RDB\$LINGER|<null>|RDB\$LINGER|30|RDB\$LINGER|0|RDB\$LINGER|5"
 
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
 ran=$((ran + 1))
@@ -80,9 +102,9 @@ else
     echo "DIFF gfix: $g"
     fail=1
 fi
-echo "commentpkg: $ran cells"
-if [ "$ran" -lt 3 ]; then
-    echo "DIFF only $ran checks ran (expected at least 3) - did one silently skip?"
+echo "catalognotes: $ran cells"
+if [ "$ran" -lt 4 ]; then
+    echo "DIFF only $ran checks ran (expected at least 4) - did one silently skip?"
     fail=1
 fi
 [ $fail -eq 0 ] && echo PASS || echo FAIL

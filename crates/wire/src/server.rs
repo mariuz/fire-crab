@@ -11385,6 +11385,8 @@ enum Plan {
     /// opened (its DEFAULT CHARACTER SET, if any - the rest of it rode in
     /// the DPB): the name into RDB$DATABASE ([set_default_charset_in])
     AlterDatabaseCharset { name: Option<String> },
+    /// `ALTER DATABASE SET LINGER TO n` / `DROP LINGER` (0): RDB$LINGER
+    AlterDatabaseLinger { secs: i64 },
     /// `DROP ROLE <name>`: the row and its security class go
     DropRole { name: String },
     /// `CREATE DOMAIN <name> [AS] <type> [NOT NULL] [CHECK (...)]`: a
@@ -35798,6 +35800,15 @@ fn plan_alter_database(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             None => raw.to_ascii_uppercase(),
         }))
     };
+    // SET LINGER TO <n> / DROP LINGER (measured on 2182: RDB$LINGER 30,
+    // then 0 - the DROP stores a zero, not a NULL)
+    if words.len() == 6 && words[..5] == ["ALTER", "DATABASE", "SET", "LINGER", "TO"] {
+        let secs: i64 = words[5].parse().ok().filter(|n| (0..=i32::MAX as i64).contains(n))?;
+        return Some((Plan::AlterDatabaseLinger { secs }, Vec::new()));
+    }
+    if words == ["ALTER", "DATABASE", "DROP", "LINGER"] {
+        return Some((Plan::AlterDatabaseLinger { secs: 0 }, Vec::new()));
+    }
     if words.len() == 7 && words[..3] == ["ALTER", "DATABASE", "SET"] {
         let name = default_cs(3)?;
         return Some((Plan::AlterDatabaseCharset { name }, Vec::new()));
@@ -47058,6 +47069,19 @@ fn execute_dml_collecting_inner(
             if let Some(n) = name {
                 set_default_charset_in(&mut work, db, n)?;
             }
+            (0, 0, 0)
+        }
+        Plan::AlterDatabaseLinger { secs } => {
+            let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$DATABASE")
+                .ok_or("no RDB$DATABASE in the database")?;
+            fire_crab_ods::ddl::patch_system_row(
+                &mut work,
+                db.page_size,
+                "RDB$DATABASE",
+                rel,
+                |_| true,
+                &[("RDB$LINGER", fire_crab_ods::ddl::SysValue::Int(*secs))],
+            )?;
             (0, 0, 0)
         }
         Plan::AlterDatabaseBackup { begin } => {
@@ -84779,7 +84803,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
         | Plan::CreateRole { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
-        | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. }
+        | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
         | Plan::AlterDomainNotNull { .. }
@@ -84907,7 +84931,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
         | Plan::CreateRole { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
-        | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. }
+        | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
         | Plan::AlterDomainNotNull { .. }
@@ -89226,7 +89250,7 @@ fn emit_rows_inner(
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
         | Plan::CreateRole { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
-        | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. }
+        | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
         | Plan::AlterDomainNotNull { .. }
@@ -147689,7 +147713,7 @@ fn after_auth(
                         | Plan::CreateRole { .. }
                         | Plan::UserDdl { .. }
                         | Plan::DropRole { .. }
-                        | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. }
+                        | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
                         | Plan::CreateDomain { .. }
                         | Plan::DropDomain { .. }
                         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }

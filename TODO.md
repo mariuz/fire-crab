@@ -143,7 +143,7 @@ tests that met one:
       token positions in `crates/dsql`'s lexer and a (position, BLR offset) entry per statement.
 - [ ] CREATE DOMAIN, what still refuses: (a `DATE '..'` literal in a CHECK's BETWEEN, `char varying` with
       no length, DECFLOAT and INT128 defaults past INT64 all answer since 2026-12-17,
-      `qa/serve-real-unsized.sh`). (COMMENT ON PACKAGE answers since 2026-12-17, `qa/serve-real-commentpkg.sh`.) CREATE COLLATION `FROM EXTERNAL`
+      `qa/serve-real-unsized.sh`). (COMMENT ON PACKAGE answers since 2026-12-17, `qa/serve-real-catalognotes.sh`.) CREATE COLLATION `FROM EXTERNAL`
       and with a specific-attributes string (`'NUMERIC-SORT=1'`, 23).
 - [ ] Scalar subselects in a routine: `LIST()` (measured: blr_agg_list, the value, the delimiter - a
       written `','` when omitted). An aggregate over an expression is in.
@@ -196,9 +196,12 @@ tests that met one:
       (`S1 S JOIN GEN(S.ID) G`, an implicit lateral) since 2026-12-17. Left: GROUP BY or FIRST over a
       LATERAL (the planner's own limit, explicit LATERAL included).
 - [ ] DDL privileges: `GRANT CREATE TABLE / ALTER ANY .. / DROP ANY ..` (~50), `CREATE OR ALTER MAPPING`.
-- [ ] `ALTER DATABASE ENCRYPT`, `.. SET LINGER`; `CREATE LOCAL TEMPORARY TABLE`; `SET BIND OF`;
-      `ALTER CHARACTER SET`; `COMMENT ON PARAMETER`; `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and
-      `EXECUTE STATEMENT .. ON EXTERNAL` in PSQL.
+- [ ] `ALTER DATABASE ENCRYPT`; `CREATE LOCAL TEMPORARY TABLE`; `SET BIND OF`; `ALTER CHARACTER SET`
+      (measured: the new default collation reaches a CAST and a new column, so it needs collation
+      resolution to read the catalog); `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and `SET STATEMENT
+      TIMEOUT` (refused, not answered: no timeout is enforced); `EXECUTE STATEMENT .. ON EXTERNAL` in PSQL.
+      `.. SET / DROP LINGER` answers since 2026-12-17 (`qa/serve-real-catalognotes.sh`); `COMMENT ON
+      PARAMETER` answered already.
 - [ ] A refusal is `Dynamic SQL Error` and nothing else, where the engine names the token or the object:
       a test that EXPECTS an error fails on the text. (The unknown domain of a column, a CAST to one,
       an unknown CHARACTER SET / COLLATE / introducer answer the engine's since 2026-12-17:

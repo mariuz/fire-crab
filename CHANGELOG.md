@@ -63,11 +63,14 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **ALTER DATABASE SET LINGER TO n / DROP LINGER.** Writes
+  RDB$DATABASE.RDB$LINGER. DROP stores 0, and a ROLLBACK leaves the
+  value as the engine does (`qa/serve-real-catalognotes.sh` section 2).
 - **COMMENT ON PACKAGE.** Writes the RDB$PACKAGES row's description,
   which the header and body share; IS NULL clears it, and a system
   package takes one too. A name that is not there gets the engine's DYN
   256, "COMMENT ON "PUBLIC"."X" failed / Package "PUBLIC"."X" not found".
-  It was refused (`qa/serve-real-commentpkg.sh`, new).
+  It was refused (`qa/serve-real-catalognotes.sh`, new).
 - **A TEXT TYPE WITHOUT A LENGTH.** `VARCHAR`, `CHAR VARYING`, `CHARACTER
   VARYING`, `NCHAR VARYING` and `NATIONAL CHAR VARYING` written without a
   length are 255 characters, as on the engine, in a domain, a table
