@@ -46,6 +46,14 @@ INSERT INTO W VALUES (1, 'café', 'é');
 INSERT INTO W VALUES (2, 'Zeta', 'ab');
 INSERT INTO W VALUES (3, NULL, NULL);
 INSERT INTO W VALUES (4, 'abc', 'ab');
+CREATE TABLE DU (ID INT, S VARCHAR(10) CHARACTER SET UTF8);
+INSERT INTO DU VALUES (1, 'a');
+INSERT INTO DU VALUES (2, 'a ');
+INSERT INTO DU VALUES (3, 'a  ');
+INSERT INTO DU VALUES (4, 'ab');
+INSERT INTO DU VALUES (5, NULL);
+CREATE TABLE DUC (UC VARCHAR(10) CHARACTER SET UTF8 COLLATE UNICODE);
+INSERT INTO DUC SELECT S FROM DU;
 CREATE TABLE X (ID INT, P VARCHAR(5) CHARACTER SET WIN1252);
 INSERT INTO X VALUES (1, 'x');
 CREATE VIEW VT AS SELECT ID, N FROM T WHERE ID < 3;
@@ -812,11 +820,19 @@ route "73 an all-NULL key beside a value declines (no value witnesses the key's 
 #  WITHIN GROUP (ORDER BY B / 2)`: the engine casts to the expression's type
 #  and answers, both paths here refuse - a recorded refusal, see the roadmap)
 
+echo "--- 74 COUNT(DISTINCT)'s key over text: a UTF8 text under its own collation by its bytes"
+# (the engine's aggregate-distinct sort, measured on 2182: 'a', 'a ', 'a  '
+#  stay three values under UTF8's default collation and merge under
+#  UNICODE, NONE and WIN1252; fire-crab-exe trimmed them all)
+route "74 COUNT(DISTINCT) over a UTF8 VARCHAR keeps the trailing-blank spellings apart" served "SELECT COUNT(DISTINCT S) FROM DU"
+route "74 ...per group, beside COUNT(*)" served "SELECT ID / 10, COUNT(DISTINCT S), COUNT(*) FROM DU GROUP BY 1"
+route "74 ...under UTF8 COLLATE UNICODE they are one value (a collated relation: the interpreter's)" declined "SELECT COUNT(DISTINCT UC) FROM DUC"
+
 echo "--- panic check"
 ran=$((ran + 1))
 if grep -aq 'panicked at' "$LOG"; then echo "FAIL the server PANICKED"; fail=1
 elif ! kill -0 $srv 2>/dev/null; then echo "FAIL the server is gone"; fail=1
 else echo "OK   no panic and the server is still up"; fi
 echo "ran $ran checks"
-if [ "$ran" -lt 398 ]; then echo "FAIL only $ran checks ran (floor 398) - cells went missing"; fail=1; fi
+if [ "$ran" -lt 401 ]; then echo "FAIL only $ran checks ran (floor 401) - cells went missing"; fail=1; fi
 exit $fail

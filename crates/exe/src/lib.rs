@@ -10759,6 +10759,26 @@ impl<'a> Exec<'a> {
         #[allow(clippy::type_complexity)]
         let mut by_hash: Option<std::collections::HashMap<Vec<Option<HKey>>, usize>> = Some(Default::default());
         let mut kinds: Vec<Option<char>> = vec![None; agg.group_by.len()];
+        // COUNT(DISTINCT x)'s KEY over a text operand: the engine's
+        // aggregate-distinct sort keys a UTF8 text under the set's own
+        // collation by its EXACT bytes, every other one by the collation
+        // (trailing blanks merged). Measured on 2182 over 'a', 'a ', 'a  ',
+        // 'ab': 4 for a VARCHAR UTF8, 2 for NONE, WIN1252 and UTF8 COLLATE
+        // UNICODE. Some(true) = exact; None = the descriptor did not derive
+        // (a text with trailing blanks then fails the run)
+        let distinct_exact: Vec<Option<bool>> = agg
+            .map
+            .iter()
+            .map(|(_, item)| match item {
+                MapItem::Agg(v, Some(e)) if *v == blr::AGG_COUNT_DISTINCT => source_bindings
+                    .first()
+                    .and_then(|frames| {
+                        expr_desc(self.file, self.page_size, &self.msg_slots, &self.var_slots, frames, e)
+                    })
+                    .map(|d| d.charset == fire_crab_ods::intl::CS_UTF8 && d.coll == 0),
+                _ => Some(false),
+            })
+            .collect();
         for binding in source_bindings {
             let depth = self.frames.len();
             self.frames.extend(binding);
@@ -10995,9 +11015,20 @@ impl<'a> Exec<'a> {
                         // a DECFLOAT dedups by the dedup law, anything
                         // else the way DISTINCT's rows do; a double
                         // beside one refuses (the coercion renders)
+                        let exact = distinct_exact[slot_i];
+                        if let (None, Some(Value::Text(t))) = (exact, op.as_ref()) {
+                            if t.ends_with(' ') {
+                                return Err("COUNT DISTINCT over a text of underived collation unconverted".into());
+                            }
+                        }
+                        let exact = exact == Some(true);
                         let mut known: Option<bool> = None;
                         if let (Some(v), Some((set, kind))) = (op.as_ref(), ix.as_mut()) {
-                            match hash_key(v) {
+                            let key = match v {
+                                Value::Text(t) if exact => Some(Some(HKey::Text(t.clone()))),
+                                _ => hash_key(v),
+                            };
+                            match key {
                                 Some(None) => known = Some(true), // NULL: not counted
                                 Some(Some(t)) if kind.is_none_or(|k| t.kind() == k) => {
                                     *kind = Some(t.kind());
@@ -11022,6 +11053,8 @@ impl<'a> Exec<'a> {
                                     (Some(x), Some(y)) => {
                                         fire_crab_ods::decfloat::dedup_eq(&x, &y)
                                     }
+                                    // an exact-keyed text by its bytes
+                                    _ if exact && matches!((s, &v), (Value::Text(_), Value::Text(_))) => *s == v,
                                     // mixed or plain pairs compare the
                                     // grouping way (which declines NaN
                                     // to unequal, never equal)

@@ -35,6 +35,13 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 - **...AND SO DOES `NEXT VALUE FOR`.** The phrase lexes whole in a WHERE
   now (a column named NEXT stays a column) and draws by the sequence's
   own increment (`qa/serve-real-genwhere.sh` section 1, 14 cells).
+- **COUNT(DISTINCT) OVER UTF8 TEXT ON THE BLR ROUTE.** fire-crab-exe keyed
+  every text by its trimmed value, so 'a', 'a ' and 'a  ' were one; the
+  engine's aggregate-distinct sort keys a UTF8 text under the set's own
+  collation by its exact bytes (4 values over 'a', 'a ', 'a  ', 'ab'; 2
+  under NONE, WIN1252 and COLLATE UNICODE) - the law the interpreter
+  already kept. A text whose collation the executor cannot derive fails
+  the run (the interpreter answers) (`qa/serve-real-exeselect.sh` 74).
 
 ## 2026-12-17 — a failed constraint keeps its number
 
