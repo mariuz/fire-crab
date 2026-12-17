@@ -63,6 +63,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **ALTER TABLE OF A MISSING COLUMN OR CONSTRAINT NAMES IT.** The
+  engine wraps these in *unsuccessful metadata update / ALTER TABLE @1
+  failed* and names the miss: DYN 176 *column @1 does not exist in
+  table/view @2* (42S22) for a DROP, a retype, a SET DEFAULT and a
+  POSITION, with the column quoted, and bare for SET/DROP NOT NULL; DYN
+  130 *CONSTRAINT @1 does not exist.* (42000) for a DROP CONSTRAINT.
+  This server answered each with a bare 42000. The executor's text now
+  maps to those vectors in `respond_ddl_meta`. A mixed statement's
+  failing step reaches the same answer through `SEQ_FAILED_STEP`
+  (`qa/serve-real-altermix.sh` 2 and 4, five cells; the previous binary
+  fails all five).
 - **A WRITE THAT RAISES STOPS THE WHERE'S DRAWS AT ITS ROW.** The engine
   tests and writes row by row. An UPDATE whose NOT NULL fails at the
   second kept row leaves a WHERE's generator at 2 draws, not 3, and one

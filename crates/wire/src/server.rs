@@ -2640,6 +2640,49 @@ fn respond_ddl_meta(
     // "DROP TABLE @1 failed" wrapper the engine adds isc_dsql_command_err
     // (-607, "Invalid command") and a "-Table @1 does not exist" string
     // - four items, not the three the others carry.
+    // A COLUMN OR CONSTRAINT THE TABLE DOES NOT HAVE (measured on 2182):
+    // DYN 176 *column @1 does not exist in table/view @2* (42S22) for a
+    // DROP, a retype, a default and a position, the column QUOTED; a NOT
+    // NULL change spells it BARE; DYN 130 *CONSTRAINT @1 does not exist.*
+    // (42000) for a DROP CONSTRAINT. The executor's text names the miss
+    // ([fire_crab_ods::ddl]: "column X not found[ in table T]",
+    // "constraint X on table T not found"); this server had answered a
+    // bare 42000.
+    {
+        let missing_col = lc.starts_with("column ") && (lc.ends_with(" not found") || lc.contains(" not found in table "));
+        let miss: Option<(&String, i32, String)> = match plan {
+            Plan::AlterTableDrop { table, column }
+            | Plan::AlterColumnType { table, column, .. }
+            | Plan::AlterColumnDefault { table, column, .. }
+            | Plan::AlterColumnPosition { table, column, .. }
+                if missing_col =>
+            {
+                Some((table, 336068784, format!("\"{}\"", column.trim_end())))
+            }
+            Plan::AlterColumnNull { table, column, .. } if missing_col => {
+                Some((table, 336068784, column.trim_end().to_string()))
+            }
+            Plan::AlterTableDropConstraint { table, constraint }
+                if lc.starts_with("constraint ") && lc.ends_with(" not found") =>
+            {
+                Some((table, 336068738, constraint.trim_end().to_string()))
+            }
+            _ => None,
+        };
+        if let Some((table, code, arg)) = miss {
+            let qt = format!("\"PUBLIC\".\"{}\"", table.trim_end());
+            let mut w = W::default();
+            w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(ALTER_TABLE_FAILED).int(2).bytes(qt.as_bytes());
+            w.int(1).int(code).int(2).bytes(arg.as_bytes());
+            if code == 336068784 {
+                w.int(2).bytes(qt.as_bytes());
+            }
+            w.int(0);
+            w.send(s, enc)?;
+            return Ok(true);
+        }
+    }
     // A COLUMN RENAME OR AN IDENTITY OPTION THE ENGINE REFUSES
     // ([fire_crab_ods::ddl::alter_column_rename] /
     // [fire_crab_ods::ddl::alter_column_identity_increment] spell the

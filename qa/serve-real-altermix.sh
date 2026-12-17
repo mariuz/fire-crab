@@ -83,7 +83,8 @@ both "1 constraints only (no new format)" "ALTER TABLE A1 ADD CONSTRAINT U1 UNIQ
 echo "--- 2 a step that fails takes the whole statement back"
 both "2 DROP C then ADD C again" "ALTER TABLE A2 DROP C, ADD C VARCHAR(3); COMMIT; SELECT * FROM A2;" "ID B D C|1 x 20 <null>"
 both "2 ADD NOT NULL over a row: the engine's 22006, nothing added" "ALTER TABLE A2 ADD K INTEGER NOT NULL, DROP D; COMMIT; SELECT * FROM A2; SELECT RDB\$FORMAT FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'A2';" "Cannot make field"
-refused "2 a DROP of a column that is not there" "ALTER TABLE A2 ADD H INTEGER, DROP NOSUCH;"
+both "2 a DROP of a column that is not there: DYN 176 names it" "ALTER TABLE A2 ADD H INTEGER, DROP NOSUCH;" "column \"NOSUCH\" does not exist in table/view"
+both "2 ...a DROP CONSTRAINT of one: DYN 130" "ALTER TABLE A2 ADD H2 INTEGER, DROP CONSTRAINT NOSUCH;" "CONSTRAINT NOSUCH does not exist."
 both "2 ...and H was not added" "COMMIT; SELECT * FROM A2;"
 
 echo "--- 3 a constraint over a column the statement drops: the engine's error, refused here"
@@ -91,6 +92,19 @@ refused "3 ADD CONSTRAINT CHECK over a dropped column" "ALTER TABLE A2 ADD CONST
 refused "3 DROP CONSTRAINT beside a DROP of its column" "ALTER TABLE A2 DROP CONSTRAINT PK_A2, DROP ID;"
 both "3 ...the table as it was" "COMMIT; SELECT * FROM A2; SELECT RDB\$FORMAT FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'A2';"
 both "3 TYPE then rename of one column" "ALTER TABLE A2 ALTER B TYPE VARCHAR(10), ALTER B TO B2; COMMIT; SELECT * FROM A2; SELECT RDB\$FORMAT FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'A2';"
+
+# THE MISSING NAME, BY THE ENGINE'S OWN VECTOR (measured on 2182): DYN
+# 176 quotes the column for a DROP, a retype, a default and a position,
+# and leaves it bare for a NOT NULL change; DYN 130 for a constraint.
+# This server had answered all of them with a bare 42000.
+echo "--- 4 a column or constraint the table does not have"
+both "4 DROP / ALTER TYPE / SET DEFAULT / POSITION of a missing column" "ALTER TABLE A2 DROP NOSUCH;
+ALTER TABLE A2 ALTER NOSUCH TYPE INTEGER;
+ALTER TABLE A2 ALTER NOSUCH SET DEFAULT 1;
+ALTER TABLE A2 ALTER NOSUCH POSITION 1;" "column \"NOSUCH\" does not exist in table/view \"PUBLIC\".\"A2\""
+both "4 SET / DROP NOT NULL of a missing column (named bare)" "ALTER TABLE A2 ALTER NOSUCH SET NOT NULL;
+ALTER TABLE A2 ALTER NOSUCH DROP NOT NULL;" "column NOSUCH does not exist"
+both "4 DROP CONSTRAINT of a missing constraint" "ALTER TABLE A2 DROP CONSTRAINT NOSUCH;" "CONSTRAINT NOSUCH does not exist."
 
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
 ran=$((ran + 1))
@@ -102,8 +116,8 @@ else
     fail=1
 fi
 echo "altermix: $ran cells"
-if [ "$ran" -lt 15 ]; then
-    echo "DIFF only $ran checks ran (expected at least 15) - did one silently skip?"
+if [ "$ran" -lt 19 ]; then
+    echo "DIFF only $ran checks ran (expected at least 19) - did one silently skip?"
     fail=1
 fi
 [ $fail -eq 0 ] && echo PASS || echo FAIL
