@@ -628,10 +628,10 @@ both "...LEFT JOINed from a table, filtered inside" \
 both "...a column list on the joined side, aggregated over the join" \
      "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 4),
         S (K) AS (SELECT N * 2 FROM C) SELECT COUNT(*), SUM(T.ID) FROM TREE T JOIN S ON S.K = T.ID"
-gap "...beside the walk itself in the same FROM" \
+both "...beside the walk itself in the same FROM" \
      "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 3)
       SELECT S.A, C.N FROM (SELECT N AS A FROM C) S JOIN C ON C.N = S.A"
-gap "...two derived tables over the walk" \
+both "...two derived tables over the walk" \
      "WITH RECURSIVE C (N) AS (SELECT 1 FROM RDB\$DATABASE UNION ALL SELECT N + 1 FROM C WHERE N < 4)
       SELECT S.N FROM (SELECT N FROM C) S JOIN (SELECT N FROM C) Q ON Q.N = S.N"
 

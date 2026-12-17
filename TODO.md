@@ -157,12 +157,17 @@ tests that met one:
       indexes for one AND; the compound index that covers the whole predicate is passed over for a
       single-column one; an ORDER BY over a bounded index range sorts where the engine walks in order.
 - [ ] The TRACE service (`isc_action_svc_trace_start`, 33 refused starts, 26 tests on `act.trace`).
-- [ ] A recursive CTE BESIDE another CTE (16 tests' first refusal): only the one-CTE WITH binds its
+- [x] A recursive CTE BESIDE another CTE (16 tests' first refusal): only the one-CTE WITH binds its
       accumulated rows; `plan_over_source` takes a single bound source. PARTLY DONE 2026-12-17: plain
       CTEs that name no CTE but the walk are spliced in as derived tables, a lone derived table over
-      the walk plans inside-out, an unused CTE warns. A joined one too. Left: two derived tables over
-      the walk, or one beside the walk itself (two bound sources), two recursive CTEs, plain CTEs naming
-      each other.
+      the walk plans inside-out, an unused CTE warns. A joined one too. DONE 2026-12-17 for the rest
+      (two derived tables, one beside the walk, two recursive CTEs, a subquery or UNION reading the
+      walk): `plan_walks_literal` respells each walk as a typed literal rowset
+      (`qa/serve-real-walklit.sh`). Left: a walk whose body reads ANOTHER CTE; a UNION over the walk
+      describes `name: ID` where the engine says blank and nullable.
+- [ ] A TOP-LEVEL UNION WHOSE BRANCH RAISES loses the rows before the error: `SELECT N, 10 / (N - 2)
+      FROM (<1, 2>) UNION ALL SELECT 1, 0 ..` sends `1 -10` then 22012 on the engine and the error
+      alone here (the branches are evaluated before the first fetch). A CTE read once streams.
 - [ ] DDL PRIVILEGES ARE RECORDED, NOT HONOURED: `GRANT CREATE TABLE TO U` writes the engine's
       RDB$USER_PRIVILEGES row but not the `SQL$TABLES` security class's ACL (so the ENGINE, opening the
       file, does not honour it) and this server checks no DDL privilege at all. A REVOKE of what was never

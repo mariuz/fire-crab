@@ -63,6 +63,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A RECURSIVE CTE WHERE ITS BOUND ROWS DID NOT REACH.** Two recursive
+  CTEs, two derived tables over one walk, a derived table beside the walk
+  itself, a scalar, IN or EXISTS subquery reading it, a UNION with it,
+  and a plain CTE over it read in an IN list now answer. Before, the
+  walk's rows bound only the one FROM they were planned for. Each walk is
+  materialised alone, respelled as a typed literal rowset in walk order
+  and the statement planned again (`plan_walks_literal`). A column read
+  straight through keeps the walk's describe. The plan is not cached
+  because it read rows (`qa/serve-real-walklit.sh`, new, 10 cells plus
+  gfix; the previous binary refuses all ten; two `recursive` cells
+  promoted).
 - **A CHARACTER SET OR COLLATION THAT IS NOT THERE, AND A NAMED INLINE
   NOT NULL.** A CREATE TABLE, ALTER TABLE ADD or CREATE DOMAIN over an
   unknown CHARACTER SET, a COLLATE on a type that is no text, or a

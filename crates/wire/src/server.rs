@@ -69856,6 +69856,148 @@ fn union_scale_value(v: Value, scale: i32) -> Value {
     }
 }
 
+thread_local! {
+    /// Set while [plan_walks_literal] materialises one walk, so the walk's
+    /// own statement plans on the ordinary path and never falls back.
+    static WALK_LITERALIZING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// THE SHAPES THE BOUND WALK DOES NOT REACH, ANSWERED OVER ITS ROWS. The
+/// accumulated rows of a recursive CTE bind only the FROM they are
+/// planned for, so a second recursive CTE, a subquery reading the walk,
+/// two derived tables over it, or a UNION beside it were refused. Each
+/// self-referencing CTE is walked ALONE here (`WITH RECURSIVE R AS (..)
+/// SELECT * FROM R`, the shape the walk always answers), its rows
+/// respelled as a typed literal rowset (`SELECT CAST(<v> AS <type>) AS
+/// "N" FROM RDB$DATABASE UNION ALL ..`, in walk order), and the whole
+/// statement planned again over plain CTEs. Measured on 2182: `R1, R2`
+/// crossed is 9 rows, `(SELECT COUNT(*) FROM R), MAX(N) FROM R` 4, 4,
+/// `IN (SELECT N FROM R)` and `UNION` over the walk, two derived tables
+/// joined - each the engine's rows, each refused here before.
+///
+/// None (the refusal stands) for a walk whose body reads another CTE,
+/// that does not plan or materialise alone, past 1024 rows, or with a
+/// value this spelling cannot carry exactly (a BLOB, non-ASCII text).
+fn plan_walks_literal(
+    sql: &str,
+    ctes: &[(String, ViewDef)],
+    db: &Option<Database>,
+    params: &mut Vec<Option<Descriptor>>,
+) -> Option<Plan> {
+    if WALK_LITERALIZING.with(|f| f.get()) {
+        return None;
+    }
+    let dbr = db.as_ref()?;
+    let trace = std::env::var("FC_SRV_TRACE").is_ok();
+    let mut out = sql.to_string();
+    let mut any = false;
+    // each walk's columns as the walk itself describes them: a column
+    // read straight through announces the anchor's name, relation and
+    // nullability, not the literal's ([relabel_walk_cols])
+    let mut walk_cols: Vec<(String, Vec<ProjCol>)> = Vec::new();
+    for (name, def) in ctes {
+        let walks = split_recursive_body(&def.source).is_some_and(|(_, rec)| bound_refs(&rec, name) > 0);
+        if !walks {
+            continue;
+        }
+        let body_names = from_names(&def.source);
+        if ctes.iter().any(|(n, _)| n != name && body_names.iter().any(|b| b.eq_ignore_ascii_case(n))) {
+            return None;
+        }
+        let head = if def.cols.is_empty() {
+            render_canon_ref(name)
+        } else {
+            format!("{} ({})", render_canon_ref(name), def.cols.iter().map(|c| render_canon_ref(c)).collect::<Vec<_>>().join(", "))
+        };
+        let sub = format!("WITH RECURSIVE {} AS ({}) SELECT * FROM {}", head, def.source, render_canon_ref(name));
+        let mut sp: Vec<Option<Descriptor>> = Vec::new();
+        WALK_LITERALIZING.with(|f| f.set(true));
+        let planned = plan_query_inner(&sub, db, &mut sp);
+        WALK_LITERALIZING.with(|f| f.set(false));
+        let plan = planned.filter(|p| sp.is_empty() && !matches!(p, Plan::Refused | Plan::RefusedEval(_)))?;
+        let cols = output_cols_of(&plan);
+        let (_, descs) = derived_view(&cols);
+        let rows = branch_rows(&plan, dbr, &[])?;
+        note_plan_read_rows();
+        if rows.len() > 1024 || descs.len() != cols.len() {
+            return None;
+        }
+        walk_cols.push((name.clone(), cols.clone()));
+        let types: Vec<String> = descs.iter().map(desc_type_sql_cs).collect();
+        if types.iter().any(|t| t.contains("BLOB") || t.is_empty()) {
+            return None;
+        }
+        let names: Vec<String> = cols.iter().map(|c| render_canon_ref(&c.name)).collect();
+        let mut branches: Vec<String> = Vec::with_capacity(rows.len().max(1));
+        for row in &rows {
+            if row.len() != cols.len() {
+                return None;
+            }
+            let mut items = Vec::with_capacity(row.len());
+            for ((v, t), n) in row.iter().zip(&types).zip(&names) {
+                if let Value::Text(x) = v {
+                    if !x.is_ascii() {
+                        return None;
+                    }
+                }
+                items.push(format!("CAST({} AS {}) AS {}", psql_literal(v)?, t, n));
+            }
+            branches.push(format!("SELECT {} FROM RDB$DATABASE", items.join(", ")));
+        }
+        if rows.is_empty() {
+            let items: Vec<String> = types.iter().zip(&names).map(|(t, n)| format!("CAST(NULL AS {}) AS {}", t, n)).collect();
+            branches.push(format!("SELECT {} FROM RDB$DATABASE WHERE 1 = 0", items.join(", ")));
+        }
+        if out.matches(def.source.as_str()).count() != 1 {
+            return None;
+        }
+        out = out.replacen(def.source.as_str(), &branches.join(" UNION ALL "), 1);
+        any = true;
+        if trace {
+            eprintln!("[srv] plan: recursive CTE {} respelled as {} literal rows", name, rows.len());
+        }
+    }
+    if !any {
+        return None;
+    }
+    WALK_LITERALIZING.with(|f| f.set(true));
+    let planned = plan_query_inner(&out, db, params).map(downgrade_rewritten);
+    WALK_LITERALIZING.with(|f| f.set(false));
+    let mut plan = planned.filter(|p| !matches!(p, Plan::Refused))?;
+    relabel_walk_cols(&mut plan, &walk_cols);
+    Some(plan)
+}
+
+/// A final query's column read straight from a respelled walk
+/// ([plan_walks_literal]) takes the walk's own describe - its symbolic
+/// name, relation and nullability (measured: `SELECT ID, (SELECT COUNT(*)
+/// FROM R) ..` over a walk anchored on S1.ID is `name: ID`, `table: S1`,
+/// Nullable on the engine).
+fn relabel_walk_cols(plan: &mut Plan, walks: &[(String, Vec<ProjCol>)]) {
+    let cols = match plan {
+        Plan::Project { cols, .. }
+        | Plan::Join { cols, .. }
+        | Plan::JoinGroup { cols, .. }
+        | Plan::Group { cols, .. }
+        | Plan::Derived { cols, .. } => cols,
+        _ => return,
+    };
+    for c in cols.iter_mut() {
+        if c.expr.is_some() {
+            continue;
+        }
+        let Some(ra) = c.rel_alias.as_deref() else { continue };
+        let Some((_, wc)) = walks.iter().find(|(n, _)| n.eq_ignore_ascii_case(ra)) else { continue };
+        // the literal's column announces a blank symbolic name: the
+        // column is then matched by its own name
+        let f = c.fname.as_deref().filter(|f| !f.is_empty()).unwrap_or(&c.name);
+        let Some(w) = wc.iter().find(|w| w.name.eq_ignore_ascii_case(f)) else { continue };
+        c.fname = w.fname.clone();
+        c.relation = w.relation.clone();
+        c.sql_type = (c.sql_type & !1) | (w.sql_type & 1);
+    }
+}
+
 fn plan_query_inner(
     sql: &str,
     db: &Option<Database>,
@@ -70219,7 +70361,12 @@ fn plan_query_inner_at_body(
                     *u && split_recursive_body(&def.source).is_some_and(|(_, rec)| bound_refs(&rec, n) > 0)
                 })
             {
-                return Some({ if trace { eprintln!("[srv] recursive CTE refused: a self-referencing CTE beside another CTE"); } Plan::Refused });
+                {
+                        if let Some(p) = plan_walks_literal(sql, &ctes, db, params) {
+                            return Some(p);
+                        }
+                        return Some({ if trace { eprintln!("[srv] recursive CTE refused: a self-referencing CTE beside another CTE"); } Plan::Refused });
+                    }
             }
             if recursive && self_referencing {
                 if ctes.len() != 1 {
@@ -70421,7 +70568,12 @@ fn plan_query_inner_at_body(
                 let named = |t: &str| from_names(t).iter().filter(|n| n.eq_ignore_ascii_case(name)).count();
                 let in_from = split_query(&main).map_or(usize::MAX, |(_, t, ..)| named(&format!("SELECT 1 FROM {}", t)));
                 if named(&main) > in_from {
-                    return Some({ if trace { eprintln!("[srv] recursive CTE refused: a subquery of the final query reads it"); } Plan::Refused });
+                    {
+                        if let Some(p) = plan_walks_literal(sql, &ctes, db, params) {
+                            return Some(p);
+                        }
+                        return Some({ if trace { eprintln!("[srv] recursive CTE refused: a subquery of the final query reads it"); } Plan::Refused });
+                    }
                 }
                 // FIRST/SKIP/DISTINCT on the final query are peeled off,
                 // the query planned over the accumulated rows, and the
@@ -70597,12 +70749,22 @@ fn plan_query_inner_at_body(
                         total > top
                     });
                     if unreached {
+                        {
+                        if let Some(p) = plan_walks_literal(sql, &ctes, db, params) {
+                            return Some(p);
+                        }
                         return Some({ if trace { eprintln!("[srv] recursive CTE refused: the walk is read inside a joined derived table"); } Plan::Refused });
+                    }
                     }
                     plan_over_source(&final_sql, name, &cols, BoundSrc::Rows(acc), db, params, Some(name))
                 };
                 let Some(plan) = plan else {
-                    return Some({ if trace { eprintln!("[srv] recursive CTE refused: the final query does not plan over the accumulated rows"); } Plan::Refused });
+                    {
+                        if let Some(p) = plan_walks_literal(sql, &ctes, db, params) {
+                            return Some(p);
+                        }
+                        return Some({ if trace { eprintln!("[srv] recursive CTE refused: the final query does not plan over the accumulated rows"); } Plan::Refused });
+                    }
                 };
                 if !distinct && skip == 0 && take.is_none() {
                     return Some(plan);
