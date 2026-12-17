@@ -121,6 +121,9 @@ pub struct ColumnDef {
     /// when the caller does not know (nothing else on the column is
     /// inline, so nothing can be ordered against it).
     pub not_null_at: usize,
+    /// a column-level `CONSTRAINT <name> NOT NULL`: the NOT NULL row's
+    /// name, in place of a drawn INTEG_<n>
+    pub not_null_name: Option<String>,
     /// a column `DEFAULT <literal>`, if any: the source text
     /// (`DEFAULT 0`) and its value BLR
     pub default: Option<ColumnDefault>,
@@ -1903,7 +1906,10 @@ pub fn alter_table_add_columns(
     // IDENTITY column's is not one (measured: `add id2 integer generated
     // by default as identity not null` writes NULL_FLAG 1 and no row)
     if col.not_null && col.identity.is_none() {
-        let cname = next_integ_name(file, page_size)?;
+        let cname = match &col.not_null_name {
+            Some(n) => n.clone(),
+            None => next_integ_name(file, page_size)?,
+        };
         sys_row_by_name(file, page_size, "RDB$RELATION_CONSTRAINTS", &[
             ("RDB$CONSTRAINT_NAME", SysVal::S(&cname)),
             ("RDB$CONSTRAINT_TYPE", SysVal::S("NOT NULL")),
@@ -5762,7 +5768,7 @@ pub fn create_table(
         match step {
             ConstraintStep::NotNull(i) => {
                 let c = &cols[i];
-                let cname = match restore_not_null_name(&c.name) {
+                let cname = match restore_not_null_name(&c.name).or_else(|| c.not_null_name.clone()) {
                     Some(n) => n,
                     None => next_integ_name(file, page_size)?,
                 };
@@ -16357,6 +16363,7 @@ mod tests {
             not_null: at.is_some(),
             not_null_constraint: at.is_some(),
             not_null_at: at.unwrap_or(0),
+            not_null_name: None,
             default: None,
             domain: None,
             identity: None,

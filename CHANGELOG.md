@@ -63,6 +63,16 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **A CHARACTER SET OR COLLATION THAT IS NOT THERE, AND A NAMED INLINE
+  NOT NULL.** A CREATE TABLE, ALTER TABLE ADD or CREATE DOMAIN over an
+  unknown CHARACTER SET, a COLLATE on a type that is no text, or a
+  collation not of the column's set now answers the engine's -204
+  vectors (HY004 / 22021) inside the verb's wrapper. A failed CREATE
+  TABLE leaves spent what the columns before it drew. An introducer
+  naming no set is the engine's -504 (2C000). `A INTEGER CONSTRAINT N1
+  NOT NULL` (CREATE TABLE and ALTER TABLE ADD) names the NOT NULL row,
+  where it was refused before (`qa/serve-real-ddlcharset.sh`, new, 10
+  cells plus gfix; the previous binary differs in eight).
 - **A DOMAIN THAT DOES NOT EXIST, AND A DOMAIN BUILT ON NO DATA TYPE.**
   A column over an unknown domain (CREATE TABLE, ALTER TABLE ADD, ALTER
   .. TYPE) and a CAST to one now answer the engine's -607 *Specified

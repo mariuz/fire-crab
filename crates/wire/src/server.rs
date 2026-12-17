@@ -8623,6 +8623,7 @@ fn restore_column_def(
         not_null: c.not_null,
         not_null_constraint: c.not_null,
         not_null_at: 0,
+        not_null_name: None,
         default: c.default.as_ref().map(|(blr, src)| {
             let mut src = src.clone();
             if src.last() == Some(&0) {
@@ -24740,6 +24741,228 @@ fn check_source_fields<'a>(source: &str, cols: impl Iterator<Item = &'a str>) ->
     out
 }
 
+/// A COLUMN OR DOMAIN DEFINITION NAMING A CHARACTER SET OR COLLATION THAT
+/// IS NOT THERE - the engine's -204 vectors for a DDL statement this
+/// server's planners refused (measured on 2182):
+///   * `CHARACTER SET <no set>` - *Data type unknown* / *CHARACTER SET @1
+///     is not defined* (HY004);
+///   * `COLLATE` on a type that is no text - *Data type unknown* /
+///     *Invalid use of CHARACTER SET or COLLATE* (HY004);
+///   * `COLLATE <not the set's>` - *COLLATION @1 for CHARACTER SET @2 is
+///     not defined* (22021), the set the column's own or the database's,
+///     the collation `SYSTEM` when it is a built-in of another set.
+/// CREATE TABLE and ALTER TABLE ADD wrap it in *unsuccessful metadata
+/// update* / *<VERB> @1 failed*; CREATE DOMAIN in *CREATE DOMAIN @1
+/// failed* alone. The first offending column answers.
+fn ddl_charset_plan(sql: &str, db: &Database) -> Option<(Plan, Vec<Descriptor>)> {
+    let s = sql.trim().trim_end_matches(';').trim();
+    let up = mask_literals(&s.to_ascii_uppercase());
+    let words: Vec<&str> = up.split_whitespace().collect();
+    let qn = |n: &str| format!("\"PUBLIC\".\"{}\"", n.trim_matches('"'));
+    // (items, wrapper verb, object, under no_meta_update)
+    let (items, verb, object, meta): (Vec<&str>, i32, String, bool) = match words.as_slice() {
+        ["CREATE", "TABLE", name, ..] => {
+            let open = up.find('(')?;
+            let close = matching_paren(up.as_bytes(), open)?;
+            (split_top_level_commas(&s[open + 1..close]), 336397286, qn(name), true)
+        }
+        ["ALTER", "TABLE", name, "ADD", ..] => {
+            if !db.columns(name.trim_matches('"')).iter().any(|_| true) {
+                return None;
+            }
+            let at = find_word(&up, "ADD", 0)? + 3;
+            let mut def = s[at..].trim();
+            if def.len() >= 6 && def[..6].eq_ignore_ascii_case("COLUMN") && def[6..].starts_with(char::is_whitespace) {
+                def = def[6..].trim();
+            }
+            if split_top_level_commas(def).len() != 1 {
+                return None;
+            }
+            (vec![def], ALTER_TABLE_FAILED, qn(name), true)
+        }
+        ["CREATE", "DOMAIN", name, ..] => {
+            let at = find_word(&up, "DOMAIN", 0)? + 6;
+            let rest = s[at..].trim();
+            let (n, tail) = rest.split_once(char::is_whitespace)?;
+            let tail = tail.trim();
+            let tail = if tail.len() > 2 && tail[..2].eq_ignore_ascii_case("AS") && tail[2..].starts_with(char::is_whitespace) {
+                tail[2..].trim()
+            } else {
+                tail
+            };
+            let _ = name;
+            return ddl_def_charset_error(&format!("{n} {tail}"), db).map(|inner| {
+                let mut v = vec![StatusItem::Gds(336397277), StatusItem::Str(qn(&n.to_ascii_uppercase()))];
+                v.extend(inner);
+                (Plan::RefusedEval(EvalErr::Status(v)), Vec::new())
+            });
+        }
+        _ => return None,
+    };
+    for (i, item) in items.iter().enumerate() {
+        let first = item.trim().split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+        if matches!(first.as_str(), "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK" | "") {
+            continue;
+        }
+        let Some(inner) = ddl_def_charset_error(item, db) else { continue };
+        let inner = EvalErr::Status(inner);
+        if verb == 336397286 {
+            // CREATE TABLE fails AT the column, the ones before it stored
+            // with their inline constraints named (measured: `A INTEGER
+            // NOT NULL, B INTEGER COLLATE X` leaves a domain and INTEG_<n>
+            // spent, a first column nothing) ([CreatePrefix])
+            let name = words[2].trim_matches('"').to_string();
+            let burn = (i > 0)
+                .then(|| plan_create_table(&format!("CREATE TABLE {} ({})", words[2], items[..i].join(",")), Some(db)))
+                .flatten()
+                .and_then(|(p, _)| match p {
+                    Plan::CreateTable { cols, constraints, fks, relation_type, .. } => {
+                        create_prefix(&cols, &constraints, &fks, cols.len(), None, relation_type)
+                    }
+                    _ => None,
+                });
+            return Some((Plan::CreateTableRefused { name, inner, burn }, Vec::new()));
+        }
+        let e = if meta { EvalErr::DdlFailed { verb, object, inner: Box::new(inner) } } else { inner };
+        return Some((Plan::RefusedEval(e), Vec::new()));
+    }
+    None
+}
+
+/// One `<name> <type> ..` definition's charset / collation fault, as the
+/// status items after the wrapper ([ddl_charset_refusal]).
+fn ddl_def_charset_error(def: &str, db: &Database) -> Option<Vec<StatusItem>> {
+    let up = mask_literals(&def.to_ascii_uppercase());
+    // the type's own words: up to a clause that is no part of it
+    let mut toks: Vec<String> = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for ch in up.chars().skip_while(|c| c.is_whitespace()) {
+        match ch {
+            '(' => { depth += 1; cur.push(ch); }
+            ')' => { depth -= 1; cur.push(ch); }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() { toks.push(std::mem::take(&mut cur)); }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() { toks.push(cur); }
+    if toks.len() < 2 || toks[0].starts_with('"') {
+        return None;
+    }
+    let stop = ["DEFAULT", "NOT", "NULL", "CHECK", "CONSTRAINT", "PRIMARY", "UNIQUE", "REFERENCES", "COMPUTED", "GENERATED", "AS"];
+    let ty: Vec<&str> = toks[1..].iter().map(|t| t.as_str()).take_while(|t| !stop.contains(t)).collect();
+    let head = ty.first()?.split('(').next().unwrap_or("");
+    let text = matches!(head, "CHAR" | "CHARACTER" | "VARCHAR" | "NCHAR" | "NATIONAL" | "BLOB");
+    let numeric = matches!(
+        head,
+        "SMALLINT" | "INTEGER" | "INT" | "BIGINT" | "INT128" | "FLOAT" | "DOUBLE" | "REAL" | "DECIMAL" | "NUMERIC"
+            | "DECFLOAT" | "DATE" | "TIME" | "TIMESTAMP" | "BOOLEAN"
+    );
+    let datatype = |last: StatusItem, arg: Option<String>| {
+        let mut v = vec![
+            StatusItem::Gds(GDS_DSQL_ERROR),
+            StatusItem::Gds(GDS_SQLERR),
+            StatusItem::Num(-204),
+            StatusItem::Gds(GDS_DSQL_DATATYPE_ERR),
+            last,
+        ];
+        if let Some(a) = arg {
+            v.push(StatusItem::Str(a));
+        }
+        v
+    };
+    let pos = |w: &str| ty.iter().position(|t| *t == w);
+    let mut cs: Option<u8> = None;
+    if let Some(i) = ty.windows(2).position(|p| p == ["CHARACTER", "SET"]) {
+        let name = ty.get(i + 2)?;
+        if name.starts_with('"') || !text {
+            return None;
+        }
+        match engine_charset_id(name) {
+            Some(id) => cs = Some(id),
+            None => {
+                return Some(datatype(StatusItem::Gds(GDS_CHARSET_NOT_FOUND), Some(format!("\"PUBLIC\".\"{name}\""))));
+            }
+        }
+    }
+    let k = pos("COLLATE")?;
+    let coll = ty.get(k + 1)?;
+    if coll.starts_with('"') {
+        return None;
+    }
+    if numeric {
+        return Some(datatype(StatusItem::Gds(GDS_COLLATION_REQUIRES_TEXT), None));
+    }
+    if !text || head == "BLOB" {
+        return None;
+    }
+    let image = db.bytes();
+    let cs = cs.unwrap_or_else(|| db_default_charset(&image, db.page_size));
+    let cs_name = charset_id_name(cs)?;
+    let schema = match fire_crab_ods::ddl::collation_lookup(&image, db.page_size, coll) {
+        Some((other, _, sys)) if other != cs as i64 => if sys { "SYSTEM" } else { "PUBLIC" },
+        Some(_) => return None,
+        None => "PUBLIC",
+    };
+    Some(vec![
+        StatusItem::Gds(GDS_DSQL_ERROR),
+        StatusItem::Gds(GDS_SQLERR),
+        StatusItem::Num(-204),
+        StatusItem::Gds(GDS_COLLATION_NOT_FOUND),
+        StatusItem::Str(format!("\"{schema}\".\"{coll}\"")),
+        StatusItem::Str(format!("\"SYSTEM\".\"{cs_name}\"")),
+    ])
+}
+
+/// The first introducer (`_<set> '..'`, `_<set> x'..'`) outside quotes
+/// and comments whose set is no character set the engine has - its name,
+/// folded. A bare word cannot start with `_`, so the word is one.
+fn unknown_introducer(sql: &str) -> Option<String> {
+    if !sql.contains('_') {
+        return None;
+    }
+    let b = sql.as_bytes();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'-' && b.get(i + 1) == Some(&b'-') {
+            i = sql[i..].find('\n').map_or(b.len(), |n| i + n);
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i = sql[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2);
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            i = quoted_span_end(b, i);
+            continue;
+        }
+        if c == b'_' && (i == 0 || !is_ident(b[i - 1])) {
+            let mut e = i + 1;
+            while e < b.len() && is_ident(b[e]) {
+                e += 1;
+            }
+            let mut k = e;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let lit = b.get(k) == Some(&b'\'')
+                || (matches!(b.get(k), Some(b'x' | b'X')) && b.get(k + 1) == Some(&b'\''));
+            let name = sql[i + 1..e].to_ascii_uppercase();
+            if lit && !name.is_empty() && engine_charset_id(&name).is_none() {
+                return Some(name);
+            }
+            i = e;
+            continue;
+        }
+        i += sql[i..].chars().next().map_or(1, |ch| ch.len_utf8());
+    }
+    None
+}
+
 /// The first `CAST(<x> AS <name>)` / `CAST(<x> AS TYPE OF <name>)` whose
 /// target is no built-in type and no domain of the database - its name,
 /// canonical. Quoted names and `TYPE OF COLUMN` are left to the planner.
@@ -25515,6 +25738,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     // trailing column constraints, stripped off the end in any order
     let mut key: Option<(String, bool)> = None;
     let mut not_null = false;
+    let mut nn_name: Option<String> = None;
     loop {
         let t = ty.trim_end();
         let (rest, primary) = if let Some(r) = t.strip_suffix("PRIMARY KEY") {
@@ -25524,6 +25748,19 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
         } else if let Some(r) = t.strip_suffix("NOT NULL") {
             not_null = true;
             ty = r.trim_end().to_string();
+            // ...named: `CONSTRAINT <name> NOT NULL` is the constraint
+            // row's name (measured on 2182: `A INTEGER CONSTRAINT N1 NOT
+            // NULL` writes N1, no INTEG_<n> drawn). It was refused.
+            if let Some(sp) = ty.rfind(char::is_whitespace) {
+                let cand = ty[sp + 1..].to_string();
+                let before = ty[..sp].trim_end();
+                if let Some(pre) = before.strip_suffix("CONSTRAINT") {
+                    if pre.is_empty() || pre.ends_with(char::is_whitespace) {
+                        nn_name = Some(canon_ident(&cand)?);
+                        ty = pre.trim_end().to_string();
+                    }
+                }
+            }
             continue;
         } else {
             break;
@@ -25611,6 +25848,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             // constraint row
             not_null_constraint: not_null,
             not_null_at: 0,
+            not_null_name: nn_name.clone(),
             default: None,
             domain: None,
             identity: None,
@@ -25635,6 +25873,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             not_null,
             not_null_constraint: not_null,
             not_null_at: 0,
+            not_null_name: nn_name.clone(),
             default: None,
             domain: None,
             identity: None,
@@ -25719,6 +25958,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             not_null,
             not_null_constraint: not_null,
             not_null_at: 0,
+            not_null_name: nn_name.clone(),
             default: None,
             domain: None,
             identity: None,
@@ -25794,6 +26034,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
                 not_null,
                 not_null_constraint: not_null,
                 not_null_at: 0,
+                not_null_name: nn_name.clone(),
                 default: None,
                 domain: None,
                 identity: None,
@@ -25858,6 +26099,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
                 not_null,
                 not_null_constraint: not_null,
                 not_null_at: 0,
+                not_null_name: nn_name.clone(),
                 default: None,
                 domain: Some(dom),
                 identity: None,
@@ -25879,6 +26121,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             not_null,
             not_null_constraint: not_null,
             not_null_at: 0,
+            not_null_name: nn_name.clone(),
             default: None,
             domain: Some(dom.to_string()),
             identity: None,
@@ -26061,6 +26304,7 @@ fn numeric_col(
         not_null,
         not_null_constraint: not_null,
         not_null_at: 0,
+        not_null_name: None,
         default: None,
         domain: None,
         identity: None,
@@ -31890,6 +32134,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                 not_null: false,
                 not_null_constraint: false,
                 not_null_at: 0,
+                not_null_name: None,
                 default: None,
                 domain: None,
                 identity: None,
@@ -34451,6 +34696,7 @@ fn projcol_to_coldef(c: &ProjCol, name: &str) -> Option<fire_crab_ods::ddl::Colu
         not_null: false,
         not_null_constraint: false,
         not_null_at: 0,
+        not_null_name: None,
         default: None,
         domain: None,
         identity: None,
@@ -37298,6 +37544,7 @@ fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
             not_null: false,
             not_null_constraint: false,
             not_null_at: 0,
+            not_null_name: None,
             default: None,
             domain: None,
             identity: None,
@@ -60457,6 +60704,20 @@ fn plan_query_outer(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>)
         // -607 *Specified domain or source column @1 does not exist*
         // (measured on 2182: `CAST(1 AS NOSUCHDOM)` and `CAST(1 AS TYPE
         // OF NOSUCHDOM)`, 42000)
+        // ...and an introducer naming no character set is -504 *CHARACTER
+        // SET @1 is not defined* (2C000, measured: `SELECT _NOSUCHCS 'a'`)
+        if let Some(cs) = unknown_introducer(sql) {
+            return (
+                Plan::RefusedEval(EvalErr::Status(vec![
+                    StatusItem::Gds(GDS_DSQL_ERROR),
+                    StatusItem::Gds(GDS_SQLERR),
+                    StatusItem::Num(-504),
+                    StatusItem::Gds(GDS_CHARSET_NOT_FOUND),
+                    StatusItem::Str(format!("\"PUBLIC\".\"{}\"", cs)),
+                ])),
+                Vec::new(),
+            );
+        }
         if let Some(dom) = unknown_cast_domain(sql, dbr) {
             return (
                 Plan::RefusedEval(EvalErr::Status(vec![
@@ -146090,6 +146351,10 @@ fn after_auth(
                         .or_else(|| plan_alter_column_rename(&stmt_sql))
                         .or_else(|| plan_alter_column_identity(&stmt_sql))
                         .or_else(|| plan_alter_sequence(&stmt_sql))
+                        // last: a statement every planner refused that
+                        // names a character set or collation that is not
+                        // there answers the engine's own vector
+                        .or_else(|| database.as_ref().and_then(|d| ddl_charset_plan(&stmt_sql, d)))
                         // one shape for every branch: the loop adopts an
                         // Rc, whether it came from a planner or a cache
                         .map(|(p, ps)| (std::rc::Rc::new(p), std::rc::Rc::new(ps)));
@@ -155564,6 +155829,7 @@ mod tests {
             not_null: false,
             not_null_constraint: false,
             not_null_at: 0,
+            not_null_name: None,
             default: None,
             domain: None,
             identity: None,
