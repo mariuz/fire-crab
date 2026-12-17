@@ -52609,7 +52609,7 @@ fn parse_lateral_from(table_s: &str) -> Option<(&str, String, String, String, bo
 /// respelled to its column, an unqualified one must name a column the
 /// wrapper has. An aggregate without GROUP BY comes here too (`SELECT
 /// COUNT(*), MAX(X.N) FROM .. LATERAL ..`). Declined where the statement
-/// carries a `?` or the lateral reads a procedure.
+/// carries a `?`.
 #[allow(clippy::too_many_arguments)]
 fn lateral_group_wrap(
     proj_s: &str,
@@ -52632,22 +52632,9 @@ fn lateral_group_wrap(
     if outer_cols.is_empty() {
         return None;
     }
-    // a lateral over a PROCEDURE is run per row with the session
-    // ([materialise_lateral_procs]), which a LATERAL nested in a derived
-    // table does not reach: declined, never described and then failed
-    {
-        let rel = resolve_relation(&dbr.bytes(), dbr.page_size, &bref.table)?;
-        let descs: Vec<Descriptor> = relation_formats(&dbr.bytes(), dbr.page_size, rel)
-            .into_iter()
-            .max_by_key(|(n, _)| *n)
-            .map(|(_, d)| d)
-            .unwrap_or_default();
-        let null_sub = subst_lateral(&sub, &outer_alias, &outer_cols, &descs, None)?;
-        let mut ip: Vec<Option<Descriptor>> = Vec::new();
-        if plan_has_procselect(&plan_query_inner(&null_sub, db_all, &mut ip)?) {
-            return None;
-        }
-    }
+    // a lateral over a PROCEDURE nested here is run per row with the
+    // session at the fetch ([materialise_nested_lateral_procs])
+    let _ = &sub;
     let star = match where_s {
         Some(w) => format!("SELECT * FROM {} WHERE {}", table_s, w),
         None => format!("SELECT * FROM {}", table_s),
@@ -68314,6 +68301,80 @@ fn materialise_lateral_procs(
     let rows: Vec<Vec<Value>> = rows.iter().map(|v| cols.iter().map(|c| c.value_of(v)).collect()).collect::<Result<_, _>>().ok()?;
     let cols: Vec<ProjCol> = cols.iter().enumerate().map(|(i, c)| ProjCol { field_id: i, expr: None, ..c.clone() }).collect();
     Some(Plan::Rows { cols, rows })
+}
+
+/// [materialise_lateral_procs] for a LATERAL over a procedure NESTED in
+/// the plan - under a derived table, FIRST / SKIP / DISTINCT, or a
+/// grouping's source (`SELECT S.ID, SUM(G.K) FROM S1 S JOIN GEN(S.ID) G
+/// ON .. GROUP BY S.ID`, [lateral_group_wrap]): the per-row call needs
+/// the session, which the generic walk ([materialise_laterals]) has not.
+/// None where no such LATERAL was found (the plan is kept as it was).
+fn materialise_nested_lateral_procs(
+    plan: &Plan,
+    database: &mut Option<Database>,
+    ctx: &SessionCtx,
+    args: &[WireParam],
+) -> Option<Plan> {
+    fn src(s: &RowSource, database: &mut Option<Database>, ctx: &SessionCtx, args: &[WireParam]) -> Option<RowSource> {
+        match s {
+            RowSource::PlanRows(p) => {
+                let m = materialise_lateral_procs(p, database, ctx, args)
+                    .or_else(|| materialise_nested_lateral_procs(p, database, ctx, args))?;
+                Some(match m {
+                    Plan::Rows { rows, .. } if matches!(&**p, Plan::Lateral { .. }) => RowSource::Rows(rows),
+                    other => RowSource::PlanRows(std::rc::Rc::new(other)),
+                })
+            }
+            RowSource::Filter { input, pred } => {
+                Some(RowSource::Filter { input: Box::new(src(input, database, ctx, args)?), pred: pred.clone() })
+            }
+            RowSource::Sort { input, keys, rec } => Some(RowSource::Sort {
+                input: Box::new(src(input, database, ctx, args)?),
+                keys: keys.clone(),
+                rec: rec.clone(),
+            }),
+            _ => None,
+        }
+    }
+    let inner_of = |inner: &Plan, database: &mut Option<Database>| -> Option<Plan> {
+        materialise_lateral_procs(inner, database, ctx, args)
+            .or_else(|| materialise_nested_lateral_procs(inner, database, ctx, args))
+    };
+    match plan {
+        Plan::Derived { inner, cols, filter, windows, win_base, order_by, tie } => Some(Plan::Derived {
+            inner: Box::new(inner_of(inner, database)?),
+            cols: cols.clone(),
+            filter: filter.clone(),
+            windows: windows.clone(),
+            win_base: *win_base,
+            order_by: order_by.clone(),
+            tie: tie.clone(),
+        }),
+        Plan::Modified { inner, cols, distinct, skip, take } => Some(Plan::Modified {
+            inner: Box::new(inner_of(inner, database)?),
+            cols: cols.clone(),
+            distinct: *distinct,
+            skip: *skip,
+            take: *take,
+        }),
+        Plan::JoinGroup { base, .. } => {
+            let nb = src(base, database, ctx, args)?;
+            let mut out = plan.clone();
+            if let Plan::JoinGroup { base, .. } = &mut out {
+                *base = nb;
+            }
+            Some(out)
+        }
+        Plan::Join { base, .. } => {
+            let nb = src(base, database, ctx, args)?;
+            let mut out = plan.clone();
+            if let Plan::Join { base, .. } = &mut out {
+                *base = nb;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 fn materialise_laterals(
@@ -149833,6 +149894,11 @@ fn after_auth(
                 if want > 0 && matches!(&*plan, Plan::Lateral { .. }) {
                     let ctx = SessionCtx { user, attach_id };
                     if let Some(m) = materialise_lateral_procs(&plan, &mut database, &ctx, &bound_args) {
+                        plan = std::rc::Rc::new(m);
+                    }
+                } else if want > 0 && !matches!(&*plan, Plan::Rows { .. }) {
+                    let ctx = SessionCtx { user, attach_id };
+                    if let Some(m) = materialise_nested_lateral_procs(&plan, &mut database, &ctx, &bound_args) {
                         plan = std::rc::Rc::new(m);
                     }
                 }

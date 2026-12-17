@@ -63,6 +63,13 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   RECURSIVE only after WITH (Token unknown at the word, column measured).
   The verdict now names a whole word token, not its first character
   (`qa/serve-real-parsetok.sh` 4).
+- **GROUPING, FIRST, DISTINCT OR A DERIVED TABLE OVER A LATERAL PROCEDURE
+  CALL.** `SELECT S.ID, SUM(G.K) FROM S1 S JOIN GEN(S.ID) G ON 1 = 1
+  GROUP BY S.ID`, `FIRST 2 .. FROM S1 S, GEN(S.ID) G` and the like now
+  answer as on the engine. At the fetch, a LATERAL nested under the
+  plan has its per-row call run with the session
+  (`materialise_nested_lateral_procs`); before, these were refused
+  (`qa/serve-real-procjoin.sh` 4).
 - **GROUP BY, HAVING OR AN AGGREGATE OVER A LATERAL.** `SELECT A.ID,
   COUNT(*) FROM T A, LATERAL (..) X GROUP BY A.ID` answers as on the
   engine, values and describe. It is planned as the grouping over a

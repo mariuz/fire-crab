@@ -14,8 +14,9 @@
 # A call taking a preceding stream's column (`S1 S JOIN GEN(S.ID) G`) is
 # an implicit LATERAL on the engine: respelled as one here
 # ([splice_lateral_call]) and run per outer row with the session
-# ([materialise_lateral_procs]) - section 3. GROUP BY and FIRST over it
-# stay refused (section 4), never answered wrong.
+# ([materialise_lateral_procs]) - section 3; grouped, FIRST, DISTINCT
+# and inside a derived table too, the nested LATERAL run with the
+# session at the fetch ([materialise_nested_lateral_procs]) - section 4.
 #
 # Twin databases from one fixture; every script runs on both and the
 # isql output must match. Then the engine's gfix reads the fc file.
@@ -101,9 +102,13 @@ SELECT S.ID, G.K FROM S1 S LEFT JOIN GEN(S.ID - 1) G ON 1 = 1 ORDER BY 1, 2;" "1
 both "3 an ON naming both sides, a text column" "SELECT S.ID, G.K FROM S1 S JOIN GEN(S.ID) G ON G.K = S.ID - 1 WHERE S.ID > 1 ORDER BY 1;
 SELECT S.V, G.R FROM S1 S, GEN(S.ID) G WHERE G.K = 1 ORDER BY 1;" "z r1"
 
-echo "--- 4 RECORDED: answered on the engine, refused here (the LATERAL planner's own limits)"
-refused "4 GROUP BY over the lateral call" "SELECT S.ID, SUM(G.K) FROM S1 S JOIN GEN(S.ID) G ON 1 = 1 GROUP BY S.ID ORDER BY 1;"
-refused "4 FIRST over it" "SELECT FIRST 2 S.ID, G.K FROM S1 S, GEN(S.ID) G ORDER BY 2 DESC, 1;"
+echo "--- 4 grouping, FIRST, DISTINCT and a derived table over the lateral call"
+both "4 GROUP BY, an aggregate alone, a LEFT join grouped" "SELECT S.ID, SUM(G.K) FROM S1 S JOIN GEN(S.ID) G ON 1 = 1 GROUP BY S.ID ORDER BY 1;
+SELECT COUNT(*), MAX(G.R) FROM S1 S, GEN(S.ID) G;
+SELECT S.V, COUNT(G.K) FROM S1 S LEFT JOIN GEN(S.ID - 1) G ON G.K = 1 GROUP BY S.V ORDER BY 1;" "9 45"
+both "4 FIRST, DISTINCT, a derived table" "SELECT FIRST 2 S.ID, G.K FROM S1 S, GEN(S.ID) G ORDER BY 2 DESC, 1;
+SELECT DISTINCT G.R FROM S1 S, GEN(S.ID) G WHERE G.K < 3 ORDER BY 1;
+SELECT X.ID, X.K FROM (SELECT S.ID, G.K FROM S1 S, GEN(S.ID) G) X WHERE X.K = X.ID ORDER BY 1;" "9 9"
 
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
 ran=$((ran + 1))
