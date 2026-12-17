@@ -37,8 +37,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         (`DEFAULT 'abc'` on an INTEGER is NOT one: the engine creates the table too.)
   - [ ] a leaked generator and an extra NOT NULL row on an identity PK; an unnamed constraint's `INTEG_n` after
         a FAILED unnamed `ADD UNIQUE` (the engine draws the number anyway: INTEG_14 there, 13 here); a constraint
-        name that already exists answers a bare 42000 where the engine answers 23000 naming
-        `RDB$RELATION_CONSTRAINTS`' key;
+        name that already exists is the engine's 42S11 / 23000 (2026-12-17, `qa/serve-real-conname.sh`);
   - [ ] UTF8's default collation pads on the engine, trims here; the codepage hole is STORED here (22018 there);
   - [x] DECFLOAT: the minus of a negated zero literal - `CAST(-0 AS DECFLOAT(16))` is -0 (the engine stores `-0`
         as a double literal carrying its text) - `qa/serve-real-negzero.sh` (2026-12-16). GROUP BY a NaN raises

@@ -75,6 +75,14 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   every loop, so a WHILE after a FOR SELECT stored `blr_label 2` / `blr_leave
   2`. The stored bytes differed; what ran did not. `qa/serve-real-bodyforms.sh`
   cell 4 (four shapes, a labelled LEAVE across nested loops included).
+- **A CONSTRAINT NAME THAT IS TAKEN IS REFUSED WITH THE ENGINE'S REASON.**
+  A PRIMARY KEY / UNIQUE constraint named like an existing index answered
+  a bare 42000 under ALTER TABLE and, under CREATE TABLE, *Table @1
+  already exists* - naming the table it was creating. It is the engine's
+  *Index @2 already exists* (DYN 251, 42S11) under the statement's own
+  wrapper now; a CHECK named like an existing constraint is the 23000 on
+  RDB$RELATION_CONSTRAINTS' key (`RDB$INDEX_69`, the schema and the name).
+  `qa/serve-real-conname.sh` (4 cells; the previous binary differs in 3).
 
 ## 2026-12-16 — the transaction's own id
 

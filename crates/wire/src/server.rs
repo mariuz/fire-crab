@@ -3248,6 +3248,50 @@ fn respond_ddl_meta(
         w.send(s, enc)?;
         return Ok(true);
     }
+    // A CONSTRAINT NAMED LIKE AN INDEX THAT EXISTS (measured on 2182): a
+    // PRIMARY KEY / UNIQUE / FOREIGN KEY constraint makes an index of its
+    // own name, so `ALTER TABLE B ADD CONSTRAINT PK_A ..` beside A's PK_A
+    // and `CREATE TABLE C (.., CONSTRAINT PK_A ..)` are "unsuccessful
+    // metadata update / <ALTER|CREATE> TABLE @1 failed / Index @2 already
+    // exists" (DYN 251, 42S11). The uniform duplicate arm below named the
+    // TABLE there (`Table "C" already exists`), and an ALTER went bare.
+    if let Some(ix) = err_text.strip_prefix("index ").and_then(|r| r.strip_suffix(" already exists")) {
+        let verb = match plan {
+            Plan::CreateTable { name, .. } => Some((336397286, format!("\"PUBLIC\".\"{}\"", name.trim_end()))),
+            _ => alter_table_target(plan).map(|t| (ALTER_TABLE_FAILED, q(t))),
+        };
+        if let Some((failed, qt)) = verb {
+            let qi = format!("\"PUBLIC\".\"{}\"", ix.trim().trim_matches('"'));
+            let mut w = W::default();
+            w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+            w.int(1).int(GDS_NO_META_UPDATE)
+                .int(1).int(failed).int(2).bytes(qt.as_bytes())
+                .int(1).int(336068859).int(2).bytes(qi.as_bytes()) // isc_dyn_dup_index
+                .int(0);
+            w.send(s, enc)?;
+            return Ok(true);
+        }
+    }
+    // ...and a CHECK constraint named like one that exists takes no index
+    // of its own: its catalog row collides with the other's on
+    // RDB$RELATION_CONSTRAINTS' unique key (RDB$INDEX_69 - schema, name),
+    // the engine's 23000 under the ALTER TABLE wrapper (measured on 2182)
+    if let (true, Plan::AlterTableAddCheck { table, check }) = (lc == "duplicate key in unique index", plan) {
+        if !check.name.is_empty() {
+            let key = format!("(\"RDB$SCHEMA_NAME\" = 'PUBLIC', \"RDB$CONSTRAINT_NAME\" = '{}')", check.name.trim());
+            let mut w = W::default();
+            w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+            w.int(1).int(GDS_NO_META_UPDATE)
+                .int(1).int(ALTER_TABLE_FAILED).int(2).bytes(q(table).as_bytes())
+                .int(1).int(GDS_UNIQUE_KEY_VIOLATION)
+                .int(2).bytes(b"\"RDB$INDEX_69\"")
+                .int(2).bytes(b"\"SYSTEM\".\"RDB$RELATION_CONSTRAINTS\"")
+                .int(1).int(GDS_IDX_KEY_VALUE).int(2).bytes(key.as_bytes())
+                .int(0);
+            w.send(s, enc)?;
+            return Ok(true);
+        }
+    }
     // (verb-failed code, qualified name, reason code, reason-carries-name)
     let relation_verb = verb_of(plan);
     let parts: Option<(i32, String, i32, bool)> = if let (true, Some((f, qn))) =
