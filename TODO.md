@@ -150,11 +150,14 @@ tests that met one:
 - [x] The deaths under `core_5488_running_sttm_test.py` and `gh_8661_test.py` were memory after all: a join
       collected before its COUNT, a BLR request's whole product (2026-12-18, `qa/serve-real-joinmem.sh`).
 - [x] `SET STATEMENT TIMEOUT` (2026-12-18, `qa/serve-real-stmttimeout.sh`). Left: a lock wait does not poll it
-      (`gh_6802`); `SET SESSION IDLE TIMEOUT` and the config's StatementTimeout.
+      (`gh_6802`); the config's StatementTimeout and ConnectionIdleTimeout.
       `core_5488` still fails: its second half is an `EXECUTE STATEMENT .. ON EXTERNAL`.
 - [ ] `SELECT COUNT(*) + :N FROM T INTO :N` in a body refuses (an aggregate beside a variable).
 - [x] `ALTER SESSION RESET` (2026-12-18, `qa/serve-real-sessionreset.sh`). Left: a temporary table's rows stay
       while another attachment is on the file; an ON CONNECT trigger that raises does not shut the attachment.
+- [x] `SET SESSION IDLE TIMEOUT`, `SET ROLE`, the attach's role (2026-12-18, `qa/serve-real-sessionset.sh`). Left:
+      a role's PRIVILEGES are not consulted, MON$IDLE_TIMER is NULL; `SET DECFLOAT TRAPS TO INEXACT / UNDERFLOW`;
+      `SET BIND OF DECFLOAT TO SMALLINT`.
 - [ ] `DECFLOAT(16) / INTEGER` answers 16 digits, the engine 34; `SET BIND OF DECFLOAT TO VARCHAR` refuses;
       MON$ISOLATION_MODE of READ COMMITTED is 2 here, 4 (read consistency) on the engine.
 - [ ] `DELETE FROM MON$ATTACHMENTS` takes a WHERE over MON$ATTACHMENT_ID alone (`.. AND MON$SYSTEM_FLAG = 0` refuses).

@@ -16,6 +16,20 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-18 — roles of a session, the idle timeout
+
+- **A SESSION HAS A ROLE** (Converted). The role an attach named was
+  ignored and CURRENT_ROLE answered NONE always. It is taken when granted
+  to the user or to PUBLIC, and dropped otherwise, as the engine does;
+  `SET ROLE` and `SET TRUSTED ROLE` with the engine's 0P000 refusals;
+  CURRENT_ROLE in queries, defaults and bodies, MON$ROLE. What the role
+  may DO is not consulted yet (`qa/serve-real-sessionset.sh`).
+- **`SET SESSION IDLE TIMEOUT`** (Converted). The attachment ends when its
+  time is up: its transactions roll back then and their locks go, and the
+  client's next call is told `Idle timeout expired`.
+- **A SHUT-DOWN ATTACHMENT'S COMMIT IS REFUSED** (Bug). One deleted from
+  MON$ATTACHMENTS, or under a forced shutdown, could still commit.
+
 ## 2026-12-18 — SET STATEMENT TIMEOUT
 
 - **A STATEMENT PAST ITS TIME IS CANCELLED** (Converted). `SET STATEMENT
@@ -27,8 +41,7 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   ends in the engine's HY008 pair and is undone. STATEMENT_TIMEOUT of the
   SYSTEM context and MON$ATTACHMENTS name it. Not polled: a wait for a lock.
   No WHEN block answers it, and the rows a body suspended before it are
-  delivered first. `SET SESSION IDLE TIMEOUT` still refuses, as nothing
-  would enforce it (`qa/serve-real-stmttimeout.sh`).
+  delivered first (`qa/serve-real-stmttimeout.sh`).
 - **`ALTER SESSION RESET`** (Converted): the transaction rolled back, with
   the engine's warning when it had written, and one with the same options
   in its place; context variables, time zone, DECFLOAT settings, SET BIND

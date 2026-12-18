@@ -8,8 +8,6 @@
 # HY008, with the limit that said so as the second line. The statement is
 # undone and the session goes on.
 #
-# SET SESSION IDLE TIMEOUT still refuses here: nothing would enforce it.
-#
 # Twin databases from one fixture; every script runs on both and the
 # isql output must match. Then the engine's gfix reads the fc file.
 #

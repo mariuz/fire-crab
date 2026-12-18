@@ -1631,6 +1631,8 @@ const GDS_ATT_SHUTDOWN: i32 = 335544856;
 const GDS_ATT_SHUT_DB_DOWN: i32 = 335545132;
 /// `isc_att_shut_killed` - "Killed by database administrator."
 const GDS_ATT_SHUT_KILLED: i32 = 335545130;
+/// "Idle timeout expired."
+const GDS_ATT_SHUT_IDLE: i32 = 335545131;
 
 /// `isc_db_corrupt` - "database file appears corrupt (@1)": the head of
 /// the vector a verify attach fails with when the file's TRANSACTION
@@ -5074,6 +5076,9 @@ impl Database {
     fn kick_reason(&self) -> Option<i32> {
         if self.kicked() {
             return Some(GDS_ATT_SHUT_DB_DOWN);
+        }
+        if SESSION_INFO.with(|s| s.borrow().idled_out) {
+            return Some(GDS_ATT_SHUT_IDLE);
         }
         let me = session_info().attach_id?;
         self.attachments
@@ -9673,12 +9678,12 @@ fn mon_attachment_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Vec<
             put("MON$STATE", Value::Int(1));
             put("MON$ATTACHMENT_NAME", Value::Text(a.name.clone()));
             put("MON$USER", Value::Text(a.user.clone()));
-            put("MON$ROLE", Value::Text("NONE".into()));
+            put("MON$ROLE", Value::Text(a.session.role.clone().unwrap_or_else(|| NO_ROLE.into())));
             put("MON$CHARACTER_SET_ID", Value::Int(a.charset as i64));
             put("MON$GARBAGE_COLLECTION", Value::Int(1));
             put("MON$SYSTEM_FLAG", Value::Int(0));
             put("MON$STAT_ID", Value::Int(a.id as i64));
-            put("MON$IDLE_TIMEOUT", Value::Int(0));
+            put("MON$IDLE_TIMEOUT", Value::Int(a.session.idle_timeout as i64));
             put("MON$STATEMENT_TIMEOUT", Value::Int(a.session.stmt_timeout as i64));
             put("MON$WIRE_COMPRESSED", Value::Bool(a.session.compressed));
             put("MON$WIRE_ENCRYPTED", Value::Bool(a.encrypted));
@@ -12136,6 +12141,10 @@ AlterDomainRename {
     /// `SET STATEMENT TIMEOUT <n> [HOUR | MINUTE | SECOND | MILLISECOND]`,
     /// in milliseconds; 0 takes the limit away ([SessionInfo]).
     SetStatementTimeout(u32),
+    /// `SET SESSION IDLE TIMEOUT <n> [HOUR | MINUTE | SECOND]`, in seconds
+    SetIdleTimeout(u32),
+    /// `SET ROLE <name>`; `None` is `SET TRUSTED ROLE`
+    SetRole(Option<String>),
     /// `ALTER SESSION RESET` ([reset_session])
     SessionReset,
 }
@@ -17909,8 +17918,7 @@ enum DefaultVal {
     /// `DEFAULT USER` / `CURRENT_USER` (blr_user_name) - the
     /// attachment's validated login, upper-cased as the engine stores it
     User,
-    /// `DEFAULT CURRENT_ROLE` - 'NONE' (this server accepts no roles,
-    /// exactly what the engine stores for a role-less attachment)
+    /// `DEFAULT CURRENT_ROLE` ([current_role])
     Role,
     /// `DEFAULT CURRENT_CONNECTION` (blr_internal_info 1) - the
     /// attachment id
@@ -19521,7 +19529,7 @@ fn default_as_value(d: &DefaultVal, ctx: &SessionCtx) -> Option<Value> {
             Value::Timestamp(d, t)
         }
         DefaultVal::User => Value::Text(ctx.user.to_ascii_uppercase()),
-        DefaultVal::Role => Value::Text("NONE".into()),
+        DefaultVal::Role => Value::Text(current_role()),
         DefaultVal::Connection => Value::Int(ctx.attach_id as i64),
         DefaultVal::Transaction => return None,
     })
@@ -19658,7 +19666,7 @@ fn default_wire_param(d: &DefaultVal, ctx: &SessionCtx) -> Option<WireParam> {
             WireParam::Timestamp(d, t)
         }
         DefaultVal::User => WireParam::Text(ctx.user.to_ascii_uppercase()),
-        DefaultVal::Role => WireParam::Text("NONE".into()),
+        DefaultVal::Role => WireParam::Text(current_role()),
         DefaultVal::Connection => WireParam::Int(ctx.attach_id as i64, 0),
         DefaultVal::Transaction => return None,
     })
@@ -38998,6 +39006,112 @@ fn bind_describe(sql_type: i32, sub_type: i32, scale: i32, length: i32) -> Optio
     })
 }
 
+/// `SET SESSION IDLE TIMEOUT` and the two `SET .. ROLE` statements.
+fn plan_set_session(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let text = sql.trim().trim_end_matches(';').trim();
+    let up = text.to_ascii_uppercase();
+    let w: Vec<&str> = up.split_whitespace().collect();
+    let plan = match w[..] {
+        ["SET", "SESSION", "IDLE", "TIMEOUT", n, ref unit @ ..] => {
+            let unit = match unit {
+                ["SECOND"] => 1,
+                // (minutes when no unit is written - measured)
+                [] | ["MINUTE"] => 60,
+                ["HOUR"] => 3600,
+                _ => return None,
+            };
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Plan::SetIdleTimeout((n.parse::<i32>().ok()? as u32).wrapping_mul(unit))
+        }
+        ["SET", "TRUSTED", "ROLE"] => Plan::SetRole(None),
+        ["SET", "ROLE", first, ..] => {
+            let at = up.find("ROLE")? + "ROLE".len();
+            let name = text[at..].trim();
+            if first.starts_with('"') {
+                let inner = name.strip_prefix('"')?.strip_suffix('"')?;
+                if inner.is_empty() || inner.replace("\"\"", "").contains('"') {
+                    return None;
+                }
+                Plan::SetRole(Some(inner.replace("\"\"", "\"")))
+            } else if w.len() == 3 && first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$') {
+                Plan::SetRole(Some(first.to_string()))
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some((plan, Vec::new()))
+}
+
+/// May this user take the role (SCL_role_granted)? It exists, and is
+/// granted to the user or to PUBLIC - nobody is exempt, SYSDBA and the
+/// role's owner included (measured). NONE is everybody's.
+fn role_granted(db: &Database, user: &str, role: &str) -> bool {
+    role == NO_ROLE
+        || (catalog_has(db, "RDB$ROLES", &[("RDB$ROLE_NAME", Some(role))])
+            && [user, "PUBLIC"].iter().any(|u| {
+                catalog_has(
+                    db,
+                    "RDB$USER_PRIVILEGES",
+                    &[("RDB$USER", Some(u)), ("RDB$PRIVILEGE", Some("M")), ("RDB$RELATION_NAME", Some(role))],
+                )
+            }))
+}
+
+const NO_ROLE: &str = "NONE";
+
+/// `CURRENT_ROLE`: the role the attachment asked for, or SET ROLE since.
+fn current_role() -> String {
+    SESSION_INFO.with(|s| s.borrow().role.clone()).unwrap_or_else(|| NO_ROLE.into())
+}
+
+/// `isc_dpb_sql_role_name` (60), as a name: upper-cased unless quoted.
+fn parse_dpb_role(dpb: &[u8]) -> Option<String> {
+    if dpb.first() != Some(&1) {
+        return None;
+    }
+    let mut i = 1;
+    while i + 1 < dpb.len() {
+        let end = i + 2 + dpb[i + 1] as usize;
+        let data = dpb.get(i + 2..end)?;
+        if dpb[i] == 60 {
+            let t = String::from_utf8_lossy(data).trim().to_string();
+            let name = match t.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+                Some(q) => q.replace("\"\"", "\""),
+                None => t.to_uppercase(),
+            };
+            return (!name.is_empty()).then_some(name);
+        }
+        i = end;
+    }
+    None
+}
+
+/// Has the client been silent for `seconds`? Waits for its next packet
+/// that long at most. Nothing is read: a packet that comes is left whole
+/// for the op loop, and one already read ahead is an answer by itself.
+fn idle_expired(s: &TcpStream, seconds: u32) -> bool {
+    let ahead = RIN.with(|r| {
+        let (buf, at) = &*r.borrow();
+        buf.len() > *at
+    }) || ZIN.with(|z| z.borrow().as_ref().is_some_and(|i| !i.out.is_empty()));
+    if seconds == 0 || ahead || s.set_read_timeout(Some(std::time::Duration::from_secs(seconds as u64))).is_err() {
+        return false;
+    }
+    let expired = loop {
+        match s.peek(&mut [0u8; 1]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => break matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+            Ok(_) => break false,
+        }
+    };
+    let _ = s.set_read_timeout(None);
+    expired
+}
+
 fn plan_session_reset(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let up = sql.trim().trim_end_matches(';').to_ascii_uppercase();
     up.split_whitespace().eq(["ALTER", "SESSION", "RESET"]).then(|| (Plan::SessionReset, Vec::new()))
@@ -39011,8 +39125,7 @@ fn plan_session_reset(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
 ///
 /// What is put back is what this server lets a session change: the time
 /// zone, the DECFLOAT traps and rounding, the SET BIND rules, the timeout,
-/// the context variables, the rows of the temporary tables. (It has no
-/// SET ROLE.)
+/// the context variables, the role, the rows of the temporary tables.
 fn reset_session(database: &mut Option<Database>, ctx: &SessionCtx) -> Result<bool, EvalErr> {
     let Some(db) = database.as_ref() else { return Err(EvalErr::Unsupported) };
     let had_tx = db.cur_handle != 0;
@@ -39047,7 +39160,11 @@ fn reset_session(database: &mut Option<Database>, ctx: &SessionCtx) -> Result<bo
         c.0.clear();
         c.1.clear();
     });
-    set_statement_timeout(database, ctx, 0);
+    set_session(database, ctx, |s| {
+        s.stmt_timeout = 0;
+        s.idle_timeout = 0;
+        s.role = s.init_role.clone();
+    });
     if let Some(db) = database.as_mut() {
         // (with another attachment on the file the rows cannot be told
         // apart, as at a detach: they stay)
@@ -39091,22 +39208,20 @@ fn respond_session_reset(
     }
 }
 
-/// The attachment's statement timeout, here and where MON$ATTACHMENTS
-/// reads it.
-fn set_statement_timeout(database: &Option<Database>, ctx: &SessionCtx, ms: u32) {
-    SESSION_INFO.with(|s| s.borrow_mut().stmt_timeout = ms);
+/// Change the session's settings, here and where MON$ATTACHMENTS reads
+/// them.
+fn set_session(database: &Option<Database>, ctx: &SessionCtx, change: impl Fn(&mut SessionInfo)) {
+    SESSION_INFO.with(|s| change(&mut s.borrow_mut()));
     if let Some(db) = database.as_ref() {
         let mut reg = db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = reg.iter_mut().find(|a| a.id == ctx.attach_id) {
-            a.session.stmt_timeout = ms;
+            change(&mut a.session);
         }
     }
 }
 
 /// `SET STATEMENT TIMEOUT <n> [<unit>]` (parse.y timepart_ses_stmt_tout):
-/// seconds when no unit is written. `SET SESSION IDLE TIMEOUT` is not
-/// taken: nothing here would end an idle session, and saying yes to it
-/// would be an answer that is not true.
+/// seconds when no unit is written.
 fn plan_set_statement_timeout(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let up = sql.trim().trim_end_matches(';').to_ascii_uppercase();
     let w: Vec<&str> = up.split_whitespace().collect();
@@ -46710,7 +46825,24 @@ fn execute_dml(
         return Ok((0, 0, 0));
     }
     if let Plan::SetStatementTimeout(ms) = plan {
-        set_statement_timeout(database, ctx, *ms);
+        set_session(database, ctx, |s| s.stmt_timeout = *ms);
+        return Ok((0, 0, 0));
+    }
+    if let Plan::SetIdleTimeout(n) = plan {
+        set_session(database, ctx, |s| s.idle_timeout = *n);
+        return Ok((0, 0, 0));
+    }
+    if let Plan::SetRole(role) = plan {
+        let refused = |items| Err(ExecErr::Eval(EvalErr::Status(items)));
+        let Some(role) = role else {
+            // (no session of this server comes with a trusted role)
+            return refused(vec![StatusItem::Gds(335545090)]); // isc_miss_trusted_role
+        };
+        let db = database.as_ref().ok_or("no database attached")?;
+        if !role_granted(db, ctx.user, role) {
+            return refused(vec![StatusItem::Gds(335545091), StatusItem::Str(role.clone())]); // isc_set_invalid_role
+        }
+        set_session(database, ctx, |s| s.role = Some(role.clone()));
         return Ok((0, 0, 0));
     }
     if let Plan::SetDecfloat { traps, round } = plan {
@@ -48367,7 +48499,7 @@ fn execute_dml_collecting_inner(
                         WireParam::Timestamp(dd, tt)
                     }
                     DefaultVal::User => WireParam::Text(ctx.user.to_ascii_uppercase()),
-                    DefaultVal::Role => WireParam::Text("NONE".into()),
+                    DefaultVal::Role => WireParam::Text(current_role()),
                     DefaultVal::Connection => WireParam::Int(ctx.attach_id as i64, 0),
                     // the id the row itself is written under - the
                     // transaction's ([Database::work_copy_with_tx]), as
@@ -86206,6 +86338,8 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::SetDecfloat { .. }
         | Plan::SetBind(_)
         | Plan::SetStatementTimeout(_)
+        | Plan::SetIdleTimeout(_)
+        | Plan::SetRole(_)
         | Plan::SessionReset
         | Plan::SetTimeZoneRefused(_) => build_describe(&[], params, att),
     }
@@ -86234,7 +86368,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         Plan::TxControl { rollback, .. } => if *rollback { 11 } else { 10 },
         // isc_info_sql_stmt_ddl: what the engine reports for EVERY
         // session-management statement (dsql.cpp:887)
-        Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetStatementTimeout(_) | Plan::SessionReset | Plan::SetTimeZoneRefused(_) => 5,
+        Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetStatementTimeout(_) | Plan::SetIdleTimeout(_) | Plan::SetRole(_) | Plan::SessionReset | Plan::SetTimeZoneRefused(_) => 5,
         Plan::Savepoint { .. } => 14,
         Plan::Union { .. }
         | Plan::ProcSelect { .. }
@@ -86341,7 +86475,7 @@ fn stmt_flags_of(plan: &Plan) -> i32 {
     const FLAG_REPEAT_EXECUTE: i32 = 2;
     let ty = stmt_type_of(plan);
     // session management reports the DDL type but is not DDL
-    let session_mgmt = matches!(plan, Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetStatementTimeout(_) | Plan::SessionReset | Plan::SetTimeZoneRefused(_));
+    let session_mgmt = matches!(plan, Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetStatementTimeout(_) | Plan::SetIdleTimeout(_) | Plan::SetRole(_) | Plan::SessionReset | Plan::SetTimeZoneRefused(_));
     if ty == 5 && !session_mgmt {
         return 0;
     }
@@ -90627,6 +90761,8 @@ fn emit_rows_inner(
         | Plan::SetDecfloat { .. }
         | Plan::SetBind(_)
         | Plan::SetStatementTimeout(_)
+        | Plan::SetIdleTimeout(_)
+        | Plan::SetRole(_)
         | Plan::SessionReset
         | Plan::SetTimeZoneRefused(_)
         | Plan::InsertSelect { .. }
@@ -92756,6 +92892,13 @@ struct SessionInfo {
     compressed: bool,
     /// `SET STATEMENT TIMEOUT`, in milliseconds; 0 = none
     stmt_timeout: u32,
+    /// `SET SESSION IDLE TIMEOUT`, in seconds; 0 = none
+    idle_timeout: u32,
+    /// ...and it ran out ([idle_expired])
+    idled_out: bool,
+    /// the role in force, and the one the attach asked for; `None` = NONE
+    role: Option<String>,
+    init_role: Option<String>,
 }
 
 fn session_info() -> SessionInfo {
@@ -113680,7 +113823,7 @@ impl Expr {
             Expr::Double(d) => Value::Double(*d),
             Expr::Bool(b) => Value::Bool(*b),
             Expr::CtxUser => Value::Text(CURRENT_USER_NAME.with(|u| u.borrow().clone())),
-            Expr::CtxRole => Value::Text("NONE".into()),
+            Expr::CtxRole => Value::Text(current_role()),
             Expr::CtxConn => Value::Int(session_info().attach_id.unwrap_or(0) as i64),
             // planned only where an id was published; a plan run where
             // none is refuses rather than answer a number
@@ -116161,7 +116304,7 @@ impl Expr {
                                 "CURRENT_USER" | "EFFECTIVE_USER" => {
                                     Value::Text("SYSDBA".into())
                                 }
-                                "CURRENT_ROLE" => Value::Text("NONE".into()),
+                                "CURRENT_ROLE" => Value::Text(current_role()),
                                 // the DEFAULT transaction's shape (fire-crab
                                 // announces one isolation level; a non-default
                                 // tx would need the tx state threaded to eval -
@@ -116169,7 +116312,7 @@ impl Expr {
                                 "ISOLATION_LEVEL" => Value::Text("SNAPSHOT".into()),
                                 "LOCK_TIMEOUT" => Value::Text("-1".into()),
                                 "READ_ONLY" => Value::Text("FALSE".into()),
-                                "SESSION_IDLE_TIMEOUT" => Value::Text("0".into()),
+                                "SESSION_IDLE_TIMEOUT" => Value::Text(session_info().idle_timeout.to_string()),
                                 "STATEMENT_TIMEOUT" => {
                                     Value::Text(session_info().stmt_timeout.to_string())
                                 }
@@ -129926,9 +130069,8 @@ fn eval_psql_expr(e: &fire_crab_ods::expr::Expr, f: &PsqlFrame) -> Result<Value,
         // trigger, as the number the comparison beside it expects.
         // Outside a trigger there is none, and the reference refuses
         // the context variables: the attachment's user, and its role
-        // (this server attaches every session under NONE)
         E::UserName => Ok(Value::Text(CURRENT_USER_NAME.with(|u| u.borrow().clone()))),
-        E::CurrentRole => Ok(Value::Text("NONE".to_string())),
+        E::CurrentRole => Ok(Value::Text(current_role())),
         E::TriggerAction => match f.trig.as_ref() {
             Some(t) => Ok(Value::Int(t.action as i64)),
             None => Err(PsqlStop::Unsupported),
@@ -130394,6 +130536,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
         .or_else(|| plan_set_bind(text))
         .or_else(|| plan_set_statement_timeout(text))
         .or_else(|| plan_session_reset(text))
+        .or_else(|| plan_set_session(text))
         .or_else(|| plan_set_statistics(text))
         .or_else(|| {
             if ddl_kw {
@@ -137193,7 +137336,7 @@ fn render_exact(raw: i128, scale: i8) -> String {
 fn eval_ctx_default(dv: &DefaultVal, ctx: &SessionCtx) -> Option<Value> {
     Some(match dv {
         DefaultVal::User => Value::Text(ctx.user.to_ascii_uppercase()),
-        DefaultVal::Role => Value::Text("NONE".into()),
+        DefaultVal::Role => Value::Text(current_role()),
         DefaultVal::Connection => Value::Int(ctx.attach_id as i64),
         DefaultVal::CurrentDate => Value::Date(session_now().0),
         DefaultVal::CurrentTime(p) => Value::Time(default_clock_time(*p)),
@@ -147668,6 +147811,9 @@ fn after_auth(
             si.pid = client.0;
             si.process = client.1;
             si.client_version = client.2;
+            // (one the user was not granted is dropped, not refused)
+            si.role = parse_dpb_role(&dpb).filter(|r| role_granted(db, user, r));
+            si.init_role = si.role.clone();
         });
         let row = AttachRow {
             id: attach_id,
@@ -147888,6 +148034,23 @@ fn after_auth(
         //
         // It costs a refcount bump, which is the other reason snapshots
         // stopped being copies.
+        if idle_expired(&s, SESSION_INFO.with(|s| s.borrow().idle_timeout)) {
+            // THE ATTACHMENT ENDS NOW, not at the client's next call: its
+            // transactions roll back and their locks go, and that call is
+            // told why ([Database::kick_reason])
+            if !DISCONNECT_FIRED.with(|f| f.replace(true)) {
+                let _ = fire_db_triggers(&mut database, &SessionCtx { user, attach_id }, DB_TRIG_DISCONNECT);
+            }
+            end_attachment(&mut database);
+            SESSION_INFO.with(|s| {
+                let mut s = s.borrow_mut();
+                s.idle_timeout = 0;
+                s.idled_out = true;
+            });
+            if let Some(db) = database.as_ref() {
+                db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.id != attach_id);
+            }
+        }
         let op = match read_int(&mut s, &mut dec) {
             Ok(o) => o,
             Err(_) => break,
@@ -148488,6 +148651,7 @@ fn after_auth(
                     .or_else(|| plan_set_bind(&stmt_sql))
                     .or_else(|| plan_set_statement_timeout(&stmt_sql))
                     .or_else(|| plan_session_reset(&stmt_sql))
+                    .or_else(|| plan_set_session(&stmt_sql))
                     .or_else(|| plan_set_statistics(&stmt_sql))
                     .map(|(p, ps)| (std::rc::Rc::new(p), std::rc::Rc::new(ps)))
                 {
@@ -149250,6 +149414,8 @@ fn after_auth(
                         | Plan::SetDecfloat { .. }
         | Plan::SetBind(_)
         | Plan::SetStatementTimeout(_)
+        | Plan::SetIdleTimeout(_)
+        | Plan::SetRole(_)
         | Plan::SessionReset
                         | Plan::SetTimeZoneRefused(_)
                 ) {
@@ -151473,6 +151639,12 @@ fn after_auth(
                 let tr = read_int(&mut s, &mut dec)?;
                 let retain = x == OP_COMMIT_RETAINING || x == OP_ROLLBACK_RETAINING;
                 let rollback = x == OP_ROLLBACK || x == OP_ROLLBACK_RETAINING;
+                // a commit of an attachment that was shut down commits
+                // nothing, and must not say it did
+                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()).filter(|_| !rollback) {
+                    respond_kicked(&mut s, &mut enc, why)?;
+                    continue;
+                }
                 if !retain {
                     CTX_VARS.with(|c| c.borrow_mut().1.clear()); // USER_TRANSACTION variables end with it
                 }
