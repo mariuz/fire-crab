@@ -1,8 +1,14 @@
 [package]
 name = "fire-crab-burp"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Backup and restore: the conversion of Firebird's src/burp/ - the gbak file format, written and read, differentially tested in both directions against the engine's own gbak"
 
 [dependencies]
-fire-crab-ods = { path = "../ods" }
-fire-crab-blb = { path = "../blb" }
+fire-crab-ods.workspace = true
+fire-crab-blb.workspace = true

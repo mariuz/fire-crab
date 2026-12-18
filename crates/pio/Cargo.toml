@@ -1,9 +1,12 @@
 [package]
 name = "fire-crab-pio"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Platform I/O: the conversion of Firebird's src/jrd/os/posix/unix.cpp PIO layer - page addressing, page counting, open modes, extension and the file lock - checked against MON$DATABASE, RDB$PAGES and gfix"
 
 [[bin]]

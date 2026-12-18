@@ -1,13 +1,16 @@
 [package]
 name = "fire-crab-exe"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "BLR request execution: the conversion of Firebird's src/jrd/exe.cpp looper and src/jrd/recsrc/ record sources, differentially tested against the engine executing the same stored BLR"
 
 [dependencies]
-fire-crab-ods = { path = "../ods" }
+fire-crab-ods.workspace = true
 
 [[bin]]
 name = "fcexe"

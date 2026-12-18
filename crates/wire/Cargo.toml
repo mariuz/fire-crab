@@ -1,24 +1,27 @@
 [package]
 name = "fire-crab-wire"
-version = "0.1.0"
-description = "Firebird wire-protocol client (fire-crab) - XDR + connect/accept negotiation"
+version.workspace = true
+description = "The fire-crab server and a client: Firebird's wire protocol (src/remote/) in Rust over the converted engine, answering isql, gbak and the Firebird drivers, differentially tested against Firebird 6"
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-fire-crab-ods = { path = "../ods" }
-fire-crab-burp = { path = "../burp" }
-fire-crab-auth = { path = "../auth" }
-fire-crab-svc = { path = "../svc" }
-fire-crab-blb = { path = "../blb" }
-fire-crab-exe = { path = "../exe" }
-fire-crab-opt = { path = "../opt" }
-fire-crab-cch = { path = "../cch" }
-fire-crab-lck = { path = "../lck" }
-fire-crab-evt = { path = "../evt" }
-fire-crab-pio = { path = "../pio" }
-fire-crab-dsql = { path = "../dsql" }
+fire-crab-ods.workspace = true
+fire-crab-burp.workspace = true
+fire-crab-auth.workspace = true
+fire-crab-svc.workspace = true
+fire-crab-blb.workspace = true
+fire-crab-exe.workspace = true
+fire-crab-opt.workspace = true
+fire-crab-cch.workspace = true
+fire-crab-lck.workspace = true
+fire-crab-evt.workspace = true
+fire-crab-pio.workspace = true
+fire-crab-dsql.workspace = true
 
 [[bin]]
 name = "fcwire"

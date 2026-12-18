@@ -1,13 +1,16 @@
 [package]
 name = "fire-crab-blb"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Blob storage: the conversion of Firebird's src/jrd/blb.cpp on-disk addressing (blh, blob pages, three levels), differentially tested in both directions against the live engine"
 
 [dependencies]
-fire-crab-ods = { path = "../ods" }
+fire-crab-ods.workspace = true
 
 [[bin]]
 name = "fcblb"

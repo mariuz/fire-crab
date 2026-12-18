@@ -278,6 +278,15 @@ GSTAT=/opt/firebird/bin/gstat qa/diff-gstat.sh /path/to/*.fdb
 GSTAT=/opt/firebird/bin/gstat bench/compare.sh /path/to/db.fdb
 ```
 
+The released versions are on crates.io too, the server as
+[`fire-crab-wire`](https://crates.io/crates/fire-crab-wire) and the
+inspector as [`fcstat`](https://crates.io/crates/fcstat):
+
+```sh
+cargo install fire-crab-wire fcstat
+fcwire serve 127.0.0.1:3051 SYSDBA masterkey
+```
+
 ## Layout
 
 - `crates/cxx` and `crates/udr` — one engine tested INSIDE the other, in

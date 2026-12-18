@@ -1,9 +1,12 @@
 [package]
 name = "fire-crab-dsql"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "SQL -> BLR: the conversion of Firebird's src/dsql/, differentially tested against RDB$VIEW_BLR"
 
 [[bin]]

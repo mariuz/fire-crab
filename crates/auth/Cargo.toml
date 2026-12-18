@@ -1,13 +1,16 @@
 [package]
 name = "fire-crab-auth"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Authentication: the conversion of Firebird's src/auth/SecureRemotePassword (SRP-6a, both plugin variants) with the from-scratch SHA-1/SHA-256/bignum primitives, differentially tested against the engine's own stored verifiers and a live login"
 
 [dependencies]
-fire-crab-ods = { path = "../ods" }
+fire-crab-ods.workspace = true
 
 [[bin]]
 name = "fcauth"

@@ -1,13 +1,16 @@
 [package]
 name = "fire-crab-opt"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "The optimizer's access-path selection: the conversion of Firebird's src/jrd/optimizer/, differentially tested against the engine's own PLAN output"
 
 [dependencies]
-fire-crab-ods = { path = "../ods" }
+fire-crab-ods.workspace = true
 
 [[bin]]
 name = "fcopt"

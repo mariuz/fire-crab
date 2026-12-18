@@ -1,9 +1,10 @@
 [package]
 name = "fire-crab-hybrid"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+publish = false
 description = "Rust replacing parts of the C++ engine: fire-crab functions under the engine's own symbol names, linked INTO libEngine14.so in place of the C++ ones (qa/hybrid-engine.sh), so the real engine runs on converted code and its whole behaviour is the test"
 
 [lib]
@@ -14,4 +15,4 @@ path = "src/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-fire-crab-ods = { path = "../ods" }
+fire-crab-ods.workspace = true

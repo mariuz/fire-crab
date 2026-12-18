@@ -1,9 +1,12 @@
 [package]
 name = "fire-crab-lck"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "The lock manager: the conversion of Firebird's src/lock/lock.cpp lock table, differentially tested against the live engine's table reservations and pinned against the engine's own source"
 
 [[bin]]

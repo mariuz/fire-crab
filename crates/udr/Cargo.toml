@@ -1,9 +1,10 @@
 [package]
 name = "fire-crab-udr"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+publish = false
 description = "Rust inside the C++ engine: pieces of fire-crab behind a Firebird UDR module (FC_CALL), so the real engine runs them in its own SQL, beside its own code, over its own data"
 
 [lib]
@@ -14,4 +15,4 @@ path = "src/lib.rs"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-fire-crab-ods = { path = "../ods" }
+fire-crab-ods.workspace = true

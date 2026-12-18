@@ -1,13 +1,16 @@
 [package]
 name = "fire-crab-svc"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "The Services manager: the conversion of Firebird's src/jrd/svc.cpp buffer grammars and info responses, differentially tested with the engine's own fbsvcmgr in both directions"
 
 [dependencies]
-fire-crab-auth = { path = "../auth" }
+fire-crab-auth.workspace = true
 
 [[bin]]
 name = "fcsvc"

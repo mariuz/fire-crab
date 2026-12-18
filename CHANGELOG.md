@@ -6,7 +6,7 @@ file groups those increments by day and theme, newest first. A
 **version** is a tag over a verified state of them - the first is
 v0.1.0 (2026-12-16), which takes in every entry below its heading; v0.2.0
 (2026-12-17) takes in those between the two, v0.2.1 (2026-12-18) the fixes
-after it. The full per-increment record is the git
+after it, v0.3.0 (2026-12-18) the session statements and crates.io. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -15,6 +15,31 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.3.0 — 2026-12-18
+
+The entries from here down to v0.2.1: the statements that set up a session,
+and the first version on crates.io. Where it stands, measured on Firebird
+6.0.0.2182:
+
+- **the differential sweep** (`qa/sweep.sh`): 596 gates, 29,476 checks the
+  same as the engine, nothing unexpected; the same 12 gates recorded red.
+  It ran on the commit before this version's, which changes no server code;
+- **the upstream suite** (`qa/upstream-qa.sh` over firebird-qa): 976 of
+  2893 tests pass (33.7%), measured on v0.2.1; this tag's `upstream` run
+  measures this one.
+
+## 2026-12-18 — the crates on crates.io
+
+- **FOURTEEN CRATES CAN BE PUBLISHED**, `cargo install fire-crab-wire` being
+  the server. They take the release's version from now on (they had stayed
+  0.1.0) and ask for exactly that version of each other. `cxx`, `udr` and
+  `hybrid` need a Firebird source tree and this repository's scripts, and
+  are not published. `qa/publish-crates.sh` does it, from the tag.
+- **THE ENGINE-LINKED TESTS WAIT OUT A LOCK** (test only). The engine's
+  flock on a database outlives its detach for as long as a child process of
+  another test, between fork and exec, holds a copy of the descriptor; the
+  next attach then failed with `Database already opened`, once in CI.
 
 ## 2026-12-18 — roles of a session, the idle timeout
 

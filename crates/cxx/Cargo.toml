@@ -1,9 +1,10 @@
 [package]
 name = "fire-crab-cxx"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 repository.workspace = true
+publish = false
 description = "C++ inside the Rust engine: Firebird's own code - the client library's utilities, the embedded engine, and drop-in C++ snippets - linked into Rust tests, so a converted piece is checked against the original in one process"
 build = "build.rs"
 
@@ -17,9 +18,9 @@ path = "src/main.rs"
 
 [dependencies]
 # the registry of Rust pieces: what `fccxx pair` and the tests compare with
-fire-crab-udr = { path = "../udr" }
+fire-crab-udr.workspace = true
 
 [dev-dependencies]
-fire-crab-ods = { path = "../ods" }
-fire-crab-exe = { path = "../exe" }
-fire-crab-dsql = { path = "../dsql" }
+fire-crab-ods.workspace = true
+fire-crab-exe.workspace = true
+fire-crab-dsql.workspace = true

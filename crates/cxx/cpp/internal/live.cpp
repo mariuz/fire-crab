@@ -13,7 +13,9 @@
 #include "../jrd/req.h"
 #include "../jrd/vio_proto.h"
 #include "../jrd/Record.h"
+#include "../common/utils_proto.h"
 #include <cstdlib>
+#include <unistd.h>
 
 using namespace Jrd;
 using namespace Firebird;
@@ -41,9 +43,23 @@ Jrd::JAttachment* fccxx::attach_linked_engine(const std::string& database)
 	dpb.insertString(isc_dpb_user_name, "SYSDBA", 6);
 	dpb.insertString(isc_dpb_lc_ctype, "UTF8", 4);
 	RefPtr<JProvider> prov(REF_NO_INCR, JProvider::getInstance());
-	JAttachment* att = prov->attachDatabase(&st, database.c_str(), dpb.getBufferLength(), dpb.getBuffer());
-	check(st);
-	return att;
+	// The engine takes the file's flock without waiting, and a flock lasts
+	// until the LAST copy of its descriptor is closed. A test on another
+	// thread that starts gfix or isql holds such a copy between its fork and
+	// its exec, so the file just detached is "already opened" for a moment:
+	// that one error is waited out, for two seconds at most.
+	for (int turn = 0; ; ++turn)
+	{
+		JAttachment* att = prov->attachDatabase(&st, database.c_str(), dpb.getBufferLength(), dpb.getBuffer());
+		if (turn >= 200 || !(st->getState() & IStatus::STATE_ERRORS) ||
+			!fb_utils::containsErrorCode(st->getErrors(), isc_already_opened))
+		{
+			check(st);
+			return att;
+		}
+		st->init();
+		usleep(10000);
+	}
 }
 
 fccxx::Live::Live(const std::string& database)
