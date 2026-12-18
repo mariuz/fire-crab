@@ -6,7 +6,8 @@ file groups those increments by day and theme, newest first. A
 **version** is a tag over a verified state of them - the first is
 v0.1.0 (2026-12-16), which takes in every entry below its heading; v0.2.0
 (2026-12-17) takes in those between the two, v0.2.1 (2026-12-18) the fixes
-after it, v0.3.0 (2026-12-18) the session statements and crates.io. The full per-increment record is the git
+after it, v0.3.0 (2026-12-18) the session statements and crates.io, v0.4.0 (2026-12-19)
+privileges. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -15,6 +16,18 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.4.0 — 2026-12-19
+
+Privileges are enforced: users who could do anything before may be refused
+now, and the objects made through earlier versions are all SYSDBA's. Where it
+stands, measured on Firebird 6.0.0.2182:
+
+- **the differential sweep** (`qa/sweep.sh`): 597 gates, 29,526 checks the
+  same as the engine, nothing unexpected; the same 12 gates recorded red;
+- **the upstream suite** (`qa/upstream-qa.sh` over firebird-qa): 999 of 2893
+  tests pass (34.5%) on the development box. Seven others, which
+  pass in CI, fail there on the engine too.
 
 ## 2026-12-18 — privileges
 
