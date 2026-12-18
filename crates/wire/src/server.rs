@@ -1961,8 +1961,13 @@ const ALTER_TABLE_FAILED: i32 = 336397287;
 /// engine's first-updater-wins check guards. CREATE TABLE makes one (no
 /// conflict to find), index DDL takes the index's element, not the
 /// table's (measured: CREATE INDEX beside an uncommitted ALTER succeeds).
+fn catalog_name(name: &str) -> String {
+    name.trim().trim_matches('"').to_ascii_uppercase()
+}
+
 fn ddl_relation_target(plan: &Plan) -> Option<&str> {
     match plan {
+        Plan::SetSqlSecurity { relation: "RDB$RELATIONS", name, .. } => Some(name),
         Plan::DropTable { name } => Some(name),
         Plan::AlterTableAdd { table, .. }
         | Plan::AlterTableAddMany { table, .. }
@@ -2007,7 +2012,12 @@ fn respond_drop_refused(
     on_type: i64,
     n: usize,
 ) -> std::io::Result<()> {
-    let kind = if on_type == 7 { 335544610 } else { 335544815 }; // isc_exception_name / isc_generator_name
+    let kind = match on_type {
+        5 => 335544627,  // isc_proc_name
+        7 => 335544610,  // isc_exception_name
+        15 => 335544816, // isc_udf_name - "Function @1"
+        _ => 335544815,  // isc_generator_name
+    };
     let qn = format!("\"PUBLIC\".\"{}\"", name.trim_end());
     let mut w = W::default();
     w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
@@ -3461,6 +3471,15 @@ fn respond_ddl_meta(
             Plan::AlterTrigger { name, .. } => Some((336397271, q(name), 336068755, true)),
             Plan::DropFunction { name } => Some((336397263, q(name), 336068649, true)), // DROP FUNCTION @1 failed / Function @1 not found
             Plan::AlterFunction { name, .. } => Some((336397261, q(name), 336068649, true)), // ALTER FUNCTION @1 failed / Function @1 not found
+            Plan::AlterPackage { name, .. } => Some((336397291, q(name), 336068864, true)), // ALTER PACKAGE @1 failed / Package @1 not found
+            Plan::DropPackageBody { name } => Some((336397296, q(name), 336068864, true)), // DROP PACKAGE BODY @1 failed
+            Plan::SetSqlSecurity { relation, name, .. } => match *relation {
+                "RDB$PROCEDURES" => Some((336397266, q(name), 336068748, true)),
+                "RDB$FUNCTIONS" => Some((336397261, q(name), 336068649, true)),
+                "RDB$TRIGGERS" => Some((336397271, q(name), 336068755, true)),
+                "RDB$PACKAGES" => Some((336397291, q(name), 336068864, true)),
+                _ => None,
+            },
             _ => None,
         }
     } else {
@@ -11421,6 +11440,9 @@ enum Plan {
     CreateCollation { name: String, charset_id: i64, base: String, pad: bool, ci: bool, ai: bool },
     DropCollation { name: String },
     /// `CREATE PACKAGE <name> AS BEGIN <decls> END` - the header.
+    /// ALTER PACKAGE, and CREATE OR ALTER
+    AlterPackage { name: String, source: String, members: Vec<fire_crab_ods::ddl::PackageMember>, or_create: bool },
+    DropPackageBody { name: String },
     CreatePackage { name: String, source: String, members: Vec<fire_crab_ods::ddl::PackageMember> },
     DropPackage { name: String },
     /// `CREATE PACKAGE BODY <name> AS BEGIN <impls> END`.
@@ -11439,6 +11461,16 @@ enum Plan {
     /// (so a bad definition refuses before anything is dropped, as the engine
     /// does); only a drop this server can perform wraps.
     Recreate(Box<Plan>),
+    /// `SQL SECURITY DEFINER | INVOKER`, or its DROP: the flag on the
+    /// object's catalog row. The last step of the statement that carries
+    /// the clause; `alone` where it is all the statement says.
+    SetSqlSecurity {
+        relation: &'static str,
+        name_column: &'static str,
+        name: String,
+        definer: Option<bool>,
+        alone: bool,
+    },
     /// `CREATE FUNCTION <name> (<args>) RETURNS <type> [DETERMINISTIC] AS <body>`
     CreateFunction {
         name: String,
@@ -20438,6 +20470,8 @@ fn ddl_verb_gds(event: u32) -> Option<i32> {
         DDL_CREATE_ROLE => 1022,
         DDL_DROP_ROLE => 1020,
         DDL_CREATE_PACKAGE => 1002,
+        DDL_ALTER_PACKAGE => 1003,
+        DDL_DROP_PACKAGE_BODY => 1008,
         DDL_DROP_PACKAGE => 1005,
         DDL_CREATE_PACKAGE_BODY => 1007,
         _ => return None,
@@ -21141,6 +21175,7 @@ fn ddl_event_words(verb: &str, obj: &str, third: Option<&str>) -> Option<(u32, u
     if obj == "PACKAGE" && third == Some("BODY") {
         return match verb {
             "CREATE" => Some((DDL_CREATE_PACKAGE_BODY, 3)),
+            "DROP" => Some((DDL_DROP_PACKAGE_BODY, 3)),
             _ => None,
         };
     }
@@ -21176,6 +21211,7 @@ fn ddl_event_words(verb: &str, obj: &str, third: Option<&str>) -> Option<(u32, u
         ("CREATE", "COLLATION") => DDL_CREATE_COLLATION,
         ("DROP", "COLLATION") => DDL_DROP_COLLATION,
         ("CREATE", "PACKAGE") => DDL_CREATE_PACKAGE,
+        ("ALTER", "PACKAGE") => DDL_ALTER_PACKAGE,
         ("DROP", "PACKAGE") => DDL_DROP_PACKAGE,
         ("CREATE", "MAPPING") => DDL_CREATE_MAPPING,
         ("ALTER", "MAPPING") => DDL_ALTER_MAPPING,
@@ -21219,8 +21255,10 @@ const DDL_DROP_SEQUENCE: u32 = 33;
 const DDL_CREATE_COLLATION: u32 = 37;
 const DDL_DROP_COLLATION: u32 = 38;
 const DDL_CREATE_PACKAGE: u32 = 40;
+const DDL_ALTER_PACKAGE: u32 = 41;
 const DDL_DROP_PACKAGE: u32 = 42;
 const DDL_CREATE_PACKAGE_BODY: u32 = 43;
+const DDL_DROP_PACKAGE_BODY: u32 = 44;
 const DDL_CREATE_MAPPING: u32 = 45;
 const DDL_ALTER_MAPPING: u32 = 46;
 const DDL_DROP_MAPPING: u32 = 47;
@@ -21297,6 +21335,16 @@ fn ddl_event_of(plan: &Plan) -> Option<(u32, String, &'static str)> {
             (DDL_CREATE_PACKAGE_BODY, name.clone(), "CREATE PACKAGE BODY")
         }
         P::DropPackage { name, .. } => (DDL_DROP_PACKAGE, name.clone(), "DROP PACKAGE"),
+        P::AlterPackage { name, .. } => (DDL_ALTER_PACKAGE, name.clone(), "ALTER PACKAGE"),
+        P::DropPackageBody { name } => (DDL_DROP_PACKAGE_BODY, name.clone(), "DROP PACKAGE BODY"),
+        P::SetSqlSecurity { relation, name, .. } => match *relation {
+            "RDB$RELATIONS" => (DDL_ALTER_TABLE, name.clone(), "ALTER TABLE"),
+            "RDB$PROCEDURES" => (DDL_ALTER_PROCEDURE, name.clone(), "ALTER PROCEDURE"),
+            "RDB$FUNCTIONS" => (DDL_ALTER_FUNCTION, name.clone(), "ALTER FUNCTION"),
+            "RDB$TRIGGERS" => (DDL_ALTER_TRIGGER, name.clone(), "ALTER TRIGGER"),
+            "RDB$PACKAGES" => (DDL_ALTER_PACKAGE, name.clone(), "ALTER PACKAGE"),
+            _ => return None,
+        },
         P::CreateMapping(m) => (DDL_CREATE_MAPPING, m.name.clone(), "CREATE MAPPING"),
         P::AlterMapping(m) => (DDL_ALTER_MAPPING, m.name.clone(), "ALTER MAPPING"),
         P::DropMapping { name, .. } => (DDL_DROP_MAPPING, name.clone(), "DROP MAPPING"),
@@ -34801,8 +34849,32 @@ fn plan_create_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     Some((Plan::CreatePackage { name, source, members }, Vec::new()))
 }
 
+/// `ALTER PACKAGE`, `CREATE OR ALTER PACKAGE` and the same for a BODY, which
+/// the grammar makes a RECREATE (parse.y replace_package_body_clause).
+fn plan_alter_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let s = sql.trim_start();
+    let up = s.to_ascii_uppercase();
+    let pk = find_word(&up, "PACKAGE", 0)?;
+    let or_create = match up[..pk].split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["ALTER"] => false,
+        ["CREATE", "OR", "ALTER"] => true,
+        _ => return None,
+    };
+    let create = format!("CREATE {}", &s[pk..]);
+    if let Some((body, params)) = plan_create_package_body(&create) {
+        return Some((Plan::Recreate(Box::new(body)), params));
+    }
+    let (Plan::CreatePackage { name, source, members }, params) = plan_create_package(&create)? else { return None };
+    Some((Plan::AlterPackage { name, source, members, or_create }, params))
+}
+
 fn plan_drop_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let toks: Vec<&str> = sql.split_whitespace().collect();
+    if toks.len() == 4
+        && [(0, "DROP"), (1, "PACKAGE"), (2, "BODY")].iter().all(|(i, w)| toks[*i].eq_ignore_ascii_case(w))
+    {
+        return Some((Plan::DropPackageBody { name: unquote_ident(toks[3])? }, Vec::new()));
+    }
     if toks.len() != 3 || !toks[0].eq_ignore_ascii_case("DROP") || !toks[1].eq_ignore_ascii_case("PACKAGE") {
         return None;
     }
@@ -37212,7 +37284,7 @@ fn plan_comment(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     }
     let kind = [
         "TABLE", "VIEW", "COLUMN", "INDEX", "SEQUENCE", "GENERATOR", "EXCEPTION", "ROLE", "DOMAIN",
-        "PROCEDURE", "FUNCTION", "DATABASE", "PACKAGE",
+        "PROCEDURE", "FUNCTION", "TRIGGER", "DATABASE", "PACKAGE",
     ]
     .into_iter()
     .find(|k| find_word(&masked, k, kind_start) == Some(first))?;
@@ -37258,6 +37330,11 @@ fn plan_comment(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             let name = unquote_ident(target_str)?;
             fire_crab_ods::ddl::CommentTarget::Domain(name)
         }
+        "PROCEDURE" | "FUNCTION" if split_qualified(target_str).is_some_and(|(p, _)| !p.eq_ignore_ascii_case("PUBLIC")) => {
+            let (p, n) = split_qualified(target_str)?;
+            fire_crab_ods::ddl::CommentTarget::Member(kind == "FUNCTION", canon_ident(&p)?, canon_ident(&n)?)
+        }
+        "TRIGGER" => fire_crab_ods::ddl::CommentTarget::Trigger(canon_ident(target_str)?),
         "PROCEDURE" => {
             let name = unquote_ident(target_str)?;
             fire_crab_ods::ddl::CommentTarget::Procedure(name)
@@ -47177,6 +47254,8 @@ fn ddl_firing_for(
             | Plan::ViewTrig { .. }
             | Plan::SetGenerator { .. }
             | Plan::Returning { .. }
+            // (the step before it fired the event)
+            | Plan::SetSqlSecurity { alone: false, .. }
     ) {
         return Ok(None);
     }
@@ -47782,6 +47861,18 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::create_package(&mut work, db.page_size, name, source, members)?;
             (0, 0, 0)
         }
+        Plan::AlterPackage { name, source, members, or_create } => {
+            if *or_create && !fire_crab_ods::ddl::package_exists(&work, db.page_size, name) {
+                fire_crab_ods::ddl::create_package(&mut work, db.page_size, name, source, members)?;
+            } else {
+                fire_crab_ods::ddl::alter_package(&mut work, db.page_size, name, source, members)?;
+            }
+            (0, 0, 0)
+        }
+        Plan::DropPackageBody { name } => {
+            fire_crab_ods::ddl::drop_package_body(&mut work, db.page_size, name)?;
+            (0, 0, 0)
+        }
         Plan::DropPackage { name } => {
             fire_crab_ods::ddl::drop_package(&mut work, db.page_size, name)?;
             (0, 0, 0)
@@ -48063,6 +48154,17 @@ fn execute_dml_collecting_inner(
             )?;
             (0, 0, 0)
         }
+        Plan::SetSqlSecurity { relation, name_column, name, definer, .. } => {
+            if !fire_crab_ods::ddl::sys_row_exists(&work, db.page_size, relation, name_column, name) {
+                return Err(match *relation {
+                    "RDB$RELATIONS" => format!("alter table {}: table does not exist", name),
+                    _ => format!("{} not found", name),
+                }
+                .into());
+            }
+            fire_crab_ods::ddl::set_sql_security(&mut work, db.page_size, relation, name_column, name, *definer)?;
+            (0, 0, 0)
+        }
         Plan::RevokeAll { grantees } => {
             fire_crab_ods::ddl::revoke_all_on_all(&mut work, db.page_size, grantees)?;
             (0, 0, 0)
@@ -48223,8 +48325,12 @@ fn execute_dml_collecting_inner(
             match redefine {
                 None => fire_crab_ods::ddl::alter_trigger_attrs(&mut work, db.page_size, name, *inactive, *sequence)?,
                 Some((table, def)) => {
-                    fire_crab_ods::ddl::drop_trigger(&mut work, db.page_size, name)?;
-                    fire_crab_ods::ddl::create_user_trigger(&mut work, db.page_size, plan_trigger_table(table), def)?;
+                    let target = fire_crab_ods::ddl::CommentTarget::Trigger(catalog_name(name));
+                    let page_size = db.page_size;
+                    fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
+                        fire_crab_ods::ddl::drop_trigger(work, page_size, name)?;
+                        fire_crab_ods::ddl::create_user_trigger(work, page_size, plan_trigger_table(table), def)
+                    })?;
                 }
             }
             (0, 0, 0)
@@ -48245,8 +48351,12 @@ fn execute_dml_collecting_inner(
                     if !*explicit_position {
                         d.sequence = seq;
                     }
-                    fire_crab_ods::ddl::drop_trigger(&mut work, db.page_size, &def.name)?;
-                    fire_crab_ods::ddl::create_user_trigger(&mut work, db.page_size, plan_trigger_table(table), &d)?;
+                    let target = fire_crab_ods::ddl::CommentTarget::Trigger(catalog_name(&def.name));
+                    let page_size = db.page_size;
+                    fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
+                        fire_crab_ods::ddl::drop_trigger(work, page_size, &def.name)?;
+                        fire_crab_ods::ddl::create_user_trigger(work, page_size, plan_trigger_table(table), &d)
+                    })?;
                 }
             }
             (0, 0, 0)
@@ -48258,8 +48368,12 @@ fn execute_dml_collecting_inner(
             if blr.is_empty() {
                 return Err("the procedure body is outside this server's surface".into());
             }
-            fire_crab_ods::ddl::drop_procedure(&mut work, db.page_size, name)?;
-            fire_crab_ods::ddl::create_procedure_with_id(&mut work, db.page_size, name, ins, outs, *selectable, source, blr, None, Some(id), false)?;
+            let target = fire_crab_ods::ddl::CommentTarget::Procedure(catalog_name(name));
+            let page_size = db.page_size;
+            fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
+                fire_crab_ods::ddl::drop_procedure(work, page_size, name)?;
+                fire_crab_ods::ddl::create_procedure_with_id(work, page_size, name, ins, outs, *selectable, source, blr, None, Some(id), false)
+            })?;
             // the drop took the old body's dependency rows with it; the
             // new body records its own, as the engine's ALTER does
             // (measured: after ALTER PROCEDURE PA with the same body,
@@ -48270,8 +48384,12 @@ fn execute_dml_collecting_inner(
         Plan::CreateOrAlterProcedure { name, ins, outs, selectable, source, blr } => {
             match fire_crab_ods::ddl::procedure_id(&work, db.page_size, name) {
                 Some(id) => {
-                    fire_crab_ods::ddl::drop_procedure(&mut work, db.page_size, name)?;
-                    fire_crab_ods::ddl::create_procedure_with_id(&mut work, db.page_size, name, ins, outs, *selectable, source, blr, None, Some(id), false)?;
+                    let target = fire_crab_ods::ddl::CommentTarget::Procedure(catalog_name(name));
+                    let page_size = db.page_size;
+                    fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
+                        fire_crab_ods::ddl::drop_procedure(work, page_size, name)?;
+                        fire_crab_ods::ddl::create_procedure_with_id(work, page_size, name, ins, outs, *selectable, source, blr, None, Some(id), false)
+                    })?;
                 }
                 None => fire_crab_ods::ddl::create_procedure(&mut work, db.page_size, name, ins, outs, *selectable, source, blr, None)?,
             }
@@ -48285,15 +48403,23 @@ fn execute_dml_collecting_inner(
             if blr.is_empty() {
                 return Err("the function body is outside this server's surface".into());
             }
-            fire_crab_ods::ddl::drop_function(&mut work, db.page_size, name)?;
-            fire_crab_ods::ddl::restore_carried_function(&mut work, db.page_size, name, args, 0, *deterministic, source, blr, None, None, None, false, Some(id))?;
+            let target = fire_crab_ods::ddl::CommentTarget::Function(catalog_name(name));
+            let page_size = db.page_size;
+            fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
+                fire_crab_ods::ddl::drop_function(work, page_size, name)?;
+                fire_crab_ods::ddl::restore_carried_function(work, page_size, name, args, 0, *deterministic, source, blr, None, None, None, false, Some(id))
+            })?;
             (0, 0, 0)
         }
         Plan::CreateOrAlterFunction { name, args, deterministic, source, blr } => {
             match fire_crab_ods::ddl::function_id_plain(&work, db.page_size, name) {
                 Some(id) => {
-                    fire_crab_ods::ddl::drop_function(&mut work, db.page_size, name)?;
-                    fire_crab_ods::ddl::restore_carried_function(&mut work, db.page_size, name, args, 0, *deterministic, source, blr, None, None, None, false, Some(id))?;
+                    let target = fire_crab_ods::ddl::CommentTarget::Function(catalog_name(name));
+                    let page_size = db.page_size;
+                    fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
+                        fire_crab_ods::ddl::drop_function(work, page_size, name)?;
+                        fire_crab_ods::ddl::restore_carried_function(work, page_size, name, args, 0, *deterministic, source, blr, None, None, None, false, Some(id))
+                    })?;
                 }
                 None => fire_crab_ods::ddl::restore_carried_function(&mut work, db.page_size, name, args, 0, *deterministic, source, blr, None, None, None, false, None)?,
             }
@@ -86373,7 +86499,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::DropIndex { .. }
         | Plan::CreateSequence { .. } | Plan::DropSequence { .. }
         | Plan::CreateException { .. } | Plan::CreateProcedure { .. } | Plan::DropProcedure { .. } | Plan::DropException { .. }
-        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::CreatePackageBody { .. }
+        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
@@ -86506,7 +86632,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::DropIndex { .. }
         | Plan::CreateSequence { .. } | Plan::DropSequence { .. }
         | Plan::CreateException { .. } | Plan::CreateProcedure { .. } | Plan::DropProcedure { .. } | Plan::DropException { .. }
-        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::CreatePackageBody { .. }
+        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
@@ -90862,7 +90988,7 @@ fn emit_rows_inner(
         | Plan::DropIndex { .. }
         | Plan::CreateSequence { .. } | Plan::DropSequence { .. }
         | Plan::CreateException { .. } | Plan::CreateProcedure { .. } | Plan::DropProcedure { .. } | Plan::DropException { .. }
-        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::CreatePackageBody { .. }
+        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
@@ -130552,6 +130678,96 @@ fn immediate_verb(text: &str) -> (bool, bool) {
 /// `isc_dsql_execute_immediate`), so the two share this chain rather
 /// than keeping two lists of what this server can execute - which would
 /// drift, and the direction it would drift is a body silently refusing
+/// A DDL statement that says `SQL SECURITY DEFINER | INVOKER` (parse.y
+/// sql_security_clause and its optional forms), in the header of a routine,
+/// trigger or package, after a table's columns, or as the clause of an
+/// ALTER, which may also DROP it: the statement without the clause, then
+/// the flag ([Plan::SetSqlSecurity]), as one ([Plan::AlterTableSeq]). The
+/// clause is blanked, not cut: an error in what follows keeps its column.
+fn plan_sql_security(sql: &str, database: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let mut at = find_word_depth0(&up, "SQL", 0)?;
+    let second = find_word(&up, "SECURITY", at + 3)?;
+    // the header only: a body has its own words
+    if !up[at + 3..second].trim().is_empty() || find_word_depth0(&up, "AS", 0).is_some_and(|a| a < at) {
+        return None;
+    }
+    let mut end = second + "SECURITY".len();
+    let before = up[..at].trim_end();
+    let word_before = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$').next().unwrap_or("");
+    let toks = user_ddl_tokens(sql)?;
+    let word = |i: usize| toks.get(i).map(|t| t.to_ascii_uppercase()).unwrap_or_default();
+    let (alter, mut k) = match (word(0).as_str(), word(1).as_str(), word(2).as_str()) {
+        ("CREATE", "OR", "ALTER") => (false, 3),
+        ("CREATE", "GLOBAL", "TEMPORARY") | ("RECREATE", "GLOBAL", "TEMPORARY") => (false, 3),
+        ("CREATE" | "RECREATE", ..) => (false, 1),
+        ("ALTER", ..) => (true, 1),
+        _ => return None,
+    };
+    let definer = if word_before == "DROP" {
+        None
+    } else {
+        let rest = up[end..].trim_start();
+        let Some(v) = [("DEFINER", true), ("INVOKER", false)].into_iter().find(|(w, _)| find_word(rest, w, 0) == Some(0)) else {
+            let from = up.len() - rest.len();
+            let len = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$').unwrap_or(rest.len());
+            if len == 0 {
+                return None;
+            }
+            let line = sql[..from].matches('\n').count() + 1;
+            let col = from - sql[..from].rfind('\n').map_or(0, |n| n + 1) + 1;
+            let e = EvalErr::TokenUnknown { line: line as _, col: col as _, token: sql[from..from + len].to_string() };
+            return Some((Plan::RefusedEval(e), Vec::new()));
+        };
+        end = up.len() - rest.len() + v.0.len();
+        Some(v.1)
+    };
+    let (relation, name_column) = match word(k).as_str() {
+        "TABLE" => ("RDB$RELATIONS", "RDB$RELATION_NAME"),
+        "PROCEDURE" => ("RDB$PROCEDURES", "RDB$PROCEDURE_NAME"),
+        "FUNCTION" => ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME"),
+        "TRIGGER" => ("RDB$TRIGGERS", "RDB$TRIGGER_NAME"),
+        "PACKAGE" if word(k + 1) != "BODY" => ("RDB$PACKAGES", "RDB$PACKAGE_NAME"),
+        "DATABASE" if alter => ("RDB$DATABASE", ""),
+        _ => return None,
+    };
+    k += 1;
+    // the word that belongs to the clause
+    let lead = match (relation, word_before) {
+        (_, "DROP") if alter && relation != "RDB$DATABASE" => Some("DROP"),
+        (_, "DROP") => return None,
+        ("RDB$RELATIONS", "ALTER") if alter => Some("ALTER"),
+        ("RDB$RELATIONS", _) if alter => return None,
+        ("RDB$DATABASE", "DEFAULT") => Some("DEFAULT"),
+        ("RDB$DATABASE", _) => return None,
+        _ => None,
+    };
+    if let Some(l) = lead {
+        at = before.len() - l.len();
+    }
+    if lead == Some("DEFAULT") {
+        let t = up[..at].trim_end();
+        at = t.strip_suffix("SET")?.len();
+    }
+    // `, SQL SECURITY ..` among a temporary table's clauses
+    if let Some(t) = up[..at].trim_end().strip_suffix(',') {
+        at = t.len();
+    }
+    let blank: String = sql[at..end].chars().map(|c| if c == '\n' { c } else { ' ' }).collect();
+    let rest = format!("{}{}{}", &sql[..at], blank, &sql[end..]);
+    let name = if name_column.is_empty() { String::new() } else { canon_ident(toks.get(k)?)? };
+    let alone = alter && user_ddl_tokens(&rest)?.len() == k + (!name_column.is_empty()) as usize;
+    let flag = Plan::SetSqlSecurity { relation, name_column, name: name.clone(), definer, alone };
+    if alone {
+        return Some((flag, Vec::new()));
+    }
+    let (plan, params) = plan_immediate(&rest, database)?;
+    if matches!(plan, Plan::Refused | Plan::RefusedEval(_) | Plan::CreateTableRefused { .. }) {
+        return Some((plan, params));
+    }
+    Some((Plan::AlterTableSeq { table: name, steps: vec![plan, flag] }, params))
+}
+
 /// `RECREATE <kind> <rest>` plans the equivalent `CREATE <kind> <rest>` and
 /// wraps it: at execute the existing object is dropped (if present) then the
 /// CREATE runs. Only the kinds this server can DROP wrap; anything else keeps
@@ -130570,7 +130786,9 @@ fn plan_recreate(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descript
         .or_else(|| plan_create_exception(&create_sql))
         .or_else(|| plan_create_sequence(&create_sql))
         .or_else(|| plan_create_function(&create_sql, db))
-        .or_else(|| plan_create_trigger(&create_sql, db))?;
+        .or_else(|| plan_create_trigger(&create_sql, db))
+        .or_else(|| plan_create_package_body(&create_sql))
+        .or_else(|| plan_create_package(&create_sql))?;
     // a CREATE VIEW the engine refuses at execute is served UNWRAPPED, so
     // nothing is dropped: the statement fails as a whole and the old view
     // stays (measured), under the RECREATE VIEW verb
@@ -130592,6 +130810,8 @@ fn recreate_drop_plan(create: &Plan) -> Option<Plan> {
         Plan::CreateSequence { name, .. } => Plan::DropSequence { name: name.clone() },
         Plan::CreateFunction { name, .. } => Plan::DropFunction { name: name.clone() },
         Plan::CreateTrigger { def, .. } => Plan::DropTrigger { name: def.name.clone() },
+        Plan::CreatePackage { name, .. } => Plan::DropPackage { name: name.clone() },
+        Plan::CreatePackageBody { name, .. } => Plan::DropPackageBody { name: name.clone() },
         _ => return None,
     })
 }
@@ -130630,6 +130850,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
         .or_else(|| {
             if ddl_kw {
                 plan_comment(text)
+                    .or_else(|| plan_sql_security(text, database))
                     .or_else(|| plan_grant_procedure(text))
                     .or_else(|| plan_grant_usage(text))
                     .or_else(|| plan_revoke_all(text))
@@ -130661,6 +130882,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                     .or_else(|| plan_create_collation(text))
                     .or_else(|| plan_drop_collation(text))
                     .or_else(|| plan_create_package_body(text))
+                    .or_else(|| plan_alter_package(text))
                     .or_else(|| plan_create_package(text))
                     .or_else(|| plan_drop_package(text))
                     .or_else(|| plan_create_view(text, database))
@@ -148812,6 +149034,7 @@ fn after_auth(
                     DDL_DB_CS.with(|c| c.set(database.as_ref().map(db_default_cs)));
                     let planned = planned
                         .or_else(|| plan_comment(&stmt_sql))
+                        .or_else(|| plan_sql_security(&stmt_sql, &database))
                         .or_else(|| plan_grant_procedure(&stmt_sql))
                         .or_else(|| plan_grant_usage(&stmt_sql))
                         .or_else(|| plan_revoke_all(&stmt_sql))
@@ -148843,6 +149066,7 @@ fn after_auth(
                         .or_else(|| plan_create_collation(&stmt_sql))
                         .or_else(|| plan_drop_collation(&stmt_sql))
                         .or_else(|| plan_create_package_body(&stmt_sql))
+                    .or_else(|| plan_alter_package(&stmt_sql))
                         .or_else(|| plan_create_package(&stmt_sql))
                         .or_else(|| plan_drop_package(&stmt_sql))
                         .or_else(|| plan_create_view(&stmt_sql, &database))
@@ -149505,7 +149729,7 @@ fn after_auth(
                         | Plan::CreateSequence { .. }
                         | Plan::DropSequence { .. }
                         | Plan::CreateException { .. }
-                        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::CreatePackageBody { .. }
+                        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
                         | Plan::CreateProcedure { .. }

@@ -494,6 +494,7 @@ fn encode_sys_value(d: &Descriptor, v: &SysVal<'_>) -> Result<Vec<u8>, String> {
             .to_le_bytes()
             .to_vec(),
         (SysVal::I(n), dtype::INT64) => n.to_le_bytes().to_vec(),
+        (SysVal::I(n), dtype::BOOLEAN) => vec![(*n != 0) as u8],
         (SysVal::S(s), dtype::TEXT) => {
             let b = s.as_bytes();
             if b.len() > d.length as usize {
@@ -2594,6 +2595,9 @@ pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> R
     if !found {
         return Err(format!("Function {} not found", want));
     }
+    if !keeping() {
+        file.ddl_deferred.push(crate::DdlDeferred::CheckDependents { name: want.clone(), on_type: 15 });
+    }
     let mut domain_names: Vec<String> = Vec::new();
     {
         let formats = system_relation_formats(file, page_size, "RDB$FUNCTION_ARGUMENTS").ok_or("no RDB$FUNCTION_ARGUMENTS format")?;
@@ -2639,11 +2643,11 @@ pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> R
             text_eq(v.get(fid), &n) && !matches!(v.get(pk), Some(Value::Text(_)))
         })?;
     }
-    if let Some(class) = class {
+    if let Some(class) = class.filter(|_| !keeping()) {
         let fid = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
         delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| text_eq(v.get(fid), &class))?;
     }
-    {
+    if !keeping() {
         let rel_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
         let obj_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
         let n = want.clone();
@@ -2655,6 +2659,7 @@ pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> R
         let n = want.clone();
         delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| text_eq(v.get(dn_f), &n) && int_eq(v.get(dt_f), 15))?;
     }
+    delete_grants_to(file, page_size, &want, 15)?;
     advance_oldest_transactions(file, page_size)
 }
 
@@ -6145,10 +6150,25 @@ pub fn create_view(
     create_view_impl(file, page_size, name, view_blr, view_source, fields, contexts, None)
 }
 
+/// [replace_view], the view staying what it was to everybody else.
+pub fn alter_view(
+    file: &mut crate::Image,
+    page_size: usize,
+    name: &str,
+    view_blr: &[u8],
+    view_source: &str,
+    fields: &[ViewFieldSpec],
+    contexts: &[RestoredViewContext],
+) -> Result<(), String> {
+    keeping_identity(file, page_size, &CommentTarget::View(name.trim().to_string()), |file| {
+        replace_view(file, page_size, name, view_blr, view_source, fields, contexts)
+    })
+}
+
 /// `ALTER VIEW` - the view's definition is replaced but its RELATION ID
 /// survives (probed: 129 -> 129), so the drop-and-repopulate reuses the
 /// old id. The fields, view relations and auto-domains are all fresh.
-pub fn alter_view(
+fn replace_view(
     file: &mut crate::Image,
     page_size: usize,
     name: &str,
@@ -6389,16 +6409,17 @@ fn drop_view_rows(file: &mut crate::Image, page_size: usize, name: &str, check_d
         let n = name.clone();
         delete_catalog_rows(file, page_size, "RDB$RELATIONS", move |v| text_is(v.get(fid), &n))?;
     }
-    if let Some(class) = security_class {
+    if let Some(class) = security_class.filter(|_| !keeping()) {
         let fid = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
         delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| text_eq(v.get(fid), &class))?;
     }
-    {
+    if !keeping() {
         let rel_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
         let obj_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
         let n = name.clone();
         delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| text_is(v.get(rel_f), &n) && int_eq(v.get(obj_f), 0))?;
     }
+    delete_grants_to(file, page_size, &name, 1)?;
     advance_oldest_transactions(file, page_size)
 }
 
@@ -7094,6 +7115,7 @@ pub fn drop_trigger(file: &mut crate::Image, page_size: usize, name: &str) -> Re
     if let Some(t) = table {
         update_relation_runtime(file, page_size, &t)?;
     }
+    delete_grants_to(file, page_size, &want, 2)?;
     advance_oldest_transactions(file, page_size)
 }
 
@@ -7398,6 +7420,10 @@ pub enum CommentTarget {
     /// `COMMENT ON PACKAGE <name>` - the `RDB$PACKAGES` row (header and
     /// body share it)
     Package(String),
+    /// A trigger's `RDB$TRIGGERS` row
+    Trigger(String),
+    /// `COMMENT ON PROCEDURE | FUNCTION <package>.<name>` (true: a function)
+    Member(bool, String, String),
 }
 
 /// A `RDB$DESCRIPTION` cell value from comment text: a text blob written
@@ -7649,6 +7675,29 @@ pub fn comment_on(
             patch_sys_row(file, page_size, "RDB$FUNCTIONS", frel,
                 move |v| text_eq(v.get(name_fid), &nm) && !matches!(v.get(pkg_fid), Some(Value::Text(_))),
                 &[("RDB$DESCRIPTION", value)])?;
+        }
+        CommentTarget::Trigger(name) => {
+            let name = name.trim().to_string();
+            let rel = crate::resolve_relation(file, page_size, "RDB$TRIGGERS").ok_or("RDB$TRIGGERS not found")?;
+            let name_fid = sys_fid(file, page_size, "RDB$TRIGGERS", "RDB$TRIGGER_NAME")?;
+            let pred = move |v: &[Value]| text_is(v.get(name_fid), &name);
+            let value = description_blob(file, page_size, rel, text)?;
+            patch_sys_row(file, page_size, "RDB$TRIGGERS", rel, pred, &[("RDB$DESCRIPTION", value)])?;
+        }
+        CommentTarget::Member(function, package, name) => {
+            let (relation, column, kind) = match function {
+                true => ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME", "Function"),
+                false => ("RDB$PROCEDURES", "RDB$PROCEDURE_NAME", "Procedure"),
+            };
+            let rel = crate::resolve_relation(file, page_size, relation).ok_or("no routine relation")?;
+            let (name_f, pkg_f) = (sys_fid(file, page_size, relation, column)?, sys_fid(file, page_size, relation, "RDB$PACKAGE_NAME")?);
+            let (n, k) = (name.clone(), package.clone());
+            let pred = move |v: &[Value]| text_is(v.get(name_f), &n) && text_is(v.get(pkg_f), &k);
+            if find_sys_row_slot(file, page_size, relation, rel, &pred).is_none() {
+                return Err(format!("{} {}.{} not found", kind, package, name));
+            }
+            let value = description_blob(file, page_size, rel, text)?;
+            patch_sys_row(file, page_size, relation, rel, pred, &[("RDB$DESCRIPTION", value)])?;
         }
         CommentTarget::Package(name) => {
             let name = name.trim().to_string();
@@ -8355,9 +8404,14 @@ fn object_dependents(file: &crate::Image, page_size: usize, name: &str, on_type:
         fid("RDB$DEPENDED_ON_NAME"),
         fid("RDB$DEPENDED_ON_TYPE"),
     ) else { return 0 };
+    let pkg_f = fid("RDB$PACKAGE_NAME");
     let mut seen: Vec<(String, i64)> = Vec::new();
     walk_rows(file, page_size, rel, descs, |v| {
         if !text_is(v.get(don_f), name) || !int_eq(v.get(dot_f), on_type) {
+            return;
+        }
+        // (a package's routine of the same name)
+        if matches!(pkg_f.and_then(|f| v.get(f)), Some(Value::Text(_))) {
             return;
         }
         let (Some(Value::Text(t)), Some(Value::Int(dt))) = (v.get(dn_f), v.get(dt_f)) else { return };
@@ -12073,6 +12127,9 @@ fn store_privileges(
     object_type: i64,
     privileges: &[&str],
 ) -> Result<(), String> {
+    if keeping() {
+        return Ok(());
+    }
     let rel = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")
         .ok_or("no RDB$USER_PRIVILEGES relation")?;
     for p in privileges {
@@ -12461,6 +12518,214 @@ fn recompute_acls(file: &crate::Image, page_size: usize, table: &str, owner: &st
     }
 }
 
+thread_local! {
+    /// While an ALTER replaces an object's rows ([keeping_identity]): its
+    /// security class and default class, which the new rows take up. The
+    /// classes and the privileges on the object are not touched meanwhile.
+    static KEEPING: std::cell::RefCell<Option<(Option<String>, Option<String>)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn keeping() -> bool {
+    KEEPING.with(|k| k.borrow().is_some())
+}
+
+/// The first row of a catalog relation the predicate accepts.
+fn find_row(file: &crate::Image, page_size: usize, relation: &str, pred: impl Fn(&[Value]) -> bool) -> Option<Vec<Value>> {
+    let formats = system_relation_formats(file, page_size, relation)?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
+    let mut row = None;
+    walk_rows(file, page_size, crate::resolve_relation(file, page_size, relation)?, descs, |v| {
+        if row.is_none() && pred(v) {
+            row = Some(v.to_vec());
+        }
+    });
+    row
+}
+
+/// What was granted TO a routine, trigger, view or package goes with it.
+fn delete_grants_to(file: &mut crate::Image, page_size: usize, name: &str, user_type: i64) -> Result<(), String> {
+    if keeping() {
+        return Ok(());
+    }
+    let user_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER")?;
+    let type_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER_TYPE")?;
+    let on_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
+    let kind_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
+    let theirs = |v: &[Value]| text_is(v.get(user_f), name) && int_eq(v.get(type_f), user_type);
+    let mut on: Vec<(i64, String)> = Vec::new();
+    let formats = system_relation_formats(file, page_size, "RDB$USER_PRIVILEGES").ok_or("no format")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("no format")?;
+    let rel = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES").ok_or("no RDB$USER_PRIVILEGES")?;
+    walk_rows(file, page_size, rel, descs, |v| {
+        if let (true, Some(Value::Text(o)), Some(Value::Int(k))) = (theirs(v), v.get(on_f), v.get(kind_f)) {
+            let o = (*k, o.trim_end().to_string());
+            if !on.contains(&o) {
+                on.push(o);
+            }
+        }
+    });
+    if on.is_empty() {
+        return Ok(());
+    }
+    delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", theirs)?;
+    // ...and out of the access lists: the next object of the name would
+    // have had its rights
+    for (kind, object) in on {
+        grant_privileges_deferred(file, page_size, &object, kind)?;
+    }
+    Ok(())
+}
+
+/// The text of a row's `RDB$DESCRIPTION`.
+fn description_of(file: &crate::Image, page_size: usize, relation: &str, row: &[Value]) -> Option<String> {
+    match row.get(sys_fid(file, page_size, relation, "RDB$DESCRIPTION").ok()?) {
+        Some(Value::Blob(r, n)) => {
+            crate::format::read_blob_content(file, page_size, *r, *n).map(|b| String::from_utf8_lossy(&b).into_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Is there a (not packaged) object of this name? Without a name column
+/// the relation has its one row.
+pub fn sys_row_exists(file: &crate::Image, page_size: usize, relation: &str, name_column: &str, name: &str) -> bool {
+    if name_column.is_empty() {
+        return true;
+    }
+    let Ok(f) = sys_fid(file, page_size, relation, name_column) else { return false };
+    let package = sys_fid(file, page_size, relation, "RDB$PACKAGE_NAME").ok().filter(|_| relation != "RDB$PACKAGES");
+    find_row(file, page_size, relation, |v| {
+        text_is(v.get(f), name) && package.is_none_or(|p| !matches!(v.get(p), Some(Value::Text(_))))
+    })
+    .is_some()
+}
+
+/// AN ALTER IS NOT A DROP: the engine modifies the object's row, so its
+/// owner, security class, comment and everybody's grants stay, and a
+/// trigger's SQL SECURITY. This file's ALTERs delete the rows and write new ones; `replace`
+/// is that, run so that all of those survive it. The object is the row of
+/// `target`'s catalog; a missing one is `replace`'s to report.
+pub fn keeping_identity(
+    file: &mut crate::Image,
+    page_size: usize,
+    target: &CommentTarget,
+    replace: impl FnOnce(&mut crate::Image) -> Result<(), String>,
+) -> Result<(), String> {
+    let (relation, name_column, name, parameters) = match target {
+        CommentTarget::Procedure(n) => ("RDB$PROCEDURES", "RDB$PROCEDURE_NAME", n, Some(("RDB$PROCEDURE_PARAMETERS", "RDB$PARAMETER_NAME"))),
+        CommentTarget::Function(n) => ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME", n, Some(("RDB$FUNCTION_ARGUMENTS", "RDB$ARGUMENT_NAME"))),
+        CommentTarget::Trigger(n) => ("RDB$TRIGGERS", "RDB$TRIGGER_NAME", n, None),
+        CommentTarget::Package(n) => ("RDB$PACKAGES", "RDB$PACKAGE_NAME", n, None),
+        CommentTarget::View(n) => ("RDB$RELATIONS", "RDB$RELATION_NAME", n, None),
+        _ => return Err("an object that is not replaced by its ALTER".into()),
+    };
+    let fid = |file: &crate::Image, c: &str| sys_fid(file, page_size, relation, c).ok();
+    let (name_f, package_f) = (
+        fid(file, name_column).ok_or("no name column")?,
+        fid(file, "RDB$PACKAGE_NAME").filter(|_| relation != "RDB$PACKAGES"),
+    );
+    let is_it = |v: &[Value]| {
+        (text_is(v.get(name_f), name) || text_eq(v.get(name_f), name))
+            && package_f.is_none_or(|f| !matches!(v.get(f), Some(Value::Text(_))))
+    };
+    let Some(row) = find_row(file, page_size, relation, is_it) else { return replace(file) };
+    let text = |c: &str| match fid(file, c).and_then(|f| row.get(f)) {
+        Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+        _ => None,
+    };
+    let (class, default_class, owner) = (text("RDB$SECURITY_CLASS"), text("RDB$DEFAULT_CLASS"), text("RDB$OWNER_NAME"));
+    let definer = match fid(file, "RDB$SQL_SECURITY").and_then(|f| row.get(f)) {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    let comment = description_of(file, page_size, relation, &row);
+    let mut parameter_comments = Vec::new();
+    if let Some((rel_name, column)) = parameters {
+        let of = sys_fid(file, page_size, rel_name, name_column)?;
+        let pkg = sys_fid(file, page_size, rel_name, "RDB$PACKAGE_NAME")?;
+        let (col, desc) = (sys_fid(file, page_size, rel_name, column)?, sys_fid(file, page_size, rel_name, "RDB$DESCRIPTION")?);
+        let formats = system_relation_formats(file, page_size, rel_name).ok_or("no format")?;
+        let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("no format")?;
+        let rel = crate::resolve_relation(file, page_size, rel_name).ok_or("no relation")?;
+        let mut rows = Vec::new();
+        walk_rows(file, page_size, rel, descs, |v| {
+            if let (Some(Value::Text(p)), Some(Value::Blob(..))) = (v.get(col), v.get(desc)) {
+                if text_eq(v.get(of), name) && !matches!(v.get(pkg), Some(Value::Text(_))) {
+                    rows.push((p.trim_end().to_string(), v.to_vec()));
+                }
+            }
+        });
+        for (p, row) in rows {
+            if let Some(t) = description_of(file, page_size, rel_name, &row) {
+                parameter_comments.push((p, t));
+            }
+        }
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            KEEPING.with(|k| *k.borrow_mut() = None);
+        }
+    }
+    {
+        let _done = Done;
+        KEEPING.with(|k| *k.borrow_mut() = Some((class, default_class)));
+        replace(file)?;
+    }
+    let rel = crate::resolve_relation(file, page_size, relation).ok_or("no relation")?;
+    let mut set: Vec<(&str, SysVal<'_>)> = Vec::new();
+    if let Some(o) = &owner {
+        set.push(("RDB$OWNER_NAME", SysVal::S(o)));
+    }
+    // (a routine's is the new declaration's: NULL where it does not say)
+    if let (Some(d), "RDB$TRIGGERS" | "RDB$RELATIONS") = (definer, relation) {
+        set.push(("RDB$SQL_SECURITY", SysVal::I(d as i64)));
+    }
+    if comment.is_some() {
+        set.push(("RDB$DESCRIPTION", description_blob(file, page_size, rel, comment.as_deref())?));
+    }
+    if !set.is_empty() {
+        patch_sys_row(file, page_size, relation, rel, is_it, &set)?;
+    }
+    for (p, t) in &parameter_comments {
+        let kind = Some(matches!(target, CommentTarget::Procedure(_)));
+        // a parameter the new declaration does not have has no comment
+        let _ = comment_on(file, page_size, &CommentTarget::Parameter(kind, name.trim().to_string(), p.clone()), Some(t));
+    }
+    Ok(())
+}
+
+/// `SQL SECURITY DEFINER | INVOKER` (None: DROP SQL SECURITY) of one
+/// object: its row in `relation` by `name_column`, or RDB$DATABASE's only
+/// row, the default of the whole database, where there is no name.
+pub fn set_sql_security(
+    file: &mut crate::Image,
+    page_size: usize,
+    relation: &str,
+    name_column: &str,
+    name: &str,
+    definer: Option<bool>,
+) -> Result<(), String> {
+    let rel = crate::resolve_relation(file, page_size, relation).ok_or_else(|| format!("no {relation} relation"))?;
+    let by_name = match name_column {
+        "" => None,
+        c => Some((sys_fid(file, page_size, relation, c)?, name.to_string())),
+    };
+    let package = sys_fid(file, page_size, relation, "RDB$PACKAGE_NAME").ok().filter(|_| relation != "RDB$PACKAGES");
+    let value = definer.map_or(SysVal::Null, |d| SysVal::I(d as i64));
+    patch_sys_row(
+        file,
+        page_size,
+        relation,
+        rel,
+        move |v| {
+            by_name.as_ref().is_none_or(|(f, n)| text_is(v.get(*f), n))
+                && package.is_none_or(|f| !matches!(v.get(f), Some(Value::Text(_))))
+        },
+        &[("RDB$SQL_SECURITY", value)],
+    )
+}
+
 /// Write (rewrite in place) a security class's `RDB$ACL` blob.
 fn write_class_acl(
     file: &mut crate::Image,
@@ -12832,8 +13097,13 @@ fn sys_blob_of(file: &crate::Image, page_size: usize, rel_name: &str, key_col: &
     let cols = relation_columns(file, page_size, rel_name);
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (k_f, c_f) = (fid(key_col)?, fid(col)?);
+    // a package's routine of the same name is not it
+    let pkg_f = fid("RDB$PACKAGE_NAME").filter(|_| rel_name != "RDB$PACKAGES");
     let mut id = None;
     walk_rows(file, page_size, rel, descs, |v| {
+        if matches!(pkg_f.and_then(|f| v.get(f)), Some(Value::Text(_))) {
+            return;
+        }
         if id.is_none() && text_eq(v.get(k_f), key) {
             if let Some(Value::Blob(r, n)) = v.get(c_f) {
                 id = Some((*r, *n));
@@ -12969,7 +13239,35 @@ pub fn blr_names_resolve(
 
 pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, kind: i64, name: &str) -> Result<(), String> {
     let _wide = crate::tra::ReaderViewGuard::wide();
+    let mut more: Vec<Vec<u8>> = Vec::new();
     let (blr, own_relation): (Vec<u8>, Option<String>) = match kind {
+        15 => (
+            match sys_blob_of(file, page_size, "RDB$FUNCTIONS", "RDB$FUNCTION_NAME", name, "RDB$FUNCTION_BLR") {
+                Some(b) => b,
+                None => return Ok(()),
+            },
+            None,
+        ),
+        // a package body (19): what its members read, under the PACKAGE's name
+        19 => {
+            for (relation, column) in [("RDB$PROCEDURES", "RDB$PROCEDURE_BLR"), ("RDB$FUNCTIONS", "RDB$FUNCTION_BLR")] {
+                let (pkg_f, blr_f) = (sys_fid(file, page_size, relation, "RDB$PACKAGE_NAME")?, sys_fid(file, page_size, relation, column)?);
+                let formats = system_relation_formats(file, page_size, relation).ok_or("no format")?;
+                let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("no format")?;
+                let rel = crate::resolve_relation(file, page_size, relation).ok_or("no routine relation")?;
+                let mut ids = Vec::new();
+                walk_rows(file, page_size, rel, descs, |v| {
+                    if let (true, Some(Value::Blob(r, n))) = (text_eq(v.get(pkg_f), name), v.get(blr_f)) {
+                        ids.push((*r, *n));
+                    }
+                });
+                more.extend(ids.into_iter().filter_map(|(r, n)| crate::format::read_blob_content(file, page_size, r, n)));
+            }
+            if more.is_empty() {
+                return Ok(());
+            }
+            (more.remove(0), None)
+        }
         5 => (
             match sys_blob_of(file, page_size, "RDB$PROCEDURES", "RDB$PROCEDURE_NAME", name, "RDB$PROCEDURE_BLR") {
                 Some(b) => b,
@@ -13004,79 +13302,102 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
         ),
         _ => return Ok(()),
     };
-    let decoded = crate::blr::decode(&blr).map_err(|e| format!("dependencies of {name}: {e}"))?;
-
-    let mut ctx: std::collections::HashMap<u8, CtxBind> = std::collections::HashMap::new();
-    if let Some(rel) = &own_relation {
-        ctx.insert(0, CtxBind::Relation(rel.clone()));
-        ctx.insert(1, CtxBind::Relation(rel.clone()));
-    }
     // (depended-on name, its type, field) in encounter order
     let mut deps: Vec<(String, i64, Option<String>)> = Vec::new();
+    // (function?, package, name) of the packaged routines called
+    let mut members: Vec<(bool, String, String)> = Vec::new();
     let rels = crate::catalog::list_relations(file, page_size);
     let rel_type = |file: &crate::Image, r: &str| -> i64 { if is_view(file, page_size, r) { 1 } else { 0 } };
-    for ev in &decoded.deps {
-        match ev {
-            crate::blr::DepEvent::RelCtx { ctx: c, name: r } => {
-                ctx.insert(*c, CtxBind::Relation(r.clone()));
-                deps.push((r.clone(), rel_type(file, r), None));
-            }
-            crate::blr::DepEvent::ModifyCtx { org, new } => {
-                if let Some(b) = ctx.get(org).cloned() {
-                    ctx.insert(*new, b);
-                }
-            }
-            crate::blr::DepEvent::RelId { ctx: c, id } => {
-                if let Some((_, r)) = rels.iter().find(|(i, _)| *i == *id) {
-                    let r = r.trim_end().to_string();
+    for blr in std::iter::once(&blr).chain(&more) {
+        let decoded = match crate::blr::decode(blr) {
+            Ok(d) => d,
+            // (a function's or a member's BLR the decoder does not know
+            // records nothing, as it did before these kinds were kept)
+            Err(_) if matches!(kind, 15 | 19) => continue,
+            Err(e) => return Err(format!("dependencies of {name}: {e}")),
+        };
+        let mut ctx: std::collections::HashMap<u8, CtxBind> = std::collections::HashMap::new();
+        if let Some(rel) = &own_relation {
+            ctx.insert(0, CtxBind::Relation(rel.clone()));
+            ctx.insert(1, CtxBind::Relation(rel.clone()));
+        }
+        for ev in &decoded.deps {
+            match ev {
+                crate::blr::DepEvent::RelCtx { ctx: c, name: r } => {
                     ctx.insert(*c, CtxBind::Relation(r.clone()));
-                    deps.push((r.clone(), rel_type(file, &r), None));
+                    deps.push((r.clone(), rel_type(file, r), None));
                 }
-            }
-            crate::blr::DepEvent::ProcCtx { ctx: c, name: p } => {
-                ctx.insert(*c, CtxBind::Procedure(p.clone()));
-                deps.push((p.clone(), 5, None));
-            }
-            crate::blr::DepEvent::Field { ctx: c, name: f } => match ctx.get(c) {
-                Some(CtxBind::Relation(r)) => deps.push((r.clone(), rel_type(file, r), Some(f.clone()))),
-                Some(CtxBind::Procedure(p)) => deps.push((p.clone(), 5, Some(f.clone()))),
-                None => {}
-            },
-            crate::blr::DepEvent::Fid { ctx: c, id } => match ctx.get(c) {
-                Some(CtxBind::Relation(r)) => {
-                    if let Some(col) = relation_columns(file, page_size, r).iter().find(|col| col.field_id == *id) {
-                        deps.push((r.clone(), rel_type(file, r), Some(col.name.clone())));
+                crate::blr::DepEvent::ModifyCtx { org, new } => {
+                    if let Some(b) = ctx.get(org).cloned() {
+                        ctx.insert(*new, b);
                     }
                 }
-                Some(CtxBind::Procedure(p)) => {
-                    if let Some(param) = procedure_param_name(file, page_size, p, 1, *id as i64) {
-                        deps.push((p.clone(), 5, Some(param)));
+                crate::blr::DepEvent::RelId { ctx: c, id } => {
+                    if let Some((_, r)) = rels.iter().find(|(i, _)| *i == *id) {
+                        let r = r.trim_end().to_string();
+                        ctx.insert(*c, CtxBind::Relation(r.clone()));
+                        deps.push((r.clone(), rel_type(file, &r), None));
                     }
                 }
-                None => {}
-            },
-            crate::blr::DepEvent::ExecProc { name: p } => deps.push((p.clone(), 5, None)),
-            crate::blr::DepEvent::ProcArg { proc, arg } => deps.push((proc.clone(), 5, Some(arg.clone()))),
-            crate::blr::DepEvent::GenId { name: g } => {
-                // a system generator is dropped (MET_store_dependency: sysGen)
-                if let Some((_, sys, _)) = find_generator(file, page_size, g) {
-                    if sys == 0 {
-                        deps.push((g.clone(), 14, None));
+                crate::blr::DepEvent::ProcCtx { ctx: c, name: p } => {
+                    ctx.insert(*c, CtxBind::Procedure(p.clone()));
+                    deps.push((p.clone(), 5, None));
+                }
+                crate::blr::DepEvent::Field { ctx: c, name: f } => match ctx.get(c) {
+                    Some(CtxBind::Relation(r)) => deps.push((r.clone(), rel_type(file, r), Some(f.clone()))),
+                    Some(CtxBind::Procedure(p)) => deps.push((p.clone(), 5, Some(f.clone()))),
+                    None => {}
+                },
+                crate::blr::DepEvent::Fid { ctx: c, id } => match ctx.get(c) {
+                    Some(CtxBind::Relation(r)) => {
+                        if let Some(col) = relation_columns(file, page_size, r).iter().find(|col| col.field_id == *id) {
+                            deps.push((r.clone(), rel_type(file, r), Some(col.name.clone())));
+                        }
+                    }
+                    Some(CtxBind::Procedure(p)) => {
+                        if let Some(param) = procedure_param_name(file, page_size, p, 1, *id as i64) {
+                            deps.push((p.clone(), 5, Some(param)));
+                        }
+                    }
+                    None => {}
+                },
+                crate::blr::DepEvent::ExecProc { name: p } => deps.push((p.clone(), 5, None)),
+                crate::blr::DepEvent::ProcArg { proc, arg } => deps.push((proc.clone(), 5, Some(arg.clone()))),
+                crate::blr::DepEvent::GenId { name: g } => {
+                    // a system generator is dropped (MET_store_dependency: sysGen)
+                    if let Some((_, sys, _)) = find_generator(file, page_size, g) {
+                        if sys == 0 {
+                            deps.push((g.clone(), 14, None));
+                        }
                     }
                 }
-            }
-            crate::blr::DepEvent::Exception { name: e } => deps.push((e.clone(), 7, None)),
-            crate::blr::DepEvent::Function { name: f } => deps.push((f.clone(), 15, None)),
-            crate::blr::DepEvent::Domain { name: d } => deps.push((d.clone(), 9, None)),
-            crate::blr::DepEvent::RelField { relation: r, field: f } => {
-                deps.push((r.clone(), rel_type(file, r), Some(f.clone())));
-            }
-            crate::blr::DepEvent::Collation { ttype } => {
-                if let Some(coll) = collation_name(file, page_size, *ttype) {
-                    deps.push((coll, 17, None));
+                crate::blr::DepEvent::Exception { name: e } => deps.push((e.clone(), 7, None)),
+                crate::blr::DepEvent::Function { name: f } => deps.push((f.clone(), 15, None)),
+                crate::blr::DepEvent::Member { function, package, name } => {
+                    let m = (*function, package.clone(), name.clone());
+                    if !members.contains(&m) {
+                        members.push(m);
+                    }
+                }
+                crate::blr::DepEvent::Domain { name: d } => deps.push((d.clone(), 9, None)),
+                crate::blr::DepEvent::RelField { relation: r, field: f } => {
+                    deps.push((r.clone(), rel_type(file, r), Some(f.clone())));
+                }
+                crate::blr::DepEvent::Collation { ttype } => {
+                    if let Some(coll) = collation_name(file, page_size, *ttype) {
+                        deps.push((coll, 17, None));
+                    }
                 }
             }
         }
+    }
+    if kind == 19 {
+        // a call of a sibling is not a call of the plain routine of its name
+        deps.retain(|(n, t, _)| match t {
+            5 => procedure_id(file, page_size, n).is_some(),
+            15 => function_id_plain(file, page_size, n).is_some(),
+            _ => true,
+        });
     }
     // a view's columns: the base field each names, on the relation of its
     // context (RSR_base_field -> PAR_make_field -> PAR_dependency)
@@ -13125,6 +13446,26 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
         if let Some(f) = field {
             row.push(("RDB$FIELD_NAME", SysVal::S(f)));
         }
+        sys_insert(file, page_size, "RDB$DEPENDENCIES", drel, &row)?;
+    }
+    for (function, package, member) in members.iter().rev() {
+        // (a system package's routines are not recorded)
+        if !package_exists(file, page_size, package) {
+            continue;
+        }
+        let schema = sys_text_of(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME", package, "RDB$SCHEMA_NAME");
+        if schema.as_deref() == Some("SYSTEM") {
+            continue;
+        }
+        let row: Vec<(&str, SysVal<'_>)> = vec![
+            ("RDB$DEPENDENT_NAME", SysVal::S(name)),
+            ("RDB$DEPENDED_ON_NAME", SysVal::S(member)),
+            ("RDB$DEPENDENT_TYPE", SysVal::I(kind)),
+            ("RDB$DEPENDED_ON_TYPE", SysVal::I(if *function { 15 } else { 5 })),
+            ("RDB$PACKAGE_NAME", SysVal::S(package)),
+            ("RDB$DEPENDENT_SCHEMA_NAME", SysVal::S("PUBLIC")),
+            ("RDB$DEPENDED_ON_SCHEMA_NAME", SysVal::S("PUBLIC")),
+        ];
         sys_insert(file, page_size, "RDB$DEPENDENCIES", drel, &row)?;
     }
     Ok(())
@@ -14155,6 +14496,9 @@ fn next_security_class(
     page_size: usize,
     privileges: &[u8],
 ) -> Result<String, String> {
+    if let Some(c) = KEEPING.with(|k| k.borrow_mut().as_mut().and_then(|k| k.0.take())) {
+        return Ok(c);
+    }
     let class = format!(
         "SQL${}",
         gen::bump(file, page_size, gen::SECURITY_CLASS, 1)?
@@ -14168,6 +14512,9 @@ fn next_security_class(
 /// generator actually named `SQL$DEFAULT`. It carries the same ACL as
 /// the relation's own class.
 fn next_default_class(file: &mut crate::Image, page_size: usize) -> Result<String, String> {
+    if let Some(c) = KEEPING.with(|k| k.borrow_mut().as_mut().and_then(|k| k.1.take())) {
+        return Ok(c);
+    }
     let id = generator_id_by_name(file, page_size, "SQL$DEFAULT")
         .ok_or("no SQL$DEFAULT generator")?;
     let class = format!("SQL$DEFAULT{}", gen::bump(file, page_size, id, 1)?);
@@ -14373,32 +14720,10 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
     if !found {
         return Err(format!("Procedure {} not found", want));
     }
-    // depended-on? refuse, as the engine does - for the dependencies
-    // this server records
-    if let Some(drel) = crate::resolve_relation(file, page_size, "RDB$DEPENDENCIES") {
-        let dfmts = system_relation_formats(file, page_size, "RDB$DEPENDENCIES")
-            .ok_or("no RDB$DEPENDENCIES format")?;
-        let (_, ddescs) = dfmts.iter().max_by_key(|(n, _)| *n).ok_or("no format")?;
-        let dcols = relation_columns(file, page_size, "RDB$DEPENDENCIES");
-        let don_f = dcols
-            .iter()
-            .find(|c| c.name == "RDB$DEPENDED_ON_NAME")
-            .map(|c| c.field_id as usize);
-        if let Some(don_f) = don_f {
-            let mut deps = 0usize;
-            let want = want.clone();
-            walk_rows(file, page_size, drel, ddescs, |v| {
-                if text_eq(v.get(don_f), &want) {
-                    deps += 1;
-                }
-            });
-            if deps > 0 {
-                return Err(format!(
-                    "cannot delete PROCEDURE {} - there are {} dependencies",
-                    want, deps
-                ));
-            }
-        }
+    // whether anything calls it is asked at COMMIT, as for an exception;
+    // an ALTER does not ask
+    if !keeping() {
+        file.ddl_deferred.push(crate::DdlDeferred::CheckDependents { name: want.clone(), on_type: 5 });
     }
     // the parameter domains, before the parameter rows go
     let mut domains: Vec<String> = Vec::new();
@@ -14457,13 +14782,13 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
             text_eq(v.get(fname_f), &dom)
         })?;
     }
-    if let Some(class) = class {
+    if let Some(class) = class.filter(|_| !keeping()) {
         let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
         delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
             text_eq(v.get(cls_f), &class)
         })?;
     }
-    {
+    if !keeping() {
         let rel_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
         let obj_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
         let want = want.clone();
@@ -14487,6 +14812,7 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
                 && !matches!(pk_f.and_then(|f| v.get(f)), Some(Value::Text(_)))
         })?;
     }
+    delete_grants_to(file, page_size, &want, 5)?;
     advance_oldest_transactions(file, page_size)
 }
 
@@ -15855,6 +16181,9 @@ pub fn restore_carried_function(
     if package.is_none() {
         store_privileges(file, page_size, &want, 15, &["X"])?;
     }
+    if package.is_none() && !declaration && external.is_none() {
+        store_dependencies_deferred(file, page_size, 15, &want)?;
+    }
     advance_oldest_transactions(file, page_size)
 }
 
@@ -15880,6 +16209,21 @@ pub fn create_package(
     header_source: &str,
     members: &[PackageMember],
 ) -> Result<(), String> {
+    create_package_with_ids(file, page_size, name, header_source, members, None, &|_, _| None)
+}
+
+/// `(function?, name)` to the id an existing member keeps.
+type MemberIds<'a> = &'a dyn Fn(bool, &str) -> Option<i64>;
+
+fn create_package_with_ids(
+    file: &mut crate::Image,
+    page_size: usize,
+    name: &str,
+    header_source: &str,
+    members: &[PackageMember],
+    keep_id: Option<i64>,
+    member_id: MemberIds<'_>,
+) -> Result<(), String> {
     let want = name.trim().trim_matches('"').to_ascii_uppercase();
     if want.is_empty() {
         return Err("a package needs a name".into());
@@ -15896,23 +16240,33 @@ pub fn create_package(
         }
     }
     let class = next_security_class(file, page_size, ACL_PACKAGE_OWNER)?;
+    let id = match (keep_id, generator_id_by_name(file, page_size, "RDB$PACKAGES")) {
+        (Some(k), _) => SysVal::I(k),
+        (None, Some(g)) => SysVal::I(gen::bump(file, page_size, g, 1)?),
+        (None, None) => SysVal::Null,
+    };
+    let has_id = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_ID").is_ok();
     let hdr_blob = dml::insert_blob_cs(file, page_size, prel, &[header_source.as_bytes().to_vec()], 1, 4)?;
-    sys_insert(file, page_size, "RDB$PACKAGES", prel, &[
+    let mut row = vec![
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
         ("RDB$PACKAGE_NAME", SysVal::S(&want)),
         ("RDB$PACKAGE_HEADER_SOURCE", SysVal::B(blob_id_bytes(prel, hdr_blob))),
         ("RDB$SECURITY_CLASS", SysVal::S(&class)),
         ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
-    ])?;
+    ];
+    if has_id && !matches!(id, SysVal::Null) {
+        row.push(("RDB$PACKAGE_ID", id));
+    }
+    sys_insert(file, page_size, "RDB$PACKAGES", prel, &row)?;
     store_privileges(file, page_size, &want, 18, &["X"])?;
     for m in members {
         match m {
             PackageMember::Procedure { name, ins, outs } => {
-                create_procedure_with_id(file, page_size, name, ins, outs, false, "", &[], Some((&want, 0)), None, true)?;
+                create_procedure_with_id(file, page_size, name, ins, outs, false, "", &[], Some((&want, 0)), member_id(false, name), true)?;
             }
             PackageMember::Function { name, args } => {
-                restore_carried_function(file, page_size, name, args, 0, false, "", &[], None, Some((&want, 0)), None, true, None)?;
+                restore_carried_function(file, page_size, name, args, 0, false, "", &[], None, Some((&want, 0)), None, true, member_id(true, name))?;
             }
         }
     }
@@ -16116,7 +16470,8 @@ pub fn create_package_body(
         walk_rows(file, page_size, prel, descs, |v| {
             if text_eq(v.get(nf), &want) {
                 found = true;
-                if matches!(v.get(vf), Some(Value::Int(_))) {
+                // 0: the body of a header that has changed since
+                if matches!(v.get(vf), Some(Value::Int(n)) if *n != 0) {
                     has_body = true;
                 }
             }
@@ -16150,6 +16505,7 @@ pub fn create_package_body(
             return Err(format!("pkgdefault {} {}", kind, mem));
         }
     }
+    let comments = package_members(file, page_size, &want);
     for m in members {
         match m {
             PackageBodyMember::Procedure { name, ins, outs, selectable, blr } => {
@@ -16187,6 +16543,7 @@ pub fn create_package_body(
             }
         }
     }
+    restore_member_comments(file, page_size, &want, &comments)?;
     let body_blob = dml::insert_blob_cs(file, page_size, prel, &[body_source.as_bytes().to_vec()], 1, 4)?;
     let name_fid = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")?;
     let w = want.clone();
@@ -16194,8 +16551,129 @@ pub fn create_package_body(
         ("RDB$PACKAGE_BODY_SOURCE", SysVal::B(blob_id_bytes(prel, body_blob))),
         ("RDB$VALID_BODY_FLAG", SysVal::I(1)),
     ])?;
+    store_dependencies_deferred(file, page_size, 19, &want)?;
     advance_oldest_transactions(file, page_size)
 }
+
+/// The members of a package: (function?, name, id, comment).
+fn package_members(file: &crate::Image, page_size: usize, package: &str) -> Vec<(bool, String, i64, Option<String>)> {
+    let mut out = Vec::new();
+    for (function, relation, column, id) in [
+        (false, "RDB$PROCEDURES", "RDB$PROCEDURE_NAME", "RDB$PROCEDURE_ID"),
+        (true, "RDB$FUNCTIONS", "RDB$FUNCTION_NAME", "RDB$FUNCTION_ID"),
+    ] {
+        let f = |c: &str| sys_fid(file, page_size, relation, c).ok();
+        let (Some(name_f), Some(id_f), Some(pkg_f)) = (f(column), f(id), f("RDB$PACKAGE_NAME")) else { continue };
+        let (Some(rel), Some(formats)) = (crate::resolve_relation(file, page_size, relation), system_relation_formats(file, page_size, relation)) else { continue };
+        let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { continue };
+        let mut rows = Vec::new();
+        walk_rows(file, page_size, rel, descs, |v| {
+            if let (true, Some(Value::Text(n)), Some(Value::Int(i))) = (text_eq(v.get(pkg_f), package), v.get(name_f), v.get(id_f)) {
+                rows.push((n.trim_end().to_string(), *i, v.to_vec()));
+            }
+        });
+        out.extend(rows.into_iter().map(|(n, i, row)| (function, n, i, description_of(file, page_size, relation, &row))));
+    }
+    out
+}
+
+pub fn package_exists(file: &crate::Image, page_size: usize, name: &str) -> bool {
+    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")
+        .is_ok_and(|f| find_row(file, page_size, "RDB$PACKAGES", |v| text_eq(v.get(f), &want)).is_some())
+}
+
+/// `ALTER PACKAGE` - a new header (`CreateAlterPackageNode::executeAlter`).
+/// A member that stays keeps its id and its comment; the body's source
+/// stays but is no longer valid, and no member has code until there is a
+/// new body. SQL SECURITY is the new header's: NULL where it does not say.
+pub fn alter_package(
+    file: &mut crate::Image,
+    page_size: usize,
+    name: &str,
+    header_source: &str,
+    members: &[PackageMember],
+) -> Result<(), String> {
+    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let fid = |file: &crate::Image, c: &str| sys_fid(file, page_size, "RDB$PACKAGES", c);
+    let name_f = fid(file, "RDB$PACKAGE_NAME")?;
+    let row = find_row(file, page_size, "RDB$PACKAGES", |v| text_eq(v.get(name_f), &want))
+        .ok_or_else(|| format!("Package {} not found", want))?;
+    let id = match fid(file, "RDB$PACKAGE_ID").ok().and_then(|f| row.get(f)) {
+        Some(Value::Int(i)) => Some(*i),
+        _ => None,
+    };
+    let body = match row.get(fid(file, "RDB$PACKAGE_BODY_SOURCE")?) {
+        Some(Value::Blob(r, n)) => crate::format::read_blob_content(file, page_size, *r, *n),
+        _ => None,
+    };
+    let old = package_members(file, page_size, &want);
+    let target = CommentTarget::Package(want.clone());
+    keeping_identity(file, page_size, &target, |file| {
+        drop_package(file, page_size, name)?;
+        create_package_with_ids(file, page_size, name, header_source, members, id, &|function, n| {
+            let n = n.trim().trim_matches('"').to_ascii_uppercase();
+            old.iter().find(|(f, o, ..)| *f == function && *o == n).map(|(_, _, i, _)| *i)
+        })
+    })?;
+    let mut set = vec![("RDB$SQL_SECURITY", SysVal::Null)];
+    let rel = crate::resolve_relation(file, page_size, "RDB$PACKAGES").ok_or("no RDB$PACKAGES relation")?;
+    if let Some(b) = body {
+        let blob = dml::insert_blob_cs(file, page_size, rel, &[b], 1, 4)?;
+        set.push(("RDB$PACKAGE_BODY_SOURCE", SysVal::B(blob_id_bytes(rel, blob))));
+        set.push(("RDB$VALID_BODY_FLAG", SysVal::I(0)));
+    }
+    patch_sys_row(file, page_size, "RDB$PACKAGES", rel, |v| text_eq(v.get(name_f), &want), &set)?;
+    restore_member_comments(file, page_size, &want, &old)
+}
+
+fn restore_member_comments(
+    file: &mut crate::Image,
+    page_size: usize,
+    package: &str,
+    old: &[(bool, String, i64, Option<String>)],
+) -> Result<(), String> {
+    let now = package_members(file, page_size, package);
+    for (function, name, _, comment) in old {
+        if comment.is_some() && now.iter().any(|(f, n, ..)| f == function && n == name) {
+            let target = CommentTarget::Member(*function, package.to_string(), name.clone());
+            comment_on(file, page_size, &target, comment.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
+/// `DROP PACKAGE BODY` - the header stays, its members without code.
+pub fn drop_package_body(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
+    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    if !package_exists(file, page_size, &want) {
+        return Err(format!("Package {} not found", want));
+    }
+    for (function, member, ..) in package_members(file, page_size, &want) {
+        let (relation, column, columns): (_, _, &[&str]) = match function {
+            true => ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME", &["RDB$FUNCTION_TYPE", "RDB$FUNCTION_BLR", "RDB$DEBUG_INFO", "RDB$MODULE_NAME", "RDB$ENGINE_NAME", "RDB$ENTRYPOINT"]),
+            false => ("RDB$PROCEDURES", "RDB$PROCEDURE_NAME", &["RDB$PROCEDURE_TYPE", "RDB$PROCEDURE_BLR", "RDB$DEBUG_INFO", "RDB$ENGINE_NAME", "RDB$ENTRYPOINT"]),
+        };
+        let rel = crate::resolve_relation(file, page_size, relation).ok_or("no routine relation")?;
+        let (name_f, pkg_f) = (sys_fid(file, page_size, relation, column)?, sys_fid(file, page_size, relation, "RDB$PACKAGE_NAME")?);
+        // (the engine's compile of a member without code leaves this NULL)
+        let set: Vec<(&str, SysVal<'_>)> = columns.iter().copied().chain(["RDB$VALID_BLR"]).map(|c| (c, SysVal::Null)).collect();
+        patch_sys_row(file, page_size, relation, rel, |v| text_eq(v.get(name_f), &member) && text_eq(v.get(pkg_f), &want), &set)?;
+    }
+    let rel = crate::resolve_relation(file, page_size, "RDB$PACKAGES").ok_or("no RDB$PACKAGES relation")?;
+    let name_f = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")?;
+    patch_sys_row(file, page_size, "RDB$PACKAGES", rel, |v| text_eq(v.get(name_f), &want), &[
+        ("RDB$PACKAGE_BODY_SOURCE", SysVal::Null),
+        ("RDB$VALID_BODY_FLAG", SysVal::Null),
+    ])?;
+    let (dn_f, dt_f) = (
+        sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?,
+        sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?,
+    );
+    delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", |v| text_eq(v.get(dn_f), &want) && int_eq(v.get(dt_f), 19))?;
+    advance_oldest_transactions(file, page_size)
+}
+
 
 /// `DROP PACKAGE <name>` - the package row, every member procedure/function
 /// with this package tag, their parameters and auto-domains.
@@ -16268,6 +16746,7 @@ pub fn drop_package(file: &mut crate::Image, page_size: usize, name: &str) -> Re
             text_eq(v.get(dn_f), &w) && (int_eq(v.get(dt_f), 18) || int_eq(v.get(dt_f), 19))
         })?;
     }
+    delete_grants_to(file, page_size, &want, 18)?;
     advance_oldest_transactions(file, page_size)
 }
 

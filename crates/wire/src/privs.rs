@@ -229,6 +229,27 @@ fn object(db: &Database, kind: Kind, schema: Option<&str>, package: Option<&str>
     db_memo(db, "privs-object", &key, || object_read(db, kind, schema, package, name))
 }
 
+/// `MET_get_ss_definer`: what SQL SECURITY an object that does not say has,
+/// its schema's or the database's.
+fn default_definer(db: &Database, schema: &str) -> bool {
+    db_memo(db, "privs-definer", schema, || {
+        let (mut of_schema, mut of_database) = (None, None);
+        each_row(db, "RDB$SCHEMAS", &["RDB$SCHEMA_NAME", "RDB$SQL_SECURITY"], |v| {
+            if let (Some(n), Some(Value::Bool(b))) = (text(v[0]), v[1]) {
+                if n == schema {
+                    of_schema = Some(*b);
+                }
+            }
+        });
+        each_row(db, "RDB$DATABASE", &["RDB$SQL_SECURITY"], |v| {
+            if let Some(Value::Bool(b)) = v[0] {
+                of_database = Some(*b);
+            }
+        });
+        of_schema.or(of_database).unwrap_or(false)
+    })
+}
+
 fn object_read(db: &Database, kind: Kind, schema: Option<&str>, package: Option<&str>, name: &str) -> Option<Object> {
     let (relation, name_column) = kind.catalog();
     let id_column = match kind {
@@ -236,6 +257,7 @@ fn object_read(db: &Database, kind: Kind, schema: Option<&str>, package: Option<
         Kind::Function => "RDB$FUNCTION_ID",
         _ => "RDB$RELATION_ID",
     };
+    let runs_bodies = matches!(kind, Kind::Relation | Kind::Procedure | Kind::Function | Kind::Package);
     let mut best: Option<(usize, Object)> = None;
     each_row(
         db,
@@ -282,7 +304,10 @@ fn object_read(db: &Database, kind: Kind, schema: Option<&str>, package: Option<
                     id: number(v[6]).unwrap_or(0),
                     system: row_schema == "SYSTEM" || number(v[7]).unwrap_or(0) == 1,
                     view: matches!(v[8], Some(Value::Blob(..))),
-                    definer: matches!(v[9], Some(Value::Bool(true))),
+                    definer: match v[9] {
+                        Some(Value::Bool(b)) => *b,
+                        _ => runs_bodies && default_definer(db, &row_schema),
+                    },
                     schema: row_schema,
                 },
             ));

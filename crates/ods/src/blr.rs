@@ -466,6 +466,8 @@ pub enum DepEvent {
     /// a user function (`blr_function*`, `blr_invoke_function`) - never a
     /// system function or a sub-routine
     Function { name: String },
+    /// a routine of a package, called or selected from
+    Member { function: bool, package: String, name: String },
     /// a domain named in a descriptor (`blr_domain_name*`)
     Domain { name: String },
     /// a relation column named in a descriptor (`blr_column_name*`)
@@ -769,11 +771,11 @@ fn walk_tags(
 /// The `id` sub-list of blr_invoke_function / blr_invsel_procedure /
 /// blr_invoke_agg_function: schema (1) / package (2) / name (3) as
 /// counted names, sub (4) bare, to blr_end. Returns (name, is
-/// sub-routine, has package).
-fn walk_routine_id(r: &mut Reader) -> Result<(String, bool, bool), BlrError> {
+/// sub-routine, its package).
+fn walk_routine_id(r: &mut Reader) -> Result<(String, bool, Option<String>), BlrError> {
     let mut name = String::new();
     let mut sub = false;
-    let mut pkg = false;
+    let mut pkg = None;
     loop {
         let t = r.byte().ok_or_else(|| trunc(r))?;
         match t {
@@ -781,10 +783,7 @@ fn walk_routine_id(r: &mut Reader) -> Result<(String, bool, bool), BlrError> {
             1 => {
                 read_name(r).ok_or_else(|| trunc(r))?;
             }
-            2 => {
-                read_name(r).ok_or_else(|| trunc(r))?;
-                pkg = true;
-            }
+            2 => pkg = Some(read_name(r).ok_or_else(|| trunc(r))?),
             3 => name = read_name(r).ok_or_else(|| trunc(r))?,
             4 => sub = true,
             other => return Err(BlrError::UnknownVerb { verb: other, offset: r.pos - 1 }),
@@ -1091,8 +1090,10 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                     match tag {
                         1 => {
                             let (fname, sub, pkg) = walk_routine_id(r)?;
-                            if !sub && !pkg && !fname.is_empty() {
-                                out.deps.push(DepEvent::Function { name: fname });
+                            match pkg {
+                                _ if sub || fname.is_empty() => {}
+                                None => out.deps.push(DepEvent::Function { name: fname }),
+                                Some(package) => out.deps.push(DepEvent::Member { function: true, package, name: fname }),
                             }
                         }
                         2 => {
@@ -1118,7 +1119,7 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                 // (226) opens a stream on a context (tag 8)
                 let mut pname = String::new();
                 let mut sub = false;
-                let mut pkg = false;
+                let mut pkg = None;
                 let mut ctx: Option<u16> = None;
                 let mut arg_names: Vec<String> = Vec::new();
                 walk_tags(r, out, level, |tag, r, out, level| {
@@ -1149,7 +1150,10 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                     }
                     Ok(())
                 })?;
-                if !sub && !pkg && !pname.is_empty() {
+                if let (Some(package), false) = (&pkg, sub || pname.is_empty()) {
+                    out.deps.push(DepEvent::Member { function: false, package: package.clone(), name: pname.clone() });
+                }
+                if !sub && pkg.is_none() && !pname.is_empty() {
                     match (verb, ctx) {
                         (226, Some(c)) => out.deps.push(DepEvent::ProcCtx { ctx: c as u8, name: pname.clone() }),
                         _ => out.deps.push(DepEvent::ExecProc { name: pname.clone() }),
@@ -1209,6 +1213,9 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
 /// all in - `None` while they are not (the caller asks at every
 /// recursion point and at the verb's end, and emits once).
 fn stream_event(verb: u8, strings: &[String], bytes: &[u8], words: &[u16]) -> Option<DepEvent> {
+    let member = |function| {
+        Some(DepEvent::Member { function, package: strings.first()?.clone(), name: strings.get(1)?.clone() })
+    };
     match verb {
         // blr_relation (74): name, ctx | blr_relation2 (146): name, alias, ctx
         74 | 146 => {
@@ -1254,10 +1261,11 @@ fn stream_event(verb: u8, strings: &[String], bytes: &[u8], words: &[u16]) -> Op
             }
             Some(DepEvent::ProcCtx { ctx: *bytes.last()?, name: strings.first()?.clone() })
         }
-        192 | 198 => None,
+        192 | 198 => member(false),
         // blr_exec_proc (120): name | exec_proc2 (193): package, name
         120 => Some(DepEvent::ExecProc { name: strings.first()?.clone() }),
-        193 => None,
+        193 => member(false),
+        194 => member(true),
         // blr_gen_id (101) / blr_set_generator (150) / blr_gen_id2 (210): name
         101 | 150 | 210 => Some(DepEvent::GenId { name: strings.first()?.clone() }),
         // blr_gen_id3 (231): schema, name
