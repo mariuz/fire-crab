@@ -15,6 +15,37 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-18 — what the upstream run of v0.2.0 found
+
+The `upstream` workflow measured v0.2.0 at 973 of 2893 (33.6%): 47 ids
+newly passing, one lost, three server deaths.
+
+- **A COMMIT THAT GREW THE FILE REWROTE IT WHOLE, IN PLACE** (Fixed). The
+  live file was opened O_TRUNC and the image written back, with no sync
+  even under Forced Writes: until that write finished, the only copy of
+  the database was in this process's memory. The new pages are written
+  first now - nothing on the disk names them yet - and the old ones after
+  them in the careful order. Found by counting the system calls of the
+  next item; no upstream test sees it.
+- **FORCED WRITES OFF MEANS NO SYNC AT COMMIT** (Fixed). `gfix -write
+  async` still paid an fsync per commit here; the engine's CCH_flush syncs
+  such a database only when MaxUnflushedWrites / MaxUnflushedWriteTime say
+  so, and both are -1 outside Windows. It is how the upstream suite runs
+  its databases, and why `gh_7188` (10,000 two-phase commits) passed its
+  30 seconds. Both: `qa/serve-real-asyncwrite.sh`, over strace, 9 cells.
+- **A COUNT OVER A JOIN KEEPS NO ROW** (Fixed). `SELECT COUNT(*) FROM
+  rdb$types, rdb$types, rdb$types` collected the product before folding it
+  and died of memory (`core_5488`, which now fails only for want of SET
+  STATEMENT TIMEOUT). One group of COUNTs streams; a GROUP BY and the other
+  folds over a join still collect.
+- **SHOW DEPENDENCIES ANSWERS** (Fixed). isql asks it as a BLR request over
+  four catalog relations, and every combination of their rows was built
+  before the boolean was asked anything (`gh_8661`, a death). Each conjunct
+  is tested at the first stream that can decide it, and an equality hashes
+  the stream. The order a table's dependents come in is the engine's access
+  path and differs. Both: `qa/serve-real-joinmem.sh`, 12 cells, the server
+  under a 1.5 GB address space.
+
 ## v0.2.0 — 2026-12-17
 
 The second tagged version: everything above v0.1.0's heading. Where it

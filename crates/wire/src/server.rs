@@ -10458,6 +10458,39 @@ impl RowSource {
                     | RowSource::IndexScan { formats, width: None, .. } => formats.last().map(|f| &f.1[..]),
                     _ => None,
                 };
+                // ONE GROUP THAT ONLY COUNTS KEEPS NO ROW. Collected, the
+                // product of three catalog relations (core_5488) took the
+                // server down before the first count was made
+                if key_fids.is_empty() && key_exprs.is_empty() && gitems.iter().all(counts_by_row) {
+                    let mut row = vec![0i64; gitems.len()];
+                    input.for_each(db, &mut |r| {
+                        for (n, g) in row.iter_mut().zip(gitems) {
+                            *n += match g {
+                                GItem::Const(_) => 0,
+                                GItem::Agg(_, AggSrc::Star, _) => 1,
+                                // COUNT(<value>) of this one row: 1 or 0
+                                g => match compute_group(std::slice::from_ref(&r), std::slice::from_ref(g))?.first() {
+                                    Some(Value::Int(k)) => *k,
+                                    _ => 0,
+                                },
+                            };
+                        }
+                        Ok(Flow::Continue)
+                    })?;
+                    let out: Vec<Value> = gitems
+                        .iter()
+                        .zip(row)
+                        .map(|(g, n)| match g {
+                            GItem::Const(v) => v.clone(),
+                            _ => Value::Int(n),
+                        })
+                        .collect();
+                    let kept = match having {
+                        Some(h) => h.matches(&out)?,
+                        None => true,
+                    };
+                    return Ok(if kept { vec![out] } else { Vec::new() });
+                }
                 group_rows(
                     input.rows(db)?,
                     gitems,
@@ -49512,10 +49545,13 @@ fn execute_dml_collecting_inner(
 /// is a database the engine can open, which is the property the harness
 /// checks and the reason the order exists.
 ///
-/// A file that GREW (new pages allocated past the old end) is written
-/// whole: extending a file is itself a careful-write question the model
-/// does not cover, and answering it by guessing would be worse than not
-/// answering it.
+/// A file that GREW has its new pages written FIRST, in page order: no
+/// page on the disk names one of them yet, so until the old pages follow
+/// in their own order a crash leaves the old database with a longer tail.
+/// (It used to be written whole, through an O_TRUNC of the live file and
+/// with no sync under Forced Writes: for as long as that write took, the
+/// only copy of the database was in this process's memory.) Only a file
+/// that SHRANK, or one with no baseline, is still written whole.
 fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_ods::Image, page_size: usize) -> Result<(), String> {
     // FC_NO_CAREFUL restores the whole-file write. It exists for the
     // GATE, for the same reason FC_NO_INDEX does: an assertion that the
@@ -49552,7 +49588,7 @@ fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_od
     if std::env::var("FC_NO_CAREFUL").is_ok() {
         return write_db_file(path, &after.to_bytes()).map_err(|e| e.to_string());
     }
-    if before.byte_len() != after.byte_len() || before.num_pages() == 0 || page_size == 0 {
+    if before.byte_len() > after.byte_len() || before.num_pages() == 0 || page_size == 0 {
         return write_db_file(path, &after.to_bytes()).map_err(|e| e.to_string());
     }
     // the changed set by ARC IDENTITY - O(pages), the point of per-page
@@ -49561,7 +49597,9 @@ fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_od
     let changed = after.changed_pages(before);
     let mut cache = fire_crab_cch::careful_plan_paged(after, &changed);
     cache.flush();
-    let order: Vec<u32> = cache.write_order().to_vec();
+    let old_end = before.num_pages() as u32;
+    let mut order: Vec<u32> = (old_end..after.num_pages() as u32).collect();
+    order.extend(cache.write_order().iter().copied().filter(|p| *p < old_end));
     if order.is_empty() {
         return Ok(()); // nothing changed
     }
@@ -49603,11 +49641,13 @@ fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_od
         pio.write_page(*page, &buf)?;
     }
     // With Forced Writes the open mode has already put each page on the
-    // disk in turn; without it the engine leaves the ordering to the
-    // operating system and flushes at the end, and so does this.
-    if !forced {
-        pio.flush()?;
-    }
+    // disk in turn. WITHOUT IT NOTHING SYNCS: the engine's CCH_flush calls
+    // PIO_flush only when MaxUnflushedWrites or MaxUnflushedWriteTime says
+    // so, and both are -1 (never) by default outside Windows (config.h,
+    // cch.cpp `max_num || max_time`). This used to fsync every commit
+    // here, which is what `gfix -write async` asks a server NOT to do: the
+    // upstream suite runs its databases that way, and gh_7188's 10,000
+    // two-phase commits went past its 30 seconds on a slower disk.
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!(
             "[srv] careful flush: {} pages in precedence order (forced writes {})",
@@ -69320,11 +69360,9 @@ fn branch_rows_res(
         let having = bind_filter_eval(having, args)?;
         let parts = bind_parts_eval(parts, args)?;
         let base = resolve_driver_base(db, base, defer, &filter);
-        let input = join_rows(db, &base, *base_width, &parts, &filter)?;
-        // the joined rows are a materialised leaf; the fold and the sort
-        // above them are tree nodes (a NestedLoopJoin leaf is R3)
+        let input = join_fold_input(db, &base, *base_width, &parts, &filter, key_fids)?;
         let rows = RowSource::aggregate_sorted(
-            RowSource::Rows(input),
+            input,
             gitems,
             key_fids,
             key_exprs,
@@ -80655,6 +80693,22 @@ fn join_rows(
     join_rowsource(base, base_width, parts, filter).rows(db)
 }
 
+/// What a fold over a join reads: the join itself when there is ONE group,
+/// so that a fold able to keep no row ([counts_by_row]) keeps none. A GROUP
+/// BY takes the rows collected, as before - the fold reads its tie order's
+/// fields out of the shape of its input, and a join is not one of those.
+fn join_fold_input(
+    db: &Database,
+    base: &RowSource,
+    base_width: usize,
+    parts: &[JoinPart],
+    filter: &Option<Predicate>,
+    key_fids: &[usize],
+) -> Result<RowSource, EvalErr> {
+    let src = join_rowsource(base, base_width, parts, filter);
+    Ok(if key_fids.is_empty() { src } else { RowSource::Rows(src.rows(db)?) })
+}
+
 /// The left-deep join TREE as a row source, before it is pulled. Kept
 /// separate from [join_rows] so a caller that wants to WALK the join
 /// lazily - a `FIRST n` above it, which stops the driver after `n`
@@ -84123,6 +84177,14 @@ fn same_group_keys(a: &[Value], b: &[Value], keys: &[OrderKey]) -> Result<bool, 
         }
     }
     Ok(true)
+}
+
+/// Does this item fold a row at a time into nothing but a count?
+fn counts_by_row(g: &GItem) -> bool {
+    matches!(
+        g,
+        GItem::Const(_) | GItem::Agg(AggFn::Count, AggSrc::Star, _) | GItem::Agg(AggFn::Count, _, false)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -91243,11 +91305,10 @@ fn emit_rows_inner(
                 let having = bind_filter(having, args)?;
                 let parts = bind_parts(parts, args)?;
                 let base = resolve_driver_base(db, base, defer, &filter);
-                let input =
-                    join_rows(db, &base, *base_width, &parts, &filter)
-                        .map_err(EmitErr::Eval)?;
+                let input = join_fold_input(db, &base, *base_width, &parts, &filter, key_fids)
+                    .map_err(EmitErr::Eval)?;
                 let rows = RowSource::aggregate_sorted(
-                    RowSource::Rows(input),
+                    input,
                     gitems,
                     key_fids,
                     key_exprs,
@@ -154923,8 +154984,7 @@ impl BlrMachine {
     /// project (DISTINCT) keeps the first of each tuple, and `blr_first`
     /// caps LAST.
     fn open_for(&self, rse: &BRse, db: &Database) -> Result<Vec<Vec<OwnedCtx>>, String> {
-        let mut streams: Vec<(u8, String, std::sync::Arc<Vec<RelationColumn>>, Vec<Vec<Value>>)> =
-            Vec::new();
+        let mut streams: Vec<BlrStream> = Vec::new();
         for (ctx, relname) in &rse.streams {
             let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, relname)
                 .ok_or_else(|| format!("unknown relation {relname}"))?;
@@ -154935,33 +154995,8 @@ impl BlrMachine {
             }
             let mut rows: Vec<Vec<Value>> = Vec::new();
             for_each_record(db, rel, &formats, usize::MAX, |values| rows.push(values.to_vec()));
-            streams.push((*ctx, relname.clone(), columns, rows));
+            streams.push(BlrStream { ctx: *ctx, relation: relname.clone(), columns, rows });
         }
-        // every combination of one row per stream
-        let mut combos: Vec<Vec<usize>> = vec![Vec::new()];
-        for (_, _, _, rows) in &streams {
-            let mut next = Vec::with_capacity(combos.len() * rows.len());
-            for combo in &combos {
-                for ri in 0..rows.len() {
-                    let mut c = combo.clone();
-                    c.push(ri);
-                    next.push(c);
-                }
-            }
-            combos = next;
-        }
-        let build = |combo: &[usize]| -> Vec<OwnedCtx> {
-            streams
-                .iter()
-                .zip(combo)
-                .map(|((ctx, relation, columns, rows), &ri)| OwnedCtx {
-                    ctx: *ctx,
-                    relation: relation.clone(),
-                    columns: columns.clone(),
-                    row: rows[ri].clone(),
-                })
-                .collect()
-        };
         // the enclosing contexts stay visible to the boolean and the
         // keys - a for-loop nested inside another one filters on both.
         // Written as a function rather than a closure because the two
@@ -154974,15 +155009,21 @@ impl BlrMachine {
             v
         }
         let outer = self.view();
-        let mut matched: Vec<Vec<OwnedCtx>> = combos
-            .into_iter()
-            .map(|c| build(&c))
-            .filter(|o| {
-                rse.boolean
-                    .as_ref()
-                    .map_or(true, |b| eval_blr_bool(b, &with_outer(&outer, o), &self.input, db))
-            })
-            .collect();
+        let mut matched: Vec<Vec<OwnedCtx>> = Vec::new();
+        for_each_blr_combo(&streams, rse.boolean.as_ref(), &outer, &self.input, db, &mut |picked| {
+            matched.push(
+                streams
+                    .iter()
+                    .zip(picked)
+                    .map(|(st, &ri)| OwnedCtx {
+                        ctx: st.ctx,
+                        relation: st.relation.clone(),
+                        columns: st.columns.clone(),
+                        row: st.rows[ri].clone(),
+                    })
+                    .collect(),
+            );
+        });
         if !rse.sort.is_empty() {
             let descs: Vec<bool> = rse.sort.iter().map(|(_, _, d)| *d).collect();
             let mut keyed: Vec<(Vec<Value>, Vec<OwnedCtx>)> = matched
@@ -155025,6 +155066,194 @@ impl BlrMachine {
             matched.truncate(n);
         }
         Ok(matched)
+    }
+}
+
+/// One stream of a BLR rse with its rows read.
+struct BlrStream {
+    ctx: u8,
+    relation: String,
+    columns: std::sync::Arc<Vec<RelationColumn>>,
+    rows: Vec<Vec<Value>>,
+}
+
+/// Every combination of one row per stream the boolean accepts, in the
+/// order of the nested loops (the first stream outermost).
+///
+/// EACH TOP-LEVEL CONJUNCT IS TESTED AT THE FIRST STREAM THAT CAN DECIDE
+/// IT. Every combination used to be built before the boolean was asked
+/// anything, and isql's SHOW DEPENDENCIES joins four catalog relations:
+/// the product took the server down at 6 GB. The evaluators are total and
+/// have no effects, so when a conjunct is asked cannot change the answer.
+///
+/// An equality between a field of the stream being entered and something
+/// already known also HASHES the stream, so the walk visits the bucket
+/// rather than the relation. The bucket only narrows: the conjunct itself
+/// is still asked, so a coarse key costs a visit and never a row.
+fn for_each_blr_combo(
+    streams: &[BlrStream],
+    boolean: Option<&BBool>,
+    outer: &[Ctx],
+    input: &[Value],
+    db: &Database,
+    sink: &mut dyn FnMut(&[usize]),
+) {
+    fn flatten<'b>(b: &'b BBool, out: &mut Vec<&'b BBool>) {
+        match b {
+            BBool::And(x, y) => {
+                flatten(x, out);
+                flatten(y, out);
+            }
+            other => out.push(other),
+        }
+    }
+    let mut conjuncts = Vec::new();
+    if let Some(b) = boolean {
+        flatten(b, &mut conjuncts);
+    }
+    // the streams are bound in order: a context's level is its position,
+    // and one that is no stream of this rse is an enclosing loop's. An
+    // enclosing context of the same number is found first by the evaluator
+    let level_of = |ctx: u8| -> usize {
+        if outer.iter().any(|c| c.ctx == ctx) {
+            return 0;
+        }
+        streams.iter().position(|s| s.ctx == ctx).map_or(0, |i| i + 1)
+    };
+    let val_level = |v: &BVal| {
+        let mut l = 0;
+        blr_val_ctxs(v, &mut |c| l = l.max(level_of(c)));
+        l
+    };
+    let mut tests: Vec<Vec<&BBool>> = vec![Vec::new(); streams.len() + 1];
+    let mut probes: Vec<Option<(std::collections::HashMap<BlrKey, Vec<usize>>, &BVal)>> =
+        (0..streams.len()).map(|_| None).collect();
+    for c in conjuncts {
+        let mut l = 0;
+        blr_bool_ctxs(c, &mut |x| l = l.max(level_of(x)));
+        tests[l].push(c);
+        if l == 0 || probes[l - 1].is_some() {
+            continue;
+        }
+        let BBool::Eql(x, y) = c else { continue };
+        for (field, other) in [(x, y), (y, x)] {
+            let BVal::Field(ctx, name) = field else { continue };
+            if level_of(*ctx) != l || val_level(other) >= l {
+                continue;
+            }
+            let st = &streams[l - 1];
+            let Some(fid) =
+                st.columns.iter().find(|rc| rc.name == *name).map(|rc| rc.field_id as usize)
+            else {
+                continue;
+            };
+            let mut map: std::collections::HashMap<BlrKey, Vec<usize>> = std::collections::HashMap::new();
+            for (ri, row) in st.rows.iter().enumerate() {
+                if let Some(k) = row.get(fid).and_then(blr_key) {
+                    map.entry(k).or_default().push(ri);
+                }
+            }
+            probes[l - 1] = Some((map, other));
+            break;
+        }
+    }
+    struct Walk<'w> {
+        streams: &'w [BlrStream],
+        tests: &'w [Vec<&'w BBool>],
+        probes: &'w [Option<(std::collections::HashMap<BlrKey, Vec<usize>>, &'w BVal)>],
+        input: &'w [Value],
+        db: &'w Database,
+    }
+    fn step<'a>(
+        w: &Walk<'a>,
+        bound: &mut Vec<Ctx<'a>>,
+        picked: &mut Vec<usize>,
+        sink: &mut dyn FnMut(&[usize]),
+    ) {
+        let level = picked.len();
+        if !w.tests[level].iter().all(|b| eval_blr_bool(b, bound, w.input, w.db)) {
+            return;
+        }
+        let Some(st) = w.streams.get(level) else {
+            sink(picked);
+            return;
+        };
+        let bucket = w.probes[level].as_ref().map(|(map, key)| {
+            // a NULL, or a kind no equality answers for, joins nothing
+            blr_key(&eval_blr_val(key, bound, w.input, w.db))
+                .and_then(|k| map.get(&k))
+                .map_or(&[][..], |v| v.as_slice())
+        });
+        for i in 0..bucket.map_or(st.rows.len(), |b| b.len()) {
+            let ri = bucket.map_or(i, |b| b[i]);
+            bound.push(Ctx { ctx: st.ctx, columns: &st.columns, row: &st.rows[ri] });
+            picked.push(ri);
+            step(w, bound, picked, sink);
+            picked.pop();
+            bound.pop();
+        }
+    }
+    let walk = Walk { streams, tests: &tests, probes: &probes, input, db };
+    step(&walk, &mut outer.to_vec(), &mut Vec::new(), sink);
+}
+
+/// What [blr_val_cmp] calls equal, as a hash key: an integer by its value,
+/// a text without its trailing blanks. Anything else equals nothing there.
+#[derive(PartialEq, Eq, Hash)]
+enum BlrKey {
+    Int(i64),
+    Text(String),
+}
+
+fn blr_key(v: &Value) -> Option<BlrKey> {
+    match v {
+        Value::Int(n) => Some(BlrKey::Int(*n)),
+        Value::Text(s) => Some(BlrKey::Text(s.trim_end_matches(' ').to_string())),
+        _ => None,
+    }
+}
+
+/// The contexts a BLR value reads.
+fn blr_val_ctxs(v: &BVal, f: &mut dyn FnMut(u8)) {
+    match v {
+        BVal::Field(ctx, _) => f(*ctx),
+        BVal::ValueIf(c, a, b) => {
+            blr_bool_ctxs(c, f);
+            blr_val_ctxs(a, f);
+            blr_val_ctxs(b, f);
+        }
+        BVal::Arith(_, a, b) => {
+            blr_val_ctxs(a, f);
+            blr_val_ctxs(b, f);
+        }
+        BVal::GenId(_, step) => blr_val_ctxs(step, f),
+        BVal::LitLong(_) | BVal::LitStr(_) | BVal::Null | BVal::Param(..) => {}
+    }
+}
+
+/// The contexts a BLR boolean reads.
+fn blr_bool_ctxs(b: &BBool, f: &mut dyn FnMut(u8)) {
+    match b {
+        BBool::And(x, y) | BBool::Or(x, y) => {
+            blr_bool_ctxs(x, f);
+            blr_bool_ctxs(y, f);
+        }
+        BBool::Not(x) => blr_bool_ctxs(x, f),
+        BBool::Missing(v) => blr_val_ctxs(v, f),
+        BBool::Eql(x, y)
+        | BBool::Neq(x, y)
+        | BBool::Equiv(x, y)
+        | BBool::Cmp(x, _, y)
+        | BBool::Starting(x, y)
+        | BBool::Matching2(x, y) => {
+            blr_val_ctxs(x, f);
+            blr_val_ctxs(y, f);
+        }
+        BBool::Between(v, lo, hi) => {
+            blr_val_ctxs(v, f);
+            blr_val_ctxs(lo, f);
+            blr_val_ctxs(hi, f);
+        }
     }
 }
 

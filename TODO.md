@@ -147,8 +147,11 @@ tests that met one:
       (not inlineable: the UPDATE that fires it refuses).
 - [ ] A domain's rule broken by a write to an OUTPUT parameter raises without the engine's `line: N, col: M`.
 - [x] The death by memory: a full scan held every record image (`core_2966`, 6 GB) - fixed 2026-12-16.
-- [ ] The server still dies under `tests/bugs/core_5488_running_sttm_test.py` and `core_5658_test.py`
-      (not memory: 78 MB when the file began). An UPDATE / DELETE over wide rows is 7 KB a row (144 MB for
+- [x] The deaths under `core_5488_running_sttm_test.py` and `gh_8661_test.py` were memory after all: a join
+      collected before its COUNT, a BLR request's whole product (2026-12-18, `qa/serve-real-joinmem.sh`).
+- [ ] `SET STATEMENT TIMEOUT` (8 upstream files name it; `core_5488` fails for it alone) is not honoured.
+- [ ] `core_6489_test.py` was listed as a death by CI's v0.2.0 run and does not die on the development box;
+      `core_5658_test.py` died in an earlier run and not in that one. An UPDATE / DELETE over wide rows is 7 KB a row (144 MB for
       20,000 `VARCHAR(32000)` rows). `gh_8665` adds 320 MB that stays.
 - [ ] THE COMPILER KEEPS NO SOURCE MAP: a routine created through this server stores no RDB$DEBUG_INFO, so
       an error raised inside it arrives without the engine's `-At procedure .. line: N, col: M` (16 tests of
