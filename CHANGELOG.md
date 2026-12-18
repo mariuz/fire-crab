@@ -5,7 +5,8 @@ differential gate against the live C++ engine, one commit each. This
 file groups those increments by day and theme, newest first. A
 **version** is a tag over a verified state of them - the first is
 v0.1.0 (2026-12-16), which takes in every entry below its heading; v0.2.0
-(2026-12-17) takes in those between the two. The full per-increment record is the git
+(2026-12-17) takes in those between the two, v0.2.1 (2026-12-18) the fixes
+after it. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -14,6 +15,19 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.2.1 — 2026-12-18
+
+A fix release: the entry below. v0.1.0 and v0.2.0 both rewrite the live
+database file in place when a commit grows it; move to this one. Where it
+stands, measured on Firebird 6.0.0.2182:
+
+- **the differential sweep** (`qa/sweep.sh`): 593 gates, 29,442 checks
+  the same as the engine; the same 12 gates recorded red (95 lines: six
+  need an engine build this box lacks, six are open);
+- **the upstream suite** (`qa/upstream-qa.sh` over firebird-qa): 973 of
+  2893 tests pass (33.6%), measured on v0.2.0; its tag's `upstream` run
+  measures this one.
 
 ## 2026-12-18 — what the upstream run of v0.2.0 found
 
