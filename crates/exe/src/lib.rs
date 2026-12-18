@@ -600,6 +600,35 @@ enum Head {
     Own(Vec<Value>),
 }
 
+/// A statement ran past its timeout (see [set_deadline]). NO HANDLER
+/// CATCHES IT, so it is not an [is_runtime_error]: the engine lets no
+/// WHEN block answer isc_cancelled.
+pub const TIMED_OUT: &str = "statement timeout expired";
+
+thread_local! {
+    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// what the last request that timed out had sent by then
+    static INTERRUPTED: std::cell::RefCell<Vec<(u8, Vec<Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What a request that ended in [TIMED_OUT] had sent before it: the rows
+/// its client is owed ahead of the error.
+pub fn take_interrupted_sends() -> Vec<(u8, Vec<Value>)> {
+    INTERRUPTED.with(|i| i.take())
+}
+
+/// The moment the running statement must end by; `None` for no limit. The
+/// server sets it per statement (`DsqlRequest::setupTimer`).
+pub fn set_deadline(at: Option<std::time::Instant>) {
+    DEADLINE.with(|d| d.set(at));
+}
+
+/// Has the running statement's time run out? What every row and loop
+/// iteration asks - the engine's `thread_db::checkCancelState`.
+pub fn timed_out() -> bool {
+    DEADLINE.with(|d| d.get()).is_some_and(|at| std::time::Instant::now() >= at)
+}
+
 /// The engine's `isc_deadlock` / `isc_update_conflict` /
 /// `isc_concurrent_transaction`, as a writing request raises it: this,
 /// then the number of the transaction whose committed version the
@@ -6828,6 +6857,9 @@ fn bind_and_execute_mode_inner(
         LAST_AT.with(|a| a.set(ex.at));
     }
     GENERATORS.with(|g| *g.borrow_mut() = ex.gen_overlay.iter().map(|(k, v)| (*k, *v)).collect());
+    if matches!(&ran, Err(e) if e == TIMED_OUT) {
+        INTERRUPTED.with(|i| *i.borrow_mut() = std::mem::take(&mut ex.sends));
+    }
     ran?;
     PAGE_OPS.with(|g| *g.borrow_mut() = (!ex.placement_lost).then(|| std::mem::take(&mut ex.page_ops)));
     Ok((ex.sends, ex.changes))
@@ -7232,6 +7264,9 @@ impl<'a> Exec<'a> {
                 // blr_loop repeats until interrupted; WHILE's inner
                 // if(cond, body, leave) exits it when the condition is false
                 loop {
+                    if timed_out() {
+                        return Err(TIMED_OUT.into());
+                    }
                     self.stmt(body)?;
                     if let Some(t) = self.leaving {
                         if t == *label {
@@ -12133,6 +12168,10 @@ impl<'a> Exec<'a> {
     }
 
     fn bool_eval(&mut self, b: &Bool) -> Result<Option<bool>, String> {
+        // (every row a retrieval filters or a join pairs comes by here)
+        if timed_out() {
+            return Err(TIMED_OUT.into());
+        }
         Ok(match b {
             Bool::Cmp(verb, l, r) => {
                 let lv = self.eval(l)?;

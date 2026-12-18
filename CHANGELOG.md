@@ -16,6 +16,33 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-18 — SET STATEMENT TIMEOUT
+
+- **A STATEMENT PAST ITS TIME IS CANCELLED** (Converted). `SET STATEMENT
+  TIMEOUT <n> [HOUR | MINUTE | SECOND | MILLISECOND]` was refused. The
+  deadline is set at the execute, from the statement's own limit (the
+  client API's, read off the wire and dropped until now) or else the
+  attachment's, and runs on over the cursor's fetches; the scans, the
+  joins, the PSQL loops and the BLR executor poll it, and the statement
+  ends in the engine's HY008 pair and is undone. STATEMENT_TIMEOUT of the
+  SYSTEM context and MON$ATTACHMENTS name it. Not polled: a wait for a lock.
+  No WHEN block answers it, and the rows a body suspended before it are
+  delivered first. `SET SESSION IDLE TIMEOUT` still refuses, as nothing
+  would enforce it (`qa/serve-real-stmttimeout.sh`).
+- **`ALTER SESSION RESET`** (Converted): the transaction rolled back, with
+  the engine's warning when it had written, and one with the same options
+  in its place; context variables, time zone, DECFLOAT settings, SET BIND
+  rules, timeout and temporary rows as the attach left them; refused
+  with other transactions open (`qa/serve-real-sessionreset.sh`).
+- **A SQL `COMMIT` FREES ITS TRANSACTION** (Bug). The handle was answered
+  as gone and kept: a session committing by SQL held one dead transaction
+  more each time, and MON$TRANSACTIONS listed them.
+- **A BODY'S LOOP IS NOT BOUNDED** (Bug). The source interpreter refused
+  any body past 1,000,000 steps with a bare 42000. It runs on now; a
+  runaway ends by its timeout, or with its attachment (deleted from
+  MON$ATTACHMENTS, or the database shut down). Rows suspended are still
+  held to 1,000,000.
+
 ## v0.2.1 — 2026-12-18
 
 A fix release: the entry below. v0.1.0 and v0.2.0 both rewrite the live

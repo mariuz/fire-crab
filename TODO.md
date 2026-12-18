@@ -149,7 +149,15 @@ tests that met one:
 - [x] The death by memory: a full scan held every record image (`core_2966`, 6 GB) - fixed 2026-12-16.
 - [x] The deaths under `core_5488_running_sttm_test.py` and `gh_8661_test.py` were memory after all: a join
       collected before its COUNT, a BLR request's whole product (2026-12-18, `qa/serve-real-joinmem.sh`).
-- [ ] `SET STATEMENT TIMEOUT` (8 upstream files name it; `core_5488` fails for it alone) is not honoured.
+- [x] `SET STATEMENT TIMEOUT` (2026-12-18, `qa/serve-real-stmttimeout.sh`). Left: a lock wait does not poll it
+      (`gh_6802`); `SET SESSION IDLE TIMEOUT` and the config's StatementTimeout.
+      `core_5488` still fails: its second half is an `EXECUTE STATEMENT .. ON EXTERNAL`.
+- [ ] `SELECT COUNT(*) + :N FROM T INTO :N` in a body refuses (an aggregate beside a variable).
+- [x] `ALTER SESSION RESET` (2026-12-18, `qa/serve-real-sessionreset.sh`). Left: a temporary table's rows stay
+      while another attachment is on the file; an ON CONNECT trigger that raises does not shut the attachment.
+- [ ] `DECFLOAT(16) / INTEGER` answers 16 digits, the engine 34; `SET BIND OF DECFLOAT TO VARCHAR` refuses;
+      MON$ISOLATION_MODE of READ COMMITTED is 2 here, 4 (read consistency) on the engine.
+- [ ] `DELETE FROM MON$ATTACHMENTS` takes a WHERE over MON$ATTACHMENT_ID alone (`.. AND MON$SYSTEM_FLAG = 0` refuses).
 - [ ] `core_6489_test.py` was listed as a death by CI's v0.2.0 run and does not die on the development box;
       `core_5658_test.py` died in an earlier run and not in that one. An UPDATE / DELETE over wide rows is 7 KB a row (144 MB for
       20,000 `VARCHAR(32000)` rows). `gh_8665` adds 320 MB that stays.

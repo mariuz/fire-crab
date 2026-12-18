@@ -9679,7 +9679,7 @@ fn mon_attachment_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Vec<
             put("MON$SYSTEM_FLAG", Value::Int(0));
             put("MON$STAT_ID", Value::Int(a.id as i64));
             put("MON$IDLE_TIMEOUT", Value::Int(0));
-            put("MON$STATEMENT_TIMEOUT", Value::Int(0));
+            put("MON$STATEMENT_TIMEOUT", Value::Int(a.session.stmt_timeout as i64));
             put("MON$WIRE_COMPRESSED", Value::Bool(a.session.compressed));
             put("MON$WIRE_ENCRYPTED", Value::Bool(a.encrypted));
             let si = &a.session;
@@ -9981,7 +9981,7 @@ impl RowSource {
                     if let Some(w) = width {
                         row.resize(*w, Value::Null);
                     }
-                    match sink(row) {
+                    match check_deadline().and_then(|()| sink(row)) {
                         Ok(f) => {
                             flow = f;
                             f
@@ -10008,6 +10008,7 @@ impl RowSource {
                 // the retrieval's whole cost. The collecting form materialised
                 // the lot before this sink ever saw a row.
                 let (flow, limbo) = for_each_2pc(db, *rel, formats, access, &mut |values| {
+                    check_deadline()?;
                     let mut row = values;
                     if let Some(w) = width {
                         row.resize(*w, Value::Null);
@@ -12132,6 +12133,11 @@ AlterDomainRename {
     /// `SET BIND OF <type> TO <type>` - one more coercion rule for the
     /// session's output messages ([SESSION_BINDS], [bind_describe]).
     SetBind(BindRule),
+    /// `SET STATEMENT TIMEOUT <n> [HOUR | MINUTE | SECOND | MILLISECOND]`,
+    /// in milliseconds; 0 takes the limit away ([SessionInfo]).
+    SetStatementTimeout(u32),
+    /// `ALTER SESSION RESET` ([reset_session])
+    SessionReset,
 }
 
 /// One SUSPENDED transaction's whole state - everything in [Database]
@@ -38992,6 +38998,175 @@ fn bind_describe(sql_type: i32, sub_type: i32, scale: i32, length: i32) -> Optio
     })
 }
 
+fn plan_session_reset(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let up = sql.trim().trim_end_matches(';').to_ascii_uppercase();
+    up.split_whitespace().eq(["ALTER", "SESSION", "RESET"]).then(|| (Plan::SessionReset, Vec::new()))
+}
+
+/// `ALTER SESSION RESET` (Attachment::resetSession): the session as its
+/// attach left it. The statement's transaction is ROLLED BACK - `Ok(true)`
+/// when that lost something, which the engine answers as a warning - and
+/// a new one with the same options takes its handle. Refused while the
+/// attachment holds another transaction that is not a prepared one.
+///
+/// What is put back is what this server lets a session change: the time
+/// zone, the DECFLOAT traps and rounding, the SET BIND rules, the timeout,
+/// the context variables, the rows of the temporary tables. (It has no
+/// SET ROLE.)
+fn reset_session(database: &mut Option<Database>, ctx: &SessionCtx) -> Result<bool, EvalErr> {
+    let Some(db) = database.as_ref() else { return Err(EvalErr::Unsupported) };
+    let had_tx = db.cur_handle != 0;
+    if db.txns.values().any(|t| !t.prepared) {
+        return Err(EvalErr::SessionResetOpenTx(db.txns.len() as i32 + i32::from(had_tx)));
+    }
+    let of_trigger = |e: ExecErr| match e {
+        ExecErr::Eval(e) => e,
+        _ => EvalErr::Unsupported,
+    };
+    fire_db_triggers(database, ctx, DB_TRIG_DISCONNECT).map_err(of_trigger)?;
+    let mut lost = false;
+    let mut snapshot = false;
+    if had_tx {
+        fire_db_triggers(database, ctx, DB_TRIG_TX_ROLLBACK).map_err(of_trigger)?;
+        if let Some(d) = database.as_mut() {
+            snapshot = d.snapshot.is_some();
+            d.savepoints.clear();
+        }
+        let (outcome, undone) = rollback_now(database);
+        lost = undone;
+        undo_window_unwind(database, 0, undone);
+        reset_gen_windows(database);
+        end_transaction(database, outcome).map_err(|_| EvalErr::Unsupported)?;
+    }
+    SESSION_ZONE.with(|c| c.set(None));
+    DECFLOAT_TRAPS.with(|c| c.set(7));
+    fire_crab_ods::decfloat::set_rounding(fire_crab_ods::decfloat::Rounding::HalfUp);
+    SESSION_BINDS.with(|b| b.borrow_mut().clear());
+    CTX_VARS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0.clear();
+        c.1.clear();
+    });
+    set_statement_timeout(database, ctx, 0);
+    if let Some(db) = database.as_mut() {
+        // (with another attachment on the file the rows cannot be told
+        // apart, as at a detach: they stay)
+        if db.attachments.attaches.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            purge_gtt_rows(db, &[4, 5], GttPurge::Standalone, "session reset").map_err(|_| EvalErr::Unsupported)?;
+            db.end_write();
+        }
+    }
+    fire_db_triggers(database, ctx, DB_TRIG_CONNECT).map_err(of_trigger)?;
+    if had_tx {
+        if let Some(db) = database.as_mut() {
+            db.snapshot = snapshot.then(|| fire_crab_ods::tra::Snapshot::capture(&db.bytes(), db.page_size));
+            db.note_tx_begun();
+        }
+        fire_db_triggers(database, ctx, DB_TRIG_TX_START).map_err(of_trigger)?;
+    }
+    publish_txs(database, ctx.attach_id);
+    Ok(lost)
+}
+
+/// [reset_session], answered: its warning travels as `isc_arg_warning`
+/// items of a response that succeeded.
+fn respond_session_reset(
+    s: &mut TcpStream,
+    enc: &mut Option<Rc4>,
+    database: &mut Option<Database>,
+    ctx: &SessionCtx,
+    obj: i32,
+) -> std::io::Result<()> {
+    match reset_session(database, ctx) {
+        Err(EvalErr::Unsupported) => respond_error(s, enc, GDS_DSQL_ERROR),
+        Err(e) => respond_eval_error(s, enc, &e),
+        Ok(false) => respond(s, enc, obj),
+        Ok(true) => {
+            let mut w = W::default();
+            w.int(OP_RESPONSE).int(obj).int(0).int(0).int(0);
+            w.int(ISC_ARG_WARNING).int(GDS_SES_RESET_WARN);
+            w.int(1).int(GDS_SES_RESET_TRAN_ROLLBACK).int(0);
+            w.send(s, enc)
+        }
+    }
+}
+
+/// The attachment's statement timeout, here and where MON$ATTACHMENTS
+/// reads it.
+fn set_statement_timeout(database: &Option<Database>, ctx: &SessionCtx, ms: u32) {
+    SESSION_INFO.with(|s| s.borrow_mut().stmt_timeout = ms);
+    if let Some(db) = database.as_ref() {
+        let mut reg = db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = reg.iter_mut().find(|a| a.id == ctx.attach_id) {
+            a.session.stmt_timeout = ms;
+        }
+    }
+}
+
+/// `SET STATEMENT TIMEOUT <n> [<unit>]` (parse.y timepart_ses_stmt_tout):
+/// seconds when no unit is written. `SET SESSION IDLE TIMEOUT` is not
+/// taken: nothing here would end an idle session, and saying yes to it
+/// would be an answer that is not true.
+fn plan_set_statement_timeout(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let up = sql.trim().trim_end_matches(';').to_ascii_uppercase();
+    let w: Vec<&str> = up.split_whitespace().collect();
+    let (n, unit) = match w[..] {
+        ["SET", "STATEMENT", "TIMEOUT", n] => (n, 1000),
+        ["SET", "STATEMENT", "TIMEOUT", n, u] => (
+            n,
+            match u {
+                "HOUR" => 3_600_000,
+                "MINUTE" => 60_000,
+                "SECOND" => 1000,
+                "MILLISECOND" => 1,
+                _ => return None,
+            },
+        ),
+        _ => return None,
+    };
+    if !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i32 = n.parse().ok()?;
+    // (SetSessionNode multiplies in a ULONG)
+    Some((Plan::SetStatementTimeout((n as u32).wrapping_mul(unit)), Vec::new()))
+}
+
+/// When a statement that starts now must end, and which of the two limits
+/// says so: its own (`p_sqldata_timeout`) before the attachment's
+/// (`DsqlRequest::setupTimer`).
+fn statement_deadline(own_ms: i32) -> Option<(std::time::Instant, i32)> {
+    let (ms, code) = match own_ms {
+        0 => (session_info().stmt_timeout, GDS_ATT_STMT_TIMEOUT),
+        n => (n as u32, GDS_REQ_STMT_TIMEOUT),
+    };
+    (ms != 0).then(|| (std::time::Instant::now() + std::time::Duration::from_millis(ms as u64), code))
+}
+
+/// Put a statement's deadline in force, or none.
+fn arm_deadline(d: Option<(std::time::Instant, i32)>) {
+    TIMEOUT_CODE.with(|c| c.set(d.map_or(GDS_ATT_STMT_TIMEOUT, |d| d.1)));
+    fire_crab_exe::set_deadline(d.map(|d| d.0));
+}
+
+/// The poll: `Err` once the running statement's time is up.
+fn check_deadline() -> Result<(), EvalErr> {
+    if fire_crab_exe::timed_out() {
+        return Err(timed_out_err());
+    }
+    Ok(())
+}
+
+/// A cancel, or the end of the attachment: no WHEN handler answers one
+/// (`isc_cancelled` in a WHEN ANY, measured), and it names no place.
+fn ends_the_statement(e: &EvalErr) -> bool {
+    matches!(e, EvalErr::StatementTimeout(_) | EvalErr::AttShutdown(_))
+}
+
+fn timed_out_err() -> EvalErr {
+    EvalErr::StatementTimeout(TIMEOUT_CODE.with(|c| c.get()))
+}
+
 /// `SET BIND OF <type> TO {<type> | LEGACY | NATIVE}` (parse.y
 /// set_bind; jrd/Coercion.cpp). The source and target types this server
 /// converts are the ones measured; anything else declines, and the
@@ -46532,6 +46707,10 @@ fn execute_dml(
             b.retain(|r| r.from != rule.from);
             b.push(*rule);
         });
+        return Ok((0, 0, 0));
+    }
+    if let Plan::SetStatementTimeout(ms) = plan {
+        set_statement_timeout(database, ctx, *ms);
         return Ok((0, 0, 0));
     }
     if let Plan::SetDecfloat { traps, round } = plan {
@@ -80906,6 +81085,7 @@ fn join_step(
         }
     }
     for l in &acc {
+        check_deadline()?;
         let mut matched = false;
         let ix: &[usize] = if rhash.is_some() {
             mirror_candidates(rhash.as_ref(), &part.keys, l, rrows.len(), &mut cand)
@@ -86025,6 +86205,8 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::SetTimeZone { .. }
         | Plan::SetDecfloat { .. }
         | Plan::SetBind(_)
+        | Plan::SetStatementTimeout(_)
+        | Plan::SessionReset
         | Plan::SetTimeZoneRefused(_) => build_describe(&[], params, att),
     }
 }
@@ -86052,7 +86234,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         Plan::TxControl { rollback, .. } => if *rollback { 11 } else { 10 },
         // isc_info_sql_stmt_ddl: what the engine reports for EVERY
         // session-management statement (dsql.cpp:887)
-        Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetTimeZoneRefused(_) => 5,
+        Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetStatementTimeout(_) | Plan::SessionReset | Plan::SetTimeZoneRefused(_) => 5,
         Plan::Savepoint { .. } => 14,
         Plan::Union { .. }
         | Plan::ProcSelect { .. }
@@ -86159,7 +86341,7 @@ fn stmt_flags_of(plan: &Plan) -> i32 {
     const FLAG_REPEAT_EXECUTE: i32 = 2;
     let ty = stmt_type_of(plan);
     // session management reports the DDL type but is not DDL
-    let session_mgmt = matches!(plan, Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetTimeZoneRefused(_));
+    let session_mgmt = matches!(plan, Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetStatementTimeout(_) | Plan::SessionReset | Plan::SetTimeZoneRefused(_));
     if ty == 5 && !session_mgmt {
         return 0;
     }
@@ -86824,6 +87006,14 @@ const GDS_DECFLOAT_INVALID_OPERATION: i32 = 335545141;
 const GDS_DECFLOAT_DIVIDE_BY_ZERO: i32 = 335545139;
 /// isc_decfloat_overflow - "Decimal float overflow.  The exponent of a
 /// result is greater than the magnitude allowed." (SQLSTATE 22003)
+const GDS_CANCELLED: i32 = 335544794;
+const GDS_SES_RESET_ERR: i32 = 335545206;
+const GDS_SES_RESET_OPEN_TRANS: i32 = 335545207;
+const GDS_SES_RESET_WARN: i32 = 335545208;
+const GDS_SES_RESET_TRAN_ROLLBACK: i32 = 335545209;
+/// the limit a timed-out statement ran past: the attachment's, its own
+const GDS_ATT_STMT_TIMEOUT: i32 = 335545128;
+const GDS_REQ_STMT_TIMEOUT: i32 = 335545129;
 const GDS_DECFLOAT_OVERFLOW: i32 = 335545142;
 /// `isc_exception_float_divide_by_zero` - SQLSTATE 22012
 const GDS_FLOAT_DIVIDE: i32 = 335544772;
@@ -87639,6 +87829,26 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(GDS_ARITH_EXCEPT)
                 .int(1) // isc_arg_gds
                 .int(GDS_TRANSLITERATION_FAILED);
+        }
+        EvalErr::SessionResetOpenTx(n) => {
+            w.int(1) // isc_arg_gds
+                .int(GDS_SES_RESET_ERR)
+                .int(1) // isc_arg_gds
+                .int(GDS_SES_RESET_OPEN_TRANS)
+                .int(4) // isc_arg_number
+                .int(*n);
+        }
+        EvalErr::AttShutdown(why) => {
+            w.int(1) // isc_arg_gds
+                .int(GDS_ATT_SHUTDOWN)
+                .int(1) // isc_arg_gds
+                .int(*why);
+        }
+        EvalErr::StatementTimeout(code) => {
+            w.int(1) // isc_arg_gds
+                .int(GDS_CANCELLED)
+                .int(1) // isc_arg_gds
+                .int(*code);
         }
         EvalErr::TransliterationFailedBare => {
             // a BLOB source raises the SAME failure WITHOUT the
@@ -90416,6 +90626,8 @@ fn emit_rows_inner(
         | Plan::SetTimeZone { .. }
         | Plan::SetDecfloat { .. }
         | Plan::SetBind(_)
+        | Plan::SetStatementTimeout(_)
+        | Plan::SessionReset
         | Plan::SetTimeZoneRefused(_)
         | Plan::InsertSelect { .. }
         | Plan::Insert { .. } | Plan::InsertRefused(_) | Plan::UpdateOrInsert { .. } | Plan::Merge { .. }
@@ -92515,6 +92727,8 @@ thread_local! {
     static DECFLOAT_TRAPS: std::cell::Cell<u8> = const { std::cell::Cell::new(7) };
     /// The session's `SET BIND` rules, oldest first ([bind_describe]).
     static SESSION_BINDS: std::cell::RefCell<Vec<BindRule>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// which limit the running statement's deadline came from
+    static TIMEOUT_CODE: std::cell::Cell<i32> = const { std::cell::Cell::new(GDS_ATT_STMT_TIMEOUT) };
     /// THIS CONNECTION'S OWN FACTS, for `CURRENT_CONNECTION` and the
     /// SYSTEM context keys bound to the session. A connection is one
     /// thread ([handle]), so the connect block's client identity, the
@@ -92540,6 +92754,8 @@ struct SessionInfo {
     /// the wire-crypt plugin op_crypt named, when the wire is encrypted
     crypt_plugin: Option<String>,
     compressed: bool,
+    /// `SET STATEMENT TIMEOUT`, in milliseconds; 0 = none
+    stmt_timeout: u32,
 }
 
 fn session_info() -> SessionInfo {
@@ -105713,6 +105929,14 @@ enum ArithOp {
 /// server would.
 #[derive(Debug, Clone, PartialEq)]
 enum EvalErr {
+    /// the statement ran past its time: `isc_cancelled` (HY008) and the
+    /// limit that said so (`thread_db::checkCancelState`)
+    StatementTimeout(i32),
+    /// the attachment was told to go while its statement ran
+    /// ([Database::kick_reason]): `isc_att_shutdown` and why
+    AttShutdown(i32),
+    /// `ALTER SESSION RESET` with other transactions open (how many are)
+    SessionResetOpenTx(i32),
     /// a window frame whose two bounds cannot meet - `isc_dsql_window_
     /// incompat_frames` (42000, -104): *If <window frame bound 1>
     /// specifies @1, then <window frame bound 2> shall not specify @2*.
@@ -115945,8 +116169,9 @@ impl Expr {
                                 "ISOLATION_LEVEL" => Value::Text("SNAPSHOT".into()),
                                 "LOCK_TIMEOUT" => Value::Text("-1".into()),
                                 "READ_ONLY" => Value::Text("FALSE".into()),
-                                "SESSION_IDLE_TIMEOUT" | "STATEMENT_TIMEOUT" => {
-                                    Value::Text("0".into())
+                                "SESSION_IDLE_TIMEOUT" => Value::Text("0".into()),
+                                "STATEMENT_TIMEOUT" => {
+                                    Value::Text(session_info().stmt_timeout.to_string())
                                 }
                                 "WIRE_COMPRESSED" => Value::Text(
                                     if session_info().compressed { "TRUE" } else { "FALSE" }.into(),
@@ -130167,6 +130392,8 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
         .or_else(|| plan_set_time_zone(text))
         .or_else(|| plan_set_decfloat(text))
         .or_else(|| plan_set_bind(text))
+        .or_else(|| plan_set_statement_timeout(text))
+        .or_else(|| plan_session_reset(text))
         .or_else(|| plan_set_statistics(text))
         .or_else(|| {
             if ddl_kw {
@@ -130731,6 +130958,7 @@ fn insert_select(
         match branch_rows_res(src, db, args) {
             Ok(rows) => rows,
             Err(e) if from_proc && !matches!(e, EvalErr::Unsupported) => return Err(ExecErr::Eval(e)),
+            Err(e @ EvalErr::StatementTimeout(_)) => return Err(ExecErr::Eval(e)),
             Err(_) => return Err("the SELECT feeding this INSERT is not one this server can run".into()),
         }
     };
@@ -133170,8 +133398,29 @@ fn render_psql_cond(c: &fire_crab_ods::expr::Cond, f: &PsqlFrame) -> Option<Stri
     })
 }
 
-/// Run one statement of a body. A loop is bounded so a runaway WHILE
-/// cannot hang the connection.
+/// The most rows a body may SUSPEND here: they are held until it ends.
+const SUSPEND_LIMIT: usize = 1_000_000;
+
+/// One more step of a body. A LOOP IS NOT BOUNDED, as the engine's is
+/// not (a body past a million steps used to refuse): what ends a runaway
+/// is the statement's timeout, or its attachment being shut down or
+/// deleted from MON$ATTACHMENTS - asked for every so many steps, as it
+/// takes a lock.
+fn psql_step(f: &PsqlFrame, steps: &mut u32, db: &Option<Database>) -> Result<(), PsqlStop> {
+    *steps = steps.wrapping_add(1);
+    check_deadline().map_err(psql_raise)?;
+    if *steps % 1024 == 0 {
+        if let Some(why) = db.as_ref().and_then(|d| d.kick_reason()) {
+            return Err(psql_raise(EvalErr::AttShutdown(why)));
+        }
+    }
+    if f.suspended.len() > SUSPEND_LIMIT {
+        return Err(PsqlStop::Unsupported);
+    }
+    Ok(())
+}
+
+/// Run one statement of a body.
 /// WHERE A RUNTIME ERROR WAS RAISED is the STATEMENT, not the
 /// expression inside it: the engine reports a division by zero in
 /// `N = 1/Z;` at the column of the `N`, not of the `/`. So an error
@@ -133253,6 +133502,9 @@ fn wrap_at_procedure(inner: EvalErr, at: Vec<String>) -> EvalErr {
         return inner;
     }
     match inner {
+        // a cancel names no place (measured: a block's loop past its
+        // timeout answers the HY008 pair alone)
+        e if ends_the_statement(&e) => e,
         EvalErr::AtProcedure { inner, at: mut below } => {
             // this frame's first line continues the callee's last item
             let mut lines = at.into_iter();
@@ -133371,10 +133623,7 @@ fn exec_psql_stmt_inner(
     db: &mut Option<Database>,
     ctx: &SessionCtx,
 ) -> Result<(), PsqlStop> {
-    *steps += 1;
-    if *steps > 1_000_000 {
-        return Err(PsqlStop::Unsupported); // runaway body
-    }
+    psql_step(f, steps, db)?;
     match s {
         TrigStmt::Assign { target, expr, raw, fallback, .. } => {
             // `x = gen_id(G, 0)` IS A READ, NOT A DRAW. A body that draws
@@ -133508,10 +133757,7 @@ fn exec_psql_stmt_inner(
                     Err(PsqlStop::Continue(t)) if t.is_none() || t.as_deref() == label.as_deref() => {}
                     Err(e) => return Err(e),
                 }
-                *steps += 1;
-                if *steps > 1_000_000 {
-                    return Err(PsqlStop::Unsupported);
-                }
+                psql_step(f, steps, db)?;
             }
             Ok(())
         }
@@ -133665,10 +133911,7 @@ fn exec_psql_stmt_inner(
                         Err(PsqlStop::Continue(t)) if t.is_none() || t.as_deref() == label.as_deref() => {}
                         Err(e) => return Err(e),
                     }
-                    *steps += 1;
-                    if *steps > 1_000_000 {
-                        return Err(PsqlStop::Unsupported);
-                    }
+                    psql_step(f, steps, db)?;
                 }
                 Ok(left)
             })();
@@ -133894,7 +134137,7 @@ fn exec_psql_stmt_inner(
             };
             match run() {
                 Ok(()) => Ok(()),
-                Err(PsqlStop::Raise(ex)) if !handlers.is_empty() => {
+                Err(PsqlStop::Raise(ex)) if !handlers.is_empty() && !ends_the_statement(&ex.as_eval_err()) => {
                     // WHICH HANDLER RUNS, measured rather than assumed -
                     // and it is NOT what the engine's own loop over a
                     // block's handlers looks like (StmtNodes.cpp:604,
@@ -134151,10 +134394,7 @@ fn exec_psql_stmt_inner(
                     Err(PsqlStop::Continue(t)) if t.is_none() || t.as_deref() == label.as_deref() => {}
                     Err(e) => return Err(e),
                 }
-                *steps += 1;
-                if *steps > 1_000_000 {
-                    return Err(PsqlStop::Unsupported);
-                }
+                psql_step(f, steps, db)?;
             }
             Ok(())
         }
@@ -136038,6 +136278,19 @@ fn runtime_with_position_rows(
     if matches!(e, EvalErr::AtProcedure { .. }) {
         return (e, Vec::new());
     }
+    // ...nor is a cancelled one: what it had sent by then is its rows
+    if ends_the_statement(&e) {
+        let sends = fire_crab_exe::take_interrupted_sends();
+        let rows = database.as_ref().and_then(|db| {
+            let blr = fire_crab_exe::procedure_blr(&db.bytes(), db.page_size, name).ok()?;
+            let req = fire_crab_exe::parse(&blr).ok()?;
+            match proc_blr_outcome(db, name, &req, sends) {
+                BlrProcOutcome::Rows(rows, _) => Some(rows),
+                _ => None,
+            }
+        });
+        return (e, rows.unwrap_or_default());
+    }
     match run_procedure(database, name, args, ctx, first_only) {
         Err(ProcErr { status: Some(EvalErr::AtProcedure { inner, at }), rows, .. }) if *inner == e => {
             (EvalErr::AtProcedure { inner, at }, rows)
@@ -136406,16 +136659,14 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
             let typed = match e.as_str() {
                 "integer divide by zero" => EvalErr::DivideByZero,
                 "integer overflow" => EvalErr::IntegerOverflow,
+                fire_crab_exe::TIMED_OUT => timed_out_err(),
                 fire_crab_exe::INT128_NARROWED => EvalErr::IntegerOverflowArith,
                 "numeric value is out of range" => EvalErr::NumericOutOfRange,
                 _ => return BlrProcOutcome::Outside,
             };
-            debug_assert!(fire_crab_exe::is_runtime_error(&e));
+            debug_assert!(fire_crab_exe::is_runtime_error(&e) || e == fire_crab_exe::TIMED_OUT);
             return BlrProcOutcome::Runtime(match at.and_then(|at| positions.iter().find(|p| p.2 as u32 == at)) {
-                Some((line, col, _)) => EvalErr::AtProcedure {
-                    inner: Box::new(typed),
-                    at: vec![format!("At procedure {} line: {}, col: {}", quoted_qualified_pkg(name), line, col)],
-                },
+                Some((line, col, _)) => wrap_at_procedure(typed, vec![format!("At procedure {} line: {}, col: {}", quoted_qualified_pkg(name), line, col)]),
                 None => typed,
             });
         }
@@ -136622,6 +136873,7 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
             let typed = match e.as_str() {
                 "integer divide by zero" => Some(EvalErr::DivideByZero),
                 "integer overflow" => Some(EvalErr::IntegerOverflow),
+                fire_crab_exe::TIMED_OUT => Some(timed_out_err()),
                 fire_crab_exe::INT128_NARROWED => Some(EvalErr::IntegerOverflowArith),
                 "numeric value is out of range" => Some(EvalErr::NumericOutOfRange),
                 _ => e
@@ -136638,10 +136890,7 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
                     if let Err(why) = exe_generators_stand(db, &failed.generators, None) {
                         return out(&why);
                     }
-                    BlrProcOutcome::Runtime(EvalErr::AtProcedure {
-                        inner: Box::new(typed),
-                        at: vec![format!("At procedure {} line: {}, col: {}", quoted_qualified_pkg(name), line, col)],
-                    })
+                    BlrProcOutcome::Runtime(wrap_at_procedure(typed, vec![format!("At procedure {} line: {}, col: {}", quoted_qualified_pkg(name), line, col)]))
                 }
                 // No place known: the caller recovers one by running the
                 // body AGAIN in the source interpreter
@@ -136793,6 +137042,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
             return match e.as_str() {
                 "integer divide by zero" => FnBlrOutcome::Runtime(EvalErr::DivideByZero),
                 "integer overflow" => FnBlrOutcome::Runtime(EvalErr::IntegerOverflow),
+                fire_crab_exe::TIMED_OUT => FnBlrOutcome::Runtime(timed_out_err()),
                 fire_crab_exe::INT128_NARROWED => FnBlrOutcome::Runtime(EvalErr::IntegerOverflowArith),
                 "numeric value is out of range" => {
                     FnBlrOutcome::Runtime(EvalErr::NumericOutOfRange)
@@ -147535,6 +147785,9 @@ fn after_auth(
     // once its first fetch arrives (the engine's BufferedStream under a
     // scrollable RSE) - see [ScrollState]
     let mut scrollable: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    // when each executed statement must end ([statement_deadline]): the
+    // clock starts at the execute and runs on over its cursor's fetches
+    let mut deadlines: std::collections::HashMap<i32, (std::time::Instant, i32)> = std::collections::HashMap::new();
     // the user-function calls the CURRENT plan holds (see [FnCall])
     let mut fn_calls: std::rc::Rc<Vec<FnCall>> = std::rc::Rc::new(Vec::new());
     // a prepared SELECT's row window whose counts are `?`, by handle
@@ -147640,6 +147893,8 @@ fn after_auth(
             Err(_) => break,
         };
         if std::env::var("FC_SRV_TRACE").is_ok() { eprintln!("[srv] op-loop got op = {}", op); }
+        // no statement is running: the last one's deadline is not this op's
+        arm_deadline(None);
         // the image this op's expressions read blobs from (see BLOB_CTX)
         BLOB_CTX.with(|c| *c.borrow_mut() = database.as_ref().map(|d| (d.bytes(), d.page_size)));
         // the database a per-row subquery in this op's expressions runs
@@ -147807,6 +148062,7 @@ fn after_auth(
                 if best >= 20 {
                     read_int(&mut s, &mut dec)?; // p_sqlst_flags
                 }
+                arm_deadline(statement_deadline(0));
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
                 CURRENT_USER_NAME.with(|u| *u.borrow_mut() = user.to_string());
                 CURRENT_SQL.with(|c| *c.borrow_mut() = stmt_text_decode(&sql, att_cs.id));
@@ -147918,6 +148174,10 @@ fn after_auth(
                             respond_eval_error(&mut s, &mut enc, &e)?;
                         }
                     }
+                    Some((Plan::SessionReset, _)) => {
+                        last_dml = (0, 0, 0);
+                        respond_session_reset(&mut s, &mut enc, &mut database, &SessionCtx { user, attach_id }, resp_tx)?;
+                    }
                     Some((p, ps)) if ps.is_empty() => {
                         match execute_dml(&p, &mut database, &[], &SessionCtx { user, attach_id }) {
                             Ok(counts) => {
@@ -147997,6 +148257,7 @@ fn after_auth(
                 if best >= 20 {
                     read_int(&mut s, &mut dec)?; // p_sqlst_flags
                 }
+                arm_deadline(statement_deadline(0));
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
                 let raw_text = stmt_text_decode(&sql, att_cs.id);
                 RAW_STMT.with(|r| *r.borrow_mut() = raw_text.clone());
@@ -148225,6 +148486,8 @@ fn after_auth(
                     .or_else(|| plan_set_time_zone(&stmt_sql))
                     .or_else(|| plan_set_decfloat(&stmt_sql))
                     .or_else(|| plan_set_bind(&stmt_sql))
+                    .or_else(|| plan_set_statement_timeout(&stmt_sql))
+                    .or_else(|| plan_session_reset(&stmt_sql))
                     .or_else(|| plan_set_statistics(&stmt_sql))
                     .map(|(p, ps)| (std::rc::Rc::new(p), std::rc::Rc::new(ps)))
                 {
@@ -148802,9 +149065,17 @@ fn after_auth(
                 // op_execute grew trailing fields across protocol versions;
                 // a client that negotiated a newer version always sends them,
                 // and not draining them desyncs the (encrypted) stream.
-                if best >= 16 {
-                    read_int(&mut s, &mut dec)?; // p_sqldata_timeout
-                }
+                let own_timeout = if best >= 16 {
+                    read_int(&mut s, &mut dec)? // p_sqldata_timeout
+                } else {
+                    0
+                };
+                let deadline = statement_deadline(own_timeout);
+                match deadline {
+                    Some(d) => deadlines.insert(cur_stmt, d),
+                    None => deadlines.remove(&cur_stmt),
+                };
+                arm_deadline(deadline);
                 if best >= 18 {
                     let flags = read_int(&mut s, &mut dec)?; // p_sqldata_cursor_flags
                     if flags & 1 != 0 {
@@ -148978,6 +149249,8 @@ fn after_auth(
                         | Plan::SetTimeZone { .. }
                         | Plan::SetDecfloat { .. }
         | Plan::SetBind(_)
+        | Plan::SetStatementTimeout(_)
+        | Plan::SessionReset
                         | Plan::SetTimeZoneRefused(_)
                 ) {
                     // DML and DDL execute here (not at fetch): write the
@@ -149059,6 +149332,9 @@ fn after_auth(
                         // nothing is written and the transaction goes on
                         last_dml = (0, 0, 0);
                         respond_drop_refused(&mut s, &mut enc, &name, on_type, n)?;
+                    } else if let Plan::SessionReset = &*plan {
+                        last_dml = (0, 0, 0);
+                        respond_session_reset(&mut s, &mut enc, &mut database, &SessionCtx { user, attach_id }, resp_tx)?;
                     } else if let Plan::TxControl { rollback, retain } = &*plan {
                         // ending the transaction discards every mark
                         if let Some(d) = database.as_mut() { d.savepoints.clear(); }
@@ -149109,6 +149385,15 @@ fn after_auth(
                             );
                         }
                         last_dml = (0, 0, 0);
+                        // (its handle is freed as op_commit's is: kept, each
+                        // SQL COMMIT left a dead transaction in the table and
+                        // in MON$TRANSACTIONS)
+                        if !*retain {
+                            if let Some(d) = database.as_mut() {
+                                d.close_tx();
+                            }
+                        }
+                        publish_txs(&database, attach_id);
                         // THE TRANSACTION IS GONE, and the answer says so:
                         // the engine's object field is 0 after a DSQL
                         // COMMIT / ROLLBACK (only RETAIN keeps it), and the
@@ -150263,6 +150548,15 @@ fn after_auth(
                 // kicked by a forced shutdown: the engine's vector, no work
                 if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
                     respond_kicked(&mut s, &mut enc, why)?;
+                    continue;
+                }
+                // (an expired one raises whatever the client asks next of it,
+                // even with rows in hand - but a body's that ran out at the
+                // execute come ahead of the error they were kept with)
+                let owed = matches!(&*plan, Plan::ProcRows { then: Some(e), .. } if ends_the_statement(e));
+                arm_deadline(if owed { None } else { deadlines.get(&cur_stmt).copied() });
+                if let Err(e) = check_deadline() {
+                    respond_eval_error(&mut s, &mut enc, &e)?;
                     continue;
                 }
                 // A SCROLLABLE CURSOR scrolls over its materialised result
@@ -152364,9 +152658,17 @@ fn after_auth(
                 let out_fmt = parse_out_blr(&out_blr)
                     .map(|slots| OutFmt { slots, att: att_cs });
                 read_int(&mut s, &mut dec)?; // out message number
-                if best >= 16 {
-                    read_int(&mut s, &mut dec)?; // p_sqldata_timeout
-                }
+                let own_timeout = if best >= 16 {
+                    read_int(&mut s, &mut dec)? // p_sqldata_timeout
+                } else {
+                    0
+                };
+                let deadline = statement_deadline(own_timeout);
+                match deadline {
+                    Some(d) => deadlines.insert(cur_stmt, d),
+                    None => deadlines.remove(&cur_stmt),
+                };
+                arm_deadline(deadline);
                 if best >= 18 {
                     let flags = read_int(&mut s, &mut dec)?; // p_sqldata_cursor_flags
                     if flags & 1 != 0 {
