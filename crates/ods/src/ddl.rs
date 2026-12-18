@@ -1205,6 +1205,9 @@ fn rebuild_runtime_blob(
     let base_fid = fid_of("RDB$BASE_FIELD");
     let vctx_fid = fid_of("RDB$VIEW_CONTEXT");
     let mut view_links: Vec<(String, i64, String)> = Vec::new();
+    // a column with grants of its own: the engine takes its class from here
+    let class_fid = fid_of("RDB$SECURITY_CLASS");
+    let mut classes: Vec<(String, String)> = Vec::new();
 
     // collect (field_id, name, source, position, not_null), by field id
     let text = |v: Option<&Value>| match v {
@@ -1257,6 +1260,9 @@ fn rebuild_runtime_blob(
             {
                 view_links.push((name.clone(), *c, b.trim_end().to_string()));
             }
+        }
+        if let Some(c) = class_fid.and_then(|f| text(vals.get(f))).filter(|c| !c.is_empty()) {
+            classes.push((name.clone(), c));
         }
         fields.push((id as u16, name, src, pos as u16, not_null, default, identity));
     });
@@ -1385,6 +1391,9 @@ fn rebuild_runtime_blob(
         }
         if *not_null {
             runtime.push(seg(21, &NONNULL_BLR)); // RSR_field_not_null
+        }
+        if let Some((_, class)) = classes.iter().find(|(n, _)| n == name) {
+            runtime.push(seg(8, class.as_bytes())); // RSR_security_class
         }
         // re-emit an identity field's generator (22) and type (23) so an ALTER
         // does not strip it - without them the column stops auto-generating
@@ -1791,7 +1800,7 @@ pub fn alter_table_add_columns(
         ("RDB$FIELD_SCALE", SysVal::I(col.scale as i64)),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
         // an auto-domain is owned by the table's owner (no security class)
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ];
     if subtype_carried(col.field_type) {
@@ -2372,7 +2381,7 @@ pub fn create_domain(file: &mut crate::Image, page_size: usize, col: &ColumnDef)
         ("RDB$FIELD_SCALE", SysVal::I(col.scale as i64)),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
         ("RDB$SECURITY_CLASS", SysVal::S(&class)),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ];
     if subtype_carried(col.field_type) {
@@ -2480,7 +2489,7 @@ pub fn declare_filter(
             ("RDB$OUTPUT_SUB_TYPE", SysVal::I(output as i64)),
             ("RDB$SYSTEM_FLAG", SysVal::I(0)),
             ("RDB$SECURITY_CLASS", SysVal::S(&class)),
-            ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+            ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ],
     )?;
     advance_oldest_transactions(file, page_size)
@@ -5539,7 +5548,7 @@ pub fn create_table(
             ("RDB$FIELD_SCALE", SysVal::I(c.scale as i64)),
             ("RDB$SYSTEM_FLAG", SysVal::I(0)),
             // an auto-domain is owned by the table's owner (no security class)
-            ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+            ("RDB$OWNER_NAME", SysVal::S(effective_user())),
             ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
         ];
         if subtype_carried(c.field_type) {
@@ -5687,7 +5696,7 @@ pub fn create_table(
             ("RDB$FLAGS", SysVal::I(1)), // REL_sql
             // 0 persistent, 4 GTT ON COMMIT PRESERVE, 5 GTT ON COMMIT DELETE
             ("RDB$RELATION_TYPE", SysVal::I(relation_type)),
-            ("RDB$OWNER_NAME", SysVal::S("SYSDBA")),
+            ("RDB$OWNER_NAME", SysVal::S(effective_user())),
             ("RDB$SECURITY_CLASS", SysVal::S(&class)),
             ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ];
@@ -6245,7 +6254,7 @@ fn insert_auto_field_row(file: &mut crate::Image, page_size: usize, source: &str
         ("RDB$FIELD_LENGTH", SysVal::I(catalog_field_length(c))),
         ("RDB$FIELD_SCALE", SysVal::I(c.scale as i64)),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ];
     if subtype_carried(c.field_type) {
@@ -6569,7 +6578,7 @@ pub fn restore_computed_domain(
         ("RDB$FIELD_LENGTH", SysVal::I(catalog_field_length(c))),
         ("RDB$FIELD_SCALE", SysVal::I(c.scale as i64)),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
         ("RDB$SECURITY_CLASS", SysVal::S(&class)),
         ("RDB$COMPUTED_BLR", SysVal::B(blr_id)),
@@ -6676,7 +6685,7 @@ fn restore_view_with(
         ("RDB$FIELD_ID", SysVal::I(fields.len() as i64)),
         ("RDB$VIEW_BLR", SysVal::B(blob_id_bytes(relations_rel, blr))),
         ("RDB$VIEW_SOURCE", SysVal::B(blob_id_bytes(relations_rel, src))),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ]
     .into_iter()
@@ -10201,6 +10210,20 @@ fn walk_rows_at(
 /// sweep collects both), which is also what keeps the catalog INDEX
 /// entries valid: they point at deleted stubs, exactly as after an
 /// engine-side DELETE.
+/// Does any row of a system relation answer to `pred`?
+fn any_row(file: &crate::Image, page_size: usize, rel_name: &str, pred: &impl Fn(&[Value]) -> bool) -> bool {
+    let (Some(rel), Some(formats)) =
+        (crate::resolve_relation(file, page_size, rel_name), system_relation_formats(file, page_size, rel_name))
+    else {
+        return false;
+    };
+    let mut found = false;
+    if let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) {
+        walk_rows(file, page_size, rel, descs, |v| found |= pred(v));
+    }
+    found
+}
+
 fn delete_catalog_rows(
     file: &mut crate::Image,
     page_size: usize,
@@ -11783,6 +11806,13 @@ fn generator_id_taken(file: &crate::Image, page_size: usize, id: i64) -> bool {
 /// `02 01 03 06 SYSDBA 00 02 06 01 03 0c 00 00`.
 const ACL_SEQUENCE_OWNER: &[u8] = &[6, 1, 3, 12];
 
+/// ...of a procedure or function: execute in place of usage.
+const ACL_ROUTINE_OWNER: &[u8] = &[6, 1, 3, 11];
+
+/// ...and of a PACKAGE, which the engine compiles as it does a table,
+/// with execute for references (measured).
+const ACL_PACKAGE_OWNER: &[u8] = &[6, 1, 3, 7, 9, 8, 4, 11];
+
 /// The privileges the owner of a TABLE holds: the same three object
 /// privileges - alter, control, drop - then insert, update, delete,
 /// select and references. Probe of an engine-created table's `RDB$ACL`:
@@ -11953,7 +11983,7 @@ fn write_generator(
             ("RDB$GENERATOR_ID", SysVal::I(id)),
             ("RDB$SYSTEM_FLAG", SysVal::I(system_flag)),
             ("RDB$SECURITY_CLASS", SysVal::S(&class)),
-            ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+            ("RDB$OWNER_NAME", SysVal::S(effective_user())),
             ("RDB$INITIAL_VALUE", SysVal::I(initial)),
             ("RDB$GENERATOR_INCREMENT", SysVal::I(step)),
         ],
@@ -11983,10 +12013,52 @@ fn next_generator_number(
     draw_from_counter(file, page_size, "RDB$GENERATOR_NAME", false, 1, count, &used, fallback)
 }
 
-/// The owner every fire-crab-written catalog object belongs to. The
-/// server attaches as SYSDBA; the engine writes
-/// `attachment->getEffectiveUserName()`.
+/// The owner assumed where a catalog row names none.
 const OWNER: &str = "SYSDBA";
+
+thread_local! {
+    static EFFECTIVE_USER: std::cell::Cell<&'static str> = const { std::cell::Cell::new(OWNER) };
+}
+
+/// Who the DDL of this thread runs as, and so who owns what it creates and
+/// is the grantor of what it grants (`attachment->getEffectiveUserName()`).
+/// Each name is kept once for the life of the process.
+pub fn set_effective_user(name: &str) {
+    static NAMES: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if effective_user() == name {
+        return;
+    }
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = match names.get(name) {
+        Some(n) => *n,
+        None => {
+            let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+            names.insert(n);
+            n
+        }
+    };
+    EFFECTIVE_USER.with(|u| u.set(kept));
+}
+
+thread_local! {
+    static REVOKE_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Does this thread's REVOKE reach what others granted? An administrator's
+/// does (GRANT_REVOKE_ON_ANY_OBJECT); anybody else's, their own grants.
+pub fn set_revoke_any(any: bool) {
+    REVOKE_ANY.with(|r| r.set(any));
+}
+
+/// May this REVOKE take a row with this `RDB$GRANTOR`?
+fn may_revoke(grantor: Option<&Value>) -> bool {
+    REVOKE_ANY.with(|r| r.get()) || text_eq(grantor, effective_user())
+}
+
+fn effective_user() -> &'static str {
+    EFFECTIVE_USER.with(|u| u.get())
+}
 
 /// The owner's `WITH GRANT OPTION` rows in `RDB$USER_PRIVILEGES` - one
 /// per privilege letter, user type 8 (obj_user) and the object's own
@@ -12010,8 +12082,8 @@ fn store_privileges(
             "RDB$USER_PRIVILEGES",
             rel,
             &[
-                ("RDB$USER", SysVal::S(OWNER)),
-                ("RDB$GRANTOR", SysVal::S(OWNER)),
+                ("RDB$USER", SysVal::S(effective_user())),
+                ("RDB$GRANTOR", SysVal::S(effective_user())),
                 ("RDB$PRIVILEGE", SysVal::S(p)),
                 ("RDB$GRANT_OPTION", SysVal::I(1)),
                 ("RDB$RELATION_NAME", SysVal::S(name)),
@@ -12081,6 +12153,7 @@ const SCL_UPDATE: u32 = 256;
 const SCL_REFERENCES: u32 = 512;
 const SCL_EXECUTE: u32 = 1024;
 const SCL_USAGE: u32 = 2048;
+const SCL_CREATE: u32 = 4096;
 
 /// A relation owner's privilege mask (grant.epp:121-128): control, drop,
 /// alter, then the four DML and references.
@@ -12097,6 +12170,9 @@ const OWNER_RELATION_PRIVS: u32 = SCL_CONTROL
 /// (probe: the owner ACE bytes are 6 1 3 11).
 const OWNER_PROCEDURE_PRIVS: u32 = SCL_ALTER | SCL_CONTROL | SCL_DROP | SCL_EXECUTE;
 
+/// A package owner's ([ACL_PACKAGE_OWNER]).
+const OWNER_PACKAGE_PRIVS: u32 = OWNER_PROCEDURE_PRIVS | SCL_INSERT | SCL_UPDATE | SCL_DELETE | SCL_SELECT;
+
 /// A usage-object (sequence, exception) owner's privilege mask: alter,
 /// control, drop, usage (probe: the owner ACE bytes are 6 1 3 12).
 const OWNER_USAGE_PRIVS: u32 = SCL_ALTER | SCL_CONTROL | SCL_DROP | SCL_USAGE;
@@ -12110,6 +12186,11 @@ fn sql_priv_flag(letter: char) -> u32 {
         'U' => SCL_UPDATE,
         'D' => SCL_DELETE,
         'R' => SCL_REFERENCES,
+        'X' => SCL_EXECUTE,
+        'G' => SCL_USAGE,
+        'C' => SCL_CREATE,
+        'L' => SCL_ALTER,
+        'O' => SCL_DROP,
         _ => 0,
     }
 }
@@ -12129,6 +12210,7 @@ fn move_priv(mask: u32) -> Vec<u8> {
         (SCL_REFERENCES, 10),
         (SCL_EXECUTE, 11),
         (SCL_USAGE, 12),
+        (SCL_CREATE, 13),
     ];
     ORDER
         .iter()
@@ -12137,23 +12219,68 @@ fn move_priv(mask: u32) -> Vec<u8> {
         .collect()
 }
 
-/// An ACL under construction: ordered (person, mask) entries; a `None`
-/// person is the all-users wildcard.
-type AclList = Vec<(Option<String>, u32)>;
+/// Whom a privilege is granted to: a name and its `RDB$USER_TYPE` (obj.h).
+/// `kind` is None where the statement wrote a bare name, which is a role
+/// when the database has one of that name and a user otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grantee {
+    pub name: String,
+    pub kind: Option<i64>,
+}
+
+pub const USER_KIND: i64 = 8;
+pub const ROLE_KIND: i64 = 13;
+
+impl From<&str> for Grantee {
+    fn from(name: &str) -> Self {
+        Grantee { name: name.to_string(), kind: None }
+    }
+}
+
+impl PartialEq<&str> for Grantee {
+    fn eq(&self, other: &&str) -> bool {
+        self.name == *other
+    }
+}
+
+impl Grantee {
+    fn kind_in(&self, file: &crate::Image, page_size: usize) -> i64 {
+        self.kind.unwrap_or_else(|| {
+            if self.name != "PUBLIC" && role_named(file, page_size, &self.name) { ROLE_KIND } else { USER_KIND }
+        })
+    }
+}
+
+/// The schema a grantee that is a schema's object lives in: a view, a
+/// trigger, a procedure, a function, a package.
+fn grantee_schema(kind: i64) -> Option<&'static str> {
+    matches!(kind, 1 | 2 | 5 | 15 | 18).then_some("PUBLIC")
+}
+
+/// Who an ACL entry is for, in the order the engine sorts them (name, then
+/// type); `None` is the all-users wildcard.
+type Who = Option<(String, i64)>;
+
+fn person(name: &str) -> Who {
+    Some((name.to_string(), USER_KIND))
+}
+
+/// An ACL under construction: ordered (who, mask) entries.
+type AclList = Vec<(Who, u32)>;
 
 /// grant_user (grant.epp:653): append a person's ACE, unless the mask is
 /// empty (then nothing is added).
-fn acl_grant_user(acl: &mut AclList, person: Option<String>, privs: u32) {
+fn acl_grant_user(acl: &mut AclList, who: Who, privs: u32) {
     if privs != 0 {
-        acl.push((person, privs));
+        acl.push((who, privs));
     }
 }
 
 /// squeeze_acl (grant.epp:1045): find a person's ACE, remove it, return
 /// its privileges (0 if absent). The removal is what lets a re-grant move
 /// the person to the end of the list.
-fn acl_squeeze(acl: &mut AclList, person: &str) -> u32 {
-    if let Some(i) = acl.iter().position(|(p, _)| p.as_deref() == Some(person)) {
+fn acl_squeeze(acl: &mut AclList, who: &(String, i64)) -> u32 {
+    if let Some(i) = acl.iter().position(|(p, _)| p.as_ref() == Some(who)) {
         acl.remove(i).1
     } else {
         0
@@ -12163,10 +12290,24 @@ fn acl_squeeze(acl: &mut AclList, person: &str) -> u32 {
 /// Serialize an [AclList] to the engine's acl.h version-2 bytes.
 fn acl_serialize(acl: &AclList) -> Vec<u8> {
     let mut out = vec![2u8]; // ACL_version
-    for (person, privs) in acl {
+    for (who, privs) in acl {
         out.push(1); // ACL_id_list
-        if let Some(name) = person {
-            out.push(3); // id_person
+        if let Some((name, kind)) = who {
+            // grant_user (grant.epp:653)
+            out.push(match kind {
+                1 => 7,   // id_view
+                2 => 9,   // id_trigger
+                5 => 10,  // id_procedure
+                13 => 11, // id_sql_role
+                15 => 13, // id_function
+                18 => 12, // id_package
+                20 => 15, // id_privilege
+                _ => 3,   // id_person
+            });
+            if let Some(schema) = grantee_schema(*kind) {
+                out.push(schema.len() as u8);
+                out.extend_from_slice(schema.as_bytes());
+            }
             out.push(name.len() as u8);
             out.extend_from_slice(name.as_bytes());
         }
@@ -12186,9 +12327,11 @@ struct RecomputedAcls {
     relation: Vec<u8>,
     /// (field name, that field's class ACL bytes), fields with grants
     fields: Vec<(String, Vec<u8>)>,
-    /// the RDB$DEFAULT_CLASS ACL bytes, present only when field grants
-    /// added relation-level ACEs (the engine's `restrct`)
-    default: Option<Vec<u8>>,
+    /// the RDB$DEFAULT_CLASS ACL bytes: the relation's grants without what
+    /// the column grants added. Every GRANT writes it - the engine means
+    /// to only when column grants made a difference, but compares a list
+    /// with its end mark to one without
+    default: Vec<u8>,
 }
 
 /// Recompute a relation's ACLs from the privileges now in
@@ -12202,8 +12345,8 @@ struct RecomputedAcls {
 fn recompute_acls(file: &crate::Image, page_size: usize, table: &str, owner: &str) -> RecomputedAcls {
     use std::collections::BTreeMap;
     let mut public_priv = 0u32;
-    let mut rel_grantees: BTreeMap<String, u32> = BTreeMap::new();
-    let mut field_rows: BTreeMap<(String, String), u32> = BTreeMap::new();
+    let mut rel_grantees: BTreeMap<(String, i64), u32> = BTreeMap::new();
+    let mut field_rows: BTreeMap<(String, (String, i64)), u32> = BTreeMap::new();
 
     if let (Some(rel), Some(formats)) = (
         crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES"),
@@ -12212,8 +12355,9 @@ fn recompute_acls(file: &crate::Image, page_size: usize, table: &str, owner: &st
         if let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) {
             let cols = relation_columns(file, page_size, "RDB$USER_PRIVILEGES");
             let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-            if let (Some(u_f), Some(p_f), Some(rn_f), Some(fn_f), Some(ot_f)) = (
+            if let (Some(u_f), Some(ut_f), Some(p_f), Some(rn_f), Some(fn_f), Some(ot_f)) = (
                 fid("RDB$USER"),
+                fid("RDB$USER_TYPE"),
                 fid("RDB$PRIVILEGE"),
                 fid("RDB$RELATION_NAME"),
                 fid("RDB$FIELD_NAME"),
@@ -12227,7 +12371,8 @@ fn recompute_acls(file: &crate::Image, page_size: usize, table: &str, owner: &st
                         Some(Value::Text(t)) => t.trim_end().to_string(),
                         _ => return,
                     };
-                    if user.eq_ignore_ascii_case(owner) {
+                    let kind = grantee_kind(v.get(ut_f));
+                    if user == owner && kind == USER_KIND {
                         return; // the owner ACE is fixed, not read from rows
                     }
                     let flag = match v.get(p_f) {
@@ -12241,10 +12386,10 @@ fn recompute_acls(file: &crate::Image, page_size: usize, table: &str, owner: &st
                     }
                     match v.get(fn_f) {
                         Some(Value::Text(t)) => {
-                            *field_rows.entry((t.trim_end().to_string(), user)).or_default() |= flag;
+                            *field_rows.entry((t.trim_end().to_string(), (user, kind))).or_default() |= flag;
                         }
-                        _ if user == "PUBLIC" => public_priv |= flag,
-                        _ => *rel_grantees.entry(user).or_default() |= flag,
+                        _ if user == "PUBLIC" && kind == USER_KIND => public_priv |= flag,
+                        _ => *rel_grantees.entry((user, kind)).or_default() |= flag,
                     }
                 });
             }
@@ -12252,11 +12397,12 @@ fn recompute_acls(file: &crate::Image, page_size: usize, table: &str, owner: &st
     }
 
     // GRANT_privileges: owner, then relation-level grantees (get_user_privs)
-    let mut acl: AclList = vec![(Some(owner.to_string()), OWNER_RELATION_PRIVS)];
+    let mut acl: AclList = vec![(person(owner), OWNER_RELATION_PRIVS)];
     for (user, mask) in &rel_grantees {
-        acl_grant_user(&mut acl, Some(user.clone()), public_priv | mask);
+        // (only a user's own entry takes in what PUBLIC holds)
+        let public = if user.1 == USER_KIND { public_priv } else { 0 };
+        acl_grant_user(&mut acl, Some(user.clone()), public | mask);
     }
-    let base_len = acl.len();
     let acl_start = acl.clone();
 
     // save_field_privileges: fold field grantees into acl (squeeze+reappend)
@@ -12283,7 +12429,7 @@ fn recompute_acls(file: &crate::Image, page_size: usize, table: &str, owner: &st
             field_public = 0;
             field_acl = acl_start.clone();
         }
-        if u != "PUBLIC" {
+        if u.0 != "PUBLIC" || u.1 != USER_KIND {
             let fp = public_priv | mask | acl_squeeze(&mut field_acl, u);
             acl_grant_user(&mut field_acl, Some(u.clone()), fp);
             let rp = public_priv | mask | acl_squeeze(&mut acl, u);
@@ -12297,26 +12443,21 @@ fn recompute_acls(file: &crate::Image, page_size: usize, table: &str, owner: &st
         fields_out.push(finish_field(of, field_acl, field_public, public_priv));
     }
 
-    // finish the relation class (all-users wildcard) and, if field grants
-    // added relation ACEs, the default class without them (restrct)
+    // finish the relation class (all-users wildcard), and the default
+    // class without the entries the column grants added
     let mut rel_final = acl.clone();
     if aggregate_public != 0 {
         rel_final.push((None, aggregate_public));
     }
-    let default = if acl.len() != base_len {
-        let mut da = acl_start;
-        if public_priv != 0 {
-            da.push((None, public_priv));
-        }
-        Some(acl_serialize(&da))
-    } else {
-        None
-    };
+    let mut default = acl_start;
+    if public_priv != 0 {
+        default.push((None, public_priv));
+    }
 
     RecomputedAcls {
         relation: acl_serialize(&rel_final),
         fields: fields_out,
-        default,
+        default: acl_serialize(&default),
     }
 }
 
@@ -12455,6 +12596,7 @@ fn recompute_relation_acl(
     write_class_acl(file, page_size, &class, &acls.relation)?;
 
     // each granted field's class (create SQL$GRANT<n> if the field has none)
+    let mut classes_changed = false;
     let granted: std::collections::BTreeSet<&str> =
         acls.fields.iter().map(|(f, _)| f.as_str()).collect();
     for (field, field_acl) in &acls.fields {
@@ -12478,6 +12620,7 @@ fn recompute_relation_acl(
                     ],
                 )?;
                 set_field_security_class(file, page_size, table, field, Some(&c))?;
+                classes_changed = true;
                 continue;
             }
         };
@@ -12493,12 +12636,15 @@ fn recompute_relation_acl(
                 text_eq(v.get(cls_f), &c)
             })?;
             set_field_security_class(file, page_size, table, &field, None)?;
+            classes_changed = true;
         }
     }
+    if classes_changed {
+        refresh_runtime_deferred(file, page_size, table)?;
+    }
 
-    // the default class, only when field grants added relation-level ACEs
-    if let Some(default_acl) = &acls.default {
-        write_class_acl(file, page_size, &default_class, default_acl)?;
+    if !default_class.is_empty() {
+        write_class_acl(file, page_size, &default_class, &acls.default)?;
     }
     Ok(())
 }
@@ -12603,7 +12749,7 @@ pub fn grant_privileges_deferred(
             }
             let acls = recompute_acls(file, page_size, name, &owner);
             upsert_class_acl(file, page_size, &class, &acls.relation)?;
-            let default_acl = acls.default.clone().unwrap_or_else(|| acls.relation.clone());
+            let default_acl = acls.default.clone();
             if default_class.is_empty() {
                 let id = generator_id_by_name(file, page_size, "SQL$DEFAULT").ok_or("no SQL$DEFAULT generator")?;
                 let c = format!("SQL$DEFAULT{}", gen::bump(file, page_size, id, 1)?);
@@ -12636,6 +12782,12 @@ pub fn grant_privileges_deferred(
         15 => {
             let Some((owner, class)) = function_owner_class(file, page_size, name) else { return Ok(()) };
             let acl = build_object_acl(file, page_size, name, 15, "X", &owner, OWNER_PROCEDURE_PRIVS, SCL_EXECUTE);
+            upsert_class_acl(file, page_size, &class, &acl)
+        }
+        // obj_package_header
+        18 => {
+            let Some((owner, class)) = package_owner_class(file, page_size, name) else { return Ok(()) };
+            let acl = build_object_acl(file, page_size, name, 18, "X", &owner, OWNER_PACKAGE_PRIVS, SCL_EXECUTE);
             upsert_class_acl(file, page_size, &class, &acl)
         }
         // obj_generator
@@ -13073,48 +13225,184 @@ fn view_base_fields(file: &crate::Image, page_size: usize, view: &str) -> Vec<(i
 /// Whether a matching `RDB$USER_PRIVILEGES` row already exists - by
 /// grantee, letter and field (`None` = the relation-level, NULL-field
 /// row) - so a re-`GRANT` does not duplicate it.
-fn priv_row_present(
+fn priv_row_option(
     file: &crate::Image,
     page_size: usize,
-    table: &str,
-    grantee: &str,
+    object: (&str, i64),
+    grantee: (&str, i64),
     letter: char,
     field: Option<&str>,
-) -> bool {
-    let (Some(rel), Some(formats)) = (
-        crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES"),
-        system_relation_formats(file, page_size, "RDB$USER_PRIVILEGES"),
-    ) else {
-        return false;
-    };
-    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else {
-        return false;
-    };
+) -> Option<i64> {
+    let rel = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")?;
+    let formats = system_relation_formats(file, page_size, "RDB$USER_PRIVILEGES")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
     let cols = relation_columns(file, page_size, "RDB$USER_PRIVILEGES");
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-    let (Some(u_f), Some(p_f), Some(rn_f), Some(fn_f)) = (
-        fid("RDB$USER"),
-        fid("RDB$PRIVILEGE"),
-        fid("RDB$RELATION_NAME"),
-        fid("RDB$FIELD_NAME"),
-    ) else {
-        return false;
-    };
+    let (u_f, ut_f, g_f, p_f) =
+        (fid("RDB$USER")?, fid("RDB$USER_TYPE")?, fid("RDB$GRANTOR")?, fid("RDB$PRIVILEGE")?);
+    let (rn_f, fn_f, ot_f, go_f) =
+        (fid("RDB$RELATION_NAME")?, fid("RDB$FIELD_NAME")?, fid("RDB$OBJECT_TYPE")?, fid("RDB$GRANT_OPTION")?);
     let letter = letter.to_string();
-    let mut present = false;
+    let mut option = None;
     walk_rows(file, page_size, rel, descs, |v| {
-        if text_is(v.get(rn_f), table)
-            && text_eq(v.get(u_f), grantee)
+        if text_is(v.get(rn_f), object.0)
+            && int_eq(v.get(ot_f), object.1)
+            && text_eq(v.get(u_f), grantee.0)
+            && grantee_kind(v.get(ut_f)) == grantee.1
             && text_eq(v.get(p_f), &letter)
-            && match field {
-                Some(f) => text_is(v.get(fn_f), f),
-                None => matches!(v.get(fn_f), None | Some(Value::Null)),
-            }
+            && text_eq(v.get(g_f), effective_user())
+            // (a role's row keeps DEFAULT in the column)
+            && (object.1 == 13
+                || match field {
+                    Some(f) => text_is(v.get(fn_f), f),
+                    None => matches!(v.get(fn_f), None | Some(Value::Null)),
+                })
         {
-            present = true;
+            option = Some(match v.get(go_f) {
+                Some(Value::Int(n)) => *n,
+                _ => 0,
+            });
         }
     });
-    present
+    option
+}
+
+/// One privilege granted: a row per grantor. A grant repeated is nothing
+/// new, unless it brings the grant option ([raise_option]).
+#[allow(clippy::too_many_arguments)]
+fn grant_row(
+    file: &mut crate::Image,
+    page_size: usize,
+    object: (&str, i64),
+    schema_bound: bool,
+    grantee: (&str, i64),
+    letter: char,
+    field: Option<&str>,
+    option: i64,
+) -> Result<(), String> {
+    let upriv = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")
+        .ok_or("no RDB$USER_PRIVILEGES relation")?;
+    if let Some(held) = priv_row_option(file, page_size, object, grantee, letter, field) {
+        if held < option {
+            patch_privilege(file, page_size, object, grantee, letter, field, &[("RDB$GRANT_OPTION", SysVal::I(option))])?;
+        }
+        if object.1 == 13 && field.is_some() {
+            patch_privilege(file, page_size, object, grantee, letter, field, &[("RDB$FIELD_NAME", SysVal::S("D"))])?;
+        }
+        return Ok(());
+    }
+    let letter = letter.to_string();
+    let mut row = vec![
+        ("RDB$USER", SysVal::S(grantee.0)),
+        ("RDB$GRANTOR", SysVal::S(effective_user())),
+        ("RDB$PRIVILEGE", SysVal::S(&letter)),
+        ("RDB$GRANT_OPTION", SysVal::I(option)),
+        ("RDB$RELATION_NAME", SysVal::S(object.0)),
+        ("RDB$USER_TYPE", SysVal::I(grantee.1)),
+        ("RDB$OBJECT_TYPE", SysVal::I(object.1)),
+    ];
+    if schema_bound {
+        row.push(("RDB$RELATION_SCHEMA_NAME", SysVal::S("PUBLIC")));
+    }
+    if let Some(schema) = grantee_schema(grantee.1) {
+        row.push(("RDB$USER_SCHEMA_NAME", SysVal::S(schema)));
+    }
+    if let Some(f) = field {
+        row.push(("RDB$FIELD_NAME", SysVal::S(f)));
+    }
+    sys_insert(file, page_size, "RDB$USER_PRIVILEGES", upriv, &row)
+}
+
+/// Change this grantor's row of one privilege.
+fn patch_privilege(
+    file: &mut crate::Image,
+    page_size: usize,
+    object: (&str, i64),
+    grantee: (&str, i64),
+    letter: char,
+    field: Option<&str>,
+    set: &[(&str, SysVal)],
+) -> Result<(), String> {
+    let upriv = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")
+        .ok_or("no RDB$USER_PRIVILEGES relation")?;
+    let mine = privilege_rows(file, page_size, object, grantee, letter, field)?;
+    let g_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$GRANTOR")?;
+    patch_sys_row(
+        file,
+        page_size,
+        "RDB$USER_PRIVILEGES",
+        upriv,
+        move |v| mine(v) && text_eq(v.get(g_f), effective_user()),
+        set,
+    )
+}
+
+/// The rows of one privilege a REVOKE may take. One of the whole table
+/// takes the privilege's column rows with it, as the engine's does.
+fn privilege_rows(
+    file: &crate::Image,
+    page_size: usize,
+    object: (&str, i64),
+    grantee: (&str, i64),
+    letter: char,
+    field: Option<&str>,
+) -> Result<impl Fn(&[Value]) -> bool + 'static, String> {
+    let fid = |n: &str| sys_fid(file, page_size, "RDB$USER_PRIVILEGES", n);
+    let (rn_f, ot_f, u_f, ut_f) =
+        (fid("RDB$RELATION_NAME")?, fid("RDB$OBJECT_TYPE")?, fid("RDB$USER")?, fid("RDB$USER_TYPE")?);
+    let (p_f, fn_f, g_f) = (fid("RDB$PRIVILEGE")?, fid("RDB$FIELD_NAME")?, fid("RDB$GRANTOR")?);
+    let (name, kind, user, user_kind) = (object.0.to_string(), object.1, grantee.0.to_string(), grantee.1);
+    let (letter, field) = (letter.to_string(), field.map(str::to_string));
+    Ok(move |v: &[Value]| {
+        text_is(v.get(rn_f), &name)
+            && int_eq(v.get(ot_f), kind)
+            && text_eq(v.get(u_f), &user)
+            && grantee_kind(v.get(ut_f)) == user_kind
+            && text_eq(v.get(p_f), &letter)
+            && may_revoke(v.get(g_f))
+            && (kind == 13 || field.as_ref().is_none_or(|f| text_is(v.get(fn_f), f)))
+    })
+}
+
+thread_local! {
+    /// What the statement running now revoked without its being granted:
+    /// `(privilege, object, grantee)`, as the engine's warning names them.
+    static REVOKE_MISSES: std::cell::RefCell<Vec<[String; 3]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The revokes that found nothing since the last call: the engine answers
+/// them with a warning each and a success.
+pub fn take_revoke_misses() -> Vec<[String; 3]> {
+    REVOKE_MISSES.with(|m| if m.borrow().is_empty() { Vec::new() } else { std::mem::take(&mut *m.borrow_mut()) })
+}
+
+/// Note it, once however often the statement repeats it (the columns of
+/// one list are one warning).
+fn note_revoke_miss(letter: char, object: (&str, bool), grantee: (&str, i64)) {
+    let privilege = match letter {
+        'S' => "SELECT",
+        'I' => "INSERT",
+        'U' => "UPDATE",
+        'D' => "DELETE",
+        'R' => "REFERENCE",
+        'X' => "EXECUTE",
+        'G' => "USAGE",
+        'M' => "ROLE",
+        'C' => "CREATE",
+        'L' => "ALTER",
+        _ => "DROP",
+    };
+    let quoted = |name: &str, in_schema: bool| {
+        let q = name.replace('"', "\"\"");
+        if in_schema { format!("\"PUBLIC\".\"{q}\"") } else { format!("\"{q}\"") }
+    };
+    let miss = [privilege.to_string(), quoted(object.0, object.1), quoted(grantee.0, grantee_schema(grantee.1).is_some())];
+    REVOKE_MISSES.with(|m| {
+        let mut m = m.borrow_mut();
+        if !m.contains(&miss) {
+            m.push(miss);
+        }
+    });
 }
 
 /// `GRANT <privileges> [(<fields>)] ON [TABLE] <table> TO <grantees>
@@ -13140,7 +13428,7 @@ pub fn grant_table(
     file: &mut crate::Image,
     page_size: usize,
     table: &str,
-    grantees: &[String],
+    grantees: &[Grantee],
     privileges: &[char],
     fields: &[String],
     grant_option: bool,
@@ -13176,56 +13464,32 @@ pub fn grant_table(
     };
 
     for grantee in grantees {
-        let grantee = grantee.trim().trim_matches('"').to_ascii_uppercase();
+        let kind = grantee.kind_in(file, page_size);
+        let grantee = &grantee.name;
         for &letter in privileges {
             for &field in &slots {
-                if revoke {
-                    let (g, t, l) = (grantee.clone(), table.clone(), letter.to_string());
-                    let want_field = field.map(|f| f.to_string());
-                    let rn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
-                    let u_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER")?;
-                    let p_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$PRIVILEGE")?;
-                    let fn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$FIELD_NAME")?;
-                    let matches_row = move |v: &[Value]| {
-                        text_is(v.get(rn_f), &t)
-                            && text_eq(v.get(u_f), &g)
-                            && text_eq(v.get(p_f), &l)
-                            && match &want_field {
-                                Some(f) => text_is(v.get(fn_f), f),
-                                None => matches!(v.get(fn_f), None | Some(Value::Null)),
-                            }
-                    };
-                    if option_only {
-                        // REVOKE GRANT OPTION FOR: keep the privilege, clear
-                        // its grant option (the ACL does not carry it, so it
-                        // is not recomputed)
-                        patch_sys_row(
-                            file,
-                            page_size,
-                            "RDB$USER_PRIVILEGES",
-                            upriv,
-                            matches_row,
-                            &[("RDB$GRANT_OPTION", SysVal::I(0))],
-                        )?;
-                    } else {
-                        delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", matches_row)?;
-                    }
-                } else if !priv_row_present(file, page_size, &table, &grantee, letter, field) {
-                    let letter = letter.to_string();
-                    let mut row = vec![
-                        ("RDB$USER", SysVal::S(&grantee)),
-                        ("RDB$GRANTOR", SysVal::S(OWNER)),
-                        ("RDB$PRIVILEGE", SysVal::S(&letter)),
-                        ("RDB$GRANT_OPTION", SysVal::I(if grant_option { 1 } else { 0 })),
-                        ("RDB$RELATION_NAME", SysVal::S(&table)),
-                        ("RDB$USER_TYPE", SysVal::I(8)),
-                        ("RDB$OBJECT_TYPE", SysVal::I(0)),
-                        ("RDB$RELATION_SCHEMA_NAME", SysVal::S("PUBLIC")),
-                    ];
-                    if let Some(f) = field {
-                        row.push(("RDB$FIELD_NAME", SysVal::S(f)));
-                    }
-                    sys_insert(file, page_size, "RDB$USER_PRIVILEGES", upriv, &row)?;
+                let object = (table.as_str(), 0);
+                if !revoke {
+                    grant_row(file, page_size, object, true, (grantee, kind), letter, field, grant_option as i64)?;
+                    continue;
+                }
+                let rows = privilege_rows(file, page_size, object, (grantee, kind), letter, field)?;
+                if !any_row(file, page_size, "RDB$USER_PRIVILEGES", &rows) {
+                    note_revoke_miss(letter, (&table, true), (grantee, kind));
+                    continue;
+                }
+                if option_only {
+                    // the privilege stays, its grant option goes
+                    patch_sys_row(
+                        file,
+                        page_size,
+                        "RDB$USER_PRIVILEGES",
+                        upriv,
+                        rows,
+                        &[("RDB$GRANT_OPTION", SysVal::I(0))],
+                    )?;
+                } else {
+                    delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", rows)?;
                 }
             }
         }
@@ -13246,11 +13510,9 @@ pub fn grant_table(
 /// A grantee is `(name, user type)`: 8 a user, 13 a role. A second grant
 /// of the same privilege writes nothing.
 ///
-/// NOT WRITTEN: the `SQL$..` security class's ACL, which is what the
-/// engine itself consults - this server enforces no DDL privilege, and a
-/// file handed to the engine would show the grant without honouring it.
-/// A REVOKE of what was never granted is the engine's WARNING and a
-/// success; here it is an error (recorded).
+/// The kind's `SQL$D<type><schema>` class, which is what is consulted, is
+/// compiled again after it ([recompute_ddl_acl]).
+/// A REVOKE of what was never granted is a warning ([take_revoke_misses]).
 pub fn grant_ddl(
     file: &mut crate::Image,
     page_size: usize,
@@ -13265,49 +13527,46 @@ pub fn grant_ddl(
 ) -> Result<(), String> {
     let upriv = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")
         .ok_or("no RDB$USER_PRIVILEGES relation")?;
-    let rn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
-    let u_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER")?;
-    let p_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$PRIVILEGE")?;
-    let ot_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
     for (grantee, user_type) in grantees {
         for &letter in letters {
-            let present = priv_row_present(file, page_size, sql_name, grantee, letter, None);
-            if revoke {
-                if !present {
-                    return Err(format!("{} on {} is not granted to {}", letter, sql_name, grantee));
-                }
-                let (g, t, l) = (grantee.clone(), sql_name.to_string(), letter.to_string());
-                let matches_row = move |v: &[Value]| {
-                    text_is(v.get(rn_f), &t)
-                        && text_eq(v.get(u_f), &g)
-                        && text_eq(v.get(p_f), &l)
-                        && matches!(v.get(ot_f), Some(Value::Int(o)) if *o == object_type)
-                };
-                if option_only {
-                    patch_sys_row(file, page_size, "RDB$USER_PRIVILEGES", upriv, matches_row,
-                        &[("RDB$GRANT_OPTION", SysVal::I(0))])?;
-                } else {
-                    delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", matches_row)?;
-                }
-            } else if !present {
-                let letter = letter.to_string();
-                let mut row = vec![
-                    ("RDB$USER", SysVal::S(grantee)),
-                    ("RDB$GRANTOR", SysVal::S(OWNER)),
-                    ("RDB$PRIVILEGE", SysVal::S(&letter)),
-                    ("RDB$GRANT_OPTION", SysVal::I(if grant_option { 1 } else { 0 })),
-                    ("RDB$RELATION_NAME", SysVal::S(sql_name)),
-                    ("RDB$USER_TYPE", SysVal::I(*user_type)),
-                    ("RDB$OBJECT_TYPE", SysVal::I(object_type)),
-                ];
-                if schema_bound {
-                    row.push(("RDB$RELATION_SCHEMA_NAME", SysVal::S("PUBLIC")));
-                }
-                sys_insert(file, page_size, "RDB$USER_PRIVILEGES", upriv, &row)?;
+            let (object, who) = ((sql_name, object_type), (grantee.as_str(), *user_type));
+            if !revoke {
+                grant_row(file, page_size, object, schema_bound, who, letter, None, grant_option as i64)?;
+                continue;
+            }
+            let rows = privilege_rows(file, page_size, object, who, letter, None)?;
+            if !any_row(file, page_size, "RDB$USER_PRIVILEGES", &rows) {
+                note_revoke_miss(letter, (sql_name, schema_bound), who);
+                continue;
+            }
+            if option_only {
+                patch_sys_row(file, page_size, "RDB$USER_PRIVILEGES", upriv, rows,
+                    &[("RDB$GRANT_OPTION", SysVal::I(0))])?;
+            } else {
+                delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", rows)?;
             }
         }
     }
+    if !option_only {
+        recompute_ddl_acl(file, page_size, sql_name, object_type, schema_bound)?;
+    }
     advance_oldest_transactions(file, page_size)
+}
+
+/// The class of a kind's DDL privileges (`SCL_getDdlSecurityClassName`):
+/// the database owner's create, alter and drop, and the grantees'.
+fn recompute_ddl_acl(
+    file: &mut crate::Image,
+    page_size: usize,
+    sql_name: &str,
+    object_type: i64,
+    schema_bound: bool,
+) -> Result<(), String> {
+    let owner = relation_security(file, page_size, "RDB$DATABASE").map_or_else(|| OWNER.to_string(), |(_, o, _)| o);
+    let mask = SCL_CREATE | SCL_DROP | SCL_ALTER;
+    let acl = build_object_acl(file, page_size, sql_name, object_type, "CLO", &owner, mask, 0);
+    let class = format!("SQL$D{:02}{}", object_type, if schema_bound { "PUBLIC" } else { "" });
+    upsert_class_acl(file, page_size, &class, &acl)
 }
 
 /// Whether `RDB$ROLES` holds a role of this name (a grantee written with
@@ -13363,6 +13622,14 @@ fn procedure_owner_class(file: &crate::Image, page_size: usize, proc: &str) -> O
     out
 }
 
+/// A privilege row's `RDB$USER_TYPE`.
+fn grantee_kind(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Int(n)) => *n,
+        _ => USER_KIND,
+    }
+}
+
 /// A non-relation object's (procedure, function, sequence) security-class ACL
 /// from the grants now in `RDB$USER_PRIVILEGES`: the owner ACE (`owner_mask`),
 /// then every other grantee with `grantee_flag`, alphabetically, with `PUBLIC`
@@ -13379,9 +13646,12 @@ fn build_object_acl(
     owner_mask: u32,
     grantee_flag: u32,
 ) -> Vec<u8> {
-    use std::collections::BTreeSet;
-    let mut named: BTreeSet<String> = BTreeSet::new();
-    let mut has_public = false;
+    let letters: Vec<(String, u32)> = priv_letter
+        .chars()
+        .map(|c| (c.to_string(), if priv_letter.len() == 1 { grantee_flag } else { sql_priv_flag(c) }))
+        .collect();
+    let mut named: std::collections::BTreeMap<(String, i64), u32> = std::collections::BTreeMap::new();
+    let mut public = 0;
     if let (Some(rel), Some(formats)) = (
         crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES"),
         system_relation_formats(file, page_size, "RDB$USER_PRIVILEGES"),
@@ -13389,25 +13659,27 @@ fn build_object_acl(
         if let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) {
             let cols = relation_columns(file, page_size, "RDB$USER_PRIVILEGES");
             let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-            if let (Some(u_f), Some(rn_f), Some(p_f), Some(ot_f)) = (
+            if let (Some(u_f), Some(ut_f), Some(rn_f), Some(p_f), Some(ot_f)) = (
                 fid("RDB$USER"),
+                fid("RDB$USER_TYPE"),
                 fid("RDB$RELATION_NAME"),
                 fid("RDB$PRIVILEGE"),
                 fid("RDB$OBJECT_TYPE"),
             ) {
                 walk_rows(file, page_size, rel, descs, |v| {
+                    let Some((_, flag)) = letters.iter().find(|(l, _)| text_eq(v.get(p_f), l)) else { return };
                     if text_is(v.get(rn_f), name)
-                        && text_eq(v.get(p_f), priv_letter)
                         && matches!(v.get(ot_f), Some(Value::Int(t)) if *t == object_type)
                     {
                         if let Some(Value::Text(u)) = v.get(u_f) {
                             let u = u.trim_end();
-                            if u.eq_ignore_ascii_case(owner) {
+                            let kind = grantee_kind(v.get(ut_f));
+                            if kind == USER_KIND && u == owner {
                                 // the owner's implicit full-privilege ACE
-                            } else if u.eq_ignore_ascii_case("PUBLIC") {
-                                has_public = true;
+                            } else if kind == USER_KIND && u == "PUBLIC" {
+                                public |= *flag;
                             } else {
-                                named.insert(u.to_string());
+                                *named.entry((u.to_string(), kind)).or_default() |= *flag;
                             }
                         }
                     }
@@ -13415,13 +13687,12 @@ fn build_object_acl(
             }
         }
     }
-    let mut acl: AclList = vec![(Some(owner.to_string()), owner_mask)];
-    for u in named {
-        acl_grant_user(&mut acl, Some(u), grantee_flag);
+    let mut acl: AclList = vec![(person(owner), owner_mask)];
+    for (who, mask) in named {
+        let mask = if who.1 == USER_KIND { mask | public } else { mask };
+        acl_grant_user(&mut acl, Some(who), mask);
     }
-    if has_public {
-        acl_grant_user(&mut acl, None, grantee_flag);
-    }
+    acl_grant_user(&mut acl, None, public);
     acl_serialize(&acl)
 }
 
@@ -13474,39 +13745,21 @@ fn grant_object(
     class: &str,
     owner_mask: u32,
     grantee_flag: u32,
-    grantees: &[String],
+    grantees: &[Grantee],
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
-    let upriv = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")
-        .ok_or("no RDB$USER_PRIVILEGES relation")?;
     let letter = priv_letter.chars().next().unwrap_or('X');
     for grantee in grantees {
-        let grantee = grantee.trim().trim_matches('"').to_ascii_uppercase();
+        let kind = grantee.kind_in(file, page_size);
+        let grantee = &grantee.name;
         if revoke {
-            let (g, p, pl) = (grantee.clone(), name.to_string(), priv_letter.to_string());
-            let u_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER")?;
-            let rn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
-            let pr_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$PRIVILEGE")?;
-            let ot_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
-            delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| {
-                text_eq(v.get(u_f), &g)
-                    && text_eq(v.get(rn_f), &p)
-                    && text_eq(v.get(pr_f), &pl)
-                    && matches!(v.get(ot_f), Some(Value::Int(t)) if *t == object_type)
-            })?;
-        } else if !priv_row_present(file, page_size, name, &grantee, letter, None) {
-            let row = vec![
-                ("RDB$USER", SysVal::S(&grantee)),
-                ("RDB$GRANTOR", SysVal::S(owner)),
-                ("RDB$PRIVILEGE", SysVal::S(priv_letter)),
-                ("RDB$GRANT_OPTION", SysVal::I(if grant_option { 1 } else { 0 })),
-                ("RDB$RELATION_NAME", SysVal::S(name)),
-                ("RDB$USER_TYPE", SysVal::I(8)),
-                ("RDB$OBJECT_TYPE", SysVal::I(object_type)),
-                ("RDB$RELATION_SCHEMA_NAME", SysVal::S("PUBLIC")),
-            ];
-            sys_insert(file, page_size, "RDB$USER_PRIVILEGES", upriv, &row)?;
+            let rows = privilege_rows(file, page_size, (name, object_type), (grantee, kind), letter, None)?;
+            if delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", rows)? == 0 {
+                note_revoke_miss(letter, (name, true), (grantee, kind));
+            }
+        } else {
+            grant_row(file, page_size, (name, object_type), true, (grantee, kind), letter, None, grant_option as i64)?;
         }
     }
     let acl = build_object_acl(
@@ -13529,7 +13782,7 @@ pub fn grant_procedure(
     file: &mut crate::Image,
     page_size: usize,
     proc: &str,
-    grantees: &[String],
+    grantees: &[Grantee],
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
@@ -13542,13 +13795,36 @@ pub fn grant_procedure(
     )
 }
 
+fn package_owner_class(file: &crate::Image, page_size: usize, name: &str) -> Option<(String, String)> {
+    object_owner_class(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME", name)
+}
+
+/// `GRANT EXECUTE ON PACKAGE <p> TO <grantees> [WITH GRANT OPTION]` and its
+/// `REVOKE ... FROM` inverse (object type 18, privilege `X`).
+pub fn grant_package(
+    file: &mut crate::Image,
+    page_size: usize,
+    package: &str,
+    grantees: &[Grantee],
+    grant_option: bool,
+    revoke: bool,
+) -> Result<(), String> {
+    let package = package.trim().trim_matches('"').to_ascii_uppercase();
+    let (owner, class) =
+        package_owner_class(file, page_size, &package).ok_or_else(|| format!("Package {} not found", package))?;
+    grant_object(
+        file, page_size, &package, 18, "X", &owner, &class, OWNER_PACKAGE_PRIVS, SCL_EXECUTE,
+        grantees, grant_option, revoke,
+    )
+}
+
 /// `GRANT EXECUTE ON FUNCTION <f> TO <grantees> [WITH GRANT OPTION]` and its
 /// `REVOKE ... FROM` inverse (object type 15, privilege `X`).
 pub fn grant_function(
     file: &mut crate::Image,
     page_size: usize,
     func: &str,
-    grantees: &[String],
+    grantees: &[Grantee],
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
@@ -13597,7 +13873,7 @@ pub fn grant_sequence(
     file: &mut crate::Image,
     page_size: usize,
     seq: &str,
-    grantees: &[String],
+    grantees: &[Grantee],
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
@@ -13650,7 +13926,7 @@ pub fn grant_exception(
     file: &mut crate::Image,
     page_size: usize,
     exc: &str,
-    grantees: &[String],
+    grantees: &[Grantee],
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
@@ -13695,51 +13971,15 @@ fn role_owner_class(file: &crate::Image, page_size: usize, role: &str) -> Option
     out
 }
 
-/// Whether a user already holds membership of a role (an `M` /
-/// object-type-13 row in `RDB$USER_PRIVILEGES`).
-fn role_member_present(file: &crate::Image, page_size: usize, role: &str, grantee: &str) -> bool {
-    let (Some(rel), Some(formats)) = (
-        crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES"),
-        system_relation_formats(file, page_size, "RDB$USER_PRIVILEGES"),
-    ) else {
-        return false;
-    };
-    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else {
-        return false;
-    };
-    let cols = relation_columns(file, page_size, "RDB$USER_PRIVILEGES");
-    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-    let (Some(u_f), Some(rn_f), Some(p_f), Some(ot_f)) = (
-        fid("RDB$USER"),
-        fid("RDB$RELATION_NAME"),
-        fid("RDB$PRIVILEGE"),
-        fid("RDB$OBJECT_TYPE"),
-    ) else {
-        return false;
-    };
-    let mut present = false;
-    walk_rows(file, page_size, rel, descs, |v| {
-        if text_eq(v.get(rn_f), role)
-            && text_eq(v.get(u_f), grantee)
-            && text_eq(v.get(p_f), "M")
-            && int_eq(v.get(ot_f), 13)
-        {
-            present = true;
-        }
-    });
-    present
-}
-
 /// Recompute a role's own security-class ACL: the owner (alter, control,
 /// drop), then each member holding the role `WITH ADMIN OPTION`
 /// (grant_option = 2) alphabetically, with the `drop` privilege the engine
 /// gives an admin member (grant.epp maps a role membership to `"O"` =
 /// drop). A member without the admin option is not in the ACL.
 fn recompute_role_acl(file: &mut crate::Image, page_size: usize, role: &str) -> Result<(), String> {
-    use std::collections::BTreeSet;
     let (owner, class) = role_owner_class(file, page_size, role)
         .ok_or_else(|| format!("role {} has no security class", role))?;
-    let mut admins: BTreeSet<String> = BTreeSet::new();
+    let mut admins: std::collections::BTreeSet<(String, i64)> = std::collections::BTreeSet::new();
     if let (Some(rel), Some(formats)) = (
         crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES"),
         system_relation_formats(file, page_size, "RDB$USER_PRIVILEGES"),
@@ -13747,8 +13987,9 @@ fn recompute_role_acl(file: &mut crate::Image, page_size: usize, role: &str) -> 
         if let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) {
             let cols = relation_columns(file, page_size, "RDB$USER_PRIVILEGES");
             let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-            if let (Some(u_f), Some(rn_f), Some(p_f), Some(ot_f), Some(go_f)) = (
+            if let (Some(u_f), Some(ut_f), Some(rn_f), Some(p_f), Some(ot_f), Some(go_f)) = (
                 fid("RDB$USER"),
+                fid("RDB$USER_TYPE"),
                 fid("RDB$RELATION_NAME"),
                 fid("RDB$PRIVILEGE"),
                 fid("RDB$OBJECT_TYPE"),
@@ -13762,8 +14003,9 @@ fn recompute_role_acl(file: &mut crate::Image, page_size: usize, role: &str) -> 
                     {
                         if let Some(Value::Text(t)) = v.get(u_f) {
                             let u = t.trim_end().to_string();
-                            if !u.eq_ignore_ascii_case(&owner) {
-                                admins.insert(u);
+                            let kind = grantee_kind(v.get(ut_f));
+                            if u != owner || kind != USER_KIND {
+                                admins.insert((u, kind));
                             }
                         }
                     }
@@ -13771,7 +14013,7 @@ fn recompute_role_acl(file: &mut crate::Image, page_size: usize, role: &str) -> 
             }
         }
     }
-    let mut acl: AclList = vec![(Some(owner), SCL_ALTER | SCL_CONTROL | SCL_DROP)];
+    let mut acl: AclList = vec![(person(&owner), SCL_ALTER | SCL_CONTROL | SCL_DROP)];
     for user in &admins {
         acl.push((Some(user.clone()), SCL_DROP));
     }
@@ -13788,7 +14030,7 @@ fn recompute_role_acl(file: &mut crate::Image, page_size: usize, role: &str) -> 
 pub fn revoke_all_on_all(
     file: &mut crate::Image,
     page_size: usize,
-    grantees: &[String],
+    grantees: &[Grantee],
 ) -> Result<(), String> {
     let upriv = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")
         .ok_or("no RDB$USER_PRIVILEGES relation")?;
@@ -13804,11 +14046,17 @@ pub fn revoke_all_on_all(
         Some(Value::Text(t)) => Some(t.trim_end().to_string()),
         _ => None,
     };
+    let ut_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER_TYPE")?;
+    let g_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$GRANTOR")?;
+    let mut misses: Vec<[String; 3]> = Vec::new();
     for grantee in grantees {
+        let user_kind = grantee.kind_in(file, page_size);
+        let one = vec![Grantee { name: grantee.name.clone(), kind: Some(user_kind) }];
+        let grantee = &grantee.name;
         // (object, privilege letter, column, object type)
         let mut held: Vec<(String, char, Option<String>, i64)> = Vec::new();
         walk_rows(file, page_size, upriv, descs, |v| {
-            if !text_eq(v.get(u_f), grantee) {
+            if !text_eq(v.get(u_f), grantee) || grantee_kind(v.get(ut_f)) != user_kind || !may_revoke(v.get(g_f)) {
                 return;
             }
             let (Some(object), Some(letter)) = (text(v.get(rn_f)), text(v.get(p_f)).and_then(|l| l.chars().next())) else {
@@ -13820,27 +14068,38 @@ pub fn revoke_all_on_all(
             };
             held.push((object, letter, text(v.get(fn_f)), kind));
         });
-        let one = vec![grantee.clone()];
+        if held.is_empty() {
+            misses.push(["ALL".to_string(), "ALL".to_string(), grantee.clone()]);
+        }
         for (object, letter, field, kind) in &held {
             let fields: Vec<String> = field.iter().cloned().collect();
             let done = match kind {
                 0 | 1 => grant_table(file, page_size, object, &one, &[*letter], &fields, false, true, false),
                 5 => grant_procedure(file, page_size, object, &one, false, true),
                 15 => grant_function(file, page_size, object, &one, false, true),
+                18 => grant_package(file, page_size, object, &one, false, true),
                 14 => grant_sequence(file, page_size, object, &one, false, true),
                 7 => grant_exception(file, page_size, object, &one, false, true),
-                13 => grant_role(file, page_size, object, &one, false, true),
+                13 => grant_role(file, page_size, object, &one, false, false, true),
+                k if *k >= 21 => {
+                    let schema_bound = !matches!(k, 21 | 30 | 33 | 39);
+                    let who = [(grantee.clone(), user_kind)];
+                    grant_ddl(file, page_size, &[*letter], object, *k, schema_bound, &who, false, true, false)
+                }
                 _ => Err(String::new()),
             };
             if done.is_err() {
                 // no REVOKE of its own (or its object is gone): the row
                 let (g, o, l) = (grantee.clone(), object.clone(), letter.to_string());
                 delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v: &[Value]| {
-                    text_eq(v.get(u_f), &g) && text_is(v.get(rn_f), &o) && text_eq(v.get(p_f), &l)
+                    text_eq(v.get(u_f), &g) && grantee_kind(v.get(ut_f)) == user_kind && text_is(v.get(rn_f), &o) && text_eq(v.get(p_f), &l)
+                        && may_revoke(v.get(g_f))
                 })?;
             }
         }
     }
+    // (a row taken with an earlier one is no miss)
+    REVOKE_MISSES.with(|m| *m.borrow_mut() = misses);
     advance_oldest_transactions(file, page_size)
 }
 
@@ -13855,46 +14114,28 @@ pub fn grant_role(
     file: &mut crate::Image,
     page_size: usize,
     role: &str,
-    grantees: &[String],
+    grantees: &[Grantee],
     admin_option: bool,
+    default: bool,
     revoke: bool,
 ) -> Result<(), String> {
     let role = role.trim().trim_matches('"').to_ascii_uppercase();
     if find_role(file, page_size, &role).is_none() {
         return Err(format!("SQL role \"{}\" does not exist", role));
     }
-    let upriv = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES")
-        .ok_or("no RDB$USER_PRIVILEGES relation")?;
     for grantee in grantees {
-        let grantee = grantee.trim().trim_matches('"').to_ascii_uppercase();
+        let kind = grantee.kind_in(file, page_size);
+        let grantee = &grantee.name;
         if revoke {
-            let (g, r) = (grantee.clone(), role.clone());
-            let rn_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
-            let u_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER")?;
-            let p_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$PRIVILEGE")?;
-            let ot_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
-            delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| {
-                text_eq(v.get(rn_f), &r)
-                    && text_eq(v.get(u_f), &g)
-                    && text_eq(v.get(p_f), "M")
-                    && int_eq(v.get(ot_f), 13)
-            })?;
-        } else if !role_member_present(file, page_size, &role, &grantee) {
-            sys_insert(
-                file,
-                page_size,
-                "RDB$USER_PRIVILEGES",
-                upriv,
-                &[
-                    ("RDB$USER", SysVal::S(&grantee)),
-                    ("RDB$GRANTOR", SysVal::S(OWNER)),
-                    ("RDB$PRIVILEGE", SysVal::S("M")),
-                    ("RDB$GRANT_OPTION", SysVal::I(if admin_option { 2 } else { 0 })),
-                    ("RDB$RELATION_NAME", SysVal::S(&role)),
-                    ("RDB$USER_TYPE", SysVal::I(8)),
-                    ("RDB$OBJECT_TYPE", SysVal::I(13)),
-                ],
-            )?;
+            let rows = privilege_rows(file, page_size, (&role, 13), (grantee, kind), 'M', None)?;
+            if delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", rows)? == 0 {
+                note_revoke_miss('M', (&role, false), (grantee, kind));
+            }
+        } else {
+            // GRANT DEFAULT: the role is in force without being asked for
+            let field = default.then_some("D");
+            let option = if admin_option { 2 } else { 0 };
+            grant_row(file, page_size, (&role, 13), false, (grantee, kind), 'M', field, option)?;
         }
     }
     recompute_role_acl(file, page_size, &role)?;
@@ -13918,7 +14159,7 @@ fn next_security_class(
         "SQL${}",
         gen::bump(file, page_size, gen::SECURITY_CLASS, 1)?
     );
-    store_security_class(file, page_size, &class, OWNER, privileges)?;
+    store_security_class(file, page_size, &class, effective_user(), privileges)?;
     Ok(class)
 }
 
@@ -13930,7 +14171,7 @@ fn next_default_class(file: &mut crate::Image, page_size: usize) -> Result<Strin
     let id = generator_id_by_name(file, page_size, "SQL$DEFAULT")
         .ok_or("no SQL$DEFAULT generator")?;
     let class = format!("SQL$DEFAULT{}", gen::bump(file, page_size, id, 1)?);
-    store_security_class(file, page_size, &class, OWNER, ACL_TABLE_OWNER)?;
+    store_security_class(file, page_size, &class, effective_user(), ACL_TABLE_OWNER)?;
     Ok(class)
 }
 
@@ -14405,7 +14646,7 @@ pub fn create_procedure_with_id(
     // member rows' RDB$SECURITY_CLASS is NULL and only the package
     // name appears in RDB$USER_PRIVILEGES)
     let class = match package {
-        None => Some(next_security_class(file, page_size, ACL_SEQUENCE_OWNER)?),
+        None => Some(next_security_class(file, page_size, ACL_ROUTINE_OWNER)?),
         Some(_) => None,
     };
     let mut pvals: Vec<(&str, SysVal<'_>)> = vec![
@@ -14414,7 +14655,7 @@ pub fn create_procedure_with_id(
         ("RDB$PROCEDURE_ID", SysVal::I(id)),
         ("RDB$PROCEDURE_INPUTS", SysVal::I(ins.len() as i64)),
         ("RDB$PROCEDURE_OUTPUTS", SysVal::I(outs.len() as i64)),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
     ];
     // a package-header DECLARATION carries no source, blr, type or valid
@@ -14459,7 +14700,7 @@ pub fn create_procedure_with_id(
                 ("RDB$FIELD_LENGTH", SysVal::I(p.length as i64)),
                 ("RDB$FIELD_SCALE", SysVal::I(p.scale as i64)),
                 ("RDB$SYSTEM_FLAG", SysVal::I(0)),
-                ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+                ("RDB$OWNER_NAME", SysVal::S(effective_user())),
                 ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
             ];
             if subtype_carried(p.field_type) {
@@ -14612,7 +14853,7 @@ pub fn mint_carrier_domain(
         ("RDB$FIELD_LENGTH", SysVal::I(length as i64)),
         ("RDB$FIELD_SCALE", SysVal::I(scale as i64)),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ];
     if subtype_carried(field_type) {
@@ -14946,7 +15187,7 @@ pub fn restore_carried_filter(
         ("RDB$OUTPUT_SUB_TYPE", SysVal::I(output_sub_type)),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
         ("RDB$SECURITY_CLASS", SysVal::S(&class)),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
     ])?;
     advance_oldest_transactions(file, page_size)
 }
@@ -15143,7 +15384,7 @@ pub fn create_collation(
         ("RDB$COLLATION_ATTRIBUTES", SysVal::I(attr)),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
         ("RDB$BASE_COLLATION_NAME", SysVal::S(base)),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ];
     if let Some(id) = &spec_id {
@@ -15437,7 +15678,7 @@ pub fn restore_carried_function(
     // a package member's security class is NULL and its grant lives on
     // the package (measured), exactly as for packaged procedures
     let class = match package {
-        None => Some(next_security_class(file, page_size, ACL_SEQUENCE_OWNER)?),
+        None => Some(next_security_class(file, page_size, ACL_ROUTINE_OWNER)?),
         Some(_) => None,
     };
     // an EXTERNAL function has NO blobs of its own - the names are
@@ -15465,7 +15706,7 @@ pub fn restore_carried_function(
         ("RDB$FUNCTION_NAME", SysVal::S(&want)),
         ("RDB$FUNCTION_ID", SysVal::I(id)),
         ("RDB$RETURN_ARGUMENT", SysVal::I(return_arg)),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
         (
             "RDB$DETERMINISTIC_FLAG",
@@ -15544,7 +15785,7 @@ pub fn restore_carried_function(
             ("RDB$FIELD_LENGTH", SysVal::I(a.length as i64)),
             ("RDB$FIELD_SCALE", SysVal::I(a.scale as i64)),
             ("RDB$SYSTEM_FLAG", SysVal::I(0)),
-            ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+            ("RDB$OWNER_NAME", SysVal::S(effective_user())),
             ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
         ];
         if subtype_carried(a.field_type) {
@@ -15654,14 +15895,14 @@ pub fn create_package(
             return Err(format!("Package {} already exists", want));
         }
     }
-    let class = next_security_class(file, page_size, ACL_SEQUENCE_OWNER)?;
+    let class = next_security_class(file, page_size, ACL_PACKAGE_OWNER)?;
     let hdr_blob = dml::insert_blob_cs(file, page_size, prel, &[header_source.as_bytes().to_vec()], 1, 4)?;
     sys_insert(file, page_size, "RDB$PACKAGES", prel, &[
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
         ("RDB$PACKAGE_NAME", SysVal::S(&want)),
         ("RDB$PACKAGE_HEADER_SOURCE", SysVal::B(blob_id_bytes(prel, hdr_blob))),
         ("RDB$SECURITY_CLASS", SysVal::S(&class)),
-        ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
     ])?;
     store_privileges(file, page_size, &want, 18, &["X"])?;
@@ -16066,7 +16307,7 @@ pub fn restore_carried_package(
             return Err(format!("Package {} already exists", want));
         }
     }
-    let class = next_security_class(file, page_size, ACL_SEQUENCE_OWNER)?;
+    let class = next_security_class(file, page_size, ACL_PACKAGE_OWNER)?;
     let hdr_blob = dml::insert_blob_cs(file, page_size, prel, &[header.to_vec()], 1, 4)?;
     let body_blob = dml::insert_blob_cs(file, page_size, prel, &[body.to_vec()], 1, 4)?;
     sys_insert(
@@ -16087,7 +16328,7 @@ pub fn restore_carried_package(
             ),
             ("RDB$VALID_BODY_FLAG", SysVal::I(1)),
             ("RDB$SECURITY_CLASS", SysVal::S(&class)),
-            ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+            ("RDB$OWNER_NAME", SysVal::S(effective_user())),
             ("RDB$SYSTEM_FLAG", SysVal::I(0)),
         ],
     )?;
@@ -16136,7 +16377,7 @@ pub fn create_exception(
             ("RDB$MESSAGE", SysVal::S(message)),
             ("RDB$SYSTEM_FLAG", SysVal::I(0)),
             ("RDB$SECURITY_CLASS", SysVal::S(&class)),
-            ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+            ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ],
     )?;
     store_privileges(file, page_size, &want, 7, &["G"])?;
@@ -16289,7 +16530,7 @@ pub fn create_role(
         rel,
         &[
             ("RDB$ROLE_NAME", SysVal::S(&want)),
-            ("RDB$OWNER_NAME", SysVal::S(OWNER)),
+            ("RDB$OWNER_NAME", SysVal::S(effective_user())),
             ("RDB$SECURITY_CLASS", SysVal::S(&class)),
             ("RDB$SYSTEM_FLAG", SysVal::I(0)),
             ("RDB$SYSTEM_PRIVILEGES", SysVal::O(sys_privileges)),

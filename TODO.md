@@ -156,7 +156,7 @@ tests that met one:
 - [x] `ALTER SESSION RESET` (2026-12-18, `qa/serve-real-sessionreset.sh`). Left: a temporary table's rows stay
       while another attachment is on the file; an ON CONNECT trigger that raises does not shut the attachment.
 - [x] `SET SESSION IDLE TIMEOUT`, `SET ROLE`, the attach's role (2026-12-18, `qa/serve-real-sessionset.sh`). Left:
-      a role's PRIVILEGES are not consulted, MON$IDLE_TIMER is NULL; `SET DECFLOAT TRAPS TO INEXACT / UNDERFLOW`;
+      MON$IDLE_TIMER is NULL; `SET DECFLOAT TRAPS TO INEXACT / UNDERFLOW`;
       `SET BIND OF DECFLOAT TO SMALLINT`.
 - [ ] `DECFLOAT(16) / INTEGER` answers 16 digits, the engine 34; `SET BIND OF DECFLOAT TO VARCHAR` refuses;
       MON$ISOLATION_MODE of READ COMMITTED is 2 here, 4 (read consistency) on the engine.
@@ -199,11 +199,16 @@ tests that met one:
       alone here (the branches are evaluated before the first fetch). A CTE read once streams.
       DONE 2026-12-17: a derived branch streams its projection (`qa/serve-real-unionstream.sh`);
       a sorted or windowed derived branch still collects first.
-- [ ] DDL PRIVILEGES ARE RECORDED, NOT HONOURED: `GRANT CREATE TABLE TO U` writes the engine's
-      RDB$USER_PRIVILEGES row but not the `SQL$TABLES` security class's ACL (so the ENGINE, opening the
-      file, does not honour it) and this server checks no DDL privilege at all. A REVOKE of what was never
-      granted is the engine's warning and a success; here an error. A list (`create view, create sequence`),
-      a non-user grantee and CREATE DATABASE refuse generically, not with the engine's vectors.
+- [x] PRIVILEGES (2026-12-18, `qa/serve-real-privileges.sh`). Left: `SQL SECURITY` in CREATE (a routine the
+      engine made DEFINER is honoured); a service action by the database's owner or a role with the system
+      privilege refuses (the engine asks the database); CREATE DATABASE granted in the security database;
+      a list (`create view, create sequence`); `REVOKE ADMIN OPTION FOR`; GRANTED BY; GRANT / REVOKE on
+      an object that is not there is a bare 42000. The engine runs a text WITHOUT caller privileges that
+      the same session ran WITH them (its statement cache); here it refuses.
+      `UPDATE .. WHERE EXISTS (SELECT 1 FROM T)` asks for SELECT on T here, not on the engine. The analysis is
+      of the text: a new way to name a table needs a cell in the gate.
+- [ ] REPORT UPSTREAM: `GRANT SELECT ON T TO PACKAGE P`, then `GRANT UPDATE (A) ON T TO U` is the engine's "bad
+      ACL (293)" bugcheck (grant.cpp:2905, measured on 2182).
 - [ ] AN OLDER CLIENT LIBRARY CANNOT ATTACH (found by CI, 2026-12-16): the GitHub runner's own
       `libfbclient.so.2` (Ubuntu 24.04's package, not this build's) fails every python-driver attach to
       fcwire with "Invalid clumplet buffer structure: path length doesn't match with clumplet", while the
@@ -225,7 +230,7 @@ tests that met one:
       over a LATERAL answers since 2026-12-17 (`qa/serve-real-lateral.sh`; it had silently IGNORED a GROUP
       BY). Grouping, FIRST, DISTINCT and a derived table over a lateral PROCEDURE call too
       (procjoin 4). Left: an ambiguous unqualified name is a bare 42000, not the engine's 42702.
-- [ ] DDL privileges: `GRANT CREATE TABLE / ALTER ANY .. / DROP ANY ..` (~50), `CREATE OR ALTER MAPPING`.
+- [ ] `CREATE OR ALTER MAPPING`.
 - [ ] `ALTER DATABASE ENCRYPT`; `CREATE LOCAL TEMPORARY TABLE`; `SET BIND OF`; `ALTER CHARACTER SET`
       (measured: the new default collation reaches a CAST and a new column, so it needs collation
       resolution to read the catalog); `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and `SET STATEMENT
@@ -239,9 +244,9 @@ tests that met one:
       EXECUTE BLOCK variable over an unknown domain, `TYPE OF COLUMN` of a missing column (both answer
       since 2026-12-17).
 - [ ] Killed connections: the victim's transaction should end AT the kill; the affected-rows count.
-- [ ] Users, what is left: the store is the PROCESS's (persist it); who may run a user statement is not
-      checked; effect at once, not at commit; execute-time WARNINGS; `SEC$DB_CREATORS`, mappings; PRIVILEGE
-      CHECKS for an ordinary user, system privileges (functional/syspriv), `SHOW GRANTS`.
+- [ ] Users, what is left: the store is the PROCESS's (persist it); effect at once, not at
+      commit; `SEC$DB_CREATORS`, mappings; system privileges past those privs.rs asks for
+      (functional/syspriv), `SHOW GRANTS`.
 - [ ] Service properties not converted: the SQL dialect, deny-new-attachments / -transactions, replica mode;
       `MON$PAGE_BUFFERS` where the header says 0.
 - [ ] The explained plan (`isc_info_sql_explain_plan`) answers nothing; needs the cost-based join order.

@@ -19,7 +19,10 @@ use crate::crypto::Rc4;
 use crate::srp::SrpVerifier;
 use fire_crab_exe::cvt_datetime::{civil_of, days_of_civil, string_to_datetime, string_to_datetime_why, CvtFail, ExpectTemporal};
 use fire_crab_ods::data::DataPage;
-use fire_crab_ods::ddl::RefAction;
+use fire_crab_ods::ddl::{Grantee, RefAction};
+
+#[path = "privs.rs"]
+mod privs;
 use fire_crab_ods::format::{decode_record, dtype, Descriptor, Value};
 use fire_crab_ods::{
     relation_columns, relation_data_pages, relation_formats, resolve_relation, RelationColumn,
@@ -859,10 +862,11 @@ fn rewrite_system_sql(sql: &str) -> Option<String> {
         // fold below needs a literal list); anywhere else the function
         // answers at evaluation, named and typed as the engine's
         let before = u[..at].trim_end();
+        let me = privs::session_user();
         let value: Option<&str> = match args.as_slice() {
             [ns, var] if ns == "SYSTEM" && before.ends_with("PARSE_UNQUALIFIED_NAMES(") => match var.as_str() {
                 "SEARCH_PATH" => Some("\"PUBLIC\", \"SYSTEM\""),
-                "CURRENT_USER" => Some("SYSDBA"),
+                "CURRENT_USER" => Some(&me),
                 "CURRENT_SCHEMA" => Some("PUBLIC"),
                 "ENGINE_VERSION" => Some("6.0.0"),
                 _ => None,
@@ -1433,8 +1437,19 @@ fn respond(s: &mut TcpStream, enc: &mut Option<Rc4>, handle: i32) -> std::io::Re
         .int(handle)
         .int(0)
         .int(0) // blob id
-        .int(0) // response data length
-        .int(0); // isc_arg_end (clean status)
+        .int(0); // response data length
+    // a REVOKE of what was not granted succeeds, and says so
+    let misses = fire_crab_ods::ddl::take_revoke_misses();
+    if !misses.is_empty() {
+        w.int(1).int(0);
+    }
+    for miss in misses {
+        w.int(ISC_ARG_WARNING).int(GDS_DYN_MISS_PRIV_WARNING);
+        for part in miss {
+            w.int(2).bytes(part.as_bytes());
+        }
+    }
+    w.int(0); // isc_arg_end
     w.send(s, enc)
 }
 
@@ -2065,6 +2080,14 @@ fn ddl_dup_codes(plan: &Plan) -> Option<(i32, i32, String)> {
 /// `"<schema>"."<name>"`.
 fn ddl_savepoint_refusal(text: &str, database: &Option<Database>) -> Option<EvalErr> {
     ddl_savepoint_vector(text, database.as_ref()?.savepoints.last()?)
+}
+
+/// What refuses a statement run without a prepare of its own: DDL under a
+/// savepoint, and either kind by a user who may not.
+fn immediate_refusal(text: &str, database: &Option<Database>) -> Option<EvalErr> {
+    ddl_savepoint_refusal(text, database)
+        .or_else(|| privs::ddl_refusal(text, database))
+        .or_else(|| privs::statement_refusal(text, database))
 }
 
 /// A CREATE-family DDL whose object names a SCHEMA THAT DOES NOT EXIST
@@ -6674,6 +6697,7 @@ fn serve_service(
     s: &mut TcpStream,
     enc: &mut Option<Rc4>,
     dec: &mut Option<Rc4>,
+    user: &str,
 ) -> std::io::Result<()> {
     read_int(s, dec)?; // database id (0)
     let svc_name = read_wire_bytes(s, dec)?; // service name ("service_mgr")
@@ -6809,6 +6833,10 @@ fn serve_service(
                 // cannot perform must be REFUSED - otherwise the client
                 // polls an empty output stream and reports a successful
                 // backup that never happened.
+                if let Some(e) = privs::service_refusal(user, &spb) {
+                    respond_eval_error(s, enc, &e)?;
+                    continue;
+                }
                 match run_service_action_with_cmdline(&spb, cmdline.as_deref()) {
                     Ok(text) => {
                         if std::env::var("FC_SRV_TRACE").is_ok() {
@@ -9558,6 +9586,17 @@ fn publish_txs(database: &Option<Database>, attach_id: i32) {
     }
 }
 
+/// The attachments the session's user may watch: their own, or all with
+/// MONITOR_ANY_ATTACHMENT.
+fn monitored_attachments(db: &Database) -> Vec<AttachRow> {
+    let mut live = db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !privs::session_holds(db, privs::MONITOR_ANY_ATTACHMENT) {
+        let me = privs::session_user();
+        live.retain(|a| a.user == me);
+    }
+    live
+}
+
 /// The `MON$STATEMENTS` rows: every attachment's prepared statements.
 ///
 /// `MON$SQL_TEXT` is a BLOB, and these rows are computed, so the text is
@@ -9569,7 +9608,7 @@ fn mon_statement_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Vec<V
     let image = db.bytes();
     let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return Vec::new() };
     let cols = relation_columns(&image, db.page_size, "MON$STATEMENTS");
-    let live = db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let live = monitored_attachments(db);
     let mut out = Vec::new();
     for a in &live {
         // the transaction a statement runs under is the attachment's
@@ -9610,7 +9649,7 @@ fn mon_transaction_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Vec
     let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return Vec::new() };
     let cols = relation_columns(&image, db.page_size, "MON$TRANSACTIONS");
     let head = image.page(0).and_then(fire_crab_ods::header::HeaderPage::decode);
-    let live = db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let live = monitored_attachments(db);
     let mut out = Vec::new();
     for a in &live {
         for t in &a.txs {
@@ -9660,7 +9699,7 @@ fn mon_attachment_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Vec<
     let image = db.bytes();
     let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return Vec::new() };
     let cols = relation_columns(&image, db.page_size, "MON$ATTACHMENTS");
-    let live = db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let live = monitored_attachments(db);
     live.iter()
         .map(|a| {
             let mut row = vec![Value::Null; descs.len()];
@@ -11504,7 +11543,7 @@ AlterDomainRename {
     /// `REVOKE ALL ON ALL FROM <grantees>`: every privilege each one
     /// holds, on every object (`GrantRevokeNode`, `isGrant` false and
     /// no object named)
-    RevokeAll { grantees: Vec<String> },
+    RevokeAll { grantees: Vec<Grantee> },
     /// `GRANT | REVOKE` of a DDL privilege ([plan_grant_ddl]): the
     /// letters, the kind's `SQL$..` name, object type and whether it is
     /// schema-bound; each grantee with its written kind (None = a role
@@ -11514,7 +11553,7 @@ AlterDomainRename {
         sql_name: &'static str,
         object_type: i64,
         schema_bound: bool,
-        grantees: Vec<(String, Option<i64>)>,
+        grantees: Vec<Grantee>,
         grant_option: bool,
         revoke: bool,
         option_only: bool,
@@ -11524,7 +11563,7 @@ AlterDomainRename {
     KillAttachments { which: KillWhich },
     Grant {
         table: String,
-        grantees: Vec<String>,
+        grantees: Vec<Grantee>,
         privileges: Vec<char>,
         /// the columns of a per-column grant; empty for a relation grant
         fields: Vec<String>,
@@ -11539,17 +11578,20 @@ AlterDomainRename {
     /// role's ACL
     GrantRole {
         role: String,
-        grantees: Vec<String>,
+        grantees: Vec<Grantee>,
         admin_option: bool,
+        /// `GRANT DEFAULT <role>`
+        default: bool,
         revoke: bool,
     },
-    /// `GRANT EXECUTE ON PROCEDURE|FUNCTION <p> TO <grantees>` /
+    /// `GRANT EXECUTE ON PROCEDURE|FUNCTION|PACKAGE <p> TO <grantees>` /
     /// `REVOKE ... FROM`: RDB$USER_PRIVILEGES 'X' rows (object type 5 for a
-    /// procedure, 15 for a function) + the object's security-class ACL recompute
+    /// procedure, 15 for a function, 18 for a package) + the object's security-class ACL recompute
     GrantProcedure {
         procedure: String,
-        is_function: bool,
-        grantees: Vec<String>,
+        /// obj.h: 5, 15 or 18
+        object_type: i64,
+        grantees: Vec<Grantee>,
         grant_option: bool,
         revoke: bool,
     },
@@ -11559,7 +11601,7 @@ AlterDomainRename {
     GrantUsage {
         name: String,
         is_exception: bool,
-        grantees: Vec<String>,
+        grantees: Vec<Grantee>,
         grant_option: bool,
         revoke: bool,
     },
@@ -27121,7 +27163,16 @@ enum TrigStmt {
     /// the first; and the number of INTO slots must equal the projected
     /// column count exactly - a mismatch, INCLUDING a query with no INTO
     /// at all, is "Output parameters mismatch".
-    ExecStmt { text: Vec<DynPart>, into: Vec<u16>, params: Vec<(Option<String>, fire_crab_ods::expr::Expr)>, src_off: usize },
+    ///
+    /// `caller`: WITH CALLER PRIVILEGES - what is granted to this routine
+    /// counts for the text too.
+    ExecStmt {
+        text: Vec<DynPart>,
+        into: Vec<u16>,
+        params: Vec<(Option<String>, fire_crab_ods::expr::Expr)>,
+        caller: bool,
+        src_off: usize,
+    },
     /// `SELECT ... INTO :v[, :v];` - the STATIC singleton. Same fetch
     /// contract as [TrigStmt::ExecStmt]'s INTO (one row assigns - NULLs
     /// included - none leaves the slots alone, several raise 21000) with
@@ -29355,20 +29406,26 @@ fn parse_trig_stmt(
         let into_kw = find_word(&masked, "INTO", after);
         // `WITH AUTONOMOUS TRANSACTION` sits between the text and the
         // INTO (the engine's grammar), so it has to come off the operand
-        // before the operand is read. Any OTHER `WITH` clause - COMMON
-        // TRANSACTION, CALLER PRIVILEGES - is refused rather than
-        // ignored: ignoring one changes what the statement does.
+        // before the operand is read, as do the other `WITH` clauses, in
+        // any order; one not known here is refused rather than ignored:
+        // ignoring one changes what the statement does.
         let operand_end = into_kw.unwrap_or(text.len());
-        let (operand_end, autonomous) = match find_word(&masked, "WITH", after) {
+        let (operand_end, autonomous, caller) = match find_word(&masked, "WITH", after) {
             Some(w) if w < operand_end => {
-                // (COMMON TRANSACTION is the default said aloud)
-                match masked[w + "WITH".len()..operand_end].split_whitespace().collect::<Vec<_>>().as_slice() {
-                    ["AUTONOMOUS", "TRANSACTION"] => (w, true),
-                    ["COMMON", "TRANSACTION"] => (w, false),
-                    _ => return None,
+                let clauses: Vec<&str> = masked[w..operand_end].split_whitespace().collect();
+                let (mut autonomous, mut caller) = (None, false);
+                for c in clauses.chunks(3) {
+                    match c {
+                        ["WITH", "AUTONOMOUS", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(true),
+                        // (the default said aloud)
+                        ["WITH", "COMMON", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(false),
+                        ["WITH", "CALLER", "PRIVILEGES"] if !caller => caller = true,
+                        _ => return None,
+                    }
                 }
+                (w, autonomous.unwrap_or(false), caller)
             }
-            _ => (operand_end, false),
+            _ => (operand_end, false, false),
         };
         let operand = &text[after..operand_end];
         // the plain operand (a literal/concat/variable) or, when that
@@ -29387,7 +29444,7 @@ fn parse_trig_stmt(
                 return None;
             }
         }
-        let exec = TrigStmt::ExecStmt { text: dyn_text, into, params, src_off: start };
+        let exec = TrigStmt::ExecStmt { text: dyn_text, into, params, caller, src_off: start };
         return Some(if autonomous {
             TrigStmt::Autonomous { body: Box::new(exec), src_off: start }
         } else {
@@ -35900,11 +35957,14 @@ fn sec_user_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Option<Vec
         put("SEC$PLUGIN", Value::Text(format!("{:<63}", plugin)));
         rows.push(row);
     };
-    if let Some(u) = SERVER_USER.get() {
+    // an ordinary user sees their own entry
+    let all = privs::session_holds(db, privs::USER_MANAGEMENT);
+    let me = privs::session_user();
+    if let Some(u) = SERVER_USER.get().filter(|_| all) {
         push(&u.to_uppercase(), "Srp", true, true, Value::Null, Value::Null, Value::Null);
     }
     let store = SEC_STORE.lock().unwrap_or_else(|e| e.into_inner());
-    for u in store.values() {
+    for u in store.values().filter(|u| all || u.name == me) {
         push(&u.name, &u.plugin, u.active, u.admin, text(&u.first), text(&u.middle), text(&u.last));
     }
     Some(rows)
@@ -35918,7 +35978,9 @@ fn sec_attribute_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Optio
     let at = |c: &str| cols.iter().find(|x| x.name.eq_ignore_ascii_case(c)).map(|x| x.field_id as usize);
     let store = SEC_STORE.lock().unwrap_or_else(|e| e.into_inner());
     let mut rows = Vec::new();
-    for u in store.values() {
+    let all = privs::session_holds(db, privs::USER_MANAGEMENT);
+    let me = privs::session_user();
+    for u in store.values().filter(|u| all || u.name == me) {
         for (k, v) in &u.tags {
             let mut row = vec![Value::Null; width];
             for (c, val) in [
@@ -37272,24 +37334,41 @@ fn parse_priv_and_fields(s: &str) -> Option<(Vec<char>, Vec<String>)> {
     parse_priv_list(t).map(|p| (p, Vec::new()))
 }
 
-/// Parse a grantee list - `[USER|ROLE|GROUP] <name>` items separated by
-/// commas, `PUBLIC` included. None for an unmodelled shape (a `GRANTED BY`
-/// tail, a multi-word token).
-fn parse_grantee_list(s: &str) -> Option<Vec<String>> {
+/// Parse a grantee list: names separated by commas, each with the kind it
+/// may carry - `USER`, `ROLE`, or the object a privilege can be given to
+/// (`PROCEDURE P`, `FUNCTION`, `TRIGGER`, `VIEW`, `PACKAGE`). None for an
+/// unmodelled shape (a `GRANTED BY` tail, a multi-word token).
+fn parse_grantee_list(s: &str) -> Option<Vec<Grantee>> {
+    const KINDS: [(&str, Option<i64>); 8] = [
+        ("USER", Some(8)),
+        ("ROLE", Some(13)),
+        ("GROUP", None),
+        ("PROCEDURE", Some(5)),
+        ("FUNCTION", Some(15)),
+        ("TRIGGER", Some(2)),
+        ("VIEW", Some(1)),
+        ("PACKAGE", Some(18)),
+    ];
     let mut out = Vec::new();
     for part in s.split(',') {
-        let mut p = part.trim();
-        for kw in ["USER ", "ROLE ", "GROUP "] {
-            // `get`: a quoted grantee of multi-byte letters can put the
-            // keyword's length inside a character (`"ÉÉÉÉ"`), which panics
-            if p.get(..kw.len()).is_some_and(|h| h.eq_ignore_ascii_case(kw)) {
-                p = p[kw.len()..].trim();
+        let p = part.trim();
+        let (kind, name) = match p.split_once(char::is_whitespace) {
+            Some((w, rest)) => {
+                let (_, k) = KINDS.iter().find(|(n, _)| w.eq_ignore_ascii_case(n))?;
+                (*k, rest.trim())
             }
-        }
-        if p.is_empty() || p.contains(char::is_whitespace) {
+            None => (None, p),
+        };
+        // a schema's object may be named with its schema
+        let name = match split_qualified(name) {
+            Some((q, n)) if matches!(kind, Some(1 | 2 | 5 | 15 | 18)) && canon_ident(&q)? == "PUBLIC" => n,
+            Some(_) => return None,
+            None => name.to_string(),
+        };
+        if name.is_empty() || name.contains(char::is_whitespace) {
             return None;
         }
-        out.push(unquote_ident(p)?);
+        out.push(Grantee { name: canon_ident(&name)?, kind });
     }
     (!out.is_empty()).then_some(out)
 }
@@ -37392,17 +37471,10 @@ fn plan_grant_procedure(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     }
     // ON PROCEDURE <name> or ON FUNCTION <name>
     let after_on = on + "ON".len();
-    let (kw, is_function) = if let Some(p) = find_word(&up, "PROCEDURE", after_on) {
-        (p, false)
-    } else if let Some(p) = find_word(&up, "FUNCTION", after_on) {
-        (p, true)
-    } else {
-        return None;
-    };
-    if up[after_on..kw].trim() != "" {
-        return None;
-    }
-    let kw_len = if is_function { "FUNCTION".len() } else { "PROCEDURE".len() };
+    let kind = [("PROCEDURE", 5), ("FUNCTION", 15), ("PACKAGE", 18)]
+        .into_iter()
+        .find_map(|(w, t)| find_word(&up, w, after_on).filter(|&p| up[after_on..p].trim().is_empty()).map(|p| (p, w.len(), t)));
+    let (kw, kw_len, object_type) = kind?;
     let pos = kw + kw_len;
     let sep_kw = if revoke { "FROM" } else { "TO" };
     let sep = find_word(&up, sep_kw, pos)?;
@@ -37422,7 +37494,7 @@ fn plan_grant_procedure(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     Some((
         Plan::GrantProcedure {
             procedure: unquote_ident(proc)?,
-            is_function,
+            object_type,
             grantees,
             grant_option,
             revoke,
@@ -37503,17 +37575,29 @@ fn plan_revoke_all(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let mut grantees = Vec::new();
     let mut at = 5;
     loop {
-        if matches!(up.get(at).map(|s| s.as_str()), Some("USER" | "ROLE")) && at + 1 < toks.len() && up[at + 1] != "," {
-            at += 1;
+        let mut kind = None;
+        if at + 1 < toks.len() && up[at + 1] != "," {
+            kind = match up[at].as_str() {
+                "USER" => Some(8),
+                "ROLE" => Some(13),
+                "PROCEDURE" => Some(5),
+                "FUNCTION" => Some(15),
+                "TRIGGER" => Some(2),
+                "VIEW" => Some(1),
+                "PACKAGE" => Some(18),
+                _ => None,
+            };
+            at += kind.is_some() as usize;
         }
         let t = toks.get(at)?;
         if t.starts_with('\'') || matches!(t.as_str(), "(" | ")" | "," | "=") {
             return None;
         }
-        grantees.push(match t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        let name = match t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
             Some(q) => q.replace("\"\"", "\""),
             None => t.to_uppercase(),
-        });
+        };
+        grantees.push(Grantee { name, kind });
         at += 1;
         match up.get(at).map(|s| s.as_str()) {
             None => break,
@@ -37612,13 +37696,13 @@ fn plan_grant_ddl(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         }
         // any other grantee kind (a routine, a trigger, a view, ..) is
         // two words here and falls out below
-        grantees.push((
-            match t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+        grantees.push(Grantee {
+            name: match t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
                 Some(q) => q.replace("\"\"", "\""),
                 None => t.to_uppercase(),
             },
             kind,
-        ));
+        });
         at += 1;
         match w(at) {
             None => break,
@@ -37655,7 +37739,17 @@ fn plan_grant_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             return None;
         }
     }
-    let role = unquote_ident(s[verb_len..sep].trim())?;
+    // GRANT DEFAULT <role>; REVOKE DEFAULT takes only that away, which is
+    // not modelled
+    let mut role = s[verb_len..sep].trim();
+    let mut default = false;
+    if let Some((w, rest)) = role.split_once(char::is_whitespace) {
+        if !revoke && w.eq_ignore_ascii_case("DEFAULT") {
+            default = true;
+            role = rest.trim();
+        }
+    }
+    let role = unquote_ident(role)?;
     if role.contains(char::is_whitespace) {
         return None; // a multi-word or multi-role list this writer does not model
     }
@@ -37675,6 +37769,7 @@ fn plan_grant_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             role,
             grantees,
             admin_option,
+            default,
             revoke,
         },
         Vec::new(),
@@ -43098,6 +43193,10 @@ fn read_param_message(
             }
             PSlot::Quad | PSlot::Blob => {
                 let raw = quad_wire(&read_n(s, dec, 8)?).to_vec();
+                {
+                    let (rel, num) = decode_blob_id(&raw);
+                    privs::note_blob_parameter(rel, num);
+                }
                 WireParam::BlobId(raw.try_into().unwrap())
             }
             // THE VALUE ARRIVES AS ITS EXACT DECIMAL TEXT: the spelling
@@ -47971,11 +48070,11 @@ fn execute_dml_collecting_inner(
         Plan::GrantDdl { letters, sql_name, object_type, schema_bound, grantees, grant_option, revoke, option_only } => {
             let resolved: Vec<(String, i64)> = grantees
                 .iter()
-                .map(|(n, k)| {
-                    let k = k.unwrap_or_else(|| {
-                        if fire_crab_ods::ddl::role_named(&work, db.page_size, n) { 13 } else { 8 }
+                .map(|g| {
+                    let k = g.kind.unwrap_or_else(|| {
+                        if fire_crab_ods::ddl::role_named(&work, db.page_size, &g.name) { 13 } else { 8 }
                     });
-                    (n.clone(), k)
+                    (g.name.clone(), k)
                 })
                 .collect();
             fire_crab_ods::ddl::grant_ddl(
@@ -47988,6 +48087,7 @@ fn execute_dml_collecting_inner(
             role,
             grantees,
             admin_option,
+            default,
             revoke,
         } => {
             fire_crab_ods::ddl::grant_role(
@@ -47996,36 +48096,24 @@ fn execute_dml_collecting_inner(
                 role,
                 grantees,
                 *admin_option,
+                *default,
                 *revoke,
             )?;
             (0, 0, 0)
         }
         Plan::GrantProcedure {
             procedure,
-            is_function,
+            object_type,
             grantees,
             grant_option,
             revoke,
         } => {
-            if *is_function {
-                fire_crab_ods::ddl::grant_function(
-                    &mut work,
-                    db.page_size,
-                    procedure,
-                    grantees,
-                    *grant_option,
-                    *revoke,
-                )?;
-            } else {
-                fire_crab_ods::ddl::grant_procedure(
-                    &mut work,
-                    db.page_size,
-                    procedure,
-                    grantees,
-                    *grant_option,
-                    *revoke,
-                )?;
-            }
+            let grant = match object_type {
+                15 => fire_crab_ods::ddl::grant_function,
+                18 => fire_crab_ods::ddl::grant_package,
+                _ => fire_crab_ods::ddl::grant_procedure,
+            };
+            grant(&mut work, db.page_size, procedure, grantees, *grant_option, *revoke)?;
             (0, 0, 0)
         }
         Plan::GrantUsage {
@@ -87720,6 +87808,8 @@ const GDS_SQLWARN: i32 = 335544807;
 /// place of `isc_arg_gds`; isql prints the run of them under their own
 /// header, without "Statement failed".
 const ISC_ARG_WARNING: i32 = 18;
+/// `isc_dyn_miss_priv_warning`: "Warning: @1 on @2 is not granted to @3."
+const GDS_DYN_MISS_PRIV_WARNING: i32 = 336068855;
 /// `isc_dsql_derived_field_dup_name` (336397221, -104, 42000): "column
 /// @1 was specified multiple times for derived table @2". The engine's
 /// PASS1_derived_table (pass1.cpp) runs THREE column checks in this
@@ -92396,6 +92486,7 @@ fn encode_row_body(
                 // layout); the client echoes them back verbatim in
                 // op_open_blob, where decode_blob_id reads them again
                 let (rel, num) = if let Value::Blob(rel, num) = v { (*rel, *num) } else { (0, 0) };
+                privs::note_blob_sent(rel, num);
                 w.raw(&quad_wire(&encode_blob_id(rel, num)));
             }
             Wire::Int128 => {
@@ -116301,9 +116392,7 @@ impl Expr {
                                 "CURRENT_SCHEMA" => Value::Text("PUBLIC".into()),
                                 "ENGINE_VERSION" => Value::Text("6.0.0".into()),
                                 "NETWORK_PROTOCOL" => Value::Text("TCPv4".into()),
-                                "CURRENT_USER" | "EFFECTIVE_USER" => {
-                                    Value::Text("SYSDBA".into())
-                                }
+                                "CURRENT_USER" | "EFFECTIVE_USER" => Value::Text(privs::session_user()),
                                 "CURRENT_ROLE" => Value::Text(current_role()),
                                 // the DEFAULT transaction's shape (fire-crab
                                 // announces one isolation level; a non-default
@@ -134424,7 +134513,7 @@ fn exec_psql_stmt_inner(
         // leaves ROW_COUNT saying what the last STATIC statement did
         // (probed - a body that updates two rows, then runs a dynamic
         // update, then reads ROW_COUNT, answers 2).
-        TrigStmt::ExecStmt { text, into, params, .. } => {
+        TrigStmt::ExecStmt { text, into, params, caller, .. } => {
             // a NULL text is the engine's -104 exactly as an empty one
             // is, because concatenation with NULL is NULL and both reach
             // the parser with nothing to read (probed)
@@ -134446,7 +134535,7 @@ fn exec_psql_stmt_inner(
                 }
                 bind_dyn_params(&sql, &vals).ok_or(PsqlStop::Unsupported)?
             };
-            let rows = run_dyn_statement(&sql, db, ctx)?;
+            let rows = privs::calling(*caller, || run_dyn_statement(&sql, db, ctx))?;
             match (rows, into.is_empty()) {
                 // a statement with nothing to project and nothing asked
                 (None, true) => Ok(()),
@@ -136271,6 +136360,12 @@ fn run_dyn_statement(
     // that builds one must not write it truncated ([stmt_name_too_long])
     if stmt_name_too_long(sql).is_some() {
         return Err(PsqlStop::Unsupported);
+    }
+    // ...and who runs it is asked here, where the text is first known. A
+    // text that names nothing known keeps its own error, so the check
+    // waits for a refusal of the plan only where there is one to come
+    if let Some(e) = privs::ddl_refusal(sql, db).or_else(|| privs::statement_refusal(sql, db)) {
+        return Err(psql_raise(e));
     }
     let up = sql.trim_start().to_ascii_uppercase();
     // EXECUTE PROCEDURE through a dynamic string is a call like any
@@ -139572,6 +139667,7 @@ fn run_function(
     ctx: &SessionCtx,
 ) -> Result<Value, ProcErr> {
     let db = database.as_ref().ok_or("no database attached")?;
+    let _running = privs::enter(db, false, name);
     let meta = load_function(db, name)
         .ok_or_else(|| format!("function {} is not one this server can run", name))?;
     let (outs, _) = match run_body_source(database, name, &meta, args, ctx, None) {
@@ -140023,6 +140119,7 @@ fn run_procedure_capped(
     stop_after: Option<BodyCap>,
 ) -> Result<(Vec<Value>, Vec<Vec<Value>>), ProcErr> {
     let db = database.as_ref().ok_or("no database attached")?;
+    let _running = privs::enter(db, true, name);
     let meta = load_procedure(db, name)
         .ok_or_else(|| format!("procedure {} is not one this server can run", name))?;
     // the executor takes only "every row" and "the first row"
@@ -147458,7 +147555,7 @@ fn after_auth(
     // home/lock directories, security database and architecture, then
     // detaches. We serve those from a small service loop and return. ---
     if attach_op == OP_SERVICE_ATTACH {
-        return serve_service(&mut s, &mut enc, &mut dec);
+        return serve_service(&mut s, &mut enc, &mut dec, user);
     }
 
     // op_attach and op_create share the wire layout (database id, file,
@@ -147493,6 +147590,10 @@ fn after_auth(
         None => attach_name.clone(),
     };
     if attach_op == OP_CREATE {
+        if let Some(e) = privs::create_database_refusal(user, &db_path) {
+            respond_eval_error(&mut s, &mut enc, &e)?;
+            return Ok(());
+        }
         if let Err(e) = create_database_file(&db_path, parse_create_dpb(&dpb), user) {
             if std::env::var("FC_SRV_TRACE").is_ok() {
                 eprintln!("[srv] create_database failed: {}", e);
@@ -147574,6 +147675,14 @@ fn after_auth(
                 .load(std::sync::atomic::Ordering::SeqCst)
                 > 1;
         let full_denied = mode == 3 && !want_shut.any();
+        // what gfix asks for, and a shut-down database, are an
+        // administrator's
+        let role = parse_dpb_role(&dpb).filter(|r| role_granted(db, user, r));
+        let asks = (want_shut.any(), want_shut.sweep || want_shut.verify.is_some() || want_header.any());
+        if let Some(e) = privs::attach_refusal(db, user, role.as_deref(), mode != 0, asks) {
+            respond_eval_error(&mut s, &mut enc, &e)?;
+            return Ok(());
+        }
         if single_held || full_denied {
             if std::env::var("FC_SRV_TRACE").is_ok() {
                 eprintln!(
@@ -148109,6 +148218,11 @@ fn after_auth(
             // by closing - so the loop breaks either way.
             x if x == OP_DROP_DATABASE => {
                 read_int(&mut s, &mut dec)?; // db handle
+                privs::act_as(user, &database);
+                if let Some(e) = database.as_ref().and_then(privs::drop_database_refusal) {
+                    respond_eval_error(&mut s, &mut enc, &e)?;
+                    continue;
+                }
                 let gone = std::fs::remove_file(&db_path).is_ok();
                 // the pool holds pages per FILE; a dropped file's pages
                 // are not a database anybody can attach to, and the
@@ -148227,7 +148341,7 @@ fn after_auth(
                 }
                 arm_deadline(statement_deadline(0));
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
-                CURRENT_USER_NAME.with(|u| *u.borrow_mut() = user.to_string());
+                privs::act_as(user, &database);
                 CURRENT_SQL.with(|c| *c.borrow_mut() = stmt_text_decode(&sql, att_cs.id));
                 let raw_text = stmt_text_decode(&sql, att_cs.id);
                 RAW_STMT.with(|r| *r.borrow_mut() = raw_text.clone());
@@ -148332,8 +148446,8 @@ fn after_auth(
                 match planned {
                     // execute only zero-parameter statements here
                     // (op_exec_immediate carries no message)
-                    Some((_, ps)) if ps.is_empty() && ddl_savepoint_refusal(&text, &database).is_some() => {
-                        if let Some(e) = ddl_savepoint_refusal(&text, &database) {
+                    Some((_, ps)) if ps.is_empty() && immediate_refusal(&text, &database).is_some() => {
+                        if let Some(e) = immediate_refusal(&text, &database) {
                             respond_eval_error(&mut s, &mut enc, &e)?;
                         }
                     }
@@ -148477,6 +148591,11 @@ fn after_auth(
                 SEMANTIC_SCAN_ARMED.with(|a| a.set(true));
                 let (p, _ps) = plan_query(&text, &database);
                 SEMANTIC_SCAN_ARMED.with(|a| a.set(false));
+                privs::act_as(user, &database);
+                if let Some(e) = immediate_refusal(&text, &database) {
+                    respond_eval_error(&mut s, &mut enc, &e)?;
+                    continue;
+                }
                 // op_sql_response carries the single output message (a
                 // scalar row: 4-byte null bitmap then the BIGINT), then a
                 // plain op_response echoes the transaction handle. A
@@ -148581,7 +148700,7 @@ fn after_auth(
                         }
                     }
                 // ...and the text a DDL trigger reads as SQL_TEXT
-                CURRENT_USER_NAME.with(|u| *u.borrow_mut() = user.to_string());
+                privs::act_as(user, &database);
                 CURRENT_SQL.with(|c| *c.borrow_mut() = stmt_text_decode(&sql, att_cs.id));
                 if std::env::var("FC_SRV_TRACE").is_ok() {
                     eprintln!("[srv] prepare sql = {:?}", stmt_sql);
@@ -148805,7 +148924,10 @@ fn after_auth(
                             if std::env::var("FC_SRV_TRACE").is_ok() {
                                 eprintln!("[srv] ddl prepare refused: {:?}", stmt_sql);
                             }
-                            respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
+                            match privs::ddl_refusal(&stmt_sql, &database) {
+                                Some(e) => respond_eval_error(&mut s, &mut enc, &e)?,
+                                None => respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?,
+                            }
                         }
                     }
                 } else if let Some(kw) = dml_kw {
@@ -149024,6 +149146,15 @@ fn after_auth(
                     let mut dml_calls = dml_calls;
                     dml_calls.extend(ret_calls);
                     fn_calls = std::rc::Rc::new(dml_calls);
+                    let planned = match planned {
+                        Some((p, ps)) if !matches!(&*p, Plan::RefusedEval(_)) => {
+                            match privs::statement_refusal(&client_sql, &database) {
+                                Some(e) => Some((std::rc::Rc::new(Plan::RefusedEval(e)), std::rc::Rc::new(Vec::new()))),
+                                None => Some((p, ps)),
+                            }
+                        }
+                        other => other,
+                    };
                     match planned {
                         // UPDATE OR INSERT on a PK-less table without
                         // MATCHING: the engine's specific vector at
@@ -149055,6 +149186,7 @@ fn after_auth(
                             match PREPARE_REFUSAL
                                 .with(|r| r.borrow_mut().take())
                                 .or_else(|| diagnose_refusal(&client_sql, &database))
+                                .or_else(|| privs::statement_refusal(&client_sql, &database))
                             {
                                 Some(e) => respond_eval_error(&mut s, &mut enc, &e)?,
                                 None => {
@@ -149146,6 +149278,13 @@ fn after_auth(
                             (std::rc::Rc::new(Plan::Refused), ps)
                         }
                         _ => (p, ps),
+                    };
+                    let p = match &*p {
+                        Plan::Refused | Plan::RefusedEval(_) => p,
+                        _ => match privs::statement_refusal(&stmt_sql, &database) {
+                            Some(e) => std::rc::Rc::new(Plan::RefusedEval(e)),
+                            None => p,
+                        },
                     };
                     // A REFUSED STATEMENT FAILS AT PREPARE, which is where
                     // the engine fails an unsupported one too. Answering
@@ -149323,9 +149462,14 @@ fn after_auth(
                 if bound_args.len() != exec_params.len() {
                     last_dml = (0, 0, 0);
                     respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
-                } else if let Some(e) = ddl_savepoint_refusal(&stmt_sql, &database) {
-                    // DDL under a user savepoint, refused before anything
-                    // is written ([ddl_savepoint_refusal])
+                } else if let Some(e) =
+                    ddl_savepoint_refusal(&stmt_sql, &database)
+                        .or_else(|| privs::ddl_refusal(&stmt_sql, &database))
+                        .or_else(|| database.as_ref().and_then(privs::blob_parameter_refusal))
+                {
+                    // DDL under a user savepoint ([ddl_savepoint_refusal])
+                    // or by a user without the right, refused before
+                    // anything is written
                     last_dml = (0, 0, 0);
                     respond_eval_error(&mut s, &mut enc, &e)?;
                 } else if let Some(t) = chunk_new_text_off_grammar(&exec_params, &bound_args) {
@@ -151891,6 +152035,11 @@ fn after_auth(
                 }
                 let id = quad_wire(&read_n(&mut s, &mut dec, 8)?).to_vec();
                 let (rel, num) = decode_blob_id(&id);
+                privs::act_as(user, &database);
+                if let Some(e) = database.as_ref().and_then(|db| privs::blob_refusal(db, rel, num)) {
+                    respond_eval_error(&mut s, &mut enc, &e)?;
+                    continue;
+                }
                 // a bpb naming a SOURCE / TARGET sub_type asks for a
                 // conversion on the way out. The engine runs a filter for
                 // it, and has none between two different user sub_types:
@@ -152105,6 +152254,16 @@ fn after_auth(
                         "[srv] op_{}_slice {}.{} id {}:{} slice_len {} loops {:?} ({} elements)",
                         if x == OP_GET_SLICE { "get" } else { "put" }, sdl.relation, sdl.field, rel, num, slice_len, sdl.loops, subs.len()
                     );
+                }
+                privs::act_as(user, &database);
+                if let Some(e) = database.as_ref().and_then(|db| {
+                    // the array is of the relation its id names, whatever
+                    // the SDL says
+                    let of_id = (x == OP_GET_SLICE).then(|| privs::blob_refusal(db, rel, num)).flatten();
+                    of_id.or_else(|| privs::relation_refusal(db, &sdl.relation, x == OP_PUT_SLICE))
+                }) {
+                    respond_eval_error(&mut s, &mut enc, &e)?;
+                    continue;
                 }
                 let Some(db) = database.as_mut() else {
                     respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
@@ -152506,6 +152665,11 @@ fn after_auth(
                 if std::env::var("FC_SRV_TRACE").is_ok() {
                     eprintln!("[srv] op_transact blr ({} B), {} input message(s), parsed={}", blr.len(), messages, req.is_some());
                 }
+                privs::act_as(user, &database);
+                if let Some(e) = req.as_ref().and_then(|r| request_refusal(r, &database)) {
+                    respond_eval_error(&mut s, &mut enc, &e)?;
+                    continue;
+                }
                 match (req, database.as_ref()) {
                     (Some(req), Some(db)) => {
                         // ONE EXECUTOR. `isc_transact_request` runs the
@@ -152564,7 +152728,13 @@ fn after_auth(
                 if std::env::var("FC_SRV_TRACE").is_ok() {
                     eprintln!("[srv] op_compile blr ({} B): {:?}", blr.len(), blr);
                 }
+                privs::act_as(user, &database);
                 match parse_blr_request(&blr) {
+                    Some(req) if request_refusal(&req, &database).is_some() => {
+                        if let Some(e) = request_refusal(&req, &database) {
+                            respond_eval_error(&mut s, &mut enc, &e)?;
+                        }
+                    }
                     Some(req) => {
                         // one id space with statements and transactions
                         // (see the note on the retired BLR_REQ_HANDLE)
@@ -153625,6 +153795,37 @@ fn blr_stmt_runnable(stmt: &BStmt) -> bool {
         // still not run: see the doc comment
         BStmt::Erase(_) => false,
     }
+}
+
+/// A BLR request names its relations itself: what it reads and what it
+/// writes is asked of the user at compile, as for a statement.
+fn request_refusal(req: &BlrReq, database: &Option<Database>) -> Option<EvalErr> {
+    fn walk(s: &BStmt, names: &mut Vec<(u8, String)>, out: &mut Vec<(String, bool)>) {
+        match s {
+            BStmt::Begin(v) => v.iter().for_each(|s| walk(s, names, out)),
+            BStmt::Receive(_, b) | BStmt::Label(_, b) | BStmt::Loop(b) | BStmt::Handler(b) => walk(b, names, out),
+            BStmt::Select(v) => v.iter().for_each(|(_, b)| walk(b, names, out)),
+            BStmt::For(rse, b) => {
+                out.extend(rse.streams.iter().map(|(_, n)| (n.clone(), false)));
+                names.extend(rse.streams.iter().cloned());
+                walk(b, names, out);
+            }
+            BStmt::Modify(old, _, b) => {
+                out.extend(names.iter().rev().find(|(c, _)| c == old).map(|(_, n)| (n.clone(), true)));
+                walk(b, names, out);
+            }
+            BStmt::Erase(c) => out.extend(names.iter().rev().find(|(x, _)| x == c).map(|(_, n)| (n.clone(), true))),
+            BStmt::Store(n, _, b) => {
+                out.push((n.clone(), true));
+                walk(b, names, out);
+            }
+            BStmt::Send(..) | BStmt::Leave(_) | BStmt::Assign(..) | BStmt::Nop => {}
+        }
+    }
+    let db = database.as_ref()?;
+    let mut used = Vec::new();
+    walk(&req.stmt, &mut Vec::new(), &mut used);
+    used.iter().find_map(|(n, write)| privs::relation_refusal(db, n, *write))
 }
 
 /// Parse a compiled BLR request, and refuse one this executor cannot
@@ -156073,7 +156274,10 @@ fn encode_request_message(fields: &[BField], vals: &[Value]) -> Vec<u8> {
                 // body (caught by serve-real-show after the fact). A
                 // NULL/absent blob is a zero id the client leaves unopened.
                 let id = match v {
-                    Value::Blob(rel, num) => quad_wire(&encode_blob_id(rel, num)),
+                    Value::Blob(rel, num) => {
+                        privs::note_blob_sent(rel, num);
+                        quad_wire(&encode_blob_id(rel, num))
+                    }
                     _ => [0u8; 8],
                 };
                 m.extend_from_slice(&id);
@@ -169640,7 +169844,7 @@ mod tests {
         match plan_grant("GRANT SELECT ON T TO BOB") {
             Some((Plan::Grant { table, grantees, privileges, fields, grant_option, revoke, option_only }, _)) => {
                 assert_eq!(table, "T");
-                assert_eq!(grantees, vec!["BOB".to_string()]);
+                assert_eq!(grantees, vec!["BOB"]);
                 assert_eq!(privileges, vec!['S']);
                 assert!(fields.is_empty());
                 assert!(!grant_option);
@@ -169662,7 +169866,7 @@ mod tests {
             Some((Plan::Grant { table, grantees, privileges, grant_option, revoke, .. }, _)) => {
                 // the table is a NAME: bare `t` is T
                 assert_eq!(table, "T");
-                assert_eq!(grantees, vec!["alice".to_string()]);
+                assert_eq!(grantees, vec!["ALICE"]);
                 assert_eq!(privileges, vec!['I', 'U']);
                 assert!(grant_option);
                 assert!(!revoke);
@@ -169689,7 +169893,7 @@ mod tests {
         // ALL PRIVILEGES to PUBLIC and a second grantee
         match plan_grant("GRANT ALL PRIVILEGES ON T TO PUBLIC, CAROL") {
             Some((Plan::Grant { grantees, privileges, .. }, _)) => {
-                assert_eq!(grantees, vec!["PUBLIC".to_string(), "CAROL".to_string()]);
+                assert_eq!(grantees, vec!["PUBLIC", "CAROL"]);
                 assert_eq!(privileges, vec!['S', 'I', 'U', 'D', 'R']);
             }
             other => panic!("expected Grant ALL, got {:?}", other.is_some()),
@@ -169697,7 +169901,7 @@ mod tests {
         // REVOKE
         match plan_grant("REVOKE DELETE ON T FROM BOB") {
             Some((Plan::Grant { grantees, privileges, revoke, .. }, _)) => {
-                assert_eq!(grantees, vec!["BOB".to_string()]);
+                assert_eq!(grantees, vec!["BOB"]);
                 assert_eq!(privileges, vec!['D']);
                 assert!(revoke);
             }
@@ -169713,9 +169917,9 @@ mod tests {
     #[test]
     fn parses_grant_role() {
         match plan_grant_role("GRANT MANAGER TO BOB") {
-            Some((Plan::GrantRole { role, grantees, admin_option, revoke }, _)) => {
+            Some((Plan::GrantRole { role, grantees, admin_option, revoke, .. }, _)) => {
                 assert_eq!(role, "MANAGER");
-                assert_eq!(grantees, vec!["BOB".to_string()]);
+                assert_eq!(grantees, vec!["BOB"]);
                 assert!(!admin_option);
                 assert!(!revoke);
             }
@@ -169724,7 +169928,7 @@ mod tests {
         // WITH ADMIN OPTION, two grantees
         match plan_grant_role("grant manager to alice, bob with admin option") {
             Some((Plan::GrantRole { grantees, admin_option, .. }, _)) => {
-                assert_eq!(grantees, vec!["alice".to_string(), "bob".to_string()]);
+                assert_eq!(grantees, vec!["ALICE", "BOB"]);
                 assert!(admin_option);
             }
             other => panic!("expected GrantRole admin, got {:?}", other.is_some()),
@@ -169923,20 +170127,20 @@ mod tests {
     #[test]
     fn parses_grant_procedure() {
         match plan_grant_procedure("GRANT EXECUTE ON PROCEDURE P1 TO BOB") {
-            Some((Plan::GrantProcedure { procedure, is_function, grantees, grant_option, revoke }, _)) => {
+            Some((Plan::GrantProcedure { procedure, object_type, grantees, grant_option, revoke }, _)) => {
                 assert_eq!(procedure, "P1");
-                assert!(!is_function);
-                assert_eq!(grantees, vec!["BOB".to_string()]);
+                assert_eq!(object_type, 5);
+                assert_eq!(grantees, vec!["BOB"]);
                 assert!(!grant_option);
                 assert!(!revoke);
             }
             other => panic!("expected GrantProcedure, got {:?}", other.is_some()),
         }
-        // ON FUNCTION sets is_function
+        // ON FUNCTION is object type 15
         match plan_grant_procedure("REVOKE EXECUTE ON FUNCTION F1 FROM CAROL") {
-            Some((Plan::GrantProcedure { procedure, is_function, revoke, .. }, _)) => {
+            Some((Plan::GrantProcedure { procedure, object_type, revoke, .. }, _)) => {
                 assert_eq!(procedure, "F1");
-                assert!(is_function);
+                assert_eq!(object_type, 15);
                 assert!(revoke);
             }
             other => panic!("expected GrantProcedure function, got {:?}", other.is_some()),
@@ -169961,7 +170165,7 @@ mod tests {
             Some((Plan::GrantUsage { name, is_exception, grantees, revoke, .. }, _)) => {
                 assert_eq!(name, "S1");
                 assert!(!is_exception);
-                assert_eq!(grantees, vec!["BOB".to_string()]);
+                assert_eq!(grantees, vec!["BOB"]);
                 assert!(!revoke);
             }
             other => panic!("expected GrantUsage, got {:?}", other.is_some()),

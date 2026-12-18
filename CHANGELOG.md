@@ -16,6 +16,41 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-18 — privileges
+
+- **PRIVILEGES ARE ENFORCED** (Converted). Every user could read, change and
+  drop everything; GRANT was recorded and asked by nobody. A user who is not
+  SYSDBA, the server's own user, the database's owner or RDB$ADMIN now has
+  what was granted to them, to PUBLIC and to the roles in force (a role
+  taken, the DEFAULT ones, and what was granted to those), with the engine's
+  refusals (`crates/wire/src/privs.rs`, `qa/serve-real-privileges.sh`):
+  - tables and single columns, read and written, including what a write
+    reads, RETURNING, MERGE, and a BLR request's and an array slice's table;
+    views, for their owner; a blob, by an id this session was sent;
+  - EXECUTE and USAGE; a body runs with the grants of its routine, trigger
+    or package and, SQL SECURITY DEFINER, for its owner; `EXECUTE STATEMENT
+    .. WITH CALLER PRIVILEGES` (the clause refused before);
+  - DDL: one's own objects, and `GRANT CREATE / ALTER ANY / DROP ANY`, whose
+    `SQL$D..` classes are written now; REFERENCES; COMMENT; who may GRANT,
+    and that a REVOKE takes one's own grants only;
+  - user statements, gfix through an attach, the service manager, CREATE and
+    DROP DATABASE; an ordinary user sees their own rows of SEC$USERS and the
+    MON$ tables.
+- **WHO MAKES AN OBJECT OWNS IT** (Bug). RDB$OWNER_NAME and RDB$GRANTOR were
+  SYSDBA whoever asked, and CURRENT_USER of RDB$GET_CONTEXT too. The objects
+  in databases that earlier versions wrote stay SYSDBA's.
+- **THE ENGINE HONOURS OUR COLUMN GRANTS** (Bug). It takes a column's class
+  from the relation's RDB$RUNTIME, where GRANT did not write it, and refused
+  the very column that was granted.
+- **A NEW PROCEDURE'S OWNER MAY RUN IT** (Bug). The class CREATE stored was a
+  sequence's - usage, not execute - until the first GRANT compiled it again.
+- **GRANT, the rest of it** (Converted). Grantees of every kind (a routine, a
+  trigger, a view, a package), `ON PACKAGE`, `GRANT DEFAULT <role>`, a grant
+  per grantor, and the warning for a REVOKE of what was not granted.
+- Measured on the way, on the engine alone: a table granted to a PACKAGE and
+  then a column of it to anybody is `internal Firebird consistency check
+  (bad ACL (293), file: grant.cpp)`. Not reproduced here.
+
 ## v0.3.0 — 2026-12-18
 
 The entries from here down to v0.2.1: the statements that set up a session,

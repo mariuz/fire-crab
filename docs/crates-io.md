@@ -5,8 +5,9 @@ database engine from C++ to Rust, each piece tested differentially against
 the real Firebird 6. This crate is one part of it.
 
 **It is an experiment, not a replacement for Firebird.** It is incomplete,
-what it has not converted it refuses, and privileges are not enforced as
-the engine enforces them. Do not keep data in it that you cannot lose.
+what it has not converted it refuses, and its privilege checks are new and
+not complete. Do not keep data in it that you cannot lose, and do not let
+users into it whom you would not trust with all of it.
 
 ```sh
 cargo install fire-crab-wire          # the server, `fcwire`
