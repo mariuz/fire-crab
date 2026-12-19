@@ -4035,6 +4035,8 @@ pub struct RCol {
 #[derive(Default, Clone)]
 pub struct RDomainFacts {
     pub name: String,
+    /// att 9
+    pub sub_type: Option<i64>,
     /// att 44
     pub precision: Option<i64>,
     /// att 41
@@ -4817,6 +4819,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                     }
                     out.domain_facts.push(RDomainFacts {
                         name: name.clone(),
+                        sub_type: att(&atts, 9).map(|a| a.int()),
                         precision: att(&atts, 44).map(|a| a.int()),
                         char_len: att(&atts, 41).map(|a| a.int()),
                         charset: att(&atts, 42).map(|a| a.int()),

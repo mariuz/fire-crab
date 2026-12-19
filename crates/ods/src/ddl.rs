@@ -58,6 +58,16 @@ fn subtype_carried(field_type: i16) -> bool {
     matches!(field_type, 7 | 8 | 16 | 26 | 14 | 37 | 261)
 }
 
+/// RDB$FIELD_SUB_TYPE of a column. A text column's `sub_type` is its ttype,
+/// which RDB$CHARACTER_SET_ID and RDB$COLLATION_ID say; here it has 1 where
+/// it was written BINARY / VARBINARY and 0 otherwise.
+fn catalog_sub_type(c: &ColumnDef) -> i64 {
+    match c.field_type {
+        14 | 37 => c.binary as i64,
+        _ => c.sub_type as i64,
+    }
+}
+
 /// One column of a CREATE TABLE: its name, the external catalog type
 /// code (`RDB$FIELD_TYPE`), and the storage descriptor pieces.
 #[derive(Clone)]
@@ -83,6 +93,9 @@ pub struct ColumnDef {
     pub precision: Option<i16>,
     /// character length, for CHAR/VARCHAR (charset NONE: == bytes)
     pub char_len: Option<u16>,
+    /// BINARY / VARBINARY rather than CHAR / VARCHAR CHARACTER SET OCTETS:
+    /// the same storage, told apart by RDB$FIELD_SUB_TYPE 1 alone
+    pub binary: bool,
     /// an ARRAY column's dimensions, `(lower, upper)` each, in
     /// declaration order (`INTEGER [1:5, 0:2]`); empty for a scalar. The
     /// type fields above describe the ELEMENT (RDB$FIELD_TYPE / LENGTH /
@@ -1808,8 +1821,8 @@ pub fn alter_table_add_columns(
         // text carries its charset in the DESCRIPTOR sub_type (the ttype) but
         // RDB$FIELD_SUB_TYPE is 0 for CHAR/VARCHAR (the charset is in
         // RDB$CHARACTER_SET_ID); numeric keeps its 1/2.
-        let st = if matches!(col.field_type, 14 | 37) { 0 } else { col.sub_type };
-        field_vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(st as i64)));
+        let st = catalog_sub_type(col);
+        field_vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(st)));
     }
     if let Some(cl) = col.char_len {
         field_vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
@@ -2386,8 +2399,8 @@ pub fn create_domain(file: &mut crate::Image, page_size: usize, col: &ColumnDef)
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ];
     if subtype_carried(col.field_type) {
-        let st = if matches!(col.field_type, 14 | 37) { 0 } else { col.sub_type };
-        vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(st as i64)));
+        let st = catalog_sub_type(col);
+        vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(st)));
     }
     if let Some(cl) = col.char_len {
         vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
@@ -3254,7 +3267,7 @@ pub fn alter_domain_type(
     patch_field(&mut f_image, "RDB$FIELD_TYPE", SysVal::I(new_col.field_type as i64))?;
     patch_field(&mut f_image, "RDB$FIELD_LENGTH", SysVal::I(catalog_field_length(new_col)))?;
     patch_field(&mut f_image, "RDB$FIELD_SCALE", SysVal::I(new_col.scale as i64))?;
-    patch_field(&mut f_image, "RDB$FIELD_SUB_TYPE", SysVal::I(new_col.sub_type as i64))?;
+    patch_field(&mut f_image, "RDB$FIELD_SUB_TYPE", SysVal::I(catalog_sub_type(new_col)))?;
     if let Some(p) = new_col.precision {
         // the engine retypes precision too (probed: INTEGER ->
         // NUMERIC(12) sets 12; int -> int keeps 0)
@@ -4108,7 +4121,7 @@ pub fn alter_table_alter_column_type(
     // keeps)
     patch_field(&mut f_image, "RDB$FIELD_LENGTH", SysVal::I(catalog_field_length(new_col)))?;
     patch_field(&mut f_image, "RDB$FIELD_SCALE", SysVal::I(new_col.scale as i64))?;
-    patch_field(&mut f_image, "RDB$FIELD_SUB_TYPE", SysVal::I(new_col.sub_type as i64))?;
+    patch_field(&mut f_image, "RDB$FIELD_SUB_TYPE", SysVal::I(catalog_sub_type(new_col)))?;
     // AN APPROXIMATE OR TEMPORAL TYPE HAS NEITHER: the engine leaves
     // RDB$FIELD_SUB_TYPE and RDB$FIELD_PRECISION NULL on a column retyped
     // to DOUBLE PRECISION (measured on 2182, from INTEGER, SMALLINT and
@@ -4131,6 +4144,21 @@ pub fn alter_table_alter_column_type(
         patch_field(&mut f_image, "RDB$CHARACTER_LENGTH", SysVal::I(cl as i64))?;
     }
     dml::update_records(file, page_size, 2, &[(fpage, fslot, f_image)], f_format_no)?;
+
+    // the column's own collation is cleared, whatever the type (measured)
+    {
+        let rel_fid = sys_fid(file, page_size, "RDB$RELATION_FIELDS", "RDB$RELATION_NAME")?;
+        let fld_fid = sys_fid(file, page_size, "RDB$RELATION_FIELDS", "RDB$FIELD_NAME")?;
+        let (want_t, want_c) = (table.clone(), col_up.clone());
+        patch_sys_row(
+            file,
+            page_size,
+            "RDB$RELATION_FIELDS",
+            5,
+            move |v| text_is(v.get(rel_fid), &want_t) && text_is(v.get(fld_fid), &want_c),
+            &[("RDB$COLLATION_ID", SysVal::Null)],
+        )?;
+    }
 
     // --- rebuild RDB$RUNTIME (the field's length changed) -------------
     let runtime = rebuild_runtime_blob(file, page_size, &table, &new_descs)?;
@@ -5553,8 +5581,8 @@ pub fn create_table(
             ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
         ];
         if subtype_carried(c.field_type) {
-            let st = if matches!(c.field_type, 14 | 37) { 0 } else { c.sub_type };
-            vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(st as i64)));
+            let st = catalog_sub_type(c);
+            vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(st)));
         }
         if let Some(cl) = c.char_len {
             vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(c.charset_id.unwrap_or(0) as i64)));
@@ -6274,7 +6302,7 @@ fn insert_auto_field_row(file: &mut crate::Image, page_size: usize, source: &str
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ];
     if subtype_carried(c.field_type) {
-        vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(c.sub_type as i64)));
+        vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(catalog_sub_type(c))));
     }
     if let Some(cl) = c.char_len {
         vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(c.charset_id.unwrap_or(0) as i64)));
@@ -6472,7 +6500,8 @@ pub fn source_column(
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (name_f, pr_f, seg_f, comp_f) =
         (fid("RDB$FIELD_NAME")?, fid("RDB$FIELD_PRECISION")?, fid("RDB$SEGMENT_LENGTH")?, fid("RDB$COMPUTED_BLR")?);
-    let mut row: Option<(Option<i16>, Option<u16>, bool)> = None;
+    let sub_f = fid("RDB$FIELD_SUB_TYPE")?;
+    let mut row: Option<(Option<i16>, Option<u16>, bool, bool)> = None;
     walk_rows(file, page_size, rel, descs, |v| {
         if row.is_none() && text_eq(v.get(name_f), &source) {
             let int = |f: usize| match v.get(f) {
@@ -6483,10 +6512,11 @@ pub fn source_column(
                 int(pr_f).map(|p| p as i16),
                 int(seg_f).map(|s| s as u16),
                 matches!(v.get(comp_f), Some(Value::Blob(..))),
+                int(sub_f) == Some(1),
             ));
         }
     });
-    let (precision, segment_length, computed) = row?;
+    let (precision, segment_length, computed, sub_one) = row?;
     let def = ColumnDef {
         name: field.to_string(),
         field_type: dt.field_type,
@@ -6496,6 +6526,7 @@ pub fn source_column(
         sub_type: dt.sub_type,
         precision,
         char_len: dt.char_len,
+        binary: sub_one && matches!(dt.field_type, 14 | 37),
         dims: dt.dims,
         segment_length,
         charset_id: dt.charset_id,
@@ -6659,7 +6690,7 @@ pub fn restore_computed_domain(
         ("RDB$COMPUTED_SOURCE", SysVal::B(src_id)),
     ];
     if subtype_carried(c.field_type) {
-        vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(c.sub_type as i64)));
+        vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(catalog_sub_type(c))));
     }
     if let Some(cl) = c.char_len {
         vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(c.charset_id.unwrap_or(0) as i64)));
@@ -15212,6 +15243,7 @@ fn text_domain_vals(vals: &mut Vec<(&str, SysVal<'_>)>, charset: Option<u8>, len
         }
     }
     vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(cs as i64)));
+    vals.push(("RDB$COLLATION_ID", SysVal::I(0)));
     vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(length as i64)));
 }
 
@@ -16207,7 +16239,7 @@ pub fn restore_carried_function(
         // NULL precision on an exact-numeric domain crashed the engine's
         // executor reading an fc-authored catalog
         if matches!(a.field_type, 7 | 8 | 16 | 26) {
-            field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(0)));
+            field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(a.precision.unwrap_or(0))));
         }
         if matches!(a.field_type, 24 | 25) {
             field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(if a.field_type == 24 { 16 } else { 34 })));
@@ -17174,6 +17206,7 @@ mod tests {
             sub_type: 0,
             char_len: None,
             precision: None,
+            binary: false,
             dims: Vec::new(),
             segment_length: None,
             charset_id: None,

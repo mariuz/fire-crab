@@ -3803,7 +3803,7 @@ fn coerce_parameter(v: Value, slot: &MsgSlot) -> Result<Value, String> {
     if let (Value::Text(t), blr::DT_TEXT | blr::DT_TEXT2 | blr::DT_VARYING | blr::DT_VARYING2) = (&v, slot.dtype) {
         let bpc = fire_crab_ods::intl::bytes_per_char(fire_crab_ods::intl::charset_id(slot.ttype as i16)).max(1) as usize;
         let width = slot.length as usize / bpc;
-        if t.trim_end_matches(' ').chars().count() > width {
+        if t.trim_end_matches(text_fill(slot)).chars().count() > width {
             return Err(format!("{}{}, actual {}", TRUNCATED, width, t.chars().count()));
         }
     }
@@ -3861,6 +3861,12 @@ fn scaled_text(raw: i64, sc: i8) -> String {
     format!("{}{}.{:0width$}", if raw < 0 { "-" } else { "" }, abs / pow, abs % pow, width = digits)
 }
 
+/// What a fixed text is padded with, and what may be cut off one: the zero
+/// octet for OCTETS, a blank in every other set (CVT_move's fill_char).
+fn text_fill(slot: &MsgSlot) -> char {
+    if slot.ttype & 0xFF == 1 { '\0' } else { ' ' }
+}
+
 fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     let Some(slot) = slot else { return Ok(v) };
     let (pad, bytes) = match slot.dtype {
@@ -3883,7 +3889,7 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     let width = bytes / bpc;
     let chars: Vec<char> = t.chars().collect();
     let mut out: String = if chars.len() > width {
-        if number || chars[width..].iter().any(|&c| c != ' ') {
+        if number || chars[width..].iter().any(|&c| c != text_fill(slot)) {
             return Err("an assignment to text past its width - unconverted".into());
         }
         chars[..width].iter().collect()
@@ -3892,7 +3898,7 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     };
     if pad {
         let n = out.chars().count();
-        out.extend(std::iter::repeat_n(' ', width.saturating_sub(n)));
+        out.extend(std::iter::repeat_n(text_fill(slot), width.saturating_sub(n)));
     }
     Ok(Value::Text(out))
 }
@@ -6745,6 +6751,8 @@ struct Exec<'a> {
     /// that text kept per rse
     open_rses: Vec<std::rc::Rc<str>>,
     rse_texts: std::collections::HashMap<usize, std::rc::Rc<str>>,
+    /// relation -> column -> is it text of OCTETS ([Exec::is_octets])
+    octet_fields: std::collections::HashMap<String, std::collections::HashMap<String, bool>>,
     /// the statement about to run is a blr_for's own blr_store
     store_of_for: bool,
     /// triggers running now, one inside another
@@ -7084,6 +7092,7 @@ fn bind_and_execute_mode_inner(
         cursor_relations: Vec::new(),
         open_rses: Vec::new(),
         rse_texts: Default::default(),
+        octet_fields: Default::default(),
         store_of_for: false,
         trigger_depth: 0,
         scratch: None,
@@ -8116,7 +8125,7 @@ impl<'a> Exec<'a> {
                                     let mut hashable = true;
                                     for (i, sb) in side.iter().enumerate() {
                                         let v = self.with_binding(sb, |ex| ex.eval(&right_key))?;
-                                        match hash_key(&v) {
+                                        match probe_key(&v) {
                                             Some(Some(k)) => table.entry(k).or_default().push(i),
                                             Some(None) => {} // NULL: never equal
                                             None => { hashable = false; break }
@@ -8131,7 +8140,7 @@ impl<'a> Exec<'a> {
                                     if hashable {
                                         for b in &acc {
                                             let v = self.with_binding(b, |ex| ex.eval(&left_key))?;
-                                            match hash_key(&v) {
+                                            match probe_key(&v) {
                                                 Some(Some(k)) if !kinds.is_empty() && !kinds.contains(&k.kind()) => {
                                                     hashable = false;
                                                     break;
@@ -8504,7 +8513,7 @@ impl<'a> Exec<'a> {
             let mut keyed: Vec<(Vec<Value>, Vec<StreamFrame>)> = Vec::new();
             for binding in bindings.into_iter().rev() {
                 let keys = self.with_binding(&binding, |ex| {
-                    rse.project.iter().map(|e| ex.eval(e)).collect::<Result<Vec<_>, _>>()
+                    rse.project.iter().map(|e| ex.eval_key(e)).collect::<Result<Vec<_>, _>>()
                 })?;
                 // DISTINCT over a WITH TIME ZONE key: which of equal instants
                 // survives is the engine's unstable artifact, as for GROUP BY
@@ -8567,7 +8576,7 @@ impl<'a> Exec<'a> {
             let mut keyed: Vec<(Vec<Value>, Vec<StreamFrame>)> = Vec::new();
             for binding in bindings {
                 let keys = self.with_binding(&binding, |ex| {
-                    rse.sort.iter().map(|k| ex.eval(&k.expr)).collect::<Result<Vec<_>, _>>()
+                    rse.sort.iter().map(|k| ex.eval_key(&k.expr)).collect::<Result<Vec<_>, _>>()
                 })?;
                 keyed.push((keys, binding));
             }
@@ -8590,6 +8599,18 @@ impl<'a> Exec<'a> {
                 let rows: Vec<Vec<StreamFrame>> = keyed.iter().map(|(_, b)| b.clone()).collect();
                 let keyvals: Vec<Vec<Value>> = keyed.iter().map(|(k, _)| k.clone()).collect();
                 let key_exprs: Vec<Expr> = rse.sort.iter().map(|k| k.expr.clone()).collect();
+                // (the record holds the keys themselves, not [Exec::eval_key]'s)
+                let octets = match rows.first() {
+                    Some(b) => self.with_binding(b, |ex| Ok(key_exprs.iter().any(|e| ex.is_octets(e))))?,
+                    None => false,
+                };
+                let keyvals = if octets {
+                    rows.iter()
+                        .map(|b| self.with_binding(b, |ex| key_exprs.iter().map(|e| ex.eval(e)).collect::<Result<Vec<_>, _>>()))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    keyvals
+                };
                 let fields_of = self.sort_fields.clone();
                 let tie = self.build_tiebreak(&key_exprs, &keyvals, &rows, &fields_of)?;
                 let mut keyed2: Vec<(Vec<Value>, Vec<StreamFrame>, Vec<u8>)> = keyed
@@ -8671,12 +8692,12 @@ impl<'a> Exec<'a> {
                     let pk = w
                         .partition
                         .iter()
-                        .map(|e| ex.eval(e))
+                        .map(|e| ex.eval_key(e))
                         .collect::<Result<Vec<_>, _>>()?;
                     let sk = w
                         .order
                         .iter()
-                        .map(|k| ex.eval(&k.expr))
+                        .map(|k| ex.eval_key(&k.expr))
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok((pk, sk))
                 })?;
@@ -8722,6 +8743,11 @@ impl<'a> Exec<'a> {
                     .collect();
                 let wrows: Vec<Vec<StreamFrame>> =
                     keyed.iter().map(|(_, _, i)| rows[*i].binding.clone()).collect();
+                if let Some(b) = wrows.first() {
+                    if self.with_binding(b, |ex| Ok(wkey_exprs.iter().any(|e| ex.is_octets(e))))? {
+                        return Err("window key ties over text of OCTETS unconverted".into());
+                    }
+                }
                 let wkeyvals: Vec<Vec<Value>> = keyed
                     .iter()
                     .map(|(pa, sa, _)| pa.iter().cloned().chain(sa.iter().cloned()).collect())
@@ -11020,7 +11046,7 @@ impl<'a> Exec<'a> {
         let Some(Some(probe)) = self.any_probes.get(&key).cloned() else { return Ok(None) };
         let Some(Some(rows)) = self.invariant_rows.get(&key).cloned() else { return Ok(None) };
         let v = self.eval(&probe.outer_key)?;
-        match hash_key(&v) {
+        match probe_key(&v) {
             Some(None) => Ok(Some(false)), // NULL equals nothing
             Some(Some(k)) if k.kind() == probe.kind => {
                 if let Some(ix) = probe.table.get(&k) {
@@ -11059,7 +11085,7 @@ impl<'a> Exec<'a> {
         let mut table: std::collections::HashMap<HKey, Vec<usize>> = std::collections::HashMap::new();
         for (i, sb) in hashed.iter().enumerate() {
             let v = self.with_binding(sb, |ex| ex.eval(&hash_key_expr))?;
-            match hash_key(&v) {
+            match probe_key(&v) {
                 Some(Some(k)) => table.entry(k).or_default().push(i),
                 Some(None) => {} // NULL: never equal
                 None => return Ok(None),
@@ -11083,7 +11109,7 @@ impl<'a> Exec<'a> {
         all: &'p [usize],
     ) -> Result<&'p [usize], String> {
         let v = self.with_binding(driver, |ex| ex.eval(&p.drive_key))?;
-        Ok(match hash_key(&v) {
+        Ok(match probe_key(&v) {
             Some(None) => &[],
             Some(Some(k)) => match p.kind {
                 Some(c) if k.kind() != c => all,
@@ -11114,7 +11140,7 @@ impl<'a> Exec<'a> {
         let mut nulls = false;
         for (i, row) in rows.iter().enumerate() {
             let v = self.with_binding(row, |ex| ex.eval(&inner_key))?;
-            match hash_key(&v) {
+            match probe_key(&v) {
                 Some(Some(k)) => {
                     let ch = k.kind();
                     if *kind.get_or_insert(ch) != ch {
@@ -11325,6 +11351,20 @@ impl<'a> Exec<'a> {
                 _ => Some(false),
             })
             .collect();
+        let octet_folds: Vec<bool> = match source_bindings.first().cloned() {
+            Some(first) => self.with_binding(&first, |ex| {
+                Ok(agg
+                    .map
+                    .iter()
+                    .map(|(_, item)| matches!(item, MapItem::Agg(_, Some(e)) if ex.is_octets(e)))
+                    .collect())
+            })?,
+            None => Vec::new(),
+        };
+        let octet_keys: Vec<bool> = match source_bindings.first().cloned() {
+            Some(first) => self.with_binding(&first, |ex| Ok(agg.group_by.iter().map(|k| ex.is_octets(k)).collect()))?,
+            None => Vec::new(),
+        };
         for binding in source_bindings {
             let depth = self.frames.len();
             self.frames.extend(binding);
@@ -11355,8 +11395,12 @@ impl<'a> Exec<'a> {
             let hashed: Option<Vec<Option<HKey>>> = by_hash.as_ref().and_then(|_| {
                 keys.iter()
                     .zip(kinds.iter_mut())
-                    .map(|(k, kind)| {
-                        let h = hash_key(k)?;
+                    .zip(&octet_keys)
+                    .map(|((k, kind), octets)| {
+                        let h = match k {
+                            Value::Text(t) if *octets => Some(HKey::Text(t.trim_end_matches('\0').to_string())),
+                            _ => hash_key(k)?,
+                        };
                         if let Some(c) = h.as_ref().map(|t| t.kind()) {
                             match kind {
                                 None => *kind = Some(c),
@@ -11370,6 +11414,9 @@ impl<'a> Exec<'a> {
             });
             if hashed.is_none() {
                 by_hash = None;
+                if octet_keys.contains(&true) {
+                    return Err("GROUP BY text of OCTETS beside a key that does not hash unconverted".into());
+                }
             }
             let found = match (&by_hash, &hashed) {
                 (Some(ix), Some(h)) => ix.get(h).copied(),
@@ -11572,6 +11619,9 @@ impl<'a> Exec<'a> {
                         if let (Some(v), Some((set, kind))) = (op.as_ref(), ix.as_mut()) {
                             let key = match v {
                                 Value::Text(t) if exact => Some(Some(HKey::Text(t.clone()))),
+                                Value::Text(t) if octet_folds[slot_i] => {
+                                    Some(Some(HKey::Text(t.trim_end_matches('\0').to_string())))
+                                }
                                 _ => hash_key(v),
                             };
                             match key {
@@ -11732,7 +11782,7 @@ impl<'a> Exec<'a> {
                             let take = match acc {
                                 None => true,
                                 Some(cur) => {
-                                    value_cmp(&v, cur) == Some(std::cmp::Ordering::Less)
+                                    filled_cmp(&v, cur, octet_folds[slot_i]) == Some(std::cmp::Ordering::Less)
                                 }
                             };
                             if take {
@@ -11745,7 +11795,7 @@ impl<'a> Exec<'a> {
                             let take = match acc {
                                 None => true,
                                 Some(cur) => {
-                                    value_cmp(&v, cur)
+                                    filled_cmp(&v, cur, octet_folds[slot_i])
                                         == Some(std::cmp::Ordering::Greater)
                                 }
                             };
@@ -11807,8 +11857,12 @@ impl<'a> Exec<'a> {
         // groups emerge in key order (the engine aggregates over
         // key-sorted input)
         groups.sort_by(|a, b| {
-            for (x, y) in a.keys.iter().zip(&b.keys) {
-                let o = null_aware_cmp(x, y, false);
+            for (i, (x, y)) in a.keys.iter().zip(&b.keys).enumerate() {
+                let octets = octet_keys.get(i) == Some(&true);
+                let o = match filled_cmp(x, y, octets) {
+                    Some(o) if octets => o,
+                    _ => null_aware_cmp(x, y, false),
+                };
                 if o != std::cmp::Ordering::Equal {
                     return o;
                 }
@@ -12028,7 +12082,8 @@ impl<'a> Exec<'a> {
                 let mut hit = None;
                 if !matches!(ov, Value::Null) {
                     for (i, c) in conds.iter().enumerate() {
-                        if value_cmp(&ov, &self.eval(c)?)
+                        let cv = self.eval(c)?;
+                        if self.cmp_of(operand, &ov, c, &cv)
                             == Some(std::cmp::Ordering::Equal)
                         {
                             hit = Some(i);
@@ -12679,6 +12734,62 @@ impl<'a> Exec<'a> {
         })
     }
 
+    /// Whether an expression is text of OCTETS.
+    fn is_octets(&mut self, e: &Expr) -> bool {
+        let texty = |s: &MsgSlot| {
+            matches!(s.dtype, blr::DT_TEXT | blr::DT_TEXT2 | blr::DT_VARYING | blr::DT_VARYING2) && s.ttype & 0xFF == 1
+        };
+        let derive = |ex: &Self| {
+            expr_desc(ex.file, ex.page_size, &ex.msg_slots, &ex.var_slots, &ex.frames, e).is_some_and(|d| {
+                use fire_crab_ods::format::dtype;
+                matches!(d.dtype, dtype::TEXT | dtype::VARYING) && d.charset == 1
+            })
+        };
+        match e {
+            Expr::Cast(slot, _) => texty(slot),
+            Expr::Variable(n) => self.var_slots.get(*n as usize).and_then(|s| s.as_ref()).is_some_and(texty),
+            Expr::Parameter(m, s) => self.msg_slots.get(*m as usize).and_then(|m| m.get(*s as usize)).is_some_and(texty),
+            Expr::Literal(_) | Expr::Null => false,
+            Expr::Field(c, name) => {
+                let relation = self.frames.iter().find(|f| f.context == *c).and_then(|f| f.relation.as_ref());
+                let Some(relation) = relation.map(|r| r.to_string()) else { return false };
+                if let Some(known) = self.octet_fields.get(&relation).and_then(|f| f.get(name)) {
+                    return *known;
+                }
+                let octets = derive(self);
+                self.octet_fields.entry(relation).or_default().insert(name.clone(), octets);
+                octets
+            }
+            _ => derive(self),
+        }
+    }
+
+    /// An expression's value as a sort or DISTINCT key. Text of OCTETS is
+    /// ordered as if filled with zero octets: cut of those and closed by
+    /// one, it orders so under [value_cmp], which cuts blanks.
+    fn eval_key(&mut self, e: &Expr) -> Result<Value, String> {
+        let v = self.eval(e)?;
+        Ok(match v {
+            Value::Text(t) if self.is_octets(e) => Value::Text(format!("{}\0", t.trim_end_matches('\0'))),
+            v => v,
+        })
+    }
+
+    /// [value_cmp] of two expressions' values. Text beside text of OCTETS
+    /// is compared filled with zero octets, any other filled with blanks
+    /// (CVT2_compare's `pad`) - asked of the expressions only where the
+    /// two answers differ.
+    fn cmp_of(&mut self, l: &Expr, lv: &Value, r: &Expr, rv: &Value) -> Option<std::cmp::Ordering> {
+        let blanks = value_cmp(lv, rv);
+        if let (Value::Text(x), Value::Text(y)) = (lv, rv) {
+            let zeros = Some(x.trim_end_matches('\0').cmp(y.trim_end_matches('\0')));
+            if zeros != blanks && (self.is_octets(l) || self.is_octets(r)) {
+                return zeros;
+            }
+        }
+        blanks
+    }
+
     fn bool_eval(&mut self, b: &Bool) -> Result<Option<bool>, String> {
         // (every row a retrieval filters or a join pairs comes by here)
         if timed_out() {
@@ -12698,7 +12809,7 @@ impl<'a> Exec<'a> {
                         return Ok(Some(ln && rn));
                     }
                 }
-                match value_cmp(&lv, &rv) {
+                match self.cmp_of(l, &lv, r, &rv) {
                     None => None,
                     Some(o) => Some(match *verb {
                         blr::EQL => o == std::cmp::Ordering::Equal,
@@ -12745,7 +12856,8 @@ impl<'a> Exec<'a> {
                 let mut unknown = false;
                 let mut found = false;
                 for item in list {
-                    match value_cmp(&lv, &self.eval(item)?) {
+                    let iv = self.eval(item)?;
+                    match self.cmp_of(v, &lv, item, &iv) {
                         Some(std::cmp::Ordering::Equal) => found = true,
                         None => unknown = true,
                         _ => {}
@@ -12757,8 +12869,8 @@ impl<'a> Exec<'a> {
                 let vv = self.eval(v)?;
                 let lov = self.eval(lo)?;
                 let hiv = self.eval(hi)?;
-                let ge = value_cmp(&vv, &lov).map(|o| o != std::cmp::Ordering::Less);
-                let le = value_cmp(&vv, &hiv).map(|o| o != std::cmp::Ordering::Greater);
+                let ge = self.cmp_of(v, &vv, lo, &lov).map(|o| o != std::cmp::Ordering::Less);
+                let le = self.cmp_of(v, &vv, hi, &hiv).map(|o| o != std::cmp::Ordering::Greater);
                 match (ge, le) {
                     (Some(false), _) | (_, Some(false)) => Some(false),
                     (Some(true), Some(true)) => Some(true),
@@ -12848,7 +12960,7 @@ impl<'a> Exec<'a> {
                     }
                     if let Some(Some(probe)) = self.any_probes.get(&key).cloned() {
                         let v = self.eval(&probe.outer_key)?;
-                        match hash_key(&v) {
+                        match probe_key(&v) {
                             // NULL equals nothing: every comparison is
                             // unknown, and the fold answers false
                             Some(None) => return Ok(Some(false)),
@@ -12884,10 +12996,19 @@ impl<'a> Exec<'a> {
                             }
                             if let Some(Some(probe)) = self.any_probes.get(&key).cloned() {
                                 let v = self.eval(&probe.outer_key)?;
-                                match hash_key(&v) {
+                                match probe_key(&v) {
                                     Some(None) => return Ok(Some(false)),
                                     Some(Some(k)) if Some(k.kind()) == Some(probe.kind) => {
-                                        return Ok(Some(!probe.nulls && !probe.table.contains_key(&k)));
+                                        if probe.nulls {
+                                            return Ok(Some(false));
+                                        }
+                                        let twin = Bool::Cmp(blr::EQL, a.clone(), b.clone());
+                                        for &i in probe.table.get(&k).into_iter().flatten() {
+                                            if self.with_binding(&rows[i], |ex| ex.bool_eval(&twin))? == Some(true) {
+                                                return Ok(Some(false));
+                                            }
+                                        }
+                                        return Ok(Some(true));
                                     }
                                     _ => {}
                                 }
@@ -13191,6 +13312,15 @@ fn equi_key(on: &Bool, left: &[u8], right: &[u8]) -> Option<(Expr, Expr)> {
             }
         }
         _ => None,
+    }
+}
+
+/// [hash_key] for a probe whose candidates the comparison still decides:
+/// equal under either fill ([Exec::cmp_of]) is the same key.
+fn probe_key(v: &Value) -> Option<Option<HKey>> {
+    match v {
+        Value::Text(t) => Some(Some(HKey::Text(t.trim_end_matches([' ', '\0']).to_string()))),
+        _ => hash_key(v),
     }
 }
 
@@ -13568,6 +13698,14 @@ pub fn shape(req: &Request) -> Shape {
         codepage_cast,
         collated_cast,
         or_in_nodes: or_in,
+    }
+}
+
+/// [value_cmp], of text of OCTETS when `octets`.
+fn filled_cmp(a: &Value, b: &Value, octets: bool) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Text(x), Value::Text(y)) if octets => Some(x.trim_end_matches('\0').cmp(y.trim_end_matches('\0'))),
+        _ => value_cmp(a, b),
     }
 }
 

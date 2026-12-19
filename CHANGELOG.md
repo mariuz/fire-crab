@@ -19,6 +19,20 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 
 ## 2026-12-19 — what the upstream suite was refused
 
+- **OCTETS TEXT IN A ROUTINE** (Bug, in every release so far,
+  `qa/serve-real-binarytypes.sh`). A `CHAR(n) CHARACTER SET OCTETS` variable,
+  parameter or return value was filled with blanks, the engine's is filled
+  with zero octets; and a routine compared, joined, grouped and ordered OCTETS
+  text ignoring trailing blanks, not trailing zero octets.
+- **BINARY, VARBINARY AND EVERY OTHER SPELLING OF A TEXT TYPE** (Converted,
+  same gate) in a table, a domain, a parameter, a variable, a block and a
+  CAST: `BINARY VARYING`, `NCHAR`, `NATIONAL CHARACTER VARYING`, a type with
+  no length. The catalog keeps the word (RDB$FIELD_SUB_TYPE 1), through gbak
+  and CREATE TABLE AS too. `x'4142'` is a call's argument where it is ASCII.
+- **WHAT A FUNCTION RETURNS, IN THE CATALOG** (Bug): `RETURNS DECIMAL(9,2)`
+  was stored as NUMERIC with precision 0, and no function argument had its
+  precision. A text parameter has RDB$COLLATION_ID 0, not NULL; a column
+  given another type loses its own RDB$COLLATION_ID.
 - **DROPPING A ROUTINE DAMAGED A TABLE** (Bug, in every release so far,
   `qa/serve-real-paramdomain.sh`). ALTER and DROP of a procedure, a function
   or a package deleted the domain of every parameter - the table column's own

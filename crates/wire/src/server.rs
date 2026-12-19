@@ -8722,6 +8722,7 @@ fn restore_column_def(
         sub_type: c.sub_type,
         precision,
         char_len,
+        binary: matches!(c.field_type, 14 | 37) && facts.and_then(|f| f.sub_type) == Some(1),
         dims: dims.to_vec(),
         segment_length: if c.field_type == 261 { facts.and_then(|f| f.segment_length).map(|n| n as u16) } else { None },
         charset_id: facts.and_then(|f| f.charset).map(|n| n as u8),
@@ -26239,7 +26240,8 @@ fn size_unsized_varying(ty: &str) -> String {
     let n = match words.as_slice() {
         ["NATIONAL", "CHAR" | "CHARACTER", "VARYING", ..] => 3,
         ["CHAR" | "CHARACTER" | "NCHAR", "VARYING", ..] => 2,
-        ["VARCHAR", ..] => 1,
+        ["BINARY", "VARYING", ..] => 2,
+        ["VARCHAR" | "VARBINARY", ..] => 1,
         _ => return ty.to_string(),
     };
     // the byte offset just past the n-th word
@@ -26420,6 +26422,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             scale,
             sub_type,
             char_len,
+            binary: false,
             dims: dims.clone(),
             segment_length: None,
             charset_id: None,
@@ -26455,6 +26458,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             scale: 0,
             sub_type: 0,
             char_len: None,
+            binary: false,
             dims: dims.clone(),
             segment_length: None,
             charset_id: None,
@@ -26475,7 +26479,20 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     // CHARACTER SET / COLLATE / NCHAR / NATIONAL CHARACTER trail the base
     // type; split them off together (COLLATE follows CHARACTER SET in the
     // grammar, so stripping CHARACTER SET alone would drop the COLLATE too).
-    let mut cs: Option<u8> = None;
+    // BINARY / VARBINARY / BINARY VARYING: text of OCTETS, with no set or
+    // collation of its own to write
+    let mut binary = false;
+    for (word, text) in [("BINARY VARYING", "VARCHAR"), ("VARBINARY", "VARCHAR"), ("BINARY", "CHAR")] {
+        if let Some(rest) = ty.strip_prefix(word).filter(|r| r.is_empty() || r.trim_start().starts_with('(')) {
+            if rest.contains("CHARACTER SET ") || find_word(rest, "COLLATE", 0).is_some() {
+                return None;
+            }
+            ty = format!("{}{}", text, rest);
+            binary = true;
+            break;
+        }
+    }
+    let mut cs: Option<u8> = binary.then_some(1);
     let mut coll_name: Option<String> = None;
     let cs_pos = ty.find("CHARACTER SET ");
     let co_pos = find_word(&ty, "COLLATE", 0);
@@ -26536,6 +26553,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             scale: 0,
             sub_type: charset as i16 | ((coll as i16) << 8), // ttype: charset + collation
             char_len: Some(char_len),
+            binary,
             dims: dims.clone(),
             segment_length: None,
             // the DECLARED character set, `None` when the column named
@@ -26616,6 +26634,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
                 scale: 0,
                 sub_type,
                 char_len: None,
+                binary: false,
                 dims: Vec::new(),
                 segment_length: seg,
                 charset_id: cs,
@@ -26680,6 +26699,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
                 length: 0,
                 scale: 0,
                 sub_type: 0,
+                binary: false,
                 dims: Vec::new(),
                 segment_length: None,
                 charset_id: None,
@@ -26702,6 +26722,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             length: 0,
             scale: 0,
             sub_type: 0,
+            binary: false,
             dims: Vec::new(),
             segment_length: None,
             charset_id: None,
@@ -26884,6 +26905,7 @@ fn numeric_col(
         length,
         scale: -(s as i8),
         sub_type,
+        binary: false,
         dims,
         segment_length: None,
         charset_id: None,
@@ -33167,6 +33189,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                 sub_type: 0,
                 char_len: None,
                 precision: None, // computed: ComputedCol carries it
+                binary: false,
                 dims: Vec::new(),
                 segment_length: None,
                 charset_id: None,
@@ -35169,7 +35192,7 @@ fn fn_arg_of(m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool) -> f
         // SOURCE presence rides through even when un-encodable so the
         // create_package_body guard refuses a > i32 body default too
         default: if named { param_default_marker(m.default.as_deref()) } else { None },
-        inline: false, precision: None, mech: -1,
+        inline: false, precision: m.precision.map(i64::from), mech: -1,
         charset: m.charset.map(|c| c as u8).or_else(|| routine_text_cs(m)),
         segment: m.segment,
     }
@@ -35248,7 +35271,7 @@ fn plan_create_package_inner(sql: &str, db: &Option<Database>) -> Option<(Plan, 
         position, field_type: m.field_type, length: m.length, scale: m.scale,
         sub_type: m.sub_type, null_flag: false,
         default: if named { m.default.as_deref().and_then(proc_default_of) } else { None },
-        inline: false, precision: None, mech: -1,
+        inline: false, precision: m.precision.map(i64::from), mech: -1,
         charset: m.charset.map(|c| c as u8).or_else(|| routine_text_cs(m)),
         segment: m.segment,
     };
@@ -35850,6 +35873,7 @@ fn projcol_to_coldef(c: &ProjCol, name: &str) -> Option<fire_crab_ods::ddl::Colu
         scale: c.scale as i8,
         sub_type,
         char_len,
+        binary: false,
         dims: Vec::new(),
         segment_length: None,
         charset_id: if matches!(t, 448 | 452) { view_text_cs(c) } else { None },
@@ -35957,7 +35981,7 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
         // a literal argument DEFAULT (named arguments only, never the return)
         default: if named { m.default.as_deref().and_then(proc_default_of) } else { None },
         inline: false,
-        precision: None,
+        precision: m.precision.map(i64::from),
         mech: -1, // a PSQL function's RDB$MECHANISM is NULL (probed)
         charset: m.charset.map(|c| c as u8).or_else(|| routine_text_cs(m)),
         segment: m.segment,
@@ -38759,6 +38783,7 @@ fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
             sub_type: 0,
             char_len: None,
             precision: None, // computed: ComputedCol carries it
+            binary: false,
             dims: Vec::new(),
             segment_length: None,
             charset_id: None,
@@ -63005,6 +63030,15 @@ fn cast_int_literal_arg(t: &str) -> Option<i64> {
 /// answers under a NONE caller, where the literal arrives typed). A
 /// non-ASCII one is a value of its own set, which this list of plain
 /// values cannot carry, and refuses as before.
+/// `x'4142'` as a call argument, where its octets are ASCII - the same text
+/// in every set ([cast_ascii_text_arg]).
+fn ascii_hex_arg(t: &str) -> Option<String> {
+    let chars: Vec<char> = t.chars().collect();
+    let mut pos = 0;
+    let bytes = take_hex_literal(&chars, &mut pos).filter(|b| pos == chars.len() && b.is_ascii())?;
+    String::from_utf8(bytes).ok()
+}
+
 fn cast_ascii_text_arg(t: &str) -> Option<String> {
     let up = t.to_ascii_uppercase();
     let inner = up.strip_prefix("CAST")?.trim_start().strip_prefix('(')?.strip_suffix(')')?.trim();
@@ -63192,7 +63226,7 @@ fn parse_call_args(text: &str, allow_placeholder: bool) -> Option<Vec<Option<Val
                 Some(Some(Value::Int(n)))
             } else if let Some(n) = cast_int_literal_arg(t) {
                 Some(Some(Value::Int(n)))
-            } else if let Some(txt) = cast_ascii_text_arg(t) {
+            } else if let Some(txt) = cast_ascii_text_arg(t).or_else(|| ascii_hex_arg(t)) {
                 Some(Some(Value::Text(txt)))
             } else if let Some(v) = typed_literal_arg(t) {
                 Some(Some(v))
@@ -92607,11 +92641,14 @@ fn enforce_out_capacity(
         if src_chars <= dest_chars {
             continue;
         }
-        let t = s.trim_end_matches(' ');
+        // (the fill character is all that may be cut off: a zero octet in
+        // OCTETS, a blank in any other set)
+        let fill = if dest.id == 1 { '\0' } else { ' ' };
+        let t = s.trim_end_matches(fill);
         let tc = count(t);
         if tc <= dest_chars {
             let mut fitted = t.to_string();
-            fitted.extend(std::iter::repeat(' ').take(dest_chars - tc));
+            fitted.extend(std::iter::repeat(fill).take(dest_chars - tc));
             vals[i] = Value::Text(fitted);
         } else {
             return Err(EvalErr::StringTruncation {
@@ -99305,7 +99342,7 @@ fn parse_cast_target(b: &[char], pos: &mut usize) -> Option<CastTarget> {
         _ => return None,
     };
     // `CHAR VARYING` / `CHARACTER VARYING` is VARCHAR
-    if matches!(ku.as_str(), "CHAR" | "CHARACTER") {
+    if matches!(ku.as_str(), "CHAR" | "CHARACTER" | "BINARY") {
         let mut p = *pos;
         skip_ws(b, &mut p);
         if word_is(b, p, "VARYING") {
@@ -99321,9 +99358,6 @@ fn parse_cast_target(b: &[char], pos: &mut usize) -> Option<CastTarget> {
     // ...and a fixed CHAR without one is CHAR(1) (measured: `CAST('abc'
     // AS CHAR)` is 22001 *expected length 1, actual 3*)
     let len: usize = if b.get(*pos) != Some(&'(') {
-        if binary {
-            return None;
-        }
         if pad { 1 } else { 255 }
     } else {
         *pos += 1;
@@ -138607,6 +138641,8 @@ fn bind_proc_args(name: &str, meta: &ProcMeta, args: &[Value], given: usize) -> 
         // 22001 *expected length 10, actual 11*, which the byte count
         // let through as forty)
         let declared_chars = fire_crab_ods::intl::char_length(d.dtype, d.length, d.sub_type);
+        // a CHAR of OCTETS is filled with zero octets, any other with blanks
+        let fill = if fire_crab_ods::intl::charset_id(d.sub_type) == 1 { '\0' } else { ' ' };
         // ...and a text argument MOVES INTO that set first, from the set
         // it is spelled in ([call_arg_cs])
         let moved;
@@ -138672,7 +138708,7 @@ fn bind_proc_args(name: &str, meta: &ProcMeta, args: &[Value], given: usize) -> 
                     // a CHAR parameter is its declared width, always
                     let mut padded = t.clone();
                     while padded.chars().count() < declared_chars {
-                        padded.push(' ');
+                        padded.push(fill);
                     }
                     Value::Text(padded)
                 } else {
@@ -138723,7 +138759,7 @@ fn bind_proc_args(name: &str, meta: &ProcMeta, args: &[Value], given: usize) -> 
                 if d.dtype == fire_crab_ods::format::dtype::TEXT {
                     let mut padded = rendered;
                     while padded.chars().count() < declared_chars {
-                        padded.push(' ');
+                        padded.push(fill);
                     }
                     Value::Text(padded)
                 } else {
@@ -138790,7 +138826,7 @@ fn bind_proc_args(name: &str, meta: &ProcMeta, args: &[Value], given: usize) -> 
                 if d.dtype == fire_crab_ods::format::dtype::TEXT {
                     let mut padded = rendered;
                     while padded.chars().count() < declared_chars {
-                        padded.push(' ');
+                        padded.push(fill);
                     }
                     Value::Text(padded)
                 } else {
@@ -142909,7 +142945,7 @@ fn parse_execute_block_select(
     // reaches - and a body it cannot read still refuses, at execute,
     // with the same bare 42000.
     let compiled = c.is_some();
-    let blr = c.as_ref().filter(|_| block_needs_blr(body)).map(|c| (c.blob.clone(), debug_map(&c.debug)));
+    let compiled_body = c.as_ref().map(|c| (c.blob.clone(), debug_map(&c.debug)));
     // ...and a body that DID compile is held to the names it carries, as
     // a procedure's is ([routine_names_ok]): `SELECT NOSUCH FROM T1 INTO N`
     // in a branch never taken is the engine's -206 at prepare - this
@@ -142991,13 +143027,21 @@ fn parse_execute_block_select(
     // UTF8 output. This interpreter decodes such octets lossily and answered
     // a replacement character - so that output refuses, as it did before the
     // BLR compiler took a CHARACTER SET (psqlassign 8d)
-    if CURRENT_ATT_CS.with(|c| c.get()) == 0
-        && out_descs.iter().any(|d| {
-            matches!(d.dtype, dtype::TEXT | dtype::VARYING) && fire_crab_ods::intl::charset_id(d.sub_type) != 0
-        })
-    {
-        return None;
+    // - OCTETS apart, which no octet is malformed in: the BLR executor runs
+    // that block, and it takes ASCII text only
+    let out_sets = |of: fn(u8) -> bool| {
+        out_descs
+            .iter()
+            .any(|d| matches!(d.dtype, dtype::TEXT | dtype::VARYING) && of(fire_crab_ods::intl::charset_id(d.sub_type)))
+    };
+    let mut on_blr = block_needs_blr(body);
+    if CURRENT_ATT_CS.with(|c| c.get()) == 0 && out_sets(|cs| cs != 0) {
+        if compiled_body.is_none() || out_sets(|cs| cs > 1) {
+            return None;
+        }
+        on_blr = true;
     }
+    let blr = compiled_body.filter(|_| on_blr);
     // ...and the body the compiler did not judge is judged here, before
     // a statement of it runs ([block_prepare_verdict])
     let meta = ProcMeta {
@@ -159871,6 +159915,7 @@ mod tests {
             length: len,
             scale: 0,
             sub_type: sub,
+            binary: false,
             dims: Vec::new(),
             segment_length: None,
             charset_id: cs,

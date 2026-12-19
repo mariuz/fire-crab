@@ -5849,13 +5849,35 @@ impl<'a> P<'a> {
                     Dsc::Num(dt, -sc)
                 }
             },
-            "VARCHAR" | "CHAR" | "CHARACTER" => {
-                let (l, sc) = paren_num(self)?;
-                if sc != 0 {
+            // every spelling of a text type. Without a length a varying one
+            // is 255 characters and a fixed one is 1; NCHAR / NATIONAL CHAR
+            // is ISO8859_1; BINARY / VARBINARY is text of OCTETS (the BLR of
+            // `CHARACTER SET OCTETS`, measured on 2182; the catalog tells
+            // the two apart by RDB$FIELD_SUB_TYPE 1, see [declared_sub_type])
+            "VARCHAR" | "CHAR" | "CHARACTER" | "NCHAR" | "NATIONAL" | "BINARY" | "VARBINARY" => {
+                if name == "NATIONAL" && !(self.kw("CHARACTER") || self.kw("CHAR")) {
                     return None;
                 }
-                let l = u16::try_from(l).ok()?;
-                let varying = name == "VARCHAR";
+                let varying = name.starts_with("VAR") || self.kw("VARYING");
+                let l = if matches!(self.t.get(self.i), Some(Tok::LParen)) {
+                    let (l, 0) = paren_num(self)? else { return None };
+                    u16::try_from(l).ok()?
+                } else if varying {
+                    255
+                } else {
+                    1
+                };
+                let fixed_set = match name.as_str() {
+                    "NCHAR" | "NATIONAL" => Some(21),
+                    "BINARY" | "VARBINARY" => Some(1),
+                    _ => None,
+                };
+                if let Some(cs) = fixed_set {
+                    if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "COLLATE" || w == "CHARACTER") {
+                        return None;
+                    }
+                    return Some(if varying { Dsc::VaryingCs(l, cs) } else { Dsc::TextCs(l, cs) });
+                }
                 // an explicit `CHARACTER SET <name>`: the set the engine
                 // carries by that name or alias (a COLLATE after it is
                 // unprobed and refuses)
@@ -11748,9 +11770,12 @@ impl P<'_> {
     }
 }
 
-fn numeric_decl(p: &P) -> Option<(i16, i16)> {
+/// The (RDB$FIELD_SUB_TYPE, RDB$FIELD_PRECISION) a type's spelling says
+/// and its descriptor does not.
+fn declared_sub_type(p: &P) -> Option<(i16, i16)> {
     let Some(Tok::Ident(w)) = p.t.get(p.i) else { return None };
     let sub = match w.as_str() {
+        "BINARY" | "VARBINARY" => return Some((1, 0)),
         "NUMERIC" => 1,
         "DECIMAL" => 2,
         _ => return None,
@@ -11873,7 +11898,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
             }
             let name = name.clone();
             p.i += 1;
-            in_decls.push(numeric_decl(p));
+            in_decls.push(declared_sub_type(p));
             let (dsc, written) = p.decl_type()?;
             in_types.push(written);
             // optional DEFAULT / = <literal>. Procedures only (a function
@@ -11923,6 +11948,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         if !p.kw("RETURNS") {
             return None;
         }
+        out_decls.push(declared_sub_type(p));
         let (dsc, written) = p.decl_type()?;
         out_types.push(written);
         params.push((String::new(), dsc));
@@ -11949,7 +11975,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
             }
             let name = name.clone();
             p.i += 1;
-            out_decls.push(numeric_decl(p));
+            out_decls.push(declared_sub_type(p));
             let (dsc, written) = p.decl_type()?;
             out_types.push(written);
             params.push((name, dsc));

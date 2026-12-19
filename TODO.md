@@ -221,6 +221,10 @@ tests that met one:
 - [ ] Met on the way (2026-12-19): `SELECT TZ + 1` over a TIMESTAMP WITH TIME ZONE is refused; `(<query>) ROWS 1` as a
       statement; a nested routine that reads or assigns a variable of the body around it, has a parameter with a default, or is read by a FOR SELECT is refused; `INSERT .. VALUES (1 / 0)` is refused at
       prepare (the engine: 22012 at execute); an undeclared variable in a body is a bare refusal (the engine: -206).
+- [ ] OCTETS AND COLLATIONS (measured 2026-12-19), refused: `<OCTETS value> IN ('a', 'b')` in a body; a
+      call's argument `x'FF00'` (not ASCII); a COLLATE in a parameter's or a variable's type (the BLR is known:
+      the ttype's high byte); ALTER DOMAIN from CHAR to VARCHAR; a window over OCTETS keys with ties. A view's
+      expression column has RDB$COLLATION_ID 0 here, NULL on the engine.
 - [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `UPDATE OR INSERT .. VALUES ((SELECT ..)) RETURNING ..
       INTO`; `MERGE .. USING (.. UNION ALL ..)` in a body; a stored `FOR SELECT COALESCE(X, 0) .. GROUP BY 1`;
       `EXECUTE STATEMENT (..) (NEW.ID) INTO NEW.X`. A range loop's compile errors (an unknown variable's -206, a
