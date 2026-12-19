@@ -144,8 +144,13 @@ fn power_of_10(index: i32) -> f64 {
 /// byte-wise NOT), positives sign-flipped, trailing zeros chopped down
 /// to at least one byte.
 fn double_key(d: f64) -> Vec<u8> {
+    zero_chopped(&double_bytes(d)).to_vec()
+}
+
+/// [double_key] with its trailing zeros.
+fn double_bytes(d: f64) -> [u8; 8] {
     let d = if d == 0.0 { 0.0 } else { d }; // -0 keys like +0 (CORE-3547)
-    let mut k = d.to_be_bytes().to_vec();
+    let mut k = d.to_be_bytes();
     if d < 0.0 {
         for b in k.iter_mut() {
             *b = !*b;
@@ -153,21 +158,27 @@ fn double_key(d: f64) -> Vec<u8> {
     } else {
         k[0] ^= 0x80;
     }
-    while k.len() > 1 && *k.last().unwrap() == 0 {
-        k.pop();
-    }
     k
+}
+
+/// A key without its trailing zeros, one byte at the least.
+fn zero_chopped(k: &[u8]) -> &[u8] {
+    let mut n = k.len();
+    while n > 1 && k[n - 1] == 0 {
+        n -= 1;
+    }
+    &k[..n]
 }
 
 /// The integer keys (date/time/timestamp/boolean): big-endian with the
 /// top bit flipped, zero-chopped.
-fn flipped_int_key(be: &[u8]) -> Vec<u8> {
-    let mut k = be.to_vec();
-    k[0] ^= 0x80;
-    while k.len() > 1 && *k.last().unwrap() == 0 {
-        k.pop();
-    }
-    k
+fn flipped_int_key<const N: usize>(be: [u8; N]) -> Vec<u8> {
+    zero_chopped(&top_bit_flipped(be)).to_vec()
+}
+
+fn top_bit_flipped<const N: usize>(mut be: [u8; N]) -> [u8; N] {
+    be[0] ^= 0x80;
+    be
 }
 
 /// `make_int64_key` (btr.cpp:7056) + the int64 emission and munging in
@@ -365,16 +376,16 @@ pub fn index_key(itype: u16, value: &Value, scale: i8, charset: u8) -> Option<Ve
         }
         IDX_SQL_DATE => {
             let Value::Date(d) = value else { return None };
-            Some(flipped_int_key(&d.to_be_bytes()))
+            Some(flipped_int_key(d.to_be_bytes()))
         }
         IDX_SQL_TIME => {
             let Value::Time(t) = value else { return None };
-            Some(flipped_int_key(&t.to_be_bytes()))
+            Some(flipped_int_key(t.to_be_bytes()))
         }
         IDX_TIMESTAMP => {
             let Value::Timestamp(d, t) = value else { return None };
             let v = *d as i64 * 86_400 * 10_000 + *t as i64;
-            Some(flipped_int_key(&v.to_be_bytes()))
+            Some(flipped_int_key(v.to_be_bytes()))
         }
         IDX_BOOLEAN => {
             let Value::Bool(b) = value else { return None };
@@ -523,10 +534,16 @@ fn compress_seg(
         return Some(if descending { vec![0] } else { Vec::new() });
     }
     let mut k = index_key(itype, value, scale, charset)?;
-    if descending && matches!(k.first(), Some(0) | Some(1)) {
+    if descending && needs_escape(&k) {
         k.insert(0, 1);
     }
     Some(k)
+}
+
+/// A descending key that starts with 0 or 1 gets a 1 before it: the key
+/// `[0]` is NULL's.
+fn needs_escape(k: &[u8]) -> bool {
+    matches!(k.first(), Some(0) | Some(1))
 }
 
 /// `BTR_key` (btr.cpp:2245) for a full key - the shape every insertion
@@ -1624,6 +1641,49 @@ mod tests {
         assert_eq!(node_cmp_desc(&[], 0, &node(&[0xC0])), Ordering::Greater);
     }
 
+    /// THE ORDER OF THE KEYS IS THE ORDER OF THE VALUES, for BIGINT and
+    /// NUMERIC: at every limit of the scale table and 300 either side of
+    /// it, at the powers of two and ten, and over 200,000 values spread
+    /// across all magnitudes. (Its key divides doubles, which is past a
+    /// model checker.) i64::MIN is the engine's own exception, below.
+    #[test]
+    fn int64_keys_keep_the_order_of_their_values() {
+        let mut v: Vec<i64> = Vec::new();
+        let centres = INT64_SCALE_CONTROL.iter().map(|c| c.0 as i64)
+            .chain((0..63).map(|b| 1i64 << b))
+            .chain((0..19).map(|e| 10i64.pow(e)))
+            .chain([0, i64::MAX]);
+        for c in centres {
+            for d in -300i64..=300 {
+                if let Some(x) = c.checked_add(d) {
+                    v.extend([x, -x]);
+                }
+            }
+        }
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..200_000u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            v.push((seed as i64) >> (i % 63));
+        }
+        v.retain(|x| *x != i64::MIN);
+        v.sort_unstable();
+        v.dedup();
+        for scale in [0i16, -2, -9, -18] {
+            let mut last = int64_key(v[0], scale).unwrap();
+            for w in v.windows(2) {
+                let k = int64_key(w[1], scale).unwrap();
+                assert!(last < k, "{} and {} at scale {scale}: {last:02x?} {k:02x?}", w[0], w[1]);
+                last = k;
+            }
+        }
+        // one value, one key, whatever scale it is written in
+        for x in v.iter().filter(|x| x.unsigned_abs() < 1 << 59) {
+            assert_eq!(int64_key(*x, -2), int64_key(x * 10, -3), "{x}");
+        }
+    }
+
     /// THE ENGINE'S OWN BYTES, read back off indexes it wrote itself -
     /// one value per database, `fcstat index-walk`. i64::MIN is filed
     /// under ZERO'S KEY, which is a defect in the engine (equality finds
@@ -1829,5 +1889,71 @@ mod tests {
         for k in &keys {
             assert!(k.len() <= 19, "key too long: {}", k.len());
         }
+    }
+}
+
+/// Proofs, for every input within the stated bound (`qa/verify.sh`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use std::cmp::Ordering;
+
+    /// Every pair of doubles: their keys compare as they do, and equal
+    /// ones (-0 and +0 too) share a key.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn double_keys_keep_the_order() {
+        let (a, b): (f64, f64) = (kani::any(), kani::any());
+        kani::assume(!a.is_nan() && !b.is_nan());
+        let (ka, kb) = (double_bytes(a), double_bytes(b));
+        assert_eq!(zero_chopped(&ka).cmp(zero_chopped(&kb)), a.partial_cmp(&b).unwrap());
+    }
+
+    /// Every pair of dates (and times: the same four bytes).
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn date_keys_keep_the_order() {
+        let (a, b): (i32, i32) = (kani::any(), kani::any());
+        let (ka, kb) = (top_bit_flipped(a.to_be_bytes()), top_bit_flipped(b.to_be_bytes()));
+        assert_eq!(zero_chopped(&ka).cmp(zero_chopped(&kb)), a.cmp(&b));
+    }
+
+    /// Every pair of timestamps, as the one number they are keyed by.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn timestamp_keys_keep_the_order() {
+        let (a, b): (i64, i64) = (kani::any(), kani::any());
+        let (ka, kb) = (top_bit_flipped(a.to_be_bytes()), top_bit_flipped(b.to_be_bytes()));
+        assert_eq!(zero_chopped(&ka).cmp(zero_chopped(&kb)), a.cmp(&b));
+    }
+
+    /// The descending form of a key of one to four bytes, as
+    /// [compress_seg] and [build_index_key] make it.
+    fn descending(k: &[u8], out: &mut [u8; 5]) -> usize {
+        let e = needs_escape(k) as usize;
+        out[0] = 1;
+        let mut i = 0;
+        while i < k.len() {
+            out[e + i] = k[i];
+            i += 1;
+        }
+        for b in out.iter_mut() {
+            *b = !*b;
+        }
+        e + k.len()
+    }
+
+    /// A DESCENDING index holds the same keys the other way round, with
+    /// NULL after all of them: every pair of chopped keys of up to four
+    /// bytes.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn descending_keys_turn_the_order_round() {
+        let (a, b): ([u8; 4], [u8; 4]) = (kani::any(), kani::any());
+        let (a, b) = (zero_chopped(&a), zero_chopped(&b));
+        let (mut da, mut db) = ([0u8; 5], [0u8; 5]);
+        let (na, nb) = (descending(a, &mut da), descending(b, &mut db));
+        assert_eq!(key_cmp_desc(&da[..na], &db[..nb]), b.cmp(a));
+        assert_eq!(key_cmp_desc(&da[..na], &[!0u8]), Ordering::Less); // NULL's
     }
 }

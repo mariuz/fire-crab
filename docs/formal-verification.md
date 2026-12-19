@@ -34,15 +34,23 @@ and weekly.
 | ods `btr` | an END_LEVEL node is one byte | every argument |
 | ods `btr` | a jump node header is read back as written, in the size reserved for it | every prefix and length below 2^14, every offset |
 | ods `btr` | `read_node` and `read_jump_node` never panic, loop or run off the page | every page of up to 16 (8) bytes, every offset |
+| ods `btw` | the keys of doubles, dates, times and timestamps sort as their values do; equal values share a key | every pair |
+| ods `btw` | a descending index holds the same keys the other way round, NULL after all of them | every pair of keys of up to four bytes |
 | ods `sqz` | a repeat run is read back with its length, whichever form it takes | every length from 3 to 2^32-1 |
 | ods `sqz` | `unpack_into` never panics or overruns, and agrees with `unpacked_length` | every stream of up to 6 bytes |
 | ods `sqz` | what `truncate` keeps fits the room given | every pair of runs |
 | ods `delta` | a difference file never makes the reader panic or loop, and no entry names an allocation page | every file of up to six 8-byte or five 16-byte pages |
 
-One claim is settled by enumeration instead, in an ordinary unit test
+One claim is settled by enumeration instead, in an ordinary unit test,
+because the solver does not get through the list it builds
 (`every_short_record_packs_and_unpacks`): what is packed unpacks to itself,
 for every record of up to 16 bytes. The compressor asks only whether
 neighbouring bytes are equal, so records of two byte values stand for all.
+
+Nor can the solver divide doubles, which the key of a BIGINT or NUMERIC does. Its
+order is tested at every limit of the scale table and 300 values either side,
+and over 200,000 values of all magnitudes
+(`int64_keys_keep_the_order_of_their_values`).
 
 A bound is part of the claim. "Every stream of up to 6 bytes" says nothing
 about the seventh; it is chosen so that each form of the encoding fits.

@@ -133,8 +133,9 @@ In the order of what a mistake would cost.
       2026-12-19 on a data page whose `dpg_count` was set to 65535: the bytes of the records are then read as
       directory entries. The lookups are in a dozen scans of `server.rs` and `exe`; they want one function.
 - [ ] `format.rs`: a record encoded is decoded as the same values, type by type.
-- [ ] Index keys (`btw.rs`): the order of two keys' bytes is the order of their values - integers, scaled
-      numerics, doubles, dates; NULLs and DESC.
+- [x] Index keys (`btw.rs`): the order of two keys' bytes is the order of their values - doubles, dates, times,
+      timestamps, descending keys and NULL proved; BIGINT and NUMERIC tested at every scale limit (2026-12-19).
+- [ ] Index keys, the rest: compound keys (the marker bytes), strings through a collation, INT128 and DECFLOAT.
 - [ ] Decimals: INT128 and DECFLOAT encode / decode, rounding at the ends of the range.
 - [ ] The lock TABLE, not only its matrix: after any short sequence of enqueue, convert, dequeue and expire no
       two incompatible modes are granted, and nobody waits for a lock that is free.
