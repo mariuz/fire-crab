@@ -366,6 +366,8 @@ pub fn purge_row_chain_keeping(
     slot: u16,
     snaps: &[crate::tra::Snapshot],
 ) -> Option<Vec<(u16, u64)>> {
+    let mut own = crate::PagesOf::record(file, page);
+    let file: &mut crate::Image = &mut own;
     let hdr = crate::page_at(file, page_size, page)
         .and_then(DataPage::decode)?
         .record(slot)?
@@ -531,6 +533,8 @@ pub(crate) fn free_blob(
     rel: u16,
     recno: u64,
 ) -> bool {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     let recs = crate::format::max_recs_per_dp(page_size);
     let dp_index = (recno / recs) as u64;
     let line = (recno % recs) as u16;

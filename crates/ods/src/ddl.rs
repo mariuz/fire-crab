@@ -690,6 +690,11 @@ fn maintain_indexes(
     key_values: &[Value],
     descs: &[Descriptor],
 ) -> Result<(), String> {
+    if file.private_writes && rel < 128 {
+        // the catalog's indexes are the file's: a private row is found by
+        // the walk of its relation and by no index
+        return Ok(());
+    }
     let Some(irt) = find_index_root(file, page_size, rel) else {
         return Ok(());
     };
@@ -8203,8 +8208,7 @@ fn mark_index_slot_dropped(
     slot: usize,
 ) -> Result<(), String> {
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
         .ok_or("relation has no index root page")? as u32;
     let page = crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?;
     let at = 24 + slot * 24;
@@ -8216,6 +8220,10 @@ fn mark_index_slot_dropped(
 }
 
 /// An index's (relation name, RDB$SYSTEM_FLAG) from RDB$INDICES.
+pub fn index_table(file: &crate::Image, page_size: usize, index_name: &str) -> Option<String> {
+    find_index_relation(file, page_size, index_name).map(|(table, _)| table)
+}
+
 fn find_index_relation(file: &crate::Image, page_size: usize, index_name: &str) -> Option<(String, i64)> {
     let rel = crate::resolve_relation(file, page_size, "RDB$INDICES")?;
     let formats = system_relation_formats(file, page_size, "RDB$INDICES")?;
@@ -8781,8 +8789,7 @@ fn deferred_drop_index(
     })?;
     // the index-root slot: irt_drop, flags cleared, root page kept
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
         .ok_or("relation has no index root page")? as u32;
     let slot = index_id.saturating_sub(1);
     if file.ddl_tx.is_some() {
@@ -9164,6 +9171,7 @@ fn write_foreign_key_full(
     if ref_type == 1 || is_view(file, page_size, &fk.ref_table) {
         return Err(format!("attempt to reference a view ({}) in a foreign key", fk.ref_table.trim()));
     }
+    refuse_local(file, page_size, &fk.ref_table, "FOREIGN KEY")?;
     let (uq_constraint, partner_index) =
         find_partner_key(file, page_size, &fk.ref_table, &fk.ref_columns).ok_or_else(|| {
             if fk.ref_columns.is_empty() {
@@ -9710,6 +9718,9 @@ fn draw_from_counter(
     if count == 0 {
         return Ok(fallback);
     }
+    if file.private_writes {
+        return Ok(private_numbers(count));
+    }
     let Some(slot) = generator_id_by_name(file, page_size, counter) else {
         return Ok(fallback);
     };
@@ -9723,6 +9734,14 @@ fn draw_from_counter(
         .ok_or_else(|| format!("{}: no free number for {} name(s)", counter, count))?;
     gen::write(file, page_size, slot, store as i64)?;
     Ok(first)
+}
+
+/// `count` numbers for the generated names of an attachment's own objects:
+/// the file's counters are not theirs to move. They are the process's, so
+/// no two attachments share one.
+fn private_numbers(count: u64) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000_000_000);
+    NEXT.fetch_add(count, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// One attempt at a run of `count` numbers from a counter reading `cur`:
@@ -9790,7 +9809,11 @@ fn next_relation_id(
     rels: &[(u16, String)],
 ) -> Result<u16, String> {
     let used: std::collections::HashSet<u64> = rels.iter().map(|(id, _)| *id as u64).collect();
-    let fallback = rels.iter().map(|(id, _)| *id).max().unwrap_or(127).max(127) as u64 + 1;
+    if file.private_writes {
+        return crate::PRIVATE_RELATIONS.clone().find(|id| !used.contains(&(*id as u64))).ok_or_else(|| "no relation id left".to_string());
+    }
+    // (an attachment's own tables are not the file's highest ids)
+    let fallback = rels.iter().map(|(id, _)| *id).filter(|id| !crate::PRIVATE_RELATIONS.contains(id)).max().unwrap_or(127).max(127) as u64 + 1;
     let id = draw_from_counter(file, page_size, "RDB$RELATIONS", true, 128, 1, &used, fallback)?;
     u16::try_from(id).map_err(|_| "no relation id left".to_string())
 }
@@ -10237,8 +10260,7 @@ pub(crate) fn allocate_index_slot(
     iflags: u16,
 ) -> Result<usize, String> {
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
         .ok_or("relation has no index root page")? as u32;
     // find a free slot and the lowest descriptor offset, page-local on
     // the irt page; the borrow drops before allocate_page takes the file
@@ -10868,7 +10890,7 @@ pub(crate) fn release_relation_storage(file: &mut crate::Image, page_size: usize
         }
         pages.push(dp_no);
     }
-    for (i, p) in file.pages().enumerate() {
+    for (i, p) in file.numbered_pages() {
         let owned = match p[0] {
             4 => u16_at(p, 26) == rel,  // pointer: ppg_relation
             6 => u16_at(p, 16) == rel,  // index root: irt_relation
@@ -11984,8 +12006,7 @@ fn write_index_statistics(
     segment_rows: bool,
 ) -> Result<(), String> {
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
         .ok_or("relation has no index root page")? as u32;
     {
         let page = crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?;
@@ -13492,6 +13513,37 @@ pub fn blr_names_resolve(
     Ok(())
 }
 
+/// Is this commit-time work about an attachment's own table?
+pub(crate) fn deferred_is_private(file: &crate::Image, page_size: usize, d: &crate::DdlDeferred) -> bool {
+    use crate::DdlDeferred::*;
+    let _wide = crate::tra::ReaderViewGuard::wide();
+    let table = |n: &str| {
+        crate::resolve_relation(file, page_size, n.trim_end()).is_some_and(|r| file.is_private_relation(r))
+    };
+    match d {
+        DropRelation { rel } => file.is_private_relation(*rel),
+        DropIndexSlot { irt_page: page, .. } | PurgeRowChain { page, .. } => *page >= crate::PRIVATE_PAGE,
+        FreeBlob { rel, recno } => {
+            crate::dpm::page_of(file, page_size, *rel, *recno).is_some_and(|(page, _)| page >= crate::PRIVATE_PAGE)
+        }
+        CreateRelationStorage { name } | RefreshRuntime { name } => table(name),
+        CreateIndexStorage { name } => index_table(file, page_size, name).is_some_and(|t| table(&t)),
+        GrantPrivileges { name, object_type } => matches!(object_type, 0 | 1) && table(name),
+        FieldChanged { .. } | StoreDependencies { .. } | CheckDependents { .. } => false,
+    }
+}
+
+/// Refuse a statement that would tie `table` to the file's metadata when
+/// it is an attachment's own (isc_dsql_ltt_invalid_reference).
+pub fn refuse_local(file: &crate::Image, page_size: usize, table: &str, what: &str) -> Result<(), String> {
+    let own = file.has_private()
+        && crate::resolve_relation(file, page_size, table.trim_end()).is_some_and(|r| file.is_private_relation(r));
+    if own {
+        return Err(format!("LOCAL TEMPORARY TABLE {} cannot be referenced in {what}", table.trim_end()));
+    }
+    Ok(())
+}
+
 pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, kind: i64, name: &str) -> Result<(), String> {
     let _wide = crate::tra::ReaderViewGuard::wide();
     let mut more: Vec<Vec<u8>> = Vec::new();
@@ -13644,6 +13696,12 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
                     }
                 }
             }
+        }
+    }
+    // WHAT EVERYBODY SHARES DOES NOT NAME WHAT ONE ATTACHMENT HAS
+    for (n, t, _) in &deps {
+        if *t == 0 {
+            refuse_local(file, page_size, n, "persistent metadata")?;
         }
     }
     if kind == 19 {
@@ -14754,10 +14812,8 @@ fn next_security_class(
     if let Some(c) = KEEPING.with(|k| k.borrow_mut().as_mut().and_then(|k| k.0.take())) {
         return Ok(c);
     }
-    let class = format!(
-        "SQL${}",
-        gen::bump(file, page_size, gen::SECURITY_CLASS, 1)?
-    );
+    let n = if file.private_writes { private_numbers(1) as i64 } else { gen::bump(file, page_size, gen::SECURITY_CLASS, 1)? };
+    let class = format!("SQL${n}");
     store_security_class(file, page_size, &class, effective_user(), privileges)?;
     Ok(class)
 }
@@ -14772,7 +14828,8 @@ fn next_default_class(file: &mut crate::Image, page_size: usize) -> Result<Strin
     }
     let id = generator_id_by_name(file, page_size, "SQL$DEFAULT")
         .ok_or("no SQL$DEFAULT generator")?;
-    let class = format!("SQL$DEFAULT{}", gen::bump(file, page_size, id, 1)?);
+    let n = if file.private_writes { private_numbers(1) as i64 } else { gen::bump(file, page_size, id, 1)? };
+    let class = format!("SQL$DEFAULT{n}");
     store_security_class(file, page_size, &class, effective_user(), ACL_TABLE_OWNER)?;
     Ok(class)
 }
@@ -17332,6 +17389,68 @@ mod tests {
     /// A plain nullable column.
     fn col(name: &str) -> ColumnDef {
         col_nn(name, None)
+    }
+
+    /// A TABLE OF THE ATTACHMENT'S OWN: created, indexed and filled, it
+    /// answers like any other - and of the file nothing but the header and
+    /// the transaction pages has changed.
+    #[test]
+    fn a_private_table_leaves_the_file_alone() {
+        const PS: usize = 8192;
+        let fresh = crate::catalog_assemble::assemble_fresh_database(PS, &[7; 16], (60000, 0), "SYSDBA").unwrap();
+        let base = crate::Image::from_bytes(&fresh, PS);
+        let mut f = base.clone();
+        f.private_writes = true;
+        create_table(&mut f, PS, "MINE", &[col("A"), col("B")], &[], &[], 4).unwrap();
+        create_index(&mut f, PS, "MINE", "MINE_A", &["A".to_string()], true, false, false, None).unwrap();
+
+        let rel = crate::resolve_relation(&f, PS, "MINE").expect("the table is found");
+        assert_eq!(rel, *crate::PRIVATE_RELATIONS.start());
+        assert_eq!(relation_columns(&f, PS, "MINE").iter().map(|c| c.name.trim_end().to_string()).collect::<Vec<_>>(), ["A", "B"]);
+        let formats = crate::relation_formats(&f, PS, rel);
+        assert_eq!(formats.len(), 1);
+        assert_eq!(find_index_root(&f, PS, rel).unwrap().live_entries().count(), 1);
+
+        let descs = &formats[0].1;
+        let mut row = vec![0u8; descs.iter().map(|d| d.offset as usize + d.length as usize).max().unwrap()];
+        row[descs[0].offset as usize] = 42;
+        dml::insert_record(&mut f, PS, rel, 1, &row).unwrap();
+        assert_eq!(crate::count_primary_records(&f, PS, rel), 1);
+
+        // the file
+        let kinds: Vec<u8> = f.changed_pages(&base).iter().map(|n| f.page(*n).unwrap()[0]).collect();
+        assert!(kinds.iter().all(|k| [crate::PageType::Header as u8, crate::PageType::TransactionInventory as u8].contains(k)), "{kinds:?}");
+        assert_eq!(f.num_pages(), base.num_pages());
+
+        // ALTER, and what its commit finishes, stay off it too
+        let altered = f.clone();
+        f.private_writes = true;
+        alter_table_add_columns(&mut f, PS, "MINE", &[(col("C"), None)]).unwrap();
+        f.private_writes = false;
+        let deferred = std::mem::take(&mut f.ddl_deferred);
+        dml::apply_ddl_deferred(&mut f, PS, &deferred).unwrap();
+        assert_eq!(relation_columns(&f, PS, "MINE").len(), 3);
+        let kinds: Vec<u8> = f.changed_pages(&altered).iter().map(|n| f.page(*n).unwrap()[0]).collect();
+        assert!(kinds.iter().all(|k| [crate::PageType::Header as u8, crate::PageType::TransactionInventory as u8].contains(k)), "alter: {kinds:?}");
+
+        // a table of everybody's, created by the same attachment, stays
+        // off the private pages and takes the number it would have had
+        f.private_writes = false;
+        create_table(&mut f, PS, "OURS", &[col("A")], &[], &[], 0).unwrap();
+        let id = crate::resolve_relation(&f, PS, "OURS");
+        let mut file = f.clone();
+        file.take_private();
+        assert_eq!(crate::resolve_relation(&file, PS, "OURS"), id);
+        assert!(id.unwrap() < 1000);
+        assert_eq!(crate::resolve_relation(&file, PS, "MINE"), None);
+
+        // and dropping the private one touches the file no more than making it
+        let before = file.clone();
+        f.private_writes = true;
+        drop_table(&mut f, PS, "MINE").unwrap();
+        assert_eq!(crate::resolve_relation(&f, PS, "MINE"), None);
+        let kinds: Vec<u8> = f.changed_pages(&before).iter().map(|n| f.page(*n).unwrap()[0]).collect();
+        assert!(kinds.iter().all(|k| [crate::PageType::Header as u8, crate::PageType::TransactionInventory as u8].contains(k)), "drop: {kinds:?}");
     }
 
     fn key_at(place: ConstraintPlace, primary: bool) -> TableConstraint {

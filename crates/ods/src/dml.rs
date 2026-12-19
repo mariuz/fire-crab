@@ -157,7 +157,11 @@ fn ensure_tip_for(file: &mut crate::Image, page_size: usize, tx: u64) -> Result<
             seq
         ));
     }
-    let new_tip = allocate_page(file, page_size)?;
+    // (the file's, whoever begins the transaction)
+    let private = std::mem::take(&mut file.private_writes);
+    let new_tip = allocate_page(file, page_size);
+    file.private_writes = private;
+    let new_tip = new_tip?;
     {
         let page = crate::page_mut(file, page_size, new_tip).ok_or("new TIP page out of range")?;
         page.fill(0);
@@ -501,20 +505,21 @@ fn clear_fill_bits(file: &mut crate::Image, page_size: usize, page_no: u32, mask
     ); // dpg_relation @20
     let capacity = data_pages_per_pp(page_size) as usize;
     let pps: Vec<usize> = file
-        .pages()
-        .enumerate()
+        .numbered_pages()
         .filter(|(_, p)| p[0] == PageType::Pointer as u8 && u16_at(p, 26) == rel)
         .map(|(i, _)| i)
         .collect();
     for pp in pps {
-        let page = crate::page_mut(file, page_size, pp as u32)
+        // (looked at first, and made this image's own only to change it)
+        let page = crate::page_at(file, page_size, pp as u32)
             .expect("clear_fill_bits: pointer page out of range");
-        for slot in 0..capacity {
-            if u32_at(page, 32 + slot * 4) == page_no {
-                page[32 + capacity * 4 + slot] &= !mask;
-                return;
-            }
+        let Some(slot) = (0..capacity).find(|s| u32_at(page, 32 + s * 4) == page_no) else { continue };
+        let at = 32 + capacity * 4 + slot;
+        if page[at] & mask != 0 {
+            crate::page_mut(file, page_size, pp as u32)
+                .expect("clear_fill_bits: pointer page out of range")[at] &= !mask;
         }
+        return;
     }
 }
 
@@ -617,6 +622,9 @@ pub fn scn_page_no(page_size: usize, seq: usize) -> u32 {
 /// that no pointer page ever names (dpm.epp allocates them the same
 /// way).
 pub fn allocate_page(file: &mut crate::Image, page_size: usize) -> Result<u32, String> {
+    if file.private_writes {
+        return Ok(file.push_private());
+    }
     let per_pip = PipPage::pages_per_pip(page_size);
     let per_scn = pages_per_scn(page_size);
     let mut seq = 0usize;
@@ -686,6 +694,10 @@ pub fn allocate_page(file: &mut crate::Image, page_size: usize) -> Result<u32, S
     }
 }
 
+/// The `ppg_sequence` of the first private pointer page of a relation the
+/// file has too. The record numbers it gives are the attachment's own.
+const PRIVATE_SEQUENCE: u32 = 1000;
+
 /// Grow a relation by one data page (`DPM_allocate` + dpm.epp's
 /// `extend_relation`): allocate a page, format it as an empty data page
 /// with its `dpg_sequence` (`pp_sequence * dp_per_pp + slot`), and hook
@@ -712,16 +724,29 @@ fn extend_relation(file: &mut crate::Image, page_size: usize, rel: u16) -> Resul
 
     // the relation's last pointer page (highest ppg_sequence)
     let mut last: Option<(u32, u32)> = None; // (page number, sequence)
-    for (i, p) in file.pages().enumerate() {
+    for (i, p) in file.numbered_pages() {
         if p[0] == PageType::Pointer as u8
             && PageHeader::decode(p).is_some()
             && u16_at(p, 26) == rel
+            && file.writable(i as u32)
         {
             let seq = u32_at(p, 16);
             if last.map_or(true, |(_, s)| seq > s) {
                 last = Some((i as u32, seq));
             }
         }
+    }
+    if last.is_none() && file.private_writes {
+        // an attachment's first row of its own in a catalog relation: a
+        // pointer page beside the file's, far past any sequence they reach
+        let pp = allocate_page(file, page_size)?;
+        let page = crate::page_mut(file, page_size, pp).ok_or("new pointer page out of range")?;
+        page[0] = PageType::Pointer as u8;
+        page[1] = 1; // ppg_eof
+        put_u32(page, 12, pp);
+        put_u32(page, 16, PRIVATE_SEQUENCE);
+        put_u16(page, 26, rel);
+        last = Some((pp, PRIVATE_SEQUENCE));
     }
     let (mut pp, mut pp_seq) = last.ok_or("relation has no pointer page")?;
     let (count, hole) = {
@@ -754,7 +779,7 @@ fn extend_relation(file: &mut crate::Image, page_size: usize, rel: u16) -> Resul
                     page[1] &= !1; // no longer the last
                     put_u32(page, 20, new_pp); // ppg_next
                 }
-                if rel != 0 {
+                if rel != 0 && !file.private_writes {
                     crate::ddl::sys_insert(
                         file,
                         page_size,
@@ -815,6 +840,8 @@ pub fn insert_record(
     format_no: u8,
     image: &[u8],
 ) -> Result<InsertOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if RHD_DATA_OFFSET + image.len() + DPG_RPT_OFFSET + 4 > page_size {
         let tx = allocate_committed_tx(file, page_size)?;
         if tx > u32::MAX as u64 {
@@ -836,6 +863,8 @@ pub fn insert_record_under(
     image: &[u8],
     tx: u32,
 ) -> Result<InsertOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if RHD_DATA_OFFSET + image.len() + DPG_RPT_OFFSET + 4 > page_size {
         return insert_record_fragmented(file, page_size, rel, format_no, image, tx);
     }
@@ -855,6 +884,8 @@ pub fn insert_record_system(
     format_no: u8,
     image: &[u8],
 ) -> Result<InsertOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     insert_record_as(file, page_size, rel, format_no, image, Some(0))
 }
 
@@ -1015,6 +1046,11 @@ fn insert_record_as(
 /// `pip_used`: that is the high-water mark `PAG_last_page` sizes the
 /// file by, and the engine never lowers it on a release.
 pub(crate) fn release_page(file: &mut crate::Image, page_size: usize, page_no: u32) -> Result<(), String> {
+    if page_no >= crate::PRIVATE_PAGE {
+        // no inventory has it: a page of no type is found by nobody
+        crate::page_mut(file, page_size, page_no).ok_or("private page out of range")?.fill(0);
+        return Ok(());
+    }
     let per_pip = PipPage::pages_per_pip(page_size);
     let seq = page_no as usize / per_pip;
     let rel_bit = page_no as usize % per_pip;
@@ -1064,8 +1100,7 @@ pub fn undo_ddl_residue(
                 // every bucket of this tree: type 7, btr_relation @28,
                 // btr_id @32 (ods.h btree_page)
                 let buckets: Vec<u32> = file
-                    .pages()
-                    .enumerate()
+                    .numbered_pages()
                     .filter(|(_, p)| {
                         p[0] == PageType::Index as u8
                             && p.len() > 32
@@ -1101,6 +1136,10 @@ pub fn apply_ddl_deferred(
     // runs once
     let mut granted: Vec<(String, i64)> = Vec::new();
     for d in deferred {
+        // (an attachment's own table is finished on its own pages)
+        let private = file.has_private() && crate::ddl::deferred_is_private(file, page_size, d);
+        let mut own = crate::PagesOf::kind(file, private);
+        let file: &mut crate::Image = &mut own;
         match d.clone() {
             crate::DdlDeferred::GrantPrivileges { name, object_type } => {
                 if granted.iter().any(|(n, t)| *n == name && *t == object_type) {
@@ -1166,6 +1205,8 @@ pub fn insert_blob(
     segments: &[Vec<u8>],
     sub_type: u16,
 ) -> Result<u64, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     // charset 1 is what the engine writes for its binary metadata blobs
     // (RDB$FORMATS/RDB$RUNTIME, ACLs) - probe-confirmed
     insert_blob_cs(file, page_size, rel, segments, sub_type, 1)
@@ -1183,6 +1224,8 @@ pub fn insert_blob_cs(
     sub_type: u16,
     charset: u8,
 ) -> Result<u64, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     let rec = build_level0_blh(segments, sub_type, charset)?;
     insert_blob_slot(file, page_size, rel, &rec)
 }
@@ -1230,6 +1273,8 @@ pub(crate) fn insert_blob_slot_after(
     blh: &[u8],
     after_page: u32,
 ) -> Result<u64, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if blh.len() > page_size - DPG_RPT_OFFSET - 4 {
         return Err("blob header larger than a data-page slot".into());
     }
@@ -1257,7 +1302,7 @@ fn find_space_after(
     rec_len: usize,
     after_page: u32,
 ) -> Option<Spot> {
-    relation_data_pages(file, page_size, rel).into_iter().filter(|no| *no > after_page).find_map(|page_no| {
+    relation_data_pages(file, page_size, rel).into_iter().filter(|no| *no > after_page && file.writable(*no)).find_map(|page_no| {
         let page = crate::page_at(file, page_size, page_no)?;
         let (slot, append, offset) = DataPage::decode(page)?.room_for(rec_len)?;
         Some(Spot { page_no, slot, append, offset })
@@ -1275,6 +1320,8 @@ pub fn insert_blob_slot(
     rel: u16,
     blh: &[u8],
 ) -> Result<u64, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if blh.len() > page_size - DPG_RPT_OFFSET - 4 {
         return Err("blob header larger than a data-page slot".into());
     }
@@ -1488,6 +1535,8 @@ pub(crate) fn store_chain_version(
     deleted: bool,
     image: &[u8],
 ) -> Result<(u32, u16), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     let rec = fill_to_rhdf(if deleted {
         rhd_bytes(tx, back.0, back.1, flags::CHAIN | flags::DELETED, format, &[])
     } else {
@@ -1698,6 +1747,8 @@ pub fn update_records(
     targets: &[(u32, u16, Vec<u8>)],
     format_no: u8,
 ) -> Result<DmlOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if targets.is_empty() {
         return Ok(DmlOutcome { tx_id: 0, affected: 0 });
     }
@@ -1735,6 +1786,8 @@ pub fn update_record_under(
     image: &[u8],
     format_no: u8,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::record(file, page_no);
+    let file: &mut crate::Image = &mut own;
     let (b_page, b_line, _, delta) =
         push_back_version_for(file, page_size, rel, page_no, slot, Some((image, format_no)))?;
     // rhd_delta: this version's prior is stored as differences against it
@@ -1900,6 +1953,8 @@ pub fn delete_records(
     rel: u16,
     targets: &[(u32, u16)],
 ) -> Result<DmlOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     // the empty check comes FIRST: a statement that deletes nothing
     // burns no transaction id (a unit test holds this - it is what
     // makes `DELETE ... WHERE <no match>` free)
@@ -1929,6 +1984,8 @@ pub fn delete_records_under(
         return Ok(DmlOutcome { tx_id: 0, affected: 0 });
     }
     for (page_no, slot) in targets {
+        let mut own = crate::PagesOf::record(file, *page_no);
+        let file: &mut crate::Image = &mut own;
         let (b_page, b_line, format) = push_back_version(file, page_size, rel, *page_no, *slot)?;
         let stub = fill_to_rhdf(rhd_bytes(tx, b_page, b_line, flags::DELETED, format, &[]));
         rewrite_primary(file, page_size, *page_no, *slot, &stub)?;

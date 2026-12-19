@@ -153,6 +153,7 @@ struct KindIndex {
     stamp: u64,
     page_size: usize,
     held: Vec<Arc<[u8]>>,
+    held_private: Vec<Arc<[u8]>>,
     /// page numbers, ascending - the order the whole-file scan gave
     sets: [Vec<u32>; NKINDS],
     /// changes whenever a set's membership does; never reused
@@ -173,7 +174,7 @@ const KIND_BYTE: [u8; NKINDS] = [
 
 thread_local! {
     static KINDS: RefCell<KindIndex> = const { RefCell::new(KindIndex {
-        stamp: 0, page_size: 0, held: Vec::new(), sets: [Vec::new(), Vec::new(), Vec::new()], gens: [0, 0, 0],
+        stamp: 0, page_size: 0, held: Vec::new(), held_private: Vec::new(), sets: [Vec::new(), Vec::new(), Vec::new()], gens: [0, 0, 0],
     }) };
 }
 
@@ -185,50 +186,63 @@ fn kind_of(page: &[u8], page_size: usize) -> Option<usize> {
     KIND_BYTE.iter().position(|b| page.first() == Some(b))
 }
 
-fn sync_kinds(ix: &mut KindIndex, file: &Image) {
-    if ix.stamp == file.stamp() {
-        return;
-    }
-    let arcs = file.page_arcs();
-    let ps = file.page_size();
-    let same_size = ix.page_size == ps;
-    let mut changed = [false; NKINDS];
+/// Bring one run of pages, numbered from `first`, up to date.
+fn sync_run(
+    held: &mut Vec<Arc<[u8]>>,
+    arcs: &[Arc<[u8]>],
+    first: u32,
+    same_size: bool,
+    ps: usize,
+    sets: &mut [Vec<u32>; NKINDS],
+    changed: &mut [bool; NKINDS],
+) {
     // pages the image no longer has
-    if ix.held.len() > arcs.len() {
-        let n = arcs.len() as u32;
+    if held.len() > arcs.len() {
+        let gone = first + arcs.len() as u32..first + held.len() as u32;
         for k in 0..NKINDS {
-            let before = ix.sets[k].len();
-            ix.sets[k].retain(|p| *p < n);
-            changed[k] |= ix.sets[k].len() != before;
+            let before = sets[k].len();
+            sets[k].retain(|p| !gone.contains(p));
+            changed[k] |= sets[k].len() != before;
         }
-        ix.held.truncate(arcs.len());
+        held.truncate(arcs.len());
     }
     for (i, now) in arcs.iter().enumerate() {
-        let known = same_size && ix.held.get(i).is_some_and(|was| Arc::ptr_eq(was, now));
-        if known {
+        if same_size && held.get(i).is_some_and(|was| Arc::ptr_eq(was, now)) {
             continue;
         }
+        let no = first + i as u32;
         let kind = kind_of(now, ps);
         for k in 0..NKINDS {
-            let at = ix.sets[k].binary_search(&(i as u32));
-            match (kind == Some(k), at) {
+            match (kind == Some(k), sets[k].binary_search(&no)) {
                 (true, Err(pos)) => {
-                    ix.sets[k].insert(pos, i as u32);
+                    sets[k].insert(pos, no);
                     changed[k] = true;
                 }
                 (false, Ok(pos)) => {
-                    ix.sets[k].remove(pos);
+                    sets[k].remove(pos);
                     changed[k] = true;
                 }
                 _ => {}
             }
         }
-        if i < ix.held.len() {
-            ix.held[i] = now.clone();
+        if i < held.len() {
+            held[i] = now.clone();
         } else {
-            ix.held.push(now.clone());
+            held.push(now.clone());
         }
     }
+}
+
+fn sync_kinds(ix: &mut KindIndex, file: &Image) {
+    if ix.stamp == file.stamp() {
+        return;
+    }
+    let ps = file.page_size();
+    let same_size = ix.page_size == ps;
+    let mut changed = [false; NKINDS];
+    let KindIndex { held, held_private, sets, .. } = ix;
+    sync_run(held, file.page_arcs(), 0, same_size, ps, sets, &mut changed);
+    sync_run(held_private, file.private_arcs(), crate::PRIVATE_PAGE, same_size, ps, sets, &mut changed);
     for k in 0..NKINDS {
         if changed[k] {
             ix.gens[k] = next_stamp();

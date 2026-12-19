@@ -851,6 +851,8 @@ pub fn insert_index_entry(
     unique: bool,
     descending: bool,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     // no caller-supplied test: a live record's entry is taken at its
     // word, which is what this always did
     insert_index_entry_checked(
@@ -889,6 +891,8 @@ pub fn insert_index_entry_checked(
     descending: bool,
     still_keys: &dyn Fn(&crate::Image, u64) -> bool,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     insert_entry(file, page_size, rel, index_id, key, recno, unique, descending, still_keys, false)
 }
 
@@ -909,6 +913,8 @@ pub fn insert_index_reference(
     recno: u64,
     descending: bool,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     insert_entry(file, page_size, rel, index_id, key, recno, false, descending, &|_, _| true, true)
 }
 
@@ -1099,8 +1105,7 @@ fn insert_entry(
                 // alone - a whole-file scan per insert had been the cost of
                 // every index write (a 300k-row CREATE INDEX: 41 s)
                 let irt_page = file
-                    .pages()
-                    .position(|p| p[0] == PageType::IndexRoot as u8 && u16_at(p, 16) == rel)
+                    .find_page(|p| p[0] == PageType::IndexRoot as u8 && u16_at(p, 16) == rel)
                     .ok_or("no index root page")? as u32;
                 let at = 24 + index_id as usize * 24 + 8; // page-local
                 crate::page_mut(file, page_size, irt_page)
@@ -1263,6 +1268,8 @@ const BTR_RELEASED: u8 = 32;
 /// the node is looked for where (key, recno) belongs, and failing that
 /// from the first node with the key onward.
 pub fn remove_index_entry(file: &mut crate::Image, page_size: usize, rel: u16, index_id: u8, key: &[u8], recno: u64, descending: bool) -> Result<bool, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     use std::cmp::Ordering;
     let cmp = |k: &[u8], r: u64, n: &BtNode| if descending { node_cmp_desc(k, r, n) } else { node_cmp(k, r, n) };
     let root_page = {
@@ -1324,7 +1331,7 @@ pub fn remove_index_entry(file: &mut crate::Image, page_size: usize, rel: u16, i
                 if reached_root && state == Contents::Single && root_level > 1 {
                     let only = load_page(file, page_size, root_page).and_then(|bp| decode_content(&bp)).filter(|c| c.nodes.len() == 1 && matches!(c.term, Terminator::Level)).map(|c| c.nodes[0].page);
                     if let Some(child) = only {
-                        let irt_page = file.pages().position(|p| p[0] == PageType::IndexRoot as u8 && u16_at(p, 16) == rel).ok_or("no index root page")? as u32;
+                        let irt_page = file.find_page(|p| p[0] == PageType::IndexRoot as u8 && u16_at(p, 16) == rel).ok_or("no index root page")? as u32;
                         let at = 24 + index_id as usize * 24 + 8;
                         crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?[at..at + 4].copy_from_slice(&child.to_le_bytes());
                         crate::page_mut(file, page_size, root_page).ok_or("root page out of range")?[1] |= BTR_RELEASED;
@@ -1380,6 +1387,8 @@ pub fn build_index_bulk(
     unique: bool,
     primary: bool,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     let root_page = {
         let irt = find_index_root(file, page_size, rel).ok_or("no index root")?;
         let e = irt.entry(index_id).ok_or("no such index")?;
@@ -1506,6 +1515,8 @@ pub fn write_empty_root(
     index_id: u8,
     jump_interval: u16,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, relation);
+    let file: &mut crate::Image = &mut own;
     let c = PageContent {
         level: 0,
         jump_interval,
@@ -1527,8 +1538,7 @@ pub fn index_segment(
     index_id: u8,
 ) -> Option<(u16, u16, u16)> {
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == PageType::IndexRoot as u8 && u16_at(p, 16) == rel)? as u32;
+        .find_page(|p| p[0] == PageType::IndexRoot as u8 && u16_at(p, 16) == rel)? as u32;
     let page = crate::page_at(file, page_size, irt_page)?;
     PageHeader::decode(page)?;
     let entry_at = 24 + index_id as usize * 24;
@@ -1553,8 +1563,7 @@ pub fn index_segments(
     count: usize,
 ) -> Option<(Vec<(u16, u16)>, u16)> {
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == PageType::IndexRoot as u8 && u16_at(p, 16) == rel)? as u32;
+        .find_page(|p| p[0] == PageType::IndexRoot as u8 && u16_at(p, 16) == rel)? as u32;
     let page = crate::page_at(file, page_size, irt_page)?;
     PageHeader::decode(page)?;
     let entry_at = 24 + index_id as usize * 24;
