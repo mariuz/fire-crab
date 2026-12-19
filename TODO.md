@@ -293,7 +293,7 @@ tests that met one:
       of MON$ and RDB$ tables (functional/ltt `object_in_use`).
 - [ ] A BLOB COLUMN'S COLLATION: served since 2026-12-19 (`serve-real-blobcollate`).
       Refused still: POSITION, SIMILAR TO, EXISTS over two blobs of different collations,
-      a correlated scalar subquery that answers a blob, IN over blobs as a select item,
+      a scalar subquery that answers a blob and IN over blobs as select items,
       HAVING on one, a trigger or CHECK comparing one, and COUNT(DISTINCT blob).
 - [ ] COLLATE: only the UTF8 collations are known, so `WIN_CZ` and the other
       sets' own are refused; a blob column takes none (it was dropped silently

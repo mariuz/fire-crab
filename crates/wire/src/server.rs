@@ -24375,6 +24375,8 @@ fn blob_result(e: &Expr, descs: &[Descriptor]) -> Option<(i16, u8)> {
                 }
             }
             Expr::Collate(a, _) => walk(a, descs, sub, found),
+            // a subquery that answers a text blob ([corr_register_as])
+            Expr::CorrSub { desc: Some(pc), .. } if pc.sql_type & !1 == 520 => *found = true,
             Expr::Concat(a, b) | Expr::NullIf(a, b) => {
                 walk(a, descs, sub, found);
                 walk(b, descs, sub, found);
@@ -115755,7 +115757,10 @@ impl Expr {
                         if rows.len() > 1 {
                             return Err(EvalErr::SingletonSelect);
                         }
-                        rows.first().cloned().unwrap_or(Value::Null)
+                        match rows.first() {
+                            Some(Value::Blob(r, n)) => Value::Text(blob_value_text(*r, *n)?.0),
+                            v => v.cloned().unwrap_or(Value::Null),
+                        }
                     }
                     CorrKind::Exists { negated } => Value::Bool(!rows.is_empty() != *negated),
                     CorrKind::In { lhs, negated, coll } => {
@@ -121675,6 +121680,22 @@ fn publish_corr_params(params: &mut Vec<Option<Descriptor>>) {
 /// Register a scanned subquery under a fresh id.
 fn corr_register(
     source: &str,
+    scan: CorrScan,
+    kind: CorrKindRaw,
+    scope: &CorrScope,
+    db_opt: &Option<Database>,
+    // the statement-wide slot this subquery's FIRST `?` claims, or None
+    // on a path that cannot number one (it then keeps the old refusal)
+    param_base: Option<usize>,
+) -> Option<usize> {
+    corr_register_as(source, scan, kind, scope, db_opt, param_base, false)
+}
+
+/// [corr_register] for a value that is READ where it stands - compared, an
+/// argument - and never sent: `text_blob` lets a scalar answer a text blob,
+/// as the text it holds ([Expr::CorrSub]'s eval).
+fn corr_register_as(
+    source: &str,
     mut scan: CorrScan,
     kind: CorrKindRaw,
     scope: &CorrScope,
@@ -121682,6 +121703,7 @@ fn corr_register(
     // the statement-wide slot this subquery's FIRST `?` claims, or None
     // on a path that cannot number one (it then keeps the old refusal)
     param_base: Option<usize>,
+    text_blob: bool,
 ) -> Option<usize> {
     // A `?` INSIDE THE SUBQUERY. It is marked here and spelled in as a
     // literal at bind ([subst_prm_markers]) - the same mechanism the
@@ -121769,8 +121791,8 @@ fn corr_register(
         Some(CorrScan { text, refs: scan.refs.clone() })
     };
     let desc = corr_describe(describe_scan.as_ref().unwrap_or(&scan), scope, db_opt, scalar_arity)?;
-    if matches!(kind, CorrKindRaw::Scalar) && desc.sql_type & !1 == 520 {
-        return None; // a blob-valued scalar: recorded refusal
+    if matches!(kind, CorrKindRaw::Scalar) && desc.sql_type & !1 == 520 && !(text_blob && desc.sub_type == 1) {
+        return None; // a blob-valued scalar to send: recorded refusal
     }
     let refs: Vec<(usize, String, String)> = scan
         .refs
@@ -122288,7 +122310,8 @@ fn corr_result_type(pc: &ProjCol) -> Option<(ExprType, i8, Option<NumRank>)> {
             if scale != 0 { (ExprType::Numeric, scale, Some(NumRank::I128)) } else { (ExprType::Int, 0, Some(NumRank::I128)) }
         }
         480 | 482 => (ExprType::Approx, 0, None),
-        448 | 452 => (ExprType::Text, 0, None),
+        // (a text blob is read as the text it holds)
+        448 | 452 | 520 => (ExprType::Text, 0, None),
         570 => (ExprType::Temporal(TKind::Date), 0, None),
         560 => (ExprType::Temporal(TKind::Time), 0, None),
         510 => (ExprType::Temporal(TKind::Timestamp), 0, None),
@@ -122549,6 +122572,8 @@ fn corr_text_form(pc: &ProjCol) -> Option<(bool, i32, TfCs)> {
                 if pc.sub_type < 0 { TfCs::Att } else { TfCs::Ttype(pc.sub_type) },
             ))
         }
+        // a text blob: its set in the scale, as [Expr::BlobText] has it
+        520 => Some((true, 0, TfCs::Ttype(pc.scale & 0xFF))),
         _ => None,
     }
 }
@@ -124735,9 +124760,9 @@ fn resolve_subqueries(
                 // one is the engine's 21000 when that row is reached
                 let Some(rows) = folded.filter(|r| r.values.len() == 1) else {
                     let scan = scan?;
-                    let id = corr_register(
+                    let id = corr_register_as(
                         sql, scan, CorrKindRaw::Scalar, &scope, db_opt,
-                        prm_base(toks, i, param_base, prm_used),
+                        prm_base(toks, i, param_base, prm_used), true,
                     )?;
                     prm_used += corr_param_count(id);
                     // a plain column against an ICU value compares under
@@ -124809,9 +124834,9 @@ fn resolve_subqueries(
             Tok::Subq(n) => {
                 let sql = subs.get(*n)?;
                 let scan = corr_scan(sql, &scope, db, db_opt)?;
-                let id = corr_register(
+                let id = corr_register_as(
                     sql, scan, CorrKindRaw::Scalar, &scope, db_opt,
-                    prm_base(toks, i, param_base, prm_used),
+                    prm_base(toks, i, param_base, prm_used), true,
                 )?;
                 prm_used += corr_param_count(id);
                 out.push(Tok::FnExpr(corr_subq_raw(id, sql, db_opt)));

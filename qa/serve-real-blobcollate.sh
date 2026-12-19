@@ -95,6 +95,11 @@ for x in VP VC BP BC; do for y in VP VC BP BC; do
 done; done
 both "a written COLLATE beside a blob" "$LR SET LIST ON^ SELECT COUNT(*) C FROM L JOIN R ON L.VP COLLATE UNICODE_CI = R.BP^ SELECT COUNT(*) C FROM L JOIN R ON L.BP COLLATE UNICODE_CI = R.BP^ SELECT COUNT(*) C FROM L JOIN R ON L.BP = R.BP COLLATE UNICODE_CI^ SELECT COUNT(*) C FROM L WHERE BP = 'AB' COLLATE UNICODE_CI^ COMMIT^ DROP TABLE L^ DROP TABLE R^ COMMIT^"
 both "IN and a DELETE over a subquery of blobs" "$Y $TP SET LIST ON^ SELECT ID FROM Y WHERE A IN (SELECT B FROM Y)^ DELETE FROM Y WHERE A IN (SELECT V FROM P)^ SELECT ID FROM Y^ COMMIT^ DROP TABLE P^ $Z"
+for x in VP VC BP BC; do for y in BP BC; do
+    both "$x against a per-row subquery's $y, from either side" "$LR SET LIST ON^ SELECT COUNT(*) A FROM L WHERE $x = (SELECT $y FROM R WHERE R.ID = L.ID)^ SELECT COUNT(*) B FROM L WHERE (SELECT $y FROM R WHERE R.ID = L.ID) = $x^ SELECT COUNT(*) C FROM L WHERE $x <> (SELECT $y FROM R WHERE R.ID = L.ID + 1)^ SELECT COUNT(*) D FROM L WHERE (SELECT $y FROM R WHERE R.ID = L.ID + 1) IS NULL^ COMMIT^ DROP TABLE L^ DROP TABLE R^ COMMIT^"
+done; done
+both "... more than one row" "$LR SET LIST ON^ INSERT INTO R (ID, BP) VALUES (2, 'x')^ SELECT ID FROM L WHERE BP = (SELECT BP FROM R WHERE R.ID >= L.ID)^ COMMIT^ DROP TABLE L^ DROP TABLE R^ COMMIT^"
+refused "a blob out of a subquery as a select item" "SELECT (SELECT A FROM Y WHERE ID = 1) FROM Y^"
 refused "EXISTS over two blobs that differ in it" "SELECT ID FROM Y Y1 WHERE EXISTS(SELECT 1 FROM Y Y2 WHERE Y2.A = Y1.B)^"
 refused "a correlated subquery over two" "SELECT ID FROM Y Y1 WHERE EXISTS(SELECT 1 FROM Y Y2 WHERE Y2.A = Y1.A AND Y2.ID <> Y1.ID)^"
 refused "SIMILAR TO" "SELECT ID FROM Y WHERE A SIMILAR TO 'a%'^"
@@ -119,5 +124,5 @@ check "a restore keeps it" "$(printf 'SET TERM ^;\n%s\n' "$Q" | on "$PORT" "$R" 
 kill $srv; wait $srv 2>/dev/null; chmod 666 "$R"
 check "... for the engine too" "$(printf 'SET TERM ^;\n%s\n' "$Q" | on "$REAL" "$R" | norm)" "$W"
 echo "ran $ran checks"
-[ $ran = 58 ] || { echo "FAIL expected 58 checks, ran $ran"; fail=1; }
+[ $ran = 68 ] || { echo "FAIL expected 68 checks, ran $ran"; fail=1; }
 exit $fail

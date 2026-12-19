@@ -184,7 +184,7 @@ refuses "MIN over a blob refuses" \
   "SELECT MIN(B) FROM T3;"
 refuses "a blob in arithmetic refuses" \
   "SELECT B + 1 FROM T WHERE ID=1;"
-refuses "a blob-valued SCALAR SUBQUERY refuses" \
+both "a blob-valued SCALAR SUBQUERY, compared" \
   "SELECT ID FROM T WHERE B = (SELECT B FROM T WHERE ID=1);"
 # --- a blob-valued expression inside a DERIVED TABLE now ANSWERS -------
 # PROMOTED 2026-09-20 from a recorded `refuses` boundary that had fired.
