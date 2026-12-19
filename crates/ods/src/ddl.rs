@@ -479,6 +479,31 @@ fn walk_rows(
     descs: &[Descriptor],
     mut cb: impl FnMut(&[Value]),
 ) {
+    walk_images(file, page_size, rel, |image| cb(&decode_record(image, descs)));
+}
+
+/// [walk_rows] for the rows whose field `at` holds `name` (trimmed, either
+/// case: the caller says what else they must be). One field of the others
+/// is decoded, not all: a restore asks this once per object of a catalog
+/// with thousands of rows.
+fn walk_rows_named(
+    file: &crate::Image,
+    page_size: usize,
+    rel: u16,
+    descs: &[Descriptor],
+    at: usize,
+    name: &str,
+    mut cb: impl FnMut(&[Value]),
+) {
+    let Some(desc) = descs.get(at) else { return };
+    walk_images(file, page_size, rel, |image| {
+        if text_eq(Some(&crate::format::decode_field(image, desc, at)), name) {
+            cb(&decode_record(image, descs));
+        }
+    });
+}
+
+fn walk_images(file: &crate::Image, page_size: usize, rel: u16, mut cb: impl FnMut(&[u8])) {
     let tips = crate::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = crate::page_at(file, page_size, dp_no).and_then(DataPage::decode) else {
@@ -486,7 +511,7 @@ fn walk_rows(
         };
         for r in dp.records() {
             let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
-            cb(&decode_record(&image, descs));
+            cb(&image);
         }
     }
 }
@@ -974,13 +999,20 @@ pub fn array_shape(file: &crate::Image, page_size: usize, relation: &str, field:
             _ => None,
         }
     };
+    // an array column has rows in RDB$FIELD_DIMENSIONS, and most databases
+    // have none at all: asked of every field a restore stores, so first
+    let mut arrays = false;
+    walk_images(file, page_size, 21, |_| arrays = true);
+    if !arrays {
+        return None;
+    }
     let rf_formats = system_relation_formats(file, page_size, "RDB$RELATION_FIELDS")?;
     let (_, rf_descs) = rf_formats.iter().max_by_key(|(n, _)| *n)?;
     let rfcols = relation_columns(file, page_size, "RDB$RELATION_FIELDS");
     let rff = |n: &str| rfcols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (rel_f, fld_f, src_f) = (rff("RDB$RELATION_NAME")?, rff("RDB$FIELD_NAME")?, rff("RDB$FIELD_SOURCE")?);
     let mut source: Option<String> = None;
-    walk_rows(file, page_size, 5, rf_descs, |vals| {
+    walk_rows_named(file, page_size, 5, rf_descs, fld_f, field, |vals| {
         if source.is_some() {
             return;
         }
@@ -1005,7 +1037,7 @@ pub fn array_shape(file: &crate::Image, page_size: usize, relation: &str, field:
         ff("RDB$DIMENSIONS")?,
     );
     let mut elem: Option<(i64, i64, i64, i64, i64)> = None;
-    walk_rows(file, page_size, 2, f_descs, |vals| {
+    walk_rows_named(file, page_size, 2, f_descs, name_f, &source, |vals| {
         if elem.is_some() {
             return;
         }
@@ -1251,7 +1283,7 @@ fn rebuild_runtime_blob(
         Option<(u16, u64)>,
         Option<(String, i16)>,
     )> = Vec::new();
-    walk_rows(file, page_size, 5, rf_descs, |vals| {
+    walk_rows_named(file, page_size, 5, rf_descs, rel_fid, table, |vals| {
         if text(vals.get(rel_fid)).as_deref() != Some(table) {
             return;
         }
@@ -12366,7 +12398,7 @@ fn relation_security(
         fid("RDB$DEFAULT_CLASS")?,
     );
     let mut found = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, table, |v| {
         if found.is_none() && text_is(v.get(name_f), table) {
             let sc = match v.get(sc_f) {
                 Some(Value::Text(t)) => t.trim_end().to_string(),
@@ -12610,7 +12642,7 @@ fn recompute_acls(file: &crate::Image, page_size: usize, table: &str, owner: &st
                 fid("RDB$FIELD_NAME"),
                 fid("RDB$OBJECT_TYPE"),
             ) {
-                walk_rows(file, page_size, rel, descs, |v| {
+                walk_rows_named(file, page_size, rel, descs, rn_f, table, |v| {
                     if !text_is(v.get(rn_f), table) || !int_eq(v.get(ot_f), 0) {
                         return;
                     }
@@ -12956,7 +12988,7 @@ fn field_security_class(
         fid("RDB$SECURITY_CLASS")?,
     );
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, rn_f, table, |v| {
         if out.is_none() && text_is(v.get(rn_f), table) && text_is(v.get(fn_f), field) {
             if let Some(Value::Text(t)) = v.get(sc_f) {
                 let t = t.trim_end();
@@ -12993,7 +13025,7 @@ fn granted_field_classes(
     else {
         return out;
     };
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, rn_f, table, |v| {
         if !text_is(v.get(rn_f), table) {
             return;
         }
@@ -13148,7 +13180,7 @@ fn object_owner_class(
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (name_f, own_f, sc_f) = (fid(name_col)?, fid("RDB$OWNER_NAME")?, fid("RDB$SECURITY_CLASS")?);
     let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
+    walk_rows_named(file, page_size, rel, descs, name_f, name, |v| {
         if out.is_none() && text_eq(v.get(name_f), name) {
             let own = match v.get(own_f) {
                 Some(Value::Text(t)) => t.trim_end().to_string(),
@@ -14197,7 +14229,7 @@ fn build_object_acl(
                 fid("RDB$PRIVILEGE"),
                 fid("RDB$OBJECT_TYPE"),
             ) {
-                walk_rows(file, page_size, rel, descs, |v| {
+                walk_rows_named(file, page_size, rel, descs, rn_f, name, |v| {
                     let Some((_, flag)) = letters.iter().find(|(l, _)| text_eq(v.get(p_f), l)) else { return };
                     if text_is(v.get(rn_f), name)
                         && matches!(v.get(ot_f), Some(Value::Int(t)) if *t == object_type)
