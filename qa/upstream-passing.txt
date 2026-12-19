@@ -505,6 +505,7 @@ tests.bugs.core_6438_test::test_1
 tests.bugs.core_6444_test::test_1
 tests.bugs.core_6452_test::test_1
 tests.bugs.core_6453_test::test_1
+tests.bugs.core_6458_test::test_1
 tests.bugs.core_6474_test::test_1
 tests.bugs.core_6486_test::test_1
 tests.bugs.core_6487_test::test_1

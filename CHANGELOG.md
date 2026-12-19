@@ -10,7 +10,8 @@ after it, v0.3.0 (2026-12-18) the session statements and crates.io, v0.4.0 (2026
 privileges, v0.4.1 (2026-12-19) routines, and a fix for tables they damaged, v0.4.2
 (2026-12-19) a fix for queries that ended the server, v0.4.3 (2026-12-19) damaged
 pages and the first proofs, v0.4.4 (2026-12-19) a fix for blobs read past released pages,
-v0.5.0 (2026-12-19) local temporary tables and a faster restore. The full per-increment record is the git
+v0.5.0 (2026-12-19) local temporary tables and a faster restore,
+v0.5.1 (2026-12-19) a blob column's collation. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -19,6 +20,12 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.1 — 2026-12-19
+
+Wrong answers over blobs and over collated columns, and a collation a restore
+lost. The full sweep: 616 gates, 29,803 checks the same as the engine, nothing
+unexpected; the upstream suite: 1042 of 2893.
 
 ## 2026-12-19 — a blob column's collation
 
