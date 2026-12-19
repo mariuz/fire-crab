@@ -1836,6 +1836,9 @@ fn parse_set_transaction(text: &str) -> Option<SetTxSpec> {
                     i += 1;
                 } else if w.get(i) == Some(&"NO") && w.get(i + 1) == Some(&"RECORD_VERSION") {
                     i += 2;
+                } else if w.get(i) == Some(&"READ") && w.get(i + 1) == Some(&"CONSISTENCY") {
+                    // (the engine's default makes every kind this one)
+                    i += 2;
                 }
             }
             [a, b, ..] if a == "READ" && b == "ONLY" => {
@@ -5072,6 +5075,15 @@ impl Database {
     /// exception is a snapshot with no upper bound (limit = MAX, sees
     /// every committed id) whose `active` set is exactly this
     /// transaction's autonomous ids - held out though committed.
+    /// A STATEMENT OF THE CLIENT'S BEGINS. What an autonomous block
+    /// committed is hidden from the rest of the statement that ran it; a
+    /// read committed transaction's next statement sees it (measured on
+    /// 2182, whichever kind of READ COMMITTED), and a snapshot one has its
+    /// snapshot to keep it out.
+    fn statement_begins(&mut self) {
+        self.autonomous_ids.clear();
+    }
+
     fn view_snapshot(&self) -> Option<fire_crab_ods::tra::Snapshot> {
         if let Some(s) = &self.snapshot {
             return Some(s.clone()); // concurrency: the isolation snapshot
@@ -11183,8 +11195,8 @@ enum Plan {
         in_names: Vec<String>,
         in_descs: Vec<Descriptor>,
         /// the compiled body, when only the BLR executor runs it
-        /// ([block_needs_blr])
-        blr: Option<Vec<u8>>,
+        /// ([block_needs_blr]), with where its statements stand
+        blr: Option<(Vec<u8>, DebugMap)>,
     },
     /// `EXECUTE BLOCK RETURNS (...) AS ... BEGIN ... SUSPEND ... END` - a
     /// SELECTABLE anonymous block: the body is interpreted, its SUSPENDed
@@ -11201,8 +11213,8 @@ enum Plan {
         in_names: Vec<String>,
         in_descs: Vec<Descriptor>,
         /// the compiled body, when only the BLR executor runs it
-        /// ([block_needs_blr])
-        blr: Option<Vec<u8>>,
+        /// ([block_needs_blr]), with where its statements stand
+        blr: Option<(Vec<u8>, DebugMap)>,
     },
     /// `SELECT ... FROM <proc>(args)` before the body has run - a
     /// SELECTABLE procedure as a row source. Like ProcInvoke it executes
@@ -34907,7 +34919,13 @@ fn plan_declare_filter(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
 /// split on the PROCEDURE/FUNCTION keywords at BEGIN/END depth 0 (each
 /// member's own `AS BEGIN..END` and nested blocks/CASE raise the depth), then
 /// each is compiled through the standalone body compiler.
-fn plan_create_package_body(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+fn plan_create_package_body(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let out = plan_create_package_body_inner(sql, db);
+    fire_crab_dsql::set_catalog(Vec::new());
+    out
+}
+
+fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let up = sql.trim_start().to_ascii_uppercase();
     if find_word(&up, "CREATE", 0) != Some(0) {
         return None;
@@ -35038,7 +35056,7 @@ fn plan_create_package_body(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         if find_word(&su, "PROCEDURE", 0) == Some(0) {
             // the compiler resolves a bare column across streams through the
             // catalog of the tables and procedures the body names
-            fire_crab_dsql::set_catalog(Vec::new()); // a synthesized header names no table
+            fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, sql));
             let c = with_client_text(after, || with_routine_default_cs(|| {
                 fire_crab_dsql::compile_procedure_full_in_package(&format!("CREATE {}", seg), &name, &member_names)
             }));
@@ -35053,13 +35071,14 @@ fn plan_create_package_body(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
                 debug: c.debug,
             });
         } else if find_word(&su, "FUNCTION", 0) == Some(0) {
+            fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, sql));
             let c = with_client_text(after, || with_routine_default_cs(|| {
                 fire_crab_dsql::compile_function_full_in_package(&format!("CREATE {}", seg), &name, &member_names)
             }))?;
             if c.outs.len() != 1 {
                 return None;
             }
-            let deterministic = find_word(&su, "DETERMINISTIC", 0).is_some();
+            let deterministic = routine_is_deterministic(&su);
             let mut args = vec![fn_arg_of(&c.outs[0], 0, false)];
             for (i, m) in c.ins.iter().enumerate() {
                 args.push(fn_arg_of(m, (i + 1) as i64, true));
@@ -35070,6 +35089,11 @@ fn plan_create_package_body(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         }
     }
     Some((Plan::CreatePackageBody { name, source, members }, Vec::new()))
+}
+
+/// `DETERMINISTIC` in a function's capitals, unless `NOT` stands before it.
+fn routine_is_deterministic(up: &str) -> bool {
+    find_word(up, "DETERMINISTIC", 0).is_some_and(|at| !up[..at].trim_end().ends_with("NOT"))
 }
 
 /// Shared converters for package members (mirror plan_create_procedure /
@@ -35155,7 +35179,13 @@ fn fn_arg_of(m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool) -> f
 /// member declaration is compiled through the standalone procedure/function
 /// signature compiler by synthesising a `CREATE ... AS BEGIN END`. CREATE
 /// PACKAGE BODY (the implementations) is not taken here.
-fn plan_create_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+fn plan_create_package(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let out = plan_create_package_inner(sql, db);
+    fire_crab_dsql::set_catalog(Vec::new());
+    out
+}
+
+fn plan_create_package_inner(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let up = sql.trim_start().to_ascii_uppercase();
     if find_word(&up, "CREATE", 0) != Some(0) {
         return None;
@@ -35227,6 +35257,7 @@ fn plan_create_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let unencodable = |ins: &[fire_crab_dsql::ProcParamMeta]| {
         ins.iter().any(|m| m.default.as_deref().is_some_and(|s| proc_default_of(s).is_none()))
     };
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, sql));
     for d in decls {
         let dup = d.to_ascii_uppercase();
         if find_word(&dup, "PROCEDURE", 0) == Some(0) {
@@ -35245,11 +35276,12 @@ fn plan_create_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             if unencodable(&c.ins) {
                 return None;
             }
+            let deterministic = routine_is_deterministic(&dup);
             let mut args = vec![fnarg(&c.outs[0], 0, false)];
             for (i, m) in c.ins.iter().enumerate() {
                 args.push(fnarg(m, (i + 1) as i64, true));
             }
-            members.push(fire_crab_ods::ddl::PackageMember::Function { name: c.name, args });
+            members.push(fire_crab_ods::ddl::PackageMember::Function { name: c.name, args, deterministic });
         } else {
             return None; // an unexpected declaration (a variable, a cursor...) - not taken
         }
@@ -35259,7 +35291,7 @@ fn plan_create_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
 
 /// `ALTER PACKAGE`, `CREATE OR ALTER PACKAGE` and the same for a BODY, which
 /// the grammar makes a RECREATE (parse.y replace_package_body_clause).
-fn plan_alter_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+fn plan_alter_package(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim_start();
     let up = s.to_ascii_uppercase();
     let pk = find_word(&up, "PACKAGE", 0)?;
@@ -35269,10 +35301,10 @@ fn plan_alter_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         _ => return None,
     };
     let create = format!("CREATE {}", &s[pk..]);
-    if let Some((body, params)) = plan_create_package_body(&create) {
+    if let Some((body, params)) = plan_create_package_body(&create, db) {
         return Some((Plan::Recreate(Box::new(body)), params));
     }
-    let (Plan::CreatePackage { name, source, members }, params) = plan_create_package(&create)? else { return None };
+    let (Plan::CreatePackage { name, source, members }, params) = plan_create_package(&create, db)? else { return None };
     Some((Plan::AlterPackage { name, source, members, or_create }, params))
 }
 
@@ -35912,7 +35944,7 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
         return None;
     }
     let as_at = find_word(&up, "AS", fk).unwrap_or(up.len());
-    let deterministic = find_word(&up[..as_at], "DETERMINISTIC", fk).is_some();
+    let deterministic = routine_is_deterministic(&up[fk..as_at]);
     let arg = |m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool| fire_crab_ods::ddl::FnArgDef {
         decl: param_decl_of(m),
         name: if named { Some(m.name.to_ascii_uppercase()) } else { None },
@@ -69431,10 +69463,23 @@ fn materialise_procedures(
             // too. One that raises is left to the source path, which
             // owes the client the rows suspended before the error
             // (nothing was written by the attempt).
-            if let BlrProcOutcome::Rows(suspended, _finals) = try_procedure_blr_writing(database, &name, &args, false) {
-                let rows = project(&suspended);
-                *plan = Plan::ProcRows { cols, rows, then: None };
-                return Ok(true);
+            // (a body with nested routines: the source path runs none)
+            match try_procedure_blr_writing(database, &name, &args, false) {
+                BlrProcOutcome::Rows(suspended, _finals) => {
+                    let rows = project(&suspended);
+                    *plan = Plan::ProcRows { cols, rows, then: None };
+                    return Ok(true);
+                }
+                BlrProcOutcome::Runtime(e) if matches!(e, EvalErr::AtProcedure { .. }) && procedure_nests(database, &name) => {
+                    let (e, rows) = runtime_with_position_rows(database, &name, &args, ctx, e, false);
+                    *plan = if rows.is_empty() {
+                        Plan::RefusedEval(e)
+                    } else {
+                        Plan::ProcRows { cols, rows: project(&rows), then: Some(e) }
+                    };
+                    return Ok(true);
+                }
+                _ => {}
             }
         }
         return match run_procedure_capped(database, &name, &args, ctx, cap) {
@@ -73824,8 +73869,11 @@ fn plan_query_inner_at_body(
         // compiler first, and [block_prepare_verdict] where it declines
         let ins_clause = if in_names.is_empty() { String::new() } else { format!("({}) ", ins_decl) };
         let synth = format!("CREATE PROCEDURE FC$BLOCK {}AS {}", ins_clause, source);
+        let synth = db.as_ref().and_then(|d| expand_listless_inserts(&synth, d)).unwrap_or(synth);
         fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
+        fire_crab_dsql::set_source_text(Some(sql.trim().trim_end_matches(';').trim().to_string()));
         let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &plain_function_arities(db));
+        fire_crab_dsql::set_source_text(None);
         fire_crab_dsql::set_catalog(Vec::new());
         let compiled = c.is_some();
         // held to the names it carries, after the gate's own vectors
@@ -73870,7 +73918,7 @@ fn plan_query_inner_at_body(
         if c.as_ref().is_some_and(|c| !routine_locked_ok(db, &c.locked_tables)) {
             return None;
         }
-        let blr = c.filter(|_| block_needs_blr(&source)).map(|c| c.blob);
+        let blr = c.filter(|_| block_needs_blr(&source)).map(|c| (c.blob, debug_map(&c.debug)));
         return Some(Plan::ExecBlock { source, body_at, in_names, in_descs, blr });
     }
     // EXECUTE PROCEDURE is not a SELECT, but isql prepares and FETCHES
@@ -129574,6 +129622,55 @@ fn first_debug_position(blob: &[u8]) -> Option<(usize, usize)> {
 /// the walk, as anything unrecognised does: what was read by then is
 /// answered.
 fn debug_positions(blob: &[u8]) -> Vec<(usize, usize, usize)> {
+    debug_map(blob).own
+}
+
+/// [debug_positions], with those of the routines the body declares, by
+/// kind (a function?) and name; their offsets count from their own BLR.
+fn debug_map(blob: &[u8]) -> DebugMap {
+    let mut nested = Vec::new();
+    let own = debug_walk(blob, &mut nested);
+    DebugMap { own, nested }
+}
+
+/// Where the statements of a body stand in its source: (line, column,
+/// BLR offset).
+#[derive(Clone, Debug, Default)]
+struct DebugMap {
+    own: Vec<(usize, usize, usize)>,
+    nested: Vec<(bool, String, Vec<(usize, usize, usize)>)>,
+}
+
+impl DebugMap {
+    /// Tell the executor which statements to keep its place by; what it
+    /// is to be given as its own `marks` comes back.
+    fn mark(&self) -> Vec<u32> {
+        let offsets = |p: &[(usize, usize, usize)]| p.iter().map(|p| p.2 as u32).collect::<Vec<u32>>();
+        fire_crab_exe::set_sub_marks(self.nested.iter().map(|(f, n, p)| (*f, n.clone(), offsets(p))).collect());
+        offsets(&self.own)
+    }
+
+    /// An error the executor raised, with its stack: the nested routines
+    /// it left, innermost first, then the body (`frame`: `At procedure
+    /// "PUBLIC"."P"`) at the statement it had begun.
+    fn place(&self, e: EvalErr, at: Option<u32>, frame: &str) -> EvalErr {
+        let find = |list: &[(usize, usize, usize)], at: Option<u32>| at.and_then(|at| list.iter().find(|p| p.2 as u32 == at).map(|p| (p.0, p.1)));
+        let mut e = e;
+        for (function, name, at) in fire_crab_exe::take_sub_trail() {
+            let here = self.nested.iter().find(|(f, n, _)| *f == function && *n == name).and_then(|m| find(&m.2, at));
+            if let Some((line, col)) = here {
+                let kind = if function { "function" } else { "procedure" };
+                e = wrap_at_procedure(e, vec![format!("At sub {} \"{}\" line: {}, col: {}", kind, name, line, col)]);
+            }
+        }
+        match find(&self.own, at) {
+            Some((line, col)) => wrap_at_procedure(e, vec![format!("{} line: {}, col: {}", frame, line, col)]),
+            None => e,
+        }
+    }
+}
+
+fn debug_walk(blob: &[u8], nested: &mut Vec<(bool, String, Vec<(usize, usize, usize)>)>) -> Vec<(usize, usize, usize)> {
     let mut found = Vec::new();
     if blob.len() < 3 || blob[0] != 1 || blob.last() != Some(&0xFF) {
         return found;
@@ -129622,6 +129719,10 @@ fn debug_positions(blob: &[u8]) -> Vec<(usize, usize, usize)> {
             5 | 6 => {
                 let Some(len) = blob.get(at).map(|l| *l as usize) else { return found };
                 let Some(size) = num(at + 1 + len, true) else { return found };
+                let body = at + 1 + len + 4;
+                if let (Some(name), Some(map)) = (blob.get(at + 1..at + 1 + len), blob.get(body..body + size)) {
+                    nested.push((code == 6, String::from_utf8_lossy(name).into_owned(), debug_positions(map)));
+                }
                 1 + len + 4 + size
             }
             _ => return found,
@@ -129632,19 +129733,34 @@ fn debug_positions(blob: &[u8]) -> Vec<(usize, usize, usize)> {
 }
 
 /// A plain procedure's [debug_positions], from its `RDB$DEBUG_INFO`.
-fn procedure_debug_positions(db: &Database, name: &str) -> std::sync::Arc<Vec<(usize, usize, usize)>> {
-    db.meta_memo("dbgpos-proc", name, || {
-        let Some((pcols, pdescs)) = sys_rel(db, "RDB$PROCEDURES") else {
-            return Vec::new();
+/// Does a stored procedure declare routines of its own?
+fn procedure_nests(database: &Option<Database>, name: &str) -> bool {
+    database.as_ref().is_some_and(|db| !procedure_debug_map(db, name).nested.is_empty())
+}
+
+fn procedure_debug_map(db: &Database, name: &str) -> std::sync::Arc<DebugMap> {
+    db.meta_memo("dbgpos-proc", name, || routine_debug_map(db, name, false))
+}
+
+/// The same of a plain function.
+fn function_debug_map(db: &Database, name: &str) -> std::sync::Arc<DebugMap> {
+    db.meta_memo("dbgpos-fn", name, || routine_debug_map(db, name, true))
+}
+
+fn routine_debug_map(db: &Database, name: &str, function: bool) -> DebugMap {
+        let (relation, name_col, rel_id) =
+            if function { ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME", 14) } else { ("RDB$PROCEDURES", "RDB$PROCEDURE_NAME", 26) };
+        let Some((pcols, pdescs)) = sys_rel(db, relation) else {
+            return DebugMap::default();
         };
         let pfid = |n: &str| pcols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-        let (Some(name_f), Some(dbg_f)) = (pfid("RDB$PROCEDURE_NAME"), pfid("RDB$DEBUG_INFO")) else {
-            return Vec::new();
+        let (Some(name_f), Some(dbg_f)) = (pfid(name_col), pfid("RDB$DEBUG_INFO")) else {
+            return DebugMap::default();
         };
         let pkg_f = pfid("RDB$PACKAGE_NAME");
         let pfmts = vec![(0u8, pdescs)];
-        let mut found: Option<Vec<(usize, usize, usize)>> = None;
-        for_each_catalog_record(db, 26, &pfmts, usize::MAX, |v| {
+        let mut found: Option<DebugMap> = None;
+        for_each_catalog_record(db, rel_id, &pfmts, usize::MAX, |v| {
             let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
             // (a plain procedure, as [fire_crab_exe::procedure_blr] reads)
             let packaged = matches!(pkg_f.and_then(|i| v.get(i)), Some(Value::Text(t)) if !t.trim_end().is_empty());
@@ -129653,13 +129769,12 @@ fn procedure_debug_positions(db: &Database, name: &str) -> std::sync::Arc<Vec<(u
             }
             found = Some(match v.get(dbg_f) {
                 Some(Value::Blob(r, n)) => fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n)
-                    .map(|bytes| debug_positions(&bytes))
+                    .map(|bytes| debug_map(&bytes))
                     .unwrap_or_default(),
-                _ => Vec::new(),
+                _ => DebugMap::default(),
             });
         });
         found.unwrap_or_default()
-    })
 }
 
 /// The interpreter's variable frame: one slot per parameter, in the
@@ -131353,8 +131468,8 @@ fn plan_recreate(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descript
         .or_else(|| plan_create_sequence(&create_sql))
         .or_else(|| plan_create_function(&create_sql, db))
         .or_else(|| plan_create_trigger(&create_sql, db))
-        .or_else(|| plan_create_package_body(&create_sql))
-        .or_else(|| plan_create_package(&create_sql))?;
+        .or_else(|| plan_create_package_body(&create_sql, db))
+        .or_else(|| plan_create_package(&create_sql, db))?;
     if matches!(create, Plan::CreateTableRefused { .. }) {
         return Some((Plan::Recreate(Box::new(create)), descs));
     }
@@ -131451,9 +131566,9 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                     .or_else(|| plan_drop_mapping(text))
                     .or_else(|| plan_create_collation(text))
                     .or_else(|| plan_drop_collation(text))
-                    .or_else(|| plan_create_package_body(text))
-                    .or_else(|| plan_alter_package(text))
-                    .or_else(|| plan_create_package(text))
+                    .or_else(|| plan_create_package_body(text, database))
+                    .or_else(|| plan_alter_package(text, database))
+                    .or_else(|| plan_create_package(text, database))
                     .or_else(|| plan_drop_package(text))
                     .or_else(|| plan_create_view(text, database))
                     .or_else(|| plan_alter_view(text, database))
@@ -137385,15 +137500,12 @@ fn runtime_with_position_rows(
 ) -> (EvalErr, Vec<Vec<Value>>) {
     // (an error that HAS its position - the BLR executor's, from the
     // debug blob - is not run again for one)
-    if matches!(e, EvalErr::AtProcedure { .. }) {
-        return (e, Vec::new());
-    }
     // ...nor is a cancelled one: what it had sent by then is its rows
-    if ends_the_statement(&e) {
+    if matches!(e, EvalErr::AtProcedure { .. }) || ends_the_statement(&e) {
         let sends = fire_crab_exe::take_interrupted_sends();
         let rows = database.as_ref().and_then(|db| {
             let blr = fire_crab_exe::procedure_blr(&db.bytes(), db.page_size, name).ok()?;
-            let req = fire_crab_exe::parse(&blr).ok()?;
+            let req = fire_crab_exe::parse_writing(&blr).ok()?;
             match proc_blr_outcome(db, name, &req, sends) {
                 BlrProcOutcome::Rows(rows, _) => Some(rows),
                 _ => None,
@@ -137733,6 +137845,21 @@ fn proc_blr_prepare(db: &Database, name: &str, args: &[Value], lit_ok: bool) -> 
 
 /// A parsed, read-only procedure request run and answered - the middle
 /// of [try_procedure_blr_at].
+/// [fire_crab_exe::bind_and_execute_marked] reading as the attachment
+/// does: the rows its own transaction has changed and not committed, and
+/// nothing past its snapshot.
+fn exe_read(
+    db: &Database,
+    req: &fire_crab_exe::Request,
+    args: &[Value],
+    first_only: bool,
+    marks: &[u32],
+) -> Result<Vec<(u8, Vec<Value>)>, (String, Option<u32>)> {
+    fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
+        fire_crab_exe::bind_and_execute_marked(&db.bytes(), db.page_size, req, args, first_only, marks)
+    })
+}
+
 fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[Value], first_only: bool, place: bool) -> BlrProcOutcome {
     if fire_crab_exe::shape(&req).collated_cast {
         // an inline COLLATE: the executor compares bytes, the source
@@ -137756,9 +137883,12 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
     // owed the rows suspended before the error (that second run finds
     // them), nor for a call from inside a body, whose frames the source
     // interpreter stacks.
-    let positions = if place { procedure_debug_positions(db, name) } else { Default::default() };
-    let marks: Vec<u32> = positions.iter().map(|p| p.2 as u32).collect();
-    let sends = match fire_crab_exe::bind_and_execute_marked(&db.bytes(), db.page_size, &req, args, first_only, &marks) {
+    // (a body with nested routines is run by nothing else: its errors are
+    // placed here for every caller)
+    let place = place || !req.subs.is_empty();
+    let positions = if place { procedure_debug_map(db, name) } else { Default::default() };
+    let marks = positions.mark();
+    let sends = match exe_read(db, &req, args, first_only, &marks) {
         Ok(s) => s,
         Err((e, at)) => {
             // the runtime classes surface with the engine's own
@@ -137766,30 +137896,73 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
             // EVERY class surfaced here must be in
             // fire_crab_exe::is_runtime_error, or a WHEN ANY handler
             // in the body will not catch it
-            let typed = match e.as_str() {
-                "integer divide by zero" => EvalErr::DivideByZero,
-                "integer overflow" => EvalErr::IntegerOverflow,
-                fire_crab_exe::TIMED_OUT => timed_out_err(),
-                fire_crab_exe::INT128_NARROWED => EvalErr::IntegerOverflowArith,
-                fire_crab_exe::RANGE_BY_NOT_POSITIVE => EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new()),
-                fire_crab_exe::RANGE_NOT_EXACT => EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()),
-                "numeric value is out of range" => EvalErr::NumericOutOfRange,
-                _ => return BlrProcOutcome::Outside,
+            let Some(typed) = exe_runtime(&e) else {
+                return BlrProcOutcome::Outside;
             };
             debug_assert!(fire_crab_exe::is_runtime_error(&e) || e == fire_crab_exe::TIMED_OUT);
-            return BlrProcOutcome::Runtime(match at.and_then(|at| positions.iter().find(|p| p.2 as u32 == at)) {
-                Some((line, col, _)) => wrap_at_procedure(typed, vec![format!("At procedure {} line: {}, col: {}", quoted_qualified_pkg(name), line, col)]),
-                None => typed,
-            });
+            return BlrProcOutcome::Runtime(positions.place(typed, at, &format!("At procedure {}", quoted_qualified_pkg(name))));
         }
     };
     proc_blr_outcome(db, name, &req, sends)
+}
+
+/// The executor's runtime error as the engine's ([fire_crab_exe::is_runtime_error]
+/// names them); None for what only says that it does not run the request.
+fn exe_runtime(e: &str) -> Option<EvalErr> {
+    Some(match e {
+        "integer divide by zero" => EvalErr::DivideByZero,
+        "integer overflow" => EvalErr::IntegerOverflow,
+        fire_crab_exe::TIMED_OUT => timed_out_err(),
+        fire_crab_exe::INT128_NARROWED => EvalErr::IntegerOverflowArith,
+        fire_crab_exe::RANGE_BY_NOT_POSITIVE => EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new()),
+        fire_crab_exe::RANGE_NOT_EXACT => EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()),
+        "numeric value is out of range" => EvalErr::NumericOutOfRange,
+        _ => {
+            let (expected, actual) = e.strip_prefix(fire_crab_exe::TRUNCATED)?.split_once(", actual ")?;
+            EvalErr::StringTruncation { expected: expected.parse().ok()?, actual: actual.parse().ok()? }
+        }
+    })
+}
+
+/// [exe_runtime] and the errors a WRITE raises. Only a body nothing else
+/// runs asks for these (one with nested routines): any other is run again
+/// by the source interpreter, which raises them in its own words.
+fn exe_runtime_write(e: &str) -> Option<EvalErr> {
+    if let Some(known) = exe_runtime(e) {
+        return Some(known);
+    }
+    let (head, key) = match e.split_once(" -Problematic key value is ") {
+        Some((head, key)) => (head, Some(key.to_string())),
+        None => (e, None),
+    };
+    let named = |rest: &str| rest.split_once(" on table ").map(|(c, t)| (c.to_string(), t.to_string()));
+    if let Some((constraint, table)) = head.strip_prefix("violation of PRIMARY or UNIQUE KEY constraint ").and_then(named) {
+        return Some(EvalErr::UniqueKeyViolation { constraint, table, key });
+    }
+    if let Some(rest) = head.strip_prefix("violation of FOREIGN KEY constraint ") {
+        let (rest, why) = rest.split_once(" -Foreign key ")?;
+        let (constraint, table) = named(rest)?;
+        return Some(EvalErr::ForeignKeyViolation { constraint, table, missing_target: why.starts_with("reference target"), key });
+    }
+    if let Some(index) = head.strip_prefix("attempt to store duplicate value (visible to active transactions) in unique index ") {
+        return Some(EvalErr::NoDup { index: index.to_string(), key });
+    }
+    let column = e.strip_prefix("validation error for column ")?.strip_suffix(", value \"*** null ***\"")?;
+    Some(EvalErr::NotValid { column: column.to_string(), value: "*** null ***".into() })
 }
 
 /// What a procedure's request SENT, as the rows and the final output
 /// state the wire answers with - the tail of [try_procedure_blr_at],
 /// shared with the writing route.
 fn proc_blr_outcome(db: &Database, name: &str, req: &fire_crab_exe::Request, sends: Vec<(u8, Vec<Value>)>) -> BlrProcOutcome {
+    let Some(meta) = load_procedure(db, name) else {
+        return BlrProcOutcome::Outside;
+    };
+    blr_outcome(req, sends, &meta.outs)
+}
+
+/// [proc_blr_outcome], the declared outputs in hand.
+fn blr_outcome(req: &fire_crab_exe::Request, sends: Vec<(u8, Vec<Value>)>, outs: &[ProcParam]) -> BlrProcOutcome {
     // message 1: (value, null-flag) pairs + the EOF short; a row is
     // a send with EOF = 1, the EOF = 0 send carries the final state
     let Some(out_slots) =
@@ -137836,13 +138009,10 @@ fn proc_blr_outcome(db: &Database, name: &str, req: &fire_crab_exe::Request, sen
     if rows.iter().chain(std::iter::once(&finals)).any(|r| {
         r.iter().any(|v| matches!(v, Value::Text(_)))
     }) {
-        let Some(meta) = load_procedure(db, name) else {
-            return BlrProcOutcome::Outside;
-        };
         if rows
             .iter()
             .chain(std::iter::once(&finals))
-            .any(|r| text_in_nontext_output(r, &meta.outs) || text_not_ascii(r, &meta.outs))
+            .any(|r| text_in_nontext_output(r, outs) || text_not_ascii(r, outs))
         {
             return BlrProcOutcome::Outside;
         }
@@ -137935,8 +138105,10 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     };
     // the statements the debug blob gives a place in the source: the
     // request keeps its place by them, as the engine's does
-    let positions = procedure_debug_positions(db, name);
-    try_blr_writing(database, name, &blr, &bound_args, &positions, first_only)
+    let positions = procedure_debug_map(db, name);
+    let frame = format!("At procedure {}", quoted_qualified_pkg(name));
+    let outs = load_procedure(db, name).map(|m| m.outs).unwrap_or_default();
+    try_blr_writing(database, name, &blr, &bound_args, &positions, &frame, &outs, first_only)
 }
 
 /// [try_procedure_blr_writing] with the request's BLR, its bound arguments
@@ -137946,7 +138118,9 @@ fn try_blr_writing(
     name: &str,
     blr: &[u8],
     bound_args: &[Value],
-    positions: &[(usize, usize, usize)],
+    positions: &DebugMap,
+    frame: &str,
+    outs: &[ProcParam],
     first_only: bool,
 ) -> BlrProcOutcome {
     let Some(db) = database.as_mut() else {
@@ -137974,7 +138148,10 @@ fn try_blr_writing(
         Ok(r) => r,
         Err(e) => return out(&e),
     };
-    if !req.writes || fire_crab_exe::shape(&req).collated_cast {
+    // (a body with nested routines that only draws a generator is run by
+    // nothing else)
+    let wanted = req.writes || (req.uses_generators && !req.subs.is_empty());
+    if !wanted || fire_crab_exe::shape(&req).collated_cast {
         return out("not a writing request, or a collated cast");
     }
     // A generator SET pending in the transaction (`SET GENERATOR`, a
@@ -137986,7 +138163,7 @@ fn try_blr_writing(
     fire_crab_exe::set_session_zone(session_zone_id());
     let image = db.bytes();
     let page_size = db.page_size;
-    let marks: Vec<u32> = positions.iter().map(|p| p.2 as u32).collect();
+    let marks = positions.mark();
     let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
         fire_crab_exe::execute_writing_values(&image, page_size, &req, bound_args, first_only, write_tx, &marks)
     });
@@ -137997,38 +138174,30 @@ fn try_blr_writing(
             // WHERE IT WAS RAISED: the last statement the request began
             // that the debug blob places, as the engine's
             // `req_src_line` / `req_src_column` say
-            let place = failed.at.and_then(|at| positions.iter().find(|p| p.2 as u32 == at)).map(|p| (p.0, p.1));
-            let typed = match e.as_str() {
-                "integer divide by zero" => Some(EvalErr::DivideByZero),
-                "integer overflow" => Some(EvalErr::IntegerOverflow),
-                fire_crab_exe::TIMED_OUT => Some(timed_out_err()),
-                fire_crab_exe::INT128_NARROWED => Some(EvalErr::IntegerOverflowArith),
-                fire_crab_exe::RANGE_BY_NOT_POSITIVE => Some(EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new())),
-                fire_crab_exe::RANGE_NOT_EXACT => Some(EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new())),
-                "numeric value is out of range" => Some(EvalErr::NumericOutOfRange),
-                _ => e
+            let placed = failed.at.is_some_and(|at| positions.own.iter().any(|p| p.2 as u32 == at));
+            let known = if req.subs.is_empty() { exe_runtime(&e) } else { exe_runtime_write(&e) };
+            let typed = known.or_else(|| e
                     .strip_prefix(fire_crab_exe::UPDATE_CONFLICT)
                     .and_then(|n| n.parse::<u64>().ok())
-                    .map(EvalErr::UpdateConflict),
-            };
+                    .map(EvalErr::UpdateConflict));
             let Some(typed) = typed else {
                 return out(&e);
             };
-            return match place {
-                Some((line, col)) => {
+            return match placed {
+                true => {
                     // THE GENERATORS IT ADVANCED STAND, whatever it raised
                     if let Err(why) = exe_generators_stand(db, &failed.generators, None) {
                         return out(&why);
                     }
-                    BlrProcOutcome::Runtime(wrap_at_procedure(typed, vec![format!("At procedure {} line: {}, col: {}", quoted_qualified_pkg(name), line, col)]))
+                    BlrProcOutcome::Runtime(positions.place(typed, failed.at, frame))
                 }
                 // No place known: the caller recovers one by running the
                 // body AGAIN in the source interpreter
                 // ([runtime_with_position]) - which would draw a
                 // generator a second time. A request that raised after a
                 // draw is then the source path's whole.
-                None if !failed.generators.is_empty() => out("it raised after advancing a generator, at no known place"),
-                None => BlrProcOutcome::Runtime(typed),
+                false if !failed.generators.is_empty() => out("it raised after advancing a generator, at no known place"),
+                false => BlrProcOutcome::Runtime(typed),
             };
         }
     };
@@ -138047,7 +138216,7 @@ fn try_blr_writing(
     }
     // (a procedure without outputs sends no message 1: nothing to decode)
     let outcome = if req.messages.iter().any(|(n, s)| *n == 1 && s.len() >= 3) {
-        proc_blr_outcome(db, name, &req, written.sends.clone())
+        blr_outcome(&req, written.sends.clone(), outs)
     } else {
         BlrProcOutcome::Rows(Vec::new(), Vec::new())
     };
@@ -138162,22 +138331,25 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     // the executor's AT TIME ZONE reads the session zone from its own
     // thread-local (slice 70)
     fire_crab_exe::set_session_zone(session_zone_id());
-    let sends = match fire_crab_exe::bind_and_execute(&db.bytes(), db.page_size, &req, &bound_args)
+    let positions = if req.subs.is_empty() { Default::default() } else { function_debug_map(db, name) };
+    let marks = positions.mark();
+    let placed = |e: EvalErr, at| FnBlrOutcome::Runtime(positions.place(e, at, &format!("At function {}", quoted_qualified_pkg(name))));
+    let sends = match exe_read(db, &req, &bound_args, false, &marks)
     {
         Ok(s) => s,
-        Err(e) => {
+        Err((e, at)) => {
             // the executor's runtime classes surface with the engine's own
             // vectors; a conversion error carries the offending string
             // between quotes; anything else falls back conservatively
             return match e.as_str() {
-                "integer divide by zero" => FnBlrOutcome::Runtime(EvalErr::DivideByZero),
-                "integer overflow" => FnBlrOutcome::Runtime(EvalErr::IntegerOverflow),
-                fire_crab_exe::TIMED_OUT => FnBlrOutcome::Runtime(timed_out_err()),
-                fire_crab_exe::INT128_NARROWED => FnBlrOutcome::Runtime(EvalErr::IntegerOverflowArith),
-                fire_crab_exe::RANGE_BY_NOT_POSITIVE => FnBlrOutcome::Runtime(EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new())),
-                fire_crab_exe::RANGE_NOT_EXACT => FnBlrOutcome::Runtime(EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new())),
+                "integer divide by zero" => placed(EvalErr::DivideByZero, at),
+                "integer overflow" => placed(EvalErr::IntegerOverflow, at),
+                fire_crab_exe::TIMED_OUT => placed(timed_out_err(), at),
+                fire_crab_exe::INT128_NARROWED => placed(EvalErr::IntegerOverflowArith, at),
+                fire_crab_exe::RANGE_BY_NOT_POSITIVE => placed(EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new()), at),
+                fire_crab_exe::RANGE_NOT_EXACT => placed(EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()), at),
                 "numeric value is out of range" => {
-                    FnBlrOutcome::Runtime(EvalErr::NumericOutOfRange)
+                    placed(EvalErr::NumericOutOfRange, at)
                 }
                 m if m.starts_with("conversion error from string ") => {
                     // the offending value sits between the FIRST and LAST
@@ -138187,7 +138359,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
                         .strip_prefix("conversion error from string \"")
                         .and_then(|r| r.strip_suffix('"'))
                         .map(|x| x.to_string());
-                    FnBlrOutcome::Runtime(EvalErr::ConversionError(inner))
+                    placed(EvalErr::ConversionError(inner), at)
                 }
                 _ => FnBlrOutcome::Outside,
             };
@@ -139683,6 +139855,9 @@ fn fn_runtime_with_position(
     ctx: &SessionCtx,
     e: EvalErr,
 ) -> EvalErr {
+    if matches!(e, EvalErr::AtProcedure { .. }) {
+        return e; // the executor placed it
+    }
     match run_function(database, name, args, ctx) {
         Err(ProcErr { status: Some(EvalErr::AtProcedure { inner, at }), .. }) if *inner == e => {
             EvalErr::AtProcedure { inner, at }
@@ -141088,7 +141263,7 @@ fn run_execute_block(
     ctx: &SessionCtx,
     ins: Vec<ProcParam>,
     args: &[Value],
-    blr: Option<&[u8]>,
+    blr: Option<&(Vec<u8>, DebugMap)>,
 ) -> Result<(), ProcErr> {
     let meta = ProcMeta {
         ins,
@@ -141117,15 +141292,22 @@ fn block_needs_blr(source: &str) -> bool {
             return true;
         }
     }
+    // a nested routine: DECLARE PROCEDURE, DECLARE FUNCTION
+    at = 0;
+    while let Some(d) = find_word(&masked, "DECLARE", at) {
+        at = d + "DECLARE".len();
+        if matches!(masked[at..].split_whitespace().next(), Some("PROCEDURE" | "FUNCTION")) {
+            return true;
+        }
+    }
     false
 }
 
 /// A block through the BLR executor, its compiled body in hand
-/// ([block_needs_blr]). An error it raises has no line and column: no
-/// debug blob goes with the body.
+/// ([block_needs_blr]).
 fn run_block_blr(
     database: &mut Option<Database>,
-    blr: &[u8],
+    (blr, positions): &(Vec<u8>, DebugMap),
     meta: &ProcMeta,
     args: &[Value],
 ) -> Result<(Vec<Value>, Vec<Vec<Value>>), ProcErr> {
@@ -141137,9 +141319,38 @@ fn run_block_blr(
     if database.as_ref().is_some_and(|db| blr_reads_collated_relation(db, blr)) {
         return Err(outside("a collation"));
     }
-    match try_blr_writing(database, "a block", blr, &bound, &[], false) {
+    let outcome = match fire_crab_exe::parse(blr) {
+        // it writes nothing and draws nothing: its answer is its sends
+        Ok(req) if !req.uses_generators => match database.as_ref() {
+            Some(db) if !fire_crab_exe::shape(&req).collated_cast => {
+                fire_crab_exe::set_session_zone(session_zone_id());
+                let marks = positions.mark();
+                match exe_read(db, &req, &bound, false, &marks) {
+                    Ok(sends) if meta.outs.is_empty() => {
+                        drop(sends);
+                        BlrProcOutcome::Rows(Vec::new(), Vec::new())
+                    }
+                    Ok(sends) => blr_outcome(&req, sends, &meta.outs),
+                    Err((e, at)) => match exe_runtime(&e) {
+                        Some(e) => BlrProcOutcome::Runtime(positions.place(e, at, "At block")),
+                        None => BlrProcOutcome::Outside,
+                    },
+                }
+            }
+            _ => BlrProcOutcome::Outside,
+        },
+        _ => try_blr_writing(database, "a block", blr, &bound, positions, "At block", &meta.outs, false),
+    };
+    match outcome {
         BlrProcOutcome::Rows(rows, finals) => Ok((finals, rows)),
-        BlrProcOutcome::Runtime(e) => Err(ProcErr { text: "the block raised".into(), status: Some(e), rows: Vec::new() }),
+        BlrProcOutcome::Runtime(e) => {
+            let sent = fire_crab_exe::take_interrupted_sends();
+            let rows = fire_crab_exe::parse_writing(blr).ok().and_then(|req| match blr_outcome(&req, sent, &meta.outs) {
+                BlrProcOutcome::Rows(rows, _) => Some(rows),
+                _ => None,
+            });
+            Err(ProcErr { text: "the block raised".into(), status: Some(e), rows: rows.unwrap_or_default() })
+        }
         BlrProcOutcome::Outside => Err(outside("not a request it runs")),
     }
 }
@@ -142674,6 +142885,7 @@ fn parse_execute_block_select(
     // recover the output metadata (and validate the body) through the
     // procedure compiler, then interpret the body as a nameless block
     let synth = format!("CREATE PROCEDURE FC$BLOCK {}{} AS {}", ins_clause, returns_text, body);
+    let synth = db.as_ref().and_then(|d| expand_listless_inserts(&synth, d)).unwrap_or(synth);
     // the compiler resolves a bare column across streams through the
     // catalog of the tables and procedures the body names, and a call
     // through the functions it knows: compiled against an empty
@@ -142681,7 +142893,9 @@ fn parse_execute_block_select(
     // where the engine answers 'fab' (measured)
     let plain_funcs = plain_function_arities(db);
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
+    fire_crab_dsql::set_source_text(Some(s.to_string()));
     let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &plain_funcs);
+    fire_crab_dsql::set_source_text(None);
     fire_crab_dsql::set_catalog(Vec::new());
     // A BODY THE BLR COMPILER CANNOT HOLD IS NOT A BLOCK THE ENGINE
     // REFUSES. The compile above is asked for the RETURNS metadata; the
@@ -142695,7 +142909,7 @@ fn parse_execute_block_select(
     // reaches - and a body it cannot read still refuses, at execute,
     // with the same bare 42000.
     let compiled = c.is_some();
-    let blr = c.as_ref().filter(|_| block_needs_blr(body)).map(|c| c.blob.clone());
+    let blr = c.as_ref().filter(|_| block_needs_blr(body)).map(|c| (c.blob.clone(), debug_map(&c.debug)));
     // ...and a body that DID compile is held to the names it carries, as
     // a procedure's is ([routine_names_ok]): `SELECT NOSUCH FROM T1 INTO N`
     // in a branch never taken is the engine's -206 at prepare - this
@@ -149824,9 +150038,9 @@ fn after_auth(
                         .or_else(|| plan_drop_mapping(&stmt_sql))
                         .or_else(|| plan_create_collation(&stmt_sql))
                         .or_else(|| plan_drop_collation(&stmt_sql))
-                        .or_else(|| plan_create_package_body(&stmt_sql))
-                    .or_else(|| plan_alter_package(&stmt_sql))
-                        .or_else(|| plan_create_package(&stmt_sql))
+                        .or_else(|| plan_create_package_body(&stmt_sql, &database))
+                    .or_else(|| plan_alter_package(&stmt_sql, &database))
+                        .or_else(|| plan_create_package(&stmt_sql, &database))
                         .or_else(|| plan_drop_package(&stmt_sql))
                         .or_else(|| plan_create_view(&stmt_sql, &database))
                         .or_else(|| plan_alter_view(&stmt_sql, &database))
@@ -150362,6 +150576,9 @@ fn after_auth(
                     None => deadlines.remove(&cur_stmt),
                 };
                 arm_deadline(deadline);
+                if let Some(d) = database.as_mut() {
+                    d.statement_begins();
+                }
                 if best >= 18 {
                     let flags = read_int(&mut s, &mut dec)?; // p_sqldata_cursor_flags
                     if flags & 1 != 0 {
@@ -151306,7 +151523,7 @@ fn after_auth(
                         &ctx,
                         block_in_params(&in_names, &in_descs),
                         &block_args,
-                        blr.as_deref(),
+                        blr.as_ref(),
                     ) {
                         Ok(()) => respond(&mut s, &mut enc, resp_tx)?,
                         Err(e) => {
@@ -154000,6 +154217,9 @@ fn after_auth(
                     None => deadlines.remove(&cur_stmt),
                 };
                 arm_deadline(deadline);
+                if let Some(d) = database.as_mut() {
+                    d.statement_begins();
+                }
                 if best >= 18 {
                     let flags = read_int(&mut s, &mut dec)?; // p_sqldata_cursor_flags
                     if flags & 1 != 0 {

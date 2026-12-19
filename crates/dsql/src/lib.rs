@@ -382,6 +382,11 @@ mod blr {
     /// a sub-function call site - blr_invoke_function, same id
     /// clause, 3 u16-counted argument values, blr_end (probed)
     pub const INVOKE_FUNCTION: u8 = 0xE0;
+    /// blr_subfunc / blr_exec_subproc: a nested routine called from
+    /// inside a nested one (UdfCallNode::genBlr - the long verbs are for
+    /// a name outside the schema being defined, which the outer body's is)
+    pub const SUBFUNC: u8 = 0xD0;
+    pub const EXEC_SUBPROC: u8 = 0xCC;
     /// window functions: blr_window wraps the inner rse (its WHERE
     /// inside), then a count of windows, each blr_partition_by -
     /// context, partition keys (source fields then REMAPPED fids
@@ -1619,6 +1624,11 @@ fn dbg_sub(sub: &SubDebug) {
     dbg_item(&[if sub.func { 6 } else { 5 }], &sub.name, &tail);
 }
 
+thread_local! {
+    /// a nested routine's body is being compiled
+    static IN_SUB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A nested routine's part of the source map.
 #[derive(Clone)]
 struct SubDebug {
@@ -2099,6 +2109,9 @@ struct P<'a> {
     in_func: bool,
     /// a SUBROUTINE body: nested subroutine declarations refuse
     in_sub: bool,
+    /// the nested routine being compiled, until its header is read and
+    /// its body can call it
+    sub_name: Option<String>,
     /// a SUSPEND was parsed - the subproc_decl's selectable flag
     saw_suspend: bool,
     /// inside a body-statement SUBQUERY: the enclosing statement's
@@ -2215,6 +2228,7 @@ impl<'a> P<'a> {
             merge_scope: None,
             in_func: false,
             in_sub: false,
+        sub_name: None,
             saw_suspend: false,
             host: None,
             ctes: Vec::new(),
@@ -7146,6 +7160,15 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
                 emit_val(out, a);
             }
         }
+        Val::SubFn(name, args) if IN_SUB.with(|s| s.get()) => {
+            out.push(blr::SUBFUNC);
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+            out.push(args.len() as u8);
+            for a in args {
+                emit_val(out, a);
+            }
+        }
         Val::SubFn(name, args) => {
             out.push(blr::INVOKE_FUNCTION);
             out.push(1); // id clause
@@ -8043,6 +8066,7 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
         merge_scope: None,
         in_func: false,
         in_sub: false,
+        sub_name: None,
         saw_suspend: false,
         host: None,
         ctes: Vec::new(),
@@ -8154,6 +8178,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         merge_scope: None,
         in_func: false,
         in_sub: false,
+        sub_name: None,
         saw_suspend: false,
         host: None,
         ctes: Vec::new(),
@@ -8325,6 +8350,7 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
         merge_scope: None,
         in_func: false,
         in_sub: false,
+        sub_name: None,
         saw_suspend: false,
         host: None,
         ctes: Vec::new(),
@@ -11904,6 +11930,10 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         {
             deterministic = true;
             p.i += 1;
+        } else if matches!(p.t.get(p.i), Some(Tok::Ident(w)) if w == "NOT")
+            && matches!(p.t.get(p.i + 1), Some(Tok::Ident(w)) if w == "DETERMINISTIC")
+        {
+            p.i += 2;
         }
     } else if p.kw("RETURNS") {
         if !matches!(p.t.get(p.i), Some(Tok::LParen)) {
@@ -11950,6 +11980,13 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     // SUSPEND refuses in a function body (proc = Some(0) closes it)
     p.proc = Some(if func { 0 } else { params.len() });
     p.in_func = func;
+    if let Some(name) = p.sub_name.take() {
+        if func {
+            p.sub_funcs.push((name, inputs.len()));
+        } else {
+            p.sub_procs.push((name, inputs.len(), params.len()));
+        }
+    }
     if !p.kw("AS") {
         return None;
     }
@@ -13107,6 +13144,19 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             out.push(blr::EXEC_PROC2);
             out.push(pkg.len() as u8);
             out.extend_from_slice(pkg.as_bytes());
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(ins.len() as u16).to_le_bytes());
+            for v in ins {
+                emit_val(out, v);
+            }
+            out.extend_from_slice(&(outs.len() as u16).to_le_bytes());
+            for vi in outs {
+                emit_target(out, vi);
+            }
+        }
+        TrigStmt::SubCall(name, ins, outs) if IN_SUB.with(|s| s.get()) => {
+            out.push(blr::EXEC_SUBPROC);
             out.push(name.len() as u8);
             out.extend_from_slice(name.as_bytes());
             out.extend_from_slice(&(ins.len() as u16).to_le_bytes());
@@ -16357,7 +16407,13 @@ impl<'a> P<'a> {
         let mut inner = P::fresh(self.t);
         inner.i = self.i;
         inner.in_sub = true;
-        let bo = body_compile(&mut inner, func, true)?;
+        inner.sub_name = Some(name.clone());
+        inner.sub_funcs = self.sub_funcs.clone();
+        inner.sub_procs = self.sub_procs.clone();
+        let around = IN_SUB.with(|s| s.replace(true));
+        let bo = body_compile(&mut inner, func, true);
+        IN_SUB.with(|s| s.set(around));
+        let bo = bo?;
         self.i = inner.i;
         let mut blob = Vec::new();
         blob.push(if func {
@@ -20749,6 +20805,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         merge_scope: None,
         in_func: false,
         in_sub: false,
+        sub_name: None,
         saw_suspend: false,
         host: None,
         ctes: Vec::new(),
@@ -20848,6 +20905,7 @@ pub fn compile_computed(sql: &str) -> Option<Vec<u8>> {
         merge_scope: None,
         in_func: false,
         in_sub: false,
+        sub_name: None,
         saw_suspend: false,
         host: None,
         ctes: Vec::new(),
@@ -20934,6 +20992,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         merge_scope: None,
         in_func: false,
         in_sub: false,
+        sub_name: None,
         saw_suspend: false,
         host: None,
         ctes: Vec::new(),
@@ -21040,6 +21099,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         merge_scope: None,
         in_func: false,
         in_sub: false,
+        sub_name: None,
         saw_suspend: false,
         host: None,
         ctes: Vec::new(),
@@ -21338,6 +21398,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         merge_scope: None,
         in_func: false,
         in_sub: false,
+        sub_name: None,
         saw_suspend: false,
         host: None,
         ctes: Vec::new(),
@@ -21495,6 +21556,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         merge_scope: None,
         in_func: false,
         in_sub: false,
+        sub_name: None,
         saw_suspend: false,
         host: None,
         ctes: Vec::new(),

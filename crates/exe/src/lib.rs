@@ -303,6 +303,8 @@ pub enum Expr {
     /// blr_internal_info 6 in a trigger: what fired it - 1 INSERT,
     /// 2 UPDATE, 3 DELETE (INSERTING / UPDATING / DELETING compare it)
     TriggerAction,
+    /// blr_invoke_function of a nested routine ([SubRoutine])
+    SubFunction(String, Vec<Expr>),
 }
 
 /// A boolean node - evaluated with the engine's three-valued logic
@@ -565,6 +567,18 @@ pub enum Stmt {
     Store { relation: String, sets: Vec<(Expr, String)> },
     /// blr_erase under its writing loop: the row the loop is on.
     Erase { relation: String, context: u8 },
+    /// blr_invoke_procedure of a nested routine ([SubRoutine]): its
+    /// name, the argument values, what its outputs are assigned to
+    CallSub(String, Vec<Expr>, Vec<Target>),
+}
+
+/// `DECLARE PROCEDURE` / `DECLARE FUNCTION` in a body's declarations
+/// (blr_subproc_decl / blr_subfunc_decl): a request of its own inside
+/// the one that declares it, which alone can call it.
+pub struct SubRoutine {
+    pub name: String,
+    pub function: bool,
+    pub request: Request,
 }
 
 /// What a blr_error_handler catches.
@@ -620,6 +634,9 @@ thread_local! {
 
 /// What a request that ended in [TIMED_OUT] had sent before it: the rows
 /// its client is owed ahead of the error.
+///
+/// (And of a request with nested routines that ended in ANY error: no
+/// other route runs such a body again to recover its rows.)
 pub fn take_interrupted_sends() -> Vec<(u8, Vec<Value>)> {
     INTERRUPTED.with(|i| i.take())
 }
@@ -647,6 +664,10 @@ pub const RANGE_BY_NOT_POSITIVE: &str = "Range-based FOR BY argument must be pos
 /// isc_argmustbe_exact_range_for
 pub const RANGE_NOT_EXACT: &str = "Arguments for range-based FOR must be exact numeric types";
 
+/// A text past the width it is moved into; the width and the text's own
+/// length follow (`2, actual 3`).
+pub const TRUNCATED: &str = "string right truncation: expected length ";
+
 pub fn is_runtime_error(e: &str) -> bool {
     matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range")
         || e.starts_with("conversion error from string ")
@@ -661,6 +682,7 @@ pub fn is_runtime_error(e: &str) -> bool {
         // an INT128 value its target cannot hold (Int128::toInt64 /
         // toInteger): isc_arith_except with the integer overflow
         || e == INT128_NARROWED
+        || e.starts_with(TRUNCATED)
         || e == RANGE_BY_NOT_POSITIVE
         || e == RANGE_NOT_EXACT
         // a record changed and committed after the reader's snapshot began
@@ -705,6 +727,8 @@ pub struct Request {
     /// every statement of `body` in the order a walk meets them, with
     /// the offset of its verb in the BLR ([statement_offsets])
     pub order: Vec<(u32, std::mem::Discriminant<Stmt>)>,
+    /// the routines the body declares
+    pub subs: Vec<std::sync::Arc<SubRoutine>>,
 }
 
 // ---------------------------------------------------------------- parse
@@ -925,15 +949,16 @@ impl<'a> P<'a> {
     /// or NESTED rs_streams - chains left-nest), the optional
     /// join_type and ON boolean, its end.
     /// blr_relation3 after its verb: (name, context) for a relation in schema
-    /// SYSTEM; any other schema (a subroutine body's PUBLIC) is unconverted.
+    /// SYSTEM, or PUBLIC (a subroutine's body names its tables so); any other
+    /// schema is unconverted.
     fn relation3(&mut self) -> Result<(String, u8), String> {
         let schema = self.counted_name()?;
         let package = self.counted_name()?;
         let name = self.counted_name()?;
         let _alias = self.counted_name()?;
         let context = self.u8()?;
-        if schema != "SYSTEM" || !package.is_empty() {
-            return Err("relation3 outside schema SYSTEM unconverted".into());
+        if !matches!(schema.as_str(), "SYSTEM" | "PUBLIC") || !package.is_empty() {
+            return Err("relation3 outside schemas SYSTEM and PUBLIC unconverted".into());
         }
         Ok((name, context))
     }
@@ -1202,6 +1227,31 @@ impl<'a> P<'a> {
                     args.push(self.expr()?);
                 }
                 Ok(Expr::Function(String::new(), name, args))
+            }
+            // blr_subfunc: the same from inside a nested routine
+            208 => {
+                let name = self.counted_name()?;
+                let mut args = Vec::new();
+                for _ in 0..self.u8()? {
+                    args.push(self.expr()?);
+                }
+                Ok(Expr::SubFunction(name, args))
+            }
+            224 => {
+                let name = self.sub_routine_id()?;
+                let mut args = Vec::new();
+                loop {
+                    match self.u8()? {
+                        blr::END => break,
+                        3 => {
+                            for _ in 0..self.u16()? {
+                                args.push(self.expr()?);
+                            }
+                        }
+                        other => return Err(format!("blr_invoke_function clause {} unconverted", other)),
+                    }
+                }
+                Ok(Expr::SubFunction(name, args))
             }
             blr::FUNCTION2 => {
                 // blr_function2: counted package + counted name, an argument
@@ -1748,6 +1798,77 @@ impl<'a> P<'a> {
         self.order.truncate(entry + 1);
     }
 
+    /// What an assignment, or a call's output, is stored into.
+    fn target(&mut self) -> Result<Target, String> {
+        Ok(match self.u8()? {
+            blr::VARIABLE => Target::Variable(self.u16()?),
+            blr::PARAMETER => {
+                let m = self.u8()?;
+                Target::Parameter(m, self.u16()?)
+            }
+            blr::PARAMETER2 => {
+                let m = self.u8()?;
+                let v = self.u16()?;
+                let f = self.u16()?;
+                Target::Parameter2(m, v, f)
+            }
+            blr::FIELD => {
+                let ctx = self.u8()?;
+                let name = self.counted_name()?;
+                if self.field_target != Some(ctx) && !(self.trigger && ctx == 1) {
+                    return Err("assignment to a field outside a blr_modify - unconverted".into());
+                }
+                Target::Field(ctx, name)
+            }
+            other => return Err(format!("assign target {} unconverted", other)),
+        })
+    }
+
+    /// `blr_invoke_function_id` / `blr_invsel_procedure_id` (both 1) of a
+    /// nested routine: blr_..._id_sub, its name. A call of anything else
+    /// through these verbs is not read.
+    fn sub_routine_id(&mut self) -> Result<String, String> {
+        if self.u8()? != 1 || self.u8()? != 4 || self.u8()? != 3 {
+            return Err("a call that names no nested routine - unconverted".into());
+        }
+        let name = self.counted_name()?;
+        if self.u8()? != blr::END {
+            return Err("a call that names more than a nested routine - unconverted".into());
+        }
+        Ok(name)
+    }
+
+    /// blr_subproc_decl / blr_subfunc_decl (DeclareSubFuncNode::parse):
+    /// the name, the kind, flags, the parameters' names, then the body's
+    /// own BLR, counted.
+    fn sub_routine(&mut self, function: bool) -> Result<SubRoutine, String> {
+        let name = self.counted_name()?;
+        if self.u8()? != 0 {
+            return Err("a nested routine that is not PSQL".into());
+        }
+        if self.u8()? > 1 {
+            return Err("a nested aggregate function - unconverted".into());
+        }
+        for _ in 0..2 {
+            for _ in 0..self.u16()? {
+                self.counted_name()?;
+                if self.u8()? != 0 {
+                    return Err("a nested routine's parameter with a default - unconverted".into());
+                }
+            }
+        }
+        let len = self.u16()? as usize | (self.u16()? as usize) << 16;
+        let body = self.b.get(self.i..self.i + len).ok_or("a nested routine ends early")?;
+        self.i += len;
+        let request = parse_as(body, self.allow_writes)?;
+        if !request.subs.is_empty() {
+            return Err("a routine nested in a nested one".into());
+        }
+        self.uses_generators |= request.uses_generators;
+        self.writes |= request.writes;
+        Ok(SubRoutine { name, function, request })
+    }
+
     fn stmt_inner(&mut self) -> Result<Stmt, String> {
         match self.u8()? {
             blr::BEGIN => {
@@ -1819,30 +1940,43 @@ impl<'a> P<'a> {
                 let msg = self.u8()?;
                 Ok(Stmt::Send(msg, Box::new(self.stmt()?)))
             }
+            // blr_exec_subproc: the same from inside a nested routine
+            204 => {
+                let name = self.counted_name()?;
+                let (mut args, mut outs) = (Vec::new(), Vec::new());
+                for _ in 0..self.u16()? {
+                    args.push(self.expr()?);
+                }
+                for _ in 0..self.u16()? {
+                    outs.push(self.target()?);
+                }
+                Ok(Stmt::CallSub(name, args, outs))
+            }
+            225 => {
+                let name = self.sub_routine_id()?;
+                let (mut args, mut outs) = (Vec::new(), Vec::new());
+                loop {
+                    match self.u8()? {
+                        blr::END => break,
+                        // blr_invsel_procedure_in_args / _out_args
+                        3 => {
+                            for _ in 0..self.u16()? {
+                                args.push(self.expr()?);
+                            }
+                        }
+                        5 => {
+                            for _ in 0..self.u16()? {
+                                outs.push(self.target()?);
+                            }
+                        }
+                        other => return Err(format!("blr_invoke_procedure clause {} unconverted", other)),
+                    }
+                }
+                Ok(Stmt::CallSub(name, args, outs))
+            }
             blr::ASSIGNMENT => {
                 let from = self.expr()?;
-                let to = match self.u8()? {
-                    blr::VARIABLE => Target::Variable(self.u16()?),
-                    blr::PARAMETER => {
-                        let m = self.u8()?;
-                        Target::Parameter(m, self.u16()?)
-                    }
-                    blr::PARAMETER2 => {
-                        let m = self.u8()?;
-                        let v = self.u16()?;
-                        let f = self.u16()?;
-                        Target::Parameter2(m, v, f)
-                    }
-                    blr::FIELD => {
-                        let ctx = self.u8()?;
-                        let name = self.counted_name()?;
-                        if self.field_target != Some(ctx) && !(self.trigger && ctx == 1) {
-                            return Err("assignment to a field outside a blr_modify - unconverted".into());
-                        }
-                        Target::Field(ctx, name)
-                    }
-                    other => return Err(format!("assign target {} unconverted", other)),
-                };
+                let to = self.target()?;
                 Ok(Stmt::Assign(from, to))
             }
             blr::STALL => Ok(Stmt::Stall),
@@ -3659,6 +3793,23 @@ fn exe_numeric_bin(r1: i128, s1: i8, verb: u8, r2: i128, s2: i8) -> Result<(i128
 /// text parameter (the engine's implicit conversion at the call boundary;
 /// a single-byte width - multibyte CHAR padding in a nested call is a
 /// recorded boundary).
+/// A value into a nested routine's parameter: [coerce_arg], the width
+/// counted in characters of the slot's set and an overflow raised with
+/// both lengths, as the engine names them.
+fn coerce_parameter(v: Value, slot: &MsgSlot) -> Result<Value, String> {
+    let v = coerce_bool(v, Some(slot))?;
+    let v = coerce_approx(v, Some(slot))?;
+    let v = coerce_num(v, Some(slot))?;
+    if let (Value::Text(t), blr::DT_TEXT | blr::DT_TEXT2 | blr::DT_VARYING | blr::DT_VARYING2) = (&v, slot.dtype) {
+        let bpc = fire_crab_ods::intl::bytes_per_char(fire_crab_ods::intl::charset_id(slot.ttype as i16)).max(1) as usize;
+        let width = slot.length as usize / bpc;
+        if t.trim_end_matches(' ').chars().count() > width {
+            return Err(format!("{}{}, actual {}", TRUNCATED, width, t.chars().count()));
+        }
+    }
+    coerce_text(v, Some(slot))
+}
+
 fn coerce_arg(v: Value, slot: &MsgSlot) -> Result<Value, String> {
     let v = coerce_bool(v, Some(slot))?;
     let v = coerce_approx(v, Some(slot))?;
@@ -4073,6 +4224,7 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
     if p.u8()? != blr::BEGIN {
         return Err("no inner blr_begin".into());
     }
+    let mut subs = Vec::new();
     let mut declares = 0usize;
     let mut var_slots: Vec<Option<MsgSlot>> = Vec::new();
     let mut body = Vec::new();
@@ -4091,6 +4243,10 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
                     var_slots.resize(var as usize + 1, None);
                 }
                 var_slots[var as usize] = Some(slot);
+            }
+            Some(verb @ (205 | 207)) => {
+                p.i += 1;
+                subs.push(std::sync::Arc::new(p.sub_routine(*verb == 207)?));
             }
             None => return Err("BLR ends inside the body".into()),
             _ => body.push(p.stmt()?),
@@ -4132,6 +4288,7 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
         uses_generators: p.uses_generators,
         writes: p.writes,
         order,
+        subs,
     })
 }
 
@@ -4373,7 +4530,7 @@ impl FieldWalker {
                 self.expr(b);
                 self.expr(c);
             }
-            Expr::Coalesce(v) | Expr::Function(_, _, v) | Expr::SysFn(_, v) => {
+            Expr::Coalesce(v) | Expr::Function(_, _, v) | Expr::SubFunction(_, v) | Expr::SysFn(_, v) => {
                 v.iter().for_each(|x| self.expr(x));
             }
             Expr::Decode(a, c, r) => {
@@ -4515,6 +4672,7 @@ impl FieldWalker {
                 hs.iter().for_each(|(_, h)| self.stmt(h));
             }
             Stmt::Assign(x, _) => self.expr(x),
+            Stmt::CallSub(_, args, _) => args.iter().for_each(|x| self.expr(x)),
             Stmt::ForRange { from, to, by, body, .. } => {
                 self.expr(from);
                 self.expr(to);
@@ -4696,7 +4854,7 @@ fn expr_desc(
         Expr::SysFn(name, args) => sysfn_desc(file, page_size, msg_slots, var_slots, frames, name, args),
         // a UDF's return type lives in the catalog; the engine reads
         // it at compile time and this port declines instead
-        Expr::Function(..) => None,
+        Expr::Function(..) | Expr::SubFunction(..) => None,
         // a boolean as a value is BOOLEAN, one byte
         Expr::BoolAsValue(_) => {
             Some(SlotDesc { dtype: dtype::BOOLEAN, len: 1, charset: 0, coll: 0 })
@@ -6605,6 +6763,9 @@ struct Exec<'a> {
     /// the statements a server's request keeps its place by, and the BLR
     /// offset of each ([statement_offsets]); the last one begun
     marked: std::collections::HashMap<*const Stmt, u32>,
+    /// the routines the request declares, and what each reads
+    subs: Vec<std::sync::Arc<SubRoutine>>,
+    sub_needs: std::collections::HashMap<usize, std::rc::Rc<RequestNeeds>>,
     at: Option<u32>,
     placement_lost: bool,
     /// everything done to that copy, in order ([PageOp])
@@ -6934,6 +7095,8 @@ fn bind_and_execute_mode_inner(
             let wanted = MARKS.with(|m| m.take());
             statement_offsets(request, &wanted).unwrap_or_default()
         },
+        subs: request.subs.clone(),
+        sub_needs: Default::default(),
         at: None,
         placement_lost: false,
         page_ops: Vec::new(),
@@ -6969,7 +7132,7 @@ fn bind_and_execute_mode_inner(
         LAST_AT.with(|a| a.set(ex.at));
     }
     GENERATORS.with(|g| *g.borrow_mut() = ex.gen_overlay.iter().map(|(k, v)| (*k, *v)).collect());
-    if matches!(&ran, Err(e) if e == TIMED_OUT) {
+    if matches!(&ran, Err(e) if e == TIMED_OUT || !request.subs.is_empty()) {
         INTERRUPTED.with(|i| *i.borrow_mut() = std::mem::take(&mut ex.sends));
     }
     ran?;
@@ -7021,6 +7184,7 @@ fn statement_offsets(request: &Request, wanted: &[u32]) -> Option<std::collectio
             | Stmt::Leave(_)
             | Stmt::Continue(_)
             | Stmt::CheckViolated
+            | Stmt::CallSub(..)
             | Stmt::InitVariable(_) => {}
         }
         Some(())
@@ -7031,6 +7195,29 @@ fn statement_offsets(request: &Request, wanted: &[u32]) -> Option<std::collectio
     let (mut next, mut out) = (0, Default::default());
     walk(&request.body, &request.order, &mut next, wanted, &mut out)?;
     (next == request.order.len()).then_some(out)
+}
+
+/// A nested routine an error left ([take_sub_trail]): whether it is a
+/// function, its name, and the BLR offset - in its own body - of the last
+/// statement it began among its marks.
+pub type SubTrail = Vec<(bool, String, Option<u32>)>;
+
+thread_local! {
+    static SUB_MARKS: std::cell::RefCell<Vec<(bool, String, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SUB_TRAIL: std::cell::RefCell<SubTrail> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The offsets the nested routines of the next request keep their place
+/// by, each by kind and name - what `marks` is to the request itself.
+pub fn set_sub_marks(marks: Vec<(bool, String, Vec<u32>)>) {
+    SUB_MARKS.with(|m| *m.borrow_mut() = marks);
+    SUB_TRAIL.with(|t| t.borrow_mut().clear());
+}
+
+/// The nested routines the last error went through, innermost first.
+pub fn take_sub_trail() -> SubTrail {
+    SUB_MARKS.with(|m| m.borrow_mut().clear());
+    SUB_TRAIL.with(|t| t.take())
 }
 
 thread_local! {
@@ -7160,6 +7347,112 @@ pub fn apply_generators(file: &mut fire_crab_ods::Image, page_size: usize, gener
 }
 
 impl<'a> Exec<'a> {
+    /// A NESTED ROUTINE CALLED: its own request, run inside this one as a
+    /// trigger's is ([Exec::fire]) - its variables, messages, contexts and
+    /// ROW_COUNT are its own; what it writes, the generators it draws and
+    /// its savepoint are the request's. A procedure stops at its first
+    /// SUSPEND, as `EXECUTE PROCEDURE` does. The values of message 1 come
+    /// back, without their null flags.
+    fn call_sub(&mut self, function: bool, name: &str, args: &[Expr]) -> Result<Vec<Value>, String> {
+        let sub = self
+            .subs
+            .iter()
+            .find(|s| s.function == function && s.name == name)
+            .cloned()
+            .ok_or_else(|| format!("nested routine {} is not declared", name))?;
+        if function && sub.request.writes && !self.frames.is_empty() {
+            return Err("a nested function that writes, called from a row - unconverted".into());
+        }
+        let depth = FN_DEPTH.with(|c| c.get());
+        if depth >= 48 {
+            return Err("too many levels of function recursion".into());
+        }
+        let request = &sub.request;
+        let slots = request.messages.iter().find(|(n, _)| *n == 0).map(|(_, s)| &s[..]).unwrap_or(&[]);
+        if slots.len() / 2 != args.len() {
+            return Err("a nested routine called with another number of arguments".into());
+        }
+        let mut input = Vec::with_capacity(slots.len());
+        for (arg, slot) in args.iter().zip(slots.iter().step_by(2)) {
+            let v = self.eval(arg)?;
+            let v = coerce_temporal(coerce_parameter(v, slot)?, Some(slot))?;
+            let null = matches!(v, Value::Null);
+            input.push(v);
+            input.push(Value::Int(if null { -1 } else { 0 }));
+        }
+        let last = request.messages.iter().map(|(n, _)| *n as usize + 1).max().unwrap_or(0);
+        let mut msg_bufs = vec![Vec::new(); last];
+        let mut msg_slots = vec![Vec::new(); last];
+        for (n, s) in &request.messages {
+            msg_bufs[*n as usize] = vec![Value::Null; s.len()];
+            msg_slots[*n as usize] = s.clone();
+        }
+        if let Some(buf) = msg_bufs.first_mut().filter(|_| !input.is_empty()) {
+            *buf = input;
+        }
+        let key = std::sync::Arc::as_ptr(&sub) as usize;
+        let needs = self.sub_needs.entry(key).or_insert_with(|| request_needs(&request.body)).clone();
+        let wanted = SUB_MARKS.with(|m| {
+            m.borrow().iter().find(|(f, n, _)| *f == function && n == name).map(|m| m.2.clone()).unwrap_or_default()
+        });
+        let marked = statement_offsets(request, &wanted).unwrap_or_default();
+        let cursors = self.cursor_relations.len();
+        let around: Vec<String> = self.frames.iter().filter_map(|f| f.relation.as_ref().map(|r| r.to_string())).collect();
+        self.cursor_relations.extend(around);
+        // (what was kept of a stream's rows may hang on the arguments)
+        self.forget_reads();
+        let saved = (
+            std::mem::take(&mut self.frames),
+            std::mem::replace(&mut self.variables, vec![Value::Null; request.declares]),
+            std::mem::replace(&mut self.var_slots, request.var_slots.clone()),
+            std::mem::replace(&mut self.msg_bufs, msg_bufs),
+            std::mem::replace(&mut self.msg_slots, msg_slots),
+            std::mem::take(&mut self.sends),
+            std::mem::take(&mut self.affected),
+            std::mem::replace(&mut self.for_depth, 0),
+            (self.leaving.take(), self.continuing.take()),
+            std::mem::replace(&mut self.halt_at_stall, !function),
+        );
+        let reads = (
+            std::mem::replace(&mut self.needs, needs),
+            std::mem::take(&mut self.sort_fields),
+            std::mem::take(&mut self.keyed_contexts),
+        );
+        let place = (std::mem::replace(&mut self.marked, marked), self.at.take());
+        FN_DEPTH.with(|c| c.set(depth + 1));
+        let call = self.save_enter(SaveKind::Call);
+        let ran = self.stmt(&request.body);
+        match &ran {
+            Ok(()) => self.save_leave(call),
+            Err(_) => self.save_rollback(call),
+        }
+        FN_DEPTH.with(|c| c.set(depth));
+        let stopped_at = self.at;
+        (self.marked, self.at) = place;
+        (self.needs, self.sort_fields, self.keyed_contexts) = reads;
+        self.frames = saved.0;
+        self.variables = saved.1;
+        self.var_slots = saved.2;
+        self.msg_bufs = saved.3;
+        self.msg_slots = saved.4;
+        let sends = std::mem::replace(&mut self.sends, saved.5);
+        self.affected = saved.6;
+        self.for_depth = saved.7;
+        (self.leaving, self.continuing) = saved.8;
+        self.halt_at_stall = saved.9;
+        self.cursor_relations.truncate(cursors);
+        self.forget_reads();
+        if let Err(e) = ran {
+            SUB_TRAIL.with(|t| t.borrow_mut().push((function, name.to_string(), stopped_at)));
+            return Err(e);
+        }
+        let Some((_, buf)) = sends.iter().rev().find(|(n, _)| *n == 1) else { return Ok(Vec::new()) };
+        Ok(buf
+            .chunks_exact(2)
+            .map(|pair| if matches!(pair[1], Value::Int(f) if f != 0) { Value::Null } else { pair[0].clone() })
+            .collect())
+    }
+
     fn stmt(&mut self, s: &Stmt) -> Result<(), String> {
         if !self.marked.is_empty() {
             if let Some(at) = self.marked.get(&(s as *const Stmt)) {
@@ -7221,6 +7514,15 @@ impl<'a> Exec<'a> {
                 // by zero answers X = 1, where running on raised 22012
                 if self.halt_at_stall && *msg == 1 {
                     self.leaving = Some(HALT_LABEL);
+                }
+            }
+            Stmt::CallSub(name, args, outs) => {
+                let values = self.call_sub(false, name, args)?;
+                if values.len() != outs.len() {
+                    return Err("a nested procedure called for another number of outputs".into());
+                }
+                for (v, to) in values.into_iter().zip(outs) {
+                    self.stmt(&Stmt::Assign(Expr::Literal(v), to.clone()))?;
                 }
             }
             Stmt::Assign(from, to) => {
@@ -7492,6 +7794,7 @@ impl<'a> Exec<'a> {
                             // "undo all savepoints up to, but not
                             // including, the savepoint of this block"
                             self.save_rollback(block + 1);
+                            SUB_TRAIL.with(|t| t.borrow_mut().clear());
                             self.leaving = None;
                             self.continuing = None;
                             self.stmt(handler)
@@ -12052,6 +12355,7 @@ impl<'a> Exec<'a> {
                     _ => return Err("multiple rows in singleton select".into()),
                 }
             }
+            Expr::SubFunction(name, args) => self.call_sub(true, name, args)?.into_iter().next().unwrap_or(Value::Null),
             Expr::Function(pkg, name, args) => {
                 // a call to another user FUNCTION (a packaged sibling, or a
                 // qualified PKG.F): run the callee's stored BLR recursively.
@@ -13125,7 +13429,7 @@ pub fn shape(req: &Request) -> Shape {
                     }
                     v.iter().for_each(|x| self.expr(x))
                 }
-                Expr::Function(_, _, v) | Expr::SysFn(_, v) => v.iter().for_each(|x| self.expr(x)),
+                Expr::Function(_, _, v) | Expr::SubFunction(_, v) | Expr::SysFn(_, v) => v.iter().for_each(|x| self.expr(x)),
                 Expr::Decode(a, c, r) => {
                     self.expr(a);
                     for x in c { self.pair(a, x) }
@@ -13230,6 +13534,7 @@ pub fn shape(req: &Request) -> Shape {
                     hs.iter().for_each(|(_, h)| self.stmt(h));
                 }
                 Stmt::Assign(e, _) => self.expr(e),
+                Stmt::CallSub(_, args, _) => args.iter().for_each(|x| self.expr(x)),
                 Stmt::ForRange { from, to, by, body, .. } => {
                     self.expr(from);
                     self.expr(to);
@@ -13247,6 +13552,9 @@ pub fn shape(req: &Request) -> Shape {
     }
     let mut w = W::default();
     w.stmt(&req.body);
+    for sub in &req.subs {
+        w.stmt(&sub.request.body);
+    }
     let W { ctx, cmps, negates, fields, row_window, pattern, text_coalesce, octets, codepage_cast, collated_cast, or_in } = w;
     let rel = |c: u8| ctx.get(&c).cloned().unwrap_or_default();
     Shape {
@@ -13530,7 +13838,7 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         }
         Expr::Via(_, _, els) => expr_has_double_literal(els),
         Expr::BoolAsValue(b) => bool_has_double_literal(b),
-        Expr::Function(_, _, args) | Expr::SysFn(_, args) => args.iter().any(expr_has_double_literal),
+        Expr::Function(_, _, args) | Expr::SubFunction(_, args) | Expr::SysFn(_, args) => args.iter().any(expr_has_double_literal),
         Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::TriggerAction => false,
     }
 }

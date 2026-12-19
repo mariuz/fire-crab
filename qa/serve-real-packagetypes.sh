@@ -1,0 +1,69 @@
+#!/bin/bash
+# A PACKAGE'S HEADER AND BODY typed by the catalog - a domain, TYPE OF,
+# TYPE OF COLUMN - and [NOT] DETERMINISTIC: the rows stored for the members
+# and their parameters, and the members called. One script on both servers.
+#
+#   qa/serve-real-packagetypes.sh [port]
+
+set -u
+FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
+ISQL="${ISQL:-isql}"
+PORT="${1:-4884}"
+REAL="${FC_REAL_PORT:-3050}"
+U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
+D=/tmp/fbhandson
+T=$(mktemp -d); fail=0; ran=0
+mkdir -p "$D"; rm -f "$D"/fc-packagetypes-?.fdb
+"$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >"/tmp/fc-serve-packagetypes-$PORT.log" 2>&1 &
+SRV=$!
+trap 'kill $SRV 2>/dev/null; rm -rf "$T"; rm -f "$D"/fc-packagetypes-?.fdb' EXIT
+for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.05; done
+run() { # <port> <e|f>
+    { echo "CREATE DATABASE '127.0.0.1/$1:$D/fc-packagetypes-$2.fdb';"; cat "$T/in"; } \
+        | timeout -s KILL 60 "$ISQL" -q -user "$U" -pas "$P" 2>&1 | grep -vE '^$|^RDB[$]PROCEDURE_SOURCE +[0-9a-f]+:' | sed 's/ *$//' >"$T/$2"
+    rm -f "$D/fc-packagetypes-$2.fdb"
+}
+cell() { # <label>, the script on stdin
+    cat >"$T/in"
+    run "$REAL" e & local a=$!
+    run "$PORT" f; wait $a
+    ran=$((ran + 1))
+    if cmp -s "$T/e" "$T/f" && [ -s "$T/e" ]; then
+        echo "OK   $1 ($(wc -l <"$T/e") lines)"
+    else
+        echo "DIFF $1"; diff "$T/e" "$T/f" | sed 's/^/     /' | head -24; fail=1
+    fi
+}
+cell "1 the header, stored" <<'E'
+SET TERM ^;
+CREATE DOMAIN DI AS INTEGER DEFAULT 3^ CREATE TABLE T (ID INTEGER NOT NULL, S VARCHAR(10) CHARACTER SET UTF8)^ COMMIT^
+CREATE PACKAGE P2 AS BEGIN FUNCTION F (I TYPE OF DI, J DI, K TYPE OF COLUMN T.ID) RETURNS DI; PROCEDURE Q (I DI, S TYPE OF COLUMN T.S) RETURNS (O TYPE OF DI); END^
+CREATE PACKAGE P4 AS BEGIN FUNCTION F RETURNS INTEGER DETERMINISTIC; FUNCTION G() RETURNS INTEGER NOT DETERMINISTIC; FUNCTION H RETURNS INTEGER; END^
+COMMIT^
+SET LIST ON^
+SELECT TRIM(RDB$PACKAGE_NAME) P, TRIM(RDB$FUNCTION_NAME) F, RDB$DETERMINISTIC_FLAG D FROM RDB$FUNCTIONS WHERE RDB$PACKAGE_NAME STARTING WITH 'P' ORDER BY 1, 2^
+SELECT TRIM(A.RDB$FUNCTION_NAME) F, A.RDB$ARGUMENT_POSITION P, TRIM(A.RDB$FIELD_SOURCE) S, A.RDB$ARGUMENT_MECHANISM M, TRIM(A.RDB$RELATION_NAME) R, TRIM(A.RDB$FIELD_NAME) C, A.RDB$NULL_FLAG N FROM RDB$FUNCTION_ARGUMENTS A WHERE A.RDB$PACKAGE_NAME = 'P2' ORDER BY 1, 2^
+SELECT TRIM(A.RDB$PARAMETER_NAME) F, A.RDB$PARAMETER_TYPE T, TRIM(A.RDB$FIELD_SOURCE) S, A.RDB$PARAMETER_MECHANISM M, TRIM(A.RDB$RELATION_NAME) R, TRIM(A.RDB$FIELD_NAME) C FROM RDB$PROCEDURE_PARAMETERS A WHERE A.RDB$PACKAGE_NAME = 'P2' ORDER BY 2, 1^
+E
+cell "2 the body, called; ALTER and RECREATE" <<'E'
+SET TERM ^;
+CREATE DOMAIN DI AS INTEGER^ CREATE TABLE T (ID INTEGER, S VARCHAR(10))^ COMMIT^
+CREATE PACKAGE P AS BEGIN FUNCTION F (I DI) RETURNS TYPE OF DI DETERMINISTIC; PROCEDURE Q (I TYPE OF COLUMN T.ID) RETURNS (O DI); END^
+CREATE PACKAGE BODY P AS BEGIN
+  FUNCTION F (I DI) RETURNS TYPE OF DI DETERMINISTIC AS BEGIN RETURN I * 2; END
+  PROCEDURE Q (I TYPE OF COLUMN T.ID) RETURNS (O DI) AS DECLARE V DI = 4; BEGIN O = I + V; SUSPEND; END
+END^
+COMMIT^
+SELECT P.F(4) FROM RDB$DATABASE^ SELECT * FROM P.Q(5)^
+SELECT TRIM(RDB$FUNCTION_NAME) F, RDB$DETERMINISTIC_FLAG D FROM RDB$FUNCTIONS WHERE RDB$PACKAGE_NAME = 'P'^
+COMMIT^
+ALTER PACKAGE P AS BEGIN FUNCTION F (I DI) RETURNS DI NOT DETERMINISTIC; END^
+COMMIT^
+SELECT TRIM(RDB$FUNCTION_NAME) F, RDB$DETERMINISTIC_FLAG D, RDB$VALID_BLR V FROM RDB$FUNCTIONS WHERE RDB$PACKAGE_NAME = 'P'^
+RECREATE PACKAGE P AS BEGIN FUNCTION F (I DI, J TYPE OF COLUMN T.S) RETURNS DI; END^
+COMMIT^
+SELECT TRIM(RDB$ARGUMENT_NAME) A, TRIM(RDB$FIELD_SOURCE) S FROM RDB$FUNCTION_ARGUMENTS WHERE RDB$PACKAGE_NAME = 'P' AND RDB$ARGUMENT_POSITION < 2 ORDER BY RDB$ARGUMENT_POSITION^
+E
+echo "---- $ran cells"
+[ "$fail" = 0 ] && echo "packagetypes: all match" || echo "packagetypes: DIFFERENCES"
+exit $fail

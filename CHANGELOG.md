@@ -19,6 +19,24 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 
 ## 2026-12-19 — what the upstream suite was refused
 
+- **DROPPING A ROUTINE DAMAGED A TABLE** (Bug, in every release so far,
+  `qa/serve-real-paramdomain.sh`). ALTER and DROP of a procedure, a function
+  or a package deleted the domain of every parameter - the table column's own
+  for `TYPE OF COLUMN T.C`, and for a procedure a domain somebody had named.
+  Only the domains made for the parameters go now.
+- **A ROUTINE THAT ONLY READS DID NOT SEE ITS OWN TRANSACTION** (Bug, in
+  v0.4.0 and before, `qa/serve-real-routineview.sh`). Run by the BLR executor
+  it read what was committed: rows inserted, changed or deleted and not yet
+  committed were missed, and a snapshot transaction's routine read past its
+  snapshot. Found beside it: what an autonomous block commits is seen by the
+  NEXT statement of a READ COMMITTED transaction.
+- **NESTED ROUTINES RUN** (Converted, `qa/serve-real-subroutine.sh`): DECLARE
+  PROCEDURE / FUNCTION in a procedure, a function and a block - recursion and
+  calls of one another, writes, generators and savepoints, and the stack
+  `-At sub function "G" line .. At procedure ..`.
+- **A PACKAGE'S PARAMETERS TYPED BY THE CATALOG** (Converted,
+  `qa/serve-real-packagetypes.sh`): a domain, TYPE OF, TYPE OF COLUMN, and
+  [NOT] DETERMINISTIC, in the header and the body.
 - **SQL SECURITY, ALTER PACKAGE, and an ALTER that keeps what the object had**
   (Converted, `qa/serve-real-sqlsecurity.sh`, `qa/serve-real-alter-keeps.sh`).
   `SQL SECURITY DEFINER | INVOKER` in CREATE and ALTER; `ALTER / CREATE OR

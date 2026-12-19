@@ -2630,11 +2630,7 @@ pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> R
             text_eq(v.get(fid), &n) && !matches!(v.get(pk), Some(Value::Text(_)))
         })?;
     }
-    {
-        let fid = sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?;
-        let names = domain_names.clone();
-        delete_catalog_rows(file, page_size, "RDB$FIELDS", move |v| names.iter().any(|d| text_eq(v.get(fid), d)))?;
-    }
+    delete_parameter_domains(file, page_size, &domain_names)?;
     {
         let fid = sys_fid(file, page_size, "RDB$FUNCTIONS", "RDB$FUNCTION_NAME")?;
         let pk = sys_fid(file, page_size, "RDB$FUNCTIONS", "RDB$PACKAGE_NAME")?;
@@ -10335,6 +10331,38 @@ fn any_row(file: &crate::Image, page_size: usize, rel_name: &str, pred: &impl Fn
     found
 }
 
+/// The domains made for a routine's parameters go with its rows - and
+/// nothing else does: asked AFTER those rows are deleted, a source still
+/// named by a table's column (`TYPE OF COLUMN T.C` is sourced by the
+/// column's own `RDB$n`) or by another routine stays, and so does every
+/// domain somebody named.
+fn delete_parameter_domains(file: &mut crate::Image, page_size: usize, sources: &[String]) -> Result<(), String> {
+    let mut own: std::collections::BTreeSet<String> = sources
+        .iter()
+        .filter(|d| d.strip_prefix("RDB$").is_some_and(|x| x.parse::<u64>().is_ok()))
+        .cloned()
+        .collect();
+    for table in ["RDB$RELATION_FIELDS", "RDB$PROCEDURE_PARAMETERS", "RDB$FUNCTION_ARGUMENTS"] {
+        if own.is_empty() {
+            return Ok(());
+        }
+        let Some(rel) = crate::resolve_relation(file, page_size, table) else { continue };
+        let formats = system_relation_formats(file, page_size, table).ok_or("no computed system format")?;
+        let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
+        let source = sys_fid(file, page_size, table, "RDB$FIELD_SOURCE")?;
+        walk_rows(file, page_size, rel, descs, |v| {
+            if let Some(Value::Text(t)) = v.get(source) {
+                own.remove(t.trim_end());
+            }
+        });
+    }
+    let name = sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?;
+    if !own.is_empty() {
+        delete_catalog_rows(file, page_size, "RDB$FIELDS", move |v| own.iter().any(|d| text_eq(v.get(name), d)))?;
+    }
+    Ok(())
+}
+
 fn delete_catalog_rows(
     file: &mut crate::Image,
     page_size: usize,
@@ -14833,12 +14861,7 @@ pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> 
                 && !matches!(v.get(pp_pkg_f), Some(Value::Text(_)))
         })?;
     }
-    let fname_f = sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?;
-    for dom in domains {
-        delete_catalog_rows(file, page_size, "RDB$FIELDS", move |v| {
-            text_eq(v.get(fname_f), &dom)
-        })?;
-    }
+    delete_parameter_domains(file, page_size, &domains)?;
     if let Some(class) = class.filter(|_| !keeping()) {
         let cls_f = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
         delete_catalog_rows(file, page_size, "RDB$SECURITY_CLASSES", move |v| {
@@ -16259,7 +16282,7 @@ pub fn restore_carried_function(
 #[derive(Clone, Debug)]
 pub enum PackageMember {
     Procedure { name: String, ins: Vec<ProcParamDef>, outs: Vec<ProcParamDef> },
-    Function { name: String, args: Vec<FnArgDef> },
+    Function { name: String, args: Vec<FnArgDef>, deterministic: bool },
 }
 
 /// `CREATE PACKAGE <name> AS BEGIN <decls> END` - the header. Writes the
@@ -16328,8 +16351,8 @@ fn create_package_with_ids(
             PackageMember::Procedure { name, ins, outs } => {
                 create_procedure_with_id(file, page_size, name, ins, outs, false, "", &[], None, Some((&want, 0)), member_id(false, name), true)?;
             }
-            PackageMember::Function { name, args } => {
-                restore_carried_function(file, page_size, name, args, 0, false, "", &[], None, Some((&want, 0)), None, true, member_id(true, name))?;
+            PackageMember::Function { name, args, deterministic } => {
+                restore_carried_function(file, page_size, name, args, 0, *deterministic, "", &[], None, Some((&want, 0)), None, true, member_id(true, name))?;
             }
         }
     }
@@ -16429,10 +16452,7 @@ fn delete_package_member(file: &mut crate::Image, page_size: usize, is_proc: boo
         let (m, pk) = (member.to_string(), package.to_string());
         delete_catalog_rows(file, page_size, mrel, move |v| text_eq(v.get(nf), &m) && text_eq(v.get(pf), &pk))?;
     }
-    for d in domains {
-        let nf = sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?;
-        delete_catalog_rows(file, page_size, "RDB$FIELDS", move |v| text_eq(v.get(nf), &d))?;
-    }
+    delete_parameter_domains(file, page_size, &domains)?;
     Ok(())
 }
 
@@ -16786,10 +16806,7 @@ pub fn drop_package(file: &mut crate::Image, page_size: usize, name: &str) -> Re
     del_by_pkg(file, "RDB$FUNCTION_ARGUMENTS")?;
     del_by_pkg(file, "RDB$PROCEDURES")?;
     del_by_pkg(file, "RDB$FUNCTIONS")?;
-    for d in domains {
-        let nf = sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?;
-        delete_catalog_rows(file, page_size, "RDB$FIELDS", move |v| text_eq(v.get(nf), &d))?;
-    }
+    delete_parameter_domains(file, page_size, &domains)?;
     {
         let nf = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")?;
         let w = want.clone();
