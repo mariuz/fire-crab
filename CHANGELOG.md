@@ -7,7 +7,8 @@ file groups those increments by day and theme, newest first. A
 v0.1.0 (2026-12-16), which takes in every entry below its heading; v0.2.0
 (2026-12-17) takes in those between the two, v0.2.1 (2026-12-18) the fixes
 after it, v0.3.0 (2026-12-18) the session statements and crates.io, v0.4.0 (2026-12-19)
-privileges, v0.4.1 (2026-12-19) routines, and a fix for tables they damaged. The full per-increment record is the git
+privileges, v0.4.1 (2026-12-19) routines, and a fix for tables they damaged, v0.4.2
+(2026-12-19) a fix for queries that ended the server. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -16,6 +17,19 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.4.2 — 2026-12-19
+
+A fix release: the entry below. In every version before it, one query with a
+result too large for memory ends the server and every connection to it. Where
+it stands, measured on Firebird 6.0.0.2182:
+
+- **the differential sweep** (`qa/sweep.sh`): 612 gates, 29,670 checks the
+  same as the engine; the same 12 gates recorded red. One timed cell of
+  `concurrency` missed its time on both servers during the sweep; the gate
+  passed three times out of three run alone;
+- **the upstream suite** (`qa/upstream-qa.sh` over firebird-qa): 1034 of 2893
+  tests pass (35.7%) on the development box.
 
 ## 2026-12-19 — a running statement can be ended
 
