@@ -32,6 +32,13 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   EXECUTE BLOCK. The stored BLR is the engine's, byte for byte.
 - **A TRIGGER'S LOCALS HAVE THEIR TYPES** (Bug) in the DSQL compiler, and its
   own table is in the compiler's catalog whether or not the body names it.
+- **AN ERROR SAYS WHERE IT WAS RAISED** (Converted,
+  `qa/serve-real-debuginfo.sh`). RDB$DEBUG_INFO of a procedure, a function, a
+  packaged routine and every trigger is the engine's, byte for byte: an error
+  in a routine stored here ends in `-At procedure .. line: L, col: C`, on the
+  engine too when it opens the file. gbak carries a procedure's.
+- **AN INPUT PARAMETER MAY BE ASSIGNED** (Converted): `A = A + 1`, `INTO A`,
+  `RETURNING_VALUES A` in a stored routine.
 
 ## v0.4.0 — 2026-12-19
 

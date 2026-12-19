@@ -7268,6 +7268,11 @@ impl<'a> Exec<'a> {
                 };
                 let v = coerce_text(v, tslot.as_ref())?;
                 let v = coerce_temporal(v, tslot.as_ref())?;
+                // an input parameter is no longer what reads kept for later
+                // rows took it for ([stream_is_invariant])
+                if matches!(to, Target::Parameter(0, _) | Target::Parameter2(0, ..)) {
+                    self.forget_reads();
+                }
                 match to {
                     Target::Variable(n) => {
                         let slot = self
@@ -7522,6 +7527,18 @@ impl<'a> Exec<'a> {
                     return Err("a positioned write of a record already written unconverted".into());
                 }
                 self.stmt(write)?;
+                // the cursor stands on the record as written, what a BEFORE
+                // trigger changed in it included - and, erased, on none:
+                // its columns are NULL (measured)
+                let written = self
+                    .overlay
+                    .get(&rel)
+                    .and_then(|o| o.get(&recno))
+                    .cloned()
+                    .ok_or("a positioned write of a record this request stored unconverted")?;
+                if let Some(f) = self.frames.last_mut() {
+                    f.row = written.unwrap_or_else(|| std::sync::Arc::new(vec![Value::Null; f.row.len()]));
+                }
             }
             Stmt::Modify { relation, org, sets } => {
                 let (rel, recno, mut row) = self.row_to_write(relation, *org)?;

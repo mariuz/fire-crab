@@ -1485,11 +1485,158 @@ enum Tok {
     RBracket,
 }
 
+thread_local! {
+    /// where each token of the last [lex] starts, in characters
+    static TOK_AT: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// the client's own text of the routine compiled next ([set_source_text])
+    static SOURCE_TEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// the (line, column) of each token of the routine being compiled;
+    /// empty when no source map is asked for
+    static SRC_AT: std::cell::RefCell<Vec<Option<(u32, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// the source map's items so far, of the body being emitted
+    static DBG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// the token the statement being emitted starts at
+    static STMT_TOK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The text whose lines and columns the next routine's RDB$DEBUG_INFO
+/// counts, where that is not the compiled text: the statement as the
+/// client sent it, for a rewritten header or an INSERT given its column
+/// list; a package body as far as the member's end.
+pub fn set_source_text(text: Option<String>) {
+    SOURCE_TEXT.with(|s| *s.borrow_mut() = text);
+}
+
+/// The (line, column) of each token, both from 1, a column in bytes.
+fn token_lines(text: &str, at: &[usize]) -> Vec<(u32, u32)> {
+    let mut found = Vec::with_capacity(at.len());
+    let (mut line, mut col) = (1u32, 1u32);
+    let mut chars = text.chars().enumerate().peekable();
+    for &a in at {
+        while let Some((_, c)) = chars.next_if(|(i, _)| *i < a) {
+            if c == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += c.len_utf8() as u32;
+            }
+        }
+        found.push((line, col));
+    }
+    found
+}
+
+/// The compiled tokens' places in the client's text, matched from the END:
+/// the two differ in the header, and where a column list was added. None
+/// when they are not the same body.
+fn places_in_source(toks: &[Tok], raw: &str) -> Option<Vec<Option<(u32, u32)>>> {
+    let rt = lex(raw.trim_end().trim_end_matches(';'))?;
+    let rl = token_lines(raw, &TOK_AT.with(|t| t.borrow().clone()));
+    let body = toks.iter().position(|t| matches!(t, Tok::Ident(w) if w == "AS"))?;
+    let mut map = vec![None; toks.len()];
+    let mut j = rt.len();
+    for i in (0..toks.len()).rev() {
+        if j > 0 && toks[i] == rt[j - 1] {
+            j -= 1;
+            map[i] = Some(rl[j]);
+        } else if i >= body && !matches!(toks[i], Tok::LParen | Tok::RParen | Tok::Comma | Tok::Ident(_)) {
+            return None;
+        }
+    }
+    map[body].map(|_| map)
+}
+
+/// A source map is kept from here to [end_source], of these tokens (the
+/// last [lex]'s).
+fn begin_source(text: &str, toks: &[Tok]) {
+    let at = TOK_AT.with(|t| t.borrow().clone());
+    let map = SOURCE_TEXT
+        .with(|s| s.borrow().clone())
+        .and_then(|raw| places_in_source(toks, &raw))
+        .unwrap_or_else(|| token_lines(text, &at).into_iter().map(Some).collect());
+    SRC_AT.with(|s| *s.borrow_mut() = map);
+    DBG.with(|d| d.borrow_mut().clear());
+}
+
+/// The map kept since [begin_source], as RDB$DEBUG_INFO holds it.
+fn end_source() -> Vec<u8> {
+    SRC_AT.with(|s| s.borrow_mut().clear());
+    debug_blob(DBG.with(|d| std::mem::take(&mut *d.borrow_mut())))
+}
+
+/// `fb_dbg_version 2 <items> fb_dbg_end`.
+fn debug_blob(items: Vec<u8>) -> Vec<u8> {
+    let mut d = vec![1u8, 2];
+    d.extend(items);
+    d.push(255);
+    d
+}
+
+/// fb_dbg_map_src2blr: what is emitted next comes from token `tok`.
+fn dbg_src(out: &[u8], tok: usize) {
+    if let Some((line, col)) = SRC_AT.with(|s| s.borrow().get(tok).copied().flatten()) {
+        DBG.with(|d| {
+            let mut d = d.borrow_mut();
+            d.push(2);
+            for v in [line, col, out.len() as u32] {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+        });
+    }
+}
+
+/// ...from the statement being emitted: the second entry of a loop, after
+/// its label, and of a RETURN and a MERGE.
+fn dbg_again(out: &[u8]) {
+    dbg_src(out, STMT_TOK.with(|t| t.get()));
+}
+
+/// Any other item: its code and numbers, a counted name, what follows it.
+fn dbg_item(head: &[u8], name: &str, tail: &[u8]) {
+    if SRC_AT.with(|s| s.borrow().is_empty()) {
+        return;
+    }
+    DBG.with(|d| {
+        let mut d = d.borrow_mut();
+        d.extend_from_slice(head);
+        let name = &name.as_bytes()[..name.len().min(255)];
+        d.push(name.len() as u8);
+        d.extend_from_slice(name);
+        d.extend_from_slice(tail);
+    });
+}
+
+/// fb_dbg_map_varname (3), fb_dbg_map_curname (7).
+fn dbg_name(code: u8, number: usize, name: &str) {
+    let n = (number as u16).to_le_bytes();
+    dbg_item(&[code, n[0], n[1]], name, &[]);
+}
+
+/// fb_dbg_subproc (5) / fb_dbg_subfunc (6), the nested map whole.
+fn dbg_sub(sub: &SubDebug) {
+    let mut tail = (sub.map.len() as u32).to_le_bytes().to_vec();
+    tail.extend_from_slice(&sub.map);
+    dbg_item(&[if sub.func { 6 } else { 5 }], &sub.name, &tail);
+}
+
+/// A nested routine's part of the source map.
+#[derive(Clone)]
+struct SubDebug {
+    func: bool,
+    name: String,
+    /// its BEGIN's token: the place its declaration is given
+    begin: usize,
+    map: Vec<u8>,
+}
+
 fn lex(sql: &str) -> Option<Vec<Tok>> {
     let b: Vec<char> = sql.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
+    let (mut at, mut from): (Vec<usize>, usize) = (Vec::new(), 0);
     while i < b.len() {
+        at.resize(out.len(), from);
+        from = i;
         let c = b[i];
         if c.is_whitespace() {
             i += 1;
@@ -1736,6 +1883,8 @@ fn lex(sql: &str) -> Option<Vec<Tok>> {
             _ => return None, // outside this slice's lexicon
         }
     }
+    at.resize(out.len(), from);
+    TOK_AT.with(|t| *t.borrow_mut() = at);
     Some(out)
 }
 
@@ -1896,6 +2045,8 @@ struct P<'a> {
     /// the procedure's INPUT parameter names, in message-0 order;
     /// `:name` in an expression resolves against this
     in_params: Vec<String>,
+    /// those NOT NULL or typed by a domain
+    ruled_params: Vec<usize>,
     /// local variable names declared in a trigger body, in
     /// declaration order; a bare name resolves here FIRST
     local_vars: Vec<String>,
@@ -1960,6 +2111,8 @@ struct P<'a> {
     ctes: Vec<(String, usize, usize, bool)>,
     /// compiled subroutine declaration blobs, spliced in source order
     sub_decls: Vec<Vec<u8>>,
+    /// parallel: each one's source map
+    sub_debug: Vec<SubDebug>,
     /// DECLAREd sub-procedures in scope: (name, ins, outs)
     sub_procs: Vec<(String, usize, usize)>,
     /// DECLAREd sub-functions in scope: (name, args)
@@ -2035,6 +2188,7 @@ impl<'a> P<'a> {
             win_cap: None,
             win_found: Vec::new(),
             in_params: Vec::new(),
+            ruled_params: Vec::new(),
             local_vars: Vec::new(),
             var_dscs: Default::default(),
             no_bare: false,
@@ -2065,6 +2219,7 @@ impl<'a> P<'a> {
             host: None,
             ctes: Vec::new(),
             sub_decls: Vec::new(),
+            sub_debug: Vec::new(),
             sub_procs: Vec::new(),
             sub_funcs: Vec::new(),
         }
@@ -6830,10 +6985,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
             out.extend_from_slice(&(2 * i).to_le_bytes());
             out.extend_from_slice(&(2 * i + 1).to_le_bytes());
         }
-        Val::LocalVar(i) => {
-            out.push(blr::VARIABLE);
-            out.extend_from_slice(&i.to_le_bytes());
-        }
+        Val::LocalVar(i) => emit_target(out, i),
         Val::TrigAction => {
             out.push(blr::INTERNAL_INFO);
             emit_val(out, &Val::Int(6));
@@ -7864,6 +8016,7 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
+        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
@@ -7894,6 +8047,7 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
         host: None,
         ctes: Vec::new(),
         sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
@@ -7973,6 +8127,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
+        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
@@ -8003,6 +8158,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         host: None,
         ctes: Vec::new(),
         sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
@@ -8142,6 +8298,7 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
+        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
@@ -8172,6 +8329,7 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
         host: None,
         ctes: Vec::new(),
         sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
@@ -11273,8 +11431,7 @@ fn emit_returning(out: &mut Vec<u8>, ctx: u8, ret: &[(String, u16)]) {
         out.push(ctx);
         out.push(col.len() as u8);
         out.extend_from_slice(col.as_bytes());
-        out.push(blr::VARIABLE);
-        out.extend_from_slice(&vi.to_le_bytes());
+        emit_target(out, vi);
     }
     out.push(blr::END);
 }
@@ -11415,6 +11572,9 @@ pub fn compile_procedure(sql: &str) -> Option<Vec<u8>> {
 /// declaration needs to describe it.
 struct BodyOut {
     blob: Vec<u8>,
+    /// a nested body's source map, and its BEGIN's token
+    debug: Vec<u8>,
+    begin: usize,
     ins: Vec<(String, Dsc)>,
     /// parallel to `ins` / `outs`: a NUMERIC(p, s) / DECIMAL(p, s)
     /// declaration's (sub_type 1|2, precision p) - the catalog keeps
@@ -11726,6 +11886,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         }
     }
     p.in_params = inputs.iter().map(|(n, _)| n.clone()).collect();
+    p.ruled_params = in_types.iter().enumerate().filter(|(_, t)| t.checks()).map(|(i, _)| i).collect();
     p.var_dscs = inputs.iter().map(|(n, d)| (n.clone(), *d)).collect();
     // RETURNS: optional (name TYPE, ...) list for procedures - a
     // function takes ONE bare type, its return slot UNNAMED (probed:
@@ -11810,9 +11971,12 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         Sub(usize),
     }
     let mut decl_seq: Vec<DeclItem> = Vec::new();
+    // each declaration's DECLARE, for the source map
+    let mut decl_toks: Vec<usize> = Vec::new();
     while p.kw("DECLARE") {
         // DECLARE PROCEDURE / FUNCTION: a nested body compiled by
         // this same machinery into a counted blob
+        decl_toks.push(p.i - 1);
         if p.kw("PROCEDURE") {
             decl_seq.push(DeclItem::Sub(p.sub_decl(false)?));
             continue;
@@ -11858,6 +12022,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         }
         p.i += 1;
     }
+    let begin = p.i;
     if !p.kw("BEGIN") {
         return None;
     }
@@ -11883,6 +12048,16 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     // where local declares number from (see local_vars above)
     let var_base = n + if sub { inputs.len() } else { 0 };
     let mut out = vec![blr::VERSION5, blr::BEGIN];
+    // the source map (`DsqlCompilerScratch`): the parameters, then every
+    // variable, cursor and nested routine as it is declared, then each
+    // initialisation and statement. A nested body's is its own
+    let outer_dbg = DBG.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    for (i, (name, _)) in inputs.iter().enumerate() {
+        dbg_item(&[4, 0, i as u8, (i >> 8) as u8], name, &[]);
+    }
+    for (i, (name, _)) in params.iter().enumerate() {
+        dbg_item(&[4, 1, i as u8, (i >> 8) as u8], if func { "" } else { name }, &[]);
+    }
     if !inputs.is_empty() {
         // message 0: the inputs - dsc + null-flag short each, no EOF
         out.push(blr::MESSAGE);
@@ -11930,7 +12105,10 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     }
     // outputs then locals, ONE variable space, INTERLEAVED
     // declare/init per variable (probed procedure style)
-    for (vi, (_, d)) in params.iter().enumerate() {
+    for (vi, (name, d)) in params.iter().enumerate() {
+        if !func {
+            dbg_name(3, vi, name);
+        }
         out.push(blr::DECLARE);
         out.extend_from_slice(&(vi as u16).to_le_bytes());
         emit_decl(&mut out, *d, &out_types[vi]);
@@ -11952,23 +12130,32 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     // was really this grouping; a two-local probe settled it (the
     // outputs above DO interleave - a different rule for a
     // different slot kind)
-    for item in &decl_seq {
+    // (the locals come after whatever else the variable names hold)
+    let local_names = p.local_vars.len() - locals.len();
+    for (item, tok) in decl_seq.iter().zip(&decl_toks) {
         match item {
             DeclItem::Var(li) => {
                 let vi = var_base + li;
+                dbg_name(3, vi, &p.local_vars[local_names + li]);
                 out.push(blr::DECLARE);
                 out.extend_from_slice(&(vi as u16).to_le_bytes());
                 emit_decl(&mut out, locals[*li].0, &local_types[*li]);
             }
             DeclItem::Cur(ci) => {
+                dbg_src(&out, *tok);
+                dbg_name(7, *ci, &p.cursor_decls[*ci].name);
                 emit_cursor_decl(&mut out, &p.cursor_decls[*ci]);
             }
             DeclItem::Sub(si) => {
+                dbg_src(&out, p.sub_debug[*si].begin);
+                dbg_sub(&p.sub_debug[*si]);
                 out.extend_from_slice(&p.sub_decls[*si]);
             }
         }
     }
-    for (li, (_, init)) in locals.iter().enumerate() {
+    let var_toks = decl_seq.iter().zip(&decl_toks).filter(|(d, _)| matches!(d, DeclItem::Var(_)));
+    for ((li, (_, init)), (_, tok)) in locals.iter().enumerate().zip(var_toks) {
+        dbg_src(&out, *tok);
         if init.is_none() && local_types[li].checks() {
             out.push(184); // blr_init_variable
             out.extend_from_slice(&((var_base + li) as u16).to_le_bytes());
@@ -11989,6 +12176,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     }
     out.push(blr::LABEL);
     out.push(0);
+    dbg_src(&out, begin);
     // measured (2182): `AS BEGIN <s> WHEN ANY DO <h> END` is the label
     // over blr_block / blr_begin <s> blr_end / the handlers / blr_end -
     // the handled block in the plain begin's place
@@ -12021,7 +12209,12 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     }
     out.push(blr::END);
     out.push(blr::EOC);
+    let items = DBG.with(|d| std::mem::replace(&mut *d.borrow_mut(), outer_dbg));
+    // (a nested body's is whole; the outermost's is read by [end_source])
+    let debug = if sub { debug_blob(items) } else { DBG.with(|d| *d.borrow_mut() = items); Vec::new() };
     Some(BodyOut {
+        debug,
+        begin,
         blob: out,
         ins: inputs,
         in_defaults,
@@ -12104,6 +12297,8 @@ fn emit_send_ret(out: &mut Vec<u8>) {
 
 /// A trigger-body statement.
 enum TrigStmt {
+    /// a statement and the token it starts at ([begin_source])
+    At(usize, Box<TrigStmt>),
     /// `NEW.col = <value>;` - blr_assignment(value, field). Only NEW
     /// fields are writable (the engine rejects OLD targets, and NEW
     /// in AFTER triggers - catalog-time errors, not BLR shapes)
@@ -12569,7 +12764,24 @@ thread_local! {
 /// what a handler undoes: without it the rows an UPDATE changed before
 /// it failed STAY changed (measured through `live.request`: the engine
 /// ran this compiler's unwrapped BLR to another sum than its own).
+/// In a target's slot: the input parameter of that number, not the variable.
+const PARAM_SLOT: u16 = 0x8000;
+
+/// What an assignment writes ([P::target]).
+fn emit_target(out: &mut Vec<u8>, slot: &u16) {
+    if slot & PARAM_SLOT != 0 {
+        return emit_val(out, &Val::InParam(slot & !PARAM_SLOT));
+    }
+    out.push(blr::VARIABLE);
+    out.extend_from_slice(&slot.to_le_bytes());
+}
+
 fn emit_trig_stmt(out: &mut Vec<u8>, st: &TrigStmt) {
+    if let TrigStmt::At(tok, st) = st {
+        dbg_src(out, *tok);
+        STMT_TOK.with(|t| t.set(*tok));
+        return emit_trig_stmt(out, st);
+    }
     let enclosed = ERROR_HANDLERS.with(|d| d.get()) > 0
         && matches!(
             st,
@@ -12609,6 +12821,7 @@ fn emit_trig_stmt(out: &mut Vec<u8>, st: &TrigStmt) {
 
 fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
     match st {
+        TrigStmt::At(..) => emit_trig_stmt(out, st),
         TrigStmt::Assign(src, target) => {
             out.push(blr::ASSIGNMENT);
             emit_val(out, src);
@@ -12706,8 +12919,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             }
             out.extend_from_slice(&(outs.len() as u16).to_le_bytes());
             for vi in outs {
-                out.push(blr::VARIABLE);
-                out.extend_from_slice(&vi.to_le_bytes());
+                emit_target(out, vi);
             }
         }
         TrigStmt::ExceptionRaise(name, message) => {
@@ -12854,8 +13066,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             for (src, vi) in assigns {
                 out.push(blr::ASSIGNMENT);
                 emit_val(out, src);
-                out.push(blr::VARIABLE);
-                out.extend_from_slice(&vi.to_le_bytes());
+                emit_target(out, vi);
             }
             out.push(blr::END);
         }
@@ -12872,8 +13083,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             for (src, vi) in assigns {
                 out.push(blr::ASSIGNMENT);
                 emit_val(out, src);
-                out.push(blr::VARIABLE);
-                out.extend_from_slice(&vi.to_le_bytes());
+                emit_target(out, vi);
             }
             out.push(blr::END);
         }
@@ -12883,6 +13093,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
         }
         TrigStmt::Return(v) => {
             out.push(blr::BEGIN);
+            dbg_again(out);
             out.push(blr::ASSIGNMENT);
             emit_val(out, v);
             out.push(blr::VARIABLE);
@@ -12904,8 +13115,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             }
             out.extend_from_slice(&(outs.len() as u16).to_le_bytes());
             for vi in outs {
-                out.push(blr::VARIABLE);
-                out.extend_from_slice(&vi.to_le_bytes());
+                emit_target(out, vi);
             }
         }
         TrigStmt::SubCall(name, ins, outs) => {
@@ -12927,8 +13137,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 out.push(5); // output variables
                 out.extend_from_slice(&(outs.len() as u16).to_le_bytes());
                 for vi in outs {
-                    out.push(blr::VARIABLE);
-                    out.extend_from_slice(&vi.to_le_bytes());
+                    emit_target(out, vi);
                 }
             }
             out.push(blr::END);
@@ -12949,8 +13158,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 None => out.push(1),
             }
             for vi in vars {
-                out.push(blr::VARIABLE);
-                out.extend_from_slice(&vi.to_le_bytes());
+                emit_target(out, vi);
             }
         }
         TrigStmt::ExecStmtFull {
@@ -13009,8 +13217,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             if !vars.is_empty() {
                 out.push(13); // blr_exec_stmt_out_params
                 for vi in vars {
-                    out.push(blr::VARIABLE);
-                    out.extend_from_slice(&vi.to_le_bytes());
+                    emit_target(out, vi);
                 }
             }
             out.push(blr::END);
@@ -13058,6 +13265,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             matched,
             notmatched,
         } => {
+            dbg_again(out);
             // one probed sentence: for(marks(1, MERGE|FOR_UPDATE),
             // rse(join2(source, target, [left], ON), [branch-union
             // boolean]), if(<matched test>, ...)). Branch chains and
@@ -13313,6 +13521,10 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 Some(l) => {
                     out.push(blr::LABEL);
                     out.push(l);
+                    dbg_again(out);
+                    if let Some(name) = &f.cursor {
+                        dbg_item(&[&[8u8][..], &(out.len() as u32).to_le_bytes()].concat(), name, &[]);
+                    }
                     out.push(blr::FOR);
                 }
                 None => {
@@ -13653,8 +13865,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                     out.push(f.ctx);
                 }
                 emit_val(out, v);
-                out.push(blr::VARIABLE);
-                out.extend_from_slice(&vi.to_le_bytes());
+                emit_target(out, vi);
             }
             if let Some(d) = &f.do_stmt {
                 emit_trig_stmt(out, d);
@@ -13664,6 +13875,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
         TrigStmt::ForRange { label, var, from, to, by, down, body } => {
             out.push(blr::LABEL);
             out.push(*label);
+            dbg_again(out);
             out.push(blr::FOR_RANGE);
             out.push(1);
             emit_val(out, &Val::LocalVar(*var));
@@ -13687,6 +13899,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             out.push(*label);
             out.push(blr::LOOP);
             out.push(blr::BEGIN);
+            dbg_again(out);
             out.push(blr::IF);
             emit_bool(out, cond);
             emit_trig_stmt(out, body);
@@ -15476,9 +15689,9 @@ impl<'a> P<'a> {
                 let Some(Tok::Ident(name)) = self.t.get(self.i) else {
                     return None;
                 };
-                let vi = self.local_vars.iter().position(|n| n == name)?;
+                let vi = self.target(name)?;
                 self.i += 1;
-                into.push(vi as u16);
+                into.push(vi);
                 if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                     self.i += 1;
                 } else {
@@ -16072,7 +16285,7 @@ impl<'a> P<'a> {
             let Some(Tok::Ident(v)) = self.t.get(self.i) else {
                 return None;
             };
-            let vi = self.local_vars.iter().position(|n| n == v)? as u16;
+            let vi = self.target(v)?;
             self.i += 1;
             out.push((c, vi));
             if matches!(self.t.get(self.i), Some(Tok::Comma)) {
@@ -16172,6 +16385,7 @@ impl<'a> P<'a> {
         blob.extend_from_slice(&bo.blob);
         let idx = self.sub_decls.len();
         self.sub_decls.push(blob);
+        self.sub_debug.push(SubDebug { func, name: name.clone(), begin: bo.begin, map: bo.debug });
         if func {
             self.sub_funcs.push((name, bo.ins.len()));
         } else {
@@ -18595,7 +18809,7 @@ impl<'a> P<'a> {
             let Some(Tok::Ident(vn)) = self.t.get(self.i) else {
                 return None;
             };
-            let vi = self.local_vars.iter().position(|n| n == vn)? as u16;
+            let vi = self.target(vn)?;
             into.push(vi);
             self.i += 1;
             if matches!(self.t.get(self.i), Some(Tok::Comma)) {
@@ -18955,7 +19169,26 @@ impl<'a> P<'a> {
         Some(l)
     }
 
+    /// The slot a body may assign `name` through: a local or output variable,
+    /// or an input parameter ([PARAM_SLOT]). A parameter with a rule of its
+    /// own - NOT NULL, a domain's - is refused: the executor has none for a
+    /// message's slot.
+    fn target(&self, name: &str) -> Option<u16> {
+        if let Some(i) = self.local_vars.iter().position(|n| n == name) {
+            return Some(i as u16);
+        }
+        let i = self.in_params.iter().position(|n| n == name)?;
+        (!self.ruled_params.contains(&i)).then_some(PARAM_SLOT | i as u16)
+    }
+
+    /// One statement, with its place when a source map is kept.
     fn trig_stmt(&mut self) -> Option<TrigStmt> {
+        let at = self.i;
+        let st = self.trig_stmt_at()?;
+        Some(if SRC_AT.with(|s| s.borrow().is_empty()) { st } else { TrigStmt::At(at, Box::new(st)) })
+    }
+
+    fn trig_stmt_at(&mut self) -> Option<TrigStmt> {
         note_stmt(self.t, self.i);
         // an optional loop label: `<name>: <WHILE|FOR ...>`
         if let (Some(Tok::Ident(x)), Some(Tok::Colon)) = (self.t.get(self.i), self.t.get(self.i + 1)) {
@@ -19107,7 +19340,7 @@ impl<'a> P<'a> {
                         return None;
                     };
                     let vi =
-                        self.local_vars.iter().position(|n| n == v)? as u16;
+                        self.target(v)?;
                     vars.push(vi);
                     self.i += 1;
                     if matches!(self.t.get(self.i), Some(Tok::Comma)) {
@@ -19209,11 +19442,7 @@ impl<'a> P<'a> {
                         let Some(Tok::Ident(v)) = self.t.get(self.i) else {
                             return None;
                         };
-                        let vi = self
-                            .local_vars
-                            .iter()
-                            .position(|n| n == v)?
-                            as u16;
+                        let vi = self.target(v)?;
                         vars.push(vi);
                         self.i += 1;
                         if matches!(self.t.get(self.i), Some(Tok::Comma)) {
@@ -19317,8 +19546,7 @@ impl<'a> P<'a> {
                     let Some(Tok::Ident(v)) = self.t.get(self.i) else {
                         return None;
                     };
-                    let vi = self.local_vars.iter().position(|n| n == v)?;
-                    outs.push(vi as u16);
+                    outs.push(self.target(v)?);
                     self.i += 1;
                     if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                         self.i += 1;
@@ -19522,7 +19750,7 @@ impl<'a> P<'a> {
                 let Some(Tok::Ident(v)) = self.t.get(self.i) else {
                     return None;
                 };
-                let vi = self.local_vars.iter().position(|n| n == v)? as u16;
+                let vi = self.target(v)?;
                 vars.push(vi);
                 self.i += 1;
                 if matches!(self.t.get(self.i), Some(Tok::Comma)) {
@@ -19596,7 +19824,7 @@ impl<'a> P<'a> {
         }
         // <var> = <value>; - a local-variable assignment
         if let Some(Tok::Ident(name)) = self.t.get(self.i) {
-            if let Some(vi) = self.local_vars.iter().position(|n| n == name) {
+            if let Some(vi) = self.target(name) {
                 if matches!(self.t.get(self.i + 1), Some(Tok::Cmp(CmpOp::Eql))) {
                     self.i += 2;
                     let src = self.val()?;
@@ -19604,7 +19832,7 @@ impl<'a> P<'a> {
                         return None;
                     }
                     self.i += 1;
-                    return Some(TrigStmt::Assign(src, Val::LocalVar(vi as u16)));
+                    return Some(TrigStmt::Assign(src, Val::LocalVar(vi)));
                 }
             }
         }
@@ -20494,6 +20722,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
+        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
@@ -20524,6 +20753,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         host: None,
         ctes: Vec::new(),
         sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
@@ -20591,6 +20821,7 @@ pub fn compile_computed(sql: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
+        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
@@ -20621,6 +20852,7 @@ pub fn compile_computed(sql: &str) -> Option<Vec<u8>> {
         host: None,
         ctes: Vec::new(),
         sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
@@ -20675,6 +20907,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
+        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
@@ -20705,6 +20938,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         host: None,
         ctes: Vec::new(),
         sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
@@ -20779,6 +21013,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
+        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
@@ -20809,6 +21044,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         host: None,
         ctes: Vec::new(),
         sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
@@ -21075,6 +21311,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
+        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
@@ -21105,6 +21342,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         host: None,
         ctes: Vec::new(),
         sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
@@ -21181,16 +21419,26 @@ thread_local! {
     /// the relation the trigger being compiled is FOR - what types its
     /// OLD and NEW ([P::range_exact])
     static TRIG_REL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// the last trigger's source map
+    static TRIG_DEBUG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RDB$DEBUG_INFO of the trigger compiled last on this thread.
+pub fn trigger_debug() -> Vec<u8> {
+    TRIG_DEBUG.with(|t| std::mem::take(&mut *t.borrow_mut()))
 }
 
 fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
     let r = compile_trigger_rows_inner(sql, row);
     TRIG_REL.with(|t| *t.borrow_mut() = None);
+    let debug = end_source();
+    TRIG_DEBUG.with(|t| *t.borrow_mut() = debug);
     r
 }
 
 fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
     let toks = lex(sql.trim().trim_end_matches(';'))?;
+    begin_source(sql.trim().trim_end_matches(';'), &toks);
     let mut p = P {
         t: &toks,
         i: 0,
@@ -21220,6 +21468,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
+        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
@@ -21250,6 +21499,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         host: None,
         ctes: Vec::new(),
         sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
         sub_procs: Vec::new(),
         sub_funcs: Vec::new(),
     };
@@ -21310,9 +21560,11 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         Sub(usize),
     }
     let mut decl_seq: Vec<TDecl> = Vec::new();
+    let mut decl_toks: Vec<usize> = Vec::new();
     // how each local's type was written ([DeclType]), parallel to `declares`
     let mut decl_types: Vec<DeclType> = Vec::new();
     while p.kw("DECLARE") {
+        decl_toks.push(p.i - 1);
         // subroutines declare in trigger bodies too - the same
         // grouped-declare slots cursors take (probed)
         if p.kw("PROCEDURE") {
@@ -21365,6 +21617,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         }
         p.i += 1;
     }
+    let begin = p.i;
     if !p.kw("BEGIN") {
         return None;
     }
@@ -21385,18 +21638,29 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
     // their source slots among them), THEN all init assignments -
     // unlike procedures, which interleave declare/init per variable
     // (both probed; read the bytes, not the symmetry)
-    for d in &decl_seq {
+    for (d, tok) in decl_seq.iter().zip(&decl_toks) {
         match d {
             TDecl::Var(vi) => {
+                dbg_name(3, *vi, &p.local_vars[*vi]);
                 out.push(blr::DECLARE);
                 out.extend_from_slice(&(*vi as u16).to_le_bytes());
                 emit_decl(&mut out, declares[*vi].0, &decl_types[*vi]);
             }
-            TDecl::Cur(ci) => emit_cursor_decl(&mut out, &p.cursor_decls[*ci]),
-            TDecl::Sub(si) => out.extend_from_slice(&p.sub_decls[*si]),
+            TDecl::Cur(ci) => {
+                dbg_src(&out, *tok);
+                dbg_name(7, *ci, &p.cursor_decls[*ci].name);
+                emit_cursor_decl(&mut out, &p.cursor_decls[*ci])
+            }
+            TDecl::Sub(si) => {
+                dbg_src(&out, p.sub_debug[*si].begin);
+                dbg_sub(&p.sub_debug[*si]);
+                out.extend_from_slice(&p.sub_decls[*si])
+            }
         }
     }
-    for (vi, (_, init)) in declares.iter().enumerate() {
+    let var_toks = decl_seq.iter().zip(&decl_toks).filter(|(d, _)| matches!(d, TDecl::Var(_)));
+    for ((vi, (_, init)), (_, tok)) in declares.iter().enumerate().zip(var_toks) {
+        dbg_src(&out, *tok);
         if init.is_none() && decl_types[vi].checks() {
             out.push(184); // blr_init_variable ([body_compile])
             out.extend_from_slice(&(vi as u16).to_le_bytes());
@@ -21411,6 +21675,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         out.extend_from_slice(&(vi as u16).to_le_bytes());
     }
     out.extend_from_slice(&[blr::LABEL, 0]);
+    dbg_src(&out, begin);
     if !top_handlers.is_empty() {
         // the handled block in the plain begin's place ([body_compile])
         emit_trig_stmt(&mut out, &TrigStmt::HandledBlock(stmts, top_handlers));
@@ -21544,6 +21809,8 @@ fn dsc_to_meta(name: &str, d: &Dsc) -> ProcParamMeta {
 pub struct ProcCompiled {
     pub name: String,
     pub blob: Vec<u8>,
+    /// RDB$DEBUG_INFO: where each statement stands in the source
+    pub debug: Vec<u8>,
     pub ins: Vec<ProcParamMeta>,
     pub outs: Vec<ProcParamMeta>,
     pub selectable: bool,
@@ -21612,6 +21879,9 @@ fn compile_routine_full(
 ) -> Option<ProcCompiled> {
     STMT_MARK.with(|m| *m.borrow_mut() = (0, String::new()));
     let r = compile_routine_full_inner(sql, is_function, pkg, plain_funcs);
+    if r.is_none() {
+        end_source();
+    }
     if r.is_none() && stmt_trace() {
         eprintln!("[dsql] routine refused; the last statement begun: {}", last_stop());
     }
@@ -21626,6 +21896,7 @@ fn compile_routine_full_inner(
 ) -> Option<ProcCompiled> {
     let trimmed = sql.trim().trim_end_matches(';');
     let toks = lex(trimmed)?;
+    begin_source(trimmed, &toks);
     let mut p = P::fresh(&toks);
     if let Some((pkn, mems)) = pkg {
         // a PACKAGE BODY member: sibling members resolve unqualified
@@ -21648,6 +21919,7 @@ fn compile_routine_full_inner(
         _ => return None,
     };
     let bo = body_compile(&mut p, is_function, false)?;
+    let debug = end_source();
     // the stored source is the text from AS onward, first non-space:
     // exactly what the load-by-source interpreter expects
     let up = trimmed.to_ascii_uppercase();
@@ -21670,6 +21942,7 @@ fn compile_routine_full_inner(
     Some(ProcCompiled {
         name,
         blob: bo.blob,
+        debug,
         ins: bo
             .ins
             .iter()

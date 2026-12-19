@@ -140,8 +140,7 @@ Every line below was re-measured against the reference engine on
      key; forward and multi-member recursive CTE shapes, a quoted CTE name;
      `TSTZ + n`; `LOCALTIME(n)`; a generator under IIF / CASE / AND-OR;
      `NEXT VALUE FOR` in PSQL; an impure call in DML.
-   - `RDB$DEBUG_INFO` for routines, so errors carry line and column; and
-     the bare `42000 Dynamic SQL Error` where the engine names the cause
+   - The bare `42000 Dynamic SQL Error` where the engine names the cause
      (-206, HY000, 23000 - see the message list).
    - Closed since the last plan: `OVERLAY`, `BIT_LENGTH`, `ASCII_CHAR`,
      `CAST AS BOOLEAN` (the engine refuses it too), `ROWS` / `ORDER BY` on
@@ -354,8 +353,6 @@ struck in the ledger's closing section.
 - **[live]** BOOLEAN compared with a blob: the 22018 text names "BLOB" on the engine, the content here. *Today:* `SELECT ID FROM BB WHERE TRUE = B` (and `B = TRUE`): engine `conversion error from string "BLOB"`; fire-crab `conversion error from string "abc"`. `ledger:TODO`
 - **[narrowed]** a `?` compared with a blob refuses at prepare (unmeasured). *Today:* `SELECT ID FROM BB WHERE B = ?` / `? = B` bound 'abc': fire-crab no longer refuses - it answers ID 1; the ENGINE side fails in node-firebird with gds 335544384 "Internal error" (the `?` is presumably described as a BLOB there, text here). `B LIKE ?` agrees (ID 1). The describe difference was not measured further. `ledger:TODO`
 - **[live]** `SET PLAN ON` prints no PLAN lines. *Today:* `SET PLAN ON; SELECT ID FROM TI WHERE ID = 3;` engine prints `PLAN ("PUBLIC"."TI" INDEX ("PUBLIC"."RDB$PRIMARY1"))`; fire-crab prints only the row. `ledger:TODO`
-- **[live]** CREATE PROCEDURE / FUNCTION stores no RDB$DEBUG_INFO. *Today:* `SELECT OCTET_LENGTH(RDB$DEBUG_INFO) ..` after creating PE / FN2 through each server: engine 48 / 53; fire-crab NULL / NULL. `ledger:TODO`
-- **[live]** a dsql-compiled trigger stores an empty RDB$DEBUG_INFO; a procedure made here raises without the `At procedure .. line, col` item. *Today:* trigger TG1 `OCTET_LENGTH(RDB$DEBUG_INFO)`: engine 29, fire-crab 0. `EXECUTE PROCEDURE PE(1)` (PE made by each server): engine ends `-At procedure "PUBLIC"."PE" line: 4, col: 5`; fire-crab stops at `-boom`. (An ENGINE-made PE run here does print the line.) `ledger:TODO`
 - **[narrowed]** EXECUTE BLOCK duplicate output name lacks the engine's -637; an error column after a non-ASCII literal is 2 past the engine's. *Today:* `EXECUTE BLOCK RETURNS (R INT, R INT) AS ..`: engine -637 `duplicate specification of "R" - not supported`, fire-crab bare 42000 (survives). `.. BEGIN C = 'é'; R = 1 / 0; ..` under -ch UTF8: `At block line: 1, col: 72` on both (agrees now). `ledger:TODO`
 - **[live]** an exception raised in a procedure lacks the `At procedure "PUBLIC"."HIRE" line: L, col: C` line. *Today:* for a procedure CREATED through fire-crab: engine `-At procedure "PUBLIC"."PE" line: 4, col: 5`, fire-crab nothing after `-boom` (no debug info stored, see 301). For an engine-created procedure the line is printed identically - so only fire-crab-compiled routines are affected. `ledger:TODO`
 - **[narrowed]** Assorted statements (`ON DELETE RESTRICT`, `UPDATE ... ORDER BY/ROWS`, trigger with `ACTIVE`, `NUMERIC(9,2) DEFAULT 3.25`, `DEFAULT (3+4)`, DDL parse rejections) answer a bare `Dynamic SQL Error`. *Today:* Now agree: `UPDATE TU SET V=9 ORDER BY ID ROWS 1`, `NUMERIC(9,2) DEFAULT 3.25`, `CREATE TRIGGER ... ACTIVE BEFORE INSERT`. Still bare `Dynamic SQL Error` on fire-crab vs engine `-104 Token unknown - line/col`: `ON DELETE RESTRICT`, `DEFAULT (3+4)`, `(A INTEGER,, B INTEGER)`, `(A INTEGER FOO)`, `ALTER TABLE TU ADD`. `ledger:7098`

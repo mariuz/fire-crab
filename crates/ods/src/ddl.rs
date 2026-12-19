@@ -14888,9 +14888,10 @@ pub fn create_procedure(
     selectable: bool,
     source: &str,
     blr: &[u8],
+    debug: Option<&[u8]>,
     package: Option<(&str, i64)>,
 ) -> Result<(), String> {
-    create_procedure_with_id(file, page_size, name, ins, outs, selectable, source, blr, package, None, false)
+    create_procedure_with_id(file, page_size, name, ins, outs, selectable, source, blr, debug, package, None, false)
 }
 
 /// [create_procedure] keeping a given RDB$PROCEDURE_ID - what ALTER
@@ -14904,6 +14905,7 @@ pub fn create_procedure_with_id(
     selectable: bool,
     source: &str,
     blr: &[u8],
+    debug: Option<&[u8]>,
     package: Option<(&str, i64)>,
     keep_id: Option<i64>,
     declaration: bool,
@@ -14991,6 +14993,10 @@ pub fn create_procedure_with_id(
         pvals.push(("RDB$PROCEDURE_BLR", SysVal::B(blob_id_bytes(prel, blr_blob))));
         pvals.push(("RDB$PROCEDURE_TYPE", SysVal::I(if selectable { 1 } else { 2 })));
         pvals.push(("RDB$VALID_BLR", SysVal::I(1)));
+        if let Some(d) = debug.filter(|d| !d.is_empty()) {
+            let dbg_blob = dml::insert_blob(file, page_size, prel, &[d.to_vec()], 9)?;
+            pvals.push(("RDB$DEBUG_INFO", SysVal::B(blob_id_bytes(prel, dbg_blob))));
+        }
         // a PACKAGED member holds no source of its own (its text lives in
         // the package body source); a standalone procedure carries it.
         if package.is_none() {
@@ -16263,7 +16269,7 @@ fn create_package_with_ids(
     for m in members {
         match m {
             PackageMember::Procedure { name, ins, outs } => {
-                create_procedure_with_id(file, page_size, name, ins, outs, false, "", &[], Some((&want, 0)), member_id(false, name), true)?;
+                create_procedure_with_id(file, page_size, name, ins, outs, false, "", &[], None, Some((&want, 0)), member_id(false, name), true)?;
             }
             PackageMember::Function { name, args } => {
                 restore_carried_function(file, page_size, name, args, 0, false, "", &[], None, Some((&want, 0)), None, true, member_id(true, name))?;
@@ -16276,8 +16282,8 @@ fn create_package_with_ids(
 /// A member of a package BODY (a full implementation, with compiled blr).
 #[derive(Clone, Debug)]
 pub enum PackageBodyMember {
-    Procedure { name: String, ins: Vec<ProcParamDef>, outs: Vec<ProcParamDef>, selectable: bool, blr: Vec<u8> },
-    Function { name: String, args: Vec<FnArgDef>, deterministic: bool, blr: Vec<u8> },
+    Procedure { name: String, ins: Vec<ProcParamDef>, outs: Vec<ProcParamDef>, selectable: bool, blr: Vec<u8>, debug: Vec<u8> },
+    Function { name: String, args: Vec<FnArgDef>, deterministic: bool, blr: Vec<u8>, debug: Vec<u8> },
 }
 
 /// The RDB$FUNCTION_ID of a PLAIN (non-packaged) function - matched on
@@ -16508,7 +16514,7 @@ pub fn create_package_body(
     let comments = package_members(file, page_size, &want);
     for m in members {
         match m {
-            PackageBodyMember::Procedure { name, ins, outs, selectable, blr } => {
+            PackageBodyMember::Procedure { name, ins, outs, selectable, blr, debug } => {
                 let id = procedure_id_in_package(file, page_size, name, &want).ok_or_else(|| format!("member {} not declared in the header", name))?;
                 // carry the header declaration's input defaults onto the
                 // re-written parameter rows (the body has none - guarded
@@ -16523,9 +16529,9 @@ pub fn create_package_body(
                     }
                 }
                 delete_package_member(file, page_size, true, name, &want)?;
-                create_procedure_with_id(file, page_size, name, &ins, outs, *selectable, "", blr, Some((&want, 0)), Some(id), false)?;
+                create_procedure_with_id(file, page_size, name, &ins, outs, *selectable, "", blr, Some(debug), Some((&want, 0)), Some(id), false)?;
             }
-            PackageBodyMember::Function { name, args, deterministic, blr } => {
+            PackageBodyMember::Function { name, args, deterministic, blr, debug } => {
                 let id = function_id(file, page_size, name, &want).ok_or_else(|| format!("member {} not declared in the header", name))?;
                 let carried = carried_member_defaults(file, page_size, false, name, &want);
                 let mut args = args.clone();
@@ -16539,7 +16545,7 @@ pub fn create_package_body(
                     }
                 }
                 delete_package_member(file, page_size, false, name, &want)?;
-                restore_carried_function(file, page_size, name, &args, 0, *deterministic, "", blr, None, Some((&want, 0)), None, false, Some(id))?;
+                restore_carried_function(file, page_size, name, &args, 0, *deterministic, "", blr, Some(debug), Some((&want, 0)), None, false, Some(id))?;
             }
         }
     }

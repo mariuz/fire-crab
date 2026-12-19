@@ -90,7 +90,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       the engine's own refusals carry its reasons since 2026-12-17, `qa/serve-real-retype.sh`); CTE shapes; scalar subqueries over non-exact types; the refused DDL list.
 - [ ] **P2** `SET PLAN ON` / `SET EXPLAIN ON` print a plan for a single-table statement only (2026-12-16,
       `qa/serve-real-planline.sh`); joins, aggregates, views and the Sort node are left.
-- [ ] **P2** `RDB$DEBUG_INFO` for routines; the bare `42000` messages (list in the roadmap).
+- [ ] **P2** The bare `42000` messages (list in the roadmap).
 - [ ] **P2** Services: `action_db_stats` answers a malformed status vector (new); a restore of a backup holding a
       quoted lower-case domain fails (new); REPAIR / VALIDATE / PROPERTIES / users / trace / log.
 - [ ] **P2** MON$: system attachments, IO / record / memory statistics.
@@ -165,11 +165,14 @@ tests that met one:
 - [ ] `core_6489_test.py` was listed as a death by CI's v0.2.0 run and does not die on the development box;
       `core_5658_test.py` died in an earlier run and not in that one. An UPDATE / DELETE over wide rows is 7 KB a row (144 MB for
       20,000 `VARCHAR(32000)` rows). `gh_8665` adds 320 MB that stays.
-- [ ] THE COMPILER KEEPS NO SOURCE MAP: a routine created through this server stores no RDB$DEBUG_INFO, so
-      an error raised inside it arrives without the engine's `-At procedure .. line: N, col: M` (16 tests of
-      the routine subset miss such a line, 6 of them differ in nothing else), and a compile error cannot
-      say `At line N, column M` (a bare variable in VALUES is refused generically, not as -206). Needs
-      token positions in `crates/dsql`'s lexer and a (position, BLR offset) entry per statement.
+- [ ] `gbak -b host:db` (gbak's own requests, not `-se`) fails at its first one: `gds_$compile_request failed`
+      (measured 2026-12-19, v0.4.0 the same); `-se host:service_mgr` works.
+- [ ] THE SOURCE MAP (2026-12-19, `qa/serve-real-debuginfo.sh`), what is left: the entry the engine adds for a
+      subquery in an expression (`SubQueryNode`, `RseBoolNode`); a compile error still cannot say `At line N,
+      column M` (a bare variable in VALUES is refused generically, not as -206), though the compiler now has
+      its tokens' places.
+- [ ] A PARAMETER THAT IS NOT NULL or typed by a domain cannot be assigned in a stored routine: the executor has no
+      rule for a message's slot (the engine: `validation error for variable "A"`).
 - [ ] CREATE DOMAIN, what still refuses: (a `DATE '..'` literal in a CHECK's BETWEEN, `char varying` with
       no length, DECFLOAT and INT128 defaults past INT64 all answer since 2026-12-17,
       `qa/serve-real-unsized.sh`). (COMMENT ON PACKAGE answers since 2026-12-17, `qa/serve-real-catalognotes.sh`.) CREATE COLLATION `FROM EXTERNAL`

@@ -1717,6 +1717,9 @@ pub fn write_backup_verbose(
         if let Some(v) = pr.valid_blr {
             r = r.int(12, v);
         }
+        if let Some(d) = &pr.debug {
+            r = r.blob(13, d);
+        }
         if let Some((_, pv)) = &pr.package {
             r = r.int(17, *pv as i32);
         }
@@ -2878,6 +2881,8 @@ struct UProc {
     /// NUL-terminated, the file's own convention
     source: Vec<u8>,
     blr: Vec<u8>,
+    /// RDB$DEBUG_INFO, the source map
+    debug: Option<Vec<u8>>,
     /// RDB$PROCEDURE_TYPE: 1 = selectable, 2 = executable
     ptype: i32,
     valid_blr: Option<i32>,
@@ -3234,6 +3239,7 @@ fn read_procedures(
             name,
             source,
             blr,
+            debug: blob(r, at("RDB$DEBUG_INFO")),
             package,
             params,
         });
@@ -4245,6 +4251,8 @@ pub struct RProc {
     pub outputs: i32,
     pub source: Vec<u8>,
     pub blr: Vec<u8>,
+    /// RDB$DEBUG_INFO, the source map
+    pub debug: Option<Vec<u8>>,
     /// 1 = selectable, 2 = executable
     pub ptype: i32,
     pub params: Vec<RProcParam>,
@@ -5045,6 +5053,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                     outputs: 0,
                     source: Vec::new(),
                     blr: Vec::new(),
+                    debug: None,
                     ptype: 2,
                     params: Vec::new(),
                 };
@@ -5083,6 +5092,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                             at += n;
                             match tag {
                                 8 => pr.blr = raw,
+                                13 => pr.debug = Some(raw),
                                 7 => {
                                     pr.source = raw;
                                     if pr.source.last() == Some(&0) {
@@ -5090,7 +5100,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                                     }
                                 }
                                 5 => proc_desc = Some(raw),
-                                _ => {} // old descriptions/debug set aside
+                                _ => {} // the old description set aside
                             }
                         }
                         1 => pr.name = String::from_utf8_lossy(&data).into_owned(),

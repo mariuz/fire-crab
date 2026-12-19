@@ -76,7 +76,7 @@
 # RECORDED (the engine answers, this server refuses - a clean refusal,
 # never a wrong value): NEXT VALUE FOR in a block; a selectable procedure
 # in a scalar subquery or a join; a CAST argument; sub-functions and
-# sub-procedures; WHERE CURRENT OF; FETCH ABSOLUTE NULL; a DOMAIN-typed
+# sub-procedures; FETCH ABSOLUTE NULL; a DOMAIN-typed
 # block output; RETURNING OLD.<col> INTO; a trigger with COALESCE. And the
 # engine's prepare-time vectors this server answers with its generic
 # refusal: section 11's vectors but the -204, the -313 and the derived
@@ -342,8 +342,8 @@ pin     $'6 ...with an INTO as well' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INT
 pin     $'6 ...BREAK out of it' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER) AS BEGIN FOR SELECT ID FROM T1 ORDER BY ID AS CURSOR C DO BEGIN X = C.ID; IF (X = 2) THEN BREAK; SUSPEND; END END^\nSET TERM ;^' $'X|1'
 known   $'6 ...and out of scope after it: the engine\'s -206 at prepare, this server refuses before a row' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER) AS BEGIN FOR SELECT ID FROM T1 ORDER BY ID AS CURSOR C DO X = C.ID; SUSPEND; X = C.ID; SUSPEND; END^\nSET TERM ;^' $'Statement failed, SQLSTATE = 42S22|Dynamic SQL Error|-SQL error code = -206|-Column unknown|-"C"."ID"|-At line 1, column 116' $'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
 pin     $'6 a stored procedure with a SCROLL cursor' $'SELECT * FROM PSCR;' $'X|3|2|20'
-refused $'6 UPDATE ... WHERE CURRENT OF' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER, Y BIGINT) AS BEGIN FOR SELECT ID, BI FROM T1 WHERE ID < 3 ORDER BY ID AS CURSOR C DO BEGIN UPDATE T1 SET BI = BI + 1 WHERE CURRENT OF C; X = C.ID; Y = C.BI; SUSPEND; END END^\nSET TERM ;^\nROLLBACK;' $'X Y|1 11|2 21'
-refused $'6 DELETE ... WHERE CURRENT OF' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER) AS BEGIN FOR SELECT ID FROM T1 WHERE ID = 3 AS CURSOR C DO DELETE FROM T1 WHERE CURRENT OF C; SELECT COUNT(*) FROM T1 INTO :X; SUSPEND; END^\nSET TERM ;^\nROLLBACK;' $'X|2'
+pin     $'6 UPDATE ... WHERE CURRENT OF' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER, Y BIGINT) AS BEGIN FOR SELECT ID, BI FROM T1 WHERE ID < 3 ORDER BY ID AS CURSOR C DO BEGIN UPDATE T1 SET BI = BI + 1 WHERE CURRENT OF C; X = C.ID; Y = C.BI; SUSPEND; END END^\nSET TERM ;^\nROLLBACK;' $'X Y|1 11|2 21'
+pin     $'6 DELETE ... WHERE CURRENT OF' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER) AS BEGIN FOR SELECT ID FROM T1 WHERE ID = 3 AS CURSOR C DO DELETE FROM T1 WHERE CURRENT OF C; SELECT COUNT(*) FROM T1 INTO :X; SUSPEND; END^\nSET TERM ;^\nROLLBACK;' $'X|2'
 refused $'6 FETCH ABSOLUTE NULL' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER) AS DECLARE C SCROLL CURSOR FOR (SELECT ID FROM T1 ORDER BY ID); BEGIN OPEN C; FETCH FIRST FROM C INTO :X; FETCH ABSOLUTE NULL FROM C INTO :X; SUSPEND; CLOSE C; END^\nSET TERM ;^' $'X|1'
 echo $'--- 7. TYPED LOCALS: DOMAINS, TYPE OF, TYPE OF COLUMN, NOT NULL'
 pin     $'7 a CHECK domain local: NULL passes, 5 stores' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER, S INTEGER) AS DECLARE X DPOS; DECLARE Y DPOS; BEGIN R = X; Y = 5; S = Y; SUSPEND; END^\nSET TERM ;^' $'R S|<null> 5'

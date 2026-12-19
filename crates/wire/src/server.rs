@@ -8354,6 +8354,7 @@ fn run_gbak_restore_core(
                 pr.ptype == 1,
                 &String::from_utf8_lossy(&pr.source),
                 &pr.blr,
+                pr.debug.as_deref(),
                 pr.package.as_ref().map(|(n, v)| (n.as_str(), *v)),
             )?;
         }
@@ -11488,6 +11489,8 @@ enum Plan {
         deterministic: bool,
         source: String,
         blr: Vec<u8>,
+        /// RDB$DEBUG_INFO
+        debug: Vec<u8>,
     },
     DropFunction { name: String },
     /// `DROP PROCEDURE <name>`.
@@ -11503,6 +11506,8 @@ enum Plan {
         selectable: bool,
         source: String,
         blr: Vec<u8>,
+        /// RDB$DEBUG_INFO
+        debug: Vec<u8>,
     },
     /// `ALTER EXCEPTION <name> <message>`: rewrite the message in place
     AlterException { name: String, message: String },
@@ -11722,10 +11727,10 @@ AlterDomainRename {
         explicit_position: bool,
     },
     /// `ALTER PROCEDURE`: the row replaced, its RDB$PROCEDURE_ID kept (probed)
-    AlterProcedure { name: String, ins: Vec<fire_crab_ods::ddl::ProcParamDef>, outs: Vec<fire_crab_ods::ddl::ProcParamDef>, selectable: bool, source: String, blr: Vec<u8> },
-    CreateOrAlterProcedure { name: String, ins: Vec<fire_crab_ods::ddl::ProcParamDef>, outs: Vec<fire_crab_ods::ddl::ProcParamDef>, selectable: bool, source: String, blr: Vec<u8> },
-    AlterFunction { name: String, args: Vec<fire_crab_ods::ddl::FnArgDef>, deterministic: bool, source: String, blr: Vec<u8> },
-    CreateOrAlterFunction { name: String, args: Vec<fire_crab_ods::ddl::FnArgDef>, deterministic: bool, source: String, blr: Vec<u8> },
+    AlterProcedure { name: String, ins: Vec<fire_crab_ods::ddl::ProcParamDef>, outs: Vec<fire_crab_ods::ddl::ProcParamDef>, selectable: bool, source: String, blr: Vec<u8>, debug: Vec<u8> },
+    CreateOrAlterProcedure { name: String, ins: Vec<fire_crab_ods::ddl::ProcParamDef>, outs: Vec<fire_crab_ods::ddl::ProcParamDef>, selectable: bool, source: String, blr: Vec<u8>, debug: Vec<u8> },
+    AlterFunction { name: String, args: Vec<fire_crab_ods::ddl::FnArgDef>, deterministic: bool, source: String, blr: Vec<u8>, debug: Vec<u8> },
+    CreateOrAlterFunction { name: String, args: Vec<fire_crab_ods::ddl::FnArgDef>, deterministic: bool, source: String, blr: Vec<u8>, debug: Vec<u8> },
     /// `ALTER TABLE <t> ADD [CONSTRAINT <n>] CHECK (<cond>)`: the same
     /// trigger pair a CREATE-time CHECK writes, plus a runtime refresh.
     /// Existing rows are NOT validated (the engine's own rule).
@@ -25144,6 +25149,10 @@ fn routine_unknown_domain(sql: &str, db: &Database) -> Option<(Vec<StatusItem>, 
         let t = decl.trim_start();
         let Some(rest) = t.strip_prefix("DECLARE") else { continue };
         let rest = rest.trim_start();
+        // (a nested routine is no variable)
+        if rest.starts_with("PROCEDURE ") || rest.starts_with("FUNCTION ") {
+            continue;
+        }
         let rest = rest.strip_prefix("VARIABLE ").unwrap_or(rest);
         defs.push(rest);
     }
@@ -28531,6 +28540,26 @@ fn raw_source(blanked_stmt: &str, blanked_src: &str) -> String {
     })
 }
 
+/// The statement the client sent, its comments blanked, up to the byte
+/// that stands `before_end` bytes from the end: what a routine's source
+/// map counts its lines and columns in.
+fn client_text(before_end: usize) -> Option<String> {
+    RAW_STMT.with(|r| {
+        let mut text = entry_strip_comments(r.borrow().trim_end());
+        let end = text.len().checked_sub(before_end).filter(|e| text.is_char_boundary(*e))?;
+        text.truncate(end);
+        Some(text)
+    })
+}
+
+/// `compile` with [client_text] as the text places are counted in.
+fn with_client_text<T>(before_end: usize, compile: impl FnOnce() -> T) -> T {
+    fire_crab_dsql::set_source_text(client_text(before_end));
+    let r = compile();
+    fire_crab_dsql::set_source_text(None);
+    r
+}
+
 fn entry_strip_comments(text: &str) -> String {
     if sql_comment_unterminated(text) {
         return text.to_string();
@@ -30715,17 +30744,17 @@ fn plan_alter_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
             if create_or_alter {
                 return None;
             } else {
-                Plan::AlterProcedure { name, ins: Vec::new(), outs: Vec::new(), selectable: false, source: String::new(), blr: Vec::new() }
+                Plan::AlterProcedure { name, ins: Vec::new(), outs: Vec::new(), selectable: false, source: String::new(), blr: Vec::new(), debug: Vec::new() }
             },
             Vec::new(),
         ));
     };
-    let Plan::CreateProcedure { name, ins, outs, selectable, source, blr } = plan else { return None };
+    let Plan::CreateProcedure { name, ins, outs, selectable, source, blr, debug } = plan else { return None };
     Some((
         if create_or_alter {
-            Plan::CreateOrAlterProcedure { name, ins, outs, selectable, source, blr }
+            Plan::CreateOrAlterProcedure { name, ins, outs, selectable, source, blr, debug }
         } else {
-            Plan::AlterProcedure { name, ins, outs, selectable, source, blr }
+            Plan::AlterProcedure { name, ins, outs, selectable, source, blr, debug }
         },
         Vec::new(),
     ))
@@ -30764,17 +30793,17 @@ fn plan_alter_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<De
             if create_or_alter {
                 return None;
             } else {
-                Plan::AlterFunction { name, args: Vec::new(), deterministic: false, source: String::new(), blr: Vec::new() }
+                Plan::AlterFunction { name, args: Vec::new(), deterministic: false, source: String::new(), blr: Vec::new(), debug: Vec::new() }
             },
             Vec::new(),
         ));
     };
-    let Plan::CreateFunction { name, args, deterministic, source, blr } = plan else { return None };
+    let Plan::CreateFunction { name, args, deterministic, source, blr, debug } = plan else { return None };
     Some((
         if create_or_alter {
-            Plan::CreateOrAlterFunction { name, args, deterministic, source, blr }
+            Plan::CreateOrAlterFunction { name, args, deterministic, source, blr, debug }
         } else {
-            Plan::AlterFunction { name, args, deterministic, source, blr }
+            Plan::AlterFunction { name, args, deterministic, source, blr, debug }
         },
         Vec::new(),
     ))
@@ -30927,8 +30956,7 @@ fn plan_create_trigger(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<De
 /// planner's own reading (over an empty body); the NEW./OLD. names are
 /// checked against the table and the event as the engine checks them;
 /// the dependency rows come from the stored BLR as for every trigger.
-/// What is NOT the engine's: RDB$DEBUG_INFO is left empty (the compiler
-/// keeps no source map - the same recorded gap as a procedure's).
+/// RDB$DEBUG_INFO is the compiler's too ([fire_crab_dsql::trigger_debug]).
 fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let rewritten = sql2003_trigger_header(sql);
     let sql = rewritten.as_deref().unwrap_or(sql);
@@ -31057,11 +31085,11 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &format!("{} {}", table, synth)));
     let cs = db_default_charset(&dbr.bytes(), dbr.page_size);
     fire_crab_dsql::set_default_charset(cs as u16, fire_crab_ods::intl::bytes_per_char(cs) as u16);
-    let blr = if db_trigger {
+    let blr = with_client_text(0, || if db_trigger {
         fire_crab_dsql::compile_db_trigger(&synth)
     } else {
         fire_crab_dsql::compile_trigger(&synth)
-    };
+    });
     fire_crab_dsql::set_default_charset(0, 1);
     fire_crab_dsql::set_catalog(Vec::new());
     def.blr = blr?;
@@ -31077,7 +31105,7 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
     )
     .ok()?;
     def.source = raw_source(s, &s[as_kw..]);
-    def.debug = Vec::new();
+    def.debug = fire_crab_dsql::trigger_debug();
     Some((Plan::CreateTrigger { table, def }, Vec::new()))
 }
 
@@ -34485,7 +34513,7 @@ fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<
     let expanded = db.as_ref().and_then(|d| expand_listless_inserts(sql, d));
     let compiled_text: &str = expanded.as_deref().unwrap_or(sql);
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, compiled_text));
-    let c = with_routine_default_cs(|| fire_crab_dsql::compile_procedure_full_with_funcs(compiled_text, &plain_funcs));
+    let c = with_client_text(0, || with_routine_default_cs(|| fire_crab_dsql::compile_procedure_full_with_funcs(compiled_text, &plain_funcs)));
     fire_crab_dsql::set_catalog(Vec::new());
     let mut c = c?;
     let params: Vec<String> = c.ins.iter().chain(c.outs.iter()).map(|m| m.name.clone()).collect();
@@ -34537,6 +34565,7 @@ fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<
             selectable: c.selectable,
             source: c.source,
             blr: c.blob,
+            debug: c.debug,
         },
         Vec::new(),
     ))
@@ -34724,15 +34753,18 @@ fn plan_create_package_body(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         })
         .collect();
     let mut members: Vec<fire_crab_ods::ddl::PackageBodyMember> = Vec::new();
+    let whole = sql.trim_end();
     for seg in &segs {
         let su = seg.to_ascii_uppercase();
+        // (a member is a slice of the statement: how far its end is from the statement's)
+        let after = (whole.as_ptr() as usize + whole.len()).saturating_sub(seg.as_ptr() as usize + seg.len());
         if find_word(&su, "PROCEDURE", 0) == Some(0) {
             // the compiler resolves a bare column across streams through the
             // catalog of the tables and procedures the body names
             fire_crab_dsql::set_catalog(Vec::new()); // a synthesized header names no table
-            let c = with_routine_default_cs(|| {
+            let c = with_client_text(after, || with_routine_default_cs(|| {
                 fire_crab_dsql::compile_procedure_full_in_package(&format!("CREATE {}", seg), &name, &member_names)
-            });
+            }));
             fire_crab_dsql::set_catalog(Vec::new());
             let c = c?;
             members.push(fire_crab_ods::ddl::PackageBodyMember::Procedure {
@@ -34741,11 +34773,12 @@ fn plan_create_package_body(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
                 outs: c.outs.iter().map(proc_param_of).collect(),
                 selectable: c.selectable,
                 blr: c.blob,
+                debug: c.debug,
             });
         } else if find_word(&su, "FUNCTION", 0) == Some(0) {
-            let c = with_routine_default_cs(|| {
+            let c = with_client_text(after, || with_routine_default_cs(|| {
                 fire_crab_dsql::compile_function_full_in_package(&format!("CREATE {}", seg), &name, &member_names)
-            })?;
+            }))?;
             if c.outs.len() != 1 {
                 return None;
             }
@@ -34754,7 +34787,7 @@ fn plan_create_package_body(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             for (i, m) in c.ins.iter().enumerate() {
                 args.push(fn_arg_of(m, (i + 1) as i64, true));
             }
-            members.push(fire_crab_ods::ddl::PackageBodyMember::Function { name: c.name, args, deterministic, blr: c.blob });
+            members.push(fire_crab_ods::ddl::PackageBodyMember::Function { name: c.name, args, deterministic, blr: c.blob, debug: c.debug });
         } else {
             return None;
         }
@@ -35580,7 +35613,7 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
         __pf.push(sig);
     }
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, s));
-    let c = with_routine_default_cs(|| fire_crab_dsql::compile_function_full_with_funcs(s, &__pf));
+    let c = with_client_text(0, || with_routine_default_cs(|| fire_crab_dsql::compile_function_full_with_funcs(s, &__pf)));
     fire_crab_dsql::set_catalog(Vec::new());
     let c = c?;
     let params: Vec<String> = c.ins.iter().map(|m| m.name.clone()).collect();
@@ -35624,7 +35657,7 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
     for (i, m) in c.ins.iter().enumerate() {
         args.push(arg(m, (i + 1) as i64, true));
     }
-    Some((Plan::CreateFunction { name: c.name, args, deterministic, source: c.source, blr: c.blob }, Vec::new()))
+    Some((Plan::CreateFunction { name: c.name, args, deterministic, source: c.source, blr: c.blob, debug: c.debug }, Vec::new()))
 }
 
 /// Parse `DROP FUNCTION <name>`.
@@ -48018,8 +48051,8 @@ fn execute_dml_collecting_inner(
             }
             return Err(ExecErr::Text(reason.clone()));
         }
-        Plan::CreateFunction { name, args, deterministic, source, blr } => {
-            fire_crab_ods::ddl::restore_carried_function(&mut work, db.page_size, name, args, 0, *deterministic, source, blr, None, None, None, false, None)?;
+        Plan::CreateFunction { name, args, deterministic, source, blr, debug } => {
+            fire_crab_ods::ddl::restore_carried_function(&mut work, db.page_size, name, args, 0, *deterministic, source, blr, Some(debug), None, None, false, None)?;
             (0, 0, 0)
         }
         Plan::DropFunction { name } => {
@@ -48030,9 +48063,9 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::drop_procedure(&mut work, db.page_size, name)?;
             (0, 0, 0)
         }
-        Plan::CreateProcedure { name, ins, outs, selectable, source, blr } => {
+        Plan::CreateProcedure { name, ins, outs, selectable, source, blr, debug } => {
             fire_crab_ods::ddl::create_procedure(
-                &mut work, db.page_size, name, ins, outs, *selectable, source, blr,
+                &mut work, db.page_size, name, ins, outs, *selectable, source, blr, Some(debug),
                 None,
             )?;
             // the dependency rows from the stored BLR: tables and their
@@ -48459,7 +48492,7 @@ fn execute_dml_collecting_inner(
             }
             (0, 0, 0)
         }
-        Plan::AlterProcedure { name, ins, outs, selectable, source, blr } => {
+        Plan::AlterProcedure { name, ins, outs, selectable, source, blr, debug } => {
             let Some(id) = fire_crab_ods::ddl::procedure_id(&work, db.page_size, name) else {
                 return Err(format!("Procedure {} not found", name.trim().trim_matches('"').to_ascii_uppercase()).into());
             };
@@ -48470,7 +48503,7 @@ fn execute_dml_collecting_inner(
             let page_size = db.page_size;
             fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
                 fire_crab_ods::ddl::drop_procedure(work, page_size, name)?;
-                fire_crab_ods::ddl::create_procedure_with_id(work, page_size, name, ins, outs, *selectable, source, blr, None, Some(id), false)
+                fire_crab_ods::ddl::create_procedure_with_id(work, page_size, name, ins, outs, *selectable, source, blr, Some(debug), None, Some(id), false)
             })?;
             // the drop took the old body's dependency rows with it; the
             // new body records its own, as the engine's ALTER does
@@ -48479,22 +48512,22 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::store_dependencies_deferred(&mut work, db.page_size, 5, name)?;
             (0, 0, 0)
         }
-        Plan::CreateOrAlterProcedure { name, ins, outs, selectable, source, blr } => {
+        Plan::CreateOrAlterProcedure { name, ins, outs, selectable, source, blr, debug } => {
             match fire_crab_ods::ddl::procedure_id(&work, db.page_size, name) {
                 Some(id) => {
                     let target = fire_crab_ods::ddl::CommentTarget::Procedure(catalog_name(name));
                     let page_size = db.page_size;
                     fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
                         fire_crab_ods::ddl::drop_procedure(work, page_size, name)?;
-                        fire_crab_ods::ddl::create_procedure_with_id(work, page_size, name, ins, outs, *selectable, source, blr, None, Some(id), false)
+                        fire_crab_ods::ddl::create_procedure_with_id(work, page_size, name, ins, outs, *selectable, source, blr, Some(debug), None, Some(id), false)
                     })?;
                 }
-                None => fire_crab_ods::ddl::create_procedure(&mut work, db.page_size, name, ins, outs, *selectable, source, blr, None)?,
+                None => fire_crab_ods::ddl::create_procedure(&mut work, db.page_size, name, ins, outs, *selectable, source, blr, Some(debug), None)?,
             }
             fire_crab_ods::ddl::store_dependencies_deferred(&mut work, db.page_size, 5, name)?;
             (0, 0, 0)
         }
-        Plan::AlterFunction { name, args, deterministic, source, blr } => {
+        Plan::AlterFunction { name, args, deterministic, source, blr, debug } => {
             let Some(id) = fire_crab_ods::ddl::function_id_plain(&work, db.page_size, name) else {
                 return Err(format!("Function {} not found", name.trim().trim_matches('"').to_ascii_uppercase()).into());
             };
@@ -48505,21 +48538,21 @@ fn execute_dml_collecting_inner(
             let page_size = db.page_size;
             fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
                 fire_crab_ods::ddl::drop_function(work, page_size, name)?;
-                fire_crab_ods::ddl::restore_carried_function(work, page_size, name, args, 0, *deterministic, source, blr, None, None, None, false, Some(id))
+                fire_crab_ods::ddl::restore_carried_function(work, page_size, name, args, 0, *deterministic, source, blr, Some(debug), None, None, false, Some(id))
             })?;
             (0, 0, 0)
         }
-        Plan::CreateOrAlterFunction { name, args, deterministic, source, blr } => {
+        Plan::CreateOrAlterFunction { name, args, deterministic, source, blr, debug } => {
             match fire_crab_ods::ddl::function_id_plain(&work, db.page_size, name) {
                 Some(id) => {
                     let target = fire_crab_ods::ddl::CommentTarget::Function(catalog_name(name));
                     let page_size = db.page_size;
                     fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
                         fire_crab_ods::ddl::drop_function(work, page_size, name)?;
-                        fire_crab_ods::ddl::restore_carried_function(work, page_size, name, args, 0, *deterministic, source, blr, None, None, None, false, Some(id))
+                        fire_crab_ods::ddl::restore_carried_function(work, page_size, name, args, 0, *deterministic, source, blr, Some(debug), None, None, false, Some(id))
                     })?;
                 }
-                None => fire_crab_ods::ddl::restore_carried_function(&mut work, db.page_size, name, args, 0, *deterministic, source, blr, None, None, None, false, None)?,
+                None => fire_crab_ods::ddl::restore_carried_function(&mut work, db.page_size, name, args, 0, *deterministic, source, blr, Some(debug), None, None, false, None)?,
             }
             (0, 0, 0)
         }
@@ -129162,6 +129195,13 @@ fn debug_positions(blob: &[u8]) -> Vec<(usize, usize, usize)> {
                 Some(len) => 5 + *len as usize,
                 None => return found,
             },
+            // fb_dbg_subproc / fb_dbg_subfunc: a counted name and the nested
+            // map, whose offsets count from the nested body
+            5 | 6 => {
+                let Some(len) = blob.get(at).map(|l| *l as usize) else { return found };
+                let Some(size) = num(at + 1 + len, true) else { return found };
+                1 + len + 4 + size
+            }
             _ => return found,
         };
         at += step;
