@@ -689,6 +689,11 @@ fn ensure_disk_space(file: &mut Image, page_size: usize, sequence: usize, relati
 /// The page numbers an SCN page and the next PIP own are stepped over,
 /// and those pages made, on the way. Returns the first page.
 pub fn allocate_pages(file: &mut Image, page_size: usize, cnt: u32, aligned: bool, hints: &mut Hints) -> Result<u32, String> {
+    if file.private_writes && cnt > 0 {
+        let first = file.push_private();
+        (1..cnt).for_each(|_| { file.push_private(); });
+        return Ok(first);
+    }
     let bytes_bit_pip = page_size - PIP_BITS_OFFSET;
     let per_pip = bytes_bit_pip * 8;
     let per_scn = pages_per_scn(page_size);
@@ -1053,6 +1058,10 @@ pub fn erase(file: &mut Image, page_size: usize, rel: u16, tx: u32, page_no: u32
 fn release_pages(file: &mut Image, page_size: usize, pages: &[u32], hints: &mut Hints) -> Result<(), String> {
     let per_pip = (page_size - PIP_BITS_OFFSET) * 8;
     for &n in pages {
+        if n >= crate::PRIVATE_PAGE {
+            page_mut(file, page_size, n)?.fill(0);
+            continue;
+        }
         let (sequence, bit) = (n as usize / per_pip, n as usize % per_pip);
         let pip_no = pip_page_no(page_size, sequence);
         let p = page_mut(file, page_size, pip_no)?;

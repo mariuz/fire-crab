@@ -157,7 +157,11 @@ fn ensure_tip_for(file: &mut crate::Image, page_size: usize, tx: u64) -> Result<
             seq
         ));
     }
-    let new_tip = allocate_page(file, page_size)?;
+    // (the file's, whoever begins the transaction)
+    let private = std::mem::take(&mut file.private_writes);
+    let new_tip = allocate_page(file, page_size);
+    file.private_writes = private;
+    let new_tip = new_tip?;
     {
         let page = crate::page_mut(file, page_size, new_tip).ok_or("new TIP page out of range")?;
         page.fill(0);
@@ -501,8 +505,7 @@ fn clear_fill_bits(file: &mut crate::Image, page_size: usize, page_no: u32, mask
     ); // dpg_relation @20
     let capacity = data_pages_per_pp(page_size) as usize;
     let pps: Vec<usize> = file
-        .pages()
-        .enumerate()
+        .numbered_pages()
         .filter(|(_, p)| p[0] == PageType::Pointer as u8 && u16_at(p, 26) == rel)
         .map(|(i, _)| i)
         .collect();
@@ -617,6 +620,9 @@ pub fn scn_page_no(page_size: usize, seq: usize) -> u32 {
 /// that no pointer page ever names (dpm.epp allocates them the same
 /// way).
 pub fn allocate_page(file: &mut crate::Image, page_size: usize) -> Result<u32, String> {
+    if file.private_writes {
+        return Ok(file.push_private());
+    }
     let per_pip = PipPage::pages_per_pip(page_size);
     let per_scn = pages_per_scn(page_size);
     let mut seq = 0usize;
@@ -712,7 +718,7 @@ fn extend_relation(file: &mut crate::Image, page_size: usize, rel: u16) -> Resul
 
     // the relation's last pointer page (highest ppg_sequence)
     let mut last: Option<(u32, u32)> = None; // (page number, sequence)
-    for (i, p) in file.pages().enumerate() {
+    for (i, p) in file.numbered_pages() {
         if p[0] == PageType::Pointer as u8
             && PageHeader::decode(p).is_some()
             && u16_at(p, 26) == rel
@@ -1015,6 +1021,11 @@ fn insert_record_as(
 /// `pip_used`: that is the high-water mark `PAG_last_page` sizes the
 /// file by, and the engine never lowers it on a release.
 pub(crate) fn release_page(file: &mut crate::Image, page_size: usize, page_no: u32) -> Result<(), String> {
+    if page_no >= crate::PRIVATE_PAGE {
+        // no inventory has it: a page of no type is found by nobody
+        crate::page_mut(file, page_size, page_no).ok_or("private page out of range")?.fill(0);
+        return Ok(());
+    }
     let per_pip = PipPage::pages_per_pip(page_size);
     let seq = page_no as usize / per_pip;
     let rel_bit = page_no as usize % per_pip;
@@ -1064,8 +1075,7 @@ pub fn undo_ddl_residue(
                 // every bucket of this tree: type 7, btr_relation @28,
                 // btr_id @32 (ods.h btree_page)
                 let buckets: Vec<u32> = file
-                    .pages()
-                    .enumerate()
+                    .numbered_pages()
                     .filter(|(_, p)| {
                         p[0] == PageType::Index as u8
                             && p.len() > 32

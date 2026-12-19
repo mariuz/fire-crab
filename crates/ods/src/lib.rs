@@ -84,6 +84,10 @@ pub use pointer::{relation_data_pages, PointerPage};
 pub use tip::{TipPage, TxState};
 pub use tra::{visible_rows, Snapshot, TipChain};
 
+/// The number of an attachment's first private page. A file of 1 KB pages
+/// would have to reach 2 TB to hold a page with this number.
+pub const PRIVATE_PAGE: u32 = 1 << 31;
+
 /// A database image addressed by PAGE rather than by absolute byte
 /// offset. The pages live in a `Vec<Arc<[u8]>>`, so a reader shares them
 /// by cloning `Arc`s and a writer copies only the one page it touches
@@ -96,6 +100,15 @@ pub use tra::{visible_rows, Snapshot, TipChain};
 #[derive(Clone)]
 pub struct Image {
     pages: Vec<std::sync::Arc<[u8]>>,
+    /// THE ATTACHMENT'S OWN PAGES, numbered from [PRIVATE_PAGE]: what its
+    /// LOCAL TEMPORARY tables are made of. The file never holds them and
+    /// no other attachment sees them, so everything that speaks of the
+    /// file - [Image::pages], `num_pages`, `to_bytes`, `changed_pages` -
+    /// leaves them out; what looks a page up by its number, or finds a
+    /// relation's pages by their kind, finds these too.
+    private: Vec<std::sync::Arc<[u8]>>,
+    /// pages asked for while this is set are private ones
+    pub private_writes: bool,
     page_size: usize,
     /// WHICH BYTES THESE ARE: a number no two different contents share.
     /// A clone keeps it (same pages), every write takes a new one - so
@@ -242,6 +255,8 @@ impl Image {
         };
         Image {
             pages,
+            private: Vec::new(),
+            private_writes: false,
             page_size,
             stamp: memo::next_stamp(),
             ddl_tx: None,
@@ -282,13 +297,57 @@ impl Image {
     #[inline]
     pub fn page(&self, page: u32) -> Option<&[u8]> {
         memo::touch(page);
-        self.pages.get(page as usize).map(|a| a.as_ref())
+        self.page_arc(page).map(|a| a.as_ref())
     }
 
     /// The shared page itself - its identity is what [memo] compares.
     #[inline]
     pub(crate) fn page_arc(&self, page: u32) -> Option<&std::sync::Arc<[u8]>> {
-        self.pages.get(page as usize)
+        match page.checked_sub(PRIVATE_PAGE) {
+            None => self.pages.get(page as usize),
+            Some(n) => self.private.get(n as usize),
+        }
+    }
+
+    pub(crate) fn private_arcs(&self) -> &[std::sync::Arc<[u8]>] {
+        &self.private
+    }
+
+    /// A zeroed page of the attachment's own, by number.
+    pub fn push_private(&mut self) -> u32 {
+        self.stamp = memo::next_stamp();
+        self.private.push(std::sync::Arc::from(vec![0u8; self.page_size]));
+        PRIVATE_PAGE + (self.private.len() - 1) as u32
+    }
+
+    /// Take the private pages out: what is left is the file's, and may be
+    /// published and written.
+    pub fn take_private(&mut self) -> Vec<std::sync::Arc<[u8]>> {
+        self.private_writes = false;
+        if !self.private.is_empty() {
+            self.stamp = memo::next_stamp();
+        }
+        std::mem::take(&mut self.private)
+    }
+
+    /// This image with an attachment's private pages over it.
+    pub fn with_private(&self, private: &[std::sync::Arc<[u8]>]) -> Image {
+        let mut i = self.clone();
+        i.private = private.to_vec();
+        i.stamp = memo::next_stamp();
+        i
+    }
+
+    /// Every whole page with its number, the private ones last - for a
+    /// search that asks WHERE a page is and not what the file holds.
+    pub fn numbered_pages(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        let private = self.private.iter().enumerate().map(|(i, p)| (PRIVATE_PAGE as usize + i, p.as_ref()));
+        self.pages().enumerate().chain(private)
+    }
+
+    /// The number of the first page that answers `want`.
+    pub fn find_page(&self, mut want: impl FnMut(&[u8]) -> bool) -> Option<usize> {
+        self.numbered_pages().find(|(_, p)| want(p)).map(|(n, _)| n)
     }
 
     #[inline]
@@ -307,7 +366,10 @@ impl Image {
     #[inline]
     pub fn page_mut(&mut self, page: u32) -> Option<&mut [u8]> {
         self.stamp = memo::next_stamp();
-        let arc = self.pages.get_mut(page as usize)?;
+        let arc = match page.checked_sub(PRIVATE_PAGE) {
+            None => self.pages.get_mut(page as usize)?,
+            Some(n) => self.private.get_mut(n as usize)?,
+        };
         if std::sync::Arc::get_mut(arc).is_none() {
             let owned: std::sync::Arc<[u8]> = std::sync::Arc::from(&**arc);
             *arc = owned;
@@ -397,4 +459,81 @@ pub(crate) fn u64_at(buf: &[u8], offset: usize) -> u64 {
     let mut b = [0u8; 8];
     b.copy_from_slice(&buf[offset..offset + 8]);
     u64::from_le_bytes(b)
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::*;
+    const PS: usize = 4096;
+
+    fn page(kind: PageType, rel: u16) -> Vec<u8> {
+        let mut p = vec![0u8; PS];
+        p[0] = kind as u8;
+        p[if kind as u8 == PageType::Pointer as u8 { 26 } else { 16 }..][..2].copy_from_slice(&rel.to_le_bytes());
+        p
+    }
+
+    /// A shared image with one relation, 128.
+    fn shared() -> Image {
+        let mut f = vec![0u8; 2 * PS];
+        f.extend(page(PageType::Pointer, 128));
+        f.extend(page(PageType::IndexRoot, 128));
+        Image::from_bytes(&f, PS)
+    }
+
+    #[test]
+    fn private_pages_are_found_and_are_not_the_files() {
+        let base = shared();
+        let mut own = base.clone();
+        own.private_writes = true;
+        let pp = dml::allocate_page(&mut own, PS).unwrap();
+        let first = dpm::allocate_pages(&mut own, PS, 8, true, &mut Default::default()).unwrap();
+        assert_eq!((pp, first), (PRIVATE_PAGE, PRIVATE_PAGE + 1));
+        own.page_mut(pp).unwrap().copy_from_slice(&page(PageType::Pointer, 900));
+        own.page_mut(first).unwrap().copy_from_slice(&page(PageType::IndexRoot, 900));
+
+        // found by kind and by number, beside the file's
+        assert_eq!(memo::pages_of_kind(&own, memo::KIND_POINTER), [2, pp]);
+        assert_eq!(memo::pages_of_kind(&own, memo::KIND_ROOT), [3, first]);
+        assert_eq!(own.find_page(|p| p[0] == PageType::Pointer as u8 && u16_at(p, 26) == 900), Some(pp as usize));
+        assert!(own.page(first + 8).is_none());
+        // and no part of the file
+        assert!(own.changed_pages(&base).is_empty());
+        assert_eq!((own.num_pages(), own.byte_len()), (4, 4 * PS));
+        assert!(own.to_bytes() == base.to_bytes());
+
+        // taken out, they are gone; laid over, they are back
+        let mut file = own.clone();
+        let mine = file.take_private();
+        assert_eq!(mine.len(), 9);
+        assert!(!file.private_writes && file.page(pp).is_none());
+        assert_eq!(memo::pages_of_kind(&file, memo::KIND_POINTER), [2]);
+        let again = base.with_private(&mine);
+        assert_eq!(memo::pages_of_kind(&again, memo::KIND_POINTER), [2, pp]);
+
+        // a released one is of no kind, and touches no inventory
+        let mut gone = again.clone();
+        dml::release_page(&mut gone, PS, pp).unwrap();
+        assert_eq!(memo::pages_of_kind(&gone, memo::KIND_POINTER), [2]);
+        assert_eq!(again.page(pp).unwrap()[0], PageType::Pointer as u8);
+    }
+
+    /// What the memo answered over one attachment's pages is not served
+    /// over another's.
+    #[test]
+    fn the_memo_tells_private_pages_apart() {
+        let base = shared();
+        let own = |rel: u16| base.with_private(&[std::sync::Arc::from(page(PageType::Pointer, rel))]);
+        let (a, b) = (own(900), own(901));
+        let rel = |f: &Image| {
+            memo::memo(f, "private-test", "", || {
+                f.page(PRIVATE_PAGE).map(|p| u16_at(p, 26))
+            })
+        };
+        for _ in 0..2 {
+            assert_eq!(rel(&a), Some(900));
+            assert_eq!(rel(&b), Some(901));
+            assert_eq!(rel(&base), None);
+        }
+    }
 }

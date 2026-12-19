@@ -8140,8 +8140,7 @@ fn mark_index_slot_dropped(
     slot: usize,
 ) -> Result<(), String> {
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
         .ok_or("relation has no index root page")? as u32;
     let page = crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?;
     let at = 24 + slot * 24;
@@ -8718,8 +8717,7 @@ fn deferred_drop_index(
     })?;
     // the index-root slot: irt_drop, flags cleared, root page kept
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
         .ok_or("relation has no index root page")? as u32;
     let slot = index_id.saturating_sub(1);
     if file.ddl_tx.is_some() {
@@ -10174,8 +10172,7 @@ pub(crate) fn allocate_index_slot(
     iflags: u16,
 ) -> Result<usize, String> {
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
         .ok_or("relation has no index root page")? as u32;
     // find a free slot and the lowest descriptor offset, page-local on
     // the irt page; the borrow drops before allocate_page takes the file
@@ -10805,7 +10802,7 @@ pub(crate) fn release_relation_storage(file: &mut crate::Image, page_size: usize
         }
         pages.push(dp_no);
     }
-    for (i, p) in file.pages().enumerate() {
+    for (i, p) in file.numbered_pages() {
         let owned = match p[0] {
             4 => u16_at(p, 26) == rel,  // pointer: ppg_relation
             6 => u16_at(p, 16) == rel,  // index root: irt_relation
@@ -11921,8 +11918,7 @@ fn write_index_statistics(
     segment_rows: bool,
 ) -> Result<(), String> {
     let irt_page = file
-        .pages()
-        .position(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
         .ok_or("relation has no index root page")? as u32;
     {
         let page = crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?;
