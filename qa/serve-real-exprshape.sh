@@ -210,6 +210,14 @@ both "... approximate FIRST"       "SELECT F X FROM S UNION ALL SELECT N92 FROM 
 both "an INTEGER beside a DOUBLE"  "SELECT II X FROM S UNION ALL SELECT F FROM S ORDER BY 1"
 both "a fold over the widened union column" \
     "SELECT SUM(X) S FROM (SELECT N92 X FROM S UNION ALL SELECT N154 FROM S) Q"
+both "...read through a derived table" \
+    "SELECT X FROM (SELECT N92 X FROM S UNION ALL SELECT N154 FROM S) Q"
+both "...filtered there by its value" \
+    "SELECT X FROM (SELECT N92 X FROM S UNION ALL SELECT N154 FROM S) Q WHERE X > 1"
+both "...computed on there" \
+    "SELECT X + 1 Y FROM (SELECT N92 X FROM S UNION ALL SELECT N154 FROM S) Q WHERE X IS NOT NULL"
+both "...counted there by its value" \
+    "SELECT COUNT(*) C, COUNT(X) D FROM (SELECT II X FROM S UNION ALL SELECT N154 FROM S) Q WHERE X >= 1"
 # the boundary that remains: the engine reconciles a number beside TEXT
 # by RENDERING the number, which needs the value side to render exactly
 # as the engine does. Refused rather than guessed at.

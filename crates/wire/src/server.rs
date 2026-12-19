@@ -70841,9 +70841,15 @@ fn branch_rows_each(
     // row of branch 1, then branch 2's rows up to its raiser (probed).
     // A DISTINCT union blocks instead, and falls through to the
     // collecting path below with the rest of the blocking shapes.
-    if let Plan::Union { branches, distinct: false, order_by: None, .. } = plan {
+    if let Plan::Union { branches, distinct: false, order_by: None, cols, .. } = plan {
         for b in branches {
-            branch_rows_each(b, db, args, sink)?;
+            // each value under the column the UNION announces: what reads
+            // it above (a fold, a filter) knows no other scale
+            branch_rows_each(b, db, args, &mut |mut row| {
+                union_branch_transcode(b, cols, &mut row)?;
+                union_coerce_row(&mut row, cols);
+                sink(row)
+            })?;
         }
         return Ok(());
     }
