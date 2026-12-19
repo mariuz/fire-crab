@@ -75,8 +75,8 @@
 #
 # RECORDED (the engine answers, this server refuses - a clean refusal,
 # never a wrong value): NEXT VALUE FOR in a block; a selectable procedure
-# in a scalar subquery or a join; a CAST argument; sub-functions and
-# sub-procedures; FETCH ABSOLUTE NULL; a DOMAIN-typed
+# in a scalar subquery or a join; a CAST argument; a SELECT from a
+# sub-procedure; FETCH ABSOLUTE NULL; a DOMAIN-typed
 # block output; RETURNING OLD.<col> INTO; a trigger with COALESCE. And the
 # engine's prepare-time vectors this server answers with its generic
 # refusal: section 11's vectors but the -204, the -313 and the derived
@@ -315,8 +315,8 @@ pin     $'5 a DATE function called in a block' $'SET TERM ^;\nEXECUTE BLOCK RETU
 refused $'5 a selectable procedure in a scalar subquery' $'SELECT (SELECT MAX(SQ) FROM PSQ(3)) AS M FROM RDB$DATABASE;' $'M|9'
 pin     $'5 a selectable procedure joined to a table' $'SELECT T1.ID, P.SQ FROM T1 JOIN PSQ(3) P ON P.I = T1.ID ORDER BY 1;' $'ID SQ|1 1|2 4|3 9'
 refused $'5 a CAST argument that is not a numeric literal' $'SELECT * FROM PSQ(CAST(\'2\' AS INTEGER));' $'I SQ|1 1|2 4'
-refused $'5 a sub-function (DECLARE FUNCTION)' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE FUNCTION SQ(X INTEGER) RETURNS INTEGER AS BEGIN RETURN X*X; END BEGIN R = SQ(7); SUSPEND; END^\nSET TERM ;^' $'R|49'
-refused $'5 a sub-procedure (DECLARE PROCEDURE)' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE PROCEDURE PP(X INTEGER) RETURNS (Y INTEGER) AS BEGIN Y = X + 1; SUSPEND; END BEGIN SELECT Y FROM PP(4) INTO :R; SUSPEND; END^\nSET TERM ;^' $'R|5'
+pin     $'5 a sub-function (DECLARE FUNCTION)' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE FUNCTION SQ(X INTEGER) RETURNS INTEGER AS BEGIN RETURN X*X; END BEGIN R = SQ(7); SUSPEND; END^\nSET TERM ;^' $'R|49'
+refused $'5 a SELECT from a sub-procedure (DECLARE PROCEDURE)' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE PROCEDURE PP(X INTEGER) RETURNS (Y INTEGER) AS BEGIN Y = X + 1; SUSPEND; END BEGIN SELECT Y FROM PP(4) INTO :R; SUSPEND; END^\nSET TERM ;^' $'R|5'
 known   $'5 COUNT(*) over a procedure with no SUSPEND: the engine\'s not-selectable vector, this server\'s refusal' $'SELECT COUNT(*) FROM P_EXEC(5);' $'Statement failed, SQLSTATE = 42000|invalid request BLR at offset 50|-Procedure "PUBLIC"."P_EXEC" is not selectable (it does not contain a SUSPEND statement)' $'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
 echo $'--- 6. LOOPS AND CURSORS: BREAK, SCROLL, <cursor>.<column>, AS CURSOR'
 pin     $'6 BREAK leaves the innermost loop' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (I INTEGER) AS BEGIN I = 0; WHILE (I < 10) DO BEGIN I = I + 1; IF (I > 2) THEN BREAK; END SUSPEND; END^\nSET TERM ;^' $'I|3'
