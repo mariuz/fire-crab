@@ -9,7 +9,7 @@ v0.1.0 (2026-12-16), which takes in every entry below its heading; v0.2.0
 after it, v0.3.0 (2026-12-18) the session statements and crates.io, v0.4.0 (2026-12-19)
 privileges, v0.4.1 (2026-12-19) routines, and a fix for tables they damaged, v0.4.2
 (2026-12-19) a fix for queries that ended the server, v0.4.3 (2026-12-19) damaged
-pages and the first proofs. The full per-increment record is the git
+pages and the first proofs, v0.4.4 (2026-12-19) a fix for blobs read past released pages. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -18,6 +18,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.4.4 — 2026-12-19
+
+A fix release: the entry below. In every version before it a blob could be
+answered with another row's. Where it stands, measured on Firebird 6.0.0.2182:
+
+- **the differential sweep** (`qa/sweep.sh`): 613 gates, 29,685 checks the
+  same as the engine; the same 12 gates recorded red;
+- **the upstream suite** (`qa/upstream-qa.sh` over firebird-qa): 1032 of 2893
+  tests pass (35.7%) on the development box.
 
 ## 2026-12-19 — a blob past a hole
 
