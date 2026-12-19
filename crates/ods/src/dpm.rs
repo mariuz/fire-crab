@@ -133,6 +133,8 @@ pub fn store(
     tx: u32,
     hints: &mut Hints,
 ) -> Result<InsertOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     let (page_no, slot) = store_as(file, page_size, rel, true, 0, (tx, 0, format_no), image, hints)?;
     Ok(InsertOutcome { tx_id: tx as u64, page_no, slot })
 }
@@ -236,6 +238,8 @@ fn store_as(
 /// remembered from an earlier one), for a writer that keeps no state
 /// between statements.
 pub fn store_first(file: &mut Image, page_size: usize, rel: u16, format_no: u8, image: &[u8], tx: u32) -> Result<InsertOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     store(file, page_size, rel, format_no, image, tx, &mut Hints::default())
 }
 
@@ -247,6 +251,8 @@ pub fn store_first(file: &mut Image, page_size: usize, rel: u16, format_no: u8, 
 /// (`VIO_modify`: `rpb_transaction_nr == tra_number` and the format
 /// unchanged -> `VIO_update_in_place`).
 pub fn modify_first(file: &mut Image, page_size: usize, rel: u16, tx: u32, page_no: u32, slot: u16, image: &[u8], format_no: u8) -> Result<(), String> {
+    let mut own = crate::PagesOf::record(file, page_no);
+    let file: &mut crate::Image = &mut own;
     if own_version(file, page_size, page_no, slot, tx) == Some(format_no) {
         return rewrite(file, page_size, rel, page_no, slot, Some(image), format_no, &mut Hints::default());
     }
@@ -269,6 +275,8 @@ fn own_version(file: &Image, page_size: usize, page_no: u32, slot: u16, tx: u32)
 /// [erase] of several records, for a writer that keeps no state between
 /// statements.
 pub fn erase_first(file: &mut Image, page_size: usize, rel: u16, targets: &[(u32, u16)], tx: u32) -> Result<crate::dml::DmlOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if targets.is_empty() {
         return Ok(crate::dml::DmlOutcome { tx_id: 0, affected: 0 });
     }
@@ -974,6 +982,8 @@ pub fn modify(
     format_no: u8,
     hints: &mut Hints,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::record(file, page_no);
+    let file: &mut crate::Image = &mut own;
     let (b_page, b_line, _, delta) = chain(file, page_size, rel, page_no, slot, Some((image, format_no)), hints)?;
     let flags = if delta { crate::data::flags::DELTA } else { 0 };
     update(file, page_size, rel, page_no, slot, (tx, b_page, b_line, flags, format_no), image, hints)
@@ -1046,6 +1056,8 @@ fn chain_stub(file: &mut Image, page_size: usize, rel: u16, tx: u32, page_no: u3
 /// `VIO_erase`'s page work: the old version behind, a deleted stub on
 /// the record's line.
 pub fn erase(file: &mut Image, page_size: usize, rel: u16, tx: u32, page_no: u32, slot: u16, hints: &mut Hints) -> Result<(), String> {
+    let mut own = crate::PagesOf::record(file, page_no);
+    let file: &mut crate::Image = &mut own;
     if chain_stub(file, page_size, rel, tx, page_no, slot, hints)? {
         return Ok(());
     }
@@ -1225,6 +1237,8 @@ fn delete_tail(file: &mut Image, page_size: usize, rel: u16, mut flags: u16, mut
 /// line given up (`DPM_delete`), then the pieces it continued in
 /// (`delete_tail`).
 pub fn delete_version(file: &mut Image, page_size: usize, rel: u16, page_no: u32, line: u16, hints: &mut Hints) -> Result<(), String> {
+    let mut own = crate::PagesOf::record(file, page_no);
+    let file: &mut crate::Image = &mut own;
     let (flags, next) = {
         let p = page(file, page_size, page_no)?;
         let at = u16_at(p, DPG_RPT_OFFSET + line as usize * 4) as usize;
@@ -1266,6 +1280,8 @@ pub fn whole_image(file: &Image, page_size: usize, rel: u16, page_no: u32, line:
 /// Either way the pieces the outgoing version continued in go
 /// (`delete_tail`).
 pub fn backout(file: &mut Image, page_size: usize, rel: u16, page_no: u32, slot: u16, image: &[u8], hints: &mut Hints) -> Result<(), String> {
+    let mut own = crate::PagesOf::record(file, page_no);
+    let file: &mut crate::Image = &mut own;
     use crate::data::flags as f;
     let header = |p: &[u8], line: u16| -> Result<(usize, u16, (u32, u16), (u32, u16)), String> {
         let at = u16_at(p, DPG_RPT_OFFSET + line as usize * 4) as usize;
@@ -1319,6 +1335,8 @@ pub fn backout(file: &mut Image, page_size: usize, rel: u16, page_no: u32, slot:
 /// is marked swept, on itself and on its pointer page, and a sweeper
 /// passes it by until something is written there again.
 pub fn check_swept(file: &mut Image, page_size: usize, rel: u16, dp: u32, oldest: u64, hints: &mut Hints) -> Result<(), String> {
+    let mut own = crate::PagesOf::record(file, dp);
+    let file: &mut crate::Image = &mut own;
     use crate::data::flags as f;
     let capacity = data_pages_per_pp(page_size) as usize;
     let sequence = {
@@ -1396,6 +1414,8 @@ pub fn rewrite(
     format_no: u8,
     hints: &mut Hints,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::record(file, page_no);
+    let file: &mut crate::Image = &mut own;
     use crate::data::flags as f;
     // the version on the line
     let (tx, mut b_page, mut b_line, old_flags, old_format, old_frag, current) = {

@@ -851,6 +851,8 @@ pub fn insert_index_entry(
     unique: bool,
     descending: bool,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     // no caller-supplied test: a live record's entry is taken at its
     // word, which is what this always did
     insert_index_entry_checked(
@@ -889,6 +891,8 @@ pub fn insert_index_entry_checked(
     descending: bool,
     still_keys: &dyn Fn(&crate::Image, u64) -> bool,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     insert_entry(file, page_size, rel, index_id, key, recno, unique, descending, still_keys, false)
 }
 
@@ -909,6 +913,8 @@ pub fn insert_index_reference(
     recno: u64,
     descending: bool,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     insert_entry(file, page_size, rel, index_id, key, recno, false, descending, &|_, _| true, true)
 }
 
@@ -1262,6 +1268,8 @@ const BTR_RELEASED: u8 = 32;
 /// the node is looked for where (key, recno) belongs, and failing that
 /// from the first node with the key onward.
 pub fn remove_index_entry(file: &mut crate::Image, page_size: usize, rel: u16, index_id: u8, key: &[u8], recno: u64, descending: bool) -> Result<bool, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     use std::cmp::Ordering;
     let cmp = |k: &[u8], r: u64, n: &BtNode| if descending { node_cmp_desc(k, r, n) } else { node_cmp(k, r, n) };
     let root_page = {
@@ -1379,6 +1387,8 @@ pub fn build_index_bulk(
     unique: bool,
     primary: bool,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     let root_page = {
         let irt = find_index_root(file, page_size, rel).ok_or("no index root")?;
         let e = irt.entry(index_id).ok_or("no such index")?;
@@ -1505,6 +1515,8 @@ pub fn write_empty_root(
     index_id: u8,
     jump_interval: u16,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::relation(file, relation);
+    let file: &mut crate::Image = &mut own;
     let c = PageContent {
         level: 0,
         jump_interval,

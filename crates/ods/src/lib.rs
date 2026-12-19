@@ -248,7 +248,70 @@ pub enum DdlDeferred {
     CheckDependents { name: String, on_type: i64 },
 }
 
+/// The relation ids of an attachment's own tables: the last 1024 there are,
+/// as many as the engine lets a connection have.
+pub const PRIVATE_RELATIONS: std::ops::RangeInclusive<u16> = 31744..=32767;
+
+/// Writes for ONE RELATION go where its pages are: on an attachment's own
+/// table they are private, on any other user table they are not, whoever
+/// asks. A catalog relation has both kinds, and there the statement says
+/// ([Image::private_writes]). Put back when this is dropped.
+pub struct PagesOf<'a> {
+    file: &'a mut Image,
+    before: bool,
+}
+
+impl<'a> PagesOf<'a> {
+    pub fn relation(file: &'a mut Image, rel: u16) -> Self {
+        let before = file.private_writes;
+        if rel >= 128 {
+            file.private_writes = file.is_private_relation(rel);
+        }
+        PagesOf { file, before }
+    }
+
+    pub(crate) fn kind(file: &'a mut Image, private: bool) -> Self {
+        let before = file.private_writes;
+        file.private_writes = private;
+        PagesOf { file, before }
+    }
+
+    /// For a new version of a record THAT IS THERE: beside it, so a catalog
+    /// row of an attachment's own stays off the file whoever rewrites it.
+    pub fn record(file: &'a mut Image, page: u32) -> Self {
+        let before = file.private_writes;
+        file.private_writes = page >= PRIVATE_PAGE;
+        PagesOf { file, before }
+    }
+}
+
+impl Drop for PagesOf<'_> {
+    fn drop(&mut self) {
+        self.file.private_writes = self.before;
+    }
+}
+
+impl std::ops::Deref for PagesOf<'_> {
+    type Target = Image;
+    fn deref(&self) -> &Image {
+        self.file
+    }
+}
+
+impl std::ops::DerefMut for PagesOf<'_> {
+    fn deref_mut(&mut self) -> &mut Image {
+        self.file
+    }
+}
+
 impl Image {
+    /// Is this one of the attachment's own tables? By its pointer page, not
+    /// its number alone: a file may hold a table with a number as high.
+    pub fn is_private_relation(&self, rel: u16) -> bool {
+        PRIVATE_RELATIONS.contains(&rel)
+            && self.private.iter().any(|p| p[0] == PageType::Pointer as u8 && u16_at(p, 26) == rel)
+    }
+
     /// Split a contiguous file image into pages. A trailing partial page
     /// (a file length not a whole multiple of `page_size`) is kept as its
     /// own short page so `to_bytes` round-trips it.
@@ -328,6 +391,10 @@ impl Image {
     /// Is this a page a write may place a record on now?
     pub(crate) fn writable(&self, page: u32) -> bool {
         (page >= PRIVATE_PAGE) == self.private_writes
+    }
+
+    pub fn has_private(&self) -> bool {
+        !self.private.is_empty()
     }
 
     /// Take the private pages out: what is left is the file's, and may be

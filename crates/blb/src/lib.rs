@@ -391,6 +391,9 @@ fn create_blob_kind(
     // Some((count, max_segment)) = a STREAM blob with that put bookkeeping
     stream: Option<(u32, usize)>,
 ) -> Result<u64, String> {
+    // every page of it is the table's: private when the table is
+    let mut own = fire_crab_ods::PagesOf::relation(file, relation);
+    let file: &mut fire_crab_ods::Image = &mut own;
     let payload: usize = segments.iter().map(|s| s.len()).sum();
     let (stream, stream_counts) = (stream.is_some(), stream);
     let max_segment = segments.iter().map(|s| s.len()).max().unwrap_or(0);

@@ -840,6 +840,8 @@ pub fn insert_record(
     format_no: u8,
     image: &[u8],
 ) -> Result<InsertOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if RHD_DATA_OFFSET + image.len() + DPG_RPT_OFFSET + 4 > page_size {
         let tx = allocate_committed_tx(file, page_size)?;
         if tx > u32::MAX as u64 {
@@ -861,6 +863,8 @@ pub fn insert_record_under(
     image: &[u8],
     tx: u32,
 ) -> Result<InsertOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if RHD_DATA_OFFSET + image.len() + DPG_RPT_OFFSET + 4 > page_size {
         return insert_record_fragmented(file, page_size, rel, format_no, image, tx);
     }
@@ -880,6 +884,8 @@ pub fn insert_record_system(
     format_no: u8,
     image: &[u8],
 ) -> Result<InsertOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     insert_record_as(file, page_size, rel, format_no, image, Some(0))
 }
 
@@ -1130,6 +1136,10 @@ pub fn apply_ddl_deferred(
     // runs once
     let mut granted: Vec<(String, i64)> = Vec::new();
     for d in deferred {
+        // (an attachment's own table is finished on its own pages)
+        let private = file.has_private() && crate::ddl::deferred_is_private(file, page_size, d);
+        let mut own = crate::PagesOf::kind(file, private);
+        let file: &mut crate::Image = &mut own;
         match d.clone() {
             crate::DdlDeferred::GrantPrivileges { name, object_type } => {
                 if granted.iter().any(|(n, t)| *n == name && *t == object_type) {
@@ -1195,6 +1205,8 @@ pub fn insert_blob(
     segments: &[Vec<u8>],
     sub_type: u16,
 ) -> Result<u64, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     // charset 1 is what the engine writes for its binary metadata blobs
     // (RDB$FORMATS/RDB$RUNTIME, ACLs) - probe-confirmed
     insert_blob_cs(file, page_size, rel, segments, sub_type, 1)
@@ -1212,6 +1224,8 @@ pub fn insert_blob_cs(
     sub_type: u16,
     charset: u8,
 ) -> Result<u64, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     let rec = build_level0_blh(segments, sub_type, charset)?;
     insert_blob_slot(file, page_size, rel, &rec)
 }
@@ -1259,6 +1273,8 @@ pub(crate) fn insert_blob_slot_after(
     blh: &[u8],
     after_page: u32,
 ) -> Result<u64, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if blh.len() > page_size - DPG_RPT_OFFSET - 4 {
         return Err("blob header larger than a data-page slot".into());
     }
@@ -1304,6 +1320,8 @@ pub fn insert_blob_slot(
     rel: u16,
     blh: &[u8],
 ) -> Result<u64, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if blh.len() > page_size - DPG_RPT_OFFSET - 4 {
         return Err("blob header larger than a data-page slot".into());
     }
@@ -1517,6 +1535,8 @@ pub(crate) fn store_chain_version(
     deleted: bool,
     image: &[u8],
 ) -> Result<(u32, u16), String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     let rec = fill_to_rhdf(if deleted {
         rhd_bytes(tx, back.0, back.1, flags::CHAIN | flags::DELETED, format, &[])
     } else {
@@ -1727,6 +1747,8 @@ pub fn update_records(
     targets: &[(u32, u16, Vec<u8>)],
     format_no: u8,
 ) -> Result<DmlOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     if targets.is_empty() {
         return Ok(DmlOutcome { tx_id: 0, affected: 0 });
     }
@@ -1764,6 +1786,8 @@ pub fn update_record_under(
     image: &[u8],
     format_no: u8,
 ) -> Result<(), String> {
+    let mut own = crate::PagesOf::record(file, page_no);
+    let file: &mut crate::Image = &mut own;
     let (b_page, b_line, _, delta) =
         push_back_version_for(file, page_size, rel, page_no, slot, Some((image, format_no)))?;
     // rhd_delta: this version's prior is stored as differences against it
@@ -1929,6 +1953,8 @@ pub fn delete_records(
     rel: u16,
     targets: &[(u32, u16)],
 ) -> Result<DmlOutcome, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
     // the empty check comes FIRST: a statement that deletes nothing
     // burns no transaction id (a unit test holds this - it is what
     // makes `DELETE ... WHERE <no match>` free)
@@ -1958,6 +1984,8 @@ pub fn delete_records_under(
         return Ok(DmlOutcome { tx_id: 0, affected: 0 });
     }
     for (page_no, slot) in targets {
+        let mut own = crate::PagesOf::record(file, *page_no);
+        let file: &mut crate::Image = &mut own;
         let (b_page, b_line, format) = push_back_version(file, page_size, rel, *page_no, *slot)?;
         let stub = fill_to_rhdf(rhd_bytes(tx, b_page, b_line, flags::DELETED, format, &[]));
         rewrite_primary(file, page_size, *page_no, *slot, &stub)?;

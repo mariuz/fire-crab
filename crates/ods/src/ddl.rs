@@ -8157,6 +8157,10 @@ fn mark_index_slot_dropped(
 }
 
 /// An index's (relation name, RDB$SYSTEM_FLAG) from RDB$INDICES.
+pub fn index_table(file: &crate::Image, page_size: usize, index_name: &str) -> Option<String> {
+    find_index_relation(file, page_size, index_name).map(|(table, _)| table)
+}
+
 fn find_index_relation(file: &crate::Image, page_size: usize, index_name: &str) -> Option<(String, i64)> {
     let rel = crate::resolve_relation(file, page_size, "RDB$INDICES")?;
     let formats = system_relation_formats(file, page_size, "RDB$INDICES")?;
@@ -9104,6 +9108,7 @@ fn write_foreign_key_full(
     if ref_type == 1 || is_view(file, page_size, &fk.ref_table) {
         return Err(format!("attempt to reference a view ({}) in a foreign key", fk.ref_table.trim()));
     }
+    refuse_local(file, page_size, &fk.ref_table, "FOREIGN KEY")?;
     let (uq_constraint, partner_index) =
         find_partner_key(file, page_size, &fk.ref_table, &fk.ref_columns).ok_or_else(|| {
             if fk.ref_columns.is_empty() {
@@ -9676,10 +9681,6 @@ fn private_numbers(count: u64) -> u64 {
     NEXT.fetch_add(count, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The relation ids of an attachment's own tables: the last 1024 there
-/// are, which is as many as the engine lets a connection have.
-const PRIVATE_RELATIONS: std::ops::RangeInclusive<u16> = 31744..=32767;
-
 /// One attempt at a run of `count` numbers from a counter reading `cur`:
 /// the first number of the run, and the value to leave in the counter.
 /// `holds_next` counters (RDB$RELATIONS) store the number to issue NEXT,
@@ -9746,10 +9747,10 @@ fn next_relation_id(
 ) -> Result<u16, String> {
     let used: std::collections::HashSet<u64> = rels.iter().map(|(id, _)| *id as u64).collect();
     if file.private_writes {
-        return PRIVATE_RELATIONS.clone().find(|id| !used.contains(&(*id as u64))).ok_or_else(|| "no relation id left".to_string());
+        return crate::PRIVATE_RELATIONS.clone().find(|id| !used.contains(&(*id as u64))).ok_or_else(|| "no relation id left".to_string());
     }
     // (an attachment's own tables are not the file's highest ids)
-    let fallback = rels.iter().map(|(id, _)| *id).filter(|id| !PRIVATE_RELATIONS.contains(id)).max().unwrap_or(127).max(127) as u64 + 1;
+    let fallback = rels.iter().map(|(id, _)| *id).filter(|id| !crate::PRIVATE_RELATIONS.contains(id)).max().unwrap_or(127).max(127) as u64 + 1;
     let id = draw_from_counter(file, page_size, "RDB$RELATIONS", true, 128, 1, &used, fallback)?;
     u16::try_from(id).map_err(|_| "no relation id left".to_string())
 }
@@ -13447,6 +13448,37 @@ pub fn blr_names_resolve(
     Ok(())
 }
 
+/// Is this commit-time work about an attachment's own table?
+pub(crate) fn deferred_is_private(file: &crate::Image, page_size: usize, d: &crate::DdlDeferred) -> bool {
+    use crate::DdlDeferred::*;
+    let _wide = crate::tra::ReaderViewGuard::wide();
+    let table = |n: &str| {
+        crate::resolve_relation(file, page_size, n.trim_end()).is_some_and(|r| file.is_private_relation(r))
+    };
+    match d {
+        DropRelation { rel } => file.is_private_relation(*rel),
+        DropIndexSlot { irt_page: page, .. } | PurgeRowChain { page, .. } => *page >= crate::PRIVATE_PAGE,
+        FreeBlob { rel, recno } => {
+            crate::dpm::page_of(file, page_size, *rel, *recno).is_some_and(|(page, _)| page >= crate::PRIVATE_PAGE)
+        }
+        CreateRelationStorage { name } | RefreshRuntime { name } => table(name),
+        CreateIndexStorage { name } => index_table(file, page_size, name).is_some_and(|t| table(&t)),
+        GrantPrivileges { name, object_type } => matches!(object_type, 0 | 1) && table(name),
+        FieldChanged { .. } | StoreDependencies { .. } | CheckDependents { .. } => false,
+    }
+}
+
+/// Refuse a statement that would tie `table` to the file's metadata when
+/// it is an attachment's own (isc_dsql_ltt_invalid_reference).
+pub fn refuse_local(file: &crate::Image, page_size: usize, table: &str, what: &str) -> Result<(), String> {
+    let own = file.has_private()
+        && crate::resolve_relation(file, page_size, table.trim_end()).is_some_and(|r| file.is_private_relation(r));
+    if own {
+        return Err(format!("LOCAL TEMPORARY TABLE {} cannot be referenced in {what}", table.trim_end()));
+    }
+    Ok(())
+}
+
 pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, kind: i64, name: &str) -> Result<(), String> {
     let _wide = crate::tra::ReaderViewGuard::wide();
     let mut more: Vec<Vec<u8>> = Vec::new();
@@ -13599,6 +13631,12 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
                     }
                 }
             }
+        }
+    }
+    // WHAT EVERYBODY SHARES DOES NOT NAME WHAT ONE ATTACHMENT HAS
+    for (n, t, _) in &deps {
+        if *t == 0 {
+            refuse_local(file, page_size, n, "persistent metadata")?;
         }
     }
     if kind == 19 {
@@ -17302,7 +17340,7 @@ mod tests {
         create_index(&mut f, PS, "MINE", "MINE_A", &["A".to_string()], true, false, false, None).unwrap();
 
         let rel = crate::resolve_relation(&f, PS, "MINE").expect("the table is found");
-        assert_eq!(rel, *PRIVATE_RELATIONS.start());
+        assert_eq!(rel, *crate::PRIVATE_RELATIONS.start());
         assert_eq!(relation_columns(&f, PS, "MINE").iter().map(|c| c.name.trim_end().to_string()).collect::<Vec<_>>(), ["A", "B"]);
         let formats = crate::relation_formats(&f, PS, rel);
         assert_eq!(formats.len(), 1);
@@ -17318,6 +17356,17 @@ mod tests {
         let kinds: Vec<u8> = f.changed_pages(&base).iter().map(|n| f.page(*n).unwrap()[0]).collect();
         assert!(kinds.iter().all(|k| [crate::PageType::Header as u8, crate::PageType::TransactionInventory as u8].contains(k)), "{kinds:?}");
         assert_eq!(f.num_pages(), base.num_pages());
+
+        // ALTER, and what its commit finishes, stay off it too
+        let altered = f.clone();
+        f.private_writes = true;
+        alter_table_add_columns(&mut f, PS, "MINE", &[(col("C"), None)]).unwrap();
+        f.private_writes = false;
+        let deferred = std::mem::take(&mut f.ddl_deferred);
+        dml::apply_ddl_deferred(&mut f, PS, &deferred).unwrap();
+        assert_eq!(relation_columns(&f, PS, "MINE").len(), 3);
+        let kinds: Vec<u8> = f.changed_pages(&altered).iter().map(|n| f.page(*n).unwrap()[0]).collect();
+        assert!(kinds.iter().all(|k| [crate::PageType::Header as u8, crate::PageType::TransactionInventory as u8].contains(k)), "alter: {kinds:?}");
 
         // a table of everybody's, created by the same attachment, stays
         // off the private pages and takes the number it would have had

@@ -191,6 +191,18 @@ fn registry() -> &'static Mutex<HashMap<String, Arc<DbMetadata>>> {
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A cache of ONE ATTACHMENT'S, for as long as it has tables nobody else
+/// sees: what the catalog says to it is not what it says to the others.
+/// [DbMetadata::sync_epoch] against the shared cache's generation drops it
+/// with that one. Its generations are numbers no other cache ever has, so
+/// an answer kept elsewhere under "this cache, this generation" is never
+/// taken for another attachment's.
+pub fn private() -> Arc<DbMetadata> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let generation = NEXT.fetch_add(1, Ordering::Relaxed) << 32;
+    Arc::new(DbMetadata { cache: Mutex::new(Cache { generation, epoch: u64::MAX, ..Cache::default() }) })
+}
+
 /// The metadata cache of one database, keyed the way the buffer pool
 /// and the lock table are.
 pub fn for_path(path: &str) -> Arc<DbMetadata> {
