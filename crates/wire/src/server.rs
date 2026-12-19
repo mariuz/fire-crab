@@ -11360,6 +11360,9 @@ enum Plan {
         fks: Vec<fire_crab_ods::ddl::ForeignKeyDef>,
         /// RDB$RELATION_TYPE: 0 persistent, 4 GTT preserve, 5 GTT delete
         relation_type: i64,
+        /// `CREATE TABLE .. AS <query> [WITH DATA]`: the query the new
+        /// table is filled from, in the same statement and transaction
+        fill: Option<String>,
     },
     /// `CREATE [UNIQUE] [ASC|DESC] INDEX <name> ON <table> (cols)`:
     /// irt slot + empty root + catalog rows + backfill of existing rows
@@ -32525,6 +32528,280 @@ fn exception_exists(db: &Database, name: &str) -> bool {
     found
 }
 
+/// `CREATE [GLOBAL TEMPORARY] TABLE <t> [(<names>)] AS <query> [WITH [NO]
+/// DATA] [ON COMMIT ..]`, the query bare or in parentheses. The columns come
+/// from the query (measured on 2182, `qa/serve-real-ctas.sh`):
+///
+/// - an item that names a column takes that column's EXACT type - a named
+///   domain is referred to, an automatic one's type is copied, without the
+///   column's own DEFAULT - unless the column is computed;
+/// - a NOT NULL domain the query can answer NULL for (an outer join) is
+///   copied without its name;
+/// - anything else takes the type the query describes;
+/// - what the query cannot answer NULL for is NOT NULL, as a constraint.
+///
+/// The table is then filled by an INSERT of its own ([Plan::CreateTable]'s
+/// `fill`). What the engine refuses, it refuses at EXECUTE.
+fn plan_create_table_as(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let s = sql.trim_end().trim_end_matches(';').trim_end();
+    let masked = mask_literals(&s.to_ascii_uppercase());
+    let lead = s.len() - s.trim_start().len();
+    if find_word(&masked, "CREATE", 0) != Some(lead) {
+        return None;
+    }
+    let table_kw = find_word(&masked, "TABLE", lead + "CREATE".len())?;
+    let between: Vec<&str> = masked[lead + "CREATE".len()..table_kw].split_whitespace().collect();
+    let gtt = match between.as_slice() {
+        [] => false,
+        ["GLOBAL", "TEMPORARY"] => true,
+        _ => return None,
+    };
+    let head_at = table_kw + "TABLE".len();
+    let as_at = find_word_depth0(&masked, "AS", head_at)?;
+    let head = s[head_at..as_at].trim();
+    let (name_raw, names) = match head.find('(') {
+        Some(p) => {
+            let close = head.rfind(')')?;
+            if !head[close + 1..].trim().is_empty() {
+                return None;
+            }
+            (head[..p].trim(), Some(split_ident_list(&head[p + 1..close])?))
+        }
+        None => (head, None),
+    };
+    let name = canon_ident(name_raw)?;
+    let dbr = db.as_ref()?;
+    // the clauses after the query, from the end
+    let (mut from, mut to) = (as_at + "AS".len(), s.len());
+    let ends = |to: usize, words: &[&str]| -> Option<usize> {
+        let mut at = to;
+        for w in words.iter().rev() {
+            at = masked[..at].trim_end().len();
+            let k = at.checked_sub(w.len())?;
+            let part_word = masked[..k].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+            if &masked[k..at] != *w || part_word {
+                return None;
+            }
+            at = k;
+        }
+        Some(at)
+    };
+    let mut relation_type: i64 = if gtt { 5 } else { 0 };
+    for (what, kind) in [("DELETE", 5), ("PRESERVE", 4)] {
+        if let Some(at) = ends(to, &["ON", "COMMIT", what, "ROWS"]) {
+            if !gtt {
+                return None;
+            }
+            relation_type = kind;
+            to = at;
+            break;
+        }
+    }
+    let mut with_data = true;
+    if let Some(at) = ends(to, &["WITH", "NO", "DATA"]) {
+        (with_data, to) = (false, at);
+    } else if let Some(at) = ends(to, &["WITH", "DATA"]) {
+        to = at;
+    }
+    // the parentheses around the whole of it
+    loop {
+        from += s[from..to].len() - s[from..to].trim_start().len();
+        to = from + s[from..to].trim_end().len();
+        if !masked[from..to].starts_with('(') || !masked[from..to].ends_with(')') {
+            break;
+        }
+        let mut depth = 0i32;
+        let closes = masked[from..to].char_indices().find_map(|(i, c)| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            (depth == 0).then_some(from + i)
+        });
+        if closes != Some(to - 1) {
+            break;
+        }
+        (from, to) = (from + 1, to - 1);
+    }
+    if from >= to {
+        return None;
+    }
+    // planned where it stands in the statement, so a place the engine names
+    // is the statement's
+    let placed: String =
+        s[..from].bytes().map(|c| if matches!(c, b'\n' | b'\r') { c as char } else { ' ' }).chain(s[from..to].chars()).collect();
+    // `(<query>) ROWS n`: the rows of it as a table
+    let tail = masked[from..to].starts_with('(').then(|| {
+        let mut depth = 0i32;
+        masked[from..to].char_indices().find_map(|(i, c)| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            (depth == 0).then_some(from + i + 1)
+        })
+    });
+    let tabled = tail.flatten().and_then(|close| {
+        let word = masked[close..to].trim_start();
+        ["ROWS", "FETCH", "OFFSET"]
+            .iter()
+            .any(|k| find_word(word, k, 0) == Some(0))
+            .then(|| format!("SELECT * FROM {} FC$Q {}", &s[from..close], &s[close..to]))
+    });
+    let placed = tabled.clone().unwrap_or(placed);
+    let select = tabled.as_deref().unwrap_or(&s[from..to]);
+    let refused = |inner: EvalErr| Some((Plan::CreateTableRefused { name: name.clone(), inner, burn: None }, Vec::new()));
+    let (plan, params) = plan_query(&placed, db);
+    match plan {
+        Plan::RefusedEval(e) => return refused(e),
+        Plan::Refused => return diagnose_refusal(&placed, db).and_then(refused),
+        _ => {}
+    }
+    if !params.is_empty() {
+        return refused(EvalErr::Status(vec![
+            StatusItem::Gds(GDS_DSQL_ERROR),
+            StatusItem::Gds(335544583), // isc_dsql_sqlda_err
+            StatusItem::Gds(336003109), // isc_dsql_no_input_sqlda
+        ]));
+    }
+    let out = output_cols_of(&plan);
+    if out.is_empty() {
+        return None;
+    }
+    let invalid = |sqlcode: i32, code: i32, arg: Option<String>| {
+        let mut v = vec![
+            StatusItem::Gds(GDS_SQLERR),
+            StatusItem::Num(sqlcode),
+            StatusItem::Gds(GDS_DSQL_COMMAND_ERR),
+            StatusItem::Gds(code),
+        ];
+        v.extend(arg.map(StatusItem::Str));
+        EvalErr::Status(v)
+    };
+    match &names {
+        Some(n) if n.len() != out.len() => return refused(invalid(-607, 335544599, None)), // isc_num_field_err
+        Some(_) => {}
+        None => {
+            let first = split_union(select).and_then(|(b, _)| b.first().cloned()).unwrap_or_else(|| select.to_string());
+            if let Some((proj, ..)) = split_query(&first) {
+                for item in split_top_level_commas(strip_select_modifiers(proj)) {
+                    if !view_item_names_its_column(item) {
+                        return refused(invalid(-607, 335544598, None)); // isc_specify_field_err
+                    }
+                }
+            }
+        }
+    }
+    let mut cols: Vec<fire_crab_ods::ddl::ColumnDef> = Vec::with_capacity(out.len());
+    for (i, c) in out.iter().enumerate() {
+        let col_name = match &names {
+            Some(n) => n[i].clone(),
+            None => c.name.trim_end().to_string(),
+        };
+        if col_name.is_empty() {
+            return refused(invalid(-607, 335544598, None));
+        }
+        if cols.iter().any(|p| p.name == col_name) {
+            // isc_dsql_col_more_than_once_view
+            return refused(invalid(-104, 336397238, Some(col_name)));
+        }
+        let mut nullable = c.sql_type & 1 != 0;
+        let named = match (&c.expr, &c.relation, &c.fname) {
+            (None, Some(t), Some(f)) => fire_crab_ods::ddl::source_column(&dbr.bytes(), dbr.page_size, t, f),
+            _ => None,
+        };
+        let mut col = match named {
+            Some((source, false, dom_not_null, def)) => {
+                let auto = source.strip_prefix("RDB$").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+                let mut col = def;
+                if !auto && !(dom_not_null && nullable) {
+                    col.domain = Some(format!("\"{}\"", source.replace('"', "\"\"")));
+                }
+                col
+            }
+            named => {
+                // a COMPUTED column is nullable, whatever it computes
+                nullable |= named.is_some();
+                let Some(col) = query_col_to_coldef(c) else {
+                    if trace_on() {
+                        eprintln!("[srv] create table {} as: the type of column {} (sqltype {})", name, col_name, c.sql_type);
+                    }
+                    return None;
+                };
+                col
+            }
+        };
+        if !col.dims.is_empty() {
+            return None; // an ARRAY column: the INSERT does not carry one
+        }
+        col.name = col_name;
+        col.not_null = !nullable;
+        col.not_null_constraint = !nullable;
+        cols.push(col);
+    }
+    let fill = with_data.then(|| select.to_string());
+    Some((
+        Plan::CreateTable { name, cols, constraints: Vec::new(), fks: Vec::new(), relation_type, fill },
+        Vec::new(),
+    ))
+}
+
+/// The type of a table column made from a query's EXPRESSION ([ProjCol]'s
+/// describe): [projcol_to_coldef]'s, with the types a view's column does not
+/// take, a literal's text in the attachment's character set, and the
+/// precision a table column is given - 0 for an exact number that is no
+/// NUMERIC (measured: `1.25` is BIGINT scale -2, sub_type 0, precision 0).
+fn query_col_to_coldef(c: &ProjCol) -> Option<fire_crab_ods::ddl::ColumnDef> {
+    let plain = |field_type: i16, dt: u8, length: u16, precision: Option<i16>| {
+        let base = projcol_to_coldef(&ProjCol { sql_type: 496, ..c.clone() }, "")?;
+        Some(fire_crab_ods::ddl::ColumnDef {
+            field_type,
+            dtype: dt,
+            length,
+            scale: 0,
+            sub_type: 0,
+            precision,
+            char_len: None,
+            charset_id: None,
+            ..base
+        })
+    };
+    match c.sql_type & !1 {
+        32760 => return plain(24, dtype::DEC64, 8, Some(16)),
+        32762 => return plain(25, dtype::DEC128, 16, Some(34)),
+        32756 => return plain(28, dtype::SQL_TIME_TZ, 8, None),
+        32754 => return plain(29, dtype::TIMESTAMP_TZ, 12, None),
+        _ => {}
+    }
+    let mut col = projcol_to_coldef(c, "")?;
+    match col.field_type {
+        7 | 8 | 16 | 26 => {
+            col.sub_type = c.sub_type as i16;
+            if col.sub_type == 0 {
+                col.precision = Some(0);
+            }
+        }
+        14 | 37 => {
+            let (cs, ttype) = match view_text_cs(c) {
+                Some(cs) if c.sub_type >= 0 => (cs, c.sub_type as i16),
+                Some(cs) => (cs, cs as i16),
+                None => {
+                    let cs = CURRENT_ATT_CS.with(|a| a.get());
+                    let bpc = fire_crab_ods::intl::bytes_per_char(cs).max(1) as u16;
+                    let chars = if bpc == 1 { c.oct_length } else { c.length }.max(0) as u16;
+                    let bytes = chars.saturating_mul(bpc);
+                    col.char_len = Some(chars);
+                    col.length = if col.field_type == 37 { bytes.saturating_add(2) } else { bytes };
+                    (cs, cs as i16)
+                }
+            };
+            col.charset_id = Some(cs);
+            col.sub_type = ttype;
+        }
+        261 => {
+            // the describe's scale is a text blob's character set
+            col.charset_id = (col.sub_type == 1).then_some(c.scale as u8);
+            col.scale = 0;
+        }
+        _ => {}
+    }
+    Some(col)
+}
+
 /// Parse `CREATE TABLE <name> (<col defs>)`. Only plain column lists -
 /// constraints, options and every other CREATE verb refuse (the caller
 /// answers a real SQL error, never the fallback: a client must never
@@ -33246,7 +33523,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
         }
     }
     Some((
-        Plan::CreateTable { name, cols, constraints, fks, relation_type },
+        Plan::CreateTable { name, cols, constraints, fks, relation_type, fill: None },
         Vec::new(),
     ))
 }
@@ -47605,7 +47882,77 @@ fn execute_dml_collecting_inner(
         }
         return Ok((0, 0, 0));
     }
+    if let Plan::CreateTable { name, cols, constraints, fks, relation_type, fill: Some(query) } = plan {
+        // CREATE TABLE .. AS .. WITH DATA: the table, then its rows by an
+        // INSERT of its own, as the engine does it - ONE statement, so an
+        // INSERT that fails takes the table with it. The transaction's id
+        // is drawn first, for the reason RECREATE gives below.
+        if let Some(db) = database.as_mut() {
+            if db.write_tx().is_none() {
+                let (w, tx) = db.work_copy_with_tx()?;
+                db.install_dirty(w);
+                db.adopt_tx(tx);
+            }
+        }
+        let before = database.as_ref().map(|d| d.bytes());
+        let marks = database
+            .as_ref()
+            .map(|d| (d.ddl_deferred.len(), d.windows.last().map(|w| (w.residue.len(), w.deferred.len()))));
+        let table = Plan::CreateTable {
+            name: name.clone(),
+            cols: cols.clone(),
+            constraints: constraints.clone(),
+            fks: fks.clone(),
+            relation_type: *relation_type,
+            fill: None,
+        };
+        execute_dml_collecting_inner(&table, database, args, ctx, None)?;
+        let quoted = |n: &str| format!("\"{}\"", n.trim_end().replace('"', "\"\""));
+        let list: Vec<String> = cols.iter().map(|c| quoted(&c.name)).collect();
+        let insert = format!("INSERT INTO {} ({}) {}", quoted(name), list.join(", "), query);
+        let filled = match plan_immediate(&insert, database) {
+            Some((Plan::RefusedEval(e), _)) => Err(ExecErr::Eval(e)),
+            Some((p, ps)) if ps.is_empty() && !matches!(p, Plan::Refused) => {
+                execute_dml_collecting(&p, database, &[], ctx, None)
+            }
+            _ => Err(ExecErr::Text("CREATE TABLE AS: a query outside this server's INSERT".into())),
+        };
+        if let Err(e) = filled {
+            if let (Some(img), Some(db)) = (before, database.as_mut()) {
+                db.shared.publish_image(img);
+                if let Some((a, win)) = marks {
+                    db.ddl_deferred.truncate(a);
+                    if let (Some((r, d)), Some(w)) = (win, db.windows.last_mut()) {
+                        w.residue.truncate(r);
+                        w.deferred.truncate(d);
+                    }
+                }
+                db.invalidate_meta();
+            }
+            return Err(match e {
+                ExecErr::Eval(inner) => ExecErr::Eval(EvalErr::DdlFailed {
+                    verb: 336397286, // isc_dsql_create_table_failed
+                    object: format!("\"PUBLIC\".{}", quoted(name)),
+                    inner: Box::new(inner),
+                }),
+                e => e,
+            });
+        }
+        return Ok((0, 0, 0));
+    }
     if let Plan::Recreate(inner) = plan {
+        // isc_dsql_create_table_failed under a RECREATE is
+        // isc_dsql_recreate_table_failed
+        let renamed = |e: ExecErr| match e {
+            ExecErr::Eval(EvalErr::DdlFailed { verb: 336397286, object, inner }) => {
+                ExecErr::Eval(EvalErr::DdlFailed { verb: 336397289, object, inner })
+            }
+            e => e,
+        };
+        // refused whatever is there, so nothing is dropped
+        if matches!(inner.as_ref(), Plan::CreateTableRefused { .. }) {
+            return execute_dml_collecting(inner, database, args, ctx, affected).map_err(renamed);
+        }
         // RECREATE VIEW over a TABLE is the missing-view -607 "View @1
         // does not exist" (42S02) under the RECREATE verb, and the table
         // stays (measured) - the mirror of DROP TABLE over a view
@@ -47670,7 +48017,7 @@ fn execute_dml_collecting_inner(
                 db.invalidate_meta();
             }
         }
-        return created;
+        return created.map_err(renamed);
     }
     // the upsert recurses BEFORE the working copy is taken: each half
     // commits through the ordinary path, and the row count of the
@@ -47855,7 +48202,7 @@ fn execute_dml_collecting_inner(
         own
     };
     let counts = match plan {
-        Plan::CreateTable { name, cols, constraints, fks, relation_type } => {
+        Plan::CreateTable { name, cols, constraints, fks, relation_type, .. } => {
             let mut cols = cols.clone();
             apply_db_charset(&mut cols, db_default_charset(&work, db.page_size));
             // a CREATE that fails after drawing (a constraint named like an
@@ -76394,6 +76741,10 @@ fn mark_not_null_cols(cols: &mut [ProjCol], db: &Database, table: &str) {
     for c in cols.iter_mut() {
         let nullable = match &c.expr {
             None => !(c.relation.as_deref().is_some_and(|r| r == table) && is_nn(c.field_id)),
+            // a COMPUTED column (an expression that still names its
+            // relation) is nullable, whatever it computes (measured:
+            // `COMPUTED BY (ID + 1)` over a NOT NULL ID)
+            Some(_) if c.relation.is_some() => true,
             Some(e) => expr_nullable(e, &is_nn),
         };
         if !nullable {
@@ -117767,6 +118118,77 @@ enum Proj {
     Items(Vec<SelItem>),
 }
 
+/// Is this statement with a PSQL body cut off before the body's end? What a
+/// client under `SET AUTOTERM ON` (PREPARE_REQUIRE_SEMICOLON) has to be told:
+/// it sends the text up to each `;` in turn and goes on reading while the
+/// answer is isc_command_end_err2. The body is finished when the BEGIN that
+/// is not a nested routine's is closed by the text's last word; a statement
+/// with no `AS` (`ALTER TRIGGER T INACTIVE`) or an EXTERNAL one has no body.
+fn unfinished_body(sql: &str) -> bool {
+    let masked = mask_literals(&sql.to_ascii_uppercase());
+    let body = masked.trim_end();
+    let body = body.strip_suffix(';').unwrap_or(body);
+    let (mut words, mut depth): (Vec<&str>, i32) = (Vec::new(), 0);
+    let (mut at, b) = (0usize, body.as_bytes());
+    while at < b.len() {
+        match b[at] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'"' => {
+                at += 1;
+                while at < b.len() && b[at] != b'"' {
+                    at += 1;
+                }
+                if depth == 0 {
+                    words.push("\"");
+                }
+            }
+            c if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' => {
+                let from = at;
+                while at < b.len() && (b[at].is_ascii_alphanumeric() || b[at] == b'_' || b[at] == b'$') {
+                    at += 1;
+                }
+                if depth == 0 {
+                    words.push(&body[from..at]);
+                }
+                continue;
+            }
+            _ if depth == 0 && !b[at].is_ascii_whitespace() => words.push(";"),
+            _ => {}
+        }
+        at += 1;
+    }
+    let head = match words.as_slice() {
+        ["CREATE", "OR", "ALTER", r @ ..] | ["CREATE" | "ALTER" | "RECREATE", r @ ..] => r,
+        _ => &words[..],
+    };
+    let after = match head {
+        ["PROCEDURE" | "FUNCTION" | "TRIGGER" | "PACKAGE", r @ ..] if head.len() < words.len() => r,
+        ["EXECUTE", "BLOCK", r @ ..] => r,
+        _ => return false,
+    };
+    let Some(as_at) = after.iter().position(|w| *w == "AS") else {
+        // no body yet, unless the statement is one that has none
+        return false;
+    };
+    if after[..as_at].contains(&"EXTERNAL") {
+        return false;
+    }
+    // BEGIN and CASE open, END closes; only a BEGIN's END ends a body
+    let mut open: Vec<bool> = Vec::new();
+    let mut closed_last = false;
+    for w in &after[as_at + 1..] {
+        closed_last = false;
+        match *w {
+            "BEGIN" => open.push(true),
+            "CASE" => open.push(false),
+            "END" => closed_last = open.pop() == Some(true) && open.is_empty(),
+            _ => {}
+        }
+    }
+    !closed_last
+}
+
 /// Replace the contents of single-quoted string literals (and the quotes)
 /// with `X`, preserving byte length, so keyword searches never match a
 /// `WHERE`/`ORDER` that lives inside a literal. `''` is an escaped quote.
@@ -130923,7 +131345,8 @@ fn plan_recreate(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descript
         return None;
     }
     let create_sql = format!("CREATE {}", s["RECREATE".len()..].trim_start());
-    let (create, descs) = plan_create_table(&create_sql, db.as_ref())
+    let (create, descs) = plan_create_table_as(&create_sql, db)
+        .or_else(|| plan_create_table(&create_sql, db.as_ref()))
         .or_else(|| plan_create_view(&create_sql, db))
         .or_else(|| plan_create_procedure(&create_sql, db))
         .or_else(|| plan_create_exception(&create_sql))
@@ -130932,6 +131355,9 @@ fn plan_recreate(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descript
         .or_else(|| plan_create_trigger(&create_sql, db))
         .or_else(|| plan_create_package_body(&create_sql))
         .or_else(|| plan_create_package(&create_sql))?;
+    if matches!(create, Plan::CreateTableRefused { .. }) {
+        return Some((Plan::Recreate(Box::new(create)), descs));
+    }
     // a CREATE VIEW the engine refuses at execute is served UNWRAPPED, so
     // nothing is dropped: the statement fails as a whole and the old view
     // stays (measured), under the RECREATE VIEW verb
@@ -131001,6 +131427,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                     .or_else(|| plan_grant(text))
                     .or_else(|| plan_grant_role(text))
                     .or_else(|| plan_recreate(text, database))
+                    .or_else(|| plan_create_table_as(text, database))
                     .or_else(|| plan_create_table(text, database.as_ref()))
                     .or_else(|| plan_create_trigger(text, database))
                     .or_else(|| plan_alter_trigger(text, database))
@@ -131526,9 +131953,9 @@ fn insert_select(
     // hold (measured: `INSERT INTO T3 SELECT X, X * 2 FROM P1` inserts
     // P1's rows on the engine; here it failed at execute)
     let mut materialised = src.clone();
-    let (src, from_proc) = match materialise_procedures(&mut materialised, database, ctx, args, None) {
-        Ok(true) => (&materialised, true),
-        Ok(false) => (src, false),
+    let src = match materialise_procedures(&mut materialised, database, ctx, args, None) {
+        Ok(true) => &materialised,
+        Ok(false) => src,
         Err(e) => {
             return Err(match e.status {
                 Some(ev) => ExecErr::Eval(ev),
@@ -131554,8 +131981,9 @@ fn insert_select(
         // the raise)
         match branch_rows_res(src, db, args) {
             Ok(rows) => rows,
-            Err(e) if from_proc && !matches!(e, EvalErr::Unsupported) => return Err(ExecErr::Eval(e)),
-            Err(e @ EvalErr::StatementTimeout(_)) => return Err(ExecErr::Eval(e)),
+            // ...and so is any row of the source that does (measured: a
+            // divide by zero, a bad CAST)
+            Err(e) if !matches!(e, EvalErr::Unsupported) => return Err(ExecErr::Eval(e)),
             Err(_) => return Err("the SELECT feeding this INSERT is not one this server can run".into()),
         }
     };
@@ -149209,12 +149637,34 @@ fn after_auth(
                     eprintln!("[srv] op_prepare items: {:?}", prep_items);
                 }
                 read_int(&mut s, &mut dec)?; // buffer length
-                if best >= 20 {
-                    read_int(&mut s, &mut dec)?; // p_sqlst_flags (FB6/proto 20+)
-                }
+                // p_sqlst_flags (FB6/proto 20+): IStatement's
+                // PREPARE_REQUIRE_SEMICOLON is isql's SET AUTOTERM
+                let need_semicolon = best >= 20 && read_int(&mut s, &mut dec)? & 0x80 != 0;
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
                 {
-                        let raw_sql = stmt_text_decode(&sql, att_cs.id);
+                        let mut raw_sql = stmt_text_decode(&sql, att_cs.id);
+                        if need_semicolon {
+                            // the client has sent what it has up to a `;`:
+                            // a body that is not finished is told so, and
+                            // it sends more ([unfinished_body])
+                            let plain = entry_strip_comments(&raw_sql);
+                            if unfinished_body(&plain) {
+                                let (line, col) = line_col_of(raw_sql.trim_end());
+                                plan = std::rc::Rc::new(Plan::Refused);
+                                stmt_params = std::rc::Rc::new(Vec::new());
+                                let e = dsql_status(
+                                    -104,
+                                    GDS_COMMAND_END_ERR2,
+                                    vec![StatusItem::Num(line as i32), StatusItem::Num(col as i32)],
+                                );
+                                respond_eval_error(&mut s, &mut enc, &e)?;
+                                continue;
+                            }
+                            let kept = raw_sql.trim_end().strip_suffix(';').map(str::len);
+                            if let Some(n) = kept {
+                                raw_sql.truncate(n);
+                            }
+                        }
                         if std::env::var("FC_SRV_TRACE").is_ok() && raw_sql.contains("/*") {
                             eprintln!("[srv] prepare raw = {:?}", raw_sql);
                         }
@@ -149350,6 +149800,7 @@ fn after_auth(
                         .or_else(|| plan_grant(&stmt_sql))
                         .or_else(|| plan_grant_role(&stmt_sql))
                         .or_else(|| plan_recreate(&stmt_sql, &database))
+                        .or_else(|| plan_create_table_as(&stmt_sql, &database))
                         .or_else(|| plan_create_table(&stmt_sql, database.as_ref()))
                         .or_else(|| plan_create_trigger(&stmt_sql, &database))
                         .or_else(|| plan_alter_trigger(&stmt_sql, &database))
@@ -172626,6 +173077,7 @@ mod tests {
                 constraints: Vec::new(),
                 fks: Vec::new(),
                 relation_type: 0,
+                fill: None,
             }),
             "\"PUBLIC\".\"tq\""
         );
@@ -173388,6 +173840,35 @@ mod tests {
     /// [part_word_lint] names the word the grammar refuses, as sent, and
     /// passes every real part (measured on 2182: `extract(fortnight from
     /// d)` is Token unknown "fortnight" at column 16).
+    #[test]
+    fn an_unfinished_body_is_told_apart() {
+        for more in [
+            "create procedure p as declare a int;",
+            "create or alter procedure p as begin a = 1;",
+            "execute block as declare a int = case when 1 = 1 then 2 end;",
+            "execute block as begin a = case when b then 1 else 2 end;",
+            "create function f returns int as declare function g returns int as begin return 1; end begin return g();",
+            "create package p as begin procedure q;",
+            "execute block as begin if (a = 'end') then begin b = 1; end",
+            "create trigger t for x before insert as begin new.a = \";\";",
+        ] {
+            assert!(unfinished_body(more), "{more}");
+        }
+        for whole in [
+            "create procedure p as declare a int; begin a = 1; end;",
+            "create function f returns int as declare function g returns int as begin return 1; end begin return g(); end;",
+            "execute block as begin a = case when b then 1 else 2 end; end;",
+            "create package body p as begin procedure q as begin end end;",
+            "create function f(a int) returns int external name 'x!y' engine udr;",
+            "alter trigger t inactive;",
+            "alter procedure p sql security definer;",
+            "select cast(1 as int) from rdb$database;",
+            "create view v as select 1 x from rdb$database;",
+        ] {
+            assert!(!unfinished_body(whole), "{whole}");
+        }
+    }
+
     #[test]
     fn a_part_word_the_grammar_lacks_is_token_unknown_at_it() {
         let tok = |sql: &str| match part_word_lint(sql) {

@@ -39,6 +39,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   engine too when it opens the file. gbak carries a procedure's.
 - **AN INPUT PARAMETER MAY BE ASSIGNED** (Converted): `A = A + 1`, `INTO A`,
   `RETURNING_VALUES A` in a stored routine.
+- **CREATE TABLE .. AS <query>** (Converted, `qa/serve-real-ctas.sh`), with
+  names of its own, `WITH [NO] DATA`, GLOBAL TEMPORARY, IF NOT EXISTS and
+  RECREATE. A column keeps its source's exact type and named domain; what the
+  query cannot answer NULL for is NOT NULL; a fill that fails takes the table
+  with it.
+- **SET AUTOTERM ON** (Converted, `qa/serve-real-autoterm.sh`): a PSQL body
+  cut off at a `;` is answered "Unexpected end of command", which is how isql
+  knows to send more. It was refused at its first declaration.
+- **AN INSERT .. SELECT RAISES ITS SOURCE'S ERROR** (Bug): a divide by zero or
+  a bad CAST in the SELECT was a bare "Dynamic SQL Error".
+- **A COMPUTED COLUMN IS DESCRIBED NULLABLE** (Bug), whatever it computes.
 
 ## v0.4.0 — 2026-12-19
 

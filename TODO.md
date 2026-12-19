@@ -215,6 +215,12 @@ tests that met one:
       ACL (293)" bugcheck (grant.cpp:2905, measured on 2182).
 - [ ] REPORT UPSTREAM: the engine (2182) crashes when an `ALTER PACKAGE` has dropped the package's body and a
       function of it is then called in the same connection.
+- [ ] CREATE TABLE AS (2026-12-19, `qa/serve-real-ctas.sh`), what is left: an ARRAY column; a LOCAL TEMPORARY table;
+      an expression's COLLATION (`UPPER(A)` over UNICODE_CI makes a column of the set's default collation here); `WITH
+      CHECK OPTION` after it is a bare refusal (the engine: -104 at CHECK).
+- [ ] Met on the way (2026-12-19): `SELECT TZ + 1` over a TIMESTAMP WITH TIME ZONE is refused; `(<query>) ROWS 1` as a
+      statement; a nested PROCEDURE / FUNCTION is compiled and stored, but nothing here RUNS one (procedure, function, block); `INSERT .. VALUES (1 / 0)` is refused at
+      prepare (the engine: 22012 at execute); an undeclared variable in a body is a bare refusal (the engine: -206).
 - [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `UPDATE OR INSERT .. VALUES ((SELECT ..)) RETURNING ..
       INTO`; `MERGE .. USING (.. UNION ALL ..)` in a body; a stored `FOR SELECT COALESCE(X, 0) .. GROUP BY 1`;
       `EXECUTE STATEMENT (..) (NEW.ID) INTO NEW.X`. A range loop's compile errors (an unknown variable's -206, a

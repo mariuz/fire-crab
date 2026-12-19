@@ -6458,6 +6458,63 @@ pub fn relation_field_source(file: &crate::Image, page_size: usize, relation: &s
     out
 }
 
+/// A relation field's SOURCE - its RDB$FIELDS name, whether that field is
+/// COMPUTED, and its exact type as a column of its own - what `CREATE TABLE
+/// .. AS <query>` gives a column the query names directly.
+pub fn source_column(
+    file: &crate::Image,
+    page_size: usize,
+    relation: &str,
+    field: &str,
+) -> Option<(String, bool, bool, ColumnDef)> {
+    let source = relation_field_source(file, page_size, relation, field)?;
+    let dt = resolve_domain_type(file, page_size, &source)?;
+    let rel = crate::resolve_relation(file, page_size, "RDB$FIELDS")?;
+    let formats = system_relation_formats(file, page_size, "RDB$FIELDS")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
+    let cols = relation_columns(file, page_size, "RDB$FIELDS");
+    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+    let (name_f, pr_f, seg_f, comp_f) =
+        (fid("RDB$FIELD_NAME")?, fid("RDB$FIELD_PRECISION")?, fid("RDB$SEGMENT_LENGTH")?, fid("RDB$COMPUTED_BLR")?);
+    let mut row: Option<(Option<i16>, Option<u16>, bool)> = None;
+    walk_rows(file, page_size, rel, descs, |v| {
+        if row.is_none() && text_eq(v.get(name_f), &source) {
+            let int = |f: usize| match v.get(f) {
+                Some(Value::Int(i)) => Some(*i),
+                _ => None,
+            };
+            row = Some((
+                int(pr_f).map(|p| p as i16),
+                int(seg_f).map(|s| s as u16),
+                matches!(v.get(comp_f), Some(Value::Blob(..))),
+            ));
+        }
+    });
+    let (precision, segment_length, computed) = row?;
+    let def = ColumnDef {
+        name: field.to_string(),
+        field_type: dt.field_type,
+        dtype: dt.dtype,
+        length: dt.length,
+        scale: dt.scale,
+        sub_type: dt.sub_type,
+        precision,
+        char_len: dt.char_len,
+        dims: dt.dims,
+        segment_length,
+        charset_id: dt.charset_id,
+        not_null: false,
+        not_null_constraint: false,
+        not_null_at: 0,
+        not_null_name: None,
+        default: None,
+        domain: None,
+        identity: None,
+        computed: None,
+    };
+    Some((source, computed, dt.not_null, def))
+}
+
 pub fn restore_view(
     file: &mut crate::Image,
     page_size: usize,
