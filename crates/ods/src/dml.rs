@@ -199,7 +199,7 @@ pub fn set_tx_state(
     let (tip_page, byte, shift) = tip_bits_at(file, page_size, tx)?;
     let page = crate::page_mut(file, page_size, tip_page).ok_or("TIP page outside the file")?;
     let b = page.get_mut(byte).ok_or("TIP byte outside the page")?;
-    *b = (*b & !(0b11 << shift)) | ((state as u8) << shift);
+    *b = crate::tip::with_state(*b, shift as usize, state);
     Ok(())
 }
 

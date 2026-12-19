@@ -207,6 +207,15 @@ first link-time replacement (the real engine decompressing every record
 with `sqz.rs`). Next: request-level fixtures, the conversion functions,
 then auth and the provider.
 
+### Beside every phase
+
+26. **Formal verification** - begun 2026-12-19. Proofs by the Kani model
+    checker, beside the code and run by `qa/verify.sh`: first the bytes on
+    the page and the lock matrix, then the page readers on damaged input,
+    index key order, the lock table and the careful write order, and the
+    transaction protocols as a TLA+ model. What is proved, and for which
+    inputs: [formal-verification.md](formal-verification.md).
+
 ## Open backlog, re-measured 2026-12-12
 
 Every bullet below was run on both servers (`qa/probe.sh`, a fresh

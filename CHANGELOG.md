@@ -18,6 +18,17 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-19 — the first proofs
+
+- **FORMAL VERIFICATION BEGUN** (`qa/verify.sh`, `docs/formal-verification.md`).
+  Fifteen proofs by the Kani model checker, each for EVERY input within its
+  bound: the lock matrix, and that the highest granted mode answers for all
+  that are granted; that ending a transaction changes no other's state; that
+  every index node header the format can hold is read back as written; that no
+  bytes make the readers of nodes, compressed records and difference files
+  panic or run off their buffer. No fault was found in what they cover. Six
+  faults put in by hand were each caught. They run in CI (`verify.yml`); what
+  comes next is in TODO.md.
 ## v0.4.2 — 2026-12-19
 
 A fix release: the entry below. In every version before it, one query with a

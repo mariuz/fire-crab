@@ -539,6 +539,31 @@ mod truncate_tests {
 mod tests {
     use super::*;
 
+    /// EVERY record up to 16 bytes, by way of two byte values. [runs]
+    /// decides by one question, whether a byte equals the one before it
+    /// (its look two ahead is asked only where the next is equal, and its
+    /// comparison with the run's first byte only inside the run), so a
+    /// record packs like the two-valued one with the same changes. A model
+    /// checker did not get through the growing run list; this is the same
+    /// claim by enumeration.
+    #[test]
+    fn every_short_record_packs_and_unpacks() {
+        for len in 0..=16usize {
+            for bits in 0..1u32 << len {
+                let record: Vec<u8> = (0..len).map(|i| if bits >> i & 1 == 1 { 0x41 } else { 0 }).collect();
+                let runs = runs(&record);
+                assert_eq!(runs.iter().map(|r| r.unsigned_abs() as usize).sum::<usize>(), len);
+                assert!(runs.iter().all(|r| (1..=127).contains(r) || *r <= -8), "{runs:?}");
+                let packed = pack(&record);
+                assert_eq!(packed.len(), packed_length(&runs));
+                let mut back = vec![0xFF; len];
+                assert_eq!(unpack_into(&packed, &mut back), Some(len));
+                assert_eq!(back, record);
+                assert_eq!(unpack(&packed).as_deref(), Some(&record[..]));
+            }
+        }
+    }
+
     #[test]
     fn unpack_into_is_unpack_and_refuses_what_does_not_fit() {
         for case in [&b""[..], &b"abc"[..], &[0u8; 1000][..], &[7u8; 70000][..], &b"abcaaaaaaaaaaaaadef"[..]] {
@@ -637,5 +662,64 @@ mod tests {
             })
             .collect();
         assert_eq!(unpack(&pack(&data)).unwrap(), data);
+    }
+}
+
+/// Proofs, for every input within the stated bound (`qa/verify.sh`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every run length the compressor may write, 3 to 2^32-1, is read
+    /// back as itself, whichever of the three forms it takes, and takes
+    /// the bytes [packed_length] said it would. (1 and 2 cannot be
+    /// written: their control bytes name the long forms.)
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn a_run_length_survives_its_form() {
+        let n: u32 = kani::any();
+        kani::assume(n >= 3);
+        let runs = [-(n as i64)];
+        let mut out = [0u8; 6];
+        let k = encode_runs(&runs, &[kani::any()], &mut out).unwrap();
+        assert_eq!(k, packed_length(&runs));
+        assert_eq!(unpacked_length(&out[..k]), n);
+    }
+
+    /// No stream makes the decompressor panic or write past the buffer,
+    /// and what it accepts has the length [unpacked_length] answers.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn unpack_into_is_total() {
+        let bytes: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let mut out = [0u8; 8];
+        if let Some(n) = unpack_into(&bytes[..len], &mut out) {
+            assert!(n <= out.len());
+            assert_eq!(unpacked_length(&bytes[..len]) as usize, n);
+        }
+    }
+
+    /// The part of a record [truncate] keeps fits the room it was given.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_truncated_record_fits() {
+        let run = || {
+            let r: i64 = kani::any();
+            kani::assume((r >= 1 && r <= 127) || (r <= -8 && r >= -(u16::MAX as i64) - 9));
+            r
+        };
+        let mut runs = vec![run(), run()];
+        let room: usize = kani::any();
+        kani::assume(room >= 1 && room < packed_length(&runs));
+        let total: usize = runs.iter().map(|r| r.unsigned_abs() as usize).sum();
+        let (taken, stored) = truncate(&mut runs, room);
+        assert!(stored <= room);
+        if !runs.is_empty() {
+            assert!(taken <= total);
+            assert!(stored < taken);
+            assert_eq!(stored, packed_length(&runs));
+        }
     }
 }

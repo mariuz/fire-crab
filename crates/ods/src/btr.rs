@@ -629,6 +629,11 @@ pub fn check_jump_table(bp: &BtreePage) -> Result<usize, String> {
 /// Port of `IndexNode::readNode` (btn.h:111): decode the node at
 /// `at`, returning None if the page ends mid-node.
 pub fn read_node(page: &[u8], at: usize, leaf: bool) -> Option<IndexNode> {
+    read_node_header(page, at, leaf).filter(|n| n.next_at <= page.len())
+}
+
+/// [read_node] before it asks whether the key bytes are on the page too.
+fn read_node_header(page: &[u8], at: usize, leaf: bool) -> Option<IndexNode> {
     let mut p = at;
     let first = *page.get(p)?;
     p += 1;
@@ -719,9 +724,6 @@ pub fn read_node(page: &[u8], at: usize, leaf: bool) -> Option<IndexNode> {
 
     node.data_at = p;
     node.next_at = p + node.length as usize;
-    if node.next_at > page.len() {
-        return None;
-    }
     Some(node)
 }
 
@@ -1388,5 +1390,79 @@ mod tests {
         bytes.extend_from_slice(&[0, 0]); // prefix 0, length 0
         let n = read_node(&bytes, 0, true).unwrap();
         assert_eq!(n.record_number, recno);
+    }
+}
+
+/// Proofs, for every input within the stated bound (`qa/verify.sh`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every node the engine's format can hold is read back as it was
+    /// written: all 2^41 record numbers, all page numbers, every prefix
+    /// and length below 2^14, leaf or not.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn a_node_header_is_read_as_written() {
+        let (leaf, end_bucket): (bool, bool) = (kani::any(), kani::any());
+        let (prefix, length): (u16, u16) = (kani::any(), kani::any());
+        kani::assume(prefix < 1 << 14 && length < 1 << 14);
+        let recno: i64 = kani::any();
+        kani::assume(recno >= 0 && recno < 1 << 41);
+        let page: u32 = kani::any();
+        let (head, n) = node_header(leaf, false, end_bucket, prefix, length, recno, page);
+        let node = read_node_header(&head[..n], 0, leaf).unwrap();
+        assert!(!node.is_end_level);
+        assert_eq!(node.is_end_bucket, end_bucket);
+        assert_eq!(node.record_number, recno as u64);
+        assert_eq!(node.page_number, if leaf { 0 } else { page });
+        assert_eq!((node.prefix, node.length), (prefix, length));
+        assert_eq!(node.data_at, n);
+        assert_eq!(node.next_at, n + length as usize);
+    }
+
+    /// The node that ends a level is one byte, whatever else is asked of it.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn an_end_level_node_is_one_byte() {
+        let (head, n) = node_header(kani::any(), true, kani::any(), kani::any(), kani::any(), kani::any(), kani::any());
+        let node = read_node(&head[..n], 0, kani::any()).unwrap();
+        assert!(n == 1 && node.is_end_level && !node.is_end_bucket && node.next_at == 1);
+    }
+
+    /// No bytes make the reader panic, loop or answer a node that runs
+    /// off the page. (A node's header is at most 14 bytes.)
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn read_node_is_total() {
+        let page: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= page.len());
+        let at: usize = kani::any();
+        if let Some(n) = read_node(&page[..len], at, kani::any()) {
+            assert!(at < n.next_at && n.data_at <= n.next_at && n.next_at <= len);
+        }
+    }
+
+    /// A jump node: every prefix and length below 2^14, every offset, in
+    /// the size that was reserved for it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_jump_node_header_is_read_as_written() {
+        let (prefix, length, offset): (u16, u16, u16) = (kani::any(), kani::any(), kani::any());
+        kani::assume(prefix < 1 << 14 && length < 1 << 14);
+        let (head, n) = jump_node_header(prefix, length, offset);
+        assert_eq!(read_jump_header(&head), (prefix, length, offset));
+        assert_eq!(n + length as usize, jump_node_size(prefix, length));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn read_jump_node_is_total() {
+        let page: [u8; 8] = kani::any();
+        let at: usize = kani::any();
+        if let Some(j) = read_jump_node(&page, at) {
+            assert!(at < j.data_at && j.data_at <= j.next_at && j.next_at <= page.len());
+        }
     }
 }

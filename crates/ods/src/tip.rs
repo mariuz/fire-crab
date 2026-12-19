@@ -61,14 +61,61 @@ impl<'a> TipPage<'a> {
     /// The state of the transaction at `index` WITHIN this page
     /// (i.e. transaction id modulo transactions_per_page).
     pub fn state(&self, index: usize) -> Option<TxState> {
-        let byte = self.bits.get(index / 4)?;
-        let shift = (index % 4) * 2;
-        Some(match (byte >> shift) & 0b11 {
-            0 => TxState::Active,
-            1 => TxState::Limbo,
-            2 => TxState::Dead,
-            _ => TxState::Committed,
-        })
+        self.bits.get(index / 4).map(|b| state_in(*b, (index % 4) * 2))
+    }
+}
+
+/// The state at `shift` (0, 2, 4 or 6) of one byte of the array.
+fn state_in(byte: u8, shift: usize) -> TxState {
+    match (byte >> shift) & 0b11 {
+        0 => TxState::Active,
+        1 => TxState::Limbo,
+        2 => TxState::Dead,
+        _ => TxState::Committed,
+    }
+}
+
+/// That byte with the state at `shift` replaced. The bits are CLEARED
+/// first: OR-ing onto what was there is only right over a zero.
+pub(crate) fn with_state(byte: u8, shift: usize, state: TxState) -> u8 {
+    (byte & !(0b11 << shift)) | ((state as u8) << shift)
+}
+
+/// Proofs over every byte, slot and state (`qa/verify.sh`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn shift() -> usize {
+        let slot: usize = kani::any();
+        kani::assume(slot < 4);
+        slot * 2
+    }
+
+    /// Ending one transaction sets its state and NOBODY ELSE'S: the three
+    /// that share its byte read as before.
+    #[kani::proof]
+    fn a_state_is_stored_and_its_neighbours_kept() {
+        let byte: u8 = kani::any();
+        let (mine, other) = (shift(), shift());
+        let state = state_in(kani::any(), 0); // any of the four
+        let after = with_state(byte, mine, state);
+        assert_eq!(state_in(after, mine), state);
+        if other != mine {
+            assert_eq!(state_in(after, other), state_in(byte, other));
+        }
+    }
+
+    /// The page holds a state for exactly the transactions
+    /// [TipPage::transactions_per_page] says it does.
+    #[kani::proof]
+    fn every_transaction_of_a_page_has_a_state() {
+        const PAGE: usize = 32;
+        let mut page: [u8; PAGE] = kani::any();
+        page[0] = PageType::TransactionInventory as u8;
+        let tip = TipPage::decode(&page).unwrap();
+        let index: usize = kani::any();
+        assert_eq!(tip.state(index).is_some(), index < TipPage::transactions_per_page(PAGE));
     }
 }
 

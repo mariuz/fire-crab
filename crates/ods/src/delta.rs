@@ -13,25 +13,31 @@
 /// The database page numbers a delta holds, in allocation order:
 /// `(db_page, delta_position)`.
 pub fn delta_entries(delta: &[u8], page_size: usize) -> Result<Vec<(u32, usize)>, String> {
+    let mut out = Vec::new();
+    walk_entries(delta, page_size, |db_page, at| out.push((db_page, at)))?;
+    Ok(out)
+}
+
+/// [delta_entries], an entry at a time.
+fn walk_entries(delta: &[u8], page_size: usize, mut entry: impl FnMut(u32, usize)) -> Result<(), &'static str> {
     if page_size < 8 || delta.len() < page_size {
-        return Err("not a difference file".into());
+        return Err("not a difference file");
     }
     let per_alloc = page_size / 4 - 1;
-    let mut out = Vec::new();
     let mut alloc_pos = 0usize;
     loop {
         let base = alloc_pos * page_size;
         let Some(ap) = delta.get(base..base + page_size) else {
-            return Err("a difference allocation page runs past the file".into());
+            return Err("a difference allocation page runs past the file");
         };
         let count = u32::from_le_bytes([ap[0], ap[1], ap[2], ap[3]]) as usize;
         if count > per_alloc {
-            return Err("a difference allocation count is impossible".into());
+            return Err("a difference allocation count is impossible");
         }
         for i in 0..count {
             let at = 4 + i * 4;
             let db_page = u32::from_le_bytes([ap[at], ap[at + 1], ap[at + 2], ap[at + 3]]);
-            out.push((db_page, alloc_pos + 1 + i));
+            entry(db_page, alloc_pos + 1 + i);
         }
         if count == per_alloc {
             alloc_pos += per_alloc + 1;
@@ -39,7 +45,7 @@ pub fn delta_entries(delta: &[u8], page_size: usize) -> Result<Vec<(u32, usize)>
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Overlay a delta's pages onto a database image (raw bytes), the way
@@ -100,4 +106,35 @@ pub fn upsert_delta_pages(
         delta[dst..dst + page_size].copy_from_slice(page);
     }
     std::fs::write(path, &delta).map_err(|e| format!("difference file: {}", e))
+}
+
+/// Proofs, for every input within the stated bound (`qa/verify.sh`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// No difference file makes the reader panic or loop for ever, and
+    /// no entry names an allocation page as its data. One entry to a page
+    /// makes every other page an allocation page: the chain is the hard
+    /// part.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn the_entry_walk_is_total() {
+        const PAGE: usize = 8;
+        let file: [u8; 6 * PAGE] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= file.len());
+        let _ = walk_entries(&file[..len], PAGE, |_, at| assert!(at % 2 == 1));
+    }
+
+    /// The same where a page holds several: three entries to each.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn the_entry_walk_is_total_on_wider_pages() {
+        const PAGE: usize = 16;
+        let file: [u8; 5 * PAGE] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= file.len());
+        let _ = walk_entries(&file[..len], PAGE, |_, at| assert!(at % 4 != 0));
+    }
 }

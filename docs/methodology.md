@@ -68,6 +68,9 @@ Each converted unit climbs as many rungs as its nature allows:
    [qa-and-benchmarks.md](qa-and-benchmarks.md); not claimable today, and the
    docs say so rather than gesturing at it.
 
+Beside the ladder, where a unit is small and pure: a **proof** that a property
+holds for every input within a bound ([formal-verification.md](formal-verification.md)).
+
 ## 4. What the first slice taught (kept honest)
 
 - **The engine's own asserts are the best spec.** Mirroring

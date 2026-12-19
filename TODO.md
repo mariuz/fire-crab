@@ -116,6 +116,27 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       Windows / XNET, external tables.
 - [ ] **P4** A Rust fbclient; standalone isql / gbak / gfix / gsec / nbackup; decide on gpre / qli.
 
+## Formal verification (`qa/verify.sh`, docs/formal-verification.md)
+
+In the order of what a mistake would cost.
+
+- [x] The bytes: record compression, index and jump nodes, transaction states, difference files; the lock
+      matrix (2026-12-19).
+- [ ] The rest of the page readers never panic on a damaged page: `DataPage`, `PointerPage`, `IndexRootPage`,
+      `BtreePage`, the PIP, the header, `Descriptor`, the BLR reader.
+- [ ] A damaged file asks for no unbounded memory: `sqz::unpack_prefix` takes a `-2` run's length (up to 4 GB)
+      at its word, `delta::apply_delta` a page number (up to 2^32 pages). Read in the code, not yet reproduced.
+- [ ] `format.rs`: a record encoded is decoded as the same values, type by type.
+- [ ] Index keys (`btw.rs`): the order of two keys' bytes is the order of their values - integers, scaled
+      numerics, doubles, dates; NULLs and DESC.
+- [ ] Decimals: INT128 and DECFLOAT encode / decode, rounding at the ends of the range.
+- [ ] The lock TABLE, not only its matrix: after any short sequence of enqueue, convert, dequeue and expire no
+      two incompatible modes are granted, and nobody waits for a lock that is free.
+- [ ] Careful write (`cch::careful_plan`): after a crash at ANY point of the write order, no page on the disk
+      names one that was not written.
+- [ ] The protocols, as a TLA+ model checked by TLC: commit and rollback against the TIP (who sees what, no lost
+      update), the two-phase commit and limbo, a writer beside a sweep.
+
 ## The upstream suite (`qa/upstream-qa.sh`)
 
 Measured 2026-12-16 by the `upstream` workflow: **fire-crab passes 927 of 2893 (32.0%)** (914, 31.6%, on this box the same day; 870 of 2897, 30.0%, the day before); **the engine 2485 of 2899 (85.7%)**, measured 2026-12-15.

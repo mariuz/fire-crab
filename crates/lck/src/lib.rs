@@ -841,3 +841,44 @@ mod tests {
         assert_eq!(parse_engine_matrix(src).unwrap(), COMPATIBILITY);
     }
 }
+
+/// Proofs over every combination of modes (`qa/verify.sh`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn mode() -> Mode {
+        let i: usize = kani::any();
+        kani::assume(i < Mode::ALL.len());
+        Mode::ALL[i]
+    }
+
+    #[kani::proof]
+    fn compatibility_is_symmetric() {
+        let (a, b) = (mode(), mode());
+        assert_eq!(compatible(a, b), compatible(b, a));
+    }
+
+    /// WHY ONE AGGREGATE IS ENOUGH ([LockBlock::state]): of two modes that
+    /// may be held together, the higher one refuses everything the other
+    /// does. By induction a request compatible with the highest mode
+    /// granted is compatible with all of them.
+    #[kani::proof]
+    fn the_highest_granted_mode_answers_for_all() {
+        let (a, b, asked) = (mode(), mode(), mode());
+        kani::assume(compatible(a, b));
+        let highest = if a as usize >= b as usize { a } else { b };
+        assert_eq!(compatible(asked, highest), compatible(asked, a) && compatible(asked, b));
+    }
+
+    /// No request slips past a writer: while a mode that may write is
+    /// held, only `none`, `null` and the shared modes it admits are
+    /// granted - never a second protected or exclusive one.
+    #[kani::proof]
+    fn one_protected_writer() {
+        let (a, b) = (mode(), mode());
+        if a as usize >= Mode::ProtectedWrite as usize && b as usize >= Mode::ProtectedWrite as usize {
+            assert!(!compatible(a, b));
+        }
+    }
+}

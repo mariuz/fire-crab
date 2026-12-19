@@ -12,3 +12,7 @@ description = "The lock manager: the conversion of Firebird's src/lock/lock.cpp 
 [[bin]]
 name = "fclck"
 path = "src/main.rs"
+
+# `cargo kani` sets cfg(kani) for the proofs (docs/formal-verification.md)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
