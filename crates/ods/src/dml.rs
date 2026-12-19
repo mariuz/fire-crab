@@ -366,39 +366,7 @@ struct Spot {
 /// the lowest used record offset - records grow down from the page end,
 /// entries grow up (dpm.epp's layout).
 fn find_space(file: &crate::Image, page_size: usize, rel: u16, rec_len: usize) -> Option<Spot> {
-    let aligned = (rec_len + 3) & !3; // ODS_ALIGNMENT placement
-    for dp_no in relation_data_pages(file, page_size, rel) {
-        let Some(page) = crate::page_at(file, page_size, dp_no) else {
-            continue;
-        };
-        let Some(dp) = DataPage::decode(page) else {
-            continue;
-        };
-        let count = dp.count;
-        let mut bottom = page_size;
-        let mut reuse: Option<u16> = None;
-        for i in 0..count {
-            let at = DPG_RPT_OFFSET + i as usize * 4;
-            let (off, len) = (u16_at(page, at) as usize, u16_at(page, at + 2) as usize);
-            if len == 0 {
-                if reuse.is_none() {
-                    reuse = Some(i);
-                }
-            } else if off < bottom {
-                bottom = off;
-            }
-        }
-        let (slot, append) = match reuse {
-            Some(i) => (i, false),
-            None => (count, true),
-        };
-        let dir_top = DPG_RPT_OFFSET + (count as usize + if append { 1 } else { 0 }) * 4;
-        if bottom >= dir_top + aligned {
-            let offset = (bottom - aligned) & !3;
-            return Some(Spot { page_no: dp_no, slot, append, offset });
-        }
-    }
-    None
+    find_space_after(file, page_size, rel, rec_len, 0)
 }
 
 /// Lay `rec` down at a found spot and point the directory at it. The
@@ -1289,38 +1257,11 @@ fn find_space_after(
     rec_len: usize,
     after_page: u32,
 ) -> Option<Spot> {
-    let aligned = (rec_len + 3) & !3;
-    for dp_no in relation_data_pages(file, page_size, rel) {
-        if dp_no <= after_page {
-            continue;
-        }
-        let page = crate::page_at(file, page_size, dp_no)?;
-        let dp = DataPage::decode(page)?;
-        let count = dp.count;
-        let mut bottom = page_size;
-        let mut reuse: Option<u16> = None;
-        for i in 0..count {
-            let at = DPG_RPT_OFFSET + i as usize * 4;
-            let (off, len) = (u16_at(page, at) as usize, u16_at(page, at + 2) as usize);
-            if len == 0 {
-                if reuse.is_none() {
-                    reuse = Some(i);
-                }
-            } else if off < bottom {
-                bottom = off;
-            }
-        }
-        let (slot, append) = match reuse {
-            Some(i) => (i, false),
-            None => (count, true),
-        };
-        let dir_top = DPG_RPT_OFFSET + (count as usize + if append { 1 } else { 0 }) * 4;
-        if bottom >= dir_top + aligned {
-            let offset = (bottom - aligned) & !3;
-            return Some(Spot { page_no: dp_no, slot, append, offset });
-        }
-    }
-    None
+    relation_data_pages(file, page_size, rel).into_iter().filter(|no| *no > after_page).find_map(|page_no| {
+        let page = crate::page_at(file, page_size, page_no)?;
+        let (slot, append, offset) = DataPage::decode(page)?.room_for(rec_len)?;
+        Some(Spot { page_no, slot, append, offset })
+    })
 }
 
 /// Write a fully built blh (header + inline payload or page vector)

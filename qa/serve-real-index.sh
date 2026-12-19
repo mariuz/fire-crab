@@ -157,7 +157,7 @@ COMMIT;
 -- produce them, so no check that goes through the wire can reach these.
 --
 -- (a) a deleted row whose version is then GARBAGE COLLECTED, which
---     RELEASES its slot. `DataPage::records()` skips released slots, so
+--     RELEASES its slot. DataPage::records() skips released slots, so
 --     indexing the nth SURVIVOR is not the record at slot n - after the
 --     collection every later entry fetched SOMEONE ELSE'S record.
 INSERT INTO GC VALUES (1, 5);

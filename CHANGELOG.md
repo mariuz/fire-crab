@@ -18,6 +18,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-19 — damaged pages
+
+- **A DAMAGED PAGE IS READ WITHOUT A PANIC.** The proofs begun today were
+  written for the page readers next, and failed on all six: `PointerPage` and
+  `DataPage` followed the count the page gives past the page's end, a record
+  header marked as a long or a fragmented one was read before its length was
+  checked, and the others failed on pages cut short. All six now hold
+  (`qa/verify.sh read_safely`). On a live database one damaged count ended the
+  connection; now the table's rows are answered. After a damaged count on a
+  DATA page they are followed by rows of NULLs, where the engine raises
+  `Format 0 missing`: open, in TODO.md.
+- **A damaged length asks for no memory.** Seven bytes of a compressed record
+  could ask for 4 GB; more than twice the engine's largest record is now a
+  damaged record. A page number in a difference file could ask for far more:
+  the image now grows only to pages its inventory has allocated.
+- **A damaged difference file refuses the database.** The error was dropped,
+  and the attachment read the file with part of its changes.
+- Where a new record goes on a page is decided in one place (`room_for`, it was
+  written twice), with a proof that it overwrites nothing.
+
 ## 2026-12-19 — the first proofs
 
 - **FORMAL VERIFICATION BEGUN** (`qa/verify.sh`, `docs/formal-verification.md`).

@@ -25,6 +25,9 @@ and weekly.
 | lck | the compatibility matrix is symmetric | every pair of modes |
 | lck | the highest granted mode answers for all that are granted (what `LockBlock::state` rests on) | every compatible pair and every request; larger sets by induction |
 | lck | two protected or exclusive writers are never granted together | every pair |
+| ods `data` | a new record overwrites nothing: it lies between the directory and every record there, in a slot that is empty or new | every 48-byte page, damaged or not, every record length |
+| ods `data` | no directory entry and none of the three record headers is read past the page | every page of up to 60 bytes, every slot |
+| ods `pointer`, `pip`, `tip`, `btr` | the pointer page, inventory page, transaction page, index root and index page header are read inside the page, whatever count they claim | every page of up to 32 to 76 bytes, every index |
 | ods `tip` | ending a transaction sets its state and leaves the three beside it alone | every byte, slot and state |
 | ods `tip` | a page holds a state for exactly `transactions_per_page` transactions | a 32-byte page, every index |
 | ods `btr` | an index node header is read back as written | all 2^41 record numbers, all page numbers, every prefix and length below 2^14 |

@@ -61,7 +61,7 @@ ALTER TABLE T ADD CC COMPUTED BY (X + 1);
 SET TERM ^ ;
 CREATE PROCEDURE PR RETURNS (R INTEGER) AS BEGIN R = 7; SUSPEND; END^
 -- a procedure WITH AN ARGUMENT, so the parenthesised call spelling
--- `FROM PGEN(5) G` can be described here too: the two spellings take
+-- FROM PGEN(5) G can be described here too: the two spellings take
 -- different paths through split_proc_call, and only the paren-less one
 -- was ever covered
 CREATE PROCEDURE PGEN (N INTEGER) RETURNS (K INTEGER) AS

@@ -25,12 +25,13 @@ impl<'a> PipPage<'a> {
         if pag.page_type != PageType::PageInventory as u8 {
             return None;
         }
+        let bits = page.get(PIP_BITS_OFFSET..)?;
         Some(PipPage {
             pag,
             min: u32_at(page, 16),    // pip_min @16
             extent: u32_at(page, 20), // pip_extent @20
             used: u32_at(page, 24),   // pip_used @24
-            bits: &page[PIP_BITS_OFFSET..],
+            bits,
         })
     }
 
@@ -78,5 +79,24 @@ mod tests {
     fn capacity_matches_engine_formula() {
         // 8K pages: (8192-28)*8 = 65312 pages per PIP
         assert_eq!(PipPage::pages_per_pip(8192), 65312);
+    }
+}
+
+/// Proofs, for every page within the stated bound (`qa/verify.sh`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every length, every index.
+    #[kani::proof]
+    fn a_short_inventory_page_is_read_safely() {
+        let mut bytes: [u8; 40] = kani::any();
+        bytes[0] = PageType::PageInventory as u8;
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Some(p) = PipPage::decode(&bytes[..len]) {
+            let i: usize = kani::any();
+            assert_eq!(p.is_free(i).is_some(), i < PipPage::pages_per_pip(len));
+        }
     }
 }

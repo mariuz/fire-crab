@@ -295,7 +295,11 @@ fn read_with_delta(path: &str) -> Option<Vec<u8>> {
         let delta_path = format!("{}.delta", path);
         if let Ok(delta) = std::fs::read(&delta_path) {
             if let Some(ps) = fire_crab_ods::tra::page_size_of(&raw) {
-                let _ = fire_crab_ods::delta::apply_delta(&mut raw, &delta, ps);
+                // the frozen file alone is not the database: refuse it
+                if let Err(e) = fire_crab_ods::delta::apply_delta(&mut raw, &delta, ps) {
+                    eprintln!("{delta_path}: {e}");
+                    return None;
+                }
             }
         }
     }

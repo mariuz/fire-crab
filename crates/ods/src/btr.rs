@@ -39,7 +39,7 @@ pub struct IndexRootPage<'a> {
 impl<'a> IndexRootPage<'a> {
     pub fn decode(page: &'a [u8]) -> Option<IndexRootPage<'a>> {
         let pag = PageHeader::decode(page)?;
-        if pag.page_type != PageType::IndexRoot as u8 {
+        if pag.page_type != PageType::IndexRoot as u8 || page.len() < 24 {
             return None;
         }
         Some(IndexRootPage {
@@ -152,7 +152,7 @@ pub const BTR_NODES_OFFSET: usize = 39; // btr_nodes @39 (BTR_SIZE)
 impl<'a> BtreePage<'a> {
     pub fn decode(page: &'a [u8]) -> Option<BtreePage<'a>> {
         let pag = PageHeader::decode(page)?;
-        if pag.page_type != PageType::Index as u8 {
+        if pag.page_type != PageType::Index as u8 || page.len() < BTR_NODES_OFFSET {
             return None;
         }
         Some(BtreePage {
@@ -1463,6 +1463,33 @@ mod proofs {
         let at: usize = kani::any();
         if let Some(j) = read_jump_node(&page, at) {
             assert!(at < j.data_at && j.data_at <= j.next_at && j.next_at <= page.len());
+        }
+    }
+
+    /// Whatever count the root page claims. 76 bytes hold two entries.
+    #[kani::proof]
+    fn a_damaged_index_root_is_read_safely() {
+        let mut bytes: [u8; 76] = kani::any();
+        bytes[0] = PageType::IndexRoot as u8;
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Some(p) = IndexRootPage::decode(&bytes[..len]) {
+            let id: u8 = kani::any();
+            assert!(p.entry(id).is_none() || 24 + id as usize * 24 + 24 <= len);
+        }
+    }
+
+    /// The header of an index page, and a read at wherever it says the nodes
+    /// begin.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn a_short_btree_page_is_read_safely() {
+        let mut bytes: [u8; 48] = kani::any();
+        bytes[0] = PageType::Index as u8;
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Some(p) = BtreePage::decode(&bytes[..len]) {
+            let _ = read_node(p.bytes(), p.first_node(), p.level == 0);
         }
     }
 }

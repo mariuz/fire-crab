@@ -24,14 +24,18 @@ ulimit -v "${FC_VERIFY_MEM:-4718592}"
 fail=0; proved=0
 for c in $CRATES; do
     cargo kani -p "$c" -j "${FC_VERIFY_JOBS:-2}" --harness-timeout "${FC_VERIFY_SECS:-300}s" -Z unstable-options --output-format terse ${pick[@]+"${pick[@]}"} > "$log" 2>&1; rc=$?
-    grep -E 'Checking harness|^VERIFICATION:|^Verification Time|^Failed Checks|^ *File:|^error|^CBMC|^Verification failed for' "$log"
+    grep -E 'Checking harness|^VERIFICATION:|^Verification Time|^Failed Checks|^ *File:|^error[:\[]|^CBMC failed|^CBMC timed out|^Verification failed for' "$log"
     proved=$((proved + $(grep -c '^VERIFICATION:- SUCCESSFUL' "$log")))
     # a name that matches nothing in this crate is no failure of it
-    if [ $rc != 0 ] && ! { [ $# -gt 0 ] && grep -q 'no harnesses matched' "$log"; }; then
+    if [ $rc != 0 ] && ! { [ $# -gt 0 ] && grep -q 'Failed to match the following harness' "$log"; }; then
         echo "$c: rc $rc"; tail -15 "$log"; fail=1
     fi
 done
-echo "$proved of $want proofs hold"
+if [ $# -gt 0 ]; then
+    echo "$proved proofs hold of those named"; [ "$proved" -gt 0 ] || fail=1
+else
+    echo "$proved of $want proofs hold"
+fi
 # a run of everything that proved fewer than there are has lost some
 [ $# -gt 0 ] || [ "$proved" = "$want" ] || fail=1
 [ $fail = 0 ] && echo "verify: PASS" || echo "verify: FAIL"

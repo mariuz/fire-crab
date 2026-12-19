@@ -47,8 +47,8 @@ impl<'a> TipPage<'a> {
         }
         Some(TipPage {
             pag,
+            bits: page.get(TIP_TRANSACTIONS_OFFSET..)?,
             next: u32_at(page, 16),
-            bits: &page[TIP_TRANSACTIONS_OFFSET..],
         })
     }
 
@@ -116,6 +116,19 @@ mod proofs {
         let tip = TipPage::decode(&page).unwrap();
         let index: usize = kani::any();
         assert_eq!(tip.state(index).is_some(), index < TipPage::transactions_per_page(PAGE));
+    }
+
+    /// Every length, every index.
+    #[kani::proof]
+    fn a_short_transaction_page_is_read_safely() {
+        let mut bytes: [u8; 32] = kani::any();
+        bytes[0] = PageType::TransactionInventory as u8;
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Some(p) = TipPage::decode(&bytes[..len]) {
+            let i: usize = kani::any();
+            assert_eq!(p.state(i).is_some(), i < TipPage::transactions_per_page(len));
+        }
     }
 }
 

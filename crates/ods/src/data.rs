@@ -153,7 +153,7 @@ impl RecordHeader<'_> {
 impl<'a> DataPage<'a> {
     pub fn decode(page: &'a [u8]) -> Option<DataPage<'a>> {
         let pag = PageHeader::decode(page)?;
-        if pag.page_type != PageType::Data as u8 {
+        if pag.page_type != PageType::Data as u8 || page.len() < DPG_RPT_OFFSET {
             return None;
         }
         Some(DataPage {
@@ -172,7 +172,9 @@ impl<'a> DataPage<'a> {
             return None;
         }
         let at = DPG_RPT_OFFSET + i as usize * 4;
-        Some((u16_at(self.page, at), u16_at(self.page, at + 2)))
+        // a damaged count reaches past the page
+        let e = self.page.get(at..at + 4)?;
+        Some((u16_at(e, 0), u16_at(e, 2)))
     }
 
     /// The raw bytes of an occupied slot. For blob slots this is the
@@ -226,7 +228,18 @@ impl<'a> DataPage<'a> {
         // the pointer itself - measured on a live database, the bytes
         // fire-crab called payload began `81 81 81 | 27 10 00 00 | 06 00`,
         // which is padding, then f_page = 4135, then f_line = 6.
-        let (transaction, data_at) = if flags & flags::INCOMPLETE != 0 {
+        let data_at = if flags & flags::INCOMPLETE != 0 {
+            RHDF_DATA_OFFSET
+        } else if flags & flags::LONG_TRANUM != 0 {
+            RHDE_DATA_OFFSET
+        } else {
+            RHD_DATA_OFFSET
+        };
+        // before anything past the shortest header is read
+        if r.len() < data_at {
+            return None;
+        }
+        let transaction = if flags & flags::INCOMPLETE != 0 {
             // rhdf's payload starts at 22 whatever the transaction width.
             // But the HIGH WORD is only present when LONG_TRANUM says so
             // - `Ods::getTraNum` (ods.cpp:157-169) reads it ONLY inside
@@ -242,18 +255,15 @@ impl<'a> DataPage<'a> {
             } else {
                 0
             };
-            (high << 32 | low, RHDF_DATA_OFFSET)
+            high << 32 | low
         } else if flags & flags::LONG_TRANUM != 0 {
             // rhde: 64-bit id split low/high (ods.h:918/923)
             let low = u32_at(r, 0) as u64;
             let high = u16_at(r, 14) as u64;
-            (high << 32 | low, RHDE_DATA_OFFSET)
+            high << 32 | low
         } else {
-            (u32_at(r, 0) as u64, RHD_DATA_OFFSET)
+            u32_at(r, 0) as u64
         };
-        if r.len() < data_at {
-            return None;
-        }
 
         Some(RecordHeader {
             slot: i,
@@ -267,6 +277,32 @@ impl<'a> DataPage<'a> {
                 (u32_at(r, RHDF_F_PAGE_OFFSET), u16_at(r, RHDF_F_LINE_OFFSET))
             }),
         })
+    }
+
+    /// Where a record of `rec_len` bytes goes: the slot, whether that slot
+    /// is a new directory entry, and the offset. The room is the gap
+    /// between the directory's end and the lowest record - records grow
+    /// down from the page's end, entries up. None where it does not fit,
+    /// or where the directory itself runs past a damaged page.
+    pub fn room_for(&self, rec_len: usize) -> Option<(u16, bool, usize)> {
+        let aligned = rec_len.checked_add(3)? & !3; // ODS_ALIGNMENT placement
+        let mut bottom = self.page.len();
+        let mut reuse = None;
+        for i in 0..self.count {
+            let (offset, length) = self.slot(i)?;
+            if length == 0 {
+                reuse = reuse.or(Some(i));
+            } else {
+                bottom = bottom.min(offset as usize);
+            }
+        }
+        let (slot, append) = match reuse {
+            Some(i) => (i, false),
+            None => (self.count, true),
+        };
+        let directory = DPG_RPT_OFFSET + (self.count as usize + append as usize) * 4;
+        let room = bottom.checked_sub(directory)?;
+        (aligned <= room).then(|| (slot, append, (bottom - aligned) & !3))
     }
 
     /// All occupied record segments on the page.
@@ -623,5 +659,55 @@ mod frag_tranum_tests {
             .copy_from_slice(&(flags::INCOMPLETE | flags::LONG_TRANUM).to_le_bytes());
         let dp = DataPage::decode(&page).unwrap();
         assert_eq!(dp.record(0).unwrap().transaction, 0x8181u64 << 32 | 99);
+    }
+}
+
+/// Proofs, for every page within the stated bound (`qa/verify.sh`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Whatever the count, the directory and the record headers claim: every
+    /// slot, every one of the three header layouts. 60 bytes hold a directory
+    /// entry and the longest header (22) with data after it.
+    #[kani::proof]
+    fn a_damaged_data_page_is_read_safely() {
+        let mut bytes: [u8; 60] = kani::any();
+        bytes[0] = PageType::Data as u8;
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Some(p) = DataPage::decode(&bytes[..len]) {
+            let i: u16 = kani::any();
+            if let Some(r) = p.record(i) {
+                assert!(r.packed_data.len() + RHD_DATA_OFFSET <= len);
+                assert_eq!(r.frag_ptr.is_some(), r.flags & (flags::INCOMPLETE | flags::BLOB) == flags::INCOMPLETE);
+            }
+        }
+    }
+
+    /// A NEW RECORD OVERWRITES NOTHING: it lies between the directory,
+    /// its own entry included, and every record on the page; and the slot
+    /// it takes is empty or new. Every page of 48 bytes (up to six
+    /// entries), damaged or not, every record length.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn a_new_record_overwrites_nothing() {
+        let mut bytes: [u8; 48] = kani::any();
+        bytes[0] = PageType::Data as u8;
+        let p = DataPage::decode(&bytes).unwrap();
+        let rec_len: usize = kani::any();
+        if let Some((slot, append, at)) = p.room_for(rec_len) {
+            assert!(at % 4 == 0 && at + rec_len <= bytes.len());
+            assert!(DPG_RPT_OFFSET + (p.count as usize + append as usize) * 4 <= at);
+            if append {
+                assert_eq!(slot, p.count);
+            } else {
+                assert_eq!(p.slot(slot).unwrap().1, 0);
+            }
+            let other: u16 = kani::any();
+            if let Some((offset, length)) = p.slot(other) {
+                assert!(length == 0 || at + rec_len <= offset as usize);
+            }
+        }
     }
 }

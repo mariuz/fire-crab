@@ -122,10 +122,16 @@ In the order of what a mistake would cost.
 
 - [x] The bytes: record compression, index and jump nodes, transaction states, difference files; the lock
       matrix (2026-12-19).
-- [ ] The rest of the page readers never panic on a damaged page: `DataPage`, `PointerPage`, `IndexRootPage`,
-      `BtreePage`, the PIP, the header, `Descriptor`, the BLR reader.
-- [ ] A damaged file asks for no unbounded memory: `sqz::unpack_prefix` takes a `-2` run's length (up to 4 GB)
-      at its word, `delta::apply_delta` a page number (up to 2^32 pages). Read in the code, not yet reproduced.
+- [x] The page readers on a damaged page: `DataPage`, `PointerPage`, `IndexRootPage`, `BtreePage`, the PIP, the
+      TIP; and that a new record overwrites nothing (`DataPage::room_for`) (2026-12-19).
+- [x] A damaged file asks for no unbounded memory: a `-2` run's length, a page number in a difference file
+      (2026-12-19; unit tests, as both allocate).
+- [ ] What is left of the readers: the header page and its clumplets (`store_clumplet`), the BLR reader, and the
+      places that index a page with `u16_at` / `u32_at` by a count or an offset the page gave (`ddl.rs`, `dml.rs`).
+- [ ] A record that names a format its table has not is an ERROR: `Format 0 missing for relation "PUBLIC"."T"`
+      (HY000, after the rows before it; `VIO_record`). Here it is a row of NULLs, counted by COUNT(*). Measured
+      2026-12-19 on a data page whose `dpg_count` was set to 65535: the bytes of the records are then read as
+      directory entries. The lookups are in a dozen scans of `server.rs` and `exe`; they want one function.
 - [ ] `format.rs`: a record encoded is decoded as the same values, type by type.
 - [ ] Index keys (`btw.rs`): the order of two keys' bytes is the order of their values - integers, scaled
       numerics, doubles, dates; NULLs and DESC.

@@ -96,7 +96,7 @@ END^
 /* WRITES, suspends, then raises. One cell then pins both halves of the
    engine's answer at once: the ROWS arrive (they were produced before
    the failure) and the WRITES do not (the body is undone), because
-   `iters` folds the log count into what it compares. */
+   iters folds the log count into what it compares. */
 CREATE PROCEDURE PRW RETURNS (K INTEGER) AS
 BEGIN
   INSERT INTO LOG (N) VALUES (1); K = 1; SUSPEND;

@@ -73,7 +73,7 @@ BEGIN Z=0; N=1/Z; WHEN ANY DO EXCEPTION; END^
 /* An overflow is the same mechanism, and it used to answer NULL.
    The overflow is reached by MULTIPLYING UP from small literals rather
    than writing 9223372036854775807: this server's expression tree holds
-   a literal as an i32 (`Expr::IntLiteral`), so a body naming a BIGINT
+   a literal as an i32 (Expr::IntLiteral), so a body naming a BIGINT
    constant is outside its surface - a gap of its own, and widening it
    changes BLR encoding and type ranking, so it is not a drive-by. */
 CREATE PROCEDURE O_CAUGHT RETURNS (N BIGINT) AS DECLARE B BIGINT;

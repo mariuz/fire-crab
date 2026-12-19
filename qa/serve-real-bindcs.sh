@@ -88,7 +88,7 @@ CREATE PROCEDURE PN (A VARCHAR(5), B INTEGER NOT NULL)
 /* a TEXT OUTPUT carries the same law: its charset comes from the
    parameter domain's CHARACTER SET ID column, not its FIELD SUB TYPE.
    (Spelled without the RDB-dollar prefixes ON PURPOSE: this heredoc is
-   UNQUOTED and the gate runs under `set -u`, so a literal RDB-dollar
+   UNQUOTED and the gate runs under set -u, so a literal RDB-dollar
    name is expanded by the shell and the fixture dies with "unbound
    variable" - which is exactly how this comment broke the gate once.) */
 CREATE PROCEDURE POUT RETURNS (S VARCHAR(5) CHARACTER SET UTF8, N VARCHAR(5)) AS

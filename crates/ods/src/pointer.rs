@@ -29,6 +29,7 @@ impl<'a> PointerPage<'a> {
         if pag.page_type != PageType::Pointer as u8 {
             return None;
         }
+        let slots = page.get(PPG_PAGE_OFFSET..)?;
         Some(PointerPage {
             pag,
             sequence: u32_at(page, 16),  // ppg_sequence @16
@@ -36,16 +37,18 @@ impl<'a> PointerPage<'a> {
             count: u16_at(page, 24),     // ppg_count @24
             relation: u16_at(page, 26),  // ppg_relation @26
             min_space: u16_at(page, 28), // ppg_min_space @28
-            slots: &page[PPG_PAGE_OFFSET..],
+            slots,
         })
     }
 
-    /// The data-page number in slot `i` (0 = empty slot).
+    /// The data-page number in slot `i` (0 = empty slot). None past the
+    /// count, and past the page where a damaged count goes further.
     pub fn data_page(&self, i: usize) -> Option<u32> {
         if i >= self.count as usize {
             return None;
         }
-        Some(u32_at(self.slots, i * 4))
+        let at = i * 4;
+        self.slots.get(at..at + 4).map(|s| u32_at(s, 0))
     }
 
     /// Iterate the non-empty data-page numbers on this pointer page.
@@ -130,5 +133,25 @@ mod tests {
         assert_eq!(pp.min_space, 2);
         assert_eq!(pp.data_pages().collect::<Vec<_>>(), vec![200, 201]);
         assert_eq!(pp.data_page(3), None); // beyond ppg_count
+    }
+}
+
+/// Proofs, for every page within the stated bound (`qa/verify.sh`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Whatever count the page claims, a slot is on the page or is not
+    /// answered. 48 bytes hold four slots.
+    #[kani::proof]
+    fn a_damaged_pointer_page_is_read_safely() {
+        let mut bytes: [u8; 48] = kani::any();
+        bytes[0] = PageType::Pointer as u8;
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Some(p) = PointerPage::decode(&bytes[..len]) {
+            let i: usize = kani::any();
+            assert!(p.data_page(i).is_none() || PPG_PAGE_OFFSET + i * 4 + 4 <= len);
+        }
     }
 }

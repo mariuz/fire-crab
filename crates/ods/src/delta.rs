@@ -10,6 +10,8 @@
 //! position `alloc_pos + 1 + i`. BEGIN BACKUP writes one ZEROED page
 //! (an empty table).
 
+use crate::pip::PipPage;
+
 /// The database page numbers a delta holds, in allocation order:
 /// `(db_page, delta_position)`.
 pub fn delta_entries(delta: &[u8], page_size: usize) -> Result<Vec<(u32, usize)>, String> {
@@ -49,18 +51,43 @@ fn walk_entries(delta: &[u8], page_size: usize, mut entry: impl FnMut(u32, usize
 }
 
 /// Overlay a delta's pages onto a database image (raw bytes), the way
-/// the engine reads a database that is in backup mode.
+/// the engine reads a database that is in backup mode. On an error the
+/// image is as it was.
+///
+/// A page past the end of the image is added where its inventory page (in
+/// the delta, or the image) has it allocated. One that is free holds
+/// nothing anybody reads, and is left out: so the image grows to the size
+/// the database has, and not to whatever a damaged entry names.
 pub fn apply_delta(image: &mut Vec<u8>, delta: &[u8], page_size: usize) -> Result<(), String> {
-    for (db_page, delta_pos) in delta_entries(delta, page_size)? {
-        let src = delta_pos * page_size;
-        let Some(page) = delta.get(src..src + page_size) else {
-            return Err("a difference page runs past the file".into());
+    if page_size < 1024 {
+        return Err("not a page size".into());
+    }
+    let mut pages: std::collections::BTreeMap<usize, &[u8]> = Default::default();
+    for (db_page, pos) in delta_entries(delta, page_size)? {
+        let src = pos * page_size;
+        let page = delta.get(src..src + page_size).ok_or("a difference page runs past the file")?;
+        pages.insert(db_page as usize, page);
+    }
+    let per_pip = PipPage::pages_per_pip(page_size);
+    let mut end = image.len();
+    let mut free = Vec::new();
+    for no in pages.keys().copied().filter(|no| (no + 1) * page_size > image.len()) {
+        let pip = if no < per_pip { 1 } else { no / per_pip * per_pip - 1 };
+        let inventory = match pages.get(&pip) {
+            Some(p) => Some(*p),
+            None => image.get(pip * page_size..(pip + 1) * page_size),
         };
-        let end = (db_page as usize + 1) * page_size;
-        if image.len() < end {
-            image.resize(end, 0);
+        match inventory.and_then(PipPage::decode).and_then(|p| p.is_free(no % per_pip)) {
+            Some(true) => free.push(no),
+            Some(false) => end = end.max((no + 1) * page_size),
+            None => return Err(format!("the difference file holds page {no}, which no inventory page describes")),
         }
-        image[db_page as usize * page_size..end].copy_from_slice(page);
+    }
+    image.resize(end, 0);
+    for (no, page) in pages {
+        if !free.contains(&no) {
+            image[no * page_size..(no + 1) * page_size].copy_from_slice(page);
+        }
     }
     Ok(())
 }
@@ -106,6 +133,53 @@ pub fn upsert_delta_pages(
         delta[dst..dst + page_size].copy_from_slice(page);
     }
     std::fs::write(path, &delta).map_err(|e| format!("difference file: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const PS: usize = 1024;
+
+    /// An image of four pages whose inventory page has `used` allocated.
+    fn image(used: &[usize]) -> Vec<u8> {
+        let mut f = vec![0u8; 4 * PS];
+        f[PS] = crate::pages::PageType::PageInventory as u8;
+        f[PS + 28..2 * PS].fill(0xFF);
+        for p in used {
+            f[PS + 28 + p / 8] &= !(1 << (p % 8));
+        }
+        f
+    }
+
+    fn delta(pages: &[u32]) -> Vec<u8> {
+        let mut d = vec![0u8; (1 + pages.len()) * PS];
+        d[..4].copy_from_slice(&(pages.len() as u32).to_le_bytes());
+        for (i, p) in pages.iter().enumerate() {
+            d[4 + i * 4..8 + i * 4].copy_from_slice(&p.to_le_bytes());
+            d[(1 + i) * PS..(2 + i) * PS].fill(0xA0 + i as u8);
+        }
+        d
+    }
+
+    #[test]
+    fn the_image_grows_to_its_allocated_pages_only() {
+        let mut f = image(&[0, 1, 2, 3, 6]);
+        apply_delta(&mut f, &delta(&[2, 6, 900]), PS).unwrap(); // 900 is free
+        assert_eq!(f.len(), 7 * PS);
+        assert!(f[2 * PS..3 * PS].iter().all(|b| *b == 0xA0));
+        assert!(f[5 * PS..6 * PS].iter().all(|b| *b == 0));
+        assert!(f[6 * PS..].iter().all(|b| *b == 0xA1));
+    }
+
+    #[test]
+    fn a_damaged_difference_file_leaves_the_image_alone() {
+        let before = image(&[0, 1, 2, 3]);
+        let mut f = before.clone();
+        assert!(apply_delta(&mut f, &delta(&[2, u32::MAX]), PS).is_err());
+        let cut = delta(&[2, 3]);
+        assert!(apply_delta(&mut f, &cut[..cut.len() - 1], PS).is_err());
+        assert!(f == before);
+    }
 }
 
 /// Proofs, for every input within the stated bound (`qa/verify.sh`).

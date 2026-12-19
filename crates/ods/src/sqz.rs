@@ -14,6 +14,10 @@
 //! enough for byte-exact round trips and for compressing test data the
 //! C++ engine would accept.
 
+/// The most [unpack] produces: twice the engine's MAX_RECORD_SIZE (val.h:54,
+/// 1 MB). Seven bytes of a damaged record can ask for 4 GB.
+pub const MAX_UNPACKED: usize = 2 << 20;
+
 /// Decompress `input` into a Vec. Returns None on a malformed stream
 /// (truncated run), mirroring unpack's "decompression error" path.
 pub fn unpack(input: &[u8]) -> Option<Vec<u8>> {
@@ -77,6 +81,9 @@ pub fn unpack_prefix(input: &[u8], min_len: usize) -> Option<Vec<u8>> {
             }
             let b = input[i];
             i += 1;
+            if run > MAX_UNPACKED.saturating_sub(out.len()) {
+                return None;
+            }
             out.resize(out.len() + run, b);
         }
     }
@@ -538,6 +545,16 @@ mod truncate_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_run_length_asks_for_no_memory() {
+        let run = |n: u32| [&[0xFEu8][..], &n.to_le_bytes(), b"x"].concat();
+        assert_eq!(unpack(&run(u32::MAX)), None);
+        assert_eq!(unpack_prefix(&run(u32::MAX), 1), None);
+        assert_eq!(unpack(&[run(MAX_UNPACKED as u32), vec![0xF8, 0]].concat()), None);
+        // the longest record the engine stores
+        assert_eq!(unpack(&run(1 << 20)).unwrap().len(), 1 << 20);
+    }
 
     /// EVERY record up to 16 bytes, by way of two byte values. [runs]
     /// decides by one question, whether a byte equals the one before it
