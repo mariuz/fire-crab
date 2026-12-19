@@ -269,14 +269,10 @@ fn blob_slot(
     relation: u16,
     recno: u64,
 ) -> Result<Vec<u8>, String> {
-    let recs = fire_crab_ods::format::max_recs_per_dp(page_size) as u64;
-    let pages = fire_crab_ods::relation_data_pages(file, page_size, relation);
-    let dp_no = *pages
-        .get((recno / recs) as usize)
-        .ok_or("blob id names a page past the relation")?;
+    let (dp_no, line) = fire_crab_ods::dpm::page_of(file, page_size, relation, recno).ok_or("blob id names a page past the relation")?;
     let dp = DataPage::decode(fire_crab_ods::page_at(file, page_size, dp_no).ok_or("page past EOF")?)
         .ok_or("blob id names a non-data page")?;
-    dp.slot_bytes((recno % recs) as u16)
+    dp.slot_bytes(line)
         .map(|b| b.to_vec())
         .ok_or_else(|| "blob slot is empty".into())
 }
