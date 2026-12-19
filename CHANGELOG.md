@@ -8,7 +8,8 @@ v0.1.0 (2026-12-16), which takes in every entry below its heading; v0.2.0
 (2026-12-17) takes in those between the two, v0.2.1 (2026-12-18) the fixes
 after it, v0.3.0 (2026-12-18) the session statements and crates.io, v0.4.0 (2026-12-19)
 privileges, v0.4.1 (2026-12-19) routines, and a fix for tables they damaged, v0.4.2
-(2026-12-19) a fix for queries that ended the server. The full per-increment record is the git
+(2026-12-19) a fix for queries that ended the server, v0.4.3 (2026-12-19) damaged
+pages and the first proofs. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -17,6 +18,19 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.4.3 — 2026-12-19
+
+The two entries below: the first proofs, and what they found in the readers of
+damaged pages. Where it stands, measured on Firebird 6.0.0.2182:
+
+- **the proofs** (`qa/verify.sh`): 26, all holding;
+- **the differential sweep** (`qa/sweep.sh`): 612 gates, 29,672 checks the
+  same as the engine; the same 12 gates recorded red;
+- **the upstream suite** (`qa/upstream-qa.sh` over firebird-qa): 1033 of 2893
+  tests pass (35.7%) on the development box. One more than for v0.4.2 failed,
+  `core_6248`, which passes when run alone: its tools name no port and so reach
+  the engine, which was refused the test's file.
 
 ## 2026-12-19 — damaged pages
 
@@ -41,14 +55,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 ## 2026-12-19 — the first proofs
 
 - **FORMAL VERIFICATION BEGUN** (`qa/verify.sh`, `docs/formal-verification.md`).
-  Fifteen proofs by the Kani model checker, each for EVERY input within its
+  Twenty-six proofs by the Kani model checker, each for EVERY input within its
   bound: the lock matrix, and that the highest granted mode answers for all
   that are granted; that ending a transaction changes no other's state; that
   every index node header the format can hold is read back as written; that no
   bytes make the readers of nodes, compressed records and difference files
-  panic or run off their buffer. No fault was found in what they cover. Six
-  faults put in by hand were each caught. They run in CI (`verify.yml`); what
+  panic or run off their buffer; that the index keys of doubles, dates and
+  times sort as their values do, ascending and descending (BIGINT and NUMERIC
+  by test). The first fifteen found no fault, and caught each of six put in by
+  hand; the page readers' are the entry above. They run in CI (`verify.yml`); what
   comes next is in TODO.md.
+
 ## v0.4.2 — 2026-12-19
 
 A fix release: the entry below. In every version before it, one query with a

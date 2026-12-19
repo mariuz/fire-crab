@@ -292,6 +292,22 @@ tests that met one:
       where a GLOBAL one is a catalog row. Measured on 2182: DEFAULT,
       COMPUTED BY and named or key constraints are refused with their own
       messages, and a view or a routine may not name one.
+      DESIGN (2026-12-19, from reading; nothing built): PRIVATE PAGES in
+      `ods::Image`, numbered from a base above any file, held by the
+      attachment and laid over the shared image in `Database::bytes`. Every
+      reader asks `Image::page(n)` and finds a relation's pages by their
+      pointer pages (`memo::pages_of_kind`), so a private pointer page of
+      RDB$RELATIONS, RDB$RELATION_FIELDS, RDB$FORMATS, RDB$INDICES holds the
+      definition and the scans need no change. To do, in order:
+      1. the overlay and its split at `install` (the private pages stay with
+         the attachment, the shared ones are published); `changed_pages`,
+         `flush_careful` and the memo must never see a private page;
+      2. allocation for a private relation, its blobs and its index buckets;
+      3. the transaction state of a private row: the TIP is shared and, in a
+         read-only file, cannot be written;
+      4. a client's own reading of RDB$RELATIONS must not show the rows, and
+         the metadata cache is shared, so such an attachment resolves past it;
+      5. the refusals, MON$LOCAL_TEMPORARY_TABLES and _COLUMNS, and ON COMMIT.
 - [ ] `ALTER DATABASE ENCRYPT`; `SET BIND OF`; `ALTER CHARACTER SET`
       (measured: the new default collation reaches a CAST and a new column, so it needs collation
       resolution to read the catalog); `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and `SET STATEMENT
