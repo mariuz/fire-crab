@@ -882,10 +882,7 @@ pub fn locate_record<'a>(
     relation: u16,
     recno: u64,
 ) -> Option<RecordHeader<'a>> {
-    let recs = max_recs_per_dp(page_size);
-    let dp_index = (recno / recs) as usize;
-    let line = (recno % recs) as u16;
-    let dp_no = *relation_data_pages(file, page_size, relation).get(dp_index)?;
+    let (dp_no, line) = crate::dpm::page_of(file, page_size, relation, recno)?;
     let dp = DataPage::decode(crate::page_at(file, page_size, dp_no)?)?;
     dp.record(line)
 }
@@ -904,10 +901,7 @@ pub fn read_blob(
 ) -> Option<Vec<u8>> {
     // A blob slot IS the blh struct (dpm.epp:2491 lays it down in
     // place of a record header), so fetch the raw slot bytes.
-    let recs = max_recs_per_dp(page_size);
-    let dp_index = (recno / recs) as usize;
-    let line = (recno % recs) as u16;
-    let dp_no = *relation_data_pages(file, page_size, relation).get(dp_index)?;
+    let (dp_no, line) = crate::dpm::page_of(file, page_size, relation, recno)?;
     let dp = DataPage::decode(crate::page_at(file, page_size, dp_no)?)?;
     let b = dp.slot_bytes(line)?;
     if b.len() < 28 || u16_at(b, 10) & flags::BLOB == 0 {
@@ -965,10 +959,11 @@ pub fn read_blob_content(
     relation: u16,
     recno: u64,
 ) -> Option<Vec<u8>> {
-    let recs = max_recs_per_dp(page_size);
-    let dp_no = *relation_data_pages(file, page_size, relation).get((recno / recs) as usize)?;
+    // (by the page's own sequence: a page released from the middle leaves
+    // its slot empty, and those after it keep their numbers)
+    let (dp_no, line) = crate::dpm::page_of(file, page_size, relation, recno)?;
     let dp = DataPage::decode(crate::page_at(file, page_size, dp_no)?)?;
-    let b = dp.slot_bytes((recno % recs) as u16)?;
+    let b = dp.slot_bytes(line)?;
     if b.len() < 12 || u16_at(b, 10) & flags::BLOB == 0 {
         return None;
     }
