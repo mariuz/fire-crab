@@ -225,8 +225,8 @@ tests that met one:
       call's argument `x'FF00'` (not ASCII); RUNNING a routine whose collated slot is typed by a domain or a column,
       is an output, or meets a column, a pattern or a function (it is stored as the engine stores it);
       ALTER DOMAIN from CHAR to VARCHAR; a window over OCTETS keys with ties.
-- [ ] BLOBS IN A ROUTINE'S INTERFACE (met 2026-12-19): a function with a BLOB argument or result is "Function unknown"
-      when called, a procedure with one is refused; both are stored, backed up and restored.
+- [ ] BLOBS IN A ROUTINE'S INTERFACE: text that is not ASCII in a BLOB output, or a blob of it used in a body's
+      expression, is refused; such routines run in the source interpreter only (the BLR executor has no blob values).
 - [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `UPDATE OR INSERT .. VALUES ((SELECT ..)) RETURNING ..
       INTO`; `MERGE .. USING (.. UNION ALL ..)` in a body; a stored `FOR SELECT COALESCE(X, 0) .. GROUP BY 1`;
       `EXECUTE STATEMENT (..) (NEW.ID) INTO NEW.X`. A range loop's compile errors (an unknown variable's -206, a

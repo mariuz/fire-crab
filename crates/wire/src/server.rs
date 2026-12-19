@@ -23955,6 +23955,10 @@ fn blob_result(e: &Expr, descs: &[Descriptor]) -> Option<(i16, u8)> {
             _ => {}
         }
     }
+    // a stored function declares it
+    if let Expr::UserFn { ret, .. } = e {
+        return (ret.dtype == dtype::BLOB && matches!(ret.sub_type, 0 | 1)).then_some((ret.sub_type, ret.scale as u8));
+    }
     // a CAST names the type outright - including a cast TO a blob
     if let Expr::Cast(_, CastTarget::Blob { sub_type, cs }, _) = e {
         return Some((*sub_type, *cs));
@@ -53957,7 +53961,14 @@ fn subst_lateral(
                                     "CAST(NULL AS {})",
                                     desc_type_sql(descs.get(rc.field_id as usize)?)
                                 ),
-                                Some(vals) => value_to_sql(vals.get(rc.field_id as usize)?)?,
+                                // a blob goes by its content, where that is ASCII text
+                                Some(vals) => match vals.get(rc.field_id as usize)? {
+                                    Value::Blob(rel, num) => {
+                                        let (t, _) = blob_value_text(*rel, *num).ok().filter(|(t, _)| t.is_ascii())?;
+                                        value_to_sql(&Value::Text(t))?
+                                    }
+                                    v => value_to_sql(v)?,
+                                },
                             };
                             out.push_str(&lit);
                             i = end;
@@ -120138,6 +120149,12 @@ fn corr_literal(v: &Value, d: &Descriptor) -> Option<String> {
         // a WITH TIME ZONE type is one this server's CAST does not spell:
         // a bare NULL compares UNKNOWN and projects NULL all the same
         Value::Null if matches!(d.dtype, dtype::SQL_TIME_TZ | dtype::TIMESTAMP_TZ) => "NULL".to_string(),
+        // a blob goes by its content, where that is ASCII text
+        Value::Null if d.dtype == dtype::BLOB => "NULL".to_string(),
+        Value::Blob(rel, num) => {
+            let (t, _) = blob_value_text(*rel, *num).ok().filter(|(t, _)| t.is_ascii())?;
+            psql_literal(&Value::Text(t))?
+        }
         Value::Null => format!("CAST(NULL AS {})", desc_type_sql_cs(d)),
         Value::Double(x) => {
             if !x.is_finite() {
@@ -130570,6 +130587,16 @@ fn var_check_predicate(src: &str, desc: &Descriptor) -> Option<Predicate> {
 /// `G7F(DATE '2024-01-01')` over `G7F(A DATE) RETURNS DATE` answers
 /// 2024-01-01 on engine 2182).
 fn source_only_param(d: &Descriptor) -> bool {
+    blob_param(d) || source_only_scalar(d)
+}
+
+/// A BLOB parameter, text or binary: its value is an id, which the source
+/// interpreter carries as a block's BLOB variable.
+fn blob_param(d: &Descriptor) -> bool {
+    d.dtype == dtype::BLOB && matches!(d.sub_type, 0 | 1)
+}
+
+fn source_only_scalar(d: &Descriptor) -> bool {
     matches!(
         d.dtype,
         dtype::SQL_DATE
@@ -131371,6 +131398,12 @@ fn eval_psql_cond(
         },
         C::Cmp(op, l, r) => {
             let (a, b) = (eval_psql_expr(l, f)?, eval_psql_expr(r, f)?);
+            // a blob compares by its content
+            let content = |v: Value| match v {
+                Value::Blob(rel, num) => blob_value_text(rel, num).map(|(t, _)| Value::Text(t)).map_err(|_| PsqlStop::Unsupported),
+                v => Ok(v),
+            };
+            let (a, b) = (content(a)?, content(b)?);
             // TEXT BESIDE A DATE, A TIME, A TIMESTAMP OR AN INTEGER is read
             // as one (`IF (D = '2020-01-02')`, measured); text that is none
             // is left to the refusal below
@@ -134147,6 +134180,10 @@ fn psql_slot_literal(
 ) -> Option<String> {
     cursor_field_guard(f, slot).ok()?;
     let v = f.vars.get(slot).unwrap_or(&Value::Null);
+    if let Value::Blob(rel, num) = v {
+        let (t, _) = blob_value_text(*rel, *num).ok()?;
+        return if t.is_ascii() { plain(&Value::Text(t)) } else { None };
+    }
     if let (Value::Text(t), Some(Some(CastTarget::Text { len, pad, cs: Some(cs), .. }))) =
         (v, f.types.get(slot))
     {
@@ -137964,6 +138001,8 @@ fn proc_blr_prepare(db: &Database, name: &str, args: &[Value], lit_ok: bool) -> 
     // one call: the truncation raise is typed, everything else falls
     // to the source interpreter to refuse in its own words
     let bound_args = match load_procedure(db, name) {
+        // a BLOB parameter is the source interpreter's ([blob_param])
+        Some(meta) if meta.ins.iter().chain(&meta.outs).any(|p| blob_param(&p.desc)) => return Err(BlrProcOutcome::Outside),
         Some(meta)
             if body_declares_collated_slot(Some(db), &meta)
                 && !fire_crab_exe::parse(&blr).is_ok_and(|req| blr_carries_collation(&meta, &req)) =>
@@ -138450,6 +138489,9 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     let Some(meta) = load_function(db, name) else {
         return FnBlrOutcome::Outside;
     };
+    if meta.ins.iter().chain(&meta.outs).any(|p| blob_param(&p.desc)) {
+        return FnBlrOutcome::Outside; // the source interpreter's ([blob_param])
+    }
     if body_declares_collated_slot(Some(db), &meta)
         && !fire_crab_exe::parse(&blr).is_ok_and(|req| blr_carries_collation(&meta, &req))
     {
@@ -139072,6 +139114,12 @@ fn bind_proc_args(name: &str, meta: &ProcMeta, args: &[Value], given: usize) -> 
             // like every argument conversion here (measured: `G7F('bad')`
             // is 22018 *conversion error from string "bad"* with no `At
             // function` item, `G7F('2024-05-06')` 2024-05-06)
+            // a BLOB parameter takes a blob as it is and anything else as its
+            // text ([blob_param]); the blob is made where one is delivered
+            (v, _) if blob_param(d) => match v {
+                Value::Blob(..) | Value::Text(_) => v.clone(),
+                other => Value::Text(other.render()),
+            },
             (v, _) if source_only_param(d) => {
                 let t = slot_cast_target(d).ok_or_else(|| {
                     ProcErr::from(format!("procedure {}: parameter {} has no slot type", name, param.name))
@@ -142643,6 +142691,29 @@ fn run_body_source(
             "procedure {} puts text in a non-text output parameter",
             name
         )));
+    }
+    // ...and text in a BLOB output is the content of a blob: it is made
+    // here, one for each row ([blob_param]); a function's is made by the
+    // projection that calls it ([blob_result])
+    let mut final_row = final_row;
+    if !meta.is_function {
+        for row in std::iter::once(&mut final_row).chain(frame.suspended.iter_mut()) {
+            for (v, p) in row.iter_mut().zip(&meta.outs) {
+                if p.desc.dtype != dtype::BLOB || matches!(v, Value::Null | Value::Blob(..)) {
+                    continue;
+                }
+                // (a number by its text: `B = 12`)
+                let t = match &*v {
+                    Value::Text(t) => t.clone(),
+                    other => other.render(),
+                };
+                if !t.is_ascii() {
+                    return Err(ProcErr::from(format!("procedure {}: non-ASCII text in a BLOB output", name)));
+                }
+                *v = mint_computed_blob(&[t.as_bytes().to_vec()])
+                    .map_err(|_| ProcErr::from(format!("procedure {}: no blob can be made here", name)))?;
+            }
+        }
     }
     if frame.suspended.is_empty() {
         Ok((final_row, Vec::new()))

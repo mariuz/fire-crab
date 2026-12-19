@@ -35,6 +35,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   is not there is refused in its words, and `=`, `<`, IN, BETWEEN and a simple
   CASE compare by it. `IN` with a parameter or variable on its left is
   compiled for text of any set (it was refused).
+- **BLOBS IN A ROUTINE'S INTERFACE** (Converted, `qa/serve-real-blobparams.sh`):
+  a parameter, a result and an output of a function, a procedure and a package,
+  given a blob, a text or a column of a joined table; a BLOB variable in an
+  expression, a condition and a statement. A block's text in a BLOB output was
+  delivered as an empty blob (Bug, in every release so far).
 - **BINARY TEXT COMPARED WITH BLANKS** (Bug, in every release so far,
   `qa/serve-real-binarytypes.sh`). `x'4100' = 'A'` was false and `x'4120' =
   'A'` true, in a query and through NULLIF; so was an OCTETS variable in a body
