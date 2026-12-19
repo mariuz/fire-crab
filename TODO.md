@@ -291,11 +291,10 @@ tests that met one:
       database too. Left: DECLARED ones, whose definition lives in a routine's
       frame; a statement that names one through a view's ORDER BY over a join
       of MON$ and RDB$ tables (functional/ltt `object_in_use`).
-- [ ] A BLOB COLUMN'S COLLATION (next): the engine keeps it in the high byte of
-      `dsc_flags` (dsc.h `setTextType`) and in RDB$COLLATION_ID. `col_field_of` and the
-      restore write neither, and `coll_key_ttype` / `expr_text_ttype` do not read it, so
-      `=`, GROUP BY, DISTINCT and joins over such a column ignore it. Declaring one is
-      refused until then (upstream `core_3427`, `gh_7243`).
+- [ ] A BLOB COLUMN'S COLLATION: served since 2026-12-19 (`serve-real-blobcollate`).
+      Refused still: POSITION, SIMILAR TO, IN over a subquery, a correlated comparison
+      of two such columns, HAVING on one, a trigger or CHECK comparing one, and
+      COUNT(DISTINCT blob).
 - [ ] COLLATE: only the UTF8 collations are known, so `WIN_CZ` and the other
       sets' own are refused; a blob column takes none (it was dropped silently
       until 2026-12-19). A catalog lookup and the tables are needed.

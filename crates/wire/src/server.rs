@@ -8997,6 +8997,10 @@ fn restore_column_def(
         _ => None,
     };
     Ok(fire_crab_ods::ddl::ColumnDef {
+        blob_coll: match c.field_type {
+            261 => c.collation.or(facts.and_then(|f| f.collation)).unwrap_or(0) as u8,
+            _ => 0,
+        },
         name: c.name.clone(),
         field_type: c.field_type as i16,
         dtype: dt,
@@ -18001,7 +18005,7 @@ fn proc_out_col(
 /// `charset: 4`. Everything that is not a TEXT blob keeps its own scale.
 fn blob_out_charset(c: &ProjCol, att: &AttCs) -> i32 {
     if !matches!(c.wire, Wire::Blob) || c.sub_type != 1 {
-        return c.scale;
+        return if matches!(c.wire, Wire::Blob) { c.scale & 0xFF } else { c.scale };
     }
     // a byte carrier on EITHER side converts nothing, so the stored set
     // stands - the same assignment-matrix rule the write path follows. A
@@ -18017,7 +18021,7 @@ fn blob_out_charset(c: &ProjCol, att: &AttCs) -> i32 {
     // OCTETS (1) keep their set - the same `cs > 1` line [resolve_text_cs]
     // draws for a text COLUMN, where the ASCII control has always agreed.
     if fire_crab_ods::intl::byte_carrier(att.id) || (c.scale as u8) <= 1 {
-        return c.scale;
+        return c.scale & 0xFF;
     }
     att.id as i32
 }
@@ -18067,7 +18071,10 @@ fn wire_for(d: &Descriptor) -> (Wire, i32, i32, i32, i32) {
         dtype::BOOLEAN => (Wire::Bool, 32764, 1, 0, 0),  // SQL_BOOLEAN
         // blob: the 8-byte id travels, content via the blob ops; the
         // describe carries the sub_type so clients know text vs binary
-        dtype::BLOB => (Wire::Blob, 520, 8, d.scale as i32, d.sub_type as i32), // SQL_BLOB: scale = charset
+        // SQL_BLOB: scale = charset, and above it the collation it was
+        // declared with, for the query over this one ([desc_of_projcol]);
+        // the describe sends the charset alone ([blob_out_charset])
+        dtype::BLOB => (Wire::Blob, 520, 8, blob_ttype(d).map_or(d.scale as i32, i32::from), d.sub_type as i32),
         dtype::ARRAY => (Wire::Blob, 540, 8, 0, 0), // SQL_ARRAY: the array blob's id
         dtype::INT128 => (Wire::Int128, 32752, 16, scale, d.sub_type as i32), // SQL_INT128
         dtype::SQL_TIME_TZ => (Wire::TimeTz, 32756, 8, 0, 0), // SQL_TIME_TZ
@@ -24367,6 +24374,7 @@ fn blob_result(e: &Expr, descs: &[Descriptor]) -> Option<(i16, u8)> {
                     *sub = 0;
                 }
             }
+            Expr::Collate(a, _) => walk(a, descs, sub, found),
             Expr::Concat(a, b) | Expr::NullIf(a, b) => {
                 walk(a, descs, sub, found);
                 walk(b, descs, sub, found);
@@ -26896,6 +26904,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     }
     let col = |field_type: i16, dt: u8, length: u16, scale: i8, sub_type: i16, char_len: Option<u16>| {
         Some(fire_crab_ods::ddl::ColumnDef {
+            blob_coll: 0,
             name: name.to_string(),
             field_type,
             dtype: dt,
@@ -26932,6 +26941,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     // DECFLOAT carries a precision (16 or 34) the integer `col` does not.
     let decfloat = |field_type: i16, dt: u8, length: u16, precision: i16| {
         Some(fire_crab_ods::ddl::ColumnDef {
+            blob_coll: 0,
             name: name.to_string(),
             field_type,
             dtype: dt,
@@ -27032,6 +27042,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
         let bytes = char_len.saturating_mul(bpc);
         let length = if dt == dtype::VARYING { bytes + 2 } else { bytes };
         Some(fire_crab_ods::ddl::ColumnDef {
+            blob_coll: 0,
             name: name.to_string(),
             field_type,
             dtype: dt,
@@ -27095,11 +27106,6 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
                 return None; // no arrays of blobs
             }
             let (sub_type, seg, blob_cs) = parse_blob_type(b)?;
-            // a blob has nowhere to keep a COLLATE here, and comparing it
-            // without one answers differently: refused, not dropped
-            if coll != 0 {
-                return None;
-            }
             // the column-level CHARACTER SET was stripped off `ty` into `cs`
             // before this match, so parse_blob_type never saw it - take it
             // here (a TEXT blob's charset lands in RDB$CHARACTER_SET_ID and,
@@ -27118,6 +27124,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
                 (true, _) => return None,
             };
             Some(fire_crab_ods::ddl::ColumnDef {
+                blob_coll: if sub_type == 1 { coll } else { 0 },
                 name: name.to_string(),
                 field_type: 261,
                 dtype: dtype::BLOB,
@@ -27184,6 +27191,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
         (q, []) if q.len() > 2 && q.starts_with('"') && q.ends_with('"') && !q[1..q.len() - 1].contains('"') => {
             let dom = q.to_string(); // quoted: `ods::ddl` keeps its case
             Some(fire_crab_ods::ddl::ColumnDef {
+                blob_coll: 0,
                 name: name.to_string(),
                 field_type: 0,
                 dtype: 0,
@@ -27207,6 +27215,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             })
         }
         (dom, []) if ident_ok(dom) => Some(fire_crab_ods::ddl::ColumnDef {
+            blob_coll: 0,
             name: name.to_string(),
             field_type: 0,
             dtype: 0,
@@ -27386,6 +27395,7 @@ fn numeric_col(
         _ => return None,
     };
     Some(fire_crab_ods::ddl::ColumnDef {
+        blob_coll: 0,
         // the name arrives CANONICAL from [parse_column_def]
         // ([scan_canon_ref]) and every other arm keeps it as it is;
         // this one folded, so `CREATE TABLE T ("n" NUMERIC(5,2))`
@@ -33275,6 +33285,7 @@ fn query_col_to_coldef(c: &ProjCol) -> Option<fire_crab_ods::ddl::ColumnDef> {
     let plain = |field_type: i16, dt: u8, length: u16, precision: Option<i16>| {
         let base = projcol_to_coldef(&ProjCol { sql_type: 496, ..c.clone() }, "")?;
         Some(fire_crab_ods::ddl::ColumnDef {
+            blob_coll: 0,
             field_type,
             dtype: dt,
             length,
@@ -33321,6 +33332,7 @@ fn query_col_to_coldef(c: &ProjCol) -> Option<fire_crab_ods::ddl::ColumnDef> {
         261 => {
             // the describe's scale is a text blob's character set
             col.charset_id = (col.sub_type == 1).then_some(c.scale as u8);
+            col.blob_coll = if col.sub_type == 1 { (c.scale >> 8) as u8 } else { 0 };
             col.scale = 0;
         }
         _ => {}
@@ -33720,6 +33732,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
             }
             computed_items.push((col_i, src.clone()));
             cols.push(fire_crab_ods::ddl::ColumnDef {
+                blob_coll: 0,
                 name: cname,
                 field_type: 0,
                 dtype: 0,
@@ -36428,6 +36441,7 @@ fn projcol_to_coldef(c: &ProjCol, name: &str) -> Option<fire_crab_ods::ddl::Colu
     // a scaled exact kind is NUMERIC (sub_type 1) unless the describe says DECIMAL
     let sub_type = if matches!(t, 500 | 496 | 580 | 32752) && c.scale != 0 && sub_type == 0 { 1 } else { sub_type };
     Some(ColumnDef {
+        blob_coll: 0,
         name: name.to_string(),
         field_type,
         dtype: dt,
@@ -39338,6 +39352,7 @@ fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
         }
         let (field_type, dt, length, precision) = infer_computed_type(&expr, &field_rank)?;
         let col = fire_crab_ods::ddl::ColumnDef {
+            blob_coll: 0,
             name: cname,
             field_type,
             dtype: dt,
@@ -67779,7 +67794,11 @@ fn laid_out_descs(cols: &[RelationColumn], pcols: &[ProjCol]) -> Option<Vec<Desc
     let n = cols.iter().map(|c| c.field_id as usize + 1).max()?;
     let mut fields: Vec<(u8, u16, i8, i16)> = vec![(dtype::SHORT, 2, 0, 0); n];
     for (c, d) in cols.iter().zip(raw.iter()) {
-        let gfld_length = if d.dtype == dtype::VARYING { d.length.saturating_sub(2) } else { d.length };
+        let gfld_length = match d.dtype {
+            dtype::VARYING => d.length.saturating_sub(2),
+            dtype::BLOB => fire_crab_ods::sysfmt::blob_len((d.flags >> 8) as u8),
+            _ => d.length,
+        };
         fields[c.field_id as usize] = (d.dtype, gfld_length, d.scale, d.sub_type);
     }
     Some(fire_crab_ods::sysfmt::compute_format(&fields))
@@ -71635,7 +71654,8 @@ fn explicit_coll_ttype_cs(cs: Option<u8>, name: &str) -> Option<u16> {
 /// ordering. An ICU collation rides as UNICODE's ttype because a SORT
 /// is FULL STRENGTH whatever the column's own strength is (measured).
 fn order_key_ttype(d: &Descriptor) -> u16 {
-    if d.sub_type < 0 {
+    // a blob sorts by its id, whatever its sub_type
+    if d.sub_type < 0 || d.dtype == dtype::BLOB {
         0
     } else {
         order_ttype_of(d.sub_type as u16)
@@ -71783,6 +71803,8 @@ fn keys_coll(
         .iter()
         .map(|f| match (key_exprs.is_empty() || *f < synth_base, f.checked_sub(synth_base)) {
             (true, _) | (_, None) => Some(match descs.get(*f) {
+                // (a blob's sub_type is no ttype: its set and collation)
+                Some(d) if d.dtype == dtype::BLOB => blob_ttype(d).unwrap_or(0),
                 Some(d) if d.sub_type >= 0 => d.sub_type as u16,
                 _ => 0,
             }),
@@ -78170,7 +78192,8 @@ fn desc_of_projcol(c: &ProjCol) -> Descriptor {
         scale: c.scale as i8,
         length,
         sub_type: c_sub as i16,
-        flags: 0,
+        // a blob's collation rides above its charset ([wire_for])
+        flags: if t == 520 && c_sub == 1 { (c.scale & 0xFF00) as u16 } else { 0 },
         offset: 1,
     }
 }
@@ -83273,6 +83296,8 @@ fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         (_, Value::Null) => Greater,
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
         (Value::Text(x), Value::Text(y)) => x.trim_end_matches(' ').cmp(y.trim_end_matches(' ')),
+        // blobs sort by their ids; as rendered text 80:10 came before 80:2
+        (Value::Blob(r1, n1), Value::Blob(r2, n2)) => (r1, n1).cmp(&(r2, n2)),
         // same column, same declared scale - the raw values compare
         (Value::Scaled(x, sx), Value::Scaled(y, sy)) if sx == sy => x.cmp(y),
         (Value::Int128(x, sx), Value::Int128(y, sy)) if sx == sy => x.cmp(y),
@@ -83857,6 +83882,16 @@ fn order_cmp(a: &[Value], b: &[Value], keys: &[OrderKey]) -> std::cmp::Ordering 
         }
     }
     Equal
+}
+
+/// Are two rows PEERS of a window's ORDER BY? As [order_cmp] says, but two
+/// blobs tie by content though they sort by id (measured: RANK over
+/// {a, A, b} under UNICODE_CI is 1, 1, 3).
+fn same_peers(a: &[Value], b: &[Value], keys: &[OrderKey]) -> bool {
+    keys.iter().all(|k| match (a.get(k.field), b.get(k.field)) {
+        (Some(x @ Value::Blob(..)), Some(y @ Value::Blob(..))) => matches!(same_blob_key(x, y, k.coll), Some(Ok(true))),
+        _ => order_cmp(a, b, std::slice::from_ref(k)) == std::cmp::Ordering::Equal,
+    })
 }
 
 /// Compute the grouped output rows: filter, bucket by the key fields
@@ -84499,8 +84534,7 @@ fn compute_windows(
                             }
                         };
                         let peer = |a: usize, b: usize| {
-                            order_cmp(&ordrows[idxs[perm[a]]], &ordrows[idxs[perm[b]]], &okeys_peer)
-                                == std::cmp::Ordering::Equal
+                            same_peers(&ordrows[idxs[perm[a]]], &ordrows[idxs[perm[b]]], &okeys_peer)
                         };
                         for pos in 0..perm.len() {
                             let lo = at(&fr.start, pos as isize).max(0);
@@ -84571,11 +84605,7 @@ fn compute_windows(
                             numeric_parts(&ordrows[idxs[perm[pos]]][0]).map(|(raw, _)| raw)
                         };
                         let same_peer = |a: usize, b: usize| {
-                            order_cmp(
-                                &ordrows[idxs[perm[a]]],
-                                &ordrows[idxs[perm[b]]],
-                                &okeys_peer,
-                            ) == std::cmp::Ordering::Equal
+                            same_peers(&ordrows[idxs[perm[a]]], &ordrows[idxs[perm[b]]], &okeys_peer)
                         };
                         let peer_start = |pos: usize| {
                             let mut i = pos;
@@ -84697,11 +84727,7 @@ fn compute_windows(
                         while s < perm.len() {
                             let mut e = s;
                             while e + 1 < perm.len()
-                                && order_cmp(
-                                    &ordrows[idxs[perm[e + 1]]],
-                                    &ordrows[idxs[perm[s]]],
-                                    &okeys_peer,
-                                ) == Equal
+                                && same_peers(&ordrows[idxs[perm[e + 1]]], &ordrows[idxs[perm[s]]], &okeys_peer)
                             {
                                 e += 1;
                             }
@@ -84746,11 +84772,7 @@ fn compute_windows(
                             let mut j = i + 1;
                             while j < n
                                 && (okeys_peer.is_empty()
-                                    || order_cmp(
-                                        &ordrows[idxs[perm[j - 1]]],
-                                        &ordrows[idxs[perm[j]]],
-                                        &okeys_peer,
-                                    ) == Equal)
+                                    || same_peers(&ordrows[idxs[perm[j - 1]]], &ordrows[idxs[perm[j]]], &okeys_peer))
                             {
                                 j += 1;
                             }
@@ -84764,11 +84786,7 @@ fn compute_windows(
                     let mut dense = 0i64;
                     for (pos, &p) in perm.iter().enumerate() {
                         let new_group = pos == 0
-                            || !okeys_peer.is_empty() && order_cmp(
-                                &ordrows[idxs[perm[pos - 1]]],
-                                &ordrows[idxs[p]],
-                                &okeys_peer,
-                            ) != Equal;
+                            || !okeys_peer.is_empty() && !same_peers(&ordrows[idxs[perm[pos - 1]]], &ordrows[idxs[p]], &okeys_peer);
                         if new_group {
                             rank = pos as i64 + 1;
                             dense += 1;
@@ -84880,11 +84898,7 @@ fn compute_windows(
                     while s < len {
                         let mut e = s;
                         while e + 1 < len
-                            && order_cmp(
-                                &ordrows[idxs[perm[e + 1]]],
-                                &ordrows[idxs[perm[s]]],
-                                &okeys_peer,
-                            ) == Equal
+                            && same_peers(&ordrows[idxs[perm[e + 1]]], &ordrows[idxs[perm[s]]], &okeys_peer)
                         {
                             e += 1;
                         }
@@ -84923,8 +84937,7 @@ fn compute_windows(
                             (lo as usize..=hi as usize)
                                 .filter(|&p| {
                                     exclude.keeps(p, pos, |a, b| {
-                                        order_cmp(&ordrows[idxs[perm[a]]], &ordrows[idxs[perm[b]]], &okeys_peer)
-                                            == Equal
+                                        same_peers(&ordrows[idxs[perm[a]]], &ordrows[idxs[perm[b]]], &okeys_peer)
                                     })
                                 })
                                 .collect()
@@ -86272,6 +86285,24 @@ fn derived_record_items(inner: &Plan, cols: &[ProjCol], order_by: &[OrderKey]) -
     Some(items)
 }
 
+/// Are two BLOB keys one group? By CONTENT, under the collation `coll` (0 is
+/// the bytes). None when they are not two blobs.
+fn same_blob_key(a: &Value, b: &Value, coll: u16) -> Option<Result<bool, EvalErr>> {
+    let (Value::Blob(r1, n1), Value::Blob(r2, n2)) = (a, b) else { return None };
+    if (r1, n1) == (r2, n2) {
+        return Some(Ok(true));
+    }
+    let text = |r, n| blob_value_text(r, n).map(|(t, _)| Value::Text(t)).map_err(|_| EvalErr::Unsupported);
+    Some((|| {
+        let (x, y) = (text(*r1, *n1)?, text(*r2, *n2)?);
+        let order = match coll {
+            0 => Some(value_cmp(&x, &y)),
+            tt => coll_value_cmp(&x, &y, tt),
+        };
+        order.map(|o| o == std::cmp::Ordering::Equal).ok_or(EvalErr::Unsupported)
+    })())
+}
+
 /// GROUP BY's boundary over one sorted row pair, key by key in
 /// order: a NULL beside anything breaks (or merges, NULL with NULL)
 /// WITHOUT touching a NaN (the NULL group emits before a NaN boundary
@@ -86292,6 +86323,15 @@ fn same_group_keys(a: &[Value], b: &[Value], keys: &[OrderKey]) -> Result<bool, 
             (true, true) => continue,
             (true, false) | (false, true) => return Ok(false),
             (false, false) => {}
+        }
+        // A BLOB key sorts by its ID and joins the group before it when their
+        // CONTENTS are equal, under the column's collation: over {a, b, a}
+        // the engine answers three groups, over {a, a, b} two (measured)
+        if let Some(same) = same_blob_key(va, vb, k.coll) {
+            if !same? {
+                return Ok(false);
+            }
+            continue;
         }
         let (da, db) = (dec_of(va), dec_of(vb));
         if matches!(&da, Some(x) if x.is_nan()) || matches!(&db, Some(y) if y.is_nan()) {
@@ -94880,6 +94920,13 @@ fn blob_segs_out(segs: Vec<Vec<u8>>, sub_type: u16, src: u8, att: AttCs) -> Vec<
             }
         })
         .collect()
+}
+
+/// The ttype of a text blob DECLARED with a collation: its set where a
+/// number has its scale, the collation in the high byte of `dsc_flags`
+/// (dsc.h getTextType). `None` at the set's default collation.
+fn blob_ttype(d: &Descriptor) -> Option<u16> {
+    (d.dtype == dtype::BLOB && d.sub_type == 1 && d.flags >> 8 != 0).then_some(u16::from(d.scale as u8) | (d.flags & 0xFF00))
 }
 
 fn blob_charset(descs: &[Descriptor], fid: usize) -> u8 {
@@ -106447,8 +106494,18 @@ fn resolve_expr_inner(
             // here: [build_projcols] describes it from its descriptor
             // and ships the stored id.
             if d.dtype == dtype::BLOB {
-                return matches!(d.sub_type, 0 | 1)
-                    .then(|| Expr::BlobText(fid, blob_charset(descs, fid)));
+                if !matches!(d.sub_type, 0 | 1) {
+                    return None;
+                }
+                let text = Expr::BlobText(fid, blob_charset(descs, fid));
+                // its own collation decides as a written COLLATE would
+                return Some(match blob_ttype(d) {
+                    Some(tt) => {
+                        EXPLICIT_COLL_SEEN.with(|c| c.set(true));
+                        Expr::Collate(Box::new(text), tt)
+                    }
+                    None => text,
+                });
             }
             if col_kind(d).is_none()
                 && !is_numeric_col(d)
@@ -106997,6 +107054,13 @@ fn resolve_expr_inner(
             // UNICODE_CI, 'b', 'c') = 'AC'` counts 2 where the byte
             // search counted 1.
             let mut resolved = resolved;
+            // POSITION searches under the collation too; over a blob
+            // declared with one that search is not made here
+            if matches!(f, SysFn::Position)
+                && resolved.iter().take(2).any(|a| matches!(a, Expr::Collate(b, tt) if matches!(**b, Expr::BlobText(..)) && fire_crab_ods::coll::icu_strength_of_ttype(*tt).is_some()))
+            {
+                return None;
+            }
             if matches!(f, SysFn::Replace) && !matches!(resolved.first(), Some(Expr::Collate(..))) {
                 if let Some(tt) = resolved.first().and_then(|a| explicit_collate_of(a, descs)).filter(|tt| {
                     fire_crab_ods::coll::icu_strength_of_ttype(*tt)
@@ -127096,7 +127160,7 @@ fn parse_order_by_expr(
             None => {
                 if let Some(d) = descs.get(k.field) {
                     k.coll = order_key_ttype(d);
-                    k.own_coll = coll_key_ttype(d).unwrap_or(0);
+                    k.own_coll = blob_ttype(d).or_else(|| coll_key_ttype(d)).unwrap_or(0);
                 }
             }
             // an EXPLICIT collation on the key's operand orders it, whatever
@@ -131146,6 +131210,51 @@ struct CursorState {
     /// the character set each column of `rows` is spelled in
     /// ([plan_out_cs]), for the FETCH that stores them
     cs: Vec<SrcCs>,
+    /// the collation of each column, where it is not the byte order
+    /// ([cursor_colls]); 0 otherwise
+    colls: Vec<u16>,
+}
+
+/// The collation each column of a cursor's query is compared under, 0 for
+/// the byte order. `IF (C.A = 'AB')` over a UNICODE_CI column A holding
+/// 'Ab' is taken on 2182, and was not here.
+fn cursor_colls(plan: &Plan) -> Vec<u16> {
+    let cols = output_cols_of(plan);
+    let texts = plan_coll_cols(plan, &cols);
+    cols.iter()
+        .zip(texts)
+        .map(|(c, tt)| match c.wire {
+            Wire::Blob if c.sub_type == 1 => c.scale as u16,
+            Wire::Text | Wire::Varying => tt,
+            _ => 0,
+        })
+        .map(|tt| match byte_order_coll((tt & 0xFF) as u8, (tt >> 8) as u8) {
+            true => 0,
+            false => tt,
+        })
+        .collect()
+}
+
+/// The collation a side of a body's comparison brings: a `<cursor>.<column>`
+/// read by itself. Inside a concatenation it is not carried on, and refuses.
+fn cursor_field_coll(e: &fire_crab_ods::expr::Expr, f: &PsqlFrame) -> Result<u16, PsqlStop> {
+    use fire_crab_ods::expr::Expr as E;
+    match e {
+        E::Variable(n) => Ok(f
+            .cursor_fields
+            .iter()
+            .find(|(s, ..)| s == n)
+            .and_then(|(_, c, col)| {
+                let st = f.cursors.get(c)?;
+                st.colls.get(st.cols.iter().position(|x| x == col)?).copied()
+            })
+            .unwrap_or(0)),
+        E::Concat(a, b) => match cursor_field_coll(a, f)? | cursor_field_coll(b, f)? {
+            0 => Ok(0),
+            _ => Err(PsqlStop::Unsupported),
+        },
+        _ => Ok(0),
+    }
 }
 
 /// A raised user exception, with the identity the client is owed: the
@@ -132484,6 +132593,23 @@ fn eval_psql_cond(
                 // 'x ' are EQUAL, 'x' and 'X' are not): both sides are
                 // space-padded to the longer and the bytes decide
                 (Value::Text(x), Value::Text(y)) => {
+                    // a cursor's collated column decides, from either side
+                    let coll = match (cursor_field_coll(l, f)?, cursor_field_coll(r, f)?) {
+                        (0, c) | (c, 0) => c,
+                        (c, d) if c == d => c,
+                        _ => return Err(PsqlStop::Unsupported),
+                    };
+                    if coll != 0 {
+                        let ord = coll_value_cmp(&Value::Text(x), &Value::Text(y), coll).ok_or(PsqlStop::Unsupported)?;
+                        return Ok(Some(match op {
+                            CmpOp::Eql => ord.is_eq(),
+                            CmpOp::Neq => ord.is_ne(),
+                            CmpOp::Lss => ord.is_lt(),
+                            CmpOp::Leq => ord.is_le(),
+                            CmpOp::Gtr => ord.is_gt(),
+                            CmpOp::Geq => ord.is_ge(),
+                        }));
+                    }
                     let n = x.len().max(y.len());
                     let pad = |t: &str| {
                         let mut v = t.as_bytes().to_vec();
@@ -136222,12 +136348,12 @@ fn exec_psql_stmt_inner(
                 Some(q)
             })
             .ok_or(PsqlStop::Unsupported)?;
-            let (rows, cs, cols) = {
+            let (rows, cs, cols, colls) = {
                 let dests: Vec<Option<CastTarget>> =
                     into.iter().map(|n| f.types.get(*n as usize).copied().flatten()).collect();
                 let (plan, calls) = psql_plan_into(&q, db, &dests)?;
                 let cols: Vec<String> = output_cols_of(&plan).iter().map(|c| c.name.to_ascii_uppercase()).collect();
-                (psql_plan_rows_then(&plan, &calls, db, ctx, *src_off)?, plan_out_cs(&plan), cols)
+                (psql_plan_rows_then(&plan, &calls, db, ctx, *src_off)?, plan_out_cs(&plan), cols, cursor_colls(&plan))
             };
             let (rows, then) = rows;
             // `AS CURSOR <name>`: the loop's record, read by name in the
@@ -136235,7 +136361,7 @@ fn exec_psql_stmt_inner(
             if let Some(c) = cursor {
                 f.cursors.insert(
                     c.clone(),
-                    CursorState { query: String::new(), rows: Some(rows.clone()), pos: -1, scroll: false, cols, cs: cs.clone() },
+                    CursorState { query: String::new(), rows: Some(rows.clone()), pos: -1, scroll: false, cols, cs: cs.clone(), colls },
                 );
             }
             // ROW_COUNT COUNTS THE LOOP'S FETCHES, measured: 0 once the
@@ -136332,15 +136458,16 @@ fn exec_psql_stmt_inner(
             // the first row twice and raises nothing
             let query = state.query.clone();
             let query = subst_body_query(&query, &[], f).ok_or(PsqlStop::Unsupported)?;
-            let (rows, cs, cols) = {
+            let (rows, cs, cols, colls) = {
                 let (plan, calls) = psql_plan(&query, db)?;
                 let cols = output_cols_of(&plan).iter().map(|c| c.name.to_ascii_uppercase()).collect();
-                (psql_rows(&plan, &calls, db, ctx)?, plan_out_cs(&plan), cols)
+                (psql_rows(&plan, &calls, db, ctx)?, plan_out_cs(&plan), cols, cursor_colls(&plan))
             };
             let state = f.cursors.get_mut(cursor).ok_or(PsqlStop::Unsupported)?;
             state.rows = Some(rows);
             state.cs = cs;
             state.cols = cols;
+            state.colls = colls;
             state.pos = -1;
             refresh_cursor_fields(f, cursor);
             Ok(())
@@ -138725,9 +138852,10 @@ fn collated_relations(db: &Database) -> std::sync::Arc<Vec<String>> {
                     .iter()
                     .any(|(_, descs)| {
                         descs.iter().any(|d| {
-                            matches!(col_kind(d), Some(ColKind::Text))
-                                && d.sub_type >= 0
-                                && fire_crab_ods::intl::collation_id(d.sub_type) != 0
+                            blob_ttype(d).is_some()
+                                || matches!(col_kind(d), Some(ColKind::Text))
+                                    && d.sub_type >= 0
+                                    && fire_crab_ods::intl::collation_id(d.sub_type) != 0
                         })
                     })
             })
@@ -138950,13 +139078,11 @@ fn collated_columns(db: &Database) -> std::sync::Arc<Vec<(String, String)>> {
             let rel = name.trim_end().to_ascii_uppercase();
             for c in relation_columns(&image, ps, name.trim_end()) {
                 let Some(d) = descs.get(c.field_id as usize) else { continue };
-                if matches!(col_kind(d), Some(ColKind::Text))
-                    && d.sub_type >= 0
-                    && !byte_order_coll(
-                        fire_crab_ods::intl::charset_id(d.sub_type),
-                        fire_crab_ods::intl::collation_id(d.sub_type),
-                    )
-                {
+                let ttype = match d.dtype == dtype::BLOB {
+                    true => blob_ttype(d).map(|t| t as i16),
+                    false => (matches!(col_kind(d), Some(ColKind::Text)) && d.sub_type >= 0).then_some(d.sub_type),
+                };
+                if ttype.is_some_and(|t| !byte_order_coll(fire_crab_ods::intl::charset_id(t), fire_crab_ods::intl::collation_id(t))) {
                     out.push((rel.clone(), c.name.trim_end().to_ascii_uppercase()));
                 }
             }
@@ -142156,7 +142282,7 @@ fn trig_cursor_states(source: &str) -> std::collections::HashMap<String, CursorS
         .into_iter()
         .map(|(name, query)| {
             let scroll = scrolls.contains(&name);
-            (name, CursorState { query, rows: None, pos: -1, scroll, cols: Vec::new(), cs: Vec::new() })
+            (name, CursorState { query, rows: None, pos: -1, scroll, cols: Vec::new(), cs: Vec::new(), colls: Vec::new() })
         })
         .collect()
 }
@@ -142728,7 +142854,7 @@ fn body_prepare(database: Option<&Database>, name: &str, meta: &ProcMeta) -> Res
         .into_iter()
         .map(|(name, query)| {
             let scroll = scrolls.contains(&name);
-            (name, CursorState { query, rows: None, pos: -1, scroll, cols: Vec::new(), cs: Vec::new() })
+            (name, CursorState { query, rows: None, pos: -1, scroll, cols: Vec::new(), cs: Vec::new(), colls: Vec::new() })
         })
         .collect();
     // ...and each `<cursor>.<column>` a slot of its own
@@ -161160,6 +161286,7 @@ mod tests {
     fn the_database_default_charset_fills_in_at_create() {
         use fire_crab_ods::ddl::ColumnDef;
         let col = |name: &str, dt: u8, len: u16, chars: Option<u16>, cs: Option<u8>, sub: i16| ColumnDef {
+            blob_coll: 0,
             name: name.into(),
             field_type: 0,
             dtype: dt,

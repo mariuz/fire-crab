@@ -135,6 +135,12 @@ fn met_align(dt: u8, dsc_length: u16, offset: u32) -> u32 {
     offset.div_ceil(alignment) * alignment
 }
 
+/// A blob field's length for the tuples of [compute_format]: the 8 bytes of
+/// its id, with its collation above them.
+pub fn blob_len(collation: u8) -> u16 {
+    8 | (u16::from(collation) << 8)
+}
+
 /// The ini.epp:1053-1088 walk: descriptors (indexed by field id) from
 /// (dtype, gfld_length, scale, sub_type) tuples in field-id order.
 /// VARYING lengths grow by the 2-byte count word here, exactly where
@@ -156,6 +162,13 @@ pub fn compute_format_mixed(fields: &[(u8, u16, i8, i16, bool)]) -> Vec<Descript
     let mut offset = flag_bytes(fields.len()) as u32;
     let mut out = Vec::with_capacity(fields.len());
     for &(dt, gfld_length, scale, sub_type, computed) in fields {
+        // a BLOB's length is always 8, so its tuple carries the COLLATION
+        // above it ([blob_len]); the descriptor has it in the high byte of
+        // dsc_flags (dsc.h setTextType, dsc.cpp:1512)
+        let (gfld_length, flags) = match dt {
+            dtype::BLOB => (gfld_length & 0xFF, gfld_length & 0xFF00),
+            _ => (gfld_length, 0),
+        };
         let dsc_length = if dt == dtype::VARYING {
             gfld_length + 2
         } else {
@@ -167,7 +180,7 @@ pub fn compute_format_mixed(fields: &[(u8, u16, i8, i16, bool)]) -> Vec<Descript
                 scale,
                 length: dsc_length,
                 sub_type,
-                flags: 0,
+                flags,
                 offset: 0,
             });
             continue;
@@ -178,7 +191,7 @@ pub fn compute_format_mixed(fields: &[(u8, u16, i8, i16, bool)]) -> Vec<Descript
             scale,
             length: dsc_length,
             sub_type,
-            flags: 0,
+            flags,
             offset,
         });
         offset += dsc_length as u32;

@@ -109,6 +109,8 @@ pub struct ColumnDef {
     /// a text BLOB's `CHARACTER SET` id (RDB$CHARACTER_SET_ID; also the
     /// format descriptor's scale, which is how a blob describes it)
     pub charset_id: Option<u8>,
+    /// a text BLOB's collation (a CHAR's is the high byte of its ttype)
+    pub blob_coll: u8,
     /// NOT NULL - explicit, or implied by PRIMARY KEY membership
     pub not_null: bool,
     /// whether this column's NOT NULL is a COLUMN-level declaration
@@ -886,6 +888,8 @@ fn descs_to_fields(descs: &[Descriptor]) -> Vec<(u8, u16, i8, i16)> {
         .map(|d| {
             let gfld = if d.dtype == crate::format::dtype::VARYING {
                 d.length.saturating_sub(2)
+            } else if d.dtype == crate::format::dtype::BLOB {
+                d.length | (d.flags & 0xFF00)
             } else {
                 d.length
             };
@@ -926,12 +930,20 @@ pub fn column_descriptor(c: &ColumnDef) -> Descriptor {
     d
 }
 
+/// What RDB$COLLATION_ID says of a column.
+fn collation_of(c: &ColumnDef) -> i64 {
+    match c.dtype == crate::format::dtype::BLOB {
+        true => i64::from(c.blob_coll),
+        false => i64::from(crate::intl::collation_id(c.sub_type)),
+    }
+}
+
 fn col_field_of(c: &ColumnDef) -> (u8, u16, i8, i16) {
     if c.dtype == crate::format::dtype::BLOB && c.dims.is_empty() {
         // a blob's descriptor carries its sub_type, and its CHARACTER SET
         // where a scale would be (dsc_blob_charset = dsc_scale; probed:
         // a UTF8 text blob describes sqlscale 4)
-        (c.dtype, 8, c.charset_id.unwrap_or(0) as i8, c.sub_type)
+        (c.dtype, crate::sysfmt::blob_len(c.blob_coll), c.charset_id.unwrap_or(0) as i8, c.sub_type)
     } else if c.dims.is_empty() {
         col_field(c.dtype, c.length, c.scale, c.sub_type)
     } else {
@@ -1727,6 +1739,7 @@ pub fn alter_table_add_columns(
             rc.char_len = dt.char_len;
             rc.dims = dt.dims.clone();
             rc.charset_id = dt.charset_id;
+            rc.blob_coll = dt.blob_coll;
             (rc, Some(dname))
         }
         None => (col.clone(), None),
@@ -1904,13 +1917,13 @@ pub fn alter_table_add_columns(
     if let Some(cl) = col.char_len {
         field_vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
         field_vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(cl as i64)));
-        field_vals.push(("RDB$COLLATION_ID", SysVal::I(crate::intl::collation_id(col.sub_type) as i64)));
+        field_vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
     }
     if col.field_type == 261 {
         field_vals.push(("RDB$SEGMENT_LENGTH", SysVal::I(col.segment_length.unwrap_or(80) as i64)));
         if col.sub_type == 1 {
             field_vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
-            field_vals.push(("RDB$COLLATION_ID", SysVal::I(0)));
+            field_vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
         }
     }
     // a computed column: the verbatim `(expr)` source + compiled BLR +
@@ -1975,7 +1988,7 @@ pub fn alter_table_add_columns(
     // `alter table tc add z dci` leaves RDB$COLLATION_ID NULL on the
     // engine; this wrote the domain's 3 once the ttype carried it)
     if domain_source.is_none() {
-        rf_vals.push(("RDB$COLLATION_ID", SysVal::I(crate::intl::collation_id(col.sub_type) as i64)));
+        rf_vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
     }
     // the column's DEFAULT lands on its RDB$RELATION_FIELDS row, exactly
     // as create_table puts it, BEFORE the runtime rebuild below re-reads
@@ -2482,13 +2495,13 @@ pub fn create_domain(file: &mut crate::Image, page_size: usize, col: &ColumnDef)
     if let Some(cl) = col.char_len {
         vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
         vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(cl as i64)));
-        vals.push(("RDB$COLLATION_ID", SysVal::I(crate::intl::collation_id(col.sub_type) as i64)));
+        vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
     }
     if col.field_type == 261 {
         vals.push(("RDB$SEGMENT_LENGTH", SysVal::I(col.segment_length.unwrap_or(80) as i64)));
         if col.sub_type == 1 {
             vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(col.charset_id.unwrap_or(0) as i64)));
-            vals.push(("RDB$COLLATION_ID", SysVal::I(0)));
+            vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(col))));
         }
     }
     if let Some(p) = col.precision {
@@ -3022,6 +3035,8 @@ pub struct DomainType {
     pub dims: Vec<(i32, i32)>,
     /// the domain's RDB$CHARACTER_SET_ID (text and text BLOB domains)
     pub charset_id: Option<u8>,
+    /// a text BLOB domain's RDB$COLLATION_ID
+    pub blob_coll: u8,
 }
 
 /// The bounds of an ARRAY field's dimensions, in dimension order -
@@ -3235,6 +3250,7 @@ fn resolve_domain_type(file: &crate::Image, page_size: usize, dname: &str) -> Op
         validation_blr,
         dims,
         charset_id,
+        blob_coll: if field_type == 261 { cs_coll.1 as u8 } else { 0 },
     })
 }
 
@@ -5028,7 +5044,7 @@ pub fn field_changed(file: &mut crate::Image, page_size: usize, field: &str) -> 
         let new_descs = zero_placeholders(compute_format_mixed(&fields));
         let same = new_descs.len() == cur_descs.len()
             && new_descs.iter().zip(cur_descs.iter()).all(|(a, b)| {
-                a.dtype == b.dtype && a.length == b.length && a.scale == b.scale && a.sub_type == b.sub_type && a.offset == b.offset
+                a.dtype == b.dtype && a.length == b.length && a.scale == b.scale && a.sub_type == b.sub_type && a.offset == b.offset && a.flags == b.flags
             });
         if same {
             refresh_runtime(file, page_size, &table)?;
@@ -5427,6 +5443,7 @@ pub fn create_table(
             rc.sub_type = dt.sub_type;
             rc.char_len = dt.char_len;
             rc.charset_id = dt.charset_id;
+            rc.blob_coll = dt.blob_coll;
             // an ARRAY domain makes the column an array of its shape (the
             // bounds live on the domain's RDB$FIELDS row; the column's
             // storage is the 8-byte array id like any other)
@@ -5670,7 +5687,7 @@ pub fn create_table(
         if let Some(cl) = c.char_len {
             vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(c.charset_id.unwrap_or(0) as i64)));
             vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(cl as i64)));
-            vals.push(("RDB$COLLATION_ID", SysVal::I(crate::intl::collation_id(c.sub_type) as i64)));
+            vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(c))));
         }
         // a BLOB: its segment size (80 unless declared) and, for a TEXT
         // blob, its character set with the default collation (probed:
@@ -5680,7 +5697,7 @@ pub fn create_table(
             vals.push(("RDB$SEGMENT_LENGTH", SysVal::I(c.segment_length.unwrap_or(80) as i64)));
             if c.sub_type == 1 {
                 vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(c.charset_id.unwrap_or(0) as i64)));
-                vals.push(("RDB$COLLATION_ID", SysVal::I(0)));
+                vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(c))));
             }
         }
         if !c.dims.is_empty() {
@@ -5753,7 +5770,7 @@ pub fn create_table(
         if !is_domain {
             // a text column's collation (the ttype high byte) rides the
             // relation-field row too; a built-in non-text column is 0
-            vals.push(("RDB$COLLATION_ID", SysVal::I(crate::intl::collation_id(c.sub_type) as i64)));
+            vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(c))));
         }
         // a COLUMN-level NOT NULL / DEFAULT lands on the RDB$RELATION_FIELDS
         // row (for a built-in or a domain column alike); a domain column with
@@ -6404,7 +6421,7 @@ fn insert_auto_field_row(file: &mut crate::Image, page_size: usize, source: &str
         vals.push(("RDB$SEGMENT_LENGTH", SysVal::I(80)));
         if c.sub_type == 1 {
             vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(c.charset_id.unwrap_or(0) as i64)));
-            vals.push(("RDB$COLLATION_ID", SysVal::I(0)));
+            vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(c))));
         }
     }
     if let Some(p) = c.precision {
@@ -6609,6 +6626,7 @@ pub fn source_column(
     });
     let (precision, segment_length, computed, sub_one) = row?;
     let def = ColumnDef {
+        blob_coll: dt.blob_coll,
         name: field.to_string(),
         field_type: dt.field_type,
         dtype: dt.dtype,
@@ -6876,6 +6894,10 @@ fn restore_view_with(
         let sc = match dt == crate::format::dtype::BLOB && st == 1 {
             true => domain_charset_id(file, page_size, &f.source).unwrap_or(0) as i8,
             false => sc,
+        };
+        let len = match dt == crate::format::dtype::BLOB && st == 1 {
+            true => crate::sysfmt::blob_len(domain_collation_id(file, page_size, &f.source).unwrap_or(0) as u8),
+            false => len,
         };
         fields_ty.push((dt, len, sc, st));
     }
@@ -11401,7 +11423,7 @@ fn catalog_field_list(
         let tuple = if int_at(fdims_f) > 0 {
             (crate::format::dtype::ARRAY, 8, 0, 0, false)
         } else if dt == crate::format::dtype::BLOB {
-            (dt, 8, int_at(fcs_f) as i8, int_at(fsub_f) as i16, computed)
+            (dt, crate::sysfmt::blob_len(int_at(fcoll_f) as u8), int_at(fcs_f) as i8, int_at(fsub_f) as i16, computed)
         } else if matches!(dt, crate::format::dtype::TEXT | crate::format::dtype::VARYING) {
             // a text column's sub_type is its ttype (charset | collation
             // << 8), never RDB$FIELD_SUB_TYPE - see [crate::sysfmt]
@@ -17380,6 +17402,7 @@ mod tests {
     /// written inside the column's own text.
     fn col_nn(name: &str, at: Option<usize>) -> ColumnDef {
         ColumnDef {
+            blob_coll: 0,
             name: name.to_string(),
             field_type: 8,
             dtype: 8,

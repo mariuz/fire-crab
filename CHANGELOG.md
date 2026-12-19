@@ -20,6 +20,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-19 — a blob column's collation
+
+- A BLOB COLUMN DECLARED WITH A `COLLATE` (Converted, `qa/serve-real-blobcollate.sh`,
+  41 checks): the collation is kept in RDB$COLLATION_ID and in the high byte of the
+  format's `dsc_flags`, where the engine has it, and decides `=`, `<`, IN, BETWEEN,
+  LIKE, CONTAINING, STARTING WITH, joins and GROUP BY over the column, also through
+  a domain, a view or a derived table. A restore keeps it in the record format, so
+  the engine compares with it in the restored file too.
+- GROUP BY OVER ANY BLOB: rows are sorted by the blob's id and neighbours of equal
+  content are one group, as on the engine; each row was its own group before. Ids
+  compare as numbers (as text, 80:10 came before 80:2), and RANK and the other
+  window functions tie two blobs by content.
+- A CURSOR'S RECORD KEEPS ITS COLUMNS' COLLATIONS: `IF (C.A = 'AB')` in a body, over a
+  collated VARCHAR or blob column, compared bytes and took the wrong branch. Inside a
+  concatenation such a field refuses.
+- Refused, not answered wrongly: over such a column POSITION, SIMILAR TO, IN over a
+  subquery, a correlated comparison of two, HAVING on it, and a trigger or CHECK
+  that compares it.
+
 ## v0.5.0 — 2026-12-19
 
 Tables only their attachment sees, in a read-only database too; a restore in
