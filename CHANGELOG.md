@@ -19,6 +19,17 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-19 — a blob past a hole
+
+- **A BLOB IS FOUND BY ITS PAGE'S OWN NUMBER.** A blob id names its data page by
+  sequence, and the reader took the sequence'th page that is there. Once pages
+  were released from the middle of a table - old rows deleted, then a sweep -
+  the blobs after them were "invalid BLOB ID": 199 of 299 in the first file
+  tried. After the hole was filled again, 102 rows of 499 answered ANOTHER
+  ROW'S blob without an error. The stored data was never wrong. In every
+  version before this one; `gc.rs` had met the same trap and been the only
+  place cured of it (`qa/serve-real-blobhole.sh`).
+
 ## v0.4.3 — 2026-12-19
 
 The two entries below: the first proofs, and what they found in the readers of
