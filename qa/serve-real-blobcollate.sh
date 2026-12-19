@@ -77,6 +77,10 @@ both "a cursor's record, a collated blob: every comparison, from either side" "S
 both "a cursor's record, a collated VARCHAR: FOR .. AS CURSOR" "SET LIST ON^ CREATE TABLE Y (ID INT, A VARCHAR(9) CHARACTER SET UTF8 COLLATE UNICODE_CI)^ COMMIT^ INSERT INTO Y VALUES (1,'Ab')^ INSERT INTO Y VALUES (2,'aB')^ INSERT INTO Y VALUES (3,'c')^ COMMIT^ EXECUTE BLOCK RETURNS (R INT) AS BEGIN FOR SELECT A, ID FROM Y AS CURSOR C DO BEGIN R = 0; IF (C.A = 'AB') THEN R = C.ID; SUSPEND; END END^ COMMIT^ DROP TABLE Y^ COMMIT^"
 both "a cursor's record, a collated VARCHAR: a declared cursor" "SET LIST ON^ CREATE TABLE Y (ID INT, A VARCHAR(9) CHARACTER SET UTF8 COLLATE UNICODE_CI)^ COMMIT^ INSERT INTO Y VALUES (1,'Ab')^ INSERT INTO Y VALUES (2,'aB')^ INSERT INTO Y VALUES (3,'c')^ COMMIT^ EXECUTE BLOCK RETURNS (R INT) AS DECLARE C CURSOR FOR (SELECT A, ID FROM Y); BEGIN OPEN C; FETCH C; R = 0; IF (C.A = 'AB') THEN R = C.ID; SUSPEND; CLOSE C; END^ COMMIT^ DROP TABLE Y^ COMMIT^"
 both "a cursor's record, a collated VARCHAR: every comparison, from either side" "SET LIST ON^ CREATE TABLE Y (ID INT, A VARCHAR(9) CHARACTER SET UTF8 COLLATE UNICODE_CI)^ COMMIT^ INSERT INTO Y VALUES (1,'Ab')^ INSERT INTO Y VALUES (2,'aB')^ INSERT INTO Y VALUES (3,'c')^ COMMIT^ EXECUTE BLOCK RETURNS (R INT) AS BEGIN FOR SELECT A, ID, A B FROM Y AS CURSOR C DO BEGIN R = 0; IF ('AB' = C.A) THEN R = 1; IF (C.A <> 'ab') THEN R = R + 10; IF (C.A > 'AB') THEN R = R + 100; IF (C.A = C.B) THEN R = R + 1000; IF (C.A = 'b') THEN R = 9; SUSPEND; END END^ COMMIT^ DROP TABLE Y^ COMMIT^"
+TP="CREATE TABLE P (ID INT, V VARCHAR(9) CHARACTER SET UTF8)^ COMMIT^ INSERT INTO P VALUES (1,'AB')^ INSERT INTO P VALUES (2,'q')^ COMMIT^"
+both "= ANY, <> ALL over a correlated set" "$Y $TP SET LIST ON^ SELECT ID FROM P WHERE V = ANY (SELECT A FROM Y WHERE Y.ID <> P.ID + 5)^ SELECT ID FROM P WHERE V <> ALL (SELECT A FROM Y WHERE Y.ID <> P.ID + 5)^ SELECT ID FROM P WHERE V IN (SELECT A FROM Y WHERE Y.ID <> P.ID + 5)^ COMMIT^ DROP TABLE P^ $Z"
+both "... of blobs without a collation" "$Y $TP SET LIST ON^ INSERT INTO P VALUES (3,'Ab')^ SELECT ID FROM P WHERE V = ANY (SELECT B FROM Y WHERE Y.ID <> P.ID + 5)^ SELECT ID FROM P WHERE V IN (SELECT B FROM Y WHERE Y.ID <> P.ID + 5)^ SELECT ID FROM P WHERE V <> ALL (SELECT B FROM Y WHERE Y.ID <> P.ID + 5)^ COMMIT^ DROP TABLE P^ $Z"
+both "an outer join, UPDATE OR INSERT by it" "$Y $TP SET LIST ON^ SELECT P.ID, Y.ID FROM P LEFT JOIN Y ON Y.A = P.V^ UPDATE OR INSERT INTO Y (ID, A) VALUES (40, 'AB') MATCHING (A)^ SELECT ID FROM Y^ COMMIT^ DROP TABLE P^ $Z"
 refused "POSITION" "SELECT POSITION('B' IN A) FROM Y^"
 refused "a correlated subquery over two" "SELECT ID FROM Y Y1 WHERE EXISTS(SELECT 1 FROM Y Y2 WHERE Y2.A = Y1.A AND Y2.ID <> Y1.ID)^"
 refused "IN over a subquery" "SELECT ID FROM Y WHERE A IN (SELECT B FROM Y)^"
@@ -102,5 +106,5 @@ check "a restore keeps it" "$(printf 'SET TERM ^;\n%s\n' "$Q" | on "$PORT" "$R" 
 kill $srv; wait $srv 2>/dev/null; chmod 666 "$R"
 check "... for the engine too" "$(printf 'SET TERM ^;\n%s\n' "$Q" | on "$REAL" "$R" | norm)" "$W"
 echo "ran $ran checks"
-[ $ran = 41 ] || { echo "FAIL expected 41 checks, ran $ran"; fail=1; }
+[ $ran = 44 ] || { echo "FAIL expected 44 checks, ran $ran"; fail=1; }
 exit $fail

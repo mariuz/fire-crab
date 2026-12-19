@@ -23,7 +23,7 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 ## 2026-12-19 — a blob column's collation
 
 - A BLOB COLUMN DECLARED WITH A `COLLATE` (Converted, `qa/serve-real-blobcollate.sh`,
-  41 checks): the collation is kept in RDB$COLLATION_ID and in the high byte of the
+  44 checks): the collation is kept in RDB$COLLATION_ID and in the high byte of the
   format's `dsc_flags`, where the engine has it, and decides `=`, `<`, IN, BETWEEN,
   LIKE, CONTAINING, STARTING WITH, joins and GROUP BY over the column, also through
   a domain, a view or a derived table. A restore keeps it in the record format, so
@@ -35,6 +35,8 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 - A CURSOR'S RECORD KEEPS ITS COLUMNS' COLLATIONS: `IF (C.A = 'AB')` in a body, over a
   collated VARCHAR or blob column, compared bytes and took the wrong branch. Inside a
   concatenation such a field refuses.
+- A CORRELATED SET OF BLOBS: `V = ANY (SELECT <blob> ..)` and `V IN (..)` compared the
+  blobs' ids, so nothing matched and `<> ALL` always held. Their contents are compared.
 - Refused, not answered wrongly: over such a column POSITION, SIMILAR TO, IN over a
   subquery, a correlated comparison of two, HAVING on it, and a trigger or CHECK
   that compares it.

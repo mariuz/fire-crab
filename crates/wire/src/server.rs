@@ -94929,6 +94929,15 @@ fn blob_ttype(d: &Descriptor) -> Option<u16> {
     (d.dtype == dtype::BLOB && d.sub_type == 1 && d.flags >> 8 != 0).then_some(u16::from(d.scale as u8) | (d.flags & 0xFF00))
 }
 
+/// The ttype a column's TEXT is compared under: a CHAR's or VARCHAR's own,
+/// a text blob's set and collation. None for a column that is no text.
+fn desc_text_ttype(d: &Descriptor) -> Option<u16> {
+    match d.dtype {
+        dtype::BLOB => (d.sub_type == 1).then(|| blob_ttype(d).unwrap_or(u16::from(d.scale as u8))),
+        _ => (matches!(col_kind(d), Some(ColKind::Text)) && d.sub_type >= 0).then_some(d.sub_type as u16),
+    }
+}
+
 fn blob_charset(descs: &[Descriptor], fid: usize) -> u8 {
     descs.get(fid).map_or(0, |d| d.scale as u8)
 }
@@ -115750,11 +115759,11 @@ impl Expr {
                     CorrKind::Exists { negated } => Value::Bool(!rows.is_empty() != *negated),
                     CorrKind::In { lhs, negated, coll } => {
                         let l = lhs.eval(values)?;
-                        corr_quantified(&l, Cmp::Eq, false, *negated, &rows, *coll)
+                        corr_quantified(&l, Cmp::Eq, false, *negated, &blob_contents(&rows)?, *coll)
                     }
                     CorrKind::Quant { lhs, op, all, negated, coll } => {
                         let l = lhs.eval(values)?;
-                        corr_quantified(&l, *op, *all, *negated, &rows, *coll)
+                        corr_quantified(&l, *op, *all, *negated, &blob_contents(&rows)?, *coll)
                     }
                 }
             }
@@ -122361,6 +122370,20 @@ fn corr_built_count() -> u64 {
     CORR_BUILT.with(|c| c.get())
 }
 
+/// A subquery's values for a membership test, a BLOB as its content: the
+/// engine compares what it holds (`V = ANY (SELECT <blob> ..)`, measured),
+/// and compared by its id no text ever matched one.
+fn blob_contents(set: &[Value]) -> Result<std::borrow::Cow<'_, [Value]>, EvalErr> {
+    if !set.iter().any(|v| matches!(v, Value::Blob(..))) {
+        return Ok(set.into());
+    }
+    let text = |v: &Value| match v {
+        Value::Blob(r, n) => blob_value_text(*r, *n).map(|(t, _)| Value::Text(t)),
+        v => Ok(v.clone()),
+    };
+    Ok(set.iter().map(text).collect::<Result<Vec<_>, _>>()?.into())
+}
+
 /// A quantified comparison over a materialised set, three-valued
 /// (measured laws, see [resolve_subqueries]): an EMPTY set makes ALL
 /// vacuously TRUE and ANY FALSE - NULL left side included; otherwise a
@@ -124786,12 +124809,17 @@ fn subq_text_ttype(sql: &str, db_opt: &Option<Database>) -> Option<u16> {
         let tt = match &c.expr {
             None => descs
                 .get(c.field_id)
-                .filter(|d| matches!(col_kind(d), Some(ColKind::Text)))
-                .map(|d| d.sub_type as u16),
+                .and_then(desc_text_ttype),
             Some(e) if !expr_is_nontext(e, &descs) => expr_key_coll(e, &descs),
             Some(_) => None,
         };
         return tt;
+    }
+    // a blob out of any other plan, by the collation its column carries
+    if !matches!(plan, Plan::Scalar(..)) {
+        if let Some(c) = output_cols_of(&plan).first().filter(|c| matches!(c.wire, Wire::Blob)) {
+            return desc_text_ttype(&desc_of_projcol(c));
+        }
     }
     let (t, sub) = match &plan {
         Plan::Scalar(_, _, _, ty) => (ty.sql_type & !1, ty.sub_type),
@@ -124827,10 +124855,7 @@ fn subq_fold_coll(
     let bare = canon_ident(bare).unwrap_or_else(|| bare.to_string());
     let rc = outer_cols.iter().find(|c| col_name_is(&c.name, &bare))?;
     let d = outer_descs.get(rc.field_id as usize)?;
-    if !matches!(col_kind(d), Some(ColKind::Text)) || d.sub_type < 0 {
-        return Some(FoldColl::Plain);
-    }
-    let ot = d.sub_type as u16;
+    let Some(ot) = desc_text_ttype(d) else { return Some(FoldColl::Plain) };
     if icu(ot) {
         return (ot == it).then_some(FoldColl::Plain);
     }
@@ -124888,8 +124913,7 @@ fn lhs_col_desc(t: &Tok, outer_cols: &[RelationColumn], outer_descs: &[Descripto
 fn corr_member_coll(inner: Option<u16>, lhs: Option<Descriptor>) -> Option<Option<u16>> {
     let icu = |t: u16| fire_crab_ods::coll::icu_strength_of_ttype(t).is_some();
     let cs = |t: u16| fire_crab_ods::intl::charset_id(t as i16);
-    let text = lhs.filter(|d| matches!(col_kind(d), Some(ColKind::Text)) && d.sub_type >= 0);
-    let lt = text.map(|d| d.sub_type as u16);
+    let lt = lhs.as_ref().and_then(desc_text_ttype);
     match (lt.filter(|&t| icu(t)), inner.filter(|&t| icu(t))) {
         (None, None) => Some(None),
         (Some(o), Some(i)) => (o == i).then_some(Some(o)),

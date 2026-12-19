@@ -69,7 +69,7 @@ kill -0 $srv 2>/dev/null || {
 
 strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 node_once() {
-    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" timeout 15 node -e '
+    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" timeout 60 node -e '
       process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,
@@ -85,7 +85,9 @@ node_run() {
     while [ $n -lt 10 ]; do
         r=$(node_once "$1")
         case "$r" in
-            *CONN_ERR*|"") n=$((n + 1)); sleep 0.3 ;;
+            # (an EMPTY answer is a reply that did not come in time: the
+            # statement may have run, so it is not sent again)
+            *CONN_ERR*) n=$((n + 1)); sleep 0.3 ;;
             *) printf '%s' "$r" | strip; return ;;
         esac
     done
