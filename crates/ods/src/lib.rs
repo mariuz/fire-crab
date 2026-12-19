@@ -84,9 +84,10 @@ pub use pointer::{relation_data_pages, PointerPage};
 pub use tip::{TipPage, TxState};
 pub use tra::{visible_rows, Snapshot, TipChain};
 
-/// The number of an attachment's first private page. A file of 1 KB pages
-/// would have to reach 2 TB to hold a page with this number.
-pub const PRIVATE_PAGE: u32 = 1 << 31;
+/// The number of an attachment's first private page. A file of 8 KB pages
+/// would have to reach 8 TB to hold a page with this number, and it still
+/// fits the signed RDB$PAGE_NUMBER.
+pub const PRIVATE_PAGE: u32 = 1 << 30;
 
 /// A database image addressed by PAGE rather than by absolute byte
 /// offset. The pages live in a `Vec<Arc<[u8]>>`, so a reader shares them
@@ -107,7 +108,11 @@ pub struct Image {
     /// leaves them out; what looks a page up by its number, or finds a
     /// relation's pages by their kind, finds these too.
     private: Vec<std::sync::Arc<[u8]>>,
-    /// pages asked for while this is set are private ones
+    /// WHERE A WRITE GOES: while this is set new pages are private, and a
+    /// record is placed on private pages only; while it is not, on the
+    /// file's only. So what an attachment stores in its own tables and
+    /// their definitions never lands on a page others read, nor an
+    /// ordinary row of a catalog relation on a page they do not.
     pub private_writes: bool,
     page_size: usize,
     /// WHICH BYTES THESE ARE: a number no two different contents share.
@@ -318,6 +323,11 @@ impl Image {
         self.stamp = memo::next_stamp();
         self.private.push(std::sync::Arc::from(vec![0u8; self.page_size]));
         PRIVATE_PAGE + (self.private.len() - 1) as u32
+    }
+
+    /// Is this a page a write may place a record on now?
+    pub(crate) fn writable(&self, page: u32) -> bool {
+        (page >= PRIVATE_PAGE) == self.private_writes
     }
 
     /// Take the private pages out: what is left is the file's, and may be

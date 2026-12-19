@@ -510,14 +510,16 @@ fn clear_fill_bits(file: &mut crate::Image, page_size: usize, page_no: u32, mask
         .map(|(i, _)| i)
         .collect();
     for pp in pps {
-        let page = crate::page_mut(file, page_size, pp as u32)
+        // (looked at first, and made this image's own only to change it)
+        let page = crate::page_at(file, page_size, pp as u32)
             .expect("clear_fill_bits: pointer page out of range");
-        for slot in 0..capacity {
-            if u32_at(page, 32 + slot * 4) == page_no {
-                page[32 + capacity * 4 + slot] &= !mask;
-                return;
-            }
+        let Some(slot) = (0..capacity).find(|s| u32_at(page, 32 + s * 4) == page_no) else { continue };
+        let at = 32 + capacity * 4 + slot;
+        if page[at] & mask != 0 {
+            crate::page_mut(file, page_size, pp as u32)
+                .expect("clear_fill_bits: pointer page out of range")[at] &= !mask;
         }
+        return;
     }
 }
 
@@ -692,6 +694,10 @@ pub fn allocate_page(file: &mut crate::Image, page_size: usize) -> Result<u32, S
     }
 }
 
+/// The `ppg_sequence` of the first private pointer page of a relation the
+/// file has too. The record numbers it gives are the attachment's own.
+const PRIVATE_SEQUENCE: u32 = 1000;
+
 /// Grow a relation by one data page (`DPM_allocate` + dpm.epp's
 /// `extend_relation`): allocate a page, format it as an empty data page
 /// with its `dpg_sequence` (`pp_sequence * dp_per_pp + slot`), and hook
@@ -722,12 +728,25 @@ fn extend_relation(file: &mut crate::Image, page_size: usize, rel: u16) -> Resul
         if p[0] == PageType::Pointer as u8
             && PageHeader::decode(p).is_some()
             && u16_at(p, 26) == rel
+            && file.writable(i as u32)
         {
             let seq = u32_at(p, 16);
             if last.map_or(true, |(_, s)| seq > s) {
                 last = Some((i as u32, seq));
             }
         }
+    }
+    if last.is_none() && file.private_writes {
+        // an attachment's first row of its own in a catalog relation: a
+        // pointer page beside the file's, far past any sequence they reach
+        let pp = allocate_page(file, page_size)?;
+        let page = crate::page_mut(file, page_size, pp).ok_or("new pointer page out of range")?;
+        page[0] = PageType::Pointer as u8;
+        page[1] = 1; // ppg_eof
+        put_u32(page, 12, pp);
+        put_u32(page, 16, PRIVATE_SEQUENCE);
+        put_u16(page, 26, rel);
+        last = Some((pp, PRIVATE_SEQUENCE));
     }
     let (mut pp, mut pp_seq) = last.ok_or("relation has no pointer page")?;
     let (count, hole) = {
@@ -760,7 +779,7 @@ fn extend_relation(file: &mut crate::Image, page_size: usize, rel: u16) -> Resul
                     page[1] &= !1; // no longer the last
                     put_u32(page, 20, new_pp); // ppg_next
                 }
-                if rel != 0 {
+                if rel != 0 && !file.private_writes {
                     crate::ddl::sys_insert(
                         file,
                         page_size,
@@ -1267,7 +1286,7 @@ fn find_space_after(
     rec_len: usize,
     after_page: u32,
 ) -> Option<Spot> {
-    relation_data_pages(file, page_size, rel).into_iter().filter(|no| *no > after_page).find_map(|page_no| {
+    relation_data_pages(file, page_size, rel).into_iter().filter(|no| *no > after_page && file.writable(*no)).find_map(|page_no| {
         let page = crate::page_at(file, page_size, page_no)?;
         let (slot, append, offset) = DataPage::decode(page)?.room_for(rec_len)?;
         Some(Spot { page_no, slot, append, offset })
