@@ -835,6 +835,9 @@ fn collation_id(cs: u16, name: &str) -> Option<u16> {
         };
         return Some(id);
     }
+    if cs == 53 && name == "PXW_INTL" {
+        return Some(1);
+    }
     match charset_by_name(name) {
         Some((id, _)) if id == cs => Some(0),
         _ => None,
@@ -5186,6 +5189,18 @@ impl<'a> P<'a> {
         catalog_type(&st.name, name)
     }
 
+    /// [P::branch_dsc], and a concatenation of texts of one set: varying, as
+    /// long as both together.
+    fn concat_dsc(&self, v: &Val) -> Option<BranchDsc> {
+        let Val::Concat(a, b) = v else { return self.branch_dsc(v) };
+        match (self.concat_dsc(a)?, self.concat_dsc(b)?) {
+            (BranchDsc::Text { chars: x, cs: p, .. }, BranchDsc::Text { chars: y, cs: q, .. }) if p == q => {
+                Some(BranchDsc::Text { varying: true, chars: x.checked_add(y)?, cs: p })
+            }
+            _ => None,
+        }
+    }
+
     fn branch_dsc(&self, v: &Val) -> Option<BranchDsc> {
         Some(match v {
             // an integer literal is a LONG inside the engine's DSQL (an
@@ -5873,14 +5888,14 @@ impl<'a> P<'a> {
                     _ => None,
                 };
                 if let Some(cs) = fixed_set {
-                    if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "COLLATE" || w == "CHARACTER") {
+                    if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "CHARACTER") {
                         return None;
                     }
                     return Some(if varying { Dsc::VaryingCs(l, cs) } else { Dsc::TextCs(l, cs) });
                 }
                 // an explicit `CHARACTER SET <name>`: the set the engine
-                // carries by that name or alias (a COLLATE after it is
-                // unprobed and refuses)
+                // carries by that name or alias (a COLLATE after it is the
+                // declaration's, [P::decl_type])
                 if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "CHARACTER")
                     && matches!(self.t.get(self.i + 1), Some(Tok::Ident(w)) if w == "SET")
                 {
@@ -5890,9 +5905,6 @@ impl<'a> P<'a> {
                     };
                     let (cs, _) = charset_by_name(cs_name)?;
                     self.i += 1;
-                    if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "COLLATE") {
-                        return None;
-                    }
                     if varying {
                         Dsc::VaryingCs(l, cs)
                     } else {
@@ -6482,6 +6494,49 @@ impl<'a> P<'a> {
                 Val::Field(c, n) => self.field_dsc(*c, n),
                 _ => None,
             });
+            // A ROUTINE'S OWN SLOT, or an expression over one, on the left
+            // and text in the list (measured on 2182): a text operand casts
+            // every item - literal, slot and NULL alike - to its
+            // own set and collation, as wide as the widest of them all; any
+            // other operand leaves literals as they are
+            if left_dsc.is_none() && !matches!(left, Val::Field(..)) {
+                let kinds: Option<Vec<BranchDsc>> = items.iter().map(|it| self.branch_dsc(it)).collect();
+                if let (Some(of), Some(kinds)) = (self.concat_dsc(&left), kinds) {
+                    let texts = kinds.iter().all(|k| matches!(k, BranchDsc::Text { .. } | BranchDsc::Skip))
+                        && kinds.iter().any(|k| matches!(k, BranchDsc::Text { .. }));
+                    match of {
+                        BranchDsc::Text { varying: _, chars, cs } if texts => {
+                            let mut wide = chars;
+                            let mut vary = matches!(of, BranchDsc::Text { varying: true, .. });
+                            for (k, it) in kinds.iter().zip(&items) {
+                                if let BranchDsc::Text { varying, chars, cs: own } = k {
+                                    // a slot of another set is unmeasured
+                                    if !matches!(it, Val::Str(_)) && *own != cs {
+                                        return None;
+                                    }
+                                    wide = wide.max(*chars);
+                                    vary |= *varying;
+                                }
+                            }
+                            let to = if vary { Dsc::VaryingCs(wide, cs) } else { Dsc::TextCs(wide, cs) };
+                            let items = items
+                                .into_iter()
+                                .map(|it| Val::Cast(to, Box::new(it)))
+                                .collect();
+                            let body = Bool::InList(left, items);
+                            return Some(if negated { Bool::Not(Box::new(body)) } else { body });
+                        }
+                        BranchDsc::Exact(..) | BranchDsc::Date | BranchDsc::Time | BranchDsc::Timestamp
+                            if items.iter().all(|it| matches!(it, Val::Str(_))) =>
+                        {
+                            let body = Bool::InList(left, items);
+                            return Some(if negated { Bool::Not(Box::new(body)) } else { body });
+                        }
+                        BranchDsc::Text { .. } if kinds.iter().any(|k| matches!(k, BranchDsc::Text { .. })) => return None,
+                        _ => {}
+                    }
+                }
+            }
             // a TEXT item is cast to the LEFT's own type (measured: `S IN
             // ('a', 'b')` casts each to varying(20) NONE, `U IN (..)` to
             // its UTF8 type - in views and CHECKs alike); without that
@@ -11666,6 +11721,10 @@ struct BodyOut {
 pub struct DeclType {
     pub written: Option<Written>,
     pub not_null: bool,
+    /// `COLLATE <name>` after a domain or a column: the text type it makes
+    /// (set, collation in the high byte), in `blr_domain_name2` /
+    /// `blr_column_name2` behind the name. A plain type carries its own.
+    pub collate: Option<u16>,
 }
 
 impl DeclType {
@@ -11686,12 +11745,21 @@ thread_local! {
     /// the DOMAINS a declaration may name, with their types - set by
     /// the caller as the catalog is ([set_domains])
     static DOMAINS: std::cell::RefCell<Vec<(String, TypeSpec)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// the (relation, column, type) of each COLLATED text column the text
+    /// names: the catalog keeps them untyped, so no expression over one is
+    /// unified, but `TYPE OF COLUMN` may name it
+    static COLLATED_COLUMNS: std::cell::RefCell<Vec<(String, String, TypeSpec)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The domains a routine's declarations may name (`P D_DATE`, `TYPE OF
 /// D_DATE`), each with its type. Empty leaves those spellings refused.
 pub fn set_domains(domains: Vec<(String, TypeSpec)>) {
     DOMAINS.with(|d| *d.borrow_mut() = domains);
+}
+
+/// The collated text columns a `TYPE OF COLUMN` may name.
+pub fn set_collated_columns(columns: Vec<(String, String, TypeSpec)>) {
+    COLLATED_COLUMNS.with(|c| *c.borrow_mut() = columns);
 }
 
 fn domain_spec(name: &str) -> Option<TypeSpec> {
@@ -11705,19 +11773,22 @@ fn emit_decl(out: &mut Vec<u8>, d: Dsc, t: &DeclType) {
     match &t.written {
         None => emit_dsc(out, d),
         Some(Written::Domain { name, full }) => {
-            out.push(18); // blr_domain_name
+            out.push(if t.collate.is_some() { 19 } else { 18 }); // blr_domain_name2 / blr_domain_name
             out.push(u8::from(*full));
             out.push(name.len() as u8);
             out.extend_from_slice(name.as_bytes());
         }
         Some(Written::Column { rel, col }) => {
-            out.push(21); // blr_column_name
+            out.push(if t.collate.is_some() { 22 } else { 21 }); // blr_column_name2 / blr_column_name
             out.push(0); // blr_domain_type_of
             out.push(rel.len() as u8);
             out.extend_from_slice(rel.as_bytes());
             out.push(col.len() as u8);
             out.extend_from_slice(col.as_bytes());
         }
+    }
+    if let (Some(_), Some(ttype)) = (&t.written, t.collate) {
+        out.extend_from_slice(&ttype.to_le_bytes());
     }
 }
 
@@ -11741,7 +11812,8 @@ impl P<'_> {
                         .iter()
                         .find(|(r, _)| r == rel)
                         .and_then(|(_, cols)| cols.iter().find(|(n, _)| n == col).and_then(|(_, t)| *t))
-                })?;
+                })
+                .or_else(|| COLLATED_COLUMNS.with(|c| c.borrow().iter().find(|(r, n, _)| r == rel && n == col).map(|(_, _, t)| *t)))?;
                 dt.written = Some(Written::Column { rel: rel.clone(), col: col.clone() });
                 self.i += 3;
                 spec.dsc()
@@ -11766,7 +11838,26 @@ impl P<'_> {
             self.i += 2;
             dt.not_null = true;
         }
-        Some((dsc, dt))
+        if !word(self, 0, "COLLATE") {
+            return Some((dsc, dt));
+        }
+        // a collation of the type's own set, last of all (`P VARCHAR(5) NOT
+        // NULL COLLATE UCS_BASIC`)
+        self.i += 1;
+        let Some(Tok::Ident(name)) = self.t.get(self.i) else { return None };
+        let (fixed, l, cs) = match dsc {
+            Dsc::Text(l) => (true, l, DEFAULT_CS.with(|c| c.get()).0),
+            Dsc::Varying(l) => (false, l, DEFAULT_CS.with(|c| c.get()).0),
+            Dsc::TextCs(l, cs) => (true, l, cs & 0xFF),
+            Dsc::VaryingCs(l, cs) => (false, l, cs & 0xFF),
+            _ => return None,
+        };
+        let ttype = cs | (collation_id(cs, name)? << 8);
+        self.i += 1;
+        if dt.written.is_some() {
+            dt.collate = Some(ttype);
+        }
+        Some((if fixed { Dsc::TextCs(l, ttype) } else { Dsc::VaryingCs(l, ttype) }, dt))
     }
 }
 
@@ -21223,7 +21314,8 @@ impl TypeSpec {
 }
 
 fn charset_bpc(cs: u16) -> u16 {
-    CHARSET_BPC.iter().find(|(i, _)| *i == cs).map_or(1, |(_, b)| (*b).max(1))
+    // (the high byte is a collation)
+    CHARSET_BPC.iter().find(|(i, _)| *i == cs & 0xFF).map_or(1, |(_, b)| (*b).max(1))
 }
 
 /// A column type written as SQL (`NUMERIC(9,2)`, `VARCHAR(20) CHARACTER
@@ -21316,6 +21408,7 @@ pub fn set_catalog(entries: Vec<(String, Vec<String>)>) {
     if entries.is_empty() {
         // the catalog cleared: the domains that rode with it go too
         DOMAINS.with(|d| d.borrow_mut().clear());
+        COLLATED_COLUMNS.with(|c| c.borrow_mut().clear());
     }
     set_catalog_typed(
         entries
@@ -21806,8 +21899,8 @@ pub struct ProcParamMeta {
     pub sub_type: i16,
     /// RDB$FIELD_PRECISION: the declared p of a NUMERIC/DECIMAL parameter
     pub precision: Option<i16>,
-    /// a TEXT parameter's EXPLICIT `CHARACTER SET` (its id); None takes the
-    /// database's default
+    /// a TEXT parameter's EXPLICIT `CHARACTER SET` (its id, a COLLATE's in
+    /// the high byte); None takes the database's default
     pub charset: Option<u16>,
     /// a BLOB parameter's SEGMENT SIZE; None takes the engine's 80
     pub segment: Option<u16>,
@@ -24951,9 +25044,17 @@ mod tests {
         assert!(c.blob.windows(5).any(|w| w == [blr::TEXT2, 53, 0, 2, 0]));
         assert_eq!(c.outs[0].charset, Some(4));
         assert_eq!(c.ins[0].charset, Some(53));
-        // an unknown set, and a COLLATE after a set, refuse
+        // COLLATE: the collation in the type's high byte (measured on 2182)
+        let c = compile_procedure_full(
+            "CREATE PROCEDURE P (X VARCHAR(5) CHARACTER SET UTF8 COLLATE UNICODE_CI) RETURNS (R CHAR(5) CHARACTER SET UTF8 COLLATE UNICODE_CI_AI) AS BEGIN R = X; SUSPEND; END",
+        )
+        .expect("compiles");
+        assert!(c.blob.windows(5).any(|w| w == [blr::VARYING2, 4, 3, 20, 0]));
+        assert!(c.blob.windows(5).any(|w| w == [blr::TEXT2, 4, 4, 20, 0]));
+        // an unknown set, an unknown collation and one of another set refuse
         assert!(compile_procedure("CREATE PROCEDURE P RETURNS (R VARCHAR(10) CHARACTER SET NOSUCH) AS BEGIN SUSPEND; END").is_none());
-        assert!(compile_procedure("CREATE PROCEDURE P RETURNS (R VARCHAR(10) CHARACTER SET UTF8 COLLATE UNICODE) AS BEGIN SUSPEND; END").is_none());
+        assert!(compile_procedure("CREATE PROCEDURE P RETURNS (R VARCHAR(10) CHARACTER SET UTF8 COLLATE NOSUCH) AS BEGIN SUSPEND; END").is_none());
+        assert!(compile_procedure("CREATE PROCEDURE P RETURNS (R VARCHAR(10) CHARACTER SET WIN1252 COLLATE UNICODE) AS BEGIN SUSPEND; END").is_none());
     }
 
     #[test]

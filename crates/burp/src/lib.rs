@@ -1450,6 +1450,9 @@ pub fn write_backup_verbose(
                     ar = ar.blob(14, src);
                 }
             }
+            if let Some(co) = a.collation {
+                ar = ar.int(15, co as i32);
+            }
             if let Some(nf) = a.null_flag {
                 ar = ar.int(16, nf as i32);
             }
@@ -1527,6 +1530,9 @@ pub fn write_backup_verbose(
                 &[("RDB$PROCEDURE_NAME", &pr.name), ("RDB$PARAMETER_NAME", &pp.name)],
             ) {
                 r = r.blob(6, &d); // att_procedureprm_description2
+            }
+            if let Some(co) = pp.collation {
+                r = r.int(9, co as i32);
             }
             if let Some(nf) = pp.null_flag {
                 r = r.int(10, nf as i32);
@@ -2628,6 +2634,8 @@ struct UProcParam {
     mech: Option<i64>,
     /// the (relation, column) TYPE OF COLUMN names
     column: Option<(String, String)>,
+    /// the row's own RDB$COLLATION_ID
+    collation: Option<i64>,
     /// DEFAULT: (value BLR, NUL-terminated `= 7` source) - dropping it
     /// silently would change every argument-less call after a restore
     default: Option<(Vec<u8>, Vec<u8>)>,
@@ -2674,6 +2682,8 @@ struct UFnArg {
     source: String,
     /// the (relation, column) TYPE OF COLUMN names
     column: Option<(String, String)>,
+    /// the row's own RDB$COLLATION_ID
+    collation: Option<i64>,
     precision: Option<i64>,
     field_type: i64,
     length: i64,
@@ -2786,6 +2796,7 @@ fn read_functions(
                 inline,
                 precision: aint(r, aat("RDB$FIELD_PRECISION")),
                 source: src,
+                collation: aint(r, aat("RDB$COLLATION_ID")),
                 column: text_opt(r, aat("RDB$RELATION_NAME")).zip(text_opt(r, aat("RDB$FIELD_NAME"))),
                 field_type: f.0,
                 length: f.1,
@@ -2919,6 +2930,7 @@ fn read_procedures(
                 number: pint(r, pat("RDB$PARAMETER_NUMBER")).unwrap_or(0) as i32,
                 ptype: pint(r, pat("RDB$PARAMETER_TYPE")).unwrap_or(0) as i32,
                 source: src.clone(),
+                collation: pint(r, pat("RDB$COLLATION_ID")),
                 null_flag: pint(r, pat("RDB$NULL_FLAG")),
                 mech: pint(r, pat("RDB$PARAMETER_MECHANISM")),
                 column: text_opt(r, pat("RDB$RELATION_NAME")).zip(text_opt(r, pat("RDB$FIELD_NAME"))),
@@ -3991,6 +4003,8 @@ pub struct RDecl {
     /// the column TYPE OF COLUMN names
     pub column: Option<(String, String)>,
     pub not_null: bool,
+    /// a COLLATE after the domain or the column
+    pub collation: Option<i64>,
 }
 
 pub struct RFnArg {
@@ -4677,6 +4691,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                 let mut it = (0i64, 0i64, 0i64, 0i64, 0i64);
                 let mut column = (String::new(), String::new());
                 let mut arg_mech = 0i64;
+                let mut arg_coll: Option<i64> = None;
                 let mut def_blr: Option<Vec<u8>> = None;
                 let mut def_src: Option<Vec<u8>> = None;
                 loop {
@@ -4733,7 +4748,8 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                         18 => column.1 = String::from_utf8_lossy(&data).into_owned(),
                         19 => column.0 = String::from_utf8_lossy(&data).into_owned(),
                         17 => arg_mech = as_int(&data),
-                        8 | 10 | 15 | 21 | 22 | 23 => {}
+                        15 => arg_coll = Some(as_int(&data)),
+                        8 | 10 | 21 | 22 | 23 => {}
                         other => {
                             return Err(Refused(format!(
                                 "function {}: argument attribute {} is outside this restore's surface",
@@ -4766,6 +4782,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                         type_of: arg_mech == 1,
                         column: (!column.0.is_empty()).then_some(column),
                         not_null: null_flag,
+                        collation: arg_coll,
                     },
                 });
             }
@@ -4929,6 +4946,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                             _ => None,
                         },
                         not_null: att(&atts, 10).map(|a| a.int()) == Some(1),
+                        collation: att(&atts, 9).map(|a| a.int()),
                     },
                 });
             }

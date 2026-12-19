@@ -1135,7 +1135,10 @@ impl<'a> P<'a> {
             blr::NEGATE => Ok(Expr::Negate(Box::new(self.expr()?))),
             blr::LITERAL => {
                 let s = self.msg_slot()?;
-                Ok(Expr::Literal(match s.dtype {
+                // a BINARY literal (`x'4100'`) keeps its set, so that what it
+                // meets is compared with the zero fill ([Exec::is_octets])
+                let octets = (s.dtype == blr::DT_TEXT2 && s.ttype == 1 && s.length > 0).then(|| s.clone());
+                let literal = Expr::Literal(match s.dtype {
                     blr::DT_SHORT => {
                         let v = self.u16()? as i16;
                         scaled(v as i64, s.scale)
@@ -1213,7 +1216,11 @@ impl<'a> P<'a> {
                         Value::Double(text.trim().parse::<f64>().map_err(|_| format!("a double literal {:?} unconverted", text))?)
                     }
                     other => return Err(format!("literal dtype {} unconverted", other)),
-                }))
+                });
+                Ok(match octets {
+                    Some(slot) => Expr::Cast(slot, Box::new(literal)),
+                    None => literal,
+                })
             }
             blr::FUNCTION => {
                 // blr_function: a PLAIN (non-packaged) user function -
@@ -6856,6 +6863,18 @@ struct AnyProbe {
     kind: char,
     /// a row whose key is NULL was seen (it is in no bucket)
     nulls: bool,
+}
+
+/// Two texts under a collation this build keys; None for any other (the
+/// set's own order, UCS_BASIC's code points).
+fn collated_cmp(a: &str, b: &str, ttype: u16) -> Option<std::cmp::Ordering> {
+    use fire_crab_ods::{coll, intl};
+    if ttype == coll::TTYPE_PXW_INTL {
+        let bytes = |t: &str| intl::encode_text(intl::CS_WIN1252, t).ok().flatten();
+        return Some(coll::pxw_intl_compare(&bytes(a)?, &bytes(b)?));
+    }
+    let strength = coll::icu_strength_of_ttype(ttype)?;
+    Some(coll::icu_key(a, strength).cmp(&coll::icu_key(b, strength)))
 }
 
 /// Can this stream's rows differ between two openings in one execution?
@@ -12734,6 +12753,18 @@ impl<'a> Exec<'a> {
         })
     }
 
+    /// The text type of a slot - a variable, a parameter, a cast: the set,
+    /// and the collation in the high byte. 0 for anything else.
+    fn slot_ttype(&self, e: &Expr) -> u16 {
+        let slot = match e {
+            Expr::Cast(slot, _) => Some(slot),
+            Expr::Variable(n) => self.var_slots.get(*n as usize).and_then(|s| s.as_ref()),
+            Expr::Parameter(m, s) => self.msg_slots.get(*m as usize).and_then(|m| m.get(*s as usize)),
+            _ => None,
+        };
+        slot.filter(|s| matches!(s.dtype, blr::DT_TEXT2 | blr::DT_VARYING2)).map_or(0, |s| s.ttype)
+    }
+
     /// Whether an expression is text of OCTETS.
     fn is_octets(&mut self, e: &Expr) -> bool {
         let texty = |s: &MsgSlot| {
@@ -12782,6 +12813,11 @@ impl<'a> Exec<'a> {
     fn cmp_of(&mut self, l: &Expr, lv: &Value, r: &Expr, rv: &Value) -> Option<std::cmp::Ordering> {
         let blanks = value_cmp(lv, rv);
         if let (Value::Text(x), Value::Text(y)) = (lv, rv) {
+            // the higher text type decides (INTL_compare's MAX of the two)
+            let ttype = self.slot_ttype(l).max(self.slot_ttype(r));
+            if ttype >> 8 != 0 {
+                return collated_cmp(x, y, ttype).or(blanks);
+            }
             let zeros = Some(x.trim_end_matches('\0').cmp(y.trim_end_matches('\0')));
             if zeros != blanks && (self.is_octets(l) || self.is_octets(r)) {
                 return zeros;
@@ -13452,6 +13488,11 @@ pub struct Shape {
     /// procedure counting `U COLLATE UNICODE_CI = 'a'` over 'a', 'A' answers
     /// 2 there and answered 1 here; its ORDER BY answered 3 1 2 for 3 2 1
     pub collated_cast: bool,
+    /// somewhere text meets text other than as two slots, casts or literals
+    /// compared by a relational operator, IN, BETWEEN or a simple CASE: in a
+    /// stream, a pattern, a built-in function. Where a slot is of a collation
+    /// only the plain meeting is compared by it ([Exec::cmp_of])
+    pub meets_unslotted: bool,
     /// every OR and IN-list node of the request, by address
     /// ([run_tracking_or_in] compares them with the ones a run reached)
     pub or_in_nodes: Vec<usize>,
@@ -13507,10 +13548,28 @@ pub fn shape(req: &Request) -> Shape {
         octets: bool,
         codepage_cast: bool,
         collated_cast: bool,
+        unslotted: bool,
         or_in: Vec<usize>,
     }
     impl W {
+        fn slotted(e: &Expr) -> bool {
+            match e {
+                Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Cast(..) | Expr::Null => true,
+                Expr::Negate(_) | Expr::StrLen(..) | Expr::BoolAsValue(_) => true,
+                Expr::Arith(verb, ..) => *verb != blr::CONCATENATE,
+                _ => false,
+            }
+        }
         fn pair(&mut self, a: &Expr, b: &Expr) {
+            self.unslotted |= !(Self::slotted(a) && Self::slotted(b));
+            // a binary literal is one still ([blr::LITERAL]'s reading)
+            fn bare(e: &Expr) -> &Expr {
+                match e {
+                    Expr::Cast(slot, l) if slot.ttype == 1 && matches!(**l, Expr::Literal(_)) => l,
+                    e => e,
+                }
+            }
+            let (a, b) = (bare(a), bare(b));
             match (a, b) {
                 (Expr::Field(c, f), Expr::Literal(Value::Text(t)))
                 | (Expr::Literal(Value::Text(t)), Expr::Field(c, f)) => {
@@ -13559,7 +13618,10 @@ pub fn shape(req: &Request) -> Shape {
                     }
                     v.iter().for_each(|x| self.expr(x))
                 }
-                Expr::Function(_, _, v) | Expr::SubFunction(_, v) | Expr::SysFn(_, v) => v.iter().for_each(|x| self.expr(x)),
+                Expr::Function(_, _, v) | Expr::SubFunction(_, v) | Expr::SysFn(_, v) => {
+                    self.unslotted |= matches!(e, Expr::SysFn(..));
+                    v.iter().for_each(|x| self.expr(x))
+                }
                 Expr::Decode(a, c, r) => {
                     self.expr(a);
                     for x in c { self.pair(a, x) }
@@ -13580,6 +13642,7 @@ pub fn shape(req: &Request) -> Shape {
         fn boolean(&mut self, b: &Bool) {
             match b {
                 Bool::Like(x, y) | Bool::Starting(x, y) => {
+                    self.unslotted = true;
                     // (a bound `?` is the attachment's text, as a literal is)
                     if !matches!(y, Expr::Literal(_) | Expr::Parameter(..)) {
                         self.pattern = true;
@@ -13605,6 +13668,7 @@ pub fn shape(req: &Request) -> Shape {
             }
         }
         fn rse(&mut self, r: &Rse) {
+            self.unslotted = true;
             self.stream(&r.stream);
             if let Some(b) = &r.boolean { self.boolean(b) }
             r.sort.iter().for_each(|k| self.expr(&k.expr));
@@ -13685,7 +13749,7 @@ pub fn shape(req: &Request) -> Shape {
     for sub in &req.subs {
         w.stmt(&sub.request.body);
     }
-    let W { ctx, cmps, negates, fields, row_window, pattern, text_coalesce, octets, codepage_cast, collated_cast, or_in } = w;
+    let W { ctx, cmps, negates, fields, row_window, pattern, text_coalesce, octets, codepage_cast, collated_cast, unslotted, or_in } = w;
     let rel = |c: u8| ctx.get(&c).cloned().unwrap_or_default();
     Shape {
         text_cmps: cmps.into_iter().map(|(c, f, t)| (rel(c), f, t)).collect(),
@@ -13697,6 +13761,7 @@ pub fn shape(req: &Request) -> Shape {
         octet_length: octets,
         codepage_cast,
         collated_cast,
+        meets_unslotted: unslotted,
         or_in_nodes: or_in,
     }
 }

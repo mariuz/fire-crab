@@ -8326,6 +8326,7 @@ fn run_gbak_restore_core(
                     precision: None,
                     default: pp.default.clone(),
                     charset: None,
+                    collation: 0,
                     // a restore binds the file's own carried domains, so the
                     // writer (the only segment reader) never runs for these
                     segment: None,
@@ -8403,6 +8404,7 @@ fn run_gbak_restore_core(
                     precision,
                     mech: a.mech,
                     charset: None,
+                    collation: 0,
                     // the domain, made above, holds the type
                     segment: None,
                 });
@@ -8658,6 +8660,7 @@ fn restore_decl(d: &fire_crab_burp::RDecl, source: &str) -> fire_crab_ods::ddl::
         type_of: d.type_of,
         column: d.column.clone(),
         not_null: d.not_null,
+        collation: d.collation,
     }
 }
 
@@ -25202,6 +25205,13 @@ fn routine_unknown_domain(sql: &str, db: &Database) -> Option<(Vec<StatusItem>, 
         // a function's RETURNS carries no name
         let is_ret = k + 1 == header_defs
             && find_word(&up[..as_at], "RETURNS", start).is_some_and(|r| !up[r + 7..as_at].trim_start().starts_with('('));
+        // a character set or a collation that is not there, or not the
+        // type's: as for a column, the clause may follow NOT NULL
+        let plain = def.split_whitespace().collect::<Vec<_>>().join(" ").replacen(" NOT NULL", "", 1);
+        let named = if is_ret { format!("R {plain}") } else { plain };
+        if let Some(items) = ddl_def_charset_error(&named, db) {
+            return Some((items, k >= header_defs));
+        }
         if !is_ret {
             toks.next(); // the name
         }
@@ -34691,6 +34701,7 @@ fn dsql_catalog_for(
     // the DOMAINS the text names ride along: a declaration may be typed
     // by one (`P D_DATE`, `TYPE OF D_DATE`)
     let mut domains: Vec<(String, fire_crab_dsql::TypeSpec)> = Vec::new();
+    let mut collated: Vec<(String, String, fire_crab_dsql::TypeSpec)> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     // EVERY DOMAIN, ONE WALK, HELD UNTIL DDL. This asked `RDB$FIELDS`
     // about each word of the text in turn - a walk of the relation per
@@ -34730,7 +34741,17 @@ fn dsql_catalog_for(
                 relation_columns(&db.bytes(), db.page_size, word)
                     .into_iter()
                     .map(|c| {
-                        let t = descs.get(c.field_id as usize).and_then(dsql_type_spec_of_desc);
+                        let d = descs.get(c.field_id as usize);
+                        let t = d.and_then(dsql_type_spec_of_desc);
+                        if let Some(d) = d.filter(|d| matches!(d.dtype, dtype::TEXT | dtype::VARYING) && d.sub_type >> 8 != 0) {
+                            let (blr_type, count) = if d.dtype == dtype::TEXT { (14, 0) } else { (37, 2) };
+                            collated.push((word.to_string(), c.name.clone(), fire_crab_dsql::TypeSpec {
+                                blr_type,
+                                length: d.length - count,
+                                scale: 0,
+                                charset: Some(d.sub_type as u16),
+                            }));
+                        }
                         (c.name, t)
                     })
                     .collect();
@@ -34740,6 +34761,7 @@ fn dsql_catalog_for(
         }
     }
     fire_crab_dsql::set_domains(domains);
+    fire_crab_dsql::set_collated_columns(collated);
     out
 }
 
@@ -34888,6 +34910,7 @@ fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<
         sub_type: m.sub_type,
         precision: m.precision,
         charset: m.charset.map(|c| c as u8).or_else(|| routine_text_cs(m)),
+        collation: m.charset.map_or(0, |c| (c >> 8) as u8),
         segment: m.segment,
     };
     Some((
@@ -35189,7 +35212,8 @@ fn param_decl_of(m: &fire_crab_dsql::ProcParamMeta) -> fire_crab_ods::ddl::Param
         Some(Written::Domain { name, full }) => (Some(name.clone()), !full, None),
         Some(Written::Column { rel, col }) => (None, true, Some((rel.clone(), col.clone()))),
     };
-    fire_crab_ods::ddl::ParamDecl { domain, type_of, column, not_null: m.decl.not_null }
+    let collation = m.decl.collate.map(|t| i64::from(t >> 8));
+    fire_crab_ods::ddl::ParamDecl { domain, type_of, column, not_null: m.decl.not_null, collation }
 }
 fn proc_param_of(m: &fire_crab_dsql::ProcParamMeta) -> fire_crab_ods::ddl::ProcParamDef {
     fire_crab_ods::ddl::ProcParamDef {
@@ -35200,6 +35224,7 @@ fn proc_param_of(m: &fire_crab_dsql::ProcParamMeta) -> fire_crab_ods::ddl::ProcP
         length: m.length, scale: m.scale, sub_type: m.sub_type,
         precision: m.precision,
         charset: m.charset.map(|c| c as u8).or_else(|| routine_text_cs(m)),
+        collation: m.charset.map_or(0, |c| (c >> 8) as u8),
         segment: m.segment,
     }
 }
@@ -35215,6 +35240,7 @@ fn fn_arg_of(m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool) -> f
         default: if named { param_default_marker(m.default.as_deref()) } else { None },
         inline: false, precision: m.precision.map(i64::from), mech: -1,
         charset: m.charset.map(|c| c as u8).or_else(|| routine_text_cs(m)),
+        collation: m.charset.map_or(0, |c| (c >> 8) as u8),
         segment: m.segment,
     }
 }
@@ -35284,6 +35310,7 @@ fn plan_create_package_inner(sql: &str, db: &Option<Database>) -> Option<(Plan, 
         length: m.length, scale: m.scale, sub_type: m.sub_type,
         precision: m.precision,
         charset: m.charset.map(|c| c as u8).or_else(|| routine_text_cs(m)),
+        collation: m.charset.map_or(0, |c| (c >> 8) as u8),
         segment: m.segment,
     };
     let fnarg = |m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool| fire_crab_ods::ddl::FnArgDef {
@@ -35294,6 +35321,7 @@ fn plan_create_package_inner(sql: &str, db: &Option<Database>) -> Option<(Plan, 
         default: if named { m.default.as_deref().and_then(proc_default_of) } else { None },
         inline: false, precision: m.precision.map(i64::from), mech: -1,
         charset: m.charset.map(|c| c as u8).or_else(|| routine_text_cs(m)),
+        collation: m.charset.map_or(0, |c| (c >> 8) as u8),
         segment: m.segment,
     };
     // refuse a header member whose default source cannot be encoded (a > i32
@@ -36005,6 +36033,7 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
         precision: m.precision.map(i64::from),
         mech: -1, // a PSQL function's RDB$MECHANISM is NULL (probed)
         charset: m.charset.map(|c| c as u8).or_else(|| routine_text_cs(m)),
+        collation: m.charset.map_or(0, |c| (c >> 8) as u8),
         segment: m.segment,
     };
     let mut args: Vec<fire_crab_ods::ddl::FnArgDef> = vec![arg(&c.outs[0], 0, false)];
@@ -99767,6 +99796,12 @@ fn resolve_raw_cond_body(
                 resolve_expr(b, columns, descs)?
             };
             let (l, r) = cmp_sides(l, rb, descs)?;
+            // an OCTETS side is filled with zero octets, not blanks, here
+            // as in a WHERE's own term: `x'4142430000' = 'ABC'`
+            if !matches!(l, Expr::Null) && !matches!(r, Expr::Null) && (expr_is_octets(&l, descs) || expr_is_octets(&r, descs)) {
+                let key = |e| Box::new(Expr::OctKey(Box::new(e), false));
+                return Some(Cond2::Cmp(key(l), *op, key(r)));
+            }
             Cond2::Cmp(Box::new(l), *op, Box::new(r))
         }
         // ...and a LIKE inside an EXPRESSION - IIF, CASE WHEN, a
@@ -108313,6 +108348,12 @@ fn refuse_literal_conv(text: &str, overflow: bool) -> Option<Term> {
 /// the error arrived from inside the fetch - `serve-real-absround.sh`'s
 /// red cell. `None` refuses the statement through [refuse_literal_conv].
 fn nullif_dec_literal(a: Expr, b: Expr, descs: &[Descriptor]) -> Option<Expr> {
+    // an OCTETS operand compares with the zero fill ([octets_value_cmp])
+    if !matches!(a, Expr::Null) && !matches!(b, Expr::Null) && (expr_is_octets(&a, descs) || expr_is_octets(&b, descs)) {
+        let key = |e: &Expr| Box::new(Expr::OctKey(Box::new(e.clone()), false));
+        let same = Cond2::Cmp(key(&a), Cmp::Eq, key(&b));
+        return Some(Expr::Iif(Box::new(same), Box::new(Expr::Null), Box::new(a)));
+    }
     // A COLLATED NULLIF compares under the collation, as every other
     // comparison does: the pair goes through [cmp_sides], and when that
     // keys it the node is `IIF(a = b, NULL, a)` over the keys - the
@@ -131330,6 +131371,39 @@ fn eval_psql_cond(
         },
         C::Cmp(op, l, r) => {
             let (a, b) = (eval_psql_expr(l, f)?, eval_psql_expr(r, f)?);
+            // TEXT BESIDE A DATE, A TIME, A TIMESTAMP OR AN INTEGER is read
+            // as one (`IF (D = '2020-01-02')`, measured); text that is none
+            // is left to the refusal below
+            let read = |v: Value, other: &Value| match (&v, other) {
+                (Value::Text(t), Value::Date(_)) => cvt_text_temporal(t, ExpectTemporal::Date).map_or(v, |x| Value::Date(x.0)),
+                (Value::Text(t), Value::Time(_)) => cvt_text_temporal(t, ExpectTemporal::Time).map_or(v, |x| Value::Time(x.1)),
+                (Value::Text(t), Value::Timestamp(..)) => {
+                    cvt_text_temporal(t, ExpectTemporal::Timestamp).map_or(v, |x| Value::Timestamp(x.0, x.1))
+                }
+                (Value::Text(t), Value::Int(_)) => t.trim_matches(' ').parse().map_or(v, Value::Int),
+                _ => v,
+            };
+            let (a, b) = (read(a.clone(), &b), read(b, &a));
+            match (&a, &b) {
+                (Value::Date(_), Value::Date(_)) | (Value::Time(_), Value::Time(_)) | (Value::Timestamp(..), Value::Timestamp(..)) => {
+                    let ord = value_cmp(&a, &b);
+                    return Ok(Some(match op {
+                        CmpOp::Eql => ord.is_eq(),
+                        CmpOp::Neq => ord.is_ne(),
+                        CmpOp::Lss => ord.is_lt(),
+                        CmpOp::Leq => ord.is_le(),
+                        CmpOp::Gtr => ord.is_gt(),
+                        CmpOp::Geq => ord.is_ge(),
+                    }));
+                }
+                _ => {}
+            }
+            // a slot of OCTETS fills the shorter side with zero octets
+            let octets = |e: &fire_crab_ods::expr::Expr| {
+                matches!(e, fire_crab_ods::expr::Expr::Variable(n)
+                    if matches!(f.types.get(*n as usize), Some(Some(CastTarget::Text { cs: Some(1), .. }))))
+            };
+            let fill = if octets(l) || octets(r) { 0 } else { b' ' };
             // EVERY NUMERIC PAIR compares by value - a scaled NUMERIC
             // against another, or against an integer or a double
             // (`IF (old.salary <> new.salary)` on the employee sample's
@@ -131369,7 +131443,7 @@ fn eval_psql_cond(
                     let n = x.len().max(y.len());
                     let pad = |t: &str| {
                         let mut v = t.as_bytes().to_vec();
-                        v.resize(n, b' ');
+                        v.resize(n, fill);
                         v
                     };
                     let (a, b) = (pad(&x), pad(&y));
@@ -134077,7 +134151,10 @@ fn psql_slot_literal(
         (v, f.types.get(slot))
     {
         let att = CURRENT_ATT_CS.with(|c| c.get());
-        if *cs != att && (!t.is_ascii() || TYPED_TEXT.with(|c| c.get())) {
+        // (an OCTETS value whose fill shows is typed whatever it holds: the
+        // plain literal would be compared with the blank one)
+        let filled = *cs == fire_crab_ods::intl::CS_OCTETS && t.ends_with(['\0', ' ']);
+        if *cs != att && (!t.is_ascii() || filled || TYPED_TEXT.with(|c| c.get())) {
             return typed_text_literal(t, *cs, *len, *pad);
         }
     }
@@ -137710,6 +137787,13 @@ fn blr_reads_collated_relation(db: &Database, blr: &[u8]) -> bool {
 /// `/* COLLATE UNICODE_CI */` before BEGIN is not a declaration (1 on
 /// the engine, as here), and every DECLARE is read - a sub-routine's
 /// own locals and parameters included - up to its `;` or its BEGIN.
+/// May the BLR executor run a body that declares a collated slot? Where
+/// every text it compares is a slot, a cast or a literal, and no output is
+/// collated: what the caller does with one is compared elsewhere.
+fn blr_carries_collation(meta: &ProcMeta, req: &fire_crab_exe::Request) -> bool {
+    !meta.outs.iter().any(|p| p.collated) && !fire_crab_exe::shape(req).meets_unslotted
+}
+
 fn body_declares_collated_slot(db: Option<&Database>, meta: &ProcMeta) -> bool {
     meta.ins.iter().chain(meta.outs.iter()).any(|p| p.collated) || source_declares_collated_slot(db, &meta.source)
 }
@@ -137880,7 +137964,12 @@ fn proc_blr_prepare(db: &Database, name: &str, args: &[Value], lit_ok: bool) -> 
     // one call: the truncation raise is typed, everything else falls
     // to the source interpreter to refuse in its own words
     let bound_args = match load_procedure(db, name) {
-        Some(meta) if body_declares_collated_slot(Some(db), &meta) => return Err(BlrProcOutcome::Outside),
+        Some(meta)
+            if body_declares_collated_slot(Some(db), &meta)
+                && !fire_crab_exe::parse(&blr).is_ok_and(|req| blr_carries_collation(&meta, &req)) =>
+        {
+            return Err(BlrProcOutcome::Outside)
+        }
         Some(meta) => {
             // fill omitted trailing defaults, then REQUIRE an exact arity -
             // bind_proc_args zips and would otherwise silently drop extra
@@ -137920,7 +138009,8 @@ fn exe_read(
 }
 
 fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[Value], first_only: bool, place: bool) -> BlrProcOutcome {
-    if fire_crab_exe::shape(&req).collated_cast {
+    let shape = fire_crab_exe::shape(&req);
+    if shape.collated_cast && shape.meets_unslotted {
         // an inline COLLATE: the executor compares bytes, the source
         // interpreter carries the collation (see Shape::collated_cast)
         return BlrProcOutcome::Outside;
@@ -138360,7 +138450,9 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     let Some(meta) = load_function(db, name) else {
         return FnBlrOutcome::Outside;
     };
-    if body_declares_collated_slot(Some(db), &meta) {
+    if body_declares_collated_slot(Some(db), &meta)
+        && !fire_crab_exe::parse(&blr).is_ok_and(|req| blr_carries_collation(&meta, &req))
+    {
         return FnBlrOutcome::Outside;
     }
     // fill omitted trailing defaults, then require exact arity (as the
@@ -138381,7 +138473,8 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     let Ok(req) = fire_crab_exe::parse(&blr) else {
         return FnBlrOutcome::Outside;
     };
-    if fire_crab_exe::shape(&req).collated_cast {
+    let shape = fire_crab_exe::shape(&req);
+    if shape.collated_cast && shape.meets_unslotted {
         return FnBlrOutcome::Outside; // an inline COLLATE (Shape::collated_cast)
     }
     if req.uses_generators {

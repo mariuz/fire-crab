@@ -29,6 +29,17 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   CAST: `BINARY VARYING`, `NCHAR`, `NATIONAL CHARACTER VARYING`, a type with
   no length. The catalog keeps the word (RDB$FIELD_SUB_TYPE 1), through gbak
   and CREATE TABLE AS too. `x'4142'` is a call's argument where it is ASCII.
+- **COLLATE IN A ROUTINE'S TYPES** (Converted, `qa/serve-real-collatetypes.sh`):
+  a parameter, a variable, what a function returns, after a domain and after
+  `TYPE OF COLUMN` too. The catalog and the BLR are the engine's, a name that
+  is not there is refused in its words, and `=`, `<`, IN, BETWEEN and a simple
+  CASE compare by it. `IN` with a parameter or variable on its left is
+  compiled for text of any set (it was refused).
+- **BINARY TEXT COMPARED WITH BLANKS** (Bug, in every release so far,
+  `qa/serve-real-binarytypes.sh`). `x'4100' = 'A'` was false and `x'4120' =
+  'A'` true, in a query and through NULLIF; so was an OCTETS variable in a body
+  the source interpreter runs. That interpreter also compares a DATE, TIME,
+  TIMESTAMP or INTEGER variable with text now, where it refused.
 - **A BACKUP KEEPS EVERY TYPE FACT, AND SO DOES A RESTORE** (Bug, in every
   release so far, `qa/serve-real-backuptypes.sh`). The file carried some
   domains and invented the rest: character sets, collations, segment lengths

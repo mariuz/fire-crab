@@ -221,9 +221,10 @@ tests that met one:
 - [ ] Met on the way (2026-12-19): `SELECT TZ + 1` over a TIMESTAMP WITH TIME ZONE is refused; `(<query>) ROWS 1` as a
       statement; a nested routine that reads or assigns a variable of the body around it, has a parameter with a default, or is read by a FOR SELECT is refused; `INSERT .. VALUES (1 / 0)` is refused at
       prepare (the engine: 22012 at execute); an undeclared variable in a body is a bare refusal (the engine: -206).
-- [ ] OCTETS AND COLLATIONS (measured 2026-12-19), refused: `<OCTETS value> IN ('a', 'b')` in a body; a
-      call's argument `x'FF00'` (not ASCII); a COLLATE in a parameter's or a variable's type (the BLR is known:
-      the ttype's high byte); ALTER DOMAIN from CHAR to VARCHAR; a window over OCTETS keys with ties.
+- [ ] OCTETS AND COLLATIONS (measured 2026-12-19), refused: a
+      call's argument `x'FF00'` (not ASCII); RUNNING a routine whose collated slot is typed by a domain or a column,
+      is an output, or meets a column, a pattern or a function (it is stored as the engine stores it);
+      ALTER DOMAIN from CHAR to VARCHAR; a window over OCTETS keys with ties.
 - [ ] BLOBS IN A ROUTINE'S INTERFACE (met 2026-12-19): a function with a BLOB argument or result is "Function unknown"
       when called, a procedure with one is refused; both are stored, backed up and restored.
 - [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `UPDATE OR INSERT .. VALUES ((SELECT ..)) RETURNING ..

@@ -15015,6 +15015,9 @@ pub struct ParamDecl {
     pub type_of: bool,
     pub column: Option<(String, String)>,
     pub not_null: bool,
+    /// the parameter row's own RDB$COLLATION_ID: a COLLATE after a domain or
+    /// a column (a plain type's is on the domain made for it)
+    pub collation: Option<i64>,
 }
 
 impl ParamDecl {
@@ -15053,6 +15056,8 @@ pub struct ProcParamDef {
     /// VARCHAR(10) is 40 bytes of set 4). None is the legacy row - set 0,
     /// `length` as given (a restore binds its own carried domain instead)
     pub charset: Option<u8>,
+    /// ...and its collation within the set
+    pub collation: u8,
     /// a BLOB parameter's SEGMENT SIZE; None takes the engine's 80
     pub segment: Option<u16>,
 }
@@ -15239,7 +15244,7 @@ pub fn create_procedure_with_id(
                 field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(if p.field_type == 24 { 16 } else { 34 })));
             }
             if matches!(p.field_type, 14 | 37) {
-                text_domain_vals(&mut field_vals, p.charset, p.length);
+                text_domain_vals(&mut field_vals, p.charset, p.collation, p.length);
             }
             // a blob parameter's domain: SEGMENT_LENGTH always (the declared
             // size, else the engine's 80); a SUB_TYPE TEXT blob carries its
@@ -15272,6 +15277,9 @@ pub fn create_procedure_with_id(
             // (a restore stores 0 where CREATE leaves NULL)
             if p.decl.not_null || restore_param_source(&p.name).is_some() {
                 prm_vals.push(("RDB$NULL_FLAG", SysVal::I(i64::from(p.decl.not_null))));
+            }
+            if let Some(co) = p.decl.collation {
+                prm_vals.push(("RDB$COLLATION_ID", SysVal::I(co)));
             }
             if let Some((r, f)) = &p.decl.column {
                 prm_vals.push(("RDB$RELATION_NAME", SysVal::S(r)));
@@ -15311,7 +15319,7 @@ pub fn create_procedure_with_id(
 /// A routine parameter's text domain facts: with its set, the BYTE length
 /// replaces the character count already in `vals`, and the set and the
 /// character length join it; without one, the legacy set 0 over `length`.
-fn text_domain_vals(vals: &mut Vec<(&str, SysVal<'_>)>, charset: Option<u8>, length: u16) {
+fn text_domain_vals(vals: &mut Vec<(&str, SysVal<'_>)>, charset: Option<u8>, collation: u8, length: u16) {
     let cs = charset.unwrap_or(0);
     if charset.is_some() {
         let bytes = length as i64 * crate::intl::bytes_per_char(cs).max(1) as i64;
@@ -15322,7 +15330,7 @@ fn text_domain_vals(vals: &mut Vec<(&str, SysVal<'_>)>, charset: Option<u8>, len
         }
     }
     vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(cs as i64)));
-    vals.push(("RDB$COLLATION_ID", SysVal::I(0)));
+    vals.push(("RDB$COLLATION_ID", SysVal::I(i64::from(collation))));
     vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(length as i64)));
 }
 
@@ -16058,6 +16066,8 @@ pub struct FnArgDef {
     pub mech: i64,
     /// a TEXT argument's character set ([ProcParamDef::charset])
     pub charset: Option<u8>,
+    /// ...and its collation within the set
+    pub collation: u8,
     /// a BLOB argument's SEGMENT SIZE ([ProcParamDef::segment])
     pub segment: Option<u16>,
 }
@@ -16270,7 +16280,7 @@ pub fn restore_carried_function(
             field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(if a.field_type == 24 { 16 } else { 34 })));
         }
         if matches!(a.field_type, 14 | 37) {
-            text_domain_vals(&mut field_vals, a.charset, a.length);
+            text_domain_vals(&mut field_vals, a.charset, a.collation, a.length);
         }
         if a.field_type == 261 {
             blob_domain_vals(&mut field_vals, a.sub_type, a.charset, a.segment);
@@ -16304,6 +16314,9 @@ pub fn restore_carried_function(
         }
         if let Some(an) = &a.name {
             avals.push(("RDB$ARGUMENT_NAME", SysVal::S(an.as_str())));
+        }
+        if let Some(co) = a.decl.collation {
+            avals.push(("RDB$COLLATION_ID", SysVal::I(co)));
         }
         if a.null_flag || a.decl.not_null {
             avals.push(("RDB$NULL_FLAG", SysVal::I(1)));
