@@ -7665,6 +7665,8 @@ fn run_gbak_restore_core(
                         domain: None,
                         source: gname.clone(),
                         dims: dims.len() as i32,
+                        collation: None,
+                        identity: None,
                         computed: facts.map_or(false, |f| f.computed.is_some()),
                         default: None,
                     },
@@ -7678,9 +7680,11 @@ fn run_gbak_restore_core(
                     None => fire_crab_ods::ddl::create_domain(&mut file, page_size, &col)?,
                 }
                 // att 9 verbatim (a DOUBLE's 0 where CREATE leaves NULL)
-                fire_crab_ods::ddl::set_field_sub_type(&mut file, page_size, gname, *st)?;
+                fire_crab_ods::ddl::set_field_facts(&mut file, page_size, gname, restore_field_facts(*st, facts))?;
                 continue;
             };
+            let facts = restored.domain_facts.iter().find(|f| f.name == nd.name);
+            let dims = restore_dims_of(&restored, gname);
             let mut col = restore_column_def(&fire_crab_burp::RCol {
                 name: nd.name.clone(),
                 field_type: *ft as i32,
@@ -7692,10 +7696,12 @@ fn run_gbak_restore_core(
                 not_null: nd.not_null,
                 domain: None,
                 source: nd.name.clone(),
-                dims: 0,
+                dims: dims.len() as i32,
+                collation: None,
+                identity: None,
                 computed: false,
                 default: None,
-            }, restored.domain_facts.iter().find(|f| f.name == nd.name), &[])?;
+            }, facts, &dims)?;
             if let Some(cl) = nd.char_len {
                 col.char_len = Some(cl as u16);
             }
@@ -7709,7 +7715,7 @@ fn run_gbak_restore_core(
             if let Some((blr, src)) = &nd.check {
                 fire_crab_ods::ddl::set_domain_validation(&mut file, page_size, &nd.name, blr, src)?;
             }
-            fire_crab_ods::ddl::set_field_sub_type(&mut file, page_size, &nd.name, *st)?;
+            fire_crab_ods::ddl::set_field_facts(&mut file, page_size, &nd.name, restore_field_facts(*st, facts))?;
         }
         // the SHADOWS: refuse whole BEFORE building when a shadow file
         // already exists - the engine's own restore errors there
@@ -7780,43 +7786,16 @@ fn run_gbak_restore_core(
                 // numbers them - the two blobs verbatim, fields sharing
                 // the base columns' domains
                 let mut fields: Vec<fire_crab_ods::ddl::RestoredViewField> = Vec::new();
-                for (name, source, base, ctx, pos, computed) in &t.view_fields {
-                    // an EXPRESSION column's carried domain is re-minted
-                    // with the type facts off the file's global-field
-                    // record - nobody else creates its RDB$FIELDS row
-                    let source = if *computed || base.is_empty() {
-                        let (_, ft, len, sc, st) = restored
-                            .domain_types
-                            .iter()
-                            .find(|(n, ..)| n == source)
-                            .ok_or_else(|| {
-                                format!(
-                                    "view {}: expression column {}: its domain {} is not in the file",
-                                    t.name, name, source
-                                )
-                            })?;
-                        fire_crab_ods::ddl::mint_carrier_domain(
-                            &mut file,
-                            page_size,
-                            *ft as i16,
-                            *len as u16,
-                            *sc as i16,
-                            *st as i16,
-                            restored
-                                .domain_computed
-                                .iter()
-                                .find(|(n, _)| n == source)
-                                .map(|(_, b)| b.as_slice()),
-                        )?
-                    } else {
-                        source.clone()
-                    };
+                for (name, source, base, ctx, pos, collation) in &t.view_fields {
+                    // (an EXPRESSION column's domain, its BLR included, is
+                    // among the global fields made above)
                     fields.push(fire_crab_ods::ddl::RestoredViewField {
                         name: name.clone(),
-                        source,
+                        source: source.clone(),
                         base_field: base.clone(),
                         view_context: *ctx,
                         position: *pos,
+                        collation: Some(*collation),
                     });
                 }
                 let contexts: Vec<fire_crab_ods::ddl::RestoredViewContext> = t
@@ -7892,6 +7871,11 @@ fn run_gbak_restore_core(
                     .map(|c| (c.name.clone(), c.source.clone()))
                     .collect(),
                 param_source: Vec::new(),
+                identity: t
+                    .cols
+                    .iter()
+                    .filter_map(|c| c.identity.as_ref().map(|(g, _)| (c.name.clone(), g.clone())))
+                    .collect(),
                 // each column keeps the file's display position and its
                 // field-record arrival id (all columns, named-domain ones
                 // included - every column has an RDB$RELATION_FIELDS row)
@@ -8195,14 +8179,15 @@ fn run_gbak_restore_core(
         // classes them there (SQL$560/561 after SALES's 559), then the
         // exceptions, then the procedures
         for g in &restored.generators {
-            fire_crab_ods::ddl::create_sequence(
+            fire_crab_ods::ddl::restore_generator(
                 &mut file,
                 page_size,
                 &g.name,
+                g.system_flag,
                 g.init,
-                Some(g.increment),
+                g.increment,
+                g.value,
             )?;
-            fire_crab_ods::ddl::set_sequence_value(&mut file, page_size, &g.name, g.value)?;
         }
         // the EXCEPTIONS after the generators (the engine's restore
         // classes them there: SQL$562-566 after the generators' 560/561)
@@ -8332,7 +8317,7 @@ fn run_gbak_restore_core(
                         format!("parameter {}: its domain {} is not in the file", pp.name, pp.source)
                     })?;
                 Ok(fire_crab_ods::ddl::ProcParamDef {
-        decl: Default::default(),
+                    decl: restore_decl(&pp.decl, &pp.source),
                     name: pp.name.clone(),
                     field_type: *ft as i16,
                     length: *len as u16,
@@ -8405,7 +8390,7 @@ fn run_gbak_restore_core(
                     (*ft, *len, *sc, *st, false, None)
                 };
                 args.push(fire_crab_ods::ddl::FnArgDef {
-        decl: Default::default(),
+                    decl: restore_decl(&a.decl, &a.source),
                     name: a.name.clone(),
                     position: a.position,
                     field_type: ft as i16,
@@ -8418,10 +8403,7 @@ fn run_gbak_restore_core(
                     precision,
                     mech: a.mech,
                     charset: None,
-                    // a restore carries no segment size through here (the
-                    // backup's domain records are not threaded to this
-                    // writer), so an exotic SEGMENT SIZE restores as the
-                    // engine's 80 - a recorded boundary, as for charsets
+                    // the domain, made above, holds the type
                     segment: None,
                 });
             }
@@ -8668,6 +8650,28 @@ fn restore_dims_of(restored: &fire_crab_burp::Restored, source: &str) -> Vec<(i3
 /// facts that complete it (precision, character length, charset, segment
 /// length, COMPUTED BY expression) off its global field, and its array
 /// bounds off the dimension rows.
+/// A restored parameter's declaration: typed by the file's own domain row,
+/// whatever was written.
+fn restore_decl(d: &fire_crab_burp::RDecl, source: &str) -> fire_crab_ods::ddl::ParamDecl {
+    fire_crab_ods::ddl::ParamDecl {
+        domain: (!source.is_empty()).then(|| source.to_string()),
+        type_of: d.type_of,
+        column: d.column.clone(),
+        not_null: d.not_null,
+    }
+}
+
+fn restore_field_facts(sub_type: i64, f: Option<&fire_crab_burp::RDomainFacts>) -> fire_crab_ods::ddl::FieldFacts {
+    fire_crab_ods::ddl::FieldFacts {
+        sub_type,
+        precision: f.and_then(|f| f.precision),
+        charset: f.and_then(|f| f.charset),
+        collation: f.and_then(|f| f.collation),
+        char_len: f.and_then(|f| f.char_len),
+        segment_length: f.and_then(|f| f.segment_length),
+    }
+}
+
 fn restore_column_def(
     c: &fire_crab_burp::RCol,
     facts: Option<&fire_crab_burp::RDomainFacts>,
@@ -8687,6 +8691,10 @@ fn restore_column_def(
         13 => (dtype::SQL_TIME, 4, None, prec),
         35 => (dtype::TIMESTAMP, 8, None, prec),
         23 => (dtype::BOOLEAN, 1, None, prec),
+        24 => (dtype::DEC64, 8, None, prec),
+        25 => (dtype::DEC128, 16, None, prec),
+        28 => (dtype::SQL_TIME_TZ, 8, None, prec),
+        29 => (dtype::TIMESTAMP_TZ, 12, None, prec),
         14 => (dtype::TEXT, c.length, Some(facts.and_then(|f| f.char_len).map(|n| n as u16).unwrap_or(c.length)), prec),
         37 => (dtype::VARYING, c.length + 2, Some(facts.and_then(|f| f.char_len).map(|n| n as u16).unwrap_or(c.length)), prec),
         261 => (dtype::BLOB, 8, None, None),
@@ -8719,7 +8727,15 @@ fn restore_column_def(
         dtype: dt,
         length,
         scale: c.scale,
-        sub_type: c.sub_type,
+        // a text column's is its ttype: the domain's set, and the collation
+        // of the column itself where it has one
+        sub_type: if matches!(c.field_type, 14 | 37) {
+            let cs = facts.and_then(|f| f.charset).unwrap_or(0);
+            let coll = c.collation.or(facts.and_then(|f| f.collation)).unwrap_or(0);
+            (cs | (coll << 8)) as i16
+        } else {
+            c.sub_type
+        },
         precision,
         char_len,
         binary: matches!(c.field_type, 14 | 37) && facts.and_then(|f| f.sub_type) == Some(1),
@@ -8743,7 +8759,12 @@ fn restore_column_def(
         // a named-domain column binds by NAME - create_table resolves
         // the type off the domain's own RDB$FIELDS row
         domain: c.domain.clone(),
-        identity: None,
+        // the generator has its own record: only the type matters here
+        identity: c.identity.as_ref().map(|(_, t)| fire_crab_ods::ddl::IdentityDef {
+            identity_type: *t as i16,
+            start: 1,
+            increment: 1,
+        }),
         computed,
     })
 }
@@ -65117,10 +65138,13 @@ fn view_of_uncached(db: &Database, name: &str) -> Option<ViewDef> {
         }
     });
     let source = source?;
-    // the view's own columns, in field-id order
+    // the view's own columns in POSITION order, the select list's: CREATE
+    // VIEW numbers the field ids alike, but a gbak restore numbers them as
+    // the file's records arrive (widest first), and paired by id an
+    // engine-restored `SELECT I, V, I * 2` read I * 2 as I
     let mut cols: Vec<(u16, String)> = db.columns(name)
         .iter()
-        .map(|c| (c.field_id, c.name.clone()))
+        .map(|c| (c.position, c.name.clone()))
         .collect();
     cols.sort_by_key(|(f, _)| *f);
     Some(ViewDef { source, cols: cols.into_iter().map(|(_, n)| n).collect() })
@@ -65201,7 +65225,7 @@ struct ViewDmlTarget {
     /// the trigger replaces every write below it (PART 2 plans it; the
     /// rewritten statement refuses generically until then)
     base_is_view: bool,
-    /// the view's columns in RDB$FIELD_ID order (the order [view_of]
+    /// the view's columns in RDB$FIELD_POSITION order (the order [view_of]
     /// lists them in), each mapped into base terms
     cols: Vec<(String, ViewColSrc)>,
     /// the base relation's own column names: a bare name the view does
@@ -65451,7 +65475,8 @@ fn view_field_bases(db: &Database, view: &str) -> Option<Vec<(String, Option<Str
         fid("RDB$RELATION_NAME")?,
         fid("RDB$FIELD_NAME")?,
         fid("RDB$BASE_FIELD")?,
-        fid("RDB$FIELD_ID")?,
+        // the order [view_of] lists the columns in
+        fid("RDB$FIELD_POSITION")?,
     );
     let fmts = vec![(0u8, descs)];
     let mut out: Vec<(i64, String, Option<String>)> = Vec::new();

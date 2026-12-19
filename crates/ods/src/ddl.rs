@@ -289,6 +289,9 @@ pub struct RestoreNames {
     pub column_source: Vec<(String, String)>,
     /// (procedure parameter, its existing RDB$FIELDS row) - likewise
     pub param_source: Vec<(String, String)>,
+    /// (column, its IDENTITY generator): the file names it and carries its
+    /// own record, so create_table writes the name and no generator
+    pub identity: Vec<(String, String)>,
     /// (column, RDB$FIELD_POSITION) - a restore lays columns out in
     /// POSITION order (the format's descriptor order, what SELECT *
     /// follows), so the position equals the creation rank; kept for the
@@ -322,6 +325,12 @@ fn restore_not_null_name(column: &str) -> Option<String> {
 fn restore_column_source(column: &str) -> Option<String> {
     RESTORE_NAMES.with(|r| {
         r.borrow().as_ref().and_then(|n| n.column_source.iter().find(|(c, _)| c == column).map(|(_, s)| s.clone()))
+    })
+}
+
+fn restore_identity(column: &str) -> Option<String> {
+    RESTORE_NAMES.with(|r| {
+        r.borrow().as_ref().and_then(|n| n.identity.iter().find(|(c, _)| c == column).map(|(_, g)| g.clone()))
     })
 }
 
@@ -5356,7 +5365,10 @@ pub fn create_table(
             rc.dims = dt.dims.clone();
             resolved.push(rc);
             src_meta.push((dname, true, dt.default_blr, dt.not_null, dt.validation_blr));
-            identity_meta.push(None);
+            identity_meta.push(match (&c.identity, restore_identity(&c.name)) {
+                (Some(id), Some(g)) => Some((g, id.clone())),
+                _ => None,
+            });
             pre_existing.push(false);
         } else {
             resolved.push(c.clone());
@@ -5372,10 +5384,13 @@ pub fn create_table(
                 }
             }
             match &c.identity {
-                Some(id) => {
-                    identity_meta.push(Some((format!("RDB${}", gen_base + gen_idx), id.clone())));
-                    gen_idx += 1;
-                }
+                Some(id) => match restore_identity(&c.name) {
+                    Some(g) => identity_meta.push(Some((g, id.clone()))),
+                    None => {
+                        identity_meta.push(Some((format!("RDB${}", gen_base + gen_idx), id.clone())));
+                        gen_idx += 1;
+                    }
+                },
                 None => identity_meta.push(None),
             }
         }
@@ -5738,6 +5753,9 @@ pub fn create_table(
     // table's own security class so their SQL$<n> classes follow it, in
     // column order (RDB$1, RDB$2, ...)
     for (gen_name, id) in identity_meta.iter().flatten() {
+        if RESTORE_NAMES.with(|r| r.borrow().is_some()) {
+            continue; // the file's own generator record makes it
+        }
         write_generator(file, page_size, gen_name, 6, id.start, id.increment)?;
     }
     sys_insert(
@@ -6117,6 +6135,9 @@ pub struct RestoredViewField {
     pub base_field: String,
     pub view_context: i64,
     pub position: i64,
+    /// a restore's RDB$COLLATION_ID for the field row, as the file has it;
+    /// None is CREATE VIEW's own rule (0 on a text field)
+    pub collation: Option<Option<i64>>,
 }
 
 /// One FROM-context of a restored VIEW (an RDB$VIEW_RELATIONS row).
@@ -6247,6 +6268,7 @@ fn create_view_impl(
                 base_field: base_field.clone(),
                 view_context: *ctx,
                 position: i as i64,
+                collation: None,
             }),
             (None, Some(col)) => {
                 let source = format!("RDB${}", domain_base + auto_idx);
@@ -6258,6 +6280,7 @@ fn create_view_impl(
                     base_field: String::new(),
                     view_context: 0,
                     position: i as i64,
+                    collation: None,
                 });
             }
             (None, None) => return Err("a view column needs a base field or a type".into()),
@@ -6588,21 +6611,41 @@ pub fn set_field_position(
     )
 }
 
-/// RDB$FIELDS.RDB$FIELD_SUB_TYPE set to the value a backup carried: the
-/// engine's restore stores att 9 verbatim on every global field, so a
-/// DOUBLE or TIMESTAMP domain reads 0 after a restore where CREATE
-/// leaves NULL.
-pub fn set_field_sub_type(file: &mut crate::Image, page_size: usize, field: &str, sub_type: i64) -> Result<(), String> {
+/// The type facts of one RDB$FIELDS row as a backup carries them; None is
+/// the NULL of an attribute the file does not have.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FieldFacts {
+    pub sub_type: i64,
+    pub precision: Option<i64>,
+    pub charset: Option<i64>,
+    pub collation: Option<i64>,
+    pub char_len: Option<i64>,
+    pub segment_length: Option<i64>,
+}
+
+/// An RDB$FIELDS row's type facts set to what the backup carried, the NULLs
+/// too: the engine's restore stores each attribute verbatim, so a DOUBLE or
+/// TIMESTAMP domain reads sub type 0 after a restore where CREATE leaves
+/// NULL, and a parameter's domain keeps its NULL collation.
+pub fn set_field_facts(file: &mut crate::Image, page_size: usize, field: &str, f: FieldFacts) -> Result<(), String> {
     let frel = crate::resolve_relation(file, page_size, "RDB$FIELDS").ok_or("no RDB$FIELDS")?;
     let name_fid = sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?;
     let want = field.to_string();
+    let opt = |v: Option<i64>| v.map_or(SysVal::Null, SysVal::I);
     patch_sys_row(
         file,
         page_size,
         "RDB$FIELDS",
         frel,
         move |v| text_is(v.get(name_fid), &want),
-        &[("RDB$FIELD_SUB_TYPE", SysVal::I(sub_type))],
+        &[
+            ("RDB$FIELD_SUB_TYPE", SysVal::I(f.sub_type)),
+            ("RDB$FIELD_PRECISION", opt(f.precision)),
+            ("RDB$CHARACTER_SET_ID", opt(f.charset)),
+            ("RDB$COLLATION_ID", opt(f.collation)),
+            ("RDB$CHARACTER_LENGTH", opt(f.char_len)),
+            ("RDB$SEGMENT_LENGTH", opt(f.segment_length)),
+        ],
     )
 }
 
@@ -6676,7 +6719,11 @@ pub fn restore_computed_domain(
     }
     let class = next_security_class(file, page_size, ACL_SEQUENCE_OWNER)?;
     let blr_id = blob_id_bytes(2, dml::insert_blob(file, page_size, 2, &[blr.to_vec()], 2)?);
-    let src_id = blob_id_bytes(2, dml::insert_blob_cs(file, page_size, 2, &[src_text], 1, 4)?);
+    // a view's expression has its BLR alone
+    let src_id = match src_text.is_empty() {
+        true => None,
+        false => Some(blob_id_bytes(2, dml::insert_blob_cs(file, page_size, 2, &[src_text], 1, 4)?)),
+    };
     let mut vals: Vec<(&str, SysVal<'_>)> = vec![
         ("RDB$FIELD_NAME", SysVal::S(source)),
         ("RDB$FIELD_TYPE", SysVal::I(c.field_type as i64)),
@@ -6687,8 +6734,10 @@ pub fn restore_computed_domain(
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
         ("RDB$SECURITY_CLASS", SysVal::S(&class)),
         ("RDB$COMPUTED_BLR", SysVal::B(blr_id)),
-        ("RDB$COMPUTED_SOURCE", SysVal::B(src_id)),
     ];
+    if let Some(id) = src_id {
+        vals.push(("RDB$COMPUTED_SOURCE", SysVal::B(id)));
+    }
     if subtype_carried(c.field_type) {
         vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(catalog_sub_type(c))));
     }
@@ -6755,6 +6804,11 @@ fn restore_view_with(
         } else {
             st
         };
+        // a text BLOB's set sits where a number has its scale
+        let sc = match dt == crate::format::dtype::BLOB && st == 1 {
+            true => domain_charset_id(file, page_size, &f.source).unwrap_or(0) as i8,
+            false => sc,
+        };
         fields_ty.push((dt, len, sc, st));
     }
     let descs: Vec<Descriptor> = compute_format(&fields_ty);
@@ -6818,19 +6872,23 @@ fn restore_view_with(
             ("RDB$FIELD_SOURCE_SCHEMA_NAME", SysVal::S("PUBLIC")),
             ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
         ];
-        // a TEXT view field carries RDB$COLLATION_ID 0 on its relation-
+        // a TEXT view field carries its collation's id, mostly 0, on its relation-
         // field row (the engine's restore of PHONE_LIST: 0 on every text
         // column, NULL on the integer EMP_NO) - the same text-or-not rule
         // a base table's columns follow
         let is_text = resolve_domain_type(file, page_size, &f.source)
             .map_or(false, |d| matches!(d.field_type, 14 | 37));
-        if is_text {
-            fvals.push(("RDB$COLLATION_ID", SysVal::I(0)));
+        let created_with = is_text.then(|| i64::from(domain_collation_id(file, page_size, &f.source).unwrap_or(0)));
+        if let Some(co) = f.collation.unwrap_or(created_with) {
+            fvals.push(("RDB$COLLATION_ID", SysVal::I(co)));
         }
         if !expr {
             // an expression column has no context and no base field (probed: both NULL)
             fvals.push(("RDB$VIEW_CONTEXT", SysVal::I(f.view_context)));
             fvals.push(("RDB$BASE_FIELD", SysVal::S(&f.base_field)));
+        } else if f.collation.is_some() {
+            // a restored one has the 0 of its record
+            fvals.push(("RDB$VIEW_CONTEXT", SysVal::I(0)));
         }
         sys_insert(file, page_size, "RDB$RELATION_FIELDS", relfields_rel, &fvals)?;
     }
@@ -12056,6 +12114,22 @@ fn store_security_class(
 ///
 /// Creating a sequence therefore *writes generator values* - two of
 /// them - before it has a value of its own.
+/// A generator off a backup's own record, an IDENTITY column's (system flag
+/// 6) or a sequence: name, flag, initial value, step and current value.
+pub fn restore_generator(
+    file: &mut crate::Image,
+    page_size: usize,
+    name: &str,
+    system_flag: i64,
+    initial: Option<i64>,
+    step: i64,
+    value: i64,
+) -> Result<(), String> {
+    write_generator(file, page_size, name, system_flag, initial.unwrap_or(1), step)?;
+    advance_oldest_transactions(file, page_size)?;
+    set_sequence_value(file, page_size, name, value)
+}
+
 pub fn create_sequence(
     file: &mut crate::Image,
     page_size: usize,
@@ -14946,6 +15020,10 @@ pub struct ParamDecl {
 impl ParamDecl {
     /// (the existing field source the row binds, if any; the row's extra values)
     fn source(&self, file: &crate::Image, page_size: usize) -> Result<Option<String>, String> {
+        // a restored TYPE OF COLUMN names its domain as well: the file's
+        if let (Some(d), Some(_)) = (&self.domain, &self.column) {
+            return Ok(Some(d.clone()));
+        }
         if let Some((r, f)) = &self.column {
             return relation_field_source(file, page_size, r, f)
                 .map(Some)
@@ -15191,8 +15269,9 @@ pub fn create_procedure_with_id(
                 ("RDB$PARAMETER_MECHANISM", SysVal::I(i64::from(p.decl.type_of))),
                 ("RDB$SYSTEM_FLAG", SysVal::I(0)),
             ];
-            if p.decl.not_null {
-                prm_vals.push(("RDB$NULL_FLAG", SysVal::I(1)));
+            // (a restore stores 0 where CREATE leaves NULL)
+            if p.decl.not_null || restore_param_source(&p.name).is_some() {
+                prm_vals.push(("RDB$NULL_FLAG", SysVal::I(i64::from(p.decl.not_null))));
             }
             if let Some((r, f)) = &p.decl.column {
                 prm_vals.push(("RDB$RELATION_NAME", SysVal::S(r)));
@@ -15263,60 +15342,6 @@ fn blob_domain_vals(
         vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(charset.unwrap_or(0) as i64)));
         vals.push(("RDB$COLLATION_ID", SysVal::I(0)));
     }
-}
-
-/// Mint one carrier domain (`RDB$<n>`) with the given type facts and
-/// return its name - the same rows create_procedure writes for its
-/// params, factored for callers that bind by name (expression view
-/// columns). The PRECISION-0 law applies.
-pub fn mint_carrier_domain(
-    file: &mut crate::Image,
-    page_size: usize,
-    field_type: i16,
-    length: u16,
-    scale: i16,
-    sub_type: i16,
-    computed_blr: Option<&[u8]>,
-) -> Result<String, String> {
-    let domain_num = next_domain_number(file, page_size)?;
-    let dom = format!("RDB${}", domain_num);
-    // an expression view column's domain IS the expression: the
-    // carried BLR stores as RDB$COMPUTED_BLR, subtype 2 - without it
-    // the engine answers "cannot access column" to the view (measured)
-    let cb_blob = match computed_blr {
-        Some(b) => {
-            let frel = crate::resolve_relation(file, page_size, "RDB$FIELDS")
-                .ok_or("no RDB$FIELDS relation")?;
-            Some(dml::insert_blob(file, page_size, frel, &[b.to_vec()], 2)?)
-        }
-        None => None,
-    };
-    let mut field_vals: Vec<(&str, SysVal<'_>)> = vec![
-        ("RDB$FIELD_NAME", SysVal::S(&dom)),
-        ("RDB$FIELD_TYPE", SysVal::I(field_type as i64)),
-        ("RDB$FIELD_LENGTH", SysVal::I(length as i64)),
-        ("RDB$FIELD_SCALE", SysVal::I(scale as i64)),
-        ("RDB$SYSTEM_FLAG", SysVal::I(0)),
-        ("RDB$OWNER_NAME", SysVal::S(effective_user())),
-        ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
-    ];
-    if subtype_carried(field_type) {
-        field_vals.push(("RDB$FIELD_SUB_TYPE", SysVal::I(sub_type as i64)));
-    }
-    if matches!(field_type, 7 | 8 | 16 | 26) {
-        field_vals.push(("RDB$FIELD_PRECISION", SysVal::I(0)));
-    }
-    if matches!(field_type, 14 | 37) {
-        field_vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(0)));
-        field_vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(length as i64)));
-    }
-    let frel = crate::resolve_relation(file, page_size, "RDB$FIELDS")
-        .ok_or("no RDB$FIELDS relation")?;
-    if let Some(cb) = cb_blob {
-        field_vals.push(("RDB$COMPUTED_BLR", SysVal::B(blob_id_bytes(frel, cb))));
-    }
-    sys_insert(file, page_size, "RDB$FIELDS", frel, &field_vals)?;
-    Ok(dom)
 }
 
 /// Store a carried domain CHECK: the engine's own validation BLR
@@ -16271,6 +16296,11 @@ pub fn restore_carried_function(
         if a.mech >= 0 {
             // a PSQL function's argument has no RDB$MECHANISM (NULL, probed); a UDF's is carried
             avals.push(("RDB$MECHANISM", SysVal::I(a.mech)));
+            // the file's record has the argument's own type columns as zeroes
+            // beside its domain, and the engine's restore stores them
+            for c in ["RDB$FIELD_TYPE", "RDB$FIELD_SCALE", "RDB$FIELD_LENGTH", "RDB$FIELD_SUB_TYPE"] {
+                avals.push((c, SysVal::I(0)));
+            }
         }
         if let Some(an) = &a.name {
             avals.push(("RDB$ARGUMENT_NAME", SysVal::S(an.as_str())));

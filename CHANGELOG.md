@@ -29,6 +29,14 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   CAST: `BINARY VARYING`, `NCHAR`, `NATIONAL CHARACTER VARYING`, a type with
   no length. The catalog keeps the word (RDB$FIELD_SUB_TYPE 1), through gbak
   and CREATE TABLE AS too. `x'4142'` is a call's argument where it is ASCII.
+- **A BACKUP KEEPS EVERY TYPE FACT, AND SO DOES A RESTORE** (Bug, in every
+  release so far, `qa/serve-real-backuptypes.sh`). The file carried some
+  domains and invented the rest: character sets, collations, segment lengths
+  and a parameter's `TYPE OF` were lost or changed on the way. Every
+  RDB$FIELDS row is written now, as gbak writes it; DECFLOAT, INT128 and the
+  zoned times travel as data, identity columns keep their generator, and a
+  routine or view with a BLOB is no longer refused. A view restored by the
+  engine, whose field ids are not in column order, read the wrong columns.
 - **WHAT A FUNCTION RETURNS, IN THE CATALOG** (Bug): `RETURNS DECIMAL(9,2)`
   was stored as NUMERIC with precision 0, and no function argument had its
   precision. A text parameter has RDB$COLLATION_ID 0, not NULL; a column

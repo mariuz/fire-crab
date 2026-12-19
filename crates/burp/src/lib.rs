@@ -145,6 +145,10 @@ struct Col {
     computed: bool,
     /// RDB$RELATION_FIELDS.RDB$UPDATE_FLAG (0 for a computed column)
     update_flag: i32,
+    /// RDB$RELATION_FIELDS.RDB$COLLATION_ID
+    collation: Option<i64>,
+    /// an IDENTITY column's generator and RDB$IDENTITY_TYPE
+    identity: Option<(String, i64)>,
     name: String,
     /// att 22 - the field id rec_blob's field number points at
     field_id: i32,
@@ -152,13 +156,8 @@ struct Col {
     /// is bit-per-descriptor in CREATION order, and the emitted column
     /// order is not that (blobs come first)
     bitmap_bit: usize,
-    /// the invented domain name (RDB$1, RDB$2, ... - gbak restore binds
-    /// columns to domains by NAME WITHIN THE FILE, so consistency is
-    /// all that matters)
+    /// the column's RDB$FIELD_SOURCE, as the catalog has it
     source: String,
-    /// true when `source` is a user-NAMED domain carried whole - the
-    /// invented-domain emission skips it
-    named_domain: bool,
     position: u16,
     desc: Descriptor,
     /// RDB$RELATION_FIELDS.RDB$NULL_FLAG - carried as the same three
@@ -175,23 +174,14 @@ struct Col {
 /// speaks for its ELEMENT: gbak writes fld_type / fld_length of the
 /// element and the dimensions apart (measured: JOB.LANGUAGE_REQ is
 /// type 37, length 15, one dimension).
-fn col_catalog_type(c: &Col) -> (i32, i32, i32, i32, bool) {
-    // (RDB$FIELD_TYPE, RDB$FIELD_LENGTH, RDB$FIELD_SUB_TYPE, RDB$FIELD_SCALE, text?)
+fn col_catalog_type(c: &Col) -> (i32, i32, i32, i32) {
+    // (RDB$FIELD_TYPE, RDB$FIELD_LENGTH, RDB$FIELD_SUB_TYPE, RDB$FIELD_SCALE)
     if let Some(sh) = &c.array {
-        let (t, len, text_like) = match sh.dtype {
-            dtype::TEXT => (14, sh.length as i32, true),
-            dtype::VARYING => (37, sh.length as i32 - 2, true),
-            dtype::SHORT => (7, 2, false),
-            dtype::LONG => (8, 4, false),
-            dtype::INT64 => (16, 8, false),
-            dtype::REAL => (10, 4, false),
-            dtype::DOUBLE => (27, 8, false),
-            dtype::SQL_DATE => (12, 4, false),
-            dtype::SQL_TIME => (13, 4, false),
-            dtype::TIMESTAMP => (35, 8, false),
-            _ => (0, sh.length as i32, false),
-        };
-        return (t, len, sh.sub_type as i32, sh.scale as i32, text_like);
+        if let Some(t) = rdb_type_of(sh.dtype) {
+            let len = if sh.dtype == dtype::VARYING { sh.length as i32 - 2 } else { sh.length as i32 };
+            return (t, len, sh.sub_type as i32, sh.scale as i32);
+        }
+        return (0, sh.length as i32, sh.sub_type as i32, sh.scale as i32);
     }
     let sub = if c.desc.dtype == dtype::BLOB { c.desc.sub_type as i32 } else { 0 };
     let scale = if c.desc.dtype == dtype::BLOB { 0 } else { c.desc.scale as i32 };
@@ -209,7 +199,6 @@ fn col_catalog_type(c: &Col) -> (i32, i32, i32, i32, bool) {
         len,
         sub,
         scale,
-        matches!(c.desc.dtype, dtype::TEXT | dtype::VARYING),
     )
 }
 
@@ -297,7 +286,11 @@ fn array_blob_parts(content: &[u8]) -> Option<(Vec<(i32, i32)>, usize, &[u8])> {
 }
 
 fn rdb_field_type(d: &Descriptor) -> Option<i32> {
-    Some(match d.dtype {
+    rdb_type_of(d.dtype)
+}
+
+fn rdb_type_of(t: u8) -> Option<i32> {
+    Some(match t {
         dtype::SHORT => 7,
         dtype::LONG => 8,
         dtype::INT64 => 16,
@@ -308,6 +301,10 @@ fn rdb_field_type(d: &Descriptor) -> Option<i32> {
         dtype::SQL_TIME => 13,
         dtype::TIMESTAMP => 35,
         dtype::BOOLEAN => 23,
+        dtype::DEC64 => 24,
+        dtype::DEC128 => 25,
+        dtype::SQL_TIME_TZ => 28,
+        dtype::TIMESTAMP_TZ => 29,
         dtype::TEXT => 14,
         dtype::VARYING => 37,
         dtype::BLOB => 261,
@@ -318,6 +315,8 @@ fn rdb_field_type(d: &Descriptor) -> Option<i32> {
 /// A column's RDB$FIELDS row, the way gbak's field records spell it.
 #[derive(Clone, Debug, Default)]
 struct FieldCat {
+    field_type: Option<i64>,
+    scale: Option<i64>,
     /// RDB$FIELD_LENGTH as stored: a VARCHAR's byte length WITHOUT its
     /// 2-byte count (the descriptor's length carries it)
     length: Option<i64>,
@@ -360,6 +359,8 @@ fn read_field_cats(image: &fire_crab_ods::Image, page_size: usize) -> std::colle
         out.insert(
             name.trim_end().to_string(),
             FieldCat {
+                field_type: int("RDB$FIELD_TYPE"),
+                scale: int("RDB$FIELD_SCALE"),
                 length: int("RDB$FIELD_LENGTH"),
                 sub_type: int("RDB$FIELD_SUB_TYPE"),
                 precision: int("RDB$FIELD_PRECISION"),
@@ -373,10 +374,6 @@ fn read_field_cats(image: &fire_crab_ods::Image, page_size: usize) -> std::colle
     }
     out
 }
-
-/// The owner every global field record names (att_field_owner_name 45,
-/// measured on the engine's stream: `2d 06 SYSDBA` closes each domain).
-const OWNER_NAME: &str = "SYSDBA";
 
 /// One RDB$USER_PRIVILEGES row the backup carries.
 struct UPrivilege {
@@ -478,6 +475,10 @@ struct ColMeta {
     name: String,
     default: Option<(Vec<u8>, Vec<u8>)>,
     update_flag: i32,
+    /// RDB$COLLATION_ID of the column itself - NULL for one typed by a domain
+    collation: Option<i64>,
+    /// RDB$GENERATOR_NAME and RDB$IDENTITY_TYPE of an IDENTITY column
+    identity: Option<(String, i64)>,
 }
 
 fn relation_field_meta(image: &fire_crab_ods::Image, page_size: usize, rel: &str) -> Vec<ColMeta> {
@@ -512,7 +513,18 @@ fn relation_field_meta(image: &fire_crab_ods::Image, page_size: usize, rel: &str
             Some(fire_crab_ods::format::Value::Int(v)) => *v as i32,
             _ => 1,
         };
-        out.push(ColMeta { name, default, update_flag });
+        let collation = match at("RDB$COLLATION_ID").and_then(|i| r.values.get(i)) {
+            Some(fire_crab_ods::format::Value::Int(v)) => Some(*v),
+            _ => None,
+        };
+        let identity = text("RDB$GENERATOR_NAME").map(|g| {
+            let t = match at("RDB$IDENTITY_TYPE").and_then(|i| r.values.get(i)) {
+                Some(fire_crab_ods::format::Value::Int(v)) => *v,
+                _ => 0,
+            };
+            (g, t)
+        });
+        out.push(ColMeta { name, default, update_flag, collation, identity });
     }
     out
 }
@@ -613,6 +625,29 @@ fn xdr_row(image: &[u8], cols: &[Col], nulls_at: usize) -> Option<Vec<u8>> {
                 };
                 out.extend_from_slice(&d.to_be_bytes());
                 out.extend_from_slice(&t.to_be_bytes());
+            }
+            // a decimal's and an INT128's words, the last one first (xdr_dec64,
+            // xdr_dec128, xdr_int128), each big-endian
+            dtype::DEC64 | dtype::DEC128 | dtype::INT128 => {
+                let n = if c.desc.dtype == dtype::DEC64 { 8 } else { 16 };
+                let zero = [0u8; 16];
+                let v = if is_null || image.len() < off + n { &zero[..n] } else { &image[off..off + n] };
+                for w in v.chunks(4).rev() {
+                    out.extend(w.iter().rev());
+                }
+            }
+            // a zoned time or timestamp: its longs, then the zone as a short
+            // in four bytes (xdr_short sign-extends: an OFFSET zone id is
+            // above 32767 only for a region)
+            dtype::SQL_TIME_TZ | dtype::TIMESTAMP_TZ => {
+                let n = if c.desc.dtype == dtype::SQL_TIME_TZ { 4 } else { 8 };
+                let zero = [0u8; 10];
+                let v = if is_null || image.len() < off + n + 2 { &zero[..n + 2] } else { &image[off..off + n + 2] };
+                for w in v[..n].chunks(4) {
+                    out.extend(w.iter().rev());
+                }
+                let zone = i16::from_le_bytes([v[n], v[n + 1]]) as i32;
+                out.extend_from_slice(&zone.to_be_bytes());
             }
             dtype::BOOLEAN => {
                 let v = if is_null || image.len() < off + 1 { 0 } else { image[off] };
@@ -851,10 +886,6 @@ pub fn write_backup_verbose(
     // --- the relations' columns, and their invented domains --------------
     let field_cats = read_field_cats(image, page_size);
     let mut rel_cols: Vec<(u16, String, Vec<Col>)> = Vec::new();
-    let mut next_source = 1usize;
-    // the highest real RDB$<n> a column keeps - the invented names
-    // (parameters, arguments, view expressions) continue past it
-    let mut real_max = 0usize;
     for (id, name) in &user_rels {
         let formats = fire_crab_ods::relation_formats(image, page_size, *id);
         let descs = formats
@@ -909,17 +940,13 @@ pub fn write_backup_verbose(
             // slot (CUSTOMER ahead of PHONE_LIST) restored CUSTOMER.CUSTOMER
             // as RDB$10 where the engine's backup of the SAME file kept it
             // RDB$15 (measured)
-            let (source, named_domain) = match orig {
-                Some(o) if !o.starts_with("RDB$") => (o, true),
-                Some(o) if o["RDB$".len()..].parse::<usize>().is_ok() => {
-                    let n: usize = o["RDB$".len()..].parse().unwrap_or(0);
-                    real_max = real_max.max(n);
-                    (o, false)
-                }
-                _ => {
-                    let s = format!("RDB${}", next_source);
-                    next_source += 1;
-                    (s, false)
+            let source = match orig {
+                Some(o) => o,
+                None => {
+                    return Err(Refused(format!(
+                        "relation {}: column {} names no domain",
+                        name, names[i].name
+                    )))
                 }
             };
             let computed = d.offset == 0 && d.length != 0;
@@ -930,6 +957,8 @@ pub fn write_backup_verbose(
                 col_default: meta.and_then(|m| m.default.clone()),
                 computed,
                 update_flag: meta.map(|m| m.update_flag).unwrap_or(1),
+                collation: meta.and_then(|m| m.collation),
+                identity: meta.and_then(|m| m.identity.clone()),
                 name: names[i].name.clone(),
                 // the field id follows CREATION order - the reference
                 // file's ID column keeps id 1 though its record comes
@@ -937,7 +966,6 @@ pub fn write_backup_verbose(
                 field_id: (fid + 1) as i32,
                 bitmap_bit: fid,
                 source,
-                named_domain,
                 position: names[i].position,
                 desc: d.clone(),
                 not_null: not_nulls.iter().any(|n| n == &names[i].name),
@@ -951,283 +979,11 @@ pub fn write_backup_verbose(
         rel_cols.push((*id, name.clone(), cols));
     }
 
-    // the procedure parameters' invented domains continue the same
-    // counter the table columns draw from; the assignment is kept so
-    // the rec 28 records can name them
-    next_source = next_source.max(real_max + 1);
-    let mut param_domains: Vec<(String, String, String)> = Vec::new(); // (proc, param, RDB$n)
-    for pr in &procedures {
-        for pp in &pr.params {
-            param_domains.push((pr.name.clone(), pp.name.clone(), format!("RDB${}", next_source)));
-            next_source += 1;
-        }
-    }
-
-    // ...and the function arguments' invented domains continue it too
-    let mut fnarg_domains: Vec<(String, i64, String)> = Vec::new(); // (func, position, RDB$n)
-    for fu in &functions {
-        for a in &fu.args {
-            if a.inline {
-                continue; // a LEGACY arg types itself, no domain
-            }
-            fnarg_domains.push((fu.name.clone(), a.position, format!("RDB${}", next_source)));
-            next_source += 1;
-        }
-    }
-
-    // the VIEWS read early: an EXPRESSION column's invented domain
-    // must ride the domain section below, so the counter assigns now
-    let mut views = read_views(image, page_size, &view_rels, &rel_cols)?;
-    for v in views.iter_mut() {
-        for f in v.fields.iter_mut() {
-            if f.base_field.is_empty() {
-                f.source = format!("RDB${}", next_source);
-                next_source += 1;
-            }
-        }
-    }
+    let views = read_views(image, page_size, &view_rels, &rel_cols)?;
 
     // --- rec_global_field: one per column, in file order ------------------
     log.push("gbak:writing domains".into());
-    // the user-NAMED domains lead, real names and all - measured atts:
-    // 48,1,8,10,9,11,[38 null],[35 desc],[44 prec | 41/42/43 for text]
-    let named_domains = read_named_domains(image, page_size)?;
-    for nd in &named_domains {
-        log.push(format!("gbak:    writing domain \"PUBLIC\".\"{}\"", nd.name));
-        let mut r = Rec::new(&mut out, rec::GLOBAL_FIELD)
-            .text(48, "PUBLIC")
-            .text(1, &nd.name)
-            .int(8, nd.field_type as i32)
-            .int(10, nd.length as i32)
-            // att 9 is RDB$FIELD_SUB_TYPE and att 11 RDB$FIELD_SCALE (burp.h:
-            // type 8, sub_type 9, length 10, scale 11) - the two rode
-            // swapped for a long time, which is how every NUMERIC restored
-            // as a plain BIGINT
-            .int(9, nd.sub_type as i32)
-            .int(11, nd.scale as i32);
-        if nd.not_null {
-            r = r.int(38, 1);
-        }
-        if let Some((blr, src)) = &nd.default {
-            r = r.blob(15, blr); // att_field_default_value
-            if !src.is_empty() {
-                r = r.blob(39, src); // att_field_default_source2
-            }
-        }
-        if let Some((blr, src)) = &nd.check {
-            r = r.blob(20, blr); // att_field_validation_blr
-            if !src.is_empty() {
-                r = r.blob(36, src); // att_field_validation_source2
-            }
-        }
-        if let Some(d) = &nd.desc {
-            r = r.blob(35, d);
-        }
-        let r = if matches!(nd.field_type, 14 | 37) {
-            r.int(41, nd.char_len.unwrap_or(nd.length) as i32)
-                .int(42, 0)
-                .int(43, 0)
-        } else {
-            r.int(44, nd.precision.unwrap_or(0) as i32)
-        };
-        // att_field_security_class 25 (`19 07 SQL$470`) then the owner:
-        // a named domain without its class is one the engine's restore
-        // grants USAGE on to PUBLIC in "adding missing privileges"
-        let r = match table_class_owner(image, page_size, "RDB$FIELDS", "RDB$FIELD_NAME", &nd.name).0 {
-            Some(c) => r.text(25, &c),
-            None => r,
-        };
-        r.text(45, OWNER_NAME).end();
-    }
-    // the engine walks RDB$FIELDS in physical row order (`FOR X IN
-    // RDB$FIELDS WITH X.RDB$SYSTEM_FLAG NE 1`), and the restore hands each
-    // record without a class a fresh SQL$n in arrival order - so the
-    // invented domains ride in catalog row order, not table-then-column
-    // order (RDB$2/RDB$3 and RDB$10/RDB$11 swapped classes under the latter)
-    let field_row_order: std::collections::HashMap<String, usize> = sys_rows(image, page_size, "RDB$FIELDS")
-        .map(|(cols, rows)| {
-            let at = cols.iter().find(|(c, _)| c.eq_ignore_ascii_case("RDB$FIELD_NAME")).map(|(_, i)| *i);
-            rows.iter()
-                .enumerate()
-                .filter_map(|(i, r)| text_opt(r, at).map(|n| (n, i)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut invented: Vec<&Col> = rel_cols
-        .iter()
-        .flat_map(|(_, _, cols)| cols.iter())
-        .filter(|c| !c.named_domain)
-        .collect();
-    invented.sort_by_key(|c| field_row_order.get(&c.source).copied().unwrap_or(usize::MAX));
-    {
-        for c in invented {
-            log.push(format!("gbak:    writing domain \"PUBLIC\".\"{}\"", c.source));
-            let (t, dlen, dsub, dscale, text_like) = col_catalog_type(c);
-            let cat = c.cat.as_ref();
-            let is_blob = c.desc.dtype == dtype::BLOB;
-            // att 9 RDB$FIELD_SUB_TYPE as the catalog stores it (NUMERIC 1 /
-            // DECIMAL 2 on an exact numeric, a blob's 0/1, else 0), att 11
-            // RDB$FIELD_SCALE
-            let sub9 = if is_blob { dsub } else { cat.and_then(|k| k.sub_type).map(|v| v as i32).unwrap_or(dsub) };
-            let mut r = Rec::new(&mut out, rec::GLOBAL_FIELD)
-                .text(48, "PUBLIC")
-                .text(1, &c.source)
-                .int(8, t)
-                .int(10, dlen)
-                .int(9, sub9)
-                .int(11, dscale);
-            // a COMPUTED BY column: its expression (att_field_computed_blr 18,
-            // att_field_computed_source2 37) rides on the domain
-            if let Some((blr, src)) = cat.and_then(|k| k.computed.as_ref()) {
-                r = r.blob(18, blr);
-                if !src.is_empty() {
-                    r = r.blob(37, src);
-                }
-            }
-            if is_blob {
-                r = r.int(12, cat.and_then(|k| k.segment_length).map(|v| v as i32).unwrap_or(80));
-            }
-            // an array domain carries its dimension count (att_field_dimensions
-            // 29) - gbak's write_global_fields order (RDB$DIMENSIONS before
-            // NULL_FLAG / CHARACTER_LENGTH)
-            if let Some(sh) = &c.array {
-                r = r.int(29, sh.dims.len() as i32);
-            }
-            // then, each only when the catalog has it (gbak: `if
-            // (!X.<col>.NULL)`): character length, charset, collation,
-            // precision
-            let text_kind = matches!(c.desc.dtype, dtype::VARYING | dtype::TEXT) || (c.desc.dtype == dtype::ARRAY && text_like);
-            if text_kind {
-                r = r.int(41, cat.and_then(|k| k.char_len).map(|v| v as i32).unwrap_or(dlen));
-            }
-            if let Some(cs) = cat.and_then(|k| k.charset) {
-                r = r.int(42, cs as i32);
-            } else if text_kind || (is_blob && c.desc.sub_type == 1) {
-                r = r.int(42, 0);
-            }
-            if let Some(co) = cat.and_then(|k| k.collation) {
-                r = r.int(43, co as i32);
-            } else if text_kind || (is_blob && c.desc.sub_type == 1) {
-                r = r.int(43, 0);
-            }
-            match cat {
-                Some(k) => {
-                    if let Some(pr) = k.precision {
-                        r = r.int(44, pr as i32);
-                    }
-                }
-                None => {
-                    if !text_kind && !is_blob {
-                        r = r.int(44, 0);
-                    }
-                }
-            }
-            r.text(45, OWNER_NAME).end();
-        }
-    }
-
-    // ... and one per procedure parameter, the same record family
-    let param_cats = read_field_cats(image, page_size);
-    for pr in &procedures {
-        for pp in &pr.params {
-            let dom = param_domains
-                .iter()
-                .find(|(a, b, _)| a == &pr.name && b == &pp.name)
-                .map(|(_, _, d)| d.clone())
-                .unwrap_or_default();
-            log.push(format!("gbak:    writing domain \"PUBLIC\".\"{}\"", dom));
-            let mut r = Rec::new(&mut out, rec::GLOBAL_FIELD)
-                .text(48, "PUBLIC")
-                .text(1, &dom)
-                .int(8, pp.field_type as i32)
-                .int(10, pp.length as i32)
-                .int(9, pp.sub_type as i32)
-                .int(11, pp.scale as i32);
-            // 41 character length, 42 charset, 43 collation, 44 precision -
-            // each only where RDB$FIELDS has it (a CHAR(5) parameter's
-            // record reads `41 5, 42 0, 45 SYSDBA`: no collation, no
-            // precision; a NUMERIC's reads `44 12`)
-            match param_cats.get(&pp.source) {
-                Some(k) => {
-                    if let Some(v) = k.char_len {
-                        r = r.int(41, v as i32);
-                    }
-                    if let Some(v) = k.charset {
-                        r = r.int(42, v as i32);
-                    }
-                    if let Some(v) = k.collation {
-                        r = r.int(43, v as i32);
-                    }
-                    if let Some(v) = k.precision {
-                        r = r.int(44, v as i32);
-                    }
-                }
-                None => {
-                    if matches!(pp.field_type, 14 | 37) {
-                        r = r.int(41, pp.length as i32).int(42, 0);
-                    } else {
-                        r = r.int(44, pp.precision.unwrap_or(0) as i32);
-                    }
-                }
-            }
-            r.text(45, OWNER_NAME).end();
-        }
-    }
-
-    // ... and one per function argument - the argument row's own type
-    // columns are NULL in a real catalog (measured), the domain is the
-    // type, so the invented domain carries the resolved facts
-    for fu in &functions {
-        for a in &fu.args {
-            if a.inline {
-                continue;
-            }
-            let dom = fnarg_domains
-                .iter()
-                .find(|(n, p, _)| n == &fu.name && *p == a.position)
-                .map(|(_, _, d)| d.clone())
-                .unwrap_or_default();
-            log.push(format!("gbak:    writing domain \"PUBLIC\".\"{}\"", dom));
-            let r = Rec::new(&mut out, rec::GLOBAL_FIELD)
-                .text(48, "PUBLIC")
-                .text(1, &dom)
-                .int(8, a.field_type as i32)
-                .int(10, a.length as i32)
-                .int(9, 0)
-                .int(11, a.scale as i32);
-            if a.field_type == 37 || a.field_type == 14 {
-                r.int(41, a.length as i32).int(42, 0).int(43, 0).text(45, OWNER_NAME).end()
-            } else {
-                r.int(44, 0).text(45, OWNER_NAME).end()
-            }
-        }
-    }
-
-    // ... and one per EXPRESSION view column, carrying the
-    // expression's own resolved type
-    for v in &views {
-        for f in &v.fields {
-            if !f.base_field.is_empty() {
-                continue;
-            }
-            log.push(format!("gbak:    writing domain \"PUBLIC\".\"{}\"", f.source));
-            let mut r = Rec::new(&mut out, rec::GLOBAL_FIELD)
-                .text(48, "PUBLIC")
-                .text(1, &f.source)
-                .int(8, f.ftype)
-                .int(10, f.length)
-                .int(9, f.sub_type)
-                .int(11, f.scale);
-            if let Some(cb) = &f.computed_blr {
-                r = r.blob(18, cb);
-            }
-            if f.ftype == 37 || f.ftype == 14 {
-                r.int(41, f.length).int(42, 0).int(43, 0).text(45, OWNER_NAME).end()
-            } else {
-                r.int(44, f.precision.unwrap_or(0) as i32).text(45, OWNER_NAME).end()
-            }
-        }
-    }
+    write_global_fields(&mut out, image, page_size, log)?;
 
     // --- per relation: rec_relation + fields + end -----------------------
     // RDB$FIELD_DIMENSIONS, one record per dimension of each array domain,
@@ -1311,10 +1067,10 @@ pub fn write_backup_verbose(
                     .text(48, "PUBLIC")
                     .text(2, &f.source)
                     .int(13, f.position as i32)
-                    .int(8, f.ftype)
-                    .int(10, f.length)
-                    .int(9, 0)
-                    .int(11, f.scale)
+                    .int(8, f.cat.field_type.unwrap_or(0) as i32)
+                    .int(10, f.cat.length.unwrap_or(0) as i32)
+                    .int(9, f.cat.sub_type.unwrap_or(0) as i32)
+                    .int(11, f.cat.scale.unwrap_or(0) as i32)
                     // att_field_number - what the restore derives the
                     // relation's RDB$FIELD_ID from; without it the field
                     // vector sizes to ZERO and every column vanishes
@@ -1326,6 +1082,14 @@ pub fn write_backup_verbose(
                     &[("RDB$RELATION_NAME", &v.name), ("RDB$FIELD_NAME", &f.name)],
                 ) {
                     Some(d) => r.blob(35, &d),
+                    None => r,
+                };
+                let r = match f.cat.charset {
+                    Some(cs) => r.int(42, cs as i32),
+                    None => r,
+                };
+                let r = match f.collation {
+                    Some(co) => r.int(43, co as i32),
                     None => r,
                 };
                 if f.base_field.is_empty() {
@@ -1408,7 +1172,7 @@ pub fn write_backup_verbose(
             } else {
                 c.desc.scale as i32
             };
-            let (lt, llen, lsub, lscale, ltext) = col_catalog_type(c);
+            let (lt, llen, lsub, lscale) = col_catalog_type(c);
             let _ = att9;
             let is_blob = c.desc.dtype == dtype::BLOB;
             let lsub = if is_blob { lsub } else { c.cat.as_ref().and_then(|k| k.sub_type).map(|v| v as i32).unwrap_or(lsub) };
@@ -1437,12 +1201,15 @@ pub fn write_backup_verbose(
             ) {
                 r = r.blob(35, &d); // att_field_description2
             }
-            let mut r = match c.desc.dtype {
-                dtype::VARYING | dtype::TEXT => r.int(42, 0).int(43, 0),
-                dtype::ARRAY if ltext => r.int(42, 0).int(43, 0),
-                dtype::BLOB if c.desc.sub_type == 1 => r.int(42, 0).int(43, 0),
-                _ => r.int(43, 0),
-            };
+            // the set is the domain's, the collation the column's own - each
+            // only where the catalog has one (gbak's FLD_charset_flag and
+            // FLD_collate_flag)
+            if let Some(cs) = c.cat.as_ref().and_then(|k| k.charset) {
+                r = r.int(42, cs as i32);
+            }
+            if let Some(co) = c.collation {
+                r = r.int(43, co as i32);
+            }
             // a COLUMN-level DEFAULT: its BLR (att_field_default_value 15)
             // and source (att_field_default_source 39)
             if let Some((blr, src)) = &c.col_default {
@@ -1462,6 +1229,9 @@ pub fn write_backup_verbose(
                 for (lo, hi) in &sh.dims {
                     r = r.int(32, *lo).int(33, *hi); // att_field_range_low / _high
                 }
+            }
+            if let Some((g, t)) = &c.identity {
+                r = r.text(46, g).int(47, *t as i32);
             }
             r.end();
         }
@@ -1507,6 +1277,9 @@ pub fn write_backup_verbose(
             // !gbl_sw_meta guard, and the reference bytes carry both
             .int64(3, g.value)
             .int64(3, g.value);
+        if g.system_flag != 0 {
+            r = r.int(7, g.system_flag as i32);
+        }
         if let Some(sc) = &g.sec_class {
             r = r.text(5, sc);
         }
@@ -1640,11 +1413,6 @@ pub fn write_backup_verbose(
                     fu.name
                 ),
             });
-            let dom = fnarg_domains
-                .iter()
-                .find(|(n, p, _)| n == &fu.name && *p == a.position)
-                .map(|(_, _, d)| d.clone())
-                .unwrap_or_default();
             // the zeroed type quintet mirrors the engine's unconditional
             // put_int32 of NULL catalog columns - the domain is the type
             let mut ar = Rec::new(&mut out, rec::FUNCTION_ARG).text(21, "PUBLIC");
@@ -1674,7 +1442,7 @@ pub fn write_backup_verbose(
                 ar = ar.text(11, an);
             }
             if !a.inline {
-                ar = ar.text(22, "PUBLIC").text(12, &dom);
+                ar = ar.text(22, "PUBLIC").text(12, &a.source);
             }
             if let Some((blr, src)) = &a.default {
                 ar = ar.blob(13, blr);
@@ -1687,6 +1455,9 @@ pub fn write_backup_verbose(
             }
             if let Some(am) = a.arg_mech {
                 ar = ar.int(17, am as i32);
+            }
+            if let Some((r, f)) = &a.column {
+                ar = ar.text(18, f).text(23, "PUBLIC").text(19, r);
             }
             ar.end();
         }
@@ -1737,24 +1508,18 @@ pub fn write_backup_verbose(
                 "gbak:writing parameter \"{}\" for stored procedure",
                 pp.name
             ));
-            let dom = param_domains
-                .iter()
-                .find(|(a, b, _)| a == &pr.name && b == &pp.name)
-                .map(|(_, _, d)| d.clone())
-                .unwrap_or_default();
             let mut r = Rec::new(&mut out, rec::PROCEDURE_PRM)
                 .text(1, &pp.name)
                 .int(2, pp.number)
                 .int(3, pp.ptype)
                 .text(14, "PUBLIC")
-                .text(4, &dom);
+                .text(4, &pp.source);
             if let Some((blr, src)) = &pp.default {
                 r = r.blob(7, blr);
                 if !src.is_empty() {
                     r = r.blob(8, src);
                 }
             }
-            r = r.int(11, 0);
             if let Some(d) = catalog_description(
                 image,
                 page_size,
@@ -1762,6 +1527,15 @@ pub fn write_backup_verbose(
                 &[("RDB$PROCEDURE_NAME", &pr.name), ("RDB$PARAMETER_NAME", &pp.name)],
             ) {
                 r = r.blob(6, &d); // att_procedureprm_description2
+            }
+            if let Some(nf) = pp.null_flag {
+                r = r.int(10, nf as i32);
+            }
+            if let Some(m) = pp.mech {
+                r = r.int(11, m as i32);
+            }
+            if let Some((rel, f)) = &pp.column {
+                r = r.text(12, f).text(15, "PUBLIC").text(13, rel);
             }
             r.end();
         }
@@ -2611,6 +2385,8 @@ struct UGen {
     increment: i32,
     sec_class: Option<String>,
     owner: Option<String>,
+    /// RDB$SYSTEM_FLAG: 6 for the generator of an IDENTITY column
+    system_flag: i64,
 }
 
 /// One RDB$TRIGGERS row as the backup carries it - the CONSTRAINT
@@ -2701,20 +2477,14 @@ struct UView {
 struct UViewField {
     name: String,
     position: i64,
-    /// empty for an EXPRESSION column (no base - the measured record
-    /// carries computed_flag 1 and NO att 3)
+    /// empty for an EXPRESSION column
     base_field: String,
     view_context: i64,
-    /// the writer-invented domain: the BASE column's for a plain view
-    /// field, a fresh one carrying the EXPRESSION's own type otherwise
+    /// RDB$FIELD_SOURCE and that row's type
     source: String,
-    ftype: i32,
-    length: i32,
-    scale: i32,
-    sub_type: i32,
-    /// the expression's BLR off the domain (expression columns only)
-    computed_blr: Option<Vec<u8>>,
-    precision: Option<i64>,
+    cat: FieldCat,
+    /// the field's own RDB$COLLATION_ID
+    collation: Option<i64>,
 }
 
 fn read_views(
@@ -2739,6 +2509,7 @@ fn read_views(
         }
         _ => None,
     };
+    let cats = read_field_cats(image, page_size);
     // contexts, per view
     let vctx: Vec<(String, String, i64, String)> =
         sys_rows(image, page_size, "RDB$VIEW_RELATIONS")
@@ -2796,75 +2567,29 @@ fn read_views(
             }
             let Some(fname) = text_opt(fr, fat("RDB$FIELD_NAME")) else { continue };
             let base = text_opt(fr, fat("RDB$BASE_FIELD")).unwrap_or_default();
-            if base.is_empty() {
-                // an EXPRESSION column: no base - its type AND its
-                // expression live on its OWN RDB$n domain (measured;
-                // A*2 promotes to BIGINT on the domain, and the
-                // expression itself is the domain's COMPUTED_BLR,
-                // subtype 2 - without it the engine answers "cannot
-                // access column" to the restored view)
-                let src = text_opt(fr, fat("RDB$FIELD_SOURCE")).unwrap_or_default();
-                let f = field_type_of(image, page_size, &src).ok_or_else(|| {
-                    Refused(format!(
-                        "view {}: expression column {}: its domain {} is unreadable",
-                        vname, fname, src
-                    ))
-                })?;
-                if f.0 == 261 {
-                    return Err(Refused(format!(
-                        "view {}: a BLOB-typed expression column is outside this backup's surface",
-                        vname
-                    )));
-                }
-                let (computed_blr, precision) =
-                    domain_computed_of(image, page_size, &src);
-                let computed_blr = Some(computed_blr.ok_or_else(|| {
-                    Refused(format!(
-                        "view {}: expression column {}: its domain {} carries no expression",
-                        vname, fname, src
-                    ))
-                })?);
-                fields.push(UViewField {
-                    name: fname,
-                    position: fint(fr, fat("RDB$FIELD_POSITION")),
-                    base_field: String::new(),
-                    view_context: 0,
-                    source: String::new(), // minted by the caller
-                    ftype: f.0 as i32,
-                    length: f.1 as i32,
-                    scale: f.2 as i32,
-                    sub_type: f.3 as i32,
-                    computed_blr,
-                    precision,
-                });
-                continue;
+            // the column's type is its domain's - the base column's own, or
+            // the RDB$n row that also holds an EXPRESSION column's BLR
+            let source = text_opt(fr, fat("RDB$FIELD_SOURCE")).unwrap_or_default();
+            let cat = cats.get(&source).ok_or_else(|| {
+                Refused(format!("view {}: column {}: its domain {} is unreadable", vname, fname, source))
+            })?;
+            if base.is_empty() && cat.computed.is_none() {
+                return Err(Refused(format!(
+                    "view {}: expression column {}: its domain {} carries no expression",
+                    vname, fname, source
+                )));
             }
-            let ctx = fint(fr, fat("RDB$VIEW_CONTEXT"));
-            // the BASE column, through the context's relation
-            let base_rel = contexts
-                .iter()
-                .find(|(_, c, _)| *c == ctx)
-                .map(|(r, ..)| r.clone())
-                .ok_or_else(|| Refused(format!("view {}: context {} unknown", vname, ctx)))?;
-            let bc = rel_cols
-                .iter()
-                .find(|(_, n, _)| n == &base_rel)
-                .and_then(|(_, _, cols)| cols.iter().find(|c| c.name == base))
-                .ok_or_else(|| {
-                    Refused(format!("view {}: base column {}.{} not carried", vname, base_rel, base))
-                })?;
             fields.push(UViewField {
                 name: fname,
                 position: fint(fr, fat("RDB$FIELD_POSITION")),
+                view_context: if base.is_empty() { 0 } else { fint(fr, fat("RDB$VIEW_CONTEXT")) },
                 base_field: base,
-                view_context: ctx,
-                source: bc.source.clone(),
-                ftype: rdb_field_type(&bc.desc).unwrap_or(8),
-                length: bc.desc.length as i32,
-                scale: bc.desc.scale as i32,
-                sub_type: bc.desc.sub_type as i32,
-                computed_blr: None,
-                precision: None,
+                source,
+                cat: cat.clone(),
+                collation: match fat("RDB$COLLATION_ID").and_then(|i| fr.values.get(i)) {
+                    Some(fire_crab_ods::format::Value::Int(v)) => Some(*v),
+                    _ => None,
+                },
             });
         }
         fields.sort_by_key(|f| f.position);
@@ -2896,16 +2621,13 @@ struct UProcParam {
     number: i32,
     /// 0 = input, 1 = output
     ptype: i32,
-    /// the param's type, read off its RDB$FIELDS row
-    field_type: i64,
-    length: i64,
-    scale: i64,
-    sub_type: i64,
-    /// RDB$FIELD_PRECISION of the parameter's domain (None where NULL)
-    precision: Option<i64>,
-    /// RDB$FIELD_SOURCE as stored - the catalog row the parameter's
-    /// attributes come from (the WRITTEN domain name is renumbered)
+    /// RDB$FIELD_SOURCE: the domain its type lives under
     source: String,
+    null_flag: Option<i64>,
+    /// RDB$PARAMETER_MECHANISM: 1 for TYPE OF
+    mech: Option<i64>,
+    /// the (relation, column) TYPE OF COLUMN names
+    column: Option<(String, String)>,
     /// DEFAULT: (value BLR, NUL-terminated `= 7` source) - dropping it
     /// silently would change every argument-less call after a restore
     default: Option<(Vec<u8>, Vec<u8>)>,
@@ -2948,6 +2670,10 @@ struct UFnArg {
     mech: Option<i64>,
     /// a LEGACY arg: the type facts live INLINE on the row, no domain
     inline: bool,
+    /// RDB$FIELD_SOURCE: the domain that types a SQL argument
+    source: String,
+    /// the (relation, column) TYPE OF COLUMN names
+    column: Option<(String, String)>,
     precision: Option<i64>,
     field_type: i64,
     length: i64,
@@ -3051,14 +2777,6 @@ fn read_functions(
                     false,
                 )
             };
-            // a BLOB-typed argument would need quad plumbing the minted
-            // domains do not speak yet - refuse, typed
-            if f.0 == 261 {
-                return Err(Refused(format!(
-                    "function {}: a BLOB-typed argument is outside this backup's surface",
-                    fn_name
-                )));
-            }
             out.push(UFnArg {
                 position: aint(r, aat("RDB$ARGUMENT_POSITION")).unwrap_or(0),
                 name: text_opt(r, aat("RDB$ARGUMENT_NAME")),
@@ -3067,6 +2785,8 @@ fn read_functions(
                 mech: aint(r, aat("RDB$MECHANISM")),
                 inline,
                 precision: aint(r, aat("RDB$FIELD_PRECISION")),
+                source: src,
+                column: text_opt(r, aat("RDB$RELATION_NAME")).zip(text_opt(r, aat("RDB$FIELD_NAME"))),
                 field_type: f.0,
                 length: f.1,
                 scale: f.2,
@@ -3194,19 +2914,14 @@ fn read_procedures(
             let default = blob_of(pat("RDB$DEFAULT_VALUE"), false)
                 .map(|b| (b, blob_of(pat("RDB$DEFAULT_SOURCE"), true).unwrap_or_default()));
             let src = text_opt(r, pat("RDB$FIELD_SOURCE")).unwrap_or_default();
-            let f = field_type_of(image, page_size, &src).ok_or_else(|| {
-                Refused(format!("parameter {}: its domain {} is unreadable", name, src))
-            })?;
             out.push(UProcParam {
                 name,
                 number: pint(r, pat("RDB$PARAMETER_NUMBER")).unwrap_or(0) as i32,
                 ptype: pint(r, pat("RDB$PARAMETER_TYPE")).unwrap_or(0) as i32,
-                field_type: f.0,
-                length: f.1,
-                scale: f.2,
-                sub_type: f.3,
-                precision: read_field_cats(image, page_size).get(&src).and_then(|k| k.precision),
                 source: src.clone(),
+                null_flag: pint(r, pat("RDB$NULL_FLAG")),
+                mech: pint(r, pat("RDB$PARAMETER_MECHANISM")),
+                column: text_opt(r, pat("RDB$RELATION_NAME")).zip(text_opt(r, pat("RDB$FIELD_NAME"))),
                 default,
             });
         }
@@ -3247,130 +2962,95 @@ fn read_procedures(
     Ok(out)
 }
 
-/// A user-NAMED domain off RDB$FIELDS: name, type facts, NOT NULL,
-/// and its COMMENT. Domain DEFAULTs, CHECKs, computed expressions and
-/// array dimensions refuse typed - each changes what the domain MEANS
-/// beyond its type.
-struct UNamedDomain {
-    name: String,
-    field_type: i64,
-    length: i64,
-    scale: i64,
-    sub_type: i64,
-    precision: Option<i64>,
-    char_len: Option<i64>,
-    not_null: bool,
-    desc: Option<Vec<u8>>,
-    /// DEFAULT: (value BLR, NUL-terminated source text)
-    default: Option<(Vec<u8>, Vec<u8>)>,
-    /// CHECK: (validation BLR, NUL-terminated source text)
-    check: Option<(Vec<u8>, Vec<u8>)>,
-}
-
-fn read_named_domains(
+/// Every RDB$FIELDS row that is not a system one, in the table's own row
+/// order and attribute by attribute (gbak's `write_global_fields`: `FOR X IN
+/// RDB$FIELDS WITH X.RDB$SYSTEM_FLAG NE 1`). A domain is named here, or the
+/// engine named it for a column, a parameter, an argument or a view's
+/// expression: the record is the same, and so is the name the rest of the
+/// file binds to. The type is never read off a descriptor - a character set,
+/// a collation or a segment length the catalog has is one the file has.
+fn write_global_fields(
+    out: &mut Vec<u8>,
     image: &fire_crab_ods::Image,
     page_size: usize,
-) -> Result<Vec<UNamedDomain>, Refused> {
-    let Some((cols, rows)) = sys_rows(image, page_size, "RDB$FIELDS") else {
-        return Ok(Vec::new());
-    };
+    log: &mut Vec<String>,
+) -> Result<(), Refused> {
+    use fire_crab_ods::format::Value;
+    let Some((cols, rows)) = sys_rows(image, page_size, "RDB$FIELDS") else { return Ok(()) };
     let frel = fire_crab_ods::resolve_relation(image, page_size, "RDB$FIELDS")
         .ok_or_else(|| Refused("no RDB$FIELDS relation".into()))?;
-    let at = |n: &str| cols.iter().find(|(c, _)| c.eq_ignore_ascii_case(n)).map(|(_, i)| *i);
-    let int = |r: &fire_crab_ods::tra::VisibleRow, i: Option<usize>| match i
-        .and_then(|i| r.values.get(i))
-    {
-        Some(fire_crab_ods::format::Value::Int(n)) => Some(*n),
-        _ => None,
-    };
-    let has_blob = |r: &fire_crab_ods::tra::VisibleRow, i: Option<usize>| {
-        matches!(
-            i.and_then(|i| r.values.get(i)),
-            Some(fire_crab_ods::format::Value::Blob(..))
-        )
-    };
-    let mut out = Vec::new();
     for r in &rows {
-        if matches!(int(r, at("RDB$SYSTEM_FLAG")), Some(f) if f != 0) {
+        let at = |n: &str| {
+            cols.iter()
+                .find(|(c, _)| c.eq_ignore_ascii_case(n))
+                .and_then(|(_, i)| r.values.get(*i))
+        };
+        let int = |n: &str| match at(n) {
+            Some(Value::Int(v)) => Some(*v as i32),
+            _ => None,
+        };
+        let text = |n: &str| match at(n) {
+            Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+            _ => None,
+        };
+        if int("RDB$SYSTEM_FLAG").is_none_or(|f| f == 1) {
             continue;
         }
-        let Some(name) = text_opt(r, at("RDB$FIELD_NAME")) else { continue };
-        if name.starts_with("RDB$") || name.starts_with("SEC$") || name.starts_with("MON$") {
-            continue;
-        }
-        for (col, what) in [
-            ("RDB$COMPUTED_BLR", "a COMPUTED expression"),
-            ("RDB$MISSING_VALUE", "a MISSING value"),
+        let Some(name) = text("RDB$FIELD_NAME") else { continue };
+        log.push(format!("gbak:    writing domain \"PUBLIC\".\"{}\"", name));
+        let blob = |r: Rec<'_>, n: &str, att: u8, source: bool| -> Result<(), Refused> {
+            let Some(Value::Blob(_, num)) = at(n) else { return Ok(()) };
+            let mut d = fire_crab_blb::read_blob_content(image, page_size, frel, *num)
+                .ok_or_else(|| Refused(format!("domain {}: its {} is unreadable", name, n)))?;
+            if source {
+                d.push(0);
+            }
+            let _ = r.blob(att, &d);
+            Ok(())
+        };
+        out.push(rec::GLOBAL_FIELD);
+        let put = |out: &mut Vec<u8>, att: u8, v: Option<i32>| {
+            if let Some(v) = v {
+                let _ = Rec { out }.int(att, v);
+            }
+        };
+        let set = |v: Option<i32>| v.filter(|v| *v != 0);
+        let _ = Rec { out }.text(48, "PUBLIC").text(1, &name);
+        // type, length, sub type and scale ride whether NULL or not
+        put(out, 8, Some(int("RDB$FIELD_TYPE").unwrap_or(0)));
+        put(out, 10, Some(int("RDB$FIELD_LENGTH").unwrap_or(0)));
+        put(out, 9, Some(int("RDB$FIELD_SUB_TYPE").unwrap_or(0)));
+        put(out, 11, Some(int("RDB$FIELD_SCALE").unwrap_or(0)));
+        for (col, att, source) in [
+            ("RDB$DEFAULT_VALUE", 15, false),
+            ("RDB$VALIDATION_BLR", 20, false),
+            ("RDB$VALIDATION_SOURCE", 36, true),
+            ("RDB$COMPUTED_BLR", 18, false),
+            ("RDB$COMPUTED_SOURCE", 37, true),
         ] {
-            if has_blob(r, at(col)) {
-                return Err(Refused(format!(
-                    "domain {}: {} is outside this backup's surface",
-                    name, what
-                )));
-            }
+            blob(Rec { out }, col, att, source)?;
         }
-        if int(r, at("RDB$DIMENSIONS")).unwrap_or(0) != 0 {
-            return Err(Refused(format!(
-                "domain {}: array dimensions are outside this backup's surface",
-                name
-            )));
+        put(out, 12, set(int("RDB$SEGMENT_LENGTH")));
+        put(out, 24, set(int("RDB$SYSTEM_FLAG")));
+        blob(Rec { out }, "RDB$DESCRIPTION", 35, true)?;
+        put(out, 29, set(int("RDB$DIMENSIONS")));
+        put(out, 38, int("RDB$NULL_FLAG"));
+        put(out, 41, int("RDB$CHARACTER_LENGTH"));
+        blob(Rec { out }, "RDB$DEFAULT_SOURCE", 39, true)?;
+        put(out, 42, int("RDB$CHARACTER_SET_ID"));
+        put(out, 43, int("RDB$COLLATION_ID"));
+        put(out, 44, int("RDB$FIELD_PRECISION"));
+        // without its class a domain is one the engine's restore grants
+        // USAGE on to PUBLIC in "adding missing privileges"
+        if let Some(c) = text("RDB$SECURITY_CLASS") {
+            let _ = Rec { out }.text(25, &c);
         }
-        let ft = int(r, at("RDB$FIELD_TYPE")).unwrap_or(0);
-        if !matches!(ft, 7 | 8 | 16 | 14 | 37) {
-            return Err(Refused(format!(
-                "domain {}: field type {} is outside this backup's surface",
-                name, ft
-            )));
+        if let Some(o) = text("RDB$OWNER_NAME") {
+            let _ = Rec { out }.text(45, &o);
         }
-        let desc = match at("RDB$DESCRIPTION").and_then(|i| r.values.get(i)) {
-            Some(fire_crab_ods::format::Value::Blob(_, num)) => {
-                fire_crab_blb::read_blob_content(image, page_size, frel, *num).map(|mut d| {
-                    d.push(0);
-                    d
-                })
-            }
-            _ => None,
-        };
-        let blob_of = |col: &str, nul: bool| -> Option<Vec<u8>> {
-            match at(col).and_then(|i| r.values.get(i)) {
-                Some(fire_crab_ods::format::Value::Blob(_, num)) => {
-                    fire_crab_blb::read_blob_content(image, page_size, frel, *num).map(|mut d| {
-                        if nul {
-                            d.push(0);
-                        }
-                        d
-                    })
-                }
-                _ => None,
-            }
-        };
-        // a DEFAULT or CHECK rides whole: the engine's own BLR verbatim
-        // beside its source text - nothing recompiles
-        let default = match (blob_of("RDB$DEFAULT_VALUE", false), blob_of("RDB$DEFAULT_SOURCE", true)) {
-            (Some(b), Some(src)) => Some((b, src)),
-            (Some(b), None) => Some((b, Vec::new())),
-            _ => None,
-        };
-        let check = match (blob_of("RDB$VALIDATION_BLR", false), blob_of("RDB$VALIDATION_SOURCE", true)) {
-            (Some(b), Some(src)) => Some((b, src)),
-            (Some(b), None) => Some((b, Vec::new())),
-            _ => None,
-        };
-        out.push(UNamedDomain {
-            field_type: ft,
-            length: int(r, at("RDB$FIELD_LENGTH")).unwrap_or(0),
-            scale: int(r, at("RDB$FIELD_SCALE")).unwrap_or(0),
-            sub_type: int(r, at("RDB$FIELD_SUB_TYPE")).unwrap_or(0),
-            precision: int(r, at("RDB$FIELD_PRECISION")),
-            char_len: int(r, at("RDB$CHARACTER_LENGTH")),
-            not_null: int(r, at("RDB$NULL_FLAG")).unwrap_or(0) != 0,
-            desc,
-            default,
-            check,
-            name,
-        });
+        Rec { out }.end();
     }
-    Ok(out)
+    Ok(())
 }
 
 /// A column's ORIGINAL RDB$FIELD_SOURCE off RDB$RELATION_FIELDS - the
@@ -3807,7 +3487,7 @@ fn read_generators(
     let mut out = Vec::new();
     for r in &rows {
         if matches!(flag_at.and_then(|i| r.values.get(i)),
-            Some(fire_crab_ods::format::Value::Int(n)) if *n != 0)
+            Some(fire_crab_ods::format::Value::Int(n)) if *n == 1)
         {
             continue;
         }
@@ -3821,6 +3501,7 @@ fn read_generators(
             increment: int(r, inc_at).unwrap_or(1) as i32,
             sec_class: text_opt(r, sec_at),
             owner: text_opt(r, own_at),
+            system_flag: int(r, flag_at).unwrap_or(0),
         });
     }
     // the reference file carries them in creation order, which is the
@@ -3916,7 +3597,8 @@ mod tests {
                 field_id: 1,
                 bitmap_bit: 0,
                 source: "RDB$1".into(),
-                named_domain: false,
+                collation: None,
+                identity: None,
                 position: 0,
                 desc: Descriptor { dtype: dtype::LONG, scale: 0, length: 4, sub_type: 0, flags: 0, offset: 4 },
                 not_null: false,
@@ -3931,7 +3613,8 @@ mod tests {
                 field_id: 2,
                 bitmap_bit: 1,
                 source: "RDB$2".into(),
-                named_domain: false,
+                collation: None,
+                identity: None,
                 position: 1,
                 desc: Descriptor { dtype: dtype::VARYING, scale: 0, length: 10, sub_type: 0, flags: 0, offset: 8 },
                 not_null: false,
@@ -4022,6 +3705,10 @@ pub struct RCol {
     pub source: String,
     /// att 29 - an ARRAY column's dimension count (0 for a scalar)
     pub dims: i32,
+    /// att 43 - the column's own collation, absent for a domain's
+    pub collation: Option<i64>,
+    /// att 46 / 47 - an IDENTITY column's generator and its type
+    pub identity: Option<(String, i64)>,
     /// att 23 - a COMPUTED BY column (its expression rides on the source
     /// global field)
     pub computed: bool,
@@ -4048,6 +3735,8 @@ pub struct RDomainFacts {
     pub segment_length: Option<i64>,
     /// att 29
     pub dims: i64,
+    /// att 24 (0 where absent)
+    pub system_flag: i64,
     /// att 18 (BLR) + att 37 (NUL-terminated source) of a COMPUTED BY
     pub computed: Option<(Vec<u8>, Vec<u8>)>,
 }
@@ -4101,8 +3790,8 @@ pub struct RTable {
     /// relation a view, restored through the catalog rather than pages
     pub view_blr: Option<Vec<u8>>,
     pub view_source: Option<Vec<u8>>,
-    /// (name, source domain, base field, context, position)
-    pub view_fields: Vec<(String, String, String, i64, i64, bool)>,
+    /// (name, source domain, base field, context, position, collation)
+    pub view_fields: Vec<(String, String, String, i64, i64, Option<i64>)>,
     /// (base relation, context id, context name)
     pub view_contexts: Vec<(String, i64, String)>,
 }
@@ -4269,6 +3958,7 @@ pub struct RProcParam {
     pub ptype: i32,
     /// the domain (RDB$n) its type lives under
     pub source: String,
+    pub decl: RDecl,
 }
 
 /// One carried trigger row (a CHECK's or a referential action's).
@@ -4292,7 +3982,19 @@ pub struct RFunc {
     pub args: Vec<RFnArg>,
 }
 
+/// How a parameter's type was declared, beside the domain that holds it.
+#[derive(Clone, Debug, Default)]
+pub struct RDecl {
+    /// TYPE OF / TYPE OF COLUMN: RDB$PARAMETER_MECHANISM (an argument's
+    /// RDB$ARGUMENT_MECHANISM) 1
+    pub type_of: bool,
+    /// the column TYPE OF COLUMN names
+    pub column: Option<(String, String)>,
+    pub not_null: bool,
+}
+
 pub struct RFnArg {
+    pub decl: RDecl,
     pub position: i64,
     pub name: Option<String>,
     /// empty for a LEGACY arg - its type rides inline below
@@ -4325,6 +4027,8 @@ pub struct RTrigger {
 
 /// One restored sequence.
 pub struct RGen {
+    /// att 7: 6 for an IDENTITY column's generator
+    pub system_flag: i64,
     pub name: String,
     pub value: i64,
     pub init: Option<i64>,
@@ -4477,12 +4181,22 @@ fn xdr_decode(xdr: &[u8], cols: &[RCol]) -> Result<Vec<RVal>, Refused> {
                 v.extend_from_slice(&t.to_le_bytes());
                 RVal::Raw(v)
             }
+            28 | 29 => {
+                let n = if c.field_type == 28 { 4 } else { 8 };
+                let b = take(&mut at, n + 4)?;
+                let mut v = Vec::with_capacity(n + 2);
+                for w in b[..n].chunks(4) {
+                    v.extend(w.iter().rev());
+                }
+                v.extend([b[n + 3], b[n + 2]]);
+                RVal::Raw(v)
+            }
             23 => {
                 let b = take(&mut at, 4)?;
                 RVal::Raw(vec![b[0]])
             }
-            26 => {
-                let b = take(&mut at, 16)?;
+            24 | 25 | 26 => {
+                let b = take(&mut at, if c.field_type == 24 { 8 } else { 16 })?;
                 let mut v = Vec::with_capacity(16);
                 for w in b.chunks(4).rev() {
                     v.extend_from_slice(&u32::from_be_bytes(w.try_into().unwrap()).to_le_bytes());
@@ -4826,6 +4540,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                         collation: att(&atts, 43).map(|a| a.int()),
                         segment_length: att(&atts, 12).map(|a| a.int()),
                         dims: att(&atts, 29).map(|a| a.int()).unwrap_or(0),
+                        system_flag: att(&atts, 24).map(|a| a.int()).unwrap_or(0),
                         computed: computed.clone().map(|b| (b, computed_src.clone().unwrap_or_default())),
                     });
                     out.domain_types.push((
@@ -4960,6 +4675,8 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                 let mut null_flag = false;
                 let mut mech = 0i64;
                 let mut it = (0i64, 0i64, 0i64, 0i64, 0i64);
+                let mut column = (String::new(), String::new());
+                let mut arg_mech = 0i64;
                 let mut def_blr: Option<Vec<u8>> = None;
                 let mut def_src: Option<Vec<u8>> = None;
                 loop {
@@ -5012,7 +4729,11 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                         6 => it.2 = as_int(&data),
                         7 => it.3 = as_int(&data),
                         9 => it.4 = as_int(&data),
-                        8 | 10 | 15 | 17 | 21 | 22 => {}
+                        // TYPE OF COLUMN names its column beside the domain
+                        18 => column.1 = String::from_utf8_lossy(&data).into_owned(),
+                        19 => column.0 = String::from_utf8_lossy(&data).into_owned(),
+                        17 => arg_mech = as_int(&data),
+                        8 | 10 | 15 | 21 | 22 | 23 => {}
                         other => {
                             return Err(Refused(format!(
                                 "function {}: argument attribute {} is outside this restore's surface",
@@ -5041,6 +4762,11 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                     mech,
                     null_flag,
                     default,
+                    decl: RDecl {
+                        type_of: arg_mech == 1,
+                        column: (!column.0.is_empty()).then_some(column),
+                        not_null: null_flag,
+                    },
                 });
             }
             rec::FUNCTION_END => {}
@@ -5196,6 +4922,14 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                     number: att(&atts, 2).map(|a| a.int()).unwrap_or(0) as i32,
                     ptype: att(&atts, 3).map(|a| a.int()).unwrap_or(0) as i32,
                     source: att(&atts, 4).map(|a| a.text()).unwrap_or_default(),
+                    decl: RDecl {
+                        type_of: att(&atts, 11).map(|a| a.int()) == Some(1),
+                        column: match (att(&atts, 13), att(&atts, 12)) {
+                            (Some(r), Some(f)) => Some((r.text(), f.text())),
+                            _ => None,
+                        },
+                        not_null: att(&atts, 10).map(|a| a.int()) == Some(1),
+                    },
                 });
             }
             rec::TRIGGER => {
@@ -5469,6 +5203,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                     ));
                 }
                 out.generators.push(RGen {
+                    system_flag: att(&atts, 7).map(|a| a.int()).unwrap_or(0),
                     value: att(&atts, 3).map(|a| a.int()).unwrap_or(0),
                     init: att(&atts, 8).map(|a| a.int()),
                     increment: att(&atts, 9).map(|a| a.int()).unwrap_or(1),
@@ -5611,7 +5346,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                 let ftype = att(&atts, 8)
                     .map(|a| a.int() as i32)
                     .ok_or_else(|| Refused("a field with no type".into()))?;
-                if !matches!(ftype, 7 | 8 | 9 | 10 | 12 | 13 | 14 | 16 | 23 | 26 | 27 | 35 | 37 | 261) {
+                if !matches!(ftype, 7 | 8 | 9 | 10 | 12 | 13 | 14 | 16 | 23..=29 | 35 | 37 | 261) {
                     return Err(Refused(format!(
                         "field type {} is outside this restore's surface",
                         ftype
@@ -5640,7 +5375,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                         att(&atts, 3).map(|a| a.text()).unwrap_or_default(),
                         att(&atts, 4).map(|a| a.int()).unwrap_or(1),
                         att(&atts, 13).map(|a| a.int()).unwrap_or(0),
-                        att(&atts, 23).map(|a| a.int()).unwrap_or(0) != 0,
+                        att(&atts, 43).map(|a| a.int()),
                     ));
                     continue;
                 }
@@ -5669,6 +5404,8 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                         .filter(|d| !d.starts_with("RDB$")),
                     source: att(&atts, 2).map(|a| a.text()).unwrap_or_default(),
                     dims: att(&atts, 29).map(|a| a.int() as i32).unwrap_or(0),
+                    collation: att(&atts, 43).map(|a| a.int()),
+                    identity: att(&atts, 46).map(|g| (g.text(), att(&atts, 47).map(|a| a.int()).unwrap_or(0))),
                     computed: att(&atts, 23).map(|a| a.int() != 0).unwrap_or(false),
                     default: blobs.iter().find(|(tg, _)| *tg == 15).map(|(_, blr)| {
                         (
