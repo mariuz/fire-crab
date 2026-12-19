@@ -24,6 +24,7 @@ tests.bugs.core_0148_test::test_1
 tests.bugs.core_0152_test::test_1
 tests.bugs.core_0198_test::test_1
 tests.bugs.core_0200_test::test_1
+tests.bugs.core_0209_test::test_1
 tests.bugs.core_0210_test::test_1
 tests.bugs.core_0336_test::test_1
 tests.bugs.core_0337_test::test_1
@@ -56,6 +57,7 @@ tests.bugs.core_1005_test::test_1
 tests.bugs.core_1018_test::test_3
 tests.bugs.core_1019_test::test_1
 tests.bugs.core_1040_test::test_1
+tests.bugs.core_1055_test::test_1
 tests.bugs.core_1078_test::test_1
 tests.bugs.core_1083_test::test_1
 tests.bugs.core_1089_test::test_1
@@ -83,6 +85,7 @@ tests.bugs.core_1286_test::test_1
 tests.bugs.core_1292_test::test_1
 tests.bugs.core_1312_test::test_1
 tests.bugs.core_1315_test::test_1
+tests.bugs.core_1316_test::test_1
 tests.bugs.core_1329_test::test_1
 tests.bugs.core_1338_test::test_1
 tests.bugs.core_1343_test::test_1
@@ -111,6 +114,7 @@ tests.bugs.core_1555_test::test_1
 tests.bugs.core_1559_test::test_1
 tests.bugs.core_1560_test::test_1
 tests.bugs.core_1582_test::test_1
+tests.bugs.core_1620_test::test_1
 tests.bugs.core_1640_test::test_1
 tests.bugs.core_1656_test::test_1
 tests.bugs.core_1677_test::test_1
@@ -149,6 +153,7 @@ tests.bugs.core_2233_test::test_1
 tests.bugs.core_2238_test::test_1
 tests.bugs.core_2251_test::test_1
 tests.bugs.core_2255_test::test_1
+tests.bugs.core_2257_test::test_1
 tests.bugs.core_2258_test::test_1
 tests.bugs.core_2265_test::test_1
 tests.bugs.core_2268_test::test_1
@@ -182,6 +187,7 @@ tests.bugs.core_2612_test::test_1
 tests.bugs.core_2615_test::test_1
 tests.bugs.core_2651_test::test_1
 tests.bugs.core_2660_test::test_1
+tests.bugs.core_2697_test::test_1
 tests.bugs.core_2712_test::test_1
 tests.bugs.core_2720_test::test_1
 tests.bugs.core_2721_test::test_1
@@ -250,6 +256,7 @@ tests.bugs.core_3549_test::test_1
 tests.bugs.core_3557_test::test_1
 tests.bugs.core_3569_test::test_1
 tests.bugs.core_3579_test::test_1
+tests.bugs.core_3594_test::test_1
 tests.bugs.core_3611_test::test_1
 tests.bugs.core_3614_test::test_1
 tests.bugs.core_3617_test::test_1
@@ -259,6 +266,7 @@ tests.bugs.core_3675_test::test_1
 tests.bugs.core_3690_dialect_3_test::test_1
 tests.bugs.core_3692_test::test_1
 tests.bugs.core_3732_test::test_1
+tests.bugs.core_3733_test::test_1
 tests.bugs.core_3735_test::test_1
 tests.bugs.core_3740_test::test_1
 tests.bugs.core_3761_test::test_1
@@ -278,6 +286,7 @@ tests.bugs.core_3992_test::test_1
 tests.bugs.core_3998_test::test_1
 tests.bugs.core_4006_test::test_1
 tests.bugs.core_4067_test::test_1
+tests.bugs.core_4068_test::test_1
 tests.bugs.core_4073_test::test_1
 tests.bugs.core_4083_test::test_1
 tests.bugs.core_4084_test::test_1
@@ -294,6 +303,7 @@ tests.bugs.core_4142_test::test_1
 tests.bugs.core_4144_test::test_1
 tests.bugs.core_4149_test::test_1
 tests.bugs.core_4158_test::test_1
+tests.bugs.core_4160_test::test_1
 tests.bugs.core_4164_test::test_1
 tests.bugs.core_4173_test::test_1
 tests.bugs.core_4184_test::test_1
@@ -304,6 +314,7 @@ tests.bugs.core_4212_test::test_1
 tests.bugs.core_4214_test::test_1
 tests.bugs.core_4227_test::test_1
 tests.bugs.core_4244_test::test_1
+tests.bugs.core_4252_test::test_1
 tests.bugs.core_4258_test::test_1
 tests.bugs.core_4262_test::test_1
 tests.bugs.core_4269_test::test_1
@@ -315,6 +326,7 @@ tests.bugs.core_4350_test::test_2
 tests.bugs.core_4354_test::test_1
 tests.bugs.core_4366_test::test_1
 tests.bugs.core_4369_test::test_2
+tests.bugs.core_4381_test::test_1
 tests.bugs.core_4398_test::test_1
 tests.bugs.core_4415_test::test_1
 tests.bugs.core_4417_test::test_1
@@ -393,6 +405,7 @@ tests.bugs.core_5364_test::test_1
 tests.bugs.core_5367_test::test_1
 tests.bugs.core_5381_test::test_1
 tests.bugs.core_5392_test::test_1
+tests.bugs.core_5395_test::test_1
 tests.bugs.core_5408_test::test_1
 tests.bugs.core_5414_test::test_1
 tests.bugs.core_5423_test::test_1
@@ -504,7 +517,9 @@ tests.bugs.gh_5082_test::test_1
 tests.bugs.gh_5173_test::test_1
 tests.bugs.gh_5749_test::test_1
 tests.bugs.gh_5959_test::test_1
+tests.bugs.gh_6732_test::test_1
 tests.bugs.gh_6786_test::test_1
+tests.bugs.gh_6801_test::test_1
 tests.bugs.gh_6816_test::test_1
 tests.bugs.gh_6817_test::test_1
 tests.bugs.gh_6825_test::test_1
@@ -537,6 +552,7 @@ tests.bugs.gh_7288_test::test_1
 tests.bugs.gh_7446_check_regression_test::test_1
 tests.bugs.gh_7461_test::test_1
 tests.bugs.gh_7464_test::test_1
+tests.bugs.gh_7474_test::test_1
 tests.bugs.gh_7476_test::test_1
 tests.bugs.gh_7482_test::test_1
 tests.bugs.gh_7488_test::test_1
@@ -561,6 +577,7 @@ tests.bugs.gh_7903_test::test_1
 tests.bugs.gh_7908_test::test_1
 tests.bugs.gh_7916_test::test_1
 tests.bugs.gh_7937_test::test_1
+tests.bugs.gh_7962_test::test_1
 tests.bugs.gh_7976_test::test_1
 tests.bugs.gh_7992_test::test_1
 tests.bugs.gh_7993_test::test_1
@@ -581,6 +598,7 @@ tests.bugs.gh_8185_test::test_1
 tests.bugs.gh_8211_test::test_1
 tests.bugs.gh_8278_test::test_1
 tests.bugs.gh_8304_test::test_1
+tests.bugs.gh_8309_test::test_1
 tests.bugs.gh_8310_test::test_1
 tests.bugs.gh_8437_test::test_1
 tests.bugs.gh_8444_test::test_1
@@ -593,15 +611,18 @@ tests.bugs.gh_8592_test::test_1
 tests.bugs.gh_8601_test::test_1
 tests.bugs.gh_8619_test::test_1
 tests.bugs.gh_8661_test::test_1
+tests.bugs.gh_8665_test::test_1
 tests.bugs.gh_8666_test::test_1
 tests.bugs.gh_8718_test::test_1
 tests.bugs.gh_8799_test::test_1
+tests.bugs.gh_8806_test::test_1
 tests.bugs.gh_8871_test::test_1
 tests.bugs.gh_8890_test::test_1
 tests.bugs.gh_8911_test::test_1
 tests.bugs.gh_8914_test::test_1
 tests.bugs.gh_8933_test::test_1
 tests.bugs.gh_9001_test::test_1
+tests.bugs.gh_9031_test::test_1
 tests.bugs.gh_9040_test::test_1
 tests.bugs.gh_9063_test::test_1
 tests.bugs.gh_9090_test::test_1
@@ -721,6 +742,7 @@ tests.functional.generator.drop.test_03::test_1
 tests.functional.gtcs.test_computed_fields_03::test_1
 tests.functional.gtcs.test_computed_fields_04::test_1
 tests.functional.gtcs.test_computed_fields_06::test_1
+tests.functional.gtcs.test_division_by_zero_corrupts_db::test_1
 tests.functional.gtcs.test_dsql_domain_02::test_1
 tests.functional.gtcs.test_execute_statement_within_procedure::test_1
 tests.functional.gtcs.test_gtcs_proc_isql_15::test_1
@@ -849,6 +871,7 @@ tests.functional.monitoring.test_02::test_1
 tests.functional.procedure.alter.test_01::test_1
 tests.functional.procedure.alter.test_02::test_1
 tests.functional.procedure.create.test_01::test_1
+tests.functional.procedure.create.test_05::test_1
 tests.functional.role.create.test_01::test_2
 tests.functional.role.create.test_02::test_1
 tests.functional.session.test_alter_session_reset_allow_2pc_prepared::test_1
