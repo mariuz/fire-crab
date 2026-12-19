@@ -22,6 +22,18 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — faster commits and index inserts
+
+- A COMMIT'S WRITE ORDER IS WORKED OUT WITHOUT AN IMAGE OF THE FILE (Fixed): the planner
+  grew an image to the highest page written, on every commit, and dropped it. The order is
+  the same: a test compares it with the full planner's over 400 mixes of page types.
+- AN INDEX KEY OF UP TO 22 BYTES IS KEPT IN ITS NODE (Fixed): an index page is decoded
+  whole for every entry put into it, with an allocation for each of its keys, and the leaf
+  was decoded twice. Upstream core_3549 (32,769 autonomous transactions, each a row into an
+  indexed table) does its work in 13 s; it took 28.
+- THE CRASH HARNESS RUNS ITS INSERT WORKLOAD AGAIN (Fixed, `qa/cch-crash-harness.sh`): 120
+  rows had come to fit pages the file already had, so it stopped before cutting anything.
+
 ## v0.5.2 — 2026-12-20
 
 Comparisons with text blobs that v0.5.1 answered wrongly. The full sweep: 616 gates,

@@ -4,7 +4,7 @@
 # cch.cpp's precedence graph. This gate makes that claim executable
 # across THREE workloads:
 #
-#   insert   120 rows through fire-crab's own write path - header,
+#   insert   600 rows through fire-crab's own write path - header,
 #            TIP, PIP, pointer and data pages all change
 #   indexed  the same inserts PLUS B-tree maintenance on T's index -
 #            btree pages join the ensemble (an index entry names a
@@ -120,7 +120,7 @@ run_workload() { # <db> <workload> <n> <rows-after-full>
     rm -rf "$MC" "$MN"
 }
 
-run_workload "$DB" insert 120 122
+run_workload "$DB" insert 600 602
 run_workload "$DBI" indexed 120 122
 run_workload "$DBI" delete 2 0
 # the blob workload counts TB's rows, not T's

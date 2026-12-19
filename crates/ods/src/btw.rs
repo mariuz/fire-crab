@@ -607,10 +607,56 @@ impl TrimAsciiEnd for [u8] {
     }
 }
 
+/// A node's key. A SHORT ONE LIVES IN THE NODE: a page is decoded whole
+/// for every entry put into it, and an allocation for each of its several
+/// hundred keys was half the time of an insert into an indexed table.
+#[derive(Clone)]
+enum Key {
+    Short(u8, [u8; Key::SHORT]),
+    Long(Vec<u8>),
+}
+
+impl Key {
+    const SHORT: usize = 22;
+}
+
+impl From<&[u8]> for Key {
+    fn from(k: &[u8]) -> Key {
+        if k.len() > Key::SHORT {
+            return Key::Long(k.to_vec());
+        }
+        let mut b = [0; Key::SHORT];
+        b[..k.len()].copy_from_slice(k);
+        Key::Short(k.len() as u8, b)
+    }
+}
+
+impl std::ops::Deref for Key {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Key::Short(n, b) => &b[..*n as usize],
+            Key::Long(k) => k,
+        }
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, o: &Key) -> bool {
+        self[..] == o[..]
+    }
+}
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self[..].fmt(f)
+    }
+}
+
 /// One decoded node of a page, key fully reconstructed.
 #[derive(Clone, Debug)]
 struct BtNode {
-    key: Vec<u8>,
+    key: Key,
     recno: u64,
     page: u32,
 }
@@ -653,12 +699,12 @@ fn decode_content(bp: &BtreePage) -> Option<PageContent> {
         key.extend_from_slice(bytes.get(n.data_at..n.data_at + n.length as usize)?);
         if n.is_end_bucket {
             break Terminator::Bucket(BtNode {
-                key: key.clone(),
+                key: key[..].into(),
                 recno: n.record_number,
                 page: n.page_number,
             });
         }
-        nodes.push(BtNode { key: key.clone(), recno: n.record_number, page: n.page_number });
+        nodes.push(BtNode { key: key[..].into(), recno: n.record_number, page: n.page_number });
         at = n.next_at;
     };
     Some(PageContent {
@@ -952,7 +998,7 @@ fn insert_entry(
     // descend, remembering the path of interior pages
     let mut path: Vec<u32> = Vec::new();
     let mut cur = root_page;
-    loop {
+    let mut content = loop {
         let bp = load_page(file, page_size, cur).ok_or("bad btree page")?;
         let c = decode_content(&bp).ok_or("undecodable btree page")?;
         // an equal-or-greater END_BUCKET key continues on the sibling
@@ -963,7 +1009,7 @@ fn insert_entry(
             }
         }
         if c.level == 0 {
-            break;
+            break c;
         }
         // interior: the LAST node whose (key, recno) <= ours; the
         // first node (degenerate) when everything is greater. THE
@@ -983,15 +1029,13 @@ fn insert_entry(
         }
         path.push(cur);
         cur = child;
-    }
+    };
 
     // the leaf: unique check, ordered insert
-    let bp = load_page(file, page_size, cur).ok_or("bad leaf page")?;
-    let mut content = decode_content(&bp).ok_or("undecodable leaf")?;
     // an identical (key, recno) is already ours - an entry left behind
     // by an earlier version of the same record (entries outlive record
     // versions); nothing to do
-    if !again && content.nodes.iter().any(|n| n.key == key && n.recno == recno) {
+    if !again && content.nodes.iter().any(|n| n.recno == recno && n.key[..] == *key) {
         return Ok(());
     }
     // unique violation = the same non-NULL key under a DIFFERENT,
@@ -1007,7 +1051,7 @@ fn insert_entry(
     if unique
         && !key.is_empty()
         && content.nodes.iter().any(|n| {
-            n.key == key
+            n.key[..] == *key
                 && n.recno != recno
                 && recno_is_live(file, page_size, rel, n.recno)
                 && still_keys(file, n.recno)
@@ -1024,7 +1068,7 @@ fn insert_entry(
         .iter()
         .position(|n| cmp(key, recno, n) == std::cmp::Ordering::Less)
         .unwrap_or(content.nodes.len());
-    content.nodes.insert(pos, BtNode { key: key.to_vec(), recno, page: 0 });
+    content.nodes.insert(pos, BtNode { key: key.into(), recno, page: 0 });
 
     // write, splitting up the path as needed
     let mut level_page = cur;
@@ -1093,7 +1137,7 @@ fn insert_entry(
                     sibling: 0,
                     left_sibling: 0,
                     nodes: vec![
-                        BtNode { key: Vec::new(), recno: 0, page: level_page },
+                        BtNode { key: Key::from(&[][..]), recno: 0, page: level_page },
                         parent_node,
                     ],
                     term: Terminator::Level,
@@ -1316,7 +1360,7 @@ pub fn remove_index_entry(file: &mut crate::Image, page_size: usize, rel: u16, i
         loop {
             let bp = load_page(file, page_size, cur).ok_or("bad leaf page")?;
             let mut c = decode_content(&bp).ok_or("undecodable leaf")?;
-            if let Some(i) = c.nodes.iter().position(|n| n.recno == recno && n.key == key) {
+            if let Some(i) = c.nodes.iter().position(|n| n.recno == recno && n.key[..] == *key) {
                 c.nodes.remove(i);
                 encode_page(file, page_size, cur, rel, index_id, &c).map_err(|_| "a leaf does not fit without a node it held".to_string())?;
                 // the tree drawn together, as far up as pages are left thin
@@ -1341,11 +1385,11 @@ pub fn remove_index_entry(file: &mut crate::Image, page_size: usize, rel: u16, i
                 return Ok(true);
             }
             // a node past the key: it is not further on
-            if c.nodes.iter().any(|n| n.key != key && cmp(key, u64::MAX, n) == Ordering::Less) {
+            if c.nodes.iter().any(|n| n.key[..] != *key && cmp(key, u64::MAX, n) == Ordering::Less) {
                 break;
             }
             match &c.term {
-                Terminator::Bucket(t) if t.key == key || cmp(key, u64::MAX, t) != Ordering::Less => {
+                Terminator::Bucket(t) if t.key[..] == *key || cmp(key, u64::MAX, t) != Ordering::Less => {
                     hops += 1;
                     if c.sibling == 0 || hops > 1_000_000 {
                         break;
@@ -1477,13 +1521,13 @@ pub fn build_index_bulk(
             let first = c.nodes.first().ok_or("empty index page in a bulk build")?;
             // a level's leftmost page above the leaves opens with the
             // degenerate node: its pointer key is -infinity by position
-            let key = if i == 0 && level > 0 { Vec::new() } else { first.key.clone() };
+            let key = if i == 0 && level > 0 { Key::from(&[][..]) } else { first.key.clone() };
             firsts.push(BtNode { key, recno: if i == 0 && level > 0 { 0 } else { first.recno }, page: no });
             encode_page(file, page_size, no, rel, index_id, &c).map_err(|_| "bulk-built index page does not fit".to_string())?;
         }
         Ok(firsts)
     }
-    let mut level_nodes: Vec<BtNode> = sorted.iter().map(|(k, r, _)| BtNode { key: k.clone(), recno: *r, page: 0 }).collect();
+    let mut level_nodes: Vec<BtNode> = sorted.iter().map(|(k, r, _)| BtNode { key: k[..].into(), recno: *r, page: 0 }).collect();
     let mut level = 0u8;
     loop {
         let firsts = write_level(file, page_size, rel, index_id, level, &level_nodes, root_page, interval)?;
@@ -1494,7 +1538,7 @@ pub fn build_index_bulk(
         // every other pointer is the page's first (key, recno)
         let mut up = firsts;
         if let Some(first) = up.first_mut() {
-            first.key.clear();
+            first.key = Key::from(&[][..]);
             first.recno = 0;
         }
         level_nodes = up;
@@ -1597,6 +1641,23 @@ mod tests {
     /// (key, recno) belongs, or, a unique index keeping its duplicates
     /// in the order they came, from the first node with the key onward.
     #[test]
+    fn a_key_is_its_bytes_wherever_it_is_kept() {
+        for n in [0, 1, 8, Key::SHORT - 1, Key::SHORT, Key::SHORT + 1, 300] {
+            let bytes: Vec<u8> = (0..n).map(|i| i as u8 ^ 0x5A).collect();
+            let k = Key::from(&bytes[..]);
+            assert_eq!(k[..], bytes[..]);
+            assert_eq!(matches!(k, Key::Short(..)), n <= Key::SHORT);
+            assert_eq!(k.clone(), k);
+            // one that only differs in length, or in its last byte, is another
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert_ne!(Key::from(&longer[..]), k);
+            *longer.last_mut().unwrap() = 1;
+            assert_ne!(Key::from(&longer[..]), k);
+        }
+    }
+
+    #[test]
     fn an_entry_is_taken_out_of_its_leaf() {
         const PS: usize = 4096;
         let mut bytes = vec![0u8; PS * 3];
@@ -1634,7 +1695,7 @@ mod tests {
 
     #[test]
     fn a_descending_prefix_sorts_after_the_key_it_prefixes() {
-        let node = |k: &[u8]| BtNode { key: k.to_vec(), recno: 0, page: 0 };
+        let node = |k: &[u8]| BtNode { key: k.into(), recno: 0, page: 0 };
         use std::cmp::Ordering;
         // the prefix is GREATER under the descending rule ...
         assert_eq!(node_cmp_desc(&[0xC0], 0, &node(&[0xC0, 0x10])), Ordering::Greater);
