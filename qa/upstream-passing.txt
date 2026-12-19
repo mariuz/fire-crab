@@ -239,7 +239,6 @@ tests.bugs.core_3374_test::test_1
 tests.bugs.core_3418_test::test_1
 tests.bugs.core_3420_test::test_1
 tests.bugs.core_3423_test::test_1
-tests.bugs.core_3427_test::test_1
 tests.bugs.core_3431_test::test_1
 tests.bugs.core_3453_test::test_1
 tests.bugs.core_3461_test::test_1
@@ -551,7 +550,6 @@ tests.bugs.gh_7188_test::test_1
 tests.bugs.gh_7200_test::test_1
 tests.bugs.gh_7222_test::test_1
 tests.bugs.gh_7239_test::test_1
-tests.bugs.gh_7243_test::test_1
 tests.bugs.gh_7269_test::test_1
 tests.bugs.gh_7276_test::test_1
 tests.bugs.gh_7288_test::test_1
@@ -563,6 +561,7 @@ tests.bugs.gh_7476_test::test_1
 tests.bugs.gh_7482_test::test_1
 tests.bugs.gh_7488_test::test_1
 tests.bugs.gh_7506_test::test_1
+tests.bugs.gh_7591_test::test_1
 tests.bugs.gh_7610_test::test_1
 tests.bugs.gh_7611_test::test_1
 tests.bugs.gh_7638_test::test_1
@@ -629,6 +628,7 @@ tests.bugs.gh_8911_test::test_1
 tests.bugs.gh_8914_test::test_1
 tests.bugs.gh_8933_test::test_1
 tests.bugs.gh_8956_test::test_1
+tests.bugs.gh_8968_test::test_1
 tests.bugs.gh_9001_test::test_1
 tests.bugs.gh_9031_test::test_1
 tests.bugs.gh_9040_test::test_1
@@ -755,6 +755,7 @@ tests.functional.gtcs.test_computed_fields_04::test_1
 tests.functional.gtcs.test_computed_fields_06::test_1
 tests.functional.gtcs.test_division_by_zero_corrupts_db::test_1
 tests.functional.gtcs.test_dsql_domain_02::test_1
+tests.functional.gtcs.test_dsql_domain_03::test_1
 tests.functional.gtcs.test_execute_statement_within_procedure::test_1
 tests.functional.gtcs.test_gtcs_proc_isql_15::test_1
 tests.functional.gtcs.test_gtcs_proc_isql_16::test_1
@@ -936,6 +937,7 @@ tests.functional.sqlite.test_38a97a87a6::test_1
 tests.functional.sqlite.test_38cb5df375::test_1
 tests.functional.sqlite.test_3998683a16::test_1
 tests.functional.sqlite.test_3b84b42943::test_1
+tests.functional.sqlite.test_3c27b97e31::test_1
 tests.functional.sqlite.test_3ea1755124::test_1
 tests.functional.sqlite.test_41866dc373::test_1
 tests.functional.sqlite.test_4374860b29::test_1
@@ -953,6 +955,7 @@ tests.functional.sqlite.test_65eb38f6e4::test_1
 tests.functional.sqlite.test_6f2222d550::test_1
 tests.functional.sqlite.test_752e1646fc::test_1
 tests.functional.sqlite.test_787fa716be::test_1
+tests.functional.sqlite.test_7f7f8026ed::test_1
 tests.functional.sqlite.test_7fde638e94::test_1
 tests.functional.sqlite.test_8025674847::test_1
 tests.functional.sqlite.test_80ba201079::test_1
@@ -999,6 +1002,7 @@ tests.functional.sqlite.test_dd08e5a988::test_1
 tests.functional.sqlite.test_de7db14784::test_1
 tests.functional.sqlite.test_dfd66334cf::test_1
 tests.functional.sqlite.test_e12a0ae526::test_1
+tests.functional.sqlite.test_ebdbadade5::test_1
 tests.functional.sqlite.test_f2369304e4::test_1
 tests.functional.sqlite.test_f617ea3125::test_1
 tests.functional.sqlite.test_f7d890858f::test_1

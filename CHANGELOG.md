@@ -9,7 +9,8 @@ v0.1.0 (2026-12-16), which takes in every entry below its heading; v0.2.0
 after it, v0.3.0 (2026-12-18) the session statements and crates.io, v0.4.0 (2026-12-19)
 privileges, v0.4.1 (2026-12-19) routines, and a fix for tables they damaged, v0.4.2
 (2026-12-19) a fix for queries that ended the server, v0.4.3 (2026-12-19) damaged
-pages and the first proofs, v0.4.4 (2026-12-19) a fix for blobs read past released pages. The full per-increment record is the git
+pages and the first proofs, v0.4.4 (2026-12-19) a fix for blobs read past released pages,
+v0.5.0 (2026-12-19) local temporary tables and a faster restore. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -18,6 +19,24 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.0 — 2026-12-19
+
+Tables only their attachment sees, in a read-only database too; a restore in
+half the time. The full sweep: 615 gates, 29,758 checks the same as the engine;
+its one surprise was a statement of `ddlref` recorded as refused that is now
+answered as the engine does (promoted, and that gate run again: 215 of 215).
+The upstream suite: 1038 of 2893.
+
+Two tests that passed do not any more, `core_3427` and `gh_7243`, and are out of
+the baseline: both create a blob column with a COLLATE, which is refused now.
+Such a column was accepted before and its collation forgotten, so 8 of 11
+scripts over one answered differently from the engine's.
+
+**Known, and not new:** a blob column with a collation that is already there (the
+engine made it, or a restore did) is still compared and grouped without it.
+A restore through fire-crab also leaves the collation out of the record format,
+and the engine then compares without it in the restored file.
 
 ## 2026-12-19 — local temporary tables
 
