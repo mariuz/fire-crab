@@ -999,11 +999,7 @@ pub fn array_shape(file: &crate::Image, page_size: usize, relation: &str, field:
             _ => None,
         }
     };
-    // an array column has rows in RDB$FIELD_DIMENSIONS, and most databases
-    // have none at all: asked of every field a restore stores, so first
-    let mut arrays = false;
-    walk_images(file, page_size, 21, |_| arrays = true);
-    if !arrays {
+    if array_domains(file, page_size).is_empty() {
         return None;
     }
     let rf_formats = system_relation_formats(file, page_size, "RDB$RELATION_FIELDS")?;
@@ -1023,7 +1019,39 @@ pub fn array_shape(file: &crate::Image, page_size: usize, relation: &str, field:
             source = Some(src);
         }
     });
-    let source = source?;
+    array_shape_of(file, page_size, &source?)
+}
+
+/// The domains that are arrays: the names RDB$FIELD_DIMENSIONS has. Few or
+/// none, and asked about every field whose table is stored or altered.
+fn array_domains(file: &crate::Image, page_size: usize) -> std::sync::Arc<std::collections::HashSet<String>> {
+    crate::memo::memo(file, "ddl::array_domains", "", || {
+        let mut names = std::collections::HashSet::new();
+        let formats = system_relation_formats(file, page_size, "RDB$FIELD_DIMENSIONS").unwrap_or_default();
+        let cols = relation_columns(file, page_size, "RDB$FIELD_DIMENSIONS");
+        let at = cols.iter().find(|c| c.name == "RDB$FIELD_NAME").map(|c| c.field_id as usize);
+        if let (Some((_, descs)), Some(at)) = (formats.iter().max_by_key(|(n, _)| *n), at) {
+            walk_rows(file, page_size, 21, descs, |v| {
+                if let Some(Value::Text(t)) = v.get(at) {
+                    names.insert(t.trim_end().to_string());
+                }
+            });
+        }
+        std::sync::Arc::new(names)
+    })
+}
+
+/// [array_shape] by the field's domain, for a caller that has it.
+fn array_shape_of(file: &crate::Image, page_size: usize, source: &str) -> Option<ArrayShape> {
+    if !array_domains(file, page_size).contains(source) {
+        return None;
+    }
+    let text = |v: Option<&Value>| -> Option<String> {
+        match v {
+            Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+            _ => None,
+        }
+    };
     let f_formats = system_relation_formats(file, page_size, "RDB$FIELDS")?;
     let (_, f_descs) = f_formats.iter().max_by_key(|(n, _)| *n)?;
     let fcols = relation_columns(file, page_size, "RDB$FIELDS");
@@ -1037,11 +1065,11 @@ pub fn array_shape(file: &crate::Image, page_size: usize, relation: &str, field:
         ff("RDB$DIMENSIONS")?,
     );
     let mut elem: Option<(i64, i64, i64, i64, i64)> = None;
-    walk_rows_named(file, page_size, 2, f_descs, name_f, &source, |vals| {
+    walk_rows_named(file, page_size, 2, f_descs, name_f, source, |vals| {
         if elem.is_some() {
             return;
         }
-        if text(vals.get(name_f)).as_deref() != Some(source.as_str()) {
+        if text(vals.get(name_f)).as_deref() != Some(source) {
             return;
         }
         let int = |i: usize| match vals.get(i) {
@@ -1061,7 +1089,7 @@ pub fn array_shape(file: &crate::Image, page_size: usize, relation: &str, field:
     let (dn_f, dd_f, dl_f, du_f) = (df("RDB$FIELD_NAME")?, df("RDB$DIMENSION")?, df("RDB$LOWER_BOUND")?, df("RDB$UPPER_BOUND")?);
     let mut dims: Vec<(i64, i32, i32)> = Vec::new();
     walk_rows(file, page_size, 21, d_descs, |vals| {
-        if text(vals.get(dn_f)).as_deref() != Some(source.as_str()) {
+        if text(vals.get(dn_f)).as_deref() != Some(source) {
             return;
         }
         let int = |i: usize| match vals.get(i) {
@@ -1344,11 +1372,14 @@ fn rebuild_runtime_blob(
                 ffid("RDB$COMPUTED_BLR"),
                 ffid("RDB$DEFAULT_VALUE"),
             ) {
-                walk_rows(file, page_size, 2, f_descs, |vals| {
-                    let Some(fname) = text(vals.get(fname_f)) else { return };
-                    if !fields.iter().any(|f| f.2 == fname) {
+                let sources: std::collections::HashSet<&str> = fields.iter().map(|f| f.2.as_str()).collect();
+                let Some(name_desc) = f_descs.get(fname_f) else { return Err("no RDB$FIELD_NAME".into()) };
+                walk_images(file, page_size, 2, |image| {
+                    let Some(fname) = text(Some(&crate::format::decode_field(image, name_desc, fname_f))) else { return };
+                    if !sources.contains(fname.as_str()) {
                         return;
                     }
+                    let vals = &decode_record(image, f_descs)[..];
                     if let Some(Value::Blob(r, n)) = vals.get(cblr_f) {
                         computed_blobs.push((fname.clone(), (*r, *n)));
                     }
@@ -1398,7 +1429,7 @@ fn rebuild_runtime_blob(
         // memcpy's over the ArrayField it just made. Without these the
         // engine's DSQL answers "scalar operator used on field ... which
         // is not an array" for a column whose catalog says it is one.
-        if let Some(shape) = array_shape(file, page_size, table, name) {
+        if let Some(shape) = array_shape_of(file, page_size, src) {
             runtime.push(seg(10, &(shape.dims.len() as u16).to_le_bytes()));
             runtime.push(seg(11, &array_desc_bytes(&shape)));
         }
@@ -13145,8 +13176,10 @@ fn upsert_class_acl(file: &mut crate::Image, page_size: usize, class: &str, acl:
     let screl = crate::resolve_relation(file, page_size, "RDB$SECURITY_CLASSES")
         .ok_or("no RDB$SECURITY_CLASSES relation")?;
     let name_fid = sys_fid(file, page_size, "RDB$SECURITY_CLASSES", "RDB$SECURITY_CLASS")?;
-    let cl = class.to_string();
-    let exists = find_sys_row_slot(file, page_size, "RDB$SECURITY_CLASSES", screl, move |v| text_eq(v.get(name_fid), &cl)).is_some();
+    let formats = system_relation_formats(file, page_size, "RDB$SECURITY_CLASSES").ok_or("no RDB$SECURITY_CLASSES format")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
+    let mut exists = false;
+    walk_rows_named(file, page_size, screl, descs, name_fid, class, |_| exists = true);
     if exists {
         return write_class_acl(file, page_size, class, acl);
     }
