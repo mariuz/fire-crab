@@ -57,6 +57,10 @@ pub struct Cache {
     /// every physical write, in the order it hit the image - what the
     /// crash harness slices into prefixes
     writes: Vec<u32>,
+    /// only the ORDER is asked for ([careful_plan_paged]): no page's bytes
+    /// are kept, and no image is grown to the highest page written - that
+    /// was megabytes allocated, cleared and dropped on every commit
+    order_only: bool,
 }
 
 impl Cache {
@@ -69,7 +73,13 @@ impl Cache {
             higher: BTreeMap::new(),
             lower: BTreeMap::new(),
             writes: Vec::new(),
+            order_only: false,
         }
+    }
+
+    /// A cache that answers the write order and holds no bytes.
+    fn order_only(page_size: usize) -> Cache {
+        Cache { order_only: true, ..Cache::attach(Vec::new(), page_size) }
     }
 
     /// CCH_fetch: read a page into its buffer (zeros past EOF - a
@@ -78,10 +88,11 @@ impl Cache {
         let ps = self.page_size;
         let start = page as usize * ps;
         let image = &self.image;
+        let held = if self.order_only { 0 } else { ps };
         let entry = self.buffers.entry(page).or_insert_with(|| {
-            let mut data = vec![0u8; ps];
+            let mut data = vec![0u8; held];
             if let Some(src) = image.get(start..) {
-                let n = src.len().min(ps);
+                let n = src.len().min(held);
                 data[..n].copy_from_slice(&src[..n]);
             }
             Buffer { data, dirty: false }
@@ -93,7 +104,7 @@ impl Cache {
     /// flag it dirty. (The harness works at whole-page granularity;
     /// the engine's in-place mutation collapses to the same thing.)
     pub fn mark(&mut self, page: u32, bytes: Vec<u8>) {
-        assert_eq!(bytes.len(), self.page_size, "a page is a page");
+        assert!(self.order_only || bytes.len() == self.page_size, "a page is a page");
         self.fetch(page);
         let b = self.buffers.get_mut(&page).expect("just fetched");
         b.data = bytes;
@@ -180,10 +191,12 @@ impl Cache {
         let ps = self.page_size;
         let start = page as usize * ps;
         let b = self.buffers.get_mut(&page).expect("writing an unfetched page");
-        if self.image.len() < start + ps {
-            self.image.resize(start + ps, 0);
+        if !self.order_only {
+            if self.image.len() < start + ps {
+                self.image.resize(start + ps, 0);
+            }
+            self.image[start..start + ps].copy_from_slice(&b.data);
         }
-        self.image[start..start + ps].copy_from_slice(&b.data);
         b.dirty = false;
         self.writes.push(page);
         self.clear_precedence(page);
@@ -315,15 +328,15 @@ pub fn careful_plan(before: &[u8], after: &[u8], page_size: usize) -> Cache {
 pub fn careful_plan_paged(after: &fire_crab_ods::Image, changed: &[u32]) -> Cache {
     let page_size = after.page_size();
     // the write order needs the precedence graph, not the base image, so
-    // this Cache attaches over nothing; the flush reads each page's bytes
-    // from `after` directly.
-    let cache = Cache::attach(Vec::new(), page_size);
+    // this Cache holds no bytes at all; the flush reads each page's from
+    // `after` directly.
+    let cache = Cache::order_only(page_size);
     build_plan(
         cache,
         changed,
         page_size,
         |p| after.page(p).and_then(|b| b.first().copied()).unwrap_or(0),
-        |p| after.page(p).map(<[u8]>::to_vec).unwrap_or_default(),
+        |_| Vec::new(),
     )
 }
 
@@ -341,7 +354,9 @@ fn build_plan(
     let mut by_type: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
     for &p in changed {
         let mut page = page_bytes(p);
-        page.resize(page_size, 0);
+        if !cache.order_only {
+            page.resize(page_size, 0);
+        }
         cache.mark(p, page);
         by_type.entry(type_of(p)).or_default().push(p);
     }
@@ -450,6 +465,41 @@ mod tests {
             c.mark(p, vec![p as u8 + 1; ps]);
         }
         c
+    }
+
+    #[test]
+    fn the_order_alone_is_the_order_with_the_bytes() {
+        // every page type the graph knows, in mixes of up to 40 pages
+        let ps = 1024;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..400 {
+            let n = 4 + next(37) as usize;
+            let mut after = vec![0u8; n * ps];
+            for p in 0..n {
+                after[p * ps] = if p == 0 { 1 } else { 2 + next(8) as u8 };
+                after[p * ps + 100] = 1; // so that it differs when changed
+            }
+            let mut before = after.clone();
+            for p in 0..n {
+                if next(3) > 0 {
+                    before[p * ps + 100] = 0;
+                }
+            }
+            let changed = changed_pages(&before, &after, ps);
+            let whole = careful_plan(&before, &after, ps);
+            let img = fire_crab_ods::Image::from_bytes(&after, ps);
+            let order = careful_plan_paged(&img, &changed);
+            assert_eq!(order.write_order(), whole.write_order(), "round {round}");
+            assert_eq!(order.write_order().len() >= changed.len(), true);
+            assert!(order.into_image().is_empty());
+            assert_eq!(whole.into_image(), after);
+        }
     }
 
     #[test]
