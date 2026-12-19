@@ -19,6 +19,17 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-19 — a restore in half the time
+
+- **A RESTORE'S COMMITS NO LONGER DECODE THE WHOLE CATALOG PER FIELD.** For every
+  field of every table stored, the server walked RDB$RELATION_FIELDS and
+  RDB$FIELDS to ask whether the field is an array. It remembers which domains
+  are arrays now, and the walks that look for one name decode that name before
+  the rest of the row. The 231 KB backup of firebird-qa's `core_3733`, the three
+  servers in turn, three rounds: 19 to 23 seconds where v0.4.4 took 38 to 42.
+  The engine took 3.5 to 6, so this is not finished; that test had been running
+  into the suite's 30 second limit.
+
 ## v0.4.4 — 2026-12-19
 
 A fix release: the entry below. In every version before it a blob could be
