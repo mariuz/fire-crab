@@ -292,9 +292,9 @@ tests that met one:
       frame; a statement that names one through a view's ORDER BY over a join
       of MON$ and RDB$ tables (functional/ltt `object_in_use`).
 - [ ] A BLOB COLUMN'S COLLATION: served since 2026-12-19 (`serve-real-blobcollate`).
-      Refused still: POSITION, SIMILAR TO, IN over a subquery, a correlated comparison
-      of two such columns, HAVING on one, a trigger or CHECK comparing one, and
-      COUNT(DISTINCT blob).
+      Refused still: POSITION, SIMILAR TO, EXISTS over two blobs of different collations,
+      a correlated scalar subquery that answers a blob, IN over blobs as a select item,
+      HAVING on one, a trigger or CHECK comparing one, and COUNT(DISTINCT blob).
 - [ ] COLLATE: only the UTF8 collations are known, so `WIN_CZ` and the other
       sets' own are refused; a blob column takes none (it was dropped silently
       until 2026-12-19). A catalog lookup and the tables are needed.

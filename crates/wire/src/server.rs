@@ -64578,7 +64578,8 @@ fn subq_pred_value(
         let icu = |t: u16| fire_crab_ods::coll::icu_strength_of_ttype(t).is_some();
         let other_icu = |d: &Option<Descriptor>| {
             d.as_ref().is_some_and(|d| {
-                matches!(col_kind(d), Some(ColKind::Text))
+                // (a blob on the left decides itself)
+                d.dtype == dtype::BLOB || matches!(col_kind(d), Some(ColKind::Text))
                     && d.sub_type >= 0
                     && icu(d.sub_type as u16)
                     && d.sub_type as u16 != tt
@@ -119801,6 +119802,8 @@ struct SubqRows {
     /// from `values` must compare under ([subq_fold_coll]). None when
     /// the column is not text or the reading cannot say.
     inner_tt: Option<u16>,
+    /// ... and whether that column is a BLOB
+    inner_blob: bool,
     /// the inner query matched at least one row
     any: bool,
     /// For a CORRELATED read: the OUTER column the correlation leaf
@@ -121978,17 +121981,16 @@ fn lift_corr_text(
         let base = if subs.len() == 1 { LIFT_PARAM_BASE.with(|b| b.get()) } else { None };
         let id = corr_register(sub, scan, kind.clone(), scope, db_opt, base)?;
         let icu = corr_icu_ttype(id, sub, db_opt);
+        let inner_blob = corr_text(id, sub, db_opt).filter(|(_, blob)| *blob).map(|(tt, _)| tt);
         let scope_desc = |name: &str| -> Option<Descriptor> {
             let bare = name.rsplit('.').next().unwrap_or(name);
             let bare = canon_ident(bare).unwrap_or_else(|| bare.to_string());
             scope.rels.iter().flat_map(|r| r.cols.iter()).find(|(n, _)| col_name_is(n, &bare)).and_then(|(_, d)| *d)
         };
         let icu_col = |e: &RawExpr| match e {
-            RawExpr::Col(n) => scope_desc(n).is_some_and(|d| {
-                matches!(col_kind(&d), Some(ColKind::Text))
-                    && d.sub_type > 0
-                    && fire_crab_ods::coll::icu_strength_of_ttype(d.sub_type as u16).is_some()
-            }),
+            RawExpr::Col(n) => scope_desc(n)
+                .and_then(|d| desc_text_ttype(&d))
+                .is_some_and(|tt| fire_crab_ods::coll::icu_strength_of_ttype(tt).is_some()),
             _ => false,
         };
         let mut coll_after: Option<(usize, &'static str)> = None;
@@ -121998,10 +122000,10 @@ fn lift_corr_text(
                     RawExpr::Col(n) => scope_desc(n),
                     _ => None,
                 };
-                corr_set_coll(id, corr_member_coll(corr_text_ttype(id, sub, db_opt), d)?);
+                corr_set_coll(id, corr_member_coll(corr_text(id, sub, db_opt), d)?);
             }
-            CorrKindRaw::Scalar if icu.is_some() && !select_list => {
-                let it = icu?;
+            CorrKindRaw::Scalar if (icu.is_some() || inner_blob.is_some()) && !select_list => {
+                let it = icu.or(inner_blob)?;
                 let lhs = corr_cmp_before(&out, at).and_then(|(cs_at, _)| corr_lhs_before(&out, cs_at));
                 if let Some((ls, lt)) = lhs {
                     if let Some(RawExpr::Col(n)) = parse_raw_expr_any(lt) {
@@ -122011,8 +122013,14 @@ fn lift_corr_text(
                                 == fire_crab_ods::intl::charset_id(it as i16);
                             if fire_crab_ods::coll::icu_strength_of_ttype(ot).is_some() {
                                 if ot != it {
-                                    return None;
+                                    // a blob decides over the column
+                                    if inner_blob.is_none() || !same_cs {
+                                        return None;
+                                    }
+                                    coll_after = Some((ls + lt.len(), icu_coll_name(it)?));
                                 }
+                            } else if icu.is_none() {
+                                // bytes against bytes
                             } else if same_cs {
                                 coll_after = Some((ls + lt.len(), icu_coll_name(it)?));
                             } else {
@@ -122368,6 +122376,32 @@ thread_local! {
 /// The [CORR_BUILT] count now.
 fn corr_built_count() -> u64 {
     CORR_BUILT.with(|c| c.get())
+}
+
+/// A folded subquery's BLOB values as the text they hold. None - the fold
+/// declines, and the subquery is asked per row - where a literal could not
+/// say it: text past ASCII in another set than the attachment's, or longer
+/// than a literal may be.
+fn blob_rows_as_text(mut rows: SubqRows, db: &Database) -> Option<SubqRows> {
+    if !rows.values.iter().any(|v| matches!(v, Value::Blob(..))) {
+        return Some(rows);
+    }
+    let att = CURRENT_ATT_CS.with(|c| c.get());
+    let kept = BLOB_CTX.with(|c| c.replace(Some((db.bytes(), db.page_size))));
+    let texts: Option<Vec<Value>> = rows
+        .values
+        .iter()
+        .map(|v| match v {
+            Value::Blob(r, n) => {
+                let (t, cs) = blob_value_text(*r, *n).ok()?;
+                (t.len() <= 32_765 && (t.is_ascii() || cs == att)).then_some(Value::Text(t))
+            }
+            v => Some(v.clone()),
+        })
+        .collect();
+    BLOB_CTX.with(|c| c.replace(kept));
+    rows.values = texts?;
+    Some(rows)
 }
 
 /// A subquery's values for a membership test, a BLOB as its content: the
@@ -123752,8 +123786,9 @@ fn eval_subquery_corr_planned(
             Err(_) => return None, // the relation path refuses here too
         }
     }
-    let inner_tt = descs.get(corr_fid).filter(|d| matches!(col_kind(d), Some(ColKind::Text))).map(|d| d.sub_type as u16);
-    Some(SubqRows { values, any, inner_tt, outer: Some(outer_name) })
+    let inner_tt = descs.get(corr_fid).and_then(desc_text_ttype);
+    let inner_blob = descs.get(corr_fid).is_some_and(|d| d.dtype == dtype::BLOB);
+    Some(SubqRows { values, any, inner_tt, inner_blob, outer: Some(outer_name) })
 }
 
 /// The uncorrelated subquery as a PLANNED STATEMENT: one column, its
@@ -123786,7 +123821,7 @@ fn eval_subquery_planned(
             .map(|r| r.first().cloned().unwrap_or(Value::Null))
             .collect()
     };
-    Some(SubqRows { values, any, inner_tt: None, outer: None })
+    Some(SubqRows { values, any, inner_tt: None, inner_blob: false, outer: None })
 }
 
 fn eval_subquery_rel(
@@ -124066,7 +124101,7 @@ fn eval_subquery_rel(
         return Some(SubqRows {
             values: vec![v],
             any: true,
-            inner_tt: None,
+            inner_tt: None, inner_blob: false,
             outer: corr_outer.clone(),
         });
     }
@@ -124091,7 +124126,7 @@ fn eval_subquery_rel(
         if ferr {
             return None;
         }
-        return Some(SubqRows { values: Vec::new(), any, inner_tt: None, outer: corr_outer.clone() });
+        return Some(SubqRows { values: Vec::new(), any, inner_tt: None, inner_blob: false, outer: corr_outer.clone() });
     }
     let fid = want_fid?;
     let mut values = Vec::new();
@@ -124122,11 +124157,11 @@ fn eval_subquery_rel(
     if ferr {
         return None;
     }
+    let inner_blob = corr_inner_fid.and_then(|f| descs.get(f)).is_some_and(|d| d.dtype == dtype::BLOB);
     let inner_tt = corr_inner_fid
         .and_then(|f| descs.get(f))
-        .filter(|d| matches!(col_kind(d), Some(ColKind::Text)))
-        .map(|d| d.sub_type as u16);
-    Some(SubqRows { values, any, inner_tt, outer: corr_outer })
+        .and_then(desc_text_ttype);
+    Some(SubqRows { values, any, inner_tt, inner_blob, outer: corr_outer })
 }
 
 /// Is the token at `at` reached through nothing but top-level `AND`s -
@@ -124225,6 +124260,10 @@ fn resolve_subqueries(
     };
     // a set of values becomes the body of an IN list; `key` marks the
     // text ones as HASH KEYS (see [conjunctive_position])
+    // a blob is compared by its content, never through a hash key
+    let is_blob = |name: &str| {
+        lhs_col_desc(&Tok::Ident(name.to_string()), outer_cols, outer_descs).is_some_and(|d| d.dtype == dtype::BLOB)
+    };
     let list_tokens = |vals: &[Value], key: bool, fc: &FoldColl| -> Option<Vec<Tok>> {
         let mut out = vec![Tok::LParen];
         // duplicates change nothing for membership and cost time
@@ -124326,7 +124365,7 @@ fn resolve_subqueries(
                 // try the correlated (semi-join) reading first: an EQUALITY
                 // correlation folds to a membership test
                 let semi = if !per_row && (correlated || scan.is_none()) {
-                    eval_subquery(sql, db, db_opt, Some(outer_cols), Some(outer_bind), true)
+                    eval_subquery(sql, db, db_opt, Some(outer_cols), Some(outer_bind), true).and_then(|r| blob_rows_as_text(r, db))
                 } else {
                     None
                 };
@@ -124352,9 +124391,17 @@ fn resolve_subqueries(
                         // does poison, and it is kept.)
                         // the inner column's collation, when the outer
                         // one has none of its own
+                        // (of two blobs the one written left decides, and
+                        // the split does not say which that was)
+                        if rows.inner_blob {
+                            let o = lhs_col_desc(&Tok::Ident(outer.clone()), outer_cols, outer_descs);
+                            if o.is_some_and(|d| d.dtype == dtype::BLOB && desc_text_ttype(&d) != rows.inner_tt) {
+                                return None;
+                            }
+                        }
                         let fc = subq_fold_coll(
                             Some(&Tok::Ident(outer.clone())),
-                            rows.inner_tt,
+                            rows.inner_tt.map(|tt| (tt, rows.inner_blob)),
                             outer_cols,
                             outer_descs,
                         )?;
@@ -124391,9 +124438,10 @@ fn resolve_subqueries(
                             out.extend(list_tokens(&vals, false, &fc)?);
                             out.push(Tok::RParen);
                         } else {
+                            let key = keys && conjunctive_position(toks, i) && !is_blob(&outer);
                             out.push(Tok::Ident(outer));
                             out.push(Tok::In);
-                            out.extend(list_tokens(&vals, keys && conjunctive_position(toks, i), &fc)?);
+                            out.extend(list_tokens(&vals, key, &fc)?);
                         }
                     }
                     // uncorrelated: the verdict is the same for every row
@@ -124482,7 +124530,7 @@ fn resolve_subqueries(
                 let folded = match (&lhs_tok, correlated) {
                     // a `?` inside it defers to the per-row route
                     (Tok::Ident(_), false) if !text_has_param(sql) => {
-                        eval_subquery(sql, db, db_opt, None, Some(outer_bind), false)
+                        eval_subquery(sql, db, db_opt, None, Some(outer_bind), false).and_then(|r| blob_rows_as_text(r, db))
                     }
                     _ => None,
                 };
@@ -124500,14 +124548,14 @@ fn resolve_subqueries(
                         sql, scan, CorrKindRaw::Quant { lhs, op: *op, all, negated, coll: None }, &scope, db_opt,
                         prm_base(toks, i, param_base, prm_used),
                     )?;
-                    let coll = corr_member_coll(corr_text_ttype(id, sql, db_opt), lhs_col_desc(&lhs_tok, outer_cols, outer_descs))?;
+                    let coll = corr_member_coll(corr_text(id, sql, db_opt), lhs_col_desc(&lhs_tok, outer_cols, outer_descs))?;
                     corr_set_coll(id, coll);
                     prm_used += corr_param_count(id);
                     push_corr_bool(&mut out, id);
                     i += 3;
                     continue;
                 };
-                let fc = subq_fold_coll(Some(&lhs_tok), subq_icu_ttype(sql, db_opt), outer_cols, outer_descs)?;
+                let fc = subq_fold_coll(Some(&lhs_tok), subq_text(sql, db_opt), outer_cols, outer_descs)?;
                 let Tok::Ident(lhs) = lhs_tok else { return None };
                 let has_null = rows.values.iter().any(|v| matches!(v, Value::Null));
                 let vals: Vec<Value> = rows
@@ -124532,9 +124580,10 @@ fn resolve_subqueries(
                     out.push(Tok::Const(negated)); // ANY over only NULLs
                 } else if !all && matches!(op, Cmp::Eq) && !negated {
                     // = ANY IS `IN`, marking and all
+                    let key = conjunctive_position(toks, i) && !is_blob(&lhs);
                     out.push(Tok::Ident(lhs));
                     out.push(Tok::In);
-                    out.extend(list_tokens(&vals, conjunctive_position(toks, i), &fc)?);
+                    out.extend(list_tokens(&vals, key, &fc)?);
                 } else if all && matches!(op, Cmp::Ne) && !negated {
                     // <> ALL IS `NOT IN` - never hashed, so never marked
                     out.push(Tok::Not);
@@ -124575,7 +124624,7 @@ fn resolve_subqueries(
                 }
                 let correlated = scan.as_ref().is_some_and(|s| !s.refs.is_empty());
                 let folded = if !correlated && !text_has_param(sql) {
-                    eval_subquery(sql, db, db_opt, None, Some(outer_bind), false)
+                    eval_subquery(sql, db, db_opt, None, Some(outer_bind), false).and_then(|r| blob_rows_as_text(r, db))
                 } else {
                     None
                 };
@@ -124596,7 +124645,7 @@ fn resolve_subqueries(
                         sql, scan, CorrKindRaw::In { lhs, negated, coll: None }, &scope, db_opt,
                         prm_base(toks, i, param_base, prm_used),
                     )?;
-                    let coll = corr_member_coll(corr_text_ttype(id, sql, db_opt), lhs_col_desc(&lhs_tok, outer_cols, outer_descs))?;
+                    let coll = corr_member_coll(corr_text(id, sql, db_opt), lhs_col_desc(&lhs_tok, outer_cols, outer_descs))?;
                     corr_set_coll(id, coll);
                     prm_used += corr_param_count(id);
                     push_corr_bool(&mut out, id);
@@ -124646,12 +124695,12 @@ fn resolve_subqueries(
                         Some(Tok::Not) => out.get(out.len().wrapping_sub(2)),
                         l => l,
                     };
-                    let fc = subq_fold_coll(lhs, subq_icu_ttype(sql, db_opt), outer_cols, outer_descs)?;
+                    let fc = subq_fold_coll(lhs, subq_text(sql, db_opt), outer_cols, outer_descs)?;
                     // only a COLUMN on the left is a hash join's probe side:
                     // a literal or an expression there (`'a' IN (SELECT ..)`,
                     // `CAST(..) IN (SELECT ..)`) is compared as an ordinary
                     // IN list - keyed text values refused the whole statement
-                    let lhs_is_col = matches!(lhs, Some(Tok::Ident(_)));
+                    let lhs_is_col = matches!(lhs, Some(Tok::Ident(n)) if !is_blob(n));
                     out.push(Tok::In);
                     // a NOT still standing in front of the column makes
                     // this an anti-join, which the engine does not hash
@@ -124676,7 +124725,7 @@ fn resolve_subqueries(
                 }
                 let correlated = scan.as_ref().is_some_and(|s| !s.refs.is_empty());
                 let folded = if !correlated && !text_has_param(sql) {
-                    eval_subquery(sql, db, db_opt, None, Some(outer_bind), false)
+                    eval_subquery(sql, db, db_opt, None, Some(outer_bind), false).and_then(|r| blob_rows_as_text(r, db))
                 } else {
                     None
                 };
@@ -124696,8 +124745,8 @@ fn resolve_subqueries(
                     // the explicit-collation compare reads it (`S COLLATE
                     // UNICODE_CI = (SELECT ...)` is the engine's answer to
                     // `S = (SELECT ci ...)`, measured 2 | 3 per row)
-                    let icu = corr_icu_ttype(id, sql, db_opt);
-                    if let Some(FoldColl::Wrap(tt)) = subq_fold_coll(out.last(), icu, outer_cols, outer_descs) {
+                    let inner = corr_text(id, sql, db_opt);
+                    if let Some(FoldColl::Wrap(tt)) = subq_fold_coll(out.last(), inner, outer_cols, outer_descs) {
                         if let (Some(Tok::Ident(name)), Some(coll)) = (out.last().cloned(), icu_coll_name(tt)) {
                             out.pop();
                             out.push(Tok::FnExpr(RawExpr::Collate(Box::new(RawExpr::Col(name)), coll.to_string())));
@@ -124709,7 +124758,7 @@ fn resolve_subqueries(
                     continue;
                 };
                 let fc = match &rows.values[0] {
-                    Value::Text(_) => subq_fold_coll(out.last(), subq_icu_ttype(sql, db_opt), outer_cols, outer_descs)?,
+                    Value::Text(_) => subq_fold_coll(out.last(), subq_text(sql, db_opt), outer_cols, outer_descs)?,
                     _ => FoldColl::Plain,
                 };
                 out.push(Tok::Cmp(*op));
@@ -124801,6 +124850,12 @@ fn subq_icu_ttype(sql: &str, db_opt: &Option<Database>) -> Option<u16> {
 /// collation ([subq_icu_ttype]), None for a value that is not text or
 /// that this cannot type.
 fn subq_text_ttype(sql: &str, db_opt: &Option<Database>) -> Option<u16> {
+    subq_text(sql, db_opt).map(|(tt, _)| tt)
+}
+
+/// [subq_text_ttype], and whether the value is a BLOB: one decides the
+/// comparison it stands in ([blob_decides]).
+fn subq_text(sql: &str, db_opt: &Option<Database>) -> Option<(u16, bool)> {
     let plan = plan_query_inner(sql, db_opt, &mut Vec::new())?;
     if let Plan::Project { formats, cols, .. } = &plan {
         let descs: Vec<Descriptor> =
@@ -124809,8 +124864,8 @@ fn subq_text_ttype(sql: &str, db_opt: &Option<Database>) -> Option<u16> {
         let tt = match &c.expr {
             None => descs
                 .get(c.field_id)
-                .and_then(desc_text_ttype),
-            Some(e) if !expr_is_nontext(e, &descs) => expr_key_coll(e, &descs),
+                .and_then(|d| Some((desc_text_ttype(d)?, d.dtype == dtype::BLOB))),
+            Some(e) if !expr_is_nontext(e, &descs) => expr_key_coll(e, &descs).map(|tt| (tt, false)),
             Some(_) => None,
         };
         return tt;
@@ -124818,7 +124873,7 @@ fn subq_text_ttype(sql: &str, db_opt: &Option<Database>) -> Option<u16> {
     // a blob out of any other plan, by the collation its column carries
     if !matches!(plan, Plan::Scalar(..)) {
         if let Some(c) = output_cols_of(&plan).first().filter(|c| matches!(c.wire, Wire::Blob)) {
-            return desc_text_ttype(&desc_of_projcol(c));
+            return desc_text_ttype(&desc_of_projcol(c)).map(|tt| (tt, true));
         }
     }
     let (t, sub) = match &plan {
@@ -124829,7 +124884,7 @@ fn subq_text_ttype(sql: &str, db_opt: &Option<Database>) -> Option<u16> {
             (if matches!(col_kind(&d), Some(ColKind::Text)) { 448 } else { 0 }, d.sub_type as i32)
         }
     };
-    (matches!(t, 448 | 452) && sub >= 0).then_some(sub as u16)
+    (matches!(t, 448 | 452) && sub >= 0).then_some((sub as u16, false))
 }
 
 /// The collation a subquery's folded text values compare under against
@@ -124844,12 +124899,22 @@ fn subq_text_ttype(sql: &str, db_opt: &Option<Database>) -> Option<u16> {
 /// character set, or carries a different ICU collation of its own.
 fn subq_fold_coll(
     lhs: Option<&Tok>,
-    inner: Option<u16>,
+    inner: Option<(u16, bool)>,
     outer_cols: &[RelationColumn],
     outer_descs: &[Descriptor],
 ) -> Option<FoldColl> {
     let icu = |t: u16| fire_crab_ods::coll::icu_strength_of_ttype(t).is_some();
-    let Some(it) = inner.filter(|&t| icu(t)) else { return Some(FoldColl::Plain) };
+    // a blob decides, the left one first ([blob_decides])
+    if let Some(d) = lhs.and_then(|l| lhs_col_desc(l, outer_cols, outer_descs)) {
+        if d.dtype == dtype::BLOB {
+            return Some(FoldColl::Plain);
+        }
+        if let (Some((it, true)), Some(ot)) = (inner, desc_text_ttype(&d).filter(|&t| icu(t))) {
+            let same_set = fire_crab_ods::intl::charset_id(ot as i16) == fire_crab_ods::intl::charset_id(it as i16);
+            return same_set.then_some(if ot == it { FoldColl::Plain } else { FoldColl::Wrap(it) });
+        }
+    }
+    let Some(it) = inner.map(|(t, _)| t).filter(|&t| icu(t)) else { return Some(FoldColl::Plain) };
     let Some(Tok::Ident(name)) = lhs else { return None };
     let bare = name.rsplit('.').next().unwrap_or(name);
     let bare = canon_ident(bare).unwrap_or_else(|| bare.to_string());
@@ -124874,13 +124939,18 @@ fn corr_icu_ttype(id: usize, sql: &str, db_opt: &Option<Database>) -> Option<u16
 /// [subq_text_ttype] for a REGISTERED per-row subquery, planned as
 /// [corr_icu_ttype] plans it.
 fn corr_text_ttype(id: usize, sql: &str, db_opt: &Option<Database>) -> Option<u16> {
-    subq_text_ttype(sql, db_opt).or_else(|| {
+    corr_text(id, sql, db_opt).map(|(tt, _)| tt)
+}
+
+/// [subq_text] for a REGISTERED per-row subquery.
+fn corr_text(id: usize, sql: &str, db_opt: &Option<Database>) -> Option<(u16, bool)> {
+    subq_text(sql, db_opt).or_else(|| {
         let t = corr_template(id)?;
         if !t.params.is_empty() {
             return None;
         }
         let text = subst_out_markers(&t.text, &|_| Some("NULL".to_string()))?;
-        subq_text_ttype(&text, db_opt)
+        subq_text(&text, db_opt)
     })
 }
 
@@ -124910,10 +124980,19 @@ fn lhs_col_desc(t: &Tok, outer_cols: &[RelationColumn], outer_descs: &[Descripto
 /// this cannot type beside an ICU set, texts of two character sets, two
 /// different ICU collations, or an ICU column beside a set this cannot
 /// type.
-fn corr_member_coll(inner: Option<u16>, lhs: Option<Descriptor>) -> Option<Option<u16>> {
+fn corr_member_coll(inner: Option<(u16, bool)>, lhs: Option<Descriptor>) -> Option<Option<u16>> {
     let icu = |t: u16| fire_crab_ods::coll::icu_strength_of_ttype(t).is_some();
     let cs = |t: u16| fire_crab_ods::intl::charset_id(t as i16);
     let lt = lhs.as_ref().and_then(desc_text_ttype);
+    // a blob decides, the left one first ([blob_decides])
+    let lhs_blob = lhs.as_ref().is_some_and(|d| d.dtype == dtype::BLOB);
+    if let (Some(l), Some((i, inner_blob))) = (lt, inner) {
+        if (lhs_blob || inner_blob) && (icu(l) || icu(i)) {
+            let tt = if lhs_blob { l } else { i };
+            return (cs(l) == cs(i)).then_some(Some(tt).filter(|&t| icu(t)));
+        }
+    }
+    let inner = inner.map(|(t, _)| t);
     match (lt.filter(|&t| icu(t)), inner.filter(|&t| icu(t))) {
         (None, None) => Some(None),
         (Some(o), Some(i)) => (o == i).then_some(Some(o)),
@@ -124951,6 +125030,7 @@ fn corr_subq_raw(id: usize, sql: &str, db_opt: &Option<Database>) -> RawExpr {
 /// The name of a UTF8 ICU collation's ttype.
 fn icu_coll_name(tt: u16) -> Option<&'static str> {
     match tt >> 8 {
+        0 if tt == u16::from(fire_crab_ods::intl::CS_UTF8) => Some("UCS_BASIC"),
         2 => Some("UNICODE"),
         3 => Some("UNICODE_CI"),
         4 => Some("UNICODE_CI_AI"),
@@ -147167,6 +147247,50 @@ fn cmp_text_charset(e: &Expr, descs: &[Descriptor]) -> Option<u8> {
     }
 }
 
+/// WHERE A TEXT BLOB IS COMPARED, ITS COLLATION DECIDES - the left one's
+/// when both sides are blobs, and a blob without one compares bytes against
+/// a collated column too (cvt2.cpp `CVT2_blob_compare`: the blob is the first
+/// argument, and `obj1` compares). Measured on 2182, 'ab' against 'AB': a
+/// plain blob and a UNICODE_CI VARCHAR are different from either side, a
+/// UNICODE_CI blob and a plain one equal only when the first stands left.
+fn blob_decides(l: Expr, r: Expr, descs: &[Descriptor]) -> (Expr, Expr) {
+    use fire_crab_ods::intl;
+    fn blob_tt(e: &Expr, descs: &[Descriptor]) -> Option<u16> {
+        match e {
+            Expr::BlobText(_, cs) => Some(u16::from(*cs)),
+            Expr::Collate(a, tt) => blob_tt(a, descs).map(|_| *tt),
+            // a function over a blob answers one (`UPPER(<blob>)`)
+            e => {
+                blob_result(e, descs)?;
+                explicit_collate_of(e, descs).or_else(|| cmp_text_charset(e, descs).map(u16::from))
+            }
+        }
+    }
+    fn bare(e: Expr) -> Expr {
+        match e {
+            Expr::Collate(a, _) => bare(*a),
+            e => e,
+        }
+    }
+    let (tt, left) = match (blob_tt(&l, descs), blob_tt(&r, descs)) {
+        (Some(tt), _) => (tt, true),
+        (None, Some(tt)) => (tt, false),
+        _ => return (l, r),
+    };
+    let other = if left { &r } else { &l };
+    let carried = explicit_collate_of(other, descs);
+    let collated = carried.is_some_and(|c| intl::collation_id(c as i16) != 0) || expr_reads_coll(other, descs);
+    if !collated || carried == Some(tt) || intl::byte_carrier(intl::charset_id(tt as i16)) {
+        return (l, r);
+    }
+    let decided = |e: Expr| Expr::Collate(Box::new(bare(e)), tt);
+    if left {
+        (decided(l), bare(r))
+    } else {
+        (bare(l), decided(r))
+    }
+}
+
 fn cmp_sides(lhs: Expr, rhs: Expr, descs: &[Descriptor]) -> Option<(Expr, Expr)> {
     // a NULL literal has no type to check against - the comparison is
     // UNKNOWN whatever the other side is. (It types as Int, so without
@@ -147427,6 +147551,7 @@ fn cmp_sides(lhs: Expr, rhs: Expr, descs: &[Descriptor]) -> Option<(Expr, Expr)>
             }
         }
         (ExprType::Text, ExprType::Text) => {
+            let (lhs, rhs) = blob_decides(lhs, rhs, descs);
             // A CARRIER LITERAL AGAINST A COLLATED SIDE takes the
             // collation: the literal's octets are read AS the collated
             // side's charset, exactly as a WHERE term reads them

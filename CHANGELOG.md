@@ -21,6 +21,19 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-19 — a blob decides the comparison it stands in
+
+- A COMPARISON WITH A TEXT BLOB TAKES THE BLOB'S COLLATION (Fixed, `qa/serve-real-blobcollate.sh`,
+  58 checks): the engine puts the blob first (`CVT2_blob_compare`), so a blob without a
+  collation compares bytes against a UNICODE_CI column too, and of two blobs the left one
+  decides. Here the collated side decided whichever it was: 'ab' in a plain blob equalled
+  'AB' in a UNICODE_CI VARCHAR in a join, `=`, IN, NULLIF and IIF. All twelve pairings of
+  a plain and a collated VARCHAR and blob that hold a blob are compared with the engine.
+- IN, `= ANY`, `<> ALL`, `=` AND EXISTS OVER A SUBQUERY OF BLOBS (Converted): its values
+  are compared as the text they hold; the statement was refused.
+- EXISTS OVER TWO BLOBS OF DIFFERENT COLLATIONS is refused (Guarded): the correlation
+  split does not keep which of them was written on the left.
+
 ## v0.5.1 — 2026-12-19
 
 Wrong answers over blobs and over collated columns, and a collation a restore

@@ -82,8 +82,21 @@ both "= ANY, <> ALL over a correlated set" "$Y $TP SET LIST ON^ SELECT ID FROM P
 both "... of blobs without a collation" "$Y $TP SET LIST ON^ INSERT INTO P VALUES (3,'Ab')^ SELECT ID FROM P WHERE V = ANY (SELECT B FROM Y WHERE Y.ID <> P.ID + 5)^ SELECT ID FROM P WHERE V IN (SELECT B FROM Y WHERE Y.ID <> P.ID + 5)^ SELECT ID FROM P WHERE V <> ALL (SELECT B FROM Y WHERE Y.ID <> P.ID + 5)^ COMMIT^ DROP TABLE P^ $Z"
 both "an outer join, UPDATE OR INSERT by it" "$Y $TP SET LIST ON^ SELECT P.ID, Y.ID FROM P LEFT JOIN Y ON Y.A = P.V^ UPDATE OR INSERT INTO Y (ID, A) VALUES (40, 'AB') MATCHING (A)^ SELECT ID FROM Y^ COMMIT^ DROP TABLE P^ $Z"
 refused "POSITION" "SELECT POSITION('B' IN A) FROM Y^"
+# a blob decides the comparison it stands in, the left one of two: every
+# pairing of a plain and a collated VARCHAR and blob, 'ab' against 'AB'
+LR=""
+for t in L:ab R:AB; do LR="$LR CREATE TABLE ${t%:*} (ID INT, VP VARCHAR(9) CHARACTER SET UTF8, VC VARCHAR(9) CHARACTER SET UTF8 COLLATE UNICODE_CI, BP BLOB SUB_TYPE TEXT CHARACTER SET UTF8, BC BLOB SUB_TYPE TEXT CHARACTER SET UTF8 COLLATE UNICODE_CI)^ COMMIT^ INSERT INTO ${t%:*} VALUES (1,'${t#*:}','${t#*:}','${t#*:}','${t#*:}')^ COMMIT^"; done
+for x in VP VC BP BC; do for y in VP VC BP BC; do
+    case "$x$y" in VPVP|VCVC|VPVC|VCVP) continue;; esac
+    q="SELECT COUNT(*) A FROM L JOIN R ON L.$x = R.$y^ SELECT COUNT(*) B FROM L WHERE $x IN (SELECT $y FROM R)^ SELECT COUNT(*) C FROM L WHERE $x <> ALL (SELECT $y FROM R)^ SELECT COUNT(*) D FROM L WHERE $x = (SELECT $y FROM R)^ SELECT COUNT(*) E FROM L WHERE $x IN (SELECT $y FROM R WHERE R.ID = L.ID)^ SELECT IIF(L.$x = R.$y, 1, 0) F, NULLIF(L.$x, R.$y) IS NULL G FROM L JOIN R ON L.ID = R.ID^"
+    # (an EXISTS over two blobs that differ in it is refused, below)
+    case "$x$y" in BPBC|BCBP) ;; *) q="$q SELECT COUNT(*) H FROM L WHERE EXISTS (SELECT 1 FROM R WHERE R.$y = L.$x)^ SELECT COUNT(*) I FROM L WHERE NOT EXISTS (SELECT 1 FROM R WHERE L.$x = R.$y)^";; esac
+    both "$x against $y" "$LR SET LIST ON^ $q COMMIT^ DROP TABLE L^ DROP TABLE R^ COMMIT^"
+done; done
+both "a written COLLATE beside a blob" "$LR SET LIST ON^ SELECT COUNT(*) C FROM L JOIN R ON L.VP COLLATE UNICODE_CI = R.BP^ SELECT COUNT(*) C FROM L JOIN R ON L.BP COLLATE UNICODE_CI = R.BP^ SELECT COUNT(*) C FROM L JOIN R ON L.BP = R.BP COLLATE UNICODE_CI^ SELECT COUNT(*) C FROM L WHERE BP = 'AB' COLLATE UNICODE_CI^ COMMIT^ DROP TABLE L^ DROP TABLE R^ COMMIT^"
+both "IN and a DELETE over a subquery of blobs" "$Y $TP SET LIST ON^ SELECT ID FROM Y WHERE A IN (SELECT B FROM Y)^ DELETE FROM Y WHERE A IN (SELECT V FROM P)^ SELECT ID FROM Y^ COMMIT^ DROP TABLE P^ $Z"
+refused "EXISTS over two blobs that differ in it" "SELECT ID FROM Y Y1 WHERE EXISTS(SELECT 1 FROM Y Y2 WHERE Y2.A = Y1.B)^"
 refused "a correlated subquery over two" "SELECT ID FROM Y Y1 WHERE EXISTS(SELECT 1 FROM Y Y2 WHERE Y2.A = Y1.A AND Y2.ID <> Y1.ID)^"
-refused "IN over a subquery" "SELECT ID FROM Y WHERE A IN (SELECT B FROM Y)^"
 refused "SIMILAR TO" "SELECT ID FROM Y WHERE A SIMILAR TO 'a%'^"
 # each server over the other's file
 for x in "$REAL:$E" "$PORT:$F"; do printf 'SET TERM ^;\n%s\n' "$Y" | on "${x%%:*}" "${x#*:}" >/dev/null; done
@@ -106,5 +119,5 @@ check "a restore keeps it" "$(printf 'SET TERM ^;\n%s\n' "$Q" | on "$PORT" "$R" 
 kill $srv; wait $srv 2>/dev/null; chmod 666 "$R"
 check "... for the engine too" "$(printf 'SET TERM ^;\n%s\n' "$Q" | on "$REAL" "$R" | norm)" "$W"
 echo "ran $ran checks"
-[ $ran = 44 ] || { echo "FAIL expected 44 checks, ran $ran"; fail=1; }
+[ $ran = 58 ] || { echo "FAIL expected 58 checks, ran $ran"; fail=1; }
 exit $fail
