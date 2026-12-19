@@ -458,6 +458,7 @@ tests.bugs.core_5943_test::test_1
 tests.bugs.core_5949_test::test_1
 tests.bugs.core_5957_test::test_1
 tests.bugs.core_5980_test::test_1
+tests.bugs.core_5982_test::test_1
 tests.bugs.core_6000_test::test_1
 tests.bugs.core_6023_test::test_1
 tests.bugs.core_6033_test::test_1
@@ -882,6 +883,7 @@ tests.functional.monitoring.test_02::test_1
 tests.functional.procedure.alter.test_01::test_1
 tests.functional.procedure.alter.test_02::test_1
 tests.functional.procedure.create.test_01::test_1
+tests.functional.procedure.create.test_04::test_1
 tests.functional.procedure.create.test_05::test_1
 tests.functional.role.create.test_01::test_2
 tests.functional.role.create.test_02::test_1
