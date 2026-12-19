@@ -793,11 +793,15 @@ impl BigUint {
 // [Rc4] keeps its name (every read/write site in the server threads an
 // `Option<Rc4>`) and is now any of the three.
 
+#[derive(Clone)]
 enum Cipher {
     Arc4 { s: [u8; 256], i: u8, j: u8 },
     ChaCha(ChaCha20),
 }
 
+/// Clone: the server reads ahead of itself for a cancel while a statement
+/// runs, deciphering a copy of the stream.
+#[derive(Clone)]
 pub struct Rc4 {
     c: Cipher,
 }
@@ -860,6 +864,7 @@ enum Nonce {
 /// ChaCha20 (D. J. Bernstein; the quarter-round and block function of RFC
 /// 7539), as a byte stream: the keystream block is regenerated per 64
 /// bytes and XORed in, the position carried across calls.
+#[derive(Clone)]
 pub struct ChaCha20 {
     state: [u32; 16],
     block: [u8; 64],

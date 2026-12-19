@@ -649,8 +649,21 @@ pub fn set_deadline(at: Option<std::time::Instant>) {
 
 /// Has the running statement's time run out? What every row and loop
 /// iteration asks - the engine's `thread_db::checkCancelState`.
+///
+/// The server's own reasons to end a statement - a cancel, the memory it
+/// may use - are asked here too, through [set_interrupt_poll].
 pub fn timed_out() -> bool {
     DEADLINE.with(|d| d.get()).is_some_and(|at| std::time::Instant::now() >= at)
+        || INTERRUPT_POLL.with(|p| p.get()).is_some_and(|f| f())
+}
+
+thread_local! {
+    static INTERRUPT_POLL: std::cell::Cell<Option<fn() -> bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [timed_out] asks besides the clock; per thread, so per connection.
+pub fn set_interrupt_poll(f: Option<fn() -> bool>) {
+    INTERRUPT_POLL.with(|p| p.set(f));
 }
 
 /// The engine's `isc_deadlock` / `isc_update_conflict` /

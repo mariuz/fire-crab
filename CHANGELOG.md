@@ -17,6 +17,28 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-19 — a running statement can be ended
+
+- **ONE QUERY COULD END THE SERVER** (Bug, in every release so far,
+  `qa/serve-real-cancel.sh`). A result too large to collect ran until the
+  allocator aborted the process, and every other connection went with it
+  (upstream `core_6458` took the test after it down). A statement that meets
+  the limit raises the engine's own "unable to allocate memory from operating
+  system" (HY001) and the server carries on. The limit is three quarters of
+  the machine's memory, or of the address space the process is held to;
+  `FC_MEMORY_LIMIT` (megabytes) sets another, 0 none. The engine spills to
+  disk where this server collects, so it answers some queries this one now
+  refuses.
+- **A CANCEL IS HEARD WHILE THE STATEMENT RUNS** (Converted, the same gate):
+  Ctrl-C in isql and `fb_cancel_operation` end it with HY008 "operation was
+  cancelled", past any WHEN ANY, and `fb_cancel_disable` is kept. The packet
+  was read only when the statement was over. Not under wire compression.
+- **A COUNT OVER A DERIVED TABLE OR A CTE KEEPS NO ROW** (Fixed,
+  `qa/serve-real-joinmem.sh`), as one over a join already did: five catalog
+  relations multiplied count in 19 MB. Nor does COUNT(*) compute the columns
+  of the query below it, so one that would raise does not.
+- **COUNT(*) OVER A JOIN TAKES AN ORDER BY** (Converted): it was refused.
+
 ## v0.4.1 — 2026-12-19
 
 Move to this one from every version before it: altering or dropping a routine

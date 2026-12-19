@@ -105,6 +105,16 @@ SET TERM ^;
 EXECUTE BLOCK RETURNS (N INTEGER) AS BEGIN SELECT COUNT(*) FROM W A, W B INTO :N; SUSPEND; END^
 SET TERM ;^" "25601"
 
+both "1 over a derived table, a CTE, a UNION ALL of the product" "SELECT COUNT(*) FROM (SELECT A.ID I FROM W A, W B, W C);
+WITH Q AS (SELECT A.V I FROM W A, W B, W C) SELECT COUNT(*), COUNT(I) FROM Q;
+SELECT COUNT(*) FROM (SELECT A.ID I FROM W A, W B, W C UNION ALL SELECT B.ID FROM W A, W B);
+SELECT COUNT(*) FROM (SELECT A.ID I FROM W A, W B, W C) WHERE I < 3;" "4096000"
+both "1 ordered: one row, by its ordinal" "SELECT COUNT(*) FROM W A, W B ORDER BY 1;
+SELECT COUNT(*) FROM W A JOIN W B ON A.ID = B.V ORDER BY 1 DESC;
+SELECT COUNT(*) FROM W A, W B ORDER BY 2;" "25600"
+both "1 a derived table's raiser, past and before the count" "SELECT COUNT(*) FROM (SELECT 1 / (A.ID - 3) Q FROM W A, W B);
+SELECT COUNT(Q) FROM (SELECT 1 / (A.ID - 3) Q FROM W A, W B);"
+
 echo "--- 2 the BLR request's nested loops"
 asset "2 SHOW DEPENDENCIES of a table, as a set" "SHOW DEPENDENCIES TEST;" "V_TEST1"
 both "2 of a view, a procedure, a trigger" "SHOW DEPENDENCIES V_TEST2;

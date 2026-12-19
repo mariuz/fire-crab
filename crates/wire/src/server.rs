@@ -195,6 +195,11 @@ fn enable_wire_compression() {
 }
 
 fn read_n(s: &mut TcpStream, dec: &mut Option<Rc4>, n: usize) -> std::io::Result<Vec<u8>> {
+    CANCEL_WATCH.with(|c| {
+        if let Some(w) = c.borrow_mut().as_mut() {
+            w.taken += n;
+        }
+    });
     let compressed = ZIN.with(|z| z.borrow().is_some());
     if !compressed {
         // out of what one `recv` brought, not one `recv` per field: a
@@ -10156,6 +10161,20 @@ impl RowSource {
             // relation - and raise on a row the engine never reaches.
             // It passes rows through, which is what it does to them.
             RowSource::Sort { input, keys, .. } if keys.is_empty() => input.for_each(db, sink),
+            // A QUERY'S ROWS, as it produces them: a COUNT over a derived
+            // table of a join holds none of them. [branch_rows_each] has
+            // no way to stop early, so a sink that says Stop is not asked
+            // again and the rest of the walk is thrown away.
+            RowSource::PlanRows(plan) => {
+                let mut flow = Flow::Continue;
+                branch_rows_each(plan, db, &[], &mut |row| {
+                    if !matches!(flow, Flow::Stop) {
+                        flow = sink(row)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(flow)
+            }
             // A LEFT or INNER join STREAMS ITS DRIVER. Both read only
             // the outer row in hand, so "concatenating the per-row
             // results IS the whole-pass result" - the identity the
@@ -10569,7 +10588,22 @@ impl RowSource {
                 // server down before the first count was made
                 if key_fids.is_empty() && key_exprs.is_empty() && gitems.iter().all(counts_by_row) {
                     let mut row = vec![0i64; gitems.len()];
-                    input.for_each(db, &mut |r| {
+                    // COUNT(*) asks no column of the query below, and a
+                    // column nobody asks for is not computed (so it does
+                    // not raise either: measured)
+                    let below = match &**input {
+                        RowSource::Filter { input, pred: None } => &**input,
+                        other => other,
+                    };
+                    let bare = match below {
+                        RowSource::PlanRows(p)
+                            if gitems.iter().all(|g| matches!(g, GItem::Const(_) | GItem::Agg(_, AggSrc::Star, _))) =>
+                        {
+                            without_columns(p).map(|p| RowSource::PlanRows(std::rc::Rc::new(p)))
+                        }
+                        _ => None,
+                    };
+                    bare.as_ref().unwrap_or(input).for_each(db, &mut |r| {
                         for (n, g) in row.iter_mut().zip(gitems) {
                             *n += match g {
                                 GItem::Const(_) => 0,
@@ -39955,6 +39989,201 @@ fn arm_deadline(d: Option<(std::time::Instant, i32)>) {
     fire_crab_exe::set_deadline(d.map(|d| d.0));
 }
 
+/// How a running statement hears a cancel. The client sends op_cancel on
+/// the same socket and nobody reads it before the statement is done, so
+/// the poll reads AHEAD, into the buffer [read_n] takes from, and looks at
+/// the packets there through a COPY of the cipher. The packet stays where
+/// it is: the loop in [handle] reads it in its turn.
+struct CancelWatch {
+    sock: TcpStream,
+    /// the cipher as it stood when the statement was armed
+    dec: Option<Rc4>,
+    /// the bytes [read_n] has handed out since
+    taken: usize,
+    /// when to look again
+    next: std::time::Instant,
+}
+
+/// Why the poll ended the statement.
+#[derive(Clone, Copy, PartialEq)]
+enum Interrupt {
+    None,
+    Cancelled,
+    Memory,
+}
+
+thread_local! {
+    static CANCEL_WATCH: std::cell::RefCell<Option<CancelWatch>> = const { std::cell::RefCell::new(None) };
+    static INTERRUPT: std::cell::Cell<Interrupt> = const { std::cell::Cell::new(Interrupt::None) };
+    /// `fb_cancel_disable` (isql's state between statements): a raise is
+    /// ignored (jrd.cpp JRD_cancel_operation)
+    static CANCEL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+const FB_CANCEL_DISABLE: i32 = 1;
+const FB_CANCEL_ENABLE: i32 = 2;
+const FB_CANCEL_RAISE: i32 = 3;
+/// how often a running statement looks at its socket and its memory
+const INTERRUPT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// A statement begins (or a fetch of it): from here on it can be ended.
+fn arm_interrupts(s: &TcpStream, dec: &Option<Rc4>) {
+    INTERRUPT.with(|i| i.set(Interrupt::None));
+    let next = std::time::Instant::now() + INTERRUPT_EVERY;
+    CANCEL_WATCH.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.as_mut() {
+            Some(w) => {
+                w.dec = dec.clone();
+                w.taken = 0;
+                w.next = next;
+            }
+            None => {
+                *c = s.try_clone().ok().map(|sock| CancelWatch { sock, dec: dec.clone(), taken: 0, next });
+            }
+        }
+    });
+    fire_crab_exe::set_interrupt_poll(Some(poll_interrupts));
+}
+
+/// What [fire_crab_exe::timed_out] asks on every row and loop iteration:
+/// nearly always one counter, twenty times a second a look.
+fn poll_interrupts() -> bool {
+    if INTERRUPT.with(|i| i.get()) != Interrupt::None {
+        return true;
+    }
+    let n = POLLS.with(|p| {
+        let n = p.get().wrapping_add(1);
+        p.set(n);
+        n
+    });
+    if n % 16 != 0 {
+        return false;
+    }
+    let why = CANCEL_WATCH.with(|c| {
+        let Ok(mut c) = c.try_borrow_mut() else { return Interrupt::None };
+        let Some(w) = c.as_mut() else { return Interrupt::None };
+        let now = std::time::Instant::now();
+        if now < w.next {
+            return Interrupt::None;
+        }
+        w.next = now + INTERRUPT_EVERY;
+        if cancel_waits(w) {
+            Interrupt::Cancelled
+        } else if memory_exhausted() {
+            Interrupt::Memory
+        } else {
+            Interrupt::None
+        }
+    });
+    INTERRUPT.with(|i| i.set(why));
+    why != Interrupt::None
+}
+
+/// Is an op_cancel that raises the next thing on the wire?
+fn cancel_waits(w: &mut CancelWatch) -> bool {
+    use std::io::Read;
+    // (under wire compression the bytes are deflated and a copy of the
+    // inflater would have to run ahead: a cancel waits its turn there)
+    if ZIN.with(|z| z.borrow().is_some()) {
+        return false;
+    }
+    let raw: Vec<u8> = RIN.with(|r| {
+        let Ok(mut r) = r.try_borrow_mut() else { return Vec::new() };
+        let (buf, at) = &mut *r;
+        // what a client may send unasked is a cancel, so a statement that
+        // runs for hours reads ahead a few packets and not a flood
+        if buf.len() - *at < 64 && w.sock.set_nonblocking(true).is_ok() {
+            let mut more = [0u8; 256];
+            let got = w.sock.read(&mut more);
+            let _ = w.sock.set_nonblocking(false);
+            if let Ok(g) = got {
+                buf.extend_from_slice(&more[..g]);
+            }
+        }
+        buf[*at..].iter().take(64).copied().collect()
+    });
+    if raw.len() < 8 {
+        return false;
+    }
+    let plain = match &w.dec {
+        Some(c) => {
+            let mut c = c.clone();
+            c.transform(&vec![0u8; w.taken]);
+            c.transform(&raw)
+        }
+        None => raw,
+    };
+    let mut disabled = CANCEL_DISABLED.with(|d| d.get());
+    for p in plain.chunks_exact(8) {
+        let int = |b: &[u8]| i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        if int(&p[..4]) != OP_CANCEL {
+            return false;
+        }
+        match int(&p[4..]) {
+            FB_CANCEL_DISABLE => disabled = true,
+            FB_CANCEL_ENABLE => disabled = false,
+            FB_CANCEL_RAISE if !disabled => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Has this process taken more memory than it may? A result collected
+/// without bound used to end in the allocator's abort, which took every
+/// other connection with it; the statement that is running when the limit
+/// is met ends instead, with the engine's isc_virmemexh.
+fn memory_exhausted() -> bool {
+    let limit = memory_limit();
+    if limit == 0 || resident_bytes() < limit {
+        return false;
+    }
+    // freed memory the allocator kept is not in use: give it back, ask again
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc's own, thread-safe, no pointers pass
+        unsafe { malloc_trim(0) };
+    }
+    resident_bytes() >= limit
+}
+
+/// The resident size of this process; 0 where there is no /proc.
+fn resident_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|t| t.split(' ').nth(1).and_then(|n| n.parse::<u64>().ok()))
+        .map_or(0, |pages| pages * 4096)
+}
+
+/// Three quarters of what the machine has, or of the address space this
+/// process is held to when that is less. `FC_MEMORY_LIMIT` (megabytes)
+/// says otherwise; 0 = no limit.
+fn memory_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if let Some(mb) = std::env::var("FC_MEMORY_LIMIT").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return mb << 20;
+        }
+        let number = |file: &str, key: &str, nth: usize| {
+            std::fs::read_to_string(file).ok().and_then(|t| {
+                t.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(nth)?.parse::<u64>().ok())
+            })
+        };
+        let machine = number("/proc/meminfo", "MemTotal:", 1).map(|kb| kb << 10);
+        let held = number("/proc/self/limits", "Max address space", 3);
+        match (machine, held) {
+            (Some(a), Some(b)) => a.min(b) / 4 * 3,
+            (Some(a), None) | (None, Some(a)) => a / 4 * 3,
+            (None, None) => 0,
+        }
+    })
+}
+
 /// The poll: `Err` once the running statement's time is up.
 fn check_deadline() -> Result<(), EvalErr> {
     if fire_crab_exe::timed_out() {
@@ -39966,11 +40195,18 @@ fn check_deadline() -> Result<(), EvalErr> {
 /// A cancel, or the end of the attachment: no WHEN handler answers one
 /// (`isc_cancelled` in a WHEN ANY, measured), and it names no place.
 fn ends_the_statement(e: &EvalErr) -> bool {
-    matches!(e, EvalErr::StatementTimeout(_) | EvalErr::AttShutdown(_))
+    matches!(
+        e,
+        EvalErr::StatementTimeout(_) | EvalErr::AttShutdown(_) | EvalErr::Cancelled | EvalErr::MemoryExhausted
+    )
 }
 
 fn timed_out_err() -> EvalErr {
-    EvalErr::StatementTimeout(TIMEOUT_CODE.with(|c| c.get()))
+    match INTERRUPT.with(|i| i.get()) {
+        Interrupt::Cancelled => EvalErr::Cancelled,
+        Interrupt::Memory => EvalErr::MemoryExhausted,
+        Interrupt::None => EvalErr::StatementTimeout(TIMEOUT_CODE.with(|c| c.get())),
+    }
 }
 
 /// `SET BIND OF <type> TO {<type> | LEGACY | NATIVE}` (parse.y
@@ -70640,20 +70876,13 @@ fn branch_rows_each(
     // path with the other blocking shapes.
     if let Plan::Derived { inner, cols, filter, windows, order_by, .. } = plan {
         if windows.is_empty() && order_by.is_empty() {
-            let rows = branch_rows_res(inner, db, args)?;
-            let filtered = RowSource::Filter {
-                input: Box::new(RowSource::Rows(rows)),
-                pred: bind_filter_eval(filter, args)?,
-            }
-            .rows(db)?;
-            for values in &filtered {
-                let mut row = Vec::with_capacity(cols.len());
-                for c in cols {
-                    row.push(c.value_of(values)?);
+            let pred = bind_filter_eval(filter, args)?;
+            return branch_rows_each(inner, db, args, &mut |values| {
+                if !pred.as_ref().map_or(Ok(true), |p| p.matches(&values))? {
+                    return Ok(());
                 }
-                sink(row)?;
-            }
-            return Ok(());
+                sink(cols.iter().map(|c| c.value_of(&values)).collect::<Result<_, _>>()?)
+            });
         }
     }
     if matches!(plan, Plan::Project { windows, gen_cols, .. } if !windows.is_empty() || !gen_cols.is_empty())
@@ -70662,6 +70891,19 @@ fn branch_rows_each(
             sink(row)?;
         }
         return Ok(());
+    }
+    // an unsorted JOIN hands its rows on as it walks
+    if let Plan::Join { base, base_width, parts, cols, filter, order_by, defer } = plan {
+        if order_by.is_empty() {
+            let filter = bind_filter_eval(filter, args)?;
+            let parts = bind_parts_eval(parts, args)?;
+            let base = resolve_driver_base(db, base, defer, &filter);
+            join_rowsource(&base, *base_width, &parts, &filter).for_each(db, &mut |values| {
+                sink(cols.iter().map(|c| c.value_of(&values)).collect::<Result<_, _>>()?)?;
+                Ok(Flow::Continue)
+            })?;
+            return Ok(());
+        }
     }
     if let Plan::Project { rel, formats, cols, filter, order_by, index, .. } = plan {
         let filter = bind_filter_eval(filter, args)?;
@@ -70674,13 +70916,10 @@ fn branch_rows_each(
             cols,
         );
         src.prune_leaf(project_read_len(plan));
-        for values in &src.rows(db)? {
-            let mut row = Vec::with_capacity(cols.len());
-            for c in cols {
-                row.push(c.value_of(values)?);
-            }
-            sink(row)?;
-        }
+        src.for_each(db, &mut |values| {
+            sink(cols.iter().map(|c| c.value_of(&values)).collect::<Result<_, _>>()?)?;
+            Ok(Flow::Continue)
+        })?;
         return Ok(());
     }
     // everything else - grouped, distinct, sorted unions, procedure
@@ -75879,15 +76118,14 @@ fn plan_query_inner_at_body(
             if let [SelItem::Agg(AggFn::Count, AggTarget::Star, None)] = items.as_slice() {
                 // a lifted per-row subquery in the WHERE counts at fetch
                 let where_corr = where_s.is_some_and(|w| w.contains("FC$CORR("));
-                if group_s.is_some() || having_s.is_some() || where_corr {
+                // (an ORDER BY of the one row changes nothing, but names
+                // its key as in any select list: the fold resolves it)
+                if group_s.is_some() || having_s.is_some() || where_corr || order_s.is_some() {
                     return plan_join(
                         &proj, &left, &join, where_s, group_s, having_s, order_s, db,
                         &db_all, proj_params, params,
                     )
                     .or_else(|| from_names_view.then_some(Plan::Refused));
-                }
-                if order_s.is_some() {
-                    return from_names_view.then_some(Plan::Refused);
                 }
                 // THE COUNT IS TAKEN AT FETCH, by the join's own fold - the
                 // plan the grouped and correlated shapes above already
@@ -85339,6 +85577,26 @@ fn same_group_keys(a: &[Value], b: &[Value], keys: &[OrderKey]) -> Result<bool, 
     Ok(true)
 }
 
+/// The same query with an empty select list: the rows it would answer, to
+/// be counted. A window, a generator or a DISTINCT makes the columns part
+/// of what the rows are, and a UNION computes them for its map: `None`.
+fn without_columns(p: &Plan) -> Option<Plan> {
+    let plain = match p {
+        Plan::Project { windows, gen_cols, .. } => windows.is_empty() && gen_cols.is_empty(),
+        Plan::Derived { windows, .. } => windows.is_empty(),
+        Plan::Join { .. } => true,
+        _ => false,
+    };
+    if !plain {
+        return None;
+    }
+    let mut p = p.clone();
+    if let Plan::Project { cols, .. } | Plan::Derived { cols, .. } | Plan::Join { cols, .. } = &mut p {
+        cols.clear();
+    }
+    Some(p)
+}
+
 /// Does this item fold a row at a time into nothing but a count?
 fn counts_by_row(g: &GItem) -> bool {
     matches!(
@@ -87989,6 +88247,8 @@ const GDS_DECFLOAT_DIVIDE_BY_ZERO: i32 = 335545139;
 /// isc_decfloat_overflow - "Decimal float overflow.  The exponent of a
 /// result is greater than the magnitude allowed." (SQLSTATE 22003)
 const GDS_CANCELLED: i32 = 335544794;
+/// isc_virmemexh: unable to allocate memory from operating system
+const GDS_VIRMEMEXH: i32 = 335544430;
 const GDS_SES_RESET_ERR: i32 = 335545206;
 const GDS_SES_RESET_OPEN_TRANS: i32 = 335545207;
 const GDS_SES_RESET_WARN: i32 = 335545208;
@@ -88827,6 +89087,14 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(GDS_ATT_SHUTDOWN)
                 .int(1) // isc_arg_gds
                 .int(*why);
+        }
+        EvalErr::Cancelled => {
+            w.int(1) // isc_arg_gds
+                .int(GDS_CANCELLED);
+        }
+        EvalErr::MemoryExhausted => {
+            w.int(1) // isc_arg_gds
+                .int(GDS_VIRMEMEXH);
         }
         EvalErr::StatementTimeout(code) => {
             w.int(1) // isc_arg_gds
@@ -106932,6 +107200,10 @@ enum EvalErr {
     /// the statement ran past its time: `isc_cancelled` (HY008) and the
     /// limit that said so (`thread_db::checkCancelState`)
     StatementTimeout(i32),
+    /// the client's op_cancel met the statement running ([cancel_waits])
+    Cancelled,
+    /// the statement met the server's memory limit ([memory_exhausted])
+    MemoryExhausted,
     /// the attachment was told to go while its statement ran
     /// ([Database::kick_reason]): `isc_att_shutdown` and why
     AttShutdown(i32),
@@ -149745,6 +150017,7 @@ fn after_auth(
                     read_int(&mut s, &mut dec)?; // p_sqlst_flags
                 }
                 arm_deadline(statement_deadline(0));
+                arm_interrupts(&s, &dec);
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
                 privs::act_as(user, &database);
                 CURRENT_SQL.with(|c| *c.borrow_mut() = stmt_text_decode(&sql, att_cs.id));
@@ -149940,6 +150213,7 @@ fn after_auth(
                     read_int(&mut s, &mut dec)?; // p_sqlst_flags
                 }
                 arm_deadline(statement_deadline(0));
+                arm_interrupts(&s, &dec);
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
                 let raw_text = stmt_text_decode(&sql, att_cs.id);
                 RAW_STMT.with(|r| *r.borrow_mut() = raw_text.clone());
@@ -150809,6 +151083,7 @@ fn after_auth(
                     None => deadlines.remove(&cur_stmt),
                 };
                 arm_deadline(deadline);
+                arm_interrupts(&s, &dec);
                 if let Some(d) = database.as_mut() {
                     d.statement_begins();
                 }
@@ -152304,6 +152579,7 @@ fn after_auth(
                 // execute come ahead of the error they were kept with)
                 let owed = matches!(&*plan, Plan::ProcRows { then: Some(e), .. } if ends_the_statement(e));
                 arm_deadline(if owed { None } else { deadlines.get(&cur_stmt).copied() });
+                arm_interrupts(&s, &dec);
                 if let Err(e) = check_deadline() {
                     respond_eval_error(&mut s, &mut enc, &e)?;
                     continue;
@@ -153372,7 +153648,13 @@ fn after_auth(
                 // NO response - it is fire-and-forget (server.cpp: op_cancel
                 // -> cancel_operation, no send). Reading a second int or
                 // replying desyncs the stream.
-                read_int(&mut s, &mut dec)?; // p_co_kind
+                // A raise was honoured by the statement it interrupted
+                // ([cancel_waits]) and has nothing left to end here.
+                match read_int(&mut s, &mut dec)? {
+                    FB_CANCEL_DISABLE => CANCEL_DISABLED.with(|d| d.set(true)),
+                    FB_CANCEL_ENABLE => CANCEL_DISABLED.with(|d| d.set(false)),
+                    _ => {}
+                }
             }
             x if x == OP_CREATE_BLOB || x == OP_CREATE_BLOB2 => {
                 // p_blob: [bpb (blob2 only)], transaction, a zero quad
@@ -154450,6 +154732,7 @@ fn after_auth(
                     None => deadlines.remove(&cur_stmt),
                 };
                 arm_deadline(deadline);
+                arm_interrupts(&s, &dec);
                 if let Some(d) = database.as_mut() {
                     d.statement_begins();
                 }
