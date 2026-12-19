@@ -180,6 +180,8 @@ esac
 # hands out 0:1, and neither number is a fact about the statement
 both "the running statement, its state and its SQL text" \
   "SELECT MON\$STATE AS ST, CAST(MON\$SQL_TEXT AS VARCHAR(200)) AS SQLT FROM MON\$STATEMENTS;"
+both "...with the comments it was written with" \
+  "SELECT /* MY TAG */ COUNT(*) AS N, MAX(CAST(MON\$SQL_TEXT AS VARCHAR(200))) AS SQLT FROM MON\$STATEMENTS WHERE MON\$SQL_TEXT CONTAINING '/* MY TAG */';"
 # ...and it belongs to an attachment and a transaction this server also
 # names, which is what makes the four tables one picture
 ran=$((ran + 1))

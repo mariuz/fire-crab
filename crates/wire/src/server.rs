@@ -9563,11 +9563,15 @@ fn publish_stmts(
     cur_stmt: i32,
     cur_sql: &str,
     parked: &std::collections::HashMap<i32, StmtSlot>,
+    written: &mut std::collections::HashMap<i32, String>,
 ) {
     let Some(db) = database.as_ref() else { return };
+    // a handle that is gone takes its text with it
+    written.retain(|h, _| *h == cur_stmt || parked.contains_key(h));
+    let text = |h: i32, sql: &str| written.get(&h).cloned().unwrap_or_else(|| sql.to_string());
     let mut rows: Vec<StmtRow> = Vec::new();
     if !cur_sql.is_empty() {
-        rows.push(StmtRow { handle: cur_stmt, sql: cur_sql.to_string(), active: true });
+        rows.push(StmtRow { handle: cur_stmt, sql: text(cur_stmt, cur_sql), active: true });
     }
     let mut handles: Vec<i32> = parked.keys().copied().collect();
     handles.sort_unstable();
@@ -9577,7 +9581,7 @@ fn publish_stmts(
         }
         if let Some(sl) = parked.get(&h) {
             if !sl.sql.is_empty() {
-                rows.push(StmtRow { handle: h, sql: sl.sql.clone(), active: false });
+                rows.push(StmtRow { handle: h, sql: text(h, &sl.sql), active: false });
             }
         }
     }
@@ -149649,6 +149653,10 @@ fn after_auth(
     // the last op_execute carried for them, and the last DML's per-verb
     // affected counts (what isc_info_sql_records reports).
     let mut stmt_sql = String::new();
+    // the text as the client wrote it, by handle, where the planner's copy
+    // differs: MON$SQL_TEXT keeps the comments (a tool finds its own
+    // statement by one, upstream core_6458)
+    let mut written: std::collections::HashMap<i32, String> = std::collections::HashMap::new();
     // Rc, so a cached plan is ADOPTED rather than copied: cloning the
     // plan out of the statement cache was most of what a hit cost.
     let mut plan: std::rc::Rc<Plan> = std::rc::Rc::new(Plan::Scalar(
@@ -149797,7 +149805,7 @@ fn after_auth(
         // asks - it named the snapshot transaction idle and isql's
         // spare one active, exactly backwards from the engine.
         publish_txs(&database, attach_id);
-        publish_stmts(&database, attach_id, cur_stmt, &stmt_sql, &stmts);
+        publish_stmts(&database, attach_id, cur_stmt, &stmt_sql, &stmts, &mut written);
         // THE READER'S VIEW OF THE CATALOG for this request: the
         // attachment's own transaction ids, owner-only - another
         // transaction's uncommitted CREATE TABLE is "Table unknown" here,
@@ -150394,7 +150402,13 @@ fn after_auth(
                         // gathers them
                         fn_calls = std::rc::Rc::new(Vec::new());
                         row_windows.remove(&cur_stmt);
-                        stmt_sql = rewrite_entry_literals(entry_strip_comments(&raw_sql), att_cs.id);
+                        let plain = entry_strip_comments(&raw_sql);
+                        if plain != raw_sql && raw_sql.is_ascii() {
+                            written.insert(cur_stmt, raw_sql.clone());
+                        } else {
+                            written.remove(&cur_stmt);
+                        }
+                        stmt_sql = rewrite_entry_literals(plain, att_cs.id);
                         // a CAST to a DOMAIN spelled as its type ([rewrite_domain_casts])
                         if let Some(t) = rewrite_domain_casts(&stmt_sql, &database) {
                             stmt_sql = t;

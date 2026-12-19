@@ -253,7 +253,18 @@ tests that met one:
       BY). Grouping, FIRST, DISTINCT and a derived table over a lateral PROCEDURE call too
       (procjoin 4). Left: an ambiguous unqualified name is a bare 42000, not the engine's 42702.
 - [ ] `CREATE OR ALTER MAPPING`.
-- [ ] `ALTER DATABASE ENCRYPT`; `CREATE LOCAL TEMPORARY TABLE`; `SET BIND OF`; `ALTER CHARACTER SET`
+- [ ] Results too large for memory (2026-12-19, `qa/serve-real-cancel.sh`): a
+      fold other than COUNT, a fetch and a sort over a join collect every row
+      and raise HY001 at the limit, where the engine streams or spills. A
+      cancel is not heard under wire compression, and one that arrives
+      between two statements is dropped (the engine fails the next one).
+- [ ] LOCAL TEMPORARY TABLES, created and declared. The definition lives in
+      the attachment (or the routine's frame), never in the catalog, and works
+      in a read-only database: it needs a catalog overlay per attachment,
+      where a GLOBAL one is a catalog row. Measured on 2182: DEFAULT,
+      COMPUTED BY and named or key constraints are refused with their own
+      messages, and a view or a routine may not name one.
+- [ ] `ALTER DATABASE ENCRYPT`; `SET BIND OF`; `ALTER CHARACTER SET`
       (measured: the new default collation reaches a CAST and a new column, so it needs collation
       resolution to read the catalog); `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and `SET STATEMENT
       TIMEOUT` (refused, not answered: no timeout is enforced); `EXECUTE STATEMENT .. ON EXTERNAL` in PSQL.

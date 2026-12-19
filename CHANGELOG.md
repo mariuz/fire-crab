@@ -38,6 +38,9 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   relations multiplied count in 19 MB. Nor does COUNT(*) compute the columns
   of the query below it, so one that would raise does not.
 - **COUNT(*) OVER A JOIN TAKES AN ORDER BY** (Converted): it was refused.
+- **MON$SQL_TEXT KEEPS THE STATEMENT'S COMMENTS** (Bug,
+  `qa/serve-real-monitoring.sh`): they were blanked out, and a tool that marks
+  its statement with one did not find it.
 
 ## v0.4.1 — 2026-12-19
 
