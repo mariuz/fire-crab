@@ -353,6 +353,15 @@ pub fn unpacked_length(input: &[u8]) -> u32 {
     result
 }
 
+/// How many bytes at the start of `input` equal its first one. Sixteen at a
+/// time: the blanks of a VARCHAR(32000) are most of what storing a row costs.
+fn repeated(input: &[u8]) -> usize {
+    let Some(&c) = input.first() else { return 0 };
+    let same = [c; 16];
+    let whole = input.chunks_exact(16).take_while(|w| **w == same).count() * 16;
+    whole + input[whole..].iter().take_while(|b| **b == c).count()
+}
+
 /// The run list `Compressor`'s constructor makes of a record (sqz.cpp):
 /// positive = literal bytes, negative = a repeated byte. See [pack].
 pub fn runs(input: &[u8]) -> Vec<i64> {
@@ -400,23 +409,11 @@ pub fn runs(input: &[u8]) -> Vec<i64> {
             left -= m;
         }
         // a run that is long enough
-        let mut max = end - data;
-        if max < MIN_COMPRESS_RUN {
+        if end - data < MIN_COMPRESS_RUN {
             continue;
         }
-        let run_start = data;
-        let c = input[data];
-        loop {
-            if input[data] != c {
-                break;
-            }
-            data += 1;
-            max -= 1;
-            if max == 0 {
-                break;
-            }
-        }
-        let count = data - run_start;
+        let count = repeated(&input[data..]);
+        data += count;
         if count < MIN_COMPRESS_RUN {
             literal(&mut runs, count as i64);
             continue;
@@ -563,6 +560,24 @@ mod tests {
     /// record packs like the two-valued one with the same changes. A model
     /// checker did not get through the growing run list; this is the same
     /// claim by enumeration.
+    #[test]
+    fn a_repeated_byte_is_counted_as_one_at_a_time() {
+        assert_eq!(repeated(&[]), 0);
+        // every length about the block's, ended by another byte or by the
+        // end, from every alignment
+        for lead in 0..17 {
+            for n in 1..70 {
+                for tail in 0..20 {
+                    let mut v = vec![9u8; lead];
+                    v.extend(std::iter::repeat_n(7u8, n));
+                    v.extend((0..tail).map(|i| if i % 3 == 0 { 8 } else { 7 }));
+                    let s = &v[lead..];
+                    assert_eq!(repeated(s), s.iter().take_while(|b| **b == s[0]).count(), "{lead} {n} {tail}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_short_record_packs_and_unpacks() {
         for len in 0..=16usize {

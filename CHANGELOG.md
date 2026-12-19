@@ -32,6 +32,10 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 - IN, `= ANY`, `<> ALL`, `=` AND EXISTS OVER A SUBQUERY OF BLOBS (Converted): its values
   are compared as the text they hold; the statement was refused. So is a scalar subquery
   asked per row, on either side of the comparison or under LIKE, IN, BETWEEN and UPPER.
+- STORING A LONG VARCHAR IS FASTER (Fixed): the compressor counted a repeated byte one
+  at a time, and since v0.4.4 the compiler had made that loop a third slower, which put
+  upstream core_2966 past its 30 seconds. Sixteen bytes at a time now: 100,000 rows of
+  a VARCHAR(32000) take 7.2 s of CPU, 11.4 s before it and 9.7 s in v0.4.4.
 - EXISTS OVER TWO BLOBS OF DIFFERENT COLLATIONS is refused (Guarded): the correlation
   split does not keep which of them was written on the left.
 
