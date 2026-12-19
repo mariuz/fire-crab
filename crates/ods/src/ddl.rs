@@ -9803,6 +9803,21 @@ pub fn next_free_relation_id(file: &mut crate::Image, page_size: usize) -> Resul
     next_relation_id(file, page_size, &rels)
 }
 
+/// The attachment's own tables that still have pages.
+fn private_page_owners(file: &crate::Image) -> std::collections::HashSet<u16> {
+    file.numbered_pages()
+        .skip_while(|(n, _)| *n < crate::PRIVATE_PAGE as usize)
+        .filter(|(_, p)| p[0] == crate::PageType::Pointer as u8)
+        .map(|(_, p)| u16_at(p, 26)) // ppg_relation
+        .filter(|rel| crate::PRIVATE_RELATIONS.contains(rel))
+        .collect()
+}
+
+/// Has the attachment as many tables of its own as it may?
+pub fn private_relations_full(file: &crate::Image) -> bool {
+    private_page_owners(file).len() >= crate::PRIVATE_RELATIONS.len()
+}
+
 fn next_relation_id(
     file: &mut crate::Image,
     page_size: usize,
@@ -9810,7 +9825,9 @@ fn next_relation_id(
 ) -> Result<u16, String> {
     let used: std::collections::HashSet<u64> = rels.iter().map(|(id, _)| *id as u64).collect();
     if file.private_writes {
-        return crate::PRIVATE_RELATIONS.clone().find(|id| !used.contains(&(*id as u64))).ok_or_else(|| "no relation id left".to_string());
+        // (a dropped one keeps its pages until the commit, and its id)
+        let held = private_page_owners(file);
+        return crate::PRIVATE_RELATIONS.clone().find(|id| !used.contains(&(*id as u64)) && !held.contains(id)).ok_or_else(|| "no relation id left".to_string());
     }
     // (an attachment's own tables are not the file's highest ids)
     let fallback = rels.iter().map(|(id, _)| *id).filter(|id| !crate::PRIVATE_RELATIONS.contains(id)).max().unwrap_or(127).max(127) as u64 + 1;

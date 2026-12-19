@@ -24,7 +24,7 @@ mkdir -p "$D"; fail=0; ran=0
 rm -f "$E" "$F"
 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >"$LOG" 2>&1 &
 srv=$!
-trap 'kill $srv 2>/dev/null; rm -f "$E" "$F" "$T".*' EXIT
+trap 'kill $srv 2>/dev/null; rm -f "$E" "$F" "$D"/fc-localtemp-r[ef].fdb "$T".*' EXIT
 i=0; until (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; do i=$((i + 1)); [ $i -lt 50 ] || { echo "FAIL fcwire is not listening on $PORT"; exit 1; }; sleep 0.1; done
 check() { ran=$((ran + 1)); if [ "$2" = "$3" ]; then echo "OK   $1"; else
     echo "DIFF $1"; echo "     got:  [$2]"; echo "     want: [$3]"; fail=1; fi; }
@@ -119,6 +119,28 @@ check "the next attachment is not answered from this one's table" "$(cat "$T.k1"
     "$(for k in 1 2 3; do printf 'A|============|%s|Statement failed, SQLSTATE = 42S02|Dynamic SQL Error|-SQL error code = -204|-Table unknown|-"X"|' $k; done)"
 both "thirty thousand bytes read back" "CREATE LOCAL TEMPORARY TABLE BL (ID INTEGER, B BLOB SUB_TYPE TEXT) ON COMMIT PRESERVE ROWS^ INSERT INTO BL VALUES (1, LPAD('end', 30000, 'x'))^ COMMIT^ SELECT CHAR_LENGTH(B), RIGHT(CAST(SUBSTRING(B FROM 29000) AS VARCHAR(2000)), 5) FROM BL^"
 
+both "RECREATE, over one and over none" "RECREATE LOCAL TEMPORARY TABLE X (A INTEGER)^ COMMIT^ INSERT INTO X VALUES (1)^ COMMIT^ RECREATE LOCAL TEMPORARY TABLE X (Z INTEGER) ON COMMIT PRESERVE ROWS^ COMMIT^ INSERT INTO X VALUES (2)^ COMMIT^ SELECT * FROM X^"
+both "dropped and created again in one transaction: no row of the old one" "SET AUTODDL OFF^ $X COMMIT^ INSERT INTO X VALUES (3, 'a')^ COMMIT^ DROP TABLE X^ CREATE LOCAL TEMPORARY TABLE X (Q INTEGER) ON COMMIT PRESERVE ROWS^ SELECT COUNT(*) FROM X^ INSERT INTO X VALUES (9)^ SELECT * FROM X^ COMMIT^ SELECT * FROM X^"
+both "a thousand rows before the definition is committed, in no time" "SET AUTODDL OFF^ CREATE LOCAL TEMPORARY TABLE L (A INTEGER) ON COMMIT PRESERVE ROWS^ INSERT INTO L SELECT I FROM GENERATE_SERIES(1,4000) AS S(I)^ SAVEPOINT S1^ UPDATE L SET A = -A WHERE MOD(A,3) = 0^ SELECT COUNT(*), SUM(A) FROM L^ ROLLBACK TO S1^ SELECT COUNT(*), SUM(A) FROM L^ RELEASE SAVEPOINT S1^ ALTER TABLE L ADD B INTEGER^ INSERT INTO L VALUES (1, 2)^ SELECT COUNT(*), SUM(B) FROM L^ COMMIT^ SELECT COUNT(*) FROM L^"
+both "CREATE .. AS" "CREATE LOCAL TEMPORARY TABLE X AS (SELECT ID, V FROM P) WITH DATA ON COMMIT PRESERVE ROWS^ COMMIT^ SELECT * FROM X ORDER BY ID^"
+both "used by another transaction: ALTER, DROP" "$X COMMIT^ SELECT COUNT(*) FROM X^ ALTER TABLE X ADD C INTEGER^ DROP TABLE X^ COMMIT^ INSERT INTO X VALUES (1, 'a')^ ALTER TABLE X ADD C INTEGER^ COMMIT^ ALTER TABLE X ADD C INTEGER^ SELECT * FROM X^"
+both "... and indexes" "$X COMMIT^ SELECT COUNT(*) FROM X^ CREATE INDEX XI ON X (A)^ COMMIT^ CREATE INDEX XI ON X (A)^ SELECT COUNT(*) FROM X^ ALTER INDEX XI INACTIVE^ DROP INDEX XI^"
+both "... by the block around an autonomous one" "SET AUTODDL OFF^ $X COMMIT^ INSERT INTO X VALUES (1, 'a')^ EXECUTE BLOCK AS BEGIN EXECUTE STATEMENT 'ALTER TABLE X DROP COLUMN A' WITH AUTONOMOUS TRANSACTION; END^ COMMIT^ SELECT * FROM X^"
+both "the columns' types, as monitored" "CREATE LOCAL TEMPORARY TABLE X (A REAL, B LONG FLOAT, C NCHAR(2), D BINARY(4), E BLOB, F BLOB SUB_TYPE TEXT SEGMENT SIZE 2000 CHARACTER SET WIN1250, G NUMERIC(9,2), H VARCHAR(3) CHARACTER SET UTF8 COLLATE UNICODE_CI)^ COMMIT^
+SELECT MON\$FIELD_NAME, MON\$FIELD_TYPE, MON\$FIELD_SUB_TYPE, MON\$FIELD_LENGTH, MON\$CHAR_LENGTH, MON\$CHARACTER_SET_ID, MON\$COLLATION_ID FROM MON\$LOCAL_TEMPORARY_TABLE_COLUMNS ORDER BY MON\$FIELD_POSITION^"
+
+# A READ-ONLY DATABASE takes them, and not one byte of it changes
+RE="$D/fc-localtemp-re.fdb"; RF="$D/fc-localtemp-rf.fdb"; rm -f "$RE" "$RF"
+for x in "$REAL:$RE" "$PORT:$RF"; do
+    echo "CREATE DATABASE '127.0.0.1/$x' PAGE_SIZE 8192; CREATE TABLE P (ID INTEGER); INSERT INTO P VALUES (1); COMMIT;" | "$ISQL" -q -user "$U" -pas "$P" 2>&1
+    "$GFIX" -user "$U" -pas "$P" -mode read_only "127.0.0.1/$x" 2>&1
+done
+chmod 644 "$RF" 2>/dev/null; before=$(cksum <"$RF")
+ro() { printf 'SET TERM ^;\n%s\n' "$X COMMIT^ CREATE UNIQUE INDEX XI ON X (A)^ INSERT INTO X VALUES (1, 'a')^ INSERT INTO X VALUES (2, 'b')^ COMMIT^ INSERT INTO X VALUES (2, 'c')^ UPDATE X SET B = 'z' WHERE A = 1^ ROLLBACK^ DELETE FROM X WHERE A = 2^ COMMIT^ SELECT * FROM X^ $Y COMMIT^ INSERT INTO Y VALUES (1)^ SELECT * FROM Y^ COMMIT^ SELECT * FROM Y^
+INSERT INTO P VALUES (2)^ CREATE TABLE Q (A INTEGER)^ COMMIT^ DROP TABLE X^ DROP TABLE Y^ COMMIT^ SELECT * FROM X^ SELECT * FROM P^ INSERT INTO P VALUES (2)^" | on "$1" "$2" | norm; }
+check "a read-only database: theirs, and nothing else" "$(ro "$PORT" "$RF")" "$(ro "$REAL" "$RE")"
+check "... whose file is as it was" "$(cksum <"$RF")" "$before"
+
 # the file
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
 chmod 666 "$F"
@@ -126,5 +148,5 @@ check "the engine finds no such relation in the file" \
     "$(echo "SET LIST ON; SELECT LIST(TRIM(RDB\$RELATION_NAME)) L FROM (SELECT RDB\$RELATION_NAME FROM RDB\$RELATIONS WHERE RDB\$SYSTEM_FLAG = 0 ORDER BY 1);" | on "$REAL" "$F" | norm | grep -oE '[A-Z]+(,[A-Z]+)+$|[A-Z]+,[A-Z]+' | head -1)" "ALLS,P"
 check "gfix finds nothing wrong" "$("$GFIX" -user "$U" -pas "$P" -v -full "127.0.0.1/$REAL:$F" 2>&1)" ""
 echo "ran $ran checks"
-[ $ran = 48 ] || { echo "FAIL expected 48 checks, ran $ran"; fail=1; }
+[ $ran = 58 ] || { echo "FAIL expected 58 checks, ran $ran"; fail=1; }
 exit $fail

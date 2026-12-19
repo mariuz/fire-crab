@@ -19,6 +19,26 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-19 — local temporary tables
+
+- **`CREATE LOCAL TEMPORARY TABLE`.** A table only its attachment sees, the
+  definition included. Its catalog rows, records, blobs and indexes are on
+  private pages laid over the shared image, so no other attachment and no file
+  has them. ON COMMIT DELETE and PRESERVE ROWS, `RECREATE`, `.. AS <query>`,
+  indexes, ALTER, DROP, rollback and savepoints, the engine's refusals,
+  MON$LOCAL_TEMPORARY_TABLES and _COLUMNS. A table another transaction of the
+  attachment has used is "in use" for DDL, and there may be 1024 of them.
+- **In a read-only database too**: everything such an attachment writes stays
+  with it, and the file does not change by a byte (`qa/serve-real-localtemp.sh`,
+  58 checks).
+- **`GENERATE_SERIES` in a FROM**, with the engine's types and refusals, over
+  another table's columns as well (`qa/serve-real-genseries.sh`). Refused still:
+  in a view, and more than a hundred rows of it inside a join.
+- `RELEASE SAVEPOINT .. ONLY`; `REAL` and `LONG FLOAT` columns, domains and
+  variables; `ALTER TABLE .. DROP COLUMN <name>` with the word COLUMN.
+- A `COLLATE` on a blob column was dropped without a word, and comparisons then
+  answered differently from the engine's. It is refused now.
+
 ## 2026-12-19 — a restore in half the time
 
 - **A RESTORE'S COMMITS NO LONGER DECODE THE WHOLE CATALOG PER FIELD.** For every

@@ -2046,6 +2046,41 @@ fn local_ddl_target(plan: &Plan, image: &fire_crab_ods::Image, page_size: usize)
     image.is_private_relation(rel).then_some(rel)
 }
 
+/// Does the statement change nothing but the attachment's own tables?
+fn plan_is_local(plan: &Plan, db: &Database) -> bool {
+    match plan {
+        Plan::CreateTable { relation_type, .. } => relation_type & LOCAL_TABLE != 0,
+        Plan::Insert { rel, .. } | Plan::Update { rel, .. } | Plan::Delete { rel, .. } => {
+            fire_crab_ods::PRIVATE_RELATIONS.contains(rel) && db.bytes().is_private_relation(*rel)
+        }
+        _ => local_ddl_target(plan, &db.bytes(), db.page_size).is_some(),
+    }
+}
+
+/// The statement that would change the definition of an attachment's own
+/// table while ANOTHER of its transactions has used it: "<verb> @1 failed /
+/// object TABLE @1 is in use" (DdlNodes.epp, checkLttNotInUse).
+fn local_in_use(plan: &Plan, db: &Database, work: &fire_crab_ods::Image, rel: u16) -> Option<EvalErr> {
+    let uses = db.local_uses.borrow();
+    // an autonomous block is another transaction than the one around it
+    let apart = db.under_autonomous();
+    if !uses.iter().any(|(h, used)| (*h != db.cur_handle || apart) && used.contains(&rel)) {
+        return None;
+    }
+    let table = fire_crab_ods::catalog::list_relations(work, db.page_size).into_iter().find(|(id, _)| *id == rel)?.1;
+    let table = format!("\"PUBLIC\".\"{}\"", table.trim_end());
+    let index = |n: &str| format!("\"PUBLIC\".\"{}\"", n.trim().trim_matches('"'));
+    let (verb, object) = match plan {
+        Plan::DropTable { .. } => (336397288, table.clone()),
+        Plan::CreateIndex { name, .. } => (336397316, index(name)),
+        Plan::AlterIndex { name, .. } => (336397312, index(name)),
+        Plan::DropIndex { name } => (336397305, index(name)),
+        _ => (ALTER_TABLE_FAILED, table.clone()),
+    };
+    let inner = EvalErr::Status(vec![StatusItem::Gds(GDS_OBJ_IN_USE), StatusItem::Str(format!("TABLE {table}"))]);
+    Some(EvalErr::DdlFailed { verb, object, inner: Box::new(inner) })
+}
+
 /// The relation an `ALTER TABLE` statement names, for every ALTER TABLE
 /// form this server plans.
 fn alter_table_target(plan: &Plan) -> Option<&str> {
@@ -4329,6 +4364,18 @@ struct Database {
     private_news: std::cell::Cell<bool>,
     /// the metadata cache of an attachment that has them
     private_meta: std::sync::Arc<crate::mdc::DbMetadata>,
+    /// may that cache answer for this transaction's own DDL, and how many
+    /// times has what it would say changed ([Database::unsettle_catalog])
+    settled: std::cell::Cell<bool>,
+    catalog_moves: std::cell::Cell<u64>,
+    /// A READ-ONLY DATABASE takes such tables too. From the first statement
+    /// about one, every page this attachment writes is its own - the
+    /// transaction inventory's and the header's with them - and none is
+    /// published or flushed: see [Database::publish].
+    apart: bool,
+    /// which of those tables each transaction has used: another one's use
+    /// stops a change of the definition
+    local_uses: std::cell::RefCell<std::collections::HashMap<i32, std::collections::BTreeSet<u16>>>,
     /// the shared image and what it looks like with `private` over it
     overlaid: std::cell::RefCell<Option<(std::sync::Arc<fire_crab_ods::Image>, std::sync::Arc<fire_crab_ods::Image>)>>,
     /// the DDL work the windows deferred to COMMIT, stashed here when the
@@ -4860,6 +4907,22 @@ impl Database {
     /// every one of them a walk of a system relation's pages, for an
     /// answer that only DDL can change.
     fn relation_meta(&self, table: &str) -> Option<std::sync::Arc<crate::mdc::Relation>> {
+        let meta = self.relation_meta_read(table);
+        if let Some(m) = &meta {
+            self.note_local_use(m.id);
+        }
+        meta
+    }
+
+    /// The transaction uses a table; an attachment's own is remembered
+    /// ([local_in_use]).
+    fn note_local_use(&self, rel: u16) {
+        if fire_crab_ods::PRIVATE_RELATIONS.contains(&rel) && !self.under_autonomous() {
+            self.local_uses.borrow_mut().entry(self.cur_handle).or_default().insert(rel);
+        }
+    }
+
+    fn relation_meta_read(&self, table: &str) -> Option<std::sync::Arc<crate::mdc::Relation>> {
         let image = self.bytes();
         let ps = self.page_size;
         // an attachment with UNCOMMITTED DDL of its own reads the catalog
@@ -4921,6 +4984,7 @@ impl Database {
     /// The schema may have changed: everything the metadata cache holds
     /// was about the old one.
     fn invalidate_meta(&self) {
+        self.unsettle_catalog();
         self.meta.invalidate();
         // every plan in the statement cache was compiled against the
         // schema that just changed - the generation key would hide them
@@ -4953,7 +5017,7 @@ impl Database {
             return img;
         }
         let shared = self.shared.image();
-        if self.private.is_empty() {
+        if self.private.is_empty() && !self.apart {
             return shared;
         }
         let mut held = self.overlaid.borrow_mut();
@@ -4973,7 +5037,7 @@ impl Database {
     /// it - laying the pages over again would make it a stranger.
     fn publish(&mut self, mut img: fire_crab_ods::Image) -> std::sync::Arc<fire_crab_ods::Image> {
         let had = !self.private.is_empty();
-        if !had && !img.has_private() {
+        if !had && !img.has_private() && !self.apart {
             return self.shared.publish(img);
         }
         img.private_writes = false;
@@ -4982,30 +5046,49 @@ impl Database {
         if self.did_ddl || had == self.private.is_empty() {
             self.private_news.set(true);
         }
-        let shared = self.shared.publish(img);
+        // (nothing in a read-only database changes under its attachments, so
+        // the shared image stays the one this was laid over)
+        let shared = if self.apart { self.shared.image() } else { self.shared.publish(img) };
         *self.overlaid.borrow_mut() = Some((std::sync::Arc::clone(&shared), std::sync::Arc::new(whole)));
         shared
     }
 
     /// Must the catalog be read past the metadata cache? After DDL of this
-    /// transaction's own.
+    /// transaction's own, until a statement that changes no definition
+    /// runs ([Database::settle_catalog]).
     fn own_catalog(&self) -> bool {
-        self.did_ddl
+        self.did_ddl && !self.settled.get()
     }
 
     /// The metadata cache this attachment's answers belong in: the file's,
-    /// or its own for as long as it has tables nobody else sees.
+    /// or its own for as long as it has tables or definitions nobody else
+    /// sees.
     fn catalog_cache(&self) -> &crate::mdc::DbMetadata {
-        if self.private.is_empty() {
+        if self.private.is_empty() && !self.did_ddl {
             return &self.meta;
         }
-        self.private_meta.sync_epoch(self.meta.generation());
+        self.private_meta.sync_epoch((self.catalog_moves.get() << 40) ^ self.meta.generation());
         &self.private_meta
+    }
+
+    /// What the catalog says to this transaction may have changed: its DDL,
+    /// the undoing of it, another transaction become the live one.
+    fn unsettle_catalog(&self) {
+        self.settled.set(false);
+        self.catalog_moves.set(self.catalog_moves.get() + 1);
+    }
+
+    /// A statement over rows begins. The definitions stand still under it,
+    /// so what it learns of them may be kept, though they are uncommitted:
+    /// a thousand rows into a table created a moment ago asked the catalog
+    /// anew for each (18 ms a row, measured).
+    fn settle_catalog(&self) {
+        self.settled.set(true);
     }
 
     /// Put an image taken earlier back as the current one, without a write.
     fn put_back(&mut self, img: std::sync::Arc<fire_crab_ods::Image>) {
-        if self.private.is_empty() && !img.has_private() {
+        if self.private.is_empty() && !img.has_private() && !self.apart {
             self.shared.publish_image(img);
         } else {
             self.install(img.as_ref().clone());
@@ -5038,7 +5121,7 @@ impl Database {
         // whose ERROR TEXT the engine specifies are refused earlier, with
         // its own vector (see [EvalErr::ReadOnlyDatabase]); this is the
         // floor under them.
-        if self.is_read_only() {
+        if self.is_read_only() && !self.apart {
             return Err("attempted update on read-only database".into());
         }
         self.work_copy_unchecked()
@@ -5350,6 +5433,7 @@ impl Database {
 
     /// ...and put one back.
     fn put_tx_slot(&mut self, slot: TxSlot) {
+        self.unsettle_catalog();
         self.tx = slot.tx;
         self.nested_tx = slot.nested_tx;
         self.windows = slot.windows;
@@ -5462,6 +5546,7 @@ impl Database {
     /// a handle switches to it; one that names none works on this).
     fn close_tx(&mut self) {
         self.txns.remove(&self.cur_handle);
+        self.local_uses.get_mut().remove(&self.cur_handle);
         self.cur_handle = 0;
         self.reset_tx_fields();
         self.refresh_reader_view();
@@ -5526,7 +5611,7 @@ impl Database {
     /// [Database::install_flushed] for an image the caller already
     /// holds - a snapshot being put back.
     fn install_flushed_image(&mut self, img: std::sync::Arc<fire_crab_ods::Image>) {
-        if img.has_private() || !self.private.is_empty() {
+        if img.has_private() || !self.private.is_empty() || self.apart {
             return self.install_flushed(img.as_ref().clone());
         }
         self.shared.publish_image(std::sync::Arc::clone(&img));
@@ -5541,6 +5626,10 @@ impl Database {
     /// against the current image would drop them silently.
     fn flush_and_install(&mut self, work: fire_crab_ods::Image) -> Result<(), String> {
         let mut work = work;
+        if self.apart {
+            self.publish(work); // the file is read-only: see [Database::apart]
+            return Ok(());
+        }
         self.stamp_page_scns(&mut work);
         let flushed = self.shared.flushed();
         timed("flush", || flush_careful(&self.path, &flushed, &work, self.page_size))?;
@@ -5645,7 +5734,9 @@ impl Database {
     /// at once now rather than one statement at a time.
     fn install_dirty(&mut self, work: fire_crab_ods::Image) {
         let mut work = work;
-        self.stamp_page_scns(&mut work);
+        if !self.apart {
+            self.stamp_page_scns(&mut work);
+        }
         self.install(work);
     }
 
@@ -5696,7 +5787,9 @@ impl Database {
         if self.did_ddl && !self.private.is_empty() {
             self.private_news.set(true);
         }
+        self.unsettle_catalog();
         self.did_ddl = false;
+        self.local_uses.get_mut().remove(&self.cur_handle);
         self.ddl_deferred.clear();
         self.temp_blobs.clear(); // never stored: gone with the transaction
         self.nested_tx.clear();
@@ -6324,6 +6417,9 @@ fn undo_window_unwind(database: &mut Option<Database>, mark: usize, undone: bool
         // the DDL's settled residue goes by hand, its deferred work
         // goes nowhere (Savepoint.cpp:459 DFW_delete_deferred)
         apply_ddl_residue(db, &residue);
+        // (a window that folds into its parent takes no definition back,
+        // and every row of a statement opens and folds one)
+        db.unsettle_catalog();
         db.refresh_reader_view();
         // the PAGE DRAWS go the other way: written FORWARD over
         // whatever the undo left, because a generator carries no
@@ -6356,6 +6452,7 @@ fn undo_window_unwind(database: &mut Option<Database>, mark: usize, undone: bool
 /// the object's pages released - and forget every cached answer about
 /// the schema it was part of.
 fn apply_ddl_residue(db: &mut Database, residue: &[fire_crab_ods::DdlResidue]) {
+    db.unsettle_catalog();
     if residue.is_empty() {
         return;
     }
@@ -6554,6 +6651,10 @@ fn load_database(path: &str) -> Option<Database> {
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
             private_meta: crate::mdc::private(),
+            settled: Default::default(),
+            catalog_moves: Default::default(),
+            apart: false,
+            local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
             has_db_triggers: false,
             has_ddl_triggers: false,
@@ -9911,12 +10012,19 @@ fn local_tables(db: &Database) -> Vec<LocalTable> {
                 row.push(("MON$FIELD_PRECISION", Value::Int(of("RDB$FIELD_PRECISION").unwrap_or(0))));
                 row.push(("MON$CHAR_LENGTH", Value::Int(of("RDB$CHARACTER_LENGTH").unwrap_or(0))));
                 // (a blob's is its segment length: Monitoring.cpp)
-                let sub = if blob { of("RDB$SEGMENT_LENGTH") } else { Some(d.sub_type as i64) };
+                let text = matches!(d.dtype, 1..=3);
+                let sub = match () {
+                    _ if blob => of("RDB$SEGMENT_LENGTH"),
+                    _ if text => of("RDB$FIELD_SUB_TYPE"), // 1 for BINARY; the descriptor's is the text type
+                    _ => Some(d.sub_type as i64),
+                };
                 row.push(("MON$FIELD_SUB_TYPE", Value::Int(sub.unwrap_or(0))));
-                if let Some(c) = of("RDB$CHARACTER_SET_ID") {
+                let carries = text || (blob && of("RDB$FIELD_SUB_TYPE") == Some(1));
+                if let Some(c) = of("RDB$CHARACTER_SET_ID").filter(|c| carries && *c != 0) {
                     row.push(("MON$CHARACTER_SET_ID", Value::Int(c)));
                 }
-                if let Some(c) = coll.or_else(|| of("RDB$COLLATION_ID")) {
+                // (one that was named: the engine keeps what the column said)
+                if let Some(c) = coll.or_else(|| of("RDB$COLLATION_ID")).filter(|c| *c != 0) {
                     row.push(("MON$COLLATION_ID", Value::Int(c)));
                 }
             });
@@ -11462,6 +11570,8 @@ enum SavepointOp {
     RollbackTo,
     /// forget the mark (and every mark after it); the work stays
     Release,
+    /// forget this mark alone: its work joins the mark before it
+    ReleaseOnly,
 }
 
 /// WHAT A ONE-ROW, ONE-COLUMN ANSWER IS, and when it is worked out.
@@ -26847,6 +26957,11 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     // a multi-word type keyword (`DOUBLE PRECISION`, `TIME WITH TIME ZONE`)
     // is matched on single spaces - collapse any run of whitespace first.
     let mut ty = ty.split_whitespace().collect::<Vec<_>>().join(" ");
+    match ty.as_str() {
+        "REAL" => ty = "FLOAT".into(),
+        "LONG FLOAT" => ty = "DOUBLE PRECISION".into(),
+        _ => {}
+    }
     // CHARACTER SET / COLLATE / NCHAR / NATIONAL CHARACTER trail the base
     // type; split them off together (COLLATE follows CHARACTER SET in the
     // grammar, so stripping CHARACTER SET alone would drop the COLLATE too).
@@ -26980,6 +27095,11 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
                 return None; // no arrays of blobs
             }
             let (sub_type, seg, blob_cs) = parse_blob_type(b)?;
+            // a blob has nowhere to keep a COLLATE here, and comparing it
+            // without one answers differently: refused, not dropped
+            if coll != 0 {
+                return None;
+            }
             // the column-level CHARACTER SET was stripped off `ty` into `cs`
             // before this match, so parse_blob_type never saw it - take it
             // here (a TEXT blob's charset lands in RDB$CHARACTER_SET_ID and,
@@ -32958,9 +33078,10 @@ fn plan_create_table_as(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
     let between: Vec<&str> = masked[lead + "CREATE".len()..table_kw].split_whitespace().collect();
     let gtt = match between.as_slice() {
         [] => false,
-        ["GLOBAL", "TEMPORARY"] => true,
+        ["GLOBAL" | "LOCAL", "TEMPORARY"] => true,
         _ => return None,
     };
+    let local = if between.first() == Some(&"LOCAL") { LOCAL_TABLE } else { 0 };
     let head_at = table_kw + "TABLE".len();
     let as_at = find_word_depth0(&masked, "AS", head_at)?;
     let head = s[head_at..as_at].trim();
@@ -33140,7 +33261,7 @@ fn plan_create_table_as(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
     }
     let fill = with_data.then(|| select.to_string());
     Some((
-        Plan::CreateTable { name, cols, constraints: Vec::new(), fks: Vec::new(), relation_type, fill },
+        Plan::CreateTable { name, cols, constraints: Vec::new(), fks: Vec::new(), relation_type: relation_type | local, fill },
         Vec::new(),
     ))
 }
@@ -39294,6 +39415,11 @@ fn plan_alter_table_drop(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             Vec::new(),
         ));
     }
+    // DROP [COLUMN] <name>
+    let tail = match find_word(&tail.to_ascii_uppercase(), "COLUMN", 0) {
+        Some(0) if tail.len() > "COLUMN".len() => tail["COLUMN".len()..].trim(),
+        _ => tail,
+    };
     // a bare keyword (DROP PRIMARY KEY / ...) is no column name
     if tail.contains(char::is_whitespace) && !tail.starts_with('"') {
         return None;
@@ -48785,7 +48911,10 @@ fn execute_dml_collecting_inner(
     // [EvalErr::ReadOnlyDatabase]). [Database::work_copy] refuses
     // underneath this as the floor; what this adds is the vector, which
     // is what a client acts on.
-    if db.is_read_only() {
+    // (an attachment's own tables are no part of the file)
+    if db.is_read_only() && plan_is_local(plan, db) {
+        db.apart = true;
+    } else if db.is_read_only() {
         let dsql = !matches!(
             plan,
             Plan::Insert { .. } | Plan::Update { .. } | Plan::Delete { .. } | Plan::ViewTrig { .. }
@@ -48797,6 +48926,10 @@ fn execute_dml_collecting_inner(
     // this adds is the vector, which is what a client acts on.
     if db.read_only {
         return Err(ExecErr::Eval(EvalErr::ReadOnlyTransaction));
+    }
+    if let Plan::Insert { rel, .. } | Plan::Update { rel, .. } | Plan::Delete { rel, .. } = plan {
+        db.note_local_use(*rel);
+        db.settle_catalog();
     }
     // THE WRITE SIDE COMES FIRST, and the working copy is taken under
     // it: two writers that clone the same base both install a whole
@@ -48869,6 +49002,20 @@ fn execute_dml_collecting_inner(
             _ => local_ddl_target(plan, &work, db.page_size).is_some(),
         };
         if work.private_writes {
+            if let Some(e) = local_ddl_target(plan, &work, db.page_size).and_then(|rel| local_in_use(plan, db, &work, rel)) {
+                return Err(ExecErr::Eval(e));
+            }
+            if let Plan::CreateTable { name, .. } = plan {
+                if fire_crab_ods::ddl::private_relations_full(&work) {
+                    let inner = EvalErr::Status(vec![
+                        StatusItem::Gds(335544381), // isc_imp_exc
+                        StatusItem::Gds(335544382), // isc_random
+                        StatusItem::Str("Too many local temporary tables exist already".into()),
+                    ]);
+                    let object = format!("\"PUBLIC\".\"{}\"", name.trim_end());
+                    return Err(ExecErr::Eval(EvalErr::DdlFailed { verb: 336397286, object, inner: Box::new(inner) }));
+                }
+            }
             if let Some((table, inner)) = local_alter_refusal(plan) {
                 return Err(ExecErr::Eval(EvalErr::DdlFailed {
                     verb: ALTER_TABLE_FAILED,
@@ -54888,7 +55035,11 @@ fn plan_lateral(
     let null_sub = subst_lateral(&sub, &outer_alias, &columns, &outer_descs, None)?;
     // the describe plans the subquery as a derived table of a join, which
     // the planner's UNLIST respelling does not reach: done here
-    let null_sub = rewrite_unlist(&null_sub, db_all).map(|(r, _)| r).unwrap_or(null_sub);
+    let null_sub = match rewrite_generate_series(&null_sub, db_all) {
+        Some(Ok((r, _))) => r,
+        Some(Err(_)) => return None,
+        None => rewrite_unlist(&null_sub, db_all).map(|(r, _)| r).unwrap_or(null_sub),
+    };
     let describe_from = format!("{} , ({}) {}", base_s, null_sub, lat_alias);
     let (from, join) = parse_from(&describe_from)?;
     let planned = plan_join(
@@ -73350,6 +73501,168 @@ fn honour_plan_clause(sql: &str, db: &Option<Database>) -> Option<Result<String,
     Some(Ok(format!("{}{}", &sql[..p], &sql[end..])))
 }
 
+/// `GENERATE_SERIES(<start>, <limit> [, <step>]) [AS] <alias> [(<column>)]` in a
+/// FROM: Firebird 6's other table-valued function. Measured on 2182:
+/// - the arguments are exact numbers; the column is INT64, or INT128 when one
+///   of them is, at their widest scale, sub_type 0, NOT NULL;
+/// - a step that points away from the limit, or a NULL, yields no row; a zero
+///   step raises.
+///
+/// Respelled, as UNLIST is, over arguments that stand on their own: up to a
+/// hundred rows one by one, more as the hundreds and units of a counter - a
+/// join whose order is the series'. Over another stream's columns it becomes a
+/// LATERAL. The last part of the answer is the column's name, if it was
+/// respelled into rows.
+fn rewrite_generate_series(sql: &str, db: &Option<Database>) -> Option<Result<(String, Option<String>), EvalErr>> {
+    const NAME: &str = "GENERATE_SERIES";
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let k = find_word(&up, NAME, 0)?;
+    let b = sql.as_bytes();
+    let o = k + up[k..].find(|c: char| !c.is_ascii_alphanumeric() && c != '_')?;
+    let o = o + up[o..].len() - up[o..].trim_start().len();
+    let before = up[..k].trim_end();
+    if b.get(o) != Some(&b'(') || !(before.ends_with("FROM") || before.ends_with(',') || before.ends_with("JOIN")) {
+        return None;
+    }
+    let close = matching_paren(b, o)?;
+    // `[AS] <alias> [(<column>)]`: the alias is asked for here
+    let skip = |j: usize| j + up[j..].len() - up[j..].trim_start().len();
+    let mut j = skip(close + 1);
+    if find_word(&up[j..], "AS", 0) == Some(0) {
+        j = skip(j + 2);
+    }
+    let (_, alias_end) = scan_canon_ref(sql, j, 1, false)?;
+    let alias = &sql[j..alias_end];
+    let open = skip(alias_end);
+    let (column, end) = if b.get(open) == Some(&b'(') {
+        let close = matching_paren(b, open)?;
+        (sql[open + 1..close].trim(), close + 1)
+    } else {
+        (NAME, alias_end)
+    };
+    let name = canon_ident(column)?;
+
+    let args = split_top_level_commas(&sql[o + 1..close]);
+    if !(2..=3).contains(&args.len()) || args.iter().any(|a| a.contains('?')) {
+        return None;
+    }
+    let step = args.get(2).map_or("1", |s| s.trim());
+    let probe = format!("SELECT {}, {}, {} FROM RDB$DATABASE", args[0].trim(), args[1].trim(), step);
+    let mut ip: Vec<Option<Descriptor>> = Vec::new();
+    let planned = plan_query_inner(&probe, db, &mut ip).filter(|p| !matches!(p, Plan::Refused | Plan::RefusedEval(_)));
+    let Some(planned) = planned else {
+        // over another stream's columns: the outer row's values are put in
+        // when the LATERAL is planned for it
+        if before.ends_with("FROM") {
+            return None;
+        }
+        let call = &sql[k..close + 1];
+        let tail = &sql[alias_end..end];
+        return Some(Ok((
+            format!("{}LATERAL (SELECT * FROM {call} AS {alias}{tail}) {alias}{}", &sql[..k], &sql[end..]),
+            None,
+        )));
+    };
+    let cols = output_cols_of(&planned);
+    let mut kinds: Vec<i32> = cols.iter().map(|c| c.sql_type & !1).collect();
+    if kinds.len() != 3 {
+        return None;
+    }
+    for (kind, arg) in kinds.iter_mut().zip(&args) {
+        if arg.trim().eq_ignore_ascii_case("NULL") {
+            *kind = 32766; // (described as text here)
+        }
+    }
+    // SHORT, LONG, INT64, INT128 - or NULL itself
+    if kinds.iter().any(|t| !matches!(t, 500 | 496 | 580 | 32752 | 32766)) {
+        return Some(Err(EvalErr::Status(vec![
+            StatusItem::Gds(335545320), // isc_argmustbe_exact_function
+            StatusItem::Str(NAME.into()),
+        ])));
+    }
+    let exact = cols.iter().zip(&kinds).filter(|(_, k)| **k != 32766);
+    let scale = exact.map(|(c, _)| -c.scale).max().unwrap_or(0).max(0) as u32;
+    let wide = kinds.contains(&32752);
+    let ty = match (wide, scale) {
+        (false, 0) => "BIGINT".to_string(),
+        (true, 0) => "INT128".to_string(),
+        (false, s) => format!("NUMERIC(18, {s})"),
+        (true, s) => format!("NUMERIC(38, {s})"),
+    };
+    let text = format!(
+        "SELECT CAST({} AS VARCHAR(60)), CAST({} AS VARCHAR(60)), CAST({} AS VARCHAR(60)) FROM RDB$DATABASE",
+        args[0].trim(), args[1].trim(), step
+    );
+    let mut ip: Vec<Option<Descriptor>> = Vec::new();
+    let row = branch_rows_res(&plan_query_inner(&text, db, &mut ip)?, db.as_ref()?, &[]).ok()?.into_iter().next()?;
+    // the value as a count of 10^-scale
+    let number = |v: &Value| -> Option<Option<i128>> {
+        let Value::Text(s) = v else { return matches!(v, Value::Null).then_some(None) };
+        let s = s.trim();
+        let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+        if frac.len() > scale as usize {
+            return None;
+        }
+        format!("{whole}{frac}{}", "0".repeat(scale as usize - frac.len())).parse().ok().map(Some)
+    };
+    let (start, limit, by) = (number(row.first()?)?, number(row.get(1)?)?, number(row.get(2)?)?);
+    let spelled = |n: i128| {
+        let digits = format!("{:0>w$}", n.unsigned_abs(), w = scale as usize + 1);
+        let (whole, frac) = digits.split_at(digits.len() - scale as usize);
+        format!("{}{whole}{}{frac}", if n < 0 { "-" } else { "" }, if frac.is_empty() { "" } else { "." })
+    };
+    let rows = match (start, limit, by) {
+        (Some(_), Some(_), Some(0)) => {
+            return Some(Err(EvalErr::Status(vec![
+                StatusItem::Gds(335545319), // isc_genseq_stepmustbe_nonzero
+                StatusItem::Str(NAME.into()),
+            ])));
+        }
+        (Some(s), Some(l), Some(b)) if (b > 0) == (l >= s) || l == s => l.checked_sub(s)? / b + 1,
+        _ => 0,
+    };
+    // (a join is built whole: no more of it than that)
+    if rows > 10_000_000 {
+        return None;
+    }
+    let (start, by) = (start.unwrap_or(0), by.unwrap_or(1));
+    let body = if rows == 0 {
+        format!("SELECT CAST(0 AS {ty}) AS {column} FROM RDB$DATABASE WHERE 1 = 0")
+    } else if rows <= 100 {
+        (0..rows)
+            .map(|n| format!("SELECT CAST({} AS {ty}) AS {column} FROM RDB$DATABASE", spelled(start + n * by)))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ")
+    } else {
+        let digit = |n: i128| {
+            let each: Vec<String> = (0..n).map(|i| format!("SELECT {i} AS N FROM RDB$DATABASE")).collect();
+            each.join(" UNION ALL ")
+        };
+        let mut place = 1i128;
+        while place * 100 < rows {
+            place *= 100;
+        }
+        let (mut from, mut count) = (Vec::new(), Vec::new());
+        let mut top = (rows - 1) / place + 1;
+        while place > 0 {
+            let d = from.len();
+            from.push(format!("({}) FC$D{d}", digit(top)));
+            count.push(format!("FC$D{d}.N * {place}"));
+            (place, top) = (place / 100, 100);
+        }
+        let n = count.join(" + ");
+        format!(
+            "SELECT CAST({} + ({n}) * {} AS {ty}) AS {column} FROM {} WHERE {n} < {rows}",
+            spelled(start), spelled(by), from.join(" CROSS JOIN ")
+        )
+    };
+    let rw = format!("{}({body}) {alias}{}", &sql[..k], &sql[end..]);
+    if trace_on() {
+        eprintln!("[srv] plan: GENERATE_SERIES respelled, {rows} rows");
+    }
+    Some(Ok((rw, Some(name))))
+}
+
 /// `UNLIST(<text> [, <separator>] [RETURNING <type>]) [AS] <alias>
 /// [(<column>)]` in a FROM: Firebird 6's table-valued function, one row
 /// per item of the text split at the separator. Measured on 2182:
@@ -73552,7 +73865,13 @@ fn plan_query_inner_at_body(
         Some(Err(e)) => return Some(Plan::RefusedEval(e)),
         None => {}
     }
-    if let Some((rw, col)) = rewrite_unlist(sql, db) {
+    let series = match rewrite_generate_series(sql, db) {
+        Some(Err(e)) => return Some(Plan::RefusedEval(e)),
+        Some(Ok(rw)) => Some(rw),
+        None => None,
+    };
+    let of_series = series.is_some();
+    if let Some((rw, col)) = series.or_else(|| rewrite_unlist(sql, db)) {
         let mut plan = plan_query_inner_at_body(&rw, db, params, in_view, base)?;
         // the column describes as a FIELD of that name, not the CAST
         // the respelling made of it (measured: `name: X alias: X`)
@@ -73565,6 +73884,9 @@ fn plan_query_inner_at_body(
                 for c in cols.iter_mut() {
                     if c.name == col {
                         c.fname = Some(col.clone());
+                        if of_series {
+                            c.sub_type = 0; // NUMERIC in the respelling alone
+                        }
                     }
                 }
             }
@@ -73612,9 +73934,14 @@ fn plan_query_inner_at_body(
             if find_word(&up, "RELEASE", 0) == Some(0) {
                 let rest = up["RELEASE".len()..].trim();
                 let name = rest.strip_prefix("SAVEPOINT").unwrap_or(rest).trim();
+                // (ONLY is a reserved word of the grammar, so no mark's name)
+                let (name, kind) = match name.strip_suffix("ONLY") {
+                    Some(n) if n.ends_with(char::is_whitespace) => (n.trim_end(), SavepointOp::ReleaseOnly),
+                    _ => (name, SavepointOp::Release),
+                };
                 if ident_ok(name) {
                     return Some(Plan::Savepoint {
-                        kind: SavepointOp::Release,
+                        kind,
                         name: name.to_string(),
                     });
                 }
@@ -132729,7 +133056,7 @@ enum GttPurge {
 /// detach (measured), and deleting them would be a worse answer than
 /// leaving them.
 fn purge_gtt_rows(db: &mut Database, want: &[i64], mode: GttPurge, why: &str) -> Result<(), String> {
-    if db.is_read_only() {
+    if db.is_read_only() && !db.apart {
         return Ok(());
     }
     let rels: Vec<(u16, i64)> = gtt_relations(db)
@@ -136540,6 +136867,7 @@ fn run_autonomous(
         d.windows[mark].tx = Some(tx as u32);
         d.hold_tx_lock(tx as u32);
         d.note_tx_begun();
+        d.unsettle_catalog(); // the block does not see what is uncommitted around it
         Ok(tx)
     })();
     let tx_opened = match opened {
@@ -136651,6 +136979,7 @@ fn run_autonomous(
         // has moved past their ids (see [Database::view_snapshot])
         d.autonomous_ids.extend(ids.iter().copied());
     }
+    d.unsettle_catalog();
     outcome
 }
 
@@ -151752,11 +152081,19 @@ fn after_auth(
                                 }
                                 None => false,
                             },
+                            SavepointOp::ReleaseOnly => match pos {
+                                Some(i) => {
+                                    if let Some(d) = database.as_mut() { d.savepoints.remove(i); }
+                                    undo_window_collapse(&mut database, i + 1);
+                                    true
+                                }
+                                None => false,
+                            },
                         };
                         last_dml = (0, 0, 0);
                         if ok {
                             respond(&mut s, &mut enc, resp_tx)?;
-                        } else if matches!(kind, SavepointOp::RollbackTo | SavepointOp::Release) {
+                        } else if !matches!(kind, SavepointOp::Set) {
                             // isc_invalid_savepoint (jrd.h 500, SQLSTATE 3B000):
                             // "Unable to find savepoint with name @1 in
                             // transaction context" - a mark that never was, or
@@ -159375,6 +159712,10 @@ mod tests {
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
             private_meta: crate::mdc::private(),
+            settled: Default::default(),
+            catalog_moves: Default::default(),
+            apart: false,
+            local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
             has_db_triggers: false,
             has_ddl_triggers: false,
@@ -159697,6 +160038,10 @@ mod tests {
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
             private_meta: crate::mdc::private(),
+            settled: Default::default(),
+            catalog_moves: Default::default(),
+            apart: false,
+            local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
             has_db_triggers: false,
             has_ddl_triggers: false,
@@ -163050,6 +163395,10 @@ mod tests {
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
             private_meta: crate::mdc::private(),
+            settled: Default::default(),
+            catalog_moves: Default::default(),
+            apart: false,
+            local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
             has_db_triggers: false,
             has_ddl_triggers: false,
@@ -171867,6 +172216,10 @@ mod tests {
             plan_alter_table_drop("ALTER TABLE U DROP W"),
             Some((Plan::AlterTableDrop { .. }, _))
         ));
+        match plan_alter_table_drop("ALTER TABLE U DROP COLUMN W") {
+            Some((Plan::AlterTableDrop { column, .. }, _)) => assert_eq!(column, "W"),
+            other => panic!("expected AlterTableDrop, got {:?}", other.is_some()),
+        }
     }
 
     #[test]
@@ -173032,6 +173385,10 @@ mod tests {
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
             private_meta: crate::mdc::private(),
+            settled: Default::default(),
+            catalog_moves: Default::default(),
+            apart: false,
+            local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
             has_db_triggers: false,
             has_ddl_triggers: false,
