@@ -54,6 +54,7 @@ mod blr {
     pub const SEND: u8 = 14;
     pub const LABEL: u8 = 17;
     pub const LOOP: u8 = 9;
+    pub const FOR_RANGE: u8 = 230;
     pub const CONTINUE_LOOP: u8 = 197;
     pub const LEAVE: u8 = 18;
     pub const ABORT: u8 = 128;
@@ -538,6 +539,9 @@ pub enum Stmt {
     /// label N / loop / begin{ if(cond, body, leave N) }). A
     /// blr_continue_loop for this label restarts the next iteration.
     Loop(u8, Box<Stmt>),
+    /// blr_for_range, carrying its enclosing blr_label: `FOR <var> =
+    /// <from> TO | DOWNTO <to> [BY <by>] DO <body>`
+    ForRange { label: Option<u8>, var: u16, from: Expr, to: Expr, by: Option<Expr>, down: bool, body: Box<Stmt> },
     /// blr_continue_loop: label byte - skip to the next iteration of the
     /// loop carrying that label.
     Continue(u8),
@@ -553,6 +557,9 @@ pub enum Stmt {
     /// blr_start_savepoint .. blr_end_savepoint: what the statement
     /// wrote is undone when it ends in an error.
     Savepoint(Box<Stmt>),
+    /// [Stmt::Modify] or [Stmt::Erase] of the record a loop AROUND it
+    /// stands on: `.. WHERE CURRENT OF`
+    Positioned(Box<Stmt>),
     /// blr_store: a new record of the relation from its assignments
     /// (source expression, field name) - `INSERT .. VALUES`.
     Store { relation: String, sets: Vec<(Expr, String)> },
@@ -635,6 +642,11 @@ pub fn timed_out() -> bool {
 /// reader's snapshot does not see.
 pub const UPDATE_CONFLICT: &str = "update conflicts with concurrent update: concurrent transaction number is ";
 
+/// isc_range_for_by_should_be_positive
+pub const RANGE_BY_NOT_POSITIVE: &str = "Range-based FOR BY argument must be positive";
+/// isc_argmustbe_exact_range_for
+pub const RANGE_NOT_EXACT: &str = "Arguments for range-based FOR must be exact numeric types";
+
 pub fn is_runtime_error(e: &str) -> bool {
     matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range")
         || e.starts_with("conversion error from string ")
@@ -649,6 +661,8 @@ pub fn is_runtime_error(e: &str) -> bool {
         // an INT128 value its target cannot hold (Int128::toInt64 /
         // toInteger): isc_arith_except with the integer overflow
         || e == INT128_NARROWED
+        || e == RANGE_BY_NOT_POSITIVE
+        || e == RANGE_NOT_EXACT
         // a record changed and committed after the reader's snapshot began
         || e.starts_with(UPDATE_CONFLICT)
         // what a built-in function is given that the engine answers with
@@ -721,6 +735,10 @@ struct P<'a> {
     order: Vec<(u32, Option<std::mem::Discriminant<Stmt>>)>,
     /// the entries of `order` whose statements are being parsed
     open: Vec<usize>,
+    /// the loops around the statement being parsed that stand on ONE
+    /// relation's record: (context, relation) - what a positioned
+    /// blr_modify / blr_erase may name
+    loops: Vec<(u8, String)>,
 }
 
 impl<'a> P<'a> {
@@ -1753,12 +1771,39 @@ impl<'a> P<'a> {
                 } else if self.b.get(self.i) == Some(&blr::FOR) {
                     self.i += 1;
                     let rse = self.rse_entry()?;
-                    Ok(Stmt::For(Some(n), rse, Box::new(self.stmt()?)))
+                    self.loop_over(Some(n), rse)
+                } else if self.b.get(self.i) == Some(&blr::FOR_RANGE) {
+                    // (the debug blob places the loop at this verb, not
+                    // at its label - ForRangeNode::genBlr)
+                    let at = self.i as u32;
+                    if let Some(entry) = self.open.last().copied().and_then(|my| self.order.get_mut(my)) {
+                        entry.0 = at;
+                    }
+                    self.i += 1;
+                    self.for_range(Some(n))
                 } else {
                     Ok(Stmt::Label(n, Box::new(self.stmt()?)))
                 }
             }
             blr::CONTINUE_LOOP => Ok(Stmt::Continue(self.u8()?)),
+            blr::FOR_RANGE => self.for_range(None),
+            // `.. WHERE CURRENT OF`: the record a loop around it stands on
+            verb @ (blr::MODIFY | blr::ERASE) if self.allow_writes && self.field_target.is_none() => {
+                let context = self.b.get(self.i).copied().ok_or("BLR ended")?;
+                let relation = self
+                    .loops
+                    .iter()
+                    .rfind(|l| l.0 == context)
+                    .map(|l| l.1.clone())
+                    .ok_or("a positioned write outside a loop over its relation unconverted")?;
+                let (before, under) = (self.rses, *self.open.last().ok_or("no open statement")?);
+                let s = self.write_statement(verb, relation, context, under)?;
+                if self.rses != before {
+                    return Err("a subquery in a positioned write unconverted".into());
+                }
+                self.writes = true;
+                Ok(Stmt::Positioned(Box::new(s)))
+            }
             blr::FOR if self.b.get(self.i) == Some(&blr::MARKS) => self.writing_for(),
             blr::FOR => {
                 let before = self.rses;
@@ -1768,7 +1813,7 @@ impl<'a> P<'a> {
                 if self.trigger && self.allow_writes && matches!(self.b.get(self.i), Some(&blr::MODIFY) | Some(&blr::ERASE)) {
                     return self.writing_body(rse, before);
                 }
-                Ok(Stmt::For(None, rse, Box::new(self.stmt()?)))
+                self.loop_over(None, rse)
             }
             blr::SEND => {
                 let msg = self.u8()?;
@@ -1906,6 +1951,93 @@ impl<'a> P<'a> {
         }
     }
 
+    /// A loop's statement, parsed with its record known ([P::loops]).
+    fn loop_over(&mut self, label: Option<u8>, rse: Rse) -> Result<Stmt, String> {
+        let depth = self.loops.len();
+        if let (Stream::Relation { name, context }, false) = (&rse.stream, rse.singular || !rse.project.is_empty()) {
+            self.loops.push((*context, name.clone()));
+        }
+        let body = self.stmt();
+        self.loops.truncate(depth);
+        Ok(Stmt::For(label, rse, Box::new(body?)))
+    }
+
+    /// `blr_marks <n> <mask>`, when one stands here: StmtNode's
+    /// MARK_POSITIONED (1) says the statement is `WHERE CURRENT OF`.
+    fn positioned_marks(&mut self) -> Result<(), String> {
+        if self.b.get(self.i) == Some(&blr::MARKS) {
+            self.i += 1;
+            let (len, marks) = (self.u8()?, self.u8()?);
+            if len != 1 || marks != 1 {
+                return Err(format!("blr_marks {}/{} unconverted", len, marks));
+            }
+        }
+        Ok(())
+    }
+
+    /// blr_modify or blr_erase (the verb consumed) of the record of
+    /// `context`; `under` is the statement's entry in `order`.
+    fn write_statement(&mut self, verb: u8, relation: String, context: u8, under: usize) -> Result<Stmt, String> {
+        if verb == blr::ERASE {
+            if self.u8()? != context {
+                return Err("blr_erase of another stream than its loop's unconverted".into());
+            }
+            self.positioned_marks()?;
+            return Ok(Stmt::Erase { relation, context });
+        }
+        let (org, new) = (self.u8()?, self.u8()?);
+        if org != context {
+            return Err("blr_modify of another stream than its loop's unconverted".into());
+        }
+        self.positioned_marks()?;
+        let prev = self.field_target.replace(new);
+        let inner = self.stmt();
+        self.field_target = prev;
+        self.forget_under(under);
+        let Stmt::Begin(list) = inner? else {
+            return Err("blr_modify without a blr_begin of assignments unconverted".into());
+        };
+        let mut sets = Vec::with_capacity(list.len());
+        for st in list {
+            match st {
+                Stmt::Assign(e, Target::Field(c, f)) if c == new => sets.push((e, f)),
+                _ => return Err("a statement under blr_modify that is not an assignment to its record unconverted".into()),
+            }
+        }
+        Ok(Stmt::Modify { relation, org, sets })
+    }
+
+    /// ForRangeNode::parse, the verb already consumed: clauses by tag, to
+    /// blr_end.
+    fn for_range(&mut self, label: Option<u8>) -> Result<Stmt, String> {
+        let (mut var, mut from, mut to, mut by, mut down, mut body) = (None, None, None, None, false, None);
+        loop {
+            match self.u8()? {
+                1 => match self.expr()? {
+                    Expr::Variable(n) => var = Some(n),
+                    _ => return Err("a blr_for_range over no variable".into()),
+                },
+                2 => from = Some(self.expr()?),
+                3 => to = Some(self.expr()?),
+                4 => by = Some(self.expr()?),
+                5 => body = Some(Box::new(self.stmt()?)),
+                6 => {
+                    down = match self.u8()? {
+                        1 => false,
+                        2 => true,
+                        other => return Err(format!("blr_for_range direction {} unconverted", other)),
+                    }
+                }
+                blr::END => break,
+                other => return Err(format!("blr_for_range clause {} unconverted", other)),
+            }
+        }
+        match (var, from, to, body) {
+            (Some(var), Some(from), Some(to), Some(body)) => Ok(Stmt::ForRange { label, var, from, to, by, down, body }),
+            _ => Err("blr_for_range incomplete".into()),
+        }
+    }
+
     /// `blr_for blr_marks 1 <m> <rse> (blr_modify | blr_erase)` - what
     /// DSQL makes of a searched UPDATE or DELETE (the blr_for already
     /// consumed). Admitted in its plainest shape only:
@@ -1958,33 +2090,7 @@ impl<'a> P<'a> {
         let under = self.order.len();
         self.order.push((self.i as u32, None));
         let body = match self.u8()? {
-            blr::MODIFY => {
-                let (org, new) = (self.u8()?, self.u8()?);
-                if org != context {
-                    return Err("blr_modify of another stream than its loop's unconverted".into());
-                }
-                let prev = self.field_target.replace(new);
-                let inner = self.stmt();
-                self.field_target = prev;
-                self.forget_under(under);
-                let Stmt::Begin(list) = inner? else {
-                    return Err("blr_modify without a blr_begin of assignments unconverted".into());
-                };
-                let mut sets = Vec::with_capacity(list.len());
-                for st in list {
-                    match st {
-                        Stmt::Assign(e, Target::Field(c, f)) if c == new => sets.push((e, f)),
-                        _ => return Err("a statement under blr_modify that is not an assignment to its record unconverted".into()),
-                    }
-                }
-                Stmt::Modify { relation, org, sets }
-            }
-            blr::ERASE => {
-                if self.u8()? != context {
-                    return Err("blr_erase of another stream than its loop's unconverted".into());
-                }
-                Stmt::Erase { relation, context }
-            }
+            verb @ (blr::MODIFY | blr::ERASE) => self.write_statement(verb, relation, context, under)?,
             other => return Err(format!("statement verb {} under a writing loop unconverted", other)),
         };
         if self.rses != before + 1 {
@@ -3911,7 +4017,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new() };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -3935,7 +4041,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new() };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -4064,7 +4170,7 @@ impl Trigger {
 /// Parse a trigger's BLR ([Trigger]); the writing statements are
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new() };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -4399,7 +4505,7 @@ impl FieldWalker {
     fn stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Begin(v) => v.iter().for_each(|x| self.stmt(x)),
-            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) => self.stmt(x),
+            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Positioned(x) => self.stmt(x),
             Stmt::For(_, r, b) => {
                 self.rse(r);
                 self.stmt(b);
@@ -4409,6 +4515,12 @@ impl FieldWalker {
                 hs.iter().for_each(|(_, h)| self.stmt(h));
             }
             Stmt::Assign(x, _) => self.expr(x),
+            Stmt::ForRange { from, to, by, body, .. } => {
+                self.expr(from);
+                self.expr(to);
+                by.iter().for_each(|x| self.expr(x));
+                self.stmt(body);
+            }
             Stmt::If(c, a, b) => {
                 self.boolean(c);
                 self.stmt(a);
@@ -6887,7 +6999,7 @@ fn statement_offsets(request: &Request, wanted: &[u32]) -> Option<std::collectio
                     walk(x, order, next, wanted, out)?;
                 }
             }
-            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::For(_, _, x) => walk(x, order, next, wanted, out)?,
+            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::For(_, _, x) | Stmt::ForRange { body: x, .. } => walk(x, order, next, wanted, out)?,
             Stmt::Block(action, handlers) => {
                 walk(action, order, next, wanted, out)?;
                 for (_, h) in handlers {
@@ -6901,6 +7013,7 @@ fn statement_offsets(request: &Request, wanted: &[u32]) -> Option<std::collectio
                 }
             }
             Stmt::Assign(..)
+            | Stmt::Positioned(_)
             | Stmt::Modify { .. }
             | Stmt::Store { .. }
             | Stmt::Erase { .. }
@@ -7284,6 +7397,65 @@ impl<'a> Exec<'a> {
                     // no interrupt: the loop body ran, repeat it
                 }
             }
+            // ForRangeNode::execute. The final value and the step are read
+            // ONCE, when the loop starts; the variable is read again after
+            // every pass, so a body that moves it moves the loop, and one
+            // that sets it to NULL ends it (both measured). It is stepped
+            // BEFORE the test: past the last pass it stands beyond the
+            // final value, and a step its type cannot hold raises.
+            Stmt::ForRange { label, var, from, to, by, down, body } => 'range: {
+                self.stmt(&Stmt::Assign(from.clone(), Target::Variable(*var)))?;
+                let now = |s: &Self| s.variables.get(*var as usize).cloned().ok_or("a blr_for_range over an undeclared variable");
+                if matches!(now(self)?, Value::Null) {
+                    break 'range;
+                }
+                let last = self.eval(to)?;
+                if matches!(last, Value::Null) {
+                    break 'range;
+                }
+                num_parts(&last).ok_or(RANGE_NOT_EXACT)?;
+                let step = match by {
+                    Some(e) => self.eval(e)?,
+                    None => Value::Int(1),
+                };
+                if matches!(step, Value::Null) {
+                    break 'range;
+                }
+                if num_parts(&step).ok_or(RANGE_NOT_EXACT)?.0 <= 0 {
+                    return Err(RANGE_BY_NOT_POSITIVE.into());
+                }
+                let verb = if *down { blr::SUBTRACT } else { blr::ADD };
+                let next = Stmt::Assign(
+                    Expr::Arith(verb, Box::new(Expr::Variable(*var)), Box::new(Expr::Literal(step))),
+                    Target::Variable(*var),
+                );
+                loop {
+                    if timed_out() {
+                        return Err(TIMED_OUT.into());
+                    }
+                    let order = value_cmp(&now(self)?, &last).ok_or(RANGE_NOT_EXACT)?;
+                    if order == if *down { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater } {
+                        break;
+                    }
+                    self.stmt(body)?;
+                    if let Some(t) = self.leaving {
+                        if Some(t) == *label {
+                            self.leaving = None;
+                        }
+                        break;
+                    }
+                    if let Some(t) = self.continuing {
+                        if Some(t) != *label {
+                            break;
+                        }
+                        self.continuing = None;
+                    }
+                    if matches!(now(self)?, Value::Null) {
+                        break;
+                    }
+                    self.stmt(&next)?;
+                }
+            }
             Stmt::Continue(n) => self.continuing = Some(*n),
             Stmt::Block(action, handlers) => {
                 // BlockNode::execute / testAndFixupError: an error the
@@ -7331,6 +7503,25 @@ impl<'a> Exec<'a> {
                 let save = self.save_enter(SaveKind::Statement);
                 self.stmt(inner)?;
                 self.save_leave(save);
+            }
+            Stmt::Positioned(write) => {
+                let (relation, context) = match &**write {
+                    Stmt::Modify { relation, org, .. } => (relation, *org),
+                    Stmt::Erase { relation, context } => (relation, *context),
+                    _ => return Err("a positioned statement that writes nothing".into()),
+                };
+                let cursor = self.frames.last().filter(|f| f.context == context);
+                let recno = cursor
+                    .and_then(|f| f.recno)
+                    .ok_or("a positioned write under another cursor than the innermost unconverted")?;
+                // the record is the one the loop FETCHED: written again
+                // since, it is not what the loop holds
+                let rel = resolve_relation(self.file, self.page_size, relation)
+                    .ok_or_else(|| format!("relation {} not found", relation))?;
+                if self.overlay.get(&rel).is_some_and(|o| o.contains_key(&recno)) {
+                    return Err("a positioned write of a record already written unconverted".into());
+                }
+                self.stmt(write)?;
             }
             Stmt::Modify { relation, org, sets } => {
                 let (rel, recno, mut row) = self.row_to_write(relation, *org)?;
@@ -13022,6 +13213,12 @@ pub fn shape(req: &Request) -> Shape {
                     hs.iter().for_each(|(_, h)| self.stmt(h));
                 }
                 Stmt::Assign(e, _) => self.expr(e),
+                Stmt::ForRange { from, to, by, body, .. } => {
+                    self.expr(from);
+                    self.expr(to);
+                    by.iter().for_each(|x| self.expr(x));
+                    self.stmt(body);
+                }
                 Stmt::If(b, t, e) => {
                     self.boolean(b);
                     self.stmt(t);
@@ -13981,7 +14178,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new() };
+    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("default value not blr_version5".into());
     }

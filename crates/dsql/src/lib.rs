@@ -283,6 +283,7 @@ mod blr {
     /// WHILE: blr_label N, blr_loop, begin, blr_if(cond, body,
     /// blr_leave N), end (probed)
     pub const LOOP: u8 = 0x09;
+    pub const FOR_RANGE: u8 = 230;
     pub const LEAVE: u8 = 0x12;
     /// blr_continue_loop: label byte - `CONTINUE` to the loop's top (probed)
     pub const CONTINUE_LOOP: u8 = 197;
@@ -1936,6 +1937,8 @@ struct P<'a> {
     /// FOR SELECT ... AS CURSOR names in scope: (name, ctx, table) -
     /// pushed around the DO body, targets for WHERE CURRENT OF
     for_cursors: Vec<(String, u8, String)>,
+    /// ...and each one's columns by name, as its record gives them
+    for_cursor_cols: Vec<Vec<(String, Val)>>,
     /// while parsing a MERGE's ON/SET/VALUES or a JOINed FOR
     /// SELECT's clauses: the half-open RANGE of stream indexes
     /// qualified names may bind to - and bare column names refuse
@@ -2054,6 +2057,7 @@ impl<'a> P<'a> {
             cursors: Vec::new(),
             cursor_decls: Vec::new(),
             for_cursors: Vec::new(),
+            for_cursor_cols: Vec::new(),
             merge_scope: None,
             in_func: false,
             in_sub: false,
@@ -3797,6 +3801,12 @@ impl<'a> P<'a> {
                     self.i += 1;
                     return Some(Val::InParam(idx as u16));
                 }
+                // `:<cursor>.<column>`
+                if let (Some(Tok::Dot), Some(Tok::Ident(col))) = (self.t.get(self.i + 1), self.t.get(self.i + 2)) {
+                    let v = self.cursor_field(name, col)?;
+                    self.i += 3;
+                    return Some(v);
+                }
                 let vi = self.local_vars.iter().position(|n| n == name)?;
                 self.i += 1;
                 return Some(Val::LocalVar(vi as u16));
@@ -3870,6 +3880,9 @@ impl<'a> P<'a> {
                             }
                         }
                         return Some(Val::PkgFn(first, f, args));
+                    }
+                    if let Some(v) = self.cursor_field(&first, &f) {
+                        return Some(v);
                     }
                     let v = self.field(Some(&first), &f)?;
                     return self.array_suffix(v);
@@ -5057,6 +5070,24 @@ impl<'a> P<'a> {
     /// passed as the `typer` to [P::unify_branches_typed] - so the
     /// CASE/IN shapes [P::branch_dsc] serves stay byte-identical.
     /// Anything this cannot type refuses the union (fail-closed)
+    /// Is this argument of a range-based FOR known to be an exact numeric
+    /// (or NULL, which the engine takes too)?
+    fn range_exact(&self, v: &Val) -> bool {
+        match v {
+            Val::StrLen(..) | Val::RowCount | Val::GenId(..) | Val::GenId2(_) | Val::CurrentConnection | Val::CurrentTransaction => true,
+            Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) | Val::Div(a, b) => self.range_exact(a) && self.range_exact(b),
+            Val::Neg(a) => self.range_exact(a),
+            Val::Coalesce(args) => args.iter().all(|a| self.range_exact(a)),
+            Val::Field(c, name) if *c < 2 && matches!(self.streams.get(*c as usize).map(|s| s.name.as_str()), Some("OLD" | "NEW")) => {
+                let d = TRIG_REL.with(|t| t.borrow().as_deref().and_then(|rel| catalog_type(rel, name)));
+                matches!(d.and_then(dsc_to_branch), Some(BranchDsc::Exact(..)))
+            }
+            // a cursor's column
+            Val::DerivedWrap(_, v) => self.range_exact(v),
+            v => matches!(self.filter_branch_dsc(v), Some(BranchDsc::Exact(..) | BranchDsc::Skip)),
+        }
+    }
+
     fn union_branch_dsc(&self, v: &Val) -> Option<BranchDsc> {
         match v {
             // dialect-3 arithmetic types int64 at the minimum scale
@@ -7855,6 +7886,7 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
         for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
         merge_scope: None,
         in_func: false,
         in_sub: false,
@@ -7963,6 +7995,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
         for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
         merge_scope: None,
         in_func: false,
         in_sub: false,
@@ -8131,6 +8164,7 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
         for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
         merge_scope: None,
         in_func: false,
         in_sub: false,
@@ -12092,6 +12126,9 @@ enum TrigStmt {
     /// WHILE (cond) DO stmt - blr_label N, blr_loop, begin,
     /// blr_if(cond, body, blr_leave N), end (probed)
     While(u8, Bool, Box<TrigStmt>),
+    /// FOR var = from TO | DOWNTO to [BY by] DO stmt - blr_label N,
+    /// blr_for_range and its tagged clauses, blr_end (measured)
+    ForRange { label: u8, var: u16, from: Val, to: Val, by: Option<Val>, down: bool, body: Box<TrigStmt> },
     /// SUSPEND; - the row send: every output variable to its
     /// blr_parameter2 pair plus the EOF flag as literal short 1
     Suspend(usize),
@@ -12268,6 +12305,8 @@ struct CursorDecl {
     group_keys: Vec<Val>,
     /// fetch sources: Field(ctx, name) plain, Fid(agg_ctx, slot) agg
     outs: Vec<Val>,
+    /// the name each of them goes by
+    names: Vec<String>,
     boolean: Option<Bool>,
     sort: Vec<(bool, Val)>,
 }
@@ -13620,6 +13659,27 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             if let Some(d) = &f.do_stmt {
                 emit_trig_stmt(out, d);
             }
+            out.push(blr::END);
+        }
+        TrigStmt::ForRange { label, var, from, to, by, down, body } => {
+            out.push(blr::LABEL);
+            out.push(*label);
+            out.push(blr::FOR_RANGE);
+            out.push(1);
+            emit_val(out, &Val::LocalVar(*var));
+            out.push(2);
+            emit_val(out, from);
+            out.push(3);
+            emit_val(out, to);
+            if let Some(by) = by {
+                out.push(4);
+                emit_val(out, by);
+            }
+            if *down {
+                out.extend_from_slice(&[6, 2]);
+            }
+            out.push(5);
+            emit_trig_stmt(out, body);
             out.push(blr::END);
         }
         TrigStmt::While(label, cond, body) => {
@@ -15438,7 +15498,6 @@ impl<'a> P<'a> {
             if aggregate
                 || first.is_some()
                 || skip.is_some()
-                || !sort.is_empty()
                 || !joins.is_empty()
                 || has_wins
                 || stream.derived.is_some()
@@ -15485,6 +15544,12 @@ impl<'a> P<'a> {
             if let Some(cn) = &cursor {
                 self.for_cursors
                     .push((cn.clone(), ctx, stream.name.clone()));
+                let cols = item_names.iter().zip(&items).filter_map(|(n, it)| match (n, it) {
+                    (Some(n), Item::Col(v) | Item::Expr(v)) => Some((n.clone(), v.clone())),
+                    _ => None,
+                });
+                let cols = cols.collect();
+                self.for_cursor_cols.push(cols);
             }
             self.loop_labels.push((self.pending_loop_label.take(), label));
             let body_opt = self.trig_stmt();
@@ -15493,6 +15558,7 @@ impl<'a> P<'a> {
             let body = body_opt?;
             if cursor.is_some() {
                 self.for_cursors.pop();
+                self.for_cursor_cols.pop();
             }
             (Some(label), Some(Box::new(body)))
         } else {
@@ -16016,6 +16082,28 @@ impl<'a> P<'a> {
         Some(out)
     }
 
+    /// `<cursor>.<column>`: the column of the record the cursor stands on -
+    /// blr_derived_expr over the column's stream (measured) - for a loop's
+    /// AS CURSOR (the innermost of the name) or a DECLAREd one. A stream of
+    /// the same name in scope is meant instead.
+    fn cursor_field(&self, cursor: &str, col: &str) -> Option<Val> {
+        let named = |st: &Stream| st.cur.is_none() && st.alias.as_deref().unwrap_or(&st.name) == cursor;
+        if self.sub.is_some() && self.streams.iter().any(named) {
+            return None;
+        }
+        let wrap = |v: &Val| match v {
+            Val::Field(c, _) => Some(Val::DerivedWrap(*c, Box::new(v.clone()))),
+            _ => None,
+        };
+        if let Some(k) = self.for_cursors.iter().rposition(|(n, ..)| n == cursor) {
+            let ctx = self.for_cursors[k].1;
+            let (_, v) = self.for_cursor_cols[k].iter().find(|(n, _)| n == col)?;
+            return Some(Val::DerivedWrap(ctx, Box::new(v.clone())));
+        }
+        let d = self.cursor_decls.iter().find(|d| d.name == cursor && d.agg.is_none())?;
+        wrap(&d.outs[d.names.iter().position(|n| n == col)?])
+    }
+
     /// A cursor WHERE CURRENT OF may target: a DECLAREd cursor
     /// (plain - the engine refuses positioned DML on aggregates) or
     /// an in-scope FOR SELECT ... AS CURSOR loop. Answers the
@@ -16140,6 +16228,7 @@ impl<'a> P<'a> {
                 Some((None, a))
             }
         };
+        let mut names: Vec<String> = Vec::new();
         let mut items: Vec<RawItem> = Vec::new();
         loop {
             let agg = match self.t.get(self.i) {
@@ -16206,9 +16295,12 @@ impl<'a> P<'a> {
                 if is_keyword(a) {
                     return None;
                 }
+                names.push(a.clone());
                 self.i += 1;
             } else if matches!(items.last(), Some(RawItem::Agg(..))) {
                 return None;
+            } else if let Some(RawItem::Col(_, n) | RawItem::ColIdx(_, n, _)) = items.last() {
+                names.push(n.clone());
             }
             match self.t.get(self.i)? {
                 Tok::Comma => self.i += 1,
@@ -16592,6 +16684,7 @@ impl<'a> P<'a> {
             map,
             group_keys,
             outs,
+            names,
             boolean,
             sort,
         });
@@ -18951,6 +19044,37 @@ impl<'a> P<'a> {
         // (FOR) SELECT works in BOTH body kinds - a trigger's FOR
         // stream takes the next context after OLD/NEW (probed)
         if self.kw("FOR") {
+            // FOR [:]<var> = <value> TO | DOWNTO <value> [BY <value>] DO
+            let colon = matches!(self.t.get(self.i), Some(Tok::Colon)) as usize;
+            if let (Some(Tok::Ident(name)), Some(Tok::Cmp(CmpOp::Eql))) =
+                (self.t.get(self.i + colon), self.t.get(self.i + colon + 1))
+            {
+                let var = self.local_vars.iter().position(|n| n == name)? as u16;
+                self.i += colon + 2;
+                let from = self.val()?;
+                let down = self.kw("DOWNTO");
+                if !down && !self.kw("TO") {
+                    return None;
+                }
+                let to = self.val()?;
+                let by = if self.kw("BY") { Some(self.val()?) } else { None };
+                if !self.kw("DO") {
+                    return None;
+                }
+                // the engine refuses an argument of any other type when it
+                // compiles the body; one this cannot type refuses with it
+                let exact = |v: &Val| self.range_exact(v);
+                if !exact(&Val::LocalVar(var)) || !exact(&from) || !exact(&to) || !by.iter().all(exact) {
+                    return None;
+                }
+                let label = self.next_label;
+                self.next_label += 1;
+                self.loop_labels.push((self.pending_loop_label.take(), label));
+                let body = self.trig_stmt();
+                self.loop_labels.pop();
+                self.next_label = label; // a label is the loop DEPTH (loopLevel), not a count
+                return Some(TrigStmt::ForRange { label, var, from, to, by, down, body: Box::new(body?) });
+            }
             // FOR EXECUTE STATEMENT '<sql>' INTO ... DO <stmt> - the
             // loop form: flag 0, the DO statement, then the vars
             if self.kw("EXECUTE") {
@@ -20392,6 +20516,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
         for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
         merge_scope: None,
         in_func: false,
         in_sub: false,
@@ -20488,6 +20613,7 @@ pub fn compile_computed(sql: &str) -> Option<Vec<u8>> {
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
         for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
         merge_scope: None,
         in_func: false,
         in_sub: false,
@@ -20571,6 +20697,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
         for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
         merge_scope: None,
         in_func: false,
         in_sub: false,
@@ -20674,6 +20801,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
         for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
         merge_scope: None,
         in_func: false,
         in_sub: false,
@@ -20969,6 +21097,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
         for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
         merge_scope: None,
         in_func: false,
         in_sub: false,
@@ -21048,7 +21177,19 @@ pub fn compile_db_trigger(sql: &str) -> Option<Vec<u8>> {
     compile_trigger_rows(sql, false)
 }
 
+thread_local! {
+    /// the relation the trigger being compiled is FOR - what types its
+    /// OLD and NEW ([P::range_exact])
+    static TRIG_REL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
+    let r = compile_trigger_rows_inner(sql, row);
+    TRIG_REL.with(|t| *t.borrow_mut() = None);
+    r
+}
+
+fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
     let toks = lex(sql.trim().trim_end_matches(';'))?;
     let mut p = P {
         t: &toks,
@@ -21101,6 +21242,7 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
         cursors: Vec::new(),
         cursor_decls: Vec::new(),
         for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
         merge_scope: None,
         in_func: false,
         in_sub: false,
@@ -21122,7 +21264,10 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
         return None;
     }
     match p.t.get(p.i)? {
-        Tok::Ident(w) if !is_keyword(w) => p.i += 1,
+        Tok::Ident(w) if !is_keyword(w) => {
+            TRIG_REL.with(|t| *t.borrow_mut() = row.then(|| w.clone()));
+            p.i += 1
+        }
         _ => return None,
     }
     if !(p.kw("BEFORE") || p.kw("AFTER")) {
@@ -21205,6 +21350,7 @@ fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
             return None;
         }
         decl_types.push(written);
+        p.var_dscs.insert(name.clone(), dsc);
         p.local_vars.push(name);
         let init = if matches!(p.t.get(p.i), Some(Tok::Cmp(CmpOp::Eql))) {
             p.i += 1;
@@ -24228,11 +24374,17 @@ mod tests {
         }
     }
 
+    /// A sorted AS CURSOR loop is the loop's rse with its blr_sort (the
+    /// stored bytes against the engine's: `qa/serve-real-forrange.sh`).
+    #[test]
+    fn for_cursor_takes_a_sort() {
+        let sql = "CREATE PROCEDURE X AS BEGIN FOR SELECT ID FROM T ORDER BY ID AS CURSOR CU DO DELETE FROM T WHERE CURRENT OF CU; END";
+        assert!(compile_procedure(sql).is_some());
+    }
+
     #[test]
     fn for_cursor_refusals() {
         for sql in [
-            // ORDER BY on an AS CURSOR loop: unprobed
-            "CREATE PROCEDURE X AS BEGIN FOR SELECT ID FROM T ORDER BY ID AS CURSOR CU DO DELETE FROM T WHERE CURRENT OF CU; END",
             // OPEN/FETCH/CLOSE address DECLAREd cursors only
             "CREATE PROCEDURE X AS BEGIN FOR SELECT ID FROM T AS CURSOR CU DO OPEN CU; END",
             // an AS CURSOR name is OUT OF SCOPE after its loop

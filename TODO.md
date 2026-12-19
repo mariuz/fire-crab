@@ -81,7 +81,8 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         5). Left: a body's use when the statement text does not name it (a trigger fired by a write - the write reserves first, so mostly
         moot); op_info_transaction's `next + 1` prediction before any id; `RDB$RECORD_VERSION` is refused in
         every form (new).
-- [ ] **P2** Then the refusals: `RDB$DB_KEY` and `WHERE CURRENT OF`; a mixed multi-clause `ALTER TABLE` (done
+- [ ] **P2** Then the refusals: `RDB$DB_KEY`, and `WHERE CURRENT OF` a DECLAREd cursor (a loop's: done
+      2026-12-19, `qa/serve-real-forrange.sh`); a mixed multi-clause `ALTER TABLE` (done
       2026-12-17, `qa/serve-real-altermix.sh`; left: a clause naming a column an earlier clause
       renames, the engine's vector when a constraint names a dropped column, a late clause's syntax error
       is raised at execute rather than prepare);
@@ -199,8 +200,8 @@ tests that met one:
       alone here (the branches are evaluated before the first fetch). A CTE read once streams.
       DONE 2026-12-17: a derived branch streams its projection (`qa/serve-real-unionstream.sh`);
       a sorted or windowed derived branch still collects first.
-- [x] PRIVILEGES (2026-12-18, `qa/serve-real-privileges.sh`). Left: `SQL SECURITY` in CREATE (a routine the
-      engine made DEFINER is honoured); a service action by the database's owner or a role with the system
+- [x] PRIVILEGES (2026-12-18, `qa/serve-real-privileges.sh`). Left (`SQL SECURITY` in DDL: done
+      2026-12-19, `qa/serve-real-sqlsecurity.sh`): a service action by the database's owner or a role with the system
       privilege refuses (the engine asks the database); CREATE DATABASE granted in the security database;
       a list (`create view, create sequence`); `REVOKE ADMIN OPTION FOR`; GRANTED BY; GRANT / REVOKE on
       an object that is not there is a bare 42000. The engine runs a text WITHOUT caller privileges that
@@ -209,6 +210,12 @@ tests that met one:
       of the text: a new way to name a table needs a cell in the gate.
 - [ ] REPORT UPSTREAM: `GRANT SELECT ON T TO PACKAGE P`, then `GRANT UPDATE (A) ON T TO U` is the engine's "bad
       ACL (293)" bugcheck (grant.cpp:2905, measured on 2182).
+- [ ] REPORT UPSTREAM: the engine (2182) crashes when an `ALTER PACKAGE` has dropped the package's body and a
+      function of it is then called in the same connection.
+- [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `UPDATE OR INSERT .. VALUES ((SELECT ..)) RETURNING ..
+      INTO`; `MERGE .. USING (.. UNION ALL ..)` in a body; a stored `FOR SELECT COALESCE(X, 0) .. GROUP BY 1`;
+      `EXECUTE STATEMENT (..) (NEW.ID) INTO NEW.X`. A range loop's compile errors (an unknown variable's -206, a
+      missing DO's -104, a label used twice) are a bare 42000.
 - [ ] AN OLDER CLIENT LIBRARY CANNOT ATTACH (found by CI, 2026-12-16): the GitHub runner's own
       `libfbclient.so.2` (Ubuntu 24.04's package, not this build's) fails every python-driver attach to
       fcwire with "Invalid clumplet buffer structure: path length doesn't match with clumplet", while the

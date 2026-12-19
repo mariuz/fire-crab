@@ -17,6 +17,22 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-19 — what the upstream suite was refused
+
+- **SQL SECURITY, ALTER PACKAGE, and an ALTER that keeps what the object had**
+  (Converted, `qa/serve-real-sqlsecurity.sh`, `qa/serve-real-alter-keeps.sh`).
+  `SQL SECURITY DEFINER | INVOKER` in CREATE and ALTER; `ALTER / CREATE OR
+  ALTER / RECREATE PACKAGE [BODY]`, `DROP PACKAGE BODY`. An ALTER was a drop
+  and a create: the owner, the comments and everybody's grants went with it.
+- **LOOPS AND THEIR CURSORS** (Converted, `qa/serve-real-forrange.sh`): `FOR
+  <var> = <a> TO | DOWNTO <b> [BY <c>]`; `FOR EXECUTE STATEMENT` with
+  parameters; a loop over a UNION, or opening with WITH; `<cursor>.<column>`
+  in a stored routine; `AS CURSOR` after an ORDER BY; `UPDATE | DELETE ..
+  WHERE CURRENT OF` a loop's cursor, run in a stored routine and in an
+  EXECUTE BLOCK. The stored BLR is the engine's, byte for byte.
+- **A TRIGGER'S LOCALS HAVE THEIR TYPES** (Bug) in the DSQL compiler, and its
+  own table is in the compiler's catalog whether or not the body names it.
+
 ## v0.4.0 — 2026-12-19
 
 Privileges are enforced: users who could do anything before may be refused

@@ -1591,6 +1591,10 @@ fn respond_kicked(s: &mut TcpStream, enc: &mut Option<Rc4>, why: i32) -> std::io
 /// isc_dsql_error - the generic "Dynamic SQL Error" the server answers
 /// for statements it cannot honour rather than answering them wrong.
 const GDS_DSQL_ERROR: i32 = 335544569;
+/// isc_argmustbe_exact_range_for, "Arguments for range-based FOR must be exact numeric types"
+const GDS_RANGE_FOR_EXACT: i32 = 335545313;
+/// isc_range_for_by_should_be_positive
+const GDS_RANGE_FOR_BY: i32 = 335545314;
 /// `isc_req_sync` - "request synchronization error". What the engine
 /// answers when a client sends into a request that is not waiting for a
 /// message, or names a message number the parked `blr_select` does not
@@ -11177,6 +11181,9 @@ enum Plan {
         /// its INPUT parameters, as [Plan::ExecBlockSelect] carries them
         in_names: Vec<String>,
         in_descs: Vec<Descriptor>,
+        /// the compiled body, when only the BLR executor runs it
+        /// ([block_needs_blr])
+        blr: Option<Vec<u8>>,
     },
     /// `EXECUTE BLOCK RETURNS (...) AS ... BEGIN ... SUSPEND ... END` - a
     /// SELECTABLE anonymous block: the body is interpreted, its SUSPENDed
@@ -11192,6 +11199,9 @@ enum Plan {
         /// in order; input `i` takes statement slot `i`, bound at execute
         in_names: Vec<String>,
         in_descs: Vec<Descriptor>,
+        /// the compiled body, when only the BLR executor runs it
+        /// ([block_needs_blr])
+        blr: Option<Vec<u8>>,
     },
     /// `SELECT ... FROM <proc>(args)` before the body has run - a
     /// SELECTABLE procedure as a row source. Like ProcInvoke it executes
@@ -21631,7 +21641,7 @@ fn trig_body_inlineable(s: &TrigStmt, table: &str) -> bool {
             trig_body_inlineable(then, table)
                 && otherwise.as_deref().is_none_or(|e| trig_body_inlineable(e, table))
         }
-        TrigStmt::While { body, .. } => trig_body_inlineable(body, table),
+        TrigStmt::While { body, .. } | TrigStmt::ForRange { body, .. } => trig_body_inlineable(body, table),
         TrigStmt::Block { stmts, handlers, .. } => {
             stmts.iter().all(|st| trig_body_inlineable(st, table))
                 && handlers.iter().all(|(_, h)| trig_body_inlineable(h, table))
@@ -21652,7 +21662,9 @@ fn db_trig_body_runnable(s: &TrigStmt) -> bool {
     match s {
         TrigStmt::Autonomous { body, .. } => db_trig_body_runnable(body),
         TrigStmt::ExecStmt { .. } | TrigStmt::DmlInto { .. } => true,
-        TrigStmt::ForSelect { body, .. } | TrigStmt::While { body, .. } => db_trig_body_runnable(body),
+        TrigStmt::ForSelect { body, .. } | TrigStmt::While { body, .. } | TrigStmt::ForRange { body, .. } => {
+            db_trig_body_runnable(body)
+        }
         TrigStmt::If { then, otherwise, .. } => {
             db_trig_body_runnable(then) && otherwise.as_deref().is_none_or(db_trig_body_runnable)
         }
@@ -21673,7 +21685,7 @@ fn collect_raise_names<'a>(s: &'a TrigStmt, out: &mut Vec<&'a String>) {
                 collect_raise_names(e, out);
             }
         }
-        TrigStmt::While { body, .. } => collect_raise_names(body, out),
+        TrigStmt::While { body, .. } | TrigStmt::ForRange { body, .. } => collect_raise_names(body, out),
         TrigStmt::Block { stmts, handlers, .. } => {
             for st in stmts {
                 collect_raise_names(st, out);
@@ -27234,7 +27246,21 @@ enum TrigStmt {
     /// [TrigStmt::ForSelect] loop runs over a static one.
     ForExecStmt {
         text: Vec<DynPart>,
+        params: Vec<(Option<String>, fire_crab_ods::expr::Expr)>,
+        caller: bool,
         into: Vec<u16>,
+        body: Box<TrigStmt>,
+        label: Option<String>,
+        src_off: usize,
+    },
+    /// `FOR <var> = <from> TO | DOWNTO <to> [BY <by>] DO <stmt>` - the
+    /// range loop; its values as written, for the planner.
+    ForRange {
+        var: u16,
+        from: RawVal,
+        to: RawVal,
+        by: Option<RawVal>,
+        down: bool,
         body: Box<TrigStmt>,
         label: Option<String>,
         src_off: usize,
@@ -27855,6 +27881,7 @@ fn body_has_uninterpretable_blr(st: &TrigStmt) -> bool {
         | TrigStmt::ExecStmt { .. }
         | TrigStmt::SelectInto { .. }
         | TrigStmt::ForExecStmt { .. }
+        | TrigStmt::ForRange { .. }
         | TrigStmt::CallProc { .. } => true,
         // ...and a condition kept AS WRITTEN: there is no `Cond` to
         // emit, and storing the trigger with the test silently missing
@@ -29038,6 +29065,69 @@ fn rewrite_listagg(text: String) -> String {
     out
 }
 
+/// The head of a range loop: `[:]<var> =` at `at` - the variable's slot
+/// and where its first value begins.
+fn range_for_head(s: &str, at: usize, limit: usize, vars: &[String]) -> Option<(u16, usize)> {
+    let mut p = at + usize::from(s.get(at..limit)?.starts_with(':'));
+    skip_trig_ws(s, &mut p, limit);
+    let b = s.as_bytes();
+    let start = p;
+    if b.get(p) == Some(&b'"') {
+        p += 1 + s.get(p + 1..limit)?.find('"')? + 1;
+    } else {
+        while p < limit && (b[p].is_ascii_alphanumeric() || b[p] == b'_' || b[p] == b'$') {
+            p += 1;
+        }
+    }
+    let name = canon_ident(s.get(start..p)?)?;
+    skip_trig_ws(s, &mut p, limit);
+    if p >= limit || b[p] != b'=' {
+        return None;
+    }
+    Some((vars.iter().position(|v| *v == name)? as u16, p + 1))
+}
+
+/// The operand of `EXECUTE STATEMENT` - what `text[after..end]` holds: the
+/// text, its parameters, and the `WITH` clauses as (autonomous, caller).
+fn parse_exec_stmt_operand(
+    text: &str,
+    masked: &str,
+    after: usize,
+    end: usize,
+    vars: &[String],
+) -> Option<(Vec<DynPart>, Vec<(Option<String>, fire_crab_ods::expr::Expr)>, bool, bool)> {
+    // `WITH AUTONOMOUS TRANSACTION` sits between the text and the
+    // INTO (the engine's grammar), so it has to come off the operand
+    // before the operand is read, as do the other `WITH` clauses, in
+    // any order; one not known here is refused rather than ignored:
+    // ignoring one changes what the statement does.
+    let (operand_end, autonomous, caller) = match find_word(masked, "WITH", after) {
+        Some(w) if w < end => {
+            let clauses: Vec<&str> = masked[w..end].split_whitespace().collect();
+            let (mut autonomous, mut caller) = (None, false);
+            for c in clauses.chunks(3) {
+                match c {
+                    ["WITH", "AUTONOMOUS", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(true),
+                    // (the default said aloud)
+                    ["WITH", "COMMON", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(false),
+                    ["WITH", "CALLER", "PRIVILEGES"] if !caller => caller = true,
+                    _ => return None,
+                }
+            }
+            (w, autonomous.unwrap_or(false), caller)
+        }
+        _ => (end, false, false),
+    };
+    let operand = &text[after..operand_end];
+    // the plain operand (a literal/concat/variable) or, when that
+    // declines, the parameterised head `(sql) (v1, v2, ...)`
+    let (dyn_text, params) = match parse_dyn_text(operand, vars) {
+        Some(dt) => (dt, Vec::new()),
+        None => parse_exec_stmt_param_form(operand, vars)?,
+    };
+    Some((dyn_text, params, autonomous, caller))
+}
+
 fn parse_trig_stmt(
     s: &str,
     pos: &mut usize,
@@ -29062,6 +29152,7 @@ fn parse_trig_stmt(
                 match &mut inner {
                     TrigStmt::While { label, .. }
                     | TrigStmt::ForSelect { label, .. }
+                    | TrigStmt::ForRange { label, .. }
                     | TrigStmt::ForExecStmt { label, .. } => *label = Some(lbl),
                     _ => return None,
                 }
@@ -29101,6 +29192,32 @@ fn parse_trig_stmt(
         // same loop over a query the body builds at runtime
         let mut at = after_for;
         skip_trig_ws(s, &mut at, limit);
+        if let Some((var, value_at)) = range_for_head(s, at, limit, vars) {
+            // FOR [:]<var> = <value> TO | DOWNTO <value> [BY <value>] DO
+            let masked = mask_literals(&up_all[value_at..]);
+            let do_kw = find_word_depth0(&masked, "DO", 0)?;
+            let masked = &masked[..do_kw];
+            let (dir, down) = match (find_word_depth0(masked, "TO", 0), find_word_depth0(masked, "DOWNTO", 0)) {
+                (Some(i), None) => (i, false),
+                (None, Some(i)) => (i, true),
+                _ => return None,
+            };
+            let to_at = dir + if down { "DOWNTO".len() } else { "TO".len() };
+            let by_kw = find_word_depth0(masked, "BY", to_at);
+            let value = |a: usize, b: usize| {
+                let text = strip_sql_comments(&s[value_at + a..value_at + b]);
+                if text.trim().is_empty() { None } else { raw_psql_value(&text, vars) }
+            };
+            let from = value(0, dir)?;
+            let to = value(to_at, by_kw.unwrap_or(do_kw))?;
+            let by = match by_kw {
+                Some(k) => Some(value(k + "BY".len(), do_kw)?),
+                None => None,
+            };
+            *pos = value_at + do_kw + "DO".len();
+            let body = parse_trig_stmt(s, pos, limit, vars)?;
+            return Some(TrigStmt::ForRange { var, from, to, by, down, body: Box::new(body), label: None, src_off: start });
+        }
         if peek_trig_word(s, at, limit).as_deref() == Some("EXECUTE") {
             let masked = mask_literals(&up_all);
             let stmt_kw = find_word(&masked, "STATEMENT", at)?;
@@ -29110,7 +29227,10 @@ fn parse_trig_stmt(
             let after = stmt_kw + "STATEMENT".len();
             let into_kw = find_word(&masked, "INTO", after)?;
             let do_kw = find_word(&masked, "DO", into_kw + "INTO".len())?;
-            let text = parse_dyn_text(&s[after..into_kw], vars)?;
+            let (text, params, autonomous, caller) = parse_exec_stmt_operand(s, &masked, after, into_kw, vars)?;
+            if autonomous {
+                return None; // the LOOP in a transaction of its own
+            }
             let mut into = Vec::new();
             for part in s[into_kw + "INTO".len()..do_kw].split(',') {
                 let name = canon_ident(part.trim().trim_start_matches(':'))?;
@@ -29123,15 +29243,15 @@ fn parse_trig_stmt(
             let body = parse_trig_stmt(s, pos, limit, vars)?;
             return Some(TrigStmt::ForExecStmt {
                 text,
+                params,
+                caller,
                 into,
                 body: Box::new(body),
                 src_off: start,
                 label: None,
             });
         }
-        if find_word(&up_all, "SELECT", after_for)? != after_for + 1
-            && s[after_for..].trim_start().to_ascii_uppercase().find("SELECT") != Some(0)
-        {
+        if !matches!(peek_trig_word(s, at, limit).as_deref(), Some("SELECT" | "WITH")) {
             return None;
         }
         // the INTO that belongs to THIS loop, then its DO - and between
@@ -29452,36 +29572,8 @@ fn parse_trig_stmt(
         let stmt_kw = find_word(&masked, "STATEMENT", "EXECUTE".len())?;
         let after = stmt_kw + "STATEMENT".len();
         let into_kw = find_word(&masked, "INTO", after);
-        // `WITH AUTONOMOUS TRANSACTION` sits between the text and the
-        // INTO (the engine's grammar), so it has to come off the operand
-        // before the operand is read, as do the other `WITH` clauses, in
-        // any order; one not known here is refused rather than ignored:
-        // ignoring one changes what the statement does.
-        let operand_end = into_kw.unwrap_or(text.len());
-        let (operand_end, autonomous, caller) = match find_word(&masked, "WITH", after) {
-            Some(w) if w < operand_end => {
-                let clauses: Vec<&str> = masked[w..operand_end].split_whitespace().collect();
-                let (mut autonomous, mut caller) = (None, false);
-                for c in clauses.chunks(3) {
-                    match c {
-                        ["WITH", "AUTONOMOUS", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(true),
-                        // (the default said aloud)
-                        ["WITH", "COMMON", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(false),
-                        ["WITH", "CALLER", "PRIVILEGES"] if !caller => caller = true,
-                        _ => return None,
-                    }
-                }
-                (w, autonomous.unwrap_or(false), caller)
-            }
-            _ => (operand_end, false, false),
-        };
-        let operand = &text[after..operand_end];
-        // the plain operand (a literal/concat/variable) or, when that
-        // declines, the parameterised head `(sql) (v1, v2, ...)`
-        let (dyn_text, params) = match parse_dyn_text(operand, vars) {
-            Some(dt) => (dt, Vec::new()),
-            None => parse_exec_stmt_param_form(operand, vars)?,
-        };
+        let (dyn_text, params, autonomous, caller) =
+            parse_exec_stmt_operand(text, &masked, after, into_kw.unwrap_or(text.len()), vars)?;
         let mut into = Vec::new();
         if let Some(k) = into_kw {
             for part in text[k + "INTO".len()..].split(',') {
@@ -30156,6 +30248,7 @@ fn emit_trigger_stmt(
         | TrigStmt::ExecStmt { .. }
         | TrigStmt::SelectInto { .. }
         | TrigStmt::ForExecStmt { .. }
+        | TrigStmt::ForRange { .. }
         | TrigStmt::CallProc { .. }
         | TrigStmt::Call { .. }
         | TrigStmt::DmlInto { .. } => {}
@@ -30959,7 +31052,9 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
     };
     let body_text = expand_listless_inserts(&s[as_kw..], dbr)?;
     let synth = format!("CREATE TRIGGER X FOR {} BEFORE INSERT {}", quoted, body_text);
-    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
+    // the trigger's own table stands QUOTED in that text, which the
+    // catalog's scan for names passes over: named once more, bare
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &format!("{} {}", table, synth)));
     let cs = db_default_charset(&dbr.bytes(), dbr.page_size);
     fire_crab_dsql::set_default_charset(cs as u16, fire_crab_ods::intl::bytes_per_char(cs) as u16);
     let blr = if db_trigger {
@@ -31511,6 +31606,7 @@ fn plan_create_trigger_strict(sql: &str, db: &Option<Database>) -> Option<(Plan,
             | TrigStmt::ExecStmt { .. }
             | TrigStmt::SelectInto { .. }
             | TrigStmt::ForExecStmt { .. }
+            | TrigStmt::ForRange { .. }
             | TrigStmt::CallProc { .. }
             | TrigStmt::Call { .. }
             | TrigStmt::DmlInto { .. } => {}
@@ -31558,6 +31654,7 @@ fn plan_create_trigger_strict(sql: &str, db: &Option<Database>) -> Option<(Plan,
             | TrigStmt::ExecStmt { .. }
             | TrigStmt::SelectInto { .. }
             | TrigStmt::ForExecStmt { .. }
+            | TrigStmt::ForRange { .. }
             | TrigStmt::CallProc { .. }
             | TrigStmt::Call { .. }
             | TrigStmt::DmlInto { .. } => {}
@@ -31606,6 +31703,7 @@ fn plan_create_trigger_strict(sql: &str, db: &Option<Database>) -> Option<(Plan,
             | TrigStmt::ExecStmt { .. }
             | TrigStmt::SelectInto { .. }
             | TrigStmt::ForExecStmt { .. }
+            | TrigStmt::ForRange { .. }
             | TrigStmt::CallProc { .. }
             | TrigStmt::Call { .. }
             | TrigStmt::DmlInto { .. } => {}
@@ -68597,6 +68695,10 @@ fn strip_modifiers(sql: &str) -> Option<(String, bool, usize, Option<usize>, boo
 fn split_union(sql: &str) -> Option<(Vec<String>, bool)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = mask_literals(&s.to_ascii_uppercase());
+    // (a UNION inside a block's body is that statement's)
+    if find_word(&up, "EXECUTE", 0) == Some(0) {
+        return None;
+    }
     // find depth-0 UNION keywords.
     //
     // A CHARACTER POSITION IS NOT A BYTE OFFSET. The scan walks
@@ -73388,7 +73490,8 @@ fn plan_query_inner_at_body(
         if c.as_ref().is_some_and(|c| !routine_locked_ok(db, &c.locked_tables)) {
             return None;
         }
-        return Some(Plan::ExecBlock { source, body_at, in_names, in_descs });
+        let blr = c.filter(|_| block_needs_blr(&source)).map(|c| c.blob);
+        return Some(Plan::ExecBlock { source, body_at, in_names, in_descs, blr });
     }
     // EXECUTE PROCEDURE is not a SELECT, but isql prepares and FETCHES
     // it like one, so it resolves to a plan here (see PSQL EXECUTION).
@@ -133874,6 +133977,13 @@ fn psql_step(f: &PsqlFrame, steps: &mut u32, db: &Option<Database>) -> Result<()
     Ok(())
 }
 
+thread_local! {
+    /// where the last statement a body began stands in its source - the
+    /// engine's `req_src_line`, which an error raised BETWEEN statements
+    /// (a range loop's step) is placed at
+    static LAST_STMT_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Run one statement of a body.
 /// WHERE A RUNTIME ERROR WAS RAISED is the STATEMENT, not the
 /// expression inside it: the engine reports a division by zero in
@@ -133895,6 +134005,7 @@ fn exec_psql_stmt(
     if let Some(d) = db.as_ref() {
         BLOB_CTX.with(|c| *c.borrow_mut() = Some((d.bytes(), d.page_size)));
     }
+    LAST_STMT_AT.with(|l| l.set(stmt_src_off(s)));
     let r = exec_psql_stmt_inner(s, f, steps, db, ctx);
     BLOB_CTX.with(|c| *c.borrow_mut() = kept);
     if let Err(PsqlStop::Raise(t)) = &r {
@@ -134066,8 +134177,36 @@ fn stmt_src_off(s: &TrigStmt) -> usize {
         | TrigStmt::ExecStmt { src_off, .. }
         | TrigStmt::SelectInto { src_off, .. }
         | TrigStmt::ForExecStmt { src_off, .. }
+        | TrigStmt::ForRange { src_off, .. }
         | TrigStmt::CallProc { src_off, .. } => *src_off,
     }
+}
+
+/// An EXECUTE STATEMENT's text with its arguments written in
+/// ([bind_dyn_named], [bind_dyn_params]).
+fn bound_dyn_text(
+    text: &[DynPart],
+    params: &[(Option<String>, fire_crab_ods::expr::Expr)],
+    f: &PsqlFrame,
+) -> Result<String, PsqlStop> {
+    let sql = dyn_statement_text(text, f)?;
+    Ok(if params.is_empty() {
+        sql
+    } else if params[0].0.is_some() {
+        // named `:name` binding
+        let mut binds = Vec::with_capacity(params.len());
+        for (n, e) in params {
+            binds.push((n.clone().unwrap_or_default(), dyn_param_value(e, f)?));
+        }
+        bind_dyn_named(&sql, &binds).ok_or(PsqlStop::Unsupported)?
+    } else {
+        // positional `?` binding
+        let mut vals = Vec::with_capacity(params.len());
+        for (_, e) in params {
+            vals.push(dyn_param_value(e, f)?);
+        }
+        bind_dyn_params(&sql, &vals).ok_or(PsqlStop::Unsupported)?
+    })
 }
 
 fn exec_psql_stmt_inner(
@@ -134739,24 +134878,7 @@ fn exec_psql_stmt_inner(
             // a NULL text is the engine's -104 exactly as an empty one
             // is, because concatenation with NULL is NULL and both reach
             // the parser with nothing to read (probed)
-            let sql = dyn_statement_text(text, f)?;
-            let sql = if params.is_empty() {
-                sql
-            } else if params[0].0.is_some() {
-                // named `:name` binding
-                let mut binds = Vec::with_capacity(params.len());
-                for (n, e) in params {
-                    binds.push((n.clone().unwrap_or_default(), dyn_param_value(e, f)?));
-                }
-                bind_dyn_named(&sql, &binds).ok_or(PsqlStop::Unsupported)?
-            } else {
-                // positional `?` binding
-                let mut vals = Vec::with_capacity(params.len());
-                for (_, e) in params {
-                    vals.push(dyn_param_value(e, f)?);
-                }
-                bind_dyn_params(&sql, &vals).ok_or(PsqlStop::Unsupported)?
-            };
+            let sql = bound_dyn_text(text, params, f)?;
             let rows = privs::calling(*caller, || run_dyn_statement(&sql, db, ctx))?;
             match (rows, into.is_empty()) {
                 // a statement with nothing to project and nothing asked
@@ -134834,11 +134956,70 @@ fn exec_psql_stmt_inner(
                 }
             }
         }
+        // ForRangeNode::execute - the BLR runner's arm says what it holds
+        // (fire_crab_exe, Stmt::ForRange)
+        TrigStmt::ForRange { var, from, to, by, down, body, label, .. } => {
+            let slot = *var as usize;
+            let (v, cs) = eval_raw_scalar(&from.0, &from.1, f, db, ctx)?;
+            store_slot_cs(f, slot, v, cs)?;
+            let now = |f: &PsqlFrame| f.vars.get(slot).cloned().unwrap_or(Value::Null);
+            if matches!(now(f), Value::Null) {
+                return Ok(());
+            }
+            let exact = |v: &Value| numeric_parts(v).ok_or_else(|| psql_raise(EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new())));
+            let last = eval_raw_scalar(&to.0, &to.1, f, db, ctx)?.0;
+            if matches!(last, Value::Null) {
+                return Ok(());
+            }
+            exact(&last)?;
+            let step = match by {
+                Some((text, binds)) => eval_raw_scalar(text, binds, f, db, ctx)?.0,
+                None => Value::Int(1),
+            };
+            if matches!(step, Value::Null) {
+                return Ok(());
+            }
+            if exact(&step)?.0 <= 0 {
+                return Err(psql_raise(EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new())));
+            }
+            let wide = matches!(f.types.get(slot), Some(Some(CastTarget::Int { bytes: 16 } | CastTarget::Numeric { bytes: 16, .. })))
+                || matches!(step, Value::Int128(..));
+            let past = if *down { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+            loop {
+                let v = now(f);
+                exact(&v)?;
+                if psql_num_cmp(&v, &last).ok_or(PsqlStop::Unsupported)? == past {
+                    return Ok(());
+                }
+                let ran = exec_psql_stmt(body, f, steps, db, ctx);
+                let at = LAST_STMT_AT.with(|l| l.get());
+                match ran {
+                    Ok(()) => {}
+                    Err(PsqlStop::Leave(t)) if t.is_none() || t.as_deref() == label.as_deref() => return Ok(()),
+                    Err(PsqlStop::Continue(t)) if t.is_none() || t.as_deref() == label.as_deref() => {}
+                    Err(e) => return Err(e),
+                }
+                psql_step(f, steps, db)?;
+                let v = now(f);
+                if matches!(v, Value::Null) {
+                    return Ok(());
+                }
+                let stepped = psql_scaled_arith(if *down { '-' } else { '+' }, &v, &step, if wide { 16 } else { 8 })
+                    .and_then(|v| store_slot_cs(f, slot, v, None));
+                match stepped {
+                    Err(PsqlStop::Raise(mut e)) if e.trace().is_empty() => {
+                        e.push_raise(at);
+                        return Err(PsqlStop::Raise(e));
+                    }
+                    other => other?,
+                }
+            }
+        }
         // FOR EXECUTE STATEMENT: the same loop the static FOR SELECT
         // runs, over a query built at runtime - LEAVE included.
-        TrigStmt::ForExecStmt { text, into, body, label, .. } => {
-            let sql = dyn_statement_text(text, f)?;
-            let rows = run_dyn_statement(&sql, db, ctx)?
+        TrigStmt::ForExecStmt { text, params, caller, into, body, label, .. } => {
+            let sql = bound_dyn_text(text, params, f)?;
+            let rows = privs::calling(*caller, || run_dyn_statement(&sql, db, ctx))?
                 .ok_or_else(|| psql_raise(EvalErr::OutputParamsMismatch))?;
             for row in rows {
                 assign_into(f, into, row, &[])?;
@@ -135128,6 +135309,7 @@ fn body_call_out_mismatch(s: &TrigStmt, db: &Database) -> Option<EvalErr> {
         TrigStmt::While { body, .. }
         | TrigStmt::ForSelect { body, .. }
         | TrigStmt::ForExecStmt { body, .. }
+        | TrigStmt::ForRange { body, .. }
         | TrigStmt::Autonomous { body, .. } => body_call_out_mismatch(body, db),
         TrigStmt::Block { stmts, handlers, .. } => stmts
             .iter()
@@ -137121,6 +137303,8 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
                 "integer overflow" => EvalErr::IntegerOverflow,
                 fire_crab_exe::TIMED_OUT => timed_out_err(),
                 fire_crab_exe::INT128_NARROWED => EvalErr::IntegerOverflowArith,
+                fire_crab_exe::RANGE_BY_NOT_POSITIVE => EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new()),
+                fire_crab_exe::RANGE_NOT_EXACT => EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()),
                 "numeric value is out of range" => EvalErr::NumericOutOfRange,
                 _ => return BlrProcOutcome::Outside,
             };
@@ -137274,6 +137458,29 @@ fn generator_name_of(db: &Database, id: i64) -> Option<String> {
 /// typed runtime classes - is `Outside`: NOTHING was written, and the
 /// source interpreter runs the call as before.
 fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: &[Value], first_only: bool) -> BlrProcOutcome {
+    let Some(db) = database.as_ref() else {
+        return BlrProcOutcome::Outside;
+    };
+    let (blr, bound_args) = match proc_blr_prepare(db, name, args, false) {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    // the statements the debug blob gives a place in the source: the
+    // request keeps its place by them, as the engine's does
+    let positions = procedure_debug_positions(db, name);
+    try_blr_writing(database, name, &blr, &bound_args, &positions, first_only)
+}
+
+/// [try_procedure_blr_writing] with the request's BLR, its bound arguments
+/// and the (line, column, offset)s of its statements in hand.
+fn try_blr_writing(
+    database: &mut Option<Database>,
+    name: &str,
+    blr: &[u8],
+    bound_args: &[Value],
+    positions: &[(usize, usize, usize)],
+    first_only: bool,
+) -> BlrProcOutcome {
     let Some(db) = database.as_mut() else {
         return BlrProcOutcome::Outside;
     };
@@ -137295,11 +137502,7 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     // another id of the attachment's gets a new version over it
     // ([fire_crab_exe] `head_for_write`).
     let write_tx = db.write_tx().map(u64::from);
-    let (blr, bound_args) = match proc_blr_prepare(db, name, args, false) {
-        Ok(p) => p,
-        Err(o) => return o,
-    };
-    let req = match fire_crab_exe::parse_writing(&blr) {
+    let req = match fire_crab_exe::parse_writing(blr) {
         Ok(r) => r,
         Err(e) => return out(&e),
     };
@@ -137315,12 +137518,9 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     fire_crab_exe::set_session_zone(session_zone_id());
     let image = db.bytes();
     let page_size = db.page_size;
-    // the statements the debug blob gives a place in the source: the
-    // request keeps its place by them, as the engine's does
-    let positions = procedure_debug_positions(db, name);
     let marks: Vec<u32> = positions.iter().map(|p| p.2 as u32).collect();
     let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
-        fire_crab_exe::execute_writing_values(&image, page_size, &req, &bound_args, first_only, write_tx, &marks)
+        fire_crab_exe::execute_writing_values(&image, page_size, &req, bound_args, first_only, write_tx, &marks)
     });
     let written = match written {
         Ok(w) => w,
@@ -137335,6 +137535,8 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
                 "integer overflow" => Some(EvalErr::IntegerOverflow),
                 fire_crab_exe::TIMED_OUT => Some(timed_out_err()),
                 fire_crab_exe::INT128_NARROWED => Some(EvalErr::IntegerOverflowArith),
+                fire_crab_exe::RANGE_BY_NOT_POSITIVE => Some(EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new())),
+                fire_crab_exe::RANGE_NOT_EXACT => Some(EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new())),
                 "numeric value is out of range" => Some(EvalErr::NumericOutOfRange),
                 _ => e
                     .strip_prefix(fire_crab_exe::UPDATE_CONFLICT)
@@ -137504,6 +137706,8 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
                 "integer overflow" => FnBlrOutcome::Runtime(EvalErr::IntegerOverflow),
                 fire_crab_exe::TIMED_OUT => FnBlrOutcome::Runtime(timed_out_err()),
                 fire_crab_exe::INT128_NARROWED => FnBlrOutcome::Runtime(EvalErr::IntegerOverflowArith),
+                fire_crab_exe::RANGE_BY_NOT_POSITIVE => FnBlrOutcome::Runtime(EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new())),
+                fire_crab_exe::RANGE_NOT_EXACT => FnBlrOutcome::Runtime(EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new())),
                 "numeric value is out of range" => {
                     FnBlrOutcome::Runtime(EvalErr::NumericOutOfRange)
                 }
@@ -140416,6 +140620,7 @@ fn run_execute_block(
     ctx: &SessionCtx,
     ins: Vec<ProcParam>,
     args: &[Value],
+    blr: Option<&[u8]>,
 ) -> Result<(), ProcErr> {
     let meta = ProcMeta {
         ins,
@@ -140425,7 +140630,50 @@ fn run_execute_block(
         prc_type: None,
         is_function: false,
     };
-    run_body_source(database, ANONYMOUS_BLOCK, &meta, args, ctx, None).map(|_| ())
+    match blr {
+        Some(blr) => run_block_blr(database, blr, &meta, args),
+        None => run_body_source(database, ANONYMOUS_BLOCK, &meta, args, ctx, None),
+    }
+    .map(|_| ())
+}
+
+/// Does this block hold a statement the source interpreter has no form of
+/// and the BLR executor has? `.. WHERE CURRENT OF <cursor>`: the record a
+/// cursor stands on, which the interpreter's rows do not name.
+fn block_needs_blr(source: &str) -> bool {
+    let masked = mask_literals(&source.to_ascii_uppercase());
+    let mut at = 0;
+    while let Some(c) = find_word(&masked, "CURRENT", at) {
+        at = c + "CURRENT".len();
+        if find_word(&masked, "OF", at).is_some_and(|o| masked[at..o].trim().is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A block through the BLR executor, its compiled body in hand
+/// ([block_needs_blr]). An error it raises has no line and column: no
+/// debug blob goes with the body.
+fn run_block_blr(
+    database: &mut Option<Database>,
+    blr: &[u8],
+    meta: &ProcMeta,
+    args: &[Value],
+) -> Result<(Vec<Value>, Vec<Vec<Value>>), ProcErr> {
+    let bound = bind_proc_args(ANONYMOUS_BLOCK, meta, args, args.len())?;
+    let outside = |why: &str| ProcErr::from(format!("a block for the BLR executor: {}", why));
+    if blr_has_non_ascii_literal(blr) || text_not_ascii(&bound, &meta.ins) {
+        return Err(outside("text that is not ASCII"));
+    }
+    if database.as_ref().is_some_and(|db| blr_reads_collated_relation(db, blr)) {
+        return Err(outside("a collation"));
+    }
+    match try_blr_writing(database, "a block", blr, &bound, &[], false) {
+        BlrProcOutcome::Rows(rows, finals) => Ok((finals, rows)),
+        BlrProcOutcome::Runtime(e) => Err(ProcErr { text: "the block raised".into(), status: Some(e), rows: Vec::new() }),
+        BlrProcOutcome::Outside => Err(outside("not a request it runs")),
+    }
 }
 
 /// The name [run_body_source] runs an anonymous block under. The engine
@@ -140937,6 +141185,25 @@ impl VerdictCx<'_> {
             TrigStmt::While { body, label, raw, .. } => {
                 if let Some(r) = raw {
                     self.cond(r)?;
+                }
+                enter(loops, label)?;
+                let r = self.walk(body, loops);
+                loops.pop();
+                r
+            }
+            TrigStmt::ForRange { var, from, to, by, body, label, .. } => {
+                let it = (format!("{}{}", PSQL_VAR_MARK, var), Vec::new());
+                for (text, binds) in [Some(&it), Some(from), Some(to), by.as_ref()].into_iter().flatten() {
+                    psql_value_verdict(text)?;
+                    let p = self.query(&format!("SELECT {} FROM RDB$DATABASE", self.subst(text, binds)))?;
+                    // SMALLINT, INTEGER, BIGINT, INT128, at any scale
+                    let exact = output_cols_of(&p).first().is_some_and(|c| matches!(c.sql_type & !1, 496 | 500 | 580 | 32752));
+                    if !exact && !text.trim().eq_ignore_ascii_case("NULL") {
+                        return Err(BlockVerdict::Raise(EvalErr::Status(vec![
+                            StatusItem::Gds(GDS_DSQL_ERROR),
+                            StatusItem::Gds(GDS_RANGE_FOR_EXACT),
+                        ])));
+                    }
                 }
                 enter(loops, label)?;
                 let r = self.walk(body, loops);
@@ -141960,6 +142227,7 @@ fn parse_execute_block_select(
     // reaches - and a body it cannot read still refuses, at execute,
     // with the same bare 42000.
     let compiled = c.is_some();
+    let blr = c.as_ref().filter(|_| block_needs_blr(body)).map(|c| c.blob.clone());
     // ...and a body that DID compile is held to the names it carries, as
     // a procedure's is ([routine_names_ok]): `SELECT NOSUCH FROM T1 INTO N`
     // in a branch never taken is the engine's -206 at prepare - this
@@ -142073,7 +142341,7 @@ fn parse_execute_block_select(
         // the engine describes a block column with an EMPTY table/owner
         cols.push(proc_out_col(n.clone(), Some(n.clone()), "", None, i, d));
     }
-    Some(Plan::ExecBlockSelect { source: body.to_string(), body_at: at, out_names, out_descs, cols, in_names, in_descs })
+    Some(Plan::ExecBlockSelect { source: body.to_string(), body_at: at, out_names, out_descs, cols, in_names, in_descs, blr })
 }
 
 /// An EXECUTE BLOCK's input list, `X INTEGER = ?, S VARCHAR(10) = ?`, as
@@ -150374,8 +150642,8 @@ fn after_auth(
                 } else if matches!(&*plan, Plan::ExecBlockSelect { .. }) {
                     // a selectable EXECUTE BLOCK: interpret the body and
                     // keep the rows it SUSPENDed for the fetch
-                    let (source, body_at, out_names, out_descs, bcols, in_names, in_descs) = match &*plan {
-                        Plan::ExecBlockSelect { source, body_at, out_names, out_descs, cols, in_names, in_descs } => (
+                    let (source, body_at, out_names, out_descs, bcols, in_names, in_descs, blr) = match &*plan {
+                        Plan::ExecBlockSelect { source, body_at, out_names, out_descs, cols, in_names, in_descs, blr } => (
                             source.clone(),
                             *body_at,
                             out_names.clone(),
@@ -150383,6 +150651,7 @@ fn after_auth(
                             cols.clone(),
                             in_names.clone(),
                             in_descs.clone(),
+                            blr.clone(),
                         ),
                         _ => unreachable!(),
                     };
@@ -150407,7 +150676,11 @@ fn after_auth(
                         prc_type: None,
                         is_function: false,
                     };
-                    match run_body_source(&mut database, ANONYMOUS_BLOCK, &meta, &block_args, &ctx, None) {
+                    let ran = match &blr {
+                        Some(blr) => run_block_blr(&mut database, blr, &meta, &block_args),
+                        None => run_body_source(&mut database, ANONYMOUS_BLOCK, &meta, &block_args, &ctx, None),
+                    };
+                    match ran {
                         Ok((_, suspended)) => {
                             plan = std::rc::Rc::new(Plan::ProcRows { cols: bcols, rows: suspended, then: None });
                             respond(&mut s, &mut enc, resp_tx)?;
@@ -150521,9 +150794,9 @@ fn after_auth(
                     // EXECUTE PROCEDURE does: it may WRITE. It projects
                     // nothing, so there is no plan to replace it with -
                     // the response is the whole answer.
-                    let (source, body_at, in_names, in_descs) = match &*plan {
-                        Plan::ExecBlock { source, body_at, in_names, in_descs } => {
-                            (source.clone(), *body_at, in_names.clone(), in_descs.clone())
+                    let (source, body_at, in_names, in_descs, blr) = match &*plan {
+                        Plan::ExecBlock { source, body_at, in_names, in_descs, blr } => {
+                            (source.clone(), *body_at, in_names.clone(), in_descs.clone(), blr.clone())
                         }
                         _ => unreachable!(),
                     };
@@ -150542,6 +150815,7 @@ fn after_auth(
                         &ctx,
                         block_in_params(&in_names, &in_descs),
                         &block_args,
+                        blr.as_deref(),
                     ) {
                         Ok(()) => respond(&mut s, &mut enc, resp_tx)?,
                         Err(e) => {
