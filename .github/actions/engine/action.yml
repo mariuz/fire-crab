@@ -116,6 +116,24 @@ runs:
       run: |
         mkdir -p ~/fcqa && cd ~/fcqa
         npm install --silent --no-audit --no-fund node-firebird@2.17.1
+        # ONE SALT IN SIXTEEN LOCKS node-firebird OUT, for as long as the
+        # user keeps its password: the engine sends the salt as hex without
+        # its leading zeros and the server's key straight after it, and the
+        # client (2.17.1, connection.js `keyStart`) looks for the key at
+        # the next multiple of four - right for 64 digits, never for 63.
+        # A run that drew such a salt lost every node cell, or waited 900 s
+        # for it. So the client logs in here, and the password is set again,
+        # with a new salt, until it can.
+        cat > login.js <<'JS'
+        const o = { host: '127.0.0.1', port: 3050, database: 'employee', user: 'SYSDBA', password: 'masterkey' };
+        setTimeout(() => process.exit(2), 10000);
+        require('node-firebird').attach(o, (e, db) => { if (e) { console.log(String(e.message || e)); process.exit(1); } db.detach(() => process.exit(0)); });
+        JS
+        for i in $(seq 1 12); do
+          if node login.js; then echo "node-firebird logs in (try $i)"; break; fi
+          [ "$i" = 12 ] && { echo "node-firebird cannot log in"; exit 1; }
+          /opt/firebird/bin/isql -q -user SYSDBA -password masterkey 127.0.0.1/3050:employee <<< "alter user SYSDBA password 'masterkey'; commit;"
+        done
         python3 -m venv pyvenv && pyvenv/bin/pip install -q firebird-driver==2.0.3
         pyvenv/bin/python -c "from firebird.driver import connect; c = connect('127.0.0.1/3050:employee', user='SYSDBA', password='masterkey'); print('python driver, client library', c.info.firebird_version if hasattr(c.info, 'firebird_version') else c.info.server_version)"
         echo "NODE_PATH=$HOME/fcqa/node_modules" >> "$GITHUB_ENV"
