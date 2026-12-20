@@ -216,6 +216,7 @@ tests.bugs.core_3003_test::test_1
 tests.bugs.core_3024_test::test_1
 tests.bugs.core_3038_test::test_1
 tests.bugs.core_3055_test::test_1
+tests.bugs.core_3090_test::test_1
 tests.bugs.core_3091_test::test_1
 tests.bugs.core_3092_test::test_1
 tests.bugs.core_3137_test::test_1
@@ -318,6 +319,7 @@ tests.bugs.core_4227_test::test_1
 tests.bugs.core_4244_test::test_1
 tests.bugs.core_4252_test::test_1
 tests.bugs.core_4258_test::test_1
+tests.bugs.core_4261b_test::test_1
 tests.bugs.core_4262_test::test_1
 tests.bugs.core_4269_test::test_1
 tests.bugs.core_4270_test::test_1
@@ -479,6 +481,7 @@ tests.bugs.core_6216_test::test_1
 tests.bugs.core_6218_test::test_1
 tests.bugs.core_6227_test::test_1
 tests.bugs.core_6237_test::test_1
+tests.bugs.core_6238_test::test_1
 tests.bugs.core_6241_test::test_1
 tests.bugs.core_6248_test::test_1
 tests.bugs.core_6251_test::test_1
@@ -958,6 +961,7 @@ tests.functional.sqlite.test_65eb38f6e4::test_1
 tests.functional.sqlite.test_6f2222d550::test_1
 tests.functional.sqlite.test_752e1646fc::test_1
 tests.functional.sqlite.test_787fa716be::test_1
+tests.functional.sqlite.test_7a31705a7e::test_1
 tests.functional.sqlite.test_7f7f8026ed::test_1
 tests.functional.sqlite.test_7fde638e94::test_1
 tests.functional.sqlite.test_8025674847::test_1
@@ -1032,17 +1036,23 @@ tests.functional.tabloid.test_8816d5c8::test_1
 tests.functional.tabloid.test_a5ec02b5::test_1
 tests.functional.tabloid.test_arithmetic_cast_float_to_int_as_round::test_1
 tests.functional.tabloid.test_arithmetic_numexpr_eval_dialect_3::test_1
+tests.functional.tabloid.test_bus_3103_windowed_funcs::test_1
 tests.functional.tabloid.test_c8849946::test_1
 tests.functional.tabloid.test_comment_in_object_names::test_1
+tests.functional.tabloid.test_dbp_1697_windowed_funcs::test_1
 tests.functional.tabloid.test_dbp_2146_distinct_not_in::test_1
+tests.functional.tabloid.test_dbp_4391_combo_full_join_and_windowed_funcs2::test_1
+tests.functional.tabloid.test_dbp_4391_combo_full_join_and_windowed_funcs::test_1
 tests.functional.tabloid.test_dsqlrequests::test_1
 tests.functional.tabloid.test_eqc_141347::test_1
 tests.functional.tabloid.test_full_join_push_where_predicate::test_1
 tests.functional.tabloid.test_gtt_unexpectedly_becomes_empty::test_1
 tests.functional.tabloid.test_join_on_position_function_result::test_1
+tests.functional.tabloid.test_loose_record_when_relief_where_expr::test_1
 tests.functional.tabloid.test_ora_4475843::test_1
 tests.functional.tabloid.test_pg_13918::test_1
 tests.functional.tabloid.test_pg_14421::test_1
+tests.functional.tabloid.test_snd_7795_20120706_1249::test_1
 tests.functional.trigger.database.test_connect_01::test_1
 tests.functional.trigger.database.test_connect_03::test_1
 tests.functional.util.test_gfix_read_only_error::test_1
