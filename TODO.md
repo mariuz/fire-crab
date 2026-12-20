@@ -187,7 +187,7 @@ tests that met one:
 - [x] `SET SESSION IDLE TIMEOUT`, `SET ROLE`, the attach's role (2026-12-18, `qa/serve-real-sessionset.sh`). Left:
       MON$IDLE_TIMER is NULL; `SET DECFLOAT TRAPS TO INEXACT / UNDERFLOW`;
       `SET BIND OF DECFLOAT TO SMALLINT`.
-- [ ] `DECFLOAT(16) / INTEGER` answers 16 digits, the engine 34; `SET BIND OF DECFLOAT TO VARCHAR` refuses;
+- [ ] `SET BIND OF DECFLOAT TO VARCHAR` refuses;
       MON$ISOLATION_MODE of READ COMMITTED is 2 here, 4 (read consistency) on the engine.
 - [ ] `DELETE FROM MON$ATTACHMENTS` takes a WHERE over MON$ATTACHMENT_ID alone (`.. AND MON$SYSTEM_FLAG = 0` refuses).
 - [ ] `core_6489_test.py` was listed as a death by CI's v0.2.0 run and does not die on the development box;
@@ -246,7 +246,7 @@ tests that met one:
 - [ ] CREATE TABLE AS (2026-12-19, `qa/serve-real-ctas.sh`), what is left: an ARRAY column; a LOCAL TEMPORARY table;
       an expression's COLLATION (`UPPER(A)` over UNICODE_CI makes a column of the set's default collation here); `WITH
       CHECK OPTION` after it is a bare refusal (the engine: -104 at CHECK).
-- [ ] Met on the way (2026-12-19): `SELECT TZ + 1` over a TIMESTAMP WITH TIME ZONE is refused; `(<query>) ROWS 1` as a
+- [ ] Met on the way (2026-12-19): `(<query>) ROWS 1` as a
       statement; a nested routine that reads or assigns a variable of the body around it, has a parameter with a default, or is read by a FOR SELECT is refused; `INSERT .. VALUES (1 / 0)` is refused at
       prepare (the engine: 22012 at execute); an undeclared variable in a body is a bare refusal (the engine: -206).
 - [ ] OCTETS AND COLLATIONS (measured 2026-12-19), refused: a

@@ -23,6 +23,15 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — arithmetic over a DECFLOAT(16) and over dates (`qa/serve-real-tzarith.sh`)
+
+- A DECFLOAT(16) WITH ANY OTHER NUMBER IS COMPUTED TO 34 DIGITS (Fixed, a wrong answer):
+  `D / 3` was rounded to 16, and so was all that was computed from a quotient of two.
+- A WITH TIME ZONE VALUE PLUS OR MINUS A NUMBER (Added): it moves on its UTC instant and
+  keeps its zone. `COALESCE(TZ + 1, TZ)` had answered a date in 1858.
+- A DATE, TIME OR TIMESTAMP MOVED BY A DOUBLE OR A DECFLOAT (Added); beside a NULL literal
+  the sum is refused, as the engine refuses it, where it had answered NULL.
+
 ## 2026-12-20 — the crash harness in the sweep
 
 - THE SWEEP CUTS COMMITS AFTER EVERY PAGE (Added, `qa/serve-real-crashorder.sh`): it runs

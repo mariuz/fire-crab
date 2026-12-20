@@ -14271,11 +14271,9 @@ fn dec_mixed_approx(a: &Value, b: &Value) -> bool {
 fn dec_arith(verb: u8, lv: &Value, rv: &Value) -> Result<Value, String> {
     use fire_crab_ods::decfloat as dfl;
     use fire_crab_ods::decfloat::Dec;
-    let approx = |v: &Value| matches!(v, Value::Double(_) | Value::Float(_));
-    let wide = matches!(lv, Value::DecFloat34(_))
-        || matches!(rv, Value::DecFloat34(_))
-        || approx(lv)
-        || approx(rv);
+    // AN EXACT SIDE WIDENS TOO (`DECFLOAT(16) / 3` is 34 digits, measured):
+    // counted as narrow, it had every such result rounded to 16
+    let wide = !matches!((lv, rv), (Value::DecFloat16(_), Value::DecFloat16(_)));
     let cvt = |v: &Value| -> Result<Dec, String> {
         dec_of(v)
             .or_else(|| dec_promote_exact(v))
@@ -14311,6 +14309,12 @@ fn dec_arith(verb: u8, lv: &Value, rv: &Value) -> Result<Value, String> {
         // both sides DECFLOAT(16): fit to 16 (an unrepresentable
         // quotient refuses - the interpreter raises 22003)
         match &r {
+            // the engine keeps 34 digits until the value is STORED or sent,
+            // and what reads this one next is not known here: a result that
+            // would lose digits is the interpreter's
+            Dec::Finite { coeff, .. } if *coeff >= 10u128.pow(16) => {
+                Err("a DECFLOAT(16) result past its digits unconverted".into())
+            }
             Dec::Finite { neg, coeff, exp } => match dfl::fit_dec64(*neg, *coeff, *exp) {
                 Some(bits) => Ok(Value::DecFloat16(bits)),
                 None => Err("a DECFLOAT(16) result unconverted".into()),

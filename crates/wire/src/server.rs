@@ -23423,6 +23423,8 @@ fn numeric_subtype(e: &Expr, descs: &[Descriptor]) -> i16 {
             1 | 2 => pc.sub_type as i16,
             _ => 0,
         },
+        // a date moved by a NUMERIC is a date: none of the amount's code
+        Expr::Bin(..) if matches!(e.type_of(descs), Some(ExprType::Temporal(_))) => 0,
         // a temporal difference carries its own family code, and it is
         // NOT a blanket 1: a DATE pair is 0, and this function is called
         // for Int-typed expressions too - which is exactly the path a
@@ -112621,6 +112623,23 @@ fn last_day_of_month(y: i32, m: u32) -> u32 {
 /// 1/10000-second units per day.
 const UNITS_PER_DAY: i128 = 864_000_000;
 
+fn is_temporal_value(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Date(_) | Value::Time(_) | Value::Timestamp(..) | Value::TimeTz(..) | Value::TimestampTz(..)
+    )
+}
+
+/// The zone of the operand a shift moved, back on what [temporal_shift]
+/// computed on its UTC instant.
+fn rezone(shifted: Value, moved: &Value) -> Value {
+    match (shifted, moved) {
+        (Value::Timestamp(d, t), Value::TimestampTz(_, _, z)) => Value::TimestampTz(d, t, *z),
+        (Value::Time(t), Value::TimeTz(_, z)) => Value::TimeTz(t, *z),
+        (v, _) => v,
+    }
+}
+
 /// DATEADD's arithmetic over (days, units): calendar units move the
 /// civil date with MONTH-END CLAMPING (probed: 2024-01-31 +1 MONTH is
 /// 2024-02-29); clock units carry across days. The result projects
@@ -112640,6 +112659,15 @@ fn temporal_shift(
     neg: bool,
 ) -> Result<Value, EvalErr> {
     const UPD: i128 = 24 * 60 * 60 * 10_000;
+    // a DECFLOAT amount is the double it converts to (getDayFraction)
+    let dec;
+    let amount = match amount {
+        Value::DecFloat16(_) | Value::DecFloat34(_) => {
+            dec = Value::Double(amount.render().trim().parse::<f64>().map_err(|_| EvalErr::Unsupported)?);
+            &dec
+        }
+        v => v,
+    };
     // the amount converted to 1/10000-second units, `per` units to one
     // whole step - exact for integers and scaled decimals (a sub-unit
     // remainder rounds half away from zero), f64 for approximates
@@ -112671,7 +112699,11 @@ fn temporal_shift(
     };
     match k {
         TKind::Date => {
-            let mut n = fn_int(amount)?;
+            // (a double's days round half away, as MOV_get_long's do)
+            let mut n = match amount {
+                Value::Double(_) | Value::Float(_) => i64::try_from(units(1)?).map_err(|_| EvalErr::DateRange)?.into(),
+                _ => fn_int(amount)?,
+            };
             if neg {
                 n = -n;
             }
@@ -114645,6 +114677,26 @@ impl Expr {
                 ExprType::Approx => Some(ExprType::Approx),
                 ExprType::Text | ExprType::Temporal(_) | ExprType::Bool => None,
             },
+            // a date beside a NULL LITERAL: the engine takes the NULL for
+            // another date and has no sum of two (*Adding two DATE values or
+            // two TIME values is not allowed*); a typed NULL is a number
+            Expr::Bin(a, ArithOp::Add, b)
+                if (matches!(**a, Expr::Null) && matches!(b.type_of(descs), Some(ExprType::Temporal(_))))
+                    || (matches!(**b, Expr::Null) && matches!(a.type_of(descs), Some(ExprType::Temporal(_)))) =>
+            {
+                None
+            }
+            // a DECFLOAT has no type here of its own; as a count of days or
+            // seconds it is one more number
+            Expr::Bin(a, op @ (ArithOp::Add | ArithOp::Sub), b)
+                if matches!(a.type_of(descs), Some(ExprType::Temporal(_)))
+                    && df_agg_engine_width(b, descs).is_some()
+                    || matches!(op, ArithOp::Add)
+                        && df_agg_engine_width(a, descs).is_some()
+                        && matches!(b.type_of(descs), Some(ExprType::Temporal(_))) =>
+            {
+                a.type_of(descs).or_else(|| b.type_of(descs))
+            }
             Expr::Bin(a, op, b) => match (a.type_of(descs)?, b.type_of(descs)?) {
                 // pure integer arithmetic stays integer
                 (ExprType::Int, ExprType::Int) => Some(ExprType::Int),
@@ -114670,20 +114722,20 @@ impl Expr {
                 // hours); a TIME takes SECONDS, fraction kept, wrapping
                 // at midnight (probed: T + 1.5 is +1.5 s); a number +
                 // temporal commutes for Add, and an APPROXIMATE amount
-                // is taken like a numeric one
+                // is taken like a numeric one. A WITH TIME ZONE value moves
+                // on its UTC instant and keeps its zone (addTimeStamp /
+                // addSqlTime)
                 (
                     ExprType::Temporal(k),
                     ExprType::Int | ExprType::Numeric | ExprType::Approx,
-                ) if matches!(k, TKind::Date | TKind::Time | TKind::Timestamp)
-                    && matches!(op, ArithOp::Add | ArithOp::Sub) =>
+                ) if matches!(op, ArithOp::Add | ArithOp::Sub) =>
                 {
                     Some(ExprType::Temporal(k))
                 }
                 (
                     ExprType::Int | ExprType::Numeric | ExprType::Approx,
                     ExprType::Temporal(k),
-                ) if matches!(k, TKind::Date | TKind::Time | TKind::Timestamp)
-                    && matches!(op, ArithOp::Add) =>
+                ) if matches!(op, ArithOp::Add) =>
                 {
                     Some(ExprType::Temporal(k))
                 }
@@ -116296,6 +116348,9 @@ impl Expr {
                         }
                     }
                 } else if (approx_of(&va).is_some() || approx_of(&vb).is_some())
+                    // (a date moved by a double is a date: below)
+                    && !is_temporal_value(&va)
+                    && !is_temporal_value(&vb)
                     && !matches!(va, Value::DecFloat34(_) | Value::DecFloat16(_))
                     && !matches!(vb, Value::DecFloat34(_) | Value::DecFloat16(_))
                 {
@@ -116336,8 +116391,10 @@ impl Expr {
                         return Err(EvalErr::FloatOverflow);
                     }
                     Value::Double(out)
-                } else if matches!(va, Value::DecFloat34(_) | Value::DecFloat16(_))
-                    || matches!(vb, Value::DecFloat34(_) | Value::DecFloat16(_))
+                } else if (matches!(va, Value::DecFloat34(_) | Value::DecFloat16(_))
+                    || matches!(vb, Value::DecFloat34(_) | Value::DecFloat16(_)))
+                    && !is_temporal_value(&va)
+                    && !is_temporal_value(&vb)
                 {
                     // any DECFLOAT operand makes the arithmetic decimal128:
                     // both sides promote to a Dec - an exact numeric
@@ -116523,10 +116580,10 @@ impl Expr {
                         // '23:59:59' + 2 wraps to 00:00:01)
                         (Some((d, u, k)), None, ArithOp::Add | ArithOp::Sub) => {
                             let neg = matches!(op, ArithOp::Sub);
-                            temporal_shift(d, u, k, &vb, neg)?
+                            rezone(temporal_shift(d, u, k, &vb, neg)?, &va)
                         }
                         (None, Some((d, u, k)), ArithOp::Add) => {
-                            temporal_shift(d, u, k, &va, false)?
+                            rezone(temporal_shift(d, u, k, &va, false)?, &vb)
                         }
                         // DATE + TIME (either order): that day at that
                         // time (probed); every other temporal Add is
