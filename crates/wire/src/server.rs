@@ -31778,6 +31778,12 @@ fn bare_var_in_dml(body: &str, vars: &[String], columns_of: &dyn Fn(&str) -> Vec
             // INTO :PROJ_ID` beside an output PROJ_ID: the employee
             // sample's own GET_EMP_PROJ)
             let mut cols: Vec<String> = Vec::new();
+            // (a series names its own)
+            let mut rest = region.to_string();
+            while let Some(c) = series_call(&rest) {
+                cols.extend(canon_ident(c.column.unwrap_or(SERIES)));
+                rest = format!("{}{}", &rest[..c.call], &rest[c.end..]);
+            }
             {
                 let mut j = 0;
                 while j < rb.len() {
@@ -36185,13 +36191,19 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     }
     // the FROM items, in order: context 1.. (probed: `FROM T a JOIN T b`
     // is contexts 1 "A" and 2 "B"; an unaliased item is "PUBLIC"."T")
-    let (_, table_s, ..) = split_query(select)?;
+    let (plain_from, series) = view_series(select).unwrap_or_else(|| (select.to_string(), Vec::new()));
+    let (_, table_s, ..) = split_query(&plain_from)?;
     let (from, joins) = parse_from(table_s)?;
     let mut contexts: Vec<fire_crab_ods::ddl::RestoredViewContext> = Vec::new();
     let mut keys: Vec<(String, String)> = Vec::new(); // (binding key, table)
     for (i, tr) in std::iter::once(&from).chain(joins.iter().map(|(_, r, _, _)| r)).enumerate() {
         if tr.schema.is_some_and(|(sc, _)| !sc.eq_ignore_ascii_case("PUBLIC")) {
             return None;
+        }
+        // a series takes a context and has no row of its own for it (measured)
+        if series.iter().any(|(a, _)| a == tr.key()) {
+            keys.push((tr.key().to_string(), String::new()));
+            continue;
         }
         // canonical spellings throughout ([TableRef])
         let table = tr.table.clone();
@@ -36262,10 +36274,19 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
             };
             fields.push(fire_crab_ods::ddl::ViewFieldSpec { name, base: Some((source, base_field, ctx as i64)), expr: None, computed_blr: None });
         } else {
-            let Some(col) = projcol_to_coldef(c, &name) else {
+            let Some(mut col) = projcol_to_coldef(c, &name) else {
                 tr(&format!("the type of expression column {} (sqltype {})", name, c.sql_type));
                 return None;
             };
+            // a series is a plain scaled integer, no NUMERIC (measured)
+            if !series.is_empty() && col.sub_type != 0 {
+                let bare = c.fname.as_ref().is_some_and(|f| series.iter().any(|(_, n)| n == f)) && c.sub_type == 0;
+                if !bare && (!contexts.is_empty() || !sel_up.contains("GENERATE_SERIES") || sel_up.contains("CAST")) {
+                    tr("a scaled expression over a series and something else");
+                    return None;
+                }
+                col.sub_type = 0;
+            }
             let Some(cblr) = col_blrs[i].clone() else {
                 tr(&format!("the expression BLR of column {}", name));
                 return None;
@@ -36307,11 +36328,15 @@ fn view_stars_written_out(select: &str, db: &Database) -> Option<String> {
     if !items.iter().any(|i| is_star(i.trim())) {
         return None;
     }
-    let (base, joins) = parse_from(table_s)?;
+    let (plain_from, series) = view_series(select).unwrap_or_else(|| (select.to_string(), Vec::new()));
+    let (base, joins) = parse_from(split_query(&plain_from)?.1)?;
     let trs: Vec<&TableRef<'_>> = std::iter::once(&base).chain(joins.iter().map(|(_, r, _, _)| r)).collect();
     let cols_of = |tr: &TableRef<'_>| -> Option<Vec<String>> {
         if tr.table.starts_with('(') {
             return None;
+        }
+        if let Some((a, c)) = series.iter().find(|(a, _)| a == tr.key()) {
+            return Some(vec![format!("\"{}\".\"{}\"", a.replace('"', "\"\""), c.replace('"', "\"\""))]);
         }
         let mut cols = db.columns(&tr.table).to_vec();
         if cols.is_empty() {
@@ -63624,6 +63649,13 @@ fn plan_query_outer(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>)
     // folded into plain SQL before planning - see [rewrite_system_sql]
     let sys = rewrite_system_sql(sql);
     let sql = sys.as_deref().unwrap_or(sql);
+    let bare = unwrap_paren_query(sql);
+    // (an error in a query wrapped around it would name a wrong place)
+    if let Some((around, true)) = &bare {
+        let planned = plan_query_outer(around, db);
+        return if matches!(planned.0, Plan::RefusedEval(_)) { (Plan::Refused, Vec::new()) } else { planned };
+    }
+    let sql = bare.as_ref().map(|b| b.0.as_str()).unwrap_or(sql);
     // a named WINDOW clause is rewritten to inline OVER (...) specs before
     // planning; an unsupported clause (or none) leaves the text unchanged
     let rewritten = rewrite_named_windows(sql);
@@ -67073,7 +67105,9 @@ fn view_dml_target_at(db: &Database, name: &str, event: u8, depth: usize) -> Vie
             read_only = true;
         }
     }
-    if from_s.trim_start().starts_with('(') {
+    if from_s.trim_start().starts_with('(')
+        || find_word_depth0(&mask_literals(&from_s.to_ascii_uppercase()), SERIES, 0).is_some()
+    {
         read_only = true;
     }
     if read_only {
@@ -72200,6 +72234,52 @@ fn plan_is_ordered(plan: &Plan) -> bool {
     }
 }
 
+/// A statement that is a PARENTHESISED QUERY, `(SELECT ..)`, with or without
+/// an ORDER BY / ROWS / OFFSET / FETCH after it, as the text that plans it,
+/// and whether that text is a query AROUND it. Measured on 2182: what
+/// follows is the query's own - `(SELECT ID FROM T) ORDER BY X` sorts by a
+/// column that is not selected - unless the query is ordered or limited
+/// itself, when it is a derived table. None for anything else.
+fn unwrap_paren_query(sql: &str) -> Option<(String, bool)> {
+    let mut text = sql.trim_end().trim_end_matches(';').to_string();
+    loop {
+        // (byte-length preserving)
+        let up = mask_literals(&text.to_ascii_uppercase());
+        let open = up.len() - up.trim_start().len();
+        if !up[open..].starts_with('(') {
+            return None;
+        }
+        let close = matching_paren(up.as_bytes(), open)?;
+        // blanks for the two parentheses: what is inside keeps its place
+        let bare = format!("{} {} {}", &text[..open], &text[open + 1..close], &text[close + 1..]);
+        let (inner, tail) = (up[open + 1..close].trim(), up[close + 1..].trim());
+        if inner.starts_with('(') && matching_paren(inner.as_bytes(), 0) == Some(inner.len() - 1) {
+            text = bare;
+            continue;
+        }
+        let has = |part: &str, w: &str| find_word_depth0(part, w, 0).is_some();
+        if find_word(inner.trim_start_matches(|c: char| c == '(' || c.is_whitespace()), "SELECT", 0) != Some(0)
+            || paren_member_rows(&text[open..=close]).is_some()
+            || ["LOCK", "UPDATE"].iter().any(|w| has(inner, w) || has(tail, w))
+        {
+            return None;
+        }
+        if tail.is_empty() {
+            return Some((bare, false));
+        }
+        if !["ORDER", "ROWS", "OFFSET", "FETCH"].iter().any(|w| find_word(tail, w, 0) == Some(0)) {
+            return None;
+        }
+        let first = inner["SELECT".len().min(inner.len())..].trim_start();
+        let own = ["ORDER", "OFFSET", "FETCH"].iter().any(|w| has(inner, w))
+            || ["FIRST", "SKIP"].iter().any(|w| find_word(first, w, 0) == Some(0));
+        return Some(match own {
+            true => (format!("SELECT * FROM {}", text.trim_start()), true),
+            false => (bare, false),
+        });
+    }
+}
+
 /// The query inside a WHOLLY parenthesised member - `(SELECT ..)` -
 /// or None when the text is not one.
 fn paren_query_body(p: &str) -> Option<String> {
@@ -73581,22 +73661,28 @@ fn honour_plan_clause(sql: &str, db: &Option<Database>) -> Option<Result<String,
     Some(Ok(format!("{}{}", &sql[..p], &sql[end..])))
 }
 
-/// `GENERATE_SERIES(<start>, <limit> [, <step>]) [AS] <alias> [(<column>)]` in a
-/// FROM: Firebird 6's other table-valued function. Measured on 2182:
-/// - the arguments are exact numbers; the column is INT64, or INT128 when one
-///   of them is, at their widest scale, sub_type 0, NOT NULL;
-/// - a step that points away from the limit, or a NULL, yields no row; a zero
-///   step raises.
-///
-/// Respelled, as UNLIST is, over arguments that stand on their own: up to a
-/// hundred rows one by one, more as the hundreds and units of a counter - a
-/// join whose order is the series'. Over another stream's columns it becomes a
-/// LATERAL. The last part of the answer is the column's name, if it was
-/// respelled into rows.
-fn rewrite_generate_series(sql: &str, db: &Option<Database>) -> Option<Result<(String, Option<String>), EvalErr>> {
-    const NAME: &str = "GENERATE_SERIES";
+const SERIES: &str = "GENERATE_SERIES";
+
+/// Where the first GENERATE_SERIES of a FROM stands: the call, its
+/// parentheses, its alias, the column it names and the end of it all.
+struct SeriesCall<'a> {
+    call: usize,
+    open: usize,
+    close: usize,
+    alias: usize,
+    alias_end: usize,
+    column: Option<&'a str>,
+    end: usize,
+}
+
+fn series_step_zero() -> EvalErr {
+    // isc_genseq_stepmustbe_nonzero
+    EvalErr::Status(vec![StatusItem::Gds(335545319), StatusItem::Str(SERIES.into())])
+}
+
+fn series_call(sql: &str) -> Option<SeriesCall<'_>> {
     let up = mask_literals(&sql.to_ascii_uppercase());
-    let k = find_word(&up, NAME, 0)?;
+    let k = find_word(&up, SERIES, 0)?;
     let b = sql.as_bytes();
     let o = k + up[k..].find(|c: char| !c.is_ascii_alphanumeric() && c != '_')?;
     let o = o + up[o..].len() - up[o..].trim_start().len();
@@ -73612,14 +73698,51 @@ fn rewrite_generate_series(sql: &str, db: &Option<Database>) -> Option<Result<(S
         j = skip(j + 2);
     }
     let (_, alias_end) = scan_canon_ref(sql, j, 1, false)?;
-    let alias = &sql[j..alias_end];
     let open = skip(alias_end);
     let (column, end) = if b.get(open) == Some(&b'(') {
         let close = matching_paren(b, open)?;
-        (sql[open + 1..close].trim(), close + 1)
+        (Some(sql[open + 1..close].trim()), close + 1)
     } else {
-        (NAME, alias_end)
+        (None, alias_end)
     };
+    Some(SeriesCall { call: k, open: o, close, alias: j, alias_end, column, end })
+}
+
+/// A view's select with each series a plain table under the series' alias, for
+/// the readers of a FROM's names, beside those aliases and their columns. None
+/// where it has no series. A column that was not named is reached by `*` alone
+/// (measured on 2182: `SELECT GENERATE_SERIES FROM ..` is -206).
+fn view_series(select: &str) -> Option<(String, Vec<(String, String)>)> {
+    let (mut text, mut found) = (select.to_string(), Vec::new());
+    while let Some(c) = series_call(&text) {
+        let alias = text[c.alias..c.alias_end].to_string();
+        if c.column.is_none() && split_query(&text).is_none_or(|(proj, ..)| proj.trim() != "*") {
+            return None;
+        }
+        found.push((canon_ident(&alias)?, canon_ident(c.column.unwrap_or(SERIES))?));
+        text = format!("{}RDB$DATABASE {alias}{}", &text[..c.call], &text[c.end..]);
+    }
+    (!found.is_empty()).then_some((text, found))
+}
+
+/// `GENERATE_SERIES(<start>, <limit> [, <step>]) [AS] <alias> [(<column>)]` in a
+/// FROM: Firebird 6's other table-valued function. Measured on 2182:
+/// - the arguments are exact numbers; the column is INT64, or INT128 when one
+///   of them is, at their widest scale, sub_type 0, NOT NULL;
+/// - a step that points away from the limit, or a NULL, yields no row; a zero
+///   step raises.
+///
+/// Respelled, as UNLIST is, over arguments that stand on their own: up to a
+/// hundred rows one by one, more as the hundreds and units of a counter - a
+/// join whose order is the series'. Over another stream's columns it becomes a
+/// LATERAL. The last part of the answer is the column's name, if it was
+/// respelled into rows.
+fn rewrite_generate_series(sql: &str, db: &Option<Database>) -> Option<Result<(String, Option<String>), EvalErr>> {
+    const NAME: &str = SERIES;
+    let SeriesCall { call: k, open: o, close, alias: j, alias_end, column, end } = series_call(sql)?;
+    let before = sql[..k].trim_end().to_ascii_uppercase();
+    let alias = &sql[j..alias_end];
+    let column = column.unwrap_or(NAME);
     let name = canon_ident(column)?;
 
     let args = split_top_level_commas(&sql[o + 1..close]);
@@ -73693,10 +73816,7 @@ fn rewrite_generate_series(sql: &str, db: &Option<Database>) -> Option<Result<(S
     };
     let rows = match (start, limit, by) {
         (Some(_), Some(_), Some(0)) => {
-            return Some(Err(EvalErr::Status(vec![
-                StatusItem::Gds(335545319), // isc_genseq_stepmustbe_nonzero
-                StatusItem::Str(NAME.into()),
-            ])));
+            return Some(Err(series_step_zero()));
         }
         (Some(s), Some(l), Some(b)) if (b > 0) == (l >= s) || l == s => l.checked_sub(s)? / b + 1,
         _ => 0,
@@ -139452,7 +139572,7 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
     // interpreter stacks.
     // (a body with nested routines is run by nothing else: its errors are
     // placed here for every caller)
-    let place = place || !req.subs.is_empty();
+    let place = place || !req.subs.is_empty() || req.series;
     let positions = if place { procedure_debug_map(db, name) } else { Default::default() };
     let marks = positions.mark();
     let sends = match exe_read(db, &req, args, first_only, &marks) {
@@ -139480,6 +139600,7 @@ fn exe_runtime(e: &str) -> Option<EvalErr> {
         "integer divide by zero" => EvalErr::DivideByZero,
         "integer overflow" => EvalErr::IntegerOverflow,
         fire_crab_exe::TIMED_OUT => timed_out_err(),
+        fire_crab_exe::SERIES_STEP_ZERO => series_step_zero(),
         fire_crab_exe::INT128_NARROWED => EvalErr::IntegerOverflowArith,
         fire_crab_exe::RANGE_BY_NOT_POSITIVE => EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new()),
         fire_crab_exe::RANGE_NOT_EXACT => EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()),
@@ -139904,7 +140025,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     // the executor's AT TIME ZONE reads the session zone from its own
     // thread-local (slice 70)
     fire_crab_exe::set_session_zone(session_zone_id());
-    let positions = if req.subs.is_empty() { Default::default() } else { function_debug_map(db, name) };
+    let positions = if req.subs.is_empty() && !req.series { Default::default() } else { function_debug_map(db, name) };
     let marks = positions.mark();
     let placed = |e: EvalErr, at| FnBlrOutcome::Runtime(positions.place(e, at, &format!("At function {}", quoted_qualified_pkg(name))));
     let sends = match exe_read(db, &req, &bound_args, false, &marks)
@@ -139918,6 +140039,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
                 "integer divide by zero" => placed(EvalErr::DivideByZero, at),
                 "integer overflow" => placed(EvalErr::IntegerOverflow, at),
                 fire_crab_exe::TIMED_OUT => placed(timed_out_err(), at),
+                fire_crab_exe::SERIES_STEP_ZERO => placed(series_step_zero(), at),
                 fire_crab_exe::INT128_NARROWED => placed(EvalErr::IntegerOverflowArith, at),
                 fire_crab_exe::RANGE_BY_NOT_POSITIVE => placed(EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new()), at),
                 fire_crab_exe::RANGE_NOT_EXACT => placed(EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()), at),

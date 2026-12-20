@@ -160,6 +160,7 @@ mod blr {
     pub const AT_TZ: u8 = 216;
     pub const RETRIEVE: u8 = 145;
     pub const RELATION2: u8 = 146;
+    pub const TABLE_VALUE_FUN: u8 = 229;
     /// schema, package, name, alias, context - the engine's form for a
     /// SYSTEM relation everywhere (and for every relation inside a
     /// subroutine body, which this executor does not run)
@@ -462,6 +463,10 @@ pub enum Stream {
     /// branches concatenate in order (ALL; the distinct form rides
     /// the outer rse's blr_project over the union's fids)
     Union { context: u8, branches: Vec<(Rse, Vec<(u16, Expr)>)> },
+    /// blr_table_value_fun, GENERATE_SERIES (GenSeriesFunctionScan): the
+    /// start, the limit and the step, and the one column - its scale, and
+    /// whether it is an INT128
+    Series { context: u8, args: Box<[Expr; 3]>, wide: bool, scale: i8 },
     /// blr_recurse: the recursion tower - its own context, a
     /// SECONDARY recursive-context byte, an ANCHOR branch (a real
     /// rse + map) and a STREAM-LESS recursive branch whose boolean
@@ -579,6 +584,8 @@ pub struct SubRoutine {
     pub name: String,
     pub function: bool,
     pub request: Request,
+    /// each input's default
+    pub defaults: Vec<Option<Expr>>,
 }
 
 /// What a blr_error_handler catches.
@@ -682,7 +689,7 @@ pub const RANGE_NOT_EXACT: &str = "Arguments for range-based FOR must be exact n
 pub const TRUNCATED: &str = "string right truncation: expected length ";
 
 pub fn is_runtime_error(e: &str) -> bool {
-    matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range")
+    matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range" | SERIES_STEP_ZERO)
         || e.starts_with("conversion error from string ")
         || e.starts_with("MOD by zero")
         // a write's (execute_writing; no reading request raises them)
@@ -742,6 +749,9 @@ pub struct Request {
     pub order: Vec<(u32, std::mem::Discriminant<Stmt>)>,
     /// the routines the body declares
     pub subs: Vec<std::sync::Arc<SubRoutine>>,
+    /// it reads a [Stream::Series], which nothing else runs in a body: its
+    /// errors are placed by whoever runs the request
+    pub series: bool,
 }
 
 // ---------------------------------------------------------------- parse
@@ -776,6 +786,9 @@ struct P<'a> {
     /// relation's record: (context, relation) - what a positioned
     /// blr_modify / blr_erase may name
     loops: Vec<(u8, String)>,
+    /// the contexts of the series opened so far ([Stream::Series]): a field
+    /// of one is read by slot, there being no relation to find it in
+    series: Vec<u8>,
 }
 
 impl<'a> P<'a> {
@@ -976,6 +989,26 @@ impl<'a> P<'a> {
         Ok((name, context))
     }
 
+    /// blr_table_value_fun, its verb taken.
+    fn series(&mut self) -> Result<Stream, String> {
+        if self.u8()? != 2 {
+            return Err("a table value function other than GENERATE_SERIES unconverted".into());
+        }
+        let context = self.u8()?;
+        let _alias = self.counted_name()?;
+        if self.u16()? != 3 {
+            return Err("GENERATE_SERIES without its three arguments".into());
+        }
+        let args = Box::new([self.expr()?, self.expr()?, self.expr()?]);
+        let (columns, dtype, scale) = (self.u16()?, self.u8()?, self.u8()? as i8);
+        let _column = self.counted_name()?;
+        if columns != 1 || !matches!(dtype, 16 | 26) || !(-38..=0).contains(&scale) {
+            return Err("a series of another column unconverted".into());
+        }
+        self.series.push(context);
+        Ok(Stream::Series { context, args, wide: dtype == 26, scale })
+    }
+
     fn rs_stream(&mut self) -> Result<Stream, String> {
         let n = self.u8()? as usize;
         let mut streams = Vec::new();
@@ -998,6 +1031,9 @@ impl<'a> P<'a> {
                 }
                 blr::RS_STREAM => {
                     streams.push(JoinSource::Nested(Box::new(self.rs_stream()?)));
+                }
+                blr::TABLE_VALUE_FUN => {
+                    streams.push(JoinSource::Nested(Box::new(self.series()?)));
                 }
                 other => {
                     return Err(format!("join stream verb {} unconverted", other))
@@ -1033,7 +1069,11 @@ impl<'a> P<'a> {
         match self.u8()? {
             blr::FIELD => {
                 let ctx = self.u8()?;
-                Ok(Expr::Field(ctx, self.counted_name()?))
+                let name = self.counted_name()?;
+                if self.series.contains(&ctx) {
+                    return Ok(Expr::Fid(ctx, 0));
+                }
+                Ok(Expr::Field(ctx, name))
             }
             blr::VARIABLE => Ok(Expr::Variable(self.u16()?)),
             blr::PARAMETER2 => {
@@ -1386,6 +1426,7 @@ impl<'a> P<'a> {
                 Stream::Relation { name, context }
             }
             blr::RS_STREAM => self.rs_stream()?,
+            blr::TABLE_VALUE_FUN => self.series()?,
             blr::RSE => {
                 // a derived table: an rse standing in the stream slot
                 Stream::Derived(Box::new(self.rse_body()?))
@@ -1869,11 +1910,13 @@ impl<'a> P<'a> {
         if self.u8()? > 1 {
             return Err("a nested aggregate function - unconverted".into());
         }
-        for _ in 0..2 {
+        let mut defaults = Vec::new();
+        for inputs in [true, false] {
             for _ in 0..self.u16()? {
                 self.counted_name()?;
-                if self.u8()? != 0 {
-                    return Err("a nested routine's parameter with a default - unconverted".into());
+                let default = if self.u8()? != 0 { Some(self.expr()?) } else { None };
+                if inputs {
+                    defaults.push(default);
                 }
             }
         }
@@ -1886,7 +1929,7 @@ impl<'a> P<'a> {
         }
         self.uses_generators |= request.uses_generators;
         self.writes |= request.writes;
-        Ok(SubRoutine { name, function, request })
+        Ok(SubRoutine { name, function, request, defaults })
     }
 
     fn stmt_inner(&mut self) -> Result<Stmt, String> {
@@ -4194,7 +4237,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new() };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -4218,7 +4261,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new() };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -4315,6 +4358,7 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
         writes: p.writes,
         order,
         subs,
+        series: !p.series.is_empty(),
     })
 }
 
@@ -4353,7 +4397,7 @@ impl Trigger {
 /// Parse a trigger's BLR ([Trigger]); the writing statements are
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new() };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -4411,6 +4455,42 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
 }
 
 // -------------------------------------------------------------- execute
+
+/// [Stream::Series] with a step of zero.
+pub const SERIES_STEP_ZERO: &str = "GENERATE_SERIES with a step of zero";
+
+/// An argument of a series as a count of 10^scale; None is NULL.
+fn series_number(v: &Value, scale: i8) -> Result<Option<i128>, String> {
+    let (raw, sc) = match v {
+        Value::Null => return Ok(None),
+        Value::Int(n) => (*n as i128, 0),
+        Value::Scaled(n, sc) => (*n as i128, *sc),
+        Value::Int128(n, sc) => (*n, *sc),
+        _ => return Err("an argument of GENERATE_SERIES unconverted".into()),
+    };
+    let up = u32::try_from(sc as i32 - scale as i32).map_err(|_| "an argument of GENERATE_SERIES unconverted")?;
+    10i128.checked_pow(up).and_then(|p| raw.checked_mul(p)).map(Some).ok_or_else(|| "integer overflow".into())
+}
+
+/// The numbers of a series: none over a NULL or with a step that points away
+/// from the limit, the start alone when it is the limit.
+fn series_numbers([start, limit, step]: [Option<i128>; 3]) -> Result<Vec<i128>, String> {
+    let (Some(start), Some(limit), Some(step)) = (start, limit, step) else {
+        return Ok(Vec::new());
+    };
+    if step == 0 {
+        return Err(SERIES_STEP_ZERO.into());
+    }
+    if start != limit && (step > 0) != (limit > start) {
+        return Ok(Vec::new());
+    }
+    let last = limit.checked_sub(start).ok_or("integer overflow")? / step;
+    // (the rows are built whole)
+    if last >= 10_000_000 {
+        return Err("a series of more than ten million rows unconverted".into());
+    }
+    Ok((0..=last).map(|n| start + n * step).collect())
+}
 
 /// A stream binding: the rows of the opened record source and the
 /// current position's decoded record, addressed by context number.
@@ -4617,6 +4697,7 @@ impl FieldWalker {
     fn stream(&mut self, s: &Stream) {
         match s {
             Stream::Relation { .. } => {}
+            Stream::Series { args, .. } => args.iter().for_each(|x| self.expr(x)),
             Stream::Aggregate(a) => {
                 self.rse(&a.source);
                 a.group_by.iter().for_each(|x| self.expr(x));
@@ -7410,6 +7491,9 @@ impl<'a> Exec<'a> {
         }
         let request = &sub.request;
         let slots = request.messages.iter().find(|(n, _)| *n == 0).map(|(_, s)| &s[..]).unwrap_or(&[]);
+        // (an argument left out is its parameter's default)
+        let rest = sub.defaults.get(args.len()..).unwrap_or(&[]);
+        let args: Vec<&Expr> = args.iter().chain(rest.iter().flatten()).collect();
         if slots.len() / 2 != args.len() {
             return Err("a nested routine called with another number of arguments".into());
         }
@@ -8447,6 +8531,32 @@ impl<'a> Exec<'a> {
                     wave = next;
                 }
                 out
+            }
+            Stream::Series { context, args, wide, scale } => {
+                let mut at = [None; 3];
+                for (n, a) in at.iter_mut().zip(args.iter()) {
+                    *n = series_number(&self.eval(a)?, *scale)?;
+                }
+                let dtype = if *wide { fire_crab_ods::format::dtype::INT128 } else { fire_crab_ods::format::dtype::INT64 };
+                let descs = std::sync::Arc::new(vec![SlotDesc { dtype, len: if *wide { 16 } else { 8 }, charset: 0, coll: 0 }]);
+                series_numbers(at)?
+                    .into_iter()
+                    .map(|n| {
+                        let v = match (*wide, *scale) {
+                            (true, sc) => Value::Int128(n, sc),
+                            (false, 0) => Value::Int(i64::try_from(n).map_err(|_| "integer overflow")?),
+                            (false, sc) => Value::Scaled(i64::try_from(n).map_err(|_| "integer overflow")?, sc),
+                        };
+                        Ok(vec![StreamFrame {
+                            context: *context,
+                            relation: None,
+                            row: std::sync::Arc::new(vec![v]),
+                            recno: None,
+                            txn: None,
+                            slot_descs: Some(descs.clone()),
+                        }])
+                    })
+                    .collect::<Result<_, String>>()?
             }
             Stream::Union { context, branches } => {
                 // branches concatenate in order; each row is the
@@ -13708,6 +13818,7 @@ pub fn shape(req: &Request) -> Shape {
                     if let Some(b) = on { self.boolean(b) }
                 }
                 Stream::Derived(r) => self.rse(r),
+                Stream::Series { args, .. } => args.iter().for_each(|x| self.expr(x)),
                 Stream::Union { branches, .. } => for (r, m) in branches {
                     self.rse(r);
                     m.iter().for_each(|(_, x)| self.expr(x))
@@ -14723,7 +14834,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new() };
+    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new() };
     if p.u8()? != blr::VERSION5 {
         return Err("default value not blr_version5".into());
     }
@@ -14773,6 +14884,20 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_series_counts_as_the_engine_does() {
+        let of = |a: i128, b: i128, c: i128| series_numbers([Some(a), Some(b), Some(c)]);
+        assert_eq!(of(1, 10, 3).unwrap(), [1, 4, 7, 10]);
+        assert_eq!(of(3, 1, -1).unwrap(), [3, 2, 1]);
+        assert_eq!(of(5, 5, -2).unwrap(), [5]);
+        assert!(of(3, 1, 1).unwrap().is_empty() && of(1, 3, -1).unwrap().is_empty());
+        assert_eq!(of(1, 3, 0).unwrap_err(), SERIES_STEP_ZERO);
+        assert!(of(i128::MIN, i128::MAX, 1).is_err() && of(0, i64::MAX as i128, 1).is_err());
+        assert!(series_numbers([Some(1), None, Some(1)]).unwrap().is_empty());
+        assert_eq!(series_number(&Value::Scaled(15, -1), -2).unwrap(), Some(150));
+        assert!(series_number(&Value::Double(1.0), 0).is_err());
     }
 
     #[test]

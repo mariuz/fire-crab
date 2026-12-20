@@ -246,8 +246,8 @@ tests that met one:
 - [ ] CREATE TABLE AS (2026-12-19, `qa/serve-real-ctas.sh`), what is left: an ARRAY column; a LOCAL TEMPORARY table;
       an expression's COLLATION (`UPPER(A)` over UNICODE_CI makes a column of the set's default collation here); `WITH
       CHECK OPTION` after it is a bare refusal (the engine: -104 at CHECK).
-- [ ] Met on the way (2026-12-19): `(<query>) ROWS 1` as a
-      statement; a nested routine that reads or assigns a variable of the body around it, has a parameter with a default, or is read by a FOR SELECT is refused; `INSERT .. VALUES (1e0 / 0)` is refused
+- [ ] Met on the way (2026-12-19): a nested routine that reads or assigns a variable of the body
+      around it, or is read by a FOR SELECT, is refused; `INSERT .. VALUES (1e0 / 0)` is refused
       (the engine: 22012 at execute); an undeclared variable in a body is a bare refusal (the engine: -206).
 - [ ] OCTETS AND COLLATIONS (measured 2026-12-19), refused: a
       call's argument `x'FF00'` (not ASCII); RUNNING a routine whose collated slot is typed by a domain or a column,
@@ -256,7 +256,8 @@ tests that met one:
 - [ ] BLOBS IN A ROUTINE'S INTERFACE: text that is not ASCII in a BLOB output, or a blob of it used in a body's
       expression, is refused; such routines run in the source interpreter only (the BLR executor has no blob values).
 - [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `UPDATE OR INSERT .. VALUES ((SELECT ..)) RETURNING ..
-      INTO`; `MERGE .. USING (.. UNION ALL ..)` in a body; a stored `FOR SELECT COALESCE(X, 0) .. GROUP BY 1`;
+      INTO`; `MERGE .. USING (.. UNION ALL ..)` in a body; a stored `FOR SELECT` grouped by a `CASE` / `NULLIF`, or
+      selecting an expression over an expression key;
       `EXECUTE STATEMENT (..) (NEW.ID) INTO NEW.X`. A range loop's compile errors (an unknown variable's -206, a
       missing DO's -104, a label used twice) are a bare 42000.
 - [ ] AN OLDER CLIENT LIBRARY CANNOT ATTACH (found by CI, 2026-12-16): the GitHub runner's own
@@ -298,7 +299,9 @@ tests that met one:
 - [ ] COLLATE: only the UTF8 collations are known, so `WIN_CZ` and the other
       sets' own are refused; a blob column takes none (it was dropped silently
       until 2026-12-19). A catalog lookup and the tables are needed.
-- [ ] `GENERATE_SERIES` (served since 2026-12-19): a view over it.
+- [ ] `GENERATE_SERIES` (served since 2026-12-19; views and routines since 2026-12-20): an explicit
+      cursor over it, arguments from another stream or from `NEW` / `OLD` in a stored object, a UNION
+      in a view over it, and the "At procedure" line of a zero step under `SELECT * FROM` a procedure.
 - [ ] `ALTER DATABASE ENCRYPT`; `SET BIND OF`; `ALTER CHARACTER SET`
       (measured: the new default collation reaches a CAST and a new column, so it needs collation
       resolution to read the catalog); `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and `SET STATEMENT

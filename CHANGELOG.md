@@ -24,6 +24,21 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — views and routines over GENERATE_SERIES (`qa/serve-real-seriesview.sh`)
+
+- A VIEW OVER `GENERATE_SERIES` (Added): stored as the engine stores it, byte for byte, and
+  read by the engine from this server's file.
+- PROCEDURES, FUNCTIONS AND BLOCKS OVER IT (Added), compiled and run.
+- `CROSS JOIN` IN A VIEW (Added, it was refused over any table).
+- Any write to such a view is the engine's "cannot update read-only view".
+
+## 2026-12-20 — three statement forms (`qa/serve-real-stmtforms.sh`)
+
+- `(SELECT ..) ORDER BY / ROWS / OFFSET / FETCH` as a statement (Added).
+- NESTED ROUTINES WITH PARAMETER DEFAULTS (Added), functions and procedures.
+- `FOR SELECT COALESCE(X, 0) .. GROUP BY 1` in a stored body (Added), and the same for system
+  functions and `DECODE`.
+
 ## v0.5.4 — 2026-12-20
 
 Wrong answers over DECFLOAT(16) and zoned times, and refused statements. The full sweep: 619 gates,
