@@ -1,7 +1,8 @@
 #!/bin/bash
 # ONE REQUEST, ONE INSTANT: every clock keyword a statement reads - and the
 # routines it runs - is the moment the request began; 'now' is the clock itself. Slow work
-# stands between two readings in each cell, so a clock read twice shows.
+# stands between two readings in each cell, so a clock read twice shows. Two
+# readings are asked to DIFFER, not to grow: a system clock can be set back.
 # The answers are differences and comparisons, never a time.
 #
 #   qa/serve-real-requestclock.sh [port]
@@ -22,7 +23,7 @@ create function ts returns timestamp as begin return cast('now' as timestamp); e
 create procedure two returns (d numeric(18, 9)) as declare a timestamp; declare i int = 0; begin a = current_timestamp; while (i < 60000) do i = i + 1; d = cast(current_timestamp as timestamp) - a; suspend; end^
 create procedure nowtwice returns (d numeric(18, 9)) as declare a timestamp; declare i int = 0; begin a = cast('now' as timestamp); while (i < 60000) do i = i + 1; d = cast('now' as timestamp) - a; suspend; end^
 create procedure rowsof returns (a timestamp) as declare i int = 0; declare r int = 0; begin while (r < 3) do begin i = 0; while (i < 30000) do i = i + 1; a = localtimestamp; r = r + 1; suspend; end end^
-create procedure inner_es returns (later smallint) as declare a timestamp; declare b timestamp; declare i int = 0; begin a = localtimestamp; while (i < 60000) do i = i + 1; execute statement 'select localtimestamp from rdb$database' into b; later = iif(b > a, 1, 0); suspend; end^
+create procedure inner_es returns (later smallint) as declare a timestamp; declare b timestamp; declare i int = 0; begin a = localtimestamp; while (i < 60000) do i = i + 1; execute statement 'select localtimestamp from rdb$database' into b; later = iif(b <> a, 1, 0); suspend; end^
 commit^
 SQL
 } | "$ISQL" -q -user "$U" -pas "$P" >"$T/build" 2>&1
@@ -43,11 +44,11 @@ DB='from rdb$database'
 same "two readings around slow work" "select iif(a = b, 'one', 'two') from (select current_timestamp a, slow() s, current_timestamp b $DB);"
 same "current_timestamp + 1 - current_timestamp" "select current_timestamp + 1 - current_timestamp $DB;"
 same "the two kinds of clock" "select iif(cast(current_timestamp as timestamp) = localtimestamp, 'one', 'two') $DB;"
-same "'now' and the clock" "select iif(cast('now' as timestamp) >= localtimestamp, 'not before', 'before') $DB;"
-same "'now' after slow work, read before the clock" "set term ^; execute block returns (d varchar(9)) as declare a timestamp; declare i int = 0; begin while (i < 60000) do i = i + 1; a = cast('now' as timestamp); d = iif(a > localtimestamp, 'later', 'not later'); suspend; end^"
+same "'now' and the clock" "select iif(abs(datediff(second from localtimestamp to cast('now' as timestamp))) < 30, 'near', 'far') $DB;"
+same "'now' after slow work, read before the clock" "set term ^; execute block returns (d varchar(9)) as declare a timestamp; declare i int = 0; begin while (i < 60000) do i = i + 1; a = cast('now' as timestamp); d = iif(a <> localtimestamp, 'another', 'the same'); suspend; end^"
 same "a function's clock is its caller's" "select iif(slow() = 0 and ts() = localtimestamp, 'one', 'two') $DB;"
 same "a procedure, one request" "select d from two;"
-same "'now' twice in a procedure" "select iif(d > 0, 'moves', 'stands') from nowtwice;"
+same "'now' twice in a procedure" "select iif(d <> 0, 'moves', 'stands') from nowtwice;"
 same "the rows of a selectable procedure" "select count(distinct a) from rowsof;"
 same "a procedure's clock is its caller's" "select count(*) from rowsof where a = localtimestamp;"
 same "a statement of its own has its own" "select later from inner_es;"
