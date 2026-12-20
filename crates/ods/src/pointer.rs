@@ -60,6 +60,16 @@ impl<'a> PointerPage<'a> {
     }
 }
 
+/// Has `relation` a pointer page at all? A stored table has one from its
+/// creation on; a view, a virtual relation and an external file have none.
+pub fn relation_has_pointer_page(file: &crate::Image, relation: u16) -> bool {
+    crate::memo::pages_of_kind(file, crate::memo::KIND_POINTER)
+        .into_iter()
+        .filter_map(|n| file.page(n))
+        .filter_map(PointerPage::decode)
+        .any(|p| p.relation == relation)
+}
+
 /// Walk every pointer page of `relation` in a whole-file image
 /// (scanning for owners rather than reading RDB$PAGES - catalog-free,
 /// which is what a low-level tool wants), yielding data page numbers

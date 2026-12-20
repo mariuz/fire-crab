@@ -6997,7 +6997,7 @@ fn restore_view_with(
             ("RDB$VIEW_CONTEXT", SysVal::I(c.context)),
             ("RDB$CONTEXT_NAME", SysVal::S(&c.context_name)),
             ("RDB$CONTEXT_TYPE", SysVal::I(0)),
-            ("RDB$RELATION_SCHEMA_NAME", SysVal::S("PUBLIC")),
+            ("RDB$RELATION_SCHEMA_NAME", SysVal::S(if c.context_name.starts_with("\"SYSTEM\".") { "SYSTEM" } else { "PUBLIC" })),
             ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
         ])?;
     }

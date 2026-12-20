@@ -1197,6 +1197,45 @@ fn exact_text_width(dt: u8, sc: i8) -> Option<u16> {
     u16::try_from(w).ok()
 }
 
+/// A text beside numbers, moments or booleans: the VARCHAR wide enough for
+/// either (measured on 2182 for a CASE and a UNION): each kind has its display
+/// width, one more when scaled, and the set is the text's.
+fn text_beside_others(kinds: &[BranchDsc]) -> Option<Dsc> {
+    let (mut widest, mut set, mut texts) = (0u16, 0u16, false);
+    for k in kinds {
+        let width = match *k {
+            BranchDsc::Skip => continue,
+            BranchDsc::Text { chars, cs, .. } => {
+                if cs != 0 && set != 0 && cs != set {
+                    return None;
+                }
+                set = set.max(cs);
+                texts = true;
+                chars
+            }
+            BranchDsc::Exact(dt, scale) => {
+                let digits = match dt {
+                    blr::SHORT => 6,
+                    blr::LONG => 11,
+                    blr::INT64 => 20,
+                    26 => 47,
+                    _ => return None,
+                };
+                digits + u16::from(scale != 0)
+            }
+            BranchDsc::Approx(double) => if double { 24 } else { 15 },
+            BranchDsc::DecFloat(false) => 23,
+            BranchDsc::Date => 10,
+            BranchDsc::Time => 13,
+            BranchDsc::Timestamp => 25,
+            BranchDsc::Boolean => 5,
+            _ => return None,
+        };
+        widest = widest.max(width);
+    }
+    texts.then_some(Dsc::VaryingCs(widest, set))
+}
+
 /// The union-only fallback when [P::unify_branches] fails: exacts
 /// (or decfloats, slice 65) beside texts (which CASE refuses) cast
 /// to a common VARYING - always varying (Z1-Z3), the width the
@@ -4663,7 +4702,7 @@ impl<'a> P<'a> {
                 }
                 self.i += 1;
                 let b = self.val()?;
-                let dsc = self.unify_branches_typed(&[&Val::Null, &a], Self::case_branch_dsc)?;
+                let dsc = self.unify_case(&[&Val::Null, &a])?;
                 Val::Cast(
                     dsc,
                     Box::new(Val::ValueIf(
@@ -4692,7 +4731,7 @@ impl<'a> P<'a> {
                 self.i += 1;
                 let b = self.val()?;
                 // typed as the CASE it is ([P::case_branch_dsc])
-                let dsc = self.unify_branches_typed(&[&a, &b], Self::case_branch_dsc)?;
+                let dsc = self.unify_case(&[&a, &b])?;
                 Val::Cast(
                     dsc,
                     Box::new(Val::ValueIf(Box::new(c), Box::new(a), Box::new(b))),
@@ -4960,26 +4999,45 @@ impl<'a> P<'a> {
             let refs: Vec<&Val> = cols.iter().map(|c| &c[i]).collect();
             let common = self
                 .unify_branches_typed(&refs, Self::union_branch_dsc)
-                .or_else(|| union_text_common(&kinds))?;
+                .or_else(|| union_text_common(&kinds))
+                .or_else(|| text_beside_others(&kinds))?;
             let bytes = |d: Dsc| {
                 let mut o = Vec::new();
                 emit_dsc(&mut o, d);
                 o
             };
-            for (k, c) in kinds.iter().zip(cols.iter_mut()) {
+            let marks: Vec<bool> = refs.iter().map(|v| self.keeps_numeric(v)).collect();
+            let marked = matches!(common, Dsc::Num(..)) && marks.contains(&true);
+            for ((k, c), mark) in kinds.iter().zip(cols.iter_mut()).zip(marks) {
                 let own: Option<Dsc> = match &c[i] {
                     Val::Field(ctx, name) => {
                         typing_of(&c[i]).or_else(|| self.field_dsc(*ctx, name))
                     }
                     _ => branch_dsc_to_dsc(*k),
                 };
-                if own.map_or(true, |d| bytes(d) != bytes(common)) {
+                let remark = marked && !mark && matches!(k, BranchDsc::Exact(..));
+                if remark || own.map_or(true, |d| bytes(d) != bytes(common)) {
                     let v = c[i].clone();
                     c[i] = Val::Cast(common, Box::new(v));
                 }
             }
         }
         Some(())
+    }
+
+    /// Whether a value carries the engine's NUMERIC sub type: a branch of a
+    /// UNION without it is cast beside one that has it, though type and scale
+    /// agree (measured on 2182: `N / N` and `ABS(N)` beside `N`, an INTEGER
+    /// beside `MOD(N, 2)`). A product and MOD keep it, a quotient and ABS do not.
+    fn keeps_numeric(&self, v: &Val) -> bool {
+        match v {
+            Val::Neg(a) => self.keeps_numeric(a),
+            Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) => self.keeps_numeric(a) || self.keeps_numeric(b),
+            Val::Div(..) => false,
+            Val::SysFn(name, args) if name == "MOD" => args.first().is_some_and(|a| self.keeps_numeric(a)),
+            Val::SysFn(name, _) if name == "ABS" => false,
+            _ => matches!(self.union_branch_dsc(v), Some(BranchDsc::Exact(_, scale)) if scale != 0),
+        }
     }
 
     /// A UNION as a derived table's body (measured on 2196): blr_union at
@@ -5532,16 +5590,9 @@ impl<'a> P<'a> {
 
     fn union_branch_dsc(&self, v: &Val) -> Option<BranchDsc> {
         match v {
-            // dialect-3 arithmetic over exact numbers ([P::exact_arithmetic]);
-            // approximate operands are unprobed in a union and refuse
-            Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) | Val::Div(a, b) => {
-                Self::exact_arithmetic(v, self.union_branch_dsc(a)?, self.union_branch_dsc(b)?)
-            }
-            // negation keeps its operand's descriptor (W16, Z6)
-            Val::Neg(a) => match self.union_branch_dsc(a)? {
-                k @ BranchDsc::Exact(..) => Some(k),
-                _ => None,
-            },
+            // computed numbers type as a CASE's branches do (measured on 2182)
+            Val::Add(..) | Val::Sub(..) | Val::Mul(..) | Val::Div(..) | Val::Neg(..) | Val::StrLen(..) => self.case_branch_dsc(v),
+            Val::SysFn(name, _) if matches!(name.as_str(), "ABS" | "MOD") => self.case_branch_dsc(v),
             // concatenation renders every operand as text and sums the
             // widths (W14: an INTEGER beside 'x' is VARCHAR(12)); past
             // VARCHAR's limit, over differing sets, or over an operand
@@ -5697,7 +5748,7 @@ impl<'a> P<'a> {
             Val::Extract(part, _) if *part != 5 && *part != 8 && *part != 12 => Some(BranchDsc::Exact(blr::SHORT, 0)),
             Val::Coalesce(args) => {
                 let refs: Vec<&Val> = args.iter().collect();
-                dsc_to_branch(self.unify_branches_typed(&refs, Self::case_branch_dsc)?)
+                dsc_to_branch(self.unify_case(&refs)?)
             }
             Val::Upper(..) | Val::Lower(..) | Val::Concat(..) => self.union_branch_dsc(v),
             other => self.branch_dsc(other),
@@ -5906,14 +5957,8 @@ impl<'a> P<'a> {
                 return Some(Dsc::Double);
             }
             if kinds.iter().any(|k| matches!(k, BranchDsc::Approx(false))) {
-                return if kinds
-                    .iter()
-                    .all(|k| matches!(k, BranchDsc::Approx(false) | BranchDsc::Exact(blr::SHORT | blr::LONG, _)))
-                {
-                    Some(Dsc::Float)
-                } else {
-                    None
-                };
+                // beside any exact number, an INT128 too (measured on 2182)
+                return Some(Dsc::Float);
             }
             let rank = |dt: u8| match dt {
                 blr::SHORT => 0,
@@ -5964,6 +6009,18 @@ impl<'a> P<'a> {
             };
         }
         None
+    }
+
+    /// The type a CASE casts to: its branches' common one, or, with a text
+    /// beside numbers or moments, a VARCHAR wide enough for either (measured on
+    /// 2182, 105 pairs): each kind has its display width, one more when scaled,
+    /// and the set is the text's.
+    fn unify_case(&self, branches: &[&Val]) -> Option<Dsc> {
+        if let Some(d) = self.unify_branches_typed(branches, Self::case_branch_dsc) {
+            return Some(d);
+        }
+        let kinds: Vec<BranchDsc> = branches.iter().map(|b| self.case_branch_dsc(b)).collect::<Option<_>>()?;
+        text_beside_others(&kinds)
     }
 
     /// A system function call, self.i past the opening paren; leaves
@@ -6137,7 +6194,7 @@ impl<'a> P<'a> {
             }
             let mut branches: Vec<&Val> = arms.iter().map(|(_, v)| v).collect();
             branches.push(&els);
-            let dsc = self.unify_branches_typed(&branches, Self::case_branch_dsc)?;
+            let dsc = self.unify_case(&branches)?;
             let mut tree = els;
             for (c, v) in arms.into_iter().rev() {
                 tree = Val::ValueIf(Box::new(c), Box::new(v), Box::new(tree));
@@ -8724,6 +8781,24 @@ fn is_operator_tok(t: Option<&Tok>) -> bool {
 }
 
 pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
+    compile_view_select_inner(sql)
+}
+
+thread_local! {
+    /// the view under compilation names its columns: `CREATE VIEW V (A) AS ..`
+    static VIEW_NAMES_COLUMNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [compile_view_select] of a view with a column list: the items of a UNION's
+/// first branch need no names of their own.
+pub fn compile_view_select_named(sql: &str) -> Option<Vec<u8>> {
+    VIEW_NAMES_COLUMNS.with(|c| c.set(true));
+    let blr = compile_view_select_inner(sql);
+    VIEW_NAMES_COLUMNS.with(|c| c.set(false));
+    blr
+}
+
+fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
     let toks = lex(sql.trim().trim_end_matches(';'))?;
     let mut p = P {
         t: &toks,
@@ -9132,7 +9207,7 @@ fn compile_union(p: &mut P) -> Option<Vec<u8>> {
             // the plain column name; an unnamed expression is the
             // engine's -104 (union probes V2, V4-V13, V15-V25)
             for (v, al) in &resolved {
-                if al.is_none() && !matches!(v, Val::Field(..)) {
+                if al.is_none() && !matches!(v, Val::Field(..)) && !VIEW_NAMES_COLUMNS.with(|c| c.get()) {
                     return None;
                 }
             }
@@ -25908,7 +25983,6 @@ mod tests {
             "SELECT ID FROM T WHERE COALESCE(A) = 5",
             // unprobed cast targets and unprobed unifications
             "SELECT ID FROM T WHERE CASE WHEN A > 5 THEN NULL ELSE NULL END IS NULL",
-            "SELECT ID FROM T WHERE CASE WHEN A > 5 THEN 'x' ELSE 0 END = 'x'",
             // a subquery inside an ON clause would interleave the
             // join chain's stream numbering: unprobed
             "SELECT T.ID FROM T JOIN U2 ON EXISTS (SELECT 1 FROM V3T WHERE V3T.VID = T.ID)",

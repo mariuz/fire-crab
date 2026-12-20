@@ -27,6 +27,41 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — Views and virtual relations read by a stored body (`qa/serve-real-bodyviews.sh`)
+
+- A VIEW READ AS EMPTY (Fixed): a procedure or a function stored by the ENGINE that reads a view answered no
+  rows, with no error: `SELECT COUNT(*) FROM V INTO :N` gave 0. So did one over `RDB$TIME_ZONES`,
+  `RDB$CONFIG`, `RDB$KEYWORDS` or `SEC$USERS`, and a function over `MON$DATABASE`. Their BLR was run as if the
+  relation were a table, and it has no pages. The executor now refuses a relation without a pointer page, and
+  the source interpreter runs the body. v0.5.7 and before have this. Nine shapes of view and six virtual
+  relations are compared, in procedures, functions, a trigger and a body that writes.
+- `-D` over a `DOUBLE PRECISION` and an `INT128` cast to a text, in a body run from its BLR (Added).
+
+## 2026-12-20 — A cancel that comes as a call ends (`qa/serve-real-pendingcancel.sh`)
+
+- An `op_cancel` that arrives during a call which ends without taking it raises in the next call (Fixed), as
+  on the engine; it was dropped. One that finds the attachment idle is dropped by both. Upstream's
+  `core_6458` met this under load. 32 orders of raise, disable and enable are compared.
+
+## 2026-12-20 — Views over a UNION (`qa/serve-real-unionview.sh`)
+
+- `CREATE VIEW V AS SELECT .. UNION [ALL] SELECT ..` (Added), one table a branch. It was refused. The BLR,
+  the rows of `RDB$VIEW_RELATIONS` (the branches are contexts 2 and up) and each column's domain are the
+  engine's. A branch with a join or a subquery is still refused.
+
+## 2026-12-20 — Computed numbers in a UNION's columns (`qa/serve-real-unionview.sh`)
+
+- Doubles, `ABS`, `MOD`, the length functions, dates and `INT128` beside any other column in a stored body's
+  `UNION` (Added); they were refused. 206 pairs of columns store the engine's bytes.
+- The engine's `NUMERIC` mark (Fixed): `N / N` and `ABS(N)` beside `N` are cast though type and scale agree,
+  as is an `INTEGER` beside `MOD(N, 2)`. The rows were the same, the stored BLR was not.
+
+## 2026-12-20 — A text beside a number in a CASE (`qa/serve-real-casetypes.sh`)
+
+- `CASE WHEN .. THEN ID ELSE 'none' END` in a stored body (Added): the branches are cast to a `VARCHAR`
+  as wide as the widest of them, each type by its display width. It was refused. 105 pairs of a number,
+  a moment or a boolean with a text store the engine's bytes.
+
 ## v0.5.7 — 2026-12-20
 
 Writes in triggers and functions, and a wrong answer from products in a CASE. The full sweep: 627 gates,

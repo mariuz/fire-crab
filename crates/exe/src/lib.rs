@@ -6976,6 +6976,8 @@ impl Writable {
 struct Exec<'a> {
     file: &'a fire_crab_ods::Image,
     page_size: usize,
+    /// the relations found to have pages ([Exec::has_pages])
+    paged: std::collections::BTreeSet<u16>,
     /// what this request has written, by relation id and record number
     /// (None = erased) - every scan of the relation reads through it
     overlay: std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>,
@@ -7356,6 +7358,7 @@ fn bind_and_execute_mode_inner(
     let mut ex = Exec {
         file,
         page_size,
+        paged: std::collections::BTreeSet::new(),
         overlay: Default::default(),
         changes: Vec::new(),
         affected: Affected::default(),
@@ -11362,9 +11365,24 @@ impl<'a> Exec<'a> {
         self.scan_relation_wanted(name, None)
     }
 
+    /// A relation whose rows are in no page of its own - a view, a virtual
+    /// relation (`MON$..`, `RDB$CONFIG`), an external file - has no pointer
+    /// page, and a scan of it found nothing: the body answered as over an
+    /// empty table. The interpreter, which computes such rows, runs it.
+    fn has_pages(&mut self, rel: u16, name: &str) -> Result<(), String> {
+        if !self.paged.contains(&rel) {
+            if !fire_crab_ods::pointer::relation_has_pointer_page(self.file, rel) {
+                return Err(format!("relation {} has no pages of its own - unconverted", name));
+            }
+            self.paged.insert(rel);
+        }
+        Ok(())
+    }
+
     fn scan_relation_wanted(&mut self, name: &str, wanted: Option<&[bool]>) -> Result<Vec<RowHit>, String> {
         let rel = resolve_relation(self.file, self.page_size, name)
             .ok_or_else(|| format!("relation {} not found", name))?;
+        self.has_pages(rel, name)?;
         if self.stored.contains(&rel) && !self.write_scan {
             return Err("a scan of a relation this request stored into unconverted".into());
         }
@@ -12784,6 +12802,11 @@ impl<'a> Exec<'a> {
                                     &fire_crab_ods::decfloat::decode_dec128(x),
                                 )
                             }
+                            // (a double is SHORTENED to fit a narrower text, by a
+                            // rule not measured: only where the whole width fits)
+                            Value::Double(_) if slot.length >= 24 => v.render(),
+                            Value::Float(_) if slot.length >= 15 => v.render(),
+                            Value::Date(_) | Value::Time(_) | Value::Timestamp(..) | Value::Bool(_) | Value::Scaled(..) | Value::Int128(..) => v.render(),
                             _ => {
                                 return Err(
                                     "cast to text unconverted for this value".into()
@@ -12879,6 +12902,13 @@ impl<'a> Exec<'a> {
                         let wide = slot.dtype == blr::DT_DEC128;
                         dec_cast_target(&v, wide)?
                     }
+                    blr::DT_TIMESTAMP | blr::DT_SQL_DATE | blr::DT_SQL_TIME => match (slot.dtype, &v) {
+                        (blr::DT_TIMESTAMP, Value::Date(d)) => Value::Timestamp(*d, 0),
+                        (blr::DT_TIMESTAMP, Value::Timestamp(..)) | (blr::DT_SQL_DATE, Value::Date(_)) | (blr::DT_SQL_TIME, Value::Time(_)) => v,
+                        (blr::DT_SQL_DATE, Value::Timestamp(d, _)) => Value::Date(*d),
+                        (blr::DT_SQL_TIME, Value::Timestamp(_, t)) => Value::Time(*t),
+                        _ => return Err("cast to a date or a time unconverted for this value".into()),
+                    },
                     blr::DT_INT128 => {
                         // CAST to INT128 over integers (slice 69): the
                         // value rescales to the slot's scale and stays
@@ -13019,6 +13049,8 @@ impl<'a> Exec<'a> {
                 // this executor (the shape's `negates` refuses it for
                 // the integer-overflow hole), and a DECFLOAT negate is
                 // never a literal - serving one waits on that redesign
+                Value::Double(d) => Value::Double(-d),
+                Value::Float(f) => Value::Float(-f),
                 _ => return Err("negate over a non-numeric value".into()),
             },
             Expr::Arith(verb, l, r) => {

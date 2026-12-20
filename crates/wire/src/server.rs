@@ -36195,6 +36195,78 @@ fn plan_drop_mapping(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     Some((Plan::DropMapping { name: unquote_ident(toks[2])? }, Vec::new()))
 }
 
+/// A view over a UNION (measured on 2182 through RDB$VIEW_RELATIONS and
+/// RDB$FIELDS): the union itself is context 1 and has no row, its branches'
+/// tables are contexts 2.. in order, and every column, a plain one too, has a
+/// domain of its own whose BLR is the union's n-th field, and no base field.
+/// One table a branch: a join or a subquery in one is not measured.
+fn plan_create_union_view(
+    name: String,
+    cols: Option<Vec<String>>,
+    select: &str,
+    branches: &[String],
+    out_cols: &[ProjCol],
+    dbr: &Database,
+) -> Option<(Plan, Vec<Descriptor>)> {
+    let refused = |what: &str| {
+        if trace_on() {
+            eprintln!("[srv] create view {}: refused at {}", name, what);
+        }
+    };
+    let mut contexts: Vec<fire_crab_ods::ddl::RestoredViewContext> = Vec::new();
+    for (i, branch) in branches.iter().enumerate() {
+        let masked = mask_literals(&branch.to_ascii_uppercase());
+        if find_word(&masked, "SELECT", 0).is_none_or(|at| find_word(&masked, "SELECT", at + 1).is_some()) {
+            refused("a subquery in a branch of the union");
+            return None;
+        }
+        let (_, table_s, ..) = split_query(branch)?;
+        let (from, joins) = parse_from(table_s)?;
+        if !joins.is_empty() || dbr.columns(&from.table).is_empty() {
+            refused("a branch of the union that is not over one table");
+            return None;
+        }
+        let schema = if ["RDB$", "MON$", "SEC$"].iter().any(|p| from.table.starts_with(p)) { "SYSTEM" } else { "PUBLIC" };
+        if from.schema.is_some_and(|(sc, _)| !sc.eq_ignore_ascii_case(schema)) {
+            return None;
+        }
+        let context_name = match &from.alias {
+            Some(a) => format!("\"{}\"", a),
+            None => format!("\"{}\".\"{}\"", schema, from.table),
+        };
+        contexts.push(fire_crab_ods::ddl::RestoredViewContext { relation: from.table.clone(), context: (i + 2) as i64, context_name });
+    }
+    let compiled = strip_public_qualifiers(select);
+    let blr = if cols.is_some() {
+        fire_crab_dsql::compile_view_select_named(&compiled)
+    } else {
+        fire_crab_dsql::compile_view_select(&compiled)
+    };
+    let Some(blr) = blr else {
+        refused("the union's BLR (outside the dsql crate's surface)");
+        return None;
+    };
+    let mut fields: Vec<fire_crab_ods::ddl::ViewFieldSpec> = Vec::with_capacity(out_cols.len());
+    for (i, c) in out_cols.iter().enumerate() {
+        let column = match &cols {
+            Some(list) => list[i].clone(),
+            None => c.name.trim().to_string(),
+        };
+        if column.is_empty() {
+            return None;
+        }
+        let Some(col) = projcol_to_coldef(c, &column) else {
+            refused(&format!("the type of column {} (sqltype {})", column, c.sql_type));
+            return None;
+        };
+        // blr_version5, blr_fid <union context 1> <n>, blr_eoc
+        let [lo, hi] = (i as u16).to_le_bytes();
+        let blr = vec![5, 24, 1, lo, hi, 76];
+        fields.push(fire_crab_ods::ddl::ViewFieldSpec { name: column, base: None, expr: Some(col), computed_blr: Some(blr) });
+    }
+    Some((Plan::CreateView { name, blr, source: select.to_string(), fields, contexts }, Vec::new()))
+}
+
 fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
@@ -36277,6 +36349,17 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
                 }
             }
         }
+    }
+    if let Some((branches, _)) = split_union(select) {
+        // (a branch is cast to the column's type, so the compiler has to know
+        // the types)
+        fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &strip_public_qualifiers(select)));
+        let cs = db_default_charset(&dbr.bytes(), dbr.page_size);
+        fire_crab_dsql::set_default_charset(cs as u16, fire_crab_ods::intl::bytes_per_char(cs) as u16);
+        let planned = plan_create_union_view(name, cols, select, &branches, &out_cols, dbr);
+        fire_crab_dsql::set_default_charset(0, 1);
+        fire_crab_dsql::set_catalog(Vec::new());
+        return planned;
     }
     // the FROM items, in order: context 1.. (probed: `FROM T a JOIN T b`
     // is contexts 1 "A" and 2 "B"; an unaliased item is "PUBLIC"."T")
@@ -40635,6 +40718,61 @@ thread_local! {
     /// ignored (jrd.cpp JRD_cancel_operation)
     static CANCEL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// a raise that came during a call which ended without taking it: the
+    /// attachment's next call raises it (the engine's ATT_cancel_raise,
+    /// jrd.cpp check_database)
+    static CANCEL_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// the last call ended with a raise waiting on the wire ([look_for_late_cancel])
+    static CANCEL_CAME_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A call has just ended. The engine's dispatcher passes a raise on only
+/// while a call is in progress (why.cpp YAttachment::cancelOperation,
+/// `enterCount > 1`), and one that comes between two calls is "nothing to
+/// cancel": which of the two a raise is can be told only now.
+fn look_for_late_cancel(dec: &Option<Rc4>) {
+    let late = INTERRUPT.with(|i| i.get()) != Interrupt::Cancelled
+        && CANCEL_WATCH.with(|c| {
+            let mut c = c.borrow_mut();
+            let Some(w) = c.as_mut() else { return false };
+            w.dec = dec.clone();
+            w.taken = 0;
+            cancel_waits(w)
+        });
+    CANCEL_CAME_LATE.with(|l| l.set(late));
+}
+
+/// An op_cancel of `kind` read by the connection's own loop. A raise that the
+/// statement it interrupted has honoured ([cancel_waits]) is spent, and one
+/// that found the attachment idle is dropped ([look_for_late_cancel]).
+fn cancel_arrived(kind: i32) {
+    match kind {
+        FB_CANCEL_DISABLE => {
+            CANCEL_DISABLED.with(|d| d.set(true));
+            CANCEL_PENDING.with(|p| p.set(false));
+        }
+        FB_CANCEL_ENABLE => {
+            if CANCEL_DISABLED.with(|d| d.replace(false)) {
+                CANCEL_PENDING.with(|p| p.set(false));
+            }
+        }
+        FB_CANCEL_RAISE => {
+            let honoured = INTERRUPT.with(|i| i.get() == Interrupt::Cancelled && i.replace(Interrupt::None) == Interrupt::Cancelled);
+            let late = CANCEL_CAME_LATE.with(|l| l.replace(false));
+            if late && !honoured && !CANCEL_DISABLED.with(|d| d.get()) {
+                CANCEL_PENDING.with(|p| p.set(true));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Takes the pending cancel, if there is one to raise.
+fn take_pending_cancel() -> bool {
+    CANCEL_PENDING.with(|p| p.replace(false))
 }
 
 const FB_CANCEL_DISABLE: i32 = 1;
@@ -151305,7 +151443,11 @@ fn after_auth(
     let mut blr_slots: std::collections::HashMap<i32, BlrSlot> = std::collections::HashMap::new();
 
     // --- the op loop (encrypted) ---
+    let mut last_op = OP_CANCEL;
     loop {
+        if last_op != OP_CANCEL {
+            look_for_late_cancel(&dec);
+        }
         // BETWEEN REQUESTS, THE DATABASE IS NOT HELD. The write side
         // covers the read-modify-write of ONE statement; holding it for
         // the whole transaction was only ever needed because a rollback
@@ -151372,6 +151514,7 @@ fn after_auth(
             Err(_) => break,
         };
         if std::env::var("FC_SRV_TRACE").is_ok() { eprintln!("[srv] op-loop got op = {}", op); }
+        last_op = op;
         // no statement is running: the last one's deadline is not this op's
         arm_deadline(None);
         // the image this op's expressions read blobs from (see BLOB_CTX)
@@ -151505,6 +151648,10 @@ fn after_auth(
                     respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
+                if take_pending_cancel() {
+                    respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
+                    continue;
+                }
                 // A HANDLE OF ITS OWN. The client may hold several
                 // transactions on this attachment (isql holds three),
                 // and every later op names the one it means.
@@ -151576,6 +151723,10 @@ fn after_auth(
                 // kicked by a forced shutdown: the engine's vector, no work
                 if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
                     respond_kicked(&mut s, &mut enc, why)?;
+                    continue;
+                }
+                if take_pending_cancel() {
+                    respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
                     continue;
                 }
                 // a PREPARED transaction takes no more statements - only
@@ -151772,6 +151923,10 @@ fn after_auth(
                     respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
+                if take_pending_cancel() {
+                    respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
+                    continue;
+                }
                 // a PREPARED transaction takes no more statements
                 // THE STATEMENT RUNS UNDER THE TRANSACTION IT NAMES -
                 // every execute rebinds (dsql.cpp:193), which is how a
@@ -151945,6 +152100,10 @@ fn after_auth(
                 // kicked by a forced shutdown: the engine's vector, no work
                 if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
                     respond_kicked(&mut s, &mut enc, why)?;
+                    continue;
+                }
+                if take_pending_cancel() {
+                    respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
                     continue;
                 }
                 prime_ctx_tx(&mut database, &stmt_sql);
@@ -152678,6 +152837,10 @@ fn after_auth(
                 // kicked by a forced shutdown: the engine's vector, no work
                 if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
                     respond_kicked(&mut s, &mut enc, why)?;
+                    continue;
+                }
+                if take_pending_cancel() {
+                    respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
                     continue;
                 }
                 // a PREPARED transaction takes no more statements
@@ -154118,6 +154281,10 @@ fn after_auth(
                     respond_kicked(&mut s, &mut enc, why)?;
                     continue;
                 }
+                if take_pending_cancel() {
+                    respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
+                    continue;
+                }
                 // (an expired one raises whatever the client asks next of it,
                 // even with rows in hand - but a body's that ran out at the
                 // execute come ahead of the error they were kept with)
@@ -155192,13 +155359,7 @@ fn after_auth(
                 // NO response - it is fire-and-forget (server.cpp: op_cancel
                 // -> cancel_operation, no send). Reading a second int or
                 // replying desyncs the stream.
-                // A raise was honoured by the statement it interrupted
-                // ([cancel_waits]) and has nothing left to end here.
-                match read_int(&mut s, &mut dec)? {
-                    FB_CANCEL_DISABLE => CANCEL_DISABLED.with(|d| d.set(true)),
-                    FB_CANCEL_ENABLE => CANCEL_DISABLED.with(|d| d.set(false)),
-                    _ => {}
-                }
+                cancel_arrived(read_int(&mut s, &mut dec)?);
             }
             x if x == OP_CREATE_BLOB || x == OP_CREATE_BLOB2 => {
                 // p_blob: [bpb (blob2 only)], transaction, a zero quad
@@ -156296,6 +156457,10 @@ fn after_auth(
                 if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
                     let _ = (&exec2_args, &out_fmt);
                     respond_kicked(&mut s, &mut enc, why)?;
+                    continue;
+                }
+                if take_pending_cancel() {
+                    respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
                     continue;
                 }
                 // a PREPARED transaction takes no more statements

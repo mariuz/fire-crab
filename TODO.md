@@ -259,8 +259,9 @@ tests that met one:
       branch of a MERGE from a select; a select-list subquery of an outer
       derived column alone (`(SELECT B.V FROM RDB$DATABASE)`); a trigger run from its BLR that draws a
       generator or reads a collated column; a trigger
-      that fires itself more than eight levels deep (the engine: 1000, then 54001); text beside a number in one
-      `CASE` (the engine casts to a text wide enough for both); a UNION over computed columns in a view; a subquery
+      that fires itself more than eight levels deep (the engine: 1000, then 54001); a join or a subquery in a branch of a view's UNION; a condition as a
+      CASE's value (`THEN X > 0`); a DOUBLE or an
+      INT128 beside a text in a plain SELECT's UNION; a subquery
       in RETURNING, and RETURNING on a positioned UPDATE or DELETE; a recursive CTE joined to a table by USING;
       a cursor's column beside an aggregate (`INSERT .. SELECT MAX(ID), C.ID FROM T` under `AS CURSOR C`);
       a subquery inside the expression item of a
@@ -292,8 +293,7 @@ tests that met one:
 - [ ] Results too large for memory (2026-12-19, `qa/serve-real-cancel.sh`): a
       fold other than COUNT, a fetch and a sort over a join collect every row
       and raise HY001 at the limit, where the engine streams or spills. A
-      cancel is not heard under wire compression, and one that arrives
-      between two statements is dropped (the engine fails the next one).
+      cancel is not heard under wire compression.
 - [ ] LOCAL TEMPORARY TABLES: `CREATE LOCAL TEMPORARY TABLE` is served since
       2026-12-19 (private pages, `qa/serve-real-localtemp.sh`), in a read-only
       database too. Left: DECLARED ones, whose definition lives in a routine's
