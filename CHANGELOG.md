@@ -17,7 +17,8 @@ v0.5.3 (2026-12-20) faster commits and index inserts,
 v0.5.4 (2026-12-20) DECFLOAT(16), zoned times, joined derived tables,
 v0.5.5 (2026-12-20) subqueries in writes, views over GENERATE_SERIES,
 v0.5.6 (2026-12-20) writes in stored bodies, IN lists of text,
-v0.5.7 (2026-12-20) writes in triggers and functions. The full per-increment record is the git
+v0.5.7 (2026-12-20) writes in triggers and functions,
+v0.5.8 (2026-12-20) views over a UNION, views read by stored bodies. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -26,6 +27,12 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.8 — 2026-12-20
+
+Views over a UNION, and a wrong answer from stored bodies that read a view. The full sweep: 630 gates,
+30,505 checks the same as the engine; `tzarith` was red in it once, by a millisecond between two readings of the
+clock, and clean in three reruns. The upstream suite: 1069 of 2893.
 
 ## 2026-12-20 — Views and virtual relations read by a stored body (`qa/serve-real-bodyviews.sh`)
 
