@@ -14,7 +14,8 @@ v0.5.0 (2026-12-19) local temporary tables and a faster restore,
 v0.5.1 (2026-12-19) a blob column's collation,
 v0.5.2 (2026-12-20) comparisons with text blobs,
 v0.5.3 (2026-12-20) faster commits and index inserts,
-v0.5.4 (2026-12-20) DECFLOAT(16), zoned times, joined derived tables. The full per-increment record is the git
+v0.5.4 (2026-12-20) DECFLOAT(16), zoned times, joined derived tables,
+v0.5.5 (2026-12-20) subqueries in writes, views over GENERATE_SERIES. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -23,6 +24,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.5 — 2026-12-20
+
+Wrong values from subqueries in MERGE and UPDATE, and refused statements. The full sweep: 622 gates,
+30,141 checks the same as the engine, nothing unexpected; the upstream suite: 1055 of 2893.
 
 ## 2026-12-20 — views and routines over GENERATE_SERIES (`qa/serve-real-seriesview.sh`)
 
