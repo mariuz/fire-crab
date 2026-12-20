@@ -544,7 +544,7 @@ pin  "4b no anchor at all" "with recursive r (n) as (select r.n from r union all
 pin  "4b no union at all" "with recursive r (n) as (select r.n from r) select * from r;" "$R104|-Recursive CTE (R) must be an UNION"
 refused "4b RECORDED a bare UNION among the ANCHORS is legal (two anchors refuse here, as before)" "with recursive r (n) as (select 1 from rdb\$database union select 2 from rdb\$database union all select r.n + 10 from r where r.n < 2) select count(*) from r;"
 refused "4 RECORDED R JOIN (T3 LEFT JOIN T2): a parenthesised join" "$RB select r.n + 1 from r join (t3 left join t2 on t2.id = t3.k) on t3.k = r.n where r.n < 3) select * from r;"
-refused "4 RECORDED R JOIN (a derived table with an outer join)" "$RB select r.n + 1 from r join (select t3.k from t3 left join t2 on t2.id = t3.k) d on d.k = r.n where r.n < 3) select * from r;"
+same "4 R JOIN (a derived table with an outer join) (answers since joined derived tables)" "$RB select r.n + 1 from r join (select t3.k from t3 left join t2 on t2.id = t3.k) d on d.k = r.n where r.n < 3) select * from r;"
 err_differs "4 RECORDED (R JOIN T3) LEFT JOIN T2" "$RB select r.n + 1 from (r join t3 on t3.k = r.n) left join t2 on t2.id = t3.k where r.n < 3) select * from r;" "outer join"
 pin  "4 RECORDED R LEFT JOIN T3 USING (K) (answers since the qshape chunk)" "$RB select r.n + 1 from r left join t3 using (k) where r.n < 3) select * from r;" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error|-SQL error code = -104|-Recursive member of CTE can't be member of an outer join"
 refused "4 RECORDED two recursive members" "$RB select r.n + 1 from r where r.n < 2 union all select r.n + 10 from r where r.n < 2) select * from r;"

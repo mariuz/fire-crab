@@ -491,7 +491,8 @@ route "39 ...varchar length numbers before characters (interpreter)" declined "S
 # --- §40 decfloat arithmetic, ordering, grouping (NaN/cohort/total-order) ---
 route "40 exact decimal add 0.1+0.2" served "SELECT CAST('0.1' AS DECFLOAT(16)) + CAST('0.2' AS DECFLOAT(16)) FROM RDB\$DATABASE"
 route "40 division rounds to 34 digits" served "SELECT CAST(1 AS DECFLOAT(34)) / CAST(3 AS DECFLOAT(34)) FROM RDB\$DATABASE"
-route "40 division rounds to 16 digits" served "SELECT CAST(1 AS DECFLOAT(16)) / CAST(3 AS DECFLOAT(16)) FROM RDB\$DATABASE"
+# (a quotient past 16 digits is the interpreter's: what is computed on from it keeps 34)
+route "40 division rounds to 16 digits" declined "SELECT CAST(1 AS DECFLOAT(16)) / CAST(3 AS DECFLOAT(16)) FROM RDB\$DATABASE"
 route "40 divide by zero is 22012" declined "SELECT CAST(1 AS DECFLOAT(34)) / CAST(0 AS DECFLOAT(34)) FROM RDB\$DATABASE"
 route "40 0/0 is 22000" declined "SELECT CAST(0 AS DECFLOAT(34)) / CAST(0 AS DECFLOAT(34)) FROM RDB\$DATABASE"
 route "40 overflow is 22003 (dec16)" declined "SELECT CAST('9.999999999999999E+6144' AS DECFLOAT(16)) * CAST(100 AS DECFLOAT(16)) FROM RDB\$DATABASE"
