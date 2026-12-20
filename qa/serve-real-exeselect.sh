@@ -594,9 +594,9 @@ route "44 a bare merged name in list and WHERE" served "SELECT ID FROM T A JOIN 
 route "44 star lists each pair at the left column" served "SELECT * FROM T A JOIN T B USING (ID) ORDER BY 1"
 route "44 LEFT JOIN via USING" served "SELECT A.ID, B.S FROM T A LEFT JOIN T B USING (ID) ORDER BY 1"
 route "44 FULL JOIN via USING" served "SELECT A.ID FROM T A FULL JOIN T B USING (ID) ORDER BY 1"
-# Boundary the interpreter serves: a derived table inside a join is past
-# the BLR executor (join stream verb 67), USING or ON alike.
-route "44 a derived side declines to the interpreter" declined "SELECT ID, B.V FROM T A LEFT JOIN (SELECT ID, V FROM U) B USING (ID) ORDER BY 1"
+# (a derived table as a side of a join: a constant of it is NULL where the join found no row)
+route "44 a derived side" served "SELECT ID, B.V FROM T A LEFT JOIN (SELECT ID, V FROM U) B USING (ID) ORDER BY 1"
+route "44 a constant of a derived side" served "SELECT A.ID, B.V FROM T A LEFT JOIN (SELECT ID, 5 V FROM U) B ON A.ID = B.ID ORDER BY 1"
 
 echo "--- 45 UNION branch FIRST / SKIP (slice 45): the leading limit is the first branch's"
 route "45 FIRST in the first branch" served "SELECT FIRST 2 G FROM T WHERE ID = 4 UNION ALL SELECT ID FROM U ORDER BY 1"
