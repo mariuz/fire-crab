@@ -23,6 +23,12 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — the crash harness in the sweep
+
+- THE SWEEP CUTS COMMITS AFTER EVERY PAGE (Added, `qa/serve-real-crashorder.sh`): it runs
+  `qa/cch-crash-harness.sh`, which was run by hand only and had stopped checking anything
+  without a word.
+
 ## v0.5.3 — 2026-12-20
 
 Commits and inserts into indexed tables are faster. The full sweep: 616 gates,
