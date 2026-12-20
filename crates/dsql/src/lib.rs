@@ -4663,7 +4663,7 @@ impl<'a> P<'a> {
                 }
                 self.i += 1;
                 let b = self.val()?;
-                let dsc = self.unify_branches(&[&Val::Null, &a])?;
+                let dsc = self.unify_branches_typed(&[&Val::Null, &a], Self::case_branch_dsc)?;
                 Val::Cast(
                     dsc,
                     Box::new(Val::ValueIf(
@@ -5532,29 +5532,10 @@ impl<'a> P<'a> {
 
     fn union_branch_dsc(&self, v: &Val) -> Option<BranchDsc> {
         match v {
-            // dialect-3 arithmetic types int64 at the minimum scale
-            // (W1, W11, W15, X1, X3, X6, X9, X10, X16); an INT128
-            // operand stays INT128 (X7); approximate operands are
-            // unprobed and refuse
-            Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) => {
-                let (ra, sa) = Self::exact_rank(self.union_branch_dsc(a)?)?;
-                let (rb, sb) = Self::exact_rank(self.union_branch_dsc(b)?)?;
-                Some(BranchDsc::Exact(
-                    Self::rank_dtype(ra.max(rb).max(2)),
-                    sa.min(sb),
-                ))
-            }
-            // division widens one step past its widest exact operand -
-            // SHORT/LONG to INT64 (W18), INT64 to INT128 (X5, D1-D4),
-            // INT128 stays - at the minimum scale (Z4, Z5)
-            Val::Div(a, b) => {
-                let (ra, sa) = Self::exact_rank(self.union_branch_dsc(a)?)?;
-                let (rb, sb) = Self::exact_rank(self.union_branch_dsc(b)?)?;
-                let r = match ra.max(rb) {
-                    0 | 1 => 2,
-                    _ => 3,
-                };
-                Some(BranchDsc::Exact(Self::rank_dtype(r), sa.min(sb)))
+            // dialect-3 arithmetic over exact numbers ([P::exact_arithmetic]);
+            // approximate operands are unprobed in a union and refuse
+            Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) | Val::Div(a, b) => {
+                Self::exact_arithmetic(v, self.union_branch_dsc(a)?, self.union_branch_dsc(b)?)
             }
             // negation keeps its operand's descriptor (W16, Z6)
             Val::Neg(a) => match self.union_branch_dsc(a)? {
@@ -5669,9 +5650,56 @@ impl<'a> P<'a> {
     /// 2182 off RDB$FUNCTION_BLR: `CASE .. THEN 'pos' ELSE COALESCE(NULL,
     /// 'neg') END`, `.. ELSE UPPER('neg')`, `.. ELSE COALESCE(A, 0)` store
     /// the engine's bytes), everything else [P::branch_dsc] as before.
+    ///
+    /// Computed numbers by the engine's own descriptors (measured on 2182 off
+    /// RDB$PROCEDURE_BLR, `INSERT .. SELECT CASE ..`): a negation is of its
+    /// operand's type (of NULL an INTEGER), a double makes arithmetic double,
+    /// ABS widens an INTEGER, MOD is of its first operand's.
     fn case_branch_dsc(&self, v: &Val) -> Option<BranchDsc> {
         match v {
-            Val::Upper(..) | Val::Lower(..) | Val::Concat(..) | Val::Coalesce(..) => self.union_branch_dsc(v),
+            Val::Neg(a) => match self.case_branch_dsc(a)? {
+                BranchDsc::Skip => Some(BranchDsc::Exact(blr::LONG, 0)),
+                k @ (BranchDsc::Exact(..) | BranchDsc::Approx(_) | BranchDsc::DecFloat(_)) => Some(k),
+                _ => None,
+            },
+            Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) | Val::Div(a, b) => {
+                use BranchDsc::{Approx, Date, DecFloat, Exact};
+                match (self.case_branch_dsc(a)?, self.case_branch_dsc(b)?) {
+                    (DecFloat(x), DecFloat(y)) => Some(DecFloat(x || y)),
+                    (DecFloat(_), Approx(_) | Exact(..)) | (Approx(_) | Exact(..), DecFloat(_)) => Some(DecFloat(true)),
+                    (Approx(_), Approx(_) | Exact(..)) | (Exact(..), Approx(_)) => Some(Approx(true)),
+                    (x @ Exact(..), y @ Exact(..)) => Self::exact_arithmetic(v, x, y),
+                    (Date, Exact(..)) if matches!(v, Val::Add(..) | Val::Sub(..)) => Some(Date),
+                    (Exact(..), Date) if matches!(v, Val::Add(..)) => Some(Date),
+                    (Date, Date) if matches!(v, Val::Sub(..)) => Some(Exact(blr::LONG, 0)),
+                    _ => None,
+                }
+            }
+            Val::SysFn(name, args) if name == "MOD" => match self.case_branch_dsc(args.first()?)? {
+                BranchDsc::Exact(dt, _) => Some(BranchDsc::Exact(dt, 0)),
+                BranchDsc::Approx(_) => Some(BranchDsc::Exact(blr::INT64, 0)),
+                _ => None,
+            },
+            Val::SysFn(name, args) if name == "ABS" => match self.case_branch_dsc(args.first()?)? {
+                BranchDsc::Exact(blr::SHORT, sc) => Some(BranchDsc::Exact(blr::LONG, sc)),
+                BranchDsc::Exact(blr::LONG, sc) => Some(BranchDsc::Exact(blr::INT64, sc)),
+                k @ (BranchDsc::Exact(..) | BranchDsc::Approx(_) | BranchDsc::DecFloat(_)) => Some(k),
+                _ => None,
+            },
+            Val::Field(..) | Val::TemporalLit(_) | Val::Cast(Dsc::Dec64 | Dsc::Dec128, _) => match self.union_branch_dsc(v)? {
+                BranchDsc::TimeTz | BranchDsc::TimestampTz => None,
+                k => Some(k),
+            },
+            Val::StrLen(_, a) => match self.union_branch_dsc(a)? {
+                BranchDsc::Text { .. } => Some(BranchDsc::Exact(blr::LONG, 0)),
+                _ => None,
+            },
+            Val::Extract(part, _) if *part != 5 && *part != 8 && *part != 12 => Some(BranchDsc::Exact(blr::SHORT, 0)),
+            Val::Coalesce(args) => {
+                let refs: Vec<&Val> = args.iter().collect();
+                dsc_to_branch(self.unify_branches_typed(&refs, Self::case_branch_dsc)?)
+            }
+            Val::Upper(..) | Val::Lower(..) | Val::Concat(..) => self.union_branch_dsc(v),
             other => self.branch_dsc(other),
         }
     }
@@ -5715,6 +5743,20 @@ impl<'a> P<'a> {
             },
             _ => None,
         }
+    }
+
+    /// The engine's descriptor of `x <op> y` over two exact numbers (measured
+    /// on 2182): a sum is an INT64 at the finer scale; a product and a quotient
+    /// ADD the scales (NUMERIC(9,2) squared has four decimals) and are INT128
+    /// as soon as one side is an INT64.
+    fn exact_arithmetic(op: &Val, x: BranchDsc, y: BranchDsc) -> Option<BranchDsc> {
+        let ((ra, sa), (rb, sb)) = (Self::exact_rank(x)?, Self::exact_rank(y)?);
+        let widest = ra.max(rb);
+        let (rank, scale) = match op {
+            Val::Mul(..) | Val::Div(..) => (if widest >= 2 { 3 } else { 2 }, sa.checked_add(sb)?),
+            _ => (widest.max(2), sa.min(sb)),
+        };
+        Some(BranchDsc::Exact(Self::rank_dtype(rank), scale))
     }
 
     /// The inverse: an exact rank's blr dtype
@@ -26099,7 +26141,7 @@ mod employee_sample_bodies {
 
     /// Union branch unification over DECFLOAT (slice 65, measured
     /// P65A-P65L): the widest width present wins the column, every
-    /// other branch casting to it; CASE over a decfloat refuses
+    /// other branch casting to it; so does a CASE's
     #[test]
     fn decfloat_union_unification() {
         set_catalog(vec![("IB".into(), vec!["K".into()])]);
@@ -26120,7 +26162,9 @@ mod employee_sample_bodies {
         // the INT branch wraps in cast(DECFLOAT(34)) (measured P65E)
         assert!(mixed.blob.windows(2).any(|w| w == [blr::CAST, 25]));
         assert!(widths.is_some(), "DECFLOAT(16) beside (34) unifies");
-        assert!(case.is_none(), "CASE over DECFLOAT refuses");
+        // a CASE casts to the width its branches share (measured on 2182)
+        let case = case.expect("CASE over DECFLOAT compiles");
+        assert!(case.blob.windows(3).any(|w| w == [blr::CAST, 25, blr::VALUE_IF]));
     }
 
     /// Group-constant hypothetical direct arguments (slice 66, measured

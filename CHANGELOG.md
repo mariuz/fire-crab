@@ -26,6 +26,17 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — The type of a computed value in a CASE (`qa/serve-real-casetypes.sh`)
+
+- A PRODUCT'S DECIMALS (Fixed): in a stored body, `CASE .. THEN COALESCE(N * N, 0) ELSE 0 END` over a
+  `NUMERIC(9,2)` was cast to two decimals and answered 1.56 for the engine's 1.5625, with no error. A
+  product and a quotient add their scales, and are `INT128` as soon as one side is a `BIGINT`. The rule was
+  shared with the columns of a `UNION`. Found by comparing the stored BLR of 357 computed branches.
+- COMPUTED BRANCHES of `CASE`, `IIF` and `NULLIF` (Added): arithmetic, negation, `ABS`, `MOD`, the length
+  functions, `EXTRACT`, dates and `DECFLOAT`. They were refused in a stored body, so `CASE WHEN EXISTS (..)
+  THEN -ID ELSE ID END` among the items of an `INSERT .. SELECT` was too.
+- Text beside a number in one `CASE` is still refused.
+
 ## 2026-12-20 — Writes in a trigger's and a function's body (`qa/serve-real-trigwrites.sh`)
 
 - A TRIGGER RUNS FROM ITS BLR (Converted) where the source interpreter does not read its body:

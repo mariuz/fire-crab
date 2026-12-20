@@ -259,8 +259,8 @@ tests that met one:
       branch of a MERGE from a select; a select-list subquery of an outer
       derived column alone (`(SELECT B.V FROM RDB$DATABASE)`); a trigger run from its BLR that draws a
       generator or reads a collated column; a trigger
-      that fires itself more than eight levels deep (the engine: 1000, then 54001); `CASE WHEN EXISTS (..)` among
-      the items of an `INSERT .. SELECT`; a subquery
+      that fires itself more than eight levels deep (the engine: 1000, then 54001); text beside a number in one
+      `CASE` (the engine casts to a text wide enough for both); a UNION over computed columns in a view; a subquery
       in RETURNING, and RETURNING on a positioned UPDATE or DELETE; a recursive CTE joined to a table by USING;
       a cursor's column beside an aggregate (`INSERT .. SELECT MAX(ID), C.ID FROM T` under `AS CURSOR C`);
       a subquery inside the expression item of a
