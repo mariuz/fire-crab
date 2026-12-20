@@ -91,6 +91,9 @@ same "a table for the bodies" "create table l (v varchar(60)); commit; select co
 for q in "-d from t union all select s from u" "abs(d) from t union all select id from u" "dt from t union all select s from u" "x * x from u union all select s from t" "n / n from t union all select n from t"; do
     n=$((n + 1)); same "in a body: $q" "delete from l; set term ^; create procedure p$n as declare v varchar(60); begin for select $q into :v do insert into l (v) values (:v); end^ set term ;^ commit; select hex_encode(cast(rdb\$procedure_blr as varchar(4000) character set octets)) h from rdb\$procedures where rdb\$procedure_name = 'P$n'; execute procedure p$n; select * from l order by v; commit;"
 done
+same "a negated double at BIGINT's edge, in a body" "create table edge (d double precision); commit; insert into edge values (-9.2233720368547758e18); commit; set term ^; create procedure e1 returns (v bigint) as begin select mod(d, 2) from edge into :v; suspend; end^ create procedure e2 returns (v double precision) as begin select -d from edge into :v; suspend; end^ create procedure e3 returns (v bigint) as begin v = mod(-9223372036854774784e0, 2); suspend; end^ commit^ select * from e2^ select * from e3^ set term ;^"
+raises "...past it, in a body" 22003 "select * from e1;"
+raises "...past it, in a query" 22003 "select mod(-9223372036854775807e0, 2) from rdb\$database;"
 raises "read-only" 42000 "insert into vu1 values (9);"
 raises "a column list too short" 07002 "create view bad (a) as select id, s from t union all select id, s from u;"
 raises "an expression without a name" 42000 "create view bad as select id + 1 from t union all select id from u;"

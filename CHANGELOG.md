@@ -36,6 +36,7 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   the source interpreter runs the body. v0.5.7 and before have this. Nine shapes of view and six virtual
   relations are compared, in procedures, functions, a trigger and a body that writes.
 - `-D` over a `DOUBLE PRECISION` and an `INT128` cast to a text, in a body run from its BLR (Added).
+- `MOD(D, 2)` over a stored -2^63 in a `DOUBLE PRECISION` raises 22003 (Fixed), as on the engine; it answered 0.
 
 ## 2026-12-20 — A cancel that comes as a call ends (`qa/serve-real-pendingcancel.sh`)
 
