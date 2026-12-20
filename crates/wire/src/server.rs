@@ -18753,28 +18753,64 @@ fn session_now() -> (i32, u32) {
     tz_local_timestamp(d, t, session_zone_id()).unwrap_or((d, t))
 }
 
+thread_local! {
+    /// the instant of the request running: every clock value in it is this
+    /// one (req.h TimeStampCache; a routine takes its caller's), so
+    /// `CURRENT_TIMESTAMP - CURRENT_TIMESTAMP` is 0. Read at the first need,
+    /// forgotten when the next request begins ([bump_exec_epoch]'s place)
+    static REQUEST_CLOCK: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
 /// The UTC instant. Only the WITH TIME ZONE clocks read this directly -
 /// they store UTC halves beside the session zone; every ZONELESS reader
 /// (CURRENT_DATE, LOCALTIME, 'TODAY', 'NOW', a DEFAULT, a TIME dated
 /// today) takes [session_now]. `'TODAY'` read this and was the UTC date:
 /// yesterday, for the hours between local and UTC midnight.
 fn now_date_time() -> (i32, u32) {
-    // A PLAN THAT READ THE CLOCK IS NOT A FUNCTION OF (schema, text):
-    // CURRENT_DATE / LOCALTIME / 'TODAY' fold to literals at prepare, so
-    // a cached plan answered the FIRST prepare's clock for ever - the same
-    // text re-prepared after `SET TIME ZONE` kept the old zone's date and
-    // hour (measured; FC_NO_STMTCACHE=1 answered the new ones). The same
-    // trap [PLAN_READ_ROWS] closes for a folded subquery, closed the same
-    // way; a read at EXECUTE sets it too, harmlessly - it is cleared
-    // before every top-level plan.
-    note_plan_read_rows();
-    let d = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+    note_plan_read_clock();
+    let d = REQUEST_CLOCK.with(|c| c.get()).unwrap_or_else(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        REQUEST_CLOCK.with(|c| c.set(Some(now)));
+        now
+    });
+    clock_parts(d)
+}
+
+/// A request within a request ([REQUEST_CLOCK]): `EXECUTE STATEMENT` reads
+/// the clock anew, and the body goes on at its own instant after it.
+struct OwnClock(Option<std::time::Duration>);
+
+impl OwnClock {
+    fn begin() -> OwnClock {
+        OwnClock(REQUEST_CLOCK.with(|c| c.replace(None)))
+    }
+}
+
+impl Drop for OwnClock {
+    fn drop(&mut self) {
+        REQUEST_CLOCK.with(|c| c.set(self.0));
+    }
+}
+
+fn clock_parts(d: std::time::Duration) -> (i32, u32) {
     let secs = d.as_secs();
     let days = (secs / 86400) as i32 + 40587; // MJD of 1970-01-01
     let units = ((secs % 86400) * 10_000) as u32 + d.subsec_millis() * 10;
     (days, units)
+}
+
+/// The UTC instant of the READING, not of the request: what the special
+/// texts `'NOW'`, `'TODAY'`.. become (cvt.cpp string_to_datetime asks
+/// TimeZoneUtil::getCurrentGmtTimeStamp, not the request).
+fn wall_clock() -> (i32, u32) {
+    note_plan_read_clock();
+    clock_parts(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default())
+}
+
+/// [wall_clock] in the session zone.
+fn wall_clock_session() -> (i32, u32) {
+    let (d, t) = wall_clock();
+    tz_local_timestamp(d, t, session_zone_id()).unwrap_or((d, t))
 }
 
 /// The DEFAULTs an INSERT must apply for the columns its list omits:
@@ -44448,7 +44484,7 @@ fn insert_literal_error(d: &Descriptor, v: &InsVal) -> Option<EvalErr> {
                 && string_to_datetime_why(
                     t,
                     if d.dtype == dtype::SQL_DATE { ExpectTemporal::Date } else { ExpectTemporal::Timestamp },
-                    session_now(),
+                    wall_clock_session(),
                     true,
                 ) == Err(CvtFail::Range) =>
         {
@@ -44470,7 +44506,7 @@ fn insert_literal_error(d: &Descriptor, v: &InsVal) -> Option<EvalErr> {
                 && matches!(t.split_whitespace().collect::<Vec<_>>().as_slice(), [day, time]
                     if day.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'/' | b'.'))
                         && time.bytes().all(|c| c.is_ascii_digit() || matches!(c, b':' | b'.')))
-                && string_to_datetime_why(t, ExpectTemporal::Timestamp, session_now(), true) == Err(CvtFail::Conv) =>
+                && string_to_datetime_why(t, ExpectTemporal::Timestamp, wall_clock_session(), true) == Err(CvtFail::Conv) =>
         {
             conv(t.clone())
         }
@@ -113372,19 +113408,19 @@ fn datediff_impl(
 /// (probed: `DATE 'TODAY'` is the engine's 22018, `DATE '15-JAN-2020'`
 /// and `DATE '7-8'` are dates).
 fn parse_date_lit(s: &str) -> Option<i32> {
-    string_to_datetime(s, ExpectTemporal::Date, session_now(), false).map(|(d, _)| d)
+    string_to_datetime(s, ExpectTemporal::Date, wall_clock_session(), false).map(|(d, _)| d)
 }
 
 /// A TIME literal's text - `hh:mm[:ss[.ffff]]`, no specials.
 fn parse_time_lit(s: &str) -> Option<u32> {
-    string_to_datetime(s, ExpectTemporal::Time, session_now(), false).map(|(_, t)| t)
+    string_to_datetime(s, ExpectTemporal::Time, wall_clock_session(), false).map(|(_, t)| t)
 }
 
 /// A TIMESTAMP literal's text - the WHOLE string through the grammar
 /// (an English month name carries spaces inside the date), a date-only
 /// string at midnight, no specials.
 fn parse_ts_lit(s: &str) -> Option<(i32, u32)> {
-    string_to_datetime(s, ExpectTemporal::Timestamp, session_now(), false)
+    string_to_datetime(s, ExpectTemporal::Timestamp, wall_clock_session(), false)
 }
 
 /// The engine's string COERCION into a temporal - CAST from text, a text
@@ -113392,7 +113428,7 @@ fn parse_ts_lit(s: &str) -> Option<(i32, u32)> {
 /// temporal column: the full grammar WITH the specials (probed:
 /// `WHERE D = 'TODAY'` matches, `INSERT ... VALUES ('now')` stores).
 fn cvt_text_temporal(s: &str, expect: ExpectTemporal) -> Option<(i32, u32)> {
-    string_to_datetime(s, expect, session_now(), true)
+    string_to_datetime(s, expect, wall_clock_session(), true)
 }
 
 /// Split a temporal string's trailing TIME ZONE - the engine's
@@ -113496,7 +113532,7 @@ fn resolve_zone_tail(tail: &str) -> Option<u16> {
 /// a refusal; the offset zones and the UTC family convert exactly.
 fn parse_ts_tz_lit(s: &str) -> Option<(i32, u32, u16)> {
     let (head, tail) = split_zone_tail(s)?;
-    let (d, t) = string_to_datetime(head, ExpectTemporal::Timestamp, session_now(), false)?;
+    let (d, t) = string_to_datetime(head, ExpectTemporal::Timestamp, wall_clock_session(), false)?;
     let zone = resolve_zone_tail(tail)?;
     let (ud, ut) = wall_to_utc_timestamp(d, t, zone)?;
     Some((ud, ut, zone))
@@ -113505,7 +113541,7 @@ fn parse_ts_tz_lit(s: &str) -> Option<(i32, u32, u16)> {
 /// The TIME twin - the wall time converts on its own day circle.
 fn parse_time_tz_lit(s: &str) -> Option<(u32, u16)> {
     let (head, tail) = split_zone_tail(s)?;
-    let t = string_to_datetime(head, ExpectTemporal::Time, session_now(), false)?.1;
+    let t = string_to_datetime(head, ExpectTemporal::Time, wall_clock_session(), false)?.1;
     let zone = resolve_zone_tail(tail)?;
     Some((wall_to_utc_time(t, zone)?, zone))
 }
@@ -113711,10 +113747,10 @@ fn cvt_text_tz(t: &str, k: TKind) -> Option<Value> {
     match k {
         TKind::TimestampTz => {
             if special {
-                let (d, u) = string_to_datetime(t, ExpectTemporal::Timestamp, now_date_time(), true)?;
+                let (d, u) = string_to_datetime(t, ExpectTemporal::Timestamp, wall_clock(), true)?;
                 return Some(Value::TimestampTz(d, u, zone));
             }
-            if let Some((d, u)) = string_to_datetime(t, ExpectTemporal::Timestamp, session_now(), false) {
+            if let Some((d, u)) = string_to_datetime(t, ExpectTemporal::Timestamp, wall_clock_session(), false) {
                 let (ud, ut) = wall_to_utc_timestamp(d, u, zone)?;
                 return Some(Value::TimestampTz(ud, ut, zone));
             }
@@ -113723,8 +113759,8 @@ fn cvt_text_tz(t: &str, k: TKind) -> Option<Value> {
         }
         TKind::TimeTz => {
             let wall = if special {
-                string_to_datetime(t, ExpectTemporal::Time, session_now(), true)?.1
-            } else if let Some((_, u)) = string_to_datetime(t, ExpectTemporal::Time, session_now(), false) {
+                string_to_datetime(t, ExpectTemporal::Time, wall_clock_session(), true)?.1
+            } else if let Some((_, u)) = string_to_datetime(t, ExpectTemporal::Time, wall_clock_session(), false) {
                 u
             } else {
                 let (ut, z) = parse_time_tz_lit(t)?;
@@ -120412,6 +120448,26 @@ thread_local! {
     static PLAN_READ_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// set while planning read the CLOCK: the plan holds that instant, and
+    /// an execution of it later is at another one ([Volatile])
+    static PLAN_READ_CLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// the last answer of [plan_cacheable]: the plan read rows or the clock
+    static PLAN_WAS_VOLATILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A PLAN THAT READ THE CLOCK IS NOT A FUNCTION OF (schema, text):
+/// CURRENT_DATE / LOCALTIME / 'TODAY' fold to literals at prepare, so
+/// a cached plan answered the FIRST prepare's clock for ever - the same
+/// text re-prepared after `SET TIME ZONE` kept the old zone's date and
+/// hour (measured; FC_NO_STMTCACHE=1 answered the new ones). A read at
+/// EXECUTE sets it too, harmlessly - it is cleared before every top-level
+/// plan.
+fn note_plan_read_clock() {
+    note_plan_read_rows();
+    PLAN_READ_CLOCK.with(|f| f.set(true));
+}
+
 /// Planning just read row data - see [PLAN_READ_ROWS].
 fn note_plan_read_rows() {
     PLAN_READ_ROWS.with(|f| f.set(true));
@@ -120429,7 +120485,9 @@ fn took_plan_read_rows() -> bool {
 /// warning - which is the engine's own law, its statement cache serving
 /// a repeated text silently ([take_repeat_warnings]).
 fn plan_cacheable() -> bool {
-    !took_plan_read_rows()
+    let read = took_plan_read_rows();
+    PLAN_WAS_VOLATILE.with(|v| v.set(read));
+    !read
 }
 
 /// Forget whatever the LAST plan read - called immediately before a
@@ -120437,6 +120495,155 @@ fn plan_cacheable() -> bool {
 /// this plan alone.
 fn clear_plan_read_rows() {
     PLAN_READ_ROWS.with(|f| f.set(false));
+    PLAN_READ_CLOCK.with(|f| f.set(false));
+    PLAN_WAS_VOLATILE.with(|f| f.set(false));
+}
+
+/// What a plan read of the database: the image, and the transaction that
+/// looked. Every write, commit and DDL publishes another image.
+struct SeenAt {
+    image: std::sync::Weak<fire_crab_ods::Image>,
+    tx: Option<u32>,
+    nested: Vec<u32>,
+    handle: i32,
+}
+
+impl SeenAt {
+    fn of(db: &Option<Database>) -> Option<SeenAt> {
+        db.as_ref().map(|d| SeenAt {
+            image: std::sync::Arc::downgrade(&d.bytes()),
+            tx: d.tx,
+            nested: d.nested_tx.clone(),
+            handle: d.cur_handle,
+        })
+    }
+    fn still(&self, db: &Option<Database>) -> bool {
+        db.as_ref().is_some_and(|d| {
+            // (the Weak keeps the address from being another image's)
+            std::ptr::eq(self.image.as_ptr(), std::sync::Arc::as_ptr(&d.bytes()))
+                && self.tx == d.tx
+                && self.nested == d.nested_tx
+                && self.handle == d.cur_handle
+        })
+    }
+}
+
+/// A DML statement as its planners take it: the text without its RETURNING
+/// clause, and what was asked of the text as written.
+struct DmlText {
+    kw: String,
+    sql: String,
+    returning: Option<String>,
+    aliased: bool,
+    qualified_builtin: bool,
+    calls_fn: bool,
+}
+
+enum VolatileText {
+    Select { sql: String, calls_fn: bool, lazy: bool },
+    Dml(DmlText),
+}
+
+/// A PREPARED STATEMENT WHOSE PLAN HOLDS WHAT THE PREPARE READ: the clock,
+/// or rows a subquery folded. The engine reads both at each execution; a
+/// plan kept for the handle answered the prepare's for ever - a prepared
+/// `INSERT .. VALUES (CURRENT_TIMESTAMP)` stored one instant in every row,
+/// and `UPDATE .. SET X = (SELECT MAX(..) ..)` the first maximum. Each
+/// execution plans it again, unless it read rows alone and they are the
+/// same ones ([SeenAt]).
+struct Volatile {
+    clock: bool,
+    seen: Option<SeenAt>,
+    text: VolatileText,
+}
+
+impl Volatile {
+    /// The handle's entry after its plan was built, where it needs one.
+    fn after_plan(text: impl FnOnce() -> VolatileText, db: &Option<Database>) -> Option<Volatile> {
+        let read = PLAN_WAS_VOLATILE.with(|v| v.replace(false)) | took_plan_read_rows();
+        let clock = PLAN_READ_CLOCK.with(|c| c.replace(false));
+        read.then(|| Volatile { clock, seen: SeenAt::of(db), text: text() })
+    }
+    fn is_stale(&self, db: &Option<Database>) -> bool {
+        self.clock || !self.seen.as_ref().is_some_and(|s| s.still(db))
+    }
+    /// The plan of this execution, and the calls it gathered.
+    fn replan(&mut self, db: &Option<Database>) -> Result<(std::rc::Rc<Plan>, Option<Vec<FnCall>>), EvalErr> {
+        let out = match &self.text {
+            VolatileText::Select { sql, calls_fn, .. } => {
+                FN_CALLS.with(|l| l.borrow_mut().clear());
+                LEX_USER_FNS.with(|a| a.set(*calls_fn));
+                let p = replan_template(sql, db);
+                LEX_USER_FNS.with(|a| a.set(false));
+                let calls = FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+                Ok((p, calls_fn.then_some(calls)))
+            }
+            VolatileText::Dml(t) => {
+                replan_dml(t, db).map(|(p, calls)| (p, t.calls_fn.then_some(calls)))
+            }
+        };
+        PREPARE_WARNINGS.with(|p| p.borrow_mut().clear());
+        self.seen = SeenAt::of(db);
+        match out {
+            Ok((p, _)) if matches!(&*p, Plan::Refused) => Err(EvalErr::Unsupported),
+            Ok((p, _)) if matches!(&*p, Plan::RefusedEval(_)) => {
+                let Plan::RefusedEval(e) = &*p else { unreachable!() };
+                Err(e.clone())
+            }
+            other => other,
+        }
+    }
+}
+
+fn build_dml(kw: &str, sql: &str, qualified_builtin: bool, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    plan_unmixed(|| match kw {
+        "INSERT" => plan_insert(sql, db),
+        "UPDATE" => plan_upsert(sql, db).or_else(|| plan_update(sql, db)),
+        "MERGE" => plan_merge(sql, db),
+        _ => plan_delete(sql, db),
+    })
+    // K1 (round 12): chunk-new beside not ([chunk_new_mixed]) refuses at
+    // prepare
+    .filter(|(_, d)| {
+        let mixed = chunk_new_mixed(d.iter());
+        if mixed {
+            cap_note("K1 (a chunk-new slot beside a classic one)");
+        }
+        !mixed
+    })
+    .filter(|(_, d)| {
+        let qb = qualified_builtin && has_chunk_new(d.iter());
+        if qb {
+            cap_note("QB (a qualified built-in in a chunk-new statement)");
+        }
+        !qb
+    })
+}
+
+/// A DML statement planned once more for an execution of its handle: its
+/// prepare judged the text, so only what the plan reads can differ.
+fn replan_dml(t: &DmlText, db: &Option<Database>) -> Result<(std::rc::Rc<Plan>, Vec<FnCall>), EvalErr> {
+    PREPARE_REFUSAL.with(|r| *r.borrow_mut() = None);
+    clear_plan_read_rows();
+    FN_CALLS.with(|l| l.borrow_mut().clear());
+    LEX_USER_FNS.with(|a| a.set(t.calls_fn));
+    let built = build_dml(&t.kw, &t.sql, t.qualified_builtin, db);
+    LEX_USER_FNS.with(|a| a.set(false));
+    FN_LEXED.with(|f| f.set(false));
+    let refused = || PREPARE_REFUSAL.with(|r| r.borrow_mut().take()).unwrap_or(EvalErr::Unsupported);
+    let (p, ps) = built.ok_or_else(refused)?;
+    let p = match &t.returning {
+        Some(list) if !matches!(p, Plan::RefusedEval(_) | Plan::InsertRefused(_)) => {
+            let table = dml_table_name(&t.sql).ok_or(EvalErr::Unsupported)?;
+            PREPARE_REFUSAL.with(|r| *r.borrow_mut() = None);
+            wrap_returning(p, ps, list, &table, dml_target_alias(&t.sql).map(|(a, _)| a).as_deref(), t.aliased, db)
+                .ok_or_else(refused)?
+                .0
+        }
+        _ => p,
+    };
+    clear_plan_read_rows();
+    Ok((std::rc::Rc::new(p), FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut()))))
 }
 
 /// The SQL literal a DML value fold splices back in - [value_literal]'s
@@ -139282,6 +139489,8 @@ fn run_dyn_statement(
     db: &mut Option<Database>,
     ctx: &SessionCtx,
 ) -> Result<Option<Vec<Vec<Value>>>, PsqlStop> {
+    // a request of its own, at an instant of its own
+    let _clock = OwnClock::begin();
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!("[srv] psql execute statement: {:?}", sql);
     }
@@ -151342,6 +151551,8 @@ fn after_auth(
     // plan_or_template]): right for the describe and the BLR route,
     // planned again before the interpreter reads it ([replan_template])
     let mut stale_plans: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    // the handles whose plan holds what their prepare read ([Volatile])
+    let mut volatiles: std::collections::HashMap<i32, Volatile> = std::collections::HashMap::new();
     let mut bound_args: Vec<WireParam> = Vec::new();
     let mut last_dml = (0i32, 0i32, 0i32); // (inserted, updated, deleted)
     // The five locals above are the LIVE statement's working set;
@@ -151525,6 +151736,7 @@ fn after_auth(
         // batches keep the execution's memo and lookup tables, so a
         // 700-row cursor rebuilds neither at the 500-row boundary
         if op != OP_FETCH && op != OP_FETCH_SCROLL {
+            REQUEST_CLOCK.with(|c| c.set(None));
             bump_exec_epoch();
         }
         let _subq_db = SubqDbGuard::arm(&database);
@@ -152033,6 +152245,7 @@ fn after_auth(
                 // the NEW one rather than restore the old
                 prepared_plans.remove(&h);
                 stale_plans.remove(&h);
+                volatiles.remove(&h);
                 // a warning the previous prepare posted and never sent
                 // (it failed) must not ride this one's response
                 PREPARE_WARNINGS.with(|p| p.borrow_mut().clear());
@@ -152430,31 +152643,8 @@ fn after_auth(
                     let planned = if let Some(e) = dml_lint.or(dml_missing).or(dml_unresolved) {
                         Some((std::rc::Rc::new(Plan::RefusedEval(e)), std::rc::Rc::new(Vec::new())))
                     } else { timed("plan(dml)", || {
-                        let build = || {
-                            plan_unmixed(|| match kw {
-                                "INSERT" => plan_insert(&dml_sql, &database),
-                                "UPDATE" => plan_upsert(&dml_sql, &database)
-                                    .or_else(|| plan_update(&dml_sql, &database)),
-                                "MERGE" => plan_merge(&dml_sql, &database),
-                                _ => plan_delete(&dml_sql, &database),
-                            })
-                            // K1 (round 12): chunk-new beside not
-                            // ([chunk_new_mixed]) refuses at prepare
-                            .filter(|(_, d)| {
-                                let mixed = chunk_new_mixed(d.iter());
-                                if mixed {
-                                    cap_note("K1 (a chunk-new slot beside a classic one)");
-                                }
-                                !mixed
-                            })
-                            .filter(|(_, d)| {
-                                let qb = qualified_builtin && has_chunk_new(d.iter());
-                                if qb {
-                                    cap_note("QB (a qualified built-in in a chunk-new statement)");
-                                }
-                                !qb
-                            })
-                        };
+                        let build = || build_dml(kw, &dml_sql, qualified_builtin, &database);
+                        clear_plan_read_rows();
                         match database.as_ref() {
                             Some(db) if !dml_calls_fn => db.stmts.plan_if(
                                 gen,
@@ -152470,6 +152660,19 @@ fn after_auth(
                             }),
                         }
                     }) };
+                    if let Some(v) = Volatile::after_plan(
+                        || VolatileText::Dml(DmlText {
+                            kw: kw.to_string(),
+                            sql: dml_sql.clone(),
+                            returning: returning.clone(),
+                            aliased: dml_aliased,
+                            qualified_builtin,
+                            calls_fn: dml_calls_fn,
+                        }),
+                        &database,
+                    ) {
+                        volatiles.insert(cur_stmt, v);
+                    }
                     LEX_USER_FNS.with(|a| a.set(false));
                     // ...and the lexer's mark is this statement's too: left
                     // set, the NEXT prepare's call check read it (a cached
@@ -152634,6 +152837,7 @@ fn after_auth(
                     // A PLAN THAT READ ROWS IS KEPT AS A TEMPLATE where the
                     // BLR route may serve the text ([replan_template])
                     let templ_ok = row_window.is_none() && route_shaped_select(&stmt_sql);
+                    clear_plan_read_rows();
                     let (p, ps, stale) = timed("plan(select)", || match database.as_ref() {
                         Some(db) if !calls_fn => db
                             .stmts
@@ -152655,6 +152859,17 @@ fn after_auth(
                     });
                     if stale {
                         stale_plans.insert(cur_stmt);
+                    }
+                    // (a template handed back is one: its plan read rows)
+                    if stale {
+                        note_plan_read_rows();
+                    }
+                    let lazy = !calls_fn && templ_ok && plan_templatable(&p);
+                    if let Some(v) = Volatile::after_plan(
+                        || VolatileText::Select { sql: stmt_sql.clone(), calls_fn, lazy },
+                        &database,
+                    ) {
+                        volatiles.insert(cur_stmt, v);
                     }
                     SEMANTIC_SCAN_ARMED.with(|a| a.set(false));
                     LEX_USER_FNS.with(|a| a.set(false));
@@ -152797,6 +153012,61 @@ fn after_auth(
                 if std::env::var("FC_SRV_TRACE").is_ok() && !bound_args.is_empty() {
                     eprintln!("[srv] execute params: {:?}", bound_args);
                 }
+                // kicked by a forced shutdown: the engine's vector, no work
+                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
+                    respond_kicked(&mut s, &mut enc, why)?;
+                    continue;
+                }
+                if take_pending_cancel() {
+                    respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
+                    continue;
+                }
+                // a PREPARED transaction takes no more statements
+                // THE STATEMENT RUNS UNDER THE TRANSACTION IT NAMES -
+                // every execute rebinds (dsql.cpp:193), which is how a
+                // client prepares on one and executes on another
+                if !switch_named_tx(&mut database, op_tr, &mut s, &mut enc)? {
+                    continue;
+                }
+                prime_ctx_tx(&mut database, &stmt_sql);
+                // what the answer's object field carries: the
+                // transaction the client named - the OO client reads it
+                // back as its live transaction (client/interface.cpp:3802)
+                let resp_tx = if op_tr != 0 {
+                    op_tr
+                } else {
+                    database.as_ref().map_or(0, |d| d.cur_handle)
+                };
+                if database.as_ref().is_some_and(|d| d.prepared) {
+                    respond_error(&mut s, &mut enc, GDS_REQ_NO_TRANS)?;
+                    continue;
+                }
+                // what the prepare read is not what this execution reads
+                // ([Volatile])
+                if let Some(v) = volatiles.get_mut(&cur_stmt) {
+                    if !v.is_stale(&database) {
+                    } else if matches!(v.text, VolatileText::Select { lazy: true, .. }) {
+                        // the BLR route reads the data itself; where it
+                        // declines, the plan is built again there
+                        stale_plans.insert(cur_stmt);
+                    } else {
+                        match v.replan(&database) {
+                            Ok((p, calls)) => {
+                                plan = p;
+                                prepared_plans.insert(cur_stmt, plan.clone());
+                                stale_plans.remove(&cur_stmt);
+                                if let Some(c) = calls {
+                                    fn_calls = std::rc::Rc::new(c);
+                                }
+                            }
+                            Err(e) => {
+                                last_dml = (0, 0, 0);
+                                respond_eval_error(&mut s, &mut enc, &e)?;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 // A ROW WINDOW COUNTED BY `?`: its counts come off the
                 // message here, the window is computed (a bad count raises
                 // now, at open - [RowWindow::window]) and the rest of the
@@ -152833,35 +153103,6 @@ fn after_auth(
                     if let Some(p) = bind_plan_params(&plan, &bound_args) {
                         plan = std::rc::Rc::new(p);
                     }
-                }
-                // kicked by a forced shutdown: the engine's vector, no work
-                if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
-                    respond_kicked(&mut s, &mut enc, why)?;
-                    continue;
-                }
-                if take_pending_cancel() {
-                    respond_eval_error(&mut s, &mut enc, &EvalErr::Cancelled)?;
-                    continue;
-                }
-                // a PREPARED transaction takes no more statements
-                // THE STATEMENT RUNS UNDER THE TRANSACTION IT NAMES -
-                // every execute rebinds (dsql.cpp:193), which is how a
-                // client prepares on one and executes on another
-                if !switch_named_tx(&mut database, op_tr, &mut s, &mut enc)? {
-                    continue;
-                }
-                prime_ctx_tx(&mut database, &stmt_sql);
-                // what the answer's object field carries: the
-                // transaction the client named - the OO client reads it
-                // back as its live transaction (client/interface.cpp:3802)
-                let resp_tx = if op_tr != 0 {
-                    op_tr
-                } else {
-                    database.as_ref().map_or(0, |d| d.cur_handle)
-                };
-                if database.as_ref().is_some_and(|d| d.prepared) {
-                    respond_error(&mut s, &mut enc, GDS_REQ_NO_TRANS)?;
-                    continue;
                 }
                 // the client must supply exactly the parameters the
                 // describe announced - fewer or more is an error, not a
@@ -154164,7 +154405,20 @@ fn after_auth(
                         break;
                     }
                     // K2 (round 12): a batch message is an execute too
+                    // ...at an instant of its own, over the rows there are
+                    // by now ([Volatile])
+                    let mut again = None;
+                    if let Some(v) = volatiles.get_mut(&cur_stmt) {
+                        REQUEST_CLOCK.with(|c| c.set(None));
+                        if v.is_stale(&database) {
+                            match v.replan(&database) {
+                                Ok((p, _)) => plan = p,
+                                Err(e) => again = Some(e),
+                            }
+                        }
+                    }
                     let res = match chunk_new_text_off_grammar(&stmt_params, args) {
+                        _ if again.is_some() => Err(ExecErr::Eval(again.unwrap_or(EvalErr::Unsupported))),
                         Some(t) => Err(ExecErr::Eval(EvalErr::ConversionError(Some(t)))),
                         None => timed("batch execute", || execute_dml(&*plan, &mut database, args, &ctx)),
                     };
@@ -154979,6 +155233,7 @@ fn after_auth(
                     stmts.remove(&h);
                     prepared_plans.remove(&h);
                     stale_plans.remove(&h);
+                    volatiles.remove(&h);
                     if h == cur_stmt {
                         stmt_sql.clear();
                         plan = std::rc::Rc::new(Plan::Scalar(ScalarVal::Fixed(Some(FIXED_ANSWER)), "CONSTANT".to_string(), None, ScalarTy::int64()));
@@ -156482,6 +156737,28 @@ fn after_auth(
                 if database.as_ref().is_some_and(|d| d.prepared) {
                     respond_error(&mut s, &mut enc, GDS_REQ_NO_TRANS)?;
                     continue;
+                }
+                // what the prepare read is not what this execution reads
+                // ([Volatile])
+                if let Some(v) = volatiles.get_mut(&cur_stmt) {
+                    if !v.is_stale(&database) {
+                    } else {
+                        match v.replan(&database) {
+                            Ok((p, calls)) => {
+                                plan = p;
+                                prepared_plans.insert(cur_stmt, plan.clone());
+                                stale_plans.remove(&cur_stmt);
+                                if let Some(c) = calls {
+                                    fn_calls = std::rc::Rc::new(c);
+                                }
+                            }
+                            Err(e) => {
+                                last_dml = (0, 0, 0);
+                                respond_eval_error(&mut s, &mut enc, &e)?;
+                                continue;
+                            }
+                        }
+                    }
                 }
                 // K2 (round 12), as on op_execute: a text off the
                 // canonical grammar into a chunk-new numeric slot raises

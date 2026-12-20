@@ -28,6 +28,20 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — Prepared once, executed again (`qa/serve-real-preparedagain.sh`)
+
+- A FROZEN CLOCK (Fixed): a statement prepared once and executed many times used the time of the PREPARE in each
+  execution, with no error: `INSERT .. VALUES (CURRENT_TIMESTAMP)` stored one instant in every row, and an
+  `UPDATE`, a view or a `WHERE` the same. So did a folded subquery in a write: `UPDATE .. SET X = (SELECT MAX(..)
+  ..)` stored the first maximum. v0.5.8 and before have this. Such a plan is built again for each execution,
+  unless it read rows alone and nothing has changed. Each message of a batch is an execution too.
+
+## 2026-12-20 — One request, one instant (`qa/serve-real-requestclock.sh`)
+
+- `CURRENT_TIMESTAMP` and its kin are one instant within a statement and the routines it calls (Fixed), as on
+  the engine; two of them could differ by a millisecond or more. `CAST('now' AS ..)` is the clock itself, and
+  `EXECUTE STATEMENT` a request with an instant of its own. Found by the `tzarith` gate.
+
 ## v0.5.8 — 2026-12-20
 
 Views over a UNION, and a wrong answer from stored bodies that read a view. The full sweep: 630 gates,
