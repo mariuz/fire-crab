@@ -22,7 +22,8 @@ v0.5.8 (2026-12-20) views over a UNION, views read by stored bodies,
 v0.5.9 (2026-12-20) prepared statements read the clock at each execution,
 v0.5.10 (2026-12-20) the clock in stored bodies, parameters with a time zone,
 v0.5.11 (2026-12-20) aggregates of expressions inside larger ones, the clock as an argument,
-v0.5.12 (2026-12-20) RAND() and GEN_UUID() over a table, expressions over a derived table's aggregates. The full per-increment record is the git
+v0.5.12 (2026-12-20) RAND() and GEN_UUID() over a table, expressions over a derived table's aggregates,
+v0.5.13 (2026-12-20) triggers and stored functions, transaction triggers for statements. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -31,6 +32,12 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.13 — 2026-12-20
+
+Triggers and stored functions; three wrong answers about triggers fixed. The full sweep: 636 gates, 30,687
+checks the same as the engine.One gate had news: `trigloop` read its log table without an ORDER BY after a DELETE, and the engine reused freed
+space in another order under load; it was clean twice in a row run alone. The upstream suite: 1094 of 2893.
 
 ## 2026-12-20 — triggers and stored functions (`qa/serve-real-trigfn.sh`)
 

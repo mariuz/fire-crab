@@ -495,6 +495,7 @@ tests.bugs.core_6089_test::test_1
 tests.bugs.core_6090_test::test_1
 tests.bugs.core_6137_test::test_1
 tests.bugs.core_6138_test::test_1
+tests.bugs.core_6144_test::test_1
 tests.bugs.core_6145_test::test_1
 tests.bugs.core_6171_test::test_1
 tests.bugs.core_6181_test::test_1
@@ -544,6 +545,7 @@ tests.bugs.gh_0731_test::test_1
 tests.bugs.gh_2292_test::test_1
 tests.bugs.gh_3886_test::test_1
 tests.bugs.gh_4723_all_nulls_test::test_1
+tests.bugs.gh_4723_incompressible_test::test_1
 tests.bugs.gh_5082_test::test_1
 tests.bugs.gh_5173_test::test_1
 tests.bugs.gh_5749_test::test_1
@@ -1095,6 +1097,7 @@ tests.functional.tabloid.test_pg_14421::test_1
 tests.functional.tabloid.test_snd_7795_20120706_1249::test_1
 tests.functional.trigger.database.test_connect_01::test_1
 tests.functional.trigger.database.test_connect_03::test_1
+tests.functional.trigger.database.test_transaction_start_multiple_with_normal_finish::test_1
 tests.functional.util.test_gfix_read_only_error::test_1
 tests.functional.view.create.test_01::test_1
 tests.functional.view.create.test_02::test_1
