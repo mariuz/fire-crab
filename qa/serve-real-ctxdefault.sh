@@ -70,14 +70,14 @@ e=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SETUP" 2>&1 | nor
 c=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SETUP" 2>&1 | norm)
 check "all seven context-default routines build on both" "$c" "$e"
 
-cat > "$D/cat.sql" <<'SQL'
+cat > "$D/ctxdefault-cat.sql" <<'SQL'
 SET LIST ON;
 SELECT RDB$FUNCTION_NAME||'.'||RDB$ARGUMENT_NAME N, CAST(RDB$DEFAULT_SOURCE AS VARCHAR(22)) S
 FROM RDB$FUNCTION_ARGUMENTS WHERE RDB$DEFAULT_SOURCE IS NOT NULL ORDER BY 1;
 SELECT RDB$PROCEDURE_NAME||'.'||RDB$PARAMETER_NAME N, CAST(RDB$DEFAULT_SOURCE AS VARCHAR(22)) S
 FROM RDB$PROCEDURE_PARAMETERS WHERE RDB$DEFAULT_SOURCE IS NOT NULL ORDER BY 1;
 SQL
-catof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/cat.sql" 2>&1 | norm; }
+catof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/ctxdefault-cat.sql" 2>&1 | norm; }
 check "the catalog default source matches (all seven)" \
     "$(catof "127.0.0.1/$PORT:$A")" "$(catof "127.0.0.1/$REAL:$B")"
 

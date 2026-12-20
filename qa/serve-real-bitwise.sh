@@ -55,7 +55,7 @@ COMMIT;'
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SET" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SET" >/dev/null 2>&1
 
-cat > "$D/v.sql" <<'SQL'
+cat > "$D/bitwise-v.sql" <<'SQL'
 SET LIST ON;
 SELECT BIN_AND(12,10) A, BIN_OR(12,10) O, BIN_XOR(12,10) X, BIN_NOT(0) N FROM RDB$DATABASE;
 SELECT BIN_SHL(1,4) SL, BIN_SHR(256,3) SR, BIN_SHR(-8,1) SRN FROM RDB$DATABASE;
@@ -63,25 +63,25 @@ SELECT BIN_AND(15,12,10) VARIADIC, BIN_AND(5000000000,3) BIG FROM RDB$DATABASE;
 SELECT BIN_AND(-1,255) NEG, BIN_XOR(BIN_AND(12,10),BIN_OR(1,2)) NESTED FROM RDB$DATABASE;
 SELECT BIN_OR(NULL,5) NUL FROM RDB$DATABASE;
 SQL
-vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/v.sql" 2>&1 | norm; }
+vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/bitwise-v.sql" 2>&1 | norm; }
 check "bitwise values (literals, variadic, bigint, negative, nested, NULL)" \
     "$(vof "127.0.0.1/$PORT:$A")" "$(vof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/c.sql" <<'SQL'
+cat > "$D/bitwise-c.sql" <<'SQL'
 SET LIST ON;
 SELECT ID, BIN_AND(I,6) A, BIN_OR(I,1) O, BIN_NOT(I) N, BIN_SHL(BG,1) SL FROM T ORDER BY ID;
 SELECT ID FROM T WHERE BIN_AND(I,4)=4 ORDER BY ID;
 SQL
-cof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/c.sql" 2>&1 | norm; }
+cof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/bitwise-c.sql" 2>&1 | norm; }
 check "bitwise over columns (with a NULL row) and in a WHERE predicate" \
     "$(cof "127.0.0.1/$PORT:$A")" "$(cof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/d.sql" <<'SQL'
+cat > "$D/bitwise-d.sql" <<'SQL'
 SET SQLDA_DISPLAY ON;
 SELECT BIN_AND(12,10), BIN_SHL(1,4), BIN_NOT(5), BIN_AND(5000000000,3) FROM RDB$DATABASE;
 SELECT BIN_AND(S,I), BIN_AND(I,BG), BIN_NOT(S), BIN_SHR(I,1) FROM T;
 SQL
-dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/d.sql" 2>&1 | grep -iE "sqltype" | norm; }
+dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/bitwise-d.sql" 2>&1 | grep -iE "sqltype" | norm; }
 check "the describe (INTEGER vs BIGINT) matches - literals and columns" \
     "$(dof "127.0.0.1/$PORT:$A")" "$(dof "127.0.0.1/$REAL:$B")"
 
@@ -89,12 +89,12 @@ check "the describe (INTEGER vs BIGINT) matches - literals and columns" \
 # arithmetic) makes the result INT128 - the fold and the shifts keep the
 # full 128-bit magnitude, and the describe announces INT128 (len 16), not
 # a truncated BIGINT.
-cat > "$D/w.sql" <<'SQL'
+cat > "$D/bitwise-w.sql" <<'SQL'
 SET LIST ON;
 SELECT BIN_AND(9999999999999999999, 1) A, BIN_AND(10000000000000000000, 15) Z FROM RDB$DATABASE;
 SELECT BIN_OR(4000000000 * 3, 1) O, BIN_SHL(9999999999999999999, 1) SL, BIN_SHR(20000000000000000000, 1) SR FROM RDB$DATABASE;
 SQL
-wof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/w.sql" 2>&1 | norm; }
+wof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/bitwise-w.sql" 2>&1 | norm; }
 check "INT128 widening: wide operands keep full magnitude (fold + shift)" \
     "$(wof "127.0.0.1/$PORT:$A")" "$(wof "127.0.0.1/$REAL:$B")"
 cat > "$D/wd.sql" <<'SQL'

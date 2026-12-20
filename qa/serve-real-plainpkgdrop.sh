@@ -77,19 +77,19 @@ COMMIT;
 SQL
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$DROPS" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$DROPS" >/dev/null 2>&1
-cat > "$D/q2.sql" <<'SQL'
+cat > "$D/plainpkgdrop-q2.sql" <<'SQL'
 SET LIST ON;
 SELECT PF.F(3) M FROM RDB$DATABASE;
 SELECT R FROM PP.PR(3);
 SQL
-survive() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/q2.sql" 2>&1 | norm; }
+survive() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/plainpkgdrop-q2.sql" 2>&1 | norm; }
 check "after DROP of the plain routines, the packaged members survive" \
     "$(survive "127.0.0.1/$PORT:$A")" "$(survive "127.0.0.1/$REAL:$B")"
 
 # the ENGINE reads fc's file with the packaged members intact
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
-efile=$("$ISQL" -q -user "$U" -pas "$P" "$B" -i "$D/q2.sql" 2>&1 | norm)
-cfile=$("$ISQL" -q -user "$U" -pas "$P" "$A" -i "$D/q2.sql" 2>&1 | norm)
+efile=$("$ISQL" -q -user "$U" -pas "$P" "$B" -i "$D/plainpkgdrop-q2.sql" 2>&1 | norm)
+cfile=$("$ISQL" -q -user "$U" -pas "$P" "$A" -i "$D/plainpkgdrop-q2.sql" 2>&1 | norm)
 check "the ENGINE reads fc's file with the packaged members intact" "$cfile" "$efile"
 ran=$((ran + 1))
 if echo "$cfile" | grep -q "M 300"; then echo "OK   PF.F(3)=300 survived the plain DROP via fc's file"; else

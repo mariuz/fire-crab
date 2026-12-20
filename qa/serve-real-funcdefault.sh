@@ -57,13 +57,13 @@ e=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SETUP" 2>&1 | nor
 c=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SETUP" 2>&1 | norm)
 check "the defaulted functions build on both" "$c" "$e"
 
-cat > "$D/src.sql" <<'SQL'
+cat > "$D/funcdefault-src.sql" <<'SQL'
 SET LIST ON;
 SELECT RDB$FUNCTION_NAME F, CAST(RDB$DEFAULT_SOURCE AS VARCHAR(15)) S
 FROM RDB$FUNCTION_ARGUMENTS WHERE RDB$DEFAULT_SOURCE IS NOT NULL
 AND RDB$FUNCTION_NAME IN ('FA','FB','FS','F2') ORDER BY 1, RDB$ARGUMENT_POSITION;
 SQL
-srcs() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/src.sql" 2>&1 | norm; }
+srcs() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/funcdefault-src.sql" 2>&1 | norm; }
 check "RDB\$FUNCTION_ARGUMENTS default source (DEFAULT / = / string)" \
     "$(srcs "127.0.0.1/$PORT:$A")" "$(srcs "127.0.0.1/$REAL:$B")"
 

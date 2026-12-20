@@ -72,26 +72,26 @@ COMMIT;
 SQL
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$CLR" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$CLR" >/dev/null 2>&1
-cat > "$D/q2.sql" <<'SQL'
+cat > "$D/commentroutine-q2.sql" <<'SQL'
 SET LIST ON;
 SELECT COALESCE(CAST(RDB$DESCRIPTION AS VARCHAR(60)), '<null>') D FROM RDB$PROCEDURES WHERE RDB$PROCEDURE_NAME='P';
 SELECT CAST(RDB$DESCRIPTION AS VARCHAR(60)) D FROM RDB$FUNCTIONS WHERE RDB$FUNCTION_NAME='F';
 SQL
-rd2() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/q2.sql" 2>&1 | norm; }
+rd2() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/commentroutine-q2.sql" 2>&1 | norm; }
 check "IS NULL clears the procedure comment; function keeps its own" \
     "$(rd2 "127.0.0.1/$PORT:$A")" "$(rd2 "127.0.0.1/$REAL:$B")"
 
 # the ENGINE reads fc's file, and a gbak round-trip preserves the function comment
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
-efile=$("$ISQL" -q -user "$U" -pas "$P" "$B" -i "$D/q2.sql" 2>&1 | norm)
-cfile=$("$ISQL" -q -user "$U" -pas "$P" "$A" -i "$D/q2.sql" 2>&1 | norm)
+efile=$("$ISQL" -q -user "$U" -pas "$P" "$B" -i "$D/commentroutine-q2.sql" 2>&1 | norm)
+cfile=$("$ISQL" -q -user "$U" -pas "$P" "$A" -i "$D/commentroutine-q2.sql" 2>&1 | norm)
 check "the ENGINE reads the descriptions from fc's file" "$cfile" "$efile"
 
 "$GBAK" -b -user "$U" -pas "$P" "$A" "$D/cmtrt.fbk" >/dev/null 2>&1
 rm -f "$D/cmtrt-r.fdb"
 "$GBAK" -c -user "$U" -pas "$P" "$D/cmtrt.fbk" "$D/cmtrt-r.fdb" >/dev/null 2>&1
 ran=$((ran + 1))
-rr=$("$ISQL" -q -user "$U" -pas "$P" "$D/cmtrt-r.fdb" -i "$D/q2.sql" 2>&1 | norm)
+rr=$("$ISQL" -q -user "$U" -pas "$P" "$D/cmtrt-r.fdb" -i "$D/commentroutine-q2.sql" 2>&1 | norm)
 if echo "$rr" | grep -q "a scalar function"; then echo "OK   the function comment survives a gbak round-trip"; else
     echo "DIFF gbak lost the comment: [$rr]"; fail=1; fi
 

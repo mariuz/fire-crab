@@ -66,13 +66,13 @@ COMMIT;'
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SET" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SET" >/dev/null 2>&1
 
-cat > "$D/v.sql" <<'SQL'
+cat > "$D/statagg2-v.sql" <<'SQL'
 SET LIST ON;
 SELECT CORR(Y,X) A, COVAR_POP(Y,X) B, COVAR_SAMP(Y,X) C, REGR_COUNT(Y,X) D FROM T;
 SELECT REGR_SLOPE(Y,X) A, REGR_INTERCEPT(Y,X) B, REGR_R2(Y,X) C, REGR_AVGX(Y,X) D, REGR_AVGY(Y,X) E FROM T;
 SELECT REGR_SXX(Y,X) A, REGR_SYY(Y,X) B, REGR_SXY(Y,X) C FROM T;
 SQL
-vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/v.sql" 2>&1 | norm; }
+vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/statagg2-v.sql" 2>&1 | norm; }
 check "the twelve values over DOUBLE columns (a NULL-Y row dropped)" \
     "$(vof "127.0.0.1/$PORT:$A")" "$(vof "127.0.0.1/$REAL:$B")"
 
@@ -106,20 +106,20 @@ mmof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/statagg2-mm.sql" 2>&1 | nor
 check "scaled-NUMERIC conversion (raw/100) and fused REGR_INTERCEPT, last-bit" \
     "$(mmof "127.0.0.1/$PORT:$A")" "$(mmof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/g.sql" <<'SQL'
+cat > "$D/statagg2-g.sql" <<'SQL'
 SET LIST ON;
 SELECT G, CORR(Y,X) C, REGR_SLOPE(Y,X) S, REGR_INTERCEPT(Y,X) B, REGR_COUNT(Y,X) N FROM T GROUP BY G ORDER BY G;
 SQL
-gof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/g.sql" 2>&1 | norm; }
+gof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/statagg2-g.sql" 2>&1 | norm; }
 check "GROUP BY (a NULL-operand row and a single-row group G=3)" \
     "$(gof "127.0.0.1/$PORT:$A")" "$(gof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/f.sql" <<'SQL'
+cat > "$D/statagg2-f.sql" <<'SQL'
 SET LIST ON;
 SELECT CORR(Y,X) FILTER (WHERE G=1) A, REGR_COUNT(Y,X) FILTER (WHERE G=1) B,
        REGR_SLOPE(N,I) FILTER (WHERE G IN (1,2)) C FROM T;
 SQL
-fof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/f.sql" 2>&1 | norm; }
+fof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/statagg2-f.sql" 2>&1 | norm; }
 check "the FILTER (WHERE ...) form drops a non-matching row from both args" \
     "$(fof "127.0.0.1/$PORT:$A")" "$(fof "127.0.0.1/$REAL:$B")"
 
@@ -131,12 +131,12 @@ eof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/e.sql" 2>&1 | norm; }
 check "an empty set (a NULL result on a not-nullable column, REGR_COUNT 0)" \
     "$(eof "127.0.0.1/$PORT:$A")" "$(eof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/d.sql" <<'SQL'
+cat > "$D/statagg2-d.sql" <<'SQL'
 SET SQLDA_DISPLAY ON;
 SELECT CORR(Y,X), COVAR_POP(Y,X), COVAR_SAMP(Y,X), REGR_COUNT(Y,X), REGR_SLOPE(Y,X) FROM T;
 SELECT REGR_R2(Y,X), REGR_AVGX(Y,X), REGR_SXX(Y,X) FROM T;
 SQL
-dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/d.sql" 2>&1 | grep -iE "sqltype" | norm; }
+dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/statagg2-d.sql" 2>&1 | grep -iE "sqltype" | norm; }
 check "the describe (DOUBLE / BIGINT, NOT nullable) matches" \
     "$(dof "127.0.0.1/$PORT:$A")" "$(dof "127.0.0.1/$REAL:$B")"
 

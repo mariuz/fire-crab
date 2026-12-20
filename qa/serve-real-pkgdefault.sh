@@ -69,14 +69,14 @@ e=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SETUP" 2>&1 | nor
 c=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SETUP" 2>&1 | norm)
 check "the header-defaulted package (fn + proc) builds on both" "$c" "$e"
 
-cat > "$D/cat.sql" <<'SQL'
+cat > "$D/pkgdefault-cat.sql" <<'SQL'
 SET LIST ON;
 SELECT RDB$FUNCTION_NAME||'.'||RDB$ARGUMENT_NAME NM, CAST(RDB$DEFAULT_SOURCE AS VARCHAR(12)) S
 FROM RDB$FUNCTION_ARGUMENTS WHERE RDB$PACKAGE_NAME='PK' AND RDB$DEFAULT_SOURCE IS NOT NULL ORDER BY 1;
 SELECT RDB$PROCEDURE_NAME||'.'||RDB$PARAMETER_NAME NM, CAST(RDB$DEFAULT_SOURCE AS VARCHAR(12)) S
 FROM RDB$PROCEDURE_PARAMETERS WHERE RDB$PACKAGE_NAME='PK' AND RDB$DEFAULT_SOURCE IS NOT NULL ORDER BY 1;
 SQL
-catof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/cat.sql" 2>&1 | norm; }
+catof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/pkgdefault-cat.sql" 2>&1 | norm; }
 check "the header defaults survive the body create (fn + proc catalogs)" \
     "$(catof "127.0.0.1/$PORT:$A")" "$(catof "127.0.0.1/$REAL:$B")"
 

@@ -60,7 +60,7 @@ e=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SETUP" 2>&1 | nor
 c=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SETUP" 2>&1 | norm)
 check "the WHILE-bodied routines build on both" "$c" "$e"
 
-cat > "$D/w.sql" <<'SQL'
+cat > "$D/psqlwhile-w.sql" <<'SQL'
 SET LIST ON;
 SELECT FNSUM(4) R FROM RDB$DATABASE;
 SELECT FNSUM(0) R FROM RDB$DATABASE;
@@ -69,18 +69,18 @@ SELECT FNEST(3) R FROM RDB$DATABASE;
 SELECT FNEST(1) R FROM RDB$DATABASE;
 SELECT PK.SUMD(4) R FROM RDB$DATABASE;
 SQL
-rows_of() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/w.sql" 2>&1 | norm; }
+rows_of() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/psqlwhile-w.sql" 2>&1 | norm; }
 check "WHILE+NUMERIC / WHILE+CONTINUE / nested+labelled-LEAVE / WHILE+function-call" \
     "$(rows_of "127.0.0.1/$PORT:$A")" "$(rows_of "127.0.0.1/$REAL:$B")"
 
 # the ENGINE runs fc's stored WHILE BLR
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
-cat > "$D/w.sql" <<'SQL'
+cat > "$D/psqlwhile-w.sql" <<'SQL'
 SET LIST ON;
 SELECT FNSUM(6) R, FNCONT(6) R2, PK.SUMD(5) R3 FROM RDB$DATABASE;
 SQL
-efile=$("$ISQL" -q -user "$U" -pas "$P" "$B" -i "$D/w.sql" 2>&1 | norm)
-cfile=$("$ISQL" -q -user "$U" -pas "$P" "$A" -i "$D/w.sql" 2>&1 | norm)
+efile=$("$ISQL" -q -user "$U" -pas "$P" "$B" -i "$D/psqlwhile-w.sql" 2>&1 | norm)
+cfile=$("$ISQL" -q -user "$U" -pas "$P" "$A" -i "$D/psqlwhile-w.sql" 2>&1 | norm)
 check "the ENGINE runs fc's stored WHILE BLR" "$cfile" "$efile"
 ran=$((ran + 1))
 if echo "$cfile" | grep -q "R3 30"; then echo "OK   SUMD(5)=30 (WHILE+call) via fc's stored BLR"; else

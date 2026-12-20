@@ -62,13 +62,13 @@ e=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SETUP" 2>&1 | nor
 c=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SETUP" 2>&1 | norm)
 check "the defaulted procedures build on both" "$c" "$e"
 
-cat > "$D/src.sql" <<'SQL'
+cat > "$D/procdefault-src.sql" <<'SQL'
 SET LIST ON;
 SELECT RDB$PROCEDURE_NAME PR, CAST(RDB$DEFAULT_SOURCE AS VARCHAR(20)) SRC
 FROM RDB$PROCEDURE_PARAMETERS WHERE RDB$DEFAULT_SOURCE IS NOT NULL
 AND RDB$PROCEDURE_NAME IN ('PA','PB','PS','PN','P2') ORDER BY 1, RDB$PARAMETER_NUMBER;
 SQL
-srcs() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/src.sql" 2>&1 | norm; }
+srcs() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/procdefault-src.sql" 2>&1 | norm; }
 check "RDB\$DEFAULT_SOURCE stored verbatim (DEFAULT / = / string / negative)" \
     "$(srcs "127.0.0.1/$PORT:$A")" "$(srcs "127.0.0.1/$REAL:$B")"
 

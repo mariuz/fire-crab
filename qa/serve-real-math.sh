@@ -75,32 +75,32 @@ COMMIT;'
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SET" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SET" >/dev/null 2>&1
 
-cat > "$D/v.sql" <<'SQL'
+cat > "$D/math-v.sql" <<'SQL'
 SET LIST ON;
 SELECT SQRT(2) A, POWER(2,10) B, EXP(1) C, LN(10) D, LOG10(1000) E, LOG(2,8) F, PI() G FROM RDB$DATABASE;
 SELECT SIN(1) A, COS(1) B, TAN(1) C, COT(1) D, ATAN(1) E, ATAN2(1,1) F FROM RDB$DATABASE;
 SELECT ASIN(0.5) A, ACOS(0.5) B, SINH(1) C, COSH(1) D, TANH(1) E FROM RDB$DATABASE;
 SELECT SQRT(2)+POWER(2,3) A, LN(EXP(5)) B, POWER(SIN(1),2)+POWER(COS(1),2) C FROM RDB$DATABASE;
 SQL
-vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/v.sql" 2>&1 | norm; }
+vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/math-v.sql" 2>&1 | norm; }
 check "transcendental values (literals, nested, PI)" \
     "$(vof "127.0.0.1/$PORT:$A")" "$(vof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/c.sql" <<'SQL'
+cat > "$D/math-c.sql" <<'SQL'
 SET LIST ON;
 SELECT ID, SQRT(N) A, POWER(D,2) B, LN(N) C, SIN(D) E FROM T ORDER BY ID;
 SELECT ID FROM T WHERE SQRT(N) > 1 ORDER BY ID;
 SQL
-cof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/c.sql" 2>&1 | norm; }
+cof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/math-c.sql" 2>&1 | norm; }
 check "over INTEGER/NUMERIC/DOUBLE columns (with a NULL row) and in WHERE" \
     "$(cof "127.0.0.1/$PORT:$A")" "$(cof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/d.sql" <<'SQL'
+cat > "$D/math-d.sql" <<'SQL'
 SET SQLDA_DISPLAY ON;
 SELECT SQRT(2), POWER(2,10), PI(), SIN(1), LOG(2,8), ATAN2(1,1) FROM RDB$DATABASE;
 SELECT SQRT(N), EXP(D), LN(ID) FROM T;
 SQL
-dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/d.sql" 2>&1 | grep -iE "sqltype" | norm; }
+dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/math-d.sql" 2>&1 | grep -iE "sqltype" | norm; }
 check "the describe is DOUBLE (sqltype 480, len 8) everywhere" \
     "$(dof "127.0.0.1/$PORT:$A")" "$(dof "127.0.0.1/$REAL:$B")"
 
@@ -161,11 +161,11 @@ INSERT INTO F VALUES (5, 100, 100);
 COMMIT;'
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SETF" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SETF" >/dev/null 2>&1
-cat > "$D/f.sql" <<'SQL'
+cat > "$D/math-f.sql" <<'SQL'
 SET LIST ON;
 SELECT ID, D, R FROM F ORDER BY ID;
 SQL
-fof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/f.sql" 2>&1 | norm; }
+fof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/math-f.sql" 2>&1 | norm; }
 check "fractional literals round-trip into DOUBLE / FLOAT columns" \
     "$(fof "127.0.0.1/$PORT:$A")" "$(fof "127.0.0.1/$REAL:$B")"
 

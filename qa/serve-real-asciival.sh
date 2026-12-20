@@ -91,20 +91,20 @@ COMMIT;"
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SET" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SET" >/dev/null 2>&1
 
-cat > "$D/v.sql" <<'SQL'
+cat > "$D/asciival-v.sql" <<'SQL'
 SET LIST ON;
 SELECT ASCII_VAL('A') A, ASCII_VAL('abc') B, ASCII_VAL('0') C, ASCII_VAL('') E, ASCII_VAL(' ') SP FROM RDB$DATABASE;
 SELECT COALESCE(ASCII_VAL(C), -1) V FROM T ORDER BY C;
 SQL
-vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/v.sql" 2>&1 | norm; }
+vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/asciival-v.sql" 2>&1 | norm; }
 check "ASCII_VAL values (letters, digit, space, empty, columns)" \
     "$(vof "127.0.0.1/$PORT:$A")" "$(vof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/d.sql" <<'SQL'
+cat > "$D/asciival-d.sql" <<'SQL'
 SET SQLDA_DISPLAY ON;
 SELECT ASCII_VAL('A'), ASCII_VAL(C) FROM T ROWS 1;
 SQL
-dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/d.sql" 2>&1 | grep -iE "sqltype" | norm; }
+dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/asciival-d.sql" 2>&1 | grep -iE "sqltype" | norm; }
 check "the describe - SMALLINT" \
     "$(dof "127.0.0.1/$PORT:$A")" "$(dof "127.0.0.1/$REAL:$B")"
 

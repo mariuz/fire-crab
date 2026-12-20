@@ -67,18 +67,18 @@ COMMIT;'
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SET" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SET" >/dev/null 2>&1
 
-cat > "$D/v.sql" <<'SQL'
+cat > "$D/percentile-v.sql" <<'SQL'
 SET LIST ON;
 SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY V) A, PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY V) B FROM T;
 SELECT PERCENTILE_CONT(0) WITHIN GROUP (ORDER BY V) A, PERCENTILE_CONT(1) WITHIN GROUP (ORDER BY V) B, PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY V) C, PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY V) D FROM T;
 SELECT PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY V) A, PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY V) B, PERCENTILE_DISC(0.51) WITHIN GROUP (ORDER BY V) C, PERCENTILE_DISC(1) WITHIN GROUP (ORDER BY V) D FROM T;
 SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY N) A, PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY N) B FROM T;
 SQL
-vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/v.sql" 2>&1 | norm; }
+vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/percentile-v.sql" 2>&1 | norm; }
 check "CONT / DISC values over INTEGER and NUMERIC (a NULL row dropped)" \
     "$(vof "127.0.0.1/$PORT:$A")" "$(vof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/g.sql" <<'SQL'
+cat > "$D/percentile-g.sql" <<'SQL'
 SET LIST ON;
 SELECT G, PERCENTILE_CONT(0.3) WITHIN GROUP (ORDER BY V) A, PERCENTILE_DISC(0.3) WITHIN GROUP (ORDER BY V) B,
           PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY N) C FROM T GROUP BY G ORDER BY G;
@@ -86,7 +86,7 @@ SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY V DESC) A, PERCENTILE_CONT(0.
        PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY V DESC) C FROM T;
 SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY V) A FROM T WHERE V=999;
 SQL
-gof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/g.sql" 2>&1 | norm; }
+gof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/percentile-g.sql" 2>&1 | norm; }
 check "GROUP BY, DESC ordering, and an empty group (NULL)" \
     "$(gof "127.0.0.1/$PORT:$A")" "$(gof "127.0.0.1/$REAL:$B")"
 
@@ -115,7 +115,7 @@ edof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/ed.sql" 2>&1 | grep -iE "sq
 check "DISC over a scaled-NUMERIC expression keeps sub_type 1 in the describe" \
     "$(edof "127.0.0.1/$PORT:$A")" "$(edof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/d.sql" <<'SQL'
+cat > "$D/percentile-d.sql" <<'SQL'
 SET SQLDA_DISPLAY ON;
 SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY SI), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY V),
        PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY BG), PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY N),
@@ -123,7 +123,7 @@ SELECT PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY SI), PERCENTILE_DISC(0.5) WIT
 SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY N), PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY V) FROM T;
 SELECT G, PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY N), PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY V) FROM T GROUP BY G;
 SQL
-dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/d.sql" 2>&1 | grep -iE "sqltype" | norm; }
+dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/percentile-d.sql" 2>&1 | grep -iE "sqltype" | norm; }
 check "the describe (DISC keeps the order type, CONT is DOUBLE, all Nullable)" \
     "$(dof "127.0.0.1/$PORT:$A")" "$(dof "127.0.0.1/$REAL:$B")"
 

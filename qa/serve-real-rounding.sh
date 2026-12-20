@@ -76,7 +76,7 @@ COMMIT;'
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<< "$SET" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" <<< "$SET" >/dev/null 2>&1
 
-cat > "$D/v.sql" <<'SQL'
+cat > "$D/rounding-v.sql" <<'SQL'
 SET LIST ON;
 SELECT CEIL(3.2) A, CEILING(-3.2) B, FLOOR(3.8) C, FLOOR(-3.2) D, TRUNC(3.78) E, TRUNC(-3.78) F FROM RDB$DATABASE;
 SELECT ROUND(3.5) A, ROUND(2.5) B, ROUND(-2.5) C, ROUND(0.5) D, ROUND(1.5) E FROM RDB$DATABASE;
@@ -85,11 +85,11 @@ SELECT ROUND(2.15,1) A, ROUND(2.25,1) B, ROUND(-2.15,1) C, ROUND(2.5,0) D FROM R
 SELECT CEIL(5) A, FLOOR(5) B, ROUND(7) C, TRUNC(7) D, ROUND(1234,-2) E FROM RDB$DATABASE;
 SELECT CEIL(NULL) A, ROUND(NULL) B, TRUNC(NULL) C, ROUND(NULL,2) D FROM RDB$DATABASE;
 SQL
-vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/v.sql" 2>&1 | norm; }
+vof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/rounding-v.sql" 2>&1 | norm; }
 check "values: 1-arg / 2-arg / negative / half-away / tens / NULL" \
     "$(vof "127.0.0.1/$PORT:$A")" "$(vof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/d.sql" <<'SQL'
+cat > "$D/rounding-d.sql" <<'SQL'
 SET SQLDA_DISPLAY ON;
 SELECT CEIL(3.2), FLOOR(3.2), TRUNC(3.2), ROUND(3.2) FROM RDB$DATABASE;
 SELECT ROUND(3.14159,2), TRUNC(3.789,2), ROUND(1234.5,-2) FROM RDB$DATABASE;
@@ -98,17 +98,17 @@ SELECT ROUND(CAST(3.2 AS NUMERIC(18,4))), ROUND(CAST(3.2 AS NUMERIC(30,4))), CEI
 SELECT CEIL(CAST(5 AS SMALLINT)), ROUND(CAST(5 AS SMALLINT)), CEIL(CAST(5 AS BIGINT)) FROM RDB$DATABASE;
 SELECT CEIL(NULL), ROUND(NULL,2) FROM RDB$DATABASE;
 SQL
-dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/d.sql" 2>&1 | grep -iE "sqltype" | norm; }
+dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/rounding-d.sql" 2>&1 | grep -iE "sqltype" | norm; }
 check "the describe (dtype promotion, scale, sub_type, INT128, NULL) matches" \
     "$(dof "127.0.0.1/$PORT:$A")" "$(dof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/c.sql" <<'SQL'
+cat > "$D/rounding-c.sql" <<'SQL'
 SET LIST ON;
 SELECT ID, CEIL(N) A, FLOOR(N) B, ROUND(N) C, TRUNC(N) D, ROUND(N,1) E FROM T ORDER BY ID;
 SELECT ID, CEIL(S) A, CEIL(I) B, CEIL(BG) C, ROUND(S) D FROM T ORDER BY ID;
 SELECT ID, CEIL(D) A, ROUND(D,1) B, TRUNC(D) C FROM T ORDER BY ID;
 SQL
-cof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/c.sql" 2>&1 | norm; }
+cof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/rounding-c.sql" 2>&1 | norm; }
 check "over SMALLINT/INTEGER/BIGINT/NUMERIC/DOUBLE columns (with a NULL row)" \
     "$(cof "127.0.0.1/$PORT:$A")" "$(cof "127.0.0.1/$REAL:$B")"
 

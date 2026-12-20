@@ -51,7 +51,7 @@ COMMIT;"
 "$ISQL" -q -user "$U" -pas "$P" -ch UTF8 "127.0.0.1/$PORT:$A" <<< "$SET" >/dev/null 2>&1
 "$ISQL" -q -user "$U" -pas "$P" -ch UTF8 "127.0.0.1/$REAL:$B" <<< "$SET" >/dev/null 2>&1
 
-cat > "$D/v.sql" <<'SQL'
+cat > "$D/hash-v.sql" <<'SQL'
 SET LIST ON;
 SELECT HASH('abc') A, HASH('') E, HASH('a') S FROM RDB$DATABASE;
 SELECT HASH('The quick brown fox jumps over the lazy dog') L1,
@@ -59,15 +59,15 @@ SELECT HASH('The quick brown fox jumps over the lazy dog') L1,
 SELECT HASH('café') UTF FROM RDB$DATABASE;
 SELECT COALESCE(HASH(C), -1) H FROM T ORDER BY C NULLS LAST;
 SQL
-vof() { "$ISQL" -q -user "$U" -pas "$P" -ch UTF8 "$1" -i "$D/v.sql" 2>&1 | norm; }
+vof() { "$ISQL" -q -user "$U" -pas "$P" -ch UTF8 "$1" -i "$D/hash-v.sql" 2>&1 | norm; }
 check "HASH values (short/long/empty/UTF-8/column + NULL)" \
     "$(vof "127.0.0.1/$PORT:$A")" "$(vof "127.0.0.1/$REAL:$B")"
 
-cat > "$D/d.sql" <<'SQL'
+cat > "$D/hash-d.sql" <<'SQL'
 SET SQLDA_DISPLAY ON;
 SELECT HASH('x'), HASH(C) FROM T ROWS 1;
 SQL
-dof() { "$ISQL" -q -user "$U" -pas "$P" -ch UTF8 "$1" -i "$D/d.sql" 2>&1 | grep -iE "sqltype" | norm; }
+dof() { "$ISQL" -q -user "$U" -pas "$P" -ch UTF8 "$1" -i "$D/hash-d.sql" 2>&1 | grep -iE "sqltype" | norm; }
 check "the describe - BIGINT" \
     "$(dof "127.0.0.1/$PORT:$A")" "$(dof "127.0.0.1/$REAL:$B")"
 
