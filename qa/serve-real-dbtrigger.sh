@@ -131,18 +131,18 @@ session() { # <port> <db> <verb: commit|rollback> <sql...>
           const run=(i)=>{
             if(i>=stmts.length){
               const fin=(e3)=>{
-                if(e3){console.log("ERR end");db.detach();process.exit(0);}
+                if(e3){console.log("ERR end");db.detach(()=>process.exit(0));}
                 // read the log back on the SAME connection
                 db.query("SELECT W, N FROM LOGT ORDER BY ID",(e4,r)=>{
-                  if(e4){console.log("ERR read");db.detach();process.exit(0);}
+                  if(e4){console.log("ERR read");db.detach(()=>process.exit(0));}
                   console.log((r||[]).map(x=>String(x.W).trim()+(x.N==null?"":"="+x.N)).join(","));
-                  db.detach();process.exit(0);});
+                  db.detach(()=>process.exit(0));});
               };
               if(process.env.FC_VERB==="rollback") tx.rollback(fin); else tx.commit(fin);
               return;
             }
             tx.query(stmts[i],(e2)=>{
-              if(e2){console.log("ERR "+(e2.message||"").split("\n")[0].slice(0,40));db.detach();process.exit(0);}
+              if(e2){console.log("ERR "+(e2.message||"").split("\n")[0].slice(0,40));db.detach(()=>process.exit(0));}
               run(i+1);});
           };
           run(0);
@@ -161,6 +161,8 @@ wipe() {
 }
 
 # ---- the lifecycle ------------------------------------------------------
+# (the client ends when the server has ANSWERED its detach: ON DISCONNECT
+# draws from the sequence read below)
 # ONE attachment, ONE transaction, committed: connect, tx-start, the
 # work, tx-commit - and the read that follows is a transaction of its
 # own, so its tx-start is in the answer too

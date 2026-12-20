@@ -234,12 +234,17 @@ kill -0 $srv 2>/dev/null || {
 strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 node_once() {
     FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" timeout 15 node -e '
-      process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
+      // an error after the attach is no failed connection: the statement may
+      // have run, and sent again a CREATE finds the table there
+      let sent=false, answered=false;
+      process.on("uncaughtException",()=>{if(!answered)console.log(sent?"LOST":"CONN_ERR");process.exit(1);});
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,
                 user:"SYSDBA",password:"masterkey"},(e,db)=>{
         if(e){console.log("CONN_ERR");process.exit(1);}
+        sent=true;
         db.query(process.env.FC_Q,(e2,r)=>{
+          answered=true;
           console.log(e2?("ERR "+(e2.message||"").split("\n")[0]):"OK");
           db.detach();process.exit(0);});
       });' 2>/dev/null
@@ -247,9 +252,11 @@ node_once() {
 node_run() {
     n=0
     while [ $n -lt 10 ]; do
-        r=$(node_once "$1")
+        r=$(node_once "$1"); rc=$?
         case "$r" in
-            *CONN_ERR*|"") n=$((n + 1)); sleep 0.3 ;;
+            # how the client ended is all there is to tell; not asked again
+            "") echo "NO ANSWER (the client ended with $rc)"; return ;;
+            *CONN_ERR*) n=$((n + 1)); sleep 0.3 ;;
             *) printf '%s' "$r" | strip; return ;;
         esac
     done

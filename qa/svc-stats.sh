@@ -135,13 +135,18 @@ theirs=$("$FCSVC" stats 127.0.0.1 "$REAL" "$SAMPLE" 2>&1 | strip_ts)
 # The REFERENCE may refuse under a loaded sweep (seen twice in four sweeps:
 # "item 64 has no length word", "service start failed, gds 335544344" - the
 # engine's own answer, the sample database busy). It is asked again, and
-# said so; fire-crab's answer is never asked twice.
+# said so; a refusal of fire-crab's is never asked twice.
 n=0
 while [ $n -lt 3 ] && printf '%s' "$theirs" | grep -q '^REFUSED'; do
     n=$((n + 1)); sleep 1
     echo "NOTE the engine refused its statistics service ($(printf '%s' "$theirs" | head -1 | cut -c1-70)) - asked again ($n)"
     theirs=$("$FCSVC" stats 127.0.0.1 "$REAL" "$SAMPLE" 2>&1 | strip_ts)
 done
+# ...and the file it was busy with has moved on since fire-crab read it (its
+# header's transaction numbers): read again, if it was read the first time
+if [ $n -gt 0 ] && ! printf '%s' "$ours" | grep -q '^REFUSED'; then
+    ours=$("$FCSVC" stats 127.0.0.1 "$PORT" "$SAMPLE" 2>&1 | strip_ts)
+fi
 norm() { tr -s ' ' ' ' | sed 's/Gstat [a-z]* time [^ ]* [^ ]* *[0-9]* [0-9:]* [0-9]*//g'; }
 if [ "$(printf '%s' "$ours" | norm)" = "$(printf '%s' "$theirs" | norm)" ]; then
     echo "OK   fcsvc reads the same statistics text from fire-crab and from the real server"
