@@ -18756,8 +18756,8 @@ fn session_now() -> (i32, u32) {
 thread_local! {
     /// the instant of the request running: every clock value in it is this
     /// one (req.h TimeStampCache; a routine takes its caller's), so
-    /// `CURRENT_TIMESTAMP - CURRENT_TIMESTAMP` is 0. Read at the first need,
-    /// forgotten when the next request begins ([bump_exec_epoch]'s place)
+    /// `CURRENT_TIMESTAMP - CURRENT_TIMESTAMP` is 0. Set as the
+    /// request begins ([request_begins])
     static REQUEST_CLOCK: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
 }
 
@@ -18776,13 +18776,22 @@ fn now_date_time() -> (i32, u32) {
     clock_parts(d)
 }
 
+/// The instant of the request is its START, not its first look at the clock:
+/// a `'now'` read before the first CURRENT_TIMESTAMP is never the later one.
+fn request_begins() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    REQUEST_CLOCK.with(|c| c.set(Some(now)));
+}
+
 /// A request within a request ([REQUEST_CLOCK]): `EXECUTE STATEMENT` reads
 /// the clock anew, and the body goes on at its own instant after it.
 struct OwnClock(Option<std::time::Duration>);
 
 impl OwnClock {
     fn begin() -> OwnClock {
-        OwnClock(REQUEST_CLOCK.with(|c| c.replace(None)))
+        let outer = OwnClock(REQUEST_CLOCK.with(|c| c.get()));
+        request_begins();
+        outer
     }
 }
 
@@ -151736,7 +151745,7 @@ fn after_auth(
         // batches keep the execution's memo and lookup tables, so a
         // 700-row cursor rebuilds neither at the 500-row boundary
         if op != OP_FETCH && op != OP_FETCH_SCROLL {
-            REQUEST_CLOCK.with(|c| c.set(None));
+            request_begins();
             bump_exec_epoch();
         }
         let _subq_db = SubqDbGuard::arm(&database);
@@ -154409,7 +154418,7 @@ fn after_auth(
                     // by now ([Volatile])
                     let mut again = None;
                     if let Some(v) = volatiles.get_mut(&cur_stmt) {
-                        REQUEST_CLOCK.with(|c| c.set(None));
+                        request_begins();
                         if v.is_stale(&database) {
                             match v.replan(&database) {
                                 Ok((p, _)) => plan = p,
