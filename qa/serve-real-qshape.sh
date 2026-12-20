@@ -236,6 +236,16 @@ pin  "1 LEFT OUTER JOIN ... USING keeps the unmatched row" "select k from t3 a l
 pin  "1 ...its star" "select * from t3 a left join t3 b using (k) order by 1, 2, 3;" "K NAME NAME|<null> z <null>|1 x x|1 x x2|1 x2 x|1 x2 x2|2 y y"
 pin  "1 RIGHT JOIN ... USING, the merged name" "select id from t1 right join t2 using (id) order by 1;" "ID|1|2|3|4|5|6"
 pin  "1 FULL JOIN ... USING: the bare name is the pair's COALESCE" "select k, a.k, b.k from t3 a full join (select 5 k, 'q' n from rdb\$database) b using (k) order by 1;" "K K K|<null> <null> <null>|1 1 <null>|1 1 <null>|2 2 <null>|5 <null> 5"
+# A DERIVED TABLE'S COMPUTED COLUMN IS NULL ON THE SIDE A JOIN LEFT WITHOUT A
+# ROW, whatever computes it (blr_derived_expr) - a constant, a COALESCE
+pin  "1 LEFT JOIN, a constant of the missing side" "select a.k, b.k bk from t3 a left join (select 5 k from rdb\$database) b on a.k = b.k order by 1;" "K BK|<null> <null>|1 <null>|1 <null>|2 <null>"
+pin  "1 ...computed with" "select a.k, b.k + 1 p, coalesce(b.k, -1) c from t3 a left join (select 5 k from rdb\$database) b on a.k = b.k order by 1;" "K P C|<null> <null> -1|1 <null> -1|1 <null> -1|2 <null> -1"
+pin  "1 ...in the WHERE" "select a.k from t3 a left join (select 5 k from rdb\$database) b on a.k = b.k where b.k is null order by 1;" "K|<null>|1|1|2"
+pin  "1 ...a constant as the join's key" "select a.k, b.v from t3 a left join (select id, 1 v from t1 where id < 3) b on a.k = b.v order by 1, 2;" "K V|<null> <null>|1 1|1 1|1 1|1 1|2 <null>"
+pin  "1 ...over a join" "select a.k, b.v from t3 a left join (select t1.id, 5 v from t1 join t2 on t1.id = t2.id where t1.id = 1) b on a.k = b.id order by 1;" "K V|<null> <null>|1 5|1 5|2 <null>"
+pin  "1 ...a COALESCE over an outer join" "select a.k, b.v from t3 a left join (select t1.id, coalesce(t2.x, 9) v from t1 left join t2 on t2.id = t1.id + 1 where t1.id in (1, 2)) b on a.k = b.id and b.id = 2 order by 1;" "K V|<null> <null>|1 <null>|1 <null>|2 9"
+pin  "1 ...over GROUP BY" "select a.k, b.v from t3 a left join (select id, 5 v from t1 where id = 1 group by id) b on a.k = b.id order by 1;" "K V|<null> <null>|1 5|1 5|2 <null>"
+pin  "1 ...counted" "select count(b.v) c, sum(b.v) s, count(*) n from t3 a left join (select id, 5 v from t1 where id = 1) b on a.k = b.id;" "C S N|2 10 4"
 pin  "1 ...the star shows the coalesced value" "select * from t3 a full join (select 5 k, 'q' n from rdb\$database) b using (k) order by 1;" "K NAME N|<null> z <null>|1 x <null>|1 x2 <null>|2 y <null>|5 <null> q"
 pin  "1 RIGHT JOIN over a derived side, the merged name" "select k from t3 a right join (select 5 k from rdb\$database) b using (k) order by 1;" "K|5"
 pin  "1 qualified sides stay reachable" "select t1.id, t2.id, id from t1 join t2 using (id) order by 1;" "ID ID ID|1 1 1|2 2 2|3 3 3|4 4 4|5 5 5|6 6 6"

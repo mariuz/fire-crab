@@ -231,6 +231,10 @@ pub struct MsgSlot {
 /// the engine's expression nodes.
 #[derive(Clone, Debug)]
 pub enum Expr {
+    /// blr_derived_expr: a value of a derived table's, and the streams it is
+    /// of - NULL where none of them has a row (an outer join's missing side).
+    /// A plain column is NULL there by itself and is not wrapped.
+    Derived(Vec<u8>, Box<Expr>),
     /// blr_default, blr_default2: a column's default (the relation, the field), NULL
     /// where it has none
     ColumnDefault(String, String),
@@ -1212,13 +1216,12 @@ impl<'a> P<'a> {
                 Ok(Expr::Via(Box::new(rse), value, els))
             }
             blr::DERIVED_EXPR => {
-                // bookkeeping wrapper: stream count + stream ids,
-                // then the expression itself
                 let n = self.u8()? as usize;
-                for _ in 0..n {
-                    let _stream = self.u8()?;
-                }
-                self.expr()
+                let streams = (0..n).map(|_| self.u8()).collect::<Result<Vec<u8>, _>>()?;
+                Ok(match self.expr()? {
+                    column @ (Expr::Field(..) | Expr::Fid(..) | Expr::Null) => column,
+                    value => Expr::Derived(streams, Box::new(value)),
+                })
             }
             v @ (blr::ADD | blr::SUBTRACT | blr::MULTIPLY | blr::DIVIDE
             | blr::CONCATENATE) => Ok(Expr::Arith(
@@ -4745,7 +4748,8 @@ impl FieldWalker {
             | Expr::CaseMap(_, a)
             | Expr::StrLen(_, a)
             | Expr::Trim(_, a)
-            | Expr::Cast(_, a) => self.expr(a),
+            | Expr::Cast(_, a)
+            | Expr::Derived(_, a) => self.expr(a),
             Expr::AtTz(a, z) => {
                 self.expr(a);
                 if let Some(zz) = z {
@@ -4982,7 +4986,7 @@ fn expr_desc(
         }
         Expr::Variable(n) => var_slots.get(*n as usize)?.as_ref().map(msgslot_desc),
         Expr::Cast(slot, _) => Some(msgslot_desc(slot)),
-        Expr::Negate(a) => expr_desc(file, page_size, msg_slots, var_slots, frames, a),
+        Expr::Negate(a) | Expr::Derived(_, a) => expr_desc(file, page_size, msg_slots, var_slots, frames, a),
         // AT TIME ZONE / AT LOCAL: TIME-ish in, TIME TZ - TIMESTAMP-ish
         // in, TIMESTAMP TZ (AtNode::getDesc; anything else untypes)
         Expr::AtTz(a, _) => {
@@ -12323,6 +12327,17 @@ impl<'a> Exec<'a> {
     fn eval(&mut self, e: &Expr) -> Result<Value, String> {
         Ok(match e {
             Expr::Null => Value::Null,
+            Expr::Derived(streams, value) => {
+                // (a stream that is not here - under a union, an aggregate -
+                // is not one a join left without a row)
+                let missing = |c: &u8| {
+                    self.frames.iter().rfind(|f| f.context == *c).is_some_and(|f| f.recno.is_none() && f.row.is_empty())
+                };
+                if !streams.is_empty() && streams.iter().all(missing) {
+                    return Ok(Value::Null);
+                }
+                self.eval(value)?
+            }
             Expr::RowCount => Value::Int(self.affected.count()),
             Expr::TriggerAction => Value::Int(self.trigger_action),
             Expr::ColumnDefault(relation, field) => {
@@ -13111,6 +13126,7 @@ impl<'a> Exec<'a> {
     /// and the collation in the high byte. 0 for anything else.
     fn slot_ttype(&self, e: &Expr) -> u16 {
         let slot = match e {
+            Expr::Derived(_, value) => return self.slot_ttype(value),
             Expr::Cast(slot, _) => Some(slot),
             Expr::Variable(n) => self.var_slots.get(*n as usize).and_then(|s| s.as_ref()),
             Expr::Parameter(m, s) => self.msg_slots.get(*m as usize).and_then(|m| m.get(*s as usize)),
@@ -13131,6 +13147,7 @@ impl<'a> Exec<'a> {
             })
         };
         match e {
+            Expr::Derived(_, value) => self.is_octets(value),
             Expr::Cast(slot, _) => texty(slot),
             Expr::Variable(n) => self.var_slots.get(*n as usize).and_then(|s| s.as_ref()).is_some_and(texty),
             Expr::Parameter(m, s) => self.msg_slots.get(*m as usize).and_then(|m| m.get(*s as usize)).is_some_and(texty),
@@ -13668,6 +13685,10 @@ fn at_wall_to_utc_time(t: u32, zone: u16) -> Option<u32> {
 fn expr_contexts(e: &Expr, out: &mut Vec<u8>) -> Option<()> {
     match e {
         Expr::Field(c, _) | Expr::Fid(c, _) => out.push(*c),
+        Expr::Derived(streams, value) => {
+            out.extend(streams);
+            expr_contexts(value, out)?
+        }
         Expr::Literal(_) | Expr::Null | Expr::Parameter(..) => {}
         Expr::Arith(_, a, b) => { expr_contexts(a, out)?; expr_contexts(b, out)? }
         Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => expr_contexts(a, out)?,
@@ -13923,6 +13944,7 @@ pub fn shape(req: &Request) -> Shape {
                 Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Cast(..) | Expr::Null => true,
                 Expr::Negate(_) | Expr::StrLen(..) | Expr::BoolAsValue(_) => true,
                 Expr::Arith(verb, ..) => *verb != blr::CONCATENATE,
+                Expr::Derived(_, value) => Self::slotted(value),
                 _ => false,
             }
         }
@@ -13931,6 +13953,7 @@ pub fn shape(req: &Request) -> Shape {
             // a binary literal is one still ([blr::LITERAL]'s reading)
             fn bare(e: &Expr) -> &Expr {
                 match e {
+                    Expr::Derived(_, value) => bare(value),
                     Expr::Cast(slot, l) if slot.ttype == 1 && matches!(**l, Expr::Literal(_)) => l,
                     e => e,
                 }
@@ -13968,7 +13991,7 @@ pub fn shape(req: &Request) -> Shape {
                     self.codepage_cast = true;
                     self.expr(a)
                 }
-                Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => self.expr(a),
+                Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) | Expr::Derived(_, a) => self.expr(a),
                 Expr::GenId(_, Some(a)) => self.expr(a),
                 Expr::Substr(a, b, c) => { self.expr(a); self.expr(b); self.expr(c) }
                 Expr::Coalesce(v) => {
@@ -14392,7 +14415,8 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         | Expr::CaseMap(_, a)
         | Expr::StrLen(_, a)
         | Expr::Trim(_, a)
-        | Expr::Cast(_, a) => expr_has_double_literal(a),
+        | Expr::Cast(_, a)
+        | Expr::Derived(_, a) => expr_has_double_literal(a),
         Expr::AtTz(a, z) => {
             expr_has_double_literal(a) || z.as_ref().is_some_and(|x| expr_has_double_literal(x))
         }

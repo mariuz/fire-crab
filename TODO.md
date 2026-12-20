@@ -256,7 +256,8 @@ tests that met one:
 - [ ] BLOBS IN A ROUTINE'S INTERFACE: text that is not ASCII in a BLOB output, or a blob of it used in a body's
       expression, is refused; such routines run in the source interpreter only (the BLR executor has no blob values).
 - [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `MERGE .. RETURNING` in a body, and a subquery in a
-      branch of a MERGE from a select; a TRIGGER's or a FUNCTION's `UPDATE OR INSERT`, `INSERT .. SELECT` of
+      branch of a MERGE from a select; a select-list subquery of an outer
+      derived column alone (`(SELECT B.V FROM RDB$DATABASE)`); a TRIGGER's or a FUNCTION's `UPDATE OR INSERT`, `INSERT .. SELECT` of
       more than a table, and writes with subqueries (their bodies run in the source interpreter); a subquery
       in RETURNING, and RETURNING on a positioned UPDATE or DELETE; a recursive CTE joined to a table by USING;
       a cursor's column beside an aggregate (`INSERT .. SELECT MAX(ID), C.ID FROM T` under `AS CURSOR C`);

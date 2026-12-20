@@ -25,6 +25,13 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — A derived table's constant on the missing side of a join (`qa/serve-real-qshape.sh`)
+
+- WRONG ANSWER (Fixed): in `A LEFT JOIN (SELECT ID, 5 V FROM B) ..` the column `V` is NULL where the
+  join found no row; the BLR executor answered 5. So for whatever the derived table computes -
+  a `COALESCE`, a `CASE`, a variable - and for counts, sums and conditions over it. The BLR names the
+  streams such a value is of (`blr_derived_expr`); the executor read past them.
+
 ## 2026-12-20 — INSERT .. SELECT and UPDATE OR INSERT in a stored body (`qa/serve-real-psqlwrites.sh`)
 
 - ANY SELECT AS AN `INSERT`'S SOURCE (Added): aggregates (`SELECT MAX(ID) + 1, ..`), `GROUP BY`,
