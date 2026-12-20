@@ -18,7 +18,8 @@ v0.5.4 (2026-12-20) DECFLOAT(16), zoned times, joined derived tables,
 v0.5.5 (2026-12-20) subqueries in writes, views over GENERATE_SERIES,
 v0.5.6 (2026-12-20) writes in stored bodies, IN lists of text,
 v0.5.7 (2026-12-20) writes in triggers and functions,
-v0.5.8 (2026-12-20) views over a UNION, views read by stored bodies. The full per-increment record is the git
+v0.5.8 (2026-12-20) views over a UNION, views read by stored bodies,
+v0.5.9 (2026-12-20) prepared statements read the clock at each execution. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -27,6 +28,12 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.9 — 2026-12-20
+
+A fix for prepared statements, which could store or answer the time of their prepare. The full sweep:
+632 gates, 30,566 checks the same as the engine; `concurrency` was red in it once, where the engine's own wait was
+963 ms, and clean in three reruns. The upstream suite: 1071 of 2893.
 
 ## 2026-12-20 — Prepared once, executed again (`qa/serve-real-preparedagain.sh`)
 

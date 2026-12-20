@@ -100,6 +100,7 @@ tests.bugs.core_1371_test::test_1
 tests.bugs.core_1377_test::test_1
 tests.bugs.core_1401_test::test_1
 tests.bugs.core_1409_test::test_1
+tests.bugs.core_1419_test::test_1
 tests.bugs.core_1428_test::test_1
 tests.bugs.core_1431_test::test_1
 tests.bugs.core_1434_test::test_1
@@ -197,6 +198,7 @@ tests.bugs.core_2720_test::test_1
 tests.bugs.core_2721_test::test_1
 tests.bugs.core_2741_test::test_1
 tests.bugs.core_2755_test::test_1
+tests.bugs.core_2756_test::test_2
 tests.bugs.core_2766_test::test_1
 tests.bugs.core_2787_test::test_1
 tests.bugs.core_2796_test::test_1
