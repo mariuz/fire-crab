@@ -22467,6 +22467,8 @@ pub fn compile_db_trigger(sql: &str) -> Option<Vec<u8>> {
 }
 
 thread_local! {
+    /// the stored functions a trigger's body may call ([set_trigger_functions])
+    static TRIG_FUNCS: std::cell::RefCell<Vec<(String, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// the relation the trigger being compiled is FOR - what types its
     /// OLD and NEW ([P::range_exact])
     static TRIG_REL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -22477,6 +22479,12 @@ thread_local! {
 /// RDB$DEBUG_INFO of the trigger compiled last on this thread.
 pub fn trigger_debug() -> Vec<u8> {
     TRIG_DEBUG.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
+/// The stored functions the triggers compiled next may call: (name, inputs,
+/// inputs without a default), as [compile_procedure_full_with_funcs] takes them.
+pub fn set_trigger_functions(funcs: Vec<(String, usize, usize)>) {
+    TRIG_FUNCS.with(|f| *f.borrow_mut() = funcs);
 }
 
 fn compile_trigger_rows(sql: &str, row: bool) -> Option<Vec<u8>> {
@@ -22531,7 +22539,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
-            plain_funcs: Vec::new(),
+            plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
             saw_percentile: false,

@@ -32,6 +32,28 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — triggers and stored functions (`qa/serve-real-trigfn.sh`)
+
+- Database and DDL triggers (Fixed): whether a file had any was read once, at the attach, so a trigger created
+  later - in the same session or by another connection - did not fire until the next attach. It is read again
+  whenever a definition changes.
+- ON TRANSACTION START / COMMIT / ROLLBACK (Fixed): they fired only for the protocol's own start and commit, not
+  for `SET TRANSACTION` and `COMMIT` sent as statements, which is how isql does it; isql counted half the firings
+  the engine does. A START trigger that raises rolls its transaction back.
+- Trigger variables (Fixed): one typed `TYPE OF COLUMN` or by a domain was not converted to that type
+  (a NUMERIC(9,2) held 1.005 where the engine holds 1.01) and its domain's CHECK was not checked; now both are,
+  with the engine's 22003 / 22001 errors. Only a trigger the engine created could reach this; fire-crab refused
+  to create one.
+- In triggers (Converted): IN AUTONOMOUS TRANSACTION in a table's trigger (it was accepted and every write that
+  fired it refused), CURRENT_TRANSACTION (the transaction is numbered before a statement that may run a body
+  naming it), OLD of an INSERT and NEW of a DELETE as NULL, `RDB$SET_CONTEXT(..);` as a statement, and a
+  stored function's call, in values and conditions.
+- Stored functions (Converted): `INSERT .. VALUES` and `INSERT .. SELECT` call them (a VALUES list is planned as
+  the one row of a SELECT; more than one row takes pure functions only), also in bodies and with RETURNING; a
+  function's body may `RETURN NEXT VALUE FOR` and `INSERT INTO T VALUES (..)` without a column list; a body's
+  condition calls one.
+- A subquery as a condition by itself (Converted): `WHERE (SELECT B FROM T ..)` over a BOOLEAN.
+
 ## v0.5.12 — 2026-12-20
 
 RAND() and GEN_UUID() over a table, and expressions over the aggregates of a derived table or a join. The full

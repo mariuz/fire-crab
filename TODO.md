@@ -171,9 +171,12 @@ tests that met one:
       `RDB$SET_CONTEXT` with a subselect or expression argument (13), `UPDATE OR INSERT` (6), `EXCEPTION ..
       USING (..)` (in since 2026-12-17), `SET TIME ZONE`, `LOCALTIME`, `BREAK`; `SQL SECURITY DEFINER / INVOKER` (needs the body
       to RUN as its owner, not only the flag); packages (29 tests' first refusal); UDR `EXTERNAL NAME`.
-- [ ] A TRIGGER's local typed by a domain / `TYPE OF` / `NOT NULL` (the BLR is right and refused: trigger
-      frames have no variable rules or domain defaults), and a function call as a statement in a trigger
-      (not inlineable: the UPDATE that fires it refuses).
+- [x] A TRIGGER's local typed by a domain / `TYPE OF` / `NOT NULL`, a function call as a statement, IN AUTONOMOUS
+      TRANSACTION, CURRENT_TRANSACTION and a stored function's call in a trigger (`qa/serve-real-trigfn.sh`).
+      Left: a local that starts as its domain's DEFAULT; the -607 text of a `TYPE OF COLUMN` naming no column.
+- [ ] Stored functions in writes: an INSERT .. SELECT of more than one row calling a function that reads a table (the
+      engine runs it between the rows; `SELECT CNT() FROM RDB$TYPES ROWS 3` inserts 0, 1, 2); `UPDATE OR INSERT`
+      and MERGE values that call one; a VALUES list with DEFAULT or a `?` beside a call.
 - [ ] A domain's rule broken by a write to an OUTPUT parameter raises without the engine's `line: N, col: M`.
 - [x] The death by memory: a full scan held every record image (`core_2966`, 6 GB) - fixed 2026-12-16.
 - [x] The deaths under `core_5488_running_sttm_test.py` and `gh_8661_test.py` were memory after all: a join
@@ -261,7 +264,7 @@ tests that met one:
       generator or reads a collated column; a trigger
       that fires itself more than eight levels deep (the engine: 1000, then 54001); a join or a subquery in a branch of a view's UNION; a condition as a
       CASE's value (`THEN X > 0`); a DOUBLE or an
-      INT128 beside a text in a plain SELECT's UNION; a subquery as a condition of its own (`WHERE (SELECT MAX(B) FROM T)`; `= TRUE` works); a literal with a region (`TIMESTAMP '.. Europe/Paris'`) in a body; a view of a column whose name is a
+      INT128 beside a text in a plain SELECT's UNION; a subquery as a condition of its own that refers to the outer row, and the 22000 of one that is not BOOLEAN; a literal with a region (`TIMESTAMP '.. Europe/Paris'`) in a body; a view of a column whose name is a
       context word (`"CURRENT_DATE"`); `ALTER DOMAIN` from a zoned type to text;
       a column of `RAND()` or `GEN_UUID()` referred to twice outside its derived table or view (the engine draws
       again at each reference), a GROUP BY over one, an IN list or `MAXVALUE` of one, `GEN_UUID(?)`; a subquery

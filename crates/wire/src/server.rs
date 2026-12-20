@@ -22209,7 +22209,7 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
     // what computes with it - `D + 1` - is planned over a database
     if !out.iter().any(|t| t.draws) {
         for t in out.iter_mut().filter(|t| !t.needs_db) {
-            t.needs_db = clock_beyond_new(&t.source) || names_tx_id(&t.source);
+            t.needs_db = clock_beyond_new(&t.source) || names_tx_id(&t.source) || calls_stored_fn(db, &t.source);
         }
     }
     // A DRAWING BODY BESIDE ONE THAT NEEDS THE DATABASE: they fire
@@ -22221,6 +22221,12 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
         return None;
     }
     Some(out)
+}
+
+/// Does this text call a stored function?
+fn calls_stored_fn(db: &Database, text: &str) -> bool {
+    let up = mask_literals(&text.to_ascii_uppercase());
+    user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n))
 }
 
 /// Does a trigger's text use a clock keyword otherwise than as the whole value
@@ -22345,7 +22351,9 @@ fn trig_body_inlineable(s: &TrigStmt, table: &str) -> bool {
         | TrigStmt::Fetch { .. }
         | TrigStmt::Close { .. }
         // a CALL is another body, with its own depth guard
-        | TrigStmt::CallProc { .. } => true,
+        | TrigStmt::CallProc { .. }
+        // `RDB$SET_CONTEXT(..);`, or a stored function's
+        | TrigStmt::Call { .. } => true,
         TrigStmt::Store { table: t, .. }
         | TrigStmt::Update { table: t, .. }
         | TrigStmt::Delete { table: t, .. } => t != table,
@@ -30774,7 +30782,9 @@ fn parse_trig_stmt(
     if find_word(&up, "RETURN", 0) == Some(0) {
         let rhs = text["RETURN".len()..].trim();
         if let Some(e) = parse_body_expr(rhs, vars) {
-            let fallback = if expr_draws(&e) { None } else { raw_psql_value(rhs, vars) };
+            // (a draw too: a function's frame makes none itself, so the text,
+            // planned as the query of its own, makes the only one)
+            let fallback = raw_psql_value(rhs, vars);
             return Some(TrigStmt::Return { expr: e, fallback, src_off: start });
         }
         if let Some(text) = parse_dyn_text(rhs, vars) {
@@ -31896,6 +31906,7 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &format!("{} {}", table, synth)));
     let cs = db_default_charset(&dbr.bytes(), dbr.page_size);
     fire_crab_dsql::set_default_charset(cs as u16, fire_crab_ods::intl::bytes_per_char(cs) as u16);
+    fire_crab_dsql::set_trigger_functions(plain_function_arities(db));
     let blr = with_client_text(0, || if db_trigger {
         fire_crab_dsql::compile_db_trigger(&synth)
     } else {
@@ -31903,6 +31914,7 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
     });
     fire_crab_dsql::set_default_charset(0, 1);
     fire_crab_dsql::set_catalog(Vec::new());
+    fire_crab_dsql::set_trigger_functions(Vec::new());
     def.blr = blr?;
     // every name the BLR carries must resolve, as the engine's compiler
     // checks (a table, a column, a procedure, a sequence, an exception)
@@ -36921,10 +36933,22 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
         __pf.retain(|(n, _, _)| *n != sig.0);
         __pf.push(sig);
     }
-    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, s));
-    let c = with_client_text(0, || with_routine_default_cs(|| fire_crab_dsql::compile_function_full_with_funcs(s, &__pf)));
+    // `INSERT INTO T VALUES (..)` compiles with its column list written, as
+    // a procedure's does ([plan_create_procedure]); the source stays the
+    // client's
+    let expanded = db.as_ref().and_then(|d| expand_listless_inserts(s, d));
+    let compiled_text: &str = expanded.as_deref().unwrap_or(s);
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, compiled_text));
+    let c = with_client_text(0, || {
+        with_routine_default_cs(|| fire_crab_dsql::compile_function_full_with_funcs(compiled_text, &__pf))
+    });
     fire_crab_dsql::set_catalog(Vec::new());
-    let c = c?;
+    let mut c = c?;
+    if expanded.is_some() {
+        if let Some(tail) = compiled_text.find(c.source.as_str()).and_then(|off| s.get(off..)) {
+            c.source = tail.trim_end().trim_end_matches(';').to_string();
+        }
+    }
     let params: Vec<String> = c.ins.iter().map(|m| m.name.clone()).collect();
     if !routine_names_ok(s, db, &c.blob, &c.name, &params) {
         return None;
@@ -43542,7 +43566,19 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
             if inner.contains('(')
                 && !mi.contains('?')
                 && find_word(&up, "DEFAULT", 0).is_none()
-                && db.as_ref().is_some_and(|d| user_function_sigs(d).keys().any(|n| sql_calls_name(&up, n)))
+                && db.as_ref().is_some_and(|d| calls_stored_fn(d, inner))
+                // (a count of values the columns do not take is the 21S01
+                // the list below answers)
+                && db.as_ref().is_some_and(|d| {
+                    let n = split_set_list(inner).len();
+                    match &collist {
+                        Some(names) => names.len() == n,
+                        None => d.relation_meta(table).is_some_and(|m| {
+                            let descs = m.formats.iter().max_by_key(|(n, _)| *n).map(|(_, d)| d.clone()).unwrap_or_default();
+                            m.columns.iter().filter(|c| !is_computed_fid(&descs, c.field_id as usize)).count() == n
+                        }),
+                    }
+                })
             {
                 return plan_insert_values_row(&s[..vals_kw], inner, db);
             }
@@ -139571,7 +139607,14 @@ fn psql_plan_into(
             PENDING_ITEM_FOLDS.with(|p| *p.borrow_mut() = Some(folds));
         }
     }
+    // a stored function's call in a CONDITION is read as one only when asked
+    // for ([LEX_USER_FNS]); a value's call is read either way
+    let calls_fn = db.as_ref().is_some_and(|d| calls_stored_fn(d, sql));
+    let lex = LEX_USER_FNS.with(|a| a.replace(calls_fn || a.get()));
+    let was_lexed = FN_LEXED.with(|f| f.replace(false));
     let plan = plan_query_inner(sql, db, &mut sink);
+    LEX_USER_FNS.with(|a| a.set(lex));
+    let lexed = FN_LEXED.with(|f| f.replace(was_lexed));
     PENDING_ITEM_FOLDS.with(|p| p.borrow_mut().take());
     let posted = PREPARE_REFUSAL.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer_refusal));
     PSQL_PLAN_REFUSAL.with(|r| *r.borrow_mut() = if plan.is_none() { posted } else { None });
@@ -139582,6 +139625,15 @@ fn psql_plan_into(
     let plan = plan.ok_or(PsqlStop::Unsupported)?;
     if !sink.is_empty() {
         return Err(PsqlStop::Unsupported); // a `?` parameter - not from a body
+    }
+    // ...and one in a condition runs where a runner takes it
+    if lexed {
+        let was = FN_LEXED.with(|f| f.replace(true));
+        let runs = fn_plannable(&plan, &calls, db);
+        FN_LEXED.with(|f| f.set(was));
+        if !runs {
+            return Err(PsqlStop::Unsupported);
+        }
     }
     Ok((plan, calls))
 }
@@ -157804,7 +157856,7 @@ fn after_auth(
                         }
                     }
                 } else if matches!(&*plan, Plan::Returning { inner, .. }
-                    if matches!(inner.as_ref(), Plan::Insert { .. } | Plan::ViewTrig { action: 1, singleton: true, .. }))
+                    if matches!(inner.as_ref(), Plan::Insert { .. } | Plan::InsertSelect { one_row: true, .. } | Plan::ViewTrig { action: 1, singleton: true, .. }))
                 {
                     // `INSERT ... VALUES ... RETURNING` announces stmt
                     // type 8 (exec_procedure - probed against FB6), so a
