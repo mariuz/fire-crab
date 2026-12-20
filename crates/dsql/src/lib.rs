@@ -22650,11 +22650,12 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
             return None;
         }
         let (dsc, written) = p.decl_type()?;
-        // A TRIGGER's local typed by the catalog, or NOT NULL, stays
-        // refused: the bytes below are the engine's, but the server's
-        // trigger frames carry no variable rules and no domain defaults
-        // yet (a routine's do), so the body would run unvalidated
-        if written != DeclType::default() {
+        // A TRIGGER's local of a whole DOMAIN, or NOT NULL, stays refused:
+        // the bytes below are the engine's, but the server's trigger frames
+        // carry no variable rules and no domain defaults yet (a routine's
+        // do), so the body would run unvalidated. `TYPE OF` takes the type
+        // and no rule; one with a collation waits for a key that honours it
+        if written.checks() || written.collate.is_some() {
             return None;
         }
         decl_types.push(written);

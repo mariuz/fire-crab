@@ -4345,15 +4345,6 @@ struct Database {
     /// whether this transaction has run a DDL statement - recorded for
     /// the trace and the gates; its rows are its own now
     did_ddl: bool,
-    /// does this file carry ANY database trigger (`ON CONNECT`, `ON
-    /// DISCONNECT`, a transaction event)? Read once, at the attach, so
-    /// that the far commoner file with none pays nothing per commit -
-    /// and re-read whenever DDL could have created one.
-    has_db_triggers: bool,
-    /// ...and any DDL trigger. Read at the same moment and for the same
-    /// reason: a file with none must not pay a catalog scan per DDL
-    /// statement.
-    has_ddl_triggers: bool,
     /// THE PAGES OF THIS ATTACHMENT'S OWN TABLES (CREATE LOCAL TEMPORARY
     /// TABLE): definitions, rows and indexes. [Database::bytes] lays them
     /// over the shared image and [Database::publish] takes them out
@@ -6659,8 +6650,6 @@ fn load_database(path: &str) -> Option<Database> {
             apart: false,
             local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
-            has_db_triggers: false,
-            has_ddl_triggers: false,
             ddl_deferred: Vec::new(),
         nested_tx: Vec::new(),
         page_size,
@@ -11742,6 +11731,11 @@ enum Plan {
         cols: Vec<String>,
         ov: Overriding,
         src: Box<Plan>,
+        /// the stored functions the source calls ([insert_source_rows])
+        calls: Vec<FnCall>,
+        /// written as `VALUES (..)`, planned as the one row of a SELECT: with
+        /// RETURNING it is announced as the VALUES form is
+        one_row: bool,
     },
     /// A query with RESULT MODIFIERS: `FIRST n` / `SKIP n` / `DISTINCT`
     /// (in that order, which is the engine's grammar) and the trailing
@@ -20790,6 +20784,9 @@ fn dml_trigger_events(t: i64) -> Option<(bool, Vec<u8>)> {
     Some((before, actions))
 }
 
+/// A trigger's variables: what each write into one converts to, and checks.
+type TrigSlots = (Vec<Option<CastTarget>>, Vec<Option<VarRule>>);
+
 /// One ACTIVE user trigger this server FIRES on its own DML./// One ACTIVE user trigger this server FIRES on its own DML.
 #[derive(Clone)]
 struct TrigDef {
@@ -20806,6 +20803,9 @@ struct TrigDef {
     /// catalog, and a trigger fires while the statement already holds
     /// the working copy of the file, with no database to hand
     excs: Vec<(String, i64, String)>,
+    /// the variables' declared types and rules ([trig_slots]), or why the
+    /// body cannot run over them
+    slots: Result<TrigSlots, String>,
     /// This body READS OR WRITES THE DATABASE and fires INLINE, where
     /// the engine fires it, with the statement's working copy PUBLISHED
     /// first so the body sees exactly the file the engine would show it:
@@ -20950,6 +20950,7 @@ fn db_triggers(db: &Database, event: i64) -> Option<Vec<TrigDef>> {
                 Some(Value::Int(v)) => *v,
                 _ => 0,
             },
+            slots: trig_slots(db, &name, &source),
             source,
             excs: Vec::new(),
             needs_db: true,
@@ -21122,6 +21123,7 @@ fn ddl_triggers(db: &Database, event: u32, before: bool) -> Option<Vec<TrigDef>>
                 Some(Value::Int(v)) => *v,
                 _ => 0,
             },
+            slots: trig_slots(db, &name, &source),
             source,
             excs: Vec::new(),
             needs_db: true,
@@ -21393,7 +21395,7 @@ fn fire_ddl_triggers(
 ) -> Result<(), ExecErr> {
     let defs = {
         let Some(db) = database.as_ref() else { return Ok(()) };
-        if !db.has_ddl_triggers {
+        if !db.has_ddl_triggers() {
             return Ok(());
         }
         ddl_triggers(db, event, before).ok_or_else(|| {
@@ -21409,9 +21411,10 @@ fn fire_ddl_triggers(
             let (body, names) = trig_body_of(d).ok_or_else(|| {
                 ExecErr::Text(format!("trigger {} is outside this server's PSQL surface", d.name))
             })?;
+            let slots = d.slots.clone().map_err(ExecErr::Text)?;
             let mut frame = PsqlFrame {
  stop_after: None,
-            types: trig_slot_types(&d.source),
+            types: slots.0.clone(),
             lit_cs: d.lit_cs,
             cast_cs: d.cast_cs,
                 vars: vec![Value::Null; names.len()],
@@ -21422,7 +21425,7 @@ fn fire_ddl_triggers(
                 cursors: trig_cursor_states(&d.source),
                 row_count_slot: None,
                 err_slots: [None; 3],
-                rules: Vec::new(),
+                rules: slots.1.clone(),
                 cursor_fields: Vec::new(),
                 trig_excs: d.excs.clone(),
                 trig: None,
@@ -21494,7 +21497,7 @@ fn fire_db_triggers(
         let Some(db) = database.as_ref() else { return Ok(()) };
         // the catalog is only worth reading when this file HAS one of
         // these at all; the scan is per event and this is the fast exit
-        if !db.has_db_triggers {
+        if !db.has_db_triggers() {
             return Ok(());
         }
         db_triggers(db, event)
@@ -21515,9 +21518,10 @@ fn fire_db_triggers(
     for d in &defs {
         let (body, names) = trig_body_of(d)
             .ok_or_else(|| ExecErr::Text(format!("trigger {} is outside this server's PSQL surface", d.name)))?;
+        let slots = d.slots.clone().map_err(ExecErr::Text)?;
         let mut frame = PsqlFrame {
  stop_after: None,
-            types: trig_slot_types(&d.source),
+            types: slots.0.clone(),
             lit_cs: d.lit_cs,
             cast_cs: d.cast_cs,
             vars: vec![Value::Null; names.len()],
@@ -21528,7 +21532,7 @@ fn fire_db_triggers(
             cursors: trig_cursor_states(&d.source),
             row_count_slot: None,
             err_slots: [None; 3],
-            rules: Vec::new(),
+            rules: slots.1.clone(),
             cursor_fields: Vec::new(),
             trig_excs: d.excs.clone(),
             trig: None,
@@ -21608,27 +21612,93 @@ thread_local! {
     static DISCONNECT_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Re-read whether this file carries any database trigger.
-///
-/// Cheap and worth doing only where it can CHANGE: at the attach, and
-/// after DDL (a `CREATE TRIGGER ... ON CONNECT` in this very session
-/// must fire for the next transaction, and a DROP must stop firing).
-fn refresh_db_trigger_flag(database: &mut Option<Database>) {
-    let Some(db) = database.as_ref() else { return };
-    let any = [
-        DB_TRIG_CONNECT,
-        DB_TRIG_DISCONNECT,
-        DB_TRIG_TX_START,
-        DB_TRIG_TX_COMMIT,
-        DB_TRIG_TX_ROLLBACK,
+/// Does this file carry any database trigger, any DDL trigger, any body that
+/// names the transaction's id? Asked at every statement or commit and kept
+/// until a definition changes, whoever changes it: read once at the attach, a
+/// trigger created later, here or by another connection, did not fire until
+/// the next attach.
+impl Database {
+    fn has_db_triggers(&self) -> bool {
+        *self.meta_memo("db-triggers", "", || {
+            [DB_TRIG_CONNECT, DB_TRIG_DISCONNECT, DB_TRIG_TX_START, DB_TRIG_TX_COMMIT, DB_TRIG_TX_ROLLBACK]
+                .iter()
+                .any(|e| db_triggers_present(self, *e))
+        })
+    }
+
+    fn has_ddl_triggers(&self) -> bool {
+        *self.meta_memo("ddl-triggers", "", || db_ddl_triggers_present(self))
+    }
+
+    fn bodies_name_tx_id(&self) -> bool {
+        *self.meta_memo("tx-id-bodies", "", || bodies_name_tx_id(self))
+    }
+}
+
+/// Is `CURRENT_TRANSACTION` or `TRANSACTION_ID` in the source of a user's
+/// trigger, procedure, function or package? A statement may then run it, and
+/// its transaction is numbered before the statement starts ([prime_ctx_tx]).
+fn bodies_name_tx_id(db: &Database) -> bool {
+    [
+        ("RDB$TRIGGERS", "RDB$TRIGGER_SOURCE"),
+        ("RDB$PROCEDURES", "RDB$PROCEDURE_SOURCE"),
+        ("RDB$FUNCTIONS", "RDB$FUNCTION_SOURCE"),
+        ("RDB$PACKAGES", "RDB$PACKAGE_BODY_SOURCE"),
     ]
     .iter()
-    .any(|e| db_triggers_present(db, *e));
-    let any_ddl = db_ddl_triggers_present(db);
-    if let Some(db) = database.as_mut() {
-        db.has_db_triggers = any;
-        db.has_ddl_triggers = any_ddl;
+    .any(|(rel, source)| {
+        let mut found = false;
+        let mut scan = || -> Option<()> {
+            let (cols, descs) = sys_rel(db, rel)?;
+            let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+            let (src_f, sys_f) = (fid(source)?, fid("RDB$SYSTEM_FLAG")?);
+            let id = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, rel)?;
+            for_each_catalog_record(db, id, &[(0u8, descs)], usize::MAX, |v| {
+                if found || matches!(v.get(sys_f), Some(Value::Int(n)) if *n != 0) {
+                    return;
+                }
+                if let Some(Value::Blob(r, n)) = v.get(src_f) {
+                    found = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n)
+                        .is_some_and(|b| names_tx_id(&String::from_utf8_lossy(&b)));
+                }
+            });
+            Some(())
+        };
+        scan();
+        found
+    })
+}
+
+/// ON TRANSACTION START / COMMIT / ROLLBACK, for a transaction a client starts
+/// or ends by an operation of the protocol or by the statement (`SET
+/// TRANSACTION` and `COMMIT` are how isql does it). A ROLLBACK cannot be
+/// refused: what the body did goes back with the transaction.
+fn fire_tx_trigger(database: &mut Option<Database>, ctx: &SessionCtx, event: i64) -> Result<(), ExecErr> {
+    if IN_DB_TRIGGER.with(|f| f.get()) {
+        return Ok(());
     }
+    match fire_db_triggers(database, ctx, event) {
+        Err(_) if event == DB_TRIG_TX_ROLLBACK => Ok(()),
+        r => r,
+    }
+}
+
+/// The START trigger of a transaction that has just been opened. A raise there
+/// rolls the transaction back and its handle is gone (jrd.cpp,
+/// run_start_triggers' caller).
+fn fire_tx_start(database: &mut Option<Database>, ctx: &SessionCtx) -> Result<(), ExecErr> {
+    let fired = fire_tx_trigger(database, ctx, DB_TRIG_TX_START);
+    if fired.is_err() {
+        let (outcome, undone) = rollback_now(database);
+        undo_window_unwind(database, 0, undone);
+        reset_gen_windows(database);
+        let _ = end_transaction(database, outcome);
+        if let Some(d) = database.as_mut() {
+            d.close_tx();
+        }
+        publish_txs(database, ctx.attach_id);
+    }
+    fired
 }
 
 /// Is there any DDL trigger at all? The existence half of
@@ -22042,6 +22112,7 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
                 Some(Value::Int(v)) => *v,
                 _ => 0,
             },
+            slots: trig_slots(db, &name, &source),
             source,
             excs: Vec::new(),
             needs_db: false,
@@ -22138,7 +22209,7 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
     // what computes with it - `D + 1` - is planned over a database
     if !out.iter().any(|t| t.draws) {
         for t in out.iter_mut().filter(|t| !t.needs_db) {
-            t.needs_db = clock_beyond_new(&t.source);
+            t.needs_db = clock_beyond_new(&t.source) || names_tx_id(&t.source);
         }
     }
     // A DRAWING BODY BESIDE ONE THAT NEEDS THE DATABASE: they fire
@@ -22284,6 +22355,9 @@ fn trig_body_inlineable(s: &TrigStmt, table: &str) -> bool {
                 && otherwise.as_deref().is_none_or(|e| trig_body_inlineable(e, table))
         }
         TrigStmt::While { body, .. } | TrigStmt::ForRange { body, .. } => trig_body_inlineable(body, table),
+        // a transaction of its own over the published copy ([run_autonomous]):
+        // what it commits stays when the statement around it is undone
+        TrigStmt::Autonomous { body, .. } => trig_body_inlineable(body, table),
         TrigStmt::Block { stmts, handlers, .. } => {
             stmts.iter().all(|st| trig_body_inlineable(st, table))
                 && handlers.iter().all(|(_, h)| trig_body_inlineable(h, table))
@@ -22351,12 +22425,34 @@ fn collect_raise_names<'a>(s: &'a TrigStmt, out: &mut Vec<&'a String>) {
 /// 70000 into a SMALLINT local raises 22003 `At trigger` and fails the
 /// INSERT - where the untyped frame stored 1.005 and 'ab' in the row
 /// and inserted it.
-fn trig_slot_types(source: &str) -> Vec<Option<CastTarget>> {
+/// A type the CATALOG names - `TYPE OF COLUMN L.N`, a domain - is read there,
+/// with the domain's rule, which each write into the slot then checks; untyped,
+/// the NUMERIC(9,2) column's local held 1.005 too. A variable that would START
+/// as its domain's default is refused: nothing here starts it. Read when the
+/// trigger is loaded: one fires with no database to hand ([TrigDef::excs]).
+fn trig_slots(db: &Database, name: &str, source: &str) -> Result<TrigSlots, String> {
     let up = source.to_ascii_uppercase();
-    match find_word(&up, "BEGIN", 0) {
-        Some(begin_at) => declared_vars(&source[..begin_at]).into_iter().map(|(_, t)| t).collect(),
-        None => Vec::new(),
+    let Some(begin_at) = find_word(&up, "BEGIN", 0) else { return Ok(Default::default()) };
+    let (mut types, mut rules) = (Vec::new(), Vec::new());
+    for (n, text) in declared_var_texts(&source[..begin_at]) {
+        let refused = |why: &str| format!("trigger {}: variable {} {}", name.trim_end(), n, why);
+        let (ty, rule) = match catalog_decl_type(Some(db), &n, &text).map_err(|why| refused(&why))? {
+            None => (declared_type_target(&text), None),
+            Some((ty, rule, default)) => {
+                let masked = mask_literals(&text.to_ascii_uppercase());
+                if default.is_some() && !masked.contains('=') && find_word(&masked, "DEFAULT", 0).is_none() {
+                    return Err(refused("starts as its domain's default"));
+                }
+                (ty, rule)
+            }
+        };
+        types.push(ty);
+        rules.push(rule);
     }
+    if rules.iter().all(|r| r.is_none()) {
+        rules.clear();
+    }
+    Ok((types, rules))
 }
 
 fn trig_body_of(t: &TrigDef) -> Option<(TrigStmt, Vec<String>)> {
@@ -43200,7 +43296,7 @@ fn plan_insert_select(
             false
         }
     });
-    let src = plan_query_inner(s[sel..].trim(), db, &mut sink);
+    let (src, found) = plan_source_calling(s[sel..].trim(), db, &mut sink);
     if outer_set {
         STMT_OUTER.with(|t| *t.borrow_mut() = None);
     }
@@ -43258,6 +43354,10 @@ fn plan_insert_select(
         }
     }
     peel_delivery_wrap(&mut src);
+    let one_row = INSERT_VALUES_ROW.with(|c| c.get());
+    if !found.calls.is_empty() && !source_calls_run(db, &src, &found, one_row) {
+        return None;
+    }
     // an approximate source that is not a RUNTIME double - a literal,
     // ROUND / TRUNC, a conditional - into a DECFLOAT column refuses: the
     // engine stores the literal's text / evlRound's exact 2.68, where this
@@ -43271,7 +43371,8 @@ fn plan_insert_select(
         // a MERGE's NOT MATCHED INSERT desugars to this same statement,
         // so it follows). A ROUND / TRUNC / conditional source has no
         // spelling to re-read and keeps the refusal.
-        if !decfloat_source_is_const(&src, &listed, descs) {
+        // (planned again, its calls would be others)
+        if !found.calls.is_empty() || !decfloat_source_is_const(&src, &listed, descs) {
             return None;
         }
         let mut resink: Vec<Option<Descriptor>> = Vec::new();
@@ -43299,9 +43400,26 @@ fn plan_insert_select(
             cols,
             ov,
             src: Box::new(src),
+            calls: found.calls,
+            one_row,
         },
         params,
     ))
+}
+
+thread_local! {
+    /// the INSERT .. SELECT being planned was written as VALUES
+    static INSERT_VALUES_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `INSERT INTO T (..) VALUES (<values>)` planned as the one row of `SELECT
+/// <values> FROM RDB$DATABASE`.
+fn plan_insert_values_row(head: &str, values: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let as_select = format!("{}SELECT {} FROM RDB$DATABASE", head, values);
+    let was = INSERT_VALUES_ROW.with(|c| c.replace(true));
+    let planned = plan_insert(&as_select, db);
+    INSERT_VALUES_ROW.with(|c| c.set(was));
+    planned
 }
 
 fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
@@ -43414,10 +43532,19 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                 if let Some((_, subs)) = extract_subqueries(inner) {
                     let in_subs: usize = subs.iter().map(|q| mask_literals(q).matches('?').count()).sum();
                     if in_subs == mi.matches('?').count() {
-                        let as_select = format!("{}SELECT {} FROM RDB$DATABASE", &s[..vals_kw], inner);
-                        return plan_insert(&as_select, db);
+                        return plan_insert_values_row(&s[..vals_kw], inner, db);
                     }
                 }
+            }
+            // A STORED FUNCTION'S CALL runs in a SELECT's list, so a list with
+            // one is that SELECT's row too. A `?` would be typed by its target
+            // there, and DEFAULT has no SELECT spelling: refused, as was all.
+            if inner.contains('(')
+                && !mi.contains('?')
+                && find_word(&up, "DEFAULT", 0).is_none()
+                && db.as_ref().is_some_and(|d| user_function_sigs(d).keys().any(|n| sql_calls_name(&up, n)))
+            {
+                return plan_insert_values_row(&s[..vals_kw], inner, db);
             }
         }
         // A SUBQUERY AS A VALUE - `VALUES (1, (SELECT MAX(V) FROM P))`.
@@ -48882,7 +49009,7 @@ fn ddl_firing_for(
     database: &Option<Database>,
 ) -> Result<Option<(u32, String, &'static str)>, ExecErr> {
     let Some(db) = database.as_ref() else { return Ok(None) };
-    if !db.has_ddl_triggers || IN_DB_TRIGGER.with(|f| f.get()) {
+    if !db.has_ddl_triggers() || IN_DB_TRIGGER.with(|f| f.get()) {
         return Ok(None);
     }
     if matches!(
@@ -49286,8 +49413,8 @@ fn execute_dml_collecting_inner(
     // order (probed: the engine writes the source rows and returns ALL
     // of them as a cursor, in select order; a zero-row source is an
     // empty cursor with records affected 0).
-    if let Plan::InsertSelect { table, cols, ov, src } = plan {
-        return insert_select(table, cols, *ov, src, database, args, ctx, affected)
+    if let Plan::InsertSelect { table, cols, ov, src, calls, .. } = plan {
+        return insert_select(table, cols, *ov, src, calls, database, args, ctx, affected)
             .map(|n| (n, 0, 0));
     }
     if let Plan::RefusedEval(e) = plan {
@@ -88874,7 +89001,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         Plan::Returning { inner, .. } => {
             if matches!(
                 inner.as_ref(),
-                Plan::Insert { .. } | Plan::ViewTrig { action: 1, singleton: true, .. }
+                Plan::Insert { .. } | Plan::InsertSelect { one_row: true, .. } | Plan::ViewTrig { action: 1, singleton: true, .. }
             ) {
                 8
             } else {
@@ -95702,7 +95829,8 @@ impl Drop for CurTxScope {
 /// statement that NAMES the id (`CURRENT_TRANSACTION`, the SYSTEM key
 /// `TRANSACTION_ID`) before any write reserves it now, exactly as that
 /// write would have - the same number the transaction then keeps for
-/// its writes and its COMMIT. A read-only transaction, one whose first
+/// its writes and its COMMIT. So does any statement where a stored body names
+/// it, since the statement may run that body. A read-only transaction, one whose first
 /// write was a savepoint's or a block's, and a statement that names
 /// neither keep what they have (None: refused, NULL).
 fn prime_ctx_tx(database: &mut Option<Database>, text: &str) {
@@ -95715,7 +95843,7 @@ fn prime_ctx_tx(database: &mut Option<Database>, text: &str) {
     // like any other, only its writes are refused
     let reserved = db.tx.is_none()
         && db.owning_window().is_none()
-        && names_tx_id(text)
+        && (names_tx_id(text) || db.bodies_name_tx_id())
         && db.reserve_ctx_tx().is_ok();
     let tx = if db.under_autonomous() { None } else { db.tx };
     CUR_TX.with(|c| c.set(tx));
@@ -125417,6 +125545,66 @@ fn conjunctive_position(toks: &[Tok], at: usize) -> bool {
         .any(|&g| g > 0 && matches!(toks[g - 1], Tok::Not))
 }
 
+/// A SUBQUERY THAT IS A CONDITION OF ITS OWN - `WHERE (SELECT MAX(B) FROM
+/// T)`, `.. AND NOT (SELECT B ..)` - spelled `= TRUE`, which is what a
+/// boolean value as a condition means. Only one whose value IS a boolean:
+/// the engine refuses any other there, where `= TRUE` would convert it.
+fn boolean_subqueries_spelled(toks: &[Tok], subs: &[String], db: &Option<Database>) -> Option<Vec<Tok>> {
+    // the AND of a BETWEEN joins bounds, not conditions
+    let bounds_and = |at: usize| {
+        let mut depth = 0i32;
+        for t in toks[..at].iter().rev() {
+            match t {
+                Tok::RParen => depth += 1,
+                Tok::LParen if depth == 0 => return false,
+                Tok::LParen => depth -= 1,
+                Tok::Between if depth == 0 => return true,
+                Tok::And | Tok::Or if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        false
+    };
+    let mut after: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let Tok::Subq(n) = t else { continue };
+        // out of the parentheses that hold nothing else
+        let (mut lo, mut hi) = (i, i);
+        while lo > 0 && matches!((&toks[lo - 1], toks.get(hi + 1)), (Tok::LParen, Some(Tok::RParen))) {
+            lo -= 1;
+            hi += 1;
+        }
+        let opens = match lo.checked_sub(1).map(|p| (p, &toks[p])) {
+            None | Some((_, Tok::Or | Tok::Not | Tok::LParen)) => true,
+            Some((p, Tok::And)) => !bounds_and(p),
+            _ => false,
+        };
+        if !opens || !matches!(toks.get(hi + 1), None | Some(Tok::And | Tok::Or | Tok::RParen)) {
+            continue;
+        }
+        let plan = plan_query_inner(subs.get(*n)?, db, &mut Vec::new())?;
+        let sql_type = match &plan {
+            Plan::Scalar(_, _, _, ty) => ty.sql_type,
+            p => output_cols_of(p).first()?.sql_type,
+        };
+        if sql_type & !1 == 32764 {
+            after.push(i);
+        }
+    }
+    if after.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * after.len());
+    for (i, t) in toks.iter().enumerate() {
+        out.push(t.clone());
+        if after.contains(&i) {
+            out.push(Tok::Cmp(Cmp::Eq));
+            out.push(Tok::FnExpr(RawExpr::Bool(true)));
+        }
+    }
+    Some(out)
+}
+
 /// Replace every [Tok::Subq] in a WHERE token stream with the tokens its
 /// answer folds into. See the module comment above for the rewrites.
 /// None whenever a subquery's shape or context is outside the surface -
@@ -125448,6 +125636,8 @@ fn resolve_subqueries(
     // would bind the wrong value to it
     param_base: Option<usize>,
 ) -> Option<Vec<Tok>> {
+    let spelled = boolean_subqueries_spelled(toks, subs, db_opt);
+    let toks = spelled.as_deref().unwrap_or(toks);
     // THE ENCLOSING SCOPE, for the scanner that decides whether a
     // subquery names the outer row at all ([corr_scan]): the outer
     // relation under its binding key, its columns and their descriptors
@@ -132550,9 +132740,12 @@ impl TrigCtx {
             0 => self.old.as_ref(),
             1 => self.new.as_ref(),
             _ => return None,
-        }?;
+        };
         let fid = self.fid(name)?;
-        Some(row.get(fid).cloned().unwrap_or(Value::Null))
+        // OLD of an INSERT, NEW of a DELETE: there is no row, and every
+        // column of it is NULL (`COALESCE(NEW.ID, OLD.ID)` in a body for all
+        // three actions)
+        Some(row.and_then(|r| r.get(fid)).cloned().unwrap_or(Value::Null))
     }
 }
 
@@ -134703,6 +134896,78 @@ enum TxEnd {
     RollbackNoImage,
 }
 
+/// The rows of an INSERT's source that calls stored functions, all of them
+/// before the first is written. The per-row runners first, the memo for what
+/// they do not take and only pure functions are in ([memo_fn_rows]). The
+/// values of a call around this one ([FN_VALS]) are kept, as [psql_rows] does.
+fn insert_source_rows(
+    database: &mut Option<Database>,
+    src: &Plan,
+    calls: &[FnCall],
+    args: &[WireParam],
+    ctx: &SessionCtx,
+) -> Result<Vec<Vec<Value>>, EvalErr> {
+    let kept = FN_VALS.with(|m| m.borrow().clone());
+    let rows = match materialise_user_fn_rows(database, src, calls, args, ctx) {
+        Err(EvalErr::Unsupported)
+            if database.as_ref().is_some_and(|d| calls.iter().all(|c| user_fn_pure(d, &c.name, &mut Vec::new()))) =>
+        {
+            memo_fn_rows(database, src, calls, args, ctx)
+        }
+        r => r,
+    };
+    FN_VALS.with(|m| *m.borrow_mut() = kept);
+    rows
+}
+
+/// What planning an INSERT's source found of stored functions.
+struct SourceCalls {
+    calls: Vec<FnCall>,
+    /// a call stands in the source's WHERE ([FN_LEXED])
+    lexed: bool,
+}
+
+/// Plan an INSERT's source with its stored function calls gathered apart from
+/// those of the statement or body around it.
+fn plan_source_calling(
+    text: &str,
+    db: &Option<Database>,
+    sink: &mut Vec<Option<Descriptor>>,
+) -> (Option<Plan>, SourceCalls) {
+    let sigs = db.as_ref().map(user_function_sigs).unwrap_or_default();
+    let up = mask_literals(&text.to_ascii_uppercase());
+    if !sigs.keys().any(|n| sql_calls_name(&up, n)) {
+        return (plan_query_inner(text, db, sink), SourceCalls { calls: Vec::new(), lexed: false });
+    }
+    USER_FNS.with(|m| *m.borrow_mut() = sigs);
+    let calls = FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let lex = LEX_USER_FNS.with(|a| a.replace(true));
+    let was_lexed = FN_LEXED.with(|f| f.replace(false));
+    let nested = FN_NESTED.with(|f| f.replace(false));
+    let plan = plan_query_inner(text, db, sink);
+    FN_NESTED.with(|f| f.set(nested));
+    let lexed = FN_LEXED.with(|f| f.replace(was_lexed));
+    LEX_USER_FNS.with(|a| a.set(lex));
+    let calls = FN_CALLS.with(|l| std::mem::replace(&mut *l.borrow_mut(), calls));
+    (plan, SourceCalls { calls, lexed })
+}
+
+/// May an INSERT's source run these calls? The engine runs them between its
+/// rows, so over more than one a function may read nothing the statement
+/// writes: it is pure. The one row of a VALUES is computed before anything is
+/// written, and a function that only reads answers the same there.
+fn source_calls_run(db: &Option<Database>, src: &Plan, found: &SourceCalls, one_row: bool) -> bool {
+    let Some(d) = db.as_ref() else { return false };
+    let was = FN_LEXED.with(|f| f.replace(found.lexed));
+    let plannable = fn_plannable(src, &found.calls, db);
+    FN_LEXED.with(|f| f.set(was));
+    plannable
+        && found.calls.iter().all(|c| match one_row {
+            true => user_fn_keeps_to(d, &c.name, &FN_WRITES, &mut Vec::new()),
+            false => user_fn_pure(d, &c.name, &mut Vec::new()),
+        })
+}
+
 /// Run `INSERT INTO <t> (cols) [OVERRIDING ...] SELECT ...`: materialise
 /// the PREPARED source plan's rows, then insert each one as a literal
 /// INSERT through the ordinary path. Returns the row count.
@@ -134729,6 +134994,7 @@ fn insert_select(
     cols: &[String],
     ov: Overriding,
     src: &Plan,
+    calls: &[FnCall],
     database: &mut Option<Database>,
     args: &[WireParam],
     ctx: &SessionCtx,
@@ -134750,7 +135016,12 @@ fn insert_select(
             })
         }
     };
-    let rows = {
+    let rows = if !calls.is_empty() {
+        insert_source_rows(database, src, calls, args, ctx).map_err(|e| match e {
+            EvalErr::Unsupported => "the SELECT feeding this INSERT is not one this server can run".into(),
+            e => ExecErr::Eval(e),
+        })?
+    } else {
         let db = database.as_ref().ok_or("no database attached")?;
         // `args` reaches the source now: a WHERE-clause `?` binds here
         // exactly as it does in a bare SELECT - and a SELECT-LIST one (a
@@ -142312,6 +142583,16 @@ fn fn_row_val(id: u32, values: &[Value]) -> Option<Value> {
 /// WHERE ID < FC()`, FC counting T, deletes ONE row of three - the count
 /// falls as the rows go), which a pre-pass cannot reproduce.
 fn user_fn_pure(db: &Database, name: &str, seen: &mut Vec<String>) -> bool {
+    user_fn_keeps_to(db, name, &FN_WRITES, seen) && user_fn_keeps_to(db, name, &FN_READS, &mut Vec::new())
+}
+
+/// The words of a body that writes, and of one that reads (or draws, or sets a
+/// context) beyond its arguments.
+const FN_WRITES: [&str; 7] = ["INSERT", "UPDATE", "DELETE", "MERGE", "EXECUTE", "POST_EVENT", "AUTONOMOUS"];
+const FN_READS: [&str; 6] = ["SELECT", "GEN_ID", "NEXT", "RDB$SET_CONTEXT", "CURSOR", "FOR"];
+
+/// Is none of these words in the function's body, nor in that of one it calls?
+fn user_fn_keeps_to(db: &Database, name: &str, words: &[&str], seen: &mut Vec<String>) -> bool {
     let key = name.to_ascii_uppercase();
     if seen.contains(&key) {
         return true;
@@ -142319,16 +142600,13 @@ fn user_fn_pure(db: &Database, name: &str, seen: &mut Vec<String>) -> bool {
     seen.push(key);
     let Some(meta) = load_function(db, name) else { return false };
     let up = mask_literals(&meta.source.to_ascii_uppercase());
-    for w in [
-        "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "EXECUTE", "GEN_ID", "NEXT", "RDB$SET_CONTEXT", "POST_EVENT",
-        "AUTONOMOUS", "CURSOR", "FOR",
-    ] {
+    for w in words {
         if find_word(&up, w, 0).is_some() {
             return false;
         }
     }
     let callees: Vec<String> = user_function_sigs(db).keys().filter(|n| sql_calls_name(&up, n)).cloned().collect();
-    callees.iter().all(|c| user_fn_pure(db, c, seen))
+    callees.iter().all(|c| user_fn_keeps_to(db, c, words, seen))
 }
 
 /// May this UPDATE / DELETE run the stored calls its WHERE holds - the
@@ -143915,9 +144193,10 @@ fn fire_triggers(
         let (body, names) = trig_body_of(d).ok_or_else(|| {
             ExecErr::Text(format!("trigger {} is outside this server's PSQL surface", d.name))
         })?;
+        let slots = d.slots.clone().map_err(ExecErr::Text)?;
         let mut frame = PsqlFrame {
  stop_after: None,
-            types: trig_slot_types(&d.source),
+            types: slots.0.clone(),
             lit_cs: d.lit_cs,
             cast_cs: d.cast_cs,
             vars: vec![Value::Null; names.len()],
@@ -143928,7 +144207,7 @@ fn fire_triggers(
             cursors: trig_cursor_states(&d.source),
             row_count_slot: None,
             err_slots: [None; 3],
-            rules: Vec::new(),
+            rules: slots.1.clone(),
             cursor_fields: Vec::new(),
             trig_excs: d.excs.clone(),
             trig: Some(TrigCtx {
@@ -143956,7 +144235,7 @@ fn fire_triggers(
             };
             let mut scout = PsqlFrame {
  stop_after: None,
-            types: trig_slot_types(&d.source),
+            types: slots.0.clone(),
             lit_cs: d.lit_cs,
             cast_cs: d.cast_cs,
                 vars: vec![Value::Null; names.len()],
@@ -143967,7 +144246,7 @@ fn fire_triggers(
                 cursors: trig_cursor_states(&d.source),
                 row_count_slot: None,
                 err_slots: [None; 3],
-                rules: Vec::new(),
+                rules: slots.1.clone(),
                 cursor_fields: Vec::new(),
                 trig_excs: d.excs.clone(),
                 trig: frame.trig.clone(),
@@ -152078,10 +152357,6 @@ fn after_auth(
         };
         db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).push(row);
     }
-    // DOES THIS FILE CARRY DATABASE TRIGGERS AT ALL? Read once, here,
-    // so a file with none - which is nearly every file - pays nothing
-    // per commit.
-    refresh_db_trigger_flag(&mut database);
     // ON CONNECT, BEFORE THE ATTACH IS ANSWERED. A raise here REFUSES
     // THE ATTACH - the engine answers the body's own exception and the
     // connection does not open, which is what makes an ON CONNECT
@@ -152465,19 +152740,13 @@ fn after_auth(
                 // started - so what the body writes is that
                 // transaction's, and a raise here takes the transaction
                 // with it rather than leaving a half-started one
-                if !IN_DB_TRIGGER.with(|f| f.get()) {
-                    if let Err(e) = fire_db_triggers(
-                        &mut database,
-                        &SessionCtx { user, attach_id },
-                        DB_TRIG_TX_START,
-                    ) {
-                        let mut w = W::default();
-                        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-                        exec_err_items(&mut w, &e);
-                        w.int(0);
-                        w.send(&mut s, &mut enc)?;
-                        continue;
-                    }
+                if let Err(e) = fire_tx_start(&mut database, &SessionCtx { user, attach_id }) {
+                    let mut w = W::default();
+                    w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+                    exec_err_items(&mut w, &e);
+                    w.int(0);
+                    w.send(&mut s, &mut enc)?;
+                    continue;
                 }
                 respond(&mut s, &mut enc, h)?;
             }
@@ -152570,6 +152839,14 @@ fn after_auth(
                         };
                     }
                     publish_txs(&database, attach_id);
+                    if let Err(e) = fire_tx_start(&mut database, &SessionCtx { user, attach_id }) {
+                        let mut w = W::default();
+                        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+                        exec_err_items(&mut w, &e);
+                        w.int(0);
+                        w.send(&mut s, &mut enc)?;
+                        continue;
+                    }
                     h
                 } else {
                     None
@@ -153879,6 +154156,20 @@ fn after_auth(
                         } else {
                             respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
                         }
+                    } else if let Some(e) = match &*plan {
+                        Plan::TxControl { rollback, .. } => {
+                            let event = if *rollback { DB_TRIG_TX_ROLLBACK } else { DB_TRIG_TX_COMMIT };
+                            fire_tx_trigger(&mut database, &SessionCtx { user, attach_id }, event).err()
+                        }
+                        _ => None,
+                    } {
+                        // the body's raise stops the COMMIT, as op_commit's does
+                        last_dml = (0, 0, 0);
+                        let mut w = W::default();
+                        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+                        exec_err_items(&mut w, &e);
+                        w.int(0);
+                        w.send(&mut s, &mut enc)?;
                     } else if let Some((name, on_type, n)) = match &*plan {
                         Plan::TxControl { rollback: false, .. } => commit_refusal(&database),
                         _ => None,
@@ -156104,22 +156395,14 @@ fn after_auth(
                 // being transactional). A commit trigger's raise stops
                 // the COMMIT; the transaction stays open, as the
                 // engine's does.
-                if !IN_DB_TRIGGER.with(|f| f.get()) {
-                    let event = if rollback { DB_TRIG_TX_ROLLBACK } else { DB_TRIG_TX_COMMIT };
-                    match fire_db_triggers(&mut database, &SessionCtx { user, attach_id }, event) {
-                        Ok(()) => {}
-                        Err(e) if !rollback => {
-                            let mut w = W::default();
-                            w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-                            exec_err_items(&mut w, &e);
-                            w.int(0);
-                            w.send(&mut s, &mut enc)?;
-                            continue;
-                        }
-                        // a ROLLBACK cannot be refused - everything the
-                        // body did goes back with the transaction anyway
-                        Err(_) => {}
-                    }
+                let event = if rollback { DB_TRIG_TX_ROLLBACK } else { DB_TRIG_TX_COMMIT };
+                if let Err(e) = fire_tx_trigger(&mut database, &SessionCtx { user, attach_id }, event) {
+                    let mut w = W::default();
+                    w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+                    exec_err_items(&mut w, &e);
+                    w.int(0);
+                    w.send(&mut s, &mut enc)?;
+                    continue;
                 }
                 // ...and so does the deferred work's dependency check
                 // (tra.cpp: the commit triggers, then DFW_perform_work):
@@ -161532,8 +161815,6 @@ mod tests {
             apart: false,
             local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
-            has_db_triggers: false,
-            has_ddl_triggers: false,
             ddl_deferred: Vec::new(),
             attachments: {
                 let g = std::sync::Arc::new(DbGate::default());
@@ -161858,8 +162139,6 @@ mod tests {
             apart: false,
             local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
-            has_db_triggers: false,
-            has_ddl_triggers: false,
             ddl_deferred: Vec::new(),
             attachments: {
                 let g = std::sync::Arc::new(DbGate::default());
@@ -165243,8 +165522,6 @@ mod tests {
             apart: false,
             local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
-            has_db_triggers: false,
-            has_ddl_triggers: false,
             ddl_deferred: Vec::new(),
             attachments: {
                 let g = std::sync::Arc::new(DbGate::default());
@@ -172543,6 +172820,8 @@ mod tests {
             stmt_type_announced(
                 &Plan::InsertSelect {
                     table: "DST".into(),
+                    calls: Vec::new(),
+                    one_row: false,
                     cols: vec!["X".into()],
                     ov: Overriding::None,
                     src: Box::new(Plan::Scalar(
@@ -172606,6 +172885,8 @@ mod tests {
         let upsert = Plan::UpdateOrInsert { update: update(), insert: insert(), upd_args: Vec::new() };
         let insel = Plan::InsertSelect {
             table: "DST".into(),
+            calls: Vec::new(),
+            one_row: false,
             cols: vec!["X".into()],
             ov: Overriding::None,
             src: Box::new(Plan::Scalar(ScalarVal::Fixed(Some(1)), "X".into(), None, ScalarTy::int64())),
@@ -172625,6 +172906,8 @@ mod tests {
         assert_eq!(
             stmt_type_of(&wrap(Plan::InsertSelect {
                 table: "DST".into(),
+                calls: Vec::new(),
+                one_row: false,
                 cols: vec!["X".into()],
                 ov: Overriding::None,
                 src: Box::new(Plan::Scalar(ScalarVal::Fixed(Some(1)), "X".into(), None, ScalarTy::int64())),
@@ -175233,8 +175516,6 @@ mod tests {
             apart: false,
             local_uses: Default::default(),
             overlaid: std::cell::RefCell::new(None),
-            has_db_triggers: false,
-            has_ddl_triggers: false,
             ddl_deferred: Vec::new(),
             attachments: {
                 let g = std::sync::Arc::new(DbGate::default());
