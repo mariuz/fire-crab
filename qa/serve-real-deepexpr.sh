@@ -111,6 +111,10 @@ agrees "1000 chained ||"  "SELECT OCTET_LENGTH($(chain x '||' 1000 "'a'")) AS X 
 agrees "2000 chained ||"  "SELECT OCTET_LENGTH($(chain x '||' 2000 "'a'")) AS X FROM RDB\$DATABASE"
 agrees "1000 chained +"   "SELECT $(chain x '+' 1000 '1') AS X FROM RDB\$DATABASE"
 agrees "2000 chained +"   "SELECT $(chain x '+' 2000 '1') AS X FROM RDB\$DATABASE"
+# (a date in the chain, or a DECFLOAT, takes its own rules at every level)
+agrees "1000 days on a date" "SELECT DATE '2024-01-01' + $(chain x '+' 1000 '1') AS X FROM RDB\$DATABASE"
+agrees "300 DECFLOATs on a timestamp" "SELECT TIMESTAMP '2024-01-01 00:00:00' + $(chain x '+' 300 "CAST('1.5' AS DECFLOAT(16))") AS X FROM RDB\$DATABASE"
+agrees "300 numerics on a time" "SELECT TIME '01:00:00' - $(chain x '-' 300 '0.25') AS X FROM RDB\$DATABASE"
 agrees "400 nested parens" "SELECT $(python3 -c "print('('*400 + '1' + ')'*400)") AS X FROM RDB\$DATABASE"
 agrees "an ordinary expression (control)" "SELECT ID + 1, S || 'x' FROM T ORDER BY ID"
 

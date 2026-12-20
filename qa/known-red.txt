@@ -26,6 +26,5 @@ explit 11 engine-build a 2^63 significand exponent literal: INT128 on 2182, DECF
 exeselect 1 open section 17: REGR_INTERCEPT's last digit off the BLR path (-3.124999999999999 vs ..98)
 widenum 1 open the same last-digit class over INT128 / NUMERIC(9,2)
 textcolcmp 2 open a 131-byte text into a DOUBLE: the engine's 130-byte conversion cap
-numericwhere 1 open a DECFLOAT division's rendering
 dffuncs 2 open TOTALORDER over a signalling NaN
 virtualrel 2 open RDB$CONFIG row drift against the installed build

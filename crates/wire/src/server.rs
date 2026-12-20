@@ -23423,8 +23423,6 @@ fn numeric_subtype(e: &Expr, descs: &[Descriptor]) -> i16 {
             1 | 2 => pc.sub_type as i16,
             _ => 0,
         },
-        // a date moved by a NUMERIC is a date: none of the amount's code
-        Expr::Bin(..) if matches!(e.type_of(descs), Some(ExprType::Temporal(_))) => 0,
         // a temporal difference carries its own family code, and it is
         // NOT a blanket 1: a DATE pair is 0, and this function is called
         // for Int-typed expressions too - which is exactly the path a
@@ -23446,7 +23444,12 @@ fn numeric_subtype(e: &Expr, descs: &[Descriptor]) -> i16 {
                 0
             }
         }
-        Expr::Bin(a, _, b) => numeric_subtype(a, descs).max(numeric_subtype(b, descs)),
+        // a date moved by a NUMERIC is a date: none of the amount's code
+        Expr::Bin(a, _, b) => match numeric_subtype(a, descs).max(numeric_subtype(b, descs)) {
+            0 => 0,
+            _ if matches!(e.type_of(descs), Some(ExprType::Temporal(_))) => 0,
+            s => s,
+        },
         Expr::Coalesce(v) => v.iter().map(|x| numeric_subtype(x, descs)).max().unwrap_or(0),
         // NULLIF's value IS its first operand - the second one only
         // decides whether the answer is NULL - so the family code comes
@@ -114727,27 +114730,27 @@ impl Expr {
                 ExprType::Approx => Some(ExprType::Approx),
                 ExprType::Text | ExprType::Temporal(_) | ExprType::Bool => None,
             },
-            // a date beside a NULL LITERAL: the engine takes the NULL for
-            // another date and has no sum of two (*Adding two DATE values or
-            // two TIME values is not allowed*); a typed NULL is a number
-            Expr::Bin(a, ArithOp::Add, b)
-                if (matches!(**a, Expr::Null) && matches!(b.type_of(descs), Some(ExprType::Temporal(_))))
-                    || (matches!(**b, Expr::Null) && matches!(a.type_of(descs), Some(ExprType::Temporal(_)))) =>
-            {
-                None
-            }
-            // a DECFLOAT has no type here of its own; as a count of days or
-            // seconds it is one more number
-            Expr::Bin(a, op @ (ArithOp::Add | ArithOp::Sub), b)
-                if matches!(a.type_of(descs), Some(ExprType::Temporal(_)))
-                    && df_agg_engine_width(b, descs).is_some()
-                    || matches!(op, ArithOp::Add)
-                        && df_agg_engine_width(a, descs).is_some()
-                        && matches!(b.type_of(descs), Some(ExprType::Temporal(_))) =>
-            {
-                a.type_of(descs).or_else(|| b.type_of(descs))
-            }
-            Expr::Bin(a, op, b) => match (a.type_of(descs)?, b.type_of(descs)?) {
+            // (each side is asked ONCE: a guard that asked again doubled the walk
+            // at every level, and a chain of forty `+` never finished)
+            Expr::Bin(a, op, b) => match (a.type_of(descs), b.type_of(descs)) {
+                // a date beside a NULL LITERAL: the engine takes the NULL for
+                // another date and has no sum of two (*Adding two DATE values or
+                // two TIME values is not allowed*); a typed NULL is a number
+                (Some(ExprType::Temporal(_)), _) if matches!(op, ArithOp::Add) && matches!(**b, Expr::Null) => None,
+                (_, Some(ExprType::Temporal(_))) if matches!(op, ArithOp::Add) && matches!(**a, Expr::Null) => None,
+                // a DECFLOAT has no type here of its own; as a count of days or
+                // seconds it is one more number
+                (x @ Some(ExprType::Temporal(_)), _)
+                    if matches!(op, ArithOp::Add | ArithOp::Sub) && df_agg_engine_width(b, descs).is_some() =>
+                {
+                    x
+                }
+                (_, y @ Some(ExprType::Temporal(_)))
+                    if matches!(op, ArithOp::Add) && df_agg_engine_width(a, descs).is_some() =>
+                {
+                    y
+                }
+                (x, y) => match (x?, y?) {
                 // pure integer arithmetic stays integer
                 (ExprType::Int, ExprType::Int) => Some(ExprType::Int),
                 // any numeric operand (with an integer or another numeric)
@@ -114830,6 +114833,7 @@ impl Expr {
                     }
                 }
                 _ => None, // a text operand is not arithmetic
+                },
             },
             Expr::Concat(a, b) => {
                 // both operands must be typeable; the engine coerces each
