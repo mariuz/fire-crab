@@ -40,8 +40,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 ## 2026-12-20 — A cancel that comes as a call ends (`qa/serve-real-pendingcancel.sh`)
 
 - An `op_cancel` that arrives during a call which ends without taking it raises in the next call (Fixed), as
-  on the engine; it was dropped. One that finds the attachment idle is dropped by both. Upstream's
-  `core_6458` met this under load. 32 orders of raise, disable and enable are compared.
+  on the engine; it was dropped. This follows the engine's source (`ATT_cancel_raise`): a race, so no gate
+  compares it. One that finds the attachment idle is dropped by both: 32 orders of raise, disable and enable
+  are compared.
+- Upstream's `core_6458` can miss under load on either server. With Ctrl-C sent at 220 delays spread over the
+  first 150 ms, isql ended with no message 64 times on the engine and 39 times here.
 
 ## 2026-12-20 — Views over a UNION (`qa/serve-real-unionview.sh`)
 

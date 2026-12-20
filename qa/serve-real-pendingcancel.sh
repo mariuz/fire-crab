@@ -4,7 +4,7 @@
 # order of raise, disable and enable, after an attach and inside a
 # transaction; the same driver script against both servers.
 # (One that comes during a call which ends without taking it raises in the
-# next call: a race by nature, upstream's core_6458 meets it under load.)
+# next call: a race by nature, and not compared here.)
 #
 #   qa/serve-real-pendingcancel.sh [port]
 #

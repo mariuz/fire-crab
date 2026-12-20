@@ -447,7 +447,7 @@ pin "5 columns, an alias and a column" "CREATE VIEW VV AS SELECT ID, 2 AS TWO, S
 pin "5 a list over a column and a literal" "CREATE VIEW VX (A, B) AS SELECT ID, 1 FROM T1; COMMIT; $VF'VX' ORDER BY RDB\$FIELD_POSITION;" "RDB\$FIELD_NAME|A|B"
 refused "5 RECORDED a parenthesised column is a column to the engine" "CREATE VIEW VL AS SELECT (ID) FROM T1; COMMIT; $VF'VL';" "RDB\$FIELD_NAME|ID"
 pin "5 SELECT * (answers since the view-star chunk: [view_stars_written_out])" "CREATE VIEW VST AS SELECT * FROM T1; COMMIT; $VF'VST' ORDER BY RDB\$FIELD_POSITION;" "RDB\$FIELD_NAME|ID|N|S"
-refused "5 RECORDED a union names by its first branch" "CREATE VIEW VZ AS SELECT ID FROM T1 UNION SELECT 1 FROM T1; COMMIT; $VF'VZ';" "RDB\$FIELD_NAME|ID"
+pin "5 a union names by its first branch" "CREATE VIEW VZ AS SELECT ID FROM T1 UNION SELECT 1 FROM T1; COMMIT; $VF'VZ';" "RDB\$FIELD_NAME|ID"
 pin "5 a union whose first branch does not name" "CREATE VIEW VZ2 AS SELECT 1 FROM T1 UNION SELECT ID FROM T1;" "$(cv VZ2)"
 refused "5 RECORDED a duplicate column name is the catalog's unique-key violation" "CREATE VIEW VJ AS SELECT ID, ID FROM T1;" "Statement failed, SQLSTATE = 23000|unsuccessful metadata update|-CREATE VIEW \"PUBLIC\".\"VJ\" failed|-violation of PRIMARY or UNIQUE KEY constraint \"RDB\$INDEX_72\" on table \"SYSTEM\".\"RDB\$RELATION_FIELDS\"|-Problematic key value is (\"RDB\$FIELD_NAME\" = 'ID', \"RDB\$SCHEMA_NAME\" = 'PUBLIC', \"RDB\$PACKAGE_NAME\" = NULL, \"RDB\$RELATION_NAME\" = 'VJ')"
 
