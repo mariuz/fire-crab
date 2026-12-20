@@ -20,7 +20,7 @@ ENG="$D/stmtforms-eng.fdb"; FC="$D/stmtforms-fc.fdb"; LOG="/tmp/fc-serve-stmtfor
 mkdir -p "$D"; rm -f "$ENG" "$FC"
 built=$("$ISQL" -q -user "$U" -pas "$P" 2>&1 <<SQL
 create database '127.0.0.1/3050:$ENG' user '$U' password '$P' page_size 8192;
-create table t (id int, x int, s varchar(5));
+create table t (id int, x int, s varchar(5)); create table w (id int, x int);
 commit;
 insert into t values (1, 10, 'a'); insert into t values (2, null, 'b'); insert into t values (3, 30, 'b');
 commit;
@@ -97,6 +97,40 @@ proc "over two columns" "(a int, b int) as begin for select coalesce(x, id), cou
 proc "over a grouped column" "(a int, b int) as begin for select coalesce(x, 0), count(*) from t group by x into :a, :b do suspend; end"
 proc "a system function" "(a int, b int) as begin for select abs(x), count(*) from t group by 1 having count(*) > 0 into :a, :b do suspend; end"
 proc "DECODE, ordered" "(a int, b int) as begin for select decode(s, 'a', 1, 2), count(*) from t group by 1 order by 1 into :a, :b do suspend; end"
+proc "CASE" "(a varchar(20), b int) as begin for select case when x > 10 then 1 else 0 end, count(*) from t group by 1 into :a, :b do suspend; end"
+proc "NULLIF" "(a int, b int) as begin for select nullif(x, 10), count(*) from t group by 1 into :a, :b do suspend; end"
+proc "an expression over the key" "(a int, b int) as begin for select coalesce(x, 0) + 1, count(*) from t group by coalesce(x, 0) into :a, :b do suspend; end"
+# a scalar subquery whose item is an expression
+while IFS='|' read -r label b; do proc "$label" "(a int) as begin $b end"; done <<'Q'
+a subquery's expression|a = (select x + 1 from t where id = 3); suspend;
+...a function|a = (select coalesce(x, 0) from t where id = 2); suspend;
+...a literal|a = (select 5 from t where id = 3); suspend;
+over an aggregate|a = (select max(id) + 1 from t); suspend;
+over two|a = (select max(x) - min(x) from t); suspend;
+over one twice|a = (select max(id) * max(id) from t); suspend;
+with a WHERE|a = (select coalesce(max(id), 0) + 1 from t where id < 3); suspend;
+over COUNT(*)|a = (select 1 + count(*) from t); suspend;
+negated|a = (select -max(id) from t); suspend;
+cast|a = (select cast(max(id) as bigint) from t); suspend;
+with an outer column|for select (select max(t2.id) + t.x from t t2) from t into :a do suspend;
+in a WHERE, correlated|for select id from t where id < (select max(t2.id) + 1 from t t2 where t2.id <> t.id) into :a do suspend;
+...with no aggregate|for select id from t where id < (select t2.id + 1 from t t2 where t2.id = t.id) into :a do suspend;
+in an IF|if ((select max(id) + 1 from t) > 2) then a = 1; suspend;
+two, added|a = (select x from t where id = 3) + (select max(id) from t); suspend;
+two, in COALESCE|a = coalesce((select x from t where id = 2), (select max(id) from t)); suspend;
+two, under AND in an IF|if ((select max(id) from t) > 2 and (select x from t where id = 3) > 2) then a = 1; suspend;
+two, as an item|for select (select x from t where id = 3) + (select max(id) from t) from t into :a do suspend;
+two, in a WHERE|select max(id) from t where x > (select id from t where id = 3) + (select max(id) from t) into :a; suspend;
+Q
+wrote() { # <label> <statement>: what it leaves in W, and its stored form
+    n=$((n + 1)); local p="P$n"
+    same "$1" "set term ^; create procedure $p returns (a int) as begin delete from w; insert into w (id, x) values (1, 10); $2 select count(*) from w into :a; suspend; end^ set term ;^ commit; select hex_encode(cast(rdb\$procedure_blr as varchar(2000) character set octets)) h from rdb\$procedures where rdb\$procedure_name = '$p'; select * from $p; commit; select id, x from w order by id;"
+}
+wrote "INSERT of the next number" "insert into w (id, x) values ((select max(id) + 1 from w), 5);"
+wrote "INSERT, the subquery inside" "insert into w (id, x) values ((select coalesce(max(id), 0) from w) + 1, 5);"
+wrote "UPDATE from one" "update w set x = (select max(id) + 1 from t) where id = 1;"
+refused "a column beside the aggregate" "set term ^; create procedure px returns (a int) as begin a = (select id + max(id) from t); suspend; end^"
+refused "a subquery in the item of one" "set term ^; create procedure px returns (a int) as begin a = (select max(id) + (select min(id) from t) from t); suspend; end^"
 refused "a required argument left out" "set term ^; execute block returns (r int) as declare function f(a int, b int = 3) returns int as begin return a * b; end begin r = f(); suspend; end^"
 refused "one too many" "set term ^; execute block returns (r int) as declare function f(a int, b int = 3) returns int as begin return a * b; end begin r = f(1, 2, 3); suspend; end^"
 refused "a column under an expression key" "set term ^; create procedure px returns (a int, b int) as begin for select x, count(*) from t group by coalesce(x, 0) into :a, :b do suspend; end^"

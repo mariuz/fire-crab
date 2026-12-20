@@ -560,7 +560,9 @@ pub enum Stmt {
     /// blr_modify under its writing loop: the relation, the context of
     /// the row the loop is on, and the assignments to the new record
     /// (source expression, field name).
-    Modify { relation: String, org: u8, sets: Vec<(Expr, String)> },
+    /// `ahead`: an assignment holds a subquery, so the loop works out every
+    /// row's values before it writes the first ([Exec::ready])
+    Modify { relation: String, org: u8, sets: Vec<(Expr, String)>, ahead: bool },
     /// blr_start_savepoint .. blr_end_savepoint: what the statement
     /// wrote is undone when it ends in an error.
     Savepoint(Box<Stmt>),
@@ -749,9 +751,10 @@ pub struct Request {
     pub order: Vec<(u32, std::mem::Discriminant<Stmt>)>,
     /// the routines the body declares
     pub subs: Vec<std::sync::Arc<SubRoutine>>,
-    /// it reads a [Stream::Series], which nothing else runs in a body: its
-    /// errors are placed by whoever runs the request
-    pub series: bool,
+    /// it holds what nothing else runs in a body - a [Stream::Series], a
+    /// subquery in an UPDATE's assignments: its errors are whole, and placed,
+    /// from here
+    pub only_here: bool,
 }
 
 // ---------------------------------------------------------------- parse
@@ -789,6 +792,8 @@ struct P<'a> {
     /// the contexts of the series opened so far ([Stream::Series]): a field
     /// of one is read by slot, there being no relation to find it in
     series: Vec<u8>,
+    /// a [Stmt::Modify] with `ahead` was read
+    ahead: bool,
 }
 
 impl<'a> P<'a> {
@@ -1990,12 +1995,11 @@ impl<'a> P<'a> {
             }
             blr::FOR if self.b.get(self.i) == Some(&blr::MARKS) => self.writing_for(),
             blr::FOR => {
-                let before = self.rses;
                 let rse = self.rse_entry()?;
                 // a foreign key's action: the loop the system wrote, which
                 // carries no blr_marks
                 if self.trigger && self.allow_writes && matches!(self.b.get(self.i), Some(&blr::MODIFY) | Some(&blr::ERASE)) {
-                    return self.writing_body(rse, before);
+                    return self.writing_body(rse);
                 }
                 self.loop_over(None, rse)
             }
@@ -2187,6 +2191,7 @@ impl<'a> P<'a> {
             return Err("blr_modify of another stream than its loop's unconverted".into());
         }
         self.positioned_marks()?;
+        let before = self.rses;
         let prev = self.field_target.replace(new);
         let inner = self.stmt();
         self.field_target = prev;
@@ -2201,7 +2206,9 @@ impl<'a> P<'a> {
                 _ => return Err("a statement under blr_modify that is not an assignment to its record unconverted".into()),
             }
         }
-        Ok(Stmt::Modify { relation, org, sets })
+        let ahead = self.rses != before;
+        self.ahead |= ahead;
+        Ok(Stmt::Modify { relation, org, sets, ahead })
     }
 
     /// ForRangeNode::parse, the verb already consumed: clauses by tag, to
@@ -2241,10 +2248,11 @@ impl<'a> P<'a> {
     ///   - marks = MARK_FOR_UPDATE alone (Nodes.h: 0x04; a MERGE's and a
     ///     positioned statement's carry other bits);
     ///   - the source is ONE relation with at most a boolean - no sort,
-    ///     FIRST/SKIP, plan - and no subquery, in the source or in an
-    ///     assignment: the engine fetches the loop's rows one at a time
-    ///     and a subquery over the relation being written sees the rows
-    ///     already changed, which a source opened whole does not model;
+    ///     FIRST/SKIP, plan. A subquery, in the source or in an assignment,
+    ///     reads what stood before the statement - neither the rows it has
+    ///     changed nor what their triggers did (measured on 2182) - so the
+    ///     source is opened whole and the assignments' values are worked
+    ///     out before the first write;
     ///   - the statement under the loop is the modify or the erase of
     ///     that very stream.
     fn writing_for(&mut self) -> Result<Stmt, String> {
@@ -2256,19 +2264,18 @@ impl<'a> P<'a> {
         if len != 1 || marks != 4 {
             return Err(format!("blr_marks {}/{} unconverted", len, marks));
         }
-        let before = self.rses;
         let rse = self.rse_entry()?;
         // INSERT .. SELECT: the cursor is any rse, its statement a store
         // into another stream
         if self.b.get(self.i) == Some(&blr::STORE) {
             return Ok(Stmt::For(None, rse, Box::new(self.stmt()?)));
         }
-        self.writing_body(rse, before)
+        self.writing_body(rse)
     }
 
     /// What a writing loop does to each record of `rse`: blr_modify or
     /// blr_erase of the loop's own stream.
-    fn writing_body(&mut self, rse: Rse, before: usize) -> Result<Stmt, String> {
+    fn writing_body(&mut self, rse: Rse) -> Result<Stmt, String> {
         let Stream::Relation { name, context } = &rse.stream else {
             return Err("a writing loop over more than one relation unconverted".into());
         };
@@ -2290,9 +2297,6 @@ impl<'a> P<'a> {
             verb @ (blr::MODIFY | blr::ERASE) => self.write_statement(verb, relation, context, under)?,
             other => return Err(format!("statement verb {} under a writing loop unconverted", other)),
         };
-        if self.rses != before + 1 {
-            return Err("a subquery in a writing loop unconverted".into());
-        }
         if let Some(entry) = self.order.get_mut(under) {
             entry.1 = Some(std::mem::discriminant(&body));
         }
@@ -4237,7 +4241,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new() };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false };
     if p.u8()? != blr::VERSION5 {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -4261,7 +4265,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new() };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -4358,7 +4362,7 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
         writes: p.writes,
         order,
         subs,
-        series: !p.series.is_empty(),
+        only_here: !p.series.is_empty() || p.ahead,
     })
 }
 
@@ -4397,7 +4401,7 @@ impl Trigger {
 /// Parse a trigger's BLR ([Trigger]); the writing statements are
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new() };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -6856,6 +6860,8 @@ struct Exec<'a> {
     octet_fields: std::collections::HashMap<String, std::collections::HashMap<String, bool>>,
     /// the statement about to run is a blr_for's own blr_store
     store_of_for: bool,
+    /// the values of the [Stmt::Modify] about to run, worked out ahead
+    ready: Option<Vec<Value>>,
     /// triggers running now, one inside another
     trigger_depth: usize,
     /// the image with this request's stores done in it, for [Exec::place]
@@ -7207,6 +7213,7 @@ fn bind_and_execute_mode_inner(
         rse_texts: Default::default(),
         octet_fields: Default::default(),
         store_of_for: false,
+        ready: None,
         trigger_depth: 0,
         scratch: None,
         place_hints: Default::default(),
@@ -7772,6 +7779,20 @@ impl<'a> Exec<'a> {
                 let open = self.open_rses.len();
                 self.open_rses.push(reads);
                 let direct = matches!(**body, Stmt::Store { .. });
+                let mut ahead = Vec::new();
+                if let Stmt::Modify { sets, ahead: true, .. } = &**body {
+                    for binding in &bindings {
+                        let depth = self.frames.len();
+                        self.frames.extend(binding.iter().cloned());
+                        let values = sets.iter().map(|(e, _)| self.eval(e)).collect::<Result<Vec<_>, _>>();
+                        self.frames.truncate(depth);
+                        if values.is_err() {
+                            self.open_rses.truncate(open);
+                        }
+                        ahead.push(values?);
+                    }
+                }
+                let mut ahead = ahead.into_iter();
                 // (an error leaves the loop's savepoint to the block that handles it)
                 let save = self.save_enter(SaveKind::For);
                 for binding in bindings {
@@ -7780,6 +7801,7 @@ impl<'a> Exec<'a> {
                     self.affected.fetched += 1;
                     self.for_depth += 1;
                     self.store_of_for = direct;
+                    self.ready = ahead.next();
                     let r = self.stmt(body);
                     self.store_of_for = false;
                     self.for_depth -= 1;
@@ -7968,7 +7990,8 @@ impl<'a> Exec<'a> {
                     f.row = written.unwrap_or_else(|| std::sync::Arc::new(vec![Value::Null; f.row.len()]));
                 }
             }
-            Stmt::Modify { relation, org, sets } => {
+            Stmt::Modify { relation, org, sets, .. } => {
+                let mut ready = self.ready.take().map(Vec::into_iter);
                 let (rel, recno, mut row) = self.row_to_write(relation, *org)?;
                 let before = row.clone();
                 // ModifyNode::modify, req_evaluate: the write flag
@@ -7977,7 +8000,10 @@ impl<'a> Exec<'a> {
                 let cols = relation_columns(self.file, self.page_size, relation);
                 for (e, field) in sets {
                     // every source reads the row as the loop fetched it
-                    let v = self.eval(e)?;
+                    let v = match ready.as_mut().and_then(|r| r.next()) {
+                        Some(v) => v,
+                        None => self.eval(e)?,
+                    };
                     let fid = cols
                         .iter()
                         .find(|c| c.name == *field)
@@ -14834,7 +14860,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new() };
+    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false };
     if p.u8()? != blr::VERSION5 {
         return Err("default value not blr_version5".into());
     }

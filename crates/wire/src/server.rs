@@ -31719,13 +31719,18 @@ fn bare_var_in_dml(body: &str, vars: &[String], columns_of: &dyn Fn(&str) -> Vec
         let mut from = 0;
         while let Some(k) = find_word(&masked, kw, from) {
             from = k + kw.len();
-            // the statement runs to `;` or a loop's DO at paren depth 0
+            // the statement runs to `;` or a loop's DO at paren depth 0, a
+            // subquery to its own parenthesis
             let mut depth = 0i32;
             let mut end = masked.len();
             let mut i = k;
             while i < b.len() {
                 match b[i] {
                     b'(' => depth += 1,
+                    b')' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
                     b')' => depth -= 1,
                     b';' if depth <= 0 => {
                         end = i;
@@ -50562,6 +50567,13 @@ fn execute_dml_collecting_inner(
             // itself).
             let mut first_perm: Vec<Option<[u8; 8]>> = vec![None; blob_sets.len()];
             let sets = &bound_sets;
+            // A SUBQUERY IN A SET VALUE READS WHAT STOOD BEFORE THE
+            // STATEMENT, not what its triggers did between two rows
+            // (measured on 2182: the same sum for every row, where the
+            // published copy gave each row a later one)
+            // (a MERGE's row statement has the MERGE's own)
+            let _stmt = (publishing && STMT_IMAGE.with(|c| c.borrow().is_none()) && expr_sets.iter().any(|(_, e)| expr_has_corr(e)))
+                .then(|| StmtImageGuard::arm(Some(db.bytes())));
             for (done, (page, slot, mut fmt, mut image)) in found.into_iter().enumerate() {
                 // the rows WRITTEN before a raise in this loop
                 // ([DML_PROGRESS])
@@ -120318,6 +120330,33 @@ thread_local! {
     /// installed (review-caught).
     static SUBQ_IMAGE: std::cell::RefCell<Option<std::sync::Arc<fire_crab_ods::Image>>> =
         const { std::cell::RefCell::new(None) };
+    /// The image a statement that PUBLISHES between its rows started from:
+    /// what its own per-row subqueries read ([corr_rows], [LazyLookup]),
+    /// while everything else about it reads the live one. None in a trigger
+    /// body, whose statements are their own ([fire_triggers]).
+    static STMT_IMAGE: std::cell::RefCell<Option<std::sync::Arc<fire_crab_ods::Image>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII scope for [STMT_IMAGE].
+struct StmtImageGuard(Option<std::sync::Arc<fire_crab_ods::Image>>);
+
+impl StmtImageGuard {
+    fn arm(img: Option<std::sync::Arc<fire_crab_ods::Image>>) -> StmtImageGuard {
+        StmtImageGuard(STMT_IMAGE.with(|c| c.replace(img)))
+    }
+
+    /// The statement's image over the subquery about to run.
+    fn read() -> Option<SubqImageGuard> {
+        STMT_IMAGE.with(|c| c.borrow().clone()).map(SubqImageGuard::arm)
+    }
+}
+
+impl Drop for StmtImageGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        STMT_IMAGE.with(|c| *c.borrow_mut() = prev);
+    }
 }
 
 /// RAII scope for [SUBQ_IMAGE]: every [Database::bytes] on this thread
@@ -122766,6 +122805,7 @@ fn corr_rows(
     if trace_on() {
         eprintln!("[srv] corrsub run: {:?}", sql);
     }
+    let _stmt = StmtImageGuard::read();
     let mut ip: Vec<Option<Descriptor>> = Vec::new();
     let plan = plan_query_inner(&sql, db_opt, &mut ip).ok_or(EvalErr::Unsupported)?;
     if !ip.is_empty() {
@@ -123651,6 +123691,7 @@ impl LazyLookup {
         // executor holds for the whole evaluation
         let db_opt: &Option<Database> = unsafe { &*ptr };
         let Some(db) = db_opt.as_ref() else { return Ok(None) };
+        let _stmt = StmtImageGuard::read();
         let bind = ColBinding {
             key: &self.key,
             qual: self.qual.as_ref().map(|(sc, t)| (sc.clone(), t.as_str())),
@@ -135320,6 +135361,8 @@ fn merge_exec(
     // rows processed earlier in the same MERGE have mutated (statement
     // stability; see [merge_stmt_image] use below)
     let start_image = database.as_ref().map(|d| d.bytes());
+    // ...a correlated one too, which runs with its row's statement
+    let _stmt = StmtImageGuard::arm(start_image.clone());
     let (mut ins, mut upd, mut del) = (0i32, 0i32, 0i32);
     // the BY SOURCE branches name the target alone; the source's
     // columns are all NULL there (RETURNING S.X answers NULL, probed)
@@ -139572,7 +139615,7 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
     // interpreter stacks.
     // (a body with nested routines is run by nothing else: its errors are
     // placed here for every caller)
-    let place = place || !req.subs.is_empty() || req.series;
+    let place = place || !req.subs.is_empty() || req.only_here;
     let positions = if place { procedure_debug_map(db, name) } else { Default::default() };
     let marks = positions.mark();
     let sends = match exe_read(db, &req, args, first_only, &marks) {
@@ -139863,7 +139906,7 @@ fn try_blr_writing(
             // that the debug blob places, as the engine's
             // `req_src_line` / `req_src_column` say
             let placed = failed.at.is_some_and(|at| positions.own.iter().any(|p| p.2 as u32 == at));
-            let known = if req.subs.is_empty() { exe_runtime(&e) } else { exe_runtime_write(&e) };
+            let known = if req.subs.is_empty() && !req.only_here { exe_runtime(&e) } else { exe_runtime_write(&e) };
             let typed = known.or_else(|| e
                     .strip_prefix(fire_crab_exe::UPDATE_CONFLICT)
                     .and_then(|n| n.parse::<u64>().ok())
@@ -140025,7 +140068,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     // the executor's AT TIME ZONE reads the session zone from its own
     // thread-local (slice 70)
     fire_crab_exe::set_session_zone(session_zone_id());
-    let positions = if req.subs.is_empty() && !req.series { Default::default() } else { function_debug_map(db, name) };
+    let positions = if req.subs.is_empty() && !req.only_here { Default::default() } else { function_debug_map(db, name) };
     let marks = positions.mark();
     let placed = |e: EvalErr, at| FnBlrOutcome::Runtime(positions.place(e, at, &format!("At function {}", quoted_qualified_pkg(name))));
     let sends = match exe_read(db, &req, &bound_args, false, &marks)
@@ -142733,6 +142776,8 @@ fn fire_triggers(
     if !defs.iter().any(|d| d.before == before) {
         return Ok(());
     }
+    // (its statements read what the one that fires it has done)
+    let _stmt = StmtImageGuard::arm(None);
     let mut new_row = new;
     for d in defs.iter().filter(|d| d.before == before) {
         let (body, names) = trig_body_of(d).ok_or_else(|| {

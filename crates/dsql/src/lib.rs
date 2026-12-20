@@ -1355,6 +1355,8 @@ struct SubQ {
     /// the aggregate's context - the slot AFTER the stream's, which
     /// it claims like every aggregate (probed)
     agg: Option<(u8, Option<Val>, u8)>,
+    /// the aggregates after the first, when `expr` is over several
+    more: Vec<(u8, Option<Val>)>,
 }
 
 /// Stamp every subquery stream under a cursor's rse with the cursor
@@ -3392,6 +3394,8 @@ impl<'a> P<'a> {
         // jump-parse it AFTER the stream binds (the two-phase parse)
         let mut expr_span: Option<(usize, usize)> = None;
         let mut agg_span: Option<(usize, usize)> = None;
+        // ...and one over aggregates (`MAX(ID) + 1`)
+        let mut agg_expr = false;
         if need_col {
             let item_start = self.i;
             // find the item's end: the depth-0 FROM
@@ -3423,8 +3427,16 @@ impl<'a> P<'a> {
                 (self.t.get(item_start), self.t.get(item_start + 1)),
                 (Some(Tok::Ident(a)), Some(Tok::LParen))
                     if matches!(a.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX")
+                        && self.paren_close(item_start + 1) == Some(fpos - 1)
             );
             if !simple {
+                agg_expr = self.t[item_start..fpos].windows(2).any(|w| {
+                    matches!(w, [Tok::Ident(a), Tok::LParen] if matches!(a.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"))
+                });
+                // in a comparison's subquery: unmeasured
+                if agg_expr && !allow_agg {
+                    return None;
+                }
                 expr_span = Some((item_start, fpos));
                 self.i = fpos;
             }
@@ -3548,7 +3560,7 @@ impl<'a> P<'a> {
         // body FOR's EXISTS put its stream at ctx 1 over the FOR's 0)
         let ctx = si as u8 + self.base;
         // an aggregate claims the slot after its stream, as always
-        let agg_slot = if agg_raw.is_some() {
+        let agg_slot = if agg_raw.is_some() || agg_expr {
             self.streams.push(Stream {
                 name: String::new(),
                 alias: None,
@@ -3576,6 +3588,7 @@ impl<'a> P<'a> {
         // the streams, but not the scope) then resolved the item's
         // first bare field against a dead stream index (measured:
         // `... || (SELECT FIRST 1 U FROM TU)` panicked the compiler)
+        let mut aggs: Vec<(u8, Option<Val>)> = Vec::new();
         let r = (|| {
             let col = match col {
                 None => None,
@@ -3586,15 +3599,50 @@ impl<'a> P<'a> {
                 Some((start, end)) => {
                     let cur = self.i;
                     self.i = start;
-                    let v = self.val()?;
+                    let around = (
+                        std::mem::take(&mut self.agg_map),
+                        std::mem::replace(&mut self.agg_fid_ctx, agg_slot),
+                        std::mem::replace(&mut self.agg_mode, agg_expr),
+                    );
+                    let v = self.val();
+                    let map = std::mem::replace(&mut self.agg_map, around.0);
+                    (self.agg_fid_ctx, self.agg_mode) = (around.1, around.2);
+                    let v = v?;
                     if self.i != end {
                         return None; // the item did not parse to FROM
                     }
                     self.i = cur;
-                    Some(Val::DerivedWrap(ctx, Box::new(v)))
+                    // a subquery of the item's own: another numbering
+                    if allow_agg && val_has_subq(&v) {
+                        return None;
+                    }
+                    if agg_expr {
+                        let own = |v: &Val| {
+                            let mut f = Vec::new();
+                            collect_group_fields(v, &mut f);
+                            f.iter().filter(|x| matches!(x, Val::Field(c, _) if *c == ctx)).count() == f.len() && !f.is_empty()
+                        };
+                        let mut outside = Vec::new();
+                        collect_group_fields(&v, &mut outside);
+                        // (a column beside the aggregates is the engine's error)
+                        if map.is_empty() || outside.iter().any(|x| matches!(x, Val::Field(c, _) if *c >= ctx)) {
+                            return None;
+                        }
+                        for e in map {
+                            match e {
+                                MapEntry::Agg(verb, arg) if arg.as_ref().is_none_or(own) => aggs.push((verb, arg)),
+                                _ => return None,
+                            }
+                        }
+                    }
+                    Some(if allow_agg { v } else { Val::DerivedWrap(ctx, Box::new(v)) })
                 }
             };
             let agg = match agg_raw {
+                None if !aggs.is_empty() => {
+                    let (verb, arg) = aggs.remove(0);
+                    Some((verb, arg, agg_slot))
+                }
                 None => None,
                 Some((verb, None)) if agg_span.is_some() => {
                     let (start, end) = agg_span?;
@@ -3634,6 +3682,7 @@ impl<'a> P<'a> {
             expr,
             agg,
             union_: None,
+            more: aggs,
         })
     }
 
@@ -3809,6 +3858,7 @@ impl<'a> P<'a> {
             expr: None,
             agg: None,
             union_: Some(SubUnion { branches }),
+            more: Vec::new(),
         })
     }
 
@@ -4181,12 +4231,6 @@ impl<'a> P<'a> {
                 if matches!(self.t.get(self.i + 1), Some(Tok::Ident(w)) if w == "SELECT")
                 {
                     let sub = self.subselect_ex(true, true)?;
-                    if sub.expr.is_some() {
-                        // an expression item in a SCALAR subselect:
-                        // unprobed (the wrapper is pinned for the
-                        // quantified forms only)
-                        return None;
-                    }
                     return Some(Val::ScalarSub(Box::new(sub)));
                 }
                 self.i += 1;
@@ -7251,14 +7295,16 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
                 out.push(blr::GROUP_BY);
                 out.push(0);
                 out.push(blr::MAP);
-                out.extend_from_slice(&1u16.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.push(*verb);
-                if let Some(a) = arg {
-                    emit_val(out, a);
+                out.extend_from_slice(&(1 + sub.more.len() as u16).to_le_bytes());
+                for (k, (verb, arg)) in std::iter::once((verb, arg)).chain(sub.more.iter().map(|(v, a)| (v, a))).enumerate() {
+                    out.extend_from_slice(&(k as u16).to_le_bytes());
+                    out.push(*verb);
+                    if let Some(a) = arg {
+                        emit_val(out, a);
+                    }
                 }
                 out.push(blr::END);
-                emit_val(out, &Val::Fid(*agg_ctx, 0));
+                emit_val(out, sub.expr.as_ref().unwrap_or(&Val::Fid(*agg_ctx, 0)));
             } else {
                 emit_stream(out, &sub.stream, sub.ctx);
                 if let Some(w) = &sub.wher {
@@ -7268,7 +7314,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
                 out.push(blr::END);
                 emit_val(
                     out,
-                    sub.col.as_ref().expect("scalar subselect has a column"),
+                    sub.col.as_ref().or(sub.expr.as_ref()).expect("scalar subselect has an item"),
                 );
             }
             out.push(blr::NULL);
@@ -9255,6 +9301,29 @@ fn collect_group_fields(k: &Val, out: &mut Vec<Val>) {
     }
 }
 
+/// Is a select item made of the group's keys: one itself, or an expression
+/// whose every part is one or reads no column (`COALESCE(X, 0) + 1` under
+/// `GROUP BY COALESCE(X, 0)`)?
+fn covered_by_keys(v: &Val, keys: &[Val]) -> bool {
+    if keys.contains(v) {
+        return true;
+    }
+    if matches!(v, Val::Field(..)) {
+        return false;
+    }
+    let mut parts = true;
+    let walked = map_children(v, &mut |c| {
+        parts &= covered_by_keys(c, keys);
+        Some(c.clone())
+    });
+    if walked.is_some() {
+        return parts;
+    }
+    let mut f = Vec::new();
+    collect_group_fields(v, &mut f);
+    f.iter().all(|x| keys.contains(x))
+}
+
 /// Does a value read an aggregate map slot of context `ctx`?
 fn contains_fid_ctx(v: &Val, ctx: u8) -> bool {
     match v {
@@ -9311,8 +9380,10 @@ impl<'a> SubqCollector<'a> {
             }
             Val::Add(x, y) | Val::Sub(x, y) | Val::Mul(x, y) | Val::Div(x, y)
             | Val::Concat(x, y) => {
-                self.val(x);
+                // an operator's operands right-first, as a boolean's
+                // combinators (measured)
                 self.val(y);
+                self.val(x);
             }
             Val::Neg(x) | Val::Upper(x) | Val::Lower(x) | Val::Extract(_, x)
             | Val::StrLen(_, x) | Val::Cast(_, x) | Val::CastInt64(x)
@@ -9525,6 +9596,7 @@ fn nested_engine_subs(sub: &SubQ) -> Vec<&SubQ> {
         .into_iter()
         .flatten()
         .chain(sub.agg.as_ref().and_then(|(_, a, _)| a.as_ref()))
+        .chain(sub.more.iter().filter_map(|(_, a)| a.as_ref()))
     {
         c.val(v);
     }
@@ -9579,6 +9651,7 @@ fn count_subqs_subq(sub: &SubQ) -> usize {
     if let Some((_, a, _)) = &sub.agg {
         n += count_subqs_val_opt(a);
     }
+    n += sub.more.iter().map(|(_, a)| count_subqs_val_opt(a)).sum::<usize>();
     if let Some(u) = &sub.union_ {
         for (_, _, wher, item, f1, sk, raw) in &u.branches {
             n += count_subqs_bool_opt(wher)
@@ -9712,6 +9785,9 @@ fn reslot_rec_subq(sub: &SubQ, r: &Reslot) -> SubQ {
             *a = reslot_rec_val(a, r, false);
         }
         *actx = m(*actx);
+    }
+    for a in s.more.iter_mut().filter_map(|(_, a)| a.as_mut()) {
+        *a = reslot_rec_val(a, r, false);
     }
     if let Some(u) = &mut s.union_ {
         for (st, bctx, wher, item, f1, sk, raw) in &mut u.branches {
@@ -9869,6 +9945,58 @@ fn reslot_rec_map_entry(e: &MapEntry, r: &Reslot, top: bool) -> MapEntry {
 
 /// Slice 54: does this value hold a subquery at any depth (a nested
 /// one counts too - the nested check below runs separately)?
+/// The renumbering that gives the subqueries of one value or condition - a
+/// run of contexts of their own - the order the engine allocates them in.
+/// None when they stand in it, or hold subqueries themselves.
+fn engine_order(subs: Vec<&SubQ>) -> Option<Reslot> {
+    if subs.len() < 2 || subs.iter().any(|s| count_subqs_subq(s) > 0) {
+        return None;
+    }
+    let mut slots = Vec::new();
+    for s in subs {
+        slots.extend(engine_slots_subq(s)?);
+    }
+    let mut sorted = slots.clone();
+    sorted.sort_unstable();
+    if sorted == slots || sorted.windows(2).any(|w| w[1] != w[0] + 1) {
+        return None;
+    }
+    let mut slot = [0u8; 256];
+    for (i, m) in slot.iter_mut().enumerate() {
+        *m = i as u8;
+    }
+    for (old, new) in slots.iter().zip(sorted) {
+        slot[*old as usize] = new;
+    }
+    Some(Reslot { slot, incr: 0, final_: 0, marker: None })
+}
+
+fn collect_subqs<'a>(walk: impl FnOnce(&mut SubqCollector<'a>)) -> Vec<&'a SubQ> {
+    let mut c = SubqCollector { entries: &[], slot_ctx: 0, descend_slots: false, seen: Vec::new(), seen_slots: Vec::new(), out: Vec::new() };
+    walk(&mut c);
+    c.out
+}
+
+/// [engine_order] over a statement that is no select: an assignment, a
+/// RETURN, an IF's condition, each of an INSERT's values.
+fn engine_order_stmt(st: &mut TrigStmt) {
+    let one = |v: &mut Val| {
+        if let Some(r) = engine_order(collect_subqs(|c| c.val(v))) {
+            *v = reslot_rec_val(v, &r, false);
+        }
+    };
+    match st {
+        TrigStmt::Assign(v, _) | TrigStmt::Return(v) => one(v),
+        TrigStmt::Insert(_, _, sets, _) => sets.iter_mut().for_each(|(_, v)| one(v)),
+        TrigStmt::If(b, ..) => {
+            if let Some(r) = engine_order(collect_subqs(|c| c.bool(b))) {
+                *b = reslot_rec_bool(b, &r, false);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn val_has_subq(v: &Val) -> bool {
     count_subqs_val(v) > 0
 }
@@ -10267,7 +10395,8 @@ fn direct_subq_const(q: &SubQ) -> bool {
             return false;
         }
     }
-    q.wher.as_ref().map_or(true, |w| within_direct_bool(w))
+    q.more.iter().all(|(_, a)| a.as_ref().map_or(true, within_direct_arg))
+        && q.wher.as_ref().map_or(true, |w| within_direct_bool(w))
         && q.col.as_ref().map_or(true, within_direct_arg)
         && q.expr.as_ref().map_or(true, within_direct_arg)
 }
@@ -10480,6 +10609,7 @@ fn map_children(v: &Val, f: &mut dyn FnMut(&Val) -> Option<Val>) -> Option<Val> 
             rs.iter().map(|x| f(x)).collect::<Option<Vec<_>>>()?,
         ),
         Val::BoolVal(x) => Val::BoolVal(Box::new(map_bool_children(x, f)?)),
+        Val::ValueIf(c, x, y) => Val::ValueIf(Box::new(map_bool_children(c, f)?), b(f(x)?), b(f(y)?)),
         _ => return None,
     })
 }
@@ -10718,6 +10848,9 @@ fn map_plain_subq(map: &[MapEntry], sub: &SubQ, fid_ctx: u8) -> Option<SubQ> {
         if let Some(a) = arg {
             *a = map_plain_subq_val(map, a, fid_ctx)?;
         }
+    }
+    for a in s.more.iter_mut().filter_map(|(_, a)| a.as_mut()) {
+        *a = map_plain_subq_val(map, a, fid_ctx)?;
     }
     if let Some(u) = &mut s.union_ {
         for (st, _, wher, item, f1, sk, raw) in &mut u.branches {
@@ -11470,6 +11603,9 @@ fn map_rec_subq(
         if let Some(a) = arg {
             *a = map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?;
         }
+    }
+    for a in s.more.iter_mut().filter_map(|(_, a)| a.as_mut()) {
+        *a = map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx)?;
     }
     if let Some(u) = &mut s.union_ {
         for (st, _, wher, item, f1, sk, raw) in &mut u.branches {
@@ -15464,23 +15600,11 @@ impl<'a> P<'a> {
                 f.is_empty()
             };
             if !group_keys.iter().all(bare_or_const) {
-                let bare_keys: Vec<&Val> = group_keys
-                    .iter()
-                    .filter(|k| matches!(k, Val::Field(..)))
-                    .collect();
                 for it in &items {
                     match it {
                         Item::Agg(..) => {}
                         Item::Col(v) | Item::Expr(v) => {
-                            if group_keys.iter().any(|k| k == v) {
-                                continue;
-                            }
-                            let mut f = Vec::new();
-                            collect_group_fields(v, &mut f);
-                            if f.is_empty() {
-                                continue;
-                            }
-                            if !f.iter().all(|x| bare_keys.contains(&x)) {
+                            if !covered_by_keys(v, &group_keys) {
                                 return None;
                             }
                         }
@@ -19550,7 +19674,8 @@ impl<'a> P<'a> {
     /// One statement, with its place when a source map is kept.
     fn trig_stmt(&mut self) -> Option<TrigStmt> {
         let at = self.i;
-        let st = self.trig_stmt_at()?;
+        let mut st = self.trig_stmt_at()?;
+        engine_order_stmt(&mut st);
         Some(if SRC_AT.with(|s| s.borrow().is_empty()) { st } else { TrigStmt::At(at, Box::new(st)) })
     }
 
@@ -20984,9 +21109,8 @@ impl<'a> P<'a> {
             self.i += 1;
             // the engine's plain-path subquery allocation (slice 54):
             // the target streams stay fixed and the WHERE's
-            // subqueries order right-first ([plain_slot_map]); a SET
-            // subquery beside any other refuses (their relative order
-            // is unprobed - a lone one is trivially placed)
+            // subqueries order right-first ([plain_slot_map]), the SET
+            // values' after them, value by value (measured)
             if stream_has_subq(&st) {
                 return None;
             }
@@ -21008,9 +21132,6 @@ impl<'a> P<'a> {
                 }
                 let set_subs = std::mem::take(&mut c.out);
                 let total = where_subs.len() + set_subs.len();
-                if total > 1 && !set_subs.is_empty() {
-                    return None;
-                }
                 if total > 0 {
                     if st.derived.is_some() && total > 1 {
                         return None;
@@ -21031,6 +21152,9 @@ impl<'a> P<'a> {
                     };
                     if let Some(w) = wher.as_mut() {
                         *w = reslot_rec_bool(w, &r, false);
+                    }
+                    for (_, v) in sets.iter_mut() {
+                        *v = reslot_rec_val(v, &r, false);
                     }
                 }
             }
@@ -24915,7 +25039,6 @@ mod tests {
             // general limit expressions: unprobed (params only)
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR SELECT FIRST (1 + 1) ID FROM T INTO :R1 DO SUSPEND; END",
             // an expression item in a SCALAR subselect: unprobed
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN R1 = (SELECT UA / 25 FROM U WHERE U.UID = 1); SUSPEND; END",
             // NULLIF/IIF over FIELD branches: the unifying cast's
             // target needs the field's CATALOG type - a model
             // boundary for a catalog-free compiler, not a gap

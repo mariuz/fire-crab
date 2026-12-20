@@ -32,12 +32,23 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 - `CROSS JOIN` IN A VIEW (Added, it was refused over any table).
 - Any write to such a view is the engine's "cannot update read-only view".
 
-## 2026-12-20 — three statement forms (`qa/serve-real-stmtforms.sh`)
+## 2026-12-20 — four statement forms (`qa/serve-real-stmtforms.sh`)
 
 - `(SELECT ..) ORDER BY / ROWS / OFFSET / FETCH` as a statement (Added).
+- A SCALAR SUBQUERY WHOSE ITEM IS AN EXPRESSION in a stored body (Added):
+  `INSERT INTO T (ID) VALUES ((SELECT MAX(ID) + 1 FROM T))`, `(SELECT COALESCE(X, 0) FROM ..)`.
 - NESTED ROUTINES WITH PARAMETER DEFAULTS (Added), functions and procedures.
 - `FOR SELECT COALESCE(X, 0) .. GROUP BY 1` in a stored body (Added), and the same for system
-  functions and `DECODE`.
+  functions, `CASE`, `NULLIF` and `DECODE`.
+
+## 2026-12-20 — a statement's own subqueries (`qa/serve-real-stmtview.sh`)
+
+- WRONG VALUES (Fixed): a correlated subquery in a `MERGE`'s `SET` read the rows the `MERGE` had
+  already changed, and one in an `UPDATE`'s `SET` read what the table's triggers had done between
+  two rows. Both read the tables as they stood before the statement, as on the engine.
+- `UPDATE` AND `DELETE` WITH SUBQUERIES IN A STORED BODY (Added): they were stored and then refused
+  when run, or refused at `CREATE` with one in `SET` and another in `WHERE`.
+- `IF ((SELECT ..) > 2) THEN A = 1` (Fixed): refused, `A` being taken for a column of the subquery.
 
 ## v0.5.4 — 2026-12-20
 

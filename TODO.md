@@ -256,8 +256,9 @@ tests that met one:
 - [ ] BLOBS IN A ROUTINE'S INTERFACE: text that is not ASCII in a BLOB output, or a blob of it used in a body's
       expression, is refused; such routines run in the source interpreter only (the BLR executor has no blob values).
 - [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `UPDATE OR INSERT .. VALUES ((SELECT ..)) RETURNING ..
-      INTO`; `MERGE .. USING (.. UNION ALL ..)` in a body; a stored `FOR SELECT` grouped by a `CASE` / `NULLIF`, or
-      selecting an expression over an expression key;
+      INTO`; `MERGE .. USING (.. UNION ALL ..)` in a body; `INSERT .. SELECT MAX(ID) + 1, ..` and
+      `UPDATE OR INSERT .. RETURNING .. INTO` in a stored body; a subquery inside the expression item of a
+      scalar subquery, and an expression over an aggregate in an IN / ANY subquery;
       `EXECUTE STATEMENT (..) (NEW.ID) INTO NEW.X`. A range loop's compile errors (an unknown variable's -206, a
       missing DO's -104, a label used twice) are a bare 42000.
 - [ ] AN OLDER CLIENT LIBRARY CANNOT ATTACH (found by CI, 2026-12-16): the GitHub runner's own
