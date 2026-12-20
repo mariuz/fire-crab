@@ -31,6 +31,23 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — RAND() and GEN_UUID() over a table (`qa/serve-real-random.sh`)
+
+- `RAND()` and `GEN_UUID([4 | 7])` in a statement over a table (Converted): a value for each row and each call, in a
+  select list, a derived table, a view, INSERT .. SELECT, UPDATE, MERGE, a condition, ORDER BY, an aggregate. Only a
+  SELECT of no table had them. `WHERE RAND() BETWEEN A AND B` draws for each bound, as the engine does.
+- What the engine draws more than once (Guarded): a column of them referred to twice outside its derived table or
+  view is two values there, so `WHERE X < 0.5` tests another than the one selected, and a GROUP BY over one splits
+  four values into hundreds of groups. A row is made once here: refused. An IN list or `MAXVALUE` of one, which the
+  engine draws once and this server's rewriting would copy, too.
+
+## 2026-12-20 — Expressions over aggregates of a derived table or a join (`qa/serve-real-aggtyped.sh`)
+
+- `SELECT MAX(X) + 1 FROM (SELECT ..)`, `IIF(COUNT(*) > 1, ..)` over a join, a view or a CTE (Converted): without a
+  GROUP BY, only an aggregate standing alone made these an aggregate query; with one, or over a table, they answered.
+- A subquery's date, time, timestamp, double, float or DECFLOAT as a value in a select list (Converted):
+  `SELECT (SELECT MAX(D) FROM T) FROM U`. Integers, numerics and texts had it.
+
 ## v0.5.11 — 2026-12-20
 
 MIN and MAX of any expression inside a larger one, and the clock as an argument. The full sweep:

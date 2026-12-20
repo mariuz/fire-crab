@@ -6280,6 +6280,9 @@ fn gen_bump_through_cache(
     id: i64,
     step: i64,
 ) -> Result<i64, String> {
+    if is_random(name) {
+        return Ok(random_bits());
+    }
     if let Some(cur) = gen_cached(db, name) {
         let new_val = cur.wrapping_add(step);
         db.gen_cache.insert(name.to_ascii_uppercase(), new_val);
@@ -16149,6 +16152,20 @@ fn term_fn_seen(t: &Term) -> (bool, bool) {
 /// with no field of its own. The whole-expression question is
 /// [expr_has_col]; a WINDOW of fields is how [term_side_only] asks
 /// which side of a join a term belongs to.
+thread_local! {
+    /// Set while [expr_reads_field] asks.
+    static FIELDS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [expr_reads] for a question about the FIELDS an expression reads - the
+/// collation of one, say - where RAND() has none to answer for.
+fn expr_reads_field(e: &Expr, f: &dyn Fn(usize) -> bool) -> bool {
+    let prev = FIELDS_ONLY.with(|c| c.replace(true));
+    let out = expr_reads(e, f);
+    FIELDS_ONLY.with(|c| c.set(prev));
+    out
+}
+
 fn expr_reads(e: &Expr, f: &dyn Fn(usize) -> bool) -> bool {
     match e {
         Expr::Col(fid) => f(*fid),
@@ -16169,6 +16186,8 @@ fn expr_reads(e: &Expr, f: &dyn Fn(usize) -> bool) -> bool {
             hit
         }
         Expr::BlobOf(a, _) => expr_reads(a, f),
+        // (a random draw is the row's, and no FIELD's: [expr_reads_field])
+        Expr::GenDraw(name, _) if is_random(name) => !FIELDS_ONLY.with(|c| c.get()),
         Expr::GenVal(_) | Expr::GenDraw(..) => true,
         // the per-row coercion wrappers read whatever they wrap - a
         // wrapped COLUMN must keep its term row-DEPENDENT, or the
@@ -24302,6 +24321,7 @@ fn text_form_m(
                 | SysFn::UnicodeChar
                 | SysFn::UuidToChar(_)
                 | SysFn::CharToUuid(_)
+                | SysFn::GenUuid(_)
                 | SysFn::Overlay
                 | SysFn::DateAdd(_)
                     if args.iter().any(|a| matches!(a, Expr::Null))
@@ -24325,7 +24345,7 @@ fn text_form_m(
                     .map(|w| (true, w, TfCs::Ttype(fire_crab_ods::intl::CS_OCTETS as i32))),
                 // CHAR(36) ASCII / CHAR(16) OCTETS / VARYING(digest) OCTETS
                 SysFn::UuidToChar(_) => Some((false, 36, TfCs::Ttype(fire_crab_ods::intl::CS_ASCII as i32))),
-                SysFn::CharToUuid(_) => Some((false, 16, TfCs::Ttype(fire_crab_ods::intl::CS_OCTETS as i32))),
+                SysFn::CharToUuid(_) | SysFn::GenUuid(_) => Some((false, 16, TfCs::Ttype(fire_crab_ods::intl::CS_OCTETS as i32))),
                 SysFn::CryptHash(algo, _) => {
                     Some((true, algo.len(), TfCs::Ttype(fire_crab_ods::intl::CS_OCTETS as i32)))
                 }
@@ -43544,7 +43564,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                 // that has always worked
                 // AN EXPRESSION THAT DRAWS FROM A GENERATOR ([InsVal::GenExpr])
                 _ if !mask_literals(&part_text).contains('?')
-                    && parse_raw_expr_any(part_text.trim()).is_some_and(|r| raw_contains_gen(&r)) =>
+                    && parse_raw_expr_any(part_text.trim()).is_some_and(|r| raw_draws_any(&r, false)) =>
                 {
                     InsVal::GenExpr(parse_raw_expr_any(part_text.trim())?)
                 }
@@ -56966,7 +56986,7 @@ fn plan_join_bound(
         Proj::Star => None,
     };
     let grouped = group_s.is_some()
-        || items.is_some_and(|v| v.iter().any(|i| matches!(i, SelItem::Agg(..))));
+        || items.is_some_and(|v| v.iter().any(sel_item_aggregates));
     if grouped {
         let items = items?;
         let (comb_cols, comb_descs) = combined_view(&sides);
@@ -65095,7 +65115,17 @@ fn cond_where_fallback(ws: &str) -> Option<(Vec<Vec<RawTerm>>, Vec<Vec<u32>>)> {
     // the token grammar lacks. Anything else it declined stays declined:
     // its refusals are laws of their own (a pattern's operand
     // conversion, a key's grammar) this reading does not re-check
-    if !raw_cond_any(&c, &|e| matches!(e, RawExpr::Cond(_))) {
+    // ...and a random call, which the token grammar's alternatives copy
+    fn compares_only(c: &RawCond) -> bool {
+        match c {
+            RawCond::Cmp(..) | RawCond::IsNull(_) | RawCond::IsNotNull(_) => true,
+            RawCond::Not(c) => compares_only(c),
+            RawCond::And(v) | RawCond::Or(v) => v.iter().all(compares_only),
+            _ => false,
+        }
+    }
+    let random = |e: &RawExpr| matches!(e, RawExpr::Gen { name, .. } if is_random(name));
+    if !raw_cond_any(&c, &|e| matches!(e, RawExpr::Cond(_))) && !(compares_only(&c) && raw_cond_any(&c, &random)) {
         return None;
     }
     let term = RawTerm {
@@ -65510,7 +65540,7 @@ fn plan_over_source(
     let grouped = group_s.is_some()
         || items_for_group
             .as_ref()
-            .is_some_and(|v| v.iter().any(|i| matches!(i, SelItem::Agg(..))));
+            .is_some_and(|v| v.iter().any(sel_item_aggregates));
     if grouped {
         let items = items_for_group?;
         let synth_base = descs.len();
@@ -73736,7 +73766,7 @@ fn plan_query_inner_at(
     // the item folds a caller set for THIS query ([PENDING_ITEM_FOLDS])
     // are its own while it plans; without any, it keeps the enclosing
     // ones (a rewrite re-planning the same select list)
-    match PENDING_ITEM_FOLDS.with(|p| p.borrow_mut().take()) {
+    let plan = match PENDING_ITEM_FOLDS.with(|p| p.borrow_mut().take()) {
         None => plan_query_inner_at_body(sql, db, params, in_view, base),
         Some(folds) => {
             let prev = ITEM_FOLDS.with(|t| std::mem::replace(&mut *t.borrow_mut(), folds));
@@ -73744,7 +73774,8 @@ fn plan_query_inner_at(
             ITEM_FOLDS.with(|t| *t.borrow_mut() = prev);
             out
         }
-    }
+    }?;
+    Some(if redraws_a_reference(sql, &plan) { Plan::Refused } else { plan })
 }
 
 /// An explicit `PLAN` clause on a SELECT. The engine follows it; this
@@ -76379,7 +76410,8 @@ fn plan_query_inner_at_body(
                     // [subq_text_literal]); everything else folds as before
                     let lit = match subq_text_literal(&v, sub, db) {
                         Some(l) => l,
-                        None => match value_literal(&v) {
+                        // (a DOUBLE, a date: spelled as a typed cast)
+                        None => match value_literal(&v).or_else(|| dml_subq_literal(&v)) {
                             Some(l) => l,
                             None => return Some(Plan::Refused),
                         },
@@ -78451,6 +78483,7 @@ fn expr_nullable(e: &Expr, is_nn: &dyn Fn(usize) -> bool) -> bool {
                 || els.as_ref().map_or(true, |x| expr_nullable(x, is_nn))
         }
         Expr::Func(SysFn::GetContext, _) => true,
+        Expr::GenDraw(name, _) => !is_random(name),
         Expr::Func(_, args) => args.iter().any(|a| expr_nullable(a, is_nn)),
         // a function's RETURN is always nullable (probed)
         Expr::UserFn { .. } => true,
@@ -79616,6 +79649,16 @@ fn raw_is_constant(e: &RawExpr) -> bool {
     }
 }
 
+/// Does this item make its query an aggregate one: `MAX(X)`, and
+/// `MAX(X) + 1` or `IIF(COUNT(*) > 1, ..)` as well.
+fn sel_item_aggregates(i: &SelItem) -> bool {
+    match i {
+        SelItem::Agg(..) => true,
+        SelItem::Expr(raw, ..) => raw_has_agg(raw),
+        _ => false,
+    }
+}
+
 fn raw_has_agg(e: &RawExpr) -> bool {
     !collect_aggs(e).is_empty()
 }
@@ -79649,6 +79692,7 @@ fn raw_described_not_null(e: &RawExpr) -> bool {
         | RawExpr::DecFloat34(_)
         | RawExpr::BareTrue => true,
         RawExpr::Null => false,
+        RawExpr::Gen { name, .. } => is_random(name),
         RawExpr::Neg(a) | RawExpr::Cast(a, _) => raw_described_not_null(a),
         RawExpr::Bin(a, _, b) | RawExpr::Concat(a, b) => {
             raw_described_not_null(a) && raw_described_not_null(b)
@@ -91908,6 +91952,9 @@ fn gen_run_entry(db: &Database, name: &str) -> (i64, i64) {
 /// One draw of [Expr::GenDraw]: the generator's next value, `step` past
 /// its running one (NEXT VALUE FOR: its own increment).
 fn gen_draw(name: &str, step: Option<i64>) -> Result<i64, EvalErr> {
+    if is_random(name) {
+        return Ok(random_bits());
+    }
     let key = name.to_ascii_uppercase();
     let have = GEN_RUN.with(|m| m.borrow().get(&key).copied());
     let (base, incr) = match have {
@@ -91930,6 +91977,275 @@ fn drain_gen_draws() -> Vec<(String, i64)> {
     GEN_RUN.with(|m| m.borrow_mut().drain().map(|(k, (v, _))| (k, v)).collect())
 }
 
+/// How the names begin under which RAND() and GEN_UUID() draw their random
+/// bits: a draw like a generator's, never folded, of which nothing is
+/// stored. Each call as WRITTEN has a name of its own ([random_name]), so
+/// that a copy a desugar made of it is known ([random_copied]). No
+/// identifier begins with a `\0`.
+const RANDOM_DRAW: &str = "\u{0}RANDOM";
+
+fn is_random(name: &str) -> bool {
+    name.starts_with(RANDOM_DRAW)
+}
+
+thread_local! {
+    /// How many random calls this thread has parsed: none, and no
+    /// expression is searched for one.
+    static RANDOM_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn random_name() -> String {
+    RANDOM_CALLS.with(|c| {
+        c.set(c.get() + 1);
+        format!("{RANDOM_DRAW}{}", c.get())
+    })
+}
+
+/// Make each random call of `e` another call than the one it was copied
+/// from. A call under a condition keeps its name, and so stays a copy.
+fn fresh_random(e: &mut RawExpr) {
+    match e {
+        RawExpr::Gen { name, .. } if is_random(name) => *name = random_name(),
+        RawExpr::Neg(a) | RawExpr::Cast(a, _) | RawExpr::Collate(a, _) => fresh_random(a),
+        RawExpr::Bin(a, _, b) | RawExpr::Concat(a, b) | RawExpr::NullIf(a, b) => {
+            fresh_random(a);
+            fresh_random(b);
+        }
+        RawExpr::Coalesce(v) | RawExpr::Func(_, v) | RawExpr::UserFn(_, v) => v.iter_mut().for_each(fresh_random),
+        _ => {}
+    }
+}
+
+/// The output positions of `plan` whose value the engine draws again for
+/// every reference an enclosing query makes: an item over RAND(), through
+/// any nesting. A UNION's columns, and an aggregate's, are drawn once.
+fn redrawn_columns(plan: &Plan) -> Vec<usize> {
+    let reading = |cols: &[ProjCol], under: &[usize]| -> Vec<usize> {
+        let hit = |c: &ProjCol| match &c.expr {
+            Some(e) => expr_contains_genval(e) || expr_reads_field(e, &|f| under.contains(&f)),
+            None => under.contains(&c.field_id),
+        };
+        cols.iter().enumerate().filter(|(_, c)| hit(c)).map(|(i, _)| i).collect()
+    };
+    match plan {
+        Plan::Project { cols, .. } => reading(cols, &[]),
+        Plan::Derived { inner, cols, .. } => reading(cols, &redrawn_columns(inner)),
+        Plan::Modified { inner, .. } => redrawn_columns(inner),
+        Plan::Join { base, base_width, parts, cols, .. } => reading(cols, &redrawn_row(base, *base_width, parts)),
+        _ => Vec::new(),
+    }
+}
+
+/// [redrawn_columns] of a join's combined row.
+fn redrawn_row(base: &RowSource, base_width: usize, parts: &[JoinPart]) -> Vec<usize> {
+    let mut out = redrawn_source(base);
+    let mut at = base_width;
+    for p in parts {
+        out.extend(redrawn_source(&p.src).into_iter().map(|c| c + at));
+        at += p.width;
+    }
+    out
+}
+
+fn redrawn_source(src: &RowSource) -> Vec<usize> {
+    match src {
+        RowSource::PlanRows(p) => redrawn_columns(p),
+        _ => Vec::new(),
+    }
+}
+
+/// Does `sql`, planned as `plan`, refer more than once to a column of its
+/// FROM that the engine draws again at each reference ([redrawn_columns])?
+/// `SELECT X, X FROM (SELECT RAND() X FROM T)` is two values there, and
+/// `WHERE X < 0.5` tests another than the one selected; a row is
+/// materialised once here. Counted in the text, so an unsure count is one
+/// too many: refused, never answered otherwise.
+fn redraws_a_reference(sql: &str, plan: &Plan) -> bool {
+    if RANDOM_CALLS.with(|c| c.get()) == 0 {
+        return false;
+    }
+    // A KEY THAT IS DRAWN groups nothing: the engine draws it again for
+    // every comparison (`GROUP BY` over four values of RAND() is 218 groups
+    // of 298 rows on 2182; a DISTINCT of them is four)
+    let random = |e: &Expr| expr_contains_genval(e);
+    match plan {
+        Plan::Group { key_exprs, .. } if key_exprs.iter().any(random) => return true,
+        Plan::JoinGroup { base, base_width, parts, key_fids, key_exprs, .. } => {
+            let under = redrawn_row(base, *base_width, parts);
+            let drawn = |f: usize| under.contains(&f);
+            if key_fids.iter().any(|f| drawn(*f)) || key_exprs.iter().any(|e| random(e) || expr_reads_field(e, &drawn)) {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    let (names, single): (Vec<String>, bool) = {
+        let of = |p: &Plan| -> Vec<String> {
+            let cols = output_cols_of(p);
+            redrawn_columns(p).into_iter().filter_map(|i| cols.get(i).map(|c| c.name.clone())).collect()
+        };
+        let of_src = |s: &RowSource| match s {
+            RowSource::PlanRows(p) => of(p),
+            _ => Vec::new(),
+        };
+        match plan {
+            Plan::Derived { inner, cols, filter, order_by, .. } => {
+                // the plan counts too: a view's columns may have other names
+                for p in redrawn_columns(inner) {
+                    let n = std::cell::Cell::new(0usize);
+                    let count = |f: usize| {
+                        n.set(n.get() + (f == p) as usize);
+                        false
+                    };
+                    for (e, f) in cols
+                        .iter()
+                        .map(|c| (&c.expr, c.field_id))
+                        .chain(order_by.iter().map(|k| (&k.expr, k.field)))
+                    {
+                        match e {
+                            Some(e) => {
+                                expr_reads_field(e, &count);
+                            }
+                            None => {
+                                count(f);
+                            }
+                        }
+                    }
+                    for term in filter.iter().flat_map(|f| f.groups.iter().flatten()) {
+                        if !collect_term_fids(term, &|f| {
+                            count(f);
+                            true
+                        }) {
+                            return true;
+                        }
+                    }
+                    if n.get() > 1 {
+                        return true;
+                    }
+                }
+                (of(inner), true)
+            }
+            Plan::Modified { inner, .. } => return redraws_a_reference(sql, inner),
+            Plan::Join { base, parts, .. } | Plan::JoinGroup { base, parts, .. } => {
+                let mut v = of_src(base);
+                parts.iter().for_each(|p| v.extend(of_src(&p.src)));
+                (v, parts.is_empty())
+            }
+            _ => return false,
+        }
+    };
+    if names.is_empty() {
+        return false;
+    }
+    let Some((proj, table, where_s, group, having, order)) = split_query(sql) else {
+        return true;
+    };
+    if [Some(proj), where_s, group, having, order].into_iter().flatten().any(|t| t.contains('"')) {
+        return true;
+    }
+    let names = match parse_derived_table(table) {
+        // `(SELECT ..) D (X)`: the columns go by the declared names
+        Some((_, _, declared)) if !declared.is_empty() => declared,
+        _ => names,
+    };
+    let clean = |s: &str| mask_literals(&s.to_ascii_uppercase());
+    // a join's conditions, without the derived tables it joins
+    let on = if single {
+        String::new()
+    } else {
+        let mut s = clean(table).into_bytes();
+        while let Some(at) = s.windows(7).position(|w| w == b"(SELECT") {
+            let Ok(text) = std::str::from_utf8(&s) else { return true };
+            let Some(end) = matching_paren(text.as_bytes(), at) else { return true };
+            s[at..=end].fill(b' ');
+        }
+        String::from_utf8(s).unwrap_or_default()
+    };
+    let words = |text: &str, name: &str| {
+        let (mut n, mut at) = (0usize, 0usize);
+        while let Some(p) = find_word(text, name, at) {
+            n += 1;
+            at = p + name.len();
+        }
+        n
+    };
+    let proj_up = clean(proj);
+    let stars = proj_up
+        .match_indices('*')
+        .filter(|(i, _)| {
+            let before = proj_up[..*i].trim_end();
+            before.is_empty() || before.ends_with(['.', ','])
+        })
+        .count();
+    let positions = |s: Option<&str>| {
+        s.is_some_and(|s| split_top_level_commas(s).iter().any(|k| k.trim().starts_with(|c: char| c.is_ascii_digit())))
+    };
+    names.iter().any(|name| {
+        let count = |t: Option<&str>| t.map_or(0, |t| words(&clean(t), name));
+        let shown = words(&proj_up, name) + stars;
+        let tested = count(where_s) + words(&on, name);
+        let sorted = count(order);
+        let total = shown + tested + count(group) + count(having) + sorted;
+        total > 1 || (group.is_none() && positions(order) && shown > 0)
+    })
+}
+
+/// Would one random call be evaluated more than once for a row? `RAND()
+/// BETWEEN A AND B` is two comparisons here, a condition's terms are
+/// copied into every alternative of an OR, and MAXVALUE is a conditional
+/// over its arguments - each copy a value of its own, where the engine
+/// draws one. Refused, not answered.
+fn random_copied<'a>(parts: impl Iterator<Item = &'a RawExpr>) -> bool {
+    if RANDOM_CALLS.with(|c| c.get()) == 0 {
+        return false;
+    }
+    let seen = std::cell::RefCell::new(std::collections::HashSet::new());
+    let random = |x: &RawExpr| matches!(x, RawExpr::Gen { name, .. } if is_random(name));
+    let copied = |x: &RawExpr| match x {
+        RawExpr::Gen { name, .. } if is_random(name) => !seen.borrow_mut().insert(name.clone()),
+        RawExpr::Func(SysFn::MaxMin(_), args) => args.iter().any(|a| raw_any(a, &random)),
+        _ => false,
+    };
+    let mut parts = parts;
+    parts.any(|e| raw_any(e, &copied))
+}
+
+/// 64 random bits, from a buffer of the system's.
+fn random_bits() -> i64 {
+    note_plan_read_clock();
+    thread_local! {
+        static POOL: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() < 8 {
+            let mut fresh = vec![0u8; 4096];
+            let read = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut fresh));
+            read.expect("the system's random source");
+            *p = fresh;
+        }
+        let at = p.len() - 8;
+        let b: [u8; 8] = p.split_off(at).try_into().expect("eight bytes");
+        i64::from_le_bytes(b)
+    })
+}
+
+/// GEN_UUID's sixteen bytes (Uuid::generate): version 4 is random but for
+/// the version and the variant, version 7 begins with the milliseconds
+/// since 1970.
+fn uuid_bytes(version: u8, hi: i64, lo: i64) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&hi.to_be_bytes());
+    b[8..].copy_from_slice(&lo.to_be_bytes());
+    if version == 7 {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
+    }
+    b[6] = b[6] & 0x0F | version << 4;
+    b[8] = b[8] & 0x3F | 0x80;
+    b
+}
+
 fn advance_generators(
     db: &Database,
     slots: &[(usize, String, Option<i64>)],
@@ -91943,6 +92259,9 @@ fn advance_generators(
     let mut running: HashMap<String, i64> = HashMap::new();
     let mut incr: HashMap<String, i64> = HashMap::new();
     for (_, name, _) in slots {
+        if is_random(name) {
+            continue;
+        }
         let key = name.to_ascii_uppercase();
         if !running.contains_key(&key) {
             // the transaction cache first, like every generator read -
@@ -91961,6 +92280,10 @@ fn advance_generators(
             values.resize(max_idx + 1, Value::Null);
         }
         for (idx, name, step) in slots {
+            if is_random(name) {
+                values[*idx] = Value::Int(random_bits());
+                continue;
+            }
             let key = name.to_ascii_uppercase();
             let step = step.unwrap_or_else(|| *incr.get(&key).unwrap_or(&1));
             let v = running.get_mut(&key).unwrap();
@@ -96587,42 +96910,51 @@ fn assign_gen_slots_cond(c: &mut RawCond, db: &Database, gen_base: usize, gen_co
 
 /// Does a condition draw a generator anywhere?
 fn cond_contains_gen(c: &RawCond) -> bool {
+    cond_draws_any(c, true)
+}
+
+fn raw_contains_gen(e: &RawExpr) -> bool {
+    raw_draws_any(e, true)
+}
+
+/// ...a random one too ([RANDOM_DRAW]), where `stored` is not asked for.
+fn cond_draws_any(c: &RawCond, stored: bool) -> bool {
     match c {
-        RawCond::Cmp(a, _, b) => raw_contains_gen(a) || raw_contains_gen(b),
+        RawCond::Cmp(a, _, b) => raw_draws_any(a, stored) || raw_draws_any(b, stored),
         RawCond::IsNull(a)
         | RawCond::IsNotNull(a)
         | RawCond::IsUnknown(a, _)
         | RawCond::Like(a, ..)
         | RawCond::Starting(a, ..)
         | RawCond::Containing(a, ..)
-        | RawCond::Similar(a, ..) => raw_contains_gen(a),
+        | RawCond::Similar(a, ..) => raw_draws_any(a, stored),
         RawCond::LikeExpr(a, p, ..)
         | RawCond::StartingExpr(a, p, ..)
         | RawCond::ContainingExpr(a, p, ..)
-        | RawCond::SimilarExpr(a, p, ..) => raw_contains_gen(a) || raw_contains_gen(p),
-        RawCond::Not(a) => cond_contains_gen(a),
-        RawCond::And(v) | RawCond::Or(v) => v.iter().any(cond_contains_gen),
+        | RawCond::SimilarExpr(a, p, ..) => raw_draws_any(a, stored) || raw_draws_any(p, stored),
+        RawCond::Not(a) => cond_draws_any(a, stored),
+        RawCond::And(v) | RawCond::Or(v) => v.iter().any(|c| cond_draws_any(c, stored)),
     }
 }
 
-fn raw_contains_gen(e: &RawExpr) -> bool {
+fn raw_draws_any(e: &RawExpr, stored: bool) -> bool {
     match e {
-        RawExpr::Gen { .. } => true,
-        RawExpr::Neg(a) | RawExpr::Cast(a, _) => raw_contains_gen(a),
+        RawExpr::Gen { name, .. } => !stored || !is_random(name),
+        RawExpr::Neg(a) | RawExpr::Cast(a, _) => raw_draws_any(a, stored),
         RawExpr::Bin(a, _, b) | RawExpr::Concat(a, b) | RawExpr::NullIf(a, b) => {
-            raw_contains_gen(a) || raw_contains_gen(b)
+            raw_draws_any(a, stored) || raw_draws_any(b, stored)
         }
         RawExpr::Func(_, args) | RawExpr::Coalesce(args) | RawExpr::UserFn(_, args) => {
-            args.iter().any(raw_contains_gen)
+            args.iter().any(|e| raw_draws_any(e, stored))
         }
-        RawExpr::Iif(c, a, b) => cond_contains_gen(c) || raw_contains_gen(a) || raw_contains_gen(b),
+        RawExpr::Iif(c, a, b) => cond_draws_any(c, stored) || raw_draws_any(a, stored) || raw_draws_any(b, stored),
         RawExpr::Case(branches, else_, _) => {
-            branches.iter().any(|(c, t)| cond_contains_gen(c) || raw_contains_gen(t))
-                || else_.as_deref().is_some_and(raw_contains_gen)
+            branches.iter().any(|(c, t)| cond_draws_any(c, stored) || raw_draws_any(t, stored))
+                || else_.as_deref().is_some_and(|e| raw_draws_any(e, stored))
         }
-        RawExpr::Cond(c) => cond_contains_gen(c),
+        RawExpr::Cond(c) => cond_draws_any(c, stored),
         RawExpr::Agg(_, t) => match &**t {
-            AggTarget::Expr(inner) => raw_contains_gen(inner),
+            AggTarget::Expr(inner) => raw_draws_any(inner, stored),
             _ => false,
         },
         _ => false,
@@ -96693,6 +97025,32 @@ fn assign_gen_slots(
         _ => {}
     }
     Some(())
+}
+
+/// `RAND()` and `GEN_UUID([4 | 7])` after their word, with the position
+/// past the call. Any other version is the engine's error, or a value of
+/// the row's: neither is read here.
+fn random_call(word: &str, b: &[char], mut pos: usize) -> Option<(RawExpr, usize)> {
+    let uuid = match word.to_ascii_uppercase().as_str() {
+        "RAND" => false,
+        "GEN_UUID" => true,
+        _ => return None,
+    };
+    skip_ws(b, &mut pos);
+    if b.get(pos) != Some(&'(') {
+        return None;
+    }
+    let close = pos + b[pos..].iter().position(|c| *c == ')')?;
+    let arg: String = b[pos + 1..close].iter().collect();
+    let f = match (uuid, arg.trim()) {
+        (false, "") => SysFn::Rand,
+        (true, "" | "4") => SysFn::GenUuid(4),
+        (true, "7") => SysFn::GenUuid(7),
+        _ => return None,
+    };
+    let draw = || RawExpr::Gen { name: random_name(), step: None, slot: None };
+    let draws = if uuid { vec![draw(), draw()] } else { vec![draw()] };
+    Some((RawExpr::Func(f, draws), close + 1))
 }
 
 /// Read a generator reference from the char-level expression parser -
@@ -97538,6 +97896,10 @@ enum SysFn {
     /// OCTETS. The u8 as above.
     UuidToChar(u8),
     CharToUuid(u8),
+    /// RAND(): a DOUBLE in 0..=1, over one [RANDOM_DRAW]; GEN_UUID([4 |
+    /// 7]): CHAR(16) OCTETS, over two
+    Rand,
+    GenUuid(u8),
     /// CRYPT_HASH(x USING algo) - VARCHAR(<digest length>) OCTETS over
     /// the operand's stored bytes; the u8 as above.
     CryptHash(CryptAlgo, u8),
@@ -97793,6 +98155,8 @@ impl SysFn {
             SysFn::Base64Decode(_) => "BASE64_DECODE",
             SysFn::UuidToChar(_) => "UUID_TO_CHAR",
             SysFn::CharToUuid(_) => "CHAR_TO_UUID",
+            SysFn::Rand => "RAND",
+            SysFn::GenUuid(_) => "GEN_UUID",
             SysFn::CryptHash(..) => "CRYPT_HASH",
             SysFn::BlobNum => "CAST",
             SysFn::BlobStr(_) => "CAST",
@@ -99495,6 +99859,11 @@ fn expr_atom_bare(b: &[char], pos: &mut usize) -> Option<RawExpr> {
             } {
                 let name = parse_gen_ref(b, pos)?;
                 Some(RawExpr::Gen { name, step: None, slot: None })
+            } else if let Some((e, end)) =
+                (!quoted).then(|| random_call(&word, b, *pos)).flatten()
+            {
+                *pos = end;
+                Some(e)
             } else if !quoted && word.eq_ignore_ascii_case("GEN_ID") && {
                 skip_ws(b, pos);
                 b.get(*pos) == Some(&'(')
@@ -100517,7 +100886,8 @@ fn parse_sysfn_call(up: &str, b: &[char], pos: &mut usize) -> Option<RawExpr> {
         | SysFn::Sinh | SysFn::Cosh | SysFn::Tanh => (1, 1),
         SysFn::Acosh | SysFn::Asinh | SysFn::Atanh | SysFn::AsciiChar | SysFn::UnicodeChar | SysFn::UnicodeVal(_) => (1, 1),
         SysFn::HexEncode(_) | SysFn::HexDecode(_) | SysFn::Base64Encode(_) | SysFn::Base64Decode(_) => (1, 1),
-        SysFn::UuidToChar(_) | SysFn::CharToUuid(_) => (1, 1),
+        SysFn::UuidToChar(_) | SysFn::CharToUuid(_) | SysFn::Rand => (1, 1),
+        SysFn::GenUuid(_) => (2, 2),
         // evlMaxMinValue takes one argument or more (MAXVALUE(5) is 5)
         SysFn::MaxMin(_) => (1, usize::MAX),
         SysFn::BlobAppend => (2, usize::MAX),
@@ -101808,6 +102178,9 @@ fn resolve_expr(
     columns: &[RelationColumn],
     descs: &[Descriptor],
 ) -> Option<Expr> {
+    if random_copied(std::iter::once(raw)) {
+        return None;
+    }
     // the DECFLOAT spine a negated zero literal is typed by
     // ([negated_zero_literal]; dsql's emit_val holds the same law)
     let ok = DF_SPINE.with(|c| c.get());
@@ -106956,6 +107329,8 @@ fn resolve_expr_inner(
         // fills; one that never got a slot ([assign_gen_slots] runs
         // only on the Project select list) refuses the statement
         RawExpr::Gen { slot: Some(i), .. } => Expr::GenVal(*i),
+        // ...a random one draws as it is evaluated, wherever that is
+        RawExpr::Gen { slot: None, name, .. } if is_random(name) => Expr::GenDraw(name.clone(), None),
         // ...except in a filter that draws as it evaluates
         // ([GEN_DRAW_OK], [Expr::GenDraw])
         RawExpr::Gen { slot: None, name, step } if GEN_DRAW_OK.with(|c| c.get()).is_some() => {
@@ -115711,7 +116086,7 @@ impl Expr {
                     }
                     // the UUID pair describe on any operand: a non-text one
                     // is their run-time *... must be of string type*
-                    SysFn::UuidToChar(_) | SysFn::CharToUuid(_) => Some(ExprType::Text),
+                    SysFn::UuidToChar(_) | SysFn::CharToUuid(_) | SysFn::GenUuid(_) => Some(ExprType::Text),
                     // the text it reads ([SysFn::BlobNum])
                     SysFn::BlobNum => Some(ExprType::Text),
                     SysFn::BlobStr(_) => Some(ExprType::Text),
@@ -115751,7 +116126,7 @@ impl Expr {
                     // the DOUBLE math functions: PI takes no operand; the
                     // rest fold NUMERIC/INTEGER/DOUBLE operands to f64 and
                     // answer DOUBLE. A text operand refuses.
-                    SysFn::Pi => Some(ExprType::Approx),
+                    SysFn::Pi | SysFn::Rand => Some(ExprType::Approx),
                     SysFn::Sqrt
                     | SysFn::Power
                     | SysFn::Ln
@@ -119566,6 +119941,17 @@ impl Expr {
                     // f64 shares the platform libm with the engine, so the
                     // bits match.
                     SysFn::Pi => Value::Double(std::f64::consts::PI),
+                    // evlRand: the draw without its sign over MAX_SINT64
+                    SysFn::Rand => match vs[0] {
+                        Value::Int(n) => Value::Double((n & i64::MAX) as f64 / i64::MAX as f64),
+                        _ => return Err(EvalErr::Unsupported),
+                    },
+                    SysFn::GenUuid(version) => match (&vs[0], &vs[1]) {
+                        (Value::Int(hi), Value::Int(lo)) => {
+                            Value::Text(fire_crab_ods::intl::carrier_decode(&uuid_bytes(*version, *hi, *lo)))
+                        }
+                        _ => return Err(EvalErr::Unsupported),
+                    },
                     // THE DECIMAL PATH of the DblDec family: an INT128 /
                     // DECFLOAT operand and no approximate one folds in
                     // DECIMAL128 through decNumber's own routines
@@ -128160,7 +128546,7 @@ fn parse_order_by_expr(
             // an EXPRESSION over such a column carries its collation
             // into the result - `ORDER BY CI || 'x'` is the CI order -
             // so reading one anywhere in the key is enough to refuse
-            Some(e) => expr_reads(e, &bad),
+            Some(e) => expr_reads_field(e, &bad),
         }
     };
     let mut keys = Vec::new();
@@ -128899,7 +129285,7 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
                     || matches!(upper.as_str(), "CAST" | "COALESCE" | "NULLIF" | "IIF" | "DECODE" | "FC$CORR")
                     // a draw - resolved only where a filter may draw
                     // ([GEN_DRAW_OK]); elsewhere it refuses as before
-                    || upper == "GEN_ID"
+                    || matches!(upper.as_str(), "GEN_ID" | "RAND" | "GEN_UUID")
                 {
                     let mut j = i;
                     while j < b.len() && b[j].is_ascii_whitespace() {
@@ -129336,6 +129722,24 @@ fn parse_predicate(
         tags = next_t;
     }
     if groups.is_empty() || groups.iter().any(|g| g.is_empty()) {
+        return None;
+    }
+    let sides = groups.iter().flatten().flat_map(|rt| {
+        let lhs = match &rt.lhs {
+            RawLhs::Expr(e) => Some(e),
+            _ => None,
+        };
+        let rhs = match &rt.kind {
+            RawKind::CmpExpr(_, e)
+            | RawKind::LikeExpr(e, ..)
+            | RawKind::SimilarExpr(e, ..)
+            | RawKind::StartingExpr(e, _)
+            | RawKind::ContainingExpr(e, _) => Some(e),
+            _ => None,
+        };
+        lhs.into_iter().chain(rhs)
+    });
+    if random_copied(sides) {
         return None;
     }
     Some((groups, tags))
@@ -130533,10 +130937,13 @@ fn parse_leaf(t: &[Tok], pos: &mut usize, np: &mut usize) -> Option<Ast> {
             *pos += 1;
             let hi = parse_side(t, pos, np)?;
             // x BETWEEN lo AND hi = x >= lo AND x <= hi (bounds not swapped)
-            let body = Ast::And(vec![
-                leaf(side_kind(Cmp::Ge, lo)),
-                leaf(side_kind(Cmp::Le, hi)),
-            ]);
+            let mut upper = leaf(side_kind(Cmp::Le, hi));
+            // (a random tested side is drawn for each bound: `RAND()
+            // BETWEEN 0.4 AND 0.6` takes 0.36 of the rows on 2182)
+            if let Ast::Leaf(RawTerm { lhs: RawLhs::Expr(e), .. }) = &mut upper {
+                fresh_random(e);
+            }
+            let body = Ast::And(vec![leaf(side_kind(Cmp::Ge, lo)), upper]);
             Some(if negated { Ast::Not(Box::new(body)) } else { body })
         }
         Tok::In => {
@@ -134631,6 +135038,25 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
     };
     if src_alias == tgt_alias {
         return None;
+    }
+    // a source column that is drawn again at each reference, more than once
+    // referred to ([redraws_a_reference]: INSERT VALUES (S.G, S.G) over a
+    // source of GEN_UUID() stores two values on 2182)
+    let view = |d: &Database| canon_ident(&src_item).is_some_and(|n| is_view(d, &n));
+    if src_item.starts_with('(') || db.as_ref().is_some_and(view) {
+        let source = format!("SELECT * FROM {src_item} {src_alias}");
+        let mut none = Vec::new();
+        if let Some(p) = plan_query_inner(&source, db, &mut none).filter(|_| RANDOM_CALLS.with(|c| c.get()) > 0) {
+            let cols = output_cols_of(&p);
+            let rest = &up[on_kw..];
+            for name in redrawn_columns(&p).into_iter().filter_map(|i| cols.get(i).map(|c| c.name.as_str())) {
+                let first = find_word(rest, name, 0);
+                let again = first.and_then(|at| find_word(rest, name, at + name.len()));
+                if again.is_some() || rest.contains('"') {
+                    return None;
+                }
+            }
+        }
     }
     let on = text[on_kw + "ON".len()..when0].trim().to_string();
     // the WHEN clauses, split at every top-level WHEN
@@ -145998,7 +146424,7 @@ fn agg_needs_unkeyable_coll(gitems: &[GItem], descs: &[Descriptor]) -> bool {
                 // `COUNT(DISTINCT LPAD(...))` 4 on the engine, and the
                 // plain fold answered 'AB' and 7 (measured)
                 AggSrc::Expr(e) => {
-                    expr_reads(e, &|fid| descs.get(fid).is_some_and(collated))
+                    expr_reads_field(e, &|fid| descs.get(fid).is_some_and(collated))
                         || explicit_collate_of(e, descs)
                             .is_some_and(|tt| fire_crab_ods::intl::collation_id(tt as i16) != 0)
                 }
@@ -146072,7 +146498,7 @@ fn coll_orderable(d: &Descriptor) -> bool {
 /// `UPPER(ci) = 'APPLE'` matches 'apple' on the engine - and only a
 /// BARE column is wrapped in a key here, so anything else refuses.
 fn expr_reads_icu(e: &Expr, descs: &[Descriptor]) -> bool {
-    expr_reads(e, &|fid| {
+    expr_reads_field(e, &|fid| {
         descs.get(fid).is_some_and(|d| {
             (0..=i16::MAX as i32).contains(&(d.sub_type as i32))
                 && fire_crab_ods::coll::icu_strength_of_ttype(d.sub_type as u16).is_some()
@@ -146342,7 +146768,7 @@ fn canon_escape(
 /// into a result there is no key for - and `PXW_INTL` is no safer to
 /// guess at than an ICU one, since it expands `ä` to `ae`.
 fn expr_reads_coll(e: &Expr, descs: &[Descriptor]) -> bool {
-    expr_reads(e, &|fid| {
+    expr_reads_field(e, &|fid| {
         descs.get(fid).is_some_and(|d| {
             matches!(col_kind(d), Some(ColKind::Text))
                 && d.sub_type >= 0
@@ -147068,7 +147494,7 @@ fn resolve_expr_term_body(
     if !explicit_ok
         && !is_cmp
         && !bound_text_prefix
-        && expr_reads(&lhs, &|fid| descs.get(fid).is_some_and(|d| !coll_keyable(d)))
+        && expr_reads_field(&lhs, &|fid| descs.get(fid).is_some_and(|d| !coll_keyable(d)))
     {
         return None;
     }
@@ -149175,7 +149601,7 @@ fn expr_no_raise(e: &Expr, descs: &[Descriptor]) -> bool {
                 // PI never raises; the other DOUBLE math functions can leave
                 // their domain (SQRT of a negative, LN of <= 0, ...) - defer
                 // to the per-row eval rather than fold at prepare
-                SysFn::Pi => true,
+                SysFn::Pi | SysFn::Rand | SysFn::GenUuid(_) => true,
                 SysFn::Sqrt | SysFn::Power | SysFn::Ln | SysFn::Log10 | SysFn::Exp => false,
                 SysFn::Log
                 | SysFn::Sin
@@ -159987,6 +160413,9 @@ fn sleuth_match(value: &str, pattern: &str) -> bool {
 /// `RESTART WITH n` subtracts to store `n - increment`. None if the
 /// generator does not exist.
 fn generator_info(db: &Database, name: &str) -> Option<(i64, i64)> {
+    if is_random(name) {
+        return Some((-1, 0));
+    }
     let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$GENERATORS")?;
     let formats = select_formats(db, "RDB$GENERATORS", rel);
     let cols = relation_columns(&db.bytes(), db.page_size, "RDB$GENERATORS");
@@ -163656,6 +164085,16 @@ mod tests {
             &parse_raw_expr("CASE WHEN 1 = 1 THEN NEXT VALUE FOR S ELSE 0 END").unwrap()
         ));
         assert!(!raw_contains_gen(&parse_raw_expr("A + 1").unwrap()));
+        // a random call stores nothing, and is a draw all the same
+        let r = parse_raw_expr("RAND() + 1").unwrap();
+        assert!(!raw_contains_gen(&r) && raw_draws_any(&r, false));
+        // two calls are two; a copy of one is found
+        assert!(!random_copied([&parse_raw_expr("RAND() + RAND()").unwrap()].into_iter()));
+        assert!(random_copied([&r, &r].into_iter()));
+        let mut copy = r.clone();
+        fresh_random(&mut copy);
+        assert!(!random_copied([&r, &copy].into_iter()));
+        assert!(random_copied([&parse_raw_expr("MAXVALUE(RAND(), 2)").unwrap()].into_iter()));
         // a qualified/quoted reference reduces to the catalog name
         let e = parse_raw_expr("(NEXT VALUE FOR PUBLIC.\"MyGen\") + 0").unwrap();
         assert!(matches!(&e, RawExpr::Bin(a, _, _)

@@ -263,7 +263,8 @@ tests that met one:
       CASE's value (`THEN X > 0`); a DOUBLE or an
       INT128 beside a text in a plain SELECT's UNION; a subquery as a condition of its own (`WHERE (SELECT MAX(B) FROM T)`; `= TRUE` works); a literal with a region (`TIMESTAMP '.. Europe/Paris'`) in a body; a view of a column whose name is a
       context word (`"CURRENT_DATE"`); `ALTER DOMAIN` from a zoned type to text;
-      `GEN_UUID()` and `RAND()` over a table; a subquery
+      a column of `RAND()` or `GEN_UUID()` referred to twice outside its derived table or view (the engine draws
+      again at each reference), a GROUP BY over one, an IN list or `MAXVALUE` of one, `GEN_UUID(?)`; a subquery
       in RETURNING, and RETURNING on a positioned UPDATE or DELETE; a recursive CTE joined to a table by USING;
       a cursor's column beside an aggregate (`INSERT .. SELECT MAX(ID), C.ID FROM T` under `AS CURSOR C`);
       a subquery inside the expression item of a

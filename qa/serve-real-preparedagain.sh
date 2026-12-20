@@ -47,6 +47,6 @@ while IFS= read -r e <&3; do
     case "$e" in *" ERR "*) echo "FAIL the engine does not answer: $e"; fail=1; continue ;; esac
     if [ "$e" = "$f" ]; then echo "OK   $e"; else echo "DIFF"; echo "     engine: $e"; echo "     fc:     $f"; fail=1; fi
 done 3<"$T/e" 4<"$T/f"
-[ $ran -eq 49 ] || { echo "FAIL $ran of 49 cases"; tail -3 "$T/e2"; fail=1; }
+[ $ran -eq 52 ] || { echo "FAIL $ran of 52 cases"; tail -3 "$T/e2"; fail=1; }
 echo "ran $ran checks"
 exit $fail
