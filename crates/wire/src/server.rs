@@ -65613,7 +65613,13 @@ fn sql_over_from(sql: &str, name: &str) -> String {
         return sql.to_string();
     };
     let at = table_s.as_ptr() as usize - sql.as_ptr() as usize;
-    format!("{}{}{}", &sql[..at], name, &sql[at + table_s.len()..])
+    let (head, tail) = (&sql[..at], &sql[at + table_s.len()..]);
+    // `FROM(SELECT ..) W` has no space to keep: the name must not run into
+    // the keyword (`FROMW`) nor into what follows the FROM item
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '"'));
+    let lead = if word(head.chars().next_back()) { " " } else { "" };
+    let trail = if word(tail.chars().next()) { " " } else { "" };
+    format!("{head}{lead}{name}{trail}{tail}")
 }
 
 /// What a bound name resolves to: rows already computed, or an inner
@@ -74640,6 +74646,151 @@ fn rewrite_unlist(sql: &str, db: &Option<Database>) -> Option<(String, Option<St
     Some((rw, Some(col_name)))
 }
 
+/// `<value> [NOT] IN UNLIST(<text> [, <separator>] [RETURNING <type>])`,
+/// the short form (parse.y `table_value_function_unlist_short`): with no
+/// RETURNING the items take the VALUE's type (`dsqlAutoTypeFromValue`;
+/// measured on 2182: `N IN UNLIST('2,X')` over an INTEGER is the 22018 of
+/// "X", `S IN UNLIST('AB,ABCDEF')` over a VARCHAR(2) the 22001 of six
+/// characters, and `' 4'` matches `' 4'`). Respelled as `IN (SELECT ..
+/// FROM UNLIST(.. RETURNING <type>))`, the type read off the plan of
+/// `SELECT <value> FROM <the same FROM>`. Only in the statement's own WHERE,
+/// and only for a value that is a name or a literal.
+fn rewrite_in_unlist(sql: &str, db: &Option<Database>) -> Option<String> {
+    let s = sql.trim().trim_end_matches(';').trim();
+    let up = mask_literals(&s.to_ascii_uppercase());
+    let k = find_word(&up, "UNLIST", 0)?;
+    if find_word(&up, "SELECT", 0) != Some(0) || up.contains('?') || split_union(s).is_some() {
+        return None;
+    }
+    let (_, table_s, where_s, ..) = split_query(s)?;
+    let where_s = where_s?;
+    let w_at = where_s.as_ptr() as usize - s.as_ptr() as usize;
+    if k < w_at || k >= w_at + where_s.len() {
+        return None;
+    }
+    // the words before it: [<value>] [NOT] IN
+    let before = up[..k].trim_end();
+    let before = before.strip_suffix("IN")?;
+    if before.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$')) {
+        return None;
+    }
+    let before = before.trim_end();
+    let before = match before.strip_suffix("NOT") {
+        Some(b) if !b.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$')) => b.trim_end(),
+        _ => before,
+    };
+    // the value: a (qualified) name, a number, or a quoted literal
+    let vend = before.len();
+    let vstart = s[..vend]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '"' | '\'')))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let value = s[vstart..vend].trim();
+    if value.is_empty() || vstart < w_at {
+        return None;
+    }
+    let vup = mask_literals(&value.to_ascii_uppercase());
+    if ["AND", "OR", "NOT", "WHERE"].contains(&vup.as_str()) {
+        return None;
+    }
+    // the call: UNLIST( .. )
+    let open = k + "UNLIST".len() + up[k + "UNLIST".len()..].len() - up[k + "UNLIST".len()..].trim_start().len();
+    if up.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = matching_paren(up.as_bytes(), open)?;
+    let args = &s[open + 1..close];
+    let typed = find_word_depth0(&up[open + 1..close], "RETURNING", 0).is_some();
+    let args = if typed {
+        args.to_string()
+    } else {
+        let mut ps: Vec<Option<Descriptor>> = Vec::new();
+        let plan = plan_query_inner(&format!("SELECT {value} FROM {table_s}"), db, &mut ps)?;
+        if matches!(plan, Plan::Refused | Plan::RefusedEval(_)) || !ps.is_empty() {
+            return None;
+        }
+        let [col] = output_cols_of(&plan).try_into().ok()?;
+        format!("{args} RETURNING {}", desc_type_sql_cs(&desc_of_projcol(&col)))
+    };
+    Some(format!(
+        "{}(SELECT \"FC$U\".\"FC$V\" FROM UNLIST({args}) AS \"FC$U\" (\"FC$V\")){}",
+        &s[..k],
+        &s[close + 1..]
+    ))
+}
+
+/// `SELECT * FROM T GROUP BY 1`, `SELECT U.* FROM (..) U GROUP BY U.E`: the
+/// engine expands a star into the columns it stands for when it parses, so
+/// a GROUP BY judges those columns (measured on 2182: `SELECT * FROM T GROUP
+/// BY 1` over a one-column T answers its groups, and over two columns is the
+/// -104 of a column outside the GROUP BY). The names are read off the plan of
+/// `SELECT <the star> FROM <the same FROM>`. A bare `*` is expanded over one
+/// FROM item only, a qualified one over any; a name the expansion would give
+/// twice, a `?`, a modifier or a UNION leaves the text as it was.
+fn expand_grouped_star(sql: &str, db: &Option<Database>) -> Option<String> {
+    let s = sql.trim().trim_end_matches(';').trim();
+    let up = mask_literals(&s.to_ascii_uppercase());
+    if find_word(&up, "SELECT", 0) != Some(0) || find_word(&up, "GROUP", 0).is_none() || up.contains('?') {
+        return None;
+    }
+    if split_union(s).is_some() {
+        return None;
+    }
+    let (proj_s, table_s, _, group_s, _, _) = split_query(s)?;
+    group_s?;
+    let items = split_top_level_commas(proj_s);
+    let is_star = |it: &str| {
+        let it = it.trim();
+        it == "*" || (it.ends_with(".*") && !it.contains(char::is_whitespace))
+    };
+    if !items.iter().any(|it| is_star(it)) {
+        return None;
+    }
+    let first = mask_literals(&proj_s.trim_start().to_ascii_uppercase());
+    if ["FIRST", "SKIP", "DISTINCT", "ALL"].iter().any(|w| find_word(&first, w, 0) == Some(0)) {
+        return None;
+    }
+    let one_item = parse_derived_table(table_s).is_some()
+        || (parse_from(table_s).is_some_and(|(_, joins)| joins.is_empty()) && split_top_level_commas(table_s).len() == 1);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for it in items {
+        let it = it.trim();
+        if !is_star(it) {
+            out.push(it.to_string());
+            continue;
+        }
+        let qual = it.strip_suffix(".*").map(str::trim);
+        if qual.is_none() && !one_item {
+            return None;
+        }
+        let mut ps: Vec<Option<Descriptor>> = Vec::new();
+        let plan = plan_query_inner(&format!("SELECT {it} FROM {table_s}"), db, &mut ps)?;
+        if matches!(plan, Plan::Refused | Plan::RefusedEval(_)) || !ps.is_empty() {
+            return None;
+        }
+        let cols = output_cols_of(&plan);
+        if cols.is_empty() {
+            return None;
+        }
+        for c in cols {
+            if seen.contains(&c.name) {
+                return None;
+            }
+            seen.push(c.name.clone());
+            let name = render_canon_ref(&c.name);
+            out.push(match qual {
+                Some(q) => format!("{q}.{name}"),
+                None => name,
+            });
+        }
+    }
+    let at = proj_s.as_ptr() as usize - s.as_ptr() as usize;
+    Some(format!("{}{}{}", &s[..at], out.join(", "), &s[at + proj_s.len()..]))
+}
+
 fn plan_query_inner_at_body(
     sql: &str,
     db: &Option<Database>,
@@ -74664,6 +74815,22 @@ fn plan_query_inner_at_body(
         Some(Ok(rw)) => return plan_query_inner_at_body(&rw, db, params, in_view, base),
         Some(Err(e)) => return Some(Plan::RefusedEval(e)),
         None => {}
+    }
+    // `<value> [NOT] IN UNLIST(..)` in the WHERE: a subquery over the
+    // UNLIST, its items of the value's type ([rewrite_in_unlist])
+    if let Some(rw) = rewrite_in_unlist(sql, db) {
+        if trace {
+            eprintln!("[srv] plan: IN UNLIST respelled {:?}", rw);
+        }
+        return plan_query_inner_at_body(&rw, db, params, in_view, base);
+    }
+    // `*` BESIDE A GROUP BY is the list of the columns it stands for, as
+    // the engine expands it when it parses ([expand_grouped_star])
+    if let Some(rw) = expand_grouped_star(sql, db) {
+        if trace {
+            eprintln!("[srv] plan: grouped star expanded {:?}", rw);
+        }
+        return plan_query_inner_at_body(&rw, db, params, in_view, base);
     }
     let series = match rewrite_generate_series(sql, db) {
         Some(Err(e)) => return Some(Plan::RefusedEval(e)),

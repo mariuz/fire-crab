@@ -33,6 +33,16 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — three spellings the engine reads (`qa/serve-real-unlistform.sh`)
+
+- `*` and `T.*` beside a GROUP BY (Converted): expanded into the columns they stand for, as the engine does when it
+  parses, so `SELECT * FROM T GROUP BY 1` and `SELECT U.* FROM UNLIST(..) AS U(X) GROUP BY 1` answer their groups.
+  They were refused over every table.
+- A derived table straight after FROM or JOIN (Fixed): `FROM(SELECT ..) W`, with no space, was refused, as the
+  name bound in its place ran into the keyword (`FROMW`). Upstream scripts write it this way.
+- `<value> [NOT] IN UNLIST(..)` (Converted): the short form, its items of the value's type unless a RETURNING says
+  otherwise, with the engine's 22018 and 22001 for an item that does not convert or does not fit.
+
 ## 2026-12-21 — a generator drawn over a join (`qa/serve-real-joindraw.sh`)
 
 - GEN_ID and NEXT VALUE FOR over a join (Converted): `SELECT GEN_ID(G, 1) FROM A, B ROWS 3`, and the same list as
