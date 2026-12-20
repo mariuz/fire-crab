@@ -19,7 +19,8 @@ v0.5.5 (2026-12-20) subqueries in writes, views over GENERATE_SERIES,
 v0.5.6 (2026-12-20) writes in stored bodies, IN lists of text,
 v0.5.7 (2026-12-20) writes in triggers and functions,
 v0.5.8 (2026-12-20) views over a UNION, views read by stored bodies,
-v0.5.9 (2026-12-20) prepared statements read the clock at each execution. The full per-increment record is the git
+v0.5.9 (2026-12-20) prepared statements read the clock at each execution,
+v0.5.10 (2026-12-20) the clock in stored bodies, parameters with a time zone. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -28,6 +29,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.10 — 2026-12-20
+
+The clock keywords in triggers and routines, and parameters with a time zone. The full sweep:
+633 gates, 30,585 checks the same as the engine. The upstream suite: 1074 of 2893.
 
 ## 2026-12-20 — The clock in a body, and types with a time zone (`qa/serve-real-bodyclock.sh`)
 
