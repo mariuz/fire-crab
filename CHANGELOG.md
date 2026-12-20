@@ -15,7 +15,8 @@ v0.5.1 (2026-12-19) a blob column's collation,
 v0.5.2 (2026-12-20) comparisons with text blobs,
 v0.5.3 (2026-12-20) faster commits and index inserts,
 v0.5.4 (2026-12-20) DECFLOAT(16), zoned times, joined derived tables,
-v0.5.5 (2026-12-20) subqueries in writes, views over GENERATE_SERIES. The full per-increment record is the git
+v0.5.5 (2026-12-20) subqueries in writes, views over GENERATE_SERIES,
+v0.5.6 (2026-12-20) writes in stored bodies, IN lists of text. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -25,12 +26,18 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## v0.5.6 — 2026-12-20
+
+Writes in stored bodies, and a wrong answer from IN lists of text. The full sweep: 625 gates,
+30,277 checks the same as the engine, nothing unexpected; the upstream suite: 1059 of 2893.
+
 ## 2026-12-20 — A derived table's constant on the missing side of a join (`qa/serve-real-qshape.sh`)
 
-- WRONG ANSWER (Fixed): in `A LEFT JOIN (SELECT ID, 5 V FROM B) ..` the column `V` is NULL where the
-  join found no row; the BLR executor answered 5. So for whatever the derived table computes -
-  a `COALESCE`, a `CASE`, a variable - and for counts, sums and conditions over it. The BLR names the
-  streams such a value is of (`blr_derived_expr`); the executor read past them.
+- A SELECT AS A SIDE OF AN OUTER JOIN runs in the BLR executor (Converted). In `A LEFT JOIN (SELECT
+  ID, 5 V FROM B) ..` the column `V` is NULL where the join found no row, and so is whatever else the
+  derived table computes (a `COALESCE`, a `CASE`, a variable): the BLR names the streams such a value
+  is of (`blr_derived_expr`). The first version read past them and answered 5; the full sweep caught
+  it before a release had it (v0.5.5 refuses the form in the executor).
 
 ## 2026-12-20 — INSERT .. SELECT and UPDATE OR INSERT in a stored body (`qa/serve-real-psqlwrites.sh`)
 
