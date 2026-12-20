@@ -329,10 +329,10 @@ refuses() { # <label> <sql>
         *) echo "DIFF boundary MOVED: $1"; echo "     [$r]"; fail=1 ;;
     esac
 }
-# a body that writes ITS OWN table recurses: the engine runs to
-# MAX_CLONES = 1000 and answers 54001, and each level here is an
-# executor frame, so this refuses rather than answering by crashing
-"$ISQL" -q -user "$U" -pas "$P" "$A" >/dev/null 2>&1 <<'SQL'
+# a body that writes ITS OWN table recurses (the engine to MAX_CLONES = 1000,
+# 54001; this server refuses beyond eight levels), and a cursor in a body:
+# both run from the trigger's BLR
+for db in "127.0.0.1/$REAL:$B" "127.0.0.1/$PORT:$A"; do "$ISQL" -q -user "$U" -pas "$P" "$db" >/dev/null 2>&1 <<'SQL'
 SET TERM ^ ;
 CREATE TRIGGER T_SELF FOR U BEFORE INSERT POSITION 9 AS
 BEGIN
@@ -344,6 +344,16 @@ BEGIN
   FOR SELECT X FROM SRC INTO :V DO
     INSERT INTO LOGT (ID, W, N) VALUES (NEW.ID, 'for', :V);
 END^
+SET TERM ; ^
+COMMIT;
+SQL
+done
+both "a body that writes the table it fires FOR" \
+  "INSERT INTO U (ID, A) VALUES (1, 1); COMMIT; SELECT ID, A FROM U ORDER BY ID, A;"
+both "a FOR SELECT inside such a body" \
+  "INSERT INTO R (ID, A) VALUES (9, 9); COMMIT; SELECT ID, A FROM R ORDER BY ID, A; SELECT ID, W, N FROM LOGT ORDER BY ID, W, N;"
+"$ISQL" -q -user "$U" -pas "$P" "$A" >/dev/null 2>&1 <<'SQL'
+SET TERM ^ ;
 CREATE SEQUENCE SQ^
 CREATE TRIGGER Q_GEN FOR Q BEFORE INSERT POSITION 1 AS
 BEGIN
@@ -358,10 +368,6 @@ END^
 SET TERM ; ^
 COMMIT;
 SQL
-refuses "a body that writes the table it fires FOR (the engine recurses; this refuses)" \
-  "INSERT INTO U (ID, A) VALUES (1, 1);"
-refuses "a FOR SELECT inside such a body" \
-  "INSERT INTO R (ID, A) VALUES (9, 9);"
 refuses "a body that DRAWS beside one that needs the database" \
   "INSERT INTO Q (ID, A) VALUES (9, 9);"
 gf=$("$GFIX" -v -full -user "$U" -pas "$P" "$A" 2>&1)

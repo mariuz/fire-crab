@@ -2126,7 +2126,9 @@ impl<'a> P<'a> {
                     }
                 }
                 let subquery = self.rses != before;
-                if subquery && !upsert {
+                // (a trigger's: worked out before the store, and for a loop's
+                // every row before its first - [Exec::ready])
+                if subquery && !upsert && !self.trigger {
                     return Err("a subquery among an INSERT's values unconverted".into());
                 }
                 let ret = if verb == blr::STORE2 { self.returning(context)? } else { Vec::new() };
@@ -4514,6 +4516,10 @@ pub struct Trigger {
     declares: usize,
     var_slots: Vec<Option<MsgSlot>>,
     body: Stmt,
+    /// [Request::order], of this body
+    order: Vec<(u32, std::mem::Discriminant<Stmt>)>,
+    /// it draws a generator
+    pub uses_generators: bool,
 }
 
 impl Trigger {
@@ -4580,7 +4586,14 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
     if p.uses_generators {
         return Err("a trigger that advances a generator - unconverted".into());
     }
-    Ok(Trigger { name: String::new(), sequence: 0, kind: 0, constraint: None, system: false, column_vars, defaults: std::rc::Rc::new(Vec::new()), declares, var_slots, body: Stmt::Begin(body) })
+    let body = Stmt::Begin(body);
+    // (the begin made here is a statement of the tree too)
+    let mut order = vec![(0, std::mem::discriminant(&body))];
+    order.extend(p.order.iter().filter_map(|(at, kind)| kind.map(|k| (*at, k))));
+    if order.len() != p.order.len() + 1 {
+        order.clear();
+    }
+    Ok(Trigger { order, uses_generators: p.uses_generators, name: String::new(), sequence: 0, kind: 0, constraint: None, system: false, column_vars, defaults: std::rc::Rc::new(Vec::new()), declares, var_slots, body })
 }
 
 // -------------------------------------------------------------- execute
@@ -5849,7 +5862,9 @@ impl<'a> Exec<'a> {
         // key descriptors and the key region's length
         let mut key_descs = Vec::with_capacity(key_exprs.len());
         for e in key_exprs {
+            // (or of a frame around the sort: a trigger's OLD.ID)
             let d = expr_desc(self.file, self.page_size, &self.msg_slots, &self.var_slots, frames, e)
+                .or_else(|| expr_desc(self.file, self.page_size, &self.msg_slots, &self.var_slots, &self.frames, e))
                 .ok_or_else(|| "a sort key outside the converted descriptors unconverted")?;
             key_descs.push(d);
         }
@@ -7001,6 +7016,8 @@ struct Exec<'a> {
     ready: Option<Vec<Value>>,
     /// triggers running now, one inside another
     trigger_depth: usize,
+    /// the one trigger the next [Exec::fire] is for ([Exec::fire_alone])
+    fired_alone: Option<String>,
     /// the image with this request's stores done in it, for [Exec::place]
     scratch: Option<fire_crab_ods::Image>,
     place_hints: std::collections::HashMap<u16, fire_crab_ods::dpm::Hints>,
@@ -7250,7 +7267,7 @@ pub fn bind_and_execute_mode(
         return Err("a writing request through the read-only entry - unconverted".into());
     }
     let prev = INCOMPARABLE.with(|f| f.replace(false));
-    let out = bind_and_execute_mode_inner(file, page_size, request, args, halt_at_stall);
+    let out = bind_and_execute_mode_inner(file, page_size, request, args, halt_at_stall, None);
     let hit = INCOMPARABLE.with(|f| f.replace(prev));
     if hit {
         return Err("a comparison outside this executor".into());
@@ -7304,6 +7321,7 @@ fn bind_and_execute_mode_inner(
     request: &Request,
     args: &[Value],
     halt_at_stall: bool,
+    fired: Option<Fired>,
 ) -> Result<(Vec<(u8, Vec<Value>)>, Vec<Change>), String> {
     let mut max_msg = 0u8;
     for (n, _) in &request.messages {
@@ -7334,6 +7352,7 @@ fn bind_and_execute_mode_inner(
     } else if !args.is_empty() {
         return Err(format!("procedure takes no arguments, got {}", args.len()));
     }
+    let wanted = MARKS.with(|m| m.take());
     let mut ex = Exec {
         file,
         page_size,
@@ -7360,10 +7379,8 @@ fn bind_and_execute_mode_inner(
         placeable: Default::default(),
         cleared: Default::default(),
         owned: Default::default(),
-        marked: {
-            let wanted = MARKS.with(|m| m.take());
-            statement_offsets(request, &wanted).unwrap_or_default()
-        },
+        marked: statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default(),
+        fired_alone: None,
         subs: request.subs.clone(),
         sub_needs: Default::default(),
         at: None,
@@ -7396,7 +7413,10 @@ fn bind_and_execute_mode_inner(
     };
     // (the generators first: a request that RAISES has advanced them
     // all the same - they are no part of what an error undoes)
-    let ran = ex.stmt(&request.body);
+    let ran = match fired {
+        Some(f) => ex.fire_alone(f, &wanted),
+        None => ex.stmt(&request.body),
+    };
     if !ex.marked.is_empty() {
         LAST_AT.with(|a| a.set(ex.at));
     }
@@ -7415,7 +7435,7 @@ fn bind_and_execute_mode_inner(
 /// order - and is CHECKED to (the same number of them, each of the kind
 /// the parser made there). `None` where it does not hold: no position
 /// is better than a wrong one. Only the offsets in `wanted` are kept.
-fn statement_offsets(request: &Request, wanted: &[u32]) -> Option<std::collections::HashMap<*const Stmt, u32>> {
+fn statement_offsets(body: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], wanted: &[u32]) -> Option<std::collections::HashMap<*const Stmt, u32>> {
     fn walk(s: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], next: &mut usize, wanted: &[u32], out: &mut std::collections::HashMap<*const Stmt, u32>) -> Option<()> {
         // (the parser's wrapper has no entry of its own)
         if let Stmt::Merge(x) = s {
@@ -7463,12 +7483,12 @@ fn statement_offsets(request: &Request, wanted: &[u32]) -> Option<std::collectio
         }
         Some(())
     }
-    if wanted.is_empty() || request.order.is_empty() {
+    if wanted.is_empty() || order.is_empty() {
         return None;
     }
     let (mut next, mut out) = (0, Default::default());
-    walk(&request.body, &request.order, &mut next, wanted, &mut out)?;
-    (next == request.order.len()).then_some(out)
+    walk(body, order, &mut next, wanted, &mut out)?;
+    (next == order.len()).then_some(out)
 }
 
 /// A nested routine an error left ([take_sub_trail]): whether it is a
@@ -7526,7 +7546,7 @@ pub fn execute_writing_generators(
 ) -> Result<(Vec<(u8, Vec<Value>)>, Vec<Change>, Vec<(i64, i64)>), String> {
     let vals = text_args(request, args)?;
     let prev = INCOMPARABLE.with(|f| f.replace(false));
-    let out = bind_and_execute_mode_inner(file, page_size, request, &vals, false);
+    let out = bind_and_execute_mode_inner(file, page_size, request, &vals, false, None);
     let hit = INCOMPARABLE.with(|f| f.replace(prev));
     if hit {
         return Err("a comparison outside this executor".into());
@@ -7575,12 +7595,68 @@ pub fn execute_writing_values(
     write_tx: Option<u64>,
     marks: &[u32],
 ) -> Result<Writing, Failed> {
+    execute_guarded(file, page_size, request, args, halt_at_stall, write_tx, marks, None)
+}
+
+/// One trigger fired by a statement that is not this executor's.
+struct Fired<'r> {
+    relation: &'r str,
+    trigger: &'r str,
+    before: bool,
+    action: i64,
+    old: Option<&'r [Value]>,
+    new: Option<&'r mut Vec<Value>>,
+}
+
+/// A TRIGGER AS THE WHOLE OF A RUN: what a server's own INSERT, UPDATE or
+/// DELETE fires where the trigger's body is one its source interpreter does
+/// not read. `new` is changed as the body changes it; what the body writes is
+/// in the answer, to be applied as a procedure's is.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_trigger_values(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    relation: &str,
+    trigger: &str,
+    before: bool,
+    action: i64,
+    old: Option<&[Value]>,
+    new: Option<&mut Vec<Value>>,
+    write_tx: Option<u64>,
+    marks: &[u32],
+) -> Result<Writing, Failed> {
+    let nothing = Request {
+        messages: Vec::new(),
+        declares: 0,
+        var_slots: Vec::new(),
+        body: Stmt::Begin(Vec::new()),
+        uses_generators: false,
+        writes: true,
+        order: Vec::new(),
+        subs: Default::default(),
+        only_here: true,
+    };
+    let fired = Fired { relation, trigger, before, action, old, new };
+    execute_guarded(file, page_size, &nothing, &[], false, write_tx, marks, Some(fired))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_guarded(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    request: &Request,
+    args: &[Value],
+    halt_at_stall: bool,
+    write_tx: Option<u64>,
+    marks: &[u32],
+    fired: Option<Fired>,
+) -> Result<Writing, Failed> {
     let prev = INCOMPARABLE.with(|f| f.replace(false));
     let layout = ANY_LAYOUT.with(|a| a.replace(true));
     let writer = WRITE_AS.with(|w| w.replace(write_tx));
     MARKS.with(|m| *m.borrow_mut() = marks.to_vec());
     LAST_AT.with(|a| a.set(None));
-    let out = bind_and_execute_mode_inner(file, page_size, request, args, halt_at_stall);
+    let out = bind_and_execute_mode_inner(file, page_size, request, args, halt_at_stall, fired);
     MARKS.with(|m| m.borrow_mut().clear());
     let at = LAST_AT.with(|a| a.take());
     WRITE_AS.with(|w| w.set(writer));
@@ -7672,9 +7748,11 @@ impl<'a> Exec<'a> {
         let wanted = SUB_MARKS.with(|m| {
             m.borrow().iter().find(|(f, n, _)| *f == function && n == name).map(|m| m.2.clone()).unwrap_or_default()
         });
-        let marked = statement_offsets(request, &wanted).unwrap_or_default();
+        let marked = statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default();
         let cursors = self.cursor_relations.len();
-        let around: Vec<String> = self.frames.iter().filter_map(|f| f.relation.as_ref().map(|r| r.to_string())).collect();
+        // (a record a cursor stands on: a trigger's OLD and NEW are none)
+        let around: Vec<String> =
+            self.frames.iter().filter(|f| f.recno.is_some()).filter_map(|f| f.relation.as_ref().map(|r| r.to_string())).collect();
         self.cursor_relations.extend(around);
         // (what was kept of a stream's rows may hang on the arguments)
         self.forget_reads();
@@ -7919,7 +7997,11 @@ impl<'a> Exec<'a> {
                 let reads = self
                     .rse_texts
                     .entry(rse as *const Rse as usize)
-                    .or_insert_with(|| format!("{:?}", rse).into())
+                    .or_insert_with(|| match &rse.stream {
+                        // (one group: its one row comes after all it reads)
+                        Stream::Aggregate(a) if a.group_by.is_empty() => "".into(),
+                        _ => format!("{:?}", rse).into(),
+                    })
                     .clone();
                 let open = self.open_rses.len();
                 self.open_rses.push(reads);
@@ -7929,7 +8011,13 @@ impl<'a> Exec<'a> {
                 }
                 let direct = matches!(**body, Stmt::Store { .. });
                 let mut ahead = Vec::new();
-                if let Stmt::Modify { sets, ahead: true, .. } = &**body {
+                let wanted = match &**body {
+                    Stmt::Modify { sets, ahead: true, .. } => Some(sets),
+                    // (a subquery reads by the undo log too: not what the loop stored)
+                    Stmt::Store { sets, .. } if sets.iter().any(|(e, _)| holds_subquery(e)) => Some(sets),
+                    _ => None,
+                };
+                if let Some(sets) = wanted {
                     for binding in &bindings {
                         let depth = self.frames.len();
                         self.frames.extend(binding.iter().cloned());
@@ -8211,7 +8299,12 @@ impl<'a> Exec<'a> {
                 let own = std::mem::take(&mut self.merge_write) as usize;
                 let around = self.open_rses.len() - own;
                 if self.cursor_relations.iter().any(|r| r == relation)
-                    || self.open_rses[..around].iter().any(|t| t.contains(named.as_str()) || t.contains("Function("))
+                    || self.open_rses[..around]
+                        .iter()
+                        .enumerate()
+                        // (INSERT .. SELECT's own cursor does not meet what its
+                        // store wrote: the engine reads it by the undo log)
+                        .any(|(i, t)| (t.contains(named.as_str()) && !(direct && i + 1 == around)) || t.contains("Function("))
                 {
                     return Err("a store under a cursor that reads the relation stored into - unconverted".into());
                 }
@@ -8232,8 +8325,12 @@ impl<'a> Exec<'a> {
                 let cols = relation_columns(self.file, self.page_size, relation);
                 let mut row = vec![Value::Null; w.slots.len()];
                 let mut assigned: Vec<usize> = Vec::new();
+                let mut ready = self.ready.take().map(Vec::into_iter);
                 for (e, field) in sets {
-                    let v = self.eval(e)?;
+                    let v = match ready.as_mut().and_then(|r| r.next()) {
+                        Some(v) => v,
+                        None => self.eval(e)?,
+                    };
                     let fid = cols
                         .iter()
                         .find(|c| c.name == *field)
@@ -11084,6 +11181,17 @@ impl<'a> Exec<'a> {
     /// contexts (0 the OLD record, 1 the NEW), its ROW_COUNT. What a
     /// BEFORE trigger assigned to NEW comes back in `new`. An error a
     /// trigger raises is the statement's.
+    fn fire_alone(&mut self, f: Fired, wanted: &[u32]) -> Result<(), String> {
+        let w = self.writable(f.relation)?;
+        let t = w.triggers.iter().find(|t| t.name == f.trigger).ok_or("a trigger that is not found")?;
+        if t.uses_generators {
+            return Err("a trigger that draws a generator, fired alone - unconverted".into());
+        }
+        self.marked = statement_offsets(&t.body, &t.order, wanted).unwrap_or_default();
+        self.fired_alone = Some(t.name.clone());
+        self.fire(&w, f.relation, f.before, f.action, f.old, f.new)
+    }
+
     fn fire(
         &mut self,
         w: &Writable,
@@ -11111,10 +11219,14 @@ impl<'a> Exec<'a> {
         };
         let mut new_row = new.as_ref().map(|r| r.to_vec());
         let cursors = self.cursor_relations.len();
-        let around: Vec<String> = self.frames.iter().filter_map(|f| f.relation.as_ref().map(|r| r.to_string())).collect();
+        // (a record a cursor stands on: a trigger's OLD and NEW are none)
+        let around: Vec<String> =
+            self.frames.iter().filter(|f| f.recno.is_some()).filter_map(|f| f.relation.as_ref().map(|r| r.to_string())).collect();
         self.cursor_relations.extend(around);
         let mut result = Ok(());
-        for t in w.triggers.iter().filter(|t| t.fires(before, action)) {
+        // (one named: the server has the others, and their order)
+        let alone = self.fired_alone.take();
+        for t in w.triggers.iter().filter(|t| t.fires(before, action) && alone.as_ref().is_none_or(|n| *n == t.name)) {
             let frames = vec![frame(0, old), frame(1, new_row.as_deref())];
             let saved = (
                 std::mem::replace(&mut self.frames, frames),
@@ -13678,6 +13790,12 @@ fn at_wall_to_utc_time(t: u32, zone: u16) -> Option<u32> {
     const DAY_UNITS: i64 = 24 * 60 * 60 * 10_000;
     let disp = fire_crab_ods::tz::time_wall_displacement(zone, t)?;
     Some((t as i64 - disp as i64 * 600_000).rem_euclid(DAY_UNITS) as u32)
+}
+
+/// Does it hold a subquery? (By its text: every kind of node that reads
+/// rows prints its [Rse].)
+fn holds_subquery(e: &Expr) -> bool {
+    !matches!(e, Expr::Field(..) | Expr::Fid(..) | Expr::Literal(_) | Expr::Null | Expr::Variable(_)) && format!("{:?}", e).contains("Rse {")
 }
 
 /// The contexts an expression reads (blr_field / blr_fid), or None when

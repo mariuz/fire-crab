@@ -46,8 +46,8 @@ one() { # <mode>
     kill -0 $srv 2>/dev/null || { echo "FAIL fcwire is not running - port $PORT already in use?"; exit 1; }
     for i in 1 2 3 4 5 6 7 8; do echo "INSERT INTO T VALUES ($i); COMMIT;"; done \
         | timeout -s KILL 60 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$db" >"$T.out" 2>&1
-    # fcwire is strace's child: ending it ends both
-    pkill -P $srv -x fcwire; wait $srv 2>/dev/null
+    # fcwire is strace's only child, whatever FCWIRE is called: ending it ends both
+    pkill -P $srv; wait $srv 2>/dev/null
     syncs=$(grep -c -E '(fsync|fdatasync)\(' "$tr")
     truncs=$(grep -F "$db" "$tr" | grep -c O_TRUNC)
     opens=$(grep -F "$db" "$tr" | grep -c -E 'O_D?SYNC')

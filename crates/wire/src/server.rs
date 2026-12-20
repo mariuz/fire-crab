@@ -20762,6 +20762,9 @@ struct TrigDef {
     /// the same characters from `BEGIN` on - so this anchor plus the
     /// offset the interpreter tracks gives the engine's own numbers.
     anchor: Option<(u32, u32)>,
+    /// the table, where the body is one the source interpreter does not
+    /// read and the BLR executor does ([fire_trigger_blr])
+    by_blr: Option<String>,
     /// the set the body's literals were compiled in, off its
     /// RDB$TRIGGER_BLR ([stored_lit_cs])
     lit_cs: SrcCs,
@@ -20897,6 +20900,7 @@ fn db_triggers(db: &Database, event: i64) -> Option<Vec<TrigDef>> {
                 })
                 .as_deref()
                 .and_then(debug_info_anchor),
+            by_blr: None,
         });
     });
     if refuse {
@@ -21068,6 +21072,7 @@ fn ddl_triggers(db: &Database, event: u32, before: bool) -> Option<Vec<TrigDef>>
                 })
                 .as_deref()
                 .and_then(debug_info_anchor),
+            by_blr: None,
         });
     });
     if refuse {
@@ -21896,6 +21901,7 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
     let fmts = vec![(0u8, t_descs.clone())];
     let mut out: Vec<TrigDef> = Vec::new();
     let mut refuse = false;
+    let mut by_blr: Vec<String> = Vec::new();
     for_each_catalog_record(db, trel, &fmts, usize::MAX, |values| {
         if refuse {
             return;
@@ -21953,6 +21959,16 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
             refuse = true;
             return;
         }
+        let runs = blr_f
+            .and_then(|i| values.get(i))
+            .and_then(|v| match v {
+                Value::Blob(r, n) => fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n),
+                _ => None,
+            })
+            .is_some_and(|blr| trigger_blr_runs(db, table, &blr));
+        if runs {
+            by_blr.push(name.trim_end().to_string());
+        }
         out.push(TrigDef {
             lit_cs: trig_lit_cs(db, values, blr_f, &source),
             cast_cs: Some(db_default_cs(db)),
@@ -21976,6 +21992,7 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
                 })
                 .as_deref()
                 .and_then(debug_info_anchor),
+            by_blr: None,
         });
     });
     if refuse {
@@ -21993,7 +22010,7 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
     // EVERY body must be interpretable HERE, at prepare: a trigger this
     // server cannot run must refuse the statement, not fail half way
     // through a write
-    for t in out.iter_mut() {
+    let judge = |t: &mut TrigDef| -> Option<()> {
         let (body, _) = trig_body_of(t)?;
         if !trig_body_pure(&body) {
             // A BODY THAT TOUCHES THE DATABASE fires WHERE THE ENGINE
@@ -22041,6 +22058,16 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
                 t.excs.push((n.clone(), number, message));
             }
         }
+        Some(())
+    };
+    for t in out.iter_mut() {
+        if judge(t).is_none() {
+            // ...or by the BLR executor, over the published file
+            if !by_blr.contains(&t.name) {
+                return None;
+            }
+            (t.needs_db, t.draws, t.by_blr) = (true, false, Some(table.to_string()));
+        }
     }
     // A DRAWING BODY BESIDE ONE THAT NEEDS THE DATABASE: they fire
     // together, and the published path hands the working copy back
@@ -22051,6 +22078,29 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
         return None;
     }
     Some(out)
+}
+
+/// May the BLR executor run this trigger of `table`'s? It reads the BLR, the
+/// body draws no generator (the statement that fires it holds the page), and
+/// no collation decides in it - a name it compares may be its own table's.
+fn trigger_blr_runs(db: &Database, table: &str, blr: &[u8]) -> bool {
+    let collated = |m: &crate::mdc::Relation| {
+        m.formats.last().is_some_and(|f| f.1.iter().any(|d| matches!(d.dtype, dtype::TEXT | dtype::VARYING) && d.sub_type >> 8 != 0))
+    };
+    match fire_crab_exe::parse_trigger(blr) {
+        Ok(t) if t.uses_generators => false,
+        Ok(_) => {
+            !blr_has_non_ascii_literal(blr)
+                && !blr_reads_collated_relation(db, blr)
+                && !db.relation_meta(table).is_some_and(|m| collated(&m))
+        }
+        Err(e) => {
+            if trace_on() {
+                eprintln!("[srv] a trigger of {} is not the executor's: {}", table, e);
+            }
+            false
+        }
+    }
 }
 
 /// Does this body need only the ROW it fires over - no database?
@@ -31492,6 +31542,25 @@ fn plan_create_trigger(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<De
     plan_create_trigger_strict(sql, db).or_else(|| plan_create_trigger_dsql(sql, db))
 }
 
+/// Is `at` in the RETURNING list of an UPDATE, a DELETE or a MERGE of a masked
+/// body? `OLD.` and `NEW.` are the written record's there ([fire_crab_dsql]
+/// resolves them); an INSERT's `NEW.` is still the trigger's own row.
+fn in_returning(body: &str, at: usize) -> bool {
+    let start = body[..at].rfind(';').map_or(0, |i| i + 1);
+    let stmt = &body[start..at];
+    let last = |w: &str| {
+        let (mut from, mut found) = (0, None);
+        while let Some(i) = find_word(stmt, w, from) {
+            found = Some(i);
+            from = i + w.len();
+        }
+        found
+    };
+    let Some(ret) = last("RETURNING") else { return false };
+    let verb = ["UPDATE", "DELETE", "MERGE", "INSERT"].iter().filter_map(|v| last(v).map(|i| (i, *v))).filter(|v| v.0 < ret).max();
+    find_word(stmt, "INTO", ret).is_none() && verb.is_some_and(|v| v.1 != "INSERT")
+}
+
 /// A RELATION TRIGGER WHOSE BODY THIS SERVER'S OWN EMITTER CANNOT
 /// EXPRESS - a CURRENT_TIMESTAMP or a COALESCE in a stored value, an
 /// INSERT without a column list, a TIMESTAMP target column, FOR SELECT,
@@ -31535,6 +31604,9 @@ fn plan_create_trigger_dsql(sql: &str, db: &Option<Database>) -> Option<(Plan, V
             from = i + ctx.len();
             if i > 0 && is_ident_byte(bb[i - 1]) {
                 continue; // a longer name ending in NEW / OLD
+            }
+            if in_returning(body, i) {
+                continue; // the written record's, in the statement's own words
             }
             if !ok {
                 return None;
@@ -131353,8 +131425,22 @@ fn function_debug_map(db: &Database, name: &str) -> std::sync::Arc<DebugMap> {
 }
 
 fn routine_debug_map(db: &Database, name: &str, function: bool) -> DebugMap {
-        let (relation, name_col, rel_id) =
-            if function { ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME", 14) } else { ("RDB$PROCEDURES", "RDB$PROCEDURE_NAME", 26) };
+    let (relation, name_col, rel_id) =
+        if function { ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME", 14) } else { ("RDB$PROCEDURES", "RDB$PROCEDURE_NAME", 26) };
+    stored_debug_map(db, name, relation, name_col, rel_id)
+}
+
+/// The same of a trigger.
+fn trigger_debug_map(db: &Database, name: &str) -> std::sync::Arc<DebugMap> {
+    db.meta_memo("dbgpos-trig", name, || {
+        match fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$TRIGGERS") {
+            Some(id) => stored_debug_map(db, name, "RDB$TRIGGERS", "RDB$TRIGGER_NAME", id),
+            None => DebugMap::default(),
+        }
+    })
+}
+
+fn stored_debug_map(db: &Database, name: &str, relation: &str, name_col: &str, rel_id: u16) -> DebugMap {
         let Some((pcols, pdescs)) = sys_rel(db, relation) else {
             return DebugMap::default();
         };
@@ -139675,6 +139761,9 @@ fn exe_runtime_write(e: &str) -> Option<EvalErr> {
     if let Some(known) = exe_runtime(e) {
         return Some(known);
     }
+    if e == "multiple rows in singleton select" {
+        return Some(EvalErr::Bare(GDS_SING_SELECT, Vec::new()));
+    }
     let (head, key) = match e.split_once(" -Problematic key value is ") {
         Some((head, key)) => (head, Some(key.to_string())),
         None => (e, None),
@@ -140021,14 +140110,12 @@ fn try_function_blr(database: &Option<Database>, name: &str, args: &[Value]) -> 
     try_function_blr_at(database, name, args, false)
 }
 
-/// [try_function_blr], with the non-ASCII-literal guard LIFTED when
-/// `lit_ok` - what [exe_after_refusal] asks for.
-fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], lit_ok: bool) -> FnBlrOutcome {
-    let Some(db) = database.as_ref() else {
-        return FnBlrOutcome::Outside;
-    };
+/// What a run of a stored function from its BLR starts with: the BLR, the
+/// arguments bound, and what the catalogue says of it - or why it is not
+/// the executor's.
+fn function_blr_prepare(db: &Database, name: &str, args: &[Value], lit_ok: bool) -> Result<(Vec<u8>, Vec<Value>, ProcMeta), FnBlrOutcome> {
     let Ok(blr) = fire_crab_exe::function_blr(&db.bytes(), db.page_size, name) else {
-        return FnBlrOutcome::Outside;
+        return Err(FnBlrOutcome::Outside);
     };
     // memoised by name: a scalar FUNCTION is asked once PER ROW, and
     // decoding the BLR each time would be a real cost for a guard whose
@@ -140037,36 +140124,69 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     // spaces overlap, and one memo for both would answer a same-named
     // pair from whichever BLR was decoded first
     if *db.meta_memo("blrcoll-fn", name, || blr_reads_collated_relation(db, &blr)) {
-        return FnBlrOutcome::Outside; // a COLLATION decides in there
+        return Err(FnBlrOutcome::Outside); // a COLLATION decides in there
     }
     if !lit_ok && blr_has_non_ascii_literal(&blr) {
-        return FnBlrOutcome::Outside;
+        return Err(FnBlrOutcome::Outside);
     }
     let Some(meta) = load_function(db, name) else {
-        return FnBlrOutcome::Outside;
+        return Err(FnBlrOutcome::Outside);
     };
     if meta.ins.iter().chain(&meta.outs).any(|p| blob_param(&p.desc)) {
-        return FnBlrOutcome::Outside; // the source interpreter's ([blob_param])
+        return Err(FnBlrOutcome::Outside); // the source interpreter's ([blob_param])
     }
     if body_declares_collated_slot(Some(db), &meta)
         && !fire_crab_exe::parse(&blr).is_ok_and(|req| blr_carries_collation(&meta, &req))
     {
-        return FnBlrOutcome::Outside;
+        return Err(FnBlrOutcome::Outside);
     }
     // fill omitted trailing defaults, then require exact arity (as the
     // procedure fast path does) - a mismatch falls to the source path
     let filled = with_proc_defaults(&meta, args, None);
     if filled.len() != meta.ins.len() {
-        return FnBlrOutcome::Outside;
+        return Err(FnBlrOutcome::Outside);
     }
     let given = args.len();
     let args = &filled[..];
     // the SAME argument binding as the source path (typed CVT errors surface)
     let bound_args = match bind_proc_args(name, &meta, args, given) {
-        Ok(b) if text_not_ascii(&b, &meta.ins) => return FnBlrOutcome::Outside,
+        Ok(b) if text_not_ascii(&b, &meta.ins) => return Err(FnBlrOutcome::Outside),
         Ok(b) => b,
-        Err(ProcErr { status: Some(ev), .. }) => return FnBlrOutcome::Runtime(ev),
-        Err(_) => return FnBlrOutcome::Outside,
+        Err(ProcErr { status: Some(ev), .. }) => return Err(FnBlrOutcome::Runtime(ev)),
+        Err(_) => return Err(FnBlrOutcome::Outside),
+    };
+    Ok((blr, bound_args, meta))
+}
+
+/// A function whose body WRITES, run from its BLR: its changes stand as a procedure's do ([try_blr_writing]).
+fn try_function_blr_writing(database: &mut Option<Database>, name: &str, args: &[Value]) -> FnBlrOutcome {
+    let Some(db) = database.as_ref() else {
+        return FnBlrOutcome::Outside;
+    };
+    let (blr, bound_args, meta) = match function_blr_prepare(db, name, args, false) {
+        Ok(p) => p,
+        Err(o) => return o,
+    };
+    let positions = function_debug_map(db, name);
+    let frame = format!("At function {}", quoted_qualified_pkg(name));
+    match try_blr_writing(database, name, &blr, &bound_args, &positions, &frame, &meta.outs, true) {
+        BlrProcOutcome::Rows(rows, finals) if rows.is_empty() && finals.len() == 1 => {
+            FnBlrOutcome::Value(finals.into_iter().next().unwrap_or(Value::Null))
+        }
+        BlrProcOutcome::Runtime(e) => FnBlrOutcome::Runtime(e),
+        _ => FnBlrOutcome::Outside,
+    }
+}
+
+/// [try_function_blr], with the non-ASCII-literal guard LIFTED when
+/// `lit_ok` - what [exe_after_refusal] asks for.
+fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], lit_ok: bool) -> FnBlrOutcome {
+    let Some(db) = database.as_ref() else {
+        return FnBlrOutcome::Outside;
+    };
+    let (blr, bound_args, meta) = match function_blr_prepare(db, name, args, lit_ok) {
+        Ok(p) => p,
+        Err(o) => return o,
     };
     let Ok(req) = fire_crab_exe::parse(&blr) else {
         return FnBlrOutcome::Outside;
@@ -142502,6 +142622,15 @@ fn run_function(
     let _running = privs::enter(db, false, name);
     let meta = load_function(db, name)
         .ok_or_else(|| format!("function {} is not one this server can run", name))?;
+    // a body that WRITES: its BLR first, as a procedure's - whatever this
+    // route declines it declines with nothing written
+    match try_function_blr_writing(database, name, args) {
+        FnBlrOutcome::Value(v) => return Ok(v),
+        FnBlrOutcome::Runtime(status) => {
+            return Err(ProcErr { text: format!("function {} raised", name), status: Some(status), rows: Vec::new() })
+        }
+        FnBlrOutcome::Outside => {}
+    }
     let (outs, _) = match run_body_source(database, name, &meta, args, ctx, None) {
         // a refused body the executor may answer after all
         // ([exe_after_refusal])
@@ -142762,6 +142891,62 @@ fn fire_triggers_published(
     d.work_copy().map_err(ExecErr::Text)
 }
 
+/// A trigger run from its BLR: its changes go into the published file under
+/// the id the statement writes under, as a procedure's do ([try_blr_writing]).
+fn fire_trigger_blr(
+    database: &mut Option<Database>,
+    d: &TrigDef,
+    table: &str,
+    action: u8,
+    new: Option<&mut Vec<Value>>,
+    old: Option<&Vec<Value>>,
+) -> Result<(), ExecErr> {
+    let db = database.as_mut().ok_or("no database attached")?;
+    let outside = |why: &str| {
+        if trace_on() {
+            eprintln!("[srv] trigger {} from its BLR: {}", d.name, why);
+        }
+        ExecErr::Text(format!("trigger {} uses PSQL this server does not interpret", d.name))
+    };
+    if !db.gen_cache.is_empty() {
+        return Err(outside("a generator set pending in the transaction"));
+    }
+    fire_crab_exe::set_session_zone(session_zone_id());
+    let positions = trigger_debug_map(db, &d.name);
+    let marks = positions.mark();
+    let (image, page_size, write_tx) = (db.bytes(), db.page_size, db.write_tx().map(u64::from));
+    let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
+        let old = old.map(|r| &r[..]);
+        fire_crab_exe::execute_trigger_values(&image, page_size, table, &d.name, d.before, action as i64, old, new, write_tx, &marks)
+    });
+    let written = match written {
+        Ok(w) => w,
+        Err(failed) => {
+            let conflict = failed.error.strip_prefix(fire_crab_exe::UPDATE_CONFLICT).and_then(|n| n.parse::<u64>().ok());
+            let Some(typed) = exe_runtime_write(&failed.error).or(conflict.map(EvalErr::UpdateConflict)) else {
+                return Err(outside(&failed.error));
+            };
+            exe_generators_stand(db, &failed.generators, None).map_err(|e| outside(&e))?;
+            let frame = format!("At trigger {}", quoted_qualified(&d.name));
+            return Err(ExecErr::Eval(positions.place(typed, failed.at, &frame)));
+        }
+    };
+    let pages = written.pages.as_ref().ok_or_else(|| outside("its page work was not followed"))?.len();
+    if written.changes.iter().any(|c| c.recno.is_none() && c.placed.is_none()) {
+        return Err(outside("a record stored that was not placed"));
+    }
+    if pages == 0 {
+        return exe_generators_stand(db, &written.generators, None).map_err(|e| outside(&e));
+    }
+    let (mut work, tx) = db.work_copy_with_tx().map_err(ExecErr::Text)?;
+    fire_crab_exe::apply_writing_under(&mut work, page_size, &written, tx).map_err(|e| outside(&e))?;
+    exe_generators_stand(db, &written.generators, Some(&mut work)).map_err(|e| outside(&e))?;
+    db.install_dirty(work);
+    db.adopt_tx(tx);
+    db.refresh_reader_view();
+    Ok(())
+}
+
 /// How deep a chain of trigger bodies may fire before this server
 /// refuses - see [fire_triggers_published].
 const MAX_TRIGGER_DEPTH: u32 = 16;
@@ -142794,6 +142979,10 @@ fn fire_triggers(
     let _stmt = StmtImageGuard::arm(None);
     let mut new_row = new;
     for d in defs.iter().filter(|d| d.before == before) {
+        if let Some(table) = &d.by_blr {
+            fire_trigger_blr(database, d, table, action, new_row.as_deref_mut(), old)?;
+            continue;
+        }
         let (body, names) = trig_body_of(d).ok_or_else(|| {
             ExecErr::Text(format!("trigger {} is outside this server's PSQL surface", d.name))
         })?;

@@ -26,6 +26,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — Writes in a trigger's and a function's body (`qa/serve-real-trigwrites.sh`)
+
+- A TRIGGER RUNS FROM ITS BLR (Converted) where the source interpreter does not read its body:
+  `MERGE`, `UPDATE OR INSERT`, `INSERT .. SELECT` from any select, `RETURNING`, writes with
+  subqueries. The statement that fired it was refused. What the body writes stands and is undone
+  with that statement; an error names the trigger and its line.
+- A FUNCTION THAT WRITES runs from its BLR first, as a procedure does (Converted).
+- `NEW.X` and `OLD.X` beside an aggregate (`INSERT .. SELECT MAX(ID) + 1, NEW.X FROM T`), and in the
+  `RETURNING` of an `UPDATE` or a `DELETE`, where they are the written record's (Added).
+- `UPDATE OR INSERT .. VALUES (NEW.ID + 1, ..)` in a trigger (Added).
+- `INSERT INTO T SELECT .. FROM T` in a body the BLR runs (Converted): the loop does not meet the
+  rows it stores, as on the engine.
+- A TRIGGER THAT WRITES THE TABLE IT FIRES FOR (Converted), and so fires itself: up to eight levels
+  deep, refused beyond (the engine goes to 1000 and raises 54001).
+- A subquery among the values of an INSERT in a trigger (Added): for a loop, every row's values are
+  worked out before the first is stored, which is what the engine's cursor sees.
+- `qa/serve-real-asyncwrite.sh` ended its server by the name `fcwire` and waited for ever under an
+  `FCWIRE` called anything else (Fixed).
+
 ## v0.5.6 — 2026-12-20
 
 Writes in stored bodies, and a wrong answer from IN lists of text. The full sweep: 625 gates,

@@ -4751,6 +4751,9 @@ impl<'a> P<'a> {
         match v {
             Val::Fid(..) | Val::Int(_) | Val::Int64(_) | Val::Dec(..) | Val::Str(_) | Val::Null | Val::InParam(_) | Val::LocalVar(_) => Some(v.clone()),
             Val::Field(..) => {
+                if of_trigger_row(v) {
+                    return Some(v.clone());
+                }
                 if !gfields.contains(v) {
                     return None;
                 }
@@ -5362,6 +5365,10 @@ impl<'a> P<'a> {
             let (_, inner, ..) = d.joins.get(idx - at - 1)?;
             let plain = inner.derived.is_none() && inner.proc_args.is_none() && inner.series.is_none();
             return if plain { catalog_type(&inner.name, name) } else { None };
+        }
+        // (a trigger's OLD and NEW: its table's)
+        if self.base == 0 && idx < 2 && matches!(st.name.as_str(), "OLD" | "NEW") {
+            return TRIG_REL.with(|t| t.borrow().as_deref().and_then(|rel| catalog_type(rel, name)));
         }
         catalog_type(&st.name, name)
     }
@@ -10314,6 +10321,12 @@ fn plain_slot_map(
     Some((map, final_))
 }
 
+/// A column of the row a trigger fires for (`NEW.X`): no group's, it stands
+/// in an aggregate's list as a variable does.
+fn of_trigger_row(v: &Val) -> bool {
+    matches!(v, Val::Field(c, _) if *c < 2) && TRIG_REL.with(|t| t.borrow().is_some())
+}
+
 /// An aggregate statement's item rebuilt over the map IN ORDER OF
 /// APPEARANCE, left to right (measured: `G + SUM(N)` maps G then SUM,
 /// `SUM(N) + G` SUM then G, `MAX(N), MAX(N) + 1` one MAX): a group field
@@ -10335,6 +10348,9 @@ fn rebuild_agg_item(map: &mut Vec<MapEntry>, v: &Val, gfields: &[Val], fid_ctx: 
             Some(Val::Fid(fid_ctx, slot_of(map, e)))
         }
         Val::Field(..) => {
+            if of_trigger_row(v) {
+                return Some(v.clone());
+            }
             if !gfields.contains(v) {
                 return None;
             }
@@ -10833,6 +10849,9 @@ fn rebuild_over_keys(
             Some(Val::Fid(fid_ctx, slot as u16))
         }
         Val::Field(..) => {
+            if of_trigger_row(v) {
+                return Some(v.clone());
+            }
             if !gfields.contains(v) {
                 return None;
             }
@@ -10882,6 +10901,9 @@ fn patch_fid_ctx(v: &Val, ctx: u8) -> Val {
 fn map_val_to_fid(map: &[MapEntry], v: &Val, fid_ctx: u8) -> Option<Val> {
     match v {
         Val::Field(..) => {
+            if of_trigger_row(v) {
+                return Some(v.clone());
+            }
             let idx = map
                 .iter()
                 .position(|e| matches!(e, MapEntry::Key(k) if k == v))?;
@@ -11564,6 +11586,9 @@ fn rebuild_rec_keys(
 ) -> Option<Val> {
     match v {
         Val::Fid(..) | Val::Field(..) => {
+            if of_trigger_row(v) {
+                return Some(v.clone());
+            }
             if !gfields.contains(v) {
                 return None;
             }
@@ -11613,6 +11638,9 @@ fn rebuild_rec_expr(
             Some(Val::Fid(fid_ctx, slot as u16))
         }
         Val::Fid(..) | Val::Field(..) => {
+            if of_trigger_row(v) {
+                return Some(v.clone());
+            }
             if !gfields.contains(v) {
                 return None;
             }
@@ -11650,6 +11678,9 @@ fn map_rec_val_to_fid(
             let idx = match map.iter().position(|e| *e == entry) {
                 Some(i) => i,
                 None => {
+                    if of_trigger_row(v) {
+                        return Some(v.clone());
+                    }
                     if !gfields.contains(v) {
                         return None;
                     }
@@ -11660,6 +11691,9 @@ fn map_rec_val_to_fid(
             Some(Val::Fid(fid_ctx, idx as u16))
         }
         Val::Field(..) => {
+            if of_trigger_row(v) {
+                return Some(v.clone());
+            }
             let idx = map
                 .iter()
                 .position(|e| matches!(e, MapEntry::Key(k) if k == v))?;

@@ -197,11 +197,9 @@ both "a BEFORE trigger that writes another table" \
 both "a universal trigger whose BEFORE body writes another table" \
   "INSERT INTO M (ID, A) VALUES (30, 1); COMMIT;
    SELECT ID, A FROM M WHERE ID = 30; SELECT ID, W FROM LOGT ORDER BY ID, W;"
-# ...but a body naming the table it fires FOR still refuses: the engine
-# RECURSES there, to Statement::MAX_CLONES = 1000, and each level of
-# this server's recursion is a whole executor frame
-refuses "an AFTER trigger that names ITS OWN table refuses (the engine recurses)" \
-  "INSERT INTO D (ID, A) VALUES (30, 1);"
+# ...and a body that writes the table it fires FOR, run from its BLR
+both "an AFTER trigger that updates ITS OWN table" \
+  "INSERT INTO D (ID, A) VALUES (30, 1); COMMIT; SELECT ID, A FROM D ORDER BY ID, A;"
 # (fire-crab COMPILES a universal trigger too, action predicates and
 # all, byte for byte - serve-real-trigger.sh pins those bytes)
 gf=$("$GFIX" -v -full -user "$U" -pas "$P" "$A" 2>&1)
