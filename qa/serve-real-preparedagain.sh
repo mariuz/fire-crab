@@ -25,6 +25,9 @@ create view v as select localtimestamp a from t;
 set term ^;
 create function f returns timestamp as begin return localtimestamp; end^
 create procedure p returns (a timestamp) as begin a = localtimestamp; suspend; end^
+create procedure pa (x timestamp) returns (a timestamp) as begin a = x; suspend; end^
+create procedure pt (x varchar(60)) returns (a varchar(60)) as begin a = x; suspend; end^
+create procedure pi (x timestamp) as begin insert into l values (:x); end^
 create procedure pl as begin insert into l values (localtimestamp); end^
 commit^
 SQL
@@ -44,6 +47,6 @@ while IFS= read -r e <&3; do
     case "$e" in *" ERR "*) echo "FAIL the engine does not answer: $e"; fail=1; continue ;; esac
     if [ "$e" = "$f" ]; then echo "OK   $e"; else echo "DIFF"; echo "     engine: $e"; echo "     fc:     $f"; fail=1; fi
 done 3<"$T/e" 4<"$T/f"
-[ $ran -eq 46 ] || { echo "FAIL $ran of 46 cases"; tail -3 "$T/e2"; fail=1; }
+[ $ran -eq 49 ] || { echo "FAIL $ran of 49 cases"; tail -3 "$T/e2"; fail=1; }
 echo "ran $ran checks"
 exit $fail

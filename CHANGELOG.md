@@ -30,6 +30,25 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — Aggregates of expressions inside larger ones (`qa/serve-real-aggtyped.sh`)
+
+- `MAX(UPPER(N)) || '!'`, `MAX(A + 1) - MIN(A)`, `MIN(F * 2) * 3` (Converted): a MIN or a MAX of an expression, used
+  within an expression or in HAVING, was typed for integers and exact numerics alone. Now for a text, a double, a
+  float, a boolean, a date and a time, zoned or not. `HAVING MAX(<any>) IS NULL` too.
+- An aggregate over a context word (Converted): `MAX(CURRENT_DATE)`, `COUNT(CURRENT_TIMESTAMP)`, `MAX(USER)`, which
+  the engine pads to 63 characters. The word was read as a column's name.
+- `CURRENT_USER` and `CURRENT_ROLE` are described NOT NULL, and `USER || 'x'` by its own width and UTF8 (Fixed); the
+  second was announced as 32765 bytes of NONE.
+- The `preparedagain` gate compares stored instants as a set: a system clock that steps back made a later one the
+  smaller, on either server.
+
+## 2026-12-20 — The clock and dates as a procedure's arguments (`qa/serve-real-bodyclock.sh`)
+
+- A clock keyword as an argument (Converted): `SELECT .. FROM P(CURRENT_TIMESTAMP)` and `EXECUTE PROCEDURE
+  P(LOCALTIMESTAMP)`, read again at each execution of a prepared statement (`preparedagain`).
+- A date, a time, a timestamp or a boolean into a text parameter (Converted) is its text, and the engine's
+  22001 where it is longer than the parameter.
+
 ## v0.5.10 — 2026-12-20
 
 The clock keywords in triggers and routines, and parameters with a time zone. The full sweep:

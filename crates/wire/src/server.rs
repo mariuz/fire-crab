@@ -24065,6 +24065,8 @@ fn text_form_m(
     }
     match e {
         Expr::Str(s) => Some((false, lit_w(s), TfCs::Att)),
+        // VARCHAR(63) CHARACTER SET UTF8 ([build_expr_col_from])
+        Expr::CtxUser | Expr::CtxRole => Some((true, 63, TfCs::Ttype(4))),
         // an EXPLICIT collation changes no VALUE and no WIDTH - the
         // operand's own text form travels straight through (measured:
         // `S COLLATE UNICODE_CI` over a VARCHAR(20) UTF8 column
@@ -24814,7 +24816,8 @@ fn build_expr_col_from(e: Expr, name: &str, descs: &[Descriptor]) -> Option<Proj
             rel_alias: None,
             field_id: 0,
             wire,
-            sql_type: nullable(sql_type),
+            // NOT NULL: a session always has a user and a role
+            sql_type,
             length,
             oct_length: length,
             scale,
@@ -64221,7 +64224,7 @@ fn proc_call_name(head: &str) -> Option<String> {
 /// Literal procedure arguments: integers and NULL, as the EXECUTE
 /// PROCEDURE parser takes them.
 fn parse_proc_args(text: &str) -> Option<Vec<Value>> {
-    parse_call_args(text, false)?.into_iter().collect()
+    parse_call_args(text, false, false)?.into_iter().collect()
 }
 
 /// Split a call's argument list and read each one: NULL, an integer
@@ -64437,7 +64440,12 @@ fn typed_literal_arg(t: &str) -> Option<Value> {
     e.eval(&[Value::Text(inner.to_string())]).ok()
 }
 
-fn parse_call_args(text: &str, allow_placeholder: bool) -> Option<Vec<Option<Value>>> {
+/// The arguments of a call; `None` for a `?`.
+///
+/// `clock` takes a clock keyword too (`FROM P(CURRENT_TIMESTAMP)`): for a
+/// statement planned again at each execution ([Volatile]) only, since the
+/// value is the moment's.
+fn parse_call_args(text: &str, allow_placeholder: bool, clock: bool) -> Option<Vec<Option<Value>>> {
     let text = text.trim();
     if text.is_empty() {
         return Some(Vec::new());
@@ -64496,7 +64504,7 @@ fn parse_call_args(text: &str, allow_placeholder: bool) -> Option<Vec<Option<Val
                 Some(Some(Value::Int(n)))
             } else if let Some(txt) = cast_ascii_text_arg(t).or_else(|| ascii_hex_arg(t)) {
                 Some(Some(Value::Text(txt)))
-            } else if let Some(v) = typed_literal_arg(t) {
+            } else if let Some(v) = typed_literal_arg(t).or_else(|| clock.then(|| bare_clock(t)).flatten()) {
                 Some(Some(v))
             } else if let Some(n) = folded_int_arg(t) {
                 Some(Some(Value::Int(n)))
@@ -76822,7 +76830,7 @@ fn plan_query_inner_at_body(
                     // the argument grammar is not this slice.
                     let pargs_raw: Vec<Option<Value>> = match &pargs_text {
                         None => Vec::new(),
-                        Some(t) => match parse_call_args(t, true) {
+                        Some(t) => match parse_call_args(t, true, true) {
                             Some(a) => a,
                             None => return Some(Plan::Refused),
                         },
@@ -78413,7 +78421,9 @@ fn expr_nullable(e: &Expr, is_nn: &dyn Fn(usize) -> bool) -> bool {
         // a session always has an id (measured: CURRENT_CONNECTION + 1
         // describes NOT NULL)
         | Expr::CtxConn
-        | Expr::CtxTx => false,
+        | Expr::CtxTx
+        | Expr::CtxUser
+        | Expr::CtxRole => false,
         Expr::Neg(a)
         | Expr::Cast(a, ..)
         | Expr::TextNum(a, _)
@@ -79065,6 +79075,31 @@ fn strip_collate_target(t: &AggTarget) -> AggTarget {
     }
 }
 
+/// The descriptor of a text expression's value in a group row's slot: its
+/// own form, width and character set. None where the value is carried in
+/// another set than it describes ([value_form]).
+fn text_slot_desc(e: &Expr, descs: &[Descriptor]) -> Option<Descriptor> {
+    let real = |cs: TfCs| match cs {
+        TfCs::Ttype(t) => t as i16,
+        TfCs::Att => CURRENT_ATT_CS.with(|c| c.get()) as i16,
+    };
+    let ttype = real(text_form(e, descs)?.2);
+    let cs = fire_crab_ods::intl::charset_id(ttype);
+    if fire_crab_ods::intl::charset_id(real(value_form(e, descs)?.2)) != cs {
+        return None;
+    }
+    let (varying, chars) = text_param_width(e, descs)?;
+    let bytes = u16::try_from(chars.checked_mul(fire_crab_ods::intl::bytes_per_char(cs) as i32)?).ok()?;
+    Some(Descriptor {
+        dtype: if varying { dtype::VARYING } else { dtype::TEXT },
+        scale: 0,
+        length: if varying { bytes.checked_add(2)? } else { bytes },
+        sub_type: ttype,
+        flags: 0,
+        offset: 1,
+    })
+}
+
 fn agg_result_desc(
     func: AggFn,
     target: &AggTarget,
@@ -79322,7 +79357,14 @@ fn agg_result_desc(
                             }
                         }
                     }
-                    _ => return None,
+                    // a FLOAT expression stays FLOAT, as the bare item does
+                    ExprType::Approx if approx_expr_single(&e, descs) => {
+                        Descriptor { dtype: dtype::REAL, scale: 0, length: 4, sub_type: 0, flags: 0, offset: 1 }
+                    }
+                    ExprType::Approx | ExprType::Bool | ExprType::Temporal(_) => {
+                        Descriptor { flags: 0, offset: 1, ..param_desc_from_expr(&e, descs)?.0 }
+                    }
+                    ExprType::Text => text_slot_desc(&e, descs)?,
                 }
             }
             _ => return None,
@@ -127377,6 +127419,16 @@ fn rewrite_agg_filters(body: &str) -> Option<String> {
     changed.then_some(text)
 }
 
+/// A word that is a value where a column's name could stand: `MAX(NULL)`,
+/// `MAX(CURRENT_DATE)`. All are reserved, so a column of the name is quoted.
+fn bare_value_word(t: &str) -> bool {
+    matches!(
+        t.to_ascii_uppercase().as_str(),
+        "NULL" | "TRUE" | "FALSE" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP"
+            | "CURRENT_USER" | "USER" | "CURRENT_ROLE" | "CURRENT_CONNECTION" | "CURRENT_TRANSACTION"
+    )
+}
+
 fn parse_agg_item(item: &str) -> Option<(AggFn, AggTarget)> {
     let t = item.trim();
     // `<agg>(arg) FILTER (WHERE c)` folds only the rows the condition
@@ -127536,12 +127588,19 @@ fn parse_agg_item(item: &str) -> Option<(AggFn, AggTarget)> {
         // becomes an expression the fold evaluates per row before dedup.
         // The column is CANONICAL ([canon_ident]): `"a"` is `a`. A bare
         // NULL / TRUE / FALSE is a literal, not a column named so.
-        let literal_kw = !inner.starts_with('"')
-            && matches!(inner.to_ascii_uppercase().as_str(), "NULL" | "TRUE" | "FALSE");
-        if let (false, Some(name)) = (literal_kw, canon_ident(inner)) {
+        if let (false, Some(name)) = (bare_value_word(inner), canon_ident(inner)) {
             return Some((func, AggTarget::Distinct(name)));
         }
         return Some((func, AggTarget::DistinctExpr(parse_raw_expr_any(inner)?)));
+    }
+    // MAX(USER) answers the name PADDED to its 63 characters, where USER
+    // itself does not (measured: CHAR_LENGTH 63 and 6)
+    if matches!(func, AggFn::Min | AggFn::Max)
+        && matches!(arg.to_ascii_uppercase().as_str(), "CURRENT_USER" | "USER" | "CURRENT_ROLE")
+    {
+        return Some((func, AggTarget::Expr(parse_raw_expr_any(&format!(
+            "CAST(CAST({arg} AS CHAR(63) CHARACTER SET UTF8) AS VARCHAR(63) CHARACTER SET UTF8)"
+        ))?)));
     }
     let target = if arg == "*" {
         // only COUNT accepts *
@@ -127552,7 +127611,7 @@ fn parse_agg_item(item: &str) -> Option<(AggFn, AggTarget)> {
     } else if let (false, Some(name)) = (
         // a bare NULL / TRUE / FALSE argument is a literal, not a column
         // named so (quoted, it is a name)
-        !arg.starts_with('"') && matches!(arg.to_ascii_uppercase().as_str(), "NULL" | "TRUE" | "FALSE"),
+        bare_value_word(arg),
         canon_ident(arg),
     ) {
         AggTarget::Col(name)
@@ -140937,6 +140996,13 @@ fn bind_proc_args(name: &str, meta: &ProcMeta, args: &[Value], given: usize) -> 
                 });
                 &moved
             }
+            // a date or a time is its rendering, under the text's own width
+            // (`P(DATE '2020-01-01')` into a VARCHAR(5) is the 22001
+            // *expected length 5, actual 10*, measured)
+            (Value::Date(_) | Value::Time(_) | Value::Timestamp(..) | Value::TimeTz(..) | Value::TimestampTz(..) | Value::Bool(_), Some(ColKind::Text)) => {
+                moved = Value::Text(arg.render());
+                &moved
+            }
             _ => arg,
         };
         bound.push(match (arg, col_kind(d)) {
@@ -145699,7 +145765,7 @@ fn parse_execute_procedure(sql: &str) -> Option<(Vec<String>, Vec<Option<Value>>
     }
     let mut args = Vec::new();
     if !arg_text.is_empty() {
-        args = parse_call_args(arg_text, true)?;
+        args = parse_call_args(arg_text, true, true)?;
     }
     Some((parts, args))
 }
@@ -150199,7 +150265,14 @@ fn resolve_having(
                 // integer folds only, so `HAVING LIST(ID) = '1,2'`, LIKE,
                 // STARTING, CONTAINING and IS NULL refused where the mirrored
                 // `'1,2' = LIST(ID)` (already an expression) answered
-                RawLhs::Agg(f, t) if has_rhs_expr || matches!(f, AggFn::List) => Some(RawTerm {
+                // ...and the NULL TEST of a fold the group row can hold, of
+                // whatever type: `HAVING MAX(UPPER(N)) IS NOT NULL`
+                RawLhs::Agg(f, t)
+                    if has_rhs_expr
+                        || matches!(f, AggFn::List)
+                        || matches!(rt.kind, RawKind::IsNull | RawKind::IsNotNull)
+                            && agg_result_desc(*f, t, columns, descs).is_some() =>
+                Some(RawTerm {
                     lhs: RawLhs::Expr(RawExpr::Agg(*f, Box::new(t.clone()))),
                     kind: rt.kind.clone(),
                     mirrored: rt.mirrored,

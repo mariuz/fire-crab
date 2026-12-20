@@ -30,6 +30,8 @@ create procedure p2 returns (n int) as begin select count(*) from t1 where c <= 
 create procedure z1 (a timestamp with time zone) returns (b timestamp with time zone, c varchar(60), d timestamp) as begin b = a; c = a; d = a; suspend; end^
 create procedure z2 (a time with time zone) returns (b time with time zone, c time) as begin b = a; c = a; suspend; end^
 create procedure z3 (a timestamp with time zone = current_timestamp) returns (n int) as begin n = datediff(second from a to current_timestamp); suspend; end^
+create procedure x1 (a varchar(30)) returns (b varchar(60)) as begin b = '[' || a || ']'; suspend; end^
+create procedure x2 (a char(26)) returns (b varchar(60)) as begin b = '[' || a || ']'; suspend; end^
 create function f1 returns timestamp as begin return localtimestamp; end^
 create function f2 returns timestamp with time zone as begin return current_timestamp; end^
 create function f3 (a timestamp with time zone) returns timestamp with time zone as begin return dateadd(1 hour to a); end^
@@ -72,6 +74,8 @@ same "a precision in a statement and a view" "select extract(millisecond from lo
 same "a zoned argument keeps its zone" "set time zone '+01:00'; select b, c, d from z1(timestamp '2020-01-01 10:00:00 +05:00'); select b, c, d from z1(timestamp '2020-07-01 10:00:00 Europe/Paris'); select b, c, d from z1('2020-07-01 10:00:00 Europe/Paris'); select b, c, d from z1(timestamp '2020-01-01 10:00:00'); select b from z1(null);"
 same "a zoned time" "set time zone '+01:00'; select b, c from z2(time '10:00:00 +05:00'); select b, c from z2(time '10:00:00'); execute procedure z2(time '10:00:00 +05:00');"
 same "a clock as a default" "select n from z3; select iif(n > 1000, 'old', 'new') from z3(timestamp '2020-01-01 10:00:00 +02:00');"
+same "a clock as an argument" "select n from z3(current_timestamp); select n from z3(localtimestamp);"
+same "a date or a time into a text argument" "select b from x1(timestamp '2020-01-01 10:00:00'); select b from x1(date '2020-01-01'); select b from x1(time '10:00:00 +05:00'); select b from x2(date '2020-01-01'); select b from x1(true);"
 same "a zoned function" "select f3(timestamp '2020-01-01 10:00:00 +02:00'), f3(null), f3('2020-01-01 10:00:00 -03:00') $DB; select f4(timestamp '2020-01-01 10:00:00 +02:00', timestamp '2020-01-01 08:00:00 +00:00'), f4(timestamp '2020-01-01 10:00:00 +02:00', timestamp '2020-01-01 09:00:00 +00:00') $DB;"
 # the stored BLR, read by the engine from both files
 kill $srv; wait $srv 2>/dev/null
