@@ -86,13 +86,18 @@ reset() {
 # <server-url> <the SET TRANSACTION statement> <tail statements>
 race() {
     url="$1"; settx="$2"; tail_sql="$3"
-    ( printf 'SET LIST ON;\n%s\nSELECT COUNT(*) AS FIRST FROM C;\n' "$settx"
-      sleep 3
+    # each session waits for the other's step, not for a time: the racer says
+    # when its first read is done, the writer when it has committed
+    rd="$D/race-$PORT.read"; wr="$D/race-$PORT.written"; rm -f "$rd" "$wr"
+    ( printf 'SET LIST ON;\n%s\nSELECT COUNT(*) AS FIRST FROM C;\nSHELL touch %s;\n' "$settx" "$rd"
+      i=0; while [ ! -e "$wr" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
       printf '%s\n' "$tail_sql" ) | timeout 40 "$ISQL" -q -user "$U" -pas "$P" "$url" 2>&1 > "$D/race-$PORT.out" &
     racer=$!
-    sleep 1
+    i=0; while [ ! -e "$rd" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
     printf 'INSERT INTO C VALUES (2);\nCOMMIT;\n' | timeout 20 "$ISQL" -q -user "$U" -pas "$P" "$url" >/dev/null 2>&1
+    touch "$wr"
     wait $racer 2>/dev/null
+    rm -f "$rd" "$wr"
     norm < "$D/race-$PORT.out"
 }
 both_race() { # <label> <settx> <tail>
