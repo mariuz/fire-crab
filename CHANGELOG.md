@@ -20,7 +20,8 @@ v0.5.6 (2026-12-20) writes in stored bodies, IN lists of text,
 v0.5.7 (2026-12-20) writes in triggers and functions,
 v0.5.8 (2026-12-20) views over a UNION, views read by stored bodies,
 v0.5.9 (2026-12-20) prepared statements read the clock at each execution,
-v0.5.10 (2026-12-20) the clock in stored bodies, parameters with a time zone. The full per-increment record is the git
+v0.5.10 (2026-12-20) the clock in stored bodies, parameters with a time zone,
+v0.5.11 (2026-12-20) aggregates of expressions inside larger ones, the clock as an argument. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -29,6 +30,13 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.11 — 2026-12-20
+
+MIN and MAX of any expression inside a larger one, and the clock as an argument. The full sweep:
+634 gates, 30,606 checks the same as the engine. Three gates were red in it by their own
+fault - a clock set back (`requestclock`), a fixed pause (`settransaction`), most likely a statement sent twice (`domain`) - and are
+corrected, each clean in three reruns. The upstream suite: 1076 of 2893.
 
 ## 2026-12-20 — Aggregates of expressions inside larger ones (`qa/serve-real-aggtyped.sh`)
 

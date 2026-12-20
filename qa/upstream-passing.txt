@@ -613,6 +613,7 @@ tests.bugs.gh_7992_test::test_1
 tests.bugs.gh_7993_test::test_1
 tests.bugs.gh_7997_test::test_1
 tests.bugs.gh_8033_test::test_1
+tests.bugs.gh_8036_test::test_1
 tests.bugs.gh_8066_test::test_1
 tests.bugs.gh_8078_test::test_1
 tests.bugs.gh_8084_test::test_1
