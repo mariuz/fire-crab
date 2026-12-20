@@ -305,7 +305,7 @@ route "4 a DATE literal in the predicate (slice 14: the BLR compiler takes the I
 route "4 ...a TIMESTAMP and a TIME literal" served "SELECT ID FROM T WHERE TS < TIMESTAMP '2024-01-02 10:00:00' OR TM = TIME '23:00:00' ORDER BY ID"
 route "4 ...a one-digit spelling serves (slice 64: the compiler takes 1-2 digit fields)" served "SELECT ID FROM T WHERE D = DATE '2024-3-4' ORDER BY ID"
 route "4 ...a month-day-year guess still declines" declined "SELECT ID FROM T WHERE D = DATE '12-2-1'"
-route "4 a CAST to TIMESTAMP (the executor has no such cast)" declined "SELECT CAST(D AS TIMESTAMP) FROM T ORDER BY ID"
+route "4 a CAST to TIMESTAMP" served "SELECT CAST(D AS TIMESTAMP) FROM T ORDER BY ID"
 route "4 a DOUBLE output" served "SELECT CAST(N AS DOUBLE PRECISION) FROM T ORDER BY ID"
 echo "--- 10 the approximate kinds (slice 5): compared and folded as doubles, FLOAT beside FLOAT or exact in SINGLE precision"
 route "10 DOUBLE and FLOAT outputs" served "SELECT ID, R, D FROM A ORDER BY ID"
