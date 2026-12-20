@@ -33,6 +33,17 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — a generator drawn over a join (`qa/serve-real-joindraw.sh`)
+
+- GEN_ID and NEXT VALUE FOR over a join (Converted): `SELECT GEN_ID(G, 1) FROM A, B ROWS 3`, and the same list as
+  an INSERT's source, draw once for each row read, as the engine does; FIRST, SKIP and ROWS draw for the rows they
+  keep. One drawing item, with no ORDER BY, grouping or DISTINCT, and not inside a derived table or a view: the
+  engine draws there in other counts (twice a row under DISTINCT, for every row before an ORDER BY, not at all
+  for a column `COUNT(*)` does not read), which stay refused.
+- An INSERT whose source names one table twice without aliases (Converted): `INSERT INTO T SELECT .. FROM
+  RDB$TYPES, RDB$TYPES ROWS 1000`, the upstream suite's way to fill a table, was refused where the same SELECT
+  answered.
+
 ## v0.5.13 — 2026-12-20
 
 Triggers and stored functions; three wrong answers about triggers fixed. The full sweep: 636 gates, 30,687

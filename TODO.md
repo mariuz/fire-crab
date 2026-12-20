@@ -174,6 +174,9 @@ tests that met one:
 - [x] A TRIGGER's local typed by a domain / `TYPE OF` / `NOT NULL`, a function call as a statement, IN AUTONOMOUS
       TRANSACTION, CURRENT_TRANSACTION and a stored function's call in a trigger (`qa/serve-real-trigfn.sh`).
       Left: a local that starts as its domain's DEFAULT; the -607 text of a `TYPE OF COLUMN` naming no column.
+- [ ] A generator drawn over a join in more than one item (the engine evaluates the list right to left), under an
+      ORDER BY (it draws for every row first), DISTINCT (twice a row), in a derived table or a view (only for the
+      columns read above), or in a FOR SELECT of a PSQL body.
 - [ ] Stored functions in writes: an INSERT .. SELECT of more than one row calling a function that reads a table (the
       engine runs it between the rows; `SELECT CNT() FROM RDB$TYPES ROWS 3` inserts 0, 1, 2); `UPDATE OR INSERT`
       and MERGE values that call one; a VALUES list with DEFAULT or a `?` beside a call.

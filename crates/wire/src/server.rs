@@ -54656,8 +54656,13 @@ fn stmt_qualifies_by(key: &str) -> bool {
     }
     STMT_TEXT.with(|t| {
         let t = t.borrow();
-        let Some((_, full)) = t.as_ref() else {
-            return true;
+        // an INSERT's source is the text a qualifier could stand in: its
+        // column list and RETURNING name the target only
+        let src = INSERT_SOURCE_TEXT.with(|s| s.borrow().clone());
+        let full = match (t.as_ref(), src.as_ref()) {
+            (Some((_, full)), _) => full,
+            (None, Some(src)) => src,
+            (None, None) => return true,
         };
         let up = mask_literals(&full.to_ascii_uppercase());
         let mut from = 0;
@@ -57423,6 +57428,53 @@ fn plan_join_bound(
             // NOTHING else - every arithmetic, CASE, CAST, function and
             // COALESCE item refused.
             let (comb_cols, comb_descs) = combined_view(&sides);
+            // A SELECT LIST THAT DRAWS A GENERATOR over a join draws once
+            // for each row the join yields, as it is fetched (measured on
+            // 2182: `SELECT GEN_ID(G, 1) FROM T A, T B ROWS 3` answers 1, 2,
+            // 3 and leaves G at 3). One drawing item only: the engine
+            // evaluates the items right to left, which these columns do
+            // not, and a WHERE, an ORDER BY or a grouping that draws or
+            // sorts before the list is evaluated keeps its refusal.
+            let draw_items = items
+                .iter()
+                .filter(|it| match it {
+                    SelItem::Gen(..) => true,
+                    SelItem::Expr(e, ..) => raw_contains_gen(e),
+                    _ => false,
+                })
+                .count();
+            if draw_items > 0 {
+                let draws_text = |s: Option<&str>| {
+                    s.is_some_and(|s| {
+                        let m = mask_literals(&s.to_ascii_uppercase());
+                        find_word(&m, "GEN_ID", 0).is_some() || find_word(&m, "NEXT", 0).is_some()
+                    })
+                };
+                // only the statement's own list: a derived table's or a
+                // view's draws are made only for the columns read above it
+                // (measured: `SELECT COUNT(*) FROM (SELECT GEN_ID(G, 1) X
+                // FROM T A, T B ROWS 5)` leaves G at 0), and a DISTINCT
+                // draws twice for each row (`SELECT DISTINCT GEN_ID(G, 1)`
+                // over one row answers 2)
+                let depth = PLAN_BODY_DEPTH.with(|d| d.get());
+                let outermost = (depth == 1 && FN_SCOPE.with(|d| d.get()) == 0)
+                    || depth == INSERT_SOURCE_DEPTH.with(|d| d.get());
+                let distinct = UNDER_DISTINCT.with(|d| d.get());
+                if std::env::var("FC_SRV_TRACE").is_ok() {
+                    eprintln!("[srv] plan: join list draws (depth {depth}, outermost {outermost}, distinct {distinct})");
+                }
+                if !outermost
+                    || distinct
+                    || draw_items > 1
+                    || order_s.is_some()
+                    || group_s.is_some()
+                    || having_s.is_some()
+                    || draws_text(where_s)
+                    || joins.iter().any(|(_, _, on, _)| draws_text(Some(on)))
+                {
+                    return None;
+                }
+            }
             for item in items {
                 let (name, alias) = match item {
                     SelItem::Col(name, alias) => (name, alias),
@@ -57431,14 +57483,38 @@ fn plan_join_bound(
                         // resolves through the param-aware path, filling its
                         // reserved sink slot; every param-free item takes the
                         // ordinary resolver, exactly as the plain path does
-                        let mut pc = if raw_has_param(e) {
-                            let re = resolve_proj_expr(e, &comb_cols, &comb_descs, params)?;
-                            build_expr_col_from(re, out_name, &comb_descs)?
-                        } else {
-                            build_expr_col(e, out_name, &comb_cols, &comb_descs)?
+                        let mut build = || -> Option<ProjCol> {
+                            Some(if raw_has_param(e) {
+                                let re = resolve_proj_expr(e, &comb_cols, &comb_descs, params)?;
+                                build_expr_col_from(re, out_name, &comb_descs)?
+                            } else {
+                                build_expr_col(e, out_name, &comb_cols, &comb_descs)?
+                            })
                         };
+                        let mut pc = if raw_contains_gen(e) { with_gen_draws(db, build)? } else { build()? };
                         pc.fname = Some(fname.clone());
                         cols.push(pc);
+                        continue;
+                    }
+                    SelItem::Gen(gen, step, alias) => {
+                        // the generator must exist at prepare
+                        generator_info(db, gen)?;
+                        cols.push(ProjCol {
+                            name: alias.clone(),
+                            // the field name, alias or not, and the
+                            // nullability, as the one-table path describes
+                            fname: Some(if step.is_none() { "NEXT_VALUE" } else { "GEN_ID" }.into()),
+                            relation: None,
+                            rel_alias: None,
+                            field_id: 0,
+                            wire: Wire::Int64,
+                            sql_type: if step.is_none() { 580 } else { 581 },
+                            length: 8,
+                            oct_length: 8,
+                            scale: 0,
+                            sub_type: 0,
+                            expr: Some(Expr::GenDraw(gen.clone(), *step)),
+                        });
                         continue;
                     }
                     _ => return None, // aggregates over a join: fall back
@@ -75534,7 +75610,9 @@ fn plan_query_inner_at_body(
         // the stripped statement is THIS statement, not a nested one: its
         // WHERE is still the outermost ([PLAN_BODY_DEPTH])
         PLAN_BODY_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        let was_distinct = UNDER_DISTINCT.with(|d| d.replace(distinct));
         let inner_plan = plan_query_inner(&inner_sql, db, params);
+        UNDER_DISTINCT.with(|d| d.set(was_distinct));
         PLAN_BODY_DEPTH.with(|d| d.set(d.get() + 1));
         let Some(plan) = inner_plan else {
             return Some(Plan::Refused);
@@ -95483,6 +95561,15 @@ thread_local! {
     static LEX_WHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// how many [plan_query_inner_at_body] frames are live
     static PLAN_BODY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// the [PLAN_BODY_DEPTH] an INSERT's SELECT source is planned at, while
+    /// it is ([plan_source_calling]): every row of it is read, so its list
+    /// may draw a generator over a join as the statement's own list does
+    static INSERT_SOURCE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// the text of the INSERT source being planned ([plan_source_calling]):
+    /// where [stmt_qualifies_by] looks when no statement text is recorded
+    static INSERT_SOURCE_TEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// set while the query under a stripped DISTINCT plans ([strip_modifiers])
+    static UNDER_DISTINCT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// set when the armed tokenizer lexed a call - the prepare then checks
     /// the plan can run it ([fn_filter_plannable])
     static FN_LEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -134970,6 +135057,17 @@ fn plan_source_calling(
     db: &Option<Database>,
     sink: &mut Vec<Option<Descriptor>>,
 ) -> (Option<Plan>, SourceCalls) {
+    struct SourceDepth(u32, Option<String>);
+    impl Drop for SourceDepth {
+        fn drop(&mut self) {
+            INSERT_SOURCE_DEPTH.with(|d| d.set(self.0));
+            INSERT_SOURCE_TEXT.with(|s| *s.borrow_mut() = self.1.take());
+        }
+    }
+    let _depth = SourceDepth(
+        INSERT_SOURCE_DEPTH.with(|d| d.replace(PLAN_BODY_DEPTH.with(|b| b.get()) + 1)),
+        INSERT_SOURCE_TEXT.with(|s| s.borrow_mut().replace(text.to_string())),
+    );
     let sigs = db.as_ref().map(user_function_sigs).unwrap_or_default();
     let up = mask_literals(&text.to_ascii_uppercase());
     if !sigs.keys().any(|n| sql_calls_name(&up, n)) {
