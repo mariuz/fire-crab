@@ -133,6 +133,7 @@ tests.bugs.core_1810_test::test_1
 tests.bugs.core_1830_test::test_1
 tests.bugs.core_1837_test::test_1
 tests.bugs.core_1842_test::test_1
+tests.bugs.core_1859_test::test_1
 tests.bugs.core_1875_test::test_1
 tests.bugs.core_1891_test::test_1
 tests.bugs.core_1907_test::test_1
@@ -231,6 +232,7 @@ tests.bugs.core_3188_test::test_1
 tests.bugs.core_3201_test::test_1
 tests.bugs.core_3227_test::test_1
 tests.bugs.core_3233_test::test_1
+tests.bugs.core_3238_test::test_1
 tests.bugs.core_3244_test::test_1
 tests.bugs.core_3255_test::test_1
 tests.bugs.core_3262_test::test_1
@@ -271,6 +273,7 @@ tests.bugs.core_3594_test::test_1
 tests.bugs.core_3611_test::test_1
 tests.bugs.core_3614_test::test_1
 tests.bugs.core_3617_test::test_1
+tests.bugs.core_3639_test::test_1
 tests.bugs.core_3658_test::test_1
 tests.bugs.core_3672_test::test_1
 tests.bugs.core_3675_test::test_1
@@ -297,9 +300,11 @@ tests.bugs.core_3991_test::test_1
 tests.bugs.core_3992_test::test_1
 tests.bugs.core_3998_test::test_1
 tests.bugs.core_4006_test::test_1
+tests.bugs.core_4036_test::test_1
 tests.bugs.core_4067_test::test_1
 tests.bugs.core_4068_test::test_1
 tests.bugs.core_4073_test::test_1
+tests.bugs.core_4082_test::test_1
 tests.bugs.core_4083_test::test_1
 tests.bugs.core_4084_test::test_1
 tests.bugs.core_4091_test::test_1
@@ -397,6 +402,7 @@ tests.bugs.core_4950_test::test_1
 tests.bugs.core_4970_test::test_1
 tests.bugs.core_4977_test::test_1
 tests.bugs.core_4980_test::test_1
+tests.bugs.core_4984_test::test_1
 tests.bugs.core_4985_test::test_1
 tests.bugs.core_4998_test::test_1
 tests.bugs.core_5028_test::test_1
@@ -414,6 +420,7 @@ tests.bugs.core_5217_test::test_1
 tests.bugs.core_5229_test::test_1
 tests.bugs.core_5241_test::test_1
 tests.bugs.core_5268_test::test_1
+tests.bugs.core_5271_test::test_1
 tests.bugs.core_5279_test::test_1
 tests.bugs.core_5304_test::test_1
 tests.bugs.core_5309_test::test_1
@@ -462,6 +469,7 @@ tests.bugs.core_5827_test::test_1
 tests.bugs.core_5837_test::test_1
 tests.bugs.core_5840_test::test_2
 tests.bugs.core_5841_test::test_1
+tests.bugs.core_5847_test::test_1
 tests.bugs.core_5853_test::test_2
 tests.bugs.core_5854_test::test_1
 tests.bugs.core_5858_test::test_1
@@ -542,6 +550,7 @@ tests.bugs.gh_5749_test::test_1
 tests.bugs.gh_5959_test::test_1
 tests.bugs.gh_6732_test::test_1
 tests.bugs.gh_6786_test::test_1
+tests.bugs.gh_6790_test::test_1
 tests.bugs.gh_6801_test::test_1
 tests.bugs.gh_6816_test::test_1
 tests.bugs.gh_6817_test::test_1
@@ -658,6 +667,7 @@ tests.bugs.gh_8968_test::test_1
 tests.bugs.gh_9001_test::test_1
 tests.bugs.gh_9031_test::test_1
 tests.bugs.gh_9040_test::test_1
+tests.bugs.gh_9059_test::test_1
 tests.bugs.gh_9063_test::test_1
 tests.bugs.gh_9090_test::test_1
 tests.bugs.gh_9115_test::test_1
@@ -902,6 +912,7 @@ tests.functional.intfunc.string.test_substring_01::test_1
 tests.functional.intfunc.string.test_trunc_01::test_1
 tests.functional.intfunc.unlist.unlist_ascii_char_0_test::test_1
 tests.functional.intfunc.unlist.unlist_output_value_has_separator_test::test_1
+tests.functional.ltt.test_ltt_use_in_read_only_db::test_1
 tests.functional.metacache.test_90a1086d::test_1
 tests.functional.metacache.test_ee28aa6f::test_1
 tests.functional.metacache.test_wrong_page_type::test_1
@@ -925,6 +936,7 @@ tests.functional.sqlancer.arch_2312_17510_example_01_test::test_1
 tests.functional.sqlancer.arch_2312_17510_example_02_test::test_1
 tests.functional.sqlancer.doi_10_1145_3428279_example_01_test::test_1
 tests.functional.sqlancer.doi_10_1145_3428279_example_02_test::test_1
+tests.functional.sqlancer.doi_10_1145_3428279_example_04_test::test_1
 tests.functional.sqlancer.doi_10_1145_3428279_example_10_test::test_1
 tests.functional.sqlancer.doi_10_1145_3428279_example_15_test::test_1
 tests.functional.sqlancer.doi_10_1145_3428279_example_17_test::test_1
@@ -1057,6 +1069,7 @@ tests.functional.tabloid.test_657d86fe::test_1
 tests.functional.tabloid.test_721329f0::test_1
 tests.functional.tabloid.test_7641d759::test_1
 tests.functional.tabloid.test_8816d5c8::test_1
+tests.functional.tabloid.test_90129c6d::test_1
 tests.functional.tabloid.test_a5ec02b5::test_1
 tests.functional.tabloid.test_arithmetic_cast_float_to_int_as_round::test_1
 tests.functional.tabloid.test_arithmetic_numexpr_eval_dialect_3::test_1
@@ -1069,9 +1082,12 @@ tests.functional.tabloid.test_dbp_4391_combo_full_join_and_windowed_funcs2::test
 tests.functional.tabloid.test_dbp_4391_combo_full_join_and_windowed_funcs::test_1
 tests.functional.tabloid.test_dsqlrequests::test_1
 tests.functional.tabloid.test_eqc_141347::test_1
+tests.functional.tabloid.test_eqc_344124::test_1
 tests.functional.tabloid.test_full_join_push_where_predicate::test_1
 tests.functional.tabloid.test_gtt_unexpectedly_becomes_empty::test_1
 tests.functional.tabloid.test_join_on_position_function_result::test_1
+tests.functional.tabloid.test_join_transformation_001::test_1
+tests.functional.tabloid.test_join_transformation_005::test_1
 tests.functional.tabloid.test_loose_record_when_relief_where_expr::test_1
 tests.functional.tabloid.test_ora_4475843::test_1
 tests.functional.tabloid.test_pg_13918::test_1

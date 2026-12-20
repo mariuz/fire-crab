@@ -21,7 +21,8 @@ v0.5.7 (2026-12-20) writes in triggers and functions,
 v0.5.8 (2026-12-20) views over a UNION, views read by stored bodies,
 v0.5.9 (2026-12-20) prepared statements read the clock at each execution,
 v0.5.10 (2026-12-20) the clock in stored bodies, parameters with a time zone,
-v0.5.11 (2026-12-20) aggregates of expressions inside larger ones, the clock as an argument. The full per-increment record is the git
+v0.5.11 (2026-12-20) aggregates of expressions inside larger ones, the clock as an argument,
+v0.5.12 (2026-12-20) RAND() and GEN_UUID() over a table, expressions over a derived table's aggregates. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -30,6 +31,18 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.12 — 2026-12-20
+
+RAND() and GEN_UUID() over a table, and expressions over the aggregates of a derived table or a join. The full
+sweep: 635 gates, 30,638 checks the same as the engine. Four gates had news in it, none of it a wrong answer: `widenum`
+recorded as refused what now answers, and in `key`, `slottype` and `battery-svc-stats` the fault was the test's client.
+All four were clean in reruns. The upstream suite: 1091 of 2893.
+
+- Test clients (Fixed): `dbtrigger` waits for its detach, since it read a sequence before the ON DISCONNECT trigger
+  that draws from it had run, once, in CI. `key` no longer sends a CREATE again when its client printed nothing, and
+  `slottype` reports how such a client ended; why one prints nothing is not known. `svc-stats` reads fire-crab's
+  text again when the engine had to be asked again.
 
 ## 2026-12-20 — RAND() and GEN_UUID() over a table (`qa/serve-real-random.sh`)
 
