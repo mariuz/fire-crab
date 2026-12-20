@@ -98541,6 +98541,7 @@ fn parse_raw_cond(b: &[char], pos: &mut usize) -> Option<RawCond> {
     if matches!(
         left,
         RawExpr::Col(_)
+            | RawExpr::Agg(..)
             | RawExpr::Bool(_)
             | RawExpr::Null
             | RawExpr::Cond(_)
@@ -130276,6 +130277,7 @@ fn parse_leaf(t: &[Tok], pos: &mut usize, np: &mut usize) -> Option<Ast> {
         && matches!(
             lhs,
             RawLhs::Col(_)
+                | RawLhs::Agg(..)
                 | RawLhs::Expr(
                     RawExpr::Bool(_)
                         | RawExpr::Null

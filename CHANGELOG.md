@@ -34,7 +34,8 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
 
 - `MAX(UPPER(N)) || '!'`, `MAX(A + 1) - MIN(A)`, `MIN(F * 2) * 3` (Converted): a MIN or a MAX of an expression, used
   within an expression or in HAVING, was typed for integers and exact numerics alone. Now for a text, a double, a
-  float, a boolean, a date and a time, zoned or not. `HAVING MAX(<any>) IS NULL` too.
+  float, a boolean, a date and a time, zoned or not. `HAVING MAX(<any>) IS NULL` too, and a
+  boolean one as a condition: `HAVING MAX(B)`, `IIF(MAX(ID > 5), ..)`.
 - An aggregate over a context word (Converted): `MAX(CURRENT_DATE)`, `COUNT(CURRENT_TIMESTAMP)`, `MAX(USER)`, which
   the engine pads to 63 characters. The word was read as a column's name.
 - `CURRENT_USER` and `CURRENT_ROLE` are described NOT NULL, and `USER || 'x'` by its own width and UTF8 (Fixed); the

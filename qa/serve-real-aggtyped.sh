@@ -49,11 +49,20 @@ same "a date and a time, described" "$d select max(a + 1) - min(a), max(cast(a a
 same "ordered by one" "select id, max(upper(n)) || '-' || min(lower(n)) from t group by id having max(upper(n)) > 'A' or count(*) = 1 order by max(upper(n)) || 'x' desc;"
 same "a null test" "select id from t group by id having max(a + 1) is null; select id from t group by id having max(upper(n)) is not null; select id from t group by id having max(a) is null and min(f * 2) is null; select id from t group by id having count(n) is null;"
 same "a text joined with a literal" "select upper(max(n || 'zz')), char_length(max(n || 'zz')), substring(min(n || 'zz') from 2) from t; select char_length(max(user)), max(user) || '!', iif(max(current_role) = 'NONE', 1, 0) from t;"
+same "a boolean as a condition" "select id from t group by id having max(b); select id from t group by id having not min(b); select id from t group by id having (max(b)) and count(*) > 1; select id from t group by id having max(b) is not true; select iif(max(b), 'y', 'n'), case when min(b) then 1 when max(b) then 2 end, max(b) and count(*) > 2, max(id > 1) from t;"
+same "in parentheses, compared" "select id from t group by id having (max(id)) > 1; select id from t group by id having (max(n)) like 'ab%'; select id from t group by id having ((max(id)) > 1 or (count(*)) = 9); select id from t group by id having (max(id)) in (1, 5); select iif((max(id)) > 1, 1, 0) from t;"
 same "over no row" "select max(upper(n)) || '!', max(a + 1) - 1, count(current_date), max(current_date) from z; select id, max(current_date) from z group by id;"
 same "a clock keyword" "select count(current_timestamp), count(distinct current_date), max(current_date) - current_date, count(current_date) filter (where id = 1) from t; select iif(max(localtimestamp) = localtimestamp, 1, 0), iif(min(current_timestamp) = current_timestamp, 1, 0) from t; select id, count(localtime) over (partition by id) from t order by id;"
 same "a clock keyword in HAVING, a view, a subquery" "select id from t group by id having max(current_date) = current_date order by id; select d - current_date, n from v; select count(*) from t where current_date = (select max(current_date) from t);"
 same "the user and the role" "select max(user), min(current_role), char_length(max(current_user)) from t; select count(current_connection), count(current_transaction), count(user) from t;"
 same "the user, described" "$d select max(user), min(current_role), count(user) from t; select current_user, current_role, user || 'x' from t where id = 2;"
 same "columns named so" "select max(\"CURRENT_DATE\"), min(\"USER\"), count(distinct \"CURRENT_DATE\") from t;"
+# not a boolean: refused by both
+for q in "select id from t group by id having max(id)" "select iif(max(n), 1, 0) from t" "select id from t where max(b)"; do
+    ran=$((ran + 1))
+    for s in "127.0.0.1/$REAL:$ENG" "127.0.0.1/$PORT:$FC"; do
+        case "$(ask "$s" "$q;")" in *SQLSTATE*) ;; *) echo "FAIL not refused on $s: $q"; fail=1 ;; esac
+    done
+done
 echo "ran $ran checks"
 exit $fail

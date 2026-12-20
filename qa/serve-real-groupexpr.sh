@@ -134,11 +134,13 @@ same "HAVING over an expr-key group" "SELECT UPPER(S), COUNT(*) FROM T GROUP BY 
 sameh "header UPPER key"            "SELECT UPPER(S), COUNT(*) FROM T GROUP BY UPPER(S) ORDER BY 1"
 sameh "header EXTRACT key"          "SELECT EXTRACT(YEAR FROM D), COUNT(*) FROM T GROUP BY EXTRACT(YEAR FROM D) ORDER BY 1"
 
+same "a null test of a date fold"   "SELECT G, COUNT(*) FROM T GROUP BY G HAVING MIN(D) IS NULL"
+same "its opposite"                 "SELECT G, COUNT(*) FROM T GROUP BY G HAVING MIN(D) IS NOT NULL ORDER BY G"
+
 # --- refusals: ungrouped expressions and columns -----------------------
 for bad in "SELECT S, COUNT(*) FROM T GROUP BY UPPER(S)" \
            "SELECT LOWER(S), COUNT(*) FROM T GROUP BY UPPER(S)" \
-           "SELECT UPPER(S), COUNT(*) FROM T GROUP BY LOWER(S)" \
-           "SELECT G, COUNT(*) FROM T GROUP BY G HAVING MIN(D) IS NULL"; do
+           "SELECT UPPER(S), COUNT(*) FROM T GROUP BY LOWER(S)"; do
     out=$(printf '%s;\n' "$bad" |
           "$ISQL" -q -b -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" 2>&1 | tr -s ' \n' ' ')
     case "$out" in
