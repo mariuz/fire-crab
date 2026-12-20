@@ -29,6 +29,17 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — The clock in a body, and types with a time zone (`qa/serve-real-bodyclock.sh`)
+
+- THE CLOCK KEYWORDS IN A BODY (Converted): `NEW.C = CURRENT_TIMESTAMP` in a trigger, the same into a variable, an
+  output or a RETURN, compared or computed with, beside a sequence too. The trigger was created and each write to
+  its table then refused, or the CREATE was. The executor runs the seven clock verbs (blr 160-162, 168, 169, 214,
+  215), and the compiler writes the last four: `LOCALTIME`, `LOCALTIMESTAMP` and any precision, `CURRENT_TIME(3)`.
+  The stored BLR is the engine's.
+- `LOCALTIME(n)` and `LOCALTIMESTAMP(n)` in a statement, and the clock keywords as columns of a view (Converted).
+- `TIMESTAMP WITH TIME ZONE` and `TIME WITH TIME ZONE` (Converted) as a parameter or a result of a procedure or a
+  function, as a domain's type and as a view's computed column. A function of them was "Function unknown".
+
 ## v0.5.9 — 2026-12-20
 
 A fix for prepared statements, which could store or answer the time of their prepare. The full sweep:

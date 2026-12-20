@@ -261,8 +261,10 @@ tests that met one:
       generator or reads a collated column; a trigger
       that fires itself more than eight levels deep (the engine: 1000, then 54001); a join or a subquery in a branch of a view's UNION; a condition as a
       CASE's value (`THEN X > 0`); a DOUBLE or an
-      INT128 beside a text in a plain SELECT's UNION; `CURRENT_TIMESTAMP` and the other clock
-      keywords in a trigger's or a routine's body (`NEW.C = CURRENT_TIMESTAMP`); an aggregate over a clock keyword;
+      INT128 beside a text in a plain SELECT's UNION; an aggregate over a clock keyword; a clock
+      keyword or a temporal value with a zone as an argument in `FROM P(CURRENT_TIMESTAMP)`, a date or a time into a
+      text parameter; a literal with a region (`TIMESTAMP '.. Europe/Paris'`) in a body; a view of a column whose name is a
+      context word (`"CURRENT_DATE"`); `ALTER DOMAIN` from a zoned type to text;
       `GEN_UUID()` and `RAND()` over a table; a subquery
       in RETURNING, and RETURNING on a positioned UPDATE or DELETE; a recursive CTE joined to a table by USING;
       a cursor's column beside an aggregate (`INSERT .. SELECT MAX(ID), C.ID FROM T` under `AS CURSOR C`);

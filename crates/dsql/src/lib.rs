@@ -318,6 +318,10 @@ mod blr {
     pub const CURRENT_DATE: u8 = 0xA0;
     pub const CURRENT_TIMESTAMP: u8 = 0xA1;
     pub const CURRENT_TIME: u8 = 0xA2;
+    pub const CURRENT_TIMESTAMP2: u8 = 168;
+    pub const CURRENT_TIME2: u8 = 169;
+    pub const LOCAL_TIMESTAMP: u8 = 214;
+    pub const LOCAL_TIME: u8 = 215;
     /// blr_equiv - null-safe equality, MATCHING's comparator (probed)
     pub const EQUIV: u8 = 0x2E;
     /// `<value> AT TIME ZONE <zone>` / `AT LOCAL` (slice 56): verb +
@@ -522,6 +526,9 @@ enum Val {
     CurrentDate,
     CurrentTime,
     CurrentTimestamp,
+    /// a clock keyword with a precision, and the two LOCAL ones, which
+    /// always carry theirs: (verb, precision)
+    ClockPrec(u8, u8),
     /// ROW_COUNT - blr_internal_info(literal 5) (probed)
     RowCount,
     /// CURRENT_CONNECTION / CURRENT_TRANSACTION -
@@ -4166,8 +4173,30 @@ impl<'a> P<'a> {
                 return Some(Val::GenId2(name));
             }
             Tok::Ident(x) if x == "CURRENT_DATE" => Val::CurrentDate,
-            Tok::Ident(x) if x == "CURRENT_TIME" => Val::CurrentTime,
-            Tok::Ident(x) if x == "CURRENT_TIMESTAMP" => Val::CurrentTimestamp,
+            Tok::Ident(x)
+                if matches!(x.as_str(), "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP") =>
+            {
+                let x = x.clone();
+                self.i += 1;
+                // (a time's default precision is 0, a timestamp's 3: jrd/constants.h)
+                let default = if x.ends_with("STAMP") { 3u8 } else { 0 };
+                let mut prec = default;
+                if matches!(self.t.get(self.i), Some(Tok::LParen)) {
+                    let (Some(Tok::Int(p)), Some(Tok::RParen)) = (self.t.get(self.i + 1), self.t.get(self.i + 2)) else {
+                        return None;
+                    };
+                    prec = u8::try_from(*p).ok().filter(|p| *p <= 3)?;
+                    self.i += 3;
+                }
+                return Some(match x.as_str() {
+                    "CURRENT_TIME" if prec == default => Val::CurrentTime,
+                    "CURRENT_TIMESTAMP" if prec == default => Val::CurrentTimestamp,
+                    "CURRENT_TIME" => Val::ClockPrec(blr::CURRENT_TIME2, prec),
+                    "CURRENT_TIMESTAMP" => Val::ClockPrec(blr::CURRENT_TIMESTAMP2, prec),
+                    "LOCALTIME" => Val::ClockPrec(blr::LOCAL_TIME, prec),
+                    _ => Val::ClockPrec(blr::LOCAL_TIMESTAMP, prec),
+                });
+            }
             Tok::Colon => {
                 // `:name` - an input parameter (message 0) or, in a
                 // body, a local variable / output parameter
@@ -5641,6 +5670,12 @@ impl<'a> P<'a> {
             // CURRENT_TIME / CURRENT_TIMESTAMP carry the zone (X13, X14)
             Val::CurrentTime => Some(BranchDsc::TimeTz),
             Val::CurrentTimestamp => Some(BranchDsc::TimestampTz),
+            Val::ClockPrec(verb, _) => Some(match *verb {
+                blr::CURRENT_TIME2 => BranchDsc::TimeTz,
+                blr::CURRENT_TIMESTAMP2 => BranchDsc::TimestampTz,
+                blr::LOCAL_TIME => BranchDsc::Time,
+                _ => BranchDsc::Timestamp,
+            }),
             // a temporal literal's first byte is its dtype (X15) -
             // zoned dtypes (slice 57) carry the zone like the
             // CURRENT_* forms above (measured: unions of zoned
@@ -7449,6 +7484,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         Val::CurrentDate => out.push(blr::CURRENT_DATE),
         Val::CurrentTime => out.push(blr::CURRENT_TIME),
         Val::CurrentTimestamp => out.push(blr::CURRENT_TIMESTAMP),
+        Val::ClockPrec(verb, prec) => out.extend_from_slice(&[*verb, *prec]),
         Val::RowCount => {
             out.push(blr::INTERNAL_INFO);
             emit_val(out, &Val::Int(5));
@@ -8757,7 +8793,13 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         // a table's own column needs none; a series has no field to name
         let of_series = matches!(&v, Some(Val::Field(c, _))
             if p.streams.get((*c as usize).wrapping_sub(1)).is_some_and(|s| s.series.is_some()));
-        if plain && !of_series {
+        // nor has a context word, which reads as a name
+        let context = e - a == 1
+            && matches!(
+                &v,
+                Some(Val::CurrentDate | Val::CurrentTime | Val::CurrentTimestamp | Val::ClockPrec(..) | Val::UserName | Val::CurrentRole)
+            );
+        if plain && !of_series && !context {
             out.push(None);
             continue;
         }
@@ -10246,6 +10288,7 @@ fn held_as_is(v: &Val) -> bool {
             | Val::CurrentDate
             | Val::CurrentTime
             | Val::CurrentTimestamp
+            | Val::ClockPrec(..)
             | Val::UserName
             | Val::CurrentRole
             | Val::RowCount
@@ -10584,7 +10627,8 @@ fn within_direct_arg(v: &Val) -> bool {
         | Val::InParam(_)
         | Val::CurrentDate
         | Val::CurrentTime
-        | Val::CurrentTimestamp => true,
+        | Val::CurrentTimestamp
+        | Val::ClockPrec(..) => true,
         Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) | Val::Div(a, b) | Val::Concat(a, b) => {
             within_direct_arg(a) && within_direct_arg(b)
         }
@@ -10818,6 +10862,7 @@ fn is_leaf_val(v: &Val) -> bool {
             | Val::CurrentDate
             | Val::CurrentTime
             | Val::CurrentTimestamp
+            | Val::ClockPrec(..)
             | Val::UserName
             | Val::CurrentRole
             | Val::CurrentConnection
@@ -21761,6 +21806,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
             | Val::CurrentDate
             | Val::CurrentTime
             | Val::CurrentTimestamp
+            | Val::ClockPrec(..)
     ) {
         return None; // the engine's DEFAULT grammar is this narrow
     }

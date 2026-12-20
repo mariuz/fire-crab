@@ -2924,6 +2924,8 @@ pub fn field_type_to_dtype(ft: i16) -> Option<u8> {
         12 => dtype::SQL_DATE,
         13 => dtype::SQL_TIME,
         35 => dtype::TIMESTAMP,
+        28 => dtype::SQL_TIME_TZ,
+        29 => dtype::TIMESTAMP_TZ,
         23 => dtype::BOOLEAN,
         // RDB$FIELD_TYPE 24 / 25 are DECFLOAT(16) / DECFLOAT(34)
         24 => dtype::DEC64,

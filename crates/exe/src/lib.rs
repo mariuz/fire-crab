@@ -53,6 +53,14 @@ mod blr {
     pub const MODIFY2: u8 = 172;
     pub const MODIFY: u8 = 10;
     pub const INTERNAL_INFO: u8 = 177;
+    /// the clock keywords; the last four are followed by a precision
+    pub const CURRENT_DATE: u8 = 160;
+    pub const CURRENT_TIMESTAMP: u8 = 161;
+    pub const CURRENT_TIME: u8 = 162;
+    pub const CURRENT_TIMESTAMP2: u8 = 168;
+    pub const CURRENT_TIME2: u8 = 169;
+    pub const LOCAL_TIMESTAMP: u8 = 214;
+    pub const LOCAL_TIME: u8 = 215;
     pub const MARKS: u8 = 217;
     pub const START_SAVEPOINT: u8 = 134;
     pub const END_SAVEPOINT: u8 = 135;
@@ -314,6 +322,8 @@ pub enum Expr {
     /// blr_internal_info 5: ROW_COUNT - the records the last statement
     /// fetched, or changed when it was a writing one ([Affected])
     RowCount,
+    /// a clock keyword: its verb and precision ([clock_value])
+    Clock(u8, u8),
     /// blr_internal_info 6 in a trigger: what fired it - 1 INSERT,
     /// 2 UPDATE, 3 DELETE (INSERTING / UPDATING / DELETING compare it)
     TriggerAction,
@@ -1132,6 +1142,12 @@ impl<'a> P<'a> {
                 Ok(Expr::ColumnDefault(self.counted_name()?, self.counted_name()?))
             }
             blr::NULL => Ok(Expr::Null),
+            verb @ (blr::CURRENT_DATE | blr::CURRENT_TIME) => Ok(Expr::Clock(verb, 0)),
+            verb @ blr::CURRENT_TIMESTAMP => Ok(Expr::Clock(verb, 3)),
+            verb @ (blr::CURRENT_TIMESTAMP2 | blr::CURRENT_TIME2 | blr::LOCAL_TIMESTAMP | blr::LOCAL_TIME) => match self.u8()? {
+                p @ 0..=3 => Ok(Expr::Clock(verb, p)),
+                p => Err(format!("time precision {} unconverted", p)),
+            },
             blr::INTERNAL_INFO if self.allow_writes => match self.expr()? {
                 // InternalInfoNode: INFO_TYPE_ROWS_AFFECTED = 5
                 Expr::Literal(Value::Int(5)) => Ok(Expr::RowCount),
@@ -4801,7 +4817,7 @@ impl FieldWalker {
                 self.expr(b);
             }
             Expr::BoolAsValue(b) => self.boolean(b),
-            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::TriggerAction | Expr::ColumnDefault(..) => {}
+            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => {}
         }
     }
     fn boolean(&mut self, b: &Bool) {
@@ -5123,6 +5139,16 @@ fn expr_desc(
         Expr::Null => None,
         // InternalInfoNode::getDesc: makeInt64 for the row count
         Expr::ColumnDefault(..) => None,
+        Expr::Clock(verb, _) => {
+            let (dtype, len) = match *verb {
+                blr::CURRENT_DATE => (dtype::SQL_DATE, 4),
+                blr::CURRENT_TIME | blr::CURRENT_TIME2 => (dtype::SQL_TIME_TZ, 8),
+                blr::LOCAL_TIME => (dtype::SQL_TIME, 4),
+                blr::LOCAL_TIMESTAMP => (dtype::TIMESTAMP, 8),
+                _ => (dtype::TIMESTAMP_TZ, 12),
+            };
+            Some(SlotDesc { dtype, len, charset: 0, coll: 0 })
+        }
         Expr::RowCount | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
     }
 }
@@ -12472,6 +12498,7 @@ impl<'a> Exec<'a> {
                 self.eval(value)?
             }
             Expr::RowCount => Value::Int(self.affected.count()),
+            Expr::Clock(verb, prec) => clock_value(*verb, *prec)?,
             Expr::TriggerAction => Value::Int(self.trigger_action),
             Expr::ColumnDefault(relation, field) => {
                 let w = self.writable(relation)?;
@@ -13761,6 +13788,59 @@ pub fn set_session_zone(zone: u16) {
     SESSION_ZONE.set(zone);
 }
 
+/// The instant of the running request, as the server keeps it: the UTC day
+/// (MJD) and the time in 1/10000 s. Without one, the system's clock.
+static REQUEST_INSTANT: std::sync::OnceLock<fn() -> (i32, u32)> = std::sync::OnceLock::new();
+
+/// Set where the clock keywords read their instant from ([clock_value]).
+pub fn set_request_instant(f: fn() -> (i32, u32)) {
+    REQUEST_INSTANT.get_or_init(|| f);
+}
+
+/// A clock keyword by its name ([clock_value]); None for any other word.
+pub fn clock_keyword(word: &str, prec: Option<u8>) -> Option<Value> {
+    let (verb, default) = match word {
+        "CURRENT_DATE" => (blr::CURRENT_DATE, 0),
+        "CURRENT_TIME" => (blr::CURRENT_TIME, 0),
+        "CURRENT_TIMESTAMP" => (blr::CURRENT_TIMESTAMP, 3),
+        "LOCALTIME" => (blr::LOCAL_TIME, 0),
+        "LOCALTIMESTAMP" => (blr::LOCAL_TIMESTAMP, 3),
+        _ => return None,
+    };
+    clock_value(verb, prec.unwrap_or(default)).ok()
+}
+
+/// CURRENT_DATE / _TIME / _TIMESTAMP, LOCALTIME, LOCALTIMESTAMP: the
+/// request's instant in the session zone (ExprNodes.cpp, the execute of each
+/// node), cut to the precision.
+fn clock_value(verb: u8, prec: u8) -> Result<Value, String> {
+    let zone = SESSION_ZONE.with(|s| s.get());
+    let (day, utc) = REQUEST_INSTANT.get().map_or_else(
+        || {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            ((now.as_secs() / 86_400) as i32 + 40_587, (now.as_secs() % 86_400) as u32 * 10_000 + now.subsec_millis() * 10)
+        },
+        |f| f(),
+    );
+    let unit = 10u32.pow(4 - u32::from(prec.min(3)));
+    let cut = |t: u32| t - t % unit;
+    if matches!(verb, blr::CURRENT_TIMESTAMP | blr::CURRENT_TIMESTAMP2) {
+        return Ok(Value::TimestampTz(day, cut(utc), zone));
+    }
+    const DAY: i64 = 24 * 60 * 60 * 10_000;
+    let disp = fire_crab_ods::tz::displacement_at(zone, day, utc).ok_or("a clock in this zone unconverted")?;
+    let wall = i64::from(utc) + i64::from(disp) * 600_000;
+    let (day, wall) = ((i64::from(day) + wall.div_euclid(DAY)) as i32, wall.rem_euclid(DAY) as u32);
+    Ok(match verb {
+        blr::CURRENT_DATE => Value::Date(day),
+        blr::LOCAL_TIME => Value::Time(cut(wall)),
+        blr::LOCAL_TIMESTAMP => Value::Timestamp(day, cut(wall)),
+        // the wall clock placed through the TIME base date, not the
+        // instant's own UTC time (they differ where the offset does)
+        _ => Value::TimeTz(at_wall_to_utc_time(cut(wall), zone).ok_or("a clock in this zone unconverted")?, zone),
+    })
+}
+
 /// A zone tail to its id (slice 70): the engine's
 /// TimeZoneUtil::parse, strict - the AT TIME ZONE form. A leading
 /// sign is an offset `±h+:mm` (inner spaces ride, the `:mm` is
@@ -14587,7 +14667,7 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         Expr::Via(_, _, els) => expr_has_double_literal(els),
         Expr::BoolAsValue(b) => bool_has_double_literal(b),
         Expr::Function(_, _, args) | Expr::SubFunction(_, args) | Expr::SysFn(_, args) => args.iter().any(expr_has_double_literal),
-        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::TriggerAction | Expr::ColumnDefault(..) => false,
+        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => false,
     }
 }
 

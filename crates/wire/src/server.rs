@@ -22114,6 +22114,14 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
             (t.needs_db, t.draws, t.by_blr) = (true, false, Some(table.to_string()));
         }
     }
+    // A BODY THAT READS THE CLOCK reads as one that needs only its row (the
+    // keyword looks like a name). `NEW.X = <clock>;` does ([bare_clock]);
+    // what computes with it - `D + 1` - is planned over a database
+    if !out.iter().any(|t| t.draws) {
+        for t in out.iter_mut().filter(|t| !t.needs_db) {
+            t.needs_db = clock_beyond_new(&t.source);
+        }
+    }
     // A DRAWING BODY BESIDE ONE THAT NEEDS THE DATABASE: they fire
     // together, and the published path hands the working copy back
     // before the first of them runs, so there is nothing left for the
@@ -22123,6 +22131,27 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
         return None;
     }
     Some(out)
+}
+
+/// Does a trigger's text use a clock keyword otherwise than as the whole value
+/// of a `NEW.<column> = <clock>;`?
+fn clock_beyond_new(source: &str) -> bool {
+    let up = mask_literals(&source.to_ascii_uppercase());
+    ["CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP"].iter().any(|k| {
+        let mut from = 0;
+        while let Some(i) = find_word(&up, k, from) {
+            from = i + k.len();
+            let mut rest = up[from..].trim_start();
+            if let Some(p) = rest.strip_prefix('(') {
+                rest = p.split_once(')').map_or("", |r| r.1.trim_start());
+            }
+            let target = up[..i].trim_end().strip_suffix('=').map(|l| l.trim_end().trim_end_matches(|c: char| c.is_ascii() && is_ident_byte(c as u8)));
+            if !(rest.starts_with(';') && target.is_some_and(|l| l.ends_with("NEW."))) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// May the BLR executor run this trigger of `table`'s? It reads the BLR, the
@@ -22167,7 +22196,8 @@ fn trig_body_pure(s: &TrigStmt) -> bool {
         // ([eval_raw_scalar]), which needs the database in reach - so it
         // is NOT pure and takes the inline (needs_db) path, where a
         // COALESCE/CASE over the row (or a subquery) can be evaluated
-        TrigStmt::Assign { raw: Some(_), .. } => false,
+        // (but for a clock keyword alone, `LOCALTIMESTAMP(0)`)
+        TrigStmt::Assign { raw: Some((text, _)), .. } => bare_clock(text).is_some(),
         TrigStmt::Assign { .. }
         | TrigStmt::AssignText { .. }
         | TrigStmt::Raise { .. }
@@ -36683,6 +36713,8 @@ fn projcol_to_coldef(c: &ProjCol, name: &str) -> Option<fire_crab_ods::ddl::Colu
         570 => (12, dtype::SQL_DATE, 4, None, None, 0),
         560 => (13, dtype::SQL_TIME, 4, None, None, 0),
         510 => (35, dtype::TIMESTAMP, 8, None, None, 0),
+        32756 => (28, dtype::SQL_TIME_TZ, 8, None, None, 0),
+        32754 => (29, dtype::TIMESTAMP_TZ, 12, None, None, 0),
         32764 => (23, dtype::BOOLEAN, 1, None, None, 0),
         520 => (261, dtype::BLOB, 8, None, None, c.sub_type as i16),
         _ => return None,
@@ -40844,6 +40876,7 @@ fn arm_interrupts(s: &TcpStream, dec: &Option<Rc4>) {
         }
     });
     fire_crab_exe::set_interrupt_poll(Some(poll_interrupts));
+    fire_crab_exe::set_request_instant(now_date_time);
 }
 
 /// What [fire_crab_exe::timed_out] asks on every row and loop iteration:
@@ -53570,6 +53603,10 @@ fn validation_value_text(v: &Value) -> String {
         Value::Timestamp(d, t) => {
             format!("{} {}", legacy_date_text(*d), legacy_time_text(*t))
         }
+        Value::TimestampTz(d, t, zone) => match tz_local_timestamp(*d, *t, *zone) {
+            Some((d, t)) => format!("{} {} {}", legacy_date_text(d), legacy_time_text(t), fire_crab_ods::tz::zone_text(*zone)),
+            None => v.render(),
+        },
         _ => v.render(),
     }
 }
@@ -64374,6 +64411,12 @@ fn folded_int_arg(t: &str) -> Option<i64> {
 }
 
 fn typed_literal_arg(t: &str) -> Option<Value> {
+    // one with a time zone keeps it, for a parameter that has one
+    match parse_raw_expr_any(t.trim()) {
+        Some(RawExpr::TimeTzLit(t, z)) => return Some(Value::TimeTz(t, z)),
+        Some(RawExpr::TsTzLit(d, t, z)) => return Some(Value::TimestampTz(d, t, z)),
+        _ => {}
+    }
     let up = t.to_ascii_uppercase();
     match up.as_str() {
         "TRUE" => return Some(Value::Bool(true)),
@@ -97174,8 +97217,8 @@ enum RawExpr {
     /// answers hh:mm:ss.0000); CURRENT_TIME / CURRENT_TIMESTAMP are
     /// TIME ZONE types and stay refusals for now.
     CurrentDate,
-    LocalTime,
-    LocalTimestamp,
+    LocalTime(u8),
+    LocalTimestamp(u8),
     /// `CURRENT_TIME [(p)]` - TIME WITH TIME ZONE in the session zone,
     /// p fractional digits (default 0 - probed: .0000)
     CurrentTime(u8),
@@ -99228,10 +99271,10 @@ fn expr_atom_bare(b: &[char], pos: &mut usize) -> Option<RawExpr> {
             } else if !quoted && word.eq_ignore_ascii_case("CURRENT_DATE") {
                 Some(RawExpr::CurrentDate)
             } else if !quoted
-                && (word.eq_ignore_ascii_case("CURRENT_TIME") || word.eq_ignore_ascii_case("CURRENT_TIMESTAMP"))
+                && ["CURRENT_TIME", "CURRENT_TIMESTAMP", "LOCALTIME", "LOCALTIMESTAMP"].iter().any(|k| word.eq_ignore_ascii_case(k))
             {
                 // an optional precision in parentheses
-                let is_ts = word.eq_ignore_ascii_case("CURRENT_TIMESTAMP");
+                let is_ts = word.len() > "CURRENT_TIME".len();
                 let mut prec: u8 = if is_ts { 3 } else { 0 };
                 let mut q = *pos;
                 while b.get(q) == Some(&' ') {
@@ -99257,11 +99300,12 @@ fn expr_atom_bare(b: &[char], pos: &mut usize) -> Option<RawExpr> {
                     }
                     *pos = r + 1;
                 }
-                Some(if is_ts { RawExpr::CurrentTimestamp(prec) } else { RawExpr::CurrentTime(prec) })
-            } else if !quoted && word.eq_ignore_ascii_case("LOCALTIME") {
-                Some(RawExpr::LocalTime)
-            } else if !quoted && word.eq_ignore_ascii_case("LOCALTIMESTAMP") {
-                Some(RawExpr::LocalTimestamp)
+                Some(match (is_ts, word.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("LOCAL"))) {
+                    (true, false) => RawExpr::CurrentTimestamp(prec),
+                    (false, false) => RawExpr::CurrentTime(prec),
+                    (true, true) => RawExpr::LocalTimestamp(prec),
+                    (false, true) => RawExpr::LocalTime(prec),
+                })
             } else if !quoted
                 && (word.eq_ignore_ascii_case("DATE")
                     || word.eq_ignore_ascii_case("TIME")
@@ -99779,8 +99823,8 @@ fn raw_bad_substring_len(e: &RawExpr) -> Option<i64> {
         | RawExpr::CurrentDate
         | RawExpr::CurrentTime(_)
         | RawExpr::CurrentTimestamp(_)
-        | RawExpr::LocalTime
-        | RawExpr::LocalTimestamp => None,
+        | RawExpr::LocalTime(_)
+        | RawExpr::LocalTimestamp(_) => None,
         RawExpr::AtTimeZone(a, z) => raw_bad_substring_len(a)
             .or_else(|| z.as_deref().and_then(raw_bad_substring_len)),
     }
@@ -107919,13 +107963,10 @@ fn resolve_expr_inner(
             let (d, t) = now_date_time();
             Expr::TsTzLit(d, trunc_time_units(t, *p), session_zone_id())
         }
-        RawExpr::LocalTime => {
-            let (_, t) = session_now();
-            Expr::TimeLit(t - t % 10_000)
-        }
-        RawExpr::LocalTimestamp => {
+        RawExpr::LocalTime(p) => Expr::TimeLit(trunc_time_units(session_now().1, *p)),
+        RawExpr::LocalTimestamp(p) => {
             let (d, t) = session_now();
-            Expr::TsLit(d, t)
+            Expr::TsLit(d, trunc_time_units(t, *p))
         }
     })
 }
@@ -115092,6 +115133,8 @@ impl Expr {
                 dtype::SQL_DATE => Some(ExprType::Temporal(TKind::Date)),
                 dtype::SQL_TIME => Some(ExprType::Temporal(TKind::Time)),
                 dtype::TIMESTAMP => Some(ExprType::Temporal(TKind::Timestamp)),
+                dtype::SQL_TIME_TZ => Some(ExprType::Temporal(TKind::TimeTz)),
+                dtype::TIMESTAMP_TZ => Some(ExprType::Temporal(TKind::TimestampTz)),
                 _ => None,
             },
             Expr::Int(_) | Expr::Int128(_) => Some(ExprType::Int),
@@ -127927,8 +127970,8 @@ fn default_expr_name(raw: &RawExpr) -> String {
                 .unwrap_or_else(|| "CONSTANT".to_string())
         }
         RawExpr::CurrentDate => "CURRENT_DATE",
-        RawExpr::LocalTime => "LOCALTIME",
-        RawExpr::LocalTimestamp => "LOCALTIMESTAMP",
+        RawExpr::LocalTime(_) => "LOCALTIME",
+        RawExpr::LocalTimestamp(_) => "LOCALTIMESTAMP",
         RawExpr::CurrentTime(_) => "CURRENT_TIME",
         RawExpr::CurrentTimestamp(_) => "CURRENT_TIMESTAMP",
         RawExpr::DateLit(_)
@@ -132552,7 +132595,8 @@ fn var_check_predicate(src: &str, desc: &Descriptor) -> Option<Predicate> {
 }
 
 /// A parameter type only the SOURCE interpreter runs: a DATE, TIME or
-/// TIMESTAMP, a DOUBLE or FLOAT, a BOOLEAN. The BLR executor declines
+/// TIMESTAMP, with a time zone or without, a DOUBLE or FLOAT, a BOOLEAN.
+/// The BLR executor declines
 /// each at its message ([fire_crab_exe]'s msg_slot has no such dtype),
 /// so a routine of them is answered from its source, where a slot of
 /// the type converts and computes (slot_cast_target) - where it was
@@ -132580,6 +132624,8 @@ fn source_only_scalar(d: &Descriptor) -> bool {
             | dtype::BOOLEAN
             | dtype::DEC64
             | dtype::DEC128
+            | dtype::SQL_TIME_TZ
+            | dtype::TIMESTAMP_TZ
     )
 }
 
@@ -133057,6 +133103,8 @@ fn eval_psql_expr(e: &fire_crab_ods::expr::Expr, f: &PsqlFrame) -> Result<Value,
         // there is no row and the reference refuses, as it always did
         E::Field { context, name } => match f.trig.as_ref().and_then(|t| t.read(*context, name)) {
             Some(v) => Ok(v),
+            // a clock keyword reads as a name
+            None if *context == CTX_PLAIN => bare_clock(name).ok_or(PsqlStop::Unsupported),
             None => Err(PsqlStop::Unsupported),
         },
         E::DomainValue => Err(PsqlStop::Unsupported),
@@ -136650,7 +136698,10 @@ fn render_psql_expr(e: &fire_crab_ods::expr::Expr, f: &PsqlFrame) -> Option<Stri
         // so the rendered statement evaluates it the way a typed one does.
         E::Field { context, name }
             if *context == CTX_PLAIN
-                && matches!(name.as_str(), "USER" | "CURRENT_USER" | "CURRENT_ROLE") =>
+                && matches!(
+                    name.as_str(),
+                    "USER" | "CURRENT_USER" | "CURRENT_ROLE" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP"
+                ) =>
         {
             name.clone()
         }
@@ -138176,6 +138227,8 @@ fn slot_cast_target(d: &Descriptor) -> Option<CastTarget> {
         dtype::SQL_DATE => Some(CastTarget::Temporal(TKind::Date)),
         dtype::SQL_TIME => Some(CastTarget::Temporal(TKind::Time)),
         dtype::TIMESTAMP => Some(CastTarget::Temporal(TKind::Timestamp)),
+        dtype::SQL_TIME_TZ => Some(CastTarget::Temporal(TKind::TimeTz)),
+        dtype::TIMESTAMP_TZ => Some(CastTarget::Temporal(TKind::TimestampTz)),
         // a BOOLEAN slot converts what it takes as CAST(... AS BOOLEAN)
         // does - `R = 'true'` is TRUE, `R = 'x'` the 22018
         dtype::BOOLEAN => Some(CastTarget::Bool),
@@ -138211,7 +138264,7 @@ fn declared_type_target(type_text: &str) -> Option<CastTarget> {
         | CastTarget::Approx
         | CastTarget::Float
         | CastTarget::DecFloat { .. }
-        | CastTarget::Temporal(TKind::Date | TKind::Time | TKind::Timestamp) => Some(t),
+        | CastTarget::Temporal(_) => Some(t),
         // a named CHARACTER SET is the slot's own; an unnamed one is the
         // DATABASE default, which the caller fills in ([fill_default_cs])
         // - `None` left here is a set nobody resolved, and such a slot
@@ -138836,6 +138889,23 @@ fn eval_raw_scalar(
     eval_raw_scalar_to(text, binds, f, db, ctx, None)
 }
 
+/// A clock keyword standing alone, with or without a precision: read from
+/// the request's clock. `NEW.C = CURRENT_TIMESTAMP` needs no database, and a
+/// trigger beside a statement that holds its working copy has none to plan
+/// a SELECT over.
+fn bare_clock(text: &str) -> Option<fire_crab_ods::format::Value> {
+    let up = text.trim().to_ascii_uppercase();
+    let (word, prec) = match up.split_once('(') {
+        Some((w, p)) => (w.trim_end(), Some(p.strip_suffix(')')?.trim().parse::<u8>().ok().filter(|p| *p <= 3)?)),
+        None => (up.as_str(), None),
+    };
+    if word == "CURRENT_DATE" && prec.is_some() {
+        return None;
+    }
+    fire_crab_exe::set_session_zone(session_zone_id());
+    fire_crab_exe::clock_keyword(word, prec)
+}
+
 /// [eval_raw_scalar] for the source of an assignment into a slot of type
 /// `dest`, which decides its literal fold ([psql_plan_into]).
 fn eval_raw_scalar_to(
@@ -138848,6 +138918,9 @@ fn eval_raw_scalar_to(
 ) -> Result<(Value, SrcCs), PsqlStop> {
     for (_, n) in binds {
         cursor_field_guard(f, *n as usize)?;
+    }
+    if let Some(v) = bare_clock(text) {
+        return Ok((v, None));
     }
     if let Some(answered) = eval_raw_scalar_bound(text, binds, f, db, ctx, dest) {
         return answered;
@@ -143073,6 +143146,12 @@ fn apply_row_changes(
                 image[fid / 8] |= 1 << (fid % 8);
             }
             v => {
+                // a zoned value moves into a text as its rendering
+                let text = match v {
+                    Value::TimeTz(..) | Value::TimestampTz(..) if matches!(d.dtype, dtype::TEXT | dtype::VARYING) => Some(Value::Text(v.render())),
+                    _ => None,
+                };
+                let v = text.as_ref().unwrap_or(v);
                 let wp = value_to_wireparam(v)
                     .ok_or_else(|| ExecErr::Text("a trigger set a value this server cannot store".into()))?;
                 match encode_wire_value(d, &wp)
