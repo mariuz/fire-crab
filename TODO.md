@@ -255,9 +255,12 @@ tests that met one:
       ALTER DOMAIN from a number to a text, or over an indexed column; a window over OCTETS keys with ties.
 - [ ] BLOBS IN A ROUTINE'S INTERFACE: text that is not ASCII in a BLOB output, or a blob of it used in a body's
       expression, is refused; such routines run in the source interpreter only (the BLR executor has no blob values).
-- [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `UPDATE OR INSERT .. VALUES ((SELECT ..)) RETURNING ..
-      INTO`; `MERGE .. USING (.. UNION ALL ..)` in a body; `INSERT .. SELECT MAX(ID) + 1, ..` and
-      `UPDATE OR INSERT .. RETURNING .. INTO` in a stored body; a subquery inside the expression item of a
+- [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `MERGE .. RETURNING` in a body, and a subquery in a
+      branch of a MERGE from a select; a TRIGGER's or a FUNCTION's `UPDATE OR INSERT`, `INSERT .. SELECT` of
+      more than a table, and writes with subqueries (their bodies run in the source interpreter); a subquery
+      in RETURNING, and RETURNING on a positioned UPDATE or DELETE; a recursive CTE joined to a table by USING;
+      a cursor's column beside an aggregate (`INSERT .. SELECT MAX(ID), C.ID FROM T` under `AS CURSOR C`);
+      a subquery inside the expression item of a
       scalar subquery, and an expression over an aggregate in an IN / ANY subquery;
       `EXECUTE STATEMENT (..) (NEW.ID) INTO NEW.X`. A range loop's compile errors (an unknown variable's -206, a
       missing DO's -104, a label used twice) are a bare 42000.
@@ -714,8 +717,6 @@ What it takes to make it a workflow, in the order to do it:
             of the state a record ends in, not the engine's reference counts (`IndexRefs`, which
             `apply_writing` follows); and `IndexRefs` knows a trigger's savepoint but no called
             procedure's - the executor runs none that write.
-      - [ ] `fire_crab_dsql`: `UPDATE OR INSERT` with a subquery among its VALUES refuses - the engine compiles
-            the value list twice and the modify's copy of the subquery takes its own contexts.
       - [ ] the cross-engine roadmap (docs/cross-engine-roadmap.md), in its order: L5 request fixtures
             (an `rpb` scan - `live.records` - and a compiled request - `live.request` - are done; next
             a `Record` from descriptors, `DPM_store`; `blr_block` with WHEN ANY and the searched UPDATE /

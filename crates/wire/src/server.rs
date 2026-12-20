@@ -35306,6 +35306,16 @@ fn dsql_catalog_for(
     }
     fire_crab_dsql::set_domains(domains);
     fire_crab_dsql::set_collated_columns(collated);
+    let mut keys = Vec::new();
+    if masked.contains("INSERT") && masked.contains("UPDATE") {
+        for (table, _) in &out {
+            let cols = db.meta_memo("dsql-key", table, || fire_crab_ods::ddl::primary_key_columns(&db.bytes(), db.page_size, table));
+            if let Some(cols) = cols.as_ref() {
+                keys.push((table.clone(), cols.clone()));
+            }
+        }
+    }
+    fire_crab_dsql::set_primary_keys(keys);
     out
 }
 
@@ -35339,7 +35349,9 @@ fn dsql_type_spec_of_desc(d: &Descriptor) -> Option<fire_crab_dsql::TypeSpec> {
         dtype::DEC128 => (25, None),
         _ => return None,
     };
-    Some(fire_crab_dsql::TypeSpec { blr_type, length: d.length, scale: d.scale, charset })
+    // (a VARCHAR's descriptor counts its length word too)
+    let length = if d.dtype == dtype::VARYING { d.length.saturating_sub(2) } else { d.length };
+    Some(fire_crab_dsql::TypeSpec { blr_type, length, scale: d.scale, charset })
 }
 
 /// WHAT THE ENGINE'S COMPILER REFUSES IN A ROUTINE BODY that the DSQL
@@ -139646,6 +139658,7 @@ fn exe_runtime(e: &str) -> Option<EvalErr> {
         fire_crab_exe::SERIES_STEP_ZERO => series_step_zero(),
         fire_crab_exe::INT128_NARROWED => EvalErr::IntegerOverflowArith,
         fire_crab_exe::RANGE_BY_NOT_POSITIVE => EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new()),
+        fire_crab_exe::MERGE_DUP => EvalErr::Bare(335545269, Vec::new()),
         fire_crab_exe::RANGE_NOT_EXACT => EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()),
         "numeric value is out of range" => EvalErr::NumericOutOfRange,
         _ => {
@@ -140085,6 +140098,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
                 fire_crab_exe::SERIES_STEP_ZERO => placed(series_step_zero(), at),
                 fire_crab_exe::INT128_NARROWED => placed(EvalErr::IntegerOverflowArith, at),
                 fire_crab_exe::RANGE_BY_NOT_POSITIVE => placed(EvalErr::Bare(GDS_RANGE_FOR_BY, Vec::new()), at),
+                fire_crab_exe::MERGE_DUP => placed(EvalErr::Bare(335545269, Vec::new()), at),
                 fire_crab_exe::RANGE_NOT_EXACT => placed(EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()), at),
                 "numeric value is out of range" => {
                     placed(EvalErr::NumericOutOfRange, at)

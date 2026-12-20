@@ -25,6 +25,39 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — INSERT .. SELECT and UPDATE OR INSERT in a stored body (`qa/serve-real-psqlwrites.sh`)
+
+- ANY SELECT AS AN `INSERT`'S SOURCE (Added): aggregates (`SELECT MAX(ID) + 1, ..`), `GROUP BY`,
+  joins, `ORDER BY`, `FIRST`, `DISTINCT`, unions, windows and derived tables. It took one table
+  and a `WHERE`.
+- `UPDATE OR INSERT .. RETURNING .. INTO` (Added), and subqueries among its values.
+- `MERGE .. USING (SELECT ..) S` (Added), unions among them.
+- A COMPUTED `MATCHING` VALUE is kept in a variable and computed once for the match and the
+  insert, as the engine does; the stored BLR differed from the engine's (Fixed).
+- MERGE RUNS FROM ITS BLR (Converted): a target record matched twice is 21000 *Multiple source
+  records cannot match the same target during MERGE*, what it inserts is not met again by its own
+  loop. A procedure with a MERGE from a table was refused when it ran.
+- A RECURSIVE CTE AS A SIDE OF A JOIN (Added) in a stored body.
+
+## 2026-12-20 — The forms of a write in a stored body (`qa/serve-real-writeforms.sh`)
+
+- `RETURNING` takes any value (Added): `RETURNING ID + X, S || '!' INTO ..`, and an UPDATE's `OLD.X`
+  and `NEW.X`. It took plain columns.
+- `INSERT .. SELECT .. RETURNING .. INTO` (Added): one record, or the singleton error.
+- `ORDER BY .. ROWS n [TO m]` on an UPDATE or a DELETE (Added).
+- `DEFAULT` as a value in an INSERT's list or an UPDATE's SET (Added).
+- `UPDATE OR INSERT` WITHOUT `MATCHING` (Added): by the table's primary key, compound ones too.
+
+## 2026-12-20 — IN lists of text (`qa/serve-real-inlist.sh`)
+
+- WRONG ANSWER (Fixed): `C IN ('abcd', 'c')` over a `CHAR(3)` in a stored body cast `'abcd'` to
+  three characters, where the engine casts the whole list to the widest of the items and the left
+  side. A list now has that common type, and an item that has it already is not cast.
+- A `VARCHAR` column without a character set was typed two characters too wide in what a body
+  stores (Fixed): the descriptor's length counts the length word.
+- `NULL`, a column, an expression or a variable among the items, an expression on the left, text
+  compared with a number, and the columns of a derived table (Added).
+
 ## v0.5.5 — 2026-12-20
 
 Wrong values from subqueries in MERGE and UPDATE, and refused statements. The full sweep: 622 gates,

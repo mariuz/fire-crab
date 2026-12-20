@@ -45,6 +45,12 @@ mod blr {
     pub const FOR: u8 = 7;
     pub const ERASE: u8 = 5;
     pub const STORE: u8 = 15;
+    pub const DBKEY: u8 = 22;
+    pub const DEFAULT: u8 = 212;
+    pub const DEFAULT2: u8 = 232;
+    /// ..2: a second statement, over the record written - RETURNING
+    pub const STORE2: u8 = 19;
+    pub const MODIFY2: u8 = 172;
     pub const MODIFY: u8 = 10;
     pub const INTERNAL_INFO: u8 = 177;
     pub const MARKS: u8 = 217;
@@ -225,6 +231,9 @@ pub struct MsgSlot {
 /// the engine's expression nodes.
 #[derive(Clone, Debug)]
 pub enum Expr {
+    /// blr_default, blr_default2: a column's default (the relation, the field), NULL
+    /// where it has none
+    ColumnDefault(String, String),
     /// blr_field: context + field name, resolved to the record's
     /// field id when the stream binds
     Field(u8, String),
@@ -312,6 +321,8 @@ pub enum Expr {
 /// (`Option<bool>`, `None` = UNKNOWN; a filter keeps only `Some(true)`).
 #[derive(Clone, Debug)]
 pub enum Bool {
+    /// the stream of this context stands on no record
+    NoRecord(u8),
     Cmp(u8, Expr, Expr),
     And(Box<Bool>, Box<Bool>),
     Or(Box<Bool>, Box<Bool>),
@@ -562,18 +573,23 @@ pub enum Stmt {
     /// (source expression, field name).
     /// `ahead`: an assignment holds a subquery, so the loop works out every
     /// row's values before it writes the first ([Exec::ready])
-    Modify { relation: String, org: u8, sets: Vec<(Expr, String)>, ahead: bool },
+    /// `ret`: what RETURNING assigns of the record written.
+    Modify { relation: String, org: u8, new: u8, sets: Vec<(Expr, String)>, ahead: bool, ret: Vec<(Expr, Target)> },
     /// blr_start_savepoint .. blr_end_savepoint: what the statement
     /// wrote is undone when it ends in an error.
     Savepoint(Box<Stmt>),
+    /// what a MERGE does to each pair its loop makes: the branches, whose
+    /// writes are of the loop's own target. The parser's wrapper, no
+    /// statement of the BLR
+    Merge(Box<Stmt>),
     /// [Stmt::Modify] or [Stmt::Erase] of the record a loop AROUND it
     /// stands on: `.. WHERE CURRENT OF`
     Positioned(Box<Stmt>),
     /// blr_store: a new record of the relation from its assignments
     /// (source expression, field name) - `INSERT .. VALUES`.
-    Store { relation: String, sets: Vec<(Expr, String)> },
+    Store { relation: String, context: u8, sets: Vec<(Expr, String)>, ret: Vec<(Expr, Target)> },
     /// blr_erase under its writing loop: the row the loop is on.
-    Erase { relation: String, context: u8 },
+    Erase { relation: String, context: u8, ret: Vec<(Expr, Target)> },
     /// blr_invoke_procedure of a nested routine ([SubRoutine]): its
     /// name, the argument values, what its outputs are assigned to
     CallSub(String, Vec<Expr>, Vec<Target>),
@@ -682,6 +698,8 @@ pub fn set_interrupt_poll(f: Option<fn() -> bool>) {
 pub const UPDATE_CONFLICT: &str = "update conflicts with concurrent update: concurrent transaction number is ";
 
 /// isc_range_for_by_should_be_positive
+/// isc_merge_dup_update
+pub const MERGE_DUP: &str = "Multiple source records cannot match the same target during MERGE";
 pub const RANGE_BY_NOT_POSITIVE: &str = "Range-based FOR BY argument must be positive";
 /// isc_argmustbe_exact_range_for
 pub const RANGE_NOT_EXACT: &str = "Arguments for range-based FOR must be exact numeric types";
@@ -794,6 +812,10 @@ struct P<'a> {
     series: Vec<u8>,
     /// a [Stmt::Modify] with `ahead` was read
     ahead: bool,
+    /// under `IF (ROW_COUNT = 0) THEN`, the second half of an UPDATE OR INSERT
+    upsert: bool,
+    /// under a MERGE's loop: its writes are positioned on the loop's target
+    merging: bool,
 }
 
 impl<'a> P<'a> {
@@ -1040,6 +1062,11 @@ impl<'a> P<'a> {
                 blr::TABLE_VALUE_FUN => {
                     streams.push(JoinSource::Nested(Box::new(self.series()?)));
                 }
+                // a select of its own: a MERGE's source
+                blr::RSE => {
+                    let rse = self.rse_body()?;
+                    streams.push(JoinSource::Nested(Box::new(Stream::Derived(Box::new(rse)))));
+                }
                 other => {
                     return Err(format!("join stream verb {} unconverted", other))
                 }
@@ -1090,6 +1117,15 @@ impl<'a> P<'a> {
             blr::FID => {
                 let ctx = self.u8()?;
                 Ok(Expr::Fid(ctx, self.u16()?))
+            }
+            verb @ (blr::DEFAULT | blr::DEFAULT2) => {
+                // (PUBLIC, which the compiler leaves unnamed)
+                if verb == blr::DEFAULT2 && !self.counted_name()?.is_empty() {
+                    return Err("the default of another schema's column unconverted".into());
+                }
+                // (the source interpreter reads no DEFAULT among values)
+                self.ahead = true;
+                Ok(Expr::ColumnDefault(self.counted_name()?, self.counted_name()?))
             }
             blr::NULL => Ok(Expr::Null),
             blr::INTERNAL_INFO if self.allow_writes => match self.expr()? {
@@ -1363,6 +1399,11 @@ impl<'a> P<'a> {
             blr::AND => Bool::And(Box::new(self.boolean()?), Box::new(self.boolean()?)),
             blr::OR => Bool::Or(Box::new(self.boolean()?), Box::new(self.boolean()?)),
             blr::NOT => Bool::Not(Box::new(self.boolean()?)),
+            // (of a record: a MERGE's test for a source nothing matched)
+            blr::MISSING if self.b.get(self.i) == Some(&blr::DBKEY) => {
+                self.i += 1;
+                Bool::NoRecord(self.u8()?)
+            }
             blr::MISSING => Bool::Missing(self.expr()?),
             blr::IN_LIST => {
                 let v = self.expr()?;
@@ -1977,7 +2018,7 @@ impl<'a> P<'a> {
             blr::CONTINUE_LOOP => Ok(Stmt::Continue(self.u8()?)),
             blr::FOR_RANGE => self.for_range(None),
             // `.. WHERE CURRENT OF`: the record a loop around it stands on
-            verb @ (blr::MODIFY | blr::ERASE) if self.allow_writes && self.field_target.is_none() => {
+            verb @ (blr::MODIFY | blr::MODIFY2 | blr::ERASE) if self.allow_writes && self.field_target.is_none() => {
                 let context = self.b.get(self.i).copied().ok_or("BLR ended")?;
                 let relation = self
                     .loops
@@ -1991,7 +2032,7 @@ impl<'a> P<'a> {
                     return Err("a subquery in a positioned write unconverted".into());
                 }
                 self.writes = true;
-                Ok(Stmt::Positioned(Box::new(s)))
+                Ok(if self.merging { s } else { Stmt::Positioned(Box::new(s)) })
             }
             blr::FOR if self.b.get(self.i) == Some(&blr::MARKS) => self.writing_for(),
             blr::FOR => {
@@ -2049,7 +2090,8 @@ impl<'a> P<'a> {
             blr::STALL => Ok(Stmt::Stall),
             // StoreNode::parse: the target relation, then the statement
             // that fills the new record - `INSERT .. VALUES`
-            blr::STORE if self.allow_writes => {
+            verb @ (blr::STORE | blr::STORE2) if self.allow_writes => {
+                let upsert = std::mem::take(&mut self.upsert);
                 let (relation, context) = match self.u8()? {
                     blr::RELATION => {
                         let name = self.counted_name()?;
@@ -2080,11 +2122,18 @@ impl<'a> P<'a> {
                         _ => return Err("a statement under blr_store that is not an assignment to its record unconverted".into()),
                     }
                 }
-                if self.rses != before {
+                let subquery = self.rses != before;
+                if subquery && !upsert {
                     return Err("a subquery among an INSERT's values unconverted".into());
                 }
+                let ret = if verb == blr::STORE2 { self.returning(context)? } else { Vec::new() };
+                if let Some(&me) = self.open.last() {
+                    self.forget_under(me);
+                }
+                // (an UPDATE OR INSERT the interpreter has no text form of)
+                self.ahead |= upsert && (subquery || !ret.is_empty());
                 self.writes = true;
-                Ok(Stmt::Store { relation, sets })
+                Ok(Stmt::Store { relation, context, sets, ret })
             }
             // SavepointEncloseNode::parse: a statement, then blr_end_savepoint.
             // DSQL wraps each writing statement of a block that has error
@@ -2138,7 +2187,10 @@ impl<'a> P<'a> {
             }
             blr::IF_STMT => {
                 let cond = self.boolean()?;
-                let then = Box::new(self.stmt()?);
+                self.upsert = matches!(&cond, Bool::Cmp(blr::EQL, Expr::RowCount, Expr::Literal(Value::Int(0))));
+                let then = self.stmt();
+                self.upsert = false;
+                let then = Box::new(then?);
                 // a missing ELSE is a bare blr_end byte in the else slot
                 let els = if self.b.get(self.i) == Some(&blr::END) {
                     self.i += 1;
@@ -2169,7 +2221,8 @@ impl<'a> P<'a> {
         if self.b.get(self.i) == Some(&blr::MARKS) {
             self.i += 1;
             let (len, marks) = (self.u8()?, self.u8()?);
-            if len != 1 || marks != 1 {
+            // (2, MARK_MERGE, under a MERGE's loop)
+            if len != 1 || marks != if self.merging { 2 } else { 1 } {
                 return Err(format!("blr_marks {}/{} unconverted", len, marks));
             }
         }
@@ -2184,7 +2237,7 @@ impl<'a> P<'a> {
                 return Err("blr_erase of another stream than its loop's unconverted".into());
             }
             self.positioned_marks()?;
-            return Ok(Stmt::Erase { relation, context });
+            return Ok(Stmt::Erase { relation, context, ret: Vec::new() });
         }
         let (org, new) = (self.u8()?, self.u8()?);
         if org != context {
@@ -2208,7 +2261,31 @@ impl<'a> P<'a> {
         }
         let ahead = self.rses != before;
         self.ahead |= ahead;
-        Ok(Stmt::Modify { relation, org, sets, ahead })
+        let ret = if verb == blr::MODIFY2 { self.returning(new)? } else { Vec::new() };
+        self.forget_under(under);
+        Ok(Stmt::Modify { relation, org, new, sets, ahead, ret })
+    }
+
+    /// The second statement of a blr_store2 or a blr_modify2: values over the
+    /// record written, each into a variable.
+    fn returning(&mut self, context: u8) -> Result<Vec<(Expr, Target)>, String> {
+        let before = self.rses;
+        let Stmt::Begin(list) = self.stmt()? else {
+            return Err("RETURNING without a blr_begin of assignments unconverted".into());
+        };
+        if self.rses != before {
+            return Err("a subquery in RETURNING unconverted".into());
+        }
+        list.into_iter()
+            .map(|s| match s {
+                Stmt::Assign(e, to @ Target::Variable(_)) => {
+                    // (the source interpreter gives back columns alone)
+                    self.ahead |= !matches!(&e, Expr::Field(c, _) if *c == context);
+                    Ok((e, to))
+                }
+                _ => Err("RETURNING into anything but a variable unconverted".into()),
+            })
+            .collect()
     }
 
     /// ForRangeNode::parse, the verb already consumed: clauses by tag, to
@@ -2261,16 +2338,44 @@ impl<'a> P<'a> {
         }
         self.i += 1; // blr_marks
         let (len, marks) = (self.u8()?, self.u8()?);
-        if len != 1 || marks != 4 {
+        if len != 1 || !matches!(marks, 4 | 6) {
             return Err(format!("blr_marks {}/{} unconverted", len, marks));
         }
         let rse = self.rse_entry()?;
+        if marks == 6 {
+            return self.merge_loop(rse);
+        }
         // INSERT .. SELECT: the cursor is any rse, its statement a store
         // into another stream
-        if self.b.get(self.i) == Some(&blr::STORE) {
+        if matches!(self.b.get(self.i), Some(&(blr::STORE | blr::STORE2))) {
             return Ok(Stmt::For(None, rse, Box::new(self.stmt()?)));
         }
         self.writing_body(rse)
+    }
+
+    /// A MERGE: the source joined with the target, the target last, and the
+    /// branches under IFs.
+    fn merge_loop(&mut self, rse: Rse) -> Result<Stmt, String> {
+        let Stream::Join { streams, .. } = &rse.stream else {
+            return Err("a MERGE over no join unconverted".into());
+        };
+        let Some(JoinSource::Rel(target)) = streams.last() else {
+            return Err("a MERGE into no relation unconverted".into());
+        };
+        // (the source interpreter runs no MERGE)
+        self.ahead = true;
+        let depth = self.loops.len();
+        self.loops.push((target.context, target.name.clone()));
+        let (around, before) = (std::mem::replace(&mut self.merging, true), self.rses);
+        let body = self.stmt();
+        self.merging = around;
+        self.loops.truncate(depth);
+        let body = body?;
+        if self.rses != before {
+            return Err("a subquery in a MERGE's branch unconverted".into());
+        }
+        self.writes = true;
+        Ok(Stmt::For(None, rse, Box::new(Stmt::Merge(Box::new(body)))))
     }
 
     /// What a writing loop does to each record of `rse`: blr_modify or
@@ -2280,21 +2385,38 @@ impl<'a> P<'a> {
             return Err("a writing loop over more than one relation unconverted".into());
         };
         let (relation, context) = (name.clone(), *context);
-        if rse.singular
-            || !rse.sort.is_empty()
-            || rse.first.is_some()
-            || rse.skip.is_some()
+        // (singular: RETURNING .. INTO, one record or an error)
+        let erase2 = rse.singular && self.b.get(self.i) == Some(&blr::BEGIN);
+        // (the source interpreter has no ORDER BY .. ROWS on a write)
+        self.ahead |= !rse.sort.is_empty() || rse.first.is_some() || rse.skip.is_some();
+        if (rse.singular && self.b.get(self.i) != Some(&blr::MODIFY2) && !erase2)
             || !rse.project.is_empty()
             || !rse.plan_indices.is_empty()
         {
-            return Err("a writing loop with a sort, a limit or a plan unconverted".into());
+            return Err("a writing loop with a projection or a plan unconverted".into());
         }
         // (the statement under the loop is made here, not by [P::stmt]:
         // its entry in `order` is too)
         let under = self.order.len();
         self.order.push((self.i as u32, None));
         let body = match self.u8()? {
-            verb @ (blr::MODIFY | blr::ERASE) => self.write_statement(verb, relation, context, under)?,
+            verb @ (blr::MODIFY | blr::MODIFY2 | blr::ERASE) => self.write_statement(verb, relation, context, under)?,
+            // a DELETE's RETURNING: the assignments, then the erase
+            blr::BEGIN if erase2 => {
+                let given = self.returning(context)?;
+                if self.u8()? != blr::ERASE {
+                    return Err("a singular writing loop of another shape unconverted".into());
+                }
+                let mut body = self.write_statement(blr::ERASE, relation, context, under)?;
+                if self.u8()? != blr::END {
+                    return Err("a statement after a DELETE's erase unconverted".into());
+                }
+                if let Stmt::Erase { ret, .. } = &mut body {
+                    *ret = given;
+                }
+                self.forget_under(under);
+                body
+            }
             other => return Err(format!("statement verb {} under a writing loop unconverted", other)),
         };
         if let Some(entry) = self.order.get_mut(under) {
@@ -4241,7 +4363,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if p.u8()? != blr::VERSION5 {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -4265,7 +4387,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -4401,7 +4523,7 @@ impl Trigger {
 /// Parse a trigger's BLR ([Trigger]); the writing statements are
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false };
+    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if p.u8()? != blr::VERSION5 {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -4659,7 +4781,7 @@ impl FieldWalker {
                 self.expr(b);
             }
             Expr::BoolAsValue(b) => self.boolean(b),
-            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::TriggerAction => {}
+            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::TriggerAction | Expr::ColumnDefault(..) => {}
         }
     }
     fn boolean(&mut self, b: &Bool) {
@@ -4674,6 +4796,7 @@ impl FieldWalker {
             }
             Bool::Not(x) => self.boolean(x),
             Bool::Missing(x) => self.expr(x),
+            Bool::NoRecord(_) => {}
             Bool::InList(x, v) => {
                 self.expr(x);
                 v.iter().for_each(|y| self.expr(y));
@@ -4773,7 +4896,7 @@ impl FieldWalker {
     fn stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Begin(v) => v.iter().for_each(|x| self.stmt(x)),
-            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Positioned(x) => self.stmt(x),
+            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Positioned(x) | Stmt::Merge(x) => self.stmt(x),
             Stmt::For(_, r, b) => {
                 self.rse(r);
                 self.stmt(b);
@@ -4797,13 +4920,18 @@ impl FieldWalker {
                     self.stmt(x);
                 }
             }
-            Stmt::Modify { sets, org, .. } => {
+            Stmt::Modify { sets, org, ret, .. } => {
                 self.whole.insert(*org);
-                sets.iter().for_each(|(x, _)| self.expr(x))
+                sets.iter().for_each(|(x, _)| self.expr(x));
+                ret.iter().for_each(|(x, _)| self.expr(x))
             }
-            Stmt::Store { sets, .. } => sets.iter().for_each(|(x, _)| self.expr(x)),
-            Stmt::Erase { context, .. } => {
+            Stmt::Store { sets, ret, .. } => {
+                sets.iter().for_each(|(x, _)| self.expr(x));
+                ret.iter().for_each(|(x, _)| self.expr(x))
+            }
+            Stmt::Erase { context, ret, .. } => {
                 self.whole.insert(*context);
+                ret.iter().for_each(|(x, _)| self.expr(x))
             }
             Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::CheckViolated | Stmt::InitVariable(_) => {}
         }
@@ -4974,6 +5102,7 @@ fn expr_desc(
         // keys-tie prescan unless a row exists, and then declined
         Expr::Null => None,
         // InternalInfoNode::getDesc: makeInt64 for the row count
+        Expr::ColumnDefault(..) => None,
         Expr::RowCount | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
     }
 }
@@ -6860,6 +6989,10 @@ struct Exec<'a> {
     octet_fields: std::collections::HashMap<String, std::collections::HashMap<String, bool>>,
     /// the statement about to run is a blr_for's own blr_store
     store_of_for: bool,
+    /// the write about to run is a MERGE's, under its own loop
+    merge_write: bool,
+    /// per MERGE running, the target records it has written
+    merged: Vec<std::collections::HashSet<u64>>,
     /// the values of the [Stmt::Modify] about to run, worked out ahead
     ready: Option<Vec<Value>>,
     /// triggers running now, one inside another
@@ -6998,6 +7131,7 @@ fn stream_is_invariant(stream: &Stream) -> bool {
             Bool::And(a, c) | Bool::Or(a, c) => own_bool(a, ctx) && own_bool(c, ctx),
             Bool::Not(a) => own_bool(a, ctx),
             Bool::Missing(a) => own_expr(a, ctx),
+            Bool::NoRecord(_) => false,
             Bool::Between(a, lo, hi) => own_expr(a, ctx) && own_expr(lo, ctx) && own_expr(hi, ctx),
             Bool::InList(a, list) => own_expr(a, ctx) && list.iter().all(|e| own_expr(e, ctx)),
             _ => false,
@@ -7213,6 +7347,8 @@ fn bind_and_execute_mode_inner(
         rse_texts: Default::default(),
         octet_fields: Default::default(),
         store_of_for: false,
+        merge_write: false,
+        merged: Vec::new(),
         ready: None,
         trigger_depth: 0,
         scratch: None,
@@ -7277,6 +7413,10 @@ fn bind_and_execute_mode_inner(
 /// is better than a wrong one. Only the offsets in `wanted` are kept.
 fn statement_offsets(request: &Request, wanted: &[u32]) -> Option<std::collections::HashMap<*const Stmt, u32>> {
     fn walk(s: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], next: &mut usize, wanted: &[u32], out: &mut std::collections::HashMap<*const Stmt, u32>) -> Option<()> {
+        // (the parser's wrapper has no entry of its own)
+        if let Stmt::Merge(x) = s {
+            return walk(x, order, next, wanted, out);
+        }
         let (at, kind) = *order.get(*next)?;
         if kind != std::mem::discriminant(s) {
             return None;
@@ -7306,6 +7446,7 @@ fn statement_offsets(request: &Request, wanted: &[u32]) -> Option<std::collectio
             }
             Stmt::Assign(..)
             | Stmt::Positioned(_)
+            | Stmt::Merge(_)
             | Stmt::Modify { .. }
             | Stmt::Store { .. }
             | Stmt::Erase { .. }
@@ -7759,7 +7900,7 @@ impl<'a> Exec<'a> {
             }
             Stmt::For(label, rse, body) => {
                 self.sort_fields = collect_sort_fields(rse, body);
-                self.write_scan = matches!(**body, Stmt::Modify { .. } | Stmt::Erase { .. });
+                self.write_scan = matches!(**body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(_));
                 let bindings = self.open_rse(rse);
                 self.write_scan = false;
                 let bindings = bindings?;
@@ -7778,6 +7919,10 @@ impl<'a> Exec<'a> {
                     .clone();
                 let open = self.open_rses.len();
                 self.open_rses.push(reads);
+                let merges = self.merged.len();
+                if matches!(**body, Stmt::Merge(_)) {
+                    self.merged.push(Default::default());
+                }
                 let direct = matches!(**body, Stmt::Store { .. });
                 let mut ahead = Vec::new();
                 if let Stmt::Modify { sets, ahead: true, .. } = &**body {
@@ -7808,6 +7953,7 @@ impl<'a> Exec<'a> {
                     self.frames.truncate(depth);
                     if r.is_err() {
                         self.open_rses.truncate(open);
+                        self.merged.truncate(merges);
                     }
                     r?;
                     if let Some(t) = self.leaving {
@@ -7826,6 +7972,7 @@ impl<'a> Exec<'a> {
                 }
                 self.save_leave(save);
                 self.open_rses.truncate(open);
+                self.merged.truncate(merges);
             }
             Stmt::Loop(label, body) => {
                 // blr_loop repeats until interrupted; WHILE's inner
@@ -7954,6 +8101,12 @@ impl<'a> Exec<'a> {
                 result?;
                 self.save_leave(block);
             }
+            Stmt::Merge(inner) => {
+                self.merge_write = true;
+                let r = self.stmt(inner);
+                self.merge_write = false;
+                r?;
+            }
             Stmt::Savepoint(inner) => {
                 let save = self.save_enter(SaveKind::Statement);
                 self.stmt(inner)?;
@@ -7962,7 +8115,7 @@ impl<'a> Exec<'a> {
             Stmt::Positioned(write) => {
                 let (relation, context) = match &**write {
                     Stmt::Modify { relation, org, .. } => (relation, *org),
-                    Stmt::Erase { relation, context } => (relation, *context),
+                    Stmt::Erase { relation, context, .. } => (relation, *context),
                     _ => return Err("a positioned statement that writes nothing".into()),
                 };
                 let cursor = self.frames.last().filter(|f| f.context == context);
@@ -7990,7 +8143,7 @@ impl<'a> Exec<'a> {
                     f.row = written.unwrap_or_else(|| std::sync::Arc::new(vec![Value::Null; f.row.len()]));
                 }
             }
-            Stmt::Modify { relation, org, sets, .. } => {
+            Stmt::Modify { relation, org, new, sets, ret, .. } => {
                 let mut ready = self.ready.take().map(Vec::into_iter);
                 let (rel, recno, mut row) = self.row_to_write(relation, *org)?;
                 let before = row.clone();
@@ -8039,8 +8192,9 @@ impl<'a> Exec<'a> {
                 self.fire(&w, relation, false, 2, Some(&before), Some(&mut row))?;
                 self.referred_check(&w, &before, Some(&row))?;
                 self.affected.modified += 1;
+                self.give_back(relation, *new, &row, ret)?;
             }
-            Stmt::Store { relation, sets } => {
+            Stmt::Store { relation, context, sets, ret } => {
                 // A store under an open cursor. The engine fetches a row at a
                 // time, this executor has them all before the first: the
                 // same unless a cursor around the store READS what it writes
@@ -8048,8 +8202,12 @@ impl<'a> Exec<'a> {
                 // called there, which may read anything).
                 let direct = std::mem::take(&mut self.store_of_for);
                 let named = format!("{:?}", relation);
+                // (a MERGE's own loop has all its pairs: it never meets what
+                // it stored - the engine's cursor is stable too, measured)
+                let own = std::mem::take(&mut self.merge_write) as usize;
+                let around = self.open_rses.len() - own;
                 if self.cursor_relations.iter().any(|r| r == relation)
-                    || self.open_rses.iter().any(|t| t.contains(named.as_str()) || t.contains("Function("))
+                    || self.open_rses[..around].iter().any(|t| t.contains(named.as_str()) || t.contains("Function("))
                 {
                     return Err("a store under a cursor that reads the relation stored into - unconverted".into());
                 }
@@ -8129,9 +8287,12 @@ impl<'a> Exec<'a> {
                 self.forget_reads();
                 self.fire(&w, relation, false, 1, None, Some(&mut row))?;
                 self.affected.modified += 1;
+                self.give_back(relation, *context, &row, ret)?;
             }
-            Stmt::Erase { relation, context } => {
+            Stmt::Erase { relation, context, ret } => {
                 let (rel, recno, before) = self.row_to_write(relation, *context)?;
+                // (its blr has the assignments before the erase)
+                self.give_back(relation, *context, &before, ret)?;
                 self.affected.write = true;
                 let w = self.writable(relation)?;
                 self.fire(&w, relation, true, 3, Some(&before), None)?;
@@ -8163,6 +8324,31 @@ impl<'a> Exec<'a> {
             }
         }
         Ok(())
+    }
+
+    /// RETURNING: values over the record just written, as its triggers left it.
+    fn give_back(&mut self, relation: &str, context: u8, row: &[Value], ret: &[(Expr, Target)]) -> Result<(), String> {
+        if ret.is_empty() {
+            return Ok(());
+        }
+        let depth = self.frames.len();
+        self.frames.push(StreamFrame {
+            context,
+            relation: Some(std::sync::Arc::from(relation)),
+            row: std::sync::Arc::new(row.to_vec()),
+            recno: None,
+            txn: None,
+            slot_descs: None,
+        });
+        let mut done = Ok(());
+        for (e, to) in ret {
+            done = self.stmt(&Stmt::Assign(e.clone(), to.clone()));
+            if done.is_err() {
+                break;
+            }
+        }
+        self.frames.truncate(depth);
+        done
     }
 
     /// Fields referenced anywhere in a request scope, per context:
@@ -9896,6 +10082,10 @@ impl<'a> Exec<'a> {
             .rfind(|f| f.context == context)
             .ok_or_else(|| format!("context {} not bound", context))?;
         let recno = f.recno.ok_or("a write to a row that is no record")?;
+        // ForNode::checkRecordUpdated
+        if std::mem::take(&mut self.merge_write) && self.merged.last_mut().is_some_and(|m| !m.insert(recno)) {
+            return Err(MERGE_DUP.into());
+        }
         let row = (*f.row).clone();
         let rel = resolve_relation(self.file, self.page_size, relation)
             .ok_or_else(|| format!("relation {} not found", relation))?;
@@ -12135,6 +12325,21 @@ impl<'a> Exec<'a> {
             Expr::Null => Value::Null,
             Expr::RowCount => Value::Int(self.affected.count()),
             Expr::TriggerAction => Value::Int(self.trigger_action),
+            Expr::ColumnDefault(relation, field) => {
+                let w = self.writable(relation)?;
+                if !w.plain_store && w.defaults.is_empty() {
+                    return Err("a column's default unconverted".into());
+                }
+                let fid = relation_columns(self.file, self.page_size, relation)
+                    .iter()
+                    .find(|c| c.name == *field)
+                    .map(|c| c.field_id as usize)
+                    .ok_or_else(|| format!("field {} unknown", field))?;
+                match w.defaults.iter().find(|d| d.0 == fid) {
+                    Some((_, e)) => self.eval(e)?,
+                    None => Value::Null,
+                }
+            }
             Expr::Literal(v) => v.clone(),
             // blr_bool_as_value: the engine's three-valued boolean as
             // a value - UNKNOWN evaluates to NULL (measured)
@@ -13025,6 +13230,10 @@ impl<'a> Exec<'a> {
                 }
             }
             Bool::Not(inner) => self.bool_eval(inner)?.map(|v| !v),
+            Bool::NoRecord(ctx) => {
+                let f = self.frames.iter().rfind(|f| f.context == *ctx).ok_or_else(|| format!("context {} not bound", ctx))?;
+                Some(f.recno.is_none())
+            }
             Bool::Missing(e) => {
                 Some(matches!(self.eval(e)?, Value::Null))
             }
@@ -13309,28 +13518,36 @@ fn like_match(v: &[char], p: &[char]) -> bool {
 /// per context the side binds; every field read off them is NULL.
 fn padding_frames(src: &JoinSource) -> Vec<StreamFrame> {
     match src {
-        JoinSource::Rel(js) => vec![StreamFrame {
-            context: js.context,
-            relation: Some(std::sync::Arc::from(js.name.as_str())),
-            row: std::sync::Arc::new(Vec::new()),
-            recno: None,
-            txn: None,
-            slot_descs: None,
-        }],
-        JoinSource::Nested(inner) => match &**inner {
-            Stream::Join { streams, .. } => {
-                streams.iter().flat_map(padding_frames).collect()
-            }
-            Stream::Relation { name, context } => vec![StreamFrame {
-                context: *context,
-                relation: Some(std::sync::Arc::from(name.as_str())),
-                row: std::sync::Arc::new(Vec::new()),
-                recno: None,
-                txn: None,
-                slot_descs: None,
-            }],
-            _ => Vec::new(),
-        },
+        JoinSource::Rel(js) => vec![empty_frame(js.context, Some(&js.name))],
+        JoinSource::Nested(inner) => padding_of(inner),
+    }
+}
+
+fn empty_frame(context: u8, relation: Option<&str>) -> StreamFrame {
+    StreamFrame {
+        context,
+        relation: relation.map(std::sync::Arc::from),
+        row: std::sync::Arc::new(Vec::new()),
+        recno: None,
+        txn: None,
+        slot_descs: None,
+    }
+}
+
+fn padding_of(stream: &Stream) -> Vec<StreamFrame> {
+    match stream {
+        Stream::Join { streams, .. } => streams.iter().flat_map(padding_frames).collect(),
+        Stream::Relation { name, context } => vec![empty_frame(*context, Some(name))],
+        Stream::Derived(rse) => padding_of(&rse.stream),
+        Stream::Aggregate(a) => vec![empty_frame(a.context, None)],
+        Stream::Union { context, .. } | Stream::Series { context, .. } | Stream::Recurse { context, .. } => {
+            vec![empty_frame(*context, None)]
+        }
+        Stream::Window { source, windows } => {
+            let mut out = padding_of(&source.stream);
+            out.extend(windows.iter().map(|w| empty_frame(w.context, None)));
+            out
+        }
     }
 }
 
@@ -13807,6 +14024,7 @@ pub fn shape(req: &Request) -> Shape {
                 }
                 Bool::Not(x) => self.boolean(x),
                 Bool::Missing(x) => self.expr(x),
+                Bool::NoRecord(_) => {}
                 Bool::InList(x, v) => {
                     self.or_in.push(b as *const Bool as usize);
                     v.iter().for_each(|y| self.pair(x, y))
@@ -14192,7 +14410,7 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         Expr::Via(_, _, els) => expr_has_double_literal(els),
         Expr::BoolAsValue(b) => bool_has_double_literal(b),
         Expr::Function(_, _, args) | Expr::SubFunction(_, args) | Expr::SysFn(_, args) => args.iter().any(expr_has_double_literal),
-        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::TriggerAction => false,
+        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::TriggerAction | Expr::ColumnDefault(..) => false,
     }
 }
 
@@ -14206,6 +14424,7 @@ fn bool_has_double_literal(c: &Bool) -> bool {
         Bool::And(a, b) | Bool::Or(a, b) => bool_has_double_literal(a) || bool_has_double_literal(b),
         Bool::Not(a) => bool_has_double_literal(a),
         Bool::Missing(x) => expr_has_double_literal(x),
+        Bool::NoRecord(_) => false,
         Bool::InList(x, v) => expr_has_double_literal(x) || v.iter().any(expr_has_double_literal),
         Bool::Between(x, lo, hi) => {
             expr_has_double_literal(x) || expr_has_double_literal(lo) || expr_has_double_literal(hi)
@@ -14860,7 +15079,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false };
+    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if p.u8()? != blr::VERSION5 {
         return Err("default value not blr_version5".into());
     }

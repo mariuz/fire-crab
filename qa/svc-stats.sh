@@ -42,7 +42,9 @@ PORT="${1:-4235}"
 REAL="${FC_REAL_PORT:-3050}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 D=/tmp/fbhandson
-SAMPLE="${FC_REAL_DB:-/opt/firebird/examples/empbuild/employee.fdb}"
+# a database of its own: the header of the shared employee.fdb moves between the
+# two readings when other gates are at work on it (nightly, 2026-12-20)
+SAMPLE="$D/fc-stats-sample-$PORT.fdb"
 
 fail=0
 mkdir -p "$D"
@@ -119,7 +121,15 @@ fi
 
 # ------------------------------------------- 2. the stream framing -------
 # our client against BOTH servers: same text (the sample database is one the
-# real server's own user can open)
+# real server made, so its own user can open it)
+rm -f "$SAMPLE"
+"$ISQL" -q -b -user "$U" -pas "$P" <<EOF >/dev/null 2>&1 || { echo "FAIL the sample database"; exit 1; }
+CREATE DATABASE '127.0.0.1/$REAL:$SAMPLE' USER '$U' PASSWORD '$P' PAGE_SIZE 8192;
+CREATE TABLE T (ID INTEGER);
+COMMIT;
+INSERT INTO T VALUES (1);
+COMMIT;
+EOF
 ours=$("$FCSVC" stats 127.0.0.1 "$PORT" "$SAMPLE" 2>&1 | strip_ts)
 theirs=$("$FCSVC" stats 127.0.0.1 "$REAL" "$SAMPLE" 2>&1 | strip_ts)
 # The REFERENCE may refuse under a loaded sweep (seen twice in four sweeps:
@@ -137,8 +147,7 @@ if [ "$(printf '%s' "$ours" | norm)" = "$(printf '%s' "$theirs" | norm)" ]; then
     echo "OK   fcsvc reads the same statistics text from fire-crab and from the real server"
 else
     echo "DIFF fcsvc text differs between servers"
-    echo "     fire-crab: $(printf '%s' "$ours" | cut -c1-100)"
-    echo "     engine:    $(printf '%s' "$theirs" | cut -c1-100)"
+    diff <(printf '%s\n' "$ours" | norm) <(printf '%s\n' "$theirs" | norm) | head -20 | cut -c1-1200 | sed 's/^/     /'
     fail=1
 fi
 
@@ -224,5 +233,5 @@ case "$r" in
     *) echo "DIFF repair action: [$(printf '%s' "$r" | tr '\n' ' ' | cut -c1-90)]"; fail=1 ;;
 esac
 
-rm -f "$A" "$B" "$C"
+rm -f "$A" "$B" "$C" "$SAMPLE"
 exit $fail

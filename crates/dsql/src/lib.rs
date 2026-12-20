@@ -576,6 +576,10 @@ enum Val {
     /// predicate (a comparison, LIKE, IN, IS NULL, AND/OR/NOT... as
     /// a select item - measured off RDB$PROCEDURE_BLR)
     BoolVal(Box<Bool>),
+    /// `DEFAULT` as the value a write gives a column: the relation's, the
+    /// column's name, and whether an UPDATE says it (measured: blr_default2
+    /// with an empty schema there, blr_default in an INSERT)
+    ColumnDefault(String, String, bool),
 }
 
 /// One sort key: `[nulls byte] <ascending|descending> <value>`.
@@ -2081,6 +2085,11 @@ struct P<'a> {
     /// local variable names declared in a trigger body, in
     /// declaration order; a bare name resolves here FIRST
     local_vars: Vec<String>,
+    /// the variables the compiler made for itself, declared before the body
+    /// (`GEN_hidden_variables`); each has an empty name in `local_vars`
+    hidden: Vec<Dsc>,
+    /// the select to come is an INSERT's source: no INTO
+    insert_src: bool,
     /// a routine's DECLARED types by name - its inputs, outputs and
     /// locals - so a CASE / IIF / COALESCE branch naming one types by
     /// its declaration ([P::branch_dsc]); a name not here refuses as
@@ -2227,6 +2236,8 @@ impl<'a> P<'a> {
             in_params: Vec::new(),
             ruled_params: Vec::new(),
             local_vars: Vec::new(),
+            hidden: Vec::new(),
+            insert_src: false,
             var_dscs: Default::default(),
             no_bare: false,
             next_label: 1,
@@ -5335,15 +5346,22 @@ impl<'a> P<'a> {
 
     /// The catalog type of a column the statement reads: the stream the
     /// context numbers, then [catalog_type] of its relation. A derived
-    /// table, a cursor or a procedure stream has no catalog type.
+    /// table's pass-through column is its relation's (a join inside takes the
+    /// contexts after it); a cursor or a procedure stream has no type here.
     fn field_dsc(&self, ctx: u8, name: &str) -> Option<Dsc> {
         let idx = ctx.checked_sub(self.base)? as usize;
         let st = self.streams.get(idx)?;
         if let Some((c, dtype, scale)) = &st.series {
             return (c == name).then_some(Dsc::Num(*dtype, *scale));
         }
-        if st.derived.is_some() || st.proc_args.is_some() || st.cur.is_some() {
+        if st.proc_args.is_some() || st.cur.is_some() {
             return None;
+        }
+        if st.name.is_empty() && st.derived.is_none() {
+            let (at, d) = self.streams[..idx].iter().enumerate().rev().find_map(|(i, s)| Some((i, s.derived.as_ref()?)))?;
+            let (_, inner, ..) = d.joins.get(idx - at - 1)?;
+            let plain = inner.derived.is_none() && inner.proc_args.is_none() && inner.series.is_none();
+            return if plain { catalog_type(&inner.name, name) } else { None };
         }
         catalog_type(&st.name, name)
     }
@@ -5355,6 +5373,80 @@ impl<'a> P<'a> {
         match (self.concat_dsc(a)?, self.concat_dsc(b)?) {
             (BranchDsc::Text { chars: x, cs: p, .. }, BranchDsc::Text { chars: y, cs: q, .. }) if p == q => {
                 Some(BranchDsc::Text { varying: true, chars: x.checked_add(y)?, cs: p })
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of a value the compiler keeps in a variable of its own:
+    /// what a UNION's column would have, and a scalar subquery's item.
+    fn value_dsc(&self, v: &Val) -> Option<Dsc> {
+        if let Val::ScalarSub(s) = v {
+            return self.item_dsc(s);
+        }
+        // (an operand that is a subquery, as a value of its type)
+        if val_has_subq(v) {
+            let typed = map_children(v, &mut |c| match c {
+                Val::ScalarSub(s) => Some(Val::Cast(self.item_dsc(s)?, Box::new(Val::Null))),
+                c if val_has_subq(c) => None,
+                c => Some(c.clone()),
+            })?;
+            return branch_dsc_to_dsc(self.union_branch_dsc(&typed)?);
+        }
+        branch_dsc_to_dsc(self.union_branch_dsc(v)?)
+    }
+
+    /// The type of a scalar subquery's item.
+    fn item_dsc(&self, s: &SubQ) -> Option<Dsc> {
+        if s.union_.is_some() {
+            return None;
+        }
+        let Some((verb, arg, ctx)) = &s.agg else {
+            return branch_dsc_to_dsc(self.union_branch_dsc(s.expr.as_ref().or(s.col.as_ref())?)?);
+        };
+        let mut types = vec![self.agg_dsc(*verb, arg)?];
+        for (verb, arg) in &s.more {
+            types.push(self.agg_dsc(*verb, arg)?);
+        }
+        let Some(e) = &s.expr else { return Some(types[0]) };
+        fn typed(v: &Val, ctx: u8, types: &[Dsc]) -> Option<Val> {
+            match v {
+                Val::Fid(c, i) if *c == ctx => Some(Val::Cast(*types.get(*i as usize)?, Box::new(Val::Null))),
+                v if is_leaf_val(v) => Some(v.clone()),
+                v => map_children(v, &mut |c| typed(c, ctx, types)),
+            }
+        }
+        branch_dsc_to_dsc(self.union_branch_dsc(&typed(e, *ctx, &types)?)?)
+    }
+
+    /// What an aggregate answers, by the type of its argument.
+    fn agg_dsc(&self, verb: u8, arg: &Option<Val>) -> Option<Dsc> {
+        match verb {
+            blr::AGG_COUNT | blr::AGG_COUNT2 | blr::AGG_COUNT_DISTINCT => Some(Dsc::Num(blr::INT64, 0)),
+            blr::AGG_MAX | blr::AGG_MIN => branch_dsc_to_dsc(self.union_branch_dsc(arg.as_ref()?)?),
+            blr::AGG_TOTAL => match self.union_branch_dsc(arg.as_ref()?)? {
+                BranchDsc::Exact(blr::SHORT | blr::LONG, sc) => Some(Dsc::Num(blr::INT64, sc)),
+                BranchDsc::Exact(blr::INT64, sc) => Some(Dsc::Num(26, sc)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The type of a derived table's column: an expression's own, and a
+    /// grouped one's through the aggregate's map.
+    fn derived_dsc(&self, v: &Val) -> Option<BranchDsc> {
+        match v {
+            Val::DerivedWrap(_, e) | Val::DerivedWrapN(_, e) => self.union_branch_dsc(e),
+            Val::Fid(ctx, slot) => {
+                // (the aggregate's context is the one after the table's)
+                let at = (ctx.checked_sub(self.base)? as usize).checked_sub(1)?;
+                let agg = self.streams.get(at)?.derived.as_ref()?.agg.as_ref()?;
+                match agg.map.get(*slot as usize)? {
+                    MapEntry::Key(k) => self.union_branch_dsc(k),
+                    MapEntry::Agg(verb, arg) => dsc_to_branch(self.agg_dsc(*verb, arg)?),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -5646,6 +5738,69 @@ impl<'a> P<'a> {
             }
             _ => None,
         }
+    }
+
+    /// The items of an IN list that holds text, each cast where its type is
+    /// not the list's (InListBoolNode::dsqlPass, measured on 2182). The list
+    /// has the common type of its items, and with text on the left the common
+    /// type of both: as wide as the widest, varying if one is, in the one set
+    /// that is not NONE (`C IN ('abcd', 'c')` over a CHAR(3) casts the 'c' to
+    /// four characters and nothing to three). A NULL is always cast; a number
+    /// among texts counts as the text it prints to.
+    ///
+    /// `None` for a list without text; `Some(None)` for a type unknown here,
+    /// which refuses.
+    fn text_list(&self, left: &Val, items: &[Val]) -> Option<Option<Vec<Val>>> {
+        if !items.iter().any(|it| matches!(self.union_branch_dsc(it), Some(BranchDsc::Text { .. }))) {
+            // (a list of NULLs and what has no type here: as before)
+            return None;
+        }
+        Some(self.cast_text_list(left, items))
+    }
+
+    fn cast_text_list(&self, left: &Val, items: &[Val]) -> Option<Vec<Val>> {
+        let kinds: Vec<BranchDsc> = items.iter().map(|it| self.union_branch_dsc(it)).collect::<Option<_>>()?;
+        let mut all = Vec::new();
+        for (it, k) in items.iter().zip(&kinds) {
+            match k {
+                BranchDsc::Skip => {}
+                BranchDsc::Text { .. } => all.push(*k),
+                BranchDsc::Exact(..) => {
+                    let (chars, _) = self.concat_operand(it)?;
+                    all.push(BranchDsc::Text { varying: true, chars, cs: 0 });
+                }
+                _ => return None,
+            }
+        }
+        let of = match typing_of(left) {
+            Some(d) => dsc_to_branch(d)?,
+            None => self.union_branch_dsc(left).or_else(|| self.derived_dsc(left))?,
+        };
+        if matches!(of, BranchDsc::Text { .. }) {
+            all.push(of);
+        }
+        let (mut wide, mut vary, mut set) = (0, false, 0);
+        for k in &all {
+            if let BranchDsc::Text { varying, chars, cs } = k {
+                wide = wide.max(*chars);
+                vary |= *varying;
+                if *cs != 0 {
+                    if set != 0 && set != *cs {
+                        return None;
+                    }
+                    set = *cs;
+                }
+            }
+        }
+        let common = BranchDsc::Text { varying: vary, chars: wide, cs: set };
+        let to = branch_dsc_to_dsc(common)?;
+        Some(
+            items
+                .iter()
+                .zip(kinds)
+                .map(|(it, k)| if k == common { it.clone() } else { Val::Cast(to, Box::new(it.clone())) })
+                .collect(),
+        )
     }
 
     /// The descriptor a CASE / IIF / NULLIF casts its branches to, and
@@ -6649,74 +6804,11 @@ impl<'a> P<'a> {
                 let body = Bool::Cmp(CmpOp::Eql, left, items.pop()?);
                 return Some(if negated { Bool::Not(Box::new(body)) } else { body });
             }
-            let left_dsc = typing_of(&left).or_else(|| match &left {
-                Val::Field(c, n) => self.field_dsc(*c, n),
-                _ => None,
-            });
-            // A ROUTINE'S OWN SLOT, or an expression over one, on the left
-            // and text in the list (measured on 2182): a text operand casts
-            // every item - literal, slot and NULL alike - to its
-            // own set and collation, as wide as the widest of them all; any
-            // other operand leaves literals as they are
-            if left_dsc.is_none() && !matches!(left, Val::Field(..)) {
-                let kinds: Option<Vec<BranchDsc>> = items.iter().map(|it| self.branch_dsc(it)).collect();
-                if let (Some(of), Some(kinds)) = (self.concat_dsc(&left), kinds) {
-                    let texts = kinds.iter().all(|k| matches!(k, BranchDsc::Text { .. } | BranchDsc::Skip))
-                        && kinds.iter().any(|k| matches!(k, BranchDsc::Text { .. }));
-                    match of {
-                        BranchDsc::Text { varying: _, chars, cs } if texts => {
-                            let mut wide = chars;
-                            let mut vary = matches!(of, BranchDsc::Text { varying: true, .. });
-                            for (k, it) in kinds.iter().zip(&items) {
-                                if let BranchDsc::Text { varying, chars, cs: own } = k {
-                                    // a slot of another set is unmeasured
-                                    if !matches!(it, Val::Str(_)) && *own != cs {
-                                        return None;
-                                    }
-                                    wide = wide.max(*chars);
-                                    vary |= *varying;
-                                }
-                            }
-                            let to = if vary { Dsc::VaryingCs(wide, cs) } else { Dsc::TextCs(wide, cs) };
-                            let items = items
-                                .into_iter()
-                                .map(|it| Val::Cast(to, Box::new(it)))
-                                .collect();
-                            let body = Bool::InList(left, items);
-                            return Some(if negated { Bool::Not(Box::new(body)) } else { body });
-                        }
-                        BranchDsc::Exact(..) | BranchDsc::Date | BranchDsc::Time | BranchDsc::Timestamp
-                            if items.iter().all(|it| matches!(it, Val::Str(_))) =>
-                        {
-                            let body = Bool::InList(left, items);
-                            return Some(if negated { Bool::Not(Box::new(body)) } else { body });
-                        }
-                        BranchDsc::Text { .. } if kinds.iter().any(|k| matches!(k, BranchDsc::Text { .. })) => return None,
-                        _ => {}
-                    }
-                }
+            // TEXT in the list: the engine's own rule, below
+            if let Some(typed) = self.text_list(&left, &items) {
+                let body = Bool::InList(left, typed?);
+                return Some(if negated { Bool::Not(Box::new(body)) } else { body });
             }
-            // a TEXT item is cast to the LEFT's own type (measured: `S IN
-            // ('a', 'b')` casts each to varying(20) NONE, `U IN (..)` to
-            // its UTF8 type - in views and CHECKs alike); without that
-            // type the shape is unknown and refuses below
-            // (`S IN ('a', N)` casts the INTEGER column too - every
-            // non-text item takes the text operand's type; a text column
-            // item is unmeasured and refuses)
-            let items: Vec<Val> = match left_dsc {
-                Some(d @ (Dsc::Text(_) | Dsc::Varying(_) | Dsc::TextCs(..) | Dsc::VaryingCs(..))) => items
-                    .into_iter()
-                    .map(|it| match it {
-                        Val::Str(_) => Some(Val::Cast(d, Box::new(it))),
-                        Val::Field(..) => match self.branch_dsc(&it) {
-                            Some(BranchDsc::Exact(..) | BranchDsc::Approx(_)) => Some(Val::Cast(d, Box::new(it))),
-                            _ => None,
-                        },
-                        other => Some(other),
-                    })
-                    .collect::<Option<Vec<Val>>>()?,
-                _ => items,
-            };
             // temporal LITERAL items beside a temporal operand stay raw
             // (measured: `D IN (DATE '..', DATE '..')` lists two date
             // literals uncast)
@@ -7240,6 +7332,13 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         Val::TrigAction => {
             out.push(blr::INTERNAL_INFO);
             emit_val(out, &Val::Int(6));
+        }
+        Val::ColumnDefault(rel, col, update) => {
+            out.extend_from_slice(if *update { &[0xE8, 0] } else { &[0xD4] });
+            for n in [rel, col] {
+                out.push(n.len() as u8);
+                out.extend_from_slice(n.as_bytes());
+            }
         }
         Val::CurrentDate => out.push(blr::CURRENT_DATE),
         Val::CurrentTime => out.push(blr::CURRENT_TIME),
@@ -8295,6 +8394,8 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
         in_params: Vec::new(),
         ruled_params: Vec::new(),
         local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -8407,6 +8508,8 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         in_params: Vec::new(),
         ruled_params: Vec::new(),
         local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -8587,6 +8690,8 @@ pub fn compile_view_select(sql: &str) -> Option<Vec<u8>> {
         in_params: Vec::new(),
         ruled_params: Vec::new(),
         local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -9997,6 +10102,33 @@ fn engine_order_stmt(st: &mut TrigStmt) {
     }
 }
 
+/// `dsqlPassHiddenVariable`: the values read again as they are, rather than
+/// kept in a variable.
+fn held_as_is(v: &Val) -> bool {
+    matches!(
+        v,
+        Val::Int(_)
+            | Val::Int64(_)
+            | Val::Dec(..)
+            | Val::DoubleLit(_)
+            | Val::Str(_)
+            | Val::Bytes(_)
+            | Val::TemporalLit(_)
+            | Val::Null
+            | Val::InParam(_)
+            | Val::LocalVar(_)
+            | Val::Field(..)
+            | Val::Fid(..)
+            | Val::CurrentDate
+            | Val::CurrentTime
+            | Val::CurrentTimestamp
+            | Val::UserName
+            | Val::CurrentRole
+            | Val::RowCount
+            | Val::ColumnDefault(..)
+    )
+}
+
 fn val_has_subq(v: &Val) -> bool {
     count_subqs_val(v) > 0
 }
@@ -10557,6 +10689,7 @@ fn is_leaf_val(v: &Val) -> bool {
             | Val::CurrentRole
             | Val::CurrentConnection
             | Val::CurrentTransaction
+            | Val::ColumnDefault(..)
     )
 }
 
@@ -11818,17 +11951,14 @@ fn map_rec_bool_to_fids(
     })
 }
 
-/// RETURNING col INTO :var - a begin of field-to-variable
-/// assignments at the given context (probed: INSERT reads its store
-/// context, UPDATE the NEW record, DELETE the erased stream).
-fn emit_returning(out: &mut Vec<u8>, ctx: u8, ret: &[(String, u16)]) {
+/// RETURNING value INTO :var - a begin of assignments to variables
+/// (probed: INSERT reads its store context, UPDATE the NEW record, DELETE
+/// the erased stream).
+fn emit_returning(out: &mut Vec<u8>, ret: &[(Val, u16)]) {
     out.push(blr::BEGIN);
-    for (col, vi) in ret {
+    for (v, vi) in ret {
         out.push(blr::ASSIGNMENT);
-        out.push(blr::FIELD);
-        out.push(ctx);
-        out.push(col.len() as u8);
-        out.extend_from_slice(col.as_bytes());
+        emit_val(out, v);
         emit_target(out, vi);
     }
     out.push(blr::END);
@@ -12050,6 +12180,21 @@ thread_local! {
 /// D_DATE`), each with its type. Empty leaves those spellings refused.
 pub fn set_domains(domains: Vec<(String, TypeSpec)>) {
     DOMAINS.with(|d| *d.borrow_mut() = domains);
+}
+
+thread_local! {
+    static PRIMARY_KEYS: std::cell::RefCell<Vec<(String, Vec<String>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The primary key of each table the text names, in key order: what an
+/// `UPDATE OR INSERT` without MATCHING matches by. A table without one is not
+/// listed, and the statement refuses.
+pub fn set_primary_keys(keys: Vec<(String, Vec<String>)>) {
+    PRIMARY_KEYS.with(|k| *k.borrow_mut() = keys);
+}
+
+fn primary_key(table: &str) -> Option<Vec<String>> {
+    PRIMARY_KEYS.with(|k| k.borrow().iter().find(|(t, _)| t == table).map(|(_, c)| c.clone()))
 }
 
 /// The collated text columns a `TYPE OF COLUMN` may name.
@@ -12580,7 +12725,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
     // outputs above DO interleave - a different rule for a
     // different slot kind)
     // (the locals come after whatever else the variable names hold)
-    let local_names = p.local_vars.len() - locals.len();
+    let local_names = p.local_vars.len() - p.hidden.len() - locals.len();
     for (item, tok) in decl_seq.iter().zip(&decl_toks) {
         match item {
             DeclItem::Var(li) => {
@@ -12618,6 +12763,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         out.push(blr::VARIABLE);
         out.extend_from_slice(&((var_base + li) as u16).to_le_bytes());
     }
+    emit_hidden(&mut out, &p);
     // a SUBROUTINE goes without the stall when it has no outputs;
     // top-level bodies always carry it (probed)
     if !sub || n > 0 {
@@ -12740,6 +12886,16 @@ fn param_default_source(p: &mut P) -> Option<String> {
     Some(src)
 }
 
+/// `GEN_hidden_variables`: each declared, none initialised.
+fn emit_hidden(out: &mut Vec<u8>, p: &P) {
+    let first = p.local_vars.len() - p.hidden.len();
+    for (i, d) in p.hidden.iter().enumerate() {
+        out.push(blr::DECLARE);
+        out.extend_from_slice(&((first + i) as u16).to_le_bytes());
+        emit_decl(out, *d, &DeclType::default());
+    }
+}
+
 /// A function body's row send: message 1, the ONE unnamed return
 /// variable through blr_parameter2 - and NO EOF assignment, though
 /// the message declares the slot (probed)
@@ -12774,12 +12930,12 @@ enum TrigStmt {
     /// any, INSERT = blr_store2 with a second returning begin,
     /// UPDATE = blr_modify2 under a blr_singular rse, DELETE = a
     /// begin(returning-assigns, erase) under a singular rse (probed)
-    Insert(Stream, u8, Vec<(String, Val)>, Vec<(String, u16)>),
+    Insert(Stream, u8, Vec<(String, Val)>, Vec<(Val, u16)>),
     /// DELETE FROM rel [WHERE ...] - for(marks(1,4), rse), erase
-    Delete(Stream, u8, Option<Bool>, Vec<(String, u16)>),
+    Delete(Stream, u8, Option<Bool>, WriteTail, Vec<(Val, u16)>),
     /// UPDATE rel SET ... [WHERE ...] - for(marks(1,4), rse),
     /// modify(org, new, assignments)
-    Update(Stream, u8, u8, Vec<(Val, Val)>, Option<Bool>, Vec<(String, u16)>),
+    Update(Stream, u8, u8, Vec<(Val, Val)>, Option<Bool>, WriteTail, Vec<(Val, u16)>),
     /// WHILE (cond) DO stmt - blr_label N, blr_loop, begin,
     /// blr_if(cond, body, blr_leave N), end (probed)
     While(u8, Bool, Box<TrigStmt>),
@@ -12822,8 +12978,20 @@ enum TrigStmt {
         new_ctx: u8,
         org_ctx: u8,
         cols: Vec<String>,
+        /// the store's copy of the values
         vals: Vec<Val>,
-        matching: Vec<(String, usize)>,
+        /// the modify's, whose subqueries have contexts of their own
+        again: Vec<Val>,
+        /// the columns matched, in the order of `cols`: a value that is
+        /// more than a name or a literal is computed once, into a variable
+        /// ([P::hidden]) the match and the store read
+        matching: Vec<(String, usize, Option<u16>)>,
+        /// no MATCHING was written: the table's primary key, compared by
+        /// blr_eql where the clause's columns are by blr_equiv (measured)
+        by_key: bool,
+        ret: Vec<(Val, u16)>,
+        /// RETURNING once more, over the record the modify writes
+        ret_again: Vec<(Val, u16)>,
     },
     /// (FOR) SELECT - the whole probed select machinery as ONE
     /// statement inside a body
@@ -12883,13 +13051,11 @@ enum TrigStmt {
     /// FOR loop over the source rse storing one row per source row;
     /// the SOURCE stream numbers first, the target after (probed)
     InsertSel {
-        src: Stream,
-        src_ctx: u8,
+        src: Box<ForSel>,
         tgt: Stream,
         tgt_ctx: u8,
         cols: Vec<String>,
-        vals: Vec<Val>,
-        wher: Option<Bool>,
+        ret: Vec<(Val, u16)>,
     },
     /// MERGE INTO tgt USING src ON <bool>: a marks(1, 6)-stamped
     /// for-loop over a JOIN of source and target - LEFT when a NOT
@@ -12923,6 +13089,36 @@ enum TrigStmt {
     /// UPDATE ... SET ... WHERE CURRENT OF c - blr_modify from the
     /// cursor's context to a FRESH one, marks(1, 1), the assignments
     PosUpdate(u8, u8, Vec<(Val, Val)>),
+}
+
+/// `ORDER BY .. ROWS ..` of an UPDATE or a DELETE, the limits and the sort of
+/// its loop's rse.
+#[derive(Default)]
+struct WriteTail {
+    first: Option<Val>,
+    skip: Option<Val>,
+    sort: Vec<(bool, Val)>,
+}
+
+impl WriteTail {
+    fn emit_limits(&self, out: &mut Vec<u8>) {
+        for (verb, v) in [(blr::FIRST, &self.first), (blr::SKIP, &self.skip)] {
+            if let Some(v) = v {
+                out.push(verb);
+                emit_val(out, v);
+            }
+        }
+    }
+
+    fn emit_order(&self, out: &mut Vec<u8>) {
+        if !self.sort.is_empty() {
+            out.push(blr::SORT);
+            out.push(self.sort.len() as u8);
+            for (desc, key) in &self.sort {
+                emit_sort_key(out, *desc, key);
+            }
+        }
+    }
 }
 
 /// A MERGE matched-branch action: UPDATE SET (each branch claims
@@ -13281,6 +13477,331 @@ fn emit_trig_stmt(out: &mut Vec<u8>, st: &TrigStmt) {
     }
 }
 
+/// The rse a FOR SELECT, a singular select or an INSERT's source runs over.
+fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
+    out.push(blr::RSE);
+    // a flat comma list counts every stream; a JOIN chain is one - and
+    // a window (or an aggregate) is ONE stream whatever its source
+    // holds (measured: `.. FROM T, SRC` beside a window is `rse 1
+    // window (rse 2 ..)`)
+    out.push(if f.aggregate || !f.windows.is_empty() { 1 } else { rse_stream_count(&f.joins) });
+    if let Some(rc) = &f.recurse {
+        if f.aggregate {
+            // the aggregate node stands as the outer rse's
+            // stream, over an inner rse whose stream is the
+            // tower - or the join scaffolding over it (slice
+            // 50 measured G1, slice 51 J12/J34)
+            out.push(blr::AGGREGATE);
+            out.push(f.agg_ctx);
+            out.push(blr::RSE);
+            out.push(rse_stream_count(&f.joins));
+        }
+        if f.joins.is_empty() {
+            emit_rec_tower(out, rc);
+        } else {
+            emit_rec_join_streams(out, rc, &f.stream, f.ctx, &f.joins);
+        }
+        if f.aggregate {
+            // the WHERE lives in the aggregate's inner rse,
+            // after the tower; then GROUP_BY in clause order,
+            // the MAP in select-list order, FIRST / SKIP,
+            // HAVING - the shared sort follows (slice 50,
+            // measured G1/G5/G9/G24)
+            if let Some(b) = &f.boolean {
+                out.push(blr::BOOLEAN);
+                emit_bool(out, b);
+            }
+            out.push(blr::END);
+            out.push(blr::GROUP_BY);
+            out.push(f.group_keys.len() as u8);
+            for k in &f.group_keys {
+                emit_val(out, k);
+            }
+            out.push(blr::MAP);
+            out.extend_from_slice(&(f.map.len() as u16).to_le_bytes());
+            emit_map_entries(out, &f.map);
+            if let Some(v) = &f.first {
+                out.push(blr::FIRST);
+                emit_val(out, v);
+            }
+            if let Some(v) = &f.skip {
+                out.push(blr::SKIP);
+                emit_val(out, v);
+            }
+            if let Some(h) = &f.having {
+                out.push(blr::BOOLEAN);
+                emit_bool(out, h);
+            }
+        } else {
+            // the OUTER select's FIRST / SKIP / WHERE ride the
+            // outer rse after the tower, before the shared sort
+            // (slice 49, measured order: FIRST, SKIP, boolean,
+            // SORT, PROJECT)
+            if let Some(v) = &f.first {
+                out.push(blr::FIRST);
+                emit_val(out, v);
+            }
+            if let Some(v) = &f.skip {
+                out.push(blr::SKIP);
+                emit_val(out, v);
+            }
+            if let Some(b) = &f.boolean {
+                out.push(blr::BOOLEAN);
+                emit_bool(out, b);
+            }
+        }
+    } else if f.aggregate && f.windows.is_empty() {
+        out.push(blr::AGGREGATE);
+        out.push(f.agg_ctx);
+        out.push(blr::RSE);
+        out.push(rse_stream_count(&f.joins));
+        // the inner rse holds the JOIN chain when one exists,
+        // its WHERE inside either way (probed)
+        emit_join_chain(out, &f.stream, f.ctx, &f.joins);
+        if let Some(b) = &f.boolean {
+            out.push(blr::BOOLEAN);
+            emit_bool(out, b);
+        }
+        out.push(blr::END);
+        out.push(blr::GROUP_BY);
+        out.push(f.group_keys.len() as u8);
+        for k in &f.group_keys {
+            emit_val(out, k);
+        }
+        out.push(blr::MAP);
+        out.extend_from_slice(&(f.map.len() as u16).to_le_bytes());
+        emit_map_entries(out, &f.map);
+        if let Some(v) = &f.first {
+            out.push(blr::FIRST);
+            emit_val(out, v);
+        }
+        if let Some(v) = &f.skip {
+            out.push(blr::SKIP);
+            emit_val(out, v);
+        }
+        if let Some(h) = &f.having {
+            out.push(blr::BOOLEAN);
+            emit_bool(out, h);
+        }
+    } else if let Some(u) = &f.union_ {
+        // blr_union at the FIRST slot: count, per branch its
+        // rse (the branch's FIRST / SKIP, then WHERE, then a
+        // DISTINCT branch's project over its RAW items,
+        // inside) and map; a DISTINCT union appends
+        // blr_project over the fids; the shared rse END below
+        // closes it (probed)
+        out.push(blr::UNION);
+        out.push(u.ctx);
+        out.push(u.branches.len() as u8);
+        for (st, bctx, bwher, cols, bfirst, bskip, bproj) in &u.branches {
+            out.push(blr::RSE);
+            out.push(1);
+            emit_stream(out, st, *bctx);
+            if let Some(v) = bfirst {
+                out.push(blr::FIRST);
+                emit_val(out, v);
+            }
+            if let Some(v) = bskip {
+                out.push(blr::SKIP);
+                emit_val(out, v);
+            }
+            if let Some(b) = bwher {
+                out.push(blr::BOOLEAN);
+                emit_bool(out, b);
+            }
+            if let Some(raw) = bproj {
+                out.push(blr::PROJECT);
+                out.push(raw.len() as u8);
+                for v in raw {
+                    emit_val(out, v);
+                }
+            }
+            out.push(blr::END);
+            out.push(blr::MAP);
+            out.extend_from_slice(
+                &(cols.len() as u16).to_le_bytes(),
+            );
+            for (fi, c) in cols.iter().enumerate() {
+                out.extend_from_slice(
+                    &(fi as u16).to_le_bytes(),
+                );
+                emit_val(out, c);
+            }
+        }
+        // a trailing ROWS / OFFSET / FETCH is the statement's: after
+        // the union, before its sort (measured); the DISTINCT
+        // union's project follows the sort, below
+        if let Some(v) = &f.first {
+            out.push(blr::FIRST);
+            emit_val(out, v);
+        }
+        if let Some(v) = &f.skip {
+            out.push(blr::SKIP);
+            emit_val(out, v);
+        }
+    } else if !f.windows.is_empty() {
+        // blr_window wraps the inner rse (its WHERE inside);
+        // then the count and each window: blr_partition_by,
+        // context, partition keys as source fields then
+        // REMAPPED to the window's own map slots, the sort,
+        // the map; the shared rse END below closes it all
+        out.push(blr::WINDOW);
+        out.push(blr::RSE);
+        // over a JOIN the window's source is the joined rse itself -
+        // the chain with its ON, or a comma list's streams - the WHERE
+        // inside, the windows numbered after every join stream
+        // (measured)
+        out.push(if f.aggregate { 1 } else { rse_stream_count(&f.joins) });
+        if f.aggregate {
+            // the aggregate node stands as the window's stream, its
+            // HAVING after its map (measured)
+            out.push(blr::AGGREGATE);
+            out.push(f.agg_ctx);
+            out.push(blr::RSE);
+            out.push(rse_stream_count(&f.joins));
+            emit_join_chain(out, &f.stream, f.ctx, &f.joins);
+            if let Some(b) = &f.boolean {
+                out.push(blr::BOOLEAN);
+                emit_bool(out, b);
+            }
+            out.push(blr::END);
+            out.push(blr::GROUP_BY);
+            out.push(f.group_keys.len() as u8);
+            for k in &f.group_keys {
+                emit_val(out, k);
+            }
+            out.push(blr::MAP);
+            out.extend_from_slice(&(f.map.len() as u16).to_le_bytes());
+            emit_map_entries(out, &f.map);
+            if let Some(h) = &f.having {
+                out.push(blr::BOOLEAN);
+                emit_bool(out, h);
+            }
+        } else {
+            emit_join_chain(out, &f.stream, f.ctx, &f.joins);
+            if let Some(b) = &f.boolean {
+                out.push(blr::BOOLEAN);
+                emit_bool(out, b);
+            }
+        }
+        out.push(blr::END);
+        emit_window_list(out, &f.windows);
+        // FIRST / SKIP ride the outer rse after the window list,
+        // before the sort (measured)
+        if let Some(v) = &f.first {
+            out.push(blr::FIRST);
+            emit_val(out, v);
+        }
+        if let Some(v) = &f.skip {
+            out.push(blr::SKIP);
+            emit_val(out, v);
+        }
+    } else if let Some(cn) = &f.cursor {
+        // AS CURSOR: the name rides the relation2 alias
+        // exactly like a DECLAREd cursor's - relation3 with
+        // the same alias string inside a subroutine (probed)
+        if f.stream.sub || is_system_relation(&f.stream.name) {
+            emit_relation3(out, &f.stream.name);
+        } else {
+            out.push(blr::RELATION2);
+            out.push(f.stream.name.len() as u8);
+            out.extend_from_slice(f.stream.name.as_bytes());
+        }
+        // with a table alias the cursor name pairs with IT -
+        // the DECLARE CURSOR law (probed)
+        let alias = match &f.stream.alias {
+            Some(a) => format!("\"{}\" \"{}\"", cn, a),
+            None => {
+                format!("\"{}\" \"{}\".\"{}\"", cn, relation_schema(&f.stream.name), f.stream.name)
+            }
+        };
+        out.push(alias.len() as u8);
+        out.extend_from_slice(alias.as_bytes());
+        out.push(f.ctx);
+        if f.lock {
+            out.push(blr::WRITELOCK);
+        }
+        if let Some(b) = &f.boolean {
+            out.push(blr::BOOLEAN);
+            emit_bool(out, b);
+        }
+    } else if !f.joins.is_empty() {
+        // the view's left-nested chain at body numbering:
+        // n join heads, the first stream, then per join its
+        // stream, the type (absent for INNER), the ON - or the
+        // flat comma list
+        emit_join_chain(out, &f.stream, f.ctx, &f.joins);
+        if let Some(b) = &f.boolean {
+            out.push(blr::BOOLEAN);
+            emit_bool(out, b);
+        }
+    } else {
+        emit_stream(out, &f.stream, f.ctx);
+        if f.lock {
+            out.push(blr::WRITELOCK);
+        }
+        if let Some(v) = &f.first {
+            out.push(blr::FIRST);
+            emit_val(out, v);
+        }
+        if let Some(v) = &f.skip {
+            out.push(blr::SKIP);
+            emit_val(out, v);
+        }
+        if let Some(b) = &f.boolean {
+            out.push(blr::BOOLEAN);
+            emit_bool(out, b);
+        }
+    }
+    if !f.sort.is_empty() {
+        out.push(blr::SORT);
+        out.push(f.sort.len() as u8);
+        for (desc, key) in &f.sort {
+            emit_sort_key(out, *desc, key);
+        }
+    }
+    if let Some(u) = f.union_.as_ref().filter(|u| !u.all) {
+        // a DISTINCT union: blr_project over its fids, after the
+        // statement's sort (measured)
+        out.push(blr::PROJECT);
+        out.push(u.branches[0].3.len() as u8);
+        for i in 0..u.branches[0].3.len() {
+            emit_val(out, &Val::Fid(u.ctx, i as u16));
+        }
+    }
+    if f.distinct {
+        // blr_project over the select columns, after the
+        // boolean (probed at body numbering)
+        out.push(blr::PROJECT);
+        out.push(f.col_vals.len() as u8);
+        for v in &f.col_vals {
+            emit_val(out, v);
+        }
+    }
+    if let Some(pk) = &f.plan {
+        out.push(blr::PLAN);
+        out.push(blr::RETRIEVE);
+        emit_stream(out, &f.stream, f.ctx);
+        match pk {
+            PlanKind::Natural => out.push(blr::SEQUENTIAL),
+            PlanKind::Index(names) => {
+                out.push(blr::INDICES);
+                out.push(names.len() as u8);
+                for n in names {
+                    out.push(n.len() as u8);
+                    out.extend_from_slice(n.as_bytes());
+                }
+            }
+            PlanKind::Order(name) => {
+                out.push(0x8F); // blr_navigational
+                out.push(name.len() as u8);
+                out.extend_from_slice(name.as_bytes());
+            }
+        }
+    }
+    out.push(blr::END);
+}
+
 fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
     match st {
         TrigStmt::At(..) => emit_trig_stmt(out, st),
@@ -13337,10 +13858,10 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             }
             out.push(blr::END);
             if !ret.is_empty() {
-                emit_returning(out, *ctx, ret);
+                emit_returning(out, ret);
             }
         }
-        TrigStmt::Delete(rel, ctx, wher, ret) => {
+        TrigStmt::Delete(rel, ctx, wher, tail, ret) => {
             out.push(blr::FOR);
             out.push(blr::MARKS);
             out.push(1);
@@ -13352,10 +13873,12 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             out.push(blr::RSE);
             out.push(1);
             emit_stream(out, rel, *ctx);
+            tail.emit_limits(out);
             if let Some(b) = wher {
                 out.push(blr::BOOLEAN);
                 emit_bool(out, b);
             }
+            tail.emit_order(out);
             out.push(blr::END);
             if ret.is_empty() {
                 out.push(blr::ERASE);
@@ -13364,7 +13887,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 // DELETE's returning goes FIRST, in a begin wrapping
                 // both it and the plain erase - no erase2 (probed)
                 out.push(blr::BEGIN);
-                emit_returning(out, *ctx, ret);
+                emit_returning(out, ret);
                 out.push(blr::ERASE);
                 out.push(*ctx);
                 out.push(blr::END);
@@ -13697,31 +14220,19 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             }
             out.push(blr::END);
         }
-        TrigStmt::InsertSel {
-            src,
-            src_ctx,
-            tgt,
-            tgt_ctx,
-            cols,
-            vals,
-            wher,
-        } => {
+        TrigStmt::InsertSel { src, tgt, tgt_ctx, cols, ret } => {
             out.push(blr::FOR);
             out.push(blr::MARKS);
             out.push(1);
             out.push(4);
-            out.push(blr::RSE);
-            out.push(1);
-            emit_stream(out, src, *src_ctx);
-            if let Some(b) = wher {
-                out.push(blr::BOOLEAN);
-                emit_bool(out, b);
+            if !ret.is_empty() {
+                out.push(blr::SINGULAR);
             }
-            out.push(blr::END);
-            out.push(blr::STORE);
+            emit_for_rse(out, src);
+            out.push(if ret.is_empty() { blr::STORE } else { blr::STORE2 });
             emit_stream(out, tgt, *tgt_ctx);
             out.push(blr::BEGIN);
-            for (c, v) in cols.iter().zip(vals) {
+            for (c, v) in cols.iter().zip(&src.col_vals) {
                 out.push(blr::ASSIGNMENT);
                 emit_val(out, v);
                 out.push(blr::FIELD);
@@ -13730,6 +14241,9 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 out.extend_from_slice(c.as_bytes());
             }
             out.push(blr::END);
+            if !ret.is_empty() {
+                emit_returning(out, ret);
+            }
         }
         TrigStmt::Merge {
             src,
@@ -13932,13 +14446,40 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             org_ctx,
             cols,
             vals,
+            again,
             matching,
+            by_key,
+            ret,
+            ret_again,
         } => {
+            let assign = |out: &mut Vec<u8>, ctx: u8, vals: &mut dyn Iterator<Item = Val>| {
+                out.push(blr::BEGIN);
+                for (c, v) in cols.iter().zip(vals) {
+                    out.push(blr::ASSIGNMENT);
+                    emit_val(out, &v);
+                    out.push(blr::FIELD);
+                    out.push(ctx);
+                    out.push(c.len() as u8);
+                    out.extend_from_slice(c.as_bytes());
+                }
+                out.push(blr::END);
+            };
+            let held = |i: usize| matching.iter().find(|m| m.1 == i).and_then(|m| m.2).map(Val::LocalVar);
             out.push(blr::BEGIN);
+            for (_, i, var) in matching {
+                if let Some(var) = var {
+                    out.push(blr::ASSIGNMENT);
+                    emit_val(out, &vals[*i]);
+                    emit_val(out, &Val::LocalVar(*var));
+                }
+            }
             out.push(blr::FOR);
             out.push(blr::MARKS);
             out.push(1);
             out.push(4);
+            if !ret.is_empty() {
+                out.push(blr::SINGULAR);
+            }
             out.push(blr::RSE);
             out.push(1);
             emit_stream(out, rel, *org_ctx);
@@ -13948,46 +14489,33 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             for _ in 1..matching.len() {
                 out.push(blr::AND);
             }
-            for (mi, (mcol, midx)) in matching.iter().enumerate() {
-                out.push(blr::EQUIV);
+            for (mcol, i, _) in matching {
+                out.push(if *by_key { blr::EQL } else { blr::EQUIV });
                 out.push(blr::FIELD);
                 out.push(*org_ctx);
                 out.push(mcol.len() as u8);
                 out.extend_from_slice(mcol.as_bytes());
-                emit_val(out, &vals[*midx]);
-                let _ = mi;
+                emit_val(out, held(*i).as_ref().unwrap_or(&vals[*i]));
             }
             out.push(blr::END);
-            out.push(blr::MODIFY);
+            out.push(if ret.is_empty() { blr::MODIFY } else { blr::MODIFY2 });
             out.push(*org_ctx);
             out.push(*new_ctx);
-            out.push(blr::BEGIN);
-            for (c, v) in cols.iter().zip(vals) {
-                out.push(blr::ASSIGNMENT);
-                emit_val(out, v);
-                out.push(blr::FIELD);
-                out.push(*new_ctx);
-                out.push(c.len() as u8);
-                out.extend_from_slice(c.as_bytes());
+            assign(out, *new_ctx, &mut again.iter().cloned());
+            if !ret.is_empty() {
+                emit_returning(out, ret_again);
             }
-            out.push(blr::END);
             out.push(blr::IF);
             out.push(blr::EQL);
             out.push(blr::INTERNAL_INFO);
             emit_val(out, &Val::Int(5));
             emit_val(out, &Val::Int(0));
-            out.push(blr::STORE);
+            out.push(if ret.is_empty() { blr::STORE } else { blr::STORE2 });
             emit_stream(out, rel, *store_ctx);
-            out.push(blr::BEGIN);
-            for (c, v) in cols.iter().zip(vals) {
-                out.push(blr::ASSIGNMENT);
-                emit_val(out, v);
-                out.push(blr::FIELD);
-                out.push(*store_ctx);
-                out.push(c.len() as u8);
-                out.extend_from_slice(c.as_bytes());
+            assign(out, *store_ctx, &mut vals.iter().enumerate().map(|(i, v)| held(i).unwrap_or_else(|| v.clone())));
+            if !ret.is_empty() {
+                emit_returning(out, ret);
             }
-            out.push(blr::END);
             out.push(blr::END); // the if's missing else
             out.push(blr::END); // closes the wrapping begin
         }
@@ -14007,327 +14535,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                     out.push(blr::SINGULAR);
                 }
             }
-            out.push(blr::RSE);
-            // a flat comma list counts every stream; a JOIN chain is one - and
-            // a window (or an aggregate) is ONE stream whatever its source
-            // holds (measured: `.. FROM T, SRC` beside a window is `rse 1
-            // window (rse 2 ..)`)
-            out.push(if f.aggregate || !f.windows.is_empty() { 1 } else { rse_stream_count(&f.joins) });
-            if let Some(rc) = &f.recurse {
-                if f.aggregate {
-                    // the aggregate node stands as the outer rse's
-                    // stream, over an inner rse whose stream is the
-                    // tower - or the join scaffolding over it (slice
-                    // 50 measured G1, slice 51 J12/J34)
-                    out.push(blr::AGGREGATE);
-                    out.push(f.agg_ctx);
-                    out.push(blr::RSE);
-                    out.push(rse_stream_count(&f.joins));
-                }
-                if f.joins.is_empty() {
-                    emit_rec_tower(out, rc);
-                } else {
-                    emit_rec_join_streams(out, rc, &f.stream, f.ctx, &f.joins);
-                }
-                if f.aggregate {
-                    // the WHERE lives in the aggregate's inner rse,
-                    // after the tower; then GROUP_BY in clause order,
-                    // the MAP in select-list order, FIRST / SKIP,
-                    // HAVING - the shared sort follows (slice 50,
-                    // measured G1/G5/G9/G24)
-                    if let Some(b) = &f.boolean {
-                        out.push(blr::BOOLEAN);
-                        emit_bool(out, b);
-                    }
-                    out.push(blr::END);
-                    out.push(blr::GROUP_BY);
-                    out.push(f.group_keys.len() as u8);
-                    for k in &f.group_keys {
-                        emit_val(out, k);
-                    }
-                    out.push(blr::MAP);
-                    out.extend_from_slice(&(f.map.len() as u16).to_le_bytes());
-                    emit_map_entries(out, &f.map);
-                    if let Some(v) = &f.first {
-                        out.push(blr::FIRST);
-                        emit_val(out, v);
-                    }
-                    if let Some(v) = &f.skip {
-                        out.push(blr::SKIP);
-                        emit_val(out, v);
-                    }
-                    if let Some(h) = &f.having {
-                        out.push(blr::BOOLEAN);
-                        emit_bool(out, h);
-                    }
-                } else {
-                    // the OUTER select's FIRST / SKIP / WHERE ride the
-                    // outer rse after the tower, before the shared sort
-                    // (slice 49, measured order: FIRST, SKIP, boolean,
-                    // SORT, PROJECT)
-                    if let Some(v) = &f.first {
-                        out.push(blr::FIRST);
-                        emit_val(out, v);
-                    }
-                    if let Some(v) = &f.skip {
-                        out.push(blr::SKIP);
-                        emit_val(out, v);
-                    }
-                    if let Some(b) = &f.boolean {
-                        out.push(blr::BOOLEAN);
-                        emit_bool(out, b);
-                    }
-                }
-            } else if f.aggregate && f.windows.is_empty() {
-                out.push(blr::AGGREGATE);
-                out.push(f.agg_ctx);
-                out.push(blr::RSE);
-                out.push(rse_stream_count(&f.joins));
-                // the inner rse holds the JOIN chain when one exists,
-                // its WHERE inside either way (probed)
-                emit_join_chain(out, &f.stream, f.ctx, &f.joins);
-                if let Some(b) = &f.boolean {
-                    out.push(blr::BOOLEAN);
-                    emit_bool(out, b);
-                }
-                out.push(blr::END);
-                out.push(blr::GROUP_BY);
-                out.push(f.group_keys.len() as u8);
-                for k in &f.group_keys {
-                    emit_val(out, k);
-                }
-                out.push(blr::MAP);
-                out.extend_from_slice(&(f.map.len() as u16).to_le_bytes());
-                emit_map_entries(out, &f.map);
-                if let Some(v) = &f.first {
-                    out.push(blr::FIRST);
-                    emit_val(out, v);
-                }
-                if let Some(v) = &f.skip {
-                    out.push(blr::SKIP);
-                    emit_val(out, v);
-                }
-                if let Some(h) = &f.having {
-                    out.push(blr::BOOLEAN);
-                    emit_bool(out, h);
-                }
-            } else if let Some(u) = &f.union_ {
-                // blr_union at the FIRST slot: count, per branch its
-                // rse (the branch's FIRST / SKIP, then WHERE, then a
-                // DISTINCT branch's project over its RAW items,
-                // inside) and map; a DISTINCT union appends
-                // blr_project over the fids; the shared rse END below
-                // closes it (probed)
-                out.push(blr::UNION);
-                out.push(u.ctx);
-                out.push(u.branches.len() as u8);
-                for (st, bctx, bwher, cols, bfirst, bskip, bproj) in &u.branches {
-                    out.push(blr::RSE);
-                    out.push(1);
-                    emit_stream(out, st, *bctx);
-                    if let Some(v) = bfirst {
-                        out.push(blr::FIRST);
-                        emit_val(out, v);
-                    }
-                    if let Some(v) = bskip {
-                        out.push(blr::SKIP);
-                        emit_val(out, v);
-                    }
-                    if let Some(b) = bwher {
-                        out.push(blr::BOOLEAN);
-                        emit_bool(out, b);
-                    }
-                    if let Some(raw) = bproj {
-                        out.push(blr::PROJECT);
-                        out.push(raw.len() as u8);
-                        for v in raw {
-                            emit_val(out, v);
-                        }
-                    }
-                    out.push(blr::END);
-                    out.push(blr::MAP);
-                    out.extend_from_slice(
-                        &(cols.len() as u16).to_le_bytes(),
-                    );
-                    for (fi, c) in cols.iter().enumerate() {
-                        out.extend_from_slice(
-                            &(fi as u16).to_le_bytes(),
-                        );
-                        emit_val(out, c);
-                    }
-                }
-                // a trailing ROWS / OFFSET / FETCH is the statement's: after
-                // the union, before its sort (measured); the DISTINCT
-                // union's project follows the sort, below
-                if let Some(v) = &f.first {
-                    out.push(blr::FIRST);
-                    emit_val(out, v);
-                }
-                if let Some(v) = &f.skip {
-                    out.push(blr::SKIP);
-                    emit_val(out, v);
-                }
-            } else if !f.windows.is_empty() {
-                // blr_window wraps the inner rse (its WHERE inside);
-                // then the count and each window: blr_partition_by,
-                // context, partition keys as source fields then
-                // REMAPPED to the window's own map slots, the sort,
-                // the map; the shared rse END below closes it all
-                out.push(blr::WINDOW);
-                out.push(blr::RSE);
-                // over a JOIN the window's source is the joined rse itself -
-                // the chain with its ON, or a comma list's streams - the WHERE
-                // inside, the windows numbered after every join stream
-                // (measured)
-                out.push(if f.aggregate { 1 } else { rse_stream_count(&f.joins) });
-                if f.aggregate {
-                    // the aggregate node stands as the window's stream, its
-                    // HAVING after its map (measured)
-                    out.push(blr::AGGREGATE);
-                    out.push(f.agg_ctx);
-                    out.push(blr::RSE);
-                    out.push(rse_stream_count(&f.joins));
-                    emit_join_chain(out, &f.stream, f.ctx, &f.joins);
-                    if let Some(b) = &f.boolean {
-                        out.push(blr::BOOLEAN);
-                        emit_bool(out, b);
-                    }
-                    out.push(blr::END);
-                    out.push(blr::GROUP_BY);
-                    out.push(f.group_keys.len() as u8);
-                    for k in &f.group_keys {
-                        emit_val(out, k);
-                    }
-                    out.push(blr::MAP);
-                    out.extend_from_slice(&(f.map.len() as u16).to_le_bytes());
-                    emit_map_entries(out, &f.map);
-                    if let Some(h) = &f.having {
-                        out.push(blr::BOOLEAN);
-                        emit_bool(out, h);
-                    }
-                } else {
-                    emit_join_chain(out, &f.stream, f.ctx, &f.joins);
-                    if let Some(b) = &f.boolean {
-                        out.push(blr::BOOLEAN);
-                        emit_bool(out, b);
-                    }
-                }
-                out.push(blr::END);
-                emit_window_list(out, &f.windows);
-                // FIRST / SKIP ride the outer rse after the window list,
-                // before the sort (measured)
-                if let Some(v) = &f.first {
-                    out.push(blr::FIRST);
-                    emit_val(out, v);
-                }
-                if let Some(v) = &f.skip {
-                    out.push(blr::SKIP);
-                    emit_val(out, v);
-                }
-            } else if let Some(cn) = &f.cursor {
-                // AS CURSOR: the name rides the relation2 alias
-                // exactly like a DECLAREd cursor's - relation3 with
-                // the same alias string inside a subroutine (probed)
-                if f.stream.sub || is_system_relation(&f.stream.name) {
-                    emit_relation3(out, &f.stream.name);
-                } else {
-                    out.push(blr::RELATION2);
-                    out.push(f.stream.name.len() as u8);
-                    out.extend_from_slice(f.stream.name.as_bytes());
-                }
-                // with a table alias the cursor name pairs with IT -
-                // the DECLARE CURSOR law (probed)
-                let alias = match &f.stream.alias {
-                    Some(a) => format!("\"{}\" \"{}\"", cn, a),
-                    None => {
-                        format!("\"{}\" \"{}\".\"{}\"", cn, relation_schema(&f.stream.name), f.stream.name)
-                    }
-                };
-                out.push(alias.len() as u8);
-                out.extend_from_slice(alias.as_bytes());
-                out.push(f.ctx);
-                if f.lock {
-                    out.push(blr::WRITELOCK);
-                }
-                if let Some(b) = &f.boolean {
-                    out.push(blr::BOOLEAN);
-                    emit_bool(out, b);
-                }
-            } else if !f.joins.is_empty() {
-                // the view's left-nested chain at body numbering:
-                // n join heads, the first stream, then per join its
-                // stream, the type (absent for INNER), the ON - or the
-                // flat comma list
-                emit_join_chain(out, &f.stream, f.ctx, &f.joins);
-                if let Some(b) = &f.boolean {
-                    out.push(blr::BOOLEAN);
-                    emit_bool(out, b);
-                }
-            } else {
-                emit_stream(out, &f.stream, f.ctx);
-                if f.lock {
-                    out.push(blr::WRITELOCK);
-                }
-                if let Some(v) = &f.first {
-                    out.push(blr::FIRST);
-                    emit_val(out, v);
-                }
-                if let Some(v) = &f.skip {
-                    out.push(blr::SKIP);
-                    emit_val(out, v);
-                }
-                if let Some(b) = &f.boolean {
-                    out.push(blr::BOOLEAN);
-                    emit_bool(out, b);
-                }
-            }
-            if !f.sort.is_empty() {
-                out.push(blr::SORT);
-                out.push(f.sort.len() as u8);
-                for (desc, key) in &f.sort {
-                    emit_sort_key(out, *desc, key);
-                }
-            }
-            if let Some(u) = f.union_.as_ref().filter(|u| !u.all) {
-                // a DISTINCT union: blr_project over its fids, after the
-                // statement's sort (measured)
-                out.push(blr::PROJECT);
-                out.push(u.branches[0].3.len() as u8);
-                for i in 0..u.branches[0].3.len() {
-                    emit_val(out, &Val::Fid(u.ctx, i as u16));
-                }
-            }
-            if f.distinct {
-                // blr_project over the select columns, after the
-                // boolean (probed at body numbering)
-                out.push(blr::PROJECT);
-                out.push(f.col_vals.len() as u8);
-                for v in &f.col_vals {
-                    emit_val(out, v);
-                }
-            }
-            if let Some(pk) = &f.plan {
-                out.push(blr::PLAN);
-                out.push(blr::RETRIEVE);
-                emit_stream(out, &f.stream, f.ctx);
-                match pk {
-                    PlanKind::Natural => out.push(blr::SEQUENTIAL),
-                    PlanKind::Index(names) => {
-                        out.push(blr::INDICES);
-                        out.push(names.len() as u8);
-                        for n in names {
-                            out.push(n.len() as u8);
-                            out.extend_from_slice(n.as_bytes());
-                        }
-                    }
-                    PlanKind::Order(name) => {
-                        out.push(0x8F); // blr_navigational
-                        out.push(name.len() as u8);
-                        out.extend_from_slice(name.as_bytes());
-                    }
-                }
-            }
-            out.push(blr::END);
+            emit_for_rse(out, f);
             out.push(blr::BEGIN);
             // an INTO-less AS CURSOR loop has no assignments at all
             for (v, vi) in f.col_vals.iter().zip(&f.into) {
@@ -14382,7 +14590,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             out.push(*label);
             out.push(blr::END);
         }
-        TrigStmt::Update(rel, org, new, sets, wher, ret) => {
+        TrigStmt::Update(rel, org, new, sets, wher, tail, ret) => {
             out.push(blr::FOR);
             out.push(blr::MARKS);
             out.push(1);
@@ -14394,10 +14602,12 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             out.push(blr::RSE);
             out.push(1);
             emit_stream(out, rel, *org);
+            tail.emit_limits(out);
             if let Some(b) = wher {
                 out.push(blr::BOOLEAN);
                 emit_bool(out, b);
             }
+            tail.emit_order(out);
             out.push(blr::END);
             out.push(if ret.is_empty() {
                 blr::MODIFY
@@ -14415,7 +14625,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             out.push(blr::END);
             if !ret.is_empty() {
                 // UPDATE's returning reads the NEW record (probed)
-                emit_returning(out, *new, ret);
+                emit_returning(out, ret);
             }
         }
     }
@@ -14565,6 +14775,7 @@ impl<'a> P<'a> {
     /// GROUP BY/HAVING, ORDER BY, INTO variables, and for the FOR
     /// form a DO statement (its label numbers with the WHILEs).
     fn select_stmt(&mut self, is_for: bool) -> Option<TrigStmt> {
+        let insert_src = std::mem::take(&mut self.insert_src);
         let mut first: Option<Val> = None;
         let mut skip: Option<Val> = None;
         // (also set by the OFFSET/FETCH spelling after the sort)
@@ -15481,7 +15692,7 @@ impl<'a> P<'a> {
         }
         // windows beside aggregates, joins, FIRST/SKIP or in the
         // singular form: unprobed
-        if has_wins && !is_for {
+        if has_wins && !is_for && !insert_src {
             return None;
         }
         // windows over an aggregate: only the GROUP BY form is measured
@@ -16146,7 +16357,7 @@ impl<'a> P<'a> {
         // variable space (outputs first); with AS CURSOR the INTO
         // clause is OPTIONAL (probed both ways)
         let mut into: Vec<u16> = Vec::new();
-        if self.kw("INTO") {
+        if !insert_src && self.kw("INTO") {
             loop {
                 // the colon is OPTIONAL on a target variable: `INTO N`, `FETCH C INTO N`,
                 // `RETURNING_VALUES N` are the engine's too (measured on 2196)
@@ -16207,7 +16418,7 @@ impl<'a> P<'a> {
         } else {
             None
         };
-        if cursor.is_none() && into.is_empty() {
+        if cursor.is_none() && into.is_empty() && !insert_src {
             return None;
         }
         // AS CURSOR: subquery streams in the WHERE inherit the
@@ -16245,10 +16456,14 @@ impl<'a> P<'a> {
             if cursor.is_some() {
                 return None; // AS CURSOR on the singular form
             }
-            if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
-                return None;
+            // (an INSERT's RETURNING follows its source)
+            let returning = insert_src && matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "RETURNING");
+            if !returning {
+                if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
+                    return None;
+                }
+                self.i += 1;
             }
-            self.i += 1;
             (None, None)
         };
         let mut map = std::mem::take(&mut self.agg_map);
@@ -16265,7 +16480,7 @@ impl<'a> P<'a> {
             return None;
         }
         // DISTINCT in the singular form: unprobed
-        if distinct && !is_for {
+        if distinct && !is_for && !insert_src {
             return None;
         }
         // DISTINCT beside the structured shapes: unprobed
@@ -16716,29 +16931,102 @@ impl<'a> P<'a> {
         Some((ds, user, pwd, role, tra))
     }
 
-    /// An optional RETURNING col [, ...] INTO :v [, ...] tail on a
-    /// DML statement - plain unqualified columns into locals; an
-    /// absent clause answers the empty list.
-    fn returning_into(&mut self) -> Option<Vec<(String, u16)>> {
+    fn returning_values(&mut self) -> Option<Vec<Val>> {
+        let mut cols = Vec::new();
+        loop {
+            let v = self.val()?;
+            if val_has_subq(&v) {
+                return None;
+            }
+            cols.push(v);
+            if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
+                return Some(cols);
+            }
+            self.i += 1;
+        }
+    }
+
+    /// `ORDER BY .. ROWS ..` on an UPDATE or a DELETE: which records of the
+    /// loop are written, and in what order.
+    fn write_tail(&mut self) -> Option<WriteTail> {
+        let mut tail = WriteTail::default();
+        if self.kw("ORDER") {
+            if !self.kw("BY") {
+                return None;
+            }
+            loop {
+                let key = self.val()?;
+                // (a position has no list to count in)
+                if val_has_subq(&key) || matches!(key, Val::Int(_) | Val::Int64(_)) {
+                    return None;
+                }
+                let desc = self.kw("DESC") || self.kw("DESCENDING");
+                if !desc && !self.kw("ASC") {
+                    self.kw("ASCENDING");
+                }
+                tail.sort.push((desc, self.nulls_placement(key)?));
+                if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
+                    break;
+                }
+                self.i += 1;
+            }
+        }
+        if self.kw("ROWS") {
+            let mut count = || match self.t.get(self.i) {
+                Some(Tok::Int(n)) => {
+                    self.i += 1;
+                    Some(Box::new(Val::Int(i32::try_from(*n).ok()?)))
+                }
+                _ => None,
+            };
+            let m = count()?;
+            if self.kw("TO") {
+                let Some(Tok::Int(n)) = self.t.get(self.i) else { return None };
+                let n = Box::new(Val::Int(i32::try_from(*n).ok()?));
+                self.i += 1;
+                let one = || Box::new(Val::Int(1));
+                tail.first = Some(Val::Add(Box::new(Val::Sub(n, m.clone())), one()));
+                tail.skip = Some(Val::Sub(m, one()));
+            } else {
+                tail.first = Some(*m);
+            }
+        }
+        Some(tail)
+    }
+
+    /// `DEFAULT` standing for a value of its own.
+    fn default_word(&mut self) -> bool {
+        let alone = match self.t.get(self.i + 1) {
+            Some(Tok::Comma | Tok::RParen | Tok::Semi) => true,
+            Some(Tok::Ident(w)) => matches!(w.as_str(), "WHERE" | "ORDER" | "ROWS" | "RETURNING"),
+            _ => false,
+        };
+        alone && self.kw("DEFAULT")
+    }
+
+    /// An optional RETURNING value [, ...] INTO :v [, ...] tail on a DML
+    /// statement, the values read over `new`, the stream the record written
+    /// is; an UPDATE's may name `NEW.X` and `OLD.X`, the latter of `old`
+    /// (measured: the modify's two contexts). An absent clause answers the
+    /// empty list.
+    fn returning_into(&mut self, rel: &str, new: usize, old: Option<usize>) -> Option<Vec<(Val, u16)>> {
         if !self.kw("RETURNING") {
             return Some(Vec::new());
         }
-        let mut cols = Vec::new();
-        loop {
-            let Some(Tok::Ident(c)) = self.t.get(self.i) else {
-                return None;
-            };
-            if is_keyword(c) {
-                return None;
-            }
-            cols.push(c.clone());
-            self.i += 1;
-            if matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                self.i += 1;
-            } else {
-                break;
-            }
+        let was = (self.sub.replace(new), std::mem::replace(&mut self.no_bare, true), self.outer.take());
+        let names = (self.streams[new].clone(), old.map(|o| self.streams[o].clone()));
+        if let Some(o) = old {
+            self.streams[new].name = rel.to_string();
+            self.streams[new].alias = Some("NEW".into());
+            self.streams[o].alias = Some("OLD".into());
         }
+        let cols = self.returning_values();
+        self.streams[new] = names.0;
+        if let (Some(o), Some(st)) = (old, names.1) {
+            self.streams[o] = st;
+        }
+        (self.sub, self.no_bare, self.outer) = was;
+        let cols = cols?;
         if !self.kw("INTO") {
             return None;
         }
@@ -20389,65 +20677,27 @@ impl<'a> P<'a> {
             // INSERT ... SELECT: a marks-stamped FOR loop over the
             // source rse - the source stream numbers FIRST (probed)
             if self.kw("SELECT") {
-                // two-phase: the source items are FULL value
-                // expressions at the source stream (probed) - scan
-                // to FROM, parse the stream, rewind for the items
-                let list_start = self.i;
-                let mut depth = 0i32;
-                let list_end = loop {
-                    match self.t.get(self.i)? {
-                        Tok::LParen => {
-                            depth += 1;
-                            self.i += 1;
-                        }
-                        Tok::RParen => {
-                            depth -= 1;
-                            self.i += 1;
-                        }
-                        Tok::Ident(w)
-                            if w == "FROM" && depth == 0 && !self.from_is_distinct(self.i) =>
-                        {
-                            break self.i
-                        }
-                        _ => self.i += 1,
-                    }
-                };
-                self.i = list_end + 1;
-                let src = self.stream_item()?;
-                if src.derived.is_some() {
+                // the source is any select; its streams number first
+                self.insert_src = true;
+                let src = self.select_stmt(false);
+                self.insert_src = false;
+                let Some(TrigStmt::ForSel(src)) = src else { return None };
+                if src.col_vals.len() != cols.len() {
                     return None;
                 }
-                self.streams.push(src.clone());
-                let src_idx = self.streams.len() - 1;
-                let src_ctx = src_idx as u8 + self.base;
-                let after_from = self.i;
-                self.i = list_start;
-                let saved = self.sub.replace(src_idx);
-                let mut vals = Vec::new();
-                loop {
-                    vals.push(self.val()?);
-                    if self.i == list_end {
-                        break;
-                    }
-                    if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
-                        return None;
-                    }
-                    self.i += 1;
+                // (an aggregate's context is a number, not a stream)
+                if src.aggregate && self.streams.len() as u8 + self.base == src.agg_ctx {
+                    self.streams.push(Stream {
+                        name: String::new(),
+                        alias: None,
+                        derived: None,
+                        sub: self.in_sub,
+                        cur: None,
+                        proc_args: None,
+                        series: None,
+                        using: Vec::new(),
+                    });
                 }
-                if vals.len() != cols.len() {
-                    return None;
-                }
-                self.i = after_from;
-                let wher = if self.kw("WHERE") {
-                    Some(self.bool_or()?)
-                } else {
-                    None
-                };
-                self.sub = saved;
-                if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
-                    return None;
-                }
-                self.i += 1;
                 let tgt = Stream {
                     name: rel,
                     alias: None,
@@ -20459,14 +20709,19 @@ impl<'a> P<'a> {
                     using: Vec::new(),};
                 self.streams.push(tgt.clone());
                 let tgt_ctx = (self.streams.len() - 1) as u8 + self.base;
+                let ret = self.returning_into(&tgt.name, self.streams.len() - 1, None)?;
+                if !ret.is_empty() {
+                    if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
+                        return None;
+                    }
+                    self.i += 1;
+                }
                 return Some(TrigStmt::InsertSel {
                     src,
-                    src_ctx,
                     tgt,
                     tgt_ctx,
                     cols,
-                    vals,
-                    wher,
+                    ret,
                 });
             }
             if !self.kw("VALUES") || !matches!(self.t.get(self.i), Some(Tok::LParen)) {
@@ -20481,7 +20736,11 @@ impl<'a> P<'a> {
             self.no_bare = true;
             let parsed = (|| {
                 loop {
-                    vals.push(self.val()?);
+                    let v = match cols.get(vals.len()) {
+                        Some(c) if self.default_word() => Val::ColumnDefault(rel.clone(), c.clone(), false),
+                        _ => self.val()?,
+                    };
+                    vals.push(v);
                     match self.t.get(self.i)? {
                         Tok::Comma => self.i += 1,
                         Tok::RParen => {
@@ -20497,11 +20756,6 @@ impl<'a> P<'a> {
             if vals.len() != cols.len() {
                 return None;
             }
-            let ret = self.returning_into()?;
-            if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
-                return None;
-            }
-            self.i += 1;
             let st = Stream {
                 name: rel,
                 alias: None,
@@ -20512,6 +20766,11 @@ impl<'a> P<'a> {
                 series: None,
                 using: Vec::new(),};
             self.streams.push(st.clone());
+            let ret = self.returning_into(&st.name, self.streams.len() - 1, None)?;
+            if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
+                return None;
+            }
+            self.i += 1;
             let ctx = (self.streams.len() - 1) as u8 + self.base;
             return Some(TrigStmt::Insert(
                 st,
@@ -20565,8 +20824,9 @@ impl<'a> P<'a> {
             } else {
                 None
             };
+            let tail = self.write_tail()?;
             self.sub = saved;
-            let ret = self.returning_into()?;
+            let ret = self.returning_into(&st.name, idx, None)?;
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                 return None;
             }
@@ -20607,14 +20867,13 @@ impl<'a> P<'a> {
                     }
                 }
             }
-            return Some(TrigStmt::Delete(st, ctx, wher, ret));
+            return Some(TrigStmt::Delete(st, ctx, wher, tail, ret));
         }
         if self.kw("MERGE") {
             // MERGE INTO tgt [alias] USING src [alias] ON <bool>
             // WHEN [NOT] MATCHED THEN ... - one MATCHED branch
             // (UPDATE SET / DELETE) and one NOT MATCHED (INSERT) at
-            // most; AND-qualified branches, sub-selects as source
-            // and RETURNING are unprobed and refuse
+            // most; RETURNING is unprobed and refuses
             if !self.kw("INTO") {
                 return None;
             }
@@ -20650,11 +20909,18 @@ impl<'a> P<'a> {
             if !self.kw("USING") {
                 return None;
             }
-            let src = named(self)?;
+            let src = if matches!(self.t.get(self.i), Some(Tok::LParen)) {
+                let s = self.stream_item()?;
+                s.alias.as_ref()?;
+                s
+            } else {
+                named(self)?
+            };
             // contexts: the SOURCE stream numbers first (probed:
-            // source 0, target 1)
+            // source 0, target 1), a derived one's own after it
             self.streams.push(src.clone());
             let src_idx = self.streams.len() - 1;
+            self.claim_derived_agg_slot(&src);
             let src_ctx = src_idx as u8 + self.base;
             self.streams.push(tgt.clone());
             let tgt_idx = self.streams.len() - 1;
@@ -20904,6 +21170,7 @@ impl<'a> P<'a> {
                     return None;
                 }
                 self.i += 1;
+                let first_sub = self.streams.len();
                 let mut vals = Vec::new();
                 loop {
                     vals.push(self.val()?);
@@ -20919,33 +21186,42 @@ impl<'a> P<'a> {
                 if vals.len() != cols.len() {
                     return None;
                 }
-                if !self.kw("MATCHING") || !matches!(self.t.get(self.i), Some(Tok::LParen))
-                {
-                    return None;
-                }
-                self.i += 1;
-                let mut matching: Vec<(String, usize)> = Vec::new();
-                loop {
-                    let Some(Tok::Ident(mcol)) = self.t.get(self.i) else {
+                let subs = self.streams.len() - first_sub;
+                let mut matching: Vec<(String, usize, Option<u16>)> = Vec::new();
+                let by_key = !self.kw("MATCHING");
+                if by_key {
+                    // (a key column the statement does not name is the
+                    // engine's error: refused)
+                    for k in primary_key(&rel)? {
+                        let at = cols.iter().position(|c| *c == k)?;
+                        matching.push((k, at, None));
+                    }
+                } else {
+                    if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
                         return None;
-                    };
-                    let mcol = mcol.clone();
+                    }
                     self.i += 1;
-                    let midx = cols.iter().position(|c| c == &mcol)?;
-                    matching.push((mcol, midx));
-                    match self.t.get(self.i)? {
-                        Tok::Comma => self.i += 1,
-                        Tok::RParen => {
-                            self.i += 1;
-                            break;
+                    loop {
+                        let Some(Tok::Ident(mcol)) = self.t.get(self.i) else {
+                            return None;
+                        };
+                        let mcol = mcol.clone();
+                        self.i += 1;
+                        let midx = cols.iter().position(|c| c == &mcol)?;
+                        if matching.iter().any(|m| m.1 == midx) {
+                            return None;
                         }
-                        _ => return None,
+                        matching.push((mcol, midx, None));
+                        match self.t.get(self.i)? {
+                            Tok::Comma => self.i += 1,
+                            Tok::RParen => {
+                                self.i += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
                     }
                 }
-                if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
-                    return None;
-                }
-                self.i += 1;
                 let st = Stream {
                     name: rel,
                     alias: None,
@@ -20981,13 +21257,63 @@ impl<'a> P<'a> {
                     using: Vec::new(),
                 });
                 let org_ctx = (self.streams.len() - 1) as u8 + base;
-                // A SUBQUERY among the VALUES refuses: the engine compiles
-                // the value list twice - once for the store, once for the
-                // modify - and the modify's copy of the subquery takes
-                // contexts of its own (measured: 6 and 5 where the store's
-                // took 1 and 0), which one parsed copy cannot carry.
-                if vals.iter().any(val_has_subq) {
+                // (written once, compiled for the record stored and for the
+                // record modified)
+                let at = self.i;
+                let ret = self.returning_into(&st.name, (store_ctx - base) as usize, None)?;
+                self.i = at;
+                self.streams[(new_ctx - base) as usize].name = st.name.clone();
+                let ret_again = self.returning_into(&st.name, (new_ctx - base) as usize, None);
+                self.streams[(new_ctx - base) as usize].name = String::new();
+                let ret_again = ret_again?;
+                if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                     return None;
+                }
+                self.i += 1;
+                for v in vals.iter_mut() {
+                    if let Some(r) = engine_order(collect_subqs(|c| c.val(v))) {
+                        *v = reslot_rec_val(v, &r, false);
+                    }
+                }
+                // The value list is compiled twice, for the store and then
+                // for the modify: the second copy's subqueries take the
+                // contexts after the three above (measured: 6 and 5 where
+                // the first's took 1 and 0)
+                let again = if subs == 0 {
+                    vals.clone()
+                } else {
+                    let (from, to) = (first_sub as u8 + base, org_ctx + 1);
+                    let mut slot = [0u8; 256];
+                    for (i, m) in slot.iter_mut().enumerate() {
+                        *m = i as u8;
+                        if (from..from + subs as u8).contains(m) {
+                            *m = *m - from + to;
+                        }
+                    }
+                    let r = Reslot { slot, incr: 0, final_: 0, marker: None };
+                    for _ in 0..subs {
+                        self.streams.push(Stream {
+                            name: String::new(),
+                            alias: None,
+                            derived: None,
+                            sub: self.in_sub,
+                            cur: None,
+                            proc_args: None,
+                            series: None,
+                            using: Vec::new(),
+                        });
+                    }
+                    vals.iter().map(|v| reslot_rec_val(v, &r, false)).collect()
+                };
+                // `dsqlPassHiddenVariable`, in the order of the columns
+                matching.sort_by_key(|m| m.1);
+                for m in matching.iter_mut() {
+                    if !held_as_is(&vals[m.1]) {
+                        let d = self.value_dsc(&vals[m.1])?;
+                        m.2 = Some(self.local_vars.len() as u16);
+                        self.local_vars.push(String::new());
+                        self.hidden.push(d);
+                    }
                 }
                 return Some(TrigStmt::UpdateOrInsert {
                     rel: st,
@@ -20996,7 +21322,11 @@ impl<'a> P<'a> {
                     org_ctx,
                     cols,
                     vals,
+                    again,
                     matching,
+                    by_key,
+                    ret,
+                    ret_again,
                 });
             }
             // UPDATE rel SET col = v [, ...] [WHERE ...]; - the NEW
@@ -21089,7 +21419,8 @@ impl<'a> P<'a> {
                     return None;
                 }
                 self.i += 1;
-                sets.push((target, self.val()?));
+                let v = if self.default_word() { Val::ColumnDefault(st.name.clone(), col.clone(), true) } else { self.val()? };
+                sets.push((target, v));
                 if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                     self.i += 1;
                 } else {
@@ -21101,8 +21432,9 @@ impl<'a> P<'a> {
             } else {
                 None
             };
+            let tail = self.write_tail()?;
             self.sub = saved;
-            let ret = self.returning_into()?;
+            let ret = self.returning_into(&st.name, org_idx - 1, Some(org_idx))?;
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                 return None;
             }
@@ -21158,7 +21490,7 @@ impl<'a> P<'a> {
                     }
                 }
             }
-            return Some(TrigStmt::Update(st, org_ctx, new_ctx, sets, wher, ret));
+            return Some(TrigStmt::Update(st, org_ctx, new_ctx, sets, wher, tail, ret));
         }
         // `F(...);` - a function called for its effect alone
         // (`RDB$SET_CONTEXT(..)`): parse.y's exec_function, an
@@ -21225,6 +21557,8 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         in_params: Vec::new(),
         ruled_params: Vec::new(),
         local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -21326,6 +21660,8 @@ pub fn compile_computed(sql: &str) -> Option<Vec<u8>> {
         in_params: Vec::new(),
         ruled_params: Vec::new(),
         local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -21414,6 +21750,8 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         in_params: Vec::new(),
         ruled_params: Vec::new(),
         local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -21523,6 +21861,8 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         in_params: Vec::new(),
         ruled_params: Vec::new(),
         local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -21824,6 +22164,8 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         in_params: Vec::new(),
         ruled_params: Vec::new(),
         local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -21984,6 +22326,8 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         in_params: Vec::new(),
         ruled_params: Vec::new(),
         local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -22189,6 +22533,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         out.push(blr::VARIABLE);
         out.extend_from_slice(&(vi as u16).to_le_bytes());
     }
+    emit_hidden(&mut out, &p);
     out.extend_from_slice(&[blr::LABEL, 0]);
     dbg_src(&out, begin);
     if !top_handlers.is_empty() {
@@ -25138,8 +25483,6 @@ mod tests {
             "CREATE PROCEDURE X (P1 INTEGER) AS BEGIN MERGE INTO U2 USING T ON U2.UID = T.ID WHEN MATCHED THEN DELETE WHEN MATCHED THEN UPDATE SET UA = :P1; END",
             // bare names in the ON clause need the catalog
             "CREATE PROCEDURE X AS BEGIN MERGE INTO U2 USING T ON UID = ID WHEN MATCHED THEN DELETE; END",
-            // a sub-select source: unprobed
-            "CREATE PROCEDURE X AS BEGIN MERGE INTO U2 USING (SELECT ID FROM T) A ON U2.UID = A.ID WHEN MATCHED THEN DELETE; END",
         ] {
             assert!(compile_procedure(sql).is_none(), "{sql} was compiled");
         }
@@ -25152,8 +25495,10 @@ mod tests {
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE CX CURSOR FOR (SELECT UID FROM U2); BEGIN OPEN CX; FETCH PRIOR FROM CX INTO :R1; CLOSE CX; SUSPEND; END",
             // RETURNING on positioned DML: unprobed
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE CX CURSOR FOR (SELECT UID FROM U2); BEGIN OPEN CX; FETCH CX; DELETE FROM U2 WHERE CURRENT OF CX RETURNING UID INTO :R1; CLOSE CX; SUSPEND; END",
-            // RETURNING expressions: unprobed (columns only)
-            "CREATE PROCEDURE X (P1 INTEGER) RETURNS (R1 INTEGER) AS BEGIN INSERT INTO U2 (UID) VALUES (:P1) RETURNING UID * 2 INTO :R1; SUSPEND; END",
+            // a subquery in RETURNING: unprobed
+            "CREATE PROCEDURE X (P1 INTEGER) RETURNS (R1 INTEGER) AS BEGIN INSERT INTO U2 (UID) VALUES (:P1) RETURNING (SELECT MAX(ID) FROM T) INTO :R1; SUSPEND; END",
+            // no MATCHING, and no primary key to match by
+            "CREATE PROCEDURE X (P1 INTEGER) AS BEGIN UPDATE OR INSERT INTO U2 (UID) VALUES (:P1); END",
             // EXECUTE STATEMENT USING: unprobed
             "CREATE PROCEDURE X (P1 INTEGER) AS BEGIN EXECUTE STATEMENT 'delete from t where id = ?' USING :P1; END",
         ] {
@@ -25251,8 +25596,6 @@ mod tests {
             "CREATE TRIGGER X FOR T BEFORE INSERT AS BEGIN INSERT INTO U2 VALUES (1); END",
             // column/value count mismatch is an engine error
             "CREATE TRIGGER X FOR T BEFORE INSERT AS BEGIN INSERT INTO U2 (UID) VALUES (1, 2); END",
-            // INSERT ... SELECT over aggregates: unprobed
-            "CREATE TRIGGER X FOR T BEFORE INSERT AS BEGIN INSERT INTO U2 (UID) SELECT COUNT(*) FROM T; END",
         ] {
             assert!(compile_trigger(sql).is_none(), "{sql} was compiled");
         }
