@@ -43023,6 +43023,9 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
         None => split_insert_head(head)?,
     };
     let table: &str = table_c.as_str();
+    // the constants that raise, by their place in the list: said at execute,
+    // after everything the engine looks at before it runs the statement
+    let mut const_raises: Vec<(usize, EvalErr)> = Vec::new();
     let mut vals: Vec<InsVal> = Vec::new();
     let mut nparams = 0usize;
     if default_values.is_none() {
@@ -43068,6 +43071,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
         // expression surface below then works over it (an item that IS
         // the subquery, one wrapped in arithmetic, one inside a CAST).
         let folded_inner;
+        const_raises.clear();
         let mut subq_raise: Option<EvalErr> = None;
         let inner = match db.as_ref() {
             // the uppercase+mask pass costs two allocations, so it is
@@ -43255,7 +43259,26 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                     if folded.is_err() && approx_const_fold(&e) {
                         InsVal::ApproxConst(None, Some(part_text.trim().to_string()))
                     } else {
-                    let Ok(v) = folded else { return None };
+                    let v = match folded {
+                        Ok(v) => v,
+                        // A CONSTANT THAT RAISES (`VALUES (1 / 0)`) is the
+                        // engine's error at execute, not a refusal - where
+                        // it is the value's own and not something this
+                        // evaluator cannot do
+                        Err(
+                            err @ (EvalErr::DivideByZero
+                            | EvalErr::FloatDivideByZero
+                            | EvalErr::DecfloatDivideByZero
+                            | EvalErr::IntegerOverflow
+                            | EvalErr::IntegerOverflowArith
+                            | EvalErr::NumericOutOfRange
+                            | EvalErr::ConversionError(Some(_))),
+                        ) if typed => {
+                            const_raises.push((part_no, err));
+                            Value::Null
+                        }
+                        Err(_) => return None,
+                    };
                     if !typed && matches!(v, Value::Null) {
                         return None;
                     }
@@ -43393,6 +43416,13 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
         Ok(v) => v,
         Err(e) => return Some((Plan::RefusedEval(e), Vec::new())),
     };
+    // (a value the generator replaces is never computed into a row)
+    if let Some((_, err)) = const_raises
+        .into_iter()
+        .find(|(n, _)| !generated.contains(&(targets[*n].field_id as usize)))
+    {
+        return Some((Plan::InsertRefused(err), Vec::new()));
+    }
     // The values that actually LAND. A DEFAULT-keyword column is not one
     // of them (it falls to insert_defaults / the generator exactly as an
     // omitted column does), and neither is a column the generator is
@@ -53867,6 +53897,26 @@ fn parse_table_ref(s: &str) -> Option<TableRef<'_>> {
     Some(TableRef { table, raw: name.0, quoted: name.1, schema, span: &t[..span_len], whole: t, alias })
 }
 
+/// `up` with its literals and all that stands in parentheses blanked, byte for
+/// byte: the JOIN, ON and LEFT of a derived table are its own query's.
+fn blank_parens(up: &str) -> String {
+    let mut depth = 0usize;
+    let masked = mask_literals(up);
+    let out = masked.bytes().map(|c| match c {
+        b'(' => {
+            depth += 1;
+            if depth == 1 { b'(' } else { b' ' }
+        }
+        b')' => {
+            depth = depth.saturating_sub(1);
+            if depth == 0 { b')' } else { b' ' }
+        }
+        _ if depth > 0 => b' ',
+        c => c,
+    });
+    String::from_utf8(out.collect()).unwrap_or_default()
+}
+
 /// Parse a FROM clause into its left table and - if there is one - the
 /// join kind, the joined table and the raw ON condition text. A single
 /// join is supported: `t1 [a1] [INNER|LEFT|RIGHT|FULL [OUTER]] JOIN
@@ -53968,7 +54018,7 @@ fn parse_from(
             }
             let (base, mut steps) = parse_from(head)?;
             // the tail is a single `[<kind>] JOIN <table> ON <cond>`
-            let up_tail = tail.to_ascii_uppercase();
+            let up_tail = blank_parens(&tail.to_ascii_uppercase());
             let jp = find_word(&up_tail, "JOIN", 0)?;
             let kind = match up_tail[..jp].trim() {
                 "" | "INNER" => JoinKind::Inner,
@@ -53984,7 +54034,7 @@ fn parse_from(
             return Some((base, steps));
         }
     }
-    let up = from_s.to_ascii_uppercase();
+    let up = blank_parens(&from_s.to_ascii_uppercase());
     // `NATURAL [LEFT|RIGHT|FULL [OUTER]] JOIN t` - no ON clause; the
     // condition comes from the shared column NAMES, and the planner
     // derives it once it knows both sides
@@ -162473,6 +162523,23 @@ mod tests {
         // multi-byte: `_` is one CHARACTER
         assert!(like_match("héllo", "h_llo", None));
         assert!(like_match("héllo", "h%o", None));
+    }
+
+    #[test]
+    fn parentheses_are_blanked_and_nothing_moves() {
+        for (from, to) in [
+            ("T JOIN (A JOIN B ON X) G ON Y", "T JOIN (             ) G ON Y"),
+            ("(A (B) C) D", "(       ) D"),
+            ("'(' JOIN (\"É\")", "    JOIN (    )"),
+            ("A ) B (C", "A ) B ( "),
+        ] {
+            let got = blank_parens(from);
+            assert_eq!(got.len(), from.len(), "{from}");
+            assert_eq!(find_word(&got, "JOIN", 0), find_word(to, "JOIN", 0), "{from}");
+            assert_eq!(got.matches('(').count(), to.matches('(').count(), "{from}");
+        }
+        let (_, steps) = parse_from("T LEFT JOIN (SELECT A.N FROM A JOIN B ON A.N = B.N) G ON G.N = T.X").unwrap();
+        assert_eq!((steps.len(), steps[0].2), (1, "G.N = T.X"));
     }
 
     #[test]

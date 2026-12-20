@@ -161,7 +161,11 @@ sqv="INSERT INTO TE (ID, S) VALUES (90, (SELECT 'q' FROM RDB\$DATABASE)); COMMIT
 check "a scalar subquery is a value" \
     "$(printf '%s\n' "$sqv" | "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" 2>&1 | norm)" \
     "$(printf '%s\n' "$sqv" | "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" 2>&1 | norm)"
-bref "a raising fold refuses at plan (engine: 22012 at execute)" "INSERT INTO TE (ID) VALUES (1/0);"
+# a constant that raises: the engine's own error (refused until 2026-12-20)
+rq="INSERT INTO TE (ID) VALUES (1/0);"
+check "a raising constant is 22012" \
+    "$(printf '%s\n' "$rq" | "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" 2>&1 | norm)" \
+    "$(printf '%s\n' "$rq" | "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" 2>&1 | norm)"
 bref "a parameter inside an expression refuses (engine: 07002)" "INSERT INTO TE (ID) VALUES (? + 1);"
 
 gf=$("$GFIX" -v -full -user "$U" -pas "$P" "$A" 2>&1)

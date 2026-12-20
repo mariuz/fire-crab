@@ -23,6 +23,14 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-20 — joined derived tables (`qa/serve-real-joinedderived.sh`)
+
+- A DERIVED TABLE THAT IS ITSELF A JOIN CAN BE A SIDE OF A JOIN (Fixed, it was refused),
+  and with it a GENERATE_SERIES of more than a hundred rows.
+- `INSERT .. VALUES (1 / 0)` RAISES THE ENGINE'S ERROR (Fixed, a bare refusal), at execute.
+- ALTER DOMAIN .. TYPE TAKES WHAT ALTER TABLE TAKES (Added): CHAR to VARCHAR and back, and
+  wider numerics, where no index and no compiled expression reads a column of the domain.
+
 ## 2026-12-20 — arithmetic over a DECFLOAT(16) and over dates (`qa/serve-real-tzarith.sh`)
 
 - A DECFLOAT(16) WITH ANY OTHER NUMBER IS COMPUTED TO 34 DIGITS (Fixed, a wrong answer):

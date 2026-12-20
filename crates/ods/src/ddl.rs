@@ -3016,6 +3016,25 @@ pub fn domain_type_info(file: &crate::Image, page_size: usize, name: &str) -> Op
     out
 }
 
+/// One integer field of a domain's `RDB$FIELDS` row; None when it is NULL.
+fn domain_field_int(file: &crate::Image, page_size: usize, name: &str, field: &str) -> Option<i64> {
+    let rel = crate::resolve_relation(file, page_size, "RDB$FIELDS")?;
+    let formats = system_relation_formats(file, page_size, "RDB$FIELDS")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
+    let cols = relation_columns(file, page_size, "RDB$FIELDS");
+    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+    let (name_f, field_f) = (fid("RDB$FIELD_NAME")?, fid(field)?);
+    let mut out = None;
+    walk_rows(file, page_size, rel, descs, |v| {
+        if text_eq(v.get(name_f), name) {
+            if let Some(Value::Int(i)) = v.get(field_f) {
+                out = Some(*i);
+            }
+        }
+    });
+    out
+}
+
 /// A user domain's full resolved type, for a column declared with it. The
 /// descriptor pieces (dtype, dsc_length, scale, sub_type, char_len), plus the
 /// domain's own `NOT NULL` and `DEFAULT` (which a column of the domain
@@ -3101,22 +3120,7 @@ pub fn database_charset_name(file: &crate::Image, page_size: usize) -> Option<St
 /// to gate a text-domain CHECK compile to the NONE charset the stored
 /// literal shape is pinned for.
 pub fn domain_charset_id(file: &crate::Image, page_size: usize, name: &str) -> Option<i64> {
-    let rel = crate::resolve_relation(file, page_size, "RDB$FIELDS")?;
-    let formats = system_relation_formats(file, page_size, "RDB$FIELDS")?;
-    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
-    let cols = relation_columns(file, page_size, "RDB$FIELDS");
-    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-    let name_f = fid("RDB$FIELD_NAME")?;
-    let cs_f = fid("RDB$CHARACTER_SET_ID")?;
-    let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
-        if text_eq(v.get(name_f), name) {
-            if let Some(Value::Int(i)) = v.get(cs_f) {
-                out = Some(*i);
-            }
-        }
-    });
-    out
+    domain_field_int(file, page_size, name, "RDB$CHARACTER_SET_ID")
 }
 
 /// A domain's `RDB$COLLATION_ID` (None when SQL NULL) - where a
@@ -3124,22 +3128,7 @@ pub fn domain_charset_id(file: &crate::Image, page_size: usize, name: &str) -> O
 /// collation (the parameter row's own RDB$COLLATION_ID stays NULL,
 /// measured on 2182).
 pub fn domain_collation_id(file: &crate::Image, page_size: usize, name: &str) -> Option<i64> {
-    let rel = crate::resolve_relation(file, page_size, "RDB$FIELDS")?;
-    let formats = system_relation_formats(file, page_size, "RDB$FIELDS")?;
-    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
-    let cols = relation_columns(file, page_size, "RDB$FIELDS");
-    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-    let name_f = fid("RDB$FIELD_NAME")?;
-    let co_f = fid("RDB$COLLATION_ID")?;
-    let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
-        if text_eq(v.get(name_f), name) {
-            if let Some(Value::Int(i)) = v.get(co_f) {
-                out = Some(*i);
-            }
-        }
-    });
-    out
+    domain_field_int(file, page_size, name, "RDB$COLLATION_ID")
 }
 
 fn resolve_domain_type(file: &crate::Image, page_size: usize, dname: &str) -> Option<DomainType> {
@@ -3291,7 +3280,26 @@ pub fn alter_domain_type(
         flags: 0,
         offset: 0,
     };
-    if !type_change_supported(&old_desc, new_col) {
+    // the wider matrix a column takes ([column_type_change_extended]), under
+    // the guards it takes it: over every column of this domain no index and
+    // nothing compiled from the old type
+    let wider = || -> Result<bool, String> {
+        let mut old = old_desc.clone();
+        if matches!(old.dtype, crate::format::dtype::TEXT | crate::format::dtype::VARYING) {
+            old.sub_type = domain_charset_id(file, page_size, &want).unwrap_or(0) as i16;
+        }
+        let precision = domain_field_int(file, page_size, &want, "RDB$FIELD_PRECISION").unwrap_or(0);
+        if !column_type_change_extended(&old, new_col, (old_sub as i64, precision)) {
+            return Ok(false);
+        }
+        for (t, c) in &domain_dependents(file, page_size, &want)? {
+            if !indices_containing(file, page_size, t, c)?.is_empty() || column_dependent(file, page_size, t, c)?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    if !type_change_supported(&old_desc, new_col) && !wider()? {
         return Err(format!(
             "cannot change datatype for domain {}; conversion not supported",
             want

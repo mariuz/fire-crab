@@ -247,12 +247,12 @@ tests that met one:
       an expression's COLLATION (`UPPER(A)` over UNICODE_CI makes a column of the set's default collation here); `WITH
       CHECK OPTION` after it is a bare refusal (the engine: -104 at CHECK).
 - [ ] Met on the way (2026-12-19): `(<query>) ROWS 1` as a
-      statement; a nested routine that reads or assigns a variable of the body around it, has a parameter with a default, or is read by a FOR SELECT is refused; `INSERT .. VALUES (1 / 0)` is refused at
-      prepare (the engine: 22012 at execute); an undeclared variable in a body is a bare refusal (the engine: -206).
+      statement; a nested routine that reads or assigns a variable of the body around it, has a parameter with a default, or is read by a FOR SELECT is refused; `INSERT .. VALUES (1e0 / 0)` is refused
+      (the engine: 22012 at execute); an undeclared variable in a body is a bare refusal (the engine: -206).
 - [ ] OCTETS AND COLLATIONS (measured 2026-12-19), refused: a
       call's argument `x'FF00'` (not ASCII); RUNNING a routine whose collated slot is typed by a domain or a column,
       is an output, or meets a column, a pattern or a function (it is stored as the engine stores it);
-      ALTER DOMAIN from CHAR to VARCHAR; a window over OCTETS keys with ties.
+      ALTER DOMAIN from a number to a text, or over an indexed column; a window over OCTETS keys with ties.
 - [ ] BLOBS IN A ROUTINE'S INTERFACE: text that is not ASCII in a BLOB output, or a blob of it used in a body's
       expression, is refused; such routines run in the source interpreter only (the BLR executor has no blob values).
 - [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `UPDATE OR INSERT .. VALUES ((SELECT ..)) RETURNING ..
@@ -298,8 +298,7 @@ tests that met one:
 - [ ] COLLATE: only the UTF8 collations are known, so `WIN_CZ` and the other
       sets' own are refused; a blob column takes none (it was dropped silently
       until 2026-12-19). A catalog lookup and the tables are needed.
-- [ ] `GENERATE_SERIES` (served since 2026-12-19): a view over it, and a side of a
-      join with more than a hundred rows.
+- [ ] `GENERATE_SERIES` (served since 2026-12-19): a view over it.
 - [ ] `ALTER DATABASE ENCRYPT`; `SET BIND OF`; `ALTER CHARACTER SET`
       (measured: the new default collation reaches a CAST and a new column, so it needs collation
       resolution to read the catalog); `ALTER SESSION RESET`; `SET SESSION IDLE TIMEOUT` and `SET STATEMENT
