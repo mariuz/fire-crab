@@ -304,6 +304,12 @@ tests that met one:
       BY). Grouping, FIRST, DISTINCT and a derived table over a lateral PROCEDURE call too
       (procjoin 4). Left: an ambiguous unqualified name is a bare 42000, not the engine's 42702.
 - [ ] `CREATE OR ALTER MAPPING`.
+- [ ] A SWEEP THAT LETS WRITERS IN (core_4135, measured 2026-12-21): the engine sweeps the post-delete
+      database (10,000 rows of three indexed VARCHAR(500), Forced Writes) in 197 s while attachments
+      come and go, an ON CONNECT trigger's INSERT included. This server sweeps it in 91 s (87 s of it
+      the flush) holding the database throughout: an attachment whose connect trigger writes waits for
+      the whole sweep, and the test's isql gives up ("Dynamic SQL Error", then "Use CONNECT"). Wanted:
+      the sweep in batches that release the write lock between them.
 - [ ] Results too large for memory (2026-12-19, `qa/serve-real-cancel.sh`): a
       fold other than COUNT, a fetch and a sort over a join collect every row
       and raise HY001 at the limit, where the engine streams or spills. A
