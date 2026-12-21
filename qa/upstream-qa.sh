@@ -100,6 +100,22 @@ def store_db(self, src_path, page_size=None, sql_dialect=None, charset=None):
         os.replace(tmp, dst)
     self.databases[stem] = dst
 _p.DbCache.store_db = store_db
+# A tool's `-se localhost:service_mgr` (25 tests write the service
+# manager so) names no port: it reached the DEFAULT port's server - the
+# engine - and the test measured that instead (syspriv
+# test_use_gbak_utility's second backup never reached fire-crab). It
+# means the server under test, so it is sent there.
+def _route(name):
+    run = getattr(_p.Action, name)
+    def routed(self, *a, switches=None, **kw):
+        host = _p._vars_.get('host') or ''
+        if switches and host and host != 'localhost':
+            switches = [f"{host}:service_mgr" if isinstance(s, str) and s.lower() == 'localhost:service_mgr' else s
+                        for s in switches]
+        return run(self, *a, switches=switches, **kw)
+    setattr(_p.Action, name, routed)
+for _n in ('gbak', 'gstat', 'gfix', 'nbackup', 'svcmgr'):
+    _route(_n)
 PY
 EMP="$QA/employee.fdb"
 cp /opt/firebird/examples/empbuild/employee.fdb "$EMP" 2>/dev/null || { echo "FAIL no employee.fdb to copy"; exit 1; }

@@ -399,6 +399,10 @@ tests that met one:
       UPDATE and DELETE with PROTECT_SYS_TAB (335545030) but per table - RDB$TYPES rows of
       RDB$SYSTEM_FLAG 0 for CREATE_USER_TYPES - and functional/syspriv test_create_user_types
       stops on it. Measure every table's rule before turning it on: gates may write the catalog.
+      MON$USER (and the other CHAR(63) MON$ names) come back unpadded; the engine's are
+      blank-padded CHAR(63), so a copy into VARCHAR keeps the blanks (seen on a backup's ON
+      CONNECT log: `BK_U` against the engine's `BK_U` plus 59 blanks). Upstream substitutions
+      hide it; a gate comparing raw text would not.
       gstat through the service manager answers the header pages alone: data, index, record-version and
       system-relation statistics are refused (335544378) - functional/syspriv test_use_gstat_utility
       stops on it now that its privileges are checked. A service property `set_sql_dialect` other than

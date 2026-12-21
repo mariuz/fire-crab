@@ -7438,11 +7438,31 @@ fn serve_service(
                     respond(s, enc, 0)?;
                     continue;
                 }
-                if let Some(e) = privs::service_refusal(user, &spb, svc_role.as_deref()) {
+                // the database gbak -se names is in its command line: its
+                // start SPB is the action byte alone (measured)
+                let cmd_db = cmdline.as_deref().and_then(|a| gbak_cmdline_db(spb.first().copied().unwrap_or(0), a));
+                if let Some(e) = privs::service_refusal(user, &spb, svc_role.as_deref(), cmd_db.as_deref()) {
                     respond_eval_error(s, enc, &e)?;
                     continue;
                 }
-                match run_service_action_with_cmdline(&spb, cmdline.as_deref()) {
+                // a backup is an attachment of the service's user: its
+                // ON CONNECT refuses it, as any attach
+                let bk = match backup_attachment(s, &spb, user, svc_role.as_deref(), cmd_db.as_deref()) {
+                    Ok(bk) => bk,
+                    Err(e) => {
+                        let mut w = W::default();
+                        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+                        exec_err_items(&mut w, &e);
+                        w.int(0);
+                        w.send(s, enc)?;
+                        continue;
+                    }
+                };
+                let result = run_service_action_with_cmdline(&spb, cmdline.as_deref());
+                if let Some(bk) = bk {
+                    bk.end();
+                }
+                match result {
                     Ok(text) => {
                         if std::env::var("FC_SRV_TRACE").is_ok() {
                             eprintln!("[srv] op_service_start ok, {} bytes of output", text.len());
@@ -7660,6 +7680,30 @@ fn run_service_action_with_cmdline(
         }
     }
     run_service_action(spb)
+}
+
+/// The database a forwarded gbak command line names: its first
+/// positional for a backup, its second for a restore (switch values of
+/// the credentials skipped, as [run_gbak_cmdline] does).
+fn gbak_cmdline_db(action: u8, args: &[String]) -> Option<String> {
+    let mut skip = false;
+    let mut pos = Vec::new();
+    for a in args {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if let Some(sw) = a.strip_prefix('-') {
+            let sw = sw.to_ascii_lowercase();
+            skip = sw.len() >= 2 && ["user", "password", "role", "fetch_password"].iter().any(|k| k.starts_with(&sw));
+        } else {
+            pos.push(a.clone());
+        }
+    }
+    match action {
+        a if a == fire_crab_svc::action::BACKUP => pos.into_iter().next(),
+        a if a == fire_crab_svc::action::RESTORE => pos.into_iter().nth(1),
+        _ => None,
+    }
 }
 
 /// Map gbak's own argv onto the backup/restore cores. What arrives is
@@ -8022,6 +8066,93 @@ fn run_service_action(spb: &[u8]) -> Result<String, SpecialErr> {
 /// takes; the SURFACE check is inside the writer, fail-closed - a
 /// database holding anything the format writer cannot carry refuses the
 /// WHOLE backup, because a backup missing tables is worse than none.
+/// The attachment a service BACKUP makes to its database, as its user
+/// and the service attach's role: the engine's gbak attaches without
+/// isc_dpb_no_db_triggers unless asked (`-nodbtriggers`,
+/// isc_spb_bkp_no_triggers 0x8000), so the database's ON CONNECT and
+/// ON DISCONNECT run, and while they do MON$ATTACHMENTS lists it
+/// (upstream syspriv test_use_gbak_utility logs it from ON CONNECT).
+/// None when there is nothing to fire.
+struct BackupAttachment {
+    database: Option<Database>,
+    user: String,
+    attach_id: i32,
+}
+
+impl BackupAttachment {
+    fn end(mut self) {
+        let _ = fire_db_triggers(&mut self.database, &SessionCtx { user: &self.user, attach_id: self.attach_id }, DB_TRIG_DISCONNECT);
+        if let Some(db) = self.database.as_ref() {
+            db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.id != self.attach_id);
+        }
+        SESSION_INFO.with(|si| *si.borrow_mut() = SessionInfo::default());
+    }
+}
+
+fn backup_attachment(
+    s: &TcpStream,
+    spb: &[u8],
+    user: &str,
+    role: Option<&str>,
+    cmd_db: Option<&str>,
+) -> Result<Option<BackupAttachment>, ExecErr> {
+    if spb.first().copied() != Some(fire_crab_svc::action::BACKUP) {
+        return Ok(None);
+    }
+    let Ok(b) = fire_crab_svc::parse(fire_crab_svc::Grammar::SpbStart, spb) else { return Ok(None) };
+    if b.number(fire_crab_svc::spb::OPTIONS).unwrap_or(0) & 0x8000 != 0 {
+        return Ok(None);
+    }
+    let Some(name) = b.text(fire_crab_svc::spb::DBNAME).or(cmd_db.map(str::to_string)) else { return Ok(None) };
+    let path = resolve_db_alias(&name).unwrap_or(name);
+    let Some(db) = load_database(&path) else { return Ok(None) };
+    if !db.has_db_triggers() {
+        return Ok(None);
+    }
+    let attach_id = ATTACH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let address = s.peer_addr().ok().map(|a| format!("{}/{}", a.ip(), a.port()));
+    SESSION_INFO.with(|si| {
+        let mut si = si.borrow_mut();
+        *si = SessionInfo::default();
+        si.attach_id = Some(attach_id);
+        si.db_name = Some(db.path.clone());
+        si.address = address.clone();
+        si.role = role.map(str::to_string).filter(|r| role_granted(&db, user, r));
+        si.init_role = si.role.clone();
+    });
+    let row = AttachRow {
+        id: attach_id,
+        user: user.to_string(),
+        name: db.path.clone(),
+        address,
+        session: session_info(),
+        at: std::time::SystemTime::now(),
+        charset: db_default_charset(&db.bytes(), db.page_size),
+        encrypted: false,
+        protocol: None,
+        txs: Vec::new(),
+        stmts: Vec::new(),
+        locals: Vec::new(),
+    };
+    db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).push(row);
+    let mut database = Some(db);
+    privs::act_as(user, &database);
+    // the roles in use, which RDB$ROLE_IN_USE reads, are primed per
+    // statement - and ON CONNECT runs before any
+    if let Some(db) = database.as_ref() {
+        SESSION_ROLES.with(|r| *r.borrow_mut() = Some(privs::session_roles(db)));
+    }
+    let bk = BackupAttachment { database: None, user: user.to_string(), attach_id };
+    if let Err(e) = fire_db_triggers(&mut database, &SessionCtx { user, attach_id }, DB_TRIG_CONNECT) {
+        if let Some(db) = database.as_ref() {
+            db.attachments.attached.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a.id != attach_id);
+        }
+        SESSION_INFO.with(|si| *si.borrow_mut() = SessionInfo::default());
+        return Err(e);
+    }
+    Ok(Some(BackupAttachment { database, ..bk }))
+}
+
 fn run_gbak_backup(b: &fire_crab_svc::Buffer) -> Result<String, SpecialErr> {
     let db = b
         .text(fire_crab_svc::spb::DBNAME)
@@ -154768,6 +154899,12 @@ fn after_auth(
             }
         }
         NO_DB_TRIGGERS.with(|n| n.set(true));
+    }
+    // the roles in use (RDB$ROLE_IN_USE) as of this attach: primed per
+    // statement, and ON CONNECT runs before any
+    if let Some(db) = database.as_ref() {
+        privs::act_as(user, &database);
+        SESSION_ROLES.with(|r| *r.borrow_mut() = Some(privs::session_roles(db)));
     }
     if let Err(e) = fire_db_triggers(&mut database, &SessionCtx { user, attach_id }, DB_TRIG_CONNECT)
     {

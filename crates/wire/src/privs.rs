@@ -2681,7 +2681,7 @@ pub(super) fn attach_refusal(
 /// A service action by a user who is no administrator. The engine asks
 /// the database for the matching system privilege; here the owner or role
 /// that holds one works over an attachment instead.
-pub(super) fn service_refusal(user: &str, spb: &[u8], role: Option<&str>) -> Option<EvalErr> {
+pub(super) fn service_refusal(user: &str, spb: &[u8], role: Option<&str>, cmd_db: Option<&str>) -> Option<EvalErr> {
     use fire_crab_svc::{action, prp};
     if server_admin(user) {
         return None;
@@ -2729,6 +2729,7 @@ pub(super) fn service_refusal(user: &str, spb: &[u8], role: Option<&str>) -> Opt
     let db = parsed
         .as_ref()
         .and_then(|b| b.text(fire_crab_svc::spb::DBNAME))
+        .or(cmd_db.map(str::to_string))
         .and_then(|name| super::load_database(&super::resolve_db_alias(&name).unwrap_or(name)));
     let who = match &db {
         Some(db) if above_checks(db, user) => return None,
