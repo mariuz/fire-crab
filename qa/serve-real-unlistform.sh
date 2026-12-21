@@ -6,6 +6,8 @@
 # value's type - its conversion and truncation errors included.
 # And UNLIST WITHOUT AN ALIAS, which the engine does not read as a table at
 # all: -204 Procedure unknown "UNLIST" at the word, whatever its arguments.
+# And `Q.*` over a LATERAL side or its base (`T CROSS JOIN UNLIST(T.S, ',') U`,
+# `.. LATERAL (..) U`): the side's columns, written out as a bare `*` reads them.
 #
 #   qa/serve-real-unlistform.sh [port]
 #
@@ -74,6 +76,12 @@ nv15|select * from unlist('a;b', ';') where 1=1;
 nv16|select * from unlist('a;b', ';') u where 1=1;
 nv17|select * from unlist('a;b', ';') "u";
 nv18|select x from unlist('1,2' returning int) as t(x) order by 1;
+lm1|create table t(id int, s varchar(30)); commit; insert into t values(1,'1,2'); insert into t values(2,'3'); commit; select u.* from t cross join unlist(t.s, ',') as u(x);
+lm5|create table t(id int, s varchar(30)); commit; insert into t values(1,'1,2'); insert into t values(2,'3'); commit; select u.* from t cross join lateral (select 1 as k from rdb$database) u;
+lm6|create table t(id int, s varchar(30)); commit; insert into t values(1,'1,2'); insert into t values(2,'3'); commit; select u.* from t cross join lateral (select * from unlist(t.s, ',') as v(x)) u;
+lm7|create table t(id int, s varchar(30)); commit; insert into t values(1,'1,2'); insert into t values(2,'3'); commit; select t.*, u.* from t cross join lateral (select t.id * 2 as d from rdb$database) u order by 1;
+lm8|create table t(id int, s varchar(30)); commit; insert into t values(1,'1,2'); insert into t values(2,'3'); commit; select u.*, t.id from t left join lateral (select * from unlist(t.s, ',') as v(x)) u on true order by 2, 1;
+lm9|create table t(id int, s varchar(30)); commit; insert into t values(1,'1,2'); insert into t values(2,'3'); commit; select x.* from t x cross join unlist(x.s, ',') u order by 1;
 CASES
 # four at a time; the server is a background job too, so each case's job is
 # waited for by its own id

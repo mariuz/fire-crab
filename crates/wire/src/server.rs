@@ -65290,6 +65290,9 @@ fn expand_qualified_stars(proj_s: &str, table_s: &str, db: &Database, db_opt: &O
     if !items.iter().any(|it| is_qstar(it)) {
         return None;
     }
+    if parse_from(table_s).is_none() {
+        return expand_lateral_stars(&items, table_s, db, db_opt);
+    }
     let (base, joins) = parse_from(table_s)?;
     // a LONE `T.*` over a lone FROM item is the plain star, which the
     // single-relation path already reads ([unqualify_single])
@@ -65364,6 +65367,55 @@ fn expand_qualified_stars(proj_s: &str, table_s: &str, db: &Database, db_opt: &O
         }
         for c in cols {
             out.push(format!("{}.{}", prefix, render_canon_ref(&c)));
+        }
+    }
+    Some(out.join(", "))
+}
+
+/// [expand_qualified_stars] over a LATERAL FROM (`T [, | CROSS JOIN | LEFT
+/// JOIN] LATERAL (..) L`), which the join parser does not read: the base's
+/// star is its table's columns, the lateral side's what a bare `*` over the
+/// same FROM yields after them (measured on 2182: `SELECT U.* FROM T CROSS
+/// JOIN LATERAL (SELECT 1 AS K FROM RDB$DATABASE) U` is K, once per row of T).
+fn expand_lateral_stars(items: &[&str], table_s: &str, db: &Database, db_opt: &Option<Database>) -> Option<String> {
+    let (base_s, _, _, lat_alias, _) = parse_lateral_from(table_s)?;
+    let bref = parse_table_ref(base_s)?;
+    let base_cols: Vec<String> = db.columns(&bref.table).iter().map(|c| c.name.clone()).collect();
+    if base_cols.is_empty() {
+        return None;
+    }
+    let mut ps: Vec<Option<Descriptor>> = Vec::new();
+    let plan = plan_query_inner(&format!("SELECT * FROM {table_s}"), db_opt, &mut ps)?;
+    if !ps.is_empty() || matches!(plan, Plan::Refused | Plan::RefusedEval(_)) {
+        return None;
+    }
+    let all: Vec<String> = output_cols_of(&plan).into_iter().map(|c| c.name).collect();
+    if all.len() <= base_cols.len() {
+        return None;
+    }
+    let lat_cols = all[base_cols.len()..].to_vec();
+    let lat_key = canon_ident(lat_alias.trim())?;
+    let base_key = bref.key();
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        let t = it.trim();
+        let Some(prefix) = t.strip_suffix(".*").map(str::trim_end).filter(|p| !p.is_empty() && !p.ends_with('.')) else {
+            out.push(t.to_string());
+            continue;
+        };
+        let key = canon_ident(prefix)?;
+        let cols = if key == lat_key && key != base_key {
+            &lat_cols
+        } else if key == base_key && key != lat_key {
+            &base_cols
+        } else {
+            return None;
+        };
+        if cols.iter().any(|c| c.is_empty() || c.contains('.')) {
+            return None;
+        }
+        for c in cols {
+            out.push(format!("{}.{}", prefix, render_canon_ref(c)));
         }
     }
     Some(out.join(", "))

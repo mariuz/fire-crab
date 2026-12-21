@@ -36,6 +36,12 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — a qualified star over a LATERAL side (`qa/serve-real-unlistform.sh`)
+
+- `SELECT U.* FROM T CROSS JOIN UNLIST(T.S, ',') U`, `.. LATERAL (SELECT ..) U`, `T.*` beside it, under LEFT JOIN
+  LATERAL (Converted): refused, the join parser not reading a LATERAL FROM; written out now as a bare `*` over the
+  same FROM reads the side (the base's columns first). Six cases added to the gate, 48 in all.
+
 ## 2026-12-21 — UNLIST without an alias (`qa/serve-real-unlistform.sh`)
 
 - `SELECT * FROM UNLIST('a;b', ';')` with no alias (Fixed): the engine does not read the call as a table at all - it
