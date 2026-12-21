@@ -2,6 +2,7 @@
 # (qa/upstream-report.py, .github/workflows/upstream.yml). An id here that
 # stops passing is a regression; replace the file with a run's
 # upstream-passing.txt to take in what passes newly.
+::
 tests.bugs.core_0000_test::test_1
 tests.bugs.core_0002_test::test_1
 tests.bugs.core_0010_test::test_1
@@ -77,6 +78,7 @@ tests.bugs.core_1152_test::test_1
 tests.bugs.core_1165_test::test_1
 tests.bugs.core_1171_test::test_1
 tests.bugs.core_1181_test::test_1
+tests.bugs.core_1188_test::test_1
 tests.bugs.core_1215_test::test_1
 tests.bugs.core_1244_test::test_1
 tests.bugs.core_1248_test::test_1
@@ -154,6 +156,7 @@ tests.bugs.core_2098_test::test_1
 tests.bugs.core_2101_test::test_2
 tests.bugs.core_2115_test::test_1
 tests.bugs.core_2118_test::test_1
+tests.bugs.core_2140_test::test_1
 tests.bugs.core_2153_test::test_1
 tests.bugs.core_2164_test::test_1
 tests.bugs.core_2176_test::test_1
@@ -163,6 +166,7 @@ tests.bugs.core_2215_test::test_1
 tests.bugs.core_2233_test::test_1
 tests.bugs.core_2238_test::test_1
 tests.bugs.core_2251_test::test_1
+tests.bugs.core_2252_test::test_1
 tests.bugs.core_2255_test::test_1
 tests.bugs.core_2257_test::test_1
 tests.bugs.core_2258_test::test_1
@@ -172,6 +176,7 @@ tests.bugs.core_2274_test::test_1
 tests.bugs.core_2291_test::test_1
 tests.bugs.core_2293_test::test_1
 tests.bugs.core_2300_test::test_1
+tests.bugs.core_2305_test::test_1
 tests.bugs.core_2308_test::test_1
 tests.bugs.core_2315_test::test_1
 tests.bugs.core_2317_test::test_1
@@ -196,12 +201,14 @@ tests.bugs.core_2579_test::test_1
 tests.bugs.core_2584_test::test_1
 tests.bugs.core_2612_test::test_1
 tests.bugs.core_2615_test::test_1
+tests.bugs.core_2633_test::test_1
 tests.bugs.core_2651_test::test_1
 tests.bugs.core_2660_test::test_1
 tests.bugs.core_2697_test::test_1
 tests.bugs.core_2712_test::test_1
 tests.bugs.core_2720_test::test_1
 tests.bugs.core_2721_test::test_1
+tests.bugs.core_2729_test::test_1
 tests.bugs.core_2741_test::test_1
 tests.bugs.core_2755_test::test_1
 tests.bugs.core_2756_test::test_2
@@ -271,10 +278,12 @@ tests.bugs.core_3546_test::test_1
 tests.bugs.core_3547_test::test_1
 tests.bugs.core_3548_test::test_1
 tests.bugs.core_3549_test::test_1
+tests.bugs.core_3554_test::test_1
 tests.bugs.core_3557_test::test_1
 tests.bugs.core_3569_test::test_1
 tests.bugs.core_3579_test::test_1
 tests.bugs.core_3594_test::test_1
+tests.bugs.core_3610_test::test_1
 tests.bugs.core_3611_test::test_1
 tests.bugs.core_3614_test::test_1
 tests.bugs.core_3617_test::test_1
@@ -307,6 +316,7 @@ tests.bugs.core_3992_test::test_1
 tests.bugs.core_3998_test::test_1
 tests.bugs.core_4006_test::test_1
 tests.bugs.core_4036_test::test_1
+tests.bugs.core_4054_test::test_1
 tests.bugs.core_4067_test::test_1
 tests.bugs.core_4068_test::test_1
 tests.bugs.core_4073_test::test_1
@@ -327,6 +337,7 @@ tests.bugs.core_4144_test::test_1
 tests.bugs.core_4149_test::test_1
 tests.bugs.core_4158_test::test_1
 tests.bugs.core_4160_test::test_1
+tests.bugs.core_4161_test::test_1
 tests.bugs.core_4164_test::test_1
 tests.bugs.core_4173_test::test_1
 tests.bugs.core_4184_test::test_1
@@ -337,6 +348,7 @@ tests.bugs.core_4206_test::test_1
 tests.bugs.core_4212_test::test_1
 tests.bugs.core_4214_test::test_1
 tests.bugs.core_4227_test::test_1
+tests.bugs.core_4229_test::test_1
 tests.bugs.core_4244_test::test_1
 tests.bugs.core_4252_test::test_1
 tests.bugs.core_4258_test::test_1
@@ -348,12 +360,14 @@ tests.bugs.core_4281_test::test_1
 tests.bugs.core_4289_test::test_1
 tests.bugs.core_4319_test::test_1
 tests.bugs.core_4321_test::test_1
+tests.bugs.core_4326_test::test_1
 tests.bugs.core_4345_test::test_1
 tests.bugs.core_4350_test::test_2
 tests.bugs.core_4354_test::test_1
 tests.bugs.core_4366_test::test_1
 tests.bugs.core_4369_test::test_2
 tests.bugs.core_4381_test::test_1
+tests.bugs.core_4396_test::test_1
 tests.bugs.core_4398_test::test_1
 tests.bugs.core_4415_test::test_1
 tests.bugs.core_4417_test::test_1
@@ -376,6 +390,7 @@ tests.bugs.core_4572_test::test_1
 tests.bugs.core_4574_test::test_1
 tests.bugs.core_4585_test::test_1
 tests.bugs.core_4590_test::test_1
+tests.bugs.core_4604_test::test_1
 tests.bugs.core_4607_test::test_1
 tests.bugs.core_4618_test::test_2
 tests.bugs.core_4622_test::test_1
@@ -385,6 +400,7 @@ tests.bugs.core_4693_test::test_1
 tests.bugs.core_4694_test::test_1
 tests.bugs.core_4719_test::test_1
 tests.bugs.core_4729_test::test_1
+tests.bugs.core_4747_test::test_1
 tests.bugs.core_4748_test::test_1
 tests.bugs.core_4752_test::test_1
 tests.bugs.core_4760_test::test_1
@@ -465,6 +481,7 @@ tests.bugs.core_5570_test::test_1
 tests.bugs.core_5579_test::test_1
 tests.bugs.core_5620_test::test_1
 tests.bugs.core_5647_test::test_1
+tests.bugs.core_5648_test::test_1
 tests.bugs.core_5667_test::test_1
 tests.bugs.core_5685_test::test_1
 tests.bugs.core_5705_test::test_1
@@ -500,6 +517,7 @@ tests.bugs.core_5949_test::test_1
 tests.bugs.core_5957_test::test_1
 tests.bugs.core_5980_test::test_1
 tests.bugs.core_5982_test::test_1
+tests.bugs.core_5985_test::test_1
 tests.bugs.core_5991_test::test_1
 tests.bugs.core_6000_test::test_1
 tests.bugs.core_6023_test::test_1
@@ -582,6 +600,7 @@ tests.bugs.gh_6832_test::test_1
 tests.bugs.gh_6845_test::test_1
 tests.bugs.gh_6854_test::test_1
 tests.bugs.gh_6874_test::test_1
+tests.bugs.gh_6886_test::test_1
 tests.bugs.gh_6887_test::test_1
 tests.bugs.gh_6889_test::test_1
 tests.bugs.gh_6915_cs_cz_test::test_1
@@ -835,6 +854,7 @@ tests.functional.gtcs.test_parser_comments_in_sql::test_1
 tests.functional.gtcs.test_regexp_similar_to::test_1
 tests.functional.gtcs.test_returning_02::test_1
 tests.functional.gtcs.test_select_delete::test_1
+tests.functional.gtcs.test_sql_join_04::test_1
 tests.functional.gtcs.test_trigger_variable_assignment::test_1
 tests.functional.index.alter.test_01::test_1
 tests.functional.index.alter.test_02::test_1
@@ -940,6 +960,7 @@ tests.functional.intfunc.string.test_trunc_01::test_1
 tests.functional.intfunc.unlist.unlist_ascii_char_0_test::test_1
 tests.functional.intfunc.unlist.unlist_output_value_has_separator_test::test_1
 tests.functional.intfunc.unlist.unlist_simplified_form_test::test_1
+tests.functional.ltt.test_ltt_08aa7603::test_1
 tests.functional.ltt.test_ltt_use_in_read_only_db::test_1
 tests.functional.metacache.test_90a1086d::test_1
 tests.functional.metacache.test_ee28aa6f::test_1
@@ -1093,6 +1114,7 @@ tests.functional.syspriv.test_grant_revoke_any_ddl_right::test_1
 tests.functional.syspriv.test_grant_revoke_any_object::test_1
 tests.functional.syspriv.test_ignore_db_triggers::test_1
 tests.functional.syspriv.test_modify_ext_conn_pool::test_1
+tests.functional.syspriv.test_monitor_any_attachment::test_1
 tests.functional.syspriv.test_read_raw_pages::test_1
 tests.functional.syspriv.test_trace_any_attachment::test_1
 tests.functional.syspriv.test_use_gbak_utility::test_1

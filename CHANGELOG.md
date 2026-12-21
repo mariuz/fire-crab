@@ -32,7 +32,8 @@ v0.5.18 (2026-12-21) the trace service,
 v0.5.19 (2026-12-21) the trace's prepare, parameters and plans,
 v0.5.20 (2026-12-21) system privileges,
 v0.5.21 (2026-12-21) the services' privileges, GRANTED BY,
-v0.5.22 (2026-12-21) global mappings, a backup's own attachment. The full per-increment record is the git
+v0.5.22 (2026-12-21) global mappings, a backup's own attachment,
+v0.5.23 (2026-12-22) EXECUTE STATEMENT .. ON EXTERNAL. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -48,6 +49,12 @@ System privileges: a role's, RDB$ROLE_IN_USE and RDB$SYSTEM_PRIVILEGE, REVOKE DE
 no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL failure inside EXECUTE STATEMENT is
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
+
+## v0.5.23 — 2026-12-22
+
+EXECUTE STATEMENT .. ON EXTERNAL: an attachment of its own over the wire, in the caller's
+character set, ending with the caller's transaction; 16 of the 25 upstream tests that use it. The full sweep: 644 gates, 30,879 checks the same as the engine.
+The upstream suite: 1166 of 2894.
 
 ## 2026-12-21 — EXECUTE STATEMENT .. ON EXTERNAL (`crates/wire`)
 
