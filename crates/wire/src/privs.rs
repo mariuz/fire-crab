@@ -42,6 +42,10 @@ pub(super) const MONITOR_ANY_ATTACHMENT: u32 = 7;
 const CHANGE_SHUTDOWN_MODE: u32 = 5;
 const ACCESS_SHUTDOWN_DATABASE: u32 = 8;
 const USE_GFIX_UTILITY: u32 = 13;
+const USE_NBACKUP_UTILITY: u32 = 4;
+const USE_GBAK_UTILITY: u32 = 11;
+const USE_GSTAT_UTILITY: u32 = 12;
+const CHANGE_HEADER_SETTINGS: u32 = 15;
 pub(super) const IGNORE_DB_TRIGGERS: u32 = 14;
 pub(super) const USE_GRANTED_BY_CLAUSE: u32 = 20;
 const MODIFY_EXT_CONN_POOL: u32 = 25;
@@ -2122,6 +2126,17 @@ impl Ddl<'_> {
                 ])
             }
             "MAPPING" | "USER" => return Ok(()), // [user_refusal]
+            // BEGIN | END BACKUP alone is nbackup's, and USE_NBACKUP_UTILITY
+            // is enough for it (AlterDatabaseNode::checkPermission)
+            "DATABASE"
+                if first == "ALTER"
+                    && matches!(self.w(k), "BEGIN" | "END")
+                    && self.w(k + 1) == "BACKUP"
+                    && self.w(k + 2).is_empty()
+                    && self.user.holds(USE_NBACKUP_UTILITY) =>
+            {
+                return Ok(())
+            }
             "DATABASE" => return self.database(if first == "DROP" { DROP } else { ALTER }),
             "INDEX" => {
                 let relation = if first == "CREATE" {
@@ -2637,19 +2652,63 @@ pub(super) fn attach_refusal(
 /// A service action by a user who is no administrator. The engine asks
 /// the database for the matching system privilege; here the owner or role
 /// that holds one works over an attachment instead.
-pub(super) fn service_refusal(user: &str, spb: &[u8]) -> Option<EvalErr> {
-    use fire_crab_svc::action;
+pub(super) fn service_refusal(user: &str, spb: &[u8], role: Option<&str>) -> Option<EvalErr> {
+    use fire_crab_svc::{action, prp};
     if server_admin(user) {
         return None;
     }
-    Some(missing_system_privilege(match spb.first().copied().unwrap_or(0) {
-        action::BACKUP | action::RESTORE => "USE_GBAK_UTILITY",
-        action::DB_STATS => "USE_GSTAT_UTILITY",
-        action::NBAK | action::NREST => "USE_NBACKUP_UTILITY",
-        action::REPAIR | action::PROPERTIES | action::VALIDATE => "USE_GFIX_UTILITY",
-        action::ADD_USER | action::DELETE_USER | action::MODIFY_USER | action::DISPLAY_USER => "USER_MANAGEMENT",
+    // what the engine's own attachment for the action asks (jrd.cpp
+    // attachDatabase): the utility's privilege; gfix and gstat attach
+    // with no database triggers, so IGNORE_DB_TRIGGERS too; a header
+    // property CHANGE_HEADER_SETTINGS, a shutdown or online one
+    // CHANGE_SHUTDOWN_MODE (SHUT_database)
+    let act = spb.first().copied().unwrap_or(0);
+    let mut need: Vec<(u32, &str)> = match act {
+        action::BACKUP => vec![(USE_GBAK_UTILITY, "USE_GBAK_UTILITY")],
+        // (a restore's database is not there yet to ask)
+        action::RESTORE => return Some(missing_system_privilege("USE_GBAK_UTILITY")),
+        action::DB_STATS => vec![(USE_GSTAT_UTILITY, "USE_GSTAT_UTILITY"), (IGNORE_DB_TRIGGERS, "IGNORE_DB_TRIGGERS")],
+        action::NBAK | action::NREST => vec![(USE_NBACKUP_UTILITY, "USE_NBACKUP_UTILITY")],
+        action::REPAIR | action::PROPERTIES | action::VALIDATE => {
+            vec![(USE_GFIX_UTILITY, "USE_GFIX_UTILITY"), (IGNORE_DB_TRIGGERS, "IGNORE_DB_TRIGGERS")]
+        }
+        // (the users live in the security database, not one we open)
+        action::ADD_USER | action::DELETE_USER | action::MODIFY_USER | action::DISPLAY_USER => {
+            return Some(missing_system_privilege("USER_MANAGEMENT"))
+        }
         _ => return Some(EvalErr::Status(vec![StatusItem::Gds(335544788), StatusItem::Gds(335545114)])),
-    }))
+    };
+    let parsed = fire_crab_svc::parse(fire_crab_svc::Grammar::SpbStart, spb).ok();
+    if let (action::PROPERTIES, Some(b)) = (act, &parsed) {
+        let has = |tags: &[u8]| tags.iter().any(|t| b.first(*t).is_some());
+        if has(&[prp::SWEEP_INTERVAL, prp::SET_SQL_DIALECT, prp::WRITE_MODE, prp::RESERVE_SPACE, prp::ACCESS_MODE, prp::REPLICA_MODE]) {
+            need.push((CHANGE_HEADER_SETTINGS, "CHANGE_HEADER_SETTINGS"));
+        }
+        if has(&[
+            prp::SHUTDOWN_DB,
+            prp::DENY_NEW_ATTACHMENTS,
+            prp::DENY_NEW_TRANSACTIONS,
+            prp::FORCE_SHUTDOWN,
+            prp::ATTACHMENTS_SHUTDOWN,
+            prp::TRANSACTIONS_SHUTDOWN,
+            prp::SHUTDOWN_MODE,
+            prp::ONLINE_MODE,
+        ]) {
+            need.push((CHANGE_SHUTDOWN_MODE, "CHANGE_SHUTDOWN_MODE"));
+        }
+    }
+    let db = parsed
+        .as_ref()
+        .and_then(|b| b.text(fire_crab_svc::spb::DBNAME))
+        .and_then(|name| super::load_database(&super::resolve_db_alias(&name).unwrap_or(name)));
+    let who = match &db {
+        Some(db) if above_checks(db, user) => return None,
+        Some(db) => Some(who(db, user, role)),
+        None => None,
+    };
+    need.iter()
+        .find(|(n, _)| !who.as_ref().is_some_and(|w| w.holds(*n)))
+        .map(|(_, name)| missing_system_privilege(name))
 }
 
 /// DROP DATABASE: its owner, or whoever holds DROP_DATABASE.

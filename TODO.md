@@ -399,6 +399,13 @@ tests that met one:
       UPDATE and DELETE with PROTECT_SYS_TAB (335545030) but per table - RDB$TYPES rows of
       RDB$SYSTEM_FLAG 0 for CREATE_USER_TYPES - and functional/syspriv test_create_user_types
       stops on it. Measure every table's rule before turning it on: gates may write the catalog.
+      gstat through the service manager answers the header pages alone: data, index, record-version and
+      system-relation statistics are refused (335544378) - functional/syspriv test_use_gstat_utility
+      stops on it now that its privileges are checked. A service property `set_sql_dialect` other than
+      1 or 3 answers 335544378 too, where the engine says *Database dialect @1 is not a valid dialect*,
+      *Valid database dialects are 1 and 3*, *Database dialect not changed* (and warns on 3 -> 1).
+      gstat's "Gstat execution time" line is printed in UTC; the engine prints the server's local time
+      (measured 2026-12-21 on the same machine: 15:55 against 17:52).
       RDB$SYSTEM_PRIVILEGE in a view stores its number as a blr_long literal; the engine's is a blr_short
       (MAKE_system_privilege) - unmeasured whether any reader of RDB$VIEW_BLR notices.
 - [ ] Service properties not converted: the SQL dialect, deny-new-attachments / -transactions, replica mode;

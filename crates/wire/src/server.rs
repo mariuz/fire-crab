@@ -5010,6 +5010,7 @@ impl Database {
             (want.force_write, hdr_flags::FORCE_WRITE, "forced writes"),
             (want.no_reserve, hdr_flags::NO_RESERVE, "no reserve"),
             (want.read_only, hdr_flags::READ_ONLY, "read only"),
+            (want.dialect3, hdr_flags::SQL_DIALECT_3, "dialect 3"),
         ] {
             if let Some(on) = want_on {
                 if (flags & bit != 0) != on {
@@ -7206,6 +7207,34 @@ fn serve_service(
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!("[srv] op_service_attach ok, handle 1");
     }
+    // the attach's role: a service's system privileges are its user's
+    // in the database an action names, with this role (the engine's
+    // service attaches there as that user and role)
+    // (scanned, not parsed: a version-2 attach SPB is tag, one-byte
+    // length, data throughout, and carries tags the parser refuses -
+    // fbsvcmgr's 0x76 and 0x77, measured)
+    let svc_role: Option<String> = {
+        let mut i = if spb.first() == Some(&2) { 2 } else { 1 };
+        let mut found = None;
+        while i + 1 < spb.len() {
+            let end = i + 2 + spb[i + 1] as usize;
+            let Some(data) = spb.get(i + 2..end) else { break };
+            if spb[i] == fire_crab_svc::spb::SQL_ROLE_NAME {
+                found = Some(data.to_vec());
+                break;
+            }
+            i = end;
+        }
+        found
+    }
+    .and_then(|data| {
+            let t = String::from_utf8_lossy(&data).trim().to_string();
+            let name = match t.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+                Some(q) => q.replace("\"\"", "\""),
+                None => t.to_uppercase(),
+            };
+            (!name.is_empty()).then_some(name)
+        });
     // `gbak -se` SPEAKS THE OLD PROTOCOL: its whole command line rides
     // the version-3 attach SPB as isc_spb_command_line (each argument
     // wrapped in 0xFF, UtilSvc.h:159) and op_service_start carries a
@@ -7409,7 +7438,7 @@ fn serve_service(
                     respond(s, enc, 0)?;
                     continue;
                 }
-                if let Some(e) = privs::service_refusal(user, &spb) {
+                if let Some(e) = privs::service_refusal(user, &spb, svc_role.as_deref()) {
                     respond_eval_error(s, enc, &e)?;
                     continue;
                 }
@@ -7874,9 +7903,15 @@ fn run_service_action(spb: &[u8]) -> Result<String, SpecialErr> {
         if let Some(n) = int(prp::SWEEP_INTERVAL) {
             want.sweep_interval = Some(n);
         }
-        // the SQL dialect, deny-new-*, a replica mode: not converted
+        match int(prp::SET_SQL_DIALECT) {
+            Some(1) => want.dialect3 = Some(false),
+            Some(3) => want.dialect3 = Some(true),
+            Some(_) => return Err(SpecialErr::Plain(GDS_WISH_LIST)),
+            None => {}
+        }
+        // deny-new-*, a replica mode: not converted
         if !want.any()
-            || [prp::SET_SQL_DIALECT, prp::DENY_NEW_ATTACHMENTS, prp::DENY_NEW_TRANSACTIONS, prp::REPLICA_MODE]
+            || [prp::DENY_NEW_ATTACHMENTS, prp::DENY_NEW_TRANSACTIONS, prp::REPLICA_MODE]
                 .iter()
                 .any(|t| b.items.iter().skip(1).any(|c| c.tag == *t))
         {
@@ -10719,7 +10754,7 @@ fn mon_rows(
     put("MON$NEXT_TRANSACTION", Value::Int(head.next_transaction as i64));
     put("MON$PAGE_BUFFERS", Value::Int(head.page_buffers as i64));
     put("MON$NEXT_ATTACHMENT", Value::Int(head.next_attachment_id as i64));
-    put("MON$SQL_DIALECT", Value::Int(3));
+    put("MON$SQL_DIALECT", Value::Int(head.dialect() as i64));
     put("MON$SHUTDOWN_MODE", Value::Int(head.shutdown_mode as i64));
     put("MON$REPLICA_MODE", Value::Int(head.replica_mode as i64));
     put("MON$BACKUP_STATE", Value::Int(head.backup_mode as i64));
@@ -46384,6 +46419,9 @@ struct HeaderDpb {
     /// other one answers `isc_read_only_database`), and it is what
     /// decides whether the database answers a write at all.
     read_only: Option<bool>,
+    /// `gfix -sql_dialect 1|3` (the service's isc_spb_prp_set_sql_dialect):
+    /// hdr_SQL_dialect_3 (0x10) on for 3, off for 1 (PAG_set_db_SQL_dialect)
+    dialect3: Option<bool>,
 }
 
 impl HeaderDpb {
@@ -46393,6 +46431,7 @@ impl HeaderDpb {
             || self.page_buffers.is_some()
             || self.sweep_interval.is_some()
             || self.read_only.is_some()
+            || self.dialect3.is_some()
     }
 
     /// Everything EXCEPT the mode - the items a read-only database
@@ -46402,6 +46441,7 @@ impl HeaderDpb {
             || self.no_reserve.is_some()
             || self.page_buffers.is_some()
             || self.sweep_interval.is_some()
+            || self.dialect3.is_some()
     }
 }
 
