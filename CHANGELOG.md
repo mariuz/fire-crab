@@ -31,7 +31,8 @@ v0.5.17 (2026-12-21) plan lines for aggregates,
 v0.5.18 (2026-12-21) the trace service,
 v0.5.19 (2026-12-21) the trace's prepare, parameters and plans,
 v0.5.20 (2026-12-21) system privileges,
-v0.5.21 (2026-12-21) the services' privileges, GRANTED BY. The full per-increment record is the git
+v0.5.21 (2026-12-21) the services' privileges, GRANTED BY,
+v0.5.22 (2026-12-21) global mappings, a backup's own attachment. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -47,6 +48,12 @@ System privileges: a role's, RDB$ROLE_IN_USE and RDB$SYSTEM_PRIVILEGE, REVOKE DE
 no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL failure inside EXECUTE STATEMENT is
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
+
+## v0.5.22 — 2026-12-21
+
+Raw page reads, global mappings, a service backup that attaches as its user and fires ON CONNECT,
+gbak -se by a non-administrator; syspriv 16 of 21. The full sweep: 644 gates, 30,879 checks the same as the engine.
+The upstream suite: 1144 of 2893.
 
 ## 2026-12-21 — raw page reads, global mappings, a backup's own attachment (`crates/wire`)
 

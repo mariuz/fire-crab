@@ -1085,6 +1085,7 @@ tests.functional.sqlite.test_fc7bd6358f::test_1
 tests.functional.syspriv.test_access_any_object::test_1
 tests.functional.syspriv.test_access_shutdown_database::test_1
 tests.functional.syspriv.test_change_header_settings::test_1
+tests.functional.syspriv.test_change_mapping_rules::test_1
 tests.functional.syspriv.test_change_shutdown_mode::test_1
 tests.functional.syspriv.test_create_privileged_roles::test_1
 tests.functional.syspriv.test_drop_database::test_1
@@ -1092,7 +1093,9 @@ tests.functional.syspriv.test_grant_revoke_any_ddl_right::test_1
 tests.functional.syspriv.test_grant_revoke_any_object::test_1
 tests.functional.syspriv.test_ignore_db_triggers::test_1
 tests.functional.syspriv.test_modify_ext_conn_pool::test_1
+tests.functional.syspriv.test_read_raw_pages::test_1
 tests.functional.syspriv.test_trace_any_attachment::test_1
+tests.functional.syspriv.test_use_gbak_utility::test_1
 tests.functional.syspriv.test_use_granted_by_clause::test_1
 tests.functional.syspriv.test_use_nbackup_utility::test_1
 tests.functional.table.alter.test_03::test_1
@@ -1140,7 +1143,9 @@ tests.functional.tabloid.test_pg_13918::test_1
 tests.functional.tabloid.test_pg_14421::test_1
 tests.functional.tabloid.test_snd_7795_20120706_1249::test_1
 tests.functional.trigger.database.test_connect_01::test_1
+tests.functional.trigger.database.test_connect_02::test_1
 tests.functional.trigger.database.test_connect_03::test_1
+tests.functional.trigger.database.test_connect_04::test_1
 tests.functional.trigger.database.test_transaction_start_multiple_with_normal_finish::test_1
 tests.functional.util.test_gfix_read_only_error::test_1
 tests.functional.view.create.test_01::test_1
