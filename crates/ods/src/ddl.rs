@@ -14833,7 +14833,15 @@ pub fn grant_role(
     for grantee in grantees {
         let kind = grantee.kind_in(file, page_size);
         let grantee = &grantee.name;
-        if revoke {
+        if revoke && default {
+            // REVOKE DEFAULT takes the DEFAULT away and leaves the grant:
+            // its RDB$FIELD_NAME 'D' becomes NULL (measured)
+            let rows = privilege_rows(file, page_size, (&role, 13), (grantee, kind), 'M', None)?;
+            let rel = crate::resolve_relation(file, page_size, "RDB$USER_PRIVILEGES").ok_or("no RDB$USER_PRIVILEGES")?;
+            if patch_system_row(file, page_size, "RDB$USER_PRIVILEGES", rel, rows, &[("RDB$FIELD_NAME", SysValue::Null)]).is_err() {
+                note_revoke_miss('M', (&role, false), (grantee, kind));
+            }
+        } else if revoke {
             let rows = privilege_rows(file, page_size, (&role, 13), (grantee, kind), 'M', None)?;
             if delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", rows)? == 0 {
                 note_revoke_miss('M', (&role, false), (grantee, kind));

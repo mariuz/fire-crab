@@ -50,6 +50,24 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   ALLOW is not enforced yet. Upstream: test_trace_any_attachment and test_access_shutdown_database pass
   (2 of the 21 syspriv tests; none did).
 
+## 2026-12-21 — RDB$ROLE_IN_USE, RDB$SYSTEM_PRIVILEGE and REVOKE DEFAULT (`crates/wire/src/server.rs`, `crates/ods`, `crates/dsql`)
+
+- `RDB$ROLE_IN_USE(<name>)` and `RDB$SYSTEM_PRIVILEGE(<privilege>)`, which were refused, in a query and in a
+  view: the session's roles in use are its role, the roles granted to it by DEFAULT and what they bring
+  (scl.epp `findGrantedRoles`), and one above the checks has RDB$ADMIN in use and every privilege (measured:
+  SYSDBA's `RDB$ROLE_IN_USE('RDB$ADMIN')` is TRUE, other roles FALSE). The privilege keyword is its number,
+  as parse.y's `MAKE_system_privilege` makes it; a view stores it as a blr_long literal where the engine
+  stores a blr_short.
+- A view whose expression column names a column bare over two tables (`UPPER(MON$DATABASE_NAME)` over
+  MON$DATABASE cross-joined to RDB$ROLES), which was refused: the column BLR is compiled with the
+  catalog, as the UNION path already was, and stores the engine's bytes (measured).
+- isc_dpb_no_db_triggers, which was ignored: the attachment fires no database trigger, and asks for
+  the IGNORE_DB_TRIGGERS system privilege first - without it the attach is refused with the engine's
+  `Unable to perform operation / System privilege IGNORE_DB_TRIGGERS is missing` (jrd.cpp
+  `validateAccess`).
+- `REVOKE DEFAULT <role> FROM USER <u>`, which was refused, takes the DEFAULT away and leaves the grant:
+  RDB$USER_PRIVILEGES.RDB$FIELD_NAME 'D' becomes NULL (measured).
+
 ## 2026-12-21 — isql's AUTOTERM probe is not traced (`crates/wire/src/server.rs`)
 
 - A text isql sends with PREPARE_REQUIRE_SEMICOLON that ends before its `;` fails with "Unexpected end of

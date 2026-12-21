@@ -389,6 +389,10 @@ tests that met one:
 - [ ] Users, what is left: the store is the PROCESS's (persist it); effect at once, not at
       commit; `SEC$DB_CREATORS`, mappings; system privileges past those privs.rs asks for
       (functional/syspriv), `SHOW GRANTS`.
+      `EXECUTE STATEMENT ... ON EXTERNAL` is refused: an outbound attachment (to this server
+      or another) is not modelled - functional/syspriv test_monitor_any_attachment stops on it.
+      RDB$SYSTEM_PRIVILEGE in a view stores its number as a blr_long literal; the engine's is a blr_short
+      (MAKE_system_privilege) - unmeasured whether any reader of RDB$VIEW_BLR notices.
 - [ ] Service properties not converted: the SQL dialect, deny-new-attachments / -transactions, replica mode;
       `MON$PAGE_BUFFERS` where the header says 0.
 - [ ] The explained plan (`isc_info_sql_explain_plan`) answers nothing; needs the cost-based join order.

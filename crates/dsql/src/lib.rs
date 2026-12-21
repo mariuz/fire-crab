@@ -7023,8 +7023,10 @@ impl<'a> P<'a> {
 
 /// The engine's system functions this compiler emits as blr_sys_function
 /// (SysFunction.cpp's table, minus the ones whose SQL spelling carries
-/// more than a value list: ENCRYPT / DECRYPT, RSA_*, RDB$SYSTEM_PRIVILEGE
-/// - and HASH .. USING, which 2196 refuses). Each with its (min, max)
+/// more than a value list: ENCRYPT / DECRYPT, RSA_* - and HASH .. USING,
+/// which 2196 refuses). RDB$SYSTEM_PRIVILEGE arrives with its keyword
+/// already its number (the server's rewrite_system_privilege); the engine
+/// stores that as a blr_short literal, this as a blr_long. Each with its (min, max)
 /// argument count; the special spellings are rewritten in
 /// [P::sys_function].
 const SYS_FUNCTIONS: &[(&str, usize, usize)] = &[
@@ -7041,7 +7043,7 @@ const SYS_FUNCTIONS: &[(&str, usize, usize)] = &[
     ("MINVALUE", 1, 255), ("MOD", 2, 2), ("NORMALIZE_DECFLOAT", 1, 1), ("OVERLAY", 3, 4),
     ("PI", 0, 0), ("POSITION", 2, 3), ("POWER", 2, 2), ("QUANTIZE", 2, 2), ("RAND", 0, 0),
     ("RDB$GET_CONTEXT", 2, 2), ("RDB$GET_TRANSACTION_CN", 1, 1), ("RDB$ROLE_IN_USE", 1, 1),
-    ("RDB$SET_CONTEXT", 3, 3), ("REPLACE", 3, 3), ("REVERSE", 1, 1), ("RIGHT", 2, 2),
+    ("RDB$SET_CONTEXT", 3, 3), ("RDB$SYSTEM_PRIVILEGE", 1, 1), ("REPLACE", 3, 3), ("REVERSE", 1, 1), ("RIGHT", 2, 2),
     ("ROUND", 1, 2), ("RPAD", 2, 3), ("SIGN", 1, 1), ("SIN", 1, 1), ("SINH", 1, 1),
     ("SQRT", 1, 1), ("TAN", 1, 1), ("TANH", 1, 1), ("TOTALORDER", 2, 2), ("TRUNC", 1, 2),
     ("UNICODE_CHAR", 1, 1), ("UNICODE_VAL", 1, 1), ("UUID_TO_CHAR", 1, 1),

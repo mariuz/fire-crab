@@ -42,6 +42,7 @@ pub(super) const MONITOR_ANY_ATTACHMENT: u32 = 7;
 const CHANGE_SHUTDOWN_MODE: u32 = 5;
 const ACCESS_SHUTDOWN_DATABASE: u32 = 8;
 const USE_GFIX_UTILITY: u32 = 13;
+pub(super) const IGNORE_DB_TRIGGERS: u32 = 14;
 const DROP_DATABASE: u32 = 10;
 const SELECT_ANY_OBJECT: u32 = 16;
 const ACCESS_ANY_OBJECT: u32 = 17;
@@ -472,6 +473,25 @@ fn who(db: &Database, name: &str, role: Option<&str>) -> Who {
         });
         Who { name: name.into(), roles, system }
     })
+}
+
+/// The session's roles in use and its system privilege bits: what
+/// RDB$ROLE_IN_USE and RDB$SYSTEM_PRIVILEGE answer. One above the checks
+/// has RDB$ADMIN in use and every privilege (measured: SYSDBA's
+/// `RDB$ROLE_IN_USE('RDB$ADMIN')` is TRUE).
+pub(super) fn session_roles(db: &Database) -> (BTreeSet<String>, u64) {
+    let name = session_user();
+    let role = current_role();
+    if above_checks(db, &name) {
+        let mut roles = BTreeSet::new();
+        roles.insert("RDB$ADMIN".to_string());
+        if role != NO_ROLE && !role.is_empty() {
+            roles.insert(role);
+        }
+        return (roles, !0);
+    }
+    let w = who(db, &name, Some(&role));
+    (w.roles, w.system)
 }
 
 pub(super) fn session_user() -> String {

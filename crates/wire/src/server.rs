@@ -853,6 +853,39 @@ fn unxdr_element(b: &[u8], at: &mut usize, dtype: u8, elem_len: usize) -> Option
 /// engine's default `"PUBLIC", "SYSTEM"`; the other SYSTEM variables
 /// answered are CURRENT_USER, CURRENT_SCHEMA and ENGINE_VERSION; an
 /// unknown one is NULL. None = nothing to rewrite.
+/// `RDB$SYSTEM_PRIVILEGE(<privilege>)` takes a KEYWORD, which the grammar
+/// turns into the privilege's number (parse.y `system_privilege`); here the
+/// text does the same before planning, so the call is one of an integer.
+/// A name that is no privilege stays as written, and fails as a column.
+fn rewrite_system_privilege(sql: &str) -> Option<String> {
+    let up = sql.to_ascii_uppercase();
+    if !up.contains("RDB$SYSTEM_PRIVILEGE") {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut from = 0;
+    let mut changed = false;
+    while let Some(rel) = up[from..].find("RDB$SYSTEM_PRIVILEGE") {
+        let at = from + rel + "RDB$SYSTEM_PRIVILEGE".len();
+        out.push_str(&sql[from..at]);
+        from = at;
+        let rest = &sql[at..];
+        let Some(open) = rest.find(|c: char| !c.is_whitespace()).filter(|&i| rest[i..].starts_with('(')) else { continue };
+        let Some(close) = rest[open..].find(')') else { continue };
+        let word = rest[open + 1..open + close].trim();
+        if let Ok(m) = system_privilege_mask(&[word.to_string()]) {
+            let id = m.iter().enumerate().find(|(_, b)| **b != 0).map(|(i, b)| i * 8 + b.trailing_zeros() as usize);
+            if let Some(id) = id {
+                out.push_str(&format!("({id})"));
+                from = at + open + close + 1;
+                changed = true;
+            }
+        }
+    }
+    out.push_str(&sql[from..]);
+    changed.then_some(out)
+}
+
 fn rewrite_system_sql(sql: &str) -> Option<String> {
     let up = sql.to_ascii_uppercase();
     if !up.contains("RDB$GET_CONTEXT") && !up.contains("PARSE_UNQUALIFIED_NAMES") {
@@ -21727,6 +21760,9 @@ fn fire_db_triggers(
     ctx: &SessionCtx,
     event: i64,
 ) -> Result<(), ExecErr> {
+    if NO_DB_TRIGGERS.with(|n| n.get()) {
+        return Ok(());
+    }
     let defs = {
         let Some(db) = database.as_ref() else { return Ok(()) };
         // the catalog is only worth reading when this file HAS one of
@@ -36738,6 +36774,11 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         return None; // WITH CHECK OPTION: a later slice
     }
     let dbr = db.as_ref()?;
+    // RDB$SYSTEM_PRIVILEGE's keyword as its number for the plan and the
+    // BLR; the source is kept as written
+    let written = select;
+    let rewritten = rewrite_system_privilege(select);
+    let select = rewritten.as_deref().unwrap_or(select);
     let tr = |what: &str| {
         if trace_on() {
             eprintln!("[srv] create view {}: refused at {}", name, what);
@@ -36855,7 +36896,15 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     let agg = fire_crab_dsql::compile_view_aggregate(&compiled, out_cols.len());
     let col_blrs = match &agg {
         Some((_, c)) => c.iter().cloned().map(Some).collect(),
-        None => match fire_crab_dsql::compile_view_columns(&compiled) {
+        // (a bare name over two streams resolves through the catalog, as
+        // the engine's does: `UPPER(MON$DATABASE_NAME)` over MON$DATABASE
+        // cross-joined to RDB$ROLES)
+        None => match {
+            fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &compiled));
+            let c = fire_crab_dsql::compile_view_columns(&compiled);
+            fire_crab_dsql::set_catalog(Vec::new());
+            c
+        } {
             Some(c) => c,
             None => {
                 tr("the column BLR (outside the dsql crate's surface)");
@@ -36926,7 +36975,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
             }
         },
     };
-    Some((Plan::CreateView { name, blr, source: select.to_string(), fields, contexts }, Vec::new()))
+    Some((Plan::CreateView { name, blr, source: written.to_string(), fields, contexts }, Vec::new()))
 }
 
 /// The contexts a view's BLR names, as RDB$VIEW_RELATIONS rows: each relation
@@ -39786,12 +39835,12 @@ fn plan_grant_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             return None;
         }
     }
-    // GRANT DEFAULT <role>; REVOKE DEFAULT takes only that away, which is
-    // not modelled
+    // GRANT DEFAULT <role>; REVOKE DEFAULT <role> takes only the DEFAULT
+    // away and leaves the grant
     let mut role = s[verb_len..sep].trim();
     let mut default = false;
     if let Some((w, rest)) = role.split_once(char::is_whitespace) {
-        if !revoke && w.eq_ignore_ascii_case("DEFAULT") {
+        if w.eq_ignore_ascii_case("DEFAULT") {
             default = true;
             role = rest.trim();
         }
@@ -41218,6 +41267,29 @@ fn current_role() -> String {
 }
 
 /// `isc_dpb_sql_role_name` (60), as a name: upper-cased unless quoted.
+thread_local! {
+    /// isc_dpb_no_db_triggers was asked for and allowed: this attachment
+    /// fires no database trigger (jrd.cpp, ATT_no_db_triggers)
+    static NO_DB_TRIGGERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// isc_dpb_no_db_triggers (72) with a nonzero value.
+fn parse_dpb_no_db_triggers(dpb: &[u8]) -> bool {
+    if dpb.first() != Some(&1) {
+        return false;
+    }
+    let mut i = 1;
+    while i + 1 < dpb.len() {
+        let end = i + 2 + dpb[i + 1] as usize;
+        let Some(data) = dpb.get(i + 2..end) else { return false };
+        if dpb[i] == 72 {
+            return data.iter().any(|b| *b != 0) || data.is_empty();
+        }
+        i = end;
+    }
+    false
+}
+
 fn parse_dpb_role(dpb: &[u8]) -> Option<String> {
     if dpb.first() != Some(&1) {
         return None;
@@ -65020,6 +65092,8 @@ fn plan_query_outer(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>)
     // folded into plain SQL before planning - see [rewrite_system_sql]
     let sys = rewrite_system_sql(sql);
     let sql = sys.as_deref().unwrap_or(sql);
+    let privd = rewrite_system_privilege(sql);
+    let sql = privd.as_deref().unwrap_or(sql);
     let bare = unwrap_paren_query(sql);
     // (an error in a query wrapped around it would name a wrong place)
     if let Some((around, true)) = &bare {
@@ -66344,7 +66418,9 @@ fn plan_view(db: &Option<Database>, dbr: &Database, name: &str) -> Option<(Plan,
     let mut vparams: Vec<Option<Descriptor>> = Vec::new();
     // a trailing WITH CHECK OPTION is a DML rule, not part of the query
     // (review-caught: `SELECT COUNT(*) FROM VC` refused)
-    let (body, _) = strip_check_option(&vd.source);
+    // RDB$SYSTEM_PRIVILEGE's keyword is kept as written in the source
+    let privd = rewrite_system_privilege(&vd.source);
+    let (body, _) = strip_check_option(privd.as_deref().unwrap_or(&vd.source));
     // the body is a VIEW's, so its semi-joins are NOT hashed - see
     // [plan_query_inner_ctx]
     // A VIEW's ITEMS AND A COMPUTED BY EXPRESSION ARE STORED, NOT PREPARED
@@ -97488,11 +97564,21 @@ impl Drop for CurTxScope {
 /// it, since the statement may run that body. A read-only transaction, one whose first
 /// write was a savepoint's or a block's, and a statement that names
 /// neither keep what they have (None: refused, NULL).
+thread_local! {
+    /// The session's roles in use and its system privilege bits, as
+    /// RDB$ROLE_IN_USE / RDB$SYSTEM_PRIVILEGE read them: set before each
+    /// statement ([prime_ctx_tx]; [privs::session_roles] is memoised)
+    static SESSION_ROLES: std::cell::RefCell<Option<(std::collections::BTreeSet<String>, u64)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn prime_ctx_tx(database: &mut Option<Database>, text: &str) {
     let Some(db) = database.as_mut() else {
         CUR_TX.with(|c| c.set(None));
+        SESSION_ROLES.with(|r| *r.borrow_mut() = None);
         return;
     };
+    SESSION_ROLES.with(|r| *r.borrow_mut() = Some(privs::session_roles(db)));
     // a READ ONLY transaction is numbered too (measured on 2182: its
     // CURRENT_TRANSACTION and TRANSACTION_ID answer) - its id is the TIP's
     // like any other, only its writes are refused
@@ -99418,6 +99504,13 @@ enum RawExpr {
 /// live engine before it was written down - see qa/serve-real-functions.sh.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SysFn {
+    /// RDB$ROLE_IN_USE(name): is the role in use by the session - its
+    /// role, the roles granted to it by DEFAULT and what they bring
+    /// (findGrantedRoles, scl.epp); RDB$ADMIN for one above the checks
+    RoleInUse,
+    /// RDB$SYSTEM_PRIVILEGE(<privilege>): does the session hold it. The
+    /// keyword arrives as its number ([rewrite_system_privilege])
+    SystemPrivilege,
     /// QUANTIZE(x, y): x rounded HALF-UP to y's exponent, DECFLOAT(34)
     /// when x is one and DECFLOAT(16) for every other x (makeDecFloatResult)
     Quantize,
@@ -99876,6 +99969,8 @@ impl SysFn {
             SysFn::Reverse => "REVERSE",
             SysFn::BlobAppend => "BLOB_APPEND",
             SysFn::Abs => "ABS",
+            SysFn::RoleInUse => "RDB$ROLE_IN_USE",
+            SysFn::SystemPrivilege => "RDB$SYSTEM_PRIVILEGE",
             SysFn::Quantize => "QUANTIZE",
             SysFn::NormalizeDecfloat => "NORMALIZE_DECFLOAT",
             SysFn::CompareDecfloat => "COMPARE_DECFLOAT",
@@ -102088,6 +102183,8 @@ fn sysfn_named(word: &str) -> Option<SysFn> {
         "REVERSE" => SysFn::Reverse,
         "BLOB_APPEND" => SysFn::BlobAppend,
         "ABS" => SysFn::Abs,
+        "RDB$ROLE_IN_USE" => SysFn::RoleInUse,
+        "RDB$SYSTEM_PRIVILEGE" => SysFn::SystemPrivilege,
         "QUANTIZE" => SysFn::Quantize,
         "NORMALIZE_DECFLOAT" => SysFn::NormalizeDecfloat,
         "COMPARE_DECFLOAT" => SysFn::CompareDecfloat,
@@ -102647,6 +102744,7 @@ fn parse_sysfn_call(up: &str, b: &[char], pos: &mut usize) -> Option<RawExpr> {
     }
     let (min, max) = match f {
         SysFn::GetContext => (2, 2),
+        SysFn::RoleInUse | SysFn::SystemPrivilege => (1, 1),
         SysFn::SetContext => (3, 3),
         SysFn::Upper
         | SysFn::Lower
@@ -117677,6 +117775,7 @@ impl Expr {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 match f {
+                    SysFn::RoleInUse | SysFn::SystemPrivilege => Some(ExprType::Bool),
                     // typed above, before the operands are read
                     SysFn::Quantize | SysFn::NormalizeDecfloat | SysFn::CompareDecfloat | SysFn::TotalOrder => None,
                     // OVERLAY: its two text operands convert to text (a
@@ -120699,6 +120798,16 @@ impl Expr {
                     vs.push(v);
                 }
                 match f {
+                    SysFn::RoleInUse => {
+                        let name = fn_text(&vs[0]).trim_end().to_string();
+                        Value::Bool(SESSION_ROLES.with(|r| r.borrow().as_ref().is_some_and(|(roles, _)| roles.contains(&name))))
+                    }
+                    SysFn::SystemPrivilege => {
+                        let id = fn_text(&vs[0]).trim().parse::<u32>().unwrap_or(64);
+                        Value::Bool(
+                            id < 64 && SESSION_ROLES.with(|r| r.borrow().as_ref().is_some_and(|(_, bits)| bits >> id & 1 == 1)),
+                        )
+                    }
                     SysFn::Quantize | SysFn::NormalizeDecfloat | SysFn::CompareDecfloat | SysFn::TotalOrder => {
                         dec_fn_eval(f, &vs)?
                     }
@@ -151487,6 +151596,7 @@ fn expr_no_raise(e: &Expr, descs: &[Descriptor]) -> bool {
                 return false;
             }
             match f {
+                SysFn::RoleInUse | SysFn::SystemPrivilege => true,
                 SysFn::GetContext | SysFn::SetContext | SysFn::TzName => false,
                 // an operand's conversion, QUANTIZE's invalid operation
                 SysFn::Quantize | SysFn::NormalizeDecfloat | SysFn::CompareDecfloat | SysFn::TotalOrder => false,
@@ -154063,6 +154173,28 @@ fn after_auth(
     // attach had SUCCEEDED, so it went on to send a statement and got
     // the exception as that statement's failure, followed by a broken
     // connection (`08006`) when this end hung up.
+    // isc_dpb_no_db_triggers asks for the IGNORE_DB_TRIGGERS privilege
+    // (jrd.cpp validateAccess): without it the attach is refused,
+    // `Unable to perform operation / System privilege IGNORE_DB_TRIGGERS
+    // is missing` (28000)
+    NO_DB_TRIGGERS.with(|n| n.set(false));
+    if parse_dpb_no_db_triggers(&dpb) {
+        // (the check asks as this attachment's user, with its role)
+        privs::act_as(user, &database);
+        if let Some(db) = database.as_ref() {
+            if !privs::session_holds(db, privs::IGNORE_DB_TRIGGERS) {
+                let mut w = W::default();
+                w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+                w.int(1).int(335544788); // isc_adm_task_denied
+                w.int(1).int(335545112); // isc_miss_prvlg
+                w.int(2).bytes(b"IGNORE_DB_TRIGGERS");
+                w.int(0);
+                w.send(&mut s, &mut enc)?;
+                return Ok(());
+            }
+        }
+        NO_DB_TRIGGERS.with(|n| n.set(true));
+    }
     if let Err(e) = fire_db_triggers(&mut database, &SessionCtx { user, attach_id }, DB_TRIG_CONNECT)
     {
         if std::env::var("FC_SRV_TRACE").is_ok() {
@@ -180804,3 +180936,24 @@ mod builtins_round {
     }
 }
 
+#[cfg(test)]
+mod system_privilege_fn_tests {
+    use super::rewrite_system_privilege;
+
+    #[test]
+    fn the_keyword_becomes_its_number() {
+        // USER_MANAGEMENT is 1, TRACE_ANY_ATTACHMENT 6, USE_GSTAT_UTILITY 12
+        assert_eq!(
+            rewrite_system_privilege("select rdb$system_privilege(user_management) from rdb$database").as_deref(),
+            Some("select rdb$system_privilege(1) from rdb$database")
+        );
+        assert_eq!(
+            rewrite_system_privilege("select RDB$SYSTEM_PRIVILEGE ( TRACE_ANY_ATTACHMENT ), rdb$system_privilege(use_gstat_utility) from t")
+                .as_deref(),
+            Some("select RDB$SYSTEM_PRIVILEGE(6), rdb$system_privilege(12) from t")
+        );
+        // no such privilege: left as written, to fail as an unknown column
+        assert_eq!(rewrite_system_privilege("select rdb$system_privilege(nope) from t"), None);
+        assert_eq!(rewrite_system_privilege("select 1 from t"), None);
+    }
+}
