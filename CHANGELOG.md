@@ -25,7 +25,8 @@ v0.5.11 (2026-12-20) aggregates of expressions inside larger ones, the clock as 
 v0.5.12 (2026-12-20) RAND() and GEN_UUID() over a table, expressions over a derived table's aggregates,
 v0.5.13 (2026-12-20) triggers and stored functions, transaction triggers for statements,
 v0.5.14 (2026-12-21) a generator drawn over a join, three spellings the engine reads,
-v0.5.15 (2026-12-21) views over a derived table. The full per-increment record is the git
+v0.5.15 (2026-12-21) views over a derived table,
+v0.5.16 (2026-12-21) a large flush without the graph. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -34,6 +35,14 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.16 — 2026-12-21
+
+A large flush without the graph: a sweep over wide indexes no longer takes minutes and gigabytes to
+order its writes. The full sweep: 639 gates, 30,760 checks the same as the engine. One gate had news: `battery-svc-stats` again, the engine refusing its statistics service once under load and
+writing its header once more after answering; the gate now reads both servers again once the file is quiet
+(`qa/svc-stats.sh`), clean under a parallel load.
+The upstream suite: 1101 of 2893.
 
 ## 2026-12-21 — a large flush without the graph (`crates/cch`)
 
