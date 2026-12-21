@@ -64228,40 +64228,65 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
     .unwrap_or_default()
 }
 
-/// The legacy plan line of an AGGREGATE over one table, with no GROUP BY,
-/// HAVING, ORDER BY or DISTINCT - which this server works out at prepare,
-/// leaving no scan in its plan to read. Measured on 2182:
+/// The legacy plan line of an AGGREGATE over one table with no ORDER BY or
+/// DISTINCT - which this server works out at prepare, leaving no scan in its
+/// plan to read. Measured on 2182 over two rows and over 20,000:
 /// - the line is the scan its WHERE implies, as `SELECT .. FROM T WHERE ..`
 ///   reads (`PLAN ("PUBLIC"."T" NATURAL)`, `.. INDEX ("PUBLIC"."RDB$PRIMARY1")`,
-///   an alias alone), `COUNT(DISTINCT ..)` included;
-/// - a LONE `MIN(c)` / `MAX(c)` with no WHERE walks an index whose first
-///   segment is `c` in order - ascending for MIN, descending for MAX
-///   (`PLAN ("PUBLIC"."T" ORDER "PUBLIC"."T_ND")`) - and reads NATURAL
-///   when there is none. With a WHERE, or beside other aggregates, it is
-///   not measured, and answers nothing.
+///   an alias alone), `COUNT(DISTINCT ..)`, several aggregates and an
+///   expression over them (`COUNT(*) + 1`, `MAX(ID) + 1`) included;
+/// - a LONE `MIN(c)` / `MAX(c)` walks an index whose first segment is `c` in
+///   order - ascending for MIN, descending for MAX (`PLAN ("PUBLIC"."T" ORDER
+///   "PUBLIC"."T_ND")`) - with no WHERE, and reads NATURAL when there is none.
+///   Under a WHERE that reads NATURAL it is NATURAL, index or not; under one
+///   an index serves it is that scan when no index fits `c`, and when one does
+///   the engine weighs the two by the data (`ORDER .. INDEX (..)` over 20,000
+///   rows, the INDEX alone over two) - not answered;
+/// - a GROUP BY (HAVING alike) sorts that scan, `PLAN SORT ("PUBLIC"."T"
+///   NATURAL)`, when no index starts with a grouped column - when one does the
+///   engine walks it over 20,000 rows and sorts over two: not answered.
 fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<String> {
-    let (proj, table, wher, group, having, order) = split_query(sql)?;
-    if group.is_some() || having.is_some() || order.is_some() {
+    let (proj, table, wher, group, _having, order) = split_query(sql)?;
+    if order.is_some() {
         return None;
     }
     let up_proj = mask_literals(&proj.to_ascii_uppercase());
-    if find_word(&up_proj, "SELECT", 0).is_some() || find_word(&up_proj, "DISTINCT", 0) == Some(0) {
+    if find_word(&up_proj, "SELECT", 0).is_some()
+        || find_word(&up_proj, "DISTINCT", 0) == Some(0)
+        || find_word(&up_proj, "OVER", 0).is_some()
+    {
         return None;
     }
     let up_tab = mask_literals(&table.to_ascii_uppercase());
     if table.contains(['(', ',']) || find_word(&up_tab, "JOIN", 0).is_some() {
         return None;
     }
-    // every item a call of an aggregate, whole
-    let mut minmax: Option<(bool, String)> = None;
+    // an aggregate statement: grouped, or an aggregate call in its list
+    let calls_aggregate = ["COUNT", "SUM", "AVG", "MIN", "MAX"].iter().any(|f| {
+        let mut from = 0;
+        while let Some(k) = find_word(&up_proj, f, from) {
+            if up_proj[k + f.len()..].trim_start().starts_with('(') {
+                return true;
+            }
+            from = k + 1;
+        }
+        false
+    });
+    if group.is_none() && !calls_aggregate {
+        return None;
+    }
     let items = split_top_level_commas(proj);
-    for it in &items {
-        let (value, _) = split_alias(it.trim());
+    // a LONE item that is one MIN / MAX call, whole
+    let lone_minmax = (|| {
+        if items.len() != 1 || group.is_some() {
+            return None;
+        }
+        let (value, _) = split_alias(items[0].trim());
         let v = value.trim();
         let up = v.to_ascii_uppercase();
         let open = up.find('(')?;
         let func = up[..open].trim();
-        if !matches!(func, "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") || !v.ends_with(')') {
+        if !matches!(func, "MIN" | "MAX") || !v.ends_with(')') {
             return None;
         }
         // the parentheses close at the end and nowhere before it
@@ -64278,10 +64303,8 @@ fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<String> {
                 _ => {}
             }
         }
-        if matches!(func, "MIN" | "MAX") {
-            minmax = Some((func == "MAX", v[open + 1..v.len() - 1].trim().to_string()));
-        }
-    }
+        Some((func == "MAX", v[open + 1..v.len() - 1].trim().to_string()))
+    })();
     let read = |q: &str| -> Option<String> {
         let mut ps: Vec<Option<Descriptor>> = Vec::new();
         let plan = plan_query_inner(q, db, &mut ps)?;
@@ -64289,42 +64312,61 @@ fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<String> {
         (!line.is_empty()).then_some(line)
     };
     let filter = wher.map(|w| format!(" WHERE {w}")).unwrap_or_default();
-    match minmax {
-        None => {
-            let line = read(&format!("SELECT 1 FROM {table}{filter}"))?;
-            (!line.contains("PLAN SORT")).then_some(line)
-        }
-        Some((max, col)) => {
-            if items.len() != 1 || wher.is_some() || !col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '"') {
+    let scan = read(&format!("SELECT 1 FROM {table}{filter}"))?;
+    // (the line opens with its newline, as the engine's info item does)
+    if scan.contains("PLAN SORT") || !scan.starts_with("\nPLAN (") {
+        return None;
+    }
+    // the plain scan needs no index - a system table's included
+    if group.is_none() && lone_minmax.is_none() {
+        return Some(scan);
+    }
+    let dbr = db.as_ref()?;
+    let tname = canon_ident(table.split_whitespace().next()?)?;
+    let meta = dbr.relation_meta(&tname)?;
+    let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+    let ops = resolve_index_ops(dbr, meta.id, descs)?;
+    let usable = |o: &&IndexOp| o.retrievable && o.eval.is_none();
+    let fid_of = |col: &str| -> Option<usize> {
+        // a column as written, bare or under its one qualifier
+        let bare = match split_name_parts(col, 2) {
+            Some((parts, span)) if span == col.len() => parts.last().map(|p| if p.1 { p.0.replace("\"\"", "\"") } else { p.0.to_ascii_uppercase() })?,
+            _ => return None,
+        };
+        meta.columns.iter().find(|c| c.name == bare).map(|c| c.field_id as usize)
+    };
+    if let Some(g) = group {
+        // every grouped item a plain column, none leading an index
+        for it in split_top_level_commas(g) {
+            let fid = fid_of(it.trim())?;
+            if ops.iter().filter(usable).any(|o| o.segs.first().is_some_and(|s| s.0 == fid)) {
                 return None;
             }
-            // the natural line names the table as written (an alias alone)
-            let natural = read(&format!("SELECT 1 FROM {table}"))?;
-            if !natural.ends_with(" NATURAL)") {
-                return None;
-            }
-            // an index whose FIRST segment is the column, in the walk's
-            // direction - one, or none; two is not measured
-            let dbr = db.as_ref()?;
-            let tname = canon_ident(table.split_whitespace().next()?)?;
-            let meta = dbr.relation_meta(&tname)?;
-            let fid = meta.columns.iter().find(|c| Some(c.name.as_str()) == canon_ident(&col).as_deref())?.field_id as usize;
-            let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
-            let ops = resolve_index_ops(dbr, meta.id, descs)?;
-            let fits: Vec<&IndexOp> = ops
-                .iter()
-                .filter(|o| o.retrievable && o.eval.is_none() && o.descending == max && o.segs.first().is_some_and(|s| s.0 == fid))
-                .collect();
-            match fits.as_slice() {
-                [] => Some(natural),
-                [one] => {
-                    let (name, _) = index_error_names(dbr, &tname, one.id)?;
-                    let schema = if meta.id < 128 { "SYSTEM" } else { "PUBLIC" };
-                    Some(format!("{} ORDER \"{}\".\"{}\")", natural.strip_suffix(" NATURAL)")?, schema, name))
-                }
-                _ => None,
-            }
         }
+        return Some(format!("\nPLAN SORT ({}", scan.strip_prefix("\nPLAN (")?));
+    }
+    let Some((max, col)) = lone_minmax else {
+        return Some(scan);
+    };
+    // an index whose FIRST segment is the column, in the walk's direction
+    let fid = fid_of(&col)?;
+    let fits: Vec<&IndexOp> =
+        ops.iter().filter(usable).filter(|o| o.descending == max && o.segs.first().is_some_and(|s| s.0 == fid)).collect();
+    if wher.is_some() {
+        return if scan.ends_with(" NATURAL)") || fits.is_empty() { Some(scan) } else { None };
+    }
+    if !scan.ends_with(" NATURAL)") {
+        return None;
+    }
+    match fits.as_slice() {
+        [] => Some(scan),
+        // one, or none; two is not measured
+        [one] => {
+            let (name, _) = index_error_names(dbr, &tname, one.id)?;
+            let schema = if meta.id < 128 { "SYSTEM" } else { "PUBLIC" };
+            Some(format!("{} ORDER \"{}\".\"{}\")", scan.strip_suffix(" NATURAL)")?, schema, name))
+        }
+        _ => None,
     }
 }
 

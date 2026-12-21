@@ -36,6 +36,15 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — the plan line of a grouped aggregate, of several, of an expression over them (`qa/serve-real-aggplan.sh`, new)
+
+- `SELECT COUNT(*) FROM T GROUP BY S` (HAVING alike), `MIN(N), COUNT(*)`, `COUNT(*) + 1`, `MAX(ID) + 1`, a lone
+  `MIN` / `MAX` under a WHERE (Fixed): no PLAN line where the engine prints one. Measured on 2182 over two rows
+  and over 20,000: the scan the WHERE implies; a GROUP BY sorts it (`PLAN SORT ("PUBLIC"."T" NATURAL)`); a lone
+  MIN / MAX keeps its index walk only with no WHERE, under one that reads NATURAL it is NATURAL. Where the engine
+  weighs by the data - a grouped column leading an index (ORDER over 20,000 rows, SORT over two), a lone MIN / MAX
+  under an indexed WHERE with an index on its column, ORDER BY - this server still prints no line. 36 cases.
+
 ## 2026-12-21 — a view naming a column twice (`qa/serve-real-viewdupcol.sh`, new)
 
 - `CREATE VIEW V AS SELECT A, B, A FROM T`, `(X, X)`, `T.A, U.A`, `B AS A`, `X.*, U.B` over a derived table (Fixed):
