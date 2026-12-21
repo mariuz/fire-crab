@@ -391,6 +391,8 @@ tests that met one:
 - [ ] Users, what is left: the store is the PROCESS's (persist it); effect at once, not at
       commit; `SEC$DB_CREATORS`, mappings; system privileges past those privs.rs asks for
       (functional/syspriv), `SHOW GRANTS`.
+      psqlwrites' "MERGE, a record matched twice, taken once" read A=1 where the engine reads 3 once
+      under a -j4 sweep (2026-12-21) and passed alone on the same binary - a flake to watch.
       `EXECUTE STATEMENT ... ON EXTERNAL` is refused: an outbound attachment (to this server
       or another) is not modelled - functional/syspriv test_monitor_any_attachment stops on it.
       RDB$SYSTEM_PRIVILEGE in a view stores its number as a blr_long literal; the engine's is a blr_short

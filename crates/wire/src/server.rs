@@ -292,6 +292,65 @@ fn read_wire_bytes(s: &mut TcpStream, dec: &mut Option<Rc4>) -> std::io::Result<
     Ok(data)
 }
 
+/// Where a reply packet goes: the client's stream, or a capture that keeps
+/// it - so a DDL failure's status vector ([respond_ddl_meta]) can also be
+/// raised inside PSQL, where WHEN catches it.
+trait PacketSink {
+    fn put(&mut self, w: &W, enc: &mut Option<Rc4>) -> std::io::Result<()>;
+}
+impl PacketSink for TcpStream {
+    fn put(&mut self, w: &W, enc: &mut Option<Rc4>) -> std::io::Result<()> {
+        w.send(self, enc)
+    }
+}
+/// The packets a [PacketSink] was given, unsent.
+#[derive(Default)]
+struct Captured(Vec<Vec<u8>>);
+impl PacketSink for Captured {
+    fn put(&mut self, w: &W, _enc: &mut Option<Rc4>) -> std::io::Result<()> {
+        self.0.push(w.buf.clone());
+        Ok(())
+    }
+}
+impl Captured {
+    /// The first packet's status vector, when it is an op_response
+    /// carrying one: (op, handle, blob id x2, data length 0) then the
+    /// items up to isc_arg_end.
+    fn status(&self) -> Option<Vec<StatusItem>> {
+        let b = self.0.first()?;
+        let mut i = 0usize;
+        let mut int = |i: &mut usize| -> Option<i32> {
+            let v = i32::from_be_bytes(b.get(*i..*i + 4)?.try_into().ok()?);
+            *i += 4;
+            Some(v)
+        };
+        if int(&mut i)? != OP_RESPONSE {
+            return None;
+        }
+        for _ in 0..3 {
+            int(&mut i)?;
+        }
+        let len = int(&mut i)? as usize;
+        i += len + (4 - len % 4) % 4;
+        let mut v = Vec::new();
+        loop {
+            match int(&mut i)? {
+                0 => break,
+                1 => v.push(StatusItem::Gds(int(&mut i)?)),
+                2 => {
+                    let n = int(&mut i)? as usize;
+                    let s = String::from_utf8_lossy(b.get(i..i + n)?).into_owned();
+                    i += n + (4 - n % 4) % 4;
+                    v.push(StatusItem::Str(s));
+                }
+                ISC_ARG_NUMBER => v.push(StatusItem::Num(int(&mut i)?)),
+                _ => return None,
+            }
+        }
+        (!v.is_empty()).then_some(v)
+    }
+}
+
 /// An XDR writer that optionally encrypts on finish.
 #[derive(Default)]
 struct W {
@@ -2493,8 +2552,8 @@ thread_local! {
     static SEQ_FAILED_STEP: std::cell::RefCell<Option<Plan>> = const { std::cell::RefCell::new(None) };
 }
 
-fn respond_ddl_meta(
-    s: &mut TcpStream,
+fn respond_ddl_meta<K: PacketSink>(
+    s: &mut K,
     enc: &mut Option<Rc4>,
     plan: &Plan,
     err_text: &str,
@@ -2523,7 +2582,20 @@ fn respond_ddl_meta(
             .int(2)
             .bytes(format!("\"PUBLIC\".\"{}\"", n).as_bytes())
             .int(0);
-        w.send(s, enc)?;
+        s.put(&w, enc)?;
+        return Ok(true);
+    }
+    // DROP ROLE of none: *DROP ROLE @1 failed*, *Role @1 not found*, the
+    // name bare in both (measured, 42000)
+    if let (Plan::DropRole { name }, true) = (plan, lc.contains("not found")) {
+        let n = name.trim().trim_matches('"').to_ascii_uppercase();
+        let mut w = W::default();
+        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+        w.int(1).int(GDS_NO_META_UPDATE);
+        w.int(1).int(336397308).int(2).bytes(n.as_bytes());
+        w.int(1).int(336068763).int(2).bytes(n.as_bytes());
+        w.int(0);
+        s.put(&w, enc)?;
         return Ok(true);
     }
     // CREATE / ALTER ROLE naming no privilege: *<VERB> ROLE @1 failed*,
@@ -2546,7 +2618,7 @@ fn respond_ddl_meta(
             .int(2)
             .bytes(p.as_bytes())
             .int(0);
-        w.send(s, enc)?;
+        s.put(&w, enc)?;
         return Ok(true);
     }
     // the statement's "<VERB> @1 failed" item for the relation DDL that
@@ -2600,7 +2672,7 @@ fn respond_ddl_meta(
                     StatusItem::Str(format!("\"PUBLIC\".\"{}\"", dom.trim().trim_matches('"'))),
                 ],
             );
-            respond_eval_error(s, enc, &e)?;
+            s.put(&eval_error_packet(&e), enc)?;
             return Ok(true);
         }
     }
@@ -2623,7 +2695,7 @@ fn respond_ddl_meta(
                     StatusItem::Str(key),
                 ],
             );
-            respond_eval_error(s, enc, &e)?;
+            s.put(&eval_error_packet(&e), enc)?;
             return Ok(true);
         }
     }
@@ -2657,7 +2729,7 @@ fn respond_ddl_meta(
                     StatusItem::Str(key),
                 ],
             );
-            respond_eval_error(s, enc, &e)?;
+            s.put(&eval_error_packet(&e), enc)?;
             return Ok(true);
         }
     }
@@ -2677,7 +2749,7 @@ fn respond_ddl_meta(
                     StatusItem::Str(format!("\"{}\"", local)),
                 ],
             );
-            respond_eval_error(s, enc, &e)?;
+            s.put(&eval_error_packet(&e), enc)?;
             return Ok(true);
         }
     }
@@ -2689,7 +2761,7 @@ fn respond_ddl_meta(
                 qn.clone(),
                 vec![StatusItem::Gds(336068728), StatusItem::Str(qn)], // DYN 120
             );
-            respond_eval_error(s, enc, &e)?;
+            s.put(&eval_error_packet(&e), enc)?;
             return Ok(true);
         }
     }
@@ -2708,7 +2780,7 @@ fn respond_ddl_meta(
                 .int(1).int(335544570) // isc_dsql_command_err - "Invalid command"
                 .int(1).int(reason)
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -2733,7 +2805,7 @@ fn respond_ddl_meta(
                 w.int(1).int(336397259).int(2).bytes(format!("{}.{}", quoted, param).as_bytes())
                     .int(1).int(code).int(2).bytes(param.as_bytes()).int(2).bytes(quoted.as_bytes())
                     .int(0);
-                w.send(s, enc)?;
+                s.put(&w, enc)?;
                 return Ok(true);
             }
         }
@@ -2749,7 +2821,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397259).int(2).bytes(qn.as_bytes())
                 .int(1).int(336068864).int(2).bytes(qn.as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -2766,7 +2838,7 @@ fn respond_ddl_meta(
                 .int(1).int(verb).int(2).bytes(qn.as_bytes())
                 .int(1).int(336068840).int(2).bytes(a.as_bytes()).int(2).bytes(b.as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -2781,7 +2853,7 @@ fn respond_ddl_meta(
                 .int(1).int(verb).int(2).bytes(qn.as_bytes())
                 .int(1).int(336068850).int(2).bytes(format!("\"PUBLIC\".\"{}\"", view.trim()).as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -2806,7 +2878,7 @@ fn respond_ddl_meta(
                 w.int(2).bytes(o.as_bytes());
             }
             w.int(1).int(336003114).int(2).bytes(quoted(table).as_bytes()).int(2).bytes(what.as_bytes()).int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -2843,7 +2915,7 @@ fn respond_ddl_meta(
                     .int(1).int(verb).int(2).bytes(qn.as_bytes())
                     .int(1).int(kind_code).int(2).bytes(spelled.as_bytes())
                     .int(0);
-                w.send(s, enc)?;
+                s.put(&w, enc)?;
                 return Ok(true);
             }
         }
@@ -2870,7 +2942,7 @@ fn respond_ddl_meta(
                 .int(1).int(335544570)
                 .int(1).int(336397206).int(2).bytes(qn.as_bytes()) // isc_dsql_table_not_found
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -2922,7 +2994,7 @@ fn respond_ddl_meta(
             }
         }
         w.int(0);
-        w.send(s, enc)?;
+        s.put(&w, enc)?;
         return Ok(true);
     }
     // DROP TABLE of a missing name is the ONE nested reason: after the
@@ -2968,7 +3040,7 @@ fn respond_ddl_meta(
                 w.int(2).bytes(qt.as_bytes());
             }
             w.int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3037,7 +3109,7 @@ fn respond_ddl_meta(
                 w.int(2).bytes(a.as_bytes());
             }
             w.int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3063,7 +3135,7 @@ fn respond_ddl_meta(
                 w.int(2).bytes(a.as_bytes());
             }
             w.int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3080,7 +3152,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397278).int(2).bytes(qn.as_bytes()) // ALTER DOMAIN @1 failed
                 .int(1).int(336068768) // "Only one constraint allowed for a domain"
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3093,7 +3165,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397290).int(2).bytes(qn.as_bytes()) // CREATE PACKAGE @1 failed
                 .int(1).int(336068921).int(2).bytes(qn.as_bytes()) // Package @1 already exists
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3106,7 +3178,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397293).int(2).bytes(qn.as_bytes()) // DROP PACKAGE @1 failed
                 .int(1).int(336068864).int(2).bytes(qn.as_bytes()) // Package @1 not found
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3129,7 +3201,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397295).int(2).bytes(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
                 .int(1).int(dyn_code).int(2).bytes(qn.as_bytes()).int(2).bytes(memqn.as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
         if lc.contains("already exists") {
@@ -3139,7 +3211,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397295).int(2).bytes(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
                 .int(1).int(336068877).int(2).bytes(qn.as_bytes()) // Package body @1 already exists
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
         if lc.contains("not found") {
@@ -3149,7 +3221,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397295).int(2).bytes(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
                 .int(1).int(336068864).int(2).bytes(qn.as_bytes()) // Package @1 not found
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3162,7 +3234,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397275).int(2).bytes(qn.as_bytes()) // CREATE COLLATION @1 failed
                 .int(1).int(336068920).int(2).bytes(qn.as_bytes()) // Collation @1 already exists
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
         if lc.contains("invalid collation attributes") {
@@ -3172,7 +3244,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397275).int(2).bytes(qn.as_bytes())
                 .int(1).int(336068830) // Invalid collation attributes (no name arg)
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3185,7 +3257,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397276).int(2).bytes(qn.as_bytes()) // DROP COLLATION @1 failed
                 .int(1).int(336068760).int(2).bytes(qn.as_bytes()) // Collation @1 not found
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3197,7 +3269,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397322).int(2).bytes(m.name.as_bytes()).int(2).bytes(b"CREATE") // MAPPING @1 failed, @2
                 .int(1).int(335545079).int(2).bytes(m.name.as_bytes()) // Map @1 already exists
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
         if lc.contains("not found") {
@@ -3207,7 +3279,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397322).int(2).bytes(m.name.as_bytes()).int(2).bytes(b"ALTER")
                 .int(1).int(335545080).int(2).bytes(m.name.as_bytes()) // Map @1 not found
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3219,7 +3291,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397322).int(2).bytes(name.as_bytes()).int(2).bytes(b"DROP")
                 .int(1).int(335545080).int(2).bytes(name.as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3246,7 +3318,7 @@ fn respond_ddl_meta(
                 .int(1).int(verb).int(2).bytes(qn.as_bytes())
                 .int(1).int(336068822).int(2).bytes(qn.as_bytes()) // isc_dyn_gen_not_found
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3259,7 +3331,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397323).int(2).bytes(qn.as_bytes()) // isc_dsql_alter_sequence_failed
                 .int(1).int(336068896).int(2).bytes(qn.as_bytes()) // isc_dyn_cant_use_zero_increment
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3285,7 +3357,7 @@ fn respond_ddl_meta(
                     f.replace('\'', "''"), t.replace('\'', "''")
                 ).as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3308,7 +3380,7 @@ fn respond_ddl_meta(
                 .int(2).bytes(format!("\"{}\"", f).as_bytes())
                 .int(2).bytes(format!("\"PUBLIC\".\"{}\"", t.trim_end()).as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3325,7 +3397,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397288).int(2).bytes(qn.as_bytes()) // isc_dsql_drop_table_failed
                 .int(1).int(335544530) // isc_primary_key_ref (fixed message, no args)
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3342,7 +3414,7 @@ fn respond_ddl_meta(
                 .int(2).bytes(qt.as_bytes())
                 .int(2).bytes(format!("\"PUBLIC\".\"{}\"", view).as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3363,7 +3435,7 @@ fn respond_ddl_meta(
                 .int(1).int(335544611).int(2).bytes(qn.as_bytes()) // isc_field_name - "COLUMN @1"
                 .int(1).int(335544630).int(4).int(n) // isc_dependency
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
         // DROP TABLE / DROP VIEW (or their RECREATEs) refused because
@@ -3399,7 +3471,7 @@ fn respond_ddl_meta(
                 .int(1).int(kind).int(2).bytes(qn.as_bytes())
                 .int(1).int(335544630).int(4).int(n) // isc_dependency - "there are @1 dependencies"
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3422,7 +3494,7 @@ fn respond_ddl_meta(
                 .int(1).int(336068662) // view not found
                 .int(2).bytes(qn.as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
         // DROP VIEW of a missing name (or of a TABLE - probed): the
@@ -3451,7 +3523,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397207) // isc_dsql_view_not_found
                 .int(2).bytes(qn.as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
         // ALTER TABLE over a view or a missing name: the DROP TABLE
@@ -3469,7 +3541,7 @@ fn respond_ddl_meta(
                 .int(1).int(336397206) // isc_dsql_table_not_found, 42S02
                 .int(2).bytes(qn.as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
         if let Plan::DropTable { name } = plan {
@@ -3493,7 +3565,7 @@ fn respond_ddl_meta(
                 .int(2)
                 .bytes(qn.as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3519,7 +3591,7 @@ fn respond_ddl_meta(
                 .int(1)
                 .int(336068734) // DYN 126
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3580,7 +3652,7 @@ fn respond_ddl_meta(
                     }
                 }
                 w.int(0);
-                w.send(s, enc)?;
+                s.put(&w, enc)?;
                 return Ok(true);
             }
         }
@@ -3608,7 +3680,7 @@ fn respond_ddl_meta(
             .int(2)
             .bytes(err_text.trim().as_bytes())
             .int(0);
-        w.send(s, enc)?;
+        s.put(&w, enc)?;
         return Ok(true);
     }
     // A CONSTRAINT NAMED LIKE AN INDEX THAT EXISTS (measured on 2182): a
@@ -3631,7 +3703,7 @@ fn respond_ddl_meta(
                 .int(1).int(failed).int(2).bytes(qt.as_bytes())
                 .int(1).int(336068859).int(2).bytes(qi.as_bytes()) // isc_dyn_dup_index
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3651,7 +3723,7 @@ fn respond_ddl_meta(
                 .int(2).bytes(b"\"SYSTEM\".\"RDB$RELATION_CONSTRAINTS\"")
                 .int(1).int(GDS_IDX_KEY_VALUE).int(2).bytes(key.as_bytes())
                 .int(0);
-            w.send(s, enc)?;
+            s.put(&w, enc)?;
             return Ok(true);
         }
     }
@@ -3719,7 +3791,7 @@ fn respond_ddl_meta(
         w.int(2).bytes(qn.as_bytes());
     }
     w.int(0); // isc_arg_end
-    w.send(s, enc)?;
+    s.put(&w, enc)?;
     Ok(true)
 }
 /// isc_primary_key_required - "Primary key required on table @1"
@@ -93073,6 +93145,11 @@ fn respond_eval_error(s: &mut TcpStream, enc: &mut Option<Rc4>, e: &EvalErr) -> 
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!("[srv] respond_eval_error {:?}", e);
     }
+    eval_error_packet(e).send(s, enc)
+}
+
+/// The op_response [respond_eval_error] sends.
+fn eval_error_packet(e: &EvalErr) -> W {
     let mut w = W::default();
     w.int(OP_RESPONSE)
         .int(0)
@@ -93080,7 +93157,7 @@ fn respond_eval_error(s: &mut TcpStream, enc: &mut Option<Rc4>, e: &EvalErr) -> 
         .int(0) // blob id
         .int(0); // response data length
     eval_status_vector(&mut w, e);
-    w.send(s, enc)
+    w
 }
 
 /// Write the final value of each advanced generator back to the
@@ -142201,7 +142278,19 @@ fn run_dyn_statement(
         return match execute_dml(&plan, db, &[], ctx) {
             Ok(_) => Ok(None),
             Err(ExecErr::Eval(ev)) => Err(psql_raise(ev)),
-            Err(e) => Err(PsqlStop::Failed(e.to_string())),
+            Err(e) => {
+                // a DDL failure raises the status the client would have
+                // been answered ([respond_ddl_meta]), so WHEN catches it
+                // (`WHEN ANY` round `EXECUTE STATEMENT 'DROP ROLE <none>'`)
+                let text = e.to_string();
+                let mut cap = Captured::default();
+                if matches!(respond_ddl_meta(&mut cap, &mut None, &plan, &text), Ok(true)) {
+                    if let Some(v) = cap.status() {
+                        return Err(psql_raise(EvalErr::Status(v)));
+                    }
+                }
+                Err(PsqlStop::Failed(text))
+            }
         };
     }
     // anything else is a query: the ORDINARY planner, so a dynamic
