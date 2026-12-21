@@ -39,6 +39,13 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — isql's AUTOTERM probe is not traced (`crates/wire/src/server.rs`)
+
+- A text isql sends with PREPARE_REQUIRE_SEMICOLON that ends before its `;` fails with "Unexpected end of
+  command", which only asks isql for more; the engine traces neither that FAILED PREPARE_STATEMENT nor its
+  ERROR AT (dsql.cpp `avoidTrace`, jrd.cpp's filter), and now neither does this server. Upstream: gh_8409
+  passes.
+
 ## v0.5.19 — 2026-12-21
 
 The trace's prepare and free records, statement parameters and plans; an explained plan for a plain

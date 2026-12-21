@@ -96978,18 +96978,18 @@ thread_local! {
     /// then of each prepared statement by its handle
     static TRACE_PLAN: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
     static TRACE_STMT_PLANS: std::cell::RefCell<std::collections::HashMap<i32, (String, String)>> = std::cell::RefCell::new(std::collections::HashMap::new());
-    static TRACE_PREP: std::cell::RefCell<Option<(i32, String, Option<String>, std::time::Instant)>> =
+    static TRACE_PREP: std::cell::RefCell<Option<(i32, String, Option<String>, std::time::Instant, bool)>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// A prepare begins: its record waits for the answer (PREPARE_STATEMENT,
 /// or FAILED PREPARE_STATEMENT before the ERROR AT JStatement::prepare).
-fn trace_prepare_begins(handle: i32, sql: &str, tx_handle: i32) {
+fn trace_prepare_begins(handle: i32, sql: &str, tx_handle: i32, probe: bool) {
     if trace_att().is_none() {
         return;
     }
     let tra = trace_tx_line(tx_handle);
-    TRACE_PREP.with(|p| *p.borrow_mut() = Some((handle, sql.to_string(), tra, std::time::Instant::now())));
+    TRACE_PREP.with(|p| *p.borrow_mut() = Some((handle, sql.to_string(), tra, std::time::Instant::now(), probe)));
 }
 
 /// A statement as its records describe it (`register_sql_statement`): its
@@ -97306,9 +97306,20 @@ fn trace_on_send(buf: &[u8]) {
     let at = 20 + n + (4 - n % 4) % 4;
     let status = status_from_wire(buf.get(at..).unwrap_or(&[]));
     let failed = matches!(status.first(), Some(crate::trace::Status::Gds(c)) if *c != 0);
-    if let Some((h, sql, tra, at)) = TRACE_PREP.with(|p| p.borrow_mut().take()) {
+    if let Some((h, sql, tra, at, probe)) = TRACE_PREP.with(|p| p.borrow_mut().take()) {
         let ms = at.elapsed().as_millis();
         let plan = TRACE_PLAN.with(|p| p.borrow_mut().take());
+        // isql's SET AUTOTERM probe: a text sent with PREPARE_REQUIRE_SEMICOLON
+        // that ends before its `;` is "Unexpected end of command", which
+        // asks isql for more - the engine traces neither the failed
+        // prepare nor its error (dsql.cpp avoidTrace, jrd.cpp's
+        // transliterateException filter; gh_8409)
+        if failed && probe && status.iter().any(|s| matches!(s, crate::trace::Status::Gds(335544851))) {
+            TRACE_STMT_IDS.with(|m| m.borrow_mut().remove(&h));
+            TRACE_STMT_PLANS.with(|m| m.borrow_mut().remove(&h));
+            TRACE_FN.with(|c| c.set(None));
+            return;
+        }
         if failed {
             TRACE_STMT_IDS.with(|m| m.borrow_mut().remove(&h));
             TRACE_STMT_PLANS.with(|m| m.borrow_mut().remove(&h));
@@ -154748,7 +154759,7 @@ fn after_auth(
                     let text = stmt_text_decode(&sql, att_cs.id);
                     let text = text.trim_end();
                     let text = if need_semicolon { text.strip_suffix(';').unwrap_or(text).trim_end() } else { text };
-                    trace_prepare_begins(h, text, _prep_tr);
+                    trace_prepare_begins(h, text, _prep_tr, need_semicolon);
                 }
                 {
                         let mut raw_sql = stmt_text_decode(&sql, att_cs.id);
