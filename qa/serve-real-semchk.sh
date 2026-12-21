@@ -297,7 +297,7 @@ pin  "1 ...a scalar subquery over a derived table" "select (select first 1 x.id 
 err_differs "1 RECORDED LATERAL" "select * from t1 x, lateral (select x.id, x.id from rdb\$database) l;" "column ID $DUP L"
 err_differs "1 RECORDED a quoted \"id\" is the engine's -206" "select * from (select id, \"id\" from t1) dt;" "Column unknown|-\"id\""
 err_differs "1 RECORDED inside an EXECUTE BLOCK" "$(eb 'execute block returns (n integer) as begin select count(*) from (select id, id from t1) into n; suspend; end')" "column ID $DUP <unnamed>"
-err_differs "1 RECORDED a CREATE VIEW over the pair is the catalog's 23000" "create view v1 as select id, id from t1;" "violation of PRIMARY or UNIQUE KEY constraint"
+same "1 a CREATE VIEW over the pair is the catalog's 23000 (answers since the view column check)" "create view v1 as select id, id from t1;"
 err_differs "1 RECORDED CREATE PROCEDURE" "$(eb 'create procedure psem returns (n integer) as begin select count(*) from (select id, id from t1) into n; suspend; end')" "column ID $DUP <unnamed>"
 err_differs "1 RECORDED CREATE VIEW over an unnamed derived table" "create view vsem4 as select * from (select id, id from t1);" "column ID $DUP <unnamed>"
 
