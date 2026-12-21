@@ -36,6 +36,15 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — the plan line of an aggregate over one table
+
+- `SET PLAN ON` over an aggregate of one table (Converted): `SELECT COUNT(*) ..`, `SUM`, `AVG`, `COUNT(DISTINCT ..)`
+  printed no plan, the aggregate being worked out at prepare. The line is now the scan its WHERE implies, as the
+  engine prints it (`PLAN ("PUBLIC"."T" NATURAL)`, `.. INDEX ("PUBLIC"."RDB$PRIMARY1")`, an alias alone), and a lone
+  `MIN(c)` / `MAX(c)` with no WHERE walks the index whose first segment is `c` in its direction (`.. ORDER
+  "PUBLIC"."T_ND"`), NATURAL without one. Measured on 2182: 16 of 20 shapes; MIN / MAX with a WHERE or beside
+  other aggregates, GROUP BY and an expression around an aggregate still print nothing. Upstream: core_1215.
+
 ## v0.5.16 — 2026-12-21
 
 A large flush without the graph: a sweep over wide indexes no longer takes minutes and gigabytes to
