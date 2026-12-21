@@ -143,8 +143,15 @@ while [ $n -lt 3 ] && printf '%s' "$theirs" | grep -q '^REFUSED'; do
     theirs=$("$FCSVC" stats 127.0.0.1 "$REAL" "$SAMPLE" 2>&1 | strip_ts)
 done
 # ...and the file it was busy with has moved on since fire-crab read it (its
-# header's transaction numbers): read again, if it was read the first time
+# header's transaction numbers), and goes on moving for a moment after the
+# engine's answer: its service attachment writes the header once more as it
+# ends (seen twice under the sweep, v0.5.15 and v0.5.16: the engine's answer
+# Generation 10, fire-crab's read after it 11). So once the file is quiet,
+# BOTH are read again, the engine first, if fire-crab read it the first time
 if [ $n -gt 0 ] && ! printf '%s' "$ours" | grep -q '^REFUSED'; then
+    sleep 1
+    again=$("$FCSVC" stats 127.0.0.1 "$REAL" "$SAMPLE" 2>&1 | strip_ts)
+    printf '%s' "$again" | grep -q '^REFUSED' || theirs=$again
     ours=$("$FCSVC" stats 127.0.0.1 "$PORT" "$SAMPLE" 2>&1 | strip_ts)
 fi
 norm() { tr -s ' ' ' ' | sed 's/Gstat [a-z]* time [^ ]* [^ ]* *[0-9]* [0-9:]* [0-9]*//g'; }
