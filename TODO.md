@@ -304,6 +304,21 @@ tests that met one:
       BY). Grouping, FIRST, DISTINCT and a derived table over a lateral PROCEDURE call too
       (procjoin 4). Left: an ambiguous unqualified name is a bare 42000, not the engine's 42702.
 - [ ] `CREATE OR ALTER MAPPING`.
+- [ ] THE TRACE SERVICE (2026-12-21): `isc_action_svc_trace_start` (22) is refused - the SPB has no framing
+      for `isc_spb_trc_cfg` - so all 73 upstream tests using `act.trace` fail at the session's start (66 of
+      them read the log). Plan, measured against 2182 (`utilities/ntrace/TraceConfiguration.cpp`,
+      `TracePluginImpl.cpp`, `jrd/trace/TraceService.cpp`):
+      1. the five actions framed (trc_id int, trc_name / trc_cfg string); START answers "Trace session ID N
+         started" and keeps the service's output open; STOP / SUSPEND / RESUME / LIST from another service
+         attachment; `isc_info_svc_line` under `isc_info_svc_timeout` waits that long for a line and answers
+         an empty line plus `isc_info_svc_timeout` when none came (the driver's `readline_timed`);
+      2. the config reader (sections database / databaseName / databaseRegex / services, SIMILAR TO on the
+         file name, the parameter table, the engine's "error while parsing trace configuration" texts -
+         written into the session's log when a matching database attaches, core_3413);
+      3. events in the engine's text, line by line with each newline a trailing space: TRACE_INIT / FINI,
+         ATTACH / DETACH / CREATE / DROP_DATABASE, START / COMMIT / ROLLBACK_TRANSACTION, EXECUTE_STATEMENT_START /
+         FINISH (`Statement N:`, the dashes, the text, `N records fetched`, the perf line), ERROR AT <call>
+         with its status vector; then prepare / free, triggers, procedures, functions, sweep, services.
 - [ ] A SWEEP THAT LETS WRITERS IN (core_4135, measured 2026-12-21): the engine sweeps the post-delete
       database (10,000 rows of three indexed VARCHAR(500), Forced Writes) in 197 s while attachments
       come and go, an ON CONNECT trigger's INSERT included. This server holds the database for its
