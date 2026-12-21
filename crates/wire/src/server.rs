@@ -141232,20 +141232,21 @@ fn run_external(
     let eval = |v: &Option<RawVal>, db: &mut Option<Database>| -> Result<Option<String>, PsqlStop> {
         match v {
             None => Ok(None),
+            // trimmed both ends, whatever the type (ExecStatementNode::
+            // getString's str.trim(): a CHAR password's blanks are not
+            // part of it - core_4054 declares it rdb$user)
             Some((t, b)) => match eval_raw_scalar(t, b, f, db, ctx)?.0 {
                 Value::Null => Ok(None),
-                v => Ok(Some(fn_text(&v))),
+                v => Ok(Some(fn_text(&v).trim().to_string())),
             },
         }
     };
     let here = db.as_ref().map(|d| d.path.clone()).unwrap_or_default();
     // a NULL (or no) data source is this database
     let dsn = eval(&x.dsn, db)?;
-    // a CHAR name's blanks are no part of it (core_4747 declares the user
-    // `rdb$user`, CHAR(63))
-    let user = eval(&x.user, db)?.map(|u| u.trim_end().to_string());
+    let user = eval(&x.user, db)?;
     let pwd = eval(&x.pwd, db)?.unwrap_or_default();
-    let role = eval(&x.role, db)?.map(|r| r.trim_end().to_string());
+    let role = eval(&x.role, db)?;
     // without AS USER the engine attaches as the caller, trusted, which
     // this server cannot do over the wire
     let user = user.ok_or(PsqlStop::Unsupported)?;
@@ -148996,7 +148997,13 @@ fn parse_execute_block_select(
     if find_word(&masked, "RETURNS", after) != Some(after + (up[after..].len() - up[after..].trim_start().len())) {
         return None;
     }
-    let returns_text = s[after..as_kw].trim();
+    // a RETURNS type the catalog names is read there: the header is
+    // compiled with no database at hand
+    let returns_owned = resolve_type_of_column(s[after..as_kw].trim(), db.as_ref());
+    let returns_text = returns_owned.as_str();
+    if std::env::var("FC_SRV_TRACE").is_ok() && returns_text != s[after..as_kw].trim() {
+        eprintln!("[srv] block RETURNS read as {:?}", returns_text);
+    }
     let ins_clause = if in_names.is_empty() { String::new() } else { format!("({}) ", ins_decl) };
     let body_off = as_kw + "AS".len();
     let body = s[body_off..].trim();
@@ -149210,6 +149217,49 @@ fn block_input_descs(ins_decl: &str, plain_funcs: &[(String, usize, usize)]) -> 
 /// sent the list to the reader, which has no text type - so `RETURNS (R
 /// DECFLOAT(16), C VARCHAR(10))` and `(R DOUBLE PRECISION, C VARCHAR(10))`
 /// refused, each answering on the engine.
+/// Each `TYPE OF COLUMN <table>.<column>` of a declaration list spelled
+/// as the column's own type (character set included), read from the
+/// catalog - a virtual relation's built-in format too ([select_formats]).
+/// One that cannot be read is left as it is, for the compiler to refuse.
+fn resolve_type_of_column(text: &str, db: Option<&Database>) -> String {
+    let Some(db) = db else { return text.to_string() };
+    let mut out = text.to_string();
+    let mut from = 0;
+    loop {
+        let masked = mask_literals(&out.to_ascii_uppercase());
+        let Some(k) = find_word(&masked, "TYPE", from) else { break };
+        let rest = &masked[k + "TYPE".len()..];
+        let words: Vec<&str> = rest.split_whitespace().take(3).collect();
+        if words.len() < 3 || words[0] != "OF" || words[1] != "COLUMN" {
+            from = k + "TYPE".len();
+            continue;
+        }
+        // the name: up to the first character a name cannot hold
+        let col_kw = k + "TYPE".len() + rest.find("COLUMN").unwrap_or(0) + "COLUMN".len();
+        let lead = masked[col_kw..].len() - masked[col_kw..].trim_start().len();
+        let name_at = col_kw + lead;
+        let name_end = masked[name_at..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+            .map_or(masked.len(), |e| name_at + e);
+        let spec = &masked[name_at..name_end];
+        let resolved = spec.split_once('.').and_then(|(rel, col)| {
+            let fid = db.columns(rel).iter().find(|c| c.name.trim_end() == col).map(|c| c.field_id as usize)?;
+            let relid = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, rel)?;
+            let formats = select_formats(db, rel, relid);
+            let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
+            Some(desc_type_sql_cs(descs.get(fid)?))
+        });
+        match resolved {
+            Some(ty) => {
+                out.replace_range(k..name_end, &ty);
+                from = k + ty.len();
+            }
+            None => from = name_end,
+        }
+    }
+    out
+}
+
 fn block_output_descs(returns_text: &str, plain_funcs: &[(String, usize, usize)]) -> Option<(Vec<String>, Vec<Descriptor>)> {
     let t = returns_text.trim();
     let rest = t.get(.."RETURNS".len()).filter(|h| h.eq_ignore_ascii_case("RETURNS")).map(|_| &t["RETURNS".len()..])?;
@@ -156799,6 +156849,19 @@ fn after_auth(
                     // reads it as a column and answers -206 at the colon
                     // (measured; EXECUTE STATEMENT ON EXTERNAL passes such
                     // a text through unchanged beside positional values)
+                    // an empty text: the parser's end of command at once
+                    let p = if stmt_sql.trim().is_empty() && matches!(&*p, Plan::Refused) {
+                        std::rc::Rc::new(Plan::RefusedEval(EvalErr::Status(vec![
+                            StatusItem::Gds(335544569),
+                            StatusItem::Gds(335544436),
+                            StatusItem::Num(-104),
+                            StatusItem::Gds(335544851),
+                            StatusItem::Num(1),
+                            StatusItem::Num(1),
+                        ])))
+                    } else {
+                        p
+                    };
                     let p = match bare_named_param(&stmt_sql) {
                         Some((name, line, col)) if matches!(&*p, Plan::Refused) => {
                             std::rc::Rc::new(Plan::RefusedEval(EvalErr::ColumnUnknown { name: format!("\"{name}\""), line: line.into(), col: col.into() }))
