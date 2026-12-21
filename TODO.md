@@ -310,7 +310,8 @@ tests that met one:
       and raise HY001 at the limit, where the engine streams or spills. A
       cancel is not heard under wire compression.
       Memory held after a test (measured 2026-12-21, the upstream run's
-      rss-N.txt): fcwire keeps ~2 GB after core_4135 (10,000 rows of three
+      rss-N.txt; core_4135's part was the careful-flush graph, fixed the same
+      day - its sweep now peaks at 488 MB): fcwire kept ~2 GB after core_4135 (10,000 rows of three
       indexed VARCHAR(500), deleted, swept, attachments during the sweep) for
       the rest of its slice, and core_5598's INSERT of 17,000 rows of 8,191
       characters goes on growing after the client's 30 s timeout (+1.4 GB).

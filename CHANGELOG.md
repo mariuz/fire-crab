@@ -35,6 +35,19 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — a large flush without the graph (`crates/cch`)
+
+- The careful write order of a large flush (Fixed): the order every commit's pages go to disk in was worked out
+  by joining every changed page of one type to every changed page of another (each pointer page to each data page,
+  each B-tree page to each data page) and searching up to 1,000 steps before each join. A sweep that changed
+  ~30,000 pages (core_4135's workload: six wide indexes over 10,000 deleted rows) spent 68 s and ~1.6 GB there,
+  and the memory stayed with the server; in the v0.5.15 upstream run it took fcwire past the suite's 6 GB limit.
+  The order is now read off the page types (header first, blobs, data, then B-tree, PIP and pointer pages, roots,
+  the TIP last), the same recursive drain without the graph: that sweep's flush takes 0.07 s and peaks at 488 MB
+  (717 MB with Forced Writes, whose synchronous page writes are the rest). The two orders are the same wherever
+  the search budget never ran out (400 random flushes); past it, the old graph could write the TIP before pages
+  joined to it later, and now cannot.
+
 ## v0.5.15 — 2026-12-21
 
 Views over a derived table: alone, joined, without an alias, under an aggregate. The full sweep: 639 gates,

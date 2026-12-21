@@ -327,17 +327,84 @@ pub fn careful_plan(before: &[u8], after: &[u8], page_size: usize) -> Cache {
 /// leaves the file identical, so it costs a page write and nothing else.
 pub fn careful_plan_paged(after: &fire_crab_ods::Image, changed: &[u32]) -> Cache {
     let page_size = after.page_size();
-    // the write order needs the precedence graph, not the base image, so
+    // the write order needs the precedence rules, not the base image, so
     // this Cache holds no bytes at all; the flush reads each page's from
     // `after` directly.
-    let cache = Cache::order_only(page_size);
-    build_plan(
-        cache,
-        changed,
-        page_size,
-        |p| after.page(p).and_then(|b| b.first().copied()).unwrap_or(0),
-        |_| Vec::new(),
-    )
+    let mut cache = Cache::order_only(page_size);
+    cache.writes = drain_by_type(changed, |p| after.page(p).and_then(|b| b.first().copied()).unwrap_or(0));
+    cache
+}
+
+/// The pages of these TYPES a page of type `t` waits for - [build_plan]'s
+/// edges, which join every changed page of one type to every changed page
+/// of another, read as rules between the types: the header before any
+/// other page, a blob before the data page holding its id, a data page
+/// before the B-tree page, PIP and pointer page that name it, a B-tree
+/// page before its root, a PIP before the pointer page. The TIP waits for
+/// every other type ([drain_by_type]).
+fn waits_for(t: u8) -> &'static [u8] {
+    match t {
+        1 => &[],
+        2 => &[1, 5],    // PIP: the data it allocates
+        4 => &[1, 5, 2], // pointer: the data it names, the PIP bits
+        5 => &[1, 8],    // data: the blobs it names
+        6 => &[1, 7],    // root: its B-tree pages
+        7 => &[1, 5],    // B-tree: the records its entries name
+        _ => &[1],
+    }
+}
+
+/// [build_plan]'s flush without its graph: the same recursive drain (each
+/// dirty page in page order, after the lowest-numbered dirty page it waits
+/// for, recursively), with the waits read off the page TYPES instead of
+/// one edge per pair of pages. [build_plan] builds those edges - every
+/// pointer page with every data page, every B-tree page with every data
+/// page - and searches up to [RELATED_LIMIT] steps before each: a sweep
+/// changing ~30,000 pages (six wide indexes, 10,000 rows deleted) spent
+/// 68 s and ~1.6 GB there (measured, core_4135's workload). And past the
+/// search budget `precedence` writes the window AT ONCE, which for the TIP
+/// rule let the commit flip go out before pages joined to it later. Where
+/// the budget never runs out the two orders are the same
+/// (`the_order_alone_is_the_order_with_the_bytes`); here there is none.
+fn drain_by_type(changed: &[u32], type_of: impl Fn(u32) -> u8) -> Vec<u32> {
+    let mut dirty_of: BTreeMap<u8, BTreeSet<u32>> = BTreeMap::new();
+    let mut type_at: BTreeMap<u32, u8> = BTreeMap::new();
+    for &p in changed {
+        let t = type_of(p);
+        dirty_of.entry(t).or_default().insert(p);
+        type_at.insert(p, t);
+    }
+    let others_than_tip: Vec<u8> = dirty_of.keys().copied().filter(|x| *x != 3).collect();
+    // the lowest-numbered dirty page a page of type `t` waits for
+    let next_wait = |dirty_of: &BTreeMap<u8, BTreeSet<u32>>, t: u8| -> Option<u32> {
+        let waits: &[u8] = if t == 3 { &others_than_tip } else { waits_for(t) };
+        waits.iter().filter_map(|w| dirty_of.get(w).and_then(|s| s.first().copied())).min()
+    };
+    let mut out = Vec::with_capacity(type_at.len());
+    let pages: Vec<u32> = type_at.keys().copied().collect();
+    for p in pages {
+        // the recursion as an explicit stack: the page on top is written
+        // once nothing it waits for is dirty
+        let mut stack = vec![p];
+        while let Some(&top) = stack.last() {
+            let t = type_at[&top];
+            if !dirty_of.get(&t).is_some_and(|s| s.contains(&top)) {
+                stack.pop();
+                continue;
+            }
+            match next_wait(&dirty_of, t) {
+                Some(w) => stack.push(w),
+                None => {
+                    if let Some(s) = dirty_of.get_mut(&t) {
+                        s.remove(&top);
+                    }
+                    out.push(top);
+                    stack.pop();
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The careful-write precedence graph, built from the changed pages and
@@ -500,6 +567,51 @@ mod tests {
             assert!(order.into_image().is_empty());
             assert_eq!(whole.into_image(), after);
         }
+    }
+
+    #[test]
+    fn a_large_flush_keeps_every_rule_and_the_tip_last() {
+        // ~30,000 pages, the mix of a sweep over six wide indexes: the
+        // graph took 68 s and ~1.6 GB on this; every rule holds, the TIP
+        // goes out last, each page once
+        let ps = 64;
+        let n = 30_000usize;
+        let kind = |p: usize| -> u8 {
+            match p {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                _ if p % 97 == 0 => 4,
+                _ if p % 89 == 0 => 6,
+                _ if p % 7 == 0 => 8,
+                _ if p % 2 == 0 => 7,
+                _ => 5,
+            }
+        };
+        let mut after = vec![0u8; n * ps];
+        for p in 0..n {
+            after[p * ps] = kind(p);
+        }
+        let img = fire_crab_ods::Image::from_bytes(&after, ps);
+        let changed: Vec<u32> = (0..n as u32).collect();
+        let t0 = std::time::Instant::now();
+        let order = careful_plan_paged(&img, &changed).write_order().to_vec();
+        assert!(t0.elapsed().as_secs() < 5, "{:?}", t0.elapsed());
+        assert_eq!(order.len(), n);
+        let mut at = vec![usize::MAX; n];
+        for (i, p) in order.iter().enumerate() {
+            assert_eq!(at[*p as usize], usize::MAX, "page {p} written twice");
+            at[*p as usize] = i;
+        }
+        let last_of = |t: u8| (0..n).filter(|p| kind(*p) == t).map(|p| at[p]).max().unwrap();
+        let first_of = |t: u8| (0..n).filter(|p| kind(*p) == t).map(|p| at[p]).min().unwrap();
+        for (later, earlier) in [(4u8, 5u8), (4, 2), (2, 5), (7, 5), (6, 7), (5, 8)] {
+            assert!(first_of(later) > last_of(earlier), "type {later} before type {earlier}");
+        }
+        for t in [2u8, 4, 5, 6, 7, 8] {
+            assert!(first_of(t) > at[0], "type {t} before the header");
+        }
+        assert_eq!(order.last(), Some(&2), "the TIP last");
     }
 
     #[test]
