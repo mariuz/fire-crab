@@ -490,6 +490,465 @@ pub fn read_config(
     Ok(chosen.map(|(c, _)| c))
 }
 
+// ---------------------------------------------------------------------
+// THE SESSIONS (jrd/trace/TraceService.cpp, TraceSvcJrd) and their logs.
+// ---------------------------------------------------------------------
+
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// What a session's reader gets from [read].
+#[derive(Debug, PartialEq)]
+pub enum Read {
+    /// one line of the log, its newline taken off
+    Line(String),
+    /// nothing came within the wait
+    Timeout,
+    /// the session is stopped and its log drained
+    End,
+}
+
+/// One attachment's plugin within a session: the engine creates a trace
+/// plugin per attachment whose database the session's text names
+/// (traceplugin.cpp's `trace_create`), and drops it at the detach.
+struct Plugin {
+    config: Config,
+    /// the `%p` of the record header: the plugin's own address
+    ptr: u64,
+}
+
+struct Session {
+    id: u32,
+    name: String,
+    user: String,
+    admin: bool,
+    local: bool,
+    active: bool,
+    /// the start, local time, as the list prints it
+    start: String,
+    text: String,
+    /// lines not yet read
+    lines: VecDeque<String>,
+    stopped: bool,
+    /// attachment id -> its plugin; `None` once the text was found not to
+    /// trace that attachment (or could not be read for it)
+    plugins: BTreeMap<i64, Option<Plugin>>,
+}
+
+struct Registry {
+    next_id: u32,
+    sessions: Vec<Session>,
+}
+
+static REGISTRY: OnceLock<(Mutex<Registry>, Condvar)> = OnceLock::new();
+/// how many sessions exist - the cheap test every event hook makes first
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn registry() -> &'static (Mutex<Registry>, Condvar) {
+    REGISTRY.get_or_init(|| (Mutex::new(Registry { next_id: 1, sessions: Vec::new() }), Condvar::new()))
+}
+
+/// Is any trace session running? Every hook asks this before it builds
+/// anything.
+pub fn any() -> bool {
+    LIVE.load(Ordering::Relaxed) > 0
+}
+
+/// The local time as `YYYY-MM-DD HH:MM:SS` and the four-digit fraction
+/// (`ISC_TIME_SECONDS_PRECISION`), read off the system clock.
+fn local_now() -> (String, u32) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = now.as_secs() as i64 + crate::server::local_utc_offset_secs();
+    let frac = now.subsec_micros() / 100;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // civil from days (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, rem / 3600, rem / 60 % 60, rem % 60),
+        frac as u32,
+    )
+}
+
+/// `TraceSvcJrd::startSession` for an interactive session (the service's
+/// reader is its log): the reply is the first line of the service output.
+pub fn start(name: &str, text: &str, user: &str, role: &str, local: bool) -> (u32, String) {
+    let (lock, _) = registry();
+    let mut reg = lock.lock().unwrap();
+    let id = reg.next_id;
+    reg.next_id += 1;
+    let admin = user.eq_ignore_ascii_case("SYSDBA") || role.eq_ignore_ascii_case("RDB$ADMIN");
+    reg.sessions.push(Session {
+        id,
+        name: name.to_string(),
+        user: user.to_string(),
+        admin,
+        local,
+        active: true,
+        start: local_now().0,
+        text: text.to_string(),
+        lines: VecDeque::new(),
+        stopped: false,
+        plugins: BTreeMap::new(),
+    });
+    // the reply is the log's first line: the reader gets it the way it
+    // gets the rest (fbtracemgr flushes what a read brings only beside
+    // the timeout marker that read ends with)
+    let line = format!("Trace session ID {} started\n", id);
+    if let Some(s) = reg.sessions.last_mut() {
+        s.lines.push_back(line.trim_end().to_string());
+    }
+    LIVE.fetch_add(1, Ordering::Relaxed);
+    (id, line)
+}
+
+/// `checkPrivileges`: the session's owner, or an administrator.
+fn may_touch(s: &Session, user: &str, admin: bool) -> bool {
+    admin || s.user.eq_ignore_ascii_case(user)
+}
+
+/// `TraceSvcJrd::stopSession`.
+pub fn stop(id: u32, user: &str, admin: bool) -> String {
+    let (lock, cv) = registry();
+    let mut reg = lock.lock().unwrap();
+    let Some(s) = reg.sessions.iter_mut().find(|s| s.id == id && !s.stopped) else {
+        return format!("Trace session ID {} not found\n", id);
+    };
+    if !may_touch(s, user, admin) {
+        return "No permissions to stop other user trace session\n".to_string();
+    }
+    // every plugin still alive is finalised: TRACE_FINI into the log
+    let pids: Vec<i64> = s.plugins.keys().copied().collect();
+    for att in pids {
+        if let Some(Some(p)) = s.plugins.remove(&att) {
+            if p.config.flag("log_initfini") {
+                let rec = record(p.ptr, "TRACE_FINI", &format!("\tSESSION_{} {}\n\t{}\n", s.id, shown_name(&s.name), p.config.text("log_filename")));
+                push_record(s, &rec);
+            }
+        }
+    }
+    s.stopped = true;
+    cv.notify_all();
+    format!("Trace session ID {} stopped\n", id)
+}
+
+/// `TraceSvcJrd::setActive` - pause or resume.
+pub fn set_active(id: u32, active: bool, user: &str, admin: bool) -> String {
+    let (lock, _) = registry();
+    let mut reg = lock.lock().unwrap();
+    let Some(s) = reg.sessions.iter_mut().find(|s| s.id == id && !s.stopped) else {
+        return format!("Trace session ID {} not found\n", id);
+    };
+    if !may_touch(s, user, admin) {
+        return "No permissions to change other user trace session\n".to_string();
+    }
+    s.active = active;
+    format!("Trace session ID {} {}\n", id, if active { "resumed" } else { "paused" })
+}
+
+/// `TraceSvcJrd::listSessions`: the sessions this user may see.
+pub fn list(user: &str, admin: bool) -> String {
+    let (lock, _) = registry();
+    let reg = lock.lock().unwrap();
+    let mut out = String::new();
+    for s in reg.sessions.iter().filter(|s| !s.stopped && may_touch(s, user, admin)) {
+        out.push_str(&format!("\nSession ID: {}\n", s.id));
+        if !s.name.is_empty() {
+            out.push_str(&format!("  name:    {}\n", s.name));
+        }
+        out.push_str(&format!("  user:    {}\n", s.user));
+        out.push_str(&format!("  date:    {}\n", s.start));
+        let mut flags = String::from(if s.active { "active" } else { "suspend" });
+        // trs_admin is set only when the service names a user of its own
+        // (TraceSvcJrd::setAttachInfo); a remote service never does -
+        // measured: SYSDBA's session lists "active, local, trace"
+        if s.local {
+            flags.push_str(", local");
+        }
+        // an interactive session has a log file: "trace", not "audit"
+        flags.push_str(", trace");
+        out.push_str(&format!("  flags:   {}\n", flags));
+        out.push_str("  plugins: <default>\n");
+    }
+    out
+}
+
+/// The next line of session `id`'s log, waiting up to `wait` for one
+/// (`None`: no wait - an empty answer is `Timeout` while the session runs).
+pub fn read(id: u32, wait: Option<Duration>) -> Read {
+    let (lock, cv) = registry();
+    let deadline = wait.map(|w| Instant::now() + w);
+    let mut reg = lock.lock().unwrap();
+    loop {
+        let Some(s) = reg.sessions.iter_mut().find(|s| s.id == id) else {
+            return Read::End;
+        };
+        if let Some(l) = s.lines.pop_front() {
+            return Read::Line(l);
+        }
+        if s.stopped {
+            return Read::End;
+        }
+        let now = Instant::now();
+        match deadline {
+            Some(d) if d > now => {
+                reg = cv.wait_timeout(reg, d - now).unwrap().0;
+            }
+            _ => return Read::Timeout,
+        }
+    }
+}
+
+/// What `isc_info_svc_to_eof` gets from a session's log.
+#[derive(Debug, PartialEq)]
+pub enum Chunk {
+    /// the text, newlines kept; `timed_out` when the wait ran out before
+    /// the buffer filled (svc.cpp get(): it waits the whole timeout,
+    /// gathering what comes)
+    Text { text: String, timed_out: bool },
+    /// the buffer filled first: more is waiting
+    Full(String),
+    /// the session is stopped and its log drained (what was left, if any)
+    End(String),
+}
+
+/// `Service::get` with GET_EOF: gather the log, newlines kept, until
+/// `max` bytes or the wait runs out (no wait: until the buffer fills or
+/// the session ends).
+pub fn read_to_eof(id: u32, wait: Option<Duration>, max: usize) -> Chunk {
+    let (lock, cv) = registry();
+    let deadline = wait.map(|w| Instant::now() + w);
+    let mut text = String::new();
+    let mut reg = lock.lock().unwrap();
+    loop {
+        let Some(s) = reg.sessions.iter_mut().find(|s| s.id == id) else {
+            return Chunk::End(text);
+        };
+        while let Some(mut l) = s.lines.pop_front() {
+            l.push('\n');
+            let room = max.saturating_sub(text.len());
+            if l.len() > room {
+                // the part that fits; the rest stays first in the log
+                let mut cut = room;
+                while cut > 0 && !l.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.push_str(&l[..cut]);
+                let rest = l[cut..].trim_end_matches('\n').to_string();
+                s.lines.push_front(rest);
+                return Chunk::Full(text);
+            }
+            text.push_str(&l);
+        }
+        if s.stopped {
+            return Chunk::End(text);
+        }
+        let now = Instant::now();
+        match deadline {
+            Some(d) if d > now => {
+                reg = cv.wait_timeout(reg, d - now).unwrap().0;
+            }
+            Some(_) => return Chunk::Text { text, timed_out: true },
+            None => {
+                reg = cv.wait(reg).unwrap();
+            }
+        }
+    }
+}
+
+/// The session's reader went away (its service detached): the engine
+/// removes an interactive session then.
+pub fn end(id: u32) {
+    let (lock, cv) = registry();
+    let mut reg = lock.lock().unwrap();
+    let before = reg.sessions.len();
+    reg.sessions.retain(|s| s.id != id);
+    if reg.sessions.len() < before {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+    cv.notify_all();
+}
+
+/// `TracePluginImpl::logRecord`: the header line - the local time to the
+/// ten-thousandth, the process id and the plugin's address, the action -
+/// then the record's text and an empty line.
+fn record(ptr: u64, action: &str, body: &str) -> String {
+    let (ts, frac) = local_now();
+    format!(
+        "{}.{:04} ({}:0x{:x}) {}\n{}\n",
+        ts.replacen(' ', "T", 1),
+        frac,
+        std::process::id(),
+        ptr,
+        action,
+        body
+    )
+}
+
+/// A record into the session's log, one line per line.
+fn push_record(s: &mut Session, rec: &str) {
+    let mut lines: Vec<&str> = rec.split('\n').collect();
+    // the text ends with its newline: no line after it
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+    for l in lines {
+        s.lines.push_back(l.to_string());
+    }
+}
+
+/// One attachment as a trace record describes it.
+#[derive(Clone, Debug)]
+pub struct Att {
+    pub id: i64,
+    /// the database file
+    pub db: String,
+    pub user: String,
+    /// the role, `NONE` when none was asked for
+    pub role: String,
+    pub charset: String,
+    /// `TCPv4:127.0.0.1/49420`
+    pub remote: Option<String>,
+    /// the client process and its id, from the DPB
+    pub process: Option<(String, i32)>,
+}
+
+impl Att {
+    /// `register_connection`'s description: the file, `ATT_<id>`, the user
+    /// and role, the character set, the remote end - then the process.
+    fn description(&self) -> String {
+        let mut d = format!("\t{} (ATT_{}", self.db, self.id);
+        if self.role.is_empty() {
+            d.push_str(&format!(", {}", self.user));
+        } else {
+            d.push_str(&format!(", {}:{}", self.user, self.role));
+        }
+        d.push_str(&format!(", {}", if self.charset.is_empty() { "NONE" } else { &self.charset }));
+        match &self.remote {
+            Some(r) => d.push_str(&format!(", {})", r)),
+            None => d.push_str(", <internal>)"),
+        }
+        if let Some((name, pid)) = &self.process {
+            if !name.is_empty() {
+                d.push_str(&format!("\n\t{}:{}", name, pid));
+            }
+        }
+        d.push('\n');
+        d
+    }
+}
+
+/// The plugin of session `s` for attachment `att`, created on first use:
+/// the text read for the attachment's database, TRACE_INIT written when it
+/// traces it, the reader's error written when it cannot be read.
+fn plugin_for<'a>(s: &'a mut Session, att: &Att, similar: &dyn Fn(&str, &str) -> Result<bool, ()>) -> Option<&'a Plugin> {
+    if !s.plugins.contains_key(&att.id) {
+        let made = match read_config(&s.text, &att.db, similar) {
+            Ok(Some(c)) if c.flag("enabled") && (c.uint("connection_id") == 0 || c.uint("connection_id") as i64 == att.id) => {
+                let ptr = 0x7f00_0000_0000u64 + ((s.id as u64) << 24) + ((att.id as u64 & 0xff_ffff) << 4);
+                if c.flag("log_initfini") {
+                    let rec = record(ptr, "TRACE_INIT", &format!("\tSESSION_{} {}\n\t{}\n", s.id, shown_name(&s.name), c.text("log_filename")));
+                    push_record(s, &rec);
+                }
+                Some(Plugin { config: c, ptr })
+            }
+            Ok(_) => None,
+            Err(e) => {
+                let err = format!("Error creating trace session for database \"{}\":\n{}\n", att.db, e);
+                push_record(s, &err);
+                None
+            }
+        };
+        s.plugins.insert(att.id, made);
+    }
+    s.plugins.get(&att.id).and_then(|p| p.as_ref())
+}
+
+/// An event of attachment `att`: for every active session tracing it whose
+/// config `wants` it, the record `action` with the text `body` makes -
+/// under the attachment's description (and, for a transaction's event,
+/// the transaction's before it: `tra`).
+pub fn event(
+    att: &Att,
+    similar: &dyn Fn(&str, &str) -> Result<bool, ()>,
+    wants: &dyn Fn(&Config) -> bool,
+    action: &str,
+    tra: Option<&str>,
+    body: &dyn Fn(&Config) -> String,
+) {
+    if !any() {
+        return;
+    }
+    let (lock, cv) = registry();
+    let mut reg = lock.lock().unwrap();
+    let mut wrote = false;
+    for s in reg.sessions.iter_mut().filter(|s| !s.stopped) {
+        let active = s.active;
+        let Some(p) = plugin_for(s, att, similar) else {
+            continue;
+        };
+        if !active || !wants(&p.config) {
+            continue;
+        }
+        let text = format!("{}{}{}", att.description(), tra.unwrap_or(""), body(&p.config));
+        let rec = record(p.ptr, action, &text);
+        push_record(s, &rec);
+        wrote = true;
+    }
+    if wrote {
+        cv.notify_all();
+    }
+}
+
+/// The attachment's end: DETACH_DATABASE (DROP_DATABASE) where connections
+/// are logged, then the plugin's TRACE_FINI, and the plugin dropped.
+pub fn detach(att: &Att, drop: bool, similar: &dyn Fn(&str, &str) -> Result<bool, ()>) {
+    if !any() {
+        return;
+    }
+    event(att, similar, &|c| c.flag("log_connections"), if drop { "DROP_DATABASE" } else { "DETACH_DATABASE" }, None, &|_| String::new());
+    let (lock, cv) = registry();
+    let mut reg = lock.lock().unwrap();
+    for s in reg.sessions.iter_mut() {
+        if let Some(Some(p)) = s.plugins.remove(&att.id) {
+            if p.config.flag("log_initfini") && !s.stopped {
+                let rec = record(p.ptr, "TRACE_FINI", &format!("\tSESSION_{} {}\n\t{}\n", s.id, shown_name(&s.name), p.config.text("log_filename")));
+                push_record(s, &rec);
+            }
+        }
+    }
+    cv.notify_all();
+}
+
+/// The transaction description of `register_transaction`: `TRA_<id>`,
+/// `INIT_<id>` when a retaining commit moved it on, the isolation, the
+/// wait and the access mode.
+pub fn transaction_description(id: i64, initial: Option<i64>, isolation: &str, wait: Option<i32>, read_only: bool) -> String {
+    let mut d = format!("\t\t(TRA_{}, ", id);
+    if let Some(i) = initial.filter(|i| *i != id) {
+        d.push_str(&format!("INIT_{}, ", i));
+    }
+    d.push_str(isolation);
+    match wait {
+        None => d.push_str(" | WAIT"),
+        Some(0) => d.push_str(" | NOWAIT"),
+        Some(n) => d.push_str(&format!(" | WAIT {}", n)),
+    }
+    d.push_str(if read_only { " | READ_ONLY" } else { " | READ_WRITE" });
+    d.push_str(")\n");
+    d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +1025,195 @@ mod tests {
         let c = read_config("DATABASE\n{\nEnabled = \"true\"\nMAX_SQL_LENGTH = 5000\n}", "/a.fdb", &sim).unwrap().unwrap();
         assert!(c.flag("enabled"));
         assert_eq!(c.uint("max_sql_length"), 5000);
+    }
+}
+
+/// `SIMILAR TO` as the trace reader runs it: the server's own compiler with
+/// `\` as the escape (TraceConfiguration.cpp builds its matcher that way).
+pub fn similar(pattern: &str, value: &str) -> Result<bool, ()> {
+    let re = crate::server::sim_compile(pattern, Some('\\')).ok_or(())?;
+    Ok(crate::server::sim_match(&re, value))
+}
+
+/// The session's name as a plugin prints it: an unnamed session's is one
+/// space (TracePluginImpl's `ses_name && *ses_name ? ses_name : " "`).
+fn shown_name(name: &str) -> &str {
+    if name.is_empty() {
+        " "
+    } else {
+        name
+    }
+}
+
+/// One element of a status vector, as the wire carries it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Gds(u32),
+    Num(i32),
+    Str(String),
+}
+
+/// The engine's text for a status code (`msgtext`, generated from its
+/// message headers).
+fn message(code: u32) -> Option<&'static str> {
+    let m = crate::msgtext::MESSAGES;
+    m.binary_search_by_key(&code, |e| e.0).ok().map(|i| m[i].1)
+}
+
+/// `TraceStatusVectorImpl::getText`: each code as `%9lu : <message>`, the
+/// message's `@n` filled from the arguments after it (fb_interpret).
+pub fn status_text(v: &[Status]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < v.len() {
+        let Status::Gds(code) = v[i] else {
+            i += 1;
+            continue;
+        };
+        i += 1;
+        if code == 0 {
+            continue;
+        }
+        let mut args: Vec<String> = Vec::new();
+        while i < v.len() {
+            match &v[i] {
+                Status::Gds(_) => break,
+                Status::Num(n) => args.push(n.to_string()),
+                Status::Str(s) => args.push(s.clone()),
+            }
+            i += 1;
+        }
+        let text = match message(code) {
+            Some(t) => {
+                let mut s = t.to_string();
+                // @10 before @1, so the longer marker is not half-filled
+                for k in (1..=args.len()).rev() {
+                    s = s.replace(&format!("@{}", k), &args[k - 1]);
+                }
+                s
+            }
+            None => format!("unknown ISC error {}", code),
+        };
+        out.push_str(&format!("{:9} : {}\n", code, text));
+    }
+    out
+}
+
+/// `register_sql_statement`'s description: `Statement <id>:` when the
+/// statement has one (an EXECUTE IMMEDIATE has none), the 79-dash rule,
+/// the text - cut to `max_sql_length` with `...` after it.
+pub fn statement_text(c: &Config, id: i64, sql: &str) -> String {
+    let mut d = String::from("\n");
+    if id != 0 {
+        d.push_str(&format!("Statement {}:\n", id));
+    }
+    d.push_str(&"-".repeat(79));
+    d.push('\n');
+    let max = c.uint("max_sql_length") as usize;
+    if max > 3 && sql.len() > max {
+        let mut cut = max - 3;
+        while !sql.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        d.push_str(&sql[..cut]);
+        d.push_str("...");
+    } else {
+        d.push_str(sql);
+    }
+    d.push('\n');
+    d
+}
+
+/// `checkStatement`'s filters: `include_filter` must match the text and
+/// `exclude_filter` must not (SIMILAR TO, the whole text).
+pub fn statement_wanted(c: &Config, sql: &str, similar: &dyn Fn(&str, &str) -> Result<bool, ()>) -> bool {
+    let inc = c.text("include_filter");
+    if !inc.is_empty() && !similar(inc, sql).unwrap_or(false) {
+        return false;
+    }
+    let exc = c.text("exclude_filter");
+    if !exc.is_empty() && similar(exc, sql).unwrap_or(false) {
+        return false;
+    }
+    true
+}
+
+/// `appendGlobalCounts` with only the time this server measures: its
+/// page counters are not kept per statement, and a count it cannot
+/// stand behind is left out, as the engine leaves out a zero.
+pub fn elapsed_line(ms: u128) -> String {
+    format!("{:7} ms\n", ms)
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    /// the engine's own text for `select * from nosuch` (captured from
+    /// LI-T6.0.0.2182's trace log, ERROR AT JStatement::prepare)
+    #[test]
+    fn a_status_vector_reads_as_the_engine_prints_it() {
+        let v = vec![
+            Status::Gds(335544569),
+            Status::Gds(335544436),
+            Status::Num(-204),
+            Status::Gds(335544580),
+            Status::Gds(335544382),
+            Status::Str("\"NOSUCH\"".into()),
+            Status::Gds(336397208),
+            Status::Num(1),
+            Status::Num(15),
+        ];
+        assert_eq!(
+            status_text(&v),
+            "335544569 : Dynamic SQL Error\n\
+             335544436 : SQL error code = -204\n\
+             335544580 : Table unknown\n\
+             335544382 : \"NOSUCH\"\n\
+             336397208 : At line 1, column 15\n"
+        );
+    }
+
+    fn config(text: &str) -> Config {
+        read_config(text, "/x/a.fdb", &|_, _| Ok(true)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_statement_reads_with_its_id_and_rule() {
+        let c = config("database\n{\nenabled = true\n}\n");
+        let rule = "-".repeat(79);
+        assert_eq!(statement_text(&c, 395, "insert into t1 values (1)"), format!("\nStatement 395:\n{}\ninsert into t1 values (1)\n", rule));
+        assert_eq!(statement_text(&c, 0, "commit"), format!("\n{}\ncommit\n", rule));
+        let c = config("database\n{\nenabled = true\nmax_sql_length = 10\n}\n");
+        assert_eq!(statement_text(&c, 0, "select 1 from rdb$database"), format!("\n{}\nselect ...\n", rule));
+    }
+
+    #[test]
+    fn a_transaction_reads_as_the_engine_describes_it() {
+        assert_eq!(transaction_description(9, None, "CONCURRENCY", None, false), "\t\t(TRA_9, CONCURRENCY | WAIT | READ_WRITE)\n");
+        assert_eq!(
+            transaction_description(10, Some(6), "READ_COMMITTED | REC_VERSION", None, true),
+            "\t\t(TRA_10, INIT_6, READ_COMMITTED | REC_VERSION | WAIT | READ_ONLY)\n"
+        );
+        assert_eq!(transaction_description(5, None, "CONSISTENCY", Some(0), false), "\t\t(TRA_5, CONSISTENCY | NOWAIT | READ_WRITE)\n");
+        assert_eq!(transaction_description(5, None, "CONCURRENCY", Some(7), false), "\t\t(TRA_5, CONCURRENCY | WAIT 7 | READ_WRITE)\n");
+        assert_eq!(elapsed_line(30), "     30 ms\n");
+    }
+
+    #[test]
+    fn the_session_registry_answers_as_the_service_does() {
+        let (id, line) = start("", "database\n{\nenabled = true\n}\n", "ALICE", "", true);
+        assert_eq!(line, format!("Trace session ID {} started\n", id));
+        assert_eq!(read(id, None), Read::Line(format!("Trace session ID {} started", id)));
+        assert_eq!(set_active(id, false, "BOB", false), "No permissions to change other user trace session\n");
+        assert_eq!(set_active(id, false, "ALICE", false), format!("Trace session ID {} paused\n", id));
+        assert!(list("ALICE", false).contains("  flags:   suspend, local, trace\n"));
+        assert!(!list("BOB", false).contains(&format!("Session ID: {}\n", id)));
+        assert_eq!(read(id, None), Read::Timeout);
+        assert_eq!(stop(id, "BOB", false), "No permissions to stop other user trace session\n");
+        assert_eq!(stop(id, "SYSDBA", true), format!("Trace session ID {} stopped\n", id));
+        assert_eq!(read(id, None), Read::End);
+        assert_eq!(stop(id, "SYSDBA", true), format!("Trace session ID {} not found\n", id));
+        end(id);
     }
 }

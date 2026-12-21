@@ -37,6 +37,20 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — the trace service (`crates/wire/src/trace.rs`, `qa/serve-real-trace.sh`, new)
+
+- `isc_action_svc_trace_start` was refused at its SPB, so every upstream test that traces failed at its start.
+  The five trace actions now answer as TraceService.cpp does (started / stopped / paused / resumed / not found,
+  the -LIST entry, the owner-or-administrator rule), and a session's log streams to the service that started
+  it: line by line under `isc_info_svc_timeout` (the driver's `readline_timed`) or to EOF (fbtracemgr). The
+  config reader is TraceConfiguration.cpp's, its errors written into the log for the database that matches.
+  The records are TracePluginImpl's, byte for byte: TRACE_INIT / FINI, attach / create / detach / drop,
+  transactions (`TRA_n`, isolation, wait, access), statements (`Statement N:` only where the engine has a
+  request, the dashes, the text, `N records fetched`, the elapsed time) and ERROR AT <call> with the
+  engine's message texts - generated from its message headers into `msgtext.rs` (`qa/gen-msgtext.py`).
+  Upstream: 15 of the 73 trace tests pass, from none; the gate compares fbtracemgr's whole session on
+  both servers (182 lines the same).
+
 ## 2026-12-21 — the aggregate / window planner gate restored (`qa/serve-real-aggwindow.sh`)
 
 - The plan-line commit of v0.5.17 called `qa/serve-real-aggplan.sh` a new gate, but a gate of that name already

@@ -862,6 +862,11 @@ impl Output {
         }
     }
 
+    /// Has every byte been read?
+    pub fn is_drained(&self) -> bool {
+        self.at >= self.text.len()
+    }
+
     /// `isc_info_svc_line`: one line, its newline turned into a space.
     /// Empty when the stream is exhausted.
     pub fn next_line(&mut self) -> Vec<u8> {

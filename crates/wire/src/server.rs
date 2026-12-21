@@ -313,7 +313,15 @@ impl W {
         self.buf.extend(std::iter::repeat(0).take(pad));
         self
     }
+    /// A fetched row's header - counted, for the trace's "records fetched".
+    fn row_header(&mut self) -> &mut Self {
+        TRACE_ROWS.with(|c| c.set(c.get() + 1));
+        self.int(OP_FETCH_RESPONSE).int(0).int(1)
+    }
     fn send(&self, s: &mut TcpStream, enc: &mut Option<Rc4>) -> std::io::Result<()> {
+        if crate::trace::any() {
+            trace_on_send(&self.buf);
+        }
         let compressed = ZIN.with(|z| z.borrow().is_some());
         let framed: Vec<u8> = if compressed {
             let mut v = Vec::new();
@@ -7073,6 +7081,11 @@ fn serve_service(
     // the output of the action this session started, if any: a service
     // session is stateful, and `isc_info_svc_line` reads from exactly this
     let mut output: Option<fire_crab_svc::Output> = None;
+    // the trace session this service started and reads (its log is the
+    // rest of this service's output once the "started" line is read)
+    let mut trace_session: Option<u32> = None;
+    let local = s.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+    let served = (|| -> std::io::Result<()> {
     loop {
         let op = match read_int(s, dec) {
             Ok(o) => o,
@@ -7101,6 +7114,68 @@ fn serve_service(
                 // beside the line/to_eof item - nbackup's client polls
                 // with exactly that pair - and stdin is answered 0 ("no
                 // input wanted") rather than refused.
+                // A TRACE SESSION'S LOG: once the "started" line is read,
+                // each isc_info_svc_line is the next line of the log,
+                // waiting up to the isc_info_svc_timeout the request sends
+                // (svc.cpp's get(): what came, then isc_info_svc_timeout
+                // when the wait ran out; an empty line and no marker once
+                // the session is stopped and drained - end of output)
+                if let Some(id) = trace_session {
+                    let drained = output.as_ref().is_none_or(|o| o.is_drained());
+                    if drained && recv.contains(&fire_crab_svc::info::LINE) {
+                        let wait = trace_wait(&send);
+                        let mut r = fire_crab_svc::InfoResponse::new(buflen.max(0) as usize);
+                        match crate::trace::read(id, wait) {
+                            crate::trace::Read::Line(mut l) => {
+                                l.push(' ');
+                                r.string(fire_crab_svc::info::LINE, l.as_bytes());
+                            }
+                            crate::trace::Read::Timeout => {
+                                r.string(fire_crab_svc::info::LINE, b"");
+                                r.marker(fire_crab_svc::info::TIMEOUT);
+                            }
+                            crate::trace::Read::End => {
+                                r.string(fire_crab_svc::info::LINE, b"");
+                            }
+                        }
+                        let info = r.finish();
+                        let mut w = W::default();
+                        w.int(OP_RESPONSE).int(0).int(0).int(0).bytes(&info).int(0);
+                        w.send(s, enc)?;
+                        continue;
+                    }
+                    // ...and isc_info_svc_to_eof (fbtracemgr's read): what
+                    // the wait gathers, newlines kept, then the timeout
+                    // marker - or the truncation one when the buffer
+                    // filled first; nothing and no marker is the end
+                    if drained && recv.contains(&fire_crab_svc::info::TO_EOF) {
+                        let wait = trace_wait(&send);
+                        // the item's tag, length, the end marker and a
+                        // marker after the text
+                        let max = (buflen.max(0) as usize).saturating_sub(8).min(u16::MAX as usize);
+                        let mut r = fire_crab_svc::InfoResponse::new(buflen.max(0) as usize);
+                        match crate::trace::read_to_eof(id, wait, max) {
+                            crate::trace::Chunk::Text { text, timed_out } => {
+                                r.string(fire_crab_svc::info::TO_EOF, text.as_bytes());
+                                if timed_out {
+                                    r.marker(fire_crab_svc::info::TIMEOUT);
+                                }
+                            }
+                            crate::trace::Chunk::Full(text) => {
+                                r.string(fire_crab_svc::info::TO_EOF, text.as_bytes());
+                                r.marker(fire_crab_svc::info::TRUNCATED);
+                            }
+                            crate::trace::Chunk::End(text) => {
+                                r.string(fire_crab_svc::info::TO_EOF, text.as_bytes());
+                            }
+                        }
+                        let info = r.finish();
+                        let mut w = W::default();
+                        w.int(OP_RESPONSE).int(0).int(0).int(0).bytes(&info).int(0);
+                        w.send(s, enc)?;
+                        continue;
+                    }
+                }
                 if !recv.is_empty()
                     && recv.iter().all(|i| {
                         matches!(
@@ -7166,6 +7241,22 @@ fn serve_service(
                 // cannot perform must be REFUSED - otherwise the client
                 // polls an empty output stream and reports a successful
                 // backup that never happened.
+                // THE TRACE ACTIONS (jrd/trace/TraceService.cpp): START opens
+                // a session this service then reads; the others answer
+                // their one line (or LIST its sessions) as output
+                if let Some(text) = trace_action(&spb, user, local, &mut trace_session) {
+                    if std::env::var("FC_SRV_TRACE").is_ok() {
+                        eprintln!("[srv] trace action: {:?}", text);
+                    }
+                    // a START's line is already the first of its log
+                    output = if trace_session.is_some() && text.starts_with("Trace session ID") && text.ends_with(" started\n") {
+                        None
+                    } else {
+                        Some(fire_crab_svc::Output::new(text))
+                    };
+                    respond(s, enc, 0)?;
+                    continue;
+                }
                 if let Some(e) = privs::service_refusal(user, &spb) {
                     respond_eval_error(s, enc, &e)?;
                     continue;
@@ -7241,6 +7332,72 @@ fn serve_service(
         }
     }
     Ok(())
+    })();
+    // an interactive trace session ends with its reader: detached, or the
+    // connection gone (TraceSvcJrd::startSession removes it then)
+    if let Some(id) = trace_session {
+        crate::trace::end(id);
+    }
+    served
+}
+
+/// The wait a service query asks for: `isc_info_svc_timeout` among its
+/// SEND items - the tag, a two-byte length, the seconds (the driver's
+/// `readline_timed` sends `40 02 00 <u16>`). None: no wait asked - the
+/// engine's get() then waits for output or the end.
+fn trace_wait(send: &[u8]) -> Option<std::time::Duration> {
+    let mut i = 0;
+    while i < send.len() {
+        let tag = send[i];
+        if tag == 1 {
+            break;
+        }
+        let len = u16::from_le_bytes([*send.get(i + 1)?, *send.get(i + 2)?]) as usize;
+        let body = send.get(i + 3..i + 3 + len)?;
+        if tag == fire_crab_svc::info::TIMEOUT {
+            let mut v = [0u8; 8];
+            v[..len.min(8)].copy_from_slice(&body[..len.min(8)]);
+            return Some(std::time::Duration::from_secs(u64::from_le_bytes(v)));
+        }
+        i += 3 + len;
+    }
+    None
+}
+
+/// The five trace actions, answered as their service output - or None for
+/// any other action. START also opens the session this service reads.
+fn trace_action(spb: &[u8], user: &str, local: bool, session: &mut Option<u32>) -> Option<String> {
+    use fire_crab_svc::{action, trc};
+    let act = *spb.first()?;
+    if !(action::TRACE_START..=action::TRACE_LIST).contains(&act) {
+        return None;
+    }
+    let parsed = fire_crab_svc::parse(fire_crab_svc::Grammar::SpbStart, spb).ok()?;
+    let text = |tag: u8| {
+        parsed.items.iter().skip(1).find(|c| c.tag == tag).map(|c| String::from_utf8_lossy(&c.data).into_owned())
+    };
+    let id = parsed
+        .items
+        .iter()
+        .skip(1)
+        .find(|c| c.tag == trc::ID)
+        .and_then(|c| c.data.get(..4))
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .unwrap_or(0);
+    let admin = user.eq_ignore_ascii_case("SYSDBA");
+    Some(match act {
+        action::TRACE_START => {
+            let (sid, line) = crate::trace::start(&text(trc::NAME).unwrap_or_default(), &text(trc::CFG).unwrap_or_default(), user, "", local);
+            if let Some(old) = session.replace(sid) {
+                crate::trace::end(old);
+            }
+            line
+        }
+        action::TRACE_STOP => crate::trace::stop(id, user, admin),
+        action::TRACE_SUSPEND => crate::trace::set_active(id, false, user, admin),
+        action::TRACE_RESUME => crate::trace::set_active(id, true, user, admin),
+        _ => crate::trace::list(user, admin),
+    })
 }
 
 /// Build the op_service_info response cluster for the requested items,
@@ -17601,7 +17758,7 @@ fn like_match(value: &str, pattern: &str, escape: Option<char>) -> bool {
 
 /// A compiled `SIMILAR TO` pattern.
 #[derive(Clone)]
-enum SimRe {
+pub(crate) enum SimRe {
     Empty,
     Lit(char),
     Any,                        // `_`
@@ -17623,7 +17780,7 @@ enum SimClass {
 
 /// Compile a `SIMILAR TO` pattern; `esc` is the ESCAPE character. None on a
 /// malformed pattern (the engine raises on one at prepare).
-fn sim_compile(pattern: &str, esc: Option<char>) -> Option<SimRe> {
+pub(crate) fn sim_compile(pattern: &str, esc: Option<char>) -> Option<SimRe> {
     sim_compile_err(pattern, esc).ok()
 }
 
@@ -17986,7 +18143,7 @@ fn sim_reach(re: &SimRe, v: &[char], pos: usize) -> Vec<usize> {
 }
 
 /// Does `value` match the compiled pattern in full (anchored)?
-fn sim_match(re: &SimRe, value: &str) -> bool {
+pub(crate) fn sim_match(re: &SimRe, value: &str) -> bool {
     let v: Vec<char> = value.chars().collect();
     sim_reach(re, &v, 0).contains(&v.len())
 }
@@ -18850,6 +19007,17 @@ impl OwnClock {
 impl Drop for OwnClock {
     fn drop(&mut self) {
         REQUEST_CLOCK.with(|c| c.set(self.0));
+    }
+}
+
+/// The host zone's offset from UTC now, in seconds - what the trace log's
+/// local timestamps add to the clock (0 when the zone cannot be computed).
+pub(crate) fn local_utc_offset_secs() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let (d, t) = clock_parts(now);
+    match tz_local_timestamp(d, t, fire_crab_ods::tz::host_zone_id()) {
+        Some((ld, lt)) => (ld as i64 - d as i64) * 86_400 + (lt as i64 - t as i64) / 10_000,
+        None => 0,
     }
 }
 
@@ -94525,7 +94693,7 @@ fn emit_rows_inner(
                 ScalarErr::Limbo(id) => EmitErr::Eval(EvalErr::RecInLimbo(id)),
                 ScalarErr::Gone => EmitErr::Gone,
             })?;
-            w.int(OP_FETCH_RESPONSE).int(0).int(1);
+            w.row_header();
             match n {
                 Some(n) => {
                     w.raw(&[0u8; 4]); // null bitmap (1 col, not null), padded to 4
@@ -94913,7 +95081,7 @@ fn emit_rows_inner(
         Plan::VirtualEmpty { ncols } => {
             // one row, every column NULL - an aggregate over the empty
             // MON$ relation. The null bitmap is all-ones (padded to 4B).
-            w.int(OP_FETCH_RESPONSE).int(0).int(1);
+            w.row_header();
             let nbytes = ncols.div_ceil(8);
             let mut bitmap = vec![0xFFu8; nbytes];
             // clear bits past ncols in the last byte
@@ -95659,7 +95827,7 @@ fn encode_row_inline(
     // (08006) - a UTF8 branch under a WIN1252 attachment in a union, or
     // a lateral body returning such a column (measured)
     let mark = w.buf.len();
-    w.int(OP_FETCH_RESPONSE).int(0).int(1);
+    w.row_header();
     if let Err(e) = encode_row_body(w, cols, &vals, out) {
         w.buf.truncate(mark);
         return Err(e);
@@ -96638,6 +96806,311 @@ struct SessionInfo {
 
 fn session_info() -> SessionInfo {
     SESSION_INFO.with(|s| s.borrow().clone())
+}
+
+thread_local! {
+    /// THIS ATTACHMENT AS A TRACE RECORD DESCRIBES IT, built at the attach
+    /// (crate::trace::Att) and taken at its end - so the detach is written
+    /// once, whichever way the attachment ends
+    static TRACE_ATT: std::cell::RefCell<Option<crate::trace::Att>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The attachment's trace description, when a session could want it.
+fn trace_att() -> Option<crate::trace::Att> {
+    if !crate::trace::any() {
+        return None;
+    }
+    TRACE_ATT.with(|a| a.borrow().clone())
+}
+
+/// `isc_dpb_lc_ctype` (48) as the client spelled it, upper-cased - the
+/// character set a trace record names (NONE when the dpb has none).
+fn dpb_lc_ctype_name(dpb: &[u8]) -> String {
+    if dpb.first() != Some(&1) {
+        return "NONE".into();
+    }
+    let mut i = 1;
+    while i + 1 < dpb.len() {
+        let (tag, len) = (dpb[i], dpb[i + 1] as usize);
+        let Some(data) = dpb.get(i + 2..i + 2 + len) else { break };
+        if tag == 48 && !data.is_empty() {
+            let asked = String::from_utf8_lossy(data).to_ascii_uppercase();
+            // the CHARACTER SET's module name (CharSet::getName): the
+            // RDB$CHARACTER_SETS name, except that ISO8859_<n> is
+            // ISO8859<n> there (measured: lc_ctype iso8859_1 is traced
+            // as ISO88591)
+            let name = charset_name_id(&asked).and_then(charset_id_name).map(str::to_string).unwrap_or(asked);
+            return match name.strip_prefix("ISO8859_") {
+                Some(n) => format!("ISO8859{}", n),
+                None => name,
+            };
+        }
+        i += 2 + len;
+    }
+    "NONE".into()
+}
+
+/// The attachment's end in every trace session that traces it - once.
+fn trace_detach(drop: bool) {
+    if let Some(att) = TRACE_ATT.with(|a| a.borrow_mut().take()) {
+        crate::trace::detach(&att, drop, &crate::trace::similar);
+    }
+}
+
+/// A statement run the trace follows from its start to its finish.
+struct TraceRun {
+    handle: i32,
+    id: i64,
+    sql: String,
+    /// the transaction's description line, when it ran under one
+    tra: Option<String>,
+    at: std::time::Instant,
+    fetched: u64,
+    /// a SELECT: its finish waits for the end of its cursor
+    cursor: bool,
+}
+
+thread_local! {
+    /// the API call the op being served stands for - the engine's name
+    /// for it in `ERROR AT <function>` (jrd.cpp's trace_error calls)
+    static TRACE_FN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// rows put on the wire since the last send ([W::row_header])
+    static TRACE_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// transaction handle -> (its id as the log names it, its description, its start)
+    static TRACE_TX: std::cell::RefCell<std::collections::HashMap<i32, (i64, String, std::time::Instant)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// the statement whose execution the next response answers
+    static TRACE_PENDING: std::cell::RefCell<Option<TraceRun>> = const { std::cell::RefCell::new(None) };
+    /// open cursors, by statement handle
+    static TRACE_CURSORS: std::cell::RefCell<std::collections::HashMap<i32, TraceRun>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// the statement handle a fetch reads
+    static TRACE_FETCH: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    /// statement handle -> (its text, its id): a new text is a new statement
+    static TRACE_STMT_IDS: std::cell::RefCell<std::collections::HashMap<i32, (String, i64)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TRACE_NEXT_STMT: std::cell::Cell<i64> = const { std::cell::Cell::new(1) };
+}
+
+/// The op about to be served, for the error record's function name.
+fn trace_op(op: i32) {
+    if !crate::trace::any() {
+        return;
+    }
+    let f = match op {
+        x if x == OP_PREPARE_STATEMENT => Some("JStatement::prepare"),
+        x if x == OP_EXECUTE => Some("JStatement::openCursor"),
+        x if x == OP_EXECUTE2 => Some("JStatement::execute"),
+        x if x == OP_EXEC_IMMEDIATE || x == OP_EXEC_IMMEDIATE2 => Some("JAttachment::execute"),
+        x if x == OP_FETCH || x == OP_FETCH_SCROLL => Some("JResultSet::fetchNext"),
+        _ => None,
+    };
+    TRACE_FN.with(|c| c.set(f));
+    TRACE_FETCH.with(|c| c.set(None));
+    TRACE_ROWS.with(|c| c.set(0));
+}
+
+/// The transaction behind a handle as the log describes it.
+fn trace_tx_line(handle: i32) -> Option<String> {
+    TRACE_TX.with(|m| m.borrow().get(&handle).map(|t| t.1.clone()))
+}
+
+/// A transaction started: its number - the one it holds, or the one the
+/// header gives next (this server numbers a transaction at its first
+/// write, the engine at its start) - and START_TRANSACTION.
+fn trace_tx_start(db: &Database, handle: i32, read_committed: bool, consistency: bool, wait: Option<i32>, read_only: bool) {
+    let Some(att) = trace_att() else { return };
+    let id = match db.write_tx() {
+        Some(t) => t as i64,
+        None => {
+            let b = db.bytes();
+            fire_crab_ods::page_at(&b, db.page_size, 0)
+                .and_then(|h| h.get(40..48))
+                .map(|v| u64::from_le_bytes(v.try_into().unwrap()) as i64 + 1)
+                .unwrap_or(0)
+        }
+    };
+    let iso = if consistency {
+        "CONSISTENCY"
+    } else if read_committed {
+        // ReadConsistency = 1, the engine's default: every READ COMMITTED
+        // transaction is READ CONSISTENCY
+        "READ_COMMITTED | READ_CONSISTENCY"
+    } else {
+        "CONCURRENCY"
+    };
+    let line = crate::trace::transaction_description(id, None, iso, wait, read_only);
+    TRACE_TX.with(|m| m.borrow_mut().insert(handle, (id, line.clone(), std::time::Instant::now())));
+    crate::trace::event(&att, &crate::trace::similar, &|c| c.flag("log_transactions"), "START_TRANSACTION", Some(&line), &|_| String::new());
+}
+
+/// A transaction ended (or, retaining, went on): COMMIT_ / ROLLBACK_ with
+/// its time.
+fn trace_tx_end(handle: i32, commit: bool, retain: bool) {
+    let Some(att) = trace_att() else {
+        TRACE_TX.with(|m| m.borrow_mut().remove(&handle));
+        return;
+    };
+    let Some((_, line, at)) = TRACE_TX.with(|m| m.borrow().get(&handle).cloned()) else { return };
+    if !retain {
+        TRACE_TX.with(|m| m.borrow_mut().remove(&handle));
+    }
+    let action = match (commit, retain) {
+        (true, false) => "COMMIT_TRANSACTION",
+        (true, true) => "COMMIT_RETAINING",
+        (false, false) => "ROLLBACK_TRANSACTION",
+        (false, true) => "ROLLBACK_RETAINING",
+    };
+    let ms = at.elapsed().as_millis();
+    crate::trace::event(&att, &crate::trace::similar, &|c| c.flag("log_transactions"), action, Some(&line), &|_| crate::trace::elapsed_line(ms));
+}
+
+/// A statement starts: EXECUTE_STATEMENT_START, and the run its response
+/// (or its cursor's end) finishes. `handle` 0: EXECUTE IMMEDIATE, which
+/// has no statement id.
+fn trace_stmt_start(handle: i32, sql: &str, tx_handle: i32, cursor: bool, numbered: bool) {
+    let Some(att) = trace_att() else { return };
+    let id = if handle == 0 || !numbered {
+        0
+    } else {
+        TRACE_STMT_IDS.with(|m| {
+            let mut m = m.borrow_mut();
+            match m.get(&handle) {
+                Some((t, id)) if t == sql => *id,
+                _ => {
+                    let id = TRACE_NEXT_STMT.with(|c| c.replace(c.get() + 1));
+                    m.insert(handle, (sql.to_string(), id));
+                    id
+                }
+            }
+        })
+    };
+    let tra = trace_tx_line(tx_handle);
+    crate::trace::event(
+        &att,
+        &crate::trace::similar,
+        &|c| c.flag("log_statement_start") && crate::trace::statement_wanted(c, sql, &crate::trace::similar),
+        "EXECUTE_STATEMENT_START",
+        tra.as_deref(),
+        &|c| crate::trace::statement_text(c, id, sql),
+    );
+    let run = TraceRun { handle, id, sql: sql.to_string(), tra, at: std::time::Instant::now(), fetched: 0, cursor };
+    TRACE_PENDING.with(|p| *p.borrow_mut() = Some(run));
+}
+
+/// EXECUTE_STATEMENT_FINISH (FAILED ... when it failed), when it took
+/// at least `time_threshold` ms.
+fn trace_stmt_finish(run: TraceRun, failed: bool) {
+    let Some(att) = trace_att() else { return };
+    let ms = run.at.elapsed().as_millis();
+    let action = if failed { "FAILED EXECUTE_STATEMENT_FINISH" } else { "EXECUTE_STATEMENT_FINISH" };
+    crate::trace::event(
+        &att,
+        &crate::trace::similar,
+        &|c| {
+            c.flag("log_statement_finish")
+                && ms >= c.uint("time_threshold") as u128
+                && crate::trace::statement_wanted(c, &run.sql, &crate::trace::similar)
+        },
+        action,
+        run.tra.as_deref(),
+        &|c| {
+            format!(
+                "{}{} records fetched\n{}",
+                crate::trace::statement_text(c, run.id, &run.sql),
+                run.fetched,
+                crate::trace::elapsed_line(ms)
+            )
+        },
+    );
+}
+
+/// Does the statement carry an id in the log? A DDL statement and the
+/// transaction statements run no request of their own, and the engine
+/// prints none for them (measured: CREATE TABLE, SET TRANSACTION and
+/// COMMIT have no `Statement N:` line).
+fn trace_numbered(plan: &Plan) -> bool {
+    !matches!(stmt_type_of(plan), 5 | 9 | 10 | 11 | 14)
+}
+
+/// A cursor closed or freed before its end: its finish, now.
+fn trace_cursor_closed(handle: i32) {
+    if let Some(run) = TRACE_CURSORS.with(|m| m.borrow_mut().remove(&handle)) {
+        trace_stmt_finish(run, false);
+    }
+}
+
+/// A status vector read back from the wire bytes it was written as.
+fn status_from_wire(b: &[u8]) -> Vec<crate::trace::Status> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    let int = |i: usize| b.get(i..i + 4).map(|x| i32::from_be_bytes(x.try_into().unwrap()));
+    while let Some(tag) = int(i) {
+        i += 4;
+        match tag {
+            0 => break,
+            1 | 4 => {
+                let Some(n) = int(i) else { break };
+                i += 4;
+                v.push(if tag == 1 { crate::trace::Status::Gds(n as u32) } else { crate::trace::Status::Num(n) });
+            }
+            2 | 3 | 5 | 19 => {
+                let Some(n) = int(i) else { break };
+                let n = n.max(0) as usize;
+                let Some(t) = b.get(i + 4..i + 4 + n) else { break };
+                if tag != 19 {
+                    v.push(crate::trace::Status::Str(String::from_utf8_lossy(t).into_owned()));
+                }
+                i += 4 + n + (4 - n % 4) % 4;
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+/// What a response tells the trace: an error (ERROR AT <function>), the
+/// outcome of the statement it answers, a cursor's rows and its end.
+fn trace_on_send(buf: &[u8]) {
+    let Some(att) = trace_att() else { return };
+    let int = |i: usize| buf.get(i..i + 4).map(|x| i32::from_be_bytes(x.try_into().unwrap()));
+    // the rows this send carries belong to the cursor being fetched
+    let rows = TRACE_ROWS.with(|c| c.replace(0));
+    if let Some(h) = TRACE_FETCH.with(|c| c.get()) {
+        let end = buf.len() >= 12 && int(buf.len() - 12) == Some(OP_FETCH_RESPONSE) && int(buf.len() - 8) == Some(100);
+        let run = TRACE_CURSORS.with(|m| {
+            let mut m = m.borrow_mut();
+            if let Some(r) = m.get_mut(&h) {
+                r.fetched += rows;
+            }
+            if end { m.remove(&h) } else { None }
+        });
+        if let Some(run) = run {
+            trace_stmt_finish(run, false);
+        }
+    }
+    if int(0) != Some(OP_RESPONSE) {
+        return;
+    }
+    // op, object, blob id (2 words), data (counted, padded), status
+    let Some(n) = int(16) else { return };
+    let n = n.max(0) as usize;
+    let at = 20 + n + (4 - n % 4) % 4;
+    let status = status_from_wire(buf.get(at..).unwrap_or(&[]));
+    let failed = matches!(status.first(), Some(crate::trace::Status::Gds(c)) if *c != 0);
+    if let Some(run) = TRACE_PENDING.with(|p| p.borrow_mut().take()) {
+        if failed || !run.cursor {
+            trace_stmt_finish(run, failed);
+        } else {
+            TRACE_CURSORS.with(|m| m.borrow_mut().insert(run.handle, run));
+        }
+    }
+    if failed {
+        if let Some(f) = TRACE_FN.with(|c| c.take()) {
+            let text = crate::trace::status_text(&status);
+            crate::trace::event(&att, &crate::trace::similar, &|c| c.flag("log_errors"), &format!("ERROR AT {}", f), None, &|_| text.clone());
+        }
+    }
 }
 
 thread_local! {
@@ -153210,6 +153683,21 @@ fn after_auth(
             si.role = parse_dpb_role(&dpb).filter(|r| role_granted(db, user, r));
             si.init_role = si.role.clone();
         });
+        TRACE_ATT.with(|ta| {
+            let si = session_info();
+            let remote = s.peer_addr().ok().map(|a| {
+                format!("{}:{}/{}", if a.is_ipv4() { "TCPv4" } else { "TCPv6" }, a.ip(), a.port())
+            });
+            *ta.borrow_mut() = Some(crate::trace::Att {
+                id: attach_id as i64,
+                db: db.path.clone(),
+                user: user.to_string(),
+                role: si.role.clone().unwrap_or_else(|| "NONE".to_string()),
+                charset: dpb_lc_ctype_name(&dpb),
+                remote,
+                process: si.process.clone().map(|p| (p, si.pid.unwrap_or(0) as i32)),
+            });
+        });
         let row = AttachRow {
             id: attach_id,
             user: user.to_string(),
@@ -153246,6 +153734,10 @@ fn after_auth(
         w.int(0); // isc_arg_end
         w.send(&mut s, &mut enc)?;
         return Ok(());
+    }
+    if let Some(att) = trace_att() {
+        let action = if attach_op == OP_CREATE { "CREATE_DATABASE" } else { "ATTACH_DATABASE" };
+        crate::trace::event(&att, &crate::trace::similar, &|c| c.flag("log_connections"), action, None, &|_| String::new());
     }
     respond(&mut s, &mut enc, 1)?; // attachment handle 1
 
@@ -153459,6 +153951,7 @@ fn after_auth(
         };
         if std::env::var("FC_SRV_TRACE").is_ok() { eprintln!("[srv] op-loop got op = {}", op); }
         last_op = op;
+        trace_op(op);
         // no statement is running: the last one's deadline is not this op's
         arm_deadline(None);
         // the image this op's expressions read blobs from (see BLOB_CTX)
@@ -153504,6 +153997,7 @@ fn after_auth(
                 }
                 end_attachment(&mut database);
                 database = None;
+                trace_detach(false);
                 respond(&mut s, &mut enc, 0)?;
                 break;
             }
@@ -153531,6 +154025,7 @@ fn after_auth(
                 }
                 if gone {
                     database = None;
+                    trace_detach(true);
                     respond(&mut s, &mut enc, 0)?;
                 } else {
                     respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
@@ -153617,6 +154112,10 @@ fn after_auth(
                     w.send(&mut s, &mut enc)?;
                     continue;
                 }
+                if let Some(d) = database.as_ref().filter(|_| crate::trace::any()) {
+                    let wait = if nowait { Some(0) } else { lock_timeout.map(|n| n as i32) };
+                    trace_tx_start(d, h, read_committed, consistency, wait, read_only);
+                }
                 respond(&mut s, &mut enc, h)?;
             }
             x if x == OP_EXEC_IMMEDIATE => {
@@ -153639,6 +154138,9 @@ fn after_auth(
                 CURRENT_SQL.with(|c| *c.borrow_mut() = stmt_text_decode(&sql, att_cs.id));
                 let raw_text = stmt_text_decode(&sql, att_cs.id);
                 RAW_STMT.with(|r| *r.borrow_mut() = raw_text.clone());
+                if crate::trace::any() {
+                    trace_stmt_start(0, &raw_text, op_tr, false, false);
+                }
                 let text = rewrite_entry_literals(entry_strip_comments(&raw_text), att_cs.id);
                 // THE SAME TWO GUARDS THE PREPARE PATH APPLIES. These
                 // are properties of the STATEMENT TEXT, so every entry
@@ -153715,6 +154217,18 @@ fn after_auth(
                         w.int(0);
                         w.send(&mut s, &mut enc)?;
                         continue;
+                    }
+                    // START_TRANSACTION inside the statement's run, whose
+                    // finish then names the transaction it started
+                    if let (Some(th), Some(d)) = (h, database.as_ref().filter(|_| crate::trace::any())) {
+                        let wait = if spec.nowait { Some(0) } else { spec.lock_timeout.map(|n| n as i32) };
+                        trace_tx_start(d, th, spec.read_committed, spec.consistency, wait, spec.read_only);
+                        let line = trace_tx_line(th);
+                        TRACE_PENDING.with(|p| {
+                            if let Some(r) = p.borrow_mut().as_mut() {
+                                r.tra = line;
+                            }
+                        });
                     }
                     h
                 } else {
@@ -153845,6 +154359,9 @@ fn after_auth(
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
                 let raw_text = stmt_text_decode(&sql, att_cs.id);
                 RAW_STMT.with(|r| *r.borrow_mut() = raw_text.clone());
+                if crate::trace::any() {
+                    trace_stmt_start(0, &raw_text, op_tr, false, false);
+                }
                 let text = rewrite_entry_literals(entry_strip_comments(&raw_text), att_cs.id);
                 // THE SAME TWO GUARDS THE PREPARE PATH APPLIES. These
                 // are properties of the STATEMENT TEXT, so every entry
@@ -154744,6 +155261,9 @@ fn after_auth(
                     let n = read_int(&mut s, &mut dec)?; // p_sqldata_inline_blob_size
                     inline_sizes.insert(cur_stmt, n.max(0) as u32);
                 }
+                if crate::trace::any() {
+                    trace_stmt_start(cur_stmt, &stmt_sql, op_tr, stmt_type_of(&plan) == 1, trace_numbered(&plan));
+                }
                 if std::env::var("FC_SRV_TRACE").is_ok() && !bound_args.is_empty() {
                     eprintln!("[srv] execute params: {:?}", bound_args);
                 }
@@ -155091,7 +155611,11 @@ fn after_auth(
                         // image - that write needs it too
                         // A COMMIT THAT COULD NOT WRITE IS AN ERROR, not
                         // a quiet loss of everything the transaction did
+                        let trace_h = database.as_ref().map(|d| d.cur_handle).unwrap_or(0);
                         let ended = end_transaction(&mut database, outcome);
+                        if ended.is_ok() {
+                            trace_tx_end(trace_h, !*rollback, *retain);
+                        }
                         if let Some(kept) = kept {
                             retain_end(
                                 &mut database,
@@ -156251,6 +156775,7 @@ fn after_auth(
             }
             x if x == OP_FETCH || x == OP_FETCH_SCROLL => {
                 let h = read_int(&mut s, &mut dec)?; // stmt
+                TRACE_FETCH.with(|c| c.set(Some(h)));
                 use_stmt!(h);
                 // the client's declared OUTPUT-message BLR travels on
                 // EVERY fetch; its text slots carry the capacity the
@@ -156970,6 +157495,9 @@ fn after_auth(
             x if x == OP_FREE_STATEMENT => {
                 let h = read_int(&mut s, &mut dec)?; // stmt
                 let how = read_int(&mut s, &mut dec)?; // 1 close, 2 drop, 4 unprepare
+                if how & 3 != 0 {
+                    trace_cursor_closed(h);
+                }
                 scroll.remove(&h);
                 batches.remove(&h);
                 // CLOSE and DROP both end the cursor - a streaming one is
@@ -157319,7 +157847,11 @@ fn after_auth(
                 };
                 // A COMMIT THAT COULD NOT WRITE IS AN ERROR (the op_commit
                 // half of the same rule the COMMIT statement follows)
+                let trace_h = if tr != 0 { tr } else { database.as_ref().map(|d| d.cur_handle).unwrap_or(0) };
                 let ended = end_transaction(&mut database, outcome);
+                if ended.is_ok() {
+                    trace_tx_end(trace_h, !rollback, retain);
+                }
                 if let Some(kept) = kept {
                     retain_end(
                         &mut database,
@@ -158449,6 +158981,9 @@ fn after_auth(
                     let n = read_int(&mut s, &mut dec)?; // p_sqldata_inline_blob_size
                     inline_sizes.insert(cur_stmt, n.max(0) as u32);
                 }
+                if crate::trace::any() {
+                    trace_stmt_start(cur_stmt, &stmt_sql, op_tr, false, trace_numbered(&plan));
+                }
                 // kicked by a forced shutdown: the engine's vector, no work
                 if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
                     let _ = (&exec2_args, &out_fmt);
@@ -158924,6 +159459,7 @@ fn after_auth(
     }
 
     end_attachment(&mut database);
+    trace_detach(false);
     Ok(())
 }
 
