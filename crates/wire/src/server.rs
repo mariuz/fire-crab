@@ -149155,11 +149155,12 @@ fn parse_execute_block_select(
     // literals are the same characters in every set (core_4326 returns
     // TYPE OF COLUMN sec$users.sec$user_name, UTF8, over the rig's NONE)
     let mut on_blr = block_needs_blr(body);
-    if CURRENT_ATT_CS.with(|c| c.get()) == 0 && out_sets(|cs| cs != 0) && !s.is_ascii() {
-        if compiled_body.is_none() || out_sets(|cs| cs > 1) {
+    if CURRENT_ATT_CS.with(|c| c.get()) == 0 && out_sets(|cs| cs != 0) {
+        if compiled_body.is_some() && !out_sets(|cs| cs > 1) {
+            on_blr = true;
+        } else if !s.is_ascii() {
             return None;
         }
-        on_blr = true;
     }
     let blr = compiled_body.filter(|_| on_blr);
     // ...and the body the compiler did not judge is judged here, before
