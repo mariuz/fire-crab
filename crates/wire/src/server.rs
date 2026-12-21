@@ -141239,9 +141239,11 @@ fn run_external(
     let here = db.as_ref().map(|d| d.path.clone()).unwrap_or_default();
     // a NULL (or no) data source is this database
     let dsn = eval(&x.dsn, db)?;
-    let user = eval(&x.user, db)?;
+    // a CHAR name's blanks are no part of it (core_4747 declares the user
+    // `rdb$user`, CHAR(63))
+    let user = eval(&x.user, db)?.map(|u| u.trim_end().to_string());
     let pwd = eval(&x.pwd, db)?.unwrap_or_default();
-    let role = eval(&x.role, db)?;
+    let role = eval(&x.role, db)?.map(|r| r.trim_end().to_string());
     // without AS USER the engine attaches as the caller, trusted, which
     // this server cannot do over the wire
     let user = user.ok_or(PsqlStop::Unsupported)?;
@@ -141355,12 +141357,83 @@ fn run_external(
                             ExtVal::Double(d) => Value::Double(d),
                             ExtVal::Text(t) => Value::Text(t),
                             ExtVal::Bool(b) => Value::Bool(b),
+                            ExtVal::Blob(b) => Value::Text(String::from_utf8_lossy(&b).into_owned()),
+                            ExtVal::BlobId(_) => Value::Null,
                         })
                         .collect()
                 })
                 .collect(),
         ),
     })
+}
+
+/// The first `:name` of a DSQL text, outside literals, quoted names and
+/// comments: its name (upper-cased) and the colon's line and column,
+/// 1-based. None for a PSQL text (a block or a routine's DDL), where a
+/// colon names a variable.
+fn bare_named_param(sql: &str) -> Option<(String, u32, u32)> {
+    let head: Vec<String> = sql.split_whitespace().take(3).map(|w| w.to_ascii_uppercase()).collect();
+    if matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER" | "RECREATE" | "EXECUTE" | "SET"))
+        || head.first().is_none()
+    {
+        return None;
+    }
+    let b: Vec<char> = sql.chars().collect();
+    let (mut line, mut col) = (1u32, 1u32);
+    let mut i = 0;
+    let mut step = |c: char, line: &mut u32, col: &mut u32| {
+        if c == '\n' {
+            *line += 1;
+            *col = 1;
+        } else {
+            *col += 1;
+        }
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c == '\'' || c == '"' {
+            step(c, &mut line, &mut col);
+            i += 1;
+            while i < b.len() {
+                let d = b[i];
+                step(d, &mut line, &mut col);
+                i += 1;
+                if d == c {
+                    if b.get(i) == Some(&c) {
+                        step(c, &mut line, &mut col);
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '-' && b.get(i + 1) == Some(&'-') {
+            while i < b.len() && b[i] != '\n' {
+                step(b[i], &mut line, &mut col);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && b.get(i + 1) == Some(&'*') {
+            while i < b.len() && !(b[i] == '*' && b.get(i + 1) == Some(&'/')) {
+                step(b[i], &mut line, &mut col);
+                i += 1;
+            }
+            continue;
+        }
+        if c == ':' && b.get(i + 1).is_some_and(|n| n.is_ascii_alphabetic()) {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == '_' || b[j] == '$') {
+                j += 1;
+            }
+            return Some((b[i + 1..j].iter().collect::<String>().to_ascii_uppercase(), line, col));
+        }
+        step(c, &mut line, &mut col);
+        i += 1;
+    }
+    None
 }
 
 /// `:name` markers to `?`, in order, outside literals, quoted names and
@@ -156714,6 +156787,16 @@ fn after_auth(
                     // "request synchronization error" and drop the
                     // connection instead of showing a SQL error, and a
                     // dropped connection is what libfbclient segfaults on.
+                    // a bare `:name` in DSQL is no parameter: the engine
+                    // reads it as a column and answers -206 at the colon
+                    // (measured; EXECUTE STATEMENT ON EXTERNAL passes such
+                    // a text through unchanged beside positional values)
+                    let p = match bare_named_param(&stmt_sql) {
+                        Some((name, line, col)) if matches!(&*p, Plan::Refused) => {
+                            std::rc::Rc::new(Plan::RefusedEval(EvalErr::ColumnUnknown { name: format!("\"{name}\""), line: line.into(), col: col.into() }))
+                        }
+                        _ => p,
+                    };
                     if matches!(&*p, Plan::Refused) {
                         if std::env::var("FC_SRV_TRACE").is_ok() {
                             eprintln!("[srv] prepare refused: {:?}", stmt_sql);

@@ -15,6 +15,10 @@
 //! to typed variables, which cast from text exactly as the engine's
 //! message coercion does.
 
+const OP_OPEN_BLOB2: i32 = 56;
+const OP_GET_SEGMENT: i32 = 36;
+const OP_CLOSE_BLOB: i32 = 39;
+
 use crate::{
     XdrWriter, OP_ALLOCATE_STATEMENT, OP_COMMIT, OP_EXECUTE, OP_FETCH, OP_FETCH_RESPONSE,
     OP_FREE_STATEMENT, OP_PREPARE_STATEMENT, OP_RESPONSE, OP_ROLLBACK, OP_TRANSACTION,
@@ -62,6 +66,11 @@ pub enum ExtVal {
     Text(String),
     /// a BOOLEAN, read back from its text
     Bool(bool),
+    /// a blob's content, read whole (the engine's EDS copies it into a
+    /// blob of the caller's)
+    Blob(Vec<u8>),
+    /// (a blob's id, until its content is read)
+    BlobId([u8; 8]),
 }
 
 /// A parameter value.
@@ -282,6 +291,11 @@ impl ExtConn {
         self.send(&w).map_err(|e| (Stage::Prepare, e))?;
         let (_, info) = self.response().map_err(|e| (Stage::Prepare, e))?;
         let d = parse_info(&info).ok_or((Stage::Prepare, ioerr("could not read the describe")))?;
+        // a transaction verb is the caller's to say, not the text's: EDS
+        // refuses one at its prepare (isc_eds_tran_ctrl, measured)
+        if matches!(d.stmt_type, 9..=11) {
+            return Err((Stage::Prepare, ExtErr::Status(vec![Arg::Gds(335544986)])));
+        }
         if d.bind.len() != params.len() {
             // the engine's own check (EDS: "Input parameters mismatch")
             return Err((Stage::Prepare, ExtErr::Status(vec![Arg::Gds(335544573)])));
@@ -342,7 +356,61 @@ impl ExtConn {
                 got += 1;
             }
         }
+        // the blobs, read once the cursor is done
+        for row in rows.iter_mut() {
+            for v in row.iter_mut() {
+                if let ExtVal::BlobId(id) = v {
+                    let id = *id;
+                    *v = ExtVal::Blob(self.read_blob(tr, &id).map_err(|e| (Stage::Fetch, e))?);
+                }
+            }
+        }
         Ok(Outcome::Rows(rows))
+    }
+
+    /// A blob's whole content: open, every segment, close.
+    fn read_blob(&mut self, tr: i32, id: &[u8; 8]) -> Result<Vec<u8>, ExtErr> {
+        let mut w = XdrWriter::default();
+        w.int(OP_OPEN_BLOB2).bytes(&[]).int(tr);
+        let mut buf = w.finish().to_vec();
+        buf.extend_from_slice(id);
+        let ct = self.att.enc.transform(&buf);
+        self.att.stream.write_all(&ct)?;
+        let blob = self.response()?.0;
+        let mut out = Vec::new();
+        loop {
+            let mut w = XdrWriter::default();
+            w.int(OP_GET_SEGMENT).int(blob).int(32767).bytes(&[]);
+            self.send(&w)?;
+            // the object is the segment state: 2 = isc_segstr_eof
+            let op = self.int()?;
+            if op != OP_RESPONSE {
+                return Err(ioerr("get_segment: expected op_response"));
+            }
+            let state = self.int()?;
+            self.int()?;
+            self.int()?;
+            let data = self.bytes()?;
+            let st = read_status(&mut |s| if s { self.bytes().map(Some) } else { self.int().map(|v| Some(v.to_be_bytes().to_vec())) })?;
+            if st.iter().any(|a| matches!(a, Arg::Gds(c) if *c != 0)) {
+                return Err(ExtErr::Status(st));
+            }
+            // the data is segments, each a two-byte length and its bytes
+            let mut i = 0;
+            while i + 2 <= data.len() {
+                let n = u16::from_le_bytes([data[i], data[i + 1]]) as usize;
+                out.extend_from_slice(&data[i + 2..(i + 2 + n).min(data.len())]);
+                i += 2 + n;
+            }
+            if state == 2 || data.is_empty() {
+                break;
+            }
+        }
+        let mut w = XdrWriter::default();
+        w.int(OP_CLOSE_BLOB).int(blob);
+        self.send(&w)?;
+        self.response()?;
+        Ok(out)
     }
 
     fn read_row(&mut self, cols: &[Var]) -> Result<Vec<ExtVal>, ExtErr> {
@@ -363,6 +431,10 @@ impl ExtConn {
                 Kind::Double => {
                     let b = self.raw(8)?;
                     ExtVal::Double(f64::from_be_bytes(b[..8].try_into().unwrap()))
+                }
+                Kind::Blob => {
+                    let b = self.raw(8)?;
+                    ExtVal::BlobId(b[..8].try_into().unwrap())
                 }
                 Kind::Text(_) => {
                     let d = self.bytes()?;
@@ -537,6 +609,7 @@ enum Kind {
     Int,
     Double,
     Text(u16),
+    Blob,
 }
 
 /// How a column is asked for in the fetch message.
@@ -544,11 +617,12 @@ fn out_kind(c: &Var) -> Kind {
     match c.sqltype & !1 {
         500 | 496 | 580 => Kind::Int,
         482 | 480 => Kind::Double,
-        452 | 448 => Kind::Text(c.length.clamp(1, 32765) as u16),
+        // room for four bytes a character whatever the describe counted
+        452 | 448 => Kind::Text((c.length.max(1) as i64 * 4).min(32765) as u16),
         // a BOOLEAN is TRUE / FALSE; dates, times, INT128, DECFLOAT
         // and a blob's text as the server writes them
         32764 => Kind::Text(5),
-        520 => Kind::Text(32765),
+        520 => Kind::Blob,
         _ => Kind::Text(256),
     }
 }
@@ -562,6 +636,7 @@ fn out_blr(cols: &[Var]) -> Vec<u8> {
         match out_kind(c) {
             Kind::Int => blr.extend_from_slice(&[16, c.scale as i8 as u8]),
             Kind::Double => blr.push(27),
+            Kind::Blob => blr.extend_from_slice(&[9, 0]), // blr_quad
             Kind::Text(len) => {
                 blr.push(37);
                 blr.extend_from_slice(&len.to_le_bytes());

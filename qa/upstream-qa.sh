@@ -12,6 +12,7 @@
 #   -e        the engine too (its server on $FC_REAL_PORT, default 3050)
 #   -E        the engine ONLY, keeping the fcwire results already in
 #             the output directory - the summary then reads both
+#   FC_QA_PYTEST_ARGS  more pytest switches (-vv: whole assertion diffs in the logs)
 #   -j N      N pytest processes at once, each on a slice of the test
 #             FILES and its own fcwire (default 4)
 #   -t SECS   per-test timeout (default 30)
@@ -223,7 +224,7 @@ CONF
                 # ours failed 6 of its 24 cases for it (2026-12-15).
                 setsid timeout -s KILL $((TMO * 3 + 30)) "$VENV/bin/pytest" --server "$side" \
                     --driver-config "$conf" --timeout="$TMO" --timeout-method=signal \
-                    -p no:cacheprovider -q --junitxml="$x" "$f" >>"$OUT/$side-$i.log" 2>&1 &
+                    -p no:cacheprovider -q ${FC_QA_PYTEST_ARGS:-} --junitxml="$x" "$f" >>"$OUT/$side-$i.log" 2>&1 &
                 tpid=$!
                 wait $tpid
                 rc=$?
