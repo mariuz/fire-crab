@@ -72,6 +72,11 @@ one() { # <side> <port> <db>
     done
     [ -n "$id" ] || { echo "FAIL $side: no session started"; cat "$out.log"; return; }
     printf '%s' "$WORK" | timeout -s KILL 60 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$port:$db" >/dev/null 2>&1
+    # the whole log READ before the stop: the engine drops what its reader
+    # has not fetched when a session stops (measured under the sweep's
+    # load: its log cut after 54 lines). The detach's TRACE_FINI is the last
+    # record, and fbtracemgr writes what it reads every second.
+    i=0; while ! grep -q 'TRACE_FINI' "$out.log" && [ $i -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
     "$FBTRACEMGR" $svc -list >"$out.list" 2>&1
     "$FBTRACEMGR" $svc -suspend -id "$id" >"$out.ctl" 2>&1
     "$FBTRACEMGR" $svc -resume -id "$id" >>"$out.ctl" 2>&1
