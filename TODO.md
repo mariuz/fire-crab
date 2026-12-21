@@ -309,6 +309,14 @@ tests that met one:
       fold other than COUNT, a fetch and a sort over a join collect every row
       and raise HY001 at the limit, where the engine streams or spills. A
       cancel is not heard under wire compression.
+      Memory held after a test (measured 2026-12-21, the upstream run's
+      rss-N.txt): fcwire keeps ~2 GB after core_4135 (10,000 rows of three
+      indexed VARCHAR(500), deleted, swept, attachments during the sweep) for
+      the rest of its slice, and core_5598's INSERT of 17,000 rows of 8,191
+      characters goes on growing after the client's 30 s timeout (+1.4 GB).
+      In the v0.5.15 run the two together hit the suite's 6 GB `ulimit -v`
+      ("memory allocation of 11538 bytes failed", fcwire restarted; no test
+      result changed). Either alone stays small.
 - [ ] LOCAL TEMPORARY TABLES: `CREATE LOCAL TEMPORARY TABLE` is served since
       2026-12-19 (private pages, `qa/serve-real-localtemp.sh`), in a read-only
       database too. Left: DECLARED ones, whose definition lives in a routine's
