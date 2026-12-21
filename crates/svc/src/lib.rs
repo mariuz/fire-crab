@@ -151,6 +151,10 @@ pub mod action {
     pub const NBAK: u8 = 20;
     pub const NREST: u8 = 21;
     pub const TRACE_START: u8 = 22;
+    pub const TRACE_STOP: u8 = 23;
+    pub const TRACE_SUSPEND: u8 = 24;
+    pub const TRACE_RESUME: u8 = 25;
+    pub const TRACE_LIST: u8 = 26;
     pub const VALIDATE: u8 = 30;
     pub const LAST: u8 = 32;
 }
@@ -321,8 +325,24 @@ pub fn start_clumplet_type(action: u8, tag: u8) -> Option<ClumpletType> {
             _ => None,
         },
         action::GET_FB_LOG => None,
+        // the trace actions (ClumpletReader.cpp:473-487): the session's
+        // name, its configuration text and the plugin list are counted
+        // strings, the session id an int. LIST takes no clumplet at all.
+        action::TRACE_START | action::TRACE_STOP | action::TRACE_SUSPEND | action::TRACE_RESUME => match tag {
+            trc::CFG | trc::NAME | trc::PLUGINS => Some(StringSpb),
+            trc::ID => Some(IntSpb),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// `isc_spb_trc_*` (consts_pub.h:657-660): the trace actions' tags.
+pub mod trc {
+    pub const ID: u8 = 1;
+    pub const NAME: u8 = 2;
+    pub const CFG: u8 = 3;
+    pub const PLUGINS: u8 = 4;
 }
 
 /// `isc_spb_prp_*` - the PROPERTIES action's own tags (consts_pub.h:462+),
@@ -1151,6 +1171,28 @@ mod tests {
     /// the poll shape its client uses: line + stdin TOGETHER, the stdin
     /// answered numeric 0 - a server that refuses the pair fails an
     /// action that already succeeded.
+    #[test]
+    fn the_trace_actions_are_framed() {
+        // captured from the upstream suite's core_3413: the firebird-driver's
+        // trace.start - the action, then isc_spb_trc_cfg as a counted string
+        let hex = "16036d0064617461626173653d255b5c5c2f5d746573742e6664620a7b0a656e61626c6564203d20747275650a6c6f675f696e697466696e69203d2066616c73650a74696d655f7468726573686f6c64203d20300a6c6f675f73746174656d656e745f66696e697368203d20666f6f0a7d";
+        let buf: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let b = parse(Grammar::SpbStart, &buf).expect("framed");
+        assert_eq!(b.items[0].tag, action::TRACE_START);
+        assert_eq!(b.items[1].tag, trc::CFG);
+        let cfg = String::from_utf8(b.items[1].data.clone()).unwrap();
+        assert!(cfg.starts_with("database=%[\\\\/]test.fdb\n{\nenabled = true"), "{cfg:?}");
+        assert!(cfg.ends_with("log_statement_finish = foo\n}"), "{cfg:?}");
+        // the name beside it, and the id of the other three
+        let b = parse(Grammar::SpbStart, &[22, 2, 2, 0, b'n', b'1', 3, 1, 0, b'x']).expect("framed");
+        assert_eq!((b.items[1].tag, &b.items[1].data[..]), (trc::NAME, &b"n1"[..]));
+        for a in [action::TRACE_STOP, action::TRACE_SUSPEND, action::TRACE_RESUME] {
+            let b = parse(Grammar::SpbStart, &[a, 1, 7, 0, 0, 0]).expect("framed");
+            assert_eq!((b.items[1].tag, &b.items[1].data[..]), (trc::ID, &[7u8, 0, 0, 0][..]));
+        }
+        assert!(parse(Grammar::SpbStart, &[action::TRACE_LIST]).is_ok());
+    }
+
     #[test]
     fn nbackup_framing_and_the_line_stdin_poll() {
         assert_eq!(

@@ -28,6 +28,7 @@ pub mod mdc;
 pub mod stmc;
 pub mod gdscodes;
 pub mod server;
+pub mod trace;
 
 // Authentication lives in its own crate now (fire-crab-auth, the
 // conversion of src/auth/SecureRemotePassword) - the same split the C++
