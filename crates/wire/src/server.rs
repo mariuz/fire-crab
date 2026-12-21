@@ -96890,6 +96890,91 @@ thread_local! {
     static TRACE_STMT_IDS: std::cell::RefCell<std::collections::HashMap<i32, (String, i64)>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     static TRACE_NEXT_STMT: std::cell::Cell<i64> = const { std::cell::Cell::new(1) };
+    /// the prepare the next response answers: the handle, the text, the
+    /// transaction's line, the start
+    static TRACE_PREP: std::cell::RefCell<Option<(i32, String, Option<String>, std::time::Instant)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A prepare begins: its record waits for the answer (PREPARE_STATEMENT,
+/// or FAILED PREPARE_STATEMENT before the ERROR AT JStatement::prepare).
+fn trace_prepare_begins(handle: i32, sql: &str, tx_handle: i32) {
+    if trace_att().is_none() {
+        return;
+    }
+    let tra = trace_tx_line(tx_handle);
+    TRACE_PREP.with(|p| *p.borrow_mut() = Some((handle, sql.to_string(), tra, std::time::Instant::now())));
+}
+
+/// PREPARE_STATEMENT / FAILED PREPARE_STATEMENT: the statement (its id
+/// when it has a request), the milliseconds the prepare took.
+fn trace_prepare_record(id: i64, sql: &str, tra: Option<&str>, ms: u128, failed: bool) {
+    let Some(att) = trace_att() else { return };
+    crate::trace::event(
+        &att,
+        &crate::trace::similar,
+        &|c| c.flag("log_statement_prepare") && crate::trace::statement_wanted(c, sql, &crate::trace::similar),
+        if failed { "FAILED PREPARE_STATEMENT" } else { "PREPARE_STATEMENT" },
+        tra,
+        &|c| format!("{}{}", crate::trace::statement_text(c, id, sql), crate::trace::elapsed_line(ms)),
+    );
+}
+
+/// FREE_STATEMENT (`drop`) / CLOSE_CURSOR (`close`) of a statement the
+/// log knows: no transaction line, the statement, nothing after it.
+fn trace_free_record(id: i64, sql: &str, drop: bool) {
+    let Some(att) = trace_att() else { return };
+    crate::trace::event(
+        &att,
+        &crate::trace::similar,
+        &|c| c.flag("log_statement_free") && crate::trace::statement_wanted(c, sql, &crate::trace::similar),
+        if drop { "FREE_STATEMENT" } else { "CLOSE_CURSOR" },
+        None,
+        &|c| crate::trace::statement_text(c, id, sql),
+    );
+}
+
+/// op_free_statement of a handle: CLOSE_CURSOR for a close, FREE_STATEMENT
+/// for a drop (which forgets the statement) - for a statement that
+/// prepared; one that failed to is not the log's.
+fn trace_free(handle: i32, how: i32) {
+    if trace_att().is_none() {
+        return;
+    }
+    let known = TRACE_STMT_IDS.with(|m| m.borrow().get(&handle).cloned());
+    let Some((sql, id)) = known else { return };
+    if how & 1 != 0 {
+        trace_free_record(id, &sql, false);
+    }
+    if how & 2 != 0 {
+        trace_free_record(id, &sql, true);
+        TRACE_STMT_IDS.with(|m| m.borrow_mut().remove(&handle));
+    }
+}
+
+/// The statement type a prepare's describe answers
+/// (`isc_info_sql_stmt_type`, 21: the tag, a two-byte length, the value).
+fn describe_stmt_type(info: &[u8]) -> Option<i32> {
+    let mut i = 0;
+    while i + 3 <= info.len() {
+        let tag = info[i];
+        if tag == 1 {
+            return None;
+        }
+        let len = u16::from_le_bytes([info[i + 1], info[i + 2]]) as usize;
+        if tag == 21 {
+            let v = info.get(i + 3..i + 3 + len)?;
+            let mut x = [0u8; 4];
+            x[..len.min(4)].copy_from_slice(&v[..len.min(4)]);
+            return Some(i32::from_le_bytes(x));
+        }
+        // only the leading items are flat; a describe block ends the walk
+        if tag == 4 || tag == 5 {
+            return None;
+        }
+        i += 3 + len;
+    }
+    None
 }
 
 /// The op about to be served, for the error record's function name.
@@ -96986,6 +97071,10 @@ fn trace_stmt_start(handle: i32, sql: &str, tx_handle: i32, cursor: bool, number
         })
     };
     let tra = trace_tx_line(tx_handle);
+    if handle == 0 {
+        // the prepare inside an EXECUTE IMMEDIATE (its time is in the run's)
+        trace_prepare_record(0, sql, tra.as_deref(), 0, false);
+    }
     crate::trace::event(
         &att,
         &crate::trace::similar,
@@ -97098,11 +97187,29 @@ fn trace_on_send(buf: &[u8]) {
     let at = 20 + n + (4 - n % 4) % 4;
     let status = status_from_wire(buf.get(at..).unwrap_or(&[]));
     let failed = matches!(status.first(), Some(crate::trace::Status::Gds(c)) if *c != 0);
+    if let Some((h, sql, tra, at)) = TRACE_PREP.with(|p| p.borrow_mut().take()) {
+        let ms = at.elapsed().as_millis();
+        if failed {
+            TRACE_STMT_IDS.with(|m| m.borrow_mut().remove(&h));
+            trace_prepare_record(0, &sql, tra.as_deref(), ms, true);
+        } else {
+            // a statement with a request has an id: a new one per prepare
+            let ty = describe_stmt_type(buf.get(20..20 + n).unwrap_or(&[]));
+            let id = if matches!(ty, Some(5 | 9 | 10 | 11 | 14)) { 0 } else { TRACE_NEXT_STMT.with(|c| c.replace(c.get() + 1)) };
+            TRACE_STMT_IDS.with(|m| m.borrow_mut().insert(h, (sql.clone(), id)));
+            trace_prepare_record(id, &sql, tra.as_deref(), ms, false);
+        }
+    }
     if let Some(run) = TRACE_PENDING.with(|p| p.borrow_mut().take()) {
+        // an EXECUTE IMMEDIATE is a prepare, a run and a free in one
+        let immediate = (run.handle == 0).then(|| run.sql.clone());
         if failed || !run.cursor {
             trace_stmt_finish(run, failed);
         } else {
             TRACE_CURSORS.with(|m| m.borrow_mut().insert(run.handle, run));
+        }
+        if let Some(sql) = immediate {
+            trace_free_record(0, &sql, true);
         }
     }
     if failed {
@@ -154512,6 +154619,12 @@ fn after_auth(
                 // PREPARE_REQUIRE_SEMICOLON is isql's SET AUTOTERM
                 let need_semicolon = best >= 20 && read_int(&mut s, &mut dec)? & 0x80 != 0;
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
+                if crate::trace::any() {
+                    let text = stmt_text_decode(&sql, att_cs.id);
+                    let text = text.trim_end();
+                    let text = if need_semicolon { text.strip_suffix(';').unwrap_or(text).trim_end() } else { text };
+                    trace_prepare_begins(h, text, _prep_tr);
+                }
                 {
                         let mut raw_sql = stmt_text_decode(&sql, att_cs.id);
                         if need_semicolon {
@@ -157497,6 +157610,7 @@ fn after_auth(
                 let how = read_int(&mut s, &mut dec)?; // 1 close, 2 drop, 4 unprepare
                 if how & 3 != 0 {
                     trace_cursor_closed(h);
+                    trace_free(h, how);
                 }
                 scroll.remove(&h);
                 batches.remove(&h);

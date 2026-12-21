@@ -315,7 +315,10 @@ tests that met one:
       on both). LEFT, the 24 the engine passes and fc does not:
       - 8 read-consistency tests whose setup script fc refuses, and 6 tests that trip on SQL fc refuses
         (gh_7426, gh_7558, gh_8409, test_disconnect_06, the two syspriv / services tests);
-      - PREPARE_STATEMENT / FREE_STATEMENT (gh_8737, test_883200d1), statement parameters
+      - PREPARE_STATEMENT (FAILED ...), FREE_STATEMENT and CLOSE_CURSOR: DONE 2026-12-21 (test_883200d1
+        passes; an EXECUTE IMMEDIATE's prepare is recorded as a success before it runs - one that fails to
+        prepare reads PREPARE_STATEMENT where the engine reads FAILED PREPARE_STATEMENT); gh_8737 still
+        fails, on the driver's joined lines as above; statement parameters
         (`param0 = smallint, "1"`, core_4094, gh_8356), the plan (`print_plan`, core_4451), page and table
         counters (core_5441), embedded attachments' records (core_4889), the sweep's (core_4135), the
         transaction number at its start (this server numbers at the first write: a read-only
@@ -327,6 +330,10 @@ tests that met one:
       order (`fire_crab_cch::write_levels`, the same day): 12 s now, the attachments waiting that long
       and getting in. Left: the sweep in batches that release the write lock between them; and
       core_4135 reads the sweep's trace records (log_sweep), which the trace service does not write yet.
+      core_4135's attachment count is TIMING: the engine and this server both sweep inside gfix's attach,
+      before its ON CONNECT trigger (jrd.cpp TRA_sweep, then the triggers); the engine's sweep outlasts
+      the test, which shuts the database down under it, while this one ends inside the test's window,
+      so gfix's own trigger row is counted - 6 where 5 are planned (it passed once, at 47 s).
 - [ ] Results too large for memory (2026-12-19, `qa/serve-real-cancel.sh`): a
       fold other than COUNT, a fetch and a sort over a join collect every row
       and raise HY001 at the limit, where the engine streams or spills. A

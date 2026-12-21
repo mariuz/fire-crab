@@ -38,6 +38,15 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — the trace's prepare and free records (`qa/serve-real-trace.sh`)
+
+- PREPARE_STATEMENT with its milliseconds (FAILED PREPARE_STATEMENT before the ERROR AT JStatement::prepare),
+  FREE_STATEMENT for a drop and CLOSE_CURSOR for a close - of a statement that prepared; one that failed
+  is not the log's - and an EXECUTE IMMEDIATE's own prepare and free around its run. A statement's id is
+  new at each prepare and kept for its runs; the type the prepare's describe answers decides whether it has
+  one. The script the engine logs and this server's are the same record for record; the gate now turns
+  prepare and free on (295 lines the same). Upstream: test_883200d1 passes.
+
 ## v0.5.18 — 2026-12-21
 
 The trace service: sessions, their live log and the engine's records; Forced Writes synced once per
