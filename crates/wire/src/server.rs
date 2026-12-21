@@ -36567,6 +36567,14 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         fire_crab_dsql::set_catalog(Vec::new());
         return planned;
     }
+    // A DERIVED TABLE IN THE FROM ([plan_create_derived_view])
+    if let Some((_, table_s, ..)) = split_query(select) {
+        let up_from = mask_literals(&table_s.to_ascii_uppercase());
+        if up_from.contains('(') && find_word(&up_from, "SELECT", 0).is_some() && !sel_up.contains("GENERATE_SERIES") {
+            tr("(a derived table in the FROM)");
+            return plan_create_derived_view(&name, &cols, select, table_s, &out_cols, db, dbr, &tr);
+        }
+    }
     // the FROM items, in order: context 1.. (probed: `FROM T a JOIN T b`
     // is contexts 1 "A" and 2 "B"; an unaliased item is "PUBLIC"."T")
     let (plain_from, series) = view_series(select).unwrap_or_else(|| (select.to_string(), Vec::new()));
@@ -36683,6 +36691,172 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         },
     };
     Some((Plan::CreateView { name, blr, source: select.to_string(), fields, contexts }, Vec::new()))
+}
+
+/// The contexts a view's BLR names, as RDB$VIEW_RELATIONS rows: each relation
+/// stream, its context, and its alias string as the context's name - or, with
+/// no alias, `"<schema>"."<name>"` (measured on 2182: a derived table's
+/// streams are its tables', named down the chain of aliases - `"X" "PUBLIC"."T"`,
+/// `"X" "TT"`, `"X" "SYSTEM"."RDB$DATABASE"` - and a UNION inside one takes a
+/// context of its own that no row records). Read through the BLR printer, which
+/// walks the string the way the engine does; a stream of another kind (a
+/// procedure, a local table) answers None.
+fn view_contexts_from_blr(blr: &[u8]) -> Option<Vec<fire_crab_ods::ddl::RestoredViewContext>> {
+    let text = fire_crab_blb::blr_print::print_blr(blr).join(" ");
+    let toks: Vec<&str> = text.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    // a token as the byte it prints: a number, or one quoted character
+    let byte = |t: &str| -> Option<u8> {
+        if let Some(c) = t.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+            let mut cs = c.chars();
+            let ch = cs.next()?;
+            return (cs.next().is_none() && ch.is_ascii()).then_some(ch as u8);
+        }
+        t.parse::<u8>().ok()
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let op = toks[i];
+        i += 1;
+        if !op.starts_with("blr_") {
+            continue;
+        }
+        let parts = match op {
+            "blr_relation" => 1,
+            "blr_relation2" => 2,
+            "blr_relation3" => 4,
+            _ if op.starts_with("blr_procedure")
+                || op.starts_with("blr_rid")
+                || op.starts_with("blr_local_table")
+                || op.starts_with("blr_table_value_fun") =>
+            {
+                return None
+            }
+            _ => continue,
+        };
+        let mut strings: Vec<String> = Vec::new();
+        for _ in 0..parts {
+            let n = byte(toks.get(i)?)? as usize;
+            i += 1;
+            let mut s = Vec::with_capacity(n);
+            for _ in 0..n {
+                s.push(byte(toks.get(i)?)?);
+                i += 1;
+            }
+            strings.push(String::from_utf8(s).ok()?);
+        }
+        let ctx = byte(toks.get(i)?)? as i64;
+        i += 1;
+        let (schema, name, alias) = match strings.as_slice() {
+            [name] => ("PUBLIC".to_string(), name.clone(), None),
+            [name, alias] => ("PUBLIC".to_string(), name.clone(), Some(alias.clone())),
+            [schema, _, name, alias] => (schema.clone(), name.clone(), (!alias.is_empty()).then(|| alias.clone())),
+            _ => return None,
+        };
+        let context_name = alias.unwrap_or_else(|| format!("\"{schema}\".\"{name}\""));
+        out.push(fire_crab_ods::ddl::RestoredViewContext { relation: name, context: ctx, context_name });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// CREATE VIEW over a DERIVED TABLE in its FROM: the engine folds the derived
+/// table into the view's own rse, so RDB$VIEW_BLR is the dsql crate's (measured
+/// byte for byte on 2182), the contexts are read off it
+/// ([view_contexts_from_blr]), and every column a derived table yields is an
+/// EXPRESSION column - an auto-domain with computed BLR and no base field, even
+/// a plain `X.A` (measured); a column of a stored table beside it keeps its
+/// base field and context. A nested derived table, a procedure, or anything
+/// the crate cannot compile keeps the refusal.
+fn plan_create_derived_view(
+    name: &str,
+    cols: &Option<Vec<String>>,
+    select: &str,
+    table_s: &str,
+    out_cols: &[ProjCol],
+    db: &Option<Database>,
+    dbr: &Database,
+    tr: &dyn Fn(&str),
+) -> Option<(Plan, Vec<Descriptor>)> {
+    let compiled = strip_public_qualifiers(select);
+    // the column compiler takes no star: each written out from the plan of
+    // `SELECT <star> FROM <the same FROM>`, qualified by the item it reads
+    let Some((proj, ..)) = split_query(&compiled) else { tr("the derived view's split"); return None };
+    let items = split_top_level_commas(proj);
+    let mut written: Vec<String> = Vec::new();
+    for it in &items {
+        let it = it.trim();
+        let qual = if it == "*" {
+            // a bare star over one derived table: its alias
+            let Some((_, alias, _)) = parse_derived_table(table_s) else { tr("a star over more than one derived item"); return None };
+            if alias.is_empty() {
+                return None;
+            }
+            Some(render_canon_ref(&alias))
+        } else {
+            it.strip_suffix(".*").map(|q| q.trim().to_string())
+        };
+        let Some(qual) = qual else {
+            written.push(it.to_string());
+            continue;
+        };
+        let mut ps: Vec<Option<Descriptor>> = Vec::new();
+        let Some(plan) = plan_query_inner(&format!("SELECT {qual}.* FROM {table_s}"), db, &mut ps) else { tr("the star's columns"); return None };
+        for c in output_cols_of(&plan) {
+            written.push(format!("{qual}.{}", render_canon_ref(&c.name)));
+        }
+    }
+    let at = proj.as_ptr() as usize - compiled.as_ptr() as usize;
+    let written = format!("{}{}{}", &compiled[..at], written.join(", "), &compiled[at + proj.len()..]);
+    let Some(blr) = fire_crab_dsql::compile_view_select(&compiled) else {
+        tr("the BLR of a derived table (outside the dsql crate's surface)");
+        return None;
+    };
+    let Some(col_blrs) = fire_crab_dsql::compile_view_columns(&written) else {
+        tr("the column BLR over a derived table");
+        return None;
+    };
+    if col_blrs.len() != out_cols.len() {
+        tr("the select-list item count over a derived table");
+        return None;
+    }
+    let Some(contexts) = view_contexts_from_blr(&blr) else {
+        tr("the contexts of a derived table");
+        return None;
+    };
+    let mut fields = Vec::with_capacity(out_cols.len());
+    for (i, c) in out_cols.iter().enumerate() {
+        let col_name = match cols {
+            Some(list) => list[i].clone(),
+            None => c.name.trim().to_string(),
+        };
+        if col_name.is_empty() {
+            tr("an unnamed column");
+            return None;
+        }
+        // a stored FROM item's column: its context is named for the item alone
+        let own = c.expr.is_none().then_some(()).and(c.relation.as_ref()).and_then(|rel| {
+            let cname = match &c.rel_alias {
+                Some(a) => format!("\"{a}\""),
+                None => format!("\"PUBLIC\".\"{rel}\""),
+            };
+            contexts.iter().find(|x| x.context_name == cname && x.relation == *rel).map(|x| (rel.clone(), x.context))
+        });
+        match (own, c.fname.clone()) {
+            (Some((base_table, ctx)), Some(base_field)) => {
+                let Some(source) = fire_crab_ods::ddl::relation_field_source(&dbr.bytes(), dbr.page_size, &base_table, &base_field) else { tr("a base field's source"); return None };
+                fields.push(fire_crab_ods::ddl::ViewFieldSpec { name: col_name, base: Some((source, base_field, ctx)), expr: None, computed_blr: None });
+            }
+            _ => {
+                let Some(col) = projcol_to_coldef(c, &col_name) else {
+                    tr(&format!("the type of derived column {} (sqltype {})", col_name, c.sql_type));
+                    return None;
+                };
+                let Some(cblr) = col_blrs[i].clone() else { tr(&format!("the computed BLR of derived column {col_name}")); return None };
+                fields.push(fire_crab_ods::ddl::ViewFieldSpec { name: col_name, base: None, expr: Some(col), computed_blr: Some(cblr) });
+            }
+        }
+    }
+    Some((Plan::CreateView { name: name.to_string(), blr, source: select.to_string(), fields, contexts }, Vec::new()))
 }
 
 /// A projection without its leading result modifiers - `FIRST <n>`,

@@ -8799,7 +8799,22 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
                 &v,
                 Some(Val::CurrentDate | Val::CurrentTime | Val::CurrentTimestamp | Val::ClockPrec(..) | Val::UserName | Val::CurrentRole)
             );
-        if plain && !of_series && !context {
+        // ...but a DERIVED table's column is an expression of the view, its
+        // value folded through the derived table (measured on 2182: `X.A`
+        // over `(SELECT A FROM T) X` is `blr_field <T's stream> A`, an
+        // expression `blr_derived_expr`, a UNION's or a GROUP BY's column
+        // `blr_fid` of that context)
+        let of_derived = plain && {
+            let qual = match (e - a, p.t.get(a)) {
+                (3, Some(Tok::Ident(q))) => Some(q.clone()),
+                _ => None,
+            };
+            match qual {
+                Some(q) => p.streams.iter().any(|s| s.derived.is_some() && s.alias.as_deref() == Some(q.as_str())),
+                None => !p.streams.is_empty() && p.streams.iter().all(|s| s.derived.is_some()),
+            }
+        };
+        if plain && !of_series && !context && !of_derived {
             out.push(None);
             continue;
         }

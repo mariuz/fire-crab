@@ -12,8 +12,9 @@
 # ENGINE opens fc's file and runs fc's BLR - same rows as its own views.
 # Errors: a duplicate name (CREATE VIEW failed / Table already exists), a
 # missing DROP VIEW (the nested -607 "View does not exist"), DROP VIEW of a
-# table (the same). Boundaries: WITH CHECK OPTION, UNION views, derived
-# tables / CTEs in the FROM, an expression the dsql crate cannot compile.
+# table (the same). Boundaries: WITH CHECK OPTION, UNION views, a derived
+# table nested in a derived table (serve-real-derivedview.sh has the others),
+# CTEs in the FROM, an expression the dsql crate cannot compile.
 #
 #   qa/serve-real-createview.sh [port]
 set -u

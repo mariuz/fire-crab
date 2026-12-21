@@ -174,8 +174,8 @@ tests that met one:
 - [x] A TRIGGER's local typed by a domain / `TYPE OF` / `NOT NULL`, a function call as a statement, IN AUTONOMOUS
       TRANSACTION, CURRENT_TRANSACTION and a stored function's call in a trigger (`qa/serve-real-trigfn.sh`).
       Left: a local that starts as its domain's DEFAULT; the -607 text of a `TYPE OF COLUMN` naming no column.
-- [ ] A VIEW over a derived table, a UNION in a derived table or UNLIST (`CREATE VIEW V AS SELECT * FROM (SELECT ..)
-      X`): the view's BLR compiler has no derived stream yet. UNLIST in a PSQL body over a parameter
+- [ ] A VIEW over a derived table inside a derived table, over two derived tables, or over UNLIST (one derived
+      table is done, `qa/serve-real-derivedview.sh`). UNLIST in a PSQL body over a parameter
       (`FOR SELECT * FROM UNLIST(:A_TEXT ..)`), over a blob a function returns, and with a separator a subquery of
       another type gives.
 - [ ] A generator drawn over a join in more than one item (the engine evaluates the list right to left), under an
