@@ -485,6 +485,7 @@ tests.bugs.core_5827_test::test_1
 tests.bugs.core_5837_test::test_1
 tests.bugs.core_5840_test::test_2
 tests.bugs.core_5841_test::test_1
+tests.bugs.core_5846_test::test_1
 tests.bugs.core_5847_test::test_1
 tests.bugs.core_5853_test::test_2
 tests.bugs.core_5854_test::test_1
@@ -660,6 +661,7 @@ tests.bugs.gh_8178_addi_test::test_1
 tests.bugs.gh_8182_test::test_1
 tests.bugs.gh_8185_test::test_1
 tests.bugs.gh_8211_test::test_1
+tests.bugs.gh_8241_test::test_1
 tests.bugs.gh_8278_test::test_1
 tests.bugs.gh_8304_test::test_1
 tests.bugs.gh_8309_test::test_1
@@ -1082,12 +1084,17 @@ tests.functional.sqlite.test_f97c463710::test_1
 tests.functional.sqlite.test_fc7bd6358f::test_1
 tests.functional.syspriv.test_access_any_object::test_1
 tests.functional.syspriv.test_access_shutdown_database::test_1
+tests.functional.syspriv.test_change_header_settings::test_1
 tests.functional.syspriv.test_change_shutdown_mode::test_1
 tests.functional.syspriv.test_create_privileged_roles::test_1
 tests.functional.syspriv.test_drop_database::test_1
+tests.functional.syspriv.test_grant_revoke_any_ddl_right::test_1
 tests.functional.syspriv.test_grant_revoke_any_object::test_1
 tests.functional.syspriv.test_ignore_db_triggers::test_1
+tests.functional.syspriv.test_modify_ext_conn_pool::test_1
 tests.functional.syspriv.test_trace_any_attachment::test_1
+tests.functional.syspriv.test_use_granted_by_clause::test_1
+tests.functional.syspriv.test_use_nbackup_utility::test_1
 tests.functional.table.alter.test_03::test_1
 tests.functional.table.alter.test_04::test_1
 tests.functional.table.alter.test_05::test_1
