@@ -65,6 +65,11 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   the IGNORE_DB_TRIGGERS system privilege first - without it the attach is refused with the engine's
   `Unable to perform operation / System privilege IGNORE_DB_TRIGGERS is missing` (jrd.cpp
   `validateAccess`).
+- CREATE DATABASE by a user the security store marks ADMIN (`ALTER USER .. GRANT ADMIN ROLE`), which was
+  refused: such a user's trusted role is RDB$ADMIN, whose create is assumed (DbCreators.cpp).
+- MON$AUTH_METHOD, which was NULL: the plugin the handshake settled on - `Srp256`, as the engine's default
+  AuthServer gives isql and the Python driver alike (measured), or `Legacy_Auth`. Upstream
+  test_create_database expects `Srp` and fails on the engine here the same way.
 - `REVOKE DEFAULT <role> FROM USER <u>`, which was refused, takes the DEFAULT away and leaves the grant:
   RDB$USER_PRIVILEGES.RDB$FIELD_NAME 'D' becomes NULL (measured).
 

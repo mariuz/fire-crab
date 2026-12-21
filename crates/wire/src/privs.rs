@@ -2557,8 +2557,13 @@ fn missing_system_privilege(name: &str) -> EvalErr {
 
 /// CREATE DATABASE by a user who is none of them: `GRANT CREATE DATABASE`
 /// lives in a security database this server does not have.
+///
+/// A user the security store marks ADMIN (`ALTER USER .. GRANT ADMIN ROLE`)
+/// has RDB$ADMIN as the trusted role, and that role's create is ASSUMED
+/// (DbCreators.cpp checkCreateDatabaseGrant).
 pub(super) fn create_database_refusal(user: &str, path: &str) -> Option<EvalErr> {
-    (!server_admin(user)).then(|| EvalErr::Status(no_privilege(CREATE, "DATABASE", path.into(), None)))
+    let admin = server_admin(user) || super::sec_user_for_login(&format!("\"{user}\"")).is_some_and(|u| u.admin);
+    (!admin).then(|| EvalErr::Status(no_privilege(CREATE, "DATABASE", path.into(), None)))
 }
 
 /// What an attach asks of gfix's work - `(shutdown, anything else)` - and

@@ -10444,6 +10444,9 @@ fn mon_attachment_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Vec<
             if let Some(p) = &si.crypt_plugin {
                 put("MON$WIRE_CRYPT_PLUGIN", Value::Text(p.clone()));
             }
+            if let Some(p) = &si.auth_method {
+                put("MON$AUTH_METHOD", Value::Text(p.clone()));
+            }
             if let Some(v) = si.pid {
                 put("MON$REMOTE_PID", Value::Int(v));
             }
@@ -97039,6 +97042,8 @@ struct SessionInfo {
     client_version: Option<String>,
     /// the wire-crypt plugin op_crypt named, when the wire is encrypted
     crypt_plugin: Option<String>,
+    /// the auth plugin the handshake settled on (MON$AUTH_METHOD)
+    auth_method: Option<String>,
     compressed: bool,
     /// `SET STATEMENT TIMEOUT`, in milliseconds; 0 = none
     stmt_timeout: u32,
@@ -153526,10 +153531,15 @@ fn handle(mut s: TcpStream, user: &str, password: &str) -> std::io::Result<()> {
         let mut enc: Option<Rc4> = None;
         let mut dec: Option<Rc4> = None;
         let attach_op = read_int(&mut s, &mut dec)?;
+        SESSION_INFO.with(|si| si.borrow_mut().auth_method = Some("Legacy_Auth".into()));
         return after_auth(s, best, attach_op, &mut enc, &mut dec, user, password);
     }
 
     // --- server SRP: salt + verifier, send op_cond_accept(salt, B) ---
+    // Srp256 whatever the client offers first - the engine's default
+    // AuthServer (measured on 2182: isql and the Python driver both get
+    // Srp256); MON$AUTH_METHOD names it
+    SESSION_INFO.with(|si| si.borrow_mut().auth_method = Some("Srp256".into()));
     let salt = match &stored {
         Some(u) => u.salt.clone(),
         None => hex_upper(&seed_bytes(16, 0xC0FFEE)), // 32 printable-hex bytes

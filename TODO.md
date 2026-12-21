@@ -315,6 +315,8 @@ tests that met one:
       on both). LEFT, the 24 the engine passes and fc does not:
       - 8 read-consistency tests whose setup script fc refuses, and 6 tests that trip on SQL fc refuses
         (gh_7426, gh_7558, gh_8409, test_disconnect_06, the two syspriv / services tests);
+      - syspriv test_create_database expects MON$AUTH_METHOD `Srp`; the engine here answers `Srp256`
+        (default AuthServer) and fails it alike - excused;
       - PREPARE_STATEMENT (FAILED ...), FREE_STATEMENT and CLOSE_CURSOR: DONE 2026-12-21 (test_883200d1
         passes; an EXECUTE IMMEDIATE's prepare is recorded as a success before it runs - one that fails to
         prepare reads PREPARE_STATEMENT where the engine reads FAILED PREPARE_STATEMENT); gh_8737 still
