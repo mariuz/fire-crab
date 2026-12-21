@@ -319,6 +319,11 @@ tests that met one:
         passes; an EXECUTE IMMEDIATE's prepare is recorded as a success before it runs - one that fails to
         prepare reads PREPARE_STATEMENT where the engine reads FAILED PREPARE_STATEMENT); gh_8737 still
         fails, on the driver's joined lines as above
+      - plans (print_plan, explain_plan): DONE 2026-12-21 - the plan this server describes, under its text
+        in every record of the statement; where it describes none (joins, a sort's explained lengths, a
+        parameterised filter over an indexed table) the record has none, and the gate shows it. Found on
+        the way: an ALIASED table read by a range on its key (`FROM T A WHERE A.ID > 2`) is NATURAL here and
+        INDEX (RDB$PRIMARY1) in the engine - a planner difference, not the trace's
       - statement parameters: DONE 2026-12-21 (every type the message BLR declares, NULL, the
         max_arg_length cut and max_arg_count; a cursor's finish has none, as the engine's)
       - the engine's own read-only READ COMMITTED transaction of an attachment (START, then a

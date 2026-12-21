@@ -64318,22 +64318,26 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, S
     }
     // an aggregate over one table, whatever plan computes it: the scan it
     // reads is what the line names
-    match aggregate_plan_text(db, sql) {
-        Some(legacy) => (legacy, String::new()),
-        None => described,
-    }
+    aggregate_plan_text(db, sql).unwrap_or(described)
 }
 
 fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, String) {
     (|| -> Option<(String, String)> {
         let db = db.as_ref()?;
         let no_order: Vec<OrderKey> = Vec::new();
+        // A PARAMETERISED FILTER defers its index to the execute, which
+        // picks one by the values; over a table with NO index there is
+        // nothing to pick, and the read is NATURAL whatever they are
+        // (measured: `.. WHERE A = ?` on an unindexed table, NATURAL in
+        // the engine's trace of every record of the statement)
+        let mut deferred = false;
         // the table as written - `T`, `T A`, `T AS A` - and the access
         let (table, index, order_by, filtered): (String, &Option<IndexAccess>, &Vec<OrderKey>, bool) = match plan {
             Plan::Project { index, defer, order_by, windows, filter, .. } => {
-                if !windows.is_empty() || defer.is_some() {
+                if !windows.is_empty() {
                     return None;
                 }
+                deferred = defer.is_some();
                 let (proj, table, _where, group, having, _order) = split_query(sql)?;
                 if group.is_some() || having.is_some() {
                     return None;
@@ -64349,9 +64353,7 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
             // a searched UPDATE / DELETE reads before it writes (measured:
             // the same line a SELECT of those rows prints)
             Plan::Update { index, defer, filter, .. } | Plan::Delete { index, defer, filter, .. } => {
-                if defer.is_some() {
-                    return None;
-                }
+                deferred = defer.is_some();
                 let st = sql.trim().trim_end_matches(';').trim();
                 let masked = mask_literals(&st.to_ascii_uppercase());
                 let (from, stop) = if find_word(&masked, "UPDATE", 0) == Some(0) {
@@ -64384,6 +64386,13 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
             return None;
         }
         let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, &tname)?;
+        if deferred {
+            let meta = db.relation_meta(&tname)?;
+            let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+            if index.is_some() || !resolve_index_ops(db, meta.id, descs)?.is_empty() {
+                return None;
+            }
+        }
         let schema = if rel < 128 { "SYSTEM" } else { "PUBLIC" };
         let who = match alias {
             Some(a) => format!("\"{}\"", canon_ident(a)?),
@@ -64495,7 +64504,13 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
 /// - a GROUP BY (HAVING alike) sorts that scan, `PLAN SORT ("PUBLIC"."T"
 ///   NATURAL)`, when no index starts with a grouped column - when one does the
 ///   engine walks it over 20,000 rows and sorts over two: not answered.
-fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<String> {
+///
+/// The EXPLAINED plan of the plain case (no GROUP BY, not a lone MIN / MAX)
+/// is the scan's own under an `Aggregate` (measured: `Select Expression`,
+/// `-> Aggregate`, then the scan's `Filter` / `Table` / `Bitmap` lines one
+/// level deeper); the other two walk an index, `Table .. Access By ID` over
+/// `Index .. Full Scan`, and are left unanswered with their legacy line.
+fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> {
     let (proj, table, wher, group, _having, order) = split_query(sql)?;
     if order.is_some() {
         return None;
@@ -64555,21 +64570,28 @@ fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<String> {
         }
         Some((func == "MAX", v[open + 1..v.len() - 1].trim().to_string()))
     })();
-    let read = |q: &str| -> Option<String> {
+    let read = |q: &str| -> Option<(String, String)> {
         let mut ps: Vec<Option<Descriptor>> = Vec::new();
         let plan = plan_query_inner(q, db, &mut ps)?;
-        let (line, _) = legacy_plan_text(&plan, db, q);
-        (!line.is_empty()).then_some(line)
+        let (line, explained) = legacy_plan_text(&plan, db, q);
+        (!line.is_empty()).then_some((line, explained))
     };
     let filter = wher.map(|w| format!(" WHERE {w}")).unwrap_or_default();
-    let scan = read(&format!("SELECT 1 FROM {table}{filter}"))?;
+    let (scan, scan_explained) = read(&format!("SELECT 1 FROM {table}{filter}"))?;
     // (the line opens with its newline, as the engine's info item does)
     if scan.contains("PLAN SORT") || !scan.starts_with("\nPLAN (") {
         return None;
     }
     // the plain scan needs no index - a system table's included
     if group.is_none() && lone_minmax.is_none() {
-        return Some(scan);
+        let explained = scan_explained
+            .strip_prefix("\nSelect Expression\n")
+            .map(|body| {
+                let deeper: Vec<String> = body.lines().map(|l| format!("    {l}")).collect();
+                format!("\nSelect Expression\n    -> Aggregate\n{}", deeper.join("\n"))
+            })
+            .unwrap_or_default();
+        return Some((scan, explained));
     }
     let dbr = db.as_ref()?;
     let tname = canon_ident(table.split_whitespace().next()?)?;
@@ -64593,28 +64615,28 @@ fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<String> {
                 return None;
             }
         }
-        return Some(format!("\nPLAN SORT ({}", scan.strip_prefix("\nPLAN (")?));
+        return Some((format!("\nPLAN SORT ({}", scan.strip_prefix("\nPLAN (")?), String::new()));
     }
     let Some((max, col)) = lone_minmax else {
-        return Some(scan);
+        return Some((scan, String::new()));
     };
     // an index whose FIRST segment is the column, in the walk's direction
     let fid = fid_of(&col)?;
     let fits: Vec<&IndexOp> =
         ops.iter().filter(usable).filter(|o| o.descending == max && o.segs.first().is_some_and(|s| s.0 == fid)).collect();
     if wher.is_some() {
-        return if scan.ends_with(" NATURAL)") || fits.is_empty() { Some(scan) } else { None };
+        return if scan.ends_with(" NATURAL)") || fits.is_empty() { Some((scan, String::new())) } else { None };
     }
     if !scan.ends_with(" NATURAL)") {
         return None;
     }
     match fits.as_slice() {
-        [] => Some(scan),
+        [] => Some((scan, String::new())),
         // one, or none; two is not measured
         [one] => {
             let (name, _) = index_error_names(dbr, &tname, one.id)?;
             let schema = if meta.id < 128 { "SYSTEM" } else { "PUBLIC" };
-            Some(format!("{} ORDER \"{}\".\"{}\")", scan.strip_suffix(" NATURAL)")?, schema, name))
+            Some((format!("{} ORDER \"{}\".\"{}\")", scan.strip_suffix(" NATURAL)")?, schema, name), String::new()))
         }
         _ => None,
     }
@@ -64627,6 +64649,10 @@ fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<String> {
 /// read it. Each request that does ask builds it again for its own
 /// statement, so nothing reads a line another statement left.
 fn note_plan_text_for(items: &[u8], plan: &Plan, db: &Option<Database>, sql: &str) {
+    if crate::trace::any() {
+        // the trace prints the plan in a statement's records (print_plan)
+        TRACE_PLAN.with(|p| *p.borrow_mut() = Some(legacy_plan_text(plan, db, sql)));
+    }
     if items.iter().any(|i| matches!(*i, 22 | 26)) {
         note_plan_text(plan, db, sql);
     } else {
@@ -96918,6 +96944,8 @@ struct TraceRun {
     cursor: bool,
     /// the parameters the run was given
     params: Vec<crate::trace::StmtParam>,
+    /// the statement's plan lines, from its prepare
+    plan: Option<(String, String)>,
 }
 
 thread_local! {
@@ -96946,6 +96974,10 @@ thread_local! {
     /// when a trace session is live), then the parameters themselves
     static TRACE_PARAM_BLR: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
     static TRACE_PARAMS: std::cell::RefCell<Vec<crate::trace::StmtParam>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// the plan lines (legacy, explained) of the statement being prepared,
+    /// then of each prepared statement by its handle
+    static TRACE_PLAN: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+    static TRACE_STMT_PLANS: std::cell::RefCell<std::collections::HashMap<i32, (String, String)>> = std::cell::RefCell::new(std::collections::HashMap::new());
     static TRACE_PREP: std::cell::RefCell<Option<(i32, String, Option<String>, std::time::Instant)>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -96960,9 +96992,25 @@ fn trace_prepare_begins(handle: i32, sql: &str, tx_handle: i32) {
     TRACE_PREP.with(|p| *p.borrow_mut() = Some((handle, sql.to_string(), tra, std::time::Instant::now())));
 }
 
+/// A statement as its records describe it (`register_sql_statement`): its
+/// id and text, then with `print_plan` its plan (`explain_plan`: the
+/// explained one) under a rule of `^`.
+fn trace_desc(c: &crate::trace::Config, id: i64, sql: &str, plan: Option<&(String, String)>) -> String {
+    let mut d = crate::trace::statement_text(c, id, sql);
+    if let Some((legacy, explained)) = plan.filter(|_| c.flag("print_plan")) {
+        let p = if c.flag("explain_plan") { explained } else { legacy };
+        if !p.is_empty() {
+            d.push_str(&"^".repeat(79));
+            d.push_str(p);
+            d.push('\n');
+        }
+    }
+    d
+}
+
 /// PREPARE_STATEMENT / FAILED PREPARE_STATEMENT: the statement (its id
 /// when it has a request), the milliseconds the prepare took.
-fn trace_prepare_record(id: i64, sql: &str, tra: Option<&str>, ms: u128, failed: bool) {
+fn trace_prepare_record(id: i64, sql: &str, tra: Option<&str>, ms: u128, failed: bool, plan: Option<&(String, String)>) {
     let Some(att) = trace_att() else { return };
     crate::trace::event(
         &att,
@@ -96970,13 +97018,13 @@ fn trace_prepare_record(id: i64, sql: &str, tra: Option<&str>, ms: u128, failed:
         &|c| c.flag("log_statement_prepare") && crate::trace::statement_wanted(c, sql, &crate::trace::similar),
         if failed { "FAILED PREPARE_STATEMENT" } else { "PREPARE_STATEMENT" },
         tra,
-        &|c| format!("{}{}", crate::trace::statement_text(c, id, sql), crate::trace::elapsed_line(ms)),
+        &|c| format!("{}{}", trace_desc(c, id, sql, plan), crate::trace::elapsed_line(ms)),
     );
 }
 
 /// FREE_STATEMENT (`drop`) / CLOSE_CURSOR (`close`) of a statement the
 /// log knows: no transaction line, the statement, nothing after it.
-fn trace_free_record(id: i64, sql: &str, drop: bool) {
+fn trace_free_record(id: i64, sql: &str, drop: bool, plan: Option<&(String, String)>) {
     let Some(att) = trace_att() else { return };
     crate::trace::event(
         &att,
@@ -96984,7 +97032,7 @@ fn trace_free_record(id: i64, sql: &str, drop: bool) {
         &|c| c.flag("log_statement_free") && crate::trace::statement_wanted(c, sql, &crate::trace::similar),
         if drop { "FREE_STATEMENT" } else { "CLOSE_CURSOR" },
         None,
-        &|c| crate::trace::statement_text(c, id, sql),
+        &|c| trace_desc(c, id, sql, plan),
     );
 }
 
@@ -96997,12 +97045,14 @@ fn trace_free(handle: i32, how: i32) {
     }
     let known = TRACE_STMT_IDS.with(|m| m.borrow().get(&handle).cloned());
     let Some((sql, id)) = known else { return };
+    let plan = TRACE_STMT_PLANS.with(|m| m.borrow().get(&handle).cloned());
     if how & 1 != 0 {
-        trace_free_record(id, &sql, false);
+        trace_free_record(id, &sql, false, plan.as_ref());
     }
     if how & 2 != 0 {
-        trace_free_record(id, &sql, true);
+        trace_free_record(id, &sql, true, plan.as_ref());
         TRACE_STMT_IDS.with(|m| m.borrow_mut().remove(&handle));
+        TRACE_STMT_PLANS.with(|m| m.borrow_mut().remove(&handle));
     }
 }
 
@@ -97127,9 +97177,10 @@ fn trace_stmt_start(handle: i32, sql: &str, tx_handle: i32, cursor: bool, number
     };
     let tra = trace_tx_line(tx_handle);
     let params = TRACE_PARAMS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    let plan = if handle == 0 { None } else { TRACE_STMT_PLANS.with(|m| m.borrow().get(&handle).cloned()) };
     if handle == 0 {
         // the prepare inside an EXECUTE IMMEDIATE (its time is in the run's)
-        trace_prepare_record(0, sql, tra.as_deref(), 0, false);
+        trace_prepare_record(0, sql, tra.as_deref(), 0, false, None);
     }
     crate::trace::event(
         &att,
@@ -97137,9 +97188,9 @@ fn trace_stmt_start(handle: i32, sql: &str, tx_handle: i32, cursor: bool, number
         &|c| c.flag("log_statement_start") && crate::trace::statement_wanted(c, sql, &crate::trace::similar),
         "EXECUTE_STATEMENT_START",
         tra.as_deref(),
-        &|c| format!("{}{}", crate::trace::statement_text(c, id, sql), params_block(c, &params)),
+        &|c| format!("{}{}", trace_desc(c, id, sql, plan.as_ref()), params_block(c, &params)),
     );
-    let run = TraceRun { handle, id, sql: sql.to_string(), tra, at: std::time::Instant::now(), fetched: 0, cursor, params };
+    let run = TraceRun { handle, id, sql: sql.to_string(), tra, at: std::time::Instant::now(), fetched: 0, cursor, params, plan };
     TRACE_PENDING.with(|p| *p.borrow_mut() = Some(run));
 }
 
@@ -97162,7 +97213,7 @@ fn trace_stmt_finish(run: TraceRun, failed: bool) {
         &|c| {
             format!(
                 "{}{}{} records fetched\n{}",
-                crate::trace::statement_text(c, run.id, &run.sql),
+                trace_desc(c, run.id, &run.sql, run.plan.as_ref()),
                 // a cursor's finish comes at its end, with its inputs gone
                 if run.cursor { String::new() } else { params_block(c, &run.params) },
                 run.fetched,
@@ -97257,15 +97308,21 @@ fn trace_on_send(buf: &[u8]) {
     let failed = matches!(status.first(), Some(crate::trace::Status::Gds(c)) if *c != 0);
     if let Some((h, sql, tra, at)) = TRACE_PREP.with(|p| p.borrow_mut().take()) {
         let ms = at.elapsed().as_millis();
+        let plan = TRACE_PLAN.with(|p| p.borrow_mut().take());
         if failed {
             TRACE_STMT_IDS.with(|m| m.borrow_mut().remove(&h));
-            trace_prepare_record(0, &sql, tra.as_deref(), ms, true);
+            TRACE_STMT_PLANS.with(|m| m.borrow_mut().remove(&h));
+            trace_prepare_record(0, &sql, tra.as_deref(), ms, true, None);
         } else {
             // a statement with a request has an id: a new one per prepare
             let ty = describe_stmt_type(buf.get(20..20 + n).unwrap_or(&[]));
             let id = if matches!(ty, Some(5 | 9 | 10 | 11 | 14)) { 0 } else { TRACE_NEXT_STMT.with(|c| c.replace(c.get() + 1)) };
             TRACE_STMT_IDS.with(|m| m.borrow_mut().insert(h, (sql.clone(), id)));
-            trace_prepare_record(id, &sql, tra.as_deref(), ms, false);
+            match &plan {
+                Some(p) => TRACE_STMT_PLANS.with(|m| m.borrow_mut().insert(h, p.clone())),
+                None => TRACE_STMT_PLANS.with(|m| m.borrow_mut().remove(&h)),
+            };
+            trace_prepare_record(id, &sql, tra.as_deref(), ms, false, plan.as_ref());
         }
     }
     if let Some(run) = TRACE_PENDING.with(|p| p.borrow_mut().take()) {
@@ -97277,7 +97334,7 @@ fn trace_on_send(buf: &[u8]) {
             TRACE_CURSORS.with(|m| m.borrow_mut().insert(run.handle, run));
         }
         if let Some(sql) = immediate {
-            trace_free_record(0, &sql, true);
+            trace_free_record(0, &sql, true, None);
         }
     }
     if failed {

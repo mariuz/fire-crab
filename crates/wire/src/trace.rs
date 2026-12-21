@@ -1312,14 +1312,15 @@ fn time_text(t: u32) -> String {
     format!("{:02}:{:02}:{:02}.{:04}", s / 3600, s / 60 % 60, s % 60, t % 10000)
 }
 
-/// The text a string parameter reads as (`getTextUTF8`): UTF-8 as it is,
-/// NONE and ASCII with `?` for each byte past 127 (measured: `héllo`
-/// under NONE printed `h??llo`), OCTETS its bytes, another charset
-/// decoded by its table.
+/// The text a string parameter reads as (`descToUTF8`, TraceObjects.cpp):
+/// OCTETS and [VAR]BINARY as upper-case hex (gh_8356), UTF-8 as it is,
+/// NONE with `?` for each byte past 127 (measured: `héllo` under NONE
+/// printed `h??llo`), another charset decoded by its table.
 fn utf8_of(b: &[u8], cs: u8) -> Vec<u8> {
     match cs {
+        1 => b.iter().flat_map(|x| format!("{x:02X}").into_bytes()).collect(),
         0 | 2 => b.iter().map(|&x| if x > 127 { b'?' } else { x }).collect(),
-        1 | 3 | 4 => b.to_vec(),
+        3 | 4 => b.to_vec(),
         _ => fire_crab_ods::intl::decode_text(cs, b).map(String::into_bytes).unwrap_or_else(|| b.to_vec()),
     }
 }
@@ -1422,6 +1423,8 @@ mod record_tests {
             params_text(&c, &ps),
             "param0 = char(6), \"h??llo\"\nparam1 = varchar(5), \"abcdefg...\"\nparam2 = integer(*, -2), \"<NULL>\"\n...1 more arguments skipped...\n"
         );
+        let bin = vec![StmtParam { ty: "varbinary(16)".into(), val: PVal::Text(vec![0xD0, 0xEC, 0x01], 1) }];
+        assert_eq!(params_text(&c, &bin), "param0 = varbinary(16), \"D0EC01\"\n");
         assert_eq!(date_text(61395), "2026-12-21");
         assert_eq!(time_text((13 * 3600 + 45 * 60 + 6) * 10000 + 1234), "13:45:06.1234");
     }

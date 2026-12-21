@@ -14,7 +14,8 @@
 #     message texts; PREPARE_STATEMENT (FAILED ...), FREE_STATEMENT and
 #     CLOSE_CURSOR, an EXECUTE IMMEDIATE a prepare and a free of its own;
 #     a statement's parameters, every type, NULL and a cut string (with a
-#     python driver: isql sends none).
+#     python driver: isql sends none); with print_plan, a statement's plan
+#     under its text in every record of it.
 #
 # Normalised before the compare: the timestamp and the `(pid:plugin)` of a
 # record's header, ATT_n, TRA_n, statement ids, the client's port and pid,
@@ -59,6 +60,7 @@ commit;
 insert into t1 values (1);
 insert into t1 values (2);
 select id as c from t1 order by id;
+select count(*) from t1 where id > 1;
 select * from nosuch;
 commit;
 '
@@ -94,7 +96,7 @@ PYEOF
 one() { # <side> <port> <db>
     local side=$1 port=$2 db=$3 out="$T.$1" svc id i
     svc="-se 127.0.0.1/$port:service_mgr -user $U -pas $P"
-    printf 'database = %%[\\\\/]%s\n{\nenabled = true\nlog_initfini = true\nlog_connections = true\nlog_transactions = true\nlog_statement_start = true\nlog_statement_finish = true\nlog_statement_prepare = true\nlog_statement_free = true\nlog_errors = true\ntime_threshold = 0\n}\n' \
+    printf 'database = %%[\\\\/]%s\n{\nenabled = true\nlog_initfini = true\nlog_connections = true\nlog_transactions = true\nlog_statement_start = true\nlog_statement_finish = true\nlog_statement_prepare = true\nlog_statement_free = true\nlog_errors = true\nprint_plan = true\ntime_threshold = 0\n}\n' \
         "$(basename "$db")" >"$out.conf"
     timeout -s KILL 60 "$FBTRACEMGR" $svc -start -name gate -config "$out.conf" >"$out.log" 2>&1 & local rd=$!
     id=""; i=0

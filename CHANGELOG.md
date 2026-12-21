@@ -52,6 +52,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   fields, `<true>`, `<NULL>`, a NONE text's high bytes as `?`), a string cut at `max_arg_length` with `...`,
   past `max_arg_count` the skipped count; in a statement's start and in the finish of one without a cursor.
   The gate runs a python driver for them when there is one (`FCPY`): 546 lines the same.
+- Plans in the records (`print_plan`, `explain_plan`): a statement's plan under a rule of `^` after its
+  text, in each of its records, as `register_sql_statement` keeps it. Two plans the server described as
+  nothing now read as the engine's: a plain aggregate's EXPLAINED plan (`Select Expression`, `-> Aggregate`,
+  the scan's own lines one level deeper; measured over five scans), and a parameterised filter over a table
+  with no index, which is NATURAL whatever the values (a SELECT's, an UPDATE's). The gate prints plans: 624
+  lines the same; the 41 plan gates unchanged.
 
 ## v0.5.18 — 2026-12-21
 
