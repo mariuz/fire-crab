@@ -407,6 +407,52 @@ fn drain_by_type(changed: &[u32], type_of: impl Fn(u32) -> u8) -> Vec<u32> {
     out
 }
 
+/// A careful write order split into LEVELS whose pages wait for none of
+/// their own level - the batches a Forced Writes flush can sync once each.
+///
+/// [drain_by_type] writes a page of type `t` only once no dirty page of a
+/// type it waits for is left, so the rules are between TYPES: a type's
+/// level is one past the highest level of the types it waits for that
+/// are present, the TIP one past every other. Every page of a level then
+/// follows every page it waits for, wherever it sat in the drain, and the
+/// pages inside a level are free among themselves: any subset of a level
+/// on top of the levels before it is the prefix of an order that keeps
+/// every rule - which is what a crash between syncs can leave. Each level
+/// keeps the order's own sequence.
+pub fn write_levels(order: &[u32], type_of: impl Fn(u32) -> u8) -> Vec<Vec<u32>> {
+    let types: Vec<u8> = order.iter().map(|p| type_of(*p)).collect();
+    let present: BTreeSet<u8> = types.iter().copied().collect();
+    let mut level: BTreeMap<u8, usize> = BTreeMap::new();
+    // the rules have no cycle: settle the levels by repeated passes
+    loop {
+        let mut moved = false;
+        for &t in &present {
+            if t == 3 {
+                continue;
+            }
+            let l = waits_for(t).iter().filter(|w| present.contains(w) && **w != t).map(|w| level.get(w).map_or(1, |l| l + 1)).max().unwrap_or(0);
+            if level.get(&t) != Some(&l) {
+                level.insert(t, l);
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    if present.contains(&3) {
+        let l = level.values().map(|l| l + 1).max().unwrap_or(0);
+        level.insert(3, l);
+    }
+    let top = level.values().copied().max().unwrap_or(0);
+    let mut out: Vec<Vec<u32>> = vec![Vec::new(); top + 1];
+    for (p, t) in order.iter().zip(&types) {
+        out[level[t]].push(*p);
+    }
+    out.retain(|l| !l.is_empty());
+    out
+}
+
 /// The careful-write precedence graph, built from the changed pages and
 /// their TYPES (not their bytes). Shared by [`careful_plan`] and
 /// [`careful_plan_paged`]: `type_of` gives a page's `pag_type`, and
@@ -567,6 +613,60 @@ mod tests {
             assert!(order.into_image().is_empty());
             assert_eq!(whole.into_image(), after);
         }
+    }
+
+    #[test]
+    fn the_levels_keep_every_rule_inside_and_between() {
+        // the large flush's mix: every rule holds BETWEEN levels (a page's
+        // wait types sit in strictly earlier ones), none INSIDE a level,
+        // the TIP alone at the end, each page once and in its order
+        let ps = 64;
+        let n = 30_000usize;
+        let kind = |p: usize| -> u8 {
+            match p {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                _ if p % 97 == 0 => 4,
+                _ if p % 89 == 0 => 6,
+                _ if p % 61 == 0 => 9,
+                _ if p % 7 == 0 => 8,
+                _ if p % 2 == 0 => 7,
+                _ => 5,
+            }
+        };
+        let mut after = vec![0u8; n * ps];
+        for p in 0..n {
+            after[p * ps] = kind(p);
+        }
+        let img = fire_crab_ods::Image::from_bytes(&after, ps);
+        let changed: Vec<u32> = (0..n as u32).collect();
+        let order = careful_plan_paged(&img, &changed).write_order().to_vec();
+        let levels = write_levels(&order, |p| kind(p as usize));
+        assert_eq!(levels.iter().map(Vec::len).sum::<usize>(), n);
+        let lv = |t: u8| levels.iter().position(|l| l.iter().any(|p| kind(*p as usize) == t)).unwrap();
+        for (i, l) in levels.iter().enumerate() {
+            for p in l {
+                let t = kind(*p as usize);
+                assert_eq!(lv(t), i, "type {t} split over levels");
+                for w in waits_for(t) {
+                    assert!(lv(*w) < i, "type {t} beside or before type {w}");
+                }
+            }
+            // each level in the order's own sequence
+            let at: Vec<usize> = l.iter().map(|p| order.iter().position(|q| q == p).unwrap()).collect();
+            assert!(at.windows(2).all(|w| w[0] < w[1]));
+            if i + 1 < levels.len() {
+                assert!(l.iter().all(|p| kind(*p as usize) != 3), "the TIP before the last level");
+            }
+        }
+        assert_eq!(levels.last().unwrap(), &vec![2u32]);
+        // the header alone first; six levels in all, not a sync per page
+        assert_eq!(levels[0], vec![0u32]);
+        assert!(levels.len() <= 7, "{}", levels.len());
+        // and a flush of data pages alone is one level
+        assert_eq!(write_levels(&[5, 9, 12], |_| 5), vec![vec![5, 9, 12]]);
+        assert!(write_levels(&[], |_| 5).is_empty());
     }
 
     #[test]

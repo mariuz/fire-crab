@@ -5,7 +5,10 @@
 # MaxUnflushedWrites or MaxUnflushedWriteTime says so, and outside
 # Windows both are -1: never (config.h, cch.cpp). fcwire fsynced every
 # commit of one. Counted here with strace over fcwire's own system calls:
-#   sync   each page opens the file O_SYNC / O_DSYNC, as before
+#   sync   every commit syncs before it answers - once per level of the
+#          careful order (fire_crab_cch::write_levels), not per page: no
+#          O_SYNC open, at least one fsync per commit (2026-12-21; each
+#          page used to open O_DSYNC, a sync per page)
 #   async  no O_SYNC open, no fsync, no fdatasync
 # and in both, no commit opens the live file with O_TRUNC: the first INSERT
 # into a new table grows the file, and that commit used to rewrite it whole
@@ -67,7 +70,8 @@ say "async: opens that truncate the file" "$truncs" 0
 say "async: the engine reads the rows" "$rows" "8 36"
 say "async: gfix -v -full" "$check" ""
 one sync
-say "sync: every commit opens the file for synchronous writes" "$([ "$opens" -ge 8 ] && echo yes || echo "no ($opens)")" yes
+say "sync: every commit syncs the file (one fsync per level)" "$([ "$syncs" -ge 8 ] && echo yes || echo "no ($syncs)")" yes
+say "sync: opens with O_SYNC (the levels sync instead)" "$opens" 0
 say "sync: opens that truncate the file" "$truncs" 0
 say "sync: the engine reads the rows" "$rows" "8 36"
 say "sync: gfix -v -full" "$check" ""

@@ -37,6 +37,15 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — Forced Writes syncs once per level, not per page (`crates/cch`, `qa/serve-real-asyncwrite.sh`)
+
+- A flush under Forced Writes opened the file O_DSYNC, a sync per page: a sweep's 28,740 pages took 87 s, holding
+  the database while an attachment's ON CONNECT trigger waited (core_4135). The careful order's rules are between
+  page TYPES, so its pages fall into LEVELS that wait for none of their own (`fire_crab_cch::write_levels`): each
+  level is written and synced once - the grown tail first, the TIP's level (the commit) last, before the commit
+  answers. Every state a crash can leave is one the per-page order could leave. That sweep: 7.3 s and 4 syncs;
+  an ordinary commit three to five syncs, whatever it wrote.
+
 ## v0.5.17 — 2026-12-21
 
 Plan lines for aggregates over one table; an unaliased UNLIST, a view naming a column twice and a

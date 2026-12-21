@@ -52360,16 +52360,49 @@ fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_od
         .map(|h| h.flags & fire_crab_ods::header::hdr_flags::READ_ONLY != 0)
         .unwrap_or(false);
     plan.read_only = plan.read_only && ro_before;
-    let plan = plan;
     let forced = plan.force_write;
+    // FORCED WRITES SYNCS BY LEVEL, NOT BY PAGE. The open mode's SYNC put
+    // each page on the disk before the next went out - a sync per page,
+    // ~3 ms each: a sweep's 30,000 pages took 87 s here, holding the
+    // database (core_4135; the engine's own sweep of that file, 197 s,
+    // lets attachments write meanwhile). The rules are between page TYPES
+    // ([fire_crab_cch::write_levels]), so the pages of one level wait for
+    // none of their own: written together and synced once, a crash leaves
+    // each level whole or a subset of it on top of the levels before -
+    // every state the per-page order could leave, and no other the rules
+    // forbid. The grown tail goes first, synced before any old page can
+    // name it; the last level (the TIP's, the commit) is synced before
+    // this returns, as the per-page writes were.
+    plan.force_write = false;
+    let plan = plan;
     let pio = fire_crab_pio::Pio::open(path, page_size as u32, plan)?;
-    for page in &order {
-        let Some(page_bytes) = after.page(*page) else {
-            continue;
-        };
-        let mut buf = page_bytes.to_vec();
-        buf.resize(page_size, 0);
-        pio.write_page(*page, &buf)?;
+    let write = |pages: &[u32]| -> Result<(), String> {
+        for page in pages {
+            let Some(page_bytes) = after.page(*page) else {
+                continue;
+            };
+            let mut buf = page_bytes.to_vec();
+            buf.resize(page_size, 0);
+            pio.write_page(*page, &buf)?;
+        }
+        Ok(())
+    };
+    let grown = (after.num_pages() as u32).saturating_sub(old_end) as usize;
+    let (tail, old) = order.split_at(grown.min(order.len()));
+    let mut syncs = 0usize;
+    if forced {
+        let type_of = |p: u32| after.page(p).and_then(|b| b.first().copied()).unwrap_or(0);
+        let levels = fire_crab_cch::write_levels(old, type_of);
+        for batch in std::iter::once(tail.to_vec()).chain(levels) {
+            if batch.is_empty() {
+                continue;
+            }
+            write(&batch)?;
+            pio.flush()?;
+            syncs += 1;
+        }
+    } else {
+        write(&order)?;
     }
     // With Forced Writes the open mode has already put each page on the
     // disk in turn. WITHOUT IT NOTHING SYNCS: the engine's CCH_flush calls
@@ -52381,9 +52414,10 @@ fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_od
     // two-phase commits went past its 30 seconds on a slower disk.
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!(
-            "[srv] careful flush: {} pages in precedence order (forced writes {})",
+            "[srv] careful flush: {} pages in precedence order (forced writes {}, {} syncs)",
             order.len(),
-            if forced { "on" } else { "off" }
+            if forced { "on" } else { "off" },
+            syncs
         );
     }
     Ok(())
