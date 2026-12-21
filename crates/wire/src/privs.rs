@@ -43,6 +43,7 @@ const CHANGE_SHUTDOWN_MODE: u32 = 5;
 const ACCESS_SHUTDOWN_DATABASE: u32 = 8;
 const USE_GFIX_UTILITY: u32 = 13;
 pub(super) const IGNORE_DB_TRIGGERS: u32 = 14;
+pub(super) const USE_GRANTED_BY_CLAUSE: u32 = 20;
 const DROP_DATABASE: u32 = 10;
 const SELECT_ANY_OBJECT: u32 = 16;
 const ACCESS_ANY_OBJECT: u32 = 17;
@@ -212,7 +213,7 @@ fn number(v: Option<&Value>) -> Option<i64> {
 
 /// Every row of a catalog relation, the named columns only (a column the
 /// file does not have reads as NULL).
-fn each_row(db: &Database, relation: &str, columns: &[&str], mut f: impl FnMut(&[Option<&Value>])) {
+pub(super) fn each_row(db: &Database, relation: &str, columns: &[&str], mut f: impl FnMut(&[Option<&Value>])) {
     let Some((cols, descs)) = sys_rel(db, relation) else { return };
     let Some(rel) = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, relation) else { return };
     let ids: Vec<Option<usize>> =
@@ -1945,6 +1946,8 @@ struct Ddl<'a> {
     db: &'a Database,
     user: Who,
     toks: Vec<Tok>,
+    /// the user a `GRANTED BY` names: a REVOKE's rows are that user's
+    revoker: Option<String>,
 }
 
 impl Ddl<'_> {
@@ -2082,10 +2085,14 @@ impl Ddl<'_> {
         let word = self.w(k).to_string();
         k += 1;
         if word == "PACKAGE" && self.w(k) == "BODY" {
-            // a body belongs to its package
-            return match self.find(Kind::Package, self.after_if(k + 1)) {
+            // a body belongs to its package; with no package, a user who
+            // could not create one is told so before "not found"
+            // (measured: CREATE PACKAGE BODY of a missing package without
+            // the right is "No permission for CREATE PACKAGE operation")
+            let at = self.after_if(k + 1);
+            return match self.find(Kind::Package, at) {
                 Some(o) => self.on(Kind::Package, &o, ALTER),
-                None => Ok(()),
+                None => self.create(Kind::Package, false, self.name(at).and_then(|n| n.0).as_deref()),
             };
         }
         if word == "CHARACTER" {
@@ -2321,12 +2328,14 @@ impl Ddl<'_> {
                 && g.user_type == grantee.1
                 && (field.is_none() || g.field.as_deref() == field)
         });
-        if theirs.clone().next().is_none() || theirs.any(|g| g.grantor == self.user.name) {
+        // (GRANTED BY revokes as the user it names)
+        let revoker = self.revoker.as_deref().unwrap_or(&self.user.name);
+        if theirs.clone().next().is_none() || theirs.any(|g| g.grantor == revoker) {
             return Ok(());
         }
         Err(vec![
             StatusItem::Gds(DYN + 246),
-            StatusItem::Str(self.user.name.clone()),
+            StatusItem::Str(revoker.to_string()),
             StatusItem::Str(letter_name(letter).into()),
             StatusItem::Str(target.printed(self.db)),
             StatusItem::Str(quoted(&grantee.0)),
@@ -2488,6 +2497,21 @@ fn user_refusal(d: &Ddl, plan: &Plan) -> Option<EvalErr> {
 pub(super) fn ddl_refusal(sql: &str, database: &Option<Database>) -> Option<EvalErr> {
     let db = database.as_ref()?;
     let session = checked_user(db)?;
+    // GRANTED BY: only a holder of USE_GRANTED_BY_CLAUSE may name a
+    // grantor, even itself (measured); the rest is checked for the
+    // SESSION's user, as the engine's grant-option check is
+    let stripped;
+    let mut by_refused = false;
+    let mut revoker = None;
+    let sql = match super::split_granted_by(sql) {
+        Some((s, by)) => {
+            revoker = Some(by);
+            by_refused = !session_holds(db, USE_GRANTED_BY_CLAUSE);
+            stripped = s;
+            stripped.as_str()
+        }
+        None => sql,
+    };
     let toks = tokens(sql);
     let first = match toks.first() {
         Some(Tok::Word(w)) => w.clone(),
@@ -2508,11 +2532,15 @@ pub(super) fn ddl_refusal(sql: &str, database: &Option<Database>) -> Option<Eval
     if user.system == !0 {
         return None;
     }
-    let d = Ddl { db, user, toks };
+    let d = Ddl { db, user, toks, revoker };
     if let Some((plan, _)) = plan_user_ddl(sql) {
         return user_refusal(&d, &plan);
     }
-    let verdict = if matches!(first.as_str(), "GRANT" | "REVOKE") {
+    let verdict = if by_refused {
+        // ("Only @1 or user with privilege USE_GRANTED_BY_CLAUSE can use
+        // GRANTED BY clause")
+        Err(vec![StatusItem::Gds(336068860), StatusItem::Str("SYSDBA".into())])
+    } else if matches!(first.as_str(), "GRANT" | "REVOKE") {
         let plan = plan_grant_procedure(sql)
             .or_else(|| plan_grant_usage(sql))
             .or_else(|| plan_revoke_all(sql))

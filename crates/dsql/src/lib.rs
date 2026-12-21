@@ -1521,6 +1521,10 @@ fn negate(b: Bool) -> Bool {
 enum Tok {
     Ident(String),
     Int(i64),
+    /// `9223372036854775808` - 2^63, one past i64: legal only negated
+    /// (`-9223372036854775808` is BIGINT's minimum; measured: a routine
+    /// `RETURN -9223372036854775808` compiles and returns it)
+    Int64Edge,
     Dec(i64, i8),
     /// an EXPONENT literal (`1e0`, `1.5E-3`): the engine stores it as a
     /// blr_double literal carrying the SOURCE TEXT (measured: `151B 0300
@@ -1858,8 +1862,12 @@ fn lex(sql: &str) -> Option<Vec<Tok>> {
                         b[start..fs - 1].iter().chain(&b[fs..i]).collect();
                     out.push(Tok::Dec(digits.parse().ok()?, -((i - fs) as i8)));
                 } else {
-                    let n: i64 = b[start..i].iter().collect::<String>().parse().ok()?;
-                    out.push(Tok::Int(n));
+                    let digits: String = b[start..i].iter().collect();
+                    match digits.parse::<i64>() {
+                        Ok(n) => out.push(Tok::Int(n)),
+                        Err(_) if digits.trim_start_matches('0') == "9223372036854775808" => out.push(Tok::Int64Edge),
+                        Err(_) => return None,
+                    }
                     // `1.` IS THE INTEGER: a point with no digit after it
                     // adds no scale (measured: `1. / 3` stores two
                     // blr_long literals of scale 0)
@@ -3976,6 +3984,10 @@ impl<'a> P<'a> {
     }
 
     fn val_unary(&mut self) -> Option<Val> {
+        if matches!(self.t.get(self.i), Some(Tok::Minus)) && matches!(self.t.get(self.i + 1), Some(Tok::Int64Edge)) {
+            self.i += 2;
+            return Some(Val::Int64(i64::MIN));
+        }
         if matches!(self.t.get(self.i), Some(Tok::Minus)) {
             self.i += 1;
             // a sign before a NUMERIC LITERAL folds into it (probed:

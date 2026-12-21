@@ -2585,6 +2585,30 @@ fn respond_ddl_meta<K: PacketSink>(
         s.put(&w, enc)?;
         return Ok(true);
     }
+    // a GRANT or REVOKE ON what does not exist: *GRANT failed* (or
+    // REVOKE), then the DYN *Table | Procedure | Function @1 does not
+    // exist*, the name qualified (measured, 42000; GRANTED BY alike)
+    let grant = match plan {
+        Plan::GrantedBy { inner, .. } => inner.as_ref(),
+        other => other,
+    };
+    let missing = match grant {
+        Plan::Grant { table, revoke, .. } => Some((table, *revoke, 336068914)),
+        Plan::GrantProcedure { procedure, object_type: 5, revoke, .. } => Some((procedure, *revoke, 336068910)),
+        Plan::GrantProcedure { procedure, object_type: 15, revoke, .. } => Some((procedure, *revoke, 336068909)),
+        _ => None,
+    };
+    if let (Some((name, revoke, code)), true) = (missing, lc.contains("not found")) {
+        let qn = q(name);
+        let mut w = W::default();
+        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+        w.int(1).int(GDS_NO_META_UPDATE);
+        w.int(1).int(if revoke { 336397320 } else { 336397319 });
+        w.int(1).int(code).int(2).bytes(qn.as_bytes());
+        w.int(0);
+        s.put(&w, enc)?;
+        return Ok(true);
+    }
     // DROP ROLE of none: *DROP ROLE @1 failed*, *Role @1 not found*, the
     // name bare in both (measured, 42000)
     if let (Plan::DropRole { name }, true) = (plan, lc.contains("not found")) {
@@ -12338,6 +12362,15 @@ enum Plan {
     /// `ALTER ROLE <name> SET SYSTEM PRIVILEGES TO <p>, ..` (Some) /
     /// `.. DROP SYSTEM PRIVILEGES` (None)
     AlterRolePrivs { name: String, privs: Option<Vec<String>> },
+    /// a GRANT or REVOKE with `GRANTED BY <user>` / `AS <user>`: the inner
+    /// statement, its RDB$GRANTOR (and the grantor a REVOKE matches) the
+    /// user named. Whether the session may name one is asked before
+    /// ([privs::ddl_refusal]); the name is not looked up (measured: the
+    /// engine stores `GRANTED BY NOSUCH` as written)
+    GrantedBy { grantor: String, inner: Box<Plan> },
+    /// `ALTER CHARACTER SET <cs> SET DEFAULT COLLATION <coll>`: each name
+    /// as (schema written, name)
+    AlterCharsetCollation { charset: (Option<String>, String), collation: (Option<String>, String) },
     /// `CREATE / ALTER / RECREATE / DROP USER` - the security store's
     /// statements ([apply_user_ddl]); nothing of the database is written
     UserDdl { ddl: Box<UserDdl> },
@@ -12418,6 +12451,8 @@ AlterDomainRename {
         sql_name: &'static str,
         object_type: i64,
         schema_bound: bool,
+        /// `ON SCHEMA <s>`; None is the current schema, PUBLIC
+        schema: Option<String>,
         grantees: Vec<Grantee>,
         grant_option: bool,
         revoke: bool,
@@ -22247,6 +22282,7 @@ const DDL_CREATE_SEQUENCE: u32 = 31;
 const DDL_DROP_SEQUENCE: u32 = 33;
 const DDL_CREATE_COLLATION: u32 = 37;
 const DDL_DROP_COLLATION: u32 = 38;
+const DDL_ALTER_CHARACTER_SET: u32 = 39;
 const DDL_CREATE_PACKAGE: u32 = 40;
 const DDL_ALTER_PACKAGE: u32 = 41;
 const DDL_DROP_PACKAGE: u32 = 42;
@@ -22319,6 +22355,7 @@ fn ddl_event_of(plan: &Plan) -> Option<(u32, String, &'static str)> {
         P::DropSequence { name } => (DDL_DROP_SEQUENCE, name.clone(), "DROP SEQUENCE"),
         P::CreateRole { name, .. } => (DDL_CREATE_ROLE, name.clone(), "CREATE ROLE"),
         P::AlterRolePrivs { name, .. } => (DDL_ALTER_ROLE, name.clone(), "ALTER ROLE"),
+        P::AlterCharsetCollation { charset, .. } => (DDL_ALTER_CHARACTER_SET, charset.1.clone(), "ALTER CHARACTER SET"),
         P::DropRole { name } => (DDL_DROP_ROLE, name.clone(), "DROP ROLE"),
         P::CreateCollation { name, .. } => {
             (DDL_CREATE_COLLATION, name.clone(), "CREATE COLLATION")
@@ -38128,6 +38165,82 @@ fn sec_attribute_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Optio
 /// <name> DROP SYSTEM PRIVILEGES`. The names are checked when the
 /// statement runs, as the engine does (`ALTER ROLE R failed / System
 /// privilege X does not exist`).
+/// `ALTER CHARACTER SET <cs> SET DEFAULT COLLATION <coll>` (a name bare,
+/// `schema.name` or quoted).
+fn plan_alter_charset(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let toks = user_ddl_tokens(sql)?;
+    let up: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    let words = ["ALTER", "CHARACTER", "SET"];
+    if toks.len() != 8 || up[..3] != words || up[4..7] != ["SET", "DEFAULT", "COLLATION"] {
+        return None;
+    }
+    let name = |t: &str| -> Option<(Option<String>, String)> {
+        if let Some(q) = t.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+            return Some((None, q.replace("\"\"", "\"")));
+        }
+        let t = t.to_ascii_uppercase();
+        match t.split_once('.') {
+            Some((s, n)) if !s.is_empty() && !n.is_empty() && !n.contains('.') => Some((Some(s.to_string()), n.to_string())),
+            Some(_) => None,
+            None => Some((None, t)),
+        }
+    };
+    Some((Plan::AlterCharsetCollation { charset: name(&toks[3])?, collation: name(&toks[7])? }, Vec::new()))
+}
+
+/// A GRANT or REVOKE's `GRANTED BY [USER] <name>` / `AS [USER] <name>`
+/// tail: the statement without it, and the name (a quoted one as written,
+/// else upper-cased). None when there is no such tail.
+fn split_granted_by(sql: &str) -> Option<(String, String)> {
+    let toks = user_ddl_tokens(sql)?;
+    let up: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    if !matches!(up.first().map(String::as_str), Some("GRANT" | "REVOKE")) || toks.len() < 4 {
+        return None;
+    }
+    let n = toks.len();
+    let name_tok = &toks[n - 1];
+    let mut k = n - 1;
+    if up[k - 1] == "USER" {
+        k -= 1;
+    }
+    let tail_words = if up[k - 1] == "AS" {
+        1
+    } else if k >= 2 && up[k - 2] == "GRANTED" && up[k - 1] == "BY" {
+        2
+    } else {
+        return None;
+    };
+    let name = match name_tok.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        Some(q) => q.replace("\"\"", "\""),
+        None if name_tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') => name_tok.to_ascii_uppercase(),
+        None => return None,
+    };
+    // cut the text at the tail's first word: strip the words off the end
+    let mut s = sql.trim().trim_end_matches(';').trim_end();
+    let words: Vec<&String> = toks[k - tail_words..].iter().collect();
+    for w in words.iter().rev() {
+        let cut = s.len().checked_sub(w.len())?;
+        if !s.is_char_boundary(cut) || !s[cut..].eq_ignore_ascii_case(w) {
+            return None;
+        }
+        s = s[..cut].trim_end();
+    }
+    Some((s.to_string(), name))
+}
+
+/// [split_granted_by]'s statement, planned by the grant planners and
+/// wrapped in [Plan::GrantedBy].
+fn plan_granted_by(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let (stmt, grantor) = split_granted_by(sql)?;
+    let (inner, d) = plan_grant_procedure(&stmt)
+        .or_else(|| plan_grant_usage(&stmt))
+        .or_else(|| plan_revoke_all(&stmt))
+        .or_else(|| plan_grant_ddl(&stmt))
+        .or_else(|| plan_grant(&stmt))
+        .or_else(|| plan_grant_role(&stmt))?;
+    Some((Plan::GrantedBy { grantor, inner: Box::new(inner) }, d))
+}
+
 fn plan_create_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let toks: Vec<&str> = s.split_whitespace().collect();
@@ -38962,9 +39075,21 @@ fn plan_alter_domain(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         return None;
     }
     let rest = s[dom + "DOMAIN".len()..].trim();
-    let (name, tail) = rest.split_once(char::is_whitespace)?;
-    let name = unquote_ident(name)?;
+    let (name_w, tail) = rest.split_once(char::is_whitespace)?;
+    let name = unquote_ident(name_w)?;
     let tail = tail.trim();
+    // SEVERAL CLAUSES IN ONE STATEMENT (`TYPE BIGINT SET DEFAULT 1 SET NOT
+    // NULL ADD CHECK (VALUE > 0)` - the engine takes any list of them):
+    // each is planned alone and they run in turn as one statement, the
+    // image put back if one fails ([Plan::AlterTableSeq], over no table)
+    let clauses = domain_clauses(tail);
+    if clauses.len() > 1 {
+        let steps = clauses
+            .iter()
+            .map(|c| plan_alter_domain(&format!("ALTER DOMAIN {name_w} {c}")).map(|(p, _)| p))
+            .collect::<Option<Vec<_>>>()?;
+        return Some((Plan::AlterTableSeq { table: String::new(), steps }, Vec::new()));
+    }
     // a whitespace-normalised uppercase copy, so "SET  NOT   NULL" matches
     let norm = tail
         .to_ascii_uppercase()
@@ -39015,6 +39140,57 @@ fn plan_alter_domain(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     } else {
         None // other ALTER DOMAIN forms not modelled
     }
+}
+
+/// The clauses of an ALTER DOMAIN tail, as written: each starts at a
+/// clause word at depth 0 outside a literal - TYPE, ADD, TO, or SET / DROP
+/// followed by DEFAULT, NOT or CONSTRAINT (a bare SET is `CHARACTER SET`
+/// inside a type).
+fn domain_clauses(tail: &str) -> Vec<String> {
+    let masked = mask_literals(&tail.to_ascii_uppercase());
+    let b = masked.as_bytes();
+    let words: Vec<(usize, &str)> = {
+        let mut v = Vec::new();
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                c if (c as char).is_ascii_alphabetic() && depth == 0 && (i == 0 || !is_ident_byte(b[i - 1])) => {
+                    let mut j = i;
+                    while j < b.len() && is_ident_byte(b[j]) {
+                        j += 1;
+                    }
+                    v.push((i, &masked[i..j]));
+                    i = j;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        v
+    };
+    let mut starts = Vec::new();
+    for (k, (at, w)) in words.iter().enumerate() {
+        let next = words.get(k + 1).map(|x| x.1);
+        let starts_clause = match *w {
+            "TYPE" | "ADD" | "TO" => true,
+            "SET" => matches!(next, Some("DEFAULT" | "NOT")),
+            "DROP" => matches!(next, Some("DEFAULT" | "NOT" | "CONSTRAINT")),
+            _ => false,
+        };
+        // (ADD CONSTRAINT .. CHECK and DROP CONSTRAINT are one clause each;
+        // a TO inside a clause would only follow another clause word)
+        if starts_clause && !(*w == "TO" && k > 0) {
+            starts.push(*at);
+        }
+    }
+    if starts.first() != Some(&0) {
+        return vec![tail.to_string()];
+    }
+    starts.iter().enumerate().map(|(k, &s)| tail[s..starts.get(k + 1).copied().unwrap_or(tail.len())].trim().to_string()).collect()
 }
 
 /// Split a domain definition tail at its `CHECK (...)` clause: the
@@ -39843,6 +40019,17 @@ fn plan_grant_ddl(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         _ => return None,
     };
     at += 1;
+    // `ON SCHEMA <s>`: the kind's rights in that schema (measured: the row's
+    // RDB$RELATION_SCHEMA_NAME is <s>, PUBLIC without the clause)
+    let mut schema = None;
+    if schema_bound && w(at) == Some("ON") && w(at + 1) == Some("SCHEMA") {
+        let n = toks.get(at + 2)?;
+        schema = Some(match n.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+            Some(q) => q.replace("\"\"", "\""),
+            None => n.to_ascii_uppercase(),
+        });
+        at += 3;
+    }
     if w(at) != Some(if revoke { "FROM" } else { "TO" }) {
         return None;
     }
@@ -39886,7 +40073,7 @@ fn plan_grant_ddl(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         }
     }
     Some((
-        Plan::GrantDdl { letters, sql_name, object_type, schema_bound, grantees, grant_option, revoke, option_only },
+        Plan::GrantDdl { letters, sql_name, object_type, schema_bound, schema, grantees, grant_option, revoke, option_only },
         Vec::new(),
     ))
 }
@@ -49893,6 +50080,13 @@ fn execute_dml_collecting_inner(
     ctx: &SessionCtx,
     mut affected: Option<&mut Affected>,
 ) -> Result<(i32, i32, i32), ExecErr> {
+    if let Plan::GrantedBy { grantor, inner } = plan {
+        let before = fire_crab_ods::ddl::current_effective_user();
+        fire_crab_ods::ddl::set_effective_user(grantor);
+        let r = execute_dml_collecting_inner(inner, database, args, ctx, affected);
+        fire_crab_ods::ddl::set_effective_user(before);
+        return r;
+    }
     // a per-row subquery in a SET value, a WHERE or a RETURNING item reads
     // the database this statement holds - the PUBLISHED one, so the
     // statement's own writes stay invisible to it (the engine's stable
@@ -50586,6 +50780,74 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::create_role(&mut work, db.page_size, name, &mask)?;
             (0, 0, 0)
         }
+        Plan::AlterCharsetCollation { charset, collation } => {
+            // the set by name (its schema SYSTEM for the system's sets); the
+            // collation one OF that set. The errors are the engine's
+            // (measured): an unknown set is 2C000 named in the schema
+            // written, else PUBLIC; a collation not of the set is 22021
+            let q = |s: &str, n: &str| format!("\"{s}\".\"{n}\"");
+            let mut found: Option<(i64, String)> = None;
+            privs::each_row(db, "RDB$CHARACTER_SETS", &["RDB$CHARACTER_SET_NAME", "RDB$CHARACTER_SET_ID", "RDB$SCHEMA_NAME"], |v| {
+                let (Some(Value::Text(n)), Some(Value::Int(id))) = (v[0], v[1]) else { return };
+                let sc = match v[2] {
+                    Some(Value::Text(s)) => s.trim_end().to_string(),
+                    _ => "SYSTEM".to_string(),
+                };
+                if n.trim_end() == charset.1 && charset.0.as_deref().is_none_or(|w| w == sc) {
+                    found = Some((*id, sc));
+                }
+            });
+            let Some((cs_id, cs_schema)) = found else {
+                let named = q(charset.0.as_deref().unwrap_or("PUBLIC"), &charset.1);
+                return Err(ExecErr::Eval(EvalErr::Status(vec![
+                    StatusItem::Gds(GDS_NO_META_UPDATE),
+                    StatusItem::Gds(336397258),
+                    StatusItem::Str(named.clone()),
+                    StatusItem::Gds(GDS_CHARSET_NOT_FOUND),
+                    StatusItem::Str(named),
+                ])));
+            };
+            let mut coll_schema: Option<String> = None;
+            privs::each_row(db, "RDB$COLLATIONS", &["RDB$COLLATION_NAME", "RDB$CHARACTER_SET_ID", "RDB$SCHEMA_NAME"], |v| {
+                let (Some(Value::Text(n)), Some(Value::Int(id))) = (v[0], v[1]) else { return };
+                let sc = match v[2] {
+                    Some(Value::Text(s)) => s.trim_end().to_string(),
+                    _ => "SYSTEM".to_string(),
+                };
+                if n.trim_end() == collation.1 && *id == cs_id && collation.0.as_deref().is_none_or(|w| w == sc) {
+                    coll_schema = Some(sc);
+                }
+            });
+            let Some(coll_schema) = coll_schema else {
+                return Err(ExecErr::Eval(EvalErr::Status(vec![
+                    StatusItem::Gds(GDS_NO_META_UPDATE),
+                    StatusItem::Gds(336397258),
+                    StatusItem::Str(q(&cs_schema, &charset.1)),
+                    StatusItem::Gds(335544588),
+                    StatusItem::Str(q(collation.0.as_deref().unwrap_or(&cs_schema), &collation.1)),
+                    StatusItem::Str(q(&cs_schema, &charset.1)),
+                ])));
+            };
+            let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$CHARACTER_SETS")
+                .ok_or("no RDB$CHARACTER_SETS in the database")?;
+            let fid = relation_columns(&db.bytes(), db.page_size, "RDB$CHARACTER_SETS")
+                .iter()
+                .find(|c| c.name == "RDB$CHARACTER_SET_ID")
+                .map(|c| c.field_id as usize)
+                .ok_or("no RDB$CHARACTER_SET_ID")?;
+            fire_crab_ods::ddl::patch_system_row(
+                &mut work,
+                db.page_size,
+                "RDB$CHARACTER_SETS",
+                rel,
+                move |v| matches!(v.get(fid), Some(Value::Int(i)) if *i == cs_id),
+                &[
+                    ("RDB$DEFAULT_COLLATE_NAME", fire_crab_ods::ddl::SysValue::Text(&collation.1)),
+                    ("RDB$DEFAULT_COLLATE_SCHEMA_NAME", fire_crab_ods::ddl::SysValue::Text(&coll_schema)),
+                ],
+            )?;
+            (0, 0, 0)
+        }
         Plan::AlterRolePrivs { name, privs } => {
             let mask = match privs {
                 Some(p) => system_privilege_mask(p)?,
@@ -50825,7 +51087,7 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::revoke_all_on_all(&mut work, db.page_size, grantees)?;
             (0, 0, 0)
         }
-        Plan::GrantDdl { letters, sql_name, object_type, schema_bound, grantees, grant_option, revoke, option_only } => {
+        Plan::GrantDdl { letters, sql_name, object_type, schema_bound, schema, grantees, grant_option, revoke, option_only } => {
             let resolved: Vec<(String, i64)> = grantees
                 .iter()
                 .map(|g| {
@@ -50836,7 +51098,7 @@ fn execute_dml_collecting_inner(
                 })
                 .collect();
             fire_crab_ods::ddl::grant_ddl(
-                &mut work, db.page_size, letters, sql_name, *object_type, *schema_bound,
+                &mut work, db.page_size, letters, sql_name, *object_type, *schema_bound, schema.as_deref(),
                 &resolved, *grant_option, *revoke, *option_only,
             )?;
             (0, 0, 0)
@@ -90210,7 +90472,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
-        | Plan::CreateRole { .. } | Plan::AlterRolePrivs { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
+        | Plan::CreateRole { .. } | Plan::AlterRolePrivs { .. } | Plan::AlterCharsetCollation { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
@@ -90222,7 +90484,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -90343,7 +90605,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
-        | Plan::CreateRole { .. } | Plan::AlterRolePrivs { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
+        | Plan::CreateRole { .. } | Plan::AlterRolePrivs { .. } | Plan::AlterCharsetCollation { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
@@ -90355,7 +90617,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -94993,7 +95255,7 @@ fn emit_rows_inner(
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
-        | Plan::CreateRole { .. } | Plan::AlterRolePrivs { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
+        | Plan::CreateRole { .. } | Plan::AlterRolePrivs { .. } | Plan::AlterCharsetCollation { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
@@ -95005,7 +95267,7 @@ fn emit_rows_inner(
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -136246,6 +136508,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
             if ddl_kw {
                 plan_comment(text)
                     .or_else(|| plan_sql_security(text, database))
+                    .or_else(|| plan_granted_by(text))
                     .or_else(|| plan_grant_procedure(text))
                     .or_else(|| plan_grant_usage(text))
                     .or_else(|| plan_revoke_all(text))
@@ -136291,6 +136554,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                     .or_else(|| plan_alter_exception(text))
                     .or_else(|| plan_create_or_alter_exception(text))
                     .or_else(|| plan_create_role(text))
+                    .or_else(|| plan_alter_charset(text))
                     .or_else(|| plan_user_ddl(text))
                     .or_else(|| plan_alter_database(text))
                     .or_else(|| plan_drop_role(text))
@@ -155251,6 +155515,7 @@ fn after_auth(
                     let planned = planned
                         .or_else(|| plan_comment(&stmt_sql))
                         .or_else(|| plan_sql_security(&stmt_sql, &database))
+                        .or_else(|| plan_granted_by(&stmt_sql))
                         .or_else(|| plan_grant_procedure(&stmt_sql))
                         .or_else(|| plan_grant_usage(&stmt_sql))
                         .or_else(|| plan_revoke_all(&stmt_sql))
@@ -155296,6 +155561,7 @@ fn after_auth(
                         .or_else(|| plan_alter_exception(&stmt_sql))
                         .or_else(|| plan_create_or_alter_exception(&stmt_sql))
                         .or_else(|| plan_create_role(&stmt_sql))
+                        .or_else(|| plan_alter_charset(&stmt_sql))
                         .or_else(|| plan_user_ddl(&stmt_sql))
                         .or_else(|| plan_alter_database(&stmt_sql))
                         .or_else(|| plan_drop_role(&stmt_sql))
@@ -155995,6 +156261,7 @@ fn after_auth(
                         | Plan::DropException { .. }
                         | Plan::CreateRole { .. }
                         | Plan::AlterRolePrivs { .. }
+                        | Plan::AlterCharsetCollation { .. }
                         | Plan::UserDdl { .. }
                         | Plan::DropRole { .. }
                         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
@@ -156012,6 +156279,7 @@ fn after_auth(
                         | Plan::GrantRole { .. }
                         | Plan::RevokeAll { .. }
                         | Plan::GrantDdl { .. }
+                        | Plan::GrantedBy { .. }
                         | Plan::GrantProcedure { .. }
                         | Plan::GrantUsage { .. }
                         | Plan::AlterTableAdd { .. }

@@ -12437,6 +12437,11 @@ fn may_revoke(grantor: Option<&Value>) -> bool {
     REVOKE_ANY.with(|r| r.get()) || text_eq(grantor, effective_user())
 }
 
+/// The user grants are recorded for ([set_effective_user]).
+pub fn current_effective_user() -> &'static str {
+    effective_user()
+}
+
 fn effective_user() -> &'static str {
     EFFECTIVE_USER.with(|u| u.get())
 }
@@ -13951,7 +13956,16 @@ fn priv_row_option(
         (fid("RDB$RELATION_NAME")?, fid("RDB$FIELD_NAME")?, fid("RDB$OBJECT_TYPE")?, fid("RDB$GRANT_OPTION")?);
     let letter = letter.to_string();
     let mut option = None;
+    // (while a DDL privilege is granted in a schema, a row of another
+    // schema is not the same grant - [grant_ddl])
+    let in_schema = GRANT_SCHEMA.with(|g| g.borrow().clone());
+    let sc_f = fid("RDB$RELATION_SCHEMA_NAME");
     walk_rows(file, page_size, rel, descs, |v| {
+        if let (Some(want), Some(f)) = (in_schema.as_deref(), sc_f) {
+            if !text_is(v.get(f), want) {
+                return;
+            }
+        }
         if text_is(v.get(rn_f), object.0)
             && int_eq(v.get(ot_f), object.1)
             && text_eq(v.get(u_f), grantee.0)
@@ -14008,8 +14022,9 @@ fn grant_row(
         ("RDB$USER_TYPE", SysVal::I(grantee.1)),
         ("RDB$OBJECT_TYPE", SysVal::I(object.1)),
     ];
+    let in_schema = GRANT_SCHEMA.with(|g| g.borrow().clone());
     if schema_bound {
-        row.push(("RDB$RELATION_SCHEMA_NAME", SysVal::S("PUBLIC")));
+        row.push(("RDB$RELATION_SCHEMA_NAME", SysVal::S(in_schema.as_deref().unwrap_or("PUBLIC"))));
     }
     if let Some(schema) = grantee_schema(grantee.1) {
         row.push(("RDB$USER_SCHEMA_NAME", SysVal::S(schema)));
@@ -14060,7 +14075,15 @@ fn privilege_rows(
     let (p_f, fn_f, g_f) = (fid("RDB$PRIVILEGE")?, fid("RDB$FIELD_NAME")?, fid("RDB$GRANTOR")?);
     let (name, kind, user, user_kind) = (object.0.to_string(), object.1, grantee.0.to_string(), grantee.1);
     let (letter, field) = (letter.to_string(), field.map(str::to_string));
+    // a DDL privilege revoked in a schema takes that schema's row alone
+    let in_schema = GRANT_SCHEMA.with(|g| g.borrow().clone());
+    let sc_f = fid("RDB$RELATION_SCHEMA_NAME").ok();
     Ok(move |v: &[Value]| {
+        if let (Some(want), Some(f)) = (in_schema.as_deref(), sc_f) {
+            if !text_is(v.get(f), want) {
+                return false;
+            }
+        }
         text_is(v.get(rn_f), &name)
             && int_eq(v.get(ot_f), kind)
             && text_eq(v.get(u_f), &user)
@@ -14227,6 +14250,34 @@ pub fn grant_ddl(
     sql_name: &str,
     object_type: i64,
     schema_bound: bool,
+    schema: Option<&str>,
+    grantees: &[(String, i64)],
+    grant_option: bool,
+    revoke: bool,
+    option_only: bool,
+) -> Result<(), String> {
+    // a schema-bound kind's rows and class are its schema's: the named one,
+    // else PUBLIC ([grant_row], [recompute_ddl_acl], [build_object_acl])
+    let in_schema = schema_bound.then(|| schema.unwrap_or("PUBLIC").to_string());
+    GRANT_SCHEMA.with(|g| *g.borrow_mut() = in_schema);
+    let done = grant_ddl_in(file, page_size, letters, sql_name, object_type, schema_bound, grantees, grant_option, revoke, option_only);
+    GRANT_SCHEMA.with(|g| *g.borrow_mut() = None);
+    done
+}
+
+thread_local! {
+    /// The schema a DDL privilege is granted in, while [grant_ddl] runs.
+    static GRANT_SCHEMA: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grant_ddl_in(
+    file: &mut crate::Image,
+    page_size: usize,
+    letters: &[char],
+    sql_name: &str,
+    object_type: i64,
+    schema_bound: bool,
     grantees: &[(String, i64)],
     grant_option: bool,
     revoke: bool,
@@ -14272,7 +14323,8 @@ fn recompute_ddl_acl(
     let owner = relation_security(file, page_size, "RDB$DATABASE").map_or_else(|| OWNER.to_string(), |(_, o, _)| o);
     let mask = SCL_CREATE | SCL_DROP | SCL_ALTER;
     let acl = build_object_acl(file, page_size, sql_name, object_type, "CLO", &owner, mask, 0);
-    let class = format!("SQL$D{:02}{}", object_type, if schema_bound { "PUBLIC" } else { "" });
+    let in_schema = GRANT_SCHEMA.with(|g| g.borrow().clone()).unwrap_or_else(|| "PUBLIC".to_string());
+    let class = format!("SQL$D{:02}{}", object_type, if schema_bound { in_schema.as_str() } else { "" });
     upsert_class_acl(file, page_size, &class, &acl)
 }
 
@@ -14373,8 +14425,17 @@ fn build_object_acl(
                 fid("RDB$PRIVILEGE"),
                 fid("RDB$OBJECT_TYPE"),
             ) {
+                // while a DDL privilege is granted in a schema, only that
+                // schema's rows make its class ([grant_ddl])
+                let in_schema = GRANT_SCHEMA.with(|g| g.borrow().clone());
+                let sc_f = fid("RDB$RELATION_SCHEMA_NAME");
                 walk_rows_named(file, page_size, rel, descs, rn_f, name, |v| {
                     let Some((_, flag)) = letters.iter().find(|(l, _)| text_eq(v.get(p_f), l)) else { return };
+                    if let (Some(want), Some(f)) = (in_schema.as_deref(), sc_f) {
+                        if !text_is(v.get(f), want) {
+                            return;
+                        }
+                    }
                     if text_is(v.get(rn_f), name)
                         && matches!(v.get(ot_f), Some(Value::Int(t)) if *t == object_type)
                     {
@@ -14755,13 +14816,14 @@ pub fn revoke_all_on_all(
     };
     let ut_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$USER_TYPE")?;
     let g_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$GRANTOR")?;
+    let sc_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_SCHEMA_NAME").ok();
     let mut misses: Vec<[String; 3]> = Vec::new();
     for grantee in grantees {
         let user_kind = grantee.kind_in(file, page_size);
         let one = vec![Grantee { name: grantee.name.clone(), kind: Some(user_kind) }];
         let grantee = &grantee.name;
-        // (object, privilege letter, column, object type)
-        let mut held: Vec<(String, char, Option<String>, i64)> = Vec::new();
+        // (object, privilege letter, column, object type, schema)
+        let mut held: Vec<(String, char, Option<String>, i64, Option<String>)> = Vec::new();
         walk_rows(file, page_size, upriv, descs, |v| {
             if !text_eq(v.get(u_f), grantee) || grantee_kind(v.get(ut_f)) != user_kind || !may_revoke(v.get(g_f)) {
                 return;
@@ -14773,12 +14835,12 @@ pub fn revoke_all_on_all(
                 Some(Value::Int(n)) => *n,
                 _ => 0,
             };
-            held.push((object, letter, text(v.get(fn_f)), kind));
+            held.push((object, letter, text(v.get(fn_f)), kind, sc_f.and_then(|f| text(v.get(f)))));
         });
         if held.is_empty() {
             misses.push(["ALL".to_string(), "ALL".to_string(), grantee.clone()]);
         }
-        for (object, letter, field, kind) in &held {
+        for (object, letter, field, kind, schema) in &held {
             let fields: Vec<String> = field.iter().cloned().collect();
             let done = match kind {
                 0 | 1 => grant_table(file, page_size, object, &one, &[*letter], &fields, false, true, false),
@@ -14791,7 +14853,7 @@ pub fn revoke_all_on_all(
                 k if *k >= 21 => {
                     let schema_bound = !matches!(k, 21 | 30 | 33 | 39);
                     let who = [(grantee.clone(), user_kind)];
-                    grant_ddl(file, page_size, &[*letter], object, *k, schema_bound, &who, false, true, false)
+                    grant_ddl(file, page_size, &[*letter], object, *k, schema_bound, schema.as_deref(), &who, false, true, false)
                 }
                 _ => Err(String::new()),
             };

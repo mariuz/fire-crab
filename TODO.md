@@ -395,6 +395,10 @@ tests that met one:
       under a -j4 sweep (2026-12-21) and passed alone on the same binary - a flake to watch.
       `EXECUTE STATEMENT ... ON EXTERNAL` is refused: an outbound attachment (to this server
       or another) is not modelled - functional/syspriv test_monitor_any_attachment stops on it.
+      System tables take any DML: the engine's protect_system_table_* (vio.cpp) refuses INSERT,
+      UPDATE and DELETE with PROTECT_SYS_TAB (335545030) but per table - RDB$TYPES rows of
+      RDB$SYSTEM_FLAG 0 for CREATE_USER_TYPES - and functional/syspriv test_create_user_types
+      stops on it. Measure every table's rule before turning it on: gates may write the catalog.
       RDB$SYSTEM_PRIVILEGE in a view stores its number as a blr_long literal; the engine's is a blr_short
       (MAKE_system_privilege) - unmeasured whether any reader of RDB$VIEW_BLR notices.
 - [ ] Service properties not converted: the SQL dialect, deny-new-attachments / -transactions, replica mode;
