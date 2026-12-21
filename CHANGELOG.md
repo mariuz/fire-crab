@@ -29,7 +29,8 @@ v0.5.15 (2026-12-21) views over a derived table,
 v0.5.16 (2026-12-21) a large flush without the graph,
 v0.5.17 (2026-12-21) plan lines for aggregates,
 v0.5.18 (2026-12-21) the trace service,
-v0.5.19 (2026-12-21) the trace's prepare, parameters and plans. The full per-increment record is the git
+v0.5.19 (2026-12-21) the trace's prepare, parameters and plans,
+v0.5.20 (2026-12-21) system privileges. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -38,6 +39,13 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.20 — 2026-12-21
+
+System privileges: a role's, RDB$ROLE_IN_USE and RDB$SYSTEM_PRIVILEGE, REVOKE DEFAULT,
+no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL failure inside EXECUTE STATEMENT is
+catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
+The upstream suite: 1131 of 2893.
 
 ## 2026-12-21 — a role's system privileges (`crates/wire/src/server.rs`, `crates/ods`)
 

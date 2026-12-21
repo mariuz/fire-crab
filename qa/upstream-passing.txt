@@ -378,6 +378,7 @@ tests.bugs.core_4585_test::test_1
 tests.bugs.core_4590_test::test_1
 tests.bugs.core_4607_test::test_1
 tests.bugs.core_4618_test::test_2
+tests.bugs.core_4622_test::test_1
 tests.bugs.core_4634_test::test_1
 tests.bugs.core_4665_test::test_1
 tests.bugs.core_4693_test::test_1
@@ -454,6 +455,7 @@ tests.bugs.core_5447_test::test_1
 tests.bugs.core_5463_test::test_1
 tests.bugs.core_5480_test::test_1
 tests.bugs.core_5488_session_idle_test::test_1
+tests.bugs.core_5533_test::test_1
 tests.bugs.core_5535_test::test_1
 tests.bugs.core_5536_test::test_1
 tests.bugs.core_5550_test::test_1
@@ -596,6 +598,7 @@ tests.bugs.gh_7092_test::test_1
 tests.bugs.gh_7124_test::test_1
 tests.bugs.gh_7128_test::test_1
 tests.bugs.gh_7133_test::test_1
+tests.bugs.gh_7178_test::test_1
 tests.bugs.gh_7183_test::test_1
 tests.bugs.gh_7188_test::test_1
 tests.bugs.gh_7200_test::test_1
@@ -613,6 +616,7 @@ tests.bugs.gh_7476_test::test_1
 tests.bugs.gh_7482_test::test_1
 tests.bugs.gh_7488_test::test_1
 tests.bugs.gh_7506_test::test_1
+tests.bugs.gh_7558_test::test_1
 tests.bugs.gh_7569_test::test_1
 tests.bugs.gh_7591_test::test_1
 tests.bugs.gh_7610_test::test_1
@@ -660,6 +664,7 @@ tests.bugs.gh_8278_test::test_1
 tests.bugs.gh_8304_test::test_1
 tests.bugs.gh_8309_test::test_1
 tests.bugs.gh_8310_test::test_1
+tests.bugs.gh_8409_test::test_1
 tests.bugs.gh_8437_test::test_1
 tests.bugs.gh_8444_test::test_1
 tests.bugs.gh_8450_test::test_1
@@ -1075,6 +1080,14 @@ tests.functional.sqlite.test_f7d890858f::test_1
 tests.functional.sqlite.test_f7f8c97e97::test_1
 tests.functional.sqlite.test_f97c463710::test_1
 tests.functional.sqlite.test_fc7bd6358f::test_1
+tests.functional.syspriv.test_access_any_object::test_1
+tests.functional.syspriv.test_access_shutdown_database::test_1
+tests.functional.syspriv.test_change_shutdown_mode::test_1
+tests.functional.syspriv.test_create_privileged_roles::test_1
+tests.functional.syspriv.test_drop_database::test_1
+tests.functional.syspriv.test_grant_revoke_any_object::test_1
+tests.functional.syspriv.test_ignore_db_triggers::test_1
+tests.functional.syspriv.test_trace_any_attachment::test_1
 tests.functional.table.alter.test_03::test_1
 tests.functional.table.alter.test_04::test_1
 tests.functional.table.alter.test_05::test_1
@@ -1087,6 +1100,7 @@ tests.functional.table.create.test_06::test_1
 tests.functional.table.create.test_07::test_1
 tests.functional.table.external.external_file_access_allowed_test::test_1
 tests.functional.table.external.external_file_access_denied_test::test_1
+tests.functional.tabloid.test_45b40b86::test_1
 tests.functional.tabloid.test_525e5665::test_1
 tests.functional.tabloid.test_657d86fe::test_1
 tests.functional.tabloid.test_721329f0::test_1
