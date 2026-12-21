@@ -164412,6 +164412,7 @@ mod tests {
                 page_buffers: Some(500),
                 sweep_interval: Some(12345),
                 read_only: Some(true),
+                dialect3: None,
             }
         );
         // ...and the mode's OTHER direction is a zero byte, not an absent
