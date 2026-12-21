@@ -159406,7 +159406,15 @@ fn after_auth(
                     compressed: ZIN.with(|z| z.borrow().is_some()),
                     host: local_host(),
                 };
+                // (as this attachment's user: an info request can come
+                // before any statement has set the session's)
+                privs::act_as(user, &database);
+                RAW_PAGES.with(|r| {
+                    *r.borrow_mut() =
+                        database.as_ref().map(|d| (privs::session_holds(d, privs::READ_RAW_PAGES), d.bytes()))
+                });
                 let info = build_db_info(&items, &ctx);
+                RAW_PAGES.with(|r| *r.borrow_mut() = None);
                 if std::env::var("FC_SRV_TRACE").is_ok() {
                     eprintln!(
                         "[srv] op_info_database items={:?} -> {} bytes {:?}",
@@ -163296,6 +163304,13 @@ fn hex_upper(b: &[u8]) -> String {
 /// code(1) + length(2 LE) + little-endian value; unknown items are
 /// skipped; the buffer ends with isc_info_end (1). Enough for isql to
 /// establish dialect/ODS/version and show its prompt.
+thread_local! {
+    /// What `fb_info_page_contents` reads, set around [build_db_info] by
+    /// the attachment: whether its user holds READ_RAW_PAGES, and the image
+    static RAW_PAGES: std::cell::RefCell<Option<(bool, std::sync::Arc<fire_crab_ods::Image>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn build_db_info(items: &[u8], ctx: &DbInfoCtx) -> Vec<u8> {
     let mut out = Vec::new();
     fn put_int(out: &mut Vec<u8>, code: u8, val: i32) {
@@ -163303,7 +163318,46 @@ fn build_db_info(items: &[u8], ctx: &DbInfoCtx) -> Vec<u8> {
         out.extend_from_slice(&4u16.to_le_bytes());
         out.extend_from_slice(&val.to_le_bytes());
     }
-    for &code in items {
+    let mut at = 0;
+    while at < items.len() {
+        let code = items[at];
+        at += 1;
+        // fb_info_page_contents: the one item with ARGUMENTS - a 2-byte
+        // length, then the page number in that many little-endian bytes.
+        // The page's bytes for a holder of READ_RAW_PAGES; otherwise
+        // isc_info_error with isc_adm_task_denied, and with
+        // isc_inf_invalid_args for arguments that are not there (inf.cpp)
+        if code == 113 {
+            let error = |out: &mut Vec<u8>, gds: u32| {
+                out.push(3); // isc_info_error
+                out.extend_from_slice(&5u16.to_le_bytes());
+                out.push(113);
+                out.extend_from_slice(&gds.to_le_bytes());
+            };
+            let number = items.get(at..at + 2).and_then(|l| {
+                let len = u16::from_le_bytes([l[0], l[1]]) as usize;
+                let v = items.get(at + 2..at + 2 + len)?;
+                at += 2 + len;
+                Some(v.iter().rev().fold(0u64, |a, b| a << 8 | *b as u64) as u32)
+            });
+            let Some(n) = number else {
+                error(&mut out, 335545275);
+                break;
+            };
+            let page = RAW_PAGES.with(|r| {
+                r.borrow().as_ref().map(|(ok, img)| (*ok, if *ok { img.page(n).map(<[u8]>::to_vec) } else { None }))
+            });
+            match page {
+                Some((true, Some(p))) => {
+                    out.push(113);
+                    out.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    out.extend_from_slice(&p);
+                }
+                Some((false, _)) => error(&mut out, 335544788),
+                _ => error(&mut out, INFO_UNKNOWN_ITEM),
+            }
+            continue;
+        }
         // gfix -v's sixteen counters, answered only when THIS attachment
         // ran a validation - see [DbInfoCtx::val_counts]. A counter of 0
         // and no counter at all read the same to gfix, but only one of

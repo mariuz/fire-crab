@@ -48,6 +48,7 @@ const USE_GSTAT_UTILITY: u32 = 12;
 const CHANGE_HEADER_SETTINGS: u32 = 15;
 pub(super) const IGNORE_DB_TRIGGERS: u32 = 14;
 pub(super) const USE_GRANTED_BY_CLAUSE: u32 = 20;
+pub(super) const READ_RAW_PAGES: u32 = 2;
 const MODIFY_EXT_CONN_POOL: u32 = 25;
 const DROP_DATABASE: u32 = 10;
 const SELECT_ANY_OBJECT: u32 = 16;
