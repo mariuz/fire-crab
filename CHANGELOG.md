@@ -26,7 +26,8 @@ v0.5.12 (2026-12-20) RAND() and GEN_UUID() over a table, expressions over a deri
 v0.5.13 (2026-12-20) triggers and stored functions, transaction triggers for statements,
 v0.5.14 (2026-12-21) a generator drawn over a join, three spellings the engine reads,
 v0.5.15 (2026-12-21) views over a derived table,
-v0.5.16 (2026-12-21) a large flush without the graph. The full per-increment record is the git
+v0.5.16 (2026-12-21) a large flush without the graph,
+v0.5.17 (2026-12-21) plan lines for aggregates. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -35,6 +36,12 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.17 — 2026-12-21
+
+Plan lines for aggregates over one table; an unaliased UNLIST, a view naming a column twice and a
+qualified star over a LATERAL side answered as the engine does. The full sweep: 640 gates, 30,486 checks the same as the engine.
+The upstream suite: 1104 of 2893.
 
 ## 2026-12-21 — the plan line of a grouped aggregate, of several, of an expression over them (`qa/serve-real-aggplan.sh`, new)
 

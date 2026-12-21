@@ -77,6 +77,7 @@ tests.bugs.core_1152_test::test_1
 tests.bugs.core_1165_test::test_1
 tests.bugs.core_1171_test::test_1
 tests.bugs.core_1181_test::test_1
+tests.bugs.core_1215_test::test_1
 tests.bugs.core_1244_test::test_1
 tests.bugs.core_1248_test::test_1
 tests.bugs.core_1249_test::test_1
