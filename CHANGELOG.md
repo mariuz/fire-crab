@@ -46,6 +46,12 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   new at each prepare and kept for its runs; the type the prepare's describe answers decides whether it has
   one. The script the engine logs and this server's are the same record for record; the gate now turns
   prepare and free on (295 lines the same). Upstream: test_883200d1 passes.
+- A statement's parameters, as `appendParams` prints them: `param<i> = <type>, "<value>"` for each, the
+  type the client's message declares (`integer(*, -2)` for a NUMERIC(9,2), `char(6)` for a text the driver
+  sends, `blob` with its id), the value as the engine writes it (`%.15g` / `%.7g`, a date's and a time's
+  fields, `<true>`, `<NULL>`, a NONE text's high bytes as `?`), a string cut at `max_arg_length` with `...`,
+  past `max_arg_count` the skipped count; in a statement's start and in the finish of one without a cursor.
+  The gate runs a python driver for them when there is one (`FCPY`): 546 lines the same.
 
 ## v0.5.18 — 2026-12-21
 

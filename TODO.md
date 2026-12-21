@@ -318,7 +318,13 @@ tests that met one:
       - PREPARE_STATEMENT (FAILED ...), FREE_STATEMENT and CLOSE_CURSOR: DONE 2026-12-21 (test_883200d1
         passes; an EXECUTE IMMEDIATE's prepare is recorded as a success before it runs - one that fails to
         prepare reads PREPARE_STATEMENT where the engine reads FAILED PREPARE_STATEMENT); gh_8737 still
-        fails, on the driver's joined lines as above; statement parameters
+        fails, on the driver's joined lines as above
+      - statement parameters: DONE 2026-12-21 (every type the message BLR declares, NULL, the
+        max_arg_length cut and max_arg_count; a cursor's finish has none, as the engine's)
+      - the engine's own read-only READ COMMITTED transaction of an attachment (START, then a
+        ROLLBACK with INIT_n at detach) has no counterpart here; the gate filters it. And this server
+        describes a client's READ ONLY READ COMMITTED transaction as READ_CONSISTENCY, where the engine
+        prints REC_VERSION for a read-only one - unmeasured on a client TPB yet
         (`param0 = smallint, "1"`, core_4094, gh_8356), the plan (`print_plan`, core_4451), page and table
         counters (core_5441), embedded attachments' records (core_4889), the sweep's (core_4135), the
         transaction number at its start (this server numbers at the first write: a read-only

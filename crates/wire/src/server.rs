@@ -45321,6 +45321,9 @@ enum PSlot {
 /// caller must then drop the connection, because the message length is
 /// unknowable and the stream cannot be resynchronised.
 fn parse_param_blr(b: &[u8]) -> Option<Vec<PSlot>> {
+    if crate::trace::any() {
+        TRACE_PARAM_BLR.with(|t| *t.borrow_mut() = Some(b.to_vec()));
+    }
     if b.len() < 6 || !matches!(b[0], 4 | 5) || b[1] != 2 || b[2] != 4 {
         return None;
     }
@@ -45452,16 +45455,27 @@ fn read_param_message(
 ) -> std::io::Result<Vec<WireParam>> {
     note_param_message_widths(slots);
     let n = slots.len();
+    let types = TRACE_PARAM_BLR
+        .with(|t| t.borrow_mut().take())
+        .and_then(|b| crate::trace::param_types(&b, att_id))
+        .filter(|t| t.len() == n);
+    let mut traced: Vec<crate::trace::StmtParam> = Vec::new();
     let bitmap = read_n(s, dec, n.div_ceil(8).div_ceil(4) * 4)?;
     let mut out = Vec::with_capacity(n);
     for (i, slot) in slots.iter().enumerate() {
+        let mut tv = crate::trace::PVal::Null;
         if bitmap[i / 8] & (1 << (i % 8)) != 0 {
             out.push(WireParam::Null);
+            if let Some(t) = &types {
+                traced.push(crate::trace::StmtParam { ty: t[i].0.clone(), val: tv });
+            }
             continue;
         }
+        let cs = types.as_ref().map(|t| t[i].1).unwrap_or(0);
         out.push(match slot {
             PSlot::Text(len) => {
                 let raw = read_n(s, dec, len.div_ceil(4) * 4)?;
+                tv = crate::trace::PVal::Text(raw[..*len].to_vec(), cs);
                 wire_text_param(&raw[..*len], att_id)
             }
             PSlot::Varying => {
@@ -45474,37 +45488,62 @@ fn read_param_message(
                 }
                 let len = len as usize;
                 let raw = read_n(s, dec, len.div_ceil(4) * 4)?;
+                tv = crate::trace::PVal::Text(raw[..len].to_vec(), cs);
                 wire_text_param(&raw[..len], att_id)
             }
-            PSlot::Int32(scale) => WireParam::Int(read_int(s, dec)? as i64, *scale),
+            PSlot::Int32(scale) => {
+                let v = read_int(s, dec)? as i64;
+                tv = crate::trace::PVal::Exact(v as i128, *scale);
+                WireParam::Int(v, *scale)
+            }
             PSlot::Int64(scale) => {
                 let raw = read_n(s, dec, 8)?;
-                WireParam::Int(i64::from_be_bytes(raw.try_into().unwrap()), *scale)
+                let v = i64::from_be_bytes(raw.try_into().unwrap());
+                tv = crate::trace::PVal::Exact(v as i128, *scale);
+                WireParam::Int(v, *scale)
             }
             PSlot::Double => {
                 let raw = read_n(s, dec, 8)?;
-                WireParam::Double(f64::from_be_bytes(raw.try_into().unwrap()))
+                let v = f64::from_be_bytes(raw.try_into().unwrap());
+                tv = crate::trace::PVal::Approx(v, 15);
+                WireParam::Double(v)
             }
             PSlot::Float => {
                 let raw = read_n(s, dec, 4)?;
-                WireParam::Double(f32::from_be_bytes(raw.try_into().unwrap()) as f64)
+                let v = f32::from_be_bytes(raw.try_into().unwrap()) as f64;
+                tv = crate::trace::PVal::Approx(v, 7);
+                WireParam::Double(v)
             }
             PSlot::Timestamp => {
                 let d = read_int(s, dec)?;
                 let t = read_n(s, dec, 4)?;
-                WireParam::Timestamp(d, u32::from_be_bytes(t.try_into().unwrap()))
+                let t = u32::from_be_bytes(t.try_into().unwrap());
+                tv = crate::trace::PVal::Timestamp(d, t);
+                WireParam::Timestamp(d, t)
             }
-            PSlot::Date => WireParam::Date(read_int(s, dec)?),
+            PSlot::Date => {
+                let d = read_int(s, dec)?;
+                tv = crate::trace::PVal::Date(d);
+                WireParam::Date(d)
+            }
             PSlot::Time => {
                 let t = read_n(s, dec, 4)?;
-                WireParam::Time(u32::from_be_bytes(t.try_into().unwrap()))
+                let t = u32::from_be_bytes(t.try_into().unwrap());
+                tv = crate::trace::PVal::Time(t);
+                WireParam::Time(t)
             }
             PSlot::Bool => {
                 let raw = read_n(s, dec, 4)?;
+                tv = crate::trace::PVal::Bool(raw[0] != 0);
                 WireParam::Bool(raw[0] != 0)
             }
             PSlot::Quad | PSlot::Blob => {
-                let raw = quad_wire(&read_n(s, dec, 8)?).to_vec();
+                let wire = read_n(s, dec, 8)?;
+                tv = crate::trace::PVal::Quad(
+                    u32::from_be_bytes(wire[0..4].try_into().unwrap()),
+                    u32::from_be_bytes(wire[4..8].try_into().unwrap()),
+                );
+                let raw = quad_wire(&wire).to_vec();
                 {
                     let (rel, num) = decode_blob_id(&raw);
                     privs::note_blob_parameter(rel, num);
@@ -45521,11 +45560,13 @@ fn read_param_message(
             PSlot::Dec64 => {
                 let raw = read_n(s, dec, 8)?;
                 let d = fire_crab_ods::decfloat::decode_dec64(u64::from_be_bytes(raw.try_into().unwrap()));
+                tv = crate::trace::PVal::Dec(fire_crab_ods::decfloat::to_string(&d));
                 WireParam::Text(fire_crab_ods::decfloat::to_string(&d))
             }
             PSlot::Dec128 => {
                 let raw = read_n(s, dec, 16)?;
                 let d = fire_crab_ods::decfloat::decode_dec128(u128::from_be_bytes(raw.try_into().unwrap()));
+                tv = crate::trace::PVal::Dec(fire_crab_ods::decfloat::to_string(&d));
                 WireParam::Text(fire_crab_ods::decfloat::to_string(&d))
             }
             // ...and an INT128 that an INT64 holds IS the native INT64
@@ -45535,12 +45576,19 @@ fn read_param_message(
             PSlot::Int128(scale) => {
                 let raw = read_n(s, dec, 16)?;
                 let v = i128::from_be_bytes(raw.try_into().unwrap());
+                tv = crate::trace::PVal::Exact(v, *scale);
                 match i64::try_from(v) {
                     Ok(small) => WireParam::Int(small, *scale),
                     Err(_) => WireParam::Text(int128_param_text(v, *scale)),
                 }
             }
         });
+        if let Some(t) = &types {
+            traced.push(crate::trace::StmtParam { ty: t[i].0.clone(), val: tv });
+        }
+    }
+    if types.is_some() {
+        TRACE_PARAMS.with(|p| *p.borrow_mut() = traced);
     }
     Ok(out)
 }
@@ -96868,6 +96916,8 @@ struct TraceRun {
     fetched: u64,
     /// a SELECT: its finish waits for the end of its cursor
     cursor: bool,
+    /// the parameters the run was given
+    params: Vec<crate::trace::StmtParam>,
 }
 
 thread_local! {
@@ -96892,6 +96942,10 @@ thread_local! {
     static TRACE_NEXT_STMT: std::cell::Cell<i64> = const { std::cell::Cell::new(1) };
     /// the prepare the next response answers: the handle, the text, the
     /// transaction's line, the start
+    /// the parameter types of the message being read (set from its BLR
+    /// when a trace session is live), then the parameters themselves
+    static TRACE_PARAM_BLR: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    static TRACE_PARAMS: std::cell::RefCell<Vec<crate::trace::StmtParam>> = const { std::cell::RefCell::new(Vec::new()) };
     static TRACE_PREP: std::cell::RefCell<Option<(i32, String, Option<String>, std::time::Instant)>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -96982,6 +97036,7 @@ fn trace_op(op: i32) {
     if !crate::trace::any() {
         return;
     }
+    TRACE_PARAMS.with(|p| p.borrow_mut().clear());
     let f = match op {
         x if x == OP_PREPARE_STATEMENT => Some("JStatement::prepare"),
         x if x == OP_EXECUTE => Some("JStatement::openCursor"),
@@ -97071,6 +97126,7 @@ fn trace_stmt_start(handle: i32, sql: &str, tx_handle: i32, cursor: bool, number
         })
     };
     let tra = trace_tx_line(tx_handle);
+    let params = TRACE_PARAMS.with(|p| std::mem::take(&mut *p.borrow_mut()));
     if handle == 0 {
         // the prepare inside an EXECUTE IMMEDIATE (its time is in the run's)
         trace_prepare_record(0, sql, tra.as_deref(), 0, false);
@@ -97081,9 +97137,9 @@ fn trace_stmt_start(handle: i32, sql: &str, tx_handle: i32, cursor: bool, number
         &|c| c.flag("log_statement_start") && crate::trace::statement_wanted(c, sql, &crate::trace::similar),
         "EXECUTE_STATEMENT_START",
         tra.as_deref(),
-        &|c| crate::trace::statement_text(c, id, sql),
+        &|c| format!("{}{}", crate::trace::statement_text(c, id, sql), params_block(c, &params)),
     );
-    let run = TraceRun { handle, id, sql: sql.to_string(), tra, at: std::time::Instant::now(), fetched: 0, cursor };
+    let run = TraceRun { handle, id, sql: sql.to_string(), tra, at: std::time::Instant::now(), fetched: 0, cursor, params };
     TRACE_PENDING.with(|p| *p.borrow_mut() = Some(run));
 }
 
@@ -97105,13 +97161,25 @@ fn trace_stmt_finish(run: TraceRun, failed: bool) {
         run.tra.as_deref(),
         &|c| {
             format!(
-                "{}{} records fetched\n{}",
+                "{}{}{} records fetched\n{}",
                 crate::trace::statement_text(c, run.id, &run.sql),
+                // a cursor's finish comes at its end, with its inputs gone
+                if run.cursor { String::new() } else { params_block(c, &run.params) },
                 run.fetched,
                 crate::trace::elapsed_line(ms)
             )
         },
     );
+}
+
+/// A run's parameters in its record: a blank line, the lines, a blank
+/// line (nothing at all without parameters).
+fn params_block(c: &crate::trace::Config, ps: &[crate::trace::StmtParam]) -> String {
+    if ps.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}\n", crate::trace::params_text(c, ps))
+    }
 }
 
 /// Does the statement carry an id in the log? A DDL statement and the

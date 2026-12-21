@@ -12,7 +12,9 @@
 #     that has a request (none for DDL, SET TRANSACTION, COMMIT) and its
 #     records fetched, and ERROR AT JStatement::prepare with the engine's
 #     message texts; PREPARE_STATEMENT (FAILED ...), FREE_STATEMENT and
-#     CLOSE_CURSOR, an EXECUTE IMMEDIATE a prepare and a free of its own.
+#     CLOSE_CURSOR, an EXECUTE IMMEDIATE a prepare and a free of its own;
+#     a statement's parameters, every type, NULL and a cut string (with a
+#     python driver: isql sends none).
 #
 # Normalised before the compare: the timestamp and the `(pid:plugin)` of a
 # record's header, ATT_n, TRA_n, statement ids, the client's port and pid,
@@ -61,6 +63,34 @@ select * from nosuch;
 commit;
 '
 
+# THE PARAMETERS a statement ran with (`param<i> = <type>, "<value>"`)
+# need a client that sends them, which isql does not: a python driver
+# run after isql, when $FCPY has one (env.sh sets it; CI may not).
+FCPY="${FCPY:-}"
+if [ -n "$FCPY" ] && "$FCPY" -c "import firebird.driver" 2>/dev/null; then PYOK=1; else PYOK=0; fi
+cat >"$T.py" <<'PYEOF'
+import sys, datetime, decimal
+from firebird.driver import connect
+with connect(sys.argv[1], user=sys.argv[2], password=sys.argv[3], charset='UTF8') as c:
+    cur = c.cursor()
+    cur.execute('create table tp (a smallint, b int, c bigint, d numeric(9,2), e numeric(18,4), f varchar(10), '
+                'g char(5), h double precision, i float, j date, k time, l timestamp, m boolean, n decfloat(16), '
+                'o decfloat(34), p int128, q numeric(30,3), r varchar(200), s blob sub_type text)')
+    c.commit()
+    cur.execute('insert into tp values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (7, -42, 9000000000, decimal.Decimal('12.34'), decimal.Decimal('-0.0005'), 'h\u00e9llo', 'ab',
+                 1.5, 0.25, datetime.date(2026, 12, 21), datetime.time(13, 45, 6, 123400),
+                 datetime.datetime(2026, 12, 21, 1, 2, 3, 400), True, decimal.Decimal('1.5'),
+                 decimal.Decimal('-2.25E+10'), 170141183460469231731687303715884105727,
+                 decimal.Decimal('-1.005'), 'x' * 100, 'blobtext'))
+    cur.execute('insert into tp (a, b, f) values (?, ?, ?)', (None, None, None))
+    cur.execute('select f from tp where a = ?', (7,))
+    cur.fetchall()
+    cur.execute('update tp set b = ? where a = ?', (5, 7))
+    cur.execute('update tp set b = ? where a = ?', (6, 8))
+    c.commit()
+PYEOF
+
 one() { # <side> <port> <db>
     local side=$1 port=$2 db=$3 out="$T.$1" svc id i
     svc="-se 127.0.0.1/$port:service_mgr -user $U -pas $P"
@@ -73,11 +103,16 @@ one() { # <side> <port> <db>
     done
     [ -n "$id" ] || { echo "FAIL $side: no session started"; cat "$out.log"; return; }
     printf '%s' "$WORK" | timeout -s KILL 60 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$port:$db" >/dev/null 2>&1
+    local fini=1
+    if [ $PYOK = 1 ]; then
+        timeout -s KILL 60 "$FCPY" "$T.py" "127.0.0.1/$port:$db" "$U" "$P" >"$out.py" 2>&1; fini=2
+    fi
     # the whole log READ before the stop: the engine drops what its reader
     # has not fetched when a session stops (measured under the sweep's
     # load: its log cut after 54 lines). The detach's TRACE_FINI is the last
-    # record, and fbtracemgr writes what it reads every second.
-    i=0; while ! grep -q 'TRACE_FINI' "$out.log" && [ $i -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
+    # record (one per attachment), and fbtracemgr writes what it reads
+    # every second.
+    i=0; while [ "$(grep -c 'TRACE_FINI' "$out.log")" -lt $fini ] && [ $i -lt 300 ]; do i=$((i + 1)); sleep 0.1; done
     "$FBTRACEMGR" $svc -list >"$out.list" 2>&1
     "$FBTRACEMGR" $svc -suspend -id "$id" >"$out.ctl" 2>&1
     "$FBTRACEMGR" $svc -resume -id "$id" >>"$out.ctl" 2>&1
@@ -91,10 +126,13 @@ wait $e
 
 norm() {
     sed -E 's/^[0-9T:.-]+ \([0-9]+:0x[0-9a-f]+\) /TS /; s/\(ATT_[0-9]+/(ATT_n/; s/TCPv[46]:[0-9a-f.:]+\/[0-9]+/ADDR/;
-        s/isql:[0-9]+/isql:PID/; s/TRA_[0-9]+/TRA_n/; s/INIT_[0-9]+/INIT_n/; s/^Statement [0-9]+:/Statement N:/;
+        s/isql:[0-9]+/isql:PID/; s/^(\t)[^ ]*python[0-9.]*:[0-9]+/\1PY:PID/; s/TRA_[0-9]+/TRA_n/; s/INIT_[0-9]+/INIT_n/; s/^Statement [0-9]+:/Statement N:/;
         s/^( +[0-9]+) ms.*/ MS/; s/trace(eng|fc)[0-9]+\.fdb/DB/; s/SESSION_[0-9]+/SESSION_N/;
         s/ID:? [0-9]+/ID N/; s/^(  date: +).*/\1D/' "$1" |
-    awk 'BEGIN { RS = ""; ORS = "\n\n" } !/INIT_n, READ_COMMITTED \| REC_VERSION/'
+    # the engine's own read-only READ COMMITTED transaction of an
+    # attachment: no client begins it (the python driver's begins are
+    # the same on both servers, traced), and this server has none
+    awk 'BEGIN { RS = ""; ORS = "\n\n" } !/_TRANSACTION\n.*\n.*\n\t\t\(TRA_n, (INIT_n, )?READ_COMMITTED \| REC_VERSION \| WAIT \| READ_ONLY\)/'
 }
 fail=0; ran=0
 cell() { # <label> <file suffix>
@@ -114,6 +152,15 @@ if grep -q 'EXECUTE_STATEMENT_FINISH' "$T.fc.log" && grep -q 'ERROR AT JStatemen
     echo "OK   teeth: the log holds the finish, its rows and the error"
 else
     echo "FAIL teeth: the fc log lacks the statement records"; fail=1
+fi
+ran=$((ran + 1))
+if [ $PYOK = 0 ]; then
+    echo "OK   parameters: skipped, no python firebird-driver (set FCPY)"
+elif grep -q '^param18 = blob, ' "$T.fc.log" && grep -q '^param2 = char(4), "<NULL>"' "$T.fc.log" \
+    && ! grep -qv '^$' "$T.fc.py"; then
+    echo "OK   teeth: the parameters are in the log, the python run clean"
+else
+    echo "FAIL teeth: the fc log lacks the parameters"; sed 's/^/     /' "$T.fc.py" | head -5; fail=1
 fi
 ran=$((ran + 1))
 if grep -aq 'panicked at' "$T.serve"; then echo "FAIL the server PANICKED"; fail=1

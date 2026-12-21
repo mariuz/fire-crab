@@ -1145,6 +1145,222 @@ pub fn elapsed_line(ms: u128) -> String {
     format!("{:7} ms\n", ms)
 }
 
+/// One statement parameter as the trace prints it: its type (what the
+/// client's message BLR declares, `appendParams`' names) and its value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StmtParam {
+    pub ty: String,
+    pub val: PVal,
+}
+
+/// A parameter's value, kept as the message carried it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PVal {
+    Null,
+    /// the bytes and their charset
+    Text(Vec<u8>, u8),
+    /// an exact number and its scale
+    Exact(i128, i8),
+    /// a double (`%.15g`) or a float (`%.7g`)
+    Approx(f64, usize),
+    Date(i32),
+    Time(u32),
+    Timestamp(i32, u32),
+    Bool(bool),
+    /// a DECFLOAT's text
+    Dec(String),
+    /// a blob / array / quad id: its two words
+    Quad(u32, u32),
+}
+
+/// The parameter types the message BLR declares, with a text's charset
+/// (`att_cs` for a bare blr_text / blr_varying, or charset 127, the
+/// attachment's): as `parse_param_blr` reads the same BLR. None when it
+/// is a shape the reader refuses too.
+pub fn param_types(b: &[u8], att_cs: u8) -> Option<Vec<(String, u8)>> {
+    if b.len() < 6 || !matches!(b[0], 4 | 5) || b[1] != 2 || b[2] != 4 {
+        return None;
+    }
+    let count = u16::from_le_bytes([b[4], b[5]]) as usize;
+    let mut out = Vec::with_capacity(count / 2);
+    let mut i = 6;
+    let word = |i: usize| -> Option<u16> { Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?])) };
+    let cs_of = |c: u16| if c == 127 { att_cs } else { c as u8 };
+    let scaled = |name: &str, s: i8| if s != 0 { format!("{name}(*, {s})") } else { name.to_string() };
+    for field in 0..count {
+        let dt = *b.get(i)?;
+        i += 1;
+        let ty = match dt {
+            14 => {
+                let len = word(i)?;
+                i += 2;
+                (format!("char({len})"), att_cs)
+            }
+            15 | 38 => {
+                let cs = cs_of(word(i)?);
+                let len = word(i + 2)?;
+                i += 4;
+                let name = match (dt, cs == 1) {
+                    (15, true) => "binary",
+                    (15, false) => "char",
+                    (_, true) => "varbinary",
+                    (_, false) => "varchar",
+                };
+                (format!("{name}({len})"), cs)
+            }
+            37 => {
+                let len = word(i)?;
+                i += 2;
+                (format!("varchar({len})"), att_cs)
+            }
+            7 | 8 | 16 | 26 => {
+                let s = *b.get(i)? as i8;
+                i += 1;
+                let name = match dt {
+                    7 => "smallint",
+                    8 => "integer",
+                    16 => "bigint",
+                    _ => "int128",
+                };
+                (scaled(name, s), 0)
+            }
+            27 | 11 => ("double precision".to_string(), 0),
+            10 => ("float".to_string(), 0),
+            35 => ("timestamp".to_string(), 0),
+            12 => ("date".to_string(), 0),
+            13 => ("time".to_string(), 0),
+            23 => ("boolean".to_string(), 0),
+            24 => ("decfloat(16)".to_string(), 0),
+            25 => ("decfloat(34)".to_string(), 0),
+            9 => {
+                i += 1;
+                ("quad".to_string(), 0)
+            }
+            17 => {
+                i += 4;
+                ("blob".to_string(), 0)
+            }
+            _ => return None,
+        };
+        if field % 2 == 0 {
+            out.push(ty);
+        }
+    }
+    Some(out)
+}
+
+/// `exactNumericToStr` (common/utils.cpp): zero is `0` at any scale; a
+/// negative scale puts the point in, with a leading `0.` and zeros when
+/// the digits are fewer; a positive one appends zeros.
+pub fn exact_text(v: i128, scale: i8) -> String {
+    if v == 0 {
+        return "0".to_string();
+    }
+    let mut digits = v.unsigned_abs().to_string();
+    if scale > 0 {
+        digits.push_str(&"0".repeat(scale as usize));
+    } else if scale < 0 {
+        let frac = (-(scale as i32)) as usize;
+        if digits.len() <= frac {
+            digits = format!("0.{}{}", "0".repeat(frac - digits.len()), digits);
+        } else {
+            digits.insert(digits.len() - frac, '.');
+        }
+    }
+    if v < 0 {
+        digits.insert(0, '-');
+    }
+    digits
+}
+
+/// C's `%.<p>g`.
+pub fn c_g(v: f64, p: usize) -> String {
+    if v.is_nan() {
+        return if v.is_sign_negative() { "-nan" } else { "nan" }.to_string();
+    }
+    if v.is_infinite() {
+        return if v < 0.0 { "-inf" } else { "inf" }.to_string();
+    }
+    let p = p.max(1);
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
+    }
+    let e = format!("{:.*e}", p - 1, v);
+    let (mant, exp) = e.split_once('e').unwrap();
+    let x: i32 = exp.parse().unwrap();
+    let strip = |s: &str| -> String {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if x < -4 || x >= p as i32 {
+        format!("{}e{}{:02}", strip(mant), if x < 0 { '-' } else { '+' }, x.abs())
+    } else {
+        strip(&format!("{:.*}", (p as i32 - 1 - x).max(0) as usize, v))
+    }
+}
+
+fn date_text(d: i32) -> String {
+    let (y, m, dd) = fire_crab_exe::cvt_datetime::civil_of(d);
+    format!("{y:04}-{m:02}-{dd:02}")
+}
+
+fn time_text(t: u32) -> String {
+    let s = t / 10000;
+    format!("{:02}:{:02}:{:02}.{:04}", s / 3600, s / 60 % 60, s % 60, t % 10000)
+}
+
+/// The text a string parameter reads as (`getTextUTF8`): UTF-8 as it is,
+/// NONE and ASCII with `?` for each byte past 127 (measured: `héllo`
+/// under NONE printed `h??llo`), OCTETS its bytes, another charset
+/// decoded by its table.
+fn utf8_of(b: &[u8], cs: u8) -> Vec<u8> {
+    match cs {
+        0 | 2 => b.iter().map(|&x| if x > 127 { b'?' } else { x }).collect(),
+        1 | 3 | 4 => b.to_vec(),
+        _ => fire_crab_ods::intl::decode_text(cs, b).map(String::into_bytes).unwrap_or_else(|| b.to_vec()),
+    }
+}
+
+/// The parameter lines (`appendParams`): `param<i> = <type>, "<value>"`,
+/// a string cut to `max_arg_length` with `...`, past `max_arg_count`
+/// one `...<n> more arguments skipped...` line.
+pub fn params_text(c: &Config, ps: &[StmtParam]) -> String {
+    let max_len = c.uint("max_arg_length") as usize;
+    let max_count = c.uint("max_arg_count") as usize;
+    let mut out = String::new();
+    for (i, p) in ps.iter().enumerate() {
+        if max_count != 0 && i >= max_count {
+            out.push_str(&format!("...{} more arguments skipped...\n", ps.len() - i));
+            break;
+        }
+        let v = match &p.val {
+            PVal::Null => "<NULL>".to_string(),
+            PVal::Text(b, cs) => {
+                let u = utf8_of(b, *cs);
+                if max_len != 0 && u.len() > max_len {
+                    let keep = max_len.saturating_sub(3).min(u.len());
+                    format!("{}...", String::from_utf8_lossy(&u[..if max_len < 3 { 0 } else { keep }]))
+                } else {
+                    String::from_utf8_lossy(&u).into_owned()
+                }
+            }
+            PVal::Exact(v, s) => exact_text(*v, *s),
+            PVal::Approx(v, p) => c_g(*v, *p),
+            PVal::Date(d) => date_text(*d),
+            PVal::Time(t) => time_text(*t),
+            PVal::Timestamp(d, t) => format!("{}T{}", date_text(*d), time_text(*t)),
+            PVal::Bool(b) => if *b { "<true>" } else { "<false>" }.to_string(),
+            PVal::Dec(s) => s.clone(),
+            PVal::Quad(h, l) => format!("{h:08X}{l:08X}"),
+        };
+        out.push_str(&format!("param{i} = {}, \"{v}\"\n", p.ty));
+    }
+    out
+}
+
 #[cfg(test)]
 mod record_tests {
     use super::*;
@@ -1176,6 +1392,38 @@ mod record_tests {
 
     fn config(text: &str) -> Config {
         read_config(text, "/x/a.fdb", &|_, _| Ok(true)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn parameters_read_as_append_params_prints_them() {
+        let c = config("database\n{\nenabled = true\nmax_arg_length = 10\nmax_arg_count = 3\n}\n");
+        assert_eq!(exact_text(1234, -2), "12.34");
+        assert_eq!(exact_text(-5, -4), "-0.0005");
+        assert_eq!(exact_text(0, -2), "0");
+        assert_eq!(exact_text(7, 2), "700");
+        assert_eq!(exact_text(-1005, -3), "-1.005");
+        assert_eq!(c_g(1.5, 15), "1.5");
+        assert_eq!(c_g(0.25, 7), "0.25");
+        assert_eq!(c_g(1e20, 15), "1e+20");
+        assert_eq!(c_g(0.1 + 0.2, 15), "0.3");
+        assert_eq!(c_g(123456789.0, 7), "1.234568e+08");
+        assert_eq!(c_g(0.00001, 15), "1e-05");
+        // blr_version5 begin message 0 count 6: text2 cs0 6, short; varying 5, short; long scale -2, short
+        let blr = [5u8, 2, 4, 0, 6, 0, 15, 0, 0, 6, 0, 7, 0, 37, 5, 0, 7, 0, 8, 254, 7, 0, 255, 76];
+        let ty = param_types(&blr, 4).unwrap();
+        assert_eq!(ty, vec![("char(6)".to_string(), 0), ("varchar(5)".to_string(), 4), ("integer(*, -2)".to_string(), 0)]);
+        let ps = vec![
+            StmtParam { ty: ty[0].0.clone(), val: PVal::Text("h\u{e9}llo".as_bytes().to_vec(), 0) },
+            StmtParam { ty: ty[1].0.clone(), val: PVal::Text(b"abcdefghijklmnop".to_vec(), 4) },
+            StmtParam { ty: ty[2].0.clone(), val: PVal::Null },
+            StmtParam { ty: "date".into(), val: PVal::Date(61395) },
+        ];
+        assert_eq!(
+            params_text(&c, &ps),
+            "param0 = char(6), \"h??llo\"\nparam1 = varchar(5), \"abcdefg...\"\nparam2 = integer(*, -2), \"<NULL>\"\n...1 more arguments skipped...\n"
+        );
+        assert_eq!(date_text(61395), "2026-12-21");
+        assert_eq!(time_text((13 * 3600 + 45 * 60 + 6) * 10000 + 1234), "13:45:06.1234");
     }
 
     #[test]
