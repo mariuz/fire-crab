@@ -29,6 +29,7 @@ pub mod stmc;
 pub mod gdscodes;
 pub mod server;
 pub mod trace;
+pub mod extconn;
 mod msgtext;
 
 // Authentication lives in its own crate now (fire-crab-auth, the
@@ -339,6 +340,77 @@ pub fn login(
     a_bytes: &[u8],
     versions: &[i32],
 ) -> std::io::Result<Attachment> {
+    login_with(host, port, db_path, user, password, None, "NONE", a_bytes, versions).map_err(|e| match e {
+        extconn::ExtErr::Io(m) => std::io::Error::other(m),
+        extconn::ExtErr::Status(st) => {
+            let msgs: Vec<String> = st
+                .iter()
+                .filter_map(|a| match a {
+                    extconn::Arg::Gds(c) if *c != 0 => Some(format!("gds {}", c)),
+                    extconn::Arg::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("server error: {}", msgs.join(", ")))
+        }
+    })
+}
+
+/// [login] with a role, a UTF8 connection, and the server's whole status
+/// vector on a refusal - what `EXECUTE STATEMENT .. ON EXTERNAL` needs
+/// ([extconn]).
+#[allow(clippy::too_many_arguments)]
+pub fn login_full(
+    host: &str,
+    port: u16,
+    db_path: &str,
+    user: &str,
+    password: &str,
+    role: Option<&str>,
+    a_bytes: &[u8],
+    versions: &[i32],
+) -> Result<Attachment, extconn::ExtErr> {
+    login_with(host, port, db_path, user, password, role, "UTF8", a_bytes, versions)
+}
+
+/// One status vector, isc_arg_end ending it; an error when it carries a
+/// code.
+fn status_of(stream: &mut TcpStream, dec: &mut Option<Rc4>) -> Result<i32, extconn::ExtErr> {
+    use extconn::{Arg, ExtErr};
+    let handle = read_int_maybe(stream, dec.as_mut())?;
+    read_int_maybe(stream, dec.as_mut())?;
+    read_int_maybe(stream, dec.as_mut())?;
+    read_bytes_maybe(stream, dec)?;
+    let mut st = Vec::new();
+    loop {
+        let t = read_int_maybe(stream, dec.as_mut())?;
+        match t {
+            0 => break,
+            1 => st.push(Arg::Gds(read_int_maybe(stream, dec.as_mut())?)),
+            18 => st.push(Arg::Warning(read_int_maybe(stream, dec.as_mut())?)),
+            4 => st.push(Arg::Num(read_int_maybe(stream, dec.as_mut())?)),
+            19 => st.push(Arg::SqlState(String::from_utf8_lossy(&read_bytes_maybe(stream, dec)?).into_owned())),
+            _ => st.push(Arg::Str(String::from_utf8_lossy(&read_bytes_maybe(stream, dec)?).into_owned())),
+        }
+    }
+    if st.iter().any(|a| matches!(a, Arg::Gds(c) if *c != 0)) {
+        return Err(ExtErr::Status(st));
+    }
+    Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn login_with(
+    host: &str,
+    port: u16,
+    db_path: &str,
+    user: &str,
+    password: &str,
+    role: Option<&str>,
+    lc_ctype: &str,
+    a_bytes: &[u8],
+    versions: &[i32],
+) -> Result<Attachment, extconn::ExtErr> {
     let user = user.to_uppercase(); // unquoted identifiers uppercased
     let srp: SrpClient = client_start(a_bytes);
 
@@ -368,10 +440,7 @@ pub fn login(
 
     let opcode = read_int_maybe(&mut stream, None)?;
     if opcode == OP_REJECT {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::ConnectionRefused,
-            "op_reject",
-        ));
+        return Err(extconn::ExtErr::Io("op_reject".into()));
     }
     let protocol = read_int_maybe(&mut stream, None)? & 0x7fff;
     read_int_maybe(&mut stream, None)?; // arch
@@ -398,12 +467,9 @@ pub fn login(
         .str("");
     stream.write_all(w.finish())?;
     if read_int_maybe(&mut stream, None)? != OP_RESPONSE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "expected op_response to op_cont_auth",
-        ));
+        return Err(extconn::ExtErr::Io("expected op_response to op_cont_auth".into()));
     }
-    read_response(&mut stream, &mut none)?;
+    status_of(&mut stream, &mut none)?;
 
     // -- op_crypt: Arc4 keyed by the session key K --
     let mut enc = Rc4::new(&proof.session_key);
@@ -412,31 +478,30 @@ pub fn login(
     w.int(OP_CRYPT).str("Arc4").str("Symmetric");
     stream.write_all(w.finish())?; // sent in cleartext
     if read_int_maybe(&mut stream, dec_opt.as_mut())? != OP_RESPONSE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "expected op_response to op_crypt",
-        ));
+        return Err(extconn::ExtErr::Io("expected op_response to op_crypt".into()));
     }
-    read_response(&mut stream, &mut dec_opt)?;
+    status_of(&mut stream, &mut dec_opt)?;
 
     // -- op_attach (encrypted), minimal DPB, no credentials --
     let mut dpb = vec![1u8]; // isc_dpb_version1
     dpb.push(48);
-    dpb.push(4);
-    dpb.extend_from_slice(b"NONE"); // isc_dpb_lc_ctype
+    dpb.push(lc_ctype.len() as u8);
+    dpb.extend_from_slice(lc_ctype.as_bytes()); // isc_dpb_lc_ctype
     dpb.push(28);
     dpb.push(user.len() as u8);
     dpb.extend_from_slice(user.as_bytes()); // isc_dpb_user_name
+    if let Some(r) = role {
+        dpb.push(60); // isc_dpb_sql_role_name
+        dpb.push(r.len() as u8);
+        dpb.extend_from_slice(r.as_bytes());
+    }
     let mut w = XdrWriter::default();
     w.int(OP_ATTACH).int(0).str(db_path).bytes(&dpb);
     stream.write_all(&enc.transform(w.finish()))?;
     if read_int_maybe(&mut stream, dec_opt.as_mut())? != OP_RESPONSE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "expected op_response to op_attach",
-        ));
+        return Err(extconn::ExtErr::Io("expected op_response to op_attach".into()));
     }
-    let handle = read_response(&mut stream, &mut dec_opt)?;
+    let handle = status_of(&mut stream, &mut dec_opt)?;
 
     Ok(Attachment {
         stream,

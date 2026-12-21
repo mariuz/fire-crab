@@ -28601,6 +28601,9 @@ enum TrigStmt {
         params: Vec<(Option<String>, fire_crab_ods::expr::Expr)>,
         caller: bool,
         src_off: usize,
+        /// ON EXTERNAL / AS USER / PASSWORD / ROLE: the text runs in an
+        /// attachment of its own ([ExtSrc])
+        ext: Option<Box<ExtSrc>>,
     },
     /// `SELECT ... INTO :v[, :v];` - the STATIC singleton. Same fetch
     /// contract as [TrigStmt::ExecStmt]'s INTO (one row assigns - NULLs
@@ -28621,6 +28624,7 @@ enum TrigStmt {
         body: Box<TrigStmt>,
         label: Option<String>,
         src_off: usize,
+        ext: Option<Box<ExtSrc>>,
     },
     /// `FOR <var> = <from> TO | DOWNTO <to> [BY <by>] DO <stmt>` - the
     /// range loop; its values as written, for the planner.
@@ -30478,34 +30482,122 @@ fn range_for_head(s: &str, at: usize, limit: usize, vars: &[String]) -> Option<(
 
 /// The operand of `EXECUTE STATEMENT` - what `text[after..end]` holds: the
 /// text, its parameters, and the `WITH` clauses as (autonomous, caller).
+type ExecOperand = (Vec<DynPart>, Vec<(Option<String>, fire_crab_ods::expr::Expr)>, bool, bool, Option<Box<ExtSrc>>);
+
 fn parse_exec_stmt_operand(
     text: &str,
     masked: &str,
     after: usize,
     end: usize,
     vars: &[String],
-) -> Option<(Vec<DynPart>, Vec<(Option<String>, fire_crab_ods::expr::Expr)>, bool, bool)> {
-    // `WITH AUTONOMOUS TRANSACTION` sits between the text and the
-    // INTO (the engine's grammar), so it has to come off the operand
-    // before the operand is read, as do the other `WITH` clauses, in
-    // any order; one not known here is refused rather than ignored:
-    // ignoring one changes what the statement does.
-    let (operand_end, autonomous, caller) = match find_word(masked, "WITH", after) {
-        Some(w) if w < end => {
-            let clauses: Vec<&str> = masked[w..end].split_whitespace().collect();
-            let (mut autonomous, mut caller) = (None, false);
-            for c in clauses.chunks(3) {
-                match c {
-                    ["WITH", "AUTONOMOUS", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(true),
-                    // (the default said aloud)
-                    ["WITH", "COMMON", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(false),
-                    ["WITH", "CALLER", "PRIVILEGES"] if !caller => caller = true,
-                    _ => return None,
-                }
+) -> Option<ExecOperand> {
+    // The options sit between the text and the INTO (the engine's
+    // grammar, exec_stmt_options), in any order: `WITH AUTONOMOUS |
+    // COMMON TRANSACTION`, `WITH CALLER PRIVILEGES`, `ON EXTERNAL [DATA
+    // SOURCE] <v>`, `AS USER <v>`, `PASSWORD <v>`, `ROLE <v>`. They come
+    // off the operand before it is read; one not known here is refused
+    // rather than ignored: ignoring one changes what the statement does.
+    let region = &masked[after..end];
+    let mut starts: Vec<(usize, &str)> = Vec::new();
+    for kw in ["WITH", "ON", "AS", "PASSWORD", "ROLE"] {
+        let mut from = 0;
+        while let Some(k) = find_word_depth0(region, kw, from) {
+            let next = region[k + kw.len()..].split_whitespace().next().unwrap_or("");
+            let opens = match kw {
+                "ON" => next == "EXTERNAL",
+                "AS" => next == "USER",
+                _ => true,
+            };
+            if opens {
+                starts.push((k, kw));
             }
-            (w, autonomous.unwrap_or(false), caller)
+            from = k + kw.len();
         }
-        _ => (end, false, false),
+    }
+    starts.sort();
+    let operand_end = starts.first().map_or(end, |(k, _)| after + k);
+    let (mut autonomous, mut caller) = (None, false);
+    let mut ext = ExtSrc::default();
+    let mut any_ext = false;
+    let mut i = 0;
+    while i < starts.len() {
+        let (k, kw) = starts[i];
+        // a WITH clause is three words, whatever follows
+        let clause_end = if kw == "WITH" {
+            let words: Vec<&str> = region[k..].split_whitespace().take(3).collect();
+            if words.len() < 3 {
+                return None;
+            }
+            match words.as_slice() {
+                ["WITH", "AUTONOMOUS", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(true),
+                // (the default said aloud)
+                ["WITH", "COMMON", "TRANSACTION"] if autonomous.is_none() => autonomous = Some(false),
+                ["WITH", "CALLER", "PRIVILEGES"] if !caller => caller = true,
+                _ => return None,
+            }
+            let w3 = region[k..].find(words[2])? + k + words[2].len();
+            // the next option must start where this one ends
+            while i + 1 < starts.len() && starts[i + 1].0 < w3 {
+                starts.remove(i + 1);
+            }
+            w3
+        } else {
+            starts.get(i + 1).map_or(region.len(), |(n, _)| *n)
+        };
+        if kw != "WITH" {
+            // the value starts after the option's words
+            let mut v = k + kw.len();
+            let skip = |v: &mut usize, w: &str| -> Option<()> {
+                let rest = &region[*v..];
+                let lead = rest.len() - rest.trim_start().len();
+                if rest.trim_start().starts_with(w) {
+                    *v += lead + w.len();
+                    Some(())
+                } else {
+                    None
+                }
+            };
+            match kw {
+                "ON" => {
+                    skip(&mut v, "EXTERNAL")?;
+                    let mut d = v;
+                    if skip(&mut d, "DATA").is_some() && skip(&mut d, "SOURCE").is_some() {
+                        v = d;
+                    }
+                }
+                "AS" => skip(&mut v, "USER")?,
+                _ => {}
+            }
+            let raw = &text[after + v..after + clause_end];
+            if raw.trim().is_empty() {
+                return None;
+            }
+            let val = Some(raw_psql_value(&strip_sql_comments(raw), vars)?);
+            let slot = match kw {
+                "ON" => &mut ext.dsn,
+                "AS" => &mut ext.user,
+                "PASSWORD" => &mut ext.pwd,
+                _ => &mut ext.role,
+            };
+            if slot.is_some() {
+                return None; // twice
+            }
+            *slot = val;
+            any_ext = true;
+        } else if i + 1 < starts.len() && starts[i + 1].0 < clause_end {
+            return None;
+        }
+        i += 1;
+    }
+    let autonomous = autonomous.unwrap_or(false);
+    let ext = if any_ext {
+        if caller {
+            return None; // the routine's rights do not travel to another attachment
+        }
+        ext.autonomous = autonomous;
+        Some(Box::new(ext))
+    } else {
+        None
     };
     let operand = &text[after..operand_end];
     // the plain operand (a literal/concat/variable) or, when that
@@ -30514,7 +30606,20 @@ fn parse_exec_stmt_operand(
         Some(dt) => (dt, Vec::new()),
         None => parse_exec_stmt_param_form(operand, vars)?,
     };
-    Some((dyn_text, params, autonomous, caller))
+    Some((dyn_text, params, autonomous, caller, ext))
+}
+
+/// `EXECUTE STATEMENT .. ON EXTERNAL`'s data source and credentials,
+/// evaluated when the statement runs.
+#[derive(Default)]
+struct ExtSrc {
+    dsn: Option<RawVal>,
+    user: Option<RawVal>,
+    pwd: Option<RawVal>,
+    role: Option<RawVal>,
+    /// WITH AUTONOMOUS TRANSACTION: the external transaction commits
+    /// as the statement ends; otherwise it ends with the caller's
+    autonomous: bool,
 }
 
 fn parse_trig_stmt(
@@ -30616,8 +30721,8 @@ fn parse_trig_stmt(
             let after = stmt_kw + "STATEMENT".len();
             let into_kw = find_word(&masked, "INTO", after)?;
             let do_kw = find_word(&masked, "DO", into_kw + "INTO".len())?;
-            let (text, params, autonomous, caller) = parse_exec_stmt_operand(s, &masked, after, into_kw, vars)?;
-            if autonomous {
+            let (text, params, autonomous, caller, ext) = parse_exec_stmt_operand(s, &masked, after, into_kw, vars)?;
+            if autonomous && ext.is_none() {
                 return None; // the LOOP in a transaction of its own
             }
             let mut into = Vec::new();
@@ -30638,6 +30743,7 @@ fn parse_trig_stmt(
                 body: Box::new(body),
                 src_off: start,
                 label: None,
+                ext,
             });
         }
         if !matches!(peek_trig_word(s, at, limit).as_deref(), Some("SELECT" | "WITH")) {
@@ -30961,7 +31067,7 @@ fn parse_trig_stmt(
         let stmt_kw = find_word(&masked, "STATEMENT", "EXECUTE".len())?;
         let after = stmt_kw + "STATEMENT".len();
         let into_kw = find_word(&masked, "INTO", after);
-        let (dyn_text, params, autonomous, caller) =
+        let (dyn_text, params, autonomous, caller, ext) =
             parse_exec_stmt_operand(text, &masked, after, into_kw.unwrap_or(text.len()), vars)?;
         let mut into = Vec::new();
         if let Some(k) = into_kw {
@@ -30973,8 +31079,11 @@ fn parse_trig_stmt(
                 return None;
             }
         }
-        let exec = TrigStmt::ExecStmt { text: dyn_text, into, params, caller, src_off: start };
-        return Some(if autonomous {
+        // an external statement's AUTONOMOUS is the other attachment's
+        // transaction, not a window of this one
+        let local_autonomous = autonomous && ext.is_none();
+        let exec = TrigStmt::ExecStmt { text: dyn_text, into, params, caller, src_off: start, ext };
+        return Some(if local_autonomous {
             TrigStmt::Autonomous { body: Box::new(exec), src_off: start }
         } else {
             exec
@@ -140895,12 +141004,17 @@ fn exec_psql_stmt_inner(
         // leaves ROW_COUNT saying what the last STATIC statement did
         // (probed - a body that updates two rows, then runs a dynamic
         // update, then reads ROW_COUNT, answers 2).
-        TrigStmt::ExecStmt { text, into, params, caller, .. } => {
+        TrigStmt::ExecStmt { text, into, params, caller, ext, .. } => {
             // a NULL text is the engine's -104 exactly as an empty one
             // is, because concatenation with NULL is NULL and both reach
             // the parser with nothing to read (probed)
-            let sql = bound_dyn_text(text, params, f)?;
-            let rows = privs::calling(*caller, || run_dyn_statement(&sql, db, ctx))?;
+            let rows = match ext {
+                Some(x) => run_external(text, params, x, f, db, ctx)?,
+                None => {
+                    let sql = bound_dyn_text(text, params, f)?;
+                    privs::calling(*caller, || run_dyn_statement(&sql, db, ctx))?
+                }
+            };
             match (rows, into.is_empty()) {
                 // a statement with nothing to project and nothing asked
                 (None, true) => Ok(()),
@@ -141038,10 +141152,15 @@ fn exec_psql_stmt_inner(
         }
         // FOR EXECUTE STATEMENT: the same loop the static FOR SELECT
         // runs, over a query built at runtime - LEAVE included.
-        TrigStmt::ForExecStmt { text, params, caller, into, body, label, .. } => {
-            let sql = bound_dyn_text(text, params, f)?;
-            let rows = privs::calling(*caller, || run_dyn_statement(&sql, db, ctx))?
-                .ok_or_else(|| psql_raise(EvalErr::OutputParamsMismatch))?;
+        TrigStmt::ForExecStmt { text, params, caller, into, body, label, ext, .. } => {
+            let rows = match ext {
+                Some(x) => run_external(text, params, x, f, db, ctx)?,
+                None => {
+                    let sql = bound_dyn_text(text, params, f)?;
+                    privs::calling(*caller, || run_dyn_statement(&sql, db, ctx))?
+                }
+            }
+            .ok_or_else(|| psql_raise(EvalErr::OutputParamsMismatch))?;
             for row in rows {
                 assign_into(f, into, row, &[])?;
                 match exec_psql_stmt(body, f, steps, db, ctx) {
@@ -141057,6 +141176,250 @@ fn exec_psql_stmt_inner(
         // SUSPEND, cursors, FOR SELECT, nested calls
         _ => Err(PsqlStop::Unsupported),
     }
+}
+
+/// This server's own listening port: `localhost:<path>` in a data source
+/// with no port is this server (for the engine, the default port's
+/// server - itself).
+pub(crate) static OWN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// One open outbound attachment and what names it.
+struct ExtEntry {
+    key: (String, u16, String, String, String, Option<String>),
+    conn: crate::extconn::ExtConn,
+}
+
+thread_local! {
+    /// This attachment's outbound attachments: kept, as the engine keeps
+    /// them, for the attachment's life, one for each data source and
+    /// credentials; dropped (and so detached) with the session.
+    static EXT_CONNS: std::cell::RefCell<Vec<ExtEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// End the transactions the outbound attachments hold for the one
+/// that is ending here (a COMMON transaction's partner).
+fn ext_end_all(commit: bool) {
+    EXT_CONNS.with(|c| {
+        for e in c.borrow_mut().iter_mut() {
+            if let Err(err) = e.conn.end(commit) {
+                if std::env::var("FC_SRV_TRACE").is_ok() {
+                    eprintln!("[srv] external transaction end: {:?}", err);
+                }
+            }
+        }
+    });
+}
+
+/// `EXECUTE STATEMENT .. ON EXTERNAL`: the text, with its parameters,
+/// in the attachment the data source and credentials name. The rows of
+/// a query (None: it projects nothing), or the engine's EDS error:
+/// `Execute statement error at <stage> :` / the other side's status,
+/// one message a line / `Statement : <text>` / `Data source :
+/// Firebird::<dsn>` (isc_eds_statement; at attach isc_eds_connection,
+/// without the statement).
+fn run_external(
+    text: &[DynPart],
+    params: &[(Option<String>, fire_crab_ods::expr::Expr)],
+    x: &ExtSrc,
+    f: &PsqlFrame,
+    db: &mut Option<Database>,
+    ctx: &SessionCtx,
+) -> Result<Option<Vec<Vec<Value>>>, PsqlStop> {
+    use crate::extconn::{split_dsn, ExtConn, ExtParam, ExtVal, Outcome, Stage};
+    let sql = dyn_statement_text(text, f)?;
+    let eval = |v: &Option<RawVal>, db: &mut Option<Database>| -> Result<Option<String>, PsqlStop> {
+        match v {
+            None => Ok(None),
+            Some((t, b)) => match eval_raw_scalar(t, b, f, db, ctx)?.0 {
+                Value::Null => Ok(None),
+                v => Ok(Some(fn_text(&v))),
+            },
+        }
+    };
+    let here = db.as_ref().map(|d| d.path.clone()).unwrap_or_default();
+    // a NULL (or no) data source is this database
+    let dsn = eval(&x.dsn, db)?;
+    let user = eval(&x.user, db)?;
+    let pwd = eval(&x.pwd, db)?.unwrap_or_default();
+    let role = eval(&x.role, db)?;
+    // without AS USER the engine attaches as the caller, trusted, which
+    // this server cannot do over the wire
+    let user = user.ok_or(PsqlStop::Unsupported)?;
+    let (host, path) = match dsn.as_deref() {
+        None => (None, here.clone()),
+        Some(d) => split_dsn(d),
+    };
+    let own = OWN_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    let (host, port) = match host {
+        None => ("127.0.0.1".to_string(), own),
+        Some((h, None)) if matches!(h.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1") => ("127.0.0.1".to_string(), own),
+        Some((h, p)) => (h, p.unwrap_or(3050)),
+    };
+    let source = format!("Firebird::{}", dsn.clone().unwrap_or_else(|| here.clone()));
+    // the parameters: positional `?`, or named `:name` turned into `?`
+    // in their order (the engine's EDS preprocessing)
+    let mut vals: Vec<Value> = Vec::new();
+    let sql = if params.first().is_some_and(|p| p.0.is_some()) {
+        let mut named = Vec::new();
+        for (n, e) in params {
+            named.push((n.clone().unwrap_or_default(), dyn_param_value(e, f)?.0));
+        }
+        let (s, order) = named_to_positional(&sql).ok_or(PsqlStop::Unsupported)?;
+        for n in order {
+            let v = named.iter().find(|(m, _)| m.eq_ignore_ascii_case(&n)).ok_or(PsqlStop::Unsupported)?;
+            vals.push(v.1.clone());
+        }
+        s
+    } else {
+        for (_, e) in params {
+            vals.push(dyn_param_value(e, f)?.0);
+        }
+        sql
+    };
+    let ext_params: Vec<ExtParam> = vals
+        .iter()
+        .map(|v| match v {
+            Value::Null => ExtParam::Null,
+            Value::Int(i) => ExtParam::Int(*i, 0),
+            Value::Scaled(i, s) | Value::Rounded(i, s) => ExtParam::Int(*i, *s),
+            Value::Double(d) => ExtParam::Double(*d),
+            Value::Float(d) => ExtParam::Double(*d as f64),
+            Value::Text(t) => ExtParam::Text(t.clone()),
+            v => ExtParam::Text(fn_text(v)),
+        })
+        .collect();
+    let eds = |stage: Stage, st: crate::extconn::ExtErr| -> PsqlStop {
+        let text = match st {
+            crate::extconn::ExtErr::Status(s) => crate::extconn::render_status(&s),
+            crate::extconn::ExtErr::Io(m) => format!("{m}\n"),
+        };
+        psql_raise(EvalErr::Status(if stage == Stage::Attach {
+            vec![StatusItem::Gds(335544921), StatusItem::Str("attach".into()), StatusItem::Str(text), StatusItem::Str(source.clone())]
+        } else {
+            vec![
+                StatusItem::Gds(335544926),
+                StatusItem::Str(stage.engine_name().into()),
+                StatusItem::Str(text),
+                StatusItem::Str(sql.clone()),
+                StatusItem::Str(source.clone()),
+            ]
+        }))
+    };
+    // THE WRITE SIDE GOES BACK FIRST. It is one statement long, and this
+    // statement is still running: an attachment of its own to this very
+    // database (the usual data source) waits for it on its first write -
+    // or on reserving the id CURRENT_TRANSACTION names - while this one
+    // waits for its answer. Everything this statement wrote is
+    // installed, as between two requests; its next write takes the side
+    // again.
+    release_write_side(db);
+    let key = (host.clone(), port, path.clone(), user.to_ascii_uppercase(), pwd.clone(), role.clone());
+    let have = EXT_CONNS.with(|c| c.borrow().iter().any(|e| e.key == key));
+    if !have {
+        let conn = ExtConn::connect(&host, port, &path, &user, &pwd, role.as_deref()).map_err(|e| eds(Stage::Attach, e))?;
+        EXT_CONNS.with(|c| c.borrow_mut().push(ExtEntry { key: key.clone(), conn }));
+    }
+    // snapshot, write, wait: the engine's default
+    const TPB: &[u8] = &[3, 9, 6, 2];
+    let out = EXT_CONNS.with(|c| -> Result<Outcome, PsqlStop> {
+        let mut c = c.borrow_mut();
+        let e = c.iter_mut().find(|e| e.key == key).ok_or(PsqlStop::Unsupported)?;
+        if e.conn.tr.is_none() {
+            e.conn.start(TPB).map_err(|err| eds(Stage::Start, err))?;
+        }
+        let r = e.conn.run(&sql, &ext_params);
+        if x.autonomous {
+            match &r {
+                Ok(_) => e.conn.end(true).map_err(|err| eds(Stage::Commit, err))?,
+                Err(_) => {
+                    let _ = e.conn.end(false);
+                }
+            }
+        }
+        if matches!(&r, Err((_, crate::extconn::ExtErr::Io(_)))) {
+            // out of step with its server: the next statement attaches anew
+            c.retain(|e| e.key != key);
+        }
+        r.map_err(|(stage, err)| eds(stage, err))
+    })?;
+    Ok(match out {
+        Outcome::Done => None,
+        Outcome::Rows(rows) => Some(
+            rows.into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .map(|v| match v {
+                            ExtVal::Null => Value::Null,
+                            ExtVal::Int(i, 0) => Value::Int(i),
+                            ExtVal::Int(i, s) => Value::Scaled(i, s),
+                            ExtVal::Double(d) => Value::Double(d),
+                            ExtVal::Text(t) => Value::Text(t),
+                            ExtVal::Bool(b) => Value::Bool(b),
+                        })
+                        .collect()
+                })
+                .collect(),
+        ),
+    })
+}
+
+/// `:name` markers to `?`, in order, outside literals, quoted names and
+/// comments: the text and the names, as the engine's EDS preprocessing
+/// does for a named-parameter statement.
+fn named_to_positional(sql: &str) -> Option<(String, Vec<String>)> {
+    let b: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == '\'' || c == '"' {
+            let q = c;
+            out.push(c);
+            i += 1;
+            while i < b.len() {
+                out.push(b[i]);
+                if b[i] == q {
+                    if b.get(i + 1) == Some(&q) {
+                        out.push(q);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '-' && b.get(i + 1) == Some(&'-') {
+            while i < b.len() && b[i] != '\n' {
+                out.push(b[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && b.get(i + 1) == Some(&'*') {
+            while i < b.len() && !(b[i] == '*' && b.get(i + 1) == Some(&'/')) {
+                out.push(b[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if c == ':' && b.get(i + 1).is_some_and(|n| n.is_ascii_alphabetic() || *n == '_') {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == '_' || b[j] == '$') {
+                j += 1;
+            }
+            names.push(b[i + 1..j].iter().collect::<String>().to_ascii_uppercase());
+            out.push('?');
+            i = j;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    Some((out, names))
 }
 
 /// Run `run` inside an AUTONOMOUS TRANSACTION: its own id, its own
@@ -158982,6 +159345,9 @@ fn after_auth(
                         continue;
                     }
                 }
+                // the outbound attachments' transactions end with this
+                // one (EXECUTE STATEMENT .. ON EXTERNAL, COMMON)
+                ext_end_all(!rollback);
                 // ON TRANSACTION COMMIT / ROLLBACK, fired INSIDE the
                 // transaction that is ending - which is what makes a
                 // rollback trigger's own writes go back with it
@@ -163859,6 +164225,9 @@ fn local_host() -> String {
 /// authenticating `user`/`password`. One thread per connection.
 pub fn serve(addr: &str, user: &str, password: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
+    if let Ok(a) = listener.local_addr() {
+        OWN_PORT.store(a.port(), std::sync::atomic::Ordering::Relaxed);
+    }
     let _ = SERVER_USER.set(user.to_string());
     eprintln!("fire-crab server listening on {} (user {})", addr, user);
     for conn in listener.incoming() {
