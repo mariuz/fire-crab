@@ -48,6 +48,22 @@ no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL fail
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
 
+## 2026-12-21 — raw page reads, global mappings, a backup's own attachment (`crates/wire`)
+
+**Converted:**
+- `fb_info_page_contents` (database info item 113): a page's raw bytes, for a holder of READ_RAW_PAGES; otherwise the engine's `isc_info_error` with isc_adm_task_denied.
+- `CREATE | ALTER | CREATE OR ALTER | DROP GLOBAL MAPPING`, read back by SEC$GLOBAL_AUTH_MAPPING. The server process keeps them, as it keeps its users. Only SYSDBA or a security administrator may change one. The engine's two-line failure vectors are kept; a holder of CHANGE_MAPPING_RULES in the database alone is refused.
+- `CREATE OR ALTER MAPPING` for a local mapping. A mapping's unquoted names are upper-cased, as the engine keeps them.
+- A service backup attaches as its user and the service attach's role, as gbak does: the database's ON CONNECT and ON DISCONNECT run (unless isc_spb_bkp_no_triggers is set), and MON$ATTACHMENTS lists the attachment while they do.
+
+**Fixed:**
+- `gbak -se` sends its database in the command line, not the start SPB. A non-administrator's backup was refused with USE_GBAK_UTILITY missing, because the privilege check found no database to ask.
+- RDB$ROLE_IN_USE read a DEFAULT role as not in use inside ON CONNECT, which runs before any statement primed the session's roles.
+
+**QA:**
+- `qa/upstream-qa.sh` sends a tool's `-se localhost:service_mgr` (25 tests) to the server under test; it went to the engine on the default port.
+- `qa/svc-stats.sh` drops the engine's isc_info_svc_timeout marker, which ended its answer once in CI.
+
 ## v0.5.21 — 2026-12-21
 
 The services' system privileges, GRANTED BY, GRANT .. ON SCHEMA, ALTER EXTERNAL CONNECTIONS POOL,
