@@ -4,6 +4,8 @@
 # columns they stand for; a derived table written straight after FROM or JOIN
 # (`FROM(SELECT ..)W`); and `<value> [NOT] IN UNLIST(..)`, whose items take the
 # value's type - its conversion and truncation errors included.
+# And UNLIST WITHOUT AN ALIAS, which the engine does not read as a table at
+# all: -204 Procedure unknown "UNLIST" at the word, whatever its arguments.
 #
 #   qa/serve-real-unlistform.sh [port]
 #
@@ -61,6 +63,17 @@ tl53-i7|create table e(n int)^ commit^ insert into e values(2)^ select n from e 
 tl53-i8|create table e(n int)^ commit^ insert into e values(2)^ select n from e where n in unlist('2,3' returning int)^
 tl53-i9|create table e(n int)^ commit^ insert into e values(null)^ insert into e values(1)^ select count(*) from e where n not in unlist('2,3')^
 tl53-i10|create table e(n numeric(5,2))^ commit^ insert into e values(2.5)^ select n from e where n in unlist('2.50,3')^
+nv1|select * from unlist('a;b', ';');
+nv3|select * from unlist(cast('a;b' as varchar(10)), ';');
+nv8|select * from unlist(upper('a;b'), ';');
+nv9|select * from unlist('a;b', ';' || '');
+nv10|select * from unlist((select 'a;b' from rdb$database), ';');
+nv13|select * from rdb$database, unlist('a;b', ';');
+nv14|select * from rdb$database r join unlist('a;b', ';') on 1=1;
+nv15|select * from unlist('a;b', ';') where 1=1;
+nv16|select * from unlist('a;b', ';') u where 1=1;
+nv17|select * from unlist('a;b', ';') "u";
+nv18|select x from unlist('1,2' returning int) as t(x) order by 1;
 CASES
 # four at a time; the server is a background job too, so each case's job is
 # waited for by its own id

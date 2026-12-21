@@ -36,6 +36,13 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — UNLIST without an alias (`qa/serve-real-unlistform.sh`)
+
+- `SELECT * FROM UNLIST('a;b', ';')` with no alias (Fixed): the engine does not read the call as a table at all - it
+  answers -204 Procedure unknown "UNLIST", at the word, whatever the arguments (measured on 2182: a literal, a CAST,
+  a function, a subquery, a concatenation; after FROM, a comma or JOIN). This server answered its rows. Eleven
+  cases added to the gate, 42 in all.
+
 ## 2026-12-21 — the plan line of an aggregate over one table
 
 - `SET PLAN ON` over an aggregate of one table (Converted): `SELECT COUNT(*) ..`, `SUM`, `AVG`, `COUNT(DISTINCT ..)`

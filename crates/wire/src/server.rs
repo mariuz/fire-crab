@@ -74785,6 +74785,45 @@ fn rewrite_generate_series(sql: &str, db: &Option<Database>) -> Option<Result<(S
     Some(Ok((rw, Some(name))))
 }
 
+/// The engine's refusal of an `UNLIST(..)` in a FROM (after FROM, a comma
+/// or JOIN) that no alias follows - see the caller.
+fn unaliased_unlist(sql: &str) -> Option<EvalErr> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let b = sql.as_bytes();
+    let mut from = 0;
+    while let Some(k) = find_word(&up, "UNLIST", from) {
+        from = k + 1;
+        let mut o = k + "UNLIST".len();
+        while o < b.len() && b[o].is_ascii_whitespace() {
+            o += 1;
+        }
+        if b.get(o) != Some(&b'(') {
+            continue;
+        }
+        let before = up[..k].trim_end();
+        if !(before.ends_with("FROM") || before.ends_with(',') || before.ends_with("JOIN")) {
+            continue;
+        }
+        let close = matching_paren(b, o)?;
+        let rest = up[close + 1..].trim_start();
+        let aliased = match rest.as_bytes().first() {
+            None | Some(b';' | b',' | b')') => false,
+            Some(b'"') => true,
+            Some(c) if c.is_ascii_alphabetic() => {
+                let word: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+                word == "AS" || RESERVED_WORDS.binary_search(&word.as_str()).is_err()
+            }
+            _ => true,
+        };
+        if aliased {
+            continue;
+        }
+        let (line, col) = text_line_col(sql, &sql[k..])?;
+        return Some(EvalErr::ProcUnknown { name: "\"UNLIST\"".to_string(), line, col });
+    }
+    None
+}
+
 /// `UNLIST(<text> [, <separator>] [RETURNING <type>]) [AS] <alias>
 /// [(<column>)]` in a FROM: Firebird 6's table-valued function, one row
 /// per item of the text split at the separator. Measured on 2182:
@@ -75147,6 +75186,13 @@ fn plan_query_inner_at_body(
             eprintln!("[srv] plan: grouped star expanded {:?}", rw);
         }
         return plan_query_inner_at_body(&rw, db, params, in_view, base);
+    }
+    // UNLIST WITHOUT AN ALIAS is no table function to the engine: it reads
+    // the call as a procedure's and answers -204 Procedure unknown "UNLIST"
+    // at the word (measured on 2182, `SELECT * FROM UNLIST('a;b', ';')`,
+    // with any arguments) - where this server answered its rows
+    if let Some(e) = unaliased_unlist(sql) {
+        return Some(Plan::RefusedEval(e));
     }
     let series = match rewrite_generate_series(sql, db) {
         Some(Err(e)) => return Some(Plan::RefusedEval(e)),
