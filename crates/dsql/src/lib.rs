@@ -8153,6 +8153,21 @@ fn emit_derived_inner_stream(
     // SYSTEM (measured: `"Q" "SYSTEM"."RDB$DATABASE"`)
     let system = is_system_relation(name);
     match outer {
+        // alias-less with an alias inside: the inner alias alone, quoted
+        // (measured on a view: `(SELECT A FROM T TT)` is relation2 T `"TT"`)
+        None if inner_alias.is_some() => {
+            let ia = inner_alias.unwrap_or_default();
+            if system {
+                emit_relation3(out, name);
+            } else {
+                out.push(blr::RELATION2);
+                out.push(name.len() as u8);
+                out.extend_from_slice(name.as_bytes());
+            }
+            let text = format!("\"{ia}\"");
+            out.push(text.len() as u8);
+            out.extend_from_slice(text.as_bytes());
+        }
         // alias-less: a plain blr_relation inside (measured)
         None if system => {
             emit_relation3(out, name);
@@ -8595,7 +8610,6 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
         || fs.cursor.is_some()
         || fs.lock
         || fs.recurse.is_some()
-        || fs.stream.derived.is_some()
         || fs.col_vals.len() != ncols
     {
         return None;
@@ -8725,9 +8739,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
     }
     // the streams, exactly as the view's RSE numbers them
     let first = p.stream_item()?;
-    if first.derived.is_some() && first.alias.is_none() {
-        return None; // an alias-less derived table in a VIEW: unmeasured
-    }
+    // an alias-less derived table: its tables named for themselves (measured)
     p.streams.push(first);
     if matches!(p.t.get(p.i), Some(Tok::Comma)) {
         while matches!(p.t.get(p.i), Some(Tok::Comma)) {
@@ -8930,7 +8942,9 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
     // EXCEPT under DISTINCT, which projects it; capture plain columns
     // when the list has them
     let distinct = p.kw("DISTINCT");
+    let list_from = p.i;
     let sel_cols = p.select_list()?;
+    let list_to = p.i;
     if distinct && sel_cols.as_ref().map_or(true, |c| c.is_empty()) {
         return None; // DISTINCT needs a concrete column list
     }
@@ -8940,8 +8954,15 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
     // join to its LEFT, so the chain nests left (probed: the second
     // join's node contains the first as its first stream slot)
     let first = p.stream_item()?;
-    if first.derived.is_some() && first.alias.is_none() {
-        return None; // an alias-less derived table in a VIEW: unmeasured
+    // an alias-less derived table: its tables named for themselves
+    // (measured) - and NO name of its own, so a qualified column in the
+    // list names nothing (the engine's -206; the list leaves no trace in
+    // the BLR, so it is checked here)
+    if first.derived.is_some()
+        && first.alias.is_none()
+        && (list_from..list_to).any(|k| matches!(p.t.get(k), Some(Tok::Dot)))
+    {
+        return None;
     }
     p.streams.push(first);
     // each chained join: (join-type byte - 0 for INNER, which emits NO
@@ -26074,13 +26095,18 @@ mod tests {
             // pinned byte-identical in qa/dsql-view-blr.sh)
             "SELECT DISTINCT * FROM T",
             "SELECT DISTINCT UPPER(S) FROM T",
-            // derived tables need an alias; derived union branches
-            // are unprobed
-            "SELECT X.ID FROM (SELECT ID FROM T)",
+            // derived union branches are unprobed
             "SELECT A FROM T UNION SELECT X.ID FROM (SELECT ID FROM T) X",
         ] {
             assert!(compile_view_select(sql).is_none(), "{sql} was compiled");
         }
+        // an alias-less derived table nests a plain blr_relation, its table
+        // named for itself (measured off RDB$VIEW_BLR on 2182,
+        // qa/serve-real-derivedview.sh n2)
+        assert_eq!(
+            compile_view_select("SELECT ID FROM (SELECT ID FROM T)").as_deref(),
+            Some(&[0x05, 0x43, 1, 0x43, 1, 0x4A, 1, b'T', 1, 0xFF, 0xFF, 0x4C][..])
+        );
         // ORDER BY is the view rse's blr_sort, after the boolean (measured
         // off RDB$VIEW_BLR on 2182, qa/serve-real-viewsort.sh)
         let o = compile_view_select("SELECT ID FROM T ORDER BY ID").expect("ORDER BY");

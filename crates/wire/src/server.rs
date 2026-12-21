@@ -36793,13 +36793,16 @@ fn plan_create_derived_view(
             for r in std::iter::once(&first).chain(joins.iter().map(|j| &j.1)) {
                 let bound = match &r.alias {
                     Some(a) => a.clone(),
+                    // a lone derived table without an alias: its columns
+                    // unqualified (an empty qualifier)
+                    None if r.table.starts_with('(') && joins.is_empty() => String::new(),
                     None if r.table.starts_with('(') => {
-                        tr("a derived table without an alias");
+                        tr("a derived table without an alias beside another item");
                         return None;
                     }
                     None => r.table.clone(),
                 };
-                qs.push(render_canon_ref(&bound));
+                qs.push(if bound.is_empty() { bound } else { render_canon_ref(&bound) });
             }
             qs
         } else if let Some(q) = it.strip_suffix(".*") {
@@ -36810,21 +36813,36 @@ fn plan_create_derived_view(
         };
         for qual in quals {
             let mut ps: Vec<Option<Descriptor>> = Vec::new();
-            let Some(plan) = plan_query_inner(&format!("SELECT {qual}.* FROM {table_s}"), db, &mut ps) else { tr("the star's columns"); return None };
+            let star = if qual.is_empty() { "*".to_string() } else { format!("{qual}.*") };
+            let Some(plan) = plan_query_inner(&format!("SELECT {star} FROM {table_s}"), db, &mut ps) else { tr("the star's columns"); return None };
             for c in output_cols_of(&plan) {
-                written.push(format!("{qual}.{}", render_canon_ref(&c.name)));
+                written.push(if qual.is_empty() {
+                    render_canon_ref(&c.name)
+                } else {
+                    format!("{qual}.{}", render_canon_ref(&c.name))
+                });
             }
         }
     }
     let at = proj.as_ptr() as usize - compiled.as_ptr() as usize;
     let written = format!("{}{}{}", &compiled[..at], written.join(", "), &compiled[at + proj.len()..]);
-    let Some(blr) = fire_crab_dsql::compile_view_select(&compiled) else {
-        tr("the BLR of a derived table (outside the dsql crate's surface)");
-        return None;
-    };
-    let Some(col_blrs) = fire_crab_dsql::compile_view_columns(&written) else {
-        tr("the column BLR over a derived table");
-        return None;
+    // an aggregate over the derived table: the aggregate's rse with the
+    // derived stream inside, every column read off its map (measured:
+    // `SELECT MAX(I) M FROM (SELECT A I FROM T)` is the plain aggregate view
+    // with the nested rse as its stream)
+    let (blr, col_blrs) = match fire_crab_dsql::compile_view_aggregate(&written, out_cols.len()) {
+        Some((blr, cols)) => (blr, cols.into_iter().map(Some).collect::<Vec<_>>()),
+        None => {
+            let Some(blr) = fire_crab_dsql::compile_view_select(&compiled) else {
+                tr("the BLR of a derived table (outside the dsql crate's surface)");
+                return None;
+            };
+            let Some(col_blrs) = fire_crab_dsql::compile_view_columns(&written) else {
+                tr("the column BLR over a derived table");
+                return None;
+            };
+            (blr, col_blrs)
+        }
     };
     if col_blrs.len() != out_cols.len() {
         tr("the select-list item count over a derived table");

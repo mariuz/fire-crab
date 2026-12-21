@@ -6,8 +6,11 @@
 # inside takes a context no row records), RDB$RELATION_FIELDS and RDB$FIELDS
 # (every column a derived table yields is an expression column with computed
 # BLR; a stored table's column beside it keeps its base field), and the rows
-# the view answers - a bare `*` written out item by item. Boundary: a derived
-# table inside a derived table.
+# the view answers - a bare `*` written out item by item, a derived table
+# without an alias (its tables named for themselves: "PUBLIC"."T", or the
+# inner alias alone), an aggregate over a derived table (the aggregate's rse
+# with the derived stream inside). Boundary: a derived table inside a derived
+# table.
 #
 #   qa/serve-real-derivedview.sh [port]
 #
@@ -59,6 +62,17 @@ s2|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); com
 s3|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select a from t) x join u uu on x.a = uu.c; commit;
 s4|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select x.*, u.c from (select a, b from t) x join u on x.a = u.c; commit;
 s5|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select a from t) x left join (select c, b from u) y on x.a = y.c; commit;
+n1|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select a from t); commit;
+n2|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select a from (select a from t); commit;
+n3|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select max(i) as m from (select a as i from t); commit;
+n4|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select a from (select a from t tt); commit;
+n5|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select 1 as a from rdb$database); commit;
+n6|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select a + 1 as a1 from (select a from t); commit;
+g1|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into t values(2,'z'); insert into u values(2,'q'); commit; create view v as select max(x.i) as m from (select a as i from t) x; commit;
+g2|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into t values(2,'z'); insert into u values(2,'q'); commit; create view v as select x.a, count(*) as n from (select a from t) x group by x.a; commit;
+g3|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into t values(2,'z'); insert into u values(2,'q'); commit; create view v as select a, count(*) as n, min(b) as mb from (select a, b from t where a > 0) group by a having count(*) > 1; commit;
+g4|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into t values(2,'z'); insert into u values(2,'q'); commit; create view v as select count(*) as n from (select a + 1 as a1 from t tt) x; commit;
+g5|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into t values(2,'z'); insert into u values(2,'q'); commit; create view v as select sum(a) + 1 as s from (select a from t) x where x.a > 1; commit;
 CASES
 n=0; jobs=()
 while IFS='|' read -r name sql; do
