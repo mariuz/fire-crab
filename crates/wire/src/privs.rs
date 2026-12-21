@@ -44,6 +44,7 @@ const ACCESS_SHUTDOWN_DATABASE: u32 = 8;
 const USE_GFIX_UTILITY: u32 = 13;
 pub(super) const IGNORE_DB_TRIGGERS: u32 = 14;
 pub(super) const USE_GRANTED_BY_CLAUSE: u32 = 20;
+const MODIFY_EXT_CONN_POOL: u32 = 25;
 const DROP_DATABASE: u32 = 10;
 const SELECT_ANY_OBJECT: u32 = 16;
 const ACCESS_ANY_OBJECT: u32 = 17;
@@ -2103,6 +2104,16 @@ impl Ddl<'_> {
         }
         let at = self.after_if(k);
         match word.as_str() {
+            // the server's pool: a system privilege of its own (measured:
+            // *System privilege MODIFY_EXT_CONN_POOL is missing*)
+            // (EXTERNAL is passed over above, as a modifier)
+            "CONNECTIONS" if first == "ALTER" && self.w(k) == "POOL" => {
+                return if self.user.holds(MODIFY_EXT_CONN_POOL) {
+                    Ok(())
+                } else {
+                    Err(vec![StatusItem::Gds(335545112), StatusItem::Str("MODIFY_EXT_CONN_POOL".into())])
+                };
+            }
             "MAPPING" if !self.user.holds(CHANGE_MAPPING_RULES) => {
                 return Err(vec![
                     StatusItem::Gds(335544788),

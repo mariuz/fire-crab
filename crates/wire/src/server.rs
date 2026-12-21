@@ -12362,6 +12362,11 @@ enum Plan {
     /// `ALTER ROLE <name> SET SYSTEM PRIVILEGES TO <p>, ..` (Some) /
     /// `.. DROP SYSTEM PRIVILEGES` (None)
     AlterRolePrivs { name: String, privs: Option<Vec<String>> },
+    /// `ALTER EXTERNAL CONNECTIONS POOL SET SIZE n | SET LIFETIME n
+    /// {SECOND | MINUTE | HOUR} | CLEAR {ALL | OLDEST}`: the server's own
+    /// settings, set at once - a ROLLBACK keeps them (measured). The
+    /// lifetime in seconds; both None for a CLEAR (no pool to clear)
+    ExtPool { size: Option<u32>, lifetime: Option<u32> },
     /// a GRANT or REVOKE with `GRANTED BY <user>` / `AS <user>`: the inner
     /// statement, its RDB$GRANTOR (and the grantor a REVOKE matches) the
     /// user named. Whether the session may name one is asked before
@@ -38241,6 +38246,38 @@ fn plan_granted_by(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     Some((Plan::GrantedBy { grantor, inner: Box::new(inner) }, d))
 }
 
+/// The external connections pool's settings: the PROCESS's, as the
+/// engine's ConnectionsPool is (firebird.conf's defaults: 0 and 7200 s).
+static EXT_POOL_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static EXT_POOL_LIFETIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(7200);
+
+/// [Plan::ExtPool]. A value is an unsigned short as the engine's grammar
+/// reads it (a larger one, a sign or a missing unit is its syntax error).
+fn plan_ext_pool(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
+    let toks = user_ddl_tokens(sql)?;
+    let up: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    let w: Vec<&str> = up.iter().map(String::as_str).collect();
+    if w.len() < 6 || w[..4] != ["ALTER", "EXTERNAL", "CONNECTIONS", "POOL"] {
+        return None;
+    }
+    let num = |s: &str| s.parse::<u16>().ok().map(u32::from);
+    let plan = match &w[4..] {
+        ["SET", "SIZE", n] => Plan::ExtPool { size: Some(num(n)?), lifetime: None },
+        ["SET", "LIFETIME", n, unit] => {
+            let k = match *unit {
+                "SECOND" => 1,
+                "MINUTE" => 60,
+                "HOUR" => 3600,
+                _ => return None,
+            };
+            Plan::ExtPool { size: None, lifetime: Some(num(n)? * k) }
+        }
+        ["CLEAR", "ALL" | "OLDEST"] => Plan::ExtPool { size: None, lifetime: None },
+        _ => return None,
+    };
+    Some((plan, Vec::new()))
+}
+
 fn plan_create_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let toks: Vec<&str> = s.split_whitespace().collect();
@@ -50080,6 +50117,30 @@ fn execute_dml_collecting_inner(
     ctx: &SessionCtx,
     mut affected: Option<&mut Affected>,
 ) -> Result<(i32, i32, i32), ExecErr> {
+    if let Plan::ExtPool { size, lifetime } = plan {
+        // the engine's ConnectionsPool::setMaxCount / setLifeTime checks,
+        // their text under isc_random
+        let wrong = |what: &str, v: u32, lo: u32, hi: u32| {
+            ExecErr::Eval(EvalErr::Status(vec![
+                StatusItem::Gds(GDS_NO_META_UPDATE),
+                StatusItem::Gds(335544382),
+                StatusItem::Str(format!("Wrong value for {what} ({v}). Allowed values are between {lo} and {hi}.")),
+            ]))
+        };
+        if let Some(n) = size {
+            if *n > 1000 {
+                return Err(wrong("connections pool size", *n, 0, 1000));
+            }
+            EXT_POOL_SIZE.store(*n, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(n) = lifetime {
+            if !(1..=86400).contains(n) {
+                return Err(wrong("pooled connection lifetime", *n, 1, 86400));
+            }
+            EXT_POOL_LIFETIME.store(*n, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Ok((0, 0, 0));
+    }
     if let Plan::GrantedBy { grantor, inner } = plan {
         let before = fire_crab_ods::ddl::current_effective_user();
         fire_crab_ods::ddl::set_effective_user(grantor);
@@ -90484,7 +90545,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. } | Plan::ExtPool { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -90617,7 +90678,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. } | Plan::ExtPool { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -95267,7 +95328,7 @@ fn emit_rows_inner(
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. } | Plan::ExtPool { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -121538,10 +121599,13 @@ impl Expr {
                                     .collect();
                                     Value::Text(if names.is_empty() { "None".into() } else { names.join(",") })
                                 }
-                                "EXT_CONN_POOL_SIZE"
-                                | "EXT_CONN_POOL_IDLE_COUNT"
-                                | "EXT_CONN_POOL_ACTIVE_COUNT" => Value::Text("0".into()),
-                                "EXT_CONN_POOL_LIFETIME" => Value::Text("7200".into()),
+                                "EXT_CONN_POOL_SIZE" => {
+                                    Value::Text(EXT_POOL_SIZE.load(std::sync::atomic::Ordering::Relaxed).to_string())
+                                }
+                                "EXT_CONN_POOL_IDLE_COUNT" | "EXT_CONN_POOL_ACTIVE_COUNT" => Value::Text("0".into()),
+                                "EXT_CONN_POOL_LIFETIME" => {
+                                    Value::Text(EXT_POOL_LIFETIME.load(std::sync::atomic::Ordering::Relaxed).to_string())
+                                }
                                 // the session zone's own text - a region's
                                 // name, an offset `+05:00`, `UTC` (measured;
                                 // this key RAISED not-found here, a wrong
@@ -136555,6 +136619,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                     .or_else(|| plan_create_or_alter_exception(text))
                     .or_else(|| plan_create_role(text))
                     .or_else(|| plan_alter_charset(text))
+                    .or_else(|| plan_ext_pool(text))
                     .or_else(|| plan_user_ddl(text))
                     .or_else(|| plan_alter_database(text))
                     .or_else(|| plan_drop_role(text))
@@ -155562,6 +155627,7 @@ fn after_auth(
                         .or_else(|| plan_create_or_alter_exception(&stmt_sql))
                         .or_else(|| plan_create_role(&stmt_sql))
                         .or_else(|| plan_alter_charset(&stmt_sql))
+                        .or_else(|| plan_ext_pool(&stmt_sql))
                         .or_else(|| plan_user_ddl(&stmt_sql))
                         .or_else(|| plan_alter_database(&stmt_sql))
                         .or_else(|| plan_drop_role(&stmt_sql))
@@ -156280,6 +156346,7 @@ fn after_auth(
                         | Plan::RevokeAll { .. }
                         | Plan::GrantDdl { .. }
                         | Plan::GrantedBy { .. }
+                        | Plan::ExtPool { .. }
                         | Plan::GrantProcedure { .. }
                         | Plan::GrantUsage { .. }
                         | Plan::AlterTableAdd { .. }
