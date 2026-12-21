@@ -11715,6 +11715,7 @@ pub fn insert_system_row(
                     SysValue::Int(n) => SysVal::I(*n),
                     SysValue::Double(d) => SysVal::F(*d),
                     SysValue::Blob(b) => SysVal::B(*b),
+                    SysValue::Bytes(b) => SysVal::O(b),
                     SysValue::Null => SysVal::Null,
                 },
             )
@@ -11758,6 +11759,7 @@ pub fn patch_system_row(
                     SysValue::Int(n) => SysVal::I(*n),
                     SysValue::Double(d) => SysVal::F(*d),
                     SysValue::Blob(b) => SysVal::B(*b),
+                    SysValue::Bytes(b) => SysVal::O(b),
                     SysValue::Null => SysVal::Null,
                 },
             )
@@ -11778,6 +11780,8 @@ pub enum SysValue<'a> {
     /// a blob column: the 8 on-disk bid bytes of a blob ALREADY
     /// materialised in the target relation
     Blob([u8; 8]),
+    /// a BINARY / OCTETS column's raw bytes (a role's system privileges)
+    Bytes(&'a [u8]),
     Null,
 }
 

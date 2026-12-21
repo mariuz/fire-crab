@@ -2170,7 +2170,7 @@ fn ddl_dup_codes(plan: &Plan) -> Option<(i32, i32, String)> {
         Plan::CreateTrigger { def, .. } => Some((336397270, 336068918, q(&def.name))),
         Plan::CreateIndex { name, .. } => Some((336397316, 336068859, q(name))),
         Plan::CreateDomain { col, .. } => Some((336397277, 336068919, q(&col.name))),
-        Plan::CreateRole { name } => Some((336397310, 336068802, name.trim().trim_matches('"').to_ascii_uppercase())),
+        Plan::CreateRole { name, .. } => Some((336397310, 336068802, name.trim().trim_matches('"').to_ascii_uppercase())),
         _ => None,
     }
 }
@@ -2489,6 +2489,29 @@ fn respond_ddl_meta(
             .int(335544509)
             .int(2)
             .bytes(format!("\"PUBLIC\".\"{}\"", n).as_bytes())
+            .int(0);
+        w.send(s, enc)?;
+        return Ok(true);
+    }
+    // CREATE / ALTER ROLE naming no privilege: *<VERB> ROLE @1 failed*,
+    // *System privilege @1 does not exist* (measured, SQLSTATE 0A000)
+    if let (Plan::CreateRole { name, .. } | Plan::AlterRolePrivs { name, .. }, Some(p)) =
+        (plan, err_text.strip_prefix("System privilege ").and_then(|r| r.strip_suffix(" does not exist")))
+    {
+        let verb = if matches!(plan, Plan::CreateRole { .. }) { 336397310 } else { 336397311 };
+        let name = name.trim().trim_matches('"').to_ascii_uppercase();
+        let mut w = W::default();
+        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+        w.int(1)
+            .int(GDS_NO_META_UPDATE)
+            .int(1)
+            .int(verb)
+            .int(2)
+            .bytes(name.as_bytes())
+            .int(1)
+            .int(335545111)
+            .int(2)
+            .bytes(p.as_bytes())
             .int(0);
         w.send(s, enc)?;
         return Ok(true);
@@ -12202,7 +12225,11 @@ enum Plan {
     DropException { name: String },
     /// `CREATE ROLE <name>`: a RDB$ROLES row and its security class, no
     /// number and no privileges
-    CreateRole { name: String },
+    /// `CREATE ROLE <name> [SET SYSTEM PRIVILEGES TO <p>, ..]`
+    CreateRole { name: String, privs: Vec<String> },
+    /// `ALTER ROLE <name> SET SYSTEM PRIVILEGES TO <p>, ..` (Some) /
+    /// `.. DROP SYSTEM PRIVILEGES` (None)
+    AlterRolePrivs { name: String, privs: Option<Vec<String>> },
     /// `CREATE / ALTER / RECREATE / DROP USER` - the security store's
     /// statements ([apply_user_ddl]); nothing of the database is written
     UserDdl { ddl: Box<UserDdl> },
@@ -22100,6 +22127,7 @@ const DDL_CREATE_DOMAIN: u32 = 22;
 const DDL_ALTER_DOMAIN: u32 = 23;
 const DDL_DROP_DOMAIN: u32 = 24;
 const DDL_CREATE_ROLE: u32 = 25;
+const DDL_ALTER_ROLE: u32 = 26;
 const DDL_DROP_ROLE: u32 = 27;
 const DDL_CREATE_INDEX: u32 = 28;
 const DDL_ALTER_INDEX: u32 = 29;
@@ -22178,7 +22206,8 @@ fn ddl_event_of(plan: &Plan) -> Option<(u32, String, &'static str)> {
         P::DropIndex { name } => (DDL_DROP_INDEX, name.clone(), "DROP INDEX"),
         P::CreateSequence { name, .. } => (DDL_CREATE_SEQUENCE, name.clone(), "CREATE SEQUENCE"),
         P::DropSequence { name } => (DDL_DROP_SEQUENCE, name.clone(), "DROP SEQUENCE"),
-        P::CreateRole { name } => (DDL_CREATE_ROLE, name.clone(), "CREATE ROLE"),
+        P::CreateRole { name, .. } => (DDL_CREATE_ROLE, name.clone(), "CREATE ROLE"),
+        P::AlterRolePrivs { name, .. } => (DDL_ALTER_ROLE, name.clone(), "ALTER ROLE"),
         P::DropRole { name } => (DDL_DROP_ROLE, name.clone(), "DROP ROLE"),
         P::CreateCollation { name, .. } => {
             (DDL_CREATE_COLLATION, name.clone(), "CREATE COLLATION")
@@ -37970,19 +37999,63 @@ fn sec_attribute_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Optio
     Some(rows)
 }
 
-/// Parse `CREATE ROLE <name>`. Not `CREATE ROLE <name> SET SYSTEM
-/// PRIVILEGES ...` (that would set a non-empty bitmask this writer does
-/// not model) - a trailing clause makes it fall back.
+/// Parse `CREATE ROLE <name> [SET SYSTEM PRIVILEGES TO <p>, ..]`,
+/// `ALTER ROLE <name> SET SYSTEM PRIVILEGES TO <p>, ..` and `ALTER ROLE
+/// <name> DROP SYSTEM PRIVILEGES`. The names are checked when the
+/// statement runs, as the engine does (`ALTER ROLE R failed / System
+/// privilege X does not exist`).
 fn plan_create_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let toks: Vec<&str> = s.split_whitespace().collect();
-    if toks.len() != 3
-        || !toks[0].eq_ignore_ascii_case("CREATE")
-        || !toks[1].eq_ignore_ascii_case("ROLE")
-    {
+    if toks.len() < 3 || !toks[1].eq_ignore_ascii_case("ROLE") {
         return None;
     }
-    Some((Plan::CreateRole { name: unquote_ident(toks[2])? }, Vec::new()))
+    let create = toks[0].eq_ignore_ascii_case("CREATE");
+    if !create && !toks[0].eq_ignore_ascii_case("ALTER") {
+        return None;
+    }
+    let name = unquote_ident(toks[2])?;
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| t.eq_ignore_ascii_case(w));
+    if toks.len() == 3 {
+        return create.then_some((Plan::CreateRole { name, privs: Vec::new() }, Vec::new()));
+    }
+    if !create && toks.len() == 6 && kw(3, "DROP") && kw(4, "SYSTEM") && kw(5, "PRIVILEGES") {
+        return Some((Plan::AlterRolePrivs { name, privs: None }, Vec::new()));
+    }
+    if !(kw(3, "SET") && kw(4, "SYSTEM") && kw(5, "PRIVILEGES") && kw(6, "TO")) || toks.len() < 8 {
+        return None;
+    }
+    let rest = toks[7..].join(" ");
+    let mut privs = Vec::new();
+    for p in rest.split(',') {
+        let p = p.trim();
+        if p.is_empty() || !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        privs.push(p.to_ascii_uppercase());
+    }
+    Some((
+        if create { Plan::CreateRole { name, privs } } else { Plan::AlterRolePrivs { name, privs: Some(privs) } },
+        Vec::new(),
+    ))
+}
+
+/// A role's system privileges as RDB$ROLES keeps them: eight bytes, the
+/// privilege numbered n (RDB$TYPES, RDB$SYSTEM_PRIVILEGES) bit n % 8 of
+/// byte n / 8 (measured: TRACE_ANY_ATTACHMENT, MONITOR_ANY_ATTACHMENT =
+/// `C000000000000000`; USE_GSTAT_UTILITY = `0010000000000000`). Err: the
+/// first name that is no privilege.
+fn system_privilege_mask(privs: &[String]) -> Result<[u8; 8], String> {
+    let mut m = [0u8; 8];
+    for p in privs {
+        let id = fire_crab_ods::catalog_remaining::SYS_TYPES
+            .iter()
+            .find(|(f, _, n)| *f == "RDB$SYSTEM_PRIVILEGES" && n.eq_ignore_ascii_case(p))
+            .map(|(_, id, _)| *id as usize)
+            .ok_or_else(|| format!("System privilege {p} does not exist"))?;
+        m[id / 8] |= 1 << (id % 8);
+    }
+    Ok(m)
 }
 
 /// Parse `ALTER DATABASE BEGIN BACKUP` / `ALTER DATABASE END BACKUP`,
@@ -50361,8 +50434,32 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::drop_exception(&mut work, db.page_size, name)?;
             (0, 0, 0)
         }
-        Plan::CreateRole { name } => {
-            fire_crab_ods::ddl::create_role(&mut work, db.page_size, name, &[])?;
+        Plan::CreateRole { name, privs } => {
+            let mask = if privs.is_empty() { Vec::new() } else { system_privilege_mask(privs)?.to_vec() };
+            fire_crab_ods::ddl::create_role(&mut work, db.page_size, name, &mask)?;
+            (0, 0, 0)
+        }
+        Plan::AlterRolePrivs { name, privs } => {
+            let mask = match privs {
+                Some(p) => system_privilege_mask(p)?,
+                None => [0u8; 8],
+            };
+            let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, "RDB$ROLES")
+                .ok_or("no RDB$ROLES in the database")?;
+            let fid = relation_columns(&db.bytes(), db.page_size, "RDB$ROLES")
+                .iter()
+                .find(|c| c.name == "RDB$ROLE_NAME")
+                .map(|c| c.field_id as usize)
+                .ok_or("no RDB$ROLE_NAME")?;
+            let want = name.trim().trim_matches('"').to_ascii_uppercase();
+            fire_crab_ods::ddl::patch_system_row(
+                &mut work,
+                db.page_size,
+                "RDB$ROLES",
+                rel,
+                move |v| matches!(v.get(fid), Some(Value::Text(n)) if n.trim_end() == want),
+                &[("RDB$SYSTEM_PRIVILEGES", fire_crab_ods::ddl::SysValue::Bytes(&mask))],
+            )?;
             (0, 0, 0)
         }
         Plan::UserDdl { ddl } => {
@@ -89962,7 +90059,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
-        | Plan::CreateRole { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
+        | Plan::CreateRole { .. } | Plan::AlterRolePrivs { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
@@ -90095,7 +90192,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
-        | Plan::CreateRole { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
+        | Plan::CreateRole { .. } | Plan::AlterRolePrivs { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
@@ -94740,7 +94837,7 @@ fn emit_rows_inner(
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
-        | Plan::CreateRole { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
+        | Plan::CreateRole { .. } | Plan::AlterRolePrivs { .. } | Plan::DropRole { .. } | Plan::UserDdl { .. }
         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
         | Plan::CreateDomain { .. } | Plan::DropDomain { .. }
         | Plan::AlterDomainDefault { .. } | Plan::AlterDomainRename { .. }
@@ -155666,6 +155763,7 @@ fn after_auth(
                         | Plan::CreateOrAlterException { .. }
                         | Plan::DropException { .. }
                         | Plan::CreateRole { .. }
+                        | Plan::AlterRolePrivs { .. }
                         | Plan::UserDdl { .. }
                         | Plan::DropRole { .. }
                         | Plan::AlterDatabaseBackup { .. } | Plan::AlterDatabaseCharset { .. } | Plan::AlterDatabaseLinger { .. }
@@ -176613,11 +176711,11 @@ mod tests {
     #[test]
     fn parses_create_drop_role() {
         match plan_create_role("CREATE ROLE MANAGER") {
-            Some((Plan::CreateRole { name }, _)) => assert_eq!(name, "MANAGER"),
+            Some((Plan::CreateRole { name, .. }, _)) => assert_eq!(name, "MANAGER"),
             other => panic!("expected CreateRole, got {:?}", other.is_some()),
         }
         match plan_create_role("create role \"MixedCase\";") {
-            Some((Plan::CreateRole { name }, _)) => assert_eq!(name, "MixedCase"),
+            Some((Plan::CreateRole { name, .. }, _)) => assert_eq!(name, "MixedCase"),
             other => panic!("expected CreateRole, got {:?}", other.is_some()),
         }
         match plan_drop_role("DROP ROLE MANAGER") {
@@ -176625,7 +176723,13 @@ mod tests {
             other => panic!("expected DropRole, got {:?}", other.is_some()),
         }
         // a form this writer does not model (a system-privileges clause), and non-roles
-        assert!(plan_create_role("CREATE ROLE R SET SYSTEM PRIVILEGES TO X").is_none());
+        assert!(matches!(
+            plan_create_role("CREATE ROLE R SET SYSTEM PRIVILEGES TO trace_any_attachment, X"),
+            Some((Plan::CreateRole { ref name, ref privs }, _)) if name == "R" && privs == &["TRACE_ANY_ATTACHMENT", "X"]
+        ));
+        assert!(matches!(plan_create_role("alter role r drop system privileges"), Some((Plan::AlterRolePrivs { privs: None, .. }, _))));
+        assert_eq!(system_privilege_mask(&["TRACE_ANY_ATTACHMENT".into(), "MONITOR_ANY_ATTACHMENT".into()]), Ok([0xC0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(system_privilege_mask(&["NOPE".into()]), Err("System privilege NOPE does not exist".into()));
         assert!(plan_create_role("CREATE TABLE T (A INT)").is_none());
         assert!(plan_drop_role("DROP TABLE T").is_none());
     }

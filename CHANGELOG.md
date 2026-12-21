@@ -39,6 +39,17 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — a role's system privileges (`crates/wire/src/server.rs`, `crates/ods`)
+
+- `CREATE ROLE <r> SET SYSTEM PRIVILEGES TO <p>, ..`, `ALTER ROLE <r> SET SYSTEM PRIVILEGES TO ..` and
+  `ALTER ROLE <r> DROP SYSTEM PRIVILEGES`, which were refused: RDB$ROLES.RDB$SYSTEM_PRIVILEGES holds the
+  engine's eight bytes (privilege n is bit n % 8 of byte n / 8, numbered as RDB$TYPES numbers them;
+  measured `C000000000000000` for TRACE_ANY_ATTACHMENT and MONITOR_ANY_ATTACHMENT, `0010000000000000`
+  for USE_GSTAT_UTILITY, zeros after a DROP), and an unknown name fails as the engine's does
+  (`ALTER ROLE R1 failed / System privilege NO_SUCH_PRIV does not exist`, 0A000). What the bits
+  ALLOW is not enforced yet. Upstream: test_trace_any_attachment and test_access_shutdown_database pass
+  (2 of the 21 syspriv tests; none did).
+
 ## 2026-12-21 — isql's AUTOTERM probe is not traced (`crates/wire/src/server.rs`)
 
 - A text isql sends with PREPARE_REQUIRE_SEMICOLON that ends before its `;` fails with "Unexpected end of
