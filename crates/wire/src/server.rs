@@ -2563,6 +2563,40 @@ fn respond_ddl_meta(
             return Ok(true);
         }
     }
+    // A VIEW NAMING A COLUMN TWICE (`SELECT A, B, A`, `(X, X)`, `T.A, U.A`)
+    // is the same RDB$INDEX_72 violation, under the view's verb (measured on
+    // 2182: CREATE VIEW "PUBLIC"."V" failed, key value and all)
+    let view_of_plan = match plan {
+        Plan::CreateView { name, fields, .. } => Some((name, fields)),
+        Plan::Recreate(inner) => match inner.as_ref() {
+            Plan::CreateView { name, fields, .. } => Some((name, fields)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let (Some((name, fields)), "duplicate key in unique index", Some((verb, object))) = (view_of_plan, err_text, verb_of(plan)) {
+        let dup = fields.iter().enumerate().find_map(|(i, f)| fields[..i].iter().any(|p| p.name == f.name).then_some(&f.name));
+        if let Some(col) = dup {
+            let key = format!(
+                "(\"RDB$FIELD_NAME\" = '{}', \"RDB$SCHEMA_NAME\" = 'PUBLIC', \"RDB$PACKAGE_NAME\" = NULL, \"RDB$RELATION_NAME\" = '{}')",
+                col.replace('\'', "''"),
+                name.trim_end().replace('\'', "''")
+            );
+            let e = ddl_failed(
+                verb,
+                object,
+                vec![
+                    StatusItem::Gds(GDS_UNIQUE_KEY_VIOLATION),
+                    StatusItem::Str("\"RDB$INDEX_72\"".to_string()),
+                    StatusItem::Str("\"SYSTEM\".\"RDB$RELATION_FIELDS\"".to_string()),
+                    StatusItem::Gds(GDS_IDX_KEY_VALUE),
+                    StatusItem::Str(key),
+                ],
+            );
+            respond_eval_error(s, enc, &e)?;
+            return Ok(true);
+        }
+    }
     if let Plan::DropDomain { name } = plan {
         let used = err_text.strip_prefix("Domain ").and_then(|r| r.split_once(" is used in table ")).and_then(|(d, rest)| {
             let (table, local) = rest.strip_suffix(')')?.split_once(" (local name ")?;
@@ -11911,6 +11945,11 @@ enum Plan {
     /// columns does not match select list", SQLSTATE 07002). Planned so
     /// the refusal fires in the engine's phase; nothing is written.
     CreateViewRefused { name: String, reason: String, verb: i32 },
+    /// A relation DDL the engine refuses when it RUNS with a complete vector
+    /// already known at prepare - today `CREATE OR ALTER VIEW` naming a new
+    /// view's column twice (RDB$INDEX_72 under "CREATE OR ALTER VIEW @1
+    /// failed", measured on 2182). Nothing is written.
+    DdlRefusedAtExec(EvalErr),
     /// A `CREATE TABLE` the engine refuses when it RUNS - the two-phase
     /// rig's measurement: PREPARE succeeds, EXECUTE answers "unsuccessful
     /// metadata update / CREATE TABLE @1 failed / <inner>". One reason
@@ -37275,6 +37314,28 @@ fn plan_create_or_alter_view(sql: &str, db: &Option<Database>) -> Option<(Plan, 
     let Plan::CreateView { name, blr, source, fields, contexts } = create else {
         return None;
     };
+    // a column named twice: the engine's RDB$INDEX_72 violation, under
+    // this statement's own verb whether the view exists or not (measured
+    // on 2182 over a new view)
+    if let Some(col) = fields.iter().enumerate().find_map(|(i, f)| fields[..i].iter().any(|p| p.name == f.name).then_some(&f.name)) {
+        let key = format!(
+            "(\"RDB$FIELD_NAME\" = '{}', \"RDB$SCHEMA_NAME\" = 'PUBLIC', \"RDB$PACKAGE_NAME\" = NULL, \"RDB$RELATION_NAME\" = '{}')",
+            col.replace('\'', "''"),
+            name.trim_end().replace('\'', "''")
+        );
+        let e = EvalErr::DdlFailed {
+            verb: 336397300, // isc_dsql_create_alter_view_failed
+            object: format!("\"PUBLIC\".\"{}\"", name.trim_end()),
+            inner: Box::new(EvalErr::Status(vec![
+                StatusItem::Gds(GDS_UNIQUE_KEY_VIOLATION),
+                StatusItem::Str("\"RDB$INDEX_72\"".to_string()),
+                StatusItem::Str("\"SYSTEM\".\"RDB$RELATION_FIELDS\"".to_string()),
+                StatusItem::Gds(GDS_IDX_KEY_VALUE),
+                StatusItem::Str(key),
+            ])),
+        };
+        return Some((Plan::DdlRefusedAtExec(e), Vec::new()));
+    }
     let exists = db.as_ref().is_some_and(|d| view_of(d, &name).is_some());
     if exists {
         Some((Plan::AlterView { name, blr, source, fields, contexts }, descs))
@@ -50038,6 +50099,7 @@ fn execute_dml_collecting_inner(
                 inner: Box::new(inner.clone()),
             }));
         }
+        Plan::DdlRefusedAtExec(e) => return Err(ExecErr::Eval(e.clone())),
         Plan::CreateViewRefused { name, reason, verb } => {
             let kind = fire_crab_ods::ddl::relation_type_of(&work, db.page_size, name);
             let qn = name.trim_end();
@@ -89578,7 +89640,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::DropIndex { .. }
         | Plan::CreateSequence { .. } | Plan::DropSequence { .. }
         | Plan::CreateException { .. } | Plan::CreateProcedure { .. } | Plan::DropProcedure { .. } | Plan::DropException { .. }
-        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
+        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::DdlRefusedAtExec(_) | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
@@ -89711,7 +89773,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::DropIndex { .. }
         | Plan::CreateSequence { .. } | Plan::DropSequence { .. }
         | Plan::CreateException { .. } | Plan::CreateProcedure { .. } | Plan::DropProcedure { .. } | Plan::DropException { .. }
-        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
+        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::DdlRefusedAtExec(_) | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
@@ -94356,7 +94418,7 @@ fn emit_rows_inner(
         | Plan::DropIndex { .. }
         | Plan::CreateSequence { .. } | Plan::DropSequence { .. }
         | Plan::CreateException { .. } | Plan::CreateProcedure { .. } | Plan::DropProcedure { .. } | Plan::DropException { .. }
-        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
+        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::DdlRefusedAtExec(_) | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
         | Plan::AlterException { .. } | Plan::CreateOrAlterException { .. }
@@ -154750,7 +154812,7 @@ fn after_auth(
                         | Plan::CreateSequence { .. }
                         | Plan::DropSequence { .. }
                         | Plan::CreateException { .. }
-                        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
+                        | Plan::DeclareFilter { .. } | Plan::DropFilter { .. } | Plan::CreateView { .. } | Plan::CreateViewRefused { .. } | Plan::DdlRefusedAtExec(_) | Plan::CreateTableRefused { .. } | Plan::DropView { .. } | Plan::Recreate(_) | Plan::SetSqlSecurity { .. } | Plan::AlterView { .. } | Plan::CreateMapping(_) | Plan::AlterMapping(_) | Plan::DropMapping { .. } | Plan::CreateCollation { .. } | Plan::DropCollation { .. } | Plan::CreatePackage { .. } | Plan::DropPackage { .. } | Plan::AlterPackage { .. } | Plan::DropPackageBody { .. } | Plan::CreatePackageBody { .. }
         | Plan::AlterTrigger { .. } | Plan::DropTrigger { .. } | Plan::CreateOrAlterTrigger { .. } | Plan::AlterProcedure { .. } | Plan::CreateOrAlterProcedure { .. } | Plan::AlterFunction { .. } | Plan::CreateOrAlterFunction { .. }
         | Plan::CreateFunction { .. } | Plan::DropFunction { .. }
                         | Plan::CreateProcedure { .. }

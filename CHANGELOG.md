@@ -36,6 +36,13 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — a view naming a column twice (`qa/serve-real-viewdupcol.sh`, new)
+
+- `CREATE VIEW V AS SELECT A, B, A FROM T`, `(X, X)`, `T.A, U.A`, `B AS A`, `X.*, U.B` over a derived table (Fixed):
+  the engine's second RDB$RELATION_FIELDS row violates RDB$INDEX_72 at execute - 23000, under the statement's
+  own verb (CREATE, RECREATE, CREATE OR ALTER VIEW), key value and all - and nothing is written. This server
+  answered a bare "Dynamic SQL Error" (42000). 12 cases.
+
 ## 2026-12-21 — a qualified star over a LATERAL side (`qa/serve-real-unlistform.sh`)
 
 - `SELECT U.* FROM T CROSS JOIN UNLIST(T.S, ',') U`, `.. LATERAL (SELECT ..) U`, `T.*` beside it, under LEFT JOIN
