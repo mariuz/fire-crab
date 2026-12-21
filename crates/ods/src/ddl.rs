@@ -8668,6 +8668,44 @@ fn object_dependents(file: &crate::Image, page_size: usize, name: &str, on_type:
     seen.len()
 }
 
+/// A parameter of procedure `proc` the new header no longer has (`keep`
+/// names the ones it does, by name: a retyped parameter is kept) while
+/// another object depends on it, as (parameter, dependents) - the
+/// engine's `cannot delete PARAMETER` refusal of an ALTER (measured:
+/// SP2 reading SP1's X refuses `CREATE OR ALTER PROCEDURE SP1 AS ..`
+/// and a rename of X, and takes X INT -> BIGINT and an added output).
+pub fn dropped_param_dependents(file: &crate::Image, page_size: usize, proc: &str, keep: &[String]) -> Option<(String, usize)> {
+    let rel = crate::resolve_relation(file, page_size, "RDB$DEPENDENCIES")?;
+    let fmts = system_relation_formats(file, page_size, "RDB$DEPENDENCIES")?;
+    let (_, descs) = fmts.iter().max_by_key(|(n, _)| *n)?;
+    let cols = relation_columns(file, page_size, "RDB$DEPENDENCIES");
+    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+    let (dn_f, don_f, dot_f, fld_f) =
+        (fid("RDB$DEPENDENT_NAME")?, fid("RDB$DEPENDED_ON_NAME")?, fid("RDB$DEPENDED_ON_TYPE")?, fid("RDB$FIELD_NAME")?);
+    let pkg_f = fid("RDB$PACKAGE_NAME");
+    // (parameter, its distinct dependents) in encounter order
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    walk_rows(file, page_size, rel, descs, |v| {
+        if !text_is(v.get(don_f), proc) || !int_eq(v.get(dot_f), 5) {
+            return;
+        }
+        if matches!(pkg_f.and_then(|f| v.get(f)), Some(Value::Text(_))) {
+            return;
+        }
+        let (Some(Value::Text(p)), Some(Value::Text(who))) = (v.get(fld_f), v.get(dn_f)) else { return };
+        let (p, who) = (p.trim_end().to_string(), who.trim_end().to_string());
+        if who == proc.trim_end() || keep.iter().any(|k| *k == p) {
+            return;
+        }
+        match found.iter_mut().find(|(q, _)| *q == p) {
+            Some((_, w)) if !w.contains(&who) => w.push(who),
+            Some(_) => {}
+            None => found.push((p, vec![who])),
+        }
+    });
+    found.into_iter().next().map(|(p, w)| (p, w.len()))
+}
+
 /// The first pending [crate::DdlDeferred::CheckDependents] something
 /// still uses, as (name, depended-on type, dependents) - the refusal a
 /// COMMIT answers before it writes anything. Counted on the image the

@@ -2615,6 +2615,8 @@ impl<'a> P<'a> {
             }
             self.i += 1; // )
             Some(args)
+        } else if is_argless_procedure(&name) {
+            Some(Vec::new())
         } else {
             None
         };
@@ -12424,6 +12426,23 @@ thread_local! {
 
 /// The domains a routine's declarations may name (`P D_DATE`, `TYPE OF
 /// D_DATE`), each with its type. Empty leaves those spellings refused.
+thread_local! {
+    /// the SELECTABLE PROCEDURES WITHOUT INPUTS the text names - set by the
+    /// caller from its catalog, as [set_domains] is: a bare `FROM SP1` is
+    /// one of them, not a relation (blr_procedure with no inputs, as the
+    /// engine compiles it - and what its dependency rows are typed by)
+    static ARGLESS_PROCS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// See [ARGLESS_PROCS].
+pub fn set_argless_procedures(names: Vec<String>) {
+    ARGLESS_PROCS.with(|p| *p.borrow_mut() = names);
+}
+
+fn is_argless_procedure(name: &str) -> bool {
+    ARGLESS_PROCS.with(|p| p.borrow().iter().any(|n| n == name))
+}
+
 pub fn set_domains(domains: Vec<(String, TypeSpec)>) {
     DOMAINS.with(|d| *d.borrow_mut() = domains);
 }

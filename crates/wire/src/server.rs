@@ -2073,6 +2073,65 @@ const ALTER_TABLE_FAILED: i32 = 336397287;
 /// engine's first-updater-wins check guards. CREATE TABLE makes one (no
 /// conflict to find), index DDL takes the index's element, not the
 /// table's (measured: CREATE INDEX beside an uncommitted ALTER succeeds).
+/// A procedure body's `EXECUTE PROCEDURE` the engine refuses when it
+/// COMPILES the routine ([body_call_out_mismatch]: RETURNING_VALUES that
+/// do not name the callee's outputs, an unknown callee): the DDL
+/// statement fails, wrapped as `unsuccessful metadata update / <verb>
+/// PROCEDURE @1 failed / Dynamic SQL Error / ..` (measured: `CREATE OR
+/// ALTER PROCEDURE SP3 AS BEGIN EXECUTE PROCEDURE SP2; END` over an SP2
+/// with an output, 07002). A body this parser does not read is left to
+/// the run, as before.
+fn proc_ddl_call_refusal(
+    db: &Database,
+    verb: i32,
+    name: &str,
+    ins: &[fire_crab_ods::ddl::ProcParamDef],
+    outs: &[fire_crab_ods::ddl::ProcParamDef],
+    source: &str,
+) -> Result<(), ExecErr> {
+    let up = source.to_ascii_uppercase();
+    let Some(begin_at) = find_word(&mask_literals(&up), "BEGIN", 0) else { return Ok(()) };
+    let mut names: Vec<String> = ins.iter().chain(outs.iter()).map(|p| p.name.trim_end().to_string()).collect();
+    names.extend(declared_var_names(&source[..begin_at]));
+    let Some(body) = parse_trigger_body(source, begin_at, source.trim_end().len(), &names) else { return Ok(()) };
+    let Some(err) = body_call_out_mismatch_but(&body, db, Some(&catalog_name(name))) else { return Ok(()) };
+    let mut items = vec![
+        StatusItem::Gds(GDS_NO_META_UPDATE),
+        StatusItem::Gds(verb),
+        StatusItem::Str(format!("\"PUBLIC\".\"{}\"", catalog_name(name))),
+        StatusItem::Gds(GDS_DSQL_ERROR),
+    ];
+    match err {
+        EvalErr::ProcOutParamMismatch(callee) => {
+            items.push(StatusItem::Gds(GDS_PRC_OUT_PARAM_MISMATCH));
+            items.push(StatusItem::Str(callee));
+        }
+        // an unknown callee keeps its own words, as the block's does
+        other => return Err(ExecErr::Eval(other)),
+    }
+    Err(ExecErr::Eval(EvalErr::Status(items)))
+}
+
+/// The engine's refusal of an ALTER that drops a parameter something
+/// depends on ([fire_crab_ods::ddl::dropped_param_dependents]): `cannot
+/// delete / PARAMETER "PUBLIC"."SP1".X / there are N dependencies`, the
+/// name blank-padded as the catalog's CHAR(63) prints it.
+fn dropped_param_refusal(work: &fire_crab_ods::Image, page_size: usize, name: &str, ins: &[fire_crab_ods::ddl::ProcParamDef], outs: &[fire_crab_ods::ddl::ProcParamDef]) -> Result<(), ExecErr> {
+    let proc = catalog_name(name);
+    let keep: Vec<String> = ins.iter().chain(outs.iter()).map(|p| p.name.trim_end().to_string()).collect();
+    match fire_crab_ods::ddl::dropped_param_dependents(work, page_size, &proc, &keep) {
+        None => Ok(()),
+        Some((p, n)) => Err(ExecErr::Eval(EvalErr::Status(vec![
+            StatusItem::Gds(GDS_NO_META_UPDATE as i32),
+            StatusItem::Gds(335544673),
+            StatusItem::Gds(335545211),
+            StatusItem::Str(format!("\"PUBLIC\".\"{}\".{:<63}", proc, p)),
+            StatusItem::Gds(335544630),
+            StatusItem::Num(n as i32),
+        ]))),
+    }
+}
+
 fn catalog_name(name: &str) -> String {
     name.trim().trim_matches('"').to_ascii_uppercase()
 }
@@ -36207,6 +36266,7 @@ fn dsql_catalog_for(
     // (every compile comes through here: the compiler learns who knows
     // the GDSCODE symbols)
     fire_crab_dsql::set_gds_validator(crate::gdscodes::is_gds_code);
+    fire_crab_dsql::set_argless_procedures(Vec::new());
     let Some(db) = db.as_ref() else { return Vec::new() };
     let masked = mask_literals(&sql.to_ascii_uppercase());
     let mut out: Vec<(String, Vec<(String, Option<fire_crab_dsql::TypeSpec>)>)> = Vec::new();
@@ -36214,6 +36274,7 @@ fn dsql_catalog_for(
     // by one (`P D_DATE`, `TYPE OF D_DATE`)
     let mut domains: Vec<(String, fire_crab_dsql::TypeSpec)> = Vec::new();
     let mut collated: Vec<(String, String, fire_crab_dsql::TypeSpec)> = Vec::new();
+    let mut argless: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     // EVERY DOMAIN, ONE WALK, HELD UNTIL DDL. This asked `RDB$FIELDS`
     // about each word of the text in turn - a walk of the relation per
@@ -36269,9 +36330,13 @@ fn dsql_catalog_for(
                     .collect();
             out.push((word.to_string(), cols));
         } else if let Some(meta) = load_procedure(db, word) {
+            if meta.ins.is_empty() {
+                argless.push(word.to_string());
+            }
             out.push((word.to_string(), meta.outs.iter().map(|p| (p.name.clone(), None)).collect()));
         }
     }
+    fire_crab_dsql::set_argless_procedures(argless);
     fire_crab_dsql::set_domains(domains);
     fire_crab_dsql::set_collated_columns(collated);
     let mut keys = Vec::new();
@@ -51219,6 +51284,7 @@ fn execute_dml_collecting_inner(
             (0, 0, 0)
         }
         Plan::CreateProcedure { name, ins, outs, selectable, source, blr, debug } => {
+            proc_ddl_call_refusal(db, 336397265, name, ins, outs, source)?;
             fire_crab_ods::ddl::create_procedure(
                 &mut work, db.page_size, name, ins, outs, *selectable, source, blr, Some(debug),
                 None,
@@ -51748,12 +51814,14 @@ fn execute_dml_collecting_inner(
             (0, 0, 0)
         }
         Plan::AlterProcedure { name, ins, outs, selectable, source, blr, debug } => {
+            proc_ddl_call_refusal(db, 336397266, name, ins, outs, source)?;
             let Some(id) = fire_crab_ods::ddl::procedure_id(&work, db.page_size, name) else {
                 return Err(format!("Procedure {} not found", name.trim().trim_matches('"').to_ascii_uppercase()).into());
             };
             if blr.is_empty() {
                 return Err("the procedure body is outside this server's surface".into());
             }
+            dropped_param_refusal(&work, db.page_size, name, ins, outs)?;
             let target = fire_crab_ods::ddl::CommentTarget::Procedure(catalog_name(name));
             let page_size = db.page_size;
             fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
@@ -51768,8 +51836,10 @@ fn execute_dml_collecting_inner(
             (0, 0, 0)
         }
         Plan::CreateOrAlterProcedure { name, ins, outs, selectable, source, blr, debug } => {
+            proc_ddl_call_refusal(db, 336397267, name, ins, outs, source)?;
             match fire_crab_ods::ddl::procedure_id(&work, db.page_size, name) {
                 Some(id) => {
+                    dropped_param_refusal(&work, db.page_size, name, ins, outs)?;
                     let target = fire_crab_ods::ddl::CommentTarget::Procedure(catalog_name(name));
                     let page_size = db.page_size;
                     fire_crab_ods::ddl::keeping_identity(&mut work, page_size, &target, |work| {
@@ -141781,7 +141851,16 @@ fn psql_raise(err: EvalErr) -> PsqlStop {
 /// callee that exists but this server cannot load is left to the call
 /// itself, which refuses it in its own words.
 fn body_call_out_mismatch(s: &TrigStmt, db: &Database) -> Option<EvalErr> {
+    body_call_out_mismatch_but(s, db, None)
+}
+
+/// [body_call_out_mismatch], passing over calls of `own`: a routine
+/// being CREATEd or ALTERed calls itself under its NEW header, which the
+/// catalog does not have yet (core_1055: `CREATE PROCEDURE PN` whose body
+/// is `EXECUTE PROCEDURE PN (:P1)`)
+fn body_call_out_mismatch_but(s: &TrigStmt, db: &Database, own: Option<&str>) -> Option<EvalErr> {
     match s {
+        TrigStmt::CallProc { name, .. } if own.is_some_and(|o| catalog_name(name) == o) => None,
         TrigStmt::CallProc { name, into, .. } => match load_procedure(db, name) {
             Some(meta) => (meta.outs.len() != into.len())
                 .then(|| EvalErr::ProcOutParamMismatch(quoted_qualified_pkg(name))),
@@ -141790,17 +141869,17 @@ fn body_call_out_mismatch(s: &TrigStmt, db: &Database) -> Option<EvalErr> {
             )),
             None => None,
         },
-        TrigStmt::If { then, otherwise, .. } => body_call_out_mismatch(then, db)
-            .or_else(|| otherwise.as_deref().and_then(|e| body_call_out_mismatch(e, db))),
+        TrigStmt::If { then, otherwise, .. } => body_call_out_mismatch_but(then, db, own)
+            .or_else(|| otherwise.as_deref().and_then(|e| body_call_out_mismatch_but(e, db, own))),
         TrigStmt::While { body, .. }
         | TrigStmt::ForSelect { body, .. }
         | TrigStmt::ForExecStmt { body, .. }
         | TrigStmt::ForRange { body, .. }
-        | TrigStmt::Autonomous { body, .. } => body_call_out_mismatch(body, db),
+        | TrigStmt::Autonomous { body, .. } => body_call_out_mismatch_but(body, db, own),
         TrigStmt::Block { stmts, handlers, .. } => stmts
             .iter()
-            .find_map(|st| body_call_out_mismatch(st, db))
-            .or_else(|| handlers.iter().find_map(|(_, h)| body_call_out_mismatch(h, db))),
+            .find_map(|st| body_call_out_mismatch_but(st, db, own))
+            .or_else(|| handlers.iter().find_map(|(_, h)| body_call_out_mismatch_but(h, db, own))),
         _ => None,
     }
 }
