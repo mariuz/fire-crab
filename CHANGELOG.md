@@ -47,6 +47,35 @@ no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL fail
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
 
+## 2026-12-21 — granted DDL rights in a schema, GRANTED BY, the services' privileges (`crates/wire`, `crates/ods`, `crates/dsql`)
+
+- **Converted** `GRANT <ddl right> ON SCHEMA <s>`, which was refused: the row's RDB$RELATION_SCHEMA_NAME and the
+  `SQL$D<type><schema>` class are that schema's, and a duplicate check, REVOKE and REVOKE ALL match that schema's
+  row alone (measured: `ON SCHEMA SYSTEM` beside the PUBLIC row, both listed).
+- **Converted** `GRANT | REVOKE .. GRANTED BY | AS [USER] <name>`: only a holder of USE_GRANTED_BY_CLAUSE may name a
+  grantor, itself included (`GRANT failed / Only SYSDBA or user with privilege USE_GRANTED_BY_CLAUSE can use GRANTED
+  BY clause`); the grant-option check stays the session user's; the name is stored unchecked; a REVOKE takes the
+  named grantor's rows.
+- **Fixed** a GRANT or REVOKE on a missing table, procedure or function answered a bare `Dynamic SQL Error`; it is
+  the engine's `GRANT failed / Table "PUBLIC"."T" does not exist` (and the procedure's and function's).
+- **Converted** `ALTER CHARACTER SET <cs> SET DEFAULT COLLATION <coll>` with the engine's unknown-set (2C000) and
+  foreign-collation (22021) errors; `ALTER DOMAIN` with several clauses (`TYPE .. SET DEFAULT .. SET NOT NULL ADD
+  CHECK ..`), run in turn as one statement; `-9223372036854775808` in a PSQL routine.
+- **Converted** `ALTER EXTERNAL CONNECTIONS POOL SET SIZE | SET LIFETIME | CLEAR ALL | CLEAR OLDEST`: the process's
+  settings, set at once (a rollback keeps them), read back by RDB$GET_CONTEXT, with the engine's range errors;
+  the statement needs MODIFY_EXT_CONN_POOL, not ALTER DATABASE.
+- **Converted** the services' system privileges: an action's are asked in the database it names, for its user
+  with the role of the service attach - gbak USE_GBAK_UTILITY, gstat USE_GSTAT_UTILITY and IGNORE_DB_TRIGGERS,
+  gfix USE_GFIX_UTILITY and IGNORE_DB_TRIGGERS plus CHANGE_HEADER_SETTINGS or CHANGE_SHUTDOWN_MODE as the property
+  needs, nbackup USE_NBACKUP_UTILITY (they were refused for every non-administrator). `ALTER DATABASE BEGIN | END
+  BACKUP` alone needs only USE_NBACKUP_UTILITY.
+- **Converted** the service property `set_sql_dialect 1 | 3`; **Fixed** MON$SQL_DIALECT, which said 3 for every
+  database, reads the header.
+- **Fixed** CREATE PACKAGE BODY of a missing package by a user without the right said *not found*; it is *No
+  permission for CREATE PACKAGE operation*, as the engine checks first.
+- Upstream: the syspriv tests went from 8 to 13 of 21 (test_grant_revoke_any_ddl_right,
+  test_use_granted_by_clause, test_modify_ext_conn_pool, test_use_nbackup_utility, test_change_header_settings).
+
 ## 2026-12-21 — a role's system privileges (`crates/wire/src/server.rs`, `crates/ods`)
 
 - `CREATE ROLE <r> SET SYSTEM PRIVILEGES TO <p>, ..`, `ALTER ROLE <r> SET SYSTEM PRIVILEGES TO ..` and
