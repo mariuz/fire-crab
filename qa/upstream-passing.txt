@@ -89,6 +89,7 @@ tests.bugs.core_1292_test::test_1
 tests.bugs.core_1312_test::test_1
 tests.bugs.core_1315_test::test_1
 tests.bugs.core_1316_test::test_1
+tests.bugs.core_1318_test::test_1
 tests.bugs.core_1329_test::test_1
 tests.bugs.core_1338_test::test_1
 tests.bugs.core_1343_test::test_1
@@ -150,9 +151,11 @@ tests.bugs.core_2044_test::test_1
 tests.bugs.core_2051_test::test_1
 tests.bugs.core_2098_test::test_1
 tests.bugs.core_2101_test::test_2
+tests.bugs.core_2115_test::test_1
 tests.bugs.core_2118_test::test_1
 tests.bugs.core_2153_test::test_1
 tests.bugs.core_2164_test::test_1
+tests.bugs.core_2176_test::test_1
 tests.bugs.core_2202_test::test_1
 tests.bugs.core_2204_test::test_1
 tests.bugs.core_2215_test::test_1
@@ -410,6 +413,7 @@ tests.bugs.core_5039_test::test_2
 tests.bugs.core_5075_test::test_1
 tests.bugs.core_5078_test::test_1
 tests.bugs.core_5107_test::test_1
+tests.bugs.core_5110_test::test_1
 tests.bugs.core_5133_test::test_2
 tests.bugs.core_5143_test::test_1
 tests.bugs.core_5149_test::test_1
@@ -914,6 +918,7 @@ tests.functional.intfunc.string.test_substring_01::test_1
 tests.functional.intfunc.string.test_trunc_01::test_1
 tests.functional.intfunc.unlist.unlist_ascii_char_0_test::test_1
 tests.functional.intfunc.unlist.unlist_output_value_has_separator_test::test_1
+tests.functional.intfunc.unlist.unlist_simplified_form_test::test_1
 tests.functional.ltt.test_ltt_use_in_read_only_db::test_1
 tests.functional.metacache.test_90a1086d::test_1
 tests.functional.metacache.test_ee28aa6f::test_1
@@ -1021,6 +1026,7 @@ tests.functional.sqlite.test_ae3c5670b6::test_1
 tests.functional.sqlite.test_af4556bb5c::test_1
 tests.functional.sqlite.test_b75a9ca6b0::test_1
 tests.functional.sqlite.test_b7c8682cc1::test_1
+tests.functional.sqlite.test_ba7cbfaedc::test_1
 tests.functional.sqlite.test_bc1aea7b72::test_1
 tests.functional.sqlite.test_bc878246ea::test_1
 tests.functional.sqlite.test_be31cf009c::test_1
@@ -1031,6 +1037,7 @@ tests.functional.sqlite.test_c2a19d8165::test_1
 tests.functional.sqlite.test_c51489c3b8::test_1
 tests.functional.sqlite.test_c5ea805691::test_1
 tests.functional.sqlite.test_c620261b5b::test_1
+tests.functional.sqlite.test_c88f3036a2::test_1
 tests.functional.sqlite.test_c997b11c4d::test_1
 tests.functional.sqlite.test_cad1ab4cb7::test_1
 tests.functional.sqlite.test_cafeafe605::test_1
@@ -1078,6 +1085,7 @@ tests.functional.tabloid.test_arithmetic_numexpr_eval_dialect_3::test_1
 tests.functional.tabloid.test_bus_3103_windowed_funcs::test_1
 tests.functional.tabloid.test_c8849946::test_1
 tests.functional.tabloid.test_comment_in_object_names::test_1
+tests.functional.tabloid.test_dbp_0951_multiple_nested_cte::test_1
 tests.functional.tabloid.test_dbp_1697_windowed_funcs::test_1
 tests.functional.tabloid.test_dbp_2146_distinct_not_in::test_1
 tests.functional.tabloid.test_dbp_4391_combo_full_join_and_windowed_funcs2::test_1
