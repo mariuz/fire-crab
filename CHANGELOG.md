@@ -40,12 +40,13 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   record source, as the engine stores it. RDB$VIEW_BLR is the dsql crate's, the RDB$VIEW_RELATIONS rows are read off
   that BLR (a derived table's tables named down its chain of aliases, `"X" "PUBLIC"."T"`; a UNION inside takes a
   context that no row records), and every column a derived table yields is an expression column with computed BLR,
-  even a plain `X.A`; a stored table's column beside it keeps its base field. The gate makes eleven views on the
+  even a plain `X.A`; a stored table's column beside it keeps its base field. The gate makes seventeen views on the
   engine and on fcwire, then has the engine read both files: catalog rows, BLR and the rows each view answers are
   the same. Covered: a derived table alone, joined to a table, with a join, a UNION, GROUP BY, FIRST, DISTINCT or a
-  WHERE inside, over RDB$DATABASE, with expressions, with a column list. They were all refused.
-- Still refused: a derived table inside a derived table, two derived tables side by side, a bare `*` over more than
-  one FROM item.
+  WHERE inside, over RDB$DATABASE, with expressions, with a column list, two derived tables side by side, a
+  derived table joined (or LEFT JOINed) to a table or another derived table, and a bare `*` over all of them, written
+  out item by item. They were all refused.
+- Still refused: a derived table inside a derived table.
 
 ## v0.5.14 — 2026-12-21
 

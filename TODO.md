@@ -174,8 +174,10 @@ tests that met one:
 - [x] A TRIGGER's local typed by a domain / `TYPE OF` / `NOT NULL`, a function call as a statement, IN AUTONOMOUS
       TRANSACTION, CURRENT_TRANSACTION and a stored function's call in a trigger (`qa/serve-real-trigfn.sh`).
       Left: a local that starts as its domain's DEFAULT; the -607 text of a `TYPE OF COLUMN` naming no column.
-- [ ] A VIEW over a derived table inside a derived table, over two derived tables, or over UNLIST (one derived
-      table is done, `qa/serve-real-derivedview.sh`). UNLIST in a PSQL body over a parameter
+- [ ] A VIEW over a derived table inside a derived table (the dsql crate's `Derived` holds a relation name where
+      the engine nests a whole rse), or over UNLIST (others are done, `qa/serve-real-derivedview.sh`). A view whose
+      columns repeat a name (`SELECT X.*, U.B ..` with X.B) is refused where the engine answers 23000, the
+      unique key of RDB$RELATION_FIELDS (`Problematic key value is ("RDB$FIELD_NAME" = 'B', ..)`). UNLIST in a PSQL body over a parameter
       (`FOR SELECT * FROM UNLIST(:A_TEXT ..)`), over a blob a function returns, and with a separator a subquery of
       another type gives.
 - [ ] A generator drawn over a join in more than one item (the engine evaluates the list right to left), under an

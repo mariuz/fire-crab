@@ -6,8 +6,8 @@
 # inside takes a context no row records), RDB$RELATION_FIELDS and RDB$FIELDS
 # (every column a derived table yields is an expression column with computed
 # BLR; a stored table's column beside it keeps its base field), and the rows
-# the view answers. Boundaries: a derived table inside a derived table, and a
-# bare `*` over more than one FROM item.
+# the view answers - a bare `*` written out item by item. Boundary: a derived
+# table inside a derived table.
 #
 #   qa/serve-real-derivedview.sh [port]
 #
@@ -53,6 +53,12 @@ w10|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); co
 w11|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select 1 as k, a + 1 as a1 from t) x; commit;
 w12|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select 1 as a from rdb$database) x; commit;
 w13|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v (p, q) as select x.a, x.b from (select a, b from t) x where x.a > 1; commit;
+w6|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select a from t) x, (select c from u) y; commit;
+s1|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select a from t) x join u on x.a = u.c; commit;
+s2|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from t, (select c from u) y; commit;
+s3|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select a from t) x join u uu on x.a = uu.c; commit;
+s4|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select x.*, u.c from (select a, b from t) x join u on x.a = u.c; commit;
+s5|create table t(a int, b varchar(5)); create table u(c int, b varchar(5)); commit; insert into t values(1,'x'); insert into t values(2,'y'); insert into u values(2,'q'); commit; create view v as select * from (select a from t) x left join (select c, b from u) y on x.a = y.c; commit;
 CASES
 n=0; jobs=()
 while IFS='|' read -r name sql; do

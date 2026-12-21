@@ -36785,24 +36785,35 @@ fn plan_create_derived_view(
     let mut written: Vec<String> = Vec::new();
     for it in &items {
         let it = it.trim();
-        let qual = if it == "*" {
-            // a bare star over one derived table: its alias
-            let Some((_, alias, _)) = parse_derived_table(table_s) else { tr("a star over more than one derived item"); return None };
-            if alias.is_empty() {
-                return None;
+        let quals: Vec<String> = if it == "*" {
+            // a bare star: every FROM item's columns in turn, each under the
+            // name it binds (a derived table's alias, a table's alias or name)
+            let Some((first, joins)) = parse_from(table_s) else { tr("a star over this FROM"); return None };
+            let mut qs = Vec::new();
+            for r in std::iter::once(&first).chain(joins.iter().map(|j| &j.1)) {
+                let bound = match &r.alias {
+                    Some(a) => a.clone(),
+                    None if r.table.starts_with('(') => {
+                        tr("a derived table without an alias");
+                        return None;
+                    }
+                    None => r.table.clone(),
+                };
+                qs.push(render_canon_ref(&bound));
             }
-            Some(render_canon_ref(&alias))
+            qs
+        } else if let Some(q) = it.strip_suffix(".*") {
+            vec![q.trim().to_string()]
         } else {
-            it.strip_suffix(".*").map(|q| q.trim().to_string())
-        };
-        let Some(qual) = qual else {
             written.push(it.to_string());
             continue;
         };
-        let mut ps: Vec<Option<Descriptor>> = Vec::new();
-        let Some(plan) = plan_query_inner(&format!("SELECT {qual}.* FROM {table_s}"), db, &mut ps) else { tr("the star's columns"); return None };
-        for c in output_cols_of(&plan) {
-            written.push(format!("{qual}.{}", render_canon_ref(&c.name)));
+        for qual in quals {
+            let mut ps: Vec<Option<Descriptor>> = Vec::new();
+            let Some(plan) = plan_query_inner(&format!("SELECT {qual}.* FROM {table_s}"), db, &mut ps) else { tr("the star's columns"); return None };
+            for c in output_cols_of(&plan) {
+                written.push(format!("{qual}.{}", render_canon_ref(&c.name)));
+            }
         }
     }
     let at = proj.as_ptr() as usize - compiled.as_ptr() as usize;
