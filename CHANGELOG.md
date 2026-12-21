@@ -37,6 +37,15 @@ categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
 
+## 2026-12-21 — the aggregate / window planner gate restored (`qa/serve-real-aggwindow.sh`)
+
+- The plan-line commit of v0.5.17 called `qa/serve-real-aggplan.sh` a new gate, but a gate of that name already
+  existed: the aggregate / window planner's shapes (windows over groups, joins, views and limits, delivery order,
+  the frame grammar, the GROUP BY alias law), 338 checks with a floor of 338. The new file replaced it, the
+  sweep's count of matching checks fell although a gate had been added, and neither the commit nor this file said
+  so. The old script is back unchanged as `qa/serve-real-aggwindow.sh` (its fixture files renamed to match):
+  338 of 338. `serve-real-aggplan.sh` stays the plan-line gate (36 cases).
+
 ## 2026-12-21 — Forced Writes syncs once per level, not per page (`crates/cch`, `qa/serve-real-asyncwrite.sh`)
 
 - A flush under Forced Writes opened the file O_DSYNC, a sync per page: a sweep's 28,740 pages took 87 s, holding
