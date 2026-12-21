@@ -45,6 +45,13 @@ was caught), **Guarded** (a wrong-answer path closed by refusal).
   sweep's count of matching checks fell although a gate had been added, and neither the commit nor this file said
   so. The old script is back unchanged as `qa/serve-real-aggwindow.sh` (its fixture files renamed to match):
   338 of 338. `serve-real-aggplan.sh` stays the plan-line gate (36 cases).
+- The same check over every gate's history (a commit that deleted most of an existing gate) found two more, both
+  from 2026-08-22: `53abac5` wrote the dynamic EXECUTE STATEMENT operand gate over `serve-real-execstmt.sh` (the
+  contract around a dynamic statement: ROW_COUNT, its transaction, its errors), and `d320f55` wrote the selectable
+  EXECUTE BLOCK gate over `serve-real-execblock.sh` (a block writes, rolls back, fails with the engine's error).
+  Both are back as `qa/serve-real-execstmtrules.sh` (33 checks) and `qa/serve-real-execblockrun.sh` (13). Three of
+  their cells asserted that fc REFUSED a form it serves now - the parameter head of EXECUTE STATEMENT, text into a
+  numeric output, EXECUTE BLOCK RETURNS - and are compared with the engine instead: the same answers.
 
 ## 2026-12-21 — Forced Writes syncs once per level, not per page (`crates/cch`, `qa/serve-real-asyncwrite.sh`)
 
