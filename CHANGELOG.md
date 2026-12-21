@@ -24,7 +24,8 @@ v0.5.10 (2026-12-20) the clock in stored bodies, parameters with a time zone,
 v0.5.11 (2026-12-20) aggregates of expressions inside larger ones, the clock as an argument,
 v0.5.12 (2026-12-20) RAND() and GEN_UUID() over a table, expressions over a derived table's aggregates,
 v0.5.13 (2026-12-20) triggers and stored functions, transaction triggers for statements,
-v0.5.14 (2026-12-21) a generator drawn over a join, three spellings the engine reads. The full per-increment record is the git
+v0.5.14 (2026-12-21) a generator drawn over a join, three spellings the engine reads,
+v0.5.15 (2026-12-21) views over a derived table. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -33,6 +34,13 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.15 — 2026-12-21
+
+Views over a derived table: alone, joined, without an alias, under an aggregate. The full sweep: 639 gates,
+30,760 checks the same as the engine. One gate had news: `battery-svc-stats`, where the engine refused its statistics service once under load and
+the retry raised the header's generation; it was clean twice in a row run alone.
+The upstream suite: 1103 of 2893.
 
 ## 2026-12-21 — views over a derived table (`qa/serve-real-derivedview.sh`)
 
