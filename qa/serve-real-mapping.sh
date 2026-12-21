@@ -9,8 +9,10 @@
 # same shape with the not-found reason. Both databases engine-built; isql on
 # both servers, the catalog and vectors compared; the ENGINE reads fc's
 # mappings and gfix validates the file.
-# Boundary (recorded): CREATE GLOBAL MAPPING lives in the security database,
-# not this catalog, so fire-crab refuses it (the engine writes it elsewhere).
+# GLOBAL MAPPING lives in the security database: fire-crab keeps it in the
+# process (as its users), SEC$GLOBAL_AUTH_MAPPING reads it back, and the
+# vectors carry the security database's second "failed" line. The script
+# drops what it creates - the engine's global mappings outlive the gate.
 #
 #   qa/serve-real-mapping.sh [port]
 set -u
@@ -61,11 +63,25 @@ check "CREATE / ALTER / DROP MAPPING and the RDB\$AUTH_MAPPING catalog" "$c" "$e
 e=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$REAL:$B" "CREATE MAPPING M_USER USING PLUGIN SRP FROM USER X TO USER Y" "DROP MAPPING NOPE" "ALTER MAPPING NOPE USING PLUGIN SRP FROM USER X TO USER Y" 2>&1 | norm)
 c=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$PORT:$A" "CREATE MAPPING M_USER USING PLUGIN SRP FROM USER X TO USER Y" "DROP MAPPING NOPE" "ALTER MAPPING NOPE USING PLUGIN SRP FROM USER X TO USER Y" 2>&1 | norm)
 check "the duplicate / missing MAPPING vectors" "$c" "$e"
-# Boundary: GLOBAL mapping is the security database, refused here
-cb=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$PORT:$A" "CREATE GLOBAL MAPPING GM USING PLUGIN SRP FROM USER A TO USER B" 2>&1 | norm)
-ran=$((ran + 1))
-if [ "${cb#*gds}" != "$cb" ]; then echo "OK   boundary: CREATE GLOBAL MAPPING refuses (the security database)"
-else echo "DIFF boundary MOVED: GLOBAL MAPPING"; echo "     fc: $cb"; fail=1; fi
+# GLOBAL mappings, the engine's and fc's side by side; dropped again
+gscript() { cat <<'SQL'
+SET LIST ON;
+CREATE OR ALTER GLOBAL MAPPING GM_QA_GATE USING PLUGIN SRP FROM ANY USER TO USER;
+COMMIT;
+ALTER GLOBAL MAPPING GM_QA_GATE USING PLUGIN SRP FROM USER x1 TO ROLE r1;
+COMMIT;
+SELECT SEC$MAP_NAME AS NM, SEC$MAP_USING AS U, SEC$MAP_PLUGIN AS P, SEC$MAP_DB AS D, SEC$MAP_FROM_TYPE AS FT, SEC$MAP_FROM AS FR, SEC$MAP_TO_TYPE AS TT, SEC$MAP_TO AS TO_ FROM SEC$GLOBAL_AUTH_MAPPING WHERE SEC$MAP_NAME = 'GM_QA_GATE';
+CREATE GLOBAL MAPPING GM_QA_GATE USING PLUGIN SRP FROM ANY USER TO USER;
+DROP GLOBAL MAPPING GM_QA_GATE;
+COMMIT;
+DROP GLOBAL MAPPING GM_QA_GATE;
+ALTER GLOBAL MAPPING GM_QA_GATE USING PLUGIN SRP FROM ANY USER TO USER;
+SELECT COUNT(*) AS LEFT_OVER FROM SEC$GLOBAL_AUTH_MAPPING WHERE SEC$MAP_NAME = 'GM_QA_GATE';
+SQL
+}
+e=$(gscript | "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" 2>&1 | norm)
+c=$(gscript | "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" 2>&1 | norm)
+check "GLOBAL MAPPING, SEC\$GLOBAL_AUTH_MAPPING and its vectors" "$c" "$e"
 gf=$("$GFIX" -v -full -user "$U" -pas "$P" "$A" 2>&1)
 ran=$((ran + 1))
 if [ -z "$gf" ]; then echo "OK   gfix -v -full clean on fc's file"; else echo "DIFF gfix: $gf"; fail=1; fi

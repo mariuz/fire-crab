@@ -10188,7 +10188,7 @@ enum RowSource {
 /// record headers that a computed relation has none of.
 fn mon_computed_relation(db: &Database, rel: u16) -> bool {
     let image = db.bytes();
-    ["MON$DATABASE", "MON$ATTACHMENTS", "MON$TRANSACTIONS", "MON$STATEMENTS", "MON$LOCAL_TEMPORARY_TABLES", "MON$LOCAL_TEMPORARY_TABLE_COLUMNS", "RDB$TIME_ZONES", "RDB$KEYWORDS", "RDB$CONFIG", "SEC$USERS", "SEC$USER_ATTRIBUTES"]
+    ["MON$DATABASE", "MON$ATTACHMENTS", "MON$TRANSACTIONS", "MON$STATEMENTS", "MON$LOCAL_TEMPORARY_TABLES", "MON$LOCAL_TEMPORARY_TABLE_COLUMNS", "RDB$TIME_ZONES", "RDB$KEYWORDS", "RDB$CONFIG", "SEC$USERS", "SEC$USER_ATTRIBUTES", "SEC$GLOBAL_AUTH_MAPPING"]
         .iter()
         .any(|n| fire_crab_ods::resolve_relation(&image, db.page_size, n) == Some(rel))
 }
@@ -10651,6 +10651,9 @@ fn mon_rows(
     }
     if fire_crab_ods::resolve_relation(&image, db.page_size, "SEC$USER_ATTRIBUTES") == Some(rel) {
         return sec_attribute_rows(db, formats);
+    }
+    if fire_crab_ods::resolve_relation(&image, db.page_size, "SEC$GLOBAL_AUTH_MAPPING") == Some(rel) {
+        return sec_global_mapping_rows(db, formats);
     }
     // MON$TRANSACTIONS: every attachment's live transactions, as their
     // own sessions published them
@@ -12397,6 +12400,11 @@ enum Plan {
     /// `ALTER ROLE <name> SET SYSTEM PRIVILEGES TO <p>, ..` (Some) /
     /// `.. DROP SYSTEM PRIVILEGES` (None)
     AlterRolePrivs { name: String, privs: Option<Vec<String>> },
+    /// `CREATE | ALTER | CREATE OR ALTER | DROP GLOBAL MAPPING`: the
+    /// security store's, kept by this process as its users are, and
+    /// changed at once. `verb` is how the engine's messages name it;
+    /// `spec` is None for a DROP
+    GlobalMapping { verb: &'static str, name: String, spec: Option<MappingSpec> },
     /// `ALTER EXTERNAL CONNECTIONS POOL SET SIZE n | SET LIFETIME n
     /// {SECOND | MINUTE | HOUR} | CLEAR {ALL | OLDEST}`: the server's own
     /// settings, set at once - a ROLLBACK keeps them (measured). The
@@ -36736,6 +36744,8 @@ struct MappingSpec {
     from: String,
     to_type: i16,
     to: Option<String>,
+    /// CREATE OR ALTER: an ALTER that creates what is not there
+    or_create: bool,
 }
 
 /// `<name> USING PLUGIN <p> [IN <db>] FROM (ANY <t> | <t> <n>) TO <t> [<n>]`
@@ -36744,7 +36754,10 @@ fn parse_mapping_spec(rest: &str) -> Option<MappingSpec> {
     if toks.len() < 6 {
         return None;
     }
-    let name = unquote_ident(toks[0])?;
+    // the names as the engine keeps them: unquoted ones upper-cased
+    // (measured: `.. mapping m_glob .. from user x1 to role r1` stores
+    // M_GLOB, X1, R1)
+    let name = canon_ident(toks[0])?;
     let mut i = 1;
     if !toks[i].eq_ignore_ascii_case("USING") {
         return None;
@@ -36755,7 +36768,7 @@ fn parse_mapping_spec(rest: &str) -> Option<MappingSpec> {
         return None;
     }
     i += 1;
-    let plugin = Some(unquote_ident(toks.get(i)?)?);
+    let plugin = Some(canon_ident(toks.get(i)?)?);
     i += 1;
     let mut mdb = None;
     if toks.get(i).is_some_and(|t| t.eq_ignore_ascii_case("IN")) {
@@ -36772,7 +36785,7 @@ fn parse_mapping_spec(rest: &str) -> Option<MappingSpec> {
         (t, "*".to_string())
     } else {
         let t = toks.get(i)?.to_ascii_uppercase();
-        let n = unquote_ident(toks.get(i + 1)?)?;
+        let n = canon_ident(toks.get(i + 1)?)?;
         i += 2;
         (t, n)
     };
@@ -36790,10 +36803,10 @@ fn parse_mapping_spec(rest: &str) -> Option<MappingSpec> {
     };
     i += 1;
     let to = match toks.get(i) {
-        Some(t) => Some(unquote_ident(t)?),
+        Some(t) => Some(canon_ident(t)?),
         None => None,
     };
-    Some(MappingSpec { name, using_: "P".into(), plugin, db: mdb, from_type, from, to_type, to })
+    Some(MappingSpec { name, using_: "P".into(), plugin, db: mdb, from_type, from, to_type, to, or_create: false })
 }
 
 /// `CREATE`/`ALTER [GLOBAL] MAPPING ...`. GLOBAL lives in the security
@@ -36805,24 +36818,39 @@ fn plan_mapping(sql: &str, alter: bool) -> Option<(Plan, Vec<Descriptor>)> {
         return None;
     }
     let mk = find_word(&up, "MAPPING", verb.len())?;
-    let between = up[verb.len()..mk].trim();
-    if between == "GLOBAL" {
-        return None; // security-database, not this catalog
-    }
-    if !between.is_empty() {
-        return None;
-    }
+    let between: Vec<&str> = up[verb.len()..mk].split_whitespace().collect();
+    // CREATE OR ALTER [GLOBAL], CREATE | ALTER [GLOBAL]
+    let (or_alter, global) = match between.as_slice() {
+        [] => (false, false),
+        ["GLOBAL"] => (false, true),
+        ["OR", "ALTER"] if !alter => (true, false),
+        ["OR", "ALTER", "GLOBAL"] if !alter => (true, true),
+        _ => return None,
+    };
     let rest = sql.trim_start()[mk + "MAPPING".len()..].trim();
-    let spec = parse_mapping_spec(rest)?;
-    Some((if alter { Plan::AlterMapping(spec) } else { Plan::CreateMapping(spec) }, Vec::new()))
+    let mut spec = parse_mapping_spec(rest)?;
+    let verb = if or_alter { "CREATE OR ALTER" } else { verb };
+    if global {
+        let name = spec.name.clone();
+        return Some((Plan::GlobalMapping { verb, name, spec: Some(spec) }, Vec::new()));
+    }
+    spec.or_create = or_alter;
+    Some((if alter || or_alter { Plan::AlterMapping(spec) } else { Plan::CreateMapping(spec) }, Vec::new()))
 }
 
 fn plan_drop_mapping(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
-    let toks: Vec<&str> = sql.split_whitespace().collect();
+    let toks: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
+    if toks.len() == 4
+        && toks[0].eq_ignore_ascii_case("DROP")
+        && toks[1].eq_ignore_ascii_case("GLOBAL")
+        && toks[2].eq_ignore_ascii_case("MAPPING")
+    {
+        return Some((Plan::GlobalMapping { verb: "DROP", name: canon_ident(toks[3])?, spec: None }, Vec::new()));
+    }
     if toks.len() != 3 || !toks[0].eq_ignore_ascii_case("DROP") || !toks[1].eq_ignore_ascii_case("MAPPING") {
         return None;
     }
-    Some((Plan::DropMapping { name: unquote_ident(toks[2])? }, Vec::new()))
+    Some((Plan::DropMapping { name: canon_ident(toks[2])? }, Vec::new()))
 }
 
 /// A view over a UNION (measured on 2182 through RDB$VIEW_RELATIONS and
@@ -38127,6 +38155,45 @@ fn sec_set_tags(u: &mut SecUser, tags: &[(String, Option<String>)]) {
             u.tags.push((k.clone(), v.clone()));
         }
     }
+}
+
+/// The global mappings (`CREATE GLOBAL MAPPING ..`): the security
+/// database's, which this server keeps in the process, as its users.
+static GLOBAL_MAPPINGS: std::sync::Mutex<Vec<MappingSpec>> = std::sync::Mutex::new(Vec::new());
+
+/// `SEC$GLOBAL_AUTH_MAPPING`: [GLOBAL_MAPPINGS], each CHAR column
+/// blank-padded to its length as the engine delivers it (UTF8, four
+/// bytes a character).
+fn sec_global_mapping_rows(db: &Database, formats: &[(u8, Vec<Descriptor>)]) -> Option<Vec<Vec<Value>>> {
+    let image = db.bytes();
+    let descs = &formats.iter().max_by_key(|(n, _)| *n)?.1;
+    let cols = relation_columns(&image, db.page_size, "SEC$GLOBAL_AUTH_MAPPING");
+    let at = |c: &str| cols.iter().find(|x| x.name.eq_ignore_ascii_case(c)).map(|x| x.field_id as usize);
+    let store = GLOBAL_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rows = Vec::new();
+    for m in store.iter() {
+        let mut row = vec![Value::Null; descs.len()];
+        let mut put = |c: &str, v: Option<String>| {
+            let Some(i) = at(c) else { return };
+            let Some(v) = v else { return };
+            let width = descs.get(i).filter(|d| d.dtype == 1).map_or(0, |d| d.length as usize / 4);
+            if let Some(slot) = row.get_mut(i) {
+                *slot = Value::Text(format!("{v:<width$}"));
+            }
+        };
+        put("SEC$MAP_NAME", Some(m.name.clone()));
+        put("SEC$MAP_USING", Some(m.using_.clone()));
+        put("SEC$MAP_PLUGIN", m.plugin.clone());
+        put("SEC$MAP_DB", m.db.clone());
+        put("SEC$MAP_FROM_TYPE", Some(m.from_type.clone()));
+        put("SEC$MAP_FROM", Some(m.from.clone()));
+        put("SEC$MAP_TO", m.to.clone());
+        if let Some(slot) = at("SEC$MAP_TO_TYPE").and_then(|i| row.get_mut(i)) {
+            *slot = Value::Int(m.to_type as i64);
+        }
+        rows.push(row);
+    }
+    Some(rows)
 }
 
 /// `SEC$USERS`: the user the server was started with, then the store's.
@@ -50157,6 +50224,36 @@ fn execute_dml_collecting_inner(
     ctx: &SessionCtx,
     mut affected: Option<&mut Affected>,
 ) -> Result<(i32, i32, i32), ExecErr> {
+    if let Plan::GlobalMapping { verb, name, spec } = plan {
+        // measured: the security database's own failure wraps the
+        // statement's, so the verb's "failed" comes twice, the name bare
+        let fail = |inner: &str, code: i32| {
+            ExecErr::Eval(EvalErr::Status(vec![
+                StatusItem::Gds(GDS_NO_META_UPDATE),
+                StatusItem::Gds(336397322),
+                StatusItem::Str(name.clone()),
+                StatusItem::Str(inner.to_string()),
+                StatusItem::Gds(336397322),
+                StatusItem::Str(name.clone()),
+                StatusItem::Str(inner.to_string()),
+                StatusItem::Gds(code),
+                StatusItem::Str(name.clone()),
+            ]))
+        };
+        let mut store = GLOBAL_MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+        let at = store.iter().position(|m| m.name == *name);
+        match (*verb, spec, at) {
+            ("CREATE", _, Some(_)) => return Err(fail("CREATE", 335545079)),
+            ("ALTER" | "DROP", _, None) => return Err(fail(verb, 335545080)),
+            ("DROP", _, Some(i)) => {
+                store.remove(i);
+            }
+            (_, Some(s), Some(i)) => store[i] = s.clone(),
+            (_, Some(s), None) => store.push(s.clone()),
+            (_, None, _) => {}
+        }
+        return Ok((0, 0, 0));
+    }
     if let Plan::ExtPool { size, lifetime } = plan {
         // the engine's ConnectionsPool::setMaxCount / setLifeTime checks,
         // their text under isc_random
@@ -50760,10 +50857,19 @@ fn execute_dml_collecting_inner(
             } else {
                 fire_crab_ods::ddl::create_mapping
             };
-            f(
+            let r = f(
                 &mut work, db.page_size, &m.name, &m.using_, m.plugin.as_deref(),
                 m.db.as_deref(), &m.from_type, &m.from, m.to_type as i64, m.to.as_deref(),
-            )?;
+            );
+            match r {
+                Err(e) if m.or_create && e.to_ascii_lowercase().contains("not found") => {
+                    fire_crab_ods::ddl::create_mapping(
+                        &mut work, db.page_size, &m.name, &m.using_, m.plugin.as_deref(),
+                        m.db.as_deref(), &m.from_type, &m.from, m.to_type as i64, m.to.as_deref(),
+                    )?;
+                }
+                other => other?,
+            }
             (0, 0, 0)
         }
         Plan::DropMapping { name } => {
@@ -90585,7 +90691,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. } | Plan::ExtPool { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. } | Plan::ExtPool { .. } | Plan::GlobalMapping { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -90718,7 +90824,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. } | Plan::ExtPool { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. } | Plan::ExtPool { .. } | Plan::GlobalMapping { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -95368,7 +95474,7 @@ fn emit_rows_inner(
         | Plan::DdlNoop
         | Plan::Comment { .. }
         | Plan::Grant { .. }
-        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. } | Plan::ExtPool { .. }
+        | Plan::GrantRole { .. } | Plan::RevokeAll { .. } | Plan::GrantDdl { .. } | Plan::GrantedBy { .. } | Plan::ExtPool { .. } | Plan::GlobalMapping { .. }
         | Plan::GrantProcedure { .. }
         | Plan::GrantUsage { .. }
         | Plan::AlterTableAdd { .. } | Plan::AlterTableAddMany { .. } | Plan::AlterTableAddFk { .. }
@@ -156387,6 +156493,7 @@ fn after_auth(
                         | Plan::GrantDdl { .. }
                         | Plan::GrantedBy { .. }
                         | Plan::ExtPool { .. }
+                        | Plan::GlobalMapping { .. }
                         | Plan::GrantProcedure { .. }
                         | Plan::GrantUsage { .. }
                         | Plan::AlterTableAdd { .. }

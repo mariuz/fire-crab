@@ -2119,6 +2119,32 @@ impl Ddl<'_> {
                     Err(vec![StatusItem::Gds(335545112), StatusItem::Str("MODIFY_EXT_CONN_POOL".into())])
                 };
             }
+            // a GLOBAL one is the security database's: its administrators
+            // alone (measured: a holder of CHANGE_MAPPING_RULES in this
+            // database is refused, a user with the admin role is not),
+            // the outer "failed" naming DROP whatever the verb (measured)
+            "MAPPING" if (1..k).any(|i| self.w(i) == "GLOBAL") => {
+                let user = &self.user.name;
+                if server_admin(user) || super::sec_user_for_login(&format!("\"{user}\"")).is_some_and(|u| u.admin) {
+                    return Ok(());
+                }
+                let name = self.name(k).map(|n| n.1).unwrap_or_default();
+                let verb = match first.as_str() {
+                    "CREATE" if self.w(1) == "OR" => "CREATE OR ALTER",
+                    v => v,
+                };
+                return Err(vec![
+                    StatusItem::Gds(336397322),
+                    StatusItem::Str(name.clone()),
+                    StatusItem::Str("DROP".into()),
+                    StatusItem::Gds(336397322),
+                    StatusItem::Str(name.clone()),
+                    StatusItem::Str(verb.into()),
+                    StatusItem::Gds(335544788),
+                    StatusItem::Gds(335545112),
+                    StatusItem::Str("CHANGE_MAPPING_RULES".into()),
+                ]);
+            }
             "MAPPING" if !self.user.holds(CHANGE_MAPPING_RULES) => {
                 return Err(vec![
                     StatusItem::Gds(335544788),
@@ -2582,8 +2608,10 @@ pub(super) fn ddl_refusal(sql: &str, database: &Option<Database>) -> Option<Eval
         d.verdict()
     };
     let inner = verdict.err()?;
-    // inside the statement's own "<VERB> <object> failed"
+    // inside the statement's own "<VERB> <object> failed" - but a GLOBAL
+    // MAPPING's refusal brings both of its "failed" lines itself
     let mut items = match ddl_savepoint_vector(sql, "") {
+        _ if matches!(inner.first(), Some(StatusItem::Gds(336397322))) => vec![StatusItem::Gds(GDS_NO_META_UPDATE)],
         Some(EvalErr::Status(mut v)) => {
             v.truncate(v.len().saturating_sub(2));
             v
