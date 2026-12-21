@@ -361,6 +361,7 @@ tests.bugs.core_4422_test::test_1
 tests.bugs.core_4430_test::test_1
 tests.bugs.core_4436_test::test_1
 tests.bugs.core_4440_test::test_1
+tests.bugs.core_4451_test::test_1
 tests.bugs.core_4453_test::test_1
 tests.bugs.core_4457_test::test_1
 tests.bugs.core_4466_test::test_1
@@ -1091,6 +1092,7 @@ tests.functional.tabloid.test_657d86fe::test_1
 tests.functional.tabloid.test_721329f0::test_1
 tests.functional.tabloid.test_7641d759::test_1
 tests.functional.tabloid.test_8816d5c8::test_1
+tests.functional.tabloid.test_883200d1::test_1
 tests.functional.tabloid.test_90129c6d::test_1
 tests.functional.tabloid.test_a5ec02b5::test_1
 tests.functional.tabloid.test_arithmetic_cast_float_to_int_as_round::test_1
