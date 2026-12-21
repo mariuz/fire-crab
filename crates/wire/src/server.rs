@@ -135673,9 +135673,11 @@ fn catalog_decl_type(
             }
             let fid = db.columns(rel).iter().find(|c| c.name.trim_end() == col).map(|c| c.field_id as usize);
             let fid = fid.ok_or("names an unknown column")?;
-            let formats = fire_crab_ods::format::relation_formats(
-                &db.bytes(),
-                db.page_size,
+            // a virtual relation (MON$, SEC$) stores no format: its
+            // built-in one, as a SELECT from it reads ([select_formats])
+            let formats = select_formats(
+                db,
+                rel,
                 fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, rel).ok_or("names an unknown table")?,
             );
             let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("names an unknown table")?;
@@ -141185,7 +141187,7 @@ pub(crate) static OWN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::At
 
 /// One open outbound attachment and what names it.
 struct ExtEntry {
-    key: (String, u16, String, String, String, Option<String>),
+    key: (String, u16, String, String, String, Option<String>, &'static str),
     conn: crate::extconn::ExtConn,
 }
 
@@ -141315,10 +141317,13 @@ fn run_external(
     // installed, as between two requests; its next write takes the side
     // again.
     release_write_side(db);
-    let key = (host.clone(), port, path.clone(), user.to_ascii_uppercase(), pwd.clone(), role.clone());
+    // the caller's connection character set, as the engine's EDS attaches
+    // (a 32739-character literal fits NONE, not UTF8 - core_3554)
+    let lc = charset_id_name(CURRENT_ATT_CS.with(|c| c.get())).unwrap_or("NONE");
+    let key = (host.clone(), port, path.clone(), user.to_ascii_uppercase(), pwd.clone(), role.clone(), lc);
     let have = EXT_CONNS.with(|c| c.borrow().iter().any(|e| e.key == key));
     if !have {
-        let conn = ExtConn::connect(&host, port, &path, &user, &pwd, role.as_deref()).map_err(|e| eds(Stage::Attach, e))?;
+        let conn = ExtConn::connect(&host, port, &path, &user, &pwd, role.as_deref(), lc).map_err(|e| eds(Stage::Attach, e))?;
         EXT_CONNS.with(|c| c.borrow_mut().push(ExtEntry { key: key.clone(), conn }));
     }
     // snapshot, write, wait: the engine's default
@@ -147547,7 +147552,10 @@ fn body_prepare(database: Option<&Database>, name: &str, meta: &ProcMeta) -> Res
             Ok(Some(c)) => c,
             Ok(None) => (declared_type_target(text), None, None),
             Err(why) => {
-                return Err(ProcErr::from(format!("procedure {}: variable {} {}", name, n, why)))
+                if std::env::var("FC_SRV_TRACE").is_ok() {
+                    eprintln!("[srv] procedure {}: variable {} {}", name, n, why);
+                }
+                return Err(ProcErr::from(format!("procedure {}: variable {} {}", name, n, why)));
             }
         };
         types.push(t);

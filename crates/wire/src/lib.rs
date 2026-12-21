@@ -356,9 +356,9 @@ pub fn login(
     })
 }
 
-/// [login] with a role, a UTF8 connection, and the server's whole status
-/// vector on a refusal - what `EXECUTE STATEMENT .. ON EXTERNAL` needs
-/// ([extconn]).
+/// [login] with a role, a connection character set, and the server's
+/// whole status vector on a refusal - what `EXECUTE STATEMENT .. ON
+/// EXTERNAL` needs ([extconn]).
 #[allow(clippy::too_many_arguments)]
 pub fn login_full(
     host: &str,
@@ -367,10 +367,11 @@ pub fn login_full(
     user: &str,
     password: &str,
     role: Option<&str>,
+    lc_ctype: &str,
     a_bytes: &[u8],
     versions: &[i32],
 ) -> Result<Attachment, extconn::ExtErr> {
-    login_with(host, port, db_path, user, password, role, "UTF8", a_bytes, versions)
+    login_with(host, port, db_path, user, password, role, lc_ctype, a_bytes, versions)
 }
 
 /// One status vector, isc_arg_end ending it; an error when it carries a
