@@ -219,13 +219,18 @@ fn stats(args: &[String]) -> Result<(), String> {
             println!("RAW {}", hex(&answer));
         }
         let decoded = decode(&answer)?;
+        // an empty line WITH the timeout marker is "nothing yet", not the
+        // end: a slow server (the engine under CI's load) answers that
+        // while its action is still writing, and stopping there read the
+        // output short (`3e 0000 40 01` as the last reply)
+        let waiting = decoded.iter().any(|a| matches!(a, Answer::Marker(m) if *m == info::TIMEOUT));
         let mut done = false;
         // in --raw mode print ONLY the wire bytes: interleaving the decoded
         // text would put it on the same line and hide the framing a gate is
         // trying to compare
         for a in &decoded {
             match a {
-                Answer::Text(_, t) if t.is_empty() => done = true,
+                Answer::Text(_, t) if t.is_empty() => done = !waiting,
                 Answer::Text(_, t) => {
                     if !raw {
                         print!("{}", t);

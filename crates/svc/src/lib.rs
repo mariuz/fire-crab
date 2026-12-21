@@ -1096,8 +1096,11 @@ pub fn decode(buf: &[u8]) -> Result<Vec<Answer>, String> {
             info::TRUNCATED
             | info::ERROR
             | info::DATA_NOT_READY
+            | info::TIMEOUT
             | info::FLAG_END
             | info::SVR_DB_INFO => {
+                // TIMEOUT: the server waited and has no more yet - a bare
+                // tag, as the engine sends it after an empty line
                 out.push(Answer::Marker(tag));
             }
             t if item_is_numeric(t) => {
