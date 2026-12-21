@@ -27,7 +27,8 @@ v0.5.13 (2026-12-20) triggers and stored functions, transaction triggers for sta
 v0.5.14 (2026-12-21) a generator drawn over a join, three spellings the engine reads,
 v0.5.15 (2026-12-21) views over a derived table,
 v0.5.16 (2026-12-21) a large flush without the graph,
-v0.5.17 (2026-12-21) plan lines for aggregates. The full per-increment record is the git
+v0.5.17 (2026-12-21) plan lines for aggregates,
+v0.5.18 (2026-12-21) the trace service. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -36,6 +37,13 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/); the
 categories are the project's own: **Converted** (a new engine behavior,
 differential-gated), **Fixed** (a divergence from the engine, and how it
 was caught), **Guarded** (a wrong-answer path closed by refusal).
+
+## v0.5.18 — 2026-12-21
+
+The trace service: sessions, their live log and the engine's records; Forced Writes synced once per
+level; three gates restored that later gates had overwritten. The full sweep: 644 gates, 30,877 checks the same as the engine. (The trace gate, red in the sweep under load because the
+engine drops unread log text at a stop, now waits for the whole log: 5 of 5 rerun alone.)
+The upstream suite: 1115 of 2893.
 
 ## 2026-12-21 — the trace service (`crates/wire/src/trace.rs`, `qa/serve-real-trace.sh`, new)
 
