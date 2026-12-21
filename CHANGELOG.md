@@ -49,6 +49,19 @@ no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL fail
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
 
+## 2026-12-21 — EXECUTE STATEMENT .. ON EXTERNAL (`crates/wire`)
+
+**Converted:**
+- `EXECUTE STATEMENT .. ON EXTERNAL [DATA SOURCE] .. AS USER .. PASSWORD .. ROLE`: the server opens an attachment of its own over the wire (`crates/wire/src/extconn.rs`), in the caller's connection character set, and keeps it per user, role and data source for the session. Its transaction ends with the caller's, by op_commit / op_rollback or a DSQL COMMIT / ROLLBACK; WITH AUTONOMOUS TRANSACTION commits each statement at once. Errors carry the engine's wrapper: the stage (`attach`, `isc_dsql_prepare`, `isc_dsql_execute2`, `isc_dsql_fetch`, ..), the remote status as text, the statement and the data source. Blobs are read back; named parameters, user, password and role are taken as the engine takes them (trimmed both ends). 25 upstream tests that use it: 16 pass, from 5.
+- `TYPE OF COLUMN` on a MON$ or SEC$ relation, in a declaration and in an EXECUTE BLOCK's RETURNS.
+- `SELECT .. WITH LOCK` checks UPDATE on the relation it locks, as the engine does; inside PSQL its lock clauses are taken as in DSQL.
+
+**Fixed:**
+- A bare `:name` in a DSQL statement is a column the engine does not know (-206), not a generic refusal.
+- An all-ASCII EXECUTE BLOCK may return an explicit character set over a NONE attachment.
+- A PSQL UPDATE whose value the store parser does not read (`SET Y = -Y`) runs as written; it refused the whole body.
+- The user-management messages (GSEC) are in the message table, so an external error shows their text.
+
 ## v0.5.22 — 2026-12-21
 
 Raw page reads, global mappings, a service backup that attaches as its user and fires ON CONNECT,
