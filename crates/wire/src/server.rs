@@ -31265,13 +31265,31 @@ fn parse_trig_stmt(
             }
         }
         parts.push(&body[seg..]);
+        // A value the store-expression parser does not read (`SET Y = -Y`:
+        // it folds a minus onto a literal only) is no reason to refuse the
+        // body: the statement is kept AS WRITTEN for the planner the top
+        // level uses, its `:variables` written in when it runs - as an
+        // INSERT .. SELECT is (core_5555)
+        let as_written = || -> Option<TrigStmt> {
+            let mut binds: Vec<(String, u16)> = Vec::new();
+            for name in named_refs(text) {
+                let slot = vars.iter().position(|v| *v == name)? as u16;
+                if !binds.iter().any(|(n, _)| *n == name) {
+                    binds.push((name, slot));
+                }
+            }
+            Some(TrigStmt::DmlInto { sql: (text.trim().to_string(), binds), into: Vec::new(), src_off: start })
+        };
         for part in parts {
             let eq = part.find('=')?;
             let col = canon_ident(&part[..eq])?;
             if sets.iter().any(|(c, _)| *c == col) {
                 return None;
             }
-            sets.push((col, parse_store_expr(part[eq + 1..].trim(), vars)?));
+            match parse_store_expr(part[eq + 1..].trim(), vars) {
+                Some(e) => sets.push((col, e)),
+                None => return as_written(),
+            }
         }
         if sets.is_empty() {
             return None;
@@ -140431,8 +140449,11 @@ fn exec_psql_stmt_inner(
             let sql = subst_body_query(text, binds, f).ok_or(PsqlStop::Unsupported)?;
             // a statement kept as written that RETURNS nothing (an
             // `INSERT .. SELECT`): the ordinary write, and its count
+            // (or an UPDATE whose value the store parser did not read)
             if into.is_empty() && split_returning(&sql).1.is_none() {
-                return run_body_dml(&sql, db, ctx, DmlKind::Insert).map(|n| set_row_count(f, n));
+                let up = sql.trim_start().to_ascii_uppercase();
+                let kind = if find_word(&up, "UPDATE", 0) == Some(0) { DmlKind::Update } else { DmlKind::Insert };
+                return run_body_dml(&sql, db, ctx, kind).map(|n| set_row_count(f, n));
             }
             let (count, rows) = run_body_returning(&sql, db, ctx)?;
             // a blob the statement returned is one it has just stored
@@ -142476,6 +142497,11 @@ fn psql_plan_into(
             PENDING_ITEM_FOLDS.with(|p| *p.borrow_mut() = Some(folds));
         }
     }
+    // FOR UPDATE / WITH LOCK as the DSQL path takes them ([strip_row_locking]):
+    // `SELECT Y FROM T WHERE X = 1 WITH LOCK INTO C` was a WHERE that did not
+    // parse (core_5555)
+    let delocked = strip_row_locking(sql, db);
+    let sql = delocked.as_deref().unwrap_or(sql);
     // a stored function's call in a CONDITION is read as one only when asked
     // for ([LEX_USER_FNS]); a value's call is read either way
     let calls_fn = db.as_ref().is_some_and(|d| calls_stored_fn(d, sql));
@@ -157288,6 +157314,11 @@ fn after_auth(
                         last_dml = (0, 0, 0);
                         respond_session_reset(&mut s, &mut enc, &mut database, &SessionCtx { user, attach_id }, resp_tx)?;
                     } else if let Plan::TxControl { rollback, retain } = &*plan {
+                        // the outbound attachments' transactions end with
+                        // this one, as on op_commit / op_rollback: isql
+                        // sends its ROLLBACK as this statement (core_4161
+                        // rolls back the external DML with it)
+                        ext_end_all(!*rollback);
                         // ending the transaction discards every mark
                         if let Some(d) = database.as_mut() { d.savepoints.clear(); }
                         // ON COMMIT DELETE ROWS, on the DSQL `COMMIT`.

@@ -1394,6 +1394,12 @@ impl<'a> Scan<'a> {
                 self.uses.relations.push(r.clone());
                 columns = self.db.columns(&r.name).iter().map(|c| c.name.clone()).collect();
                 self.relation(&r, SELECT, &BTreeSet::new(), None, &mut Vec::new());
+                // SELECT .. WITH LOCK modifies the row it locks: the engine
+                // checks UPDATE on the relation too (StmtNodes.cpp's
+                // pass1Update, SCL_update - core_3736)
+                if self.locked_from(next) {
+                    self.relation(&r, UPDATE, &BTreeSet::new(), None, &mut Vec::new());
+                }
             } else if !is_cte {
                 self.procedure(parts);
             }
@@ -1422,6 +1428,28 @@ impl<'a> Scan<'a> {
         }
         self.top().sources.push((alias, columns));
         next.max(i + 1)
+    }
+
+    /// A `WITH LOCK` closing the statement this source is read by: at the
+    /// source's own bracket depth, before the statement's `;`.
+    fn locked_from(&self, mut i: usize) -> bool {
+        let mut depth = 0usize;
+        while i < self.toks.len() {
+            if self.punct(i, '(') {
+                depth += 1;
+            } else if self.punct(i, ')') {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            } else if self.punct(i, ';') {
+                return false;
+            } else if depth == 0 && self.toks[i].is("WITH") && self.toks.get(i + 1).is_some_and(|t| t.is("LOCK")) {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     fn plain(&mut self, kind: Kind, parts: &[String], mask: u32) {
