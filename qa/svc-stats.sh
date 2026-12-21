@@ -154,7 +154,10 @@ if [ $n -gt 0 ] && ! printf '%s' "$ours" | grep -q '^REFUSED'; then
     printf '%s' "$again" | grep -q '^REFUSED' || theirs=$again
     ours=$("$FCSVC" stats 127.0.0.1 "$PORT" "$SAMPLE" 2>&1 | strip_ts)
 fi
-norm() { tr -s ' ' ' ' | sed 's/Gstat [a-z]* time [^ ]* [^ ]* *[0-9]* [0-9:]* [0-9]*//g'; }
+# isc_info_svc_timeout (item 64) is the engine saying its output is not
+# ready yet: timing, not text. Seen once in CI (v0.5.21), the engine's
+# answer ending "*END* [item_64]", so it is dropped from both sides
+norm() { tr -s ' ' ' ' | sed 's/Gstat [a-z]* time [^ ]* [^ ]* *[0-9]* [0-9:]* [0-9]*//g; s/ *\[item_64\]//g'; }
 if [ "$(printf '%s' "$ours" | norm)" = "$(printf '%s' "$theirs" | norm)" ]; then
     echo "OK   fcsvc reads the same statistics text from fire-crab and from the real server"
 else
