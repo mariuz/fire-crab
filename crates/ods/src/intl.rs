@@ -67,6 +67,9 @@ pub const CS_OCTETS: u8 = 1;
 /// character.
 pub const CS_NONE: u8 = 0;
 /// `CHARACTER SET UTF8`, four bytes per character.
+/// `CHARACTER SET UNICODE_FSS` - UTF-8 encoded, up to three bytes a
+/// character.
+pub const CS_UNICODE_FSS: u8 = 3;
 pub const CS_UTF8: u8 = 4;
 
 /// Maximum bytes per character, by character set id.

@@ -38720,9 +38720,33 @@ fn plan_ext_pool(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     Some((plan, Vec::new()))
 }
 
+/// Whitespace-separated words, a double-quoted identifier one word with
+/// its spaces (`CREATE ROLE "FOR CVC"`).
+fn quoted_words(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut quote = false;
+        while i < b.len() && (quote || !b[i].is_ascii_whitespace()) {
+            if b[i] == b'"' {
+                quote = !quote; // a doubled "" closes and reopens
+            }
+            i += 1;
+        }
+        out.push(&s[start..i]);
+    }
+    out
+}
+
 fn plan_create_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
-    let toks: Vec<&str> = s.split_whitespace().collect();
+    let toks: Vec<&str> = quoted_words(s);
     if toks.len() < 3 || !toks[1].eq_ignore_ascii_case("ROLE") {
         return None;
     }
@@ -40586,9 +40610,13 @@ fn plan_grant_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             role = rest.trim();
         }
     }
+    // a quoted name keeps its spaces ("FOR CVC" - core_0606); an unquoted
+    // one with whitespace is a multi-word or multi-role list this writer
+    // does not model
+    let quoted = role.starts_with('"') && role.ends_with('"') && role.len() > 1;
     let role = unquote_ident(role)?;
-    if role.contains(char::is_whitespace) {
-        return None; // a multi-word or multi-role list this writer does not model
+    if !quoted && role.contains(char::is_whitespace) {
+        return None;
     }
     let mut tail_end = s.len();
     let mut admin_option = false;
@@ -92082,7 +92110,9 @@ fn transcode_text(src: u8, dst: u8, s: String) -> Result<String, EvalErr> {
     }
     if carrier_src {
         let b = bytes();
-        return if dst == intl::CS_UTF8 {
+        // UNICODE_FSS is UTF-8 on the wire as UTF8 is (TYPE OF COLUMN over
+        // a UNICODE_FSS column, given a NONE literal - core_3100)
+        return if dst == intl::CS_UTF8 || dst == intl::CS_UNICODE_FSS {
             match std::str::from_utf8(&b) {
                 Ok(t) => Ok(t.to_string()),
                 Err(_) => Err(EvalErr::MalformedString),
