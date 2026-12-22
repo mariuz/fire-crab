@@ -34596,7 +34596,10 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
     for c in &typed {
         // a domain column: the domain's own type (its collation dropped -
         // a describe needs none)
-        let dom_ty = c.domain.as_deref().filter(|_| c.dtype == 0).and_then(|dn| domain_type_spelling(d, dn, false));
+        // (a domain with NOT NULL or a CHECK is spelled off its descriptor)
+        let dom_ty = c.domain.as_deref().filter(|_| c.dtype == 0).and_then(|dn| {
+            domain_type_spelling(d, dn, false).or_else(|| domain_descriptor(d, dn).map(|x| desc_type_sql_cs(&x)))
+        });
         let Some(ty) = dom_ty.or_else(|| coldef_type_sql(c)) else {
             if std::env::var("FC_SRV_TRACE").is_ok() {
                 eprintln!("[srv] late computed column: stored column {} not spelled", c.name);
