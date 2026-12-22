@@ -48471,6 +48471,9 @@ fn plan_upsert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
 }
 
 fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    if let Some(t) = dml_skip_locked(sql) {
+        return plan_update(&t, db_outer);
+    }
     // `... ORDER BY ... ROWS ...` - the statement before it, planned
     // here, and the tail ([plan_dml_limited])
     if let Some(p) = plan_dml_limited(sql, db_outer, true) {
@@ -49248,6 +49251,9 @@ fn kill_attachments(db: &Database, me: i32, which: &KillWhich) -> i32 {
 /// Parse `DELETE FROM <t> [WHERE <pred>]` and resolve it. Same
 /// contract as `plan_update`: None means SQL error, never a fallback.
 fn plan_delete(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    if let Some(t) = dml_skip_locked(sql) {
+        return plan_delete(&t, db_outer);
+    }
     if let Some(p) = plan_kill_attachments(sql) {
         return Some(p);
     }
@@ -52781,16 +52787,19 @@ fn execute_dml_collecting_inner(
             };
             // the ORDER BY / ROWS tail picks and orders the targets
             // ([apply_dml_limit]) before anything is judged or written
+            // SKIP LOCKED: the rows another transaction holds leave the
+            // stream BEFORE the ORDER BY / ROWS tail counts it (measured:
+            // `ROWS 5 TO 8` over 1..12 with 1 5 7 9 held is 8 10 11 12)
+            let mut found = found;
+            if SKIP_LOCKED_DML.with(|s| s.get()) {
+                drop_held_targets(db, &mut found);
+            }
             let found = apply_dml_limit(db, *rel, formats, limit.as_deref(), bounds, found)
                 .map_err(ExecErr::Eval)?;
             // NOTHING HAS BEEN WRITTEN YET, which is what makes the
             // wait possible: [execute_dml] releases the database's
             // write side, waits for the transaction that holds the row,
             // and runs this statement again.
-            let mut found = found;
-            if SKIP_LOCKED_DML.with(|s| s.get()) {
-                drop_held_targets(db, &mut found);
-            }
             if let Some(other) = blocking_transaction(db, &found) {
                 return Err(ExecErr::Conflict(other));
             }
@@ -53312,12 +53321,15 @@ fn execute_dml_collecting_inner(
             // is still holding is not this statement's to delete
             // the ORDER BY / ROWS tail picks and orders the targets
             // ([apply_dml_limit]) before anything is judged or written
-            let found = apply_dml_limit(db, *rel, formats, limit.as_deref(), bounds, found)
-                .map_err(ExecErr::Eval)?;
+            // SKIP LOCKED: the rows another transaction holds leave the
+            // stream BEFORE the ORDER BY / ROWS tail counts it (measured:
+            // `ROWS 5 TO 8` over 1..12 with 1 5 7 9 held is 8 10 11 12)
             let mut found = found;
             if SKIP_LOCKED_DML.with(|s| s.get()) {
                 drop_held_targets(db, &mut found);
             }
+            let found = apply_dml_limit(db, *rel, formats, limit.as_deref(), bounds, found)
+                .map_err(ExecErr::Eval)?;
             if let Some(other) = blocking_transaction(db, &found) {
                 return Err(ExecErr::Conflict(other));
             }
@@ -65331,6 +65343,44 @@ impl SkipHeld {
 impl Drop for SkipHeld {
     fn drop(&mut self) {
         fire_crab_ods::tra::set_skip_held(self.0);
+    }
+}
+
+/// `UPDATE` / `DELETE .. [ORDER BY ..] [ROWS ..] SKIP LOCKED [RETURNING ..]`
+/// (parse.y update_searched / delete_searched): the text without the
+/// clause, which is planned as any other - the clause acts at execute
+/// ([SkipLockedDml]). None: no such clause.
+fn dml_skip_locked(sql: &str) -> Option<String> {
+    let masked = mask_literals(&sql.to_ascii_uppercase());
+    let head = masked.trim_start();
+    if !(head.starts_with("UPDATE") || head.starts_with("DELETE")) {
+        return None;
+    }
+    let mut from = 0;
+    while let Some(k) = find_word_depth0(&masked, "SKIP", from) {
+        from = k + 4;
+        let rest = masked[from..].trim_start();
+        if rest.starts_with("LOCKED") && rest[6..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$')) {
+            let end = from + (masked[from..].len() - rest.len()) + 6;
+            return Some(format!("{} {}", sql[..k].trim_end(), sql[end..].trim_start()).trim_end().to_string());
+        }
+    }
+    None
+}
+
+/// A write under SKIP LOCKED while it lives ([SKIP_LOCKED_DML]), restored
+/// on every way out
+struct SkipLockedDml(bool);
+
+impl SkipLockedDml {
+    fn set(on: bool) -> SkipLockedDml {
+        SkipLockedDml(SKIP_LOCKED_DML.with(|s| s.replace(on)))
+    }
+}
+
+impl Drop for SkipLockedDml {
+    fn drop(&mut self) {
+        SKIP_LOCKED_DML.with(|s| s.set(self.0));
     }
 }
 
@@ -137550,6 +137600,7 @@ fn run_body_dml(
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!("[srv] psql dml: {}", sql);
     }
+    let _skip_dml = dml_skip_locked(sql).is_some().then(|| SkipLockedDml::set(true));
     let planned = match kind {
         DmlKind::Insert => plan_insert(sql, db),
         DmlKind::Update => plan_update(sql, db),
@@ -157669,6 +157720,8 @@ fn after_auth(
                     continue;
                 }
                 prime_ctx_tx(&mut database, &stmt_sql);
+                // UPDATE / DELETE .. SKIP LOCKED ([dml_skip_locked])
+                let _skip_dml = dml_skip_locked(&stmt_sql).is_some().then(|| SkipLockedDml::set(true));
                 // SELECT .. WITH LOCK takes its rows at its first fetch
                 // ([writelock_update_text])
                 pending_locks.remove(&cur_stmt);
