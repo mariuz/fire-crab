@@ -51,6 +51,14 @@ no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL fail
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
 
+## 2026-12-22 — SELECT .. WITH LOCK takes its rows, error codes in compiled bodies (`crates/wire`, `crates/dsql`)
+
+**Converted:**
+- `SELECT .. WITH LOCK` (and `FOR UPDATE WITH LOCK`) takes the rows it selects, as the engine's writelock does: a new version of each, its data unchanged, owned by the locker, with no trigger fired. A row another transaction holds makes the locker wait, or under NO WAIT is the update conflict, raised at the first fetch as the engine raises it. `SELECT .. WITH LOCK INTO` in a stored body takes its row too, and the body's `WHEN` sees the conflict. The clause was stripped before and locked nothing. Only the plain shape is taken - one table and an optional WHERE; the engine locks each row as it is fetched, where this takes every row the condition selects.
+- `GDSCODE`, `SQLCODE` and `SQLSTATE` in a compiled PSQL body: the stored BLR and the result are the engine's byte for byte.
+- `INSERT .. SELECT GEN_ID(..) .. ROWS n` draws one value per row inserted, and a `CAST(? AS T)` item is typed by its CAST.
+- core_5555, core_3736 and core_1606 pass.
+
 ## v0.5.24 — 2026-12-22
 
 EXECUTE STATEMENT .. ON EXTERNAL that recurses, in the caller's kind of transaction;
