@@ -394,8 +394,9 @@ tests that met one:
       psqlwrites' "MERGE, a record matched twice, taken once" read A=1 where the engine reads 3 once
       under a -j4 sweep (2026-12-21) and passed alone on the same binary - a flake to watch.
       `EXECUTE STATEMENT ... ON EXTERNAL` runs (21 of the 25 upstream tests that use it).
-      Open: row locks between attachments - a row the external attachment locked does not block
-      the caller, so core_5555 and core_3736's deadlock half fail; a select-list `?` that is
+      Open: SELECT .. WITH LOCK takes its rows only in the plain shape (one table, a WHERE) and
+      takes every row the condition selects where the engine locks each row as it is fetched;
+      core_3736's deadlock half; a select-list `?` that is
       neither a whole item nor `CAST(? AS T)` (`? + 1`) is still refused, and so is a late
       INSERT .. SELECT with RETURNING; core_1361: a join inside a UNION branch of a
       stored body (dsql compiles single-stream branches only) and the plan text MON$EXPLAINED_PLAN

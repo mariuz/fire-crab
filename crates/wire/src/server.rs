@@ -22649,7 +22649,17 @@ const DB_TRIG_TX_START: i64 = 8194;
 const DB_TRIG_TX_COMMIT: i64 = 8195;
 const DB_TRIG_TX_ROLLBACK: i64 = 8196;
 
+thread_local! {
+    /// A SELECT .. WITH LOCK is taking its rows ([writelock_update_text]):
+    /// the engine's VIO_writelock makes the new versions without firing a
+    /// trigger, so the same-values UPDATE that stands for it fires none
+    static WRITELOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigDef>> {
+    if WRITELOCK.with(|w| w.get()) {
+        return Some(Vec::new());
+    }
     let want_rel = rel_row_name(db, table);
     use fire_crab_ods::format::Value;
     // 1 INSERT, 2 UPDATE, 3 DELETE - the action slots' own numbering
@@ -65221,6 +65231,57 @@ fn first_unknown_relation(sql: &str, db: &Database) -> Option<(usize, usize, boo
 /// in place - leaving it lets the planner refuse rather than answer a row
 /// the engine never returns - and [PREPARE_REFUSAL] carries the engine's
 /// own -104 vector. See [with_lock_verdict] for the rule.
+/// THE ROWS A `SELECT .. WITH LOCK` RETURNS ARE TAKEN BY ITS TRANSACTION
+/// (vio.cpp VIO_writelock: a new version of each, its data unchanged, owned
+/// by the locker - through prepare_update, so a row another transaction
+/// holds waits, or under NO WAIT is the update conflict). The same effect
+/// here is `UPDATE <table> SET <col> = <col> [WHERE <the condition>]`, run
+/// before the rows are read, with no trigger fired ([WRITELOCK]). Only the
+/// plain shape: one table, an optional WHERE, nothing after it but the
+/// lock - FIRST / SKIP / ROWS / ORDER BY / SKIP LOCKED / FOR UPDATE keep
+/// the clause unacted on, as before. (The engine locks each row as it is
+/// FETCHED; this takes every row the condition selects.) None: not that
+/// shape.
+fn writelock_update_text(sql: &str, db: &Database) -> Option<String> {
+    let s = sql.trim().trim_end_matches(';').trim();
+    let up = mask_literals(&s.to_ascii_uppercase());
+    if find_word(&up, "SELECT", 0) != Some(0) {
+        return None;
+    }
+    let with = find_word_depth0(&up, "WITH", 0)?;
+    if up[with + 4..].trim() != "LOCK" {
+        return None;
+    }
+    for w in ["FIRST", "SKIP", "ROWS", "ORDER", "GROUP", "UNION", "JOIN", "FETCH", "OFFSET", "PLAN", "FOR", "DISTINCT", "HAVING", "SELECT"] {
+        let from = if w == "SELECT" { 6 } else { 0 };
+        if find_word_depth0(&up, w, from).is_some() {
+            return None;
+        }
+    }
+    let from = find_word_depth0(&up, "FROM", 0)?;
+    let wher = find_word_depth0(&up, "WHERE", from);
+    let table_end = wher.unwrap_or(with);
+    let table = s[from + 4..table_end].trim();
+    if table.is_empty() || up[from + 4..table_end].contains(',') {
+        return None;
+    }
+    let name = table.split_whitespace().next()?;
+    let rel = if name.starts_with('"') { name.trim_matches('"').to_string() } else { name.to_ascii_uppercase() };
+    if rel.contains('.') || rel.starts_with("RDB$") || rel.starts_with("MON$") || rel.starts_with("SEC$") {
+        return None;
+    }
+    let meta = db.relation_meta(&rel)?;
+    let formats = meta.formats.as_ref();
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
+    let col = meta.columns.iter().find(|c| !is_computed_fid(descs, c.field_id as usize))?;
+    let colq = format!("\"{}\"", col.name.trim_end().replace('"', "\"\""));
+    let cond = wher.map(|w| s[w + 5..with].trim()).filter(|c| !c.is_empty());
+    Some(match cond {
+        Some(c) => format!("UPDATE {} SET {} = {} WHERE {}", table, colq, colq, c),
+        None => format!("UPDATE {} SET {} = {}", table, colq, colq),
+    })
+}
+
 fn strip_row_locking(sql: &str, db: &Option<Database>) -> Option<String> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = mask_literals(&s.to_ascii_uppercase());
@@ -141413,6 +141474,17 @@ fn exec_psql_stmt_inner(
         // -313 the engine raises at prepare).
         TrigStmt::SelectInto { sql, into, binds, src_off, .. } => {
             let dests: Vec<Option<CastTarget>> = into.iter().map(|n| f.types.get(*n as usize).copied().flatten()).collect();
+            // `SELECT .. WITH LOCK INTO`: the row is taken first, as a DSQL
+            // one is ([writelock_update_text]); a row another transaction
+            // holds is the update conflict the body's WHEN sees (core_5555)
+            if let Some(full) = subst_body_query(sql, binds, f) {
+                if let Some(upd) = db.as_ref().and_then(|d| writelock_update_text(&full, d)) {
+                    WRITELOCK.with(|w| w.set(true));
+                    let locked = run_body_dml(&upd, db, ctx, DmlKind::Update);
+                    WRITELOCK.with(|w| w.set(false));
+                    locked?;
+                }
+            }
             // bound and served by the BLR route where it can be
             // ([select_into_bound]); the same INTO contract below
             if let Some((rows, cs, projected)) = select_into_bound(sql, binds, f, db, &dests) {
@@ -157450,6 +157522,28 @@ fn after_auth(
                     continue;
                 }
                 prime_ctx_tx(&mut database, &stmt_sql);
+                // SELECT .. WITH LOCK takes its rows first ([writelock_update_text])
+                if stmt_type_of(&plan) == 1 {
+                    if let Some(upd) = database.as_ref().and_then(|d| writelock_update_text(&stmt_sql, d)) {
+                        if let Some((lock_plan, _)) = plan_immediate(&upd, &database) {
+                            let ctx = SessionCtx { user, attach_id };
+                            WRITELOCK.with(|w| w.set(true));
+                            let locked = with_conflict_wait(&mut database, |db| execute_dml(&lock_plan, db, &bound_args, &ctx));
+                            WRITELOCK.with(|w| w.set(false));
+                            if std::env::var("FC_SRV_TRACE").is_ok() {
+                                eprintln!("[srv] with lock: {:?} -> {:?}", upd, locked.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                            }
+                            if let Err(e) = locked {
+                                match e {
+                                    ExecErr::Eval(ev) => respond_eval_error(&mut s, &mut enc, &ev)?,
+                                    ExecErr::Gds(code, _) => respond_error(&mut s, &mut enc, code)?,
+                                    _ => respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?,
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 // what the answer's object field carries: the
                 // transaction the client named - the OO client reads it
                 // back as its live transaction (client/interface.cpp:3802)
