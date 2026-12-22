@@ -53,6 +53,26 @@ no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL fail
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
 
+## 2026-12-22 — computed columns typed as the engine types them (`crates/wire`, `crates/dsql`)
+
+- A computed column the planner's own kind system did not type (a DECFLOAT
+  operand, SQRT, BLOB_APPEND, a CASE over them) is typed as the engine
+  types it: its expression is described over typed NULLs of the columns
+  before it, and its BLR comes from dsql over the new table's typed
+  catalog. A computed DECFLOAT stores precision 0. gh_7810's numeric and
+  zoned tables match the engine.
+- Computed columns at any position, before table constraints, beside
+  domain-typed columns (NOT NULL / CHECK / DEFAULT domains too), and with
+  a subquery correlated to their own table.
+- dsql types SysFunction results inside a CASE by the engine's laws:
+  makeDblDecResult (EXP LN LOG LOG10 POWER SQRT), makeDoubleResult (the
+  trigonometric functions), makeShortResult (SIGN ASCII_VAL
+  COMPARE_DECFLOAT TOTALORDER).
+- A select item that is a parenthesised column - `(EMP_NO)`, `((X))` - is
+  that column; it was refused.
+- Five recorded refusals in dmlcheck, ddlref and qshape now answer and
+  are compared with the engine.
+
 ## v0.5.26 — 2026-12-22
 
 WITH LOCK in stored bodies, taken per row by the BLR executor;
