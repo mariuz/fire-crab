@@ -19,7 +19,8 @@
 # format/field-count, the engine inserting + evaluating from fc's file,
 # a fire-crab-served SELECT over OLD rows, an fc SET DEFAULT on the
 # computed table (runtime re-emit teeth) compared byte-for-byte again,
-# and gbak + gfix. INT128 results and computed-over-computed refuse.
+# and gbak + gfix. A computed column over a computed one is typed by the
+# describe CREATE TABLE uses (it was refused) and rides the same checks.
 #
 #   qa/serve-real-altercomputed.sh [port]
 #
@@ -48,6 +49,7 @@ A1="ALTER TABLE AT1 ADD C COMPUTED BY (A+B)"
 A2="ALTER TABLE AT2 ADD B BIGINT"
 A4="ALTER TABLE AT2 ADD X COMPUTED BY (B*2)"
 A3="ALTER TABLE AT2 ALTER COLUMN A SET DEFAULT 5"
+A5="ALTER TABLE AT1 ADD Y COMPUTED BY (C+1)"
 
 for db in "$REF" "$WORK"; do
 "$ISQL" -q -b -user "$U" -pas "$P" <<EOF || { echo "FAIL create $db"; exit 1; }
@@ -56,7 +58,7 @@ $BASE
 EOF
 done
 "$ISQL" -q -b -user "$U" -pas "$P" "$REF" <<EOF || { echo "FAIL ref alters"; exit 1; }
-$A1; $A2; COMMIT; $A4; COMMIT; $A3; COMMIT;
+$A1; $A2; COMMIT; $A4; COMMIT; $A5; COMMIT; $A3; COMMIT;
 EOF
 
 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >/tmp/fc-serve-altcomp.log 2>&1 &
@@ -112,9 +114,9 @@ check "fire-crab: ALTER ADD a plain BIGINT to a computed table" "$(node_run "$A2
 # differential is serve-real-computed128; here it rides the catalog
 # and format comparisons below
 check "fire-crab: ALTER ADD an INT128-promoted computed column" "$(node_run "$A4")" "OK"
-case "$(node_run 'ALTER TABLE AT1 ADD Y COMPUTED BY (C+1)')" in
-    ERR*) echo "OK   computed-over-computed is refused (not typed wrong)" ;;
-    *) echo "DIFF computed-over-computed refusal"; fail=1 ;; esac
+# computed over computed: typed by the describe (the catalog and format
+# comparisons below hold it against the engine's own ADD)
+check "fire-crab: ALTER ADD a computed column over a computed one" "$(node_run "$A5")" "OK"
 # the added column evaluates over OLD rows (old-format records promote)
 check "fire-crab serves the added column over pre-ALTER rows" \
     "$(node_run 'SELECT A, B, C FROM AT1')" "1|2|3 / 7|NULL|NULL"
@@ -147,7 +149,7 @@ SQL
 }
 work_c=$(catq "$WORK")
 check "computed catalog + format/field counts match the engine" "$work_c" "$(catq "$REF")"
-case "$work_c" in *"AT1|2|3"*) echo "OK   vacuous-guard: the ALTER bumped AT1 to format 2, 3 fields" ;;
+case "$work_c" in *"AT1|3|4"*) echo "OK   vacuous-guard: the ALTERs bumped AT1 to format 3, 4 fields" ;;
     *) echo "DIFF vacuous fmt"; echo "     $work_c"; fail=1 ;; esac
 
 # both tables' NEWEST format descriptor, byte for byte

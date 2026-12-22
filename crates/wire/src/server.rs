@@ -34568,6 +34568,89 @@ fn coldef_type_sql(c: &fire_crab_ods::ddl::ColumnDef) -> Option<String> {
     })
 }
 
+/// A computed column's field, typed from the DESCRIBE of its expression
+/// (`pc`) or from its DECLARED type: a declared one keeps its type (a text
+/// the database's default set, an integer or DECFLOAT its precision); an
+/// untyped text of the attachment's literals is of the attachment's set.
+/// The second answer says the type was declared. Shared by CREATE TABLE
+/// ([plan_create_table_late]) and ALTER TABLE ADD ([plan_add_computed_described]).
+fn computed_col_type(
+    pc: &ProjCol,
+    name: &str,
+    declared: Option<fire_crab_ods::ddl::ColumnDef>,
+    dflt: u8,
+    tr: &dyn Fn(&str),
+) -> Option<(fire_crab_ods::ddl::ColumnDef, bool)> {
+    let Some(mut col) = projcol_to_coldef(pc, name) else { tr(&format!("{}: sqltype {} has no column type", name, pc.sql_type)); return None };
+    // a text column's format descriptor carries its set as the ttype
+    // (the set's default collation), as a declared column's does: the
+    // read casts to the field ([computed_field_target])
+    if matches!(col.dtype, dtype::TEXT | dtype::VARYING) && col.sub_type == 0 {
+        col.sub_type = i16::from(col.charset_id.unwrap_or(0));
+    }
+    let typed_decl = declared.is_some();
+    if let Some(dc) = declared {
+        col = dc;
+        if col.domain.is_some() {
+            tr(&format!("{}: a domain-typed computed column", name));
+            return None;
+        }
+        // a text with no set of its own takes the database's default
+        apply_db_charset(std::slice::from_mut(&mut col), dflt);
+        // a computed integer or DECFLOAT stores its type's precision
+        // where a stored one stores 0 (measured: INTEGER COMPUTED BY
+        // is 9, SMALLINT 4, BIGINT 18, INT128 38, DECFLOAT(16) 16)
+        if col.precision.unwrap_or(0) == 0 {
+            col.precision = match col.dtype {
+                dtype::SHORT => Some(4),
+                dtype::LONG => Some(9),
+                dtype::INT64 => Some(18),
+                dtype::INT128 => Some(38),
+                dtype::DEC64 => Some(16),
+                dtype::DEC128 => Some(34),
+                _ => col.precision,
+            };
+        }
+    }
+    // a text of the ATTACHMENT's set (its literals): the engine stores
+    // the set the statement ran under - created under a UTF8
+    // attachment, `'Is ' || IIF(..)` is a UTF8 VARCHAR(40) of 160
+    // bytes (measured on 2182), where the view path keeps NONE
+    if !typed_decl && matches!(pc.sql_type & !1, 448 | 452) && view_text_cs(pc).is_none() {
+        let att = CURRENT_ATT_CS.with(|c| c.get());
+        let bpc = fire_crab_ods::intl::bytes_per_char(att).max(1) as u16;
+        let chars = pc.length.max(0) as u16;
+        let bytes = chars.checked_mul(bpc)?;
+        col.charset_id = Some(att);
+        // ...and the format's descriptor carries it as the ttype (the
+        // set's default collation), as a declared column's does
+        col.sub_type = i16::from(att);
+        col.char_len = Some(chars);
+        col.length = if col.dtype == dtype::VARYING { bytes.checked_add(2)? } else { bytes };
+    }
+    Some((col, typed_decl))
+}
+
+/// The computed field's last touches once its BLR is compiled: the
+/// precision the catalog stores and the source/BLR pair.
+fn computed_col_finish(
+    mut col: fire_crab_ods::ddl::ColumnDef,
+    typed_decl: bool,
+    src: String,
+    blr: Vec<u8>,
+) -> fire_crab_ods::ddl::ColumnDef {
+    // a computed DECFLOAT stores precision 0 (an engine probe), not the
+    // 16 / 34 a stored one carries
+    let precision = if !typed_decl && matches!(col.dtype, dtype::DEC64 | dtype::DEC128) {
+        col.precision = None;
+        Some(0)
+    } else {
+        col.precision.take()
+    };
+    col.computed = Some(fire_crab_ods::ddl::ComputedCol { source: src, blr, precision });
+    col
+}
+
 /// CREATE TABLE whose computed columns the planner's own typing
 /// ([computed_kind], the exact-integer ranks) does not reach - a DECFLOAT
 /// operand, a function (`SQRT`, `BLOB_APPEND`), a CASE of texts. The engine
@@ -34698,53 +34781,7 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         }
         let out = output_cols_of(&p);
         let [pc] = out.as_slice() else { tr(&format!("{}: {} output columns", name, out.len())); return None };
-        let Some(mut col) = projcol_to_coldef(pc, &name) else { tr(&format!("{}: sqltype {} has no column type", name, pc.sql_type)); return None };
-        // a text column's format descriptor carries its set as the ttype
-        // (the set's default collation), as a declared column's does: the
-        // read casts to the field ([computed_field_target])
-        if matches!(col.dtype, dtype::TEXT | dtype::VARYING) && col.sub_type == 0 {
-            col.sub_type = i16::from(col.charset_id.unwrap_or(0));
-        }
-        let typed_decl = declared.is_some();
-        if let Some(dc) = declared {
-            col = dc;
-            if col.domain.is_some() {
-                tr(&format!("{}: a domain-typed computed column", name));
-                return None;
-            }
-            // a text with no set of its own takes the database's default
-            apply_db_charset(std::slice::from_mut(&mut col), dflt);
-            // a computed integer or DECFLOAT stores its type's precision
-            // where a stored one stores 0 (measured: INTEGER COMPUTED BY
-            // is 9, SMALLINT 4, BIGINT 18, INT128 38, DECFLOAT(16) 16)
-            if col.precision.unwrap_or(0) == 0 {
-                col.precision = match col.dtype {
-                    dtype::SHORT => Some(4),
-                    dtype::LONG => Some(9),
-                    dtype::INT64 => Some(18),
-                    dtype::INT128 => Some(38),
-                    dtype::DEC64 => Some(16),
-                    dtype::DEC128 => Some(34),
-                    _ => col.precision,
-                };
-            }
-        }
-        // a text of the ATTACHMENT's set (its literals): the engine stores
-        // the set the statement ran under - created under a UTF8
-        // attachment, `'Is ' || IIF(..)` is a UTF8 VARCHAR(40) of 160
-        // bytes (measured on 2182), where the view path keeps NONE
-        if !typed_decl && matches!(pc.sql_type & !1, 448 | 452) && view_text_cs(pc).is_none() {
-            let att = CURRENT_ATT_CS.with(|c| c.get());
-            let bpc = fire_crab_ods::intl::bytes_per_char(att).max(1) as u16;
-            let chars = pc.length.max(0) as u16;
-            let bytes = chars.checked_mul(bpc)?;
-            col.charset_id = Some(att);
-            // ...and the format's descriptor carries it as the ttype (the
-            // set's default collation), as a declared column's does
-            col.sub_type = i16::from(att);
-            col.char_len = Some(chars);
-            col.length = if col.dtype == dtype::VARYING { bytes.checked_add(2)? } else { bytes };
-        }
+        let (mut col, typed_decl) = computed_col_type(pc, &name, declared, dflt, &tr)?;
         // the columns typed so far, for a CASE / IIF over them to unify
         let typed_cat: Vec<(String, Option<fire_crab_dsql::TypeSpec>)> = typed
             .iter()
@@ -34766,15 +34803,7 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         let Some(ty) = coldef_type_sql(&col) else { tr(&format!("{}: its type is not spelled", name)); return None };
         nulls.push(format!("CAST(NULL AS {}) AS \"{}\"", ty, name.replace('"', "\"\"")));
         typed.push(col.clone());
-        // a computed DECFLOAT stores precision 0 (an engine probe), not the
-        // 16 / 34 a stored one carries
-        let precision = if !typed_decl && matches!(col.dtype, dtype::DEC64 | dtype::DEC128) {
-            col.precision = None;
-            Some(0)
-        } else {
-            col.precision.take()
-        };
-        col.computed = Some(fire_crab_ods::ddl::ComputedCol { source: src, blr, precision });
+        let col = computed_col_finish(col, typed_decl, src, blr);
         cols.insert(at, col);
     }
     Some((plan, descs))
@@ -41318,6 +41347,116 @@ fn plan_alter_table_clause(one: &str, db: &Option<Database>) -> Option<(Plan, Ve
         .or_else(|| plan_alter_column_rename(one))
 }
 
+/// ALTER TABLE ADD of an UNTYPED computed column whose expression is
+/// integer arithmetic over plain stored columns: the result type inferred
+/// from the catalog ([infer_computed_type]).
+fn plan_add_computed_inferred(
+    table: &str,
+    cname: &str,
+    src: &str,
+    db: &Option<Database>,
+) -> Option<(Plan, Vec<Descriptor>)> {
+    let db = db.as_ref()?;
+    let columns = db.columns(table);
+    let meta = db.relation_meta(table)?; // see [crate::mdc]
+    let rel = meta.id;
+    let formats = meta.formats.as_ref().clone();
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
+    let expr = parse_expr(src)?;
+    // a reference types as a plain stored exact-integer column: not
+    // another computed one (offset 0), no NUMERIC scale/sub_type.
+    // A plain INT128 column ranks Int128 here (the computed surface
+    // carries it since inc 121); the CHECK paths keep the narrower
+    // dtype_rank and still refuse INT128 references.
+    let field_rank = |name: &str| {
+        let rc = columns.iter().find(|c| c.name == name)?;
+        let d = descs.get(rc.field_id as usize)?;
+        if (d.offset == 0 && d.length != 0) || d.scale != 0 || d.sub_type != 0 {
+            return None;
+        }
+        if d.dtype == fire_crab_ods::format::dtype::INT128 {
+            return Some(IntRank::Int128);
+        }
+        dtype_rank(d.dtype)
+    };
+    if !expr_all_plain(&expr) {
+        return None; // NEW./OLD. do not exist in a computed column
+    }
+    let (field_type, dt, length, precision) = infer_computed_type(&expr, &field_rank)?;
+    let col = fire_crab_ods::ddl::ColumnDef {
+        blob_coll: 0,
+        name: cname.to_string(),
+        field_type,
+        dtype: dt,
+        length,
+        scale: 0,
+        sub_type: 0,
+        char_len: None,
+        precision: None, // computed: ComputedCol carries it
+        binary: false,
+        dims: Vec::new(),
+        segment_length: None,
+        charset_id: None,
+        not_null: false,
+        not_null_constraint: false,
+        not_null_at: 0,
+        not_null_name: None,
+        default: None,
+        domain: None,
+        identity: None,
+        computed: Some(fire_crab_ods::ddl::ComputedCol {
+            source: src.to_string(),
+            blr: expr_with_context(&expr, 0).to_blr(),
+            precision: Some(precision),
+        }),
+    };
+    return Some((
+        Plan::AlterTableAdd { table: table.to_string(), col },
+        Vec::new(),
+    ));
+}
+
+/// ALTER TABLE ADD of a computed column typed as CREATE TABLE types one
+/// ([computed_col_type]): the DESCRIBE of `SELECT <expr> FROM <table>` -
+/// the table's own columns, computed ones read as their sources - or the
+/// DECLARED type, and the BLR compiled over the table's typed columns.
+/// Measured on 2182: `ADD OCCURRED INT COMPUTED BY (CASE WHEN TMS <
+/// CURRENT_TIMESTAMP THEN 1 ELSE 0 END)` (core_4937).
+fn plan_add_computed_described(
+    table: &str,
+    cname: String,
+    src: String,
+    declared: Option<fire_crab_ods::ddl::ColumnDef>,
+    db: &Option<Database>,
+) -> Option<(Plan, Vec<Descriptor>)> {
+    let d = db.as_ref()?;
+    if d.columns(table).iter().any(|c| c.name == cname) {
+        return None; // the engine's duplicate-column error, not answered here
+    }
+    let tr = |why: &str| {
+        if std::env::var("FC_SRV_TRACE").is_ok() {
+            eprintln!("[srv] add computed column: {}", why);
+        }
+    };
+    let probe = format!("SELECT {} FROM \"{}\"", src, table.replace('"', "\"\""));
+    let mut params = Vec::new();
+    let Some(p) = plan_query_inner(&probe, db, &mut params) else { tr(&format!("{} not described: {}", cname, probe)); return None };
+    if !params.is_empty() || matches!(p, Plan::Refused | Plan::RefusedEval(_)) {
+        tr(&format!("{} refused: {}", cname, probe));
+        return None;
+    }
+    let out = output_cols_of(&p);
+    let [pc] = out.as_slice() else { return None };
+    let dflt = db_default_charset(&d.bytes(), d.page_size);
+    let (col, typed_decl) = computed_col_type(pc, &cname, declared, dflt, &tr)?;
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &probe));
+    let blr = fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), table);
+    fire_crab_dsql::set_catalog(Vec::new());
+    let Some(blr) = blr else { tr(&format!("{}: dsql does not compile {} over {}", cname, src, table)); return None };
+    let col = computed_col_finish(col, typed_decl, src, blr);
+    Some((Plan::AlterTableAdd { table: table.to_string(), col }, Vec::new()))
+}
+
 fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
@@ -41414,69 +41553,22 @@ fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
             Vec::new(),
         ));
     }
-    // ADD <name> COMPUTED [BY] (<expr>) / GENERATED ALWAYS AS (<expr>):
-    // the result type is inferred from the CATALOG's existing columns
-    // (needs the attached database - the statement's text has no types)
-    if let Some((cname, src)) = parse_computed_item(tail) {
-        let db_outer = db;
-    let db = db.as_ref()?;
-        let columns = db.columns(table);
-        let meta = db.relation_meta(table)?; // see [crate::mdc]
-        let rel = meta.id;
-        let formats = meta.formats.as_ref().clone();
-        let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
-        let expr = parse_expr(&src)?;
-        // a reference types as a plain stored exact-integer column: not
-        // another computed one (offset 0), no NUMERIC scale/sub_type.
-        // A plain INT128 column ranks Int128 here (the computed surface
-        // carries it since inc 121); the CHECK paths keep the narrower
-        // dtype_rank and still refuse INT128 references.
-        let field_rank = |name: &str| {
-            let rc = columns.iter().find(|c| c.name == name)?;
-            let d = descs.get(rc.field_id as usize)?;
-            if (d.offset == 0 && d.length != 0) || d.scale != 0 || d.sub_type != 0 {
-                return None;
+    // ADD <name> [<type>] COMPUTED [BY] (<expr>) / GENERATED ALWAYS AS
+    // (<expr>): an untyped integer expression over plain columns is typed
+    // by [plan_add_computed_inferred] (pinned byte for byte by
+    // altercomputed); a DECLARED type, and every expression that law
+    // does not reach, by the describe CREATE TABLE uses
+    // ([plan_add_computed_described])
+    let computed_item = parse_computed_item(tail)
+        .map(|(n, src)| (n, src, None))
+        .or_else(|| parse_typed_computed_item(tail).map(|(c, src)| (c.name.clone(), src, Some(c))));
+    if let Some((cname, src, declared)) = computed_item {
+        if declared.is_none() {
+            if let Some(p) = plan_add_computed_inferred(table, &cname, &src, db) {
+                return Some(p);
             }
-            if d.dtype == fire_crab_ods::format::dtype::INT128 {
-                return Some(IntRank::Int128);
-            }
-            dtype_rank(d.dtype)
-        };
-        if !expr_all_plain(&expr) {
-            return None; // NEW./OLD. do not exist in a computed column
         }
-        let (field_type, dt, length, precision) = infer_computed_type(&expr, &field_rank)?;
-        let col = fire_crab_ods::ddl::ColumnDef {
-            blob_coll: 0,
-            name: cname,
-            field_type,
-            dtype: dt,
-            length,
-            scale: 0,
-            sub_type: 0,
-            char_len: None,
-            precision: None, // computed: ComputedCol carries it
-            binary: false,
-            dims: Vec::new(),
-            segment_length: None,
-            charset_id: None,
-            not_null: false,
-            not_null_constraint: false,
-            not_null_at: 0,
-            not_null_name: None,
-            default: None,
-            domain: None,
-            identity: None,
-            computed: Some(fire_crab_ods::ddl::ComputedCol {
-                source: src,
-                blr: expr_with_context(&expr, 0).to_blr(),
-                precision: Some(precision),
-            }),
-        };
-        return Some((
-            Plan::AlterTableAdd { table: table.to_string(), col },
-            Vec::new(),
-        ));
+        return plan_add_computed_described(table, cname, src, declared, db);
     }
     let (col, col_key) = parse_column_def(&s[add_kw + "ADD".len()..])?;
     // a NOT NULL column is carried ([fire_crab_ods::ddl::alter_table_add_column]:

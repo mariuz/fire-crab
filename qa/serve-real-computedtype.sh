@@ -214,6 +214,39 @@ if [ "$ve" = "$vf" ]; then echo "OK   views over computed columns and with a PLA
 else echo "FAIL views over computed columns and with a PLAN agree, catalog and BLR"
     diff <(printf '%s' "$ve" | tr '|' '\n') <(printf '%s' "$vf" | tr '|' '\n') | head -12 | sed 's/^/     /'; fail=1; fi
 
+# ALTER TABLE ADD OF A COMPUTED COLUMN typed as CREATE TABLE types one:
+# a DECLARED type, or the describe of an expression the narrow integer
+# law does not reach (a CASE over a TIMESTAMP and CURRENT_TIMESTAMP, a
+# text). fc refused every typed ADD and every such expression (core_4937).
+alter_side() { # <dsn> <tag> -> catalog | values | describe, one line
+    local f="$D/computedtype_al_$2.fdb"; rm -f "$f"
+    echo "create database '$1:$f' user '$U' password '$P';" | "$ISQL" -q -user "$U" -pas "$P" >/dev/null 2>&1
+    "$ISQL" -q -user "$U" -pas "$P" "$1:$f" 2>&1 <<'SQL' | sed 's/  */ /g' | grep -vE '^$|^BL [0-9a-f]+:[0-9a-f]+' | tr '\n' '|'
+create table a1(id int, tms timestamp, s varchar(5), c computed by (id * 2));
+commit;
+alter table a1 add occurred int computed by (case when tms < current_timestamp then 1 else 0 end);
+alter table a1 add o2 computed by (case when tms < current_timestamp then 1 else 0 end);
+alter table a1 add t1 varchar(8) computed by (s || '!');
+alter table a1 add t2 computed by ('<' || s || '>');
+alter table a1 add n1 numeric(9,2) computed by (id / 3.0);
+alter table a1 add cc bigint computed by (c + 1);
+commit;
+insert into a1(id, tms, s) values (7, timestamp '2000-01-01 00:00:00', 'ab');
+commit;
+set list on; set blob all;
+select rf.rdb$field_name nm, f.rdb$field_type ft, f.rdb$field_length fl, f.rdb$field_scale sc, f.rdb$field_sub_type st, f.rdb$field_precision pr, f.rdb$character_set_id cs, f.rdb$character_length cl, f.rdb$computed_blr bl from rdb$relation_fields rf join rdb$fields f on f.rdb$field_name = rf.rdb$field_source where rf.rdb$relation_name = 'A1' order by rf.rdb$field_position;
+select occurred, o2, t1, t2, n1, cc from a1;
+set list off;
+set sqlda_display on;
+select occurred, o2, t1, t2, n1, cc from a1;
+SQL
+    rm -f "$f"
+}
+ae=$(alter_side "127.0.0.1/3050" e); af=$(alter_side "127.0.0.1/$PORT" f)
+if [ "$ae" = "$af" ]; then echo "OK   computed columns ADDed by ALTER TABLE, typed and described, agree (${#ae} bytes)";
+else echo "FAIL computed columns ADDed by ALTER TABLE, typed and described, agree"
+    diff <(printf '%s' "$ae" | tr '|' '\n') <(printf '%s' "$af" | tr '|' '\n') | head -14 | sed 's/^/     /'; fail=1; fi
+
 # AN EXPRESSION INDEX OVER A COMPUTED COLUMN: the expression reads the
 # column's own source, as a SELECT does (fc refused `COMPUTED BY (T)` over
 # `T COMPUTED BY (S)`: core_4707, core_4673, core_5118). fc builds the
