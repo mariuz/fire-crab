@@ -60,6 +60,23 @@ Computed columns typed by describing their expression, at any
 position and beside domains; parenthesised columns. The full sweep: 644 gates, 30,876 checks the same as the engine.
 The upstream suite: 1191 of 2893.
 
+## 2026-12-22 — declared-type computed columns; gh_7810 (`crates/wire`)
+
+- `<name> <type> COMPUTED BY (<expr>)` is created: the field keeps the
+  declared type (a computed integer or DECFLOAT stores its type's
+  precision), the BLR is the expression's own, as on the engine. It was
+  refused.
+- A computed column is read through its declared field, as the engine's
+  blr_cast to the field format: a text one takes the field's width, pad,
+  set and the 22001 truncation; DECFLOAT and temporal fields too.
+- A text computed by literals is stored in the set the CREATE ran under,
+  and read in that set by any attachment: gh_7810 passes.
+- RETURNING an expression over a computed column (`RETURNING CC + 0`,
+  `RETURNING E03 COLLATE UNICODE_CI`) answers; it was refused.
+- `SUBSTRING(BLOB_APPEND(..))` is a blob, so a BLOB_APPEND over it works;
+  a user-sub_type blob's IS NULL in a join (RDB$COMPUTED_BLR) answers.
+- `SIGN(x)` in arithmetic is a SMALLINT of scale 0.
+
 ## 2026-12-22 — computed columns typed as the engine types them (`crates/wire`, `crates/dsql`)
 
 - A computed column the planner's own kind system did not type (a DECFLOAT
