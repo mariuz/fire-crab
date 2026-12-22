@@ -398,6 +398,7 @@ tests.bugs.core_4477_test::test_1
 tests.bugs.core_4480_test::test_1
 tests.bugs.core_4488_test::test_1
 tests.bugs.core_4497_test::test_1
+tests.bugs.core_4561_test::test_1
 tests.bugs.core_4570_test::test_1
 tests.bugs.core_4572_test::test_1
 tests.bugs.core_4574_test::test_1

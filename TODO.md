@@ -394,9 +394,9 @@ tests that met one:
       psqlwrites' "MERGE, a record matched twice, taken once" read A=1 where the engine reads 3 once
       under a -j4 sweep (2026-12-21) and passed alone on the same binary - a flake to watch.
       `EXECUTE STATEMENT ... ON EXTERNAL` runs (21 of the 25 upstream tests that use it).
-      Open: SELECT .. WITH LOCK takes its rows only in the plain shape (one table, a WHERE) and
-      takes every row the condition selects (at the first fetch) where the engine locks each row
-      as it is fetched; a select-list `?` that is
+      Open: a client's SELECT .. WITH LOCK, and a body's loop the BLR executor declines, take
+      their rows only in the plain shape (one table, a WHERE, ORDER BY) and all at once where the
+      engine locks each row as it is fetched (a compiled body's loop locks per row); a select-list `?` that is
       neither a whole item nor `CAST(? AS T)` (`? + 1`) is still refused, and so is a late
       INSERT .. SELECT with RETURNING; core_1361: a join inside a UNION branch of a
       stored body (dsql compiles single-stream branches only) and the plan text MON$EXPLAINED_PLAN

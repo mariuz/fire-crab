@@ -16608,14 +16608,13 @@ impl<'a> P<'a> {
             }
         }
         self.skip_for_update()?;
-        // WITH LOCK - probed beside a WHERE and alone; the shapes
-        // beyond the probes (aggregates, FIRST/SKIP, ORDER BY) refuse
+        // WITH LOCK - beside a WHERE, FIRST / SKIP and ORDER BY: GEN_rse
+        // (gen.cpp) writes blr_writelock right after the streams, before
+        // first, skip, the boolean and the sort, which is where the
+        // emitter puts it (core_4561); aggregates and joins refuse
         let lock = if self.kw("WITH") {
             if !self.kw("LOCK")
                 || aggregate
-                || first.is_some()
-                || skip.is_some()
-                || !sort.is_empty()
                 || !joins.is_empty()
                 || has_wins
                 || stream.derived.is_some()
@@ -17838,11 +17837,12 @@ impl<'a> P<'a> {
         }
         self.sub = saved;
         self.skip_for_update()?;
-        // WITH LOCK - refused over aggregates and sorts (unprobed)
+        // WITH LOCK - beside a sort too: blr_writelock precedes the
+        // boolean and the sort in GEN_rse (gen.cpp); aggregates and joins
+        // refuse
         let lock = if self.kw("WITH") {
             if !self.kw("LOCK")
                 || aggregate
-                || !sort.is_empty()
                 || !joins.is_empty()
             {
                 return None;
@@ -24667,8 +24667,6 @@ mod tests {
         for sql in [
             // WITH LOCK over an aggregate: unprobed
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR SELECT COUNT(*) FROM U2 WITH LOCK INTO :R1 DO SUSPEND; END",
-            // WITH LOCK beside ORDER BY: unprobed emission order
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR SELECT UID FROM U2 ORDER BY UID WITH LOCK INTO :R1 DO SUSPEND; END",
         ] {
             assert!(compile_procedure(sql).is_none(), "{sql} was compiled");
         }

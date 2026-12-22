@@ -38,6 +38,7 @@ pub mod cvt_datetime;
 
 mod blr {
     pub const ASSIGNMENT: u8 = 1;
+    pub const WRITELOCK: u8 = 179;
     pub const BEGIN: u8 = 2;
     pub const DECLARE: u8 = 3;
     pub const MESSAGE: u8 = 4;
@@ -533,6 +534,9 @@ pub struct Rse {
     pub plan_indices: Vec<String>,
     /// blr_singular: at most one row - a second is a genuine error
     pub singular: bool,
+    /// blr_writelock (SELECT .. WITH LOCK): every row the cursor fetches
+    /// is taken by the transaction ([Exec::writelock])
+    pub lock: bool,
 }
 
 /// A statement node of the looper's subset.
@@ -1677,6 +1681,7 @@ impl<'a> P<'a> {
                     project: Vec::new(),
                     plan_indices: Vec::new(),
                     singular: false,
+                    lock: false,
                 });
             }
             blr::UNION => {
@@ -1820,9 +1825,16 @@ impl<'a> P<'a> {
         let mut skip = None;
         let mut project = Vec::new();
         let mut plan_indices = Vec::new();
+        let mut lock = false;
         loop {
             match self.u8()? {
                 blr::BOOLEAN => boolean = Some(self.boolean()?),
+                // (a request that may not write may not lock either: the
+                // read-only parse refuses, and the writing route takes it)
+                blr::WRITELOCK if self.allow_writes => {
+                    lock = true;
+                    self.writes = true;
+                }
                 blr::FIRST => first = Some(self.expr()?),
                 blr::SKIP => skip = Some(self.expr()?),
                 blr::PROJECT => {
@@ -1902,6 +1914,7 @@ impl<'a> P<'a> {
             project,
             plan_indices,
             singular: false,
+            lock,
         })
     }
 
@@ -4848,6 +4861,11 @@ impl FieldWalker {
     }
     fn rse(&mut self, r: &Rse) {
         self.stream(&r.stream);
+        // a locked row is written back whole ([Exec::writelock]): every
+        // field of it is read, not only those the query names
+        if let (true, Stream::Relation { context, .. }) = (r.lock, &r.stream) {
+            self.whole.insert(*context);
+        }
         if let Some(b) = &r.boolean {
             self.boolean(b);
         }
@@ -7056,6 +7074,9 @@ struct Exec<'a> {
     /// the records whose dead head the request backed out before writing
     /// ([PageOp::Clear]), and the data of the version they went back to
     cleared: std::collections::HashMap<(u16, u64), Vec<u8>>,
+    /// the records a WITH LOCK cursor took ([Exec::writelock]): written
+    /// unchanged, so a positioned write over one is still the loop's row
+    locked: std::collections::HashSet<(u16, u64)>,
     /// the records whose head was THE TRANSACTION'S OWN when the request
     /// first wrote them (an earlier statement's version), as they were:
     /// written again in place, and what an undo writes back
@@ -7410,6 +7431,7 @@ fn bind_and_execute_mode_inner(
         place_hints: Default::default(),
         placeable: Default::default(),
         cleared: Default::default(),
+        locked: Default::default(),
         owned: Default::default(),
         marked: statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default(),
         fired_alone: None,
@@ -8062,6 +8084,17 @@ impl<'a> Exec<'a> {
                     }
                 }
                 let mut ahead = ahead.into_iter();
+                // WITH LOCK over one relation: each row is taken as it is
+                // fetched, before the body sees it
+                let lock_rel = match &rse.stream {
+                    Stream::Relation { name, context } if rse.lock => Some((name.clone(), *context)),
+                    _ if rse.lock => {
+                        self.open_rses.truncate(open);
+                        self.merged.truncate(merges);
+                        return Err("WITH LOCK over a stream that is no relation unconverted".into());
+                    }
+                    _ => None,
+                };
                 // (an error leaves the loop's savepoint to the block that handles it)
                 let save = self.save_enter(SaveKind::For);
                 for binding in bindings {
@@ -8071,7 +8104,11 @@ impl<'a> Exec<'a> {
                     self.for_depth += 1;
                     self.store_of_for = direct;
                     self.ready = ahead.next();
-                    let r = self.stmt(body);
+                    let r = match &lock_rel {
+                        Some((name, ctx)) => self.writelock(name, *ctx),
+                        None => Ok(()),
+                    };
+                    let r = r.and_then(|_| self.stmt(body));
                     self.store_of_for = false;
                     self.for_depth -= 1;
                     self.frames.truncate(depth);
@@ -8250,7 +8287,7 @@ impl<'a> Exec<'a> {
                 // since, it is not what the loop holds
                 let rel = resolve_relation(self.file, self.page_size, relation)
                     .ok_or_else(|| format!("relation {} not found", relation))?;
-                if self.overlay.get(&rel).is_some_and(|o| o.contains_key(&recno)) {
+                if self.overlay.get(&rel).is_some_and(|o| o.contains_key(&recno)) && !self.locked.contains(&(rel, recno)) {
                     return Err("a positioned write of a record already written unconverted".into());
                 }
                 self.stmt(write)?;
@@ -10200,6 +10237,39 @@ impl<'a> Exec<'a> {
     /// first. So it refuses where a cursor around the writing loop names
     /// the relation anywhere in its rse, or calls a function (which may
     /// read anything) - the rule a store under a cursor goes by.
+    /// VIO_writelock: the record the cursor stands on gets a new version,
+    /// its data unchanged, owned by this transaction - through the update
+    /// conflict check a write takes (`prepare_update`), with no trigger,
+    /// no constraint and no count. A record already this request's needs
+    /// nothing more.
+    fn writelock(&mut self, relation: &str, context: u8) -> Result<(), String> {
+        let f = self
+            .frames
+            .iter()
+            .rfind(|f| f.context == context)
+            .ok_or_else(|| format!("context {} not bound", context))?;
+        let Some(recno) = f.recno else {
+            return Err("a locked row that is no record".into());
+        };
+        if recno >= NEW_RECORD {
+            return Ok(());
+        }
+        let row = (*f.row).clone();
+        let rel = resolve_relation(self.file, self.page_size, relation)
+            .ok_or_else(|| format!("relation {} not found", relation))?;
+        if self.overlay.get(&rel).is_some_and(|o| o.contains_key(&recno)) {
+            return Ok(());
+        }
+        self.writable(relation)?;
+        self.conflict(rel, recno)?;
+        self.follow(rel, recno, Some(&row));
+        self.changes.push(Change { relation: relation.to_string(), recno: Some(recno), row: Some(row.clone()), placed: None });
+        self.overlay_put(rel, recno, Some(std::sync::Arc::new(row)));
+        self.locked.insert((rel, recno));
+        self.forget_reads();
+        Ok(())
+    }
+
     fn row_to_write(&mut self, relation: &str, context: u8) -> Result<(u16, u64, Vec<Value>), String> {
         if self.for_depth != 1 {
             let named = format!("{:?}", relation);

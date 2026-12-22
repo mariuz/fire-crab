@@ -65237,9 +65237,9 @@ fn first_unknown_relation(sql: &str, db: &Database) -> Option<(usize, usize, boo
 /// holds waits, or under NO WAIT is the update conflict). The same effect
 /// here is `UPDATE <table> SET <col> = <col> [WHERE <the condition>]`, run
 /// before the rows are read, with no trigger fired ([WRITELOCK]). Only the
-/// plain shape: one table, an optional WHERE, nothing after it but the
-/// lock - FIRST / SKIP / ROWS / ORDER BY / SKIP LOCKED / FOR UPDATE keep
-/// the clause unacted on, as before. (The engine locks each row as it is
+/// plain shape: one table, an optional WHERE and ORDER BY, a bare FOR
+/// UPDATE - FIRST / SKIP / ROWS / SKIP LOCKED / FOR UPDATE OF keep the
+/// clause unacted on, as before. (The engine locks each row as it is
 /// FETCHED; this takes every row the condition selects.) None: not that
 /// shape.
 fn writelock_update_text(sql: &str, db: &Database) -> Option<String> {
@@ -65259,7 +65259,13 @@ fn writelock_update_text(sql: &str, db: &Database) -> Option<String> {
         Some(_) => return None,
         None => with,
     };
-    for w in ["FIRST", "SKIP", "ROWS", "ORDER", "GROUP", "UNION", "JOIN", "FETCH", "OFFSET", "PLAN", "DISTINCT", "HAVING", "SELECT"] {
+    // ORDER BY only orders rows that are all taken at once: it is left
+    // out of the UPDATE
+    let with = match find_word_depth0(&up, "ORDER", 0) {
+        Some(o) if o < with => o,
+        _ => with,
+    };
+    for w in ["FIRST", "SKIP", "ROWS", "GROUP", "UNION", "JOIN", "FETCH", "OFFSET", "PLAN", "DISTINCT", "HAVING", "SELECT"] {
         let from = if w == "SELECT" { 6 } else { 0 };
         if find_word_depth0(&up, w, from).is_some() {
             return None;
@@ -65292,6 +65298,14 @@ fn writelock_update_text(sql: &str, db: &Database) -> Option<String> {
 fn strip_row_locking(sql: &str, db: &Option<Database>) -> Option<String> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = mask_literals(&s.to_ascii_uppercase());
+    // A ROUTINE'S TEXT IS NOT A QUERY: `EXECUTE BLOCK .. FOR SELECT ..
+    // FOR UPDATE WITH LOCK AS CURSOR C DO ..` was cut at the body's FOR
+    // UPDATE and judged as "the query" - its head was no single table, and
+    // the block was refused (core_4561). The body's own SELECT takes its
+    // clause where the body planner reads it.
+    if find_word(&up, "EXECUTE", 0) == Some(0) {
+        return None;
+    }
     let word_after = |at: usize, w: &str| -> bool {
         let rest = up[at..].trim_start();
         rest.starts_with(w)
@@ -65327,6 +65341,9 @@ fn strip_row_locking(sql: &str, db: &Option<Database>) -> Option<String> {
         match with_lock_verdict(cleaned, db) {
             WithLockVerdict::Takes => {}
             WithLockVerdict::Refuses(e) => {
+                if std::env::var("FC_SRV_TRACE").is_ok() {
+                    eprintln!("[srv] with lock refused over {:?}", cleaned);
+                }
                 PREPARE_REFUSAL.with(|r| *r.borrow_mut() = Some(e));
                 return None;
             }
@@ -141008,6 +141025,16 @@ fn exec_psql_stmt_inner(
             if !body_text_known(query, f) {
                 return Err(PsqlStop::Unsupported);
             }
+            // A LOOP THAT LOCKS ITS ROWS takes each as it is fetched
+            // (VIO_writelock per row): this loop collects every row before
+            // the body runs, so it is the compiled route's ([Exec::writelock]
+            // in the BLR executor) - where a row another transaction holds
+            // stops the loop at that row, not before the first
+            //
+            // ...and one the compiled route declined is taken here as the
+            // DSQL path takes it: the plain shape's rows all at once
+            // before the first is read ([writelock_update_text]); any other
+            // shape runs unlocked, as before
             let q = subst_typed(|| {
                 // the body's own text first - its literals are respelled
                 // in their compiled set there - and the variables after,
@@ -141022,6 +141049,12 @@ fn exec_psql_stmt_inner(
                 Some(q)
             })
             .ok_or(PsqlStop::Unsupported)?;
+            if let Some(upd) = db.as_ref().and_then(|d| writelock_update_text(&q, d)) {
+                WRITELOCK.with(|w| w.set(true));
+                let locked = run_body_dml(&upd, db, ctx, DmlKind::Update);
+                WRITELOCK.with(|w| w.set(false));
+                locked?;
+            }
             let (rows, cs, cols, colls) = {
                 let dests: Vec<Option<CastTarget>> =
                     into.iter().map(|n| f.types.get(*n as usize).copied().flatten()).collect();
@@ -147891,7 +147924,7 @@ fn run_execute_block(
         is_function: false,
     };
     match blr {
-        Some(blr) => run_block_blr(database, blr, &meta, args),
+        Some(blr) => run_block_routed(database, blr, &meta, args, ctx),
         None => run_body_source(database, ANONYMOUS_BLOCK, &meta, args, ctx, None),
     }
     .map(|_| ())
@@ -147901,6 +147934,51 @@ fn run_execute_block(
 /// and the BLR executor has? `.. WHERE CURRENT OF <cursor>`: the record a
 /// cursor stands on, which the interpreter's rows do not name.
 fn block_needs_blr(source: &str) -> bool {
+    block_needs_blr_core(source) || block_locks(source)
+}
+
+/// `.. WITH LOCK` in a block: rows taken as each is fetched
+/// ([fire_crab_exe] `Exec::writelock`), where the interpreter collects
+/// them all first. The compiled route is tried, and a block it declines
+/// falls back to the interpreter ([run_block_routed]).
+fn block_locks(source: &str) -> bool {
+    let masked = mask_literals(&source.to_ascii_uppercase());
+    let mut at = 0;
+    while let Some(w) = find_word(&masked, "WITH", at) {
+        at = w + "WITH".len();
+        if masked[at..].split_whitespace().next() == Some("LOCK") {
+            return true;
+        }
+    }
+    false
+}
+
+/// A block on the compiled route ([block_needs_blr]) - and one there only
+/// for its WITH LOCK that the BLR executor declines runs in the
+/// interpreter, which takes the plain shape's rows up front
+/// ([writelock_update_text]) and leaves any other unlocked, as before.
+fn run_block_routed(
+    database: &mut Option<Database>,
+    blr: &(Vec<u8>, DebugMap),
+    meta: &ProcMeta,
+    args: &[Value],
+    ctx: &SessionCtx,
+) -> Result<(Vec<Value>, Vec<Vec<Value>>), ProcErr> {
+    let r = run_block_blr(database, blr, meta, args);
+    if std::env::var("FC_SRV_TRACE").is_ok() {
+        if let Err(e) = &r {
+            eprintln!("[srv] routed block declined: status={:?} rows={} core={} text={:?}", e.status.is_some(), e.rows.len(), block_needs_blr_core(&meta.source), e.text);
+        }
+    }
+    match r {
+        Err(e) if e.status.is_none() && e.rows.is_empty() && e.text.starts_with("a block for the BLR executor") && !block_needs_blr_core(&meta.source) => {
+            run_body_source(database, ANONYMOUS_BLOCK, meta, args, ctx, None)
+        }
+        r => r,
+    }
+}
+
+fn block_needs_blr_core(source: &str) -> bool {
     let masked = mask_literals(&source.to_ascii_uppercase());
     let mut at = 0;
     while let Some(c) = find_word(&masked, "CURRENT", at) {
@@ -158380,7 +158458,7 @@ fn after_auth(
                         is_function: false,
                     };
                     let ran = match &blr {
-                        Some(blr) => run_block_blr(&mut database, blr, &meta, &block_args),
+                        Some(blr) => run_block_routed(&mut database, blr, &meta, &block_args, &ctx),
                         None => run_body_source(&mut database, ANONYMOUS_BLOCK, &meta, &block_args, &ctx, None),
                     };
                     match ran {
