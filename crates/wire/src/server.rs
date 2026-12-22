@@ -49599,7 +49599,10 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
     let opt_sql = folded_where.as_ref().map(|w| format!("SELECT 1 FROM {} WHERE {}", render_canon_ref(table), w));
     let index = opt_sql
         .as_deref()
-        .and_then(|s| choose_index(db, rel, table, descs, &filter, s, &[]));
+        .and_then(|s| choose_index(db, rel, table, descs, &filter, s, &[]))
+        // a WHERE holding a function call renders to no text, which only
+        // an expression index can key
+        .or_else(|| pick_expr_index(db, rel, descs, &filter).map(IndexAccess::one));
     if trace_on() {
         match &index {
             Some(p) => eprintln!("[srv] dml index: rel={} {}", rel, p.describe()),
@@ -49888,7 +49891,10 @@ fn plan_delete(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
     let opt_sql = folded_where.as_ref().map(|w| format!("SELECT 1 FROM {} WHERE {}", render_canon_ref(table), w));
     let index = opt_sql
         .as_deref()
-        .and_then(|s| choose_index(db, rel, table, descs, &filter, s, &[]));
+        .and_then(|s| choose_index(db, rel, table, descs, &filter, s, &[]))
+        // a WHERE holding a function call renders to no text, which only
+        // an expression index can key
+        .or_else(|| pick_expr_index(db, rel, descs, &filter).map(IndexAccess::one));
     if trace_on() {
         match &index {
             Some(p) => eprintln!("[srv] dml index: rel={} {}", rel, p.describe()),
@@ -55268,7 +55274,8 @@ fn choose_index_inner(
         }
     });
     if !approved {
-        return None;
+        // no plain index serves the statement: an EXPRESSION index may
+        return pick_expr_index(db, rel, descs, filter).map(IndexAccess::one);
     }
 
     let empty: Vec<Vec<Term>> = vec![Vec::new()];
@@ -55284,6 +55291,176 @@ fn choose_index_inner(
         picks.push(pick_for_terms(db, rel, table, descs, terms, nav_order)?);
     }
     Some(IndexAccess { picks })
+}
+
+/// Do two resolved expressions compute the same thing? Structural, over
+/// the variants an index expression is made of (columns, literals,
+/// arithmetic, concatenation, casts, function calls, COALESCE / NULLIF);
+/// anything else answers false, which only ever costs an index (the scan
+/// still answers).
+fn expr_same(a: &Expr, b: &Expr) -> bool {
+    use Expr::*;
+    let all = |x: &[Expr], y: &[Expr]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| expr_same(p, q));
+    match (a, b) {
+        (Col(x), Col(y)) => x == y,
+        (Int(x), Int(y)) => x == y,
+        (Int128(x), Int128(y)) => x == y,
+        (DecFloat34(x), DecFloat34(y)) => x == y,
+        (Dec(x, s), Dec(y, t)) => x == y && s == t,
+        (Double(x), Double(y)) => x.to_bits() == y.to_bits(),
+        (Bool(x), Bool(y)) => x == y,
+        (Str(x), Str(y)) => x == y,
+        (Null, Null) => true,
+        (DateLit(x), DateLit(y)) => x == y,
+        (TimeLit(x), TimeLit(y)) => x == y,
+        (TsLit(x, p), TsLit(y, q)) => x == y && p == q,
+        (Hex(x), Hex(y)) => x == y,
+        (Neg(x), Neg(y)) => expr_same(x, y),
+        (Bin(x1, o1, y1), Bin(x2, o2, y2)) => o1 == o2 && expr_same(x1, x2) && expr_same(y1, y2),
+        (Concat(x1, y1), Concat(x2, y2)) => expr_same(x1, x2) && expr_same(y1, y2),
+        (Cast(x, t, c), Cast(y, u, d)) => t == u && c == d && expr_same(x, y),
+        (Coalesce(x), Coalesce(y)) => all(x, y),
+        (NullIf(x1, y1), NullIf(x2, y2)) => expr_same(x1, x2) && expr_same(y1, y2),
+        (Func(f, x), Func(g, y)) => f == g && all(x, y),
+        _ => false,
+    }
+}
+
+/// An EXPRESSION INDEX serving a one-branch WHERE: a conjunct `<expr> <cmp>
+/// <constant>` (either way round) whose expression is the index's own
+/// ([expr_same]) keys a band, the constant keyed as the index keys a row
+/// ([IndexOp::key_for]'s segment). The engine reads such a WHERE through
+/// the index (measured on 2182: `WHERE UPPER(S) = 'AB'` over `COMPUTED BY
+/// (UPPER(S))` plans `INDEX ("PUBLIC"."IX_UP")`). Only a constant whose
+/// kind is the key's own is keyed - a number for a numeric key, an ASCII
+/// text for a text one, the same temporal kind - since a key built from a
+/// converted value could narrow the band past a row. The filter above
+/// still decides every row: a band only has to hold them all.
+fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Option<Predicate>) -> Option<IndexPick> {
+    use fire_crab_ods::btw;
+    if std::env::var("FC_NO_INDEX").is_ok() {
+        return None;
+    }
+    let terms = match filter.as_ref()?.groups.as_slice() {
+        [one] => one,
+        _ => return None,
+    };
+    let ops = resolve_index_ops(db, rel, descs)?;
+    for op in ops.iter().filter(|o| o.retrievable) {
+        let Some((_, ie, itype, charset)) = op.eval.as_ref().and_then(|ev| ev.expr.as_ref()) else { continue };
+        if op.eval.as_ref().is_some_and(|ev| ev.cond.is_some()) {
+            continue; // a partial index holds only its condition's rows
+        }
+        // only an EXACT expression is keyed: a DOUBLE's key is its bits,
+        // and a computed 0.30000000000000004 is not the key of a literal
+        // 0.3 - the band would miss a row the comparison could keep
+        if !matches!(
+            ie.type_of(descs),
+            Some(ExprType::Int | ExprType::Numeric | ExprType::Text | ExprType::Temporal(_))
+        ) {
+            continue;
+        }
+        let (mut lo, mut hi): (Option<(Vec<u8>, bool)>, Option<(Vec<u8>, bool)>) = (None, None);
+        for t in terms {
+            // `<expr> STARTING WITH '<prefix>'` over a text key: the band
+            // of keys that begin with the prefix's key (ascending only).
+            // A text key drops trailing blanks, so the prefix is keyed
+            // without them: a value starting 'AB ' has a key starting 'AB',
+            // and the band of 'AB' holds it. Only a key that IS the text's
+            // bytes is a prefix of its extensions' keys - a collation's
+            // sort key need not be - so any other key is not used.
+            if let Term::ExprStarting(e, prefix, false) = t {
+                let text_key = matches!(*itype, btw::IDX_STRING | btw::IDX_METADATA);
+                let p = prefix.trim_end_matches(' ');
+                if text_key && !op.descending && expr_same(e, ie) && !p.is_empty() && p.is_ascii() {
+                    let v = Value::Text(p.to_string());
+                    let seg = btw::KeySeg { itype: *itype, value: &v, scale: 0, charset: *charset };
+                    if let Some((key, _)) = btw::build_index_key(&[seg], false) {
+                        if key == p.as_bytes() {
+                            hi = hi.or_else(|| prefix_successor(&key).map(|k| (k, false)));
+                            lo.get_or_insert((key, true));
+                        }
+                    }
+                }
+                continue;
+            }
+            let Term::ExprCond(c) = t else { continue };
+            // `<expr> IS NULL`: the NULL key's band
+            if let Cond2::IsNull(e) = c.as_ref() {
+                if expr_same(e, ie) {
+                    let seg = btw::KeySeg { itype: *itype, value: &Value::Null, scale: 0, charset: *charset };
+                    if let Some((key, _)) = btw::build_index_key(&[seg], op.descending) {
+                        lo.get_or_insert((key.clone(), true));
+                        hi.get_or_insert((key, true));
+                    }
+                }
+                continue;
+            }
+            let Cond2::Cmp(l, cmp, r) = c.as_ref() else { continue };
+            // the constant on the right: `4 = M + 1` reads as `M + 1 = 4`
+            let (cmp, k) = if expr_same(l, ie) {
+                (*cmp, r.as_ref())
+            } else if expr_same(r, ie) {
+                let flipped = match cmp {
+                    Cmp::Lt => Cmp::Gt,
+                    Cmp::Le => Cmp::Ge,
+                    Cmp::Gt => Cmp::Lt,
+                    Cmp::Ge => Cmp::Le,
+                    other => *other,
+                };
+                (flipped, l.as_ref())
+            } else {
+                continue;
+            };
+            if cmp == Cmp::Ne || expr_has_col(k) || expr_has_param(k) {
+                continue;
+            }
+            let Ok(v) = k.eval(&[]) else { continue };
+            let kind_ok = match (*itype, &v) {
+                (btw::IDX_NUMERIC, Value::Int(_) | Value::Scaled(..) | Value::Double(_)) => true,
+                (btw::IDX_NUMERIC2, Value::Int(_) | Value::Scaled(..)) => true,
+                (btw::IDX_STRING | btw::IDX_METADATA, Value::Text(s)) => s.is_ascii(),
+                (btw::IDX_SQL_DATE, Value::Date(_)) => true,
+                (btw::IDX_SQL_TIME, Value::Time(_)) => true,
+                (btw::IDX_TIMESTAMP, Value::Timestamp(..)) => true,
+                (btw::IDX_BOOLEAN, Value::Bool(_)) => true,
+                _ => false,
+            };
+            if !kind_ok {
+                continue;
+            }
+            let scale = match &v {
+                Value::Scaled(_, sc) => *sc,
+                _ => 0,
+            };
+            let seg = btw::KeySeg { itype: *itype, value: &v, scale, charset: *charset };
+            let Some((key, _)) = btw::build_index_key(&[seg], op.descending) else { continue };
+            // a DESCENDING key is the complement: a larger value is a
+            // smaller key, so the bounds swap ([pick_for_terms]). Every
+            // edge is INCLUSIVE: the filter re-tests each row the band
+            // yields, and an exclusive edge would drop a row whose value
+            // differs from the constant but whose key does not (a BIGINT
+            // past 2^53 under a double key)
+            let (low, high) = match (cmp, op.descending) {
+                (Cmp::Eq, _) => (Some(true), Some(true)),
+                (Cmp::Gt | Cmp::Ge, false) | (Cmp::Lt | Cmp::Le, true) => (Some(true), None),
+                (Cmp::Lt | Cmp::Le, false) | (Cmp::Gt | Cmp::Ge, true) => (None, Some(true)),
+                _ => continue,
+            };
+            // one bound a side is enough: any conjunct's band holds the
+            // answer, and the filter narrows it
+            if let Some(inc) = low {
+                lo.get_or_insert((key.clone(), inc));
+            }
+            if let Some(inc) = high {
+                hi.get_or_insert((key, inc));
+            }
+        }
+        if lo.is_some() || hi.is_some() {
+            return Some(IndexPick { op: op.clone(), lo, hi, navigate: false });
+        }
+    }
+    None
 }
 
 /// Carry a literal `(raw, scale)` to the COLUMN'S scale, or answer None.
@@ -55608,7 +55785,8 @@ fn resolve_index_ops_uncached(db: &Database, rel: u16, descs: &[Descriptor]) -> 
             return None;
         }
         // an EXPRESSION or PARTIAL index is maintained from its compiled
-        // sources ([IdxEval]) and never drives a retrieval; one this
+        // sources ([IdxEval]); a whole (unconditioned) expression index
+        // also drives a retrieval ([pick_expr_index]); one this
         // server cannot compile - or a UNIQUE expression index, whose
         // duplicate message names the expression - still refuses the
         // write, as every such index did
@@ -55625,7 +55803,7 @@ fn resolve_index_ops_uncached(db: &Database, rel: u16, descs: &[Descriptor]) -> 
                 segs: Vec::new(),
                 descending: iflags & btw::IRT_DESCENDING != 0,
                 unique: false,
-                retrievable: false,
+                retrievable: !dropping && eval.as_ref().is_some_and(|ev| ev.cond.is_none()),
                 eval: eval.map(std::sync::Arc::new),
             });
             continue;

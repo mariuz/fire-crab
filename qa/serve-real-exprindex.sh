@@ -9,7 +9,8 @@
 # through the statement resolver: an expression index keys the
 # expression's value in the itype the index root records, a partial index
 # holds only the rows its condition takes (an UPDATE that moves a row INTO
-# the condition keys it), and neither drives a retrieval here.
+# the condition keys it). (An expression index now also drives a
+# retrieval - qa/serve-real-exprretrieve.sh; a partial one still does not.)
 #
 # THE PROOF IS THE ENGINE'S: the same DML runs on twin files, then the
 # ENGINE reads this server's file THROUGH THOSE INDEXES (each query's plan
