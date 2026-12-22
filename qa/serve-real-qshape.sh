@@ -479,7 +479,7 @@ refused "12 a number INTEGER CONTAINING" "select id from t1 where b containing 0
 pin "12 a column item beside a text in an IN list: the engine answers, and so does this server now" "select id from t1 where v in (a, 'apple') order by 1;" "ID|1"
 refused "12 a text UNION a number" "select id from t1 union select 'x' from rdb\$database order by 1;"
 refused "12 a derived table's WITH declaring an UNUSED CTE (the engine warns; its end-of-query pass is not folded)" "select * from (with c as (select 1 x from rdb\$database), d as (select 2 y from rdb\$database) select * from c);"
-refused "12 a parenthesised column" "select id, (a) r from t1 order by 1;"
+pin "12 a parenthesised column" "select id, (a) r from t1 order by 1;" "ID R|1 10|2 20|3 <null>|4 10|5 30|6 20"
 differs "12 T1.ID over T1 NATURAL JOIN T1 is the engine's -204 ambiguity; this server's bare refusal" "select t1.id from t1 natural join t1 order by 1;" "Statement failed, SQLSTATE = 42702|Dynamic SQL Error|-SQL error code = -204|-Ambiguous field name between table \"PUBLIC\".\"T1\" and table \"PUBLIC\".\"T1\"|-ID" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error"
 differs "12 a BOOLEAN UNION a number is the engine's HY004; this server's bare refusal" "select bo from t1 union select 1 from rdb\$database;" "Statement failed, SQLSTATE = HY004|SQL error code = -104|-Datatypes are not comparable in expression UNION" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error"
 pin "12 a star beside a column is the engine's -104 at the comma (the refusal diagnosis names it)" "select * , t3.k from t3;" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error|-SQL error code = -104|-Token unknown - line 1, column 10|-,"
