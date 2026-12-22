@@ -36117,11 +36117,23 @@ fn create_expression_index_ddl(
     use fire_crab_ods::btw;
     let refuse = || ExecErr::from("an index expression this server cannot key");
     let _computed_guard = ComputedExprGuard::arm(computed);
-    let blr = fire_crab_dsql::compile_computed(&format!("COMPUTED BY {}", src)).ok_or_else(refuse)?;
     let rel = fire_crab_ods::resolve_relation(work, page_size, table).ok_or_else(refuse)?;
     let formats = fire_crab_ods::relation_formats(work, page_size, rel);
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).cloned().ok_or_else(refuse)?;
     let columns = relation_columns(work, page_size, table);
+    // compiled over the table's TYPES first: a BOOLEAN column standing
+    // alone is a condition (`COMPUTED BY (NOT B)` is eql B false), which
+    // only its type can tell; the untyped compile is the fallback
+    let typed_cat: Vec<(String, Option<fire_crab_dsql::TypeSpec>)> = columns
+        .iter()
+        .map(|c| (c.name.clone(), descs.get(c.field_id as usize).and_then(dsql_type_spec_of_desc)))
+        .collect();
+    fire_crab_dsql::set_catalog_typed(vec![(table.to_string(), typed_cat)]);
+    let typed_blr = fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), table);
+    fire_crab_dsql::set_catalog(Vec::new());
+    let blr = typed_blr
+        .or_else(|| fire_crab_dsql::compile_computed(&format!("COMPUTED BY {}", src)))
+        .ok_or_else(refuse)?;
     let raw = parse_raw_expr_any(src.trim()).ok_or_else(refuse)?;
     let e = resolve_expr(&raw, &columns, &descs).ok_or_else(refuse)?;
     let itype = match e.type_of(&descs).ok_or_else(refuse)? {

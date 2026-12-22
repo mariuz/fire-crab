@@ -1498,6 +1498,12 @@ fn negate(b: Bool) -> Bool {
         Bool::And(l, r) => Bool::Or(Box::new(negate(*l)), Box::new(negate(*r))),
         Bool::Or(l, r) => Bool::And(Box::new(negate(*l)), Box::new(negate(*r))),
         Bool::Not(inner) => *inner,
+        // against a BOOLEAN literal the engine keeps `=` and flips the
+        // literal (measured on 2182: NOT (B = TRUE) stores eql B false,
+        // NOT (B <> TRUE) eql B true, NOT B - read as B = TRUE - eql B
+        // false)
+        Bool::Cmp(CmpOp::Eql, a, Val::Bool(t)) => Bool::Cmp(CmpOp::Eql, a, Val::Bool(!t)),
+        Bool::Cmp(CmpOp::Neq, a, Val::Bool(t)) => Bool::Cmp(CmpOp::Eql, a, Val::Bool(t)),
         Bool::Cmp(op, a, b) => Bool::Cmp(op.inverse(), a, b),
         Bool::Between(v, lo, hi) => Bool::Or(
             Box::new(Bool::Cmp(CmpOp::Lss, v.clone(), lo)),
@@ -5645,6 +5651,8 @@ impl<'a> P<'a> {
             Val::Int64(_) => BranchDsc::Exact(blr::INT64, 0),
             Val::Dec(_, sc) => BranchDsc::Exact(blr::INT64, *sc),
             Val::DoubleLit(_) => BranchDsc::Approx(true),
+            // a BOOLEAN branch: TRUE / FALSE, or a condition read as a value
+            Val::Bool(_) | Val::BoolVal(_) => BranchDsc::Boolean,
             Val::Str(t) => {
                 let cs = LIT_CS.with(|c| c.get());
                 let cs = if t.is_ascii() || matches!(cs, 0 | 2..=4) { cs } else { 0 };
@@ -7131,6 +7139,20 @@ impl<'a> P<'a> {
             }
             let right = self.val()?;
             return Some(Bool::Cmp(op, left, right));
+        }
+        // a BOOLEAN value standing alone is a condition: the engine reads
+        // `B` as `B = TRUE` (measured on 2182: COMPUTED BY (B AND C)
+        // stores eql B true, eql C true). A bare TRUE / FALSE literal is
+        // not taken: its stored shape is unmeasured (`JOIN .. ON TRUE`
+        // stays refused)
+        let boolean = match &left {
+            Val::BoolVal(_) => true,
+            Val::Field(c, n) => matches!(self.field_dsc(*c, n), Some(Dsc::Boolean)),
+            Val::Cast(d, _) => matches!(d, Dsc::Boolean),
+            _ => false,
+        };
+        if boolean {
+            return Some(Bool::Cmp(CmpOp::Eql, left, Val::Bool(true)));
         }
         None
     }
@@ -22051,7 +22073,19 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
         return None;
     }
     p.i += 1;
-    let v = p.val()?;
+    // a PREDICATE is a value too: `COMPUTED BY (N > 1)`, `(NOT B)`, `(B
+    // IS NULL)` store blr_bool_as_value over the condition (measured on
+    // 2182), as a select item does - a value parse that fails, or stops
+    // where a predicate goes on, rewinds and reads the condition
+    let start = p.i;
+    let v = match p.val() {
+        Some(v) if !p.predicate_ahead() && matches!(p.t.get(p.i), Some(Tok::RParen)) => v,
+        _ => {
+            p.i = start;
+            p.streams.truncate(1);
+            Val::BoolVal(Box::new(p.bool_or()?))
+        }
+    };
     if !matches!(p.t.get(p.i), Some(Tok::RParen)) {
         return None;
     }
