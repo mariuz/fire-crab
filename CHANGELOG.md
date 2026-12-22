@@ -67,6 +67,34 @@ Declared-type computed columns, created and read through their field;
 a computed text read in its stored set by any attachment (gh_7810). The full sweep: 644 gates, 30,887 checks the same as the engine.
 The upstream suite: 1197 of 2893.
 
+## 2026-12-22 — computed columns through joins, views, indexes and ALTER (`crates/wire`, `crates/ods`, `crates/dsql`, `crates/exe`)
+
+- A computed column is read through a join side: the side's rows come
+  from the table's own plan, and a side an outer join left without a row
+  reads it NULL, a `COMPUTED BY (1)` too, as the engine's DerivedExprNode
+  does; the BLR executor reads it so as well. It was refused.
+- A view over a table with computed columns is created: a bare computed
+  column is stored as the base field it is (core_1036). A view's
+  single-stream `PLAN (t NATURAL | INDEX (..) | ORDER i)` is compiled into
+  its BLR (core_0203). Both were refused.
+- An expression index may read a computed column (`COMPUTED BY (T)` over
+  `T COMPUTED BY (S)`): built, kept, and read by the engine through fc's
+  keys (core_4707, core_4673, core_5118). It was refused.
+- `ALTER TABLE .. ADD <name> <type> COMPUTED BY (..)` and any expression the
+  integer law did not type (a CASE over a TIMESTAMP, text, NUMERIC, a
+  computed column over a computed one) are typed as CREATE TABLE types
+  them (core_4937). `ALTER <computed> COMPUTED BY (..)` retypes the field
+  in place with a new format, as the engine does; a stored column is DYN
+  249 (core_6351). All were refused.
+
+### Fixed
+
+- A CREATE INDEX over rows already there could fail with "bulk-built
+  index page does not fit": the room kept for a leaf's END_BUCKET was the
+  last node's size, not the next node's. Random two-column keys hit it
+  about one run in five (core_0203); the new `bulkindex` gate holds rows
+  that hit it every time.
+
 ## 2026-12-22 — declared-type computed columns; gh_7810 (`crates/wire`)
 
 - `<name> <type> COMPUTED BY (<expr>)` is created: the field keeps the
