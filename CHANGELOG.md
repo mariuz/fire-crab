@@ -69,6 +69,24 @@ Declared-type computed columns, created and read through their field;
 a computed text read in its stored set by any attachment (gh_7810). The full sweep: 644 gates, 30,887 checks the same as the engine.
 The upstream suite: 1197 of 2893.
 
+## 2026-12-22 — conditions as computed columns, INT128 expression indexes (`crates/dsql`, `crates/wire`)
+
+- A condition is a computed column: `COMPUTED BY (N > 1)`, `(NOT B)`,
+  `(B AND C)`, `(B IS NULL)`, `(N BETWEEN 1 AND 9)`, and a CASE whose
+  branches are TRUE / FALSE are created, by CREATE TABLE and ALTER TABLE
+  .. ADD, and read as the engine reads them. The stored BLR is the
+  engine's: blr_bool_as_value over the condition, a BOOLEAN column
+  standing alone read as `B = TRUE`, and a negated comparison with a
+  boolean literal keeping `=` with the literal flipped (`NOT B` is `B =
+  FALSE`). An expression index over one, `COMPUTED BY (NOT B)`, is
+  created and the engine reads through fc's keys. All were refused. The
+  new `computedbool` gate checks rows, WHERE, ALTER, BLR and the index.
+- An expression index whose value is INT128 - `COMPUTED BY (N * 2)` over a
+  BIGINT N - is created, kept and read through, with the 128-bit integer
+  key. fire-crab refused the CREATE, and a table carrying one made by the
+  engine refused every INSERT, UPDATE and DELETE. `exprretrieve` gains
+  five cells for it.
+
 ## v0.5.30 — 2026-12-22
 
 An expression index is read to find rows, for SELECT, UPDATE and
