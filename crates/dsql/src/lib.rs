@@ -531,6 +531,9 @@ enum Val {
     ClockPrec(u8, u8),
     /// ROW_COUNT - blr_internal_info(literal 5) (probed)
     RowCount,
+    /// GDSCODE / SQLCODE / SQLSTATE - blr_internal_info(literal 3 / 4 / 7),
+    /// the engine's INFO_TYPE_GDSCODE, _SQLCODE, _SQLSTATE (constants.h)
+    ErrInfo(u8),
     /// CURRENT_CONNECTION / CURRENT_TRANSACTION -
     /// blr_internal_info(1) / (2) (probed)
     CurrentConnection,
@@ -4152,6 +4155,9 @@ impl<'a> P<'a> {
             Tok::Ident(x) if x == "NULL" => Val::Null,
             Tok::Ident(x) if x == "VALUE" && self.domain_value => Val::Fid(0, 0),
             Tok::Ident(x) if x == "ROW_COUNT" => Val::RowCount,
+            Tok::Ident(x) if x == "GDSCODE" => Val::ErrInfo(3),
+            Tok::Ident(x) if x == "SQLCODE" => Val::ErrInfo(4),
+            Tok::Ident(x) if x == "SQLSTATE" => Val::ErrInfo(7),
             Tok::Ident(x) if x == "CURRENT_CONNECTION" => Val::CurrentConnection,
             Tok::Ident(x) if x == "CURRENT_TRANSACTION" => Val::CurrentTransaction,
             // a session context word, NOT a column: compiled as a field it
@@ -5617,7 +5623,7 @@ impl<'a> P<'a> {
     /// (or NULL, which the engine takes too)?
     fn range_exact(&self, v: &Val) -> bool {
         match v {
-            Val::StrLen(..) | Val::RowCount | Val::GenId(..) | Val::GenId2(_) | Val::CurrentConnection | Val::CurrentTransaction => true,
+            Val::StrLen(..) | Val::RowCount | Val::ErrInfo(3 | 4) | Val::GenId(..) | Val::GenId2(_) | Val::CurrentConnection | Val::CurrentTransaction => true,
             Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) | Val::Div(a, b) => self.range_exact(a) && self.range_exact(b),
             Val::Neg(a) => self.range_exact(a),
             Val::Coalesce(args) => args.iter().all(|a| self.range_exact(a)),
@@ -7504,6 +7510,10 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         Val::RowCount => {
             out.push(blr::INTERNAL_INFO);
             emit_val(out, &Val::Int(5));
+        }
+        Val::ErrInfo(k) => {
+            out.push(blr::INTERNAL_INFO);
+            emit_val(out, &Val::Int(*k as i32));
         }
         Val::CurrentConnection => {
             out.push(blr::INTERNAL_INFO);
@@ -10344,6 +10354,7 @@ fn held_as_is(v: &Val) -> bool {
             | Val::UserName
             | Val::CurrentRole
             | Val::RowCount
+            | Val::ErrInfo(_)
             | Val::ColumnDefault(..)
     )
 }
@@ -10818,6 +10829,7 @@ fn contains_union_scope(v: &Val) -> bool {
         | Val::LocalVar(..)
         | Val::TrigAction
         | Val::RowCount
+        | Val::ErrInfo(_)
         | Val::CurrentConnection
         | Val::CurrentTransaction
         | Val::ArrayElem(..)
