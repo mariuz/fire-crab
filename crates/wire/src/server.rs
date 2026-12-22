@@ -12327,6 +12327,10 @@ enum Plan {
         /// written as `VALUES (..)`, planned as the one row of a SELECT: with
         /// RETURNING it is announced as the VALUES form is
         one_row: bool,
+        /// a select list of bare `?` items ([plan_insert_select_late]):
+        /// the text as written and each mark's target column, planned
+        /// again at execute with the bound values in place
+        late: Option<(String, Vec<Descriptor>)>,
     },
     /// A query with RESULT MODIFIERS: `FIRST n` / `SKIP n` / `DISTINCT`
     /// (in that order, which is the engine's grammar) and the trailing
@@ -38867,7 +38871,7 @@ fn plan_alter_database(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
 /// Parse `DROP ROLE <name>`.
 fn plan_drop_role(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
-    let toks: Vec<&str> = s.split_whitespace().collect();
+    let toks: Vec<&str> = quoted_words(s);
     if toks.len() != 3
         || !toks[0].eq_ignore_ascii_case("DROP")
         || !toks[1].eq_ignore_ascii_case("ROLE")
@@ -44638,6 +44642,12 @@ fn plan_insert_select(
     // refuses, and so does a `?` the walk cannot account for.
     let from_kw = find_word(masked, "FROM", sel).unwrap_or(masked.len());
     let marks = masked[sel..from_kw].matches('?').count();
+    // every `?` a whole item of the list: typed from its target column
+    if marks > 0 {
+        if let Some(late) = plan_insert_select_late(s, masked, sel, from_kw, &listed, descs, db) {
+            return Some(late);
+        }
+    }
     if marks > 0 {
         let Some(Proj::Items(items)) = split_query(s[sel..].trim()).and_then(|(p, ..)| parse_projection(p))
         else {
@@ -44795,9 +44805,118 @@ fn plan_insert_select(
             src: Box::new(src),
             calls: found.calls,
             one_row,
+            late: None,
         },
         params,
     ))
+}
+
+/// `INSERT INTO T (A, B) SELECT ?, X FROM ..`: each bare `?` item takes its
+/// TARGET COLUMN's type, as the engine describes it (`INSERT INTO PT
+/// SELECT ?,?,?,? FROM RDB$DATABASE` - see [plan_insert_select]). The
+/// projection planner has no parameter atom, so the statement is checked
+/// here with each mark a `CAST(NULL AS <column type>)` - the same refusals
+/// a real value would meet - and planned again at execute with the bound
+/// values in place, as typed literals. Only a statement whose every `?` is
+/// a whole select-list item comes here (core_3100's external INSERT ..
+/// SELECT ?, T.MON$.. FROM MON$TRANSACTIONS T JOIN MON$ATTACHMENTS ..).
+fn plan_insert_select_late(
+    s: &str,
+    masked: &str,
+    sel: usize,
+    from_kw: usize,
+    listed: &[usize],
+    descs: &[Descriptor],
+    db: &Option<Database>,
+) -> Option<(Plan, Vec<Descriptor>)> {
+    if masked[from_kw..].contains('?') {
+        return None; // a `?` past the list keeps its own law
+    }
+    let list_at = sel + "SELECT".len();
+    let list = &s[list_at..from_kw];
+    let mlist = &masked[list_at..from_kw];
+    // the items at depth 0, by the masked text's commas
+    let mut items: Vec<(usize, usize)> = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    for (i, c) in mlist.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                items.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push((start, mlist.len()));
+    if items.len() != listed.len() {
+        return None;
+    }
+    let mut probe = String::from(&s[..list_at]);
+    let mut late = Vec::new();
+    for (k, (a, b)) in items.iter().enumerate() {
+        let item = mlist[*a..*b].trim();
+        if item == "?" {
+            let d = *descs.get(listed[k])?;
+            if matches!(d.dtype, dtype::BLOB) {
+                return None;
+            }
+            probe.push_str(&format!(" CAST(NULL AS {})", desc_type_sql_cs(&d)));
+            late.push(d);
+        } else if item.contains('?') {
+            return None;
+        } else {
+            probe.push_str(&list[*a..*b]);
+        }
+        if k + 1 < items.len() {
+            probe.push(',');
+        }
+    }
+    probe.push(' ');
+    probe.push_str(&s[from_kw..]);
+    let (plan, params) = plan_insert(&probe, db)?;
+    if !params.is_empty() {
+        return None;
+    }
+    match plan {
+        Plan::InsertSelect { table, cols, ov, src, calls, one_row, late: None } => Some((
+            Plan::InsertSelect { table, cols, ov, src, calls, one_row, late: Some((s.to_string(), late.clone())) },
+            late,
+        )),
+        Plan::RefusedEval(e) => Some((Plan::RefusedEval(e), Vec::new())),
+        _ => None,
+    }
+}
+
+/// [plan_insert_select_late]'s text with each `?` the bound value, typed
+/// as its target column.
+fn insert_late_text(sql: &str, marks: &[Descriptor], args: &[WireParam]) -> Option<String> {
+    let b = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let (mut in_str, mut k, mut last) = (false, 0usize, 0usize);
+    for (i, &c) in b.iter().enumerate() {
+        if c == b'\'' {
+            in_str = !in_str;
+        } else if c == b'?' && !in_str {
+            let v = wireparam_arg_value(args.get(k)?)?;
+            let d = marks.get(k)?;
+            out.push_str(&sql[last..i]);
+            let lit = match &v {
+                Value::Null => "NULL".to_string(),
+                Value::Text(t) => format!("'{}'", t.replace('\'', "''")),
+                v => psql_literal(v)?,
+            };
+            out.push_str(&format!("CAST({} AS {})", lit, desc_type_sql_cs(d)));
+            last = i + 1;
+            k += 1;
+        }
+    }
+    if k != marks.len() {
+        return None;
+    }
+    out.push_str(&sql[last..]);
+    Some(out)
 }
 
 thread_local! {
@@ -50932,6 +51051,14 @@ fn execute_dml_collecting_inner(
     // order (probed: the engine writes the source rows and returns ALL
     // of them as a cursor, in select order; a zero-row source is an
     // empty cursor with records affected 0).
+    if let Plan::InsertSelect { late: Some((sql, marks)), .. } = plan {
+        let text = insert_late_text(sql, marks, args).ok_or("a bound value this statement cannot spell")?;
+        let (p, params) = plan_insert(&text, database).ok_or("the statement with its values cannot be planned")?;
+        if !params.is_empty() {
+            return Err("the statement with its values cannot be planned".into());
+        }
+        return execute_dml(&p, database, &[], ctx);
+    }
     if let Plan::InsertSelect { table, cols, ov, src, calls, .. } = plan {
         return insert_select(table, cols, *ov, src, calls, database, args, ctx, affected)
             .map(|n| (n, 0, 0));
@@ -176228,6 +176355,7 @@ mod tests {
                     table: "DST".into(),
                     calls: Vec::new(),
                     one_row: false,
+                    late: None,
                     cols: vec!["X".into()],
                     ov: Overriding::None,
                     src: Box::new(Plan::Scalar(
@@ -176293,6 +176421,7 @@ mod tests {
             table: "DST".into(),
             calls: Vec::new(),
             one_row: false,
+            late: None,
             cols: vec!["X".into()],
             ov: Overriding::None,
             src: Box::new(Plan::Scalar(ScalarVal::Fixed(Some(1)), "X".into(), None, ScalarTy::int64())),
@@ -176314,6 +176443,7 @@ mod tests {
                 table: "DST".into(),
                 calls: Vec::new(),
                 one_row: false,
+                late: None,
                 cols: vec!["X".into()],
                 ov: Overriding::None,
                 src: Box::new(Plan::Scalar(ScalarVal::Fixed(Some(1)), "X".into(), None, ScalarTy::int64())),
