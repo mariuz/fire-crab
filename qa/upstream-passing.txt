@@ -40,6 +40,7 @@ tests.bugs.core_0606_test::test_1
 tests.bugs.core_0610_test::test_1
 tests.bugs.core_0611_test::test_1
 tests.bugs.core_0623_test::test_1
+tests.bugs.core_0629_test::test_1
 tests.bugs.core_0694_test::test_1
 tests.bugs.core_0696_test::test_1
 tests.bugs.core_0769_test::test_1
@@ -313,6 +314,7 @@ tests.bugs.core_3761_test::test_1
 tests.bugs.core_3779_test::test_1
 tests.bugs.core_3798_test::test_1
 tests.bugs.core_3807_test::test_1
+tests.bugs.core_3808_test::test_1
 tests.bugs.core_3820_test::test_1
 tests.bugs.core_3829_test::test_1
 tests.bugs.core_3858_1_test::test_1
@@ -332,6 +334,7 @@ tests.bugs.core_4054_test::test_1
 tests.bugs.core_4067_test::test_1
 tests.bugs.core_4068_test::test_1
 tests.bugs.core_4073_test::test_1
+tests.bugs.core_4074_test::test_1
 tests.bugs.core_4082_test::test_1
 tests.bugs.core_4083_test::test_1
 tests.bugs.core_4084_test::test_1
@@ -604,6 +607,7 @@ tests.bugs.gh_5173_test::test_1
 tests.bugs.gh_5740_test::test_1
 tests.bugs.gh_5749_test::test_1
 tests.bugs.gh_5959_test::test_1
+tests.bugs.gh_6282_test::test_1
 tests.bugs.gh_6732_test::test_1
 tests.bugs.gh_6786_test::test_1
 tests.bugs.gh_6790_test::test_1
@@ -770,6 +774,7 @@ tests.functional.datatypes.test_decfloat_boundary_values::test_1
 tests.functional.datatypes.test_decfloat_literal_interpr::test_1
 tests.functional.datatypes.test_decfloat_loose_accuracy::test_1
 tests.functional.datatypes.test_decfloat_min_distinguish::test_1
+tests.functional.datatypes.test_decfloat_round_modes::test_1
 tests.functional.datatypes.test_decfloat_scalar_functions::test_1
 tests.functional.datatypes.test_decfloat_single_bit_in_representation::test_1
 tests.functional.datatypes.test_decimal_declared_scale::test_1
@@ -850,7 +855,11 @@ tests.functional.generator.drop.test_02::test_1
 tests.functional.generator.drop.test_03::test_1
 tests.functional.gtcs.test_computed_fields_03::test_1
 tests.functional.gtcs.test_computed_fields_04::test_1
+tests.functional.gtcs.test_computed_fields_05::test_1
 tests.functional.gtcs.test_computed_fields_06::test_1
+tests.functional.gtcs.test_computed_fields_08::test_1
+tests.functional.gtcs.test_computed_fields_09::test_1
+tests.functional.gtcs.test_computed_fields_12::test
 tests.functional.gtcs.test_division_by_zero_corrupts_db::test_1
 tests.functional.gtcs.test_dsql_domain_02::test_1
 tests.functional.gtcs.test_dsql_domain_03::test_1
