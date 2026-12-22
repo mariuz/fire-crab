@@ -150,7 +150,11 @@ refuses() { # <label> <sql>
         *) echo "DIFF boundary MOVED: $1"; echo "     [$r]"; fail=1 ;;
     esac
 }
-refuses "an expression over a COMPUTED column refuses" \
+# an expression over a computed column expands it to its stored source, as
+# a select list does (2026-12-22; before, it refused)
+both "an expression over a COMPUTED column answers" \
+  "UPDATE C SET A = 5 WHERE ID = 1 RETURNING CC + 0;"
+bothd "... and describes as the engine's" \
   "UPDATE C SET A = 5 WHERE ID = 1 RETURNING CC + 0;"
 # (the bare computed column ANSWERS since 2026-09-26 - its stored
 # expression over the after-image, qa/serve-real-ddlref.sh section 5)

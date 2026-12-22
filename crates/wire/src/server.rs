@@ -43716,6 +43716,18 @@ fn wrap_returning(
                 }
                 None => fname.clone(),
             };
+            // a computed column the expression reads EXPANDS to its stored
+            // source ([COMPUTED_EXPR]), as in a select list - so it never
+            // reads record bytes, and `RETURNING E03 COLLATE UNICODE_CI`
+            // reaches the engine's own -204 over a NONE E03 (gh_7810)
+            let _computed_guard = fire_crab_ods::ddl::has_computed_field(descs).then(|| {
+                ComputedExprGuard::arm(
+                    computed_sources(dbr, table)
+                        .into_iter()
+                        .filter_map(|(fid, src)| parse_raw_expr_any(&src).map(|r| (fid, r)))
+                        .collect(),
+                )
+            });
             let mut pc = build_expr_col(&raw, &name, &columns, descs)?;
             pc.fname = Some(fname);
             // a plain column reached through the expression parser is
