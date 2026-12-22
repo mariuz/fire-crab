@@ -141623,13 +141623,34 @@ fn run_external(
             .map_err(|e| eds(Stage::Attach, e))?;
         EXT_CONNS.with(|c| c.borrow_mut().push(ExtEntry { key: key.clone(), conn }));
     }
-    // snapshot, write, wait: the engine's default
-    const TPB: &[u8] = &[3, 9, 6, 2];
+    // THE CALLER'S TRANSACTION, CLONED: ExtDS.cpp's generateTPB starts the
+    // external one in the caller's isolation, access, wait mode and lock
+    // timeout (core_3100 compares MON$ISOLATION_MODE and MON$LOCK_TIMEOUT
+    // across the three). The isolation is the one MON$TRANSACTIONS
+    // reports for the caller: consistency, a snapshot, or read committed.
+    let tpb: Vec<u8> = {
+        let d = db.as_ref();
+        let mut v = vec![3u8]; // isc_tpb_version3
+        match d {
+            Some(d) if d.consistency => v.push(1), // isc_tpb_consistency
+            Some(d) if d.snapshot.is_none() => v.extend([15, 17]), // read_committed, rec_version
+            _ => v.push(2), // isc_tpb_concurrency
+        }
+        v.push(if d.is_some_and(|d| d.read_only) { 8 } else { 9 }); // isc_tpb_read / _write
+        let wait = d.is_none_or(|d| d.wait);
+        v.push(if wait { 6 } else { 7 }); // isc_tpb_wait / _nowait
+        if let Some(n) = d.and_then(|d| d.lock_timeout).filter(|n| wait && *n > 0) {
+            v.push(21); // isc_tpb_lock_timeout
+            v.push(4);
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v
+    };
     let out = EXT_CONNS.with(|c| -> Result<Outcome, PsqlStop> {
         let mut c = c.borrow_mut();
         let e = c.iter_mut().find(|e| e.key == key).ok_or(PsqlStop::Unsupported)?;
         if e.conn.tr.is_none() {
-            e.conn.start(TPB).map_err(|err| eds(Stage::Start, err))?;
+            e.conn.start(&tpb).map_err(|err| eds(Stage::Start, err))?;
         }
         let r = e.conn.run(&sql, &ext_params);
         if x.autonomous {
