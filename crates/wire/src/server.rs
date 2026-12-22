@@ -25284,6 +25284,15 @@ fn blob_result(e: &Expr, descs: &[Descriptor]) -> Option<(i16, u8)> {
                 }
             }
             Expr::Collate(a, _) => walk(a, descs, sub, found),
+            // a cast to a blob - BLOB_APPEND resolves to one - is a blob
+            // operand of its own sub_type: SUBSTRING(BLOB_APPEND(..)) is a
+            // blob on the engine, not a text (measured on 2182)
+            Expr::Cast(_, CastTarget::Blob { sub_type, .. }, _) => {
+                *found = true;
+                if *sub_type == 0 {
+                    *sub = 0;
+                }
+            }
             // a subquery that answers a text blob ([corr_register_as])
             Expr::CorrSub { desc: Some(pc), .. } if pc.sql_type & !1 == 520 => *found = true,
             Expr::Concat(a, b) | Expr::NullIf(a, b) => {
@@ -151659,7 +151668,16 @@ fn resolve_expr_term_body(
             }
             resolve_proj_expr(e, columns, descs, params)?
         }
+        // IS [NOT] NULL never opens its operand: a bare BLOB of a user
+        // sub_type (RDB$COMPUTED_BLR is sub_type 2) tests its null flag, as
+        // the single-table planner's [resolve_null_test_operand] does
+        RawLhs::Expr(e) if matches!(rt.kind, RawKind::IsNull | RawKind::IsNotNull) => {
+            resolve_null_test_operand(e, columns, descs)?
+        }
         RawLhs::Expr(e) => resolve_expr(e, columns, descs)?,
+        RawLhs::Col(name) if matches!(rt.kind, RawKind::IsNull | RawKind::IsNotNull) => {
+            resolve_null_test_operand(&RawExpr::Col(name.clone()), columns, descs)?
+        }
         RawLhs::Col(name) => resolve_expr(&RawExpr::Col(name.clone()), columns, descs)?,
         RawLhs::Agg(..) => return None,
         // resolve_predicate routes a param lhs before this runs
@@ -151697,9 +151715,12 @@ fn resolve_expr_term_body(
         rt.kind,
         RawKind::Starting(Rhs::Param(..), _) | RawKind::Containing(Rhs::Param(..), _)
     ) && matches!(lhs.type_of(descs), Some(ExprType::Text));
+    // (a null test compares nothing: no collation can decide it)
+    let null_test = matches!(rt.kind, RawKind::IsNull | RawKind::IsNotNull);
     if !explicit_ok
         && !is_cmp
         && !bound_text_prefix
+        && !null_test
         && expr_reads_field(&lhs, &|fid| descs.get(fid).is_some_and(|d| !coll_keyable(d)))
     {
         return None;
@@ -152629,7 +152650,11 @@ fn resolve_expr_term_body(
                 }
             }
             Cond2::IsNull(a) | Cond2::IsNotNull(a) => {
-                if !is_decfloat_arith(a, descs) {
+                // a stored BLOB / ARRAY's null flag needs no scalar type
+                // ([resolve_null_test_operand] hands the bare column over)
+                let stored_blob = matches!(&**a, Expr::Col(f)
+                    if descs.get(*f).is_some_and(|d| matches!(d.dtype, dtype::BLOB | dtype::ARRAY)));
+                if !stored_blob && !is_decfloat_arith(a, descs) {
                     a.type_of(descs)?;
                 }
             }
