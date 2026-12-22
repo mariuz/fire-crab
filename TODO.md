@@ -398,7 +398,10 @@ tests that met one:
       the caller, so core_5555 and core_3736's deadlock half fail; INSERT .. SELECT with GEN_ID or
       a `?` in the select list (core_1606: branch_rows_res refuses a generator-advancing source,
       and a select-list `?` is not typed from the target column); a recursive ES built from a
-      table (core_2731); writes on a read-only database (core_2018).
+      table (core_2731).
+      A read-only database refuses a write at the statement; the engine at the row written, so an
+      UPDATE / DELETE that touches no row of a persistent table or a PRESERVE ROWS GTT passes there
+      and is refused here.
       System tables take any DML: the engine's protect_system_table_* (vio.cpp) refuses INSERT,
       UPDATE and DELETE with PROTECT_SYS_TAB (335545030) but per table - RDB$TYPES rows of
       RDB$SYSTEM_FLAG 0 for CREATE_USER_TYPES - and functional/syspriv test_create_user_types

@@ -2206,12 +2206,29 @@ fn local_ddl_target(plan: &Plan, image: &fire_crab_ods::Image, page_size: usize)
 }
 
 /// Does the statement change nothing but the attachment's own tables?
+/// A GTT ON COMMIT DELETE ROWS (relation type 5). Only that kind takes
+/// writes on a read-only database: measured, `INSERT INTO G1` (DELETE
+/// ROWS) passes there and `INSERT INTO G2` (PRESERVE ROWS, type 4) is
+/// *attempted update on read-only database*.
+fn is_gtt_name(db: &Database, name: &str) -> bool {
+    matches!(fire_crab_ods::ddl::relation_type_of(&db.bytes(), db.page_size, name.trim_end()), Some(5))
+}
+
 fn plan_is_local(plan: &Plan, db: &Database) -> bool {
     match plan {
         Plan::CreateTable { relation_type, .. } => relation_type & LOCAL_TABLE != 0,
         Plan::Insert { rel, .. } | Plan::Update { rel, .. } | Plan::Delete { rel, .. } => {
-            fire_crab_ods::PRIVATE_RELATIONS.contains(rel) && db.bytes().is_private_relation(*rel)
+            (fire_crab_ods::PRIVATE_RELATIONS.contains(rel) && db.bytes().is_private_relation(*rel))
+                || fire_crab_ods::list_relations(&db.bytes(), db.page_size)
+                    .into_iter()
+                    .find(|(id, _)| id == rel)
+                    .is_some_and(|(_, n)| is_gtt_name(db, &n))
         }
+        // A TRANSACTION-LEVEL GLOBAL TEMPORARY TABLE's rows are no part of
+        // the file either: the engine writes them on a read-only database
+        // (core_2018 fills one there), so its writes are kept apart as an
+        // LTT's are ([is_gtt_name])
+        Plan::InsertSelect { table, .. } => is_gtt_name(db, table),
         _ => local_ddl_target(plan, &db.bytes(), db.page_size).is_some(),
     }
 }
