@@ -68,6 +68,23 @@ Declared-type computed columns, created and read through their field;
 a computed text read in its stored set by any attachment (gh_7810). The full sweep: 644 gates, 30,887 checks the same as the engine.
 The upstream suite: 1197 of 2893.
 
+## 2026-12-22 — expression indexes drive retrievals (`crates/wire`)
+
+- An expression index is read to find rows. `CREATE INDEX .. COMPUTED BY
+  (UPPER(S))` was kept up to date on every write but never read: `WHERE
+  UPPER(S) = 'AB'` walked the table where the engine reads the index. A
+  comparison of the same expression with a constant (either way round),
+  `STARTING WITH '<prefix>'` and `IS NULL` now key a band of the index,
+  ascending or descending, for SELECT, UPDATE and DELETE, and print the
+  engine's `PLAN (T INDEX (..))`. Only exact expressions are keyed (a
+  DOUBLE's key is its bits), and every edge is inclusive: each row is
+  re-tested. The new `exprretrieve` gate compares 21 statements' rows and
+  plans with 2182; the previous binary fails 20 of them.
+- Not yet: two expression indexes ANDed into one bitmap (fire-crab reads
+  one: the same rows, a different plan line), a non-ASCII text constant,
+  and an expression index over a BIGINT product or a boolean (refused at
+  CREATE INDEX).
+
 ## v0.5.29 — 2026-12-22
 
 Computed columns read through joins and views, indexed by expressions,
