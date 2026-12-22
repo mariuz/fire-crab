@@ -397,8 +397,7 @@ tests that met one:
       Open: row locks between attachments - a row the external attachment locked does not block
       the caller, so core_5555 and core_3736's deadlock half fail; INSERT .. SELECT with GEN_ID or
       a `?` in the select list (core_1606: branch_rows_res refuses a generator-advancing source,
-      and a select-list `?` is not typed from the target column); a recursive ES built from a
-      table (core_2731).
+      and a select-list `?` is not typed from the target column).
       A read-only database refuses a write at the statement; the engine at the row written, so an
       UPDATE / DELETE that touches no row of a persistent table or a PRESERVE ROWS GTT passes there
       and is refused here.

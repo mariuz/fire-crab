@@ -185,12 +185,13 @@ impl ExtConn {
         password: &str,
         role: Option<&str>,
         lc_ctype: &str,
+        ext_call_depth: u32,
     ) -> Result<ExtConn, ExtErr> {
         let mut rnd = [0u8; 32];
         if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
             let _ = f.read_exact(&mut rnd);
         }
-        let att = crate::login_full(host, port, path, user, password, role, lc_ctype, &rnd, &[13])?;
+        let att = crate::login_full(host, port, path, user, password, role, lc_ctype, ext_call_depth, &rnd, &[13])?;
         Ok(ExtConn { att, tr: None })
     }
 

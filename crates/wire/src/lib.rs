@@ -340,7 +340,7 @@ pub fn login(
     a_bytes: &[u8],
     versions: &[i32],
 ) -> std::io::Result<Attachment> {
-    login_with(host, port, db_path, user, password, None, "NONE", a_bytes, versions).map_err(|e| match e {
+    login_with(host, port, db_path, user, password, None, "NONE", 0, a_bytes, versions).map_err(|e| match e {
         extconn::ExtErr::Io(m) => std::io::Error::other(m),
         extconn::ExtErr::Status(st) => {
             let msgs: Vec<String> = st
@@ -368,10 +368,16 @@ pub fn login_full(
     password: &str,
     role: Option<&str>,
     lc_ctype: &str,
+    ext_call_depth: u32,
     a_bytes: &[u8],
     versions: &[i32],
 ) -> Result<Attachment, extconn::ExtErr> {
-    login_with(host, port, db_path, user, password, role, lc_ctype, a_bytes, versions)
+    let mut att = login_with(host, port, db_path, user, password, role, lc_ctype, ext_call_depth, a_bytes, versions)?;
+    // an external call may wait as long as the statement it runs: the
+    // engine sets no timeout on it (a recursive one waits on every level
+    // under it - core_2731)
+    att.stream.set_read_timeout(None).map_err(|e| extconn::ExtErr::Io(e.to_string()))?;
+    Ok(att)
 }
 
 /// One status vector, isc_arg_end ending it; an error when it carries a
@@ -409,6 +415,7 @@ fn login_with(
     password: &str,
     role: Option<&str>,
     lc_ctype: &str,
+    ext_call_depth: u32,
     a_bytes: &[u8],
     versions: &[i32],
 ) -> Result<Attachment, extconn::ExtErr> {
@@ -495,6 +502,13 @@ fn login_with(
         dpb.push(60); // isc_dpb_sql_role_name
         dpb.push(r.len() as u8);
         dpb.extend_from_slice(r.as_bytes());
+    }
+    if ext_call_depth > 0 {
+        // isc_dpb_ext_call_depth: how deep in EXECUTE STATEMENT .. ON
+        // EXTERNAL calls this attachment is made (ExtDS.cpp)
+        dpb.push(78);
+        dpb.push(4);
+        dpb.extend_from_slice(&ext_call_depth.to_le_bytes());
     }
     let mut w = XdrWriter::default();
     w.int(OP_ATTACH).int(0).str(db_path).bytes(&dpb);

@@ -42014,6 +42014,29 @@ thread_local! {
     static NO_DB_TRIGGERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// isc_dpb_ext_call_depth (78): how many EXECUTE STATEMENT .. ON
+    /// EXTERNAL calls deep this attachment was made (0 for a client's)
+    static EXT_CALL_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// isc_dpb_ext_call_depth (78), a little-endian integer.
+fn parse_dpb_ext_call_depth(dpb: &[u8]) -> u32 {
+    if dpb.first() != Some(&1) {
+        return 0;
+    }
+    let mut i = 1;
+    while i + 1 < dpb.len() {
+        let end = i + 2 + dpb[i + 1] as usize;
+        let Some(data) = dpb.get(i + 2..end) else { return 0 };
+        if dpb[i] == 78 {
+            return data.iter().rev().fold(0u32, |a, b| (a << 8) | *b as u32);
+        }
+        i = end;
+    }
+    0
+}
+
 /// isc_dpb_no_db_triggers (72) with a nonzero value.
 fn parse_dpb_no_db_triggers(dpb: &[u8]) -> bool {
     if dpb.first() != Some(&1) {
@@ -141418,6 +141441,13 @@ fn run_external(
             ]
         }))
     };
+    // AN ATTACHMENT 50 CALLS DEEP MAKES NO FURTHER ONE: ExtDS.cpp's
+    // Manager::getConnection, isc_exec_sql_max_call_exceeded, before
+    // anything is attached (MAX_CALLBACKS) - what ends a recursion
+    // through the data source (core_2731)
+    if EXT_CALL_DEPTH.with(|d| d.get()) >= 50 {
+        return Err(psql_raise(EvalErr::Status(vec![StatusItem::Gds(335544830)])));
+    }
     // THE WRITE SIDE GOES BACK FIRST. It is one statement long, and this
     // statement is still running: an attachment of its own to this very
     // database (the usual data source) waits for it on its first write -
@@ -141432,7 +141462,8 @@ fn run_external(
     let key = (host.clone(), port, path.clone(), user.to_ascii_uppercase(), pwd.clone(), role.clone(), lc);
     let have = EXT_CONNS.with(|c| c.borrow().iter().any(|e| e.key == key));
     if !have {
-        let conn = ExtConn::connect(&host, port, &path, &user, &pwd, role.as_deref(), lc).map_err(|e| eds(Stage::Attach, e))?;
+        let conn = ExtConn::connect(&host, port, &path, &user, &pwd, role.as_deref(), lc, EXT_CALL_DEPTH.with(|d| d.get()) + 1)
+            .map_err(|e| eds(Stage::Attach, e))?;
         EXT_CONNS.with(|c| c.borrow_mut().push(ExtEntry { key: key.clone(), conn }));
     }
     // snapshot, write, wait: the engine's default
@@ -143433,6 +143464,30 @@ fn run_dyn_statement(
             Err(ProcErr { status: Some(err), .. }) => {
                 Err(PsqlStop::Raise(Thrown::Runtime { err, trace: Vec::new() }))
             }
+            Err(_) => Err(PsqlStop::Unsupported),
+        };
+    }
+    // AN EXECUTE BLOCK through a dynamic string is a block like any other
+    // (core_2731 runs one read from a table, whose own EXECUTE STATEMENT
+    // .. ON EXTERNAL runs it again). One with RETURNS has rows this path
+    // does not hand back yet; it stays refused.
+    if find_word(&up, "EXECUTE", 0) == Some(0)
+        && find_word(&up, "BLOCK", 0).is_some_and(|b| up["EXECUTE".len()..b].trim().is_empty())
+    {
+        let mut params = Vec::new();
+        let plan = plan_query_inner(sql, &*db, &mut params).ok_or(PsqlStop::Unsupported)?;
+        let Plan::ExecBlock { source, body_at, in_names, blr, .. } = plan else {
+            return match plan {
+                Plan::RefusedEval(e) => Err(psql_raise(e)),
+                _ => Err(PsqlStop::Unsupported),
+            };
+        };
+        if !in_names.is_empty() || !params.is_empty() {
+            return Err(PsqlStop::Unsupported); // a `?` this surface cannot bind
+        }
+        return match psql_depth_guard(|| run_execute_block(db, &source, body_at, ctx, Vec::new(), &[], blr.as_ref()))? {
+            Ok(()) => Ok(None),
+            Err(ProcErr { status: Some(err), .. }) => Err(psql_raise(err)),
             Err(_) => Err(PsqlStop::Unsupported),
         };
     }
@@ -155510,6 +155565,7 @@ fn after_auth(
     // (jrd.cpp validateAccess): without it the attach is refused,
     // `Unable to perform operation / System privilege IGNORE_DB_TRIGGERS
     // is missing` (28000)
+    EXT_CALL_DEPTH.with(|d| d.set(parse_dpb_ext_call_depth(&dpb)));
     NO_DB_TRIGGERS.with(|n| n.set(false));
     if parse_dpb_no_db_triggers(&dpb) {
         // (the check asks as this attachment's user, with its role)
