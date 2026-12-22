@@ -445,6 +445,74 @@ fn index_columns(
     Ok(out.into_iter().map(|(_, f)| f).collect())
 }
 
+/// `up` (an upper-cased SELECT) with its one aliased FROM item - `TABLE
+/// ALIAS` or `TABLE AS ALIAS`, between `from_at` and `from_at + len` of
+/// the text after FROM - made the bare table, and every `ALIAS.` /
+/// `TABLE.` qualifier outside a string literal removed. None for any
+/// other shape (a quoted name, a schema-qualified table), which stays
+/// refused.
+fn unalias_single(up: &str, from_at: usize, len: usize, from_s: &str) -> Option<String> {
+    let words: Vec<&str> = from_s.split_whitespace().collect();
+    let (table, alias) = match words.as_slice() {
+        [t, a] => (*t, *a),
+        [t, k, a] if *k == "AS" => (*t, *a),
+        _ => return None,
+    };
+    let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if !plain(table) || !plain(alias) {
+        return None;
+    }
+    let head = &up[..from_at];
+    let tail = &up[from_at + len..];
+    let strip = |s: &str| -> String {
+        let b = s.as_bytes();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        let mut in_str = false;
+        while i < b.len() {
+            let c = b[i] as char;
+            if c == '\'' {
+                in_str = !in_str;
+            } else if !in_str && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$' || b[i - 1] == b'"')) {
+                let hit = [alias, table].into_iter().find(|q| {
+                    s[i..].starts_with(q) && b.get(i + q.len()) == Some(&b'.')
+                });
+                if let Some(q) = hit {
+                    i += q.len() + 1;
+                    continue;
+                }
+            }
+            out.push(c);
+            i += 1;
+        }
+        out
+    };
+    Some(format!("{} {} {}", strip(head), table, strip(tail)))
+}
+
+/// `sql` with every run of whitespace outside a '..' literal made one
+/// blank; the literals are kept byte for byte.
+fn fold_whitespace(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut in_str = false;
+    let mut blank = false;
+    for c in sql.chars() {
+        if c == '\'' {
+            in_str = !in_str;
+        }
+        if !in_str && c.is_whitespace() {
+            blank = true;
+            continue;
+        }
+        if blank && !out.is_empty() {
+            out.push(' ');
+        }
+        blank = false;
+        out.push(c);
+    }
+    out
+}
+
 /// Parse a single-table SELECT far enough to plan it, then CHOOSE.
 /// Everything outside the slice returns an error naming itself.
 pub fn plan_query(
@@ -452,6 +520,12 @@ pub fn plan_query(
     page_size: usize,
     sql: &str,
 ) -> Result<Plan, String> {
+    // a statement spread over lines (`from table_2_10 t\nwhere ..`) is
+    // the same statement: every run of whitespace outside a string
+    // literal is one blank here, which is what the clause search below
+    // reads
+    let folded = fold_whitespace(sql);
+    let sql = folded.as_str();
     let up = sql.trim().trim_end_matches(';').to_uppercase();
     if !up.starts_with("SELECT ") {
         return Err("not a SELECT".into());
@@ -481,7 +555,16 @@ pub fn plan_query(
         return plan_join(file, page_size, &from_s, where_s_of(after_from, where_at, order_at), order_at.map(|o| after_from[o + 5..].trim()));
     }
     let table = from_s;
-    if table.is_empty() || table.contains(' ') {
+    if table.contains(char::is_whitespace) {
+        // `FROM TEST T`, `FROM TEST AS T`: the same statement with the
+        // alias dropped and every `T.` / `TEST.` qualifier taken off
+        // plans identically - the alias only names the stream
+        return match unalias_single(&up, from + 4, table_end, &table) {
+            Some(plain) => plan_query(file, page_size, &plain),
+            None => Err("aliased single-table FROM unconverted".into()),
+        };
+    }
+    if table.is_empty() {
         return Err("aliased single-table FROM unconverted".into());
     }
     if up.contains(" UNION ") || up.contains("(SELECT") {

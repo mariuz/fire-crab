@@ -89,7 +89,7 @@ same "delete from t;"
 same "delete from u x where k = 5;"
 
 # the optimizer's differences, one line each
-differs "select * from t as x where x.a = 10;"       # a column qualified by the alias: no index
+same "select * from t as x where x.a = 10;"          # a column qualified by the alias
 differs "select * from t where b = 'x' and a = 10;"  # the compound index that covers both
 differs "select * from t where b starting with 'x';" # a prefix band
 differs "select * from t where b like 'x%';"         # nothing described; the engine: a prefix band

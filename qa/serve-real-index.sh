@@ -705,7 +705,7 @@ indexed "... matched by a literal padded to the column's width" \
 natural "a NON-ASCII literal, which must not be keyed" \
         "SELECT C FROM CP WHERE S = 'ää'"
 natural "IS NULL on a text column" "SELECT C FROM CP WHERE S IS NULL ORDER BY C"
-natural "a text RANGE" "SELECT C FROM CP WHERE S > 'a' ORDER BY C"
+indexed "a text RANGE, read through the index as the engine reads it" "SELECT C FROM CP WHERE S > 'a' ORDER BY C"
 # (iii) a DESCENDING text index holding a value that EXTENDS another -
 # the case the prefix rule exists for. Complemented, 'ab' is `9e9d` and
 # 'abc' is `9e9d9c`, so one key is a byte PREFIX of the other; padding

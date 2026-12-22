@@ -10098,6 +10098,37 @@ impl<'a> Exec<'a> {
             }
             let Some(fid) = cols.iter().find(|c| c.name.trim_end() == field.trim_end()).map(|c| c.field_id as usize) else { continue };
             let Some(d) = descs.get(fid) else { continue };
+            // a TEXT bound: the engine's own band, both ends the literal's
+            // key and inclusive (the filter decides the equal keys). The
+            // comparison pads with blanks and the key strips them, so
+            // the band is part of the answer - measured on 2182, the
+            // indexed `V < 'AAAB'` leaves out a stored `'AAAB' ||
+            // ASCII_CHAR(1)` that is less than 'AAAB' and that its
+            // NATURAL scan returns. ASCII only (a charset decides other
+            // bytes), and no byte below the blank (the lower bound would
+            // then lose rows the engine's does not).
+            if matches!(d.dtype, fire_crab_ods::format::dtype::TEXT | fire_crab_ods::format::dtype::VARYING) {
+                let v = self.eval(val)?;
+                let Value::Text(s) = &v else { continue };
+                if !s.is_ascii() || s.bytes().any(|b| b < b' ') {
+                    continue;
+                }
+                let e = bounds.entry(fid).or_insert((None, None));
+                let slot = if matches!(op, blr::GTR | blr::GEQ) { &mut e.0 } else { &mut e.1 };
+                let lower = matches!(op, blr::GTR | blr::GEQ);
+                let take = match slot.as_ref() {
+                    None => true,
+                    Some((cv, _)) => match value_cmp(&v, cv) {
+                        Some(std::cmp::Ordering::Greater) => lower,
+                        Some(std::cmp::Ordering::Less) => !lower,
+                        _ => false,
+                    },
+                };
+                if take {
+                    *slot = Some((v, true));
+                }
+                continue;
+            }
             if !matches!(d.dtype, fire_crab_ods::format::dtype::SHORT | fire_crab_ods::format::dtype::LONG | fire_crab_ods::format::dtype::INT64) {
                 continue;
             }
@@ -10147,6 +10178,10 @@ impl<'a> Exec<'a> {
                     || segs.first().map(|s| s.0 as usize) != Some(fid)
                 {
                     continue;
+                }
+                let text_col = matches!(d.dtype, fire_crab_ods::format::dtype::TEXT | fire_crab_ods::format::dtype::VARYING);
+                if text_col && !matches!(segs[0].1, btw::IDX_STRING | btw::IDX_METADATA) {
+                    continue; // a collated key is not the literal's bytes
                 }
                 let key = |v: &Value| -> Option<Vec<u8>> {
                     let seg = btw::KeySeg { itype: segs[0].1, value: v, scale: d.scale, charset: 0 };

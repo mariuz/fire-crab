@@ -55630,12 +55630,12 @@ fn pick_for_terms(
         // reverses the order, so a larger VALUE is a smaller KEY and
         // `A > v` bounds the walk from ABOVE.
         //
-        // COMPOUND descending indexes still scan: the prefix band's
-        // successor arithmetic is computed in ascending key space, and
-        // one rule for two directions is how a missed row ships.
-        if op.descending && compound {
-            continue;
-        }
+        // COMPOUND descending indexes bound an equality on the leading
+        // segment by their own band ([btw::desc_compound_leading_band]):
+        // the ascending successor arithmetic below is not theirs, and one
+        // rule for two directions is how a missed row ships. They do not
+        // navigate (they never did).
+        let desc_compound = op.descending && compound;
         // IDX_BCD is the 128-bit integer key (a NUMERIC/DECIMAL of
         // precision >= 19, stored `dtype::INT128`). Its encoder
         // (`btw::index_key`'s IDX_BCD arm) takes the value AS i128 from a
@@ -55735,6 +55735,28 @@ fn pick_for_terms(
                 Term::Cmp(fid, Cmp::Eq, Rhs::Str(t)) if text && t.is_ascii() => {
                     (*fid, Cmp::Eq, Value::Text(t.clone()))
                 }
+                // TEXT RANGES, on a one-segment ASCENDING index, from a
+                // literal with no byte below the blank: the engine's own
+                // band, both ends the LITERAL'S KEY, inclusive (the filter
+                // decides the equal keys, which compare equal). Its band
+                // is part of its answer - the comparison pads with blanks
+                // but the key strips them, so a stored `'AAAB' ||
+                // ASCII_CHAR(1)` is LESS than 'AAAB' and yet a longer key,
+                // outside `< 'AAAB'`'s band: measured on 2182, the indexed
+                // `V < 'AAAB'`, `<=`, `>` and `>=` all leave that row out.
+                // A literal ending in a control byte would make the lower
+                // bound lose rows the other way, and scans. The engine
+                // reads these through the index (`ID < 'AAAB'` over an ASC
+                // VARCHAR index plans `INDEX (TEST_IDX)`).
+                Term::Cmp(fid, cmp @ (Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge), Rhs::Str(t))
+                    if text
+                        && !compound
+                        && !op.descending
+                        && t.is_ascii()
+                        && t.bytes().all(|b| b >= b' ') =>
+                {
+                    (*fid, *cmp, Value::Text(t.clone()))
+                }
                 _ => continue,
             };
             if fid != *seg_fid {
@@ -55792,11 +55814,28 @@ fn pick_for_terms(
             } else {
                 cmp
             };
+            if text && !matches!(cmp, Cmp::Eq) {
+                match cmp {
+                    Cmp::Lt | Cmp::Le => tighten(&mut hi, key, true, true),
+                    _ => tighten(&mut lo, key, true, false),
+                }
+                bounded = true;
+                continue;
+            }
             match cmp {
                 // On a COMPOUND index an equality is a BAND, not a
                 // point: every key that begins with this prefix. An
                 // inclusive upper bound at the prefix itself would admit
                 // only the all-NULL-tail key and drop every other row.
+                Cmp::Eq if desc_compound => {
+                    let (_, itype, scale, charset) = op.segs[0];
+                    let seg = btw::KeySeg { itype, value: &v, scale, charset };
+                    let Some((blo, bhi)) = btw::desc_compound_leading_band(&seg, op.segs.len()) else {
+                        continue;
+                    };
+                    tighten(&mut lo, blo, false, false);
+                    tighten(&mut hi, bhi, true, true);
+                }
                 Cmp::Eq if compound => {
                     let Some(succ) = prefix_successor(&key) else {
                         tighten(&mut lo, key, true, false);
@@ -55818,7 +55857,7 @@ fn pick_for_terms(
             }
             bounded = true;
         }
-        let nav = navigates(db, table, descs, op, order_by);
+        let nav = !desc_compound && navigates(db, table, descs, op, order_by);
         if !bounded && !nav {
             continue; // nothing to bound the walk and nothing to gain
         }

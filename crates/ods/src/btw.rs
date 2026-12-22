@@ -594,6 +594,48 @@ pub fn build_index_key(segs: &[KeySeg<'_>], descending: bool) -> Option<(Vec<u8>
     Some((out, all_null))
 }
 
+/// The band of a DESCENDING COMPOUND index whose LEADING segment equals
+/// `first`'s value, in key space as [btr::lookup_range] walks it: `(lo,
+/// exclusive)` and `(hi, inclusive)`.
+///
+/// Every row `(v, x, ..)` shares the first segment's groups, the zero fill
+/// that completes its last group, and the second segment's marker byte -
+/// a descending NULL is `[0]`, not empty, so the trailing segments always
+/// open a group, and the key of `(v, NULL)` is NOT a prefix of the others.
+/// That shared prefix, complemented, is `hi`: under [key_cmp_desc] a
+/// shorter key pads with 0xFF, so the prefix sorts after every key that
+/// extends it. `lo` is the prefix with its last byte one less, exclusive:
+/// that byte is a complemented marker (at most 15), so never 0, and no
+/// key between the two is outside the band.
+pub fn desc_compound_leading_band(first: &KeySeg<'_>, total: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    if total < 2 || total > 16 {
+        return None;
+    }
+    let temp = compress_seg(first.itype, first.value, first.scale, first.charset, true)?;
+    let mut out = Vec::new();
+    let mut stuff = 0usize;
+    for &b in &temp {
+        if stuff == 0 {
+            out.push(total as u8);
+            stuff = STUFF_COUNT;
+        }
+        out.push(b);
+        stuff -= 1;
+    }
+    while stuff > 0 {
+        out.push(0);
+        stuff -= 1;
+    }
+    out.push((total - 1) as u8);
+    for b in out.iter_mut() {
+        *b = !*b;
+    }
+    let mut lo = out.clone();
+    let last = lo.last_mut()?;
+    *last = last.checked_sub(1)?;
+    Some((lo, out))
+}
+
 trait TrimAsciiEnd {
     fn trim_ascii_end_matches(&self) -> &[u8];
 }
@@ -1640,6 +1682,52 @@ pub fn index_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [desc_compound_leading_band] admits EXACTLY the keys whose leading
+    /// segment is the value: every (a, b) over integers, NULLs and texts -
+    /// a leading 0/1 byte escaped, a value whose groups end exactly, two
+    /// and three segments - sorted by the walk's own rule and filtered by
+    /// the band, against the values themselves.
+    #[test]
+    fn the_descending_compound_band_is_exactly_the_leading_value() {
+        let ints: Vec<Value> = [0i64, 1, 2, 5, -1, 255, 256, 65535, 1 << 40, -(1 << 40)]
+            .iter()
+            .map(|&n| Value::Int(n))
+            .chain(std::iter::once(Value::Null))
+            .collect();
+        let texts: Vec<Value> = ["", "A", "AB", "ABCD", "ABCDE", "ABCDEFGH", "\u{1}", "\u{0}x", "B"]
+            .iter()
+            .map(|s| Value::Text(s.to_string()))
+            .chain(std::iter::once(Value::Null))
+            .collect();
+        for (itype, vals) in [(IDX_NUMERIC, &ints), (IDX_STRING, &texts)] {
+            for total in [2usize, 3] {
+                let mut keys: Vec<(Vec<u8>, usize)> = Vec::new();
+                for (i, a) in vals.iter().enumerate() {
+                    for b in vals.iter() {
+                        let segs: Vec<KeySeg<'_>> = (0..total)
+                            .map(|k| KeySeg { itype, value: if k == 0 { a } else { b }, scale: 0, charset: 0 })
+                            .collect();
+                        let (k, _) = build_index_key(&segs, true).unwrap();
+                        keys.push((k, i));
+                    }
+                }
+                keys.sort_by(|x, y| key_cmp_desc(&x.0, &y.0));
+                for (i, v) in vals.iter().enumerate() {
+                    if matches!(v, Value::Null) {
+                        continue;
+                    }
+                    let seg = KeySeg { itype, value: v, scale: 0, charset: 0 };
+                    let (lo, hi) = desc_compound_leading_band(&seg, total).unwrap();
+                    for (k, owner) in &keys {
+                        let inside = key_cmp_desc(k, &lo) == std::cmp::Ordering::Greater
+                            && key_cmp_desc(k, &hi) != std::cmp::Ordering::Greater;
+                        assert_eq!(inside, *owner == i, "itype {itype} total {total} value {v:?} key {k:02x?}");
+                    }
+                }
+            }
+        }
+    }
 
     /// The DESCENDING order rule, which decides where an entry is
     /// WRITTEN. A descending key is stored complemented, so plain byte
