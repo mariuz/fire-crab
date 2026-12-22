@@ -36079,9 +36079,11 @@ fn create_expression_index_ddl(
     unique: bool,
     descending: bool,
     src: &str,
+    computed: std::collections::HashMap<usize, RawExpr>,
 ) -> Result<(), ExecErr> {
     use fire_crab_ods::btw;
     let refuse = || ExecErr::from("an index expression this server cannot key");
+    let _computed_guard = ComputedExprGuard::arm(computed);
     let blr = fire_crab_dsql::compile_computed(&format!("COMPUTED BY {}", src)).ok_or_else(refuse)?;
     let rel = fire_crab_ods::resolve_relation(work, page_size, table).ok_or_else(refuse)?;
     let formats = fire_crab_ods::relation_formats(work, page_size, rel);
@@ -51694,7 +51696,14 @@ fn execute_dml_collecting_inner(
             (0, 0, 0)
         }
         Plan::CreateIndex { table, name, unique, descending, expr: Some(src), .. } => {
-            create_expression_index_ddl(&mut work, db.page_size, table, name, *unique, *descending, src)?;
+            // a COMPUTED column the expression reads is its own source, as
+            // in a SELECT (core_4707: `COMPUTED BY (T)` over `T COMPUTED BY
+            // (S)`; core_4673, core_5118)
+            let computed: std::collections::HashMap<usize, RawExpr> = computed_sources(db, table)
+                .into_iter()
+                .filter_map(|(fid, src)| parse_raw_expr_any(&src).map(|r| (fid, r)))
+                .collect();
+            create_expression_index_ddl(&mut work, db.page_size, table, name, *unique, *descending, src, computed)?;
             (0, 0, 0)
         }
         Plan::CreateIndex { table, name, cols, unique, descending, expr: None, cond: Some(src) } => {
@@ -55545,6 +55554,14 @@ fn compile_index_eval(
     let (expr_src, cond_src) = index_sources(db, &rel_name, index_id)?;
     let columns = relation_columns(&image, db.page_size, &rel_name);
     let mut out = IdxEval { expr: None, cond: None };
+    // a COMPUTED column the sources read is its own source, as at CREATE
+    // INDEX ([create_expression_index_ddl])
+    let _computed_guard = ComputedExprGuard::arm(
+        computed_sources(db, &rel_name)
+            .into_iter()
+            .filter_map(|(fid, src)| parse_raw_expr_any(&src).map(|r| (fid, r)))
+            .collect(),
+    );
     if iflags & btw::IRT_EXPRESSION != 0 {
         let src = expr_src?;
         let raw = parse_raw_expr_any(src.trim())?;

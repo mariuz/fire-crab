@@ -214,6 +214,46 @@ if [ "$ve" = "$vf" ]; then echo "OK   views over computed columns and with a PLA
 else echo "FAIL views over computed columns and with a PLAN agree, catalog and BLR"
     diff <(printf '%s' "$ve" | tr '|' '\n') <(printf '%s' "$vf" | tr '|' '\n') | head -12 | sed 's/^/     /'; fail=1; fi
 
+# AN EXPRESSION INDEX OVER A COMPUTED COLUMN: the expression reads the
+# column's own source, as a SELECT does (fc refused `COMPUTED BY (T)` over
+# `T COMPUTED BY (S)`: core_4707, core_4673, core_5118). fc builds the
+# indexes over committed rows and keeps them through later inserts; once
+# fc has let the file go, 2182 READS THROUGH fc's KEYS (its plan names the
+# index, so a wrong key byte is a missing row) and gfix walks them.
+ix_db="$D/computedtype_ix.fdb"; rm -f "$ix_db"
+echo "create database '127.0.0.1/$PORT:$ix_db' user '$U' password '$P';" | "$ISQL" -q -user "$U" -pas "$P" >/dev/null 2>&1
+ix_out=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$ix_db" 2>&1 <<'SQL'
+create table test2(id int primary key, s varchar(100), t computed by (s), u computed by (s || 'x'), n int, m computed by (n * 3));
+commit;
+insert into test2(id, s, n) values (1, 'abc', 1);
+insert into test2(id, s, n) values (2, 'abd', 2);
+commit;
+create index test2_t on test2 computed by (t);
+create index test2_u on test2 computed by (lpad(u, 10, 'z'));
+create descending index test2_m on test2 computed by (m + 1);
+commit;
+insert into test2(id, s, n) values (3, 'abe', 3);
+commit;
+SQL
+)
+
 kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
+# ...now 2182 reads fc's file through those keys
+if [ -n "$ix_out" ]; then echo "FAIL expression indexes over computed columns: fc refused"; printf '%s\n' "$ix_out" | head -4 | sed 's/^/     /'; fail=1
+else
+    chmod 666 "$ix_db" # the engine server opens fc's file read-write
+    ix_read=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/3050:$ix_db" 2>&1 <<'SQL' | sed 's/  */ /g' | grep -vE '^$' | tr '\n' '|'
+set list on; set plan on;
+select id from test2 where t = 'abd';
+select id from test2 where lpad(u, 10, 'z') = 'zzzzzzabex';
+select id from test2 where m + 1 = 4;
+SQL
+)
+    ix_want='PLAN ("PUBLIC"."TEST2" INDEX ("PUBLIC"."TEST2_T"))|ID 2|PLAN ("PUBLIC"."TEST2" INDEX ("PUBLIC"."TEST2_U"))|ID 3|PLAN ("PUBLIC"."TEST2" INDEX ("PUBLIC"."TEST2_M"))|ID 1|'
+    ix_v=$("${GFIX:-gfix}" -v -full -user "$U" -pas "$P" "$ix_db" 2>&1)
+    if [ "$ix_read" = "$ix_want" ] && [ -z "$ix_v" ]; then echo "OK   2182 reads fc's expression indexes over computed columns, gfix clean";
+    else echo "FAIL 2182 reads fc's expression indexes over computed columns, gfix clean"; echo "     got  [$ix_read]"; echo "     want [$ix_want]"; [ -n "$ix_v" ] && printf '%s\n' "$ix_v" | head -3 | sed 's/^/     gfix /'; fail=1; fi
+fi
+rm -f "$ix_db"
 [ $fail = 0 ] && echo "PASS computedtype" || echo "FAIL computedtype"
 exit $fail
