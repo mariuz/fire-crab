@@ -36138,6 +36138,9 @@ fn create_expression_index_ddl(
         ExprType::Int | ExprType::Numeric => match e.rank_of(&descs) {
             Some(NumRank::Long) => btw::IDX_NUMERIC,
             Some(NumRank::I64) => btw::IDX_NUMERIC2,
+            // BIGINT * INT is INT128 on the engine (described so on 2182),
+            // the 128-bit integer key a NUMERIC(19..38) column has too
+            Some(NumRank::I128) => btw::IDX_BCD,
             _ => return Err(refuse()),
         },
         ExprType::Approx => btw::IDX_NUMERIC,
@@ -55419,6 +55422,8 @@ fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Optio
             let kind_ok = match (*itype, &v) {
                 (btw::IDX_NUMERIC, Value::Int(_) | Value::Scaled(..) | Value::Double(_)) => true,
                 (btw::IDX_NUMERIC2, Value::Int(_) | Value::Scaled(..)) => true,
+                // the 128-bit key takes the value AS i128 at scale 0
+                (btw::IDX_BCD, Value::Int(_) | Value::Int128(_, 0)) => true,
                 (btw::IDX_STRING | btw::IDX_METADATA, Value::Text(s)) => s.is_ascii(),
                 (btw::IDX_SQL_DATE, Value::Date(_)) => true,
                 (btw::IDX_SQL_TIME, Value::Time(_)) => true,
@@ -55908,6 +55913,7 @@ fn compile_index_eval(
                 | btw::IDX_METADATA
                 | btw::IDX_NUMERIC
                 | btw::IDX_NUMERIC2
+                | btw::IDX_BCD
                 | btw::IDX_SQL_DATE
                 | btw::IDX_SQL_TIME
                 | btw::IDX_TIMESTAMP

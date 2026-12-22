@@ -16,7 +16,8 @@
 #
 # Not here: a conjunction of two expression indexes (2182 ANDs both into
 # one bitmap, `INDEX (IY_N, IY_UP)`; fire-crab reads one - same rows, a
-# different plan line), and a non-ASCII text constant (not keyed).
+# different plan line), a non-ASCII text constant (not keyed), and a
+# boolean expression (`NOT B`: refused at CREATE INDEX).
 #
 #   qa/serve-real-exprretrieve.sh [port]
 
@@ -54,6 +55,19 @@ setup() { # the table, 120 rows, the indexes
     echo "create index iy_m on y computed by (m + 1);"
     echo "create index iy_d on y computed by (extract(month from d));"
     echo "create index iy_c on y computed by (lpad(c, 6, '*'));"
+    echo "commit;"
+    # BIGINT * INT is INT128: the 128-bit key (IDX_BCD), which neither
+    # CREATE INDEX nor the write path took - a table carrying one, made
+    # by the engine, refused every INSERT here
+    echo "create table z(id int, n bigint);"
+    echo "commit;"
+    for r in 1 2 3 4 5; do
+        case $r in 1) s=5;; 2) s=-7;; 3) s=null;; 4) s=4611686018427387904;; 5) s=9223372036854775807;; esac
+        echo "insert into z values ($r, $s);"
+    done
+    echo "commit;"
+    echo "create index iz_2 on z computed by (n * 2);"
+    echo "create descending index iz_3 on z computed by (n * 3);"
     echo "commit;"
 }
 
@@ -101,6 +115,12 @@ cell "a month key"                          "$q extract(month from d) = 2;"
 cell "over a computed column"               "$q lpad(c, 6, '*') = '**abc!';"
 cell "an OR scans"                          "$q upper(s) = 'AB' or n = 5;"
 cell "a parameter-free conjunct beside it"  "$q upper(s) = 'ABC' and id > 60;"
+z="select count(*), sum(id) from z where"
+cell "an INT128 key: equality"              "$z n * 2 = 10;"
+cell "an INT128 key past BIGINT"            "$z n * 2 = 18446744073709551614;"
+cell "an INT128 key, a range"               "$z n * 2 > 0;"
+cell "a descending INT128 key"              "$z n * 3 < 0;"
+cell "writes keep the INT128 keys"          "insert into z values (6, 21); update z set n = n + 1 where n * 2 = 10; delete from z where n * 3 < 0; commit; $z n * 2 >= 12;"
 cell "UPDATE through the index"             "update y set s = 'zzz' where upper(s) = 'ABD'; commit; $q upper(s) = 'ZZZ';"
 cell "DELETE through the index"             "delete from y where n * 2 > 10; commit; select count(*), sum(id) from y;"
 cell "the indexes after the writes"         "$q n * 2 > 6; $q upper(s) starting with 'Z';"
