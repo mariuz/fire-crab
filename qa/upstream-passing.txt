@@ -138,6 +138,7 @@ tests.bugs.core_1677_test::test_1
 tests.bugs.core_1693_test::test_1
 tests.bugs.core_1715_test::test_1
 tests.bugs.core_1735_test::test_1
+tests.bugs.core_1746_test::test_1
 tests.bugs.core_1749_test::test_1
 tests.bugs.core_1784_test::test_1
 tests.bugs.core_1795_test::test_1
@@ -228,6 +229,7 @@ tests.bugs.core_2787_test::test_1
 tests.bugs.core_2796_test::test_1
 tests.bugs.core_2804_test::test_1
 tests.bugs.core_2811_test::test_1
+tests.bugs.core_2833_test::test_1
 tests.bugs.core_2870_test::test_1
 tests.bugs.core_2871_test::test_1
 tests.bugs.core_2875_test::test_1
@@ -342,6 +344,7 @@ tests.bugs.core_4067_test::test_1
 tests.bugs.core_4068_test::test_1
 tests.bugs.core_4073_test::test_1
 tests.bugs.core_4074_test::test_1
+tests.bugs.core_4075_test::test_1
 tests.bugs.core_4082_test::test_1
 tests.bugs.core_4083_test::test_1
 tests.bugs.core_4084_test::test_1
@@ -765,8 +768,18 @@ tests.functional.arno.derived_tables.test_21::test_1
 tests.functional.arno.derived_tables.test_22::test_1
 tests.functional.arno.derived_tables.test_26::test_1
 tests.functional.arno.derived_tables.test_27::test_1
+tests.functional.arno.indices.test_lower_bound_asc_02_segments_01::test_1
+tests.functional.arno.indices.test_lower_bound_desc_02_segments_01::test_1
 tests.functional.arno.indices.test_starting_with_01::test_1
 tests.functional.arno.indices.test_starting_with_02::test_1
+tests.functional.arno.indices.test_upper_bound_asc_01_segments_01::test_1
+tests.functional.arno.indices.test_upper_bound_asc_01_segments_02::test_1
+tests.functional.arno.indices.test_upper_bound_asc_01_segments_03::test_1
+tests.functional.arno.indices.test_upper_bound_asc_01_segments_04::test_1
+tests.functional.arno.indices.test_upper_bound_asc_02_segments_01::test_1
+tests.functional.arno.indices.test_upper_bound_desc_01_segments_01::test_1
+tests.functional.arno.indices.test_upper_bound_desc_01_segments_02::test_1
+tests.functional.arno.indices.test_upper_bound_desc_02_segments_01::test_1
 tests.functional.arno.optimizer.test_opt_avoid_index_usage::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_01::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_02::test_1
