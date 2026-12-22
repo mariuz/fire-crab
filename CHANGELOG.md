@@ -33,7 +33,8 @@ v0.5.19 (2026-12-21) the trace's prepare, parameters and plans,
 v0.5.20 (2026-12-21) system privileges,
 v0.5.21 (2026-12-21) the services' privileges, GRANTED BY,
 v0.5.22 (2026-12-21) global mappings, a backup's own attachment,
-v0.5.23 (2026-12-22) EXECUTE STATEMENT .. ON EXTERNAL. The full per-increment record is the git
+v0.5.23 (2026-12-22) EXECUTE STATEMENT .. ON EXTERNAL,
+v0.5.24 (2026-12-22) ON EXTERNAL calls that recurse, procedures checked when created. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -49,6 +50,12 @@ System privileges: a role's, RDB$ROLE_IN_USE and RDB$SYSTEM_PRIVILEGE, REVOKE DE
 no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL failure inside EXECUTE STATEMENT is
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
+
+## v0.5.24 — 2026-12-22
+
+EXECUTE STATEMENT .. ON EXTERNAL that recurses, in the caller's kind of transaction;
+INSERT .. SELECT with parameters; procedure calls checked at CREATE; 21 of the 25 upstream tests that use ON EXTERNAL. The full sweep: 644 gates, 30,878 checks the same as the engine.
+The upstream suite: 1175 of 2893.
 
 ## 2026-12-22 — ON EXTERNAL calls that recurse, procedures checked when created (`crates/wire`, `crates/dsql`, `crates/ods`)
 

@@ -34,7 +34,9 @@ tests.bugs.core_0389_test::test_1
 tests.bugs.core_0405_test::test_1
 tests.bugs.core_0475_test::test_1
 tests.bugs.core_0507_test::test_1
+tests.bugs.core_0555_test::test_1
 tests.bugs.core_0583_test::test_1
+tests.bugs.core_0606_test::test_1
 tests.bugs.core_0610_test::test_1
 tests.bugs.core_0611_test::test_1
 tests.bugs.core_0623_test::test_1
@@ -121,6 +123,7 @@ tests.bugs.core_1555_test::test_1
 tests.bugs.core_1559_test::test_1
 tests.bugs.core_1560_test::test_1
 tests.bugs.core_1582_test::test_1
+tests.bugs.core_1592_test::test_1
 tests.bugs.core_1620_test::test_1
 tests.bugs.core_1640_test::test_1
 tests.bugs.core_1642_test::test_1
@@ -140,11 +143,13 @@ tests.bugs.core_1859_test::test_1
 tests.bugs.core_1875_test::test_1
 tests.bugs.core_1891_test::test_1
 tests.bugs.core_1907_test::test_1
+tests.bugs.core_1930_test::test_2
 tests.bugs.core_1935_test::test_1
 tests.bugs.core_1936_test::test_1
 tests.bugs.core_1962_test::test_1
 tests.bugs.core_2001_test::test_1
 tests.bugs.core_2008_test::test_1
+tests.bugs.core_2018_test::test_1
 tests.bugs.core_2019_test::test_1
 tests.bugs.core_2022_test::test_1
 tests.bugs.core_2026_test::test_1
@@ -208,6 +213,7 @@ tests.bugs.core_2712_test::test_1
 tests.bugs.core_2720_test::test_1
 tests.bugs.core_2721_test::test_1
 tests.bugs.core_2729_test::test_1
+tests.bugs.core_2731_test::test_1
 tests.bugs.core_2741_test::test_1
 tests.bugs.core_2755_test::test_1
 tests.bugs.core_2756_test::test_2
@@ -222,7 +228,9 @@ tests.bugs.core_2881_test::test_1
 tests.bugs.core_2886_test::test_1
 tests.bugs.core_2888_test::test_1
 tests.bugs.core_2890_test::test_1
+tests.bugs.core_2907_test::test_1
 tests.bugs.core_2913_test::test_1
+tests.bugs.core_2920_test::test_1
 tests.bugs.core_2929_test::test_1
 tests.bugs.core_2943_test::test_1
 tests.bugs.core_2957_test::test_2
@@ -237,6 +245,7 @@ tests.bugs.core_3055_test::test_1
 tests.bugs.core_3090_test::test_1
 tests.bugs.core_3091_test::test_1
 tests.bugs.core_3092_test::test_1
+tests.bugs.core_3100_test::test_1
 tests.bugs.core_3137_test::test_1
 tests.bugs.core_3180_test::test_1
 tests.bugs.core_3188_test::test_1
@@ -248,6 +257,7 @@ tests.bugs.core_3244_test::test_1
 tests.bugs.core_3255_test::test_1
 tests.bugs.core_3262_test::test_1
 tests.bugs.core_3277_test::test_1
+tests.bugs.core_3282_test::test_1
 tests.bugs.core_3296_test::test_1
 tests.bugs.core_3302_test::test_1
 tests.bugs.core_3310_test::test_1
