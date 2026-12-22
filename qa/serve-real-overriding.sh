@@ -554,7 +554,9 @@ bound "select-list ? mixed with a WHERE ? (engine: 01 target BND.A, 02 SRC.X)" \
       "INSERT INTO BND (A,B) SELECT ?, Y FROM SRC WHERE X = ?" '[1,7001]'
 bound "? + 1 in the select list (engine keeps the target typing: 496 LONG)" \
       "INSERT INTO BND (A,B) SELECT ? + 1, Y FROM SRC" '[1]'
-bound "CAST(? AS SMALLINT) in the select list (engine: 500 SHORT len 2)" \
+# PROMOTED (2026-12-22): a `CAST(? AS T)` item is typed by its CAST
+# ([plan_insert_select_late])
+both  "CAST(? AS SMALLINT) in the select list (engine: 500 SHORT len 2)" \
       "INSERT INTO BND (A,B) SELECT CAST(? AS SMALLINT), Y FROM SRC" '[1]'
 bound "MERGE ... WHEN NOT MATCHED THEN INSERT ... OVERRIDING (no MERGE surface at all)" \
       "MERGE INTO BID USING SRC ON BID.ID = SRC.X WHEN NOT MATCHED THEN INSERT (ID,B) OVERRIDING SYSTEM VALUE VALUES (SRC.X, SRC.Y)"

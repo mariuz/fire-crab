@@ -44864,6 +44864,23 @@ fn plan_insert_select_late(
             }
             probe.push_str(&format!(" CAST(NULL AS {})", desc_type_sql_cs(&d)));
             late.push(d);
+        } else if let Some(ty) = cast_param_type(item) {
+            // `CAST(? AS INT)`: the mark is typed by its CAST, not by the
+            // target (the engine describes `CAST(? AS SMALLINT)` as 500
+            // SHORT - overriding's bound cell) - core_1606's
+            // `SELECT GEN_ID(G, 1), CAST(? AS INT) FROM ..`
+            let chars: Vec<char> = ty.chars().collect();
+            let mut pos = 0usize;
+            let ct = parse_cast_target(&chars, &mut pos)?;
+            if chars[pos..].iter().any(|c| !c.is_whitespace()) {
+                return None;
+            }
+            let d = cast_target_descriptor(&ct)?;
+            if matches!(d.dtype, dtype::BLOB) {
+                return None;
+            }
+            probe.push_str(&format!(" CAST(NULL AS {})", ty));
+            late.push(d);
         } else if item.contains('?') {
             return None;
         } else {
@@ -44887,6 +44904,18 @@ fn plan_insert_select_late(
         Plan::RefusedEval(e) => Some((Plan::RefusedEval(e), Vec::new())),
         _ => None,
     }
+}
+
+/// The type of a select-list item that is exactly `CAST(? AS <type>)`, on
+/// the masked (upper-cased) text.
+fn cast_param_type(item: &str) -> Option<&str> {
+    let r = item.strip_prefix("CAST")?.trim_start().strip_prefix('(')?.trim_start();
+    let r = r.strip_prefix('?')?.trim_start().strip_prefix("AS")?;
+    if !r.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let ty = r.trim().strip_suffix(')')?.trim();
+    (!ty.is_empty() && !ty.contains('?')).then_some(ty)
 }
 
 /// [plan_insert_select_late]'s text with each `?` the bound value, typed
@@ -74054,6 +74083,47 @@ fn branch_rows_res(
         out.push(row);
     }
     Ok(out)
+}
+
+/// AN INSERT .. SELECT WHOSE SOURCE DRAWS A GENERATOR: `INSERT INTO T (ID, P)
+/// SELECT GEN_ID(G, 1), .. FROM R ROWS 3` (core_1606). [branch_rows_res]
+/// refuses a generator-advancing projection for every caller, as it knows
+/// nothing of `gen_cols`; this one source takes it, in the order the batch
+/// fetch keeps: the records scanned, filtered and sorted, then sliced by a
+/// non-DISTINCT FIRST / SKIP / ROWS, then ONE draw per row that is left
+/// (the engine moves the sequence three times for ROWS 3, not once per
+/// scanned record), then projected. The draws are returned to be persisted
+/// - a generator is not undone with the statement. None: not this shape.
+fn insert_gen_source_rows(
+    plan: &Plan,
+    db: &Database,
+    args: &[WireParam],
+) -> Option<Result<(Vec<Vec<Value>>, Vec<(String, i64)>), EvalErr>> {
+    let (inner, skip, take) = match plan {
+        Plan::Modified { inner, distinct: false, skip, take, .. } => (&**inner, *skip, *take),
+        Plan::Modified { .. } => return None,
+        p => (p, 0, None),
+    };
+    let Plan::Project { rel, formats, cols, filter, order_by, gen_cols, index, windows, .. } = inner else {
+        return None;
+    };
+    if gen_cols.is_empty() || !windows.is_empty() {
+        return None;
+    }
+    Some((|| {
+        let filter = bind_filter_eval(filter, args)?;
+        let src = RowSource::scan_filter_sort(*rel, formats.clone(), filter, order_by.clone(), index.clone(), cols);
+        let mut records: Vec<Vec<Value>> =
+            src.rows(db)?.into_iter().skip(skip).take(take.unwrap_or(usize::MAX)).collect();
+        let slots: Vec<(usize, String, Option<i64>)> =
+            gen_cols.iter().map(|g| (g.value_index, g.name.clone(), g.step)).collect();
+        let writes = advance_generators(db, &slots, &mut records);
+        let mut out = Vec::with_capacity(records.len());
+        for values in &records {
+            out.push(cols.iter().map(|c| c.value_of(values)).collect::<Result<Vec<_>, _>>()?);
+        }
+        Ok((out, writes))
+    })())
 }
 
 /// [branch_rows_res], PUSHING each row as it is produced instead of
@@ -137896,12 +137966,22 @@ fn insert_select(
         // a body that RAISED is its own answer (the 22012 of a divide
         // after a row - measured: the engine inserts nothing and answers
         // the raise)
+        let drawn = match insert_gen_source_rows(src, db, args) {
+            Some(r) => Some(r.map_err(ExecErr::Eval)?),
+            None => None,
+        };
+        if let Some((rows, writes)) = drawn {
+            persist_generators(database.as_mut(), &writes);
+            rows
+        } else {
+        let db = database.as_ref().ok_or("no database attached")?;
         match branch_rows_res(src, db, args) {
             Ok(rows) => rows,
             // ...and so is any row of the source that does (measured: a
             // divide by zero, a bad CAST)
             Err(e) if !matches!(e, EvalErr::Unsupported) => return Err(ExecErr::Eval(e)),
             Err(_) => return Err("the SELECT feeding this INSERT is not one this server can run".into()),
+        }
         }
     };
 
