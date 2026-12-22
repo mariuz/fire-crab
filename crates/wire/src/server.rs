@@ -34468,7 +34468,8 @@ fn local_table_refusal(cols: &[fire_crab_ods::ddl::ColumnDef], constraints: bool
 /// describe reads it through ([plan_create_table_late]). None: a type this
 /// does not spell (a domain, an array).
 fn coldef_type_sql(c: &fire_crab_ods::ddl::ColumnDef) -> Option<String> {
-    if c.domain.is_some() || !c.dims.is_empty() {
+    // (a domain column spells its base type: the describe needs only that)
+    if !c.dims.is_empty() || c.dtype == 0 {
         return None;
     }
     let cs_name = |cs: Option<u8>| cs.and_then(charset_sql_name).map(|n| format!(" CHARACTER SET {}", n)).unwrap_or_default();
@@ -34587,13 +34588,16 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
     // ... spelled even when it is NONE, so the describe sees a set
     for c in typed.iter_mut() {
         let texty = matches!(c.dtype, dtype::TEXT | dtype::VARYING) || (c.dtype == dtype::BLOB && c.sub_type == 1);
-        if texty && c.charset_id.is_none() && c.domain.is_none() {
+        if texty && c.charset_id.is_none() {
             c.charset_id = Some(dflt);
         }
     }
     let mut nulls: Vec<String> = Vec::new();
     for c in &typed {
-        let Some(ty) = coldef_type_sql(c) else {
+        // a domain column: the domain's own type (its collation dropped -
+        // a describe needs none)
+        let dom_ty = c.domain.as_deref().filter(|_| c.dtype == 0).and_then(|dn| domain_type_spelling(d, dn, false));
+        let Some(ty) = dom_ty.or_else(|| coldef_type_sql(c)) else {
             if std::env::var("FC_SRV_TRACE").is_ok() {
                 eprintln!("[srv] late computed column: stored column {} not spelled", c.name);
             }
@@ -34623,7 +34627,13 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         // the columns typed so far, for a CASE / IIF over them to unify
         let typed_cat: Vec<(String, Option<fire_crab_dsql::TypeSpec>)> = typed
             .iter()
-            .map(|c| (c.name.clone(), dsql_type_spec_of_desc(&fire_crab_ods::ddl::column_descriptor(c))))
+            .map(|c| {
+                let desc = match c.domain.as_deref() {
+                    Some(dn) if c.dtype == 0 => domain_descriptor(d, dn),
+                    _ => Some(fire_crab_ods::ddl::column_descriptor(c)),
+                };
+                (c.name.clone(), desc.as_ref().and_then(dsql_type_spec_of_desc))
+            })
             .collect();
         fire_crab_dsql::set_catalog_typed(vec![(table_name.clone(), typed_cat)]);
         let blr = fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), &table_name);
