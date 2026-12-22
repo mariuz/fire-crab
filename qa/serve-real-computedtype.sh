@@ -180,6 +180,40 @@ if [ "$je" = "$jf" ]; then echo "OK   computed columns read through a join side 
 else echo "FAIL computed columns read through a join side agree, a padded side NULL"
     diff <(printf '%s' "$je" | tr '|' '\n') <(printf '%s' "$jf" | tr '|' '\n') | head -12 | sed 's/^/     /'; fail=1; fi
 
+# A VIEW OVER A TABLE WITH COMPUTED COLUMNS: a bare computed column is
+# stored as the base FIELD it is (RDB$BASE_FIELD, context 1, no
+# RDB$COMPUTED_BLR - measured on 2182), and a view's single-stream PLAN
+# is compiled into its RDB$VIEW_BLR (blr_plan, last in the rse). fc
+# refused both CREATE VIEWs (core_1036, core_0203).
+view_side() { # <dsn> <tag> -> the views' rows and catalog, one line
+    local f="$D/computedtype_vs_$2.fdb"; rm -f "$f"
+    echo "create database '$1:$f' user '$U' password '$P';" | "$ISQL" -q -user "$U" -pas "$P" >/dev/null 2>&1
+    "$ISQL" -q -user "$U" -pas "$P" "$1:$f" 2>&1 <<'SQL' | sed -E 's/  */ /g; s/[0-9a-f]+:[0-9a-f]+$/BLOB/' | grep -vE '^$' | tr '\n' '|'
+create table t(id int, a int, c computed by (a * 2), k computed by (1), u varchar(3) computed by ('z'));
+create table r(id int, x int);
+create index r_x on r(x);
+commit;
+create view v1 as select id, c as cx, k from t;
+create view v2 as select t.id, t.c, r.id rid from r left join t on t.id = r.id;
+create view v3 as select * from t where k = 1 plan (t natural);
+create view v4 (n, m) as select id, u from t;
+create view p1 as select * from r where id = 1 plan (r natural);
+create view p3 as select id from r a where x > 0 plan (a index (r_x));
+commit;
+insert into t(id, a) values (1, 5); insert into r values (1, 1); insert into r values (2, 0);
+set list on; set blob all;
+select * from v1; select * from v2 order by rid; select * from v3; select * from v4; select * from p1; select * from p3;
+select r.id, v1.k, v1.cx from r left join v1 on v1.id = r.id order by r.id;
+select r.rdb$relation_name, r.rdb$field_name, r.rdb$base_field, r.rdb$view_context, f.rdb$computed_blr is null nb from rdb$relation_fields r join rdb$fields f on f.rdb$field_name = r.rdb$field_source where r.rdb$relation_name in ('V1', 'V2', 'V3', 'V4') order by 1, r.rdb$field_position;
+select rdb$relation_name, rdb$view_blr from rdb$relations where rdb$relation_name in ('V3', 'P1', 'P3') order by 1;
+SQL
+    rm -f "$f"
+}
+ve=$(view_side "127.0.0.1/3050" e); vf=$(view_side "127.0.0.1/$PORT" f)
+if [ "$ve" = "$vf" ]; then echo "OK   views over computed columns and with a PLAN agree, catalog and BLR (${#ve} bytes)";
+else echo "FAIL views over computed columns and with a PLAN agree, catalog and BLR"
+    diff <(printf '%s' "$ve" | tr '|' '\n') <(printf '%s' "$vf" | tr '|' '\n') | head -12 | sed 's/^/     /'; fail=1; fi
+
 kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
 [ $fail = 0 ] && echo "PASS computedtype" || echo "FAIL computedtype"
 exit $fail

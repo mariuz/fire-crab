@@ -37776,7 +37776,20 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         if name.is_empty() {
             return None; // an unaliased expression needs a column list (the engine refuses too)
         }
-        let plain = agg.is_none() && c.expr.is_none() && c.relation.is_some() && c.fname.is_some();
+        // a BARE COMPUTED column of a base table arrives as its expanded
+        // source, yet the engine stores it as the field it is - measured on
+        // 2182, `CREATE VIEW V AS SELECT * FROM T` over `C COMPUTED BY (A *
+        // 2)` writes RDB$BASE_FIELD C, context 1, no RDB$COMPUTED_BLR
+        let bare_computed = c.expr.is_some()
+            && match (&c.relation, &c.fname) {
+                (Some(rel), Some(f)) => dbr
+                    .columns(rel)
+                    .iter()
+                    .find(|rc| rc.name == *f)
+                    .is_some_and(|rc| computed_sources(dbr, rel).contains_key(&(rc.field_id as usize))),
+                _ => false,
+            };
+        let plain = agg.is_none() && (c.expr.is_none() || bare_computed) && c.relation.is_some() && c.fname.is_some();
         if plain {
             let base_table = c.relation.clone().unwrap_or_default();
             let base_field = c.fname.clone().unwrap_or_default();

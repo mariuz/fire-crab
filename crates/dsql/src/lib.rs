@@ -5440,6 +5440,73 @@ impl<'a> P<'a> {
     /// `NULLS FIRST` / `NULLS LAST` after a sort key's direction: wraps the
     /// key for [emit_sort_key] (measured: `B2` / `B4` before the direction
     /// byte, emitted whenever written - the default placement too)
+    /// `PLAN (<the one stream> NATURAL | ORDER idx | INDEX (idx, ..))`
+    /// when the next token is PLAN: Ok(None) when there is none, None for
+    /// a form this compiler refuses. The single-table plan of a body FOR
+    /// SELECT and of a view alike (blr_plan, LAST in the rse - probed).
+    fn plan_clause(&mut self, name: &str, alias: Option<&str>) -> Option<Option<PlanKind>> {
+        if !matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "PLAN") {
+            return Some(None);
+        }
+        let mut plan: Option<PlanKind> = None;
+        self.i += 1;
+        if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
+            return None;
+        }
+        self.i += 1;
+        let named_ok = matches!(
+            self.t.get(self.i),
+            Some(Tok::Ident(w)) if *w == name
+                || alias == Some(w.as_str())
+        );
+        if !named_ok {
+            return None;
+        }
+        self.i += 1;
+        if self.kw("NATURAL") {
+            plan = Some(PlanKind::Natural);
+        } else if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ORDER")
+        {
+            self.i += 1;
+            let Some(Tok::Ident(n)) = self.t.get(self.i) else {
+                return None;
+            };
+            plan = Some(PlanKind::Order(n.clone()));
+            self.i += 1;
+        } else if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "INDEX")
+        {
+            self.i += 1;
+            if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
+                return None;
+            }
+            self.i += 1;
+            let mut names = Vec::new();
+            loop {
+                let Some(Tok::Ident(n)) = self.t.get(self.i) else {
+                    return None;
+                };
+                names.push(n.clone());
+                self.i += 1;
+                match self.t.get(self.i)? {
+                    Tok::Comma => self.i += 1,
+                    Tok::RParen => {
+                        self.i += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            plan = Some(PlanKind::Index(names));
+        } else {
+            return None;
+        }
+        if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
+            return None;
+        }
+        self.i += 1;
+        Some(plan)
+    }
+
     fn nulls_placement(&mut self, key: Val) -> Option<Val> {
         if !self.kw("NULLS") {
             return Some(key);
@@ -9085,6 +9152,16 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
     } else {
         None
     };
+    // PLAN (t NATURAL | ORDER i | INDEX (..)) over a view's ONE stream: the
+    // body FOR SELECT's single-table plan, LAST in the rse (measured off
+    // RDB$VIEW_BLR on 2182, core_0203's `.. WHERE X = 0 PLAN (T NATURAL)`)
+    let plan = {
+        let (n, a) = (p.streams[0].name.clone(), p.streams[0].alias.clone());
+        p.plan_clause(&n, a.as_deref())?
+    };
+    if plan.is_some() && (p.streams.len() != 1 || !joins.is_empty() || p.streams[0].derived.is_some()) {
+        return None;
+    }
     // ORDER BY: kept in the view's rse as blr_sort, after the boolean and
     // before DISTINCT's projection (measured off RDB$VIEW_BLR on 2182:
     // `ORDER BY ID` is `46 01 48 <field>`, a position names its select
@@ -9248,6 +9325,12 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         for v in vals {
             emit_val(&mut out, v);
         }
+    }
+    if let Some(pk) = &plan {
+        out.push(blr::PLAN);
+        out.push(blr::RETRIEVE);
+        emit_stream(&mut out, &p.streams[0], 1);
+        emit_plan_kind(&mut out, pk);
     }
     out.push(blr::END);
     out.push(blr::EOC);
@@ -14087,24 +14170,30 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
         out.push(blr::PLAN);
         out.push(blr::RETRIEVE);
         emit_stream(out, &f.stream, f.ctx);
-        match pk {
-            PlanKind::Natural => out.push(blr::SEQUENTIAL),
-            PlanKind::Index(names) => {
-                out.push(blr::INDICES);
-                out.push(names.len() as u8);
-                for n in names {
-                    out.push(n.len() as u8);
-                    out.extend_from_slice(n.as_bytes());
-                }
-            }
-            PlanKind::Order(name) => {
-                out.push(0x8F); // blr_navigational
-                out.push(name.len() as u8);
-                out.extend_from_slice(name.as_bytes());
-            }
-        }
+        emit_plan_kind(out, pk);
     }
     out.push(blr::END);
+}
+
+/// The access half of a single-stream `blr_plan` ([PlanKind]), after
+/// blr_retrieve and the stream.
+fn emit_plan_kind(out: &mut Vec<u8>, pk: &PlanKind) {
+    match pk {
+        PlanKind::Natural => out.push(blr::SEQUENTIAL),
+        PlanKind::Index(names) => {
+            out.push(blr::INDICES);
+            out.push(names.len() as u8);
+            for n in names {
+                out.push(n.len() as u8);
+                out.extend_from_slice(n.as_bytes());
+            }
+        }
+        PlanKind::Order(name) => {
+            out.push(0x8F); // blr_navigational
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+        }
+    }
 }
 
 fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
@@ -15714,66 +15803,9 @@ impl<'a> P<'a> {
         // blr_plan/blr_retrieve/the stream again/blr_sequential,
         // LAST in the rse after the sort (probed); other plan forms
         // refuse
-        let mut plan: Option<PlanKind> = None;
-        if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "PLAN") {
-            self.i += 1;
-            if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
-                return None;
-            }
-            self.i += 1;
-            let named_ok = matches!(
-                self.t.get(self.i),
-                Some(Tok::Ident(w)) if *w == stream.name
-                    || stream.alias.as_deref() == Some(w)
-            );
-            if !named_ok {
-                return None;
-            }
-            self.i += 1;
-            if self.kw("NATURAL") {
-                plan = Some(PlanKind::Natural);
-            } else if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "ORDER")
-            {
-                self.i += 1;
-                let Some(Tok::Ident(n)) = self.t.get(self.i) else {
-                    return None;
-                };
-                plan = Some(PlanKind::Order(n.clone()));
-                self.i += 1;
-            } else if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "INDEX")
-            {
-                self.i += 1;
-                if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
-                    return None;
-                }
-                self.i += 1;
-                let mut names = Vec::new();
-                loop {
-                    let Some(Tok::Ident(n)) = self.t.get(self.i) else {
-                        return None;
-                    };
-                    names.push(n.clone());
-                    self.i += 1;
-                    match self.t.get(self.i)? {
-                        Tok::Comma => self.i += 1,
-                        Tok::RParen => {
-                            self.i += 1;
-                            break;
-                        }
-                        _ => return None,
-                    }
-                }
-                plan = Some(PlanKind::Index(names));
-            } else {
-                return None;
-            }
-            if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                return None;
-            }
-            self.i += 1;
-            if !joins.is_empty() || stream.derived.is_some() {
-                return None;
-            }
+        let plan = self.plan_clause(&stream.name, stream.alias.as_deref())?;
+        if plan.is_some() && (!joins.is_empty() || stream.derived.is_some()) {
+            return None;
         }
         // UNION [ALL] branches: each a plain single-stream select -
         // items resolved at ITS stream, WHERE inside its rse; the
