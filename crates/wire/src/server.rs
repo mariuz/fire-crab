@@ -25915,6 +25915,27 @@ fn dest_cast_target(d: &Descriptor) -> Option<CastTarget> {
     }
 }
 
+/// A computed column's read cast to its DECLARED field, as the engine's
+/// blr_cast to the field format: the numeric family ([computed_cast_target])
+/// and also a TEXT field (a cast that names the field's set, so the width,
+/// the pad and the 22001 truncation are the field's: `VARCHAR(3) COMPUTED
+/// BY ('abcdef')` raises, `CHAR(10) COMPUTED BY ('qwert')` pads to 10), a
+/// DECFLOAT and a temporal field (all measured on 2182).
+fn computed_field_target(d: &Descriptor) -> Option<CastTarget> {
+    match d.dtype {
+        dtype::TEXT | dtype::VARYING => match slot_cast_target(d)? {
+            CastTarget::Text { len, pad, cs, .. } => Some(CastTarget::Text { len, pad, synthetic: false, cs }),
+            _ => None,
+        },
+        dtype::DEC64 => Some(CastTarget::DecFloat { wide: false }),
+        dtype::DEC128 => Some(CastTarget::DecFloat { wide: true }),
+        dtype::SQL_DATE => Some(CastTarget::Temporal(TKind::Date)),
+        dtype::SQL_TIME => Some(CastTarget::Temporal(TKind::Time)),
+        dtype::TIMESTAMP => Some(CastTarget::Temporal(TKind::Timestamp)),
+        _ => computed_cast_target(d),
+    }
+}
+
 fn computed_cast_target(d: &Descriptor) -> Option<CastTarget> {
     let bytes: u8 = match d.dtype {
         dtype::SHORT => 2,
@@ -25972,7 +25993,7 @@ fn build_projcols(
             //
             // ITS LITERALS ARE NEVER RE-READ: the stored expression is
             // no assignment's source ([plan_view])
-            if let Some(target) = computed_cast_target(d) {
+            if let Some(target) = computed_field_target(d) {
                 let e = with_runtime_double_casts(|| resolve_expr(raw, columns, descs))?;
                 let cs = computed_cast_stamp(&target, err_spell_charset(&e, descs));
                 let (wire, sql_type, length, scale, sub_type) = wire_for(d);
@@ -26167,6 +26188,36 @@ fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
 /// The parens must end the item: a computed column takes no trailing
 /// constraints. None = not a computed item (a plain column parses next;
 /// `GENERATED ALWAYS AS IDENTITY` falls through to the identity path).
+/// `<name> <type> COMPUTED BY (<expr>)` (or `GENERATED ALWAYS AS`): the
+/// declared column - its type as a stored column of that spelling would
+/// have it - and the verbatim `(expr)`. The engine stores the declared
+/// type on the field and the expression's own BLR, uncast (measured on
+/// 2182: `A INTEGER COMPUTED BY (ID + 5)` and `B COMPUTED BY (ID + 5)`
+/// carry the same RDB$COMPUTED_BLR). `None` for an untyped item
+/// ([parse_computed_item]) or a type the column reader does not take.
+fn parse_typed_computed_item(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, String)> {
+    let item = item.trim();
+    let masked = mask_literals(&item.to_ascii_uppercase());
+    let at = ["COMPUTED", "GENERATED"].iter().filter_map(|w| find_word(&masked, w, 0)).min()?;
+    // the keyword at the top level, after a name AND a type
+    if masked[..at].matches('(').count() != masked[..at].matches(')').count() {
+        return None;
+    }
+    let head = item[..at].trim_end();
+    let (_, name_end) = scan_canon_ref(head, 0, 1, false)?;
+    if head[name_end..].trim().is_empty() {
+        return None;
+    }
+    let (_, src) = parse_computed_item(&format!("X {}", &item[at..]))?;
+    let (col, key) = parse_column_def(head)?;
+    // a constraint, default or NOT NULL on a computed column is not
+    // planned here (the engine refuses most of them)
+    if key.is_some() || col.not_null || col.default.is_some() || col.identity.is_some() || !col.dims.is_empty() {
+        return None;
+    }
+    Some((col, src))
+}
+
 fn parse_computed_item(item: &str) -> Option<(String, String)> {
     let item = item.trim();
     let (name, name_end) = scan_canon_ref(item, 0, 1, false)?;
@@ -34568,12 +34619,17 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         matches!(w.as_str(), "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK")
     };
     // each computed column with the field position it was declared at
-    let mut late: Vec<(usize, String, String)> = Vec::new();
+    // (a DECLARED type rides along: the column keeps it, and only the
+    // expression is compiled - [parse_typed_computed_item])
+    let mut late: Vec<(usize, String, String, Option<fire_crab_ods::ddl::ColumnDef>)> = Vec::new();
     let mut head_items: Vec<&str> = Vec::new();
     let mut position = 0usize;
     for item in &items {
         if let Some((name, src)) = parse_computed_item(item) {
-            late.push((position, name, src));
+            late.push((position, name, src, None));
+            position += 1;
+        } else if let Some((col, src)) = parse_typed_computed_item(item) {
+            late.push((position, col.name.clone(), src, Some(col)));
             position += 1;
         } else {
             if !is_constraint(item) {
@@ -34622,7 +34678,7 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             eprintln!("[srv] late computed column: {}", why);
         }
     };
-    for (at, name, src) in late {
+    for (at, name, src, declared) in late {
         if cols.iter().any(|c| c.name == name) || at > cols.len() {
             return None;
         }
@@ -34643,11 +34699,41 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         let out = output_cols_of(&p);
         let [pc] = out.as_slice() else { tr(&format!("{}: {} output columns", name, out.len())); return None };
         let Some(mut col) = projcol_to_coldef(pc, &name) else { tr(&format!("{}: sqltype {} has no column type", name, pc.sql_type)); return None };
+        // a text column's format descriptor carries its set as the ttype
+        // (the set's default collation), as a declared column's does: the
+        // read casts to the field ([computed_field_target])
+        if matches!(col.dtype, dtype::TEXT | dtype::VARYING) && col.sub_type == 0 {
+            col.sub_type = i16::from(col.charset_id.unwrap_or(0));
+        }
+        let typed_decl = declared.is_some();
+        if let Some(dc) = declared {
+            col = dc;
+            if col.domain.is_some() {
+                tr(&format!("{}: a domain-typed computed column", name));
+                return None;
+            }
+            // a text with no set of its own takes the database's default
+            apply_db_charset(std::slice::from_mut(&mut col), dflt);
+            // a computed integer or DECFLOAT stores its type's precision
+            // where a stored one stores 0 (measured: INTEGER COMPUTED BY
+            // is 9, SMALLINT 4, BIGINT 18, INT128 38, DECFLOAT(16) 16)
+            if col.precision.unwrap_or(0) == 0 {
+                col.precision = match col.dtype {
+                    dtype::SHORT => Some(4),
+                    dtype::LONG => Some(9),
+                    dtype::INT64 => Some(18),
+                    dtype::INT128 => Some(38),
+                    dtype::DEC64 => Some(16),
+                    dtype::DEC128 => Some(34),
+                    _ => col.precision,
+                };
+            }
+        }
         // a text of the ATTACHMENT's set (its literals): the engine stores
         // the set the statement ran under - created under a UTF8
         // attachment, `'Is ' || IIF(..)` is a UTF8 VARCHAR(40) of 160
         // bytes (measured on 2182), where the view path keeps NONE
-        if matches!(pc.sql_type & !1, 448 | 452) && view_text_cs(pc).is_none() {
+        if !typed_decl && matches!(pc.sql_type & !1, 448 | 452) && view_text_cs(pc).is_none() {
             let att = CURRENT_ATT_CS.with(|c| c.get());
             let bpc = fire_crab_ods::intl::bytes_per_char(att).max(1) as u16;
             let chars = pc.length.max(0) as u16;
@@ -34682,7 +34768,7 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         typed.push(col.clone());
         // a computed DECFLOAT stores precision 0 (an engine probe), not the
         // 16 / 34 a stored one carries
-        let precision = if matches!(col.dtype, dtype::DEC64 | dtype::DEC128) {
+        let precision = if !typed_decl && matches!(col.dtype, dtype::DEC64 | dtype::DEC128) {
             col.precision = None;
             Some(0)
         } else {
@@ -110869,27 +110955,9 @@ fn resolve_expr_inner(
                 });
                 let e = inner?;
                 let fd = descs.get(fid)?;
-                // A TEXT computed column whose value is of the ATTACHMENT's
-                // set (its literals) is read through its DECLARED field, set
-                // and all, when that set is not the reader's: gh_7810's E03,
-                // created under UTF8, is UTF8 to a NONE attachment too, so
-                // `E03 COLLATE UNICODE_CI` answers there as on 2182 (and a
-                // NONE-stored one raises -204 to a UTF8 reader, measured)
-                if matches!(fd.dtype, dtype::TEXT | dtype::VARYING)
-                    && fire_crab_ods::intl::charset_id(fd.sub_type) != CURRENT_ATT_CS.with(|c| c.get())
-                    && matches!(text_form(&e, descs), Some((_, _, TfCs::Att)))
-                {
-                    // a cast that NAMES the field's set (not the synthetic
-                    // slot wrap, which [text_form] measures through to the
-                    // literals' attachment set)
-                    let target = match slot_cast_target(fd)? {
-                        CastTarget::Text { len, pad, cs, .. } => CastTarget::Text { len, pad, synthetic: false, cs },
-                        _ => return None,
-                    };
-                    let stamp = computed_cast_stamp(&target, err_spell_charset(&e, descs));
-                    return Some(Expr::Cast(Box::new(e), target, stamp));
-                }
-                return Some(match computed_cast_target(fd) {
+                // (a text one included: gh_7810's E03, created under UTF8,
+                // is UTF8 to a NONE reader too - [computed_field_target])
+                return Some(match computed_field_target(fd) {
                     Some(target) => {
                         let cs = computed_cast_stamp(&target, err_spell_charset(&e, descs));
                         Expr::Cast(Box::new(e), target, cs)

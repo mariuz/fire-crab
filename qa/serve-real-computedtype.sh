@@ -106,6 +106,40 @@ ue=$(utf8_field "127.0.0.1/3050" e); uf=$(utf8_field "127.0.0.1/$PORT" f)
 if [ "$ue" = "$uf" ]; then echo "OK   text computed by literals is stored in the attachment's set [$ue]";
 else echo "FAIL text computed by literals is stored in the attachment's set"; echo "     eng [$ue]"; echo "     fc  [$uf]"; fail=1; fi
 
+# A DECLARED-TYPE computed column created through each server: the field
+# row takes the declared type (a computed integer/DECFLOAT its precision),
+# the BLR is the expression's own, and a read casts to the field - the
+# width, the pad, the 22001 truncation (fc refused every typed computed
+# column in CREATE TABLE, and read text/DECFLOAT/temporal ones untyped)
+typed_side() { # <dsn> <tag> -> catalog | values | describe, one line each
+    local f="$D/computedtype_ty_$2.fdb"; rm -f "$f"
+    echo "create database '$1:$f' user '$U' password '$P';" | "$ISQL" -q -user "$U" -pas "$P" >/dev/null 2>&1
+    "$ISQL" -q -user "$U" -pas "$P" "$1:$f" 2>&1 <<'SQL' | sed 's/  */ /g' | grep -vE '^$|^BL [0-9a-f]+:[0-9a-f]+' | tr '\n' '|'
+create table d (id integer, n numeric(9,2), s varchar(5),
+  a integer computed by (id + 5), c varchar(6) computed by ('A' || id),
+  e numeric(9,2) computed by (id / 3.0), f char(10) computed by ('qwert'), g smallint computed by (32767),
+  h bigint computed by (9223372036854775807), i double precision computed by (id / 3.0), j date computed by (date '2024-01-02'),
+  k timestamp computed by (timestamp '2024-01-02 03:04:05'), m decfloat(16) computed by (id),
+  o varchar(10) character set utf8 computed by (s || '!'), q decimal(18,4) computed by (n * 2),
+  r int128 computed by (id), t time computed by (time '01:02:03'), u varchar(3) computed by ('abcdef'));
+commit;
+insert into d(id, n, s) values (7, 1.25, 'xy');
+commit;
+set list on; set blob all;
+select rf.rdb$field_name nm, f.rdb$field_type ft, f.rdb$field_length fl, f.rdb$field_scale sc, f.rdb$field_sub_type st, f.rdb$field_precision pr, f.rdb$character_set_id cs, f.rdb$character_length cl, f.rdb$computed_blr bl from rdb$relation_fields rf join rdb$fields f on f.rdb$field_name = rf.rdb$field_source where rf.rdb$relation_name = 'D' order by rf.rdb$field_position;
+select a, c, e, f, g, h, i, j, k, m, o, q, r, t from d;
+select u from d;
+set list off;
+set sqlda_display on;
+select a, c, e, f, g, j, m, o, q from d;
+SQL
+    rm -f "$f"
+}
+te=$(typed_side "127.0.0.1/3050" e); tf=$(typed_side "127.0.0.1/$PORT" f)
+if [ "$te" = "$tf" ]; then echo "OK   declared-type computed columns created through each server agree (${#te} bytes)";
+else echo "FAIL declared-type computed columns created through each server agree"
+    diff <(printf '%s' "$te" | tr '|' '\n') <(printf '%s' "$tf" | tr '|' '\n') | head -12 | sed 's/^/     /'; fail=1; fi
+
 kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
 [ $fail = 0 ] && echo "PASS computedtype" || echo "FAIL computedtype"
 exit $fail
