@@ -247,6 +247,41 @@ if [ "$ae" = "$af" ]; then echo "OK   computed columns ADDed by ALTER TABLE, typ
 else echo "FAIL computed columns ADDed by ALTER TABLE, typed and described, agree"
     diff <(printf '%s' "$ae" | tr '|' '\n') <(printf '%s' "$af" | tr '|' '\n') | head -14 | sed 's/^/     /'; fail=1; fi
 
+# ALTER <computed> COMPUTED BY (..): the column takes the new expression
+# and the type it gives - a declared type is dropped (INTEGER (ID + 1) to
+# (ID * 10) is a BIGINT on 2182) - its RDB$FIELDS row retyped in place
+# (the same RDB$n) and one new format per ALTER; rows written before and
+# after read through it; a STORED column is DYN 249 "Cannot add or remove
+# COMPUTED from column". fc refused every one (core_6351).
+alter_col_side() { # <dsn> <tag> -> catalog | format | values | error, one line
+    local f="$D/computedtype_ac_$2.fdb"; rm -f "$f"
+    echo "create database '$1:$f' user '$U' password '$P';" | "$ISQL" -q -user "$U" -pas "$P" >/dev/null 2>&1
+    "$ISQL" -q -user "$U" -pas "$P" "$1:$f" 2>&1 <<'SQL' | sed -E 's/  */ /g; s/[0-9a-f]+:[0-9a-f]+$/BLOB/' | grep -vE '^$' | tr '\n' '|'
+create table t1(id int, f1 int computed by (1), f2 varchar(20) computed by ('x'), f3 integer computed by (id + 1), s varchar(5));
+commit;
+insert into t1(id, s) values (7, 'ab');
+commit;
+alter table t1 alter f2 computed by ('id = ' || id);
+alter table t1 alter f1 computed by (id * 2);
+alter table t1 alter column f3 computed by (id * 10);
+commit;
+alter table t1 alter f2 computed by (s || '!' || f1);
+commit;
+insert into t1(id, s) values (8, 'cd');
+commit;
+set list on; set blob all;
+select rf.rdb$field_name nm, rf.rdb$field_source fs, f.rdb$field_type ft, f.rdb$field_length fl, f.rdb$field_scale sc, f.rdb$field_sub_type st, f.rdb$field_precision pr, f.rdb$character_set_id cs, f.rdb$character_length cl, f.rdb$collation_id co, f.rdb$computed_source src, f.rdb$computed_blr blr from rdb$relation_fields rf join rdb$fields f on f.rdb$field_name = rf.rdb$field_source where rf.rdb$relation_name = 'T1' order by rf.rdb$field_position;
+select rdb$format fm, rdb$field_id fid from rdb$relations where rdb$relation_name = 'T1';
+select * from t1 order by id;
+alter table t1 alter s computed by (id);
+SQL
+    rm -f "$f"
+}
+ce=$(alter_col_side "127.0.0.1/3050" e); cf=$(alter_col_side "127.0.0.1/$PORT" f)
+if [ "$ce" = "$cf" ]; then echo "OK   ALTER <computed> COMPUTED BY retypes the field as 2182 does (${#ce} bytes)";
+else echo "FAIL ALTER <computed> COMPUTED BY retypes the field as 2182 does"
+    diff <(printf '%s' "$ce" | tr '|' '\n') <(printf '%s' "$cf" | tr '|' '\n') | head -14 | sed 's/^/     /'; fail=1; fi
+
 # AN EXPRESSION INDEX OVER A COMPUTED COLUMN: the expression reads the
 # column's own source, as a SELECT does (fc refused `COMPUTED BY (T)` over
 # `T COMPUTED BY (S)`: core_4707, core_4673, core_5118). fc builds the

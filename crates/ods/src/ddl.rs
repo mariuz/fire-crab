@@ -4292,6 +4292,134 @@ pub fn alter_table_alter_column_type(
     Ok(())
 }
 
+/// A relation's NEXT format over `new_descs`: the format blob and its
+/// RDB$FORMATS row, RDB$RUNTIME rebuilt (it re-reads every computed
+/// field's BLR, so a retyped field row is patched BEFORE this), and
+/// RDB$RELATIONS.RDB$FORMAT bumped - the tail every format-changing
+/// ALTER shares.
+fn commit_new_format(
+    file: &mut crate::Image,
+    page_size: usize,
+    table: &str,
+    rel: u16,
+    new_descs: &[Descriptor],
+) -> Result<(), String> {
+    let (rel_page, rel_slot, mut rel_image, rec_format) =
+        find_relations_row(file, page_size, table).ok_or("RDB$RELATIONS row not found")?;
+    let sys_formats =
+        system_relation_formats(file, page_size, "RDB$RELATIONS").ok_or("no RDB$RELATIONS format")?;
+    let (_, rel_descs) = sys_formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
+    let rel_cols = relation_columns(file, page_size, "RDB$RELATIONS");
+    let rel_field = |name: &str| rel_cols.iter().find(|c| c.name == name).map(|c| c.field_id as usize);
+    let cur_format_no = match decode_record(&rel_image, rel_descs).get(rel_field("RDB$FORMAT").ok_or("no RDB$FORMAT")?) {
+        Some(Value::Int(n)) => *n,
+        _ => return Err("RDB$FORMAT unreadable".into()),
+    };
+    let new_format_no = cur_format_no + 1;
+    let fmt_blob = write_format_blob_carried(file, page_size, rel, new_descs, None)?;
+    sys_insert(
+        file,
+        page_size,
+        "RDB$FORMATS",
+        8,
+        &[
+            ("RDB$RELATION_ID", SysVal::I(rel as i64)),
+            ("RDB$FORMAT", SysVal::I(new_format_no)),
+            ("RDB$DESCRIPTOR", SysVal::B(blob_id_bytes(8, fmt_blob))),
+        ],
+    )?;
+    let runtime = rebuild_runtime_blob(file, page_size, table, new_descs)?;
+    let patch = |image: &mut [u8], name: &str, v: SysVal<'_>| -> Result<(), String> {
+        let fid = rel_field(name).ok_or_else(|| format!("no {} column", name))?;
+        let d = rel_descs.get(fid).ok_or("field beyond format")?;
+        let bytes = encode_sys_value(d, &v)?;
+        let at = d.offset as usize;
+        image.get_mut(at..at + bytes.len()).ok_or("image shorter than format")?.copy_from_slice(&bytes);
+        image[fid / 8] &= !(1 << (fid % 8));
+        Ok(())
+    };
+    let old_rt = rel_field("RDB$RUNTIME").and_then(|f| old_blob_at(&rel_image, rel_descs, f));
+    patch(&mut rel_image, "RDB$FORMAT", SysVal::I(new_format_no))?;
+    patch(&mut rel_image, "RDB$RUNTIME", SysVal::B(blob_id_bytes(6, runtime)))?;
+    dml::update_records(file, page_size, 6, &[(rel_page, rel_slot, rel_image)], rec_format)?;
+    if let Some((orel, onum)) = old_rt {
+        dispose_superseded_blob(file, page_size, orel, onum);
+        dispose_row_purge(file, page_size, 6, rel_page, rel_slot);
+    }
+    Ok(())
+}
+
+/// `ALTER TABLE <t> ALTER [COLUMN] <c> COMPUTED [BY] (<expr>)`: a COMPUTED
+/// column takes a new expression, and with it the type the expression
+/// gives - a declared type is not kept (measured on 2182: `F3 INTEGER
+/// COMPUTED BY (ID + 1)` altered to `(ID * 10)` is a BIGINT). The field's
+/// RDB$FIELDS row is rewritten IN PLACE (the same RDB$n): type, length,
+/// scale, sub-type, precision, set and length in characters, source and
+/// BLR; the relation takes a new format with the field still computed
+/// (one per ALTER, measured: three ALTERs, format 1 -> 4). A STORED
+/// column refuses, as the engine's "cannot add or remove COMPUTED from
+/// column" does.
+pub fn alter_table_alter_computed(
+    file: &mut crate::Image,
+    page_size: usize,
+    table: &str,
+    col_name: &str,
+    new_col: &ColumnDef,
+) -> Result<(), String> {
+    let table = table.trim().to_string();
+    let cp = new_col.computed.as_ref().ok_or("ALTER COMPUTED without an expression")?;
+    let rel = crate::resolve_relation(file, page_size, &table).ok_or_else(|| format!("table {} not found", table))?;
+    let cols = relation_columns(file, page_size, &table);
+    let target = cols.iter().find(|c| c.name == col_name).ok_or_else(|| format!("column {} not found", col_name))?;
+    let fid = target.field_id as usize;
+    let cur_formats = crate::relation_formats(file, page_size, rel);
+    let (_, cur_descs) = cur_formats.iter().max_by_key(|(n, _)| *n).ok_or("relation has no format")?;
+    if !matches!(cur_descs.get(fid), Some(d) if d.offset == 0 && d.length != 0) {
+        return Err(format!("cannot add or remove COMPUTED from column {}", col_name));
+    }
+    let mut fields: Vec<(u8, u16, i8, i16, bool)> = descs_to_fields(cur_descs)
+        .into_iter()
+        .zip(cur_descs.iter())
+        .map(|((dt, l, s, st), d)| (dt, l, s, st, d.offset == 0 && d.length != 0))
+        .collect();
+    let (dt, l, s, st) = col_field_of(new_col);
+    *fields.get_mut(fid).ok_or("field beyond format")? = (dt, l, s, st, true);
+    let new_descs = zero_placeholders(compute_format_mixed(&fields));
+    let domain = relation_field_source(file, page_size, &table, col_name).ok_or("column domain not found")?;
+    let src = dml::insert_blob_cs(file, page_size, 2, &[cp.source.as_bytes().to_vec()], 1, 4)?;
+    let blr = dml::insert_blob(file, page_size, 2, &[cp.blr.clone()], 2)?;
+    let (src_id, blr_id) = (blob_id_bytes(2, src), blob_id_bytes(2, blr));
+    let f_name_fid = sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?;
+    let mut vals: Vec<(&str, SysVal<'_>)> = vec![
+        ("RDB$FIELD_TYPE", SysVal::I(new_col.field_type as i64)),
+        ("RDB$FIELD_LENGTH", SysVal::I(catalog_field_length(new_col))),
+        ("RDB$FIELD_SCALE", SysVal::I(new_col.scale as i64)),
+        (
+            "RDB$FIELD_SUB_TYPE",
+            if subtype_carried(new_col.field_type) { SysVal::I(catalog_sub_type(new_col)) } else { SysVal::Null },
+        ),
+        ("RDB$FIELD_PRECISION", match cp.precision { Some(p) => SysVal::I(p as i64), None => SysVal::Null }),
+        ("RDB$COMPUTED_SOURCE", SysVal::B(src_id)),
+        ("RDB$COMPUTED_BLR", SysVal::B(blr_id)),
+    ];
+    match new_col.char_len {
+        Some(cl) => {
+            vals.push(("RDB$CHARACTER_SET_ID", SysVal::I(new_col.charset_id.unwrap_or(0) as i64)));
+            vals.push(("RDB$CHARACTER_LENGTH", SysVal::I(cl as i64)));
+            vals.push(("RDB$COLLATION_ID", SysVal::I(collation_of(new_col))));
+        }
+        None => {
+            vals.push(("RDB$CHARACTER_SET_ID", SysVal::Null));
+            vals.push(("RDB$CHARACTER_LENGTH", SysVal::Null));
+            vals.push(("RDB$COLLATION_ID", SysVal::Null));
+        }
+    }
+    patch_sys_row(file, page_size, "RDB$FIELDS", 2, move |v| text_is(v.get(f_name_fid), &domain), &vals)?;
+    commit_new_format(file, page_size, &table, rel, &new_descs)?;
+    advance_oldest_transactions(file, page_size)?;
+    Ok(())
+}
+
 /// `ALTER TABLE <t> ALTER [COLUMN] <c> SET DEFAULT <lit>` / `DROP DEFAULT` -
 /// set, replace, or clear a column's default. Two blobs on the column's
 /// `RDB$RELATION_FIELDS` row (`RDB$DEFAULT_SOURCE`, subtype 1 charset 4;

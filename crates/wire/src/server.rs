@@ -3180,6 +3180,10 @@ fn respond_ddl_meta<K: PacketSink>(
             Some((336068818, vec![format!("\"{}\"", c)]))
         } else if retype && lc.starts_with("cannot update index segment used by an integrity constraint") {
             Some((335544538, Vec::new()))
+        } else if retype && lc.starts_with("cannot add or remove computed from column") {
+            // DYN 249 dyn_cannot_addrem_computed: `ALTER <stored> COMPUTED
+            // BY (..)`, the column unquoted (measured on 2182)
+            Some((336068857, vec![column.clone()]))
         } else if retype {
             None
         } else if lc.ends_with("is not an identity column") {
@@ -41339,6 +41343,7 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
 /// planners [plan_alter_table_mixed] composes.
 fn plan_alter_table_clause(one: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     plan_alter_table_add(one, db)
+        .or_else(|| plan_alter_column_computed(one, db))
         .or_else(|| plan_alter_table_drop(one))
         .or_else(|| plan_alter_table_alter_type(one))
         .or_else(|| plan_alter_column_null(one))
@@ -41429,9 +41434,22 @@ fn plan_add_computed_described(
     declared: Option<fire_crab_ods::ddl::ColumnDef>,
     db: &Option<Database>,
 ) -> Option<(Plan, Vec<Descriptor>)> {
+    plan_add_computed_described_as(table, cname, src, declared, db, false)
+}
+
+/// [plan_add_computed_described], or (`existing`) the retyping of a computed
+/// column the table already has ([plan_alter_column_computed]).
+fn plan_add_computed_described_as(
+    table: &str,
+    cname: String,
+    src: String,
+    declared: Option<fire_crab_ods::ddl::ColumnDef>,
+    db: &Option<Database>,
+    existing: bool,
+) -> Option<(Plan, Vec<Descriptor>)> {
     let d = db.as_ref()?;
-    if d.columns(table).iter().any(|c| c.name == cname) {
-        return None; // the engine's duplicate-column error, not answered here
+    if d.columns(table).iter().any(|c| c.name == cname) != existing {
+        return None; // a duplicate ADD, or an ALTER of no such column: the engine's errors, not answered here
     }
     let tr = |why: &str| {
         if std::env::var("FC_SRV_TRACE").is_ok() {
@@ -41628,6 +41646,38 @@ fn plan_alter_table_drop(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     }
     let column = canon_ident(tail)?;
     Some((Plan::AlterTableDrop { table, column }, Vec::new()))
+}
+
+/// `ALTER TABLE <t> ALTER [COLUMN] <c> COMPUTED [BY] (<expr>)` /
+/// `GENERATED ALWAYS AS (<expr>)`: the computed column takes the new
+/// expression and the type its describe gives, as an untyped ADD would
+/// ([plan_add_computed_described]) - the engine drops a declared type
+/// here (measured on 2182: `F3 INTEGER COMPUTED BY (ID + 1)` altered to
+/// `(ID * 10)` is a BIGINT). Carried as a [Plan::AlterColumnType] whose
+/// column has a computed source ([fire_crab_ods::ddl::alter_table_alter_computed]).
+fn plan_alter_column_computed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let s = sql.trim().trim_end_matches(';').trim();
+    let masked = mask_literals(&s.to_ascii_uppercase());
+    if find_word(&masked, "ALTER", 0) != Some(0) {
+        return None;
+    }
+    let table_kw = find_word(&masked, "TABLE", "ALTER".len())?;
+    if masked[..table_kw].trim() != "ALTER" {
+        return None;
+    }
+    let alter2 = find_word(&masked, "ALTER", table_kw + "TABLE".len())?;
+    let table = canon_ident(&s[table_kw + "TABLE".len()..alter2])?;
+    // `[COLUMN] <c> COMPUTED [BY] (..)` is a computed item with its name
+    let mut tail = s[alter2 + "ALTER".len()..].trim();
+    if let Some((kw, rest)) = tail.split_once(char::is_whitespace) {
+        if kw.eq_ignore_ascii_case("COLUMN") {
+            tail = rest.trim();
+        }
+    }
+    let (column, src) = parse_computed_item(tail)?;
+    let (plan, _) = plan_add_computed_described_as(&table, column.clone(), src, None, db, true)?;
+    let Plan::AlterTableAdd { col, .. } = plan else { return None };
+    Some((Plan::AlterColumnType { table, column, col }, Vec::new()))
 }
 
 /// Parse `ALTER TABLE <table> ALTER [COLUMN] <col> TYPE <datatype>` -
@@ -52596,11 +52646,16 @@ fn execute_dml_collecting_inner(
                     return Err(format!("Domain {} is not defined", bare.to_ascii_uppercase()).into());
                 }
             }
-            let mut col = col.clone();
-            apply_db_charset(std::slice::from_mut(&mut col), db_default_charset(&work, db.page_size));
-            fire_crab_ods::ddl::alter_table_alter_column_type(
-                &mut work, db.page_size, table, column, &col,
-            )?;
+            // a computed column's new expression ([plan_alter_column_computed])
+            if col.computed.is_some() {
+                fire_crab_ods::ddl::alter_table_alter_computed(&mut work, db.page_size, table, column, col)?;
+            } else {
+                let mut col = col.clone();
+                apply_db_charset(std::slice::from_mut(&mut col), db_default_charset(&work, db.page_size));
+                fire_crab_ods::ddl::alter_table_alter_column_type(
+                    &mut work, db.page_size, table, column, &col,
+                )?;
+            }
             (0, 0, 0)
         }
         Plan::AlterColumnNull { table, column, not_null } => {
@@ -138085,6 +138140,7 @@ fn plan_immediate(text: &str, database: &Option<Database>) -> Option<(Plan, Vec<
                     .or_else(|| plan_alter_table_multi(text, database))
                     .or_else(|| plan_alter_table_mixed(text, database))
                     .or_else(|| plan_alter_table_add(text, database))
+                    .or_else(|| plan_alter_column_computed(text, database))
                     .or_else(|| plan_alter_table_drop(text))
                     .or_else(|| plan_alter_table_alter_type(text))
                     .or_else(|| plan_alter_column_null(text))
@@ -157670,6 +157726,7 @@ fn after_auth(
                         .or_else(|| plan_alter_table_multi(&stmt_sql, &database))
                         .or_else(|| plan_alter_table_mixed(&stmt_sql, &database))
                         .or_else(|| plan_alter_table_add(&stmt_sql, &database))
+                        .or_else(|| plan_alter_column_computed(&stmt_sql, &database))
                         .or_else(|| plan_alter_table_drop(&stmt_sql))
                         .or_else(|| plan_alter_table_alter_type(&stmt_sql))
                         .or_else(|| plan_alter_column_null(&stmt_sql))
