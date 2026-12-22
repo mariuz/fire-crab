@@ -274,6 +274,25 @@ impl DbLocks {
         held
     }
 
+    /// Is `rel` reserved by this owner, in any mode?
+    pub fn holds_relation(&self, owner: OwnerId, rel_id: u16) -> bool {
+        lock(&self.table).is_granted(owner, series::RELATION, &(rel_id as u32).to_le_bytes())
+    }
+
+    /// PROTECT A RELATION FOR ONE STATEMENT - CREATE INDEX's
+    /// `ProtectRelations` (DdlNodes.epp StoreIndexNode::create): a
+    /// PROTECTED READ that excludes every transaction holding the table
+    /// in SHARED WRITE, i.e. every one that has written it and not yet
+    /// ended, and is released when the statement is done. Taken by a
+    /// probe owner of its own, so nothing the asking transaction holds is
+    /// touched; `timeout` as in [DbLocks::reserve_relation].
+    pub fn protect_relation(&self, rel_id: u16, timeout: Option<Duration>) -> Reserved {
+        let probe = self.owner();
+        let r = self.reserve_relation(probe, rel_id, Mode::ProtectedRead, timeout);
+        self.release(probe);
+        r
+    }
+
     /// The transaction ended, or the attachment did: drop everything
     /// this owner holds and wake whoever was waiting for it.
     pub fn release(&self, owner: OwnerId) {

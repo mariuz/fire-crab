@@ -50844,6 +50844,58 @@ fn view_base_rel(db: &Database, name: &str, event: u8) -> Option<u16> {
     db.relation_meta(name).map(|r| r.id)
 }
 
+/// CREATE INDEX over a table another transaction has written and not
+/// ended - one holding it in SHARED WRITE - fails as the engine's does:
+/// its `ProtectRelations` asks for PROTECTED READ under the statement's
+/// wait settings and, refused, posts the lock error and then
+/// DFW_raiseRelationInUseError. Measured on 2182, NO WAIT, from another
+/// attachment and from another transaction of the same one alike:
+/// `unsuccessful metadata update / -CREATE INDEX "PUBLIC"."T_X_Y" failed
+/// / -lock conflict on no wait transaction / -unsuccessful metadata
+/// update / -object TABLE "PUBLIC"."T" is in use`. A global temporary
+/// table is not protected (measured: the same statements create the
+/// index), nor is a local one. Taken BEFORE the write side, so a WAIT
+/// never blocks the writer it waits for. The asking transaction's own
+/// write reservation is let be.
+fn protect_index_relation(plan: &Plan, database: &Option<Database>) -> Result<(), ExecErr> {
+    let Plan::CreateIndex { table, name, .. } = plan else { return Ok(()) };
+    let Some(db) = database.as_ref() else { return Ok(()) };
+    if fire_crab_ods::ddl::relation_type_of(&db.bytes(), db.page_size, table.trim_end()) != Some(0) {
+        return Ok(());
+    }
+    let Some(rel) = db.relation_meta(table).map(|r| r.id) else { return Ok(()) };
+    if db.locks.holds_relation(db.lock_owner, rel) {
+        return Ok(());
+    }
+    let timeout = if db.wait {
+        Some(
+            db.lock_timeout
+                .map(|n| std::time::Duration::from_secs(n as u64))
+                .unwrap_or_else(conflict_wait),
+        )
+    } else {
+        None
+    };
+    let lock_err = match db.locks.protect_relation(rel, timeout) {
+        crate::dblocks::Reserved::Granted => return Ok(()),
+        crate::dblocks::Reserved::Deadlock => GDS_DEADLOCK,
+        crate::dblocks::Reserved::Conflict if db.wait => GDS_LOCK_TIMEOUT,
+        crate::dblocks::Reserved::Conflict => GDS_LOCK_CONFLICT,
+    };
+    let table_q = qualified_relation_name(db, rel).unwrap_or_else(|| quoted_qualified(table));
+    let inner = EvalErr::Status(vec![
+        StatusItem::Gds(lock_err),
+        StatusItem::Gds(GDS_NO_META_UPDATE),
+        StatusItem::Gds(GDS_OBJ_IN_USE),
+        StatusItem::Str(format!("TABLE {table_q}")),
+    ]);
+    Err(ExecErr::Eval(EvalErr::DdlFailed {
+        verb: 336397316, // isc_dsql_create_index_failed
+        object: quoted_qualified(name),
+        inner: Box::new(inner),
+    }))
+}
+
 /// TABLE STABILITY, at the write. A CONSISTENCY transaction reserves the
 /// table it is about to write in PROTECTED WRITE; an ordinary one takes
 /// SHARED WRITE. Two ordinary writers share the table (they arbitrate at
@@ -50943,6 +50995,7 @@ fn execute_dml(
         }
         return Ok((0, 0, 0));
     }
+    protect_index_relation(plan, database)?;
     reserve_dml_relation(plan, database)?;
     with_conflict_wait(database, |db| execute_dml_collecting(plan, db, args, ctx, None))
 }
