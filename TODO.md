@@ -399,10 +399,6 @@ tests that met one:
       a `?` in the select list (core_1606: branch_rows_res refuses a generator-advancing source,
       and a select-list `?` is not typed from the target column); a recursive ES built from a
       table (core_2731); writes on a read-only database (core_2018).
-      A stored body's `EXECUTE PROCEDURE` with the wrong number of INPUT arguments is taken at
-      CREATE; the engine refuses it (07001 `Parameter mismatch for procedure @1` with `-wrong
-      number of arguments on call`, or `-Parameter A has no default value ..`). The output
-      count is checked (proc_ddl_call_refusal).
       System tables take any DML: the engine's protect_system_table_* (vio.cpp) refuses INSERT,
       UPDATE and DELETE with PROTECT_SYS_TAB (335545030) but per table - RDB$TYPES rows of
       RDB$SYSTEM_FLAG 0 for CREATE_USER_TYPES - and functional/syspriv test_create_user_types

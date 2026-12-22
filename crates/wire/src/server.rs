@@ -141861,7 +141861,15 @@ fn body_call_out_mismatch(s: &TrigStmt, db: &Database) -> Option<EvalErr> {
 fn body_call_out_mismatch_but(s: &TrigStmt, db: &Database, own: Option<&str>) -> Option<EvalErr> {
     match s {
         TrigStmt::CallProc { name, .. } if own.is_some_and(|o| catalog_name(name) == o) => None,
-        TrigStmt::CallProc { name, into, .. } => match load_procedure(db, name) {
+        TrigStmt::CallProc { name, args, into, .. } => match load_procedure(db, name) {
+            // the inputs first, as the statement form judges them (07001,
+            // no DSQL wrapper): one too many, or one left off that has no
+            // default
+            Some(meta) if args.len() > meta.ins.len() => Some(EvalErr::ProcWrongArgCount(quoted_qualified_pkg(name))),
+            Some(meta) if meta.ins[args.len()..].iter().any(|p| p.default.is_none() && p.default_ctx.is_none()) => {
+                let p = meta.ins[args.len()..].iter().find(|p| p.default.is_none() && p.default_ctx.is_none())?;
+                Some(EvalErr::ProcParamNoDefault { procedure: quoted_qualified_pkg(name), param: p.name.clone() })
+            }
             Some(meta) => (meta.outs.len() != into.len())
                 .then(|| EvalErr::ProcOutParamMismatch(quoted_qualified_pkg(name))),
             None if !procedure_defined(db, name) => Some(EvalErr::ProcUnknownBare(
