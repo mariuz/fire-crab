@@ -50,6 +50,23 @@ no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL fail
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
 
+## 2026-12-22 — ON EXTERNAL calls that recurse, procedures checked when created (`crates/wire`, `crates/dsql`, `crates/ods`)
+
+**Converted:**
+- `EXECUTE STATEMENT` whose text is an `EXECUTE BLOCK` (without RETURNS) runs it as a block; every such text was refused. An external attachment carries `isc_dpb_ext_call_depth`, and one 50 calls deep refuses a further ON EXTERNAL call with the engine's "Too many recursion levels of EXECUTE STATEMENT" - which is what ends core_2731's block that runs itself again through the data source.
+- The external transaction starts as the caller's does, as the engine's `generateTPB`: its isolation, read or write access, wait mode and lock timeout. It was always a waiting snapshot.
+- `EXECUTE STATEMENT (<value>) (<inputs>)` takes any value as its text in a stored body, not only a literal, and `WITH AUTONOMOUS TRANSACTION` compiles beside `ON EXTERNAL .. AS USER ..`; the stored BLR is the engine's byte for byte.
+- `INSERT INTO T (..) SELECT ?, X FROM ..`: a bare `?` item takes its target column's type, as the engine describes it, and the statement runs with the bound values.
+- A procedure that calls another with too many inputs, a missing input without a default, or a different count of outputs is refused at CREATE / ALTER with the engine's error; a parameter that another routine uses cannot be dropped. A bare procedure name in FROM is a call with no inputs.
+- A read-only database takes writes to an ON COMMIT DELETE ROWS temporary table.
+- 25 upstream tests that use `ON EXTERNAL`: 21 pass, from 16.
+
+**Fixed:**
+- `CREATE ROLE`, `GRANT`, `REVOKE` and `DROP ROLE` keep a quoted role name whole, its spaces included (`"FOR CVC"`).
+- A value of character set NONE stored into a UNICODE_FSS variable was "Malformed string": UNICODE_FSS is UTF-8 and is now read as UTF8 is.
+- An external call no longer times out after 10 seconds; the engine sets no limit on one.
+- The upstream baseline had a stray `::` line, which the upstream workflow reported as a regression (v0.5.23's only one).
+
 ## v0.5.23 — 2026-12-22
 
 EXECUTE STATEMENT .. ON EXTERNAL: an attachment of its own over the wire, in the caller's

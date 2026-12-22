@@ -393,11 +393,14 @@ tests that met one:
       (functional/syspriv), `SHOW GRANTS`.
       psqlwrites' "MERGE, a record matched twice, taken once" read A=1 where the engine reads 3 once
       under a -j4 sweep (2026-12-21) and passed alone on the same binary - a flake to watch.
-      `EXECUTE STATEMENT ... ON EXTERNAL` runs (v0.5.23, 16 of the 25 upstream tests that use it).
+      `EXECUTE STATEMENT ... ON EXTERNAL` runs (21 of the 25 upstream tests that use it).
       Open: row locks between attachments - a row the external attachment locked does not block
-      the caller, so core_5555 and core_3736's deadlock half fail; INSERT .. SELECT with GEN_ID or
-      a `?` in the select list (core_1606: branch_rows_res refuses a generator-advancing source,
-      and a select-list `?` is not typed from the target column).
+      the caller, so core_5555 and core_3736's deadlock half fail; INSERT .. SELECT with GEN_ID
+      (core_1606: branch_rows_res refuses a generator-advancing source; a select-list `?` that is
+      not a whole item, `? + 1`, is still refused); core_1361: a join inside a UNION branch of a
+      stored body (dsql compiles single-stream branches only) and the plan text MON$EXPLAINED_PLAN
+      gives for an expression index on a temporary table. An EXECUTE BLOCK with RETURNS through a
+      local EXECUTE STATEMENT is refused.
       A read-only database refuses a write at the statement; the engine at the row written, so an
       UPDATE / DELETE that touches no row of a persistent table or a PRESERVE ROWS GTT passes there
       and is refused here.
