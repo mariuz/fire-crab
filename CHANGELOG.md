@@ -52,6 +52,18 @@ no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL fail
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
 
+## 2026-12-22 — WITH LOCK in stored bodies, SKIP LOCKED (`crates/wire`, `crates/dsql`, `crates/exe`, `crates/ods`)
+
+**Converted:**
+- A stored body's `FOR SELECT .. [ORDER BY ..] [FOR UPDATE] WITH LOCK [AS CURSOR C]` compiles - WITH LOCK beside ORDER BY, FIRST and SKIP, where the engine's `GEN_rse` puts `blr_writelock` (right after the streams); the stored BLR of four procedures is the engine's byte for byte. The BLR executor takes each row its loop fetches, as `VIO_writelock` does: the conflict check a write takes, the record written back unchanged, no trigger fired. A row the lock took can be deleted `WHERE CURRENT OF` it. A block the executor declines (`EXECUTE STATEMENT`, `GDSCODE`) runs in the interpreter, which takes the plain shape's rows before the first fetch, ORDER BY included.
+- `SELECT .. WITH LOCK SKIP LOCKED` skips the rows another transaction holds and takes the rest; every isolation level answers the engine's rows, and SERIALIZABLE its relation-lock error at the first fetch.
+- `UPDATE` / `DELETE .. [ORDER BY ..] [ROWS ..] SKIP LOCKED [RETURNING ..]`: the held rows leave the stream before ORDER BY / ROWS counts it, as the engine's (`ROWS 5 TO 8` over 1..12 with 1 5 7 9 held is 8 10 11 12).
+- core_4561 and test_skip_locked_basic pass.
+
+**Fixed:**
+- The wire-level WITH LOCK check no longer reads an `EXECUTE BLOCK` text as a query (it refused a block whose loop locked rows).
+- A locked row is written back whole: a lock taken by a query naming no column (`SELECT 1 FROM T WITH LOCK` in a block) wrote the rows back empty - caught by core_2633 before it was committed.
+
 ## v0.5.25 — 2026-12-22
 
 SELECT .. WITH LOCK takes its rows: another transaction's
