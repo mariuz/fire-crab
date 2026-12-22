@@ -17068,7 +17068,7 @@ impl<'a> P<'a> {
         if matches!(self.t.get(self.i), Some(Tok::LParen)) {
             let save = self.i;
             if let Some((sql, ins)) = self.exec_stmt_head() {
-                return Some((Val::Str(sql), ins));
+                return Some((sql, ins));
             }
             self.i = save;
         }
@@ -17077,13 +17077,11 @@ impl<'a> P<'a> {
 
     fn exec_stmt_head(
         &mut self,
-    ) -> Option<(String, Vec<(Option<String>, Val)>)> {
+    ) -> Option<(Val, Vec<(Option<String>, Val)>)> {
         self.i += 1; // (
-        let Some(Tok::Str(sql)) = self.t.get(self.i) else {
-            return None;
-        };
-        let sql = sql.clone();
-        self.i += 1;
+        // the text: a literal or any value - `( V_STT ) ( X := :A )` is the
+        // engine's too (core_3100), blr_exec_stmt_sql over a blr_variable
+        let sql = self.val()?;
         if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
             return None;
         }
@@ -17188,11 +17186,10 @@ impl<'a> P<'a> {
                 break;
             }
         }
-        // (where the transaction byte sits among a data source's, a
-        // user's and a role's is unmeasured)
-        if tra.is_some() && (ds.is_some() || user.is_some() || pwd.is_some() || role.is_some()) {
-            return None;
-        }
+        // the transaction byte follows the data source's, the user's, the
+        // password's and the role's clauses (measured: blr_exec_stmt_data_src,
+        // _user, _pwd, _role, then blr_exec_stmt_tran_clone, then the
+        // inputs - the order emit_trig_stmt writes)
         Some((ds, user, pwd, role, tra))
     }
 
