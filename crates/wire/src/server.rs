@@ -34507,7 +34507,7 @@ fn coldef_type_sql(c: &fire_crab_ods::ddl::ColumnDef) -> Option<String> {
     })
 }
 
-/// CREATE TABLE whose TRAILING computed columns the planner's own typing
+/// CREATE TABLE whose computed columns the planner's own typing
 /// ([computed_kind], the exact-integer ranks) does not reach - a DECFLOAT
 /// operand, a function (`SQRT`, `BLOB_APPEND`), a CASE of texts. The engine
 /// types a computed column by describing its expression (MAKE_desc over the
@@ -34516,8 +34516,8 @@ fn coldef_type_sql(c: &fire_crab_ods::ddl::ColumnDef) -> Option<String> {
 /// RDB$DATABASE)`, each computed column typed joining the list for the ones
 /// after it. Its BLR is [fire_crab_dsql::compile_computed]'s (the engine's,
 /// byte for byte); its value is read through its source as every computed
-/// column's is. Only a trailing run: the columns before it are planned as
-/// they are, and the run is appended - the field positions the engine gives.
+/// column's is. The stored columns (and constraints) are planned as they
+/// are, and each computed column is put back at its declared position.
 fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let d = db.as_ref()?;
     let s = sql.trim().trim_end_matches(';').trim();
@@ -34552,15 +34552,30 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
     }
     let close = close?;
     let items = split_top_level_commas(&s[open + 1..close]);
-    let mut run = items.len();
-    while run > 0 && parse_computed_item(items[run - 1]).is_some() {
-        run -= 1;
+    // a table constraint is no column: it takes no field position
+    let is_constraint = |item: &str| {
+        let w = item.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_uppercase();
+        matches!(w.as_str(), "CONSTRAINT" | "PRIMARY" | "UNIQUE" | "FOREIGN" | "CHECK")
+    };
+    // each computed column with the field position it was declared at
+    let mut late: Vec<(usize, String, String)> = Vec::new();
+    let mut head_items: Vec<&str> = Vec::new();
+    let mut position = 0usize;
+    for item in &items {
+        if let Some((name, src)) = parse_computed_item(item) {
+            late.push((position, name, src));
+            position += 1;
+        } else {
+            if !is_constraint(item) {
+                position += 1;
+            }
+            head_items.push(item);
+        }
     }
-    if run == items.len() || run == 0 {
+    if late.is_empty() || !head_items.iter().any(|i| !is_constraint(i)) {
         return None;
     }
-    let late: Vec<(String, String)> = items[run..].iter().filter_map(|i| parse_computed_item(i)).collect();
-    let head = format!("{}({}){}", &s[..open], items[..run].join(","), &s[close + 1..]);
+    let head = format!("{}({}){}", &s[..open], head_items.join(","), &s[close + 1..]);
     let (mut plan, descs) = plan_create_table(&head, Some(d))?;
     let Plan::CreateTable { name: table_name, cols, .. } = &mut plan else { return None };
     let table_name = table_name.clone();
@@ -34591,8 +34606,8 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             eprintln!("[srv] late computed column: {}", why);
         }
     };
-    for (name, src) in late {
-        if cols.iter().any(|c| c.name == name) {
+    for (at, name, src) in late {
+        if cols.iter().any(|c| c.name == name) || at > cols.len() {
             return None;
         }
         let probe = format!("SELECT {} FROM (SELECT {} FROM RDB$DATABASE) FC$CT", src, nulls.join(", "));
@@ -34629,7 +34644,7 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             col.precision.take()
         };
         col.computed = Some(fire_crab_ods::ddl::ComputedCol { source: src, blr, precision });
-        cols.push(col);
+        cols.insert(at, col);
     }
     Some((plan, descs))
 }
