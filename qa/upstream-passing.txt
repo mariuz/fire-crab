@@ -2,7 +2,6 @@
 # (qa/upstream-report.py, .github/workflows/upstream.yml). An id here that
 # stops passing is a regression; replace the file with a run's
 # upstream-passing.txt to take in what passes newly.
-::
 tests.bugs.core_0000_test::test_1
 tests.bugs.core_0002_test::test_1
 tests.bugs.core_0010_test::test_1
