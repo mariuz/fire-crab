@@ -1483,15 +1483,28 @@ pub fn build_index_bulk(
         let mut body = 0usize;
         let mut prev: &[u8] = &[];
         let mut scratch = Vec::new();
-        for n in nodes {
-            let p = common_prefix(prev, &n.key);
+        let mut next_buf = Vec::new();
+        for (i, n) in nodes.iter().enumerate() {
+            let mut p = common_prefix(prev, &n.key);
             scratch.clear();
             write_node(&mut scratch, leaf, false, p, &n.key[p..], n.recno, n.page);
-            // the node, and room for it again as the END_BUCKET it would
-            // become (its own prefix against the last key), and for the
-            // jump node it may add to the table
+            // the node, room for the END_BUCKET that closes the page if
+            // this node is its last - the NEXT node, prefixed against this
+            // one, which is what the page is then closed with (reserving
+            // this node's own size again overflowed where the next key
+            // shares less of its prefix: two-column random keys, core_0203)
+            // - and for the jump node it may add to the table
+            let term_len = match nodes.get(i + 1) {
+                Some(m) => {
+                    let q = common_prefix(&n.key, &m.key);
+                    next_buf.clear();
+                    write_node(&mut next_buf, leaf, false, q, &m.key[q..], m.recno, m.page);
+                    next_buf.len()
+                }
+                None => 0,
+            };
             let jump = jumps.would_add(body, &n.key[..p]).map_or(0, |(_, bytes)| bytes);
-            if !cur.is_empty() && body + 2 * scratch.len() + 2 + jumps.size + jump > cap {
+            if !cur.is_empty() && body + scratch.len() + term_len.max(scratch.len()) + 2 + jumps.size + jump > cap {
                 let page_no = crate::dml::allocate_page(file, page_size)?;
                 pages.push((
                     page_no,
@@ -1500,7 +1513,7 @@ pub fn build_index_bulk(
                 jumps = crate::btr::JumpTable::new(interval);
                 body = 0;
                 prev = &[];
-                let p = common_prefix(prev, &n.key);
+                p = common_prefix(prev, &n.key);
                 scratch.clear();
                 write_node(&mut scratch, leaf, false, p, &n.key[p..], n.recno, n.page);
             }
