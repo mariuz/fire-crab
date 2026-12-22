@@ -2056,6 +2056,8 @@ const GDS_PRC_OUT_PARAM_MISMATCH: i32 = 335544850;
 /// `<VERB> @1 failed` code, the last the specific reason; isql renders
 /// the three and derives the SQLSTATE from the reason.
 const GDS_NO_META_UPDATE: i32 = 335544351;
+/// isc_expression_eval_index - *Expression evaluation error for index @1 on table @2*
+const GDS_EXPRESSION_EVAL_INDEX: i32 = 335545153;
 /// isc_user_savepoint - "Running under user savepoint @1, DDL prohibited"
 /// (-901, 0A000), JRD 1023, new in 6.0.0.2196
 const GDS_USER_SAVEPOINT: i32 = 335545343;
@@ -36104,6 +36106,14 @@ fn create_partial_index_ddl(
 /// (UPPER(T) over UTF8 4, `N * 2` over INTEGER 8, measured off the index
 /// roots), and every committed row keyed on the evaluated expression.
 /// A type whose key the write path does not build refuses.
+/// An index source with its own table's qualifier taken off (`T.C`,
+/// `PUBLIC.T.C` are `C`), as [unqualify_single] does for a one-table
+/// query; any other qualifier is left for the resolver to refuse.
+fn unqualify_index_source(src: &str, table: &str) -> String {
+    let bind = ColBinding { key: table, qual: Some(("PUBLIC".to_string(), table)) };
+    unqualify_single(src, &bind).unwrap_or_else(|| src.to_string())
+}
+
 fn create_expression_index_ddl(
     work: &mut fire_crab_ods::Image,
     page_size: usize,
@@ -36117,6 +36127,11 @@ fn create_expression_index_ddl(
     use fire_crab_ods::btw;
     let refuse = || ExecErr::from("an index expression this server cannot key");
     let _computed_guard = ComputedExprGuard::arm(computed);
+    // `TEST.BIT` names the indexed table's own column (core_4075); the
+    // source is STORED as written, read here without the qualifier
+    let stored_src = src;
+    let src_owned = unqualify_index_source(src, table);
+    let src = src_owned.as_str();
     let rel = fire_crab_ods::resolve_relation(work, page_size, table).ok_or_else(refuse)?;
     let formats = fire_crab_ods::relation_formats(work, page_size, rel);
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).cloned().ok_or_else(refuse)?;
@@ -36166,7 +36181,7 @@ fn create_expression_index_ddl(
         e.eval(values).map_err(|err| format!("{:?}", err))
     };
     fire_crab_ods::ddl::create_expression_index(
-        work, page_size, table, name, unique, descending, itype, &blr, src, &mut eval,
+        work, page_size, table, name, unique, descending, itype, &blr, stored_src, &mut eval,
     )
     .map_err(ExecErr::from)
 }
@@ -53084,7 +53099,7 @@ fn execute_dml_collecting_inner(
                     }
                     let (key, all_null) = op
                         .key_for(&values)
-                        .ok_or("unsupported value for an index key")?;
+                        .ok_or_else(|| index_key_err(db, table, op, &values))?;
                     // only an ALL-NULL key is exempt from uniqueness
                     // (btr.cpp:5629 key_all_nulls) - and a key held only
                     // by entries whose records are GONE is not taken
@@ -54844,6 +54859,11 @@ impl IndexOp {
     /// enforcement (btr.cpp:5629: only a key whose EVERY segment is
     /// NULL is exempt; a partial-NULL compound key still validates -
     /// the live engine refused (NULL,2) twice into UNIQUE(X,Y)).
+    fn key_eval_err(&self, values: &[Value]) -> Option<EvalErr> {
+        let (_, e, _, _) = self.eval.as_ref()?.expr.as_ref()?;
+        e.eval(values).err()
+    }
+
     fn key_for(&self, values: &[Value]) -> Option<(Vec<u8>, bool)> {
         use fire_crab_ods::btw;
         let null = Value::Null;
@@ -55905,7 +55925,7 @@ fn compile_index_eval(
             .collect(),
     );
     if iflags & btw::IRT_EXPRESSION != 0 {
-        let src = expr_src?;
+        let src = unqualify_index_source(&expr_src?, &rel_name);
         let raw = parse_raw_expr_any(src.trim())?;
         let e = resolve_expr(&raw, &columns, descs)?;
         let [(_, itype)] = segs else { return None };
@@ -56103,9 +56123,9 @@ fn write_updated_row(
             continue;
         }
         let old_held = op.holds(&old_values)?;
-        let (old_key, _) = op.key_for(&old_values).ok_or("unsupported value for an index key")?;
+        let (old_key, _) = op.key_for(&old_values).ok_or_else(|| index_key_err(db, table, op, &old_values))?;
         let (new_key, all_null) =
-            op.key_for(&new_values).ok_or("unsupported value for an index key")?;
+            op.key_for(&new_values).ok_or_else(|| index_key_err(db, table, op, &new_values))?;
         if new_key != old_key || !old_held {
             insert_entry_verified(
                 work,
@@ -56207,6 +56227,23 @@ fn insert_entry_verified(
 enum EntryErr {
     Duplicate,
     Ods(String),
+}
+
+/// Why [IndexOp::key_for] gave no key for a row being written: an
+/// expression index's evaluation error, wrapped the engine's way
+/// ([EvalErr::IndexEval]), else the descriptive refusal.
+fn index_key_err(db: &Database, table: &str, op: &IndexOp, values: &[Value]) -> ExecErr {
+    match op.key_eval_err(values) {
+        Some(inner) => {
+            let ix = index_error_names(db, table, op.id).map(|(n, _)| n).unwrap_or_else(|| "***unknown***".into());
+            ExecErr::Eval(EvalErr::IndexEval {
+                index: quoted_qualified(&ix),
+                table: quoted_qualified(table),
+                inner: Box::new(inner),
+            })
+        }
+        None => ExecErr::from("unsupported value for an index key".to_string()),
+    }
 }
 
 /// Map a rejected entry to the wire error. A verified duplicate becomes
@@ -94772,6 +94809,15 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(2) // isc_arg_string
                 .bytes(name.as_bytes());
         }
+        EvalErr::IndexEval { index, table, inner } => {
+            w.int(1) // isc_arg_gds
+                .int(GDS_EXPRESSION_EVAL_INDEX)
+                .int(2) // isc_arg_string - the index
+                .bytes(index.as_bytes())
+                .int(2) // isc_arg_string - its table
+                .bytes(table.as_bytes());
+            eval_status_items(w, inner);
+        }
         EvalErr::DdlFailed { verb, object, inner } => {
             w.int(1) // isc_arg_gds
                 .int(GDS_NO_META_UPDATE)
@@ -113367,6 +113413,14 @@ enum EvalErr {
     /// metadata update / -DROP VIEW "PUBLIC"."VG" failed / -exception 1
     /// ...`, where this server had been answering the exception alone.
     DdlFailed { verb: i32, object: String, inner: Box<EvalErr> },
+    /// an EXPRESSION index whose key cannot be computed for a row being
+    /// written: `isc_expression_eval_index` naming the index and its
+    /// table, both quoted and qualified, ahead of the evaluation's own
+    /// error - btr.cpp's `error.prepend` in the key builder (core_4075:
+    /// `bin_shl(1, BIT - 1)` over BIT = 0 answers 42000 *Expression
+    /// evaluation error for index "PUBLIC"."IDX_TEST_BIT" on table
+    /// "PUBLIC"."TEST"* / *expression evaluation not supported* / ...)
+    IndexEval { index: String, table: String, inner: Box<EvalErr> },
     /// a NON-SELECTABLE procedure (RDB$PROCEDURE_TYPE = 2) that HAS
     /// output parameters, used as a FROM item: `isc_invalid_blr` +
     /// `isc_illegal_prc_type` (SQLCODE -104, SQLSTATE 42000). NO
