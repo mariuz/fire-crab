@@ -546,7 +546,9 @@ echo "--- 11. recorded boundaries (fire-crab refuses; the engine answers)"
 # ANSWERS it - so every one of them targets BND / BCMP / BID, the three
 # tables the final content differential deliberately does not dump.
 # Pointing them at PT or D_DEF would silently desynchronise the twins.
-bound "select-list ? (engine types it from the TARGET column: 496 LONG + 448 VARYING len 10)" \
+# PROMOTED (2026-12-22): every `?` a whole item of the list is typed from
+# its target column and runs ([plan_insert_select_late])
+both  "select-list ? (engine types it from the TARGET column: 496 LONG + 448 VARYING len 10)" \
       "INSERT INTO BND (A,B) SELECT ?, ? FROM SRC" '[1,"z"]'
 bound "select-list ? mixed with a WHERE ? (engine: 01 target BND.A, 02 SRC.X)" \
       "INSERT INTO BND (A,B) SELECT ?, Y FROM SRC WHERE X = ?" '[1,7001]'

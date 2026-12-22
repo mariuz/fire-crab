@@ -156966,6 +156966,15 @@ fn after_auth(
                             }),
                         }
                     }) };
+                    // A LATE INSERT .. SELECT ([plan_insert_select_late]) runs
+                    // again at execute for its count alone: with RETURNING it
+                    // would hand back no rows, so it stays refused (inselcond
+                    // section 3 records the boundary). Judged here, on the
+                    // cached plan too - the cache keys the text without its
+                    // RETURNING clause
+                    let planned = planned.filter(|(p, _)| {
+                        returning.is_none() || !matches!(&**p, Plan::InsertSelect { late: Some(_), .. })
+                    });
                     if let Some(v) = Volatile::after_plan(
                         || VolatileText::Dml(DmlText {
                             kw: kw.to_string(),
