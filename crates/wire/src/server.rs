@@ -52787,6 +52787,10 @@ fn execute_dml_collecting_inner(
             // wait possible: [execute_dml] releases the database's
             // write side, waits for the transaction that holds the row,
             // and runs this statement again.
+            let mut found = found;
+            if SKIP_LOCKED_DML.with(|s| s.get()) {
+                drop_held_targets(db, &mut found);
+            }
             if let Some(other) = blocking_transaction(db, &found) {
                 return Err(ExecErr::Conflict(other));
             }
@@ -53310,6 +53314,10 @@ fn execute_dml_collecting_inner(
             // ([apply_dml_limit]) before anything is judged or written
             let found = apply_dml_limit(db, *rel, formats, limit.as_deref(), bounds, found)
                 .map_err(ExecErr::Eval)?;
+            let mut found = found;
+            if SKIP_LOCKED_DML.with(|s| s.get()) {
+                drop_held_targets(db, &mut found);
+            }
             if let Some(other) = blocking_transaction(db, &found) {
                 return Err(ExecErr::Conflict(other));
             }
@@ -65249,7 +65257,8 @@ fn writelock_update_text(sql: &str, db: &Database) -> Option<String> {
         return None;
     }
     let with = find_word_depth0(&up, "WITH", 0)?;
-    if up[with + 4..].trim() != "LOCK" {
+    let tail: Vec<&str> = up[with + 4..].split_whitespace().collect();
+    if !matches!(tail.as_slice(), ["LOCK"] | ["LOCK", "SKIP", "LOCKED"]) {
         return None;
     }
     // a bare FOR UPDATE before it changes nothing (core_3736's `.. FOR
@@ -65267,7 +65276,8 @@ fn writelock_update_text(sql: &str, db: &Database) -> Option<String> {
     };
     for w in ["FIRST", "SKIP", "ROWS", "GROUP", "UNION", "JOIN", "FETCH", "OFFSET", "PLAN", "DISTINCT", "HAVING", "SELECT"] {
         let from = if w == "SELECT" { 6 } else { 0 };
-        if find_word_depth0(&up, w, from).is_some() {
+        // (only before the lock clause: `SKIP LOCKED` is its own)
+        if find_word_depth0(&up, w, from).is_some_and(|at| at < with) {
             return None;
         }
     }
@@ -65293,6 +65303,53 @@ fn writelock_update_text(sql: &str, db: &Database) -> Option<String> {
         Some(c) => format!("UPDATE {} SET {} = {} WHERE {}", table, colq, colq, c),
         None => format!("UPDATE {} SET {} = {}", table, colq, colq),
     })
+}
+
+/// `.. WITH LOCK SKIP LOCKED` at the statement's end
+fn is_skip_locked(sql: &str) -> bool {
+    let up = mask_literals(&sql.trim().trim_end_matches(';').to_ascii_uppercase());
+    let w: Vec<&str> = up.split_whitespace().collect();
+    w.len() >= 4 && w[w.len() - 4..] == ["WITH", "LOCK", "SKIP", "LOCKED"]
+}
+
+thread_local! {
+    /// a write under SKIP LOCKED: targets another active transaction
+    /// holds are dropped, not waited for ([drop_held_targets])
+    static SKIP_LOCKED_DML: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reads with held rows skipped ([fire_crab_ods::tra::set_skip_held])
+/// while it lives - a guard, so every way out of a wire arm restores it
+struct SkipHeld(bool);
+
+impl SkipHeld {
+    fn on() -> SkipHeld {
+        SkipHeld(fire_crab_ods::tra::set_skip_held(true))
+    }
+}
+
+impl Drop for SkipHeld {
+    fn drop(&mut self) {
+        fire_crab_ods::tra::set_skip_held(self.0);
+    }
+}
+
+/// SKIP LOCKED's write: the targets [blocking_transaction] would wait
+/// for are left out instead
+fn drop_held_targets(db: &Database, targets: &mut Vec<(u32, u16, u8, Vec<u8>)>) {
+    let image = db.bytes();
+    let Some(tips) = fire_crab_ods::tra::TipChain::read(&image, db.page_size) else { return };
+    let own = db.own_tx();
+    targets.retain(|(page, slot, _, _)| {
+        let Some(head) = fire_crab_ods::page_at(&image, db.page_size, *page)
+            .and_then(DataPage::decode)
+            .and_then(|dp| dp.record(*slot))
+        else {
+            return true;
+        };
+        let owner = head.transaction;
+        owner == 0 || own.contains(owner) || tips.state(owner) != Some(fire_crab_ods::tip::TxState::Active)
+    });
 }
 
 fn strip_row_locking(sql: &str, db: &Option<Database>) -> Option<String> {
@@ -156108,7 +156165,9 @@ fn after_auth(
     let mut deadlines: std::collections::HashMap<i32, (std::time::Instant, i32)> = std::collections::HashMap::new();
     // a SELECT .. WITH LOCK's writelock, taken at the statement's first
     // fetch - where the engine's conflict surfaces (isc_dsql_fetch, core_3736)
-    let mut pending_locks: std::collections::HashMap<i32, (String, Vec<WireParam>)> = std::collections::HashMap::new();
+    let mut pending_locks: std::collections::HashMap<i32, (String, Vec<WireParam>, bool)> = std::collections::HashMap::new();
+    // statements under SKIP LOCKED: their fetches read past held rows
+    let mut skip_locked_stmts: std::collections::HashSet<i32> = std::collections::HashSet::new();
     // the user-function calls the CURRENT plan holds (see [FnCall])
     let mut fn_calls: std::rc::Rc<Vec<FnCall>> = std::rc::Rc::new(Vec::new());
     // a prepared SELECT's row window whose counts are `?`, by handle
@@ -157613,9 +157672,21 @@ fn after_auth(
                 // SELECT .. WITH LOCK takes its rows at its first fetch
                 // ([writelock_update_text])
                 pending_locks.remove(&cur_stmt);
+                skip_locked_stmts.remove(&cur_stmt);
+                let mut _skip_held = None;
                 if stmt_type_of(&plan) == 1 {
                     if let Some(upd) = database.as_ref().and_then(|d| writelock_update_text(&stmt_sql, d)) {
-                        pending_locks.insert(cur_stmt, (upd, bound_args.clone()));
+                        // SKIP LOCKED: every read of the statement skips the
+                        // rows another transaction holds, from this scan on;
+                        // the rows are taken at the first fetch, as any WITH
+                        // LOCK's are - where a SERIALIZABLE reader meets the
+                        // relation's lock (test_skip_locked_basic)
+                        let skip = is_skip_locked(&stmt_sql);
+                        if skip {
+                            skip_locked_stmts.insert(cur_stmt);
+                            _skip_held = Some(SkipHeld::on());
+                        }
+                        pending_locks.insert(cur_stmt, (upd, bound_args.clone(), skip));
                     }
                 }
                 // what the answer's object field carries: the
@@ -159167,13 +159238,16 @@ fn after_auth(
                     respond_eval_error(&mut s, &mut enc, &e)?;
                     continue;
                 }
+                let _skip_held = skip_locked_stmts.contains(&cur_stmt).then(SkipHeld::on);
                 // SELECT .. WITH LOCK: its rows are taken before the first is
                 // read, through the conflict wait every write takes
-                if let Some((upd, lock_args)) = pending_locks.remove(&cur_stmt) {
+                if let Some((upd, lock_args, skip)) = pending_locks.remove(&cur_stmt) {
                     if let Some((lock_plan, _)) = plan_immediate(&upd, &database) {
                         let ctx = SessionCtx { user, attach_id };
                         WRITELOCK.with(|w| w.set(true));
+                        SKIP_LOCKED_DML.with(|s| s.set(skip));
                         let locked = with_conflict_wait(&mut database, |db| execute_dml(&lock_plan, db, &lock_args, &ctx));
+                        SKIP_LOCKED_DML.with(|s| s.set(false));
                         WRITELOCK.with(|w| w.set(false));
                         if std::env::var("FC_SRV_TRACE").is_ok() {
                             eprintln!("[srv] with lock: {:?} -> {:?}", upd, locked.as_ref().map(|_| ()).map_err(|e| e.to_string()));

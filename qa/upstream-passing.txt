@@ -786,6 +786,7 @@ tests.functional.dml.insert.test_01::test_1
 tests.functional.dml.join.test_01::test_1
 tests.functional.dml.join.test_02::test_1
 tests.functional.dml.merge.test_01::test_1
+tests.functional.dml.skip_locked.test_skip_locked_basic::test_1
 tests.functional.dml.update_or_insert.test_01::test_1
 tests.functional.dml.update_or_insert.test_03::test_1
 tests.functional.domain.alter.test_01::test_1

@@ -515,6 +515,21 @@ pub fn visible_version_2pc(
 /// visible value. The caller (a scan) passes a `min_len` covering every
 /// field it reads - see the read-extent computed at the plan.
 #[allow(clippy::too_many_arguments)]
+thread_local! {
+    /// SKIP LOCKED is reading ([set_skip_held]): a record whose head is
+    /// another transaction's, not ended, is no row of this reader's
+    static SKIP_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `.. WITH LOCK SKIP LOCKED` (and `UPDATE` / `DELETE .. SKIP LOCKED`):
+/// a record another ACTIVE transaction wrote last - one it holds - is
+/// skipped, as the engine's cursor skips a record whose lock it cannot
+/// take (VIO_writelock / prepare_update under `req_skip_locked`). Returns
+/// the previous setting, for the caller to restore.
+pub fn set_skip_held(on: bool) -> bool {
+    SKIP_HELD.with(|s| s.replace(on))
+}
+
 pub fn visible_version_2pc_prefix(
     file: &crate::Image,
     page_size: usize,
@@ -525,6 +540,13 @@ pub fn visible_version_2pc_prefix(
     snap: Option<&Snapshot>,
     min_len: usize,
 ) -> Result<Option<VisibleVersion>, u64> {
+    if SKIP_HELD.with(|s| s.get())
+        && head.transaction != 0
+        && !own.contains(head.transaction)
+        && tips.state(head.transaction) == Some(TxState::Active)
+    {
+        return Ok(None);
+    }
     let fetch_page = |no: u32| {
         crate::page_at(file, page_size, no)
             .and_then(DataPage::decode)
