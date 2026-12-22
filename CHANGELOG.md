@@ -34,7 +34,8 @@ v0.5.20 (2026-12-21) system privileges,
 v0.5.21 (2026-12-21) the services' privileges, GRANTED BY,
 v0.5.22 (2026-12-21) global mappings, a backup's own attachment,
 v0.5.23 (2026-12-22) EXECUTE STATEMENT .. ON EXTERNAL,
-v0.5.24 (2026-12-22) ON EXTERNAL calls that recurse, procedures checked when created. The full per-increment record is the git
+v0.5.24 (2026-12-22) ON EXTERNAL calls that recurse, procedures checked when created,
+v0.5.25 (2026-12-22) SELECT .. WITH LOCK takes its rows. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -50,6 +51,12 @@ System privileges: a role's, RDB$ROLE_IN_USE and RDB$SYSTEM_PRIVILEGE, REVOKE DE
 no_db_triggers, CREATE DATABASE by an administrator, MON$AUTH_METHOD; a DDL failure inside EXECUTE STATEMENT is
 catchable. The full sweep: 644 gates, 30,879 checks the same as the engine.
 The upstream suite: 1131 of 2893.
+
+## v0.5.25 — 2026-12-22
+
+SELECT .. WITH LOCK takes its rows: another transaction's
+update waits or conflicts; GDSCODE, SQLCODE and SQLSTATE in compiled bodies. The full sweep: 644 gates, 30,881 checks the same as the engine.
+The upstream suite: 1180 of 2893.
 
 ## 2026-12-22 — SELECT .. WITH LOCK takes its rows, error codes in compiled bodies (`crates/wire`, `crates/dsql`)
 
