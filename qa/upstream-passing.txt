@@ -1118,6 +1118,7 @@ tests.functional.sqlite.test_c2a19d8165::test_1
 tests.functional.sqlite.test_c51489c3b8::test_1
 tests.functional.sqlite.test_c5ea805691::test_1
 tests.functional.sqlite.test_c620261b5b::test_1
+tests.functional.sqlite.test_c62c5e5852::test_1
 tests.functional.sqlite.test_c88f3036a2::test_1
 tests.functional.sqlite.test_c997b11c4d::test_1
 tests.functional.sqlite.test_cad1ab4cb7::test_1
