@@ -55376,7 +55376,13 @@ fn choose_index_inner(
     let nav_order: &[OrderKey] = if branches.len() == 1 { order_by } else { &[] };
     let mut picks = Vec::with_capacity(branches.len());
     for terms in branches {
-        picks.push(pick_for_terms(db, rel, table, descs, terms, nav_order)?);
+        match pick_for_terms(db, rel, table, descs, terms, nav_order) {
+            Some(p) => picks.push(p),
+            // a one-branch WHERE no number or text key serves may still
+            // be served by an expression or temporal key
+            None if branches.len() == 1 => return pick_expr_index(db, rel, descs, filter).map(IndexAccess::one),
+            None => return None,
+        }
     }
     Some(IndexAccess { picks })
 }
@@ -55435,7 +55441,21 @@ fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Optio
     };
     let ops = resolve_index_ops(db, rel, descs)?;
     for op in ops.iter().filter(|o| o.retrievable) {
-        let Some((_, ie, itype, charset)) = op.eval.as_ref().and_then(|ev| ev.expr.as_ref()) else { continue };
+        // a plain one-segment DATE / TIME / TIMESTAMP index is the
+        // expression `<column>`, keyed here as an expression index's
+        // value is ([pick_for_terms] keys numbers and text only) - the
+        // engine reads `D >= '01.03.2008'` through it (core_2073)
+        let plain_temporal;
+        let (ie, itype, charset) = match (op.eval.as_ref().and_then(|ev| ev.expr.as_ref()), op.segs.as_slice()) {
+            (Some((_, ie, itype, charset)), _) => (ie, itype, charset),
+            (None, [(fid, it @ (btw::IDX_SQL_DATE | btw::IDX_SQL_TIME | btw::IDX_TIMESTAMP), _, cs)])
+                if op.eval.is_none() =>
+            {
+                plain_temporal = Expr::Col(*fid);
+                (&plain_temporal, it, cs)
+            }
+            _ => continue,
+        };
         if op.eval.as_ref().is_some_and(|ev| ev.cond.is_some()) {
             continue; // a partial index holds only its condition's rows
         }
@@ -55504,6 +55524,23 @@ fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Optio
                 continue;
             }
             let Ok(v) = k.eval(&[]) else { continue };
+            // a STRING against a temporal key is converted as the
+            // comparison converts it - CAST's rules (CVT_get_sql_date) -
+            // and a string that does not convert keys nothing (the
+            // filter raises or rejects it, as it would have)
+            let tkind = match *itype {
+                btw::IDX_SQL_DATE => Some(TKind::Date),
+                btw::IDX_SQL_TIME => Some(TKind::Time),
+                btw::IDX_TIMESTAMP => Some(TKind::Timestamp),
+                _ => None,
+            };
+            let v = match (&v, tkind) {
+                (Value::Text(_), Some(kind)) => {
+                    let Ok(c) = Expr::Cast(Box::new(k.clone()), CastTarget::Temporal(kind), 0).eval(&[]) else { continue };
+                    c
+                }
+                _ => v,
+            };
             let kind_ok = match (*itype, &v) {
                 (btw::IDX_NUMERIC, Value::Int(_) | Value::Scaled(..) | Value::Double(_)) => true,
                 (btw::IDX_NUMERIC2, Value::Int(_) | Value::Scaled(..)) => true,
