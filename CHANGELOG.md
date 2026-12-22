@@ -70,6 +70,33 @@ Declared-type computed columns, created and read through their field;
 a computed text read in its stored set by any attachment (gh_7810). The full sweep: 644 gates, 30,887 checks the same as the engine.
 The upstream suite: 1197 of 2893.
 
+## 2026-12-23 — index plans for aliases, text ranges and DESC compound indexes; CREATE INDEX protects its table; index expression errors (`crates/opt`, `crates/wire`, `crates/exe`, `crates/ods`)
+
+- **Index plans.** Nine upstream index tests printed NATURAL where the
+  engine reads an index; six now pass. The optimizer plans an aliased
+  single-table FROM (`FROM TEST T WHERE T.F1 = 2`) and a statement
+  spread over lines as it plans the bare one-line statement - it refused
+  both. A range over an ASCII literal (`V < 'AAAB'`) is read through a
+  one-segment ascending text index, in the wire and in exe, with the
+  engine's band (both ends the literal's key: a stored `'AAAB' ||
+  ASCII_CHAR(1)` is outside every indexed range, measured). A
+  DESCENDING compound index bounds an equality on its leading segment,
+  with a unit test that its band holds exactly that value's keys. New
+  `textrange` gate; `index` and `planline` cells promoted.
+- **CREATE INDEX protects its table.** Over a table another transaction
+  has written and not ended it now fails as the engine's
+  StoreIndexNode::create does - "lock conflict on no wait transaction"
+  or "lock time-out on wait transaction", then "object TABLE .. is in
+  use" - from another attachment or another transaction of the same
+  one. A GTT, a reader, the writer itself and a committed writer do not
+  block. fc created the index every time. New `idxprotect` gate.
+- **An expression index that cannot key a row says so** (core_4075):
+  `isc_expression_eval_index`, naming the index and its table, ahead of
+  the evaluation's error, at INSERT and UPDATE; it was the generic
+  Dynamic SQL Error. A column qualified by its own table (`TEST.BIT`)
+  in an index expression is read without the qualifier. New
+  `indexevalerr` gate.
+
 ## v0.5.31 — 2026-12-22
 
 A condition is a computed column, and an INT128 expression index is
