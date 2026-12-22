@@ -1184,3 +1184,5 @@ tests.functional.view.create.test_02::test_1
 tests.functional.view.create.test_03::test_1
 tests.functional.view.create.test_05::test_1
 tests.functional.view.create.test_06::test_1
+tests.bugs.core_3736_test::test_1
+tests.bugs.core_5555_test::test_1

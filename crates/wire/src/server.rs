@@ -65252,7 +65252,14 @@ fn writelock_update_text(sql: &str, db: &Database) -> Option<String> {
     if up[with + 4..].trim() != "LOCK" {
         return None;
     }
-    for w in ["FIRST", "SKIP", "ROWS", "ORDER", "GROUP", "UNION", "JOIN", "FETCH", "OFFSET", "PLAN", "FOR", "DISTINCT", "HAVING", "SELECT"] {
+    // a bare FOR UPDATE before it changes nothing (core_3736's `.. FOR
+    // UPDATE WITH LOCK`); FOR UPDATE OF .. stays unacted on
+    let with = match find_word_depth0(&up, "FOR", 0) {
+        Some(f) if up[f + 3..with].trim() == "UPDATE" => f,
+        Some(_) => return None,
+        None => with,
+    };
+    for w in ["FIRST", "SKIP", "ROWS", "ORDER", "GROUP", "UNION", "JOIN", "FETCH", "OFFSET", "PLAN", "DISTINCT", "HAVING", "SELECT"] {
         let from = if w == "SELECT" { 6 } else { 0 };
         if find_word_depth0(&up, w, from).is_some() {
             return None;
@@ -156021,6 +156028,9 @@ fn after_auth(
     // when each executed statement must end ([statement_deadline]): the
     // clock starts at the execute and runs on over its cursor's fetches
     let mut deadlines: std::collections::HashMap<i32, (std::time::Instant, i32)> = std::collections::HashMap::new();
+    // a SELECT .. WITH LOCK's writelock, taken at the statement's first
+    // fetch - where the engine's conflict surfaces (isc_dsql_fetch, core_3736)
+    let mut pending_locks: std::collections::HashMap<i32, (String, Vec<WireParam>)> = std::collections::HashMap::new();
     // the user-function calls the CURRENT plan holds (see [FnCall])
     let mut fn_calls: std::rc::Rc<Vec<FnCall>> = std::rc::Rc::new(Vec::new());
     // a prepared SELECT's row window whose counts are `?`, by handle
@@ -157522,26 +157532,12 @@ fn after_auth(
                     continue;
                 }
                 prime_ctx_tx(&mut database, &stmt_sql);
-                // SELECT .. WITH LOCK takes its rows first ([writelock_update_text])
+                // SELECT .. WITH LOCK takes its rows at its first fetch
+                // ([writelock_update_text])
+                pending_locks.remove(&cur_stmt);
                 if stmt_type_of(&plan) == 1 {
                     if let Some(upd) = database.as_ref().and_then(|d| writelock_update_text(&stmt_sql, d)) {
-                        if let Some((lock_plan, _)) = plan_immediate(&upd, &database) {
-                            let ctx = SessionCtx { user, attach_id };
-                            WRITELOCK.with(|w| w.set(true));
-                            let locked = with_conflict_wait(&mut database, |db| execute_dml(&lock_plan, db, &bound_args, &ctx));
-                            WRITELOCK.with(|w| w.set(false));
-                            if std::env::var("FC_SRV_TRACE").is_ok() {
-                                eprintln!("[srv] with lock: {:?} -> {:?}", upd, locked.as_ref().map(|_| ()).map_err(|e| e.to_string()));
-                            }
-                            if let Err(e) = locked {
-                                match e {
-                                    ExecErr::Eval(ev) => respond_eval_error(&mut s, &mut enc, &ev)?,
-                                    ExecErr::Gds(code, _) => respond_error(&mut s, &mut enc, code)?,
-                                    _ => respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?,
-                                }
-                                continue;
-                            }
-                        }
+                        pending_locks.insert(cur_stmt, (upd, bound_args.clone()));
                     }
                 }
                 // what the answer's object field carries: the
@@ -159092,6 +159088,27 @@ fn after_auth(
                 if let Err(e) = check_deadline() {
                     respond_eval_error(&mut s, &mut enc, &e)?;
                     continue;
+                }
+                // SELECT .. WITH LOCK: its rows are taken before the first is
+                // read, through the conflict wait every write takes
+                if let Some((upd, lock_args)) = pending_locks.remove(&cur_stmt) {
+                    if let Some((lock_plan, _)) = plan_immediate(&upd, &database) {
+                        let ctx = SessionCtx { user, attach_id };
+                        WRITELOCK.with(|w| w.set(true));
+                        let locked = with_conflict_wait(&mut database, |db| execute_dml(&lock_plan, db, &lock_args, &ctx));
+                        WRITELOCK.with(|w| w.set(false));
+                        if std::env::var("FC_SRV_TRACE").is_ok() {
+                            eprintln!("[srv] with lock: {:?} -> {:?}", upd, locked.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                        }
+                        if let Err(e) = locked {
+                            match e {
+                                ExecErr::Eval(ev) => respond_eval_error(&mut s, &mut enc, &ev)?,
+                                ExecErr::Gds(code, _) => respond_error(&mut s, &mut enc, code)?,
+                                _ => respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?,
+                            }
+                            continue;
+                        }
+                    }
                 }
                 // A SCROLLABLE CURSOR scrolls over its materialised result
                 // (the engine buffers a scrollable RSE whole, BufferedStream);
