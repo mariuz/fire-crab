@@ -34653,6 +34653,9 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             let chars = pc.length.max(0) as u16;
             let bytes = chars.checked_mul(bpc)?;
             col.charset_id = Some(att);
+            // ...and the format's descriptor carries it as the ttype (the
+            // set's default collation), as a declared column's does
+            col.sub_type = i16::from(att);
             col.char_len = Some(chars);
             col.length = if col.dtype == dtype::VARYING { bytes.checked_add(2)? } else { bytes };
         }
@@ -110865,7 +110868,28 @@ fn resolve_expr_inner(
                     c.borrow_mut().1.remove(&fid);
                 });
                 let e = inner?;
-                return Some(match computed_cast_target(descs.get(fid)?) {
+                let fd = descs.get(fid)?;
+                // A TEXT computed column whose value is of the ATTACHMENT's
+                // set (its literals) is read through its DECLARED field, set
+                // and all, when that set is not the reader's: gh_7810's E03,
+                // created under UTF8, is UTF8 to a NONE attachment too, so
+                // `E03 COLLATE UNICODE_CI` answers there as on 2182 (and a
+                // NONE-stored one raises -204 to a UTF8 reader, measured)
+                if matches!(fd.dtype, dtype::TEXT | dtype::VARYING)
+                    && fire_crab_ods::intl::charset_id(fd.sub_type) != CURRENT_ATT_CS.with(|c| c.get())
+                    && matches!(text_form(&e, descs), Some((_, _, TfCs::Att)))
+                {
+                    // a cast that NAMES the field's set (not the synthetic
+                    // slot wrap, which [text_form] measures through to the
+                    // literals' attachment set)
+                    let target = match slot_cast_target(fd)? {
+                        CastTarget::Text { len, pad, cs, .. } => CastTarget::Text { len, pad, synthetic: false, cs },
+                        _ => return None,
+                    };
+                    let stamp = computed_cast_stamp(&target, err_spell_charset(&e, descs));
+                    return Some(Expr::Cast(Box::new(e), target, stamp));
+                }
+                return Some(match computed_cast_target(fd) {
                     Some(target) => {
                         let cs = computed_cast_stamp(&target, err_spell_charset(&e, descs));
                         Expr::Cast(Box::new(e), target, cs)

@@ -96,6 +96,10 @@ select f.rdb$field_length l, f.rdb$character_set_id cs, f.rdb$character_length c
 insert into u8 (id) values (1);
 select e collate unicode_ci r from u8;
 SQL
+    # ...and a NONE reader reads it through the stored UTF8 field, so the
+    # collation still answers (fc expanded the literals in NONE: -204)
+    printf 'set list on;\nselect e collate unicode_ci n from u8;\n' \
+        | "$ISQL" -q -user "$U" -pas "$P" "$1:$f" 2>&1 | sed 's/  */ /g' | grep -vE '^$' | tr '\n' '|'
     rm -f "$f"
 }
 ue=$(utf8_field "127.0.0.1/3050" e); uf=$(utf8_field "127.0.0.1/$PORT" f)
