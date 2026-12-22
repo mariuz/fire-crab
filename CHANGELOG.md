@@ -37,7 +37,8 @@ v0.5.23 (2026-12-22) EXECUTE STATEMENT .. ON EXTERNAL,
 v0.5.24 (2026-12-22) ON EXTERNAL calls that recurse, procedures checked when created,
 v0.5.25 (2026-12-22) SELECT .. WITH LOCK takes its rows,
 v0.5.26 (2026-12-22) WITH LOCK in stored bodies, SKIP LOCKED,
-v0.5.27 (2026-12-22) computed columns typed as the engine types them. The full per-increment record is the git
+v0.5.27 (2026-12-22) computed columns typed as the engine types them,
+v0.5.28 (2026-12-22) declared-type computed columns; gh_7810. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -59,6 +60,12 @@ The upstream suite: 1131 of 2893.
 Computed columns typed by describing their expression, at any
 position and beside domains; parenthesised columns. The full sweep: 644 gates, 30,876 checks the same as the engine.
 The upstream suite: 1191 of 2893.
+
+## v0.5.28 — 2026-12-22
+
+Declared-type computed columns, created and read through their field;
+a computed text read in its stored set by any attachment (gh_7810). The full sweep: 644 gates, 30,887 checks the same as the engine.
+The upstream suite: 1197 of 2893.
 
 ## 2026-12-22 — declared-type computed columns; gh_7810 (`crates/wire`)
 
