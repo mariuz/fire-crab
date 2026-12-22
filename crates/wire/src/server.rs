@@ -34643,6 +34643,19 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         let out = output_cols_of(&p);
         let [pc] = out.as_slice() else { tr(&format!("{}: {} output columns", name, out.len())); return None };
         let Some(mut col) = projcol_to_coldef(pc, &name) else { tr(&format!("{}: sqltype {} has no column type", name, pc.sql_type)); return None };
+        // a text of the ATTACHMENT's set (its literals): the engine stores
+        // the set the statement ran under - created under a UTF8
+        // attachment, `'Is ' || IIF(..)` is a UTF8 VARCHAR(40) of 160
+        // bytes (measured on 2182), where the view path keeps NONE
+        if matches!(pc.sql_type & !1, 448 | 452) && view_text_cs(pc).is_none() {
+            let att = CURRENT_ATT_CS.with(|c| c.get());
+            let bpc = fire_crab_ods::intl::bytes_per_char(att).max(1) as u16;
+            let chars = pc.length.max(0) as u16;
+            let bytes = chars.checked_mul(bpc)?;
+            col.charset_id = Some(att);
+            col.char_len = Some(chars);
+            col.length = if col.dtype == dtype::VARYING { bytes.checked_add(2)? } else { bytes };
+        }
         // the columns typed so far, for a CASE / IIF over them to unify
         let typed_cat: Vec<(String, Option<fire_crab_dsql::TypeSpec>)> = typed
             .iter()

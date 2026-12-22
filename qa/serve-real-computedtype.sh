@@ -81,6 +81,27 @@ agree "INTEGER negative (-20/2)"     "select c_neg from t where id=20;"
 agree "INTEGER passthrough (id+1)"   "select c_add from t where id=20;"
 agree "SMALLINT overflow raises"     "select c_si from ov where id=100;"
 
+# A TEXT computed by literals is of the set the CREATE ran under: each
+# server creates the column itself through a UTF8 attachment, and the
+# stored field (length, set, characters) agrees - 2182 stores a UTF8
+# VARCHAR(40) of 160 bytes, where fc stored NONE of 40 (gh_7810's E03)
+utf8_field() { # <dsn> -> the stored field row of U8.E
+    local f="$D/computedtype_u8_$2.fdb"; rm -f "$f"
+    echo "create database '$1:$f' user '$U' password '$P' default character set NONE;" | "$ISQL" -q -user "$U" -pas "$P" >/dev/null 2>&1
+    "$ISQL" -q -ch UTF8 -user "$U" -pas "$P" "$1:$f" 2>&1 <<'SQL' | sed 's/  */ /g' | grep -vE '^$' | tr '\n' '|'
+create table u8 (id int, e computed by ('Is ' || iif(id = 1, 'one', 'other') || ' ? ==> ' || 'true'));
+commit;
+set list on;
+select f.rdb$field_length l, f.rdb$character_set_id cs, f.rdb$character_length cl from rdb$relation_fields rf join rdb$fields f on f.rdb$field_name = rf.rdb$field_source where rf.rdb$relation_name = 'U8' and rf.rdb$field_name = 'E';
+insert into u8 (id) values (1);
+select e collate unicode_ci r from u8;
+SQL
+    rm -f "$f"
+}
+ue=$(utf8_field "127.0.0.1/3050" e); uf=$(utf8_field "127.0.0.1/$PORT" f)
+if [ "$ue" = "$uf" ]; then echo "OK   text computed by literals is stored in the attachment's set [$ue]";
+else echo "FAIL text computed by literals is stored in the attachment's set"; echo "     eng [$ue]"; echo "     fc  [$uf]"; fail=1; fi
+
 kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
 [ $fail = 0 ] && echo "PASS computedtype" || echo "FAIL computedtype"
 exit $fail
