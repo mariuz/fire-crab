@@ -140,6 +140,46 @@ if [ "$te" = "$tf" ]; then echo "OK   declared-type computed columns created thr
 else echo "FAIL declared-type computed columns created through each server agree"
     diff <(printf '%s' "$te" | tr '|' '\n') <(printf '%s' "$tf" | tr '|' '\n') | head -12 | sed 's/^/     /'; fail=1; fi
 
+# A COMPUTED COLUMN READ THROUGH A JOIN SIDE: its source is evaluated over
+# that side's row through the field's type, and a side an outer join left
+# without a row reads it NULL - a `COMPUTED BY (1)` too (2182 wraps the
+# source in a DerivedExprNode over the field's own stream). fc refused
+# every computed column of a join side (-206), and the BLR route read a
+# padded side's constant as 1.
+join_side() { # <dsn> <tag> -> the join's answers, one line
+    local f="$D/computedtype_js_$2.fdb"; rm -f "$f"
+    echo "create database '$1:$f' user '$U' password '$P';" | "$ISQL" -q -user "$U" -pas "$P" >/dev/null 2>&1
+    "$ISQL" -q -user "$U" -pas "$P" "$1:$f" 2>&1 <<'SQL' | sed 's/  */ /g' | grep -vE '^$' | tr '\n' '|'
+create table t(id int, a int, c computed by (a * 2), k computed by (1), s varchar(10), u varchar(3) computed by (s || '!'));
+create table r(id int, x varchar(5));
+insert into t(id,a,s) values (1, 10, 'ab');
+insert into t(id,a,s) values (2, null, null);
+insert into r values (1, 'one');
+insert into r values (3, 'three');
+commit;
+set list on;
+select r.id, t.c, t.k, t.u from r left join t on t.id = r.id order by r.id;
+select t.k from r left join t on t.id = r.id;
+select 'x' tag, t.k from r left join t on t.id = r.id;
+select r.x, c, k from r join t on t.id = r.id;
+select t.id, t.c, r.x from t left join r on r.id = t.id order by t.id;
+select r.id, t.k from r full join t on t.id = r.id order by r.id, t.id;
+select * from r join t on t.id = r.id;
+select t.c from rdb$database d left join t on 1=0;
+select count(*) from r join t on t.c = 20;
+select r.x from r join t on t.id = r.id where t.c > 5;
+select t.k, sum(t.a) from r join t on t.id = r.id group by t.k;
+set list off;
+set sqlda_display on;
+select t.c, t.k, t.u from r join t on t.id = r.id;
+SQL
+    rm -f "$f"
+}
+je=$(join_side "127.0.0.1/3050" e); jf=$(join_side "127.0.0.1/$PORT" f)
+if [ "$je" = "$jf" ]; then echo "OK   computed columns read through a join side agree, a padded side NULL (${#je} bytes)";
+else echo "FAIL computed columns read through a join side agree, a padded side NULL"
+    diff <(printf '%s' "$je" | tr '|' '\n') <(printf '%s' "$jf" | tr '|' '\n') | head -12 | sed 's/^/     /'; fail=1; fi
+
 kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
 [ $fail = 0 ] && echo "PASS computedtype" || echo "FAIL computedtype"
 exit $fail

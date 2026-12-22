@@ -58804,6 +58804,48 @@ fn plan_join_bound(
             .max_by_key(|(n, _)| *n)
             .map(|(_, d)| d.clone())
             .unwrap_or_default();
+        // A TABLE WITH A COMPUTED COLUMN IS A SIDE WHOSE ROWS COME FROM A
+        // PLAN, as a view's do: a computed field has no record bytes, so a
+        // scanned record cannot answer it, while the table's own lone-FROM
+        // plan (`SELECT * FROM T`) evaluates every computed source per row
+        // through its declared type. An OUTER step's padded row is then NULL
+        // in every column, the computed ones included - measured on 2182,
+        // `RDB$DATABASE R LEFT JOIN T ON 1=0` reads a `COMPUTED BY (1)`
+        // column NULL. The side keeps the table's key, schema and relation
+        // name; only its row source changes.
+        if (0..descs.len()).any(|i| is_computed_fid(&descs, i)) {
+            let body = format!("SELECT * FROM \"{}\"", tr.table.replace('"', "\"\""));
+            let mut vparams: Vec<Option<Descriptor>> = Vec::new();
+            let inner = plan_query_inner_ctx(&body, db_opt, &mut vparams, false)?;
+            if !vparams.is_empty() || matches!(inner, Plan::Refused | Plan::RefusedEval(_)) {
+                return None;
+            }
+            let tcols = output_cols_of(&inner);
+            if tcols.is_empty() {
+                return None;
+            }
+            let (columns, descs) = derived_view(&tcols);
+            let offset: usize = sides.iter().map(|s: &JoinSide| s.descs.len()).sum();
+            let flatten = build_flatten(db, &inner);
+            let base_fids = side_base_fids(Some(&inner), &tcols);
+            sides.push(JoinSide {
+                key: tr.key().to_string(),
+                schema: tr.alias.is_none().then(|| relation_schema(db, &tr.table)).flatten(),
+                src: RowSource::PlanRows(std::rc::Rc::new(inner)),
+                columns,
+                descs,
+                offset,
+                rels: vec![Some(tr.table.to_string()); tcols.len()],
+                base_fids,
+                fnames: vec![None; tcols.len()],
+                rel_alias: tr.alias.clone(),
+                merged_away: Vec::new(),
+                merged_outer: Vec::new(),
+                probe_src: None,
+                flatten,
+            });
+            continue;
+        }
         // where this side's columns begin in the combined row: the SUM of
         // every previous side's width. Taking the FIRST side's width was
         // right for two tables and silently wrong for three - the third

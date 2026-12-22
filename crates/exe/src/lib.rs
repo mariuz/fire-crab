@@ -13321,6 +13321,11 @@ impl<'a> Exec<'a> {
                 match stored {
                     None => self.frames[fi].row.get(fid).cloned().unwrap_or(Value::Null),
                     Some(Err(e)) => return Err(format!("computed field {}: {}", name, e)),
+                    // the engine wraps a computed source in a DerivedExprNode
+                    // over the field's OWN stream (FieldNode::pass1): a join
+                    // that left that stream without a row reads it NULL, even
+                    // a `COMPUTED BY (1)` - the rule `Expr::Derived` applies
+                    Some(Ok(_)) if self.frames[fi].recno.is_none() && self.frames[fi].row.is_empty() => Value::Null,
                     Some(Ok(expr)) => {
                         let row = self.frames[fi].row.clone();
                         self.frames.push(StreamFrame { context: 0, relation: Some(rel_name), row, recno: None, txn: None, slot_descs: None });
