@@ -114627,6 +114627,10 @@ fn is_decfloat_arith(e: &Expr, descs: &[Descriptor]) -> bool {
             Expr::Func(f, args) if is_dbldec_fn(f) => dbldec_decimal(args, descs),
             Expr::Func(SysFn::Abs, args) if args.len() == 1 => walk(&args[0], descs)?,
             Expr::Func(SysFn::Quantize | SysFn::NormalizeDecfloat, _) => true,
+            // SIGN and the other makeShortResult calls are SMALLINT
+            // whatever they read: an exact leaf (`SIGN(<decfloat>) * N` is
+            // N's own arithmetic, measured on 2182)
+            Expr::Func(SysFn::Sign | SysFn::CompareDecfloat | SysFn::TotalOrder | SysFn::AsciiVal | SysFn::AsciiValCs(_), _) => false,
             // a PSQL function declared RETURNS DECFLOAT(n)
             Expr::UserFn { ret, .. } if is_decfloat_col(ret) => true,
             // FLOOR / CEILING over a decfloat answer DECFLOAT(34)
@@ -119767,6 +119771,8 @@ impl Expr {
             // rounds to n places but is stored at the operand's own scale -
             // makeRound leaves dsc_scale untouched when argc > 1).
             Expr::Func(SysFn::Ceil | SysFn::Ceiling | SysFn::Floor, _) => Some(0),
+            // makeShortResult: makeShort(0), whatever the argument
+            Expr::Func(SysFn::Sign | SysFn::CompareDecfloat | SysFn::TotalOrder | SysFn::AsciiVal | SysFn::AsciiValCs(_), _) => Some(0),
             // a null-operand ROUND/TRUNC also collapses to INTEGER scale 0
             Expr::Func(SysFn::Round | SysFn::Trunc, args) => {
                 if args.len() == 2 && !matches!(args.first(), Some(Expr::Null)) {

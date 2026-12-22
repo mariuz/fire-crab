@@ -104,6 +104,22 @@ dof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/math-d.sql" 2>&1 | grep -iE 
 check "the describe is DOUBLE (sqltype 480, len 8) everywhere" \
     "$(dof "127.0.0.1/$PORT:$A")" "$(dof "127.0.0.1/$REAL:$B")"
 
+# SIGN is makeShortResult's SMALLINT whatever it reads, so its arithmetic is
+# a SMALLINT's: beside a scaled literal (scale 0 + the literal's), beside a
+# DECFLOAT operand (the decfloat's), and over a DECFLOAT argument (an exact
+# leaf, not a decimal one) - each refused before 2026-12-22.
+cat > "$D/math-s.sql" <<'SQL'
+SET LIST ON;
+SELECT SIGN(2) * 2.5 A, SIGN(-2.5) * 3 B, SIGN(N) * 1.25 C FROM T WHERE ID = 1;
+SELECT SIGN(X) * SQRT(X) A, SIGN(X) * X B, SIGN(X) + 1 C FROM (SELECT CAST(4 AS DECFLOAT) X FROM RDB$DATABASE) Q;
+SET LIST OFF;
+SET SQLDA_DISPLAY ON;
+SELECT SIGN(2) * 2.5, SIGN(X) * SQRT(X), SIGN(X) * X FROM (SELECT CAST(4 AS DECFLOAT) X FROM RDB$DATABASE) Q;
+SQL
+sof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/math-s.sql" 2>&1 | grep -viE 'sqlname|relname|ownname|aliasname' | norm; }
+check "SIGN in arithmetic: values and describe" \
+    "$(sof "127.0.0.1/$PORT:$A")" "$(sof "127.0.0.1/$REAL:$B")"
+
 # Domain errors - each raises "expression evaluation not supported" with the
 # function name spliced into the trailing argument line, byte for byte.
 eof() { echo "SELECT $2 N FROM RDB\$DATABASE;" | "$ISQL" -q -user "$U" -pas "$P" "$1" 2>&1 | norm; }
