@@ -34617,7 +34617,14 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         if cols.iter().any(|c| c.name == name) || at > cols.len() {
             return None;
         }
-        let probe = format!("SELECT {} FROM (SELECT {} FROM RDB$DATABASE) FC$CT", src, nulls.join(", "));
+        // the derived table carries the new table's name, so a subquery
+        // correlated to it (`WHERE D.PID = TMAIN.ID`) resolves
+        let probe = format!(
+            "SELECT {} FROM (SELECT {} FROM RDB$DATABASE) \"{}\"",
+            src,
+            nulls.join(", "),
+            table_name.replace('"', "\"\"")
+        );
         let mut params = Vec::new();
         let Some(p) = plan_query_inner(&probe, db, &mut params) else { tr(&format!("{} not described: {}", name, probe)); return None };
         if !params.is_empty() || matches!(p, Plan::Refused | Plan::RefusedEval(_)) {
