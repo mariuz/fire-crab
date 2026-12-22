@@ -34464,6 +34464,176 @@ fn local_table_refusal(cols: &[fire_crab_ods::ddl::ColumnDef], constraints: bool
 /// constraints, options and every other CREATE verb refuse (the caller
 /// answers a real SQL error, never the fallback: a client must never
 /// think its DDL succeeded).
+/// A stored column's type as SQL, for the typed NULL a computed column's
+/// describe reads it through ([plan_create_table_late]). None: a type this
+/// does not spell (a domain, an array).
+fn coldef_type_sql(c: &fire_crab_ods::ddl::ColumnDef) -> Option<String> {
+    if c.domain.is_some() || !c.dims.is_empty() {
+        return None;
+    }
+    let cs_name = |cs: Option<u8>| cs.and_then(charset_sql_name).map(|n| format!(" CHARACTER SET {}", n)).unwrap_or_default();
+    let exact = |kw: &str, prec: i16| {
+        if c.scale != 0 || matches!(c.sub_type, 1 | 2) {
+            let kind = if c.sub_type == 2 { "DECIMAL" } else { "NUMERIC" };
+            format!("{}({}, {})", kind, c.precision.unwrap_or(prec), -(c.scale as i32))
+        } else {
+            kw.to_string()
+        }
+    };
+    Some(match c.dtype {
+        dtype::SHORT => exact("SMALLINT", 4),
+        dtype::LONG => exact("INTEGER", 9),
+        dtype::INT64 => exact("BIGINT", 18),
+        dtype::INT128 => exact("INT128", 38),
+        dtype::DOUBLE => "DOUBLE PRECISION".into(),
+        dtype::REAL => "FLOAT".into(),
+        dtype::DEC64 => "DECFLOAT(16)".into(),
+        dtype::DEC128 => "DECFLOAT(34)".into(),
+        dtype::SQL_DATE => "DATE".into(),
+        dtype::SQL_TIME => "TIME".into(),
+        dtype::TIMESTAMP => "TIMESTAMP".into(),
+        dtype::SQL_TIME_TZ => "TIME WITH TIME ZONE".into(),
+        dtype::TIMESTAMP_TZ => "TIMESTAMP WITH TIME ZONE".into(),
+        dtype::BOOLEAN => "BOOLEAN".into(),
+        dtype::TEXT | dtype::VARYING => {
+            let bpc = fire_crab_ods::intl::bytes_per_char(c.charset_id.unwrap_or(0)).max(1) as u16;
+            let bytes = if c.dtype == dtype::VARYING { c.length.saturating_sub(2) } else { c.length };
+            let chars = c.char_len.unwrap_or(bytes / bpc).max(1);
+            let kw = if c.dtype == dtype::VARYING { "VARCHAR" } else { "CHAR" };
+            format!("{}({}){}", kw, chars, cs_name(c.charset_id))
+        }
+        dtype::BLOB => format!("BLOB SUB_TYPE {}{}", c.sub_type, if c.sub_type == 1 { cs_name(c.charset_id) } else { String::new() }),
+        _ => return None,
+    })
+}
+
+/// CREATE TABLE whose TRAILING computed columns the planner's own typing
+/// ([computed_kind], the exact-integer ranks) does not reach - a DECFLOAT
+/// operand, a function (`SQRT`, `BLOB_APPEND`), a CASE of texts. The engine
+/// types a computed column by describing its expression (MAKE_desc over the
+/// columns before it); this does the same through the SELECT describe:
+/// `SELECT (<expr>) FROM (SELECT CAST(NULL AS <type>) AS "<col>", .. FROM
+/// RDB$DATABASE)`, each computed column typed joining the list for the ones
+/// after it. Its BLR is [fire_crab_dsql::compile_computed]'s (the engine's,
+/// byte for byte); its value is read through its source as every computed
+/// column's is. Only a trailing run: the columns before it are planned as
+/// they are, and the run is appended - the field positions the engine gives.
+fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let d = db.as_ref()?;
+    let s = sql.trim().trim_end_matches(';').trim();
+    let masked = mask_literals(&s.to_ascii_uppercase());
+    if find_word(&masked, "CREATE", 0) != Some(0) || find_word(&masked, "TABLE", 6).is_none() {
+        return None;
+    }
+    let open = s.find('(')?;
+    // the column list's close: the matching paren (text and names skipped)
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut close = None;
+    for (i, ch) in s[open..].char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let items = split_top_level_commas(&s[open + 1..close]);
+    let mut run = items.len();
+    while run > 0 && parse_computed_item(items[run - 1]).is_some() {
+        run -= 1;
+    }
+    if run == items.len() || run == 0 {
+        return None;
+    }
+    let late: Vec<(String, String)> = items[run..].iter().filter_map(|i| parse_computed_item(i)).collect();
+    let head = format!("{}({}){}", &s[..open], items[..run].join(","), &s[close + 1..]);
+    let (mut plan, descs) = plan_create_table(&head, Some(d))?;
+    let Plan::CreateTable { name: table_name, cols, .. } = &mut plan else { return None };
+    let table_name = table_name.clone();
+    // the stored columns as the describe sees them: the database's
+    // default set on a text column that named none
+    let mut typed = cols.clone();
+    let dflt = db_default_charset(&d.bytes(), d.page_size);
+    apply_db_charset(&mut typed, dflt);
+    // ... spelled even when it is NONE, so the describe sees a set
+    for c in typed.iter_mut() {
+        let texty = matches!(c.dtype, dtype::TEXT | dtype::VARYING) || (c.dtype == dtype::BLOB && c.sub_type == 1);
+        if texty && c.charset_id.is_none() && c.domain.is_none() {
+            c.charset_id = Some(dflt);
+        }
+    }
+    let mut nulls: Vec<String> = Vec::new();
+    for c in &typed {
+        let Some(ty) = coldef_type_sql(c) else {
+            if std::env::var("FC_SRV_TRACE").is_ok() {
+                eprintln!("[srv] late computed column: stored column {} not spelled", c.name);
+            }
+            return None;
+        };
+        nulls.push(format!("CAST(NULL AS {}) AS \"{}\"", ty, c.name.replace('"', "\"\"")));
+    }
+    let tr = |why: &str| {
+        if std::env::var("FC_SRV_TRACE").is_ok() {
+            eprintln!("[srv] late computed column: {}", why);
+        }
+    };
+    for (name, src) in late {
+        if cols.iter().any(|c| c.name == name) {
+            return None;
+        }
+        let probe = format!("SELECT {} FROM (SELECT {} FROM RDB$DATABASE) FC$CT", src, nulls.join(", "));
+        let mut params = Vec::new();
+        let Some(p) = plan_query_inner(&probe, db, &mut params) else { tr(&format!("{} not described: {}", name, probe)); return None };
+        if !params.is_empty() || matches!(p, Plan::Refused | Plan::RefusedEval(_)) {
+            tr(&format!("{} refused: {}", name, probe));
+            return None;
+        }
+        let out = output_cols_of(&p);
+        let [pc] = out.as_slice() else { tr(&format!("{}: {} output columns", name, out.len())); return None };
+        let Some(mut col) = projcol_to_coldef(pc, &name) else { tr(&format!("{}: sqltype {} has no column type", name, pc.sql_type)); return None };
+        // the columns typed so far, for a CASE / IIF over them to unify
+        let typed_cat: Vec<(String, Option<fire_crab_dsql::TypeSpec>)> = typed
+            .iter()
+            .map(|c| (c.name.clone(), dsql_type_spec_of_desc(&fire_crab_ods::ddl::column_descriptor(c))))
+            .collect();
+        fire_crab_dsql::set_catalog_typed(vec![(table_name.clone(), typed_cat)]);
+        let blr = fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), &table_name);
+        fire_crab_dsql::set_catalog(Vec::new());
+        let Some(blr) = blr else {
+            tr(&format!("{}: dsql does not compile {} over {} {:?}", name, src, table_name, typed.iter().map(|c| (c.name.clone(), c.dtype)).collect::<Vec<_>>()));
+            return None;
+        };
+        let Some(ty) = coldef_type_sql(&col) else { tr(&format!("{}: its type is not spelled", name)); return None };
+        nulls.push(format!("CAST(NULL AS {}) AS \"{}\"", ty, name.replace('"', "\"\"")));
+        typed.push(col.clone());
+        // a computed DECFLOAT stores precision 0 (an engine probe), not the
+        // 16 / 34 a stored one carries
+        let precision = if matches!(col.dtype, dtype::DEC64 | dtype::DEC128) {
+            col.precision = None;
+            Some(0)
+        } else {
+            col.precision.take()
+        };
+        col.computed = Some(fire_crab_ods::ddl::ComputedCol { source: src, blr, precision });
+        cols.push(col);
+    }
+    Some((plan, descs))
+}
+
 fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
@@ -37870,6 +38040,9 @@ fn projcol_to_coldef(c: &ProjCol, name: &str) -> Option<fire_crab_ods::ddl::Colu
         32754 => (29, dtype::TIMESTAMP_TZ, 12, None, None, 0),
         32764 => (23, dtype::BOOLEAN, 1, None, None, 0),
         520 => (261, dtype::BLOB, 8, None, None, c.sub_type as i16),
+        // DECFLOAT(16) / DECFLOAT(34): RDB$FIELD_TYPE 24 / 25
+        32760 => (24, dtype::DEC64, 8, None, Some(16), 0),
+        32762 => (25, dtype::DEC128, 16, None, Some(34), 0),
         _ => return None,
     };
     // a scaled exact kind is NUMERIC (sub_type 1) unless the describe says DECIMAL
@@ -131327,6 +131500,21 @@ fn parse_projection(proj: &str) -> Option<Proj> {
         // same either way
         let body_rw = rewrite_agg_filters(body.trim());
         let body = body_rw.as_deref().unwrap_or(body).trim();
+        // `(EMP_NO)` IS the column: the engine's parentheses are no node,
+        // and the item keeps the field's name and descriptor. Only a bare
+        // or qualified name is unwrapped - `(SELECT ..)` stays a subquery
+        let body = {
+            let mut b = body;
+            while b.starts_with('(') && matching_paren(b.as_bytes(), 0) == Some(b.len() - 1) {
+                b = b[1..b.len() - 1].trim();
+            }
+            let quoted = b.len() >= 2 && b.starts_with('"') && b.ends_with('"');
+            if b.len() < body.len() && (quoted || ident_ok(b) || is_qualified_col(b)) {
+                b
+            } else {
+                body
+            }
+        };
         // a quoted alias keeps its case; an unquoted one folds up, the
         // way every unquoted identifier does
         let alias_name = |a: &str| {
@@ -137434,6 +137622,7 @@ fn plan_recreate(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descript
     let create_sql = format!("CREATE {}", s["RECREATE".len()..].trim_start());
     let (create, descs) = plan_create_table_as(&create_sql, db)
         .or_else(|| plan_create_table(&create_sql, db.as_ref()))
+        .or_else(|| plan_create_table_late(&create_sql, db))
         .or_else(|| plan_create_view(&create_sql, db))
         .or_else(|| plan_create_procedure(&create_sql, db))
         .or_else(|| plan_create_exception(&create_sql))
@@ -157085,6 +157274,7 @@ fn after_auth(
                         .or_else(|| plan_recreate(&stmt_sql, &database))
                         .or_else(|| plan_create_table_as(&stmt_sql, &database))
                         .or_else(|| plan_create_table(&stmt_sql, database.as_ref()))
+                        .or_else(|| plan_create_table_late(&stmt_sql, &database))
                         .or_else(|| plan_create_trigger(&stmt_sql, &database))
                         .or_else(|| plan_alter_trigger(&stmt_sql, &database))
                         .or_else(|| plan_drop_trigger(&stmt_sql))

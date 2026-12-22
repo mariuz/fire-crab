@@ -5792,6 +5792,34 @@ impl<'a> P<'a> {
                 k @ (BranchDsc::Exact(..) | BranchDsc::Approx(_) | BranchDsc::DecFloat(_)) => Some(k),
                 _ => None,
             },
+            // SysFunction.cpp makeDblDecResult (areParamsDouble): an
+            // approximate argument makes the result DOUBLE; else a decfloat
+            // or INT128 one makes it DECFLOAT(34); else DOUBLE
+            Val::SysFn(name, args) if matches!(name.as_str(), "EXP" | "LN" | "LOG" | "LOG10" | "POWER" | "SQRT") => {
+                let mut dec = false;
+                for a in args {
+                    match self.case_branch_dsc(a)? {
+                        BranchDsc::Approx(_) => return Some(BranchDsc::Approx(true)),
+                        BranchDsc::DecFloat(_) | BranchDsc::Exact(26, _) => dec = true,
+                        BranchDsc::Exact(..) | BranchDsc::Skip => {}
+                        _ => return None,
+                    }
+                }
+                Some(if dec { BranchDsc::DecFloat(true) } else { BranchDsc::Approx(true) })
+            }
+            // makeDoubleResult: always DOUBLE
+            Val::SysFn(name, _)
+                if matches!(
+                    name.as_str(),
+                    "ACOS" | "ACOSH" | "ASIN" | "ASINH" | "ATAN" | "ATAN2" | "ATANH" | "COS" | "COSH" | "COT" | "SIN" | "SINH" | "TAN" | "TANH"
+                ) =>
+            {
+                Some(BranchDsc::Approx(true))
+            }
+            // makeShortResult: always SMALLINT
+            Val::SysFn(name, _) if matches!(name.as_str(), "SIGN" | "ASCII_VAL" | "COMPARE_DECFLOAT" | "TOTALORDER") => {
+                Some(BranchDsc::Exact(blr::SHORT, 0))
+            }
             Val::Field(..) | Val::TemporalLit(_) | Val::Cast(Dsc::Dec64 | Dsc::Dec128, _) => match self.union_branch_dsc(v)? {
                 BranchDsc::TimeTz | BranchDsc::TimestampTz => None,
                 k => Some(k),
@@ -21910,14 +21938,27 @@ pub fn compile_default_hex(sql: &str) -> Option<String> {
 /// (probed). The whole converted expression surface rides inside
 /// (arithmetic, functions, cast-wrapped CASE).
 pub fn compile_computed(sql: &str) -> Option<Vec<u8>> {
+    compile_computed_in(sql, "")
+}
+
+/// [compile_computed] over a NAMED table whose columns the caller has put
+/// in the typed catalog ([set_catalog_typed]): a CASE / IIF over its
+/// columns then carries the cast descriptor the engine unifies to, where
+/// the anonymous stream leaves those shapes refused. The BLR is the same
+/// bare fields at context 0.
+pub fn compile_computed_over(sql: &str, table: &str) -> Option<Vec<u8>> {
+    compile_computed_in(sql, table)
+}
+
+fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
     let toks = lex(sql.trim().trim_end_matches(';'))?;
     let mut p = P {
         t: &toks,
         i: 0,
-        // one anonymous stream: the table itself, context 0 - bare
-        // names bind to it, qualified names refuse
+        // one stream: the table itself, context 0 - bare names bind to
+        // it, qualified names refuse
         streams: vec![Stream {
-            name: String::new(),
+            name: table.to_string(),
             alias: None,
             derived: None,
             sub: false,
@@ -26427,3 +26468,40 @@ mod employee_sample_bodies {
     }
 }
 
+
+#[cfg(test)]
+mod computed_over_typed_table {
+    use super::*;
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{:02X}", x)).collect()
+    }
+
+    /// A computed column over its own table's typed columns: a CASE over a
+    /// DECFLOAT and the SysFunction result laws (SQRT DblDec, SIGN Short,
+    /// COS Double). Expected bytes: the engine's RDB$COMPUTED_BLR (2182).
+    #[test]
+    fn engine_bytes() {
+        let ts = |blr_type: u8, length: u16| Some(TypeSpec { blr_type, length, scale: 0, charset: None });
+        let int = ts(8, 4);
+        set_catalog_typed(vec![
+            ("C1".into(), vec![("ID".into(), int), ("N01".into(), ts(25, 16))]),
+            ("C5".into(), vec![("ID".into(), int), ("N16".into(), ts(24, 8))]),
+            ("C8".into(), vec![("ID".into(), int), ("N01".into(), ts(25, 16))]),
+            ("C10".into(), vec![("ID".into(), int), ("D".into(), ts(27, 8))]),
+        ]);
+        let cases = [
+            ("C1", "(iif(id <= 0, n01 * n01, sqrt(n01)))", "0583196934170002494415080000000000241700034E30311700034E3031BA0453515254011700034E30314C"),
+            ("C5", "(iif(id <= 0, n16, 1.5))", "05831869341700024944150800000000001700034E31361508FF0F0000004C"),
+            ("C8", "(sign(n01) * sqrt(n01))", "0524BA045349474E011700034E3031BA0453515254011700034E30314C"),
+            ("C10", "(iif(id <= 0, sign(d), cos(d)))", "05831B6934170002494415080000000000BA045349474E0117000144BA03434F5301170001444C"),
+        ];
+        for (table, src, want) in cases {
+            let got = compile_computed_over(&format!("COMPUTED BY {}", src), table).map(|b| hex(&b));
+            assert_eq!(got.as_deref(), Some(want), "{} {}", table, src);
+        }
+        set_catalog(Vec::new());
+        // the anonymous stream still refuses the CASE it cannot type
+        assert!(compile_computed("COMPUTED BY (iif(id <= 0, n01, n01))").is_none());
+    }
+}
