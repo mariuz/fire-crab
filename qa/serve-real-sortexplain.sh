@@ -8,7 +8,12 @@
 # temporal and boolean key type, text and DOUBLE data, FIRST / SKIP over
 # the sort. fc answered no explained plan for a sorted read.
 #
-# Not here: an expression or text key (not computed yet).
+# Text keys in an internal text type (NONE, OCTETS, ASCII, UTF8 default
+# collation) key their stored bytes, each VARYING key adding a length
+# slot; under FIRST the fields are refetched (a `Refetch` node, no data
+# in the record).
+#
+# Not here: an expression key or a collated (INTL) text key.
 #
 #   qa/serve-real-sortexplain.sh [port]
 
@@ -45,6 +50,27 @@ qs = ["select a from w order by a", "select a from w where b > 0 order by a", "s
       "select l from w order by l", "select m, a from w order by m", "select d from w order by a",
       "select j from w order by a", "select a from w order by a nulls last", "select a from nn order by a",
       "select a from w where a > 0 order by a", "select a + 1 from w order by a", "select first 1 a from w order by a", "select a, a from w order by a", "select a from w where d = 'x' order by a", "select skip 1 a, e from w order by f", "select a, l from w where l > 0 order by k, a"]
+for q in qs:
+    cur = con.cursor()
+    try:
+        ps = cur.prepare(q); print('Q', q); print(ps.detailed_plan); ps.free()
+    except Exception as e:
+        print('ERR', q, str(e).replace('\n', ' | '))
+con.close()
+import sys, os
+from firebird.driver import connect, create_database
+host, tag = sys.argv[1], sys.argv[2]
+path = f"{os.environ.get('FC_D', '/tmp/fbhandson')}/sortexplain_t_{tag}.fdb"
+try: os.remove(path)
+except OSError: pass
+db = f'{host}:{path}'
+c = create_database(db, user='SYSDBA', password='masterkey', charset='UTF8')
+c.execute_immediate("create table x (a int, s varchar(10) character set none, c char(3) character set none, u varchar(5) character set utf8, o varchar(4) character set octets, w varchar(6) character set win1252, z varchar(5) character set utf8 collate unicode, q char(2) character set ascii)"); c.commit()
+c.execute_immediate("insert into x (a, s) values (1, 'p')"); c.commit(); c.close()
+con = connect(db, user='SYSDBA', password='masterkey', charset='UTF8')
+qs = ["select s from x order by s", "select a from x order by s", "select c from x order by c", "select a, s from x order by c, s",
+      "select u from x order by u", "select o, a from x order by o", "select q from x order by q", "select s, u from x order by a",
+      "select a from x order by s desc, a", "select first 1 s from x where a > 0 order by s"]
 for q in qs:
     cur = con.cursor()
     try:

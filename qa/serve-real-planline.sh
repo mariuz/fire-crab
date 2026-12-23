@@ -119,8 +119,8 @@ same "delete from t;"
 # a Sort node carries the engine's record and key lengths (serve-real-
 # sortexplain covers the layout)
 same "select * from t order by id;"
-# unanswered: a text sort key, a compound index's matched segment count
-differs "select * from t where a = 10 order by b;"
+same "select * from t where a = 10 order by b;"
+# unanswered: a compound index's matched segment count in a bitmap
 differs "select * from t where b = 'x';"
 echo "ran $ran checks"
 exit $fail

@@ -66796,11 +66796,21 @@ fn eq_fids_of(filter: &Option<Predicate>) -> Vec<usize> {
 /// the stream's record number and transaction (8 bytes each) and its
 /// dbkey-valid byte, rounded up to 4.
 ///
-/// Answered for plain-field keys of a non-text, non-volatile type; an
-/// expression or text key, a computed column, a quoted identifier, or
+/// A VARYING key adds a 2-byte length slot after the rounded record.
+///
+/// Answered for plain-field keys of a non-volatile type (text in an
+/// internal text type); an expression key, a computed column, a quoted
+/// identifier, or
 /// data past the inline threshold (1000 bytes, where the engine REFETCHES)
 /// answers None.
-fn sort_record_lengths(db: &Database, table: &str, sql: &str, order_by: &[OrderKey]) -> Option<(u32, u32)> {
+thread_local! {
+    /// The statement OPTIMIZES FOR FIRST ROWS - its FIRST clause sets the
+    /// engine's `rse->firstRows` (par.cpp blr_first) - while its explained
+    /// plan is built ([sort_record_lengths]'s refetch).
+    static FAVOR_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sort_record_lengths(db: &Database, table: &str, sql: &str, order_by: &[OrderKey]) -> Option<(u32, u32, bool)> {
     let meta = db.relation_meta(table)?;
     let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
     if !computed_sources(db, table).is_empty() {
@@ -66824,13 +66834,22 @@ fn sort_record_lengths(db: &Database, table: &str, sql: &str, order_by: &[OrderK
     // the keys
     let mut end = 0u32;
     let mut first = true;
+    let mut varying_keys = 0u32;
     for k in order_by {
         if k.expr.is_some() {
             return None;
         }
         let d = descs.get(k.field)?;
-        if !matches!(d.dtype, 7 | 8 | 9 | 11 | 12 | 14 | 15 | 16 | 19 | 21 | 24) {
+        // a TEXT key keys its stored bytes, length word included, when its
+        // text type is internal (NONE, OCTETS, ASCII, UNICODE_FSS, UTF8 in
+        // their default collations: ttype <= 4); any other collation keys
+        // a computed, VOLATILE key, not laid out here
+        let text = matches!(d.dtype, 1 | 3) && (d.sub_type as u16) <= 4;
+        if !text && !matches!(d.dtype, 7 | 8 | 9 | 11 | 12 | 14 | 15 | 16 | 19 | 21 | 24) {
             return None;
+        }
+        if d.dtype == 3 {
+            varying_keys += 1;
         }
         let flag = if first { 0 } else { up4(end) };
         first = false;
@@ -66857,6 +66876,15 @@ fn sort_record_lengths(db: &Database, table: &str, sql: &str, order_by: &[OrderK
         .collect();
     fids.sort_unstable();
     fids.dedup();
+    // FIRST ROWS REFETCH: under FIRST the engine sorts keys and record
+    // numbers only, and fetches a table's fields again after the sort -
+    // a `Refetch` node over it (measured: `FIRST 1 S .. WHERE A > 0 ORDER
+    // BY S` drops A from the record); with no data field nothing is
+    // refetched and there is no node
+    let refetch = FAVOR_FIRST.with(|f| f.get()) && !fids.is_empty();
+    if refetch {
+        fids.clear();
+    }
     let mut total = 0u32;
     for f in &fids {
         total += descs.get(*f)?.length as u32;
@@ -66874,7 +66902,8 @@ fn sort_record_lengths(db: &Database, table: &str, sql: &str, order_by: &[OrderK
         len += d.length as u32;
     }
     len = up8(len) + 16 + 1;
-    Some((up4(len), key_len))
+    // each VARYING key's length slot follows the record, unrounded
+    Some((up4(len) + 2 * varying_keys, key_len, refetch))
 }
 
 fn explained_scan_kind(p: &IndexPick, eq_lead: &[usize]) -> Option<String> {
@@ -66913,7 +66942,11 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
     // this does not build, so it stays unanswered.
     if let Plan::Modified { inner, distinct: false, skip, take, .. } = plan {
         if matches!(inner.as_ref(), Plan::Project { .. }) {
+            // FIRST optimizes for first rows (not SKIP alone): a sort below
+            // refetches ([FAVOR_FIRST])
+            FAVOR_FIRST.with(|f| f.set(take.is_some()));
             let (legacy, explained) = legacy_plan_text_of(inner, db, sql);
+            FAVOR_FIRST.with(|f| f.set(false));
             // the explained plan gains its row-window nodes over the
             // read: `First N Records` over `Skip N Records` (measured)
             let mut nodes = Vec::new();
@@ -67042,8 +67075,8 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
         let explained = (|| -> Option<String> {
             // a sorted read carries its sort's record and key lengths
             let sort_node = if sorted {
-                let (rec, key) = sort_record_lengths(db, &tname, sql, order_by)?;
-                Some(format!("Sort (record length: {}, key length: {})", rec, key))
+                let (rec, key, refetch) = sort_record_lengths(db, &tname, sql, order_by)?;
+                Some((format!("Sort (record length: {}, key length: {})", rec, key), refetch))
             } else {
                 None
             };
@@ -67056,7 +67089,11 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
             let mut push = |lines: &mut Vec<String>, depth: usize, t: String| {
                 lines.push(format!("{}-> {}", "    ".repeat(depth), t));
             };
-            if let Some(s) = sort_node {
+            if let Some((s, refetch)) = sort_node {
+                if refetch {
+                    push(&mut lines, depth, "Refetch".into());
+                    depth += 1;
+                }
                 push(&mut lines, depth, s);
                 depth += 1;
             }
