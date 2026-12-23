@@ -570,6 +570,21 @@ fn fold_whitespace(sql: &str) -> String {
     out
 }
 
+thread_local! {
+    /// The statement being planned aggregates (`count(*)`, `GROUP BY`):
+    /// its FROM and WHERE are an inner rse whose conjuncts reach
+    /// `Optimizer::compile` a second time as parent conjuncts, and
+    /// `distributeEqualities` runs over them again (Optimizer.cpp:747,
+    /// :799). Its `augmentStack` dedupes a comparison only by node
+    /// identity or as a field equality (`fieldEqual`), never one against
+    /// a literal, so each pass copies every literal comparison onto each
+    /// other class member anew. Measured 2026-12-23 through
+    /// RDB$SQL.EXPLAIN's per-stream cardinality: in a class of N columns
+    /// each written comparison is N factors on every member under an
+    /// aggregate, one without.
+    static AGGREGATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Parse a single-table SELECT far enough to plan it, then CHOOSE.
 /// Everything outside the slice returns an error naming itself.
 pub fn plan_query(
@@ -593,6 +608,12 @@ pub fn plan_query(
     // NAVIGATES on a 6-row table whose bare ORDER BY sorts. A SKIP
     // without FIRST does not set it (probed: SKIP 2 still sorts).
     let favor_first = up["SELECT ".len()..].trim_start().starts_with("FIRST ");
+    {
+        let list = &up["SELECT ".len()..find_kw(&up, "FROM").unwrap_or(up.len())];
+        let agg = ["COUNT(", "SUM(", "MIN(", "MAX(", "AVG(", "LIST("].iter().any(|f| list.contains(f))
+            || find_kw(&up, "GROUP").is_some();
+        AGGREGATED.with(|a| a.set(agg));
+    }
     for word in [" JOIN ", " UNION ", "(SELECT", " EXISTS", ","] {
         // a comma in the FROM clause is a join too; the select list's
         // commas are cut away below before this test
@@ -1524,8 +1545,8 @@ fn plan_chain(
                 }
             }
             // the WHERE again, now with distributeEqualities' inferences over
-            // the classes: an inferred conjunct on an indexed column is an
-            // inversion this conversion does not cost
+            // the classes: a comparison on an indexed column - written or
+            // inferred - is that index's match, not a filter
             let (filters, inv) = match where_s {
                 None => (chain_filters.unwrap_or_default(), vec![Vec::new(); tables.len()]),
                 Some(w) => chain_filter_factors(w, &bare, &indexes, &classes)
@@ -1534,45 +1555,31 @@ fn plan_chain(
             // NOT YET: a unique WHERE equality beside a join index - it beats
             // the join index in makeInversion, leaving the stream unrelated
             for (s, list) in inv.iter().enumerate() {
-                let unique_eq = list.iter().any(|(c, k)| {
+                let Some((wcol, _, _)) = list.first() else { continue };
+                let class_col = |c: &str| classes.iter().flatten().any(|(t, x)| *t == s && x.eq_ignore_ascii_case(c));
+                // the stream's indexed join columns
+                let mut joined: Vec<String> = classes
+                    .iter()
+                    .flatten()
+                    .filter(|(t, c)| *t == s && indexes[s].iter().any(|ix| ix.columns.iter().any(|x| x.eq_ignore_ascii_case(c))))
+                    .map(|(_, c)| c.to_ascii_uppercase())
+                    .collect();
+                joined.sort();
+                joined.dedup();
+                if class_col(wcol) {
+                    // NOT YET: a WHERE match on one indexed join column beside
+                    // another indexed join column - two candidates that can
+                    // both depend on other streams
+                    if joined.len() > 1 {
+                        return Err("a WHERE match on a join column beside another indexed join column: makeInversion's choice unconverted".into());
+                    }
+                    continue;
+                }
+                let unique_eq = list.iter().any(|(c, k, _)| {
                     *k == 'e' && indexes[s].iter().any(|ix| ix.unique && ix.matches(c))
                 });
-                if unique_eq
-                    && classes.iter().flatten().any(|(t, c)| *t == s && indexes[s].iter().any(|ix| ix.columns.iter().any(|x| x.eq_ignore_ascii_case(c))))
-                {
+                if unique_eq && !joined.is_empty() {
                     return Err("a unique WHERE equality beside a join index: makeInversion's choice unconverted".into());
-                }
-            }
-            // NOT YET: a filter in a class that also holds an ON equality with
-            // no index on either side (measured 2026-12-23: 18 of 82 such
-            // statements wrong - the engine sizes the filtered stream far
-            // smaller than its conjuncts' selectivities give, cause not found)
-            if where_s.is_some() {
-                let indexed = |s: usize, c: &str| indexes[s].iter().any(|ix| ix.matches(c) && !ix.descending);
-                for cl in &classes {
-                    let filtered = cl.iter().any(|(s, c)| {
-                        where_s.is_some_and(|w| {
-                            split_kw(w, "AND").iter().any(|p| {
-                                let p = p.trim();
-                                p.split(|ch: char| ch.is_whitespace() || "=<>!".contains(ch)).next().and_then(|l| l.split_once('.')).is_some_and(|(q, col)| {
-                                    qual_of(q) == Some(*s) && col.trim().trim_matches('"').eq_ignore_ascii_case(c)
-                                })
-                            })
-                        })
-                    });
-                    if !filtered {
-                        continue;
-                    }
-                    for on in &ons {
-                        let Some((a, b)) = on.split_once('=') else { continue };
-                        let (Some((aq, ac)), Some((bq, bc))) = (a.trim().split_once('.'), b.trim().split_once('.')) else { continue };
-                        let (Some(ai), Some(bi)) = (qual_of(aq), qual_of(bq)) else { continue };
-                        let (ac, bc) = (ac.trim().trim_matches('"'), bc.trim().trim_matches('"'));
-                        let inclass = cl.iter().any(|(s, c)| *s == ai && c.eq_ignore_ascii_case(ac));
-                        if inclass && !indexed(ai, ac) && !indexed(bi, bc) {
-                            return Err("a WHERE filter in a class joined without an index: cost-based ordering unconverted".into());
-                        }
-                    }
                 }
             }
             // NOT YET: a sort key whose equality class holds an indexed
@@ -2104,12 +2111,12 @@ fn chain_filter_factors(
     bare: &[String],
     indexes: &[Vec<IndexInfo>],
     classes: &[Vec<(usize, String)>],
-) -> Option<(Vec<Vec<f64>>, Vec<Vec<(String, char)>>)> {
+) -> Option<(Vec<Vec<f64>>, Vec<Vec<(String, char, usize)>>)> {
     let mut out = vec![Vec::new(); bare.len()];
     // a WRITTEN conjunct on an indexed column, outside every equality
     // class: an index match for that stream's inversion - 'e' equality,
     // 'l' a lower bound, 'u' an upper bound
-    let mut inv: Vec<Vec<(String, char)>> = vec![Vec::new(); bare.len()];
+    let mut inv: Vec<Vec<(String, char, usize)>> = vec![Vec::new(); bare.len()];
     let mut seen: Vec<(usize, String, String)> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
     let mut pending: Option<String> = None;
@@ -2194,16 +2201,16 @@ fn chain_filter_factors(
                 }
             }
         }
-        for (k, (t, c)) in targets.into_iter().enumerate() {
-            // a written conjunct always counts, a repeat included; an
-            // inferred one is not added when the stack already holds it
-            if k > 0 && seen.iter().any(|(x, y, z)| *x == t && *y == c && *z == tail) {
-                continue;
-            }
+        // every member of the class takes the comparison - written or
+        // inferred, never deduplicated against a literal - once per
+        // distributeEqualities pass over it: twice-distributed under an
+        // aggregate, a class of N gives each member N copies
+        let copies = if AGGREGATED.with(|a| a.get()) { targets.len() } else { 1 };
+        for (t, c) in targets.into_iter() {
+            let again = seen.iter().any(|(x, y, z)| *x == t && *y == c && *z == tail);
             seen.push((t, c.clone(), tail.clone()));
             // an indexed column is an inversion candidate, not a filter
             if indexes[t].iter().any(|ix| ix.columns.iter().any(|x| x.eq_ignore_ascii_case(&c))) {
-                let in_class = classes.iter().any(|cl| cl.iter().any(|(u, x)| *u == t && x.eq_ignore_ascii_case(&c)));
                 let single = indexes[t].iter().all(|ix| {
                     !ix.columns.iter().any(|x| x.eq_ignore_ascii_case(&c)) || ix.columns.len() == 1
                 });
@@ -2216,24 +2223,34 @@ fn chain_filter_factors(
                 } else {
                     return None;
                 };
-                if k > 0 || in_class || !single {
+                // written or carried by distributeEqualities, a comparison on
+                // a single-column index is one of that index's matches: on a
+                // join column, beside the join's own equalities on it
+                if !single {
                     return None;
                 }
-                inv[t].push((c.clone(), kind));
+                // one entry per comparison, holding its copies: each copy
+                // is one more of the segment's matches
+                match inv[t].iter_mut().rev().find(|e| again && e.0 == c && e.1 == kind) {
+                    Some(e) => e.2 += copies,
+                    None => inv[t].push((c.clone(), kind, copies)),
+                }
                 continue;
             }
-            out[t].push(factor);
+            for _ in 0..copies {
+                out[t].push(factor);
+            }
         }
         }
     }
     // one inversion per stream, on one column: one equality, or at most
     // one bound of each side (two make a between scan)
     for list in &inv {
-        let Some((c0, _)) = list.first() else { continue };
-        if list.iter().any(|(c, _)| c != c0) {
+        let Some((c0, _, _)) = list.first() else { continue };
+        if list.iter().any(|(c, _, _)| c != c0) {
             return None;
         }
-        let [e, l, u] = ['e', 'l', 'u'].map(|k| list.iter().filter(|(_, x)| *x == k).count());
+        let [e, l, u] = ['e', 'l', 'u'].map(|k| list.iter().filter(|(_, x, _)| *x == k).count());
         if (e > 0 && (l + u > 0 || e > 1)) || l > 1 || u > 1 {
             return None;
         }
@@ -2251,7 +2268,7 @@ fn plan_chain_costed(
     ons: &[String],
     qual_of: &dyn Fn(&str) -> Option<usize>,
     filters: &[Vec<f64>],
-    inv: &[Vec<(String, char)>],
+    inv: &[Vec<(String, char, usize)>],
 ) -> Result<Plan, String> {
     const MINIMUM_CARDINALITY: f64 = 1.0;
     const REDUCE_SELECTIVITY_FACTOR_EQUALITY: f64 = 0.001;
@@ -2293,16 +2310,16 @@ fn plan_chain_costed(
         .iter()
         .enumerate()
         .map(|(s, list)| {
-            let (c, _) = list.first()?;
+            let (c, _, _) = list.first()?;
             let ix = indexes[s].iter().filter(|x| x.matches(c) && !x.descending).min_by_key(|x| x.id)?.clone();
-            let kind = if list.iter().any(|(_, k)| *k == 'e') {
+            let kind = if list.iter().any(|(_, k, _)| *k == 'e') {
                 'e'
             } else if list.len() == 2 {
                 'b'
             } else {
                 list[0].1
             };
-            Some((ix, kind, list.len()))
+            Some((ix, kind, list.iter().map(|e| e.2).sum()))
         })
         .collect();
     let cand = |s: usize, active: &[usize]| -> Cand {
@@ -2381,7 +2398,12 @@ fn plan_chain_costed(
                 let mut mc = matches_of(&ix);
                 let mut fs = filters[s].clone();
                 let mut access = None;
-                if let Some((fix, kind, matched)) = &inv_of[s] {
+                if let Some((_, _, matched)) = inv_of[s].as_ref().filter(|(fix, _, _)| fix.name == ix.name) {
+                    // the same index: the WHERE comparisons are more matches
+                    // of its segment, whose scan the join's equality sets
+                    // (matchBoolean: an equality wins the scan type)
+                    mc += matched;
+                } else if let Some((fix, kind, matched)) = &inv_of[s] {
                     let seg = seg_sel(s, fix, *kind == 'e');
                     let fsel = match kind {
                         'e' => seg,
@@ -2531,6 +2553,7 @@ fn plan_chain_costed(
                     if !path.is_empty() && !avoid_hash {
                         let hash_card = base(s).sel * card[s];
                         let hash_cost = base_cost(s) + hash_card * (MEMCOPY + HASHING) + cardn * (HASHING + current * MEMCOPY);
+                        if trace { eprintln!("    s {} loop {:.4} (c.cost {:.4} sel {:.4}) hash {:.4} base cost {:.4} sel {:.4} card {:.3}", s, loop_cost, c.cost, c.sel, hash_cost, base_cost(s), base(s).sel, card[s]); }
                         if hash_cost <= loop_cost && c.index.is_some() {
                             pos_cost = hash_cost;
                             hashed = true;
@@ -2538,7 +2561,7 @@ fn plan_chain_costed(
                     }
                     let new_cost = cost + pos_cost;
                     if trace {
-                        eprintln!("  start {} pos {} stream {} cost {:.4} hashed {} card {:.4}", start, path.len(), s, cost + pos_cost, hashed, cardn * current);
+                        eprintln!("  start {} pos {} stream {} cost {:.4} hashed {} card {:.4} (c.sel {:.4} c.cost {:.4} current {:.4})", start, path.len(), s, cost + pos_cost, hashed, cardn * current, c.sel, c.cost, current);
                     }
                     let new_card = cardn * current;
                     path.push((s, hashed));

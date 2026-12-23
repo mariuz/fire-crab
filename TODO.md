@@ -235,17 +235,19 @@ tests that met one:
       WHERE index (two 500-statement corpora over two-index tables: 1000 of 1000). That work also fixed
       the cardinality estimate (record headers of 13 and 22 bytes, not 16 and 20: RDB$SQL.EXPLAIN's
       CARDINALITY is the check) and the guess for an index with no statistics (0.1; a unique match
-      min(1/card, 0.1)). Not yet: a unique WHERE equality beside a join index (it beats the join
-      index and leaves the stream unrelated), a filter on a join column, or in an equality
-      class joined without an index (measured: 18 of 82 wrong - the engine sizes such a filtered stream
-      far smaller than its conjuncts give, cause not found), an ORDER BY that can navigate, an ON of
-      several equalities,
+      min(1/card, 0.1)). Since 2026-12-23 a filter on a join column (an index match there) and
+      a filter in a class joined without an index are in: under an aggregate the engine distributes
+      the conjuncts twice and never deduplicates a comparison with a literal, so in a class of N
+      columns each comparison counts N times on every member (13 corpora: 1,533 declined now
+      answered, none wrong). Not yet: a unique WHERE equality beside a join index (it beats the join
+      index and leaves the stream unrelated), a WHERE match on a join column of a stream with two
+      indexed join columns, an ORDER BY that can navigate, an ON of several equalities,
       A TWO-table inner join with a WHERE tries the costed search first and keeps the older band/probe
       path when it declines; the older path ANSWERS WRONG on what reaches it (measured 2026-12-23 over
       400 generated filtered joins: older path alone 275 right, 63 wrong; now 328 right, 37 wrong, 35
       refused). The costed search alone: 156 right, 1 wrong (two bounds on one column, a near tie: 13.26
-      hash against 13.7 loop where the engine loops). Left: the 36 the older path still gets wrong
-      (filters on an indexed column or an index-less join class).
+      hash against 13.7 loop where the engine loops). Since the comparison copies are counted the
+      costed search answers all 400 as the engine does.
       a compound index among the joined tables (measured: one wrong in 140 with them costed - its
       relationship cost differs by under 0.2%, cause not found), views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;

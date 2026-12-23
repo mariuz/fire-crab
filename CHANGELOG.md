@@ -86,6 +86,31 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — filters on join columns, a filter's copies over its class (`crates/opt`)
+
+- A WHERE comparison on a JOIN column - written, or carried there by
+  distributeEqualities from another column of its class - is now planned:
+  on an indexed join column it is one more match of the join index's
+  segment (Retrieval::matchBoolean), not a filter. Declined: such a
+  match on a stream with more than one indexed join column.
+- The engine counts a comparison against a literal more than once. Under
+  an aggregate (`count(*)`, `GROUP BY`) the statement's conjuncts reach
+  Optimizer::compile twice - once more as the inner rse's parent
+  conjuncts - and distributeEqualities copies each onto every other column
+  of its class in both passes; its augmentStack drops a duplicate only by
+  node identity or as a field equality, never one against a literal. In a
+  class of N columns each comparison is N factors in every member's
+  selectivity and N matches of its index; without an aggregate, one.
+  Measured through RDB$SQL.EXPLAIN's per-stream cardinality (classes of 2,
+  3 and 4 columns, equalities and ranges, one comparison or two).
+- That was the cause, "not found" until now, of the filtered streams the
+  engine sizes far smaller than their conjuncts give: the decline of a
+  filter in a class joined without an index is gone.
+- Over the generated corpora: 1,533 statements fcopt declined now answered
+  as the engine plans them and none wrong, and 87 it planned wrong now
+  right - the 400 two-table filtered joins 400 of 400 (36 wrong before).
+  `qa/join-order.sh` takes 120 more statements (626).
+
 ## v0.5.40 — 2026-12-23
 
 A WHERE index beside a join index is ANDed to it as the engine does, and
