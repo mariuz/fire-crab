@@ -42,7 +42,8 @@ v0.5.28 (2026-12-22) declared-type computed columns; gh_7810,
 v0.5.29 (2026-12-22) computed columns through joins, views, indexes and ALTER,
 v0.5.30 (2026-12-22) expression indexes find rows,
 v0.5.31 (2026-12-22) conditions as computed columns, INT128 expression indexes,
-v0.5.32 (2026-12-23) index plans for aliases, text ranges and DESC compound indexes. The full per-increment record is the git
+v0.5.32 (2026-12-23) index plans for aliases, text ranges and DESC compound indexes,
+v0.5.33 (2026-12-23) DATE/TIME/TIMESTAMP indexes and their ORDER, read counters. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -77,6 +78,13 @@ More queries read an index as the engine does, CREATE INDEX waits for
 a table's unfinished writers, and an index expression that fails names itself. The full sweep: 650 gates, 30,966 checks the same as the engine. The sweep's one new result, the concurrency gate's writer-wait check failing on the
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
+
+## v0.5.33 — 2026-12-23
+
+DATE, TIME and TIMESTAMP indexes bound and order a retrieval as the
+engine's do, and the per-relation read counters answer. The full sweep: 653 gates, 31,010 checks the same as the engine. The sweep's one new result, the concurrency gate's writer-wait check failing on the
+engine and fc alike under the full load, passed twice when the gate ran alone.
+The upstream suite: 1223 of 2893.
 
 ## 2026-12-23 — DATE/TIME/TIMESTAMP indexes and their ORDER; per-relation read counters (`crates/wire`, `crates/exe`, `crates/ods`)
 

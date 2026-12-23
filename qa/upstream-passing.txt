@@ -163,6 +163,7 @@ tests.bugs.core_2026_test::test_1
 tests.bugs.core_2038_test::test_1
 tests.bugs.core_2044_test::test_1
 tests.bugs.core_2051_test::test_1
+tests.bugs.core_2073_test::test_1
 tests.bugs.core_2098_test::test_1
 tests.bugs.core_2101_test::test_2
 tests.bugs.core_2115_test::test_1
@@ -612,6 +613,7 @@ tests.bugs.core_6534_test::test_1
 tests.bugs.core_6987_test::test_1
 tests.bugs.gh_0731_test::test_1
 tests.bugs.gh_2292_test::test_1
+tests.bugs.gh_3106_test::test_1
 tests.bugs.gh_3886_test::test_1
 tests.bugs.gh_4723_all_nulls_test::test_1
 tests.bugs.gh_4723_incompressible_test::test_1
@@ -772,6 +774,7 @@ tests.functional.arno.indices.test_lower_bound_asc_02_segments_01::test_1
 tests.functional.arno.indices.test_lower_bound_desc_02_segments_01::test_1
 tests.functional.arno.indices.test_starting_with_01::test_1
 tests.functional.arno.indices.test_starting_with_02::test_1
+tests.functional.arno.indices.test_timestamps_01::test_1
 tests.functional.arno.indices.test_upper_bound_asc_01_segments_01::test_1
 tests.functional.arno.indices.test_upper_bound_asc_01_segments_02::test_1
 tests.functional.arno.indices.test_upper_bound_asc_01_segments_03::test_1
@@ -780,6 +783,8 @@ tests.functional.arno.indices.test_upper_bound_asc_02_segments_01::test_1
 tests.functional.arno.indices.test_upper_bound_desc_01_segments_01::test_1
 tests.functional.arno.indices.test_upper_bound_desc_01_segments_02::test_1
 tests.functional.arno.indices.test_upper_bound_desc_02_segments_01::test_1
+tests.functional.arno.indices.test_upper_lower_bounds_01::test_1
+tests.functional.arno.indices.test_upper_lower_bounds_02::test_1
 tests.functional.arno.optimizer.test_opt_avoid_index_usage::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_01::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_02::test_1
