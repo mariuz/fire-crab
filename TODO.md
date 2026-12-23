@@ -224,7 +224,10 @@ tests that met one:
       WHERE or ORDER BY (`qa/serve-real-joinplan.sh`): nested-loop, two-table outer and two-table HASH,
       explained too. Populated chains of three or more streams follow the engine's costed join order
       (2026-12-23, `qa/join-order.sh`: findJoinOrder, formRiver, generateEquiJoin; 1,000 generated
-      statements, none wrong). Not yet: a chain with a WHERE or an ORDER BY, an ON of several equalities,
+      statements, none wrong), and since 2026-12-23 with a WHERE of unindexed filters (900 generated, 217
+      answered, none wrong). Not yet: a WHERE filter on an indexed column (an inversion) or in an equality
+      class joined without an index (measured: 18 of 82 wrong - the engine sizes such a filtered stream
+      far smaller than its conjuncts give, cause not found), an ORDER BY, an ON of several equalities,
       a compound index among the joined tables (measured: one wrong in 140 with them costed - its
       relationship cost differs by under 0.2%, cause not found), views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;

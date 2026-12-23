@@ -83,6 +83,20 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — join order for chains with a WHERE (`crates/opt`)
+
+- **A WHERE of filters in a costed chain**: a chain of three or more
+  streams with a WHERE of one stream's unindexed columns compared with
+  literals is planned as the engine plans it. Each filter scales its
+  stream's retrieval cost and cardinality (Retrieval::getInversion's
+  applyFilters, the backoff starting past every conjunct the index
+  matches), is copied onto each column its equalities make equal
+  (distributeEqualities), and a BETWEEN counts as the `>=` and `<=` the
+  optimizer splits it into. A filter on an indexed column, or in an
+  equality class joined without an index, keeps the refusal.
+- Measured over 900 generated statements: 217 answered, every one the
+  engine's plan. `battery-join-order` carries 100 of them (300 in all).
+
 ## v0.5.37 — 2026-12-23
 
 Populated joins of three or more tables follow the engine's costed
