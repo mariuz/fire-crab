@@ -66802,7 +66802,9 @@ fn explained_scan_kind(p: &IndexPick, eq_lead: &[usize]) -> Option<String> {
         (Some((l, true)), Some((h, true))) if l == h => {
             if p.op.unique { "Unique Scan".to_string() } else { "Range Scan (full match)".to_string() }
         }
-        _ if p.op.descending => return None,
+        // a DESCENDING index's bounds are KEY-space bounds, which is how
+        // the engine names them too (measured: `V < 5` over a descending
+        // index is `Range Scan (lower bound: 1/1)`)
         (Some(_), Some(_)) => "Range Scan (lower bound: 1/1, upper bound: 1/1)".to_string(),
         (Some(_), None) => "Range Scan (lower bound: 1/1)".to_string(),
         (None, Some(_)) => "Range Scan (upper bound: 1/1)".to_string(),
