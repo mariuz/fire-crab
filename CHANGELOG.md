@@ -80,6 +80,37 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — MIN / MAX over a join by navigation; aggregate plans weighed like the engine's; explained plans for aggregates and compound indexes (`crates/wire`, `crates/opt`, `crates/exe`, `crates/ods`)
+
+- **MIN / MAX over a join reads a record of each side** (core_4798).
+  With no GROUP BY, every join INNER and every aggregate MIN of one
+  driver column (or every one MAX), the driver's index is walked in its
+  order and the first record the join and the WHERE keep answers - the
+  engine's `T1 ORDER .., T2 INDEX ..`. A three-way self-join over 100,000
+  rows of 123 values (~6.6e10 joined rows) killed the server; it answers
+  in seconds. An INNER join step pairs each record its index band
+  fetches as it reads it, so a FIRST or this walk stops the inner side
+  too; a one-group MIN / MAX that cannot navigate streams, keeping only
+  its winners; the BLR route refuses a join past 2,000,000 bindings, and
+  a declined BLR attempt's reads are no longer counted. New `joinminmax`
+  gate; `tablestats` gains the self-join's counts.
+- **Aggregate plans the engine weighs by the data**. A lone MIN / MAX is
+  a first-rows sort on its argument and a GROUP BY a sort on its keys
+  (AggregateSourceNode::compile), so their plan lines are opt's answer
+  for `SELECT FIRST 1 <arg> .. ORDER BY <arg>` and `SELECT <keys> ..
+  ORDER BY <keys>`: `ORDER T_ID INDEX (T_G)`, `ORDER T_G INDEX (T_ID)`,
+  a bounded walk of a descending index, a unique lookup that does not
+  navigate. In opt, a conjunct the navigation index matches rides it
+  (`.. WHERE ID < 50 ORDER BY ID DESC` is `ORDER T_ID_D` alone).
+- **Explained plans** for an aggregate over an index walk (`Aggregate`
+  over the walk, a HAVING's `Filter` above), aliased tables included,
+  and for a bitmap retrieval through a compound index (`Unique Scan`,
+  `full match`, `partial match: k/n`). Between two indexes that bound a
+  retrieval the engine's tie-break decides: a unique full match, then
+  more matched segments, then fewer left unmatched (`WHERE F1 = 5` takes
+  I_F1, not the (F1, F2, F3) index). `aggplan` gains 38 cases; the arno
+  optimizer and indices tests go from 37 to 44 of 106.
+
 ## v0.5.34 — 2026-12-23
 
 An ORDER BY walks an index exactly when the engine's does, and the
