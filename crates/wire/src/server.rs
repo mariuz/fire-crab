@@ -55085,13 +55085,21 @@ fn navigates(
     let text = matches!(*itype, fire_crab_ods::btw::IDX_STRING | fire_crab_ods::btw::IDX_METADATA)
         || fire_crab_ods::btw::intl_binary_charset(*itype).is_some();
     if !text {
-        if !matches!(
+        // a DATE, TIME or TIMESTAMP key is rebuilt exactly - the write
+        // path keys these columns already (test_timestamps_01)
+        let temporal = matches!(
             *itype,
-            fire_crab_ods::btw::IDX_NUMERIC | fire_crab_ods::btw::IDX_NUMERIC2
-        ) {
+            fire_crab_ods::btw::IDX_SQL_DATE | fire_crab_ods::btw::IDX_SQL_TIME | fire_crab_ods::btw::IDX_TIMESTAMP
+        );
+        if !temporal
+            && !matches!(
+                *itype,
+                fire_crab_ods::btw::IDX_NUMERIC | fire_crab_ods::btw::IDX_NUMERIC2
+            )
+        {
             return false;
         }
-        if descs.get(*seg).is_none_or(|d| d.scale != 0) {
+        if !temporal && descs.get(*seg).is_none_or(|d| d.scale != 0) {
             return false;
         }
     }
@@ -55364,9 +55372,22 @@ fn choose_index_inner(
             Err(_) => false,
         }
     });
+    // an expression or temporal pick, which navigates when it is a plain
+    // temporal key and the ORDER BY is its column: the engine's one
+    // `ORDER` access (test_timestamps_01)
+    let expr_pick = |nav_order: &[OrderKey]| {
+        pick_expr_index(db, rel, descs, filter).map(|mut p| {
+            if p.op.eval.is_none() && navigates(db, table, descs, &p.op, nav_order) {
+                p.navigate = true;
+            }
+            IndexAccess::one(p)
+        })
+    };
     if !approved {
         // no plain index serves the statement: an EXPRESSION index may
-        return pick_expr_index(db, rel, descs, filter).map(IndexAccess::one);
+        // (opt does not read a literal written on the LEFT)
+        let one_branch = filter.as_ref().is_none_or(|p| p.groups.len() == 1);
+        return expr_pick(if one_branch { order_by } else { &[] });
     }
 
     let empty: Vec<Vec<Term>> = vec![Vec::new()];
@@ -55383,7 +55404,7 @@ fn choose_index_inner(
             Some(p) => picks.push(p),
             // a one-branch WHERE no number or text key serves may still
             // be served by an expression or temporal key
-            None if branches.len() == 1 => return pick_expr_index(db, rel, descs, filter).map(IndexAccess::one),
+            None if branches.len() == 1 => return expr_pick(nav_order),
             None => return None,
         }
     }
@@ -55685,6 +55706,20 @@ fn pick_for_terms(
         // place, so it scans rather than keying a wrong band.
         let text = matches!(*itype, btw::IDX_STRING | btw::IDX_METADATA)
             || btw::intl_binary_charset(*itype).is_some();
+        // A DATE, TIME or TIMESTAMP key with NOTHING to bound: the walk
+        // only delivers the ORDER BY (`SELECT FIRST 2 .. ORDER BY D`). A
+        // bounded temporal walk is [pick_expr_index]'s, which the caller
+        // falls back to - so only the term-less case is taken here, where
+        // an unbounded pick cannot shadow it.
+        if terms.is_empty()
+            && !compound
+            && matches!(*itype, btw::IDX_SQL_DATE | btw::IDX_SQL_TIME | btw::IDX_TIMESTAMP)
+            && op.eval.is_none()
+            && navigates(db, table, descs, op, order_by)
+        {
+            best_nav.get_or_insert(IndexPick { op: op.clone(), lo: None, hi: None, navigate: true });
+            continue;
+        }
         if !text && !matches!(*itype, btw::IDX_NUMERIC | btw::IDX_NUMERIC2 | btw::IDX_BCD) {
             continue;
         }
@@ -66670,8 +66705,8 @@ fn find_depth0_for_update(up: &str) -> Option<usize> {
 /// read; an aliased table is its alias alone (`"C" NATURAL`), a system
 /// table is under `"SYSTEM"`. Everything else - joins, aggregates,
 /// DISTINCT, views, derived tables, DML, a parameterised filter whose
-/// band is only chosen at execute, an ordered walk that is also bounded
-/// - answers the empty string, as every statement did before.
+/// band is only chosen at execute - answers the empty string, as every
+/// statement did before. An ordered walk that is also bounded is `ORDER`.
 ///
 /// THE EXPLAINED PLAN (`isc_info_sql_explain_plan`, `SET EXPLAIN ON`, the
 /// driver's `.detailed_plan`) comes out of the same reading, for the
@@ -66694,6 +66729,15 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, S
 }
 
 fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, String) {
+    // FIRST / SKIP over one table's retrieval reads the same way - the
+    // legacy line is the read's (test_timestamps_01's `FIRST n .. ORDER
+    // BY` navigates). The explained plan has a `First N Records` node
+    // this does not build, so it stays unanswered.
+    if let Plan::Modified { inner, distinct: false, .. } = plan {
+        if matches!(inner.as_ref(), Plan::Project { .. }) {
+            return (legacy_plan_text_of(inner, db, sql).0, String::new());
+        }
+    }
     (|| -> Option<(String, String)> {
         let db = db.as_ref()?;
         let no_order: Vec<OrderKey> = Vec::new();
@@ -66776,13 +66820,10 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
         };
         let (access, sorted) = match index {
             None => ("NATURAL".to_string(), !order_by.is_empty()),
-            Some(acc) if acc.navigate() => {
-                let p = &acc.picks[0];
-                if p.lo.is_some() || p.hi.is_some() {
-                    return None;
-                }
-                (format!("ORDER {}", ix(p.op.id)?), false)
-            }
+            // a BOUNDED walk in index order is the same one access - the
+            // engine prints `ORDER` alone since CORE-1550, the index never
+            // in both the ORDER and the INDEX part
+            Some(acc) if acc.navigate() => (format!("ORDER {}", ix(acc.picks[0].op.id)?), false),
             Some(acc) => {
                 let names: Option<Vec<String>> = acc.picks.iter().map(|p| ix(p.op.id)).collect();
                 (format!("INDEX ({})", names?.join(", ")), !order_by.is_empty())

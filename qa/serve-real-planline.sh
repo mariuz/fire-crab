@@ -98,7 +98,7 @@ differs "select * from t where a > 5 order by a;"    # the ordered walk, bounded
 differs "select id, a + 1 from t where c is null;"   # IS NULL through an index
 differs "select * from t where a is null;"
 differs "select * from t where a in (10, 20);"       # an IN list as bands
-differs "select first 2 * from t order by id desc;"  # nothing described
+same "select first 2 * from t order by id desc;"
 
 # THE EXPLAINED PLAN (isc_info_sql_explain_plan), for the part of it that
 # has no sort node: the tree is the engine's, line for line
