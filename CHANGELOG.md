@@ -82,6 +82,24 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — the engine's costed join order for populated chains; cardinality from the engine's page count (`crates/opt`, `crates/ods`)
+
+- **Join order for populated chains**: a chain of three or more streams
+  joined by plain equalities, with no WHERE and no ORDER BY, is planned
+  as the engine plans it instead of refused once a table holds rows -
+  InnerJoin's calculateStreamInfo, findJoinOrder / findBestOrder and
+  estimateCost, formRiver's HASH onto a loop, and generateEquiJoin's
+  hashing of the remaining rivers, quirks included (its class rows
+  compare with the first row only; conjuncts walked from the last ON).
+  An ON of several equalities and a compound index keep the probed path.
+- **Cardinality counts pages as DPM_data_pages does**: a slot whose page
+  is empty (allocated with its extent) or secondary is not counted. Every
+  allocated page was: 16 for 1500 rows where the engine counts 12.
+- Measured over 1,000 generated chains and stars of three to five
+  streams: every answered plan the engine's, none wrong. New gate
+  `battery-join-order` (200 of them). test_opt_inner_join_02, _03 and
+  _10 pass.
+
 ## v0.5.36 — 2026-12-23
 
 Joins answer plan lines and explained plans as the engine prints
