@@ -56043,12 +56043,29 @@ fn pick_for_terms(
         // index you get both, which is the case worth having - and it
         // is opt's rule too (it navigates only when the ORDER BY's
         // index IS the predicate's).
+        //
+        // Between two indexes that BOUND it, the engine's betterInversion
+        // (Retrieval.cpp:767-850) at similar cost: a unique full equal
+        // match first, then MORE matched segments, then FEWER segments
+        // left unmatched - `WHERE F1 = 5` takes I_F1, not the (F1, F2,
+        // F3) index that matches it too (measured) - else the earlier.
         match (bounded, nav) {
             (true, true) => return Some(pick),
-            (true, false) => best_bounded.get_or_insert(pick),
+            (true, false) => {
+                let rank = |p: &IndexPick| {
+                    let lead = p.op.segs.iter().take_while(|(f, ..)| eq_fids.contains(f)).count();
+                    let matched = lead.max(1);
+                    (p.op.unique && lead == p.op.segs.len(), matched, std::cmp::Reverse(p.op.segs.len() - matched))
+                };
+                if best_bounded.as_ref().is_none_or(|b| rank(&pick) > rank(b)) {
+                    best_bounded = Some(pick);
+                }
+            }
             // (false, false) was skipped above
-            _ => best_nav.get_or_insert(pick),
-        };
+            _ => {
+                best_nav.get_or_insert(pick);
+            }
+        }
     }
     if let Some(p) = best_bounded.or(best_nav) {
         return Some(p);
@@ -66979,11 +66996,14 @@ fn explained_scan_kind(p: &IndexPick, eq_lead: &[usize]) -> Option<String> {
     }
     if n > 1 {
         let k = p.op.segs.iter().take_while(|(f, ..)| eq_lead.contains(f)).count();
+        // every segment fixed by an equality is the full match whatever
+        // shape the band's bounds take (a prefix band's are the key and
+        // its successor)
         return match (&p.lo, &p.hi) {
-            (Some(_), Some(_)) if k > 0 && k < n => Some(format!("Range Scan (partial match: {}/{})", k, n)),
-            (Some((l, true)), Some((h, true))) if k == n && l == h => {
+            (Some(_), Some(_)) if k == n => {
                 Some(if p.op.unique { "Unique Scan".to_string() } else { "Range Scan (full match)".to_string() })
             }
+            (Some(_), Some(_)) if k > 0 => Some(format!("Range Scan (partial match: {}/{})", k, n)),
             _ => None,
         };
     }
@@ -67183,8 +67203,16 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
                         .picks
                         .iter()
                         .map(|p| {
+                            // a COMPOUND index's band: `Unique Scan` /
+                            // `Range Scan (full match)` when every segment
+                            // is fixed, `(partial match: k/n)` for the
+                            // leading k ([explained_scan_kind])
                             if p.op.segs.len() != 1 {
-                                return None;
+                                if p.lo.is_none() && p.hi.is_none() {
+                                    return None;
+                                }
+                                let kind = explained_scan_kind(p, &eq_lead)?;
+                                return Some(format!("Index {} {}", ix(p.op.id)?, kind));
                             }
                             let kind = match (&p.lo, &p.hi) {
                                 (Some((l, true)), Some((h, true))) if l == h => {
@@ -67249,6 +67277,113 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
 /// level deeper); the other two walk an index, `Table .. Access By ID` over
 /// `Index .. Full Scan`, and are left unanswered with their legacy line.
 fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> {
+    let (legacy, explained) = aggregate_plan_text_line(db, sql)?;
+    if !explained.is_empty() {
+        return Some((legacy, explained));
+    }
+    let explained = aggregate_explained(db, sql, &legacy).unwrap_or_default();
+    Some((legacy, explained))
+}
+
+/// A LONE `MIN(<arg>)` / `MAX(<arg>)` select list, ungrouped: (is MAX, arg).
+fn lone_minmax_of(proj: &str) -> Option<(bool, String)> {
+    let items = split_top_level_commas(proj);
+    if items.len() != 1 {
+        return None;
+    }
+    let (value, _) = split_alias(items[0].trim());
+    let v = value.trim();
+    let up = v.to_ascii_uppercase();
+    let open = up.find('(')?;
+    let func = up[..open].trim();
+    if !matches!(func, "MIN" | "MAX") || !v.ends_with(')') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (k, ch) in mask_literals(v).char_indices().skip(open) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && k + 1 != v.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((func == "MAX", v[open + 1..v.len() - 1].trim().to_string()))
+}
+
+/// THE EXPLAINED PLAN of an aggregate over one table whose line walks an
+/// index (measured on 2182): the walk under an `Aggregate` - a lone MIN /
+/// MAX's `Table .. Access By ID` over its `Index .. Full Scan` / `Range
+/// Scan`, a GROUP BY's the same, a HAVING's `Filter` above the
+/// `Aggregate`. Read off this server's own plan of the walk the aggregate
+/// is (`SELECT FIRST 1 <arg> .. ORDER BY <arg>`, whose `First N Records`
+/// the Aggregate stands in for; `SELECT <keys> .. ORDER BY <keys>`), and
+/// only where that plan's line IS the aggregate's line - a walk with
+/// another index's bitmap beside it, which this server does not plan, is
+/// left unanswered. A MIN / MAX that does not navigate reads its plain
+/// scan under the Aggregate. A GROUP BY that sorts is not answered (its
+/// sort record holds the aggregates' arguments).
+fn aggregate_explained(db: &Option<Database>, sql: &str, legacy: &str) -> Option<String> {
+    let (proj, table, wher, group, having, order) = split_query(sql)?;
+    if order.is_some() || legacy.contains("PLAN SORT") {
+        return None;
+    }
+    let filter = wher.map(|w| format!(" WHERE {w}")).unwrap_or_default();
+    let read = |q: &str| -> Option<(String, String)> {
+        let mut ps: Vec<Option<Descriptor>> = Vec::new();
+        let plan = plan_query_inner(q, db, &mut ps)?;
+        let (line, explained) = legacy_plan_text(&plan, db, q);
+        (!line.is_empty() && !explained.is_empty()).then_some((line, explained))
+    };
+    let deepen = |lines: Vec<String>| -> Vec<String> { lines.into_iter().map(|l| format!("    {l}")).collect() };
+    let lone = if group.is_none() { lone_minmax_of(proj) } else { None };
+    let walk = match (&lone, group) {
+        (Some((max, col)), None) if having.is_none() => {
+            format!("SELECT FIRST 1 {col} FROM {table}{filter} ORDER BY {col}{}", if *max { " DESC" } else { "" })
+        }
+        (None, Some(g)) => format!("SELECT {g} FROM {table}{filter} ORDER BY {g}"),
+        _ => return None,
+    };
+    if let Some((line, explained)) = read(&walk) {
+        if line == legacy {
+            let mut lines: Vec<String> =
+                explained.strip_prefix("\nSelect Expression\n")?.lines().map(String::from).collect();
+            if lone.is_some() {
+                if lines.first()? != "    -> First N Records" {
+                    return None;
+                }
+                lines[0] = "    -> Aggregate".into();
+            } else {
+                if lines.iter().any(|l| l.contains("-> Sort (") || l.contains("-> First") || l.contains("-> Skip")) {
+                    return None;
+                }
+                lines = deepen(lines);
+                lines.insert(0, "    -> Aggregate".into());
+                if having.is_some() {
+                    lines = deepen(lines);
+                    lines.insert(0, "    -> Filter".into());
+                }
+            }
+            return Some(format!("\nSelect Expression\n{}", lines.join("\n")));
+        }
+    }
+    if lone.is_some() && having.is_none() {
+        let (line, explained) = read(&format!("SELECT 1 FROM {table}{filter}"))?;
+        if line == legacy {
+            let body: Vec<String> = explained.strip_prefix("\nSelect Expression\n")?.lines().map(String::from).collect();
+            let mut lines = deepen(body);
+            lines.insert(0, "    -> Aggregate".into());
+            return Some(format!("\nSelect Expression\n{}", lines.join("\n")));
+        }
+    }
+    None
+}
+
+fn aggregate_plan_text_line(db: &Option<Database>, sql: &str) -> Option<(String, String)> {
     let (proj, table, wher, group, _having, order) = split_query(sql)?;
     if order.is_some() {
         return None;

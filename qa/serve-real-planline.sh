@@ -90,7 +90,7 @@ same "delete from u x where k = 5;"
 
 # the optimizer's differences, one line each
 same "select * from t as x where x.a = 10;"          # a column qualified by the alias
-differs "select * from t where b = 'x' and a = 10;"  # the compound index that covers both
+same "select * from t where b = 'x' and a = 10;"     # the compound index that covers both
 differs "select * from t where b starting with 'x';" # a prefix band
 differs "select * from t where b like 'x%';"         # nothing described; the engine: a prefix band
 differs "select * from t where a = 10 and c = 5;"    # two indexes at once
@@ -120,7 +120,7 @@ same "delete from t;"
 # sortexplain covers the layout)
 same "select * from t order by id;"
 same "select * from t where a = 10 order by b;"
-# unanswered: a compound index's matched segment count in a bitmap
-differs "select * from t where b = 'x';"
+# a compound index's matched segment count in a bitmap
+same "select * from t where b = 'x';"
 echo "ran $ran checks"
 exit $fail
