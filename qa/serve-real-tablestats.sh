@@ -62,6 +62,11 @@ cases = [
     ("delete by key", "delete from t where id = 8"),
     ("insert dup check", "insert into t values (101, 'n')"),
     ("natural where", "select count(*) from t where v = 'v3'"),
+    # MIN over a self-join: T1 ORDER T_ID, T2 INDEX - one record each.
+    # Not here: a MIN the engine navigates through ANOTHER stream's index
+    # (`.. JOIN U ON U.TID = T1.ID`: U ORDER U_TID first) - fc keeps the
+    # FROM order, so the answer agrees and the counts do not
+    ("join min navigated", "select min(t1.id) from t t1 join t t2 on t2.id = t1.id"),
 ]
 for name, sql in cases:
     con = connect(db, user='SYSDBA', password='masterkey')

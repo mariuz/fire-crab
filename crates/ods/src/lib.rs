@@ -62,14 +62,22 @@ pub mod relstats {
     /// prepare reads (planning walks an index to cost or pre-read a
     /// retrieval) is not a read the engine's statistics see - only the
     /// execute's is
-    pub struct Freeze(BTreeMap<u16, [u64; 2]>);
+    pub struct Freeze(Option<BTreeMap<u16, [u64; 2]>>);
     pub fn freeze() -> Freeze {
-        Freeze(COUNTS.with(|c| c.borrow().clone()))
+        Freeze(Some(COUNTS.with(|c| c.borrow().clone())))
+    }
+    impl Freeze {
+        /// Keep what was counted since the freeze: the reads were the
+        /// statement's after all (a route that served it)
+        pub fn keep(mut self) {
+            self.0 = None;
+        }
     }
     impl Drop for Freeze {
         fn drop(&mut self) {
-            let saved = std::mem::take(&mut self.0);
-            COUNTS.with(|c| *c.borrow_mut() = saved);
+            if let Some(saved) = self.0.take() {
+                COUNTS.with(|c| *c.borrow_mut() = saved);
+            }
         }
     }
 }

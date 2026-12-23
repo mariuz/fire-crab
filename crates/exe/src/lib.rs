@@ -407,6 +407,23 @@ pub struct Aggregate {
     pub map: Vec<(u16, MapItem)>,
 }
 
+/// The most bindings one inner join may BUILD before it gives up.
+///
+/// This executor materialises a join step by step, holding every binding
+/// of a step at once. A join that multiplies (100,000 rows of 123 values
+/// joined to themselves three ways is ~6.6e10 bindings, upstream
+/// core_4798) grew until the kernel ended the server, and every other
+/// attachment with it. Past this many the statement is refused instead,
+/// and the wire's BLR route declines it.
+pub const JOIN_BINDINGS_MAX: usize = 2_000_000;
+
+fn join_budget(n: usize) -> Result<(), String> {
+    if n > JOIN_BINDINGS_MAX {
+        return Err(format!("a join of more than {} bindings", JOIN_BINDINGS_MAX));
+    }
+    Ok(())
+}
+
 /// One relation stream of a join: catalog name and context (the
 /// alias is display-only - context is the binding).
 #[derive(Clone, Debug)]
@@ -8649,6 +8666,7 @@ impl<'a> Exec<'a> {
                                                             let mut nb = b.clone();
                                                             nb.extend(side[i].iter().cloned());
                                                             next.push(nb);
+                                                            join_budget(next.len())?;
                                                         }
                                                     }
                                                 }
@@ -8664,6 +8682,7 @@ impl<'a> Exec<'a> {
                                                 let mut nb = b.clone();
                                                 nb.extend(sb.iter().cloned());
                                                 next.push(nb);
+                                                join_budget(next.len())?;
                                             }
                                         }
                                     }
@@ -8674,6 +8693,7 @@ impl<'a> Exec<'a> {
                                             let mut nb = b.clone();
                                             nb.extend(sb.iter().cloned());
                                             next.push(nb);
+                                            join_budget(next.len())?;
                                         }
                                     }
                                 }

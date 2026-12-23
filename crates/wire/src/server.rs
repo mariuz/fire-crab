@@ -11194,8 +11194,47 @@ impl RowSource {
                 let mut fallback: Option<Vec<Vec<Value>>> = None;
                 let mut key_hash: Option<KeyHash> = None;
                 let mut scan_buf: Vec<Vec<Value>> = Vec::new();
+                // an INNER step with no open-time raise PAIRS AS IT READS:
+                // each inner record the band fetches meets the ON at once
+                // and goes up, so a consumer that stops (a FIRST, the
+                // navigated MIN / MAX over a join) stops the inner walk
+                // too - the engine reads one record of each side for the
+                // first joined row, where the whole band was read for
+                // every driver row (core_4798: 1,627 records for one)
+                let stream_inner =
+                    matches!(part.kind, JoinKind::Inner) && OpenLaw::of(part, *left_width, above).is_none();
                 left.for_each(db, &mut |row| {
-                    let paired = match part.probe.as_ref().map(|p| (p, p.band(db, &row, &part.keys))) {
+                    let band = part.probe.as_ref().map(|p| (p, p.band(db, &row, &part.keys)));
+                    if let (true, Some((probe, Band::Index(access)))) = (stream_inner, &band) {
+                        let mut matched = false;
+                        let flow = RowSource::IndexScan {
+                            rel: probe.src.rel,
+                            formats: probe.src.formats.clone(),
+                            access: access.clone(),
+                            width: probe.fetch_width(part.width),
+                        }
+                        .for_each(db, &mut |r| {
+                            let mut joined = row.clone();
+                            joined.extend(probe.base_as_side(r, part.width));
+                            // `matches` answers false for UNKNOWN: a NULL
+                            // key never joins; an eval error ends the join
+                            if !part.on.matches(&joined)? {
+                                return Ok(Flow::Continue);
+                            }
+                            matched = true;
+                            sink(joined)
+                        })?;
+                        if matches!(flow, Flow::Stop) {
+                            return Ok(Flow::Stop);
+                        }
+                        // a partnerless driver row still meets the ON
+                        // padded ([join_step]'s raise), and emits nothing
+                        if !matched {
+                            join_step(vec![row], *left_width, &[], part, above)?;
+                        }
+                        return Ok(Flow::Continue);
+                    }
+                    let paired = match band {
                         Some((probe, Band::Index(access))) => {
                             // the band reads the BASE relation; a
                             // FLATTENED side's row is its select list
@@ -11634,8 +11673,35 @@ impl RowSource {
                     };
                     return Ok(if kept { vec![out] } else { Vec::new() });
                 }
+                // ONE GROUP OF MIN / MAX KEEPS ONLY ITS WINNERS. The fold
+                // of a plain field reads one row per item - the first that
+                // carries the winning value - so the input streams in
+                // chunks, each cut down to those rows, and the fold reads
+                // what is left: the same answer, ties and HAVING
+                // included, without the whole product in memory (a
+                // three-way self-join over 3,000 records of 37 values is
+                // ~20 million rows, and ran the server out of memory).
+                let rows = if key_fids.is_empty()
+                    && key_exprs.is_empty()
+                    && gitems.iter().any(|g| matches!(g, GItem::Agg(..)))
+                    && gitems.iter().all(|g| {
+                        matches!(g, GItem::Const(_) | GItem::Agg(AggFn::Min | AggFn::Max, AggSrc::Field(_), _))
+                    }) {
+                    const CHUNK: usize = 65_536;
+                    let mut buf: Vec<Vec<Value>> = Vec::new();
+                    input.for_each(db, &mut |r| {
+                        buf.push(r);
+                        if buf.len() >= CHUNK {
+                            buf = minmax_winners(std::mem::take(&mut buf), gitems)?;
+                        }
+                        Ok(Flow::Continue)
+                    })?;
+                    buf
+                } else {
+                    input.rows(db)?
+                };
                 group_rows(
-                    input.rows(db)?,
+                    rows,
                     gitems,
                     key_fids,
                     key_exprs,
@@ -75432,7 +75498,10 @@ fn branch_rows_res(
         let having = bind_filter_eval(having, args)?;
         let parts = bind_parts_eval(parts, args)?;
         let base = resolve_driver_base(db, base, defer, &filter);
-        let input = join_fold_input(db, &base, *base_width, &parts, &filter, key_fids)?;
+        let input = match join_minmax_navigated(db, &base, *base_width, &parts, &filter, gitems, key_fids, key_exprs)? {
+            Some(first) => first,
+            None => join_fold_input(db, &base, *base_width, &parts, &filter, key_fids)?,
+        };
         let rows = RowSource::aggregate_sorted(
             input,
             gitems,
@@ -87357,6 +87426,119 @@ fn join_rows(
     join_rowsource(base, base_width, parts, filter).rows(db)
 }
 
+/// MIN / MAX OVER A JOIN, BY NAVIGATION (core_4798): `SELECT MIN(A.X) FROM
+/// T A JOIN T B ON A.X = B.X JOIN T C ON B.X = C.X` is the driver's index on
+/// X walked in its order, the join run for ONE driver record at a time, and
+/// the first record the join (and the WHERE) keeps is the answer - the
+/// engine's own plan for it, which reads a handful of records where the
+/// joined rows number ~6.6e10 over 100,000 records of 123 values. Folding
+/// them grew the server until the kernel ended it.
+///
+/// Taken only where the first joined row decides the fold: no GROUP BY,
+/// every join INNER, every aggregate MIN of one driver field (or every one
+/// MAX), the driver a plain table scan with an index [pick_for_terms]
+/// NAVIGATES for that field in the fold's direction. A NULL key is skipped
+/// (a fold ignores NULL), and a stale entry is already dropped by the
+/// navigated walk. Answers the ONE joined row (or none) the fold reads;
+/// None leaves the statement to the full fold.
+#[allow(clippy::too_many_arguments)]
+fn join_minmax_navigated(
+    db: &Database,
+    base: &RowSource,
+    base_width: usize,
+    parts: &[JoinPart],
+    filter: &Option<Predicate>,
+    gitems: &[GItem],
+    key_fids: &[usize],
+    key_exprs: &[Expr],
+) -> Result<Option<RowSource>, EvalErr> {
+    join_minmax_run(db, base, base_width, parts, filter, gitems, key_fids, key_exprs)
+}
+
+/// Does [join_minmax_navigated] take this fold - and the index walk it
+/// drives, with the driver field it folds. The BLR route asks too: it
+/// declines what this would navigate, whose reads it would multiply.
+fn join_minmax_walk(
+    db: &Database,
+    base: &RowSource,
+    base_width: usize,
+    parts: &[JoinPart],
+    gitems: &[GItem],
+    key_fids: &[usize],
+    key_exprs: &[Expr],
+) -> Option<(RowSource, usize)> {
+    if !key_fids.is_empty() || !key_exprs.is_empty() || parts.is_empty() {
+        return None;
+    }
+    if !parts.iter().all(|p| matches!(p.kind, JoinKind::Inner)) {
+        return None;
+    }
+    let mut target: Option<(bool, usize)> = None;
+    for g in gitems {
+        match g {
+            GItem::Agg(f @ (AggFn::Min | AggFn::Max), AggSrc::Field(fid), _) => {
+                let t = (matches!(f, AggFn::Max), *fid);
+                match target {
+                    None => target = Some(t),
+                    Some(had) if had == t => {}
+                    Some(_) => return None,
+                }
+            }
+            GItem::Const(_) => {}
+            _ => return None,
+        }
+    }
+    let (desc, fid) = target?;
+    if fid >= base_width {
+        return None;
+    }
+    let RowSource::TableScan { rel, formats, width, .. } = base else { return None };
+    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return None };
+    let key = OrderKey::field(fid, desc, NullsAt::Default);
+    let pick = pick_for_terms(db, *rel, "", descs, &[], std::slice::from_ref(&key))?;
+    if !pick.navigate || pick.lo.is_some() || pick.hi.is_some() {
+        return None;
+    }
+    Some((RowSource::IndexScan { rel: *rel, formats: formats.clone(), access: IndexAccess::one(pick), width: *width }, fid))
+}
+
+/// [join_minmax_navigated]'s walk.
+#[allow(clippy::too_many_arguments)]
+fn join_minmax_run(
+    db: &Database,
+    base: &RowSource,
+    base_width: usize,
+    parts: &[JoinPart],
+    filter: &Option<Predicate>,
+    gitems: &[GItem],
+    key_fids: &[usize],
+    key_exprs: &[Expr],
+) -> Result<Option<RowSource>, EvalErr> {
+    let Some((walk, fid)) = join_minmax_walk(db, base, base_width, parts, gitems, key_fids, key_exprs) else {
+        return Ok(None);
+    };
+    let mut found: Option<Vec<Value>> = None;
+    walk.for_each(db, &mut |row| {
+        if matches!(row.get(fid), None | Some(Value::Null)) {
+            return Ok(Flow::Continue);
+        }
+        let one = join_rowsource(&RowSource::Rows(vec![row]), base_width, parts, filter);
+        let mut hit = None;
+        one.for_each(db, &mut |joined| {
+            hit = Some(joined);
+            Ok(Flow::Stop)
+        })?;
+        match hit {
+            Some(joined) => {
+                found = Some(joined);
+                Ok(Flow::Stop)
+            }
+            None => Ok(Flow::Continue),
+        }
+    })?;
+    Ok(Some(RowSource::Rows(found.into_iter().collect())))
+}
+
 /// What a fold over a join reads: the join itself when there is ONE group,
 /// so that a fold able to keep no row ([counts_by_row]) keeps none. A GROUP
 /// BY takes the rows collected, as before - the fold reads its tie order's
@@ -90882,6 +91064,32 @@ fn without_columns(p: &Plan) -> Option<Plan> {
 }
 
 /// Does this item fold a row at a time into nothing but a count?
+/// The rows of `rows` a one-group MIN / MAX fold over plain fields reads:
+/// for each item the FIRST row whose field holds the item's winning value,
+/// in their arrival order - so folding what is returned answers what
+/// folding all of `rows` would (an earlier row still wins a tie). A winner
+/// no row equals (a value that is not equal to itself) keeps every row.
+fn minmax_winners(rows: Vec<Vec<Value>>, gitems: &[GItem]) -> Result<Vec<Vec<Value>>, EvalErr> {
+    let mut keep: Vec<usize> = Vec::new();
+    for g in gitems {
+        let GItem::Agg(_, AggSrc::Field(fid), _) = g else { continue };
+        let Some(win) = compute_group(&rows, std::slice::from_ref(g))?.into_iter().next() else {
+            return Ok(rows);
+        };
+        if matches!(win, Value::Null) {
+            continue;
+        }
+        match rows.iter().position(|r| r.get(*fid) == Some(&win)) {
+            Some(i) => keep.push(i),
+            None => return Ok(rows),
+        }
+    }
+    keep.sort_unstable();
+    keep.dedup();
+    let mut rows = rows;
+    Ok(keep.into_iter().rev().map(|i| rows.swap_remove(i)).collect::<Vec<_>>().into_iter().rev().collect())
+}
+
 fn counts_by_row(g: &GItem) -> bool {
     matches!(
         g,
@@ -148117,7 +148325,28 @@ fn plan_navigates(p: &Plan) -> bool {
     }
 }
 
+/// The BLR route for a SELECT ([exe_select_route]), its reads counted
+/// only when it serves the statement: a DECLINE hands the statement to
+/// the wire's own walk, which reads it again, and what the route read on
+/// its way to giving up is no read of the statement's (core_4798: a join
+/// abandoned at its binding budget counted two full scans the engine
+/// never makes)
 fn exe_select(
+    plan: &Plan,
+    sql: &str,
+    database: &Option<Database>,
+    args: &[WireParam],
+    params: &[Descriptor],
+) -> Option<Plan> {
+    let counts = fire_crab_ods::relstats::freeze();
+    let served = exe_select_route(plan, sql, database, args, params);
+    if served.is_some() {
+        counts.keep();
+    }
+    served
+}
+
+fn exe_select_route(
     plan: &Plan,
     sql: &str,
     database: &Option<Database>,
@@ -148143,6 +148372,13 @@ fn exe_select(
     let cols = output_cols_of(plan);
     if cols.is_empty() {
         return decline("no output columns");
+    }
+    // MIN / MAX over a join the wire NAVIGATES ([join_minmax_walk]): the
+    // engine reads a record of each side, this route the whole product
+    if let Plan::JoinGroup { base, base_width, parts, gitems, key_fids, key_exprs, defer: None, .. } = plan {
+        if join_minmax_walk(db, base, *base_width, parts, gitems, key_fids, key_exprs).is_some() {
+            return decline("a navigated MIN / MAX over a join");
+        }
     }
     // A NAVIGATED RETRIEVAL is the index walk's to serve: its TIES come
     // in the index's key-then-record order, the engine's, where this
