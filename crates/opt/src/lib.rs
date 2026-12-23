@@ -1404,7 +1404,7 @@ fn plan_chain(
     // wrong over a generated corpus - which keep the probed path
     let chain_filters = match where_s {
         None => Some(vec![Vec::new(); tables.len()]),
-        Some(w) => chain_filter_factors(w, &bare, &indexes, &[]),
+        Some(w) => chain_filter_factors(w, &bare, &indexes, &[]).map(|x| x.0),
     };
     // a TWO-stream inner join with a WHERE tries the costed search too, and
     // keeps the older path when the search declines (measured 2026-12-23
@@ -1526,11 +1526,20 @@ fn plan_chain(
             // the WHERE again, now with distributeEqualities' inferences over
             // the classes: an inferred conjunct on an indexed column is an
             // inversion this conversion does not cost
-            let filters = match where_s {
-                None => chain_filters.unwrap_or_default(),
+            let (filters, inv) = match where_s {
+                None => (chain_filters.unwrap_or_default(), vec![Vec::new(); tables.len()]),
                 Some(w) => chain_filter_factors(w, &bare, &indexes, &classes)
                     .ok_or("a WHERE filter carried onto an indexed column: cost-based ordering unconverted")?,
             };
+            // an inversion of a WHERE filter is converted only where it is
+            // the stream's one candidate: no index on any of its join columns
+            for (s, list) in inv.iter().enumerate() {
+                if !list.is_empty()
+                    && classes.iter().flatten().any(|(t, c)| *t == s && indexes[s].iter().any(|ix| ix.columns.iter().any(|x| x.eq_ignore_ascii_case(c))))
+                {
+                    return Err("a WHERE index match beside a join index: makeInversion's choice unconverted".into());
+                }
+            }
             // NOT YET: a filter in a class that also holds an ON equality with
             // no index on either side (measured 2026-12-23: 18 of 82 such
             // statements wrong - the engine sizes the filtered stream far
@@ -1582,7 +1591,7 @@ fn plan_chain(
                     }
                 }
             }
-            plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters)
+            plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters, &inv)
                 .map(|p| Plan { sorted: order_s.is_some(), ..p })
         })();
         if !two_filtered {
@@ -2092,8 +2101,12 @@ fn chain_filter_factors(
     bare: &[String],
     indexes: &[Vec<IndexInfo>],
     classes: &[Vec<(usize, String)>],
-) -> Option<Vec<Vec<f64>>> {
+) -> Option<(Vec<Vec<f64>>, Vec<Vec<(String, char)>>)> {
     let mut out = vec![Vec::new(); bare.len()];
+    // a WRITTEN conjunct on an indexed column, outside every equality
+    // class: an index match for that stream's inversion - 'e' equality,
+    // 'l' a lower bound, 'u' an upper bound
+    let mut inv: Vec<Vec<(String, char)>> = vec![Vec::new(); bare.len()];
     let mut seen: Vec<(usize, String, String)> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
     let mut pending: Option<String> = None;
@@ -2186,14 +2199,43 @@ fn chain_filter_factors(
             }
             seen.push((t, c.clone(), tail.clone()));
             // an indexed column is an inversion candidate, not a filter
-            if indexes[t].iter().any(|ix| ix.columns.first().is_some_and(|x| x.eq_ignore_ascii_case(&c))) {
-                return None;
+            if indexes[t].iter().any(|ix| ix.columns.iter().any(|x| x.eq_ignore_ascii_case(&c))) {
+                let in_class = classes.iter().any(|cl| cl.iter().any(|(u, x)| *u == t && x.eq_ignore_ascii_case(&c)));
+                let single = indexes[t].iter().all(|ix| {
+                    !ix.columns.iter().any(|x| x.eq_ignore_ascii_case(&c)) || ix.columns.len() == 1
+                });
+                let kind = if tail.starts_with("= ") {
+                    'e'
+                } else if tail.starts_with('>') {
+                    'l'
+                } else if tail.starts_with('<') {
+                    'u'
+                } else {
+                    return None;
+                };
+                if k > 0 || in_class || !single {
+                    return None;
+                }
+                inv[t].push((c.clone(), kind));
+                continue;
             }
             out[t].push(factor);
         }
         }
     }
-    Some(out)
+    // one inversion per stream, on one column: one equality, or at most
+    // one bound of each side (two make a between scan)
+    for list in &inv {
+        let Some((c0, _)) = list.first() else { continue };
+        if list.iter().any(|(c, _)| c != c0) {
+            return None;
+        }
+        let [e, l, u] = ['e', 'l', 'u'].map(|k| list.iter().filter(|(_, x)| *x == k).count());
+        if (e > 0 && (l + u > 0 || e > 1)) || l > 1 || u > 1 {
+            return None;
+        }
+    }
+    Some((out, inv))
 }
 
 fn plan_chain_costed(
@@ -2206,6 +2248,7 @@ fn plan_chain_costed(
     ons: &[String],
     qual_of: &dyn Fn(&str) -> Option<usize>,
     filters: &[Vec<f64>],
+    inv: &[Vec<(String, char)>],
 ) -> Result<Plan, String> {
     const MINIMUM_CARDINALITY: f64 = 1.0;
     const REDUCE_SELECTIVITY_FACTOR_EQUALITY: f64 = 0.001;
@@ -2219,6 +2262,8 @@ fn plan_chain_costed(
     #[derive(Clone)]
     struct Cand {
         index: Option<IndexInfo>,
+        // the index of the stream's own WHERE match, when that is its access
+        access: Option<IndexInfo>,
         cost: f64,
         sel: f64,
         msel: f64,
@@ -2229,6 +2274,22 @@ fn plan_chain_costed(
         let s = index_selectivity(file, page_size, &ix.name)?;
         sel_of.insert(ix.name.clone(), if s <= 0.0 { DEFAULT_SELECTIVITY } else { s });
     }
+    let inv_of: Vec<Option<(IndexInfo, char, usize)>> = inv
+        .iter()
+        .enumerate()
+        .map(|(s, list)| {
+            let (c, _) = list.first()?;
+            let ix = indexes[s].iter().filter(|x| x.matches(c) && !x.descending).min_by_key(|x| x.id)?.clone();
+            let kind = if list.iter().any(|(_, k)| *k == 'e') {
+                'e'
+            } else if list.len() == 2 {
+                'b'
+            } else {
+                list[0].1
+            };
+            Some((ix, kind, list.len()))
+        })
+        .collect();
     let cand = |s: usize, active: &[usize]| -> Cand {
         let mut best: Option<IndexInfo> = None;
         // the conjuncts the chosen index matches: one equality per active
@@ -2265,10 +2326,33 @@ fn plan_chain_costed(
         // past the matched conjuncts, and the record fetches the cost
         // counts are the filtered ones
         match best {
-            None => {
-                let f = estimate_selectivity(&filters[s], card[s], 0);
-                Cand { index: None, cost: card[s] * f, sel: f, msel: 1.0, unique: false }
-            }
+            None => match &inv_of[s] {
+                None => {
+                    let f = estimate_selectivity(&filters[s], card[s], 0);
+                    Cand { index: None, access: None, cost: card[s] * f, sel: f, msel: 1.0, unique: false }
+                }
+                // Retrieval's index scratch: an equality takes the segment's
+                // selectivity, a bound moves it toward 1 by the REDUCE factor
+                // (between 0.0025, less / greater 0.05); the scan costs
+                // DEFAULT_INDEX_COST + selectivity x index pages, then the
+                // filtered record fetches - or the fixed 4 of a unique match
+                Some((ix, kind, matched)) => {
+                    let seg = sel_of[&ix.name];
+                    let msel = match kind {
+                        'e' => seg,
+                        'b' => seg + (1.0 - seg) * 0.0025,
+                        _ => seg + (1.0 - seg) * 0.05,
+                    };
+                    let unique = *kind == 'e' && ix.unique;
+                    let sel = msel * estimate_selectivity(&filters[s], card[s], *matched);
+                    let cost = if unique {
+                        DEFAULT_INDEX_COST + 1.0
+                    } else {
+                        DEFAULT_INDEX_COST + msel * index_pages(card[s]) + card[s] * sel
+                    };
+                    Cand { index: None, access: Some(ix.clone()), cost, sel, msel, unique }
+                }
+            },
             Some(ix) => {
                 let msel = sel_of[&ix.name];
                 let sel = msel * estimate_selectivity(&filters[s], card[s], matches_of(&ix));
@@ -2278,7 +2362,7 @@ fn plan_chain_costed(
                     DEFAULT_INDEX_COST + msel * index_pages(card[s]) + card[s] * sel
                 };
                 let unique = ix.unique;
-                Cand { index: Some(ix), cost, sel, msel, unique }
+                Cand { index: Some(ix), access: None, cost, sel, msel, unique }
             }
         }
     };
@@ -2481,7 +2565,10 @@ fn plan_chain_costed(
                 let c = cand(*s, &placed);
                 match c.index {
                     Some(ix) => rsbs.push((stream_node(*s, Access::Index(vec![ix.name])), card[*s] * c.sel)),
-                    None => rsbs.push((stream_node(*s, Access::Natural), card[*s] * c.sel)),
+                    None => match c.access {
+                        Some(ix) => rsbs.push((stream_node(*s, Access::Index(vec![ix.name])), card[*s] * c.sel)),
+                        None => rsbs.push((stream_node(*s, Access::Natural), card[*s] * c.sel)),
+                    },
                 }
             }
             placed.push(*s);

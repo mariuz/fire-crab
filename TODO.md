@@ -229,7 +229,9 @@ tests that met one:
       equalities (1500 generated, 575 answered, none wrong once a sort key equal to another stream's
       indexed column is declined: that stream gets a navigation candidate, unconverted; the older probed
       path still answers some of those and was measured wrong on 1 of 500 - pre-existing). Not yet:
-      a WHERE filter on an indexed column (an inversion) or in an equality
+      a WHERE filter on an indexed column beside an index on the stream's join columns (makeInversion
+      choosing among candidates, bitmap ANDs - a filter on an indexed column alone is in since
+      2026-12-23: 1000 generated, 255 answered, none wrong), a filter on a join column, or in an equality
       class joined without an index (measured: 18 of 82 wrong - the engine sizes such a filtered stream
       far smaller than its conjuncts give, cause not found), an ORDER BY that can navigate, an ON of
       several equalities,

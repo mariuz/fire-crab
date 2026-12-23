@@ -95,7 +95,15 @@ The upstream suite: 1218 of 2893.
   cost: measured, 4 of 500 such statements loop where the unsorted plan
   hashes).
 - Measured over 1,500 generated statements: 575 answered, none wrong.
-  `battery-join-order` carries 60 of them (386 statements).
+  `battery-join-order` carries 60 of them.
+- **A WHERE filter on an indexed column** no ON joins on, in a stream
+  with no index on its join columns, is that stream's one inversion
+  candidate, so the engine uses it whatever it costs (makeInversion takes
+  the first). Its cost and selectivity follow Retrieval's index scratch:
+  an equality at the segment's selectivity, one bound moving it toward 1
+  by 0.05, two bounds a between scan at 0.0025, a unique equality the
+  fixed 4. Measured over 1,000 generated statements: 255 answered, none
+  wrong; `battery-join-order` carries 60 (446 statements).
 
 ## v0.5.38 — 2026-12-23
 
