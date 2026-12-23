@@ -228,6 +228,12 @@ tests that met one:
       answered, none wrong). Not yet: a WHERE filter on an indexed column (an inversion) or in an equality
       class joined without an index (measured: 18 of 82 wrong - the engine sizes such a filtered stream
       far smaller than its conjuncts give, cause not found), an ORDER BY, an ON of several equalities,
+      A TWO-table inner join with a WHERE still takes the older band/probe path, and it ANSWERS WRONG
+      (measured 2026-12-23: 63 of 400 generated filtered joins, e.g. a filter on the hashed side's
+      join column, a BETWEEN priced as one 0.0025 factor). The costed search on the same 400: 156
+      right, 1 wrong (two bounds on one column, a near tie: 13.26 hash against 13.7 loop where the
+      engine loops), 243 declined. Not switched yet: it would decline ~120 statements answered right
+      today.
       a compound index among the joined tables (measured: one wrong in 140 with them costed - its
       relationship cost differs by under 0.2%, cause not found), views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;
