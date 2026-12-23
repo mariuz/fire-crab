@@ -79,6 +79,34 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — navigating like the engine; explained plans for navigated and sorted reads; date-literal conversion errors (`crates/wire`, `crates/opt`)
+
+- **Navigation follows the engine's rules** (test_opt_sort_by_index_*,
+  core_1550). A non-unique or nullable index navigates the ORDER BY:
+  ties come in the index's key-then-record order, the engine's walk,
+  where a sort put them in another order. A descending index serves
+  DESC, NULLS FIRST / LAST on the walk's side change nothing, a prefix
+  of a compound index navigates, and a leading segment an equality fixes
+  goes unnamed (`WHERE ID1 = 1 ORDER BY ID2`), in the wire and in opt;
+  opt parses NULLS FIRST / LAST. The walk navigates only when opt's plan
+  does, and exe_select leaves a navigated retrieval to the index walk.
+  New `navexplain` gate; two `planline` cells promoted.
+- **Explained plans** for a navigated read (`Table .. Access By ID` over
+  `Index .. Full Scan` / `Range Scan`, `partial match: k/n`), FIRST and
+  SKIP (`First N Records` / `Skip N Records`), and a sorted read: `Sort
+  (record length: N, key length: M)` with the lengths laid out as
+  Optimizer::generateSort lays them, text keys in internal text types
+  included, and the `Refetch` FIRST adds over a sort. New `sortexplain`
+  gate; a `planline` cell promoted.
+- **An unreadable date/time literal** compared with a temporal column
+  (`D = 'yesterday-ish'`) is the engine's 22018 `conversion error from
+  string` at prepare, over an empty table and inside an OR; it was a
+  bare Dynamic SQL Error. New `dateconv` gate.
+- The QA virtualenv now runs the `extern/firebird-qa` submodule's own
+  plugin, which adds the `replace_leading` helper 161 upstream tests
+  import; upstream totals from here on are not comparable with earlier
+  ones.
+
 ## v0.5.33 — 2026-12-23
 
 DATE, TIME and TIMESTAMP indexes bound and order a retrieval as the
