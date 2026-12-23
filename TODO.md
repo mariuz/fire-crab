@@ -220,10 +220,15 @@ tests that met one:
       written `','` when omitted). An aggregate over an expression is in.
 - [ ] THE PLAN, what is left (2026-12-16; 308 upstream files expect one - 141 the legacy line, 171 the
       explained tree, 57 failing outright on `detailed_plan` being None): the legacy line is answered for
-      a SELECT over ONE stored table (`qa/serve-real-planline.sh`). Not yet: joins (`JOIN` / `HASH` /
-      `MERGE`), aggregates and DISTINCT, views and derived tables, subqueries, unions, INSERT / MERGE, a `?`
-      filter; and in the EXPLAINED plan, which is answered for the same statements, anything with a Sort
-      node (it prints the sort's record and key lengths) or a compound index (`partial match: 1/2`).
+      a SELECT over ONE stored table (`qa/serve-real-planline.sh`), and since v0.5.36 for joins with no
+      WHERE or ORDER BY (`qa/serve-real-joinplan.sh`): nested-loop, two-table outer and two-table HASH,
+      explained too. Populated chains of three or more streams follow the engine's costed join order
+      (2026-12-23, `qa/join-order.sh`: findJoinOrder, formRiver, generateEquiJoin; 1,000 generated
+      statements, none wrong). Not yet: a chain with a WHERE or an ORDER BY, an ON of several equalities,
+      a compound index among the joined tables (measured: one wrong in 140 with them costed - its
+      relationship cost differs by under 0.2%, cause not found), views among the streams, outer joins in
+      longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;
+      DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
 - [ ] THE OPTIMIZER'S DIFFERENCES the plan line shows (each a `differs` cell of the same gate): no index
       for `IS NULL`, an `IN` list, `STARTING WITH` / `LIKE 'x%'`, a column qualified by its alias; never two
       indexes for one AND; the compound index that covers the whole predicate is passed over for a
@@ -424,7 +429,8 @@ tests that met one:
       (MAKE_system_privilege) - unmeasured whether any reader of RDB$VIEW_BLR notices.
 - [ ] Service properties not converted: the SQL dialect, deny-new-attachments / -transactions, replica mode;
       `MON$PAGE_BUFFERS` where the header says 0.
-- [ ] The explained plan (`isc_info_sql_explain_plan`) answers nothing; needs the cost-based join order.
+- [ ] The explained plan (`isc_info_sql_explain_plan`): answered for one table, aggregates and the joins
+      above; not yet for nested HASH rivers (`Hash Join` over a `Nested Loop Join`) or three-way chains with a HASH.
 
 ### The upstream suite in GitHub Actions (2026-12-16: `upstream.yml` runs - weekly, on request and for every
 ### tagged version; baseline `qa/upstream-passing.txt`. First run on a runner: 927 of 2893 (32.0%), 4 slices,
