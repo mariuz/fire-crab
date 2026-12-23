@@ -1406,7 +1406,12 @@ fn plan_chain(
         None => Some(vec![Vec::new(); tables.len()]),
         Some(w) => chain_filter_factors(w, &bare, &indexes, &[]),
     };
-    let costed_chain = tables.len() > 2
+    // a TWO-stream inner join with a WHERE tries the costed search too, and
+    // keeps the older path when the search declines (measured 2026-12-23
+    // over 400 generated filtered joins: the older path alone 275 right,
+    // 63 wrong; this way 328 right, 37 wrong, none of the 275 lost)
+    let two_filtered = tables.len() == 2 && where_s.is_some();
+    let costed_chain = (tables.len() > 2 || two_filtered)
         && chain_filters.is_some()
         && order_s.is_none()
         && ons.len() + 1 == tables.len()
@@ -1473,69 +1478,77 @@ fn plan_chain(
         collect_equi(w, &mut classes);
     }
     if costed_chain {
-        // every ON must be equalities of two streams' columns, each
-        // landing in a class: anything else the search below would cost
-        // as a cross product it is not
-        for on in &ons {
-            for clause in split_kw(on, "AND") {
-                let Some((a, b)) = clause.split_once('=') else {
-                    return Err("a chain ON other than equalities: cost-based ordering unconverted".into());
-                };
-                let (Some((aq, ac)), Some((bq, bc))) = (a.trim().split_once('.'), b.trim().split_once('.')) else {
-                    return Err("a chain ON other than column equalities: unconverted".into());
-                };
-                let (Some(ai), Some(bi)) = (qual_of(aq), qual_of(bq)) else {
-                    return Err("a chain ON naming an unknown stream".into());
-                };
-                let inclass = |s: usize, c: &str| {
-                    classes.iter().any(|cl| cl.iter().any(|(t, col)| *t == s && col.eq_ignore_ascii_case(c.trim().trim_matches('"'))))
-                };
-                if ai == bi || !inclass(ai, ac) || !inclass(bi, bc) {
-                    return Err("a chain ON the equivalence classes do not hold: unconverted".into());
-                }
-            }
-        }
-        // the WHERE again, now with distributeEqualities' inferences over
-        // the classes: an inferred conjunct on an indexed column is an
-        // inversion this conversion does not cost
-        let filters = match where_s {
-            None => chain_filters.unwrap_or_default(),
-            Some(w) => chain_filter_factors(w, &bare, &indexes, &classes)
-                .ok_or("a WHERE filter carried onto an indexed column: cost-based ordering unconverted")?,
-        };
-        // NOT YET: a filter in a class that also holds an ON equality with
-        // no index on either side (measured 2026-12-23: 18 of 82 such
-        // statements wrong - the engine sizes the filtered stream far
-        // smaller than its conjuncts' selectivities give, cause not found)
-        if where_s.is_some() {
-            let indexed = |s: usize, c: &str| indexes[s].iter().any(|ix| ix.matches(c) && !ix.descending);
-            for cl in &classes {
-                let filtered = cl.iter().any(|(s, c)| {
-                    where_s.is_some_and(|w| {
-                        split_kw(w, "AND").iter().any(|p| {
-                            let p = p.trim();
-                            p.split(|ch: char| ch.is_whitespace() || "=<>!".contains(ch)).next().and_then(|l| l.split_once('.')).is_some_and(|(q, col)| {
-                                qual_of(q) == Some(*s) && col.trim().trim_matches('"').eq_ignore_ascii_case(c)
-                            })
-                        })
-                    })
-                });
-                if !filtered {
-                    continue;
-                }
-                for on in &ons {
-                    let Some((a, b)) = on.split_once('=') else { continue };
-                    let (Some((aq, ac)), Some((bq, bc))) = (a.trim().split_once('.'), b.trim().split_once('.')) else { continue };
-                    let (Some(ai), Some(bi)) = (qual_of(aq), qual_of(bq)) else { continue };
-                    let (ac, bc) = (ac.trim().trim_matches('"'), bc.trim().trim_matches('"'));
-                    let inclass = cl.iter().any(|(s, c)| *s == ai && c.eq_ignore_ascii_case(ac));
-                    if inclass && !indexed(ai, ac) && !indexed(bi, bc) {
-                        return Err("a WHERE filter in a class joined without an index: cost-based ordering unconverted".into());
+        let costed = (|| -> Result<Plan, String> {
+            // every ON must be equalities of two streams' columns, each
+            // landing in a class: anything else the search below would cost
+            // as a cross product it is not
+            for on in &ons {
+                for clause in split_kw(on, "AND") {
+                    let Some((a, b)) = clause.split_once('=') else {
+                        return Err("a chain ON other than equalities: cost-based ordering unconverted".into());
+                    };
+                    let (Some((aq, ac)), Some((bq, bc))) = (a.trim().split_once('.'), b.trim().split_once('.')) else {
+                        return Err("a chain ON other than column equalities: unconverted".into());
+                    };
+                    let (Some(ai), Some(bi)) = (qual_of(aq), qual_of(bq)) else {
+                        return Err("a chain ON naming an unknown stream".into());
+                    };
+                    let inclass = |s: usize, c: &str| {
+                        classes.iter().any(|cl| cl.iter().any(|(t, col)| *t == s && col.eq_ignore_ascii_case(c.trim().trim_matches('"'))))
+                    };
+                    if ai == bi || !inclass(ai, ac) || !inclass(bi, bc) {
+                        return Err("a chain ON the equivalence classes do not hold: unconverted".into());
                     }
                 }
             }
+            // the WHERE again, now with distributeEqualities' inferences over
+            // the classes: an inferred conjunct on an indexed column is an
+            // inversion this conversion does not cost
+            let filters = match where_s {
+                None => chain_filters.unwrap_or_default(),
+                Some(w) => chain_filter_factors(w, &bare, &indexes, &classes)
+                    .ok_or("a WHERE filter carried onto an indexed column: cost-based ordering unconverted")?,
+            };
+            // NOT YET: a filter in a class that also holds an ON equality with
+            // no index on either side (measured 2026-12-23: 18 of 82 such
+            // statements wrong - the engine sizes the filtered stream far
+            // smaller than its conjuncts' selectivities give, cause not found)
+            if where_s.is_some() {
+                let indexed = |s: usize, c: &str| indexes[s].iter().any(|ix| ix.matches(c) && !ix.descending);
+                for cl in &classes {
+                    let filtered = cl.iter().any(|(s, c)| {
+                        where_s.is_some_and(|w| {
+                            split_kw(w, "AND").iter().any(|p| {
+                                let p = p.trim();
+                                p.split(|ch: char| ch.is_whitespace() || "=<>!".contains(ch)).next().and_then(|l| l.split_once('.')).is_some_and(|(q, col)| {
+                                    qual_of(q) == Some(*s) && col.trim().trim_matches('"').eq_ignore_ascii_case(c)
+                                })
+                            })
+                        })
+                    });
+                    if !filtered {
+                        continue;
+                    }
+                    for on in &ons {
+                        let Some((a, b)) = on.split_once('=') else { continue };
+                        let (Some((aq, ac)), Some((bq, bc))) = (a.trim().split_once('.'), b.trim().split_once('.')) else { continue };
+                        let (Some(ai), Some(bi)) = (qual_of(aq), qual_of(bq)) else { continue };
+                        let (ac, bc) = (ac.trim().trim_matches('"'), bc.trim().trim_matches('"'));
+                        let inclass = cl.iter().any(|(s, c)| *s == ai && c.eq_ignore_ascii_case(ac));
+                        if inclass && !indexed(ai, ac) && !indexed(bi, bc) {
+                            return Err("a WHERE filter in a class joined without an index: cost-based ordering unconverted".into());
+                        }
+                    }
+                }
+            }
+            plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters)
+        })();
+        if !two_filtered {
+            return costed;
         }
-        return plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters);
+        if let Ok(p) = costed {
+            return Ok(p);
+        }
     }
 
     // ---- can stream `s` be reached by index from `placed`? ---------

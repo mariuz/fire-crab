@@ -95,7 +95,12 @@ The upstream suite: 1218 of 2893.
   optimizer splits it into. A filter on an indexed column, or in an
   equality class joined without an index, keeps the refusal.
 - Measured over 900 generated statements: 217 answered, every one the
-  engine's plan. `battery-join-order` carries 100 of them (300 in all).
+  engine's plan. `battery-join-order` carries 100 of them.
+- **Two-table joins with a WHERE** try the same costed search first and
+  keep the older path when it declines. Over 400 generated filtered
+  two-table joins that path alone printed 63 plans the engine does not;
+  now 37, with 328 right instead of 275 and none of the 275 lost. The 26
+  fixed ones join `battery-join-order` (326 statements).
 
 ## v0.5.37 — 2026-12-23
 

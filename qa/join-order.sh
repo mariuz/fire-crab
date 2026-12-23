@@ -19,6 +19,10 @@
 # `>=` and `<=` first. A sample of the 217 of 900 generated ones fcopt
 # answers; it answers none differently from the engine.
 #
+# The last 26 are TWO-table joins with such a WHERE, which the costed
+# search now plans first; the older path printed a different plan for
+# every one of them.
+#
 #   qa/join-order.sh
 #
 # Builds its own scratch database.
@@ -458,6 +462,32 @@ select count(*) from t200n a0 join t2000n a1 on a1.v = a0.id join t5u a2 on a2.v
 select count(*) from t20u a0 join t0n a1 on a1.id = a0.id join t1u a2 on a2.id = a0.v join t1v a3 on a3.id = a0.id join t200x a4 on a4.id = a2.id where a1.v > 100
 select count(*) from t0n a0 join t0u a1 on a1.id = a0.id join t200v a2 on a2.v = a0.id where a2.id = 3 and a1.v > 2
 select count(*) from t200u a0 join t0x a1 on a1.v = a0.id join t200n a2 on a2.id = a0.id where a2.v >= 1 and a1.id between 2 and 5
+select count(*) from t20v a0 join t0v a1 on a1.id = a0.v where a0.id = 3
+select count(*) from t2000u a0 join t20u a1 on a1.id = a0.id where a0.v between 1 and 3
+select count(*) from t0x a0 join t20x a1 on a1.v = a0.v where a1.id between 1 and 3
+select count(*) from t5x a0 join t1x a1 on a1.v = a0.id where a0.v between 1 and 3 and a1.id > 2
+select count(*) from t1v a0 join t5n a1 on a1.id = a0.v where a1.v between 2 and 5
+select count(*) from t20u a0 join t20v a1 on a1.v = a0.id where a0.v between 1 and 3 and a1.id between 2 and 5
+select count(*) from t1u a0 join t0n a1 on a1.id = a0.id where a1.v between 1 and 3
+select count(*) from t20v a0 join t0v a1 on a1.v = a0.v where a0.id between 2 and 5
+select count(*) from t1x a0 join t0x a1 on a1.id = a0.id where a0.v between 2 and 5
+select count(*) from t200x a0 join t200v a1 on a1.id = a0.id where a0.v > 2
+select count(*) from t1v a0 join t5n a1 on a1.id = a0.id where a1.v > 2
+select count(*) from t200u a0 join t20u a1 on a1.id = a0.id where a0.v between 1 and 3
+select count(*) from t200v a0 join t5u a1 on a1.id = a0.v where a0.id between 1 and 3
+select count(*) from t0x a0 join t5u a1 on a1.id = a0.id where a1.v between 2 and 5
+select count(*) from t2000x a0 join t5n a1 on a1.v = a0.v where a0.id = 3
+select count(*) from t0x a0 join t0n a1 on a1.v = a0.id where a0.v between 2 and 5
+select count(*) from t0x a0 join t5x a1 on a1.v = a0.v where a1.id between 1 and 3
+select count(*) from t5v a0 join t200u a1 on a1.id = a0.v where a1.v = 3
+select count(*) from t20n a0 join t0n a1 on a1.v = a0.id where a0.v between 1 and 3
+select count(*) from t20u a0 join t0u a1 on a1.id = a0.id where a0.v between 2 and 5
+select count(*) from t1x a0 join t20n a1 on a1.id = a0.v where a0.id between 1 and 3 and a1.v between 2 and 5
+select count(*) from t0u a0 join t20v a1 on a1.v = a0.id where a1.id < 4 and a0.v < 4
+select count(*) from t5x a0 join t1u a1 on a1.v = a0.v where a0.id between 2 and 5
+select count(*) from t200v a0 join t20v a1 on a1.v = a0.v where a0.id > 2
+select count(*) from t1x a0 join t5x a1 on a1.id = a0.v where a1.v < 4
+select count(*) from t1v a0 join t200u a1 on a1.id = a0.v where a1.v = 3 and a0.id < 4
 EOF
 
 # the engine's plans, one PREPARE each, in one session
