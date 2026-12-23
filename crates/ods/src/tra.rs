@@ -810,6 +810,7 @@ pub fn visible_rows_each(
             else {
                 continue;
             };
+            crate::relstats::seq(relation, 1);
             each(VisibleRow {
                 recno,
                 values: decode_record(&v.image, descs),

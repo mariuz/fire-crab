@@ -50047,6 +50047,8 @@ fn dml_targets_at(
             }
             continue;
         };
+        // the engine counts a record VIO_get found ([fire_crab_ods::relstats])
+        fire_crab_ods::relstats::idx(rel, 1);
         let descs = formats
             .iter()
             .find(|(n, _)| *n == format)
@@ -50609,6 +50611,7 @@ fn collect_dml_targets(
                 }
                 continue;
             };
+            fire_crab_ods::relstats::seq(rel, 1);
             let descs = formats
                 .iter()
                 .find(|(n, _)| *n == format)
@@ -85352,9 +85355,9 @@ fn for_each_2pc_on(
             if seen.contains(&recno) {
                 return true;
             }
-            for values in
-                records_at_in_with(image, page_size, formats, defaults, pages, per_page, &[recno], view)
-            {
+            let fetched = records_at_in_with(image, page_size, formats, defaults, pages, per_page, &[recno], view);
+            fire_crab_ods::relstats::idx(rel, fetched.len() as u64);
+            for values in fetched {
                 // verify is always true under navigation - the stale-entry
                 // check that keeps a moved row out of its old key's slot
                 if pick.entry_is_current(entry_key, &values) {
@@ -85399,9 +85402,9 @@ fn for_each_2pc_on(
         if seen.contains(&recno) {
             continue;
         }
-        for values in
-            records_at_in_with(image, page_size, formats, defaults, pages, per_page, &[recno], view)
-        {
+        let fetched = records_at_in_with(image, page_size, formats, defaults, pages, per_page, &[recno], view);
+        fire_crab_ods::relstats::idx(rel, fetched.len() as u64);
+        for values in fetched {
             if !verify || pick.entry_is_current(&entry_key, &values) {
                 seen.insert(recno);
                 if matches!(sink(values)?, Flow::Stop) {
@@ -156657,6 +156660,8 @@ fn after_auth(
     if attach_op != OP_ATTACH && attach_op != OP_CREATE {
         return Ok(());
     }
+    // a new attachment counts its own reads ([fire_crab_ods::relstats])
+    fire_crab_ods::relstats::reset();
     read_int(&mut s, &mut dec)?; // 0
     let path_bytes = read_wire_bytes(&mut s, &mut dec)?; // db path
     // the dpb's isc_dpb_lc_ctype is the ATTACHMENT CHARSET - what a bare
@@ -157850,6 +157855,8 @@ fn after_auth(
                 respond(&mut s, &mut enc, next_stmt_handle)?;
             }
             x if x == OP_PREPARE_STATEMENT => {
+                // a prepare's own reads are not the statement's ([relstats::freeze])
+                let _counts = fire_crab_ods::relstats::freeze();
                 // the PREPARE transaction is only the one whose metadata
                 // the engine looks through (isql prepares on its DDL
                 // transaction and executes on the user's, isql.epp:8425);
@@ -165905,6 +165912,34 @@ fn build_db_info(items: &[u8], ctx: &DbInfoCtx) -> Vec<u8> {
             6 => put_int(&mut out, 6, 0),                      // isc_info_writes
             7 => put_int(&mut out, 7, 1000),                   // isc_info_fetches
             8 => put_int(&mut out, 8, 0),                      // isc_info_marks
+            // isc_info_read_seq_count / isc_info_read_idx_count: one
+            // (relation id, count) pair per relation this attachment has
+            // read that way, a 2-byte id then the count (inf.cpp
+            // getRelationCounts; [fire_crab_ods::relstats])
+            23 | 24 => {
+                let mut data = Vec::new();
+                for (rel, s, i) in fire_crab_ods::relstats::snapshot() {
+                    let n = if code == 23 { s } else { i };
+                    if n == 0 {
+                        continue;
+                    }
+                    data.extend_from_slice(&rel.to_le_bytes());
+                    match i32::try_from(n) {
+                        Ok(v) => data.extend_from_slice(&v.to_le_bytes()),
+                        Err(_) => data.extend_from_slice(&(n as i64).to_le_bytes()),
+                    }
+                }
+                out.push(code);
+                out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+                out.extend_from_slice(&data);
+            }
+            // isc_info_insert_count .. isc_info_expunge_count: the same
+            // shape, not counted here yet - an empty list, which is the
+            // engine's own answer for an attachment that did none
+            25..=30 => {
+                out.push(code);
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
             // isc_info_db_read_only: the header's own flag, now that
             // `gfix -mode read_only` can set it
             63 => put_int(&mut out, 63, i32::from(ctx.read_only)),

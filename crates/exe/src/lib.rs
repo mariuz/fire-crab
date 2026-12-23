@@ -10254,6 +10254,7 @@ impl<'a> Exec<'a> {
                 Ok(None) => continue,
                 Err(_) => return Err("a limbo record unconverted".into()),
             };
+            fire_crab_ods::relstats::idx(rel, 1);
             let row = fire_crab_ods::format::present_record(&v.image, v.format, formats, &newest_defaults);
             if row.iter().any(|x| matches!(x, Value::OutOfRange)) {
                 return Err("an out-of-range presentation unconverted".into());

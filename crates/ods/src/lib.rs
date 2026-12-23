@@ -24,6 +24,55 @@
 //!   the Firebird 4+ extended run lengths (control bytes -1/-2).
 
 pub mod delta;
+
+/// THE ATTACHMENT'S RECORD COUNTERS PER RELATION - what the engine's
+/// `isc_info_read_seq_count` / `isc_info_read_idx_count` answer
+/// (inf.cpp getRelationCounts). A record is counted once it is found
+/// VISIBLE: by a natural walk (VIO_next_record's SEQ_READS) or fetched by
+/// number from an index's candidates (VIO_get's IDX_READS). Kept per
+/// THREAD, and each attachment is served on its own thread; reset when
+/// one attaches.
+pub mod relstats {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    thread_local! {
+        static COUNTS: RefCell<BTreeMap<u16, [u64; 2]>> = const { RefCell::new(BTreeMap::new()) };
+    }
+    fn bump(rel: u16, at: usize, n: u64) {
+        if n > 0 {
+            COUNTS.with(|c| c.borrow_mut().entry(rel).or_insert([0, 0])[at] += n);
+        }
+    }
+    /// `n` records of `rel` read by a natural walk
+    pub fn seq(rel: u16, n: u64) {
+        bump(rel, 0, n);
+    }
+    /// `n` records of `rel` fetched through an index
+    pub fn idx(rel: u16, n: u64) {
+        bump(rel, 1, n);
+    }
+    /// (relation, sequential, indexed), in relation order
+    pub fn snapshot() -> Vec<(u16, u64, u64)> {
+        COUNTS.with(|c| c.borrow().iter().map(|(r, [s, i])| (*r, *s, *i)).collect())
+    }
+    pub fn reset() {
+        COUNTS.with(|c| c.borrow_mut().clear());
+    }
+    /// THE COUNTERS AS THEY ARE, put back when the guard drops: what a
+    /// prepare reads (planning walks an index to cost or pre-read a
+    /// retrieval) is not a read the engine's statistics see - only the
+    /// execute's is
+    pub struct Freeze(BTreeMap<u16, [u64; 2]>);
+    pub fn freeze() -> Freeze {
+        Freeze(COUNTS.with(|c| c.borrow().clone()))
+    }
+    impl Drop for Freeze {
+        fn drop(&mut self) {
+            let saved = std::mem::take(&mut self.0);
+            COUNTS.with(|c| *c.borrow_mut() = saved);
+        }
+    }
+}
 pub mod memo;
 pub mod blr;
 pub mod btr;
