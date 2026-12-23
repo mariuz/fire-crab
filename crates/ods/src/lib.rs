@@ -137,7 +137,7 @@ pub use header::HeaderPage;
 pub use pages::{census, PageType};
 pub use pip::PipPage;
 pub use sysfmt::system_relation_formats;
-pub use pointer::{relation_data_pages, PointerPage};
+pub use pointer::{relation_data_pages, relation_primary_data_pages, PointerPage};
 pub use tip::{TipPage, TxState};
 pub use tra::{visible_rows, Snapshot, TipChain};
 

@@ -1388,9 +1388,6 @@ fn plan_chain(
             (_, None) => {}
         }
     }
-    if tables.len() > 2 {
-        cost_free_or_refuse(file, page_size, &tables)?;
-    }
     let n = tables.len();
     let bare: Vec<String> = names
         .iter()
@@ -1400,6 +1397,20 @@ fn plan_chain(
         .iter()
         .map(|t| indexes_of(file, page_size, t))
         .collect::<Result<_, _>>()?;
+    // the costed search below takes a chain of plain single-equality ONs
+    // over single-column indexes, with no WHERE and no ORDER BY; NOT YET an
+    // ON of several equalities (a multi-key hash, a compound match) or a
+    // compound index (its segment matching and selectivity) - measured
+    // wrong over a generated corpus - which keep the probed path
+    let costed_chain = tables.len() > 2
+        && where_s.is_none()
+        && order_s.is_none()
+        && ons.len() + 1 == tables.len()
+        && !ons.iter().any(|on| split_kw(on, "AND").len() > 1)
+        && !indexes.iter().flatten().any(|ix| ix.columns.len() > 1);
+    if tables.len() > 2 && !costed_chain {
+        cost_free_or_refuse(file, page_size, &tables)?;
+    }
 
     // ---- the equivalence classes -----------------------------------
     // each class is a set of (stream, column) pairs the join
@@ -1456,6 +1467,31 @@ fn plan_chain(
     }
     if let Some(w) = where_s {
         collect_equi(w, &mut classes);
+    }
+    if costed_chain {
+        // every ON must be equalities of two streams' columns, each
+        // landing in a class: anything else the search below would cost
+        // as a cross product it is not
+        for on in &ons {
+            for clause in split_kw(on, "AND") {
+                let Some((a, b)) = clause.split_once('=') else {
+                    return Err("a chain ON other than equalities: cost-based ordering unconverted".into());
+                };
+                let (Some((aq, ac)), Some((bq, bc))) = (a.trim().split_once('.'), b.trim().split_once('.')) else {
+                    return Err("a chain ON other than column equalities: unconverted".into());
+                };
+                let (Some(ai), Some(bi)) = (qual_of(aq), qual_of(bq)) else {
+                    return Err("a chain ON naming an unknown stream".into());
+                };
+                let inclass = |s: usize, c: &str| {
+                    classes.iter().any(|cl| cl.iter().any(|(t, col)| *t == s && col.eq_ignore_ascii_case(c.trim().trim_matches('"'))))
+                };
+                if ai == bi || !inclass(ai, ac) || !inclass(bi, bc) {
+                    return Err("a chain ON the equivalence classes do not hold: unconverted".into());
+                }
+            }
+        }
+        return plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of);
     }
 
     // ---- can stream `s` be reached by index from `placed`? ---------
@@ -1912,6 +1948,434 @@ fn plan_chain(
         })
 }
 
+/// The engine's INNER JOIN ordering for a chain of three or more streams
+/// joined by column equalities, with no WHERE and no ORDER BY
+/// (InnerJoin.cpp, Optimizer.cpp's generateInnerJoin / generateEquiJoin):
+///
+/// - each stream's BASE cost is its natural scan, its cardinality;
+/// - an INDEXED RELATIONSHIP runs from stream B to stream T when T's
+///   join column has an index B's activation makes usable (the classes
+///   are transitive - the engine distributes field equalities), priced
+///   as Retrieval prices the lookup: a unique one a fixed
+///   `DEFAULT_INDEX_COST + 1`, another `DEFAULT_INDEX_COST + sel *
+///   (index pages + cardinality)`; each base keeps its relationships
+///   SORTED by IndexRelationship::cheaperThan;
+/// - the streams are sorted by StreamInfo::cheaperThan, and
+///   findJoinOrder takes an INDEPENDENT stream (no relationship either
+///   way) alone, the cheapest first, else walks findBestOrder from every
+///   unused stream - one greedy path along the cheapest relationship in
+///   its process list, each position priced by estimateCost (the loop
+///   cost, or the hash cost where it is no dearer and the stream is
+///   not an empty-looking one) - keeping the LONGEST path, then the
+///   cheapest by a strict `<`;
+/// - formRiver turns the path into a river - a nested loop, or a HASH of
+///   the prior streams' loop and a stream estimateCost chose to hash (the
+///   larger single stream leading) - and what no path reached forms
+///   further rivers;
+/// - the rivers an equality spans are HASHED together, the river of the
+///   greatest cardinality leading, the others in their order.
+fn plan_chain_costed(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    tables: &[String],
+    names: &[String],
+    classes: &[Vec<(usize, String)>],
+    indexes: &[Vec<IndexInfo>],
+    ons: &[String],
+    qual_of: &dyn Fn(&str) -> Option<usize>,
+) -> Result<Plan, String> {
+    const MINIMUM_CARDINALITY: f64 = 1.0;
+    const REDUCE_SELECTIVITY_FACTOR_EQUALITY: f64 = 0.001;
+    const MEMCOPY: f64 = 0.5;
+    const HASHING: f64 = 0.5;
+    let n = tables.len();
+    let card: Vec<f64> = tables.iter().map(|t| cardinality(file, page_size, t)).collect::<Result<_, _>>()?;
+    // a lookup of stream `s` with the streams `active` in play: the index
+    // the engine would pick (unique first, then the most selective, then
+    // the oldest), its cost, selectivity, and the active streams it uses
+    #[derive(Clone)]
+    struct Cand {
+        index: Option<IndexInfo>,
+        cost: f64,
+        sel: f64,
+        unique: bool,
+    }
+    let mut sel_of: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for ix in indexes.iter().flatten() {
+        let s = index_selectivity(file, page_size, &ix.name)?;
+        sel_of.insert(ix.name.clone(), if s <= 0.0 { DEFAULT_SELECTIVITY } else { s });
+    }
+    let cand = |s: usize, active: &[usize]| -> Cand {
+        let mut best: Option<IndexInfo> = None;
+        for cl in classes {
+            if !cl.iter().any(|(t, _)| *t != s && active.contains(t)) {
+                continue;
+            }
+            for (_, col) in cl.iter().filter(|(t, _)| *t == s) {
+                for ix in indexes[s].iter().filter(|x| x.matches(col) && !x.descending) {
+                    let better = match &best {
+                        None => true,
+                        Some(b) => {
+                            (ix.unique, -sel_of[&ix.name], -ix.id) > (b.unique, -sel_of[&b.name], -b.id)
+                        }
+                    };
+                    if better {
+                        best = Some(ix.clone());
+                    }
+                }
+            }
+        }
+        match best {
+            None => Cand { index: None, cost: card[s], sel: 1.0, unique: false },
+            Some(ix) => {
+                let sel = sel_of[&ix.name];
+                let cost = if ix.unique {
+                    DEFAULT_INDEX_COST + 1.0
+                } else {
+                    DEFAULT_INDEX_COST + sel * (index_pages(card[s]) + card[s])
+                };
+                let unique = ix.unique;
+                Cand { index: Some(ix), cost, sel, unique }
+            }
+        }
+    };
+    // ---- calculateStreamInfo ----
+    #[derive(Clone)]
+    struct Rel {
+        stream: usize,
+        unique: bool,
+        cost: f64,
+        card: f64,
+    }
+    fn rel_cheaper(a: &Rel, b: &Rel) -> bool {
+        if a.cost == 0.0 {
+            return true;
+        }
+        if b.cost == 0.0 {
+            return false;
+        }
+        let c = a.cost / b.cost;
+        if (0.98..=1.02).contains(&c) {
+            if a.unique == b.unique {
+                return a.card < b.card;
+            }
+            return a.unique;
+        }
+        a.cost < b.cost
+    }
+    // SortedArray::add: a binary search for the first slot the new item
+    // is not "greater" than (operator> is !cheaperThan)
+    fn sorted_add(list: &mut Vec<Rel>, r: Rel) {
+        let (mut lo, mut hi) = (0usize, list.len());
+        while hi > lo {
+            let mid = (lo + hi) / 2;
+            if !rel_cheaper(&r, &list[mid]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        list.insert(lo, r);
+    }
+    let mut rels: Vec<Vec<Rel>> = vec![Vec::new(); n];
+    let mut prev_expected = vec![0usize; n];
+    for b in 0..n {
+        for t in 0..n {
+            if b == t {
+                continue;
+            }
+            let c = cand(t, &[b]);
+            if c.index.is_none() || rels[b].iter().any(|r| r.stream == t) {
+                continue;
+            }
+            let r = Rel { stream: t, unique: c.unique, cost: c.cost, card: if c.unique { card[t] } else { card[t] * c.sel } };
+            sorted_add(&mut rels[b], r);
+            prev_expected[t] += 1;
+        }
+    }
+    let trace = std::env::var_os("FC_OPT_TRACE").is_some();
+    if trace {
+        for s in 0..n {
+            eprintln!("stream {} {} card {:.3} prev {} rels {:?}", s, names[s], card[s], prev_expected[s],
+                rels[s].iter().map(|r| (r.stream, r.unique, r.cost, r.card)).collect::<Vec<_>>());
+        }
+    }
+    let independent = |s: usize| rels[s].is_empty() && prev_expected[s] == 0;
+    let base_cost = |s: usize| card[s];
+    let stream_cheaper = |a: usize, b: usize| -> bool {
+        if independent(a) && !independent(b) {
+            return true;
+        }
+        if (prev_expected[a] as i64) - (prev_expected[b] as i64) < 0 {
+            return true;
+        }
+        base_cost(a) < base_cost(b)
+    };
+    let mut inner: Vec<usize> = Vec::new();
+    for s in 0..n {
+        let at = inner.iter().position(|&x| stream_cheaper(s, x)).unwrap_or(inner.len());
+        inner.insert(at, s);
+    }
+    // ---- findJoinOrder / findBestOrder ----
+    let mut used = vec![false; n];
+    // a river: its streams in order, each with "hashed onto the priors"
+    let mut rivers: Vec<Vec<(usize, bool)>> = Vec::new();
+    loop {
+        let remaining = inner.iter().filter(|&&s| !used[s]).count();
+        if remaining == 0 {
+            break;
+        }
+        let mut best: Vec<(usize, bool)> = Vec::new();
+        let mut best_cost = 0.0f64;
+        for &s in &inner {
+            if !used[s] && independent(s) && (best.is_empty() || base_cost(s) < best_cost) {
+                best = vec![(s, false)];
+                best_cost = base_cost(s);
+            }
+        }
+        if best.is_empty() {
+            for &start in &inner {
+                if used[start] {
+                    continue;
+                }
+                let mut path: Vec<(usize, bool)> = Vec::new();
+                let mut process: Vec<Rel> = Vec::new();
+                let mut on_path = used.clone();
+                let (mut cost, mut cardn) = (0.0f64, 1.0f64);
+                let mut s = start;
+                loop {
+                    // estimateCost
+                    let active: Vec<usize> = path.iter().map(|(x, _)| *x).collect();
+                    let c = cand(s, &active);
+                    let loop_cost = c.cost * cardn;
+                    let mut pos_cost = loop_cost;
+                    let mut current = card[s] * c.sel;
+                    if c.unique && current > MINIMUM_CARDINALITY {
+                        current = MINIMUM_CARDINALITY;
+                    }
+                    let avoid_hash = card[s] <= MINIMUM_CARDINALITY;
+                    let mut hashed = false;
+                    if !path.is_empty() && !avoid_hash {
+                        let hash_card = card[s];
+                        let hash_cost = base_cost(s) + hash_card * (MEMCOPY + HASHING) + cardn * (HASHING + current * MEMCOPY);
+                        if hash_cost <= loop_cost && c.index.is_some() {
+                            pos_cost = hash_cost;
+                            hashed = true;
+                        }
+                    }
+                    let new_cost = cost + pos_cost;
+                    if trace {
+                        eprintln!("  start {} pos {} stream {} cost {:.4} hashed {} card {:.4}", start, path.len(), s, cost + pos_cost, hashed, cardn * current);
+                    }
+                    let new_card = cardn * current;
+                    path.push((s, hashed));
+                    if path.len() > best.len() || (path.len() == best.len() && new_cost < best_cost) {
+                        best = path.clone();
+                        best_cost = new_cost;
+                    }
+                    on_path[s] = true;
+                    if path.len() == remaining || (best.len() == remaining && best_cost < new_cost) {
+                        break;
+                    }
+                    // the stream's relationships join the process list
+                    let active: Vec<usize> = path.iter().map(|(x, _)| *x).collect();
+                    for r in &rels[s] {
+                        if on_path[r.stream] {
+                            continue;
+                        }
+                        let _ = &active;
+                        if let Some(i) = process.iter().position(|p| p.stream == r.stream) {
+                            if rel_cheaper(r, &process[i]) {
+                                process.remove(i);
+                            } else {
+                                continue;
+                            }
+                        }
+                        sorted_add(&mut process, r.clone());
+                    }
+                    match process.iter().find(|p| !on_path[p.stream]) {
+                        Some(p) => {
+                            s = p.stream;
+                            cost = new_cost;
+                            cardn = new_card;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if trace {
+            eprintln!("river {:?} cost {:.4}", best, best_cost);
+        }
+        for (s, _) in &best {
+            used[*s] = true;
+        }
+        rivers.push(best);
+    }
+    // ---- formRiver ----
+    let stream_node = |s: usize, access: Access| PlanNode::Stream(Stream { name: names[s].clone(), access });
+    let mut river_nodes: Vec<(PlanNode, f64, Vec<usize>)> = Vec::new();
+    for river in &rivers {
+        let mut rsbs: Vec<(PlanNode, f64)> = Vec::new();
+        let mut placed: Vec<usize> = Vec::new();
+        for (k, (s, hashed)) in river.iter().enumerate() {
+            if k > 0 && *hashed {
+                let prior = if rsbs.len() == 1 {
+                    rsbs.pop().unwrap()
+                } else {
+                    let c = rsbs.iter().map(|(_, c)| c).product::<f64>();
+                    (PlanNode::Join(rsbs.drain(..).map(|(n, _)| n).collect()), c)
+                };
+                let me = (stream_node(*s, Access::Natural), card[*s]);
+                let parts = if me.1 > prior.1 && placed.len() == 1 { vec![me.clone(), prior.clone()] } else { vec![prior.clone(), me.clone()] };
+                rsbs.clear();
+                // HashJoin's cardinality: its inputs' product times the
+                // stream's match selectivity (HashJoin.cpp init)
+                let sel = cand(*s, &placed).sel;
+                rsbs.push((PlanNode::Hash(parts.into_iter().map(|(n, _)| n).collect()), prior.1 * me.1 * sel));
+            } else {
+                let c = cand(*s, &placed);
+                match c.index {
+                    Some(ix) => rsbs.push((stream_node(*s, Access::Index(vec![ix.name])), card[*s] * c.sel)),
+                    None => rsbs.push((stream_node(*s, Access::Natural), card[*s])),
+                }
+            }
+            placed.push(*s);
+        }
+        let node = if rsbs.len() == 1 {
+            rsbs.pop().unwrap()
+        } else {
+            let c = rsbs.iter().map(|(_, c)| c).product::<f64>();
+            (PlanNode::Join(rsbs.into_iter().map(|(n, _)| n).collect()), c)
+        };
+        river_nodes.push((node.0, node.1, placed));
+    }
+    // ---- generateEquiJoin, converted with its quirks ----
+    // The conjuncts it walks: the ON equalities in reverse ON order (the
+    // order the engine's conjunct array holds them), then the equalities
+    // distributeEqualities injected (every pair of a value class not
+    // written). Each is (stream, column) = (stream, column).
+    let mut conjuncts: Vec<((usize, String), (usize, String))> = Vec::new();
+    for on in ons.iter().rev() {
+        for clause in split_kw(on, "AND") {
+            let Some((a, b)) = clause.split_once('=') else { continue };
+            let (Some((aq, ac)), Some((bq, bc))) = (a.trim().split_once('.'), b.trim().split_once('.')) else { continue };
+            let (Some(ai), Some(bi)) = (qual_of(aq), qual_of(bq)) else { continue };
+            let norm = |c: &str| c.trim().trim_matches('"').to_ascii_uppercase();
+            conjuncts.push(((ai, norm(ac)), (bi, norm(bc))));
+        }
+    }
+    for cl in classes {
+        for x in 0..cl.len() {
+            for y in x + 1..cl.len() {
+                let (a, b) = ((cl[x].0, cl[x].1.to_ascii_uppercase()), (cl[y].0, cl[y].1.to_ascii_uppercase()));
+                let written = conjuncts.iter().any(|(p, q)| (*p == a && *q == b) || (*p == b && *q == a));
+                if !written && a.0 != b.0 {
+                    conjuncts.push((a, b));
+                }
+            }
+        }
+    }
+    loop {
+        let rn = river_nodes.len();
+        if rn < 2 {
+            break;
+        }
+        let river_of = |s: usize| river_nodes.iter().position(|r| r.2.contains(&s));
+        // the class rows: one slot per river. The search for a row to
+        // extend compares the conjunct's sides with the FIRST row's slots
+        // only (`classes[i]`, not `eq_class[i]`), so it extends row 0 or
+        // opens a new row
+        let mut rows: Vec<Vec<Option<(usize, String)>>> = Vec::new();
+        for (n1, n2) in &conjuncts {
+            let (r1, r2) = (river_of(n1.0), river_of(n2.0));
+            if r1 == r2 {
+                continue; // USED inside one river
+            }
+            let (mut node1, mut node2) = (n1.clone(), n2.clone());
+            for i in 0..rn {
+                if river_of(node1.0) != Some(i) {
+                    if river_of(node2.0) != Some(i) {
+                        continue;
+                    }
+                    std::mem::swap(&mut node1, &mut node2);
+                }
+                for j in i + 1..rn {
+                    if river_of(node2.0) == Some(j) {
+                        let hit = rows.first().is_some_and(|r0| r0[i].as_ref() == Some(&node1) || r0[j].as_ref() == Some(&node2));
+                        if !hit {
+                            rows.push(vec![None; rn]);
+                        }
+                        let row = if hit { 0 } else { rows.len() - 1 };
+                        rows[row][i] = Some(node1.clone());
+                        rows[row][j] = Some(node2.clone());
+                    }
+                }
+            }
+        }
+        let count = |r: &Vec<Option<(usize, String)>>| r.iter().filter(|x| x.is_some()).count();
+        let mut best: Option<usize> = None;
+        for (k, r) in rows.iter().enumerate() {
+            if best.is_none_or(|b| count(r) > count(&rows[b])) {
+                best = Some(k);
+            }
+        }
+        let Some(best) = best else { break };
+        let mask: Vec<usize> = (0..rn).filter(|&i| rows[best][i].is_some()).collect();
+        // rows covering every selected river key the join too
+        let keys = rows.iter().filter(|r| mask.iter().all(|&i| r[i].is_some())).count();
+        let mut joined: Vec<(PlanNode, f64, Vec<usize>)> = mask.iter().map(|&r| river_nodes[r].clone()).collect();
+        let mut maxpos = 0usize;
+        let mut max1 = 0.0f64;
+        for (i, r) in joined.iter().enumerate() {
+            if r.1 > max1 {
+                max1 = r.1;
+                maxpos = i;
+            }
+        }
+        joined.swap(0, maxpos);
+        let lowest = mask[0];
+        // HashJoin's cardinality: the product of the joined rivers' times
+        // 0.001 per key of each sub-stream (HashJoin.cpp init)
+        let lead_card = joined.iter().map(|r| r.1).product::<f64>()
+            * REDUCE_SELECTIVITY_FACTOR_EQUALITY.powi(((joined.len() - 1) * keys) as i32);
+        let streams_all: Vec<usize> = joined.iter().flat_map(|r| r.2.clone()).collect();
+        let node = PlanNode::Hash(joined.into_iter().map(|r| r.0).collect());
+        for &r in mask.iter().rev() {
+            river_nodes.remove(r);
+        }
+        river_nodes.insert(lowest, (node, lead_card, streams_all));
+    }
+    let node = if river_nodes.len() == 1 {
+        river_nodes.pop().unwrap().0
+    } else {
+        PlanNode::Join(river_nodes.into_iter().map(|r| r.0).collect())
+    };
+    // a flat JOIN or HASH of plain streams is the flat plan
+    let flat = |parts: &Vec<PlanNode>| -> Option<Vec<Stream>> {
+        parts.iter().map(|p| match p { PlanNode::Stream(s) => Some(s.clone()), _ => None }).collect()
+    };
+    Ok(match &node {
+        PlanNode::Join(parts) if flat(parts).is_some() => {
+            Plan { streams: flat(parts).unwrap(), combine: Combine::Join, sorted: false, node: None }
+        }
+        PlanNode::Hash(parts) if flat(parts).is_some() => {
+            Plan { streams: flat(parts).unwrap(), combine: Combine::Hash, sorted: false, node: None }
+        }
+        _ => {
+            let mut streams = Vec::new();
+            fn walk(n: &PlanNode, out: &mut Vec<Stream>) {
+                match n {
+                    PlanNode::Stream(s) => out.push(s.clone()),
+                    PlanNode::Join(p) | PlanNode::Hash(p) => p.iter().for_each(|x| walk(x, out)),
+                }
+            }
+            walk(&node, &mut streams);
+            Plan { streams, combine: Combine::Join, sorted: false, node: Some(node) }
+        }
+    })
+}
+
 /// The column THIS stream contributes to an ON clause.
 fn own_key_column(on: &str, name: &str) -> Result<String, String> {
     let bare = name.trim_matches('"').rsplit('.').next().unwrap_or(name).to_string();
@@ -2004,7 +2468,10 @@ pub fn cardinality(file: &fire_crab_ods::Image, page_size: usize, table: &str) -
     let rel = resolve_relation(file, page_size, table)
         .ok_or_else(|| format!("no table {}", table))?;
     let pages = relation_data_pages(file, page_size, rel);
-    let data_pages = pages.len();
+    // DPM_data_pages counts the slots whose page is neither secondary nor
+    // EMPTY - an extent allocates its pages ahead of the rows, and those
+    // still empty are not counted (b1500: 16 pages allocated, 11 counted)
+    let data_pages = fire_crab_ods::relation_primary_data_pages(file, page_size, rel) as usize;
     if data_pages == 0 {
         return Ok(MINIMUM_CARDINALITY);
     }

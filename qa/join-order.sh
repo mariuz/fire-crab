@@ -1,0 +1,377 @@
+#!/bin/bash
+# INNER JOIN ORDER for chains of three to five streams, against the engine's
+# own PLAN. Each statement joins populated tables - 0 to 3000 rows, each
+# with a unique, a plain or a low-selectivity (`V = MOD(ID, 7)`) index on
+# one column or none - by plain equalities, in chains and stars, and
+# `fcopt plan` must print the engine's line: the river the engine's
+# findJoinOrder walks (indexed relationships, estimateCost's loop-against-
+# hash pricing), the HASH formRiver builds onto a loop, and the rivers
+# generateEquiJoin hashes together, the largest leading.
+#
+# The 200 statements are a sample of 700 generated ones (seeded), every one
+# of which fcopt answered as the engine did; the page-count estimate they
+# depend on is DPM_data_pages' (a slot whose page is EMPTY is not counted).
+#
+#   qa/join-order.sh
+#
+# Builds its own scratch database.
+
+set -u
+FCOPT="${FCOPT:-$(dirname "$0")/../target/release/fcopt}"
+ISQL="${ISQL:-isql}"
+U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
+D=/tmp/fbhandson
+DB="$D/fc-joinorder.fdb"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+
+mkdir -p "$D"; rm -f "$DB"
+"$ISQL" -q -b -user "$U" -pas "$P" <<EOF >"$T/create.log" 2>&1 || { echo "FAIL create"; cat "$T/create.log"; exit 1; }
+CREATE DATABASE '$DB' USER '$U' PASSWORD '$P' PAGE_SIZE 8192;
+CREATE TABLE T0U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T0N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T0V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T0X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T1U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T1N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T1V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T1X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T5U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T5N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T5V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T5X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T10U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T10N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T10V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T10X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T20U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T20N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T20V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T20X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T50U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T50N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T50V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T50X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T100U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T100N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T100V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T100X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T200U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T200N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T200V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T200X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T1000U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T1000N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T1000V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T1000X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T2000U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T2000N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T2000V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T2000X (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T3000U (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T3000N (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T3000V (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE T3000X (ID INTEGER NOT NULL, V INTEGER);
+COMMIT;
+INSERT INTO T1U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO T1N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO T1V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO T1X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO T5U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO T5N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO T5V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO T5X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO T10U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 10) G(X);
+INSERT INTO T10N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 10) G(X);
+INSERT INTO T10V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 10) G(X);
+INSERT INTO T10X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 10) G(X);
+INSERT INTO T20U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO T20N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO T20V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO T20X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO T50U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 50) G(X);
+INSERT INTO T50N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 50) G(X);
+INSERT INTO T50V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 50) G(X);
+INSERT INTO T50X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 50) G(X);
+INSERT INTO T100U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 100) G(X);
+INSERT INTO T100N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 100) G(X);
+INSERT INTO T100V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 100) G(X);
+INSERT INTO T100X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 100) G(X);
+INSERT INTO T200U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO T200N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO T200V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO T200X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO T1000U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 1000) G(X);
+INSERT INTO T1000N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 1000) G(X);
+INSERT INTO T1000V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 1000) G(X);
+INSERT INTO T1000X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 1000) G(X);
+INSERT INTO T2000U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO T2000N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO T2000V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO T2000X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO T3000U SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 3000) G(X);
+INSERT INTO T3000N SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 3000) G(X);
+INSERT INTO T3000V SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 3000) G(X);
+INSERT INTO T3000X SELECT X, MOD(X, 7) FROM GENERATE_SERIES(1, 3000) G(X);
+COMMIT;
+CREATE UNIQUE INDEX T0U_ID ON T0U (ID);
+CREATE INDEX T0N_ID ON T0N (ID);
+CREATE INDEX T0V_V ON T0V (V);
+CREATE UNIQUE INDEX T1U_ID ON T1U (ID);
+CREATE INDEX T1N_ID ON T1N (ID);
+CREATE INDEX T1V_V ON T1V (V);
+CREATE UNIQUE INDEX T5U_ID ON T5U (ID);
+CREATE INDEX T5N_ID ON T5N (ID);
+CREATE INDEX T5V_V ON T5V (V);
+CREATE UNIQUE INDEX T10U_ID ON T10U (ID);
+CREATE INDEX T10N_ID ON T10N (ID);
+CREATE INDEX T10V_V ON T10V (V);
+CREATE UNIQUE INDEX T20U_ID ON T20U (ID);
+CREATE INDEX T20N_ID ON T20N (ID);
+CREATE INDEX T20V_V ON T20V (V);
+CREATE UNIQUE INDEX T50U_ID ON T50U (ID);
+CREATE INDEX T50N_ID ON T50N (ID);
+CREATE INDEX T50V_V ON T50V (V);
+CREATE UNIQUE INDEX T100U_ID ON T100U (ID);
+CREATE INDEX T100N_ID ON T100N (ID);
+CREATE INDEX T100V_V ON T100V (V);
+CREATE UNIQUE INDEX T200U_ID ON T200U (ID);
+CREATE INDEX T200N_ID ON T200N (ID);
+CREATE INDEX T200V_V ON T200V (V);
+CREATE UNIQUE INDEX T1000U_ID ON T1000U (ID);
+CREATE INDEX T1000N_ID ON T1000N (ID);
+CREATE INDEX T1000V_V ON T1000V (V);
+CREATE UNIQUE INDEX T2000U_ID ON T2000U (ID);
+CREATE INDEX T2000N_ID ON T2000N (ID);
+CREATE INDEX T2000V_V ON T2000V (V);
+CREATE UNIQUE INDEX T3000U_ID ON T3000U (ID);
+CREATE INDEX T3000N_ID ON T3000N (ID);
+CREATE INDEX T3000V_V ON T3000V (V);
+COMMIT;
+EOF
+
+cat > "$T/q.txt" <<'EOF'
+select count(*) from t100n a0 join t10n a1 on a1.id = a0.id join t1000u a2 on a2.id = a1.id
+select count(*) from t1x a0 join t1000n a1 on a1.id = a0.id join t1n a2 on a2.id = a1.id
+select count(*) from t3000x a0 join t10x a1 on a1.id = a0.id join t10u a2 on a2.id = a1.id
+select count(*) from t50n a0 join t10x a1 on a1.id = a0.id join t3000x a2 on a2.id = a1.id
+select count(*) from t10n a0 join t3000u a1 on a1.id = a0.id join t1000n a2 on a2.id = a1.id
+select count(*) from t100u a0 join t1000x a1 on a1.id = a0.id join t3000x a2 on a2.id = a0.id
+select count(*) from t1000u a0 join t3000x a1 on a1.id = a0.id join t3000u a2 on a2.id = a1.id
+select count(*) from t1x a0 join t10x a1 on a1.id = a0.id join t10n a2 on a2.id = a1.id
+select count(*) from t3000n a0 join t1n a1 on a1.id = a0.id join t1000x a2 on a2.id = a0.id
+select count(*) from t10u a0 join t100n a1 on a1.id = a0.id join t1n a2 on a2.id = a1.id
+select count(*) from t3000u a0 join t10u a1 on a1.id = a0.id join t3000n a2 on a2.id = a0.id
+select count(*) from t50u a0 join t3000n a1 on a1.id = a0.id join t100x a2 on a2.id = a1.id
+select count(*) from t50u a0 join t50n a1 on a1.id = a0.id join t1000u a2 on a2.id = a1.id
+select count(*) from t100x a0 join t3000x a1 on a1.id = a0.id join t1x a2 on a2.id = a1.id
+select count(*) from t1000u a0 join t50u a1 on a1.id = a0.id join t3000u a2 on a2.id = a1.id
+select count(*) from t1000x a0 join t10n a1 on a1.id = a0.id join t3000u a2 on a2.id = a0.id
+select count(*) from t50u a0 join t100u a1 on a1.id = a0.id join t50n a2 on a2.id = a0.id
+select count(*) from t10x a0 join t1u a1 on a1.id = a0.id join t10n a2 on a2.id = a1.id
+select count(*) from t50x a0 join t1n a1 on a1.id = a0.id join t10u a2 on a2.id = a0.id
+select count(*) from t3000n a0 join t50x a1 on a1.id = a0.id join t50u a2 on a2.id = a0.id
+select count(*) from t10u a0 join t10n a1 on a1.id = a0.id join t100x a2 on a2.id = a1.id
+select count(*) from t100n a0 join t1000n a1 on a1.id = a0.id join t50u a2 on a2.id = a0.id
+select count(*) from t10u a0 join t50n a1 on a1.id = a0.id join t3000x a2 on a2.id = a1.id
+select count(*) from t1x a0 join t50x a1 on a1.id = a0.id join t1n a2 on a2.id = a1.id
+select count(*) from t1u a0 join t100n a1 on a1.id = a0.id join t1000n a2 on a2.id = a0.id
+select count(*) from t100u a0 join t1000x a1 on a1.id = a0.id join t10x a2 on a2.id = a0.id
+select count(*) from t3000u a0 join t1000u a1 on a1.id = a0.id join t100u a2 on a2.id = a1.id
+select count(*) from t10x a0 join t1n a1 on a1.id = a0.id join t1x a2 on a2.id = a0.id
+select count(*) from t100x a0 join t100n a1 on a1.id = a0.id join t3000n a2 on a2.id = a1.id
+select count(*) from t50n a0 join t3000n a1 on a1.id = a0.id join t1u a2 on a2.id = a1.id
+select count(*) from t1000u a0 join t100n a1 on a1.id = a0.id join t3000u a2 on a2.id = a1.id
+select count(*) from t100x a0 join t10u a1 on a1.id = a0.id join t1000u a2 on a2.id = a0.id
+select count(*) from t3000u a0 join t50x a1 on a1.id = a0.id join t1x a2 on a2.id = a0.id
+select count(*) from t10n a0 join t100n a1 on a1.id = a0.id join t50x a2 on a2.id = a0.id
+select count(*) from t1000x a0 join t3000x a1 on a1.id = a0.id join t10u a2 on a2.id = a1.id
+select count(*) from t1x a0 join t3000x a1 on a1.id = a0.id join t10n a2 on a2.id = a0.id
+select count(*) from t3000u a0 join t1000x a1 on a1.id = a0.id join t1000u a2 on a2.id = a0.id
+select count(*) from t50u a0 join t1u a1 on a1.id = a0.id join t100u a2 on a2.id = a0.id
+select count(*) from t100u a0 join t10n a1 on a1.id = a0.id join t50n a2 on a2.id = a0.id
+select count(*) from t1000n a0 join t1000x a1 on a1.id = a0.id join t10n a2 on a2.id = a0.id
+select count(*) from t50n a0 join t100u a1 on a1.id = a0.id join t3000u a2 on a2.id = a0.id
+select count(*) from t10n a0 join t50u a1 on a1.id = a0.id join t50n a2 on a2.id = a1.id
+select count(*) from t3000n a0 join t50u a1 on a1.id = a0.id join t1000u a2 on a2.id = a0.id
+select count(*) from t1000x a0 join t1000n a1 on a1.id = a0.id join t100u a2 on a2.id = a1.id
+select count(*) from t10u a0 join t50n a1 on a1.id = a0.id join t10n a2 on a2.id = a1.id
+select count(*) from t50x a0 join t3000n a1 on a1.id = a0.id join t1000n a2 on a2.id = a1.id
+select count(*) from t100n a0 join t50n a1 on a1.id = a0.id join t3000u a2 on a2.id = a1.id
+select count(*) from t50n a0 join t1000n a1 on a1.id = a0.id join t100x a2 on a2.id = a1.id
+select count(*) from t3000u a0 join t50u a1 on a1.id = a0.id join t100u a2 on a2.id = a1.id
+select count(*) from t10n a0 join t1000u a1 on a1.id = a0.id join t1n a2 on a2.id = a1.id
+select count(*) from t100n a0 join t50u a1 on a1.id = a0.id join t10x a2 on a2.id = a0.id
+select count(*) from t100x a0 join t1000n a1 on a1.id = a0.id join t10u a2 on a2.id = a1.id
+select count(*) from t100x a0 join t3000u a1 on a1.id = a0.id join t1u a2 on a2.id = a0.id
+select count(*) from t100x a0 join t50x a1 on a1.id = a0.id join t100n a2 on a2.id = a1.id
+select count(*) from t50x a0 join t1000n a1 on a1.id = a0.id join t3000u a2 on a2.id = a1.id
+select count(*) from t1000u a0 join t10x a1 on a1.id = a0.id join t50n a2 on a2.id = a1.id join t50u a3 on a3.id = a2.id
+select count(*) from t10x a0 join t50n a1 on a1.id = a0.id join t10n a2 on a2.id = a0.id join t50u a3 on a3.id = a0.id
+select count(*) from t50n a0 join t10n a1 on a1.id = a0.id join t100u a2 on a2.id = a1.id join t1000x a3 on a3.id = a2.id
+select count(*) from t50n a0 join t1000x a1 on a1.id = a0.id join t100x a2 on a2.id = a0.id join t1u a3 on a3.id = a0.id
+select count(*) from t100x a0 join t100n a1 on a1.id = a0.id join t10n a2 on a2.id = a1.id join t1u a3 on a3.id = a2.id
+select count(*) from t3000x a0 join t3000u a1 on a1.id = a0.id join t1x a2 on a2.id = a1.id join t50u a3 on a3.id = a2.id
+select count(*) from t1000n a0 join t3000x a1 on a1.id = a0.id join t1u a2 on a2.id = a0.id join t3000n a3 on a3.id = a0.id
+select count(*) from t10n a0 join t1u a1 on a1.id = a0.id join t1n a2 on a2.id = a1.id join t50x a3 on a3.id = a2.id
+select count(*) from t100u a0 join t10n a1 on a1.id = a0.id join t1n a2 on a2.id = a0.id join t1000x a3 on a3.id = a0.id
+select count(*) from t1000u a0 join t100x a1 on a1.id = a0.id join t10u a2 on a2.id = a1.id join t1x a3 on a3.id = a2.id
+select count(*) from t100x a0 join t1000x a1 on a1.id = a0.id join t3000n a2 on a2.id = a1.id join t1x a3 on a3.id = a2.id
+select count(*) from t1x a0 join t1000x a1 on a1.id = a0.id join t1n a2 on a2.id = a1.id join t1u a3 on a3.id = a2.id
+select count(*) from t50n a0 join t1x a1 on a1.id = a0.id join t100x a2 on a2.id = a0.id join t100u a3 on a3.id = a0.id
+select count(*) from t50u a0 join t10x a1 on a1.id = a0.id join t1000u a2 on a2.id = a0.id join t1x a3 on a3.id = a0.id
+select count(*) from t100x a0 join t50x a1 on a1.id = a0.id join t1000u a2 on a2.id = a1.id join t10x a3 on a3.id = a2.id
+select count(*) from t50n a0 join t10n a1 on a1.id = a0.id join t100u a2 on a2.id = a0.id join t3000u a3 on a3.id = a0.id
+select count(*) from t100u a0 join t10u a1 on a1.id = a0.id join t100x a2 on a2.id = a1.id join t50x a3 on a3.id = a2.id
+select count(*) from t50x a0 join t1000u a1 on a1.id = a0.id join t3000x a2 on a2.id = a1.id join t1u a3 on a3.id = a2.id
+select count(*) from t10x a0 join t1n a1 on a1.id = a0.id join t10u a2 on a2.id = a1.id join t1u a3 on a3.id = a2.id
+select count(*) from t1000x a0 join t1x a1 on a1.id = a0.id join t3000x a2 on a2.id = a1.id join t3000n a3 on a3.id = a2.id
+select count(*) from t200n a0 join t20v a1 on a1.id = a0.v join t200u a2 on a2.v = a1.v join t200v a3 on a3.id = a0.id
+select count(*) from t200v a0 join t1v a1 on a1.id = a0.id join t200u a2 on a2.id = a0.v join t1x a3 on a3.id = a1.v
+select count(*) from t20x a0 join t20u a1 on a1.id = a0.id join t2000v a2 on a2.v = a0.id
+select count(*) from t2000x a0 join t1u a1 on a1.id = a0.id join t20n a2 on a2.id = a1.id
+select count(*) from t200v a0 join t2000u a1 on a1.v = a0.id join t1x a2 on a2.v = a1.id
+select count(*) from t0n a0 join t200u a1 on a1.v = a0.v join t5u a2 on a2.id = a1.id
+select count(*) from t1n a0 join t5n a1 on a1.id = a0.id join t5x a2 on a2.id = a0.id
+select count(*) from t200v a0 join t0u a1 on a1.id = a0.v join t200x a2 on a2.v = a0.id join t2000n a3 on a3.id = a0.v
+select count(*) from t5u a0 join t0u a1 on a1.v = a0.v join t5x a2 on a2.v = a0.id join t5n a3 on a3.v = a1.id
+select count(*) from t20v a0 join t20x a1 on a1.id = a0.id join t5u a2 on a2.v = a1.id
+select count(*) from t5x a0 join t0v a1 on a1.id = a0.v join t2000n a2 on a2.id = a0.v join t1v a3 on a3.id = a2.id join t20x a4 on a4.id = a1.id
+select count(*) from t1x a0 join t20u a1 on a1.v = a0.id join t0v a2 on a2.v = a1.id
+select count(*) from t1u a0 join t200u a1 on a1.id = a0.v join t2000x a2 on a2.id = a0.id join t2000n a3 on a3.v = a2.id
+select count(*) from t0v a0 join t2000v a1 on a1.id = a0.id join t1n a2 on a2.id = a1.id join t200n a3 on a3.id = a1.id
+select count(*) from t0x a0 join t20x a1 on a1.v = a0.v join t2000x a2 on a2.v = a1.id join t200v a3 on a3.v = a2.id
+select count(*) from t1u a0 join t2000x a1 on a1.id = a0.id join t0v a2 on a2.id = a1.v
+select count(*) from t0x a0 join t1v a1 on a1.id = a0.v join t1n a2 on a2.v = a0.id
+select count(*) from t20v a0 join t5x a1 on a1.v = a0.id join t2000x a2 on a2.v = a0.id join t20u a3 on a3.id = a1.v
+select count(*) from t0x a0 join t0u a1 on a1.id = a0.id join t5x a2 on a2.id = a1.id join t2000u a3 on a3.id = a2.v
+select count(*) from t2000u a0 join t20u a1 on a1.id = a0.id join t0u a2 on a2.id = a1.v
+select count(*) from t2000u a0 join t5u a1 on a1.id = a0.id join t200n a2 on a2.v = a0.id join t5n a3 on a3.id = a2.id
+select count(*) from t0n a0 join t5x a1 on a1.id = a0.id join t200u a2 on a2.id = a1.v
+select count(*) from t1v a0 join t1x a1 on a1.v = a0.id join t200u a2 on a2.id = a0.id
+select count(*) from t1v a0 join t20v a1 on a1.id = a0.id join t20n a2 on a2.id = a1.v join t2000x a3 on a3.id = a2.id
+select count(*) from t20x a0 join t2000x a1 on a1.id = a0.id join t2000v a2 on a2.id = a0.v
+select count(*) from t20u a0 join t200n a1 on a1.id = a0.id join t1u a2 on a2.id = a1.id
+select count(*) from t0v a0 join t0u a1 on a1.id = a0.v join t2000u a2 on a2.id = a1.v
+select count(*) from t0u a0 join t20u a1 on a1.v = a0.v join t0v a2 on a2.v = a0.id
+select count(*) from t1v a0 join t1n a1 on a1.v = a0.id join t5x a2 on a2.v = a1.v
+select count(*) from t0n a0 join t2000n a1 on a1.id = a0.id join t1x a2 on a2.id = a1.v
+select count(*) from t0x a0 join t20x a1 on a1.v = a0.v join t2000v a2 on a2.id = a1.id join t20v a3 on a3.id = a1.v
+select count(*) from t1u a0 join t0x a1 on a1.v = a0.id join t2000n a2 on a2.id = a0.v join t20u a3 on a3.id = a2.id join t20v a4 on a4.v = a2.id
+select count(*) from t2000u a0 join t5v a1 on a1.id = a0.v join t20v a2 on a2.id = a0.v join t20u a3 on a3.v = a2.id join t0v a4 on a4.id = a1.id
+select count(*) from t0u a0 join t2000x a1 on a1.id = a0.v join t20u a2 on a2.id = a0.id join t200x a3 on a3.id = a0.id
+select count(*) from t2000v a0 join t5v a1 on a1.id = a0.id join t0v a2 on a2.v = a1.id join t5x a3 on a3.v = a0.v
+select count(*) from t20u a0 join t200x a1 on a1.id = a0.id join t200v a2 on a2.id = a1.id join t2000u a3 on a3.id = a2.id join t0u a4 on a4.id = a3.id
+select count(*) from t200u a0 join t5v a1 on a1.id = a0.id join t20n a2 on a2.id = a0.v
+select count(*) from t20n a0 join t200v a1 on a1.v = a0.id join t1n a2 on a2.id = a0.v join t1x a3 on a3.id = a0.v
+select count(*) from t5v a0 join t20x a1 on a1.id = a0.id join t1u a2 on a2.v = a1.id
+select count(*) from t1u a0 join t5v a1 on a1.id = a0.id join t2000v a2 on a2.id = a1.v join t20v a3 on a3.id = a2.id join t20n a4 on a4.v = a1.id
+select count(*) from t200x a0 join t200v a1 on a1.id = a0.v join t5n a2 on a2.id = a0.id
+select count(*) from t200u a0 join t2000u a1 on a1.v = a0.id join t2000n a2 on a2.v = a0.id
+select count(*) from t0u a0 join t200x a1 on a1.v = a0.id join t20x a2 on a2.id = a0.id join t20n a3 on a3.v = a0.v
+select count(*) from t0n a0 join t5v a1 on a1.v = a0.id join t20n a2 on a2.id = a0.id join t20v a3 on a3.id = a2.id
+select count(*) from t0n a0 join t1n a1 on a1.v = a0.id join t20u a2 on a2.id = a0.id
+select count(*) from t20u a0 join t20n a1 on a1.id = a0.id join t0v a2 on a2.v = a0.id join t0n a3 on a3.id = a2.v
+select count(*) from t1u a0 join t200u a1 on a1.id = a0.id join t200x a2 on a2.id = a1.id
+select count(*) from t1u a0 join t0n a1 on a1.v = a0.id join t0u a2 on a2.v = a1.v
+select count(*) from t20x a0 join t2000v a1 on a1.id = a0.id join t5u a2 on a2.id = a0.id
+select count(*) from t200v a0 join t5n a1 on a1.id = a0.id join t20x a2 on a2.id = a0.id join t2000x a3 on a3.id = a1.v
+select count(*) from t20v a0 join t20u a1 on a1.id = a0.id join t0n a2 on a2.id = a1.id join t1u a3 on a3.v = a0.id
+select count(*) from t0u a0 join t5v a1 on a1.v = a0.id join t2000v a2 on a2.id = a0.id
+select count(*) from t1n a0 join t200u a1 on a1.id = a0.v join t2000x a2 on a2.id = a1.id join t1u a3 on a3.v = a2.id join t0v a4 on a4.id = a0.v
+select count(*) from t5n a0 join t1x a1 on a1.v = a0.v join t2000u a2 on a2.id = a0.v join t1n a3 on a3.id = a1.id join t0u a4 on a4.id = a3.v
+select count(*) from t2000x a0 join t200x a1 on a1.v = a0.v join t20n a2 on a2.v = a0.id join t1u a3 on a3.id = a0.id
+select count(*) from t200n a0 join t0n a1 on a1.id = a0.id join t1u a2 on a2.id = a0.id
+select count(*) from t0u a0 join t1n a1 on a1.v = a0.id join t200n a2 on a2.id = a1.id
+select count(*) from t1x a0 join t5v a1 on a1.v = a0.v join t20u a2 on a2.id = a1.v
+select count(*) from t20u a0 join t200u a1 on a1.id = a0.id join t0n a2 on a2.id = a0.id
+select count(*) from t5x a0 join t20v a1 on a1.v = a0.v join t2000v a2 on a2.id = a0.v join t2000u a3 on a3.v = a2.id
+select count(*) from t2000x a0 join t20x a1 on a1.id = a0.id join t200n a2 on a2.id = a1.id
+select count(*) from t5u a0 join t2000u a1 on a1.v = a0.id join t1x a2 on a2.id = a1.id join t0v a3 on a3.id = a1.v
+select count(*) from t2000u a0 join t1v a1 on a1.v = a0.id join t200n a2 on a2.id = a1.id
+select count(*) from t200x a0 join t5x a1 on a1.id = a0.id join t5n a2 on a2.v = a0.v
+select count(*) from t5n a0 join t0v a1 on a1.id = a0.id join t2000n a2 on a2.id = a1.v
+select count(*) from t20u a0 join t20n a1 on a1.id = a0.v join t5u a2 on a2.v = a0.v
+select count(*) from t20n a0 join t1x a1 on a1.id = a0.id join t2000u a2 on a2.v = a1.id join t200n a3 on a3.id = a2.v
+select count(*) from t0x a0 join t5n a1 on a1.id = a0.v join t200u a2 on a2.id = a0.v join t200v a3 on a3.v = a0.v
+select count(*) from t200x a0 join t2000v a1 on a1.id = a0.id join t0x a2 on a2.v = a0.v join t20n a3 on a3.id = a2.id
+select count(*) from t20x a0 join t1v a1 on a1.v = a0.v join t2000u a2 on a2.id = a0.v
+select count(*) from t5v a0 join t20u a1 on a1.v = a0.id join t1x a2 on a2.id = a0.id join t2000n a3 on a3.id = a1.v
+select count(*) from t20n a0 join t2000u a1 on a1.id = a0.id join t5x a2 on a2.id = a0.id
+select count(*) from t200x a0 join t2000n a1 on a1.v = a0.id join t1v a2 on a2.id = a1.v
+select count(*) from t20n a0 join t20u a1 on a1.id = a0.id join t1v a2 on a2.v = a1.id
+select count(*) from t20x a0 join t2000v a1 on a1.id = a0.v join t20u a2 on a2.id = a1.v
+select count(*) from t1u a0 join t0n a1 on a1.v = a0.id join t2000v a2 on a2.id = a1.id join t5x a3 on a3.id = a1.id
+select count(*) from t0x a0 join t1x a1 on a1.id = a0.v join t5x a2 on a2.v = a1.id
+select count(*) from t200n a0 join t2000n a1 on a1.id = a0.id join t2000v a2 on a2.id = a1.v
+select count(*) from t200v a0 join t0x a1 on a1.id = a0.id join t1v a2 on a2.id = a0.v
+select count(*) from t200n a0 join t0v a1 on a1.id = a0.id join t1u a2 on a2.v = a0.id
+select count(*) from t2000n a0 join t0v a1 on a1.id = a0.id join t0u a2 on a2.id = a0.id join t5x a3 on a3.id = a1.id
+select count(*) from t1n a0 join t1x a1 on a1.v = a0.v join t2000n a2 on a2.v = a1.id
+select count(*) from t5x a0 join t2000n a1 on a1.id = a0.id join t0v a2 on a2.v = a1.id
+select count(*) from t2000v a0 join t5v a1 on a1.id = a0.id join t0n a2 on a2.v = a0.v
+select count(*) from t0u a0 join t0v a1 on a1.id = a0.id join t5n a2 on a2.id = a0.id
+select count(*) from t2000u a0 join t0v a1 on a1.id = a0.id join t20v a2 on a2.id = a0.id join t0u a3 on a3.id = a1.v
+select count(*) from t5v a0 join t1x a1 on a1.v = a0.id join t200n a2 on a2.v = a1.id join t200v a3 on a3.v = a2.id join t20u a4 on a4.id = a2.v
+select count(*) from t20v a0 join t0n a1 on a1.id = a0.v join t0v a2 on a2.id = a1.id join t5u a3 on a3.v = a0.v
+select count(*) from t2000n a0 join t1x a1 on a1.id = a0.id join t2000x a2 on a2.id = a0.id
+select count(*) from t0n a0 join t20n a1 on a1.id = a0.v join t20u a2 on a2.id = a1.id join t0u a3 on a3.id = a2.id join t200v a4 on a4.id = a0.id
+select count(*) from t5n a0 join t200n a1 on a1.id = a0.id join t200v a2 on a2.id = a1.id
+select count(*) from t200u a0 join t2000u a1 on a1.id = a0.id join t200n a2 on a2.id = a0.id
+select count(*) from t5v a0 join t5u a1 on a1.id = a0.id join t2000u a2 on a2.id = a1.id join t0n a3 on a3.id = a0.id join t2000v a4 on a4.id = a0.id
+select count(*) from t2000x a0 join t20v a1 on a1.id = a0.v join t200x a2 on a2.v = a1.id join t0x a3 on a3.id = a2.id
+select count(*) from t5v a0 join t1v a1 on a1.id = a0.v join t200x a2 on a2.id = a0.v join t0u a3 on a3.v = a1.v
+select count(*) from t200x a0 join t20u a1 on a1.id = a0.id join t1x a2 on a2.id = a1.id
+select count(*) from t2000x a0 join t200u a1 on a1.v = a0.id join t0u a2 on a2.id = a1.id
+select count(*) from t200n a0 join t200u a1 on a1.v = a0.id join t0u a2 on a2.id = a0.v join t5x a3 on a3.id = a2.id
+select count(*) from t1v a0 join t20x a1 on a1.id = a0.id join t2000v a2 on a2.v = a1.v
+select count(*) from t20x a0 join t5x a1 on a1.id = a0.v join t0n a2 on a2.v = a0.v
+select count(*) from t2000n a0 join t5v a1 on a1.v = a0.id join t0n a2 on a2.id = a1.id join t20v a3 on a3.id = a0.id join t5n a4 on a4.id = a2.id
+select count(*) from t20v a0 join t200u a1 on a1.id = a0.id join t200v a2 on a2.id = a1.id join t200n a3 on a3.v = a0.id
+select count(*) from t5n a0 join t0n a1 on a1.v = a0.id join t200u a2 on a2.id = a0.id join t5x a3 on a3.v = a2.id
+select count(*) from t200n a0 join t200u a1 on a1.id = a0.id join t0x a2 on a2.id = a0.id
+select count(*) from t20u a0 join t2000n a1 on a1.v = a0.v join t5u a2 on a2.id = a0.id
+select count(*) from t200x a0 join t5x a1 on a1.id = a0.id join t200n a2 on a2.id = a0.v
+select count(*) from t2000x a0 join t1n a1 on a1.id = a0.id join t5x a2 on a2.id = a1.v join t0n a3 on a3.id = a0.id
+select count(*) from t0x a0 join t20u a1 on a1.id = a0.v join t0u a2 on a2.id = a0.id join t20x a3 on a3.id = a0.v
+select count(*) from t0x a0 join t2000x a1 on a1.v = a0.v join t20n a2 on a2.id = a1.id join t2000n a3 on a3.id = a2.v
+select count(*) from t2000v a0 join t200x a1 on a1.id = a0.id join t1v a2 on a2.v = a1.id join t200n a3 on a3.id = a0.v
+select count(*) from t1u a0 join t2000u a1 on a1.v = a0.id join t1v a2 on a2.id = a1.id join t200x a3 on a3.v = a2.id
+select count(*) from t5x a0 join t1u a1 on a1.id = a0.id join t0v a2 on a2.id = a1.v join t200x a3 on a3.v = a2.id
+select count(*) from t200n a0 join t1u a1 on a1.v = a0.id join t5x a2 on a2.id = a1.id
+select count(*) from t5n a0 join t5x a1 on a1.id = a0.id join t20u a2 on a2.id = a1.id join t1v a3 on a3.id = a0.id join t2000x a4 on a4.v = a0.v
+select count(*) from t20n a0 join t1v a1 on a1.id = a0.id join t2000u a2 on a2.v = a1.id
+select count(*) from t1x a0 join t20v a1 on a1.id = a0.id join t0v a2 on a2.id = a0.id join t0x a3 on a3.id = a2.id join t200u a4 on a4.id = a1.id
+select count(*) from t200v a0 join t0x a1 on a1.v = a0.id join t1n a2 on a2.v = a0.id
+select count(*) from t200x a0 join t20x a1 on a1.id = a0.id join t5v a2 on a2.id = a1.id join t0n a3 on a3.v = a2.v
+select count(*) from t2000u a0 join t0n a1 on a1.v = a0.id join t20x a2 on a2.v = a0.v join t1u a3 on a3.v = a1.v
+select count(*) from t0v a0 join t1v a1 on a1.id = a0.id join t5x a2 on a2.id = a0.id join t5u a3 on a3.id = a0.id
+select count(*) from t1u a0 join t5x a1 on a1.v = a0.v join t0v a2 on a2.id = a1.id join t1x a3 on a3.id = a0.id
+select count(*) from t200x a0 join t20u a1 on a1.id = a0.id join t5v a2 on a2.id = a0.v join t1n a3 on a3.id = a0.id join t0x a4 on a4.id = a3.id
+select count(*) from t0x a0 join t20v a1 on a1.id = a0.v join t5n a2 on a2.id = a1.id
+select count(*) from t5n a0 join t5x a1 on a1.id = a0.v join t0u a2 on a2.id = a1.id join t20v a3 on a3.v = a1.id
+select count(*) from t20x a0 join t0x a1 on a1.v = a0.v join t5x a2 on a2.v = a0.id join t20u a3 on a3.v = a1.v join t5u a4 on a4.v = a0.v
+EOF
+
+# the engine's plans, one PREPARE each, in one session
+{ echo "SET PLANONLY ON;"; sed 's/$/;/' "$T/q.txt"; } | "$ISQL" -q -user "$U" -pas "$P" "$DB" 2>&1 \
+    | grep '^PLAN ' > "$T/engine.txt"
+n=$(wc -l < "$T/q.txt"); m=$(wc -l < "$T/engine.txt")
+[ "$n" = "$m" ] || { echo "FAIL the engine answered $m plans for $n statements"; exit 1; }
+
+ok=0; bad=0; i=0
+while IFS= read -r q; do
+    i=$((i + 1))
+    want=$(sed -n "${i}p" "$T/engine.txt")
+    got=$("$FCOPT" plan "$DB" "$q" 2>&1 | head -1)
+    if [ "$got" = "$want" ]; then
+        ok=$((ok + 1))
+    else
+        bad=$((bad + 1))
+        echo "DIFF $q"
+        echo "     engine: $want"
+        echo "     fcopt:  $got"
+    fi
+done < "$T/q.txt"
+echo "OK   $ok of $n join orders as the engine plans them"
+[ "$bad" = 0 ]
