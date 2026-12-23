@@ -66890,6 +66890,42 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     if wher.is_some() || order.is_some() {
         return None;
     }
+    // NOT YET either, measured over arno's join tests: a VIEW among the
+    // streams (the engine plans its base tables, `"V10" "PUBLIC"."TABLE_10"
+    // NATURAL`; opt plans the view as a table) and an OUTER join in a chain
+    // of more than two streams (the engine HASHes and reorders around the
+    // outer pair; opt nests the chain in FROM order)
+    let pieces: Vec<&str> = {
+        let mut v = Vec::new();
+        let mut rest: &str = &up_tab;
+        loop {
+            match find_word(rest, "JOIN", 0) {
+                Some(k) => {
+                    v.push(&rest[..k]);
+                    rest = &rest[k + 4..];
+                }
+                None => {
+                    v.push(rest);
+                    break;
+                }
+            }
+        }
+        v
+    };
+    let outer = ["LEFT", "RIGHT", "FULL"].iter().any(|w| find_word(&up_tab, w, 0).is_some());
+    if outer && (pieces.len() > 2 || up_tab.contains(',')) {
+        return None;
+    }
+    for piece in &pieces {
+        for part in piece.split(',') {
+            let Some(name) = part.split_whitespace().find(|w| !matches!(*w, "INNER" | "LEFT" | "RIGHT" | "FULL" | "OUTER" | "CROSS")) else {
+                continue;
+            };
+            if name.contains(['"', '(']) || is_view(dbr, &canon_ident(name)?) {
+                return None;
+            }
+        }
+    }
     let tq = match (&lone, group) {
         (Some((max, col)), None) => {
             format!("SELECT FIRST 1 {col} FROM {table}{filter} ORDER BY {col}{}", if *max { " DESC" } else { "" })
