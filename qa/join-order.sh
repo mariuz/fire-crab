@@ -12,6 +12,13 @@
 # of which fcopt answered as the engine did; the page-count estimate they
 # depend on is DPM_data_pages' (a slot whose page is EMPTY is not counted).
 #
+# The 100 after them carry a WHERE of one table's unindexed columns compared
+# with literals: each a filter whose selectivity scales that table's cost
+# and size (Retrieval::getInversion, applyFilters), copied onto every column
+# its equalities make equal (distributeEqualities), a BETWEEN split into
+# `>=` and `<=` first. A sample of the 217 of 900 generated ones fcopt
+# answers; it answers none differently from the engine.
+#
 #   qa/join-order.sh
 #
 # Builds its own scratch database.
@@ -351,6 +358,106 @@ select count(*) from t200x a0 join t20u a1 on a1.id = a0.id join t5v a2 on a2.id
 select count(*) from t0x a0 join t20v a1 on a1.id = a0.v join t5n a2 on a2.id = a1.id
 select count(*) from t5n a0 join t5x a1 on a1.id = a0.v join t0u a2 on a2.id = a1.id join t20v a3 on a3.v = a1.id
 select count(*) from t20x a0 join t0x a1 on a1.v = a0.v join t5x a2 on a2.v = a0.id join t20u a3 on a3.v = a1.v join t5u a4 on a4.v = a0.v
+select count(*) from t0v a0 join t2000v a1 on a1.id = a0.v join t20x a2 on a2.id = a1.id where a0.id <= 5
+select count(*) from t0x a0 join t20n a1 on a1.id = a0.id join t1n a2 on a2.id = a1.v where a0.v = 0 and a2.v >= 1 and a2.v between 2 and 5
+select count(*) from t20n a0 join t0n a1 on a1.id = a0.id join t5v a2 on a2.id = a1.id join t2000x a3 on a3.id = a1.v where a3.v > 100 and a0.v > 2
+select count(*) from t2000n a0 join t20n a1 on a1.id = a0.id join t0v a2 on a2.id = a1.id where a1.v > 2 and a1.v > 100
+select count(*) from t2000x a0 join t2000n a1 on a1.id = a0.v join t2000u a2 on a2.id = a0.id where a2.v > 2
+select count(*) from t20n a0 join t5n a1 on a1.id = a0.id join t1u a2 on a2.id = a1.id where a2.v >= 1 and a1.v = 3 and a0.v > 2
+select count(*) from t1v a0 join t200n a1 on a1.v = a0.id join t20n a2 on a2.id = a1.id where a2.v <= 5
+select count(*) from t0v a0 join t0u a1 on a1.v = a0.v join t200x a2 on a2.id = a1.id join t20n a3 on a3.v = a2.id join t0n a4 on a4.id = a2.id where a0.id > 100
+select count(*) from t200u a0 join t1n a1 on a1.id = a0.id join t0n a2 on a2.id = a1.id join t1u a3 on a3.id = a1.id where a3.v > 2
+select count(*) from t1u a0 join t2000u a1 on a1.id = a0.id join t1n a2 on a2.id = a0.id where a0.v = 3
+select count(*) from t5v a0 join t2000x a1 on a1.id = a0.v join t1u a2 on a2.id = a1.id where a0.id >= 1
+select count(*) from t20n a0 join t1x a1 on a1.id = a0.v join t5u a2 on a2.id = a0.v join t0u a3 on a3.id = a0.v where a3.v > 2
+select count(*) from t0v a0 join t20x a1 on a1.v = a0.id join t20v a2 on a2.id = a0.v where a1.id > 100
+select count(*) from t0x a0 join t200x a1 on a1.v = a0.id join t200n a2 on a2.id = a1.id where a2.v < 4
+select count(*) from t20v a0 join t1u a1 on a1.id = a0.v join t20u a2 on a2.id = a1.id where a2.v = 0
+select count(*) from t1x a0 join t5n a1 on a1.id = a0.id join t0u a2 on a2.id = a1.v join t20n a3 on a3.id = a2.id where a2.v = 3
+select count(*) from t0u a0 join t1x a1 on a1.id = a0.id join t1u a2 on a2.id = a1.id join t2000v a3 on a3.v = a2.id where a0.v between 2 and 5 and a0.v = 3 and a3.id < 4
+select count(*) from t1u a0 join t2000u a1 on a1.id = a0.v join t200n a2 on a2.id = a0.v where a2.v < 4 and a2.v = 3
+select count(*) from t20x a0 join t2000v a1 on a1.v = a0.id join t20u a2 on a2.id = a0.id where a1.id = 0
+select count(*) from t2000u a0 join t0x a1 on a1.id = a0.id join t200n a2 on a2.id = a1.v where a0.v > 100
+select count(*) from t1x a0 join t200u a1 on a1.v = a0.id join t20x a2 on a2.id = a1.v where a0.v >= 1 and a2.v = 0
+select count(*) from t5x a0 join t2000u a1 on a1.id = a0.id join t20v a2 on a2.v = a0.id where a0.v > 2
+select count(*) from t20n a0 join t5u a1 on a1.id = a0.id join t5n a2 on a2.id = a1.id where a0.v = 0 and a0.v = 0 and a2.v < 4
+select count(*) from t5n a0 join t2000v a1 on a1.v = a0.id join t20n a2 on a2.v = a0.id join t200n a3 on a3.id = a0.id where a3.v <= 5
+select count(*) from t200u a0 join t1n a1 on a1.v = a0.id join t2000v a2 on a2.v = a1.id where a2.id <= 5
+select count(*) from t0v a0 join t2000u a1 on a1.id = a0.id join t0u a2 on a2.v = a1.id where a1.v >= 1
+select count(*) from t2000u a0 join t20n a1 on a1.id = a0.id join t0x a2 on a2.id = a0.id where a0.v = 0
+select count(*) from t1u a0 join t0u a1 on a1.id = a0.id join t20u a2 on a2.v = a0.id where a1.v > 2
+select count(*) from t1v a0 join t1n a1 on a1.v = a0.v join t200v a2 on a2.v = a1.v where a2.id > 2
+select count(*) from t200n a0 join t1u a1 on a1.id = a0.id join t0u a2 on a2.id = a1.id where a2.v = 0
+select count(*) from t200u a0 join t200x a1 on a1.id = a0.id join t1x a2 on a2.id = a1.id join t200n a3 on a3.id = a1.id where a0.v = 3 and a3.v = 0
+select count(*) from t5x a0 join t0x a1 on a1.id = a0.id join t200v a2 on a2.v = a0.id where a2.id > 2
+select count(*) from t20u a0 join t20x a1 on a1.id = a0.v join t2000u a2 on a2.id = a0.id where a2.v > 100
+select count(*) from t200v a0 join t200u a1 on a1.id = a0.id join t0x a2 on a2.id = a0.v join t1n a3 on a3.id = a1.id where a2.v > 100
+select count(*) from t0n a0 join t2000x a1 on a1.id = a0.id join t20n a2 on a2.id = a1.id join t1v a3 on a3.id = a1.id where a1.v <= 5
+select count(*) from t20x a0 join t5v a1 on a1.id = a0.v join t5x a2 on a2.id = a0.v where a2.v > 100
+select count(*) from t0v a0 join t200x a1 on a1.v = a0.id join t0x a2 on a2.v = a0.id join t20v a3 on a3.id = a1.v join t5x a4 on a4.v = a3.id where a1.id = 0
+select count(*) from t0v a0 join t1x a1 on a1.id = a0.id join t1u a2 on a2.id = a0.id where a1.v > 100
+select count(*) from t200n a0 join t2000x a1 on a1.v = a0.id join t2000n a2 on a2.id = a1.id where a0.v = 3
+select count(*) from t1v a0 join t1n a1 on a1.v = a0.v join t200u a2 on a2.id = a1.v where a2.v < 4
+select count(*) from t2000u a0 join t5x a1 on a1.v = a0.id join t200v a2 on a2.v = a1.v where a0.v >= 1 and a1.id between 2 and 5 and a2.id < 4
+select count(*) from t5n a0 join t1n a1 on a1.id = a0.id join t2000u a2 on a2.id = a1.id join t200v a3 on a3.v = a2.id where a2.v = 3 and a0.v between 2 and 5
+select count(*) from t1n a0 join t5v a1 on a1.id = a0.id join t200n a2 on a2.id = a1.v join t1x a3 on a3.id = a1.id where a3.v > 100 and a0.v > 100 and a0.v <= 5 and a2.v = 3
+select count(*) from t5v a0 join t1u a1 on a1.id = a0.id join t2000u a2 on a2.id = a1.id join t200v a3 on a3.id = a1.v join t200x a4 on a4.id = a0.id where a4.v < 4 and a2.v > 100
+select count(*) from t2000n a0 join t1u a1 on a1.id = a0.id join t200u a2 on a2.id = a0.v join t2000x a3 on a3.v = a0.id join t1v a4 on a4.id = a0.id where a1.v <= 5
+select count(*) from t20v a0 join t1n a1 on a1.id = a0.v join t200v a2 on a2.id = a0.v join t1u a3 on a3.v = a1.id where a1.v > 100
+select count(*) from t2000n a0 join t0u a1 on a1.id = a0.id join t5u a2 on a2.id = a1.v where a0.v = 0 and a2.v between 2 and 5
+select count(*) from t0x a0 join t1u a1 on a1.id = a0.id join t2000u a2 on a2.id = a1.v join t200u a3 on a3.id = a0.v where a3.v < 4
+select count(*) from t20u a0 join t0u a1 on a1.id = a0.id join t2000u a2 on a2.id = a0.id join t1v a3 on a3.id = a0.id where a2.v = 0 and a1.v < 4 and a1.v <= 5
+select count(*) from t5x a0 join t1v a1 on a1.id = a0.id join t2000x a2 on a2.id = a1.id where a2.v between 2 and 5 and a0.v > 2
+select count(*) from t2000v a0 join t200u a1 on a1.id = a0.v join t200v a2 on a2.id = a1.v join t5n a3 on a3.v = a2.id where a0.id > 100 and a0.id < 4
+select count(*) from t0x a0 join t5n a1 on a1.v = a0.id join t20v a2 on a2.v = a0.id where a2.id = 0
+select count(*) from t200x a0 join t2000v a1 on a1.v = a0.v join t1n a2 on a2.id = a1.id join t200n a3 on a3.id = a0.id where a3.v = 0
+select count(*) from t0n a0 join t5n a1 on a1.id = a0.id join t200n a2 on a2.id = a0.id where a1.v > 2
+select count(*) from t20v a0 join t200n a1 on a1.v = a0.v join t5n a2 on a2.v = a1.v where a0.id >= 1
+select count(*) from t1x a0 join t20x a1 on a1.v = a0.id join t20v a2 on a2.v = a1.v where a0.v < 4 and a0.v = 0
+select count(*) from t2000n a0 join t20n a1 on a1.id = a0.id join t0v a2 on a2.id = a0.id join t2000u a3 on a3.v = a0.id where a0.v >= 1
+select count(*) from t20v a0 join t2000x a1 on a1.v = a0.id join t20x a2 on a2.id = a0.v where a2.v <= 5
+select count(*) from t1n a0 join t0u a1 on a1.id = a0.v join t2000v a2 on a2.id = a0.v join t5u a3 on a3.id = a0.id where a3.v between 2 and 5 and a1.v > 100
+select count(*) from t20u a0 join t1n a1 on a1.id = a0.id join t2000u a2 on a2.id = a1.id join t0u a3 on a3.id = a2.id where a0.v between 2 and 5 and a2.v between 2 and 5 and a3.v = 3
+select count(*) from t200u a0 join t20v a1 on a1.v = a0.id join t1u a2 on a2.id = a1.v where a0.v > 2 and a2.v = 0 and a1.id >= 1
+select count(*) from t5x a0 join t200x a1 on a1.id = a0.id join t0n a2 on a2.v = a0.id join t0v a3 on a3.v = a1.id join t1v a4 on a4.id = a1.id where a1.v <= 5
+select count(*) from t2000v a0 join t1v a1 on a1.id = a0.v join t20x a2 on a2.id = a1.v where a0.id = 3 and a2.v < 4
+select count(*) from t0x a0 join t20u a1 on a1.id = a0.id join t2000u a2 on a2.id = a0.id where a1.v > 2 and a1.v > 2 and a0.v between 2 and 5 and a0.v between 2 and 5 and a2.v > 100
+select count(*) from t20n a0 join t1x a1 on a1.v = a0.id join t5v a2 on a2.id = a0.id join t2000n a3 on a3.v = a2.v where a0.v between 2 and 5
+select count(*) from t5u a0 join t200u a1 on a1.v = a0.id join t20u a2 on a2.id = a0.id where a0.v = 3
+select count(*) from t2000x a0 join t200x a1 on a1.id = a0.id join t1v a2 on a2.id = a0.id join t2000v a3 on a3.id = a1.v where a0.v > 2
+select count(*) from t2000n a0 join t2000v a1 on a1.id = a0.id join t200v a2 on a2.v = a1.id where a2.id >= 1
+select count(*) from t5n a0 join t20u a1 on a1.id = a0.id join t0n a2 on a2.id = a0.id where a0.v <= 5
+select count(*) from t200u a0 join t5u a1 on a1.id = a0.id join t5n a2 on a2.id = a1.id join t200n a3 on a3.id = a2.v where a1.v <= 5
+select count(*) from t0x a0 join t5n a1 on a1.id = a0.id join t1n a2 on a2.id = a1.id where a1.v < 4
+select count(*) from t5v a0 join t20v a1 on a1.v = a0.id join t200x a2 on a2.id = a1.v join t0u a3 on a3.id = a1.v join t2000u a4 on a4.id = a3.v where a4.v <= 5 and a1.id < 4
+select count(*) from t0n a0 join t0u a1 on a1.id = a0.id join t200x a2 on a2.id = a0.id join t20u a3 on a3.id = a1.v where a2.v <= 5 and a0.v < 4
+select count(*) from t200x a0 join t2000x a1 on a1.id = a0.id join t20x a2 on a2.id = a1.id where a1.v > 2 and a2.v <= 5
+select count(*) from t2000v a0 join t0u a1 on a1.v = a0.id join t200v a2 on a2.id = a1.id join t5u a3 on a3.id = a2.id where a3.v <= 5 and a3.v > 100
+select count(*) from t200v a0 join t2000v a1 on a1.v = a0.v join t5n a2 on a2.id = a0.id join t2000n a3 on a3.id = a1.v where a3.v < 4
+select count(*) from t5x a0 join t20u a1 on a1.id = a0.id join t20x a2 on a2.v = a1.id where a0.v > 100 and a1.v between 2 and 5 and a2.id = 0
+select count(*) from t200u a0 join t1n a1 on a1.id = a0.id join t1v a2 on a2.id = a0.v where a1.v >= 1
+select count(*) from t5v a0 join t1u a1 on a1.id = a0.id join t0v a2 on a2.id = a0.id join t2000x a3 on a3.id = a1.id join t20n a4 on a4.id = a3.id where a4.v > 100 and a4.v = 3
+select count(*) from t1v a0 join t1u a1 on a1.id = a0.v join t0x a2 on a2.id = a1.v where a0.id = 3
+select count(*) from t200n a0 join t5n a1 on a1.v = a0.id join t20x a2 on a2.v = a0.id join t0x a3 on a3.id = a1.v where a3.v between 2 and 5 and a0.v = 0 and a0.v > 100
+select count(*) from t1v a0 join t5v a1 on a1.id = a0.v join t200x a2 on a2.id = a1.v join t2000n a3 on a3.v = a1.id where a0.id = 0
+select count(*) from t1x a0 join t20n a1 on a1.id = a0.id join t2000n a2 on a2.v = a0.id join t200v a3 on a3.v = a1.id where a1.v = 3
+select count(*) from t2000v a0 join t200u a1 on a1.id = a0.v join t2000n a2 on a2.id = a0.v join t0x a3 on a3.v = a2.v where a0.id > 100
+select count(*) from t0v a0 join t5x a1 on a1.id = a0.id join t2000n a2 on a2.id = a1.id where a2.v = 0 and a2.v = 0
+select count(*) from t2000n a0 join t5x a1 on a1.id = a0.v join t2000v a2 on a2.v = a1.id where a1.v = 3 and a2.id < 4 and a2.id < 4
+select count(*) from t2000v a0 join t200u a1 on a1.id = a0.v join t0x a2 on a2.v = a0.v join t2000x a3 on a3.id = a2.v where a2.id >= 1 and a1.v between 2 and 5
+select count(*) from t0n a0 join t200v a1 on a1.v = a0.id join t2000v a2 on a2.v = a1.v join t20v a3 on a3.id = a0.id where a0.v > 100 and a0.v between 2 and 5 and a2.id <= 5 and a1.id = 3
+select count(*) from t200v a0 join t1u a1 on a1.id = a0.id join t2000n a2 on a2.id = a1.id where a2.v <= 5
+select count(*) from t200x a0 join t5n a1 on a1.id = a0.id join t2000n a2 on a2.id = a0.id join t20x a3 on a3.id = a0.v where a2.v = 3
+select count(*) from t200n a0 join t1n a1 on a1.id = a0.id join t1v a2 on a2.id = a0.id where a1.v <= 5
+select count(*) from t200v a0 join t200u a1 on a1.id = a0.id join t1x a2 on a2.v = a1.v join t0n a3 on a3.id = a1.v where a3.v <= 5
+select count(*) from t2000x a0 join t200u a1 on a1.v = a0.v join t1x a2 on a2.id = a0.v where a2.v between 2 and 5 and a0.id = 3
+select count(*) from t20x a0 join t5n a1 on a1.v = a0.v join t2000n a2 on a2.id = a1.id join t0n a3 on a3.id = a2.id where a3.v = 0
+select count(*) from t0v a0 join t0x a1 on a1.id = a0.id join t2000u a2 on a2.id = a0.v join t5x a3 on a3.id = a0.id where a3.v >= 1
+select count(*) from t5v a0 join t5n a1 on a1.v = a0.id join t2000u a2 on a2.id = a1.v join t0u a3 on a3.id = a0.id where a3.v >= 1 and a3.v >= 1
+select count(*) from t200n a0 join t2000n a1 on a1.v = a0.id join t5u a2 on a2.v = a1.id join t1v a3 on a3.id = a2.id join t1n a4 on a4.v = a2.v where a0.v = 0
+select count(*) from t20u a0 join t0n a1 on a1.id = a0.id join t1u a2 on a2.id = a0.v join t1v a3 on a3.id = a0.id join t200x a4 on a4.id = a2.id where a1.v > 100
+select count(*) from t0n a0 join t0u a1 on a1.id = a0.id join t200v a2 on a2.v = a0.id where a2.id = 3 and a1.v > 2
+select count(*) from t200u a0 join t0x a1 on a1.v = a0.id join t200n a2 on a2.id = a0.id where a2.v >= 1 and a1.id between 2 and 5
 EOF
 
 # the engine's plans, one PREPARE each, in one session

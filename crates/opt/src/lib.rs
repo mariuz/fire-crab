@@ -1402,8 +1402,12 @@ fn plan_chain(
     // ON of several equalities (a multi-key hash, a compound match) or a
     // compound index (its segment matching and selectivity) - measured
     // wrong over a generated corpus - which keep the probed path
+    let chain_filters = match where_s {
+        None => Some(vec![Vec::new(); tables.len()]),
+        Some(w) => chain_filter_factors(w, &bare, &indexes, &[]),
+    };
     let costed_chain = tables.len() > 2
-        && where_s.is_none()
+        && chain_filters.is_some()
         && order_s.is_none()
         && ons.len() + 1 == tables.len()
         && !ons.iter().any(|on| split_kw(on, "AND").len() > 1)
@@ -1491,7 +1495,47 @@ fn plan_chain(
                 }
             }
         }
-        return plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of);
+        // the WHERE again, now with distributeEqualities' inferences over
+        // the classes: an inferred conjunct on an indexed column is an
+        // inversion this conversion does not cost
+        let filters = match where_s {
+            None => chain_filters.unwrap_or_default(),
+            Some(w) => chain_filter_factors(w, &bare, &indexes, &classes)
+                .ok_or("a WHERE filter carried onto an indexed column: cost-based ordering unconverted")?,
+        };
+        // NOT YET: a filter in a class that also holds an ON equality with
+        // no index on either side (measured 2026-12-23: 18 of 82 such
+        // statements wrong - the engine sizes the filtered stream far
+        // smaller than its conjuncts' selectivities give, cause not found)
+        if where_s.is_some() {
+            let indexed = |s: usize, c: &str| indexes[s].iter().any(|ix| ix.matches(c) && !ix.descending);
+            for cl in &classes {
+                let filtered = cl.iter().any(|(s, c)| {
+                    where_s.is_some_and(|w| {
+                        split_kw(w, "AND").iter().any(|p| {
+                            let p = p.trim();
+                            p.split(|ch: char| ch.is_whitespace() || "=<>!".contains(ch)).next().and_then(|l| l.split_once('.')).is_some_and(|(q, col)| {
+                                qual_of(q) == Some(*s) && col.trim().trim_matches('"').eq_ignore_ascii_case(c)
+                            })
+                        })
+                    })
+                });
+                if !filtered {
+                    continue;
+                }
+                for on in &ons {
+                    let Some((a, b)) = on.split_once('=') else { continue };
+                    let (Some((aq, ac)), Some((bq, bc))) = (a.trim().split_once('.'), b.trim().split_once('.')) else { continue };
+                    let (Some(ai), Some(bi)) = (qual_of(aq), qual_of(bq)) else { continue };
+                    let (ac, bc) = (ac.trim().trim_matches('"'), bc.trim().trim_matches('"'));
+                    let inclass = cl.iter().any(|(s, c)| *s == ai && c.eq_ignore_ascii_case(ac));
+                    if inclass && !indexed(ai, ac) && !indexed(bi, bc) {
+                        return Err("a WHERE filter in a class joined without an index: cost-based ordering unconverted".into());
+                    }
+                }
+            }
+        }
+        return plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters);
     }
 
     // ---- can stream `s` be reached by index from `placed`? ---------
@@ -1974,6 +2018,129 @@ fn plan_chain(
 ///   further rivers;
 /// - the rivers an equality spans are HASHED together, the river of the
 ///   greatest cardinality leading, the others in their order.
+/// The WHERE of a costed chain as per-stream filter factors
+/// (Optimizer::getSelectivity): every conjunct must be one stream's
+/// UNINDEXED column compared with a literal - `=` 0.001, `<` `<=` 0.05,
+/// `>` `>=` 0.05, BETWEEN 0.0025, STARTING WITH 0.01. Anything else
+/// (an indexed column, which the engine turns into an inversion; a
+/// comparison of two streams, which joins them; an OR, an IS NULL, an
+/// expression) is not converted for the join order: `None`.
+///
+/// With `classes`, each `=` `<` `<=` `>` `>=` conjunct is also carried
+/// onto every other column of its column's class, as distributeEqualities
+/// infers it (Optimizer.cpp: "From the conjuncts X(A,B) and A=C, infer
+/// the conjunct X(C,B)"); BETWEEN and STARTING are not carried. An
+/// inferred conjunct already present is not added twice (augmentStack);
+/// a written one counts every time it is written.
+fn chain_filter_factors(
+    where_s: &str,
+    bare: &[String],
+    indexes: &[Vec<IndexInfo>],
+    classes: &[Vec<(usize, String)>],
+) -> Option<Vec<Vec<f64>>> {
+    let mut out = vec![Vec::new(); bare.len()];
+    let mut seen: Vec<(usize, String, String)> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    let mut pending: Option<String> = None;
+    for p in split_kw(where_s, "AND") {
+        let p = p.trim().to_string();
+        match pending.take() {
+            Some(prev) => parts.push(format!("{} AND {}", prev, p)),
+            None if find_kw(&p.to_uppercase(), "BETWEEN").is_some() => pending = Some(p),
+            None => parts.push(p),
+        }
+    }
+    if pending.is_some() {
+        return None;
+    }
+    let literal = |s: &str| -> bool {
+        let s = s.trim();
+        if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+            return !s[1..s.len() - 1].contains('\'');
+        }
+        let d = s.strip_prefix('-').unwrap_or(s);
+        !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())
+    };
+    for clause in &parts {
+        let clause = clause.trim();
+        let up = clause.to_uppercase();
+        if find_kw(&up, "OR").is_some() || find_kw(&up, "NOT").is_some() || clause.starts_with('(') {
+            return None;
+        }
+        let col_end = clause.find(|c: char| c.is_whitespace() || "=<>!".contains(c))?;
+        let (q, col) = clause[..col_end].split_once('.')?;
+        let s = bare.iter().position(|b| b.eq_ignore_ascii_case(q.trim().trim_matches('"')))?;
+        let col = col.trim().trim_matches('"');
+        if col.is_empty() || !col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            return None;
+        }
+        let rest = clause[col_end..].trim();
+        let rest_up = rest.to_uppercase();
+        // (factor, the comparison as text, carried by distributeEqualities)
+        let norm = |op: &str, v: &str| format!("{} {}", op, v.trim().to_uppercase());
+        let conjs: Vec<(f64, String, bool)> = if let Some(v) = rest.strip_prefix(">=") {
+            vec![(0.05, norm(">=", v), literal(v))]
+        } else if let Some(v) = rest.strip_prefix("<=") {
+            vec![(0.05, norm("<=", v), literal(v))]
+        } else if rest.starts_with("<>") || rest.starts_with("!=") {
+            return None;
+        } else if let Some(v) = rest.strip_prefix('=') {
+            vec![(0.001, norm("=", v), literal(v))]
+        } else if let Some(v) = rest.strip_prefix('<') {
+            vec![(0.05, norm("<", v), literal(v))]
+        } else if let Some(v) = rest.strip_prefix('>') {
+            vec![(0.05, norm(">", v), literal(v))]
+        } else if rest_up.starts_with("BETWEEN ") {
+            // a top-level BETWEEN is two conjuncts, `>=` and `<=`, before
+            // anything is costed (Optimizer.cpp decompose: "turn a between
+            // into (a greater than or equal) AND (a less than or equal)")
+            let body = &rest["BETWEEN ".len()..];
+            let mut it = split_kw(body, "AND").into_iter();
+            let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) else { return None };
+            vec![(0.05, norm(">=", a), literal(a)), (0.05, norm("<=", b), literal(b))]
+        } else if rest_up.starts_with("STARTING WITH ") {
+            let v = &rest["STARTING WITH ".len()..];
+            vec![(0.01, norm("STARTING", v), literal(v))]
+        } else if rest_up.starts_with("STARTING ") {
+            let v = &rest["STARTING ".len()..];
+            vec![(0.01, norm("STARTING", v), literal(v))]
+        } else {
+            return None;
+        };
+        if !conjs.iter().all(|c| c.2) {
+            return None;
+        }
+        for (factor, tail, _) in conjs {
+        let carried = !tail.starts_with("STARTING");
+        let mut targets: Vec<(usize, String)> = vec![(s, col.to_ascii_uppercase())];
+        if carried {
+            if let Some(cl) = classes.iter().find(|cl| cl.iter().any(|(t, c)| *t == s && c.eq_ignore_ascii_case(col))) {
+                for (t, c) in cl {
+                    let c = c.to_ascii_uppercase();
+                    if !targets.iter().any(|(x, y)| *x == *t && *y == c) {
+                        targets.push((*t, c));
+                    }
+                }
+            }
+        }
+        for (k, (t, c)) in targets.into_iter().enumerate() {
+            // a written conjunct always counts, a repeat included; an
+            // inferred one is not added when the stack already holds it
+            if k > 0 && seen.iter().any(|(x, y, z)| *x == t && *y == c && *z == tail) {
+                continue;
+            }
+            seen.push((t, c.clone(), tail.clone()));
+            // an indexed column is an inversion candidate, not a filter
+            if indexes[t].iter().any(|ix| ix.columns.first().is_some_and(|x| x.eq_ignore_ascii_case(&c))) {
+                return None;
+            }
+            out[t].push(factor);
+        }
+        }
+    }
+    Some(out)
+}
+
 fn plan_chain_costed(
     file: &fire_crab_ods::Image,
     page_size: usize,
@@ -1983,6 +2150,7 @@ fn plan_chain_costed(
     indexes: &[Vec<IndexInfo>],
     ons: &[String],
     qual_of: &dyn Fn(&str) -> Option<usize>,
+    filters: &[Vec<f64>],
 ) -> Result<Plan, String> {
     const MINIMUM_CARDINALITY: f64 = 1.0;
     const REDUCE_SELECTIVITY_FACTOR_EQUALITY: f64 = 0.001;
@@ -1998,6 +2166,7 @@ fn plan_chain_costed(
         index: Option<IndexInfo>,
         cost: f64,
         sel: f64,
+        msel: f64,
         unique: bool,
     }
     let mut sel_of: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
@@ -2007,6 +2176,17 @@ fn plan_chain_costed(
     }
     let cand = |s: usize, active: &[usize]| -> Cand {
         let mut best: Option<IndexInfo> = None;
+        // the conjuncts the chosen index matches: one equality per active
+        // stream's column in the key column's class (the written ON and
+        // the ones distributeEqualities added)
+        let matches_of = |ix: &IndexInfo| -> usize {
+            classes
+                .iter()
+                .filter(|cl| cl.iter().any(|(t, c)| *t == s && ix.matches(c)))
+                .map(|cl| cl.iter().filter(|(t, _)| *t != s && active.contains(t)).count())
+                .sum::<usize>()
+                .max(1)
+        };
         for cl in classes {
             if !cl.iter().any(|(t, _)| *t != s && active.contains(t)) {
                 continue;
@@ -2025,17 +2205,25 @@ fn plan_chain_costed(
                 }
             }
         }
+        // the stream's own WHERE conjuncts are filters on top
+        // (Retrieval::getInversion -> applyFilters): their backoff starts
+        // past the matched conjuncts, and the record fetches the cost
+        // counts are the filtered ones
         match best {
-            None => Cand { index: None, cost: card[s], sel: 1.0, unique: false },
+            None => {
+                let f = estimate_selectivity(&filters[s], card[s], 0);
+                Cand { index: None, cost: card[s] * f, sel: f, msel: 1.0, unique: false }
+            }
             Some(ix) => {
-                let sel = sel_of[&ix.name];
+                let msel = sel_of[&ix.name];
+                let sel = msel * estimate_selectivity(&filters[s], card[s], matches_of(&ix));
                 let cost = if ix.unique {
                     DEFAULT_INDEX_COST + 1.0
                 } else {
-                    DEFAULT_INDEX_COST + sel * (index_pages(card[s]) + card[s])
+                    DEFAULT_INDEX_COST + msel * index_pages(card[s]) + card[s] * sel
                 };
                 let unique = ix.unique;
-                Cand { index: Some(ix), cost, sel, unique }
+                Cand { index: Some(ix), cost, sel, msel, unique }
             }
         }
     };
@@ -2101,7 +2289,8 @@ fn plan_chain_costed(
         }
     }
     let independent = |s: usize| rels[s].is_empty() && prev_expected[s] == 0;
-    let base_cost = |s: usize| card[s];
+    let base = |s: usize| cand(s, &[]);
+    let base_cost = |s: usize| base(s).cost;
     let stream_cheaper = |a: usize, b: usize| -> bool {
         if independent(a) && !independent(b) {
             return true;
@@ -2156,7 +2345,7 @@ fn plan_chain_costed(
                     let avoid_hash = card[s] <= MINIMUM_CARDINALITY;
                     let mut hashed = false;
                     if !path.is_empty() && !avoid_hash {
-                        let hash_card = card[s];
+                        let hash_card = base(s).sel * card[s];
                         let hash_cost = base_cost(s) + hash_card * (MEMCOPY + HASHING) + cardn * (HASHING + current * MEMCOPY);
                         if hash_cost <= loop_cost && c.index.is_some() {
                             pos_cost = hash_cost;
@@ -2226,18 +2415,18 @@ fn plan_chain_costed(
                     let c = rsbs.iter().map(|(_, c)| c).product::<f64>();
                     (PlanNode::Join(rsbs.drain(..).map(|(n, _)| n).collect()), c)
                 };
-                let me = (stream_node(*s, Access::Natural), card[*s]);
+                let me = (stream_node(*s, Access::Natural), card[*s] * base(*s).sel);
                 let parts = if me.1 > prior.1 && placed.len() == 1 { vec![me.clone(), prior.clone()] } else { vec![prior.clone(), me.clone()] };
                 rsbs.clear();
                 // HashJoin's cardinality: its inputs' product times the
                 // stream's match selectivity (HashJoin.cpp init)
-                let sel = cand(*s, &placed).sel;
+                let sel = cand(*s, &placed).msel;
                 rsbs.push((PlanNode::Hash(parts.into_iter().map(|(n, _)| n).collect()), prior.1 * me.1 * sel));
             } else {
                 let c = cand(*s, &placed);
                 match c.index {
                     Some(ix) => rsbs.push((stream_node(*s, Access::Index(vec![ix.name])), card[*s] * c.sel)),
-                    None => rsbs.push((stream_node(*s, Access::Natural), card[*s])),
+                    None => rsbs.push((stream_node(*s, Access::Natural), card[*s] * c.sel)),
                 }
             }
             placed.push(*s);
