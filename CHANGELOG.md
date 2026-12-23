@@ -44,7 +44,8 @@ v0.5.30 (2026-12-22) expression indexes find rows,
 v0.5.31 (2026-12-22) conditions as computed columns, INT128 expression indexes,
 v0.5.32 (2026-12-23) index plans for aliases, text ranges and DESC compound indexes,
 v0.5.33 (2026-12-23) DATE/TIME/TIMESTAMP indexes and their ORDER, read counters,
-v0.5.34 (2026-12-23) navigation like the engine, explained plans for navigated and sorted reads. The full per-increment record is the git
+v0.5.34 (2026-12-23) navigation like the engine, explained plans for navigated and sorted reads,
+v0.5.35 (2026-12-23) MIN / MAX over a join by navigation, aggregate plans and explained plans. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -79,6 +80,13 @@ More queries read an index as the engine does, CREATE INDEX waits for
 a table's unfinished writers, and an index expression that fails names itself. The full sweep: 650 gates, 30,966 checks the same as the engine. The sweep's one new result, the concurrency gate's writer-wait check failing on the
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
+
+## v0.5.35 — 2026-12-23
+
+MIN / MAX over a join reads a record of each side instead of the
+whole product, and aggregate plans follow the engine's weighing. The full sweep: 657 gates, 31,335 checks the same as the engine. The sweep's one news was fromloc, where the engine answered nothing for one
+cell under load (the sweep ran 2,160 s); alone it passed twice.
+The upstream suite: 1260 of 2893.
 
 ## 2026-12-23 — MIN / MAX over a join by navigation; aggregate plans weighed like the engine's; explained plans for aggregates and compound indexes (`crates/wire`, `crates/opt`, `crates/exe`, `crates/ods`)
 

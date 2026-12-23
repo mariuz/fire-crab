@@ -437,6 +437,7 @@ tests.bugs.core_4767_test::test_1
 tests.bugs.core_4781_test::test_1
 tests.bugs.core_4786_test::test_1
 tests.bugs.core_4789_test::test_1
+tests.bugs.core_4798_test::test_1
 tests.bugs.core_4817_test::test_1
 tests.bugs.core_4826_test::test_1
 tests.bugs.core_4831_test::test_1
@@ -463,6 +464,7 @@ tests.bugs.core_4998_test::test_1
 tests.bugs.core_5020_test::test_1
 tests.bugs.core_5028_test::test_1
 tests.bugs.core_5039_test::test_2
+tests.bugs.core_5070_test::test_1
 tests.bugs.core_5075_test::test_1
 tests.bugs.core_5078_test::test_1
 tests.bugs.core_5097_test::test_1
@@ -794,7 +796,10 @@ tests.functional.arno.indices.test_upper_bound_desc_02_segments_01::test_1
 tests.functional.arno.indices.test_upper_lower_bounds_01::test_1
 tests.functional.arno.indices.test_upper_lower_bounds_02::test_1
 tests.functional.arno.optimizer.test_opt_avoid_index_usage::test_1
+tests.functional.arno.optimizer.test_opt_multi_index_selection_01::test_1
+tests.functional.arno.optimizer.test_opt_multi_index_selection_02::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_03::test_1
+tests.functional.arno.optimizer.test_opt_multi_index_selection_04::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_01::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_02::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_03::test_1
@@ -809,6 +814,12 @@ tests.functional.arno.optimizer.test_opt_sort_by_index_01::test_1
 tests.functional.arno.optimizer.test_opt_sort_by_index_02::test_1
 tests.functional.arno.optimizer.test_opt_sort_by_index_03::test_1
 tests.functional.arno.optimizer.test_opt_sort_by_index_04::test_1
+tests.functional.arno.optimizer.test_opt_sort_by_index_05::test_1
+tests.functional.arno.optimizer.test_opt_sort_by_index_06::test_1
+tests.functional.arno.optimizer.test_opt_sort_by_index_07::test_1
+tests.functional.arno.optimizer.test_opt_sort_by_index_08::test_1
+tests.functional.arno.optimizer.test_opt_sort_by_index_09::test_1
+tests.functional.arno.optimizer.test_opt_sort_by_index_10::test_1
 tests.functional.arno.optimizer.test_opt_sort_by_index_14::test_1
 tests.functional.arno.optimizer.test_opt_sort_by_index_15::test_1
 tests.functional.arno.optimizer.test_opt_sort_by_index_16::test_1
