@@ -66956,7 +66956,7 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     } else {
         planned
     };
-    let explained = join_explained(dbr, table, planned, calls_aggregate, group.is_some()).unwrap_or_default();
+    let explained = join_explained(dbr, table, sql, planned, calls_aggregate, group.is_some()).unwrap_or_default();
     Some((format!("\n{line}"), explained))
 }
 
@@ -66969,14 +66969,181 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
 /// (full match)` otherwise - under an `Aggregate` for an ungrouped
 /// aggregate. A HASH join, a sorted or grouped one, a compound join key
 /// or a stream this cannot name is left unanswered.
+/// The explained plan of a two-stream inner HASH join (HashJoin.cpp,
+/// BufferedStream.cpp): a `Filter` - the ON, checked again - over `Hash Join
+/// (inner) (keys: 1, total key length: K)` over the leader's Full Scan and
+/// a `Record Buffer (record length: R)` of the other stream's.
+///
+/// K is the leader key's descriptor length (a TIME 4, a TIMESTAMP 8); R the
+/// buffer's format: its flag bytes (FLAG_BYTES: 4 below 32 fields), the
+/// buffered stream's fields the statement references in field order, each
+/// aligned by its type from VARYING up, then its transaction and record
+/// number (int64 each) and its dbkey-valid byte.
+///
+/// Answered for an ON `A.X = B.Y` over plain columns whose key is not text;
+/// the buffered stream's fields are those the statement names qualified by
+/// it (all of them under `*`), and an unqualified name that is one of its
+/// columns, or a computed column, answers None.
+fn join_hash_explained(
+    db: &Database,
+    from: &str,
+    sql: &str,
+    plan: &fire_crab_opt::Plan,
+    aggregate: bool,
+) -> Option<String> {
+    use fire_crab_opt::Access;
+    if plan.streams.len() != 2 || plan.streams.iter().any(|s| s.access != Access::Natural) {
+        return None;
+    }
+    let up = mask_literals(&from.to_ascii_uppercase());
+    let j = find_word(&up, "JOIN", 0)?;
+    if find_word(&up[j + 4..], "JOIN", 0).is_some() {
+        return None;
+    }
+    let decl = |piece: &str| -> Option<(String, String)> {
+        let words: Vec<&str> = piece.split_whitespace().filter(|w| !matches!(*w, "INNER" | "AS")).collect();
+        match words.as_slice() {
+            [tab] => Some((tab.to_string(), tab.to_string())),
+            [tab, alias] => Some((alias.to_string(), tab.to_string())),
+            _ => None,
+        }
+    };
+    let on = find_word(&up[j + 4..], "ON", 0)? + j + 4;
+    let streams = [decl(&up[..j])?, decl(&up[j + 4..on])?];
+    if streams.iter().any(|(q, t)| q.contains(['"', '(', ',', '.']) || t.contains(['"', '(', ',', '.'])) {
+        return None;
+    }
+    // the ON: one equality of two qualified columns
+    let mut cond = up[on + 2..].trim();
+    while cond.starts_with('(') && cond.ends_with(')') {
+        cond = cond[1..cond.len() - 1].trim();
+    }
+    let (l, r) = cond.split_once('=')?;
+    let col = |s: &str| -> Option<(String, String)> {
+        let (q, c) = s.trim().split_once('.')?;
+        let ok = |w: &str| !w.is_empty() && w.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$');
+        (ok(q) && ok(c)).then(|| (q.to_string(), c.to_string()))
+    };
+    let (l, r) = (col(l)?, col(r)?);
+    let shown = |s: &fire_crab_opt::Stream| s.name.trim_matches('"').rsplit("\".\"").next().unwrap_or("").to_string();
+    let lead = streams.iter().find(|(q, _)| *q == shown(&plan.streams[0]))?.clone();
+    let buf = streams.iter().find(|(q, _)| *q == shown(&plan.streams[1]))?.clone();
+    if lead.0 == buf.0 {
+        return None;
+    }
+    let lead_key = if l.0 == lead.0 && r.0 == buf.0 {
+        l.1
+    } else if r.0 == lead.0 && l.0 == buf.0 {
+        r.1
+    } else {
+        return None;
+    };
+    let field = |tab: &str, name: &str| -> Option<(u8, u32)> {
+        let meta = db.relation_meta(tab)?;
+        let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+        let c = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+        let d = descs.get(c.field_id as usize)?;
+        Some((d.dtype, d.length as u32))
+    };
+    let (kdt, klen) = field(&lead.1, &lead_key)?;
+    let key_len = match kdt {
+        8 | 9 | 11 | 12 | 14 | 19 | 21 | 24 => klen,
+        15 => 4,
+        16 => 8,
+        _ => return None,
+    };
+    // the buffered stream's referenced fields
+    for t in [&lead.1, &buf.1] {
+        let meta = db.relation_meta(t)?;
+        if meta.id < 128 || !computed_sources(db, t).is_empty() {
+            return None;
+        }
+    }
+    let meta = db.relation_meta(&buf.1)?;
+    let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+    let all = mask_literals(&sql.to_ascii_uppercase());
+    if all.contains('"') {
+        return None;
+    }
+    let (proj, ..) = split_query(sql)?;
+    let p = proj.trim().to_ascii_uppercase();
+    let star = p == "*" || p.split(',').any(|x| x.trim() == format!("{}.*", buf.0));
+    let toks: Vec<&str> = all
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut fids: Vec<usize> = Vec::new();
+    for c in meta.columns.iter() {
+        let name = c.name.to_ascii_uppercase();
+        // an unqualified use - beyond the FROM's own declarations, where
+        // an alias or a table may share the column's name
+        let decl_uses = up[..on]
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+            .filter(|w| *w == name)
+            .count();
+        if toks.iter().filter(|w| **w == name).count() > decl_uses {
+            return None;
+        }
+        if star || toks.iter().any(|w| w.split_once('.').is_some_and(|(q, n)| q == buf.0 && n == name)) {
+            fids.push(c.field_id as usize);
+        }
+    }
+    fids.sort_unstable();
+    fids.dedup();
+    let align = |dtype: u8| -> u32 {
+        match dtype {
+            3 | 8 => 2,
+            6 | 7 | 21 => 1,
+            9 | 10 | 11 | 14 | 15 | 16 | 17 | 18 | 20 | 25 | 26 | 27 | 28 => 4,
+            12 | 13 | 19 | 22 | 23 | 24 => 8,
+            _ => 0,
+        }
+    };
+    let count = fids.len() as u32 + 3;
+    let mut len = ((count + 32) & !31) >> 3;
+    for f in &fids {
+        let d = descs.get(*f)?;
+        if d.dtype >= 3 {
+            let a = align(d.dtype).max(1);
+            len = len.div_ceil(a) * a;
+        }
+        len += d.length as u32;
+    }
+    len = len.div_ceil(8) * 8 + 16 + 1;
+    let table = |(q, t): &(String, String)| {
+        if q == t {
+            format!("Table \"PUBLIC\".\"{t}\"")
+        } else {
+            format!("Table \"PUBLIC\".\"{t}\" as \"{q}\"")
+        }
+    };
+    let mut lines: Vec<String> = vec!["Select Expression".into()];
+    let mut depth = 1usize;
+    let push = |lines: &mut Vec<String>, depth: usize, t: String| lines.push(format!("{}-> {}", "    ".repeat(depth), t));
+    if aggregate {
+        push(&mut lines, depth, "Aggregate".into());
+        depth += 1;
+    }
+    push(&mut lines, depth, "Filter".into());
+    push(&mut lines, depth + 1, format!("Hash Join (inner) (keys: 1, total key length: {key_len})"));
+    push(&mut lines, depth + 2, format!("{} Full Scan", table(&lead)));
+    push(&mut lines, depth + 2, format!("Record Buffer (record length: {len})"));
+    push(&mut lines, depth + 3, format!("{} Full Scan", table(&buf)));
+    Some(format!("\n{}", lines.join("\n")))
+}
+
 fn join_explained(
     db: &Database,
     from: &str,
+    sql: &str,
     plan: &fire_crab_opt::Plan,
     aggregate: bool,
     grouped: bool,
 ) -> Option<String> {
     use fire_crab_opt::{Access, Combine};
+    if plan.combine == Combine::Hash && plan.node.is_none() && !plan.sorted && !grouped {
+        return join_hash_explained(db, from, sql, plan, aggregate);
+    }
     if plan.combine != Combine::Join || plan.node.is_some() || plan.sorted || grouped {
         return None;
     }
