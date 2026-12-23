@@ -78,6 +78,30 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — DATE/TIME/TIMESTAMP indexes and their ORDER; per-relation read counters (`crates/wire`, `crates/exe`, `crates/ods`)
+
+- **Temporal indexes drive retrievals** (core_2073). A one-segment
+  index over a DATE, TIME or TIMESTAMP column is keyed from a typed
+  literal or from a string the comparison converts by CAST's rules
+  (`D >= '01.03.2008'`, the literal on either side), ascending or
+  descending, for SELECT, UPDATE and DELETE. fc read the table. New
+  `temporalidx` gate.
+- **The index's ORDER** (test_timestamps_01, CORE-1550). A temporal key
+  that bounds the walk and is also the ORDER BY's column is navigated -
+  the engine's one `ORDER` access - and so is a term-less ORDER BY over
+  one. The legacy plan line prints `ORDER idx` for a bounded navigated
+  walk and the read's line under a non-DISTINCT FIRST / SKIP; it
+  answered nothing for both. New `navorder` gate; a `planline` cell
+  promoted.
+- **Per-relation read counters** (`isc_info_read_seq_count`,
+  `isc_info_read_idx_count`; the driver's `get_table_access_stats`).
+  A record found visible by a natural walk counts as sequential, one
+  fetched through an index as indexed, for SELECT, UPDATE and DELETE,
+  per attachment; a prepare's own reads do not count. Items 25-30
+  answer the empty list. fc answered an error response.
+  upper_lower_bounds_01/02 pass, so all of arno/indices does. New
+  `tablestats` gate.
+
 ## 2026-12-23 — index plans for aliases, text ranges and DESC compound indexes; CREATE INDEX protects its table; index expression errors (`crates/opt`, `crates/wire`, `crates/exe`, `crates/ods`)
 
 - **Index plans.** Nine upstream index tests printed NATURAL where the
