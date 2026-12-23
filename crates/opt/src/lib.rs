@@ -661,14 +661,33 @@ pub fn plan_query(
             // the walk and drop out, everything else it matched stays;
             // an OR's branches ALL stay - the union cannot ride, even on
             // the nav index itself.
+            //
+            // A CONJUNCT THE NAVIGATION INDEX MATCHES RIDES IT, whatever
+            // index the plain retrieval would have taken for it: the
+            // engine's navigation candidate carries its own matches, and an
+            // inversion whose matches it covers drops out (Retrieval.cpp
+            // :600-645) - `MAX(ID) .. WHERE ID < 50` walks T_ID_D bounded,
+            // the ascending T_ID it would retrieve by gone from the plan
+            let pairs: Vec<(PredKind, &IndexInfo)> = if is_or {
+                pairs.clone()
+            } else {
+                pairs
+                    .iter()
+                    .zip(preds.iter().filter(|p| p.matchable && !by_col(&p.column).is_empty()))
+                    .map(|((k, i), p)| if n.matches(&p.column) { (*k, n) } else { (*k, *i) })
+                    .collect()
+            };
             let filter: Vec<String> = if is_or {
                 matched.iter().map(|i| i.name.clone()).collect()
             } else {
-                matched
-                    .iter()
-                    .filter(|i| i.name != n.name)
-                    .map(|i| i.name.clone())
-                    .collect()
+                let mut rest: Vec<&IndexInfo> = Vec::new();
+                for (_, i) in &pairs {
+                    if i.name != n.name && !rest.iter().any(|r| r.name == i.name) {
+                        rest.push(i);
+                    }
+                }
+                rest.sort_by_key(|i| i.id);
+                rest.iter().map(|i| i.name.clone()).collect()
             };
             let card = cardinality(file, page_size, &table).unwrap_or(1.0);
             // a matched conjunct/branch's selectivity: the index's own

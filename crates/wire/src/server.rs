@@ -67332,6 +67332,42 @@ fn aggregate_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, Stri
         return Some((scan, explained));
     }
     let dbr = db.as_ref()?;
+    // THE ENGINE'S OWN QUESTION, asked of opt. A lone MIN / MAX is a sort
+    // on its argument (descending for MAX) under first-rows optimization
+    // (AggregateSourceNode::compile's rse_aggregate, rse->firstRows), a
+    // GROUP BY a sort on its keys (rse_sorted): the retrieval of `SELECT
+    // FIRST 1 <arg> .. ORDER BY <arg> [DESC]` and of `SELECT <keys> ..
+    // ORDER BY <keys>`, navigation weighed against the sort as for any
+    // ORDER BY (Retrieval::applyNavigation) - a bitmap of another index
+    // beside the walk included (`ORDER T_ID INDEX (T_G)`). A MIN / MAX
+    // that does not navigate does not sort either: the aggregate reads
+    // the retrieval as it comes (its SORT is the translation's own).
+    // Where opt refuses, the measured rules below answer.
+    // (an ALIASED table stays with the rules below: opt plans the
+    // unaliased statement, and its line names the table, not the alias)
+    let aliased = table.trim().contains(char::is_whitespace);
+    let translated = match (&lone_minmax, group) {
+        _ if aliased => None,
+        (Some((max, col)), None) => {
+            Some(format!("SELECT FIRST 1 {col} FROM {table}{filter} ORDER BY {col}{}", if *max { " DESC" } else { "" }))
+        }
+        (None, Some(g)) => Some(format!("SELECT {g} FROM {table}{filter} ORDER BY {g}")),
+        _ => None,
+    };
+    if let Some(tq) = translated {
+        let answered = dbr.meta_memo("agg-plan", &tq, || {
+            fire_crab_opt::plan_query(&dbr.bytes(), dbr.page_size, &tq).ok().map(|p| p.render())
+        });
+        if let Some(line) = answered.as_ref() {
+            let line = match (lone_minmax.is_some(), line.strip_prefix("PLAN SORT (")) {
+                (true, Some(inner)) => format!("PLAN ({inner}"),
+                _ => line.clone(),
+            };
+            if line.starts_with("PLAN ") && !line.contains('\n') {
+                return Some((format!("\n{line}"), String::new()));
+            }
+        }
+    }
     let tname = canon_ident(table.split_whitespace().next()?)?;
     let meta = dbr.relation_meta(&tname)?;
     let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
