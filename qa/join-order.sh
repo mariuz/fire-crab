@@ -74,6 +74,14 @@
 # the same way. A sample of the 95 more generated ones it answers, every
 # one as the engine.
 #
+# The last 60 join the C tables, whose indexes are COMPOUND - (ID, V),
+# unique (ID, V), (V, ID) - beside single-column and unindexed ones, with
+# WHERE filters and ORDER BY keys. A compound index matched on its leading
+# segment alone is priced with that segment's selectivity, and is never a
+# unique match: the engine counts one only when every segment is equal
+# (Retrieval::getInversionCandidates). A sample of the 347 of 1000
+# generated ones this lets fcopt answer, every one as the engine.
+#
 #   qa/join-order.sh
 #
 # Builds its own scratch database.
@@ -282,6 +290,79 @@ CREATE INDEX W2000D_W ON W2000D (W);
 CREATE INDEX W2000P_V ON W2000P (V);
 CREATE INDEX W2000P_W ON W2000P (W);
 CREATE INDEX W2000V_V ON W2000V (V);
+COMMIT;
+CREATE TABLE C1C (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C1Q (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C1R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C1D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C1X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C5C (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C5Q (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C5R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C5D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C5X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C20C (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C20Q (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C20R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C20D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C20X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C200C (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C200Q (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C200R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C200D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C200X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C2000C (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C2000Q (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C2000R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C2000D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE C2000X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+COMMIT;
+INSERT INTO C1C SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO C1Q SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO C1R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO C1D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO C1X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO C5C SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO C5Q SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO C5R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO C5D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO C5X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO C20C SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO C20Q SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO C20R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO C20D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO C20X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO C200C SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO C200Q SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO C200R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO C200D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO C200X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO C2000C SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO C2000Q SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO C2000R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO C2000D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO C2000X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+COMMIT;
+CREATE INDEX C1C_IV ON C1C (ID, V);
+CREATE UNIQUE INDEX C1Q_IV ON C1Q (ID, V);
+CREATE INDEX C1R_VI ON C1R (V, ID);
+CREATE INDEX C1D_ID ON C1D (ID);
+CREATE INDEX C5C_IV ON C5C (ID, V);
+CREATE UNIQUE INDEX C5Q_IV ON C5Q (ID, V);
+CREATE INDEX C5R_VI ON C5R (V, ID);
+CREATE INDEX C5D_ID ON C5D (ID);
+CREATE INDEX C20C_IV ON C20C (ID, V);
+CREATE UNIQUE INDEX C20Q_IV ON C20Q (ID, V);
+CREATE INDEX C20R_VI ON C20R (V, ID);
+CREATE INDEX C20D_ID ON C20D (ID);
+CREATE INDEX C200C_IV ON C200C (ID, V);
+CREATE UNIQUE INDEX C200Q_IV ON C200Q (ID, V);
+CREATE INDEX C200R_VI ON C200R (V, ID);
+CREATE INDEX C200D_ID ON C200D (ID);
+CREATE INDEX C2000C_IV ON C2000C (ID, V);
+CREATE UNIQUE INDEX C2000Q_IV ON C2000Q (ID, V);
+CREATE INDEX C2000R_VI ON C2000R (V, ID);
+CREATE INDEX C2000D_ID ON C2000D (ID);
 COMMIT;
 EOF
 
@@ -1012,6 +1093,66 @@ select a0.id from t0u a0 join t2000v a1 on a1.id = a0.id join t2000u a2 on a2.v 
 select a0.id from t1n a0 join t20v a1 on a1.id = a0.v join t0v a2 on a2.id = a1.id order by a0.id
 select a0.id from t5x a0 join t5u a1 on a1.v = a0.id join t200n a2 on a2.id = a1.id where a2.v = 3 order by a2.id desc
 select a0.id from t0n a0 join t200v a1 on a1.v = a0.id join t5n a2 on a2.id = a0.id where a0.v = 3 and a1.id > 2 order by a1.v
+select count(*) from c200x a0 join c5c a1 on a1.id = a0.id join c200c a2 on a2.v = a0.v where a1.w = 3
+select count(*) from c1d a0 join c2000r a1 on a1.id = a0.id join c20r a2 on a2.id = a0.v
+select count(*) from c1r a0 join c200x a1 on a1.id = a0.id join c5r a2 on a2.v = a1.v join c200q a3 on a3.id = a0.id
+select count(*) from c2000q a0 join c20x a1 on a1.id = a0.v join c5q a2 on a2.id = a0.v
+select count(*) from c200c a0 join c2000d a1 on a1.v = a0.id join c5d a2 on a2.id = a1.id
+select a1.id from c2000d a0 join c5x a1 on a1.id = a0.id join c5c a2 on a2.id = a0.id join c2000c a3 on a3.id = a0.id where a0.w = 0 order by a1.id
+select count(*) from c20q a0 join c20r a1 on a1.id = a0.id join c1x a2 on a2.id = a1.id
+select count(*) from c20q a0 join c1x a1 on a1.v = a0.id join c20c a2 on a2.v = a0.id
+select a0.id from c20d a0 join c2000q a1 on a1.id = a0.id join c200x a2 on a2.v = a0.id where a0.w between 2 and 5 order by a0.v
+select a0.id from c5r a0 join c5x a1 on a1.id = a0.id join c200x a2 on a2.v = a1.v order by a0.v
+select count(*) from c5c a0 join c5q a1 on a1.id = a0.id join c1d a2 on a2.v = a0.id join c20c a3 on a3.id = a2.v
+select count(*) from c200c a0 join c200q a1 on a1.id = a0.id join c1x a2 on a2.v = a0.id where a2.id < 4
+select a1.id from c20x a0 join c2000c a1 on a1.id = a0.id join c200x a2 on a2.id = a0.v join c200c a3 on a3.id = a0.id where a0.v > 2 order by a1.v
+select count(*) from c20r a0 join c2000q a1 on a1.id = a0.id join c1c a2 on a2.id = a1.id where a0.w < 4
+select count(*) from c2000q a0 join c5q a1 on a1.v = a0.id join c2000q a2 on a2.id = a0.id join c200x a3 on a3.id = a1.v where a3.v between 2 and 5
+select count(*) from c20c a0 join c20d a1 on a1.id = a0.id join c20d a2 on a2.id = a0.id where a1.w between 2 and 5
+select count(*) from c200x a0 join c200r a1 on a1.id = a0.id join c20d a2 on a2.id = a0.id where a0.w = 3
+select count(*) from c5d a0 join c200q a1 on a1.id = a0.id join c2000q a2 on a2.id = a0.id where a1.w > 2
+select a0.id from c2000c a0 join c2000q a1 on a1.id = a0.id join c2000x a2 on a2.id = a1.id order by a0.v
+select a2.id from c1x a0 join c200r a1 on a1.id = a0.id join c2000r a2 on a2.id = a1.id order by a2.id desc
+select count(*) from c1c a0 join c5x a1 on a1.id = a0.id join c20d a2 on a2.id = a0.id join c200r a3 on a3.id = a1.v where a3.w = 3
+select count(*) from c200x a0 join c5x a1 on a1.id = a0.id join c200r a2 on a2.id = a0.v where a0.id between 2 and 5
+select count(*) from c5q a0 join c200q a1 on a1.id = a0.id join c1c a2 on a2.id = a1.id join c2000r a3 on a3.id = a2.id where a2.w < 4
+select a2.id from c200x a0 join c5c a1 on a1.v = a0.v join c200d a2 on a2.id = a0.id order by a2.id
+select a2.id from c1x a0 join c200x a1 on a1.id = a0.id join c5d a2 on a2.id = a0.v order by a2.id
+select a1.id from c20d a0 join c20d a1 on a1.v = a0.v join c1d a2 on a2.id = a0.id where a1.id = 0 order by a1.id desc
+select a1.id from c5x a0 join c2000d a1 on a1.id = a0.v where a0.v = 0 order by a1.id desc
+select a1.id from c2000d a0 join c2000d a1 on a1.id = a0.id join c2000x a2 on a2.id = a1.v where a1.v between 2 and 5 order by a1.id
+select count(*) from c20q a0 join c1d a1 on a1.id = a0.id join c5q a2 on a2.id = a0.id join c2000r a3 on a3.id = a2.id
+select a1.id from c20q a0 join c200x a1 on a1.v = a0.id join c1q a2 on a2.v = a1.id order by a1.v
+select count(*) from c5x a0 join c5r a1 on a1.id = a0.v join c5d a2 on a2.id = a0.id
+select a0.id from c1r a0 join c5q a1 on a1.id = a0.v join c1q a2 on a2.id = a1.id where a0.w = 0 order by a0.v desc
+select count(*) from c200r a0 join c2000q a1 on a1.id = a0.id join c2000d a2 on a2.id = a1.id where a2.w < 4
+select count(*) from c5x a0 join c2000c a1 on a1.v = a0.id join c2000d a2 on a2.id = a1.v
+select count(*) from c200d a0 join c1r a1 on a1.v = a0.id join c20x a2 on a2.id = a1.v
+select count(*) from c5d a0 join c200x a1 on a1.id = a0.v join c20r a2 on a2.v = a0.id
+select count(*) from c5c a0 join c20q a1 on a1.id = a0.v join c20c a2 on a2.id = a1.id join c2000x a3 on a3.v = a0.v
+select a0.id from c5x a0 join c200q a1 on a1.id = a0.v join c2000x a2 on a2.id = a0.id where a0.id = 0 and a1.w = 3 order by a0.v desc
+select count(*) from c20r a0 join c2000r a1 on a1.id = a0.v join c5r a2 on a2.id = a0.v
+select count(*) from c2000d a0 join c5r a1 on a1.v = a0.v join c5q a2 on a2.id = a1.v
+select count(*) from c200c a0 join c2000d a1 on a1.id = a0.id join c5q a2 on a2.v = a1.id
+select a0.id from c2000d a0 join c200r a1 on a1.id = a0.id join c200x a2 on a2.id = a0.v order by a0.id desc
+select a2.id from c1d a0 join c1d a1 on a1.id = a0.v join c2000x a2 on a2.v = a0.id order by a2.v
+select count(*) from c20x a0 join c20r a1 on a1.id = a0.id join c2000d a2 on a2.id = a1.id
+select count(*) from c200x a0 join c5q a1 on a1.id = a0.id where a0.w > 2
+select a2.id from c200q a0 join c2000r a1 on a1.v = a0.id join c20r a2 on a2.v = a0.id order by a2.v desc
+select count(*) from c2000c a0 join c200c a1 on a1.id = a0.id join c1r a2 on a2.v = a0.id
+select count(*) from c2000r a0 join c20x a1 on a1.id = a0.v join c5d a2 on a2.v = a1.id where a1.v = 3
+select count(*) from c2000r a0 join c5d a1 on a1.id = a0.id join c200x a2 on a2.id = a0.id where a2.v = 0
+select count(*) from c200x a0 join c20q a1 on a1.id = a0.id join c20c a2 on a2.v = a1.id
+select a2.id from c1x a0 join c1x a1 on a1.id = a0.id join c200c a2 on a2.id = a1.id order by a2.id desc
+select a2.id from c200x a0 join c1x a1 on a1.id = a0.v join c200c a2 on a2.id = a1.id order by a2.v
+select count(*) from c200c a0 join c2000d a1 on a1.v = a0.v join c2000d a2 on a2.id = a1.id where a2.v = 3
+select count(*) from c2000d a0 join c200r a1 on a1.id = a0.v join c200d a2 on a2.id = a0.id where a2.v = 3
+select count(*) from c200x a0 join c5d a1 on a1.v = a0.id join c200q a2 on a2.v = a0.id where a2.w = 0
+select count(*) from c1q a0 join c2000d a1 on a1.id = a0.id join c200r a2 on a2.id = a1.id
+select a3.id from c20c a0 join c200x a1 on a1.v = a0.id join c2000r a2 on a2.id = a0.id join c5x a3 on a3.v = a0.id order by a3.id desc
+select count(*) from c2000d a0 join c20x a1 on a1.id = a0.id join c5r a2 on a2.v = a0.v
+select count(*) from c5d a0 join c200r a1 on a1.id = a0.v join c20q a2 on a2.id = a1.id where a0.id between 2 and 5
+select a1.id from c5d a0 join c1r a1 on a1.id = a0.v join c5r a2 on a2.v = a0.v where a0.w between 2 and 5 order by a1.id
 EOF
 
 # the engine's plans, one PREPARE each, in one session

@@ -88,6 +88,27 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-24 — compound indexes in costed joins (`crates/opt`)
+
+- A join among tables with a COMPOUND index now reaches the costed
+  search, which declined every one. An index matched on its leading
+  segment alone is priced with that segment's selectivity
+  (`RDB$INDEX_SEGMENTS`), and is never a unique match: the engine counts
+  one only when every segment is equal
+  (Retrieval::getInversionCandidates), so a unique (ID, V) index matched
+  on ID is priced as a plain one.
+- Over chain3 (300 joins over (ID, V) indexes): 98 declined statements
+  now answered, none wrong. Over 1000 new generated joins with compound
+  indexes, WHERE filters and ORDER BY keys: 347 more answered and 15 that
+  were wrong now right, none wrong. `qa/join-order.sh` takes 60 more
+  (786).
+- Declined: a compound index whose later segment can match too, behind a
+  match on its leading one - joined to another stream or named in the
+  WHERE. The match goes deeper, and the engine's all-streams-active pass
+  (InnerJoin::calculateStreamInfo) gives every stream it names a
+  relationship, so none of them is independent any more: measured on two
+  plans whose hashed rivers came out in the engine's other order.
+
 ## v0.5.42 — 2026-12-23
 
 A join sorted by a column an index can deliver is planned: each stream's

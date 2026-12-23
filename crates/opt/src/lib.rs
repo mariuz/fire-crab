@@ -1456,8 +1456,7 @@ fn plan_chain(
         && chain_filters.is_some()
         && order_simple
         && ons.len() + 1 == tables.len()
-        && !ons.iter().any(|on| split_kw(on, "AND").len() > 1)
-        && !indexes.iter().flatten().any(|ix| ix.columns.len() > 1);
+        && !ons.iter().any(|on| split_kw(on, "AND").len() > 1);
     if tables.len() > 2 && !costed_chain {
         cost_free_or_refuse(file, page_size, &tables)?;
     }
@@ -1539,6 +1538,56 @@ fn plan_chain(
                     };
                     if ai == bi || !inclass(ai, ac) || !inclass(bi, bc) {
                         return Err("a chain ON the equivalence classes do not hold: unconverted".into());
+                    }
+                }
+            }
+            // a COMPOUND index is matched on its leading segment like a
+            // single-column one, with segment 0's selectivity. NOT YET: one
+            // whose later segment can match too - its column joined to another
+            // stream or named in the WHERE - a deeper match with that
+            // segment's selectivity, and in the engine's all-streams-active
+            // pass (InnerJoin::calculateStreamInfo) a dependency on every
+            // stream the match names, which makes them dependent streams
+            // (measured: two plans of 300 with the hashed rivers in the
+            // engine's other order)
+            // a match on the leading segment alone is never a UNIQUE match:
+            // Retrieval::getInversionCandidates counts one only when every
+            // segment is equal (`uniqueMatch && j + 1 == idx_count`), so a
+            // unique compound index is priced as a plain one here
+            let indexes: Vec<Vec<IndexInfo>> = indexes
+                .iter()
+                .map(|l| {
+                    l.iter()
+                        .cloned()
+                        .map(|mut ix| {
+                            if ix.columns.len() > 1 {
+                                ix.unique = false;
+                            }
+                            ix
+                        })
+                        .collect()
+                })
+                .collect();
+            let where_up = where_s.map(|w| w.to_ascii_uppercase().replace('"', ""));
+            let reachable = |s: usize, col: &str| -> bool {
+                let joined = classes.iter().any(|cl| {
+                    cl.iter().any(|(t, c)| *t == s && c.eq_ignore_ascii_case(col)) && cl.iter().any(|(t, _)| *t != s)
+                });
+                joined
+                    || where_up.as_ref().is_some_and(|w| {
+                        let key = format!("{}.{}", bare[s].to_ascii_uppercase(), col.to_ascii_uppercase());
+                        w.match_indices(&key).any(|(at, _)| {
+                            let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+                            !word(w[..at].chars().next_back()) && !word(w[at + key.len()..].chars().next())
+                        })
+                    })
+            };
+            // a later segment counts only behind a match on segment 0 (the
+            // index is a candidate only then, Retrieval::matchBoolean)
+            for (s, ixs) in indexes.iter().enumerate() {
+                for ix in ixs.iter().filter(|ix| ix.columns.len() > 1 && reachable(s, &ix.columns[0])) {
+                    if ix.columns[1..].iter().any(|c| reachable(s, c)) {
+                        return Err("a compound index whose later segment can match too: segment matching unconverted".into());
                     }
                 }
             }
