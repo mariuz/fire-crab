@@ -55048,20 +55048,19 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
 /// right rows in an order the engine did not choose, and a twin gate
 /// compares sequences.
 ///
-/// So the conditions are the ones under which the index's order is a
-/// TOTAL order matching the clause exactly:
+/// So the conditions are the engine's (measured on 2182):
 ///
-///   - ONE key, ASCENDING, with no explicit NULLS placement (the
-///     default puts NULLs first ascending, which is where a zero-length
-///     key already sits);
-///   - a plain FIELD, not an expression;
-///   - the index is ASCENDING (a descending one complements its keys,
-///     so it walks values downward with NULLs at the wrong end) and
-///     SINGLE-SEGMENT on that field;
-///   - the index is UNIQUE and the column is NOT NULL, so there are no
-///     TIES. Duplicates come back in record-number order, which is an
-///     order the engine has not promised - and an all-NULL key is
-///     exempt from uniqueness, so a nullable unique column can tie too.
+///   - the ORDER BY is a PREFIX of the index's segments, each key a
+///     plain FIELD, not an expression;
+///   - every key runs the index's way: ASC over an ascending index with
+///     NULLs first (the default, or NULLS FIRST), DESC over a
+///     descending one with NULLs last (the default, or NULLS LAST);
+///   - each segment's key can be rebuilt exactly (text, integer,
+///     temporal), which the stale-entry check needs.
+///
+/// Uniqueness is NOT a condition: ties come back in the index's own
+/// key-then-record order, which is the engine's walk over the same
+/// index.
 fn navigates(
     db: &Database,
     table: &str,
@@ -55069,45 +55068,51 @@ fn navigates(
     op: &IndexOp,
     order_by: &[OrderKey],
 ) -> bool {
-    let [key] = order_by else { return false };
-    if key.desc || key.expr.is_some() || !matches!(key.nulls, NullsAt::Default) {
+    let _ = (db, table);
+    // the ORDER BY is a PREFIX of the index's segments, key for segment
+    if order_by.is_empty() || order_by.len() > op.segs.len() {
         return false;
     }
-    if op.descending || !op.unique {
-        return false;
-    }
-    // Navigation trusts the WALK's order, so it must only be taken over
-    // a key this server can rebuild exactly - the same families the
-    // search key is built from. A FLOAT or scaled segment cannot be
-    // re-keyed, so its entries cannot be judged, and an unjudgeable
-    // entry may be stale and sit at the wrong place in the walk.
-    let [(seg, itype, _, _)] = op.segs.as_slice() else { return false };
-    let text = matches!(*itype, fire_crab_ods::btw::IDX_STRING | fire_crab_ods::btw::IDX_METADATA)
-        || fire_crab_ods::btw::intl_binary_charset(*itype).is_some();
-    if !text {
-        // a DATE, TIME or TIMESTAMP key is rebuilt exactly - the write
-        // path keys these columns already (test_timestamps_01)
+    for (key, (seg_fid, itype, _, _)) in order_by.iter().zip(&op.segs) {
+        if key.expr.is_some() || key.field != *seg_fid {
+            return false;
+        }
+        // THE INDEX'S DIRECTION IS THE KEY'S, NULLs where the walk puts
+        // them: an ascending index starts with its NULLs (ASC's default,
+        // or NULLS FIRST), a descending one ends with them (DESC's
+        // default, or NULLS LAST) - measured on 2182; any other placement,
+        // or a direction against the index's, is a sort
+        let nulls_ok = match (key.desc, key.nulls) {
+            (false, NullsAt::Default | NullsAt::First) => true,
+            (true, NullsAt::Default | NullsAt::Last) => true,
+            _ => false,
+        };
+        if key.desc != op.descending || !nulls_ok {
+            return false;
+        }
+        // Navigation trusts the WALK's order, so it must only be taken
+        // over a key this server can rebuild exactly - the same families
+        // the search key is built from. A FLOAT or scaled segment cannot
+        // be re-keyed, so its entries cannot be judged, and an
+        // unjudgeable entry may be stale and sit at the wrong place.
+        let text = matches!(*itype, fire_crab_ods::btw::IDX_STRING | fire_crab_ods::btw::IDX_METADATA)
+            || fire_crab_ods::btw::intl_binary_charset(*itype).is_some();
         let temporal = matches!(
             *itype,
             fire_crab_ods::btw::IDX_SQL_DATE | fire_crab_ods::btw::IDX_SQL_TIME | fire_crab_ods::btw::IDX_TIMESTAMP
         );
-        if !temporal
-            && !matches!(
-                *itype,
-                fire_crab_ods::btw::IDX_NUMERIC | fire_crab_ods::btw::IDX_NUMERIC2
-            )
-        {
-            return false;
-        }
-        if !temporal && descs.get(*seg).is_none_or(|d| d.scale != 0) {
+        let numeric = matches!(*itype, fire_crab_ods::btw::IDX_NUMERIC | fire_crab_ods::btw::IDX_NUMERIC2)
+            && descs.get(*seg_fid).is_some_and(|d| d.scale == 0);
+        if !(text || temporal || numeric) {
             return false;
         }
     }
-    let [(seg_fid, _, _, _)] = op.segs.as_slice() else { return false };
-    if *seg_fid != key.field {
-        return false;
-    }
-    not_null_fids(db, table).contains(&key.field)
+    // TIES come back in the index's own order - key, then record number
+    // - which is exactly the engine's walk over the same index; so a
+    // non-unique or nullable index navigates as it does (measured: the
+    // engine answers `(0,4),(0,8),(0,NULL),(0,16)` for duplicates of 0,
+    // record order, where a sort answered another order)
+    true
 }
 
 /// The access path for a retrieval whose predicate may have held a `?`.
@@ -55360,16 +55365,18 @@ fn choose_index_inner(
     // serves this". Without the ORDER BY half, `WHERE ID > 3 ORDER BY ID`
     // scanned while `WHERE DEPT_ID > 3 ORDER BY ID` did not, purely
     // because the second one's ORDER BY names a different index.
-    let approved = *db.meta_memo("idx-gate", sql, || {
+    // (approved, and does opt NAVIGATE: the walk follows its choice -
+    // an index merely able to deliver the order must not navigate where
+    // the engine sorts another index's retrieval: `N > 12.505 ORDER BY T`
+    // is `SORT (WIDE INDEX (WIDE_N))` on 2182, not `ORDER WIDE_T`)
+    let (approved, opt_navigates) = *db.meta_memo("idx-gate", sql, || {
         match fire_crab_opt::plan_query(&db.bytes(), db.page_size, sql) {
-            Ok(plan) => matches!(
-                plan.streams.as_slice(),
-                [fire_crab_opt::Stream {
-                    access: fire_crab_opt::Access::Index(_) | fire_crab_opt::Access::Order { .. },
-                    ..
-                }]
-            ),
-            Err(_) => false,
+            Ok(plan) => match plan.streams.as_slice() {
+                [fire_crab_opt::Stream { access: fire_crab_opt::Access::Index(_), .. }] => (true, false),
+                [fire_crab_opt::Stream { access: fire_crab_opt::Access::Order { .. }, .. }] => (true, true),
+                _ => (false, false),
+            },
+            Err(_) => (false, false),
         }
     });
     // an expression or temporal pick, which navigates when it is a plain
@@ -55397,7 +55404,7 @@ fn choose_index_inner(
     };
     // navigation belongs to the single-band case: a union of bands has
     // no single order to inherit
-    let nav_order: &[OrderKey] = if branches.len() == 1 { order_by } else { &[] };
+    let nav_order: &[OrderKey] = if branches.len() == 1 && opt_navigates { order_by } else { &[] };
     let mut picks = Vec::with_capacity(branches.len());
     for terms in branches {
         match pick_for_terms(db, rel, table, descs, terms, nav_order) {
@@ -55932,7 +55939,34 @@ fn pick_for_terms(
             }
             bounded = true;
         }
-        let nav = !desc_compound && navigates(db, table, descs, op, order_by);
+        // A LEADING SEGMENT FIXED BY EQUALITY is no part of the order:
+        // `WHERE ID1 = 1 ORDER BY ID2` walks (ID1, ID2) in ID2's order
+        // inside the ID1 band - the engine's applyNavigation skips such a
+        // segment (measured: `ORDER C_12`, partial match 1/2). The
+        // ORDER BY is navigated as if it named those segments first.
+        let eq_fids: Vec<usize> = terms
+            .iter()
+            .filter_map(|t| match t {
+                Term::Cmp(f, Cmp::Eq, _) | Term::NumCmp(f, Cmp::Eq, _) => Some(*f),
+                _ => None,
+            })
+            .collect();
+        let mut eff_order: Vec<OrderKey> = Vec::new();
+        if let Some(first) = order_by.first() {
+            for (fid, ..) in &op.segs {
+                if order_by.iter().any(|k| k.field == *fid) || !eq_fids.contains(fid) {
+                    break;
+                }
+                eff_order.push(OrderKey { field: *fid, expr: None, desc: op.descending, nulls: NullsAt::Default, ..first.clone() });
+            }
+        }
+        let nav = !desc_compound
+            && if eff_order.is_empty() {
+                navigates(db, table, descs, op, order_by)
+            } else {
+                eff_order.extend(order_by.iter().cloned());
+                navigates(db, table, descs, op, &eff_order)
+            };
         if !bounded && !nav {
             continue; // nothing to bound the walk and nothing to gain
         }
@@ -66728,14 +66762,87 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, S
     aggregate_plan_text(db, sql).unwrap_or(described)
 }
 
+/// The fields a one-group (AND) filter fixes by EQUALITY - what a compound
+/// index's `partial match: k/n` counts.
+fn eq_fids_of(filter: &Option<Predicate>) -> Vec<usize> {
+    match filter.as_ref().map(|p| p.groups.as_slice()) {
+        Some([g]) => g
+            .iter()
+            .filter_map(|t| match t {
+                Term::Cmp(f, Cmp::Eq, _) | Term::NumCmp(f, Cmp::Eq, _) => Some(*f),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// How the explained plan names a NAVIGATED index walk (measured on 2182):
+/// no bound is `Full Scan`; a one-segment band is `Unique Scan` / `Range
+/// Scan (full match)` for an equality and `Range Scan (lower bound: 1/1,
+/// upper bound: 1/1)` and the like for a range; a compound index whose
+/// leading k of n segments an equality fixes is `Range Scan (partial match:
+/// k/n)`. Anything else is not answered.
+fn explained_scan_kind(p: &IndexPick, eq_lead: &[usize]) -> Option<String> {
+    let n = p.op.segs.len();
+    if p.lo.is_none() && p.hi.is_none() {
+        return Some("Full Scan".into());
+    }
+    if n > 1 {
+        let k = p.op.segs.iter().take_while(|(f, ..)| eq_lead.contains(f)).count();
+        return match (&p.lo, &p.hi) {
+            (Some(_), Some(_)) if k > 0 && k < n => Some(format!("Range Scan (partial match: {}/{})", k, n)),
+            (Some((l, true)), Some((h, true))) if k == n && l == h => {
+                Some(if p.op.unique { "Unique Scan".to_string() } else { "Range Scan (full match)".to_string() })
+            }
+            _ => None,
+        };
+    }
+    Some(match (&p.lo, &p.hi) {
+        (Some((l, true)), Some((h, true))) if l == h => {
+            if p.op.unique { "Unique Scan".to_string() } else { "Range Scan (full match)".to_string() }
+        }
+        _ if p.op.descending => return None,
+        (Some(_), Some(_)) => "Range Scan (lower bound: 1/1, upper bound: 1/1)".to_string(),
+        (Some(_), None) => "Range Scan (lower bound: 1/1)".to_string(),
+        (None, Some(_)) => "Range Scan (upper bound: 1/1)".to_string(),
+        (None, None) => return None,
+    })
+}
+
 fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, String) {
     // FIRST / SKIP over one table's retrieval reads the same way - the
     // legacy line is the read's (test_timestamps_01's `FIRST n .. ORDER
     // BY` navigates). The explained plan has a `First N Records` node
     // this does not build, so it stays unanswered.
-    if let Plan::Modified { inner, distinct: false, .. } = plan {
+    if let Plan::Modified { inner, distinct: false, skip, take, .. } = plan {
         if matches!(inner.as_ref(), Plan::Project { .. }) {
-            return (legacy_plan_text_of(inner, db, sql).0, String::new());
+            let (legacy, explained) = legacy_plan_text_of(inner, db, sql);
+            // the explained plan gains its row-window nodes over the
+            // read: `First N Records` over `Skip N Records` (measured)
+            let mut nodes = Vec::new();
+            if take.is_some() {
+                nodes.push("First N Records");
+            }
+            if *skip > 0 {
+                nodes.push("Skip N Records");
+            }
+            // (the text leads with its newline, as the legacy line does)
+            let lead = if explained.starts_with('\n') { "\n" } else { "" };
+            let explained = match explained[lead.len()..].split_once('\n') {
+                Some((head, body)) if head == "Select Expression" && !nodes.is_empty() => {
+                    let mut out = vec![head.to_string()];
+                    for (d, n) in nodes.iter().enumerate() {
+                        out.push(format!("{}-> {}", "    ".repeat(d + 1), n));
+                    }
+                    let pad = "    ".repeat(nodes.len());
+                    out.extend(body.lines().map(|l| format!("{}{}", pad, l)));
+                    format!("{}{}", lead, out.join("\n"))
+                }
+                Some(_) => explained,
+                None => String::new(),
+            };
+            return (legacy, explained);
         }
     }
     (|| -> Option<(String, String)> {
@@ -66748,6 +66855,7 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
         // the engine's trace of every record of the statement)
         let mut deferred = false;
         // the table as written - `T`, `T A`, `T AS A` - and the access
+        let mut eq_lead: Vec<usize> = Vec::new();
         let (table, index, order_by, filtered): (String, &Option<IndexAccess>, &Vec<OrderKey>, bool) = match plan {
             Plan::Project { index, defer, order_by, windows, filter, .. } => {
                 if !windows.is_empty() {
@@ -66764,6 +66872,7 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
                 {
                     return None;
                 }
+                eq_lead = eq_fids_of(filter);
                 (table.to_string(), index, order_by, filter.is_some())
             }
             // a searched UPDATE / DELETE reads before it writes (measured:
@@ -66835,7 +66944,7 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
             format!("\nPLAN ({} {})", who, access)
         };
         let explained = (|| -> Option<String> {
-            if sorted || index.as_ref().is_some_and(|a| a.navigate()) {
+            if sorted {
                 return None;
             }
             let table = match alias {
@@ -66853,6 +66962,15 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
             }
             match index {
                 None => push(&mut lines, depth, format!("{} Full Scan", table)),
+                // A NAVIGATED walk reads the index in order, record by
+                // record - no bitmap (measured: `Table .. Access By ID`
+                // straight over `Index .. Full Scan` / `Range Scan`)
+                Some(acc) if acc.navigate() => {
+                    let p = &acc.picks[0];
+                    let kind = explained_scan_kind(p, &eq_lead)?;
+                    push(&mut lines, depth, format!("{} Access By ID", table));
+                    push(&mut lines, depth + 1, format!("Index {} {}", ix(p.op.id)?, kind));
+                }
                 Some(acc) => {
                     let scans: Option<Vec<String>> = acc
                         .picks
@@ -147848,6 +147966,16 @@ thread_local! {
 /// descriptor). Every step that declines - the compile, the parse, a
 /// generator, a runtime error, a message of another shape - leaves the
 /// statement to the interpreter, which answers it as it always has.
+/// Does this one-table retrieval (under any FIRST / SKIP) walk an index
+/// in its ORDER BY's order ([navigates])?
+fn plan_navigates(p: &Plan) -> bool {
+    match p {
+        Plan::Project { index: Some(a), .. } => a.navigate(),
+        Plan::Modified { inner, .. } => plan_navigates(inner),
+        _ => false,
+    }
+}
+
 fn exe_select(
     plan: &Plan,
     sql: &str,
@@ -147874,6 +148002,13 @@ fn exe_select(
     let cols = output_cols_of(plan);
     if cols.is_empty() {
         return decline("no output columns");
+    }
+    // A NAVIGATED RETRIEVAL is the index walk's to serve: its TIES come
+    // in the index's key-then-record order, the engine's, where this
+    // path's sort orders them its own way (measured: duplicates of a
+    // non-unique key)
+    if plan_navigates(plan) {
+        return decline("a navigated retrieval");
     }
     // SLICE 3, THE PARAMETERS: each `?` (outside a literal) becomes the
     // procedure's input `:FC$P<i>`, typed as the prepare described the

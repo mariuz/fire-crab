@@ -94,7 +94,7 @@ differs "select * from t where b = 'x' and a = 10;"  # the compound index that c
 differs "select * from t where b starting with 'x';" # a prefix band
 differs "select * from t where b like 'x%';"         # nothing described; the engine: a prefix band
 differs "select * from t where a = 10 and c = 5;"    # two indexes at once
-differs "select * from t where a > 5 order by a;"    # the ordered walk, bounded
+same "select * from t where a > 5 order by a;"
 differs "select id, a + 1 from t where c is null;"   # IS NULL through an index
 differs "select * from t where a is null;"
 differs "select * from t where a in (10, 20);"       # an IN list as bands

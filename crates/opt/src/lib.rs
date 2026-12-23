@@ -156,6 +156,24 @@ impl IndexInfo {
     /// must be a PREFIX of the segments and every direction must
     /// agree (probed: ORDER BY x, z on an (x, y) index sorts, and so
     /// does a DESC order over an ascending index).
+    /// [navigates], with the leading segments an EQUALITY fixes allowed
+    /// to go unnamed: `WHERE ID1 = 1 ORDER BY ID2` navigates (ID1, ID2)
+    /// (the engine's applyNavigation, probed: `ORDER C_12`).
+    pub fn navigates_eq(&self, order: &[(String, bool)], eq: &[String]) -> bool {
+        let skip = self
+            .columns
+            .iter()
+            .take_while(|c| {
+                !order.iter().any(|(o, _)| o.eq_ignore_ascii_case(c)) && eq.iter().any(|e| e.eq_ignore_ascii_case(c))
+            })
+            .count();
+        skip > 0
+            && order.len() + skip <= self.columns.len()
+            && order.iter().enumerate().all(|(i, (c, desc))| {
+                self.columns[skip + i].eq_ignore_ascii_case(c) && *desc == self.descending
+            })
+    }
+
     pub fn navigates(&self, order: &[(String, bool)]) -> bool {
         order.len() <= self.columns.len()
             && order.iter().enumerate().all(|(i, (c, desc))| {
@@ -622,9 +640,14 @@ pub fn plan_query(
         // navigation needs an index the ORDER BY is a PREFIX of,
         // directions agreeing (probed: DESC took the descending
         // twin, a non-prefix order sorts)
+        let eq_cols: Vec<String> = if is_or {
+            Vec::new()
+        } else {
+            preds.iter().filter(|p| p.matchable && p.kind == PredKind::Eq).map(|p| p.column.clone()).collect()
+        };
         let nav = indexes
             .iter()
-            .filter(|i| i.navigates(okeys))
+            .filter(|i| i.navigates(okeys) || i.navigates_eq(okeys, &eq_cols))
             .min_by_key(|i| i.id);
         if let Some(n) = nav {
             // WHAT RIDES THE WALK, WHAT SORTS - the engine's
@@ -2580,11 +2603,23 @@ fn parse_one_predicate(
 
 /// The ORDER BY keys: `[BY] col [ASC|DESC] [, ...]`, each key's
 /// column stripped of any stream qualifier.
+/// Marks an ORDER BY column whose NULLS placement no index walk gives:
+/// no segment name contains it, so the key can only sort.
+const UNNAVIGABLE: &str = "\u{0}sort";
+
 fn parse_order_list(o: &str) -> Result<Vec<(String, bool)>, String> {
     let rest = o.trim().strip_prefix("BY ").unwrap_or(o.trim()).trim();
     let mut out = Vec::new();
     for part in rest.split(',') {
         let part = part.trim();
+        // NULLS placement: where the index walk puts them (ASC first,
+        // DESC last) it changes nothing; AGAINST it the key can only be
+        // sorted (probed: ASC NULLS LAST and DESC NULLS FIRST sort), so
+        // its column becomes one no index segment can match
+        let (part, nulls) = match part.rsplit_once(" NULLS ") {
+            Some((p, n)) if matches!(n.trim(), "FIRST" | "LAST") => (p.trim(), Some(n.trim() == "FIRST")),
+            _ => (part, None),
+        };
         let (col, desc) = match part.rsplit_once(' ') {
             Some((c, d)) if d.trim() == "DESC" => (c.trim(), true),
             Some((c, d)) if d.trim() == "ASC" => (c.trim(), false),
@@ -2594,7 +2629,8 @@ fn parse_order_list(o: &str) -> Result<Vec<(String, bool)>, String> {
             return Err("ORDER BY expression unconverted".into());
         }
         let col = col.rsplit('.').next().unwrap_or(col);
-        out.push((col.to_string(), desc));
+        let against = matches!(nulls, Some(first) if first == desc);
+        out.push((if against { format!("{}{}", col, UNNAVIGABLE) } else { col.to_string() }, desc));
     }
     Ok(out)
 }
