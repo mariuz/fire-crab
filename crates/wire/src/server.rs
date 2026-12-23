@@ -66983,6 +66983,7 @@ fn join_explained(
     // the FROM's streams: (name as the plan prints it, table)
     let up = mask_literals(&from.to_ascii_uppercase());
     let mut streams: Vec<(String, String)> = Vec::new();
+    let mut outer = false;
     let mut rest: &str = &up;
     loop {
         let (piece, next) = match find_word(rest, "JOIN", 0) {
@@ -66997,9 +66998,13 @@ fn join_explained(
             .split_whitespace()
             .filter(|w| !matches!(*w, "INNER" | "AS" | "CROSS"))
             .collect();
-        if words.iter().any(|w| matches!(*w, "LEFT" | "RIGHT" | "FULL" | "OUTER" | "NATURAL")) {
+        if words.iter().any(|w| matches!(*w, "FULL" | "NATURAL")) {
             return None;
         }
+        if words.iter().any(|w| matches!(*w, "LEFT" | "RIGHT")) {
+            outer = true;
+        }
+        let words: Vec<&str> = words.into_iter().filter(|w| !matches!(*w, "LEFT" | "RIGHT" | "OUTER")).collect();
         match words.as_slice() {
             [tab] => streams.push((format!("\"PUBLIC\".\"{}\"", tab), tab.to_string())),
             [tab, alias] => streams.push((alias.to_string(), tab.to_string())),
@@ -67020,7 +67025,11 @@ fn join_explained(
         push(&mut lines, depth, "Aggregate".into());
         depth += 1;
     }
-    push(&mut lines, depth, "Nested Loop Join (inner)".into());
+    // an OUTER pair (a LEFT join, or a RIGHT one its sides exchanged)
+    if outer && streams.len() != 2 {
+        return None;
+    }
+    push(&mut lines, depth, if outer { "Nested Loop Join (outer)" } else { "Nested Loop Join (inner)" }.into());
     depth += 1;
     for (k, st) in plan.streams.iter().enumerate() {
         let (shown, tab) = streams.iter().find(|(n, _)| n.trim_matches('"') == st.name.trim_matches('"') || *n == st.name)?;

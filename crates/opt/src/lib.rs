@@ -1163,7 +1163,12 @@ fn plan_join(
     }
     let (ltab, lali) = split_alias(lhs)?;
     let (rtab, rali) = split_alias(rhs)?;
-    cost_free_or_refuse(file, page_size, &[ltab.clone(), rtab.clone()])?;
+    // an OUTER pair has no hash-against-loop weighing to refuse: the
+    // preserved side drives and the other rides its join index (measured
+    // on arno's left_join tests over three-row tables)
+    if !outer {
+        cost_free_or_refuse(file, page_size, &[ltab.clone(), rtab.clone()])?;
+    }
     // the join key: <qualifier>.<col> = <qualifier>.<col>
     let (lcol, rcol) = parse_join_key(&on_s, &lali, &rali)?;
     let lidx = indexes_of(file, page_size, &ltab)?;
