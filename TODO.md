@@ -228,10 +228,15 @@ tests that met one:
       answered, none wrong), and with an ORDER BY of columns no index holds, directly or through the ON
       equalities (1500 generated, 575 answered, none wrong once a sort key equal to another stream's
       indexed column is declined: that stream gets a navigation candidate, unconverted; the older probed
-      path still answers some of those and was measured wrong on 1 of 500 - pre-existing). Not yet:
-      a WHERE filter on an indexed column beside an index on the stream's join columns (makeInversion
-      choosing among candidates, bitmap ANDs - a filter on an indexed column alone is in since
-      2026-12-23: 1000 generated, 255 answered, none wrong), a filter on a join column, or in an equality
+      path still answers some of those and was measured wrong on 1 of 500 - pre-existing). A filter on
+      an indexed column is in: alone (1000 generated, 255 answered, none wrong) and, since 2026-12-23,
+      beside an index on the stream's join columns - makeInversion's choice, the join index first and
+      the filter's index ANDed to it when it still lowers the cost, a hashed stream read through its
+      WHERE index (two 500-statement corpora over two-index tables: 1000 of 1000). That work also fixed
+      the cardinality estimate (record headers of 13 and 22 bytes, not 16 and 20: RDB$SQL.EXPLAIN's
+      CARDINALITY is the check) and the guess for an index with no statistics (0.1; a unique match
+      min(1/card, 0.1)). Not yet: a unique WHERE equality beside a join index (it beats the join
+      index and leaves the stream unrelated), a filter on a join column, or in an equality
       class joined without an index (measured: 18 of 82 wrong - the engine sizes such a filtered stream
       far smaller than its conjuncts give, cause not found), an ORDER BY that can navigate, an ON of
       several equalities,

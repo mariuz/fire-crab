@@ -34,6 +34,15 @@
 # by Retrieval's index scratch - an equality at the segment's selectivity,
 # a bound toward 1 by 0.05, two bounds a between scan at 0.0025.
 #
+# The last 60 join the W tables - three columns, an index on the join
+# column (plain, or a primary key with no statistics yet) and others on
+# the filtered ones - with WHERE filters on those indexed columns. In
+# makeInversion the join index wins and the filter's index is ANDed to it
+# (`INDEX (J, F)`) when, its selectivity backed off to a square root, it
+# still lowers the cost; a hashed stream is read through its own WHERE
+# index, and a one-row table with one is hashed (InnerJoin's baseIndexes).
+# A sample of 1000 generated ones fcopt answers, every one as the engine.
+#
 #   qa/join-order.sh
 #
 # Builds its own scratch database.
@@ -169,6 +178,79 @@ CREATE INDEX T2000V_V ON T2000V (V);
 CREATE UNIQUE INDEX T3000U_ID ON T3000U (ID);
 CREATE INDEX T3000N_ID ON T3000N (ID);
 CREATE INDEX T3000V_V ON T3000V (V);
+COMMIT;
+CREATE TABLE W1D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W1P (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER, W INTEGER);
+CREATE TABLE W1V (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W1X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W5D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W5P (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER, W INTEGER);
+CREATE TABLE W5V (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W5X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W20D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W20P (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER, W INTEGER);
+CREATE TABLE W20V (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W20X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W200D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W200P (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER, W INTEGER);
+CREATE TABLE W200V (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W200X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W2000D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W2000P (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER, W INTEGER);
+CREATE TABLE W2000V (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE W2000X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+COMMIT;
+INSERT INTO W1D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO W1P SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO W1V SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO W1X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 1) G(X);
+INSERT INTO W5D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO W5P SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO W5V SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO W5X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 5) G(X);
+INSERT INTO W20D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO W20P SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO W20V SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO W20X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 20) G(X);
+INSERT INTO W200D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO W200P SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO W200V SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO W200X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO W2000D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO W2000P SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO W2000V SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO W2000X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+COMMIT;
+CREATE INDEX W1D_ID ON W1D (ID);
+CREATE INDEX W1D_V ON W1D (V);
+CREATE INDEX W1D_W ON W1D (W);
+CREATE INDEX W1P_V ON W1P (V);
+CREATE INDEX W1P_W ON W1P (W);
+CREATE INDEX W1V_V ON W1V (V);
+CREATE INDEX W5D_ID ON W5D (ID);
+CREATE INDEX W5D_V ON W5D (V);
+CREATE INDEX W5D_W ON W5D (W);
+CREATE INDEX W5P_V ON W5P (V);
+CREATE INDEX W5P_W ON W5P (W);
+CREATE INDEX W5V_V ON W5V (V);
+CREATE INDEX W20D_ID ON W20D (ID);
+CREATE INDEX W20D_V ON W20D (V);
+CREATE INDEX W20D_W ON W20D (W);
+CREATE INDEX W20P_V ON W20P (V);
+CREATE INDEX W20P_W ON W20P (W);
+CREATE INDEX W20V_V ON W20V (V);
+CREATE INDEX W200D_ID ON W200D (ID);
+CREATE INDEX W200D_V ON W200D (V);
+CREATE INDEX W200D_W ON W200D (W);
+CREATE INDEX W200P_V ON W200P (V);
+CREATE INDEX W200P_W ON W200P (W);
+CREATE INDEX W200V_V ON W200V (V);
+CREATE INDEX W2000D_ID ON W2000D (ID);
+CREATE INDEX W2000D_V ON W2000D (V);
+CREATE INDEX W2000D_W ON W2000D (W);
+CREATE INDEX W2000P_V ON W2000P (V);
+CREATE INDEX W2000P_W ON W2000P (W);
+CREATE INDEX W2000V_V ON W2000V (V);
 COMMIT;
 EOF
 
@@ -619,6 +701,66 @@ select count(*) from t200n a0 join t200x a1 on a1.id = a0.id join t0v a2 on a2.i
 select count(*) from t0n a0 join t2000u a1 on a1.id = a0.v join t2000n a2 on a2.id = a1.id where a0.id = 3
 select count(*) from t1n a0 join t200u a1 on a1.v = a0.id join t0v a2 on a2.id = a1.v where a2.v <= 5
 select count(*) from t1n a0 join t2000v a1 on a1.id = a0.v join t0n a2 on a2.id = a1.id join t200x a3 on a3.v = a1.id join t20v a4 on a4.v = a2.id where a1.v > 2
+select count(*) from w1d a0 join w5p a1 on a1.id = a0.id join w1p a2 on a2.id = a0.id join w2000p a3 on a3.id = a1.id where a0.w > 2 and a3.w = 0
+select count(*) from w1v a0 join w1d a1 on a1.id = a0.id join w200d a2 on a2.id = a1.id join w1p a3 on a3.id = a1.id where a2.v >= 1 and a1.w = 3
+select count(*) from w20x a0 join w2000d a1 on a1.id = a0.id join w5d a2 on a2.id = a0.id where a2.v < 4 and a1.w = 3
+select count(*) from w1p a0 join w200p a1 on a1.id = a0.id join w1d a2 on a2.id = a0.id where a1.w < 4 and a2.v >= 1
+select count(*) from w1p a0 join w5d a1 on a1.id = a0.id join w1d a2 on a2.id = a1.id where a1.w < 4
+select count(*) from w2000d a0 join w5d a1 on a1.id = a0.id join w1d a2 on a2.id = a0.id where a0.v <= 5 and a1.v between 2 and 5
+select count(*) from w5d a0 join w1x a1 on a1.id = a0.id join w5p a2 on a2.id = a1.id join w20p a3 on a3.id = a2.id where a0.v = 0
+select count(*) from w20x a0 join w1d a1 on a1.id = a0.id join w1x a2 on a2.id = a1.id where a1.v = 3 and a2.w between 2 and 5
+select count(*) from w5p a0 join w1d a1 on a1.id = a0.id join w2000d a2 on a2.id = a1.id join w5d a3 on a3.id = a1.id where a3.v > 2 and a1.v < 4
+select count(*) from w5p a0 join w1x a1 on a1.id = a0.id join w1d a2 on a2.id = a0.id where a2.v < 4
+select count(*) from w5d a0 join w5v a1 on a1.id = a0.id join w1p a2 on a2.id = a0.id where a0.v < 4
+select count(*) from w5p a0 join w1x a1 on a1.id = a0.id join w5d a2 on a2.id = a1.id where a0.v <= 5 and a2.w <= 5
+select count(*) from w1d a0 join w1p a1 on a1.id = a0.id join w1d a2 on a2.id = a1.id where a0.v >= 1 and a1.w between 2 and 5
+select count(*) from w2000p a0 join w5p a1 on a1.id = a0.id join w1d a2 on a2.id = a0.id join w1x a3 on a3.id = a0.id where a0.v = 0 and a2.v <= 5
+select count(*) from w5p a0 join w5d a1 on a1.id = a0.id join w1p a2 on a2.id = a1.id where a1.w = 0
+select count(*) from w1p a0 join w1d a1 on a1.id = a0.id join w1p a2 on a2.id = a1.id where a0.w = 0 and a1.w = 0
+select count(*) from w5x a0 join w5d a1 on a1.id = a0.id join w5p a2 on a2.id = a1.id join w200d a3 on a3.id = a2.id where a1.w between 2 and 5 and a3.w = 0
+select count(*) from w200p a0 join w1d a1 on a1.id = a0.id join w2000p a2 on a2.id = a1.id join w1x a3 on a3.id = a1.id where a0.w > 2 and a1.w < 4
+select count(*) from w1v a0 join w5d a1 on a1.id = a0.id join w2000p a2 on a2.id = a0.id join w2000p a3 on a3.id = a0.id where a1.w < 4 and a3.w <= 5
+select count(*) from w5p a0 join w5x a1 on a1.id = a0.id join w1d a2 on a2.id = a0.id join w20p a3 on a3.id = a1.id where a2.v = 0 and a1.w = 0
+select count(*) from w1v a0 join w1p a1 on a1.id = a0.id join w5d a2 on a2.id = a1.id where a2.w < 4 and a0.w = 3
+select count(*) from w1d a0 join w1d a1 on a1.id = a0.id join w200d a2 on a2.id = a1.id where a2.v <= 5 and a1.w between 2 and 5
+select count(*) from w1d a0 join w1p a1 on a1.id = a0.id join w1d a2 on a2.id = a1.id where a2.v = 3 and a0.v between 2 and 5
+select count(*) from w200v a0 join w200d a1 on a1.id = a0.id join w20d a2 on a2.id = a1.id where a0.v < 4
+select count(*) from w5d a0 join w1v a1 on a1.id = a0.id where a1.w = 3 and a0.v < 4
+select count(*) from w200v a0 join w20d a1 on a1.id = a0.id join w5d a2 on a2.id = a1.id where a1.v < 4 and a0.v <= 5
+select count(*) from w2000v a0 join w2000d a1 on a1.id = a0.id join w200x a2 on a2.id = a1.id join w5d a3 on a3.id = a0.id where a3.v between 2 and 5
+select count(*) from w1p a0 join w20x a1 on a1.id = a0.id join w20p a2 on a2.id = a0.id where a0.v between 2 and 5
+select count(*) from w20d a0 join w5p a1 on a1.id = a0.id where a0.v > 2
+select count(*) from w1v a0 join w5v a1 on a1.id = a0.id join w20d a2 on a2.id = a0.id where a2.v > 2 and a1.v > 2
+select count(*) from w1v a0 join w5d a1 on a1.id = a0.id where a1.v between 2 and 5 and a0.v <= 5
+select count(*) from w2000x a0 join w200p a1 on a1.id = a0.id where a0.w < 4 and a1.w > 2
+select count(*) from w20p a0 join w200x a1 on a1.id = a0.id join w20x a2 on a2.id = a0.id where a0.w <= 5
+select count(*) from w2000d a0 join w5p a1 on a1.id = a0.id join w20v a2 on a2.id = a1.id where a1.v <= 5
+select count(*) from w2000x a0 join w20p a1 on a1.id = a0.id join w20p a2 on a2.id = a1.id where a1.w = 0 and a2.w <= 5
+select count(*) from w200p a0 join w2000v a1 on a1.id = a0.id join w5p a2 on a2.id = a0.id where a2.v >= 1
+select count(*) from w1p a0 join w20x a1 on a1.id = a0.id join w200v a2 on a2.id = a0.id where a0.w < 4
+select count(*) from w5d a0 join w200v a1 on a1.id = a0.id where a0.v <= 5
+select count(*) from w2000v a0 join w200d a1 on a1.id = a0.id join w2000p a2 on a2.id = a0.id where a2.w = 3
+select count(*) from w2000v a0 join w1p a1 on a1.id = a0.id join w5d a2 on a2.id = a1.id join w1d a3 on a3.id = a1.id where a0.v < 4
+select count(*) from w5d a0 join w200d a1 on a1.id = a0.id join w200v a2 on a2.id = a0.id where a1.w >= 1
+select count(*) from w5p a0 join w200v a1 on a1.id = a0.id where a1.v >= 1
+select count(*) from w5d a0 join w5d a1 on a1.id = a0.id join w200v a2 on a2.id = a1.id join w2000p a3 on a3.id = a1.id where a1.v <= 5
+select count(*) from w1d a0 join w20v a1 on a1.id = a0.id where a0.w < 4 and a1.v <= 5
+select count(*) from w1p a0 join w5d a1 on a1.id = a0.id join w20x a2 on a2.id = a0.id where a1.v >= 1
+select count(*) from w5p a0 join w20d a1 on a1.id = a0.id join w20v a2 on a2.id = a1.id where a2.w < 4
+select count(*) from w200p a0 join w1p a1 on a1.id = a0.id join w20p a2 on a2.id = a1.id where a2.v <= 5
+select count(*) from w20x a0 join w2000d a1 on a1.id = a0.id where a0.w <= 5
+select count(*) from w20d a0 join w20d a1 on a1.id = a0.id where a1.w = 3
+select count(*) from w2000p a0 join w20d a1 on a1.id = a0.id join w20d a2 on a2.id = a1.id where a2.v < 4
+select count(*) from w20d a0 join w5p a1 on a1.id = a0.id join w1d a2 on a2.id = a1.id join w2000p a3 on a3.id = a1.id where a1.w = 3 and a3.w = 3
+select count(*) from w20p a0 join w1d a1 on a1.id = a0.id where a1.w >= 1
+select count(*) from w2000x a0 join w1v a1 on a1.id = a0.id where a0.v = 0
+select count(*) from w5x a0 join w5p a1 on a1.id = a0.id join w200d a2 on a2.id = a1.id where a0.w = 0
+select count(*) from w2000d a0 join w5p a1 on a1.id = a0.id join w200p a2 on a2.id = a0.id join w2000p a3 on a3.id = a2.id where a0.v between 2 and 5
+select count(*) from w2000d a0 join w20v a1 on a1.id = a0.id join w5p a2 on a2.id = a1.id join w1p a3 on a3.id = a2.id where a0.w >= 1
+select count(*) from w200x a0 join w2000d a1 on a1.id = a0.id where a1.w = 0 and a0.w > 2
+select count(*) from w20p a0 join w200v a1 on a1.id = a0.id join w2000v a2 on a2.id = a1.id where a1.w <= 5
+select count(*) from w200p a0 join w5p a1 on a1.id = a0.id join w1d a2 on a2.id = a0.id where a1.w > 2
+select count(*) from w1p a0 join w1d a1 on a1.id = a0.id join w20d a2 on a2.id = a0.id where a2.v > 2
 EOF
 
 # the engine's plans, one PREPARE each, in one session

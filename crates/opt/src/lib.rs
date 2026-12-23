@@ -1531,13 +1531,16 @@ fn plan_chain(
                 Some(w) => chain_filter_factors(w, &bare, &indexes, &classes)
                     .ok_or("a WHERE filter carried onto an indexed column: cost-based ordering unconverted")?,
             };
-            // an inversion of a WHERE filter is converted only where it is
-            // the stream's one candidate: no index on any of its join columns
+            // NOT YET: a unique WHERE equality beside a join index - it beats
+            // the join index in makeInversion, leaving the stream unrelated
             for (s, list) in inv.iter().enumerate() {
-                if !list.is_empty()
+                let unique_eq = list.iter().any(|(c, k)| {
+                    *k == 'e' && indexes[s].iter().any(|ix| ix.unique && ix.matches(c))
+                });
+                if unique_eq
                     && classes.iter().flatten().any(|(t, c)| *t == s && indexes[s].iter().any(|ix| ix.columns.iter().any(|x| x.eq_ignore_ascii_case(c))))
                 {
-                    return Err("a WHERE index match beside a join index: makeInversion's choice unconverted".into());
+                    return Err("a unique WHERE equality beside a join index: makeInversion's choice unconverted".into());
                 }
             }
             // NOT YET: a filter in a class that also holds an ON equality with
@@ -2269,11 +2272,23 @@ fn plan_chain_costed(
         msel: f64,
         unique: bool,
     }
-    let mut sel_of: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    // an index's segment selectivity, or - with no statistics (built on an
+    // empty table) - the engine's guess (Retrieval::getInversionCandidates):
+    // a tenth, and for a unique equal match min(1/cardinality, a tenth)
+    let mut stat_of: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     for ix in indexes.iter().flatten() {
-        let s = index_selectivity(file, page_size, &ix.name)?;
-        sel_of.insert(ix.name.clone(), if s <= 0.0 { DEFAULT_SELECTIVITY } else { s });
+        stat_of.insert(ix.name.clone(), index_selectivity(file, page_size, &ix.name)?);
     }
+    let seg_sel = |s: usize, ix: &IndexInfo, equal: bool| -> f64 {
+        let v = stat_of[&ix.name];
+        if v > 0.0 {
+            v
+        } else if equal && ix.unique {
+            (1.0 / card[s]).min(DEFAULT_SELECTIVITY)
+        } else {
+            DEFAULT_SELECTIVITY
+        }
+    };
     let inv_of: Vec<Option<(IndexInfo, char, usize)>> = inv
         .iter()
         .enumerate()
@@ -2312,7 +2327,7 @@ fn plan_chain_costed(
                     let better = match &best {
                         None => true,
                         Some(b) => {
-                            (ix.unique, -sel_of[&ix.name], -ix.id) > (b.unique, -sel_of[&b.name], -b.id)
+                            (ix.unique, -seg_sel(s, ix, true), -ix.id) > (b.unique, -seg_sel(s, b, true), -b.id)
                         }
                     };
                     if better {
@@ -2337,7 +2352,7 @@ fn plan_chain_costed(
                 // DEFAULT_INDEX_COST + selectivity x index pages, then the
                 // filtered record fetches - or the fixed 4 of a unique match
                 Some((ix, kind, matched)) => {
-                    let seg = sel_of[&ix.name];
+                    let seg = seg_sel(s, ix, *kind == 'e');
                     let msel = match kind {
                         'e' => seg,
                         'b' => seg + (1.0 - seg) * 0.0025,
@@ -2353,16 +2368,44 @@ fn plan_chain_costed(
                     Cand { index: None, access: Some(ix.clone()), cost, sel, msel, unique }
                 }
             },
+            // Retrieval::makeInversion: the join index wins (a unique one at
+            // once, otherwise by its dependencies) and is always taken; the
+            // stream's own WHERE index is ANDed in when, its selectivity
+            // backed off to a square root, it still lowers the scan's cost
+            // and the join index alone is not already down to one record.
+            // Its conjuncts are then matches; left out, they are filters.
             Some(ix) => {
-                let msel = sel_of[&ix.name];
-                let sel = msel * estimate_selectivity(&filters[s], card[s], matches_of(&ix));
-                let cost = if ix.unique {
-                    DEFAULT_INDEX_COST + 1.0
-                } else {
-                    DEFAULT_INDEX_COST + msel * index_pages(card[s]) + card[s] * sel
-                };
+                let pages = index_pages(card[s]);
+                let mut msel = seg_sel(s, &ix, true);
+                let mut icost = DEFAULT_INDEX_COST + msel * pages;
+                let mut mc = matches_of(&ix);
+                let mut fs = filters[s].clone();
+                let mut access = None;
+                if let Some((fix, kind, matched)) = &inv_of[s] {
+                    let seg = seg_sel(s, fix, *kind == 'e');
+                    let fsel = match kind {
+                        'e' => seg,
+                        'b' => seg + (1.0 - seg) * 0.0025,
+                        _ => seg + (1.0 - seg) * 0.05,
+                    };
+                    let fcost = DEFAULT_INDEX_COST + fsel * pages;
+                    let total = msel * fsel.sqrt() * card[s] + icost + fcost;
+                    let and = !ix.unique
+                        && (card[s] <= 5.0 || (total < msel * card[s] + icost && msel > 1.0 / card[s]));
+                    if and {
+                        msel *= fsel.sqrt();
+                        icost += fcost;
+                        mc += matched;
+                        access = Some(fix.clone());
+                    } else {
+                        let f = if *kind == 'e' { 0.001 } else { 0.05 };
+                        fs.extend(std::iter::repeat(f).take(*matched));
+                    }
+                }
+                let sel = msel * estimate_selectivity(&fs, card[s], mc);
+                let cost = if ix.unique { DEFAULT_INDEX_COST + 1.0 } else { icost + card[s] * sel };
                 let unique = ix.unique;
-                Cand { index: Some(ix), access: None, cost, sel, msel, unique }
+                Cand { index: Some(ix), access, cost, sel, msel, unique }
             }
         }
     };
@@ -2481,7 +2524,9 @@ fn plan_chain_costed(
                     if c.unique && current > MINIMUM_CARDINALITY {
                         current = MINIMUM_CARDINALITY;
                     }
-                    let avoid_hash = card[s] <= MINIMUM_CARDINALITY;
+                    // a table that looks empty is not hashed - unless its
+                    // own retrieval is filtered through an index (baseIndexes)
+                    let avoid_hash = card[s] <= MINIMUM_CARDINALITY && base(s).access.is_none();
                     let mut hashed = false;
                     if !path.is_empty() && !avoid_hash {
                         let hash_card = base(s).sel * card[s];
@@ -2554,7 +2599,11 @@ fn plan_chain_costed(
                     let c = rsbs.iter().map(|(_, c)| c).product::<f64>();
                     (PlanNode::Join(rsbs.drain(..).map(|(n, _)| n).collect()), c)
                 };
-                let me = (stream_node(*s, Access::Natural), card[*s] * base(*s).sel);
+                // the hashed stream is read without the join's conjuncts:
+                // through its own WHERE index, when it has one
+                let b = base(*s);
+                let acc = b.access.map_or(Access::Natural, |ix| Access::Index(vec![ix.name]));
+                let me = (stream_node(*s, acc), card[*s] * b.sel);
                 let parts = if me.1 > prior.1 && placed.len() == 1 { vec![me.clone(), prior.clone()] } else { vec![prior.clone(), me.clone()] };
                 rsbs.clear();
                 // HashJoin's cardinality: its inputs' product times the
@@ -2564,7 +2613,11 @@ fn plan_chain_costed(
             } else {
                 let c = cand(*s, &placed);
                 match c.index {
-                    Some(ix) => rsbs.push((stream_node(*s, Access::Index(vec![ix.name])), card[*s] * c.sel)),
+                    Some(ix) => {
+                        let mut list = vec![ix.name];
+                        list.extend(c.access.map(|a| a.name));
+                        rsbs.push((stream_node(*s, Access::Index(list)), card[*s] * c.sel))
+                    }
                     None => match c.access {
                         Some(ix) => rsbs.push((stream_node(*s, Access::Index(vec![ix.name])), card[*s] * c.sel)),
                         None => rsbs.push((stream_node(*s, Access::Natural), card[*s] * c.sel)),
@@ -2788,8 +2841,11 @@ pub fn row_count(file: &fire_crab_ods::Image, page_size: usize, table: &str) -> 
 /// it is the first step of converting cost at all.
 pub fn cardinality(file: &fire_crab_ods::Image, page_size: usize, table: &str) -> Result<f64, String> {
     const DPG_SIZE: usize = 24; // data_page less its first slot
-    const RHD_SIZE: usize = 16; // ods.h:912 - the record header
-    const RHDF_SIZE: usize = 20; // the FRAGMENT header
+    // offsetof(rhd, rhd_data) and offsetof(rhdf, rhdf_data): 13 and 22,
+    // not the structs' sizes 16 and 24 (RDB$SQL.EXPLAIN's cardinality
+    // on 1-, 2- and 3-column tables of 2000 rows: 2042, 2042, 2178.1)
+    const RHD_SIZE: usize = 13;
+    const RHDF_SIZE: usize = 22;
     const ODS_ALIGNMENT: usize = 4;
     const SLOT: usize = 4; // dpg_repeat: two u16
     const MINIMUM_CARDINALITY: f64 = 1.0;

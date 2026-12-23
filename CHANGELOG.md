@@ -85,6 +85,34 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — join order with a WHERE index beside a join index (`crates/opt`)
+
+- A stream with an index on its join column and a WHERE filter on another
+  indexed column is now planned as the engine plans it
+  (Retrieval::makeInversion): the join index is taken first - a unique one
+  alone, at once - and the filter's index is ANDed to it, printed
+  `INDEX (J, F)`, when its selectivity backed off to a square root still
+  lowers the scan's cost and the join index alone is not down to one row;
+  left out, its conjuncts are filters. A unique WHERE equality beside a
+  join index is declined: it beats the join index and leaves the stream
+  unrelated.
+- A hashed stream is read through its own WHERE index, as the engine
+  reads it, and a table that looks empty is still hashed when that
+  retrieval uses an index (InnerJoin::estimateCost's `baseIndexes`).
+- An index with no statistics (built on an empty table) is priced by the
+  engine's guess: 0.1, and min(1/cardinality, 0.1) for a unique equal match.
+- The cardinality estimate used record headers of 16 and 20 bytes; the
+  engine subtracts `offsetof(rhd, rhd_data)`, 13, and reserves
+  `offsetof(rhdf, rhdf_data)`, 22, rounded. RDB$SQL.EXPLAIN reports the
+  engine's own figure (2178.1 for 2000 rows of three integers, 2042 for one
+  or two), and fcopt now gives the same.
+- Measured on two corpora of 500 generated joins over tables with an index
+  on the join column and on the filtered ones: 1000 of 1000 plans as the
+  engine's (the build before answered 141 and refused 282 of the first
+  500). The earlier corpora are unchanged, and the two-table corpus has one
+  more right (36 wrong of 400, all on the older path).
+  `battery-join-order` grows to 506 statements.
+
 ## v0.5.39 — 2026-12-23
 
 Costed joins take an ORDER BY of unindexed columns, and a filter on an
