@@ -46,7 +46,8 @@ v0.5.32 (2026-12-23) index plans for aliases, text ranges and DESC compound inde
 v0.5.33 (2026-12-23) DATE/TIME/TIMESTAMP indexes and their ORDER, read counters,
 v0.5.34 (2026-12-23) navigation like the engine, explained plans for navigated and sorted reads,
 v0.5.35 (2026-12-23) MIN / MAX over a join by navigation, aggregate plans and explained plans,
-v0.5.36 (2026-12-23) plan lines and explained plans for joins. The full per-increment record is the git
+v0.5.36 (2026-12-23) plan lines and explained plans for joins,
+v0.5.37 (2026-12-23) the engine's costed join order. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -81,6 +82,12 @@ More queries read an index as the engine does, CREATE INDEX waits for
 a table's unfinished writers, and an index expression that fails names itself. The full sweep: 650 gates, 30,966 checks the same as the engine. The sweep's one new result, the concurrency gate's writer-wait check failing on the
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
+
+## v0.5.37 — 2026-12-23
+
+Populated joins of three or more tables follow the engine's costed
+join order, and table sizes come from the engine's page count. The full sweep: 659 gates, 31,369 checks the same as the engine.
+The upstream suite: 1265 of 2893.
 
 ## 2026-12-23 — the engine's costed join order for populated chains; cardinality from the engine's page count (`crates/opt`, `crates/ods`)
 
