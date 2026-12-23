@@ -228,7 +228,7 @@ echo "--- 1 one table: scan, filter, sort, limits"
 route "1 a scan, exact numerics" served "SELECT ID, N, B, G FROM T ORDER BY ID"
 route "1 a filter on a scaled column" served "SELECT ID FROM T WHERE N > 0 ORDER BY ID"
 route "1 a sort DESC over a NUMERIC with NULLs" served "SELECT ID, N FROM T ORDER BY N DESC"
-route "1 FIRST / SKIP" served "SELECT FIRST 2 SKIP 1 ID FROM T ORDER BY ID"
+route "1 FIRST / SKIP - a NAVIGATED walk, the index serves it in the engine's tie order" declined "SELECT FIRST 2 SKIP 1 ID FROM T ORDER BY ID"
 route "1 a text predicate, a numeric output" served "SELECT ID FROM T WHERE S = 'abc' ORDER BY ID"
 route "1 an ORDER BY ordinal over computed outputs" served "SELECT ID * 2, N + 1 FROM T ORDER BY 1 DESC"
 route "1 IS NULL / IN / BETWEEN" served "SELECT ID FROM T WHERE N IS NULL OR B IN (10, 99) OR ID BETWEEN 3 AND 4 ORDER BY ID"
@@ -283,7 +283,7 @@ proute() { # <label> <served|declined> <sql> <json params>
     elif [ "$by" != "$2" ]; then echo "FAIL $1 - the BLR path $by it, the cell says $2"; fail=1
     else echo "OK   $1 ($by) [$e]"; fi
 }
-proute "7 an INTEGER parameter in a range" served "SELECT ID FROM T WHERE ID > ? ORDER BY ID" '[1]'
+proute "7 an INTEGER parameter in a range - NAVIGATED" declined "SELECT ID FROM T WHERE ID > ? ORDER BY ID" '[1]'
 proute "7 two parameters, BETWEEN, an aggregate" served "SELECT COUNT(*), SUM(N) FROM T WHERE ID BETWEEN ? AND ?" '[2, 4]'
 proute "7 a text parameter against a UTF8 column" served "SELECT ID, V FROM W WHERE V = ? ORDER BY ID" '["café"]'
 proute "7 LIKE a parameter" served "SELECT ID FROM W WHERE V LIKE ? ORDER BY ID" '["%e%"]'
@@ -296,7 +296,7 @@ proute "8 a fractional bound against an INTEGER slot - no row equals 2.4, the mo
 proute "8 ...COALESCE of 1.25 described INTEGER - the executor kept the double and encoded 0" declined "SELECT COALESCE(?, 0) FROM T WHERE ID = 1" '[1.25]'
 proute "8 a TIMESTAMP message into a TIME slot - the engine promotes the TIME to TODAY" declined "SELECT ID FROM T WHERE IIF(TM = ?, 1, 0) = 1 ORDER BY ID" '["2024-01-10 10:00:00"]'
 proute "8 a negated parameter - the executor's negate cannot know the overflow" declined "SELECT ID FROM T WHERE -CAST(? AS INTEGER) = -2" '[2]'
-proute "8 control: a whole number bound is served" served "SELECT ID FROM T WHERE ID = ? ORDER BY ID" '[2]'
+proute "8 control: a whole number bound - NAVIGATED" declined "SELECT ID FROM T WHERE ID = ? ORDER BY ID" '[2]'
 else echo "SKIP 7 node-firebird not resolvable"; fi
 
 echo "--- 4 DECLINED: the interpreter answers, right"
@@ -392,7 +392,7 @@ route "13 GROUP BY a DECFLOAT serves (slice 67: the cohort law)" served "SELECT 
 route "13 arithmetic over DECFLOAT (slice 40 serves it)" served "SELECT A * 2 FROM DF WHERE ID = 2"
 echo "--- 14 INDEX retrieval (slice 13): an equality or a range on an indexed exact column"
 route "14 the PRIMARY KEY by equality" served "SELECT ID, N FROM T WHERE ID = 2"
-route "14 ...by a parameter-free range, both bounds" served "SELECT ID FROM T WHERE ID BETWEEN 2 AND 3 ORDER BY ID"
+route "14 ...by a parameter-free range, both bounds - NAVIGATED" declined "SELECT ID FROM T WHERE ID BETWEEN 2 AND 3 ORDER BY ID"
 route "14 ...an open range, mirrored" served "SELECT ID FROM T WHERE 2 < ID ORDER BY ID"
 route "14 ...a value the column cannot hold matches nothing" served "SELECT ID FROM T WHERE ID = 2.5"
 echo "--- 9 system relations: their formats are built in, never stored (slice 4)"
