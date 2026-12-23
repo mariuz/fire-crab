@@ -298,7 +298,7 @@ impl Plan {
             }
             let inner = render_node(node, &one);
             return if self.sorted {
-                format!("PLAN SORT {}", inner)
+                format!("PLAN SORT ({})", inner)
             } else {
                 format!("PLAN {}", inner)
             };
@@ -312,7 +312,9 @@ impl Plan {
         match (self.combine, self.sorted) {
             (Combine::Single, true) => format!("PLAN SORT ({})", inner),
             (Combine::Single, false) => format!("PLAN ({})", inner),
-            (_, true) => format!("PLAN SORT {}", inner),
+            // the engine wraps a sorted join in parentheses (measured on
+            // 2182: `PLAN SORT (JOIN ("B" NATURAL, "A" INDEX (..)))`)
+            (_, true) => format!("PLAN SORT ({})", inner),
             (_, false) => format!("PLAN {}", inner),
         }
     }
@@ -2739,7 +2741,7 @@ mod tests {
         // and a SORT wraps the nested shape the same way
         let mut sorted = nested.clone();
         sorted.sorted = true;
-        assert!(sorted.render().starts_with("PLAN SORT JOIN (JOIN ("));
+        assert!(sorted.render().starts_with("PLAN SORT (JOIN (JOIN ("));
     }
 
     #[test]
@@ -2847,7 +2849,7 @@ mod tests {
             sorted: true,
             node: None,
         };
-        assert_eq!(h.render(), "PLAN SORT HASH (\"A\" NATURAL, \"B\" NATURAL)");
+        assert_eq!(h.render(), "PLAN SORT (HASH (\"A\" NATURAL, \"B\" NATURAL))");
     }
 
     #[test]

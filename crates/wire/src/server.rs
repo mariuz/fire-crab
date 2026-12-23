@@ -66842,7 +66842,73 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, S
     }
     // an aggregate over one table, whatever plan computes it: the scan it
     // reads is what the line names
-    aggregate_plan_text(db, sql).unwrap_or(described)
+    aggregate_plan_text(db, sql).or_else(|| join_plan_text(db, sql)).unwrap_or(described)
+}
+
+/// THE PLAN LINE OF A JOIN, as opt plans it (its two-stream and chain
+/// rules, checked against the live optimizer: nested loop over the
+/// inner stream's index, HASH where neither join column is indexed, the
+/// outer join's preserved side driving, a SORT for an ORDER BY no walk
+/// delivers). An aggregate over the join asks opt the engine's own
+/// question, as [aggregate_plan_text] does over one table: a lone MIN /
+/// MAX the walk `SELECT FIRST 1 <arg> .. ORDER BY <arg> [DESC]` (its
+/// translation's SORT dropped - an aggregate that does not navigate does
+/// not sort), a GROUP BY its keys' ORDER BY, any other aggregate the
+/// join's own rows. Where opt refuses, no line (as before).
+fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> {
+    let dbr = db.as_ref()?;
+    let (proj, table, wher, group, having, order) = split_query(sql)?;
+    let up_tab = mask_literals(&table.to_ascii_uppercase());
+    if find_word(&up_tab, "JOIN", 0).is_none() && !up_tab.contains(',') {
+        return None;
+    }
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    if up.contains("(SELECT") || find_word(&up, "UNION", 0).is_some() || find_word(&up, "OVER", 0).is_some() {
+        return None;
+    }
+    let up_proj = mask_literals(&proj.to_ascii_uppercase());
+    if find_word(&up_proj, "DISTINCT", 0).is_some() {
+        return None;
+    }
+    let filter = wher.map(|w| format!(" WHERE {w}")).unwrap_or_default();
+    let calls_aggregate = ["COUNT", "SUM", "AVG", "MIN", "MAX"].iter().any(|f| {
+        let mut from = 0;
+        while let Some(k) = find_word(&up_proj, f, from) {
+            if up_proj[k + f.len()..].trim_start().starts_with('(') {
+                return true;
+            }
+            from = k + 1;
+        }
+        false
+    });
+    let lone = if group.is_none() && having.is_none() { lone_minmax_of(proj) } else { None };
+    // NOT YET: a WHERE (a local filter turns the engine's choice to a
+    // HASH with the filter's index - `.. WHERE A.V = 3` - where opt keeps
+    // the nested loop) and the statement's own ORDER BY (the engine sorts
+    // where opt navigates the other stream's index): no line rather than
+    // a wrong one
+    if wher.is_some() || order.is_some() {
+        return None;
+    }
+    let tq = match (&lone, group) {
+        (Some((max, col)), None) => {
+            format!("SELECT FIRST 1 {col} FROM {table}{filter} ORDER BY {col}{}", if *max { " DESC" } else { "" })
+        }
+        (_, Some(g)) => format!("SELECT {g} FROM {table}{filter} ORDER BY {g}"),
+        _ if calls_aggregate => format!("SELECT * FROM {table}{filter}"),
+        _ => sql.trim().trim_end_matches(';').to_string(),
+    };
+    let line = dbr.meta_memo("join-plan", &tq, || {
+        fire_crab_opt::plan_query(&dbr.bytes(), dbr.page_size, &tq).ok().map(|p| p.render())
+    });
+    let line = line.as_ref().as_ref()?;
+    // a sorted join is `PLAN SORT (JOIN (..))`: the SORT and its own
+    // parentheses go
+    let line = match (lone.is_some(), line.strip_prefix("PLAN SORT (").and_then(|r| r.strip_suffix(')'))) {
+        (true, Some(inner)) => format!("PLAN {inner}"),
+        _ => line.clone(),
+    };
+    (line.starts_with("PLAN ") && !line.contains('\n')).then(|| (format!("\n{line}"), String::new()))
 }
 
 /// The fields a one-group (AND) filter fixes by EQUALITY - what a compound

@@ -1,0 +1,63 @@
+#!/bin/bash
+# THE PLAN LINE OF A JOIN, against the engine, each case in a fresh
+# database: a nested loop over the inner stream's primary key with the
+# smaller table driving (aliased and not, either FROM order), a HASH where
+# neither join column is indexed, a GROUP BY over the join sorting it
+# (`PLAN SORT (JOIN (..))`), and a MIN / MAX over the join - the lines opt
+# plans, which this server now prints.
+#
+# Not here: a join under a WHERE (the engine's HASH with the filter's
+# index), its own ORDER BY, an outer join, a three-way chain and a comma
+# join - opt does not plan them as the engine does, and no line is printed.
+#
+#   qa/serve-real-joinplan.sh [port]
+#
+# Needs the real engine on 3050.
+set -u
+FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
+ISQL="${ISQL:-isql}"; PORT="${1:-4629}"; REAL="${FC_REAL_PORT:-3050}"
+U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
+D=/tmp/fbhandson; mkdir -p "$D"; T=$(mktemp -d)
+"$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >"/tmp/fc-serve-joinplan-$PORT.log" 2>&1 & srv=$!
+trap 'kill $srv 2>/dev/null; rm -rf "$T"; rm -f "$D"/joinplan-*-"$PORT"-*.fdb' EXIT
+for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.05; done
+kill -0 $srv 2>/dev/null || { echo "FAIL fcwire is not running - port $PORT already in use?"; exit 1; }
+# one case: a fresh database on each side, the statements, the two outputs
+one() { # <name> <statements, each ended by ^>
+    local s f
+    for s in "$REAL" "$PORT"; do
+        f="$D/joinplan-$1-$PORT-$s.fdb"; rm -f "$f"
+        echo "create database '127.0.0.1/$s:$f' page_size 8192;" | "$ISQL" -q -user "$U" -pas "$P" >/dev/null 2>&1
+        printf 'SET LIST ON;\nSET TERM ^;\n%s\n' "$2" | timeout -s KILL 60 "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$s:$f" 2>&1 |
+            grep -v '^$' | sed 's/[ \t]\+/ /g' >"$T/$1.$s"
+        rm -f "$f"
+    done
+}
+cases="$T/cases"
+cat >"$cases" <<'CASES'
+j1|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select count(*) from t100 join t10 on t10.id = t100.id^
+j2|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select * from t100 a join t10 b on b.id = a.id^
+j3|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select * from t10 b join t100 a on b.id = a.id^
+j4|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select * from t3 a join t3 b on a.x = b.x^
+j5|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select a.v, count(*) from t100 a join t10 b on b.id = a.id group by a.v^
+j6|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select min(a.id) from t100 a join t10 b on b.id = a.id^
+j7|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select max(a.id) from t100 a join t10 b on b.id = a.id^
+CASES
+# four at a time; the server is a background job too, so each case's job is
+# waited for by its own id
+n=0; jobs=()
+while IFS='|' read -r name sql; do
+    one "$name" "$sql" </dev/null & jobs+=($!)
+    n=$((n + 1))
+    if [ ${#jobs[@]} = 4 ]; then wait "${jobs[@]}"; jobs=(); fi
+done <"$cases"
+[ ${#jobs[@]} = 0 ] || wait "${jobs[@]}"
+fail=0
+while IFS='|' read -r name _; do
+    e="$T/$name.$REAL"; f="$T/$name.$PORT"
+    if [ ! -s "$e" ]; then echo "FAIL $name: the engine printed nothing"; fail=1
+    elif cmp -s "$e" "$f"; then echo "OK   $name [$(paste -sd'|' "$e" | cut -c1-150)]"
+    else echo "DIFF $name"; diff "$e" "$f" | head -12 | sed 's/^/     /'; fail=1; fi
+done <"$cases"
+echo "ran $n cases"
+exit $fail
