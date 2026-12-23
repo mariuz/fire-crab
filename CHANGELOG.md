@@ -43,7 +43,8 @@ v0.5.29 (2026-12-22) computed columns through joins, views, indexes and ALTER,
 v0.5.30 (2026-12-22) expression indexes find rows,
 v0.5.31 (2026-12-22) conditions as computed columns, INT128 expression indexes,
 v0.5.32 (2026-12-23) index plans for aliases, text ranges and DESC compound indexes,
-v0.5.33 (2026-12-23) DATE/TIME/TIMESTAMP indexes and their ORDER, read counters. The full per-increment record is the git
+v0.5.33 (2026-12-23) DATE/TIME/TIMESTAMP indexes and their ORDER, read counters,
+v0.5.34 (2026-12-23) navigation like the engine, explained plans for navigated and sorted reads. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -78,6 +79,14 @@ More queries read an index as the engine does, CREATE INDEX waits for
 a table's unfinished writers, and an index expression that fails names itself. The full sweep: 650 gates, 30,966 checks the same as the engine. The sweep's one new result, the concurrency gate's writer-wait check failing on the
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
+
+## v0.5.34 — 2026-12-23
+
+An ORDER BY walks an index exactly when the engine's does, and the
+explained plan answers navigated and sorted reads. The full sweep: 656 gates, 31,271 checks the same as the engine. The sweep's news was four exeselect cells, one fnwhere cell and one errvec
+cell whose expectations navigation and the date-literal error moved; promoted,
+the three gates pass.
+The upstream suite: 1247 of 2893.
 
 ## 2026-12-23 — navigating like the engine; explained plans for navigated and sorted reads; date-literal conversion errors (`crates/wire`, `crates/opt`)
 
