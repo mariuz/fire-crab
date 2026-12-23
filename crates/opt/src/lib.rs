@@ -341,6 +341,43 @@ enum PredKind {
     Other,
 }
 
+/// An ON condition written in PARENTHESES, `.. JOIN T10 ON (T10.ID =
+/// T100.ID)`, is the same condition bare (arno's join tests spell them so):
+/// a parenthesis that opens right after ON and closes where the condition
+/// ends - the FROM's end or the next JOIN - comes off.
+fn unwrap_on_parens(from: &str) -> String {
+    let mut s = from.to_string();
+    let mut at = 0;
+    while let Some(k) = s[at..].find(" ON (").map(|k| k + at) {
+        let open = k + 4;
+        let mut depth = 0i32;
+        let mut close = None;
+        for (i, c) in s[open..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else { break };
+        let after = s[close + 1..].trim_start();
+        let ends = after.is_empty()
+            || ["JOIN ", "INNER ", "LEFT ", "RIGHT ", "FULL ", "CROSS ", "NATURAL "].iter().any(|w| after.starts_with(w));
+        if ends {
+            s.replace_range(close..close + 1, " ");
+            s.replace_range(open..open + 1, " ");
+        }
+        at = k + 4;
+    }
+    s
+}
+
 /// Every single-segment index of a table, in catalog id order.
 pub fn indexes_of(
     file: &fire_crab_ods::Image,
@@ -572,6 +609,7 @@ pub fn plan_query(
     // (the comma form with an equi-join WHERE plans identically -
     // probed - and reaches here as a comma FROM)
     if from_s.contains(" JOIN ") || from_s.contains(',') {
+        let from_s = unwrap_on_parens(&from_s);
         return plan_join(file, page_size, &from_s, where_s_of(after_from, where_at, order_at), order_at.map(|o| after_from[o + 5..].trim()));
     }
     let table = from_s;

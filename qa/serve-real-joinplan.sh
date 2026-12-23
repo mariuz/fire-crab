@@ -6,7 +6,13 @@
 # (`PLAN SORT (JOIN (..))`), and a MIN / MAX over the join - the lines opt
 # plans, which this server now prints.
 #
-# Not here: a join under a WHERE (the engine's HASH with the filter's
+# The x cases are EXPLAINED plans: a Nested Loop Join (inner) over its
+# streams in plan order - the driver's Full Scan, or its index walk for a
+# MIN / MAX - each inner stream a Filter over Table .. Access By ID over a
+# Bitmap of its join index, under an Aggregate for an ungrouped aggregate;
+# and an ON written in parentheses (arno's test_opt_inner_join_01).
+# Not here: the explained plan of a HASH join and of a sorted GROUP BY;
+# a join under a WHERE (the engine's HASH with the filter's
 # index), its own ORDER BY, an outer join, a three-way chain and a comma
 # join - opt does not plan them as the engine does, and no line is printed.
 #
@@ -42,6 +48,12 @@ j4|create table t100 (id int not null primary key, v int)^ create table t10 (id 
 j5|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select a.v, count(*) from t100 a join t10 b on b.id = a.id group by a.v^
 j6|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select min(a.id) from t100 a join t10 b on b.id = a.id^
 j7|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set plan on^ set planonly on^ select max(a.id) from t100 a join t10 b on b.id = a.id^
+x1|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set planonly on^ set explain on^ select count(*) from t100 join t10 on t10.id = t100.id^
+x2|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set planonly on^ set explain on^ select * from t100 a join t10 b on b.id = a.id^
+x3|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set planonly on^ set explain on^ select * from t10 b join t100 a on b.id = a.id^
+x4|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set planonly on^ set explain on^ select min(a.id) from t100 a join t10 b on b.id = a.id^
+x5|create table t100 (id int not null primary key, v int)^ create table t10 (id int not null primary key, w int)^ create table t3 (id int, x int)^ commit^ insert into t100 select x, mod(x, 9) from generate_series(1, 100) g(x)^ insert into t10 select x, x from generate_series(1, 10) g(x)^ insert into t3 select x, x from generate_series(1, 3) g(x)^ commit^ create index t100_v on t100 (v)^ commit^ set planonly on^ set explain on^ select max(a.id) from t100 a join t10 b on b.id = a.id^
+x6|create table table_10 (id integer not null)^ create table table_100 (id integer not null)^ commit^ insert into table_10 select x from generate_series(1, 10) g(x)^ insert into table_100 select x from generate_series(1, 100) g(x)^ commit^ create unique asc index pk_table_10 on table_10 (id)^ create unique asc index pk_table_100 on table_100 (id)^ commit^ set planonly on^ set plan on^ set explain on^ SELECT Count(*) FROM Table_100 t100 JOIN Table_10 t10 ON (t10.ID = t100.ID)^
 CASES
 # four at a time; the server is a background job too, so each case's job is
 # waited for by its own id

@@ -66898,17 +66898,130 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
         _ if calls_aggregate => format!("SELECT * FROM {table}{filter}"),
         _ => sql.trim().trim_end_matches(';').to_string(),
     };
-    let line = dbr.meta_memo("join-plan", &tq, || {
-        fire_crab_opt::plan_query(&dbr.bytes(), dbr.page_size, &tq).ok().map(|p| p.render())
-    });
-    let line = line.as_ref().as_ref()?;
+    let planned = dbr.meta_memo("join-plan", &tq, || fire_crab_opt::plan_query(&dbr.bytes(), dbr.page_size, &tq).ok());
+    let planned = planned.as_ref().as_ref()?;
+    let rendered = planned.render();
+    let line = &rendered;
     // a sorted join is `PLAN SORT (JOIN (..))`: the SORT and its own
     // parentheses go
     let line = match (lone.is_some(), line.strip_prefix("PLAN SORT (").and_then(|r| r.strip_suffix(')'))) {
         (true, Some(inner)) => format!("PLAN {inner}"),
         _ => line.clone(),
     };
-    (line.starts_with("PLAN ") && !line.contains('\n')).then(|| (format!("\n{line}"), String::new()))
+    if !line.starts_with("PLAN ") || line.contains('\n') {
+        return None;
+    }
+    // a lone MIN / MAX's translation sorts where it does not navigate;
+    // the aggregate does not
+    let unsorted;
+    let planned = if lone.is_some() && planned.sorted {
+        unsorted = fire_crab_opt::Plan { sorted: false, ..planned.clone() };
+        &unsorted
+    } else {
+        planned
+    };
+    let explained = join_explained(dbr, table, planned, calls_aggregate, group.is_some()).unwrap_or_default();
+    Some((format!("\n{line}"), explained))
+}
+
+/// THE EXPLAINED PLAN of a nested-loop inner join opt planned (measured
+/// on 2182): `Nested Loop Join (inner)` over its streams in plan order -
+/// the driver `Table .. Full Scan`, or `Table .. Access By ID` over
+/// `Index .. Full Scan` where it navigates (a MIN / MAX); each inner
+/// stream `Filter` over `Table .. Access By ID` over a `Bitmap` of its
+/// join index, `Unique Scan` for a unique one-segment index, `Range Scan
+/// (full match)` otherwise - under an `Aggregate` for an ungrouped
+/// aggregate. A HASH join, a sorted or grouped one, a compound join key
+/// or a stream this cannot name is left unanswered.
+fn join_explained(
+    db: &Database,
+    from: &str,
+    plan: &fire_crab_opt::Plan,
+    aggregate: bool,
+    grouped: bool,
+) -> Option<String> {
+    use fire_crab_opt::{Access, Combine};
+    if plan.combine != Combine::Join || plan.node.is_some() || plan.sorted || grouped {
+        return None;
+    }
+    // the FROM's streams: (name as the plan prints it, table)
+    let up = mask_literals(&from.to_ascii_uppercase());
+    let mut streams: Vec<(String, String)> = Vec::new();
+    let mut rest: &str = &up;
+    loop {
+        let (piece, next) = match find_word(rest, "JOIN", 0) {
+            Some(k) => (&rest[..k], Some(&rest[k + 4..])),
+            None => (rest, None),
+        };
+        let piece = match find_word(piece, "ON", 0) {
+            Some(k) => &piece[..k],
+            None => piece,
+        };
+        let words: Vec<&str> = piece
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "INNER" | "AS" | "CROSS"))
+            .collect();
+        if words.iter().any(|w| matches!(*w, "LEFT" | "RIGHT" | "FULL" | "OUTER" | "NATURAL")) {
+            return None;
+        }
+        match words.as_slice() {
+            [tab] => streams.push((format!("\"PUBLIC\".\"{}\"", tab), tab.to_string())),
+            [tab, alias] => streams.push((alias.to_string(), tab.to_string())),
+            _ => return None,
+        }
+        match next {
+            Some(n) => rest = n,
+            None => break,
+        }
+    }
+    if streams.iter().any(|(_, t)| t.contains(['"', '(', ',', '.'])) {
+        return None;
+    }
+    let mut lines: Vec<String> = vec!["Select Expression".into()];
+    let mut depth = 1usize;
+    let push = |lines: &mut Vec<String>, depth: usize, t: String| lines.push(format!("{}-> {}", "    ".repeat(depth), t));
+    if aggregate {
+        push(&mut lines, depth, "Aggregate".into());
+        depth += 1;
+    }
+    push(&mut lines, depth, "Nested Loop Join (inner)".into());
+    depth += 1;
+    for (k, st) in plan.streams.iter().enumerate() {
+        let (shown, tab) = streams.iter().find(|(n, _)| n.trim_matches('"') == st.name.trim_matches('"') || *n == st.name)?;
+        let table = if shown.starts_with('"') {
+            format!("Table \"PUBLIC\".\"{tab}\"")
+        } else {
+            format!("Table \"PUBLIC\".\"{tab}\" as \"{shown}\"")
+        };
+        let meta = db.relation_meta(tab)?;
+        if meta.id < 128 {
+            return None;
+        }
+        let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+        let ops = resolve_index_ops(db, meta.id, descs)?;
+        let op_named = |name: &str| ops.iter().find(|o| index_error_names(db, tab, o.id).is_some_and(|(n, _)| n == name));
+        match (&st.access, k) {
+            (Access::Natural, 0) => push(&mut lines, depth, format!("{table} Full Scan")),
+            (Access::Order { nav, filter }, 0) if filter.is_empty() => {
+                op_named(nav)?;
+                push(&mut lines, depth, format!("{table} Access By ID"));
+                push(&mut lines, depth + 1, format!("Index \"PUBLIC\".\"{nav}\" Full Scan"));
+            }
+            (Access::Index(list), k) if k > 0 && list.len() == 1 => {
+                let op = op_named(&list[0])?;
+                if op.segs.len() != 1 || op.eval.is_some() {
+                    return None;
+                }
+                let kind = if op.unique { "Unique Scan" } else { "Range Scan (full match)" };
+                push(&mut lines, depth, "Filter".into());
+                push(&mut lines, depth + 1, format!("{table} Access By ID"));
+                push(&mut lines, depth + 2, "Bitmap".into());
+                push(&mut lines, depth + 3, format!("Index \"PUBLIC\".\"{}\" {kind}", list[0]));
+            }
+            _ => return None,
+        }
+    }
+    Some(format!("\n{}", lines.join("\n")))
 }
 
 /// The fields a one-group (AND) filter fixes by EQUALITY - what a compound
