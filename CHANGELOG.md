@@ -87,6 +87,23 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — ORDER BY navigation candidates in costed joins (`crates/opt`)
+
+- A join sorted by a column an index can deliver is now planned. The
+  engine gives every stream's base retrieval the sort
+  (InnerJoin::calculateStreamInfo), and the first river's first position
+  too; analyzeNavigation finds an index whose segments match the sort keys
+  in order - each key or a column the conjuncts make equal to it, in the
+  index's direction - and applyNavigation adds the walk's cost unless the
+  external sort is cheaper (a table that looks empty always walks). That
+  base cost orders the streams and prices hashing them.
+- Over the three 500-statement ORDER BY corpora: 464 declined statements
+  now answered as the engine plans them, none wrong. `qa/join-order.sh`
+  takes 60 more (686).
+- Declined: a join the navigated stream would lead (an ORDER walk with no
+  SORT), a walk on the index the stream's WHERE matches, two candidates on
+  one stream, a NULLS placement.
+
 ## v0.5.41 — 2026-12-23
 
 A filter on a join column is planned, and a filter in a class joined

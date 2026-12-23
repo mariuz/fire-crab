@@ -1582,26 +1582,70 @@ fn plan_chain(
                     return Err("a unique WHERE equality beside a join index: makeInversion's choice unconverted".into());
                 }
             }
-            // NOT YET: a sort key whose equality class holds an indexed
-            // column of another stream - that stream then has a navigation
-            // candidate and its base cost changes (measured 2026-12-23: 4
-            // of 500 such statements loop where the unsorted plan hashes)
+            // the ORDER BY's navigation candidates: every stream's base
+            // retrieval is given the sort (InnerJoin::calculateStreamInfo),
+            // and analyzeNavigation finds an index whose first segment is
+            // the sort key or a column the conjuncts make equal to it - a
+            // walk of the whole index, no matches of its own
+            let mut nav: Vec<Option<IndexInfo>> = vec![None; tables.len()];
             if let Some(o) = order_s {
                 let o = o.trim_start();
                 let o = if o.len() > 3 && o[..3].eq_ignore_ascii_case("BY ") { &o[3..] } else { o };
-                for item in o.split(',') {
-                    let col = item.split_whitespace().next().unwrap_or("");
-                    let Some((q, c)) = col.split_once('.') else { continue };
-                    let Some(s) = qual_of(q) else { continue };
+                // each sort key: the columns equal to it (its class, or
+                // itself) and whether it is descending
+                let mut keys: Vec<(Vec<(usize, String)>, bool)> = Vec::new();
+                for item in o.split(',').map(|x| x.trim()) {
+                    let mut words = item.split_whitespace();
+                    let col = words.next().unwrap_or("");
+                    let rest: Vec<String> = words.map(|w| w.to_ascii_uppercase()).collect();
+                    let desc = match rest.iter().map(|x| x.as_str()).collect::<Vec<_>>().as_slice() {
+                        [] | ["ASC"] | ["ASCENDING"] => false,
+                        ["DESC"] | ["DESCENDING"] => true,
+                        // NOT YET: a NULLS placement
+                        _ => return Err("an ORDER BY with a NULLS placement in a costed join: unconverted".into()),
+                    };
+                    let Some((q, c)) = col.split_once('.') else {
+                        return Err("an unqualified ORDER BY key in a costed join: unconverted".into());
+                    };
+                    let Some(s) = qual_of(q) else { return Err("an ORDER BY naming an unknown stream".into()) };
                     let c = c.trim_matches('"');
-                    if let Some(cl) = classes.iter().find(|cl| cl.iter().any(|(t, x)| *t == s && x.eq_ignore_ascii_case(c))) {
-                        if cl.iter().any(|(t, x)| indexes[*t].iter().any(|ix| ix.columns.iter().any(|y| y.eq_ignore_ascii_case(x)))) {
-                            return Err("an ORDER BY key equal to an indexed column: navigation unconverted".into());
+                    let members = match classes.iter().find(|cl| cl.iter().any(|(t, x)| *t == s && x.eq_ignore_ascii_case(c))) {
+                        Some(cl) => cl.clone(),
+                        None => vec![(s, c.to_string())],
+                    };
+                    keys.push((members, desc));
+                }
+                for t in 0..tables.len() {
+                    // analyzeNavigation: the keys match the index's segments
+                    // in order, through any column equal to each, in the
+                    // index's direction (no segment is fixed by an equality
+                    // in a base retrieval, so none may be skipped)
+                    let list: Vec<&IndexInfo> = indexes[t]
+                        .iter()
+                        .filter(|ix| {
+                            keys.len() <= ix.columns.len()
+                                && keys.iter().enumerate().all(|(i, (members, desc))| {
+                                    *desc == ix.descending
+                                        && members.iter().any(|(u, x)| *u == t && ix.columns[i].eq_ignore_ascii_case(x))
+                                })
+                        })
+                        .collect();
+                    match list.as_slice() {
+                        [] => {}
+                        [ix] => {
+                            // NOT YET: a walk on the index the stream's WHERE
+                            // matches - a navigation candidate with matches
+                            if inv[t].first().is_some_and(|(wc, _, _)| ix.matches(wc)) {
+                                return Err("an ORDER BY walk on the index its WHERE matches: navigation unconverted".into());
+                            }
+                            nav[t] = Some((*ix).clone());
                         }
+                        // NOT YET: betterInversion between two walks
+                        _ => return Err("an ORDER BY with two navigation candidates on one stream: unconverted".into()),
                     }
                 }
             }
-            plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters, &inv)
+            plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters, &inv, &nav)
                 .map(|p| Plan { sorted: order_s.is_some(), ..p })
         })();
         if !two_filtered {
@@ -2269,6 +2313,7 @@ fn plan_chain_costed(
     qual_of: &dyn Fn(&str) -> Option<usize>,
     filters: &[Vec<f64>],
     inv: &[Vec<(String, char, usize)>],
+    nav: &[Option<IndexInfo>],
 ) -> Result<Plan, String> {
     const MINIMUM_CARDINALITY: f64 = 1.0;
     const REDUCE_SELECTIVITY_FACTOR_EQUALITY: f64 = 0.001;
@@ -2493,7 +2538,30 @@ fn plan_chain_costed(
         }
     }
     let independent = |s: usize| rels[s].is_empty() && prev_expected[s] == 0;
-    let base = |s: usize| cand(s, &[]);
+    // Retrieval::applyNavigation over a stream's own retrieval when the
+    // sort reaches it: the walk is taken - its cost added - unless the
+    // external sort is cheaper; a table that looks empty, with no index
+    // of its own in use, always walks
+    let navigate = |s: usize, mut c: Cand| -> (Cand, bool) {
+        if nav[s].is_none() {
+            return (c, false);
+        }
+        let walk = DEFAULT_INDEX_COST + index_pages(card[s]);
+        let avoid_sorting = card[s] <= MINIMUM_CARDINALITY && c.index.is_none() && c.access.is_none();
+        let (navigated, nav_cost) = if avoid_sorting {
+            (true, walk)
+        } else {
+            let rows = card[s] * c.sel;
+            let sort_cost = if rows > 0.0 { rows * MEMCOPY * 2.0 + rows * rows.log2() * 0.1 } else { 0.0 };
+            let nav_cost = walk + card[s] * c.msel;
+            (!(sort_cost < nav_cost), nav_cost)
+        };
+        if navigated && !c.unique {
+            c.cost += nav_cost;
+        }
+        (c, navigated)
+    };
+    let base = |s: usize| navigate(s, cand(s, &[])).0;
     let base_cost = |s: usize| base(s).cost;
     let stream_cheaper = |a: usize, b: usize| -> bool {
         if independent(a) && !independent(b) {
@@ -2539,7 +2607,8 @@ fn plan_chain_costed(
                 loop {
                     // estimateCost
                     let active: Vec<usize> = path.iter().map(|(x, _)| *x).collect();
-                    let c = cand(s, &active);
+                    // the sort reaches position 0 of the first river only
+                    let c = if active.is_empty() && rivers.is_empty() { navigate(s, cand(s, &active)).0 } else { cand(s, &active) };
                     let loop_cost = c.cost * cardn;
                     let mut pos_cost = loop_cost;
                     let mut current = card[s] * c.sel;
@@ -2602,6 +2671,11 @@ fn plan_chain_costed(
         }
         if trace {
             eprintln!("river {:?} cost {:.4}", best, best_cost);
+        }
+        // NOT YET: the first river led by a navigated stream - its plan is
+        // an ORDER walk with no SORT above the join
+        if rivers.is_empty() && navigate(best[0].0, cand(best[0].0, &[])).1 {
+            return Err("a join led by a navigated stream: unconverted".into());
         }
         for (s, _) in &best {
             used[*s] = true;
