@@ -102,12 +102,25 @@ The upstream suite: 1218 of 2893.
   indexes, WHERE filters and ORDER BY keys: 347 more answered and 15 that
   were wrong now right, none wrong. `qa/join-order.sh` takes 60 more
   (786).
-- Declined: a compound index whose later segment can match too, behind a
-  match on its leading one - joined to another stream or named in the
-  WHERE. The match goes deeper, and the engine's all-streams-active pass
-  (InnerJoin::calculateStreamInfo) gives every stream it names a
-  relationship, so none of them is independent any more: measured on two
-  plans whose hashed rivers came out in the engine's other order.
+- A compound index matched DEEPER than its leading segment through the
+  join equalities: each segment matches while its column's class holds an
+  active stream and takes its own statistic (with none, a tenth of the
+  previous selectivity, floored at 1/cardinality); every segment equal on a
+  unique index is a unique match. betterInversion prefers the index naming
+  more streams, and with every stream active the match relates each stream
+  it names to the tested one (InnerJoin::calculateStreamInfo) - usable once
+  all of them are active - so none of them is independent any more: the
+  two plans whose hashed rivers came out in the engine's other order are
+  right now.
+- A WHERE comparison on a compound index's leading column is that
+  index's match, like a single-column one's; on a later column, with
+  nothing reaching the segments before it, a filter - the index is no
+  candidate without its leading segment (Retrieval::matchBoolean).
+- With both: chain3 44 more, the 1000 generated 255 more and 11 that were
+  wrong now right, none wrong. The gate takes 60 more (846).
+- Declined: a deeper match a WHERE comparison takes part in, and an ON of
+  several equalities (with it lifted, 17 wrong of 57: the multi-key hash
+  is not converted).
 
 ## v0.5.42 — 2026-12-23
 

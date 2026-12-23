@@ -251,10 +251,11 @@ tests that met one:
       refused). The costed search alone: 156 right, 1 wrong (two bounds on one column, a near tie: 13.26
       hash against 13.7 loop where the engine loops). Since the comparison copies are counted the
       costed search answers all 400 as the engine does.
-      a compound index whose later segment can match too (a deeper match, and the relationships the
-      engine's all-streams-active pass adds for every stream it names; since 2026-12-24 one matched on
-      its leading segment alone is priced: 445 more answered over chain3 and 1000 generated, none
-      wrong), views among the streams, outer joins in
+      a compound index matched deeper with a WHERE comparison taking part (since 2026-12-24 compound
+      indexes are priced - the leading segment, deeper through join equalities, the all-streams-active
+      relationships, WHERE comparisons on their columns: 744 more answered over chain3 and 1000
+      generated, none wrong), an ON of several equalities (the multi-key hash: lifted, 17 wrong of 57),
+      views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
 - [ ] THE OPTIMIZER'S DIFFERENCES the plan line shows (each a `differs` cell of the same gate): no index
