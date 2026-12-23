@@ -81,6 +81,33 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — join plan lines; explained plans for nested-loop, outer and HASH joins (`crates/wire`, `crates/opt`)
+
+- **Plan lines for joins**, as opt plans them: an unfiltered, unordered
+  join (two or more streams, an aggregate over it, a lone MIN / MAX
+  through its translation) answers `PLAN JOIN (..)` or `PLAN HASH (..)`;
+  a sorted join renders `PLAN SORT (JOIN (..))`. A view among the streams
+  and an outer join in a longer chain print no line - opt plans a view as
+  a table, and the engine HASHes around an outer pair - measured over
+  every arno join statement: 29 lines the engine's, none wrong.
+- **An ON in parentheses** (`.. JOIN T10 ON (T10.ID = T100.ID)`, arno's
+  spelling) is the same condition bare; opt had planned its inner stream
+  NATURAL.
+- **Explained plans for nested-loop joins**: `Nested Loop Join (inner)`
+  over the driver's Full Scan (or its index walk for a MIN / MAX) and
+  each inner stream's Filter / Access By ID / Bitmap of its join index,
+  under an Aggregate for an ungrouped aggregate (test_opt_inner_join_01).
+- **Two-stream outer joins**: opt no longer refuses a LEFT pair in the
+  hash-against-loop cost band - the preserved side drives, whatever the
+  costs - and the wire answers `Nested Loop Join (outer)`
+  (test_opt_left_join_04).
+- **Explained plans for two-stream HASH joins**: `Filter` over `Hash Join
+  (inner) (keys: 1, total key length: K)` over the leader's Full Scan and
+  a `Record Buffer (record length: R)`, R laid out as BufferedStream lays
+  out its format (test_opt_inner_join_merge_01, _04). Over every arno
+  join statement 27 explained plans equal the engine's, none wrong.
+- Gate `joinplan` grows to 32 cases.
+
 ## v0.5.35 — 2026-12-23
 
 MIN / MAX over a join reads a record of each side instead of the
