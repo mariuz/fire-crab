@@ -153790,6 +153790,32 @@ fn cmp_sides(lhs: Expr, rhs: Expr, descs: &[Descriptor]) -> Option<(Expr, Expr)>
             // full CVT grammar, specials included (probed: `WHERE D =
             // 'TODAY'` matches, `WHERE D = '15-JAN-2020'` matches, a
             // date-only string against a TIMESTAMP is midnight)
+            // A STRING NO GRAMMAR READS ('yesterday-ish') is the engine's
+            // 22018 `conversion error from string "<s>"` AT PREPARE - the
+            // literal is converted when the comparison is compiled, so it
+            // raises over an empty table and before any row (measured;
+            // an explicit CAST('bad' AS DATE) raises only when evaluated).
+            // The first such literal names the error; the statement is
+            // refused, as before, now with the engine's vector.
+            Expr::Str(s)
+                if matches!(k, TKind::Date | TKind::Time | TKind::Timestamp)
+                    && cvt_text_temporal(
+                        s,
+                        match k {
+                            TKind::Date => ExpectTemporal::Date,
+                            TKind::Time => ExpectTemporal::Time,
+                            _ => ExpectTemporal::Timestamp,
+                        },
+                    )
+                    .is_none() =>
+            {
+                if let Expr::Str(s) = e {
+                    PREPARE_REFUSAL.with(|r| {
+                        r.borrow_mut().get_or_insert_with(|| EvalErr::ConversionError(Some(s.clone())));
+                    });
+                }
+                None
+            }
             Expr::Str(s) => Some(match k {
                 TKind::Date => {
                     Expr::DateLit(cvt_text_temporal(s, ExpectTemporal::Date)?.0)
