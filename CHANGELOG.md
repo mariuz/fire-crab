@@ -100,9 +100,14 @@ The upstream suite: 1218 of 2893.
 - Over the three 500-statement ORDER BY corpora: 464 declined statements
   now answered as the engine plans them, none wrong. `qa/join-order.sh`
   takes 60 more (686).
+- A sort key that is an indexed column of its own stream reaches the
+  costed search too (it kept the older path): 95 more answered, one that
+  was wrong now right, none wrong; the gate takes 40 more (726).
 - Declined: a join the navigated stream would lead (an ORDER walk with no
-  SORT), a walk on the index the stream's WHERE matches, two candidates on
-  one stream, a NULLS placement.
+  SORT), a walk on the index the stream's WHERE matches (every one in the
+  corpora is also the stream's join index, and 3 of 60 were wrong with it
+  priced: the engine leaves that stream a river of its own, cause not
+  found), two candidates on one stream, a NULLS placement.
 
 ## v0.5.41 — 2026-12-23
 

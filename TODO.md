@@ -242,7 +242,7 @@ tests that met one:
       answered, none wrong). Not yet: a unique WHERE equality beside a join index (it beats the join
       index and leaves the stream unrelated), a WHERE match on a join column of a stream with two
       indexed join columns, an ORDER BY navigated by the stream leading the join (since 2026-12-23
-      the navigation candidates in the base costs are priced, as the engine prices them: 464 of
+      the navigation candidates in the base costs are priced, as the engine prices them: 559 of
       1500 generated answered, none wrong), a walk on the index the stream's WHERE matches, an ON
       of several equalities,
       A TWO-table inner join with a WHERE tries the costed search first and keeps the older band/probe

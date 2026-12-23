@@ -1432,11 +1432,10 @@ fn plan_chain(
     // over 400 generated filtered joins: the older path alone 275 right,
     // 63 wrong; this way 328 right, 37 wrong, none of the 275 lost)
     let two_filtered = tables.len() == 2 && where_s.is_some();
-    // an ORDER BY over columns no index of their stream holds: no
-    // navigation candidate (Retrieval::analyzeNavigation needs an index
-    // whose key starts with the sort's), so the sort changes no cost and
-    // the plan is the unsorted one under a SORT
-    let order_unindexed = order_s.is_none_or(|o| {
+    // an ORDER BY of plain column keys: the costed search prices the
+    // navigation candidates an index gives them (see `nav` below), and
+    // the plan is the unsorted one under a SORT unless a walk leads
+    let order_simple = order_s.is_none_or(|o| {
         // the caller hands the clause from `ORDER`'s end: `BY ...`
         let o = o.trim_start();
         let o = if o.len() > 3 && o[..3].eq_ignore_ascii_case("BY ") { &o[3..] } else { o };
@@ -1447,16 +1446,15 @@ fn plan_chain(
                 return false;
             }
             let Some((q, c)) = col.split_once('.') else { return false };
-            let Some(s) = bare.iter().position(|b| b.eq_ignore_ascii_case(q.trim_matches('"'))) else { return false };
             let c = c.trim_matches('"');
-            !c.is_empty()
+            bare.iter().any(|b| b.eq_ignore_ascii_case(q.trim_matches('"')))
+                && !c.is_empty()
                 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
-                && !indexes[s].iter().any(|ix| ix.columns.iter().any(|x| x.eq_ignore_ascii_case(c)))
         })
     });
     let costed_chain = (tables.len() > 2 || two_filtered)
         && chain_filters.is_some()
-        && order_unindexed
+        && order_simple
         && ons.len() + 1 == tables.len()
         && !ons.iter().any(|on| split_kw(on, "AND").len() > 1)
         && !indexes.iter().flatten().any(|ix| ix.columns.len() > 1);
@@ -1634,7 +1632,12 @@ fn plan_chain(
                         [] => {}
                         [ix] => {
                             // NOT YET: a walk on the index the stream's WHERE
-                            // matches - a navigation candidate with matches
+                            // matches - makeInversion leaves that candidate
+                            // out and applies it after (measured 2026-12-23:
+                            // every such walk in the corpora was also the
+                            // stream's join index, and 3 of 60 were wrong,
+                            // the engine leaving that stream a river of its
+                            // own - cause not found)
                             if inv[t].first().is_some_and(|(wc, _, _)| ix.matches(wc)) {
                                 return Err("an ORDER BY walk on the index its WHERE matches: navigation unconverted".into());
                             }
