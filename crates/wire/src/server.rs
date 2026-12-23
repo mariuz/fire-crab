@@ -66783,6 +66783,100 @@ fn eq_fids_of(filter: &Option<Predicate>) -> Vec<usize> {
 /// upper bound: 1/1)` and the like for a range; a compound index whose
 /// leading k of n segments an equality fixes is `Range Scan (partial match:
 /// k/n)`. Anything else is not answered.
+/// THE SORT RECORD of a one-table ORDER BY, as the engine's
+/// Optimizer::generateSort lays it out (measured on 2182 cell by cell):
+/// `(record length, key length)`.
+///
+/// Each key is a one-byte NULL flag then the value, every piece starting
+/// on a 4-byte boundary; the key length is that, rounded up to 4. The
+/// record then holds one flag byte per DATA field - every field the
+/// statement references (select list, WHERE, ORDER BY alike) that is not
+/// itself a plain key - then those fields in field order, each aligned by
+/// its type (`type_alignments`, from VARYING up), rounded up to 8; then
+/// the stream's record number and transaction (8 bytes each) and its
+/// dbkey-valid byte, rounded up to 4.
+///
+/// Answered for plain-field keys of a non-text, non-volatile type; an
+/// expression or text key, a computed column, a quoted identifier, or
+/// data past the inline threshold (1000 bytes, where the engine REFETCHES)
+/// answers None.
+fn sort_record_lengths(db: &Database, table: &str, sql: &str, order_by: &[OrderKey]) -> Option<(u32, u32)> {
+    let meta = db.relation_meta(table)?;
+    let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+    if !computed_sources(db, table).is_empty() {
+        return None;
+    }
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    if up.contains('"') {
+        return None;
+    }
+    let align = |dtype: u8| -> u32 {
+        match dtype {
+            3 | 8 => 2,
+            6 | 7 | 21 => 1,
+            9 | 10 | 11 | 14 | 15 | 16 | 17 | 18 | 20 | 25 | 26 | 27 | 28 => 4,
+            12 | 13 | 19 | 22 | 23 | 24 => 8,
+            _ => 0,
+        }
+    };
+    let up4 = |n: u32| n.div_ceil(4) * 4;
+    let up8 = |n: u32| n.div_ceil(8) * 8;
+    // the keys
+    let mut end = 0u32;
+    let mut first = true;
+    for k in order_by {
+        if k.expr.is_some() {
+            return None;
+        }
+        let d = descs.get(k.field)?;
+        if !matches!(d.dtype, 7 | 8 | 9 | 11 | 12 | 14 | 15 | 16 | 19 | 21 | 24) {
+            return None;
+        }
+        let flag = if first { 0 } else { up4(end) };
+        first = false;
+        let value = up4(flag + 1);
+        end = value + d.length as u32;
+    }
+    let key_len = up4(end);
+    // the fields the statement references, by their names in its text
+    let (proj, ..) = split_query(sql)?;
+    let star = {
+        let p = proj.trim();
+        p == "*" || p.ends_with(".*")
+    };
+    let words: std::collections::HashSet<&str> = up
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut fids: Vec<usize> = meta
+        .columns
+        .iter()
+        .filter(|c| star || words.contains(c.name.to_ascii_uppercase().as_str()))
+        .map(|c| c.field_id as usize)
+        .filter(|f| !order_by.iter().any(|k| k.field == *f))
+        .collect();
+    fids.sort_unstable();
+    fids.dedup();
+    let mut total = 0u32;
+    for f in &fids {
+        total += descs.get(*f)?.length as u32;
+    }
+    if total > 1000 {
+        return None;
+    }
+    let mut len = key_len + fids.len() as u32;
+    for f in &fids {
+        let d = descs.get(*f)?;
+        if d.dtype >= 3 {
+            let a = align(d.dtype).max(1);
+            len = len.div_ceil(a) * a;
+        }
+        len += d.length as u32;
+    }
+    len = up8(len) + 16 + 1;
+    Some((up4(len), key_len))
+}
+
 fn explained_scan_kind(p: &IndexPick, eq_lead: &[usize]) -> Option<String> {
     let n = p.op.segs.len();
     if p.lo.is_none() && p.hi.is_none() {
@@ -66946,9 +67040,13 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
             format!("\nPLAN ({} {})", who, access)
         };
         let explained = (|| -> Option<String> {
-            if sorted {
-                return None;
-            }
+            // a sorted read carries its sort's record and key lengths
+            let sort_node = if sorted {
+                let (rec, key) = sort_record_lengths(db, &tname, sql, order_by)?;
+                Some(format!("Sort (record length: {}, key length: {})", rec, key))
+            } else {
+                None
+            };
             let table = match alias {
                 Some(a) => format!("Table \"{}\".\"{}\" as \"{}\"", schema, tname, canon_ident(a)?),
                 None => format!("Table \"{}\".\"{}\"", schema, tname),
@@ -66958,6 +67056,10 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
             let mut push = |lines: &mut Vec<String>, depth: usize, t: String| {
                 lines.push(format!("{}-> {}", "    ".repeat(depth), t));
             };
+            if let Some(s) = sort_node {
+                push(&mut lines, depth, s);
+                depth += 1;
+            }
             if filtered {
                 push(&mut lines, depth, "Filter".into());
                 depth += 1;

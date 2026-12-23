@@ -116,9 +116,10 @@ same "select * from rdb\$database;"
 same "select * from t where a <> 10;"
 same "update t set c = c where id = 2;"
 same "delete from t;"
-# unanswered: a Sort node carries the engine's record and key lengths, a
-# compound index its matched segment count
-differs "select * from t order by id;"
+# a Sort node carries the engine's record and key lengths (serve-real-
+# sortexplain covers the layout)
+same "select * from t order by id;"
+# unanswered: a text sort key, a compound index's matched segment count
 differs "select * from t where a = 10 order by b;"
 differs "select * from t where b = 'x';"
 echo "ran $ran checks"
