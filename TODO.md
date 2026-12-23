@@ -225,9 +225,14 @@ tests that met one:
       explained too. Populated chains of three or more streams follow the engine's costed join order
       (2026-12-23, `qa/join-order.sh`: findJoinOrder, formRiver, generateEquiJoin; 1,000 generated
       statements, none wrong), and since 2026-12-23 with a WHERE of unindexed filters (900 generated, 217
-      answered, none wrong). Not yet: a WHERE filter on an indexed column (an inversion) or in an equality
+      answered, none wrong), and with an ORDER BY of columns no index holds, directly or through the ON
+      equalities (1500 generated, 575 answered, none wrong once a sort key equal to another stream's
+      indexed column is declined: that stream gets a navigation candidate, unconverted; the older probed
+      path still answers some of those and was measured wrong on 1 of 500 - pre-existing). Not yet:
+      a WHERE filter on an indexed column (an inversion) or in an equality
       class joined without an index (measured: 18 of 82 wrong - the engine sizes such a filtered stream
-      far smaller than its conjuncts give, cause not found), an ORDER BY, an ON of several equalities,
+      far smaller than its conjuncts give, cause not found), an ORDER BY that can navigate, an ON of
+      several equalities,
       A TWO-table inner join with a WHERE tries the costed search first and keeps the older band/probe
       path when it declines; the older path ANSWERS WRONG on what reaches it (measured 2026-12-23 over
       400 generated filtered joins: older path alone 275 right, 63 wrong; now 328 right, 37 wrong, 35

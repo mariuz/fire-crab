@@ -84,6 +84,19 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-23 — join order with an ORDER BY (`crates/opt`)
+
+- **An ORDER BY in a costed join**: a join planned by the costed search
+  may now carry an ORDER BY of columns no index holds, in their own
+  stream or, through the ON equalities, in another. No stream then has a
+  navigation candidate, the sort changes no cost, and the plan is the
+  unsorted one under a SORT. A sort key equal to an indexed column keeps
+  the older path (that stream's navigation candidate changes its base
+  cost: measured, 4 of 500 such statements loop where the unsorted plan
+  hashes).
+- Measured over 1,500 generated statements: 575 answered, none wrong.
+  `battery-join-order` carries 60 of them (386 statements).
+
 ## v0.5.38 — 2026-12-23
 
 Joins with a WHERE of unindexed filters follow the engine's costed
