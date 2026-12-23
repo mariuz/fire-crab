@@ -796,6 +796,10 @@ tests.functional.arno.indices.test_upper_bound_desc_02_segments_01::test_1
 tests.functional.arno.indices.test_upper_lower_bounds_01::test_1
 tests.functional.arno.indices.test_upper_lower_bounds_02::test_1
 tests.functional.arno.optimizer.test_opt_avoid_index_usage::test_1
+tests.functional.arno.optimizer.test_opt_inner_join_01::test_1
+tests.functional.arno.optimizer.test_opt_inner_join_merge_01::test_1
+tests.functional.arno.optimizer.test_opt_inner_join_merge_04::test_1
+tests.functional.arno.optimizer.test_opt_left_join_04::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_01::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_02::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_03::test_1
