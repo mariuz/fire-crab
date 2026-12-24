@@ -67333,12 +67333,8 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
     if find_word(&all, "SKIP", 0).is_some() || find_word(&all, "ROWS", 0).is_some() || find_word(&all, "FETCH", 0).is_some() {
         return None;
     }
-    if head.starts_with("FIRST ") {
-        // under a sort FIRST refetches (a Refetch node, its fields out of
-        // the record): not laid out here
-        if sorted {
-            return None;
-        }
+    let first_n = head.starts_with("FIRST ");
+    if first_n {
         lines.push(format!("{}-> First N Records", "    ".repeat(depth)));
         depth += 1;
     }
@@ -67397,7 +67393,7 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
             keys.push((q.to_string(), cm.field_id as usize));
         }
         let key_len = up4(end);
-        let (mut nfields, mut flen) = (0u32, 0u32);
+        let (mut nfields, mut flen, mut odd) = (0u32, 0u32, false);
         for (table, qual) in &streams {
             let meta = db.relation_meta(table)?;
             if !computed_sources(db, table).is_empty() {
@@ -67416,12 +67412,21 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
                     continue;
                 }
                 let d = descs.get(c.field_id as usize)?;
-                if align(d.dtype) != 4 || d.length % 4 != 0 {
-                    return None;
-                }
+                odd |= align(d.dtype) != 4 || d.length % 4 != 0;
                 nfields += 1;
                 flen += d.length as u32;
             }
+        }
+        // FIRST n under a sort REFETCHES (first-rows mode): the record
+        // keeps the keys and record numbers only, and a Refetch node reads
+        // the rows again after the sort; with no data field there is none
+        if first_n && nfields > 0 {
+            lines.push(format!("{}-> Refetch", "    ".repeat(depth)));
+            depth += 1;
+            nfields = 0;
+            flen = 0;
+        } else if odd {
+            return None;
         }
         let k = streams.len() as u32;
         let mut len = up4(key_len + nfields) + flen;

@@ -136,6 +136,21 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-24 — explained plans of FIRST n under a sort (`crates/wire`)
+
+- FIRST n over a sorted join is explained as the engine explains it:
+  `First N Records` over a `Refetch` over the `Sort`. In first-rows mode
+  the sort record keeps only the keys and each stream's record number -
+  no data field - and the Refetch reads the rows again after the sort;
+  the record length drops to match (44 where the full record is 60).
+  With no data field to drop there is no Refetch.
+- Since the refetched record carries no fields, a sort under FIRST n is
+  laid out even where a field is not 4-byte aligned.
+- Over the 20 generated corpora 9,115 of the 9,118 explained trees are
+  now the engine's (8,812 in v0.5.54): the 2 that differ are opt's two
+  known plan misses, and one statement is still declined. The
+  join-order gate explains 1548 of its 1549 statements, its new floor.
+
 ## 2026-12-24 — explained plans of sorted joins (`crates/opt`, `crates/wire`)
 
 - A join under an ORDER BY no index walk delivers is explained too: `Sort

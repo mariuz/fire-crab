@@ -467,9 +467,9 @@ tests that met one:
       `MON$PAGE_BUFFERS` where the header says 0.
 - [ ] The explained plan (`isc_info_sql_explain_plan`): answered for one table, aggregates and the joins
       above; since 2026-12-24 for costed joins of any shape - nested HASH rivers, three-way chains with a
-      HASH - with a WHERE, under a Sort, led by a walked index (8,812 of 9,118 generated statements; the 2
-      wrong are opt's known plan misses). Not yet: a walk beside other indexes,
-      FIRST n under a sort (Refetch), a sort record with fields not 4-byte aligned, a WHERE beside a GROUP BY or a lone
+      HASH - with a WHERE, under a Sort (FIRST n refetching), led by a walked index (9,115 of 9,118
+      generated statements; the 2 wrong are opt's known plan misses). Not yet: a walk beside other indexes,
+      a sort record with fields not 4-byte aligned (without FIRST n), a WHERE beside a GROUP BY or a lone
       MIN / MAX.
 
 ### The upstream suite in GitHub Actions (2026-12-16: `upstream.yml` runs - weekly, on request and for every
