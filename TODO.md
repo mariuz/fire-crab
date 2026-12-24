@@ -242,7 +242,8 @@ tests that met one:
       answered, none wrong). Not yet: a unique WHERE equality beside a join index (it beats the join
       index and leaves the stream unrelated), an ORDER BY navigated by the stream leading the join (since 2026-12-23
       the navigation candidates in the base costs are priced, as the engine prices them: 559 of
-      1500 generated answered, none wrong), a walk on the index the stream's WHERE matches,
+      1500 generated answered, none wrong), a walk on the index the stream's WHERE matches beside
+      another index its retrieval takes,
       A TWO-table inner join with a WHERE tries the costed search first and keeps the older band/probe
       path when it declines; the older path ANSWERS WRONG on what reaches it (measured 2026-12-23 over
       400 generated filtered joins: older path alone 275 right, 63 wrong; now 328 right, 37 wrong, 35
@@ -257,7 +258,8 @@ tests that met one:
       2026-12-24 two-table joins with no WHERE and first-rows mode too - 68 more as the engine; since
       2026-12-24 compound indexes matched deeper with WHERE comparisons - 245 more; since 2026-12-24
       several comparisons on one indexed column - 187 more; since 2026-12-24 a WHERE match beside
-      two indexed join columns - about 160 more),
+      two indexed join columns - about 160 more; since 2026-12-24 a walk on the index the
+      stream's WHERE matches - 86 more, none wrong),
       a FIRST n two-table join led by a navigated stream (the older path walks the wrong one),
       views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;

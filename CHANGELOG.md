@@ -112,6 +112,23 @@ A compound index whose later segments a WHERE comparison reaches is priced
 in costed joins. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
+## 2026-12-24 — an ORDER BY walk on the index the WHERE matches (`crates/opt`)
+
+- A join sorted by an index that the stream's own WHERE also matches now
+  reaches the costed search; it had been declined, the engine sometimes
+  leaving that stream a river of its own for a cause not then found.
+- The cause: that walk's candidate has matches, so makeInversion leaves it
+  out and, with no other index taken, returns nothing. getInversion builds
+  on an empty candidate, multiplying the walk's selectivity in but never
+  adding its index scan cost, so a walk the external sort beats costs the
+  record fetches alone - often cheap enough that the stream is hashed. A
+  walk taken adds a leaf page per record; a table that looks empty walks
+  at its full scan cost.
+- Over the 18 generated sets, 86 statements declined now come out as the
+  engine plans them; none is newly wrong. A walk beside another index the
+  retrieval takes is still declined.
+- `qa/join-order.sh`: 86 more statements (1279).
+
 ## v0.5.48 — 2026-12-24
 
 A stream with two indexed join columns, one compared in the WHERE, is planned

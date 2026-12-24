@@ -123,6 +123,15 @@
 # segments they reach, and makeInversion keeps the join index naming the
 # most streams, ANDing the WHERE index in when it pays.
 #
+# The last 86 sort by an index the stream's own WHERE also matches. That
+# walk's candidate has matches, so makeInversion leaves it out and, with
+# no other index taken, returns nothing: getInversion builds on an empty
+# candidate, multiplying the walk's selectivity in but never adding its
+# index scan cost. A walk the external sort beats then costs the record
+# fetches alone - cheap enough that the stream is often hashed - and a
+# walk taken adds a leaf page per record; a table that looks empty walks
+# at its full scan cost (Retrieval::getInversion, applyNavigation).
+#
 #   qa/join-order.sh
 #
 # Builds its own scratch database.
@@ -1601,6 +1610,92 @@ select count(*) from c200r a0 join c2000r a1 on a1.v = a0.v and a1.v = a0.id joi
 select a0.id from c2000q a0 join c200q a1 on a1.id = a0.id join c1d a2 on a2.id = a1.v where a0.id > 2 order by a0.v desc
 select count(*) from c5q a0 join c2000q a1 on a1.id = a0.id and a1.id = a0.v join c1r a2 on a2.id = a0.v where a1.id = 0
 select count(*) from c20d a0 join c1c a1 on a1.v = a0.v join c1q a2 on a2.id = a1.id and a2.v = a1.v where a2.id > 2
+select a0.id from t2000x a0 join t0n a1 on a1.v = a0.id join t5x a2 on a2.v = a1.id join t200u a3 on a3.v = a2.v where a0.v = 3 and a3.v = 3 order by a1.id
+select a0.id from t5n a0 join t20x a1 on a1.id = a0.id join t20u a2 on a2.id = a1.v where a1.id < 4 and a2.v between 2 and 5 order by a1.id
+select a0.id from t0n a0 join t2000x a1 on a1.id = a0.id join t0u a2 on a2.id = a0.v where a0.v > 2 order by a0.v asc
+select a0.id from t0n a0 join t0x a1 on a1.id = a0.v join t200u a2 on a2.v = a1.v join t1u a3 on a3.id = a0.v where a1.id between 2 and 5 and a3.v < 4 order by a0.v asc
+select a0.id from t2000u a0 join t1n a1 on a1.id = a0.v join t0v a2 on a2.v = a1.v join t0u a3 on a3.v = a0.id where a0.v > 2 order by a0.v
+select a0.id from t2000u a0 join t5x a1 on a1.id = a0.id join t5v a2 on a2.id = a0.id join t5u a3 on a3.v = a2.id join t2000v a4 on a4.id = a1.id where a4.id = 3 order by a4.id asc
+select a0.id from t0n a0 join t200v a1 on a1.id = a0.v join t2000v a2 on a2.v = a1.id where a2.id < 4 and a1.id = 3 order by a1.id asc
+select a0.id from t2000n a0 join t5x a1 on a1.v = a0.id join t1u a2 on a2.id = a0.id join t20u a3 on a3.id = a1.id join t0u a4 on a4.v = a0.id where a0.v > 2 and a4.v = 3 order by a1.v
+select a0.id from t200x a0 join t0u a1 on a1.v = a0.v join t5u a2 on a2.id = a0.v join t0v a3 on a3.id = a2.id join t1u a4 on a4.id = a2.id where a2.v > 2 and a3.id > 2 order by a3.id asc
+select a0.id from t5u a0 join t0u a1 on a1.id = a0.id join t200v a2 on a2.v = a1.v join t20v a3 on a3.id = a1.id where a3.id between 2 and 5 and a2.id = 3 order by a1.id
+select a0.id from t2000v a0 join t2000u a1 on a1.id = a0.id join t5n a2 on a2.v = a0.v where a0.id between 2 and 5 and a2.v = 3 order by a2.v
+select a0.id from t200u a0 join t0u a1 on a1.v = a0.id join t0v a2 on a2.v = a1.id join t5x a3 on a3.v = a0.id where a1.v = 3 and a2.id < 4 order by a1.v asc
+select a0.id from t2000u a0 join t2000n a1 on a1.v = a0.id join t5v a2 on a2.id = a0.v where a1.v > 2 and a2.id > 2 order by a1.v asc
+select a0.id from t1v a0 join t0v a1 on a1.id = a0.v join t5n a2 on a2.id = a0.id join t20u a3 on a3.v = a0.v join t1u a4 on a4.id = a1.v where a2.v < 4 and a3.v between 2 and 5 order by a1.id asc
+select a0.id from t5v a0 join t5n a1 on a1.id = a0.id join t20x a2 on a2.v = a1.id join t200v a3 on a3.v = a2.v where a0.id > 2 and a2.v > 2 order by a0.id asc
+select a0.id from t1n a0 join t0u a1 on a1.id = a0.v join t0v a2 on a2.id = a0.id where a2.id between 2 and 5 and a1.v < 4 order by a2.id
+select a0.id from t1v a0 join t0u a1 on a1.v = a0.v join t200n a2 on a2.id = a1.id join t2000v a3 on a3.id = a0.id where a1.v between 2 and 5 order by a1.v
+select a0.id from t0v a0 join t20v a1 on a1.id = a0.v join t2000n a2 on a2.id = a1.v join t1n a3 on a3.v = a2.id where a2.v > 2 and a1.id = 3 order by a1.id asc
+select a0.id from t2000v a0 join t2000n a1 on a1.id = a0.id join t2000u a2 on a2.v = a1.id where a1.v = 3 and a2.v between 2 and 5 order by a2.v
+select a0.id from t1x a0 join t0v a1 on a1.id = a0.id join t2000n a2 on a2.id = a1.id where a0.id < 4 order by a0.id asc
+select a0.id from t20u a0 join t200v a1 on a1.id = a0.v join t2000v a2 on a2.v = a1.id join t2000x a3 on a3.v = a1.id where a2.id = 3 and a1.id = 3 order by a0.v
+select a0.id from t5u a0 join t20v a1 on a1.v = a0.v join t1n a2 on a2.v = a1.v where a2.v < 4 and a1.id = 3 order by a0.v
+select a0.id from t200v a0 join t200x a1 on a1.id = a0.v join t0v a2 on a2.id = a1.v where a0.id < 4 and a1.id between 2 and 5 order by a1.id asc
+select a0.id from t5u a0 join t1v a1 on a1.id = a0.v join t200x a2 on a2.id = a0.id where a1.id < 4 and a2.id > 2 order by a2.id asc
+select a0.id from t5v a0 join t20v a1 on a1.id = a0.v join t5u a2 on a2.v = a1.id join t200v a3 on a3.id = a0.id where a2.v < 4 order by a1.id asc
+select a0.id from t20u a0 join t0n a1 on a1.v = a0.id join t2000v a2 on a2.v = a1.id join t1v a3 on a3.id = a1.id where a1.v = 3 and a3.id < 4 order by a0.id
+select a0.id from t2000v a0 join t20v a1 on a1.id = a0.id join t2000u a2 on a2.v = a1.id join t20n a3 on a3.id = a1.id where a1.id > 2 and a2.v > 2 order by a2.v asc
+select a0.id from t1u a0 join t2000x a1 on a1.id = a0.id join t1n a2 on a2.v = a1.id where a0.v between 2 and 5 and a2.v > 2 order by a2.v
+select a0.id from t2000u a0 join t200u a1 on a1.id = a0.id join t0u a2 on a2.id = a0.v where a0.v < 4 order by a0.v
+select a0.id from t20n a0 join t200u a1 on a1.id = a0.id join t5u a2 on a2.id = a0.id join t200n a3 on a3.id = a1.v where a1.v > 2 order by a1.v
+select a0.id from t2000n a0 join t2000u a1 on a1.v = a0.id join t200n a2 on a2.id = a1.v where a1.v > 2 and a0.v < 4 order by a1.v asc
+select a0.id from t200u a0 join t5v a1 on a1.id = a0.id join t0v a2 on a2.id = a0.id where a1.id = 3 and a0.v < 4 order by a2.id asc
+select a0.id from t5v a0 join t1u a1 on a1.id = a0.id join t20u a2 on a2.v = a1.id join t200x a3 on a3.id = a1.id where a1.v between 2 and 5 and a0.id between 2 and 5 order by a0.id
+select a0.id from t20u a0 join t1n a1 on a1.v = a0.id join t5n a2 on a2.v = a0.v join t2000n a3 on a3.id = a0.v where a1.v > 2 and a3.v between 2 and 5 order by a0.id
+select a0.id from t2000v a0 join t200n a1 on a1.id = a0.id join t200v a2 on a2.id = a0.id where a0.id < 4 and a1.v > 2 order by a2.id
+select a0.id from t20n a0 join t1n a1 on a1.id = a0.id join t2000v a2 on a2.id = a1.v join t0u a3 on a3.v = a0.id where a1.v = 3 and a3.v between 2 and 5 order by a3.v
+select a0.id from t200n a0 join t20n a1 on a1.v = a0.id join t0u a2 on a2.v = a0.id where a1.v < 4 and a0.v > 2 order by a2.v
+select a0.id from t0n a0 join t200v a1 on a1.id = a0.id join t5x a2 on a2.v = a1.id join t1v a3 on a3.id = a1.v where a1.id between 2 and 5 and a3.id between 2 and 5 order by a1.id asc
+select a0.id from t1u a0 join t20x a1 on a1.id = a0.id join t1v a2 on a2.v = a1.id join t1x a3 on a3.v = a0.id where a1.id > 2 order by a1.id
+select a0.id from t2000v a0 join t0u a1 on a1.id = a0.id join t0n a2 on a2.v = a1.id where a2.v < 4 and a1.v between 2 and 5 order by a2.v
+select a0.id from t20v a0 join t5u a1 on a1.id = a0.id join t20u a2 on a2.id = a0.id where a2.v = 3 and a0.id > 2 order by a0.id
+select a0.id from t5x a0 join t20v a1 on a1.id = a0.id join t1v a2 on a2.v = a1.id where a1.id between 2 and 5 order by a0.id asc
+select a0.id from t20u a0 join t2000x a1 on a1.id = a0.id join t5v a2 on a2.id = a0.id join t5x a3 on a3.id = a1.v where a2.id > 2 order by a2.id
+select a0.id from t5n a0 join t0u a1 on a1.id = a0.v join t20v a2 on a2.id = a0.id join t200u a3 on a3.v = a0.id where a0.v < 4 order by a0.v asc
+select a0.id from t0v a0 join t1u a1 on a1.v = a0.v join t20u a2 on a2.v = a0.id where a1.v > 2 and a2.v < 4 order by a1.v
+select a0.id from t200n a0 join t200x a1 on a1.id = a0.v join t20n a2 on a2.id = a0.v where a1.id > 2 order by a1.id
+select a0.id from t200x a0 join t5u a1 on a1.id = a0.id join t1x a2 on a2.id = a0.id join t2000u a3 on a3.v = a0.id where a2.id > 2 and a3.v = 3 order by a3.v
+select a0.id from t20u a0 join t2000v a1 on a1.id = a0.v join t1x a2 on a2.id = a0.id join t20v a3 on a3.id = a0.id where a0.v > 2 and a3.id < 4 order by a3.id asc
+select a0.id from t1v a0 join t2000v a1 on a1.id = a0.id join t200n a2 on a2.id = a1.id join t5n a3 on a3.v = a2.id where a0.id > 2 order by a3.v
+select a0.id from t2000n a0 join t20u a1 on a1.v = a0.id join t5x a2 on a2.id = a0.id where a2.id < 4 order by a2.id
+select a0.id from t5v a0 join t200u a1 on a1.id = a0.id join t200v a2 on a2.id = a0.v where a0.id > 2 order by a0.id
+select a0.id from t5u a0 join t20u a1 on a1.v = a0.v join t20v a2 on a2.v = a1.v where a0.v < 4 order by a1.v asc
+select a0.id from t2000v a0 join t0u a1 on a1.v = a0.id join t200v a2 on a2.id = a0.id join t2000n a3 on a3.v = a2.v join t1n a4 on a4.v = a2.v where a3.v = 3 and a0.id > 2 order by a4.v
+select a0.id from t2000u a0 join t2000v a1 on a1.v = a0.v join t1u a2 on a2.v = a1.v join t2000n a3 on a3.id = a0.id join t20v a4 on a4.id = a2.id where a3.v > 2 and a0.v < 4 order by a2.v asc
+select a0.id from t0n a0 join t20x a1 on a1.v = a0.id join t5v a2 on a2.v = a0.id join t2000v a3 on a3.id = a1.v where a1.v < 4 and a0.v < 4 order by a1.v asc
+select a0.id from t1v a0 join t20n a1 on a1.id = a0.id join t20v a2 on a2.id = a1.id where a1.v = 3 and a2.id < 4 order by a0.id
+select a0.id from t2000n a0 join t2000u a1 on a1.id = a0.id join t2000v a2 on a2.v = a0.v where a2.id < 4 and a0.v between 2 and 5 order by a0.v asc
+select a0.id from t20x a0 join t2000v a1 on a1.id = a0.id join t2000n a2 on a2.id = a0.id join t200n a3 on a3.id = a1.id join t20v a4 on a4.id = a0.v where a2.v = 3 and a1.id between 2 and 5 order by a1.id
+select a0.id from t20u a0 join t200v a1 on a1.id = a0.id join t1x a2 on a2.id = a0.id where a0.v < 4 and a1.id between 2 and 5 order by a2.id
+select a0.id from t2000x a0 join t20v a1 on a1.id = a0.id join t20n a2 on a2.id = a0.id join t200v a3 on a3.id = a0.v where a1.id between 2 and 5 order by a0.id asc
+select a0.id from t20v a0 join t0n a1 on a1.v = a0.v join t200v a2 on a2.id = a0.v where a2.id between 2 and 5 and a0.id between 2 and 5 order by a1.v asc
+select a1.id from c1d a0 join c200q a1 on a1.v = a0.id join c5r a2 on a2.v = a0.v where a0.id < 4 order by a1.v
+select a0.id from c20x a0 join c5c a1 on a1.id = a0.v join c20d a2 on a2.id = a0.id where a0.id between 2 and 5 and a1.w = 3 order by a0.id
+select a2.id from c2000d a0 join c2000q a1 on a1.id = a0.id join c2000x a2 on a2.id = a1.id where a0.id > 2 and a1.id between 2 and 5 order by a2.id
+select a3.id from c2000q a0 join c1c a1 on a1.id = a0.v join c200d a2 on a2.id = a0.v join c2000x a3 on a3.id = a0.v where a1.w < 4 and a2.id = 3 order by a3.id
+select a2.id from c2000d a0 join c5q a1 on a1.v = a0.id join c20c a2 on a2.v = a0.id where a0.id = 0 order by a2.v
+select a0.id from c1q a0 join c2000c a1 on a1.v = a0.id join c5c a2 on a2.v = a0.id where a0.id = 0 order by a0.id
+select a0.id from c2000q a0 join c20d a1 on a1.id = a0.id join c2000d a2 on a2.v = a0.v where a1.id = 3 and a0.v > 2 order by a0.id
+select a0.id from c2000x a0 join c20c a1 on a1.id = a0.v where a0.id between 2 and 5 and a1.id = 0 order by a0.v
+select a2.id from c5r a0 join c200d a1 on a1.v = a0.id join c2000x a2 on a2.v = a1.id where a1.id between 2 and 5 order by a2.v
+select a0.id from c2000r a0 join c20d a1 on a1.id = a0.id join c5d a2 on a2.id = a0.id where a1.id = 3 and a2.v between 2 and 5 order by a0.id
+select a1.id from c200x a0 join c2000c a1 on a1.id = a0.id where a0.v = 0 and a1.id < 4 order by a1.id
+select a3.id from c1q a0 join c5x a1 on a1.id = a0.v join c20r a2 on a2.id = a0.id join c200c a3 on a3.v = a2.id where a3.id = 0 order by a3.id
+select a2.id from c200d a0 join c5r a1 on a1.id = a0.id join c1d a2 on a2.v = a1.v where a2.v between 2 and 5 and a1.v < 4 order by a2.v
+select a0.id from c5r a0 join c5q a1 on a1.id = a0.id join c1r a2 on a2.id = a1.id where a2.id < 4 order by a0.id
+select a1.id from c5c a0 join c5q a1 on a1.v = a0.id and a1.id = a0.id where a1.id between 2 and 5 order by a1.v
+select a1.id from c2000d a0 join c2000c a1 on a1.id = a0.id and a1.id = a0.v where a0.id > 2 and a1.v between 2 and 5 order by a1.id
+select a1.id from c1d a0 join c2000x a1 on a1.id = a0.id and a1.v = a0.v join c1d a2 on a2.id = a0.id join c1d a3 on a3.id = a1.v where a1.v = 3 order by a1.v
+select a0.id from c5q a0 join c200d a1 on a1.id = a0.id join c5x a2 on a2.id = a0.id join c200c a3 on a3.v = a0.id and a3.v = a0.v where a3.w = 0 and a0.v < 4 order by a0.id
+select a2.id from c2000r a0 join c200r a1 on a1.id = a0.id join c2000c a2 on a2.id = a1.id and a2.v = a1.id where a1.w < 4 and a0.id < 4 order by a2.v
+select a0.id from c2000c a0 join c5q a1 on a1.id = a0.id join c200x a2 on a2.id = a1.id join c200r a3 on a3.v = a0.v where a2.id > 2 order by a0.id
+select a0.id from c2000c a0 join c5q a1 on a1.id = a0.id and a1.id = a0.v join c200q a2 on a2.v = a1.v where a0.w < 4 and a1.id = 3 order by a0.id
+select a0.id from c5d a0 join c2000c a1 on a1.v = a0.id and a1.id = a0.id join c1c a2 on a2.v = a1.v and a2.v = a1.v where a1.id between 2 and 5 order by a0.id
+select a2.id from c1c a0 join c5x a1 on a1.v = a0.id join c5q a2 on a2.id = a1.v where a0.id = 3 order by a2.id
+select a1.id from c5q a0 join c20r a1 on a1.id = a0.id where a0.v = 3 and a1.v = 3 order by a1.v
+select a2.id from c2000x a0 join c5q a1 on a1.id = a0.id and a1.id = a0.v join c200r a2 on a2.v = a0.v join c20r a3 on a3.id = a0.v and a3.id = a0.id where a0.id = 3 and a2.w between 2 and 5 order by a2.v
 EOF
 
 # the engine's plans, one PREPARE each, in one session

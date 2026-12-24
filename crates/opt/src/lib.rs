@@ -1657,16 +1657,8 @@ fn plan_chain(
                     match list.as_slice() {
                         [] => {}
                         [ix] => {
-                            // NOT YET: a walk on the index the stream's WHERE
-                            // matches - makeInversion leaves that candidate
-                            // out and applies it after (measured 2026-12-23:
-                            // every such walk in the corpora was also the
-                            // stream's join index, and 3 of 60 were wrong,
-                            // the engine leaving that stream a river of its
-                            // own - cause not found)
-                            if inv[t].first().is_some_and(|(wc, _, _)| ix.matches(wc)) {
-                                return Err("an ORDER BY walk on the index its WHERE matches: navigation unconverted".into());
-                            }
+                            // a walk on the index the stream's WHERE matches
+                            // is priced in `navigate` (plan_chain_costed)
                             nav[t] = Some((*ix).clone());
                         }
                         // NOT YET: betterInversion between two walks
@@ -2832,9 +2824,45 @@ fn plan_chain_costed(
     // stream with no filtering of its own walks too, and the walk is
     // priced as reading up to the first matching row: a fraction
     // 1/(selectivity*cardinality) of the index
+    let nav_declined = std::cell::Cell::new(false);
     let navigate = |s: usize, mut c: Cand| -> (Cand, bool) {
         if nav[s].is_none() {
             return (c, false);
+        }
+        // a walk on an index the stream's WHERE matches: the navigation
+        // candidate has matches, so makeInversion leaves it out and starts
+        // from its selectivity and cost; with no other index taken it
+        // returns nothing, and getInversion builds on an empty candidate -
+        // the walk's selectivity multiplied in, its index scan cost never
+        // added. The walk adds a leaf page per record it returns
+        // (Retrieval::applyNavigation, matches not empty); declined, it
+        // adds nothing, and the cost is the record fetches alone
+        let nav_ix = nav[s].as_ref().unwrap();
+        if let Some(nw) = walk(s, nav_ix, &[]) {
+            let same = c.index.is_none() && c.access.as_ref().is_some_and(|a| a.name == nav_ix.name);
+            if !same {
+                // NOT YET: another index beside the walk's in makeInversion
+                nav_declined.set(true);
+                return (c, false);
+            }
+            // a table that looks empty walks (the candidate has no
+            // inversion of its own), as does first-rows mode with no
+            // filtering: the walk keeps its index scan cost
+            if card[s] <= MINIMUM_CARDINALITY || (favor_first && c.sel >= 1.0) {
+                return (c, true);
+            }
+            let rows = card[s] * c.sel;
+            let sort_cost = if rows > 0.0 { rows * MEMCOPY * 2.0 + rows * rows.log2() * 0.1 } else { 0.0 };
+            let nav_cost = if favor_first {
+                index_pages(card[s]) * (1.0 / c.sel) / card[s] * nw.sel
+            } else {
+                card[s] * nw.sel * nw.sel
+            };
+            let navigated = !(sort_cost < nav_cost);
+            if !c.unique {
+                c.cost = card[s] * c.sel + if navigated { nav_cost } else { 0.0 };
+            }
+            return (c, navigated);
         }
         let walk = DEFAULT_INDEX_COST + index_pages(card[s]);
         let avoid_sorting = (card[s] <= MINIMUM_CARDINALITY && c.index.is_none() && c.access.is_none())
@@ -2975,6 +3003,9 @@ fn plan_chain_costed(
         }
         // NOT YET: the first river led by a navigated stream - its plan is
         // an ORDER walk with no SORT above the join
+        if nav_declined.get() {
+            return Err("an ORDER BY walk on the index its WHERE matches, beside another index: unconverted".into());
+        }
         if rivers.is_empty() && navigate(best[0].0, cand(best[0].0, &[])).1 {
             return Err("a join led by a navigated stream: unconverted".into());
         }
