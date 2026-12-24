@@ -1418,11 +1418,9 @@ fn plan_chain(
         .iter()
         .map(|t| indexes_of(file, page_size, t))
         .collect::<Result<_, _>>()?;
-    // the costed search below takes a chain of plain single-equality ONs
-    // over single-column indexes, with no WHERE and no ORDER BY; NOT YET an
-    // ON of several equalities (a multi-key hash, a compound match) or a
-    // compound index (its segment matching and selectivity) - measured
-    // wrong over a generated corpus - which keep the probed path
+    // the costed search below takes a chain of ONs of plain equalities -
+    // one or several each - with the WHERE filters and ORDER BY keys it
+    // can price (see `chain_filters` and `order_simple`)
     let chain_filters = match where_s {
         None => Some(vec![Vec::new(); tables.len()]),
         Some(w) => chain_filter_factors(w, &bare, &indexes, &[]).map(|x| x.0),
@@ -1455,8 +1453,7 @@ fn plan_chain(
     let costed_chain = (tables.len() > 2 || two_filtered)
         && chain_filters.is_some()
         && order_simple
-        && ons.len() + 1 == tables.len()
-        && !ons.iter().any(|on| split_kw(on, "AND").len() > 1);
+        && ons.len() + 1 == tables.len();
     if tables.len() > 2 && !costed_chain {
         cost_free_or_refuse(file, page_size, &tables)?;
     }
@@ -2410,6 +2407,10 @@ fn plan_chain_costed(
         unique: bool,
         // the other streams the join index's matches name
         deps: Vec<usize>,
+        // the conjuncts between this stream and the active ones its
+        // index leaves unmatched (left for a river's closing filter when
+        // the stream is hashed)
+        left: usize,
     }
     // an index's segment selectivity, or - with no statistics (built on an
     // empty table) - the engine's guess (Retrieval::getInversionCandidates):
@@ -2465,6 +2466,51 @@ fn plan_chain_costed(
     let seg_stat = |ix: &IndexInfo, j: usize| -> f64 {
         if j == 0 { stat_of[&ix.name] } else { seg_stats[&(ix.name.clone(), j)] }
     };
+    // the join conjuncts: the written ON equalities, each one (a repeated
+    // one twice), then the pairs of a class's members distributeEqualities
+    // adds because none is written
+    let mut pairs: Vec<((usize, String), (usize, String))> = Vec::new();
+    for on in ons {
+        for clause in split_kw(on, "AND") {
+            let Some((a, b)) = clause.split_once('=') else { continue };
+            let (Some((aq, ac)), Some((bq, bc))) = (a.trim().split_once('.'), b.trim().split_once('.')) else { continue };
+            let (Some(ai), Some(bi)) = (qual_of(aq), qual_of(bq)) else { continue };
+            let norm = |c: &str| c.trim().trim_matches('"').to_ascii_uppercase();
+            pairs.push(((ai, norm(ac)), (bi, norm(bc))));
+        }
+    }
+    for cl in classes {
+        for x in 0..cl.len() {
+            for y in x + 1..cl.len() {
+                let (a, b) = ((cl[x].0, cl[x].1.to_ascii_uppercase()), (cl[y].0, cl[y].1.to_ascii_uppercase()));
+                if !pairs.iter().any(|(p, q)| (*p == a && *q == b) || (*p == b && *q == a)) {
+                    pairs.push((a, b));
+                }
+            }
+        }
+    }
+    // of them, with `active` in play: those local to `s` (both sides its
+    // own columns), and those between `s` and an active stream whose
+    // column of `s` is not among the first `depth` columns of the index
+    // `ix` matched (Retrieval::getInversion leaves them unmatched)
+    let join_left = |s: usize, active: &[usize], ix: Option<(&IndexInfo, usize)>| -> (usize, usize) {
+        let (mut local, mut cross) = (0usize, 0usize);
+        for (a, b) in &pairs {
+            if a.0 == s && b.0 == s {
+                local += 1;
+                continue;
+            }
+            let (own, other) = if a.0 == s { (a, b) } else if b.0 == s { (b, a) } else { continue };
+            if !active.contains(&other.0) {
+                continue;
+            }
+            let matched = ix.is_some_and(|(ix, depth)| ix.columns[..depth].iter().any(|c| c.eq_ignore_ascii_case(&own.1)));
+            if !matched {
+                cross += 1;
+            }
+        }
+        (local, cross)
+    };
     let cand = |s: usize, active: &[usize]| -> Cand {
         // an index's match with `active` in play
         // (Retrieval::getInversionCandidates): its segments in key order,
@@ -2480,6 +2526,7 @@ fn plan_chain_costed(
             unique: bool,
             mc: usize,
             deps: Vec<usize>,
+            depth: usize,
         }
         let hit_of = |ix: &IndexInfo| -> Option<Hit> {
             if ix.descending {
@@ -2489,12 +2536,19 @@ fn plan_chain_costed(
             let (mut sel, mut mc, mut deps, mut depth, mut assumed) = (1.0f64, 0usize, Vec::new(), 0usize, false);
             for (j, col) in ix.columns.iter().enumerate() {
                 let mut found = false;
-                for cl in classes.iter().filter(|cl| cl.iter().any(|(t, c)| *t == s && c.eq_ignore_ascii_case(col))) {
-                    for (t, _) in cl.iter().filter(|(t, _)| *t != s && active.contains(t)) {
+                for (a, b) in &pairs {
+                    let other = if a.0 == s && a.1.eq_ignore_ascii_case(col) {
+                        b
+                    } else if b.0 == s && b.1.eq_ignore_ascii_case(col) {
+                        a
+                    } else {
+                        continue;
+                    };
+                    if other.0 != s && active.contains(&other.0) {
                         found = true;
                         mc += 1;
-                        if !deps.contains(t) {
-                            deps.push(*t);
+                        if !deps.contains(&other.0) {
+                            deps.push(other.0);
                         }
                     }
                 }
@@ -2514,7 +2568,7 @@ fn plan_chain_costed(
                 sel = min_sel;
             }
             deps.sort();
-            Some(Hit { ix: ix.clone(), sel, unique, mc: mc.max(1), deps })
+            Some(Hit { ix: ix.clone(), sel, unique, mc: mc.max(1), deps, depth })
         };
         // betterInversion: a unique match first, then the one naming more
         // streams (an index used for a relationship beats a filtering one),
@@ -2537,8 +2591,11 @@ fn plan_chain_costed(
         match best {
             None => match &inv_of[s] {
                 None => {
-                    let f = estimate_selectivity(&filters[s], card[s], 0);
-                    Cand { index: None, access: None, cost: card[s] * f, sel: f, msel: 1.0, unique: false, deps: Vec::new() }
+                    let (local, cross) = join_left(s, active, None);
+                    let mut fs = filters[s].clone();
+                    fs.extend(std::iter::repeat(REDUCE_SELECTIVITY_FACTOR_EQUALITY).take(local));
+                    let f = estimate_selectivity(&fs, card[s], 0);
+                    Cand { index: None, access: None, cost: card[s] * f, sel: f, msel: 1.0, unique: false, deps: Vec::new(), left: cross }
                 }
                 // Retrieval's index scratch: an equality takes the segment's
                 // selectivity, a bound moves it toward 1 by the REDUCE factor
@@ -2553,13 +2610,17 @@ fn plan_chain_costed(
                         _ => seg + (1.0 - seg) * 0.05,
                     };
                     let unique = *kind == 'e' && ix.unique;
-                    let sel = msel * estimate_selectivity(&filters[s], card[s], *matched);
+                    // with a match, every conjunct naming the stream is a filter
+                    let (local, cross) = join_left(s, active, None);
+                    let mut fs = filters[s].clone();
+                    fs.extend(std::iter::repeat(REDUCE_SELECTIVITY_FACTOR_EQUALITY).take(local + cross));
+                    let sel = msel * estimate_selectivity(&fs, card[s], *matched);
                     let cost = if unique {
                         DEFAULT_INDEX_COST + 1.0
                     } else {
                         DEFAULT_INDEX_COST + msel * index_pages(card[s]) + card[s] * sel
                     };
-                    Cand { index: None, access: Some(ix.clone()), cost, sel, msel, unique, deps: Vec::new() }
+                    Cand { index: None, access: Some(ix.clone()), cost, sel, msel, unique, deps: Vec::new(), left: cross }
                 }
             },
             // Retrieval::makeInversion: the join index wins (a unique one at
@@ -2568,12 +2629,14 @@ fn plan_chain_costed(
             // backed off to a square root, it still lowers the scan's cost
             // and the join index alone is not already down to one record.
             // Its conjuncts are then matches; left out, they are filters.
-            Some(Hit { ix, sel: hit_sel, unique: hit_unique, mc: hit_mc, deps }) => {
+            Some(Hit { ix, sel: hit_sel, unique: hit_unique, mc: hit_mc, deps, depth }) => {
                 let pages = index_pages(card[s]);
                 let mut msel = hit_sel;
                 let mut icost = DEFAULT_INDEX_COST + msel * pages;
                 let mut mc = hit_mc;
+                let (local, cross) = join_left(s, active, Some((&ix, depth)));
                 let mut fs = filters[s].clone();
+                fs.extend(std::iter::repeat(REDUCE_SELECTIVITY_FACTOR_EQUALITY).take(local + cross));
                 let mut access = None;
                 if let Some((_, _, matched)) = inv_of[s].as_ref().filter(|(fix, _, _)| fix.name == ix.name) {
                     // the same index: the WHERE comparisons are more matches
@@ -2604,7 +2667,7 @@ fn plan_chain_costed(
                 let sel = msel * estimate_selectivity(&fs, card[s], mc);
                 let cost = if hit_unique { DEFAULT_INDEX_COST + 1.0 } else { icost + card[s] * sel };
                 let unique = hit_unique;
-                Cand { index: Some(ix), access, cost, sel, msel, unique, deps }
+                Cand { index: Some(ix), access, cost, sel, msel, unique, deps, left: cross }
             }
         }
     };
@@ -2845,8 +2908,14 @@ fn plan_chain_costed(
     for river in &rivers {
         let mut rsbs: Vec<(PlanNode, f64)> = Vec::new();
         let mut placed: Vec<usize> = Vec::new();
+        // the conjuncts no stream's retrieval took: a hashed stream's with
+        // the streams before it that its index left unmatched (its
+        // retrieval runs with them inactive)
+        let (mut hashes, mut left) = (false, 0usize);
         for (k, (s, hashed)) in river.iter().enumerate() {
             if k > 0 && *hashed {
+                hashes = true;
+                left += cand(*s, &placed).left;
                 let prior = if rsbs.len() == 1 {
                     rsbs.pop().unwrap()
                 } else {
@@ -2880,12 +2949,18 @@ fn plan_chain_costed(
             }
             placed.push(*s);
         }
-        let node = if rsbs.len() == 1 {
+        let mut node = if rsbs.len() == 1 {
             rsbs.pop().unwrap()
         } else {
             let c = rsbs.iter().map(|(_, c)| c).product::<f64>();
             (PlanNode::Join(rsbs.into_iter().map(|(n, _)| n).collect()), c)
         };
+        // InnerJoin::formRiver, after a hash join: applyLocalBoolean
+        // filters the river with them, its selectivity estimated afresh
+        // (no prior conjuncts, so floored at 1/cardinality)
+        if hashes && left > 0 {
+            node.1 *= estimate_selectivity_raw(&vec![REDUCE_SELECTIVITY_FACTOR_EQUALITY; left], node.1, 0);
+        }
         river_nodes.push((node.0, node.1, placed));
     }
     // ---- generateEquiJoin, converted with its quirks ----
@@ -3368,6 +3443,13 @@ fn index_pages(cardinality: f64) -> f64 {
 /// `prior` conjuncts accumulate - index matches count as priors, so a
 /// filter beside a match starts deeper in the backoff.
 fn estimate_selectivity(factors: &[f64], cardinality: f64, prior_conjuncts: usize) -> f64 {
+    estimate_selectivity_raw(factors, cardinality, prior_conjuncts).min(1.0)
+}
+
+/// Optimizer::estimateSelectivity as it is: over a source of fewer than
+/// one row the floor of 1/cardinality lifts the result above 1, so a
+/// filtered river below one row comes out at one.
+fn estimate_selectivity_raw(factors: &[f64], cardinality: f64, prior_conjuncts: usize) -> f64 {
     if factors.is_empty() {
         return 1.0;
     }
@@ -3389,7 +3471,7 @@ fn estimate_selectivity(factors: &[f64], cardinality: f64, prior_conjuncts: usiz
         selectivity *= x;
         prior += 1;
     }
-    selectivity.min(1.0)
+    selectivity
 }
 
 /// The engine's FILTER-selectivity estimate for one stream of a join -

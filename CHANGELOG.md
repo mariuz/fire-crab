@@ -89,6 +89,33 @@ a table's unfinished writers, and an index expression that fails names itself. T
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
 
+## 2026-12-24 — ONs of several equalities in costed joins (`crates/opt`)
+
+- A join whose ON holds SEVERAL equalities now reaches the costed
+  search; it had been declined since the search was converted (with it
+  lifted, 31 of chain3's 78 such joins were planned wrong).
+- The cause was not the multi-key hash, which generateEquiJoin already
+  builds, but two filters the engine applies and fcopt did not:
+  - every computable conjunct naming a stream that its index does not
+    match is a filter on the stream's selectivity
+    (Retrieval::getInversion, applyFilters) - with an index match or a
+    WHERE match all of them, with none only the stream's own;
+  - a river holding a hash join closes with a filter of the conjuncts no
+    retrieval took - a hashed stream's with the streams before it, which
+    its retrieval runs without (InnerJoin::formRiver,
+    applyLocalBoolean). Its selectivity is estimated afresh, so floored
+    at 1/cardinality: a river under one row comes out at one, and that
+    decides which river generateEquiJoin puts first.
+- The conjuncts are the written ON equalities, a repeated one twice, then
+  the pairs of a class distributeEqualities adds; a pair within one stream
+  is that stream's own filter.
+- Over chain3 and three new corpora of 500 (ONs of one or two equalities,
+  compound indexes, WHERE filters, ORDER BY keys): 743 statements fcopt
+  declined are now planned as the engine plans them and 23 that were
+  wrong are now right; none is newly wrong, and the 14 other corpora are
+  unchanged.
+- The `battery-join-order` gate grows to 966 statements.
+
 ## v0.5.43 — 2026-12-24
 
 A join among tables with compound indexes is planned: an index matched

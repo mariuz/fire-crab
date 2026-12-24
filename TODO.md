@@ -243,8 +243,7 @@ tests that met one:
       index and leaves the stream unrelated), a WHERE match on a join column of a stream with two
       indexed join columns, an ORDER BY navigated by the stream leading the join (since 2026-12-23
       the navigation candidates in the base costs are priced, as the engine prices them: 559 of
-      1500 generated answered, none wrong), a walk on the index the stream's WHERE matches, an ON
-      of several equalities,
+      1500 generated answered, none wrong), a walk on the index the stream's WHERE matches,
       A TWO-table inner join with a WHERE tries the costed search first and keeps the older band/probe
       path when it declines; the older path ANSWERS WRONG on what reaches it (measured 2026-12-23 over
       400 generated filtered joins: older path alone 275 right, 63 wrong; now 328 right, 37 wrong, 35
@@ -254,7 +253,8 @@ tests that met one:
       a compound index matched deeper with a WHERE comparison taking part (since 2026-12-24 compound
       indexes are priced - the leading segment, deeper through join equalities, the all-streams-active
       relationships, WHERE comparisons on their columns: 744 more answered over chain3 and 1000
-      generated, none wrong), an ON of several equalities (the multi-key hash: lifted, 17 wrong of 57),
+      generated, none wrong; since 2026-12-24 also ONs of several equalities - the unmatched
+      conjuncts as filters, the river's closing filter: 743 more answered, none wrong),
       views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
