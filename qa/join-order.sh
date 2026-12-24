@@ -162,6 +162,14 @@
 # is priced in full first-rows mode, its loops at one row each, and may loop
 # where the first would hash (InnerJoin::estimateCost, formRiver).
 #
+# Then the EXPLAINED plans, fcwire serving a copy of the database: each
+# tree it prints must be the engine's - Nested Loop Join over each stream's
+# Full Scan or its Bitmap of the join index (Unique Scan, full or partial
+# match), a Filter wherever a conjunct reaches a stream, Hash Join (keys:
+# N, total key length: K) over its leader and a Record Buffer of each other
+# input, nested where formRiver or generateEquiJoin nest them - and it may
+# print no fewer than the floor. A WHERE or a sort is not laid out yet.
+#
 #   qa/join-order.sh
 #
 # Builds its own scratch database.
@@ -2019,4 +2027,43 @@ while IFS= read -r q; do
     fi
 done < "$T/q.txt"
 echo "OK   $ok of $n join orders as the engine plans them"
-[ "$bad" = 0 ]
+
+# THE EXPLAINED PLANS: fcwire serves a copy of the database, and each
+# statement's explained tree (isql's SET EXPLAIN, each statement echoed
+# ahead of its own) must be the engine's wherever fcwire prints one; the
+# ones it prints may not fall below XFLOOR.
+XFLOOR=224
+FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
+XPORT="${FC_XPORT:-4641}"
+cp "$DB" "$T/x.fdb"
+"$FCWIRE" serve "127.0.0.1:$XPORT" "$U" "$P" >"$T/serve.log" 2>&1 & srv=$!
+trap 'kill $srv 2>/dev/null; rm -rf "$T"' EXIT
+for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$XPORT") 2>/dev/null && break; sleep 0.05; done
+kill -0 $srv 2>/dev/null || { echo "FAIL fcwire is not running - port $XPORT already in use?"; exit 1; }
+explained() { # <database> <out>: one line per statement, its tree joined by |
+    { echo "SET EXPLAIN ON; SET PLANONLY ON; SET ECHO ON;"; sed 's/$/;/' "$T/q.txt"; } |
+        "$ISQL" -q -user "$U" -pas "$P" "$1" 2>&1 |
+        awk '/;$/ && tolower($0) ~ /^select / { if (n++) print r; r = ""; next }
+             n && NF { r = r "|" $0 } END { if (n) print r }' > "$2"
+}
+explained "$DB" "$T/xe.txt"
+explained "127.0.0.1/$XPORT:$T/x.fdb" "$T/xf.txt"
+[ "$(wc -l < "$T/xe.txt")" = "$n" ] && [ "$(wc -l < "$T/xf.txt")" = "$n" ] ||
+    { echo "FAIL explained: $(wc -l < "$T/xe.txt") and $(wc -l < "$T/xf.txt") answers for $n statements"; exit 1; }
+xok=0; xbad=0; i=0
+while IFS= read -r q; do
+    i=$((i + 1))
+    want=$(sed -n "${i}p" "$T/xe.txt"); got=$(sed -n "${i}p" "$T/xf.txt")
+    case "$got" in *"Select Expression"*) ;; *) continue ;; esac
+    if [ "$got" = "$want" ]; then
+        xok=$((xok + 1))
+    else
+        xbad=$((xbad + 1))
+        echo "DIFF explained $q"
+        echo "     engine: $want"
+        echo "     fcwire: $got"
+    fi
+done < "$T/q.txt"
+echo "OK   $xok of $n explained as the engine explains them ($xbad otherwise, floor $XFLOOR)"
+[ "$xok" -ge "$XFLOOR" ] || echo "FAIL explained: $xok below the floor $XFLOOR"
+[ "$bad" = 0 ] && [ "$xbad" = 0 ] && [ "$xok" -ge "$XFLOOR" ]

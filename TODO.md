@@ -263,7 +263,7 @@ tests that met one:
       generated, 354 more, none wrong; since 2026-12-24 first-rows rivers after a pending sort -
       all 318 generated FIRST n joins),
       views among the streams, outer joins in
-      longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;
+      longer chains, FULL joins; explained plans of joins with a WHERE or a sort, and of sorted GROUP BYs; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
 - [ ] THE OPTIMIZER'S DIFFERENCES the plan line shows (each a `differs` cell of the same gate): no index
       for `IS NULL`, an `IN` list, `STARTING WITH` / `LIKE 'x%'`, a column qualified by its alias; never two
@@ -466,7 +466,10 @@ tests that met one:
 - [ ] Service properties not converted: the SQL dialect, deny-new-attachments / -transactions, replica mode;
       `MON$PAGE_BUFFERS` where the header says 0.
 - [ ] The explained plan (`isc_info_sql_explain_plan`): answered for one table, aggregates and the joins
-      above; not yet for nested HASH rivers (`Hash Join` over a `Nested Loop Join`) or three-way chains with a HASH.
+      above; since 2026-12-24 for costed joins of any shape - nested HASH rivers, three-way chains with a
+      HASH - with no WHERE and no sort (1,234 of 8,618 generated statements, none wrong). Not yet: a
+      WHERE's filters and indexes (`Bitmap And`, bounds) in a join, a Sort's record above one, a buffered
+      river of several streams.
 
 ### The upstream suite in GitHub Actions (2026-12-16: `upstream.yml` runs - weekly, on request and for every
 ### tagged version; baseline `qa/upstream-passing.txt`. First run on a runner: 927 of 2893 (32.0%), 4 slices,

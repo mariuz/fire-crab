@@ -67132,6 +67132,178 @@ fn join_hash_explained(
     Some(format!("\n{}", lines.join("\n")))
 }
 
+/// THE EXPLAINED PLAN of a costed join from opt's skeleton
+/// ([fire_crab_opt::XNode]): `Nested Loop Join (inner)` over its inputs,
+/// `Filter` where applyBoolean puts one, each stream a `Table .. Full
+/// Scan` or `Table .. Access By ID` over a `Bitmap` of its join index
+/// (`Unique Scan`, `Range Scan (full match)`, `Range Scan (partial match:
+/// k/n)`), and `Hash Join (inner) (keys: N, total key length: K)` over its
+/// leader and a `Record Buffer (record length: R)` of each other input -
+/// K the leader's key lengths summed, R laid out as [join_hash_explained]
+/// lays out one stream's buffer. A buffered input of more than one stream,
+/// a text key or a stream whose referenced fields cannot be told answers
+/// None.
+fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode, aggregate: bool) -> Option<String> {
+    use fire_crab_opt::XNode;
+    let from_up = mask_literals(&from.to_ascii_uppercase());
+    let all = mask_literals(&sql.to_ascii_uppercase());
+    if all.contains('"') {
+        return None;
+    }
+    let (proj, ..) = split_query(sql)?;
+    let p = proj.trim().to_ascii_uppercase();
+    let toks: Vec<&str> = all
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let from_toks: Vec<&str> = from_up
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let field = |tab: &str, name: &str| -> Option<(u8, u32)> {
+        let meta = db.relation_meta(tab)?;
+        let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+        let c = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+        let d = descs.get(c.field_id as usize)?;
+        Some((d.dtype, d.length as u32))
+    };
+    let align = |dtype: u8| -> u32 {
+        match dtype {
+            3 | 8 => 2,
+            6 | 7 | 21 => 1,
+            9 | 10 | 11 | 14 | 15 | 16 | 17 | 18 | 20 | 25 | 26 | 27 | 28 => 4,
+            12 | 13 | 19 | 22 | 23 | 24 => 8,
+            _ => 0,
+        }
+    };
+    // a buffered stream's record: its referenced fields, as
+    // join_hash_explained lays them out
+    let buffer_len = |table: &str, qual: &str| -> Option<u32> {
+        let meta = db.relation_meta(table)?;
+        if meta.id < 128 || !computed_sources(db, table).is_empty() {
+            return None;
+        }
+        let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+        let star = p == "*" || p.split(',').any(|x| x.trim() == format!("{qual}.*"));
+        let mut fids: Vec<usize> = Vec::new();
+        for c in meta.columns.iter() {
+            let name = c.name.to_ascii_uppercase();
+            let decl_uses = from_toks.iter().filter(|w| **w == name).count();
+            if toks.iter().filter(|w| **w == name).count() > decl_uses {
+                return None;
+            }
+            if star || toks.iter().any(|w| w.split_once('.').is_some_and(|(q, n)| q == qual && n == name)) {
+                fids.push(c.field_id as usize);
+            }
+        }
+        fids.sort_unstable();
+        fids.dedup();
+        let count = fids.len() as u32 + 3;
+        let mut len = ((count + 32) & !31) >> 3;
+        for f in &fids {
+            let d = descs.get(*f)?;
+            if d.dtype >= 3 {
+                let a = align(d.dtype).max(1);
+                len = len.div_ceil(a) * a;
+            }
+            len += d.length as u32;
+        }
+        Some(len.div_ceil(8) * 8 + 16 + 1)
+    };
+    let table_of = |table: &str, alias: &Option<String>| match alias {
+        Some(a) => format!("Table \"PUBLIC\".\"{table}\" as \"{a}\""),
+        None => format!("Table \"PUBLIC\".\"{table}\""),
+    };
+    fn go(
+        x: &XNode,
+        depth: usize,
+        lines: &mut Vec<String>,
+        buffer_len: &dyn Fn(&str, &str) -> Option<u32>,
+        field: &dyn Fn(&str, &str) -> Option<(u8, u32)>,
+        table_of: &dyn Fn(&str, &Option<String>) -> String,
+    ) -> Option<()> {
+        let push = |lines: &mut Vec<String>, d: usize, t: String| lines.push(format!("{}-> {}", "    ".repeat(d), t));
+        match x {
+            XNode::Filter(inner) => {
+                push(lines, depth, "Filter".into());
+                go(inner, depth + 1, lines, buffer_len, field, table_of)?;
+            }
+            XNode::Loop(parts) => {
+                push(lines, depth, "Nested Loop Join (inner)".into());
+                for part in parts {
+                    go(part, depth + 1, lines, buffer_len, field, table_of)?;
+                }
+            }
+            XNode::Stream { table, alias, scans } => match scans.as_slice() {
+                [] => push(lines, depth, format!("{} Full Scan", table_of(table, alias))),
+                [sc] => {
+                    if sc.depth == 0 || sc.depth > sc.segments {
+                        return None;
+                    }
+                    let kind = if sc.depth < sc.segments {
+                        format!("Range Scan (partial match: {}/{})", sc.depth, sc.segments)
+                    } else if sc.unique {
+                        "Unique Scan".to_string()
+                    } else {
+                        "Range Scan (full match)".to_string()
+                    };
+                    push(lines, depth, format!("{} Access By ID", table_of(table, alias)));
+                    push(lines, depth + 1, "Bitmap".into());
+                    push(lines, depth + 2, format!("Index \"PUBLIC\".\"{}\" {kind}", sc.index));
+                }
+                _ => return None,
+            },
+            XNode::Hash { parts, keys } => {
+                let mut klen = 0u32;
+                for (tab, col) in keys {
+                    let (dt, len) = field(tab, col)?;
+                    klen += match dt {
+                        8 | 9 | 11 | 12 | 14 | 19 | 21 | 24 => len,
+                        15 => 4,
+                        16 => 8,
+                        _ => return None,
+                    };
+                }
+                if keys.is_empty() {
+                    return None;
+                }
+                push(lines, depth, format!("Hash Join (inner) (keys: {}, total key length: {klen})", keys.len()));
+                let (lead, rest) = parts.split_first()?;
+                go(lead, depth + 1, lines, buffer_len, field, table_of)?;
+                for part in rest {
+                    // one stream, filtered or not
+                    let s = match part {
+                        XNode::Filter(inner) => inner.as_ref(),
+                        other => other,
+                    };
+                    let XNode::Stream { table, alias, .. } = s else { return None };
+                    let qual = alias.clone().unwrap_or_else(|| table.clone());
+                    push(lines, depth + 1, format!("Record Buffer (record length: {})", buffer_len(table, &qual)?));
+                    go(part, depth + 2, lines, buffer_len, field, table_of)?;
+                }
+            }
+        }
+        Some(())
+    }
+    let mut lines: Vec<String> = vec!["Select Expression".into()];
+    let mut depth = 1usize;
+    // FIRST n: a FirstRowsStream over the rest; SKIP is not laid out
+    let head = all.trim_start().strip_prefix("SELECT")?.trim_start();
+    if find_word(&all, "SKIP", 0).is_some() || find_word(&all, "ROWS", 0).is_some() || find_word(&all, "FETCH", 0).is_some() {
+        return None;
+    }
+    if head.starts_with("FIRST ") {
+        lines.push(format!("{}-> First N Records", "    ".repeat(depth)));
+        depth += 1;
+    }
+    if aggregate {
+        lines.push(format!("{}-> Aggregate", "    ".repeat(depth)));
+        depth += 1;
+    }
+    go(x, depth, &mut lines, &buffer_len, &field, &table_of)?;
+    Some(format!("\n{}", lines.join("\n")))
+}
+
 fn join_explained(
     db: &Database,
     from: &str,
@@ -67141,6 +67313,11 @@ fn join_explained(
     grouped: bool,
 ) -> Option<String> {
     use fire_crab_opt::{Access, Combine};
+    if let (Some(x), false, false) = (&plan.explain, plan.sorted, grouped) {
+        if let Some(r) = tree_explained(db, from, sql, x, aggregate) {
+            return Some(r);
+        }
+    }
     if plan.combine == Combine::Hash && plan.node.is_none() && !plan.sorted && !grouped {
         return join_hash_explained(db, from, sql, plan, aggregate);
     }

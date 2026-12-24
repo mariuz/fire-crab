@@ -128,6 +128,32 @@ FIRST n joins with a sort pending price every river after the first in
 full first-rows mode, as formRiver leaves them. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
+## 2026-12-24 — explained plans of costed joins (`crates/opt`, `crates/wire`)
+
+- The explained plan (`SET EXPLAIN`, `isc_info_sql_explain_plan`) of a
+  join of three or more streams, and of nested HASH rivers, is answered
+  when the statement has no WHERE and no sort. opt now returns the
+  skeleton of the record sources formRiver and generateEquiJoin build
+  (`Plan::explain`, `XNode`), and the server lays out its byte lengths.
+- `Nested Loop Join (inner)` over each stream's `Full Scan` or its
+  `Bitmap` of the join index - `Unique Scan` for a unique match, `Range
+  Scan (full match)` or `(partial match: k/n)`. A `Filter` sits wherever
+  applyBoolean puts one: over a stream a conjunct reaches from the streams
+  before it, or whose ON makes two of its own columns equal
+  (distributeEqualities' copy between them), over a river after an
+  in-river hash join, and over every hash join between rivers.
+- `Hash Join (inner) (keys: N, total key length: K)` over its leader and a
+  `Record Buffer` of each other input. Inside a river the keys are the
+  conjuncts the hashed stream's join index matched against the streams
+  before it, each written ON its own key even when repeated, at most
+  eight (MAX_EQUI_MATCHES); between rivers, the equivalence classes that
+  span the joined rivers, the largest river leading. `First N Records`
+  heads a FIRST n.
+- Over the 20 generated corpora (8,618 statements), 1,234 explained trees
+  are now the engine's and none differs; the rest - a WHERE, an ORDER BY -
+  are left unanswered as before. The join-order gate compares them too:
+  224 of its 1549 statements, none wrong, with that as its floor.
+
 ## 2026-12-24 — first-rows rivers after a pending sort (`crates/opt`)
 
 - A FIRST n statement with an ORDER BY no index walks is priced as the
