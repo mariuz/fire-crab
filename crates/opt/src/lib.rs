@@ -1571,38 +1571,11 @@ fn plan_chain(
                         .collect()
                 })
                 .collect();
-            let where_up = where_s.map(|w| w.to_ascii_uppercase().replace('"', ""));
-            let joined = |s: usize, col: &str| -> bool {
-                classes.iter().any(|cl| {
-                    cl.iter().any(|(t, c)| *t == s && c.eq_ignore_ascii_case(col)) && cl.iter().any(|(t, _)| *t != s)
-                })
-            };
-            let named = |s: usize, col: &str| -> bool {
-                where_up.as_ref().is_some_and(|w| {
-                    let key = format!("{}.{}", bare[s].to_ascii_uppercase(), col.to_ascii_uppercase());
-                    w.match_indices(&key).any(|(at, _)| {
-                        let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-                        !word(w[..at].chars().next_back()) && !word(w[at + key.len()..].chars().next())
-                    })
-                })
-            };
-            let reachable = |s: usize, col: &str| joined(s, col) || named(s, col);
-            // a later segment counts only behind a match on segment 0 (the
-            // index is a candidate only then, Retrieval::matchBoolean); the
-            // deeper match through join equalities is converted, one that a
-            // WHERE comparison takes part in is not
-            for (s, ixs) in indexes.iter().enumerate() {
-                for ix in ixs.iter().filter(|ix| ix.columns.len() > 1 && reachable(s, &ix.columns[0])) {
-                    if ix.columns[1..].iter().any(|c| reachable(s, c)) && ix.columns.iter().any(|c| named(s, c)) {
-                        return Err("a compound index matched deeper with a WHERE comparison: segment matching unconverted".into());
-                    }
-                }
-            }
             // the WHERE again, now with distributeEqualities' inferences over
             // the classes: a comparison on an indexed column - written or
             // inferred - is that index's match, not a filter
-            let (filters, inv) = match where_s {
-                None => (chain_filters.unwrap_or_default(), vec![Vec::new(); tables.len()]),
+            let (filters, inv, deep) = match where_s {
+                None => (chain_filters.unwrap_or_default(), vec![Vec::new(); tables.len()], vec![Vec::new(); tables.len()]),
                 Some(w) => chain_filter_factors(w, &bare, &indexes, &classes)
                     .ok_or("a WHERE filter carried onto an indexed column: cost-based ordering unconverted")?,
             };
@@ -1705,9 +1678,12 @@ fn plan_chain(
                 }
             }
             let favor_first = FAVOR_FIRST.with(|f| f.get());
-            plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters, &inv, &nav, (favor_first, order_s.is_some()))
+            plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters, &inv, &deep, &nav, (favor_first, order_s.is_some()))
                 .map(|p| Plan { sorted: order_s.is_some(), ..p })
         })();
+        if let (Err(e), true) = (&costed, std::env::var_os("FC_OPT_TRACE").is_some()) {
+            eprintln!("costed search declined: {e}");
+        }
         if !two_stream {
             return costed;
         }
@@ -2215,8 +2191,13 @@ fn chain_filter_factors(
     bare: &[String],
     indexes: &[Vec<IndexInfo>],
     classes: &[Vec<(usize, String)>],
-) -> Option<(Vec<Vec<f64>>, Vec<Vec<(String, char, usize)>>)> {
+) -> Option<FilterFactors> {
     let mut out = vec![Vec::new(); bare.len()];
+    // a conjunct on a column only a LATER segment of a compound index
+    // holds, whose leading segment some match can reach: a match of that
+    // index when the segments before it are matched, a filter otherwise -
+    // the costed search decides per lookup
+    let mut deep: Vec<Vec<(String, char, usize, f64)>> = vec![Vec::new(); bare.len()];
     // a WRITTEN conjunct on an indexed column, outside every equality
     // class: an index match for that stream's inversion - 'e' equality,
     // 'l' a lower bound, 'u' an upper bound
@@ -2327,13 +2308,6 @@ fn chain_filter_factors(
         for (t, c) in targets.into_iter() {
             let again = seen.iter().any(|(x, y, z)| *x == t && *y == c && *z == tail);
             seen.push((t, c.clone(), tail.clone()));
-            // a COMPOUND index holding the column: NOT YET a match deeper
-            // than its leading segment that a comparison takes part in
-            for ix in indexes[t].iter().filter(|ix| ix.columns.len() > 1 && ix.columns.iter().any(|x| x.eq_ignore_ascii_case(&c))) {
-                if reach(t, &ix.columns[0]) && ix.columns[1..].iter().any(|x| reach(t, x)) {
-                    return None;
-                }
-            }
             // a column that leads an index is an inversion candidate, not a
             // filter; one only a later segment holds - nothing reaching the
             // segments before it - is matched there, but the index is no
@@ -2360,6 +2334,26 @@ fn chain_filter_factors(
                 }
                 continue;
             }
+            let deeper = indexes[t].iter().any(|ix| {
+                !ix.descending && ix.columns.len() > 1 && reach(t, &ix.columns[0])
+                    && ix.columns[1..].iter().any(|x| x.eq_ignore_ascii_case(&c))
+            });
+            if deeper {
+                let kind = if tail.starts_with("= ") {
+                    'e'
+                } else if tail.starts_with('>') {
+                    'l'
+                } else if tail.starts_with('<') {
+                    'u'
+                } else {
+                    return None;
+                };
+                match deep[t].iter_mut().rev().find(|e| again && e.0 == c && e.1 == kind) {
+                    Some(e) => e.2 += copies,
+                    None => deep[t].push((c.clone(), kind, copies, factor)),
+                }
+                continue;
+            }
             for _ in 0..copies {
                 out[t].push(factor);
             }
@@ -2378,8 +2372,13 @@ fn chain_filter_factors(
             return None;
         }
     }
-    Some((out, inv))
+    Some((out, inv, deep))
 }
+
+/// chain_filter_factors' answer: the filter factors per stream, the
+/// inversion matches on a leading column, and the conjuncts on a later
+/// segment of a compound index.
+type FilterFactors = (Vec<Vec<f64>>, Vec<Vec<(String, char, usize)>>, Vec<Vec<(String, char, usize, f64)>>);
 
 fn plan_chain_costed(
     file: &fire_crab_ods::Image,
@@ -2392,6 +2391,7 @@ fn plan_chain_costed(
     qual_of: &dyn Fn(&str) -> Option<usize>,
     filters: &[Vec<f64>],
     inv: &[Vec<(String, char, usize)>],
+    deep: &[Vec<(String, char, usize, f64)>],
     nav: &[Option<IndexInfo>],
     (favor_first, ordered): (bool, bool),
 ) -> Result<Plan, String> {
@@ -2420,29 +2420,25 @@ fn plan_chain_costed(
         // the stream is hashed)
         left: usize,
     }
-    // an index's segment selectivity, or - with no statistics (built on an
-    // empty table) - the engine's guess (Retrieval::getInversionCandidates):
-    // a tenth, and for a unique equal match min(1/cardinality, a tenth)
     let mut stat_of: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     for ix in indexes.iter().flatten() {
         stat_of.insert(ix.name.clone(), index_selectivity(file, page_size, &ix.name)?);
     }
-    let seg_sel = |s: usize, ix: &IndexInfo, equal: bool| -> f64 {
-        let v = stat_of[&ix.name];
-        if v > 0.0 {
-            v
-        } else if equal && ix.unique {
-            (1.0 / card[s]).min(DEFAULT_SELECTIVITY)
-        } else {
-            DEFAULT_SELECTIVITY
-        }
-    };
     let inv_of: Vec<Option<(IndexInfo, char, usize)>> = inv
         .iter()
         .enumerate()
         .map(|(s, list)| {
             let (c, _, _) = list.first()?;
-            let ix = indexes[s].iter().filter(|x| x.matches(c) && !x.descending).min_by_key(|x| x.id)?.clone();
+            // the index led by the column: the oldest, unless another's
+            // segments take more of the WHERE (a compound one matched deeper)
+            let depth_of = |x: &IndexInfo| x.columns.iter().take_while(|col| {
+                inv[s].iter().map(|e| &e.0).chain(deep[s].iter().map(|e| &e.0)).any(|w| w.eq_ignore_ascii_case(col))
+            }).count();
+            let ix = indexes[s]
+                .iter()
+                .filter(|x| x.matches(c) && !x.descending)
+                .min_by_key(|x| (std::cmp::Reverse(depth_of(x)), x.id))?
+                .clone();
             let kind = if list.iter().any(|(_, k, _)| *k == 'e') {
                 'e'
             } else if list.len() == 2 {
@@ -2519,6 +2515,113 @@ fn plan_chain_costed(
         }
         (local, cross)
     };
+    // the WHERE's comparisons of a stream's column, as (equal, lower,
+    // upper) copies: the inversion matches on a leading column and the
+    // conjuncts on a later segment of a compound index
+    let where_on = |s: usize, col: &str| -> (usize, usize, usize) {
+        let mut k = (0usize, 0usize, 0usize);
+        let entries = inv[s].iter().map(|(c, x, n)| (c, *x, *n)).chain(deep[s].iter().map(|(c, x, n, _)| (c, *x, *n)));
+        for (c, x, n) in entries {
+            if c.eq_ignore_ascii_case(col) {
+                match x {
+                    'e' => k.0 += n,
+                    'l' => k.1 += n,
+                    _ => k.2 += n,
+                }
+            }
+        }
+        k
+    };
+    // an index's match with `active` in play
+    // (Retrieval::getInversionCandidates): its segments in key order. A
+    // segment whose column is in a class with an active stream - an
+    // equality per active member, the written ON and the copies
+    // distributeEqualities adds - or that a WHERE equality names is a
+    // perfect one, and the WHERE's other comparisons on it are more of its
+    // matches (an equality wins the scan type); it takes its own
+    // statistic, or with none a tenth of the previous selectivity floored
+    // at min(1/cardinality, a tenth). A segment only bounds reach is the
+    // last: its selectivity moves from the previous one's toward its own
+    // by the REDUCE factor (between 0.0025, less / greater 0.05). Every
+    // segment equal on a unique index is a unique match, at that floor
+    // when it is assumed. None when the leading segment is unmatched.
+    struct Walk {
+        sel: f64,
+        unique: bool,
+        mc: usize,
+        deps: Vec<usize>,
+        depth: usize,
+        // the columns whose WHERE comparisons it takes as matches
+        took: Vec<String>,
+    }
+    let walk = |s: usize, ix: &IndexInfo, active: &[usize]| -> Option<Walk> {
+        if ix.descending {
+            return None;
+        }
+        let min_sel = (1.0 / card[s]).min(DEFAULT_SELECTIVITY);
+        let (mut sel, mut mc, mut deps, mut depth, mut assumed, mut equal) = (1.0f64, 0usize, Vec::new(), 0usize, false, true);
+        let mut took: Vec<String> = Vec::new();
+        for (j, col) in ix.columns.iter().enumerate() {
+            let mut found = false;
+            for (a, b) in &pairs {
+                let other = if a.0 == s && a.1.eq_ignore_ascii_case(col) {
+                    b
+                } else if b.0 == s && b.1.eq_ignore_ascii_case(col) {
+                    a
+                } else {
+                    continue;
+                };
+                if other.0 != s && active.contains(&other.0) {
+                    found = true;
+                    mc += 1;
+                    if !deps.contains(&other.0) {
+                        deps.push(other.0);
+                    }
+                }
+            }
+            let (e, l, u) = where_on(s, col);
+            let v = seg_stat(ix, j);
+            if found || e > 0 {
+                mc += e + l + u;
+                if e + l + u > 0 {
+                    took.push(col.to_ascii_uppercase());
+                }
+                assumed = v <= 0.0;
+                sel = if assumed { (sel * DEFAULT_SELECTIVITY).max(min_sel) } else { v };
+                depth = j + 1;
+                continue;
+            }
+            if l + u > 0 {
+                let factor = if l > 0 && u > 0 { 0.0025 } else { 0.05 };
+                let seg = if v <= 0.0 { (sel * DEFAULT_SELECTIVITY).max(min_sel) } else { v };
+                sel = seg + (sel - seg) * factor;
+                mc += l + u;
+                took.push(col.to_ascii_uppercase());
+                depth = j + 1;
+                equal = false;
+            }
+            break;
+        }
+        if depth == 0 {
+            return None;
+        }
+        let unique = equal && depth == ix.columns.len() && unique_names.contains(&ix.name);
+        if unique && assumed {
+            sel = min_sel;
+        }
+        deps.sort();
+        Some(Walk { sel, unique, mc, deps, depth, took })
+    };
+    // the conjuncts on a later segment no match took: filters
+    let deep_left = |s: usize, took: &[String]| -> Vec<f64> {
+        let mut f = Vec::new();
+        for (c, _, n, factor) in &deep[s] {
+            if !took.iter().any(|t| t.eq_ignore_ascii_case(c)) {
+                f.extend(std::iter::repeat(*factor).take(*n));
+            }
+        }
+        f
+    };
     let cand = |s: usize, active: &[usize]| -> Cand {
         // an index's match with `active` in play
         // (Retrieval::getInversionCandidates): its segments in key order,
@@ -2535,48 +2638,15 @@ fn plan_chain_costed(
             mc: usize,
             deps: Vec<usize>,
             depth: usize,
+            took: Vec<String>,
         }
         let hit_of = |ix: &IndexInfo| -> Option<Hit> {
-            if ix.descending {
+            let w = walk(s, ix, active)?;
+            // a join index: some segment matched through an active stream
+            if w.deps.is_empty() {
                 return None;
             }
-            let min_sel = (1.0 / card[s]).min(DEFAULT_SELECTIVITY);
-            let (mut sel, mut mc, mut deps, mut depth, mut assumed) = (1.0f64, 0usize, Vec::new(), 0usize, false);
-            for (j, col) in ix.columns.iter().enumerate() {
-                let mut found = false;
-                for (a, b) in &pairs {
-                    let other = if a.0 == s && a.1.eq_ignore_ascii_case(col) {
-                        b
-                    } else if b.0 == s && b.1.eq_ignore_ascii_case(col) {
-                        a
-                    } else {
-                        continue;
-                    };
-                    if other.0 != s && active.contains(&other.0) {
-                        found = true;
-                        mc += 1;
-                        if !deps.contains(&other.0) {
-                            deps.push(other.0);
-                        }
-                    }
-                }
-                if !found {
-                    break;
-                }
-                let v = seg_stat(ix, j);
-                assumed = v <= 0.0;
-                sel = if assumed { (sel * DEFAULT_SELECTIVITY).max(min_sel) } else { v };
-                depth = j + 1;
-            }
-            if depth == 0 {
-                return None;
-            }
-            let unique = depth == ix.columns.len() && unique_names.contains(&ix.name);
-            if unique && assumed {
-                sel = min_sel;
-            }
-            deps.sort();
-            Some(Hit { ix: ix.clone(), sel, unique, mc: mc.max(1), deps, depth })
+            Some(Hit { ix: ix.clone(), sel: w.sel, unique: w.unique, mc: w.mc.max(1), deps: w.deps, depth: w.depth, took: w.took })
         };
         // betterInversion: a unique match first, then the one naming more
         // streams (an index used for a relationship beats a filtering one),
@@ -2601,6 +2671,7 @@ fn plan_chain_costed(
                 None => {
                     let (local, cross) = join_left(s, active, None);
                     let mut fs = filters[s].clone();
+                    fs.extend(deep_left(s, &[]));
                     fs.extend(std::iter::repeat(REDUCE_SELECTIVITY_FACTOR_EQUALITY).take(local));
                     let f = estimate_selectivity(&fs, card[s], 0);
                     Cand { index: None, access: None, cost: card[s] * f, sel: f, msel: 1.0, unique: false, deps: Vec::new(), left: cross }
@@ -2610,19 +2681,15 @@ fn plan_chain_costed(
                 // (between 0.0025, less / greater 0.05); the scan costs
                 // DEFAULT_INDEX_COST + selectivity x index pages, then the
                 // filtered record fetches - or the fixed 4 of a unique match
-                Some((ix, kind, matched)) => {
-                    let seg = seg_sel(s, ix, *kind == 'e');
-                    let msel = match kind {
-                        'e' => seg,
-                        'b' => seg + (1.0 - seg) * 0.0025,
-                        _ => seg + (1.0 - seg) * 0.05,
-                    };
-                    let unique = *kind == 'e' && ix.unique;
+                Some((ix, _, _)) => {
+                    let w = walk(s, ix, &[]).expect("a WHERE match on the leading column");
+                    let (msel, unique, matched) = (w.sel, w.unique, w.mc);
                     // with a match, every conjunct naming the stream is a filter
                     let (local, cross) = join_left(s, active, None);
                     let mut fs = filters[s].clone();
+                    fs.extend(deep_left(s, &w.took));
                     fs.extend(std::iter::repeat(REDUCE_SELECTIVITY_FACTOR_EQUALITY).take(local + cross));
-                    let sel = msel * estimate_selectivity(&fs, card[s], *matched);
+                    let sel = msel * estimate_selectivity(&fs, card[s], matched);
                     let cost = if unique {
                         DEFAULT_INDEX_COST + 1.0
                     } else {
@@ -2637,7 +2704,7 @@ fn plan_chain_costed(
             // backed off to a square root, it still lowers the scan's cost
             // and the join index alone is not already down to one record.
             // Its conjuncts are then matches; left out, they are filters.
-            Some(Hit { ix, sel: hit_sel, unique: hit_unique, mc: hit_mc, deps, depth }) => {
+            Some(Hit { ix, sel: hit_sel, unique: hit_unique, mc: hit_mc, deps, depth, took }) => {
                 let pages = index_pages(card[s]);
                 let mut msel = hit_sel;
                 let mut icost = DEFAULT_INDEX_COST + msel * pages;
@@ -2646,18 +2713,13 @@ fn plan_chain_costed(
                 let mut fs = filters[s].clone();
                 fs.extend(std::iter::repeat(REDUCE_SELECTIVITY_FACTOR_EQUALITY).take(local + cross));
                 let mut access = None;
-                if let Some((_, _, matched)) = inv_of[s].as_ref().filter(|(fix, _, _)| fix.name == ix.name) {
-                    // the same index: the WHERE comparisons are more matches
-                    // of its segment, whose scan the join's equality sets
-                    // (matchBoolean: an equality wins the scan type)
-                    mc += matched;
+                let mut took = took;
+                if inv_of[s].as_ref().is_some_and(|(fix, _, _)| fix.name == ix.name) {
+                    // the same index: the walk took the WHERE comparisons
+                    // on its segments as matches
                 } else if let Some((fix, kind, matched)) = &inv_of[s] {
-                    let seg = seg_sel(s, fix, *kind == 'e');
-                    let fsel = match kind {
-                        'e' => seg,
-                        'b' => seg + (1.0 - seg) * 0.0025,
-                        _ => seg + (1.0 - seg) * 0.05,
-                    };
+                    let fw = walk(s, fix, &[]).expect("a WHERE match on the leading column");
+                    let fsel = fw.sel;
                     let fcost = DEFAULT_INDEX_COST + fsel * pages;
                     let total = msel * fsel.sqrt() * card[s] + icost + fcost;
                     let and = !hit_unique
@@ -2665,13 +2727,15 @@ fn plan_chain_costed(
                     if and {
                         msel *= fsel.sqrt();
                         icost += fcost;
-                        mc += matched;
+                        mc += fw.mc;
+                        took.extend(fw.took);
                         access = Some(fix.clone());
                     } else {
                         let f = if *kind == 'e' { 0.001 } else { 0.05 };
                         fs.extend(std::iter::repeat(f).take(*matched));
                     }
                 }
+                fs.extend(deep_left(s, &took));
                 let sel = msel * estimate_selectivity(&fs, card[s], mc);
                 let cost = if hit_unique { DEFAULT_INDEX_COST + 1.0 } else { icost + card[s] * sel };
                 let unique = hit_unique;
@@ -2868,7 +2932,7 @@ fn plan_chain_costed(
                     }
                     let new_cost = cost + pos_cost;
                     if trace {
-                        eprintln!("  start {} pos {} stream {} cost {:.4} hashed {} card {:.4} (c.sel {:.4} c.cost {:.4} current {:.4})", start, path.len(), s, cost + pos_cost, hashed, cardn * current, c.sel, c.cost, current);
+                        eprintln!("  start {} pos {} stream {} cost {:.12} hashed {} card {:.4} (c.sel {:.4} c.cost {:.4} current {:.4})", start, path.len(), s, cost + pos_cost, hashed, cardn * current, c.sel, c.cost, current);
                     }
                     let new_card = cardn * current;
                     path.push((s, hashed));

@@ -103,6 +103,27 @@ Two-table joins with no WHERE take the costed search, and FIRST n follows
 the engine's first-rows mode. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1265 of 2893.
 
+## 2026-12-24 — compound indexes matched deeper with WHERE comparisons (`crates/opt`)
+
+- A compound index whose later segments a WHERE comparison reaches - an
+  equality, or a bound behind the matched segments - is now priced in
+  the costed join search; it had been declined.
+- One segment walk per index and lookup (Retrieval::getInversionCandidates):
+  a segment a join equality with an active stream or a WHERE equality
+  matches is perfect, the WHERE's other comparisons on it more of its
+  matches; a segment only bounds reach is the last, its selectivity moved
+  from the previous one's toward its own by the REDUCE factor (between
+  0.0025, less / greater 0.05). A conjunct on a later segment that no
+  match reaches - the segments before it unmatched with the active
+  streams - stays a filter.
+- The WHERE-matched index led by a column is the one whose segments take
+  more of the WHERE, the oldest among equals.
+- Over chain13-chain17, 245 statements v0.5.45 declined or planned
+  otherwise now come out as the engine plans them. One is newly
+  different: two river orders whose costs tie to the last bit in fcopt,
+  where the engine's own sums break the tie the other way.
+- `qa/join-order.sh`: 74 more statements (1120).
+
 ## 2026-12-24 — two-table joins and FIRST n in the costed search (`crates/opt`)
 
 - A two-table inner join with no WHERE now tries the costed search too;
