@@ -254,7 +254,10 @@ tests that met one:
       indexes are priced - the leading segment, deeper through join equalities, the all-streams-active
       relationships, WHERE comparisons on their columns: 744 more answered over chain3 and 1000
       generated, none wrong; since 2026-12-24 also ONs of several equalities - the unmatched
-      conjuncts as filters, the river's closing filter: 743 more answered, none wrong),
+      conjuncts as filters, the river's closing filter: 743 more answered, none wrong; since
+      2026-12-24 two-table joins with no WHERE and first-rows mode too - 68 more as the engine),
+      a FIRST n two-table join the costed search declines (the older path walks the wrong stream
+      under a filter, or hashes),
       views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.

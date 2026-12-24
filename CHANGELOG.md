@@ -96,6 +96,24 @@ A join whose ON holds several equalities is planned, with the filters the
 engine applies to the conjuncts no index matches. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
+## 2026-12-24 — two-table joins and FIRST n in the costed search (`crates/opt`)
+
+- A two-table inner join with no WHERE now tries the costed search too;
+  the older band/probe path stays for a decline. Over the 2000 generated
+  joins of chain13-chain17, 36 that fcopt planned wrong and 32 it
+  declined now come out as the engine plans them; none is lost.
+- FIRST n puts the engine in first-rows mode (favorFirstRows), which the
+  costed search now follows:
+  - Retrieval::applyNavigation walks a stream that has no filtering of
+    its own without weighing the sort, and prices a filtered stream's
+    walk as reading up to its first matching row
+    (`DEFAULT_INDEX_COST + pages / (selectivity * cardinality)`);
+  - InnerJoin::estimateCost reads every stream as one row when no sort
+    is pending.
+  The lone MIN / MAX a join plans as `FIRST 1 ... ORDER BY` needs it.
+- `qa/join-order.sh`: 80 more statements (1046), 76 two-table joins and
+  four FIRST n.
+
 ## 2026-12-24 — ONs of several equalities in costed joins (`crates/opt`)
 
 - A join whose ON holds SEVERAL equalities now reaches the costed

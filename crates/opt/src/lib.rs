@@ -583,6 +583,9 @@ thread_local! {
     /// each written comparison is N factors on every member under an
     /// aggregate, one without.
     static AGGREGATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// FIRST n in the statement: the optimizer's first-rows mode
+    /// (favorFirstRows), which the costed join search consults.
+    static FAVOR_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Parse a single-table SELECT far enough to plan it, then CHOOSE.
@@ -608,6 +611,7 @@ pub fn plan_query(
     // NAVIGATES on a 6-row table whose bare ORDER BY sorts. A SKIP
     // without FIRST does not set it (probed: SKIP 2 still sorts).
     let favor_first = up["SELECT ".len()..].trim_start().starts_with("FIRST ");
+    FAVOR_FIRST.with(|f| f.set(favor_first));
     {
         let list = &up["SELECT ".len()..find_kw(&up, "FROM").unwrap_or(up.len())];
         let agg = ["COUNT(", "SUM(", "MIN(", "MAX(", "AVG(", "LIST("].iter().any(|f| list.contains(f))
@@ -1425,11 +1429,13 @@ fn plan_chain(
         None => Some(vec![Vec::new(); tables.len()]),
         Some(w) => chain_filter_factors(w, &bare, &indexes, &[]).map(|x| x.0),
     };
-    // a TWO-stream inner join with a WHERE tries the costed search too, and
-    // keeps the older path when the search declines (measured 2026-12-23
-    // over 400 generated filtered joins: the older path alone 275 right,
-    // 63 wrong; this way 328 right, 37 wrong, none of the 275 lost)
-    let two_filtered = tables.len() == 2 && where_s.is_some();
+    // a TWO-stream inner join tries the costed search too, and keeps the
+    // older path when the search declines (measured 2026-12-23 over 400
+    // generated filtered joins: the older path alone 275 right, 63 wrong;
+    // this way 328 right, 37 wrong, none of the 275 lost; since 2026-12-24
+    // also without a WHERE: over 2000 generated chain13-chain17 joins 36
+    // wrong plans and 32 declined ones now as the engine, none lost)
+    let two_stream = tables.len() == 2;
     // an ORDER BY of plain column keys: the costed search prices the
     // navigation candidates an index gives them (see `nav` below), and
     // the plan is the unsorted one under a SORT unless a walk leads
@@ -1450,7 +1456,7 @@ fn plan_chain(
                 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
         })
     });
-    let costed_chain = (tables.len() > 2 || two_filtered)
+    let costed_chain = (tables.len() > 2 || two_stream)
         && chain_filters.is_some()
         && order_simple
         && ons.len() + 1 == tables.len();
@@ -1698,10 +1704,11 @@ fn plan_chain(
                     }
                 }
             }
-            plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters, &inv, &nav)
+            let favor_first = FAVOR_FIRST.with(|f| f.get());
+            plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters, &inv, &nav, (favor_first, order_s.is_some()))
                 .map(|p| Plan { sorted: order_s.is_some(), ..p })
         })();
-        if !two_filtered {
+        if !two_stream {
             return costed;
         }
         if let Ok(p) = costed {
@@ -2386,6 +2393,7 @@ fn plan_chain_costed(
     filters: &[Vec<f64>],
     inv: &[Vec<(String, char, usize)>],
     nav: &[Option<IndexInfo>],
+    (favor_first, ordered): (bool, bool),
 ) -> Result<Plan, String> {
     const MINIMUM_CARDINALITY: f64 = 1.0;
     const REDUCE_SELECTIVITY_FACTOR_EQUALITY: f64 = 0.001;
@@ -2759,19 +2767,27 @@ fn plan_chain_costed(
     // Retrieval::applyNavigation over a stream's own retrieval when the
     // sort reaches it: the walk is taken - its cost added - unless the
     // external sort is cheaper; a table that looks empty, with no index
-    // of its own in use, always walks
+    // of its own in use, always walks. In first-rows mode (FIRST n) a
+    // stream with no filtering of its own walks too, and the walk is
+    // priced as reading up to the first matching row: a fraction
+    // 1/(selectivity*cardinality) of the index
     let navigate = |s: usize, mut c: Cand| -> (Cand, bool) {
         if nav[s].is_none() {
             return (c, false);
         }
         let walk = DEFAULT_INDEX_COST + index_pages(card[s]);
-        let avoid_sorting = card[s] <= MINIMUM_CARDINALITY && c.index.is_none() && c.access.is_none();
+        let avoid_sorting = (card[s] <= MINIMUM_CARDINALITY && c.index.is_none() && c.access.is_none())
+            || (favor_first && c.sel >= 1.0);
         let (navigated, nav_cost) = if avoid_sorting {
             (true, walk)
         } else {
             let rows = card[s] * c.sel;
             let sort_cost = if rows > 0.0 { rows * MEMCOPY * 2.0 + rows * rows.log2() * 0.1 } else { 0.0 };
-            let nav_cost = walk + card[s] * c.msel;
+            let nav_cost = if favor_first {
+                DEFAULT_INDEX_COST + index_pages(card[s]) * (1.0 / c.sel) / card[s]
+            } else {
+                walk + card[s] * c.msel
+            };
             (!(sort_cost < nav_cost), nav_cost)
         };
         if navigated && !c.unique {
@@ -2830,7 +2846,11 @@ fn plan_chain_costed(
                     let loop_cost = c.cost * cardn;
                     let mut pos_cost = loop_cost;
                     let mut current = card[s] * c.sel;
-                    if c.unique && current > MINIMUM_CARDINALITY {
+                    // InnerJoin::estimateCost: first-rows mode with no sort
+                    // pending looks at a single row, as a unique retrieval
+                    // does (a navigated lead declines below)
+                    let first_rows = favor_first && !ordered;
+                    if (c.unique || first_rows) && current > MINIMUM_CARDINALITY {
                         current = MINIMUM_CARDINALITY;
                     }
                     // a table that looks empty is not hashed - unless its
