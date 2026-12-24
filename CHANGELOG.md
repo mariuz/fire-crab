@@ -113,6 +113,21 @@ A compound index whose later segments a WHERE comparison reaches is priced
 in costed joins. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
+## 2026-12-24 — a join led by a navigated stream (`crates/opt`)
+
+- A join whose best order starts with a stream walking its ORDER BY index
+  now takes the costed search's plan; it had been declined.
+- When the search's first river holds every stream, formRiver hands it
+  the sort: the lead is read `ORDER <index>` (with the WHERE's own index
+  beside it as `INDEX (...)`) and no SORT is left above the join. With
+  the sort used, a hash join no longer swaps its sides so that the
+  smaller is hashed, and first-rows mode hashes nothing onto the walk; a
+  navigated lead also counts as no sort pending in first-rows pricing.
+- Over the 18 generated sets nothing is declined any more; none is newly
+  wrong. Over 318 FIRST n joins, 18 more come out as the engine plans
+  them (among them the two-table one TODO listed), none newly wrong.
+- `qa/join-order.sh`: 25 more statements (1304).
+
 ## v0.5.49 — 2026-12-24
 
 A join sorted by an index its stream's WHERE also matches is planned in

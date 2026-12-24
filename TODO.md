@@ -259,8 +259,10 @@ tests that met one:
       2026-12-24 compound indexes matched deeper with WHERE comparisons - 245 more; since 2026-12-24
       several comparisons on one indexed column - 187 more; since 2026-12-24 a WHERE match beside
       two indexed join columns - about 160 more; since 2026-12-24 a walk on the index the
-      stream's WHERE matches - 86 more, none wrong),
-      a FIRST n two-table join led by a navigated stream (the older path walks the wrong one),
+      stream's WHERE matches - 86 more, none wrong; since 2026-12-24 a join led by a navigated
+      stream - every declined statement of the 18 generated sets answered, none newly wrong),
+      first-rows mode with a SORT pending, where fcopt hashes a stream the engine joins by index (5 of
+      318 generated FIRST n joins),
       views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.

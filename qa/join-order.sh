@@ -132,6 +132,13 @@
 # walk taken adds a leaf page per record; a table that looks empty walks
 # at its full scan cost (Retrieval::getInversion, applyNavigation).
 #
+# The last 25 are led by a NAVIGATED stream: the search's first river, when
+# it holds every stream, walks its lead's index (formRiver hands the sort
+# to the first river only then) - `ORDER <nav>`, with the WHERE's own
+# index beside it as `INDEX (...)` - and no SORT is left above the join;
+# with the sort used, formRiver no longer swaps the sides of a hash so the
+# smaller is hashed.
+#
 #   qa/join-order.sh
 #
 # Builds its own scratch database.
@@ -1696,6 +1703,31 @@ select a0.id from c5d a0 join c2000c a1 on a1.v = a0.id and a1.id = a0.id join c
 select a2.id from c1c a0 join c5x a1 on a1.v = a0.id join c5q a2 on a2.id = a1.v where a0.id = 3 order by a2.id
 select a1.id from c5q a0 join c20r a1 on a1.id = a0.id where a0.v = 3 and a1.v = 3 order by a1.v
 select a2.id from c2000x a0 join c5q a1 on a1.id = a0.id and a1.id = a0.v join c200r a2 on a2.v = a0.v join c20r a3 on a3.id = a0.v and a3.id = a0.id where a0.id = 3 and a2.w between 2 and 5 order by a2.v
+select a1.id from c2000c a0 join c2000r a1 on a1.id = a0.id order by a1.v
+select a1.id from c2000r a0 join c1c a1 on a1.id = a0.v join c200d a2 on a2.id = a1.v where a1.v = 3 order by a1.id
+select a1.id from c1q a0 join c200c a1 on a1.id = a0.id join c200r a2 on a2.v = a0.id where a0.id between 2 and 5 and a1.w between 2 and 5 order by a1.id
+select a2.id from c5c a0 join c1d a1 on a1.id = a0.id join c2000q a2 on a2.id = a1.id where a2.id < 4 order by a2.id
+select a0.id from c2000r a0 join c20c a1 on a1.id = a0.id order by a0.v
+select a1.id from c5c a0 join c2000c a1 on a1.v = a0.id where a1.id between 2 and 5 and a0.v = 0 order by a1.id
+select a0.id from c20c a0 join c200c a1 on a1.id = a0.id join c200r a2 on a2.v = a1.v join c1c a3 on a3.id = a0.id where a0.id < 4 order by a0.id
+select a2.id from c20q a0 join c5q a1 on a1.id = a0.v join c5q a2 on a2.id = a0.id where a2.id = 0 order by a2.id
+select a2.id from c20d a0 join c20x a1 on a1.id = a0.id join c1r a2 on a2.id = a0.id order by a2.v
+select a0.id from c1d a0 join c20r a1 on a1.id = a0.v join c20c a2 on a2.id = a1.v where a2.id = 0 order by a0.id
+select a1.id from c5q a0 join c1q a1 on a1.id = a0.id where a1.id < 4 order by a1.id
+select a2.id from c20c a0 join c1c a1 on a1.id = a0.id join c20q a2 on a2.id = a1.id where a2.w < 4 order by a2.id
+select a2.id from c200c a0 join c20q a1 on a1.id = a0.id join c20q a2 on a2.id = a0.id order by a2.id
+select a0.id from c1r a0 join c200c a1 on a1.v = a0.id join c5r a2 on a2.id = a1.v order by a0.v
+select a2.id from c20r a0 join c5x a1 on a1.id = a0.id join c200r a2 on a2.v = a0.v order by a2.v
+select a2.id from c20d a0 join c20q a1 on a1.v = a0.id join c1r a2 on a2.id = a1.id and a2.id = a1.v order by a2.v
+select a0.id from c20q a0 join c2000r a1 on a1.id = a0.id and a1.v = a0.v join c1q a2 on a2.id = a0.id and a2.v = a0.v order by a0.id
+select a1.id from c200d a0 join c2000r a1 on a1.id = a0.id and a1.v = a0.v join c20d a2 on a2.id = a1.id order by a1.id
+select a2.id from c2000c a0 join c200r a1 on a1.v = a0.id join c20c a2 on a2.id = a0.id order by a2.id
+select a3.id from c2000q a0 join c5c a1 on a1.v = a0.id join c20r a2 on a2.id = a0.v and a2.id = a0.id join c2000r a3 on a3.id = a1.id where a0.id > 2 order by a3.v
+select a1.id from c20r a0 join c20q a1 on a1.v = a0.v order by a1.id
+select a0.id from t1u a0 join t200u a1 on a1.id = a0.id join t0n a2 on a2.id = a0.id where a1.v > 2 order by a2.id asc
+select a0.id from t0n a0 join t200v a1 on a1.id = a0.v join t20u a2 on a2.id = a1.v join t5n a3 on a3.id = a1.id order by a1.v asc
+select a0.id from t5u a0 join t0n a1 on a1.v = a0.id join t2000x a2 on a2.id = a1.v where a0.v between 2 and 5 and a1.v between 2 and 5 order by a1.id asc
+select a0.id from t0v a0 join t20u a1 on a1.id = a0.v join t5v a2 on a2.v = a1.id order by a1.id asc
 EOF
 
 # the engine's plans, one PREPARE each, in one session

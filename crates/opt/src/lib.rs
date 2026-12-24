@@ -1668,7 +1668,7 @@ fn plan_chain(
             }
             let favor_first = FAVOR_FIRST.with(|f| f.get());
             plan_chain_costed(file, page_size, &tables, &names, &classes, &indexes, &ons, &qual_of, &filters, &inv, &deep, &nav, (favor_first, order_s.is_some()))
-                .map(|p| Plan { sorted: order_s.is_some(), ..p })
+                .map(|p| Plan { sorted: order_s.is_some() && p.sorted, ..p })
         })();
         if let (Err(e), true) = (&costed, std::env::var_os("FC_OPT_TRACE").is_some()) {
             eprintln!("costed search declined: {e}");
@@ -2825,6 +2825,7 @@ fn plan_chain_costed(
     // priced as reading up to the first matching row: a fraction
     // 1/(selectivity*cardinality) of the index
     let nav_declined = std::cell::Cell::new(false);
+    let mut sort_utilized = false;
     let navigate = |s: usize, mut c: Cand| -> (Cand, bool) {
         if nav[s].is_none() {
             return (c, false);
@@ -2937,8 +2938,10 @@ fn plan_chain_costed(
                     let mut current = card[s] * c.sel;
                     // InnerJoin::estimateCost: first-rows mode with no sort
                     // pending looks at a single row, as a unique retrieval
-                    // does (a navigated lead declines below)
-                    let first_rows = favor_first && !ordered;
+                    // does
+                    // (a navigated lead counts as no sort pending)
+                    let lead_walks = active.is_empty() && rivers.is_empty() && navigate(s, cand(s, &[])).1;
+                    let first_rows = favor_first && (!ordered || lead_walks);
                     if (c.unique || first_rows) && current > MINIMUM_CARDINALITY {
                         current = MINIMUM_CARDINALITY;
                     }
@@ -3006,8 +3009,11 @@ fn plan_chain_costed(
         if nav_declined.get() {
             return Err("an ORDER BY walk on the index its WHERE matches, beside another index: unconverted".into());
         }
-        if rivers.is_empty() && navigate(best[0].0, cand(best[0].0, &[])).1 {
-            return Err("a join led by a navigated stream: unconverted".into());
+        // the first river led by a navigated stream walks its index when
+        // the river holds every stream (formRiver: the sort reaches the
+        // first river only then), and the join needs no SORT above it
+        if rivers.is_empty() && best.len() == remaining && navigate(best[0].0, cand(best[0].0, &[])).1 {
+            sort_utilized = true;
         }
         for (s, _) in &best {
             used[*s] = true;
@@ -3025,7 +3031,19 @@ fn plan_chain_costed(
         // retrieval runs with them inactive)
         let (mut hashes, mut left) = (false, 0usize);
         for (k, (s, hashed)) in river.iter().enumerate() {
-            if k > 0 && *hashed {
+            let lead = sort_utilized && placed.is_empty() && std::ptr::eq(river, &rivers[0]);
+            if lead {
+                // the walk: ORDER over the navigation index, beside the
+                // retrieval's own index when it is another one
+                let c = base(*s);
+                let nav_ix = nav[*s].as_ref().unwrap().name.clone();
+                let filter: Vec<String> = c.access.iter().map(|a| a.name.clone()).filter(|a| *a != nav_ix).collect();
+                rsbs.push((stream_node(*s, Access::Order { nav: nav_ix, filter }), card[*s] * c.sel));
+                placed.push(*s);
+                continue;
+            }
+            // first-rows mode hashes nothing onto a walk (formRiver)
+            if k > 0 && *hashed && !(favor_first && sort_utilized && std::ptr::eq(river, &rivers[0])) {
                 hashes = true;
                 left += cand(*s, &placed).left;
                 let prior = if rsbs.len() == 1 {
@@ -3039,7 +3057,7 @@ fn plan_chain_costed(
                 let b = base(*s);
                 let acc = b.access.map_or(Access::Natural, |ix| Access::Index(vec![ix.name]));
                 let me = (stream_node(*s, acc), card[*s] * b.sel);
-                let parts = if me.1 > prior.1 && placed.len() == 1 { vec![me.clone(), prior.clone()] } else { vec![prior.clone(), me.clone()] };
+                let parts = if me.1 > prior.1 && placed.len() == 1 && !sort_utilized { vec![me.clone(), prior.clone()] } else { vec![prior.clone(), me.clone()] };
                 rsbs.clear();
                 // HashJoin's cardinality: its inputs' product times the
                 // stream's match selectivity (HashJoin.cpp init)
@@ -3182,10 +3200,10 @@ fn plan_chain_costed(
     };
     Ok(match &node {
         PlanNode::Join(parts) if flat(parts).is_some() => {
-            Plan { streams: flat(parts).unwrap(), combine: Combine::Join, sorted: false, node: None }
+            Plan { streams: flat(parts).unwrap(), combine: Combine::Join, sorted: !sort_utilized, node: None }
         }
         PlanNode::Hash(parts) if flat(parts).is_some() => {
-            Plan { streams: flat(parts).unwrap(), combine: Combine::Hash, sorted: false, node: None }
+            Plan { streams: flat(parts).unwrap(), combine: Combine::Hash, sorted: !sort_utilized, node: None }
         }
         _ => {
             let mut streams = Vec::new();
@@ -3196,7 +3214,7 @@ fn plan_chain_costed(
                 }
             }
             walk(&node, &mut streams);
-            Plan { streams, combine: Combine::Join, sorted: false, node: Some(node) }
+            Plan { streams, combine: Combine::Join, sorted: !sort_utilized, node: Some(node) }
         }
     })
 }
