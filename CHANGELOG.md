@@ -129,6 +129,23 @@ FIRST n joins with a sort pending price every river after the first in
 full first-rows mode, as formRiver leaves them. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
+## 2026-12-24 — explained plans of sorted joins (`crates/opt`, `crates/wire`)
+
+- A join under an ORDER BY no index walk delivers is explained too: `Sort
+  (record length: R, key length: K)` over the join's tree
+  (Optimizer::generateSort). Each key is a NULL flag byte then its value,
+  every piece from a 4-byte boundary, the key length that rounded up to
+  4; the record then holds a flag byte per data field - each stream's
+  referenced fields that are not themselves plain keys - and those
+  fields, rounded up to 8, then per stream its record number and
+  transaction (8 bytes each) and its dbkey-valid byte, rounded up to 4.
+  Laid out where every data field is 4-byte aligned; a FIRST n under a
+  sort (the engine refetches) and a walked lead are not yet.
+- Over the 20 generated corpora about 1,060 more explained trees are the
+  engine's, about 8,100 of 8,618; the one that differs is a statement
+  whose plan line is one of opt's two known misses. The join-order gate
+  explains 1300 of its 1549 statements, its new floor.
+
 ## v0.5.53 — 2026-12-24
 
 Joins with a WHERE or an ORDER BY get the engine's plan line, and joins

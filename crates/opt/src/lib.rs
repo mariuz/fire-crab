@@ -3211,9 +3211,9 @@ fn plan_chain_costed(
         }
     }
     let stream_node = |s: usize, access: Access| PlanNode::Stream(Stream { name: names[s].clone(), access });
-    // ---- the explained skeleton, built beside the nodes: for now with
-    // no sort (a Sort's record is not laid out yet) ----
-    let mut xok = !ordered;
+    // ---- the explained skeleton, built beside the nodes: a sort above
+    // the join is the caller's to lay out; a walked lead is not yet ----
+    let mut xok = !sort_utilized;
     let x_stream = |s: usize, c: &Cand| -> XNode {
         // an alias is the bare quoted name; an unaliased stream the
         // schema-qualified table

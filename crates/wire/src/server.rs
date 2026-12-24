@@ -67150,7 +67150,7 @@ fn join_hash_explained(
 /// lays out one stream's buffer. A buffered input of more than one stream,
 /// a text key or a stream whose referenced fields cannot be told answers
 /// None.
-fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode, aggregate: bool) -> Option<String> {
+fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode, aggregate: bool, sorted: bool) -> Option<String> {
     use fire_crab_opt::XNode;
     let from_up = mask_literals(&from.to_ascii_uppercase());
     let all = mask_literals(&sql.to_ascii_uppercase());
@@ -67326,7 +67326,100 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
         return None;
     }
     if head.starts_with("FIRST ") {
+        // under a sort FIRST refetches (a Refetch node, its fields out of
+        // the record): not laid out here
+        if sorted {
+            return None;
+        }
         lines.push(format!("{}-> First N Records", "    ".repeat(depth)));
+        depth += 1;
+    }
+    // THE SORT over the join (Optimizer::generateSort), measured over the
+    // generated chains: each key a NULL flag byte then its value, every
+    // piece from a 4-byte boundary, the key length that rounded up to 4;
+    // then a flag byte per data field - each stream's referenced fields
+    // that are not themselves plain keys - those fields, aligned by type
+    // (here only 4-byte ones, whose order cannot change the length),
+    // rounded up to 8; then per stream its record number and transaction
+    // (8 bytes each) and its dbkey-valid byte, rounded up to 4
+    if sorted {
+        if aggregate {
+            return None;
+        }
+        fn streams_in(x: &XNode, out: &mut Vec<(String, String)>) {
+            match x {
+                XNode::Filter(i) => streams_in(i, out),
+                XNode::Loop(p) | XNode::Hash { parts: p, .. } => p.iter().for_each(|q| streams_in(q, out)),
+                XNode::Stream { table, alias, .. } => out.push((table.clone(), alias.clone().unwrap_or_else(|| table.clone()))),
+            }
+        }
+        let mut streams = Vec::new();
+        streams_in(x, &mut streams);
+        let order = split_query(sql)?.5?;
+        let order_up = mask_literals(&order.to_ascii_uppercase());
+        let up4 = |n: u32| n.div_ceil(4) * 4;
+        let mut keys: Vec<(String, usize)> = Vec::new();
+        let (mut end, mut first, mut varying) = (0u32, true, 0u32);
+        for item in order_up.split(',') {
+            let words: Vec<&str> = item.split_whitespace().collect();
+            let (col, dir) = match words.as_slice() {
+                [c] => (*c, None),
+                [c, d] => (*c, Some(*d)),
+                _ => return None,
+            };
+            if dir.is_some_and(|d| d != "ASC" && d != "DESC" && d != "ASCENDING" && d != "DESCENDING") {
+                return None;
+            }
+            let (q, c) = col.split_once('.')?;
+            let (table, _) = streams.iter().find(|(_, qq)| qq == q)?;
+            let meta = db.relation_meta(table)?;
+            let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+            let cm = meta.columns.iter().find(|m| m.name.eq_ignore_ascii_case(c))?;
+            let d = descs.get(cm.field_id as usize)?;
+            let text = matches!(d.dtype, 1 | 3) && (d.sub_type as u16) <= 4;
+            if !text && !matches!(d.dtype, 7 | 8 | 9 | 11 | 12 | 14 | 15 | 16 | 19 | 21 | 24) {
+                return None;
+            }
+            if d.dtype == 3 {
+                varying += 1;
+            }
+            let flag = if first { 0 } else { up4(end) };
+            first = false;
+            end = up4(flag + 1) + d.length as u32;
+            keys.push((q.to_string(), cm.field_id as usize));
+        }
+        let key_len = up4(end);
+        let (mut nfields, mut flen) = (0u32, 0u32);
+        for (table, qual) in &streams {
+            let meta = db.relation_meta(table)?;
+            if !computed_sources(db, table).is_empty() {
+                return None;
+            }
+            let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+            let star = p == "*" || p.split(',').any(|x| x.trim() == format!("{qual}.*"));
+            for c in meta.columns.iter() {
+                let name = c.name.to_ascii_uppercase();
+                let decl_uses = from_toks.iter().filter(|w| **w == name).count();
+                if toks.iter().filter(|w| **w == name).count() > decl_uses {
+                    return None;
+                }
+                let used = star || toks.iter().any(|w| w.split_once('.').is_some_and(|(q, n)| q == qual && n == name));
+                if !used || keys.iter().any(|(q, f)| q == qual && *f == c.field_id as usize) {
+                    continue;
+                }
+                let d = descs.get(c.field_id as usize)?;
+                if align(d.dtype) != 4 || d.length % 4 != 0 {
+                    return None;
+                }
+                nfields += 1;
+                flen += d.length as u32;
+            }
+        }
+        let k = streams.len() as u32;
+        let mut len = up4(key_len + nfields) + flen;
+        len = len.div_ceil(8) * 8 + 17 * k;
+        let rec = up4(len) + 2 * varying;
+        lines.push(format!("{}-> Sort (record length: {rec}, key length: {key_len})", "    ".repeat(depth)));
         depth += 1;
     }
     if aggregate {
@@ -67346,8 +67439,8 @@ fn join_explained(
     grouped: bool,
 ) -> Option<String> {
     use fire_crab_opt::{Access, Combine};
-    if let (Some(x), false, false) = (&plan.explain, plan.sorted, grouped) {
-        if let Some(r) = tree_explained(db, from, sql, x, aggregate) {
+    if let (Some(x), false) = (&plan.explain, grouped) {
+        if let Some(r) = tree_explained(db, from, sql, x, aggregate, plan.sorted) {
             return Some(r);
         }
     }
