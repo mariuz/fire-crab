@@ -128,6 +128,34 @@ FIRST n joins with a sort pending price every river after the first in
 full first-rows mode, as formRiver leaves them. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
+## 2026-12-24 — plans of joins with a WHERE or an ORDER BY (`crates/opt`, `crates/wire`)
+
+- The server now prints the plan line of an inner join with a WHERE or an
+  ORDER BY. It had declined both since the first join plans, from before
+  opt's costed search planned them; it now asks that search. Under a
+  WHERE an aggregate over the join is planned as itself, not as its rows,
+  so opt copies its literal comparisons as the engine's second
+  distributeEqualities pass does. A WHERE beside a GROUP BY or a lone
+  MIN / MAX is still declined, and so is a join the costed search
+  declines (`Plan::costed`): opt's older two-stream rule reads neither
+  an IS NULL nor a LIKE as the engine does (arno's inner_join_04, 05).
+- The explained tree of such a join is answered too: the WHERE's `Filter`
+  over each stream it reaches, with the copies distributeEqualities makes
+  onto other streams; the stream's indexes as its `Bitmap`, several
+  ANDed as `Bitmap And` in the order makeInversion takes them, each scan
+  named as printInversion names it - the segments an equality fixes,
+  then a range's `lower bound: a/n` and `upper bound: b/n`; and a
+  buffered river of several streams as one `Record Buffer` over its loop,
+  each stream's referenced fields in one record, then each stream's
+  record number, transaction and dbkey slot. A sort and a walked lead
+  stream are not laid out yet, and the older renderings no longer answer
+  a statement with a WHERE.
+- Over the 20 generated corpora (8,618 statements) the server's plan line
+  is now the engine's for 8,616 (it printed one for a few hundred); the
+  2 others are opt's known misses. 7,033 explained trees are the engine's
+  (1,234 before) and none differs. The join-order gate's floor rises to
+  913 explained trees of its 1549 statements.
+
 ## 2026-12-24 — explained plans of costed joins (`crates/opt`, `crates/wire`)
 
 - The explained plan (`SET EXPLAIN`, `isc_info_sql_explain_plan`) of a

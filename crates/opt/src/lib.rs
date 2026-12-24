@@ -247,18 +247,19 @@ pub struct Plan {
     /// The EXPLAINED tree's skeleton, when the costed search can name it
     /// (see [XNode]); `None` where it cannot.
     pub explain: Option<XNode>,
+    /// Planned by the costed join search (findJoinOrder, formRiver,
+    /// generateEquiJoin as converted), not by an older rule.
+    pub costed: bool,
 }
 
-/// One index scan of an explained retrieval: the index, the leading
-/// segments its equalities fix (`depth`) of `segments`, and whether it is
-/// unique - `Unique Scan` for a unique full match, `Range Scan (full
-/// match)`, else `Range Scan (partial match: depth/segments)`.
+/// One index scan of an explained retrieval: the index and how the
+/// engine names its scan (RecordSource.cpp printInversion) - `Unique
+/// Scan`, `Range Scan (full match)`, `(partial match: k/n)`, `(lower
+/// bound: a/n, upper bound: b/n)` and the like.
 #[derive(Clone, Debug, PartialEq)]
 pub struct XScan {
     pub index: String,
-    pub depth: usize,
-    pub segments: usize,
-    pub unique: bool,
+    pub desc: String,
 }
 
 /// The skeleton of the engine's EXPLAINED plan for a costed join, the
@@ -899,7 +900,7 @@ pub fn plan_query(
                 !(sort_cost < nav_cost)
             };
             if navigates {
-                return Ok(Plan { explain: None,
+                return Ok(Plan { explain: None, costed: false,
                     streams: vec![Stream {
                         name: qualified(&table),
                         access: Access::Order { nav: n.name.clone(), filter },
@@ -916,7 +917,7 @@ pub fn plan_query(
     } else {
         Access::Index(matched.iter().map(|i| i.name.clone()).collect())
     };
-    Ok(Plan { explain: None,
+    Ok(Plan { explain: None, costed: false,
         streams: vec![Stream { name: qualified(&table), access }],
         combine: Combine::Single,
         sorted: order.is_some(),
@@ -1071,7 +1072,7 @@ fn plan_outer_chain(
     let tail_stream = Stream { name: tali, access };
     let mut streams = head_plan.streams.clone();
     streams.push(tail_stream.clone());
-    Ok(Plan { explain: None,
+    Ok(Plan { explain: None, costed: false,
         streams,
         combine: Combine::Join,
         sorted: order_s.is_some(),
@@ -1163,7 +1164,7 @@ fn plan_join(
         let as_node = |p: &Plan| -> PlanNode {
             PlanNode::Join(p.streams.iter().cloned().map(PlanNode::Stream).collect())
         };
-        return Ok(Plan { explain: None,
+        return Ok(Plan { explain: None, costed: false,
             streams: a.streams.iter().chain(b.streams.iter()).cloned().collect(),
             combine: Combine::Join,
             sorted: order_s.is_some(),
@@ -1206,7 +1207,7 @@ fn plan_join(
                     None => rest,
                 };
                 let (_, rali) = split_alias(rhs_decl)?;
-                return Ok(Plan { explain: None,
+                return Ok(Plan { explain: None, costed: false,
                     streams: vec![
                         Stream { name: lali, access: Access::Natural },
                         Stream { name: rali, access: Access::Natural },
@@ -1250,7 +1251,7 @@ fn plan_join(
             (_, _, _, false) | (None, None, _, _) => {
                 // no usable inner index: HASH (inner joins) or a
                 // natural nested loop (outer joins keep their order)
-                return Ok(Plan { explain: None,
+                return Ok(Plan { explain: None, costed: false,
                     streams: vec![
                         Stream { name: lali.clone(), access: Access::Natural },
                         Stream { name: rali.clone(), access: Access::Natural },
@@ -1318,7 +1319,7 @@ fn plan_join(
                 (rtab.clone(), ltab.clone(), ridx.clone(), li.clone(), rali.clone(), lali.clone())
             }
             (None, Some(_), true, _) => {
-                return Ok(Plan { explain: None,
+                return Ok(Plan { explain: None, costed: false,
                     streams: vec![
                         Stream { name: lali.clone(), access: Access::Natural },
                         Stream { name: rali.clone(), access: Access::Natural },
@@ -1377,7 +1378,7 @@ fn plan_join(
         }
     }
     let _ = driver;
-    Ok(Plan { explain: None,
+    Ok(Plan { explain: None, costed: false,
         streams: vec![
             Stream { name: dali, access: drive_access },
             Stream {
@@ -1969,7 +1970,7 @@ fn plan_chain(
                     if cb < ca {
                         order = vec![1, 0];
                     }
-                    return Ok(Plan { explain: None,
+                    return Ok(Plan { explain: None, costed: false,
                         streams: order
                             .into_iter()
                             .map(|i| Stream {
@@ -2000,7 +2001,7 @@ fn plan_chain(
                 if cb > ca {
                     order = vec![1, 0];
                 }
-                return Ok(Plan { explain: None,
+                return Ok(Plan { explain: None, costed: false,
                     streams: order
                         .into_iter()
                         .map(|i| Stream {
@@ -2139,7 +2140,7 @@ fn plan_chain(
             access: Access::Index(vec![i.name]),
         });
     }
-    Ok(Plan { explain: None, streams: out, combine: Combine::Join, sorted,
+    Ok(Plan { explain: None, costed: false, streams: out, combine: Combine::Join, sorted,
             node: None,
         })
 }
@@ -2414,6 +2415,9 @@ fn plan_chain_costed(
         // make it a unique match
         depth: usize,
         hit_unique: bool,
+        // (index, explained scan) in the plan's order: the join index,
+        // then the WHERE indexes as taken
+        scans: Vec<(String, String)>,
     }
     let mut stat_of: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     for ix in indexes.iter().flatten() {
@@ -2524,6 +2528,10 @@ fn plan_chain_costed(
         depth: usize,
         // the columns whose WHERE comparisons it takes as matches
         took: Vec<String>,
+        // how the explained plan names the scan (RecordSource.cpp
+        // printInversion): the segments fixed by equality, then a range's
+        // lower and upper bound on the next
+        desc: String,
     }
     let walk = |s: usize, ix: &IndexInfo, active: &[usize]| -> Option<Walk> {
         if ix.descending {
@@ -2532,6 +2540,7 @@ fn plan_chain_costed(
         let min_sel = (1.0 / card[s]).min(DEFAULT_SELECTIVITY);
         let (mut sel, mut mc, mut deps, mut depth, mut assumed, mut equal) = (1.0f64, 0usize, Vec::new(), 0usize, false, true);
         let mut took: Vec<String> = Vec::new();
+        let (mut eqd, mut lo, mut hi) = (0usize, false, false);
         for (j, col) in ix.columns.iter().enumerate() {
             let mut found = false;
             for (a, b) in &pairs {
@@ -2560,9 +2569,12 @@ fn plan_chain_costed(
                 assumed = v <= 0.0;
                 sel = if assumed { (sel * DEFAULT_SELECTIVITY).max(min_sel) } else { v };
                 depth = j + 1;
+                eqd = j + 1;
                 continue;
             }
             if l + u > 0 {
+                lo = l > 0;
+                hi = u > 0;
                 let factor = if l > 0 && u > 0 { 0.0025 } else { 0.05 };
                 let seg = if v <= 0.0 { (sel * DEFAULT_SELECTIVITY).max(min_sel) } else { v };
                 sel = seg + (sel - seg) * factor;
@@ -2581,7 +2593,22 @@ fn plan_chain_costed(
             sel = min_sel;
         }
         deps.sort();
-        Some(Walk { sel, unique, mc, deps, depth, took })
+        let n = ix.columns.len();
+        let (lc, uc) = (eqd + usize::from(lo), eqd + usize::from(hi));
+        let desc = if unique {
+            "Unique Scan".to_string()
+        } else if lc > 0 && uc > 0 {
+            if !lo && !hi {
+                if eqd < n { format!("Range Scan (partial match: {eqd}/{n})") } else { "Range Scan (full match)".to_string() }
+            } else {
+                format!("Range Scan (lower bound: {lc}/{n}, upper bound: {uc}/{n})")
+            }
+        } else if lc > 0 {
+            format!("Range Scan (lower bound: {lc}/{n})")
+        } else {
+            format!("Range Scan (upper bound: {uc}/{n})")
+        };
+        Some(Walk { sel, unique, mc, deps, depth, took, desc })
     };
     // the conjuncts on a later segment no match took: filters
     let deep_left = |s: usize, took: &[String]| -> Vec<f64> {
@@ -2644,6 +2671,7 @@ fn plan_chain_costed(
             deps: Vec<usize>,
             depth: usize,
             took: Vec<String>,
+            desc: String,
         }
         let hit_of = |ix: &IndexInfo| -> Option<Hit> {
             let w = walk(s, ix, active)?;
@@ -2651,7 +2679,7 @@ fn plan_chain_costed(
             if w.deps.is_empty() {
                 return None;
             }
-            Some(Hit { ix: ix.clone(), sel: w.sel, unique: w.unique, mc: w.mc.max(1), deps: w.deps, depth: w.depth, took: w.took })
+            Some(Hit { ix: ix.clone(), sel: w.sel, unique: w.unique, mc: w.mc.max(1), deps: w.deps, depth: w.depth, took: w.took, desc: w.desc })
         };
         // betterInversion: a unique match first, then the one naming more
         // streams (an index used for a relationship beats a filtering one),
@@ -2695,17 +2723,18 @@ fn plan_chain_costed(
             mc: usize,
             took: Vec<String>,
             hit: bool,
+            desc: String,
         }
         let pages = index_pages(card[s]);
         let mut pool: Vec<Inv> = Vec::new();
         if let Some(h) = &best {
-            pool.push(Inv { ix: h.ix.clone(), sel: h.sel, cost: DEFAULT_INDEX_COST + h.sel * pages, unique: h.unique, deps: h.deps.clone(), depth: h.depth, mc: h.mc, took: h.took.clone(), hit: true });
+            pool.push(Inv { ix: h.ix.clone(), sel: h.sel, cost: DEFAULT_INDEX_COST + h.sel * pages, unique: h.unique, deps: h.deps.clone(), depth: h.depth, mc: h.mc, took: h.took.clone(), hit: true, desc: h.desc.clone() });
         }
         for (ix, w) in &where_cands[s] {
             if best.as_ref().is_some_and(|h| h.ix.name == ix.name) {
                 continue;
             }
-            pool.push(Inv { ix: ix.clone(), sel: w.sel, cost: DEFAULT_INDEX_COST + w.sel * pages, unique: w.unique, deps: Vec::new(), depth: w.depth, mc: w.mc, took: w.took.clone(), hit: false });
+            pool.push(Inv { ix: ix.clone(), sel: w.sel, cost: DEFAULT_INDEX_COST + w.sel * pages, unique: w.unique, deps: Vec::new(), depth: w.depth, mc: w.mc, took: w.took.clone(), hit: false, desc: w.desc.clone() });
         }
         // with a walk (navx): makeInversion leaves its candidate out and
         // starts from its selectivity and cost, as one index already used
@@ -2789,7 +2818,7 @@ fn plan_chain_costed(
             fs.extend(deep_left(s, &[]));
             fs.extend(std::iter::repeat(REDUCE_SELECTIVITY_FACTOR_EQUALITY).take(local));
             let f = estimate_selectivity(&fs, card[s], 0);
-            return Cand { index: None, access: Vec::new(), cost: card[s] * f, sel: f, msel: 1.0, unique: false, deps: Vec::new(), left: cross, depth: 0, hit_unique: false };
+            return Cand { index: None, access: Vec::new(), cost: card[s] * f, sel: f, msel: 1.0, unique: false, deps: Vec::new(), left: cross, depth: 0, hit_unique: false, scans: Vec::new() };
         }
         let mut msel = 1.0f64;
         let mut icost = 0.0f64;
@@ -2854,7 +2883,13 @@ fn plan_chain_costed(
         let cost = if unique { DEFAULT_INDEX_COST * (taken.len() + pre) as f64 + 1.0 } else { icost + card[s] * sel };
         let depth = taken.iter().find(|&&i| pool[i].hit).map_or(0, |&i| pool[i].depth);
         let hit_unique = taken.iter().any(|&i| pool[i].hit && pool[i].unique);
-        Cand { index, access, cost, sel, msel, unique, deps, left: cross, depth, hit_unique }
+        let mut scans: Vec<(String, String)> = taken.iter().filter(|&&i| pool[i].hit).map(|&i| (pool[i].ix.name.clone(), pool[i].desc.clone())).collect();
+        scans.extend(taken.iter().filter(|&&i| !pool[i].hit).map(|&i| (pool[i].ix.name.clone(), pool[i].desc.clone())));
+        // a walk leaves scans to the navigation; not explained here
+        if nw.is_some() {
+            scans.clear();
+        }
+        Cand { index, access, cost, sel, msel, unique, deps, left: cross, depth, hit_unique, scans }
     };
     let cand = |s: usize, active: &[usize]| cand_with(s, active, None);
     // ---- calculateStreamInfo ----
@@ -3177,22 +3212,20 @@ fn plan_chain_costed(
     }
     let stream_node = |s: usize, access: Access| PlanNode::Stream(Stream { name: names[s].clone(), access });
     // ---- the explained skeleton, built beside the nodes: for now with
-    // no WHERE and no sort (the streams' filters and a Sort's record are
-    // not laid out yet) ----
-    let mut xok = !ordered && (0..n).all(|s| filters[s].is_empty() && inv[s].is_empty() && deep[s].is_empty());
+    // no sort (a Sort's record is not laid out yet) ----
+    let mut xok = !ordered;
     let x_stream = |s: usize, c: &Cand| -> XNode {
         // an alias is the bare quoted name; an unaliased stream the
         // schema-qualified table
         let alias = (!names[s].contains('.')).then(|| names[s].trim_matches('"').to_string());
-        let scans = c
-            .index
-            .iter()
-            .map(|ix| XScan { index: ix.name.clone(), depth: c.depth, segments: ix.columns.len(), unique: c.hit_unique })
-            .collect();
+        let scans = c.scans.iter().map(|(i, d)| XScan { index: i.clone(), desc: d.clone() }).collect();
         let x = XNode::Stream { table: tables[s].clone(), alias, scans };
-        // two of its own columns in one class: distributeEqualities' copy
-        // between them is the stream's own conjunct, checked at it
-        if classes.iter().any(|cl| cl.iter().filter(|(a, _)| *a == s).count() > 1) {
+        // its own conjuncts are checked at it: its WHERE (with the copies
+        // distributeEqualities makes onto it), and - two of its own
+        // columns in one class - the copy between them
+        if !filters[s].is_empty() || !inv[s].is_empty() || !deep[s].is_empty()
+            || classes.iter().any(|cl| cl.iter().filter(|(a, _)| *a == s).count() > 1)
+        {
             XNode::Filter(Box::new(x))
         } else {
             x
@@ -3413,10 +3446,10 @@ fn plan_chain_costed(
     };
     Ok(match &node {
         PlanNode::Join(parts) if flat(parts).is_some() => {
-            Plan { explain: explain.clone(), streams: flat(parts).unwrap(), combine: Combine::Join, sorted: !sort_utilized, node: None }
+            Plan { explain: explain.clone(), costed: true, streams: flat(parts).unwrap(), combine: Combine::Join, sorted: !sort_utilized, node: None }
         }
         PlanNode::Hash(parts) if flat(parts).is_some() => {
-            Plan { explain: explain.clone(), streams: flat(parts).unwrap(), combine: Combine::Hash, sorted: !sort_utilized, node: None }
+            Plan { explain: explain.clone(), costed: true, streams: flat(parts).unwrap(), combine: Combine::Hash, sorted: !sort_utilized, node: None }
         }
         _ => {
             let mut streams = Vec::new();
@@ -3427,7 +3460,7 @@ fn plan_chain_costed(
                 }
             }
             walk(&node, &mut streams);
-            Plan { explain: explain.clone(), streams, combine: Combine::Join, sorted: !sort_utilized, node: Some(node) }
+            Plan { explain: explain.clone(), costed: true, streams, combine: Combine::Join, sorted: !sort_utilized, node: Some(node) }
         }
     })
 }
@@ -4283,7 +4316,7 @@ mod tests {
     #[test]
     fn an_outer_join_nests_where_an_inner_chain_flattens() {
         // three streams, inner: ONE flat JOIN list
-        let flat = Plan { explain: None,
+        let flat = Plan { explain: None, costed: false,
             streams: vec![
                 Stream { name: qualified("A"), access: Access::Natural },
                 Stream { name: qualified("B"), access: Access::Index(vec!["IB".into()]) },
@@ -4301,7 +4334,7 @@ mod tests {
         let a = Stream { name: qualified("A"), access: Access::Natural };
         let b = Stream { name: qualified("B"), access: Access::Index(vec!["IB".into()]) };
         let c = Stream { name: qualified("C"), access: Access::Index(vec!["IC".into()]) };
-        let nested = Plan { explain: None,
+        let nested = Plan { explain: None, costed: false,
             streams: vec![a.clone(), b.clone(), c.clone()],
             combine: Combine::Join,
             sorted: false,
@@ -4368,7 +4401,7 @@ mod tests {
     }
 
     fn single(access: Access, sorted: bool) -> Plan {
-        Plan { explain: None,
+        Plan { explain: None, costed: false,
             streams: vec![Stream { name: qualified("T"), access }],
             combine: Combine::Single,
             sorted,
@@ -4400,7 +4433,7 @@ mod tests {
     /// the parentheses, and a SORT wrapping the whole join.
     #[test]
     fn renders_join_and_hash_spellings() {
-        let j = Plan { explain: None,
+        let j = Plan { explain: None, costed: false,
             streams: vec![
                 Stream { name: "\"A\"".into(), access: Access::Natural },
                 Stream {
@@ -4416,7 +4449,7 @@ mod tests {
             j.render(),
             "PLAN JOIN (\"A\" NATURAL, \"B\" INDEX (\"PUBLIC\".\"IDX_U_UID\"))"
         );
-        let h = Plan { explain: None,
+        let h = Plan { explain: None, costed: false,
             streams: vec![
                 Stream { name: "\"A\"".into(), access: Access::Natural },
                 Stream { name: "\"B\"".into(), access: Access::Natural },

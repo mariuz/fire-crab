@@ -168,7 +168,12 @@
 # match), a Filter wherever a conjunct reaches a stream, Hash Join (keys:
 # N, total key length: K) over its leader and a Record Buffer of each other
 # input, nested where formRiver or generateEquiJoin nest them - and it may
-# print no fewer than the floor. A WHERE or a sort is not laid out yet.
+# print no fewer than the floor. A WHERE's Filter sits over each stream it
+# reaches (with the copies distributeEqualities makes), its indexes are
+# the stream's Bitmap (`Bitmap And` when several are ANDed) with their
+# bounds (`lower bound: a/n, upper bound: b/n`), and a buffered river of
+# several streams is one Record Buffer over its loop. A sort, and a walk
+# of the lead stream's index, are not laid out yet.
 #
 #   qa/join-order.sh
 #
@@ -2032,7 +2037,7 @@ echo "OK   $ok of $n join orders as the engine plans them"
 # statement's explained tree (isql's SET EXPLAIN, each statement echoed
 # ahead of its own) must be the engine's wherever fcwire prints one; the
 # ones it prints may not fall below XFLOOR.
-XFLOOR=224
+XFLOOR=913
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 XPORT="${FC_XPORT:-4641}"
 cp "$DB" "$T/x.fdb"
