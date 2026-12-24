@@ -45,9 +45,12 @@ jobs:
           mkdir -p ~/firebird-qa && cd ~/firebird-qa
           git init -q && git remote add origin https://github.com/FirebirdSQL/firebird-qa.git
           git fetch -q --depth 1 origin "$SUITE_COMMIT" && git checkout -q FETCH_HEAD
-          # the versions measured on the development box; pytest 9 breaks --forked
+          # the versions measured on the development box; pytest 9 breaks --forked.
+          # The plugin comes from the suite's own commit, as on the development box
+          # since v0.5.34: the PyPI 0.22.2 lacks replace_leading, which 161 tests import.
           python3 -m venv ~/qavenv
-          ~/qavenv/bin/pip install -q firebird-qa==0.22.2 firebird-driver==2.0.3 pytest==8.4.2 pytest-timeout==2.4.0 pytest-forked==1.7.5
+          ~/qavenv/bin/pip install -q ~/firebird-qa firebird-driver==2.0.3 pytest==8.4.2 pytest-timeout==2.4.0 pytest-forked==1.7.5
+          ~/qavenv/bin/python -c 'from firebird.qa import replace_leading'
           echo "FC_QA_SUITE=$HOME/firebird-qa" >> "$GITHUB_ENV"
           echo "FC_QA_VENV=$HOME/qavenv" >> "$GITHUB_ENV"
       - name: The whole suite
