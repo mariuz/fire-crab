@@ -114,21 +114,30 @@ A compound index whose later segments a WHERE comparison reaches is priced
 in costed joins. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
-## 2026-12-24 — a unique WHERE equality beside a join index (`crates/opt`)
+## 2026-12-24 — several WHERE indexes on one stream (`crates/opt`)
 
-- A stream whose WHERE fixes a unique index by equality - a primary key,
-  say - beside an index on its join column now reaches the costed
-  search; it had been declined.
-- A unique full equality beats any non-unique index in betterInversion,
-  and makeInversion stops at one unique index: the join index is never
-  taken, the stream depends on no other, and its ON equalities are
-  filters on it. A unique join match, which makeInversion returns at
-  once, still wins.
-- Over 500 generated joins on the W tables' primary keys, 258 declined or
-  wrong now come out as the engine plans them; none is newly wrong. The
-  18 earlier sets are unchanged. Most of the 94 still declined compare
-  two indexed columns of one stream in the WHERE.
-- `qa/join-order.sh`: 100 more statements (1404).
+- A stream whose WHERE compares several indexed columns - a unique one
+  fixed by equality (a primary key, say) or not - beside an index on its
+  join column now reaches the costed search; it had been declined.
+- Every index the WHERE matches is a candidate of makeInversion beside
+  the join index. The best by betterInversion is taken first: a unique
+  full equality beats any non-unique index, then the index naming more
+  streams, then the cheaper. Each next one, its selectivity backed off by
+  a square root per index already taken, is ANDed in while it lowers the
+  cost - every one on a table of five rows or fewer - and a unique one
+  ends it: a unique WHERE equality leaves the join index unused and the
+  stream unrelated, its ON equalities filters. A unique join match,
+  returned at once, still wins.
+- An ORDER BY walk on one of them is left out of that choice and starts
+  its totals, as one index used. The inversion's selectivity is then its
+  first index's own - or with more, the running total, the walk's already
+  in it - times the walk's again; declined, the walk's index is ANDed to
+  the retrieval. A hashed stream is read without the sort, and a walk
+  with matches counts among a stream's base indexes.
+- Over 500 generated joins on the W tables' primary keys, every one now
+  comes out as the engine plans it (146 did before); none is newly wrong,
+  and the 18 earlier sets are unchanged.
+- `qa/join-order.sh`: 195 more statements (1499).
 
 ## v0.5.50 — 2026-12-24
 

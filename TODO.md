@@ -239,12 +239,9 @@ tests that met one:
       a filter in a class joined without an index are in: under an aggregate the engine distributes
       the conjuncts twice and never deduplicates a comparison with a literal, so in a class of N
       columns each comparison counts N times on every member (13 corpora: 1,533 declined now
-      answered, none wrong). Not yet: several indexed columns of one stream compared in the WHERE
-      (94 of 500 generated unique-equality joins decline on it), a unique WHERE equality on an index the
-      WHERE scan does not take, an ORDER BY navigated by the stream leading the join (since 2026-12-23
+      answered, none wrong). Not yet: an ORDER BY navigated by the stream leading the join (since 2026-12-23
       the navigation candidates in the base costs are priced, as the engine prices them: 559 of
-      1500 generated answered, none wrong), a walk on the index the stream's WHERE matches beside
-      another index its retrieval takes,
+      1500 generated answered, none wrong), 
       A TWO-table inner join with a WHERE tries the costed search first and keeps the older band/probe
       path when it declines; the older path ANSWERS WRONG on what reaches it (measured 2026-12-23 over
       400 generated filtered joins: older path alone 275 right, 63 wrong; now 328 right, 37 wrong, 35
@@ -262,7 +259,8 @@ tests that met one:
       two indexed join columns - about 160 more; since 2026-12-24 a walk on the index the
       stream's WHERE matches - 86 more, none wrong; since 2026-12-24 a join led by a navigated
       stream - every declined statement of the 18 generated sets answered, none newly wrong; since
-      2026-12-24 a unique WHERE equality beside a join index - 258 of 500 generated more, none wrong),
+      2026-12-24 several WHERE indexes on one stream, a unique equality among them - all 500 of 500
+      generated, 354 more, none wrong),
       first-rows mode with a SORT pending, where fcopt hashes a stream the engine joins by index (5 of
       318 generated FIRST n joins),
       views among the streams, outer joins in
