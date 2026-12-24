@@ -172,7 +172,8 @@
 # reaches (with the copies distributeEqualities makes), its indexes are
 # the stream's Bitmap (`Bitmap And` when several are ANDed) with their
 # bounds (`lower bound: a/n, upper bound: b/n`), and a buffered river of
-# several streams is one Record Buffer over its loop. A Sort above the
+# several streams - a loop or a hash join of them - is one Record Buffer
+# over it. A Sort above the
 # join carries its record and key lengths; a lead stream that walks its
 # index for the sort is `Access By ID` over that index (no Bitmap), named
 # by the walk's own bounds.
@@ -2039,7 +2040,7 @@ echo "OK   $ok of $n join orders as the engine plans them"
 # statement's explained tree (isql's SET EXPLAIN, each statement echoed
 # ahead of its own) must be the engine's wherever fcwire prints one; the
 # ones it prints may not fall below XFLOOR.
-XFLOOR=1321
+XFLOOR=1498
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 XPORT="${FC_XPORT:-4641}"
 cp "$DB" "$T/x.fdb"

@@ -67303,17 +67303,18 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
                 let (lead, rest) = parts.split_first()?;
                 go(lead, depth + 1, lines, buffer_len, field, table_of)?;
                 for part in rest {
-                    // the buffered streams: a stream, or a loop of them,
-                    // filtered or not
+                    // the buffered streams: every stream of the input -
+                    // a loop or a hash join of them, filtered or not - in
+                    // its order (measured: a buffered hash join of two is
+                    // one record of both, as a loop of two is)
                     fn streams_of(x: &XNode, out: &mut Vec<(String, String)>) -> Option<()> {
                         match x {
                             XNode::Filter(inner) => streams_of(inner, out),
-                            XNode::Loop(parts) => parts.iter().try_for_each(|p| streams_of(p, out)),
+                            XNode::Loop(parts) | XNode::Hash { parts, .. } => parts.iter().try_for_each(|p| streams_of(p, out)),
                             XNode::Stream { table, alias, .. } => {
                                 out.push((table.clone(), alias.clone().unwrap_or_else(|| table.clone())));
                                 Some(())
                             }
-                            XNode::Hash { .. } => None,
                         }
                     }
                     let mut st = Vec::new();

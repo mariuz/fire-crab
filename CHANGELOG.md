@@ -146,10 +146,20 @@ The upstream suite: 1267 of 2893.
   navigation - named by the walk's own bounds (`Full Scan` with none,
   `upper bound: 1/2` for a copied `< 4`). A walk beside other indexes, or
   down a descending index, is not laid out yet.
-- Over the 20 generated corpora about 1,100 more explained trees are the
-  engine's, about 8,130 of 8,618; the one that differs is a statement
-  whose plan line is one of opt's two known misses. The join-order gate
-  explains 1321 of its 1549 statements, its new floor.
+- A hash join buffered inside another is one `Record Buffer` of all its
+  streams, as a buffered loop is.
+- The equalities distributeEqualities injects now come in the engine's
+  order: the written ones read off the conjunct stack, each class a stack
+  (merged where classes share a member), and every class of three or more
+  pushing its pairs from the top down. generateEquiJoin's class rows
+  depend on that order - it decides which conjuncts extend the first row -
+  and with it the key count of a hash join between rivers (2 of the
+  generated statements had one key too few).
+- Over the 20 generated corpora 8,812 of the 9,118 explained trees are
+  now the engine's (7,033 in v0.5.53); the 2 that differ are the
+  statements whose plan lines are opt's two known misses, and the rest
+  are FIRST n under a sort. The join-order gate explains 1498 of its
+  1549 statements, its new floor.
 
 ## v0.5.53 — 2026-12-24
 
@@ -179,8 +189,8 @@ The upstream suite: 1271 of 2893.
   record number, transaction and dbkey slot. A sort and a walked lead
   stream are not laid out yet, and the older renderings no longer answer
   a statement with a WHERE.
-- Over the 20 generated corpora (8,618 statements) the server's plan line
-  is now the engine's for 8,616 (it printed one for a few hundred); the
+- Over the 20 generated corpora (9,118 statements) the server's plan line
+  is now the engine's for 9,116 (it printed one for a few hundred); the
   2 others are opt's known misses. 7,033 explained trees are the engine's
   (1,234 before) and none differs. The join-order gate's floor rises to
   913 explained trees of its 1549 statements.
@@ -206,7 +216,7 @@ The upstream suite: 1271 of 2893.
   eight (MAX_EQUI_MATCHES); between rivers, the equivalence classes that
   span the joined rivers, the largest river leading. `First N Records`
   heads a FIRST n.
-- Over the 20 generated corpora (8,618 statements), 1,234 explained trees
+- Over the 20 generated corpora (9,118 statements), 1,234 explained trees
   are now the engine's and none differs; the rest - a WHERE, an ORDER BY -
   are left unanswered as before. The join-order gate compares them too:
   224 of its 1549 statements, none wrong, with that as its floor.

@@ -3200,13 +3200,60 @@ fn plan_chain_costed(
             conjuncts.push(((ai, norm(ac)), (bi, norm(bc))));
         }
     }
-    for cl in classes {
-        for x in 0..cl.len() {
-            for y in x + 1..cl.len() {
-                let (a, b) = ((cl[x].0, cl[x].1.to_ascii_uppercase()), (cl[y].0, cl[y].1.to_ascii_uppercase()));
-                let written = conjuncts.iter().any(|(p, q)| (*p == a && *q == b) || (*p == b && *q == a));
-                if !written && a.0 != b.0 {
-                    conjuncts.push((a, b));
+    // distributeEqualities as the engine runs it: the written equalities
+    // read off the conjunct STACK (top first: the reverse of the array),
+    // each class a stack too (a member pushed on top, iterated top down),
+    // classes that share a member merged, then for each class of three or
+    // more every pair - outer from the top, inner below it - pushed unless
+    // already there; the array holds them in push order after the written
+    {
+        type M = (usize, String);
+        let mut cls: Vec<Vec<M>> = Vec::new();
+        for (a, b) in conjuncts.clone().into_iter().rev() {
+            if let Some(c) = cls.iter_mut().find(|c| c.contains(&a) || c.contains(&b)) {
+                if c.contains(&a) {
+                    if !c.contains(&b) {
+                        c.push(b);
+                    }
+                } else {
+                    c.push(a);
+                }
+            } else {
+                cls.push(vec![a, b]);
+            }
+        }
+        let mut i = 0;
+        while i < cls.len() {
+            let members: Vec<M> = cls[i].iter().rev().cloned().collect();
+            for m in members {
+                let mut j = i + 1;
+                while j < cls.len() {
+                    if cls[j].contains(&m) {
+                        let mut other = cls.remove(j);
+                        while let Some(x) = other.pop() {
+                            if !cls[i].contains(&x) {
+                                cls[i].push(x);
+                            }
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        for c in &cls {
+            if c.len() <= 2 {
+                continue;
+            }
+            let top: Vec<&M> = c.iter().rev().collect();
+            for x in 0..top.len() {
+                for y in x + 1..top.len() {
+                    let (a, b) = (top[x].clone(), top[y].clone());
+                    let there = conjuncts.iter().any(|(p, q)| (*p == a && *q == b) || (*p == b && *q == a));
+                    if !there {
+                        conjuncts.push((a, b));
+                    }
                 }
             }
         }
