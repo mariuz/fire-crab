@@ -136,7 +136,7 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
-## 2026-12-24 — explained plans of FIRST n under a sort (`crates/wire`)
+## 2026-12-25 — explained plans of FIRST n under a sort and of walks beside indexes (`crates/opt`, `crates/wire`)
 
 - FIRST n over a sorted join is explained as the engine explains it:
   `First N Records` over a `Refetch` over the `Sort`. In first-rows mode
@@ -146,10 +146,15 @@ The upstream suite: 1271 of 2893.
   With no data field to drop there is no Refetch.
 - Since the refetched record carries no fields, a sort under FIRST n is
   laid out even where a field is not 4-byte aligned.
-- Over the 20 generated corpora 9,115 of the 9,118 explained trees are
+- A walked index beside other indexes is explained too: the walk's
+  `Index ... Range Scan` (or `Full Scan`) with the other indexes'
+  `Bitmap` - or `Bitmap And` - nested under it, as the engine filters
+  the walked records by them. The scans are read off the retrieval
+  before navigation, which leaves its own to the walk.
+- Over the 20 generated corpora 9,116 of the 9,118 explained trees are
   now the engine's (8,812 in v0.5.54): the 2 that differ are opt's two
-  known plan misses, and one statement is still declined. The
-  join-order gate explains 1548 of its 1549 statements, its new floor.
+  known plan misses. The join-order gate explains all 1549 of its
+  statements, its new floor.
 
 ## 2026-12-24 — explained plans of sorted joins (`crates/opt`, `crates/wire`)
 

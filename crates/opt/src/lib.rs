@@ -3315,16 +3315,24 @@ fn plan_chain_costed(
                 // explained: the walk alone (beside other indexes, or down
                 // a descending index, not laid out)
                 let nix = nav[*s].as_ref().unwrap();
-                if !filter.is_empty() || nix.descending {
+                if nix.descending {
+                    xok = false;
+                }
+                // the other indexes' scans, in the order taken, beside the walk
+                // (navigate's candidate leaves its scans to the walk: read
+                // them off the retrieval before it, kept if they are the
+                // walk's filter indexes, in the order taken)
+                let wscans: Vec<XScan> = cand(*s, &[]).scans.iter().filter(|(i, _)| *i != nav_ix).map(|(i, d)| XScan { index: i.clone(), desc: d.clone() }).collect();
+                if wscans.iter().map(|w| &w.index).ne(filter.iter()) {
                     xok = false;
                 }
                 let desc = walk(*s, nix, &[]).map_or_else(|| "Full Scan".to_string(), |w| w.desc);
                 let x = match x_stream(*s, &Cand { scans: Vec::new(), ..c.clone() }) {
                     XNode::Filter(inner) => match *inner {
-                        XNode::Stream { table, alias, .. } => XNode::Filter(Box::new(XNode::Stream { table, alias, scans: Vec::new(), walk: Some(XScan { index: nav_ix.clone(), desc }) })),
+                        XNode::Stream { table, alias, .. } => XNode::Filter(Box::new(XNode::Stream { table, alias, scans: wscans, walk: Some(XScan { index: nav_ix.clone(), desc }) })),
                         _ => unreachable!(),
                     },
-                    XNode::Stream { table, alias, .. } => XNode::Stream { table, alias, scans: Vec::new(), walk: Some(XScan { index: nav_ix.clone(), desc }) },
+                    XNode::Stream { table, alias, .. } => XNode::Stream { table, alias, scans: wscans, walk: Some(XScan { index: nav_ix.clone(), desc }) },
                     _ => unreachable!(),
                 };
                 xs.push(x);

@@ -67241,6 +67241,24 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
         table_of: &dyn Fn(&str, &Option<String>) -> String,
     ) -> Option<()> {
         let push = |lines: &mut Vec<String>, d: usize, t: String| lines.push(format!("{}-> {}", "    ".repeat(d), t));
+            // several indexes ANDed, left-deep in the order taken
+            // (composeInversion): `Bitmap And` over the ones before
+            // and the next
+            fn bitmaps(sc: &[fire_crab_opt::XScan], depth: usize, lines: &mut Vec<String>) {
+                let pad = |d: usize| "    ".repeat(d);
+                match sc.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => {
+                        lines.push(format!("{}-> Bitmap And", pad(depth)));
+                        bitmaps(rest, depth + 1, lines);
+                        bitmaps(std::slice::from_ref(last), depth + 1, lines);
+                    }
+                    Some((one, _)) => {
+                        lines.push(format!("{}-> Bitmap", pad(depth)));
+                        lines.push(format!("{}-> Index \"PUBLIC\".\"{}\" {}", pad(depth + 1), one.index, one.desc));
+                    }
+                    None => {}
+                }
+            }
         match x {
             XNode::Filter(inner) => {
                 push(lines, depth, "Filter".into());
@@ -67253,35 +67271,17 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
                 }
             }
             XNode::Stream { table, alias, walk: Some(w), scans } => {
-                if !scans.is_empty() {
-                    return None;
-                }
                 push(lines, depth, format!("{} Access By ID", table_of(table, alias)));
                 push(lines, depth + 1, format!("Index \"PUBLIC\".\"{}\" {}", w.index, w.desc));
+                // the walk beside other indexes: their bitmap filters the
+                // walked records, printed under the walk
+                bitmaps(scans, depth + 2, lines);
             }
             XNode::Stream { table, alias, scans, walk: None } => {
                 if scans.is_empty() {
                     push(lines, depth, format!("{} Full Scan", table_of(table, alias)));
                 } else {
                     push(lines, depth, format!("{} Access By ID", table_of(table, alias)));
-                    // several indexes ANDed, left-deep in the order taken
-                    // (composeInversion): `Bitmap And` over the ones before
-                    // and the next
-                    fn bitmaps(sc: &[fire_crab_opt::XScan], depth: usize, lines: &mut Vec<String>) {
-                        let pad = |d: usize| "    ".repeat(d);
-                        match sc.split_last() {
-                            Some((last, rest)) if !rest.is_empty() => {
-                                lines.push(format!("{}-> Bitmap And", pad(depth)));
-                                bitmaps(rest, depth + 1, lines);
-                                bitmaps(std::slice::from_ref(last), depth + 1, lines);
-                            }
-                            Some((one, _)) => {
-                                lines.push(format!("{}-> Bitmap", pad(depth)));
-                                lines.push(format!("{}-> Index \"PUBLIC\".\"{}\" {}", pad(depth + 1), one.index, one.desc));
-                            }
-                            None => {}
-                        }
-                    }
                     bitmaps(scans, depth + 1, lines);
                 }
             }
