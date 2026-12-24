@@ -58,7 +58,8 @@ v0.5.44 (2026-12-24) ONs of several equalities in costed joins,
 v0.5.45 (2026-12-24) two-table joins and FIRST n in costed joins,
 v0.5.46 (2026-12-24) compound indexes matched deeper with WHERE comparisons,
 v0.5.47 (2026-12-24) several comparisons on one indexed column in costed joins,
-v0.5.48 (2026-12-24) a WHERE match beside two indexed join columns. The full per-increment record is the git
+v0.5.48 (2026-12-24) a WHERE match beside two indexed join columns,
+v0.5.49 (2026-12-24) an ORDER BY walk on the index the WHERE matches. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -110,6 +111,12 @@ The upstream suite: 1265 of 2893.
 
 A compound index whose later segments a WHERE comparison reaches is priced
 in costed joins. The full sweep: 659 gates, 31,369 checks the same as the engine.
+The upstream suite: 1267 of 2893.
+
+## v0.5.49 — 2026-12-24
+
+A join sorted by an index its stream's WHERE also matches is planned in
+costed joins. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
 ## 2026-12-24 — an ORDER BY walk on the index the WHERE matches (`crates/opt`)
