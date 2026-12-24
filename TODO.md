@@ -240,8 +240,7 @@ tests that met one:
       the conjuncts twice and never deduplicates a comparison with a literal, so in a class of N
       columns each comparison counts N times on every member (13 corpora: 1,533 declined now
       answered, none wrong). Not yet: a unique WHERE equality beside a join index (it beats the join
-      index and leaves the stream unrelated), a WHERE match on a join column of a stream with two
-      indexed join columns, an ORDER BY navigated by the stream leading the join (since 2026-12-23
+      index and leaves the stream unrelated), an ORDER BY navigated by the stream leading the join (since 2026-12-23
       the navigation candidates in the base costs are priced, as the engine prices them: 559 of
       1500 generated answered, none wrong), a walk on the index the stream's WHERE matches,
       A TWO-table inner join with a WHERE tries the costed search first and keeps the older band/probe
@@ -257,7 +256,8 @@ tests that met one:
       conjuncts as filters, the river's closing filter: 743 more answered, none wrong; since
       2026-12-24 two-table joins with no WHERE and first-rows mode too - 68 more as the engine; since
       2026-12-24 compound indexes matched deeper with WHERE comparisons - 245 more; since 2026-12-24
-      several comparisons on one indexed column - 187 more),
+      several comparisons on one indexed column - 187 more; since 2026-12-24 a WHERE match beside
+      two indexed join columns - about 160 more),
       a FIRST n two-table join led by a navigated stream (the older path walks the wrong one),
       views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;

@@ -111,6 +111,21 @@ A compound index whose later segments a WHERE comparison reaches is priced
 in costed joins. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
+## 2026-12-24 — a WHERE match beside two indexed join columns (`crates/opt`)
+
+- A stream with two indexed join columns, one of them compared in the
+  WHERE, now reaches the costed search; it had been declined as
+  makeInversion's choice between two candidates that can both depend on
+  other streams.
+- With the segment walk of each index (the streams in play, the WHERE's
+  comparisons matches of the segments they reach) that choice is the one
+  the search already makes: the join index naming the most streams, the
+  WHERE index ANDed in when it lowers the cost.
+- Over the 18 generated sets, about 150 statements declined and 13 plans
+  wrong now come out as the engine plans them (140 newly right in
+  chain13-chain16 alone); none is newly wrong.
+- `qa/join-order.sh`: 36 more statements (1193).
+
 ## v0.5.47 — 2026-12-24
 
 Several WHERE comparisons on one indexed column are that index's matches in

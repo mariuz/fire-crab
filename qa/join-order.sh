@@ -117,7 +117,11 @@
 # times - often through its class, an equality beside a bound, two
 # bounds of a side: an equality wins the scan type, a lower and an upper
 # bound make a between scan, every comparison is one of the segment's
-# matches (Retrieval::matchBoolean).
+# matches (Retrieval::matchBoolean). The last 36 hold a stream with two
+# indexed join columns, one of them compared in the WHERE: each index is
+# walked with the streams in play, the WHERE's comparisons matches of the
+# segments they reach, and makeInversion keeps the join index naming the
+# most streams, ANDing the WHERE index in when it pays.
 #
 #   qa/join-order.sh
 #
@@ -1561,6 +1565,42 @@ select a0.id from c20x a0 join c1x a1 on a1.id = a0.id join c20c a2 on a2.id = a
 select count(*) from c2000d a0 join c20d a1 on a1.id = a0.v join c1d a2 on a2.id = a1.id where a1.id between 2 and 5 and a2.id < 4
 select a1.id from c20r a0 join c20d a1 on a1.id = a0.id where a1.id between 2 and 5 and a0.id > 2 order by a1.v
 select count(*) from c5r a0 join c200x a1 on a1.id = a0.id and a1.v = a0.v join c5q a2 on a2.id = a1.id where a2.id between 2 and 5 and a0.id < 4
+select a0.id from c2000d a0 join c2000c a1 on a1.v = a0.id join c2000c a2 on a2.v = a1.id where a1.id > 2 and a2.id = 3 order by a0.id desc
+select a2.id from c200r a0 join c2000d a1 on a1.v = a0.v join c2000x a2 on a2.id = a0.id where a1.v between 2 and 5 order by a2.v desc
+select count(*) from c20q a0 join c5q a1 on a1.id = a0.id join c2000q a2 on a2.id = a1.v where a1.id = 0
+select count(*) from c200q a0 join c2000x a1 on a1.id = a0.v join c200c a2 on a2.id = a0.id join c20c a3 on a3.id = a0.id where a2.id > 2
+select a2.id from c20q a0 join c5x a1 on a1.v = a0.v join c2000q a2 on a2.id = a0.id where a2.id between 2 and 5 and a1.v > 2 order by a2.v
+select count(*) from c1r a0 join c20d a1 on a1.id = a0.id join c5d a2 on a2.id = a0.v join c1q a3 on a3.id = a0.id where a2.id < 4
+select count(*) from c2000c a0 join c1q a1 on a1.v = a0.id join c20x a2 on a2.id = a0.v join c5q a3 on a3.v = a0.id where a3.w < 4 and a0.id = 3
+select a1.id from c20r a0 join c1r a1 on a1.id = a0.id join c5r a2 on a2.id = a0.v where a0.v = 3 order by a1.v desc
+select count(*) from c2000r a0 join c5c a1 on a1.id = a0.v join c1r a2 on a2.v = a1.v where a1.id > 2
+select a0.id from c1q a0 join c1c a1 on a1.v = a0.v join c20r a2 on a2.id = a0.id where a2.id > 2 order by a0.id desc
+select count(*) from c20r a0 join c5c a1 on a1.id = a0.v join c5x a2 on a2.id = a0.id where a0.v > 2
+select count(*) from c200d a0 join c2000r a1 on a1.id = a0.id join c200x a2 on a2.id = a1.v where a2.id = 0 and a0.v between 2 and 5
+select count(*) from c5q a0 join c2000x a1 on a1.id = a0.v and a1.v = a0.id join c20c a2 on a2.id = a1.id and a2.v = a1.id join c5r a3 on a3.v = a1.id and a3.id = a1.v where a3.v = 3
+select count(*) from c20c a0 join c20r a1 on a1.id = a0.id join c1d a2 on a2.id = a1.v and a2.id = a0.v join c200q a3 on a3.v = a1.id and a3.id = a1.v where a3.id = 3
+select count(*) from c200c a0 join c20q a1 on a1.v = a0.id and a1.id = a0.id join c2000r a2 on a2.id = a1.id and a2.v = a1.id where a1.v = 3
+select count(*) from c200r a0 join c200q a1 on a1.id = a0.v and a1.id = a0.id join c2000r a2 on a2.id = a0.id and a2.v = a1.id where a2.v between 2 and 5
+select count(*) from c2000x a0 join c20c a1 on a1.v = a0.id and a1.id = a0.v where a0.v = 3
+select count(*) from c2000c a0 join c20q a1 on a1.id = a0.id join c2000x a2 on a2.id = a1.id and a2.id = a1.v join c5x a3 on a3.id = a0.id and a3.id = a0.v where a0.id < 4
+select count(*) from c1r a0 join c5q a1 on a1.v = a0.id join c5d a2 on a2.id = a1.id join c20x a3 on a3.v = a2.id where a1.w < 4 and a2.id between 2 and 5
+select count(*) from c5d a0 join c5r a1 on a1.id = a0.id and a1.v = a0.id join c5c a2 on a2.id = a1.id where a1.v < 4
+select count(*) from c5r a0 join c5x a1 on a1.id = a0.id join c5r a2 on a2.v = a1.id and a2.id = a0.v where a0.v = 0 and a1.id between 2 and 5
+select count(*) from c5x a0 join c200r a1 on a1.id = a0.v and a1.v = a0.id join c2000c a2 on a2.v = a1.id where a0.id between 2 and 5
+select count(*) from c1c a0 join c5d a1 on a1.id = a0.id and a1.id = a0.v where a0.v between 2 and 5
+select count(*) from c200x a0 join c2000q a1 on a1.v = a0.v join c200c a2 on a2.id = a0.v join c1c a3 on a3.v = a1.id and a3.id = a1.v where a1.id = 0 and a2.w = 0
+select count(*) from c20q a0 join c5x a1 on a1.id = a0.id join c1q a2 on a2.id = a1.id and a2.v = a1.v where a2.id between 2 and 5
+select a0.id from c200d a0 join c1r a1 on a1.v = a0.id and a1.v = a0.v join c2000r a2 on a2.v = a1.id and a2.v = a1.v where a0.v between 2 and 5 order by a0.v desc
+select count(*) from c5q a0 join c1c a1 on a1.id = a0.v and a1.v = a0.id join c2000q a2 on a2.v = a1.v join c20q a3 on a3.id = a1.id where a1.v = 3 and a0.w between 2 and 5
+select count(*) from c5r a0 join c20c a1 on a1.v = a0.id and a1.v = a0.id join c1q a2 on a2.id = a0.id and a2.v = a0.v join c200x a3 on a3.id = a2.id where a2.id = 0 and a0.id > 2
+select a1.id from c200c a0 join c200q a1 on a1.v = a0.v join c2000c a2 on a2.v = a1.id and a2.id = a1.id where a1.id < 4 order by a1.v desc
+select count(*) from c1c a0 join c1q a1 on a1.id = a0.id join c200r a2 on a2.id = a1.id and a2.v = a1.v where a1.v between 2 and 5 and a0.v > 2
+select count(*) from c5r a0 join c5q a1 on a1.id = a0.v and a1.v = a0.v join c200r a2 on a2.id = a0.v and a2.id = a0.id where a0.id < 4
+select count(*) from c5r a0 join c2000r a1 on a1.v = a0.id join c5q a2 on a2.id = a0.v where a0.w = 0 and a2.id > 2
+select count(*) from c200r a0 join c2000r a1 on a1.v = a0.v and a1.v = a0.id join c5x a2 on a2.id = a1.id join c5q a3 on a3.v = a0.v where a1.v = 0
+select a0.id from c2000q a0 join c200q a1 on a1.id = a0.id join c1d a2 on a2.id = a1.v where a0.id > 2 order by a0.v desc
+select count(*) from c5q a0 join c2000q a1 on a1.id = a0.id and a1.id = a0.v join c1r a2 on a2.id = a0.v where a1.id = 0
+select count(*) from c20d a0 join c1c a1 on a1.v = a0.v join c1q a2 on a2.id = a1.id and a2.v = a1.v where a2.id > 2
 EOF
 
 # the engine's plans, one PREPARE each, in one session

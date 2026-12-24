@@ -1597,9 +1597,6 @@ fn plan_chain(
                     // NOT YET: a WHERE match on one indexed join column beside
                     // another indexed join column - two candidates that can
                     // both depend on other streams
-                    if joined.len() > 1 {
-                        return Err("a WHERE match on a join column beside another indexed join column: makeInversion's choice unconverted".into());
-                    }
                     continue;
                 }
                 let unique_eq = list.iter().any(|(c, k, _)| {
