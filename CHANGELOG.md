@@ -110,6 +110,22 @@ A compound index whose later segments a WHERE comparison reaches is priced
 in costed joins. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
+## 2026-12-24 — several comparisons on one indexed column in costed joins (`crates/opt`)
+
+- A stream whose indexed column the WHERE compares more than once - an
+  equality beside a bound, two bounds of a side, often one written on
+  another column of its class and carried by distributeEqualities - now
+  reaches the costed search; it had been declined.
+- Every comparison is one of the segment's matches
+  (Retrieval::matchBoolean): an equality wins the scan type, a lower and
+  an upper bound make a between scan, a further bound of a side changes
+  nothing but the match count. Left out of the access, each is a filter
+  at its own factor.
+- Over the 18 generated sets, 187 statements v0.5.46 declined or planned
+  otherwise now come out as the engine plans them - chain4 and chain5
+  whole, the last wrong plans of chain9 and chain10 - none newly wrong.
+- `qa/join-order.sh`: 37 more statements (1157).
+
 ## 2026-12-24 — compound indexes matched deeper with WHERE comparisons (`crates/opt`)
 
 - A compound index whose later segments a WHERE comparison reaches - an

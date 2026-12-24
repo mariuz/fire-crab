@@ -256,7 +256,8 @@ tests that met one:
       generated, none wrong; since 2026-12-24 also ONs of several equalities - the unmatched
       conjuncts as filters, the river's closing filter: 743 more answered, none wrong; since
       2026-12-24 two-table joins with no WHERE and first-rows mode too - 68 more as the engine; since
-      2026-12-24 compound indexes matched deeper with WHERE comparisons - 245 more),
+      2026-12-24 compound indexes matched deeper with WHERE comparisons - 245 more; since 2026-12-24
+      several comparisons on one indexed column - 187 more),
       a FIRST n two-table join led by a navigated stream (the older path walks the wrong one),
       views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;

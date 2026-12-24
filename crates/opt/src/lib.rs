@@ -2360,15 +2360,13 @@ fn chain_filter_factors(
         }
         }
     }
-    // one inversion per stream, on one column: one equality, or at most
-    // one bound of each side (two make a between scan)
+    // one inversion per stream, on one column. Any comparisons on it are
+    // that segment's matches (Retrieval::matchBoolean): an equality wins
+    // the scan type, a lower and an upper bound make a between scan, a
+    // further bound of a side is one more match
     for list in &inv {
         let Some((c0, _, _)) = list.first() else { continue };
         if list.iter().any(|(c, _, _)| c != c0) {
-            return None;
-        }
-        let [e, l, u] = ['e', 'l', 'u'].map(|k| list.iter().filter(|(_, x, _)| *x == k).count());
-        if (e > 0 && (l + u > 0 || e > 1)) || l > 1 || u > 1 {
             return None;
         }
     }
@@ -2717,7 +2715,7 @@ fn plan_chain_costed(
                 if inv_of[s].as_ref().is_some_and(|(fix, _, _)| fix.name == ix.name) {
                     // the same index: the walk took the WHERE comparisons
                     // on its segments as matches
-                } else if let Some((fix, kind, matched)) = &inv_of[s] {
+                } else if let Some((fix, _, _)) = &inv_of[s] {
                     let fw = walk(s, fix, &[]).expect("a WHERE match on the leading column");
                     let fsel = fw.sel;
                     let fcost = DEFAULT_INDEX_COST + fsel * pages;
@@ -2731,8 +2729,10 @@ fn plan_chain_costed(
                         took.extend(fw.took);
                         access = Some(fix.clone());
                     } else {
-                        let f = if *kind == 'e' { 0.001 } else { 0.05 };
-                        fs.extend(std::iter::repeat(f).take(*matched));
+                        for (_, k, n) in &inv[s] {
+                            let f = if *k == 'e' { 0.001 } else { 0.05 };
+                            fs.extend(std::iter::repeat(f).take(*n));
+                        }
                     }
                 }
                 fs.extend(deep_left(s, &took));
