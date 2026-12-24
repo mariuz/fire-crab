@@ -62,7 +62,8 @@ v0.5.48 (2026-12-24) a WHERE match beside two indexed join columns,
 v0.5.49 (2026-12-24) an ORDER BY walk on the index the WHERE matches,
 v0.5.50 (2026-12-24) joins led by a navigated stream,
 v0.5.51 (2026-12-24) several WHERE indexes on one stream,
-v0.5.52 (2026-12-24) first-rows rivers after a pending sort. The full per-increment record is the git
+v0.5.52 (2026-12-24) first-rows rivers after a pending sort,
+v0.5.53 (2026-12-24) plans of joins with a WHERE or an ORDER BY. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -127,6 +128,12 @@ The upstream suite: 1265 of 2893.
 FIRST n joins with a sort pending price every river after the first in
 full first-rows mode, as formRiver leaves them. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
+
+## v0.5.53 — 2026-12-24
+
+Joins with a WHERE or an ORDER BY get the engine's plan line, and joins
+with no sort its explained tree, nested HASH rivers included. The full sweep: 659 gates, 31,370 checks the same as the engine.
+The upstream suite: 1271 of 2893.
 
 ## 2026-12-24 — plans of joins with a WHERE or an ORDER BY (`crates/opt`, `crates/wire`)
 

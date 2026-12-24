@@ -495,6 +495,7 @@ tests.bugs.core_5392_test::test_1
 tests.bugs.core_5395_test::test_1
 tests.bugs.core_5408_test::test_1
 tests.bugs.core_5414_test::test_1
+tests.bugs.core_5421_test::test_1
 tests.bugs.core_5423_test::test_1
 tests.bugs.core_5427_test::test_1
 tests.bugs.core_5430_test::test_1
@@ -666,6 +667,7 @@ tests.bugs.gh_7243_test::test_1
 tests.bugs.gh_7269_test::test_1
 tests.bugs.gh_7276_test::test_1
 tests.bugs.gh_7288_test::test_1
+tests.bugs.gh_7413_test::test_1
 tests.bugs.gh_7446_check_regression_test::test_1
 tests.bugs.gh_7461_test::test_1
 tests.bugs.gh_7464_test::test_1
@@ -801,8 +803,10 @@ tests.functional.arno.optimizer.test_opt_inner_join_02::test_1
 tests.functional.arno.optimizer.test_opt_inner_join_03::test_1
 tests.functional.arno.optimizer.test_opt_inner_join_10::test_1
 tests.functional.arno.optimizer.test_opt_inner_join_merge_01::test_1
+tests.functional.arno.optimizer.test_opt_inner_join_merge_02::test_1
 tests.functional.arno.optimizer.test_opt_inner_join_merge_04::test_1
 tests.functional.arno.optimizer.test_opt_left_join_04::test_1
+tests.functional.arno.optimizer.test_opt_mixed_joins_01::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_01::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_02::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_03::test_1
