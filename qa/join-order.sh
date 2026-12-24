@@ -139,6 +139,13 @@
 # with the sort used, formRiver no longer swaps the sides of a hash so the
 # smaller is hashed.
 #
+# The last 100 filter a W table's primary key - unique, with no statistics
+# yet - by an equality, beside an index on its join column. A unique full
+# equality beats any non-unique index (betterInversion), and makeInversion
+# stops at one unique index: the join index is never taken, the stream
+# depends on no other, and its ON equalities are filters. A sample of the
+# 258 of 500 generated ones this lets fcopt answer, every one as the engine.
+#
 #   qa/join-order.sh
 #
 # Builds its own scratch database.
@@ -1728,6 +1735,106 @@ select a0.id from t1u a0 join t200u a1 on a1.id = a0.id join t0n a2 on a2.id = a
 select a0.id from t0n a0 join t200v a1 on a1.id = a0.v join t20u a2 on a2.id = a1.v join t5n a3 on a3.id = a1.id order by a1.v asc
 select a0.id from t5u a0 join t0n a1 on a1.v = a0.id join t2000x a2 on a2.id = a1.v where a0.v between 2 and 5 and a1.v between 2 and 5 order by a1.id asc
 select a0.id from t0v a0 join t20u a1 on a1.id = a0.v join t5v a2 on a2.v = a1.id order by a1.id asc
+select count(*) from t1n a0 join w20d a1 on a1.w = a0.v join w2000p a2 on a2.v = a0.v where a2.id = 4 and a1.id between 2 and 5
+select count(*) from w20p a0 join w20v a1 on a1.id = a0.w join t200v a2 on a2.id = a1.w join w20p a3 on a3.v = a0.v where a3.id = 4 and a0.id = 3
+select count(*) from w1v a0 join w2000p a1 on a1.w = a0.v join w20v a2 on a2.id = a1.v join w2000v a3 on a3.id = a1.v where a1.id = 0
+select count(*) from t20n a0 join t200u a1 on a1.id = a0.id join w2000p a2 on a2.v = a0.id join w1v a3 on a3.w = a0.id where a2.id = 0
+select count(*) from w1v a0 join w1p a1 on a1.v = a0.id join w200p a2 on a2.w = a0.v where a1.id = 2
+select count(*) from w2000v a0 join w200p a1 on a1.v = a0.v join w1d a2 on a2.v = a0.id join t20v a3 on a3.id = a1.w where a1.id = 5
+select a1.id from w1d a0 join t20u a1 on a1.id = a0.w join w2000p a2 on a2.v = a1.v where a2.id = 3 and a0.id = 3 order by a1.id
+select count(*) from t5u a0 join t1u a1 on a1.v = a0.v join w20d a2 on a2.id = a0.v join w2000p a3 on a3.v = a2.w where a3.id = 5
+select count(*) from t2000n a0 join w2000p a1 on a1.w = a0.id join w2000p a2 on a2.w = a0.v join w20v a3 on a3.v = a0.id where a2.id = 3
+select a3.id from t5u a0 join w2000p a1 on a1.w = a0.v join t20v a2 on a2.v = a1.v join w2000p a3 on a3.v = a2.id where a3.id = 4 order by a3.v
+select a0.id from w20p a0 join t200v a1 on a1.id = a0.v join t200u a2 on a2.id = a0.id where a0.id = 4 and a2.v > 2 order by a0.id
+select count(*) from w2000p a0 join w20v a1 on a1.id = a0.w join w2000v a2 on a2.w = a1.w join t20n a3 on a3.v = a2.w where a0.id = 0
+select count(*) from t5u a0 join t200v a1 on a1.id = a0.v join w1d a2 on a2.id = a0.id join w2000p a3 on a3.w = a0.v where a3.id = 1
+select count(*) from w20p a0 join t20u a1 on a1.id = a0.v join w20p a2 on a2.w = a0.w join t5u a3 on a3.id = a1.id where a2.id = 1
+select a0.id from t2000n a0 join t200n a1 on a1.id = a0.id join w1d a2 on a2.w = a0.v join w200p a3 on a3.w = a2.w where a3.id = 3 order by a0.v
+select count(*) from w1v a0 join w1d a1 on a1.id = a0.id join w1p a2 on a2.v = a0.id where a2.id = 2
+select a0.id from w20p a0 join t200n a1 on a1.id = a0.w join w20v a2 on a2.w = a1.v where a0.id = 1 order by a0.v
+select count(*) from w200p a0 join w200v a1 on a1.v = a0.v join t20n a2 on a2.id = a0.id join t200v a3 on a3.id = a1.v where a0.id = 0
+select a2.id from w1d a0 join t1u a1 on a1.v = a0.v join w200p a2 on a2.v = a1.v join t2000n a3 on a3.v = a2.id where a2.id = 2 order by a2.w
+select count(*) from w20p a0 join t200u a1 on a1.v = a0.v join t20u a2 on a2.v = a1.id join w20p a3 on a3.w = a2.id where a0.id = 4
+select count(*) from w2000p a0 join w200p a1 on a1.w = a0.id join w200v a2 on a2.id = a0.w join w20p a3 on a3.v = a2.id where a3.id = 0
+select count(*) from w20v a0 join w20p a1 on a1.w = a0.v join w1v a2 on a2.w = a1.v join t1u a3 on a3.v = a1.w where a1.id = 4
+select count(*) from w20d a0 join w2000p a1 on a1.v = a0.w join w200v a2 on a2.v = a0.id join w1v a3 on a3.id = a1.w where a1.id = 5 and a2.v between 2 and 5
+select count(*) from w200p a0 join w20v a1 on a1.id = a0.w join w1p a2 on a2.v = a1.w where a2.id = 1
+select a1.id from t200v a0 join w1d a1 on a1.id = a0.v join w200p a2 on a2.w = a0.v where a2.id = 4 order by a1.v
+select count(*) from t20v a0 join w200v a1 on a1.v = a0.id join w2000p a2 on a2.w = a1.w join t20n a3 on a3.v = a0.id where a2.id = 1 and a0.v between 2 and 5
+select count(*) from w200v a0 join w1p a1 on a1.v = a0.v join t200u a2 on a2.id = a1.w where a1.id = 1
+select a1.id from w200p a0 join t20u a1 on a1.id = a0.id join t2000u a2 on a2.v = a0.v join t20n a3 on a3.v = a0.v where a0.id = 2 and a1.id > 2 order by a1.v
+select count(*) from w2000p a0 join w200p a1 on a1.w = a0.v join w20v a2 on a2.v = a0.w where a1.id = 4
+select a2.id from w1p a0 join t2000u a1 on a1.id = a0.v join w20p a2 on a2.w = a1.id where a0.id = 2 order by a2.v
+select count(*) from t2000u a0 join w1v a1 on a1.v = a0.id join w200p a2 on a2.v = a1.w where a2.id = 3
+select count(*) from t20v a0 join w20p a1 on a1.w = a0.id join t2000u a2 on a2.id = a0.v join w2000v a3 on a3.v = a1.v where a1.id = 3
+select count(*) from w20v a0 join w20p a1 on a1.v = a0.id join t20n a2 on a2.v = a1.w where a1.id = 5
+select count(*) from w200p a0 join w20p a1 on a1.id = a0.v join t200n a2 on a2.id = a0.v where a0.id = 4
+select count(*) from t1u a0 join w200p a1 on a1.w = a0.id join w1v a2 on a2.w = a0.id join w200v a3 on a3.w = a2.w where a1.id = 3
+select count(*) from w1d a0 join w1p a1 on a1.v = a0.v join w2000v a2 on a2.id = a1.w where a1.id = 1 and a2.v = 3
+select count(*) from w1d a0 join t20v a1 on a1.v = a0.v join w1p a2 on a2.w = a1.v where a2.id = 5
+select a2.id from w200d a0 join t2000n a1 on a1.id = a0.id join t1u a2 on a2.v = a1.id join w20p a3 on a3.v = a0.v where a3.id = 4 order by a2.id
+select count(*) from w2000p a0 join w20p a1 on a1.v = a0.v join t2000u a2 on a2.v = a0.v join w1v a3 on a3.w = a2.v where a0.id = 4
+select a2.id from t1n a0 join w20p a1 on a1.v = a0.v join w200v a2 on a2.w = a0.v where a1.id = 1 order by a2.w
+select count(*) from w200p a0 join w2000p a1 on a1.id = a0.v join w1d a2 on a2.w = a0.v join w200d a3 on a3.id = a2.v where a0.id = 0
+select count(*) from w1v a0 join t2000n a1 on a1.v = a0.id join w20p a2 on a2.v = a0.id where a2.id = 5
+select count(*) from t20u a0 join t2000n a1 on a1.v = a0.id join w200p a2 on a2.v = a1.id where a2.id = 1 and a1.v = 3
+select count(*) from w20d a0 join w20p a1 on a1.v = a0.id join t1n a2 on a2.v = a0.id where a1.id = 2
+select count(*) from w20p a0 join w2000v a1 on a1.id = a0.v join t200u a2 on a2.id = a0.id where a0.id = 2
+select count(*) from w2000p a0 join w200d a1 on a1.w = a0.v join t200n a2 on a2.id = a1.w where a0.id = 5 and a0.id = 3
+select count(*) from t5u a0 join w1p a1 on a1.v = a0.v join t200n a2 on a2.id = a0.id where a1.id = 5
+select a0.id from t1u a0 join w1p a1 on a1.w = a0.id join w200p a2 on a2.w = a0.v join t20v a3 on a3.id = a2.v where a1.id = 2 order by a0.v
+select count(*) from t5u a0 join t20n a1 on a1.id = a0.id join w1p a2 on a2.w = a1.v where a2.id = 2
+select a2.id from t200v a0 join w2000v a1 on a1.v = a0.v join w2000p a2 on a2.v = a0.v where a2.id = 1 order by a2.v
+select count(*) from t1u a0 join w2000p a1 on a1.w = a0.id join w1v a2 on a2.id = a0.id join t20v a3 on a3.id = a0.v where a1.id = 5 and a3.v = 3
+select a2.id from w2000d a0 join w200p a1 on a1.v = a0.id join w200v a2 on a2.w = a0.v where a1.id = 5 order by a2.id
+select count(*) from w1p a0 join w1p a1 on a1.v = a0.w join w20p a2 on a2.v = a0.v where a0.id = 0
+select count(*) from w20p a0 join t1u a1 on a1.v = a0.w join t20n a2 on a2.id = a0.id where a0.id = 0
+select a1.id from t200u a0 join t2000u a1 on a1.v = a0.v join w20v a2 on a2.v = a0.v join w1p a3 on a3.v = a2.w where a3.id = 3 order by a1.v
+select count(*) from t5u a0 join w200p a1 on a1.v = a0.id join w20d a2 on a2.w = a0.v join w20v a3 on a3.id = a2.id where a1.id = 0
+select count(*) from w1d a0 join t200n a1 on a1.id = a0.v join w2000v a2 on a2.w = a0.w join w2000p a3 on a3.v = a1.v where a3.id = 5 and a2.id > 2
+select count(*) from t1n a0 join w1p a1 on a1.w = a0.id join w20d a2 on a2.w = a1.w where a1.id = 4 and a1.id > 2
+select a1.id from w2000d a0 join w2000p a1 on a1.v = a0.id join t20v a2 on a2.v = a1.v join w20p a3 on a3.v = a1.v where a3.id = 3 order by a1.v
+select a2.id from w20p a0 join w200d a1 on a1.id = a0.v join w1p a2 on a2.id = a1.w where a0.id = 4 and a2.v between 2 and 5 order by a2.id
+select a2.id from w1p a0 join w2000p a1 on a1.v = a0.w join t1u a2 on a2.id = a0.v where a0.id = 0 order by a2.v
+select count(*) from w2000p a0 join t200n a1 on a1.v = a0.w join t200v a2 on a2.v = a0.w where a0.id = 4
+select count(*) from w200v a0 join t200n a1 on a1.v = a0.id join t1n a2 on a2.v = a0.w join w200p a3 on a3.w = a1.id where a3.id = 0 and a0.v between 2 and 5
+select count(*) from w2000v a0 join w20v a1 on a1.v = a0.v join w20v a2 on a2.w = a1.v join w200p a3 on a3.w = a0.id where a3.id = 0
+select count(*) from w20p a0 join w1d a1 on a1.id = a0.id join w2000d a2 on a2.v = a0.id join w2000p a3 on a3.w = a2.id where a3.id = 3 and a0.w between 2 and 5
+select a2.id from w1p a0 join w200v a1 on a1.w = a0.v join t5u a2 on a2.id = a1.id join t200n a3 on a3.v = a2.id where a0.id = 4 and a3.id > 2 order by a2.v
+select count(*) from w2000p a0 join t5u a1 on a1.id = a0.w join w20p a2 on a2.w = a0.w join w20v a3 on a3.id = a2.w where a2.id = 1 and a0.id between 2 and 5
+select count(*) from t2000u a0 join w200p a1 on a1.v = a0.v join t200v a2 on a2.v = a1.id where a1.id = 1
+select count(*) from w2000p a0 join t1n a1 on a1.v = a0.v join w2000d a2 on a2.w = a0.id join w200d a3 on a3.w = a2.v where a0.id = 5
+select count(*) from w20p a0 join w20d a1 on a1.id = a0.w join t20n a2 on a2.v = a0.v join w1v a3 on a3.id = a2.id where a0.id = 3
+select count(*) from t20n a0 join t20n a1 on a1.v = a0.v join w20p a2 on a2.w = a1.v join t1n a3 on a3.id = a1.id where a2.id = 4
+select count(*) from w200p a0 join t20u a1 on a1.id = a0.id join t1u a2 on a2.v = a0.v where a0.id = 3
+select count(*) from t20v a0 join w200d a1 on a1.id = a0.v join w20p a2 on a2.v = a1.v where a2.id = 0
+select count(*) from w1d a0 join t200n a1 on a1.id = a0.v join w20v a2 on a2.w = a1.v join w1p a3 on a3.w = a0.v where a3.id = 2 and a1.v = 3
+select count(*) from w2000v a0 join t20u a1 on a1.id = a0.id join w2000p a2 on a2.w = a0.id join w200d a3 on a3.v = a1.v where a2.id = 3
+select a0.id from w2000d a0 join w20p a1 on a1.id = a0.v join w200v a2 on a2.id = a1.v where a1.id = 2 order by a0.v
+select a1.id from w2000d a0 join t20u a1 on a1.id = a0.v join w200p a2 on a2.v = a1.id where a2.id = 1 order by a1.id
+select count(*) from t1u a0 join w1v a1 on a1.w = a0.v join w1p a2 on a2.w = a1.v where a2.id = 3
+select count(*) from w2000p a0 join w2000v a1 on a1.w = a0.v join t20u a2 on a2.v = a0.v where a0.id = 2 and a0.id > 2
+select a0.id from w200d a0 join w200v a1 on a1.v = a0.id join w1p a2 on a2.v = a1.w where a2.id = 2 and a0.v > 2 order by a0.w
+select count(*) from t1u a0 join w20p a1 on a1.v = a0.v join w20v a2 on a2.w = a0.id where a1.id = 5 and a0.id > 2
+select a3.id from w2000v a0 join w20d a1 on a1.id = a0.v join w200d a2 on a2.id = a1.id join w2000p a3 on a3.w = a1.w where a3.id = 1 and a1.id = 3 order by a3.v
+select count(*) from t1n a0 join w200d a1 on a1.id = a0.v join t20n a2 on a2.id = a0.v join w2000p a3 on a3.v = a1.w where a3.id = 0
+select count(*) from w200p a0 join t2000n a1 on a1.v = a0.v join t1u a2 on a2.id = a1.id join t20n a3 on a3.v = a0.w where a0.id = 4
+select count(*) from w20p a0 join t200n a1 on a1.id = a0.v join w2000p a2 on a2.v = a1.v join t200n a3 on a3.v = a1.v where a2.id = 1 and a0.v > 2
+select count(*) from w1p a0 join t1n a1 on a1.id = a0.v join t20v a2 on a2.id = a1.v where a0.id = 5 and a1.v between 2 and 5
+select count(*) from t2000n a0 join w200p a1 on a1.id = a0.v join t2000n a2 on a2.id = a1.id join w2000p a3 on a3.v = a0.id where a3.id = 0
+select count(*) from t200u a0 join t5u a1 on a1.v = a0.id join t20n a2 on a2.v = a1.id join w1p a3 on a3.w = a2.id where a3.id = 0
+select count(*) from w200p a0 join w2000d a1 on a1.v = a0.v join w2000p a2 on a2.v = a1.w join w2000v a3 on a3.id = a1.id where a2.id = 5
+select a0.id from w200d a0 join w20p a1 on a1.v = a0.v join w200d a2 on a2.id = a0.w join t200v a3 on a3.id = a1.v where a1.id = 1 order by a0.id
+select count(*) from w20p a0 join t2000n a1 on a1.v = a0.w join w1p a2 on a2.v = a1.v join w1d a3 on a3.id = a1.id where a2.id = 2
+select count(*) from w1v a0 join w1v a1 on a1.w = a0.id join w2000p a2 on a2.w = a1.v join w1v a3 on a3.id = a1.v where a2.id = 2
+select a1.id from w20p a0 join w1p a1 on a1.id = a0.v join w1d a2 on a2.id = a0.w join t200u a3 on a3.id = a0.v where a0.id = 1 and a1.v between 2 and 5 order by a1.id
+select count(*) from w1v a0 join w1p a1 on a1.w = a0.w join w1d a2 on a2.w = a1.w where a1.id = 0 and a0.v = 3
+select a0.id from w20p a0 join w200v a1 on a1.w = a0.w join t200u a2 on a2.id = a0.id where a0.id = 1 order by a0.id
+select count(*) from w2000d a0 join w20d a1 on a1.v = a0.w join w2000p a2 on a2.w = a1.v join w200p a3 on a3.id = a2.v where a2.id = 4
+select a2.id from t20n a0 join w2000d a1 on a1.id = a0.id join t1u a2 on a2.id = a1.v join w200p a3 on a3.v = a2.v where a3.id = 2 order by a2.id
+select a1.id from t2000n a0 join w200p a1 on a1.w = a0.id join w1p a2 on a2.id = a1.v where a1.id = 2 order by a1.v
+select a0.id from w20p a0 join w1v a1 on a1.w = a0.v join w200v a2 on a2.v = a1.w join t200u a3 on a3.id = a0.v where a0.id = 5 order by a0.id
+select count(*) from w1v a0 join t1n a1 on a1.v = a0.w join t200v a2 on a2.v = a0.id join w20p a3 on a3.v = a2.id where a3.id = 2
 EOF
 
 # the engine's plans, one PREPARE each, in one session

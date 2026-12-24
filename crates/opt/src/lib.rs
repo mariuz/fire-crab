@@ -1599,11 +1599,23 @@ fn plan_chain(
                     // both depend on other streams
                     continue;
                 }
+                // a unique WHERE equality is priced in `cand`, when it is
+                // the index the stream's WHERE scan takes
                 let unique_eq = list.iter().any(|(c, k, _)| {
                     *k == 'e' && indexes[s].iter().any(|ix| ix.unique && ix.matches(c))
                 });
-                if unique_eq && !joined.is_empty() {
-                    return Err("a unique WHERE equality beside a join index: makeInversion's choice unconverted".into());
+                // the index the WHERE scan takes (as `inv_of` picks it):
+                // unique, with every segment equal
+                let depth_of = |x: &IndexInfo| x.columns.iter().take_while(|col| {
+                    list.iter().map(|e| &e.0).chain(deep[s].iter().map(|e| &e.0)).any(|w| w.eq_ignore_ascii_case(col))
+                }).count();
+                let taken_unique = indexes[s]
+                    .iter()
+                    .filter(|x| x.matches(wcol) && !x.descending)
+                    .min_by_key(|x| (std::cmp::Reverse(depth_of(x)), x.id))
+                    .is_some_and(|x| x.unique && x.columns.iter().all(|col| list.iter().any(|(c, k, _)| *k == 'e' && c.eq_ignore_ascii_case(col))));
+                if unique_eq && !joined.is_empty() && !taken_unique {
+                    return Err("a unique WHERE equality beside a join index, not the WHERE scan's index: unconverted".into());
                 }
             }
             // the ORDER BY's navigation candidates: every stream's base
@@ -2653,6 +2665,13 @@ fn plan_chain_costed(
         // (Retrieval::getInversion -> applyFilters): their backoff starts
         // past the matched conjuncts, and the record fetches the cost
         // counts are the filtered ones
+        // makeInversion: a unique full equality of the stream's own WHERE
+        // beats any non-unique join index (betterInversion), and one
+        // unique index is enough - the join index is never taken, and the
+        // stream depends on no other (a unique join match, returned at
+        // once, still wins)
+        let unique_where = inv_of[s].as_ref().is_some_and(|(ix, _, _)| walk(s, ix, &[]).is_some_and(|w| w.unique));
+        let best = if unique_where && !best.as_ref().is_some_and(|h| h.unique) { None } else { best };
         match best {
             None => match &inv_of[s] {
                 None => {

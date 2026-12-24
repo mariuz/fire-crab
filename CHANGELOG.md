@@ -114,6 +114,22 @@ A compound index whose later segments a WHERE comparison reaches is priced
 in costed joins. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1267 of 2893.
 
+## 2026-12-24 — a unique WHERE equality beside a join index (`crates/opt`)
+
+- A stream whose WHERE fixes a unique index by equality - a primary key,
+  say - beside an index on its join column now reaches the costed
+  search; it had been declined.
+- A unique full equality beats any non-unique index in betterInversion,
+  and makeInversion stops at one unique index: the join index is never
+  taken, the stream depends on no other, and its ON equalities are
+  filters on it. A unique join match, which makeInversion returns at
+  once, still wins.
+- Over 500 generated joins on the W tables' primary keys, 258 declined or
+  wrong now come out as the engine plans them; none is newly wrong. The
+  18 earlier sets are unchanged. Most of the 94 still declined compare
+  two indexed columns of one stream in the WHERE.
+- `qa/join-order.sh`: 100 more statements (1404).
+
 ## v0.5.50 — 2026-12-24
 
 A join led by a stream walking its ORDER BY index is planned in costed
