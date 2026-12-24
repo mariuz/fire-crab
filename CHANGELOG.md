@@ -121,6 +121,20 @@ Several WHERE indexes on one stream, a unique equality among them, are
 planned in costed joins as makeInversion chooses. The full sweep: 659 gates, 31,369 checks the same as the engine.
 The upstream suite: 1265 of 2893.
 
+## 2026-12-24 — first-rows rivers after a pending sort (`crates/opt`)
+
+- A FIRST n statement with an ORDER BY no index walks is priced as the
+  engine prices it. The search's first river still sees the sort, so it
+  looks at a single row only for a navigated lead; but formRiver clears
+  the sort once that river is formed, and every later river is priced in
+  full first-rows mode, each stream at one row. Such a river now loops
+  through an index where fcopt had hashed (InnerJoin::estimateCost,
+  formRiver).
+- All 318 of the generated FIRST n versions of the chain ORDER BYs are
+  now answered as the engine plans them (5 had been wrong); every chain
+  corpus and the 500 W-table joins are unchanged. The join-order gate
+  grows to 1549 statements, 50 of them FIRST 3 chains.
+
 ## 2026-12-24 — several WHERE indexes on one stream (`crates/opt`)
 
 - A stream whose WHERE compares several indexed columns - a unique one

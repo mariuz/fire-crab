@@ -156,6 +156,12 @@
 # or with more the running total, the walk's already in it - times the
 # walk's again (Retrieval::makeInversion, getInversion).
 #
+# The last 50 are FIRST 3 versions of ORDER BY chains, in first-rows mode.
+# With the sort pending, the search's first river looks at a single row only
+# for a navigated lead; formRiver then clears the sort, so every later river
+# is priced in full first-rows mode, its loops at one row each, and may loop
+# where the first would hash (InnerJoin::estimateCost, formRiver).
+#
 #   qa/join-order.sh
 #
 # Builds its own scratch database.
@@ -1940,6 +1946,56 @@ select a0.id from w200p a0 join t1n a1 on a1.id = a0.v join t200n a2 on a2.v = a
 select count(*) from t2000n a0 join w2000p a1 on a1.w = a0.id join w20d a2 on a2.id = a0.id where a1.id = 5 and a2.id = 3
 select count(*) from t20n a0 join w200p a1 on a1.v = a0.v join w1d a2 on a2.w = a0.v join w2000p a3 on a3.id = a0.id where a1.id = 5 and a2.w > 2
 select count(*) from w200d a0 join w200p a1 on a1.w = a0.w join w1v a2 on a2.id = a1.id join t20v a3 on a3.v = a2.id where a1.id = 0 and a1.w = 3
+select first 3 a0.id from c2000d a0 join c2000c a1 on a1.v = a0.id join c2000c a2 on a2.v = a1.id where a1.id > 2 and a2.id = 3 order by a0.id desc
+select first 3 a0.id from c20d a0 join c5x a1 on a1.id = a0.id where a1.v between 2 and 5 order by a0.v desc
+select first 3 a2.id from c200c a0 join c200q a1 on a1.id = a0.id join c1x a2 on a2.id = a0.id where a1.v < 4 order by a2.id
+select first 3 a1.id from c1q a0 join c200c a1 on a1.id = a0.id join c200r a2 on a2.v = a0.id where a0.id between 2 and 5 and a1.w between 2 and 5 order by a1.id
+select first 3 a1.id from c200r a0 join c20d a1 on a1.v = a0.id join c1q a2 on a2.v = a1.id join c200d a3 on a3.v = a2.id where a3.w between 2 and 5 and a1.w = 0 order by a1.v desc
+select first 3 a2.id from c200r a0 join c20r a1 on a1.id = a0.id join c200q a2 on a2.id = a1.id order by a2.v
+select first 3 a1.id from c20q a0 join c200x a1 on a1.v = a0.id join c1q a2 on a2.v = a1.id order by a1.v
+select first 3 a2.id from c200d a0 join c2000x a1 on a1.v = a0.v join c5r a2 on a2.v = a0.id order by a2.id
+select first 3 a0.id from c2000r a0 join c1x a1 on a1.id = a0.id join c5d a2 on a2.v = a1.v join c2000r a3 on a3.id = a0.id where a2.w between 2 and 5 and a0.id between 2 and 5 order by a0.id
+select first 3 a1.id from c5x a0 join c5r a1 on a1.v = a0.v join c200q a2 on a2.v = a0.id order by a1.id desc
+select first 3 a2.id from c2000x a0 join c1c a1 on a1.id = a0.id join c200d a2 on a2.id = a0.v where a0.id between 2 and 5 order by a2.v desc
+select first 3 a0.id from c200x a0 join c5r a1 on a1.v = a0.id join c200q a2 on a2.v = a0.id order by a0.id
+select first 3 a2.id from c1q a0 join c5r a1 on a1.id = a0.v join c20x a2 on a2.v = a1.id join c1q a3 on a3.id = a2.id where a0.id > 2 and a2.w between 2 and 5 order by a2.id desc
+select first 3 a1.id from c1x a0 join c1r a1 on a1.id = a0.id join c5d a2 on a2.v = a0.v where a0.id = 0 and a1.id = 0 order by a1.id desc
+select first 3 a1.id from c200r a0 join c2000q a1 on a1.v = a0.v where a1.id between 2 and 5 and a0.v > 2 order by a1.v desc
+select first 3 a0.id from c20c a0 join c5r a1 on a1.id = a0.id order by a0.v
+select first 3 a1.id from c1r a0 join c20c a1 on a1.id = a0.id order by a1.id desc
+select first 3 a1.id from c20c a0 join c1d a1 on a1.v = a0.v join c20r a2 on a2.id = a1.id join c20x a3 on a3.id = a1.v where a3.v between 2 and 5 order by a1.id
+select first 3 a0.id from c20c a0 join c20r a1 on a1.id = a0.id order by a0.id desc
+select first 3 a2.id from c1x a0 join c200x a1 on a1.id = a0.id join c5d a2 on a2.id = a0.v order by a2.id
+select first 3 a1.id from c2000r a0 join c5d a1 on a1.v = a0.id join c2000d a2 on a2.v = a1.id where a0.id < 4 order by a1.id desc
+select first 3 a0.id from c20x a0 join c200c a1 on a1.id = a0.v join c200d a2 on a2.id = a1.id where a0.w = 0 and a2.v > 2 order by a0.id
+select first 3 a0.id from c1r a0 join c20x a1 on a1.id = a0.id where a0.w < 4 order by a0.v
+select first 3 a2.id from c200x a0 join c5c a1 on a1.v = a0.v join c200d a2 on a2.id = a0.id order by a2.id
+select first 3 a0.id from c2000q a0 join c20d a1 on a1.id = a0.id join c2000d a2 on a2.v = a0.v where a1.id = 3 and a0.v > 2 order by a0.id
+select first 3 a1.id from c1c a0 join c1x a1 on a1.id = a0.id join c2000q a2 on a2.v = a1.id where a0.id = 0 and a1.v > 2 order by a1.id desc
+select first 3 a1.id from c2000r a0 join c5x a1 on a1.v = a0.id join c2000r a2 on a2.id = a0.id join c5d a3 on a3.id = a1.id where a2.w = 0 order by a1.id desc
+select first 3 a1.id from c5x a0 join c200q a1 on a1.id = a0.id join c1x a2 on a2.v = a0.v order by a1.id
+select first 3 a0.id from c200x a0 join c2000q a1 on a1.id = a0.id order by a0.id
+select first 3 a1.id from c200q a0 join c20c a1 on a1.id = a0.v join c200r a2 on a2.id = a0.id join c20q a3 on a3.v = a0.v where a3.id < 4 and a0.w > 2 order by a1.v desc
+select first 3 a0.id from c5c a0 join c20q a1 on a1.v = a0.id join c1r a2 on a2.id = a0.id order by a0.id desc
+select first 3 a1.id from c20r a0 join c1r a1 on a1.id = a0.id join c5r a2 on a2.id = a0.v where a0.v = 3 order by a1.v desc
+select first 3 a1.id from c2000r a0 join c200c a1 on a1.id = a0.v where a1.w < 4 order by a1.id
+select first 3 a2.id from c2000d a0 join c200d a1 on a1.id = a0.id join c20r a2 on a2.id = a1.v where a1.id = 0 and a0.w = 0 order by a2.v desc
+select first 3 a0.id from c1c a0 join c2000d a1 on a1.v = a0.v join c200x a2 on a2.v = a0.id order by a0.id desc
+select first 3 a0.id from c20c a0 join c2000r a1 on a1.id = a0.id order by a0.v
+select first 3 a2.id from c5c a0 join c2000q a1 on a1.id = a0.id join c1c a2 on a2.v = a1.v join c1x a3 on a3.id = a2.id order by a2.id
+select first 3 a2.id from c5r a0 join c200d a1 on a1.v = a0.id join c2000x a2 on a2.v = a1.id where a1.id between 2 and 5 order by a2.v
+select first 3 a2.id from c5d a0 join c1d a1 on a1.v = a0.id join c2000d a2 on a2.id = a1.v join c200d a3 on a3.v = a0.id where a2.id < 4 order by a2.v desc
+select first 3 a0.id from c20r a0 join c2000x a1 on a1.v = a0.id join c1x a2 on a2.id = a1.v where a0.id = 3 order by a0.v
+select first 3 a2.id from c5x a0 join c1d a1 on a1.id = a0.id join c20c a2 on a2.v = a1.v join c5r a3 on a3.id = a2.v where a0.id between 2 and 5 order by a2.id
+select first 3 a0.id from c200q a0 join c20d a1 on a1.id = a0.id join c200r a2 on a2.id = a0.v order by a0.id desc
+select first 3 a2.id from c1q a0 join c1q a1 on a1.v = a0.id join c20d a2 on a2.id = a1.id order by a2.v
+select first 3 a1.id from c200r a0 join c2000c a1 on a1.id = a0.v join c2000q a2 on a2.id = a0.id order by a1.v desc
+select first 3 a2.id from c1c a0 join c2000r a1 on a1.v = a0.id join c200q a2 on a2.id = a0.v order by a2.id desc
+select first 3 a0.id from c200x a0 join c5r a1 on a1.id = a0.id join c1x a2 on a2.v = a0.id where a2.v = 3 and a0.id = 3 order by a0.v
+select first 3 a1.id from c2000c a0 join c2000r a1 on a1.id = a0.id join c1x a2 on a2.id = a0.id where a0.id > 2 order by a1.v
+select first 3 a2.id from c20r a0 join c5x a1 on a1.id = a0.id join c200r a2 on a2.v = a0.v order by a2.v
+select first 3 a1.id from c5c a0 join c2000q a1 on a1.v = a0.id join c20x a2 on a2.id = a0.id where a0.v = 0 order by a1.id
+select first 3 a2.id from c1q a0 join c5c a1 on a1.v = a0.id join c20c a2 on a2.id = a1.v where a2.v = 0 and a0.id > 2 order by a2.v desc
 EOF
 
 # the engine's plans, one PREPARE each, in one session

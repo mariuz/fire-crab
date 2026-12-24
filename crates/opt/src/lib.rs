@@ -3028,9 +3028,10 @@ fn plan_chain_costed(
                     // InnerJoin::estimateCost: first-rows mode with no sort
                     // pending looks at a single row, as a unique retrieval
                     // does
-                    // (a navigated lead counts as no sort pending)
+                    // (a navigated lead counts as no sort pending; formRiver
+                    // clears sortPtr, so rivers after the first see none)
                     let lead_walks = active.is_empty() && rivers.is_empty() && navigate(s, cand(s, &[])).1;
-                    let first_rows = favor_first && (!ordered || lead_walks);
+                    let first_rows = favor_first && (!ordered || !rivers.is_empty() || lead_walks);
                     if (c.unique || first_rows) && current > MINIMUM_CARDINALITY {
                         current = MINIMUM_CARDINALITY;
                     }

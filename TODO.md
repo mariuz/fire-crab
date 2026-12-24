@@ -260,9 +260,8 @@ tests that met one:
       stream's WHERE matches - 86 more, none wrong; since 2026-12-24 a join led by a navigated
       stream - every declined statement of the 18 generated sets answered, none newly wrong; since
       2026-12-24 several WHERE indexes on one stream, a unique equality among them - all 500 of 500
-      generated, 354 more, none wrong),
-      first-rows mode with a SORT pending, where fcopt hashes a stream the engine joins by index (5 of
-      318 generated FIRST n joins),
+      generated, 354 more, none wrong; since 2026-12-24 first-rows rivers after a pending sort -
+      all 318 generated FIRST n joins),
       views among the streams, outer joins in
       longer chains, FULL joins; explained plans for nested HASH rivers and sorted GROUP BYs; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
