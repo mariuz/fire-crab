@@ -268,9 +268,10 @@ pub struct XScan {
 /// column types and the statement's referenced fields.
 #[derive(Clone, Debug, PartialEq)]
 pub enum XNode {
-    /// a stream's retrieval: its table, its alias (None: unaliased), and
-    /// its index scans (none: a Full Scan)
-    Stream { table: String, alias: Option<String>, scans: Vec<XScan> },
+    /// a stream's retrieval: its table, its alias (None: unaliased), its
+    /// index scans (none: a Full Scan), and the index it WALKS for the
+    /// sort (navigation: no Bitmap, the walk's own bounds)
+    Stream { table: String, alias: Option<String>, scans: Vec<XScan>, walk: Option<XScan> },
     /// a FilteredStream over its input (applyBoolean)
     Filter(Box<XNode>),
     /// `Nested Loop Join (inner)` over its inputs in order
@@ -3212,14 +3213,14 @@ fn plan_chain_costed(
     }
     let stream_node = |s: usize, access: Access| PlanNode::Stream(Stream { name: names[s].clone(), access });
     // ---- the explained skeleton, built beside the nodes: a sort above
-    // the join is the caller's to lay out; a walked lead is not yet ----
-    let mut xok = !sort_utilized;
+    // the join is the caller's to lay out ----
+    let mut xok = true;
     let x_stream = |s: usize, c: &Cand| -> XNode {
         // an alias is the bare quoted name; an unaliased stream the
         // schema-qualified table
         let alias = (!names[s].contains('.')).then(|| names[s].trim_matches('"').to_string());
         let scans = c.scans.iter().map(|(i, d)| XScan { index: i.clone(), desc: d.clone() }).collect();
-        let x = XNode::Stream { table: tables[s].clone(), alias, scans };
+        let x = XNode::Stream { table: tables[s].clone(), alias, scans, walk: None };
         // its own conjuncts are checked at it: its WHERE (with the copies
         // distributeEqualities makes onto it), and - two of its own
         // columns in one class - the copy between them
@@ -3264,8 +3265,23 @@ fn plan_chain_costed(
                 let c = base(*s);
                 let nav_ix = nav[*s].as_ref().unwrap().name.clone();
                 let filter: Vec<String> = c.access.iter().map(|a| a.name.clone()).filter(|a| *a != nav_ix).collect();
+                // explained: the walk alone (beside other indexes, or down
+                // a descending index, not laid out)
+                let nix = nav[*s].as_ref().unwrap();
+                if !filter.is_empty() || nix.descending {
+                    xok = false;
+                }
+                let desc = walk(*s, nix, &[]).map_or_else(|| "Full Scan".to_string(), |w| w.desc);
+                let x = match x_stream(*s, &Cand { scans: Vec::new(), ..c.clone() }) {
+                    XNode::Filter(inner) => match *inner {
+                        XNode::Stream { table, alias, .. } => XNode::Filter(Box::new(XNode::Stream { table, alias, scans: Vec::new(), walk: Some(XScan { index: nav_ix.clone(), desc }) })),
+                        _ => unreachable!(),
+                    },
+                    XNode::Stream { table, alias, .. } => XNode::Stream { table, alias, scans: Vec::new(), walk: Some(XScan { index: nav_ix.clone(), desc }) },
+                    _ => unreachable!(),
+                };
+                xs.push(x);
                 rsbs.push((stream_node(*s, Access::Order { nav: nav_ix, filter }), card[*s] * c.sel));
-                xok = false;
                 placed.push(*s);
                 continue;
             }

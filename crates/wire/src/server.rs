@@ -67252,7 +67252,14 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
                     go(part, depth + 1, lines, buffer_len, field, table_of)?;
                 }
             }
-            XNode::Stream { table, alias, scans } => {
+            XNode::Stream { table, alias, walk: Some(w), scans } => {
+                if !scans.is_empty() {
+                    return None;
+                }
+                push(lines, depth, format!("{} Access By ID", table_of(table, alias)));
+                push(lines, depth + 1, format!("Index \"PUBLIC\".\"{}\" {}", w.index, w.desc));
+            }
+            XNode::Stream { table, alias, scans, walk: None } => {
                 if scans.is_empty() {
                     push(lines, depth, format!("{} Full Scan", table_of(table, alias)));
                 } else {

@@ -140,11 +140,16 @@ The upstream suite: 1267 of 2893.
   fields, rounded up to 8, then per stream its record number and
   transaction (8 bytes each) and its dbkey-valid byte, rounded up to 4.
   Laid out where every data field is 4-byte aligned; a FIRST n under a
-  sort (the engine refetches) and a walked lead are not yet.
-- Over the 20 generated corpora about 1,060 more explained trees are the
-  engine's, about 8,100 of 8,618; the one that differs is a statement
+  sort (the engine refetches) is not yet.
+- A join led by a stream that walks its index for the sort is explained:
+  `Table .. Access By ID` over `Index .. <scan>` with no `Bitmap` - the
+  navigation - named by the walk's own bounds (`Full Scan` with none,
+  `upper bound: 1/2` for a copied `< 4`). A walk beside other indexes, or
+  down a descending index, is not laid out yet.
+- Over the 20 generated corpora about 1,100 more explained trees are the
+  engine's, about 8,130 of 8,618; the one that differs is a statement
   whose plan line is one of opt's two known misses. The join-order gate
-  explains 1300 of its 1549 statements, its new floor.
+  explains 1321 of its 1549 statements, its new floor.
 
 ## v0.5.53 — 2026-12-24
 
