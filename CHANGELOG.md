@@ -64,7 +64,8 @@ v0.5.50 (2026-12-24) joins led by a navigated stream,
 v0.5.51 (2026-12-24) several WHERE indexes on one stream,
 v0.5.52 (2026-12-24) first-rows rivers after a pending sort,
 v0.5.53 (2026-12-24) plans of joins with a WHERE or an ORDER BY,
-v0.5.54 (2026-12-24) explained plans of sorted joins. The full per-increment record is the git
+v0.5.54 (2026-12-24) explained plans of sorted joins,
+v0.5.55 (2026-12-25) explained plans of FIRST n and of walks beside indexes. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -134,6 +135,12 @@ The upstream suite: 1267 of 2893.
 
 Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
+The upstream suite: 1271 of 2893.
+
+## v0.5.55 — 2026-12-25
+
+FIRST n under a sort (with its Refetch) and walks beside other indexes
+get the engine's explained tree: every join of the join-order gate now does. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
 ## 2026-12-25 — explained plans of FIRST n under a sort and of walks beside indexes (`crates/opt`, `crates/wire`)
