@@ -52,7 +52,8 @@ v0.5.38 (2026-12-23) join order with a WHERE,
 v0.5.39 (2026-12-23) ORDER BY and indexed filters in costed joins,
 v0.5.40 (2026-12-23) WHERE indexes beside join indexes, the engine's table size estimate,
 v0.5.41 (2026-12-23) filters on join columns, a comparison's copies over its class,
-v0.5.42 (2026-12-23) ORDER BY navigation candidates in costed joins. The full per-increment record is the git
+v0.5.42 (2026-12-23) ORDER BY navigation candidates in costed joins,
+v0.5.43 (2026-12-24) compound indexes in costed joins. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -87,6 +88,12 @@ More queries read an index as the engine does, CREATE INDEX waits for
 a table's unfinished writers, and an index expression that fails names itself. The full sweep: 650 gates, 30,966 checks the same as the engine. The sweep's one new result, the concurrency gate's writer-wait check failing on the
 engine and fc alike under the full load, passed twice when the gate ran alone.
 The upstream suite: 1218 of 2893.
+
+## v0.5.43 — 2026-12-24
+
+A join among tables with compound indexes is planned: an index matched
+on its leading segment or deeper, as the engine prices it. The full sweep: 659 gates, 31,369 checks the same as the engine.
+The upstream suite: 1266 of 2894.
 
 ## 2026-12-24 — compound indexes in costed joins (`crates/opt`)
 
