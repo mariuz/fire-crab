@@ -66857,6 +66857,24 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, S
 /// join's own rows. Where opt refuses, no line (as before).
 fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> {
     let dbr = db.as_ref()?;
+    // a VIEW among the streams: planned as its base tables (see
+    // [expand_join_views]), the statement without it planned instead
+    match expand_join_views(dbr, sql) {
+        None => return None,
+        Some(Some((flat, names))) => {
+            let (mut line, mut explained) = join_plan_text(db, &flat)?;
+            for (tok, shown) in &names {
+                let q = format!("\"{tok}\"");
+                line = line.replace(&q, shown);
+                explained = explained.replace(&q, shown);
+            }
+            if names.iter().any(|(tok, _)| line.contains(tok.as_str()) || explained.contains(tok.as_str())) {
+                return None;
+            }
+            return Some((line, explained));
+        }
+        Some(None) => {}
+    }
     let (proj, table, wher, group, having, order) = split_query(sql)?;
     let up_tab = mask_literals(&table.to_ascii_uppercase());
     if find_word(&up_tab, "JOIN", 0).is_none() && !up_tab.contains(',') {
@@ -66972,6 +66990,291 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     };
     let explained = join_explained(dbr, table, sql, planned, calls_aggregate, group.is_some()).unwrap_or_default();
     Some((format!("\n{line}"), explained))
+}
+
+/// Rewrite every `<qualifier>.<column>` (or bare identifier) of `text`
+/// that `f` maps, outside string literals; the rest is kept as written.
+fn map_column_refs(text: &str, f: &dyn Fn(Option<&str>, &str) -> Option<String>) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' {
+            let start = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\'' {
+                    if i + 1 < b.len() && b[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        if (c.is_ascii_alphabetic() || c == b'_') && (i == 0 || !ident(b[i - 1]) && b[i - 1] != b'.') {
+            let start = i;
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+            let first = &text[start..i];
+            if i + 1 < b.len() && b[i] == b'.' && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_') {
+                let s2 = i + 1;
+                let mut j = s2;
+                while j < b.len() && ident(b[j]) {
+                    j += 1;
+                }
+                let col = &text[s2..j];
+                if let Some(r) = f(Some(first), col) {
+                    out.push_str(&r);
+                } else {
+                    out.push_str(&text[start..j]);
+                }
+                i = j;
+                continue;
+            }
+            // a bare word followed by `(` is a function, not a column
+            let called = text[i..].trim_start().starts_with('(');
+            match (!called).then(|| f(None, first)).flatten() {
+                Some(r) => out.push_str(&r),
+                None => out.push_str(first),
+            }
+            continue;
+        }
+        out.push(c as char);
+        i += 1;
+    }
+    out
+}
+
+/// One FROM item of an inner join: `<table> [<alias>] [ON <condition>]`.
+struct FromItem {
+    name: String,
+    alias: Option<String>,
+    on: Option<String>,
+}
+
+/// The FROM items of an INNER join chain, in order; None for anything
+/// else (an outer or cross join, a comma, a derived table, a quoted name).
+fn inner_join_items(tables: &str) -> Option<Vec<FromItem>> {
+    let up = mask_literals(&tables.to_ascii_uppercase());
+    if up.contains(['"', '(', ',']) || ["LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "USING", "LATERAL", "OUTER"].iter().any(|w| find_word(&up, w, 0).is_some()) {
+        return None;
+    }
+    let mut cuts = vec![0usize];
+    let mut from = 0;
+    while let Some(k) = find_word(&up, "JOIN", from) {
+        cuts.push(k);
+        from = k + 4;
+    }
+    let mut items = Vec::new();
+    for (n, &c) in cuts.iter().enumerate() {
+        let end = cuts.get(n + 1).copied().unwrap_or(tables.len());
+        let mut piece = &tables[c..end];
+        if n > 0 {
+            piece = &piece[4..];
+        }
+        let mut piece = piece.trim();
+        if let Some(k) = find_word(&piece.to_ascii_uppercase(), "INNER", 0) {
+            if piece[k..].trim().eq_ignore_ascii_case("INNER") {
+                piece = piece[..k].trim();
+            }
+        }
+        let pu = piece.to_ascii_uppercase();
+        let (head, on) = match find_word(&pu, "ON", 0) {
+            Some(k) => (piece[..k].trim(), Some(piece[k + 2..].trim().to_string())),
+            None => (piece, None),
+        };
+        if (n == 0) != on.is_none() {
+            return None;
+        }
+        let words: Vec<&str> = head.split_whitespace().collect();
+        let (name, alias) = match words.as_slice() {
+            [t] => (t.to_string(), None),
+            [t, a] => (t.to_string(), Some(a.to_string())),
+            [t, as_, a] if as_.eq_ignore_ascii_case("AS") => (t.to_string(), Some(a.to_string())),
+            _ => return None,
+        };
+        items.push(FromItem { name, alias, on });
+    }
+    Some(items)
+}
+
+/// A VIEW AMONG A JOIN'S STREAMS, as the engine plans it (measured on
+/// 2182): flattened - its base tables are the join's streams, each named
+/// `"<alias>" "<its alias in the view>"`, or `"<alias>" "<schema>"."<table>"`
+/// when the view names it bare - its ON conditions and its WHERE among
+/// the join's own. The statement is rewritten that way, each base table
+/// under a made-up name `<ALIAS>__<NAME>` the caller turns back into the
+/// engine's; the outer statement's `<alias>.<column>` are the view's
+/// columns mapped to its base columns.
+///
+/// Some(None): no view among the streams. None: a view this cannot
+/// flatten - grouped, DISTINCT, sorted, FIRST, over an expression or an
+/// outer join, over another view - or a statement it cannot rewrite.
+#[allow(clippy::type_complexity)]
+fn expand_join_views(db: &Database, sql: &str) -> Option<Option<(String, Vec<(String, String)>)>> {
+    let (proj, table, wher, group, having, order) = split_query(sql)?;
+    let Some(items) = inner_join_items(table) else {
+        return Some(None);
+    };
+    if !items.iter().any(|it| canon_ident(&it.name).is_some_and(|n| is_view(db, &n))) {
+        return Some(None);
+    }
+    if sql.contains('"') {
+        return None;
+    }
+    // per view: its qualifier, and its columns -> base expressions
+    let mut maps: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut names: Vec<(String, String)> = Vec::new();
+    let mut pieces: Vec<String> = Vec::new();
+    let mut view_wheres: Vec<String> = Vec::new();
+    let mut outer_ons: Vec<Option<String>> = Vec::new();
+    for it in &items {
+        let canon = canon_ident(&it.name)?;
+        if !is_view(db, &canon) {
+            pieces.push(match &it.alias {
+                Some(a) => format!("{} {}", it.name, a),
+                None => it.name.clone(),
+            });
+            outer_ons.push(it.on.clone());
+            continue;
+        }
+        let q = it.alias.clone().unwrap_or_else(|| it.name.clone()).to_ascii_uppercase();
+        let vd = view_of(db, &canon)?;
+        let (vproj, vtab, vwhere, vgroup, vhaving, vorder) = split_query(&vd.source)?;
+        if vgroup.is_some() || vhaving.is_some() || vorder.is_some() {
+            return None;
+        }
+        let vpu = vproj.trim_start().to_ascii_uppercase();
+        if ["DISTINCT", "FIRST", "SKIP", "ALL"].iter().any(|w| vpu.starts_with(&format!("{w} "))) {
+            return None;
+        }
+        let bases = inner_join_items(vtab)?;
+        // each base: its made-up name, and the names the view knows it by
+        let mut known: Vec<(String, String)> = Vec::new(); // (name in view, token)
+        let mut base_cols: Vec<(String, Vec<String>)> = Vec::new(); // token -> its columns
+        for b in &bases {
+            let bt = canon_ident(&b.name)?;
+            if is_view(db, &bt) || !b.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return None;
+            }
+            let inner = b.alias.clone().unwrap_or_else(|| b.name.clone()).to_ascii_uppercase();
+            let tok = format!("{q}__{inner}");
+            let shown = match &b.alias {
+                Some(a) => format!("\"{q}\" \"{}\"", a.to_ascii_uppercase()),
+                None => format!("\"{q}\" \"{}\".\"{bt}\"", relation_schema(db, &bt).unwrap_or_else(|| "PUBLIC".into())),
+            };
+            names.push((tok.clone(), shown));
+            known.push((inner, tok.clone()));
+            let meta = db.relation_meta(&bt)?;
+            base_cols.push((tok, meta.columns.iter().map(|c| c.name.to_ascii_uppercase()).collect()));
+        }
+        // a reference inside the view: `<name>.<col>` to its base's token,
+        // a bare column to the one base that has it
+        let inner_ref = |qual: Option<&str>, col: &str| -> Option<String> {
+            let colu = col.to_ascii_uppercase();
+            match qual {
+                Some(x) => known.iter().find(|(n, _)| n.eq_ignore_ascii_case(x)).map(|(_, t)| format!("{t}.{colu}")),
+                None => {
+                    let owners: Vec<&String> = base_cols.iter().filter(|(_, cs)| cs.contains(&colu)).map(|(t, _)| t).collect();
+                    (owners.len() == 1).then(|| format!("{}.{colu}", owners[0]))
+                }
+            }
+        };
+        // the view's columns: each a plain column of a base
+        let vitems: Vec<&str> = split_top_level_commas(vproj).into_iter().map(str::trim).collect();
+        if vitems.len() != vd.cols.len() {
+            return None;
+        }
+        let mut cmap = Vec::new();
+        for (vc, item) in vd.cols.iter().zip(&vitems) {
+            let w: Vec<&str> = item.split_whitespace().collect();
+            let expr = match w.as_slice() {
+                [e] | [e, _] => *e,
+                [e, as_, _] if as_.eq_ignore_ascii_case("AS") => *e,
+                _ => return None,
+            };
+            let (qual, col) = match expr.split_once('.') {
+                Some((a, c)) => (Some(a), c),
+                None => (None, expr),
+            };
+            if !col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+                return None;
+            }
+            cmap.push((vc.to_ascii_uppercase(), inner_ref(qual, col)?));
+        }
+        // the base tables, the first under the view's own ON
+        for (k, b) in bases.iter().enumerate() {
+            let tok = &known[k].1;
+            pieces.push(format!("{} {tok}", b.name));
+            if k == 0 {
+                outer_ons.push(it.on.clone());
+            } else {
+                let on = b.on.as_deref()?;
+                let mapped = map_column_refs(on, &|q, c| inner_ref(q, c));
+                outer_ons.push(Some(mapped));
+            }
+        }
+        if let Some(w) = vwhere {
+            view_wheres.push(map_column_refs(w, &|q, c| inner_ref(q, c)));
+        }
+        maps.push((q, cmap));
+    }
+    // the outer statement: each `<view qualifier>.<column>` to its base
+    let outer = |s: &str| -> String {
+        map_column_refs(s, &|q, c| {
+            let q = q?;
+            let (_, cmap) = maps.iter().find(|(v, _)| v.eq_ignore_ascii_case(q))?;
+            cmap.iter().find(|(vc, _)| vc.eq_ignore_ascii_case(c)).map(|(_, e)| e.clone())
+        })
+    };
+    let mut from_s = String::new();
+    for (k, p) in pieces.iter().enumerate() {
+        if k > 0 {
+            from_s.push_str(" JOIN ");
+        }
+        from_s.push_str(p);
+        if let Some(on) = &outer_ons[k] {
+            from_s.push_str(" ON ");
+            from_s.push_str(&outer(on));
+        }
+    }
+    // the outer WHERE, then each view's: plain conjunctions ANDed - one
+    // with an OR at its top would need parentheses opt does not read
+    let mut conds: Vec<String> = wher.map(|w| vec![outer(w)]).unwrap_or_default();
+    conds.extend(view_wheres);
+    if conds.len() > 1 && conds.iter().any(|c| find_word(&mask_literals(&c.to_ascii_uppercase()), "OR", 0).is_some()) {
+        return None;
+    }
+    let mut flat = format!("SELECT {} FROM {from_s}", outer(proj));
+    if !conds.is_empty() {
+        flat.push_str(&format!(" WHERE {}", conds.join(" AND ")));
+    }
+    if let Some(g) = group {
+        flat.push_str(&format!(" GROUP BY {}", outer(g)));
+    }
+    if let Some(h) = having {
+        flat.push_str(&format!(" HAVING {}", outer(h)));
+    }
+    if let Some(o) = order {
+        flat.push_str(&format!(" ORDER BY {}", outer(o)));
+    }
+    // a view column the rewrite missed - a bare one, or one the view
+    // does not have - leaves its qualifier behind
+    let fu = flat.to_ascii_uppercase();
+    for (q, _) in &maps {
+        if fu.match_indices(&format!("{q}.")).any(|(at, _)| at == 0 || !fu.as_bytes()[at - 1].is_ascii_alphanumeric() && fu.as_bytes()[at - 1] != b'_') {
+            return None;
+        }
+    }
+    Some(Some((flat, names)))
 }
 
 /// THE EXPLAINED PLAN of a nested-loop inner join opt planned (measured

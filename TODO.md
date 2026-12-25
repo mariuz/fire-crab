@@ -262,8 +262,9 @@ tests that met one:
       2026-12-24 several WHERE indexes on one stream, a unique equality among them - all 500 of 500
       generated, 354 more, none wrong; since 2026-12-24 first-rows rivers after a pending sort -
       all 318 generated FIRST n joins),
-      views among the streams, outer joins in
-      longer chains, FULL joins; explained plans of joins with a WHERE or a sort, and of sorted GROUP BYs; MERGE;
+      since 2026-12-25 views among the streams (flattened; not yet grouped, DISTINCT, sorted or nested views),
+      explained plans of joins with a WHERE, a sort or a GROUP BY), outer joins in
+      longer chains, FULL joins; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
 - [ ] THE OPTIMIZER'S DIFFERENCES the plan line shows (each a `differs` cell of the same gate): no index
       for `IS NULL`, an `IN` list, `STARTING WITH` / `LIKE 'x%'`, a column qualified by its alias; never two

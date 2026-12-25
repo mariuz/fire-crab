@@ -140,6 +140,25 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — views among a join's streams (`crates/wire`)
+
+- A join with a VIEW among its streams gets the engine's plan line and
+  explained tree; the server declined it. The engine flattens the view:
+  its base tables are the join's streams, each named `"<alias>" "<its
+  alias in the view>"`, or `"<alias>" "<schema>"."<table>"` where the view
+  names it bare, and the view's ON conditions and WHERE join the
+  statement's own. fcwire rewrites the statement that way before
+  planning it - each base table under a made-up name it turns back into
+  the engine's in both answers, each `<alias>.<column>` of the view
+  mapped to its base column.
+- Flattened: views over plain columns of an inner join of tables, with a
+  WHERE or not. Still declined: a grouped, DISTINCT, sorted or FIRST view,
+  one over an expression, an outer join or another view, a quoted name.
+- The join-order gate checks 96 joins over three views - one table, one
+  with a WHERE, a join of two - through the server: 1707 plans through
+  fcopt, 160 grouped and view statements through the server, 1867
+  explained trees, all the engine's (the new floor).
+
 ## v0.5.58 — 2026-12-25
 
 A sorted join's record of fields of any width - SMALLINT to TIMESTAMP,

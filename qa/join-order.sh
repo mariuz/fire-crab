@@ -174,7 +174,11 @@
 # CHAR and VARCHAR - so the Sort's record lays out fields of mixed
 # alignment.
 #
-# Then 64 more, checked through the server only: a WHERE beside a GROUP BY
+# Then 160 more, checked through the server only. The last 96 join VIEWS -
+# one table, one with a WHERE, a join of two - which the engine flattens
+# into their base tables, each a stream named "<alias>" "<its name in the
+# view>"; fcwire rewrites the statement that way before planning it. The
+# 64 before them carry a WHERE beside a GROUP BY
 # (with a HAVING, or not) or a lone MIN / MAX, whose plan line is fcwire's
 # translation for opt, not `fcopt plan`'s. Planned as the grouping's sort - or the FIRST 1 a
 # MIN / MAX navigates for - with an aggregate kept in the translation:
@@ -440,6 +444,9 @@ CREATE TABLE E200R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE TA50 (ID INTEGER NOT NULL, S SMALLINT, B BIGINT, D DOUBLE PRECISION, DT DATE, TS TIMESTAMP, C3 CHAR(3), V5 VARCHAR(5), V12 VARCHAR(12));
 CREATE TABLE TB200 (ID INTEGER NOT NULL, K INTEGER, S SMALLINT, B BIGINT, C1 CHAR(1), V3 VARCHAR(3), N NUMERIC(9,2), T TIME);
 CREATE TABLE TC20 (ID INTEGER NOT NULL, K INTEGER, S SMALLINT, C2 CHAR(2), V7 VARCHAR(7), D DOUBLE PRECISION);
+CREATE TABLE VT10 (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE VT200 (ID INTEGER NOT NULL, V INTEGER);
+CREATE TABLE VT2000 (ID INTEGER NOT NULL, V INTEGER);
 CREATE TABLE C2000D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE C2000X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 COMMIT;
@@ -472,6 +479,9 @@ INSERT INTO E200R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G
 INSERT INTO TA50 SELECT X, MOD(X,7), X*1000, X/3.0, DATE '2026-01-01' + X, TIMESTAMP '2026-01-01 00:00:00' + X, 'a'||MOD(X,9), 'v'||X, 'long'||X FROM GENERATE_SERIES(1,50) G(X);
 INSERT INTO TB200 SELECT X, MOD(X,50)+1, MOD(X,11), X*7, 'c', 'w'||MOD(X,9), X/4.0, TIME '10:00:00' FROM GENERATE_SERIES(1,200) G(X);
 INSERT INTO TC20 SELECT X, MOD(X,50)+1, MOD(X,5), 'z'||MOD(X,9), 'q'||X, X*1.5 FROM GENERATE_SERIES(1,20) G(X);
+INSERT INTO VT10 SELECT X, MOD(X,7) FROM GENERATE_SERIES(1,10) G(X);
+INSERT INTO VT200 SELECT X, MOD(X,7) FROM GENERATE_SERIES(1,200) G(X);
+INSERT INTO VT2000 SELECT X, MOD(X,7) FROM GENERATE_SERIES(1,2000) G(X);
 COMMIT;
 CREATE INDEX C1C_IV ON C1C (ID, V);
 CREATE UNIQUE INDEX C1Q_IV ON C1Q (ID, V);
@@ -498,6 +508,12 @@ CREATE DESCENDING INDEX E200R_VD ON E200R (V);
 CREATE UNIQUE INDEX TA50_ID ON TA50 (ID);
 CREATE INDEX TB200_K ON TB200 (K);
 CREATE INDEX TC20_K ON TC20 (K);
+CREATE UNIQUE INDEX VT10_ID ON VT10 (ID);
+CREATE UNIQUE INDEX VT200_ID ON VT200 (ID);
+CREATE INDEX VT2000_ID ON VT2000 (ID);
+CREATE VIEW VV200 AS SELECT ID, V FROM VT200;
+CREATE VIEW VV2000W AS SELECT ID, V FROM VT2000 WHERE V < 5;
+CREATE VIEW VVJ AS SELECT A.ID, B.V FROM VT10 A JOIN VT200 B ON B.ID = A.ID;
 COMMIT;
 EOF
 
@@ -2279,6 +2295,102 @@ select a0.w, count(*) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.id >
 select a0.w, max(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9 group by a0.w having count(*) > 1
 select max(a1.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9
 select min(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9
+select count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id
+select count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id where a0.v < 3
+select count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id where a1.id between 2 and 9
+select a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id
+select a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id where a0.v < 3
+select a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id where a1.id between 2 and 9
+select a1.v, count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id group by a1.v
+select a1.v, count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id where a0.v < 3 group by a1.v
+select a1.v, count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id where a1.id between 2 and 9 group by a1.v
+select first 3 a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id order by a0.v
+select first 3 a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id where a0.v < 3 order by a0.v
+select first 3 a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id where a1.id between 2 and 9 order by a0.v
+select count(*) from vv200 a0 join vt10 a1 on a1.id = a0.id
+select count(*) from vv200 a0 join vt10 a1 on a1.id = a0.id where a0.v < 3
+select count(*) from vv200 a0 join vt10 a1 on a1.id = a0.id where a1.id between 2 and 9
+select a0.id from vv200 a0 join vt10 a1 on a1.id = a0.id
+select a0.id from vv200 a0 join vt10 a1 on a1.id = a0.id where a0.v < 3
+select a0.id from vv200 a0 join vt10 a1 on a1.id = a0.id where a1.id between 2 and 9
+select a1.v, count(*) from vv200 a0 join vt10 a1 on a1.id = a0.id group by a1.v
+select a1.v, count(*) from vv200 a0 join vt10 a1 on a1.id = a0.id where a0.v < 3 group by a1.v
+select a1.v, count(*) from vv200 a0 join vt10 a1 on a1.id = a0.id where a1.id between 2 and 9 group by a1.v
+select first 3 a0.id from vv200 a0 join vt10 a1 on a1.id = a0.id order by a0.v
+select first 3 a0.id from vv200 a0 join vt10 a1 on a1.id = a0.id where a0.v < 3 order by a0.v
+select first 3 a0.id from vv200 a0 join vt10 a1 on a1.id = a0.id where a1.id between 2 and 9 order by a0.v
+select count(*) from vv2000w a0 join vt10 a1 on a1.id = a0.id
+select count(*) from vv2000w a0 join vt10 a1 on a1.id = a0.id where a0.v < 3
+select count(*) from vv2000w a0 join vt10 a1 on a1.id = a0.id where a1.id between 2 and 9
+select a0.id from vv2000w a0 join vt10 a1 on a1.id = a0.id
+select a0.id from vv2000w a0 join vt10 a1 on a1.id = a0.id where a0.v < 3
+select a0.id from vv2000w a0 join vt10 a1 on a1.id = a0.id where a1.id between 2 and 9
+select a1.v, count(*) from vv2000w a0 join vt10 a1 on a1.id = a0.id group by a1.v
+select a1.v, count(*) from vv2000w a0 join vt10 a1 on a1.id = a0.id where a0.v < 3 group by a1.v
+select a1.v, count(*) from vv2000w a0 join vt10 a1 on a1.id = a0.id where a1.id between 2 and 9 group by a1.v
+select first 3 a0.id from vv2000w a0 join vt10 a1 on a1.id = a0.id order by a0.v
+select first 3 a0.id from vv2000w a0 join vt10 a1 on a1.id = a0.id where a0.v < 3 order by a0.v
+select first 3 a0.id from vv2000w a0 join vt10 a1 on a1.id = a0.id where a1.id between 2 and 9 order by a0.v
+select count(*) from vt200 a0 join vv2000w a1 on a1.id = a0.id
+select count(*) from vt200 a0 join vv2000w a1 on a1.id = a0.id where a0.v < 3
+select count(*) from vt200 a0 join vv2000w a1 on a1.id = a0.id where a1.id between 2 and 9
+select a0.id from vt200 a0 join vv2000w a1 on a1.id = a0.id
+select a0.id from vt200 a0 join vv2000w a1 on a1.id = a0.id where a0.v < 3
+select a0.id from vt200 a0 join vv2000w a1 on a1.id = a0.id where a1.id between 2 and 9
+select a1.v, count(*) from vt200 a0 join vv2000w a1 on a1.id = a0.id group by a1.v
+select a1.v, count(*) from vt200 a0 join vv2000w a1 on a1.id = a0.id where a0.v < 3 group by a1.v
+select a1.v, count(*) from vt200 a0 join vv2000w a1 on a1.id = a0.id where a1.id between 2 and 9 group by a1.v
+select first 3 a0.id from vt200 a0 join vv2000w a1 on a1.id = a0.id order by a0.v
+select first 3 a0.id from vt200 a0 join vv2000w a1 on a1.id = a0.id where a0.v < 3 order by a0.v
+select first 3 a0.id from vt200 a0 join vv2000w a1 on a1.id = a0.id where a1.id between 2 and 9 order by a0.v
+select count(*) from vvj a0 join vt2000 a1 on a1.id = a0.id
+select count(*) from vvj a0 join vt2000 a1 on a1.id = a0.id where a0.v < 3
+select count(*) from vvj a0 join vt2000 a1 on a1.id = a0.id where a1.id between 2 and 9
+select a0.id from vvj a0 join vt2000 a1 on a1.id = a0.id
+select a0.id from vvj a0 join vt2000 a1 on a1.id = a0.id where a0.v < 3
+select a0.id from vvj a0 join vt2000 a1 on a1.id = a0.id where a1.id between 2 and 9
+select a1.v, count(*) from vvj a0 join vt2000 a1 on a1.id = a0.id group by a1.v
+select a1.v, count(*) from vvj a0 join vt2000 a1 on a1.id = a0.id where a0.v < 3 group by a1.v
+select a1.v, count(*) from vvj a0 join vt2000 a1 on a1.id = a0.id where a1.id between 2 and 9 group by a1.v
+select first 3 a0.id from vvj a0 join vt2000 a1 on a1.id = a0.id order by a0.v
+select first 3 a0.id from vvj a0 join vt2000 a1 on a1.id = a0.id where a0.v < 3 order by a0.v
+select first 3 a0.id from vvj a0 join vt2000 a1 on a1.id = a0.id where a1.id between 2 and 9 order by a0.v
+select count(*) from vt10 a0 join vvj a1 on a1.id = a0.id
+select count(*) from vt10 a0 join vvj a1 on a1.id = a0.id where a0.v < 3
+select count(*) from vt10 a0 join vvj a1 on a1.id = a0.id where a1.id between 2 and 9
+select a0.id from vt10 a0 join vvj a1 on a1.id = a0.id
+select a0.id from vt10 a0 join vvj a1 on a1.id = a0.id where a0.v < 3
+select a0.id from vt10 a0 join vvj a1 on a1.id = a0.id where a1.id between 2 and 9
+select a1.v, count(*) from vt10 a0 join vvj a1 on a1.id = a0.id group by a1.v
+select a1.v, count(*) from vt10 a0 join vvj a1 on a1.id = a0.id where a0.v < 3 group by a1.v
+select a1.v, count(*) from vt10 a0 join vvj a1 on a1.id = a0.id where a1.id between 2 and 9 group by a1.v
+select first 3 a0.id from vt10 a0 join vvj a1 on a1.id = a0.id order by a0.v
+select first 3 a0.id from vt10 a0 join vvj a1 on a1.id = a0.id where a0.v < 3 order by a0.v
+select first 3 a0.id from vt10 a0 join vvj a1 on a1.id = a0.id where a1.id between 2 and 9 order by a0.v
+select count(*) from vv200 a0 join vv2000w a1 on a1.id = a0.id
+select count(*) from vv200 a0 join vv2000w a1 on a1.id = a0.id where a0.v < 3
+select count(*) from vv200 a0 join vv2000w a1 on a1.id = a0.id where a1.id between 2 and 9
+select a0.id from vv200 a0 join vv2000w a1 on a1.id = a0.id
+select a0.id from vv200 a0 join vv2000w a1 on a1.id = a0.id where a0.v < 3
+select a0.id from vv200 a0 join vv2000w a1 on a1.id = a0.id where a1.id between 2 and 9
+select a1.v, count(*) from vv200 a0 join vv2000w a1 on a1.id = a0.id group by a1.v
+select a1.v, count(*) from vv200 a0 join vv2000w a1 on a1.id = a0.id where a0.v < 3 group by a1.v
+select a1.v, count(*) from vv200 a0 join vv2000w a1 on a1.id = a0.id where a1.id between 2 and 9 group by a1.v
+select first 3 a0.id from vv200 a0 join vv2000w a1 on a1.id = a0.id order by a0.v
+select first 3 a0.id from vv200 a0 join vv2000w a1 on a1.id = a0.id where a0.v < 3 order by a0.v
+select first 3 a0.id from vv200 a0 join vv2000w a1 on a1.id = a0.id where a1.id between 2 and 9 order by a0.v
+select count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id
+select count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id where a0.v < 3
+select count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id where a1.id between 2 and 9
+select a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id
+select a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id where a0.v < 3
+select a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id where a1.id between 2 and 9
+select a1.v, count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id group by a1.v
+select a1.v, count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id where a0.v < 3 group by a1.v
+select a1.v, count(*) from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id where a1.id between 2 and 9 group by a1.v
+select first 3 a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id order by a0.v
+select first 3 a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id where a0.v < 3 order by a0.v
+select first 3 a0.id from vt10 a0 join vv200 a1 on a1.id = a0.id join vt2000 a2 on a2.id = a1.id where a1.id between 2 and 9 order by a0.v
 EOF
 
 # the engine's plans, one PREPARE each, in one session
@@ -2307,7 +2419,7 @@ echo "OK   $ok of $n join orders as the engine plans them"
 # statement's explained tree (isql's SET EXPLAIN, each statement echoed
 # ahead of its own) must be the engine's wherever fcwire prints one; the
 # ones it prints may not fall below XFLOOR.
-XFLOOR=1771
+XFLOOR=1867
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 XPORT="${FC_XPORT:-4641}"
 cp "$DB" "$T/x.fdb"
@@ -2332,7 +2444,7 @@ while IFS= read -r q; do
         pbad=$((pbad + 1)); echo "DIFF server plan $q"; echo "     engine: $want"; echo "     fcwire: $got"
     fi
 done < "$T/qx.txt"
-echo "OK   $pok of $nx grouped plans as the engine plans them, through the server"
+echo "OK   $pok of $nx grouped and view statements planned as the engine plans them, through the server"
 explained() { # <database> <out>: one line per statement, its tree joined by |
     { echo "SET EXPLAIN ON; SET PLANONLY ON; SET ECHO ON;"; sed 's/$/;/' "$T/qall.txt"; } |
         "$ISQL" -q -user "$U" -pas "$P" "$1" 2>&1 |
