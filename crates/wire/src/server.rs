@@ -66886,7 +66886,7 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     // (since 2026-12-24 it plans both as the engine does: qa/join-order.sh).
     // NOT YET: one beside a GROUP BY or a lone MIN / MAX, whose translation
     // below loses the aggregate opt's estimates depend on (`AGGREGATED`)
-    if (wher.is_some() || order.is_some()) && (group.is_some() || having.is_some() || lone.is_some()) {
+    if order.is_some() && (group.is_some() || having.is_some() || lone.is_some()) {
         return None;
     }
     // NOT YET either, measured over arno's join tests: a VIEW among the
@@ -66926,10 +66926,17 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
         }
     }
     let tq = match (&lone, group) {
+        // under a WHERE the translation keeps an aggregate in its list:
+        // the aggregate is what makes opt copy each literal comparison
+        // once per distributeEqualities pass (AGGREGATED)
         (Some((max, col)), None) => {
-            format!("SELECT FIRST 1 {col} FROM {table}{filter} ORDER BY {col}{}", if *max { " DESC" } else { "" })
+            let agg = if wher.is_some() { ", COUNT(*)" } else { "" };
+            format!("SELECT FIRST 1 {col}{agg} FROM {table}{filter} ORDER BY {col}{}", if *max { " DESC" } else { "" })
         }
-        (_, Some(g)) => format!("SELECT {g} FROM {table}{filter} ORDER BY {g}"),
+        (_, Some(g)) => {
+            let agg = if wher.is_some() { ", COUNT(*)" } else { "" };
+            format!("SELECT {g}{agg} FROM {table}{filter} ORDER BY {g}")
+        }
         // under a WHERE the aggregate itself: opt copies its literal
         // comparisons as the engine's second distributeEqualities pass does
         _ if calls_aggregate && wher.is_some() => sql.trim().trim_end_matches(';').to_string(),
@@ -67150,7 +67157,7 @@ fn join_hash_explained(
 /// lays out one stream's buffer. A buffered input of more than one stream,
 /// a text key or a stream whose referenced fields cannot be told answers
 /// None.
-fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode, aggregate: bool, sorted: bool) -> Option<String> {
+fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode, aggregate: bool, sorted: bool, grouped: bool) -> Option<String> {
     use fire_crab_opt::XNode;
     let from_up = mask_literals(&from.to_ascii_uppercase());
     let all = mask_literals(&sql.to_ascii_uppercase());
@@ -67346,8 +67353,22 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
     // (here only 4-byte ones, whose order cannot change the length),
     // rounded up to 8; then per stream its record number and transaction
     // (8 bytes each) and its dbkey-valid byte, rounded up to 4
+    // GROUP BY: the Aggregate over the Sort that groups - its keys the
+    // grouping columns, laid out as an ORDER BY's (probed: the same
+    // record and key lengths)
+    if grouped {
+        // (grouped down a walked index there is no Sort: the walk
+        // delivers the groups in order, the Aggregate sits over the join)
+        // HAVING: a Filter over the Aggregate
+        if split_query(sql)?.4.is_some() {
+            lines.push(format!("{}-> Filter", "    ".repeat(depth)));
+            depth += 1;
+        }
+        lines.push(format!("{}-> Aggregate", "    ".repeat(depth)));
+        depth += 1;
+    }
     if sorted {
-        if aggregate {
+        if aggregate && !grouped {
             return None;
         }
         fn streams_in(x: &XNode, out: &mut Vec<(String, String)>) {
@@ -67359,7 +67380,7 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
         }
         let mut streams = Vec::new();
         streams_in(x, &mut streams);
-        let order = split_query(sql)?.5?;
+        let order = if grouped { split_query(sql)?.3? } else { split_query(sql)?.5? };
         let order_up = mask_literals(&order.to_ascii_uppercase());
         let up4 = |n: u32| n.div_ceil(4) * 4;
         let mut keys: Vec<(String, usize)> = Vec::new();
@@ -67435,7 +67456,7 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
         lines.push(format!("{}-> Sort (record length: {rec}, key length: {key_len})", "    ".repeat(depth)));
         depth += 1;
     }
-    if aggregate {
+    if aggregate && !grouped {
         lines.push(format!("{}-> Aggregate", "    ".repeat(depth)));
         depth += 1;
     }
@@ -67452,10 +67473,13 @@ fn join_explained(
     grouped: bool,
 ) -> Option<String> {
     use fire_crab_opt::{Access, Combine};
-    if let (Some(x), false) = (&plan.explain, grouped) {
-        if let Some(r) = tree_explained(db, from, sql, x, aggregate, plan.sorted) {
+    if let Some(x) = &plan.explain {
+        if let Some(r) = tree_explained(db, from, sql, x, aggregate, plan.sorted, grouped) {
             return Some(r);
         }
+    }
+    if grouped {
+        return None;
     }
     // the older renderings below know no WHERE (its Filter, its bounds
     // on a walked index): a statement with one is the skeleton's or none

@@ -469,8 +469,8 @@ tests that met one:
       above; since 2026-12-24 for costed joins of any shape - nested HASH rivers, three-way chains with a
       HASH - with a WHERE, under a Sort (FIRST n refetching), led by a walked index, beside other indexes
       or not, down a descending index too (9,116 of 9,118 generated statements; the 2 wrong are opt's known
-      plan misses). Not yet: a sort record with fields not 4-byte aligned (without FIRST n), a WHERE beside a GROUP BY or a lone
-      MIN / MAX.
+      plan misses), and with a WHERE beside a GROUP BY or a lone MIN / MAX. Not yet: a sort record with fields not
+      4-byte aligned (without FIRST n).
 
 ### The upstream suite in GitHub Actions (2026-12-16: `upstream.yml` runs - weekly, on request and for every
 ### tagged version; baseline `qa/upstream-passing.txt`. First run on a runner: 927 of 2893 (32.0%), 4 slices,

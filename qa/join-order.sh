@@ -169,6 +169,13 @@
 # segments unmatched wins (betterInversion), its depth the walk's (a range
 # ends the match). Under the sort, or not; with FIRST 3, or not.
 #
+# Then 64 more, checked through the server only: a WHERE beside a GROUP BY
+# (with a HAVING, or not) or a lone MIN / MAX, whose plan line is fcwire's
+# translation for opt, not `fcopt plan`'s. Planned as the grouping's sort - or the FIRST 1 a
+# MIN / MAX navigates for - with an aggregate kept in the translation:
+# under one, each literal comparison is copied once per
+# distributeEqualities pass onto every member of its class.
+#
 # Then the EXPLAINED plans, fcwire serving a copy of the database: each
 # tree it prints must be the engine's - Nested Loop Join over each stream's
 # Full Scan or its Bitmap of the join index (Unique Scan, full or partial
@@ -186,7 +193,9 @@
 # by the walk's own bounds - down a descending index its lower and upper
 # bounds trade places - with any other index's Bitmap nested under it.
 # FIRST n under a sort refetches: First N Records over a Refetch over a
-# Sort whose record holds only the keys and the record numbers.
+# Sort whose record holds only the keys and the record numbers. A GROUP BY
+# is an Aggregate over its Sort (none when a walk delivers the groups),
+# under a Filter for its HAVING.
 #
 #   qa/join-order.sh
 #
@@ -2108,6 +2117,76 @@ select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a
 select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a1.id where a0.v between 10 and 90 order by a0.v desc
 EOF
 
+# The grouped statements: their plan line is the SERVER's (fcwire translates
+# the grouping for opt), so they are compared through fcwire below, not
+# through `fcopt plan`
+cat > "$T/qx.txt" <<'EOF'
+select a0.v, count(*) from c200r a0 join c5d a1 on a1.id = a0.id where a0.id < 50 group by a0.v
+select a0.v, max(a0.id) from c200r a0 join c5d a1 on a1.id = a0.id where a0.id < 50 group by a0.v having count(*) > 1
+select max(a1.id) from c200r a0 join c5d a1 on a1.id = a0.id where a0.id < 50
+select min(a0.id) from c200r a0 join c5d a1 on a1.id = a0.id where a0.id < 50
+select a0.v, count(*) from c200r a0 join c5d a1 on a1.id = a0.id where a1.v = 3 group by a0.v
+select a0.v, max(a0.id) from c200r a0 join c5d a1 on a1.id = a0.id where a1.v = 3 group by a0.v having count(*) > 1
+select max(a1.id) from c200r a0 join c5d a1 on a1.id = a0.id where a1.v = 3
+select min(a0.id) from c200r a0 join c5d a1 on a1.id = a0.id where a1.v = 3
+select a0.v, count(*) from c200r a0 join c5d a1 on a1.id = a0.id where a0.v between 2 and 5 group by a0.v
+select a0.v, max(a0.id) from c200r a0 join c5d a1 on a1.id = a0.id where a0.v between 2 and 5 group by a0.v having count(*) > 1
+select max(a1.id) from c200r a0 join c5d a1 on a1.id = a0.id where a0.v between 2 and 5
+select min(a0.id) from c200r a0 join c5d a1 on a1.id = a0.id where a0.v between 2 and 5
+select a0.v, count(*) from c200r a0 join c5d a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9 group by a0.v
+select a0.v, max(a0.id) from c200r a0 join c5d a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9 group by a0.v having count(*) > 1
+select max(a1.id) from c200r a0 join c5d a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9
+select min(a0.id) from c200r a0 join c5d a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9
+select a1.w, count(*) from c20q a0 join c2000r a1 on a1.v = a0.v where a0.id < 50 group by a1.w
+select a1.w, max(a0.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a0.id < 50 group by a1.w having count(*) > 1
+select max(a1.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a0.id < 50
+select min(a0.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a0.id < 50
+select a1.w, count(*) from c20q a0 join c2000r a1 on a1.v = a0.v where a1.v = 3 group by a1.w
+select a1.w, max(a0.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a1.v = 3 group by a1.w having count(*) > 1
+select max(a1.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a1.v = 3
+select min(a0.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a1.v = 3
+select a1.w, count(*) from c20q a0 join c2000r a1 on a1.v = a0.v where a0.v between 2 and 5 group by a1.w
+select a1.w, max(a0.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a0.v between 2 and 5 group by a1.w having count(*) > 1
+select max(a1.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a0.v between 2 and 5
+select min(a0.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a0.v between 2 and 5
+select a1.w, count(*) from c20q a0 join c2000r a1 on a1.v = a0.v where a1.id > 7 and a0.w < 9 group by a1.w
+select a1.w, max(a0.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a1.id > 7 and a0.w < 9 group by a1.w having count(*) > 1
+select max(a1.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a1.id > 7 and a0.w < 9
+select min(a0.id) from c20q a0 join c2000r a1 on a1.v = a0.v where a1.id > 7 and a0.w < 9
+select a2.v, count(*) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a0.id < 50 group by a2.v
+select a2.v, max(a0.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a0.id < 50 group by a2.v having count(*) > 1
+select max(a1.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a0.id < 50
+select min(a0.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a0.id < 50
+select a2.v, count(*) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a1.v = 3 group by a2.v
+select a2.v, max(a0.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a1.v = 3 group by a2.v having count(*) > 1
+select max(a1.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a1.v = 3
+select min(a0.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a1.v = 3
+select a2.v, count(*) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a0.v between 2 and 5 group by a2.v
+select a2.v, max(a0.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a0.v between 2 and 5 group by a2.v having count(*) > 1
+select max(a1.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a0.v between 2 and 5
+select min(a0.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a0.v between 2 and 5
+select a2.v, count(*) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a1.id > 7 and a0.w < 9 group by a2.v
+select a2.v, max(a0.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a1.id > 7 and a0.w < 9 group by a2.v having count(*) > 1
+select max(a1.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a1.id > 7 and a0.w < 9
+select min(a0.id) from c5d a0 join c200r a1 on a1.id = a0.id join c20q a2 on a2.id = a1.v where a1.id > 7 and a0.w < 9
+select a0.w, count(*) from c2000r a0 join c20q a1 on a1.id = a0.id where a0.id < 50 group by a0.w
+select a0.w, max(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a0.id < 50 group by a0.w having count(*) > 1
+select max(a1.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a0.id < 50
+select min(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a0.id < 50
+select a0.w, count(*) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.v = 3 group by a0.w
+select a0.w, max(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.v = 3 group by a0.w having count(*) > 1
+select max(a1.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.v = 3
+select min(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.v = 3
+select a0.w, count(*) from c2000r a0 join c20q a1 on a1.id = a0.id where a0.v between 2 and 5 group by a0.w
+select a0.w, max(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a0.v between 2 and 5 group by a0.w having count(*) > 1
+select max(a1.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a0.v between 2 and 5
+select min(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a0.v between 2 and 5
+select a0.w, count(*) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9 group by a0.w
+select a0.w, max(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9 group by a0.w having count(*) > 1
+select max(a1.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9
+select min(a0.id) from c2000r a0 join c20q a1 on a1.id = a0.id where a1.id > 7 and a0.w < 9
+EOF
+
 # the engine's plans, one PREPARE each, in one session
 { echo "SET PLANONLY ON;"; sed 's/$/;/' "$T/q.txt"; } | "$ISQL" -q -user "$U" -pas "$P" "$DB" 2>&1 \
     | grep '^PLAN ' > "$T/engine.txt"
@@ -2134,7 +2213,7 @@ echo "OK   $ok of $n join orders as the engine plans them"
 # statement's explained tree (isql's SET EXPLAIN, each statement echoed
 # ahead of its own) must be the engine's wherever fcwire prints one; the
 # ones it prints may not fall below XFLOOR.
-XFLOOR=1629
+XFLOOR=1693
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 XPORT="${FC_XPORT:-4641}"
 cp "$DB" "$T/x.fdb"
@@ -2142,16 +2221,34 @@ cp "$DB" "$T/x.fdb"
 trap 'kill $srv 2>/dev/null; rm -rf "$T"' EXIT
 for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$XPORT") 2>/dev/null && break; sleep 0.05; done
 kill -0 $srv 2>/dev/null || { echo "FAIL fcwire is not running - port $XPORT already in use?"; exit 1; }
+cat "$T/q.txt" "$T/qx.txt" > "$T/qall.txt"
+nx=$(wc -l < "$T/qx.txt"); nall=$((n + nx))
+# the grouped statements' plan lines, the engine's against fcwire's
+plans() { # <database> <out>
+    { echo "SET PLANONLY ON;"; sed 's/$/;/' "$T/qx.txt"; } | "$ISQL" -q -user "$U" -pas "$P" "$1" 2>&1 | grep '^PLAN ' > "$2"
+}
+plans "$DB" "$T/pe.txt"; plans "127.0.0.1/$XPORT:$T/x.fdb" "$T/pf.txt"
+pok=0; pbad=0; i=0
+while IFS= read -r q; do
+    i=$((i + 1))
+    want=$(sed -n "${i}p" "$T/pe.txt"); got=$(sed -n "${i}p" "$T/pf.txt")
+    if [ -n "$want" ] && [ "$got" = "$want" ]; then
+        pok=$((pok + 1))
+    else
+        pbad=$((pbad + 1)); echo "DIFF server plan $q"; echo "     engine: $want"; echo "     fcwire: $got"
+    fi
+done < "$T/qx.txt"
+echo "OK   $pok of $nx grouped plans as the engine plans them, through the server"
 explained() { # <database> <out>: one line per statement, its tree joined by |
-    { echo "SET EXPLAIN ON; SET PLANONLY ON; SET ECHO ON;"; sed 's/$/;/' "$T/q.txt"; } |
+    { echo "SET EXPLAIN ON; SET PLANONLY ON; SET ECHO ON;"; sed 's/$/;/' "$T/qall.txt"; } |
         "$ISQL" -q -user "$U" -pas "$P" "$1" 2>&1 |
         awk '/;$/ && tolower($0) ~ /^select / { if (n++) print r; r = ""; next }
              n && NF { r = r "|" $0 } END { if (n) print r }' > "$2"
 }
 explained "$DB" "$T/xe.txt"
 explained "127.0.0.1/$XPORT:$T/x.fdb" "$T/xf.txt"
-[ "$(wc -l < "$T/xe.txt")" = "$n" ] && [ "$(wc -l < "$T/xf.txt")" = "$n" ] ||
-    { echo "FAIL explained: $(wc -l < "$T/xe.txt") and $(wc -l < "$T/xf.txt") answers for $n statements"; exit 1; }
+[ "$(wc -l < "$T/xe.txt")" = "$nall" ] && [ "$(wc -l < "$T/xf.txt")" = "$nall" ] ||
+    { echo "FAIL explained: $(wc -l < "$T/xe.txt") and $(wc -l < "$T/xf.txt") answers for $nall statements"; exit 1; }
 xok=0; xbad=0; i=0
 while IFS= read -r q; do
     i=$((i + 1))
@@ -2165,7 +2262,7 @@ while IFS= read -r q; do
         echo "     engine: $want"
         echo "     fcwire: $got"
     fi
-done < "$T/q.txt"
-echo "OK   $xok of $n explained as the engine explains them ($xbad otherwise, floor $XFLOOR)"
+done < "$T/qall.txt"
+echo "OK   $xok of $nall explained as the engine explains them ($xbad otherwise, floor $XFLOOR)"
 [ "$xok" -ge "$XFLOOR" ] || echo "FAIL explained: $xok below the floor $XFLOOR"
-[ "$bad" = 0 ] && [ "$xbad" = 0 ] && [ "$xok" -ge "$XFLOOR" ]
+[ "$bad" = 0 ] && [ "$pbad" = 0 ] && [ "$xbad" = 0 ] && [ "$xok" -ge "$XFLOOR" ]

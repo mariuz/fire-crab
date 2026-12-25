@@ -138,6 +138,25 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — joins with a WHERE beside a GROUP BY or a lone MIN / MAX (`crates/wire`)
+
+- A join with a WHERE beside a GROUP BY (with a HAVING, or not) or a lone
+  MIN / MAX gets the engine's plan line and explained tree; the server
+  declined both. Its translation for opt - the grouping's sort, or the
+  FIRST 1 a MIN / MAX navigates for - now keeps an aggregate in its list:
+  under one the engine copies each literal comparison once per
+  distributeEqualities pass onto every member of its class, and opt does
+  so only when it sees the aggregate (AGGREGATED). Without it 7 of 64
+  generated statements planned differently; passing the statement as
+  written lost the navigation a MIN takes.
+- Explained: a GROUP BY is an `Aggregate` over its `Sort` (keys the
+  grouping columns, laid out as an ORDER BY's), with no Sort where a
+  walked index delivers the groups, and under a `Filter` for its HAVING.
+- The join-order gate checks 64 such statements through the server - plan
+  line and explained tree - since their plan is fcwire's translation, not
+  `fcopt plan`'s: 1629 plans through fcopt, 64 through the server, 1693
+  explained trees, all the engine's (the new floor).
+
 ## v0.5.56 — 2026-12-25
 
 Joins over a descending index get the engine's plan line and explained
