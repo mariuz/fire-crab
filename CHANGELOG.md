@@ -149,6 +149,24 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-26 — a LEFT join the engine turns INNER (`crates/wire`)
+
+- The server turns a LEFT join INNER where the engine does
+  (RseNode::pass1Source): an inner join's ON is on the stack of
+  booleans the engine checks only when that inner join is compiled as an
+  RSE of its own - when a LEFT join follows it; one folded into the
+  statement's own inner join has its children compiled first and its ON
+  never pushed. The statement's WHERE is always on the stack. A LEFT join
+  whose optional stream one of them names in a comparison becomes INNER,
+  and the chain is then an inner head and the LEFT joins after it, which
+  the server plans and explains. A boolean naming the optional stream
+  through an OR, IS [NOT] DISTINCT or a function is declined.
+- Over the 300 generated chains: 216 plan and are explained as the
+  engine does (206 before), none otherwise. The 84 left are LEFT pairs
+  the engine keeps outer as one stream of a costed inner join.
+- The join-order gate checks the 10 through the server: 1707 plans
+  through fcopt, 376 through the server, 2083 explained (floor 2083).
+
 ## v0.5.67 — 2026-12-25
 
 An outer chain led by an inner join gets the engine's explained tree;
