@@ -67129,7 +67129,7 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     } else {
         planned
     };
-    let explained = join_explained(dbr, table, sql, planned, calls_aggregate, group.is_some()).unwrap_or_default();
+    let explained = join_explained(dbr, db, table, sql, planned, calls_aggregate, group.is_some()).unwrap_or_default();
     Some((format!("\n{line}"), explained))
 }
 
@@ -67924,8 +67924,10 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
     Some(format!("\n{}", lines.join("\n")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn join_explained(
     db: &Database,
+    dbo: &Option<Database>,
     from: &str,
     sql: &str,
     plan: &fire_crab_opt::Plan,
@@ -67942,8 +67944,13 @@ fn join_explained(
         return None;
     }
     // the older renderings below know no WHERE (its Filter, its bounds
-    // on a walked index): a statement with one is the skeleton's or none
-    if split_query(sql).is_none_or(|q| q.2.is_some()) {
+    // on a walked index): a statement with one is the skeleton's or none,
+    // but for an OUTER CHAIN whose WHERE names only its head stream (below)
+    let wher: Option<String> = match split_query(sql) {
+        None => return None,
+        Some(q) => q.2.map(|w| mask_literals(&w.to_ascii_uppercase())),
+    };
+    if wher.is_some() && plan.node.is_none() {
         return None;
     }
     if plan.combine == Combine::Hash && plan.node.is_none() && !plan.sorted && !grouped {
@@ -67957,6 +67964,8 @@ fn join_explained(
     let up = mask_literals(&from.to_ascii_uppercase());
     let mut streams: Vec<(String, String)> = Vec::new();
     let mut lefts: Vec<bool> = Vec::new();
+    // each stream's ON condition (empty for the first)
+    let mut ons: Vec<String> = Vec::new();
     let mut outer = false;
     let mut rest: &str = &up;
     // the keyword before a JOIN ends the PREVIOUS piece, after its ON
@@ -67978,8 +67987,21 @@ fn join_explained(
             outer = true;
         }
         let piece = match find_word(piece, "ON", 0) {
-            Some(k) => &piece[..k],
-            None => piece,
+            Some(k) => {
+                let mut on = &piece[k + 2..];
+                if next_left {
+                    on = on.trim_end();
+                    for kw in ["OUTER", "LEFT", "RIGHT"] {
+                        on = on.strip_suffix(kw).unwrap_or(on).trim_end();
+                    }
+                }
+                ons.push(on.trim().to_string());
+                &piece[..k]
+            }
+            None => {
+                ons.push(String::new());
+                piece
+            }
         };
         let words: Vec<&str> = piece
             .split_whitespace()
@@ -68002,6 +68024,53 @@ fn join_explained(
     if streams.iter().any(|(_, t)| t.contains(['"', '(', ',', '.'])) {
         return None;
     }
+    // A WHERE ON THE HEAD of an outer chain (measured on 2182): the head
+    // stream's own one-table reading - `Filter` over its scan or its
+    // bounded index - and a later stream read WHOLE whose ON equates it
+    // with a head column the WHERE bounds takes the range the engine
+    // derives through that equality as a second `Filter`; an indexed one
+    // shows its lookup alone. Only the head's columns, no OR, and the head
+    // a single stream an outer join follows.
+    let head_alias = streams.first().map(|(n, _)| n.trim_matches('"').to_string()).unwrap_or_default();
+    let mut where_cols: Vec<String> = Vec::new();
+    if let Some(w) = &wher {
+        if find_word(w, "OR", 0).is_some() || streams[0].0.starts_with('"') || lefts.get(1) != Some(&true) {
+            return None;
+        }
+        for tok in w.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')) {
+            if tok.is_empty() || tok.starts_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
+            match tok.split_once('.') {
+                Some((q, c)) if q == head_alias => where_cols.push(c.to_string()),
+                Some(_) => return None,
+                None if matches!(tok, "AND" | "NOT" | "IS" | "NULL" | "BETWEEN" | "IN" | "LIKE") => {}
+                None => return None,
+            }
+        }
+        if where_cols.is_empty() {
+            return None;
+        }
+    }
+    // which streams take a derived range (their ON's `X.C = HEAD.W`)
+    let derived: Vec<bool> = ons
+        .iter()
+        .zip(&streams)
+        .map(|(on, (n, _))| {
+            let me = n.trim_matches('"');
+            wher.is_some()
+                && on.split(" AND ").any(|c| {
+                    let Some((l, r)) = c.split_once('=') else { return false };
+                    let (l, r) = (l.trim(), r.trim());
+                    let side = |a: &str, b: &str| {
+                        a.split_once('.').is_some_and(|(q, _)| q == me)
+                            && b.split_once('.').is_some_and(|(q, c)| q == head_alias && where_cols.iter().any(|w| w == c))
+                    };
+                    side(l, r) || side(r, l)
+                })
+        })
+        .collect();
+    let head_where = wher.clone();
     let mut lines: Vec<String> = vec!["Select Expression".into()];
     let mut depth = 1usize;
     let push = |lines: &mut Vec<String>, depth: usize, t: String| lines.push(format!("{}-> {}", "    ".repeat(depth), t));
@@ -68025,6 +68094,33 @@ fn join_explained(
         let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
         let ops = resolve_index_ops(db, meta.id, descs)?;
         let op_named = |name: &str| ops.iter().find(|o| index_error_names(db, tab, o.id).is_some_and(|(n, _)| n == name));
+        if let (Some(w), 0) = (&head_where, k) {
+            // the head's own one-table reading, its plan line checked
+            // against the chain's choice for it
+            let q = format!("SELECT {shown}.* FROM {tab} {shown} WHERE {w}");
+            let mut ps: Vec<Option<Descriptor>> = Vec::new();
+            let one = plan_query_inner(&q, dbo, &mut ps)?;
+            let (line, text) = legacy_plan_text(&one, dbo, &q);
+            let expect = match &st.access {
+                Access::Natural => format!("PLAN (\"{shown}\" NATURAL)"),
+                Access::Index(list) if list.len() == 1 => format!("PLAN (\"{shown}\" INDEX (\"PUBLIC\".\"{}\"))", list[0]),
+                _ => return None,
+            };
+            if line.trim() != expect {
+                return None;
+            }
+            for l in text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1) {
+                let body = l.strip_prefix("    ")?;
+                lines.push(format!("{}{}", "    ".repeat(depth), body));
+            }
+            return Some(());
+        }
+        let depth = if k > 0 && derived[find(&st.name)?] && st.access == Access::Natural {
+            push(lines, depth, "Filter".into());
+            depth + 1
+        } else {
+            depth
+        };
         match (&st.access, k) {
             (Access::Natural, 0) => push(lines, depth, format!("{table} Full Scan")),
             // a later stream read whole: its join condition its Filter

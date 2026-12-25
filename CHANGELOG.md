@@ -147,6 +147,26 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — explained plans of outer chains with a WHERE on their head (`crates/wire`)
+
+- An outer chain whose first stream a LEFT JOIN follows gets the engine's
+  explained tree under a WHERE on that stream alone (measured on 2182):
+  the head stream reads as it would alone - `Filter` over its `Full Scan`
+  or its bounded index (`Range Scan (upper bound: 1/1)`, `(full match)`,
+  `Unique Scan`), taken from the server's own one-table reading of
+  `SELECT .. FROM <head> WHERE <the WHERE>` and checked against the
+  chain's plan line - and a later stream read whole whose ON equates it
+  with a head column the WHERE bounds shows the range the engine derives
+  through that equality as a second `Filter`; an indexed one shows its
+  lookup alone, and the range is not carried further down the chain.
+- Over the 300 generated chains: 171 explained as the engine explains
+  them (106 before), none otherwise. Still declined: a chain whose head
+  is an inner join (the engine reorders it, bounds the inner streams'
+  indexes by the derived range and filters above a hash), a WHERE on an
+  optional side.
+- The join-order gate: 1707 plans through fcopt, 366 through the
+  server, 2038 explained (floor 2038).
+
 ## v0.5.65 — 2026-12-25
 
 An outer chain with a WHERE on its inner head gets the engine's plan
