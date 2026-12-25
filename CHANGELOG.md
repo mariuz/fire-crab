@@ -144,6 +144,23 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — explained plans of outer joins in longer chains (`crates/wire`)
+
+- An outer join in a chain of three or more streams - the shape the
+  server plans since v0.5.60 - gets the engine's explained tree: its
+  plan's nodes nest as the plan line does, each a `Nested Loop Join`,
+  `(outer)` where its last input is a stream a LEFT join attached,
+  `(inner)` otherwise, the streams below as in a pair. The keyword
+  before a JOIN ends the previous piece of the FROM, after its ON
+  condition, so it marks the NEXT stream.
+- A stream read whole after the first is `Filter` over its `Full Scan`
+  (its join condition the filter) - measured on the optional side of a
+  LEFT join with no index; it was declined in pairs too.
+- Still declined: a chain whose inner head is a HASH join (`Filter` over
+  `Hash Join (inner)` and its Record Buffer, 14 of the 109).
+- The join-order gate explains 1962 of its 1976 statements as the engine
+  does (the new floor; 1867 before), none otherwise.
+
 ## v0.5.62 — 2026-12-25
 
 RDB$CONFIG reports what this server's firebird.conf sets; every gate a

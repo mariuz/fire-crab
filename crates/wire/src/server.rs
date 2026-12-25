@@ -67913,19 +67913,34 @@ fn join_explained(
     if plan.combine == Combine::Hash && plan.node.is_none() && !plan.sorted && !grouped {
         return join_hash_explained(db, from, sql, plan, aggregate);
     }
-    if plan.combine != Combine::Join || plan.node.is_some() || plan.sorted || grouped {
+    if plan.combine != Combine::Join || plan.sorted || grouped {
         return None;
     }
-    // the FROM's streams: (name as the plan prints it, table)
+    // the FROM's streams: (name as the plan prints it, table), and which
+    // of them a LEFT / RIGHT join attached
     let up = mask_literals(&from.to_ascii_uppercase());
     let mut streams: Vec<(String, String)> = Vec::new();
+    let mut lefts: Vec<bool> = Vec::new();
     let mut outer = false;
     let mut rest: &str = &up;
+    // the keyword before a JOIN ends the PREVIOUS piece, after its ON
+    // condition: `... ON A1.ID = A0.ID LEFT` attaches the next stream
+    let mut pending_left = false;
     loop {
         let (piece, next) = match find_word(rest, "JOIN", 0) {
             Some(k) => (&rest[..k], Some(&rest[k + 4..])),
             None => (rest, None),
         };
+        let tail: Vec<&str> = piece.split_whitespace().rev().take(2).collect();
+        let next_left = next.is_some() && tail.iter().any(|w| matches!(*w, "LEFT" | "RIGHT"));
+        if next.is_some() && tail.contains(&"RIGHT") && plan.node.is_some() {
+            return None;
+        }
+        lefts.push(pending_left);
+        pending_left = next_left;
+        if next_left {
+            outer = true;
+        }
         let piece = match find_word(piece, "ON", 0) {
             Some(k) => &piece[..k],
             None => piece,
@@ -67936,9 +67951,6 @@ fn join_explained(
             .collect();
         if words.iter().any(|w| matches!(*w, "FULL" | "NATURAL")) {
             return None;
-        }
-        if words.iter().any(|w| matches!(*w, "LEFT" | "RIGHT")) {
-            outer = true;
         }
         let words: Vec<&str> = words.into_iter().filter(|w| !matches!(*w, "LEFT" | "RIGHT" | "OUTER")).collect();
         match words.as_slice() {
@@ -67961,14 +67973,10 @@ fn join_explained(
         push(&mut lines, depth, "Aggregate".into());
         depth += 1;
     }
-    // an OUTER pair (a LEFT join, or a RIGHT one its sides exchanged)
-    if outer && streams.len() != 2 {
-        return None;
-    }
-    push(&mut lines, depth, if outer { "Nested Loop Join (outer)" } else { "Nested Loop Join (inner)" }.into());
-    depth += 1;
-    for (k, st) in plan.streams.iter().enumerate() {
-        let (shown, tab) = streams.iter().find(|(n, _)| n.trim_matches('"') == st.name.trim_matches('"') || *n == st.name)?;
+    // one stream's lines, `k` its place among all the plan's streams
+    let find = |name: &str| streams.iter().position(|(n, _)| n.trim_matches('"') == name.trim_matches('"') || *n == name);
+    let leaf = |lines: &mut Vec<String>, depth: usize, st: &fire_crab_opt::Stream, k: usize| -> Option<()> {
+        let (shown, tab) = &streams[find(&st.name)?];
         let table = if shown.starts_with('"') {
             format!("Table \"PUBLIC\".\"{tab}\"")
         } else {
@@ -67982,11 +67990,17 @@ fn join_explained(
         let ops = resolve_index_ops(db, meta.id, descs)?;
         let op_named = |name: &str| ops.iter().find(|o| index_error_names(db, tab, o.id).is_some_and(|(n, _)| n == name));
         match (&st.access, k) {
-            (Access::Natural, 0) => push(&mut lines, depth, format!("{table} Full Scan")),
+            (Access::Natural, 0) => push(lines, depth, format!("{table} Full Scan")),
+            // a later stream read whole: its join condition its Filter
+            // (measured: the optional side of a LEFT join with no index)
+            (Access::Natural, _) => {
+                push(lines, depth, "Filter".into());
+                push(lines, depth + 1, format!("{table} Full Scan"));
+            }
             (Access::Order { nav, filter }, 0) if filter.is_empty() => {
                 op_named(nav)?;
-                push(&mut lines, depth, format!("{table} Access By ID"));
-                push(&mut lines, depth + 1, format!("Index \"PUBLIC\".\"{nav}\" Full Scan"));
+                push(lines, depth, format!("{table} Access By ID"));
+                push(lines, depth + 1, format!("Index \"PUBLIC\".\"{nav}\" Full Scan"));
             }
             (Access::Index(list), k) if k > 0 && list.len() == 1 => {
                 let op = op_named(&list[0])?;
@@ -67994,13 +68008,65 @@ fn join_explained(
                     return None;
                 }
                 let kind = if op.unique { "Unique Scan" } else { "Range Scan (full match)" };
-                push(&mut lines, depth, "Filter".into());
-                push(&mut lines, depth + 1, format!("{table} Access By ID"));
-                push(&mut lines, depth + 2, "Bitmap".into());
-                push(&mut lines, depth + 3, format!("Index \"PUBLIC\".\"{}\" {kind}", list[0]));
+                push(lines, depth, "Filter".into());
+                push(lines, depth + 1, format!("{table} Access By ID"));
+                push(lines, depth + 2, "Bitmap".into());
+                push(lines, depth + 3, format!("Index \"PUBLIC\".\"{}\" {kind}", list[0]));
             }
             _ => return None,
         }
+        Some(())
+    };
+    // AN OUTER CHAIN (measured on 2182): its plan's nodes nest as the
+    // plan line does - `JOIN (JOIN (A0, A1), A2)` - each a `Nested Loop
+    // Join`, `(outer)` where its LAST input is a stream a LEFT join
+    // attached, `(inner)` otherwise; the streams below as in a pair
+    if let Some(node) = &plan.node {
+        if streams.len() < 3 {
+            return None;
+        }
+        #[allow(clippy::type_complexity)]
+        fn walk(
+            node: &fire_crab_opt::PlanNode,
+            lines: &mut Vec<String>,
+            depth: usize,
+            next: &mut usize,
+            leaf: &dyn Fn(&mut Vec<String>, usize, &fire_crab_opt::Stream, usize) -> Option<()>,
+            is_left: &dyn Fn(&str) -> Option<bool>,
+        ) -> Option<()> {
+            use fire_crab_opt::PlanNode;
+            match node {
+                PlanNode::Stream(s) => {
+                    leaf(lines, depth, s, *next)?;
+                    *next += 1;
+                }
+                PlanNode::Join(children) if children.len() >= 2 => {
+                    let outer = match children.last() {
+                        Some(PlanNode::Stream(s)) => is_left(&s.name)?,
+                        _ => false,
+                    };
+                    lines.push(format!("{}-> {}", "    ".repeat(depth), if outer { "Nested Loop Join (outer)" } else { "Nested Loop Join (inner)" }));
+                    for c in children {
+                        walk(c, lines, depth + 1, next, leaf, is_left)?;
+                    }
+                }
+                _ => return None,
+            }
+            Some(())
+        }
+        let is_left = |name: &str| find(name).map(|k| lefts[k]);
+        let mut next = 0;
+        walk(node, &mut lines, depth, &mut next, &leaf, &is_left)?;
+        return Some(format!("\n{}", lines.join("\n")));
+    }
+    // an OUTER pair (a LEFT join, or a RIGHT one its sides exchanged)
+    if outer && streams.len() != 2 {
+        return None;
+    }
+    push(&mut lines, depth, if outer { "Nested Loop Join (outer)" } else { "Nested Loop Join (inner)" }.into());
+    depth += 1;
+    for (k, st) in plan.streams.iter().enumerate() {
+        leaf(&mut lines, depth, st, k)?;
     }
     Some(format!("\n{}", lines.join("\n")))
 }
