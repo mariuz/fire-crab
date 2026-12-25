@@ -1251,10 +1251,12 @@ fn plan_join(
         match (&r_key_idx, &l_key_idx, outer, same_family) {
             (_, _, _, false) | (None, None, _, _) => {
                 // no usable inner index: HASH (inner joins) or a
-                // natural nested loop (outer joins keep their order)
+                // natural nested loop (outer joins keep their order, the
+                // preserved side its own WHERE's retrieval)
+                let lead = if outer { preserved_access(file, page_size, &ltab, &lali, where_s).unwrap_or(Access::Natural) } else { Access::Natural };
                 return Ok(Plan { explain: None, costed: false,
                     streams: vec![
-                        Stream { name: lali.clone(), access: Access::Natural },
+                        Stream { name: lali.clone(), access: lead },
                         Stream { name: rali.clone(), access: Access::Natural },
                     ],
                     combine: if outer { Combine::Join } else { Combine::Hash },
@@ -1320,9 +1322,10 @@ fn plan_join(
                 (rtab.clone(), ltab.clone(), ridx.clone(), li.clone(), rali.clone(), lali.clone())
             }
             (None, Some(_), true, _) => {
+                let lead = preserved_access(file, page_size, &ltab, &lali, where_s).unwrap_or(Access::Natural);
                 return Ok(Plan { explain: None, costed: false,
                     streams: vec![
-                        Stream { name: lali.clone(), access: Access::Natural },
+                        Stream { name: lali.clone(), access: lead },
                         Stream { name: rali.clone(), access: Access::Natural },
                     ],
                     combine: Combine::Join,
@@ -1379,6 +1382,11 @@ fn plan_join(
         }
     }
     let _ = driver;
+    if outer && order_s.is_none() {
+        if let Some(a) = preserved_access(file, page_size, &ltab, &lali, where_s) {
+            drive_access = a;
+        }
+    }
     Ok(Plan { explain: None, costed: false,
         streams: vec![
             Stream { name: dali, access: drive_access },
@@ -1391,6 +1399,39 @@ fn plan_join(
         sorted,
         node: None,
     })
+}
+
+/// The PRESERVED side of a LEFT pair under a WHERE: the access opt's own
+/// one-table plan gives `SELECT * FROM <table> <alias> WHERE <the
+/// conjuncts that name only that alias>` - the engine's retrieval of the
+/// stream that drives, which keeps its order in an outer join (measured:
+/// `a0.id < 50` and `a0.v = 3` take the index, as one table does). None
+/// where no conjunct is the driver's alone, or opt cannot plan it.
+fn preserved_access(file: &fire_crab_ods::Image, page_size: usize, table: &str, alias: &str, where_s: Option<&str>) -> Option<Access> {
+    let w = where_s?;
+    let bare = alias.rsplit('.').next().unwrap_or(alias).trim_matches('"').to_ascii_uppercase();
+    let mine: Vec<&str> = split_kw(w, "AND")
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| {
+            let up = part.to_ascii_uppercase();
+            let quals: Vec<&str> = up
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+                .filter_map(|tok| tok.split_once('.').map(|(q, _)| q))
+                .filter(|q| !q.is_empty() && !q.starts_with(|c: char| c.is_ascii_digit()))
+                .collect();
+            !quals.is_empty() && quals.iter().all(|q| *q == bare)
+        })
+        .collect();
+    if mine.is_empty() || mine.iter().any(|p| p.to_ascii_uppercase().contains(" OR ")) {
+        return None;
+    }
+    let sql = format!("SELECT * FROM {table} {bare} WHERE {}", mine.join(" AND "));
+    let plan = plan_query(file, page_size, &sql).ok()?;
+    match plan.streams.as_slice() {
+        [s] => Some(s.access.clone()),
+        _ => None,
+    }
 }
 
 /// Plan an INNER join of THREE OR MORE streams by the rule the

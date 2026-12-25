@@ -174,7 +174,11 @@
 # CHAR and VARCHAR - so the Sort's record lays out fields of mixed
 # alignment.
 #
-# Then 269 more, checked through the server only. The last 109 are OUTER
+# Then 366 more, checked through the server only. The last 97 are those
+# outer chains with a WHERE on their inner head's streams - the head's
+# own plan reads it, a LEFT pair's preserved side by its one-table
+# retrieval (the index on `a0.id < 50`, as one table takes it). The 109
+# before them are OUTER
 # joins in chains of three or four streams - a sample of 300 generated, the
 # shape the server plans: its inner joins all ahead of the first LEFT JOIN,
 # no WHERE, the inner head planned and each LEFT JOIN wrapping what
@@ -2504,6 +2508,103 @@ select count(*) from t5v a0 left join t3000x a1 on a1.v = a0.id left join t1v a2
 select count(*) from t5v a0 left join t5u a1 on a1.id = a0.id left join t1000x a2 on a2.id = a1.id
 select count(*) from t5x a0 left join t10u a1 on a1.id = a0.id left join t3000x a2 on a2.v = a1.id
 select count(*) from t5x a0 left join t2000u a1 on a1.id = a0.id left join t0u a2 on a2.id = a1.id
+select a0.id from t0n a0 left join t100u a1 on a1.v = a0.id left join t1000n a2 on a2.id = a1.id where a0.id < 50
+select a0.id from t0u a0 join t10x a1 on a1.v = a0.id left join t10n a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t0u a0 left join t0x a1 on a1.id = a0.id left join t1u a2 on a2.id = a1.id where a0.v = 3
+select a0.id from t0v a0 join t5x a1 on a1.id = a0.id left join t2000n a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t0x a0 left join t200v a1 on a1.id = a0.id left join t200v a2 on a2.id = a0.id where a0.v = 3
+select a0.id from t1000x a0 left join t0u a1 on a1.id = a0.id left join t5v a2 on a2.id = a1.id where a0.id < 50
+select a0.id from t1000x a0 left join t20x a1 on a1.id = a0.id left join t5u a2 on a2.v = a1.id left join t1000x a3 on a3.v = a0.id where a0.v = 3
+select a0.id from t100n a0 join t20u a1 on a1.v = a0.id left join t100v a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t100n a0 left join t50n a1 on a1.v = a0.id left join t100u a2 on a2.id = a1.id left join t2000n a3 on a3.id = a2.id where a0.id < 50
+select a0.id from t100v a0 left join t200v a1 on a1.v = a0.id left join t200x a2 on a2.v = a1.id left join t0u a3 on a3.id = a2.id where a0.v = 3
+select a0.id from t100x a0 left join t10v a1 on a1.v = a0.id left join t3000u a2 on a2.v = a1.id where a0.v = 3
+select a0.id from t10n a0 left join t200n a1 on a1.v = a0.id left join t0u a2 on a2.v = a0.id where a0.id < 50
+select a0.id from t10u a0 left join t1000x a1 on a1.v = a0.id left join t100n a2 on a2.id = a1.id left join t200v a3 on a3.id = a2.id where a0.v = 3
+select a0.id from t10x a0 left join t2000u a1 on a1.id = a0.id left join t5u a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t1n a0 left join t200u a1 on a1.id = a0.id left join t10v a2 on a2.v = a0.id where a0.v = 3
+select a0.id from t1u a0 left join t50x a1 on a1.v = a0.id left join t20x a2 on a2.v = a1.id where a0.v = 3
+select a0.id from t1v a0 join t1n a1 on a1.id = a0.id left join t1x a2 on a2.v = a1.id where a0.v = 3
+select a0.id from t2000u a0 join t1000u a1 on a1.id = a0.id left join t1x a2 on a2.id = a1.id where a0.id < 50
+select a0.id from t2000u a0 join t5x a1 on a1.id = a0.id left join t0v a2 on a2.id = a1.id where a0.v = 3
+select a0.id from t2000v a0 join t5n a1 on a1.v = a0.id left join t1000x a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t2000x a0 join t100n a1 on a1.v = a0.id left join t50u a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t200n a0 join t200x a1 on a1.id = a0.id left join t50x a2 on a2.v = a0.id where a0.id < 50
+select a0.id from t200n a0 left join t10u a1 on a1.id = a0.id left join t20u a2 on a2.v = a1.id left join t20x a3 on a3.id = a2.id where a0.id < 50
+select a0.id from t200v a0 left join t3000v a1 on a1.id = a0.id left join t10v a2 on a2.id = a0.id left join t200v a3 on a3.id = a0.id where a0.v = 3
+select a0.id from t200x a0 join t0x a1 on a1.id = a0.id left join t100v a2 on a2.id = a1.id where a0.v = 3
+select a0.id from t200x a0 left join t100u a1 on a1.id = a0.id left join t100n a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t20n a0 left join t1000x a1 on a1.id = a0.id left join t10u a2 on a2.id = a1.id where a0.v = 3
+select a0.id from t20u a0 left join t1000x a1 on a1.id = a0.id left join t0x a2 on a2.id = a0.id left join t20u a3 on a3.id = a0.id where a0.id < 50
+select a0.id from t20u a0 left join t50n a1 on a1.id = a0.id left join t20n a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t20v a0 join t100v a1 on a1.id = a0.id left join t2000v a2 on a2.v = a0.id where a0.id < 50
+select a0.id from t20v a0 left join t200u a1 on a1.id = a0.id left join t200u a2 on a2.id = a1.id where a0.v = 3
+select a0.id from t20x a0 join t10n a1 on a1.id = a0.id left join t10x a2 on a2.v = a1.id where a0.id < 50
+select a0.id from t20x a0 left join t2000x a1 on a1.id = a0.id left join t1x a2 on a2.id = a1.id where a0.v = 3
+select a0.id from t3000n a0 join t3000u a1 on a1.id = a0.id left join t0v a2 on a2.v = a0.id where a0.id < 50
+select a0.id from t3000u a0 left join t1000v a1 on a1.id = a0.id left join t200v a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t3000v a0 left join t0v a1 on a1.id = a0.id left join t5v a2 on a2.v = a1.id left join t5x a3 on a3.v = a2.id where a0.id < 50
+select a0.id from t3000v a0 left join t100u a1 on a1.v = a0.id left join t2000v a2 on a2.id = a1.id left join t2000v a3 on a3.id = a1.id where a0.v = 3
+select a0.id from t3000v a0 left join t20u a1 on a1.v = a0.id left join t1000n a2 on a2.id = a1.id left join t50x a3 on a3.id = a0.id where a0.v = 3
+select a0.id from t3000x a0 left join t1u a1 on a1.id = a0.id left join t10u a2 on a2.id = a1.id where a0.id < 50
+select a0.id from t50n a0 left join t0x a1 on a1.id = a0.id left join t200x a2 on a2.id = a1.id left join t2000n a3 on a3.id = a0.id where a0.id < 50
+select a0.id from t50n a0 left join t1000x a1 on a1.id = a0.id left join t1000v a2 on a2.v = a0.id where a0.v = 3
+select a0.id from t50n a0 left join t2000u a1 on a1.id = a0.id left join t3000x a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t50x a0 left join t3000x a1 on a1.id = a0.id left join t2000n a2 on a2.id = a1.id where a0.v = 3
+select a0.id from t5n a0 join t1000v a1 on a1.v = a0.id left join t0v a2 on a2.id = a1.id where a0.id < 50
+select a0.id from t5u a0 join t5n a1 on a1.id = a0.id left join t1n a2 on a2.v = a0.id left join t100v a3 on a3.id = a2.id where a0.id < 50
+select a0.id from t5u a0 left join t2000n a1 on a1.id = a0.id left join t200v a2 on a2.id = a0.id left join t2000v a3 on a3.id = a2.id where a0.v = 3
+select a0.id from t5x a0 join t50n a1 on a1.id = a0.id left join t1x a2 on a2.v = a0.id left join t1u a3 on a3.v = a2.id where a0.v = 3
+select count(*) from t0n a0 join t2000v a1 on a1.id = a0.id left join t5x a2 on a2.v = a1.id where a0.id < 50
+select count(*) from t0n a0 left join t1x a1 on a1.id = a0.id left join t200n a2 on a2.v = a0.id where a0.v = 3
+select count(*) from t0u a0 join t2000n a1 on a1.id = a0.id left join t5u a2 on a2.v = a0.id where a0.v = 3
+select count(*) from t0u a0 left join t2000v a1 on a1.id = a0.id left join t1v a2 on a2.v = a0.id left join t10v a3 on a3.id = a1.id where a0.v = 3
+select count(*) from t0u a0 left join t2000v a1 on a1.v = a0.id left join t0x a2 on a2.id = a1.id where a0.v = 3
+select count(*) from t0x a0 left join t20n a1 on a1.v = a0.id left join t10u a2 on a2.id = a0.id where a0.id < 50
+select count(*) from t1000u a0 left join t2000n a1 on a1.id = a0.id left join t3000u a2 on a2.id = a0.id where a0.id < 50
+select count(*) from t1000x a0 join t10v a1 on a1.v = a0.id left join t2000v a2 on a2.id = a1.id where a0.v = 3
+select count(*) from t100n a0 left join t0n a1 on a1.v = a0.id left join t5x a2 on a2.id = a0.id where a0.v = 3
+select count(*) from t100n a0 left join t1000x a1 on a1.v = a0.id left join t1000n a2 on a2.id = a1.id left join t20n a3 on a3.id = a0.id where a0.id < 50
+select count(*) from t100n a0 left join t200v a1 on a1.id = a0.id left join t50x a2 on a2.v = a0.id where a0.id < 50
+select count(*) from t100u a0 join t5v a1 on a1.id = a0.id left join t200v a2 on a2.v = a1.id left join t10n a3 on a3.v = a2.id where a0.v = 3
+select count(*) from t10n a0 left join t0x a1 on a1.id = a0.id left join t0v a2 on a2.id = a0.id left join t1000x a3 on a3.id = a2.id where a0.v = 3
+select count(*) from t10n a0 left join t10n a1 on a1.v = a0.id left join t1u a2 on a2.id = a1.id left join t20u a3 on a3.id = a2.id where a0.id < 50
+select count(*) from t10x a0 join t100x a1 on a1.id = a0.id left join t3000x a2 on a2.v = a0.id where a0.id < 50
+select count(*) from t1n a0 left join t1000u a1 on a1.id = a0.id left join t0n a2 on a2.id = a1.id where a0.v = 3
+select count(*) from t1n a0 left join t5x a1 on a1.id = a0.id left join t50u a2 on a2.id = a0.id where a0.id < 50
+select count(*) from t1u a0 left join t20n a1 on a1.id = a0.id left join t10u a2 on a2.v = a0.id where a0.v = 3
+select count(*) from t1x a0 join t100n a1 on a1.id = a0.id left join t10u a2 on a2.id = a0.id left join t200n a3 on a3.id = a1.id where a0.v = 3
+select count(*) from t1x a0 left join t10v a1 on a1.id = a0.id left join t0v a2 on a2.v = a1.id where a0.v = 3
+select count(*) from t2000n a0 join t50v a1 on a1.id = a0.id left join t3000x a2 on a2.id = a1.id where a0.id < 50
+select count(*) from t2000n a0 left join t1000x a1 on a1.v = a0.id left join t20v a2 on a2.id = a1.id left join t5n a3 on a3.id = a2.id where a0.id < 50
+select count(*) from t2000v a0 join t20v a1 on a1.id = a0.id left join t10u a2 on a2.id = a0.id where a0.id < 50
+select count(*) from t200n a0 left join t2000x a1 on a1.v = a0.id left join t0u a2 on a2.id = a1.id where a0.id < 50
+select count(*) from t200u a0 left join t5v a1 on a1.id = a0.id left join t1000x a2 on a2.id = a0.id where a0.id < 50
+select count(*) from t200v a0 join t100u a1 on a1.id = a0.id left join t1000n a2 on a2.id = a1.id where a0.v = 3
+select count(*) from t200v a0 join t100x a1 on a1.id = a0.id join t3000n a2 on a2.v = a1.id left join t10x a3 on a3.v = a1.id where a0.v = 3
+select count(*) from t200v a0 left join t2000x a1 on a1.id = a0.id left join t1x a2 on a2.v = a1.id where a0.id < 50
+select count(*) from t200v a0 left join t200u a1 on a1.id = a0.id left join t50v a2 on a2.id = a0.id left join t50x a3 on a3.id = a2.id where a0.id < 50
+select count(*) from t200v a0 left join t5x a1 on a1.v = a0.id left join t3000x a2 on a2.id = a1.id where a0.v = 3
+select count(*) from t200x a0 left join t1000v a1 on a1.id = a0.id left join t0u a2 on a2.id = a1.id where a0.id < 50
+select count(*) from t200x a0 left join t2000x a1 on a1.id = a0.id left join t20v a2 on a2.id = a1.id where a0.id < 50
+select count(*) from t200x a0 left join t50v a1 on a1.v = a0.id left join t0u a2 on a2.id = a1.id where a0.v = 3
+select count(*) from t20n a0 left join t1000n a1 on a1.id = a0.id left join t200n a2 on a2.id = a0.id where a0.v = 3
+select count(*) from t20n a0 left join t10u a1 on a1.v = a0.id left join t10v a2 on a2.v = a1.id where a0.v = 3
+select count(*) from t20n a0 left join t2000x a1 on a1.id = a0.id left join t5u a2 on a2.id = a0.id where a0.v = 3
+select count(*) from t20v a0 join t1000v a1 on a1.v = a0.id left join t1000n a2 on a2.id = a1.id where a0.id < 50
+select count(*) from t20v a0 left join t1x a1 on a1.id = a0.id left join t50x a2 on a2.id = a0.id where a0.v = 3
+select count(*) from t3000u a0 left join t1000x a1 on a1.id = a0.id left join t0u a2 on a2.v = a1.id where a0.v = 3
+select count(*) from t3000v a0 join t5n a1 on a1.v = a0.id left join t0u a2 on a2.v = a1.id left join t5u a3 on a3.v = a2.id where a0.id < 50
+select count(*) from t3000x a0 join t50u a1 on a1.id = a0.id left join t3000x a2 on a2.v = a1.id where a0.v = 3
+select count(*) from t50x a0 join t200v a1 on a1.id = a0.id left join t100u a2 on a2.v = a1.id where a0.id < 50
+select count(*) from t50x a0 left join t0n a1 on a1.id = a0.id left join t10x a2 on a2.id = a0.id left join t0x a3 on a3.v = a1.id where a0.id < 50
+select count(*) from t50x a0 left join t3000n a1 on a1.v = a0.id left join t200v a2 on a2.id = a1.id where a0.id < 50
+select count(*) from t5n a0 left join t3000x a1 on a1.id = a0.id left join t50x a2 on a2.v = a0.id left join t5n a3 on a3.v = a1.id where a0.v = 3
+select count(*) from t5v a0 join t200u a1 on a1.id = a0.id join t20x a2 on a2.id = a0.id left join t3000n a3 on a3.id = a1.id where a0.v = 3
+select count(*) from t5v a0 join t50u a1 on a1.id = a0.id left join t1x a2 on a2.id = a0.id where a0.id < 50
+select count(*) from t5v a0 left join t50n a1 on a1.id = a0.id left join t10v a2 on a2.id = a1.id left join t0n a3 on a3.id = a1.id where a0.id < 50
+select count(*) from t5x a0 left join t100u a1 on a1.id = a0.id left join t20u a2 on a2.v = a1.id where a0.id < 50
+select count(*) from t5x a0 left join t100x a1 on a1.v = a0.id left join t100u a2 on a2.id = a1.id left join t5n a3 on a3.id = a0.id where a0.id < 50
 EOF
 
 # the engine's plans, one PREPARE each, in one session

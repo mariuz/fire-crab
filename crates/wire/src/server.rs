@@ -67024,18 +67024,54 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     // reordering, or turning the LEFT into an inner join when the later
     // condition rejects its NULLs (23 of 94 differed) - a WHERE or an
     // ORDER BY (plan_outer_chain is not the costed search), RIGHT or FULL
+    // the chain's WHERE, where every column it names is qualified by a
+    // stream of the INNER HEAD (the streams ahead of the first LEFT JOIN):
+    // opt hands it to the head's own plan, which the engine's is
+    let mut where_on_head = false;
     if outer && pieces.len() > 2 {
-        if wher.is_some() || order.is_some() || ["RIGHT", "FULL"].iter().any(|w| find_word(&up_tab, w, 0).is_some()) {
+        if order.is_some() || ["RIGHT", "FULL"].iter().any(|w| find_word(&up_tab, w, 0).is_some()) {
             return None;
         }
         let mut seen_left = false;
-        for piece in &pieces[..pieces.len() - 1] {
+        let mut head_len = 0;
+        for (k, piece) in pieces[..pieces.len() - 1].iter().enumerate() {
             let kind_left = piece.split_whitespace().rev().take(2).any(|w| w == "LEFT");
             if kind_left {
+                if !seen_left {
+                    head_len = k + 1;
+                }
                 seen_left = true;
             } else if seen_left {
                 return None;
             }
+        }
+        if let Some(w) = wher {
+            let head: Vec<String> = pieces[..head_len]
+                .iter()
+                .filter_map(|p| {
+                    let p = match find_word(p, "ON", 0) { Some(k) => &p[..k], None => p };
+                    let words: Vec<&str> = p.split_whitespace().filter(|w| !matches!(*w, "INNER" | "AS" | "LEFT" | "OUTER")).collect();
+                    words.get(1).or(words.first()).map(|a| a.to_string())
+                })
+                .collect();
+            let wu = mask_literals(&w.to_ascii_uppercase());
+            let mut ok = head.len() == head_len;
+            let toks: Vec<&str> = wu
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.'))
+                .filter(|x| !x.is_empty() && !x.starts_with(|c: char| c.is_ascii_digit()))
+                .collect();
+            for tok in toks {
+                match tok.split_once('.') {
+                    Some((q, _)) => ok &= head.iter().any(|h| h == q),
+                    // a bare word: a keyword the WHERE may hold, else an
+                    // unqualified column - not answered
+                    None => ok &= matches!(tok, "AND" | "OR" | "NOT" | "IS" | "NULL" | "BETWEEN" | "IN" | "LIKE"),
+                }
+            }
+            if !ok {
+                return None;
+            }
+            where_on_head = true;
         }
     }
     for piece in &pieces {
@@ -67070,7 +67106,7 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     let planned = planned.as_ref().as_ref()?;
     // a WHERE or an ORDER BY only as the costed search plans it: opt's
     // older two-stream rule reads neither as the engine does
-    if (wher.is_some() || order.is_some()) && !planned.costed {
+    if (wher.is_some() || order.is_some()) && !planned.costed && !where_on_head {
         return None;
     }
     let rendered = planned.render();

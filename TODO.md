@@ -265,7 +265,8 @@ tests that met one:
       since 2026-12-25 views among the streams (flattened; not yet grouped, DISTINCT, sorted or nested views),
       explained plans of joins with a WHERE, a sort or a GROUP BY, since 2026-12-25 outer joins in longer chains with
       their inner joins ahead of the first LEFT JOIN and no WHERE), outer chains with an inner join after an outer one
-      (the outer pair a stream of a costed inner join; a LEFT turned inner), with a WHERE, the explained tree of one
+      (the outer pair a stream of a costed inner join; a LEFT turned inner), with a WHERE on an optional side (one on
+      the inner head planned since 2026-12-25; its explained tree not), the explained tree of one
       whose hash join buffers a nested join (the rest explained since 2026-12-25), FULL
       joins; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.

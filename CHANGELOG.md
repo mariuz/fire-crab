@@ -146,6 +146,25 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — outer chains with a WHERE on their inner head (`crates/opt`, `crates/wire`)
+
+- An outer join in a longer chain gets the engine's plan line under a
+  WHERE whose every column is qualified by a stream of the chain's inner
+  head (the streams ahead of the first LEFT JOIN): opt's
+  plan_outer_chain hands the WHERE to the head's own plan. The server
+  declined every such chain - its plan is not the costed search's.
+- opt: a LEFT pair's PRESERVED side takes the retrieval its own WHERE
+  gives it as one table - `SELECT * FROM <table> <alias> WHERE <the
+  conjuncts that name only it>` planned as opt plans one table - where
+  it read only an equality, and nothing at all when the optional side
+  had no usable join index (measured: `a0.id < 50` and `a0.v = 3` take
+  the index; 22 of 97 planned NATURAL before).
+- Over the 300 generated chains: 206 plan as the engine does (109
+  before), none otherwise. Still declined: a WHERE naming an optional
+  side, an unqualified column or an OR; their explained trees.
+- The join-order gate checks the 97 through the server: 1707 plans
+  through fcopt, 366 through the server, 1973 explained.
+
 ## v0.5.64 — 2026-12-25
 
 An outer chain whose inner head is a hash join gets the engine's
