@@ -169,6 +169,11 @@
 # segments unmatched wins (betterInversion), its depth the walk's (a range
 # ends the match). Under the sort, or not; with FIRST 3, or not.
 #
+# The last 78 sort joins of the T tables, whose columns are of every width
+# - SMALLINT, BIGINT, DOUBLE PRECISION, DATE, TIME, TIMESTAMP, NUMERIC,
+# CHAR and VARCHAR - so the Sort's record lays out fields of mixed
+# alignment.
+#
 # Then 64 more, checked through the server only: a WHERE beside a GROUP BY
 # (with a HAVING, or not) or a lone MIN / MAX, whose plan line is fcwire's
 # translation for opt, not `fcopt plan`'s. Planned as the grouping's sort - or the FIRST 1 a
@@ -193,7 +198,9 @@
 # by the walk's own bounds - down a descending index its lower and upper
 # bounds trade places - with any other index's Bitmap nested under it.
 # FIRST n under a sort refetches: First N Records over a Refetch over a
-# Sort whose record holds only the keys and the record numbers. A GROUP BY
+# Sort whose record holds only the keys and the record numbers. The
+# Sort's data fields follow its flag bytes stream by stream in FROM order
+# (not the plan's), each in field-id order from its type's alignment. A GROUP BY
 # is an Aggregate over its Sort (none when a walk delivers the groups),
 # under a Filter for its HAVING.
 #
@@ -430,6 +437,9 @@ CREATE TABLE C2000C (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE C2000Q (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE C2000R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE E200R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE TA50 (ID INTEGER NOT NULL, S SMALLINT, B BIGINT, D DOUBLE PRECISION, DT DATE, TS TIMESTAMP, C3 CHAR(3), V5 VARCHAR(5), V12 VARCHAR(12));
+CREATE TABLE TB200 (ID INTEGER NOT NULL, K INTEGER, S SMALLINT, B BIGINT, C1 CHAR(1), V3 VARCHAR(3), N NUMERIC(9,2), T TIME);
+CREATE TABLE TC20 (ID INTEGER NOT NULL, K INTEGER, S SMALLINT, C2 CHAR(2), V7 VARCHAR(7), D DOUBLE PRECISION);
 CREATE TABLE C2000D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE C2000X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 COMMIT;
@@ -459,6 +469,9 @@ INSERT INTO C2000R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000)
 INSERT INTO C2000D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
 INSERT INTO C2000X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
 INSERT INTO E200R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
+INSERT INTO TA50 SELECT X, MOD(X,7), X*1000, X/3.0, DATE '2026-01-01' + X, TIMESTAMP '2026-01-01 00:00:00' + X, 'a'||MOD(X,9), 'v'||X, 'long'||X FROM GENERATE_SERIES(1,50) G(X);
+INSERT INTO TB200 SELECT X, MOD(X,50)+1, MOD(X,11), X*7, 'c', 'w'||MOD(X,9), X/4.0, TIME '10:00:00' FROM GENERATE_SERIES(1,200) G(X);
+INSERT INTO TC20 SELECT X, MOD(X,50)+1, MOD(X,5), 'z'||MOD(X,9), 'q'||X, X*1.5 FROM GENERATE_SERIES(1,20) G(X);
 COMMIT;
 CREATE INDEX C1C_IV ON C1C (ID, V);
 CREATE UNIQUE INDEX C1Q_IV ON C1Q (ID, V);
@@ -482,6 +495,9 @@ CREATE INDEX C2000R_VI ON C2000R (V, ID);
 CREATE INDEX C2000D_ID ON C2000D (ID);
 CREATE INDEX E200R_VI ON E200R (V, ID);
 CREATE DESCENDING INDEX E200R_VD ON E200R (V);
+CREATE UNIQUE INDEX TA50_ID ON TA50 (ID);
+CREATE INDEX TB200_K ON TB200 (K);
+CREATE INDEX TC20_K ON TC20 (K);
 COMMIT;
 EOF
 
@@ -2115,6 +2131,84 @@ select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a
 select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a1.id where a0.v < 50 order by a0.v desc
 select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a1.id where a0.v > 20 order by a0.v desc
 select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a1.id where a0.v between 10 and 90 order by a0.v desc
+select a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a0.s from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a0.s from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a0.s from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a0.id, a1.s from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a0.id, a1.s from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a0.id, a1.s from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a1.c1, a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a1.c1, a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a1.c1, a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a0.v5 from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a0.v5 from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a0.v5 from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a1.v3, a1.n from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a1.v3, a1.n from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a1.v3, a1.n from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a0.b, a0.d from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a0.b, a0.d from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a0.b, a0.d from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a0.dt, a0.ts from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a0.dt, a0.ts from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a0.dt, a0.ts from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a0.c3, a1.id from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a0.c3, a1.id from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a0.c3, a1.id from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a1.t, a1.b from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id
+select a1.t, a1.b from ta50 a0 join tb200 a1 on a1.k = a0.id order by a1.s
+select a1.t, a1.b from ta50 a0 join tb200 a1 on a1.k = a0.id order by a0.id desc
+select a0.id from tb200 a0 join ta50 a1 on a1.id = a0.k order by a0.id
+select a0.id from tb200 a0 join ta50 a1 on a1.id = a0.k order by a1.s
+select a0.id from tb200 a0 join ta50 a1 on a1.id = a0.k order by a0.id desc
+select a0.s from tb200 a0 join ta50 a1 on a1.id = a0.k order by a0.id
+select a0.s from tb200 a0 join ta50 a1 on a1.id = a0.k order by a1.s
+select a0.s from tb200 a0 join ta50 a1 on a1.id = a0.k order by a0.id desc
+select a0.id, a1.s from tb200 a0 join ta50 a1 on a1.id = a0.k order by a0.id
+select a0.id, a1.s from tb200 a0 join ta50 a1 on a1.id = a0.k order by a1.s
+select a0.id, a1.s from tb200 a0 join ta50 a1 on a1.id = a0.k order by a0.id desc
+select a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a0.s from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a0.s from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a0.s from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a0.id, a1.s from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a0.id, a1.s from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a0.id, a1.s from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a1.c1, a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a1.c1, a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a1.c1, a0.id from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a0.v5 from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a0.v5 from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a0.v5 from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a1.v3, a1.n from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a1.v3, a1.n from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a1.v3, a1.n from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a0.b, a0.d from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a0.b, a0.d from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a0.b, a0.d from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a0.dt, a0.ts from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a0.dt, a0.ts from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a0.dt, a0.ts from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a0.c3, a1.id from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a0.c3, a1.id from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a0.c3, a1.id from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a1.t, a1.b from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id
+select a1.t, a1.b from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a1.s
+select a1.t, a1.b from ta50 a0 join tb200 a1 on a1.k = a0.id join tc20 a2 on a2.k = a0.id order by a0.id desc
+select a0.id from tc20 a0 join ta50 a1 on a1.id = a0.k order by a0.id
+select a0.id from tc20 a0 join ta50 a1 on a1.id = a0.k order by a1.s
+select a0.id from tc20 a0 join ta50 a1 on a1.id = a0.k order by a0.id desc
+select a0.s from tc20 a0 join ta50 a1 on a1.id = a0.k order by a0.id
+select a0.s from tc20 a0 join ta50 a1 on a1.id = a0.k order by a1.s
+select a0.s from tc20 a0 join ta50 a1 on a1.id = a0.k order by a0.id desc
+select a0.id, a1.s from tc20 a0 join ta50 a1 on a1.id = a0.k order by a0.id
+select a0.id, a1.s from tc20 a0 join ta50 a1 on a1.id = a0.k order by a1.s
+select a0.id, a1.s from tc20 a0 join ta50 a1 on a1.id = a0.k order by a0.id desc
 EOF
 
 # The grouped statements: their plan line is the SERVER's (fcwire translates
@@ -2213,7 +2307,7 @@ echo "OK   $ok of $n join orders as the engine plans them"
 # statement's explained tree (isql's SET EXPLAIN, each statement echoed
 # ahead of its own) must be the engine's wherever fcwire prints one; the
 # ones it prints may not fall below XFLOOR.
-XFLOOR=1693
+XFLOOR=1771
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 XPORT="${FC_XPORT:-4641}"
 cp "$DB" "$T/x.fdb"

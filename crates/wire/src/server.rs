@@ -67414,8 +67414,17 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
             keys.push((q.to_string(), cm.field_id as usize));
         }
         let key_len = up4(end);
-        let (mut nfields, mut flen, mut odd) = (0u32, 0u32, false);
-        for (table, qual) in &streams {
+        // the data fields, stream by stream in field-id order (each
+        // stream's field bitmap), as (dtype, length) - the streams in
+        // their FROM order, the stream numbers generateSort walks, not the
+        // plan's (probed: a BIGINT of the second FROM stream lands before
+        // a later stream's INTEGER when the plan leads with that later one)
+        let from_up = from.to_ascii_uppercase();
+        let mut sorted_streams = streams.clone();
+        sorted_streams.sort_by_key(|(_, q)| find_word(&from_up, q, 0).unwrap_or(usize::MAX));
+        let mut data: Vec<(u8, u32)> = Vec::new();
+        for (table, qual) in &sorted_streams {
+            let mut mine: Vec<(u16, u8, u32)> = Vec::new();
             let meta = db.relation_meta(table)?;
             if !computed_sources(db, table).is_empty() {
                 return None;
@@ -67433,24 +67442,31 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
                     continue;
                 }
                 let d = descs.get(c.field_id as usize)?;
-                odd |= align(d.dtype) != 4 || d.length % 4 != 0;
-                nfields += 1;
-                flen += d.length as u32;
+                mine.push((c.field_id, d.dtype, d.length as u32));
             }
+            mine.sort_by_key(|m| m.0);
+            data.extend(mine.into_iter().map(|(_, dt, len)| (dt, len)));
         }
         // FIRST n under a sort REFETCHES (first-rows mode): the record
         // keeps the keys and record numbers only, and a Refetch node reads
         // the rows again after the sort; with no data field there is none
-        if first_n && nfields > 0 {
+        if first_n && !data.is_empty() {
             lines.push(format!("{}-> Refetch", "    ".repeat(depth)));
             depth += 1;
-            nfields = 0;
-            flen = 0;
-        } else if odd {
-            return None;
+            data.clear();
         }
+        // generateSort's layout: past the keys a flag byte per data field,
+        // then the fields in order, each from its type's alignment (none
+        // for CHAR, below dtype_aligned)
         let k = streams.len() as u32;
-        let mut len = up4(key_len + nfields) + flen;
+        let mut len = key_len + data.len() as u32;
+        for (dt, flen) in &data {
+            let a = align(*dt);
+            if a > 1 {
+                len = len.div_ceil(a) * a;
+            }
+            len += flen;
+        }
         len = len.div_ceil(8) * 8 + 17 * k;
         let rec = up4(len) + 2 * varying;
         lines.push(format!("{}-> Sort (record length: {rec}, key length: {key_len})", "    ".repeat(depth)));

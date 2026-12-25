@@ -139,6 +139,21 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — sorts of fields of every width (`crates/wire`)
+
+- A sorted join whose record carries fields of mixed alignment - SMALLINT,
+  BIGINT, DOUBLE PRECISION, DATE, TIME, TIMESTAMP, CHAR, VARCHAR - gets
+  the engine's `Sort (record length: R, ...)`; the server declined every
+  sort with a field not 4-byte aligned. generateSort lays the data fields
+  out past one flag byte each, stream by stream in FROM order - the
+  stream numbers, not the plan's order - each stream's in field-id order,
+  every field from its type's alignment (none for CHAR, below
+  dtype_aligned). With only 4-byte fields the stream order never showed;
+  with a BIGINT it moves the record by 8.
+- The join-order gate adds 78 statements over the T tables, whose columns
+  are of every width: 1707 plans through fcopt, 64 through the server,
+  1771 explained trees, all the engine's (the new floor).
+
 ## v0.5.57 — 2026-12-25
 
 Joins with a WHERE beside a GROUP BY or a lone MIN / MAX get the
