@@ -142,6 +142,16 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — a long text into a DOUBLE refuses as the engine's does (`crates/exe`)
+
+- `CAST('<130 blanks>2' AS DOUBLE PRECISION)` answered 2 on the compiled
+  SELECT path, where the engine raises *string right truncation -
+  expected length 130, actual 131*: CVT_get_double converts through a
+  130-byte buffer, padding included. The interpreter's DOUBLE arm now
+  refuses a text past 130 bytes to the server's own cast, which raises
+  it - as its integer arm already did past 22. FLOAT refused already.
+- `textcolcmp` leaves `qa/known-red.txt`: every cell the engine's.
+
 ## v0.5.60 — 2026-12-25
 
 An outer join in a chain of three or more streams gets the engine's

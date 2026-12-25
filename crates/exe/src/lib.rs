@@ -12995,6 +12995,16 @@ impl<'a> Exec<'a> {
                             Value::DecFloat34(x) => {
                                 dec_to_double(&fire_crab_ods::decfloat::decode_dec128(*x))?
                             }
+                            // CVT_get_double converts through a 130-byte
+                            // BUFFER: a longer text, padding included, is
+                            // "string right truncation ... expected length
+                            // 130" on the engine (textcolcmp: 130 blanks and
+                            // a digit) - refused here for the server's own
+                            // cast, which raises it, as the integer arm's
+                            // 22 bytes are
+                            Value::Text(t) if t.len() > 130 => {
+                                return Err("a long text to double conversion unconverted".into())
+                            }
                             Value::Text(t) => {
                                 // CVT_get_double's range test FIRST: a text
                                 // whose decimal scale is past the double's
