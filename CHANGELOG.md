@@ -72,7 +72,8 @@ v0.5.58 (2026-12-25) sorts of fields of every width,
 v0.5.59 (2026-12-25) views among a join's streams,
 v0.5.60 (2026-12-25) outer joins in longer chains,
 v0.5.61 (2026-12-25) a long text into a DOUBLE refuses as the engine's does,
-v0.5.62 (2026-12-25) RDB$CONFIG reads this server's firebird.conf; sNaN cells promoted. The full per-increment record is the git
+v0.5.62 (2026-12-25) RDB$CONFIG reads this server's firebird.conf; sNaN cells promoted,
+v0.5.63 (2026-12-25) explained plans of outer joins in longer chains. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -142,6 +143,12 @@ The upstream suite: 1267 of 2893.
 
 Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
+The upstream suite: 1271 of 2893.
+
+## v0.5.63 — 2026-12-25
+
+An outer join in a chain of three or more streams gets the engine's
+explained tree, its joins nested as the plan line nests them. The full sweep: 659 gates, 31,380 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
 ## 2026-12-25 — explained plans of outer joins in longer chains (`crates/wire`)
