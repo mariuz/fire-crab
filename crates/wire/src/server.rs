@@ -68034,7 +68034,7 @@ fn join_explained(
     let head_alias = streams.first().map(|(n, _)| n.trim_matches('"').to_string()).unwrap_or_default();
     let mut where_cols: Vec<String> = Vec::new();
     if let Some(w) = &wher {
-        if find_word(w, "OR", 0).is_some() || streams[0].0.starts_with('"') || lefts.get(1) != Some(&true) {
+        if find_word(w, "OR", 0).is_some() || streams[0].0.starts_with('"') || lefts.get(1).is_none() {
             return None;
         }
         for tok in w.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')) {
@@ -68095,6 +68095,10 @@ fn join_explained(
         let ops = resolve_index_ops(db, meta.id, descs)?;
         let op_named = |name: &str| ops.iter().find(|o| index_error_names(db, tab, o.id).is_some_and(|(n, _)| n == name));
         if let (Some(w), 0) = (&head_where, k) {
+            // an inner head reads as a whole (`head` below), never here
+            if lefts.get(1) != Some(&true) {
+                return None;
+            }
             // the head's own one-table reading, its plan line checked
             // against the chain's choice for it
             let q = format!("SELECT {shown}.* FROM {tab} {shown} WHERE {w}");
@@ -68166,8 +68170,15 @@ fn join_explained(
             leaf: &dyn Fn(&mut Vec<String>, usize, &fire_crab_opt::Stream, usize) -> Option<()>,
             is_left: &dyn Fn(&str) -> Option<bool>,
             hash_head: &dyn Fn(&mut Vec<String>, usize, &[fire_crab_opt::PlanNode]) -> Option<()>,
+            head: &dyn Fn(&mut Vec<String>, usize, &fire_crab_opt::PlanNode) -> Option<Option<usize>>,
         ) -> Option<()> {
             use fire_crab_opt::PlanNode;
+            if *next == 0 && !matches!(node, PlanNode::Stream(_)) {
+                if let Some(n) = head(lines, depth, node)? {
+                    *next += n;
+                    return Some(());
+                }
+            }
             match node {
                 PlanNode::Stream(s) => {
                     leaf(lines, depth, s, *next)?;
@@ -68186,7 +68197,7 @@ fn join_explained(
                     };
                     lines.push(format!("{}-> {}", "    ".repeat(depth), if outer { "Nested Loop Join (outer)" } else { "Nested Loop Join (inner)" }));
                     for c in children {
-                        walk(c, lines, depth + 1, next, leaf, is_left, hash_head)?;
+                        walk(c, lines, depth + 1, next, leaf, is_left, hash_head, head)?;
                     }
                 }
                 _ => return None,
@@ -68225,8 +68236,61 @@ fn join_explained(
             }
             Some(())
         };
+        // AN INNER HEAD under a WHERE (measured on 2182): the streams
+        // ahead of the first LEFT JOIN read as that inner join would alone
+        // - `SELECT <the head columns the statement uses> FROM <the head>
+        // WHERE <the WHERE>`, explained by this server and its plan line
+        // checked as the chain's leading node - the range the WHERE gives
+        // carried into the head's streams there, not past it
+        let head_len = lefts.iter().position(|l| *l).unwrap_or(0);
+        let chain_line = plan.render();
+        let head = |lines: &mut Vec<String>, depth: usize, node: &fire_crab_opt::PlanNode| -> Option<Option<usize>> {
+            fn count(n: &fire_crab_opt::PlanNode) -> usize {
+                match n {
+                    fire_crab_opt::PlanNode::Stream(_) => 1,
+                    fire_crab_opt::PlanNode::Join(c) | fire_crab_opt::PlanNode::Hash(c) => c.iter().map(count).sum(),
+                }
+            }
+            // with no WHERE a two-stream head keeps the renderings below
+            if head_len < 2 || count(node) != head_len || (head_where.is_none() && head_len < 3) {
+                return Some(None);
+            }
+            let filter = head_where.as_ref().map(|w| format!(" WHERE {w}")).unwrap_or_default();
+            let head_end = find_word(&up, "LEFT", 0)?;
+            let aliases: Vec<&str> = streams[..head_len].iter().map(|(n, _)| n.as_str()).collect();
+            let whole = mask_literals(&sql.to_ascii_uppercase());
+            let mut cols: Vec<String> = Vec::new();
+            for tok in whole.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')) {
+                if let Some((q, c)) = tok.split_once('.') {
+                    if aliases.contains(&q) && !c.is_empty() && !cols.iter().any(|x| x == tok) {
+                        cols.push(tok.to_string());
+                    }
+                }
+            }
+            if cols.is_empty() {
+                return None;
+            }
+            let q = format!("SELECT {} FROM {}{filter}", cols.join(", "), up[..head_end].trim());
+            let (line, text) = join_plan_text(dbo, &q)?;
+            let inner = line.trim().strip_prefix("PLAN ")?;
+            // the head is the innermost leading node: `PLAN JOIN (JOIN (<head>, ..`
+            let mut lead = chain_line.strip_prefix("PLAN JOIN (")?;
+            while !lead.starts_with(inner) {
+                lead = lead.strip_prefix("JOIN (")?;
+            }
+            if !lead[inner.len()..].starts_with(", ") {
+                return None;
+            }
+            let mut any = false;
+            for l in text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1) {
+                let body = l.strip_prefix("    ")?;
+                lines.push(format!("{}{}", "    ".repeat(depth), body));
+                any = true;
+            }
+            any.then_some(Some(head_len))
+        };
         let mut next = 0;
-        walk(node, &mut lines, depth, &mut next, &leaf, &is_left, &hash_head)?;
+        walk(node, &mut lines, depth, &mut next, &leaf, &is_left, &hash_head, &head)?;
         return Some(format!("\n{}", lines.join("\n")));
     }
     // an OUTER pair (a LEFT join, or a RIGHT one its sides exchanged)
