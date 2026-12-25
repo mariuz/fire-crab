@@ -67182,6 +67182,10 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
         }
         let mut seen_left = false;
         let mut head_len = 0;
+        // ONE inner join after an outer prefix of LEFT joins alone (the
+        // outer river and a stream joined to it, opt's plan_outer_chain),
+        // LEFT joins after it; any other inner join after a LEFT declines
+        let mut inner_after = 0;
         for (k, piece) in pieces[..pieces.len() - 1].iter().enumerate() {
             let kind_left = piece.split_whitespace().rev().take(2).any(|w| w == "LEFT");
             if kind_left {
@@ -67190,8 +67194,11 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
                 }
                 seen_left = true;
             } else if seen_left {
-                return None;
+                inner_after += 1;
             }
+        }
+        if inner_after > 0 && (inner_after > 1 || head_len != 1) {
+            return None;
         }
         if let Some(w) = wher {
             let head: Vec<String> = pieces[..head_len]
@@ -68104,7 +68111,7 @@ fn join_explained(
     if plan.combine == Combine::Hash && plan.node.is_none() && !plan.sorted && !grouped {
         return join_hash_explained(db, from, sql, plan, aggregate);
     }
-    if plan.combine != Combine::Join || plan.sorted || grouped {
+    if (plan.combine != Combine::Join && plan.node.is_none()) || plan.sorted || grouped {
         return None;
     }
     // the FROM's streams: (name as the plan prints it, table), and which
@@ -68143,7 +68150,11 @@ fn join_explained(
                         on = on.strip_suffix(kw).unwrap_or(on).trim_end();
                     }
                 }
-                ons.push(on.trim().to_string());
+                let mut on = on.trim();
+                while on.starts_with('(') && on.ends_with(')') && on[1..on.len() - 1].find(['(', ')']).is_none() {
+                    on = on[1..on.len() - 1].trim();
+                }
+                ons.push(on.to_string());
                 &piece[..k]
             }
             None => {
@@ -68319,6 +68330,7 @@ fn join_explained(
             is_left: &dyn Fn(&str) -> Option<bool>,
             hash_head: &dyn Fn(&mut Vec<String>, usize, &[fire_crab_opt::PlanNode]) -> Option<()>,
             head: &dyn Fn(&mut Vec<String>, usize, &fire_crab_opt::PlanNode) -> Option<Option<usize>>,
+            river_hash: &dyn Fn(&fire_crab_opt::Stream) -> Option<(Vec<String>, Vec<String>)>,
         ) -> Option<()> {
             use fire_crab_opt::PlanNode;
             if *next == 0 && !matches!(node, PlanNode::Stream(_)) {
@@ -68334,6 +68346,24 @@ fn join_explained(
                 }
                 // the chain's inner HEAD as a hash join: its first two
                 // streams, the FROM's head pair
+                // an OUTER RIVER hashed with a stream it cannot reach by an
+                // index, the river leading: the hash's own lines with the
+                // river's tree where its leader's scan would be
+                PlanNode::Hash(children)
+                    if children.len() == 2 && matches!(children[0], PlanNode::Join(_)) && matches!(children[1], PlanNode::Stream(_)) =>
+                {
+                    let PlanNode::Stream(tail) = &children[1] else { return None };
+                    let (above, buffer) = river_hash(tail)?;
+                    let pad = "    ".repeat(depth);
+                    for l in &above {
+                        lines.push(format!("{pad}{l}"));
+                    }
+                    walk(&children[0], lines, depth + above.len(), next, leaf, is_left, hash_head, head, river_hash)?;
+                    for l in &buffer {
+                        lines.push(format!("{pad}{l}"));
+                    }
+                    *next += 1;
+                }
                 PlanNode::Hash(children) if *next == 0 && children.len() == 2 => {
                     hash_head(lines, depth, children)?;
                     *next += 2;
@@ -68345,7 +68375,7 @@ fn join_explained(
                     };
                     lines.push(format!("{}-> {}", "    ".repeat(depth), if outer { "Nested Loop Join (outer)" } else { "Nested Loop Join (inner)" }));
                     for c in children {
-                        walk(c, lines, depth + 1, next, leaf, is_left, hash_head, head)?;
+                        walk(c, lines, depth + 1, next, leaf, is_left, hash_head, head, river_hash)?;
                     }
                 }
                 _ => return None,
@@ -68437,8 +68467,51 @@ fn join_explained(
             }
             any.then_some(Some(head_len))
         };
+        // the hash of an outer river and a stream (measured on 2182): the
+        // two-stream hash join's lines (join_hash_explained) for the river
+        // stream the stream's ON names and the stream - `Filter`, `Hash
+        // Join (inner)`, then the leader's scan, which the river's tree
+        // replaces, and the stream's `Record Buffer` - relative to depth 0
+        let river_hash = |tail: &fire_crab_opt::Stream| -> Option<(Vec<String>, Vec<String>)> {
+            let k = find(&tail.name)?;
+            let (talias, ttab) = &streams[k];
+            let (l, r) = ons.get(k)?.split_once('=')?;
+            if ons[k].contains(" AND ") {
+                return None;
+            }
+            let other = [l.trim(), r.trim()]
+                .into_iter()
+                .filter_map(|c| c.split_once('.').map(|(q, _)| q.to_string()))
+                .find(|q| q != talias)?;
+            let o = find(&other)?;
+            if o == k || o >= k {
+                return None;
+            }
+            let (oalias, otab) = &streams[o];
+            let synthetic = format!("{otab} {oalias} JOIN {ttab} {talias} ON {}", ons[k]);
+            let sub = fire_crab_opt::Plan {
+                streams: vec![
+                    fire_crab_opt::Stream { name: oalias.clone(), access: Access::Natural },
+                    fire_crab_opt::Stream { name: talias.clone(), access: Access::Natural },
+                ],
+                combine: Combine::Hash,
+                sorted: false,
+                node: None,
+                explain: None,
+                costed: false,
+            };
+            let text = join_hash_explained(db, &synthetic, sql, &sub, false)?;
+            let body: Vec<&str> = text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1).collect();
+            let rel = |l: &str| l.strip_prefix("    ").map(String::from);
+            if body.len() < 4 || body[0].trim() != "-> Filter" || !body[1].trim().starts_with("-> Hash Join") || !body[2].trim().ends_with("Full Scan") {
+                return None;
+            }
+            let above = vec![rel(body[0])?, rel(body[1])?];
+            let buffer = body[3..].iter().map(|l| rel(l)).collect::<Option<Vec<_>>>()?;
+            Some((above, buffer))
+        };
         let mut next = 0;
-        walk(node, &mut lines, depth, &mut next, &leaf, &is_left, &hash_head, &head)?;
+        walk(node, &mut lines, depth, &mut next, &leaf, &is_left, &hash_head, &head, &river_hash)?;
         return Some(format!("\n{}", lines.join("\n")));
     }
     // an OUTER pair (a LEFT join, or a RIGHT one its sides exchanged)

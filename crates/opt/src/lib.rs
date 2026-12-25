@@ -1073,6 +1073,29 @@ fn plan_outer_chain(
     let tail_stream = Stream { name: tali, access };
     let mut streams = head_plan.streams.clone();
     streams.push(tail_stream.clone());
+    // AN INNER JOIN AFTER AN OUTER PREFIX (Optimizer::compile, measured on
+    // 2182): the outer join is a river compiled first; a stream whose
+    // index the river's columns reach joins it in a loop (joinDependent-
+    // Streams) - the JOIN below - while one with no such index is a river
+    // of its own, and the two HASH, the larger first (generateEquiJoin
+    // swaps the river of the greatest cardinality to the front; a tie
+    // keeps the order, the outer river first)
+    let head_outer = outer_kind(head) != OuterKind::Inner;
+    if tail_kind == OuterKind::Inner && head_outer && tail_stream.access == Access::Natural {
+        if where_s.is_some() {
+            return Err("a free stream after an outer river under a WHERE unconverted".into());
+        }
+        let river = outer_river_cardinality(file, page_size, head, &head_plan)?;
+        let tail_card = cardinality(file, page_size, &ttab)?;
+        let tail_node = PlanNode::Stream(tail_stream);
+        let children = if tail_card > river { vec![tail_node, head_node] } else { vec![head_node, tail_node] };
+        return Ok(Plan { explain: None, costed: false,
+            streams,
+            combine: Combine::Hash,
+            sorted: order_s.is_some(),
+            node: Some(PlanNode::Hash(children)),
+        });
+    }
     Ok(Plan { explain: None, costed: false,
         streams,
         combine: Combine::Join,
@@ -1080,6 +1103,58 @@ fn plan_outer_chain(
         node: Some(PlanNode::Join(vec![head_node, PlanNode::Stream(tail_stream)])),
     })
 }
+
+/// THE CARDINALITY OF AN OUTER RIVER (`a0 LEFT JOIN a1 ..`), as the
+/// engine's record sources compute it: an outer NestedLoopJoin is its
+/// outer's times its inner's; the preserved stream its table's; an
+/// optional stream looked up by a UNIQUE index one row, by another its
+/// cardinality times the index's selectivity (BitmapTableScan; the ON
+/// it matched filters nothing more), and one read whole its cardinality
+/// times the ON's equality as a filter (estimateSelectivity: 0.001,
+/// floored at one row). Only a chain of LEFT joins with no WHERE.
+fn outer_river_cardinality(file: &fire_crab_ods::Image, page_size: usize, head: &str, plan: &Plan) -> Result<f64, String> {
+    let up = head.to_uppercase();
+    let mut tables: Vec<(String, String)> = Vec::new();
+    let pieces: Vec<&str> = up.split(" JOIN ").collect();
+    for (k, piece) in pieces.iter().enumerate() {
+        // the kind of the join that attaches piece k ends piece k - 1
+        if k > 0 && !pieces[k - 1].trim_end().ends_with("LEFT") && !pieces[k - 1].trim_end().ends_with("LEFT OUTER") {
+            return Err("an inner join inside an outer river unpriced".into());
+        }
+        let piece = piece.split(" ON ").next().unwrap_or("");
+        let words: Vec<&str> = piece.split_whitespace().filter(|w| !matches!(*w, "AS" | "LEFT" | "OUTER")).collect();
+        match words.as_slice() {
+            [t] => tables.push((t.to_string(), t.to_string())),
+            [t, a] => tables.push((t.to_string(), a.to_string())),
+            _ => return Err("an outer river's stream unread".into()),
+        }
+    }
+    if tables.len() != plan.streams.len() {
+        return Err("an outer river unpriced".into());
+    }
+    let mut card = 1.0f64;
+    for (k, (t, a)) in tables.iter().enumerate() {
+        let st = plan.streams.iter().find(|s| s.name.trim_matches('"').eq_ignore_ascii_case(a)).ok_or("an outer river's stream unplanned")?;
+        let c = cardinality(file, page_size, t)?;
+        let read = match (&st.access, k) {
+            (Access::Natural, 0) => c,
+            (Access::Natural, _) => c * estimate_selectivity(&[REDUCE_EQUALITY], c, 0),
+            (Access::Index(list), k) if k > 0 && list.len() == 1 => {
+                let idx = indexes_of(file, page_size, t)?.into_iter().find(|i| i.name == list[0]).ok_or("an outer river's index unread")?;
+                if idx.unique {
+                    1.0
+                } else {
+                    c * index_selectivity(file, page_size, &idx.name)?
+                }
+            }
+            _ => return Err("an outer river's access unpriced".into()),
+        };
+        card *= read;
+    }
+    Ok(card)
+}
+
+const REDUCE_EQUALITY: f64 = 0.001;
 
 /// The column of `alias` mentioned in an ON clause `x.a = y.b`.
 fn on_column_for(on_s: &str, alias: &str) -> Result<String, String> {

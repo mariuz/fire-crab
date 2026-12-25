@@ -149,6 +149,36 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-26 — an outer river and the inner join after it (`crates/opt`, `crates/wire`)
+
+- An inner join after a prefix of LEFT joins the engine keeps outer gets
+  the engine's plan (Optimizer::compile, measured on 2182): the outer
+  join is a river compiled first; the stream after it joins it in a
+  loop where its index reaches the river's columns (joinDependentStreams)
+  - opt's plan_outer_chain already said so - and is otherwise a river of
+  its own, the two HASHED with the one of greater cardinality first
+  (generateEquiJoin swaps it to the front; a tie keeps the outer river
+  first). opt prices the outer river as the engine's record sources do:
+  an outer nested loop is its outer's cardinality times its inner's, an
+  optional stream one row by a unique index, its cardinality times the
+  index's selectivity by another, and times the ON's equality as a
+  filter (0.001, floored at one row) when read whole.
+- The explained tree of that hash where the river leads: the two-stream
+  hash join's lines for the river stream the ON names and the stream -
+  its `Filter`, `Hash Join (inner)` and the stream's `Record Buffer` -
+  with the river's nested loops in place of the leader's scan. An ON
+  in parentheses is read without them. arno's test_opt_mixed_joins_02
+  (`table_1000 LEFT JOIN table_100 .. JOIN table_10 ON (..)`) passes
+  upstream - it had no plan before.
+- Over the 300 generated chains: 256 plan as the engine does (216
+  before) and 253 are explained as it explains them (216), none
+  otherwise. Still declined: two inner joins or more after the outer
+  prefix, a WHERE with a hashed stream, the explained tree of a hash that
+  BUFFERS the outer river (its record holds several streams).
+- The join-order gate checks the 40 through the server: 1707 plans
+  through fcopt, 416 through the server, 2120 of 2123 explained (floor
+  2120).
+
 ## 2026-12-26 — a LEFT join the engine turns INNER (`crates/wire`)
 
 - The server turns a LEFT join INNER where the engine does
