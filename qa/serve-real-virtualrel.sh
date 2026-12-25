@@ -89,12 +89,14 @@ both "4 IN (SELECT .. FROM MON\$DATABASE)" "SELECT COUNT(*) FROM RDB\$DATABASE W
 both "4 EXISTS over MON\$DATABASE" "SELECT COUNT(*) FROM RDB\$DATABASE WHERE EXISTS (SELECT 1 FROM MON\$DATABASE WHERE MON\$SQL_DIALECT = 3);" "|1|"
 echo "--- 3 RDB\$CONFIG: the reference engine's 70 rows (generated into crates/ods/src/config.rs)"
 # (promoted 2026-10-10: it answered no rows here; the rows are the reference
-# engine's - none set in its firebird.conf, every value its default)
+# engine's, and since 2026-12-25 the settings this server's firebird.conf
+# sets overlaid on them - value, IS_SET, source 'firebird.conf' - as the
+# engine reads the same file; no count of set rows is pinned)
 both "3 COUNT (70 rows)" "SELECT COUNT(*) FROM RDB\$CONFIG;" "|70|"
 both "3 the describe and the first rows" "SET SQLDA_DISPLAY ON; SELECT FIRST 3 * FROM RDB\$CONFIG;" "TempBlockSize"
 both "3 every row, in scan order" "SELECT RDB\$CONFIG_ID, RDB\$CONFIG_NAME, RDB\$CONFIG_VALUE, RDB\$CONFIG_DEFAULT, RDB\$CONFIG_IS_SET, RDB\$CONFIG_SOURCE FROM RDB\$CONFIG;" "DefaultDbCachePages"
 both "3 a lookup by name" "SELECT RDB\$CONFIG_VALUE FROM RDB\$CONFIG WHERE RDB\$CONFIG_NAME = 'TempCacheLimit';" "67108864"
-both "3 the BOOLEAN and the NULL source" "SELECT RDB\$CONFIG_IS_SET, COUNT(*), COUNT(RDB\$CONFIG_SOURCE) FROM RDB\$CONFIG GROUP BY 1;" "<false> 70 0"
+both "3 the BOOLEAN and the NULL source" "SELECT RDB\$CONFIG_IS_SET, COUNT(*), COUNT(RDB\$CONFIG_SOURCE) FROM RDB\$CONFIG GROUP BY 1;" "<false>"
 both "3 sorted by name, a window" "SELECT FIRST 3 RDB\$CONFIG_NAME, ROW_NUMBER() OVER (ORDER BY RDB\$CONFIG_NAME) FROM RDB\$CONFIG ORDER BY RDB\$CONFIG_NAME;" "AllowEncryptedSecurityDatabase 1|"
 both "3 an EXISTS subquery over it" "SELECT COUNT(*) FROM RDB\$DATABASE WHERE EXISTS (SELECT 1 FROM RDB\$CONFIG WHERE RDB\$CONFIG_NAME = 'TcpNoNagle');" "|1|"
 # (promoted 2026-10-10: a TEXT literal on the left of any IN (SELECT ..) was

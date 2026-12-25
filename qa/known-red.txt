@@ -23,7 +23,5 @@ savepointtx 3 engine-build the same law: a rolled-back mark that contains DDL
 gencomp 14 engine-build SET GENERATOR under a savepoint, the 2196 posting law
 gendurable 10 engine-build SET GENERATOR / ALTER SEQUENCE before a rolled-back mark
 explit 11 engine-build a 2^63 significand exponent literal: INT128 on 2182, DECFLOAT(34) on 2196
-exeselect 1 open section 17: REGR_INTERCEPT's last digit off the BLR path (-3.124999999999999 vs ..98)
-widenum 1 open the same last-digit class over INT128 / NUMERIC(9,2)
-dffuncs 2 open TOTALORDER over a signalling NaN
-virtualrel 2 open RDB$CONFIG row drift against the installed build
+exeselect 1 engine-build section 17: REGR_INTERCEPT is ONE fused multiply-add on 2196 (-3.124999999999999), two roundings on 2182 (..98)
+widenum 1 engine-build the same fused REGR_INTERCEPT over INT128 / NUMERIC(9,2): 0.5000000000000003 on 2196, ..02 on 2182

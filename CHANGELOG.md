@@ -143,6 +143,27 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — RDB$CONFIG reads this server's firebird.conf; sNaN cells promoted (`crates/wire`, `qa`)
+
+- RDB$CONFIG reports what the server's firebird.conf sets, as the engine
+  does: each `Name = value` line of `$FIREBIRD/firebird.conf` (else
+  /opt/firebird), read once per process, overlays its row - the value as
+  Config::valueAsString prints it (a boolean `true` / `false` by
+  asBoolean, an integer by asInteger's K / M / G multipliers, a string
+  as written), IS_SET true, source `firebird.conf`. The rows were the
+  reference engine's defaults only, so a configured server (here
+  `ExternalFileAccess = Restrict /tmp/fbhandson`) answered differently.
+  Not read: `include` directives and a database's block in
+  databases.conf.
+- `dffuncs` section 5: TOTALORDER and COMPARE_DECFLOAT over a signalling
+  or a negative NaN were BOUNDARY cells this server had to refuse; it
+  now answers them, every one the engine's (IEEE totalOrder: sNaN below
+  NaN, -NaN below -sNaN), so they are ordinary cells, with three more.
+- `qa/known-red.txt`: `dffuncs` and `virtualrel` leave it; `exeselect`
+  and `widenum` move from open to engine-build - REGR_INTERCEPT is one
+  fused multiply-add on 2196 and two roundings on the installed 2182.
+  Every gate a sweep expects red is now an engine-build difference.
+
 ## v0.5.61 — 2026-12-25
 
 A text past 130 bytes cast to DOUBLE PRECISION raises the engine's

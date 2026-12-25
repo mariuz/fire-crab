@@ -68,24 +68,6 @@ rec() { # <label> <sql> <engine> <this server>
     else echo "OK   $1 (recorded)"; fi
 }
 
-boundary() { # <label> <sql> <the engine's pinned answer> - THIS server must REFUSE it
-    ran=$((ran + 1))
-    local e c
-    e=$(run "127.0.0.1/$REAL:$ENG" "$2" | tr '\n' '|'); c=$(run "127.0.0.1/$PORT:$FC" "$2" | tr '\n' '|')
-    if [ "$e" != "$3" ]; then echo "FAIL $1 - THE ENGINE ANSWERS [$e], not the pinned [$3]"; fail=1
-    elif [ "${c#*Statement failed}" = "$c" ] || [ "${c%DONE|}" = "$c" ]; then echo "FAIL $1 - this server must refuse it, and answered [$c]"; fail=1
-    else echo "OK   $1 (boundary: the engine's answer is garbage, this server refuses)"; fi
-}
-
-boundary() { # <label> <sql> <the engine's pinned answer> - THIS server must REFUSE it
-    ran=$((ran + 1))
-    local e c
-    e=$(run "127.0.0.1/$REAL:$ENG" "$2" | tr '\n' '|'); c=$(run "127.0.0.1/$PORT:$FC" "$2" | tr '\n' '|')
-    if [ "$e" != "$3" ]; then echo "FAIL $1 - THE ENGINE ANSWERS [$e], not the pinned [$3]"; fail=1
-    elif [ "${c#*Statement failed}" = "$c" ] || [ "${c%DONE|}" = "$c" ]; then echo "FAIL $1 - this server must refuse it, and answered [$c]"; fail=1
-    else echo "OK   $1 (boundary: no form here, this server refuses)"; fi
-}
-
 D16="CAST(%s AS DECFLOAT(16))"; D34="CAST(%s AS DECFLOAT(34))"
 echo "--- 1 the four functions over DECFLOAT columns (describe and value)"
 both "1 QUANTIZE / NORMALIZE_DECFLOAT over both widths: the first operand's type" "SET SQLDA_DISPLAY ON;
@@ -121,9 +103,16 @@ both "4 the Invalid trap stood down: NaN" "SET DECFLOAT TRAPS TO;
 SELECT QUANTIZE(CAST(1 AS DECFLOAT(34)), CAST('1E-34' AS DECFLOAT(34))) Q5, QUANTIZE(CAST(1 AS DECFLOAT(16)), CAST('1E-16' AS DECFLOAT(16))) Q6, QUANTIZE(CAST('Inf' AS DECFLOAT(34)), 1) Q7 FROM RDB\$DATABASE;"
 both "4 a row whose QUANTIZE raises stops the fetch; the rows before it arrive" "SELECT ID, QUANTIZE(A, CAST(0.01 AS DECFLOAT(16))) Q FROM T ORDER BY ID;"
 
-echo "--- 5 BOUNDARY: a signalling or negative NaN has no form here"
-boundary "5 BOUNDARY TOTALORDER over an sNaN" "SELECT TOTALORDER(CAST('sNaN' AS DECFLOAT(34)), CAST('NaN' AS DECFLOAT(34))) T FROM RDB\$DATABASE;" ' T|=======| -1|X|======|DONE|'
-boundary "5 BOUNDARY TOTALORDER over a -NaN" "SELECT TOTALORDER(CAST('-NaN' AS DECFLOAT(34)), CAST('-Inf' AS DECFLOAT(34))) T FROM RDB\$DATABASE;" ' T|=======| -1|X|======|DONE|'
+echo "--- 5 a signalling or a negative NaN: IEEE totalOrder, as the engine orders them"
+# These cells were BOUNDARIES, where this server had to refuse: a NaN's
+# sign and its signalling bit had no form here. They have one now, and
+# the engine's answers are totalOrder's - sNaN below NaN, -NaN below
+# -sNaN below -Inf, COMPARE_DECFLOAT's 3 (unordered) over either.
+both "5 TOTALORDER over an sNaN" "SELECT TOTALORDER(CAST('sNaN' AS DECFLOAT(34)), CAST('NaN' AS DECFLOAT(34))) T FROM RDB\$DATABASE;"
+both "5 TOTALORDER over a -NaN" "SELECT TOTALORDER(CAST('-NaN' AS DECFLOAT(34)), CAST('-Inf' AS DECFLOAT(34))) T FROM RDB\$DATABASE;"
+both "5 sNaN and NaN both ways, sNaN with itself, -NaN beside -sNaN, DECFLOAT(16)" "SELECT TOTALORDER(CAST('NaN' AS DECFLOAT(34)), CAST('sNaN' AS DECFLOAT(34))) B, TOTALORDER(CAST('sNaN' AS DECFLOAT(34)), CAST('sNaN' AS DECFLOAT(34))) C, TOTALORDER(CAST('-NaN' AS DECFLOAT(34)), CAST('-sNaN' AS DECFLOAT(34))) D, TOTALORDER(CAST('-NaN' AS DECFLOAT(16)), CAST('NaN' AS DECFLOAT(16))) E, TOTALORDER(CAST('sNaN' AS DECFLOAT(16)), CAST('Inf' AS DECFLOAT(16))) F FROM RDB\$DATABASE;"
+both "5 COMPARE_DECFLOAT over an sNaN and a -NaN: unordered" "SELECT COMPARE_DECFLOAT(CAST('sNaN' AS DECFLOAT(34)), CAST('NaN' AS DECFLOAT(34))) G, COMPARE_DECFLOAT(CAST('-NaN' AS DECFLOAT(34)), CAST('-Inf' AS DECFLOAT(34))) H FROM RDB\$DATABASE;"
+both "5 the values themselves" "SELECT CAST('sNaN' AS DECFLOAT(34)) S, CAST('-NaN' AS DECFLOAT(34)) N, CAST('-sNaN' AS DECFLOAT(16)) M FROM RDB\$DATABASE;"
 
 echo "--- 6 the routers: DML, arithmetic, conditionals, aggregates, ORDER BY, PSQL"
 both "6 an UPDATE / INSERT stores the function's value" "UPDATE T SET B = QUANTIZE(B, CAST(0.001 AS DECFLOAT(34))) WHERE ID = 1; SELECT B FROM T WHERE ID = 1;

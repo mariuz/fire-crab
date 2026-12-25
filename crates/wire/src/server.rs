@@ -3905,6 +3905,86 @@ fn respond_ddl_meta<K: PacketSink>(
 /// table, raised at prepare exactly as the engine raises it
 const GDS_PRIMARY_KEY_REQUIRED: i32 = 336003098;
 
+/// THE SERVER'S firebird.conf, as the engine reads it at start-up
+/// (common/config/config_file.cpp): each `Name = value` line, a `#`
+/// starting a comment, read ONCE per process from the install root
+/// (`FIREBIRD`, else /opt/firebird) - the settings RDB$CONFIG reports as
+/// set, sourced `firebird.conf`. Not read: `include` directives and a
+/// database's own block in databases.conf, which the engine also merges.
+fn firebird_conf_settings() -> &'static [(String, String)] {
+    static SET: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let root = std::env::var("FIREBIRD").unwrap_or_else(|_| "/opt/firebird".into());
+        let Ok(text) = std::fs::read_to_string(format!("{root}/firebird.conf")) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, String)> = Vec::new();
+        for line in text.lines() {
+            let l = line.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = l.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            if k.is_empty() || k.contains(char::is_whitespace) {
+                continue;
+            }
+            // a later line for the same name wins, as the engine's does
+            out.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
+            out.push((k.to_string(), v.to_string()));
+        }
+        out
+    })
+}
+
+/// A firebird.conf value as RDB$CONFIG prints it (Config::valueAsString),
+/// its type read off the row's default: a BOOLEAN is `true` / `false`
+/// (ConfigFile::Parameter::asBoolean - a non-zero number, true, yes, y);
+/// an INTEGER is asInteger's - blanks, a sign, digits, then one of K / M /
+/// G multiplying by 1024s, anything else the whole value 0; a STRING is
+/// the text as written.
+fn config_value_as_engine(default: Option<&str>, v: &str) -> String {
+    match default {
+        Some("true" | "false") => {
+            let lead: String = v.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+').collect();
+            let num = lead.parse::<i64>().unwrap_or(0) != 0;
+            let yes = num || ["true", "yes", "y"].iter().any(|w| v.eq_ignore_ascii_case(w));
+            (if yes { "true" } else { "false" }).to_string()
+        }
+        Some(d) if !d.is_empty() && d.trim_start_matches('-').chars().all(|c| c.is_ascii_digit()) => {
+            let mut ret: i64 = 0;
+            let mut sign = 1i64;
+            let mut state = 1;
+            for ch in v.trim_matches([' ', '\t']).chars() {
+                match ch {
+                    '0'..='9' => {
+                        if state > 2 {
+                            return "0".into();
+                        }
+                        state = 2;
+                        ret = ret.wrapping_mul(10).wrapping_add(ch as i64 - '0' as i64);
+                    }
+                    '-' => {
+                        if state > 1 {
+                            return "0".into();
+                        }
+                        sign = -sign;
+                    }
+                    ' ' | '\t' if state == 1 => {}
+                    'k' | 'K' | 'm' | 'M' | 'g' | 'G' => {
+                        if state != 2 {
+                            return "0".into();
+                        }
+                        state = 3;
+                        let shift = match ch.to_ascii_uppercase() { 'K' => 10, 'M' => 20, _ => 30 };
+                        ret = ret.wrapping_shl(shift);
+                    }
+                    _ => return "0".into(),
+                }
+            }
+            (sign * ret).to_string()
+        }
+        _ => v.to_string(),
+    }
+}
+
 /// Resolve a database name the client attached to through
 /// `databases.conf`, the way the engine does: a name that matches an
 /// alias entry becomes that entry's path, anything else is used as
@@ -10923,17 +11003,19 @@ fn mon_rows(
     if fire_crab_ods::resolve_relation(&image, db.page_size, "RDB$CONFIG") == Some(rel) {
         let width = formats.iter().max_by_key(|(n, _)| *n)?.1.len();
         return named("RDB$CONFIG", &mut |at| {
+            let set = firebird_conf_settings();
             fire_crab_ods::config::CONFIG
                 .iter()
                 .map(|c| {
                     let text = |v: Option<&str>| v.map_or(Value::Null, |t| Value::Text(t.to_string()));
+                    let mine = set.iter().find(|(k, _)| k.eq_ignore_ascii_case(c.name)).map(|(_, v)| config_value_as_engine(c.default, v));
                     let mut row = vec![Value::Null; width];
                     if let Some(f) = at("RDB$CONFIG_ID") { row[f] = Value::Int(c.id as i64); }
                     if let Some(f) = at("RDB$CONFIG_NAME") { row[f] = Value::Text(c.name.to_string()); }
-                    if let Some(f) = at("RDB$CONFIG_VALUE") { row[f] = text(c.value); }
+                    if let Some(f) = at("RDB$CONFIG_VALUE") { row[f] = match &mine { Some(v) => Value::Text(v.clone()), None => text(c.value) }; }
                     if let Some(f) = at("RDB$CONFIG_DEFAULT") { row[f] = text(c.default); }
-                    if let Some(f) = at("RDB$CONFIG_IS_SET") { row[f] = Value::Bool(c.is_set); }
-                    if let Some(f) = at("RDB$CONFIG_SOURCE") { row[f] = text(c.source); }
+                    if let Some(f) = at("RDB$CONFIG_IS_SET") { row[f] = Value::Bool(mine.is_some() || c.is_set); }
+                    if let Some(f) = at("RDB$CONFIG_SOURCE") { row[f] = if mine.is_some() { Value::Text("firebird.conf".into()) } else { text(c.source) }; }
                     row
                 })
                 .collect()
@@ -176006,6 +176088,26 @@ mod tests {
         }
         assert_eq!(decimal_parts("\t\t2"), None);
         assert_eq!(decimal_parts("  2  "), Some((2, 0))); // SPACES still skip
+    }
+
+    #[test]
+    fn firebird_conf_values_print_as_the_engine_prints_them() {
+        // a STRING row (default None or text): as written
+        assert_eq!(config_value_as_engine(Some("None"), "Restrict /tmp/fbhandson"), "Restrict /tmp/fbhandson");
+        assert_eq!(config_value_as_engine(None, "+02:00"), "+02:00");
+        // a BOOLEAN: asBoolean's non-zero number, true, yes, y
+        assert_eq!(config_value_as_engine(Some("false"), "Yes"), "true");
+        assert_eq!(config_value_as_engine(Some("false"), "1"), "true");
+        assert_eq!(config_value_as_engine(Some("true"), "0"), "false");
+        assert_eq!(config_value_as_engine(Some("true"), "off"), "false");
+        // an INTEGER: asInteger's K / M / G, a sign, anything else 0
+        assert_eq!(config_value_as_engine(Some("2048"), "4096"), "4096");
+        assert_eq!(config_value_as_engine(Some("1048576"), "8M"), "8388608");
+        assert_eq!(config_value_as_engine(Some("1048576"), "2k"), "2048");
+        assert_eq!(config_value_as_engine(Some("0"), "-5"), "-5");
+        assert_eq!(config_value_as_engine(Some("0"), "1G"), "1073741824");
+        assert_eq!(config_value_as_engine(Some("180"), "12x"), "0");
+        assert_eq!(config_value_as_engine(Some("180"), "1KK"), "0");
     }
 
     #[test]
