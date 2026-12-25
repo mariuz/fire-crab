@@ -76,7 +76,8 @@ v0.5.62 (2026-12-25) RDB$CONFIG reads this server's firebird.conf; sNaN cells pr
 v0.5.63 (2026-12-25) explained plans of outer joins in longer chains,
 v0.5.64 (2026-12-25) explained plans of outer chains led by a hash join,
 v0.5.65 (2026-12-25) outer chains with a WHERE on their inner head,
-v0.5.66 (2026-12-25) explained plans of outer chains with a WHERE on their head. The full per-increment record is the git
+v0.5.66 (2026-12-25) explained plans of outer chains with a WHERE on their head,
+v0.5.67 (2026-12-25) explained plans of outer chains led by an inner join. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -146,6 +147,12 @@ The upstream suite: 1267 of 2893.
 
 Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
+The upstream suite: 1271 of 2893.
+
+## v0.5.67 — 2026-12-25
+
+An outer chain led by an inner join gets the engine's explained tree;
+every outer chain that plans as the engine does is explained as it is. The full sweep: 659 gates, 31,380 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
 ## 2026-12-25 — explained plans of outer chains led by an inner join (`crates/wire`)
