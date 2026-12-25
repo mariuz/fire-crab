@@ -70,7 +70,8 @@ v0.5.56 (2026-12-25) descending indexes in joins,
 v0.5.57 (2026-12-25) grouped joins with a WHERE,
 v0.5.58 (2026-12-25) sorts of fields of every width,
 v0.5.59 (2026-12-25) views among a join's streams,
-v0.5.60 (2026-12-25) outer joins in longer chains. The full per-increment record is the git
+v0.5.60 (2026-12-25) outer joins in longer chains,
+v0.5.61 (2026-12-25) a long text into a DOUBLE refuses as the engine's does. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -140,6 +141,12 @@ The upstream suite: 1267 of 2893.
 
 Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
+The upstream suite: 1271 of 2893.
+
+## v0.5.61 — 2026-12-25
+
+A text past 130 bytes cast to DOUBLE PRECISION raises the engine's
+string right truncation on the compiled SELECT path too. The full sweep: 659 gates, 31,373 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
 ## 2026-12-25 — a long text into a DOUBLE refuses as the engine's does (`crates/exe`)
