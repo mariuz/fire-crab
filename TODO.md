@@ -266,7 +266,7 @@ tests that met one:
       explained plans of joins with a WHERE, a sort or a GROUP BY, since 2026-12-25 outer joins in longer chains with
       their inner joins ahead of the first LEFT JOIN and no WHERE), outer chains with an inner join after an outer one
       (the outer pair a stream of a costed inner join; a LEFT turned inner), with a WHERE, the explained tree of one
-      whose inner head is a HASH join (the rest explained since 2026-12-25), FULL
+      whose hash join buffers a nested join (the rest explained since 2026-12-25), FULL
       joins; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
 - [ ] THE OPTIMIZER'S DIFFERENCES the plan line shows (each a `differs` cell of the same gate): no index

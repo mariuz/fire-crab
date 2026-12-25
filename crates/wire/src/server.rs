@@ -68033,12 +68033,19 @@ fn join_explained(
             next: &mut usize,
             leaf: &dyn Fn(&mut Vec<String>, usize, &fire_crab_opt::Stream, usize) -> Option<()>,
             is_left: &dyn Fn(&str) -> Option<bool>,
+            hash_head: &dyn Fn(&mut Vec<String>, usize, &[fire_crab_opt::PlanNode]) -> Option<()>,
         ) -> Option<()> {
             use fire_crab_opt::PlanNode;
             match node {
                 PlanNode::Stream(s) => {
                     leaf(lines, depth, s, *next)?;
                     *next += 1;
+                }
+                // the chain's inner HEAD as a hash join: its first two
+                // streams, the FROM's head pair
+                PlanNode::Hash(children) if *next == 0 && children.len() == 2 => {
+                    hash_head(lines, depth, children)?;
+                    *next += 2;
                 }
                 PlanNode::Join(children) if children.len() >= 2 => {
                     let outer = match children.last() {
@@ -68047,7 +68054,7 @@ fn join_explained(
                     };
                     lines.push(format!("{}-> {}", "    ".repeat(depth), if outer { "Nested Loop Join (outer)" } else { "Nested Loop Join (inner)" }));
                     for c in children {
-                        walk(c, lines, depth + 1, next, leaf, is_left)?;
+                        walk(c, lines, depth + 1, next, leaf, is_left, hash_head)?;
                     }
                 }
                 _ => return None,
@@ -68055,8 +68062,39 @@ fn join_explained(
             Some(())
         }
         let is_left = |name: &str| find(name).map(|k| lefts[k]);
+        // a HASH head (measured on 2182): the two-stream hash join's own
+        // lines - `Filter` over `Hash Join (inner)` and its Record Buffer -
+        // from the FROM's head pair (the text before the first LEFT JOIN),
+        // the buffer's fields those the WHOLE statement references
+        let hash_head = |lines: &mut Vec<String>, depth: usize, children: &[fire_crab_opt::PlanNode]| -> Option<()> {
+            if lefts.get(1) != Some(&false) || lefts.get(2) != Some(&true) {
+                return None;
+            }
+            let streams2: Vec<fire_crab_opt::Stream> = children
+                .iter()
+                .map(|c| match c {
+                    fire_crab_opt::PlanNode::Stream(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            let head_end = find_word(&up, "LEFT", 0)?;
+            let sub = fire_crab_opt::Plan {
+                streams: streams2,
+                combine: Combine::Hash,
+                sorted: false,
+                node: None,
+                explain: None,
+                costed: false,
+            };
+            let text = join_hash_explained(db, &up[..head_end], sql, &sub, false)?;
+            for l in text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1) {
+                let body = l.strip_prefix("    ")?;
+                lines.push(format!("{}{}", "    ".repeat(depth), body));
+            }
+            Some(())
+        };
         let mut next = 0;
-        walk(node, &mut lines, depth, &mut next, &leaf, &is_left)?;
+        walk(node, &mut lines, depth, &mut next, &leaf, &is_left, &hash_head)?;
         return Some(format!("\n{}", lines.join("\n")));
     }
     // an OUTER pair (a LEFT join, or a RIGHT one its sides exchanged)

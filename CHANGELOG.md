@@ -145,6 +145,20 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — explained plans of outer chains led by a hash join (`crates/wire`)
+
+- An outer chain whose inner head the engine joins by HASH gets the
+  engine's explained tree: the head is the two-stream hash join's own
+  lines - `Filter` over `Hash Join (inner) (keys: .., total key length:
+  ..)` over the leader's Full Scan and a `Record Buffer (record length:
+  ..)` of the other's - nested under the chain's `Nested Loop Join
+  (outer)`. The buffer's length counts the fields the WHOLE statement
+  references, a later LEFT join's ON among them.
+- Still declined: a hash join whose buffered side is itself a nested
+  join (3 of the 109).
+- The join-order gate explains 1973 of its 1976 statements as the engine
+  does (the new floor; 1962 before), none otherwise.
+
 ## v0.5.63 — 2026-12-25
 
 An outer join in a chain of three or more streams gets the engine's
