@@ -137,6 +137,27 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — descending indexes in joins (`crates/opt`, `crates/wire`)
+
+- A walk down a DESCENDING index matches the WHERE as an ascending index
+  would: its range is the walk's, not a second index's (the walk refused
+  every descending index, so a range on its column took an ascending
+  index beside it, `ORDER X_VD INDEX (X_VI)` where the engine prints
+  `ORDER X_VD`). The explained scan swaps its bounds: `v < 50` down a
+  descending index is `Range Scan (lower bound: 1/1)`.
+- Of two candidate indexes within 2% in cost, the one leaving fewer
+  segments unmatched wins, as betterInversion decides - for the join's
+  own index as for a WHERE's (the join's took the more selective, then the
+  oldest; a WHERE's the deeper, then the oldest). Both count the depth
+  the walk reaches: a range ends the match, so `V < 80 AND ID = 4` matches
+  one segment of (V, ID), not two.
+- The join-order gate adds 80 statements over E200R, whose descending (V)
+  sits beside an ascending (V, ID) of the same selectivity; v0.5.55 printed
+  another plan line for 59 of them (measured on the same statements
+  over a copy of a corpus database). 1629 of 1629 plans and explained
+  trees are the engine's, the new floor; the 20 generated corpora are
+  unchanged.
+
 ## v0.5.55 — 2026-12-25
 
 FIRST n under a sort (with its Refetch) and walks beside other indexes

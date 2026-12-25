@@ -1704,7 +1704,7 @@ fn plan_chain(
             for (t, col) in cl.iter().filter(|(t, _)| *t == s) {
                 if let Some(i) = indexes[*t]
                     .iter()
-                    .filter(|x| x.matches(col) && !x.descending)
+                    .filter(|x| x.matches(col))
                     .min_by_key(|x| x.id)
                 {
                     return Some(i.clone());
@@ -1737,7 +1737,7 @@ fn plan_chain(
             let ix = indexes_of(file, page_size, &tables[si])?;
             match ix
                 .iter()
-                .filter(|x| x.matches(col) && !x.descending)
+                .filter(|x| x.matches(col))
                 .min_by_key(|x| x.id)
             {
                 None => Ok(None),
@@ -2146,6 +2146,30 @@ fn plan_chain(
         })
 }
 
+/// A scan's description down a DESCENDING index: its lower and upper
+/// bounds trade places (the keys are stored reversed), equalities and
+/// unique scans unchanged.
+fn swap_bounds(desc: &str) -> String {
+    let inner = desc.strip_prefix("Range Scan (").and_then(|d| d.strip_suffix(')'));
+    let Some(inner) = inner else { return desc.to_string() };
+    let (mut lower, mut upper) = (None, None);
+    for part in inner.split(", ") {
+        if let Some(v) = part.strip_prefix("lower bound: ") {
+            lower = Some(v);
+        } else if let Some(v) = part.strip_prefix("upper bound: ") {
+            upper = Some(v);
+        } else {
+            return desc.to_string();
+        }
+    }
+    match (upper, lower) {
+        (Some(a), Some(b)) => format!("Range Scan (lower bound: {a}, upper bound: {b})"),
+        (Some(a), None) => format!("Range Scan (lower bound: {a})"),
+        (None, Some(b)) => format!("Range Scan (upper bound: {b})"),
+        (None, None) => desc.to_string(),
+    }
+}
+
 /// The engine's INNER JOIN ordering for a chain of three or more streams
 /// joined by column equalities, with no WHERE and no ORDER BY
 /// (InnerJoin.cpp, Optimizer.cpp's generateInnerJoin / generateEquiJoin):
@@ -2335,7 +2359,7 @@ fn chain_filter_factors(
                 continue;
             }
             let deeper = indexes[t].iter().any(|ix| {
-                !ix.descending && ix.columns.len() > 1 && reach(t, &ix.columns[0])
+                ix.columns.len() > 1 && reach(t, &ix.columns[0])
                     && ix.columns[1..].iter().any(|x| x.eq_ignore_ascii_case(&c))
             });
             if deeper {
@@ -2535,9 +2559,6 @@ fn plan_chain_costed(
         desc: String,
     }
     let walk = |s: usize, ix: &IndexInfo, active: &[usize]| -> Option<Walk> {
-        if ix.descending {
-            return None;
-        }
         let min_sel = (1.0 / card[s]).min(DEFAULT_SELECTIVITY);
         let (mut sel, mut mc, mut deps, mut depth, mut assumed, mut equal) = (1.0f64, 0usize, Vec::new(), 0usize, false, true);
         let mut took: Vec<String> = Vec::new();
@@ -2609,6 +2630,9 @@ fn plan_chain_costed(
         } else {
             format!("Range Scan (upper bound: {uc}/{n})")
         };
+        // a descending index matches as an ascending one does, its keys
+        // stored reversed: the scan's lower and upper bounds trade places
+        let desc = if ix.descending { swap_bounds(&desc) } else { desc };
         Some(Walk { sel, unique, mc, deps, depth, took, desc })
     };
     // the conjuncts on a later segment no match took: filters
@@ -2640,8 +2664,16 @@ fn plan_chain_costed(
             for c in cols {
                 let Some(ix) = indexes[s]
                     .iter()
-                    .filter(|x| x.matches(c) && !x.descending)
-                    .min_by_key(|x| (std::cmp::Reverse(depth_of(x)), x.id))
+                    .filter(|x| x.matches(c))
+                    // more matched segments, then fewer left unmatched
+                    // (betterInversion), then the oldest - both counted by
+                    // the walk's own depth (a range ends the match: the
+                    // segments after it are unmatched)
+                    .min_by_key(|x| {
+                        let d = depth_of(x);
+                        let wd = walk(s, x, &[]).map_or(d, |w| w.depth.min(d));
+                        (std::cmp::Reverse(wd), x.columns.len() - wd, x.id)
+                    })
                 else {
                     continue;
                 };
@@ -2685,12 +2717,29 @@ fn plan_chain_costed(
         // betterInversion: a unique match first, then the one naming more
         // streams (an index used for a relationship beats a filtering one),
         // then the cheaper - the more selective - then the oldest
+        // (within 2% in cost, as the pool below: the one matching more
+        // segments, then the one leaving fewer unmatched - probed: a
+        // one-segment descending index beats an older two-segment one of
+        // the same selectivity)
+        let hpages = index_pages(card[s]);
+        let hcost = |h: &Hit| DEFAULT_INDEX_COST + h.sel * hpages + h.sel * card[s];
         let mut best: Option<Hit> = None;
         for ix in &indexes[s] {
             let Some(h) = hit_of(ix) else { continue };
             let better = match &best {
                 None => true,
-                Some(b) => (h.unique, h.deps.len(), -h.sel, -h.ix.id) > (b.unique, b.deps.len(), -b.sel, -b.ix.id),
+                Some(b) if (h.unique, h.deps.len()) != (b.unique, b.deps.len()) => (h.unique, h.deps.len()) > (b.unique, b.deps.len()),
+                Some(b) => {
+                    let (c1, c2) = (hcost(&h), hcost(b));
+                    let diff = if c1 == 0.0 && c2 == 0.0 { 1.0 } else if c1 != 0.0 { c2 / c1 } else { 0.0 };
+                    if (0.98..=1.02).contains(&diff) && h.depth != b.depth {
+                        h.depth > b.depth
+                    } else if (0.98..=1.02).contains(&diff) && h.ix.columns.len() - h.depth != b.ix.columns.len() - b.depth {
+                        h.ix.columns.len() - h.depth < b.ix.columns.len() - b.depth
+                    } else {
+                        -h.sel > -b.sel
+                    }
+                }
             };
             if better {
                 best = Some(h);
@@ -3315,9 +3364,6 @@ fn plan_chain_costed(
                 // explained: the walk alone (beside other indexes, or down
                 // a descending index, not laid out)
                 let nix = nav[*s].as_ref().unwrap();
-                if nix.descending {
-                    xok = false;
-                }
                 // the other indexes' scans, in the order taken, beside the walk
                 // (navigate's candidate leaves its scans to the walk: read
                 // them off the retrieval before it, kept if they are the
@@ -3326,6 +3372,8 @@ fn plan_chain_costed(
                 if wscans.iter().map(|w| &w.index).ne(filter.iter()) {
                     xok = false;
                 }
+                // (down a descending index the bounds trade places,
+                // probed: `v < 50` prints `lower bound: 1/1`)
                 let desc = walk(*s, nix, &[]).map_or_else(|| "Full Scan".to_string(), |w| w.desc);
                 let x = match x_stream(*s, &Cand { scans: Vec::new(), ..c.clone() }) {
                     XNode::Filter(inner) => match *inner {

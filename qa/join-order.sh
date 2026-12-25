@@ -162,6 +162,13 @@
 # is priced in full first-rows mode, its loops at one row each, and may loop
 # where the first would hash (InnerJoin::estimateCost, formRiver).
 #
+# The last 80 sort E200R by V DESC, which a DESCENDING index (V) delivers
+# beside an ascending (V, ID) of the same selectivity: the walk matches its
+# WHERE range as an ascending index would, and of two candidates within 2%
+# in cost - the join's own index or a WHERE's - the one leaving fewer
+# segments unmatched wins (betterInversion), its depth the walk's (a range
+# ends the match). Under the sort, or not; with FIRST 3, or not.
+#
 # Then the EXPLAINED plans, fcwire serving a copy of the database: each
 # tree it prints must be the engine's - Nested Loop Join over each stream's
 # Full Scan or its Bitmap of the join index (Unique Scan, full or partial
@@ -176,7 +183,10 @@
 # over it. A Sort above the
 # join carries its record and key lengths; a lead stream that walks its
 # index for the sort is `Access By ID` over that index (no Bitmap), named
-# by the walk's own bounds.
+# by the walk's own bounds - down a descending index its lower and upper
+# bounds trade places - with any other index's Bitmap nested under it.
+# FIRST n under a sort refetches: First N Records over a Refetch over a
+# Sort whose record holds only the keys and the record numbers.
 #
 #   qa/join-order.sh
 #
@@ -410,6 +420,7 @@ CREATE TABLE C200X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE C2000C (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE C2000Q (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE C2000R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
+CREATE TABLE E200R (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE C2000D (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 CREATE TABLE C2000X (ID INTEGER NOT NULL, V INTEGER, W INTEGER);
 COMMIT;
@@ -438,6 +449,7 @@ INSERT INTO C2000Q SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000)
 INSERT INTO C2000R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
 INSERT INTO C2000D SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
 INSERT INTO C2000X SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 2000) G(X);
+INSERT INTO E200R SELECT X, MOD(X, 7), MOD(X, 13) FROM GENERATE_SERIES(1, 200) G(X);
 COMMIT;
 CREATE INDEX C1C_IV ON C1C (ID, V);
 CREATE UNIQUE INDEX C1Q_IV ON C1Q (ID, V);
@@ -459,6 +471,8 @@ CREATE INDEX C2000C_IV ON C2000C (ID, V);
 CREATE UNIQUE INDEX C2000Q_IV ON C2000Q (ID, V);
 CREATE INDEX C2000R_VI ON C2000R (V, ID);
 CREATE INDEX C2000D_ID ON C2000D (ID);
+CREATE INDEX E200R_VI ON E200R (V, ID);
+CREATE DESCENDING INDEX E200R_VD ON E200R (V);
 COMMIT;
 EOF
 
@@ -2012,6 +2026,86 @@ select first 3 a1.id from c2000c a0 join c2000r a1 on a1.id = a0.id join c1x a2 
 select first 3 a2.id from c20r a0 join c5x a1 on a1.id = a0.id join c200r a2 on a2.v = a0.v order by a2.v
 select first 3 a1.id from c5c a0 join c2000q a1 on a1.v = a0.id join c20x a2 on a2.id = a0.id where a0.v = 0 order by a1.id
 select first 3 a2.id from c1q a0 join c5c a1 on a1.v = a0.id join c20c a2 on a2.id = a1.v where a2.v = 0 and a0.id > 2 order by a2.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.id = a0.id order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v < 50 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v < 50 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v > 20 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v > 20 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v between 10 and 90 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v between 10 and 90 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v >= 5 and a0.v <= 60 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v >= 5 and a0.v <= 60 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v = 7 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v = 7 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.id = 4 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.id = 4 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.id = 4 and a0.v < 80 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.id = 4 and a0.v < 80 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v < 50 and a1.id > 2 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.id = a0.id where a0.v < 50 and a1.id > 2 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v order by a0.v desc
+select first 3 a0.id from e200r a0 join c20q a1 on a1.v = a0.v order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v < 50 order by a0.v desc
+select first 3 a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v < 50 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v > 20 order by a0.v desc
+select first 3 a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v > 20 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v between 10 and 90 order by a0.v desc
+select first 3 a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v between 10 and 90 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v >= 5 and a0.v <= 60 order by a0.v desc
+select first 3 a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v >= 5 and a0.v <= 60 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v = 7 order by a0.v desc
+select first 3 a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v = 7 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.id = 4 order by a0.v desc
+select first 3 a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.id = 4 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.id = 4 and a0.v < 80 order by a0.v desc
+select first 3 a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.id = 4 and a0.v < 80 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v < 50 and a1.id > 2 order by a0.v desc
+select first 3 a0.id from e200r a0 join c20q a1 on a1.v = a0.v where a0.v < 50 and a1.id > 2 order by a0.v desc
+select a0.id from e200r a0 join c2000r a1 on a1.id = a0.id order by a0.v desc
+select first 3 a0.id from e200r a0 join c2000r a1 on a1.id = a0.id order by a0.v desc
+select a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v < 50 order by a0.v desc
+select first 3 a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v < 50 order by a0.v desc
+select a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v > 20 order by a0.v desc
+select first 3 a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v > 20 order by a0.v desc
+select a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v between 10 and 90 order by a0.v desc
+select first 3 a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v between 10 and 90 order by a0.v desc
+select a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v >= 5 and a0.v <= 60 order by a0.v desc
+select first 3 a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v >= 5 and a0.v <= 60 order by a0.v desc
+select a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v = 7 order by a0.v desc
+select first 3 a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v = 7 order by a0.v desc
+select a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.id = 4 order by a0.v desc
+select first 3 a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.id = 4 order by a0.v desc
+select a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.id = 4 and a0.v < 80 order by a0.v desc
+select first 3 a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.id = 4 and a0.v < 80 order by a0.v desc
+select a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v < 50 and a1.id > 2 order by a0.v desc
+select first 3 a0.id from e200r a0 join c2000r a1 on a1.id = a0.id where a0.v < 50 and a1.id > 2 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.v = a0.id order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.v = a0.id order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v < 50 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v < 50 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v > 20 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v > 20 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v between 10 and 90 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v between 10 and 90 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v >= 5 and a0.v <= 60 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v >= 5 and a0.v <= 60 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v = 7 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v = 7 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.id = 4 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.id = 4 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.id = 4 and a0.v < 80 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.id = 4 and a0.v < 80 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v < 50 and a1.id > 2 order by a0.v desc
+select first 3 a0.id from e200r a0 join c5d a1 on a1.v = a0.id where a0.v < 50 and a1.id > 2 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id join c20q a2 on a2.id = a1.id order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id join c20q a2 on a2.id = a1.id where a0.v < 50 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id join c20q a2 on a2.id = a1.id where a0.v > 20 order by a0.v desc
+select a0.id from e200r a0 join c5d a1 on a1.id = a0.id join c20q a2 on a2.id = a1.id where a0.v between 10 and 90 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a1.id order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a1.id where a0.v < 50 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a1.id where a0.v > 20 order by a0.v desc
+select a0.id from e200r a0 join c20q a1 on a1.v = a0.v join c20q a2 on a2.id = a1.id where a0.v between 10 and 90 order by a0.v desc
 EOF
 
 # the engine's plans, one PREPARE each, in one session
@@ -2040,7 +2134,7 @@ echo "OK   $ok of $n join orders as the engine plans them"
 # statement's explained tree (isql's SET EXPLAIN, each statement echoed
 # ahead of its own) must be the engine's wherever fcwire prints one; the
 # ones it prints may not fall below XFLOOR.
-XFLOOR=1549
+XFLOOR=1629
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 XPORT="${FC_XPORT:-4641}"
 cp "$DB" "$T/x.fdb"
