@@ -68,7 +68,8 @@ v0.5.54 (2026-12-24) explained plans of sorted joins,
 v0.5.55 (2026-12-25) explained plans of FIRST n and of walks beside indexes,
 v0.5.56 (2026-12-25) descending indexes in joins,
 v0.5.57 (2026-12-25) grouped joins with a WHERE,
-v0.5.58 (2026-12-25) sorts of fields of every width. The full per-increment record is the git
+v0.5.58 (2026-12-25) sorts of fields of every width,
+v0.5.59 (2026-12-25) views among a join's streams. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -139,6 +140,12 @@ The upstream suite: 1267 of 2893.
 Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
+
+## v0.5.59 — 2026-12-25
+
+A join with a view among its streams gets the engine's plan line and
+explained tree: the view flattened into its base tables. The full sweep: 659 gates, 31,371 checks the same as the engine.
+The upstream suite: 1270 of 2893.
 
 ## 2026-12-25 — views among a join's streams (`crates/wire`)
 
