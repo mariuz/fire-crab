@@ -6,7 +6,7 @@ members = ["crates/ods", "crates/fcstat", "crates/wire", "crates/dsql", "crates/
 
 [workspace.package]
 edition = "2021"
-version = "0.5.61"
+version = "0.5.62"
 # the IDPL has no SPDX identifier, and crates.io takes no other name in
 # `license`: the text itself goes into every package
 license-file = "LICENSE"
@@ -18,16 +18,16 @@ repository = "https://github.com/mariuz/fire-crab"
 # One version for all of them, and each asks for exactly its own siblings:
 # they are parts of one server, not libraries that evolve apart.
 [workspace.dependencies]
-fire-crab-ods = { path = "crates/ods", version = "=0.5.61" }
-fire-crab-auth = { path = "crates/auth", version = "=0.5.61" }
-fire-crab-blb = { path = "crates/blb", version = "=0.5.61" }
-fire-crab-burp = { path = "crates/burp", version = "=0.5.61" }
-fire-crab-cch = { path = "crates/cch", version = "=0.5.61" }
-fire-crab-dsql = { path = "crates/dsql", version = "=0.5.61" }
-fire-crab-evt = { path = "crates/evt", version = "=0.5.61" }
-fire-crab-exe = { path = "crates/exe", version = "=0.5.61" }
-fire-crab-lck = { path = "crates/lck", version = "=0.5.61" }
-fire-crab-opt = { path = "crates/opt", version = "=0.5.61" }
-fire-crab-pio = { path = "crates/pio", version = "=0.5.61" }
-fire-crab-svc = { path = "crates/svc", version = "=0.5.61" }
-fire-crab-udr = { path = "crates/udr", version = "=0.5.61" }
+fire-crab-ods = { path = "crates/ods", version = "=0.5.62" }
+fire-crab-auth = { path = "crates/auth", version = "=0.5.62" }
+fire-crab-blb = { path = "crates/blb", version = "=0.5.62" }
+fire-crab-burp = { path = "crates/burp", version = "=0.5.62" }
+fire-crab-cch = { path = "crates/cch", version = "=0.5.62" }
+fire-crab-dsql = { path = "crates/dsql", version = "=0.5.62" }
+fire-crab-evt = { path = "crates/evt", version = "=0.5.62" }
+fire-crab-exe = { path = "crates/exe", version = "=0.5.62" }
+fire-crab-lck = { path = "crates/lck", version = "=0.5.62" }
+fire-crab-opt = { path = "crates/opt", version = "=0.5.62" }
+fire-crab-pio = { path = "crates/pio", version = "=0.5.62" }
+fire-crab-svc = { path = "crates/svc", version = "=0.5.62" }
+fire-crab-udr = { path = "crates/udr", version = "=0.5.62" }
