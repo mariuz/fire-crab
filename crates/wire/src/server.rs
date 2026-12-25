@@ -66930,8 +66930,31 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
         v
     };
     let outer = ["LEFT", "RIGHT", "FULL"].iter().any(|w| find_word(&up_tab, w, 0).is_some());
-    if outer && (pieces.len() > 2 || up_tab.contains(',')) {
+    if outer && up_tab.contains(',') {
         return None;
+    }
+    // AN OUTER JOIN IN A LONGER CHAIN, measured over 300 generated chains:
+    // with its inner joins all AHEAD of the first LEFT JOIN and no WHERE
+    // or ORDER BY, opt's plan_outer_chain is the engine's - the inner head
+    // planned, each LEFT JOIN wrapping what precedes it (all 109). Still
+    // declined: an inner join AFTER an outer one, which the engine plans
+    // with the outer pair as one stream of a costed inner join - hashing,
+    // reordering, or turning the LEFT into an inner join when the later
+    // condition rejects its NULLs (23 of 94 differed) - a WHERE or an
+    // ORDER BY (plan_outer_chain is not the costed search), RIGHT or FULL
+    if outer && pieces.len() > 2 {
+        if wher.is_some() || order.is_some() || ["RIGHT", "FULL"].iter().any(|w| find_word(&up_tab, w, 0).is_some()) {
+            return None;
+        }
+        let mut seen_left = false;
+        for piece in &pieces[..pieces.len() - 1] {
+            let kind_left = piece.split_whitespace().rev().take(2).any(|w| w == "LEFT");
+            if kind_left {
+                seen_left = true;
+            } else if seen_left {
+                return None;
+            }
+        }
     }
     for piece in &pieces {
         for part in piece.split(',') {

@@ -141,6 +141,24 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-25 — outer joins in longer chains (`crates/wire`)
+
+- An outer join in a chain of three or more streams gets the engine's
+  plan line when its inner joins all come ahead of the first LEFT JOIN and
+  there is no WHERE or ORDER BY: the inner head planned, each LEFT JOIN
+  wrapping what precedes it - `JOIN (JOIN (A0 .., A1 ..), A2 ..)` -
+  which opt's plan_outer_chain already built; the server declined every
+  such chain. Over 300 generated chains all 109 of that shape are the
+  engine's.
+- Still declined, measured: an inner join AFTER an outer one - the engine
+  plans the outer pair as one stream of a costed inner join, hashing and
+  reordering around it, or turns the LEFT JOIN into an inner one when the
+  later join's condition rejects its NULLs (23 of 94 such chains planned
+  differently) - and a WHERE or ORDER BY beside the chain, RIGHT and FULL.
+  The explained tree of an outer chain is not laid out yet.
+- The join-order gate checks the 109 through the server: 1707 plans
+  through fcopt, 269 through the server, 1867 explained trees.
+
 ## v0.5.59 — 2026-12-25
 
 A join with a view among its streams gets the engine's plan line and

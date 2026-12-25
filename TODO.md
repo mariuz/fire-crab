@@ -263,8 +263,10 @@ tests that met one:
       generated, 354 more, none wrong; since 2026-12-24 first-rows rivers after a pending sort -
       all 318 generated FIRST n joins),
       since 2026-12-25 views among the streams (flattened; not yet grouped, DISTINCT, sorted or nested views),
-      explained plans of joins with a WHERE, a sort or a GROUP BY), outer joins in
-      longer chains, FULL joins; MERGE;
+      explained plans of joins with a WHERE, a sort or a GROUP BY, since 2026-12-25 outer joins in longer chains with
+      their inner joins ahead of the first LEFT JOIN and no WHERE), outer chains with an inner join after an outer one
+      (the outer pair a stream of a costed inner join; a LEFT turned inner), with a WHERE, their explained trees, FULL
+      joins; MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
 - [ ] THE OPTIMIZER'S DIFFERENCES the plan line shows (each a `differs` cell of the same gate): no index
       for `IS NULL`, an `IN` list, `STARTING WITH` / `LIKE 'x%'`, a column qualified by its alias; never two
