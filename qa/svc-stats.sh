@@ -156,8 +156,11 @@ if [ $n -gt 0 ] && ! printf '%s' "$ours" | grep -q '^REFUSED'; then
 fi
 # isc_info_svc_timeout (item 64) is the engine saying its output is not
 # ready yet: timing, not text. Seen once in CI (v0.5.21), the engine's
-# answer ending "*END* [item_64]", so it is dropped from both sides
-norm() { tr -s ' ' ' ' | sed 's/Gstat [a-z]* time [^ ]* [^ ]* *[0-9]* [0-9:]* [0-9]*//g; s/ *\[item_64\]//g'; }
+# answer ending "*END* [item_64]", so it is dropped from both sides. So is
+# whitespace after the last text: under a loaded sweep the engine once sent
+# two more line breaks after "*END*" (v0.5.74's sweep; alone it does not),
+# which the one-line form reads as trailing spaces
+norm() { tr -s ' ' ' ' | sed 's/Gstat [a-z]* time [^ ]* [^ ]* *[0-9]* [0-9:]* [0-9]*//g; s/ *\[item_64\]//g; s/ *$//'; }
 if [ "$(printf '%s' "$ours" | norm)" = "$(printf '%s' "$theirs" | norm)" ]; then
     echo "OK   fcsvc reads the same statistics text from fire-crab and from the real server"
 else
