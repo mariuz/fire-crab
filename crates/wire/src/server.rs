@@ -67058,7 +67058,12 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     // stream of the INNER HEAD (the streams ahead of the first LEFT JOIN):
     // opt hands it to the head's own plan, which the engine's is
     let mut where_on_head = false;
-    if outer && pieces.len() > 2 {
+    // a chain with a FULL join (its first link, an outer river, or its
+    // last, plan_full_tail) or the RIGHT a WHERE swaps a last FULL into:
+    // opt declines every shape it does not plan as the engine does
+    // (measured over 300 generated FULL joins, 2026-12-26)
+    let full_chain = pieces.len() > 2 && order.is_none() && ["RIGHT", "FULL"].iter().any(|w| find_word(&up_tab, w, 0).is_some());
+    if outer && pieces.len() > 2 && !full_chain {
         if order.is_some() || ["RIGHT", "FULL"].iter().any(|w| find_word(&up_tab, w, 0).is_some()) {
             return None;
         }
@@ -67152,7 +67157,7 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     // the preserved side once convert_outer_joins has turned the rest,
     // filters the driver): opt's two-stream rule is the engine's there
     // (measured over 300 generated FULL joins, 2026-12-26)
-    let full_kept = pieces.len() == 2 && order.is_none() && (find_word(&up_tab, "FULL", 0).is_some() || find_word(&up_tab, "LEFT", 0).is_some());
+    let full_kept = full_chain || pieces.len() == 2 && order.is_none() && (find_word(&up_tab, "FULL", 0).is_some() || find_word(&up_tab, "LEFT", 0).is_some());
     if (wher.is_some() || order.is_some()) && !planned.costed && !where_on_head && !full_kept {
         return None;
     }
@@ -67176,7 +67181,9 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     } else {
         planned
     };
-    let explained = join_explained(dbr, db, table, sql, planned, calls_aggregate, group.is_some()).unwrap_or_default();
+    // a chain still holding a FULL (or the RIGHT a swapped one is written
+    // as): its `Full Outer Join` tree is not rendered yet - no explained plan
+    let explained = if full_chain { String::new() } else { join_explained(dbr, db, table, sql, planned, calls_aggregate, group.is_some()).unwrap_or_default() };
     Some((format!("\n{line}"), explained))
 }
 

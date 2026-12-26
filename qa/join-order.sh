@@ -174,8 +174,14 @@
 # CHAR and VARCHAR - so the Sort's record lays out fields of mixed
 # alignment.
 #
-# Then 468 more, checked through the server only. The last 8 are
-# FULL joins under a WHERE that turns them as RseNode::pass1Source does:
+# Then 478 more, checked through the server only. The last 10 are
+# chains holding a FULL join: one of the first two streams, an outer river
+# priced as its two LEFT halves summed (FullOuterJoin), joined to the
+# streams after it as after a LEFT prefix; or one as the last link, the
+# head LEFT JOIN T then T LEFT JOIN the head with the ON's index reaching
+# the head's driving stream in each of its reads (alone where a WHERE on
+# T swapped the join). Their explained trees are not answered yet. The 8
+# before them are FULL joins under a WHERE that turns them as RseNode::pass1Source does:
 # a boolean rejecting the left side's NULLs makes the join LEFT, one
 # rejecting the right side's makes a LEFT join INNER and a FULL one LEFT
 # with its sides swapped; an inner join's ON counts where that join is
@@ -2738,6 +2744,16 @@ select a0.id from t0v a0 left join t20x a1 on a1.v = a0.id full join t3000v a2 o
 select a0.id from t0x a0 full join t1000u a1 on a1.v = a0.id full join t50v a2 on a2.id = a1.id where a1.v = 3
 select a0.id from t0x a0 full join t3000u a1 on a1.v = a0.id join t0n a2 on a2.id = a0.v where a1.v = 3
 select a0.id from t0x a0 join t10n a1 on a1.v = a0.id full join t1n a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t200u a0 full join t3000n a1 on a1.id = a0.id left join t0v a2 on a2.id = a1.v
+select a0.id from t2000x a0 left join t10n a1 on a1.id = a0.v full join t10x a2 on a2.id = a0.id where a1.id < 50
+select a0.id from t20v a0 left join t10u a1 on a1.id = a0.id full join t10v a2 on a2.id = a0.v
+select a0.id from t20u a0 full join t2000x a1 on a1.v = a0.id left join t2000v a2 on a2.id = a1.v where a2.id is null
+select a0.id from t20u a0 full join t10x a1 on a1.v = a0.id join t5x a2 on a2.id = a0.id
+select a0.id from t200x a0 join t100u a1 on a1.id = a0.id full join t0u a2 on a2.id = a1.v where a1.v = 3
+select a0.id from t3000n a0 full join t10n a1 on a1.id = a0.id full join t2000u a2 on a2.id = a0.id
+select a0.id from t200x a0 full join t1000v a1 on a1.v = a0.id join t100u a2 on a2.id = a0.id where a2.v = 3
+select a0.id from t0v a0 full join t2000x a1 on a1.id = a0.id full join t1v a2 on a2.v = a0.id where a0.id is null
+select a0.id from t5v a0 join t200n a1 on a1.id = a0.v full join t10x a2 on a2.v = a0.id
 EOF
 
 # the engine's plans, one PREPARE each, in one session

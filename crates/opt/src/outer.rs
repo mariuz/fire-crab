@@ -29,7 +29,9 @@ pub fn convert_outer_joins(from: &str, where_s: Option<&str>) -> Result<String, 
         return Ok(from.to_string());
     }
     let mut links = split_chain(from).ok_or("an outer join chain not read for its conversion")?;
-    if links.len() > 2 && links.iter().any(|l| l.kind == Kind::Right) {
+    // a RIGHT join is the LEFT one with its sides exchanged (DSQL); one as
+    // the LAST link is read here (a FULL one swapped is written so)
+    if links.len() > 2 && links[..links.len() - 1].iter().any(|l| l.kind == Kind::Right) {
         return Err("a RIGHT join in a chain: its conversion unconverted".into());
     }
     let aliases: Vec<String> = links.iter().map(|l| l.alias.clone()).collect();
@@ -50,7 +52,14 @@ pub fn convert_outer_joins(from: &str, where_s: Option<&str>) -> Result<String, 
             }
             Ok(any)
         };
-        if matches!(kind, Kind::Left | Kind::Full) {
+        if kind == Kind::Right && links.len() > 2 {
+            // `<head> RIGHT JOIN T` is `T LEFT JOIN <head>`: INNER when a
+            // boolean rejects the head's NULLs
+            if decide(&aliases[..k], &visible)? {
+                kind = Kind::Inner;
+                links[k].kind = kind;
+            }
+        } else if matches!(kind, Kind::Left | Kind::Full) {
             let left = &aliases[..k];
             let right = std::slice::from_ref(&aliases[k]);
             if kind == Kind::Full && decide(left, &visible)? {
@@ -58,11 +67,15 @@ pub fn convert_outer_joins(from: &str, where_s: Option<&str>) -> Result<String, 
             }
             if decide(right, &visible)? {
                 if kind == Kind::Full {
-                    if k != 1 {
+                    if k == 1 {
+                        swapped = true;
+                        kind = Kind::Left;
+                    } else if k == links.len() - 1 {
+                        // the last link swapped: `<head> RIGHT JOIN T`
+                        kind = Kind::Right;
+                    } else {
                         return Err("a FULL join the WHERE swaps inside a chain unconverted".into());
                     }
-                    swapped = true;
-                    kind = Kind::Left;
                 } else {
                     kind = Kind::Inner;
                 }
@@ -359,6 +372,14 @@ mod tests {
             convert_outer_joins(j, None).unwrap(),
             "T1 A1 LEFT JOIN T0 A0 ON A1.ID = A0.ID JOIN T2 A2 ON A2.V = A1.ID LEFT JOIN T3 A3 ON A3.ID = A0.ID"
         );
+        // a last FULL link a WHERE on its stream swaps: written RIGHT, and
+        // read back unchanged (the conversion is idempotent)
+        let r = "T0 A0 LEFT JOIN T1 A1 ON A1.ID = A0.ID FULL JOIN T2 A2 ON A2.V = A0.ID";
+        let rr = "T0 A0 LEFT JOIN T1 A1 ON A1.ID = A0.ID RIGHT JOIN T2 A2 ON A2.V = A0.ID";
+        assert_eq!(convert_outer_joins(r, Some("A2.V = 3")).unwrap(), rr);
+        assert_eq!(convert_outer_joins(rr, Some("A2.V = 3")).unwrap(), rr);
+        // ... and INNER where the head's NULLs are rejected too
+        assert_eq!(convert_outer_joins(r, Some("A2.V = 3 AND A0.V = 1")).unwrap(), "T0 A0 LEFT JOIN T1 A1 ON A1.ID = A0.ID JOIN T2 A2 ON A2.V = A0.ID");
         // ... but not when the inner join is flattened into the query
         let k = "T0 A0 FULL JOIN T1 A1 ON A1.ID = A0.ID JOIN T2 A2 ON A2.V = A1.ID";
         assert_eq!(convert_outer_joins(k, None).unwrap(), k);

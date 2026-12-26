@@ -161,6 +161,27 @@ Every generated outer chain is planned and explained as the engine plans
 and explains it. The full sweep: 659 gates, 31,380 checks the same as the engine.
 The upstream suite: 1274 of 2893.
 
+## 2026-12-26 — FULL joins in chains (`crates/opt`, `crates/wire`)
+
+- A FULL join of the first two streams followed by inner joins is an
+  outer river (`plan_outer_river`). It is priced as its two LEFT halves'
+  cardinalities summed (FullOuterJoin.cpp:49) and joined to the streams
+  after it as after a LEFT prefix, looped where an index reaches them and
+  hashed where not. A WHERE comparison carried into the river (the
+  engine pushes it into both halves) is declined.
+- A FULL join as a chain's last link (`plan_full_tail`): `JOIN (JOIN
+  (<head>, T <by the ON's index>), JOIN (T NATURAL, <head>))`, the second
+  head with the ON's index reaching its driving stream in every read of
+  it (both halves of a FULL head). A WHERE on T alone swaps it, written
+  as a RIGHT last link: the second half alone. Declined are a hashed
+  head, an ON on a stream the head does not drive with, and an inner
+  head whose own ON names that column (the engine relates T through the
+  class and hashes).
+- Over the 300 generated FULL joins, opt plans 251 as the engine does
+  (218 before) and the server 251 (182 before), none otherwise. A chain
+  still holding a FULL join gets no explained tree yet (62 explained).
+- The join-order gate checks 10 FULL chains more through the server (478).
+
 ## 2026-12-26 — FULL joins a WHERE turns (`crates/opt`, `crates/wire`)
 
 - `fire_crab_opt::convert_outer_joins` turns outer joins as

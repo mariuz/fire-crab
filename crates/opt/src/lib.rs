@@ -1047,11 +1047,8 @@ fn plan_outer_chain(
         Some(o) => (rest[..o].trim(), rest[o + 4..].trim().to_string()),
         None => return Err("outer join in a chain without an ON clause".into()),
     };
-    if tail_kind == OuterKind::Full {
-        return Err("FULL join inside a chain unconverted".into());
-    }
-    if tail_kind == OuterKind::Right {
-        return Err("RIGHT join inside a chain unconverted".into());
+    if matches!(tail_kind, OuterKind::Full | OuterKind::Right) {
+        return plan_full_tail(file, page_size, head, tail, &on_s, tail_kind == OuterKind::Full, where_s, order_s);
     }
     // the head is a plan in its own right - recursively, so a three-way
     // chain nests twice
@@ -1089,6 +1086,139 @@ fn plan_outer_chain(
         sorted: order_s.is_some(),
         node: Some(PlanNode::Join(vec![head_node, PlanNode::Stream(tail_stream)])),
     })
+}
+
+/// A FULL JOIN AS A CHAIN'S LAST LINK, `<head> FULL JOIN T ON ..`
+/// (OuterJoin::generate, measured over generated chains): the head LEFT
+/// JOIN T - the head as planned alone, T by the ON's index - then T LEFT
+/// JOIN the head reversed: T read whole, the head with the ON reaching
+/// its driving stream by that column's index. A RIGHT last link (a FULL
+/// one a WHERE on T swapped, convert_outer_joins) is that second half
+/// alone. No boolean of the WHERE reaches the head here; one carried to T
+/// (its preserved side once swapped) is planned only where no index
+/// leads its column.
+#[allow(clippy::too_many_arguments)]
+fn plan_full_tail(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    head: &str,
+    tail: &str,
+    on_s: &str,
+    full: bool,
+    where_s: Option<&str>,
+    order_s: Option<&str>,
+) -> Result<Plan, String> {
+    let head_plan = plan_join(file, page_size, head, None, None)?;
+    let head_node = match head_plan.node.clone() {
+        Some(n) => n,
+        None => match head_plan.combine {
+            Combine::Single => PlanNode::Stream(head_plan.streams[0].clone()),
+            Combine::Hash => PlanNode::Hash(head_plan.streams.iter().cloned().map(PlanNode::Stream).collect()),
+            Combine::Join => PlanNode::Join(head_plan.streams.iter().cloned().map(PlanNode::Stream).collect()),
+        },
+    };
+    let (ttab, tali) = split_alias(tail)?;
+    let tali = tali.trim_matches('"').to_uppercase();
+    let tidx = indexes_of(file, page_size, &ttab)?;
+    let lead = |idx: &[IndexInfo], col: &str| idx.iter().filter(|i| !i.descending && i.columns.first().is_some_and(|c| c.eq_ignore_ascii_case(col))).min_by_key(|i| i.id).map(|i| i.name.clone());
+    // the ON: one equality of a column of T and one of the head
+    let on_up = on_s.to_uppercase();
+    let parts = split_kw(&on_up, "AND");
+    let (l, r) = match parts.as_slice() {
+        [p] => p.split_once('=').ok_or("a FULL join's ON other than an equality unconverted")?,
+        _ => return Err("a FULL join's ON of several conjuncts unconverted".into()),
+    };
+    let col = |x: &str| x.trim().split_once('.').map(|(q, c)| (q.trim_matches('"').to_string(), c.trim_matches('"').to_string()));
+    let ((ta, tc), (ha, hc)) = match (col(l), col(r)) {
+        (Some(a), Some(b)) if a.0 == tali && b.0 != tali => (a, b),
+        (Some(a), Some(b)) if b.0 == tali && a.0 != tali => (b, a),
+        _ => return Err("a FULL join's ON not linking its two sides unconverted".into()),
+    };
+    let _ = ta;
+    // T's read in the first half: by the ON's index
+    let t_by_on = Stream { name: tali.clone(), access: lead(&tidx, &tc).map(|n| Access::Index(vec![n])).unwrap_or(Access::Natural) };
+    // T's read where it drives: whole; a WHERE comparison an index leads
+    // would read it by that index - not planned
+    if !full {
+        if let Some(w) = where_s {
+            for part in split_kw(&w.to_uppercase(), "AND") {
+                let mine = part.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.' || c == '"'))
+                    .filter_map(|t| t.split_once('.'))
+                    .filter(|(q, _)| q.trim_matches('"') == tali)
+                    .any(|(_, c)| lead(&tidx, c.trim_matches('"')).is_some());
+                if mine {
+                    return Err("a swapped FULL join's preserved side read by an index unconverted".into());
+                }
+            }
+        }
+    }
+    let t_whole = Stream { name: tali.clone(), access: Access::Natural };
+    // the head reversed: its driving stream (the first it reads) reached
+    // by the ON's column where an index leads it; the ON on another of
+    // its streams, or a hashed head, is not planned
+    fn first_leaf(n: &mut PlanNode) -> Option<&mut Stream> {
+        match n {
+            PlanNode::Stream(s) => Some(s),
+            PlanNode::Join(c) => c.first_mut().and_then(first_leaf),
+            PlanNode::Hash(_) => None,
+        }
+    }
+    let mut reversed = head_node.clone();
+    let driver = first_leaf(&mut reversed).ok_or("a FULL join over a hashed head unconverted")?;
+    if driver.name.trim_matches('"').to_uppercase() != ha {
+        return Err("a FULL join's ON on a stream its head does not drive with unconverted".into());
+    }
+    let htab = head
+        .to_uppercase()
+        .split(" JOIN ")
+        .find_map(|p| {
+            let w: Vec<&str> = p.split(" ON ").next().unwrap_or("").split_whitespace().filter(|w| !matches!(*w, "AS" | "LEFT" | "RIGHT" | "FULL" | "OUTER" | "INNER")).collect();
+            match w.as_slice() {
+                [t, a] if a.trim_matches('"') == ha => Some(t.to_string()),
+                [t] if t.trim_matches('"') == ha => Some(t.to_string()),
+                _ => None,
+            }
+        })
+        .ok_or("a FULL join's head stream unread")?;
+    let _ = driver;
+    // an inner head whose own ON names that column: the ON's equality
+    // joins its class, which relates T to the head's other streams - the
+    // engine reorders and hashes there (measured); not planned
+    let head_up = head.to_uppercase();
+    let inner_head = !["LEFT", "RIGHT", "FULL"].iter().any(|k| head_up.split_whitespace().any(|w| w == *k));
+    let named = format!("{ha}.{hc}");
+    if inner_head && head_up.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')).any(|t| t == named) {
+        return Err("a FULL join's ON in its inner head's equality class unconverted".into());
+    }
+    // every read of that stream in the head (both halves of a FULL head)
+    if let Some(n) = lead(&indexes_of(file, page_size, &htab)?, &hc) {
+        fn reach(node: &mut PlanNode, alias: &str, ix: &str) -> Result<(), String> {
+            match node {
+                PlanNode::Stream(s) if s.name.trim_matches('"').eq_ignore_ascii_case(alias) => match &s.access {
+                    Access::Natural => {
+                        s.access = Access::Index(vec![ix.to_string()]);
+                        Ok(())
+                    }
+                    Access::Index(l) if l.len() == 1 && l[0] == ix => Ok(()),
+                    _ => Err("a FULL join's ON reaching a stream read by another index unconverted".into()),
+                },
+                PlanNode::Stream(_) => Ok(()),
+                PlanNode::Join(c) | PlanNode::Hash(c) => c.iter_mut().try_for_each(|k| reach(k, alias, ix)),
+            }
+        }
+        reach(&mut reversed, &ha, &n)?;
+    }
+    fn leaves(n: &PlanNode, out: &mut Vec<Stream>) {
+        match n {
+            PlanNode::Stream(s) => out.push(s.clone()),
+            PlanNode::Join(c) | PlanNode::Hash(c) => c.iter().for_each(|k| leaves(k, out)),
+        }
+    }
+    let second = PlanNode::Join(vec![PlanNode::Stream(t_whole), reversed]);
+    let node = if full { PlanNode::Join(vec![PlanNode::Join(vec![head_node, PlanNode::Stream(t_by_on)]), second]) } else { second };
+    let mut streams = Vec::new();
+    leaves(&node, &mut streams);
+    Ok(Plan { explain: None, costed: false, streams, combine: Combine::Join, sorted: order_s.is_some(), node: Some(node) })
 }
 
 /// THE CARDINALITY OF AN OUTER RIVER (`a0 LEFT JOIN a1 ..`), as the
@@ -1180,11 +1310,18 @@ fn plan_outer_river(
     if pieces.len() < 3 {
         return None;
     }
-    // the kind of each join (piece k > 0): the tail of piece k - 1
+    // the kind of each join (piece k > 0): the tail of piece k - 1; a
+    // FULL join of the first two streams is an outer river too (its two
+    // LEFT halves, FullOuterJoin)
+    let full_at = |k: usize| {
+        let t = pieces[k - 1].trim_end();
+        t.ends_with(" FULL") || t.ends_with(" FULL OUTER")
+    };
+    let full_head = full_at(1) && !(2..pieces.len()).any(full_at);
     let kinds: Vec<bool> = (1..pieces.len())
         .map(|k| {
             let t = pieces[k - 1].trim_end();
-            t.ends_with(" LEFT") || t.ends_with(" LEFT OUTER")
+            t.ends_with(" LEFT") || t.ends_with(" LEFT OUTER") || (k == 1 && full_head)
         })
         .collect();
     // an inner head ahead of the LEFT joins (its streams join first, the
@@ -1194,8 +1331,10 @@ fn plan_outer_river(
     if lefts == heads || lefts == kinds.len() || kinds[lefts..].iter().any(|l| *l) {
         return None;
     }
-    if up.contains(" RIGHT ") || up.contains(" FULL ") {
-        return Some(Err("an outer river with RIGHT or FULL unconverted".into()));
+    // a RIGHT or FULL join after the outer prefix: not a river - the
+    // chain's own walk (plan_full_tail where it is the last link)
+    if up.contains(" RIGHT ") || (up.contains(" FULL ") && !(full_head && lefts == 1)) {
+        return None;
     }
     Some(plan_outer_river_of(file, page_size, from_s, &pieces, heads, lefts, where_s, order_s))
 }
@@ -1255,7 +1394,25 @@ fn plan_outer_river_of(
     };
     // the river's cardinality matters only to a hash with free rivers: an
     // unpriced one (an index on the preserved stream) is -1 until then
-    let mut river_card = if heads > 0 { -1.0 } else { outer_river_cardinality(file, page_size, prefix, &head_plan, None, 1).unwrap_or(-1.0) };
+    let full = prefix.to_uppercase().contains(" FULL ");
+    let mut river_card = if heads > 0 {
+        -1.0
+    } else if full {
+        // A FULL river (FullOuterJoin.cpp:49): its two LEFT halves'
+        // cardinalities summed, each as a LEFT river; no boolean of the
+        // WHERE reaches either half
+        let half = |from: &str| -> Result<f64, String> {
+            let p = plan_join(file, page_size, from, None, None)?;
+            outer_river_cardinality(file, page_size, from, &p, None, 1)
+        };
+        let left_first = prefix.replacen(" FULL ", " LEFT ", 1).replacen(" OUTER JOIN ", " JOIN ", 1);
+        match (half(&left_first), swap_join_sides(&left_first).and_then(|sw| half(&sw))) {
+            (Ok(a), Ok(b)) => a + b,
+            _ => -1.0,
+        }
+    } else {
+        outer_river_cardinality(file, page_size, prefix, &head_plan, None, 1).unwrap_or(-1.0)
+    };
     let river_aliases: Vec<String> = head_plan.streams.iter().map(|s| s.name.trim_matches('"').to_uppercase()).collect();
     // the equivalence classes of the inner joins' equalities (and the WHERE's)
     let mut eqs: Vec<(String, String)> = Vec::new();
@@ -1335,6 +1492,11 @@ fn plan_outer_river_of(
             }
         }
     }
+    // a WHERE comparison carried to a stream of a FULL river: the engine
+    // pushes it into both halves' retrievals - not planned here
+    if full && lit.iter().any(|(a, ..)| river_aliases.contains(a)) {
+        return Err("a WHERE comparison carried into a FULL river unconverted".into());
+    }
     let leads_index = |alias: &str, table: &str, col: &str| -> Result<bool, String> {
         let c = col.split_once('.').map(|(_, c)| c).unwrap_or(col);
         let _ = alias;
@@ -1355,7 +1517,7 @@ fn plan_outer_river_of(
         Ok(Some(card * estimate_selectivity(&f, card, 0)))
     };
     // the preserved stream's read under the WHERE
-    if heads == 0 && where_s.is_some() && river_card >= 0.0 {
+    if heads == 0 && !full && where_s.is_some() && river_card >= 0.0 {
         let (t0, a0) = split_alias(prefix.split_whitespace().take(2).collect::<Vec<_>>().join(" ").as_str())?;
         let a0 = a0.trim_matches('"').to_uppercase();
         let c0 = cardinality(file, page_size, &t0)?;
@@ -1370,7 +1532,7 @@ fn plan_outer_river_of(
     // `1/card`), `s + (1 - s) * f` for a range, f 0.05 for `<` or `>`,
     // 0.0025 for BETWEEN - when the WHERE is one comparison, carried to
     // the index's leading column
-    if heads == 0 && river_card < 0.0 && where_s.is_some() {
+    if heads == 0 && !full && river_card < 0.0 && where_s.is_some() {
         if let (Some(st), Ok((t0, a0))) = (head_plan.streams.first(), split_alias(prefix.split_whitespace().take(2).collect::<Vec<_>>().join(" ").as_str())) {
             let a0 = a0.trim_matches('"').to_uppercase();
             if let Access::Index(list) = &st.access {
