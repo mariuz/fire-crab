@@ -141,7 +141,7 @@ fn main() {
                             })
                             .collect();
                         let (key, _all_null) =
-                            fire_crab_ods::btw::build_index_key(&ksegs, false)
+                            fire_crab_ods::btw::build_index_key(&ksegs, false, false)
                                 .ok_or("cannot build the index key")?;
                         fire_crab_ods::btw::insert_index_entry(
                             &mut after, page_size, rel, *id, &key, recno, false, false,

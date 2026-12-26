@@ -86,7 +86,7 @@ pub fn maintain_row(
                     .map_or(0, |d| crate::intl::charset_id(d.sub_type)),
             })
             .collect();
-        let (key, _) = crate::btw::build_index_key(&key_segs, plan.descending)
+        let (key, _) = crate::btw::build_index_key(&key_segs, plan.descending, false)
             .ok_or("unsupported value for a system index key")?;
         crate::btw::insert_index_entry(
             file,

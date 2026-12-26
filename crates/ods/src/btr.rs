@@ -434,6 +434,9 @@ pub fn read_jump_header(head: &[u8; 6]) -> (u16, u16, u16) {
     (prefix, length, offset)
 }
 
+/// The longest key of any index (`MAX_KEY`, constants.h).
+pub(crate) const MAX_KEY: u32 = 8192;
+
 /// The distance between two jump nodes on a page, chosen once when an
 /// index is built and stored on every page of it (`format_first_leaf`,
 /// btr.cpp:6184): 512 plus sixteen per whole square root of the key
@@ -447,10 +450,8 @@ pub fn jump_interval(key_length: u16) -> u16 {
 /// NULL indicator of a single-segment ascending index, rounded up to
 /// eight. `segs` is (itype, field length in bytes) per segment, the
 /// length without a VARCHAR's two count bytes; it only matters for the
-/// string types. A collation that is not one of the engine's built-in
-/// ones can make its keys longer than the field (`INTL_key_length`);
-/// that growth is not modelled, so such an index gets a slightly
-/// smaller interval than the engine would choose.
+/// string types. An ICU collation's keys are longer than the field
+/// (`INTL_key_length`); PXW_INTL's growth is not modelled.
 pub fn build_key_length(segs: &[(u16, u16)], descending: bool) -> u16 {
     let prefix = descending as u32;
     let seg = |itype: u16, field: u16| -> u32 {
@@ -462,6 +463,8 @@ pub fn build_key_length(segs: &[(u16, u16)], descending: bool) -> u16 {
             9 => 1,       // boolean
             10 => 17,     // DECFLOAT
             13 => 19,     // INT128
+            // an ICU collation's: six bytes a character (`unicodeKeyLength`)
+            it if crate::btw::intl_icu_ttype(it).is_some() => (field as u32 / 4 * 6).min(MAX_KEY).max(field as u32),
             _ => field as u32,
         }
     };

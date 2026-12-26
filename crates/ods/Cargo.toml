@@ -21,7 +21,12 @@ categories.workspace = true
 # new CLDR root collation would change an ORDER BY, silently, in a
 # project whose whole claim is that its answers match the engine's
 # byte for byte. Bump it deliberately, with a sweep.
-icu_collator = "=2.3.1"
+icu_collator = { version = "=2.3.1", default-features = false, features = ["serde"] }
+# the tables are ICU 74.2's (icu74/README.md), read as a blob
+icu_provider = { version = "2.3", features = ["serde", "sync"] }
+icu_provider_blob = { version = "2.3", features = ["alloc"] }
+icu_locale_core = "2.3"
+icu_locale_fallback = "2.3"
 # ...and the two crates it already pulls in transitively, made direct
 # because the PATTERN matcher needs them: an accent-insensitive
 # collation canonicalises `NFD -> remove every Nonspacing Mark -> NFC`

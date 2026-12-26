@@ -102,7 +102,7 @@ both "... more than one row" "$LR SET LIST ON^ INSERT INTO R (ID, BP) VALUES (2,
 refused "a blob out of a subquery as a select item" "SELECT (SELECT A FROM Y WHERE ID = 1) FROM Y^"
 refused "EXISTS over two blobs that differ in it" "SELECT ID FROM Y Y1 WHERE EXISTS(SELECT 1 FROM Y Y2 WHERE Y2.A = Y1.B)^"
 refused "a correlated subquery over two" "SELECT ID FROM Y Y1 WHERE EXISTS(SELECT 1 FROM Y Y2 WHERE Y2.A = Y1.A AND Y2.ID <> Y1.ID)^"
-refused "SIMILAR TO" "SELECT ID FROM Y WHERE A SIMILAR TO 'a%'^"
+both "SIMILAR TO" "SELECT ID FROM Y WHERE A SIMILAR TO 'a%'^"
 # each server over the other's file
 for x in "$REAL:$E" "$PORT:$F"; do printf 'SET TERM ^;\n%s\n' "$Y" | on "${x%%:*}" "${x#*:}" >/dev/null; done
 kill $srv; wait $srv 2>/dev/null

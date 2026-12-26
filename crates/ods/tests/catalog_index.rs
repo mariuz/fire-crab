@@ -197,6 +197,7 @@ fn trees_key_current_rows() {
             fire_crab_ods::btw::KeySeg { itype: 4, value: &row[c_name], scale: 0, charset: 4 },
         ],
         false,
+        false,
     )
     .unwrap()
     .0;

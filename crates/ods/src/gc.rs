@@ -727,8 +727,8 @@ fn blob_ids_of(
 /// keys can be built here from a version's image - plain ones (no
 /// expression, no condition) in their settled state, of a user relation.
 struct IndexGc {
-    /// (index id, (field, itype) per segment, descending)
-    indexes: Vec<(u8, Vec<(u16, u16)>, bool)>,
+    /// (index id, (field, itype) per segment, descending, unique)
+    indexes: Vec<(u8, Vec<(u16, u16)>, bool, bool)>,
     formats: Vec<(u8, Vec<crate::format::Descriptor>)>,
     recs: u64,
 }
@@ -758,7 +758,7 @@ impl IndexGc {
                 continue;
             }
             let Some((segs, _)) = crate::btw::index_segments(file, page_size, rel, e.id, e.key_count as usize) else { continue };
-            indexes.push((e.id, segs, e.flags & crate::btw::IRT_DESCENDING != 0));
+            indexes.push((e.id, segs, e.flags & crate::btw::IRT_DESCENDING != 0, e.flags & crate::btw::IRT_UNIQUE != 0));
         }
         if indexes.is_empty() {
             return None;
@@ -770,7 +770,7 @@ impl IndexGc {
     /// an unknown format, a segment the format does not hold, a value
     /// that does not key.
     fn key(&self, index: usize, image: &[u8], format: u8) -> Option<Vec<u8>> {
-        let (_, segs, descending) = &self.indexes[index];
+        let (_, segs, descending, unique) = &self.indexes[index];
         let descs = &self.formats.iter().find(|(n, _)| *n == format)?.1;
         let values = crate::format::decode_record(image, descs);
         let mut key_segs = Vec::with_capacity(segs.len());
@@ -778,7 +778,7 @@ impl IndexGc {
             let d = descs.get(*field as usize)?;
             key_segs.push(crate::btw::KeySeg { itype: *itype, value: values.get(*field as usize)?, scale: d.scale, charset: crate::intl::charset_id(d.sub_type) });
         }
-        crate::btw::build_index_key(&key_segs, *descending).map(|(k, _)| k)
+        crate::btw::build_index_key(&key_segs, *descending, *unique).map(|(k, _)| k)
     }
 
     /// Take out the entries of the keys that go with no version left to
@@ -845,7 +845,7 @@ impl IndexGc {
             going.sort();
             going.dedup();
             going.retain(|k| !staying.contains(k));
-            let (id, _, descending) = &self.indexes[index];
+            let (id, _, descending, _) = &self.indexes[index];
             for k in going {
                 if crate::btw::remove_index_entry(file, page_size, rel, *id, &k, recno, *descending) == Ok(true) {
                     removed += 1;

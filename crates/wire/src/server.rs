@@ -2857,6 +2857,13 @@ fn respond_ddl_meta<K: PacketSink>(
         }
     }
     if let Plan::CreateIndex { name, .. } = plan {
+        if let Some(rest) = err_text.strip_prefix("key size ") {
+            let code = if rest == "too big" { 336068726 } else { 335544434 }; // DYN 118, isc_keytoobig
+            let qn = q(name);
+            let e = ddl_failed(336397316, qn.clone(), vec![StatusItem::Gds(code), StatusItem::Str(qn)]);
+            s.put(&eval_error_packet(&e), enc)?;
+            return Ok(true);
+        }
         if err_text.starts_with("unknown column ") {
             let qn = q(name);
             let e = ddl_failed(
@@ -3356,6 +3363,26 @@ fn respond_ddl_meta<K: PacketSink>(
         }
     }
     if let Plan::DropCollation { name } = plan {
+        // (the texts of [fire_crab_ods::ddl::drop_collation])
+        let used: Vec<&str> = err_text.split('\t').collect();
+        if let ["collation used", kind, object, part @ ..] = used.as_slice() {
+            let mut items = vec![
+                StatusItem::Gds(match *kind {
+                    "table" => 336068843,     // isc_dyn_coll_used_table
+                    "procedure" => 336068851, // isc_dyn_coll_used_procedure
+                    "function" => 336068889,  // isc_dyn_coll_used_function
+                    _ => 336068844,           // isc_dyn_coll_used_domain
+                }),
+                StatusItem::Str(q(name)),
+            ];
+            match part {
+                [part] => items.extend([StatusItem::Str(q(object)), StatusItem::Str(part.to_string())]),
+                // (a domain is named bare)
+                _ => items.push(StatusItem::Str(object.to_string())),
+            }
+            s.put(&eval_error_packet(&ddl_failed(336397276, q(name), items)), enc)?;
+            return Ok(true);
+        }
         if lc.contains("not found") {
             let qn = q(name);
             let mut w = W::default();
@@ -8705,6 +8732,21 @@ fn run_gbak_restore_core(
         // its security class, as the engine's restore stores them (79
         // classed fields before the first relation on the employee
         // backup); the tables then bind their columns to the rows by name
+        // (the user COLLATIONS before them: an index over a text of one is
+        // keyed by it)
+        for c in &restored.collations {
+            fire_crab_ods::ddl::store_collation(
+                &mut file,
+                page_size,
+                &c.name,
+                c.charset,
+                c.id,
+                c.attributes,
+                c.base.as_deref(),
+                c.specific.as_deref(),
+            )?;
+        }
+        fire_crab_ods::coll::set_user_collations(&fire_crab_ods::ddl::user_collations(&file, page_size));
         for (gname, ft, len, sc, st) in &restored.domain_types {
             let Some(nd) = restored.named_domains.iter().find(|d| &d.name == gname) else {
                 let facts = restored.domain_facts.iter().find(|f| &f.name == gname);
@@ -9494,6 +9536,7 @@ fn run_gbak_restore_core(
                 "index" => ("RDB$INDICES", vec![("RDB$INDEX_NAME", name)]),
                 "generator" => ("RDB$GENERATORS", vec![("RDB$GENERATOR_NAME", name)]),
                 "exception" => ("RDB$EXCEPTIONS", vec![("RDB$EXCEPTION_NAME", name)]),
+                "collation" => ("RDB$COLLATIONS", vec![("RDB$COLLATION_NAME", name)]),
                 "procedure" => ("RDB$PROCEDURES", vec![("RDB$PROCEDURE_NAME", name)]),
                 "procedure_prm" => (
                     "RDB$PROCEDURE_PARAMETERS",
@@ -18474,6 +18517,11 @@ pub(crate) enum SimRe {
     Concat(Vec<SimRe>),
     Alt(Vec<SimRe>),
     Repeat(Box<SimRe>, usize, Option<usize>), // {min, max?}
+    /// The pattern of a case-blind collation: literals and classes inside
+    /// are spelled by [sim_fold_char], the value is folded the same way
+    /// before the walk - and, when the bool is set, stripped of its
+    /// accents first
+    Fold(Box<SimRe>, bool),
 }
 
 #[derive(Clone)]
@@ -18481,6 +18529,94 @@ enum SimClass {
     Ch(char),
     Range(char, char),
     Posix(fn(char) -> bool),
+    /// any / every spelling of the character's case is in the item
+    AnyCase(Box<SimClass>),
+    EveryCase(Box<SimClass>),
+}
+
+/// The one spelling the simple case folding gives a character's whole
+/// orbit (`k`, `K` and the KELVIN SIGN are one). The two dotted / dotless
+/// i's stand alone: their mapping is a Turkic one, which the simple
+/// folding leaves out.
+fn sim_fold_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    if matches!(c, '\u{130}' | '\u{131}') {
+        return c;
+    }
+    let mut b = [0u8; 4];
+    let up = fire_crab_ods::intl::simple_case(c.encode_utf8(&mut b), true);
+    fire_crab_ods::intl::simple_case(&up, false).chars().next().unwrap_or(c)
+}
+
+/// Every character [sim_fold_char] folds to `key`.
+fn sim_orbit(key: char) -> &'static [char] {
+    static ORBITS: std::sync::OnceLock<std::collections::HashMap<char, Vec<char>>> = std::sync::OnceLock::new();
+    ORBITS
+        .get_or_init(|| {
+            let mut m: std::collections::HashMap<char, Vec<char>> = std::collections::HashMap::new();
+            // (no cased character lies past the second plane)
+            for c in (0..0x2_0000u32).filter_map(char::from_u32) {
+                let k = sim_fold_char(c);
+                if k != c {
+                    m.entry(k).or_insert_with(|| vec![k]).push(c);
+                }
+            }
+            m
+        })
+        .get(&key)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// A `SIMILAR TO` pattern under an ICU collation (`Re2SimilarMatcher`,
+/// Collation.cpp:107): a case-blind one is RE2's case-insensitive match
+/// and an accent-blind one strips the accents of the pattern and of the
+/// value first; any other matches the characters as they are.
+///
+/// A class WITH AN EXCLUSION is spelled by the engine as the negation of
+/// everything outside the inclusion, and the folding applies inside that
+/// negation: `[a-z^b]` then matches a character only when EVERY case of
+/// it lies in the inclusion - so no letter at all.
+fn sim_compile_coll(
+    pattern: &str,
+    esc: Option<char>,
+    st: fire_crab_ods::coll::Strength,
+) -> Result<SimRe, EvalErr> {
+    fn class(items: Vec<SimClass>, every: bool) -> Vec<SimClass> {
+        items
+            .into_iter()
+            .map(|i| match i {
+                SimClass::Ch(_) | SimClass::Range(..) if every => SimClass::EveryCase(Box::new(i)),
+                i => SimClass::AnyCase(Box::new(i)),
+            })
+            .collect()
+    }
+    fn fold(re: SimRe) -> SimRe {
+        match re {
+            SimRe::Lit(c) => SimRe::Lit(sim_fold_char(c)),
+            SimRe::Class(inc, exc, neg) => {
+                let every = !exc.is_empty();
+                SimRe::Class(class(inc, every), class(exc, false), neg)
+            }
+            SimRe::Concat(l) => SimRe::Concat(l.into_iter().map(fold).collect()),
+            SimRe::Alt(l) => SimRe::Alt(l.into_iter().map(fold).collect()),
+            SimRe::Repeat(r, a, b) => SimRe::Repeat(Box::new(fold(*r)), a, b),
+            re => re,
+        }
+    }
+    if !st.folds() {
+        return sim_compile_err(pattern, esc);
+    }
+    let ai = st.ignores_accents();
+    let re = if ai {
+        let strip = |s: &str| fire_crab_ods::coll::ciai(s);
+        let esc = esc.map(|c| strip(c.encode_utf8(&mut [0u8; 4])).chars().next().unwrap_or(c));
+        sim_compile_err(&strip(pattern), esc)?
+    } else {
+        sim_compile_err(pattern, esc)?
+    };
+    Ok(SimRe::Fold(Box::new(fold(re)), ai))
 }
 
 /// Compile a `SIMILAR TO` pattern; `esc` is the ESCAPE character. None on a
@@ -18740,13 +18876,14 @@ fn sim_class(p: &[char], i: &mut usize, esc: Option<char>) -> Option<SimRe> {
 
 fn sim_posix(name: &str) -> Option<fn(char) -> bool> {
     Some(match name.to_ascii_uppercase().as_str() {
-        "ALPHA" => |c: char| c.is_alphabetic(),
+        // RE2's classes, which are ASCII's: 'á' is no `[:ALPHA:]`
+        "ALPHA" => |c: char| c.is_ascii_alphabetic(),
         "DIGIT" => |c: char| c.is_ascii_digit(),
-        "ALNUM" => |c: char| c.is_alphanumeric(),
-        "UPPER" => |c: char| c.is_uppercase(),
-        "LOWER" => |c: char| c.is_lowercase(),
+        "ALNUM" => |c: char| c.is_ascii_alphanumeric(),
+        "UPPER" => |c: char| c.is_ascii_uppercase(),
+        "LOWER" => |c: char| c.is_ascii_lowercase(),
         "SPACE" => |c: char| c == ' ',
-        "WHITESPACE" => |c: char| c.is_whitespace(),
+        "WHITESPACE" => |c: char| matches!(c, '\t'..='\r' | ' '),
         _ => return None,
     })
 }
@@ -18756,6 +18893,14 @@ fn sim_class_hit(items: &[SimClass], c: char) -> bool {
         SimClass::Ch(x) => *x == c,
         SimClass::Range(a, b) => *a <= c && c <= *b,
         SimClass::Posix(f) => f(c),
+        SimClass::AnyCase(i) => {
+            let i = std::slice::from_ref(&**i);
+            sim_class_hit(i, c) || sim_orbit(c).iter().any(|d| sim_class_hit(i, *d))
+        }
+        SimClass::EveryCase(i) => {
+            let i = std::slice::from_ref(&**i);
+            sim_class_hit(i, c) && sim_orbit(c).iter().all(|d| sim_class_hit(i, *d))
+        }
     })
 }
 
@@ -18765,6 +18910,8 @@ fn sim_class_hit(items: &[SimClass], c: char) -> bool {
 fn sim_reach(re: &SimRe, v: &[char], pos: usize) -> Vec<usize> {
     match re {
         SimRe::Empty => vec![pos],
+        // (only ever the outermost: [sim_match] folds the value)
+        SimRe::Fold(re, _) => sim_reach(re, v, pos),
         SimRe::Lit(c) => {
             if pos < v.len() && v[pos] == *c { vec![pos + 1] } else { vec![] }
         }
@@ -18849,6 +18996,11 @@ fn sim_reach(re: &SimRe, v: &[char], pos: usize) -> Vec<usize> {
 
 /// Does `value` match the compiled pattern in full (anchored)?
 pub(crate) fn sim_match(re: &SimRe, value: &str) -> bool {
+    if let SimRe::Fold(re, ai) = re {
+        let stripped = ai.then(|| fire_crab_ods::coll::ciai(value));
+        let v: Vec<char> = stripped.as_deref().unwrap_or(value).chars().map(sim_fold_char).collect();
+        return sim_reach(re, &v, 0).contains(&v.len());
+    }
     let v: Vec<char> = value.chars().collect();
     sim_reach(re, &v, 0).contains(&v.len())
 }
@@ -20399,13 +20551,40 @@ fn index_root_key_fids(db: &Database, rel: u16, slot: u8) -> Option<Vec<usize>> 
 /// Named because it is the whole difference between the exact test and
 /// [row_could_carry_key]: a child table's `STATUS` or `QTY` column may
 /// hold the parent key's value all day, and only the key column decides.
+#[cfg(test)]
 fn row_carries_key_at(values: &[Value], fids: &[usize], key: &[&Value], null_matches: bool) -> bool {
+    row_carries_key(values, fids, key, null_matches, &[])
+}
+
+/// Two key values under the key column's collation (a ttype, 0 for none):
+/// the parent's 'Key' is a child's 'KEY' under `UNICODE_CI`, the unique
+/// index holding one key for both.
+fn key_value_eq(a: &Value, b: &Value, coll: Option<&u16>) -> bool {
+    if let (Value::Text(x), Value::Text(y), Some(st)) =
+        (a, b, coll.and_then(|tt| fire_crab_ods::coll::icu_strength_of_ttype(*tt)))
+    {
+        return x == y || fire_crab_ods::coll::icu_cmp(x, y, st).is_eq();
+    }
+    value_cmp(a, b) == std::cmp::Ordering::Equal
+}
+
+/// The collations of a partnership's key columns, in key order: 0 for a
+/// column that is no text or has its set's own.
+fn fk_colls(fk: &FkPartner) -> Vec<u16> {
+    let descs = fk.other_formats.iter().max_by_key(|(n, _)| *n).map(|(_, d)| d);
+    fk.other_fids
+        .iter()
+        .map(|f| descs.and_then(|d| d.get(*f)).and_then(coll_key_ttype).unwrap_or(0))
+        .collect()
+}
+
+fn row_carries_key(values: &[Value], fids: &[usize], key: &[&Value], null_matches: bool, colls: &[u16]) -> bool {
     fids.len() == key.len()
-        && fids.iter().zip(key).all(|(f, k)| {
+        && fids.iter().zip(key).enumerate().all(|(i, (f, k))| {
             let v = values.get(*f).unwrap_or(&Value::Null);
             match (matches!(v, Value::Null), matches!(k, Value::Null)) {
                 (true, true) => null_matches,
-                (false, false) => value_cmp(v, k) == std::cmp::Ordering::Equal,
+                (false, false) => key_value_eq(v, k, colls.get(i)),
                 _ => false,
             }
         })
@@ -20417,7 +20596,8 @@ fn row_carries_key_at(values: &[Value], fids: &[usize], key: &[&Value], null_mat
 /// partner INDEX keys, equally pad-insensitive). `null_matches` is the
 /// side asking - see [row_carries_key_at].
 fn fk_partner_has(db: &Database, fk: &FkPartner, key: &[&Value], null_matches: bool) -> bool {
-    let matches_key = |v: &[Value]| row_carries_key_at(v, &fk.other_fids, key, null_matches);
+    let colls = fk_colls(fk);
+    let matches_key = |v: &[Value]| row_carries_key(v, &fk.other_fids, key, null_matches, &colls);
     // THE PARTNER'S OWN INDEX ANSWERS THIS. A referenced key always
     // carries a UNIQUE index - SQL requires one - and the question here
     // is an EXISTENCE test, so the index names the candidates and the
@@ -20467,9 +20647,36 @@ fn fk_partner_lookup(db: &Database, fk: &FkPartner, key: &[&Value]) -> Option<Ve
                 .iter()
                 .zip(&fk.other_fids)
                 .all(|((sf, itype, _, _), of)| {
-                    sf == of && matches!(*itype, btw::IDX_NUMERIC | btw::IDX_NUMERIC2)
+                    sf == of
+                        && (matches!(*itype, btw::IDX_NUMERIC | btw::IDX_NUMERIC2 | btw::IDX_STRING | btw::IDX_METADATA)
+                            || btw::intl_icu_ttype(*itype).is_some())
                 })
     })?;
+    // A TEXT KEY of one segment: the literal's bytes under the set's own
+    // order (ASCII, so that no transcoding decides them), and the band of
+    // the equal values under an ICU collation
+    if let ([(_, itype, _, _)], [Value::Text(t)]) = (op.segs.as_slice(), key) {
+        let ((lo, li), (hi, hc)) = if btw::intl_icu_ttype(*itype).is_some() {
+            btw::icu_equal_band(*itype, t, op.descending, op.keys_unique)?
+        } else {
+            if !t.is_ascii() || t.bytes().any(|b| b < b' ') {
+                return None;
+            }
+            let mut values = vec![Value::Null; descs.len()];
+            values[fk.other_fids[0]] = Value::Text(t.clone());
+            let (k, _) = op.key_for(&values)?;
+            ((k.clone(), true), (k, true))
+        };
+        return fire_crab_ods::btr::lookup_range(
+            &db.bytes(),
+            db.page_size,
+            fk.other_rel,
+            op.id,
+            Some((&lo, li)),
+            Some((&hi, hc)),
+            op.descending,
+        );
+    }
     if fk
         .other_fids
         .iter()
@@ -20663,10 +20870,16 @@ fn fk_asked_partnerships(fks: &[FkPartner]) -> std::ops::Range<usize> {
 /// NOTHING fires (no comparison is TRUE) - which is exactly the shape
 /// the engine refuses.
 fn fk_key_moved(old: &[&Value], new: &[&Value]) -> bool {
-    !old.iter().zip(new).all(|(o, n)| match (o, n) {
+    fk_key_moved_under(old, new, &[])
+}
+
+/// [fk_key_moved] for a key whose columns have these collations: under
+/// `UNICODE_CI` a parent's 'a' updated to 'A' is the unique key it was.
+fn fk_key_moved_under(old: &[&Value], new: &[&Value], colls: &[u16]) -> bool {
+    !old.iter().zip(new).enumerate().all(|(i, (o, n))| match (o, n) {
         (Value::Null, Value::Null) => true,
         (Value::Null, _) | (_, Value::Null) => false,
-        _ => value_cmp(o, n) == std::cmp::Ordering::Equal,
+        _ => key_value_eq(o, n, colls.get(i)),
     })
 }
 
@@ -20910,7 +21123,7 @@ fn fk_check_parent_row(
                 .collect()
         });
         if let Some(nk) = &new_key {
-            if !fk_key_moved(&key, nk) {
+            if !fk_key_moved_under(&key, nk, &fk_colls(fk)) {
                 continue;
             }
         }
@@ -20939,7 +21152,7 @@ fn fk_check_parent_row(
             // reads the child - so what matters is whether it leaves
             // the old key standing (only `SET DEFAULT` can).
             if fk_rule_for(fk, new_row.is_some()).synthesises_trigger()
-                && fk_action_fires(&key, new_key.as_deref())
+                && fk_action_fires_under(&key, new_key.as_deref(), &fk_colls(fk))
                 && !fk_action_leaves_old_key(db, ctx, fk, &key, new_key.as_deref())
             {
                 continue;
@@ -21145,7 +21358,12 @@ fn default_as_value(d: &DefaultVal, ctx: &SessionCtx) -> Option<Value> {
 /// `DELETE` of a parent `(10, NULL)` whose child holds `(10, NULL)` is
 /// refused by the engine under `ON DELETE CASCADE` and `SET NULL`
 /// alike, with the child left exactly as it was.
+#[cfg(test)]
 fn fk_action_fires(old_key: &[&Value], new_key: Option<&[&Value]>) -> bool {
+    fk_action_fires_under(old_key, new_key, &[])
+}
+
+fn fk_action_fires_under(old_key: &[&Value], new_key: Option<&[&Value]>, colls: &[u16]) -> bool {
     if old_key.iter().any(|v| matches!(v, Value::Null)) {
         return false;
     }
@@ -21155,7 +21373,8 @@ fn fk_action_fires(old_key: &[&Value], new_key: Option<&[&Value]>) -> bool {
     };
     nk.iter()
         .zip(old_key)
-        .any(|(n, k)| !matches!(n, Value::Null) && value_cmp(n, k) != std::cmp::Ordering::Equal)
+        .enumerate()
+        .any(|(i, (n, k))| !matches!(n, Value::Null) && !key_value_eq(n, k, colls.get(i)))
 }
 
 /// Which of a partnership's two rules THIS statement obeys - the
@@ -21410,7 +21629,7 @@ fn fk_action_stmts(
         });
         // the engine's `IF (OLD.k <> NEW.k ...)` guard: unchanged does
         // not fire, and neither does a NEW value of NULL
-        if !fk_action_fires(&key, new_key.as_deref()) {
+        if !fk_action_fires_under(&key, new_key.as_deref(), &fk_colls(fk)) {
             continue;
         }
         if fk.other_cols.len() != key.len() || fk.child_table.is_empty() {
@@ -27961,8 +28180,18 @@ fn collation_name_id(charset: u8, name: &str) -> Option<u8> {
         (4, "UNICODE") => 2,
         (4, "UNICODE_CI") => 3,
         (4, "UNICODE_CI_AI") => 4,
-        _ => return None,
+        // the attachment's own ([arm_collations])
+        _ => return fire_crab_ods::coll::user_collation_id(charset, &n),
     })
+}
+
+/// Hand the parsers and the key builders the attachment's user collations.
+/// They have no database, and a connection is a thread.
+fn arm_collations(db: Option<&Database>) {
+    let Some(db) = db else { return };
+    let list = db.meta_memo("user-collations", "", || fire_crab_ods::ddl::user_collations(&db.bytes(), db.page_size));
+    fire_crab_ods::coll::set_user_collations(&list);
+    fire_crab_dsql::set_user_collations(list.iter().map(|c| (c.name.clone(), c.ttype)).collect());
 }
 
 /// A VARYING TEXT TYPE WRITTEN WITHOUT A LENGTH is 255 characters on the
@@ -28006,7 +28235,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     let (name_c, name_end) = scan_canon_ref(item, 0, 1, false)?;
     let name: &str = name_c.as_str();
     let sized = size_unsized_varying(item[name_end..].trim_start());
-    let ty_orig = sized.as_str();
+    let (ty_orig, tail_coll) = split_tail_collate(sized.as_str());
     if ty_orig.is_empty() {
         return None;
     }
@@ -28251,6 +28480,12 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
             let name = clauses[op + "COLLATE".len()..].trim_start().split(' ').next().unwrap_or("");
             coll_name = Some(name.to_string());
         }
+    }
+    if tail_coll.is_some() {
+        if coll_name.is_some() {
+            return None; // written twice
+        }
+        coll_name = tail_coll.map(str::to_string);
     }
     // NCHAR / NATIONAL CHAR[ACTER] [VARYING] = the ISO8859_1 charset (id 21)
     for (pfx, repl) in [
@@ -30625,8 +30860,7 @@ fn typed_octets_literal(octets: &[u8], cs: u8) -> Option<String> {
 /// type of d_pos)` 5 and `cast(-5 as type of d_pos)` -5 whatever D_POS
 /// checks, `cast('abcdef' as d_vc)` over `varchar(5)` the 22001 truncation.
 /// A plain-form cast to a domain that CARRIES a NOT NULL or a CHECK is
-/// left alone and refuses, as does a domain with an explicit collation,
-/// an array, or a type this spelling does not name: the validation
+/// left alone and refuses, as does an array, or a type this spelling does not name: the validation
 /// (`validation error for CAST, value "-5"`) is not reproduced here.
 /// Every such cast was a bare 42000 before.
 fn rewrite_domain_casts(sql: &str, db: &Option<Database>) -> Option<String> {
@@ -30771,9 +31005,15 @@ fn domain_type_spelling(db: &Database, name: &str, type_of: bool) -> Option<Stri
     if !type_of && (int("RDB$NULL_FLAG").unwrap_or(0) != 0 || present("RDB$VALIDATION_BLR")) {
         return None;
     }
-    if int("RDB$COLLATION_ID").unwrap_or(0) != 0 {
-        return None;
-    }
+    // a collation the CAST can name; another stays refused
+    let coll = match int("RDB$COLLATION_ID").unwrap_or(0) {
+        0 => String::new(),
+        id => {
+            let tt = u16::try_from(id << 8 | int("RDB$CHARACTER_SET_ID")?).ok()?;
+            let name = icu_coll_name(tt).filter(|n| ident_ok(n) && !n.contains(|c: char| c.is_ascii_lowercase()))?;
+            format!(" COLLATE {name}")
+        }
+    };
     let scale = -int("RDB$FIELD_SCALE").unwrap_or(0);
     let sub = int("RDB$FIELD_SUB_TYPE").unwrap_or(0);
     let prec = int("RDB$FIELD_PRECISION").unwrap_or(0);
@@ -30788,7 +31028,7 @@ fn domain_type_spelling(db: &Database, name: &str, type_of: bool) -> Option<Stri
     let text = |kw: &str| -> Option<String> {
         let len = int("RDB$CHARACTER_LENGTH")?;
         let cs = charset_id_name(int("RDB$CHARACTER_SET_ID").unwrap_or(0) as u8)?;
-        Some(format!("{}({}) CHARACTER SET {}", kw, len, cs))
+        Some(format!("{}({}) CHARACTER SET {}{}", kw, len, cs, coll))
     };
     Some(match int("RDB$FIELD_TYPE")? {
         7 => exact("SMALLINT")?,
@@ -40395,6 +40635,21 @@ fn domain_clauses(tail: &str) -> Vec<String> {
     starts.iter().enumerate().map(|(k, &s)| tail[s..starts.get(k + 1).copied().unwrap_or(tail.len())].trim().to_string()).collect()
 }
 
+/// The COLLATE a column's or a domain's definition ENDS in, after its
+/// DEFAULT and its constraints (`VARCHAR(5) NOT NULL COLLATE X`, the
+/// grammar's own place for it), split off its text.
+fn split_tail_collate(text: &str) -> (&str, Option<&str>) {
+    let masked = mask_literals(&text.to_ascii_uppercase());
+    let Some(p) = find_word_depth0(&masked, "COLLATE", 0) else { return (text, None) };
+    let name = text[p + "COLLATE".len()..].trim();
+    let one = !name.is_empty() && !name.contains(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ','));
+    if one {
+        (text[..p].trim_end(), Some(name))
+    } else {
+        (text, None)
+    }
+}
+
 /// Split a domain definition tail at its `CHECK (...)` clause: the
 /// definition with the clause removed, plus the clause VERBATIM
 /// (`CHECK (...)`, original spelling - the engine stores the source as
@@ -40632,7 +40887,11 @@ fn plan_create_domain(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     if up_tail == "AS" || (up_tail.starts_with("AS") && up_tail[2..].starts_with(char::is_whitespace)) {
         tail = tail[2..].trim();
     }
-    let (tail_wo_check, check_src) = split_domain_check(tail);
+    let (tail, tail_coll) = split_tail_collate(tail);
+    let (mut tail_wo_check, check_src) = split_domain_check(tail);
+    if let Some(c) = tail_coll {
+        tail_wo_check = format!("{tail_wo_check} COLLATE {c}");
+    }
     let (col, key) = parse_column_def(&format!("{} {}", name, tail_wo_check))?;
     if key.is_some() {
         return None; // a domain has no PRIMARY KEY / UNIQUE
@@ -47979,6 +48238,8 @@ impl Database {
         if self.is_read_only() {
             return Err(HeaderDpbErr::SweepReadOnly);
         }
+        // (the keys it takes out of a collated index are the collation's)
+        arm_collations(Some(self));
         let mut work = self.work_copy().map_err(HeaderDpbErr::Other)?;
         let locks = std::sync::Arc::clone(&self.locks);
         let held = move |tx: u64| {
@@ -55147,6 +55408,9 @@ struct IndexOp {
     segs: Vec<(usize, u16, i8, u8)>,
     descending: bool,
     unique: bool,
+    /// the slot's own UNIQUE flag, which a collated text's key follows
+    /// ([btw::build_index_key]) while the index is on its way out too
+    keys_unique: bool,
     /// false for a slot on its way out ([IndexRootEntry::is_dropping]) -
     /// an INACTIVE or dropped index:
     /// every writer still keys its tree ([IndexRootPage::live_entries]),
@@ -55219,7 +55483,7 @@ impl IndexOp {
                 _ => 0,
             };
             let seg = btw::KeySeg { itype: *itype, value: &v, scale, charset: *charset };
-            return btw::build_index_key(&[seg], self.descending);
+            return btw::build_index_key(&[seg], self.descending, self.keys_unique);
         }
         let segs: Vec<btw::KeySeg<'_>> = self
             .segs
@@ -55231,7 +55495,7 @@ impl IndexOp {
                 charset: *charset,
             })
             .collect();
-        btw::build_index_key(&segs, self.descending)
+        btw::build_index_key(&segs, self.descending, self.keys_unique)
     }
 }
 
@@ -55383,8 +55647,14 @@ fn navigates(
         // the search key is built from. A FLOAT or scaled segment cannot
         // be re-keyed, so its entries cannot be judged, and an
         // unjudgeable entry may be stale and sit at the wrong place.
+        // (an ICU key orders as its collation sorts; a unique one under
+        // NUMERIC-SORT does not, TEXTTYPE_UNSORTED_UNIQUE)
+        let icu = fire_crab_ods::btw::intl_icu_ttype(*itype)
+            .and_then(fire_crab_ods::coll::icu_strength_of_ttype)
+            .is_some_and(|st| !(op.keys_unique && st.numeric()));
         let text = matches!(*itype, fire_crab_ods::btw::IDX_STRING | fire_crab_ods::btw::IDX_METADATA)
-            || fire_crab_ods::btw::intl_binary_charset(*itype).is_some();
+            || fire_crab_ods::btw::intl_binary_charset(*itype).is_some()
+            || icu;
         let temporal = matches!(
             *itype,
             fire_crab_ods::btw::IDX_SQL_DATE | fire_crab_ods::btw::IDX_SQL_TIME | fire_crab_ods::btw::IDX_TIMESTAMP
@@ -55802,7 +56072,7 @@ fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Optio
                 if text_key && !op.descending && expr_same(e, ie) && !p.is_empty() && p.is_ascii() {
                     let v = Value::Text(p.to_string());
                     let seg = btw::KeySeg { itype: *itype, value: &v, scale: 0, charset: *charset };
-                    if let Some((key, _)) = btw::build_index_key(&[seg], false) {
+                    if let Some((key, _)) = btw::build_index_key(&[seg], false, op.keys_unique) {
                         if key == p.as_bytes() {
                             hi = hi.or_else(|| prefix_successor(&key).map(|k| (k, false)));
                             lo.get_or_insert((key, true));
@@ -55816,7 +56086,7 @@ fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Optio
             if let Cond2::IsNull(e) = c.as_ref() {
                 if expr_same(e, ie) {
                     let seg = btw::KeySeg { itype: *itype, value: &Value::Null, scale: 0, charset: *charset };
-                    if let Some((key, _)) = btw::build_index_key(&[seg], op.descending) {
+                    if let Some((key, _)) = btw::build_index_key(&[seg], op.descending, op.keys_unique) {
                         lo.get_or_insert((key.clone(), true));
                         hi.get_or_insert((key, true));
                     }
@@ -55880,7 +56150,7 @@ fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Optio
                 _ => 0,
             };
             let seg = btw::KeySeg { itype: *itype, value: &v, scale, charset: *charset };
-            let Some((key, _)) = btw::build_index_key(&[seg], op.descending) else { continue };
+            let Some((key, _)) = btw::build_index_key(&[seg], op.descending, op.keys_unique) else { continue };
             // a DESCENDING key is the complement: a larger value is a
             // smaller key, so the bounds swap ([pick_for_terms]). Every
             // edge is INCLUSIVE: the filter re-tests each row the band
@@ -55935,6 +56205,31 @@ fn at_column_scale(raw: i128, from: i8, to: i8) -> Option<Value> {
     };
     let n = i64::try_from(scaled).ok()?;
     Some(if to == 0 { Value::Int(n) } else { Value::Scaled(n, to) })
+}
+
+/// `<column> <cmp> '<literal>'` as a comparison of keys under the ICU
+/// collation `tt` ([cmp_sides]), read with the column on the left.
+fn icu_key_term(term: &Term, fid: usize, tt: u16) -> Option<(Cmp, &str)> {
+    let Term::ExprCond(c) = term else { return None };
+    let Cond2::Cmp(l, cmp, r) = c.as_ref() else { return None };
+    let (Expr::CollKey(l, a), Expr::CollKey(r, b)) = (l.as_ref(), r.as_ref()) else { return None };
+    if (*a, *b) != (tt, tt) {
+        return None;
+    }
+    match (synthetic_inner(l), synthetic_inner(r)) {
+        (Expr::Col(f), Expr::Str(s)) if *f == fid => Some((*cmp, s)),
+        (Expr::Str(s), Expr::Col(f)) if *f == fid => Some((
+            match cmp {
+                Cmp::Lt => Cmp::Gt,
+                Cmp::Le => Cmp::Ge,
+                Cmp::Gt => Cmp::Lt,
+                Cmp::Ge => Cmp::Le,
+                other => *other,
+            },
+            s,
+        )),
+        _ => None,
+    }
 }
 
 /// The band one conjunctive branch names, or None when no index serves
@@ -55999,8 +56294,10 @@ fn pick_for_terms(
         // i64-range bound builds the SAME key bytes the write path wrote -
         // a literal too wide for i64 never becomes an `Rhs` in the first
         // place, so it scans rather than keying a wrong band.
+        let icu = btw::intl_icu_ttype(*itype);
         let text = matches!(*itype, btw::IDX_STRING | btw::IDX_METADATA)
-            || btw::intl_binary_charset(*itype).is_some();
+            || btw::intl_binary_charset(*itype).is_some()
+            || icu.is_some();
         // A DATE, TIME or TIMESTAMP key with NOTHING to bound: the walk
         // only delivers the ORDER BY (`SELECT FIRST 2 .. ORDER BY D`). A
         // bounded temporal walk is [pick_expr_index]'s, which the caller
@@ -56055,6 +56352,37 @@ fn pick_for_terms(
         let mut hi: Option<(Vec<u8>, bool)> = None;
         let mut bounded = false;
         for term in terms {
+            // UNDER AN ICU COLLATION the comparison is one of collation
+            // keys ([Expr::CollKey]), and the band is the collation's: the
+            // one key of a unique index, or every key with the same base
+            // letters where the sort key says more than the equality does
+            // ([btw::icu_equal_band]). A compound index's leading segment
+            // is not banded.
+            if let Some(tt) = icu {
+                let Some((cmp, t)) = icu_key_term(term, *seg_fid, tt) else { continue };
+                if compound {
+                    continue;
+                }
+                let Some(((l, li), (h, hc))) = btw::icu_equal_band(*itype, t, op.descending, op.keys_unique) else {
+                    continue;
+                };
+                let (low, high) = match (cmp, op.descending) {
+                    (Cmp::Eq, _) => (true, true),
+                    (Cmp::Gt | Cmp::Ge, false) | (Cmp::Lt | Cmp::Le, true) => (true, false),
+                    (Cmp::Lt | Cmp::Le, false) | (Cmp::Gt | Cmp::Ge, true) => (false, true),
+                    _ => continue,
+                };
+                // (the first bound of a side holds the answer; the filter
+                // narrows it)
+                if low {
+                    lo.get_or_insert((l, li));
+                }
+                if high {
+                    hi.get_or_insert((h, hc));
+                }
+                bounded = true;
+                continue;
+            }
             let (fid, cmp, v) = match term {
                 Term::Cmp(fid, cmp, Rhs::Int(v)) | Term::NumCmp(fid, cmp, Rhs::Int(v))
                     if !text =>
@@ -56200,7 +56528,7 @@ fn pick_for_terms(
                 Cmp::Eq if desc_compound => {
                     let (_, itype, scale, charset) = op.segs[0];
                     let seg = btw::KeySeg { itype, value: &v, scale, charset };
-                    let Some((blo, bhi)) = btw::desc_compound_leading_band(&seg, op.segs.len()) else {
+                    let Some((blo, bhi)) = btw::desc_compound_leading_band(&seg, op.segs.len(), op.keys_unique) else {
                         continue;
                     };
                     tighten(&mut lo, blo, false, false);
@@ -56346,6 +56674,7 @@ fn resolve_index_ops_uncached(db: &Database, rel: u16, descs: &[Descriptor]) -> 
                 segs: Vec::new(),
                 descending: iflags & btw::IRT_DESCENDING != 0,
                 unique: false,
+                keys_unique: false,
                 retrievable: !dropping && eval.as_ref().is_some_and(|ev| ev.cond.is_none()),
                 eval: eval.map(std::sync::Arc::new),
             });
@@ -56381,6 +56710,8 @@ fn resolve_index_ops_uncached(db: &Database, rel: u16, descs: &[Descriptor]) -> 
                 // ... and the one REAL collation the driver speaks:
                 // its keys come from ods::coll's converted lc_narrow
                 && itype != btw::IDX_OFFSET_INTL + fire_crab_ods::coll::TTYPE_PXW_INTL
+                // ... and the ICU ones
+                && btw::intl_icu_ttype(itype).is_none()
             {
                 return None;
             }
@@ -56393,6 +56724,7 @@ fn resolve_index_ops_uncached(db: &Database, rel: u16, descs: &[Descriptor]) -> 
             segs: op_segs,
             descending: iflags & btw::IRT_DESCENDING != 0,
             unique: iflags & btw::IRT_UNIQUE != 0 && !dropping,
+            keys_unique: iflags & btw::IRT_UNIQUE != 0,
             retrievable: !dropping && !partial,
             eval: eval.map(std::sync::Arc::new),
         });
@@ -69629,6 +69961,27 @@ fn aggregate_plan_text_line(db: &Option<Database>, sql: &str) -> Option<(String,
     // (an ALIASED table stays with the rules below: opt plans the
     // unaliased statement, and its line names the table, not the alias)
     let aliased = table.trim().contains(char::is_whitespace);
+    // A GROUP BY never walks a NON-UNIQUE index of a folding collation: its
+    // keys tell apart what the group does not (TEXTTYPE_SEPARATE_UNIQUE,
+    // Retrieval.cpp:581)
+    let folded = group.filter(|_| !aliased).is_some_and(|g| {
+        let Some(meta) = canon_ident(table.trim()).and_then(|t| dbr.relation_meta(&t)) else { return false };
+        let Some((_, descs)) = meta.formats.iter().max_by_key(|(n, _)| *n) else { return false };
+        let fids: Vec<usize> = split_top_level_commas(g)
+            .iter()
+            .filter_map(|it| canon_ident(it.trim()))
+            .filter_map(|n| meta.columns.iter().find(|c| c.name == n).map(|c| c.field_id as usize))
+            .collect();
+        let folds = |f: usize| {
+            descs.get(f).and_then(coll_key_ttype).and_then(fire_crab_ods::coll::icu_strength_of_ttype).is_some_and(|s| !s.sorts_as_it_compares())
+        };
+        fids.iter().any(|f| folds(*f))
+            && resolve_index_ops(dbr, meta.id, descs)
+                .is_some_and(|ops| ops.iter().any(|o| !o.keys_unique && o.segs.iter().zip(&fids).any(|(s, f)| s.0 == *f && folds(*f))))
+    });
+    if folded && scan.ends_with(" NATURAL)") {
+        return Some((format!("\nPLAN SORT ({}", scan.strip_prefix("\nPLAN (")?), String::new()));
+    }
     let translated = match (&lone_minmax, group) {
         _ if aliased => None,
         (Some((max, col)), None) => {
@@ -69872,6 +70225,7 @@ fn plan_query(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>) {
     // ([routine_text_cs]); the parsers have no database, so it is handed
     // over here (memoised - no catalog read per statement)
     DDL_DB_CS.with(|c| c.set(db.as_ref().map(db_default_cs)));
+    arm_collations(db.as_ref());
     // the OUTERMOST call records the statement; a nested one (a view, a
     // derived table re-planned from its own text) leaves it as it is
     let outermost = STMT_TEXT.with(|t| {
@@ -78218,7 +78572,7 @@ fn order_ttype_of(tt: u16) -> u16 {
     if tt == fire_crab_ods::coll::TTYPE_PXW_INTL {
         tt
     } else if fire_crab_ods::coll::icu_strength_of_ttype(tt).is_some() {
-        fire_crab_ods::coll::TTYPE_UTF8_UNICODE
+        fire_crab_ods::coll::sort_ttype(tt)
     } else if coll_is_octets(tt) {
         fire_crab_ods::intl::CS_OCTETS as u16
     } else if tt >> 8 == 0 && single_byte_order_cs(tt).is_some() {
@@ -78284,9 +78638,7 @@ fn stamp_group_order_coll(keys: &mut [OrderKey], slot_descs: &[Option<Descriptor
 /// 3 and 1 on the engine). `None` when a TEXT result reads such a
 /// column and its form names no collation this server can key:
 /// bucketing that by bytes was a wrong answer (`GROUP BY ci || 'x'`
-/// made eight groups of the engine's three), so the caller refuses -
-/// and so does a key over [icu_blind_fn], whose value this server gets
-/// wrong before any bucketing.
+/// made eight groups of the engine's three), so the caller refuses.
 fn expr_key_coll(e: &Expr, descs: &[Descriptor]) -> Option<u16> {
     // AN EXPLICIT COLLATION READ THROUGH THE FUNCTIONS THAT KEEP IT - the
     // ONE reader the comparisons use ([explicit_collate_of]). This fold
@@ -78315,7 +78667,6 @@ fn expr_key_coll(e: &Expr, descs: &[Descriptor]) -> Option<u16> {
             Some(d) if d.sub_type >= 0 => d.sub_type as u16,
             _ => 0,
         }),
-        _ if icu_blind_fn(e, descs) => None,
         _ if expr_is_nontext(e, descs) => Some(0),
         _ if expr_reads_icu(e, descs) => expr_text_ttype(e, descs)
             .filter(|t| fire_crab_ods::coll::icu_strength_of_ttype(*t).is_some()),
@@ -78328,16 +78679,6 @@ fn expr_key_coll(e: &Expr, descs: &[Descriptor]) -> Option<u16> {
 /// false: it keeps whatever the text rules do with it.)
 fn expr_is_nontext(e: &Expr, descs: &[Descriptor]) -> bool {
     matches!(e.type_of(descs), Some(t) if !matches!(t, ExprType::Text))
-}
-
-/// A `POSITION` or `REPLACE` over an ICU-collated column: the engine
-/// matches the pattern under the collation (`POSITION('b' IN s)` is 2
-/// for 'ABC' under UNICODE_CI, measured 2182) where this server's
-/// evaluation matches bytes (pre-existing, outside the grouping laws).
-/// A grouping or partition KEY built from such a value would bucket a
-/// wrong value, so the key sites refuse it.
-fn icu_blind_fn(e: &Expr, descs: &[Descriptor]) -> bool {
-    matches!(e, Expr::Func(SysFn::Position | SysFn::Replace, _)) && expr_reads_icu(e, descs)
 }
 
 /// [expr_key_coll] over a grouped statement's keys: a real field by its
@@ -88421,7 +88762,7 @@ fn distinct_order_merged(cols: &[ProjCol], ordered: bool) -> bool {
                 _ => 0,
             };
             fire_crab_ods::coll::icu_strength_of_ttype(tt)
-                .is_some_and(|st| st != fire_crab_ods::coll::Strength::Tertiary)
+                .is_some_and(|st| st.folds())
         })
 }
 
@@ -90822,10 +91163,7 @@ fn icu_text_cmp(
     strength: fire_crab_ods::coll::Strength,
 ) -> Option<std::cmp::Ordering> {
     let (Value::Text(x), Value::Text(y)) = (a, b) else { return None };
-    Some(
-        fire_crab_ods::coll::icu_key(x, strength)
-            .cmp(&fire_crab_ods::coll::icu_key(y, strength)),
-    )
+    Some(fire_crab_ods::coll::icu_cmp(x, y, strength))
 }
 
 fn order_cmp(a: &[Value], b: &[Value], keys: &[OrderKey]) -> std::cmp::Ordering {
@@ -91011,14 +91349,11 @@ fn plan_win_item(
     };
     // an order key sorted at full strength whose PEER strength is
     // unknown (an expression over an ICU column with no ttype of its
-    // own) would rank its peers by bytes, and one over a function this
-    // server evaluates by bytes ([icu_blind_fn]) would rank by a wrong
-    // value: refuse the window
+    // own) would rank its peers by bytes: refuse the window
     if order.iter().any(|k| {
         k.coll == fire_crab_ods::coll::TTYPE_UTF8_UNICODE
             && k.own_coll == 0
             && k.expr.is_some()
-            || k.expr.as_ref().is_some_and(|e| icu_blind_fn(e, &descs))
     }) {
         return None;
     }
@@ -106745,11 +107080,22 @@ fn expr_atom_bare(b: &[char], pos: &mut usize) -> Option<RawExpr> {
                 }
                 let target = parse_cast_target(b, pos)?;
                 skip_ws(b, pos);
+                let cast = RawExpr::Cast(Box::new(inner), target);
+                // the type's own COLLATE is one over the whole cast
+                let e = if word_is(b, *pos, "COLLATE") {
+                    *pos += "COLLATE".len();
+                    skip_ws(b, pos);
+                    let name = read_ident(b, pos)?;
+                    skip_ws(b, pos);
+                    RawExpr::Collate(Box::new(cast), name)
+                } else {
+                    cast
+                };
                 if b.get(*pos) != Some(&')') {
                     return None;
                 }
                 *pos += 1; // ')'
-                Some(RawExpr::Cast(Box::new(inner), target))
+                Some(e)
             } else if !quoted
                 && (word.eq_ignore_ascii_case("COALESCE")
                     || word.eq_ignore_ascii_case("NULLIF")
@@ -108415,21 +108761,14 @@ fn parse_cast_target(b: &[char], pos: &mut usize) -> Option<CastTarget> {
         let mut p = *pos + "COLLATE".len();
         skip_ws(b, &mut p);
         let name = read_ident(b, &mut p)?;
-        // a COLLATE with no CHARACTER SET names a collation OF THE
-        // ATTACHMENT's set, which this parse does not know: refused
-        // (recorded boundary - the engine resolves it, and under a NONE
-        // attachment refuses it as this does)
-        cs?;
-        // only the character set's OWN collation - its default, id 0 -
-        // is served; a named one orders and compares by rules this
-        // server does not carry, and answering with the default's
-        // ordering would be a wrong answer (`CAST('AB' AS VARCHAR(3)
-        // CHARACTER SET UTF8 COLLATE UNICODE_CI) = 'ab'` is TRUE on the
-        // engine, FALSE under the default). Recorded boundary.
-        if collation_name_id(cs.unwrap_or(fire_crab_ods::intl::CS_UTF8), &name) != Some(0) {
-            return None;
+        // the set's OWN collation (id 0) says nothing the set does not; any
+        // other is no part of the target and is LEFT IN THE TEXT, for a
+        // CAST to put over its result (a reader that wants the whole type
+        // sees text it did not take). One with no CHARACTER SET is of the
+        // attachment's set, which the target does not know either
+        if cs.is_some_and(|cs| collation_name_id(cs, &name) == Some(0)) {
+            *pos = p;
         }
-        *pos = p;
     }
     // the width the engine will accept. Zero is its -842 "Positive
     // value expected" and a count past a SSHORT its -842 too; a
@@ -108880,12 +109219,16 @@ fn resolve_raw_cond_body(
         }
         RawCond::Similar(a, pat, esc, negated) => {
             let e = resolve_expr(a, columns, descs)?;
-            // a collated operand would need the collation's own matcher
-            // (`SIMILAR TO`'s pattern is a GRAMMAR, and canonicalising a
-            // character class is a different operation) - refuse, as the
-            // predicate path does
-            if expr_reads_coll(&e, descs) {
-                return None;
+            // a collated operand has the pattern compiled for its
+            // collation, as in the predicate path; a malformed one there
+            // refuses
+            if matches!(e.type_of(descs), Some(ExprType::Text)) {
+                if let Some(tt) = value_icu_coll(&e, descs).ok()? {
+                    let Some(Term::ExprSimilar(e, re, neg)) = similar_coll_term(e, tt, pat, *esc, *negated) else {
+                        return None;
+                    };
+                    return Some(Cond2::Similar(e, re, neg));
+                }
             }
             // the pattern CONVERTS against a numeric, approximate or
             // temporal operand, as LIKE's does two arms up; a DECFLOAT one
@@ -114962,13 +115305,26 @@ fn resolve_expr_inner(
             {
                 return None;
             }
-            if matches!(f, SysFn::Replace) && !matches!(resolved.first(), Some(Expr::Collate(..))) {
-                if let Some(tt) = resolved.first().and_then(|a| explicit_collate_of(a, descs)).filter(|tt| {
+            // ...whether a COLLATE gives it one or the column it reads
+            // does; and POSITION's collation is its SECOND operand's
+            // (evlPosition: "we'll use the collation from the second
+            // string")
+            let judged = match f {
+                SysFn::Replace => Some(0),
+                SysFn::Position => Some(1),
+                _ => None,
+            };
+            if let Some(at) = judged.filter(|at| !matches!(resolved.get(*at), Some(Expr::Collate(..)))) {
+                let tt = match resolved.get(at) {
+                    Some(a) => value_icu_coll(a, descs).ok()?,
+                    None => None,
+                };
+                if let Some(tt) = tt.filter(|tt| {
                     fire_crab_ods::coll::icu_strength_of_ttype(*tt)
-                        .is_some_and(|st| st != fire_crab_ods::coll::Strength::Tertiary)
+                        .is_some_and(|st| st.folds())
                 }) {
-                    let a = resolved.remove(0);
-                    resolved.insert(0, Expr::Collate(Box::new(a), tt));
+                    let a = resolved.remove(at);
+                    resolved.insert(at, Expr::Collate(Box::new(a), tt));
                 }
             }
             let resolved = resolved;
@@ -126497,7 +126853,7 @@ impl Expr {
                     }
                     SysFn::Replace if matches!(args.first(), Some(Expr::Collate(_, tt))
                         if fire_crab_ods::coll::icu_strength_of_ttype(*tt)
-                            .is_some_and(|st| st != fire_crab_ods::coll::Strength::Tertiary)) =>
+                            .is_some_and(|st| st.folds())) =>
                     {
                         let Some(Expr::Collate(_, tt)) = args.first() else { unreachable!() };
                         let st = fire_crab_ods::coll::icu_strength_of_ttype(*tt).expect("guarded");
@@ -126517,7 +126873,19 @@ impl Expr {
                     }
                     SysFn::Position => {
                         let start = vs.get(2).map(arg_long).transpose()?.unwrap_or(1);
-                        Value::Int(position_impl(&fn_text(&vs[0]), &fn_text(&vs[1]), start as i64)?)
+                        let st = match args.get(1) {
+                            Some(Expr::Collate(_, tt)) => fire_crab_ods::coll::icu_strength_of_ttype(*tt)
+                                .filter(|st| st.folds()),
+                            _ => None,
+                        };
+                        let (sub, s) = (fn_text(&vs[0]), fn_text(&vs[1]));
+                        Value::Int(match st {
+                            Some(st) => {
+                                let canon = |t: &str| fire_crab_ods::coll::icu_canonical(t, st);
+                                position_impl(&canon(&sub), &canon(&s), start as i64)?
+                            }
+                            None => position_impl(&sub, &s, start as i64)?,
+                        })
                     }
                     SysFn::BlobOctetLength => match vs[0] {
                         Value::Blob(rel, num) => {
@@ -129488,11 +129856,8 @@ fn corr_literal(v: &Value, d: &Descriptor) -> Option<String> {
             // outer `ci` against a plain UTF8 inner column matches 'abc',
             // 'ABC' and 'Abc' alike), which the bare cast loses
             let coll = match (fire_crab_ods::coll::icu_strength_of_ttype(d.sub_type as u16), (d.sub_type as u16) >> 8) {
-                (Some(_), 2) => " COLLATE UNICODE",
-                (Some(_), 3) => " COLLATE UNICODE_CI",
-                (Some(_), 4) => " COLLATE UNICODE_CI_AI",
-                (Some(_), _) => return None,
-                _ => "",
+                (Some(_), _) => format!(" COLLATE {}", icu_coll_name(d.sub_type as u16)?),
+                _ => String::new(),
             };
             if t.is_empty() {
                 format!("CAST('' AS {}({}) CHARACTER SET {}){}", kw, chars, name, coll)
@@ -130196,7 +130561,7 @@ fn lift_corr_text(
                 .is_some_and(|tt| fire_crab_ods::coll::icu_strength_of_ttype(tt).is_some()),
             _ => false,
         };
-        let mut coll_after: Option<(usize, &'static str)> = None;
+        let mut coll_after: Option<(usize, String)> = None;
         match &kind {
             CorrKindRaw::In { lhs, .. } | CorrKindRaw::Quant { lhs, .. } if icu.is_some() || icu_col(lhs) => {
                 let d = match lhs {
@@ -133298,14 +133663,15 @@ fn corr_subq_raw(id: usize, sql: &str, db_opt: &Option<Database>) -> RawExpr {
 }
 
 /// The name of a UTF8 ICU collation's ttype.
-fn icu_coll_name(tt: u16) -> Option<&'static str> {
-    match tt >> 8 {
-        0 if tt == u16::from(fire_crab_ods::intl::CS_UTF8) => Some("UCS_BASIC"),
-        2 => Some("UNICODE"),
-        3 => Some("UNICODE_CI"),
-        4 => Some("UNICODE_CI_AI"),
-        _ => None,
-    }
+fn icu_coll_name(tt: u16) -> Option<String> {
+    let built_in = match tt >> 8 {
+        0 if tt == u16::from(fire_crab_ods::intl::CS_UTF8) => "UCS_BASIC",
+        2 => "UNICODE",
+        3 => "UNICODE_CI",
+        4 => "UNICODE_CI_AI",
+        _ => return fire_crab_ods::coll::user_collation_name(tt),
+    };
+    Some(built_in.to_string())
 }
 
 /// A folded value as the token that means it under `fc`: a text value
@@ -135593,12 +135959,15 @@ fn parse_order_by_expr(
                     // and stays 0 - unknown - when the form has none. A
                     // result that is not text (`CHAR_LENGTH(ci)`) carries
                     // no collation and sorts as the plain value
-                    k.coll = fire_crab_ods::coll::TTYPE_UTF8_UNICODE;
                     k.own_coll = match e {
                         Expr::Collate(_, tt) => *tt,
                         _ => expr_text_ttype(e, descs)
                             .filter(|t| fire_crab_ods::coll::icu_strength_of_ttype(*t).is_some())
                             .unwrap_or(0),
+                    };
+                    k.coll = match k.own_coll {
+                        0 => fire_crab_ods::coll::TTYPE_UTF8_UNICODE,
+                        own => order_ttype_of(own),
                     };
                 } else if !expr_is_nontext(e, descs) {
                     // a text RESULT in a tabled single-byte set sorts by
@@ -154312,6 +154681,34 @@ fn expr_reads_icu(e: &Expr, descs: &[Descriptor]) -> bool {
     })
 }
 
+/// The ICU collation a text expression's VALUE carries, whatever gave it
+/// one: a `COLLATE` it is read through, the column it is, or the columns
+/// it was made from ([text_form]'s result type). `None` when it carries
+/// none; `Err` when it reads a collated column and the result's type is
+/// not known here, or is a collation without a key.
+fn value_icu_coll(e: &Expr, descs: &[Descriptor]) -> Result<Option<u16>, ()> {
+    let icu = |tt: u16| fire_crab_ods::coll::icu_strength_of_ttype(tt).is_some();
+    if let Some(tt) = explicit_collate_of(e, descs) {
+        return match fire_crab_ods::intl::collation_id(tt as i16) {
+            0 => Ok(None),
+            _ if icu(tt) => Ok(Some(tt)),
+            _ => Err(()),
+        };
+    }
+    if !expr_reads_coll(e, descs) || expr_is_nontext(e, descs) {
+        return Ok(None);
+    }
+    let tt = match synthetic_inner(e) {
+        Expr::Col(f) => descs.get(*f).filter(|d| d.sub_type >= 0).map(|d| d.sub_type as u16),
+        inner => expr_text_ttype(inner, descs),
+    };
+    match tt {
+        Some(tt) if fire_crab_ods::intl::collation_id(tt as i16) == 0 => Ok(None),
+        Some(tt) if icu(tt) => Ok(Some(tt)),
+        _ => Err(()),
+    }
+}
+
 /// The (ttype, strength) of a descriptor whose collation CANONICALISES
 /// - one of the ICU family. `None` for everything else, including the
 /// collations whose canonical form is the string itself.
@@ -154334,7 +154731,8 @@ fn collate_canon_of(
         // a collation under a function that keeps it
         // ([explicit_collate_of]); the wrapper inside is transparent
         // at eval, so the whole expression is the operand
-        other => explicit_collate_of(other, descs).and_then(|tt| {
+        // ...and so is one over a column that has a collation of its own
+        other => value_icu_coll(other, descs).ok().flatten().and_then(|tt| {
             fire_crab_ods::coll::icu_strength_of_ttype(tt).map(|st| (other.clone(), tt, st))
         }),
     }
@@ -154450,6 +154848,20 @@ fn similar_term(value: Expr, pattern: &str, escape: Option<char>, negated: bool)
         Ok(re) => Term::ExprSimilar(Box::new(value), re, negated),
         Err(err) => Term::BadSimilar(Box::new(value), err),
     }
+}
+
+/// [similar_term] over a value whose collation is `tt`.
+fn similar_coll_term(value: Expr, tt: u16, pattern: &str, escape: Option<char>, negated: bool) -> Option<Term> {
+    let st = fire_crab_ods::coll::icu_strength_of_ttype(tt)?;
+    // a pattern written under a byte-carrier attachment would be read by
+    // its octets
+    if !pattern.is_ascii() && fire_crab_ods::intl::byte_carrier(CURRENT_ATT_CS.with(|c| c.get())) {
+        return None;
+    }
+    Some(match sim_compile_coll(pattern, escape, st) {
+        Ok(re) => Term::ExprSimilar(Box::new(value), re, negated),
+        Err(err) => Term::BadSimilar(Box::new(value), err),
+    })
 }
 
 /// A single-quoted literal at `pos`, doubled quotes included. `None`
@@ -155308,7 +155720,18 @@ fn resolve_expr_term_body(
     ) && matches!(lhs.type_of(descs), Some(ExprType::Text));
     // (a null test compares nothing: no collation can decide it)
     let null_test = matches!(rt.kind, RawKind::IsNull | RawKind::IsNotNull);
+    // ...nor a LITERAL pattern over an expression whose value's ICU
+    // collation is known: the arms below match by its canonical form
+    // ([collate_canon_of])
+    let literal_pattern = matches!(
+        rt.kind,
+        RawKind::Like(Rhs::Str(_), ..)
+            | RawKind::Starting(Rhs::Str(_), _)
+            | RawKind::Containing(Rhs::Str(_), _)
+            | RawKind::Similar(Rhs::Str(_), ..)
+    ) && matches!(value_icu_coll(&lhs, descs), Ok(Some(_)));
     if !explicit_ok
+        && !literal_pattern
         && !is_cmp
         && !bound_text_prefix
         && !null_test
@@ -155761,11 +156184,13 @@ fn resolve_expr_term_body(
             // non-ASCII pattern written under a byte-carrier attachment,
             // whose octets this regex would read as characters (under -ch
             // NONE `SIMILAR TO 'é'` counts 1 there and 0 here, measured)
-            if collate_canon_of(&lhs, descs).is_some_and(|(_, _, st)| {
-                st != fire_crab_ods::coll::Strength::Tertiary
-                    || (!p.is_ascii() && fire_crab_ods::intl::byte_carrier(CURRENT_ATT_CS.with(|c| c.get())))
-            }) {
-                return None;
+            //
+            // So the pattern is compiled FOR the collation
+            // ([sim_compile_coll]), a column's own as well as a written one.
+            if matches!(lhs.type_of(descs), Some(ExprType::Text)) {
+                if let Some(tt) = value_icu_coll(&lhs, descs).ok()? {
+                    return similar_coll_term(lhs, tt, p, *escape, *negated);
+                }
             }
             // ...and a DECFLOAT operand is asked for SEPARATELY, because a
             // DECFLOAT descriptor has no `ExprType` to match at all
@@ -157094,10 +157519,17 @@ fn cmp_sides(lhs: Expr, rhs: Expr, descs: &[Descriptor]) -> Option<(Expr, Expr)>
                 }
                 _ => {}
             }
+            // ...a COLUMN's own, and the one an expression over such a
+            // column carries into its value (`ci || 'x' = 'ABCx'`)
             let collated = |e: &Expr| match e {
                 Expr::Col(fid) => descs.get(*fid).and_then(coll_key_ttype),
+                _ if expr_reads_coll(e, descs) => value_icu_coll(e, descs).ok().flatten(),
                 _ => None,
             };
+            let unknown = |e: &Expr| !matches!(e, Expr::Col(_)) && value_icu_coll(e, descs).is_err();
+            if expr_coll.is_none() && (unknown(&lhs) || unknown(&rhs)) {
+                return None;
+            }
             match (collated(&lhs), collated(&rhs)) {
                 // TWO COLLATIONS MEET, and the engine does not raise -
                 // it compares under `MAX(t1, t2)`, the numerically
@@ -157144,7 +157576,7 @@ fn cmp_sides(lhs: Expr, rhs: Expr, descs: &[Descriptor]) -> Option<(Expr, Expr)>
                 // declared collation, not only an ICU one: PXW_INTL
                 // expands 'ä' to 'ae', so its compare is not the bytes'
                 // either.
-                _ if expr_reads_coll(&lhs, descs) || expr_reads_coll(&rhs, descs) => None,
+                _ if [&lhs, &rhs].iter().any(|e| matches!(e, Expr::Col(_)) && expr_reads_coll(e, descs)) => None,
                 _ => Some((lhs, rhs)),
             }
         }
@@ -158139,7 +158571,7 @@ fn param_or_typed_term(
         // its own - so it keeps refusing.
         let canon_pat = icu_canon_strength(d).is_some()
             && matches!(kind, ColKind::Text)
-            && matches!(raw, RawKind::Like(Rhs::Str(_), ..) | RawKind::Starting(Rhs::Str(_), _));
+            && matches!(raw, RawKind::Like(Rhs::Str(_), ..) | RawKind::Starting(Rhs::Str(_), _) | RawKind::Similar(Rhs::Str(_), ..));
         if !keyed_cmp && !canon_pat {
             return None;
         }
@@ -158171,6 +158603,9 @@ fn param_or_typed_term(
                     esc,
                     *negated,
                 ));
+            }
+            RawKind::Similar(Rhs::Str(p), escape, negated) => {
+                return similar_coll_term(Expr::Col(idx), tt, p, *escape, *negated);
             }
             RawKind::Starting(Rhs::Str(p), negated) => {
                 return Some(Term::ExprStarting(
@@ -160954,6 +161389,7 @@ fn after_auth(
                     // unqualified text parameter, resolve against the
                     // database's default set ([DDL_DB_CS])
                     DDL_DB_CS.with(|c| c.set(database.as_ref().map(db_default_cs)));
+                    arm_collations(database.as_ref());
                     let planned = planned
                         .or_else(|| plan_comment(&stmt_sql))
                         .or_else(|| plan_sql_security(&stmt_sql, &database))
@@ -176934,9 +177370,14 @@ mod tests {
             target("VARCHAR(3) CHARACTER SET utf8 COLLATE UTF8"),
             Some(CastTarget::Text { cs: Some(4), .. })
         ));
-        // a collation other than the set's own, a set with no table
-        // here, and the width bounds all REFUSE
-        assert!(target("VARCHAR(3) CHARACTER SET UTF8 COLLATE UNICODE_CI").is_none());
+        // another collation is left in the text, for the CAST's own reader
+        {
+            let b: Vec<char> = "VARCHAR(3) CHARACTER SET UTF8 COLLATE UNICODE_CI".chars().collect();
+            let mut p = 0usize;
+            assert!(matches!(parse_cast_target(&b, &mut p), Some(CastTarget::Text { cs: Some(4), .. })));
+            assert_eq!(b[p..].iter().collect::<String>(), "COLLATE UNICODE_CI");
+        }
+        // a set with no table here, and the width bounds all REFUSE
         assert!(target("VARCHAR(3) CHARACTER SET SJIS_0208").is_none());
         assert!(target("VARCHAR(0) CHARACTER SET UTF8").is_none());
         assert!(target("VARCHAR(8192) CHARACTER SET UTF8").is_none());
@@ -183040,10 +183481,10 @@ mod tests {
     /// makes fire-crab's patch-then-write order indistinguishable.
     #[test]
     fn filter_pins_one_row_wants_a_full_unique_key_equality() {
-        let uniq = IndexOp { id: 1, segs: vec![(0, 8, 0, 0)], descending: false, unique: true , retrievable: true, eval: None };
+        let uniq = IndexOp { id: 1, segs: vec![(0, 8, 0, 0)], descending: false, unique: true, keys_unique: true, retrievable: true, eval: None };
         let compound =
-            IndexOp { id: 2, segs: vec![(0, 8, 0, 0), (1, 8, 0, 0)], descending: false, unique: true , retrievable: true, eval: None };
-        let nonuniq = IndexOp { id: 3, segs: vec![(0, 8, 0, 0)], descending: false, unique: false , retrievable: true, eval: None };
+            IndexOp { id: 2, segs: vec![(0, 8, 0, 0), (1, 8, 0, 0)], descending: false, unique: true, keys_unique: true, retrievable: true, eval: None };
+        let nonuniq = IndexOp { id: 3, segs: vec![(0, 8, 0, 0)], descending: false, unique: false, keys_unique: false, retrievable: true, eval: None };
         let eq0 = || Term::Cmp(0, Cmp::Eq, Rhs::Int(3));
         let eq1 = || Term::Cmp(1, Cmp::Eq, Rhs::Int(4));
         // no WHERE at all is the whole table
@@ -183174,7 +183615,7 @@ mod tests {
         // scan and an index retrieval differ in what they READ, and the
         // Filter/Sort above them is identical either way
         let pick = IndexPick {
-            op: IndexOp { id: 2, segs: vec![(0, 8, 0, 0)], descending: false, unique: true , retrievable: true, eval: None },
+            op: IndexOp { id: 2, segs: vec![(0, 8, 0, 0)], descending: false, unique: true, keys_unique: true, retrievable: true, eval: None },
             lo: Some((vec![0xC0, 8], true)),
             hi: Some((vec![0xC0, 8], true)),
             navigate: false,
@@ -183271,6 +183712,7 @@ mod tests {
             segs: vec![(0, fire_crab_ods::btw::IDX_NUMERIC, 0, 0)],
             descending: false,
             unique: true,
+            keys_unique: true,
             retrievable: true,
             eval: None,
         };

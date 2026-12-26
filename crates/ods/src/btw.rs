@@ -76,6 +76,14 @@ pub fn intl_binary_charset(itype: u16) -> Option<u8> {
         None
     }
 }
+
+/// The ttype of an INTL itype whose collation is an ICU one known here:
+/// a built-in `UNICODE` family member, or one the database declares
+/// ([crate::coll::set_user_collations]).
+pub fn intl_icu_ttype(itype: u16) -> Option<u16> {
+    let ttype = itype.checked_sub(IDX_OFFSET_INTL)?;
+    crate::coll::icu_strength_of_ttype(ttype).map(|_| ttype)
+}
 pub const IDX_METADATA: u16 = 4;
 /// idx_byte_array - an OCTETS column's key: its raw bytes, trailing 0x00
 /// (the set's pad) stripped, an empty value keyed [00] (measured on 2196
@@ -246,6 +254,64 @@ fn int64_key(raw: i64, scale: i16) -> Option<Vec<u8>> {
         k.pop();
     }
     Some(k)
+}
+
+/// The key of a text under an ICU collation. The engine keys a UNIQUE
+/// index by the collation's EQUALITY (`INTL_KEY_UNIQUE`: 'abc' and 'ABC'
+/// are one key under `UNICODE_CI`) and any other by its full SORT key
+/// (`INTL_KEY_SORT`), so that the index can also give the order
+/// (btr.cpp:2661, unicode_util.cpp `stringToKey`). The trailing 00s go as
+/// every key's do, and an empty value is one 00.
+fn icu_index_key(ttype: u16, value: &Value, unique: bool) -> Option<Vec<u8>> {
+    let Value::Text(s) = value else { return None };
+    let rule = if unique { ttype } else { crate::coll::sort_ttype(ttype) };
+    let rule = crate::coll::icu_strength_of_ttype(rule)?;
+    // no text at all has no key (`stringToKey` answers 0 before it asks
+    // ICU, whose own key of it is the bare level separators)
+    let nothing = if rule.pads() { s.trim_end_matches(' ').is_empty() } else { s.is_empty() };
+    let mut key = if nothing { Vec::new() } else { crate::coll::icu_key(s, rule) };
+    while key.len() > 1 && key.last() == Some(&0) {
+        key.pop();
+    }
+    if key.is_empty() {
+        key.push(0);
+    }
+    Some(key)
+}
+
+/// The band (`lo`, `hi`) of an index's keys that holds every value EQUAL to
+/// `text` under the ICU collation its one segment is keyed by - each bound
+/// with whether it is in the band. The engine reads the same through
+/// `INTL_KEY_PARTIAL` where the sort key says more than the equality does
+/// (`TEXTTYPE_SEPARATE_UNIQUE`, Retrieval.cpp:1011); the comparison still
+/// decides each row. `None`: no such band, read the relation.
+#[allow(clippy::type_complexity)]
+pub fn icu_equal_band(itype: u16, text: &str, descending: bool, unique: bool) -> Option<((Vec<u8>, bool), (Vec<u8>, bool))> {
+    let ttype = intl_icu_ttype(itype)?;
+    let st = crate::coll::icu_strength_of_ttype(ttype)?;
+    // a value of blanks alone is keyed as no weights at all, and so could a
+    // value of ignorable characters compare equal to it: not a band
+    let mut base = st.base_key(text);
+    if !(unique || st.sorts_as_it_compares()) {
+        let mut base = base?;
+        if descending {
+            base.iter_mut().for_each(|b| *b = !*b);
+            let mut lo = base.clone();
+            // (the last byte is the complement of the 01)
+            *lo.last_mut()? -= 1;
+            return Some(((lo, false), (base, true)));
+        }
+        let mut hi = base.clone();
+        *hi.last_mut()? += 1;
+        return Some(((base, true), (hi, false)));
+    }
+    if st.sorts_as_it_compares() {
+        base = Some(Vec::new());
+    }
+    base?;
+    let v = Value::Text(text.to_string());
+    let (k, _) = build_index_key(&[KeySeg { itype, value: &v, scale: 0, charset: 0 }], descending, unique)?;
+    Some(((k.clone(), true), (k, true)))
 }
 
 /// Encode one column value as an index key for `itype` (ascending,
@@ -529,13 +595,22 @@ fn compress_seg(
     scale: i8,
     charset: u8,
     descending: bool,
+    unique: bool,
 ) -> Option<Vec<u8>> {
     if matches!(value, Value::Null) {
         return Some(if descending { vec![0] } else { Vec::new() });
     }
-    let mut k = index_key(itype, value, scale, charset)?;
+    let mut k = match intl_icu_ttype(itype) {
+        Some(ttype) => icu_index_key(ttype, value, unique)?,
+        None => index_key(itype, value, scale, charset)?,
+    };
     if descending && needs_escape(&k) {
         k.insert(0, 1);
+        // (the trailing 00s go after the escape: an empty text's [00], its
+        // pad, leaves the escape alone)
+        if k == [1, 0] && (intl_icu_ttype(itype).is_some() || intl_binary_charset(itype).is_some()) {
+            k.pop();
+        }
     }
     Some(k)
 }
@@ -560,11 +635,14 @@ fn needs_escape(k: &[u8]) -> bool {
 /// all-NULL (btr.cpp:5629 `key_all_nulls`); a partial-NULL compound
 /// key still validates duplicates, as the multiseg differential
 /// proved against the live engine.
-pub fn build_index_key(segs: &[KeySeg<'_>], descending: bool) -> Option<(Vec<u8>, bool)> {
+///
+/// `unique` is the index's own flag: a text under an ICU collation has
+/// another key in a unique index ([icu_index_key]).
+pub fn build_index_key(segs: &[KeySeg<'_>], descending: bool, unique: bool) -> Option<(Vec<u8>, bool)> {
     let all_null = segs.iter().all(|s| matches!(s.value, Value::Null));
     let mut out;
     if segs.len() == 1 {
-        out = compress_seg(segs[0].itype, segs[0].value, segs[0].scale, segs[0].charset, descending)?;
+        out = compress_seg(segs[0].itype, segs[0].value, segs[0].scale, segs[0].charset, descending, unique)?;
     } else {
         out = Vec::new();
         let total = segs.len();
@@ -575,7 +653,7 @@ pub fn build_index_key(segs: &[KeySeg<'_>], descending: bool) -> Option<(Vec<u8>
                 out.push(0);
                 stuff -= 1;
             }
-            let temp = compress_seg(seg.itype, seg.value, seg.scale, seg.charset, descending)?;
+            let temp = compress_seg(seg.itype, seg.value, seg.scale, seg.charset, descending, unique)?;
             for &b in &temp {
                 if stuff == 0 {
                     out.push((total - n) as u8);
@@ -607,11 +685,11 @@ pub fn build_index_key(segs: &[KeySeg<'_>], descending: bool) -> Option<(Vec<u8>
 /// extends it. `lo` is the prefix with its last byte one less, exclusive:
 /// that byte is a complemented marker (at most 15), so never 0, and no
 /// key between the two is outside the band.
-pub fn desc_compound_leading_band(first: &KeySeg<'_>, total: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+pub fn desc_compound_leading_band(first: &KeySeg<'_>, total: usize, unique: bool) -> Option<(Vec<u8>, Vec<u8>)> {
     if total < 2 || total > 16 {
         return None;
     }
-    let temp = compress_seg(first.itype, first.value, first.scale, first.charset, true)?;
+    let temp = compress_seg(first.itype, first.value, first.scale, first.charset, true, unique)?;
     let mut out = Vec::new();
     let mut stuff = 0usize;
     for &b in &temp {
@@ -1683,6 +1761,22 @@ pub fn index_segments(
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_empty_text_under_an_icu_collation_is_keyed_as_nothing() {
+        // measured on 2182: ascending 00, descending ~01, whatever the rule
+        let itype = |tt: u16| (0x7FFF + 64) + tt;
+        for tt in [0x0204, 0x0304, 0x0404] {
+            for unique in [false, true] {
+                for text in ["", "   "] {
+                    let v = Value::Text(text.into());
+                    let seg = [KeySeg { itype: itype(tt), value: &v, scale: 0, charset: 4 }];
+                    assert_eq!(build_index_key(&seg, false, unique).unwrap().0, [0]);
+                    assert_eq!(build_index_key(&seg, true, unique).unwrap().0, [0xFE]);
+                }
+            }
+        }
+    }
+
     /// [desc_compound_leading_band] admits EXACTLY the keys whose leading
     /// segment is the value: every (a, b) over integers, NULLs and texts -
     /// a leading 0/1 byte escaped, a value whose groups end exactly, two
@@ -1708,7 +1802,7 @@ mod tests {
                         let segs: Vec<KeySeg<'_>> = (0..total)
                             .map(|k| KeySeg { itype, value: if k == 0 { a } else { b }, scale: 0, charset: 0 })
                             .collect();
-                        let (k, _) = build_index_key(&segs, true).unwrap();
+                        let (k, _) = build_index_key(&segs, true, false).unwrap();
                         keys.push((k, i));
                     }
                 }
@@ -1718,7 +1812,7 @@ mod tests {
                         continue;
                     }
                     let seg = KeySeg { itype, value: v, scale: 0, charset: 0 };
-                    let (lo, hi) = desc_compound_leading_band(&seg, total).unwrap();
+                    let (lo, hi) = desc_compound_leading_band(&seg, total, false).unwrap();
                     for (k, owner) in &keys {
                         let inside = key_cmp_desc(k, &lo) == std::cmp::Ordering::Greater
                             && key_cmp_desc(k, &hi) != std::cmp::Ordering::Greater;
@@ -1886,6 +1980,7 @@ mod tests {
         let (k, n) = build_index_key(
             &[seg(IDX_STRING, &ab, 0), seg(IDX_NUMERIC, &one, 0)],
             false,
+            false,
         )
         .unwrap();
         assert_eq!(k, vec![2, b'A', b'B', 0, 0, 1, 0xBF, 0xF0]);
@@ -1893,6 +1988,7 @@ mod tests {
         // a segment longer than STUFF_COUNT repeats its marker per group
         let (k, _) = build_index_key(
             &[seg(IDX_STRING, &abcde, 0), seg(IDX_NUMERIC, &one, 0)],
+            false,
             false,
         )
         .unwrap();
@@ -1907,6 +2003,7 @@ mod tests {
         let (k, n) = build_index_key(
             &[seg(IDX_STRING, &Value::Null, 0), seg(IDX_NUMERIC, &one, 0)],
             false,
+            false,
         )
         .unwrap();
         assert_eq!(k, vec![1, 0xBF, 0xF0]);
@@ -1915,12 +2012,13 @@ mod tests {
         let (k, n) = build_index_key(
             &[seg(IDX_STRING, &Value::Null, 0), seg(IDX_NUMERIC, &Value::Null, 0)],
             false,
+            false,
         )
         .unwrap();
         assert_eq!(k, Vec::<u8>::new());
         assert!(n);
         // single segment: no stuffing at all
-        let (k, _) = build_index_key(&[seg(IDX_STRING, &ab, 0)], false).unwrap();
+        let (k, _) = build_index_key(&[seg(IDX_STRING, &ab, 0)], false, false).unwrap();
         assert_eq!(k, b"AB".to_vec());
     }
 
@@ -1929,10 +2027,10 @@ mod tests {
         let seg = |itype, value, scale| KeySeg { itype, value, scale, charset: 0 };
         let ab = Value::Text("AB".into());
         // single descending segment = complemented ascending bytes
-        let (k, _) = build_index_key(&[seg(IDX_STRING, &ab, 0)], true).unwrap();
+        let (k, _) = build_index_key(&[seg(IDX_STRING, &ab, 0)], true, false).unwrap();
         assert_eq!(k, vec![!b'A', !b'B']);
         // descending NULL is one pre-complement 0x00 byte -> 0xFF
-        let (k, n) = build_index_key(&[seg(IDX_STRING, &Value::Null, 0)], true).unwrap();
+        let (k, n) = build_index_key(&[seg(IDX_STRING, &Value::Null, 0)], true, false).unwrap();
         assert_eq!(k, vec![0xFF]);
         assert!(n);
         // a value whose pre-complement image starts with 0x00/0x01 gets
@@ -1941,7 +2039,7 @@ mod tests {
         let neg = Value::Double(-1.7e308);
         let asc = index_key(IDX_NUMERIC, &neg, 0, 0).unwrap();
         assert_eq!(asc[0], 0x00);
-        let (k, _) = build_index_key(&[seg(IDX_NUMERIC, &neg, 0)], true).unwrap();
+        let (k, _) = build_index_key(&[seg(IDX_NUMERIC, &neg, 0)], true, false).unwrap();
         assert_eq!(k[0], !0x01u8); // the guard byte, complemented
         assert_eq!(k[1..], asc.iter().map(|b| !b).collect::<Vec<u8>>()[..]);
         // compound descending: markers and pad complement too
@@ -1949,6 +2047,7 @@ mod tests {
         let (k, _) = build_index_key(
             &[seg(IDX_STRING, &ab, 0), seg(IDX_NUMERIC, &one, 0)],
             true,
+            false,
         )
         .unwrap();
         assert_eq!(

@@ -514,17 +514,7 @@ mod case_tests {
 // DEDUPLICATING - and both are the same sort key, cut at a different
 // level.
 
-/// How deep a collation looks before it calls two strings equal.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Strength {
-    /// Base letters only: `a` = `A` = `á` = `Á` (UNICODE_CI_AI).
-    Primary,
-    /// Accents count, case does not: `a` = `A`, `a` < `á` (UNICODE_CI).
-    Secondary,
-    /// Case counts too: `a` < `A` < `á` < `Á` (UNICODE, and the order
-    /// every one of the three SORTS by).
-    Tertiary,
-}
+pub use crate::icucoll::Strength;
 
 /// The strength of a named ICU collation, or `None` when this server
 /// has no table for it.
@@ -573,25 +563,11 @@ pub fn icu_strength_of_ttype(ttype: u16) -> Option<Strength> {
         2 => Some(Strength::Tertiary),
         3 => Some(Strength::Secondary),
         4 => Some(Strength::Primary),
-        _ => None,
+        0 | 1 => None,
+        _ => USER.with(|u| {
+            u.borrow().iter().find(|c| c.ttype == ttype & !SORT_FORM).map(|c| if ttype & SORT_FORM != 0 { c.sort } else { c.rule })
+        }),
     }
-}
-
-fn collator(strength: Strength) -> &'static icu_collator::CollatorBorrowed<'static> {
-    use icu_collator::{options::CollatorOptions, options::Strength as IcuStrength, CollatorBorrowed};
-    use std::sync::OnceLock;
-    static SLOTS: [OnceLock<CollatorBorrowed<'static>>; 3] =
-        [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-    let (slot, s) = match strength {
-        Strength::Primary => (0usize, IcuStrength::Primary),
-        Strength::Secondary => (1, IcuStrength::Secondary),
-        Strength::Tertiary => (2, IcuStrength::Tertiary),
-    };
-    SLOTS[slot].get_or_init(|| {
-        let mut o = CollatorOptions::default();
-        o.strength = Some(s);
-        CollatorBorrowed::try_new(Default::default(), o).expect("compiled ICU collation data")
-    })
 }
 
 /// `INTL_string_to_key` for the ICU family: the UCA sort key, whose
@@ -612,11 +588,63 @@ fn collator(strength: Strength) -> &'static icu_collator::CollatorBorrowed<'stat
 /// text compare in this server does, which would otherwise eat a
 /// trailing `0x20` weight.
 pub fn icu_key(text: &str, strength: Strength) -> Vec<u8> {
-    let trimmed = text.trim_end_matches(' ');
-    let mut out: Vec<u8> = Vec::new();
-    let _ = collator(strength).write_sort_key_to(trimmed, &mut out);
-    out.push(0x00);
-    out
+    strength.key(text)
+}
+
+/// Two strings under an ICU collation - what comparing their [icu_key]s
+/// answers, without building either.
+pub fn icu_cmp(a: &str, b: &str, strength: Strength) -> core::cmp::Ordering {
+    strength.compare(a, b)
+}
+
+/// The ttype a collated column SORTS by: [TTYPE_UTF8_UNICODE] for the three
+/// built-in ICU collations, and a user collation's own full-strength form
+/// (its locale, padding and numeric rule stay) with the high bit set.
+pub fn sort_ttype(ttype: u16) -> u16 {
+    match crate::intl::collation_id(ttype as i16) {
+        2..=4 => TTYPE_UTF8_UNICODE,
+        _ => ttype | SORT_FORM,
+    }
+}
+
+/// Marks a ttype as the full-strength form of a user collation (whose ids
+/// are 126 and down, so the bit is free).
+pub const SORT_FORM: u16 = 0x8000;
+
+thread_local! {
+    /// The attachment's user collations over UTF8 this server can key: the
+    /// ttype and its rule. A connection is a thread, and it sets them from
+    /// the catalog ([set_user_collations]).
+    static USER: std::cell::RefCell<Vec<UserCollation>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A user collation this server can key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserCollation {
+    pub name: String,
+    pub ttype: u16,
+    /// what it compares by, and what it sorts by
+    pub rule: Strength,
+    pub sort: Strength,
+}
+
+pub fn set_user_collations(list: &[UserCollation]) {
+    USER.with(|u| {
+        let mut u = u.borrow_mut();
+        if u.as_slice() != list {
+            *u = list.to_vec();
+        }
+    });
+}
+
+/// A user collation's id in its character set, by name.
+pub fn user_collation_id(charset: u8, name: &str) -> Option<u8> {
+    USER.with(|u| u.borrow().iter().find(|c| crate::intl::charset_id(c.ttype as i16) == charset && c.name == name).map(|c| (c.ttype >> 8) as u8))
+}
+
+/// A user collation's name, by ttype.
+pub fn user_collation_name(ttype: u16) -> Option<String> {
+    USER.with(|u| u.borrow().iter().find(|c| c.ttype == ttype & !SORT_FORM).map(|c| c.name.clone()))
 }
 
 #[cfg(test)]
@@ -773,15 +801,19 @@ const CIAI_SPECIALS: [(char, char); 4] =
 /// and it changes the same way on both sides, so `_` matches one
 /// CANONICAL character - the engine's behaviour too.
 pub fn icu_canonical(text: &str, strength: Strength) -> String {
-    match strength {
-        // no attributes: the canonical form is the string itself
-        Strength::Tertiary => text.to_string(),
-        Strength::Secondary => crate::intl::simple_case(text, true),
-        Strength::Primary => ciai(&crate::intl::simple_case(text, true)),
+    // no attributes: the canonical form is the string itself
+    if !strength.folds() {
+        text.to_string()
+    } else if !strength.ignores_accents() {
+        crate::intl::simple_case(text, true)
+    } else {
+        ciai(&crate::intl::simple_case(text, true))
     }
 }
 
-fn ciai(upper: &str) -> String {
+/// The engine's accent-blind transliteration (`utf8Normalize`): decompose,
+/// drop the nonspacing marks, compose.
+pub fn ciai(upper: &str) -> String {
     use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
     use icu_properties::{props::GeneralCategory, CodePointMapData};
     let nfd = DecomposingNormalizerBorrowed::new_nfd().normalize(upper);

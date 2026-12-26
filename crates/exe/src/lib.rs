@@ -6921,7 +6921,7 @@ impl PlainIndex {
             .iter()
             .map(|&(fid, itype, scale, charset)| btw::KeySeg { itype, value: row.get(fid).unwrap_or(&null), scale, charset })
             .collect();
-        btw::build_index_key(&segs, self.descending).ok_or_else(|| format!("index {}: a value that does not key", self.id))
+        btw::build_index_key(&segs, self.descending, self.unique).ok_or_else(|| format!("index {}: a value that does not key", self.id))
     }
 
     fn insert(&self, file: &mut fire_crab_ods::Image, page_size: usize, rel: u16, key: &[u8], recno: u64) -> Result<(), String> {
@@ -7197,7 +7197,7 @@ fn collated_cmp(a: &str, b: &str, ttype: u16) -> Option<std::cmp::Ordering> {
         return Some(coll::pxw_intl_compare(&bytes(a)?, &bytes(b)?));
     }
     let strength = coll::icu_strength_of_ttype(ttype)?;
-    Some(coll::icu_key(a, strength).cmp(&coll::icu_key(b, strength)))
+    Some(coll::icu_cmp(a, b, strength))
 }
 
 /// Can this stream's rows differ between two openings in one execution?
@@ -10067,7 +10067,7 @@ impl<'a> Exec<'a> {
                 }
                 let desc = flags & btw::IRT_DESCENDING != 0;
                 let seg = btw::KeySeg { itype: segs[0].1, value: &key_value, scale: d.scale, charset: 0 };
-                let Some((key, _)) = btw::build_index_key(&[seg], desc) else { continue };
+                let Some((key, _)) = btw::build_index_key(&[seg], desc, flags & btw::IRT_UNIQUE != 0) else { continue };
                 let Some(hits) = fire_crab_ods::btr::lookup_key(self.file, self.page_size, rel, e.id, &key, desc) else { continue };
                 self.keyed_contexts.insert(context);
                 let w = self.wanted(context, name);
@@ -10206,7 +10206,7 @@ impl<'a> Exec<'a> {
                 }
                 let key = |v: &Value| -> Option<Vec<u8>> {
                     let seg = btw::KeySeg { itype: segs[0].1, value: v, scale: d.scale, charset: 0 };
-                    btw::build_index_key(&[seg], false).map(|(k, _)| k)
+                    btw::build_index_key(&[seg], false, flags & btw::IRT_UNIQUE != 0).map(|(k, _)| k)
                 };
                 let lo_k = match &lo {
                     Some((v, i)) => match key(v) { Some(k) => Some((k, *i)), None => continue },

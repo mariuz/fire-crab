@@ -105,12 +105,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       2026-12-16: step (1) is measured, `qa/oltp-emul.sh`, weekly in `oltp-emul.yml` and on the status page.
       The engine builds all of it; here 359 statements are refused (174 in the DDL script) and the database
       ends with 39 of 57 tables, 5 of 99 views, 28 of 117 procedures, 7 of 32 functions. Ranked (`FC_SRV_TRACE=1`):
-      THE FIRST BLOCKER IS A USER-DEFINED COLLATION AS A COLUMN'S - `create domain dm_name as varchar(80)
-      character set utf8 collate name_coll` is refused (`collation_name_id` knows the four built-in UTF8
-      ones by id; a user collation needs the RDB$COLLATIONS lookup and its base + attributes carried
-      wherever 3 / 4 are tested today), and `create collation .. 'NUMERIC-SORT=1'` (a specific-attributes
-      string). Five domains fall with them, then the tables typed by those, then 229 `create or alter`
-      views / functions / procedures over those tables. After that: `return <boolean expression>` and
+      (The first blocker, a user collation as a column's, answers since 2026-12-27: re-measure.) Then: `return <boolean expression>` and
       `return fn(..)` in a function body, `for with .. select`, `execute statement (..) (..)`.
 - [ ] **P3** System packages, batch API, `ON EXTERNAL`, UDR / plugins, trace, encryption, replication,
       Windows / XNET, external tables.
@@ -214,8 +209,7 @@ tests that met one:
       rule for a message's slot (the engine: `validation error for variable "A"`).
 - [ ] CREATE DOMAIN, what still refuses: (a `DATE '..'` literal in a CHECK's BETWEEN, `char varying` with
       no length, DECFLOAT and INT128 defaults past INT64 all answer since 2026-12-17,
-      `qa/serve-real-unsized.sh`). (COMMENT ON PACKAGE answers since 2026-12-17, `qa/serve-real-catalognotes.sh`.) CREATE COLLATION `FROM EXTERNAL`
-      and with a specific-attributes string (`'NUMERIC-SORT=1'`, 23).
+      `qa/serve-real-unsized.sh`). (COMMENT ON PACKAGE answers since 2026-12-17, `qa/serve-real-catalognotes.sh`.) CREATE COLLATION `FROM EXTERNAL`.
 - [ ] Scalar subselects in a routine: `LIST()` (measured: blr_agg_list, the value, the delimiter - a
       written `','` when omitted). An aggregate over an expression is in.
 - [ ] THE PLAN, what is left (2026-12-16; 308 upstream files expect one - 141 the legacy line, 171 the
@@ -346,8 +340,16 @@ tests that met one:
       half answers since 2026-12-17, the rest since 2026-12-17 through `plan_walks_literal`).
 - [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and
       everything that reads the view after.
-- [ ] `CREATE COLLATION` with attributes (`'NUMERIC-SORT=1'`, `'LOCALE=..'`, 25) and a USER collation in a
-      column's or domain's COLLATE (12): needs the comparison to honour a catalog collation.
+- [ ] STARTING / LIKE 'x%' / SIMILAR TO, IN lists, IS NULL and IS NOT DISTINCT FROM read NO INDEX, on any
+      column (measured 2026-12-27: the engine plans INDEX for each, here NATURAL); a DESCENDING text index
+      serves no range, and a NUMERIC-SORT one no equality.
+- [ ] A CHAR column under a NO PAD collation: the engine's duplicate check counts its blanks in BYTES (cmpRecordKeys
+      reads the raw field), its index keys and comparisons in characters - so a unique (CHAR(6) NO PAD ACCENT
+      INSENSITIVE) holds both 'a' and 'Á' there. Here the second is a duplicate.
+- [ ] SPEED, measured 2026-12-27 (perf): a bulk load into indexed tables is 1.9x the engine's, a third of it
+      `btw::encode_page` / `decode_content` - every index insert decodes and re-encodes its whole leaf; insert the one
+      node in place. A comparison over an ICU collation builds a key per row (1.7x the engine): compare without one.
+- [ ] User collations over the narrow sets (`FROM ES_ES ..`): the catalog only; a column refuses.
 - [ ] `INSERT INTO t SELECT ..` shapes refused (17): WITH / WITH RECURSIVE before the SELECT, a selectable
       procedure source and an unknown table's -204 answer since 2026-12-17 (`qa/serve-real-insertsrc.sh`);
       re-measure what is left. `SELECT 'point' msg, p.* FROM proc` (9) answers since 2026-12-17, and a
@@ -419,7 +421,7 @@ tests that met one:
       frame; a statement that names one through a view's ORDER BY over a join
       of MON$ and RDB$ tables (functional/ltt `object_in_use`).
 - [ ] A BLOB COLUMN'S COLLATION: served since 2026-12-19 (`serve-real-blobcollate`).
-      Refused still: POSITION, SIMILAR TO, EXISTS over two blobs of different collations,
+      Refused still: POSITION, EXISTS over two blobs of different collations,
       a scalar subquery that answers a blob and IN over blobs as select items,
       HAVING on one, a trigger or CHECK comparing one, and COUNT(DISTINCT blob).
 - [ ] COLLATE: only the UTF8 collations are known, so `WIN_CZ` and the other

@@ -365,7 +365,7 @@ both "CONTAINING under each ICU collation" \
 # be a guess about what that table says.
 refuses "CONTAINING under PXW_INTL - its canonical table is not converted" \
   "SELECT ID FROM T WHERE W CONTAINING 'PPL' ORDER BY ID;"
-refuses "SIMILAR TO" "SELECT ID FROM T WHERE CI SIMILAR TO 'A.*' ORDER BY ID;"
+both "SIMILAR TO" "SELECT ID FROM T WHERE CI SIMILAR TO 'A.*' ORDER BY ID;"
 # PROMOTED 2026-09-26 (serve-real-collkey): the surviving spelling IS
 # pinnable - the last row of the engine's sort record order - and these
 # answer the engine's rows now
@@ -378,7 +378,7 @@ refuses "MIN over an EXPRESSION reading a collated column" \
   "SELECT MIN(UPPER(CI)) FROM T;"
 both "a JOIN keyed on it" \
   "SELECT a.ID, b.ID FROM T a JOIN T b ON a.CI = b.CI ORDER BY 1, 2;"
-refuses "an EXPRESSION over one in a COMPARISON" \
+both "an EXPRESSION over one in a COMPARISON" \
   "SELECT ID FROM T WHERE UPPER(CI) = 'APPLE' ORDER BY ID;"
 # TWO COLLATIONS MEET AND THE ENGINE DOES NOT RAISE - it compares under
 # MAX(t1, t2), the numerically larger TTYPE (INTL_compare, intl.cpp:380,

@@ -142,6 +142,10 @@ pub struct IndexInfo {
     /// which is why the engine drives the stream a reader expects to be
     /// the inner one.
     pub unique: bool,
+    /// The segments its walk gives no ORDER of: a unique index's text under
+    /// a NUMERIC-SORT collation (`TEXTTYPE_UNSORTED_UNIQUE`, whose unique key
+    /// is another than its sort key - Retrieval.cpp:573)
+    pub unordered: Vec<String>,
 }
 
 impl IndexInfo {
@@ -168,14 +172,20 @@ impl IndexInfo {
             })
             .count();
         skip > 0
+            && self.orders(order)
             && order.len() + skip <= self.columns.len()
             && order.iter().enumerate().all(|(i, (c, desc))| {
                 self.columns[skip + i].eq_ignore_ascii_case(c) && *desc == self.descending
             })
     }
 
+    fn orders(&self, order: &[(String, bool)]) -> bool {
+        !order.iter().any(|(o, _)| self.unordered.iter().any(|u| u.eq_ignore_ascii_case(o)))
+    }
+
     pub fn navigates(&self, order: &[(String, bool)]) -> bool {
         order.len() <= self.columns.len()
+            && self.orders(order)
             && order.iter().enumerate().all(|(i, (c, desc))| {
                 self.columns[i].eq_ignore_ascii_case(c) && *desc == self.descending
             })
@@ -485,12 +495,34 @@ fn indexes_of_read(
                     columns: segs,
                     descending,
                     unique,
+                    unordered: Vec::new(),
                 });
             }
         }
     }
     out.sort_by_key(|i| i.id);
+    if out.iter().any(|i| i.unique) {
+        let numeric = numeric_sort_columns(file, page_size, table);
+        for i in out.iter_mut().filter(|i| i.unique) {
+            i.unordered = i.columns.iter().filter(|c| numeric.contains(c)).cloned().collect();
+        }
+    }
     Ok(out)
+}
+
+/// The columns of a table under a NUMERIC-SORT collation.
+fn numeric_sort_columns(file: &fire_crab_ods::Image, page_size: usize, table: &str) -> Vec<String> {
+    use fire_crab_ods::{coll, format::dtype};
+    let Some(rel) = resolve_relation(file, page_size, table) else { return Vec::new() };
+    let formats = fire_crab_ods::format::relation_formats(file, page_size, rel);
+    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return Vec::new() };
+    let numeric = |fid: u16| {
+        descs.get(fid as usize).is_some_and(|d| {
+            matches!(d.dtype, dtype::TEXT | dtype::VARYING)
+                && coll::icu_strength_of_ttype(d.sub_type as u16).is_some_and(|s| s.numeric())
+        })
+    };
+    relation_columns(file, page_size, table).into_iter().filter(|c| numeric(c.field_id)).map(|c| c.name).collect()
 }
 
 /// An index's segment columns, in key order (RDB$INDEX_SEGMENTS).

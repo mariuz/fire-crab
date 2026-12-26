@@ -194,6 +194,40 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-27 — a database's own collations in columns, keys and indexes (`ods`, `burp`, `opt`, `wire`)
+
+- **A collation made by CREATE COLLATION is used**: in a column's and a
+  domain's COLLATE, in comparisons, ORDER BY, GROUP BY, DISTINCT, joins,
+  LIKE / STARTING / CONTAINING / SIMILAR TO, POSITION, REPLACE, and in a
+  CAST. The keys are ICU 74.2's own, made without ICU from its tables
+  (`crates/ods/icu74`, read by icu4x): CASE and ACCENT INSENSITIVE, NO PAD,
+  NUMERIC-SORT, LOCALE, DISABLE-COMPRESSIONS. A collation of another ICU
+  version refuses.
+- **Indexes over every UTF8 ICU collation**, the built-in three included
+  (they refused). A unique index is keyed by the collation's equality, any
+  other by its sort key, as the engine keys them: `gfix -v -full` finds
+  nothing in the indexes written here, and each server answers from the
+  other's file. An equality or a range on such a column reads the index
+  (a NUMERIC-SORT one still scans), an ORDER BY walks it.
+- **FOREIGN KEYs over text look the parent up in its index**, plain text
+  included: each child row had read the whole parent table.
+  1,000 lookups by a collated key over 30,000 rows: 45.7 s to 0.8 s (the
+  engine 0.84 s).
+- **A backup carries the database's collations.** gbak's record 35 was not
+  written: the restored database had lost them, silently.
+- `DROP COLLATION` of one a column, a parameter or a domain uses is refused
+  in the engine's words (it was dropped). An index whose key could pass a
+  quarter of the page is refused too, with the engine's two messages; there
+  was no such check.
+- `CREATE DOMAIN .. NOT NULL CHECK (..) COLLATE x` kept the collation and
+  LOST THE NOT NULL. COLLATE is read where the grammar puts it, after the
+  DEFAULT and the constraints, in a table's columns too (it refused).
+- `[[:UPPER:]]` and the other classes of SIMILAR TO are ASCII's under every
+  character set, as RE2's are.
+- Gate `serve-real-usercoll`: 15 collations, 1,500 statements over twin
+  databases, each file read by the other server, gfix, and a backup and
+  restore by either.
+
 ## 2026-12-26 — CREATE COLLATION takes a specific-attributes string (`ods`, `wire`)
 
 - `CREATE COLLATION .. FROM UNICODE CASE INSENSITIVE 'LOCALE=en_US'`
@@ -212,8 +246,6 @@ The upstream suite: 1271 of 2893.
   has no ICU to ask. The list is ICU's own (`uloc_getAvailable`).
 - An unwritten clause now takes the base's attribute: `FROM ES_ES_CI_AI`
   stores 7, `.. NO PAD` 6 (it was PAD alone).
-- A column under a user collation still refuses at CREATE TABLE: the
-  catalog is faithful, the ordering is the next step.
 
 ## v0.5.75 — 2026-12-26
 

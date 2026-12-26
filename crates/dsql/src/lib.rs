@@ -831,6 +831,16 @@ const CHARSET_BPC: &[(u16, u16)] = &[
     (69, 4),
 ];
 
+thread_local! {
+    /// The attachment's user collations over UTF8: name and text type
+    static USER_COLLATIONS: std::cell::RefCell<Vec<(String, u16)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The user collations of the database the next statements are for.
+pub fn set_user_collations(list: Vec<(String, u16)>) {
+    USER_COLLATIONS.with(|u| *u.borrow_mut() = list);
+}
+
 /// An explicit set's (id, bytes per character), or None for a name the
 /// engine does not carry.
 /// A collation's id within its character set: UTF8's five (measured on
@@ -845,7 +855,7 @@ fn collation_id(cs: u16, name: &str) -> Option<u16> {
             "UNICODE" => 2,
             "UNICODE_CI" => 3,
             "UNICODE_CI_AI" => 4,
-            _ => return None,
+            _ => return USER_COLLATIONS.with(|u| u.borrow().iter().find(|(n, _)| n == name).map(|(_, t)| t >> 8)),
         };
         return Some(id);
     }

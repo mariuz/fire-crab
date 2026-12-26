@@ -715,7 +715,7 @@ fn maintain_indexes(
                 charset: 0,
             })
             .collect();
-        let (key, all_null) = btw::build_index_key(&key_segs, iflags & btw::IRT_DESCENDING != 0)
+        let (key, all_null) = btw::build_index_key(&key_segs, iflags & btw::IRT_DESCENDING != 0, iflags & btw::IRT_UNIQUE != 0)
             .ok_or("unsupported system index key")?;
         // A CONFLICTING ENTRY COUNTS ONLY IF ITS RECORD STILL BUILDS
         // THAT KEY. Entries outlive the versions that wrote them, so a
@@ -740,7 +740,7 @@ fn maintain_indexes(
                     charset: 0,
                 })
                 .collect();
-            match btw::build_index_key(&other_segs, iflags & btw::IRT_DESCENDING != 0) {
+            match btw::build_index_key(&other_segs, iflags & btw::IRT_DESCENDING != 0, iflags & btw::IRT_UNIQUE != 0) {
                 Some((other_key, _)) => other_key == key,
                 None => true,
             }
@@ -8131,7 +8131,7 @@ pub fn set_index_statistics(
     if rel < 128 {
         return Err("system relations are read-only".into());
     }
-    let (_, _unique, descending) = index_row_state(file, page_size, &want)?;
+    let (_, unique, descending) = index_row_state(file, page_size, &want)?;
     let slot = index_id_of(file, page_size, &want)?.saturating_sub(1);
     let columns = relation_columns(file, page_size, &table);
     let formats = crate::relation_formats(file, page_size, rel);
@@ -8153,7 +8153,7 @@ pub fn set_index_statistics(
     if segs.is_empty() {
         return Err(format!("index {} has no segments", want));
     }
-    let sel = index_selectivity(file, page_size, rel, &segs, descending)?;
+    let sel = index_selectivity(file, page_size, rel, &segs, descending, unique)?;
     write_index_statistics(file, page_size, rel, slot, &want, &sel, true)?;
     advance_oldest_transactions(file, page_size)
 }
@@ -8276,7 +8276,7 @@ pub fn alter_index_active(
             ("RDB$INDEX_ID", SysVal::I(slot as i64 + 1)),
         ],
     )?;
-    let sel = index_selectivity(file, page_size, rel, &segs, descending)?;
+    let sel = index_selectivity(file, page_size, rel, &segs, descending, unique)?;
     write_index_statistics(file, page_size, rel, slot, &want, &sel, true)?;
     advance_oldest_transactions(file, page_size)
 }
@@ -10062,7 +10062,12 @@ fn index_itype(d: &Descriptor) -> Option<u16> {
         // the engine's PRIMARY KEY refuses 'abc' beside 'AbC' (23000)
         // and an FK child 'KEY' finds its parent 'Key'; the byte index
         // here stored both and refused the child. Refused, not guessed.
-        dtype::TEXT | dtype::VARYING if crate::intl::collation_id(d.sub_type) != 0 => return None,
+        // ...but for the ICU collations, whose keys are ICU's here too.
+        dtype::TEXT | dtype::VARYING if crate::intl::collation_id(d.sub_type) != 0 => {
+            let itype = btw::IDX_OFFSET_INTL.checked_add(u16::try_from(d.sub_type).ok()?)?;
+            btw::intl_icu_ttype(itype)?;
+            itype
+        }
         // the TEXT key type is the column's SET (DFW_assign_index_type,
         // measured on 2196 off the engine's own index roots): UTF8 - the
         // metadata set - is idx_metadata (4), a tabled single-byte set at
@@ -10351,7 +10356,7 @@ fn create_index_impl(
     backfill_index_inner(file, page_size, rel, slot, &segs, descs, unique, descending, primary, &mut *filter)?;
     // the selectivity the engine computes at build time and keeps in
     // three places
-    let sel = index_selectivity_filtered(file, page_size, rel, &segs, descending, filter)?;
+    let sel = index_selectivity_filtered(file, page_size, rel, &segs, descending, unique, filter)?;
     write_index_statistics(file, page_size, rel, slot, index_name, &sel, true)
 }
 
@@ -10440,7 +10445,7 @@ pub fn create_expression_index(
             let recno = seq * recs + line as u64;
             let v = eval(&values)?;
             let key_segs = [btw::KeySeg { itype: key_itype, value: &v, scale: 0, charset: 0 }];
-            let (key, all_null) = btw::build_index_key(&key_segs, descending)
+            let (key, all_null) = btw::build_index_key(&key_segs, descending, unique)
                 .ok_or("unsupported value for an expression index key")?;
             btw::insert_index_entry(
                 file,
@@ -10474,6 +10479,30 @@ pub(crate) fn allocate_index_slot(
     segs: &[(u16, u16, i8)],
     iflags: u16,
 ) -> Result<usize, String> {
+    let key_length = {
+        let formats = crate::format::relation_formats(file, page_size, rel);
+        let descs = formats.iter().max_by_key(|(n, _)| *n).map(|(_, d)| d.as_slice()).unwrap_or(&[]);
+        let lens: Vec<(u16, u16)> = segs
+            .iter()
+            .map(|(field, itype, _)| {
+                let len = descs.get(*field as usize).map_or(8, |d| {
+                    if d.dtype == 3 { d.length.saturating_sub(2) } else { d.length } // dtype_varying
+                });
+                (*itype, len)
+            })
+            .collect();
+        crate::btr::build_key_length(&lens, iflags & btw::IRT_DESCENDING != 0)
+    };
+    // THE LONGEST KEY IS A QUARTER OF A PAGE (idx.cpp:1187), and none is
+    // longer than MAX_KEY (DdlNodes.epp:13862, asked first)
+    if iflags & btw::IRT_EXPRESSION == 0 {
+        if u32::from(key_length) > crate::btr::MAX_KEY {
+            return Err("key size too big".into());
+        }
+        if key_length as usize >= page_size / 4 {
+            return Err("key size exceeds implementation restriction".into());
+        }
+    }
     let irt_page = file
         .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
         .ok_or("relation has no index root page")? as u32;
@@ -10514,20 +10543,7 @@ pub(crate) fn allocate_index_slot(
         .fill(0);
     // the jump interval the engine's build would pick for this key
     // (format_first_leaf): from the segments' types and field lengths
-    let interval = {
-        let formats = crate::format::relation_formats(file, page_size, rel);
-        let descs = formats.iter().max_by_key(|(n, _)| *n).map(|(_, d)| d.as_slice()).unwrap_or(&[]);
-        let lens: Vec<(u16, u16)> = segs
-            .iter()
-            .map(|(field, itype, _)| {
-                let len = descs.get(*field as usize).map_or(8, |d| {
-                    if d.dtype == 3 { d.length.saturating_sub(2) } else { d.length } // dtype_varying
-                });
-                (*itype, len)
-            })
-            .collect();
-        crate::btr::jump_interval(crate::btr::build_key_length(&lens, iflags & btw::IRT_DESCENDING != 0))
-    };
+    let interval = crate::btr::jump_interval(key_length);
     btw::write_empty_root(file, page_size, root_page, rel, slot as u8, interval)?;
 
     // the index-root entry, its segment descriptors and the count are all
@@ -10641,7 +10657,7 @@ fn backfill_index_inner(
                         .map_or(0, |d| crate::intl::charset_id(d.sub_type)),
                 })
                 .collect();
-            let (key, all_null) = btw::build_index_key(&key_segs, descending)
+            let (key, all_null) = btw::build_index_key(&key_segs, descending, unique)
                 .ok_or("unsupported value for an index key")?;
             keyed.push((key, recno, all_null));
         }
@@ -11797,7 +11813,7 @@ pub fn create_index_storage(
     )?;
 
     backfill_index(file, page_size, rel, slot, &segs, descs, unique, descending, primary)?;
-    let sel = index_selectivity(file, page_size, rel, &segs, descending)?;
+    let sel = index_selectivity(file, page_size, rel, &segs, descending, unique)?;
     write_index_statistics(file, page_size, rel, slot, index_name, &sel, true)
 }
 
@@ -12146,8 +12162,9 @@ fn index_selectivity(
     rel: u16,
     segs: &[(u16, u16, i8)],
     descending: bool,
+    unique: bool,
 ) -> Result<Vec<f32>, String> {
-    index_selectivity_filtered(file, page_size, rel, segs, descending, &mut |_| Ok(true))
+    index_selectivity_filtered(file, page_size, rel, segs, descending, unique, &mut |_| Ok(true))
 }
 
 fn index_selectivity_filtered(
@@ -12156,6 +12173,7 @@ fn index_selectivity_filtered(
     rel: u16,
     segs: &[(u16, u16, i8)],
     descending: bool,
+    unique: bool,
     filter: &mut dyn FnMut(&[Value]) -> Result<bool, String>,
 ) -> Result<Vec<f32>, String> {
     let formats = crate::relation_formats(file, page_size, rel);
@@ -12191,7 +12209,7 @@ fn index_selectivity_filtered(
                             .map_or(0, |d| crate::intl::charset_id(d.sub_type)),
                     })
                     .collect();
-                let (key, _) = btw::build_index_key(&key_segs, descending)
+                let (key, _) = btw::build_index_key(&key_segs, descending, unique)
                     .ok_or("unsupported value for an index key")?;
                 distinct[prefix].insert(key);
             }
@@ -14022,6 +14040,42 @@ fn procedure_param_name(file: &crate::Image, page_size: usize, proc: &str, ptype
             if let Some(Value::Text(t)) = v.get(n_f) {
                 out = Some(t.trim_end().to_string());
             }
+        }
+    });
+    out
+}
+
+/// The user collations over UTF8 this server can key ([crate::icucoll]),
+/// from RDB$COLLATIONS.
+pub fn user_collations(file: &crate::Image, page_size: usize) -> Vec<crate::coll::UserCollation> {
+    let mut out = Vec::new();
+    let Some(rel) = crate::resolve_relation(file, page_size, "RDB$COLLATIONS") else { return out };
+    let Some(formats) = system_relation_formats(file, page_size, "RDB$COLLATIONS") else { return out };
+    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return out };
+    let cols = relation_columns(file, page_size, "RDB$COLLATIONS");
+    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+    let (Some(n_f), Some(cs_f), Some(id_f), Some(at_f), Some(sp_f)) = (
+        fid("RDB$COLLATION_NAME"),
+        fid("RDB$CHARACTER_SET_ID"),
+        fid("RDB$COLLATION_ID"),
+        fid("RDB$COLLATION_ATTRIBUTES"),
+        fid("RDB$SPECIFIC_ATTRIBUTES"),
+    ) else {
+        return out;
+    };
+    walk_rows(file, page_size, rel, descs, |v| {
+        let (Some(Value::Text(name)), Some(Value::Int(id)), Some(Value::Int(attributes)), Some(Value::Blob(r, n))) =
+            (v.get(n_f), v.get(id_f), v.get(at_f), v.get(sp_f))
+        else {
+            return;
+        };
+        if !int_eq(v.get(cs_f), i64::from(crate::intl::CS_UTF8)) || !(5..=126).contains(id) {
+            return;
+        }
+        let specific = crate::format::read_blob_content(file, page_size, *r, *n).and_then(|b| String::from_utf8(b).ok());
+        if let Some((rule, sort)) = crate::icucoll::user_rules(*attributes, specific.as_deref()) {
+            let ttype = (*id as u16) << 8 | u16::from(crate::intl::CS_UTF8);
+            out.push(crate::coll::UserCollation { name: name.trim_end().to_string(), ttype, rule, sort });
         }
     });
     out
@@ -16386,8 +16440,7 @@ fn next_collation_id(file: &crate::Image, page_size: usize, charset_id: i64) -> 
 /// `CREATE COLLATION <name> FOR <charset> FROM <base> [attrs]`: the
 /// RDB$COLLATIONS row. The SPECIFIC_ATTRIBUTES blob is copied from the base
 /// collation (the ICU version); the id counts down from 126 per charset.
-/// This server keys BINARY, so a CASE/ACCENT INSENSITIVE collation orders as
-/// its base does - the catalog is faithful, the ordering is a boundary.
+/// What it orders by is [crate::coll]'s to say ([user_collations]).
 #[allow(clippy::too_many_arguments)]
 pub fn create_collation(
     file: &mut crate::Image,
@@ -16427,9 +16480,26 @@ pub fn create_collation(
         None => base_spec,
     };
     let cid = next_collation_id(file, page_size, charset_id);
+    store_collation(file, page_size, name, charset_id, cid, attr, Some(base), base_spec.as_deref())?;
+    advance_oldest_transactions(file, page_size)
+}
+
+/// The RDB$COLLATIONS row of a user collation - a statement's, or one a
+/// restore carries over with the id it had.
+#[allow(clippy::too_many_arguments)]
+pub fn store_collation(
+    file: &mut crate::Image,
+    page_size: usize,
+    name: &str,
+    charset_id: i64,
+    cid: i64,
+    attr: i64,
+    base: Option<&str>,
+    specific: Option<&[u8]>,
+) -> Result<(), String> {
     let rel = crate::resolve_relation(file, page_size, "RDB$COLLATIONS").ok_or("no RDB$COLLATIONS")?;
-    let spec_id = match &base_spec {
-        Some(bytes) => Some(blob_id_bytes(rel, dml::insert_blob_cs(file, page_size, rel, &[bytes.clone()], 1, 4)?)),
+    let spec_id = match specific {
+        Some(bytes) => Some(blob_id_bytes(rel, dml::insert_blob_cs(file, page_size, rel, &[bytes.to_vec()], 1, 4)?)),
         None => None,
     };
     let mut vals: Vec<(&str, SysVal<'_>)> = vec![
@@ -16438,15 +16508,65 @@ pub fn create_collation(
         ("RDB$CHARACTER_SET_ID", SysVal::I(charset_id)),
         ("RDB$COLLATION_ATTRIBUTES", SysVal::I(attr)),
         ("RDB$SYSTEM_FLAG", SysVal::I(0)),
-        ("RDB$BASE_COLLATION_NAME", SysVal::S(base)),
         ("RDB$OWNER_NAME", SysVal::S(effective_user())),
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
     ];
+    if let Some(base) = base {
+        vals.push(("RDB$BASE_COLLATION_NAME", SysVal::S(base)));
+    }
     if let Some(id) = &spec_id {
         vals.push(("RDB$SPECIFIC_ATTRIBUTES", SysVal::B(*id)));
     }
-    sys_insert(file, page_size, "RDB$COLLATIONS", rel, &vals)?;
-    advance_oldest_transactions(file, page_size)
+    sys_insert(file, page_size, "RDB$COLLATIONS", rel, &vals)
+}
+
+/// What still uses a collation, as the engine's DROP looks for it
+/// (DropCollationNode, DdlNodes.epp): a column that names it, a procedure's
+/// or a function's parameter, then a domain - the unnamed ones of a view's
+/// column and of a parameter's type too. `kind\tobject\tpart`, the text
+/// the refusal is made from.
+fn collation_user(file: &crate::Image, page_size: usize, name: &str) -> Result<Option<String>, String> {
+    let rows = |table: &str, cols: &[&str]| -> Result<Vec<Vec<Value>>, String> {
+        let rel = crate::resolve_relation(file, page_size, table).ok_or_else(|| format!("no {table}"))?;
+        let fmts = system_relation_formats(file, page_size, table).ok_or("no format")?;
+        let (_, descs) = fmts.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
+        let fids = cols.iter().map(|c| sys_fid(file, page_size, table, c)).collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        walk_rows(file, page_size, rel, descs, |v| {
+            out.push(fids.iter().map(|f| v.get(*f).cloned().unwrap_or(Value::Null)).collect());
+        });
+        Ok(out)
+    };
+    let text = |v: &Value| match v {
+        Value::Text(t) => t.trim_end().to_string(),
+        _ => String::new(),
+    };
+    let int = |v: &Value| match v {
+        Value::Int(n) => Some(*n),
+        _ => None,
+    };
+    let colls = rows("RDB$COLLATIONS", &["RDB$COLLATION_NAME", "RDB$COLLATION_ID", "RDB$CHARACTER_SET_ID"])?;
+    let Some((id, cs)) = colls.iter().find(|r| text(&r[0]) == name).map(|r| (int(&r[1]), int(&r[2]))) else {
+        return Ok(None);
+    };
+    let fields = rows("RDB$FIELDS", &["RDB$FIELD_NAME", "RDB$CHARACTER_SET_ID", "RDB$COLLATION_ID"])?;
+    let of_set: std::collections::HashSet<String> =
+        fields.iter().filter(|r| int(&r[1]) == cs).map(|r| text(&r[0])).collect();
+    for (kind, table, object, part) in [
+        ("table", "RDB$RELATION_FIELDS", "RDB$RELATION_NAME", "RDB$FIELD_NAME"),
+        ("procedure", "RDB$PROCEDURE_PARAMETERS", "RDB$PROCEDURE_NAME", "RDB$PARAMETER_NAME"),
+        ("function", "RDB$FUNCTION_ARGUMENTS", "RDB$FUNCTION_NAME", "RDB$ARGUMENT_NAME"),
+    ] {
+        for r in rows(table, &["RDB$COLLATION_ID", "RDB$FIELD_SOURCE", object, part])? {
+            if int(&r[0]) == id && id.is_some() && of_set.contains(&text(&r[1])) {
+                return Ok(Some(format!("collation used\t{kind}\t{}\t{}", text(&r[2]), text(&r[3]))));
+            }
+        }
+    }
+    Ok(fields
+        .iter()
+        .find(|r| int(&r[1]) == cs && int(&r[2]) == id && id.is_some())
+        .map(|r| format!("collation used\tdomain\t{}", text(&r[0]))))
 }
 
 /// `DROP COLLATION` - remove the RDB$COLLATIONS row (a user collation).
@@ -16471,6 +16591,9 @@ pub fn drop_collation(file: &mut crate::Image, page_size: usize, name: &str) -> 
     }
     if system {
         return Err(format!("Cannot delete system collation {}", name));
+    }
+    if let Some(used) = collation_user(file, page_size, name)? {
+        return Err(used);
     }
     let want = name.to_string();
     delete_catalog_rows(file, page_size, "RDB$COLLATIONS", move |v| text_eq(v.get(nf), &want))?;

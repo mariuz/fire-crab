@@ -55,6 +55,7 @@ mod rec {
     pub const FUNCTION: u8 = 15;
     pub const FUNCTION_ARG: u8 = 16;
     pub const FUNCTION_END: u8 = 17;
+    pub const COLLATION: u8 = 35;
     pub const SQL_ROLES: u8 = 36;
     pub const MAPPING: u8 = 37;
     pub const PUB_TABLE: u8 = 41;
@@ -1023,6 +1024,35 @@ pub fn write_backup_verbose(
     }
     log.push("gbak:writing character sets".into());
     log.push("gbak:writing collations".into());
+    for c in read_collations(image, page_size) {
+        // (write_collations, backup.epp:2518 - the attribute order is its)
+        let mut r = Rec::new(&mut out, rec::COLLATION)
+            .text(13, "PUBLIC")
+            .text(1, &c.name)
+            .int(2, c.id as i32)
+            .int(3, c.charset as i32)
+            .int(4, c.attributes as i32);
+        if let Some(d) =
+            catalog_description(image, page_size, "RDB$COLLATIONS", &[("RDB$COLLATION_NAME", &c.name)])
+        {
+            r = r.blob(7, &d);
+        }
+        if let Some(b) = &c.base {
+            r = r.text(9, b);
+        }
+        if let Some(s) = &c.specific {
+            // (put_source_blob: a segment's NUL is counted and written)
+            r = r.blob(10, &[s.as_slice(), &[0]].concat());
+        }
+        let (class, owner) = table_class_owner(image, page_size, "RDB$COLLATIONS", "RDB$COLLATION_NAME", &c.name);
+        if let Some(c) = class {
+            r = r.text(11, &c);
+        }
+        if let Some(o) = owner {
+            r = r.text(12, &o);
+        }
+        r.end();
+    }
     log.push("gbak:writing tables".into());
     // ONE PASS IN CATALOG ORDER, views in place: gbak's write_relations
     // walks RDB$RELATIONS and writes a view where it finds it, so a
@@ -3448,6 +3478,48 @@ fn read_roles(
     Ok(out)
 }
 
+/// A user collation - one RDB$COLLATIONS row, as the stream carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RCollation {
+    pub name: String,
+    pub id: i64,
+    pub charset: i64,
+    pub attributes: i64,
+    pub base: Option<String>,
+    /// RDB$SPECIFIC_ATTRIBUTES, a text blob
+    pub specific: Option<Vec<u8>>,
+}
+
+fn read_collations(image: &fire_crab_ods::Image, page_size: usize) -> Vec<RCollation> {
+    use fire_crab_ods::format::Value;
+    let Some((cols, rows)) = sys_rows(image, page_size, "RDB$COLLATIONS") else {
+        return Vec::new();
+    };
+    let at = |n: &str| cols.iter().find(|(c, _)| c.eq_ignore_ascii_case(n)).map(|(_, i)| *i);
+    rows.iter()
+        .filter_map(|r| {
+            let int = |n: &str| match at(n).and_then(|i| r.values.get(i)) {
+                Some(Value::Int(v)) => *v,
+                _ => 0,
+            };
+            if int("RDB$SYSTEM_FLAG") == 1 {
+                return None;
+            }
+            Some(RCollation {
+                name: text_opt(r, at("RDB$COLLATION_NAME"))?,
+                id: int("RDB$COLLATION_ID"),
+                charset: int("RDB$CHARACTER_SET_ID"),
+                attributes: int("RDB$COLLATION_ATTRIBUTES"),
+                base: text_opt(r, at("RDB$BASE_COLLATION_NAME")),
+                specific: match at("RDB$SPECIFIC_ATTRIBUTES").and_then(|i| r.values.get(i)) {
+                    Some(Value::Blob(rel, num)) => fire_crab_ods::format::read_blob_content(image, page_size, *rel, *num),
+                    _ => None,
+                },
+            })
+        })
+        .collect()
+}
+
 /// The user EXCEPTIONS: name and message text (RDB$MESSAGE is a
 /// plain VARCHAR - the record's att 2 is an ordinary text attribute,
 /// not a framed blob).
@@ -3847,6 +3919,8 @@ pub struct Restored {
     pub procedures: Vec<RProc>,
     /// the user exceptions: (name, message), file order
     pub exceptions: Vec<(String, String)>,
+    /// the user collations, file order
+    pub collations: Vec<RCollation>,
     /// the carried PSQL functions, file order
     pub functions: Vec<RFunc>,
     /// the user SQL roles: (name, SYSTEM PRIVILEGES block), file order
@@ -4332,6 +4406,7 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
         domain_types: Vec::new(),
         procedures: Vec::new(),
         exceptions: Vec::new(),
+        collations: Vec::new(),
         functions: Vec::new(),
         roles: Vec::new(),
         domain_computed: Vec::new(),
@@ -5045,6 +5120,41 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                     ));
                 }
                 out.triggers.push(tr);
+            }
+            rec::COLLATION => {
+                let (atts, blobs) = read_atts_blob(f, &mut at, &[7, 10])?;
+                let blob = |tag: u8| {
+                    blobs.iter().find(|(t, _)| *t == tag).map(|(_, d)| {
+                        let mut d = d.clone();
+                        if d.last() == Some(&0) {
+                            d.pop();
+                        }
+                        d
+                    })
+                };
+                let name = att(&atts, 1)
+                    .map(|a| a.text())
+                    .ok_or_else(|| Refused("a collation with no name".into()))?;
+                if att(&atts, 8).is_some() {
+                    return Err(Refused(format!("collation {name} is a function's")));
+                }
+                if let Some(d) = blob(7) {
+                    out.descriptions.push((
+                        "collation".into(),
+                        name.clone(),
+                        String::new(),
+                        String::from_utf8_lossy(&d).into_owned(),
+                    ));
+                }
+                let int = |t: u8| att(&atts, t).map_or(0, |a| i64::from(a.int()));
+                out.collations.push(RCollation {
+                    name,
+                    id: int(2),
+                    charset: int(3),
+                    attributes: int(4),
+                    base: att(&atts, 9).map(|a| a.text()),
+                    specific: blob(10),
+                });
             }
             rec::EXCEPTION => {
                 const DESC_TAG: u8 = 4;
