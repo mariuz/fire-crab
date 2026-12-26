@@ -154,6 +154,17 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-26 — every generated outer chain explained (`crates/wire`)
+
+- A hash above an outer river whose inner head has a WHERE gets the
+  engine's explained tree: the head, planned with the WHERE as a query
+  of its own, is found as the innermost leading node of a loop under the
+  hash (`PLAN HASH (.., JOIN (JOIN (<head>, ..`) as well as at the top of
+  the chain.
+- All 300 generated outer chains are planned and explained as the engine
+  plans and explains them (297 explained before), none otherwise.
+- The join-order gate explains all 2167 of its statements (floor 2167).
+
 ## v0.5.72 — 2026-12-26
 
 Outer chains with an inner head, LEFT joins and an inner join after them

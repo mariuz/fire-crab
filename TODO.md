@@ -267,7 +267,7 @@ tests that met one:
       their inner joins ahead of the first LEFT JOIN and no WHERE), outer chains with an inner join after an outer one
       (a LEFT turned inner planned since 2026-12-26; inner joins after an outer prefix, with an inner head too,
       since 2026-12-26 - all 300 generated chains; not yet two free streams each reaching the other, rivers no
-      one class links, the explained tree of a hash over an inner head with a WHERE), with a WHERE on an optional side (one on
+      one class links; all 300 explained since 2026-12-26), with a WHERE on an optional side (one on
       the inner head planned since 2026-12-25, its explained tree since 2026-12-25), the explained tree of one
       whose hash join buffers a nested join (the rest explained since 2026-12-25), FULL
       joins; MERGE;

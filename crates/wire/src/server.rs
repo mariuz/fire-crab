@@ -68476,12 +68476,10 @@ fn join_explained(
             let q = format!("SELECT {} FROM {}{filter}", cols.join(", "), up[..head_end].trim());
             let (line, text) = join_plan_text(dbo, &q)?;
             let inner = line.trim().strip_prefix("PLAN ")?;
-            // the head is the innermost leading node: `PLAN JOIN (JOIN (<head>, ..`
-            let mut lead = chain_line.strip_prefix("PLAN JOIN (")?;
-            while !lead.starts_with(inner) {
-                lead = lead.strip_prefix("JOIN (")?;
-            }
-            if !lead[inner.len()..].starts_with(", ") {
+            // the head is the innermost leading node of a loop: `PLAN JOIN
+            // (JOIN (<head>, ..`, or under a hash above the river `PLAN HASH
+            // (.., JOIN (JOIN (<head>, ..`
+            if !chain_line.contains(&format!("JOIN ({inner}, ")) {
                 return None;
             }
             let mut any = false;
