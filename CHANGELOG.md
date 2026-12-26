@@ -155,12 +155,6 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
-## v0.5.73 — 2026-12-26
-
-Every generated outer chain is planned and explained as the engine plans
-and explains it. The full sweep: 659 gates, 31,380 checks the same as the engine.
-The upstream suite: 1274 of 2893.
-
 ## 2026-12-26 — FULL joins in chains (`crates/opt`, `crates/wire`)
 
 - A FULL join of the first two streams followed by inner joins is an
@@ -204,6 +198,12 @@ The upstream suite: 1274 of 2893.
   none otherwise.
 - The join-order gate checks 8 more statements through the server: 468,
   and all 2175 explained (floor 2175).
+
+## v0.5.73 — 2026-12-26
+
+Every generated outer chain is planned and explained as the engine plans
+and explains it. The full sweep: 659 gates, 31,380 checks the same as the engine.
+The upstream suite: 1274 of 2893.
 
 ## 2026-12-26 — every generated outer chain explained (`crates/wire`)
 
