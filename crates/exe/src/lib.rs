@@ -10070,7 +10070,8 @@ impl<'a> Exec<'a> {
                 let Some((key, _)) = btw::build_index_key(&[seg], desc) else { continue };
                 let Some(hits) = fire_crab_ods::btr::lookup_key(self.file, self.page_size, rel, e.id, &key, desc) else { continue };
                 self.keyed_contexts.insert(context);
-                return Ok(Some(self.fetch_by_recno(rel, &formats, hits.into_iter().map(|(_, n)| n).collect())?));
+                let w = self.wanted(context, name);
+                return Ok(Some(self.fetch_by_recno(rel, &formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?));
             }
         }
         // NO EQUALITY: a RANGE over one column - `<`, `<=`, `>`, `>=` (BETWEEN
@@ -10226,7 +10227,8 @@ impl<'a> Exec<'a> {
                 ) else {
                     continue;
                 };
-                return Ok(Some(self.fetch_by_recno(rel, &formats, hits.into_iter().map(|(_, n)| n).collect())?));
+                let w = self.wanted(context, name);
+                return Ok(Some(self.fetch_by_recno(rel, &formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?));
             }
         }
         Ok(None)
@@ -10240,25 +10242,38 @@ impl<'a> Exec<'a> {
         rel: u16,
         formats: &[(u8, Vec<fire_crab_ods::Descriptor>)],
         mut recnos: Vec<u64>,
+        wanted: Option<&[bool]>,
     ) -> Result<Vec<RowHit>, String> {
         recnos.sort_unstable();
         recnos.dedup();
         let tips = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
-        // a record's page is its pointer page's slot (`dpm::page_of`) - not
-        // a map of every data page of the relation, each decoded, built to
-        // fetch the one row a key lookup found (two fifths of a body's
-        // 20000-lookup loop)
-        let page_of = |recno: u64| fire_crab_ods::dpm::page_of(self.file, self.page_size, rel, recno);
+        let file = self.file;
+        let page_size = self.page_size;
         let newest_defaults = self.newest_defaults(rel);
         let (own, snap) = READ_AS.with(|r| match &*r.borrow() {
             Some((o, s)) => (o.clone(), s.clone()),
             None => (fire_crab_ods::tra::OwnTx::none(), None),
         });
+        // a record's page is its pointer page's slot (`dpm::page_of`) - not
+        // a map of every data page of the relation, each decoded, built to
+        // fetch the one row a key lookup found (two fifths of a body's
+        // 20000-lookup loop). The numbers come SORTED, so a range's hits
+        // run page by page: the page is found and decoded once per run,
+        // not once per hit (a quarter of an index range was finding and
+        // decoding the same page again - perf, 2026-12-26).
+        let per_dp = fire_crab_ods::format::max_recs_per_dp(page_size);
+        let mut cur: Option<(u64, Option<DataPage<'_>>)> = None;
         let mut out = Vec::new();
         for recno in recnos {
-            let Some((page_no, line)) = page_of(recno) else { continue };
-            let Some(dp) = fire_crab_ods::page_at(self.file, self.page_size, page_no).and_then(DataPage::decode) else { continue };
-            let Some(r) = dp.record(line) else { continue };
+            let seq = recno / per_dp;
+            if cur.as_ref().map(|(s, _)| *s) != Some(seq) {
+                let dp = fire_crab_ods::dpm::page_of(file, page_size, rel, recno)
+                    .and_then(|(page_no, _)| fire_crab_ods::page_at(file, page_size, page_no))
+                    .and_then(DataPage::decode);
+                cur = Some((seq, dp));
+            }
+            let Some((_, Some(dp))) = cur.as_ref() else { continue };
+            let Some(r) = dp.record((recno % per_dp) as u16) else { continue };
             // the SCAN's filter exactly (ods::tra::visible_rows_as): a chain
             // head only - NOT `is_primary_record`, which also turns away a
             // DELETE STUB whose back version is the row a savepoint undo
@@ -10269,13 +10284,18 @@ impl<'a> Exec<'a> {
                     continue;
                 }
             }
-            let v = match fire_crab_ods::tra::visible_version_2pc(self.file, self.page_size, &r, &tips, &own, false, snap.as_ref()) {
+            let v = match fire_crab_ods::tra::visible_version_2pc(file, page_size, &r, &tips, &own, false, snap.as_ref()) {
                 Ok(Some(v)) => v,
                 Ok(None) => continue,
                 Err(_) => return Err("a limbo record unconverted".into()),
             };
             fire_crab_ods::relstats::idx(rel, 1);
-            let row = fire_crab_ods::format::present_record(&v.image, v.format, formats, &newest_defaults);
+            // only the fields the request reads, as a scan presents them
+            // ([Exec::wanted]): the others ride as NULL, never looked at
+            let row = match wanted {
+                Some(w) => fire_crab_ods::format::present_record_wanted(&v.image, v.format, formats, &newest_defaults, w),
+                None => fire_crab_ods::format::present_record(&v.image, v.format, formats, &newest_defaults),
+            };
             if row.iter().any(|x| matches!(x, Value::OutOfRange)) {
                 return Err("an out-of-range presentation unconverted".into());
             }

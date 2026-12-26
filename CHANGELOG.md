@@ -193,6 +193,19 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-26 — keyed hits fetched page by page; bench on the monotonic clock (`exe`, `qa`)
+
+- An index lookup's hits come sorted by record number, so a range runs
+  page by page: each data page is now found through its pointer page and
+  decoded once per run of hits, not once per hit, and each record
+  presents only the fields the request reads (as a scan does). 2000
+  `COUNT(*) .. WHERE K BETWEEN` statements: 1.07 to 0.99 ms each.
+- `qa/bench.sh` times on the monotonic clock. The wall clock steps back
+  on this box, and a difference read across a step came out negative
+  (clamped to 0.00) or ten times too large - "an index range 10.6x"
+  was such a figure. Remeasured: an index range 5.4x the engine,
+  correlated EXISTS 3.1x, COUNT(*) over a full scan 0.75x.
+
 ## 2026-12-26 — a bare COUNT(*) counts, 2.8x faster (`exe`)
 
 - `SELECT COUNT(*) FROM T` with no group, filter or limit, over a relation
