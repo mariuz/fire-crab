@@ -270,7 +270,9 @@ tests that met one:
       one class links; all 300 explained since 2026-12-26), with a WHERE on an optional side (one on
       the inner head planned since 2026-12-25, its explained tree since 2026-12-25), the explained tree of one
       whose hash join buffers a nested join (the rest explained since 2026-12-25), FULL
-      joins; MERGE;
+      joins (those a WHERE turns LEFT or INNER, and two-stream ones it leaves FULL, planned since 2026-12-26;
+      not yet a FULL pair as one stream of a costed inner join, a FULL join swapped inside a chain, the
+      explained tree of a FULL join kept or swapped); MERGE;
       DISTINCT, subqueries, unions, INSERT / MERGE, a `?` filter.
 - [ ] THE OPTIMIZER'S DIFFERENCES the plan line shows (each a `differs` cell of the same gate): no index
       for `IS NULL`, an `IN` list, `STARTING WITH` / `LIKE 'x%'`, a column qualified by its alias; never two

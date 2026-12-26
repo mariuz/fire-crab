@@ -66937,143 +66937,25 @@ fn legacy_plan_text(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, S
 /// translation's SORT dropped - an aggregate that does not navigate does
 /// not sort), a GROUP BY its keys' ORDER BY, any other aggregate the
 /// join's own rows. Where opt refuses, no line (as before).
-/// A LEFT JOIN THE ENGINE TURNS INNER (RseNode::pass1Source): while an
-/// RSE is compiled, the booleans of the INNER joins it sits in are on a
-/// stack (`csb_inner_booleans`) - the WHERE, pushed by the statement's
-/// own RSE, and the ON of an inner join compiled as an RSE of its own,
-/// which is one whose parent is NOT an inner join (one under an inner
-/// parent is folded into it, its children compiled first and its ON
-/// never pushed). A LEFT join one of those booleans can reject NULLs
-/// on - `ignoreNulls` of its optional stream: a comparison naming it, an
-/// AND either side of which does - becomes INNER, and is then itself
-/// folded or compiled as above. The FROM is a left-deep chain; walked
-/// from the top as the engine does. `Some(None)` when nothing turns,
-/// `None` when a boolean naming an optional stream is one this does not
-/// read (an OR, IS [NOT] DISTINCT, a function).
+/// AN OUTER JOIN THE ENGINE TURNS (RseNode::pass1Source): a FULL join
+/// LEFT or (sides swapped) LEFT, a LEFT join INNER, where a boolean above
+/// it - the WHERE, or the ON of an inner join compiled as an RSE of its
+/// own - rejects the NULLs of a side ([fire_crab_opt::convert_outer_joins],
+/// which opt's own planning applies too). `Some(None)` when nothing
+/// turns, `None` when a boolean naming a side is one opt does not read.
 fn outer_joins_turned_inner(sql: &str) -> Option<Option<String>> {
     let (_, table, wher, ..) = split_query(sql)?;
     let up = mask_literals(&table.to_ascii_uppercase());
-    if up.len() != table.len() || find_word(&up, "LEFT", 0).is_none() || find_word(&up, "JOIN", 0).is_none() {
+    if up.len() != table.len() || find_word(&up, "JOIN", 0).is_none() || (find_word(&up, "LEFT", 0).is_none() && find_word(&up, "FULL", 0).is_none()) {
         return Some(None);
     }
-    // pieces: (start, end) of each stream's text in `table`, its ON's
-    // span, and whether a LEFT join attached it
-    struct Piece {
-        src: (usize, usize),
-        on: Option<(usize, usize)>,
-        left: bool,
-    }
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut at = 0usize;
-    let mut left = false;
-    loop {
-        let (end, next) = match find_word(&up[at..], "JOIN", 0) {
-            Some(k) => (at + k, Some(at + k + 4)),
-            None => (up.len(), None),
-        };
-        let mut body = up[at..end].trim_end();
-        let mut next_left = false;
-        if next.is_some() {
-            for kw in ["OUTER", "LEFT", "INNER"] {
-                if let Some(b) = body.strip_suffix(kw) {
-                    if kw == "LEFT" {
-                        next_left = true;
-                    }
-                    if kw != "OUTER" || body.trim_end().len() != body.len() {
-                        body = b.trim_end();
-                    }
-                }
-            }
-            if body.ends_with("RIGHT") || body.ends_with("FULL") || body.ends_with("CROSS") || body.ends_with("NATURAL") {
-                return Some(None);
-            }
-        }
-        let body_end = at + body.len();
-        let (src, on) = match find_word(&up[at..body_end], "ON", 0) {
-            Some(k) => ((at, at + k), Some((at + k + 2, body_end))),
-            None => ((at, body_end), None),
-        };
-        if up[src.0..src.1].contains([',', '(']) {
-            return Some(None);
-        }
-        if pieces.is_empty() != on.is_none() {
-            return Some(None);
-        }
-        pieces.push(Piece { src, on, left });
-        left = next_left;
-        match next {
-            Some(n) => at = n,
-            None => break,
-        }
-    }
-    if pieces.len() < 3 {
+    if up != table.to_ascii_uppercase() || ["CROSS", "NATURAL"].iter().any(|w| find_word(&up, w, 0).is_some()) {
         return Some(None);
     }
-    let alias = |p: &Piece| -> String {
-        let w: Vec<&str> = up[p.src.0..p.src.1].split_whitespace().filter(|w| *w != "AS").collect();
-        w.last().map(|s| s.trim_matches('"').to_string()).unwrap_or_default()
-    };
-    // does boolean `b` reject NULLs of stream `a`? None: unreadable
-    let rejects = |b: &str, a: &str| -> Option<bool> {
-        let names = b
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.' || c == '"'))
-            .any(|t| t.split_once('.').is_some_and(|(q, _)| q.trim_matches('"') == a));
-        if !names {
-            return Some(false);
-        }
-        for kw in ["OR", "IS", "DISTINCT", "COALESCE", "NULLIF", "IIF", "CASE", "DECODE", "NOT"] {
-            if find_word(b, kw, 0).is_some() {
-                return None;
-            }
-        }
-        if b.contains('(') {
-            return None;
-        }
-        Some(true)
-    };
-    let mut kinds: Vec<bool> = pieces.iter().map(|p| p.left).collect();
-    let ons: Vec<String> = pieces.iter().map(|p| p.on.map(|(a, b)| up[a..b].trim().to_string()).unwrap_or_default()).collect();
-    let aliases: Vec<String> = pieces.iter().map(alias).collect();
-    // node i (1..n) joins the chain before it with stream i
-    #[allow(clippy::too_many_arguments)]
-    fn walk(i: usize, parent_inner: bool, stack: &mut Vec<String>, kinds: &mut Vec<bool>, ons: &[String], aliases: &[String], rejects: &dyn Fn(&str, &str) -> Option<bool>) -> Option<()> {
-        if i == 0 {
-            return Some(());
-        }
-        if kinds[i] {
-            for b in stack.iter() {
-                if rejects(b, &aliases[i])? {
-                    kinds[i] = false;
-                    break;
-                }
-            }
-        }
-        let inner = !kinds[i];
-        if inner && parent_inner {
-            return walk(i - 1, true, stack, kinds, ons, aliases, rejects);
-        }
-        if inner {
-            stack.push(ons[i].clone());
-        }
-        let r = walk(i - 1, inner, stack, kinds, ons, aliases, rejects);
-        if inner {
-            stack.pop();
-        }
-        r
-    }
-    let mut stack: Vec<String> = wher.map(|w| mask_literals(&w.to_ascii_uppercase())).into_iter().collect();
-    let n = pieces.len();
-    walk(n - 1, true, &mut stack, &mut kinds, &ons, &aliases, &rejects)?;
-    if kinds.iter().zip(&pieces).all(|(k, p)| *k == p.left) {
+    let from = fire_crab_opt::convert_outer_joins(table, wher).ok()?;
+    let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase().replace(" OUTER JOIN ", " JOIN ").replace(" INNER JOIN ", " JOIN ");
+    if squash(&from) == squash(table) {
         return Some(None);
-    }
-    let mut from = table[pieces[0].src.0..pieces[0].src.1].trim().to_string();
-    for (k, p) in pieces.iter().enumerate().skip(1) {
-        let (a, b) = p.on?;
-        from.push_str(if kinds[k] { " LEFT JOIN " } else { " JOIN " });
-        from.push_str(table[p.src.0..p.src.1].trim());
-        from.push_str(" ON ");
-        from.push_str(table[a..b].trim());
     }
     let k = sql.find(table)?;
     Some(Some(format!("{}{}{}", &sql[..k], from, &sql[k + table.len()..])))
@@ -67265,7 +67147,13 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     let planned = planned.as_ref().as_ref()?;
     // a WHERE or an ORDER BY only as the costed search plans it: opt's
     // older two-stream rule reads neither as the engine does
-    if (wher.is_some() || order.is_some()) && !planned.costed && !where_on_head {
+    // ... except a two-stream FULL join the WHERE leaves FULL (no boolean
+    // of it reaches either half) or a two-stream LEFT join (its WHERE, on
+    // the preserved side once convert_outer_joins has turned the rest,
+    // filters the driver): opt's two-stream rule is the engine's there
+    // (measured over 300 generated FULL joins, 2026-12-26)
+    let full_kept = pieces.len() == 2 && order.is_none() && (find_word(&up_tab, "FULL", 0).is_some() || find_word(&up_tab, "LEFT", 0).is_some());
+    if (wher.is_some() || order.is_some()) && !planned.costed && !where_on_head && !full_kept {
         return None;
     }
     let rendered = planned.render();
@@ -176781,8 +176669,16 @@ mod tests {
         let q = "select a0.id from t a0 left join u a1 on a1.v = a0.id join w a2 on a2.id = a0.id left join x a3 on a3.v = a1.id";
         assert_eq!(outer_joins_turned_inner(q), Some(None));
         // an OR naming the optional side: not read
+        // an OR one branch of which does not name the optional side
+        // rejects nothing (BinaryBoolNode::ignoreNulls: both must)
         let q = "select a0.id from t a0 left join u a1 on a1.v = a0.id join w a2 on a2.id = a1.id or a2.v = 1 left join x a3 on a3.v = a0.id";
+        assert_eq!(outer_joins_turned_inner(q), Some(None));
+        // a function over the optional side: not read
+        let q = "select a0.id from t a0 left join u a1 on a1.v = a0.id where coalesce(a1.id, 0) = 1";
         assert_eq!(outer_joins_turned_inner(q), None);
+        // a FULL join: LEFT, swapped, INNER
+        let q = "select a0.id from t a0 full join u a1 on a1.v = a0.id where a1.id = 7";
+        assert_eq!(outer_joins_turned_inner(q), Some(Some("select a0.id from u a1 LEFT JOIN t a0 ON a1.v = a0.id where a1.id = 7".to_string())));
     }
 
     #[test]

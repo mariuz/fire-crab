@@ -174,8 +174,13 @@
 # CHAR and VARCHAR - so the Sort's record lays out fields of mixed
 # alignment.
 #
-# Then 460 more, checked through the server only. The last 9 are
-# outer chains with an INNER HEAD, LEFT joins after it, and an inner join
+# Then 468 more, checked through the server only. The last 8 are
+# FULL joins under a WHERE that turns them as RseNode::pass1Source does:
+# a boolean rejecting the left side's NULLs makes the join LEFT, one
+# rejecting the right side's makes a LEFT join INNER and a FULL one LEFT
+# with its sides swapped; an inner join's ON counts where that join is
+# compiled as an RSE of its own (under an outer one). The 9 before them
+# are outer chains with an INNER HEAD, LEFT joins after it, and an inner join
 # after those: the head and its LEFT joins are one outer river, priced as
 # the head's streams' reads multiplied (a hash once more by 0.001 a key)
 # times the LEFT joins' reads; the inner join joins it in a loop or
@@ -2725,6 +2730,14 @@ select count(*) from t100n a0 join t20v a1 on a1.v = a0.id left join t2000x a2 o
 select count(*) from t50n a0 join t3000u a1 on a1.id = a0.id left join t50n a2 on a2.v = a1.id join t20x a3 on a3.id = a1.id
 select count(*) from t50n a0 join t50n a1 on a1.v = a0.id left join t5x a2 on a2.id = a1.id join t2000n a3 on a3.id = a2.id where a0.v = 3
 select count(*) from t5u a0 join t3000n a1 on a1.id = a0.id left join t2000u a2 on a2.id = a1.id join t200v a3 on a3.id = a2.id
+select a0.id, a1.id from t0v a0 full join t200v a1 on a1.id = a0.id where a0.id = 7 and a1.id < 50
+select a0.id, a1.id from t1000u a0 full join t3000x a1 on a1.id = a0.v where a0.id = 7 and a1.id < 50
+select a0.id, a1.id from t10n a0 full join t100v a1 on a1.id = a0.id where a0.v between 2 and 9 and a1.id < 50
+select a0.id from t0v a0 full join t3000n a1 on a1.id = a0.v left join t5n a2 on a2.id = a1.v where a0.v between 2 and 9
+select a0.id from t0v a0 left join t20x a1 on a1.v = a0.id full join t3000v a2 on a2.v = a1.id where a0.id < 50
+select a0.id from t0x a0 full join t1000u a1 on a1.v = a0.id full join t50v a2 on a2.id = a1.id where a1.v = 3
+select a0.id from t0x a0 full join t3000u a1 on a1.v = a0.id join t0n a2 on a2.id = a0.v where a1.v = 3
+select a0.id from t0x a0 join t10n a1 on a1.v = a0.id full join t1n a2 on a2.id = a0.id where a0.id < 50
 EOF
 
 # the engine's plans, one PREPARE each, in one session
@@ -2753,7 +2766,7 @@ echo "OK   $ok of $n join orders as the engine plans them"
 # statement's explained tree (isql's SET EXPLAIN, each statement echoed
 # ahead of its own) must be the engine's wherever fcwire prints one; the
 # ones it prints may not fall below XFLOOR.
-XFLOOR=2167
+XFLOOR=2175
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 XPORT="${FC_XPORT:-4641}"
 cp "$DB" "$T/x.fdb"

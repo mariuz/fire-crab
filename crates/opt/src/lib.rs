@@ -380,6 +380,9 @@ enum PredKind {
 /// T100.ID)`, is the same condition bare (arno's join tests spell them so):
 /// a parenthesis that opens right after ON and closes where the condition
 /// ends - the FROM's end or the next JOIN - comes off.
+mod outer;
+pub use outer::convert_outer_joins;
+
 fn unwrap_on_parens(from: &str) -> String {
     let mut s = from.to_string();
     let mut at = 0;
@@ -670,7 +673,10 @@ pub fn plan_query(
     // probed - and reaches here as a comma FROM)
     if from_s.contains(" JOIN ") || from_s.contains(',') {
         let from_s = unwrap_on_parens(&from_s);
-        return plan_join(file, page_size, &from_s, where_s_of(after_from, where_at, order_at), order_at.map(|o| after_from[o + 5..].trim()));
+        let where_s = where_s_of(after_from, where_at, order_at);
+        // an outer join the WHERE turns (pass1Source): planned as turned
+        let from_s = convert_outer_joins(&from_s, where_s)?;
+        return plan_join(file, page_size, &from_s, where_s, order_at.map(|o| after_from[o + 5..].trim()));
     }
     let table = from_s;
     if table.contains(char::is_whitespace) {
@@ -1708,10 +1714,14 @@ fn plan_join(
     // the left-driving and right-driving nested loops. Anything that
     // prints one of the two halves is answering a different question.
     if kind == OuterKind::Full {
+        // the WHERE above a join left FULL (no boolean of it rejects
+        // either side's NULLs, convert_outer_joins) reaches neither half:
+        // `A0.ID IS NULL` leaves A0 NATURAL in both (measured)
+        let _ = where_s;
         let left_first = from_s.replacen(" FULL ", " LEFT ", 1);
-        let a = plan_join(file, page_size, &left_first, where_s, order_s)?;
+        let a = plan_join(file, page_size, &left_first, None, order_s)?;
         let swapped = swap_join_sides(&left_first)?;
-        let b = plan_join(file, page_size, &swapped, where_s, order_s)?;
+        let b = plan_join(file, page_size, &swapped, None, order_s)?;
         let as_node = |p: &Plan| -> PlanNode {
             PlanNode::Join(p.streams.iter().cloned().map(PlanNode::Stream).collect())
         };

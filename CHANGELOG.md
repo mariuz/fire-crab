@@ -161,6 +161,29 @@ Every generated outer chain is planned and explained as the engine plans
 and explains it. The full sweep: 659 gates, 31,380 checks the same as the engine.
 The upstream suite: 1274 of 2893.
 
+## 2026-12-26 — FULL joins a WHERE turns (`crates/opt`, `crates/wire`)
+
+- `fire_crab_opt::convert_outer_joins` turns outer joins as
+  `RseNode::pass1Source` does. If a boolean above the join (the WHERE, or
+  the ON of an inner join compiled as an RSE of its own) rejects the left
+  side's NULLs, a FULL join becomes LEFT. If one rejects the right side's
+  NULLs, a LEFT join becomes INNER and a FULL join swaps its sides and
+  becomes LEFT. "Rejects NULLs" is the engine's `ignoreNulls`: never for
+  IS NULL or IS [NOT] DISTINCT FROM, both branches for an OR. opt plans
+  every join as turned, and the server's older LEFT-to-INNER rewrite now
+  calls it, so two-stream LEFT joins and FULL joins are turned too.
+- A WHERE over a FULL join that stays FULL no longer reaches either
+  half's retrieval: `a0.id IS NULL` leaves A0 NATURAL in both, as in the
+  engine.
+- The server answers a two-stream FULL or LEFT join under a WHERE with
+  opt's two-stream plan.
+- Over 300 generated FULL joins (two and three streams, with and without
+  a WHERE), opt plans 218 as the engine does (203 before the WHERE fix),
+  and the server plans 182 (30 before) and explains 62 (none before),
+  none otherwise.
+- The join-order gate checks 8 more statements through the server: 468,
+  and all 2175 explained (floor 2175).
+
 ## 2026-12-26 — every generated outer chain explained (`crates/wire`)
 
 - A hash above an outer river whose inner head has a WHERE gets the
