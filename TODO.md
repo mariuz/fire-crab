@@ -593,11 +593,15 @@ What it takes to make it a workflow, in the order to do it:
       forced writes off on their throwaway databases (2026-12-26). Next by size: fkaction (372 s),
       battery-exe-run-blr (315), planline (231), dmlcheck (197), battery-blb-levels (151),
       battery-opt-plans (145) - each read for its per-cell cost first.
-- [ ] **SPEED, 2026-12-26 figures** (`qa/bench.sh 4699 20000`, alone): correlated EXISTS 19.3x the
-      engine (34.6 ms, 1.8), an index range of 1% 10.6x (2.44 ms, 0.23), COUNT(*) over a full scan
-      10.3x (24.7 ms, 2.39 - it was 8.8 ms on 2026-12-16: slower since), a 10000-step EXECUTE BLOCK
-      2.6x, filtered scans / LIKE / SUM / IN 2.0-2.5x, joins / GROUP BY / DISTINCT / fetch 1.6-1.8x;
-      a window ROW_NUMBER, an UPDATE of 1% rolled back and an attachment are FASTER here (0.10-0.74).
+- [ ] **SPEED, 2026-12-26 figures** (`qa/bench.sh 4699 20000`, alone, on the MONOTONIC clock - the
+      wall clock steps back here, and the earlier figures read across a step were noise): an index
+      range of 1% 5.4x the engine, correlated EXISTS 3.1x, ORDER BY .. FIRST 10 / a PK join / INSERT +
+      COMMIT ~2.7x, IN 2.2x, key lookups 2.1x, filtered scans / SUM / fetch 1.7-1.9x; COUNT(*) over a
+      full scan 0.75x (it counts, presenting nothing - 2026-12-26), an attachment, SELECT 1 and an
+      UPDATE of 1% rolled back FASTER here. Profile with perf: `perf record -e cpu-clock:u
+      --call-graph dwarf --user-callchains` works at perf_event_paranoid 2. Next: a keyed scan
+      fetches each hit by record number - its data page found through the pointer pages again and
+      the whole record presented (25% of an index range).
 - [ ] **SPEED, beside the engine** (`qa/bench.sh`; 2026-12-12 after the catalog memo: small statements
       4-5x the engine, scans 2-5x, and these far worse):
       - [x] a PSQL expression the body grammar cannot hold is answered as `SELECT <expr> FROM RDB$DATABASE`,

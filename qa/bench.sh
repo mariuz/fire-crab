@@ -47,7 +47,12 @@ srv=$!
 trap 'kill $srv 2>/dev/null; rm -f "$ENG" "$FC"' EXIT
 i=0; while [ $i -lt 30 ]; do ( exec 3<>"/dev/tcp/127.0.0.1/$PORT" ) 2>/dev/null && break; i=$((i + 1)); sleep 0.1; done
 E="127.0.0.1/3050:$ENG"; F="127.0.0.1/$PORT:$FC"
-now() { date +%s%N; }
+# THE MONOTONIC CLOCK, not `date +%s%N`: this box's wall clock steps back
+# (~1.75 s under WSL), and a difference across a step came out negative -
+# clamped to 0.00 - or ten times too large; a ratio read off one was noise
+# (2026-12-26: "index range 10.6x" was ~1.5x measured steadily). The
+# interpreter's start is in both ends of every difference and cancels.
+now() { python3 -c 'import time; print(time.monotonic_ns())'; }
 # ms for one statement: the script N times and 3N times, each in one
 # session, and the DIFFERENCE over 2N - the attach, the process start and
 # whatever else a session costs once are in both and cancel
