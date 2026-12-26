@@ -156,6 +156,27 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-26 — explained trees of FULL joins (`crates/wire`)
+
+- A two-stream FULL join explains as the engine does: `Full Outer Join`
+  over the trees of its two LEFT halves (`A LEFT JOIN B`, `B LEFT JOIN
+  A`), each as that join explains alone, under a `Filter` for a WHERE that
+  keeps it FULL.
+- A two-stream LEFT join under a WHERE gets the outer chain's head-WHERE
+  rendering (the preserved stream's `Filter`, a range carried through the
+  ON a second one), which before declined every LEFT pair with a WHERE.
+- A FULL last link of a three-stream chain explains as `Full Outer Join`
+  over the head LEFT JOIN T and the reversed half: T's scan, then the
+  head's tree with the ON's index reaching its driving stream - that
+  leaf a `Filter` over the lookup - or, with no index, a `Filter` over the
+  whole head. A swapped one (RIGHT) is the reversed half alone, T's scan
+  under the WHERE's `Filter`. Declined: a WHERE other than IS NULL tests
+  over a kept FULL, one on the ON's own column of T over a swapped one
+  (the engine carries it into the head), a FULL head.
+- Over the 300 generated FULL joins, 186 explained trees are the engine's
+  (62 before), none otherwise. The join-order gate explains 2177 (floor
+  2177).
+
 ## v0.5.74 — 2026-12-26
 
 FULL joins: turned by the WHERE as the engine turns them, a FULL river

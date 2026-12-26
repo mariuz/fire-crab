@@ -67184,7 +67184,188 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     // a chain still holding a FULL (or the RIGHT a swapped one is written
     // as): its `Full Outer Join` tree is not rendered yet - no explained plan
     let explained = if full_chain { String::new() } else { join_explained(dbr, db, table, sql, planned, calls_aggregate, group.is_some()).unwrap_or_default() };
+    // a FULL (or swapped, RIGHT) last link of a three-stream chain
+    let explained = if explained.is_empty() && full_chain && pieces.len() == 3 && group.is_none() && having.is_none() && !calls_aggregate {
+        full_tail_explained(db, proj, table, &up_tab, wher).unwrap_or_default()
+    } else {
+        explained
+    };
+    // a two-stream FULL join: its two LEFT halves' trees under one node
+    let explained = if explained.is_empty() && pieces.len() == 2 && order.is_none() && group.is_none() && having.is_none() && !calls_aggregate && find_word(&up_tab, "FULL", 0).is_some() {
+        full_pair_explained(db, proj, table, &up_tab, wher.is_some()).unwrap_or_default()
+    } else {
+        explained
+    };
     Some((format!("\n{line}"), explained))
+}
+
+/// THE EXPLAINED TREE OF A FULL LAST LINK, `<head> FULL JOIN T ON c`
+/// (measured on 2182): `Full Outer Join` over `<head> LEFT JOIN T` - the
+/// tree that chain explains alone - and the reversed half: a `Nested Loop
+/// Join (outer)` of T's scan and the head's own tree, where the ON's
+/// index reaches the head's driving stream its leaf `Filter` over that
+/// index's lookup, and where none does a `Filter` over the whole head. A
+/// WHERE the join keeps FULL with (IS NULL tests only here) is a `Filter`
+/// above it all. A RIGHT last link (the FULL one a WHERE on T swapped) is
+/// the reversed half alone, T's scan under that WHERE's `Filter` - not a
+/// WHERE on the ON's own column of T, which the engine carries into the
+/// head.
+fn full_tail_explained(db: &Option<Database>, proj: &str, table: &str, up_tab: &str, wher: Option<&str>) -> Option<String> {
+    if up_tab.len() != table.len() {
+        return None;
+    }
+    let j1 = find_word(up_tab, "JOIN", 0)?;
+    let j = find_word(up_tab, "JOIN", j1 + 4)?;
+    let before = up_tab[..j].trim_end();
+    let before = before.strip_suffix("OUTER").map(str::trim_end).unwrap_or(before);
+    let (kind_at, full) = if let Some(b) = before.strip_suffix("FULL") {
+        (b.len(), true)
+    } else if let Some(b) = before.strip_suffix("RIGHT") {
+        (b.len(), false)
+    } else {
+        return None;
+    };
+    let o = find_word(up_tab, "ON", j)?;
+    let head = table[..kind_at].trim();
+    let tail = table[j + 4..o].trim();
+    let c = table[o + 2..].trim();
+    if up_tab[..kind_at].split_whitespace().any(|w| matches!(w, "FULL" | "RIGHT")) {
+        return None;
+    }
+    // the tail's table and alias, the ON's two columns
+    let tw: Vec<&str> = tail.split_whitespace().filter(|w| !w.eq_ignore_ascii_case("AS")).collect();
+    let (ttab, tali) = match tw.as_slice() {
+        [t, a] => (t.to_ascii_uppercase(), a.trim_matches('"').to_ascii_uppercase()),
+        _ => return None,
+    };
+    let cu = c.to_ascii_uppercase();
+    let (l, r) = cu.split_once('=')?;
+    let col = |x: &str| x.trim().split_once('.').map(|(q, n)| (q.trim_matches('"').to_string(), n.trim_matches('"').to_string()));
+    let ((_, tcol), (ha, hc)) = match (col(l), col(r)) {
+        (Some(a), Some(b)) if a.0 == tali && b.0 != tali => (a, b),
+        (Some(a), Some(b)) if b.0 == tali && a.0 != tali => (b, a),
+        _ => return None,
+    };
+    if cu.contains(" AND ") || cu.contains(" OR ") {
+        return None;
+    }
+    // the WHERE: IS NULL tests over a join kept FULL; over a swapped one,
+    // comparisons not on the ON's column of T
+    if let Some(w) = wher {
+        let wu = mask_literals(&w.to_ascii_uppercase());
+        if full {
+            if !wu.split(" AND ").all(|p| p.trim().ends_with(" IS NULL") && !p.contains(" OR ")) {
+                return None;
+            }
+        } else if wu.contains(" OR ") || wu.contains(&format!("{tali}.{tcol}")) {
+            return None;
+        }
+    }
+    let body = |sql: &str| -> Option<Vec<String>> {
+        let (_, text) = join_plan_text(db, sql)?;
+        let v: Vec<String> = text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1).map(str::to_string).collect();
+        if v.is_empty() { None } else { Some(v) }
+    };
+    let ind = |l: &str, by: usize| format!("{}{}", "    ".repeat(by), l);
+    // the head's own tree, its driving stream the first table it reads
+    let head_tree = body(&format!("SELECT {proj} FROM {head}"))?;
+    let first_table = head_tree.iter().position(|l| l.trim_start().starts_with("-> Table "))?;
+    let driver_line = &head_tree[first_table];
+    if !driver_line.ends_with(&format!(" as \"{ha}\" Full Scan")) {
+        return None;
+    }
+    let htab = driver_line.trim_start().strip_prefix("-> Table ")?.split(" as ").next()?.to_string();
+    // the driving stream looked up by the ON's column: its one-table tree
+    let q1 = format!("SELECT {ha}.* FROM {} {ha} WHERE {ha}.{hc} = 1", htab.rsplit('.').next()?.trim_matches('"'));
+    let mut ps: Vec<Option<Descriptor>> = Vec::new();
+    let one = plan_query_inner(&q1, db, &mut ps)?;
+    let (_, one_text) = legacy_plan_text(&one, db, &q1);
+    let leaf: Vec<String> = one_text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1).map(str::to_string).collect();
+    let indexed = leaf.iter().any(|l| l.contains(" Access By ID"));
+    let mut reversed: Vec<String> = Vec::new();
+    if indexed {
+        if leaf.first().map(|l| l.trim()) != Some("-> Filter") || !leaf.iter().any(|l| l.contains("-> Index ")) {
+            return None;
+        }
+        let d = driver_line.len() - driver_line.trim_start().len();
+        for (k, l) in head_tree.iter().enumerate() {
+            if k == first_table {
+                for x in &leaf {
+                    let x = x.strip_prefix("    ")?;
+                    reversed.push(format!("{}{}", " ".repeat(d), x));
+                }
+            } else {
+                reversed.push(l.clone());
+            }
+        }
+    } else {
+        reversed.push("    -> Filter".into());
+        reversed.extend(head_tree.iter().map(|l| ind(l, 1)));
+    }
+    let scan = format!("-> Table \"PUBLIC\".\"{ttab}\" as \"{tali}\" Full Scan");
+    let mut half2 = vec!["    -> Nested Loop Join (outer)".to_string()];
+    if !full && wher.is_some() {
+        half2.push("        -> Filter".into());
+        half2.push(ind(&scan, 3));
+    } else {
+        half2.push(ind(&scan, 2));
+    }
+    half2.extend(reversed.iter().map(|l| ind(l, 1)));
+    let mut lines = vec!["Select Expression".to_string()];
+    if !full {
+        lines.extend(half2);
+        return Some(format!("\n{}", lines.join("\n")));
+    }
+    let half1 = body(&format!("SELECT {proj} FROM {head} LEFT JOIN {tail} ON {c}"))?;
+    if !half1[0].trim_start().starts_with("-> Nested Loop Join (outer)") {
+        return None;
+    }
+    let mut depth = 1;
+    if wher.is_some() {
+        lines.push("    -> Filter".into());
+        depth += 1;
+    }
+    lines.push(ind("-> Full Outer Join", depth));
+    lines.extend(half1.iter().map(|l| ind(l, depth)));
+    lines.extend(half2.iter().map(|l| ind(l, depth)));
+    Some(format!("\n{}", lines.join("\n")))
+}
+
+/// THE EXPLAINED TREE OF A TWO-STREAM FULL JOIN (OuterJoin::generate,
+/// FullOuterJoin; measured): `Full Outer Join` over `A LEFT JOIN B` and
+/// the reversed `B LEFT JOIN A`, each the tree that LEFT join explains
+/// alone - no boolean of the WHERE reaches either half - and the WHERE
+/// (one that rejects no side's NULLs, or the join would have turned) a
+/// `Filter` above them all.
+fn full_pair_explained(db: &Option<Database>, proj: &str, table: &str, up_tab: &str, filtered: bool) -> Option<String> {
+    if up_tab.len() != table.len() {
+        return None;
+    }
+    let k = find_word(up_tab, "FULL", 0)?;
+    let j = find_word(up_tab, "JOIN", k)?;
+    let o = find_word(up_tab, "ON", j)?;
+    let a = table[..k].trim();
+    let b = table[j + 4..o].trim();
+    let c = table[o + 2..].trim();
+    let halves = [format!("SELECT {proj} FROM {a} LEFT JOIN {b} ON {c}"), format!("SELECT {proj} FROM {b} LEFT JOIN {a} ON {c}")];
+    let mut lines = vec!["Select Expression".to_string()];
+    let mut depth = 1;
+    if filtered {
+        lines.push("    -> Filter".into());
+        depth += 1;
+    }
+    lines.push(format!("{}-> Full Outer Join", "    ".repeat(depth)));
+    for q in &halves {
+        let (_, text) = join_plan_text(db, q)?;
+        let body: Vec<&str> = text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1).collect();
+        if body.is_empty() || !body[0].trim_start().starts_with("-> Nested Loop Join (outer)") {
+            return None;
+        }
+        for l in body {
+            lines.push(format!("{}{}", "    ".repeat(depth), l));
+        }
+    }
+    Some(format!("\n{}", lines.join("\n")))
 }
 
 /// Rewrite every `<qualifier>.<column>` (or bare identifier) of `text`
@@ -68013,7 +68194,13 @@ fn join_explained(
         None => return None,
         Some(q) => q.2.map(|w| mask_literals(&w.to_ascii_uppercase())),
     };
-    if wher.is_some() && plan.node.is_none() {
+    // ... a two-stream LEFT join's too: the head-WHERE rendering below
+    let up_from = mask_literals(&from.to_ascii_uppercase());
+    let left_pair = plan.combine == Combine::Join
+        && plan.streams.len() == 2
+        && find_word(&up_from, "LEFT", 0).is_some()
+        && find_word(&up_from, "JOIN", 0).is_some_and(|k| find_word(&up_from, "JOIN", k + 4).is_none());
+    if wher.is_some() && plan.node.is_none() && !left_pair {
         return None;
     }
     if plan.combine == Combine::Hash && plan.node.is_none() && !plan.sorted && !grouped {
