@@ -146,8 +146,11 @@ const q=(d,s)=>new Promise(r=>d.query(s,e=>r(e?"ERR":"ok")));
 #   * how long does its own insert of a DIFFERENT row take? - no time at
 #     all, because nothing about an unrelated row is contended.
 #
-# The answer is "<visible>|<fast|waited>", with the wait threshold at
-# one second against a hold of two, and both servers must give it.
+# The answer is "<visible>|<fast|waited>": waited when B's insert came
+# back only after A began to commit (two seconds in), and both servers
+# must give it. The ORDER decides, not a clock: the wall clock here steps
+# back by seconds now and then, and once made a two-second wait read as
+# -39 ms.
 HOLD='const F=require("node-firebird");
 const Q=String.fromCharCode(39);
 const o=()=>({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,
@@ -165,13 +168,13 @@ const q=(d,s)=>new Promise(r=>d.query(s,e=>r(e?"ERR":"ok")));
   if(!t){console.log("TX_FAIL");process.exit(0);}
   await tq(t,"INSERT INTO W VALUES (1, "+Q+"A"+Q+")");
   // release the transaction two seconds from now, whatever B is doing
-  const held=new Promise(r=>setTimeout(async()=>{await cm(t);r();},2000));
+  let committing=false;
+  const held=new Promise(r=>setTimeout(async()=>{committing=true;await cm(t);r();},2000));
   const dirty=await cnt(B,"SELECT COUNT(*) AS N FROM W WHERE ID=1");
-  const t0=Date.now();
   await q(B,"INSERT INTO W VALUES (2, "+Q+"B"+Q+")");
-  const took=Date.now()-t0;
+  const waited=committing;
   await held;
-  console.log(dirty+"|"+(took<1000?"fast":"waited"));
+  console.log(dirty+"|"+(waited?"waited":"fast"));
   process.exit(0);})();'
 
 # --- the ROW-CONFLICT probe ---------------------------------------------
@@ -181,8 +184,11 @@ const q=(d,s)=>new Promise(r=>d.query(s,e=>r(e?"ERR":"ok")));
 # exclusive lock on its own transaction id, B parks on it, and when A
 # commits B wakes, re-reads the row and writes.
 #
-# The answer is "<fast|waited>|<final value>": B must be held up for
-# about as long as A holds, and its value must be the one that lands.
+# The answer is "<fast|waited>|<final value>": B must be held up until
+# A commits - waited when its UPDATE came back only after A began to
+# commit, an order rather than a clock reading (the wall clock steps back
+# here; a fast answer's milliseconds are monotonic) - and its value must
+# be the one that lands.
 # A holder whose own UPDATE fails holds nothing, and the writer is then
 # fast for a reason that is not the lock's: the probe says so instead of
 # answering "fast" (the ENGINE's cell did, once, in a loaded sweep), and
@@ -203,13 +209,15 @@ const val=(d)=>new Promise(r=>d.query("SELECT BAL FROM V WHERE ID=1",(e,x)=>r(e?
   if(!t){console.log("TX_FAIL");process.exit(0);}
   const ra=await new Promise(r=>t.query("UPDATE V SET BAL=111 WHERE ID=1",e=>r(e?"ERR "+String(e.message||e).replace(/\s+/g," "):"ok")));
   if(ra!=="ok"){console.log("HOLDER_DID_NOT_WRITE "+ra);process.exit(0);}
-  const held=new Promise(r=>setTimeout(async()=>{await cm(t);r();},2000));
-  const t0=Date.now();
+  let committing=false;
+  const held=new Promise(r=>setTimeout(async()=>{committing=true;await cm(t);r();},2000));
+  const t0=process.hrtime.bigint();
   const r1=await q(B,"UPDATE V SET BAL=222 WHERE ID=1");
-  const took=Date.now()-t0;
+  const took=Number((process.hrtime.bigint()-t0)/1000000n);
+  const waited=committing;
   await held;
   const v=r1==="ok"?await val(B):r1;
-  console.log((took<1000?"fast":"waited")+"|"+v+(took<1000?" (the writer came back after "+took+" ms)":""));
+  console.log((waited?"waited":"fast")+"|"+v+(waited?"":" (the writer came back after "+took+" ms)"));
   process.exit(0);})();'
 
 # --- the DEADLOCK probe -------------------------------------------------

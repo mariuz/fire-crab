@@ -164,6 +164,11 @@ The upstream suite: 1271 of 2893.
 - All 300 generated outer chains are planned and explained as the engine
   plans and explains them (297 explained before), none otherwise.
 - The join-order gate explains all 2167 of its statements (floor 2167).
+- `serve-real-concurrency`'s two wait probes decide "waited" by order -
+  the second writer's statement came back only after the holder began to
+  commit - not by a wall-clock reading: the clock here steps back by
+  seconds now and then, and twice made the ENGINE's two-second wait read
+  as fast (once as -39 ms) and failed the release sweep.
 
 ## v0.5.72 — 2026-12-26
 
