@@ -152,6 +152,22 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-26 — an outer river read by an index, hashed (`crates/opt`)
+
+- An outer river whose preserved stream an index reads under the WHERE
+  (`a0.id < 50`, `a0.v = 3`) is priced for its hash as Retrieval.cpp
+  prices the read (measured on 2182): the table's cardinality times the
+  matched segment's selectivity - `s` for an equality (a unique one's
+  default `1/card`), `s + (1 - s) * 0.05` for `<` or `>`, `s + (1 - s) *
+  0.0025` for BETWEEN; 1.45 rows of `t10n` on `id < 50`, 1.4286 of
+  `t10v` on `v = 3`, as the engine's EXPLAIN gives them. A WHERE of one
+  comparison, carried to the index's leading column.
+- Over the 300 generated outer chains, 291 plan and are explained as the
+  engine does (282 before), none otherwise.
+- The join-order gate checks the 9 through the server: 1707 plans
+  through fcopt, 451 through the server, 2158 of 2158 explained (floor
+  2158).
+
 ## v0.5.70 — 2026-12-26
 
 Every hash in an outer chain gets the engine's explained tree, a buffered

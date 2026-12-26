@@ -1093,7 +1093,7 @@ fn plan_outer_chain(
 /// it matched filters nothing more), and one read whole its cardinality
 /// times the ON's equality as a filter (estimateSelectivity: 0.001,
 /// floored at one row). Only a chain of LEFT joins with no WHERE.
-fn outer_river_cardinality(file: &fire_crab_ods::Image, page_size: usize, head: &str, plan: &Plan) -> Result<f64, String> {
+fn outer_river_cardinality(file: &fire_crab_ods::Image, page_size: usize, head: &str, plan: &Plan, head_read: Option<f64>) -> Result<f64, String> {
     let up = head.to_uppercase();
     let mut tables: Vec<(String, String)> = Vec::new();
     let pieces: Vec<&str> = up.split(" JOIN ").collect();
@@ -1119,6 +1119,7 @@ fn outer_river_cardinality(file: &fire_crab_ods::Image, page_size: usize, head: 
         let c = cardinality(file, page_size, t)?;
         let read = match (&st.access, k) {
             (Access::Natural, 0) => c,
+            (Access::Index(_), 0) => head_read.ok_or("an outer river's access unpriced")?,
             (Access::Natural, _) => c * estimate_selectivity(&[REDUCE_EQUALITY], c, 0),
             (Access::Index(list), k) if k > 0 && list.len() == 1 => {
                 let idx = indexes_of(file, page_size, t)?.into_iter().find(|i| i.name == list[0]).ok_or("an outer river's index unread")?;
@@ -1236,7 +1237,7 @@ fn plan_outer_river_of(
     };
     // the river's cardinality matters only to a hash with free rivers: an
     // unpriced one (an index on the preserved stream) is -1 until then
-    let mut river_card = outer_river_cardinality(file, page_size, prefix, &head_plan).unwrap_or(-1.0);
+    let mut river_card = outer_river_cardinality(file, page_size, prefix, &head_plan, None).unwrap_or(-1.0);
     let river_aliases: Vec<String> = head_plan.streams.iter().map(|s| s.name.trim_matches('"').to_uppercase()).collect();
     // the equivalence classes of the inner joins' equalities (and the WHERE's)
     let mut eqs: Vec<(String, String)> = Vec::new();
@@ -1343,6 +1344,46 @@ fn plan_outer_river_of(
         match filtered(&a0, &t0, c0)? {
             Some(c) => river_card = river_card / c0.max(f64::MIN_POSITIVE) * c,
             None => river_card = -1.0,
+        }
+    }
+    // THE PRESERVED STREAM READ BY AN INDEX (Retrieval.cpp:1019-1141,
+    // measured on 2182): its table's cardinality times the matched
+    // segment's selectivity - `s` for an equality (a unique one's default
+    // `1/card`), `s + (1 - s) * f` for a range, f 0.05 for `<` or `>`,
+    // 0.0025 for BETWEEN - when the WHERE is one comparison, carried to
+    // the index's leading column
+    if river_card < 0.0 && where_s.is_some() {
+        if let (Some(st), Ok((t0, a0))) = (head_plan.streams.first(), split_alias(prefix.split_whitespace().take(2).collect::<Vec<_>>().join(" ").as_str())) {
+            let a0 = a0.trim_matches('"').to_uppercase();
+            if let Access::Index(list) = &st.access {
+                let mine: Vec<&(String, f64, String)> = lit.iter().filter(|(a, ..)| *a == a0).collect();
+                let conjuncts = where_s.map(|w| split_kw(&w.to_uppercase(), "AND").len()).unwrap_or(0);
+                if list.len() == 1 && !mine.is_empty() && conjuncts == 1 {
+                    let ix = indexes_of(file, page_size, &t0)?.into_iter().find(|i| i.name == list[0]);
+                    if let Some(ix) = ix.filter(|ix| !ix.descending) {
+                        let lead = ix.columns.first().cloned().unwrap_or_default();
+                        let on_lead = mine.iter().all(|(_, _, c)| c.split_once('.').is_some_and(|(_, n)| n.eq_ignore_ascii_case(&lead)));
+                        let f = mine[0].1;
+                        if on_lead && mine.iter().all(|(_, g, _)| *g == f) {
+                            let c0 = cardinality(file, page_size, &t0)?;
+                            let s0 = index_selectivity(file, page_size, &ix.name)?;
+                            let sel = if f == REDUCE_EQUALITY {
+                                if s0 > 0.0 {
+                                    s0
+                                } else if ix.unique && ix.columns.len() == 1 {
+                                    (1.0 / c0).min(DEFAULT_SELECTIVITY)
+                                } else {
+                                    DEFAULT_SELECTIVITY
+                                }
+                            } else {
+                                let base = if s0 > 0.0 { s0 } else { DEFAULT_SELECTIVITY };
+                                base + (1.0 - base) * f
+                            };
+                            river_card = outer_river_cardinality(file, page_size, prefix, &head_plan, Some(c0 * sel)).unwrap_or(-1.0);
+                        }
+                    }
+                }
+            }
         }
     }
     // the index of inner stream `i` an active stream reaches, if any

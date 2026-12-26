@@ -174,7 +174,12 @@
 # CHAR and VARCHAR - so the Sort's record lays out fields of mixed
 # alignment.
 #
-# Then 442 more, checked through the server only. The last 26 are
+# Then 451 more, checked through the server only. The last 9 are
+# outer chains whose preserved stream an index reads under the WHERE
+# (`a0.id < 50`, `a0.v = 3`) and which hash: the river priced with that
+# read - the table's cardinality times the matched segment's selectivity,
+# `s` for an equality, `s + (1 - s) * 0.05` for a range. The 26 before
+# them are
 # outer chains with SEVERAL inner joins after the outer prefix, or one
 # under a WHERE: round by round the streams an index reaches from the
 # active ones (through the inner joins' equality classes) join the river
@@ -2697,6 +2702,15 @@ select count(*) from t20x a0 left join t50n a1 on a1.id = a0.id join t20n a2 on 
 select count(*) from t3000x a0 left join t100v a1 on a1.id = a0.id join t2000v a2 on a2.id = a1.id where a0.id < 50
 select count(*) from t50v a0 left join t10x a1 on a1.v = a0.id join t1n a2 on a2.id = a1.id join t1000v a3 on a3.v = a0.id where a0.id < 50
 select count(*) from t50x a0 left join t10x a1 on a1.id = a0.id join t200v a2 on a2.id = a0.id left join t10n a3 on a3.id = a1.id where a0.id < 50
+select a0.id from t1000n a0 left join t200u a1 on a1.v = a0.id left join t1000x a2 on a2.id = a0.id join t1x a3 on a3.v = a2.id where a0.id < 50
+select a0.id from t10n a0 left join t100u a1 on a1.id = a0.id join t50v a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t10u a0 left join t200x a1 on a1.v = a0.id join t0x a2 on a2.v = a1.id where a0.id < 50
+select a0.id from t10v a0 left join t100v a1 on a1.id = a0.id join t100v a2 on a2.id = a1.id where a0.v = 3
+select a0.id from t200u a0 left join t200x a1 on a1.v = a0.id left join t1000n a2 on a2.v = a1.id join t200u a3 on a3.v = a2.id where a0.id < 50
+select a0.id from t5u a0 left join t3000x a1 on a1.id = a0.id join t50v a2 on a2.id = a1.id where a0.id < 50
+select count(*) from t10n a0 left join t100n a1 on a1.id = a0.id join t3000x a2 on a2.v = a1.id where a0.id < 50
+select count(*) from t10v a0 left join t2000n a1 on a1.v = a0.id join t200v a2 on a2.id = a0.id left join t10x a3 on a3.id = a1.id where a0.v = 3
+select count(*) from t2000n a0 left join t200u a1 on a1.id = a0.id join t0x a2 on a2.id = a1.id where a0.id < 50
 EOF
 
 # the engine's plans, one PREPARE each, in one session
@@ -2725,7 +2739,7 @@ echo "OK   $ok of $n join orders as the engine plans them"
 # statement's explained tree (isql's SET EXPLAIN, each statement echoed
 # ahead of its own) must be the engine's wherever fcwire prints one; the
 # ones it prints may not fall below XFLOOR.
-XFLOOR=2149
+XFLOOR=2158
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 XPORT="${FC_XPORT:-4641}"
 cp "$DB" "$T/x.fdb"
