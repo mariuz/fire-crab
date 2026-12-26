@@ -602,6 +602,8 @@ What it takes to make it a workflow, in the order to do it:
       --call-graph dwarf --user-callchains` works at perf_event_paranoid 2. Next: a keyed scan
       fetches each hit by record number - its data page found through the pointer pages again and
       the whole record presented (25% of an index range).
+      DONE 2026-12-26: keyed hits page by page; deferred packets (ptype_lazy_send) took a key
+      lookup from 0.61 to 0.38 ms - most of a small statement was round trips, not CPU.
 - [ ] **SPEED, beside the engine** (`qa/bench.sh`; 2026-12-12 after the catalog memo: small statements
       4-5x the engine, scans 2-5x, and these far worse):
       - [x] a PSQL expression the body grammar cannot hold is answered as `SELECT <expr> FROM RDB$DATABASE`,

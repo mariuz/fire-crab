@@ -4349,6 +4349,58 @@ fn build_records_info(inserted: i32, updated: i32, deleted: i32) -> Vec<u8> {
 /// successful prepare with an unused CTE carries them in its status
 /// vector, which isql prints before the rows (measured: `SQL warning
 /// code = -104` / `-CTE "C" is not used in query`, then the rows).
+thread_local! {
+    /// ptype_lazy_send granted to this connection ([lazy_obj])
+    static LAZY_WIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// the last object handle this connection was given - a statement, a
+    /// transaction or a blob (rem_port::port_last_object_id)
+    static LAST_OBJECT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// DEFERRED PACKETS (ptype_lazy_send, protocol.h): the client stops
+/// waiting on the packets whose answers it can take later - a statement's
+/// allocation rides with its prepare, a SELECT's execute with its first
+/// fetch, a free with the next packet, a blob's open with its info - and
+/// names the object it has not yet heard the handle of INVALID_OBJECT
+/// (0xFFFF, sign-extended to -1 on the wire): the last one handed out (remote.h getHandle). No object of
+/// this server ever has that number (statements from 2, transactions from
+/// 100, blobs from 7000, all far below), so mapping it is safe wherever
+/// a handle is read. Every packet is still answered in order.
+fn lazy_obj(h: i32) -> i32 {
+    // (an OBJCT travels as an XDR short: 0xFFFF arrives sign-extended, -1)
+    if h & 0xFFFF == 0xFFFF && LAZY_WIRE.with(|l| l.get()) {
+        LAST_OBJECT.with(|o| o.get())
+    } else {
+        h
+    }
+}
+
+fn handed_out(h: i32) -> i32 {
+    LAST_OBJECT.with(|o| o.set(h));
+    h
+}
+
+/// The prepare answer's OBJECT under lazy sending: STMT_DEFER_EXECUTE (4)
+/// for a SELECT or SELECT .. FOR UPDATE, whose execute the client then
+/// sends with its first fetch (server.cpp check_statement_type). Read off
+/// the describe buffer's leading isc_info_sql_stmt_type; anything else
+/// answers 0 and the client defers nothing.
+fn prepare_flags(describe: &[u8]) -> i32 {
+    if !LAZY_WIRE.with(|l| l.get()) || describe.len() < 4 || describe[0] != 21 {
+        return 0;
+    }
+    let len = u16::from_le_bytes([describe[1], describe[2]]) as usize;
+    if len == 0 || describe.len() < 3 + len {
+        return 0;
+    }
+    let mut t: u32 = 0;
+    for (i, b) in describe[3..3 + len].iter().enumerate().take(4) {
+        t |= (*b as u32) << (8 * i);
+    }
+    // isc_info_sql_stmt_select 1, isc_info_sql_stmt_select_for_upd 12
+    if t == 1 || t == 12 { 4 } else { 0 }
+}
+
 fn respond_prepare(s: &mut TcpStream, enc: &mut Option<Rc4>, describe: &[u8]) -> std::io::Result<()> {
     let warnings = PREPARE_WARNINGS.with(|p| std::mem::take(&mut *p.borrow_mut()));
     write_prepare_response(s, enc, describe, &warnings)
@@ -4397,7 +4449,7 @@ fn write_prepare_response(
 ) -> std::io::Result<()> {
     let mut w = W::default();
     w.int(OP_RESPONSE)
-        .int(0)
+        .int(prepare_flags(describe))
         .int(0)
         .int(0)
         .bytes(describe);
@@ -159077,7 +159129,11 @@ fn handle(mut s: TcpStream, user: &str, password: &str) -> std::io::Result<()> {
     const PFLAG_COMPRESS: i32 = 0x100;
     let compress = best_max_ptype & PFLAG_COMPRESS != 0
         && std::env::var("FC_WIRE_COMPRESS").map_or(true, |v| v != "0");
-    let ptype = 3 | if compress { PFLAG_COMPRESS } else { 0 };
+    // ptype_lazy_send (5) when the client offers it - deferred packets
+    // ([lazy_obj]); FC_WIRE_LAZY=0 keeps batch sending (3)
+    let lazy = best_max_ptype & 0xFF >= 5 && std::env::var("FC_WIRE_LAZY").map_or(true, |v| v != "0");
+    LAZY_WIRE.with(|l| l.set(lazy));
+    let ptype = if lazy { 5 } else { 3 } | if compress { PFLAG_COMPRESS } else { 0 };
     let cu = parse_user_id_full(&uid);
     let (login, a_hex) = (cu.login.clone(), cu.specific.clone());
     SESSION_INFO.with(|si| {
@@ -160245,7 +160301,7 @@ fn after_auth(
                     let wait = if nowait { Some(0) } else { lock_timeout.map(|n| n as i32) };
                     trace_tx_start(d, h, read_committed, consistency, wait, read_only);
                 }
-                respond(&mut s, &mut enc, h)?;
+                respond(&mut s, &mut enc, handed_out(h))?;
             }
             x if x == OP_EXEC_IMMEDIATE => {
                 // prepare-and-execute in one round-trip, no cursor - what
@@ -160610,7 +160666,7 @@ fn after_auth(
                         break;
                     }
                 }
-                respond(&mut s, &mut enc, next_stmt_handle)?;
+                respond(&mut s, &mut enc, handed_out(next_stmt_handle))?;
             }
             x if x == OP_PREPARE_STATEMENT => {
                 // a prepare's own reads are not the statement's ([relstats::freeze])
@@ -160621,7 +160677,7 @@ fn after_auth(
                 // the statement is rebound at execute, so nothing here
                 // switches
                 let _prep_tr = read_int(&mut s, &mut dec)?;
-                let h = read_int(&mut s, &mut dec)?; // stmt
+                let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt
                 use_stmt!(h);
                 // this handle is being prepared as something else now, so
                 // the recorded plan is stale: the next execute must record
@@ -161367,7 +161423,7 @@ fn after_auth(
                 }
             }
             x if x == OP_EXECUTE => {
-                let h = read_int(&mut s, &mut dec)?; // stmt
+                let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt
                 use_stmt!(h);
                 cursors.remove(&h); // a fresh execute opens a fresh cursor
                 scroll.remove(&h);
@@ -162612,7 +162668,7 @@ fn after_auth(
             x if x == OP_INFO_SQL => {
                 // the client asks for statement info - after DML it wants
                 // isc_info_sql_records (the per-verb row counts)
-                let h = read_int(&mut s, &mut dec)?; // stmt handle
+                let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt handle
                 use_stmt!(h);
                 read_int(&mut s, &mut dec)?; // incarnation
                 let items = read_wire_bytes(&mut s, &mut dec)?;
@@ -162639,7 +162695,7 @@ fn after_auth(
             x if x == OP_BATCH_CREATE => {
                 // p_batch_create: statement, the input-message blr, the
                 // explicit message length, the parameters block
-                let h = read_int(&mut s, &mut dec)?;
+                let h = lazy_obj(read_int(&mut s, &mut dec)?);
                 let blr = read_wire_bytes(&mut s, &mut dec)?;
                 read_int(&mut s, &mut dec)?; // p_batch_msglen
                 let pb = read_wire_bytes(&mut s, &mut dec)?;
@@ -162677,7 +162733,7 @@ fn after_auth(
             x if x == OP_BATCH_MSG => {
                 // p_batch_msg: statement, message count, then that many
                 // input messages, each in the format op_execute's travels
-                let h = read_int(&mut s, &mut dec)?;
+                let h = lazy_obj(read_int(&mut s, &mut dec)?);
                 let count = read_int(&mut s, &mut dec)?.max(0) as usize;
                 let Some(b) = batches.get_mut(&h) else {
                     // the layout is unknowable without the batch: the
@@ -162702,7 +162758,7 @@ fn after_auth(
                 // first blob packet; INF_DATA_BYTES_SIZE (11) and
                 // INF_BLOBS_BYTES_SIZE (12, only when non-zero) are the
                 // queued bytes. Each `tag, u16 LE length, i32 LE value`.
-                let h = read_int(&mut s, &mut dec)?;
+                let h = lazy_obj(read_int(&mut s, &mut dec)?);
                 read_int(&mut s, &mut dec)?; // incarnation
                 let items = read_wire_bytes(&mut s, &mut dec)?;
                 let buf_len = read_int(&mut s, &mut dec)?.max(0) as usize;
@@ -162762,7 +162818,7 @@ fn after_auth(
                 w.send(&mut s, &mut enc)?;
             }
             x if x == OP_BATCH_SET_BPB => {
-                let h = read_int(&mut s, &mut dec)?;
+                let h = lazy_obj(read_int(&mut s, &mut dec)?);
                 let bpb = read_wire_bytes(&mut s, &mut dec)?;
                 match batches.get_mut(&h) {
                     Some(b) => {
@@ -162775,7 +162831,7 @@ fn after_auth(
             x if x == OP_BATCH_REGBLOB => {
                 // p_batch_regblob: statement, the EXISTING blob's id, the
                 // batch id that names it in the messages (both xdr_quad)
-                let h = read_int(&mut s, &mut dec)?;
+                let h = lazy_obj(read_int(&mut s, &mut dec)?);
                 let exist = quad_wire(&read_n(&mut s, &mut dec, 8)?).to_vec();
                 let batch_id = quad_wire(&read_n(&mut s, &mut dec, 8)?).to_vec();
                 match batches.get_mut(&h) {
@@ -162791,7 +162847,7 @@ fn after_auth(
                 // bytes of the stream (4-aligned; the engine's xdr carries
                 // a header split across packets along, the bytes are the
                 // client's stream in order)
-                let h = read_int(&mut s, &mut dec)?;
+                let h = lazy_obj(read_int(&mut s, &mut dec)?);
                 let len = read_int(&mut s, &mut dec)?.max(0) as u64;
                 match (batches.get_mut(&h), database.as_mut()) {
                     (Some(b), Some(db)) => {
@@ -162815,7 +162871,7 @@ fn after_auth(
                 }
             }
             x if x == OP_BATCH_EXEC => {
-                let h = read_int(&mut s, &mut dec)?;
+                let h = lazy_obj(read_int(&mut s, &mut dec)?);
                 let op_tr = read_int(&mut s, &mut dec)?;
                 // this op acts on the transaction it NAMES: its temp
                 // blobs, its own info, its request - none of which
@@ -162964,7 +163020,7 @@ fn after_auth(
             x if x == OP_BATCH_RLS || x == OP_BATCH_CANCEL => {
                 // a release of a batch already superseded or gone is
                 // answered clean: the client's release() never raises
-                let h = read_int(&mut s, &mut dec)?;
+                let h = lazy_obj(read_int(&mut s, &mut dec)?);
                 if x == OP_BATCH_CANCEL {
                     if let Some(b) = batches.get_mut(&h) {
                         b.msgs.clear(); // IBatch::cancel: the queue, not the batch
@@ -162980,7 +163036,7 @@ fn after_auth(
                 respond(&mut s, &mut enc, 0)?;
             }
             x if x == OP_FETCH || x == OP_FETCH_SCROLL => {
-                let h = read_int(&mut s, &mut dec)?; // stmt
+                let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt
                 TRACE_FETCH.with(|c| c.set(Some(h)));
                 use_stmt!(h);
                 // the client's declared OUTPUT-message BLR travels on
@@ -163723,7 +163779,7 @@ fn after_auth(
                 w.send(&mut s, &mut enc)?;
             }
             x if x == OP_FREE_STATEMENT => {
-                let h = read_int(&mut s, &mut dec)?; // stmt
+                let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt
                 let how = read_int(&mut s, &mut dec)?; // 1 close, 2 drop, 4 unprepare
                 if how & 3 != 0 {
                     trace_cursor_closed(h);
@@ -164154,7 +164210,7 @@ fn after_auth(
                         let id = encode_blob_id(0, u64::from(temp));
                         let mut w = W::default();
                         w.int(OP_RESPONSE)
-                            .int(next_blob_handle)
+                            .int(handed_out(next_blob_handle))
                             // xdr_quad: the two ISC_QUAD memory words, each
                             // big-endian on the wire (see quad_wire)
                             .int(i32::from_le_bytes(id[0..4].try_into().unwrap()))
@@ -164173,7 +164229,7 @@ fn after_auth(
                 // p_sgmt: handle, length, the segment cstring - ONE raw
                 // segment for put (server.cpp:5500), [u16 LE len][bytes]*
                 // for batch (server.cpp:5510)
-                let handle = read_int(&mut s, &mut dec)?;
+                let handle = lazy_obj(read_int(&mut s, &mut dec)?);
                 read_int(&mut s, &mut dec)?; // p_sgmt_length
                 let data = read_wire_bytes(&mut s, &mut dec)?;
                 let temp = write_blobs.get(&handle).copied();
@@ -164198,7 +164254,7 @@ fn after_auth(
                 }
             }
             x if x == OP_CANCEL_BLOB => {
-                let handle = read_int(&mut s, &mut dec)?;
+                let handle = lazy_obj(read_int(&mut s, &mut dec)?);
                 if let Some(temp) = write_blobs.remove(&handle) {
                     if let Some(db) = database.as_mut() {
                         db.temp_blobs.remove(&temp); // BLB_cancel: the temp blob is gone
@@ -164344,13 +164400,13 @@ fn after_auth(
                             );
                         }
                         blobs.insert(next_blob_handle, rb);
-                        respond(&mut s, &mut enc, next_blob_handle)?;
+                        respond(&mut s, &mut enc, handed_out(next_blob_handle))?;
                     }
                     None => respond_error(&mut s, &mut enc, GDS_BAD_BLOB_ID)?,
                 }
             }
             x if x == OP_GET_SEGMENT => {
-                let handle = read_int(&mut s, &mut dec)?;
+                let handle = lazy_obj(read_int(&mut s, &mut dec)?);
                 let buf_len = read_int(&mut s, &mut dec)?.max(4) as usize;
                 read_int(&mut s, &mut dec)?; // p_sgmt_length, unused here
                 match blobs.get_mut(&handle) {
@@ -164603,7 +164659,7 @@ fn after_auth(
             x if x == OP_INFO_BLOB => {
                 // p_info: handle, incarnation, items, buffer length - on a
                 // read handle or a write handle (the blob being put)
-                let handle = read_int(&mut s, &mut dec)?;
+                let handle = lazy_obj(read_int(&mut s, &mut dec)?);
                 read_int(&mut s, &mut dec)?;
                 let items = read_wire_bytes(&mut s, &mut dec)?;
                 let buf_len = read_int(&mut s, &mut dec)?.max(0) as usize;
@@ -164628,7 +164684,7 @@ fn after_auth(
                 // p_seek: handle, mode (0 start, 1 current, 2 end), offset;
                 // the new position answers in p_resp_blob_id's low word
                 // (server.cpp seek_blob)
-                let handle = read_int(&mut s, &mut dec)?;
+                let handle = lazy_obj(read_int(&mut s, &mut dec)?);
                 let mode = read_int(&mut s, &mut dec)?;
                 let offset = read_int(&mut s, &mut dec)?;
                 match blobs.get_mut(&handle) {
@@ -164647,7 +164703,7 @@ fn after_auth(
                 }
             }
             x if x == OP_CLOSE_BLOB => {
-                let handle = read_int(&mut s, &mut dec)?;
+                let handle = lazy_obj(read_int(&mut s, &mut dec)?);
                 if let Some(temp) = write_blobs.remove(&handle) {
                     // closed: storable from now on (blb.cpp:1247)
                     if let Some(tb) = database.as_mut().and_then(|db| db.temp_blobs.get_mut(&temp)) {
@@ -165140,7 +165196,7 @@ fn after_auth(
             // connection mid-request, and libfbclient SEGFAULTS on that
             // (it took the whole firebird-qa run down with it).
             x if x == OP_EXECUTE2 => {
-                let h = read_int(&mut s, &mut dec)?; // stmt
+                let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt
                 use_stmt!(h);
                 cursors.remove(&h); // a fresh execute opens a fresh cursor
                 scroll.remove(&h);

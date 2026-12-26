@@ -193,6 +193,20 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-26 — deferred packets: a small statement 1.6-1.8x faster (`wire`)
+
+- The server grants `ptype_lazy_send` when the client offers it, as the
+  engine does: the client stops waiting on the packets whose answers it
+  can take later - a statement's allocation rides with its prepare, a
+  SELECT's execute with its first fetch (the prepare answer's object
+  carries STMT_DEFER_EXECUTE for a SELECT), a free with the next packet,
+  a blob's open with its info. The object the client has not heard the
+  handle of travels as INVALID_OBJECT - an XDR short, so -1 on the wire -
+  and names the last handle handed out. strace counted six round trips
+  per small statement; server CPU was a fifth of its wall time. 2000 key
+  lookups: 0.61 to 0.38 ms each (the engine 0.30-0.55); an index range
+  of 201 rows 1.0 to 0.57 ms. `FC_WIRE_LAZY=0` keeps batch sending.
+
 ## 2026-12-26 — keyed hits fetched page by page; bench on the monotonic clock (`exe`, `qa`)
 
 - An index lookup's hits come sorted by record number, so a range runs
