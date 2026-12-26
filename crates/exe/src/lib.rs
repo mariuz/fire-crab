@@ -11832,12 +11832,59 @@ impl<'a> Exec<'a> {
     /// operands do not contribute; integer AVG truncates (sum/count
     /// in integer division). A zero-row source with NO group keys
     /// still yields ONE row - the aggregate of the empty set.
+    /// `SELECT COUNT(*) FROM T` - no group, no filter, every item a bare
+    /// COUNT(*), over one relation this request has not written: the
+    /// visible records COUNTED, none of them presented. The general path
+    /// presented every row into values, framed it, and dropped it all
+    /// again for a number no column feeds - 40% of a full-scan COUNT(*)
+    /// was malloc and free (perf, 2026-12-26). None takes that path.
+    #[allow(clippy::type_complexity)]
+    fn count_star_only(&mut self, agg: &Aggregate) -> Result<Option<(Vec<Vec<Value>>, Option<Vec<SlotDesc>>)>, String> {
+        let src = &agg.source;
+        let Stream::Relation { name, .. } = &src.stream else { return Ok(None) };
+        if !agg.group_by.is_empty()
+            || agg.map.is_empty()
+            || !agg.map.iter().all(|(_, m)| matches!(m, MapItem::Agg(v, None) if *v == blr::AGG_COUNT))
+            || src.boolean.is_some()
+            || !src.sort.is_empty()
+            || src.first.is_some()
+            || src.skip.is_some()
+            || !src.project.is_empty()
+            || !src.plan_indices.is_empty()
+            || src.singular
+            || src.lock
+        {
+            return Ok(None);
+        }
+        let Some(rel) = resolve_relation(self.file, self.page_size, name) else { return Ok(None) };
+        if self.overlay.contains_key(&rel) || self.stored.contains(&rel) {
+            return Ok(None);
+        }
+        self.has_pages(rel, name)?;
+        let tips = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
+        let mut n: i64 = 0;
+        visible_rows_now_each(self.file, self.page_size, rel, &tips, &mut |_| n += 1);
+        let width = agg.map.iter().map(|(s, _)| *s as usize + 1).max().unwrap_or(0);
+        let mut row = vec![Value::Null; width];
+        let mut descs = vec![SlotDesc { dtype: fire_crab_ods::format::dtype::LONG, len: 4, charset: 0, coll: 0 }; width];
+        for (slot, _) in &agg.map {
+            row[*slot as usize] = Value::Int(n);
+            descs[*slot as usize] = SlotDesc { dtype: fire_crab_ods::format::dtype::INT64, len: 8, charset: 0, coll: 0 };
+        }
+        // (the general path stamps no descriptors when the source had no
+        // row - the same here)
+        Ok(Some((vec![row], if n == 0 { None } else { Some(descs) })))
+    }
+
     fn open_aggregate(
         &mut self,
         agg: &Aggregate,
     ) -> Result<(Vec<Vec<Value>>, Option<Vec<SlotDesc>>), String> {
         if matches!(agg.source.stream, Stream::Aggregate(_)) {
             return Err("aggregate over an aggregate unconverted".into());
+        }
+        if let Some(out) = self.count_star_only(agg)? {
+            return Ok(out);
         }
         let source_bindings = self.open_rse(&agg.source)?;
         // the output descriptors stamp the aggregate's frames for

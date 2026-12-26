@@ -193,6 +193,15 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-26 — a bare COUNT(*) counts, 2.8x faster (`exe`)
+
+- `SELECT COUNT(*) FROM T` with no group, filter or limit, over a relation
+  the request has not written, counts the visible records without
+  presenting them. perf (a flat `cpu-clock:u` profile of fcwire) put 40%
+  of the general path in malloc and free: every row presented into
+  values, framed and dropped for a number no column feeds. 300 runs over
+  20000 rows: 4092 ms to 1451 ms.
+
 ## 2026-12-26 — the two slowest batteries 25x and 13x faster (`qa`)
 
 - `battery-dsql-proc-blr`, the sweep's slowest gate (787 s), started
