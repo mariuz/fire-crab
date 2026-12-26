@@ -256,7 +256,7 @@ refused "1 order by an unknown column: the engine's -206" "DELETE FROM R1 ORDER 
 refused "1 rows (subquery) - recorded" "DELETE FROM R1 ROWS (SELECT 2 FROM RDB\$DATABASE) RETURNING ID; ROLLBACK;" "ID|1|2"
 refused "1 a PLAN in a DML - recorded" "DELETE FROM R1 PLAN (R1 NATURAL) ROWS 1 RETURNING ID; ROLLBACK;" "ID|1"
 refused "1 through a view - recorded" "DELETE FROM RV ORDER BY ID DESC ROWS 1 RETURNING ID; ROLLBACK;" "ID|5"
-differs "1 rows 0 to 2 WITH RETURNING: the engine raises at fetch, after the header - here at execute" "DELETE FROM R1 ROWS 0 TO 2 RETURNING ID;" "ID|Statement failed, SQLSTATE = 42000|Invalid parameter to OFFSET or SKIP. Only integers >= 0 are allowed." "Statement failed, SQLSTATE = 42000|Invalid parameter to OFFSET or SKIP. Only integers >= 0 are allowed."
+pin "1 rows 0 to 2 WITH RETURNING: raised at fetch, after the header - here too, the execute deferred to the fetch (ptype_lazy_send)" "DELETE FROM R1 ROWS 0 TO 2 RETURNING ID;" "ID|Statement failed, SQLSTATE = 42000|Invalid parameter to OFFSET or SKIP. Only integers >= 0 are allowed."
 
 echo "--- 2. IF [NOT] EXISTS"
 pin "2 create table if not exists over a table" "CREATE TABLE IF NOT EXISTS IE1 (Z INTEGER); COMMIT; SELECT COUNT(*) FROM RDB\$RELATION_FIELDS WHERE RDB\$RELATION_NAME = 'IE1';" "COUNT|2"

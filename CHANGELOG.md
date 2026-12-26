@@ -206,6 +206,14 @@ The upstream suite: 1271 of 2893.
   per small statement; server CPU was a fifth of its wall time. 2000 key
   lookups: 0.61 to 0.38 ms each (the engine 0.30-0.55); an index range
   of 201 rows 1.0 to 0.57 ms. `FC_WIRE_LAZY=0` keeps batch sending.
+- A fetch after a deferred execute that FAILED answers an error, as the
+  engine's `checkCursor()` does: the client reads the execute's error only
+  while it waits on that fetch, and raises it when the fetch ends in an
+  error too. Answered as an empty end of rows, the error was never shown.
+  An execute-time error now prints after the column header, as the
+  engine's does (`ddlref`: `DELETE .. ROWS 0 TO 2 RETURNING` is now the
+  engine's output exactly - promoted to a pin; two recorded refusals in
+  `builtins` and `fnargs` gain the header).
 
 ## 2026-12-26 — keyed hits fetched page by page; bench on the monotonic clock (`exe`, `qa`)
 

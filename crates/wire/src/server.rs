@@ -381,6 +381,7 @@ impl W {
         if crate::trace::any() {
             trace_on_send(&self.buf);
         }
+        note_response_status(&self.buf);
         let compressed = ZIN.with(|z| z.borrow().is_some());
         let framed: Vec<u8> = if compressed {
             let mut v = Vec::new();
@@ -4373,6 +4374,52 @@ fn lazy_obj(h: i32) -> i32 {
     } else {
         h
     }
+}
+
+thread_local! {
+    /// whether the last op_response this connection sent carried an error
+    static SENT_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// the statement the current op_execute / op_execute2 runs
+    static EXEC_HANDLE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    /// statements whose last execute FAILED - no cursor open
+    static EXEC_FAILED: std::cell::RefCell<std::collections::HashSet<i32>> = std::cell::RefCell::new(Default::default());
+}
+
+/// An op_response's status vector, read off the packet as it leaves:
+/// op, object, blob id, the data (length + padding), then the vector -
+/// `isc_arg_gds <code>` with a non-zero code is an error.
+fn note_response_status(buf: &[u8]) {
+    let at = |i: usize| buf.get(i..i + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    if at(0) != Some(OP_RESPONSE) {
+        return;
+    }
+    let Some(len) = at(16) else { return };
+    let v = 20 + ((len.max(0) as usize + 3) & !3);
+    SENT_ERROR.with(|e| e.set(at(v) == Some(1) && at(v + 4).is_some_and(|c| c != 0)));
+}
+
+/// THE FETCH AFTER A FAILED DEFERRED EXECUTE. Under lazy sending a
+/// SELECT's execute rides with its first fetch, and the client reads the
+/// execute's error only while it waits on that fetch: it keeps the error
+/// and raises it when the fetch ends in an error too - the engine's
+/// `checkCursor()` ("cursor is not open", server.cpp fetch). Answered as
+/// an empty end of rows instead, the error was never shown (ddlref: a
+/// `DELETE .. ROWS 0 TO 2 RETURNING` printed nothing). Called at the top
+/// of each op: the previous op's execute is judged by what it sent.
+fn settle_exec(prev_op: i32) {
+    if prev_op != OP_EXECUTE && prev_op != OP_EXECUTE2 {
+        return;
+    }
+    let Some(h) = EXEC_HANDLE.with(|x| x.take()) else { return };
+    let failed = SENT_ERROR.with(|e| e.get());
+    EXEC_FAILED.with(|f| {
+        let mut f = f.borrow_mut();
+        if failed { f.insert(h); } else { f.remove(&h); }
+    });
+}
+
+fn exec_failed(h: i32) -> bool {
+    LAZY_WIRE.with(|l| l.get()) && EXEC_FAILED.with(|f| f.borrow().contains(&h))
 }
 
 fn handed_out(h: i32) -> i32 {
@@ -160135,6 +160182,7 @@ fn after_auth(
             Err(_) => break,
         };
         if std::env::var("FC_SRV_TRACE").is_ok() { eprintln!("[srv] op-loop got op = {}", op); }
+        settle_exec(last_op);
         last_op = op;
         trace_op(op);
         // no statement is running: the last one's deadline is not this op's
@@ -161425,6 +161473,7 @@ fn after_auth(
             x if x == OP_EXECUTE => {
                 let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt
                 use_stmt!(h);
+                EXEC_HANDLE.with(|x| x.set(Some(h)));
                 cursors.remove(&h); // a fresh execute opens a fresh cursor
                 scroll.remove(&h);
                 // ...and a fresh execute runs the PREPARED plan, not what
@@ -163065,6 +163114,13 @@ fn after_auth(
                 };
                 if std::env::var("FC_SRV_TRACE").is_ok() {
                     eprintln!("[srv] fetch: {:?} (want {}, op {} pos {})", stmt_sql.trim(), want, fop, fpos);
+                }
+                // its deferred execute failed: no cursor is open, and the
+                // fetch ends in an error so the client raises the
+                // execute's ([settle_exec])
+                if exec_failed(h) {
+                    respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
+                    continue;
                 }
                 // kicked by a forced shutdown: the engine's vector, no work
                 if let Some(why) = database.as_ref().and_then(|d| d.kick_reason()) {
@@ -165198,6 +165254,7 @@ fn after_auth(
             x if x == OP_EXECUTE2 => {
                 let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt
                 use_stmt!(h);
+                EXEC_HANDLE.with(|x| x.set(Some(h)));
                 cursors.remove(&h); // a fresh execute opens a fresh cursor
                 scroll.remove(&h);
                 // ...and a fresh execute runs the PREPARED plan, not what
