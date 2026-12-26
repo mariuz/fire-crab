@@ -81,7 +81,8 @@ v0.5.67 (2026-12-25) explained plans of outer chains led by an inner join,
 v0.5.68 (2026-12-26) outer chains with an inner join after a LEFT one,
 v0.5.69 (2026-12-26) several inner joins after an outer river,
 v0.5.70 (2026-12-26) explained trees of the hashes in outer chains,
-v0.5.71 (2026-12-26) an outer river read by an index, hashed. The full per-increment record is the git
+v0.5.71 (2026-12-26) an outer river read by an index, hashed,
+v0.5.72 (2026-12-26) an inner head in an outer river. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -152,6 +153,12 @@ The upstream suite: 1267 of 2893.
 Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
+
+## v0.5.72 — 2026-12-26
+
+Outer chains with an inner head, LEFT joins and an inner join after them
+plan as the engine plans them: all 300 generated outer chains. The full sweep: 659 gates, 31,380 checks the same as the engine.
+The upstream suite: 1273 of 2893.
 
 ## 2026-12-26 — an inner head in an outer river (`crates/opt`, `crates/wire`)
 
