@@ -193,6 +193,24 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-26 — the two slowest batteries 25x and 13x faster (`qa`)
+
+- `battery-dsql-proc-blr`, the sweep's slowest gate (787 s), started
+  `isql` twice per cell, about 2600 attachments to the engine. Its cells
+  are recorded now and judged at the end: the engine creates every
+  procedure in one session and hands every stored BLR back in a second,
+  and its throwaway database runs with forced writes off (each commit's
+  sync was most of what was left). 31 s alone, the same 1607 verdicts in
+  the same order.
+- `battery-dsql-view-blr` the same way: 83 s to 6.5 s alone, its output
+  byte for byte the old one's (241 cells).
+- Ranked by `FC_SRV_TRACE` over the 1620 upstream tests that fail: the
+  first refusal a test meets is a COLLATION in 137 (a user collation -
+  `CREATE COLLATION .. FROM UNICODE CASE INSENSITIVE`, the domains and
+  columns typed by one - or a single-byte set's built-in one), CREATE OR
+  ALTER in 98, a subquery shape in 80, a system table query in 75,
+  EXECUTE BLOCK in 40, a window function in 39, `RDB$DB_KEY` in 34.
+
 ## v0.5.74 — 2026-12-26
 
 FULL joins: turned by the WHERE as the engine turns them, a FULL river

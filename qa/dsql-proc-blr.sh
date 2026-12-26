@@ -18,6 +18,7 @@
 set -u
 FCDSQL="${FCDSQL:-$(dirname "$0")/../target/release/fcdsql}"
 ISQL="${ISQL:-isql}"
+GFIX="${GFIX:-gfix}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 D=/tmp/fbhandson
 DB="$D/fc-dsqlproc.fdb"
@@ -58,6 +59,10 @@ CREATE FUNCTION GF2 (A INTEGER, B INTEGER) RETURNS INTEGER AS BEGIN RETURN A * B
 SET TERM ; ^
 COMMIT;
 EOF
+# a throwaway database: its 1600 committed procedures need no forced
+# writes (each commit's sync was most of the battery's time; the stored
+# BLR does not depend on it)
+"$GFIX" -write async -user "$U" -pas "$P" "$DB" >/dev/null 2>&1 || true
 
 # THE TYPED CATALOG the server hands the compiler (fire_crab_dsql::set_catalog_typed):
 # the gate's tables with their column types, so the shapes that unify a column's
@@ -69,40 +74,60 @@ export FCDSQL_CATALOG="EMPLOYEE(EMP_NO INTEGER, DEPT_ID INTEGER, SALARY INTEGER,
 
 fail=0
 n=0
+# Each cell is RECORDED here and judged at the end: the engine runs every
+# CREATE PROCEDURE in ONE isql session and hands every stored BLR back in
+# a second (two attachments, where a cell each cost two - 2600 isql runs
+# made this the sweep's slowest gate, 787 s). The verdicts print in the
+# cells' order, with the same text as before.
+CELLS="$(mktemp -d)"; trap 'rm -rf "$CELLS"' EXIT
 check() { # <create procedure statement>
     n=$((n + 1))
-    name="GP$n"
-    stmt="CREATE PROCEDURE $name ${1}"
-    got=$("$FCDSQL" "$stmt")
-    "$ISQL" -q -b -user "$U" -pas "$P" "$DB" >/dev/null 2>&1 <<SQL
-SET TERM ^ ;
-$stmt^
-SET TERM ; ^
-COMMIT;
-SQL
-    want=$("$ISQL" -q -b -user "$U" -pas "$P" "$DB" 2>/dev/null <<SQL | tr -d ' \n'
-SET HEADING OFF;
-SELECT CAST(CAST(RDB\$PROCEDURE_BLR AS BLOB SUB_TYPE 0) AS VARCHAR(2500) CHARACTER SET OCTETS) FROM RDB\$PROCEDURES WHERE RDB\$PROCEDURE_NAME = '$name';
-SQL
-)
-    if [ -z "$want" ]; then
-        echo "DIFF [$stmt] - the engine did not store a procedure (bad battery statement?)"
-        fail=1
-    elif [ "$got" = "$want" ]; then
-        echo "OK   $stmt"
-    else
-        echo "DIFF $stmt"
-        echo "     engine: $want"
-        echo "     fcdsql: $got"
-        fail=1
-    fi
+    printf '%s\n' "C $n" >> "$CELLS/order"
+    printf 'CREATE PROCEDURE GP%s %s' "$n" "$1" > "$CELLS/s$n"
+    "$FCDSQL" "CREATE PROCEDURE GP$n ${1}" > "$CELLS/g$n"
 }
+r=0
 refuse() {
-    if [ "$("$FCDSQL" "$1")" = "REFUSED" ]; then
-        echo "OK   refused: $1"
-    else
-        echo "DIFF [$1] compiled instead of refusing"; fail=1
-    fi
+    r=$((r + 1))
+    printf '%s\n' "R $r" >> "$CELLS/order"
+    printf '%s' "$1" > "$CELLS/r$r"
+    "$FCDSQL" "$1" > "$CELLS/rg$r"
+}
+judge() {
+    # the engine: every procedure, each committed on its own (a failing
+    # one leaves no row and the rest still run - no -b)
+    {
+        echo "SET TERM ^ ;"
+        for k in $(seq 1 "$n"); do cat "$CELLS/s$k"; echo "^"; echo "COMMIT^"; done
+        echo "SET TERM ; ^"
+    } | "$ISQL" -q -user "$U" -pas "$P" "$DB" >/dev/null 2>&1
+    "$ISQL" -q -user "$U" -pas "$P" "$DB" 2>/dev/null <<SQL | awk '$1 == "NAME" { name = $2 } $1 == "BLR" { print name, $2 }' > "$CELLS/want"
+SET LIST ON;
+SELECT TRIM(RDB\$PROCEDURE_NAME) AS NAME, CAST(CAST(RDB\$PROCEDURE_BLR AS BLOB SUB_TYPE 0) AS VARCHAR(2500) CHARACTER SET OCTETS) AS BLR FROM RDB\$PROCEDURES WHERE RDB\$PROCEDURE_NAME STARTING WITH 'GP';
+SQL
+    while read -r kind k; do
+        if [ "$kind" = R ]; then
+            if [ "$(cat "$CELLS/rg$k")" = "REFUSED" ]; then
+                echo "OK   refused: $(cat "$CELLS/r$k")"
+            else
+                echo "DIFF [$(cat "$CELLS/r$k")] compiled instead of refusing"; fail=1
+            fi
+            continue
+        fi
+        stmt=$(cat "$CELLS/s$k"); got=$(cat "$CELLS/g$k")
+        want=$(awk -v nm="GP$k" '$1 == nm { print $2 }' "$CELLS/want")
+        if [ -z "$want" ]; then
+            echo "DIFF [$stmt] - the engine did not store a procedure (bad battery statement?)"
+            fail=1
+        elif [ "$got" = "$want" ]; then
+            echo "OK   $stmt"
+        else
+            echo "DIFF $stmt"
+            echo "     engine: $want"
+            echo "     fcdsql: $got"
+            fail=1
+        fi
+    done < "$CELLS/order"
 }
 
 # --- the battery -------------------------------------------------------
@@ -2223,4 +2248,5 @@ check "RETURNS (R1 INTEGER) AS BEGIN BEGIN UPDATE EMPLOYEE SET SALARY = (SELECT 
 # subquery has contexts of its own (compiled since 2026-12-20)
 check "RETURNS (R1 INTEGER) AS BEGIN UPDATE OR INSERT INTO EMPLOYEE (EMP_NO, SALARY) VALUES (1, (SELECT MAX(AMT) FROM SRC)) MATCHING (EMP_NO); SUSPEND; END"
 
+judge
 exit $fail

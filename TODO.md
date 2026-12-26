@@ -586,6 +586,18 @@ What it takes to make it a workflow, in the order to do it:
       `sudo -n rm` fallbacks in other gates are harmless (a plain `rm` follows).
 - [ ] The engine's `pthread_mutex_trylock failed. Error code 22` under parallel sweeps (2026-10-02 .. 10-04) did
       not recur in the two `-j 8` sweeps of 2026-12-12; `qa/sweep.sh` still probes the engine before and after.
+- [ ] **SPEED OF THE TESTS** (2026-12-26): the sweep's gates add up to 14,364 s (`qa/sweep-times.txt`),
+      so at `-j 8` no sweep beats ~30 min; the 52 gates over 60 s hold 45% of it. A battery that
+      starts `isql` per cell pays an attachment each: `battery-dsql-proc-blr` 787 s to 31 s and
+      `battery-dsql-view-blr` 83 s to 6.5 s by judging their cells in two sessions at the end, with
+      forced writes off on their throwaway databases (2026-12-26). Next by size: fkaction (372 s),
+      battery-exe-run-blr (315), planline (231), dmlcheck (197), battery-blb-levels (151),
+      battery-opt-plans (145) - each read for its per-cell cost first.
+- [ ] **SPEED, 2026-12-26 figures** (`qa/bench.sh 4699 20000`, alone): correlated EXISTS 19.3x the
+      engine (34.6 ms, 1.8), an index range of 1% 10.6x (2.44 ms, 0.23), COUNT(*) over a full scan
+      10.3x (24.7 ms, 2.39 - it was 8.8 ms on 2026-12-16: slower since), a 10000-step EXECUTE BLOCK
+      2.6x, filtered scans / LIKE / SUM / IN 2.0-2.5x, joins / GROUP BY / DISTINCT / fetch 1.6-1.8x;
+      a window ROW_NUMBER, an UPDATE of 1% rolled back and an attachment are FASTER here (0.10-0.74).
 - [ ] **SPEED, beside the engine** (`qa/bench.sh`; 2026-12-12 after the catalog memo: small statements
       4-5x the engine, scans 2-5x, and these far worse):
       - [x] a PSQL expression the body grammar cannot hold is answered as `SELECT <expr> FROM RDB$DATABASE`,

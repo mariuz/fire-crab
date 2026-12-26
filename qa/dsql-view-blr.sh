@@ -19,6 +19,7 @@
 set -u
 FCDSQL="${FCDSQL:-$(dirname "$0")/../target/release/fcdsql}"
 ISQL="${ISQL:-isql}"
+GFIX="${GFIX:-gfix}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 D=/tmp/fbhandson
 DB="$D/fc-dsqlblr.fdb"
@@ -55,40 +56,62 @@ CREATE TABLE PROJECT (
 );
 COMMIT;
 EOF
+# a throwaway database: no forced writes for its per-view commits (the
+# stored BLR does not depend on it)
+"$GFIX" -write async -user "$U" -pas "$P" "$DB" >/dev/null 2>&1 || true
 
 fail=0
 n=0
+# Each cell is RECORDED here and judged at the end: the engine creates
+# every view in ONE isql session and hands every stored BLR back in a
+# second (two attachments, where a cell each cost two). The verdicts print
+# in the cells' order, with the same text as before.
+CELLS="$(mktemp -d)"; trap 'rm -rf "$CELLS"' EXIT
+r=0
 check() { # <select statement>
     n=$((n + 1))
-    v="GV$n"
-    got=$("$FCDSQL" "$1")
-    "$ISQL" -q -b -user "$U" -pas "$P" "$DB" >/dev/null 2>&1 <<SQL
-CREATE VIEW $v AS $1;
-COMMIT;
-SQL
-    want=$("$ISQL" -q -b -user "$U" -pas "$P" "$DB" 2>/dev/null <<SQL | tr -d ' \n'
-SET HEADING OFF;
-SELECT CAST(CAST(RDB\$VIEW_BLR AS BLOB SUB_TYPE 0) AS VARCHAR(250) CHARACTER SET OCTETS) FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = '$v';
-SQL
-)
-    if [ -z "$want" ]; then
-        echo "DIFF [$1] - the engine did not store a view (bad battery statement?)"
-        fail=1
-    elif [ "$got" = "$want" ]; then
-        echo "OK   $1"
-    else
-        echo "DIFF $1"
-        echo "     engine: $want"
-        echo "     fcdsql: $got"
-        fail=1
-    fi
+    printf '%s\n' "C $n" >> "$CELLS/order"
+    printf '%s' "$1" > "$CELLS/s$n"
+    "$FCDSQL" "$1" > "$CELLS/g$n"
 }
 refuse() { # <statement fire-crab-dsql must refuse>
-    if [ "$("$FCDSQL" "$1")" = "REFUSED" ]; then
-        echo "OK   refused: $1"
-    else
-        echo "DIFF [$1] compiled instead of refusing"; fail=1
-    fi
+    r=$((r + 1))
+    printf '%s\n' "R $r" >> "$CELLS/order"
+    printf '%s' "$1" > "$CELLS/r$r"
+    "$FCDSQL" "$1" > "$CELLS/rg$r"
+}
+judge() {
+    # every view, each committed on its own (a failing one leaves no row
+    # and the rest still run - no -b)
+    for k in $(seq 1 "$n"); do printf 'CREATE VIEW GV%s AS %s;\nCOMMIT;\n' "$k" "$(cat "$CELLS/s$k")"; done \
+        | "$ISQL" -q -user "$U" -pas "$P" "$DB" >/dev/null 2>&1
+    "$ISQL" -q -user "$U" -pas "$P" "$DB" 2>/dev/null <<SQL | awk '$1 == "NAME" { name = $2 } $1 == "BLR" { print name, $2 }' > "$CELLS/want"
+SET LIST ON;
+SELECT TRIM(RDB\$RELATION_NAME) AS NAME, CAST(CAST(RDB\$VIEW_BLR AS BLOB SUB_TYPE 0) AS VARCHAR(250) CHARACTER SET OCTETS) AS BLR FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME STARTING WITH 'GV' AND RDB\$VIEW_BLR IS NOT NULL;
+SQL
+    while read -r kind k; do
+        if [ "$kind" = R ]; then
+            if [ "$(cat "$CELLS/rg$k")" = "REFUSED" ]; then
+                echo "OK   refused: $(cat "$CELLS/r$k")"
+            else
+                echo "DIFF [$(cat "$CELLS/r$k")] compiled instead of refusing"; fail=1
+            fi
+            continue
+        fi
+        stmt=$(cat "$CELLS/s$k"); got=$(cat "$CELLS/g$k")
+        want=$(awk -v nm="GV$k" '$1 == nm { print $2 }' "$CELLS/want")
+        if [ -z "$want" ]; then
+            echo "DIFF [$stmt] - the engine did not store a view (bad battery statement?)"
+            fail=1
+        elif [ "$got" = "$want" ]; then
+            echo "OK   $stmt"
+        else
+            echo "DIFF $stmt"
+            echo "     engine: $want"
+            echo "     fcdsql: $got"
+            fail=1
+        fi
+    done < "$CELLS/order"
 }
 
 # --- the battery: fresh statements, none of them unit-test pins --------
@@ -410,4 +433,5 @@ check "SELECT EMP_NO FROM EMPLOYEE WHERE HIRED = DATE '2024-2-1'"
 check "SELECT CAST('99' AS DECFLOAT(34)) AS X FROM EMPLOYEE UNION ALL SELECT CAST(1 AS DECFLOAT(16)) FROM EMPLOYEE"
 # (1 check above)
 
+judge
 exit $fail
