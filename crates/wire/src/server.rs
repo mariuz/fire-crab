@@ -67190,6 +67190,12 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
     } else {
         explained
     };
+    // a FULL pair heading a three-stream chain, no WHERE
+    let explained = if explained.is_empty() && full_chain && pieces.len() == 3 && wher.is_none() && group.is_none() && having.is_none() && !calls_aggregate {
+        full_head_explained(db, proj, table, &up_tab, &line).unwrap_or_default()
+    } else {
+        explained
+    };
     // a two-stream FULL join: its two LEFT halves' trees under one node
     let explained = if explained.is_empty() && pieces.len() == 2 && order.is_none() && group.is_none() && having.is_none() && !calls_aggregate && find_word(&up_tab, "FULL", 0).is_some() {
         full_pair_explained(db, proj, table, &up_tab, wher.is_some()).unwrap_or_default()
@@ -67197,6 +67203,66 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
         explained
     };
     Some((format!("\n{line}"), explained))
+}
+
+/// THE EXPLAINED TREE OF A CHAIN A FULL PAIR HEADS, `A FULL JOIN B ON c
+/// <J> T ON d` (measured on 2182): the tree of the chain with the pair a
+/// LEFT join, its pair's subtree - that LEFT join's own tree - replaced by
+/// the pair's `Full Outer Join`. Only where the two are one plan: the
+/// FULL chain's plan line with the pair written as its LEFT half is the
+/// LEFT chain's line (the river's cardinality, which may order a hash,
+/// differs between them).
+fn full_head_explained(db: &Option<Database>, proj: &str, table: &str, up_tab: &str, line: &str) -> Option<String> {
+    if up_tab.len() != table.len() {
+        return None;
+    }
+    let j1 = find_word(up_tab, "JOIN", 0)?;
+    let before = up_tab[..j1].trim_end();
+    let before = before.strip_suffix("OUTER").map(str::trim_end).unwrap_or(before);
+    let k = before.strip_suffix("FULL")?.len();
+    let j2 = find_word(up_tab, "JOIN", j1 + 4)?;
+    if find_word(&up_tab[j1..j2], "FULL", 0).is_some() || find_word(&up_tab[j1..j2], "RIGHT", 0).is_some() {
+        return None;
+    }
+    // the pair's own text: up to the kind words of the second join
+    let mut pe = up_tab[..j2].trim_end().len();
+    for kw in ["OUTER", "LEFT", "INNER"] {
+        if let Some(b) = up_tab[..pe].strip_suffix(kw) {
+            pe = b.trim_end().len();
+        }
+    }
+    let pair = &table[..pe];
+    let left_pair = format!("{} LEFT{}", &table[..k].trim_end(), &table[k + 4..pe]);
+    let left_chain = format!("{}{}", left_pair, &table[pe..]);
+    let lines_of = |text: &str| -> Vec<String> { text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1).map(str::to_string).collect() };
+    let (full_line, _) = join_plan_text(db, &format!("SELECT {proj} FROM {pair}"))?;
+    let full_tree = lines_of(&full_pair_explained(db, proj, pair, &up_tab[..pe], false)?);
+    let (half_line, half_text) = join_plan_text(db, &format!("SELECT {proj} FROM {left_pair}"))?;
+    let half_tree = lines_of(&half_text);
+    let (chain_line, chain_text) = join_plan_text(db, &format!("SELECT {proj} FROM {left_chain}"))?;
+    let chain_tree = lines_of(&chain_text);
+    let strip = |l: &str| l.trim().strip_prefix("PLAN ").map(str::to_string);
+    let (fl, hl) = (strip(&full_line)?, strip(&half_line)?);
+    if line.trim().replacen(&fl, &hl, 1) != chain_line.trim() || full_tree.is_empty() || half_tree.is_empty() {
+        return None;
+    }
+    // the LEFT pair's subtree in the chain's tree, at some depth
+    let ws = |l: &str| l.len() - l.trim_start().len();
+    let h0 = ws(&half_tree[0]);
+    let at = (0..chain_tree.len()).find(|&i| {
+        i + half_tree.len() <= chain_tree.len()
+            && ws(&chain_tree[i]) >= h0
+            && half_tree.iter().enumerate().all(|(n, h)| {
+                let c = &chain_tree[i + n];
+                ws(c) >= h0 && ws(c) - ws(&chain_tree[i]) == ws(h) - h0 && c.trim_start() == h.trim_start()
+            })
+    })?;
+    let shift = ws(&chain_tree[at]) - h0;
+    let mut out = vec!["Select Expression".to_string()];
+    out.extend(chain_tree[..at].iter().cloned());
+    out.extend(full_tree.iter().map(|l| format!("{}{}", " ".repeat(shift), l)));
+    out.extend(chain_tree[at + half_tree.len()..].iter().cloned());
+    Some(format!("\n{}", out.join("\n")))
 }
 
 /// THE EXPLAINED TREE OF A FULL LAST LINK, `<head> FULL JOIN T ON c`
@@ -67211,6 +67277,7 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
 /// WHERE on the ON's own column of T, which the engine carries into the
 /// head.
 fn full_tail_explained(db: &Option<Database>, proj: &str, table: &str, up_tab: &str, wher: Option<&str>) -> Option<String> {
+    let ws_of = |l: &str| l.len() - l.trim_start().len();
     if up_tab.len() != table.len() {
         return None;
     }
@@ -67229,7 +67296,11 @@ fn full_tail_explained(db: &Option<Database>, proj: &str, table: &str, up_tab: &
     let head = table[..kind_at].trim();
     let tail = table[j + 4..o].trim();
     let c = table[o + 2..].trim();
-    if up_tab[..kind_at].split_whitespace().any(|w| matches!(w, "FULL" | "RIGHT")) {
+    // a FULL pair as the head is read (its reversed tree below); a head
+    // holding a RIGHT join, or more than the pair, is not
+    let head_words: Vec<&str> = up_tab[..kind_at].split_whitespace().collect();
+    let head_full = head_words.contains(&"FULL");
+    if head_words.contains(&"RIGHT") {
         return None;
     }
     // the tail's table and alias, the ON's two columns
@@ -67283,7 +67354,29 @@ fn full_tail_explained(db: &Option<Database>, proj: &str, table: &str, up_tab: &
     let leaf: Vec<String> = one_text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1).map(str::to_string).collect();
     let indexed = leaf.iter().any(|l| l.contains(" Access By ID"));
     let mut reversed: Vec<String> = Vec::new();
-    if indexed {
+    if head_full {
+        // the pair's `Full Outer Join` under a Filter (the ON) however T
+        // reaches it, every read of the driving stream by the ON's index:
+        // its leaf where it drives, its lookup under the Filter already
+        // there where it is the optional side
+        reversed.push("    -> Filter".into());
+        let target = format!(" as \"{ha}\" Full Scan");
+        for (k, l) in head_tree.iter().enumerate() {
+            if indexed && l.ends_with(&target) {
+                let d = ws_of(l);
+                let under_filter = k > 0 && head_tree[k - 1].trim() == "-> Filter" && ws_of(&head_tree[k - 1]) + 4 == d;
+                let skip = if under_filter { 1 } else { 0 };
+                let base = if under_filter { d - 4 } else { d };
+                for x in leaf.iter().skip(skip) {
+                    let x = x.strip_prefix("    ")?;
+                    let extra = if under_filter { x.strip_prefix("    ")? } else { x };
+                    reversed.push(format!("    {}{}", " ".repeat(base + if under_filter { 4 } else { 0 }), extra));
+                }
+            } else {
+                reversed.push(ind(l, 1));
+            }
+        }
+    } else if indexed {
         if leaf.first().map(|l| l.trim()) != Some("-> Filter") || !leaf.iter().any(|l| l.contains("-> Index ")) {
             return None;
         }
