@@ -198,7 +198,7 @@ refuses "... and UNICODE_FSS with it" \
   "SELECT CAST('a' AS VARCHAR(2) CHARACTER SET UNICODE_FSS) FROM RDB\$DATABASE;"
 refuses "a COLLATE with no CHARACTER SET refuses" \
   "SELECT CAST('AB' AS VARCHAR(3) COLLATE UNICODE_CI) FROM RDB\$DATABASE;"
-refuses "a COLLATE other than the set's own refuses" \
+both "a COLLATE other than the set's own (refused until v0.5.76)" \
   "SELECT CAST('AB' AS VARCHAR(3) CHARACTER SET UTF8 COLLATE UNICODE_CI) FROM RDB\$DATABASE;"
 # (a BLOB target is served - see serve-real-blobexpr.sh; a cast to a
 # blob names the blob's OWN character set, not a transliteration of the

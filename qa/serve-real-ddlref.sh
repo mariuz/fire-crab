@@ -369,7 +369,7 @@ pin "7 the describe" "SET SQLDA_DISPLAY ON; SELECT CAST(A AS D_NUM), CAST(S AS D
 refused "7 cast to a CHECKed domain (the hunt's member) - recorded" "SELECT CAST(5 AS D_POS) FROM RDB\$DATABASE;" "CAST|5"
 refused "7 cast to a CHECKed domain, failing - recorded" "SELECT CAST(-5 AS D_POS) FROM RDB\$DATABASE;" "CAST|Statement failed, SQLSTATE = 42000|validation error for CAST, value \"-5\""
 refused "7 cast NULL to a NOT NULL domain - recorded" "SELECT CAST(NULL AS D_NN) FROM RDB\$DATABASE;" "CAST|Statement failed, SQLSTATE = 42000|validation error for CAST, value \"*** null ***\""
-refused "7 cast to a collated domain - recorded" "SELECT CAST('A' AS D_CI) FROM RDB\$DATABASE;" "CAST|A"
+pin "7 cast to a collated domain (recorded until v0.5.76)" "SELECT CAST('A' AS D_CI) FROM RDB\$DATABASE;" "CAST|A"
 refused "7 a domain column with a COLLATE override - recorded" "CREATE TABLE Q4 (V D_VC COLLATE UNICODE_CI); COMMIT; SELECT COUNT(*) FROM RDB\$RELATIONS WHERE RDB\$RELATION_NAME = 'Q4';" "COUNT|1"
 
 echo "--- 8. RECORDED: STILL REFUSED"

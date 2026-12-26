@@ -408,15 +408,15 @@ pin  "14 CONTROL an unreferenced column of a plain table drops" \
      "CREATE TABLE TDQ (A INTEGER, B INTEGER); COMMIT; ALTER TABLE TDQ DROP B; COMMIT; SELECT RDB\$FIELD_NAME FROM RDB\$RELATION_FIELDS WHERE RDB\$RELATION_NAME = 'TDQ';" \
      "RDB\$FIELD_NAME|A"
 
-echo "--- 15. A KEY OVER A CASE-INSENSITIVE COLUMN (rddlmeta21/22) - refused, not byte-keyed"
+echo "--- 15. A KEY OVER A CASE-INSENSITIVE COLUMN (rddlmeta21/22)"
 # The engine keys a collated column by its collation's SORT key (ICU's
 # for UNICODE_CI); this writer could only stamp a byte index, which
 # stored 'abc' beside 'AbC' under a PRIMARY KEY and refused an FK child
-# 'KEY' of a parent 'Key'. The index (and so the table) is refused now.
-recorded "15 PRIMARY KEY over a UNICODE_CI domain column: refused here" \
+# 'KEY' of a parent 'Key'. Refused until v0.5.76, which keys it as the engine does.
+pin  "15 PRIMARY KEY over a UNICODE_CI domain column" \
      "CREATE DOMAIN DKCI AS VARCHAR(10) CHARACTER SET UTF8 COLLATE UNICODE_CI; COMMIT; CREATE TABLE TUK (A DKCI NOT NULL CONSTRAINT PK_TUK PRIMARY KEY); COMMIT; INSERT INTO TUK VALUES ('AbC'); INSERT INTO TUK VALUES ('abc'); SELECT COUNT(*) FROM TUK; COMMIT;" \
      'Statement failed, SQLSTATE = 23000|violation of PRIMARY or UNIQUE KEY constraint "PK_TUK" on table "PUBLIC"."TUK"|-Problematic key value is ("A" = '"'abc'"')|COUNT|1'
-recorded "15 ...a UNIQUE over a declared one, and an FK child of a CI parent" \
+pin  "15 ...a UNIQUE over a declared one, and an FK child of a CI parent" \
      "CREATE TABLE TUP (A VARCHAR(10) CHARACTER SET UTF8 COLLATE UNICODE_CI NOT NULL CONSTRAINT PK_TUP PRIMARY KEY); CREATE TABLE TUC (A VARCHAR(10) CHARACTER SET UTF8 COLLATE UNICODE_CI REFERENCES TUP (A)); COMMIT; INSERT INTO TUP VALUES ('Key'); INSERT INTO TUC VALUES ('KEY'); SELECT COUNT(*) FROM TUC; COMMIT;" \
      "COUNT|1"
 pin  "15 CONTROL a key over a case-sensitive UTF8 column stays" \

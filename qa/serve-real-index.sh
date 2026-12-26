@@ -900,18 +900,6 @@ fk_indexed() { # <label> <sql>
         fail=1
     fi
 }
-fk_scans() { # <label> <sql>
-    before=$(fk_lookups)
-    both "$1" "$2"
-    after=$(fk_lookups)
-    ran=$((ran + 1))
-    if [ "$after" -eq "$before" ]; then
-        echo "OK   ... and the FK check scanned, as it must"
-    else
-        echo "DIFF $1 keyed a lookup it cannot build exactly"
-        fail=1
-    fi
-}
 fk_indexed "a child row whose parent EXISTS" "INSERT INTO CHILD VALUES (1, 1)"
 fk_indexed "another one, same parent" "INSERT INTO CHILD VALUES (2, 1)"
 before=$(fk_lookups)
@@ -931,9 +919,8 @@ both "the child table, after all of it" "SELECT ID, PK FROM CHILD ORDER BY ID"
 # the parent side: a key still referenced may not be deleted
 both_refuse "deleting a referenced parent" "DELETE FROM PARENT WHERE K = 1"
 both "deleting an UNreferenced parent is allowed" "DELETE FROM PARENT WHERE K = 2"
-# a TEXT key cannot be built byte-exactly here, so it must still scan -
-# and it must still be RIGHT
-fk_scans "a TEXT foreign key, which scans" "INSERT INTO TCHILD VALUES (1, 'a')"
+# (a TEXT key scanned until v0.5.76)
+fk_indexed "a TEXT foreign key" "INSERT INTO TCHILD VALUES (1, 'a')"
 both_refuse "a TEXT key with no parent" "INSERT INTO TCHILD VALUES (2, 'zz')"
 both "the text child table" "SELECT ID, PK FROM TCHILD ORDER BY ID"
 
