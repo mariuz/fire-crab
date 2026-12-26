@@ -84,7 +84,8 @@ v0.5.70 (2026-12-26) explained trees of the hashes in outer chains,
 v0.5.71 (2026-12-26) an outer river read by an index, hashed,
 v0.5.72 (2026-12-26) an inner head in an outer river,
 v0.5.73 (2026-12-26) every generated outer chain explained,
-v0.5.74 (2026-12-26) FULL joins. The full per-increment record is the git
+v0.5.74 (2026-12-26) FULL joins,
+v0.5.75 (2026-12-26) deferred packets and faster tests. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -192,6 +193,14 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.75 — 2026-12-26
+
+Speed: deferred packets (ptype_lazy_send) take a small statement 1.6-1.8x
+faster, a bare COUNT(*) counts, keyed hits fetch page by page, and the
+sweep's two slowest batteries run 25x and 13x faster; explained trees of
+FULL joins; the bench on the monotonic clock. The full sweep: 659 gates, 31,380 checks the same as the engine.
+The upstream suite: 1275 of 2894.
 
 ## 2026-12-26 — deferred packets: a small statement 1.6-1.8x faster (`wire`)
 
