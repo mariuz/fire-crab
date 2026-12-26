@@ -151,6 +151,26 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-26 — explained trees of the hashes in outer chains (`crates/wire`)
+
+- Every hash in an outer chain gets the engine's explained tree
+  (HashJoin.cpp, BufferedStream.cpp, measured on 2182): `Filter` over
+  `Hash Join (inner) (keys: 1, total key length: K)`, the leader's tree,
+  then each other input under a `Record Buffer (record length: R)` - a
+  river input walked as a plan of its own, its first stream read as a
+  head; a table input `Full Scan`, under a `Filter` where the WHERE
+  carries a range to it. K is the leader's column in the one class that
+  links every input. R is BufferedStream's format for SEVERAL streams:
+  every buffered stream's referenced fields in stream order, each
+  aligned by its type, then each stream's transaction and record number
+  (int64 each), then each one's dbkey-valid byte, after the flag bytes -
+  67 for arno's buffered river of three ID columns, 25 for one table.
+- arno's test_opt_mixed_joins_03 and test_opt_mixed_joins_06 pass
+  upstream (they had no plan two versions ago).
+- Over the 300 generated chains: all 282 that plan as the engine does
+  are explained as it explains them (264 before), none otherwise.
+- The join-order gate explains all 2149 of its statements (floor 2149).
+
 ## v0.5.69 — 2026-12-26
 
 Several inner joins after an outer river get the engine's plan: loops

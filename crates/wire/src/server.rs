@@ -68086,6 +68086,15 @@ fn tree_explained(db: &Database, from: &str, sql: &str, x: &fire_crab_opt::XNode
     Some(format!("\n{}", lines.join("\n")))
 }
 
+/// The lines of a hash in an outer chain ([join_explained]): its `Hash
+/// Join` line, each buffered input's `Record Buffer` line, and a table
+/// input's own lines (None for a river input, walked in place).
+struct HashParts {
+    join_line: String,
+    buffers: Vec<String>,
+    stream_lines: Vec<Option<Vec<String>>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn join_explained(
     db: &Database,
@@ -68337,9 +68346,39 @@ fn join_explained(
             is_left: &dyn Fn(&str) -> Option<bool>,
             hash_head: &dyn Fn(&mut Vec<String>, usize, &[fire_crab_opt::PlanNode]) -> Option<()>,
             head: &dyn Fn(&mut Vec<String>, usize, &fire_crab_opt::PlanNode) -> Option<Option<usize>>,
-            river_hash: &dyn Fn(&fire_crab_opt::Stream) -> Option<(Vec<String>, Vec<String>)>,
+            river_hash: &dyn Fn(&[fire_crab_opt::PlanNode]) -> Option<HashParts>,
         ) -> Option<()> {
             use fire_crab_opt::PlanNode;
+            // a hash in an outer chain: the leader, then each input under
+            // its Record Buffer; a river input walked as a plan of its own
+            if let PlanNode::Hash(children) = node {
+                if let Some(parts) = river_hash(children) {
+                    let pad = |d: usize| "    ".repeat(d);
+                    lines.push(format!("{}-> Filter", pad(depth)));
+                    lines.push(format!("{}{}", pad(depth + 1), parts.join_line));
+                    for (i, c) in children.iter().enumerate() {
+                        let mut d = depth + 2;
+                        if i > 0 {
+                            lines.push(format!("{}{}", pad(d), parts.buffers.get(i - 1)?));
+                            d += 1;
+                        }
+                        match c {
+                            PlanNode::Stream(_) => {
+                                for l in parts.stream_lines.get(i)?.as_ref()? {
+                                    lines.push(format!("{}{l}", pad(d)));
+                                }
+                                *next += 1;
+                            }
+                            _ => {
+                                let mut local = 0usize;
+                                walk(c, lines, d, &mut local, leaf, is_left, hash_head, head, river_hash)?;
+                                *next += local;
+                            }
+                        }
+                    }
+                    return Some(());
+                }
+            }
             if *next == 0 && !matches!(node, PlanNode::Stream(_)) {
                 if let Some(n) = head(lines, depth, node)? {
                     *next += n;
@@ -68353,24 +68392,6 @@ fn join_explained(
                 }
                 // the chain's inner HEAD as a hash join: its first two
                 // streams, the FROM's head pair
-                // an OUTER RIVER hashed with a stream it cannot reach by an
-                // index, the river leading: the hash's own lines with the
-                // river's tree where its leader's scan would be
-                PlanNode::Hash(children)
-                    if children.len() == 2 && matches!(children[0], PlanNode::Join(_)) && matches!(children[1], PlanNode::Stream(_)) =>
-                {
-                    let PlanNode::Stream(tail) = &children[1] else { return None };
-                    let (above, buffer) = river_hash(tail)?;
-                    let pad = "    ".repeat(depth);
-                    for l in &above {
-                        lines.push(format!("{pad}{l}"));
-                    }
-                    walk(&children[0], lines, depth + above.len(), next, leaf, is_left, hash_head, head, river_hash)?;
-                    for l in &buffer {
-                        lines.push(format!("{pad}{l}"));
-                    }
-                    *next += 1;
-                }
                 PlanNode::Hash(children) if *next == 0 && children.len() == 2 => {
                     hash_head(lines, depth, children)?;
                     *next += 2;
@@ -68474,59 +68495,173 @@ fn join_explained(
             }
             any.then_some(Some(head_len))
         };
-        // the hash of an outer river and a stream (measured on 2182): the
-        // two-stream hash join's lines (join_hash_explained) for the river
-        // stream the stream's ON names and the stream - `Filter`, `Hash
-        // Join (inner)`, then the leader's scan, which the river's tree
-        // replaces, and the stream's `Record Buffer` - relative to depth 0
-        let river_hash = |tail: &fire_crab_opt::Stream| -> Option<(Vec<String>, Vec<String>)> {
-            let k = find(&tail.name)?;
-            let (talias, ttab) = &streams[k];
-            let (l, r) = ons.get(k)?.split_once('=')?;
-            if ons[k].contains(" AND ") {
-                return None;
+        // A HASH IN AN OUTER CHAIN (HashJoin.cpp, BufferedStream.cpp,
+        // measured on 2182): `Filter` over `Hash Join (inner) (keys: 1,
+        // total key length: K)`, the leader's tree, then each other input
+        // under a `Record Buffer (record length: R)`. K is the leader's
+        // column in the one class that links every input; R the buffer's
+        // format - every buffered stream's referenced fields (in stream
+        // order, each aligned by its type), then each stream's transaction
+        // and record number (int64), then each one's dbkey-valid byte,
+        // after the flag bytes. A table input reads `Full Scan`, under a
+        // `Filter` where the WHERE carries a range to it.
+        let inner_eq: Vec<(String, String)> = {
+            let mut v = Vec::new();
+            let mut texts: Vec<String> = ons.iter().enumerate().filter(|(k, _)| *k > 0 && !lefts[*k]).map(|(_, o)| o.clone()).collect();
+            if let Some(w) = &wher {
+                texts.push(w.clone());
             }
-            let other = [l.trim(), r.trim()]
-                .into_iter()
-                .filter_map(|c| c.split_once('.').map(|(q, _)| q.to_string()))
-                .find(|q| q != talias)?;
-            let o = find(&other)?;
-            if o == k || o >= k {
-                return None;
-            }
-            let (oalias, otab) = &streams[o];
-            let synthetic = format!("{otab} {oalias} JOIN {ttab} {talias} ON {}", ons[k]);
-            let sub = fire_crab_opt::Plan {
-                streams: vec![
-                    fire_crab_opt::Stream { name: oalias.clone(), access: Access::Natural },
-                    fire_crab_opt::Stream { name: talias.clone(), access: Access::Natural },
-                ],
-                combine: Combine::Hash,
-                sorted: false,
-                node: None,
-                explain: None,
-                costed: false,
-            };
-            let text = join_hash_explained(db, &synthetic, sql, &sub, false)?;
-            let body: Vec<&str> = text.lines().skip_while(|l| l.trim() != "Select Expression").skip(1).collect();
-            let rel = |l: &str| l.strip_prefix("    ").map(String::from);
-            if body.len() < 4 || body[0].trim() != "-> Filter" || !body[1].trim().starts_with("-> Hash Join") || !body[2].trim().ends_with("Full Scan") {
-                return None;
-            }
-            let above = vec![rel(body[0])?, rel(body[1])?];
-            let mut buffer = body[3..].iter().map(|l| rel(l)).collect::<Option<Vec<_>>>()?;
-            // the buffered stream takes the range the WHERE carries to it
-            // through its ON as a `Filter` of its own (measured)
-            if derived.get(k) == Some(&true) {
-                if buffer.len() != 2 || !buffer[0].trim_start().starts_with("-> Record Buffer") {
-                    return None;
+            for t in &texts {
+                for part in t.split(" AND ") {
+                    if let Some((l, r)) = part.split_once('=') {
+                        let (l, r) = (l.trim().trim_matches(['(', ')']), r.trim().trim_matches(['(', ')']));
+                        if l.contains('.') && r.contains('.') && !l.contains(' ') && !r.contains(' ') {
+                            v.push((l.to_string(), r.to_string()));
+                        }
+                    }
                 }
-                let pad: String = buffer[1].chars().take_while(|c| *c == ' ').collect();
-                let table = buffer.pop()?;
-                buffer.push(format!("{pad}-> Filter"));
-                buffer.push(format!("    {table}"));
             }
-            Some((above, buffer))
+            v
+        };
+        let classes: Vec<Vec<String>> = {
+            let mut cl: Vec<Vec<String>> = Vec::new();
+            for (l, r) in &inner_eq {
+                let a = cl.iter().position(|c| c.contains(l));
+                let b = cl.iter().position(|c| c.contains(r));
+                match (a, b) {
+                    (Some(a), Some(b)) if a == b => {}
+                    (Some(a), Some(b)) => {
+                        let (lo, hi) = (a.min(b), a.max(b));
+                        let moved = cl.remove(hi);
+                        cl[lo].extend(moved);
+                    }
+                    (Some(a), None) => cl[a].push(r.clone()),
+                    (None, Some(b)) => cl[b].push(l.clone()),
+                    (None, None) => cl.push(vec![l.clone(), r.clone()]),
+                }
+            }
+            cl
+        };
+        let whole = mask_literals(&sql.to_ascii_uppercase());
+        let river_hash = |children: &[fire_crab_opt::PlanNode]| -> Option<HashParts> {
+            if lefts.get(1) != Some(&true) || children.len() < 2 || whole.contains('"') {
+                return None;
+            }
+            fn names(n: &fire_crab_opt::PlanNode, out: &mut Vec<String>) {
+                match n {
+                    fire_crab_opt::PlanNode::Stream(s) => out.push(s.name.trim_matches('"').to_string()),
+                    fire_crab_opt::PlanNode::Join(c) | fire_crab_opt::PlanNode::Hash(c) => c.iter().for_each(|x| names(x, out)),
+                }
+            }
+            let sets: Vec<Vec<String>> = children
+                .iter()
+                .map(|c| {
+                    let mut v = Vec::new();
+                    names(c, &mut v);
+                    v
+                })
+                .collect();
+            let alias_of = |c: &str| c.split_once('.').map(|(q, _)| q.to_string()).unwrap_or_default();
+            let linking: Vec<&Vec<String>> =
+                classes.iter().filter(|k| sets.iter().all(|set| k.iter().any(|x| set.contains(&alias_of(x))))).collect();
+            if linking.len() != 1 {
+                return None;
+            }
+            let key = linking[0].iter().find(|x| sets[0].contains(&alias_of(x)))?;
+            let (ka, kc) = key.split_once('.')?;
+            let ktab = &streams[find(ka)?].1;
+            let field = |tab: &str, name: &str| -> Option<(u8, u32)> {
+                let meta = db.relation_meta(tab)?;
+                let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+                let c = meta.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+                let d = descs.get(c.field_id as usize)?;
+                Some((d.dtype, d.length as u32))
+            };
+            let (kdt, klen) = field(ktab, kc)?;
+            let key_len = match kdt {
+                8 | 9 | 11 | 12 | 14 | 19 | 21 | 24 => klen,
+                15 => 4,
+                16 => 8,
+                _ => return None,
+            };
+            let join_line = format!("-> Hash Join (inner) (keys: 1, total key length: {key_len})");
+            let toks: Vec<&str> = whole
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.' || c == '*'))
+                .filter(|w| !w.is_empty())
+                .collect();
+            let (proj, ..) = split_query(sql)?;
+            let star_all = proj.trim() == "*";
+            // the buffer of one input: its streams' referenced fields
+            let buffer = |set: &[String]| -> Option<String> {
+                let mut descs_all: Vec<(u8, u32)> = Vec::new();
+                for a in set {
+                    let tab = &streams[find(a)?].1;
+                    let meta = db.relation_meta(tab)?;
+                    if meta.id < 128 || !computed_sources(db, tab).is_empty() {
+                        return None;
+                    }
+                    let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+                    let star = star_all || toks.iter().any(|w| *w == format!("{a}.*"));
+                    let mut fids: Vec<usize> = Vec::new();
+                    for c in meta.columns.iter() {
+                        let name = c.name.to_ascii_uppercase();
+                        let decl = up.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')).filter(|w| *w == name).count();
+                        if toks.iter().filter(|w| **w == name).count() > decl {
+                            return None;
+                        }
+                        if star || toks.iter().any(|w| w.split_once('.').is_some_and(|(q, n)| q == a && n == name)) {
+                            fids.push(c.field_id as usize);
+                        }
+                    }
+                    fids.sort_unstable();
+                    fids.dedup();
+                    for f in fids {
+                        let d = descs.get(f)?;
+                        descs_all.push((d.dtype, d.length as u32));
+                    }
+                }
+                let align = |dtype: u8| -> u32 {
+                    match dtype {
+                        3 | 8 => 2,
+                        6 | 7 | 21 => 1,
+                        9 | 10 | 11 | 14 | 15 | 16 | 17 | 18 | 20 | 25 | 26 | 27 | 28 => 4,
+                        12 | 13 | 19 | 22 | 23 | 24 => 8,
+                        _ => 0,
+                    }
+                };
+                let n = set.len() as u32;
+                let count = descs_all.len() as u32 + 3 * n;
+                let mut len = ((count + 32) & !31) >> 3;
+                for (dt, l) in &descs_all {
+                    if *dt >= 3 {
+                        let a = align(*dt).max(1);
+                        len = len.div_ceil(a) * a;
+                    }
+                    len += l;
+                }
+                len = len.div_ceil(8) * 8 + 16 * n + n;
+                Some(format!("-> Record Buffer (record length: {len})"))
+            };
+            let buffers = sets[1..].iter().map(|s| buffer(s)).collect::<Option<Vec<_>>>()?;
+            let stream_lines = children
+                .iter()
+                .map(|c| match c {
+                    fire_crab_opt::PlanNode::Stream(st) => {
+                        if st.access != Access::Natural {
+                            return Some(None);
+                        }
+                        let k = find(&st.name)?;
+                        let (shown, tab) = &streams[k];
+                        let table = format!("-> Table \"PUBLIC\".\"{tab}\" as \"{shown}\" Full Scan");
+                        Some(Some(if derived.get(k) == Some(&true) { vec!["-> Filter".to_string(), format!("    {table}")] } else { vec![table] }))
+                    }
+                    _ => Some(None),
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if children.iter().zip(&stream_lines).any(|(c, l)| matches!(c, fire_crab_opt::PlanNode::Stream(_)) && l.is_none()) {
+                return None;
+            }
+            Some(HashParts { join_line, buffers, stream_lines })
         };
         let mut next = 0;
         walk(node, &mut lines, depth, &mut next, &leaf, &is_left, &hash_head, &head, &river_hash)?;
