@@ -808,6 +808,8 @@ tests.functional.arno.optimizer.test_opt_inner_join_merge_04::test_1
 tests.functional.arno.optimizer.test_opt_left_join_04::test_1
 tests.functional.arno.optimizer.test_opt_mixed_joins_01::test_1
 tests.functional.arno.optimizer.test_opt_mixed_joins_02::test_1
+tests.functional.arno.optimizer.test_opt_mixed_joins_03::test_1
+tests.functional.arno.optimizer.test_opt_mixed_joins_06::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_01::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_02::test_1
 tests.functional.arno.optimizer.test_opt_multi_index_selection_03::test_1
