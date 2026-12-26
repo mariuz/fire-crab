@@ -12811,7 +12811,7 @@ enum Plan {
     AlterMapping(MappingSpec),
     DropMapping { name: String },
     /// `CREATE COLLATION <name> FOR <charset> FROM <base> [attrs]`.
-    CreateCollation { name: String, charset_id: i64, base: String, pad: bool, ci: bool, ai: bool },
+    CreateCollation { name: String, charset_id: i64, base: String, pad: Option<bool>, ci: Option<bool>, ai: Option<bool>, specific: Option<String> },
     DropCollation { name: String },
     /// `CREATE PACKAGE <name> AS BEGIN <decls> END` - the header.
     /// ALTER PACKAGE, and CREATE OR ALTER
@@ -37665,8 +37665,8 @@ fn plan_drop_package(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
 }
 
 /// `CREATE COLLATION <name> FOR <charset> [FROM <base>] [NO PAD | PAD SPACE]
-/// [CASE [IN]SENSITIVE] [ACCENT [IN]SENSITIVE]`. FROM EXTERNAL and a
-/// specific-attributes string refuse (kept generic).
+/// [CASE [IN]SENSITIVE] [ACCENT [IN]SENSITIVE] ['<specific attributes>']`.
+/// FROM EXTERNAL refuses.
 fn plan_create_collation(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let toks: Vec<&str> = sql.split_whitespace().collect();
     if toks.len() < 5 || !toks[0].eq_ignore_ascii_case("CREATE") || !toks[1].eq_ignore_ascii_case("COLLATION") {
@@ -37695,14 +37695,16 @@ fn plan_create_collation(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         // exist already - nothing this server can make
         return None;
     }
-    let (mut pad, mut ci, mut ai) = (true, false, false);
+    // each clause only when written: the rest is the base's ([create_collation])
+    let (mut pad, mut ci, mut ai): (Option<bool>, Option<bool>, Option<bool>) = (None, None, None);
+    let mut specific: Option<String> = None;
     // FROM a collation that is itself derived: the new one takes that
     // one's attributes and ITS base (measured: `FROM UNICODE_CI` stores
     // base UNICODE, attributes 3)
     if charset_id == 4 {
         match base.as_str() {
-            "UNICODE_CI" => { base = "UNICODE".into(); ci = true; }
-            "UNICODE_CI_AI" => { base = "UNICODE".into(); ci = true; ai = true; }
+            "UNICODE_CI" => { base = "UNICODE".into(); ci = Some(true); }
+            "UNICODE_CI_AI" => { base = "UNICODE".into(); ci = Some(true); ai = Some(true); }
             _ => {}
         }
     }
@@ -37710,18 +37712,34 @@ fn plan_create_collation(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
         let t = t.trim_end_matches(';');
         let next = toks.get(i + 1).map(|x| x.trim_end_matches(';').to_ascii_uppercase());
         match t.to_ascii_uppercase().as_str() {
-            "NO" if next.as_deref() == Some("PAD") => { pad = false; i += 2; }
-            "PAD" if next.as_deref() == Some("SPACE") => { pad = true; i += 2; }
-            "PAD" => { pad = true; i += 1; }
-            "CASE" if next.as_deref() == Some("INSENSITIVE") => { ci = true; i += 2; }
-            "CASE" if next.as_deref() == Some("SENSITIVE") => { ci = false; i += 2; }
-            "ACCENT" if next.as_deref() == Some("INSENSITIVE") => { ai = true; i += 2; }
-            "ACCENT" if next.as_deref() == Some("SENSITIVE") => { ai = false; i += 2; }
+            "NO" if next.as_deref() == Some("PAD") => { pad = Some(false); i += 2; }
+            "PAD" if next.as_deref() == Some("SPACE") => { pad = Some(true); i += 2; }
+            "PAD" => { pad = Some(true); i += 1; }
+            "CASE" if next.as_deref() == Some("INSENSITIVE") => { ci = Some(true); i += 2; }
+            "CASE" if next.as_deref() == Some("SENSITIVE") => { ci = Some(false); i += 2; }
+            "ACCENT" if next.as_deref() == Some("INSENSITIVE") => { ai = Some(true); i += 2; }
+            "ACCENT" if next.as_deref() == Some("SENSITIVE") => { ai = Some(false); i += 2; }
             "" => { i += 1; }
-            _ => return None, // a specific-attributes string or unknown clause
+            // the SPECIFIC-ATTRIBUTES string, last: one quoted token with
+            // no blank inside ('LOCALE=en_US;NUMERIC-SORT=1')
+            _ if specific.is_none() && toks.len() == i + 1 && t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') => {
+                let inner = &t[1..t.len() - 1];
+                // a quote inside, or a LOCALE this server cannot judge
+                // without ICU (fire_crab_ods::ddl::icu_locale_valid), refuses
+                if inner.contains('\'')
+                    || fire_crab_ods::ddl::parse_specific_attributes(inner).is_some_and(|kv| {
+                        kv.iter().any(|(k, v)| k == "LOCALE" && fire_crab_ods::ddl::icu_locale_valid(v).is_none())
+                    })
+                {
+                    return None;
+                }
+                specific = Some(inner.to_string());
+                i += 1;
+            }
+            _ => return None, // an unknown clause
         }
     }
-    Some((Plan::CreateCollation { name, charset_id, base, pad, ci, ai }, Vec::new()))
+    Some((Plan::CreateCollation { name, charset_id, base, pad, ci, ai, specific }, Vec::new()))
 }
 
 /// Uppercase an identifier token (a bare name), stripping a trailing `;`.
@@ -52296,8 +52314,8 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::drop_mapping(&mut work, db.page_size, name)?;
             (0, 0, 0)
         }
-        Plan::CreateCollation { name, charset_id, base, pad, ci, ai } => {
-            fire_crab_ods::ddl::create_collation(&mut work, db.page_size, name, *charset_id, base, *pad, *ci, *ai)?;
+        Plan::CreateCollation { name, charset_id, base, pad, ci, ai, specific } => {
+            fire_crab_ods::ddl::create_collation(&mut work, db.page_size, name, *charset_id, base, *pad, *ci, *ai, specific.as_deref())?;
             (0, 0, 0)
         }
         Plan::DropCollation { name } => {

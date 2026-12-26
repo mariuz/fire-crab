@@ -11,7 +11,10 @@
 # Boundaries (recorded): CASE / ACCENT INSENSITIVE on a non-ICU base is
 # "Invalid collation attributes" (matched); FROM EXTERNAL (a collation
 # module) refuses; and this server keys BINARY, so a CI/AI collation orders
-# as its base does - the catalog is faithful, the ordering is not.
+# as its base does - the catalog is faithful, the ordering is not. A
+# specific-attributes string ('LOCALE=de_DE;NUMERIC-SORT=1') is merged with
+# the base's and checked as the engine does; a LOCALE that only ICU itself
+# could judge refuses.
 #
 #   qa/serve-real-collation.sh [port]
 set -u
@@ -62,6 +65,44 @@ check "CREATE / DROP COLLATION and the RDB\$COLLATIONS catalog (id, attributes, 
 e=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$REAL:$B" "CREATE COLLATION UCI FOR UTF8 FROM UNICODE" "DROP COLLATION NOPE" "CREATE COLLATION BAD FOR WIN1252 FROM WIN1252 CASE INSENSITIVE" 2>&1 | norm)
 c=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$PORT:$A" "CREATE COLLATION UCI FOR UTF8 FROM UNICODE" "DROP COLLATION NOPE" "CREATE COLLATION BAD FOR WIN1252 FROM WIN1252 CASE INSENSITIVE" 2>&1 | norm)
 check "the duplicate / missing / invalid-attribute vectors" "$c" "$e"
+# THE SPECIFIC-ATTRIBUTES STRING: the base's pairs merged with the
+# statement's, ordered by key, '=' escaped; the clauses over the base's own
+# attributes (ES_ES_CI_AI keeps 7, NO PAD makes 6)
+script2() { cat <<'SQL'
+CREATE COLLATION SLOC FOR UTF8 FROM UNICODE CASE INSENSITIVE 'LOCALE=en_US';
+CREATE COLLATION SNUM FOR UTF8 FROM UNICODE 'NUMERIC-SORT=1';
+CREATE COLLATION SDE FOR UTF8 FROM UNICODE 'LOCALE=de_DE;NUMERIC-SORT=1';
+CREATE COLLATION SFR FOR UTF8 FROM UNICODE_CI 'LOCALE=fr_FR';
+CREATE COLLATION SLOW FOR UTF8 FROM UNICODE NO PAD 'locale=en_US';
+CREATE COLLATION SFOO FOR UTF8 FROM UNICODE 'FOO=1';
+CREATE COLLATION SDUP FOR UTF8 FROM UNICODE 'A=1;A=2';
+CREATE COLLATION SEMP FOR UTF8 FROM UNICODE '';
+CREATE COLLATION STRL FOR UTF8 FROM UNICODE 'LOCALE=en_US;';
+CREATE COLLATION SICU FOR UTF8 FROM UNICODE 'ICU-VERSION=74.2';
+CREATE COLLATION SES FOR ISO8859_1 FROM ES_ES_CI_AI 'DISABLE-COMPRESSIONS=1;SPECIALS-FIRST=1';
+CREATE COLLATION SES0 FOR ISO8859_1 FROM ES_ES 'SPECIALS-FIRST=0';
+CREATE COLLATION SES2 FOR ISO8859_1 FROM ES_ES_CI_AI;
+CREATE COLLATION SES3 FOR ISO8859_1 FROM ES_ES_CI_AI NO PAD;
+COMMIT;
+SET LIST ON;
+SELECT RDB$COLLATION_NAME AS NM, RDB$COLLATION_ID AS CID, RDB$CHARACTER_SET_ID AS CS, RDB$COLLATION_ATTRIBUTES AS ATTR, RDB$BASE_COLLATION_NAME AS BASE, CAST(RDB$SPECIFIC_ATTRIBUTES AS VARCHAR(120)) AS SPEC FROM RDB$COLLATIONS WHERE RDB$SYSTEM_FLAG = 0 AND RDB$COLLATION_NAME STARTING WITH 'S' ORDER BY RDB$CHARACTER_SET_ID, RDB$COLLATION_ID;
+SQL
+}
+e=$(script2 | "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$REAL:$B" 2>&1 | norm)
+c=$(script2 | "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" 2>&1 | norm)
+check "specific-attribute strings: merged with the base's, ordered, the base's attributes inherited" "$c" "$e"
+bad=("CREATE COLLATION E1 FOR UTF8 FROM UNICODE 'LOCALE=zz_ZZ'" "CREATE COLLATION E2 FOR UTF8 FROM UNICODE 'NUMERIC-SORT=2'" "CREATE COLLATION E3 FOR UTF8 FROM UNICODE 'LOCALE'" "CREATE COLLATION E4 FOR UTF8 FROM UNICODE 'ICU-VERSION=70.1'" "CREATE COLLATION E5 FOR UTF8 FROM UNICODE ACCENT INSENSITIVE 'LOCALE=en_US'" "CREATE COLLATION E6 FOR ISO8859_1 FROM ES_ES 'FOO=1'" "CREATE COLLATION E7 FOR ISO8859_1 FROM ES_ES 'SPECIALS-FIRST=2'" "CREATE COLLATION E8 FOR WIN1250 FROM PXW_CSY 'SPECIALS-FIRST=1'" "CREATE COLLATION E9 FOR WIN1252 FROM WIN1252 'FOO=1'" "CREATE COLLATION E10 FOR UTF8 FROM UNICODE 'LOCALE=en_ZZ'")
+e=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$REAL:$B" "${bad[@]}" 2>&1 | norm)
+c=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$PORT:$A" "${bad[@]}" 2>&1 | norm)
+check "the invalid-attribute-string vectors (locale, values, versions, a base without attributes)" "$c" "$e"
+# Boundary: a LOCALE ICU might open cleanly though it does not list it -
+# this server has no ICU to ask, so it refuses (the engine stores both)
+for t in "CREATE COLLATION B1 FOR UTF8 FROM UNICODE 'LOCALE=de@collation=phonebook'" "CREATE COLLATION B2 FOR UTF8 FROM UNICODE 'LOCALE=fr_ca'"; do
+    cb=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$PORT:$A" "$t" 2>&1 | norm)
+    ran=$((ran + 1))
+    if [ "${cb#*gds}" != "$cb" ] && [ "${cb#*Invalid collation}" = "$cb" ]; then echo "OK   boundary: a locale ICU would have to judge refuses (${t#*LOCALE=})"
+    else echo "DIFF boundary MOVED: $t"; echo "     fc: $cb"; fail=1; fi
+done
 # Boundary: FROM EXTERNAL (a collation module) refuses
 cb=$("$D/sqlerr-$(basename "$0" .sh)" "127.0.0.1/$PORT:$A" "CREATE COLLATION EXT FOR UTF8 FROM EXTERNAL ('x')" 2>&1 | norm)
 ran=$((ran + 1))

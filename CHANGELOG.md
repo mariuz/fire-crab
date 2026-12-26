@@ -194,6 +194,27 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-26 — CREATE COLLATION takes a specific-attributes string (`ods`, `wire`)
+
+- `CREATE COLLATION .. FROM UNICODE CASE INSENSITIVE 'LOCALE=en_US'`
+  and `'NUMERIC-SORT=1'`, `'DISABLE-COMPRESSIONS=1;SPECIALS-FIRST=1'`:
+  the string is merged with the base collation's, ordered by key and
+  escaped as the engine stores it (measured on 2182:
+  `COLL-VERSION=153.121;ICU-VERSION=74.2;LOCALE=en_US`, `'A=1;A=2'`
+  keeps `A=2`, `de@collation=phonebook` stores `collation\=phonebook`).
+  The traced upstream run met this shape first in 25 tests.
+- It is checked as the engine checks it: over an ICU base a LOCALE ICU
+  74.2 lists (case-sensitive), NUMERIC-SORT / DISABLE-COMPRESSIONS 0 or
+  1, ICU-VERSION / COLL-VERSION only the base's; over ES_ES only
+  DISABLE-COMPRESSIONS / SPECIALS-FIRST; over a base without attributes
+  nothing. A LOCALE outside ICU's list that ICU might still open without
+  falling back (`fr_ca`, `de@collation=phonebook`) refuses: this server
+  has no ICU to ask. The list is ICU's own (`uloc_getAvailable`).
+- An unwritten clause now takes the base's attribute: `FROM ES_ES_CI_AI`
+  stores 7, `.. NO PAD` 6 (it was PAD alone).
+- A column under a user collation still refuses at CREATE TABLE: the
+  catalog is faithful, the ordering is the next step.
+
 ## v0.5.75 — 2026-12-26
 
 Speed: deferred packets (ptype_lazy_send) take a small statement 1.6-1.8x

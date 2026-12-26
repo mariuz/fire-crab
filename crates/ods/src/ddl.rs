@@ -16184,23 +16184,177 @@ fn collation_base_spec(
     charset_id: i64,
     base: &str,
 ) -> Option<Option<Vec<u8>>> {
+    collation_base(file, page_size, charset_id, base).map(|(spec, _)| spec)
+}
+
+/// The base collation's (SPECIFIC_ATTRIBUTES, COLLATION_ATTRIBUTES).
+fn collation_base(
+    file: &crate::Image,
+    page_size: usize,
+    charset_id: i64,
+    base: &str,
+) -> Option<(Option<Vec<u8>>, i64)> {
     let rel = crate::resolve_relation(file, page_size, "RDB$COLLATIONS")?;
     let fmts = system_relation_formats(file, page_size, "RDB$COLLATIONS")?;
     let (_, descs) = fmts.iter().max_by_key(|(n, _)| *n)?;
     let nf = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$COLLATION_NAME").ok()?;
     let csf = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$CHARACTER_SET_ID").ok()?;
     let spf = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$SPECIFIC_ATTRIBUTES").ok()?;
-    let mut out: Option<Option<Vec<u8>>> = None;
+    let af = sys_fid(file, page_size, "RDB$COLLATIONS", "RDB$COLLATION_ATTRIBUTES").ok()?;
+    let mut out: Option<(Option<Vec<u8>>, i64)> = None;
     walk_rows(file, page_size, rel, descs, |v| {
         if text_eq(v.get(nf), base) && int_eq(v.get(csf), charset_id) {
             let spec = match v.get(spf) {
                 Some(Value::Blob(r, n)) => crate::format::read_blob_content(file, page_size, *r, *n),
                 _ => None,
             };
-            out = Some(spec);
+            let attrs = match v.get(af) {
+                Some(Value::Int(a)) => *a,
+                _ => 1,
+            };
+            out = Some((spec, attrs));
         }
     });
     out
+}
+
+/// The locales ICU 74.2 - the engine's, its `ICU-VERSION` - lists as
+/// available (`uloc_getAvailable`, 851 of them).
+const ICU_LOCALES: &str = include_str!("icu74_locales.txt");
+
+/// Whether a collation's `LOCALE` passes the engine's check
+/// (unicode_util.cpp Utf16Collation::loadICU): `Some(true)` when ICU lists
+/// it exactly (the match is case-sensitive: `EN_US` fails), `Some(false)`
+/// when it is a canonical `ll` / `ll_RR` / `ll_999` name ICU does not list
+/// - ICU opens those only by falling back, and the engine counts a
+/// fallback as a failure (measured: `zz_ZZ`, `en_ZZ` are "Invalid
+/// collation attributes"; checked against ICU 74.2 for every language
+/// and region it lists, the one exception `no_NO`). `None` for anything
+/// else: ICU opens some such names cleanly (`fr_ca`, `en_US_POSIX`,
+/// `de@collation=phonebook`) and this server has no ICU to ask.
+pub fn icu_locale_valid(locale: &str) -> Option<bool> {
+    if ICU_LOCALES.lines().any(|l| l == locale) {
+        return Some(true);
+    }
+    if locale == "no_NO" {
+        return None;
+    }
+    let mut parts = locale.split('_');
+    let lang = parts.next().unwrap_or("");
+    let region = parts.next();
+    let canonical = (2..=3).contains(&lang.len())
+        && lang.bytes().all(|b| b.is_ascii_lowercase())
+        && parts.next().is_none()
+        && region.is_none_or(|r| {
+            (r.len() == 2 && r.bytes().all(|b| b.is_ascii_uppercase())) || (r.len() == 3 && r.bytes().all(|b| b.is_ascii_digit()))
+        });
+    if canonical { Some(false) } else { None }
+}
+
+/// The engine's specific-attributes grammar (IntlUtil::parseSpecificAttributes):
+/// `key=value` items split by `;`, a key of letters, `-` and `_`, a value
+/// read to the next unescaped `;` with `\` escaping the next character.
+/// Later keys replace earlier ones (measured: `'A=1;A=2'` stores `A=2`).
+/// None is a string the engine rejects ("Invalid collation attributes":
+/// `'LOCALE'` with no `=`). Blanks around items are a further rule of the
+/// engine's this server does not take: a blank refuses earlier, at prepare.
+pub fn parse_specific_attributes(t: &str) -> Option<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut chars = t.chars().peekable();
+    while chars.peek().is_some() {
+        let mut key = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_alphabetic() || c == '-' || c == '_' {
+                key.push(c);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if key.is_empty() || chars.next() != Some('=') {
+            return None;
+        }
+        let mut value = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                ';' => break,
+                '\\' => value.push(chars.next()?),
+                _ => value.push(c),
+            }
+        }
+        out.retain(|(k, _)| *k != key);
+        out.push((key, value));
+    }
+    Some(out)
+}
+
+/// A key or value as the engine stores it (IntlUtil::escapeAttribute):
+/// `\`, `=` and `;` escaped (measured: `LOCALE=de@collation=phonebook`
+/// stores `LOCALE=de@collation\=phonebook`).
+fn escape_attribute(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for c in t.chars() {
+        if matches!(c, '\\' | '=' | ';') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// THE SPECIFIC-ATTRIBUTES STRING a `CREATE COLLATION .. '<attrs>'` stores:
+/// the base collation's pairs merged with the statement's (the
+/// statement's win), ORDERED BY KEY byte by byte, each kept as written
+/// (measured on 2182: `FROM UNICODE 'FOO=1'` stores
+/// `COLL-VERSION=153.121;FOO=1;ICU-VERSION=74.2`, `'locale=en_US'` keeps
+/// its case and is no LOCALE, a trailing `;` or an empty string is
+/// accepted). Err is the engine's "Invalid collation attributes":
+/// - over an ICU base (its string carries ICU-VERSION): LOCALE must pass
+///   [icu_locale_valid], NUMERIC-SORT and DISABLE-COMPRESSIONS are 0 or
+///   1, ICU-VERSION and COLL-VERSION may only repeat the base's (`70.1`
+///   fails: no such ICU); any other key passes (the engine's count check
+///   is commented out);
+/// - over a narrow base with attributes (ES_ES): only DISABLE-COMPRESSIONS
+///   and SPECIALS-FIRST, each 0 or 1 (lc_narrow.cpp; `'FOO=1'` fails);
+/// - over a base with none (PXW_CSY, WIN1252): every string fails.
+fn merge_specific_attributes(base: Option<&[u8]>, user: &str) -> Result<Vec<u8>, String> {
+    let invalid = || "Invalid collation attributes".to_string();
+    let base_s = base.map(|b| String::from_utf8_lossy(b).into_owned());
+    let user = parse_specific_attributes(user).ok_or_else(invalid)?;
+    let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    match &base_s {
+        Some(b) => {
+            for (k, v) in parse_specific_attributes(b).ok_or("the base collation's attributes do not parse")? {
+                map.insert(k, v);
+            }
+        }
+        None if user.is_empty() => return Ok(Vec::new()),
+        None => return Err(invalid()),
+    }
+    let icu = map.contains_key("ICU-VERSION");
+    let bit = |v: &str| v == "0" || v == "1";
+    for (k, v) in user {
+        let ok = if icu {
+            match k.as_str() {
+                "LOCALE" => icu_locale_valid(&v).ok_or("a collation locale this server cannot check")?,
+                "NUMERIC-SORT" | "DISABLE-COMPRESSIONS" => bit(&v),
+                "ICU-VERSION" | "COLL-VERSION" => map.get(&k) == Some(&v),
+                _ => true,
+            }
+        } else {
+            matches!(k.as_str(), "DISABLE-COMPRESSIONS" | "SPECIALS-FIRST") && bit(&v)
+        };
+        if !ok {
+            return Err(invalid());
+        }
+        map.insert(k, v);
+    }
+    Ok(map
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", escape_attribute(&k), escape_attribute(&v)))
+        .collect::<Vec<_>>()
+        .join(";")
+        .into_bytes())
 }
 
 /// The next user-collation id for a charset: the highest free id counting
@@ -16241,24 +16395,37 @@ pub fn create_collation(
     name: &str,
     charset_id: i64,
     base: &str,
-    pad: bool,
-    case_insensitive: bool,
-    accent_insensitive: bool,
+    pad: Option<bool>,
+    case_insensitive: Option<bool>,
+    accent_insensitive: Option<bool>,
+    specific: Option<&str>,
 ) -> Result<(), String> {
     if collation_exists(file, page_size, name) {
         return Err(format!("collation {} already exists", name));
     }
-    let base_spec = collation_base_spec(file, page_size, charset_id, base)
+    let (base_spec, base_attr) = collation_base(file, page_size, charset_id, base)
         .ok_or_else(|| format!("base collation {} not found", base))?;
     // CASE / ACCENT INSENSITIVE need an ICU base (one with specific
     // attributes); ACCENT INSENSITIVE needs CASE INSENSITIVE too.
-    if (case_insensitive || accent_insensitive) && base_spec.is_none() {
+    if (case_insensitive == Some(true) || accent_insensitive == Some(true)) && base_spec.is_none() {
         return Err("Invalid collation attributes".into());
     }
-    if accent_insensitive && !case_insensitive {
+    // THE BASE'S ATTRIBUTES, the clauses applied over them (measured:
+    // `ISO8859_1 FROM ES_ES_CI_AI` stores 7 with no clause, `.. NO PAD` 6,
+    // `UTF8 FROM UNICODE NO PAD` 0)
+    let pick = |c: Option<bool>, bit: i64| match c {
+        Some(true) => bit,
+        Some(false) => 0,
+        None => base_attr & bit,
+    };
+    let attr = pick(pad, 1) | pick(case_insensitive, 2) | pick(accent_insensitive, 4);
+    if attr & 6 == 4 {
         return Err("Invalid collation attributes".into());
     }
-    let attr = i64::from(pad) | (i64::from(case_insensitive) << 1) | (i64::from(accent_insensitive) << 2);
+    let base_spec = match specific {
+        Some(user) => Some(merge_specific_attributes(base_spec.as_deref(), user)?).filter(|b| !b.is_empty()),
+        None => base_spec,
+    };
     let cid = next_collation_id(file, page_size, charset_id);
     let rel = crate::resolve_relation(file, page_size, "RDB$COLLATIONS").ok_or("no RDB$COLLATIONS")?;
     let spec_id = match &base_spec {
