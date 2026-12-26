@@ -4432,8 +4432,31 @@ fn handed_out(h: i32) -> i32 {
 /// sends with its first fetch (server.cpp check_statement_type). Read off
 /// the describe buffer's leading isc_info_sql_stmt_type; anything else
 /// answers 0 and the client defers nothing.
+thread_local! {
+    /// whether the statement being prepared may have its execute deferred
+    /// ([defer_ok]); set just before its prepare answer goes out
+    static DEFER_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// NOT EVERY SELECT'S EXECUTE MAY RIDE WITH ITS FETCH. The engine compiles
+/// a PSQL body - an EXECUTE BLOCK, a selectable procedure - at PREPARE,
+/// and its errors come back from the prepare, before any header; this
+/// server compiles such a body, and refuses what it cannot run, at
+/// EXECUTE. Deferred, that execute's error reached isql after the column
+/// header it printed for the cursor (psqlflow, boundvalue: `R|Statement
+/// failed ..` where the engine prints the error alone). So a statement
+/// whose body is compiled at execute, or that is already known to refuse,
+/// keeps its execute up front: its error is where it was before.
+fn defer_ok(plan: &Plan, sql: &str) {
+    let body = matches!(
+        plan,
+        Plan::ExecBlockSelect { .. } | Plan::ProcSelect { .. } | Plan::ProcRows { .. } | Plan::Refused | Plan::RefusedEval(_)
+    ) || sql.trim_start().get(..13).is_some_and(|h| h.eq_ignore_ascii_case("EXECUTE BLOCK"));
+    DEFER_OK.with(|d| d.set(!body));
+}
+
 fn prepare_flags(describe: &[u8]) -> i32 {
-    if !LAZY_WIRE.with(|l| l.get()) || describe.len() < 4 || describe[0] != 21 {
+    if !LAZY_WIRE.with(|l| l.get()) || !DEFER_OK.with(|d| d.replace(true)) || describe.len() < 4 || describe[0] != 21 {
         return 0;
     }
     let len = u16::from_le_bytes([describe[1], describe[2]]) as usize;
@@ -160883,7 +160906,8 @@ fn after_auth(
                         answer_prepare(&prep_items, &p, &ps, att_cs, stmt_for_update(&stmt_sql));
                     plan = p;
                     stmt_params = ps;
-                    respond_prepare(&mut s, &mut enc, &describe)?;
+                    defer_ok(&plan, &stmt_sql);
+                        respond_prepare(&mut s, &mut enc, &describe)?;
                 } else if ddl_kw.is_some() {
                     // DDL prepares to a real plan or to an SQL error -
                     // a client must never think its DDL succeeded when
@@ -161026,7 +161050,8 @@ fn after_auth(
                             );
                             plan = p;
                             stmt_params = ps;
-                            respond_prepare(&mut s, &mut enc, &describe)?;
+                            defer_ok(&plan, &stmt_sql);
+                        respond_prepare(&mut s, &mut enc, &describe)?;
                         }
                         None => {
                             plan = std::rc::Rc::new(Plan::Scalar(ScalarVal::Fixed(Some(FIXED_ANSWER)), "CONSTANT".to_string(), None, ScalarTy::int64()));
@@ -161287,7 +161312,8 @@ fn after_auth(
                             );
                             plan = p;
                             stmt_params = ps;
-                            respond_prepare(&mut s, &mut enc, &describe)?;
+                            defer_ok(&plan, &stmt_sql);
+                        respond_prepare(&mut s, &mut enc, &describe)?;
                         }
                         None => {
                             plan = std::rc::Rc::new(Plan::Scalar(ScalarVal::Fixed(Some(FIXED_ANSWER)), "CONSTANT".to_string(), None, ScalarTy::int64()));
@@ -161466,6 +161492,7 @@ fn after_auth(
                             stmt_for_update(&stmt_sql),
                         );
                         take_repeat_warnings(&database, &stmt_sql);
+                        defer_ok(&plan, &stmt_sql);
                         respond_prepare(&mut s, &mut enc, &describe)?;
                     }
                 }

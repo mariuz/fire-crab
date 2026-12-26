@@ -212,8 +212,12 @@ The upstream suite: 1271 of 2893.
   error too. Answered as an empty end of rows, the error was never shown.
   An execute-time error now prints after the column header, as the
   engine's does (`ddlref`: `DELETE .. ROWS 0 TO 2 RETURNING` is now the
-  engine's output exactly - promoted to a pin; two recorded refusals in
-  `builtins` and `fnargs` gain the header).
+  engine's output exactly - promoted to a pin).
+- ...but a SELECT whose PSQL body this server compiles at EXECUTE - an
+  EXECUTE BLOCK, a selectable procedure - or that is already known to
+  refuse keeps its execute up front: the engine compiles such a body at
+  PREPARE and its errors print before any header, and deferred, this
+  server's printed after the header it caused (psqlflow, boundvalue).
 
 ## 2026-12-26 — keyed hits fetched page by page; bench on the monotonic clock (`exe`, `qa`)
 

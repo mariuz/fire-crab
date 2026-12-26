@@ -896,7 +896,7 @@ pin  '16 ... SELECT INTO' 'SET TERM ^; EXECUTE BLOCK RETURNS (X VARCHAR(60)) AS 
 pin  '16 ... an INT128 cast' 'SET TERM ^; EXECUTE BLOCK RETURNS (X VARCHAR(40)) AS BEGIN X = CAST(0.4e0 + 0.4e0 AS INT128); SUSPEND; END^ SET TERM ;^' \
      'X|1'
 rec  '16 RECORDED a double literal beside a DECFLOAT under a VARCHAR assignment is refused' 'SET TERM ^; EXECUTE BLOCK RETURNS (X VARCHAR(40)) AS BEGIN X = 0.1e0 + CAST(0 AS DECFLOAT(34)); SUSPEND; END^ SET TERM ;^' \
-     'X|0.10000000000000001' 'X|Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
+     'X|0.10000000000000001' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
 pin  '16 a view'"'"'s items are stored: no literal is re-read' 'SELECT X, Y, Z, W, X || '"'"''"'"' FROM VK;' \
      'X Y Z W CONCATENATION|0.10000000000000001 0.10000000000000001 1 1.234567890123456789012345678901235E+34 0.10000000000000001'
 pin  '16 ... through a derived table' 'SELECT * FROM (SELECT X, Z FROM VK);' \
