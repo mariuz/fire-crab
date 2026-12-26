@@ -153,6 +153,23 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-26 — an inner head in an outer river (`crates/opt`, `crates/wire`)
+
+- Outer chains with an inner head, LEFT joins after it and an inner join
+  after those (`a0 JOIN a1 .. LEFT JOIN a2 .. JOIN a3 ..`) plan as the
+  engine plans them: the head and its LEFT joins are one outer river,
+  and the inner join joins it in a loop where an index reaches it, else
+  hashes with it. The river is priced as the record sources compute it
+  (measured on 2182): the head's streams' reads multiplied - a hash once
+  more by 0.001 a key (`3131 x 1089 x 0.001`) - times the LEFT joins'
+  reads. Their explained trees too, a hash's river walked with its head.
+- Every one of the 300 generated outer chains plans as the engine does
+  (291 before); 297 are explained as it explains them, none otherwise -
+  not yet a hash over an inner head with a WHERE.
+- The join-order gate checks the 9 through the server: 1707 plans
+  through fcopt, 460 through the server, 2164 of 2167 explained (floor
+  2164).
+
 ## v0.5.71 — 2026-12-26
 
 An outer river an index reads under the WHERE is priced for its hash as

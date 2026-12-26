@@ -67204,9 +67204,6 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
                 inner_after += 1;
             }
         }
-        if inner_after > 0 && head_len != 1 {
-            return None;
-        }
         if let Some(w) = wher {
             let head: Vec<String> = pieces[..head_len]
                 .iter()
@@ -68544,7 +68541,7 @@ fn join_explained(
         };
         let whole = mask_literals(&sql.to_ascii_uppercase());
         let river_hash = |children: &[fire_crab_opt::PlanNode]| -> Option<HashParts> {
-            if lefts.get(1) != Some(&true) || children.len() < 2 || whole.contains('"') {
+            if !lefts.iter().any(|l| *l) || children.len() < 2 || whole.contains('"') {
                 return None;
             }
             fn names(n: &fire_crab_opt::PlanNode, out: &mut Vec<String>) {
@@ -68561,6 +68558,10 @@ fn join_explained(
                     v
                 })
                 .collect();
+            // a hash ABOVE the outer river: one input holds a LEFT stream
+            if !sets.iter().flatten().any(|a| find(a).is_some_and(|k| lefts[k])) {
+                return None;
+            }
             let alias_of = |c: &str| c.split_once('.').map(|(q, _)| q.to_string()).unwrap_or_default();
             let linking: Vec<&Vec<String>> =
                 classes.iter().filter(|k| sets.iter().all(|set| k.iter().any(|x| set.contains(&alias_of(x))))).collect();
