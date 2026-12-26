@@ -1014,6 +1014,10 @@ fn plan_outer_chain(
     where_s: Option<&str>,
     order_s: Option<&str>,
 ) -> Result<Plan, String> {
+    // an outer prefix followed by inner joins: the outer river first
+    if let Some(r) = plan_outer_river(file, page_size, from_s, where_s, order_s) {
+        return r;
+    }
     // split into the head (everything before the LAST join) and the tail
     // stream that join attaches
     let up = from_s.to_uppercase();
@@ -1073,29 +1077,6 @@ fn plan_outer_chain(
     let tail_stream = Stream { name: tali, access };
     let mut streams = head_plan.streams.clone();
     streams.push(tail_stream.clone());
-    // AN INNER JOIN AFTER AN OUTER PREFIX (Optimizer::compile, measured on
-    // 2182): the outer join is a river compiled first; a stream whose
-    // index the river's columns reach joins it in a loop (joinDependent-
-    // Streams) - the JOIN below - while one with no such index is a river
-    // of its own, and the two HASH, the larger first (generateEquiJoin
-    // swaps the river of the greatest cardinality to the front; a tie
-    // keeps the order, the outer river first)
-    let head_outer = outer_kind(head) != OuterKind::Inner;
-    if tail_kind == OuterKind::Inner && head_outer && tail_stream.access == Access::Natural {
-        if where_s.is_some() {
-            return Err("a free stream after an outer river under a WHERE unconverted".into());
-        }
-        let river = outer_river_cardinality(file, page_size, head, &head_plan)?;
-        let tail_card = cardinality(file, page_size, &ttab)?;
-        let tail_node = PlanNode::Stream(tail_stream);
-        let children = if tail_card > river { vec![tail_node, head_node] } else { vec![head_node, tail_node] };
-        return Ok(Plan { explain: None, costed: false,
-            streams,
-            combine: Combine::Hash,
-            sorted: order_s.is_some(),
-            node: Some(PlanNode::Hash(children)),
-        });
-    }
     Ok(Plan { explain: None, costed: false,
         streams,
         combine: Combine::Join,
@@ -1141,11 +1122,7 @@ fn outer_river_cardinality(file: &fire_crab_ods::Image, page_size: usize, head: 
             (Access::Natural, _) => c * estimate_selectivity(&[REDUCE_EQUALITY], c, 0),
             (Access::Index(list), k) if k > 0 && list.len() == 1 => {
                 let idx = indexes_of(file, page_size, t)?.into_iter().find(|i| i.name == list[0]).ok_or("an outer river's index unread")?;
-                if idx.unique {
-                    1.0
-                } else {
-                    c * index_selectivity(file, page_size, &idx.name)?
-                }
+                c * lookup_selectivity(file, page_size, &idx.name)?
             }
             _ => return Err("an outer river's access unpriced".into()),
         };
@@ -1155,6 +1132,386 @@ fn outer_river_cardinality(file: &fire_crab_ods::Image, page_size: usize, head: 
 }
 
 const REDUCE_EQUALITY: f64 = 0.001;
+
+/// INNER JOINS AFTER AN OUTER PREFIX - `s0 LEFT JOIN s1 .. [LEFT JOIN ..]
+/// JOIN x1 ON .. JOIN x2 ON ..` - as Optimizer::compile plans them
+/// (measured on 2182). `None` when the FROM is not that shape.
+///
+/// The outer join is a RIVER compiled first, its streams active. Then,
+/// round by round (joinDependentStreams), the inner streams an index
+/// reaches from the active streams - through the equivalence classes of
+/// the inner joins' ONs and the WHERE, as distributeEqualities builds
+/// them - join the river in loops: the round's streams split into groups
+/// that share a class, each group a river of its own read smallest first
+/// (`JOIN (R, A2, A3)` for two unrelated streams, `JOIN (R, JOIN (A3,
+/// A2))` for two on one key), and they become active. The streams no
+/// index reaches are FREE: each a river of its own, or two where one
+/// reaches the other by an index; the outer river and the free ones then
+/// HASH, the river of greatest cardinality first (generateEquiJoin's
+/// swap) and the free ones smallest first - when one class links them
+/// all. Cardinalities as the record sources compute them (an outer loop
+/// its outer's times its inner's, a unique lookup one row, another its
+/// table's times the index selectivity, a filtered scan the
+/// estimateSelectivity of its factors).
+fn plan_outer_river(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    from_s: &str,
+    where_s: Option<&str>,
+    order_s: Option<&str>,
+) -> Option<Result<Plan, String>> {
+    let up = from_s.to_uppercase();
+    let pieces: Vec<&str> = up.split(" JOIN ").collect();
+    if pieces.len() < 3 {
+        return None;
+    }
+    // the kind of each join (piece k > 0): the tail of piece k - 1
+    let kinds: Vec<bool> = (1..pieces.len())
+        .map(|k| {
+            let t = pieces[k - 1].trim_end();
+            t.ends_with(" LEFT") || t.ends_with(" LEFT OUTER")
+        })
+        .collect();
+    let lefts = kinds.iter().take_while(|l| **l).count();
+    if lefts == 0 || lefts == kinds.len() || kinds[lefts..].iter().any(|l| *l) {
+        return None;
+    }
+    if up.contains(" RIGHT ") || up.contains(" FULL ") {
+        return Some(Err("an outer river with RIGHT or FULL unconverted".into()));
+    }
+    Some(plan_outer_river_of(file, page_size, from_s, &pieces, lefts, where_s, order_s))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_outer_river_of(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    from_s: &str,
+    pieces: &[&str],
+    lefts: usize,
+    where_s: Option<&str>,
+    order_s: Option<&str>,
+) -> Result<Plan, String> {
+    // the outer prefix's text, in the statement's own spelling
+    let up = from_s.to_uppercase();
+    let mut cut = 0usize;
+    for p in &pieces[..=lefts] {
+        cut += p.len() + " JOIN ".len();
+    }
+    cut -= " JOIN ".len();
+    let mut prefix = from_s[..cut].trim_end();
+    for kw in [" INNER", " CROSS"] {
+        if prefix.to_uppercase().ends_with(kw) {
+            prefix = prefix[..prefix.len() - kw.len()].trim_end();
+        }
+    }
+    let _ = &up;
+    // the inner streams: (table, alias, ON)
+    let mut inner: Vec<(String, String, String)> = Vec::new();
+    for (k, p) in pieces.iter().enumerate().skip(lefts + 1) {
+        let mut p = p.trim();
+        if k + 1 < pieces.len() {
+            p = p.strip_suffix(" INNER").unwrap_or(p).trim_end();
+        }
+        let (src, on) = p.split_once(" ON ").ok_or("an inner join after an outer river without an ON")?;
+        let (t, a) = split_alias(src.trim())?;
+        let mut on = on.trim();
+        while on.starts_with('(') && on.ends_with(')') && !on[1..on.len() - 1].contains(['(', ')']) {
+            on = on[1..on.len() - 1].trim();
+        }
+        if on.contains(['(', ')']) {
+            return Err("an inner join's ON with parentheses after an outer river unconverted".into());
+        }
+        inner.push((t.to_uppercase(), a.trim_matches('"').to_uppercase(), on.to_string()));
+    }
+    // the outer river
+    let head_plan = plan_join(file, page_size, prefix, where_s, None)?;
+    let head_node = match head_plan.node.clone() {
+        Some(n) => n,
+        None => match head_plan.combine {
+            Combine::Single => PlanNode::Stream(head_plan.streams[0].clone()),
+            Combine::Join => PlanNode::Join(head_plan.streams.iter().cloned().map(PlanNode::Stream).collect()),
+            Combine::Hash => return Err("a hashed outer prefix unconverted".into()),
+        },
+    };
+    // the river's cardinality matters only to a hash with free rivers: an
+    // unpriced one (an index on the preserved stream) is -1 until then
+    let mut river_card = outer_river_cardinality(file, page_size, prefix, &head_plan).unwrap_or(-1.0);
+    let river_aliases: Vec<String> = head_plan.streams.iter().map(|s| s.name.trim_matches('"').to_uppercase()).collect();
+    // the equivalence classes of the inner joins' equalities (and the WHERE's)
+    let mut eqs: Vec<(String, String)> = Vec::new();
+    let mut conj: Vec<String> = inner.iter().map(|(_, _, on)| on.to_uppercase()).collect();
+    if let Some(w) = where_s {
+        conj.push(w.to_uppercase());
+    }
+    for c in &conj {
+        for part in split_kw(c, "AND") {
+            let part = part.trim();
+            if part.contains(" OR ") {
+                return Err("an OR among an outer river's inner joins unconverted".into());
+            }
+            if let Some((l, r)) = part.split_once('=') {
+                let (l, r) = (l.trim(), r.trim());
+                let col = |x: &str| x.split_once('.').is_some_and(|(q, c)| !q.is_empty() && !c.is_empty() && !q.starts_with(|ch: char| ch.is_ascii_digit()) && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'));
+                if col(l) && col(r) {
+                    eqs.push((l.to_string(), r.to_string()));
+                }
+            }
+        }
+    }
+    let mut class: Vec<Vec<String>> = Vec::new();
+    for (l, r) in &eqs {
+        let a = class.iter().position(|c| c.contains(l));
+        let b = class.iter().position(|c| c.contains(r));
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                let (lo, hi) = (a.min(b), a.max(b));
+                let moved = class.remove(hi);
+                class[lo].extend(moved);
+            }
+            (Some(a), None) => class[a].push(r.clone()),
+            (None, Some(b)) => class[b].push(l.clone()),
+            (None, None) => class.push(vec![l.clone(), r.clone()]),
+        }
+    }
+    let alias_of = |c: &str| c.split_once('.').map(|(q, _)| q.to_string()).unwrap_or_default();
+    let class_of = |c: &str| class.iter().position(|k| k.iter().any(|x| x == c));
+    // THE WHERE's LITERAL COMPARISONS, carried to every member of their
+    // column's class (distributeEqualities) - N copies each under an
+    // aggregate, where the conjuncts are distributed twice: the filter
+    // factors each stream reads with (alias, factor, column)
+    let mut lit: Vec<(String, f64, String)> = Vec::new();
+    if let Some(w) = where_s {
+        for part in split_kw(&w.to_uppercase(), "AND") {
+            let p = part.trim();
+            let (col, f) = if let Some((l, _)) = p.split_once(" BETWEEN ") {
+                (l.trim().to_string(), REDUCE_BETWEEN)
+            } else if let Some(k) = p.find(['<', '>']) {
+                (p[..k].trim().to_string(), REDUCE_LESS)
+            } else if let Some((l, r)) = p.split_once('=') {
+                if r.trim().contains('.') {
+                    continue;
+                }
+                (l.trim().to_string(), REDUCE_EQUALITY)
+            } else {
+                return Err("an outer river's WHERE unpriced".into());
+            };
+            if !col.contains('.') || col.contains(' ') {
+                return Err("an outer river's WHERE unpriced".into());
+            }
+            let mut targets: Vec<String> = vec![col.clone()];
+            if let Some(k) = class_of(&col) {
+                for x in &class[k] {
+                    if !targets.contains(x) {
+                        targets.push(x.clone());
+                    }
+                }
+            }
+            let copies = if AGGREGATED.with(|a| a.get()) { targets.len() } else { 1 };
+            for t in &targets {
+                for _ in 0..copies {
+                    lit.push((alias_of(t), f, t.clone()));
+                }
+            }
+        }
+    }
+    let leads_index = |alias: &str, table: &str, col: &str| -> Result<bool, String> {
+        let c = col.split_once('.').map(|(_, c)| c).unwrap_or(col);
+        let _ = alias;
+        Ok(indexes_of(file, page_size, table)?.iter().any(|ix| !ix.descending && ix.columns.first().is_some_and(|x| x.eq_ignore_ascii_case(c))))
+    };
+    let filtered = |alias: &str, table: &str, card: f64| -> Result<Option<f64>, String> {
+        let mine: Vec<&(String, f64, String)> = lit.iter().filter(|(a, ..)| a == alias).collect();
+        if mine.is_empty() {
+            return Ok(Some(card));
+        }
+        // a comparison an index leads reads by an index range: not priced
+        for (_, _, c) in &mine {
+            if leads_index(alias, table, c)? {
+                return Ok(None);
+            }
+        }
+        let f: Vec<f64> = mine.iter().map(|(_, f, _)| *f).collect();
+        Ok(Some(card * estimate_selectivity(&f, card, 0)))
+    };
+    // the preserved stream's read under the WHERE
+    if where_s.is_some() && river_card >= 0.0 {
+        let (t0, a0) = split_alias(prefix.split_whitespace().take(2).collect::<Vec<_>>().join(" ").as_str())?;
+        let a0 = a0.trim_matches('"').to_uppercase();
+        let c0 = cardinality(file, page_size, &t0)?;
+        match filtered(&a0, &t0, c0)? {
+            Some(c) => river_card = river_card / c0.max(f64::MIN_POSITIVE) * c,
+            None => river_card = -1.0,
+        }
+    }
+    // the index of inner stream `i` an active stream reaches, if any
+    let indexes: Vec<Vec<IndexInfo>> = inner.iter().map(|(t, ..)| indexes_of(file, page_size, t)).collect::<Result<_, _>>()?;
+    let reach = |i: usize, active: &[String]| -> Option<IndexInfo> {
+        let (_, a, _) = &inner[i];
+        let mut cands: Vec<&IndexInfo> = indexes[i]
+            .iter()
+            .filter(|ix| !ix.descending)
+            .filter(|ix| {
+                let c = format!("{a}.{}", ix.columns.first().map(|c| c.to_uppercase()).unwrap_or_default());
+                class_of(&c).is_some_and(|k| class[k].iter().any(|x| alias_of(x) != *a && active.contains(&alias_of(x))))
+            })
+            .collect();
+        cands.sort_by_key(|ix| (!ix.unique, ix.id));
+        cands.first().map(|ix| (*ix).clone())
+    };
+    let cards: Vec<f64> = inner.iter().map(|(t, ..)| cardinality(file, page_size, t)).collect::<Result<_, _>>()?;
+    // a free stream's read: its table's, filtered by the comparisons the
+    // WHERE carries to it (None: one an index leads - not priced)
+    let free_cards: Vec<Option<f64>> = inner.iter().zip(&cards).map(|((t, a, _), c)| filtered(a, t, *c)).collect::<Result<_, _>>()?;
+    let lookup_card = |i: usize, ix: &IndexInfo| -> Result<f64, String> { Ok(cards[i] * lookup_selectivity(file, page_size, &ix.name)?) };
+    let related = |i: usize, j: usize| -> bool {
+        let (ai, aj) = (&inner[i].1, &inner[j].1);
+        class.iter().any(|k| k.iter().any(|x| alias_of(x) == *ai) && k.iter().any(|x| alias_of(x) == *aj))
+    };
+    let mut active = river_aliases.clone();
+    let mut remaining: Vec<usize> = (0..inner.len()).collect();
+    let mut access: Vec<Access> = vec![Access::Natural; inner.len()];
+    let mut dep_rivers: Vec<Vec<usize>> = Vec::new();
+    loop {
+        let round: Vec<(usize, IndexInfo)> = remaining.iter().filter_map(|&i| reach(i, &active).map(|ix| (i, ix))).collect();
+        if round.is_empty() {
+            break;
+        }
+        // groups that share a class, each read smallest first
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, _) in &round {
+            match groups.iter().position(|g| g.iter().any(|&j| related(*i, j))) {
+                Some(g) => groups[g].push(*i),
+                None => groups.push(vec![*i]),
+            }
+        }
+        for g in groups.iter_mut() {
+            g.sort_by(|a, b| cards[*a].partial_cmp(&cards[*b]).unwrap().then(a.cmp(b)));
+        }
+        groups.sort_by(|a, b| cards[a[0]].partial_cmp(&cards[b[0]]).unwrap().then(a[0].cmp(&b[0])));
+        for (i, ix) in &round {
+            access[*i] = Access::Index(vec![ix.name.clone()]);
+            if river_card >= 0.0 {
+                river_card *= lookup_card(*i, ix)?;
+            }
+        }
+        for (i, _) in &round {
+            active.push(inner[*i].1.clone());
+            remaining.retain(|x| x != i);
+        }
+        dep_rivers.extend(groups);
+    }
+    let stream = |i: usize, access: &[Access]| Stream { name: inner[i].1.clone(), access: access[i].clone() };
+    let mut streams = head_plan.streams.clone();
+    let river_node = if dep_rivers.is_empty() {
+        head_node
+    } else {
+        let mut kids = vec![head_node];
+        for g in &dep_rivers {
+            if g.len() == 1 {
+                kids.push(PlanNode::Stream(stream(g[0], &access)));
+            } else {
+                kids.push(PlanNode::Join(g.iter().map(|&i| PlanNode::Stream(stream(i, &access))).collect()));
+            }
+        }
+        PlanNode::Join(kids)
+    };
+    for g in &dep_rivers {
+        for &i in g {
+            streams.push(stream(i, &access));
+        }
+    }
+    if remaining.is_empty() {
+        return Ok(Plan { explain: None, costed: false, streams, combine: Combine::Join, sorted: order_s.is_some(), node: Some(river_node) });
+    }
+    // the free streams: rivers of their own, or a pair one reaches the
+    // other of by an index
+    let mut free_rivers: Vec<(Vec<usize>, f64)> = Vec::new();
+    let mut left = remaining.clone();
+    while let Some(&first) = left.first() {
+        left.remove(0);
+        let mut grp = vec![first];
+        let mut card = free_cards[first].ok_or("a free stream an index range reads unpriced")?;
+        for &j in left.clone().iter() {
+            if !related(first, j) {
+                continue;
+            }
+            let a_first = vec![inner[first].1.clone()];
+            let a_j = vec![inner[j].1.clone()];
+            match (reach(j, &a_first), reach(first, &a_j)) {
+                (Some(ix), None) => {
+                    access[j] = Access::Index(vec![ix.name.clone()]);
+                    card *= lookup_card(j, &ix)?;
+                    grp.push(j);
+                    left.retain(|x| *x != j);
+                }
+                (None, Some(ix)) => {
+                    access[first] = Access::Index(vec![ix.name.clone()]);
+                    card = free_cards[j].ok_or("a free stream an index range reads unpriced")? * lookup_card(first, &ix)?;
+                    grp.insert(0, j);
+                    left.retain(|x| *x != j);
+                }
+                (Some(_), Some(_)) => return Err("two free streams each reaching the other unconverted".into()),
+                (None, None) => {}
+            }
+        }
+        if grp.len() > 2 {
+            return Err("a free river of three streams unconverted".into());
+        }
+        free_rivers.push((grp, card));
+    }
+    if river_card < 0.0 {
+        return Err("an outer river an index range reads, hashed, unpriced".into());
+    }
+    free_rivers.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0[0].cmp(&b.0[0])));
+    // one class must link every river for one hash
+    let river_sets: Vec<Vec<String>> = std::iter::once(active[..river_aliases.len() + dep_rivers.iter().map(|g| g.len()).sum::<usize>()].to_vec())
+        .chain(free_rivers.iter().map(|(g, _)| g.iter().map(|&i| inner[i].1.clone()).collect()))
+        .collect();
+    if !class.iter().any(|k| river_sets.iter().all(|set| k.iter().any(|x| set.contains(&alias_of(x))))) {
+        return Err("rivers no one class links unconverted".into());
+    }
+    let mut nodes: Vec<(PlanNode, f64)> = vec![(river_node, river_card)];
+    for (g, card) in &free_rivers {
+        for &i in g {
+            streams.push(stream(i, &access));
+        }
+        let node = if g.len() == 1 {
+            PlanNode::Stream(stream(g[0], &access))
+        } else {
+            PlanNode::Join(g.iter().map(|&i| PlanNode::Stream(stream(i, &access))).collect())
+        };
+        nodes.push((node, *card));
+    }
+    // generateEquiJoin: the river of greatest cardinality swaps to the front
+    let mut max_at = 0usize;
+    for (k, (_, c)) in nodes.iter().enumerate() {
+        if *c > nodes[max_at].1 {
+            max_at = k;
+        }
+    }
+    nodes.swap(0, max_at);
+    Ok(Plan {
+        explain: None,
+        costed: false,
+        streams,
+        combine: Combine::Hash,
+        sorted: order_s.is_some(),
+        node: Some(PlanNode::Hash(nodes.into_iter().map(|(n, _)| n).collect())),
+    })
+}
+
+/// A lookup's selectivity as BitmapTableScan takes it: the index's own,
+/// unique or not, and DEFAULT_SELECTIVITY where its statistics are zero
+/// (an empty table's index - measured: `t0n`'s lookup estimates 0.1).
+fn lookup_selectivity(file: &fire_crab_ods::Image, page_size: usize, index: &str) -> Result<f64, String> {
+    let s = index_selectivity(file, page_size, index)?;
+    Ok(if s <= 0.0 { DEFAULT_SELECTIVITY } else { s })
+}
+
+const REDUCE_LESS: f64 = 0.05;
+const REDUCE_BETWEEN: f64 = 0.0025;
 
 /// The column of `alias` mentioned in an ON clause `x.a = y.b`.
 fn on_column_for(on_s: &str, alias: &str) -> Result<String, String> {

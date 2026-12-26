@@ -174,7 +174,14 @@
 # CHAR and VARCHAR - so the Sort's record lays out fields of mixed
 # alignment.
 #
-# Then 416 more, checked through the server only. The last 40 are
+# Then 442 more, checked through the server only. The last 26 are
+# outer chains with SEVERAL inner joins after the outer prefix, or one
+# under a WHERE: round by round the streams an index reaches from the
+# active ones (through the inner joins' equality classes) join the river
+# in loops, grouped by the classes they share, smallest first; the rest
+# are free rivers, all of them hashed with the greatest first - the
+# WHERE's literal comparisons carried to every member of their class
+# (twice under an aggregate). The 40 before them are
 # outer chains with ONE inner join after a prefix of LEFT joins the engine
 # keeps outer: the outer join is a river compiled first, and the stream
 # joins it in a loop where its index reaches the river's columns, else
@@ -2664,6 +2671,32 @@ select count(*) from t3000u a0 left join t50x a1 on a1.id = a0.id join t50v a2 o
 select count(*) from t50n a0 left join t2000x a1 on a1.v = a0.id left join t5n a2 on a2.v = a0.id join t0x a3 on a3.v = a1.id
 select count(*) from t50u a0 left join t2000x a1 on a1.id = a0.id join t10u a2 on a2.id = a1.id where a0.v = 3
 select count(*) from t5u a0 left join t20v a1 on a1.id = a0.id join t1x a2 on a2.id = a0.id
+select a0.id from t0v a0 left join t2000v a1 on a1.id = a0.id join t20u a2 on a2.v = a1.id where a0.id < 50
+select a0.id from t0v a0 left join t3000n a1 on a1.id = a0.id join t200x a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t0x a0 left join t1000u a1 on a1.v = a0.id left join t10n a2 on a2.id = a1.id join t20u a3 on a3.v = a0.id where a0.v = 3
+select a0.id from t100u a0 left join t10x a1 on a1.v = a0.id join t2000v a2 on a2.id = a1.id join t1x a3 on a3.v = a2.id
+select a0.id from t100x a0 left join t1000v a1 on a1.id = a0.id join t1x a2 on a2.id = a0.id left join t20n a3 on a3.v = a0.id where a0.v = 3
+select a0.id from t10v a0 left join t0n a1 on a1.id = a0.id join t1v a2 on a2.id = a0.id join t1000u a3 on a3.id = a0.id
+select a0.id from t200v a0 left join t10u a1 on a1.id = a0.id join t1000x a2 on a2.id = a0.id where a0.id < 50
+select a0.id from t200x a0 left join t0x a1 on a1.id = a0.id left join t200n a2 on a2.id = a1.id join t3000u a3 on a3.v = a1.id where a0.id < 50
+select a0.id from t200x a0 left join t20x a1 on a1.id = a0.id left join t2000v a2 on a2.v = a1.id join t1000x a3 on a3.v = a2.id where a0.id < 50
+select a0.id from t20n a0 left join t50n a1 on a1.v = a0.id join t200u a2 on a2.v = a0.id where a0.v = 3
+select a0.id from t20x a0 left join t0x a1 on a1.v = a0.id left join t3000x a2 on a2.id = a0.id join t200u a3 on a3.v = a2.id where a0.id < 50
+select a0.id from t3000n a0 left join t20n a1 on a1.v = a0.id join t3000x a2 on a2.id = a0.id where a0.v = 3
+select count(*) from t0n a0 left join t10v a1 on a1.id = a0.id left join t20n a2 on a2.id = a0.id join t200u a3 on a3.v = a1.id where a0.v = 3
+select count(*) from t0x a0 left join t20n a1 on a1.v = a0.id join t0x a2 on a2.id = a1.id where a0.id < 50
+select count(*) from t0x a0 left join t3000n a1 on a1.id = a0.id join t100v a2 on a2.id = a0.id left join t20x a3 on a3.id = a1.id where a0.id < 50
+select count(*) from t1000v a0 left join t5u a1 on a1.v = a0.id join t0n a2 on a2.id = a1.id join t1000n a3 on a3.id = a1.id
+select count(*) from t100u a0 left join t1000x a1 on a1.v = a0.id left join t5u a2 on a2.id = a0.id join t1x a3 on a3.v = a2.id where a0.v = 3
+select count(*) from t10n a0 left join t10v a1 on a1.id = a0.id join t0x a2 on a2.id = a1.id where a0.v = 3
+select count(*) from t10v a0 left join t1x a1 on a1.v = a0.id join t0u a2 on a2.v = a0.id where a0.id < 50
+select count(*) from t1x a0 left join t2000x a1 on a1.v = a0.id join t1000v a2 on a2.id = a0.id join t50v a3 on a3.id = a0.id where a0.v = 3
+select count(*) from t200x a0 left join t100n a1 on a1.id = a0.id left join t1n a2 on a2.v = a0.id join t100x a3 on a3.v = a0.id where a0.id < 50
+select count(*) from t200x a0 left join t5v a1 on a1.id = a0.id left join t1000n a2 on a2.v = a1.id join t10x a3 on a3.v = a2.id where a0.v = 3
+select count(*) from t20x a0 left join t50n a1 on a1.id = a0.id join t20n a2 on a2.id = a1.id join t10n a3 on a3.id = a2.id where a0.v = 3
+select count(*) from t3000x a0 left join t100v a1 on a1.id = a0.id join t2000v a2 on a2.id = a1.id where a0.id < 50
+select count(*) from t50v a0 left join t10x a1 on a1.v = a0.id join t1n a2 on a2.id = a1.id join t1000v a3 on a3.v = a0.id where a0.id < 50
+select count(*) from t50x a0 left join t10x a1 on a1.id = a0.id join t200v a2 on a2.id = a0.id left join t10n a3 on a3.id = a1.id where a0.id < 50
 EOF
 
 # the engine's plans, one PREPARE each, in one session
@@ -2692,7 +2725,7 @@ echo "OK   $ok of $n join orders as the engine plans them"
 # statement's explained tree (isql's SET EXPLAIN, each statement echoed
 # ahead of its own) must be the engine's wherever fcwire prints one; the
 # ones it prints may not fall below XFLOOR.
-XFLOOR=2120
+XFLOOR=2131
 FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 XPORT="${FC_XPORT:-4641}"
 cp "$DB" "$T/x.fdb"

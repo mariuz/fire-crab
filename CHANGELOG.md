@@ -150,6 +150,40 @@ Joins under a sort, led by a walked index, or with a hash join buffered
 inside another get the engine's explained tree. The full sweep: 659 gates, 31,370 checks the same as the engine.
 The upstream suite: 1271 of 2893.
 
+## 2026-12-26 — several inner joins after an outer river (`crates/opt`, `crates/wire`)
+
+- opt's plan_outer_river plans INNER joins after an outer prefix as
+  Optimizer::compile does (measured on 2182, its estimates read through
+  RDB$SQL.EXPLAIN): the outer join is a river compiled first; round by
+  round the inner streams an index reaches from the active streams -
+  through the equivalence classes of the inner joins' ONs and the WHERE
+  - join it in loops, the round's streams grouped by the classes they
+  share, each group read smallest first (`JOIN (R, A2, A3)` for two
+  unrelated streams, `JOIN (R, JOIN (A3, A2))` for two on one key); the
+  streams no index reaches are free rivers (one, or two one reaches the
+  other of by an index), and the outer river and the free ones HASH, the
+  greatest first and the free ones smallest first, when one class links
+  them all. It replaces the one-stream case of the version before.
+- The cardinalities behind that order as the engine's record sources
+  compute them: a lookup is its table's times the index's selectivity,
+  unique or not (`t1000u` 1.0891, not one row), DEFAULT_SELECTIVITY over
+  an empty table's index; the WHERE's literal comparisons are carried to
+  every member of their column's class and filter the preserved stream
+  and the free ones - twice each under an aggregate (`a0.id < 50` with
+  `a3.v = a0.id` under count(*): 0.05 x sqrt(0.05) on both). Priced only
+  where a hash needs it; a free stream a carried comparison reads by an
+  index range is declined.
+- The explained tree of the river's hash gives the buffered stream the
+  range the WHERE carries to it as a `Filter` of its own.
+- Over the 300 generated chains: 282 plan as the engine does (256
+  before) and 264 are explained as it explains them (253), none
+  otherwise. Still declined: an inner join after a LEFT join that
+  follows an inner one, two free streams each reaching the other, rivers
+  no one class links, the explained trees of the nested loops' groups.
+- The join-order gate checks the 26 through the server: 1707 plans
+  through fcopt, 442 through the server, 2131 of 2149 explained (floor
+  2131).
+
 ## v0.5.68 — 2026-12-26
 
 An inner join after a LEFT one gets the engine's plan: the LEFT turned

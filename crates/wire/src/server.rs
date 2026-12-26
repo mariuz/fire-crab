@@ -67186,18 +67186,25 @@ fn join_plan_text(db: &Option<Database>, sql: &str) -> Option<(String, String)> 
         // outer river and a stream joined to it, opt's plan_outer_chain),
         // LEFT joins after it; any other inner join after a LEFT declines
         let mut inner_after = 0;
+        let mut left_after_inner = false;
         for (k, piece) in pieces[..pieces.len() - 1].iter().enumerate() {
             let kind_left = piece.split_whitespace().rev().take(2).any(|w| w == "LEFT");
             if kind_left {
                 if !seen_left {
                     head_len = k + 1;
                 }
+                if inner_after > 0 {
+                    left_after_inner = true;
+                }
                 seen_left = true;
             } else if seen_left {
+                if left_after_inner {
+                    return None;
+                }
                 inner_after += 1;
             }
         }
-        if inner_after > 0 && (inner_after > 1 || head_len != 1) {
+        if inner_after > 0 && head_len != 1 {
             return None;
         }
         if let Some(w) = wher {
@@ -68507,7 +68514,18 @@ fn join_explained(
                 return None;
             }
             let above = vec![rel(body[0])?, rel(body[1])?];
-            let buffer = body[3..].iter().map(|l| rel(l)).collect::<Option<Vec<_>>>()?;
+            let mut buffer = body[3..].iter().map(|l| rel(l)).collect::<Option<Vec<_>>>()?;
+            // the buffered stream takes the range the WHERE carries to it
+            // through its ON as a `Filter` of its own (measured)
+            if derived.get(k) == Some(&true) {
+                if buffer.len() != 2 || !buffer[0].trim_start().starts_with("-> Record Buffer") {
+                    return None;
+                }
+                let pad: String = buffer[1].chars().take_while(|c| *c == ' ').collect();
+                let table = buffer.pop()?;
+                buffer.push(format!("{pad}-> Filter"));
+                buffer.push(format!("    {table}"));
+            }
             Some((above, buffer))
         };
         let mut next = 0;
