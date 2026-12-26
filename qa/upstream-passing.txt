@@ -63,6 +63,7 @@ tests.bugs.core_1002_test::test_1
 tests.bugs.core_1005_test::test_1
 tests.bugs.core_1018_test::test_3
 tests.bugs.core_1019_test::test_1
+tests.bugs.core_1029_test::test_1
 tests.bugs.core_1036_test::test_1
 tests.bugs.core_1040_test::test_1
 tests.bugs.core_1055_test::test_1
