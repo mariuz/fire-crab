@@ -340,15 +340,15 @@ tests that met one:
       half answers since 2026-12-17, the rest since 2026-12-17 through `plan_walks_literal`).
 - [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and
       everything that reads the view after.
-- [ ] STARTING / LIKE 'x%' / SIMILAR TO, IN lists, IS NULL and IS NOT DISTINCT FROM read NO INDEX, on any
-      column (measured 2026-12-27: the engine plans INDEX for each, here NATURAL); a DESCENDING text index
-      serves no range, and a NUMERIC-SORT one no equality.
+- [ ] INDEX BANDS LEFT (2026-12-27; the rest are in `qa/serve-real-indexband.sh`): SIMILAR TO by its literal prefix,
+      a prefix of blanks alone, a NULL inside an IN list, an equality under NUMERIC-SORT, a prefix that is not
+      ASCII; an IN list beside an OR prints its index once per item. The engine's compound index under
+      UNICODE_CI loses rows for `> 'abc'` (its scan finds them): recorded there, not converted.
 - [ ] A CHAR column under a NO PAD collation: the engine's duplicate check counts its blanks in BYTES (cmpRecordKeys
       reads the raw field), its index keys and comparisons in characters - so a unique (CHAR(6) NO PAD ACCENT
       INSENSITIVE) holds both 'a' and 'Á' there. Here the second is a duplicate.
-- [ ] SPEED, measured 2026-12-27 (perf): a bulk load into indexed tables is 1.9x the engine's, a third of it
-      `btw::encode_page` / `decode_content` - every index insert decodes and re-encodes its whole leaf; insert the one
-      node in place. A comparison over an ICU collation builds a key per row (1.7x the engine): compare without one.
+- [ ] SPEED: a comparison over an ICU collation builds a key per row (1.7x the engine, 2026-12-27): compare
+      without one.
 - [ ] User collations over the narrow sets (`FROM ES_ES ..`): the catalog only; a column refuses.
 - [ ] `INSERT INTO t SELECT ..` shapes refused (17): WITH / WITH RECURSIVE before the SELECT, a selectable
       procedure source and an unknown table's -204 answer since 2026-12-17 (`qa/serve-real-insertsrc.sh`);

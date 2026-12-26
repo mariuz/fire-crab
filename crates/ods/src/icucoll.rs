@@ -340,6 +340,22 @@ impl Strength {
         Some(key)
     }
 
+    /// The primary weights every value STARTING with `text` keys by first,
+    /// whatever the rule folds. Only for plain ASCII under the root's own
+    /// order: a locale contracts (`ch`), NUMERIC-SORT weighs a number whole.
+    pub fn prefix_key(self, text: &str) -> Option<Vec<u8>> {
+        if !text.bytes().all(|b| (b' '..0x7F).contains(&b)) {
+            return None;
+        }
+        if self.0 > 2 && RULES[self.0 as usize].get().is_none_or(|r| r.shape.numeric || r.shape.apart || !r.shape.locale.is_empty()) {
+            return None;
+        }
+        let mut key = self.key(text);
+        let at = key.iter().position(|b| *b <= 1).filter(|at| *at > 0)?;
+        key.truncate(at);
+        Some(key)
+    }
+
     /// The rule of a shape, or `None` for a locale with no table.
     pub fn of(shape: Shape) -> Option<Strength> {
         // a sort folds nothing, so its shape says nothing of folding

@@ -13970,7 +13970,7 @@ impl JoinProbe {
             // which is the ANSWER, not a reason to scan
             return Band::Nothing;
         }
-        Band::Index(IndexAccess { picks })
+        Band::Index(IndexAccess { picks, list: false })
     }
 }
 
@@ -55530,11 +55530,14 @@ struct DeferredAccess {
 #[derive(Clone, Debug, PartialEq)]
 struct IndexAccess {
     picks: Vec<IndexPick>,
+    /// the bands are the items of one IN list, which the engine reads and
+    /// names as ONE scan of the index
+    list: bool,
 }
 
 impl IndexAccess {
     fn one(pick: IndexPick) -> IndexAccess {
-        IndexAccess { picks: vec![pick] }
+        IndexAccess { picks: vec![pick], list: false }
     }
     /// A union of bands has no single order to inherit, so navigation
     /// belongs to the single-band case only.
@@ -55565,6 +55568,9 @@ struct IndexPick {
     /// the walk already delivers the ORDER BY, so the sort above it is
     /// unnecessary - the engine's `Access::Order`. See `navigates`.
     navigate: bool,
+    /// the band is one value's, a STARTING's or the NULLs': the explained
+    /// plan's `full match`
+    whole: bool,
 }
 
 /// The smallest key that is GREATER than every key beginning with
@@ -55927,14 +55933,14 @@ fn choose_index_inner(
     // an index merely able to deliver the order must not navigate where
     // the engine sorts another index's retrieval: `N > 12.505 ORDER BY T`
     // is `SORT (WIDE INDEX (WIDE_N))` on 2182, not `ORDER WIDE_T`)
-    let (approved, opt_navigates) = *db.meta_memo("idx-gate", sql, || {
+    let (approved, opt_navigates, one_scan) = *db.meta_memo("idx-gate", sql, || {
         match fire_crab_opt::plan_query(&db.bytes(), db.page_size, sql) {
             Ok(plan) => match plan.streams.as_slice() {
-                [fire_crab_opt::Stream { access: fire_crab_opt::Access::Index(_), .. }] => (true, false),
-                [fire_crab_opt::Stream { access: fire_crab_opt::Access::Order { .. }, .. }] => (true, true),
-                _ => (false, false),
+                [fire_crab_opt::Stream { access: fire_crab_opt::Access::Index(names), .. }] => (true, false, names.len() == 1),
+                [fire_crab_opt::Stream { access: fire_crab_opt::Access::Order { .. }, .. }] => (true, true, false),
+                _ => (false, false, false),
             },
-            Err(_) => (false, false),
+            Err(_) => (false, false, false),
         }
     });
     // an expression or temporal pick, which navigates when it is a plain
@@ -55973,7 +55979,8 @@ fn choose_index_inner(
             None => return None,
         }
     }
-    Some(IndexAccess { picks })
+    let list = one_scan && picks.len() > 1 && picks.iter().all(|p| p.op.id == picks[0].op.id);
+    Some(IndexAccess { picks, list })
 }
 
 /// Do two resolved expressions compute the same thing? Structural, over
@@ -56173,7 +56180,7 @@ fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Optio
             }
         }
         if lo.is_some() || hi.is_some() {
-            return Some(IndexPick { op: op.clone(), lo, hi, navigate: false });
+            return Some(IndexPick { op: op.clone(), lo, hi, navigate: false, whole: false });
         }
     }
     None
@@ -56230,6 +56237,36 @@ fn icu_key_term(term: &Term, fid: usize, tt: u16) -> Option<(Cmp, &str)> {
         )),
         _ => None,
     }
+}
+
+/// The text every value the term keeps BEGINS with, over column `fid`:
+/// STARTING WITH a literal, and a LIKE whose pattern opens with literal
+/// characters. Under a collation both compare the canonical form, so the
+/// text is the canonical one - of the same primary weights.
+fn prefix_term(term: &Term, fid: usize) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let col = |e: &Expr| match e {
+        Expr::CollCanon(inner, _, _) => matches!(synthetic_inner(inner), Expr::Col(f) if *f == fid),
+        _ => false,
+    };
+    let text = match term {
+        Term::Starting(f, Rhs::Str(p), false) if *f == fid => Cow::Borrowed(p.as_str()),
+        Term::ExprStarting(e, p, false) if col(e) => Cow::Borrowed(p.as_str()),
+        Term::Like(f, Rhs::Str(p), esc, false) if *f == fid && !invalid_escape(p, *esc) => {
+            Cow::Owned(lenient_like_prefix(p, *esc))
+        }
+        Term::ExprLike(e, p, esc, false) if col(e) && !invalid_escape(p, *esc) => Cow::Owned(lenient_like_prefix(p, *esc)),
+        _ => return None,
+    };
+    // (a key drops its closing blanks, so the prefix does too)
+    let kept = text.trim_end_matches(' ').len();
+    (kept > 0).then(|| match text {
+        Cow::Borrowed(s) => Cow::Borrowed(&s[..kept]),
+        Cow::Owned(mut s) => {
+            s.truncate(kept);
+            Cow::Owned(s)
+        }
+    })
 }
 
 /// The band one conjunctive branch names, or None when no index serves
@@ -56309,7 +56346,7 @@ fn pick_for_terms(
             && op.eval.is_none()
             && navigates(db, table, descs, op, order_by)
         {
-            best_nav.get_or_insert(IndexPick { op: op.clone(), lo: None, hi: None, navigate: true });
+            best_nav.get_or_insert(IndexPick { op: op.clone(), lo: None, hi: None, navigate: true, whole: false });
             continue;
         }
         if !text && !matches!(*itype, btw::IDX_NUMERIC | btw::IDX_NUMERIC2 | btw::IDX_BCD) {
@@ -56351,7 +56388,32 @@ fn pick_for_terms(
         let mut lo: Option<(Vec<u8>, bool)> = None;
         let mut hi: Option<(Vec<u8>, bool)> = None;
         let mut bounded = false;
+        let mut whole = false;
         for term in terms {
+            // IS NULL, and a text's PREFIX: one bound a side is enough, as
+            // any conjunct's band holds the answer and the filter narrows it
+            let band = match term {
+                Term::IsNull(f) if f == seg_fid => btw::leading_null_band(*itype, op.segs.len(), op.descending),
+                _ if text => prefix_term(term, *seg_fid)
+                    .and_then(|p| match icu {
+                        Some(tt) => fire_crab_ods::coll::icu_strength_of_ttype(tt)?.prefix_key(&p),
+                        // (the key IS the text's bytes)
+                        None if p.is_ascii() => Some(p.as_bytes().to_vec()),
+                        None => None,
+                    })
+                    .and_then(|k| btw::leading_prefix_band(&k, op.segs.len(), op.descending))
+                    .map(|(l, h)| (Some(l), h)),
+                _ => None,
+            };
+            if let Some((l, h)) = band {
+                if let Some(l) = l {
+                    lo.get_or_insert(l);
+                }
+                hi.get_or_insert(h);
+                bounded = true;
+                whole = true;
+                continue;
+            }
             // UNDER AN ICU COLLATION the comparison is one of collation
             // keys ([Expr::CollKey]), and the band is the collation's: the
             // one key of a unique index, or every key with the same base
@@ -56360,10 +56422,12 @@ fn pick_for_terms(
             // is not banded.
             if let Some(tt) = icu {
                 let Some((cmp, t)) = icu_key_term(term, *seg_fid, tt) else { continue };
-                if compound {
-                    continue;
-                }
-                let Some(((l, li), (h, hc))) = btw::icu_equal_band(*itype, t, op.descending, op.keys_unique) else {
+                let band = if compound {
+                    btw::icu_equal_leading_band(*itype, t, op.segs.len(), op.descending, op.keys_unique)
+                } else {
+                    btw::icu_equal_band(*itype, t, op.descending, op.keys_unique)
+                };
+                let Some(((l, li), (h, hc))) = band else {
                     continue;
                 };
                 let (low, high) = match (cmp, op.descending) {
@@ -56381,6 +56445,7 @@ fn pick_for_terms(
                     hi.get_or_insert((h, hc));
                 }
                 bounded = true;
+                whole |= cmp == Cmp::Eq && (compound || !op.unique);
                 continue;
             }
             let (fid, cmp, v) = match term {
@@ -56433,7 +56498,7 @@ fn pick_for_terms(
                 Term::Cmp(fid, Cmp::Eq, Rhs::Str(t)) if text && t.is_ascii() => {
                     (*fid, Cmp::Eq, Value::Text(t.clone()))
                 }
-                // TEXT RANGES, on a one-segment ASCENDING index, from a
+                // TEXT RANGES, on a one-segment index, from a
                 // literal with no byte below the blank: the engine's own
                 // band, both ends the LITERAL'S KEY, inclusive (the filter
                 // decides the equal keys, which compare equal). Its band
@@ -56448,8 +56513,6 @@ fn pick_for_terms(
                 // VARCHAR index plans `INDEX (TEST_IDX)`).
                 Term::Cmp(fid, cmp @ (Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge), Rhs::Str(t))
                     if text
-                        && !compound
-                        && !op.descending
                         && t.is_ascii()
                         && t.bytes().all(|b| b >= b' ') =>
                 {
@@ -56458,14 +56521,6 @@ fn pick_for_terms(
                 _ => continue,
             };
             if fid != *seg_fid {
-                continue;
-            }
-            // On a compound index only EQUALITY is served: a range over
-            // a prefix band needs its own arithmetic per operator
-            // (`<= v` ends at the SUCCESSOR of v's band, `< v` at the
-            // band's start), and two rules for two adjacent operators is
-            // how a missed row ships.
-            if compound && !matches!(cmp, Cmp::Eq) {
                 continue;
             }
             let Some(key) = key_of(&v) else { continue };
@@ -56512,7 +56567,7 @@ fn pick_for_terms(
             } else {
                 cmp
             };
-            if text && !matches!(cmp, Cmp::Eq) {
+            if text && !compound && !matches!(cmp, Cmp::Eq) {
                 match cmp {
                     Cmp::Lt | Cmp::Le => tighten(&mut hi, key, true, true),
                     _ => tighten(&mut lo, key, true, false),
@@ -56521,27 +56576,38 @@ fn pick_for_terms(
                 continue;
             }
             match cmp {
+                Cmp::Ne => continue, // two ranges, not one
                 // On a COMPOUND index an equality is a BAND, not a
                 // point: every key that begins with this prefix. An
                 // inclusive upper bound at the prefix itself would admit
-                // only the all-NULL-tail key and drop every other row.
-                Cmp::Eq if desc_compound => {
+                // only the all-NULL-tail key and drop every other row. A
+                // range takes the band's own start or end, the value's
+                // rows with it - `<`, `<=`, `>` and `>=` by one rule, the
+                // filter deciding the equal ones.
+                _ if desc_compound => {
                     let (_, itype, scale, charset) = op.segs[0];
                     let seg = btw::KeySeg { itype, value: &v, scale, charset };
                     let Some((blo, bhi)) = btw::desc_compound_leading_band(&seg, op.segs.len(), op.keys_unique) else {
                         continue;
                     };
-                    tighten(&mut lo, blo, false, false);
-                    tighten(&mut hi, bhi, true, true);
+                    if matches!(cmp, Cmp::Eq | Cmp::Gt | Cmp::Ge) {
+                        tighten(&mut lo, blo, false, false);
+                    }
+                    if matches!(cmp, Cmp::Eq | Cmp::Lt | Cmp::Le) {
+                        tighten(&mut hi, bhi, true, true);
+                    }
                 }
-                Cmp::Eq if compound => {
-                    let Some(succ) = prefix_successor(&key) else {
+                _ if compound => {
+                    if matches!(cmp, Cmp::Eq | Cmp::Lt | Cmp::Le) {
+                        match prefix_successor(&key) {
+                            Some(succ) => tighten(&mut hi, succ, false, true),
+                            None if cmp == Cmp::Eq => {}
+                            None => continue,
+                        }
+                    }
+                    if matches!(cmp, Cmp::Eq | Cmp::Gt | Cmp::Ge) {
                         tighten(&mut lo, key, true, false);
-                        bounded = true;
-                        continue;
-                    };
-                    tighten(&mut lo, key, true, false);
-                    tighten(&mut hi, succ, false, true);
+                    }
                 }
                 Cmp::Eq => {
                     tighten(&mut lo, key.clone(), true, false);
@@ -56551,8 +56617,8 @@ fn pick_for_terms(
                 Cmp::Ge => tighten(&mut lo, key, true, false),
                 Cmp::Lt => tighten(&mut hi, key, false, true),
                 Cmp::Le => tighten(&mut hi, key, true, true),
-                Cmp::Ne => continue, // two ranges, not one
             }
+            whole |= cmp == Cmp::Eq && (compound || !op.unique);
             bounded = true;
         }
         // A LEADING SEGMENT FIXED BY EQUALITY is no part of the order:
@@ -56586,7 +56652,7 @@ fn pick_for_terms(
         if !bounded && !nav {
             continue; // nothing to bound the walk and nothing to gain
         }
-        let pick = IndexPick { op: op.clone(), lo, hi, navigate: nav };
+        let pick = IndexPick { op: op.clone(), lo, hi, navigate: nav, whole };
         // BOUNDS BEAT NAVIGATION. An index that bounds the retrieval
         // reads a few records; one that merely delivers the order walks
         // the whole relation to save a sort. When they are the same
@@ -69345,7 +69411,8 @@ fn eq_fids_of(filter: &Option<Predicate>) -> Vec<usize> {
 /// Scan (full match)` for an equality and `Range Scan (lower bound: 1/1,
 /// upper bound: 1/1)` and the like for a range; a compound index whose
 /// leading k of n segments an equality fixes is `Range Scan (partial match:
-/// k/n)`. Anything else is not answered.
+/// k/n)`, and one bounded by a range on its leading segment names its bounds
+/// `1/n`. A STARTING's band and the NULLs' are `full match`es too.
 /// THE SORT RECORD of a one-table ORDER BY, as the engine's
 /// Optimizer::generateSort lays it out (measured on 2182 cell by cell):
 /// `(record length, key length)`.
@@ -69469,36 +69536,30 @@ fn sort_record_lengths(db: &Database, table: &str, sql: &str, order_by: &[OrderK
     Some((up4(len) + 2 * varying_keys, key_len, refetch))
 }
 
-fn explained_scan_kind(p: &IndexPick, eq_lead: &[usize]) -> Option<String> {
+fn explained_scan_kind(p: &IndexPick, eq_lead: &[usize]) -> String {
     let n = p.op.segs.len();
     if p.lo.is_none() && p.hi.is_none() {
-        return Some("Full Scan".into());
+        return "Full Scan".into();
     }
-    if n > 1 {
-        let k = p.op.segs.iter().take_while(|(f, ..)| eq_lead.contains(f)).count();
-        // every segment fixed by an equality is the full match whatever
-        // shape the band's bounds take (a prefix band's are the key and
-        // its successor)
-        return match (&p.lo, &p.hi) {
-            (Some(_), Some(_)) if k == n => {
-                Some(if p.op.unique { "Unique Scan".to_string() } else { "Range Scan (full match)".to_string() })
-            }
-            (Some(_), Some(_)) if k > 0 => Some(format!("Range Scan (partial match: {}/{})", k, n)),
-            _ => None,
-        };
+    let k = p.op.segs.iter().take_while(|(f, ..)| eq_lead.contains(f)).count();
+    // every segment fixed by an equality is the full match whatever shape
+    // the band's bounds take (a prefix band's are the key and its successor)
+    let one_key = n == 1 && !p.whole && matches!((&p.lo, &p.hi), (Some((l, true)), Some((h, true))) if l == h);
+    if one_key || (n > 1 && k == n) {
+        return if p.op.unique { "Unique Scan".into() } else { "Range Scan (full match)".into() };
     }
-    Some(match (&p.lo, &p.hi) {
-        (Some((l, true)), Some((h, true))) if l == h => {
-            if p.op.unique { "Unique Scan".to_string() } else { "Range Scan (full match)".to_string() }
-        }
-        // a DESCENDING index's bounds are KEY-space bounds, which is how
-        // the engine names them too (measured: `V < 5` over a descending
-        // index is `Range Scan (lower bound: 1/1)`)
-        (Some(_), Some(_)) => "Range Scan (lower bound: 1/1, upper bound: 1/1)".to_string(),
-        (Some(_), None) => "Range Scan (lower bound: 1/1)".to_string(),
-        (None, Some(_)) => "Range Scan (upper bound: 1/1)".to_string(),
-        (None, None) => return None,
-    })
+    if p.whole || (n > 1 && k > 0) {
+        return if n == 1 { "Range Scan (full match)".into() } else { format!("Range Scan (partial match: {}/{})", k.max(1), n) };
+    }
+    // a DESCENDING index's bounds are KEY-space bounds, which is how the
+    // engine names them too (measured: `V < 5` over a descending index is
+    // `Range Scan (lower bound: 1/1)`)
+    let bounds: Vec<String> = [("lower", &p.lo), ("upper", &p.hi)]
+        .iter()
+        .filter(|(_, b)| b.is_some())
+        .map(|(side, _)| format!("{} bound: 1/{}", side, n))
+        .collect();
+    format!("Range Scan ({})", bounds.join(", "))
 }
 
 fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String, String) {
@@ -69629,7 +69690,8 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
             // in both the ORDER and the INDEX part
             Some(acc) if acc.navigate() => (format!("ORDER {}", ix(acc.picks[0].op.id)?), false),
             Some(acc) => {
-                let names: Option<Vec<String>> = acc.picks.iter().map(|p| ix(p.op.id)).collect();
+                let shown = if acc.list { 1 } else { acc.picks.len() };
+                let names: Option<Vec<String>> = acc.picks.iter().take(shown).map(|p| ix(p.op.id)).collect();
                 (format!("INDEX ({})", names?.join(", ")), !order_by.is_empty())
             }
         };
@@ -69674,35 +69736,24 @@ fn legacy_plan_text_of(plan: &Plan, db: &Option<Database>, sql: &str) -> (String
                 // straight over `Index .. Full Scan` / `Range Scan`)
                 Some(acc) if acc.navigate() => {
                     let p = &acc.picks[0];
-                    let kind = explained_scan_kind(p, &eq_lead)?;
+                    let kind = explained_scan_kind(p, &eq_lead);
                     push(&mut lines, depth, format!("{} Access By ID", table));
                     push(&mut lines, depth + 1, format!("Index {} {}", ix(p.op.id)?, kind));
                 }
                 Some(acc) => {
+                    let shown = if acc.list { 1 } else { acc.picks.len() };
                     let scans: Option<Vec<String>> = acc
                         .picks
                         .iter()
+                        .take(shown)
                         .map(|p| {
-                            // a COMPOUND index's band: `Unique Scan` /
-                            // `Range Scan (full match)` when every segment
-                            // is fixed, `(partial match: k/n)` for the
-                            // leading k ([explained_scan_kind])
-                            if p.op.segs.len() != 1 {
-                                if p.lo.is_none() && p.hi.is_none() {
-                                    return None;
-                                }
-                                let kind = explained_scan_kind(p, &eq_lead)?;
-                                return Some(format!("Index {} {}", ix(p.op.id)?, kind));
+                            if p.lo.is_none() && p.hi.is_none() {
+                                return None;
                             }
-                            let kind = match (&p.lo, &p.hi) {
-                                (Some((l, true)), Some((h, true))) if l == h => {
-                                    if p.op.unique { "Unique Scan".to_string() } else { "Range Scan (full match)".to_string() }
-                                }
-                                _ if p.op.descending => return None,
-                                (Some(_), Some(_)) => "Range Scan (lower bound: 1/1, upper bound: 1/1)".to_string(),
-                                (Some(_), None) => "Range Scan (lower bound: 1/1)".to_string(),
-                                (None, Some(_)) => "Range Scan (upper bound: 1/1)".to_string(),
-                                (None, None) => return None,
+                            let kind = match (acc.list, p.op.segs.len()) {
+                                (true, 1) => "List Scan (full match)".to_string(),
+                                (true, n) => format!("List Scan (partial match: 1/{})", n),
+                                _ => explained_scan_kind(p, &eq_lead),
                             };
                             Some(format!("Index {} {}", ix(p.op.id)?, kind))
                         })
@@ -183619,6 +183670,7 @@ mod tests {
             lo: Some((vec![0xC0, 8], true)),
             hi: Some((vec![0xC0, 8], true)),
             navigate: false,
+            whole: false,
         };
         let scan = RowSource::scan_filter_sort(128, Vec::new(), None, Vec::new(), None, &[]);
         let idx = RowSource::scan_filter_sort(
@@ -183716,7 +183768,7 @@ mod tests {
             retrievable: true,
             eval: None,
         };
-        let pick = IndexPick { op: op.clone(), lo: None, hi: None, navigate: false };
+        let pick = IndexPick { op: op.clone(), lo: None, hi: None, navigate: false, whole: false };
         let row_now = vec![Value::Int(20)];
         let key_now = op.key_for(&row_now).unwrap().0;
         let key_then = op.key_for(&[Value::Int(1)]).unwrap().0;

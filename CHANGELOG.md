@@ -195,6 +195,21 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-27 — more of a WHERE read through the index, faster index inserts (`ods`, `opt`, `wire`)
+
+- **STARTING WITH, `LIKE 'x%'`, IS NULL, an IN list and IS NOT DISTINCT
+  FROM read an index**, over plain text, numbers and the ICU collations,
+  one-segment and compound, ascending and descending. They read the whole
+  table. So do ranges on a compound index's first column and text ranges on
+  a descending index. The PLAN and the explained plan are the engine's.
+- **An index insert writes its entry into the leaf in one pass**, where the
+  leaf was decoded entry by entry and encoded again; the page is the same,
+  byte for byte (unit test over random leaves).
+- Recorded: `> 'abc'` through the engine's compound index under UNICODE_CI
+  leaves out 'abcd', which its own table scan finds. This server answers
+  every row.
+- Gate `serve-real-indexband`: 1,110 predicates and 56 explained plans over
+  twin files, each server over the other's too.
 ## v0.5.76 — 2026-12-27
 
 A database's own collations in columns, comparisons, keys and indexes,

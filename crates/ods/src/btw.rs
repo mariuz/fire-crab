@@ -714,6 +714,93 @@ pub fn desc_compound_leading_band(first: &KeySeg<'_>, total: usize, unique: bool
     Some((lo, out))
 }
 
+/// [icu_equal_band] for the LEADING segment of a compound index: every
+/// key of that segment's equal values, whatever the others hold. Where the
+/// sort key says more than the equality, the keys that begin with the base
+/// letters; where not, those of the one key.
+#[allow(clippy::type_complexity)]
+pub fn icu_equal_leading_band(itype: u16, text: &str, total: usize, descending: bool, unique: bool) -> Option<((Vec<u8>, bool), (Vec<u8>, bool))> {
+    let st = crate::coll::icu_strength_of_ttype(intl_icu_ttype(itype)?)?;
+    if !st.sorts_as_it_compares() {
+        // (an ignorable-only text has no base, and no band)
+        let base = st.base_key(text)?;
+        if !unique {
+            return leading_prefix_band(&base, total, descending);
+        }
+    }
+    let v = Value::Text(text.to_string());
+    let seg = KeySeg { itype, value: &v, scale: 0, charset: 0 };
+    if descending {
+        let (lo, hi) = desc_compound_leading_band(&seg, total, unique)?;
+        return Some(((lo, false), (hi, true)));
+    }
+    // the segment's groups and the zero fill of its last
+    let mut key = Vec::new();
+    for group in compress_seg(itype, &v, 0, 0, false, unique)?.chunks(STUFF_COUNT) {
+        key.push(total as u8);
+        key.extend_from_slice(group);
+        key.resize(key.len() + STUFF_COUNT - group.len(), 0);
+    }
+    // (the next bytes, if any, are a later segment's marker, below `total`;
+    // a longer text's go on with `total`)
+    let mut hi = key.clone();
+    hi.push(total as u8);
+    Some(((key, true), (hi, false)))
+}
+
+/// The band of an index whose LEADING segment's key begins with `prefix`:
+/// `(lo, inclusive)`, `(hi, inclusive)` as [btr::lookup_range] walks it.
+/// `prefix` is ascending bytes that every key wanted begins with - a text's
+/// own, a collation's primary weights - grouped here as a compound key's
+/// segments are, its last group left open. `None`: no such band.
+#[allow(clippy::type_complexity)]
+pub fn leading_prefix_band(prefix: &[u8], total: usize, descending: bool) -> Option<((Vec<u8>, bool), (Vec<u8>, bool))> {
+    // (a descending key that starts with 0 or 1 is escaped, [needs_escape])
+    if prefix.is_empty() || total == 0 || total > 16 || (descending && needs_escape(prefix)) {
+        return None;
+    }
+    let mut key = Vec::with_capacity(prefix.len() + prefix.len() / STUFF_COUNT + 1);
+    for (i, &b) in prefix.iter().enumerate() {
+        if total > 1 && i % STUFF_COUNT == 0 {
+            key.push(total as u8);
+        }
+        key.push(b);
+    }
+    if descending {
+        // under [key_cmp_desc] a key sorts before its own prefix
+        for b in key.iter_mut() {
+            *b = !*b;
+        }
+        let mut lo = key.clone();
+        let last = lo.last_mut()?;
+        *last = last.checked_sub(1)?;
+        return Some(((lo, false), (key, true)));
+    }
+    let mut hi = key.clone();
+    let last = hi.last_mut()?;
+    *last = last.checked_add(1)?;
+    Some(((key, true), (hi, false)))
+}
+
+/// The band of the entries whose LEADING segment is NULL. An ascending
+/// NULL keys as nothing - the first group is a later segment's, so its
+/// marker is below `total` - and a descending one as `[0]`.
+#[allow(clippy::type_complexity)]
+pub fn leading_null_band(itype: u16, total: usize, descending: bool) -> Option<(Option<(Vec<u8>, bool)>, (Vec<u8>, bool))> {
+    let null = KeySeg { itype, value: &Value::Null, scale: 0, charset: 0 };
+    match (total, descending) {
+        (1, _) => {
+            let (key, _) = build_index_key(&[null], descending, false)?;
+            Some((Some((key.clone(), true)), (key, true)))
+        }
+        (_, false) => Some((None, (vec![u8::try_from(total).ok()?], false))),
+        (_, true) => {
+            let (lo, hi) = desc_compound_leading_band(&null, total, false)?;
+            Some((Some((lo, false)), (hi, true)))
+        }
+    }
+}
+
 trait TrimAsciiEnd {
     fn trim_ascii_end_matches(&self) -> &[u8];
 }
@@ -892,25 +979,193 @@ fn encode_page(
     if total > page_size || jumps.entries.len() > u8::MAX as usize {
         return Err(());
     }
-    let page = crate::page_mut(file, page_size, page_no).expect("encode_page: page out of range");
+    let head = PageHead { level: c.level, interval, sibling: c.sibling, left_sibling: c.left_sibling, prefix_total };
+    lay_page(file, page_size, page_no, relation, index_id, &head, &jumps, &body);
+    Ok(())
+}
+
+/// What an index page's header says beside its nodes.
+struct PageHead {
+    level: u8,
+    interval: u16,
+    sibling: u32,
+    left_sibling: u32,
+    prefix_total: u64,
+}
+
+/// Lay a page out: the header, the jump table, the nodes. That it fits was
+/// the caller's to check.
+#[allow(clippy::too_many_arguments)]
+fn lay_page(file: &mut crate::Image, page_size: usize, page_no: u32, relation: u16, index_id: u8, c: &PageHead, jumps: &crate::btr::JumpTable, body: &[u8]) {
+    let first = BTR_NODES_OFFSET + jumps.size;
+    let total = first + body.len();
+    let page = crate::page_mut(file, page_size, page_no).expect("lay_page: page out of range");
     page.fill(0);
     page[0] = PageType::Index as u8;
     page[12..16].copy_from_slice(&page_no.to_le_bytes()); // pag_pageno
     page[16..20].copy_from_slice(&c.sibling.to_le_bytes());
     page[20..24].copy_from_slice(&c.left_sibling.to_le_bytes());
-    page[24..28].copy_from_slice(&(prefix_total as u32).to_le_bytes());
+    page[24..28].copy_from_slice(&(c.prefix_total as u32).to_le_bytes());
     page[28..30].copy_from_slice(&relation.to_le_bytes());
     page[30..32].copy_from_slice(&(total as u16).to_le_bytes());
     page[32] = index_id;
     page[33] = c.level;
     // the jump table, as the engine's generate_jump_nodes lays it out:
     // interval, size in bytes, count, then the entries before the nodes
-    page[34..36].copy_from_slice(&interval.to_le_bytes());
+    page[34..36].copy_from_slice(&c.interval.to_le_bytes());
     page[36..38].copy_from_slice(&(jumps.size as u16).to_le_bytes());
     page[38] = jumps.entries.len() as u8;
     page[BTR_NODES_OFFSET..first].copy_from_slice(&jumps.encode(first));
-    page[first..total].copy_from_slice(&body);
-    Ok(())
+    page[first..total].copy_from_slice(body);
+}
+
+/// A key looked for along one page's nodes, without building any of them.
+struct Seek<'k> {
+    key: &'k [u8],
+    recno: u64,
+    descending: bool,
+    /// the node's key, rebuilt in place as the nodes pass
+    node: Vec<u8>,
+    /// how many first bytes `node` and `key` share
+    shared: usize,
+    order: std::cmp::Ordering,
+}
+
+impl<'k> Seek<'k> {
+    fn new(key: &'k [u8], recno: u64, descending: bool) -> Seek<'k> {
+        Seek { key, recno, descending, node: Vec::with_capacity(64), shared: 0, order: std::cmp::Ordering::Greater }
+    }
+
+    /// Take the next node on: how `(key, recno)` compares with it.
+    fn step(&mut self, bytes: &[u8], n: &crate::btr::IndexNode) -> Option<std::cmp::Ordering> {
+        let prefix = n.prefix as usize;
+        if prefix > self.node.len() {
+            return None;
+        }
+        self.node.truncate(prefix);
+        self.node.extend_from_slice(bytes.get(n.data_at..n.data_at + n.length as usize)?);
+        // the byte that told them apart is one this node shares with the
+        // last: the answer is the same
+        if prefix > self.shared && self.shared < self.key.len() {
+            return Some(self.order);
+        }
+        let from = self.shared.min(prefix);
+        self.shared = from + common_prefix(&self.node[from..], &self.key[from..]);
+        self.order = if self.descending {
+            key_cmp_desc(self.key, &self.node)
+        } else {
+            self.key.cmp(&self.node[..])
+        }
+        .then(self.recno.cmp(&n.record_number));
+        Some(self.order)
+    }
+}
+
+/// Where a key goes on from an interior page.
+enum Way {
+    Sibling,
+    Down(u32),
+}
+
+/// The child of an interior page to follow for `(key, recno)`: the last node
+/// not greater, the first (degenerate, never compared) when all are.
+fn way_down(bp: &BtreePage, key: &[u8], recno: u64, descending: bool) -> Option<Way> {
+    let bytes = bp.bytes();
+    let mut seek = Seek::new(key, recno, descending);
+    let mut at = bp.first_node();
+    let mut child = None;
+    loop {
+        let n = crate::btr::read_node(bytes, at, false)?;
+        if n.is_end_level {
+            return child.map(Way::Down);
+        }
+        let less = seek.step(bytes, &n)? == std::cmp::Ordering::Less;
+        if n.is_end_bucket {
+            return if less { child.map(Way::Down) } else { Some(Way::Sibling) };
+        }
+        if child.is_some() && less {
+            return child.map(Way::Down);
+        }
+        child = Some(n.page_number);
+        at = n.next_at;
+    }
+}
+
+/// What [plan_leaf_insert] found.
+enum LeafInsert {
+    /// the key belongs on the next page
+    Sibling,
+    /// this very entry is there
+    Present,
+    /// the page as it will be; `None` when it has no room
+    Laid { equals: Vec<u64>, page: Option<(PageHead, crate::btr::JumpTable, Vec<u8>)> },
+}
+
+/// Put `(key, recno)` among a leaf's nodes: the bytes before and after it
+/// are the page's own, only the node that follows is compressed anew. The
+/// page it makes is the one [encode_page] makes of the same nodes. `again`:
+/// a second time where this very entry is there already.
+fn plan_leaf_insert(bp: &BtreePage, page_size: usize, key: &[u8], recno: u64, descending: bool, again: bool) -> Option<LeafInsert> {
+    let bytes = bp.bytes();
+    let first = bp.first_node();
+    let interval = if bp.jump_interval == 0 { DEFAULT_JUMP_INTERVAL } else { bp.jump_interval };
+    let mut jumps = crate::btr::JumpTable::new(interval);
+    let mut seek = Seek::new(key, recno, descending);
+    let mut body: Vec<u8> = Vec::with_capacity(page_size + key.len() + 32);
+    let mut prefix_total = 0u64;
+    let mut equals = Vec::new();
+    let mut placed = false;
+    // where the bytes not yet copied begin
+    let mut from = first;
+    let mut at = first;
+    loop {
+        let n = crate::btr::read_node(bytes, at, true)?;
+        let before = seek.shared;
+        let mut prefix = n.prefix as usize;
+        let less = if n.is_end_level { true } else { seek.step(bytes, &n)? == std::cmp::Ordering::Less };
+        if n.is_end_bucket && !placed && !less {
+            return Some(LeafInsert::Sibling);
+        }
+        if !(n.is_end_level || n.is_end_bucket) && seek.shared == key.len() && seek.node.len() == key.len() {
+            if n.record_number != recno {
+                equals.push(n.record_number);
+            } else if !again {
+                return Some(LeafInsert::Present);
+            }
+        }
+        if !placed && less {
+            placed = true;
+            body.extend_from_slice(bytes.get(from..at)?);
+            jumps.node(body.len(), &key[..before]);
+            write_node(&mut body, true, false, before, &key[before..], recno, 0);
+            prefix_total += before as u64;
+            from = at;
+            if !n.is_end_level {
+                prefix = seek.shared;
+                if !n.is_end_bucket {
+                    jumps.node(body.len(), &seek.node[..prefix]);
+                }
+                write_node(&mut body, true, n.is_end_bucket, prefix, &seek.node[prefix..], n.record_number, 0);
+                from = n.next_at;
+            }
+        } else if !(n.is_end_level || n.is_end_bucket) {
+            jumps.node(body.len() + at - from, &seek.node[..prefix]);
+        }
+        if n.is_end_level {
+            body.extend_from_slice(bytes.get(from..at)?);
+            body.push(1u8 << 5);
+            break;
+        }
+        prefix_total += prefix as u64;
+        at = n.next_at;
+        if n.is_end_bucket {
+            body.extend_from_slice(bytes.get(from..at)?);
+            break;
+        }
+    }
+    let fits = BTR_NODES_OFFSET + jumps.size + body.len() <= page_size && jumps.entries.len() <= u8::MAX as usize;
+    let head = PageHead { level: 0, interval, sibling: bp.sibling, left_sibling: bp.left_sibling, prefix_total };
+    Some(LeafInsert::Laid { equals, page: fits.then_some((head, jumps, body)) })
 }
 
 /// The interval a page gets when none is known: the engine's for the
@@ -1115,49 +1370,37 @@ fn insert_entry(
         e.root_page
     };
 
-    // descend, remembering the path of interior pages
+    // descend, remembering the path of interior pages. THE DEGENERATE NODE
+    // IS NOT COMPARED: its empty key is -infinity by position, and under the
+    // DESCENDING rule an empty key compares GREATEST (0xFF padding) -
+    // comparing it sent every key of a descending index down the leftmost
+    // child once the root had split, and put the split keys before the
+    // degenerate node in the parent (gfix: "inconsistent left sibling
+    // pointer", a lookup that missed rows; 300k-row probe).
     let mut path: Vec<u32> = Vec::new();
     let mut cur = root_page;
-    let mut content = loop {
+    let (equals, page) = loop {
         let bp = load_page(file, page_size, cur).ok_or("bad btree page")?;
-        let c = decode_content(&bp).ok_or("undecodable btree page")?;
-        // an equal-or-greater END_BUCKET key continues on the sibling
-        if let Terminator::Bucket(t) = &c.term {
-            if cmp(key, recno, t) != std::cmp::Ordering::Less {
-                cur = c.sibling;
-                continue;
+        if bp.level > 0 {
+            match way_down(&bp, key, recno, descending).ok_or("undecodable btree page")? {
+                Way::Sibling => cur = bp.sibling,
+                Way::Down(child) => {
+                    path.push(cur);
+                    cur = child;
+                }
             }
+            continue;
         }
-        if c.level == 0 {
-            break c;
+        match plan_leaf_insert(&bp, page_size, key, recno, descending, again).ok_or("undecodable btree page")? {
+            LeafInsert::Sibling => cur = bp.sibling,
+            // an identical (key, recno) is already ours - an entry left
+            // behind by an earlier version of the same record (entries
+            // outlive record versions); nothing to do
+            LeafInsert::Present => return Ok(()),
+            LeafInsert::Laid { equals, page } => break (equals, page),
         }
-        // interior: the LAST node whose (key, recno) <= ours; the
-        // first node (degenerate) when everything is greater. THE
-        // DEGENERATE NODE IS NOT COMPARED: its empty key is -infinity
-        // by position, and under the DESCENDING rule an empty key
-        // compares GREATEST (0xFF padding) - comparing it sent every
-        // key of a descending index down the leftmost child once the
-        // root had split, and put the split keys before the degenerate
-        // node in the parent (gfix: "inconsistent left sibling
-        // pointer", a lookup that missed rows; 300k-row probe).
-        let mut child = c.nodes.first().ok_or("empty interior page")?.page;
-        for n in c.nodes.iter().skip(1) {
-            if cmp(key, recno, n) == std::cmp::Ordering::Less {
-                break;
-            }
-            child = n.page;
-        }
-        path.push(cur);
-        cur = child;
     };
 
-    // the leaf: unique check, ordered insert
-    // an identical (key, recno) is already ours - an entry left behind
-    // by an earlier version of the same record (entries outlive record
-    // versions); nothing to do
-    if !again && content.nodes.iter().any(|n| n.recno == recno && n.key[..] == *key) {
-        return Ok(());
-    }
     // unique violation = the same non-NULL key under a DIFFERENT,
     // STILL-LIVE record. Our own stale entries do not count, and
     // neither do a DELETED record's: an index entry outlives the
@@ -1170,12 +1413,7 @@ fn insert_entry(
     // again under the same name.
     if unique
         && !key.is_empty()
-        && content.nodes.iter().any(|n| {
-            n.key[..] == *key
-                && n.recno != recno
-                && recno_is_live(file, page_size, rel, n.recno)
-                && still_keys(file, n.recno)
-        })
+        && equals.iter().any(|r| recno_is_live(file, page_size, rel, *r) && still_keys(file, *r))
     {
         // the EXACT string is load-bearing: the server matches on it to
         // build the typed 23000 vector (gdscode 335544665 with the
@@ -1183,6 +1421,12 @@ fn insert_entry(
         // message degraded seven gates' vectors to the generic code
         return Err("duplicate key in unique index".into());
     }
+    if let Some((head, jumps, body)) = page {
+        lay_page(file, page_size, cur, rel, index_id, &head, &jumps, &body);
+        return Ok(());
+    }
+    // no room: the nodes themselves, to split
+    let mut content = load_page(file, page_size, cur).and_then(|bp| decode_content(&bp)).ok_or("undecodable btree page")?;
     let pos = content
         .nodes
         .iter()
@@ -1760,6 +2004,108 @@ pub fn index_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The leaf laid out in one pass is, byte for byte, the leaf decoded,
+    /// inserted into and encoded - through splits, both directions, keys
+    /// that repeat and keys that are prefixes of others.
+    #[test]
+    fn a_leaf_insert_in_place_is_the_page_encoded_whole() {
+        let page_size = 1024usize;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..60 {
+            let descending = round % 2 == 1;
+            let cmp = |k: &[u8], r: u64, n: &BtNode| if descending { node_cmp_desc(k, r, n) } else { node_cmp(k, r, n) };
+            let mut file = crate::Image::from_bytes(&vec![0u8; page_size * 2], page_size);
+            let term_key = vec![if descending { 0xFF } else { 0xE0 }; 3];
+            let mut content = PageContent {
+                level: 0,
+                jump_interval: 128,
+                sibling: 7,
+                left_sibling: 9,
+                nodes: Vec::new(),
+                term: if round % 3 == 0 { Terminator::Level } else { Terminator::Bucket(BtNode { key: term_key[..].into(), recno: 1 << 30, page: 0 }) },
+            };
+            encode_page(&mut file, page_size, 1, 128, 3, &content).unwrap();
+            let mut full = false;
+            while !full {
+                let letters = [0u8, 1, 0x41, 0x42, 0xDF];
+                let key: Vec<u8> = (0..next(9)).map(|_| letters[next(5) as usize]).collect();
+                let recno = next(if round % 5 == 0 { 6 } else { 300_000 });
+                let bp = load_page(&file, page_size, 1).unwrap();
+                let known = content.nodes.iter().any(|n| n.recno == recno && n.key[..] == key[..]);
+                let mut same: Vec<u64> = content.nodes.iter().filter(|n| n.key[..] == key[..]).map(|n| n.recno).collect();
+                match plan_leaf_insert(&bp, page_size, &key, recno, descending, false).unwrap() {
+                    LeafInsert::Present => {
+                        assert!(known);
+                        continue;
+                    }
+                    LeafInsert::Sibling => {
+                        assert!(matches!(&content.term, Terminator::Bucket(b) if cmp(&key, recno, b) != std::cmp::Ordering::Less));
+                        continue;
+                    }
+                    LeafInsert::Laid { mut equals, page } => {
+                        assert!(!known);
+                        same.sort_unstable();
+                        equals.sort_unstable();
+                        assert_eq!(equals, same);
+                        let pos = content.nodes.iter().position(|n| cmp(&key, recno, n) == std::cmp::Ordering::Less).unwrap_or(content.nodes.len());
+                        content.nodes.insert(pos, BtNode { key: key[..].into(), recno, page: 0 });
+                        let mut whole = crate::Image::from_bytes(&vec![0u8; page_size * 2], page_size);
+                        let fits = encode_page(&mut whole, page_size, 1, 128, 3, &content).is_ok();
+                        assert_eq!(fits, page.is_some());
+                        match page {
+                            Some((head, jumps, body)) => {
+                                lay_page(&mut file, page_size, 1, 128, 3, &head, &jumps, &body);
+                                assert_eq!(crate::page_at(&file, page_size, 1), crate::page_at(&whole, page_size, 1));
+                            }
+                            None => full = true,
+                        }
+                    }
+                }
+            }
+            assert!(content.nodes.len() > 30);
+        }
+    }
+
+    /// Every key of a text that begins with the prefix is in its band, the
+    /// NULLs in theirs, and none of a neighbour's - in each shape of index.
+    #[test]
+    fn a_leading_prefix_band_holds_its_texts_and_no_others() {
+        let texts = ["", "a", "ab", "abc", "abcd", "abcde", "abcdefghij", "abd", "ac", "b", "aa~", "A", "~~"];
+        for descending in [false, true] {
+            for total in [1usize, 2, 3] {
+                let cmp = |a: &[u8], b: &[u8]| if descending { key_cmp_desc(a, b) } else { a.cmp(b) };
+                let held = |k: &[u8], lo: &Option<(Vec<u8>, bool)>, hi: &(Vec<u8>, bool)| {
+                    lo.as_ref().is_none_or(|(l, i)| cmp(k, l).is_gt() || (*i && cmp(k, l).is_eq())) && (cmp(k, &hi.0).is_lt() || (hi.1 && cmp(k, &hi.0).is_eq()))
+                };
+                let nulls = leading_null_band(IDX_STRING, total, descending).unwrap();
+                let mut values: Vec<Value> = texts.iter().map(|t| Value::Text(t.to_string())).collect();
+                values.push(Value::Null);
+                for v in &values {
+                    for rest in [Value::Null, Value::Int(0), Value::Int(-7), Value::Int(1 << 40)] {
+                        let mut segs = vec![KeySeg { itype: IDX_STRING, value: v, scale: 0, charset: 0 }];
+                        for _ in 1..total {
+                            segs.push(KeySeg { itype: IDX_NUMERIC, value: &rest, scale: 0, charset: 0 });
+                        }
+                        let (key, _) = build_index_key(&segs, descending, false).unwrap();
+                        let null = matches!(v, Value::Null);
+                        assert_eq!(held(&key, &nulls.0, &nulls.1), null, "{v:?} {rest:?} null band, {total} segments, desc {descending}");
+                        for p in ["a", "ab", "abc", "abcd", "abcde", "abcdef", "b", "~", "q"] {
+                            let (lo, hi) = leading_prefix_band(p.as_bytes(), total, descending).unwrap();
+                            let begins = matches!(v, Value::Text(t) if t.starts_with(p));
+                            assert_eq!(held(&key, &Some(lo), &hi), begins, "{v:?} {rest:?} in {p:?}, {total} segments, desc {descending}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn an_empty_text_under_an_icu_collation_is_keyed_as_nothing() {

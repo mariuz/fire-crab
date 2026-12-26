@@ -5061,7 +5061,7 @@ fn parse_predicates(
     w: &str,
     indexed: &dyn Fn(&str) -> bool,
 ) -> Result<(Vec<Pred>, bool, bool), String> {
-    if w.contains('(') {
+    if !only_in_lists(w) {
         return Err("parenthesized predicates unconverted".into());
     }
     let is_or = find_kw(w, " OR ").is_some() || w.starts_with("OR ");
@@ -5098,6 +5098,54 @@ fn parse_predicates(
     Ok((preds, if is_or { all_matchable } else { true }, is_or))
 }
 
+/// Is every parenthesis of the WHERE the literal list of an IN?
+fn only_in_lists(w: &str) -> bool {
+    let mut rest = w;
+    while let Some(open) = rest.find('(') {
+        let before = rest[..open].trim_end();
+        let Some(col) = before.strip_suffix(" IN") else { return false };
+        if col.trim_end().ends_with(" NOT") || col.contains(')') {
+            return false;
+        }
+        // the literals up to its ')', quotes minded
+        let mut quoted = false;
+        let Some(close) = rest[open + 1..].find(|c: char| {
+            if c == '\'' {
+                quoted = !quoted;
+            }
+            !quoted && matches!(c, '(' | ')')
+        }) else {
+            return false;
+        };
+        let list = &rest[open + 1..open + 1 + close];
+        if !rest[open + 1 + close..].starts_with(')') || in_list_len(list).is_none() {
+            return false;
+        }
+        rest = &rest[open + close + 2..];
+    }
+    !rest.contains(')')
+}
+
+/// How many literals an IN list holds; `None` when an item is no literal.
+fn in_list_len(list: &str) -> Option<usize> {
+    let mut quoted = false;
+    let items: Vec<&str> = list
+        .split(|c: char| {
+            if c == '\'' {
+                quoted = !quoted;
+            }
+            !quoted && c == ','
+        })
+        .map(str::trim)
+        .collect();
+    let literal = |i: &str| {
+        (i.len() >= 2 && i.starts_with('\'') && i.ends_with('\''))
+            || (i.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
+                && i[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    };
+    items.iter().all(|i| literal(i)).then_some(items.len())
+}
+
 fn parse_one_predicate(
     p: &str,
     indexed: &dyn Fn(&str) -> bool,
@@ -5110,6 +5158,13 @@ fn parse_one_predicate(
     // the index-usable comparisons (probed): equality, ranges,
     // BETWEEN, IS NULL, STARTING WITH, and LIKE with a literal
     // prefix; <> and a non-prefix LIKE are NOT usable
+    // (IS NOT DISTINCT FROM a literal is its equality, and the NULLs' own
+    // band of NULL)
+    let same = rest.strip_prefix("IS NOT DISTINCT FROM ").map(str::trim);
+    if let Some(v) = same.filter(|v| *v == "NULL" || in_list_len(v) == Some(1)) {
+        let kind = if v == "NULL" { PredKind::Other } else { PredKind::Eq };
+        return Ok(Pred { matchable: indexed(&column), column, kind });
+    }
     let matchable = if rest.starts_with("<>") || rest.starts_with("!=") {
         false
     } else if rest.starts_with("IS NOT NULL") {
@@ -5120,6 +5175,8 @@ fn parse_one_predicate(
         || rest.starts_with('=')
         || rest.starts_with('>')
         || rest.starts_with('<')
+        || rest.starts_with("IN ")
+        || rest.starts_with("IN(")
     {
         true
     } else if let Some(pat) = rest.strip_prefix("LIKE ") {
