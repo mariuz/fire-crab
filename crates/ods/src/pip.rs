@@ -64,8 +64,14 @@ pub fn allocated_past(file: &crate::Image, page_size: usize, have: usize) -> boo
     if no >= have {
         return seq == 0;
     }
-    let Some(pip) = file.page(no as u32).filter(|p| p.len() == page_size).and_then(PipPage::decode) else {
-        return true;
+    let pip_at = |no: usize| file.page(no as u32).filter(|p| p.len() == page_size).and_then(PipPage::decode);
+    let Some(pip) = pip_at(no) else {
+        // the file is extended ahead of need, past the place of its next
+        // inventory page too: while the page before still has that place
+        // free, nothing from there on is allocated
+        let before = if seq == 1 { 1 } else { per * (seq - 1) - 1 };
+        let free = seq > 0 && pip_at(before).is_some_and(|p| p.bits.get((per - 1) / 8).is_some_and(|b| b >> ((per - 1) % 8) & 1 == 1));
+        return !free;
     };
     let at = have % per;
     let first = pip.bits.get(at / 8).copied().unwrap_or(0xff);
@@ -76,6 +82,34 @@ pub fn allocated_past(file: &crate::Image, page_size: usize, have: usize) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file extended past the place of its second inventory page, before
+    /// and after that page is allocated, and one that lost its end.
+    #[test]
+    fn a_file_extended_past_its_next_inventory_page_is_whole() {
+        let ps = 1024;
+        let per = PipPage::pages_per_pip(ps);
+        let pip = |used: usize| {
+            let mut p = vec![0u8; ps];
+            p[0] = 2;
+            p[PIP_BITS_OFFSET..].fill(0xff);
+            for i in 0..used {
+                p[PIP_BITS_OFFSET + i / 8] &= !(1 << (i % 8));
+            }
+            p
+        };
+        let mut bytes = vec![0u8; ps * (per + 100)];
+        bytes[ps..2 * ps].copy_from_slice(&pip(per - 50));
+        assert!(!allocated_past(&crate::Image::from_bytes(&bytes, ps), ps, per + 100));
+        // its place taken, and no inventory page there
+        bytes[ps..2 * ps].copy_from_slice(&pip(per));
+        assert!(allocated_past(&crate::Image::from_bytes(&bytes, ps), ps, per + 100));
+        // the page is there: 80 of its pages used, then more than there are
+        bytes[(per - 1) * ps..per * ps].copy_from_slice(&pip(80));
+        assert!(!allocated_past(&crate::Image::from_bytes(&bytes, ps), ps, per + 100));
+        bytes[(per - 1) * ps..per * ps].copy_from_slice(&pip(101));
+        assert!(allocated_past(&crate::Image::from_bytes(&bytes, ps), ps, per + 100));
+    }
 
     #[test]
     fn pip_layout_and_bitmap() {

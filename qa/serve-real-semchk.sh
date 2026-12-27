@@ -834,8 +834,8 @@ pin  "3d ...a literal in the WHERE" "select t.id from t1 t where t.v = 'ăâ' an
 pin  "3d ...a -204's position too" "select 'ă' from nosuchtab;" "Statement failed, SQLSTATE = 42S02|Dynamic SQL Error|-SQL error code = -204|-Table unknown|-\"NOSUCHTAB\"|-At line 1, column 18"
 unset SESS_CS
 pin  "3d CONTROL under NONE a byte is a character" "select 'ăâî', t.id from t1 t where t1.id = 1;" "$E206|-\"T1\".\"ID\"|-At line 1, column 39"
-err_differs "3d RECORDED under NONE a non-ASCII name is re-encoded (the engine echoes its bytes)" "select t.id from t1 t where \"ă\".id = 1;" "-\"ă\".\"ID\""
-err_differs "3d RECORDED ...a derived table's" "select * from (select id, id from t1) \"ă\";" "derived table ă"
+pin  "3d under NONE a quoted name outside ASCII is the name" "select t.id from t1 t where \"ă\".id = 1;" "$E206|-\"ă\".\"ID\"|-At line 1, column 29"
+pin  "3d ...a derived table's" "select * from (select id, id from t1) \"ă\";" "$I104|-column ID was specified multiple times for derived table ă"
 
 echo "--- 3e. A NAMED WINDOW CLAUSE: after the plain fields, before the rest of the list, in declaration order"
 pin  "3e the member" "select sum(t.a) over w from t1 t window w as (order by t1.id);" "$E206|-\"T1\".\"ID\"|-At line 1, column 56"
