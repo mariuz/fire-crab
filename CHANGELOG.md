@@ -198,6 +198,33 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-27 — quoted names, collated extremes, the order triggers fire in (`ods`, `dsql`, `exe`, `wire`)
+
+**Fixed** (each a wrong result, in v0.5.79 and before)
+- `CREATE SEQUENCE "low"` made LOW: a quoted name of a sequence, exception, domain, role, procedure,
+  function, trigger or package was stored in upper case. Names are now folded once, by the parser, and
+  compared exactly after it.
+- Triggers of one table, event and POSITION fired in another order than the engine's. It sorts them by
+  position and then by name, but compares the sort record as 32-bit words, so the order is not the
+  alphabet's; CHECK constraints go by the same rule (40 of 40 random tables the same).
+- A procedure of a package that calls a function of its package, where a function outside has the same
+  name, called the one outside.
+- `EXECUTE PROCEDURE` of a packaged or quoted selectable procedure answered NULL for its outputs.
+
+**Converted**
+- MAX / MIN of a text whose column ignores case or accents: over joins, inside IIF and in HAVING.
+- Quoted functions, packages and their members called from statements, bodies and other packages;
+  packaged procedures run from their BLR; a domain's CHECK on a quoted column.
+- `CREATE OR ALTER SEQUENCE` and `IF [NOT] EXISTS` with a quoted sequence.
+
+**Faster**
+- A correlated EXISTS over an index (2000 probes of 20000 rows): 6.5 ms from 18.3, the engine 4.7. A
+  search of an index page skips entries by their shared length and builds no key; the index root and
+  the pointer page of a table are looked up, not searched for; a request reads a table's columns and
+  formats once.
+
+Gates: `quotedbody`, `collagg` (new), `trigorder` (extended: the engine also runs over this server's file).
+
 ## v0.5.79 — 2026-12-27
 
 Fixes data lost by restores over the network and wrong index keys after

@@ -206,15 +206,18 @@ tests that met one:
 - [ ] `core_6489_test.py` was listed as a death by CI's v0.2.0 run and does not die on the development box;
       `core_5658_test.py` died in an earlier run and not in that one. An UPDATE / DELETE over wide rows is 7 KB a row (144 MB for
       20,000 `VARCHAR(32000)` rows). `gh_8665` adds 320 MB that stays.
-- [ ] QUOTED NAMES AND NAMES OUTSIDE ASCII (found 2026-12-27; first thing for 0.5.80). A quoted lower-case
-      name is stored in UPPER case (`CREATE SEQUENCE "low"` makes LOW) for a sequence, an exception, a
-      domain, a role, a procedure, a function, a trigger and a package - tables, columns, views, indexes,
-      constraints and collations keep theirs. Quoted function calls (`"f"()`, `"pkg"."f"()`) refuse. A
-      column named outside ASCII under a domain's CHECK refuses its INSERTs; a procedure with such
+- [x] QUOTED NAMES (2026-12-27, `qa/serve-real-quotedbody.sh`): kept as written for every kind of object. Left:
+      a block whose derived table returns both `"r"` and `r`; a local name declared twice (-637);
+      `ALTER DOMAIN "a" TO "b"` succeeds where the engine reports a lock conflict in the same session
+- [ ] NAMES OUTSIDE ASCII: a column so named under a domain's CHECK refuses its INSERTs; a procedure with such
       parameters does not run; DDL over an attachment with no character set stores such names garbled
-      (queries and DML are right since 0.5.79)
-- [ ] MAX / MIN OF A TEXT THAT IGNORES CASE, inside IIF or over a join, in a HAVING (`.. group by d.ari having
-      max(t.tc) = 'rio'`, TC of UNICODE_CI) refuses; over one table it is answered. The two `dbp_4391` tests
+- [x] MAX / MIN OF A TEXT THAT IGNORES CASE over joins and in HAVING (2026-12-27, `qa/serve-real-collagg.sh`).
+      Left, refused: `MAX(CAST(c AS VARCHAR(n)))` with a HAVING and no GROUP BY; GROUP BY the collated
+      column itself over a join with a HAVING on it
+- [ ] A packaged procedure that does EXECUTE PROCEDURE of a sibling and also calls a function a plain one shares
+      its name with refuses
+- [ ] A JOIN BY KEY of 2000 x 20000 rows: 21 ms, the engine 4.5 (2026-12-27). Half is malloc / free: the executor
+      builds a `Vec<StreamFrame>` for every pair. A row wants to be shared or reused, not cloned
 - [ ] LEFT OF A RESTORE OVER THE NETWORK (3 of the upstream suite's 64 old backups refuse, 9 differ in
       dependency rows): an index over an expression with a subquery (core_1006, core_6440); indexes of the
       narrow-character collations but PXW_INTL (WIN_PTBR and the like: core_6116); rows for
@@ -640,7 +643,7 @@ What it takes to make it a workflow, in the order to do it:
       battery-opt-plans (145) - each read for its per-cell cost first.
 - [ ] **SPEED, 2026-12-26 figures** (`qa/bench.sh 4699 20000`, alone, on the MONOTONIC clock - the
       wall clock steps back here, and the earlier figures read across a step were noise): an index
-      range of 1% 5.4x the engine, correlated EXISTS 3.1x, ORDER BY .. FIRST 10 / a PK join / INSERT +
+      range of 1% 5.4x the engine, correlated EXISTS 3.1x (1.4x since 2026-12-27), ORDER BY .. FIRST 10 / a PK join / INSERT +
       COMMIT ~2.7x, IN 2.2x, key lookups 2.1x, filtered scans / SUM / fetch 1.7-1.9x; COUNT(*) over a
       full scan 0.75x (it counts, presenting nothing - 2026-12-26), an attachment, SELECT 1 and an
       UPDATE of 1% rolled back FASTER here. Profile with perf: `perf record -e cpu-clock:u
