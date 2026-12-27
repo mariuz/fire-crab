@@ -167,12 +167,17 @@ const q=(d,s)=>new Promise(r=>d.query(s,e=>r(e?"ERR":"ok")));
   const t=await tx(A);
   if(!t){console.log("TX_FAIL");process.exit(0);}
   await tq(t,"INSERT INTO W VALUES (1, "+Q+"A"+Q+")");
-  // release the transaction two seconds from now, whatever B is doing
-  let committing=false;
-  const held=new Promise(r=>setTimeout(async()=>{committing=true;await cm(t);r();},2000));
+  // hold the transaction until B is through, 20 seconds at most: a B that
+  // waits for it cannot finish first, and a B that is merely slow does (a
+  // two-second hold called one pause of the machine a wait, 2026-12-27)
+  let committing=false, through;
+  const done=new Promise(r=>through=r);
+  const held=(async()=>{await Promise.race([done,new Promise(r=>setTimeout(r,20000))]);
+    committing=true;await cm(t);})();
   const dirty=await cnt(B,"SELECT COUNT(*) AS N FROM W WHERE ID=1");
   await q(B,"INSERT INTO W VALUES (2, "+Q+"B"+Q+")");
   const waited=committing;
+  through();
   await held;
   console.log(dirty+"|"+(waited?"waited":"fast"));
   process.exit(0);})();'
