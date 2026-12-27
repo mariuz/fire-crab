@@ -298,6 +298,11 @@ pub enum DdlDeferred {
     /// (dfw create_procedure / get_trigger_dependencies / the view's
     /// RDB$VIEW_BLR in MET_scan_relation) and stores what it met
     StoreDependencies { kind: i64, name: String },
+    /// a RDB$VIEW_RELATIONS row landed without its RDB$CONTEXT_TYPE (a
+    /// backup older than Firebird 3): what the context reads is asked at
+    /// commit, when the relation's own row is there whichever came first
+    /// (dfw.epp store_view_context_type)
+    ViewContextType { view: String, relation: String },
     /// a DROP (or the drop half of a RECREATE) of an exception (7) or a
     /// sequence (14): whether anything still uses it is the COMMIT's
     /// question, not the statement's - dfw.epp `check_dependencies` runs

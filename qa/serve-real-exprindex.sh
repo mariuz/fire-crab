@@ -17,9 +17,9 @@
 # names one) and must answer what it answers over its own file, and
 # `gfix -v -full` must find the file clean.
 #
-# Still refused (recorded): a UNIQUE expression index (its duplicate
-# message names the expression), and an expression over a column of a real
-# collation.
+# A UNIQUE expression index (its duplicate message names the expression)
+# and an expression over a column of a real collation are written since
+# 0.5.79.
 #
 #   qa/serve-real-exprindex.sh [port]
 set -u
@@ -114,21 +114,26 @@ if "$GFIX" -v -full -user "$U" -pas "$P" "127.0.0.1/$REAL:$VFY" > /tmp/xidx-gfix
     echo "OK   2 gfix -v -full finds this server's file clean"
 else echo "DIFF 2 gfix -v -full:"; sed 's/^/     /' /tmp/xidx-gfix.log | head; fail=1; fi
 
-echo "--- 3 RECORDED: indexes whose writes still refuse here"
-rec() { # <label> <sql> <engine> <this server>
-    ran=$((ran + 1))
-    local e c
-    e=$(run "127.0.0.1/$REAL:$ENG" "$2" | sed 's/  */ /g; s/ *$//' | tr '\n' '|')
-    c=$(run "127.0.0.1/$PORT:$FC" "$2" | sed 's/  */ /g; s/ *$//' | tr '\n' '|')
-    if [ "$e" != "$3" ]; then echo "FAIL $1 - THE ENGINE ANSWERS [$e], not the pinned [$3]"; fail=1
-    elif [ "$c" = "$e" ]; then echo "FAIL $1 - now agrees; promote the cell"; fail=1
-    elif [ "$c" != "$4" ]; then echo "FAIL $1 - this server answers [$c], not the recorded [$4]"; fail=1
-    else echo "OK   $1 (recorded)"; fi
-}
-rec "3 RECORDED a UNIQUE expression index" "INSERT INTO UX VALUES (1, 'a'); SELECT COUNT(*) AS N FROM UX; ROLLBACK;" \
-    ' N|=====================| 1|' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error| N|=====================| 0|'
-rec "3 RECORDED an expression over a UNICODE_CI column" "INSERT INTO CI VALUES (1, 'a'); SELECT COUNT(*) AS N FROM CI; ROLLBACK;" \
-    ' N|=====================| 1|' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error| N|=====================| 0|'
+echo "--- 3 a UNIQUE expression index, and one over a UNICODE_CI column (since 0.5.79)"
+DML3="INSERT INTO UX VALUES (1, 'a');
+INSERT INTO UX VALUES (2, 'b');
+INSERT INTO UX VALUES (3, 'A');
+INSERT INTO UX VALUES (4, NULL);
+INSERT INTO UX VALUES (5, NULL);
+UPDATE UX SET T = 'B' WHERE ID = 1;
+UPDATE UX SET T = 'c' WHERE ID = 1;
+INSERT INTO UX VALUES (6, 'A');
+INSERT INTO CI VALUES (1, 'a');
+INSERT INTO CI VALUES (2, 'A');
+INSERT INTO CI VALUES (3, 'b');
+UPDATE CI SET T = 'B' WHERE ID = 2;
+COMMIT;"
+check "3 rows go in, and a duplicate's message names the expression" \
+    "$(run "127.0.0.1/$REAL:$ENG" "$DML3")" "$(run "127.0.0.1/$PORT:$FC" "$DML3")"
+cp "$FC" "$VFY"; chmod 666 "$VFY"
+for q in "SELECT ID FROM UX WHERE UPPER(T) = 'A';" "SELECT ID FROM UX ORDER BY UPPER(T), ID;" "SELECT ID FROM CI WHERE T || 'x' = 'BX' ORDER BY ID;"; do
+    check "3 $q" "$(run "127.0.0.1/$REAL:$ENG" "SET PLAN ON; $q")" "$(run "127.0.0.1/$REAL:$VFY" "SET PLAN ON; $q")"
+done
 
 echo "--- panic check"
 ran=$((ran + 1))
@@ -136,6 +141,6 @@ if grep -aq 'panicked at' "/tmp/fc-serve-xidx-$PORT.log"; then echo "FAIL the se
 elif ! kill -0 $srv 2>/dev/null; then echo "FAIL the server is gone"; fail=1
 else echo "OK   no panic and the server is still up"; fi
 echo "ran $ran checks"
-# the floor is the MEASURED count: 16 on the 2026-10-05 binary, 16 OK
-if [ "$ran" -lt 16 ]; then echo "FAIL only $ran checks ran (floor 16) - cells went missing"; fail=1; fi
+# the floor is the MEASURED count: 18 on 2026-12-27, all OK
+if [ "$ran" -lt 18 ]; then echo "FAIL only $ran checks ran (floor 18) - cells went missing"; fail=1; fi
 exit $fail

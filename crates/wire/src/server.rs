@@ -168381,23 +168381,6 @@ fn pre_schema_names(db: &Database, relation: &str, vals: &[(String, Value)]) -> 
             out.push((column.to_string(), Value::Text(schema.into())));
         }
     }
-    // RDB$CONTEXT_TYPE, which backups older than Firebird 3 lack
-    // (dfw.epp store_view_context_type): a table 0, a view 1, a procedure 2
-    if relation == "RDB$VIEW_RELATIONS" && !vals.iter().any(|(c, _)| c == "RDB$CONTEXT_TYPE") {
-        if let Some(object) = get("RDB$RELATION_NAME") {
-            // the restore's own rows, not committed yet, are what it reads
-            let _wide = fire_crab_ods::tra::ReaderViewGuard::wide();
-            let columns = relation_columns(&db.bytes(), db.page_size, object);
-            let kind = if fire_crab_ods::ddl::is_view(&db.bytes(), db.page_size, object) {
-                1
-            } else if columns.is_empty() {
-                2
-            } else {
-                0
-            };
-            out.push(("RDB$CONTEXT_TYPE".to_string(), Value::Int(kind)));
-        }
-    }
     if relation == "RDB$USER_PRIVILEGES" {
         for (column, kind) in [("RDB$USER_SCHEMA_NAME", "RDB$USER_TYPE"), ("RDB$RELATION_SCHEMA_NAME", "RDB$OBJECT_TYPE")] {
             let kind = match vals.iter().find(|(c, _)| c == kind) {
@@ -168727,6 +168710,19 @@ fn write_stored_row(
         };
         if let Some((kind, name)) = dep {
             work.ddl_deferred.push(fire_crab_ods::DdlDeferred::StoreDependencies { kind, name });
+        }
+    }
+    // a view's context without its type, which backups older than Firebird 3
+    // lack: found out at commit
+    if r.is_ok() && relation == "RDB$VIEW_RELATIONS" && !vals.iter().any(|(n, _)| n == "RDB$CONTEXT_TYPE") {
+        let text_of = |col: &str| {
+            vals.iter().find(|(n, _)| n == col).and_then(|(_, v)| match v {
+                Value::Text(t) => Some(t.trim_end().to_string()),
+                _ => None,
+            })
+        };
+        if let (Some(view), Some(relation)) = (text_of("RDB$VIEW_NAME"), text_of("RDB$RELATION_NAME")) {
+            work.ddl_deferred.push(fire_crab_ods::DdlDeferred::ViewContextType { view, relation });
         }
     }
     // A PRIVILEGE ROW POSTS ITS OBJECT'S ACL RECOMPILE (vio.cpp rel_priv ->
@@ -173421,6 +173417,9 @@ mod tests {
         let c5 = Descriptor { sub_type: 4, dtype: dtype::TEXT, length: 20, scale: 0, flags: 0, offset: 4 };
         assert_eq!(text_bytes_for("abc", fire_crab_ods::intl::CS_UTF8, &c5, 20).map(|b| b.len()), Some(20));
         assert!(text_bytes_for("123456", fire_crab_ods::intl::CS_UTF8, &c5, 20).is_none());
+        // blanks past the length are cut, as the engine cuts them
+        assert_eq!(text_bytes_for("12345   ", fire_crab_ods::intl::CS_UTF8, &c5, 20), text_bytes_for("12345", fire_crab_ods::intl::CS_UTF8, &c5, 20));
+        assert!(text_bytes_for("12345  x", fire_crab_ods::intl::CS_UTF8, &c5, 20).is_none());
         assert!(text_bytes_for("äbcde", fire_crab_ods::intl::CS_UTF8, &c5, 20).is_some()); // 5 chars, 6 bytes
         assert!(text_bytes_for("ääääää", fire_crab_ods::intl::CS_UTF8, &c5, 20).is_none()); // 6 chars, 12 bytes
         // ... and in a single-byte set the two bounds coincide, which is
@@ -173474,12 +173473,12 @@ mod tests {
             Some(vec![PSlot::Blob, PSlot::Blob])
         );
         // blr_int128 (26) is a slot since 2026-12-12; an undecodable dtype
-        // (blr_timestamp_tz = 29) still refuses the whole BLR
+        // (99 is none) still refuses the whole BLR
         assert_eq!(
             parse_param_blr(&[5u8, 2, 4, 0, 2, 0, 26, 0, 7, 0, 255, 76]),
             Some(vec![PSlot::Int128(0)])
         );
-        assert!(parse_param_blr(&[5u8, 2, 4, 0, 2, 0, 29, 7, 0, 255, 76]).is_none());
+        assert!(parse_param_blr(&[5u8, 2, 4, 0, 2, 0, 99, 7, 0, 255, 76]).is_none());
         // odd field count is not pairs
         assert!(parse_param_blr(&[5u8, 2, 4, 0, 1, 0, 8, 0, 255, 76]).is_none());
     }
@@ -181713,6 +181712,76 @@ mod tests {
     }
 
 
+    /// Two blobs, the first in two pieces (the second under an id of zero),
+    /// arrive the same however the client's packets cut the stream.
+    #[test]
+    fn a_batch_blob_goes_on_under_the_header_without_an_id() {
+        let head = |id: u8, len: u32| {
+            let mut h = vec![0u8; 16];
+            h[7] = id;
+            h[8..12].copy_from_slice(&len.to_be_bytes());
+            h
+        };
+        let seg = |s: &[u8]| [&(s.len() as u32).to_be_bytes()[..], s].concat();
+        // (the alignment is counted and not sent)
+        let wire = [
+            head(1, 13), seg(b"abc"), seg(b"defgh"), // 16 + 2+3+1+2+5, then 3 to align
+            head(0, 4), seg(b"xy"),                  // 16 + 2+2
+            head(2, 2), seg(b""),                    // 16 + 2
+        ]
+        .concat();
+        let total = 16 + 13 + 3 + 16 + 4 + 16 + 2;
+        for cut in [total, 16, 21, 26, 32, 48] {
+            let mut s = BatchStreamState::default();
+            let (mut at, mut blobs) = (0usize, Vec::<(bool, Vec<Vec<u8>>)>::new());
+            for len in [cut, total - cut] {
+                let mut read = |n: usize| {
+                    at += n;
+                    Ok(wire[at - n..at].to_vec())
+                };
+                s.take_bytes(&mut read, len, true, &mut |id, segmented, last, segs| {
+                    let segs = segs.iter().map(|s| s.to_vec());
+                    if id.is_some() {
+                        blobs.push((segmented, segs.collect()));
+                        return Some(blobs.len() as u32 - 1);
+                    }
+                    blobs[last? as usize].1.extend(segs);
+                    last
+                })
+                .unwrap();
+            }
+            assert_eq!(at, wire.len(), "cut at {cut}");
+            let want: Vec<Vec<u8>> = [&b"abc"[..], b"defgh", b"xy"].iter().map(|s| s.to_vec()).collect();
+            assert_eq!(blobs, vec![(true, want), (true, vec![vec![]])], "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn request_text_keeps_every_byte() {
+        for b in [&b"plain"[..], "Pr\u{e9} \u{2014}".as_bytes(), b"\xcf\xf0\xe8", b"a\xff\x00z"] {
+            let t = request_text(b);
+            let back = request_text_bytes(&t).unwrap_or_else(|| t.as_bytes().to_vec());
+            assert_eq!(back, b);
+        }
+        // text that is UTF-8 is itself, with no bytes kept beside it
+        assert_eq!(request_text("Pr\u{e9}".as_bytes()), "Pr\u{e9}");
+        assert_eq!(request_text_bytes("Pr\u{e9}"), None);
+    }
+
+    #[test]
+    fn a_quoted_name_is_utf8_whatever_the_attachment() {
+        let none = |s: &str| stmt_text_decode(s.as_bytes(), 0);
+        // the name is decoded, the literal keeps its bytes, one char each
+        assert_eq!(none("select \"\u{e9}\" from t where a='\u{e9}'"), "select \"\u{e9}\" from t where a='\u{c3}\u{a9}'");
+        // neither a quote in a comment nor one in a literal opens a name
+        assert_eq!(none("select 1 -- \"\u{e9}\"\n from t"), "select 1 -- \"\u{c3}\u{a9}\"\n from t");
+        assert_eq!(none("select '\"\u{e9}\"' from t"), "select '\"\u{c3}\u{a9}\"' from t");
+        // DDL text is stored, and keeps its bytes
+        assert!(quoted_names_decoded("create table \"\u{e9}\"(a int)".as_bytes()).is_none());
+        // a name no longer than a keyword is no place to cut
+        assert_eq!(strip_select_modifiers("\"Col\u{e9}\", 1"), "\"Col\u{e9}\", 1");
+    }
+
     #[test]
     fn canon_ident_is_the_one_rule() {
         // a bare word FOLDS; a quoted name is EXACT, `""` unescaped
@@ -187910,8 +187979,11 @@ mod computed_wide_types {
             parse_param_blr(&blr),
             Some(vec![PSlot::Dec128, PSlot::Dec64, PSlot::Int128(-2)])
         );
-        // a time-zone slot is still not bindable
-        assert_eq!(parse_param_blr(&[5u8, 2, 4, 0, 2, 0, 29, 7, 0]), None);
+        // the four time-zone layouts are slots since 0.5.79
+        assert_eq!(
+            parse_param_blr(&[5u8, 2, 4, 0, 8, 0, 28, 7, 0, 29, 7, 0, 30, 7, 0, 31, 7, 0]),
+            Some(vec![PSlot::TimeTz(false), PSlot::TimestampTz(false), PSlot::TimeTz(true), PSlot::TimestampTz(true)])
+        );
         assert_eq!(int128_param_text(12345, -2), "123.45");
         assert_eq!(int128_param_text(-5, -3), "-0.005");
         assert_eq!(int128_param_text(30, -2), "0.30");

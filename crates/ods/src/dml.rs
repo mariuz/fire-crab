@@ -1300,6 +1300,9 @@ pub fn apply_ddl_deferred(
             crate::DdlDeferred::FieldChanged { name } => {
                 crate::ddl::field_changed(file, page_size, &name)?;
             }
+            crate::DdlDeferred::ViewContextType { view, relation } => {
+                crate::ddl::view_context_type_deferred(file, page_size, &view, &relation)?;
+            }
             crate::DdlDeferred::StoreDependencies { kind, name } => {
                 crate::ddl::store_dependencies_deferred(file, page_size, kind, &name)?;
             }

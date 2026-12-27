@@ -1,6 +1,6 @@
 #!/bin/bash
 # GBAK -C OVER THE NETWORK: a database with every kind of object, names outside
-# ASCII, an engine-made index of a user collation, blanks past a length, old backups.
+# ASCII, an engine-made index of a user collation, blanks past a length, old backups, blobs, older row formats.
 #
 #   qa/serve-real-restoreall.sh [port]
 set -u
@@ -133,6 +133,30 @@ select id, c||'|', v||'|' from t;
 E
     } > "$W/blank.${w%:*}"; done
 same "blanks past a column's length are cut, a longer value is refused" "$W/blank.eng" "$W/blank.fc"
+# --- blobs of many lengths: all their bytes, whole and in segments -----------------
+src blobs none <<'E'
+create table t(id int primary key, b blob sub_type 0, x blob sub_type 1); commit;
+set term ^; execute block as declare i int = 0; declare j int; declare b blob sub_type 0; declare p varchar(32000) character set octets; begin while (i < 24) do begin
+  b = null; j = 0; while (j < i) do begin p = rpad('', 32000 - mod(i * 977 + j * 131, 9000), uuid_to_char(gen_uuid()) || i || '-' || j); b = blob_append(b, p); j = j + 1; end
+  insert into t values(:i, :b, rpad('', :i * 1300, 'text ' || :i)); i = i + 1; end end^ set term ;^ commit;
+E
+restore blobs "blobs of 0 to 700 KB, whole and in segments" <<'E'
+set list on; select id, octet_length(b) l, hash(b) h, octet_length(x) xl, hash(x) xh from t order by id;
+E
+# --- an index made over rows from before an ALTER TABLE: the ENGINE finds them by it --
+for w in "eng:$REAL" "fc:$PORT"; do F="$D/fc-restoreall-fmt-$PORT-${w%:*}.fdb"; rm -f "$F"; { echo "create database '127.0.0.1/$REAL:$F';"; cat <<'E'
+create table t(id int, a smallint, s varchar(10), n numeric(9,2), c1 int, c2 int, c3 int, c4 int, c5 int, c6 int); commit;
+insert into t(id,a,s,n) values(1,10,'s1',1.25); insert into t(id,a,s,n) values(2,20,'s2',2.25); insert into t(id,a,s,n) values(3,30,'s3',3.25); insert into t(id,a,s,n) values(4,40,'s4',4.25); commit;
+alter table t alter a type bigint; alter table t alter s type varchar(40); alter table t add z varchar(5) default 'zz' not null; alter table t add y int; commit;
+insert into t(id,a,s,n,y) values(6,60,'s6',6.25,6); insert into t(id,a,s,n,y) values(7,70,'s7',7.25,7); commit;
+E
+    } | sql; chmod 666 "$F" 2>/dev/null
+    echo "create index ia on t(a); create index is1 on t(s); create descending index in1 on t(n); create index iz on t(z); create index iy on t(y); create index ix on t computed by (a+1); create index ip on t(s, a) where n > 2; commit;" | sql "127.0.0.1/${w#*:}:$F"
+    sql "127.0.0.1/$REAL:$F" > "$W/fmt.${w%:*}" <<'E'
+set list on; select list(id) a from t where a = 30; select list(id) s from t where s='s2'; select list(id) n from t where n = 4.25; select count(*) z from t where z='zz'; select list(id) y from t where y=7; select list(id) x from t where a+1=41; select count(*) r from t where a between 10 and 80; select list(id) p from t where s='s3' and a=30 and n>2;
+E
+done; same "an index over rows older than an ALTER TABLE: the engine finds every row by it" "$W/fmt.eng" "$W/fmt.fc"
+clean "... and the engine validates the file" "$D/fc-restoreall-fmt-$PORT-fc.fdb"
 # --- backups of older versions, where the upstream suite is checked out -------------
 OLD="${FC_OLD_BACKUPS:-$(dirname "$0")/../../firebird-qa/backups}"
 if [ -d "$OLD" ]; then for n in employee-ods11 employee-ods12 core1999_30 core2431 core4417-ods-11_2 mon-stat-gathering-2_5; do
@@ -145,5 +169,5 @@ if kill -0 $srv 2>/dev/null && ! grep -aq 'panicked at' "$LOG"; then echo "OK   
 else echo "DIFF the server died or panicked: $LOG"; fail=1; fi
 kill $srv 2>/dev/null; rm -rf "$W"; rm -f "$D"/fc-restoreall-*-$PORT*.f??
 echo "ran $ran checks"
-if [ "$ran" -lt 18 ]; then echo "FAIL only $ran checks ran (floor 18)"; fail=1; fi
+if [ "$ran" -lt 24 ]; then echo "FAIL only $ran checks ran (floor 24)"; fail=1; fi
 exit $fail

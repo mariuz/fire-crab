@@ -197,6 +197,63 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-27 — databases restored over the network are whole, and restored faster (`ods`, `blb`, `exe`, `opt`, `wire`)
+
+**Data written by an earlier version may be damaged; see the first two
+entries.** Both were confirmed in v0.5.77 and v0.5.78, and the code they are
+in is as old as v0.1.0.
+
+- **A blob restored by `gbak -c host:db` could lose its end, with no error.**
+  gbak sends a blob in pieces, and a piece that met a full buffer goes on
+  under a header without an id; what followed it was dropped. In a real
+  database of 1.9 GB, 8,459 blobs were cut (one column 314 MB instead of
+  1,032). Restore again from the backup. A restore by the service
+  (`-se`) or by the engine is not concerned.
+- **An index made over rows older than an ALTER TABLE had wrong keys**
+  (CREATE INDEX, ALTER INDEX .. ACTIVE, a constraint added later): the key
+  was read at the newest format's offsets, so a lookup by the index missed
+  rows, in this server and in the engine, and `gfix` could call the file
+  clean. ALTER INDEX .. INACTIVE and ACTIVE makes such an index anew.
+- **What a restore over the network lost or refused, and no longer does**: a
+  collation given to a column and not its domain; names, messages and
+  descriptions outside ASCII, and the value of a sequence with such a name;
+  schema names in a backup older than Firebird 6; the security class of a
+  role; dependencies of functions, packages and computed columns; the state
+  (`-i`), WHERE and expression of an index. Backups with collations, roles
+  with system privileges, packages, mappings, filters or publications were
+  refused, and so was any with a CHAR of UTF8 shorter than its bytes. Of the
+  upstream suite's 64 old backups, 60 restore, 51 of them equal to the
+  engine's in every catalog row, 9 but for rows of RDB$DEPENDENCIES; 4 are
+  refused with an error (an index over EXISTS, WIN1252 and WIN1250-family
+  narrow collations).
+- **A table whose index over a user collation was made by the engine takes
+  INSERTs**; it refused them all since v0.5.76.
+- **A file cut short is an error**, the engine's own, at the attach or the
+  read. COUNT(*) answered with the rows that were left.
+- Sources, BLR and descriptions longer than a page are stored (blobs of
+  levels 1 and 2 in the catalog); so is a table of 600 columns.
+- UNIQUE indexes of an expression keep their rule and the engine's message;
+  an expression index may have a WHERE; what an index reads is a dependency,
+  and ALTER TABLE .. DROP refuses it.
+- Blanks past a CHAR's or VARCHAR's length are cut, as the engine cuts them.
+- Parameters of the four time-zone types are taken in their own layouts; a
+  SELECT executed for its one row, without a cursor, answers it.
+- A SELECT list that begins with a short quoted name outside ASCII closed
+  the connection (a panic); quoted names are read as UTF-8 over an
+  attachment with no character set; `EXCEPTION "low"` in a body raises the
+  exception of that very name.
+- **A restore is faster**: the 1.9 GB database takes 130 s, from 330 (the
+  engine 20 with the file cached), and 45 s of the server's time, from 330.
+  Each blob listed every page of its table and tried them from the first;
+  each page a table grew by, and each new page, read the type of every page
+  of the file. The position of the last search is kept, and checked before
+  it is used. An image's page table is shared in blocks of 512, so a
+  statement's copy of it, the comparison after it and the page index cost
+  what changed and not what there is. Index builds sort once, in bulk.
+- Gates: `serve-real-restoreall` (every kind of object, names outside ASCII,
+  blobs of many lengths, older row formats, five old backups),
+  `serve-real-indexlife`, `serve-real-shortfile`, `serve-real-bigmeta`.
+
 ## v0.5.78 — 2026-12-27
 
 Routines call stored functions in every expression, and a condition is a

@@ -14023,7 +14023,7 @@ pub(crate) fn deferred_is_private(file: &crate::Image, page_size: usize, d: &cra
         CreateRelationStorage { name } | RefreshRuntime { name } => table(name),
         CreateIndexStorage { name } => index_table(file, page_size, name).is_some_and(|t| table(&t)),
         GrantPrivileges { name, object_type } => matches!(object_type, 0 | 1) && table(name),
-        FieldChanged { .. } | StoreDependencies { .. } | CheckDependents { .. } | Refuse { .. } => false,
+        FieldChanged { .. } | ViewContextType { .. } | StoreDependencies { .. } | CheckDependents { .. } | Refuse { .. } => false,
     }
 }
 
@@ -14036,6 +14036,32 @@ pub fn refuse_local(file: &crate::Image, page_size: usize, table: &str, what: &s
         return Err(format!("LOCAL TEMPORARY TABLE {} cannot be referenced in {what}", table.trim_end()));
     }
     Ok(())
+}
+
+/// What a view's context reads, for a RDB$VIEW_RELATIONS row stored
+/// without saying it ([crate::DdlDeferred::ViewContextType]).
+pub fn view_context_type_deferred(file: &mut crate::Image, page_size: usize, view: &str, relation: &str) -> Result<(), String> {
+    let _wide = crate::tra::ReaderViewGuard::wide();
+    // a table 0, a view 1, and no relation at all a procedure, 2
+    let kind = if sys_text_of(file, page_size, "RDB$RELATIONS", "RDB$RELATION_NAME", relation, "RDB$RELATION_NAME").is_none() {
+        2
+    } else {
+        i64::from(is_view(file, page_size, relation))
+    };
+    let vrel = crate::resolve_relation(file, page_size, "RDB$VIEW_RELATIONS").ok_or("no RDB$VIEW_RELATIONS")?;
+    let fid = |n: &str| sys_fid(file, page_size, "RDB$VIEW_RELATIONS", n);
+    let (v_f, r_f, t_f) = (fid("RDB$VIEW_NAME")?, fid("RDB$RELATION_NAME")?, fid("RDB$CONTEXT_TYPE")?);
+    let (view, relation) = (view.to_string(), relation.to_string());
+    patch_sys_row(
+        file,
+        page_size,
+        "RDB$VIEW_RELATIONS",
+        vrel,
+        move |v| {
+            text_is(v.get(v_f), &view) && text_is(v.get(r_f), &relation) && matches!(v.get(t_f), None | Some(Value::Null))
+        },
+        &[("RDB$CONTEXT_TYPE", SysVal::I(kind))],
+    )
 }
 
 pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, kind: i64, name: &str) -> Result<(), String> {
