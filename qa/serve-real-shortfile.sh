@@ -22,11 +22,11 @@ clean() { # <name> <file>: the engine's own validation
     ran=$((ran + 1)); local out; out=$("$GFIX" -v -full -user "$U" -password "$P" "127.0.0.1/$REAL:$2" 2>&1)
     if [ -z "$out" ]; then echo "OK   $1"; else echo "DIFF $1: $out"; fail=1; fi; }
 SRC="$D/fc-shortfile-src-$PORT.fdb"; F="$D/fc-shortfile-t-$PORT.fdb"; rm -f "$SRC" "$F"
-echo "create database '127.0.0.1/$REAL:$SRC' page_size 16384;" | sql; chmod 666 "$SRC"
+echo "create database '127.0.0.1/$REAL:$SRC' page_size 16384;" | sql; chmod 666 "$SRC" 2>/dev/null
 for n in 0 1 16 1024 4096 16383 16384 32767 32768 65535 65536; do for k in start random; do
     rm -f "$F"
-    if [ $k = start ]; then head -c $n "$SRC" > "$F"; else tr -dc 'a-z0-9' </dev/urandom | head -c $n > "$F"; fi
-    chmod 666 "$F"
+    if [ $k = start ]; then head -c $n "$SRC" > "$F"; else head -c $n <(base64 -w0 /dev/urandom 2>/dev/null) > "$F"; fi
+    chmod 666 "$F" 2>/dev/null
     for p in "$REAL" "$PORT"; do echo 'select 1 from rdb$database;' | sql "127.0.0.1/$p:$F" | grep -vE '^$|^Use CONN' > "$W/$p"; done
     same "$n bytes ($k): $(sed -n 2p "$W/$REAL" | cut -c1-60)" "$W/$REAL" "$W/$PORT"
 done; done
@@ -35,7 +35,7 @@ rm -f "$SRC"; sql <<E
 create database '127.0.0.1/$REAL:$SRC' page_size 8192; create table t(id int, s varchar(200)); commit;
 set term ^; execute block as declare i int=0; begin while (i<20000) do begin insert into t values(:i, lpad('',200,uuid_to_char(gen_uuid()))); i=i+1; end end^ set term ;^ commit;
 E
-size=$(stat -c %s "$SRC"); head -c $((size / 8192 * 3 / 4 * 8192)) "$SRC" > "$F"; chmod 666 "$F"
+size=$(stat -c %s "$SRC"); head -c $((size / 8192 * 3 / 4 * 8192)) "$SRC" > "$F"; chmod 666 "$F" 2>/dev/null
 for p in "$REAL" "$PORT"; do echo "set heading off; select 'counted', count(*) from t;" | sql "127.0.0.1/$p:$F" | grep -E 'counted|SQLSTATE|I/O|size is less' | sed 's/ *$//' > "$W/$p"; done
 same "three quarters of a table: $(head -1 "$W/$REAL")" "$W/$REAL" "$W/$PORT"
 

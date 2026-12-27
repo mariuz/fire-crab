@@ -98,7 +98,7 @@ E
 # (2182 raises "Statement format outdated" when one session drops an index
 # and then its column, so the column goes in a second session)
 for w in "eng:$REAL" "fc:$PORT"; do F="$D/fc-indexlife-dropcol-$PORT-${w%:*}.fdb"; rm -f "$F"; DB="127.0.0.1/${w#*:}:$F"
-    { echo "create database '$DB';" | sql; chmod 666 "$F"
+    { echo "create database '$DB';" | sql; chmod 666 "$F" 2>/dev/null
     sql "$DB" <<'E'
 create table t(id int primary key, s varchar(30) character set utf8, n int, m int, k int, q int);
 create index a on t computed by (upper(s)); create index b on t(m) where n > 10; create index d on t(q); create index e on t(q, k); commit;
@@ -122,7 +122,7 @@ set term ^; execute block as declare i int=0; begin while (i<300) do begin inser
 E
 "$GBAK" -b -user "$U" -password "$P" "127.0.0.1/$REAL:$SRC" "$FBK"
 for i in "" -i; do for w in "eng:$REAL" "fc:$PORT"; do F="$D/fc-indexlife-rest$i-$PORT-${w%:*}.fdb"; rm -f "$F"
-    { "$GBAK" -c $i -user "$U" -password "$P" "$FBK" "127.0.0.1/${w#*:}:$F" 2>&1; chmod 666 "$F"
+    { "$GBAK" -c $i -user "$U" -password "$P" "$FBK" "127.0.0.1/${w#*:}:$F" 2>&1; chmod 666 "$F" 2>/dev/null
     sql "127.0.0.1/${w#*:}:$F" <<'E'
 select rdb$index_name n, rdb$index_id i, rdb$index_inactive x, rdb$unique_flag u, rdb$index_type t, rdb$segment_count c, rdb$statistics st from rdb$indices where rdb$system_flag=0 order by 1;
 set plan on; select count(*) from t where upper(s)='A3'; select count(*) from t where n*2 > 190; select count(*) from t where n > 90; select count(*) from t where id+1000=1005;

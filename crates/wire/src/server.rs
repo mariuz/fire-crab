@@ -27450,7 +27450,7 @@ fn ddl_charset_plan(sql: &str, db: &Database) -> Option<(Plan, Vec<Descriptor>)>
             }
             let at = find_word(&up, "ADD", 0)? + 3;
             let mut def = s[at..].trim();
-            if def.len() >= 6 && def[..6].eq_ignore_ascii_case("COLUMN") && def[6..].starts_with(char::is_whitespace) {
+            if def.len() >= 6 && def.get(..6).is_some_and(|x| x.eq_ignore_ascii_case("COLUMN")) && def[6..].starts_with(char::is_whitespace) {
                 def = def[6..].trim();
             }
             if split_top_level_commas(def).len() != 1 {
@@ -27463,7 +27463,7 @@ fn ddl_charset_plan(sql: &str, db: &Database) -> Option<(Plan, Vec<Descriptor>)>
             let rest = s[at..].trim();
             let (n, tail) = rest.split_once(char::is_whitespace)?;
             let tail = tail.trim();
-            let tail = if tail.len() > 2 && tail[..2].eq_ignore_ascii_case("AS") && tail[2..].starts_with(char::is_whitespace) {
+            let tail = if tail.len() > 2 && tail.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("AS")) && tail[2..].starts_with(char::is_whitespace) {
                 tail[2..].trim()
             } else {
                 tail
@@ -28438,7 +28438,11 @@ fn collation_name_id(charset: u8, name: &str) -> Option<u8> {
 fn arm_collations(db: Option<&Database>) {
     let Some(db) = db else { return };
     let list = db.meta_memo("user-collations", "", || fire_crab_ods::ddl::user_collations(&db.bytes(), db.page_size));
-    if !fire_crab_ods::coll::set_user_collations(&list) {
+    arm_collation_list(&list);
+}
+
+fn arm_collation_list(list: &[fire_crab_ods::coll::UserCollation]) {
+    if !fire_crab_ods::coll::set_user_collations(list) {
         return;
     }
     fire_crab_dsql::set_user_collations(list.iter().map(|c| (c.name.clone(), c.ttype)).collect());
@@ -31889,10 +31893,7 @@ fn parse_trig_stmt(
         };
         let name_part = rest[..name_end].trim();
         let msg_part = rest[name_end..].trim();
-        let name = name_part.trim_matches('"').to_ascii_uppercase();
-        if !ident_ok(&name) {
-            return None;
-        }
+        let name = canon_ident(name_part)?;
         // `USING (<v>[, <v>]...)`: the values the catalog message's @1..@9
         // take ([using_message]); more than nine is the engine's 07002 at
         // prepare, and an empty list its -104 - both refused here
@@ -32478,7 +32479,7 @@ fn parse_trig_stmt(
     let eq = text.find('=')?;
     let lhs = text[..eq].trim();
     // the target CANONICAL: `NEW."a"` is column "a", `NEW.a` is A
-    let target = if lhs.len() > 4 && lhs[..4].eq_ignore_ascii_case("NEW.") {
+    let target = if lhs.len() > 4 && lhs.get(..4).is_some_and(|x| x.eq_ignore_ascii_case("NEW.")) {
         TrigTarget::Field(canon_ident(&lhs[4..])?)
     } else {
         // a bare target must name a DECLAREd variable - and the error
@@ -34557,8 +34558,14 @@ fn exception_identity(db: &Database, name: &str) -> Option<(i64, String)> {
             Some(Value::Int(n)) => *n,
             _ => 0,
         };
+        // (the column is NONE: its bytes, which the client is sent as they
+        // are, one character each - read as the UTF-8 they mostly are)
         let message = match values.get(message_f) {
-            Some(Value::Text(t)) => t.trim_end().to_string(),
+            Some(Value::Text(t)) => fire_crab_ods::intl::carrier_encode(t)
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_else(|| t.clone())
+                .trim_end()
+                .to_string(),
             _ => String::new(),
         };
         found = Some((number, message));
@@ -34717,7 +34724,7 @@ fn strip_public_qualifiers(sql: &str) -> String {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
                     i += 1;
                 }
-                sql[st..i].eq_ignore_ascii_case("PUBLIC")
+                sql.get(st..i).is_some_and(|x| x.eq_ignore_ascii_case("PUBLIC"))
             };
             // a name word must not be the tail of a dotted path
             let after_dot = sql[..st].trim_end().ends_with('.');
@@ -39171,7 +39178,7 @@ fn strip_select_modifiers(proj: &str) -> &str {
     let mut rest = proj.trim_start();
     let word_at = |s: &str, w: &str| {
         s.len() >= w.len()
-            && s[..w.len()].eq_ignore_ascii_case(w)
+            && s.get(..w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w))
             && s[w.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
     };
     loop {
@@ -40084,7 +40091,7 @@ fn split_granted_by(sql: &str) -> Option<(String, String)> {
     let words: Vec<&String> = toks[k - tail_words..].iter().collect();
     for w in words.iter().rev() {
         let cut = s.len().checked_sub(w.len())?;
-        if !s.is_char_boundary(cut) || !s[cut..].eq_ignore_ascii_case(w) {
+        if !s.is_char_boundary(cut) || !s.get(cut..).is_some_and(|x| x.eq_ignore_ascii_case(w)) {
             return None;
         }
         s = s[..cut].trim_end();
@@ -42683,7 +42690,7 @@ fn plan_alter_table_drop(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let table = canon_ident(&s[table_kw + "TABLE".len()..drop_kw])?;
     let tail = s[drop_kw + "DROP".len()..].trim();
     // DROP CONSTRAINT <name>
-    if tail.len() > "CONSTRAINT ".len() && tail[.."CONSTRAINT ".len()].eq_ignore_ascii_case("CONSTRAINT ") {
+    if tail.len() > "CONSTRAINT ".len() && tail.get(.."CONSTRAINT ".len()).is_some_and(|x| x.eq_ignore_ascii_case("CONSTRAINT ")) {
         let constraint = canon_ident(&tail["CONSTRAINT ".len()..])?;
         return Some((
             Plan::AlterTableDropConstraint { table, constraint },
@@ -43048,7 +43055,7 @@ fn alter_column_head(sql: &str) -> Option<(String, String, &str)> {
     let table = canon_ident(&s[table_kw + "TABLE".len()..alter2])?;
     let mut rest = s[alter2 + "ALTER".len()..].trim_start();
     if rest.len() > 7
-        && rest[..6].eq_ignore_ascii_case("COLUMN")
+        && rest.get(..6).is_some_and(|x| x.eq_ignore_ascii_case("COLUMN"))
         && rest[6..].starts_with(char::is_whitespace)
     {
         rest = rest[6..].trim_start();
@@ -61859,7 +61866,7 @@ fn substitute_over_name(sql: &str, name: &str, spec: &str) -> String {
             k += 1;
         }
         out.push_str(&sql[op + 4..j]); // the whitespace after OVER
-        if k > j && sql[j..k].eq_ignore_ascii_case(name) {
+        if k > j && sql.get(j..k).is_some_and(|x| x.eq_ignore_ascii_case(name)) {
             out.push('(');
             out.push_str(spec);
             out.push(')');
@@ -61885,7 +61892,7 @@ fn substitute_over_name(sql: &str, name: &str, spec: &str) -> String {
             let spec_has = |kw: &str| find_word(&spec_up, kw, 0).is_some();
             let rest_is = |kw: &str| find_word(&rest_up, kw, 0) == Some(0);
             let refines = nl > 0
-                && inner[..nl].eq_ignore_ascii_case(name)
+                && inner.get(..nl).is_some_and(|x| x.eq_ignore_ascii_case(name))
                 && !spec_has("ROWS")
                 && !spec_has("RANGE")
                 && (rest.is_empty()
@@ -72109,7 +72116,7 @@ fn subq_pred_value(
         let it = squash(&text[item_start..item_end]);
         it.strip_prefix(span.as_str()).is_some_and(|tail| {
             let t = tail.trim();
-            let t = if t.len() > 3 && t[..3].eq_ignore_ascii_case("AS ") { t[3..].trim() } else { t };
+            let t = if t.len() > 3 && t.get(..3).is_some_and(|x| x.eq_ignore_ascii_case("AS ")) { t[3..].trim() } else { t };
             !t.is_empty() && !t.contains(' ') && !t.contains(['(', ')', '+', '-', '*', '/', '|', '=', '<', '>'])
         })
     };
@@ -76368,7 +76375,7 @@ fn with_first_rows(sql: String) -> String {
     if has_limit_tail(t) {
         return sql;
     }
-    if t.len() >= 7 && t[..7].eq_ignore_ascii_case("SELECT ") {
+    if t.len() >= 7 && t.get(..7).is_some_and(|x| x.eq_ignore_ascii_case("SELECT ")) {
         format!("SELECT FIRST 1 {}", &t[7..])
     } else {
         sql
@@ -82297,7 +82304,7 @@ fn plan_query_inner_at_body(
                                 while e < tb.len() && tb[e].is_ascii_whitespace() {
                                     e += 1;
                                 }
-                                if t[e..].len() >= 3 && t[e..e + 3].eq_ignore_ascii_case("AS ") {
+                                if t[e..].len() >= 3 && t.get(e..e + 3).is_some_and(|x| x.eq_ignore_ascii_case("AS ")) {
                                     e += 3;
                                     while e < tb.len() && tb[e].is_ascii_whitespace() {
                                         e += 1;
@@ -97394,6 +97401,18 @@ fn conv_err(cs: u8, s: String) -> EvalErr {
 /// 21000): a scalar subquery that answers more than one row is an ERROR,
 /// not a first-row-wins.
 const GDS_SING_SELECT: i32 = 335544652;
+/// isc_stream_eof - "attempt to fetch past the last record in a record
+/// stream", a singleton SELECT that has no row
+const GDS_STREAM_EOF: i32 = 335544374;
+
+/// A SELECT that may be run for its one row: not one that locks what it
+/// reads, whose locks are taken where a cursor opens.
+fn singleton_select(sql: &str) -> bool {
+    let up = mask_literals(&entry_strip_comments(sql).to_ascii_uppercase());
+    let mut words = up.split_ascii_whitespace();
+    matches!(words.next(), Some(w) if w.starts_with("SELECT") || w == "WITH")
+        && !up.split_ascii_whitespace().zip(words).any(|(a, b)| a == "WITH" && b.starts_with("LOCK"))
+}
 /// `isc_eds_output_prm_mismatch` (JRD 608) - "Output parameters
 /// mismatch", what an EXECUTE STATEMENT's INTO list is measured against
 const GDS_EDS_OUTPUT_PRM_MISMATCH: i32 = 335544928;
@@ -129882,7 +129901,7 @@ fn corr_scan_text(
                         let arg = ["DISTINCT ", "ALL "]
                             .iter()
                             .find_map(|kw| {
-                                (arg.len() > kw.len() && arg[..kw.len()].eq_ignore_ascii_case(kw))
+                                (arg.len() > kw.len() && arg.get(..kw.len()).is_some_and(|x| x.eq_ignore_ascii_case(kw)))
                                     .then(|| arg[kw.len()..].trim())
                             })
                             .unwrap_or(arg);
@@ -131472,7 +131491,7 @@ fn corr_inject_first(text: &str, n: usize) -> String {
             i += 1;
         }
     }
-    if t.len() > 7 && t[..6].eq_ignore_ascii_case("SELECT") && t.as_bytes()[6].is_ascii_whitespace() {
+    if t.len() > 7 && t.get(..6).is_some_and(|x| x.eq_ignore_ascii_case("SELECT")) && t.as_bytes()[6].is_ascii_whitespace() {
         let rest = t[6..].trim_start();
         let word: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
         if !word.eq_ignore_ascii_case("FIRST") {
@@ -135584,7 +135603,7 @@ fn parse_list_within_group(tail: &str) -> Option<Vec<(RawExpr, bool, bool)>> {
         let t = s.trim_start();
         let lead = s.len() - t.len();
         (t.len() >= kw.len()
-            && t[..kw.len()].eq_ignore_ascii_case(kw)
+            && t.get(..kw.len()).is_some_and(|x| x.eq_ignore_ascii_case(kw))
             && t[kw.len()..].chars().next().is_none_or(|c| c.is_whitespace() || c == '('))
         .then_some(lead + kw.len())
     };
@@ -135662,7 +135681,7 @@ fn parse_percentile_item(func: AggFn, t: &str, open: usize) -> Option<(AggFn, Ag
     fn strip_word<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
         let s = s.trim_start();
         if s.len() >= kw.len()
-            && s[..kw.len()].eq_ignore_ascii_case(kw)
+            && s.get(..kw.len()).is_some_and(|x| x.eq_ignore_ascii_case(kw))
             && s[kw.len()..]
                 .chars()
                 .next()
@@ -143396,7 +143415,7 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
         let cond_txt = head_orig[cond_from..].trim();
         let cond = if cond_txt.is_empty() {
             None
-        } else if cond_txt.len() > 4 && cond_txt[..4].eq_ignore_ascii_case("AND ") {
+        } else if cond_txt.len() > 4 && cond_txt.get(..4).is_some_and(|x| x.eq_ignore_ascii_case("AND ")) {
             Some(cond_txt[4..].trim().to_string())
         } else {
             return None;
@@ -145104,7 +145123,7 @@ fn retype_bare_casts(sql: &str, name: &str) -> String {
         }
         let starts_word = (c.is_ascii_alphabetic() || c == b'_')
             && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$'));
-        if starts_word && sql[i..].len() >= 2 && sql[i..i + 2].eq_ignore_ascii_case("AS") && word_at(i) == Some(i + 2) {
+        if starts_word && sql[i..].len() >= 2 && sql.get(i..i + 2).is_some_and(|x| x.eq_ignore_ascii_case("AS")) && word_at(i) == Some(i + 2) {
             // AS <ws> CHAR|VARCHAR|CHARACTER [VARYING] <ws> ( digits ) ...
             let mut j = i + 2;
             let ws = |j: &mut usize| {
@@ -145122,7 +145141,7 @@ fn retype_bare_casts(sql: &str, name: &str) -> String {
                         let mut k = j;
                         ws(&mut k);
                         if let Some(e2) = word_at(k) {
-                            if sql[k..e2].eq_ignore_ascii_case("VARYING") {
+                            if sql.get(k..e2).is_some_and(|x| x.eq_ignore_ascii_case("VARYING")) {
                                 j = e2;
                             }
                         }
@@ -152200,7 +152219,13 @@ fn exe_select_route(
             Err(_) => true,
             Ok(decoded) => decoded.relations.iter().any(|n| {
                 fire_crab_ods::catalog::resolve_relation(&image, ps, n.trim_end()).is_none_or(|id| {
-                    fire_crab_ods::format::relation_formats(&image, ps, id).iter().any(|(_, descs)| {
+                    // (a system relation keeps no formats in the file:
+                    // RDB$EXCEPTIONS' messages are NONE)
+                    let mut formats = fire_crab_ods::format::relation_formats(&image, ps, id);
+                    if formats.is_empty() {
+                        formats = fire_crab_ods::system_relation_formats(&image, ps, n.trim_end()).unwrap_or_default();
+                    }
+                    formats.iter().any(|(_, descs)| {
                         descs.iter().any(|d| {
                             matches!(col_kind(d), Some(ColKind::Text))
                                 && d.sub_type >= 0
@@ -167048,6 +167073,50 @@ fn after_auth(
                             }
                         }
                     }
+                } else if singleton_select(&stmt_sql) && exec2_args.len() == stmt_params.len() {
+                    // A SELECT EXECUTED FOR ITS ONE ROW, with no cursor
+                    // (`isc_dsql_execute2` with an output message; gbak
+                    // asks its plugin questions so): no row and a second
+                    // one are errors (DsqlDmlRequest::doExecute)
+                    let ctx = SessionCtx { user, attach_id };
+                    let cols = output_cols_of(&plan);
+                    let ran = if fn_calls.is_empty() {
+                        match database.as_ref() {
+                            Some(d) => branch_rows_res(&plan, d, &exec2_args),
+                            None => Err(EvalErr::Unsupported),
+                        }
+                    } else {
+                        let (plan, calls) = (plan.clone(), fn_calls.clone());
+                        insert_source_rows(&mut database, &plan, &calls, &exec2_args, &ctx)
+                    };
+                    let row = ran.and_then(|rows| match <[Vec<Value>; 1]>::try_from(rows) {
+                        Ok([mut row]) => {
+                            if let Some(out) = out_fmt.as_ref() {
+                                enforce_out_capacity(&cols, &mut row, out)?;
+                            }
+                            Ok(row)
+                        }
+                        Err(rows) if rows.is_empty() => Err(EvalErr::Bare(GDS_STREAM_EOF, Vec::new())),
+                        Err(_) => Err(EvalErr::Bare(GDS_SING_SELECT, Vec::new())),
+                    });
+                    last_dml = (0, 0, 0);
+                    match row {
+                        Ok(values) => {
+                            let mut w = W::default();
+                            inline_singleton_blobs(&mut w, database.as_ref(), &values, inline_sizes.get(&cur_stmt).copied());
+                            w.int(OP_SQL_RESPONSE).int(1);
+                            // the columns read the projected row by position
+                            let cols: Vec<ProjCol> = cols
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| ProjCol { field_id: i, expr: None, ..c.clone() })
+                                .collect();
+                            encode_row_body(&mut w, &cols, &values, out_fmt.as_ref()).ok();
+                            w.int(OP_RESPONSE).int(TX_HANDLE).int(0).int(0).int(0).int(0);
+                            w.send(&mut s, &mut enc)?;
+                        }
+                        Err(e) => respond_eval_error(&mut s, &mut enc, &e)?,
+                    }
                 } else {
                     if std::env::var("FC_SRV_TRACE").is_ok() {
                         eprintln!("[srv] op_execute2 (singleton) - answering a SQL error");
@@ -167307,7 +167376,7 @@ impl<'a> BlrCur<'a> {
     }
     fn name(&mut self) -> Option<String> {
         let n = self.u8()? as usize;
-        let s: String = self.b.get(self.i..self.i + n)?.iter().map(|&c| c as char).collect();
+        let s = request_text(self.b.get(self.i..self.i + n)?);
         self.i += n;
         Some(s)
     }
@@ -168006,8 +168075,7 @@ fn parse_blr_val(c: &mut BlrCur) -> Option<BVal> {
             }
             14 => {
                 let n = c.u16()? as usize;
-                let s: String =
-                    c.b.get(c.i..c.i + n)?.iter().map(|&x| x as char).collect();
+                let s = request_text(c.b.get(c.i..c.i + n)?);
                 c.i += n;
                 BVal::LitStr(s)
             }
@@ -168467,6 +168535,8 @@ fn write_stored_row(
     if let Some((_, name_col, object_type)) = SECURED_OBJECT_ROWS.iter().find(|(r, _, _)| *r == relation) {
         if columns.iter().any(|c| c.name == "RDB$SECURITY_CLASS")
             && !vals.iter().any(|(n, _)| n == "RDB$SECURITY_CLASS")
+            // (what a package holds is guarded by the package's class)
+            && !vals.iter().any(|(n, v)| n == "RDB$PACKAGE_NAME" && !matches!(v, Value::Null))
         {
             if let Some(Value::Text(obj)) = vals.iter().find(|(n, _)| n == *name_col).map(|(_, v)| v) {
                 generated_class = Some((obj.trim_end().to_string(), *object_type));
@@ -168716,7 +168786,11 @@ fn write_stored_row(
     db.adopt_tx(tx);
     db.refresh_reader_view();
     if relation == "RDB$COLLATIONS" {
-        arm_collations(database.as_ref());
+        // (off the pages: the memo is the committed catalog's, and an index
+        // over this collation may come with no statement in between)
+        if let Some(db) = database.as_ref() {
+            arm_collation_list(&fire_crab_ods::ddl::user_collations(&db.bytes(), db.page_size));
+        }
     }
     Ok(())
 }
@@ -168757,6 +168831,7 @@ const METADATA_IDS: &[(&str, &str, &str)] = &[
     ("RDB$EXCEPTIONS", "RDB$EXCEPTION_NUMBER", "RDB$EXCEPTIONS"),
     ("RDB$PROCEDURES", "RDB$PROCEDURE_ID", "RDB$PROCEDURES"),
     ("RDB$FUNCTIONS", "RDB$FUNCTION_ID", "RDB$FUNCTIONS"),
+    ("RDB$PACKAGES", "RDB$PACKAGE_ID", "RDB$PACKAGES"),
 ];
 
 /// The object rows VIO_store gives a security class to when the client

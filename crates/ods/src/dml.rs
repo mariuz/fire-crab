@@ -46,7 +46,7 @@ use crate::data::{flags, DataPage, DPG_RPT_OFFSET, RHDF_DATA_OFFSET, RHD_DATA_OF
 use crate::format::data_pages_per_pp;
 use crate::pages::{PageHeader, PageType};
 use crate::pip::{PipPage, PIP_BITS_OFFSET};
-use crate::pointer::relation_data_pages;
+use crate::pointer::{relation_data_pages, PointerPage};
 use crate::tip::{TipPage, TIP_TRANSACTIONS_OFFSET};
 use crate::{u16_at, u32_at, u64_at};
 
@@ -87,9 +87,9 @@ fn put_u64(buf: &mut [u8], at: usize, v: u64) {
 /// via `tip_next`; the head is the one no other TIP points to (the same
 /// walk `TipChain` does, done index-wise so a caller can mutate).
 fn tip_chain_pages(file: &crate::Image) -> Result<Vec<u32>, String> {
-    let tips: Vec<(u32, u32)> = file
-        .pages()
-        .filter(|p| p[0] == PageType::TransactionInventory as u8)
+    let tips: Vec<(u32, u32)> = crate::memo::pages_of_kind(file, crate::memo::KIND_TIP)
+        .into_iter()
+        .filter_map(|n| file.page(n))
         .filter_map(|p| TipPage::decode(p).map(|t| (t.pag.page_no, t.next)))
         .collect();
     if tips.is_empty() {
@@ -369,8 +369,98 @@ struct Spot {
 /// Free space on a data page is the gap between the directory's end and
 /// the lowest used record offset - records grow down from the page end,
 /// entries grow up (dpm.epp's layout).
+///
+/// THE PAGES THAT HAD NO ROOM ARE NOT ASKED AGAIN. Where the last search
+/// ended is kept per relation and length (in steps of 64 bytes), and the
+/// next such one starts there: a restore's blobs otherwise read every page of the
+/// table for each of them (a 1.9 GB file, 330 s where the engine takes
+/// 20). Room made since by deletes is seen by the whole search every
+/// [SPACE_HINT_USES]th time.
 fn find_space(file: &crate::Image, page_size: usize, rel: u16, rec_len: usize) -> Option<Spot> {
-    find_space_after(file, page_size, rel, rec_len, 0)
+    let key = (rel, file.private_writes, rec_len / 64);
+    let hint = SPACE_HINTS.with(|h| h.borrow().get(&key).copied());
+    let mut at = None;
+    if let Some(h) = hint {
+        // (another file's, or one before a rollback, may name a slot this
+        // page does not have: the page a table grows by would come before it)
+        let ours = file
+            .page(h.pointer)
+            .and_then(PointerPage::decode)
+            .is_some_and(|p| p.relation == rel && h.slot < p.count as usize);
+        if ours && h.uses < SPACE_HINT_USES && file.writable(h.pointer) && allocated(file, page_size, h.pointer) {
+            at = Some(h);
+        }
+    }
+    let pointers: Vec<u32> = match at {
+        // (its pointer page and those chained after it)
+        Some(h) => {
+            let mut v = vec![h.pointer];
+            while let Some(next) = v.last().and_then(|n| file.page(*n)).and_then(PointerPage::decode).map(|p| p.next) {
+                if next == 0 || v.contains(&next) {
+                    break;
+                }
+                v.push(next);
+            }
+            v
+        }
+        None => crate::pointer::relation_pointer_pages(file, rel).into_iter().filter(|n| file.writable(*n)).collect(),
+    };
+    let from = at.map_or(0, |h| h.slot);
+    let mut last = None;
+    for (n, no) in pointers.iter().enumerate() {
+        let Some(pp) = file.page(*no).and_then(PointerPage::decode).filter(|p| p.relation == rel) else { continue };
+        for slot in if n == 0 { from } else { 0 }..pp.count as usize {
+            last = Some((*no, slot));
+            let Some(page_no) = pp.data_page(slot).filter(|p| *p != 0 && file.writable(*p)) else { continue };
+            let room = crate::page_at(file, page_size, page_no)
+                .and_then(DataPage::decode)
+                .and_then(|d| d.room_for(rec_len));
+            if let Some((line, append, offset)) = room {
+                keep_space_hint(key, *no, slot, at);
+                return Some(Spot { page_no, slot: line, append, offset });
+            }
+        }
+    }
+    // the next search begins at the last page there is, or after it
+    if let Some((no, slot)) = last {
+        keep_space_hint(key, no, slot, at);
+    }
+    None
+}
+
+/// Where the last [find_space] of a relation ended.
+#[derive(Clone, Copy)]
+struct SpaceHint {
+    /// the pointer page and the slot of it the search reached: no data
+    /// page before had room
+    pointer: u32,
+    slot: usize,
+    uses: u32,
+}
+
+const SPACE_HINT_USES: u32 = 1000;
+
+thread_local! {
+    static SPACE_HINTS: std::cell::RefCell<std::collections::HashMap<(u16, bool, usize), SpaceHint>> = Default::default();
+    /// a relation's last pointer page, as [extend_relation] left it
+    static LAST_POINTER: std::cell::RefCell<std::collections::HashMap<(u16, bool), u32>> = Default::default();
+}
+
+fn keep_space_hint(key: (u16, bool, usize), pointer: u32, slot: usize, from: Option<SpaceHint>) {
+    let uses = from.map_or(0, |h| h.uses + 1);
+    SPACE_HINTS.with(|h| h.borrow_mut().insert(key, SpaceHint { pointer, slot, uses }));
+}
+
+/// Is the page allocated, by its inventory page?
+fn allocated(file: &crate::Image, page_size: usize, page_no: u32) -> bool {
+    if page_no >= crate::PRIVATE_PAGE {
+        return true;
+    }
+    let per_pip = PipPage::pages_per_pip(page_size);
+    crate::page_at(file, page_size, pip_page_no(page_size, page_no as usize / per_pip))
+        .and_then(PipPage::decode)
+        .and_then(|p| p.is_free(page_no as usize % per_pip))
+        == Some(false)
 }
 
 /// Lay `rec` down at a found spot and point the directory at it. The
@@ -504,19 +594,29 @@ fn clear_fill_bits(file: &mut crate::Image, page_size: usize, page_no: u32, mask
         20,
     ); // dpg_relation @20
     let capacity = data_pages_per_pp(page_size) as usize;
-    let pps: Vec<usize> = file
-        .numbered_pages()
-        .filter(|(_, p)| p[0] == PageType::Pointer as u8 && u16_at(p, 26) == rel)
-        .map(|(i, _)| i)
-        .collect();
+    // the pointer page last used for the relation, if it is this page's:
+    // the data page says which slot of which it is (dpg_sequence)
+    let sequence = crate::page_at(file, page_size, page_no).map_or(0, |p| u32_at(p, 16)) as usize;
+    let key = (rel, page_no >= crate::PRIVATE_PAGE);
+    let known = LAST_POINTER.with(|l| l.borrow().get(&key).copied()).filter(|no| {
+        file.page(*no).and_then(PointerPage::decode).is_some_and(|p| {
+            p.relation == rel
+                && p.sequence as usize == sequence / capacity
+                && p.data_page(sequence % capacity) == Some(page_no)
+        }) && allocated(file, page_size, *no)
+    });
+    let pps = match known {
+        Some(no) => vec![no],
+        None => crate::pointer::relation_pointer_pages(file, rel),
+    };
     for pp in pps {
         // (looked at first, and made this image's own only to change it)
-        let page = crate::page_at(file, page_size, pp as u32)
+        let page = crate::page_at(file, page_size, pp)
             .expect("clear_fill_bits: pointer page out of range");
         let Some(slot) = (0..capacity).find(|s| u32_at(page, 32 + s * 4) == page_no) else { continue };
         let at = 32 + capacity * 4 + slot;
         if page[at] & mask != 0 {
-            crate::page_mut(file, page_size, pp as u32)
+            crate::page_mut(file, page_size, pp)
                 .expect("clear_fill_bits: pointer page out of range")[at] &= !mask;
         }
         return;
@@ -636,6 +736,13 @@ pub fn allocate_page(file: &mut crate::Image, page_size: usize) -> Result<u32, S
             let pip = PipPage::decode(pip_bytes)
                 .ok_or_else(|| format!("page {} is not a PIP", pip_no))?;
             let start = (pip.min as usize).min(per_pip);
+            // (a full one is passed without a look at each of its bits)
+            let spent = pip_bytes.get(PIP_BITS_OFFSET..).is_some_and(|b| {
+                let words = b.chunks_exact(32);
+                words.remainder().iter().all(|b| *b == 0) && words.into_iter().all(|w| w.iter().fold(0, |a, b| a | b) == 0)
+            });
+            let per_pip = if spent { 0 } else { per_pip };
+            let start = start.min(per_pip);
             (start..per_pip)
                 .chain(0..start) // the hint is only a hint
                 .find(|&i| {
@@ -643,6 +750,7 @@ pub fn allocate_page(file: &mut crate::Image, page_size: usize) -> Result<u32, S
                         .get(PIP_BITS_OFFSET + i / 8)
                         .is_some_and(|b| b & (1 << (i % 8)) != 0)
                 })
+
         };
         let Some(bit) = found else {
             // this PIP is spent; the engine's pipHighWater moves on
@@ -724,15 +832,26 @@ fn extend_relation(file: &mut crate::Image, page_size: usize, rel: u16) -> Resul
 
     // the relation's last pointer page (highest ppg_sequence)
     let mut last: Option<(u32, u32)> = None; // (page number, sequence)
-    for (i, p) in file.numbered_pages() {
-        if p[0] == PageType::Pointer as u8
-            && PageHeader::decode(p).is_some()
-            && u16_at(p, 26) == rel
-            && file.writable(i as u32)
-        {
-            let seq = u32_at(p, 16);
-            if last.map_or(true, |(_, s)| seq > s) {
-                last = Some((i as u32, seq));
+    // the one the last extension left, if it is still that: the walk
+    // below reads the whole file for every page a table grows by
+    let key = (rel, file.private_writes);
+    if let Some(no) = LAST_POINTER.with(|l| l.borrow().get(&key).copied()) {
+        let ends = file
+            .page(no)
+            .and_then(PointerPage::decode)
+            .is_some_and(|p| p.relation == rel && p.next == 0 && p.pag.flags & 1 != 0);
+        if ends && file.writable(no) && allocated(file, page_size, no) {
+            last = file.page(no).map(|p| (no, u32_at(p, 16)));
+        }
+    }
+    if last.is_none() {
+        for no in crate::memo::pages_of_kind(file, crate::memo::KIND_POINTER) {
+            let Some(p) = file.page(no).filter(|p| PageHeader::decode(p).is_some()) else { continue };
+            if u16_at(p, 26) == rel && file.writable(no) {
+                let seq = u32_at(p, 16);
+                if last.map_or(true, |(_, s)| seq > s) {
+                    last = Some((no, seq));
+                }
             }
         }
     }
@@ -756,7 +875,11 @@ fn extend_relation(file: &mut crate::Image, page_size: usize, rel: u16) -> Resul
         (count, hole)
     };
     let slot = match hole {
-        Some(s) => s,
+        Some(s) => {
+            // (the new page may come before where the last search ended)
+            SPACE_HINTS.with(|h| h.borrow_mut().retain(|(r, p, _), _| (*r, *p) != key));
+            s
+        }
         None => {
             let room = if pp_seq > 0 { count < capacity } else { count < capacity - 1 };
             if room {
@@ -799,6 +922,7 @@ fn extend_relation(file: &mut crate::Image, page_size: usize, rel: u16) -> Resul
             }
         }
     };
+    LAST_POINTER.with(|l| l.borrow_mut().insert(key, pp));
     let sequence = pp_seq * capacity as u32 + slot as u32;
 
     let page_no = allocate_page(file, page_size)?;

@@ -115,6 +115,7 @@ pub mod sqz;
 pub mod sortrec;
 pub mod keywords;
 pub mod config;
+mod table;
 pub mod sysfmt;
 pub mod tip;
 pub mod tra;
@@ -148,7 +149,7 @@ pub use tra::{visible_rows, Snapshot, TipChain};
 pub const PRIVATE_PAGE: u32 = 1 << 30;
 
 /// A database image addressed by PAGE rather than by absolute byte
-/// offset. The pages live in a `Vec<Arc<[u8]>>`, so a reader shares them
+/// offset. The pages live in a table of `Arc<[u8]>` ([table]), so a reader shares them
 /// by cloning `Arc`s and a writer copies only the one page it touches
 /// (copy-on-write in [`Image::page_mut`]). That is what lets the buffer
 /// pool publish - and a write make its work copy - in O(pages) rather
@@ -158,7 +159,7 @@ pub const PRIVATE_PAGE: u32 = 1 << 30;
 /// through the readers.
 #[derive(Clone)]
 pub struct Image {
-    pages: Vec<std::sync::Arc<[u8]>>,
+    pages: table::PageTable,
     /// THE ATTACHMENT'S OWN PAGES, numbered from [PRIVATE_PAGE]: what its
     /// LOCAL TEMPORARY tables are made of. The file never holds them and
     /// no other attachment sees them, so everything that speaks of the
@@ -384,7 +385,7 @@ impl Image {
     /// own short page so `to_bytes` round-trips it.
     pub fn from_bytes(bytes: &[u8], page_size: usize) -> Image {
         let pages = if page_size == 0 {
-            Vec::new()
+            table::PageTable::default()
         } else {
             bytes.chunks(page_size).map(std::sync::Arc::from).collect()
         };
@@ -405,7 +406,7 @@ impl Image {
     pub fn to_bytes(&self) -> Vec<u8> {
         memo::touch_all();
         let mut out = Vec::with_capacity(self.byte_len());
-        for p in &self.pages {
+        for p in self.pages.iter() {
             out.extend_from_slice(p);
         }
         out
@@ -425,7 +426,7 @@ impl Image {
     /// The image's length in bytes - what `file.len()` used to answer.
     #[inline]
     pub fn byte_len(&self) -> usize {
-        self.pages.iter().map(|p| p.len()).sum()
+        self.pages.byte_len()
     }
 
     /// The bytes of page `page`, `None` when there is no such page.
@@ -498,13 +499,22 @@ impl Image {
         self.numbered_pages().find(|(_, p)| want(p)).map(|(n, _)| n)
     }
 
+    /// The number of a relation's index root page - what [Image::find_page]
+    /// finds, without reading the file.
+    pub(crate) fn root_page(&self, rel: u16) -> Option<usize> {
+        memo::pages_of_kind(self, memo::KIND_ROOT)
+            .into_iter()
+            .find(|n| self.page(*n).is_some_and(|p| u16_at(p, 16) == rel))
+            .map(|n| n as usize)
+    }
+
     #[inline]
     pub(crate) fn stamp(&self) -> u64 {
         self.stamp
     }
 
     #[inline]
-    pub(crate) fn page_arcs(&self) -> &[std::sync::Arc<[u8]>] {
+    pub(crate) fn page_table(&self) -> &table::PageTable {
         &self.pages
     }
 
@@ -558,14 +568,7 @@ impl Image {
     /// side and not the other counts as changed.
     pub fn changed_pages(&self, base: &Image) -> Vec<u32> {
         memo::touch_all();
-        let n = self.pages.len().max(base.pages.len());
-        (0..n)
-            .filter(|&i| match (self.pages.get(i), base.pages.get(i)) {
-                (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
-                (a, b) => a.is_some() != b.is_some(),
-            })
-            .map(|i| i as u32)
-            .collect()
+        self.pages.differing(&base.pages)
     }
 }
 

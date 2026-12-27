@@ -2272,7 +2272,7 @@ fn plan_chain(
     let order_simple = order_s.is_none_or(|o| {
         // the caller hands the clause from `ORDER`'s end: `BY ...`
         let o = o.trim_start();
-        let o = if o.len() > 3 && o[..3].eq_ignore_ascii_case("BY ") { &o[3..] } else { o };
+        let o = if o.len() > 3 && o.get(..3).is_some_and(|x| x.eq_ignore_ascii_case("BY ")) { &o[3..] } else { o };
         o.split(',').all(|item| {
             let mut w = item.split_whitespace();
             let (Some(col), dir) = (w.next(), w.next()) else { return false };
@@ -2420,7 +2420,7 @@ fn plan_chain(
             let mut nav: Vec<Option<IndexInfo>> = vec![None; tables.len()];
             if let Some(o) = order_s {
                 let o = o.trim_start();
-                let o = if o.len() > 3 && o[..3].eq_ignore_ascii_case("BY ") { &o[3..] } else { o };
+                let o = if o.len() > 3 && o.get(..3).is_some_and(|x| x.eq_ignore_ascii_case("BY ")) { &o[3..] } else { o };
                 // each sort key: the columns equal to it (its class, or
                 // itself) and whether it is descending
                 let mut keys: Vec<(Vec<(usize, String)>, bool)> = Vec::new();

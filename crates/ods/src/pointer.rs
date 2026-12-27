@@ -70,6 +70,22 @@ pub fn relation_has_pointer_page(file: &crate::Image, relation: u16) -> bool {
         .any(|p| p.relation == relation)
 }
 
+/// The relation's pointer pages, in sequence.
+pub(crate) fn relation_pointer_pages(file: &crate::Image, relation: u16) -> Vec<u32> {
+    let mut pps: Vec<(u32, u32)> = crate::memo::pages_of_kind(file, crate::memo::KIND_POINTER)
+        .into_iter()
+        .filter_map(|n| Some((n, PointerPage::decode(file.page(n)?)?)))
+        .filter(|(_, pp)| pp.relation == relation)
+        .map(|(n, pp)| (pp.sequence, n))
+        .collect();
+    if pps.is_empty() {
+        // its pointer page may be what the file lost
+        crate::note_past_end();
+    }
+    pps.sort_unstable();
+    pps.into_iter().map(|(_, n)| n).collect()
+}
+
 /// Walk every pointer page of `relation` in a whole-file image
 /// (scanning for owners rather than reading RDB$PAGES - catalog-free,
 /// which is what a low-level tool wants), yielding data page numbers

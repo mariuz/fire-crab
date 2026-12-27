@@ -3495,7 +3495,7 @@ pub fn alter_table_drop_column(
     }
     if !stale.is_empty() {
         let irt_page = file
-            .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
+            .root_page(rel)
             .ok_or("relation has no index root page")? as u32;
         let name_f = sys_fid(file, page_size, "RDB$INDICES", "RDB$INDEX_NAME")?;
         for slot in stale {
@@ -8381,7 +8381,7 @@ pub fn build_inactive_index(
     let slot = allocate_index_slot(file, page_size, rel, &segs, iflags)?;
     if old != 0 && old - 1 != slot && iflags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) != 0 {
         let irt_page = file
-            .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
+            .root_page(rel)
             .ok_or("relation has no index root page")? as u32;
         file.ddl_deferred.push(crate::DdlDeferred::RemoveIndexTree { irt_page, rel, slot: old - 1 });
     }
@@ -8515,7 +8515,7 @@ fn mark_index_slot_dropped(
     slot: usize,
 ) -> Result<(), String> {
     let irt_page = file
-        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .root_page(rel)
         .ok_or("relation has no index root page")? as u32;
     let page = crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?;
     let at = 24 + slot * 24;
@@ -9150,7 +9150,7 @@ fn deferred_drop_index(
     })?;
     // the index-root slot: irt_drop, flags cleared, root page kept
     let irt_page = file
-        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .root_page(rel)
         .ok_or("relation has no index root page")? as u32;
     let slot = index_id.saturating_sub(1);
     if file.ddl_tx.is_some() {
@@ -10675,7 +10675,7 @@ pub(crate) fn allocate_index_slot(
         }
     }
     let irt_page = file
-        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .root_page(rel)
         .ok_or("relation has no index root page")? as u32;
     // find a free slot and the lowest descriptor offset, page-local on
     // the irt page; the borrow drops before allocate_page takes the file
@@ -12492,7 +12492,7 @@ fn write_index_statistics(
     segment_rows: bool,
 ) -> Result<(), String> {
     let irt_page = file
-        .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
+        .root_page(rel)
         .ok_or("relation has no index root page")? as u32;
     {
         let page = crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?;
@@ -13833,6 +13833,9 @@ pub fn grant_privileges_deferred(
         9 => usage(file, "RDB$FIELDS", "RDB$FIELD_NAME", "G"),
         11 => usage(file, "RDB$CHARACTER_SETS", "RDB$CHARACTER_SET_NAME", "G"),
         17 => usage(file, "RDB$COLLATIONS", "RDB$COLLATION_NAME", "G"),
+        // obj_sql_role: a role stored without a class was given the name of
+        // one, whose row is written here
+        13 if role_owner_class(file, page_size, name).is_some() => recompute_role_acl(file, page_size, name),
         _ => Ok(()),
     }
 }
@@ -15279,7 +15282,7 @@ fn recompute_role_acl(file: &mut crate::Image, page_size: usize, role: &str) -> 
     for user in &admins {
         acl.push((Some(user.clone()), SCL_DROP));
     }
-    write_class_acl(file, page_size, &class, &acl_serialize(&acl))
+    upsert_class_acl(file, page_size, &class, &acl_serialize(&acl))
 }
 
 /// `REVOKE ALL ON ALL FROM <grantees>`: every `RDB$USER_PRIVILEGES` row

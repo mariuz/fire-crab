@@ -206,6 +206,16 @@ tests that met one:
 - [ ] `core_6489_test.py` was listed as a death by CI's v0.2.0 run and does not die on the development box;
       `core_5658_test.py` died in an earlier run and not in that one. An UPDATE / DELETE over wide rows is 7 KB a row (144 MB for
       20,000 `VARCHAR(32000)` rows). `gh_8665` adds 320 MB that stays.
+- [ ] QUOTED NAMES AND NAMES OUTSIDE ASCII (found 2026-12-27; first thing for 0.5.80). A quoted lower-case
+      name is stored in UPPER case (`CREATE SEQUENCE "low"` makes LOW) for a sequence, an exception, a
+      domain, a role, a procedure, a function, a trigger and a package - tables, columns, views, indexes,
+      constraints and collations keep theirs. Quoted function calls (`"f"()`, `"pkg"."f"()`) refuse. A
+      column named outside ASCII under a domain's CHECK refuses its INSERTs; a procedure with such
+      parameters does not run; DDL over an attachment with no character set stores such names garbled
+      (queries and DML are right since 0.5.79)
+- [ ] A procedure with a variable of an explicit collation is stored (gbak stores its BLR) but refuses to run
+- [ ] `gbak -b host:db`: the metadata is read since 0.5.79's fixes; the first table's rows are asked for by
+      `blr_rid` / `blr_fid` over a user table, which the request runner does not take. Before that
 - [ ] `gbak -b host:db` (gbak's own requests, not `-se`) fails at its first one: `gds_$compile_request failed`
       (measured 2026-12-19, v0.4.0 the same); `-se host:service_mgr` works.
 - [ ] THE SOURCE MAP (2026-12-19, `qa/serve-real-debuginfo.sh`), what is left: the entry the engine adds for a

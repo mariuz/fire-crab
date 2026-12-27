@@ -29,6 +29,7 @@ use crate::Image;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use crate::table::PageTable;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -152,8 +153,8 @@ pub(crate) fn next_stamp() -> u64 {
 struct KindIndex {
     stamp: u64,
     page_size: usize,
-    held: Vec<Arc<[u8]>>,
-    held_private: Vec<Arc<[u8]>>,
+    held: Option<PageTable>,
+    held_private: Option<PageTable>,
     /// page numbers, ascending - the order the whole-file scan gave
     sets: [Vec<u32>; NKINDS],
     /// changes whenever a set's membership does; never reused
@@ -174,7 +175,7 @@ const KIND_BYTE: [u8; NKINDS] = [
 
 thread_local! {
     static KINDS: RefCell<KindIndex> = const { RefCell::new(KindIndex {
-        stamp: 0, page_size: 0, held: Vec::new(), held_private: Vec::new(), sets: [Vec::new(), Vec::new(), Vec::new()], gens: [0, 0, 0],
+        stamp: 0, page_size: 0, held: None, held_private: None, sets: [Vec::new(), Vec::new(), Vec::new()], gens: [0, 0, 0],
     }) };
 }
 
@@ -186,32 +187,31 @@ fn kind_of(page: &[u8], page_size: usize) -> Option<usize> {
     KIND_BYTE.iter().position(|b| page.first() == Some(b))
 }
 
-/// Bring one run of pages, numbered from `first`, up to date.
+/// Bring one run of pages, numbered from `first`, up to date: what is not
+/// the page last seen under its number has its type byte read.
 fn sync_run(
-    held: &mut Vec<Arc<[u8]>>,
-    arcs: &[Arc<[u8]>],
+    held: &mut Option<PageTable>,
+    now: &PageTable,
     first: u32,
     same_size: bool,
     ps: usize,
     sets: &mut [Vec<u32>; NKINDS],
     changed: &mut [bool; NKINDS],
 ) {
-    // pages the image no longer has
-    if held.len() > arcs.len() {
-        let gone = first + arcs.len() as u32..first + held.len() as u32;
+    let was = held.take().filter(|_| same_size);
+    let none = PageTable::default();
+    if was.is_none() {
+        // nothing known of these numbers holds
         for k in 0..NKINDS {
             let before = sets[k].len();
-            sets[k].retain(|p| !gone.contains(p));
+            sets[k].retain(|p| (*p >= crate::PRIVATE_PAGE) != (first >= crate::PRIVATE_PAGE));
             changed[k] |= sets[k].len() != before;
         }
-        held.truncate(arcs.len());
     }
-    for (i, now) in arcs.iter().enumerate() {
-        if same_size && held.get(i).is_some_and(|was| Arc::ptr_eq(was, now)) {
-            continue;
-        }
-        let no = first + i as u32;
-        let kind = kind_of(now, ps);
+    for n in now.differing(was.as_ref().unwrap_or(&none)) {
+        let no = first + n;
+        // (a page the image no longer has is of no kind)
+        let kind = now.get(n as usize).and_then(|p| kind_of(p, ps));
         for k in 0..NKINDS {
             match (kind == Some(k), sets[k].binary_search(&no)) {
                 (true, Err(pos)) => {
@@ -225,12 +225,8 @@ fn sync_run(
                 _ => {}
             }
         }
-        if i < held.len() {
-            held[i] = now.clone();
-        } else {
-            held.push(now.clone());
-        }
     }
+    *held = Some(now.clone());
 }
 
 fn sync_kinds(ix: &mut KindIndex, file: &Image) {
@@ -241,8 +237,9 @@ fn sync_kinds(ix: &mut KindIndex, file: &Image) {
     let same_size = ix.page_size == ps;
     let mut changed = [false; NKINDS];
     let KindIndex { held, held_private, sets, .. } = ix;
-    sync_run(held, file.page_arcs(), 0, same_size, ps, sets, &mut changed);
-    sync_run(held_private, file.private_arcs(), crate::PRIVATE_PAGE, same_size, ps, sets, &mut changed);
+    sync_run(held, file.page_table(), 0, same_size, ps, sets, &mut changed);
+    let private: PageTable = file.private_arcs().iter().cloned().collect();
+    sync_run(held_private, &private, crate::PRIVATE_PAGE, same_size, ps, sets, &mut changed);
     for k in 0..NKINDS {
         if changed[k] {
             ix.gens[k] = next_stamp();
