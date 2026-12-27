@@ -48,6 +48,15 @@ const BLR_ABORT: u8 = 128;
 const BLR_GDS_CODE: u8 = 0;
 const BLR_END: u8 = 255;
 
+thread_local! {
+    static LIT_CS: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// The character set a text literal's BLR names from here on; 0 is NONE.
+pub fn set_literal_charset(charset: u16) {
+    LIT_CS.with(|c| c.set(charset));
+}
+
 /// A compiled scalar-expression tree.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -152,7 +161,11 @@ impl Expr {
                 // bytes were probed
                 out.push(BLR_LITERAL);
                 out.push(15); // blr_text2
-                out.extend_from_slice(&0u16.to_le_bytes()); // charset NONE
+                // the attachment's set where the caller stamps one
+                // ([set_literal_charset]); its bytes here are UTF-8
+                let cs = LIT_CS.with(|c| c.get());
+                let cs = if t.is_ascii() || matches!(cs, 0 | 2..=4) { cs } else { 0 };
+                out.extend_from_slice(&cs.to_le_bytes());
                 out.extend_from_slice(&(t.len() as u16).to_le_bytes());
                 out.extend_from_slice(t.as_bytes());
             }

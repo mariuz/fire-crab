@@ -3428,23 +3428,6 @@ pub fn alter_table_drop_column(
     if stored_left == 0 {
         return Err("cannot drop: a table cannot have only computed fields".into());
     }
-    // a stored column some computed expression references cannot go -
-    // the engine counts dependencies and refuses (probed). An expression
-    // whose BLR this writer cannot read is assumed to reference anything.
-    if !is_computed(drop_fid) {
-        for (cname, deps) in computed_dependencies(file, page_size, &table) {
-            let depends = match deps {
-                None => true,
-                Some(names) => names.iter().any(|n| *n == col_up),
-            };
-            if depends {
-                return Err(format!(
-                    "cannot drop {}: computed column {} depends on it",
-                    col_name, cname
-                ));
-            }
-        }
-    }
     // ANY OTHER OBJECT THAT READS THE COLUMN - a trigger, a view, a
     // procedure: its RDB$DEPENDENCIES rows name the column, and the
     // engine counts the distinct dependents and refuses (dfw.epp
@@ -3464,13 +3447,18 @@ pub fn alter_table_drop_column(
             col_up, table, view
         ));
     }
-    // ...and so is a segment of an index no constraint owns (DYN 187)
-    if !column_in_constraint_index(file, page_size, &table, &col_up)? {
-        if let Some((index, _)) = indices_containing(file, page_size, &table, &col_up)?.into_iter().next() {
-            return Err(format!(
-                "column {col_up} from table {table} is referenced in index {index}"
-            ));
-        }
+    // THE COLUMN'S OWN CONSTRAINTS GO WITH IT (deleteLocalField, and the
+    // system trigger on RDB$RELATION_FIELDS; measured on 2182): a key or
+    // a CHECK over this column alone is dropped, one over another column
+    // too refuses the statement
+    for constraint in column_constraints(file, page_size, &table, &col_up)? {
+        alter_table_drop_constraint(file, page_size, &table, &constraint)?;
+    }
+    // ...a segment of an index no constraint owns refuses (DYN 187)
+    if let Some((index, _)) = indices_containing(file, page_size, &table, &col_up)?.into_iter().next() {
+        return Err(format!(
+            "column {col_up} from table {table} is referenced in index {index}"
+        ));
     }
     let dependents = column_dependents(file, page_size, &table, &col_up);
     if !dependents.is_empty() {
@@ -3480,6 +3468,23 @@ pub fn alter_table_drop_column(
             col_up,
             dependents.len()
         ));
+    }
+    // a stored column some computed expression references cannot go -
+    // the engine counts dependencies and refuses (probed). An expression
+    // whose BLR this writer cannot read is assumed to reference anything.
+    if !is_computed(drop_fid) {
+        for (cname, deps) in computed_dependencies(file, page_size, &table) {
+            let depends = match deps {
+                None => true,
+                Some(names) => names.iter().any(|n| *n == col_up),
+            };
+            if depends {
+                return Err(format!(
+                    "cannot drop {}: computed column {} depends on it",
+                    col_name, cname
+                ));
+            }
+        }
     }
     // an indexed/key column would leave a dangling index - reject it
     // ...while the tree of one already dropped goes now: no reader takes
@@ -3495,7 +3500,13 @@ pub fn alter_table_drop_column(
                 btw::index_segments(file, page_size, rel, e.id, e.key_count as usize)
                     .ok_or("unreadable index segments")?;
             if segs.iter().any(|(field, _)| *field as usize == drop_fid) {
-                if !e.is_dropping(tips.as_ref()) {
+                // (dropped by this very transaction - with the constraint it
+                // backed, above - its slot changes at commit)
+                let ours = file
+                    .ddl_deferred
+                    .iter()
+                    .any(|d| matches!(d, crate::DdlDeferred::DropIndexSlot { irt_page, slot } if *slot == e.id as usize && Some(*irt_page as u64) == file.root_page(rel).map(|p| p as u64)));
+                if !ours && !e.is_dropping(tips.as_ref()) {
                     return Err(format!("column {} is indexed; drop the index first", col_name));
                 }
                 stale.push(e.id as usize);
@@ -3527,7 +3538,6 @@ pub fn alter_table_drop_column(
     let rf_rel = rf_fid("RDB$RELATION_NAME").ok_or("no RDB$RELATION_NAME")?;
     let rf_name = rf_fid("RDB$FIELD_NAME").ok_or("no RDB$FIELD_NAME")?;
     let rf_src = rf_fid("RDB$FIELD_SOURCE").ok_or("no RDB$FIELD_SOURCE")?;
-    let rf_null = rf_fid("RDB$NULL_FLAG");
     let text = |v: Option<&Value>| match v {
         Some(Value::Text(t)) => Some(t.trim_end().to_string()),
         _ => None,
@@ -3536,20 +3546,27 @@ pub fn alter_table_drop_column(
         text(vals.get(rf_rel)).as_deref() == Some(table.as_str())
             && text(vals.get(rf_name)).as_deref() == Some(col_up.as_str())
     };
-    // read the domain + null flag before deleting the row
+    // an identity column's generator goes with it
+    if column_identity_generator(file, page_size, &table, &col_up).is_some() {
+        alter_column_drop_identity(file, page_size, &table, &col_up)?;
+    }
+    // ...and what was granted on the column alone
+    {
+        let on_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$RELATION_NAME")?;
+        let fld_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$FIELD_NAME")?;
+        let kind_f = sys_fid(file, page_size, "RDB$USER_PRIVILEGES", "RDB$OBJECT_TYPE")?;
+        let (t, c) = (table.clone(), col_up.clone());
+        delete_catalog_rows(file, page_size, "RDB$USER_PRIVILEGES", move |v| {
+            text_is(v.get(on_f), &t) && text_is(v.get(fld_f), &c) && int_eq(v.get(kind_f), 0)
+        })?;
+    }
+    // read the domain before deleting the row
     let mut domain: Option<String> = None;
-    let mut not_null = false;
     walk_rows(file, page_size, 5, rf_descs, |vals| {
         if matches_col(vals) {
             domain = text(vals.get(rf_src));
-            if let Some(nf) = rf_null {
-                not_null = matches!(vals.get(nf), Some(Value::Int(1)));
-            }
         }
     });
-    if not_null {
-        return Err(format!("column {} is NOT NULL; not supported", col_name));
-    }
 
     // the new format version: existing descriptors, the dropped field
     // replaced by a zero-length placeholder, the rest repacked. A
@@ -3673,6 +3690,84 @@ pub fn alter_table_drop_column(
 
     advance_oldest_transactions(file, page_size)?;
     Ok(())
+}
+
+/// The constraints of `table` that a DROP of `column` takes with it: those
+/// over that column alone, foreign keys first. Err is the engine's refusal
+/// of one that spans another column - a foreign key by its index's name
+/// (DYN 187), a key or a CHECK as isc_cnstrnt_fld_del.
+fn column_constraints(file: &crate::Image, page_size: usize, table: &str, column: &str) -> Result<Vec<String>, String> {
+    const REFUSED: &str = "Cannot delete column being used in an Integrity Constraint.";
+    let rows_of = |relation: &str, names: &[&str]| -> Result<Vec<Vec<Option<String>>>, String> {
+        let rel = crate::resolve_relation(file, page_size, relation).ok_or("no such system relation")?;
+        let formats = system_relation_formats(file, page_size, relation).ok_or("no format")?;
+        let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
+        let ids = names.iter().map(|n| sys_fid(file, page_size, relation, n)).collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        walk_rows(file, page_size, rel, descs, |v| {
+            out.push(
+                ids.iter()
+                    .map(|f| match v.get(*f) {
+                        Some(Value::Text(t)) => Some(t.trim_end().to_string()),
+                        Some(Value::Int(n)) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        });
+        Ok(out)
+    };
+    let mut mine: Vec<(String, String, Option<String>)> = rows_of(
+        "RDB$RELATION_CONSTRAINTS",
+        &["RDB$RELATION_NAME", "RDB$CONSTRAINT_NAME", "RDB$CONSTRAINT_TYPE", "RDB$INDEX_NAME"],
+    )?
+    .into_iter()
+    .filter(|r| r[0].as_deref() == Some(table))
+    .filter_map(|r| Some((r[1].clone()?, r[2].clone()?, r[3].clone())))
+    .collect();
+    mine.sort_by_key(|(_, kind, _)| match kind.as_str() {
+        "FOREIGN KEY" => 0,
+        "CHECK" => 2,
+        "NOT NULL" => 3,
+        _ => 1,
+    });
+    // (a CHECK's columns are what its triggers depend on)
+    let mut reads: Option<Vec<(String, String)>> = None;
+    let mut out = Vec::new();
+    for (name, kind, index) in mine {
+        let over: Vec<String> = match (kind.as_str(), &index) {
+            ("NOT NULL", _) => check_constraint_column(file, page_size, &name).into_iter().collect(),
+            ("CHECK", _) => {
+                if reads.is_none() {
+                    reads = Some(
+                        rows_of(
+                            "RDB$DEPENDENCIES",
+                            &["RDB$DEPENDENT_NAME", "RDB$DEPENDENT_TYPE", "RDB$DEPENDED_ON_NAME", "RDB$DEPENDED_ON_TYPE", "RDB$FIELD_NAME"],
+                        )?
+                        .into_iter()
+                        .filter(|r| r[1].as_deref() == Some("2") && r[2].as_deref() == Some(table) && r[3].as_deref() == Some("0"))
+                        .filter_map(|r| Some((r[0].clone()?, r[4].clone()?)))
+                        .collect(),
+                    );
+                }
+                let triggers = check_constraint_trigger_names(file, page_size, &name);
+                reads.iter().flatten().filter(|(t, _)| triggers.contains(t)).map(|(_, f)| f.clone()).collect()
+            }
+            (_, Some(ix)) => index_segment_names(file, page_size, ix),
+            _ => Vec::new(),
+        };
+        if !over.iter().any(|c| c == column) {
+            continue;
+        }
+        if over.iter().any(|c| c != column) {
+            return Err(match (kind.as_str(), index) {
+                ("FOREIGN KEY", Some(ix)) => format!("column {column} from table {table} is referenced in index {ix}"),
+                _ => REFUSED.to_string(),
+            });
+        }
+        out.push(name);
+    }
+    Ok(out)
 }
 
 /// The view one of whose columns is `table`.`column` itself: a

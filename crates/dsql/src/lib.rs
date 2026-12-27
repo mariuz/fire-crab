@@ -2507,6 +2507,23 @@ impl<'a> P<'a> {
                     idx as u8 + self.base
                 }
                 None => match self.sub {
+                    // (a name the subquery's own table does not have is an
+                    // outer stream's: a CHECK's row, a query's one table)
+                    Some(si) if self.streams[si].derived.is_none()
+                        && catalog_columns(&self.streams[si].name)
+                            .is_some_and(|c| name != "RDB$DB_KEY" && !c.iter().any(|n| n == name)) =>
+                    {
+                        let row = (n_outer == 0 && self.streams.len() > 1 && self.streams[0].name.is_empty()).then_some(1);
+                        let mut hits: Vec<usize> = (0..n_outer).chain(self.host).chain(row).collect();
+                        hits.sort_unstable();
+                        hits.dedup();
+                        hits.retain(|&i| i != si && has_col(&self.streams[i]));
+                        match hits[..] {
+                            [] => si as u8 + self.base,
+                            [i] => i as u8 + self.base,
+                            _ => return None,
+                        }
+                    }
                     Some(si) => si as u8 + self.base,
                     None => {
                         if n_outer != 1 {

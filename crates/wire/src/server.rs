@@ -3643,6 +3643,38 @@ fn respond_ddl_meta<K: PacketSink>(
             return Ok(true);
         }
     }
+    if let Plan::AlterTableDrop { table, .. } = plan {
+        // a column's own key that a foreign key references, or a constraint
+        // over another column too (measured)
+        let code = if lc.contains("cannot delete primary key") || lc.contains("cannot delete unique") {
+            Some(335544530) // isc_primary_key_ref
+        } else if lc.contains("cannot delete column being used in an integrity constraint") {
+            Some(335544543) // isc_cnstrnt_fld_del
+        } else {
+            None
+        };
+        if lc.contains("cannot have only computed fields") {
+            // the last stored column
+            let mut w = W::default();
+            w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+            w.int(1).int(GDS_NO_META_UPDATE)
+                .int(1).int(335544626).int(2).bytes(q(table).as_bytes()) // isc_table_name
+                .int(1).int(335544858) // "Can't have relation with only computed fields or constraints"
+                .int(0);
+            s.put(&w, enc)?;
+            return Ok(true);
+        }
+        if let Some(code) = code {
+            let mut w = W::default();
+            w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+            w.int(1).int(GDS_NO_META_UPDATE)
+                .int(1).int(ALTER_TABLE_FAILED).int(2).bytes(q(table).as_bytes())
+                .int(1).int(code)
+                .int(0);
+            s.put(&w, enc)?;
+            return Ok(true);
+        }
+    }
     if lc.contains("is referenced in view") || lc.contains("is referenced in index") {
         if let Plan::AlterTableDrop { table, column } = plan {
             let by = err_text.rsplit(' ').next().unwrap_or("").trim();
@@ -23559,7 +23591,11 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
     // what computes with it - `D + 1` - is planned over a database
     if !out.iter().any(|t| t.draws) {
         for t in out.iter_mut().filter(|t| !t.needs_db) {
-            t.needs_db = clock_beyond_new(&t.source) || names_tx_id(&t.source) || calls_stored_fn(db, &t.source);
+            t.needs_db = clock_beyond_new(&t.source)
+                || names_tx_id(&t.source)
+                || calls_stored_fn(db, &t.source)
+                // (a test's own query: `IF (EXISTS (SELECT ..))`)
+                || find_word(&call_text(&t.source), "SELECT", 0).is_some();
         }
     }
     // A DRAWING BODY BESIDE ONE THAT NEEDS THE DATABASE: they fire
@@ -24087,45 +24123,7 @@ fn check_predicates_uncached(
     let cnames = check_constraint_names(db).unwrap_or_default();
     let mut out = Vec::new();
     for (src, trig) in sources {
-        let t = src.trim_start();
-        // `get` and not `[..5]`: a stored source whose 6th byte is inside a
-        // character must be REFUSED, not panic the thread
-        if !t.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("CHECK")) {
-            return None; // a check trigger whose source is not CHECK (...)
-        }
-        let negated = format!("NOT {}", &t[5..]);
-        // A CHECK MAY HOLD A SUBSELECT - `salary >= (SELECT min_salary
-        // FROM job WHERE ...)`, `NOT (... AND EXISTS (SELECT ...))` on
-        // the employee sample - and the WHERE tokenizer reads one only
-        // once it has been LIFTED into a placeholder: the same lifting a
-        // DML WHERE gets ([extract_subqueries] / [resolve_subqueries]),
-        // bound to this table as the outer row. Without it every INSERT
-        // or UPDATE on EMPLOYEE and SALES was refused at prepare with a
-        // bare Dynamic SQL Error and no trace.
-        let (rewritten, subs) = extract_subqueries(&negated)?;
-        let toks = tokenize(&rewritten)?;
-        let toks = if subs.is_empty() {
-            toks
-        } else {
-            let bind = ColBinding {
-                key: table,
-                qual: negated
-                    .contains('.')
-                    .then(|| relation_schema(db, table).map(|s| (s, table)))
-                    .flatten(),
-            };
-            resolve_subqueries(&toks, &subs, db, db_opt, columns, &bind, descs, true, None)?
-        };
-        let mut np = 0usize;
-        let raw = parse_predicate(&toks, &mut np)?;
-        if np != 0 {
-            return None; // a '?' in a stored check cannot happen; refuse
-        }
-        let mut params: Vec<Option<Descriptor>> = Vec::new();
-        let p = resolve_predicate(raw, columns, descs, &mut params)?;
-        if !params.is_empty() {
-            return None;
-        }
+        let p = check_predicate(db, db_opt, table, columns, descs, &src)?;
         let constraint = cnames
             .iter()
             .find(|(tn, _)| *tn == trig)
@@ -24135,6 +24133,91 @@ fn check_predicates_uncached(
         out.push(TableCheck { constraint, trigger, pred: p, view: None });
     }
     Some(out)
+}
+
+/// `<table>.` taken off every column so qualified, outside literals.
+fn without_own_qualifier(text: &str, table: &str) -> String {
+    let masked = mask_literals(&text.to_ascii_uppercase());
+    let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+    let (tb, mb) = (text.as_bytes(), masked.as_bytes());
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut kept) = (0, 0);
+    while i < tb.len() {
+        let name = if tb[i] == b'"' {
+            let end = quoted_span_end(tb, i).min(tb.len());
+            let own = text.get(i..end) == Some(quoted.as_str());
+            if !own { i = end; continue }
+            end
+        } else if is_ident_byte(mb[i]) && (i == 0 || !is_ident_byte(mb[i - 1])) && masked.get(i..i + table.len()) == Some(table) {
+            i + table.len()
+        } else {
+            i += 1;
+            continue;
+        };
+        let dotted = text[..i].trim_end().ends_with('.');
+        let rest = text[name..].trim_start();
+        if !dotted && rest.starts_with('.') {
+            out.push_str(&text[kept..i]);
+            kept = text.len() - rest.len() + 1;
+        }
+        i = kept.max(name);
+    }
+    out.push_str(&text[kept..]);
+    out
+}
+
+/// A stored CHECK's source as the NEGATED predicate over the table's row
+/// ([TableCheck]). None where this server cannot judge it.
+fn check_predicate(
+    db: &Database,
+    db_opt: &Option<Database>,
+    table: &str,
+    columns: &[RelationColumn],
+    descs: &[Descriptor],
+    src: &str,
+) -> Option<Predicate> {
+    let t = src.trim_start();
+    // `get` and not `[..5]`: a stored source whose 6th byte is inside a
+    // character must be REFUSED, not panic the thread
+    if !t.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("CHECK")) {
+        return None; // a check trigger whose source is not CHECK (...)
+    }
+    let negated = format!("NOT {}", &t[5..]);
+    // A CHECK MAY HOLD A SUBSELECT - `salary >= (SELECT min_salary
+    // FROM job WHERE ...)`, `NOT (... AND EXISTS (SELECT ...))` on
+    // the employee sample - and the WHERE tokenizer reads one only
+    // once it has been LIFTED into a placeholder: the same lifting a
+    // DML WHERE gets ([extract_subqueries] / [resolve_subqueries]),
+    // bound to this table as the outer row. Without it every INSERT
+    // or UPDATE on EMPLOYEE and SALES was refused at prepare with a
+    // bare Dynamic SQL Error and no trace.
+    let (rewritten, subs) = extract_subqueries(&negated)?;
+    // (the table's own name before a column says nothing here)
+    let rewritten = without_own_qualifier(&rewritten, table);
+    let toks = tokenize(&rewritten)?;
+    let toks = if subs.is_empty() {
+        toks
+    } else {
+        let bind = ColBinding {
+            key: table,
+            qual: negated
+                .contains('.')
+                .then(|| relation_schema(db, table).map(|s| (s, table)))
+                .flatten(),
+        };
+        resolve_subqueries(&toks, &subs, db, db_opt, columns, &bind, descs, true, None)?
+    };
+    let mut np = 0usize;
+    let raw = parse_predicate(&toks, &mut np)?;
+    if np != 0 {
+        return None; // a '?' in a stored check cannot happen; refuse
+    }
+    let mut params: Vec<Option<Descriptor>> = Vec::new();
+    let p = resolve_predicate(raw, columns, descs, &mut params)?;
+    if !params.is_empty() {
+        return None;
+    }
+    Some(p)
 }
 
 /// One CHECK constraint of a table: the NEGATED predicate (a match is a
@@ -24163,7 +24246,11 @@ impl TableCheck {
     /// = NULL` and `INSERT INTO VC (ID, A) VALUES (50, NULL)` raise
     /// CHECK_1 / CHECK_2 where a table CHECK would let NULL through).
     fn violated(&self, values: &[Value]) -> Result<bool, EvalErr> {
-        let m = self.pred.matches(values)?;
+        // (an error inside the condition is one inside its trigger)
+        let m = self.pred.matches(values).map_err(|e| match (&self.view, &self.trigger) {
+            (None, Some(t)) => wrap_at_procedure(e, vec![format!("At trigger {}", quoted_qualified(t))]),
+            _ => e,
+        })?;
         Ok(if self.view.is_some() { !m } else { m })
     }
 }
@@ -27981,6 +28068,15 @@ fn splice_procedure_refs(sql: &str, refs: &[&TableRef<'_>], db: &Database) -> Op
         out = format!("{}{}{}", &out[..at], text, &out[at + len..]);
     }
     Some(out)
+}
+
+/// `e` inside what the engine wraps an ALTER TABLE's failure in.
+fn alter_table_failed(table: &str, e: EvalErr) -> EvalErr {
+    EvalErr::DdlFailed {
+        verb: ALTER_TABLE_FAILED,
+        object: format!("\"PUBLIC\".\"{}\"", table.trim_end()),
+        inner: Box::new(e),
+    }
 }
 
 /// The first name a CHECK reads that is none of `visible`, as the
@@ -35627,7 +35723,7 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             })
             .collect();
         fire_crab_dsql::set_catalog_typed(vec![(table_name.clone(), typed_cat)]);
-        let blr = fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), &table_name);
+        let blr = with_routine_default_cs(|| fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), &table_name));
         fire_crab_dsql::set_catalog(Vec::new());
         let Some(blr) = blr else {
             tr(&format!("{}: dsql does not compile {} over {} {:?}", name, src, table_name, typed.iter().map(|c| (c.name.clone(), c.dtype)).collect::<Vec<_>>()));
@@ -36169,7 +36265,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
         c.charset_id = wide.charset_id;
         c.computed = Some(fire_crab_ods::ddl::ComputedCol {
             source: src.clone(),
-            blr: expr_with_context(&expr, 0).to_blr(),
+            blr: with_attachment_literals(|| expr_with_context(&expr, 0).to_blr()),
             precision: wide.precision,
         });
     }
@@ -36264,7 +36360,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                 }
             }
             let blr =
-                fire_crab_ods::expr::check_trigger_blr(&cond_with_context(&cond, 1));
+                with_attachment_literals(|| fire_crab_ods::expr::check_trigger_blr(&cond_with_context(&cond, 1)));
             Some((blr, fields))
         };
         // ... and what it does not cover (scaled or domain-typed
@@ -36303,7 +36399,31 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
                         )
                     })
                     .collect();
-                let blr = fire_crab_dsql::compile_check_for(source, &name, &specs)?;
+                // (the columns of the tables a subselect reads, so a bare
+                // name there binds where it belongs)
+                if let Some(d) = db {
+                    let mut cat = dsql_catalog_of(d, source);
+                    cat.retain(|(n, _)| *n != name);
+                    cat.push((
+                        name.clone(),
+                        cols.iter()
+                            .take(visible)
+                            .map(|c| (c.name.clone(), specs.iter().find(|(n, _)| *n == c.name).map(|(_, t)| t.clone())))
+                            .collect(),
+                    ));
+                    fire_crab_dsql::set_catalog_typed(cat);
+                }
+                let blr = with_routine_default_cs(|| fire_crab_dsql::compile_check_for(source, &name, &specs));
+                fire_crab_dsql::set_catalog(Vec::new());
+                let blr = blr?;
+                // what it names of other tables has to be there
+                if let Some(d) = db {
+                    if let Err(e) = fire_crab_ods::ddl::blr_names_resolve(&d.bytes(), d.page_size, &blr, &name, None, true) {
+                        let written = sql.get(sql.find(source.as_str())?..)?.get(..source.len())?;
+                        let inner = check_name_refusal(sql, written, &e)?;
+                        return Some((Plan::CreateTableRefused { name, inner, burn: None }, Vec::new()));
+                    }
+                }
                 let fields = check_source_fields(source, cols.iter().take(visible).map(|c| c.name.as_str()));
                 (blr, fields)
             }
@@ -36904,7 +37024,7 @@ fn create_partial_index_ddl(
     src: &str,
 ) -> Result<(), ExecErr> {
     let refuse = || ExecErr::from("an index condition this server cannot evaluate");
-    let blr = fire_crab_dsql::compile_index_condition(src).ok_or_else(refuse)?;
+    let blr = with_routine_default_cs(|| fire_crab_dsql::compile_index_condition(src)).ok_or_else(refuse)?;
     let rel = fire_crab_ods::resolve_relation(work, page_size, table).ok_or_else(refuse)?;
     let formats = fire_crab_ods::relation_formats(work, page_size, rel);
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).cloned().ok_or_else(refuse)?;
@@ -37085,10 +37205,10 @@ fn create_expression_index_ddl(
         .map(|c| (c.name.clone(), descs.get(c.field_id as usize).and_then(dsql_type_spec_of_desc)))
         .collect();
     fire_crab_dsql::set_catalog_typed(vec![(table.to_string(), typed_cat)]);
-    let typed_blr = fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), table);
+    let typed_blr = with_routine_default_cs(|| fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), table));
     fire_crab_dsql::set_catalog(Vec::new());
     let blr = typed_blr
-        .or_else(|| fire_crab_dsql::compile_computed(&format!("COMPUTED BY {}", src)))
+        .or_else(|| with_routine_default_cs(|| fire_crab_dsql::compile_computed(&format!("COMPUTED BY {}", src))))
         .ok_or_else(refuse)?;
     let (e, itype) = index_key_expr(src, &columns, &descs).ok_or_else(refuse)?;
     let mut eval = |values: &[Value]| -> Result<Value, String> {
@@ -37096,7 +37216,7 @@ fn create_expression_index_ddl(
     };
     let condition = match cond {
         Some(c) => Some((
-            fire_crab_dsql::compile_index_condition(c).ok_or_else(refuse)?,
+            with_routine_default_cs(|| fire_crab_dsql::compile_index_condition(c)).ok_or_else(refuse)?,
             c,
             index_condition(c, &columns, &descs).ok_or_else(refuse)?,
         )),
@@ -37659,7 +37779,11 @@ fn dsql_catalog_for(
     // the GDSCODE symbols)
     fire_crab_dsql::set_gds_validator(crate::gdscodes::is_gds_code);
     fire_crab_dsql::set_argless_procedures(Vec::new());
-    let Some(db) = db.as_ref() else { return Vec::new() };
+    db.as_ref().map(|d| dsql_catalog_of(d, sql)).unwrap_or_default()
+}
+
+/// [dsql_catalog_for] over an attached database.
+fn dsql_catalog_of(db: &Database, sql: &str) -> Vec<(String, Vec<(String, Option<fire_crab_dsql::TypeSpec>)>)> {
     let masked = mask_literals(&sql.to_ascii_uppercase());
     let mut out: Vec<(String, Vec<(String, Option<fire_crab_dsql::TypeSpec>)>)> = Vec::new();
     // the DOMAINS the text names ride along: a declaration may be typed
@@ -38177,12 +38301,83 @@ fn routine_text_cs(m: &fire_crab_dsql::ProcParamMeta) -> Option<u8> {
 fn with_routine_default_cs<T>(f: impl FnOnce() -> T) -> T {
     let cs = DDL_DB_CS.with(|c| c.get()).unwrap_or(0);
     fire_crab_dsql::set_default_charset(cs as u16, fire_crab_ods::intl::bytes_per_char(cs).max(1) as u16);
-    // ...and its string literals in the ATTACHMENT's set, as the engine's
-    fire_crab_dsql::set_literal_charset(CURRENT_ATT_CS.with(|c| c.get()) as u16);
-    let out = f();
-    fire_crab_dsql::set_literal_charset(0);
+    let out = with_attachment_literals(f);
     fire_crab_dsql::set_default_charset(0, 1);
     out
+}
+
+/// Compile with the string literals in the ATTACHMENT's set, as the
+/// engine's stored BLR has them (measured on 2182: `CHECK (Z = 'a')` over a
+/// WIN1252 column under a UTF8 attachment is `blr_text2` charset 4) - and
+/// RDB$DEPENDENCIES names that set's collation from there.
+fn with_attachment_literals<T>(f: impl FnOnce() -> T) -> T {
+    let cs = CURRENT_ATT_CS.with(|c| c.get()) as u16;
+    fire_crab_dsql::set_literal_charset(cs);
+    fire_crab_ods::expr::set_literal_charset(cs);
+    let out = f();
+    fire_crab_ods::expr::set_literal_charset(0);
+    fire_crab_dsql::set_literal_charset(0);
+    out
+}
+
+/// A CHECK's trigger BLR over a table that EXISTS, by the compiler CREATE
+/// TABLE's checks go through, with the table's column types from the
+/// catalog. None where it does not compile, or names a table, column or
+/// function that is not there.
+fn compile_check_over(sql: &str, source: &str, table: &str, db: &Option<Database>) -> Option<Result<Vec<u8>, EvalErr>> {
+    let d = db.as_ref()?;
+    let mut cat = dsql_catalog_for(db, &format!("\"{}\" {}", table.replace('"', "\"\""), source));
+    // (a bare name inside quotes is a word of its own there already)
+    cat.dedup_by(|a, b| a.0 == b.0);
+    let specs: Vec<(String, fire_crab_dsql::TypeSpec)> = cat
+        .iter()
+        .find(|(n, _)| n == table)?
+        .1
+        .iter()
+        .filter_map(|(n, t)| Some((n.clone(), t.as_ref()?.clone())))
+        .collect();
+    fire_crab_dsql::set_catalog_typed(cat);
+    let blr = with_routine_default_cs(|| fire_crab_dsql::compile_check_for(source, table, &specs));
+    fire_crab_dsql::set_catalog(Vec::new());
+    let blr = blr?;
+    match fire_crab_ods::ddl::blr_names_resolve(&d.bytes(), d.page_size, &blr, "", Some(table), true) {
+        Ok(()) => Some(Ok(blr)),
+        Err(e) => check_name_refusal(sql, source, &e).map(Err),
+    }
+}
+
+/// What a CHECK naming nothing that exists answers, from
+/// [fire_crab_ods::ddl::blr_names_resolve]'s finding: the engine's -206 or
+/// -204 at the name's first character, or its -804 for a function (that one
+/// has no place). None where the name is not written exactly once by itself -
+/// a refusal then, with no place made up.
+fn check_name_refusal(sql: &str, source: &str, finding: &str) -> Option<EvalErr> {
+    let named = |n: &str| -> Option<(String, i64, i64)> {
+        let quoted = format!("\"{}\"", n.replace('"', "\"\""));
+        let up = mask_literals(&source.to_ascii_uppercase());
+        let mut at: Vec<(usize, usize)> = source.match_indices(&quoted).map(|(a, q)| (a, q.len())).collect();
+        let mut from = 0;
+        while let Some(a) = find_word(&up, n, from) {
+            at.push((a, n.len()));
+            from = a + n.len();
+        }
+        let [(a, len)] = at[..] else { return None };
+        if source[..a].trim_end().ends_with('.') || source[a + len..].trim_start().starts_with('.') {
+            return None;
+        }
+        let (line, col) = text_line_col(sql, &source[a..a + len])?;
+        Some((quoted, line, col))
+    };
+    if let Some(n) = finding.strip_prefix("Function unknown ") {
+        return Some(EvalErr::FunctionUnknown(n.to_string()));
+    }
+    if let Some(n) = finding.strip_prefix("Table unknown ") {
+        let (name, line, col) = named(n)?;
+        return Some(EvalErr::TableUnknown { name, line, col });
+    }
+    let (_, n) = finding.strip_prefix("Column unknown ")?.split_once('.')?;
+    let (name, line, col) = named(n)?;
+    Some(EvalErr::ColumnUnknown { name, line, col })
 }
 
 /// A compiled parameter's [fire_crab_dsql::DeclType] as the catalog
@@ -38630,9 +38825,9 @@ fn plan_create_union_view(
     }
     let compiled = strip_public_qualifiers(select);
     let blr = if cols.is_some() {
-        fire_crab_dsql::compile_view_select_named(&compiled)
+        with_routine_default_cs(|| fire_crab_dsql::compile_view_select_named(&compiled))
     } else {
-        fire_crab_dsql::compile_view_select(&compiled)
+        with_routine_default_cs(|| fire_crab_dsql::compile_view_select(&compiled))
     };
     let Some(blr) = blr else {
         refused("the union's BLR (outside the dsql crate's surface)");
@@ -38828,7 +39023,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     // a GROUPED / aggregate view: the rse over the aggregate context, and
     // EVERY column (a plain group key too) a computed BLR over its map
     // ([fire_crab_dsql::compile_view_aggregate])
-    let agg = fire_crab_dsql::compile_view_aggregate(&compiled, out_cols.len());
+    let agg = with_routine_default_cs(|| fire_crab_dsql::compile_view_aggregate(&compiled, out_cols.len()));
     let col_blrs = match &agg {
         Some((_, c)) => c.iter().cloned().map(Some).collect(),
         // (a bare name over two streams resolves through the catalog, as
@@ -38836,7 +39031,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         // cross-joined to RDB$ROLES)
         None => match {
             fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &compiled));
-            let c = fire_crab_dsql::compile_view_columns(&compiled);
+            let c = with_routine_default_cs(|| fire_crab_dsql::compile_view_columns(&compiled));
             fire_crab_dsql::set_catalog(Vec::new());
             c
         } {
@@ -38915,7 +39110,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     }
     let blr = match agg {
         Some((b, _)) => b,
-        None => match fire_crab_dsql::compile_view_select(&compiled) {
+        None => match with_routine_default_cs(|| fire_crab_dsql::compile_view_select(&compiled)) {
             Some(b) => b,
             None => {
                 tr("the BLR (outside the dsql crate's surface)");
@@ -39063,14 +39258,14 @@ fn plan_create_derived_view(
     // derived stream inside, every column read off its map (measured:
     // `SELECT MAX(I) M FROM (SELECT A I FROM T)` is the plain aggregate view
     // with the nested rse as its stream)
-    let (blr, col_blrs) = match fire_crab_dsql::compile_view_aggregate(&written, out_cols.len()) {
+    let (blr, col_blrs) = match with_routine_default_cs(|| fire_crab_dsql::compile_view_aggregate(&written, out_cols.len())) {
         Some((blr, cols)) => (blr, cols.into_iter().map(Some).collect::<Vec<_>>()),
         None => {
-            let Some(blr) = fire_crab_dsql::compile_view_select(&compiled) else {
+            let Some(blr) = with_routine_default_cs(|| fire_crab_dsql::compile_view_select(&compiled)) else {
                 tr("the BLR of a derived table (outside the dsql crate's surface)");
                 return None;
             };
-            let Some(col_blrs) = fire_crab_dsql::compile_view_columns(&written) else {
+            let Some(col_blrs) = with_routine_default_cs(|| fire_crab_dsql::compile_view_columns(&written)) else {
                 tr("the column BLR over a derived table");
                 return None;
             };
@@ -40775,45 +40970,31 @@ fn expr_all_plain(e: &fire_crab_ods::expr::Expr) -> bool {
 /// exactly what the engine stores as RDB$TRIGGER_SOURCE.
 fn parse_check_clause(item: &str) -> Option<(String, String)> {
     let item = item.trim();
-    let up = item.to_ascii_uppercase();
-    let (name, at) = if let Some(rest) = up.strip_prefix("CONSTRAINT") {
-        if !rest.starts_with(char::is_whitespace) {
-            return None;
+    let up = mask_literals(&item.to_ascii_uppercase());
+    let (name, at) = match up.strip_prefix("CONSTRAINT") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => {
+            let start = "CONSTRAINT".len() + (rest.len() - rest.trim_start().len());
+            let end = if item[start..].starts_with('"') {
+                quoted_span_end(item.as_bytes(), start)
+            } else {
+                start + item[start..].find(char::is_whitespace)?
+            };
+            (canon_ident(&item[start..end])?, end)
         }
-        let name_start = "CONSTRAINT".len() + (rest.len() - rest.trim_start().len());
-        let rest = &item[name_start..];
-        let end = rest.find(char::is_whitespace)?;
-        let name = canon_ident(&rest[..end])?;
-        (name, name_start + end)
-    } else {
-        (String::new(), 0)
+        Some(_) => return None,
+        None => (String::new(), 0),
     };
-    let tail = item[at..].trim_start();
-    let tail_up = tail.to_ascii_uppercase();
-    if !tail_up.starts_with("CHECK") {
-        return None;
-    }
-    let after = &tail["CHECK".len()..];
+    let at = at + (item[at..].len() - item[at..].trim_start().len());
+    let after = up[at..].strip_prefix("CHECK")?;
     if !after.trim_start().starts_with('(') {
         return None;
     }
-    let mut depth = 0i32;
-    for (i, ch) in tail.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    if i + 1 != tail.len() {
-                        return None; // trailing text after the condition
-                    }
-                    return Some((name, tail.to_string()));
-                }
-            }
-            _ => {}
-        }
+    // (a parenthesis inside a literal is not one: `CHECK (A <> ')')`)
+    let open = up.len() - after.trim_start().len();
+    if matching_paren(up.as_bytes(), open)? + 1 != up.len() {
+        return None; // trailing text after the condition
     }
-    None
+    Some((name, item[at..].to_string()))
 }
 
 /// CONCATENATION BINDS TIGHTER THAN EVERY ARITHMETIC OPERATOR, the unary
@@ -42313,6 +42494,7 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
     }
     let table = canon_ident(&s[name_start..i])?;
     let head = &s[..i];
+    let lead = &sql[..sql.len() - sql.trim_start().len()];
     let mb = masked.as_bytes();
     let mut cuts = Vec::new();
     let (mut depth, mut in_dq) = (0i32, false);
@@ -42336,9 +42518,9 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
     let mut added: Vec<String> = Vec::new();
     for c in cuts.iter().copied().chain(std::iter::once(s.len())) {
         let part = s[from..c].trim();
+        let one = format!("{lead}{head}{} {part}", blanked(&s[i..from + (s[from..c].len() - s[from..c].trim_start().len())]).get(1..).unwrap_or(""));
         from = c + 1;
         let part_up = mask_literals(&part.to_ascii_uppercase());
-        let one = format!("{} {}", head, part);
         // a clause over a column an EARLIER clause adds plans when it
         // runs (measured: `ADD H, ADD CONSTRAINT CK5 CHECK (H > 0)` and
         // `ADD K, ADD L COMPUTED BY (K + 1)` answer on the engine); one
@@ -42346,7 +42528,7 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
         // is still refused at prepare
         let names_added = added.iter().any(|a: &String| find_word(&part_up, a, 0).is_some_and(|k| k > 0));
         let planned = plan_alter_table_clause(&one, db)
-            .filter(|(p, _)| !(names_added && matches!(p, Plan::RefusedEval(_) | Plan::Refused)));
+            .filter(|(p, _)| !(names_added && matches!(p, Plan::RefusedEval(_) | Plan::Refused | Plan::DdlRefusedAtExec(_))));
         let plan = match planned {
             Some((Plan::AlterTableAdd { col, .. }, _)) if names_added && col.computed.is_some() => {
                 Plan::AlterTableLate { sql: one }
@@ -42371,6 +42553,18 @@ fn plan_alter_table_mixed(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
             added.push(col.name.trim().to_ascii_uppercase());
         }
         match plan {
+            // the engine's own refusal of one clause is the statement's
+            Plan::DdlRefusedAtExec(_) => return Some((plan, Vec::new())),
+            // a column with its constraints, as [plan_add_column_constrained]
+            // cut it
+            Plan::AlterTableSeq { steps, .. } => {
+                for step in steps {
+                    if let Plan::AlterTableAdd { col, .. } = &step {
+                        added.push(col.name.trim().to_ascii_uppercase());
+                    }
+                    cols.push(step);
+                }
+            }
             Plan::AlterTableLate { .. } => cols.push(plan),
             Plan::AlterTableAddKey { .. }
             | Plan::AlterTableAddFk { .. }
@@ -42480,7 +42674,7 @@ fn plan_add_computed_inferred(
         identity: None,
         computed: Some(fire_crab_ods::ddl::ComputedCol {
             source: src.to_string(),
-            blr: expr_with_context(&expr, 0).to_blr(),
+            blr: with_attachment_literals(|| expr_with_context(&expr, 0).to_blr()),
             precision: Some(precision),
         }),
     };
@@ -42537,11 +42731,93 @@ fn plan_add_computed_described_as(
     let dflt = db_default_charset(&d.bytes(), d.page_size);
     let (col, typed_decl) = computed_col_type(pc, &cname, declared, dflt, &tr)?;
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &probe));
-    let blr = fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), table);
+    let blr = with_routine_default_cs(|| fire_crab_dsql::compile_computed_over(&format!("COMPUTED BY {}", src), table));
     fire_crab_dsql::set_catalog(Vec::new());
     let Some(blr) = blr else { tr(&format!("{}: dsql does not compile {} over {}", cname, src, table)); return None };
     let col = computed_col_finish(col, typed_decl, src, blr);
     Some((Plan::AlterTableAdd { table: table.to_string(), col }, Vec::new()))
+}
+
+/// `text` with every character but a line end a space: what stands before a
+/// clause planned by itself, so that its errors count the statement's columns.
+fn blanked(text: &str) -> String {
+    text.chars().map(|c| if matches!(c, '\n' | '\r') { c } else { ' ' }).collect()
+}
+
+/// `ALTER TABLE <t> ADD <column> .. CHECK (..) | REFERENCES .. | UNIQUE`:
+/// the column, then each clause as the constraint of its own it stands for,
+/// in the order written - the engine names them so, right after the column
+/// they are on. They plan when they run ([Plan::AlterTableLate]): the column
+/// is there only then. None where the item has no such clause.
+fn plan_add_column_constrained(
+    // up to the item: `ALTER TABLE <t> ADD `
+    head: &str,
+    table: &str,
+    item: &str,
+    db: &Option<Database>,
+) -> Option<(Plan, Vec<Descriptor>)> {
+    let masked = mask_literals(&item.to_ascii_uppercase());
+    // (start, end, the constraint's text once the column has a name)
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut from = 0;
+    while let Some(kw) = find_word_depth0(&masked, "CHECK", from) {
+        let open = kw + masked[kw..].find('(')?;
+        if !masked[kw + "CHECK".len()..open].trim().is_empty() {
+            return None;
+        }
+        let end = matching_paren(masked.as_bytes(), open)? + 1;
+        spans.push((constraint_prefix_start(&masked, kw).unwrap_or(kw), end));
+        from = end;
+    }
+    spans.extend(inline_references_spans(&masked));
+    if let Some(kw) = find_word_depth0(&masked, "UNIQUE", 0) {
+        spans.push((constraint_prefix_start(&masked, kw).unwrap_or(kw), kw + "UNIQUE".len()));
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable();
+    let mut column = String::new();
+    let mut at = 0;
+    for (a, b) in &spans {
+        if *a < at || *a == 0 {
+            return None;
+        }
+        column.push_str(&item[at..*a]);
+        column.push(' ');
+        at = *b;
+    }
+    column.push_str(&item[at..]);
+    // a DEFAULT after a constraint is the engine's -104
+    if find_word_depth0(&masked[spans[0].0..], "DEFAULT", 0)
+        .is_some_and(|d| !spans.iter().any(|(a, b)| (*a..*b).contains(&(d + spans[0].0))))
+    {
+        return None;
+    }
+    let (plan @ Plan::AlterTableAdd { .. }, _) = plan_alter_table_add(&format!("{head}{column}"), db)? else {
+        return None;
+    };
+    let Plan::AlterTableAdd { col, .. } = &plan else { return None };
+    let name = format!("\"{}\"", col.name.replace('"', "\"\""));
+    let mut steps = vec![plan];
+    for (a, b) in spans {
+        let clause = item[a..b].trim();
+        let m = &masked[a..b];
+        let sql = if let Some(k) = find_word(m, "REFERENCES", 0) {
+            format!("{head}{} FOREIGN KEY ({name}) {}", item[a..a + k].trim(), &item[a + k..b])
+        } else if find_word(m, "CHECK", 0).is_some() {
+            format!("{head}{clause}")
+        } else {
+            format!("{head}{clause} ({name})")
+        };
+        // (at its own place in the statement: an error counts columns there)
+        let sql = match sql.strip_prefix(&format!("{head}")) {
+            Some(rest) => format!("{head}{}{rest}", blanked(&item[..a])),
+            None => sql,
+        };
+        steps.push(Plan::AlterTableLate { sql });
+    }
+    Some((Plan::AlterTableSeq { table: table.to_string(), steps }, Vec::new()))
 }
 
 fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
@@ -42583,12 +42859,32 @@ fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
     if let Some((cname, source)) = parse_check_clause(tail) {
         let db_outer = db;
     let db = db.as_ref()?;
+        let check = |trigger_blr: Vec<u8>, fields: Vec<String>, source: String| {
+            Some((
+                Plan::AlterTableAddCheck {
+                    table: table.to_string(),
+                    check: fire_crab_ods::ddl::CheckDef { name: cname.clone(), source, trigger_blr, fields },
+                },
+                Vec::new(),
+            ))
+        };
+        // no such table: the statement fails at that, whatever it checks
+        if fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, table).is_none() {
+            return check(Vec::new(), Vec::new(), source);
+        }
         let columns = db.columns(table);
+        // (the condition where it stands in the statement, for the places
+        // an error names)
+        let written = sql.get(sql.find(&source)?..)?.get(..source.len())?;
+        // a name that is no column of the table: the engine's -206, as in
+        // CREATE TABLE
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        if let Some(e) = check_unknown_column(sql, written, &names) {
+            return Some((Plan::DdlRefusedAtExec(alter_table_failed(table, e)), Vec::new()));
+        }
         let meta = db.relation_meta(table)?; // see [crate::mdc]
-        let rel = meta.id;
         let formats = meta.formats.as_ref().clone();
         let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
-        let cond = parse_cond(&source["CHECK".len()..])?;
         let field_rank = |name: &str| {
             let rc = columns.iter().find(|c| c.name == name)?;
             let d = descs.get(rc.field_id as usize)?;
@@ -42612,33 +42908,30 @@ fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
                         )
                 })
         };
-        if !check_cond_typechecks(&cond, &field_rank, &field_is_text) {
-            return None;
-        }
-        let mut fields: Vec<String> = Vec::new();
-        for e in cond.operands() {
-            if !expr_all_plain(e) {
-                return None; // NEW./OLD. do not exist in a CHECK
-            }
-            for f in e.field_refs() {
-                if !fields.iter().any(|n| n == &f) {
-                    fields.push(f);
+        // the integer and NONE-text compiler first, then the one every
+        // other CHECK of a CREATE TABLE goes through
+        let pinned = parse_cond(&source["CHECK".len()..])
+            .filter(|c| check_cond_typechecks(c, &field_rank, &field_is_text))
+            .filter(|c| c.operands().iter().all(|e| expr_all_plain(e)));
+        let (blr, fields) = match pinned {
+            Some(cond) => {
+                let mut fields: Vec<String> = Vec::new();
+                for f in cond.operands().iter().flat_map(|e| e.field_refs()) {
+                    if !fields.contains(&f) {
+                        fields.push(f);
+                    }
                 }
+                (with_attachment_literals(|| fire_crab_ods::expr::check_trigger_blr(&cond_with_context(&cond, 1))), fields)
             }
-        }
-        let blr = fire_crab_ods::expr::check_trigger_blr(&cond_with_context(&cond, 1));
-        return Some((
-            Plan::AlterTableAddCheck {
-                table: table.to_string(),
-                check: fire_crab_ods::ddl::CheckDef {
-                    name: cname,
-                    source,
-                    trigger_blr: blr,
-                    fields,
-                },
+            None => match compile_check_over(sql, written, table, db_outer)? {
+                Ok(blr) => (blr, check_source_fields(&source, names.iter().copied())),
+                Err(e) => return Some((Plan::DdlRefusedAtExec(alter_table_failed(table, e)), Vec::new())),
             },
-            Vec::new(),
-        ));
+        };
+        // a condition this server could store but not judge would close the
+        // table to its own INSERTs
+        check_predicate(db, db_outer, table, &columns, descs, &source)?;
+        return check(blr, fields, source);
     }
     // ADD <name> [<type>] COMPUTED [BY] (<expr>) / GENERATED ALWAYS AS
     // (<expr>): an untyped integer expression over plain columns is typed
@@ -42656,6 +42949,9 @@ fn plan_alter_table_add(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
             }
         }
         return plan_add_computed_described(table, cname, src, declared, db);
+    }
+    if let Some(p) = plan_add_column_constrained(&s[..s.len() - tail.len()], table, tail, db) {
+        return Some(p);
     }
     let (col, col_key) = parse_column_def(&s[add_kw + "ADD".len()..])?;
     // a NOT NULL column is carried ([fire_crab_ods::ddl::alter_table_add_column]:
@@ -52537,6 +52833,7 @@ fn execute_dml_collecting_inner(
                                 _ => ExecErr::Text("an ALTER TABLE clause outside this server's surface".into()),
                             };
                             if let (Some(img), Some(db)) = (before, database.as_mut()) {
+                                let spent = db.bytes();
                                 db.put_back(img);
                                 if let Some((a, win)) = marks {
                                     db.ddl_deferred.truncate(a);
@@ -52546,6 +52843,8 @@ fn execute_dml_collecting_inner(
                                     }
                                 }
                                 db.invalidate_meta();
+                                // (the names it drew stay drawn)
+                                keep_constraint_name_draw(db, &spent);
                             }
                             return Err(e);
                         }
@@ -52556,7 +52855,8 @@ fn execute_dml_collecting_inner(
             if let Err(e) = execute_dml_collecting(step, database, args, ctx, affected.as_deref_mut()) {
                 SEQ_FAILED_STEP.with(|c| *c.borrow_mut() = Some(step.clone()));
                 if let (Some(img), Some(db)) = (before, database.as_mut()) {
-                    db.put_back(img);
+                    let spent = db.bytes();
+                                db.put_back(img);
                     if let Some((a, win)) = marks {
                         db.ddl_deferred.truncate(a);
                         if let (Some((r, d)), Some(w)) = (win, db.windows.last_mut()) {
@@ -52565,6 +52865,8 @@ fn execute_dml_collecting_inner(
                         }
                     }
                     db.invalidate_meta();
+                                // (the names it drew stay drawn)
+                                keep_constraint_name_draw(db, &spent);
                 }
                 return Err(e);
             }
@@ -170364,7 +170666,7 @@ fn keep_constraint_name_draw(db: &mut Database, work: &fire_crab_ods::Image) {
     // CREATE of `ID .. IDENTITY PRIMARY KEY` failing at a CHECK leaves
     // RDB$3 / id 16 spent there), and a column's auto-domain `RDB$<n>`
     let mut writes = Vec::new();
-    for name in ["RDB$CONSTRAINT_NAME", "RDB$INDEX_NAME", "RDB$GENERATOR_NAME", "RDB$FIELD_NAME"] {
+    for name in ["RDB$CONSTRAINT_NAME", "RDB$INDEX_NAME", "RDB$GENERATOR_NAME", "RDB$FIELD_NAME", "RDB$TRIGGER_NAME"] {
         let Some(id) = generator_id(db, name) else { continue };
         let drawn = fire_crab_ods::gen::read(work, db.page_size, id);
         let cur = fire_crab_ods::gen::read(&db.bytes(), db.page_size, id);
