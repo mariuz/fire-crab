@@ -23596,7 +23596,7 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
 
 /// Does this text call a stored function?
 fn calls_stored_fn(db: &Database, text: &str) -> bool {
-    let up = mask_literals(&text.to_ascii_uppercase());
+    let up = call_text(text);
     user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n))
 }
 
@@ -24331,17 +24331,9 @@ fn domain_check_predicates_uncached(
             .name
             .clone();
         // VALUE -> the column, at TEXT level (quote-aware), so a VALUE
-        // inside a function argument substitutes too. The WHERE
-        // tokenizer takes no quoted identifiers, so the name goes in
-        // BARE - a column whose name cannot stand bare refuses
-        let bare = column.trim_end();
-        let plain_ident = bare.bytes().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && bare
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$');
-        if !plain_ident {
-            return None;
-        }
+        // inside a function argument substitutes too: between quotes, a
+        // name is itself whatever it is made of
+        let bare = &format!("\"{}\"", column.trim_end().replace('"', "\"\""));
         let cond = substitute_value_word(&t[5..], bare);
         let negated = format!("NOT {}", cond);
         let toks = tokenize(&negated)?;
@@ -108046,8 +108038,7 @@ fn expr_atom_bare(b: &[char], pos: &mut usize) -> Option<RawExpr> {
                 }
                 *pos += 1; // ')'
                 Some(node)
-            } else if !quoted
-                && USER_FNS.with(|m| m.borrow().contains_key(&word.to_ascii_uppercase()))
+            } else if USER_FNS.with(|m| m.borrow().contains_key(&word))
                 && {
                     skip_ws(b, pos);
                     b.get(*pos) == Some(&'(')
@@ -108071,7 +108062,7 @@ fn expr_atom_bare(b: &[char], pos: &mut usize) -> Option<RawExpr> {
                     }
                 }
                 *pos += 1; // ')'
-                Some(RawExpr::UserFn(word.to_ascii_uppercase(), args))
+                Some(RawExpr::UserFn(word, args))
             } else {
                 // `NAME(` where NAME is no function this server or the
                 // catalog knows: the engine's "Function unknown" (-804),
@@ -114899,7 +114890,7 @@ fn strip_fn_conjuncts(w: &str, residual: &str) -> Option<String> {
     }
     parts.push(&w[start..]);
     let calls = |p: &str| {
-        let pu = p.to_ascii_uppercase();
+        let pu = call_text(p);
         USER_FNS.with(|m| m.borrow().keys().any(|n| sql_calls_name(&pu, n)))
     };
     let kept: Vec<&str> = parts.iter().map(|p| if calls(p) { residual } else { p.trim() }).collect();
@@ -150641,8 +150632,56 @@ fn engine_builtin_word(w: &str) -> bool {
     w.starts_with("RDB$") || w.starts_with("SYSTEM.") || w.contains('.') || WORDS.contains(&w)
 }
 
+/// A statement's text for [sql_calls_name]: literals and comments blanked,
+/// bare words folded, and a quoted name exact without its quotes - so the
+/// catalog's `fnc` is found in `"fnc"(3)`, and never in `fnc(3)`, which is
+/// FNC's call.
+fn call_text(sql: &str) -> String {
+    let b: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ ('\'' | '"') => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == q {
+                        if b.get(i + 1) != Some(&q) {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    out.push(if q == '"' { b[i] } else { ' ' });
+                    i += 1;
+                }
+                i += 1;
+            }
+            '-' if b.get(i + 1) == Some(&'-') => {
+                while i < b.len() && b[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if b.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i < b.len() && !(b[i] == '*' && b.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+                i += 2;
+                out.push(' ');
+            }
+            c => {
+                out.push(c.to_ascii_uppercase());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Does this upper-cased SQL text CALL `name` - the name as a whole
 /// word, followed by `(`?
+///
+/// `up` is the text as [call_text] spells it.
 fn sql_calls_name(up: &str, name: &str) -> bool {
     let b = up.as_bytes();
     let mut from = 0;
@@ -151179,7 +151218,8 @@ fn user_fn_keeps_to(db: &Database, name: &str, words: &[&str], seen: &mut Vec<St
             return false;
         }
     }
-    let callees: Vec<String> = user_function_sigs(db).keys().filter(|n| sql_calls_name(&up, n)).cloned().collect();
+    let calls = call_text(&meta.source);
+    let callees: Vec<String> = user_function_sigs(db).keys().filter(|n| sql_calls_name(&calls, n)).cloned().collect();
     callees.iter().all(|c| user_fn_keeps_to(db, c, words, seen))
 }
 
@@ -153031,7 +153071,7 @@ fn exe_after_refusal(database: &Option<Database>, meta: &ProcMeta) -> bool {
     if WRITES.iter().any(|w| find_word(&up, w, 0).is_some()) {
         return false;
     }
-    user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n))
+    calls_stored_fn(db, &meta.source)
 }
 
 /// `EXECUTE BLOCK AS ... BEGIN ... END` - a procedure with no name and
@@ -162481,7 +162521,7 @@ fn after_auth(
                     // cached plan would gather no call list)
                     let dml_calls_fn = matches!(kw, "UPDATE" | "DELETE")
                         && database.as_ref().is_some_and(|db| {
-                            let up = dml_sql.to_ascii_uppercase();
+                            let up = call_text(&dml_sql);
                             user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n))
                         });
                     FN_CALLS.with(|l| l.borrow_mut().clear());
@@ -162683,7 +162723,7 @@ fn after_auth(
                     // cache: its call list ([FN_CALLS]) is gathered while
                     // planning, and a cached plan would not gather it
                     let calls_fn = database.as_ref().is_some_and(|db| {
-                        let up = stmt_sql.to_ascii_uppercase();
+                        let up = call_text(&stmt_sql);
                         user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n)) || reaches_stored_fn(db, &stmt_sql)
                     });
                     // a CLIENT statement, whole: the -206 qualifier scan
@@ -181785,6 +181825,16 @@ mod tests {
             let want: Vec<Vec<u8>> = [&b"abc"[..], b"defgh", b"xy"].iter().map(|s| s.to_vec()).collect();
             assert_eq!(blobs, vec![(true, want), (true, vec![vec![]])], "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn a_quoted_call_is_found_by_its_own_name() {
+        let calls = |sql: &str, n: &str| sql_calls_name(&call_text(sql), n);
+        assert!(calls("select \"fnc\"(3) from t", "fnc") && !calls("select \"fnc\"(3) from t", "FNC"));
+        assert!(calls("select fnc (3) from t", "FNC") && !calls("select fnc(3) from t", "fnc"));
+        assert!(calls("select \"pkg\".\"f\"() from t", "pkg.f"));
+        assert!(calls("select \"a\"\"b\"() from t", "a\"b"));
+        assert!(!calls("select 'fnc(' /* \"fnc\"( */ -- \"fnc\"(\n from t", "fnc"));
     }
 
     #[test]
