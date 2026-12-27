@@ -171,9 +171,12 @@ qtx() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" FC_RB="$5" timeout 25 node -
   });' 2>/dev/null; }
 runtx() { local n=0 r; while [ $n -lt 8 ]; do r=$(qtx "$1" "$2" "$3" "$4" "$5")
   case "$r" in *CONN_ERR*|"") n=$((n + 1)); sleep 0.3;; *) printf '%s' "$r"; return;; esac; done; echo CONN_ERR; }
-dsc() { printf 'SET SQLDA_DISPLAY ON;\n%s;\n' "$2" \
+dsc1() { printf 'SET SQLDA_DISPLAY ON;\n%s;\n' "$2" \
     | timeout 25 "$ISQL" -q -b -user "$U" -pas "$P" "$1" 2>&1 | tr -d '\r' \
     | grep -aiE 'sqltype' | sed 's/^ *//' | tr -s ' ' | paste -sd'|'; }
+# (asked again when nothing came: once in a sweep under full load the
+# engine's own isql printed no line, and a describe changes nothing)
+dsc() { local n=0 r; while [ $n -lt 3 ]; do r=$(dsc1 "$1" "$2"); [ -n "$r" ] && break; n=$((n + 1)); sleep 1; done; printf '%s' "$r"; }
 
 # the value AND the whole describe must match
 both() {
