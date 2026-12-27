@@ -87,7 +87,8 @@ v0.5.73 (2026-12-26) every generated outer chain explained,
 v0.5.74 (2026-12-26) FULL joins,
 v0.5.75 (2026-12-26) deferred packets and faster tests,
 v0.5.76 (2026-12-27) a database's own collations,
-v0.5.77 (2026-12-27) more of a WHERE by index, faster index inserts. The full per-increment record is the git
+v0.5.77 (2026-12-27) more of a WHERE by index, faster index inserts,
+v0.5.78 (2026-12-27) stored functions and conditions anywhere in a routine, faster DDL. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -195,6 +196,12 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.78 — 2026-12-27
+
+Routines call stored functions in every expression, and a condition is a
+value; CREATE and ALTER of a routine in a large schema are several times faster. The full sweep: 662 gates, 31,415 checks the same as the engine.
+The upstream suite: 1319 of 2892.
 
 ## 2026-12-27 — conditions and stored functions anywhere in a routine, faster DDL (`ods`, `dsql`, `exe`, `wire`)
 
