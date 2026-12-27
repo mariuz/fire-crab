@@ -20169,7 +20169,7 @@ impl<'a> P<'a> {
                 secondary,
                 cte_slots: cte_slots,
                 towers: towers,
-                anchor_table: table.to_ascii_uppercase(),
+                anchor_table: table.clone(),
                 anchor_alias: format!(
                     "\"{}\" \"{}\".\"{}\"",
                     cte.to_ascii_uppercase(),
@@ -22380,7 +22380,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
                 series: None,
                 using: Vec::new(),},
             Stream {
-                name: table.to_ascii_uppercase(),
+                name: table.to_string(),
                 alias: None,
                 derived: None,
                 sub: false,
@@ -23323,12 +23323,12 @@ fn compile_routine_full_inner(
     let mut p = P::fresh(&toks);
     if let Some((pkn, mems)) = pkg {
         // a PACKAGE BODY member: sibling members resolve unqualified
-        p.package = Some(pkn.to_ascii_uppercase());
-        p.pkg_members = mems.iter().map(|(m, a)| (m.to_ascii_uppercase(), *a)).collect();
+        p.package = Some(pkn.to_string());
+        p.pkg_members = mems.iter().map(|(m, a)| (m.to_string(), *a)).collect();
     }
     p.plain_funcs = plain_funcs
         .iter()
-        .map(|(m, a, r)| (m.to_ascii_uppercase(), *a, *r))
+        .map(|(m, a, r)| (m.to_string(), *a, *r))
         .collect();
     let kw2 = if is_function { "FUNCTION" } else { "PROCEDURE" };
     if !(p.kw("CREATE") && p.kw(kw2)) {
@@ -23337,7 +23337,7 @@ fn compile_routine_full_inner(
     let name = match p.t.get(p.i)? {
         Tok::Ident(w) if !is_keyword(w) => {
             p.i += 1;
-            w.to_ascii_uppercase()
+            w.to_string()
         }
         _ => return None,
     };

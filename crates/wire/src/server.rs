@@ -2212,7 +2212,7 @@ fn dropped_param_refusal(work: &fire_crab_ods::Image, page_size: usize, name: &s
 }
 
 fn catalog_name(name: &str) -> String {
-    name.trim().trim_matches('"').to_ascii_uppercase()
+    name.trim_end().to_string()
 }
 
 fn ddl_relation_target(plan: &Plan) -> Option<&str> {
@@ -2433,7 +2433,7 @@ fn ddl_dup_codes(plan: &Plan) -> Option<(i32, i32, String)> {
     // (their planners keep the raw spelling and their ods writers fold
     // it), so their vector still folds - and matches what was stored.
     let qc = |n: &str| format!("\"PUBLIC\".\"{}\"", n.trim_end());
-    let q = |n: &str| format!("\"PUBLIC\".\"{}\"", n.trim().trim_matches('"').to_ascii_uppercase());
+    let q = |n: &str| format!("\"PUBLIC\".\"{}\"", n.trim_end().to_string());
     match plan {
         Plan::CreateTable { name, .. } => Some((336397286, 336068740, qc(name))),
         Plan::CreateException { name, .. } => Some((336397280, 336068861, q(name))),
@@ -2449,7 +2449,7 @@ fn ddl_dup_codes(plan: &Plan) -> Option<(i32, i32, String)> {
         Plan::CreateTrigger { def, .. } => Some((336397270, 336068918, q(&def.name))),
         Plan::CreateIndex { name, .. } => Some((336397316, 336068859, q(name))),
         Plan::CreateDomain { col, .. } => Some((336397277, 336068919, q(&col.name))),
-        Plan::CreateRole { name, .. } => Some((336397310, 336068802, name.trim().trim_matches('"').to_ascii_uppercase())),
+        Plan::CreateRole { name, .. } => Some((336397310, 336068802, name.trim_end().to_string())),
         _ => None,
     }
 }
@@ -2751,7 +2751,7 @@ fn respond_ddl_meta<K: PacketSink>(
         }
     }
     let q = |n: &str| {
-        format!("\"PUBLIC\".\"{}\"", n.trim().trim_matches('"').to_ascii_uppercase())
+        format!("\"PUBLIC\".\"{}\"", n.trim_end().to_string())
     };
     let lc = err_text.to_ascii_lowercase();
     // ALTER DATABASE's own failure names nothing: *ALTER DATABASE failed*,
@@ -2799,7 +2799,7 @@ fn respond_ddl_meta<K: PacketSink>(
     // DROP ROLE of none: *DROP ROLE @1 failed*, *Role @1 not found*, the
     // name bare in both (measured, 42000)
     if let (Plan::DropRole { name }, true) = (plan, lc.contains("not found")) {
-        let n = name.trim().trim_matches('"').to_ascii_uppercase();
+        let n = name.trim_end().to_string();
         let mut w = W::default();
         w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
         w.int(1).int(GDS_NO_META_UPDATE);
@@ -2815,7 +2815,7 @@ fn respond_ddl_meta<K: PacketSink>(
         (plan, err_text.strip_prefix("System privilege ").and_then(|r| r.strip_suffix(" does not exist")))
     {
         let verb = if matches!(plan, Plan::CreateRole { .. }) { 336397310 } else { 336397311 };
-        let name = name.trim().trim_matches('"').to_ascii_uppercase();
+        let name = name.trim_end().to_string();
         let mut w = W::default();
         w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
         w.int(1)
@@ -3172,7 +3172,7 @@ fn respond_ddl_meta<K: PacketSink>(
     // failed" + "BLOB Filter NOPE not found" - unqualified, unquoted.
     let filter_vec: Option<Vec<(i32, String)>> = match plan {
         Plan::DeclareFilter { name, input, output, .. } => {
-            let n = name.trim().trim_matches('"').to_ascii_uppercase();
+            let n = name.trim_end().to_string();
             if lc.contains("already exists") && lc.contains("pair") {
                 Some(vec![
                     (1, "336397315".into()),
@@ -3195,7 +3195,7 @@ fn respond_ddl_meta<K: PacketSink>(
             }
         }
         Plan::DropFilter { name } if lc.contains("not found") => {
-            let n = name.trim().trim_matches('"').to_ascii_uppercase();
+            let n = name.trim_end().to_string();
             Some(vec![(1, "336397306".into()), (2, n.clone()), (1, "336068645".into()), (2, n)])
         }
         _ => None,
@@ -3416,7 +3416,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let kind = it.next().unwrap_or("");
             let mem = it.next().unwrap_or("");
             let dyn_code = if kind == "procedure" { 336068875 } else { 336068898 };
-            let memqn = format!("\"{}\"", mem.trim().trim_matches('"').to_ascii_uppercase());
+            let memqn = format!("\"{}\"", mem.trim_end().to_string());
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
@@ -34578,7 +34578,7 @@ fn exception_identity(db: &Database, name: &str) -> Option<(i64, String)> {
     let mut found = None;
     for_each_catalog_record(db, rel, &fmts, usize::MAX, |values| {
         let is_it = matches!(values.get(name_f),
-            Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
+            Some(Value::Text(t)) if t.trim_end() == name);
         if !is_it {
             return;
         }
@@ -35072,7 +35072,7 @@ fn exception_exists(db: &Database, name: &str) -> bool {
     let fmts = vec![(0u8, descs.clone())];
     let mut found = false;
     for_each_catalog_record(db, rel, &fmts, usize::MAX, |values| {
-        if matches!(values.get(name_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name)) {
+        if matches!(values.get(name_f), Some(Value::Text(t)) if t.trim_end() == name) {
             found = true;
         }
     });
@@ -38234,7 +38234,7 @@ fn proc_param_of(m: &fire_crab_dsql::ProcParamMeta) -> fire_crab_ods::ddl::ProcP
 fn fn_arg_of(m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool) -> fire_crab_ods::ddl::FnArgDef {
     fire_crab_ods::ddl::FnArgDef {
         decl: param_decl_of(m),
-        name: if named { Some(m.name.to_ascii_uppercase()) } else { None },
+        name: if named { Some(m.name.clone()) } else { None },
         position, field_type: m.field_type, length: m.length, scale: m.scale,
         sub_type: m.sub_type, null_flag: false,
         // a literal parameter DEFAULT (arguments only, never the return); the
@@ -38318,7 +38318,7 @@ fn plan_create_package_inner(sql: &str, db: &Option<Database>) -> Option<(Plan, 
     };
     let fnarg = |m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool| fire_crab_ods::ddl::FnArgDef {
         decl: param_decl_of(m),
-        name: if named { Some(m.name.to_ascii_uppercase()) } else { None },
+        name: if named { Some(m.name.clone()) } else { None },
         position, field_type: m.field_type, length: m.length, scale: m.scale,
         sub_type: m.sub_type, null_flag: false,
         default: if named { m.default.as_deref().and_then(proc_default_of) } else { None },
@@ -39431,7 +39431,7 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
     let deterministic = routine_is_deterministic(&up[fk..as_at]);
     let arg = |m: &fire_crab_dsql::ProcParamMeta, position: i64, named: bool| fire_crab_ods::ddl::FnArgDef {
         decl: param_decl_of(m),
-        name: if named { Some(m.name.to_ascii_uppercase()) } else { None },
+        name: if named { Some(m.name.clone()) } else { None },
         position,
         field_type: m.field_type,
         length: m.length,
@@ -44426,7 +44426,7 @@ fn generator_initial(db: &Database, name: &str) -> Option<i64> {
     for_each_catalog_record(db, rel, &formats, usize::MAX, |row| {
         if found.is_none() {
             if let Some(Value::Text(n)) = row.get(name_fid) {
-                if n.trim_end_matches(' ').eq_ignore_ascii_case(want) {
+                if n.trim_end_matches(' ') == want {
                     found = Some(match row.get(init_fid) {
                         Some(Value::Int(v)) => *v,
                         _ => 0,
@@ -53306,7 +53306,7 @@ fn execute_dml_collecting_inner(
                 .find(|c| c.name == "RDB$ROLE_NAME")
                 .map(|c| c.field_id as usize)
                 .ok_or("no RDB$ROLE_NAME")?;
-            let want = name.trim().trim_matches('"').to_ascii_uppercase();
+            let want = name.trim_end().to_string();
             fire_crab_ods::ddl::patch_system_row(
                 &mut work,
                 db.page_size,
@@ -53412,7 +53412,7 @@ fn execute_dml_collecting_inner(
             let payload = match check {
                 None => None,
                 Some(src) => {
-                    let want = domain.trim().trim_matches('"').to_ascii_uppercase();
+                    let want = domain.trim_end().to_string();
                     // the DUPLICATE refusal comes FIRST, before the new
                     // check is even compiled - an out-of-surface second
                     // check still gets the engine's "Only one
@@ -53737,7 +53737,7 @@ fn execute_dml_collecting_inner(
         Plan::AlterProcedure { name, ins, outs, selectable, source, blr, debug } => {
             proc_ddl_call_refusal(db, 336397266, name, ins, outs, source)?;
             let Some(id) = fire_crab_ods::ddl::procedure_id(&work, db.page_size, name) else {
-                return Err(format!("Procedure {} not found", name.trim().trim_matches('"').to_ascii_uppercase()).into());
+                return Err(format!("Procedure {} not found", name.trim_end().to_string()).into());
             };
             if blr.is_empty() {
                 return Err("the procedure body is outside this server's surface".into());
@@ -53775,7 +53775,7 @@ fn execute_dml_collecting_inner(
         }
         Plan::AlterFunction { name, args, deterministic, source, blr, debug } => {
             let Some(id) = fire_crab_ods::ddl::function_id_plain(&work, db.page_size, name) else {
-                return Err(format!("Function {} not found", name.trim().trim_matches('"').to_ascii_uppercase()).into());
+                return Err(format!("Function {} not found", name.trim_end().to_string()).into());
             };
             if blr.is_empty() {
                 return Err("the function body is outside this server's surface".into());
@@ -139732,14 +139732,14 @@ fn procedure_defined(db: &Database, name: &str) -> bool {
         if found {
             return;
         }
-        if !matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(member)) {
+        if !matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == member) {
             return;
         }
         let visible = match want_pkg {
             None => catalog_row_public(v, schema_f, pkg_f),
             Some(pk) => {
                 let pkg_ok = matches!(pkg_f.and_then(|i| v.get(i)),
-                    Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(pk));
+                    Some(Value::Text(t)) if t.trim_end() == pk);
                 let schema_ok = match schema_f.and_then(|i| v.get(i)) {
                     Some(Value::Text(t)) => {
                         let t = t.trim_end();
@@ -139841,7 +139841,7 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
             None => catalog_row_public(v, schema_f, pkg_f),
             Some(pk) => {
                 let pkg_ok = matches!(pkg_f.and_then(|i| v.get(i)),
-                    Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(pk));
+                    Some(Value::Text(t)) if t.trim_end() == pk);
                 let schema_ok = match schema_f.and_then(|i| v.get(i)) {
                     Some(Value::Text(t)) => {
                         let t = t.trim_end();
@@ -139878,7 +139878,7 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
     let mut found_schema: Option<String> = None;
     for_each_catalog_record(db, 26, &pfmts, usize::MAX, |v| {
         let hit = matches!(v.get(name_f),
-            Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
+            Some(Value::Text(t)) if t.trim_end() == name);
         if !hit || found || !row_visible(v, schema_f, pkg_f) {
             return;
         }
@@ -139966,7 +139966,7 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
     let cfmts = vec![(0u8, cdescs)];
     for_each_catalog_record(db, 27, &cfmts, usize::MAX, |v| {
         let hit = matches!(v.get(pn_f),
-            Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
+            Some(Value::Text(t)) if t.trim_end() == name);
         if !hit || !row_visible(v, cschema_f, cpkg_f) {
             return;
         }
@@ -140112,9 +140112,9 @@ fn package_body_source(db: &Database, schema: &str, pkg: &str) -> Option<String>
             return;
         }
         let hit = matches!(v.get(name_f),
-            Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(pkg));
+            Some(Value::Text(t)) if t.trim_end() == pkg);
         let schema_ok = match schema_f.and_then(|i| v.get(i)) {
-            Some(Value::Text(t)) => t.trim_end().eq_ignore_ascii_case(schema),
+            Some(Value::Text(t)) => t.trim_end() == schema,
             // a pre-schema ODS has no packages to find
             _ => false,
         };
@@ -140463,7 +140463,7 @@ fn stored_debug_map(db: &Database, name: &str, relation: &str, name_col: &str, r
         let pfmts = vec![(0u8, pdescs)];
         let mut found: Option<DebugMap> = None;
         for_each_catalog_record(db, rel_id, &pfmts, usize::MAX, |v| {
-            let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
+            let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == name);
             // (a plain procedure, as [fire_crab_exe::procedure_blr] reads)
             let packaged = matches!(pkg_f.and_then(|i| v.get(i)), Some(Value::Text(t)) if !t.trim_end().is_empty());
             if !hit || packaged || found.is_some() {
@@ -150720,14 +150720,14 @@ fn user_function_sigs_load(db: &Database) -> UserFnSigs {
             return;
         }
         let Some(Value::Text(t)) = v.get(name_f) else { return };
-        let member = t.trim_end().to_ascii_uppercase();
+        let member = t.trim_end().to_string();
         let sc = match schema_f.and_then(|i| v.get(i)) {
-            Some(Value::Text(s)) => s.trim_end().to_ascii_uppercase(),
+            Some(Value::Text(s)) => s.trim_end().to_string(),
             _ => "PUBLIC".to_string(),
         };
         match pkg_f.and_then(|i| v.get(i)) {
             Some(Value::Text(pk)) => {
-                let pk = pk.trim_end().to_ascii_uppercase();
+                let pk = pk.trim_end().to_string();
                 // PKG.FF is the search-path spelling (load_function keys
                 // want_schema=None off PUBLIC/SYSTEM); SC.PKG.FF is fully
                 // qualified and MUST carry the 3-part load name so its own
@@ -151548,7 +151548,7 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
             None => catalog_row_public(v, schema_f, pkg_f),
             Some(pk) => {
                 let pkg_ok = matches!(pkg_f.and_then(|i| v.get(i)),
-                    Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(pk));
+                    Some(Value::Text(t)) if t.trim_end() == pk);
                 let schema_ok = match schema_f.and_then(|i| v.get(i)) {
                     Some(Value::Text(t)) => {
                         let t = t.trim_end();
@@ -151575,7 +151575,7 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
     let mut found = false;
     let mut found_schema: Option<String> = None;
     kept_catalog_rows(db, "function rows", 14, &ffmts).iter().for_each(|v| {
-        let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
+        let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == name);
         if !hit || found || !row_visible(v, schema_f, pkg_f) {
             return;
         }
@@ -151624,7 +151624,7 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
     let mut type_of_pos: Vec<i64> = Vec::new();
     let amech_f = afid("RDB$ARGUMENT_MECHANISM");
     kept_catalog_rows(db, "function argument rows", 15, &afmts).iter().for_each(|v| {
-        let hit = matches!(v.get(an_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
+        let hit = matches!(v.get(an_f), Some(Value::Text(t)) if t.trim_end() == name);
         if !hit || !row_visible(v, aschema_f, apkg_f) {
             return;
         }

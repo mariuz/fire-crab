@@ -15507,7 +15507,7 @@ pub fn function_blr(file: &fire_crab_ods::Image, page_size: usize, name: &str) -
             let pkg_ok = match want_pkg {
                 None => !matches!(row_pkg, Some(Value::Text(_))),
                 Some(p) => {
-                    matches!(row_pkg, Some(Value::Text(rp)) if rp.trim_end().eq_ignore_ascii_case(p))
+                    matches!(row_pkg, Some(Value::Text(rp)) if rp.trim_end() == p)
                 }
             };
             if !pkg_ok {
@@ -15580,7 +15580,7 @@ pub fn function_arg_defaults(
             let row_pkg = pkg_f.and_then(|i| values.get(i));
             let pkg_ok = match want_pkg {
                 None => !matches!(row_pkg, Some(Value::Text(_))),
-                Some(p) => matches!(row_pkg, Some(Value::Text(rp)) if rp.trim_end().eq_ignore_ascii_case(p)),
+                Some(p) => matches!(row_pkg, Some(Value::Text(rp)) if rp.trim_end() == p),
             };
             if !pkg_ok {
                 continue;

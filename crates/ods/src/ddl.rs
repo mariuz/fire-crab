@@ -11009,7 +11009,7 @@ fn sys_fid(file: &crate::Image, page_size: usize, rel_name: &str, col: &str) -> 
 }
 
 fn text_eq(v: Option<&Value>, want: &str) -> bool {
-    matches!(v, Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(want))
+    matches!(v, Some(Value::Text(t)) if t.trim_end() == want)
 }
 
 /// [text_eq] EXACT - for a relation, column or index name, which arrives
@@ -17613,7 +17613,7 @@ fn carried_member_defaults(
             return;
         }
         let pkg_ok = matches!(pkg_f.map(|i| v.get(i)),
-            Some(Some(Value::Text(rp))) if rp.trim_end().eq_ignore_ascii_case(&want_p));
+            Some(Some(Value::Text(rp))) if rp.trim_end() == want_p);
         if !pkg_ok {
             return;
         }
