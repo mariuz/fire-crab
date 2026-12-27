@@ -55,7 +55,7 @@ for t in $tables; do
     fc=""
     n=0
     while [ $n -lt 8 ]; do
-        fc=$(FC_DB="$DB" FC_PORT="$PORT" FC_T="$t" FC_U="$U" FC_P="$P" timeout 15 node -e '
+        fc=$(FC_DB="$DB" FC_PORT="$PORT" FC_T="$t" FC_U="$U" FC_P="$P" timeout 90 node -e '
           process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(1); });
           const F=require("node-firebird");
           F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,

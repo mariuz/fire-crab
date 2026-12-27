@@ -266,7 +266,7 @@ phase() { timeout 25 "$RIG" "$1" "$2" 2>&1 | tr -d '\r' | sed 's/  */ /g' | past
 # ONE statement with ONE bound value (NULL for the word NULL) through
 # node-firebird, then a SELECT in the same connection; node auto-commits
 nq() { # <db-path> <port> <sql> <value|NULL> <select>
-    FC_DB="$1" FC_PORT="$2" FC_Q="$3" FC_V="$4" FC_S="$5" FC_U="$U" FC_P="$P" timeout 20 node -e '
+    FC_DB="$1" FC_PORT="$2" FC_Q="$3" FC_V="$4" FC_S="$5" FC_U="$U" FC_P="$P" timeout 90 node -e '
       process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(1); });
       const F=require("node-firebird");
       const v = process.env.FC_V === "NULL" ? null : process.env.FC_V;

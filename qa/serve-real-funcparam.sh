@@ -55,7 +55,7 @@ both() { # <label> <sql> [<what the engine's answer must contain>]
 node -e 'require("node-firebird")' 2>/dev/null || { echo "SKIP node-firebird not resolvable"; exit 0; }
 strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 node_at() { # <port> <db> <query> <json-params>
-    FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 20 node -e '
+    FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 90 node -e '
       process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{

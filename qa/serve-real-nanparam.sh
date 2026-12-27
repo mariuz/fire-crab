@@ -135,7 +135,7 @@ ran=0
 LOST='const lost=e=>/was lost|ECONNRESET|EPIPE|Connection is closed|socket hang up/i.test(String((e&&e.message)||e));'
 RV='const rv=v=>v==="#NaN"?NaN:v==="#Inf"?Infinity:v==="#-Inf"?-Infinity:v;'
 FMT='const fmt=r=>(!r||!r.length)?"(none)":r.map(x=>Object.values(x).map(v=>v===null?"NULL":v).join()).join(";");'
-q() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 20 node -e "$LOST$RV$FMT"'
+q() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 90 node -e "$LOST$RV$FMT"'
   process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
   const F=require("node-firebird");
   F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{

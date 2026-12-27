@@ -112,7 +112,7 @@ same "outer join + expr WHERE"      "SELECT EMP.ID FROM EMP LEFT JOIN DEPT ON EM
 strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 node_once() {
     FC_DB="$DB" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$1" FC_PARAMS="${2:-[]}" \
-    timeout 15 node -e '
+    timeout 90 node -e '
       process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(1); });
       const F=require("node-firebird");
       const params=eval(process.env.FC_PARAMS);

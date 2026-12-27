@@ -76,7 +76,7 @@ run_isql() { "$ISQL" -q -b -user "$U" -pas "$P" "$1"; }
 
 node_once() { # <db> <sql> [params-js-array]
     FC_DB="$1" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$2" FC_PARAMS="${3:-[]}" \
-    timeout 15 node -e '
+    timeout 90 node -e '
       process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(1); });
       const F=require("node-firebird");
       const params=eval(process.env.FC_PARAMS);

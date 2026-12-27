@@ -122,7 +122,7 @@ chmod 666 "$PDB" 2>/dev/null
 
 strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 node_q() { # <query> [json params]
-    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" FC_P="${2:-[]}" timeout 15 node -e '
+    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" FC_P="${2:-[]}" timeout 90 node -e '
       process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,
@@ -249,7 +249,7 @@ predf "DECFLOAT(16) col <= neg"       "S <= -2.5"
 # a NaN column value TRAPS on comparison (SQLSTATE 22000), as the engine
 # does - fire-crab raises the identical isc_decfloat_invalid_operation
 raisef() { # <label> <where-clause>
-    fce=$(FC_DB="$WORK" FC_PORT="$PORT" FC_Q="SELECT ID FROM DFNAN WHERE $2" FC_P='[]' timeout 15 node -e '
+    fce=$(FC_DB="$WORK" FC_PORT="$PORT" FC_Q="SELECT ID FROM DFNAN WHERE $2" FC_P='[]' timeout 90 node -e '
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
         if(e){console.log("ATT");process.exit(0);}
@@ -280,7 +280,7 @@ predf "DECFLOAT col <= text '-2.5'" "D <= '-2.5'"
 # non-convertible text raises 22018 on both (per row); a surrounding-space
 # spelling raises where an exact-numeric column would convert
 convraise() { # <label> <where-clause>
-    fce=$(FC_DB="$WORK" FC_PORT="$PORT" FC_Q="SELECT ID FROM DF2 WHERE $2" FC_P='[]' timeout 15 node -e '
+    fce=$(FC_DB="$WORK" FC_PORT="$PORT" FC_Q="SELECT ID FROM DF2 WHERE $2" FC_P='[]' timeout 90 node -e '
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{
         if(e){console.log("ATT");process.exit(0);}
@@ -328,7 +328,7 @@ convraise "text sNaN"      "D = 'sNaN'"
 # f64 1.1 finds no decimal-1.1 row), a text by the decNumber grammar. Bound
 # through node against BOTH servers on the same file.
 node_at() { # <port> <db> <query> <json-params>
-    FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 15 node -e '
+    FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 90 node -e '
       process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{

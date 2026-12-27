@@ -85,7 +85,7 @@ kill -0 $srv 2>/dev/null || {
 
 strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 node_once() {
-    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" timeout 15 node -e '
+    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" timeout 90 node -e '
       // an error after the attach is no failed connection: the statement may
       // have run, and sent again a DROP finds nothing to drop
       let sent=false, answered=false;

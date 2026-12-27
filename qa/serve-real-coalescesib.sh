@@ -67,7 +67,7 @@ kill -0 $srv 2>/dev/null || { echo "FAIL fcwire is not running - port $PORT alre
 
 fail=0
 ran=0
-q() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 20 node -e '
+q() { FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 90 node -e '
   process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
   const F=require("node-firebird");
   F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{

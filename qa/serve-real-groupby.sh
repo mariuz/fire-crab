@@ -55,7 +55,7 @@ strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 # (attach/query error, uncaught exception, or timeout) prints CONN_ERR so
 # the caller can retry - occasional first-connect resets are transient.
 node_once() {
-    FC_DB="$DB" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$1" timeout 15 node -e '
+    FC_DB="$DB" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$1" timeout 90 node -e '
       process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(1); });
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,

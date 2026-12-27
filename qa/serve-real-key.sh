@@ -233,7 +233,7 @@ kill -0 $srv 2>/dev/null || {
 
 strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 node_once() {
-    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" timeout 15 node -e '
+    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" timeout 90 node -e '
       // an error after the attach is no failed connection: the statement may
       // have run, and sent again a CREATE finds the table there
       let sent=false, answered=false;
@@ -270,7 +270,7 @@ node_run() {
 # The second statement is the assertion that the connection is still
 # there.
 node_two() { # <sql1> <sql2>
-    FC_DB="$WORK" FC_PORT="$PORT" FC_Q1="$1" FC_Q2="$2" timeout 20 node -e '
+    FC_DB="$WORK" FC_PORT="$PORT" FC_Q1="$1" FC_Q2="$2" timeout 90 node -e '
       process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,
@@ -413,7 +413,7 @@ EOF
 [ -f "$NAM" ] || { echo "FAIL name-length scratch db"; exit 1; }
 chmod 666 "$NAM" 2>/dev/null
 node_db() { # <db> <sql>
-    FC_DB="$1" FC_PORT="$PORT" FC_Q="$2" timeout 20 node -e '
+    FC_DB="$1" FC_PORT="$PORT" FC_Q="$2" timeout 90 node -e '
       process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,

@@ -106,7 +106,7 @@ run_isql() {
 # node: run <query>, print header (column titles) then each row, values
 # joined by '|', so both the column NAME and the values are compared
 node_once() {
-    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" FC_CH="$CH" timeout 15 node -e '
+    FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" FC_CH="$CH" timeout 90 node -e '
       process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(1); });
       const F=require("node-firebird");
       const o={host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,

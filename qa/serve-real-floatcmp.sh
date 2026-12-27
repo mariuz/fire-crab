@@ -175,7 +175,7 @@ agree "DP = 0.3 (double col)"        "SELECT ID FROM TF WHERE DP = 0.3 ORDER BY 
 if [ $HAVE_NODE = 1 ]; then
     echo "-- bound parameters: a DOUBLE compares in double, a TEXT or INTEGER in single --"
     node_at() { # <port> <db> <query> <json-params>
-        FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 20 node -e '
+        FC_DB="$2" FC_PORT="$1" FC_Q="$3" FC_P="$4" timeout 90 node -e '
           process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
           const F=require("node-firebird");
           F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,user:"SYSDBA",password:"masterkey"},(e,db)=>{

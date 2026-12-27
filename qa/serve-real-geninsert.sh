@@ -64,7 +64,7 @@ strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 # run one statement through fire-crab; <no rows> on a DML statement, rows
 # on a SELECT, ERR on a raised SQL error
 node_once() {
-    FC_DB="$WORK" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$1" timeout 15 node -e '
+    FC_DB="$WORK" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$1" timeout 90 node -e '
       process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(1); });
       const F=require("node-firebird");
       F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,
@@ -79,12 +79,15 @@ node_once() {
         });
       });' 2>/dev/null
 }
+# (a client that says nothing was killed at its time limit, maybe after its
+# INSERT committed: asking again would store the row twice, as one sweep did
+# when the machine stood still, so only a failed attach is retried)
 node_run() { # retry transient failures
     n=0
     while [ $n -lt 8 ]; do
         r=$(node_once "$1")
         case "$r" in
-            *CONN_ERR*|"") n=$((n + 1)); sleep 0.3 ;;
+            *CONN_ERR*) n=$((n + 1)); sleep 0.3 ;;
             *) printf '%s\n' "$r" | strip; return ;;
         esac
     done

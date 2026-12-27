@@ -92,7 +92,7 @@ strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 fc_rows() {
     n=0
     while [ $n -lt 8 ]; do
-        r=$(FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" timeout 15 node -e '
+        r=$(FC_DB="$WORK" FC_PORT="$PORT" FC_Q="$1" timeout 90 node -e '
           process.on("uncaughtException",()=>{console.log("CONN_ERR");process.exit(1);});
           const F=require("node-firebird");
           F.attach({host:"127.0.0.1",port:+process.env.FC_PORT,database:process.env.FC_DB,

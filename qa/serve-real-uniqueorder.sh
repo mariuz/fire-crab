@@ -136,7 +136,7 @@ kill -0 $srv 2>/dev/null || {
 
 strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 vec_once() { # <port> <db> <stmt> [prefix]
-    PORT="$1" DB="$2" STMT="$3" PREFIX="${4:-0}" timeout 20 node "$VJS" 2>/dev/null
+    PORT="$1" DB="$2" STMT="$3" PREFIX="${4:-0}" timeout 90 node "$VJS" 2>/dev/null
 }
 vec_run() { # <port> <db> <stmt> [prefix] - retries connection races
     n=0

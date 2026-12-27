@@ -108,7 +108,7 @@ kill -0 $srv 2>/dev/null || {
 node_once() {
     # TZ=UTC: node-firebird formats a TIME in the HOST zone, and the
     # expected side is UTC - a host outside UTC read every time shifted
-    TZ=UTC FC_DB="$CLEAN" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$1" timeout 15 node -e '
+    TZ=UTC FC_DB="$CLEAN" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$1" timeout 90 node -e '
       process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(1); });
       const F=require("node-firebird");
       const pad=(n,w)=>String(n).padStart(w,"0");

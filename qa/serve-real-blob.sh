@@ -69,7 +69,7 @@ strip() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 # runs op_open_blob/op_get_segment/op_close_blob against fire-crab) and
 # prints the assembled text; FC_SLICE prints length/head/tail instead
 node_once() {
-    FC_DB="$CLEAN" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$1" FC_SLICE="${2:-}" timeout 20 node -e '
+    FC_DB="$CLEAN" FC_PORT="$PORT" FC_U="$U" FC_P="$P" FC_Q="$1" FC_SLICE="${2:-}" timeout 90 node -e '
       process.on("uncaughtException", () => { console.log("CONN_ERR"); process.exit(1); });
       const F=require("node-firebird");
       const readBlob=(fn)=>new Promise((res,rej)=>{
