@@ -393,12 +393,11 @@ pin "10 integer 2000000000 -> numeric(9,3): 22003" "SELECT ID, I FROM OV;" "ID I
 pin "10 numeric(3,1) 3276.7 -> numeric(4,2): 22003" "SELECT ID, A FROM OV;" "ID A|Statement failed, SQLSTATE = 22003|arithmetic exception, numeric overflow, or string truncation|-numeric value is out of range"
 pin "10 integer 30000000 -> numeric(9,2): 22003, SUM too" "SELECT ID, C FROM OV; SELECT SUM(C) FROM OV;" "ID C|Statement failed, SQLSTATE = 22003|arithmetic exception, numeric overflow, or string truncation|-numeric value is out of range|SUM|Statement failed, SQLSTATE = 22003|arithmetic exception, numeric overflow, or string truncation|-numeric value is out of range"
 pin "10 the rows that fit read, and a filter that skips the other" "SELECT ID, S, I, A, C FROM OV WHERE ID = 2; SELECT ID, OK FROM OV ORDER BY ID;" "ID S I A C|2 3.00 4.000 1.50 5.00|ID OK|1 300.00|2 7.00"
-# a quoted name that is not its own fold: this server's generator
-# lookups fold, so CREATE OR ALTER / the guard over one are refused -
-# S7's namesake is never restarted
+# a quoted name that is not its own fold is another sequence (promoted
+# 2026-12-27; more of these: serve-real-nametwins)
 pin "10 a quoted sequence name: the setup" "CREATE SEQUENCE QS7; COMMIT; SELECT NEXT VALUE FOR QS7 FROM RDB\$DATABASE;" "NEXT_VALUE|1"
-refused "10 create or alter sequence \"qs7\" over QS7 - recorded" "CREATE OR ALTER SEQUENCE \"qs7\" START WITH 50;" ""
-refused "10 create sequence if not exists \"qs7\" over QS7 - recorded" "CREATE SEQUENCE IF NOT EXISTS \"qs7\" START WITH 7;" ""
+pin "10 create or alter sequence \"qs7\" over QS7" "CREATE OR ALTER SEQUENCE \"qs7\" START WITH 50;" ""
+pin "10 create sequence if not exists \"qs7\" over QS7" "CREATE SEQUENCE IF NOT EXISTS \"qs7\" START WITH 7;" ""
 pin "10 ...and QS7 kept its value" "SELECT NEXT VALUE FOR QS7 FROM RDB\$DATABASE;" "NEXT_VALUE|2"
 # the guard only where the grammar has it: CREATE ... IF NOT EXISTS and
 # DROP ... IF EXISTS

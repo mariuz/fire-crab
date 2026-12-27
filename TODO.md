@@ -211,6 +211,12 @@ tests that met one:
       `ALTER DOMAIN "a" TO "b"` succeeds where the engine reports a lock conflict in the same session
 - [ ] NAMES OUTSIDE ASCII: a column so named under a domain's CHECK refuses its INSERTs; a procedure with such
       parameters does not run; DDL over an attachment with no character set stores such names garbled
+- [ ] `ALTER TABLE .. ADD CHECK` takes fewer conditions than CREATE TABLE's: none over a quoted column (`"b" <> 'q'`),
+      nor two constraints in one statement; it should compile by the same route
+- [ ] A dropped index whose slot is still in use leaves its `RDB$TEMP_DEPEND_<rel>_<n>` row in RDB$INDICES until later
+- [ ] CREATE INDEX over rows that its own attachment has not committed waits for the lock time-out; the engine
+      refuses at once (`lock conflict on no wait transaction`)
+- [ ] RDB$DEPENDENCIES has no rows for the character sets a routine or trigger names (type 17)
 - [x] MAX / MIN OF A TEXT THAT IGNORES CASE over joins and in HAVING (2026-12-27, `qa/serve-real-collagg.sh`).
       Left, refused: `MAX(CAST(c AS VARCHAR(n)))` with a HAVING and no GROUP BY; GROUP BY the collated
       column itself over a join with a HAVING on it

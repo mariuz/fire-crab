@@ -374,7 +374,7 @@ both "GROUP BY under CI - the surviving SPELLING follows the record order" \
 both "...and under CI_AI" "SELECT AI, COUNT(*) FROM T GROUP BY AI;"
 both "DISTINCT under CI - the same question" "SELECT DISTINCT CI FROM T;"
 both "a distinct UNION over one" "SELECT CI FROM T UNION SELECT CI FROM T;"
-refuses "MIN over an EXPRESSION reading a collated column" \
+both "MIN over an EXPRESSION reading a collated column" \
   "SELECT MIN(UPPER(CI)) FROM T;"
 both "a JOIN keyed on it" \
   "SELECT a.ID, b.ID FROM T a JOIN T b ON a.CI = b.CI ORDER BY 1, 2;"

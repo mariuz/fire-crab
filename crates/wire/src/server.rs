@@ -6849,7 +6849,7 @@ impl UndoWindow {
 /// window. See [GenWindow].
 fn burn_generator(db: &mut Database, name: &str, value: i64) {
     if let Some(w) = db.windows.last_mut() {
-        w.gen.draw.insert(name.to_ascii_uppercase(), value);
+        w.gen.draw.insert(name.to_string(), value);
     }
 }
 
@@ -6858,7 +6858,7 @@ fn burn_generator(db: &mut Database, name: &str, value: i64) {
 /// the page is NOT touched; COMMIT applies the survivors. See
 /// [GenWindow].
 fn post_generator_set(db: &mut Database, name: &str, value: i64) {
-    let key = name.to_ascii_uppercase();
+    let key = name.to_string();
     db.gen_cache.insert(key.clone(), value);
     if let Some(w) = db.windows.last_mut() {
         w.gen.dfw.insert(key);
@@ -6881,7 +6881,7 @@ fn gen_cached(db: &Database, name: &str) -> Option<i64> {
     if !gen_cache_active(db) {
         return None;
     }
-    db.gen_cache.get(&name.to_ascii_uppercase()).copied()
+    db.gen_cache.get(name).copied()
 }
 
 /// One draw through the engine's DPM_gen_id shape: a cached name draws
@@ -6901,7 +6901,7 @@ fn gen_bump_through_cache(
     }
     if let Some(cur) = gen_cached(db, name) {
         let new_val = cur.wrapping_add(step);
-        db.gen_cache.insert(name.to_ascii_uppercase(), new_val);
+        db.gen_cache.insert(name.to_string(), new_val);
         return Ok(new_val);
     }
     let new_val = fire_crab_ods::gen::bump(work, db.page_size, id, step)?;
@@ -19678,7 +19678,7 @@ fn fk_trigger_parent_cols(db: &Database, table: &str, trigs: &[String]) -> Optio
     let mut out: Vec<String> = Vec::new();
     for_each_catalog_record(db, rel, &fmts, usize::MAX, |values| {
         let Some(Value::Text(dep)) = values.get(dep_f) else { return };
-        if !trigs.iter().any(|t| t.eq_ignore_ascii_case(dep.trim_end())) {
+        if !trigs.iter().any(|t| t == dep.trim_end()) {
             return;
         }
         let Some(Value::Text(on)) = values.get(on_f) else { return };
@@ -30096,16 +30096,14 @@ fn parse_trig_block(
                 // must be unconditional - an empty condition list - or fc
                 // would store a procedure it could not itself run.
                 let mut catch_all = false;
-                for part in conds_txt.split(',') {
+                let written = s[after_when..after_when + do_kw].trim();
+                for (part, written) in conds_txt.split(',').zip(written.split(',')) {
                     let words: Vec<&str> = part.split_whitespace().collect();
                     match words.as_slice() {
                         ["ANY"] => catch_all = true,
-                        ["EXCEPTION", n] => {
-                            let n = n.trim_matches('"').to_string();
-                            if !ident_ok(&n) {
-                                return None;
-                            }
-                            names.push(HandlerCond::Exception(n));
+                        ["EXCEPTION", _] => {
+                            // (from the text as written: `"ex"` is not EX)
+                            names.push(HandlerCond::Exception(canon_ident(written.split_whitespace().nth(1)?)?));
                         }
                         ["GDSCODE", n] => {
                             // the BLR stores the name UPPERCASED; an
@@ -34464,7 +34462,6 @@ fn plan_create_trigger_strict(sql: &str, db: &Option<Database>) -> Option<(Plan,
             collect_gen_names(e, &mut names);
         }
         for n in names {
-            let n = n.to_ascii_uppercase();
             if !generators.iter().any(|g| *g == n) {
                 generators.push(n);
             }
@@ -50519,7 +50516,7 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
         // the WHERE's then all the SET's - a different sequence of
         // values. Refuse rather than answer it.
         if sets.iter().any(|(_, sv)| {
-            matches!(sv, SetVal::Gen(n, _) if n.eq_ignore_ascii_case(&g.name))
+            matches!(sv, SetVal::Gen(n, _) if *n == g.name)
         }) {
             return None;
         }
@@ -50604,7 +50601,7 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
     let drawn = draws_resolved(filter.is_some());
     if !drawn.is_empty()
         && (!index_key_fids(db, rel, descs).is_empty()
-            || sets.iter().any(|(_, sv)| matches!(sv, SetVal::Gen(n, _) if drawn.contains(&n.to_ascii_uppercase()))))
+            || sets.iter().any(|(_, sv)| matches!(sv, SetVal::Gen(n, _) if drawn.contains(n))))
     {
         return None;
     }
@@ -51389,7 +51386,7 @@ fn gen_filter_failed_at(db: &mut Database, at: i32) {
     let Some((name, trail)) = GEN_FILTER_TRAIL.with(|t| t.borrow_mut().take()) else { return };
     let Some(v) = usize::try_from(at).ok().and_then(|i| trail.get(i)).copied() else { return };
     if gen_cached(db, &name).is_some() {
-        db.gen_cache.insert(name.to_ascii_uppercase(), v);
+        db.gen_cache.insert(name.to_string(), v);
     } else {
         burn_generator(db, &name, v);
     }
@@ -54443,7 +54440,7 @@ fn execute_dml_collecting_inner(
                         collect_dml_targets_drawing(db, &mut work, *rel, formats, g)?;
                     if let Some(v) = last {
                         if gen_cached(db, &g.name).is_some() {
-                            db.gen_cache.insert(g.name.to_ascii_uppercase(), v);
+                            db.gen_cache.insert(g.name.clone(), v);
                         } else {
                             burn_generator(db, &g.name, v);
                         }
@@ -54975,7 +54972,7 @@ fn execute_dml_collecting_inner(
                         collect_dml_targets_drawing(db, &mut work, *rel, formats, g)?;
                     if let Some(v) = last {
                         if gen_cached(db, &g.name).is_some() {
-                            db.gen_cache.insert(g.name.to_ascii_uppercase(), v);
+                            db.gen_cache.insert(g.name.clone(), v);
                         } else {
                             burn_generator(db, &g.name, v);
                         }
@@ -85478,7 +85475,7 @@ fn plan_query_inner_at_body(
             sql: opt_sql.clone(),
         });
         // (a select list drawing OTHER generators is the same either way)
-        let shared = gen_cols.iter().any(|g| drawn.contains(&g.name.to_ascii_uppercase()));
+        let shared = gen_cols.iter().any(|g| drawn.contains(&g.name));
         if filter_draws && (!windows.is_empty() || (shared && order_by.is_empty())) {
             return None;
         }
@@ -99187,7 +99184,7 @@ fn persist_generators(db: Option<&mut Database>, writes: &[(String, i64)]) {
         .iter()
         .partition(|(name, _)| gen_cached(db, name).is_some());
     for (name, val) in &cached {
-        db.gen_cache.insert(name.to_ascii_uppercase(), *val);
+        db.gen_cache.insert(name.to_string(), *val);
     }
     if paged.is_empty() {
         return;
@@ -99416,7 +99413,7 @@ fn gen_draw(name: &str, step: Option<i64>) -> Result<i64, EvalErr> {
     if is_random(name) {
         return Ok(random_bits());
     }
-    let key = name.to_ascii_uppercase();
+    let key = name.to_string();
     let have = GEN_RUN.with(|m| m.borrow().get(&key).copied());
     let (base, incr) = match have {
         Some(e) => e,
@@ -99723,7 +99720,7 @@ fn advance_generators(
         if is_random(name) {
             continue;
         }
-        let key = name.to_ascii_uppercase();
+        let key = name.to_string();
         if !running.contains_key(&key) {
             // the transaction cache first, like every generator read -
             // see [GenWindow]; a generator this op's filter already drew
@@ -99745,9 +99742,9 @@ fn advance_generators(
                 values[*idx] = Value::Int(random_bits());
                 continue;
             }
-            let key = name.to_ascii_uppercase();
-            let step = step.unwrap_or_else(|| *incr.get(&key).unwrap_or(&1));
-            let v = running.get_mut(&key).unwrap();
+            let key = name.as_str();
+            let step = step.unwrap_or_else(|| *incr.get(key).unwrap_or(&1));
+            let v = running.get_mut(key).unwrap();
             *v = v.wrapping_add(step);
             values[*idx] = Value::Int(*v);
         }
@@ -115314,7 +115311,7 @@ fn resolve_expr_inner(
             // for the length of this resolution
             let db: &Database = unsafe { &*GEN_DRAW_OK.with(|c| c.get())? };
             generator_info(db, name)?;
-            GEN_DRAW_SEEN.with(|c| c.borrow_mut().push(name.to_ascii_uppercase()));
+            GEN_DRAW_SEEN.with(|c| c.borrow_mut().push(name.clone()));
             Expr::GenDraw(name.clone(), *step)
         }
         RawExpr::Gen { slot: None, .. } => return None,
@@ -137022,6 +137019,22 @@ fn numeric_tok(s: &str, b: &[u8], start: usize, i: &mut usize) -> Option<Tok> {
 /// tokens (only valid in HAVING - WHERE resolution rejects them).
 /// Anything else (parentheses, functions, other operators) returns None,
 /// so an unsupported predicate falls back rather than answering wrong.
+/// Where the call of a stored function that a quoted or a packaged name
+/// begins (`"f"(..)`, `PK.F(..)`) ends, in a condition that may call one
+/// ([LEX_USER_FNS]); `at` is the end of the name.
+fn stored_call_end(b: &[u8], at: usize, name: &str) -> Option<usize> {
+    let open = (at..b.len()).find(|j| !b[*j].is_ascii_whitespace()).filter(|j| b[*j] == b'(')?;
+    let known = LEX_USER_FNS.with(|a| a.get())
+        && LEX_WHERE.with(|a| a.get())
+        && USER_FNS.with(|m| m.borrow().contains_key(name));
+    if !known {
+        return None;
+    }
+    let close = matching_paren(b, open)?;
+    FN_LEXED.with(|f| f.set(true));
+    Some(close)
+}
+
 fn tokenize(s: &str) -> Option<Vec<Tok>> {
     let b = s.as_bytes();
     let chars: Vec<char> = s.chars().collect();
@@ -137202,6 +137215,11 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
             // `"A"` is `A`, `t."a"` is `T.a`)
             b'"' => {
                 let (name, end) = scan_canon_ref(s, i, 3, false)?;
+                if let Some(close) = stored_call_end(b, end, &name) {
+                    out.push(Tok::FnExpr(parse_raw_expr_any(&s[i..=close])?));
+                    i = close + 1;
+                    continue;
+                }
                 i = end;
                 out.push(Tok::Ident(name));
             }
@@ -137223,6 +137241,11 @@ fn tokenize(s: &str) -> Option<Vec<Tok>> {
                     && b.get(i + 1).is_some_and(|n| is_ident_byte(*n) || *n == b'"')
                 {
                     let (name, end) = scan_canon_ref(s, start, 3, false)?;
+                    if let Some(close) = stored_call_end(b, end, &name) {
+                        out.push(Tok::FnExpr(parse_raw_expr_any(&s[start..=close])?));
+                        i = close + 1;
+                        continue;
+                    }
                     i = end;
                     out.push(Tok::Ident(name));
                     continue;
@@ -140863,7 +140886,7 @@ impl Thrown {
         let (codes, sqlcode, state) = eval_identity(&err);
         match c {
             HandlerCond::Exception(n) => match self {
-                Thrown::User(r) => n.eq_ignore_ascii_case(&r.name),
+                Thrown::User(r) => *n == r.name,
                 // A USER EXCEPTION RAISED IN A CALLEE is still that
                 // exception: the call hands it back as the callee's whole
                 // vector, `At procedure` frames wrapped round it, and the
@@ -140877,7 +140900,7 @@ impl Thrown {
                         e = inner;
                     }
                     matches!(e, EvalErr::UserException { name, .. }
-                        if name.eq_ignore_ascii_case(&quoted_qualified(n)))
+                        if *name == quoted_qualified(n))
                 }
             },
             HandlerCond::Gds(n) => crate::gdscodes::entry_by_name(n)
@@ -151193,7 +151216,7 @@ const FN_READS: [&str; 6] = ["SELECT", "GEN_ID", "NEXT", "RDB$SET_CONTEXT", "CUR
 
 /// Is none of these words in the function's body, nor in that of one it calls?
 fn user_fn_keeps_to(db: &Database, name: &str, words: &[&str], seen: &mut Vec<String>) -> bool {
-    let key = name.to_ascii_uppercase();
+    let key = name.to_string();
     if seen.contains(&key) {
         return true;
     }
@@ -151326,7 +151349,7 @@ fn fn_memo_val(id: u32, name: &str, args: &[Expr], values: &[Value]) -> Result<V
     // keyed by the function's NAME, not the call's id: a pure function's
     // answer is its arguments', and a correlated subquery re-planned at
     // the fetch mints new ids for the same calls
-    let key = (name.to_ascii_uppercase(), format!("{:?}", argv));
+    let key = (name.to_string(), format!("{:?}", argv));
     match FN_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).cloned())) {
         Some(r) => r,
         None => {
@@ -151385,7 +151408,7 @@ fn memo_fn_rows(
             }
             let mut progressed = false;
             for (id, name, argv) in misses {
-                let key = (name.to_ascii_uppercase(), format!("{:?}", argv));
+                let key = (name.to_string(), format!("{:?}", argv));
                 if memo.contains_key(&key) {
                     continue;
                 }
@@ -170257,7 +170280,7 @@ fn generator_info(db: &Database, name: &str) -> Option<(i64, i64)> {
             return;
         }
         if let Some(Value::Text(n)) = row.get(name_fid) {
-            if n.trim_end_matches(' ').eq_ignore_ascii_case(want) {
+            if n.trim_end_matches(' ') == want {
                 if let Some(Value::Int(id)) = row.get(id_fid) {
                     let incr = match row.get(incr_fid) {
                         Some(Value::Int(v)) => *v,
@@ -170305,7 +170328,7 @@ fn gen_id_increment(
     // in on - see [GenWindow]
     if let Some(cur) = gen_cached(db, name) {
         let new_val = cur.wrapping_add(step);
-        db.gen_cache.insert(name.to_ascii_uppercase(), new_val);
+        db.gen_cache.insert(name.to_string(), new_val);
         return Ok(new_val);
     }
     let current = read_generator_value(db, name).unwrap_or(0);

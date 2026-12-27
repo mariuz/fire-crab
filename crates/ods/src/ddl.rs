@@ -7324,7 +7324,7 @@ pub fn create_user_trigger(
             }
             if relation_trigger_names(file, page_size, t)
                 .iter()
-                .any(|n| n.eq_ignore_ascii_case(&def.name))
+                .any(|n| *n == def.name)
             {
                 return Err(format!("trigger {} already exists", def.name));
             }

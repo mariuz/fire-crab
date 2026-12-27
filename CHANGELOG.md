@@ -209,12 +209,14 @@ The upstream suite: 1271 of 2893.
   alphabet's; CHECK constraints go by the same rule (40 of 40 random tables the same).
 - A procedure of a package that calls a function of its package, where a function outside has the same
   name, called the one outside.
+- Of two names that differ only in case (`"sq"` beside SQ), draws, `WHEN EXCEPTION`, CREATE TRIGGER and the
+  kept results of functions could take the other one.
 - `EXECUTE PROCEDURE` of a packaged or quoted selectable procedure answered NULL for its outputs.
 
 **Converted**
 - MAX / MIN of a text whose column ignores case or accents: over joins, inside IIF and in HAVING.
 - Quoted functions, packages and their members called from statements, bodies and other packages;
-  packaged procedures run from their BLR; a domain's CHECK on a quoted column.
+  quoted and packaged functions in a WHERE; packaged procedures run from their BLR; a domain's CHECK on a quoted column.
 - `CREATE OR ALTER SEQUENCE` and `IF [NOT] EXISTS` with a quoted sequence.
 
 **Faster**
@@ -225,7 +227,7 @@ The upstream suite: 1271 of 2893.
 - A join whose ON equals an indexed number column opens its smaller side first and reads the larger one by
   those keys: 2000 x 20000 rows 8.0 ms from 29, the engine 7.2; a LEFT JOIN 9.7 from 31.
 
-Gates: `quotedbody`, `collagg`, `keyedjoin` (new), `trigorder` (extended: the engine also runs over this server's file).
+Gates: `quotedbody`, `collagg`, `nametwins`, `keyedjoin` (new), `trigorder` (extended: the engine also runs over this server's file).
 
 ## v0.5.79 — 2026-12-27
 
