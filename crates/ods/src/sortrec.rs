@@ -220,6 +220,27 @@ pub fn cmp_tie(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     Ordering::Equal
 }
 
+/// The order in which triggers that SHARE a position fire. Every place
+/// the engine lists them reads RDB$TRIGGERS `SORTED BY
+/// RDB$TRIGGER_SEQUENCE` (DdlNodes.epp's summary writer, met.epp's scan of
+/// the database triggers), and a tie there is the sort record's: four
+/// bytes of key, one null flag for each of the five fields the request
+/// reads, then RDB$TRIGGER_NAME - so the name starts one byte into a long
+/// and its characters weigh from the last of each long to the first.
+/// `ZA_T`, `MB_T`, `AC_T` fire in that order and `X3_T`, `X1_T`, `X2_T` by
+/// their digit; CHECK_13 judges a row before CHECK_3. (Neither the names'
+/// own order nor that of creation; measured, 40 tables of random names.)
+pub fn cmp_trigger_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let record = |n: &str| {
+        let mut r = vec![b' '; n.len().max(252) + 4];
+        r[0] = 0;
+        r[1..=n.len()].copy_from_slice(n.as_bytes());
+        r.truncate(256);
+        r
+    };
+    cmp_tie(&record(a), &record(b))
+}
+
 /// Write one field's `MOV_move` bytes at its data offset; NULL leaves
 /// the zeros and the caller sets the flag. Returns false for a value
 /// the port cannot render (the caller declines the sort).
@@ -558,5 +579,18 @@ mod tests {
         // nullflag + int, twice: 1, (4..8), 9, (12..16) -> 16.
         assert_eq!(key_region_len(&[(dtype::LONG, 4, 0), (dtype::LONG, 4, 0)]), 16);
         assert_eq!(key_region_len(&[(dtype::LONG, 4, 0)]), 8);
+    }
+
+    #[test]
+    fn triggers_of_one_position_fire_by_the_sort_record() {
+        let sorted = |l: &[&str]| {
+            let mut v = l.to_vec();
+            v.sort_by(|a, b| super::cmp_trigger_names(a, b));
+            v.join(" ")
+        };
+        assert_eq!(sorted(&["AC_T", "MB_T", "ZA_T"]), "ZA_T MB_T AC_T");
+        assert_eq!(sorted(&["X3_T", "X1_T", "X2_T"]), "X1_T X2_T X3_T");
+        assert_eq!(sorted(&["AC12", "MB1", "ZA"]), "ZA MB1 AC12");
+        assert_eq!(sorted(&["CHECK_3", "CHECK_13", "CHECK_1"]), "CHECK_1 CHECK_13 CHECK_3");
     }
 }

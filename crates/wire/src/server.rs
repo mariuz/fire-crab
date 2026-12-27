@@ -22105,7 +22105,7 @@ struct TrigDef {
     /// BEFORE (true) or AFTER - a BEFORE trigger may still change what
     /// is stored, an AFTER one only acts
     before: bool,
-    /// RDB$TRIGGER_SEQUENCE; the engine fires by this, then by name
+    /// RDB$TRIGGER_SEQUENCE; the engine fires by this
     seq: i64,
     /// RDB$TRIGGER_SOURCE - everything after `AS`
     source: String,
@@ -22282,15 +22282,8 @@ fn db_triggers(db: &Database, event: i64) -> Option<Vec<TrigDef>> {
     if refuse {
         return None;
     }
-    // POSITION (RDB$TRIGGER_SEQUENCE) is the only order the engine
-    // guarantees; among triggers that SHARE a position it fires in
-    // catalog/creation order, NOT by name (measured: three BEFORE INSERT
-    // at position 0 created za/mb/ac fire ZMA - creation order - where a
-    // name sort gives AMZ). `out` is collected in storage (creation)
-    // order and sort_by is STABLE, so sorting on the sequence alone keeps
-    // that order for equal positions; the old `.then_with(name)` forced a
-    // wrong alphabetical tiebreak that changed the final NEW/row value.
-    out.sort_by(|a, b| a.seq.cmp(&b.seq));
+    // by POSITION, and within one by the engine's sort record
+    out.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| fire_crab_ods::sortrec::cmp_trigger_names(&a.name, &b.name)));
     // every body must be one this server can RUN, and the exceptions it
     // names resolved while the catalog is in reach - the same two things
     // [user_triggers] settles for a relation's
@@ -22455,15 +22448,8 @@ fn ddl_triggers(db: &Database, event: u32, before: bool) -> Option<Vec<TrigDef>>
     if refuse {
         return None;
     }
-    // POSITION (RDB$TRIGGER_SEQUENCE) is the only order the engine
-    // guarantees; among triggers that SHARE a position it fires in
-    // catalog/creation order, NOT by name (measured: three BEFORE INSERT
-    // at position 0 created za/mb/ac fire ZMA - creation order - where a
-    // name sort gives AMZ). `out` is collected in storage (creation)
-    // order and sort_by is STABLE, so sorting on the sequence alone keeps
-    // that order for equal positions; the old `.then_with(name)` forced a
-    // wrong alphabetical tiebreak that changed the final NEW/row value.
-    out.sort_by(|a, b| a.seq.cmp(&b.seq));
+    // by POSITION, and within one by the engine's sort record
+    out.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| fire_crab_ods::sortrec::cmp_trigger_names(&a.name, &b.name)));
     for t in out.iter_mut() {
         let (body, _) = trig_body_of(t)?;
         if !trig_body_inlineable(&body, "") {
@@ -23504,15 +23490,8 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
     if refuse {
         return None;
     }
-    // POSITION (RDB$TRIGGER_SEQUENCE) is the only order the engine
-    // guarantees; among triggers that SHARE a position it fires in
-    // catalog/creation order, NOT by name (measured: three BEFORE INSERT
-    // at position 0 created za/mb/ac fire ZMA - creation order - where a
-    // name sort gives AMZ). `out` is collected in storage (creation)
-    // order and sort_by is STABLE, so sorting on the sequence alone keeps
-    // that order for equal positions; the old `.then_with(name)` forced a
-    // wrong alphabetical tiebreak that changed the final NEW/row value.
-    out.sort_by(|a, b| a.seq.cmp(&b.seq));
+    // by POSITION, and within one by the engine's sort record
+    out.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| fire_crab_ods::sortrec::cmp_trigger_names(&a.name, &b.name)));
     // EVERY body must be interpretable HERE, at prepare: a trigger this
     // server cannot run must refuse the statement, not fail half way
     // through a write
@@ -24087,18 +24066,20 @@ fn check_predicates_uncached(
         DmlGuard::Delete => 1, // unreachable - Delete returned above
     };
     let mut sources: Vec<(String, String)> = Vec::new(); // (source, trigger)
-    for (trig, ttype, r, n) in blobs {
+    // ...and they judge the row in the order they fire: which of two broken
+    // constraints the refusal names is the first one's
+    blobs.sort_by(|a, b| {
+        (a.1 != want_type)
+            .cmp(&(b.1 != want_type))
+            .then_with(|| fire_crab_ods::sortrec::cmp_trigger_names(&a.0, &b.0))
+    });
+    for (trig, _, r, n) in blobs {
         let bytes = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, r, n)?;
         // an engine-built CHECK source may carry comments the predicate
         // parser does not know (review-caught)
         let text = strip_sql_comments(&String::from_utf8(bytes).ok()?);
-        match sources.iter_mut().find(|(s, _)| *s == text) {
-            Some(entry) => {
-                if ttype == want_type {
-                    entry.1 = trig;
-                }
-            }
-            None => sources.push((text, trig)),
+        if !sources.iter().any(|(s, _)| *s == text) {
+            sources.push((text, trig));
         }
     }
     // trigger name -> owning constraint (RDB$CHECK_CONSTRAINTS carries

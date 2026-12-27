@@ -11128,9 +11128,6 @@ impl<'a> Exec<'a> {
                 checks.push(triggers.len());
             }
 
-            if !t.system && triggers.iter().any(|o| !o.system && o.sequence == sequence && (1..=3).any(|a| [true, false].iter().any(|b| o.fires(*b, a) && t.fires(*b, a)))) {
-                return no("two triggers of one sequence for one event (their order is the catalog's)");
-            }
             triggers.push(t);
         }
         if !checks.is_empty() {
@@ -11176,7 +11173,11 @@ impl<'a> Exec<'a> {
         // RelationNode::makeVersion... the runtime list (DdlNodes.epp): the
         // user's triggers by sequence, then the system's by sequence - a
         // CHECK judges what the user's BEFORE triggers have made of the record
-        triggers.sort_by_key(|t| (t.system, t.sequence));
+        triggers.sort_by(|a, b| {
+            (a.system, a.sequence)
+                .cmp(&(b.system, b.sequence))
+                .then_with(|| fire_crab_ods::sortrec::cmp_trigger_names(&a.name, &b.name))
+        });
         let (ic, rows) = self.catalog("RDB$INDICES")?;
         let (fc, rows) = self.catalog("RDB$RELATION_FIELDS")?;
         let mut sources = Vec::new();

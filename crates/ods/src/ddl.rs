@@ -1538,7 +1538,7 @@ fn rebuild_runtime_blob(
 /// then the CONSTRAINT triggers (system flag 3..5, or a user-flag trigger
 /// a CHECK / FOREIGN KEY constraint names), each pass `SORTED BY
 /// RDB$TRIGGER_SEQUENCE`, inactive triggers skipped. Within a position
-/// the pass lists lexically (probed: CHECK_10 before CHECK_7). The
+/// the sort record decides ([crate::sortrec::cmp_trigger_names]). The
 /// split is not cosmetic: on the employee sample a BEFORE INSERT
 /// `SET_EMP_NO` at position 0 must run before `CHECK_3` at position 0,
 /// or a row that fails its check never draws the generator the engine
@@ -1640,8 +1640,9 @@ fn relation_trigger_names(file: &crate::Image, page_size: usize, table: &str) ->
             user.push((seq, name));
         }
     });
-    user.sort();
-    constraint.sort();
+    for l in [&mut user, &mut constraint] {
+        l.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| crate::sortrec::cmp_trigger_names(&a.1, &b.1)));
+    }
     user.into_iter().chain(constraint).map(|(_, n)| n).collect()
 }
 
