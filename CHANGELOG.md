@@ -196,6 +196,36 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-27 — conditions and stored functions anywhere in a routine, faster DDL (`ods`, `dsql`, `exe`, `wire`)
+
+- **A routine's body calls stored functions wherever it has an expression**:
+  in an INSERT's or UPDATE's values, a WHERE, a loop's condition, an
+  argument, an exception's message, a cursor's query, a view's column. Such
+  a CREATE was refused unless the whole body ran as BLR. The stored BLR is
+  the engine's.
+- **A condition is a value**: `return A > B`, `X = (A is null)`, a boolean
+  function alone as a WHERE or an IF, in bodies and in views.
+- Also taken in a body: `UPDATE T A SET A.COL = ..`, `RDB$DB_KEY`, FIRST /
+  ROWS / ORDER BY in a subselect used as a value, FIRST / SKIP / ROWS /
+  FETCH over a join, `AS CURSOR` over a join, any expression as an
+  exception's message or as an argument of EXECUTE PROCEDURE and EXECUTE
+  STATEMENT, a call without arguments where every input has a default.
+- A view over a derived table numbered the streams after it one too low in
+  its stored BLR.
+- **CREATE and ALTER of a routine in a large schema are faster.** Every
+  parameter of every stored function read all of RDB$FIELDS, several times
+  a statement. The rows are read once for the pages they stand on. In the
+  OLTP-EMUL schema (117 procedures, 32 functions), a CREATE OR ALTER
+  PROCEDURE: 782 ms to 131 (the engine 53).
+- **ORDER BY .. FIRST n keeps n rows**, and lets go of a row that sorts
+  behind the n-th before reading its other columns. FIRST 10 of 20,000 by an
+  unindexed column: 6.5 times the engine's time to 1.6 - 2.0.
+- OLTP-EMUL's build: 161 statements refused, from 202; 58 of 99 views (31),
+  40 of 117 procedures (31), 16 of 32 functions (12).
+- Gate `serve-real-psqlcalls`: the routines' stored BLR beside the engine's,
+  39 bodies run on both, with the tables they write, and the file read by
+  the engine.
+
 ## v0.5.77 — 2026-12-27
 
 STARTING, LIKE 'x%', IS NULL, IN lists, IS NOT DISTINCT FROM and more

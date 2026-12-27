@@ -105,8 +105,15 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       2026-12-16: step (1) is measured, `qa/oltp-emul.sh`, weekly in `oltp-emul.yml` and on the status page.
       The engine builds all of it; here 359 statements are refused (174 in the DDL script) and the database
       ends with 39 of 57 tables, 5 of 99 views, 28 of 117 procedures, 7 of 32 functions. Ranked (`FC_SRV_TRACE=1`):
-      (The first blocker, a user collation as a column's, answers since 2026-12-27: re-measure.) Then: `return <boolean expression>` and
-      `return fn(..)` in a function body, `for with .. select`, `execute statement (..) (..)`.
+      2026-12-27, after calls and conditions in bodies (`qa/serve-real-psqlcalls.sh`): 161 statements
+      refused (202 in v0.5.77), 54 of 57 tables, 58 of 99 views, 40 of 117 procedures, 16 of 32 functions.
+      Of 274 routines and views replayed each into the engine's whole schema, 104 are refused (162 the same
+      morning). Left, by weight: `FOR WITH .. AS` (several CTEs, recursive ones, CTEs over CTEs) and derived tables
+      over derived tables in bodies; views whose FROM is a derived table over a join, a UNION with a branch
+      over a join, a view over a procedure (measured: RDB$VIEW_RELATIONS context type 2, a type-5
+      dependency, blr_procedure2 with a context); an aggregate over an expression of several columns of a
+      join; `DELETE / UPDATE .. WHERE CURRENT OF` a FOR's cursor over a join; `gen_id(G, FN())`; a cursor
+      declared over an expression; MON$ views.
 - [ ] **P3** System packages, batch API, `ON EXTERNAL`, UDR / plugins, trace, encryption, replication,
       Windows / XNET, external tables.
 - [ ] **P4** A Rust fbclient; standalone isql / gbak / gfix / gsec / nbackup; decide on gpre / qli.
@@ -606,6 +613,9 @@ What it takes to make it a workflow, in the order to do it:
       --call-graph dwarf --user-callchains` works at perf_event_paranoid 2. Next: a keyed scan
       fetches each hit by record number - its data page found through the pointer pages again and
       the whole record presented (25% of an index range).
+      DONE 2026-12-27: ORDER BY unindexed .. FIRST 10 6.5x to 1.6-2.0x; CREATE OR ALTER PROCEDURE in OLTP-EMUL's
+      schema 782 ms to 131 (the engine 53) - what is left there is RDB$FUNCTION rows read per statement
+      and the parameter domains' old rows found by whole walks (`delete_catalog_rows`, `next_domain_numbers`).
       DONE 2026-12-26: keyed hits page by page; deferred packets (ptype_lazy_send) took a key
       lookup from 0.61 to 0.38 ms - most of a small statement was round trips, not CPU.
 - [ ] **SPEED, beside the engine** (`qa/bench.sh`; 2026-12-12 after the catalog memo: small statements

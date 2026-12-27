@@ -1423,6 +1423,8 @@ struct SubQ {
     /// an EXISTS's own ORDER BY, kept in its rse as it was written though
     /// nothing is answered in order (measured): columns only, true = DESC
     sort: Vec<(bool, Val)>,
+    /// a scalar subquery's FIRST / ROWS n
+    first: Option<Val>,
 }
 
 /// Stamp every subquery stream under a cursor's rse with the cursor
@@ -2450,7 +2452,7 @@ impl<'a> P<'a> {
                     let st = &self.streams[idx];
                     if st.derived.is_none()
                         && catalog_columns(&st.name)
-                            .is_some_and(|cols| !cols.contains(&name.to_string()))
+                            .is_some_and(|cols| name != "RDB$DB_KEY" && !cols.contains(&name.to_string()))
                     {
                         return None;
                     }
@@ -2498,7 +2500,7 @@ impl<'a> P<'a> {
                     let st = &self.streams[idx];
                     if st.derived.is_none()
                         && catalog_columns(&st.name)
-                            .is_some_and(|cols| !cols.contains(&name.to_string()))
+                            .is_some_and(|cols| name != "RDB$DB_KEY" && !cols.contains(&name.to_string()))
                     {
                         return None;
                     }
@@ -2536,6 +2538,9 @@ impl<'a> P<'a> {
     /// or the inner aggregate's (ctx + 1))
     fn stream_col_val(&self, idx: usize, name: &str) -> Option<Val> {
         let ctx = idx as u8 + self.base;
+        if name == "RDB$DB_KEY" && self.streams[idx].proc_args.is_some() {
+            return None;
+        }
         if let Some(d) = &self.streams[idx].derived {
             let (_, inner) = d.cols.iter().find(|(o, _)| o == name)?;
             let expr_ctx = if d.agg.is_some() { ctx + 1 } else { ctx };
@@ -3474,6 +3479,11 @@ impl<'a> P<'a> {
                 return self.subselect_union();
             }
         }
+        let mut first = None;
+        if allow_agg && matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "FIRST") {
+            self.i += 1;
+            first = Some(self.limit_operand()?);
+        }
         // capture the select list positionally; resolve after the
         // stream exists
         let mut col: Option<(Option<String>, String)> = None;
@@ -3755,7 +3765,7 @@ impl<'a> P<'a> {
                 None
             };
             let mut sort: Vec<(bool, Val)> = Vec::new();
-            if !need_col && self.kw("ORDER") {
+            if (!need_col || (allow_agg && agg.is_none())) && self.kw("ORDER") {
                 if !self.kw("BY") {
                     return None;
                 }
@@ -3768,12 +3778,20 @@ impl<'a> P<'a> {
                         let _ = self.kw("ASC");
                         false
                     };
+                    let key = if need_col { self.nulls_placement(key)? } else { key };
                     sort.push((descending, key));
                     if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
                         break;
                     }
                     self.i += 1;
                 }
+            }
+            if allow_agg && first.is_none() && self.kw("ROWS") {
+                first = Some(self.row_count()?);
+            }
+            // (over an aggregate's one row: unmeasured)
+            if first.is_some() && agg.is_some() {
+                return None;
             }
             Some((col, expr, agg, wher, sort))
         })();
@@ -3794,7 +3812,19 @@ impl<'a> P<'a> {
             union_: None,
             more: aggs,
             sort,
+            first,
         })
+    }
+
+    /// A FIRST / ROWS count: a number, or a variable in its colon.
+    fn row_count(&mut self) -> Option<Val> {
+        let n = match self.t.get(self.i)? {
+            Tok::Int(n) => Val::Int(i32::try_from(*n).ok()?),
+            Tok::Colon => return self.val().filter(|v| matches!(v, Val::InParam(_) | Val::LocalVar(_))),
+            _ => return None,
+        };
+        self.i += 1;
+        Some(n)
     }
 
     /// The UNION ALL subquery: `(SELECT c FROM t [WHERE ...] UNION
@@ -3971,6 +4001,7 @@ impl<'a> P<'a> {
             union_: Some(SubUnion { branches }),
             more: Vec::new(),
             sort: Vec::new(),
+            first: None,
         })
     }
 
@@ -5447,6 +5478,15 @@ impl<'a> P<'a> {
     /// A derived table with an aggregate inside occupies the context after
     /// its own too (the aggregate node's); claim it so later streams number
     /// past it (measured: a join to such a table takes context 2)
+    /// A stream of a view's FROM, and the contexts a derived one's own
+    /// streams take after it. Where it stands.
+    fn push_view_stream(&mut self, st: Stream) -> usize {
+        self.streams.push(st.clone());
+        let at = self.streams.len() - 1;
+        self.claim_derived_agg_slot(&st);
+        at
+    }
+
     fn claim_derived_agg_slot(&mut self, st: &Stream) {
         // a derived table's WINDOWS occupy the contexts after its own, as
         // does each inner JOIN step (the steps number past the relation)
@@ -5700,6 +5740,9 @@ impl<'a> P<'a> {
             }
             Val::Null => BranchDsc::Skip,
             Val::Cast(d, _) => dsc_to_branch(*d)?,
+            Val::Fn(name, _) => dsc_to_branch(function_type(name)?)?,
+            Val::SubFn(name, _) => dsc_to_branch(function_type(&format!("declared {name}"))?)?,
+            Val::CurrentTransaction | Val::CurrentConnection => BranchDsc::Exact(blr::INT64, 0),
             // a routine's parameter or local: its DECLARED type
             Val::InParam(i) => dsc_to_branch(*self.var_dscs.get(self.in_params.get(*i as usize)?)?)?,
             Val::LocalVar(i) => {
@@ -7186,7 +7229,8 @@ impl<'a> P<'a> {
             Val::Field(c, n) => matches!(self.field_dsc(*c, n), Some(Dsc::Boolean)),
             Val::Cast(d, _) => matches!(d, Dsc::Boolean),
             // a stored function's call, and a variable, by their declared type
-            Val::Fn(name, _) => BOOL_FUNCS.with(|f| f.borrow().iter().any(|n| n == name)),
+            Val::Fn(name, _) => matches!(function_type(name), Some(Dsc::Boolean)),
+            Val::SubFn(name, _) => matches!(function_type(&format!("declared {name}")), Some(Dsc::Boolean)),
             Val::LocalVar(_) | Val::InParam(_) => matches!(self.branch_dsc(&left), Some(BranchDsc::Boolean)),
             _ => false,
         };
@@ -7489,6 +7533,8 @@ fn emit_val(out: &mut Vec<u8>, v: &Val) {
 
 fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
     match v {
+        // the record's own key
+        Val::Field(ctx, name) if name == "RDB$DB_KEY" => out.extend_from_slice(&[blr::DBKEY, *ctx]),
         Val::Field(ctx, name) => {
             out.push(blr::FIELD);
             out.push(*ctx);
@@ -7730,10 +7776,15 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
                 emit_val(out, sub.expr.as_ref().unwrap_or(&Val::Fid(*agg_ctx, 0)));
             } else {
                 emit_stream(out, &sub.stream, sub.ctx);
+                if let Some(n) = &sub.first {
+                    out.push(blr::FIRST);
+                    emit_val(out, n);
+                }
                 if let Some(w) = &sub.wher {
                     out.push(blr::BOOLEAN);
                     emit_bool(out, w);
                 }
+                emit_sub_sort(out, sub);
                 out.push(blr::END);
                 emit_val(
                     out,
@@ -7950,13 +8001,7 @@ fn emit_bool_node(out: &mut Vec<u8>, b: &Bool) {
                 out.push(blr::BOOLEAN);
                 emit_bool(out, w);
             }
-            if !sub.sort.is_empty() {
-                out.push(blr::SORT);
-                out.push(sub.sort.len() as u8);
-                for (desc, k) in &sub.sort {
-                    emit_sort_key(out, *desc, k);
-                }
-            }
+            emit_sub_sort(out, sub);
             out.push(blr::END);
         }
         Bool::AnsiAny(op, left, sub) | Bool::AnsiAll(op, left, sub) => {
@@ -8384,6 +8429,16 @@ fn emit_derived_inner_stream(
         }
     }
     out.push(ctx);
+}
+
+fn emit_sub_sort(out: &mut Vec<u8>, sub: &SubQ) {
+    if !sub.sort.is_empty() {
+        out.push(blr::SORT);
+        out.push(sub.sort.len() as u8);
+        for (desc, k) in &sub.sort {
+            emit_sort_key(out, *desc, k);
+        }
+    }
 }
 
 fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
@@ -8929,12 +8984,12 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
     // the streams, exactly as the view's RSE numbers them
     let first = p.stream_item()?;
     // an alias-less derived table: its tables named for themselves (measured)
-    p.streams.push(first);
+    p.push_view_stream(first);
     if matches!(p.t.get(p.i), Some(Tok::Comma)) {
         while matches!(p.t.get(p.i), Some(Tok::Comma)) {
             p.i += 1;
             let st = p.stream_item()?;
-            p.streams.push(st);
+            p.push_view_stream(st);
         }
     } else {
         loop {
@@ -8953,7 +9008,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
                 return None;
             }
             let st = p.stream_item()?;
-            p.streams.push(st);
+            p.push_view_stream(st);
             if jt == JOIN_CROSS {
                 continue;
             }
@@ -9153,7 +9208,7 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    p.streams.push(first);
+    let mut outer_at = vec![p.push_view_stream(first)];
     // each chained join: (join-type byte - 0 for INNER, which emits NO
     // blr_join_type sub-clause; 1/2/3 for LEFT/RIGHT/FULL - and its ON)
     let mut joins: Vec<(u8, Bool)> = Vec::new();
@@ -9162,7 +9217,7 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         while matches!(p.t.get(p.i), Some(Tok::Comma)) {
             p.i += 1;
             let st = p.stream_item()?;
-            p.streams.push(st);
+            outer_at.push(p.push_view_stream(st));
         }
     } else {
         loop {
@@ -9188,7 +9243,7 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
                 return None;
             }
             let st = p.stream_item()?;
-            p.streams.push(st);
+            outer_at.push(p.push_view_stream(st));
             if jt == JOIN_CROSS {
                 joins.push((jt, Bool::Missing(Val::Null)));
                 continue;
@@ -9347,9 +9402,9 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
     if joins.is_empty() {
         // plain OUTER streams, side by side (subquery streams live
         // inside their own rses)
-        out.push(n_outer as u8);
-        for (i, st) in p.streams.iter().take(n_outer).enumerate() {
-            emit_stream(&mut out, st, (i + 1) as u8);
+        out.push(outer_at.len() as u8);
+        for &i in &outer_at {
+            emit_stream(&mut out, &p.streams[i], (i + 1) as u8);
         }
     } else {
         // one rse stream holding the join chain, nested LEFT: join k's
@@ -9361,6 +9416,7 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         fn emit_join_chain(
             out: &mut Vec<u8>,
             streams: &[Stream],
+            at: &[usize],
             joins: &[(u8, Bool)],
             k: usize,
         ) {
@@ -9371,8 +9427,8 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
             let (jt, on) = &joins[k - 1];
             out.push(blr::JOIN);
             out.push(2);
-            emit_join_chain(out, streams, joins, k - 1);
-            emit_stream(out, &streams[k], (k + 1) as u8);
+            emit_join_chain(out, streams, at, joins, k - 1);
+            emit_stream(out, &streams[at[k]], (at[k] + 1) as u8);
             if *jt == JOIN_CROSS {
                 out.push(blr::END);
                 return;
@@ -9385,7 +9441,7 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
             emit_bool(out, on);
             out.push(blr::END);
         }
-        emit_join_chain(&mut out, &p.streams, &joins, joins.len());
+        emit_join_chain(&mut out, &p.streams, &outer_at, &joins, joins.len());
     }
     if let Some(n) = &rows {
         out.push(blr::FIRST);
@@ -13423,7 +13479,7 @@ enum TrigStmt {
     /// EXECUTE PROCEDURE name [(inputs)] [RETURNING_VALUES :v, ...]
     ExecProc(String, Vec<Val>, Vec<u16>),
     /// EXCEPTION name; - blr_abort by name
-    ExceptionRaise(String, Option<String>),
+    ExceptionRaise(String, Option<Val>),
     /// `EXCEPTION <name> USING (<v>, ..)`: blr_abort with condition 7
     /// (blr_exception_params), the name, a word count, the values
     ExceptionUsing(String, Vec<Val>),
@@ -13953,6 +14009,17 @@ fn emit_trig_stmt(out: &mut Vec<u8>, st: &TrigStmt) {
 }
 
 /// The rse a FOR SELECT, a singular select or an INSERT's source runs over.
+fn emit_limits(out: &mut Vec<u8>, f: &ForSel) {
+    if let Some(v) = &f.first {
+        out.push(blr::FIRST);
+        emit_val(out, v);
+    }
+    if let Some(v) = &f.skip {
+        out.push(blr::SKIP);
+        emit_val(out, v);
+    }
+}
+
 fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
     out.push(blr::RSE);
     // a flat comma list counts every stream; a JOIN chain is one - and
@@ -14171,7 +14238,7 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
             out.push(blr::SKIP);
             emit_val(out, v);
         }
-    } else if let Some(cn) = &f.cursor {
+    } else if let Some(cn) = f.cursor.as_ref().filter(|_| f.joins.is_empty()) {
         // AS CURSOR: the name rides the relation2 alias
         // exactly like a DECLAREd cursor's - relation3 with
         // the same alias string inside a subroutine (probed)
@@ -14196,6 +14263,7 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
         if f.lock {
             out.push(blr::WRITELOCK);
         }
+        emit_limits(out, f);
         if let Some(b) = &f.boolean {
             out.push(blr::BOOLEAN);
             emit_bool(out, b);
@@ -14206,6 +14274,7 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
         // stream, the type (absent for INNER), the ON - or the
         // flat comma list
         emit_join_chain(out, &f.stream, f.ctx, &f.joins);
+        emit_limits(out, f);
         if let Some(b) = &f.boolean {
             out.push(blr::BOOLEAN);
             emit_bool(out, b);
@@ -14396,7 +14465,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                     out.push(name.len() as u8);
                     out.extend_from_slice(name.as_bytes());
                 }
-                Some(msg) => {
+                Some(Val::Str(msg)) => {
                     // condition 6: exception with a message override,
                     // then a blr_literal blr_text2 (charset 0, u16 length)
                     out.push(6);
@@ -14407,6 +14476,12 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                     out.extend_from_slice(&0u16.to_le_bytes());
                     out.extend_from_slice(&(msg.len() as u16).to_le_bytes());
                     out.extend_from_slice(msg.as_bytes());
+                }
+                Some(msg) => {
+                    out.push(6);
+                    out.push(name.len() as u8);
+                    out.extend_from_slice(name.as_bytes());
+                    emit_val(out, msg);
                 }
             }
         }
@@ -16124,9 +16199,6 @@ impl<'a> P<'a> {
             return None;
         }
         // joins beside FIRST/SKIP: unprobed
-        if !joins.is_empty() && (first.is_some() || skip.is_some()) {
-            return None;
-        }
         if aggregate && has_wins {
             // WINDOWS OVER THE AGGREGATE (measured): the aggregate takes the
             // next context and the windows the ones after it; every item and
@@ -16711,11 +16783,6 @@ impl<'a> P<'a> {
                 return None;
             }
             self.i += 1;
-            // FIRST/SKIP refuse beside the structures they always
-            // have - re-check now that they may have just appeared
-            if !joins.is_empty() {
-                return None;
-            }
         }
         // ROWS m TO n - the legacy row limits: first = (n - m) + 1
         // and skip = m - 1, both UNFOLDED arithmetic (probed)
@@ -16749,9 +16816,6 @@ impl<'a> P<'a> {
             } else {
                 // ROWS n alone is blr_first n (measured)
                 first = Some(Val::Int(m));
-            }
-            if !joins.is_empty() {
-                return None;
             }
         }
         self.skip_for_update()?;
@@ -16809,13 +16873,8 @@ impl<'a> P<'a> {
             if !self.kw("CURSOR") || !is_for {
                 return None;
             }
-            if aggregate
-                || first.is_some()
-                || skip.is_some()
-                || !joins.is_empty()
-                || has_wins
-                || stream.derived.is_some()
-            {
+            let plain = |st: &Stream| st.derived.is_none() && st.proc_args.is_none();
+            if aggregate || has_wins || !plain(&stream) || !joins.iter().all(|(_, st, ..)| plain(st)) {
                 return None;
             }
             // the cursor's select is a DERIVED TABLE: every column needs a
@@ -16856,8 +16915,18 @@ impl<'a> P<'a> {
                 return None;
             }
             if let Some(cn) = &cursor {
-                self.for_cursors
-                    .push((cn.clone(), ctx, stream.name.clone()));
+                // (over a join there is no one table to write through it, and
+                // every stream goes by the cursor's name beside its own)
+                let mut table = stream.name.clone();
+                if !joins.is_empty() {
+                    table.clear();
+                    stream.cur = Some(cn.clone());
+                    for (_, st, _, on) in joins.iter_mut() {
+                        st.cur = Some(cn.clone());
+                        stamp_bool(on, cn);
+                    }
+                }
+                self.for_cursors.push((cn.clone(), ctx, table));
                 let cols = item_names.iter().zip(&items).filter_map(|(n, it)| match (n, it) {
                     (Some(n), Item::Col(v) | Item::Expr(v)) => Some((n.clone(), v.clone())),
                     _ => None,
@@ -17414,6 +17483,27 @@ impl<'a> P<'a> {
         Some(tail)
     }
 
+    /// The column a SET assigns, bare or under the updated table's own name
+    /// (its alias, where it has one).
+    fn set_target(&mut self, rel: &str, alias: Option<&str>) -> Option<String> {
+        let ident = |t: Option<&Tok>| match t {
+            Some(Tok::Ident(w)) => Some(w.clone()),
+            _ => None,
+        };
+        let mut col = ident(self.t.get(self.i))?;
+        self.i += 1;
+        if matches!(self.t.get(self.i), Some(Tok::Dot)) {
+            if col != alias.unwrap_or(rel) {
+                return None;
+            }
+            col = ident(self.t.get(self.i + 1))?;
+            self.i += 2;
+        } else if is_keyword(&col) {
+            return None;
+        }
+        Some(col)
+    }
+
     /// `DEFAULT` standing for a value of its own.
     fn default_word(&mut self) -> bool {
         let alone = match self.t.get(self.i + 1) {
@@ -17486,6 +17576,11 @@ impl<'a> P<'a> {
         if let Some(k) = self.for_cursors.iter().rposition(|(n, ..)| n == cursor) {
             let ctx = self.for_cursors[k].1;
             let (_, v) = self.for_cursor_cols[k].iter().find(|(n, _)| n == col)?;
+            // (a join's column is of its own stream; a value over two of them
+            // is unmeasured)
+            if self.for_cursors[k].2.is_empty() {
+                return wrap(v);
+            }
             return Some(Val::DerivedWrap(ctx, Box::new(v.clone())));
         }
         let d = self.cursor_decls.iter().find(|d| d.name == cursor && d.agg.is_none())?;
@@ -17577,6 +17672,10 @@ impl<'a> P<'a> {
         self.sub_decls.push(blob);
         self.sub_debug.push(SubDebug { func, name: name.clone(), begin: bo.begin, map: bo.debug });
         if func {
+            // (known to [function_type] under a name no stored one can have)
+            if let Some((_, d)) = bo.outs.first() {
+                FUNC_TYPES.with(|f| f.borrow_mut().insert(0, (format!("declared {name}"), *d)));
+            }
             self.sub_funcs.push((name, bo.ins.len(), needed));
         } else {
             self.sub_procs.push((name, bo.ins.len(), bo.outs.len(), needed));
@@ -18104,7 +18203,7 @@ impl<'a> P<'a> {
     /// runs from the CURSOR's context to one fresh slot; SET sources
     /// read the cursor's stream (probed: SALARY = SALARY + 1 kept its
     /// source field at the cursor's context).
-    fn positioned_update(&mut self, rel: String) -> Option<TrigStmt> {
+    fn positioned_update(&mut self, rel: String, alias: Option<String>) -> Option<TrigStmt> {
         // the cursor's name from the tail - the SET values need its
         // context before the tail is consumed
         let mut j = self.i;
@@ -18148,14 +18247,7 @@ impl<'a> P<'a> {
         let saved = self.sub.replace(org_idx);
         let mut sets = Vec::new();
         loop {
-            let Some(Tok::Ident(col)) = self.t.get(self.i) else {
-                return None;
-            };
-            if is_keyword(col) {
-                return None;
-            }
-            let target = Val::Field(new_ctx, col.clone());
-            self.i += 1;
+            let target = Val::Field(new_ctx, self.set_target(&rel, alias.as_deref())?);
             if !matches!(self.t.get(self.i), Some(Tok::Cmp(CmpOp::Eql))) {
                 return None;
             }
@@ -20812,15 +20904,11 @@ impl<'a> P<'a> {
             }
             let name = name.clone();
             self.i += 1;
-            // an optional literal message override: EXCEPTION E_NEG 'text'.
-            // A concatenation/expression message or a USING clause leaves a
-            // non-semicolon token here and refuses (literal only).
-            let message = if let Some(Tok::Str(m)) = self.t.get(self.i) {
-                let m = m.clone();
-                self.i += 1;
-                Some(m)
-            } else {
-                None
+            // an optional message override: a literal, or any value
+            let message = match self.t.get(self.i) {
+                Some(Tok::Semi) => None,
+                Some(Tok::Ident(w)) if w == "USING" => None,
+                _ => Some(self.val()?),
             };
             // `USING (<values>)` - the engine's grammar takes it only
             // after a bare name (`EXCEPTION E 'msg' USING (..)` is -104)
@@ -21808,11 +21896,7 @@ impl<'a> P<'a> {
                 j += 1;
             }
             if positioned {
-                // an aliased positioned update: unprobed
-                if rel_alias.is_some() {
-                    return None;
-                }
-                return self.positioned_update(rel);
+                return self.positioned_update(rel, rel_alias);
             }
             // the new-record placeholder is unnameable: SET targets
             // are built directly against its context
@@ -21845,14 +21929,8 @@ impl<'a> P<'a> {
             let saved = self.sub.replace(org_idx);
             let mut sets = Vec::new();
             loop {
-                let Some(Tok::Ident(col)) = self.t.get(self.i) else {
-                    return None;
-                };
-                if is_keyword(col) {
-                    return None;
-                }
+                let col = self.set_target(&st.name, st.alias.as_deref())?;
                 let target = Val::Field(new_ctx, col.clone());
-                self.i += 1;
                 if !matches!(self.t.get(self.i), Some(Tok::Cmp(CmpOp::Eql))) {
                     return None;
                 }
@@ -22580,14 +22658,19 @@ fn catalog_has(rel: &str, col: &str) -> bool {
 }
 
 thread_local! {
-    /// The stored functions that answer a BOOLEAN ([set_boolean_functions]).
-    static BOOL_FUNCS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What each stored function answers ([set_function_types]).
+    static FUNC_TYPES: std::cell::RefCell<Vec<(String, Dsc)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Names the stored functions that return a BOOLEAN: a call to one is a
-/// condition by itself, `IF (F(X))` as `IF (F(X) = TRUE)`.
-pub fn set_boolean_functions(names: Vec<String>) {
-    BOOL_FUNCS.with(|f| *f.borrow_mut() = names);
+/// The stored functions' declared types: a call is a CASE's branch by it, and
+/// one that answers a BOOLEAN is a condition by itself, `IF (F(X))` as
+/// `IF (F(X) = TRUE)`.
+pub fn set_function_types(types: Vec<(String, TypeSpec)>) {
+    FUNC_TYPES.with(|f| *f.borrow_mut() = types.into_iter().map(|(n, t)| (n, t.dsc())).collect());
+}
+
+fn function_type(name: &str) -> Option<Dsc> {
+    FUNC_TYPES.with(|f| f.borrow().iter().find(|(n, _)| n == name).map(|(_, t)| *t))
 }
 
 fn catalog_type(rel: &str, col: &str) -> Option<Dsc> {

@@ -2951,90 +2951,65 @@ pub fn domain_type_table(
     file: &crate::Image,
     page_size: usize,
 ) -> std::collections::HashMap<String, ((i16, u16, i8, i16), Option<i64>)> {
-    let mut out = std::collections::HashMap::new();
-    let Some(rel) = crate::resolve_relation(file, page_size, "RDB$FIELDS") else { return out };
-    let Some(formats) = system_relation_formats(file, page_size, "RDB$FIELDS") else { return out };
-    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return out };
+    domain_facts(file, page_size).iter().map(|(n, d)| (n.clone(), (d.ty, d.charset))).collect()
+}
+
+/// What a domain's `RDB$FIELDS` row says of its type.
+#[derive(Clone, Copy, Default)]
+struct DomainFacts {
+    ty: (i16, u16, i8, i16),
+    charset: Option<i64>,
+    collation: Option<i64>,
+    precision: Option<i64>,
+}
+
+/// Every domain's [DomainFacts], by its name in capitals. READ ONCE for the
+/// pages it stands on ([crate::memo]): each parameter of each stored function
+/// asked for its own row, several times over, and each asking walked all of
+/// RDB$FIELDS - 1.5 s a CREATE PROCEDURE on a schema of 200 routines
+/// (measured 2026-12-27).
+fn domain_facts(file: &crate::Image, page_size: usize) -> std::rc::Rc<std::collections::HashMap<String, DomainFacts>> {
+    crate::memo::memo(file, "domain_facts", "", || {
+        std::rc::Rc::new(domain_facts_read(file, page_size).unwrap_or_default())
+    })
+}
+
+fn domain_facts_read(file: &crate::Image, page_size: usize) -> Option<std::collections::HashMap<String, DomainFacts>> {
+    let rel = crate::resolve_relation(file, page_size, "RDB$FIELDS")?;
+    let formats = system_relation_formats(file, page_size, "RDB$FIELDS")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
     let cols = relation_columns(file, page_size, "RDB$FIELDS");
-    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-    let (Some(name_f), Some(ft_f), Some(len_f), Some(sc_f), Some(sub_f)) = (
-        fid("RDB$FIELD_NAME"),
-        fid("RDB$FIELD_TYPE"),
-        fid("RDB$FIELD_LENGTH"),
-        fid("RDB$FIELD_SCALE"),
-        fid("RDB$FIELD_SUB_TYPE"),
-    ) else {
-        return out;
-    };
-    let cs_f = fid("RDB$CHARACTER_SET_ID");
-    walk_rows(file, page_size, rel, descs, |v| {
-        let Some(Value::Text(t)) = v.get(name_f) else { return };
-        let geti = |f: usize| match v.get(f) {
-            Some(Value::Int(i)) => *i,
-            _ => 0,
-        };
-        let ty = (geti(ft_f) as i16, geti(len_f) as u16, geti(sc_f) as i8, geti(sub_f) as i16);
-        let cs = match cs_f.and_then(|f| v.get(f)) {
-            Some(Value::Int(i)) => Some(*i),
+    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize).filter(|f| *f < descs.len());
+    let name_f = fid("RDB$FIELD_NAME")?;
+    let ty_f = [
+        fid("RDB$FIELD_TYPE")?,
+        fid("RDB$FIELD_LENGTH")?,
+        fid("RDB$FIELD_SCALE")?,
+        fid("RDB$FIELD_SUB_TYPE")?,
+    ];
+    let more_f = [fid("RDB$CHARACTER_SET_ID"), fid("RDB$COLLATION_ID"), fid("RDB$FIELD_PRECISION")];
+    let mut out = std::collections::HashMap::new();
+    walk_images(file, page_size, rel, |image| {
+        let int = |f: usize| match crate::format::decode_field(image, &descs[f], f) {
+            Value::Int(i) => Some(i),
             _ => None,
         };
-        let e = out.entry(t.trim_end().to_ascii_uppercase()).or_insert((ty, None));
-        e.0 = ty;
-        if cs.is_some() {
-            e.1 = cs;
-        }
+        let Value::Text(name) = crate::format::decode_field(image, &descs[name_f], name_f) else { return };
+        let e: &mut DomainFacts = out.entry(name.trim_end().to_ascii_uppercase()).or_default();
+        let [ft, len, scale, sub] = ty_f.map(|f| int(f).unwrap_or(0));
+        e.ty = (ft as i16, len as u16, scale as i8, sub as i16);
+        let [charset, collation, precision] = more_f.map(|f| f.and_then(int));
+        e.charset = charset.or(e.charset);
+        e.collation = collation.or(e.collation);
+        e.precision = precision.or(e.precision);
     });
-    out
+    Some(out)
 }
 
 /// A domain's current `(field_type, byte length, scale, sub_type)` off its
 /// `RDB$FIELDS` row.
 pub fn domain_type_info(file: &crate::Image, page_size: usize, name: &str) -> Option<(i16, u16, i8, i16)> {
-    let rel = crate::resolve_relation(file, page_size, "RDB$FIELDS")?;
-    let formats = system_relation_formats(file, page_size, "RDB$FIELDS")?;
-    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
-    let cols = relation_columns(file, page_size, "RDB$FIELDS");
-    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-    let name_f = fid("RDB$FIELD_NAME")?;
-    let ft_f = fid("RDB$FIELD_TYPE")?;
-    let len_f = fid("RDB$FIELD_LENGTH")?;
-    let sc_f = fid("RDB$FIELD_SCALE")?;
-    let sub_f = fid("RDB$FIELD_SUB_TYPE")?;
-    let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
-        if text_eq(v.get(name_f), name) {
-            let geti = |f: usize| match v.get(f) {
-                Some(Value::Int(i)) => *i,
-                _ => 0,
-            };
-            out = Some((
-                geti(ft_f) as i16,
-                geti(len_f) as u16,
-                geti(sc_f) as i8,
-                geti(sub_f) as i16,
-            ));
-        }
-    });
-    out
-}
-
-/// One integer field of a domain's `RDB$FIELDS` row; None when it is NULL.
-fn domain_field_int(file: &crate::Image, page_size: usize, name: &str, field: &str) -> Option<i64> {
-    let rel = crate::resolve_relation(file, page_size, "RDB$FIELDS")?;
-    let formats = system_relation_formats(file, page_size, "RDB$FIELDS")?;
-    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
-    let cols = relation_columns(file, page_size, "RDB$FIELDS");
-    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
-    let (name_f, field_f) = (fid("RDB$FIELD_NAME")?, fid(field)?);
-    let mut out = None;
-    walk_rows(file, page_size, rel, descs, |v| {
-        if text_eq(v.get(name_f), name) {
-            if let Some(Value::Int(i)) = v.get(field_f) {
-                out = Some(*i);
-            }
-        }
-    });
-    out
+    domain_facts(file, page_size).get(&name.to_ascii_uppercase()).map(|d| d.ty)
 }
 
 /// A user domain's full resolved type, for a column declared with it. The
@@ -3122,7 +3097,7 @@ pub fn database_charset_name(file: &crate::Image, page_size: usize) -> Option<St
 /// to gate a text-domain CHECK compile to the NONE charset the stored
 /// literal shape is pinned for.
 pub fn domain_charset_id(file: &crate::Image, page_size: usize, name: &str) -> Option<i64> {
-    domain_field_int(file, page_size, name, "RDB$CHARACTER_SET_ID")
+    domain_facts(file, page_size).get(&name.to_ascii_uppercase())?.charset
 }
 
 /// A domain's `RDB$COLLATION_ID` (None when SQL NULL) - where a
@@ -3130,7 +3105,7 @@ pub fn domain_charset_id(file: &crate::Image, page_size: usize, name: &str) -> O
 /// collation (the parameter row's own RDB$COLLATION_ID stays NULL,
 /// measured on 2182).
 pub fn domain_collation_id(file: &crate::Image, page_size: usize, name: &str) -> Option<i64> {
-    domain_field_int(file, page_size, name, "RDB$COLLATION_ID")
+    domain_facts(file, page_size).get(&name.to_ascii_uppercase())?.collation
 }
 
 fn resolve_domain_type(file: &crate::Image, page_size: usize, dname: &str) -> Option<DomainType> {
@@ -3290,7 +3265,7 @@ pub fn alter_domain_type(
         if matches!(old.dtype, crate::format::dtype::TEXT | crate::format::dtype::VARYING) {
             old.sub_type = domain_charset_id(file, page_size, &want).unwrap_or(0) as i16;
         }
-        let precision = domain_field_int(file, page_size, &want, "RDB$FIELD_PRECISION").unwrap_or(0);
+        let precision = domain_facts(file, page_size).get(&want.to_ascii_uppercase()).and_then(|d| d.precision).unwrap_or(0);
         if !column_type_change_extended(&old, new_col, (old_sub as i64, precision)) {
             return Ok(false);
         }

@@ -29004,7 +29004,23 @@ enum DynPart {
     /// it concatenates its own variables, and without this every such
     /// body refused whole.
     Row(u8, String),
+    /// any other value - a function's call, a CASE - kept as written: read
+    /// before the text is built ([settled_text]), and gone by then
+    Raw(RawVal),
+    /// a value read as NULL, which makes the whole text one
+    Null,
 }
+
+/// An EXECUTE STATEMENT's argument: in the arithmetic grammar, or kept as
+/// written for the planner.
+#[derive(Clone)]
+enum DynValue {
+    Expr(fire_crab_ods::expr::Expr),
+    Raw(RawVal),
+}
+
+/// The arguments of an EXECUTE STATEMENT, under their names where it has any.
+type DynValues = Vec<(Option<String>, DynValue)>;
 
 /// A FOR SELECT's tail after its query: where the query ends (the INTO,
 /// or `AS` when there is no INTO), and its `AS CURSOR <name>` - the
@@ -29165,6 +29181,8 @@ enum TrigStmt {
     CallProc {
         name: String,
         args: Vec<fire_crab_ods::expr::Expr>,
+        /// beside each argument the arithmetic grammar cannot hold, its text
+        raw: Vec<Option<RawVal>>,
         into: Vec<u16>,
         src_off: usize,
     },
@@ -29308,7 +29326,7 @@ enum TrigStmt {
     ExecStmt {
         text: Vec<DynPart>,
         into: Vec<u16>,
-        params: Vec<(Option<String>, fire_crab_ods::expr::Expr)>,
+        params: DynValues,
         caller: bool,
         src_off: usize,
         /// ON EXTERNAL / AS USER / PASSWORD / ROLE: the text runs in an
@@ -29328,7 +29346,7 @@ enum TrigStmt {
     /// [TrigStmt::ForSelect] loop runs over a static one.
     ForExecStmt {
         text: Vec<DynPart>,
-        params: Vec<(Option<String>, fire_crab_ods::expr::Expr)>,
+        params: DynValues,
         caller: bool,
         into: Vec<u16>,
         body: Box<TrigStmt>,
@@ -30215,7 +30233,7 @@ fn find_stmt_semi(s: &str, from: usize, limit: usize) -> Option<usize> {
 fn parse_exec_stmt_param_form(
     operand: &str,
     vars: &[String],
-) -> Option<(Vec<DynPart>, Vec<(Option<String>, fire_crab_ods::expr::Expr)>)> {
+) -> Option<(Vec<DynPart>, DynValues)> {
     let t = operand.trim();
     if !t.starts_with('(') {
         return None;
@@ -30245,26 +30263,28 @@ fn parse_exec_stmt_param_form(
         return None;
     }
     let vals_inner = &rest[1..rest.len() - 1];
-    let dyn_text = parse_dyn_text(sql_inner, vars)?;
-    let mut params: Vec<(Option<String>, fire_crab_ods::expr::Expr)> = Vec::new();
+    let dyn_text = dyn_text_or_raw(sql_inner, vars)?;
+    let value = |text: &str| -> Option<DynValue> {
+        let text = text.trim();
+        match parse_expr(text.trim_start_matches(':').trim()) {
+            Some(e) => Some(DynValue::Expr(expr_resolve_vars(&e, vars))),
+            None => raw_psql_value(text, vars).map(DynValue::Raw),
+        }
+    };
+    let mut params: DynValues = Vec::new();
     let (mut any_named, mut any_pos) = (false, false);
-    for part in vals_inner.split(',') {
+    for part in split_top_level_commas(vals_inner) {
         let p = part.trim();
         if p.is_empty() {
             return None;
         }
-        if let Some(eq) = p.find(":=") {
+        if let Some(eq) = p.find(":=").filter(|k| ident_ok(p[..*k].trim())) {
             // named: `name := <value>`
             let name = p[..eq].trim();
-            if !ident_ok(name) {
-                return None;
-            }
-            let e = parse_expr(p[eq + 2..].trim().trim_start_matches(':').trim())?;
-            params.push((Some(name.to_ascii_uppercase()), expr_resolve_vars(&e, vars)));
+            params.push((Some(name.to_ascii_uppercase()), value(&p[eq + 2..])?));
             any_named = true;
         } else {
-            let e = parse_expr(p.trim_start_matches(':').trim())?;
-            params.push((None, expr_resolve_vars(&e, vars)));
+            params.push((None, value(p)?));
             any_pos = true;
         }
     }
@@ -30372,6 +30392,14 @@ fn bind_dyn_params(sql: &str, vals: &[DynArg]) -> Option<String> {
         return None;
     }
     Some(out)
+}
+
+/// [parse_dyn_text], and a text it cannot read as one value kept as written.
+fn dyn_text_or_raw(t: &str, vars: &[String]) -> Option<Vec<DynPart>> {
+    parse_dyn_text(t, vars).or_else(|| {
+        let t = t.trim();
+        (!t.is_empty()).then(|| raw_psql_value(t, vars).map(|v| vec![DynPart::Raw(v)]))?
+    })
 }
 
 fn parse_dyn_text(t: &str, vars: &[String]) -> Option<Vec<DynPart>> {
@@ -31197,7 +31225,7 @@ fn range_for_head(s: &str, at: usize, limit: usize, vars: &[String]) -> Option<(
 
 /// The operand of `EXECUTE STATEMENT` - what `text[after..end]` holds: the
 /// text, its parameters, and the `WITH` clauses as (autonomous, caller).
-type ExecOperand = (Vec<DynPart>, Vec<(Option<String>, fire_crab_ods::expr::Expr)>, bool, bool, Option<Box<ExtSrc>>);
+type ExecOperand = (Vec<DynPart>, DynValues, bool, bool, Option<Box<ExtSrc>>);
 
 fn parse_exec_stmt_operand(
     text: &str,
@@ -31319,7 +31347,10 @@ fn parse_exec_stmt_operand(
     // declines, the parameterised head `(sql) (v1, v2, ...)`
     let (dyn_text, params) = match parse_dyn_text(operand, vars) {
         Some(dt) => (dt, Vec::new()),
-        None => parse_exec_stmt_param_form(operand, vars)?,
+        None => match parse_exec_stmt_param_form(operand, vars) {
+            Some(v) => v,
+            None => (dyn_text_or_raw(operand, vars)?, Vec::new()),
+        },
     };
     Some((dyn_text, params, autonomous, caller, ext))
 }
@@ -31834,13 +31865,25 @@ fn parse_trig_stmt(
         if !ident_ok(&name) {
             return None;
         }
-        let mut args = Vec::new();
+        let (mut args, mut raw) = (Vec::new(), Vec::new());
         if let Some(a) = arg_part.filter(|a| !a.is_empty()) {
-            for part in a.split(',') {
+            for part in split_top_level_commas(a) {
                 // bare names resolve here - unlike an embedded INSERT's
                 // VALUES, where the engine demands the `:` (probed)
-                let e = parse_expr(part.trim().trim_start_matches(':').trim())?;
-                args.push(expr_resolve_vars(&e, vars));
+                let part = part.trim();
+                if part.is_empty() {
+                    return None;
+                }
+                match parse_expr(part.trim_start_matches(':').trim()) {
+                    Some(e) => {
+                        args.push(expr_resolve_vars(&e, vars));
+                        raw.push(None);
+                    }
+                    None => {
+                        args.push(fire_crab_ods::expr::Expr::NullLiteral);
+                        raw.push(Some(raw_psql_value(part, vars)?));
+                    }
+                }
             }
         }
         let mut into = Vec::new();
@@ -31854,7 +31897,7 @@ fn parse_trig_stmt(
                 return None;
             }
         }
-        return Some(TrigStmt::CallProc { name, args, into, src_off: start });
+        return Some(TrigStmt::CallProc { name, args, raw, into, src_off: start });
     }
     if find_word(&up, "OPEN", 0) == Some(0) {
         let name = text["OPEN".len()..].trim().trim_matches('"').to_ascii_uppercase();
@@ -33382,6 +33425,40 @@ fn expand_listless_inserts(text: &str, db: &Database) -> Option<String> {
     Some(out)
 }
 
+/// The names a statement's select items are given: a word after a value and
+/// before a comma or FROM. `text` is upper-cased, its literals masked.
+fn given_names(text: &str) -> Vec<String> {
+    let mut words: Vec<&str> = Vec::new();
+    let mut at = None;
+    for (i, c) in text.char_indices() {
+        let word = c.is_alphanumeric() || matches!(c, '_' | '$');
+        match (word, at) {
+            (true, None) => at = Some(i),
+            (false, Some(s)) => {
+                words.push(&text[s..i]);
+                at = None;
+            }
+            _ => {}
+        }
+        if !word && !c.is_whitespace() {
+            words.push(&text[i..i + c.len_utf8()]);
+        }
+    }
+    let ident = |w: &str| w.starts_with(|c: char| c.is_alphabetic() || c == '_');
+    let opens = |w: &str| {
+        matches!(
+            w,
+            "SELECT" | "DISTINCT" | "ALL" | "AND" | "OR" | "NOT" | "THEN" | "ELSE" | "WHEN" | "CASE" | "IN" | "IS" | "LIKE"
+                | "BETWEEN" | "BY" | "ON" | "WHERE" | "HAVING" | "FROM" | "CONTAINING" | "WITH" | "TO" | "ESCAPE"
+        )
+    };
+    words
+        .windows(3)
+        .filter(|w| ident(w[1]) && w[1] != "END" && matches!(w[2], "," | "FROM") && (w[0] == ")" || (ident(w[0]) && !opens(w[0]))))
+        .map(|w| w[1].to_string())
+        .collect()
+}
+
 /// A LOCAL NAME WRITTEN BARE INSIDE A DML STATEMENT of a PSQL body. The
 /// engine resolves every bare name in a SELECT / INSERT / UPDATE / DELETE /
 /// MERGE as a COLUMN - a variable there needs its colon - so `VALUES (V,
@@ -33466,6 +33543,8 @@ fn bare_var_in_dml(body: &str, vars: &[String], columns_of: &dyn Fn(&str) -> Vec
             // INTO :PROJ_ID` beside an output PROJ_ID: the employee
             // sample's own GET_EMP_PROJ)
             let mut cols: Vec<String> = Vec::new();
+            // (a nested SELECT's column is one by the name it is given)
+            cols.extend(given_names(region));
             // (a series names its own)
             let mut rest = region.to_string();
             while let Some(c) = series_call(&rest) {
@@ -36950,11 +37029,10 @@ fn plan_drop_procedure(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
 /// Parse and COMPILE `CREATE PROCEDURE ...`: the dsql crate's
 /// engine-byte compiler decides the surface - what it cannot compile,
 /// this DDL refuses whole.
-/// Can the exe BLR executor run this body? A body that calls a plain user
-/// function MUST run through exe (the arithmetic-only source interpreter
-/// cannot call a function), and exe declines a body that draws a generator.
-/// A function-calling body exe cannot convert is refused at CREATE rather
-/// than stored and then failed at fetch (a create-then-run split).
+/// Can the exe BLR executor run this body? One with an aggregate or a time
+/// zone conversion the source interpreter does not have MUST run through exe,
+/// and exe declines a body that draws a generator: such a body is refused at
+/// CREATE rather than stored and then failed at fetch.
 fn exe_can_run(blr: &[u8]) -> bool {
     fire_crab_exe::parse(blr).map(|r| !r.uses_generators).unwrap_or(false)
 }
@@ -37039,8 +37117,7 @@ fn function_self_sig(sql: &str) -> Option<(String, usize, usize)> {
 /// name and is excluded here (it needs its qualifier). Empty with no db.
 fn plain_function_arities(db: &Option<Database>) -> Vec<(String, usize, usize)> {
     let sigs = db.as_ref().map(user_function_sigs).unwrap_or_default();
-    // (a BOOLEAN one is a condition by itself)
-    fire_crab_dsql::set_boolean_functions(sigs.iter().filter(|(_, (d, ..))| d.dtype == dtype::BOOLEAN).map(|(k, _)| k.clone()).collect());
+    fire_crab_dsql::set_function_types(sigs.iter().filter_map(|(k, (d, ..))| Some((k.clone(), dsql_type_spec_of_desc(d)?))).collect());
     match db {
         Some(_) => sigs
             .into_iter()
@@ -37304,7 +37381,8 @@ fn dsql_catalog_for(
                     .collect();
             out.push((word.to_string(), cols));
         } else if let Some(meta) = load_procedure(db, word) {
-            if meta.ins.is_empty() {
+            // (each input with a default is as good as none)
+            if meta.ins.iter().all(|p| p.default.is_some() || p.default_ctx.is_some()) {
                 argless.push(word.to_string());
             }
             out.push((word.to_string(), meta.outs.iter().map(|p| (p.name.clone(), None)).collect()));
@@ -37452,7 +37530,7 @@ fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<
     }
     // the stored source is the client's text, comments included
     c.source = raw_source(sql, &c.source);
-    if (c.calls_user_fn || c.uses_hypo_agg || c.uses_percentile || c.uses_at_tz) && !exe_can_run(&c.blob) {
+    if (c.uses_hypo_agg || c.uses_percentile || c.uses_at_tz) && !exe_can_run(&c.blob) {
         return None; // stores BLR fc could not itself run - refuse instead
     }
     // a parameter DEFAULT this server cannot encode (an integer outside
@@ -38976,7 +39054,7 @@ fn plan_create_function(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
     if !routine_locked_ok(db, &c.locked_tables) {
         return None;
     }
-    if (c.calls_user_fn || c.uses_hypo_agg || c.uses_percentile || c.uses_at_tz) && !exe_can_run(&c.blob) {
+    if (c.uses_hypo_agg || c.uses_percentile || c.uses_at_tz) && !exe_can_run(&c.blob) {
         return None; // stores BLR fc could not itself run - refuse instead
     }
     if c.outs.len() != 1 {
@@ -90160,6 +90238,21 @@ fn for_each_catalog_record<F: FnMut(&[Value])>(
     for_each_record(db, rel, formats, decode_len, f)
 }
 
+/// A small catalog relation's rows, read once for the pages they stand on:
+/// for a reader that wants one object's rows at a time, of every object.
+fn kept_catalog_rows(
+    db: &Database,
+    what: &'static str,
+    rel: u16,
+    formats: &[(u8, Vec<Descriptor>)],
+) -> std::rc::Rc<Vec<Vec<Value>>> {
+    db_memo(db, what, "", || {
+        let mut rows = Vec::new();
+        for_each_catalog_record(db, rel, formats, usize::MAX, |v| rows.push(v.to_vec()));
+        std::rc::Rc::new(rows)
+    })
+}
+
 /// Returns the LIMBO transaction the walk stopped on, 0 when none -
 /// the same law as [for_each_record_while]. The catalog walks among
 /// its callers ignore the return, rightly: a user transaction cannot
@@ -138297,6 +138390,7 @@ fn parse_leaf(t: &[Tok], pos: &mut usize, np: &mut usize) -> Option<Ast> {
                         | RawExpr::NullIf(..)
                         | RawExpr::Iif(..)
                         | RawExpr::Case(..)
+                        | RawExpr::UserFn(..)
                 )
         )
         && matches!(t.get(*pos), None | Some(Tok::And | Tok::Or | Tok::RParen))
@@ -140597,7 +140691,7 @@ fn domain_row_of(db: &Database, dom: &str) -> Option<(Descriptor, bool, Option<S
     };
     let mut out = None;
     let mut bad = false;
-    for_each_catalog_record(db, rel, &[(0u8, descs)], usize::MAX, |v| {
+    kept_catalog_rows(db, "domain rows", rel, &[(0u8, descs)]).iter().for_each(|v| {
         if !matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == dom) {
             return;
         }
@@ -145189,24 +145283,26 @@ fn stmt_src_off(s: &TrigStmt) -> usize {
 /// ([bind_dyn_named], [bind_dyn_params]).
 fn bound_dyn_text(
     text: &[DynPart],
-    params: &[(Option<String>, fire_crab_ods::expr::Expr)],
+    params: &[(Option<String>, DynValue)],
     f: &PsqlFrame,
+    db: &mut Option<Database>,
+    ctx: &SessionCtx,
 ) -> Result<String, PsqlStop> {
-    let sql = dyn_statement_text(text, f)?;
+    let sql = dyn_statement_text(&settled_text(text, f, db, ctx)?, f)?;
     Ok(if params.is_empty() {
         sql
     } else if params[0].0.is_some() {
         // named `:name` binding
         let mut binds = Vec::with_capacity(params.len());
         for (n, e) in params {
-            binds.push((n.clone().unwrap_or_default(), dyn_param_value(e, f)?));
+            binds.push((n.clone().unwrap_or_default(), dyn_arg_value(e, f, db, ctx)?));
         }
         bind_dyn_named(&sql, &binds).ok_or(PsqlStop::Unsupported)?
     } else {
         // positional `?` binding
         let mut vals = Vec::with_capacity(params.len());
         for (_, e) in params {
-            vals.push(dyn_param_value(e, f)?);
+            vals.push(dyn_arg_value(e, f, db, ctx)?);
         }
         bind_dyn_params(&sql, &vals).ok_or(PsqlStop::Unsupported)?
     })
@@ -145697,13 +145793,18 @@ fn exec_psql_stmt_inner(
         // refusal - carrying the callee's own status vector, `At
         // procedure` items and all, which is why an uncaught one names
         // BOTH frames the way the engine does.
-        TrigStmt::CallProc { name, args, into, src_off } => {
-            let vals = args
-                .iter()
-                .map(|e| eval_psql_expr(e, f))
-                .collect::<Result<Vec<_>, _>>()?;
+        TrigStmt::CallProc { name, args, raw, into, src_off } => {
             // the arguments are the frame's values, each in its own set
-            let arg_cs: Vec<SrcCs> = args.iter().map(|e| psql_expr_src(e, f)).collect();
+            let mut vals = Vec::with_capacity(args.len());
+            let mut arg_cs: Vec<SrcCs> = Vec::with_capacity(args.len());
+            for (i, e) in args.iter().enumerate() {
+                let (v, cs) = match raw.get(i).and_then(|r| r.as_ref()) {
+                    Some((text, binds)) => eval_raw_scalar(text, binds, f, db, ctx)?,
+                    None => (eval_psql_expr(e, f)?, psql_expr_src(e, f)),
+                };
+                vals.push(v);
+                arg_cs.push(cs);
+            }
             // ...and the outputs come back in the callee's declared sets
             let out_cs: Vec<SrcCs> = db
                 .as_ref()
@@ -145904,7 +146005,7 @@ fn exec_psql_stmt_inner(
             let rows = match ext {
                 Some(x) => run_external(text, params, x, f, db, ctx)?,
                 None => {
-                    let sql = bound_dyn_text(text, params, f)?;
+                    let sql = bound_dyn_text(text, params, f, db, ctx)?;
                     privs::calling(*caller, || run_dyn_statement(&sql, db, ctx))?
                 }
             };
@@ -146060,7 +146161,7 @@ fn exec_psql_stmt_inner(
             let rows = match ext {
                 Some(x) => run_external(text, params, x, f, db, ctx)?,
                 None => {
-                    let sql = bound_dyn_text(text, params, f)?;
+                    let sql = bound_dyn_text(text, params, f, db, ctx)?;
                     privs::calling(*caller, || run_dyn_statement(&sql, db, ctx))?
                 }
             }
@@ -146123,14 +146224,14 @@ fn ext_end_all(commit: bool) {
 /// without the statement).
 fn run_external(
     text: &[DynPart],
-    params: &[(Option<String>, fire_crab_ods::expr::Expr)],
+    params: &[(Option<String>, DynValue)],
     x: &ExtSrc,
     f: &PsqlFrame,
     db: &mut Option<Database>,
     ctx: &SessionCtx,
 ) -> Result<Option<Vec<Vec<Value>>>, PsqlStop> {
     use crate::extconn::{split_dsn, ExtConn, ExtParam, ExtVal, Outcome, Stage};
-    let sql = dyn_statement_text(text, f)?;
+    let sql = dyn_statement_text(&settled_text(text, f, db, ctx)?, f)?;
     let eval = |v: &Option<RawVal>, db: &mut Option<Database>| -> Result<Option<String>, PsqlStop> {
         match v {
             None => Ok(None),
@@ -146169,7 +146270,7 @@ fn run_external(
     let sql = if params.first().is_some_and(|p| p.0.is_some()) {
         let mut named = Vec::new();
         for (n, e) in params {
-            named.push((n.clone().unwrap_or_default(), dyn_param_value(e, f)?.0));
+            named.push((n.clone().unwrap_or_default(), dyn_arg_value(e, f, db, ctx)?.0));
         }
         let (s, order) = named_to_positional(&sql).ok_or(PsqlStop::Unsupported)?;
         for n in order {
@@ -146179,7 +146280,7 @@ fn run_external(
         s
     } else {
         for (_, e) in params {
-            vals.push(dyn_param_value(e, f)?.0);
+            vals.push(dyn_arg_value(e, f, db, ctx)?.0);
         }
         sql
     };
@@ -148063,6 +148164,8 @@ fn dyn_text_src(parts: &[DynPart], f: &PsqlFrame) -> SrcCs {
         let one = match p {
             DynPart::Lit(t) if t.is_ascii() => Ok(ascii_lit_cs(f)),
             DynPart::Lit(_) => f.lit_cs.map(Some).ok_or(()),
+            DynPart::Raw(_) => Err(()),
+            DynPart::Null => Ok(None),
             DynPart::Var(n) => var_text_cs(f, *n as usize),
             // a trigger row's column: its set is not carried here
             DynPart::Row(ctx, col) => match f.trig.as_ref().and_then(|t| t.read(*ctx, col)) {
@@ -148121,11 +148224,19 @@ fn dyn_statement_text(parts: &[DynPart], f: &PsqlFrame) -> Result<String, PsqlSt
 /// N holding E9 is 22000 *Malformed string* under a UTF8 caller.
 /// Spelled typed as NONE the argument compared by its bytes and
 /// answered the opposite cell (1 for 0, 0 for 1, 4 for 2).
-fn dyn_param_value(e: &fire_crab_ods::expr::Expr, f: &PsqlFrame) -> Result<DynArg, PsqlStop> {
-    let v = eval_psql_expr(e, f)?;
+fn dyn_arg_value(
+    e: &DynValue,
+    f: &PsqlFrame,
+    db: &mut Option<Database>,
+    ctx: &SessionCtx,
+) -> Result<DynArg, PsqlStop> {
+    let (v, src) = match e {
+        DynValue::Expr(e) => (eval_psql_expr(e, f)?, psql_expr_src(e, f)),
+        DynValue::Raw((text, binds)) => eval_raw_scalar(text, binds, f, db, ctx)?,
+    };
     let att = CURRENT_ATT_CS.with(|c| c.get());
     match v {
-        Value::Text(t) if !t.is_ascii() => match psql_expr_src(e, f) {
+        Value::Text(t) if !t.is_ascii() => match src {
             Some(cs) if fire_crab_ods::intl::byte_carrier(cs) => {
                 Ok((Value::Text(transcode_text(cs, att, t).map_err(psql_raise)?), None))
             }
@@ -148135,6 +148246,29 @@ fn dyn_param_value(e: &fire_crab_ods::expr::Expr, f: &PsqlFrame) -> Result<DynAr
         },
         v => Ok((v, None)),
     }
+}
+
+/// An EXECUTE STATEMENT's text with every value kept as written now read:
+/// what is left is literals, variables and a trigger's columns. Text beyond
+/// ASCII refuses, its set being the planner's to know.
+fn settled_text(
+    parts: &[DynPart],
+    f: &PsqlFrame,
+    db: &mut Option<Database>,
+    ctx: &SessionCtx,
+) -> Result<Vec<DynPart>, PsqlStop> {
+    parts
+        .iter()
+        .map(|p| match p {
+            DynPart::Raw((text, binds)) => match eval_raw_scalar(text, binds, f, db, ctx)?.0 {
+                Value::Text(t) if t.is_ascii() => Ok(DynPart::Lit(t)),
+                Value::Int(n) => Ok(DynPart::Lit(n.to_string())),
+                Value::Null => Ok(DynPart::Null),
+                _ => Err(PsqlStop::Unsupported),
+            },
+            p => Ok(p.clone()),
+        })
+        .collect()
 }
 
 fn render_dyn_text(parts: &[DynPart], f: &PsqlFrame) -> Result<Option<String>, PsqlStop> {
@@ -148160,6 +148294,8 @@ fn render_dyn_text(parts: &[DynPart], f: &PsqlFrame) -> Result<Option<String>, P
     let mut out = String::new();
     for p in parts {
         match p {
+            DynPart::Raw(_) => return Err(PsqlStop::Unsupported),
+            DynPart::Null => return Ok(None),
             DynPart::Lit(t) if t.is_ascii() => out.push_str(t),
             DynPart::Lit(t) => out.push_str(&psql_concat_part(t.clone(), f.lit_cs, dst)?),
             DynPart::Row(ctx, col) => {
@@ -150910,7 +151046,7 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
     let mut body_at: Option<(usize, usize)> = None;
     let mut found = false;
     let mut found_schema: Option<String> = None;
-    for_each_catalog_record(db, 14, &ffmts, usize::MAX, |v| {
+    kept_catalog_rows(db, "function rows", 14, &ffmts).iter().for_each(|v| {
         let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
         if !hit || found || !row_visible(v, schema_f, pkg_f) {
             return;
@@ -150959,7 +151095,7 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
     let mut not_null_pos: Vec<i64> = Vec::new();
     let mut type_of_pos: Vec<i64> = Vec::new();
     let amech_f = afid("RDB$ARGUMENT_MECHANISM");
-    for_each_catalog_record(db, 15, &afmts, usize::MAX, |v| {
+    kept_catalog_rows(db, "function argument rows", 15, &afmts).iter().for_each(|v| {
         let hit = matches!(v.get(an_f), Some(Value::Text(t)) if t.trim_end().eq_ignore_ascii_case(name));
         if !hit || !row_visible(v, aschema_f, apkg_f) {
             return;
