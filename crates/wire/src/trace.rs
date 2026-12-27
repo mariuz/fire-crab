@@ -1232,6 +1232,8 @@ pub fn param_types(b: &[u8], att_cs: u8) -> Option<Vec<(String, u8)>> {
             23 => ("boolean".to_string(), 0),
             24 => ("decfloat(16)".to_string(), 0),
             25 => ("decfloat(34)".to_string(), 0),
+            28 | 30 => ("time with time zone".to_string(), 0),
+            29 | 31 => ("timestamp with time zone".to_string(), 0),
             9 => {
                 i += 1;
                 ("quad".to_string(), 0)

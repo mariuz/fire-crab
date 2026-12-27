@@ -565,14 +565,30 @@ pub(crate) fn free_blob(
         if b.len() < 28 || crate::u16_at(b, 10) & flags::BLOB == 0 {
             return false; // not a blob (already freed, or reused): leave it
         }
+        let numbers = |v: &[u8]| -> Vec<u32> {
+            v.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).filter(|p| *p != 0).collect()
+        };
         match b[27] {
             0 => Vec::new(),
-            1 => b[28..]
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .filter(|p| *p != 0)
-                .collect(),
-            _ => return false, // level 2: never ours - leak, not corrupt
+            1 => numbers(&b[28..]),
+            2 => {
+                // the pointer pages, and the data pages each one lists
+                let mut all = Vec::new();
+                for pp in numbers(&b[28..]) {
+                    let Some(p) = crate::page_at(file, page_size, pp).filter(|p| p[0] == 8 && p[1] & crate::dml::BLP_POINTERS != 0)
+                    else {
+                        return false; // not what the header says: leak, not corrupt
+                    };
+                    let len = usize::from(crate::u16_at(p, 24));
+                    let Some(list) = p.get(crate::dml::BLP_DATA_OFFSET..crate::dml::BLP_DATA_OFFSET + len) else {
+                        return false;
+                    };
+                    all.extend(numbers(list));
+                    all.push(pp);
+                }
+                all
+            }
+            _ => return false,
         }
     };
     for p in pages {

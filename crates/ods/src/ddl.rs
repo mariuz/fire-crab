@@ -572,6 +572,14 @@ fn encode_sys_value(d: &Descriptor, v: &SysVal<'_>) -> Result<Vec<u8>, String> {
             out.resize(d.length as usize, 0); // OCTETS pad byte is 0, not space
             out
         }
+        (SysVal::O(b), dtype::VARYING) => {
+            if b.len() + 2 > d.length as usize {
+                return Err("octets too long for catalog column".into());
+            }
+            let mut out = (b.len() as u16).to_le_bytes().to_vec();
+            out.extend_from_slice(b);
+            out
+        }
         (SysVal::Null, _) => return Err("SysVal::Null has no encoding".into()),
         _ => return Err("catalog value/type mismatch".into()),
     })
@@ -1332,12 +1340,11 @@ fn rebuild_runtime_blob(
         if text(vals.get(rel_fid)).as_deref() != Some(table) {
             return;
         }
-        let (Some(name), Some(id), Some(src), Some(pos)) = (
-            text(vals.get(name_fid)),
-            int(vals.get(id_fid)),
-            text(vals.get(src_fid)),
-            int(vals.get(pos_fid)),
-        ) else {
+        // (an array column out of an old backup has no position: 0)
+        let pos = int(vals.get(pos_fid)).unwrap_or(0);
+        let (Some(name), Some(id), Some(src)) =
+            (text(vals.get(name_fid)), int(vals.get(id_fid)), text(vals.get(src_fid)))
+        else {
             return;
         };
         let not_null = null_fid.and_then(|f| int(vals.get(f))) == Some(1);
@@ -3448,6 +3455,14 @@ pub fn alter_table_drop_column(
             col_up, table, view
         ));
     }
+    // ...and so is a segment of an index no constraint owns (DYN 187)
+    if !column_in_constraint_index(file, page_size, &table, &col_up)? {
+        if let Some((index, _)) = indices_containing(file, page_size, &table, &col_up)?.into_iter().next() {
+            return Err(format!(
+                "column {col_up} from table {table} is referenced in index {index}"
+            ));
+        }
+    }
     let dependents = column_dependents(file, page_size, &table, &col_up);
     if !dependents.is_empty() {
         return Err(format!(
@@ -3458,13 +3473,38 @@ pub fn alter_table_drop_column(
         ));
     }
     // an indexed/key column would leave a dangling index - reject it
+    // ...while the tree of one already dropped goes now: no reader takes
+    // it, and no writer could key it from a row without the column
+    let mut stale: Vec<usize> = Vec::new();
     if let Some(irt) = find_index_root(file, page_size, rel) {
+        let tips = crate::tra::TipChain::read(file, page_size);
         for e in irt.live_entries() {
+            if e.flags & btw::IRT_EXPRESSION != 0 {
+                continue; // its columns are dependencies, asked above
+            }
             let (segs, _) =
                 btw::index_segments(file, page_size, rel, e.id, e.key_count as usize)
                     .ok_or("unreadable index segments")?;
             if segs.iter().any(|(field, _)| *field as usize == drop_fid) {
-                return Err(format!("column {} is indexed; drop the index first", col_name));
+                if !e.is_dropping(tips.as_ref()) {
+                    return Err(format!("column {} is indexed; drop the index first", col_name));
+                }
+                stale.push(e.id as usize);
+            }
+        }
+    }
+    if !stale.is_empty() {
+        let irt_page = file
+            .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
+            .ok_or("relation has no index root page")? as u32;
+        let name_f = sys_fid(file, page_size, "RDB$INDICES", "RDB$INDEX_NAME")?;
+        for slot in stale {
+            let temp = format!("RDB$TEMP_DEPEND_{rel}_{slot}");
+            delete_catalog_rows(file, page_size, "RDB$INDICES", |v| text_is(v.get(name_f), &temp))?;
+            if file.ddl_tx.is_some() {
+                file.ddl_deferred.push(crate::DdlDeferred::RemoveIndexTree { irt_page, rel, slot });
+            } else {
+                dml::remove_index_tree(file, page_size, irt_page, rel, slot)?;
             }
         }
     }
@@ -4985,20 +5025,14 @@ fn relation_has_rows(file: &crate::Image, page_size: usize, rel: u16) -> bool {
 }
 
 fn column_has_nulls(file: &crate::Image, page_size: usize, rel: u16, fid: usize) -> bool {
-    let formats = crate::relation_formats(file, page_size, rel);
+    let reader = crate::format::RowReader::of(file, page_size, rel, &[]);
     let tips = crate::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = crate::page_at(file, page_size, dp_no).and_then(DataPage::decode) else {
             continue;
         };
         for r in dp.records() {
-            let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
-            let descs = formats
-                .iter()
-                .find(|(n, _)| *n == r.format)
-                .or_else(|| formats.iter().max_by_key(|(n, _)| *n));
-            let Some((_, descs)) = descs else { continue };
-            let vals = decode_record(&image, descs);
+            let Some(vals) = reader.row(file, page_size, &r, tips.as_ref()) else { continue };
             if matches!(vals.get(fid), Some(Value::Null) | None) {
                 return true;
             }
@@ -8094,6 +8128,9 @@ pub fn set_index_statistics(
     file: &mut crate::Image,
     page_size: usize,
     index_name: &str,
+    // an expression index's key and a partial one's condition, over a row
+    expression: Option<IndexExpression<'_>>,
+    condition: Option<IndexFilter<'_>>,
 ) -> Result<(), String> {
     let want = index_name.trim().to_string();
     let (table, system) = find_index_relation(file, page_size, &want)
@@ -8106,6 +8143,8 @@ pub fn set_index_statistics(
     if rel < 128 {
         return Err("system relations are read-only".into());
     }
+    let mut keep_all = |_: &[Value]| -> Result<bool, String> { Ok(true) };
+    let filter: IndexFilter<'_> = condition.unwrap_or(&mut keep_all);
     let (_, unique, descending) = index_row_state(file, page_size, &want)?;
     let slot = index_id_of(file, page_size, &want)?.saturating_sub(1);
     let columns = relation_columns(file, page_size, &table);
@@ -8115,6 +8154,14 @@ pub fn set_index_statistics(
         .max_by_key(|(n, _)| *n)
         .ok_or("relation has no format")?;
     let descs = descs.clone();
+    if let Some((itype, eval)) = expression {
+        let sel = selectivity_of_rows(file, page_size, rel, &descs, 1, &mut |values, _| match filter(values)? {
+            true => expression_key(eval, values, itype, descending, unique).map(|(k, _)| Some(k)),
+            false => Ok(None),
+        })?;
+        write_index_statistics(file, page_size, rel, slot, &want, &sel, false)?;
+        return advance_oldest_transactions(file, page_size);
+    }
     let mut segs: Vec<(u16, u16, i8)> = Vec::new();
     for n in index_segment_columns(file, page_size, &want)? {
         let rc = columns
@@ -8128,7 +8175,7 @@ pub fn set_index_statistics(
     if segs.is_empty() {
         return Err(format!("index {} has no segments", want));
     }
-    let sel = index_selectivity(file, page_size, rel, &segs, descending, unique)?;
+    let sel = index_selectivity_filtered(file, page_size, rel, &segs, descending, unique, filter)?;
     write_index_statistics(file, page_size, rel, slot, &want, &sel, true)?;
     advance_oldest_transactions(file, page_size)
 }
@@ -8200,7 +8247,86 @@ pub fn alter_index_active(
         return Ok(());
     }
 
-    // ACTIVE: a rebuild into a new slot
+    build_inactive_index(file, page_size, &want, None, None)?;
+    advance_oldest_transactions(file, page_size)
+}
+
+/// What an expression index is keyed on: its key type, and the expression
+/// evaluated over a row by the CALLER (as in [create_expression_index]).
+pub type IndexExpression<'a> = (u16, &'a mut dyn FnMut(&[Value]) -> Result<Value, String>);
+
+/// The sources an index's `RDB$INDICES` row keeps, for the caller of
+/// [build_inactive_index] to evaluate.
+pub struct IndexSources {
+    pub table: String,
+    /// `RDB$EXPRESSION_SOURCE`; `Some("")` where only the BLR is there
+    pub expression: Option<String>,
+    /// `RDB$CONDITION_SOURCE`, the same
+    pub condition: Option<String>,
+}
+
+pub fn index_sources(file: &crate::Image, page_size: usize, index_name: &str) -> Option<IndexSources> {
+    let formats = system_relation_formats(file, page_size, "RDB$INDICES")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
+    let fid = |c: &str| sys_fid(file, page_size, "RDB$INDICES", c).ok();
+    let (name, rel) = (fid("RDB$INDEX_NAME")?, fid("RDB$RELATION_NAME")?);
+    let pairs = [
+        (fid("RDB$EXPRESSION_BLR")?, fid("RDB$EXPRESSION_SOURCE")?),
+        (fid("RDB$CONDITION_BLR")?, fid("RDB$CONDITION_SOURCE")?),
+    ];
+    let mut out = None;
+    walk_rows(file, page_size, 4, descs, |v| {
+        if !text_is(v.get(name), index_name) {
+            return;
+        }
+        let Some(Value::Text(table)) = v.get(rel) else { return };
+        let source = |(blr, src): (usize, usize)| {
+            let text = match v.get(src) {
+                Some(Value::Blob(r, n)) => crate::format::read_blob_content(file, page_size, *r, *n)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned()),
+                _ => None,
+            };
+            match (v.get(blr), text) {
+                (_, Some(t)) => Some(t),
+                (Some(Value::Blob(..)), None) => Some(String::new()),
+                _ => None,
+            }
+        };
+        out = Some(IndexSources {
+            table: table.trim_end().to_string(),
+            expression: source(pairs[0]),
+            condition: source(pairs[1]),
+        });
+    });
+    out
+}
+
+/// Build the index an `RDB$INDICES` row describes but no tree stands for:
+/// `ALTER INDEX .. ACTIVE`, and the end of a gbak restore, which stores
+/// every index as DEFERRED (`RDB$INDEX_INACTIVE` 3), loads the data, and
+/// then sets each row's flag to 0 (`SystemTriggers::afterUpdateIndex`).
+/// A new slot, the tree built whole from the rows as they stand, the row's
+/// id and flag, the selectivity. The key and the condition come from the
+/// caller where the row carries them ([index_sources]).
+pub fn build_inactive_index(
+    file: &mut crate::Image,
+    page_size: usize,
+    index_name: &str,
+    expression: Option<IndexExpression<'_>>,
+    condition: Option<IndexFilter<'_>>,
+) -> Result<(), String> {
+    let want = index_name.to_string();
+    let src = index_sources(file, page_size, &want).ok_or_else(|| format!("Index not found: {want}"))?;
+    if src.expression.is_some() != expression.is_some() || src.condition.is_some() != condition.is_some() {
+        return Err(format!("index {want}: an expression or condition this server cannot evaluate"));
+    }
+    let table = src.table;
+    let rel = crate::resolve_relation(file, page_size, &table)
+        .ok_or_else(|| format!("table {} not found", table))?;
+    if rel < 128 {
+        return Err("system relations are read-only".into());
+    }
+    let (_, unique, descending) = index_row_state(file, page_size, &want)?;
     let columns = relation_columns(file, page_size, &table);
     let formats = crate::relation_formats(file, page_size, rel);
     let (_, descs) = formats
@@ -8225,20 +8351,62 @@ pub fn alter_index_active(
         let itype = index_itype(d).ok_or("column type cannot be indexed by this writer")?;
         segs.push((rc.field_id, itype, d.scale));
     }
+    let mut iflags = 0u16;
+    if let Some((itype, _)) = &expression {
+        segs = vec![(0, *itype, 0)];
+        iflags |= btw::IRT_EXPRESSION;
+    }
     if segs.is_empty() {
         return Err(format!("index {} has no segments", want));
     }
-    let mut iflags = 0u16;
     if unique {
         iflags |= btw::IRT_UNIQUE;
     }
     if descending {
         iflags |= btw::IRT_DESCENDING;
     }
+    if condition.is_some() {
+        iflags |= btw::IRT_CONDITION;
+    }
+    // the index row does not say what constraint it backs
+    let kind = constraint_kind_of(file, page_size, &want);
+    let primary = kind.as_deref() == Some("PRIMARY KEY");
+    if primary {
+        iflags |= btw::IRT_PRIMARY;
+    }
+    if kind.as_deref() == Some("FOREIGN KEY") {
+        iflags |= btw::IRT_FOREIGN;
+    }
+    let old = index_id_of(file, page_size, &want).unwrap_or(0);
     let slot = allocate_index_slot(file, page_size, rel, &segs, iflags)?;
-    backfill_index(
-        file, page_size, rel, slot, &segs, &descs, unique, descending, false,
-    )?;
+    if old != 0 && old - 1 != slot && iflags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) != 0 {
+        let irt_page = file
+            .find_page(|p| p[0] == 6 && u16_at(p, 16) == rel)
+            .ok_or("relation has no index root page")? as u32;
+        file.ddl_deferred.push(crate::DdlDeferred::RemoveIndexTree { irt_page, rel, slot: old - 1 });
+    }
+    let mut keep_all = |_: &[Value]| -> Result<bool, String> { Ok(true) };
+    let filter: IndexFilter<'_> = match condition {
+        Some(f) => f,
+        None => &mut keep_all,
+    };
+    let by_expression = expression.is_some();
+    let whole = match expression {
+        Some((itype, eval)) => {
+            backfill_index_keys(file, page_size, rel, slot, &descs, unique, descending, primary, &mut |values| {
+                match filter(values)? {
+                    true => expression_key(eval, values, itype, descending, unique).map(Some),
+                    false => Ok(None),
+                }
+            })?
+        }
+        None => backfill_index_inner(file, page_size, rel, slot, &segs, &descs, unique, descending, primary, &mut *filter)?,
+    };
+    let sel = if segs.len() == 1 {
+        vec![whole]
+    } else {
+        index_selectivity_filtered(file, page_size, rel, &segs, descending, unique, filter)?
+    };
     let ix_name = sys_fid(file, page_size, "RDB$INDICES", "RDB$INDEX_NAME")?;
     patch_sys_row(
         file,
@@ -8251,9 +8419,8 @@ pub fn alter_index_active(
             ("RDB$INDEX_ID", SysVal::I(slot as i64 + 1)),
         ],
     )?;
-    let sel = index_selectivity(file, page_size, rel, &segs, descending, unique)?;
-    write_index_statistics(file, page_size, rel, slot, &want, &sel, true)?;
-    advance_oldest_transactions(file, page_size)
+    write_index_statistics(file, page_size, rel, slot, &want, &sel, !by_expression)?;
+    store_index_dependencies(file, page_size, rel, &want)
 }
 
 /// An index's `(RDB$INDEX_INACTIVE, unique, descending)` from
@@ -8282,6 +8449,11 @@ fn index_row_state(file: &crate::Image, page_size: usize, name: &str) -> Result<
         }
     });
     found.ok_or_else(|| format!("Index not found: {}", name))
+}
+
+/// Does the index stand inactive (`RDB$INDEX_INACTIVE` set)?
+pub fn index_is_inactive(file: &crate::Image, page_size: usize, name: &str) -> Result<bool, String> {
+    index_row_state(file, page_size, name).map(|(inactive, ..)| inactive != 0)
 }
 
 /// An index's `RDB$INDEX_ID` (the index-root slot plus one).
@@ -8648,7 +8820,7 @@ fn relation_dependents(file: &crate::Image, page_size: usize, name: &str, is_vie
         let goes_with_it = match *dt {
             2 => own_triggers.iter().any(|x| *x == dn),
             3 | 4 => own_domains.iter().any(|x| *x == dn),
-            6 => find_index_relation(file, page_size, &dn).is_some_and(|(t, _)| t == name),
+            6 | 37 => find_index_relation(file, page_size, &dn).is_some_and(|(t, _)| t == name),
             _ => false,
         };
         if !goes_with_it && !seen.iter().any(|(n, k)| *n == dn && *k == *dt) {
@@ -8892,6 +9064,17 @@ fn foreign_key_referencing(file: &crate::Image, page_size: usize, cname: &str) -
     found
 }
 
+/// What an index's expression and condition read, for RDB$DEPENDENCIES
+/// (types 6 and 37): with it `ALTER TABLE .. DROP` refuses a column an
+/// index is computed from. A table of one attachment records nothing.
+fn store_index_dependencies(file: &mut crate::Image, page_size: usize, rel: u16, index_name: &str) -> Result<(), String> {
+    if file.is_private_relation(rel) {
+        return Ok(());
+    }
+    store_dependencies_deferred(file, page_size, 6, index_name)?;
+    store_dependencies_deferred(file, page_size, 37, index_name)
+}
+
 /// Remove an index the engine's deferred way: its RDB$INDICES row
 /// renamed to RDB$TEMP_DEPEND_<rel>_<id> and marked
 /// MET_index_deferred_drop (4), its segment rows deleted, and its
@@ -8959,6 +9142,11 @@ fn deferred_drop_index(
     let seg_fid = sys_fid(file, page_size, "RDB$INDEX_SEGMENTS", "RDB$INDEX_NAME")?;
     delete_catalog_rows(file, page_size, "RDB$INDEX_SEGMENTS", |v| {
         text_is(v.get(seg_fid), &want)
+    })?;
+    let dn_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_NAME")?;
+    let dt_f = sys_fid(file, page_size, "RDB$DEPENDENCIES", "RDB$DEPENDENT_TYPE")?;
+    delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", |v| {
+        text_is(v.get(dn_f), &want) && (int_eq(v.get(dt_f), 6) || int_eq(v.get(dt_f), 37))
     })?;
     // the index-root slot: irt_drop, flags cleared, root page kept
     let irt_page = file
@@ -10079,6 +10267,12 @@ fn index_itype(d: &Descriptor) -> Option<u16> {
     })
 }
 
+/// [index_itype] of a text expression of this ttype.
+pub fn text_index_itype(ttype: u16) -> Option<u16> {
+    let sub_type = i16::try_from(ttype).ok()?;
+    index_itype(&Descriptor { dtype: crate::format::dtype::VARYING, scale: 0, length: 0, sub_type, flags: 0, offset: 0 })
+}
+
 /// Whether an index of `index_name` already exists (any relation).
 fn index_name_taken(file: &crate::Image, page_size: usize, index_name: &str) -> Result<bool, String> {
     let irel = crate::resolve_relation(file, page_size, "RDB$INDICES")
@@ -10178,6 +10372,7 @@ pub fn create_partial_index(
     cond_source: &str,
     filter: IndexFilter<'_>,
 ) -> Result<(), String> {
+    let rel = crate::resolve_relation(file, page_size, table).ok_or("table not found")?;
     create_index_impl(
         file,
         page_size,
@@ -10190,7 +10385,8 @@ pub fn create_partial_index(
         None,
         false,
         Some((cond_blr, cond_source, filter)),
-    )
+    )?;
+    store_index_dependencies(file, page_size, rel, index_name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10328,10 +10524,14 @@ fn create_index_impl(
         ])?;
     }
 
-    backfill_index_inner(file, page_size, rel, slot, &segs, descs, unique, descending, primary, &mut *filter)?;
+    let whole = backfill_index_inner(file, page_size, rel, slot, &segs, descs, unique, descending, primary, &mut *filter)?;
     // the selectivity the engine computes at build time and keeps in
     // three places
-    let sel = index_selectivity_filtered(file, page_size, rel, &segs, descending, unique, filter)?;
+    let sel = if segs.len() == 1 {
+        vec![whole]
+    } else {
+        index_selectivity_filtered(file, page_size, rel, &segs, descending, unique, filter)?
+    };
     write_index_statistics(file, page_size, rel, slot, index_name, &sel, true)
 }
 
@@ -10354,6 +10554,8 @@ pub fn create_expression_index(
     expr_blr: &[u8],
     expr_source: &str,
     eval: &mut dyn FnMut(&[Value]) -> Result<Value, String>,
+    // `.. WHERE <condition>`: BLR, source, and the condition over a row
+    cond: Option<(&[u8], &str, IndexFilter<'_>)>,
 ) -> Result<(), String> {
     let rel = crate::resolve_relation(file, page_size, table)
         .ok_or_else(|| format!("table {} not found", table))?;
@@ -10371,6 +10573,14 @@ pub fn create_expression_index(
         .ok_or("relation has no format")?;
     let segs: Vec<(u16, u16, i8)> = vec![(0, key_itype, 0)];
     let mut iflags = btw::IRT_EXPRESSION;
+    let mut keep_all = |_: &[Value]| -> Result<bool, String> { Ok(true) };
+    let (cond_meta, filter): (Option<(&[u8], &str)>, IndexFilter<'_>) = match cond {
+        Some((b, src, f)) => (Some((b, src)), f),
+        None => (None, &mut keep_all),
+    };
+    if cond_meta.is_some() {
+        iflags |= btw::IRT_CONDITION;
+    }
     if unique {
         iflags |= btw::IRT_UNIQUE;
     }
@@ -10384,7 +10594,7 @@ pub fn create_expression_index(
     let src_blob =
         dml::insert_blob_cs(file, page_size, irel, &[expr_source.as_bytes().to_vec()], 1, 4)?;
     let table_upper = table.to_string();
-    sys_row_by_name(file, page_size, "RDB$INDICES", &[
+    let mut ivals = vec![
         ("RDB$INDEX_NAME", SysVal::S(index_name)),
         ("RDB$RELATION_NAME", SysVal::S(&table_upper)),
         ("RDB$INDEX_ID", SysVal::I(slot as i64 + 1)),
@@ -10396,50 +10606,36 @@ pub fn create_expression_index(
         ("RDB$EXPRESSION_BLR", SysVal::B(blob_id_bytes(irel, blr_blob))),
         ("RDB$EXPRESSION_SOURCE", SysVal::B(blob_id_bytes(irel, src_blob))),
         ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
-    ])?;
-    // backfill on the EVALUATED expression, one key per committed row
-    let recs = max_recs_per_dp(page_size);
-    let mut distinct: Vec<Vec<u8>> = Vec::new();
-    let mut total = 0u64;
-    for dp_no in relation_data_pages(file, page_size, rel) {
-        let Some(dp) = crate::page_at(file, page_size, dp_no).and_then(DataPage::decode) else {
-            continue;
-        };
-        let seq = dp.sequence as u64;
-        // the chain state read per page: the loop below writes the file
-        let tips = crate::tra::TipChain::read(file, page_size);
-        let rows: Vec<(u16, Vec<Value>)> = dp
-            .records()
-            .filter_map(|r| {
-                // the version the catalog view sees, as [backfill_index_inner]
-                crate::data::catalog_image(file, page_size, &r, tips.as_ref())
-                    .map(|img| (r.slot, decode_record(&img, &descs)))
-            })
-            .collect();
-        for (line, values) in rows {
-            let recno = seq * recs + line as u64;
-            let v = eval(&values)?;
-            let key_segs = [btw::KeySeg { itype: key_itype, value: &v, scale: 0, charset: 0 }];
-            let (key, all_null) = btw::build_index_key(&key_segs, descending, unique)
-                .ok_or("unsupported value for an expression index key")?;
-            btw::insert_index_entry(
-                file,
-                page_size,
-                rel,
-                slot as u8,
-                &key,
-                recno,
-                unique && !all_null,
-                descending,
-            )?;
-            total += 1;
-            if !distinct.contains(&key) {
-                distinct.push(key);
-            }
-        }
+    ];
+    if let Some((blr, src)) = cond_meta {
+        let b = dml::insert_blob(file, page_size, irel, &[blr.to_vec()], 2)?;
+        let t = dml::insert_blob_cs(file, page_size, irel, &[src.as_bytes().to_vec()], 1, 4)?;
+        ivals.push(("RDB$CONDITION_BLR", SysVal::B(blob_id_bytes(irel, b))));
+        ivals.push(("RDB$CONDITION_SOURCE", SysVal::B(blob_id_bytes(irel, t))));
     }
-    let sel = if total == 0 { 0.0 } else { 1.0 / distinct.len().max(1) as f32 };
-    write_index_statistics(file, page_size, rel, slot, index_name, &[sel], false)
+    sys_row_by_name(file, page_size, "RDB$INDICES", &ivals)?;
+    // backfill on the EVALUATED expression, one key per committed row
+    let sel = backfill_index_keys(file, page_size, rel, slot, &descs, unique, descending, false, &mut |values| {
+        match filter(values)? {
+            true => expression_key(eval, values, key_itype, descending, unique).map(Some),
+            false => Ok(None),
+        }
+    })?;
+    write_index_statistics(file, page_size, rel, slot, index_name, &[sel], false)?;
+    store_index_dependencies(file, page_size, rel, index_name)
+}
+
+/// An expression index's key: the evaluated expression, one segment.
+fn expression_key(
+    eval: &mut dyn FnMut(&[Value]) -> Result<Value, String>,
+    values: &[Value],
+    itype: u16,
+    descending: bool,
+    unique: bool,
+) -> Result<(Vec<u8>, bool), String> {
+    let v = eval(values)?;
+    btw::build_index_key(&[btw::KeySeg { itype, value: &v, scale: 0, charset: 0 }], descending, unique)
+        .ok_or_else(|| "unsupported value for an expression index key".to_string())
 }
 
 /// Take the first free index-root slot for a new index of `rel`: the
@@ -10569,7 +10765,7 @@ pub(crate) fn backfill_index(
     unique: bool,
     descending: bool,
     primary: bool,
-) -> Result<(), String> {
+) -> Result<f32, String> {
     backfill_index_inner(file, page_size, rel, slot, segs, descs, unique, descending, primary, &mut |_| Ok(true))
 }
 
@@ -10585,8 +10781,48 @@ fn backfill_index_inner(
     descending: bool,
     primary: bool,
     filter: &mut dyn FnMut(&[Value]) -> Result<bool, String>,
-) -> Result<(), String> {
+) -> Result<f32, String> {
+    backfill_index_keys(file, page_size, rel, slot, descs, unique, descending, primary, &mut |values| {
+        if !filter(values)? {
+            return Ok(None); // outside a PARTIAL index's condition
+        }
+        let null = Value::Null;
+        let key_segs: Vec<btw::KeySeg<'_>> = segs
+            .iter()
+            .map(|(field, itype, scale)| btw::KeySeg {
+                itype: *itype,
+                value: values.get(*field as usize).unwrap_or(&null),
+                scale: *scale,
+                charset: descs.get(*field as usize).map_or(0, |d| crate::intl::charset_id(d.sub_type)),
+            })
+            .collect();
+        btw::build_index_key(&key_segs, descending, unique)
+            .map(Some)
+            .ok_or_else(|| "unsupported value for an index key".to_string())
+    })
+}
+
+/// A row's index key and whether every segment of it is NULL; `None` for a
+/// row the index does not hold.
+type RowKey<'a> = &'a mut dyn FnMut(&[Value]) -> Result<Option<(Vec<u8>, bool)>, String>;
+
+/// Build the tree at `slot` whole, out of the key `key_of` gives each row.
+/// Returns the selectivity of the whole key, `1 / distinct`, counted over
+/// the sorted keys.
+#[allow(clippy::too_many_arguments)]
+fn backfill_index_keys(
+    file: &mut crate::Image,
+    page_size: usize,
+    rel: u16,
+    slot: usize,
+    descs: &[Descriptor],
+    unique: bool,
+    descending: bool,
+    primary: bool,
+    key_of: RowKey<'_>,
+) -> Result<f32, String> {
     let recs = max_recs_per_dp(page_size);
+    let reader = crate::format::RowReader::of(file, page_size, rel, descs);
     let tips = crate::tra::TipChain::read(file, page_size);
     // (key, recno) for every row, then sorted in the tree's order
     let mut keyed: Vec<(Vec<u8>, u64, bool)> = Vec::new();
@@ -10611,37 +10847,22 @@ fn backfill_index_inner(
                 // beside a committed id 4 under the inactive index,
                 // rollback, then ACTIVE succeeds). A dead DELETE stub gives
                 // its row back; a committed one has no row.
-                crate::data::catalog_image(file, page_size, &r, tips.as_ref())
-                    .map(|img| (r.slot, decode_record(&img, descs)))
+                reader.row(file, page_size, &r, tips.as_ref()).map(|values| (r.slot, values))
             })
             .collect();
         for (line, values) in rows {
-            if !filter(&values)? {
-                continue; // outside a PARTIAL index's condition
+            if let Some((key, all_null)) = key_of(&values)? {
+                keyed.push((key, seq * recs + line as u64, all_null));
             }
-            let recno = seq * recs + line as u64;
-            let null = Value::Null;
-            let key_segs: Vec<btw::KeySeg<'_>> = segs
-                .iter()
-                .map(|(field, itype, scale)| btw::KeySeg {
-                    itype: *itype,
-                    value: values.get(*field as usize).unwrap_or(&null),
-                    scale: *scale,
-                    charset: descs
-                        .get(*field as usize)
-                        .map_or(0, |d| crate::intl::charset_id(d.sub_type)),
-                })
-                .collect();
-            let (key, all_null) = btw::build_index_key(&key_segs, descending, unique)
-                .ok_or("unsupported value for an index key")?;
-            keyed.push((key, recno, all_null));
         }
     }
     keyed.sort_by(|a, b| {
         let k = if descending { btw::key_cmp_desc(&a.0, &b.0) } else { a.0.cmp(&b.0) };
         k.then(a.1.cmp(&b.1))
     });
-    btw::build_index_bulk(file, page_size, rel, slot as u8, &keyed, unique, primary)
+    let distinct = keyed.windows(2).filter(|w| w[0].0 != w[1].0).count() + usize::from(!keyed.is_empty());
+    btw::build_index_bulk(file, page_size, rel, slot as u8, &keyed, unique, primary)?;
+    Ok(if distinct == 0 { 0.0 } else { 1.0 / distinct as f32 })
 }
 
 /// The VISIBLE version of record `recno` of `rel`, decoded under
@@ -10665,8 +10886,7 @@ pub fn record_values_at(
             continue;
         }
         let r = dp.records().find(|r| r.slot == line)?;
-        let img = crate::data::catalog_image(file, page_size, &r, tips.as_ref())?;
-        return Some(decode_record(&img, descs));
+        return crate::format::RowReader::of(file, page_size, rel, descs).row(file, page_size, &r, tips.as_ref());
     }
     None
 }
@@ -11021,7 +11241,7 @@ pub fn drop_table(file: &mut crate::Image, page_size: usize, name: &str) -> Resu
         let indices = index_names.clone();
         delete_catalog_rows(file, page_size, "RDB$DEPENDENCIES", move |v| {
             (int_eq(v.get(dt_f), 3) && domains.iter().any(|d| text_is(v.get(dn_f), d)))
-                || (int_eq(v.get(dt_f), 6) && indices.iter().any(|i| text_is(v.get(dn_f), i)))
+                || ((int_eq(v.get(dt_f), 6) || int_eq(v.get(dt_f), 37)) && indices.iter().any(|i| text_is(v.get(dn_f), i)))
         })?;
     }
     {
@@ -11324,6 +11544,13 @@ pub fn create_relation_storage(
     // for fire-crab's own CREATE VIEW. Laying a view out as a table gave
     // it a pointer page and a root page it would never use.
     if is_view(file, page_size, name) {
+        // ...but one out of a backup older than RDB$RELATION_TYPE says it
+        // is a table (0), and the engine gives it a table's pages:
+        // SystemTriggers.epp afterInsertRelation asks the type alone, and
+        // its validation looks for them
+        if relation_type(file, page_size, name) != Some(1) {
+            create_relation_pages(file, page_size, rel)?;
+        }
         return create_view_storage(file, page_size, name, rel);
     }
     let fields = catalog_field_list(file, page_size, name)?;
@@ -11332,25 +11559,7 @@ pub fn create_relation_storage(
     }
     let descs = compute_format_mixed(&fields);
 
-    // --- pages, exactly as DPM_create_relation lays them out ---------
-    let pointer_page = dml::allocate_page(file, page_size)?;
-    let root_page = dml::allocate_page(file, page_size)?;
-    {
-        let page = crate::page_mut(file, page_size, pointer_page).ok_or("pointer page range")?;
-        page.fill(0);
-        page[0] = 4; // pag_pointer
-        page[1] = 1; // pag_flags = ppg_eof
-        dml::put_u32(page, 12, pointer_page);
-        dml::put_u16(page, 26, rel);
-    }
-    {
-        let page = crate::page_mut(file, page_size, root_page).ok_or("root page range")?;
-        page.fill(0);
-        page[0] = 6; // pag_root
-        dml::put_u32(page, 12, root_page);
-        dml::put_u16(page, 16, rel);
-        dml::put_u16(page, 18, 0); // irt_count
-    }
+    create_relation_pages(file, page_size, rel)?;
 
     // --- the format, and the row that names it -----------------------
     let fmt_blob = write_format_blob(file, page_size, &descs)?;
@@ -11367,20 +11576,6 @@ pub fn create_relation_storage(
             ("RDB$DESCRIPTOR", SysVal::B(blob_id_bytes(8, fmt_blob))),
         ],
     )?;
-    for (page, ptype) in [(pointer_page, 4i64), (root_page, 6i64)] {
-        sys_insert(
-            file,
-            page_size,
-            "RDB$PAGES",
-            0,
-            &[
-                ("RDB$RELATION_ID", SysVal::I(rel as i64)),
-                ("RDB$PAGE_NUMBER", SysVal::I(page as i64)),
-                ("RDB$PAGE_SEQUENCE", SysVal::I(0)),
-                ("RDB$PAGE_TYPE", SysVal::I(ptype)),
-            ],
-        )?;
-    }
     // THE RUNTIME SUMMARY. Without it the engine's metadata scan has no
     // description of the relation to cache, and a table whose catalog
     // rows are all present is still answered `-204 Table unknown` -
@@ -11410,6 +11605,61 @@ pub fn create_relation_storage(
         ],
     )?;
     Ok(())
+}
+
+/// A relation's first pointer page and index root, laid out as
+/// DPM_create_relation does, and the RDB$PAGES rows that name them.
+fn create_relation_pages(file: &mut crate::Image, page_size: usize, rel: u16) -> Result<(), String> {
+    let pointer_page = dml::allocate_page(file, page_size)?;
+    let root_page = dml::allocate_page(file, page_size)?;
+    {
+        let page = crate::page_mut(file, page_size, pointer_page).ok_or("pointer page range")?;
+        page.fill(0);
+        page[0] = 4; // pag_pointer
+        page[1] = 1; // pag_flags = ppg_eof
+        dml::put_u32(page, 12, pointer_page);
+        dml::put_u16(page, 26, rel);
+    }
+    {
+        let page = crate::page_mut(file, page_size, root_page).ok_or("root page range")?;
+        page.fill(0);
+        page[0] = 6; // pag_root
+        dml::put_u32(page, 12, root_page);
+        dml::put_u16(page, 16, rel);
+        dml::put_u16(page, 18, 0); // irt_count
+    }
+    for (page, ptype) in [(pointer_page, 4i64), (root_page, 6i64)] {
+        sys_insert(
+            file,
+            page_size,
+            "RDB$PAGES",
+            0,
+            &[
+                ("RDB$RELATION_ID", SysVal::I(rel as i64)),
+                ("RDB$PAGE_NUMBER", SysVal::I(page as i64)),
+                ("RDB$PAGE_SEQUENCE", SysVal::I(0)),
+                ("RDB$PAGE_TYPE", SysVal::I(ptype)),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// RDB$RELATIONS.RDB$RELATION_TYPE of one relation.
+fn relation_type(file: &crate::Image, page_size: usize, name: &str) -> Option<i64> {
+    let formats = system_relation_formats(file, page_size, "RDB$RELATIONS")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
+    let name_f = sys_fid(file, page_size, "RDB$RELATIONS", "RDB$RELATION_NAME").ok()?;
+    let type_f = sys_fid(file, page_size, "RDB$RELATIONS", "RDB$RELATION_TYPE").ok()?;
+    let mut out = None;
+    walk_rows(file, page_size, 6, descs, |v| {
+        if text_is(v.get(name_f), name) {
+            if let Some(Value::Int(n)) = v.get(type_f) {
+                out = Some(*n);
+            }
+        }
+    });
+    out
 }
 
 /// The commit-time half of a VIEW that arrived as catalog rows: its
@@ -11507,7 +11757,9 @@ fn catalog_field_list(
     else {
         return Err("RDB$RELATION_FIELDS is missing a column this needs".into());
     };
-    let mut members: Vec<(usize, String)> = Vec::new();
+    let rf_coll = rf_fid("RDB$COLLATION_ID");
+    // (field id, its domain, the collation the COLUMN names)
+    let mut members: Vec<(usize, String, Option<i16>)> = Vec::new();
     walk_rows(file, page_size, 5, rf_descs, |vals| {
         if text(vals.get(rf_rel)).as_deref() != Some(table) {
             return;
@@ -11515,7 +11767,11 @@ fn catalog_field_list(
         let (Some(Value::Int(id)), Some(src)) = (vals.get(rf_id), text(vals.get(rf_src))) else {
             return;
         };
-        members.push((*id as usize, src));
+        let coll = match rf_coll.and_then(|f| vals.get(f)) {
+            Some(Value::Int(c)) => Some(*c as i16),
+            _ => None,
+        };
+        members.push((*id as usize, src, coll));
     });
     // FIELD-ID ORDER, whatever order the catalog rows sit in: a format's
     // descriptors are indexed by field id, and a gbak-restored table
@@ -11549,7 +11805,7 @@ fn catalog_field_list(
     let mut sources: Vec<(String, (u8, u16, i8, i16, bool))> = Vec::new();
     walk_rows(file, page_size, 2, f_descs, |vals| {
         let Some(fname) = text(vals.get(fn_f)) else { return };
-        if !members.iter().any(|(_, s)| *s == fname) {
+        if !members.iter().any(|(_, s, _)| *s == fname) {
             return;
         }
         let int_at = |i: Option<usize>| -> i64 {
@@ -11602,17 +11858,21 @@ fn catalog_field_list(
         sources.push((fname, tuple));
     });
 
-    let width = members.iter().map(|(id, _)| id + 1).max().unwrap_or(0);
+    let width = members.iter().map(|(id, ..)| id + 1).max().unwrap_or(0);
     // a gap in the field ids keeps its slot, the way [laid_out_descs]
     // does: the walk is by OFFSET, so a missing descriptor would shift
     // every column after it
     let mut out = vec![(crate::format::dtype::SHORT, 2u16, 0i8, 0i16, false); width];
-    for (id, src) in &members {
-        let f = sources
+    for (id, src, coll) in &members {
+        let mut f = sources
             .iter()
             .find(|(n, _)| n == src)
             .map(|(_, f)| *f)
             .ok_or_else(|| format!("no RDB$FIELDS row for {src}"))?;
+        // `COLLATE` on the column wins over its domain's
+        if let (Some(c), crate::format::dtype::TEXT | crate::format::dtype::VARYING) = (coll, f.0) {
+            f.3 = (f.3 & 0xFF) | (c << 8);
+        }
         out[*id] = f;
     }
     Ok(out)
@@ -11787,8 +12047,12 @@ pub fn create_index_storage(
         ],
     )?;
 
-    backfill_index(file, page_size, rel, slot, &segs, descs, unique, descending, primary)?;
-    let sel = index_selectivity(file, page_size, rel, &segs, descending, unique)?;
+    let whole = backfill_index(file, page_size, rel, slot, &segs, descs, unique, descending, primary)?;
+    let sel = if segs.len() == 1 {
+        vec![whole]
+    } else {
+        index_selectivity(file, page_size, rel, &segs, descending, unique)?
+    };
     write_index_statistics(file, page_size, rel, slot, index_name, &sel, true)
 }
 
@@ -12156,50 +12420,60 @@ fn index_selectivity_filtered(
         .iter()
         .max_by_key(|(n, _)| *n)
         .ok_or("relation has no format")?;
-    let mut distinct: Vec<std::collections::BTreeSet<Vec<u8>>> =
-        vec![std::collections::BTreeSet::new(); segs.len()];
-    let mut rows = 0usize;
+    let null = Value::Null;
+    selectivity_of_rows(file, page_size, rel, descs, segs.len(), &mut |values, prefix| {
+        if prefix == 0 && !filter(values)? {
+            return Ok(None);
+        }
+        let key_segs: Vec<btw::KeySeg<'_>> = segs[..=prefix]
+            .iter()
+            .map(|(field, itype, scale)| btw::KeySeg {
+                itype: *itype,
+                value: values.get(*field as usize).unwrap_or(&null),
+                scale: *scale,
+                charset: descs
+                    .get(*field as usize)
+                    .map_or(0, |d| crate::intl::charset_id(d.sub_type)),
+            })
+            .collect();
+        btw::build_index_key(&key_segs, descending, unique)
+            .map(|(k, _)| Some(k))
+            .ok_or_else(|| "unsupported value for an index key".to_string())
+    })
+}
+
+/// 1 / the distinct keys of each prefix over the committed rows. `key`
+/// gives a row's key of one prefix; None for the first leaves the row out.
+fn selectivity_of_rows(
+    file: &crate::Image,
+    page_size: usize,
+    rel: u16,
+    descs: &[Descriptor],
+    prefixes: usize,
+    key: &mut dyn FnMut(&[Value], usize) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Vec<f32>, String> {
+    let mut distinct: Vec<std::collections::HashSet<Vec<u8>>> = vec![std::collections::HashSet::new(); prefixes];
+    let reader = crate::format::RowReader::of(file, page_size, rel, descs);
     let tips = crate::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = crate::page_at(file, page_size, dp_no).and_then(DataPage::decode) else {
             continue;
         };
         for r in dp.records() {
-            let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
-            let values = decode_record(&image, descs);
-            if !filter(&values)? {
-                continue;
-            }
-            rows += 1;
-            let null = Value::Null;
-            for prefix in 0..segs.len() {
-                let key_segs: Vec<btw::KeySeg<'_>> = segs[..=prefix]
-                    .iter()
-                    .map(|(field, itype, scale)| btw::KeySeg {
-                        itype: *itype,
-                        value: values.get(*field as usize).unwrap_or(&null),
-                        scale: *scale,
-                        charset: descs
-                            .get(*field as usize)
-                            .map_or(0, |d| crate::intl::charset_id(d.sub_type)),
-                    })
-                    .collect();
-                let (key, _) = btw::build_index_key(&key_segs, descending, unique)
-                    .ok_or("unsupported value for an index key")?;
-                distinct[prefix].insert(key);
+            let Some(values) = reader.row(file, page_size, &r, tips.as_ref()) else { continue };
+            for (prefix, seen) in distinct.iter_mut().enumerate() {
+                match key(&values, prefix)? {
+                    Some(k) => {
+                        if !seen.contains(&k) {
+                            seen.insert(k);
+                        }
+                    }
+                    None => break,
+                }
             }
         }
     }
-    Ok(distinct
-        .iter()
-        .map(|d| {
-            if rows == 0 || d.is_empty() {
-                0.0
-            } else {
-                1.0 / d.len() as f32
-            }
-        })
-        .collect())
+    Ok(distinct.iter().map(|d| if d.is_empty() { 0.0 } else { 1.0 / d.len() as f32 }).collect())
 }
 
 /// Write an index's computed selectivity where the engine keeps it:
@@ -13349,7 +13623,7 @@ fn recompute_relation_acl(
     let acls = recompute_acls(file, page_size, table, &owner);
 
     // the relation's own class
-    write_class_acl(file, page_size, &class, &acls.relation)?;
+    upsert_class_acl(file, page_size, &class, &acls.relation)?;
 
     // each granted field's class (create SQL$GRANT<n> if the field has none)
     let mut classes_changed = false;
@@ -13380,7 +13654,7 @@ fn recompute_relation_acl(
                 continue;
             }
         };
-        write_class_acl(file, page_size, &fclass, field_acl)?;
+        upsert_class_acl(file, page_size, &fclass, field_acl)?;
     }
 
     // a field whose last grant was revoked: drop its class, clear the column
@@ -13400,7 +13674,7 @@ fn recompute_relation_acl(
     }
 
     if !default_class.is_empty() {
-        write_class_acl(file, page_size, &default_class, &acls.default)?;
+        upsert_class_acl(file, page_size, &default_class, &acls.default)?;
     }
     Ok(())
 }
@@ -13739,14 +14013,14 @@ pub(crate) fn deferred_is_private(file: &crate::Image, page_size: usize, d: &cra
     };
     match d {
         DropRelation { rel } => file.is_private_relation(*rel),
-        DropIndexSlot { irt_page: page, .. } | PurgeRowChain { page, .. } => *page >= crate::PRIVATE_PAGE,
+        DropIndexSlot { irt_page: page, .. } | RemoveIndexTree { irt_page: page, .. } | PurgeRowChain { page, .. } => *page >= crate::PRIVATE_PAGE,
         FreeBlob { rel, recno } => {
             crate::dpm::page_of(file, page_size, *rel, *recno).is_some_and(|(page, _)| page >= crate::PRIVATE_PAGE)
         }
         CreateRelationStorage { name } | RefreshRuntime { name } => table(name),
         CreateIndexStorage { name } => index_table(file, page_size, name).is_some_and(|t| table(&t)),
         GrantPrivileges { name, object_type } => matches!(object_type, 0 | 1) && table(name),
-        FieldChanged { .. } | StoreDependencies { .. } | CheckDependents { .. } => false,
+        FieldChanged { .. } | StoreDependencies { .. } | CheckDependents { .. } | Refuse { .. } => false,
     }
 }
 
@@ -13813,6 +14087,18 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
             },
             None,
         ),
+        // an index's expression (6) and its condition (37), context 0 = the
+        // table it is on
+        6 | 37 => {
+            let column = if kind == 6 { "RDB$EXPRESSION_BLR" } else { "RDB$CONDITION_BLR" };
+            (
+                match sys_blob_of(file, page_size, "RDB$INDICES", "RDB$INDEX_NAME", name, column) {
+                    Some(b) => b,
+                    None => return Ok(()),
+                },
+                index_table(file, page_size, name),
+            )
+        }
         // a COMPUTED BY column's RDB$FIELDS row (dependent type 3): its
         // expression, context 0 = the owning relation (measured: the
         // employee sample's three computed columns record two field
@@ -13837,11 +14123,16 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
             Ok(d) => d,
             // (a function's or a member's BLR the decoder does not know
             // records nothing, as it did before these kinds were kept)
-            Err(_) if matches!(kind, 15 | 19) => continue,
+            Err(_) if matches!(kind, 6 | 15 | 19 | 37) => continue,
             Err(e) => return Err(format!("dependencies of {name}: {e}")),
         };
         let mut ctx: std::collections::HashMap<u8, CtxBind> = std::collections::HashMap::new();
-        if let Some(rel) = &own_relation {
+        if let Some(view) = own_relation.as_ref().filter(|r| kind == 3 && is_view(file, page_size, r)) {
+            // a view's computed column reads the view's own contexts
+            for (c, r) in view_context_relations(file, page_size, view) {
+                ctx.insert(c as u8, CtxBind::Relation(r));
+            }
+        } else if let Some(rel) = &own_relation {
             ctx.insert(0, CtxBind::Relation(rel.clone()));
             ctx.insert(1, CtxBind::Relation(rel.clone()));
         }
@@ -13896,7 +14187,13 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
                     }
                 }
                 crate::blr::DepEvent::Exception { name: e } => deps.push((e.clone(), 7, None)),
-                crate::blr::DepEvent::Function { name: f } => deps.push((f.clone(), 15, None)),
+                // (RDB$GET_CONTEXT and its like are built in, whatever the BLR
+                // of an old backup calls them)
+                crate::blr::DepEvent::Function { name: f } => {
+                    if !f.starts_with("RDB$") || function_id_plain(file, page_size, f).is_some() {
+                        deps.push((f.clone(), 15, None));
+                    }
+                }
                 crate::blr::DepEvent::Member { function, package, name } => {
                     let m = (*function, package.clone(), name.clone());
                     if !members.contains(&m) {
@@ -13962,6 +14259,8 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
         // relation lives in SYSTEM), PUBLIC for everything else here
         let on_schema = if *otype == 0 || *otype == 1 {
             sys_text_of(file, page_size, "RDB$RELATIONS", "RDB$RELATION_NAME", on, "RDB$SCHEMA_NAME").unwrap_or_else(|| "PUBLIC".into())
+        } else if *otype == 17 {
+            sys_text_of(file, page_size, "RDB$COLLATIONS", "RDB$COLLATION_NAME", on, "RDB$SCHEMA_NAME").unwrap_or_else(|| "PUBLIC".into())
         } else {
             "PUBLIC".to_string()
         };
@@ -16384,6 +16683,26 @@ fn merge_specific_attributes(base: Option<&[u8]>, user: &str) -> Result<Vec<u8>,
         .collect::<Vec<_>>()
         .join(";")
         .into_bytes())
+}
+
+/// A restored collation's attributes under THIS server's ICU: the ones the
+/// backup carries, its ICU and collation versions replaced by the base
+/// collation's (dfw.epp setupSpecificCollationAttributes with
+/// `dropIcuInfo`). None leaves them as they came.
+pub fn restored_collation_attributes(
+    file: &crate::Image,
+    page_size: usize,
+    charset_id: i64,
+    base: &str,
+    stored: &[u8],
+) -> Option<Vec<u8>> {
+    let (base_spec, _) = collation_base(file, page_size, charset_id, base)?;
+    let own: Vec<String> = parse_specific_attributes(std::str::from_utf8(stored).ok()?)?
+        .into_iter()
+        .filter(|(k, _)| k != "ICU-VERSION" && k != "COLL-VERSION")
+        .map(|(k, v)| format!("{}={}", escape_attribute(&k), escape_attribute(&v)))
+        .collect();
+    merge_specific_attributes(base_spec.as_deref(), &own.join(";")).ok()
 }
 
 /// The next user-collation id for a charset: the highest free id counting

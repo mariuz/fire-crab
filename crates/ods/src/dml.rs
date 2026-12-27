@@ -1097,28 +1097,41 @@ pub fn undo_ddl_residue(
                 crate::ddl::release_relation_storage(file, page_size, rel)?;
             }
             crate::DdlResidue::IndexTree { irt_page, rel, slot } => {
-                // every bucket of this tree: type 7, btr_relation @28,
-                // btr_id @32 (ods.h btree_page)
-                let buckets: Vec<u32> = file
-                    .numbered_pages()
-                    .filter(|(_, p)| {
-                        p[0] == PageType::Index as u8
-                            && p.len() > 32
-                            && u16_at(p, 28) == rel
-                            && p[32] as usize == slot
-                    })
-                    .map(|(i, _)| i as u32)
-                    .collect();
-                for b in buckets {
-                    release_page(file, page_size, b)?;
-                }
-                let page = crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?;
-                let at = 24 + slot * 24;
-                if at + 24 <= page.len() {
-                    page[at..at + 24].fill(0);
-                }
+                remove_index_tree(file, page_size, irt_page, rel, slot)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Take one index's tree out of the file: its buckets go back to the page
+/// inventory and its index-root slot is free again.
+pub(crate) fn remove_index_tree(
+    file: &mut crate::Image,
+    page_size: usize,
+    irt_page: u32,
+    rel: u16,
+    slot: usize,
+) -> Result<(), String> {
+    // every bucket of this tree: type 7, btr_relation @28,
+    // btr_id @32 (ods.h btree_page)
+    let buckets: Vec<u32> = file
+        .numbered_pages()
+        .filter(|(_, p)| {
+            p[0] == PageType::Index as u8
+                && p.len() > 32
+                && u16_at(p, 28) == rel
+                && p[32] as usize == slot
+        })
+        .map(|(i, _)| i as u32)
+        .collect();
+    for b in buckets {
+        release_page(file, page_size, b)?;
+    }
+    let page = crate::page_mut(file, page_size, irt_page).ok_or("irt page out of range")?;
+    let at = 24 + slot * 24;
+    if at + 24 <= page.len() {
+        page[at..at + 24].fill(0);
     }
     Ok(())
 }
@@ -1173,6 +1186,9 @@ pub fn apply_ddl_deferred(
                     crate::btr::set_irt_drop(page, at);
                 }
             }
+            crate::DdlDeferred::RemoveIndexTree { irt_page, rel, slot } => {
+                remove_index_tree(file, page_size, irt_page, rel, slot)?;
+            }
             crate::DdlDeferred::FreeBlob { rel, recno } => {
                 // the superseded catalog blob, now that the change is
                 // final (the caller has already held these back when
@@ -1184,12 +1200,14 @@ pub fn apply_ddl_deferred(
             }
             // asked before the commit got here ([crate::ddl::refused_drop])
             crate::DdlDeferred::CheckDependents { .. } => {}
+            crate::DdlDeferred::Refuse { message } => return Err(message),
         }
     }
     Ok(())
 }
 
-/// Write a level-0 SEGMENTED blob into `rel`'s data pages: the 32-byte
+/// Write a SEGMENTED blob into `rel`'s data pages ([insert_blob_any] picks
+/// the level; this describes level 0): the 28-byte
 /// blh header (ods.h:969, offsets pinned by the static_asserts there)
 /// followed by the segments, each `[u16 length][bytes]` - exactly the
 /// framing `read_blob` strips. `blh_length` counts the segment
@@ -1226,8 +1244,102 @@ pub fn insert_blob_cs(
 ) -> Result<u64, String> {
     let mut own = crate::PagesOf::relation(file, rel);
     let file: &mut crate::Image = &mut own;
+    // the engine stores metadata in puts of 32768 bytes (blb::BLB_put_data)
+    let split: Vec<Vec<u8>>;
+    let segments = if segments.iter().any(|s| s.len() > 32768) {
+        split = segments
+            .iter()
+            .flat_map(|s| if s.is_empty() { vec![Vec::new()] } else { s.chunks(32768).map(<[u8]>::to_vec).collect() })
+            .collect();
+        &split
+    } else {
+        segments
+    };
     let rec = build_level0_blh(segments, sub_type, charset)?;
-    insert_blob_slot(file, page_size, rel, &rec)
+    insert_blob_any(file, page_size, rel, rec)
+}
+
+/// `blp_pointers` (ods.h): a blob page that lists data pages.
+pub const BLP_POINTERS: u8 = 0x01;
+/// `BLP_SIZE`: where a blob page's data starts.
+pub const BLP_DATA_OFFSET: usize = 28;
+/// `BLH_SIZE`: where a blob header's data or page vector starts.
+pub const BLH_DATA_OFFSET: usize = 28;
+
+/// Store a blob built at level 0 - header, then the framed stream - at the
+/// level its size asks for: inline (level 0) while it fits a data page's
+/// slot, a vector of blob data pages (level 1), or a vector of pointer pages
+/// that list them (level 2). Returns its record number.
+///
+/// Probed on the engine's own level-2 blob: every data page carries the
+/// blob's first data page as `blp_lead_page` and its index as
+/// `blp_sequence`; a pointer page carries the same lead and sequence 0, and
+/// its `blp_length` is the byte length of its entries.
+pub fn insert_blob_any(
+    file: &mut crate::Image,
+    page_size: usize,
+    rel: u16,
+    mut blh: Vec<u8>,
+) -> Result<u64, String> {
+    let mut own = crate::PagesOf::relation(file, rel);
+    let file: &mut crate::Image = &mut own;
+    let slot_cap = page_size - DPG_RPT_OFFSET - 4;
+    if blh.len() <= slot_cap {
+        return insert_blob_slot(file, page_size, rel, &blh);
+    }
+    let raw = blh.split_off(BLH_DATA_OFFSET);
+    let per_page = page_size - BLP_DATA_OFFSET;
+    let mut pages = Vec::with_capacity(raw.len().div_ceil(per_page));
+    for _ in 0..raw.len().div_ceil(per_page) {
+        pages.push(allocate_page(file, page_size)?);
+    }
+    let lead = pages[0];
+    for (seq, (page, chunk)) in pages.iter().zip(raw.chunks(per_page)).enumerate() {
+        write_blob_page(file, page_size, *page, lead, seq as u32, 0, chunk);
+    }
+    blh[0..4].copy_from_slice(&lead.to_le_bytes()); // blh_lead_page
+    // the last DATA sequence, not the count (blb.cpp:2377)
+    blh[4..8].copy_from_slice(&((pages.len() - 1) as u32).to_le_bytes()); // blh_max_sequence
+    let vector = |v: &[u32]| v.iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<u8>>();
+    if BLH_DATA_OFFSET + pages.len() * 4 <= slot_cap {
+        blh[27] = 1; // blh_level
+        blh.extend(vector(&pages));
+        return insert_blob_slot(file, page_size, rel, &blh);
+    }
+    let mut ptr_pages = Vec::new();
+    for chunk in pages.chunks(per_page / 4) {
+        let pp = allocate_page(file, page_size)?;
+        write_blob_page(file, page_size, pp, lead, 0, BLP_POINTERS, &vector(chunk));
+        ptr_pages.push(pp);
+    }
+    if BLH_DATA_OFFSET + ptr_pages.len() * 4 > slot_cap {
+        return Err("level-3 blobs do not exist - the pointer vector cannot overflow".into());
+    }
+    blh[27] = 2;
+    blh.extend(vector(&ptr_pages));
+    insert_blob_slot(file, page_size, rel, &blh)
+}
+
+/// Lay one blob page down: type 8, the given flags, the blob-wide lead
+/// page, the sequence, and the data area with its `blp_length`.
+fn write_blob_page(
+    file: &mut crate::Image,
+    page_size: usize,
+    page: u32,
+    lead: u32,
+    sequence: u32,
+    pflags: u8,
+    data: &[u8],
+) {
+    let pg = crate::page_mut(file, page_size, page).expect("blob page out of range");
+    pg.fill(0);
+    pg[0] = 8; // pag_type blob
+    pg[1] = pflags;
+    pg[12..16].copy_from_slice(&page.to_le_bytes()); // pag_pageno
+    pg[16..20].copy_from_slice(&lead.to_le_bytes()); // blp_lead_page
+    pg[20..24].copy_from_slice(&sequence.to_le_bytes()); // blp_sequence
+    pg[24..26].copy_from_slice(&(data.len() as u16).to_le_bytes());
+    pg[BLP_DATA_OFFSET..BLP_DATA_OFFSET + data.len()].copy_from_slice(data);
 }
 
 /// The level-0 blh bytes `insert_blob_cs` lays down: header plus the

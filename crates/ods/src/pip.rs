@@ -52,6 +52,27 @@ impl<'a> PipPage<'a> {
     }
 }
 
+/// Does the page inventory hold an ALLOCATED page numbered `have` or more -
+/// has a file of `have` pages lost its end? A page inventory page that is
+/// itself missing counts as one.
+pub fn allocated_past(file: &crate::Image, page_size: usize, have: usize) -> bool {
+    let per = PipPage::pages_per_pip(page_size);
+    let seq = have / per;
+    let no = if seq == 0 { 1 } else { per * seq - 1 };
+    // the last page this file could hold before its next inventory page is
+    // due: that page is allocated with the first page it describes
+    if no >= have {
+        return seq == 0;
+    }
+    let Some(pip) = file.page(no as u32).filter(|p| p.len() == page_size).and_then(PipPage::decode) else {
+        return true;
+    };
+    let at = have % per;
+    let first = pip.bits.get(at / 8).copied().unwrap_or(0xff);
+    // SET is free: any clear bit from `at` on is an allocated page
+    first >> (at % 8) != 0xff >> (at % 8) || pip.bits.iter().skip(at / 8 + 1).any(|b| *b != 0xff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +94,21 @@ mod tests {
         assert_eq!(pip.is_free(1), Some(false));
         assert_eq!(pip.is_free(2), Some(true));
         assert_eq!(pip.free_count(8), 2);
+    }
+
+    #[test]
+    fn a_file_cut_before_an_allocated_page_is_told() {
+        let ps = 4096;
+        let mut bytes = vec![0u8; ps * 10];
+        bytes[ps] = 2; // page 1: the page inventory
+        bytes[ps + 28..2 * ps].fill(0xff);
+        bytes[ps + 28] = 0; // pages 0 to 7 allocated
+        let cut = |n: usize| {
+            let img = crate::Image::from_bytes(&bytes[..n * ps], ps);
+            allocated_past(&img, ps, n)
+        };
+        assert!(!cut(10) && !cut(8));
+        assert!(cut(7) && cut(2) && cut(1), "page 7 is allocated");
     }
 
     #[test]

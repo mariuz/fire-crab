@@ -192,8 +192,8 @@ pub fn create_system_storage(file: &mut crate::Image, page_size: usize) -> Resul
     Ok(())
 }
 
-/// Decode every `RDB$PAGES` row as (relation, type, page, sequence),
-/// for the tests' oracle compare.
+/// Decode every `RDB$PAGES` row as (relation, type, page, sequence); a row
+/// that does not decode is left out.
 pub fn read_pages_rows(file: &crate::Image, page_size: usize) -> Vec<(i64, i64, i64, i64)> {
     use crate::data::DataPage;
     use crate::format::decode_record;
@@ -211,10 +211,12 @@ pub fn read_pages_rows(file: &crate::Image, page_size: usize) -> Vec<(i64, i64, 
             };
             let vals = decode_record(&image, &descs);
             let num = |i: usize| match vals.get(i) {
-                Some(Value::Int(n)) => *n,
-                v => panic!("RDB$PAGES col {i} decoded as {v:?}"),
+                Some(Value::Int(n)) => Some(*n),
+                _ => None,
             };
-            out.push((num(1), num(3), num(0), num(2)));
+            if let (Some(rel), Some(kind), Some(page), Some(seq)) = (num(1), num(3), num(0), num(2)) {
+                out.push((rel, kind, page, seq));
+            }
         }
     }
     out

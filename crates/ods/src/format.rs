@@ -1676,6 +1676,51 @@ pub fn present_record(
     fill_format_defaults(values, newest.len(), newest_defaults)
 }
 
+/// Reads a user table's rows as they are now: each under the format it was
+/// stored in, presented through the newest ([present_record]). An index
+/// built from rows read any other way holds wrong keys for every row an
+/// `ALTER TABLE` came after.
+pub struct RowReader {
+    formats: Vec<(u8, Vec<Descriptor>)>,
+    defaults: Vec<(usize, Value)>,
+}
+
+impl RowReader {
+    /// `descs` are the newest format's descriptors, for a system table: it
+    /// has no RDB$FORMATS row, and all its rows are of that one format.
+    pub fn of(file: &crate::Image, page_size: usize, rel: u16, descs: &[Descriptor]) -> RowReader {
+        let mut formats = relation_formats(file, page_size, rel);
+        if formats.is_empty() {
+            formats.push((0, descs.to_vec()));
+        }
+        // a file of one format has no row that lacks a field
+        let defaults = match formats.len() {
+            0 | 1 => Vec::new(),
+            _ => relation_format_defaults(file, page_size, rel)
+                .into_iter()
+                .max_by_key(|(n, _)| *n)
+                .map(|(_, d)| d)
+                .unwrap_or_default(),
+        };
+        RowReader { formats, defaults }
+    }
+
+    pub fn present(&self, image: &[u8], format: u8) -> Vec<Value> {
+        present_record(image, format, &self.formats, &self.defaults)
+    }
+
+    /// The row a catalog reader sees at `r` ([crate::data::catalog_version]).
+    pub fn row(
+        &self,
+        file: &crate::Image,
+        page_size: usize,
+        r: &crate::data::RecordHeader,
+        tips: Option<&crate::tra::TipChain>,
+    ) -> Option<Vec<Value>> {
+        crate::data::catalog_version(file, page_size, r, tips).map(|(image, format)| self.present(&image, format))
+    }
+}
+
 /// [present_record] for a reader that will look at SOME fields only:
 /// a field id whose `wanted` entry is false (or past its end) is not
 /// decoded and reads as NULL. A scan that counts rows or tests one

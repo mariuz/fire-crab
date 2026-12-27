@@ -310,6 +310,7 @@ pub fn memo<T: Clone + 'static>(file: &Image, what: &'static str, arg: &str, com
     if let Some(v) = hit {
         return v;
     }
+    let past = crate::past_end();
     let (value, rec) = {
         let guard = Recording::start();
         let value = compute();
@@ -318,7 +319,9 @@ pub fn memo<T: Clone + 'static>(file: &Image, what: &'static str, arg: &str, com
         (value, rec)
     };
     let Some((mut pages, whole, asked)) = rec else { return value };
-    if whole || pages.is_empty() {
+    // an answer from a file that ends too early is asked again, so that it
+    // is refused again (see [crate::note_past_end])
+    if whole || pages.is_empty() || crate::past_end() != past {
         return value;
     }
     let kinds = [0, 1, 2].map(|k| asked[k].then(|| kind_generation(file, k)));

@@ -80,6 +80,16 @@ pub fn catalog_image(
     r: &RecordHeader,
     tips: Option<&crate::tra::TipChain>,
 ) -> Option<Vec<u8>> {
+    catalog_version(file, page_size, r, tips).map(|(image, _)| image)
+}
+
+/// [catalog_image] with the number of the format its version was stored in.
+pub fn catalog_version(
+    file: &crate::Image,
+    page_size: usize,
+    r: &RecordHeader,
+    tips: Option<&crate::tra::TipChain>,
+) -> Option<(Vec<u8>, u8)> {
     if r.flags & (flags::CHAIN | flags::FRAGMENT | flags::BLOB) != 0 {
         return None;
     }
@@ -89,11 +99,11 @@ pub fn catalog_image(
             // the engine's per-transaction schema visibility), the wide
             // catalog walk otherwise
             let own = crate::tra::reader_view().unwrap_or_else(crate::tra::OwnTx::catalog);
-            crate::tra::visible_version(file, page_size, r, t, &own).map(|v| v.image)
+            crate::tra::visible_version(file, page_size, r, t, &own).map(|v| (v.image, v.format))
         }
         None => {
             if r.is_primary_record() {
-                assembled_image(file, page_size, r)
+                assembled_image(file, page_size, r).map(|image| (image, r.format))
             } else {
                 None
             }

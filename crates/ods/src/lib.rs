@@ -127,7 +127,7 @@ pub use catalog::{
     count_primary_records, list_relations, relation_columns, resolve_relation, RelationColumn,
 };
 pub use data::{DataPage, RecordHeader};
-pub use dml::{allocate_page, begin_active_tx, begin_committed_tx, delete_records, delete_records_under, insert_blob_slot, insert_record, insert_record_under, set_tx_state, update_record_under, update_records, DmlOutcome, InsertOutcome};
+pub use dml::{allocate_page, begin_active_tx, begin_committed_tx, delete_records, delete_records_under, insert_blob_any, insert_blob_slot, insert_record, insert_record_under, set_tx_state, update_record_under, update_records, DmlOutcome, InsertOutcome};
 pub use header::{header_report, variable_header, HeaderClumplet};
 pub use format::{
     decode_record, field_bytes, read_blob_content, relation_format_defaults, relation_formats,
@@ -232,6 +232,10 @@ pub enum DdlDeferred {
     /// an index root slot's state goes `irt_drop` - ods.h:456's
     /// irt_commit -> irt_drop step, taken when the drop is final
     DropIndexSlot { irt_page: u32, slot: usize },
+    /// the tree an expression or partial index had before `ALTER INDEX ..
+    /// ACTIVE` built it a new one: no catalog row names it any more, so no
+    /// writer could say which rows belong in it
+    RemoveIndexTree { irt_page: u32, rel: u16, slot: usize },
     /// a catalog blob a patch SUPERSEDED (the old RDB$RUNTIME, an ALTER
     /// DOMAIN's replaced validation pair, a re-granted ACL): freed when
     /// the change is final. The engine's shape differs only in timing -
@@ -304,6 +308,11 @@ pub enum DdlDeferred {
     /// pass. Not work: the server asks [crate::ddl::refused_drop] before
     /// a commit and [crate::dml::apply_ddl_deferred] skips it.
     CheckDependents { name: String, on_type: i64 },
+    /// what a catalog row asked for could not be done: said at COMMIT,
+    /// where the engine does the work, and not to the statement - gbak's
+    /// request for a deferred index ends in a handler that takes the
+    /// statement's error and says nothing
+    Refuse { message: String },
 }
 
 /// The relation ids of an attachment's own tables: the last 1024 there are,
@@ -423,7 +432,11 @@ impl Image {
     #[inline]
     pub fn page(&self, page: u32) -> Option<&[u8]> {
         memo::touch(page);
-        self.page_arc(page).map(|a| a.as_ref())
+        let got = self.page_arc(page).map(|a| a.as_ref());
+        if got.is_none() {
+            note_past_end();
+        }
+        got
     }
 
     /// The shared page itself - its identity is what [memo] compares.
@@ -564,6 +577,24 @@ impl Image {
 #[inline]
 pub fn page_at(file: &Image, _page_size: usize, page: u32) -> Option<&[u8]> {
     file.page(page)
+}
+
+thread_local! {
+    static PAST_END: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A page was asked for that the file does not hold. On a whole database
+/// that is a caller's probe and means nothing; on one that has lost its end
+/// ([pip::allocated_past]) the answer being built is short of rows, and the
+/// server refuses it - the engine's read fails there.
+#[cold]
+pub fn note_past_end() {
+    PAST_END.with(|c| c.set(c.get() + 1));
+}
+
+/// How often this thread has asked for a page past the end.
+pub fn past_end() -> u64 {
+    PAST_END.with(|c| c.get())
 }
 
 /// The mutable twin - see [`page_at`] and [`Image::page_mut`].

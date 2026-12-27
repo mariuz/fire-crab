@@ -602,6 +602,16 @@ What it takes to make it a workflow, in the order to do it:
       `sudo -n rm` fallbacks in other gates are harmless (a plain `rm` follows).
 - [ ] The engine's `pthread_mutex_trylock failed. Error code 22` under parallel sweeps (2026-10-02 .. 10-04) did
       not recur in the two `-j 8` sweeps of 2026-12-12; `qa/sweep.sh` still probes the engine before and after.
+- [ ] **PRETESTS: find bugs before the full sweep** (asked for 2026-12-27). A quick stage that runs before
+      `qa/sweep.sh` and the upstream suite, kept only if measured to be faster and to catch what they catch:
+      - [ ] embedded-mode tests: the same SQL cells run in-process (no port, no login, no `isql` start per
+            cell), on the engine side through its embedded library with a private `FIREBIRD_LOCK`; time one
+            gate both ways first, to see whether embedded really is faster
+      - [ ] tests for single parts (ods, dsql, exe, opt, burp, wire's plan and message code) over small
+            fixture files, run as a pretest with `cargo test`
+      - [ ] a pretest list picked from the changed files, and the restore checks (the 64 old backups, a
+            database with every kind of object) in it: they found most of 0.5.79's bugs in minutes
+      - [ ] record its time and what it caught beside the sweep's, to decide what stays in it
 - [ ] **SPEED OF THE TESTS** (2026-12-26): the sweep's gates add up to 14,364 s (`qa/sweep-times.txt`),
       so at `-j 8` no sweep beats ~30 min; the 52 gates over 60 s hold 45% of it. A battery that
       starts `isql` per cell pays an attachment each: `battery-dsql-proc-blr` 787 s to 31 s and

@@ -378,6 +378,9 @@ impl W {
         self.int(OP_FETCH_RESPONSE).int(0).int(1)
     }
     fn send(&self, s: &mut TcpStream, enc: &mut Option<Rc4>) -> std::io::Result<()> {
+        if let Some(refusal) = short_file_refusal() {
+            return refusal.send(s, enc);
+        }
         if crate::trace::any() {
             trace_on_send(&self.buf);
         }
@@ -399,6 +402,33 @@ impl W {
         };
         s.write_all(&out)
     }
+}
+
+thread_local! {
+    /// The file of this connection's database, when it has lost its end
+    /// ([fire_crab_ods::pip::allocated_past]) but still attaches, and the
+    /// reads past the end counted when the last answer went out.
+    static SHORT_FILE: std::cell::RefCell<Option<(String, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The answer in place of one built from a file that ends before a page it
+/// needed: `I/O error during "read" operation for file "<f>" / -File size is
+/// less than expected`, as the engine's read fails.
+fn short_file_refusal() -> Option<W> {
+    SHORT_FILE.with(|f| {
+        let mut f = f.borrow_mut();
+        let (path, seen) = f.as_mut()?;
+        let now = fire_crab_ods::past_end();
+        if now == *seen {
+            return None;
+        }
+        *seen = now;
+        let mut w = W::default();
+        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+        AttachRefusal::ShortFile.write_items(&mut w, path);
+        w.int(0); // isc_arg_end
+        Some(w)
+    })
 }
 
 /// isc_bpb_type (tag 1) of a blob parameter block: 1 = a STREAM blob
@@ -1204,25 +1234,41 @@ struct BatchState {
 /// (its first bytes count in this packet's length, the whole header
 /// travels with the next). `pos` is the logical position, the rest the
 /// blob in flight.
+///
+/// A header whose blob id is ZERO continues the blob before it: the client
+/// writes one when a blob's put meets a full buffer (interface.cpp
+/// `putSegment` with no `sizePointer`), and the engine puts the bytes into
+/// the blob still open (DsqlBatch::execute). Such a piece carries no bpb,
+/// so on the WIRE it travels in the batch's default mode while its bytes
+/// are read in the mode of its blob: the piece is put together first and
+/// taken apart after.
 #[derive(Default)]
 struct BatchStreamState {
     pos: u64,
     hdr_prev: u64,
+    /// inside a header's bytes: the piece's id is `id`
+    open: bool,
     blob_rem: u64,
     bpb_rem: u64,
     seg_rem: u64,
     cur_bpb: Vec<u8>,
+    /// how this piece's bytes travel
+    wire_segmented: bool,
+    /// how the blob reads them
     segmented: bool,
-    /// the blob being received: its batch id (wire form), the temp
-    /// blob taking its segments, and the segment under way
-    cur: Option<([u8; 8], TempBlob, Vec<u8>)>,
+    id: [u8; 8],
+    /// the piece's bytes as the client's buffer holds them
+    piece: Vec<u8>,
+    /// where they start, for the 2-alignment of the segment lengths
+    piece_at: u64,
+    /// the temp blob a continuation goes on with
+    last: Option<u32>,
 }
 
 impl BatchStreamState {
     /// One op_batch_blob_stream packet: `len` logical bytes declared,
     /// read from the socket as the machine dictates; every blob that
     /// completes becomes a closed temp blob and a `blob_map` entry.
-    #[allow(clippy::too_many_arguments)]
     fn take_packet(
         &mut self,
         s: &mut TcpStream,
@@ -1232,14 +1278,44 @@ impl BatchStreamState {
         db: &mut Database,
         map: &mut std::collections::HashMap<[u8; 8], [u8; 8]>,
     ) -> std::io::Result<()> {
+        let mut read = |n: usize| read_n(s, dec, n);
+        self.take_bytes(&mut read, len, default_segmented, &mut |id, segmented, last, segs| {
+            let temp = match (id, last) {
+                (Some(id), _) => {
+                    db.next_temp_blob += 1;
+                    let temp = db.next_temp_blob;
+                    db.temp_blobs.insert(temp, TempBlob { stream: !segmented, closed: true, ..TempBlob::default() });
+                    map.insert(id, encode_blob_id(0, u64::from(temp)));
+                    temp
+                }
+                (None, Some(temp)) => temp,
+                (None, None) => return None,
+            };
+            let tb = db.temp_blobs.get_mut(&temp)?;
+            for seg in segs {
+                put_blob_segment(tb, seg);
+            }
+            Some(temp)
+        })
+    }
+
+    /// [Self::take_packet] over any source of bytes and any keeper of
+    /// blobs. `put` gets a new blob's id, or None and the blob to go on
+    /// with, and answers which blob took the segments.
+    fn take_bytes(
+        &mut self,
+        read: &mut dyn FnMut(usize) -> std::io::Result<Vec<u8>>,
+        len: u64,
+        default_segmented: bool,
+        put: &mut dyn FnMut(Option<[u8; 8]>, bool, Option<u32>, &[&[u8]]) -> Option<u32>,
+    ) -> std::io::Result<()> {
         let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
         let mut remains = len;
         while remains > 0 {
-            if self.blob_rem == 0 && self.cur.is_none() {
+            if !self.open {
                 // the boundary: 4-align (logical only), then a header -
                 // whole, or held back when fewer than 16 bytes remain
-                let pad = (4 - self.pos % 4) % 4;
-                let pad = pad.min(remains);
+                let pad = ((4 - self.pos % 4) % 4).min(remains);
                 self.pos += pad;
                 remains -= pad;
                 if remains == 0 {
@@ -1248,123 +1324,123 @@ impl BatchStreamState {
                 if remains + self.hdr_prev < 16 {
                     self.hdr_prev += remains;
                     self.pos += remains;
-                    remains = 0;
                     break;
                 }
-                let hdr = read_n(s, dec, 16)?;
+                let hdr = read(16)?;
                 // the stream's blob id is xdr'd like every quad (see quad_wire)
-                let id: [u8; 8] = quad_wire(&hdr[0..8]);
-                let total = u64::from(u32::from_be_bytes(hdr[8..12].try_into().unwrap()));
-                let bpb_len = u64::from(u32::from_be_bytes(hdr[12..16].try_into().unwrap()));
+                self.id = quad_wire(&hdr[0..8]);
+                self.blob_rem = u64::from(u32::from_be_bytes(hdr[8..12].try_into().unwrap()));
+                self.bpb_rem = u64::from(u32::from_be_bytes(hdr[12..16].try_into().unwrap()));
                 let consumed = 16 - self.hdr_prev;
                 self.pos += consumed;
                 remains -= consumed;
                 self.hdr_prev = 0;
-                if bpb_len > total {
+                if self.bpb_rem > self.blob_rem {
                     return Err(bad("batch blob stream: bpb longer than its blob"));
                 }
-                self.blob_rem = total;
-                self.bpb_rem = bpb_len;
+                self.open = true;
                 self.seg_rem = 0;
                 self.cur_bpb.clear();
-                self.segmented = default_segmented;
-                self.cur = Some((id, TempBlob { stream: !default_segmented, closed: true, ..TempBlob::default() }, Vec::new()));
-                if total == 0 {
-                    self.finish(db, map);
+                self.piece.clear();
+                self.piece_at = self.pos;
+                self.wire_segmented = default_segmented;
+                if self.id != [0u8; 8] {
+                    self.segmented = default_segmented;
+                } else if self.bpb_rem > 0 {
+                    return Err(bad("batch blob stream: a continuation with a bpb"));
                 }
-                continue;
-            }
-            if self.bpb_rem > 0 {
+            } else if self.bpb_rem > 0 {
                 let n = self.bpb_rem.min(remains);
-                let bytes = read_n(s, dec, n as usize)?;
+                let bytes = read(n as usize)?;
                 self.cur_bpb.extend_from_slice(&bytes);
                 self.bpb_rem -= n;
                 self.blob_rem -= n;
                 self.pos += n;
                 remains -= n;
+                self.piece_at = self.pos;
                 if self.bpb_rem == 0 {
                     self.segmented = bpb_segmented(&self.cur_bpb);
-                    if let Some((_, tb, _)) = self.cur.as_mut() {
-                        tb.stream = !self.segmented;
-                    }
+                    self.wire_segmented = self.segmented;
                 }
-                if self.blob_rem == 0 {
-                    self.finish(db, map);
-                }
-                continue;
-            }
-            if self.blob_rem > 0 {
-                if self.segmented {
+            } else {
+                let mut n = self.blob_rem.min(remains);
+                if self.wire_segmented {
                     if self.seg_rem == 0 {
                         if self.pos % 2 == 1 {
                             // the segment header's 2-alignment: logical only,
                             // charged to the blob as the encoder charges it
+                            self.piece.push(0);
                             self.pos += 1;
                             remains -= 1;
                             self.blob_rem -= 1;
+                            if self.blob_rem == 0 {
+                                self.finish(put)?;
+                            }
                             continue;
                         }
-                        let raw = read_n(s, dec, 4)?; // xdr_u_short
-                        let seg = u64::from(u16::from_be_bytes([raw[2], raw[3]]));
+                        let raw = read(4)?; // xdr_u_short
+                        if self.blob_rem < 2 || remains < 2 {
+                            return Err(bad("batch blob stream: half a segment length"));
+                        }
+                        // in the client's buffer it is a USHORT
+                        self.piece.extend_from_slice(&[raw[3], raw[2]]);
+                        self.seg_rem = u64::from(u16::from_be_bytes([raw[2], raw[3]]));
                         self.pos += 2;
-                        remains = remains.saturating_sub(2);
-                        self.blob_rem = self.blob_rem.saturating_sub(2);
-                        if seg > self.blob_rem {
+                        remains -= 2;
+                        self.blob_rem -= 2;
+                        if self.seg_rem > self.blob_rem {
                             return Err(bad("batch blob stream: segment past its blob"));
                         }
-                        self.seg_rem = seg;
-                        if seg == 0 {
-                            if let Some((_, tb, _)) = self.cur.as_mut() {
-                                put_blob_segment(tb, &[]);
-                            }
-                        }
                     }
-                    let n = self.seg_rem.min(remains);
-                    if n > 0 {
-                        let bytes = read_n(s, dec, n as usize)?;
-                        if let Some((_, _, seg_buf)) = self.cur.as_mut() {
-                            seg_buf.extend_from_slice(&bytes);
-                        }
-                        self.seg_rem -= n;
-                        self.blob_rem -= n;
-                        self.pos += n;
-                        remains -= n;
-                        if self.seg_rem == 0 {
-                            if let Some((_, tb, seg_buf)) = self.cur.as_mut() {
-                                let seg = std::mem::take(seg_buf);
-                                put_blob_segment(tb, &seg);
-                            }
-                        }
-                    }
-                } else {
-                    let n = self.blob_rem.min(remains);
-                    let bytes = read_n(s, dec, n as usize)?;
-                    if let Some((_, tb, _)) = self.cur.as_mut() {
-                        put_blob_segment(tb, &bytes);
-                    }
+                    n = self.seg_rem.min(remains);
+                    self.seg_rem -= n;
+                }
+                if n > 0 {
+                    let bytes = read(n as usize)?;
+                    self.piece.extend_from_slice(&bytes);
                     self.blob_rem -= n;
                     self.pos += n;
                     remains -= n;
                 }
-                if self.blob_rem == 0 {
-                    self.finish(db, map);
-                }
-                continue;
             }
-            return Err(bad("batch blob stream: decoder stuck"));
+            if self.open && self.blob_rem == 0 {
+                self.finish(put)?;
+            }
         }
         Ok(())
     }
 
-    /// The blob in flight is complete: a closed temp blob of this
-    /// transaction, and its batch id maps to it
-    fn finish(&mut self, db: &mut Database, map: &mut std::collections::HashMap<[u8; 8], [u8; 8]>) {
-        if let Some((id, tb, _)) = self.cur.take() {
-            db.next_temp_blob += 1;
-            let temp = db.next_temp_blob;
-            db.temp_blobs.insert(temp, tb);
-            map.insert(id, encode_blob_id(0, u64::from(temp)));
+    /// A header's bytes are all here: they are put into a new blob, or into
+    /// the one before when the header named none.
+    fn finish(
+        &mut self,
+        put: &mut dyn FnMut(Option<[u8; 8]>, bool, Option<u32>, &[&[u8]]) -> Option<u32>,
+    ) -> std::io::Result<()> {
+        let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
+        self.open = false;
+        let piece = std::mem::take(&mut self.piece);
+        let mut segs: Vec<&[u8]> = Vec::new();
+        if self.segmented {
+            let mut at = 0usize;
+            while at < piece.len() {
+                if (self.piece_at + at as u64) % 2 == 1 {
+                    at += 1;
+                    continue;
+                }
+                let head = piece.get(at..at + 2).ok_or_else(|| bad("batch blob stream: half a segment length"))?;
+                let end = at + 2 + usize::from(u16::from_le_bytes([head[0], head[1]]));
+                segs.push(piece.get(at + 2..end).ok_or_else(|| bad("batch blob stream: segment past its blob"))?);
+                at = end;
+            }
+        } else if !piece.is_empty() {
+            segs.push(&piece);
         }
+        let id = (self.id != [0u8; 8]).then_some(self.id);
+        self.last = Some(
+            put(id, self.segmented, self.last, &segs)
+                .ok_or_else(|| bad("batch blob stream: a continuation of no blob"))?,
+        );
+        Ok(())
     }
 }
 
@@ -2308,13 +2384,45 @@ fn respond_drop_refused(
 /// transaction stays ACTIVE when it answers (measured on 2182: the
 /// dropped exception is still invisible to it afterwards, a DROP of its
 /// user and a second COMMIT pass, a ROLLBACK brings it back).
-fn commit_refusal(database: &Option<Database>) -> Option<(String, i64, usize)> {
+fn commit_refusal(database: &Option<Database>) -> Option<CommitRefusal> {
     let db = database.as_ref()?;
     let pending = db.ddl_deferred.iter().chain(db.windows.iter().flat_map(|w| w.deferred.iter()));
+    if let Some(message) = pending.clone().find_map(|d| match d {
+        fire_crab_ods::DdlDeferred::Refuse { message } => Some(message.clone()),
+        _ => None,
+    }) {
+        return Some(CommitRefusal::Work(message));
+    }
     if !pending.clone().any(|d| matches!(d, fire_crab_ods::DdlDeferred::CheckDependents { .. })) {
         return None;
     }
-    fire_crab_ods::ddl::refused_drop(&db.bytes(), db.page_size, pending)
+    fire_crab_ods::ddl::refused_drop(&db.bytes(), db.page_size, pending).map(|(n, t, c)| CommitRefusal::Used(n, t, c))
+}
+
+/// Why a COMMIT is refused before it writes anything.
+enum CommitRefusal {
+    /// a dropped object still used: (name, type, dependents)
+    Used(String, i64, usize),
+    /// catalog work that could not be done
+    /// ([fire_crab_ods::DdlDeferred::Refuse])
+    Work(String),
+}
+
+fn respond_commit_refused(s: &mut TcpStream, enc: &mut Option<Rc4>, why: &CommitRefusal) -> std::io::Result<()> {
+    let message = match why {
+        CommitRefusal::Used(name, on_type, n) => return respond_drop_refused(s, enc, name, *on_type, *n),
+        CommitRefusal::Work(message) => message,
+    };
+    let mut w = W::default();
+    w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+    match exe_runtime_write(message) {
+        Some(e) => eval_status_items(&mut w, &e),
+        None => {
+            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(GDS_RANDOM).int(2).bytes(message.as_bytes());
+        }
+    }
+    w.int(0);
+    w.send(s, enc)
 }
 
 fn ddl_dup_codes(plan: &Plan) -> Option<(i32, i32, String)> {
@@ -3535,18 +3643,19 @@ fn respond_ddl_meta<K: PacketSink>(
             return Ok(true);
         }
     }
-    if lc.contains("is referenced in view") {
+    if lc.contains("is referenced in view") || lc.contains("is referenced in index") {
         if let Plan::AlterTableDrop { table, column } = plan {
-            let view = err_text.rsplit(' ').next().unwrap_or("").trim();
+            let by = err_text.rsplit(' ').next().unwrap_or("").trim();
+            let index = lc.contains("is referenced in index");
             let qt = format!("\"PUBLIC\".\"{}\"", table.trim_end());
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
                 .int(1).int(ALTER_TABLE_FAILED).int(2).bytes(qt.as_bytes())
-                .int(1).int(336068660) // DYN 52
+                .int(1).int(if index { 336068795 } else { 336068660 }) // DYN 187, 52
                 .int(2).bytes(format!("\"{}\"", column.trim()).as_bytes())
                 .int(2).bytes(qt.as_bytes())
-                .int(2).bytes(format!("\"PUBLIC\".\"{}\"", view).as_bytes())
+                .int(2).bytes(if index { format!("\"{by}\"") } else { format!("\"PUBLIC\".\"{by}\"") }.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -4802,6 +4911,10 @@ struct Database {
     /// engine where blobs are materialized"). Never stored: gone with the
     /// transaction. Kept across a COMMIT/ROLLBACK RETAIN, as tra_blobs is.
     temp_blobs: std::collections::HashMap<u32, TempBlob>,
+    /// a gbak attachment restoring a backup older than schemas (no
+    /// isc_dpb_gbak_restore_has_schema): the catalog rows it stores get
+    /// their schema names and BLR headers from the server ([pre_schema_row])
+    pre_schema_restore: bool,
     next_temp_blob: u32,
     /// whether this TRANSACTION has written anything at all - which is
     /// not the same as holding the write side, now that the write side
@@ -5620,6 +5733,12 @@ impl Database {
         // floor under them.
         if self.is_read_only() && !self.apart {
             return Err("attempted update on read-only database".into());
+        }
+        // NOR HAS ONE WHOSE FILE LOST ITS END: a statement that finds a page
+        // missing half way would leave the rows it changed before that
+        if SHORT_FILE.with(|f| f.borrow().is_some()) {
+            fire_crab_ods::note_past_end();
+            return Err("File size is less than expected".into());
         }
         self.work_copy_unchecked()
     }
@@ -7139,6 +7258,7 @@ fn load_database(path: &str) -> Option<Database> {
         gen_cache: std::collections::HashMap::new(),
         temp_blobs: std::collections::HashMap::new(),
         next_temp_blob: 0,
+        pre_schema_restore: false,
         touched: false,
         posted: std::cell::RefCell::new(Vec::new()),
         events,
@@ -7202,6 +7322,25 @@ enum AttachRefusal {
     /// `isc_bad_db_format`: it opened and it read, but it is not a
     /// database.
     NotADatabase,
+    /// `isc_io_error` / "read" / `isc_block_size`: a database whose file
+    /// ends before a page the attach reads. See [attach_pages_missing].
+    ShortFile,
+}
+
+/// Does the file end before a page an attach reads? Measured by cutting an
+/// engine-made file page by page: the attach fails while the catalog or a
+/// transaction inventory page is past the end, and succeeds with the pages
+/// of a user table missing (reading that table is what fails then).
+fn attach_pages_missing(img: &fire_crab_ods::Image, page_size: usize) -> bool {
+    let have = img.pages().take_while(|p| p.len() == page_size).count();
+    // the usual file: nothing allocated past its end
+    if !fire_crab_ods::pip::allocated_past(img, page_size, have) {
+        return false;
+    }
+    const PAG_TRANSACTIONS: i64 = 3;
+    let rows = fire_crab_ods::catalog_format::read_pages_rows(img, page_size);
+    !rows.iter().any(|r| r.1 == PAG_TRANSACTIONS)
+        || rows.iter().any(|&(rel, kind, page, _)| (kind == PAG_TRANSACTIONS || rel < 128) && page as usize >= have)
 }
 
 impl AttachRefusal {
@@ -7227,6 +7366,16 @@ impl AttachRefusal {
                     .int(GDS_BAD_DB_FORMAT)
                     .int(2) // isc_arg_string - the file
                     .bytes(path.as_bytes());
+            }
+            AttachRefusal::ShortFile => {
+                w.int(1) // isc_arg_gds
+                    .int(GDS_IO_ERROR)
+                    .int(2) // isc_arg_string - the operation
+                    .bytes(b"read")
+                    .int(2) // isc_arg_string - the file
+                    .bytes(path.as_bytes())
+                    .int(1) // isc_arg_gds
+                    .int(GDS_BLOCK_SIZE);
             }
         }
     }
@@ -9175,6 +9324,7 @@ fn run_gbak_restore_core(
                                 )
                             })
                         },
+                        None,
                     )?;
                     continue;
                 }
@@ -22489,6 +22639,49 @@ fn stmt_text_malformed(bytes: &[u8], att_id: u8) -> bool {
     std::str::from_utf8(bytes).is_err()
 }
 
+/// A statement of an attachment with no character set whose QUOTED NAMES
+/// are not ASCII. The engine takes a name's bytes for what the catalog
+/// holds, UTF-8 (gbak restores a table "Pr\u{e9}" over such an attachment),
+/// while a string literal's stay the bytes they are. `None` where there is
+/// nothing to do - and for a DDL statement, whose own text is stored and
+/// has to keep its bytes.
+fn quoted_names_decoded(bytes: &[u8]) -> Option<String> {
+    use fire_crab_ods::intl::carrier_decode;
+    let word = bytes.trim_ascii_start();
+    let word = &word[..word.iter().position(|b| !b.is_ascii_alphabetic()).unwrap_or(word.len())];
+    if [&b"CREATE"[..], b"ALTER", b"RECREATE", b"DECLARE", b"COMMENT"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes.len());
+    let (mut i, mut from, mut changed) = (0, 0, false);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                let end = bytes[i + 1..].iter().position(|b| *b == q).map(|n| i + 1 + n)?;
+                let name = &bytes[i + 1..end];
+                if let (b'"', false, Ok(n)) = (q, name.is_ascii(), std::str::from_utf8(name)) {
+                    out.push_str(&carrier_decode(&bytes[from..=i]));
+                    out.push_str(n);
+                    (from, changed) = (end, true);
+                }
+                i = end + 1;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += bytes[i..].iter().position(|b| *b == b'\n').unwrap_or(bytes.len() - i);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += bytes[i..].windows(2).position(|w| w == b"*/").map_or(bytes.len() - i, |n| n + 2);
+            }
+            _ => i += 1,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&carrier_decode(&bytes[from..]));
+    Some(out)
+}
+
 fn stmt_text_decode(bytes: &[u8], att_id: u8) -> String {
     use fire_crab_ods::intl;
     // ASCII is identical under every charset, and it is almost all SQL
@@ -22497,7 +22690,7 @@ fn stmt_text_decode(bytes: &[u8], att_id: u8) -> String {
     }
     if intl::byte_carrier(att_id) {
         // one char per byte: the literal's chars ARE its bytes
-        return intl::carrier_decode(bytes);
+        return quoted_names_decoded(bytes).unwrap_or_else(|| intl::carrier_decode(bytes));
     }
     if let Some(t) = intl::decode_text(att_id, bytes) {
         return t;
@@ -24586,6 +24779,12 @@ fn constraint_key_text(parts: &[(String, &Value)]) -> Option<String> {
         segs.push(format!("\"{}\" = {}", name.trim_end(), rendered));
     }
     Some(format!("({})", segs.join(", ")))
+}
+
+/// An expression index's key as the engine names it (measured on 2182):
+/// `(<expression> = 'AB')`, the value as a column's is printed.
+fn expression_key_text(v: &Value) -> Option<String> {
+    constraint_key_text(&[(String::new(), v)]).map(|k| k.replacen("\"\"", "<expression>", 1))
 }
 
 /// A key text of a BYTE-CARRIER column (NONE, OCTETS, ASCII) as the
@@ -28239,7 +28438,9 @@ fn collation_name_id(charset: u8, name: &str) -> Option<u8> {
 fn arm_collations(db: Option<&Database>) {
     let Some(db) = db else { return };
     let list = db.meta_memo("user-collations", "", || fire_crab_ods::ddl::user_collations(&db.bytes(), db.page_size));
-    fire_crab_ods::coll::set_user_collations(&list);
+    if !fire_crab_ods::coll::set_user_collations(&list) {
+        return;
+    }
     fire_crab_dsql::set_user_collations(list.iter().map(|c| (c.name.clone(), c.ttype)).collect());
 }
 
@@ -36620,6 +36821,16 @@ fn split_ident_list(s: &str) -> Option<Vec<String>> {
 
 /// Parse `CREATE [UNIQUE] [ASC[ENDING]|DESC[ENDING]] INDEX <name> ON
 /// <table> (col, ...)`.
+/// What follows an index's key: nothing, or its `WHERE <condition>`.
+fn index_where(tail: &str) -> Option<Option<String>> {
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return Some(None);
+    }
+    (tail.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("WHERE")) && tail[5..].starts_with(char::is_whitespace))
+        .then(|| Some(tail.to_string()))
+}
+
 fn plan_create_index(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
@@ -36654,9 +36865,7 @@ fn plan_create_index(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             return None;
         }
         let close = matching_paren(rest.as_bytes(), 0)?;
-        if !rest[close + 1..].trim().is_empty() {
-            return None;
-        }
+        let cond = index_where(&rest[close + 1..])?;
         return Some((
             Plan::CreateIndex {
                 table,
@@ -36665,7 +36874,7 @@ fn plan_create_index(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
                 unique,
                 descending,
                 expr: Some(rest[..=close].to_string()),
-                cond: None,
+                cond,
             },
             Vec::new(),
         ));
@@ -36673,16 +36882,7 @@ fn plan_create_index(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     let open = masked[on_kw..].find('(')? + on_kw;
     let close = matching_paren(s.as_bytes(), open)?;
     // `... (<cols>) WHERE <condition>` - a PARTIAL index
-    let tail = s[close + 1..].trim();
-    let cond = if tail.is_empty() {
-        None
-    } else if tail.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("WHERE"))
-        && tail[5..].starts_with(char::is_whitespace)
-    {
-        Some(tail.to_string())
-    } else {
-        return None;
-    };
+    let cond = index_where(&s[close + 1..])?;
     let table = canon_ident(&s[on_kw + "ON".len()..open])?;
     let cols = split_ident_list(&s[open + 1..close])?;
     Some((
@@ -36721,15 +36921,7 @@ fn create_partial_index_ddl(
     let formats = fire_crab_ods::relation_formats(work, page_size, rel);
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).cloned().ok_or_else(refuse)?;
     let columns = relation_columns(work, page_size, table);
-    let body = src.trim()[5..].trim();
-    let toks = tokenize(body).ok_or_else(refuse)?;
-    let mut np = 0usize;
-    let raw = parse_predicate(&toks, &mut np).ok_or_else(refuse)?;
-    let mut params = Vec::new();
-    let p = resolve_predicate(raw, &columns, &descs, &mut params).ok_or_else(refuse)?;
-    if !params.is_empty() {
-        return Err(refuse());
-    }
+    let p = index_condition(src, &columns, &descs).ok_or_else(refuse)?;
     let mut filter = |values: &[Value]| -> Result<bool, String> { p.matches(values).map_err(|e| format!("{:?}", e)) };
     fire_crab_ods::ddl::create_partial_index(
         work, page_size, table, name, cols, unique, descending, &blr, src, &mut filter,
@@ -36752,6 +36944,128 @@ fn unqualify_index_source(src: &str, table: &str) -> String {
     unqualify_single(src, &bind).unwrap_or_else(|| src.to_string())
 }
 
+/// An index expression over its table's columns, and the itype its key is
+/// built with - what the engine stamps for the expression's type.
+fn index_key_expr(src: &str, columns: &[RelationColumn], descs: &[Descriptor]) -> Option<(Expr, u16)> {
+    use fire_crab_ods::btw;
+    let raw = parse_raw_expr_any(src.trim())?;
+    let e = resolve_expr(&raw, &columns, &descs)?;
+    let itype = match e.type_of(&descs)? {
+        ExprType::Text => {
+            fire_crab_ods::ddl::text_index_itype(index_text_ttype(&e, descs)?)?
+        }
+        ExprType::Int | ExprType::Numeric => match e.rank_of(&descs) {
+            Some(NumRank::Long) => btw::IDX_NUMERIC,
+            Some(NumRank::I64) => btw::IDX_NUMERIC2,
+            // BIGINT * INT is INT128 on the engine (described so on 2182),
+            // the 128-bit integer key a NUMERIC(19..38) column has too
+            Some(NumRank::I128) => btw::IDX_BCD,
+            _ => return None,
+        },
+        ExprType::Approx => btw::IDX_NUMERIC,
+        ExprType::Temporal(TKind::Date) => btw::IDX_SQL_DATE,
+        ExprType::Temporal(TKind::Time) => btw::IDX_SQL_TIME,
+        ExprType::Temporal(TKind::Timestamp) => btw::IDX_TIMESTAMP,
+        ExprType::Bool => btw::IDX_BOOLEAN,
+        _ => return None,
+    };
+    Some((e, itype))
+}
+
+/// The ttype a text expression's index is keyed by: its collation when it
+/// has one, its character set otherwise.
+fn index_text_ttype(e: &Expr, descs: &[Descriptor]) -> Option<u16> {
+    let coll = expr_key_coll(e, descs)?;
+    if coll >> 8 != 0 {
+        return Some(coll);
+    }
+    match text_form(e, descs)? {
+        // a literal under a NONE attachment is NONE's
+        (_, _, TfCs::Att) if CURRENT_ATT_CS.with(|c| c.get()) == 0 => Some(0),
+        _ => expr_text_ttype(e, descs).map(|t| t & 0xFF),
+    }
+}
+
+/// A partial index's condition (`WHERE ..`) over its table's columns.
+fn index_condition(src: &str, columns: &[RelationColumn], descs: &[Descriptor]) -> Option<Predicate> {
+    let body = src.trim().get(5..)?.trim();
+    let toks = tokenize(body)?;
+    let mut np = 0usize;
+    let raw = parse_predicate(&toks, &mut np)?;
+    let mut params = Vec::new();
+    let p = resolve_predicate(raw, columns, descs, &mut params)?;
+    params.is_empty().then_some(p)
+}
+
+/// Build an index that stands inactive, its expression and its condition
+/// read back from the sources its row keeps: `ALTER INDEX .. ACTIVE` and
+/// the end of a gbak restore ([fire_crab_ods::ddl::build_inactive_index]).
+fn activate_index(
+    db: &Database,
+    work: &mut fire_crab_ods::Image,
+    name: &str,
+) -> Result<(), String> {
+    with_index_sources(db, work, name, fire_crab_ods::ddl::build_inactive_index)
+}
+
+/// Run `step` for an index with what evaluates its expression and its
+/// condition over a row.
+fn with_index_sources(
+    db: &Database,
+    work: &mut fire_crab_ods::Image,
+    name: &str,
+    step: impl FnOnce(
+        &mut fire_crab_ods::Image,
+        usize,
+        &str,
+        Option<fire_crab_ods::ddl::IndexExpression<'_>>,
+        Option<fire_crab_ods::ddl::IndexFilter<'_>>,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
+    let page_size = db.page_size;
+    let src = fire_crab_ods::ddl::index_sources(work, page_size, name)
+        .ok_or_else(|| format!("Index not found: {name}"))?;
+    if src.expression.is_none() && src.condition.is_none() {
+        return step(work, page_size, name, None, None);
+    }
+    let refuse = || format!("index {name}: an expression or condition this server cannot evaluate");
+    // a COMPUTED column the expression reads is its own source
+    let computed: std::collections::HashMap<usize, RawExpr> = computed_sources(db, &src.table)
+        .into_iter()
+        .filter_map(|(fid, s)| parse_raw_expr_any(&s).map(|r| (fid, r)))
+        .collect();
+    let _computed_guard = ComputedExprGuard::arm(computed);
+    let rel = fire_crab_ods::resolve_relation(work, page_size, &src.table).ok_or_else(refuse)?;
+    let formats = fire_crab_ods::relation_formats(work, page_size, rel);
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).cloned().ok_or_else(refuse)?;
+    let columns = relation_columns(work, page_size, &src.table);
+    let key = match &src.expression {
+        Some(s) => Some(index_key_expr(&unqualify_index_source(s, &src.table), &columns, &descs).ok_or_else(refuse)?),
+        None => None,
+    };
+    let cond = match &src.condition {
+        Some(s) => Some(index_condition(s, &columns, &descs).ok_or_else(refuse)?),
+        None => None,
+    };
+    let itype = key.as_ref().map(|(_, i)| *i);
+    let mut eval = |values: &[Value]| -> Result<Value, String> {
+        match &key {
+            Some((e, _)) => e.eval(values).map_err(|err| format!("{err:?}")),
+            None => Ok(Value::Null),
+        }
+    };
+    let mut filter = |values: &[Value]| -> Result<bool, String> {
+        cond.as_ref().map_or(Ok(true), |p| p.matches(values).map_err(|e| format!("{e:?}")))
+    };
+    step(
+        work,
+        page_size,
+        name,
+        itype.map(|i| (i, &mut eval as &mut dyn FnMut(&[Value]) -> Result<Value, String>)),
+        src.condition.is_some().then_some(&mut filter as &mut dyn FnMut(&[Value]) -> Result<bool, String>),
+    )
+}
+
 fn create_expression_index_ddl(
     work: &mut fire_crab_ods::Image,
     page_size: usize,
@@ -36760,6 +37074,7 @@ fn create_expression_index_ddl(
     unique: bool,
     descending: bool,
     src: &str,
+    cond: Option<&str>,
     computed: std::collections::HashMap<usize, RawExpr>,
 ) -> Result<(), ExecErr> {
     use fire_crab_ods::btw;
@@ -36787,41 +37102,53 @@ fn create_expression_index_ddl(
     let blr = typed_blr
         .or_else(|| fire_crab_dsql::compile_computed(&format!("COMPUTED BY {}", src)))
         .ok_or_else(refuse)?;
-    let raw = parse_raw_expr_any(src.trim()).ok_or_else(refuse)?;
-    let e = resolve_expr(&raw, &columns, &descs).ok_or_else(refuse)?;
-    let itype = match e.type_of(&descs).ok_or_else(refuse)? {
-        ExprType::Text => {
-            if expr_key_coll(&e, &descs).ok_or_else(refuse)? >> 8 != 0 {
-                return Err(refuse());
-            }
-            match (expr_text_ttype(&e, &descs).ok_or_else(refuse)? & 0xFF) as u8 {
-                fire_crab_ods::intl::CS_UTF8 => btw::IDX_METADATA,
-                0 | 2 => btw::IDX_STRING, // NONE, ASCII
-                _ => return Err(refuse()),
-            }
-        }
-        ExprType::Int | ExprType::Numeric => match e.rank_of(&descs) {
-            Some(NumRank::Long) => btw::IDX_NUMERIC,
-            Some(NumRank::I64) => btw::IDX_NUMERIC2,
-            // BIGINT * INT is INT128 on the engine (described so on 2182),
-            // the 128-bit integer key a NUMERIC(19..38) column has too
-            Some(NumRank::I128) => btw::IDX_BCD,
-            _ => return Err(refuse()),
-        },
-        ExprType::Approx => btw::IDX_NUMERIC,
-        ExprType::Temporal(TKind::Date) => btw::IDX_SQL_DATE,
-        ExprType::Temporal(TKind::Time) => btw::IDX_SQL_TIME,
-        ExprType::Temporal(TKind::Timestamp) => btw::IDX_TIMESTAMP,
-        ExprType::Bool => btw::IDX_BOOLEAN,
-        _ => return Err(refuse()),
-    };
+    let (e, itype) = index_key_expr(src, &columns, &descs).ok_or_else(refuse)?;
     let mut eval = |values: &[Value]| -> Result<Value, String> {
         e.eval(values).map_err(|err| format!("{:?}", err))
     };
-    fire_crab_ods::ddl::create_expression_index(
-        work, page_size, table, name, unique, descending, itype, &blr, stored_src, &mut eval,
-    )
-    .map_err(ExecErr::from)
+    let condition = match cond {
+        Some(c) => Some((
+            fire_crab_dsql::compile_index_condition(c).ok_or_else(refuse)?,
+            c,
+            index_condition(c, &columns, &descs).ok_or_else(refuse)?,
+        )),
+        None => None,
+    };
+    let mut filter = |values: &[Value]| -> Result<bool, String> {
+        condition.as_ref().map_or(Ok(true), |(_, _, p)| p.matches(values).map_err(|e| format!("{e:?}")))
+    };
+    let built = fire_crab_ods::ddl::create_expression_index(
+        work,
+        page_size,
+        table,
+        name,
+        unique,
+        descending,
+        itype,
+        &blr,
+        stored_src,
+        &mut eval,
+        condition
+            .as_ref()
+            .map(|(b, s, _)| (b.as_slice(), *s, &mut filter as &mut dyn FnMut(&[Value]) -> Result<bool, String>)),
+    );
+    // a UNIQUE one over rows that hold a key twice, as a column index
+    // answers ([dup_key_build_err])
+    built.map_err(|m| {
+        let key = m
+            .strip_prefix("duplicate key in unique index at record ")
+            .and_then(|r| r.trim().parse::<u64>().ok())
+            .and_then(|recno| fire_crab_ods::ddl::record_values_at(work, page_size, rel, recno, &descs))
+            .and_then(|values| e.eval(&values).ok());
+        match key {
+            Some(v) => ExecErr::Eval(EvalErr::DdlFailed {
+                verb: 336397316,
+                object: format!("\"PUBLIC\".\"{}\"", name.trim()),
+                inner: Box::new(EvalErr::NoDup { index: quoted_qualified(name), key: expression_key_text(&v) }),
+            }),
+            None => ExecErr::from(m),
+        }
+    })
 }
 
 /// Parse `DROP TABLE <name>`.
@@ -46785,7 +47112,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
         match v {
             InsVal::Param(slot) => {
                 let d = descs.get(fid)?;
-                if !param_target_ok(d) {
+                if !param_store_ok(d) {
                     return None;
                 }
                 // A DISCARDED value must still BIND: the engine
@@ -47621,6 +47948,12 @@ enum PSlot {
     /// blr_int128 with its scale: 16 bytes, the high hyper first
     /// (`xdr_int128`)
     Int128(i8),
+    /// blr_timestamp_tz: date, time and zone, a 4-byte slot each; the
+    /// extended form (true) carries the zone's offset in one more
+    /// (xdr.cpp `xdr_datum`)
+    TimestampTz(bool),
+    /// blr_sql_time_tz, and its extended form
+    TimeTz(bool),
 }
 
 /// Parse the client's input-message BLR from op_execute:
@@ -47717,7 +48050,11 @@ fn parse_param_blr(b: &[u8]) -> Option<Vec<PSlot>> {
                 i += 1;
                 PSlot::Int128(scale)
             }
-            _ => return None, // tz: not bindable
+            28 => PSlot::TimeTz(false),
+            29 => PSlot::TimestampTz(false),
+            30 => PSlot::TimeTz(true),
+            31 => PSlot::TimestampTz(true),
+            _ => return None,
         };
         if field % 2 == 0 {
             slots.push(slot);
@@ -47831,6 +48168,25 @@ fn read_param_message(
                 let t = u32::from_be_bytes(t.try_into().unwrap());
                 tv = crate::trace::PVal::Timestamp(d, t);
                 WireParam::Timestamp(d, t)
+            }
+            PSlot::TimestampTz(ex) => {
+                let d = read_int(s, dec)?;
+                let t = read_int(s, dec)? as u32;
+                let zone = read_int(s, dec)? as u16;
+                if *ex {
+                    read_int(s, dec)?;
+                }
+                tv = crate::trace::PVal::Dec(Value::TimestampTz(d, t, zone).render());
+                WireParam::TimestampTz(d, t, zone)
+            }
+            PSlot::TimeTz(ex) => {
+                let t = read_int(s, dec)? as u32;
+                let zone = read_int(s, dec)? as u16;
+                if *ex {
+                    read_int(s, dec)?;
+                }
+                tv = crate::trace::PVal::Dec(Value::TimeTz(t, zone).render());
+                WireParam::TimeTz(t, zone)
             }
             PSlot::Date => {
                 let d = read_int(s, dec)?;
@@ -48682,10 +49038,16 @@ fn shut_mode_rank(dpb_bits: u8) -> Option<u8> {
     }
 }
 
-/// Whether a column can be a parameter target: everything the wire/// Whether a column can be a parameter target: everything the wire
-/// value encoder can produce bytes for. Blob columns would need the
-/// blob-write ops, and INT128/DECFLOAT/TZ an encoder for their layouts
-/// - a plan naming one is refused, never half-supported.
+/// Whether a STORE's `?` may go into this column: any parameter target,
+/// and a zoned time too, whose value arrives in its own layout and is
+/// stored as it is ([encode_wire_value]).
+fn param_store_ok(d: &Descriptor) -> bool {
+    param_target_ok(d) || matches!(d.dtype, dtype::TIMESTAMP_TZ | dtype::SQL_TIME_TZ)
+}
+
+/// Whether a column can be a parameter target: everything the wire
+/// value encoder can produce bytes for. A plan naming another is
+/// refused, never half-supported.
 fn param_target_ok(d: &Descriptor) -> bool {
     matches!(
         d.dtype,
@@ -50089,7 +50451,7 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
         let d = descs.get(fid)?;
         let sv = match v {
             InsVal::Param(_) => {
-                if !param_target_ok(d) {
+                if !param_store_ok(d) {
                     return None;
                 }
                 params.push(Some(d.clone()));
@@ -50257,7 +50619,7 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
         let set_fids: Vec<usize> = sets.iter().map(|(f, _)| *f).collect();
         let rewrites_unique = index_ops
             .iter()
-            .any(|op| op.unique && op.segs.iter().any(|(f, _, _, _)| set_fids.contains(f)));
+            .any(|op| op.unique && (op.segs.is_empty() || op.segs.iter().any(|(f, _, _, _)| set_fids.contains(f))));
         if rewrites_unique && !filter_pins_one_row(&filter, &index_ops) {
             return None;
         }
@@ -52629,7 +52991,7 @@ fn execute_dml_collecting_inner(
             }
             (0, 0, 0)
         }
-        Plan::CreateIndex { table, name, unique, descending, expr: Some(src), .. } => {
+        Plan::CreateIndex { table, name, unique, descending, expr: Some(src), cond, .. } => {
             // a COMPUTED column the expression reads is its own source, as
             // in a SELECT (core_4707: `COMPUTED BY (T)` over `T COMPUTED BY
             // (S)`; core_4673, core_5118)
@@ -52637,7 +52999,7 @@ fn execute_dml_collecting_inner(
                 .into_iter()
                 .filter_map(|(fid, src)| parse_raw_expr_any(&src).map(|r| (fid, r)))
                 .collect();
-            create_expression_index_ddl(&mut work, db.page_size, table, name, *unique, *descending, src, computed)?;
+            create_expression_index_ddl(&mut work, db.page_size, table, name, *unique, *descending, src, cond.as_deref(), computed)?;
             (0, 0, 0)
         }
         Plan::CreateIndex { table, name, cols, unique, descending, expr: None, cond: Some(src) } => {
@@ -53091,11 +53453,17 @@ fn execute_dml_collecting_inner(
             (0, 0, 0)
         }
         Plan::AlterIndex { name, active } => {
-            fire_crab_ods::ddl::alter_index_active(&mut work, db.page_size, name, *active)?;
+            let carried = fire_crab_ods::ddl::index_sources(&work, db.page_size, name)
+                .is_some_and(|s| s.expression.is_some() || s.condition.is_some());
+            if *active && carried && fire_crab_ods::ddl::index_is_inactive(&work, db.page_size, name)? {
+                activate_index(db, &mut work, name)?;
+            } else {
+                fire_crab_ods::ddl::alter_index_active(&mut work, db.page_size, name, *active)?;
+            }
             (0, 0, 0)
         }
         Plan::SetStatistics { name } => {
-            fire_crab_ods::ddl::set_index_statistics(&mut work, db.page_size, name)?;
+            with_index_sources(db, &mut work, name, fire_crab_ods::ddl::set_index_statistics)?;
             (0, 0, 0)
         }
         Plan::DdlNoop => (0, 0, 0),
@@ -55523,9 +55891,22 @@ fn text_bytes_for_r(
     } else {
         text.chars().count()
     };
-    if actual > expected {
-        return Err(TextFit::TooLong { expected, actual });
-    }
+    // TRAILING BLANKS ARE NOT TOO LONG: what does not fit is cut when it
+    // is all blanks (cvt.cpp `validateLength` and the moves after it), so
+    // the 'n   ' gbak sends for a CHAR(1) UTF8 is stored as its one
+    // character
+    let cut;
+    let (b, actual) = if actual > expected {
+        let pad = fire_crab_ods::intl::pad_byte(dest_cs);
+        let over = actual - expected;
+        if b.len() < over || b[b.len() - over..].iter().any(|c| *c != pad) {
+            return Err(TextFit::TooLong { expected, actual });
+        }
+        cut = b[..b.len() - over].to_vec();
+        (&cut[..], expected)
+    } else {
+        (b, actual)
+    };
     match d.dtype {
         dtype::VARYING => {
             if b.len() + 2 > flen {
@@ -56257,9 +56638,19 @@ fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Optio
                 continue;
             }
             let Cond2::Cmp(l, cmp, r) = c.as_ref() else { continue };
+            // a text of a real character set beside one of NONE compares
+            // as its bytes: a key of its bytes stands in the same order
+            let bytes_of = |e: &'_ Expr| -> Option<Expr> {
+                match e {
+                    Expr::CarrierEnc(x, _) if matches!(*itype, btw::IDX_STRING | btw::IDX_METADATA) => Some((**x).clone()),
+                    _ => None,
+                }
+            };
+            let (lb, rb) = (bytes_of(l), bytes_of(r));
+            let (l, r) = (lb.as_ref().unwrap_or(l), rb.as_ref().unwrap_or(r));
             // the constant on the right: `4 = M + 1` reads as `M + 1 = 4`
             let (cmp, k) = if expr_same(l, ie) {
-                (*cmp, r.as_ref())
+                (*cmp, r)
             } else if expr_same(r, ie) {
                 let flipped = match cmp {
                     Cmp::Lt => Cmp::Gt,
@@ -56268,7 +56659,7 @@ fn pick_expr_index(db: &Database, rel: u16, descs: &[Descriptor], filter: &Optio
                     Cmp::Ge => Cmp::Le,
                     other => *other,
                 };
-                (flipped, l.as_ref())
+                (flipped, l)
             } else {
                 continue;
             };
@@ -56889,23 +57280,26 @@ fn resolve_index_ops_uncached(db: &Database, rel: u16, descs: &[Descriptor]) -> 
         // an EXPRESSION or PARTIAL index is maintained from its compiled
         // sources ([IdxEval]); a whole (unconditioned) expression index
         // also drives a retrieval ([pick_expr_index]); one this
-        // server cannot compile - or a UNIQUE expression index, whose
-        // duplicate message names the expression - still refuses the
-        // write, as every such index did
+        // server cannot compile still refuses the write, as every such
+        // index did
         let mut eval: Option<IdxEval> = None;
         if iflags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) != 0 {
-            if iflags & btw::IRT_EXPRESSION != 0 && iflags & btw::IRT_UNIQUE != 0 {
-                return None;
-            }
-            eval = Some(compile_index_eval(db, rel, e.id, descs, iflags, &segs)?);
+            eval = match compile_index_eval(db, rel, e.id, descs, iflags, &segs) {
+                Some(ev) => Some(ev),
+                // replaced by its rebuild in this transaction: nothing
+                // reads this tree, and the commit removes it
+                // ([fire_crab_ods::DdlDeferred::RemoveIndexTree])
+                None if dropping && !index_slot_named(db, rel, e.id) => continue,
+                None => return None,
+            };
         }
         if let Some(IdxEval { expr: Some(_), .. }) = &eval {
             ops.push(IndexOp {
                 id: e.id,
                 segs: Vec::new(),
                 descending: iflags & btw::IRT_DESCENDING != 0,
-                unique: false,
-                keys_unique: false,
+                unique: iflags & btw::IRT_UNIQUE != 0 && !dropping,
+                keys_unique: iflags & btw::IRT_UNIQUE != 0,
                 retrievable: !dropping && eval.as_ref().is_some_and(|ev| ev.cond.is_none()),
                 eval: eval.map(std::sync::Arc::new),
             });
@@ -56999,12 +57393,7 @@ fn compile_index_eval(
         let e = resolve_expr(&raw, &columns, descs)?;
         let [(_, itype)] = segs else { return None };
         let charset = match e.type_of(descs)? {
-            ExprType::Text => {
-                if expr_key_coll(&e, descs)? >> 8 != 0 {
-                    return None;
-                }
-                (expr_text_ttype(&e, descs)? & 0xFF) as u8
-            }
+            ExprType::Text => (index_text_ttype(&e, descs)? & 0xFF) as u8,
             ExprType::Int | ExprType::Numeric | ExprType::Approx | ExprType::Bool | ExprType::Temporal(_) => 0,
             _ => return None,
         };
@@ -57019,7 +57408,10 @@ fn compile_index_eval(
                 | btw::IDX_SQL_TIME
                 | btw::IDX_TIMESTAMP
                 | btw::IDX_BOOLEAN
-        ) || btw::intl_binary_charset(*itype).is_some();
+                | btw::IDX_BYTE_ARRAY
+                | btw::IDX_UNICODE_FSS
+        ) || btw::intl_binary_charset(*itype).is_some()
+            || btw::intl_icu_ttype(*itype).is_some();
         if !ok {
             return None;
         }
@@ -57045,6 +57437,14 @@ fn compile_index_eval(
         out.cond = Some((src, p));
     }
     Some(out)
+}
+
+/// Does an RDB$INDICES row name this index-root slot of the relation?
+fn index_slot_named(db: &Database, rel: u16, index_id: u8) -> bool {
+    fire_crab_ods::catalog::list_relations(&db.bytes(), db.page_size)
+        .into_iter()
+        .find(|(id, _)| *id == rel)
+        .is_none_or(|(_, n)| index_sources(db, n.trim_end(), index_id).is_some())
 }
 
 /// An index's RDB$EXPRESSION_SOURCE and RDB$CONDITION_SOURCE, by its
@@ -57230,10 +57630,11 @@ fn write_updated_row(
 /// (btr.cpp:5629 `key_all_nulls`), so it travels as its own flag rather
 /// than being folded into that one.
 ///
-/// Only a PLAIN COLUMN segment is read.  An expression index computes
-/// its key elsewhere, so it keeps enforcing - the conservative side, and
-/// the side this server was already on.
+/// An expression index's key is the expression's value.
 fn key_carries_nan(op: &IndexOp, values: &[Value]) -> bool {
+    if let Some((_, e, ..)) = op.eval.as_ref().and_then(|ev| ev.expr.as_ref()) {
+        return e.eval(values).ok().as_ref().and_then(approx_of).is_some_and(f64::is_nan);
+    }
     op.segs
         .iter()
         .any(|(fid, ..)| values.get(*fid).and_then(approx_of).is_some_and(f64::is_nan))
@@ -57570,7 +57971,10 @@ fn unique_violation_err(
                 .map(|c| (c.name.clone(), trimmed.get(*fid).unwrap_or(&Value::Null)))
         })
         .collect();
-    let key = parts.as_deref().and_then(constraint_key_text);
+    let key = match op.eval.as_ref().and_then(|ev| ev.expr.as_ref()) {
+        Some((_, e, ..)) => e.eval(values).ok().and_then(|v| expression_key_text(&v)),
+        None => parts.as_deref().and_then(constraint_key_text),
+    };
     Some(match constraint {
         Some(c) => EvalErr::UniqueKeyViolation {
             constraint: quoted_bare(&c),
@@ -160401,12 +160805,15 @@ fn after_auth(
         }
         None => attach_name.clone(),
     };
+    let mut pre_schema_restore = false;
     if attach_op == OP_CREATE {
         if let Some(e) = privs::create_database_refusal(user, &db_path) {
             respond_eval_error(&mut s, &mut enc, &e)?;
             return Ok(());
         }
-        if let Err(e) = create_database_file(&db_path, parse_create_dpb(&dpb), user) {
+        let want = parse_create_dpb(&dpb);
+        pre_schema_restore = want.gbak_attach && !want.restore_has_schema;
+        if let Err(e) = create_database_file(&db_path, want, user) {
             if std::env::var("FC_SRV_TRACE").is_ok() {
                 eprintln!("[srv] create_database failed: {}", e);
             }
@@ -160419,8 +160826,27 @@ fn after_auth(
     // client attached to a name with no file behind it), the server falls
     // back to the fixed constant so the pipeline still round-trips.
     let mut database: Option<Database> = load_database(&db_path);
+    // a header alone is not a database: the file must hold one whole page
+    // (`isc_bad_db_format`) and the pages an attach reads
+    let mut cut: Option<AttachRefusal> = None;
+    SHORT_FILE.with(|f| *f.borrow_mut() = None);
+    if let Some(d) = &database {
+        let img = d.shared.image();
+        if img.page(0).is_none_or(|p| p.len() < d.page_size) {
+            cut = Some(AttachRefusal::NotADatabase);
+        } else if attach_pages_missing(&img, d.page_size) {
+            cut = Some(AttachRefusal::ShortFile);
+        } else if fire_crab_ods::pip::allocated_past(&img, d.page_size, img.num_pages()) {
+            let path = d.path.clone();
+            SHORT_FILE.with(|f| *f.borrow_mut() = Some((path, fire_crab_ods::past_end())));
+        }
+    }
+    if cut.is_some() {
+        database = None;
+    }
     if let Some(d) = database.as_mut() {
         d.attach_name = attach_name.clone();
+        d.pre_schema_restore = pre_schema_restore;
     }
     // AN ATTACH THAT CANNOT OPEN THE DATABASE SAYS SO, HERE, AT ATTACH
     // TIME. `load_database` returning None used to fall through to the
@@ -160442,7 +160868,7 @@ fn after_auth(
     // EITHER op, and lying about it would be no better for create than
     // for attach.
     if database.is_none() {
-        let why = classify_attach_failure(&db_path);
+        let why = cut.unwrap_or_else(|| classify_attach_failure(&db_path));
         if std::env::var("FC_SRV_TRACE").is_ok() {
             eprintln!(
                 "[srv] {} refused: '{}' {}",
@@ -160452,6 +160878,7 @@ fn after_auth(
                     AttachRefusal::Io { syscall, os_text, .. } =>
                         format!("{} failed: {}", syscall, os_text),
                     AttachRefusal::NotADatabase => "is not a valid database".to_string(),
+                    AttachRefusal::ShortFile => "ends before a page the attach reads".to_string(),
                 }
             );
         }
@@ -161222,6 +161649,9 @@ fn after_auth(
                 arm_deadline(statement_deadline(0));
                 arm_interrupts(&s, &dec);
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
+                // (an INSERT's index keys may be a user collation's, and
+                // nothing before it may have asked for one)
+                arm_collations(database.as_ref());
                 privs::act_as(user, &database);
                 CURRENT_SQL.with(|c| *c.borrow_mut() = stmt_text_decode(&sql, att_cs.id));
                 let raw_text = stmt_text_decode(&sql, att_cs.id);
@@ -161445,6 +161875,9 @@ fn after_auth(
                 arm_deadline(statement_deadline(0));
                 arm_interrupts(&s, &dec);
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
+                // (an INSERT's index keys may be a user collation's, and
+                // nothing before it may have asked for one)
+                arm_collations(database.as_ref());
                 let raw_text = stmt_text_decode(&sql, att_cs.id);
                 RAW_STMT.with(|r| *r.borrow_mut() = raw_text.clone());
                 if crate::trace::any() {
@@ -161602,6 +162035,9 @@ fn after_auth(
                 // PREPARE_REQUIRE_SEMICOLON is isql's SET AUTOTERM
                 let need_semicolon = best >= 20 && read_int(&mut s, &mut dec)? & 0x80 != 0;
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
+                // (an INSERT's index keys may be a user collation's, and
+                // nothing before it may have asked for one)
+                arm_collations(database.as_ref());
                 if crate::trace::any() {
                     let text = stmt_text_decode(&sql, att_cs.id);
                     let text = text.trim_end();
@@ -162725,14 +163161,14 @@ fn after_auth(
                         exec_err_items(&mut w, &e);
                         w.int(0);
                         w.send(&mut s, &mut enc)?;
-                    } else if let Some((name, on_type, n)) = match &*plan {
+                    } else if let Some(why) = match &*plan {
                         Plan::TxControl { rollback: false, .. } => commit_refusal(&database),
                         _ => None,
                     } {
                         // a COMMIT the deferred dependency check refuses:
                         // nothing is written and the transaction goes on
                         last_dml = (0, 0, 0);
-                        respond_drop_refused(&mut s, &mut enc, &name, on_type, n)?;
+                        respond_commit_refused(&mut s, &mut enc, &why)?;
                     } else if let Plan::SessionReset = &*plan {
                         last_dml = (0, 0, 0);
                         respond_session_reset(&mut s, &mut enc, &mut database, &SessionCtx { user, attach_id }, resp_tx)?;
@@ -165012,8 +165448,8 @@ fn after_auth(
                 // a dropped exception or sequence still in use refuses
                 // the commit and the transaction stays open
                 if !rollback {
-                    if let Some((name, on_type, n)) = commit_refusal(&database) {
-                        respond_drop_refused(&mut s, &mut enc, &name, on_type, n)?;
+                    if let Some(why) = commit_refusal(&database) {
+                        respond_commit_refused(&mut s, &mut enc, &why)?;
                         continue;
                     }
                 }
@@ -167635,8 +168071,7 @@ fn read_request_message(
                 // against a catalog column.
                 let n = read_int(s, dec)?.max(0) as usize;
                 let bytes = read_n(s, dec, n.div_ceil(4) * 4)?;
-                let text: String = bytes[..n].iter().map(|&b| b as char).collect();
-                vals.push(Value::Text(text));
+                vals.push(Value::Text(request_text(&bytes[..n])));
             }
             BField::Text(len) => {
                 // A FIXED-WIDTH field, and NOT a counted one: `blr_text`
@@ -167655,12 +168090,41 @@ fn read_request_message(
                 // named it.
                 let n = *len as usize;
                 let bytes = read_n(s, dec, n.div_ceil(4) * 4)?;
-                let text: String = bytes[..n].iter().map(|&b| b as char).collect();
-                vals.push(Value::Text(text.trim_end().to_string()));
+                vals.push(Value::Text(request_text(&bytes[..n]).trim_end().to_string()));
             }
         }
     }
     Ok(vals)
+}
+
+/// Where a request text's byte `b` of a string that is NOT UTF-8 goes: a
+/// private character, so that no real text can be taken for it.
+const RAW_BYTE_CHARS: u32 = 0x10_FF00;
+
+/// A request message's text. It comes as bytes with no character set, and
+/// the engine moves them as they are: into a name's column (UTF8) and into
+/// a message's (NONE) alike. Read as UTF-8 where they are that, which
+/// writes the same bytes back and compares with a catalog name; anything
+/// else (a role's system privileges, an old message in a code page) keeps
+/// its bytes one private character each, for [request_text_bytes].
+fn request_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(t) => t.to_string(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| if b < 0x80 { b as char } else { char::from_u32(RAW_BYTE_CHARS + u32::from(b)).unwrap_or('?') })
+            .collect(),
+    }
+}
+
+/// The bytes of a text [request_text] could not read as UTF-8; `None`
+/// for any other text.
+fn request_text_bytes(t: &str) -> Option<Vec<u8>> {
+    let raw = |c: char| (c as u32).checked_sub(RAW_BYTE_CHARS).and_then(|b| u8::try_from(b).ok());
+    if !t.chars().any(|c| raw(c).is_some()) {
+        return None;
+    }
+    t.chars().map(|c| raw(c).or_else(|| u8::try_from(c as u32).ok())).collect()
 }
 
 /// One open stream of a for-loop: its context number, the relation's
@@ -167742,6 +168206,191 @@ fn draw_generator(
 /// `DFW_post_work` at commit. So the relations this accepts are the
 /// ones where a row IS the whole object, and every other one refuses
 /// rather than leaving a half-built object behind.
+/// The schema columns of a catalog row the engine fills when a backup
+/// older than schemas leaves them NULL (`schemaFields`, vio.cpp:4118):
+/// the column, the column naming the object it qualifies (None: this
+/// row's own object), and the catalog that object is looked up in.
+type SchemaColumn = (&'static str, Option<&'static str>, Option<(&'static str, &'static str)>);
+const SCHEMA_COLUMNS: &[(&str, &[SchemaColumn])] = &[
+    ("RDB$FIELDS", &[("RDB$SCHEMA_NAME", None, None)]),
+    ("RDB$INDEX_SEGMENTS", &[("RDB$SCHEMA_NAME", None, None)]),
+    (
+        "RDB$INDICES",
+        &[
+            ("RDB$SCHEMA_NAME", None, None),
+            ("RDB$FOREIGN_KEY_SCHEMA_NAME", Some("RDB$FOREIGN_KEY"), Some(("RDB$INDICES", "RDB$INDEX_NAME"))),
+        ],
+    ),
+    (
+        "RDB$RELATION_FIELDS",
+        &[
+            ("RDB$SCHEMA_NAME", None, None),
+            ("RDB$FIELD_SOURCE_SCHEMA_NAME", Some("RDB$FIELD_SOURCE"), Some(("RDB$FIELDS", "RDB$FIELD_NAME"))),
+        ],
+    ),
+    ("RDB$RELATIONS", &[("RDB$SCHEMA_NAME", None, None)]),
+    (
+        "RDB$VIEW_RELATIONS",
+        &[
+            ("RDB$SCHEMA_NAME", None, None),
+            ("RDB$RELATION_SCHEMA_NAME", Some("RDB$RELATION_NAME"), Some(("RDB$RELATIONS", "RDB$RELATION_NAME"))),
+        ],
+    ),
+    ("RDB$TRIGGERS", &[("RDB$SCHEMA_NAME", None, None)]),
+    ("RDB$FUNCTIONS", &[("RDB$SCHEMA_NAME", None, None)]),
+    (
+        "RDB$FUNCTION_ARGUMENTS",
+        &[
+            ("RDB$SCHEMA_NAME", None, None),
+            ("RDB$RELATION_SCHEMA_NAME", Some("RDB$RELATION_NAME"), Some(("RDB$RELATIONS", "RDB$RELATION_NAME"))),
+            ("RDB$FIELD_SOURCE_SCHEMA_NAME", Some("RDB$FIELD_SOURCE"), Some(("RDB$FIELDS", "RDB$FIELD_NAME"))),
+        ],
+    ),
+    ("RDB$TRIGGER_MESSAGES", &[("RDB$SCHEMA_NAME", None, None)]),
+    ("RDB$GENERATORS", &[("RDB$SCHEMA_NAME", None, None)]),
+    ("RDB$FIELD_DIMENSIONS", &[("RDB$SCHEMA_NAME", None, None)]),
+    ("RDB$RELATION_CONSTRAINTS", &[("RDB$SCHEMA_NAME", None, None)]),
+    (
+        "RDB$REF_CONSTRAINTS",
+        &[("RDB$SCHEMA_NAME", None, None), ("RDB$CONST_SCHEMA_NAME_UQ", Some("RDB$CONST_NAME_UQ"), None)],
+    ),
+    ("RDB$CHECK_CONSTRAINTS", &[("RDB$SCHEMA_NAME", None, None)]),
+    ("RDB$PROCEDURES", &[("RDB$SCHEMA_NAME", None, None)]),
+    (
+        "RDB$PROCEDURE_PARAMETERS",
+        &[
+            ("RDB$SCHEMA_NAME", None, None),
+            ("RDB$RELATION_SCHEMA_NAME", Some("RDB$RELATION_NAME"), Some(("RDB$RELATIONS", "RDB$RELATION_NAME"))),
+            ("RDB$FIELD_SOURCE_SCHEMA_NAME", Some("RDB$FIELD_SOURCE"), Some(("RDB$FIELDS", "RDB$FIELD_NAME"))),
+        ],
+    ),
+    ("RDB$EXCEPTIONS", &[("RDB$SCHEMA_NAME", None, None)]),
+    ("RDB$COLLATIONS", &[("RDB$SCHEMA_NAME", None, None)]),
+];
+
+/// The BLR columns of those rows: each gets the header
+/// `blr_flags, blr_flags_search_system_schema`, with which a name without
+/// a schema - all of them, in BLR this old - is looked for in SYSTEM as
+/// well as PUBLIC (`gbak_put_search_system_schema_flag`, vio.cpp).
+const SCHEMA_BLR_COLUMNS: &[(&str, &[&str])] = &[
+    ("RDB$FUNCTION_ARGUMENTS", &["RDB$DEFAULT_VALUE"]),
+    ("RDB$FIELDS", &["RDB$VALIDATION_BLR", "RDB$COMPUTED_BLR", "RDB$DEFAULT_VALUE", "RDB$MISSING_VALUE"]),
+    ("RDB$FUNCTIONS", &["RDB$FUNCTION_BLR"]),
+    ("RDB$INDICES", &["RDB$EXPRESSION_BLR", "RDB$CONDITION_BLR"]),
+    ("RDB$PROCEDURE_PARAMETERS", &["RDB$DEFAULT_VALUE"]),
+    ("RDB$PROCEDURES", &["RDB$PROCEDURE_BLR"]),
+    ("RDB$RELATIONS", &["RDB$VIEW_BLR"]),
+    ("RDB$RELATION_FIELDS", &["RDB$DEFAULT_VALUE"]),
+    ("RDB$TRIGGERS", &["RDB$TRIGGER_BLR"]),
+];
+
+/// The schema names a restore of a backup older than schemas owes a
+/// catalog row, for the columns that are NULL.
+fn pre_schema_names(db: &Database, relation: &str, vals: &[(String, Value)]) -> Vec<(String, Value)> {
+    let get = |n: &str| match vals.iter().find(|(c, _)| c == n) {
+        Some((_, Value::Text(t))) => Some(t.trim_end()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    if let Some((_, columns)) = SCHEMA_COLUMNS.iter().find(|(r, _)| *r == relation) {
+        for (column, names, catalog) in *columns {
+            if get(column).is_some() {
+                continue;
+            }
+            let schema = match names {
+                None => "PUBLIC",
+                Some(n) => {
+                    let Some(object) = get(n) else { continue };
+                    // (every system domain, table and index is an RDB$, MON$
+                    // or SEC$ name; `RDB$1` is a user column's domain)
+                    let reserved = object.split_once('$').is_some_and(|(_, x)| !x.starts_with(|c: char| c.is_ascii_digit()));
+                    let system = reserved && catalog.is_some_and(|(cat, key)| {
+                        catalog_has(db, cat, &[(key, Some(object)), ("RDB$SCHEMA_NAME", Some("SYSTEM"))])
+                    });
+                    if system { "SYSTEM" } else { "PUBLIC" }
+                }
+            };
+            out.push((column.to_string(), Value::Text(schema.into())));
+        }
+    }
+    // RDB$CONTEXT_TYPE, which backups older than Firebird 3 lack
+    // (dfw.epp store_view_context_type): a table 0, a view 1, a procedure 2
+    if relation == "RDB$VIEW_RELATIONS" && !vals.iter().any(|(c, _)| c == "RDB$CONTEXT_TYPE") {
+        if let Some(object) = get("RDB$RELATION_NAME") {
+            // the restore's own rows, not committed yet, are what it reads
+            let _wide = fire_crab_ods::tra::ReaderViewGuard::wide();
+            let columns = relation_columns(&db.bytes(), db.page_size, object);
+            let kind = if fire_crab_ods::ddl::is_view(&db.bytes(), db.page_size, object) {
+                1
+            } else if columns.is_empty() {
+                2
+            } else {
+                0
+            };
+            out.push(("RDB$CONTEXT_TYPE".to_string(), Value::Int(kind)));
+        }
+    }
+    if relation == "RDB$USER_PRIVILEGES" {
+        for (column, kind) in [("RDB$USER_SCHEMA_NAME", "RDB$USER_TYPE"), ("RDB$RELATION_SCHEMA_NAME", "RDB$OBJECT_TYPE")] {
+            let kind = match vals.iter().find(|(c, _)| c == kind) {
+                Some((_, Value::Int(k))) => *k,
+                _ => continue,
+            };
+            // the objects a schema holds, and the DDL privileges on them
+            // (obj_relation .. obj_package_body, obj_relations ..)
+            if get(column).is_none() && matches!(kind, 0..=2 | 5 | 7 | 9..=11 | 14 | 15 | 17..=19 | 22..=29 | 31 | 32) {
+                out.push((column.to_string(), Value::Text("PUBLIC".into())));
+            }
+        }
+    }
+    out
+}
+
+/// The BLR header of [SCHEMA_BLR_COLUMNS], put into the temp blob a
+/// catalog row is about to take.
+fn pre_schema_blr(db: &mut Database, relation: &str, column: &str, temp: (u16, u64)) {
+    if !SCHEMA_BLR_COLUMNS.iter().any(|(r, c)| *r == relation && c.contains(&column)) {
+        return;
+    }
+    let (0, number) = temp else { return };
+    let Some(tb) = db.temp_blobs.get_mut(&(number as u32)) else { return };
+    let blr = tb.segments.concat();
+    if blr.len() > 1 && matches!(blr[0], 4 | 5) && blr[1] != 234 {
+        let mut with = vec![blr[0], 234, 1, 0, 0, 255];
+        with.extend_from_slice(&blr[1..]);
+        tb.puts = 2;
+        tb.max_put = with.len().min(u16::MAX as usize) as u16;
+        tb.stream = true;
+        tb.segments = vec![with];
+    }
+}
+
+/// The RDB$SPECIFIC_ATTRIBUTES a restore stores for a collation, put
+/// under this server's ICU ([fire_crab_ods::ddl::restored_collation_attributes]).
+fn restored_collation(db: &mut Database, vals: &[(String, Value)], temp: (u16, u64)) {
+    let text = |c: &str| {
+        vals.iter().find_map(|(n, v)| match v {
+            Value::Text(t) if n == c => Some(t.trim_end().to_string()),
+            _ => None,
+        })
+    };
+    let Some(charset) = vals.iter().find_map(|(n, v)| match v {
+        Value::Int(i) if n == "RDB$CHARACTER_SET_ID" => Some(*i),
+        _ => None,
+    }) else {
+        return;
+    };
+    let Some(base) = text("RDB$BASE_COLLATION_NAME").or_else(|| text("RDB$COLLATION_NAME")) else { return };
+    let (0, number) = temp else { return };
+    let Some(stored) = db.temp_blobs.get(&(number as u32)).map(|b| b.segments.concat()) else { return };
+    let new = fire_crab_ods::ddl::restored_collation_attributes(&db.bytes(), db.page_size, charset, &base, &stored);
+    if let (Some(new), Some(tb)) = (new, db.temp_blobs.get_mut(&(number as u32))) {
+        tb.puts = 1;
+        tb.max_put = new.len().min(u16::MAX as usize) as u16;
+        tb.segments = vec![new];
+    }
+}
+
 fn write_stored_row(
     database: &mut Option<Database>,
     relation: &str,
@@ -167775,6 +168424,17 @@ fn write_stored_row(
             Value::Null => {}
             Value::Blob(r, n) => blobs.push((rc.name.clone(), rc.field_id, r, n)),
             v => vals.push((rc.name.clone(), v)),
+        }
+    }
+    if db.pre_schema_restore {
+        vals.extend(pre_schema_names(db, relation, &vals));
+        for (name, _, r, n) in &blobs {
+            pre_schema_blr(db, relation, name, (*r, *n));
+        }
+    }
+    if relation == "RDB$COLLATIONS" {
+        if let Some((_, _, r, n)) = blobs.iter().find(|(c, ..)| c == "RDB$SPECIFIC_ATTRIBUTES") {
+            restored_collation(db, &vals, (*r, *n));
         }
     }
     // THE OWNER IS THE SERVER'S TO FILL IN, not the client's. The engine
@@ -167813,10 +168473,16 @@ fn write_stored_row(
             }
         }
     }
+    let raw: Vec<Option<Vec<u8>>> = vals
+        .iter()
+        .map(|(_, v)| if let Value::Text(t) = v { request_text_bytes(t) } else { None })
+        .collect();
     let named: Vec<(&str, fire_crab_ods::ddl::SysValue<'_>)> = vals
         .iter()
-        .map(|(n, v)| {
+        .zip(&raw)
+        .map(|((n, v), raw)| {
             let sv = match v {
+                _ if raw.is_some() => fire_crab_ods::ddl::SysValue::Bytes(raw.as_deref().unwrap_or_default()),
                 Value::Int(i) => fire_crab_ods::ddl::SysValue::Int(*i),
                 Value::Bool(b) => fire_crab_ods::ddl::SysValue::Int(i64::from(*b)),
                 Value::Text(t) => fire_crab_ods::ddl::SysValue::Text(t.as_str()),
@@ -167921,7 +168587,16 @@ fn write_stored_row(
     // owed at commit. By NAME: the client leaves `RDB$RELATION_ID` and
     // `RDB$FORMAT` NULL for the server to assign, so at store time the
     // relation has no number to be known by.
-    if r.is_ok() && INDEX_STORAGE_TRIGGERS.contains(&relation) {
+    //
+    // ...unless the row says it is not to be: gbak stores every index
+    // DEFERRED (RDB$INDEX_INACTIVE 3) or, with -i, inactive (1). The
+    // engine posts nothing for those; the end of the restore sets the 3s
+    // to 0 and each is built then, whole, over the loaded rows
+    // ([write_modified_row]).
+    let stored_inactive = vals
+        .iter()
+        .any(|(n, v)| n == "RDB$INDEX_INACTIVE" && matches!(v, Value::Int(i) if *i != 0));
+    if r.is_ok() && !stored_inactive && INDEX_STORAGE_TRIGGERS.contains(&relation) {
         if let Some(Value::Text(idx)) = vals
             .iter()
             .find(|(n, _)| n == "RDB$INDEX_NAME")
@@ -167969,7 +168644,13 @@ fn write_stored_row(
             })
         };
         let dep = match relation {
-            "RDB$PROCEDURES" if text_of("RDB$PACKAGE_NAME").is_none() => text_of("RDB$PROCEDURE_NAME").map(|n| (5, n)),
+            "RDB$PROCEDURES" | "RDB$FUNCTIONS" if text_of("RDB$PACKAGE_NAME").is_some() => {
+                text_of("RDB$PACKAGE_NAME").map(|n| (19, n))
+            }
+            "RDB$PROCEDURES" => text_of("RDB$PROCEDURE_NAME").map(|n| (5, n)),
+            "RDB$FUNCTIONS" if blobs.iter().any(|(c, ..)| c == "RDB$FUNCTION_BLR") => {
+                text_of("RDB$FUNCTION_NAME").map(|n| (15, n))
+            }
             "RDB$TRIGGERS" => text_of("RDB$TRIGGER_NAME").map(|n| (2, n)),
             "RDB$RELATIONS" if blobs.iter().any(|(c, ..)| c == "RDB$VIEW_BLR") => text_of("RDB$RELATION_NAME").map(|n| (1, n)),
             _ => None,
@@ -168034,6 +168715,9 @@ fn write_stored_row(
     }
     db.adopt_tx(tx);
     db.refresh_reader_view();
+    if relation == "RDB$COLLATIONS" {
+        arm_collations(database.as_ref());
+    }
     Ok(())
 }
 
@@ -168087,10 +168771,26 @@ const SECURED_OBJECT_ROWS: &[(&str, &str, i64)] = &[
     ("RDB$GENERATORS", "RDB$GENERATOR_NAME", 14),
     ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME", 15),
     ("RDB$COLLATIONS", "RDB$COLLATION_NAME", 17),
+    ("RDB$ROLES", "RDB$ROLE_NAME", 13),
+    ("RDB$PACKAGES", "RDB$PACKAGE_NAME", 18),
 ];
 
 const STORABLE_SYSTEM_RELATIONS: &[&str] = &[
     "RDB$SCHEMAS",
+    // a user's collation: its attributes are the backup's under this
+    // server's ICU ([restored_collation]), and it is known from its row on
+    "RDB$COLLATIONS",
+    // these are their rows, a package its members' too
+    // ([fire_crab_ods::DdlDeferred::StoreDependencies] 19)
+    "RDB$ROLES",
+    "RDB$PACKAGES",
+    "RDB$CONSTANTS",
+    "RDB$FILTERS",
+    "RDB$TYPES",
+    "RDB$AUTH_MAPPING",
+    "RDB$DB_CREATORS",
+    "RDB$PUBLICATIONS",
+    "RDB$PUBLICATION_TABLES",
     "RDB$FIELDS",
     "RDB$RELATIONS",
     "RDB$RELATION_FIELDS",
@@ -168226,6 +168926,13 @@ fn write_modified_row(
             )
         })
         .collect();
+    if db.pre_schema_restore {
+        for (name, v) in &vals {
+            if let Value::Blob(r, n) = v {
+                pre_schema_blr(db, relation, name, (*r, *n));
+            }
+        }
+    }
     let (mut work, tx) = db.work_copy_with_tx()?;
     // a modify that assigns a BLOB names a temp id the same way a store
     // does; materialise it into this relation first
@@ -168247,11 +168954,17 @@ fn write_modified_row(
     // state and invisible to everyone else until commit
     work.ddl_tx = Some(u64::from(tx));
     let pred_want = want.clone();
+    let raw: Vec<Option<Vec<u8>>> = vals
+        .iter()
+        .map(|(_, v)| if let Value::Text(t) = v { request_text_bytes(t) } else { None })
+        .collect();
     let named: Vec<(&str, fire_crab_ods::ddl::SysValue<'_>)> = vals
         .iter()
-        .filter(|(_, v)| !matches!(v, Value::Blob(..)))
-        .map(|(n, v)| {
+        .zip(&raw)
+        .filter(|((_, v), _)| !matches!(v, Value::Blob(..)))
+        .map(|((n, v), raw)| {
             let sv = match v {
+                _ if raw.is_some() => fire_crab_ods::ddl::SysValue::Bytes(raw.as_deref().unwrap_or_default()),
                 Value::Null => fire_crab_ods::ddl::SysValue::Null,
                 Value::Int(n) => fire_crab_ods::ddl::SysValue::Int(*n),
                 Value::Double(d) => fire_crab_ods::ddl::SysValue::Double(*d),
@@ -168274,6 +168987,43 @@ fn write_modified_row(
     );
     work.ddl_tx = None;
     r?;
+    // A DEFERRED INDEX MADE ACTIVE is built now, by the statement that
+    // asks for it, so that a duplicate or a value it cannot key fails that
+    // statement: gbak runs each in a transaction of its own and goes on.
+    if relation == "RDB$INDICES" {
+        let at = |row: &[Value], col: &str| {
+            columns.iter().find(|rc| rc.name == col).and_then(|rc| row.get(rc.field_id as usize)).cloned()
+        };
+        let deferred = matches!(at(old_row, "RDB$INDEX_INACTIVE"), Some(Value::Int(3)));
+        let active = matches!(at(new_row, "RDB$INDEX_INACTIVE"), None | Some(Value::Null | Value::Int(0)));
+        if deferred && active {
+            if let Some(Value::Text(name)) = at(new_row, "RDB$INDEX_NAME") {
+                // this transaction's own rows, the flag just patched
+                // among them, count before it is adopted
+                let _wide = fire_crab_ods::tra::ReaderViewGuard::wide();
+                work.ddl_tx = Some(u64::from(tx));
+                let built = activate_index(db, &mut work, name.trim_end());
+                work.ddl_tx = None;
+                if let Err(message) = built {
+                    // nothing of it stays, and the commit says so
+                    let message = if message.starts_with("duplicate key") {
+                        format!(
+                            "attempt to store duplicate value (visible to active transactions) in unique index \"PUBLIC\".\"{}\"",
+                            name.trim_end()
+                        )
+                    } else {
+                        message
+                    };
+                    let refuse = fire_crab_ods::DdlDeferred::Refuse { message };
+                    match db.windows.last_mut() {
+                        Some(w) => w.deferred.push(refuse),
+                        None => db.ddl_deferred.push(refuse),
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
     // A DOMAIN MODIFIED UNDER ITS TABLES. gbak stores a domain's
     // RDB$COMPUTED_BLR / RDB$VALIDATION_BLR only after every relation
     // exists (restore.epp `update_global_field`: the BLR names tables),
@@ -168287,7 +169037,11 @@ fn write_modified_row(
             .find(|rc| rc.name == "RDB$FIELD_NAME")
             .and_then(|rc| new_row.get(rc.field_id as usize))
         {
-            work.ddl_deferred.push(fire_crab_ods::DdlDeferred::FieldChanged { name: f.trim_end().to_string() });
+            let name = f.trim_end().to_string();
+            work.ddl_deferred.push(fire_crab_ods::DdlDeferred::FieldChanged { name: name.clone() });
+            if blob_vals.iter().any(|(c, _)| c == "RDB$COMPUTED_BLR") {
+                work.ddl_deferred.push(fire_crab_ods::DdlDeferred::StoreDependencies { kind: 3, name });
+            }
         }
     }
     let residue = std::mem::take(&mut work.ddl_residue);
@@ -170495,6 +171249,7 @@ mod tests {
             gen_cache: std::collections::HashMap::new(),
             temp_blobs: std::collections::HashMap::new(),
             next_temp_blob: 0,
+            pre_schema_restore: false,
             touched: false,
             posted: std::cell::RefCell::new(Vec::new()),
             events: events_for(path),
@@ -170820,6 +171575,7 @@ mod tests {
         gen_cache: std::collections::HashMap::new(),
         temp_blobs: std::collections::HashMap::new(),
         next_temp_blob: 0,
+        pre_schema_restore: false,
             touched: false,
             posted: std::cell::RefCell::new(Vec::new()),
             events: events_for("/nonexistent/fc-rowsource-test"),
@@ -174203,6 +174959,7 @@ mod tests {
         gen_cache: std::collections::HashMap::new(),
         temp_blobs: std::collections::HashMap::new(),
         next_temp_blob: 0,
+        pre_schema_restore: false,
             touched: false,
             posted: std::cell::RefCell::new(Vec::new()),
             events: events_for("/nonexistent/fc-rowsource-test"),
@@ -184263,6 +185020,7 @@ mod tests {
         gen_cache: std::collections::HashMap::new(),
         temp_blobs: std::collections::HashMap::new(),
         next_temp_blob: 0,
+        pre_schema_restore: false,
             touched: false,
             posted: std::cell::RefCell::new(Vec::new()),
             events: events_for(tag),

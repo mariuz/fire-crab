@@ -82,6 +82,10 @@ pub fn relation_data_pages(file: &crate::Image, page_size: usize, relation: u16)
         .filter_map(PointerPage::decode)
         .filter(|pp| pp.relation == relation)
         .collect();
+    if pps.is_empty() {
+        // its pointer page may be what the file lost
+        crate::note_past_end();
+    }
     pps.sort_by_key(|pp| pp.sequence);
     pps.iter()
         .flat_map(|pp| pp.data_pages().collect::<Vec<_>>())

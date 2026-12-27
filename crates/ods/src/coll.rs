@@ -628,13 +628,16 @@ pub struct UserCollation {
     pub sort: Strength,
 }
 
-pub fn set_user_collations(list: &[UserCollation]) {
+/// Whether they are others than before.
+pub fn set_user_collations(list: &[UserCollation]) -> bool {
     USER.with(|u| {
         let mut u = u.borrow_mut();
-        if u.as_slice() != list {
+        let other = u.as_slice() != list;
+        if other {
             *u = list.to_vec();
         }
-    });
+        other
+    })
 }
 
 /// A user collation's id in its character set, by name.
