@@ -1420,6 +1420,9 @@ struct SubQ {
     agg: Option<(u8, Option<Val>, u8)>,
     /// the aggregates after the first, when `expr` is over several
     more: Vec<(u8, Option<Val>)>,
+    /// an EXISTS's own ORDER BY, kept in its rse as it was written though
+    /// nothing is answered in order (measured): columns only, true = DESC
+    sort: Vec<(bool, Val)>,
 }
 
 /// Stamp every subquery stream under a cursor's rse with the cursor
@@ -3751,11 +3754,32 @@ impl<'a> P<'a> {
             } else {
                 None
             };
-            Some((col, expr, agg, wher))
+            let mut sort: Vec<(bool, Val)> = Vec::new();
+            if !need_col && self.kw("ORDER") {
+                if !self.kw("BY") {
+                    return None;
+                }
+                loop {
+                    let key = self.val()?;
+                    if !matches!(key, Val::Field(..)) {
+                        return None;
+                    }
+                    let descending = self.kw("DESC") || {
+                        let _ = self.kw("ASC");
+                        false
+                    };
+                    sort.push((descending, key));
+                    if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
+                        break;
+                    }
+                    self.i += 1;
+                }
+            }
+            Some((col, expr, agg, wher, sort))
         })();
         self.sub = saved;
         self.host = saved_host;
-        let (col, expr, agg, wher) = r?;
+        let (col, expr, agg, wher, sort) = r?;
         if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
             return None; // joins, comma-FROM etc. in a subquery: unconverted
         }
@@ -3769,6 +3793,7 @@ impl<'a> P<'a> {
             agg,
             union_: None,
             more: aggs,
+            sort,
         })
     }
 
@@ -3945,6 +3970,7 @@ impl<'a> P<'a> {
             agg: None,
             union_: Some(SubUnion { branches }),
             more: Vec::new(),
+            sort: Vec::new(),
         })
     }
 
@@ -7159,6 +7185,9 @@ impl<'a> P<'a> {
             Val::BoolVal(_) => true,
             Val::Field(c, n) => matches!(self.field_dsc(*c, n), Some(Dsc::Boolean)),
             Val::Cast(d, _) => matches!(d, Dsc::Boolean),
+            // a stored function's call, and a variable, by their declared type
+            Val::Fn(name, _) => BOOL_FUNCS.with(|f| f.borrow().iter().any(|n| n == name)),
+            Val::LocalVar(_) | Val::InParam(_) => matches!(self.branch_dsc(&left), Some(BranchDsc::Boolean)),
             _ => false,
         };
         if boolean {
@@ -7920,6 +7949,13 @@ fn emit_bool_node(out: &mut Vec<u8>, b: &Bool) {
             if let Some(w) = &sub.wher {
                 out.push(blr::BOOLEAN);
                 emit_bool(out, w);
+            }
+            if !sub.sort.is_empty() {
+                out.push(blr::SORT);
+                out.push(sub.sort.len() as u8);
+                for (desc, k) in &sub.sort {
+                    emit_sort_key(out, *desc, k);
+                }
             }
             out.push(blr::END);
         }
@@ -8712,7 +8748,7 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
-            plain_funcs: Vec::new(),
+            plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
             saw_percentile: false,
@@ -8825,7 +8861,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
-            plain_funcs: Vec::new(),
+            plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
             saw_percentile: false,
@@ -9044,7 +9080,7 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
-            plain_funcs: Vec::new(),
+            plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
             saw_percentile: false,
@@ -9227,6 +9263,18 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
             }
         }
     }
+    // ROWS n: blr_first of the literal, before the boolean (measured on
+    // 2182); a range and any other operand are unmeasured
+    let rows = if p.kw("ROWS") {
+        let Some(Tok::Int(n)) = p.t.get(p.i) else { return None };
+        p.i += 1;
+        Some(Val::Int(i32::try_from(*n).ok()?))
+    } else {
+        None
+    };
+    if rows.is_some() && (project.is_some() || plan.is_some()) {
+        return None;
+    }
     if p.i != p.t.len() {
         return None; // trailing clauses are outside this slice
     }
@@ -9338,6 +9386,10 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
             out.push(blr::END);
         }
         emit_join_chain(&mut out, &p.streams, &joins, joins.len());
+    }
+    if let Some(n) = &rows {
+        out.push(blr::FIRST);
+        emit_val(&mut out, n);
     }
     if let Some(b) = &boolean {
         out.push(blr::BOOLEAN);
@@ -10252,6 +10304,9 @@ fn reslot_rec_subq(sub: &SubQ, r: &Reslot) -> SubQ {
     }
     if let Some(c) = &mut s.col {
         *c = reslot_rec_val(c, r, false);
+    }
+    for (_, k) in &mut s.sort {
+        *k = reslot_rec_val(k, r, false);
     }
     if let Some(e) = &mut s.expr {
         *e = reslot_rec_val(e, r, false);
@@ -20326,6 +20381,31 @@ impl<'a> P<'a> {
     }
 
     /// One statement, with its place when a source map is kept.
+    /// The value a statement ends with, and its `;`: `RETURN <value>`, `V =
+    /// <value>`. A CONDITION is a value here too (`RETURN A IN (1, 2)`, `B =
+    /// X > 1 OR Y IS NULL`): blr_bool_as_value over it (measured on 2182). A
+    /// value parse that fails, or stops before the `;`, is rewound with what
+    /// it allocated and the condition read in its place.
+    fn val_stmt(&mut self) -> Option<Val> {
+        let (start, streams, wins, sub, host) = (self.i, self.streams.len(), self.win_found.len(), self.sub, self.host);
+        let v = match self.val() {
+            Some(v) if matches!(self.t.get(self.i), Some(Tok::Semi)) => v,
+            _ => {
+                self.i = start;
+                self.streams.truncate(streams);
+                self.win_found.truncate(wins);
+                self.sub = sub;
+                self.host = host;
+                Val::BoolVal(Box::new(self.bool_or()?))
+            }
+        };
+        if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
+            return None;
+        }
+        self.i += 1;
+        Some(v)
+    }
+
     fn trig_stmt(&mut self) -> Option<TrigStmt> {
         let at = self.i;
         let mut st = self.trig_stmt_at()?;
@@ -20411,11 +20491,7 @@ impl<'a> P<'a> {
             // RETURN <expr>; - function bodies only: assign the
             // unnamed return slot, send it, leave the wrapper label
             if self.in_func && self.kw("RETURN") {
-                let v = self.val()?;
-                if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
-                    return None;
-                }
-                self.i += 1;
+                let v = self.val_stmt()?;
                 return Some(TrigStmt::Return(v));
             }
         }
@@ -20972,11 +21048,7 @@ impl<'a> P<'a> {
             if let Some(vi) = self.target(name) {
                 if matches!(self.t.get(self.i + 1), Some(Tok::Cmp(CmpOp::Eql))) {
                     self.i += 2;
-                    let src = self.val()?;
-                    if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
-                        return None;
-                    }
-                    self.i += 1;
+                    let src = self.val_stmt()?;
                     return Some(TrigStmt::Assign(src, Val::LocalVar(vi)));
                 }
             }
@@ -21893,11 +21965,7 @@ impl<'a> P<'a> {
             return None;
         }
         self.i += 1;
-        let src = self.val()?;
-        if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
-            return None;
-        }
-        self.i += 1;
+        let src = self.val_stmt()?;
         Some(TrigStmt::Assign(src, target))
     }
 }
@@ -22509,6 +22577,17 @@ fn catalog_has(rel: &str, col: &str) -> bool {
             .iter()
             .any(|(r, cols)| r == rel && cols.iter().any(|(x, _)| x == col))
     })
+}
+
+thread_local! {
+    /// The stored functions that answer a BOOLEAN ([set_boolean_functions]).
+    static BOOL_FUNCS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Names the stored functions that return a BOOLEAN: a call to one is a
+/// condition by itself, `IF (F(X))` as `IF (F(X) = TRUE)`.
+pub fn set_boolean_functions(names: Vec<String>) {
+    BOOL_FUNCS.with(|f| *f.borrow_mut() = names);
 }
 
 fn catalog_type(rel: &str, col: &str) -> Option<Dsc> {

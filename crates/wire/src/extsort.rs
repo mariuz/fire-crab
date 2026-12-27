@@ -263,20 +263,52 @@ pub struct ExternalSort<C> {
     runs: Vec<File>,
     total: usize,
     spilled: usize,
+    /// [ExternalSort::keep]: only the first this many are asked for
+    keep: Option<usize>,
+    /// `buf[..kept]` is sorted and `kept == keep`: its last row is the bar
+    kept: usize,
 }
 
 impl<C: Fn(&[Value], &[Value]) -> Ordering> ExternalSort<C> {
     pub fn new(cmp: C) -> ExternalSort<C> {
-        ExternalSort { cmp, budget: budget(), used: 0, buf: Vec::new(), runs: Vec::new(), total: 0, spilled: 0 }
+        ExternalSort { cmp, budget: budget(), used: 0, buf: Vec::new(), runs: Vec::new(), total: 0, spilled: 0, keep: None, kept: 0 }
     }
 
     pub fn with_budget(cmp: C, budget: usize) -> ExternalSort<C> {
-        ExternalSort { cmp, budget, used: 0, buf: Vec::new(), runs: Vec::new(), total: 0, spilled: 0 }
+        ExternalSort { cmp, budget, used: 0, buf: Vec::new(), runs: Vec::new(), total: 0, spilled: 0, keep: None, kept: 0 }
+    }
+
+    /// Only the first `n` rows of the order will be read (`FIRST n .. ORDER
+    /// BY`): the rest are let go as they come. The answer is the whole
+    /// sort's first `n`, ties included: a row equal to the last one kept came
+    /// after it, so the stable order puts it behind.
+    pub fn keep(mut self, n: usize) -> ExternalSort<C> {
+        self.keep = Some(n);
+        self
+    }
+
+    /// The buffer cut to the `keep` first rows, sorted.
+    fn cut(&mut self, n: usize) {
+        let cmp = &self.cmp;
+        self.buf.sort_by(|a, b| cmp(a, b));
+        self.buf.truncate(n);
+        self.kept = self.buf.len();
+        self.used = self.buf.iter().map(|r| row_bytes(r)).sum();
     }
 
     pub fn put(&mut self, row: Vec<Value>) -> io::Result<()> {
-        self.used += row_bytes(&row);
         self.total += 1;
+        if let Some(n) = self.keep {
+            if n == 0 || (self.kept == n && (self.cmp)(&row, &self.buf[n - 1]) != Ordering::Less) {
+                return Ok(());
+            }
+            // (room for as many again, so that a cut is paid by the rows since
+            // the last one; past the budget the runs take over, bar or not)
+            if self.runs.is_empty() && self.buf.len() >= n.saturating_mul(2).max(64) {
+                self.cut(n);
+            }
+        }
+        self.used += row_bytes(&row);
         self.buf.push(row);
         if self.used > self.budget {
             self.spill()?;
@@ -291,6 +323,7 @@ impl<C: Fn(&[Value], &[Value]) -> Ordering> ExternalSort<C> {
         }
         let cmp = &self.cmp;
         self.buf.sort_by(|a, b| cmp(a, b));
+        (self.keep, self.kept) = (None, 0);
         let n = RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = temp_dir().join(format!("fc_sort_{}_{}", std::process::id(), n));
         let file = File::options().read(true).write(true).create_new(true).open(&path)?;
@@ -327,6 +360,9 @@ impl<C: Fn(&[Value], &[Value]) -> Ordering> ExternalSort<C> {
         if self.runs.is_empty() {
             let cmp = &self.cmp;
             self.buf.sort_by(|a, b| cmp(a, b));
+            if let Some(n) = self.keep {
+                self.buf.truncate(n);
+            }
             let rows = std::mem::take(&mut self.buf);
             return Ok(SortCursor {
                 cmp: self.cmp,
@@ -400,6 +436,45 @@ mod tests {
         match (&a[0], &b[0]) {
             (Value::Int(x), Value::Int(y)) => x.cmp(y),
             _ => Ordering::Equal,
+        }
+    }
+
+    #[test]
+    fn the_rows_kept_are_the_whole_sorts_first() {
+        let cmp = |a: &[Value], b: &[Value]| match (&a[0], &b[0]) {
+            (Value::Int(x), Value::Int(y)) => x.cmp(y),
+            _ => Ordering::Equal,
+        };
+        let mut x = 7u64;
+        for (rows, span) in [(0usize, 1u64), (5, 3), (500, 7), (3000, 40), (3000, 1 << 40)] {
+            let set: Vec<Vec<Value>> = (0..rows)
+                .map(|i| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    vec![Value::Int(((x >> 20) % span) as i64), Value::Int(i as i64)]
+                })
+                .collect();
+            let run = |keep: Option<usize>, budget: usize| {
+                let mut s = ExternalSort::with_budget(cmp, budget);
+                if let Some(n) = keep {
+                    s = s.keep(n);
+                }
+                for r in &set {
+                    s.put(r.clone()).unwrap();
+                }
+                let mut c = s.finish().unwrap();
+                let mut out = Vec::new();
+                while let Some(r) = c.next().unwrap() {
+                    out.push(format!("{r:?}"));
+                }
+                out
+            };
+            let whole = run(None, 1 << 30);
+            for n in [0usize, 1, 2, 10, 64, 65, 1000, 5000] {
+                let want = &whole[..n.min(whole.len())];
+                assert_eq!(run(Some(n), 1 << 30), want, "{rows} rows, first {n}");
+                let spilt = run(Some(n), 4096);
+                assert_eq!(&spilt[..want.len()], want, "{rows} rows, first {n}, in runs");
+            }
         }
     }
 

@@ -10519,6 +10519,8 @@ enum Flow {
 struct SortRecSpec {
     items: Vec<RecItem>,
     key_len: Option<usize>,
+    /// the reader stops after this many rows ([ExternalSort::keep])
+    keep: Option<usize>,
 }
 
 impl SortRecSpec {
@@ -23375,6 +23377,53 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
 fn calls_stored_fn(db: &Database, text: &str) -> bool {
     let up = mask_literals(&text.to_ascii_uppercase());
     user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n))
+}
+
+/// Does this text call a stored function, or read a view whose own text does
+/// (through other views too)?
+fn reaches_stored_fn(db: &Database, text: &str) -> bool {
+    if calls_stored_fn(db, text) {
+        return true;
+    }
+    let views = db.meta_memo("fn-views", "", || calling_views(db));
+    if views.is_empty() {
+        return false;
+    }
+    let up = mask_literals(&text.to_ascii_uppercase());
+    views.iter().any(|v| find_word(&up, v, 0).is_some())
+}
+
+/// The views whose text calls a stored function, their own or that of a view
+/// they read.
+fn calling_views(db: &Database) -> Vec<String> {
+    if user_function_sigs(db).is_empty() {
+        return Vec::new();
+    }
+    let Some((rcols, rdescs)) = sys_rel(db, "RDB$RELATIONS") else { return Vec::new() };
+    let fid = |n: &str| rcols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+    let (Some(name_f), Some(src_f)) = (fid("RDB$RELATION_NAME"), fid("RDB$VIEW_SOURCE")) else { return Vec::new() };
+    let mut names: Vec<String> = Vec::new();
+    for_each_catalog_record(db, 6, &[(0u8, rdescs)], usize::MAX, |v| {
+        if let (Some(Value::Text(n)), Some(Value::Blob(..))) = (v.get(name_f), v.get(src_f)) {
+            names.push(n.trim_end().to_string());
+        }
+    });
+    let mut texts: Vec<(String, String)> = names
+        .into_iter()
+        .filter_map(|n| view_of(db, &n).map(|d| (n, mask_literals(&d.source.to_ascii_uppercase()))))
+        .collect();
+    let sigs = user_function_sigs(db);
+    let mut found: Vec<String> = Vec::new();
+    loop {
+        let (hit, rest): (Vec<_>, Vec<_>) = texts
+            .into_iter()
+            .partition(|(_, t)| sigs.keys().any(|n| sql_calls_name(t, n)) || found.iter().any(|v| find_word(t, v, 0).is_some()));
+        texts = rest;
+        if hit.is_empty() {
+            return found;
+        }
+        found.extend(hit.into_iter().map(|(n, _)| n.to_ascii_uppercase()));
+    }
 }
 
 /// Does a trigger's text use a clock keyword otherwise than as the whole value
@@ -36989,8 +37038,11 @@ fn function_self_sig(sql: &str) -> Option<(String, usize, usize)> {
 /// call to (blr_function). A packaged function is keyed with a dotted
 /// name and is excluded here (it needs its qualifier). Empty with no db.
 fn plain_function_arities(db: &Option<Database>) -> Vec<(String, usize, usize)> {
+    let sigs = db.as_ref().map(user_function_sigs).unwrap_or_default();
+    // (a BOOLEAN one is a condition by itself)
+    fire_crab_dsql::set_boolean_functions(sigs.iter().filter(|(_, (d, ..))| d.dtype == dtype::BOOLEAN).map(|(k, _)| k.clone()).collect());
     match db {
-        Some(d) => user_function_sigs(d)
+        Some(_) => sigs
             .into_iter()
             .filter(|(k, _)| !k.contains('.'))
             // (name, TOTAL arity, REQUIRED arity) - required = inputs without
@@ -38188,6 +38240,23 @@ fn plan_create_union_view(
     Some((Plan::CreateView { name, blr, source: select.to_string(), fields, contexts }, Vec::new()))
 }
 
+/// The stored functions a view's text may call, known to the BLR compiler
+/// while one is written.
+struct ViewFuncs;
+
+impl ViewFuncs {
+    fn set(db: &Option<Database>) -> ViewFuncs {
+        fire_crab_dsql::set_trigger_functions(plain_function_arities(db));
+        ViewFuncs
+    }
+}
+
+impl Drop for ViewFuncs {
+    fn drop(&mut self) {
+        fire_crab_dsql::set_trigger_functions(Vec::new());
+    }
+}
+
 fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
@@ -38228,7 +38297,11 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         }
     };
     let mut params: Vec<Option<Descriptor>> = Vec::new();
-    let Some(plan) = plan_query_inner(select, db, &mut params) else {
+    // (a view may call a stored function anywhere: its call runs where the
+    // view is read, [reaches_stored_fn])
+    let (plan, _) = plan_source_calling(select, db, &mut params);
+    let _funcs = ViewFuncs::set(db);
+    let Some(plan) = plan else {
         tr("the SELECT's plan");
         return None;
     };
@@ -77883,6 +77956,9 @@ fn stream_first_n(
                 cols,
             );
             src.prune_leaf(project_read_len(inner));
+            if let RowSource::Sort { rec, .. } = &mut src {
+                rec.keep = Some(stop);
+            }
             let mut out: Vec<Vec<Value>> = Vec::new();
             src.for_each(db, &mut |values| {
                 let mut row = Vec::with_capacity(cols.len());
@@ -91095,6 +91171,9 @@ fn sorted_cursor_over(
     } else {
         spill_sorter_rec(keys, &rec.items, rec.key_len)
     };
+    if let Some(n) = rec.keep {
+        sorter = sorter.keep(n);
+    }
     input.for_each(db, &mut |r| {
         let dec = decorate_for_sort(keys, r)?;
         sorter.put(dec).map_err(|e| {
@@ -93244,7 +93323,7 @@ fn project_sort_rec(
         return SortRecSpec::none();
     }
     let key_len = sort_key_len(keys, row_descs);
-    SortRecSpec { items, key_len }
+    SortRecSpec { items, key_len, keep: None }
 }
 
 /// A server value back into an expression, for describing per-group
@@ -93413,7 +93492,7 @@ fn aggregate_sort_rec(
         kd.push(*d);
     }
     let key_len = if kd.len() == row_descs.len() { sort_key_len(keys, &kd) } else { None };
-    SortRecSpec { items, key_len }
+    SortRecSpec { items, key_len, keep: None }
 }
 
 /// A union/derived output sort's record spec: every output column in
@@ -93432,7 +93511,7 @@ fn output_sort_rec(cols: &[ProjCol], keys: &[OrderKey]) -> SortRecSpec {
         return SortRecSpec::none();
     }
     let key_len = sort_key_len(keys, &row_descs);
-    SortRecSpec { items, key_len }
+    SortRecSpec { items, key_len, keep: None }
 }
 
 /// Sort by the ORDER BY keys, then by the engine's record of `items`
@@ -147352,7 +147431,7 @@ fn psql_plan_into(
     let sql = delocked.as_deref().unwrap_or(sql);
     // a stored function's call in a CONDITION is read as one only when asked
     // for ([LEX_USER_FNS]); a value's call is read either way
-    let calls_fn = db.as_ref().is_some_and(|d| calls_stored_fn(d, sql));
+    let calls_fn = db.as_ref().is_some_and(|d| reaches_stored_fn(d, sql));
     let lex = LEX_USER_FNS.with(|a| a.replace(calls_fn || a.get()));
     let was_lexed = FN_LEXED.with(|f| f.replace(false));
     let plan = plan_query_inner(sql, db, &mut sink);
@@ -161894,7 +161973,7 @@ fn after_auth(
                     // planning, and a cached plan would not gather it
                     let calls_fn = database.as_ref().is_some_and(|db| {
                         let up = stmt_sql.to_ascii_uppercase();
-                        user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n))
+                        user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n)) || reaches_stored_fn(db, &stmt_sql)
                     });
                     // a CLIENT statement, whole: the -206 qualifier scan
                     // may run on it ([SEMANTIC_SCAN_ARMED]) - disarmed

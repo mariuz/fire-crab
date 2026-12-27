@@ -9117,13 +9117,6 @@ impl<'a> Exec<'a> {
         }
         // SortedStream
         if !rse.sort.is_empty() {
-            let mut keyed: Vec<(Vec<Value>, Vec<StreamFrame>)> = Vec::new();
-            for binding in bindings {
-                let keys = self.with_binding(&binding, |ex| {
-                    rse.sort.iter().map(|k| ex.eval_key(&k.expr)).collect::<Result<Vec<_>, _>>()
-                })?;
-                keyed.push((keys, binding));
-            }
             let dirs: Vec<(bool, Option<bool>)> = rse.sort.iter().map(|k| (k.desc, k.nulls)).collect();
             let keys_cmp = |a: &[Value], b: &[Value]| {
                 for (i, (desc, nulls)) in dirs.iter().enumerate() {
@@ -9134,6 +9127,39 @@ impl<'a> Exec<'a> {
                 }
                 std::cmp::Ordering::Equal
             };
+            // FIRST n: what sorts behind the n-th row is let go as it comes.
+            // Every row whose keys EQUAL the n-th's stays, for the record
+            // past the keys to choose among, as over the whole set
+            let need = self.rows_asked(rse);
+            let mut cut_at = need.map_or(usize::MAX, |n| n.saturating_mul(2).max(64));
+            let mut bar: Option<Vec<Value>> = None;
+            let mut octets: Vec<Option<bool>> = vec![None; rse.sort.len()];
+            let mut keyed: Vec<(Vec<Value>, Vec<StreamFrame>)> = Vec::new();
+            for binding in bindings {
+                let keys = self.with_binding(&binding, |ex| {
+                    let mut keys = Vec::with_capacity(rse.sort.len());
+                    for (k, octets) in rse.sort.iter().zip(octets.iter_mut()) {
+                        keys.push(ex.eval_key_known(&k.expr, octets)?);
+                    }
+                    Ok(keys)
+                })?;
+                if bar.as_ref().is_some_and(|b| keys_cmp(&keys, b).is_gt()) {
+                    continue;
+                }
+                keyed.push((keys, binding));
+                if let Some(n) = need.filter(|_| keyed.len() >= cut_at) {
+                    if n == 0 {
+                        keyed.clear();
+                        continue;
+                    }
+                    keyed.sort_by(|(a, _), (b, _)| keys_cmp(a, b));
+                    let last = keyed[n - 1].0.clone();
+                    let end = keyed.partition_point(|(k, _)| !keys_cmp(k, &last).is_gt());
+                    keyed.truncate(end);
+                    cut_at = end.saturating_mul(2).max(64);
+                    bar = Some(last);
+                }
+            }
             keyed.sort_by(|(a, _), (b, _)| keys_cmp(a, b));
             // key ties break by the sort record past the keys (data,
             // dbkeys, stashes - [sortrec]); without ties the keys
@@ -9184,6 +9210,20 @@ impl<'a> Exec<'a> {
             bindings.truncate(n);
         }
         Ok(bindings)
+    }
+
+    /// How many of its sorted rows an rse is asked for, FIRST and SKIP
+    /// together - where both are plain values, which read alike before the
+    /// rows and after them.
+    fn rows_asked(&mut self, rse: &Rse) -> Option<usize> {
+        let plain = |e: &Expr| matches!(e, Expr::Literal(_) | Expr::Parameter(..) | Expr::Variable(_));
+        let first = rse.first.as_ref().filter(|e| plain(e))?;
+        let skip = match &rse.skip {
+            Some(e) if plain(e) => self.eval_count(e).ok()?,
+            Some(_) => return None,
+            None => 0,
+        };
+        self.eval_count(first).ok()?.checked_add(skip)
     }
 
     /// The WindowedStream: every source row survives; each window
@@ -13555,6 +13595,18 @@ impl<'a> Exec<'a> {
         let v = self.eval(e)?;
         Ok(match v {
             Value::Text(t) if self.is_octets(e) => Value::Text(format!("{}\0", t.trim_end_matches('\0'))),
+            v => v,
+        })
+    }
+
+    /// [Exec::eval_key] of an expression evaluated over many rows: whether it
+    /// is OCTETS is asked once, at its first text.
+    fn eval_key_known(&mut self, e: &Expr, octets: &mut Option<bool>) -> Result<Value, String> {
+        let v = self.eval(e)?;
+        Ok(match v {
+            Value::Text(t) if *octets.get_or_insert_with(|| self.is_octets(e)) => {
+                Value::Text(format!("{}\0", t.trim_end_matches('\0')))
+            }
             v => v,
         })
     }
