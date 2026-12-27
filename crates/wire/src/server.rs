@@ -184224,9 +184224,14 @@ mod tests {
         }
         match plan_comment("comment on role manager is null") {
             Some((Plan::Comment { target: CommentTarget::Role(n), text }, _)) => {
-                assert_eq!(n, "manager");
+                assert_eq!(n, "MANAGER");
                 assert!(text.is_none());
             }
+            other => panic!("expected Comment/Role, got {:?}", other.is_some()),
+        }
+        // a quoted name is kept as written
+        match plan_comment("comment on role \"manager\" is null") {
+            Some((Plan::Comment { target: CommentTarget::Role(n), .. }, _)) => assert_eq!(n, "manager"),
             other => panic!("expected Comment/Role, got {:?}", other.is_some()),
         }
         // a kind this writer does not implement, and a non-comment
@@ -184372,9 +184377,14 @@ mod tests {
         // a '' escape in the message, lowercase keywords
         match plan_create_exception("create exception e2 'it''s bad'") {
             Some((Plan::CreateException { name, message }, _)) => {
-                assert_eq!(name, "e2");
+                assert_eq!(name, "E2");
                 assert_eq!(message, "it's bad");
             }
+            other => panic!("expected CreateException, got {:?}", other.is_some()),
+        }
+        // a quoted name is kept as written
+        match plan_create_exception("create exception \"e2\" 'x'") {
+            Some((Plan::CreateException { name, .. }, _)) => assert_eq!(name, "e2"),
             other => panic!("expected CreateException, got {:?}", other.is_some()),
         }
         match plan_drop_exception("DROP EXCEPTION E_TEST") {
@@ -184645,11 +184655,11 @@ mod tests {
             }
             other => panic!("expected AlterDomainDefault SET, got {:?}", other.is_some()),
         }
-        // a string default keeps its original case (the name is normalised at
-        // execution, in the ods layer, not here)
+        // a string default keeps its original case (the name is folded here,
+        // once, and compared exactly after)
         match plan_alter_domain("alter domain dom_b set default 'Hey'") {
             Some((Plan::AlterDomainDefault { domain, default }, _)) => {
-                assert_eq!(domain, "dom_b");
+                assert_eq!(domain, "DOM_B");
                 assert_eq!(default.unwrap().source, "default 'Hey'");
             }
             other => panic!("expected AlterDomainDefault string, got {:?}", other.is_some()),
