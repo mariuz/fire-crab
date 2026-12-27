@@ -202,14 +202,22 @@ The upstream suite: 1271 of 2893.
   one-segment and compound, ascending and descending. They read the whole
   table. So do ranges on a compound index's first column and text ranges on
   a descending index. The PLAN and the explained plan are the engine's.
+  300 statements over 30,000 rows, median of five runs: STARTING 8.9 s to
+  0.41 s (the engine 0.51), LIKE 12.7 to 0.51 (0.74), IN 9.5 to 0.55
+  (0.66), IS NULL 4.6 to 0.32 (0.43).
 - **An index insert writes its entry into the leaf in one pass**, where the
-  leaf was decoded entry by entry and encoded again; the page is the same,
-  byte for byte (unit test over random leaves).
+  leaf was decoded entry by entry and encoded again, and starts from the
+  page's jump table; the page is the same, byte for byte (unit test over
+  random leaves). 30,000 rows into a table of four indexes: 13.4 s to 7.4 s
+  (the engine 5.9 s).
+- Of two indexes that could serve a WHERE, the one an equality fixes is read
+  before one a range bounds, `X = 4000 AND Y >= 0`.
 - Recorded: `> 'abc'` through the engine's compound index under UNICODE_CI
   leaves out 'abcd', which its own table scan finds. This server answers
   every row.
-- Gate `serve-real-indexband`: 1,110 predicates and 56 explained plans over
+- Gate `serve-real-indexband`: 1,117 predicates and 56 explained plans over
   twin files, each server over the other's too.
+
 ## v0.5.76 — 2026-12-27
 
 A database's own collations in columns, comparisons, keys and indexes,

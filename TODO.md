@@ -347,6 +347,8 @@ tests that met one:
 - [ ] A CHAR column under a NO PAD collation: the engine's duplicate check counts its blanks in BYTES (cmpRecordKeys
       reads the raw field), its index keys and comparisons in characters - so a unique (CHAR(6) NO PAD ACCENT
       INSENSITIVE) holds both 'a' and 'Á' there. Here the second is a duplicate.
+- [ ] `SELECT 'x' o, (SELECT LIST(S, '') FROM U) c, A FROM P` over a procedure and `INSERT INTO R SELECT LIST(S, ''), 0
+      FROM (SELECT S FROM U)`: a bare 42000 here (2026-12-27).
 - [ ] SPEED: a comparison over an ICU collation builds a key per row (1.7x the engine, 2026-12-27): compare
       without one.
 - [ ] User collations over the narrow sets (`FROM ES_ES ..`): the catalog only; a column refuses.

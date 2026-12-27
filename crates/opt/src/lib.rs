@@ -5103,7 +5103,7 @@ fn only_in_lists(w: &str) -> bool {
     let mut rest = w;
     while let Some(open) = rest.find('(') {
         let before = rest[..open].trim_end();
-        let Some(col) = before.strip_suffix(" IN") else { return false };
+        let Some(col) = before.strip_suffix(" IN").or(before.strip_suffix(" IN HASHED")) else { return false };
         if col.trim_end().ends_with(" NOT") || col.contains(')') {
             return false;
         }
@@ -5165,7 +5165,10 @@ fn parse_one_predicate(
         let kind = if v == "NULL" { PredKind::Other } else { PredKind::Eq };
         return Ok(Pred { matchable: indexed(&column), column, kind });
     }
-    let matchable = if rest.starts_with("<>") || rest.starts_with("!=") {
+    // (a list a subquery became: the engine's hash join, no index's)
+    let matchable = if rest.starts_with("IN HASHED") {
+        false
+    } else if rest.starts_with("<>") || rest.starts_with("!=") {
         false
     } else if rest.starts_with("IS NOT NULL") {
         false

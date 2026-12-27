@@ -193,8 +193,9 @@ impl<'a> BtreePage<'a> {
     /// to, and N itself is a candidate (a descent's `chosen`). J a prefix
     /// of the target says nothing about N - that entry is passed over,
     /// a later one may still qualify; J past the target ends the walk.
-    /// Ascending keys only: a descending index orders by
-    /// `btw::key_cmp_desc`, and its pages keep the linear walk.
+    /// (The byte they differ in decides under `btw::key_cmp_desc` too, so an
+    /// insert starts here in either direction; the range walk below keeps
+    /// the linear one for a descending index.)
     pub fn jump_start(&self, target: &[u8]) -> Option<(usize, Vec<u8>)> {
         let bytes = self.page;
         let first = self.first_node();
@@ -506,6 +507,28 @@ pub struct JumpTable {
 impl JumpTable {
     pub fn new(interval: u16) -> JumpTable {
         JumpTable { interval: interval as usize, mark: interval as usize, key: Vec::new(), entries: Vec::new(), size: 0 }
+    }
+
+    /// The table as it stood when [JumpTable::node] had been offered every
+    /// node of the page before the one at `upto`: the page's own entries
+    /// for them.
+    pub fn resume(bp: &BtreePage, interval: u16, upto: usize) -> Option<JumpTable> {
+        let mut table = JumpTable::new(interval);
+        let mut at = BTR_NODES_OFFSET;
+        for _ in 0..bp.jump_count {
+            let j = read_jump_node(bp.bytes(), at)?;
+            if j.offset as usize >= upto {
+                break;
+            }
+            let data = bp.bytes().get(j.data_at..j.next_at)?.to_vec();
+            table.key.truncate(j.prefix as usize);
+            table.key.extend_from_slice(&data);
+            table.size += jump_node_size(j.prefix, j.length);
+            table.mark += table.interval;
+            table.entries.push(JumpEntry { node: (j.offset as usize).checked_sub(bp.first_node())?, prefix: j.prefix, data });
+            at = j.next_at;
+        }
+        Some(table)
     }
 
     /// What the node at `node` (offset from the first node), whose key

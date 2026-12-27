@@ -77,3 +77,8 @@ update TDC set V = V || 'x', CI = upper(CI), N = N + 100 where mod(ID, 11) = 3;
 delete from TDC where mod(ID, 13) = 4;
 insert into TDC select ID + 1000, K, V, U, C, CI, AI, UN, N from TDC where mod(ID, 3) = 0;
 commit;
+create table CH (X integer, Y integer, S varchar(10), Z integer);
+insert into CH select mod(ID, 40), mod(ID * 7, 90), 'k' || mod(ID, 25), ID from TAS;
+commit;
+create index ICH_Y_X on CH (Y, X); create index ICH_X_Y on CH (X, Y); create index ICH_Z on CH (Z); create index ICH_S on CH (S);
+commit;

@@ -1111,3 +1111,10 @@ select count(*), coalesce(sum(id),0), min(id), max(id) from TDC where N is null 
 select count(*), coalesce(sum(id),0), min(id), max(id) from TDC where N in (1,2) and K = 3;
 select count(*), coalesce(sum(id),0), min(id), max(id) from TDC where N = 3;
 select count(*), coalesce(sum(id),0), min(id), max(id) from TDC where N is not distinct from 3;
+select count(*), coalesce(sum(Z), 0) from CH where X = 7 and Y >= 0;
+select count(*), coalesce(sum(Z), 0) from CH where Y >= 0 and X = 7;
+select count(*), coalesce(sum(Z), 0) from CH where Y = 7 and X >= 0;
+select count(*), coalesce(sum(Z), 0) from CH where X = 7 and Y is null;
+select count(*), coalesce(sum(Z), 0) from CH where X > 3 and Y = 14;
+select count(*), coalesce(sum(Z), 0) from CH where X = 7 or X = 7;
+select count(*), coalesce(sum(Z), 0) from CH where X in (1, 2, 3) and Z is not null;

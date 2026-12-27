@@ -1036,14 +1036,31 @@ impl<'k> Seek<'k> {
         Seek { key, recno, descending, node: Vec::with_capacity(64), shared: 0, order: std::cmp::Ordering::Greater }
     }
 
+    /// The walk from where the page's jump table lets it start
+    /// ([BtreePage::jump_start]): every key before that node is below
+    /// `key`, at a byte that node's key shares.
+    fn from_jump(bp: &BtreePage, key: &'k [u8], recno: u64, descending: bool) -> (usize, Seek<'k>) {
+        let mut seek = Seek::new(key, recno, descending);
+        let Some((at, node)) = bp.jump_start(key) else { return (bp.first_node(), seek) };
+        seek.shared = common_prefix(&node, key);
+        seek.node = node;
+        (at, seek)
+    }
+
+    /// Take a node on that lies past the key.
+    fn pass(&mut self, bytes: &[u8], n: &crate::btr::IndexNode) -> Option<()> {
+        if n.prefix as usize > self.node.len() {
+            return None;
+        }
+        self.node.truncate(n.prefix as usize);
+        self.node.extend_from_slice(bytes.get(n.data_at..n.data_at + n.length as usize)?);
+        Some(())
+    }
+
     /// Take the next node on: how `(key, recno)` compares with it.
     fn step(&mut self, bytes: &[u8], n: &crate::btr::IndexNode) -> Option<std::cmp::Ordering> {
         let prefix = n.prefix as usize;
-        if prefix > self.node.len() {
-            return None;
-        }
-        self.node.truncate(prefix);
-        self.node.extend_from_slice(bytes.get(n.data_at..n.data_at + n.length as usize)?);
+        self.pass(bytes, n)?;
         // the byte that told them apart is one this node shares with the
         // last: the answer is the same
         if prefix > self.shared && self.shared < self.key.len() {
@@ -1071,8 +1088,7 @@ enum Way {
 /// not greater, the first (degenerate, never compared) when all are.
 fn way_down(bp: &BtreePage, key: &[u8], recno: u64, descending: bool) -> Option<Way> {
     let bytes = bp.bytes();
-    let mut seek = Seek::new(key, recno, descending);
-    let mut at = bp.first_node();
+    let (mut at, mut seek) = Seek::from_jump(bp, key, recno, descending);
     let mut child = None;
     loop {
         let n = crate::btr::read_node(bytes, at, false)?;
@@ -1109,24 +1125,29 @@ fn plan_leaf_insert(bp: &BtreePage, page_size: usize, key: &[u8], recno: u64, de
     let bytes = bp.bytes();
     let first = bp.first_node();
     let interval = if bp.jump_interval == 0 { DEFAULT_JUMP_INTERVAL } else { bp.jump_interval };
-    let mut jumps = crate::btr::JumpTable::new(interval);
-    let mut seek = Seek::new(key, recno, descending);
+    let (mut at, mut seek) = Seek::from_jump(bp, key, recno, descending);
+    let mut jumps = crate::btr::JumpTable::resume(bp, interval, at)?;
     let mut body: Vec<u8> = Vec::with_capacity(page_size + key.len() + 32);
-    let mut prefix_total = 0u64;
+    let mut prefix_total = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?) as u64;
     let mut equals = Vec::new();
     let mut placed = false;
     // where the bytes not yet copied begin
     let mut from = first;
-    let mut at = first;
+    // the key is in and the node after it is another's: nothing to compare
+    let mut past = false;
     loop {
         let n = crate::btr::read_node(bytes, at, true)?;
         let before = seek.shared;
-        let mut prefix = n.prefix as usize;
-        let less = if n.is_end_level { true } else { seek.step(bytes, &n)? == std::cmp::Ordering::Less };
+        let prefix = n.prefix as usize;
+        if past && !n.is_end_level {
+            seek.pass(bytes, &n)?;
+        }
+        let less = past || n.is_end_level || seek.step(bytes, &n)? == std::cmp::Ordering::Less;
         if n.is_end_bucket && !placed && !less {
             return Some(LeafInsert::Sibling);
         }
-        if !(n.is_end_level || n.is_end_bucket) && seek.shared == key.len() && seek.node.len() == key.len() {
+        let same = !past && seek.shared == key.len() && seek.node.len() == key.len();
+        if same && !(n.is_end_level || n.is_end_bucket) {
             if n.record_number != recno {
                 equals.push(n.record_number);
             } else if !again {
@@ -1141,11 +1162,12 @@ fn plan_leaf_insert(bp: &BtreePage, page_size: usize, key: &[u8], recno: u64, de
             prefix_total += before as u64;
             from = at;
             if !n.is_end_level {
-                prefix = seek.shared;
+                let shorter = seek.shared;
                 if !n.is_end_bucket {
-                    jumps.node(body.len(), &seek.node[..prefix]);
+                    jumps.node(body.len(), &seek.node[..shorter]);
                 }
-                write_node(&mut body, true, n.is_end_bucket, prefix, &seek.node[prefix..], n.record_number, 0);
+                write_node(&mut body, true, n.is_end_bucket, shorter, &seek.node[shorter..], n.record_number, 0);
+                prefix_total = (prefix_total + shorter as u64).checked_sub(prefix as u64)?;
                 from = n.next_at;
             }
         } else if !(n.is_end_level || n.is_end_bucket) {
@@ -1156,7 +1178,7 @@ fn plan_leaf_insert(bp: &BtreePage, page_size: usize, key: &[u8], recno: u64, de
             body.push(1u8 << 5);
             break;
         }
-        prefix_total += prefix as u64;
+        past = placed && !same;
         at = n.next_at;
         if n.is_end_bucket {
             body.extend_from_slice(bytes.get(from..at)?);

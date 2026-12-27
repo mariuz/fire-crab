@@ -419,7 +419,7 @@ indexed "zero as a key" "SELECT ID FROM EMP WHERE DEPT_ID = 0"
 # them would be a MISSED ROW rather than a refusal if it guessed
 natural "a column with no index" "SELECT ID FROM EMP WHERE SALARY = 300"
 natural "a table with no index at all" "SELECT ID FROM PLAIN WHERE ID = 1"
-natural "IS NULL, which is not an equality" \
+indexed "IS NULL, a band of its own (scanned until v0.5.77)" \
         "SELECT ID FROM EMP WHERE DEPT_ID IS NULL"
 # these order by a column with NO index, so nothing but the PREDICATE
 # could drive a retrieval - which is what each one is asking about
@@ -681,10 +681,10 @@ indexed "... and another" "SELECT C FROM CP WHERE A = -2"
 indexed "ZERO as a leading value" "SELECT C FROM CP WHERE A = 0"
 indexed "a leading value with no rows at all" "SELECT C FROM CP WHERE A = 42"
 indexed "counted through the band" "SELECT COUNT(*) AS K FROM CP WHERE A = 1"
-# what a compound index must NOT serve yet
-natural "a RANGE on the leading segment - its own arithmetic per operator" \
+indexed "a RANGE on the leading segment (scanned until v0.5.77)" \
         "SELECT C FROM CP WHERE A > 0 ORDER BY C"
-natural "... and the inclusive one" "SELECT C FROM CP WHERE A <= 1 ORDER BY C"
+indexed "... and the inclusive one" "SELECT C FROM CP WHERE A <= 1 ORDER BY C"
+# what a compound index must NOT serve
 natural "a predicate on a NON-leading segment" \
         "SELECT C FROM CP WHERE B = 10 ORDER BY C"
 
@@ -704,7 +704,7 @@ indexed "... matched by a literal padded to the column's width" \
         "SELECT C FROM CP WHERE KC = 'aa    '"
 natural "a NON-ASCII literal, which must not be keyed" \
         "SELECT C FROM CP WHERE S = 'ää'"
-natural "IS NULL on a text column" "SELECT C FROM CP WHERE S IS NULL ORDER BY C"
+indexed "IS NULL on a text column" "SELECT C FROM CP WHERE S IS NULL ORDER BY C"
 indexed "a text RANGE, read through the index as the engine reads it" "SELECT C FROM CP WHERE S > 'a' ORDER BY C"
 # (iii) a DESCENDING text index holding a value that EXTENDS another -
 # the case the prefix rule exists for. Complemented, 'ab' is `9e9d` and

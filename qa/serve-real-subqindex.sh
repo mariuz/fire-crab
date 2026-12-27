@@ -371,11 +371,10 @@ outer_indexed "outer range fold under ORDER BY (navigation)" \
 outer_indexed "an OR of two folds (two bands of one index)" \
     "SELECT ID FROM T WHERE ID = (SELECT MIN(V) FROM U) OR ID = (SELECT MAX(V) FROM U)"
 
-# 8b. the shapes the ENGINE does not index: IN/NOT IN fold to an
-# IN-list whose parens fcopt refuses, and the engine HASHES these
-# (probed: PLAN HASH (T NATURAL, U NATURAL) / T NATURAL) - so the scan
-# is the CORRECT plan, and this pins it against anyone teaching fcopt
-# IN-lists later, which would index where the engine hashes.
+# 8b. the shapes the ENGINE does not index: it HASHES an IN over a
+# subquery (probed: PLAN HASH (T NATURAL, U NATURAL) / T NATURAL) where it
+# reads an IN list of literals through the index - so the list a subquery
+# folds to is marked (`IN HASHED`), and the outer scans.
 outer_natural "IN (subquery) stays a hash-shaped scan" \
     "SELECT ID FROM T WHERE ID IN (SELECT V FROM U)"
 outer_natural "NOT IN (subquery) stays a scan" \
@@ -386,14 +385,13 @@ outer_natural "NOT IN (subquery) stays a scan" \
 # conjunct the index survives (engine: T INDEX (RDB$PRIMARY1)). In an
 # OR the decided branch is non-matchable and the band builder refuses -
 # a scan, which is also the engine's own choice for the OR. The
-# CORRELATED EXISTS rewrite is an IN-list - paren-bound, so the outer
-# scans where the engine indexes: rows equal, the scan is the fold's
-# price until fcopt learns IN-lists (divergence PINNED, not hidden).
+# CORRELATED EXISTS rewrite is an IN-list marked as a subquery's: it keys
+# nothing, and the equality beside it does.
 outer_indexed "folded EXISTS beside an indexable conjunct" \
     "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM U WHERE K = 70) AND ID = 5"
 outer_natural "folded EXISTS in an OR scans" \
     "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM U WHERE K = 70) OR ID = 5"
-outer_natural "correlated EXISTS beside an equality scans (engine indexes; rows equal - the fold's price)" \
+outer_indexed "correlated EXISTS beside an equality: the equality's index" \
     "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM BIG X WHERE X.K = T.ID AND X.V = 5) AND ID = 5"
 
 # 8d. select-list folds. The uncorrelated fold re-plans through the

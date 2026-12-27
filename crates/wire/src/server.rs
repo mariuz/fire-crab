@@ -50030,7 +50030,7 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
                         LEX_WHERE.with(|a| a.set(false));
                         let toks = toks?;
                         let folded = if subs.is_empty() {
-                            toks
+                            toks.clone()
                         } else {
                             // the binding a correlated reference inside
                             // those subqueries must spell: a DML target
@@ -50062,7 +50062,7 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
                             }
                             folded
                         };
-                        folded_where = render_toks(&folded);
+                        folded_where = render_folded(&toks, &folded);
                         Some(folded)
                     })
                     .and_then(|t| parse_predicate(&t, &mut next_param))
@@ -50395,7 +50395,7 @@ fn plan_delete(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
                         LEX_WHERE.with(|a| a.set(false));
                         let toks = toks?;
                         let folded = if subs.is_empty() {
-                            toks
+                            toks.clone()
                         } else {
                             // the same outer binding plan_update builds
                             let bind = ColBinding {
@@ -50422,7 +50422,7 @@ fn plan_delete(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
                             }
                             folded
                         };
-                        folded_where = render_toks(&folded);
+                        folded_where = render_folded(&toks, &folded);
                         Some(folded)
                     })
                     .and_then(|t| parse_predicate(&t, &mut next_param))
@@ -55972,7 +55972,12 @@ fn choose_index_inner(
     let mut picks = Vec::with_capacity(branches.len());
     for terms in branches {
         match pick_for_terms(db, rel, table, descs, terms, nav_order) {
-            Some(p) => picks.push(p),
+            // (`(A = 1 OR B = 2) AND K = 5` is K's band in every branch)
+            Some(p) => {
+                if !one_scan || picks.last() != Some(&p) {
+                    picks.push(p);
+                }
+            }
             // a one-branch WHERE no number or text key serves may still
             // be served by an expression or temporal key
             None if branches.len() == 1 => return expr_pick(nav_order),
@@ -56281,7 +56286,7 @@ fn pick_for_terms(
 ) -> Option<IndexPick> {
     use fire_crab_ods::btw;
     let ops = resolve_index_ops(db, rel, descs)?;
-    let (mut best_bounded, mut best_nav): (Option<IndexPick>, Option<IndexPick>) = (None, None);
+    let (mut best_bounded, mut best_nav): (Option<(IndexPick, i32)>, Option<IndexPick>) = (None, None);
     // Collect every comparison in the conjunction that could bound an
     // indexed column, then keep the FIRST column an index can serve.
     // A conjunction narrows, so several bounds on one column combine:
@@ -56389,6 +56394,7 @@ fn pick_for_terms(
         let mut hi: Option<(Vec<u8>, bool)> = None;
         let mut bounded = false;
         let mut whole = false;
+        let mut equal = false;
         for term in terms {
             // IS NULL, and a text's PREFIX: one bound a side is enough, as
             // any conjunct's band holds the answer and the filter narrows it
@@ -56412,6 +56418,7 @@ fn pick_for_terms(
                 hi.get_or_insert(h);
                 bounded = true;
                 whole = true;
+                equal |= matches!(term, Term::IsNull(_));
                 continue;
             }
             // UNDER AN ICU COLLATION the comparison is one of collation
@@ -56446,6 +56453,7 @@ fn pick_for_terms(
                 }
                 bounded = true;
                 whole |= cmp == Cmp::Eq && (compound || !op.unique);
+                equal |= cmp == Cmp::Eq;
                 continue;
             }
             let (fid, cmp, v) = match term {
@@ -56619,6 +56627,7 @@ fn pick_for_terms(
                 Cmp::Le => tighten(&mut hi, key, true, true),
             }
             whole |= cmp == Cmp::Eq && (compound || !op.unique);
+            equal |= cmp == Cmp::Eq;
             bounded = true;
         }
         // A LEADING SEGMENT FIXED BY EQUALITY is no part of the order:
@@ -56653,6 +56662,9 @@ fn pick_for_terms(
             continue; // nothing to bound the walk and nothing to gain
         }
         let pick = IndexPick { op: op.clone(), lo, hi, navigate: nav, whole };
+        // how much of the index the band leaves: one value's entries, a
+        // prefix's or a BETWEEN's, one side of a value
+        let shape = if equal { 3 } else if pick.lo.is_some() && pick.hi.is_some() { 2 } else { 1 };
         // BOUNDS BEAT NAVIGATION. An index that bounds the retrieval
         // reads a few records; one that merely delivers the order walks
         // the whole relation to save a sort. When they are the same
@@ -56661,20 +56673,22 @@ fn pick_for_terms(
         // index IS the predicate's).
         //
         // Between two indexes that BOUND it, the engine's betterInversion
-        // (Retrieval.cpp:767-850) at similar cost: a unique full equal
-        // match first, then MORE matched segments, then FEWER segments
+        // (Retrieval.cpp:767-850): a unique full equal
+        // match first; then the cheaper, for which the band's shape stands
+        // (`X = 4000 AND Y >= 0` takes the index on X, never the one on Y);
+        // at similar cost MORE matched segments, then FEWER segments
         // left unmatched - `WHERE F1 = 5` takes I_F1, not the (F1, F2,
         // F3) index that matches it too (measured) - else the earlier.
         match (bounded, nav) {
             (true, true) => return Some(pick),
             (true, false) => {
-                let rank = |p: &IndexPick| {
+                let rank = |p: &IndexPick, shape: i32| {
                     let lead = p.op.segs.iter().take_while(|(f, ..)| eq_fids.contains(f)).count();
                     let matched = lead.max(1);
-                    (p.op.unique && lead == p.op.segs.len(), matched, std::cmp::Reverse(p.op.segs.len() - matched))
+                    (p.op.unique && lead == p.op.segs.len(), shape, matched, std::cmp::Reverse(p.op.segs.len() - matched))
                 };
-                if best_bounded.as_ref().is_none_or(|b| rank(&pick) > rank(b)) {
-                    best_bounded = Some(pick);
+                if best_bounded.as_ref().is_none_or(|(b, s)| rank(&pick, shape) > rank(b, *s)) {
+                    best_bounded = Some((pick, shape));
                 }
             }
             // (false, false) was skipped above
@@ -56683,7 +56697,7 @@ fn pick_for_terms(
             }
         }
     }
-    if let Some(p) = best_bounded.or(best_nav) {
+    if let Some(p) = best_bounded.map(|(p, _)| p).or(best_nav) {
         return Some(p);
     }
     None
@@ -84286,7 +84300,7 @@ fn plan_query_inner_at_body(
                         }
                         params[slot] = Some(d);
                     }
-                    folded_where = render_toks(&folded);
+                    folded_where = render_folded(&toks, &folded);
                     Some(folded)
                 }
             })
@@ -131257,6 +131271,22 @@ fn fold_dml_subqueries(
         out = out.replace(&format!("{}{}", SUBQ_MARK, i), &lit);
     }
     Some((out, raise))
+}
+
+/// [render_toks] of a WHERE whose subqueries were folded. The engine HASHES
+/// an IN / ANY / EXISTS over a subquery (`PLAN HASH (T NATURAL, U NATURAL)`)
+/// where it reads an IN list of literals through an index, so a list that a
+/// subquery became says so: it keys nothing, and a conjunct beside it still
+/// does (`.. AND ID = 5` retrieves by ID on both servers).
+fn render_folded(written: &[Tok], folded: &[Tok]) -> Option<String> {
+    let text = render_toks(folded)?;
+    let semi = written.windows(2).any(|w| matches!(w, [Tok::In | Tok::Quant(_) | Tok::Exists, Tok::Subq(_)]));
+    if !semi {
+        return Some(text);
+    }
+    // (outside the literals: every other piece of a split at the quotes)
+    let marked = text.split('\'').enumerate().map(|(i, s)| if i % 2 == 0 { s.replace(" IN (", " IN HASHED (") } else { s.to_string() });
+    Some(marked.collect::<Vec<_>>().join("'"))
 }
 
 /// Render a residual WHERE token stream back to SQL text - the form

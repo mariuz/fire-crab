@@ -105,8 +105,11 @@ Q
 proc "MERGE, matched only" "" "merge into t using (select id i, count(*) v from u group by id) s on t.id = s.i when matched and s.v > 1 then delete when matched then update set x = s.v;"
 proc "two computed MATCHINGs, one after the other" "returns (a int)" "a = 1; update or insert into t (id, x) values (:a + 1, 1) matching (id); update or insert into t (id, x) values (:a + 8, 2) matching (id); suspend;"
 # what a MERGE's second match of one record, its counts and its inserts do
+# (ROW_COUNT is by the order the source is read in - 1, 2 or 3 over the same
+# rows, alike on both servers for 120 orders - and where a row lands depends on
+# the room a sweep has freed, so the source that shows it is ordered)
 while IFS='|' read -r label q; do n=$((n + 1)); same "MERGE, $label" "$fresh insert into u values (3, 'e', 9); insert into u values (8, 'f', 1); insert into u values (8, 'g', 1); commit; set term ^; create procedure p$n returns (a int) as begin merge into t using $q; a = row_count; suspend; end^ set term ;^ commit; select * from p$n; $left"; done <<'Q'
-a record matched twice, taken once|(select id i, s v from u) s on t.id = s.i when matched and (s.v = 'a' or s.v = 'c') then update set x = 9 when not matched then insert (id, x) values (s.i, 4)
+a record matched twice, taken once|(select id i, s v from u order by s) s on t.id = s.i when matched and (s.v = 'a' or s.v = 'c') then update set x = 9 when not matched then insert (id, x) values (s.i, 4)
 a key inserted twice|(select id i from u where id = 8) s on t.id = s.i when matched then delete when not matched then insert (id, x) values (s.i, 4)
 no source|(select id i from u where id > 90) s on t.id = s.i when matched then delete
 conditions on both|(select id i, count(*) v from u group by id) s on t.id = s.i when matched and s.v > 2 then delete when matched then update set x = s.v when not matched and s.v > 1 then insert (id) values (s.i)
