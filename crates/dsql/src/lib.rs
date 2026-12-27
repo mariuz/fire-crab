@@ -23413,8 +23413,9 @@ pub fn compile_procedure_full_in_package(
     sql: &str,
     package: &str,
     members: &[(String, usize)],
+    plain_funcs: &[(String, usize, usize)],
 ) -> Option<ProcCompiled> {
-    compile_routine_full(sql, false, Some((package, members)), &[])
+    compile_routine_full(sql, false, Some((package, members)), plain_funcs)
 }
 
 /// `compile_procedure` as uppercase hex.
@@ -23451,8 +23452,9 @@ pub fn compile_function_full_in_package(
     sql: &str,
     package: &str,
     members: &[(String, usize)],
+    plain_funcs: &[(String, usize, usize)],
 ) -> Option<ProcCompiled> {
-    compile_routine_full(sql, true, Some((package, members)), &[])
+    compile_routine_full(sql, true, Some((package, members)), plain_funcs)
 }
 
 pub fn compile_procedure_hex(sql: &str) -> Option<String> {
@@ -24091,6 +24093,7 @@ mod tests {
             "CREATE FUNCTION QUAD(A INTEGER) RETURNS INTEGER AS BEGIN RETURN DBL(DBL(A)); END",
             "PK",
             &members,
+            &[],
         )
         .expect("QUAD compiles in package PK");
         let hex: String = c.blob.iter().map(|b| format!("{:02X}", b)).collect();
@@ -24109,6 +24112,7 @@ mod tests {
             "CREATE FUNCTION QUAD(A INTEGER) RETURNS INTEGER AS BEGIN RETURN NOPE(A); END",
             "PK",
             &members,
+            &[],
         )
         .is_none());
         // a sibling call with the WRONG arg count refuses (the engine's
@@ -24117,6 +24121,7 @@ mod tests {
             "CREATE FUNCTION QUAD(A INTEGER) RETURNS INTEGER AS BEGIN RETURN DBL(A, A); END",
             "PK",
             &members,
+            &[],
         )
         .is_none());
     }

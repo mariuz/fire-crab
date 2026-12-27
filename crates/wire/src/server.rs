@@ -32047,27 +32047,19 @@ fn parse_trig_stmt(
         // RETURNING_VALUES splits the call from the slots it fills
         let rv = find_word(&up, "RETURNING_VALUES", after);
         let call = &text[after..rv.unwrap_or(text.len())];
-        let (name_part, arg_part) = match call.find('(') {
-            Some(o) => {
-                let close = call.rfind(')')?;
-                (&call[..o], Some(call[o + 1..close].trim()))
-            }
-            // the PAREN-LESS form `EXECUTE PROCEDURE p :a, :b` the
-            // employee sample's DEPT_BUDGET is written in: the name is
-            // the first token and everything after it is the argument
-            // list (the engine's grammar takes both spellings)
-            None => {
-                let t = call.trim();
-                match t.find(|c: char| c.is_whitespace()) {
-                    Some(sp) => (&t[..sp], Some(t[sp..].trim())),
-                    None => (t, None),
-                }
-            }
-        };
-        let name = name_part.trim().trim_matches('"').to_ascii_uppercase();
-        if !ident_ok(&name) {
+        let call = call.trim();
+        let (name, name_end) = scan_canon_ref(call, 0, 1, false)?;
+        // ...its arguments in parentheses, or the PAREN-LESS form `EXECUTE
+        // PROCEDURE p :a, :b` the employee sample's DEPT_BUDGET is written
+        // in (the engine's grammar takes both spellings)
+        let tail = &call[name_end..];
+        if tail.starts_with('.') {
             return None;
         }
+        let arg_part = match tail.trim_start().strip_prefix('(') {
+            Some(args) => Some(args[..args.rfind(')')?].trim()),
+            None => Some(tail.trim()).filter(|t| !t.is_empty()),
+        };
         let (mut args, mut raw) = (Vec::new(), Vec::new());
         if let Some(a) = arg_part.filter(|a| !a.is_empty()) {
             for part in split_top_level_commas(a) {
@@ -32103,17 +32095,11 @@ fn parse_trig_stmt(
         return Some(TrigStmt::CallProc { name, args, raw, into, src_off: start });
     }
     if find_word(&up, "OPEN", 0) == Some(0) {
-        let name = text["OPEN".len()..].trim().trim_matches('"').to_ascii_uppercase();
-        if !ident_ok(&name) {
-            return None;
-        }
+        let name = canon_ident(&text["OPEN".len()..])?;
         return Some(TrigStmt::Open { cursor: name, src_off: start });
     }
     if find_word(&up, "CLOSE", 0) == Some(0) {
-        let name = text["CLOSE".len()..].trim().trim_matches('"').to_ascii_uppercase();
-        if !ident_ok(&name) {
-            return None;
-        }
+        let name = canon_ident(&text["CLOSE".len()..])?;
         return Some(TrigStmt::Close { cursor: name, src_off: start });
     }
     if find_word(&up, "LEAVE", 0) == Some(0) {
@@ -32166,10 +32152,7 @@ fn parse_trig_stmt(
                 (orient, head[k + "FROM".len()..].trim())
             }
         };
-        let name = name_text.trim_matches('"').to_ascii_uppercase();
-        if !ident_ok(&name) {
-            return None;
-        }
+        let name = canon_ident(name_text)?;
         let mut slots = Vec::new();
         if let Some(into) = into {
             for part in text[into + "INTO".len()..].split(',') {
@@ -33746,6 +33729,10 @@ fn bare_var_in_dml(body: &str, vars: &[String], columns_of: &dyn Fn(&str) -> Vec
             // INTO :PROJ_ID` beside an output PROJ_ID: the employee
             // sample's own GET_EMP_PROJ)
             let mut cols: Vec<String> = Vec::new();
+            // (a relation named in quotes stands blanked in the region)
+            for n in quoted_names(&body[k..k + cut]) {
+                cols.extend(columns_of(&format!("\"{}\"", n.replace('"', "\"\""))));
+            }
             // (a nested SELECT's column is one by the name it is given)
             cols.extend(given_names(region));
             // (a series names its own)
@@ -34491,7 +34478,7 @@ fn plan_create_trigger_strict(sql: &str, db: &Option<Database>) -> Option<(Plan,
         Plan::CreateTrigger {
             table: table.to_string(),
             def: fire_crab_ods::ddl::UserTriggerDef {
-                name: name.to_ascii_uppercase(),
+                name: name.to_string(),
                 // the header's INACTIVE: it was parsed and then written
                 // as false, so `CREATE TRIGGER .. INACTIVE ..` made an
                 // ACTIVE trigger that fired (measured; the engine stores
@@ -34946,10 +34933,6 @@ fn if_exists_rewrite(sql: &str, db: &Option<Database>) -> Option<IfExists> {
         ["DROP", "TABLE"] | ["DROP", "VIEW"] if !not => {
             catalog_has(db, "RDB$RELATIONS", &[("RDB$RELATION_NAME", Some(&name))])
         }
-        // (a quoted name that is not its own upper-case fold is refused -
-        // the sequence writers and lookups here fold it, see
-        // [plan_create_or_alter_sequence])
-        [_, "SEQUENCE" | "GENERATOR"] if name != name.to_ascii_uppercase() => return None,
         ["CREATE", "SEQUENCE" | "GENERATOR"] if not => {
             catalog_has(db, "RDB$GENERATORS", &[("RDB$GENERATOR_NAME", Some(&name))])
         }
@@ -37254,15 +37237,6 @@ fn plan_create_or_alter_sequence(sql: &str, db: &Option<Database>) -> Option<(Pl
         return None;
     }
     let name = generator_ident(toks[4])?;
-    // this server's generator lookups ([generator_info], NEXT VALUE, the
-    // CREATE writer) match a name case-insensitively, so a quoted name
-    // that is not its own upper-case fold would find - and RESTART - the
-    // unquoted namesake: `create or alter sequence "s7" start with 50`
-    // over S7 moved S7 to 50, where 2182 creates "s7" and leaves S7 at
-    // its value. Such a name is refused until the lookups are exact.
-    if name != name.to_ascii_uppercase() {
-        return None;
-    }
     let (mut restart, mut start, mut step) = (false, None::<i64>, None::<i64>);
     let mut i = 5;
     while i < toks.len() {
@@ -37378,19 +37352,14 @@ fn exe_can_run(blr: &[u8]) -> bool {
 /// arity is the count of top-level parameters between the first `(` and
 /// its matching `)`; a bare name or `()` is arity 0.
 fn function_self_sig(sql: &str) -> Option<(String, usize, usize)> {
-    let up = sql.trim_start().to_ascii_uppercase();
-    let after = up.strip_prefix("CREATE")?.trim_start();
-    // CREATE OR ALTER / RECREATE headers reach here too via the create_sql
-    let after = after.strip_prefix("FUNCTION").or_else(|| {
-        after.strip_prefix("OR").map(|r| r.trim_start()).and_then(|r| r.strip_prefix("ALTER")).map(|r| r.trim_start()).and_then(|r| r.strip_prefix("FUNCTION"))
-    })?;
-    let after = after.trim_start();
-    // the name: an identifier up to whitespace or `(`
-    let nend = after.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(after.len());
-    let name = after[..nend].trim_matches('"').to_string();
-    if name.is_empty() {
-        return None;
+    fn word<'a>(s: &'a str, w: &str) -> Option<&'a str> {
+        s.get(..w.len()).filter(|h| h.eq_ignore_ascii_case(w)).map(|_| s[w.len()..].trim_start())
     }
+    let after = word(sql.trim_start(), "CREATE")?;
+    // CREATE OR ALTER / RECREATE headers reach here too via the create_sql
+    let after = word(after, "FUNCTION")
+        .or_else(|| word(after, "OR").and_then(|r| word(r, "ALTER")).and_then(|r| word(r, "FUNCTION")))?;
+    let (name, nend) = scan_canon_ref(after, 0, 1, false)?;
     let rest = after[nend..].trim_start();
     let arity = if let Some(inner) = rest.strip_prefix('(') {
         // count top-level commas up to the matching close paren, IGNORING
@@ -37635,6 +37604,46 @@ fn proc_default_of(src: &str) -> Option<(Vec<u8>, String)> {
     Some((value_blr, src.to_string()))
 }
 
+/// The delimited identifiers of a text, unquoted: not what stands in a
+/// string or a comment.
+fn quoted_names(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut c = sql.chars().peekable();
+    while let Some(ch) = c.next() {
+        match ch {
+            '\'' => {
+                // (a doubled quote closes and opens again)
+                c.by_ref().find(|c| *c == '\'');
+            }
+            '-' if c.peek() == Some(&'-') => {
+                c.by_ref().find(|c| *c == '\n');
+            }
+            '/' if c.peek() == Some(&'*') => {
+                c.next();
+                let mut last = ' ';
+                for x in c.by_ref() {
+                    if last == '*' && x == '/' {
+                        break;
+                    }
+                    last = x;
+                }
+            }
+            '"' => {
+                let mut name = String::new();
+                while let Some(x) = c.next() {
+                    if x == '"' && c.next_if_eq(&'"').is_none() {
+                        break;
+                    }
+                    name.push(x);
+                }
+                out.push(name);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The (table or procedure, its columns or outputs) pairs a body may
 /// name: every identifier of the statement that resolves as a user
 /// relation or a procedure in the catalog.
@@ -37670,7 +37679,10 @@ fn dsql_catalog_for(
     let domain_table = db.meta_memo("dsql-domains", "", || {
         fire_crab_ods::ddl::domain_type_table(&db.bytes(), db.page_size)
     });
-    for word in masked.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) {
+    // (a quoted name is a word of its own, exact, whatever it is made of)
+    let quoted = quoted_names(sql);
+    let words = masked.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'));
+    for word in words.chain(quoted.iter().map(String::as_str)) {
         if word.is_empty() || !seen.insert(word) {
             continue;
         }
@@ -38049,6 +38061,7 @@ fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(P
     // so the sibling channel stays exact-arity (a recorded boundary). An
     // EXTERNAL call to the same defaulted member (select list, another
     // body, EXECUTE PROCEDURE) fills the default fine.
+    let plain_funcs = plain_function_arities(db);
     let member_names: Vec<(String, usize)> = segs
         .iter()
         .filter_map(|seg| {
@@ -38056,11 +38069,7 @@ fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(P
             if find_word(&su, "FUNCTION", 0) != Some(0) {
                 return None;
             }
-            let rest = seg["FUNCTION".len()..].trim_start();
-            let nend = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-                .unwrap_or(rest.len());
-            let name = rest[..nend].to_ascii_uppercase();
+            let (name, _) = scan_canon_ref(seg["FUNCTION".len()..].trim_start(), 0, 1, false)?;
             // the input arity: the top-level params in the FIRST paren
             // group of the SIGNATURE (before AS), 0 if none; a nested paren
             // in a type (NUMERIC(9,2)) is skipped by the depth count
@@ -38101,7 +38110,7 @@ fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(P
             // catalog of the tables and procedures the body names
             fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, sql));
             let c = with_client_text(after, || with_routine_default_cs(|| {
-                fire_crab_dsql::compile_procedure_full_in_package(&format!("CREATE {}", seg), &name, &member_names)
+                fire_crab_dsql::compile_procedure_full_in_package(&format!("CREATE {}", seg), &name, &member_names, &plain_funcs)
             }));
             fire_crab_dsql::set_catalog(Vec::new());
             let c = c?;
@@ -38116,7 +38125,7 @@ fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(P
         } else if find_word(&su, "FUNCTION", 0) == Some(0) {
             fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, sql));
             let c = with_client_text(after, || with_routine_default_cs(|| {
-                fire_crab_dsql::compile_function_full_in_package(&format!("CREATE {}", seg), &name, &member_names)
+                fire_crab_dsql::compile_function_full_in_package(&format!("CREATE {}", seg), &name, &member_names, &plain_funcs)
             }))?;
             if c.outs.len() != 1 {
                 return None;
@@ -140185,20 +140194,9 @@ fn package_member_source(body: &str, member: &str) -> Option<String> {
             }
             "PROCEDURE" | "FUNCTION" if depth == 1 && as_at.is_none() => {
                 // a header: the next identifier is the member's name
-                // (a quoted spelling is skipped above, so re-read it)
-                let rest = body[i..].trim_start();
-                let taken = rest.strip_prefix('"').map_or_else(
-                    || {
-                        let e = rest
-                            .find(|ch: char| {
-                                !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
-                            })
-                            .unwrap_or(rest.len());
-                        rest[..e].to_string()
-                    },
-                    |q| q[..q.find('"').unwrap_or(q.len())].to_string(),
-                );
-                in_member = taken.eq_ignore_ascii_case(member).then_some(depth as usize);
+                // (a quoted one is skipped by the walk itself)
+                let taken = scan_canon_ref(body[i..].trim_start(), 0, 1, false).is_some_and(|(n, _)| n == member);
+                in_member = taken.then_some(depth as usize);
             }
             "AS" if in_member.is_some() && depth == 1 && as_at.is_none() => {
                 as_at = Some(i);
@@ -140435,10 +140433,18 @@ fn stored_debug_map(db: &Database, name: &str, relation: &str, name_col: &str, r
         let pfmts = vec![(0u8, pdescs)];
         let mut found: Option<DebugMap> = None;
         for_each_catalog_record(db, rel_id, &pfmts, usize::MAX, |v| {
-            let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == name);
-            // (a plain procedure, as [fire_crab_exe::procedure_blr] reads)
-            let packaged = matches!(pkg_f.and_then(|i| v.get(i)), Some(Value::Text(t)) if !t.trim_end().is_empty());
-            if !hit || packaged || found.is_some() {
+            // (`PKG.P` is a package's member, as [fire_crab_exe::procedure_blr]
+            // reads it)
+            let (package, member) = match name.rsplit_once('.') {
+                Some((p, m)) => (Some(p.rsplit('.').next().unwrap_or(p)), m),
+                None => (None, name),
+            };
+            let hit = matches!(v.get(name_f), Some(Value::Text(t)) if t.trim_end() == member);
+            let of = match pkg_f.and_then(|i| v.get(i)) {
+                Some(Value::Text(t)) => Some(t.trim_end()).filter(|t| !t.is_empty()),
+                _ => None,
+            };
+            if !hit || of != package || found.is_some() {
                 return;
             }
             found = Some(match v.get(dbg_f) {
@@ -152980,6 +152986,12 @@ fn run_procedure(
     )
 }
 
+/// What EXECUTE PROCEDURE takes from a run that stopped at its first row:
+/// that row, or the outputs as a body that suspends nothing left them.
+fn called_values(first_only: bool, suspended: &[Vec<Value>], finals: Vec<Value>) -> Vec<Value> {
+    suspended.first().filter(|_| first_only).cloned().unwrap_or(finals)
+}
+
 /// [run_procedure] with the CONSUMER'S ROW LIMIT, when the caller knows
 /// one: the body stops once it has SUSPENDed that many rows, instead of
 /// running out and being sliced afterwards.
@@ -153005,6 +153017,19 @@ fn run_procedure_capped(
         Some(BodyCap { take: 1, keep: None }) => Some(true),
         Some(_) => None,
     };
+    if let (Some(first_only), true) = (first_only, body_quotes_names(&meta.source)) {
+        let ran = match try_procedure_blr(database, name, args, first_only) {
+            BlrProcOutcome::Outside => try_procedure_blr_writing(database, name, args, first_only),
+            ran => ran,
+        };
+        match ran {
+            BlrProcOutcome::Rows(suspended, finals) => return Ok((called_values(first_only, &suspended, finals), suspended)),
+            BlrProcOutcome::Runtime(status) => {
+                return Err(ProcErr { text: format!("procedure {} raised", name), status: Some(status), rows: Vec::new() })
+            }
+            BlrProcOutcome::Outside => {}
+        }
+    }
     match run_body_source(database, name, &meta, args, ctx, stop_after) {
         Err(e) if e.status.is_none() && e.rows.is_empty() => {
             let Some(first_only) = first_only else { return Err(e) };
@@ -153012,7 +153037,7 @@ fn run_procedure_capped(
                 return Err(e);
             }
             match try_procedure_blr_at(database, name, args, first_only, true) {
-                BlrProcOutcome::Rows(suspended, finals) => Ok((finals, suspended)),
+                BlrProcOutcome::Rows(suspended, finals) => Ok((called_values(first_only, &suspended, finals), suspended)),
                 BlrProcOutcome::Runtime(status) => Err(ProcErr {
                     text: format!("procedure {} raised", name),
                     status: Some(status),
@@ -153092,7 +153117,13 @@ fn run_execute_block(
 /// and the BLR executor has? `.. WHERE CURRENT OF <cursor>`: the record a
 /// cursor stands on, which the interpreter's rows do not name.
 fn block_needs_blr(source: &str) -> bool {
-    block_needs_blr_core(source) || block_locks(source)
+    block_needs_blr_core(source) || block_locks(source) || body_quotes_names(source)
+}
+
+/// Does this body spell a name in quotes? The interpreter reads its
+/// variables by bare words; the compiler reads both.
+fn body_quotes_names(source: &str) -> bool {
+    source.contains('"') && !quoted_names(source).is_empty()
 }
 
 /// `.. WITH LOCK` in a block: rows taken as each is fetched
@@ -154090,6 +154121,18 @@ fn run_body_source(
             "{}: a parameter or variable of an explicit collation is outside this server's PSQL surface",
             name
         )));
+    }
+    // A PACKAGE'S OWN MEMBER hides the plain function of its name, and this
+    // interpreter would call the plain one: the compiled body tells them
+    // apart ([try_procedure_blr]), its text does not
+    if let (Some((package, _)), Some(db)) = (name.rsplit_once('.'), database.as_ref()) {
+        let calls = call_text(&meta.source);
+        let hidden = user_function_sigs(db)
+            .keys()
+            .any(|n| sql_calls_name(&calls, n) && load_function(db, &format!("{}.{}", package, n)).is_some());
+        if hidden {
+            return Err(ProcErr::from(format!("{}: calls a member that shares a plain function's name", name)));
+        }
     }
     // omitted trailing arguments take their parameters' DEFAULTs
     let given = args.len();
