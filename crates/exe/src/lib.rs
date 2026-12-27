@@ -854,6 +854,18 @@ struct P<'a> {
 }
 
 impl<'a> P<'a> {
+    /// The version byte, and the header Firebird 6 may put after it
+    /// (`blr_flags`: tag, word length, bytes, ..., blr_end -
+    /// `BlrReader::parseHeader`): code restored from a backup older than
+    /// schemas carries one, and its names then have no schema.
+    fn version5(&mut self) -> Result<bool, String> {
+        if self.u8()? != blr::VERSION5 {
+            return Ok(false);
+        }
+        self.i += fire_crab_ods::blr::flags_len(self.b.get(self.i..).unwrap_or(&[]));
+        Ok(true)
+    }
+
     fn u8(&mut self) -> Result<u8, String> {
         let v = *self.b.get(self.i).ok_or("BLR ends early")?;
         self.i += 1;
@@ -4418,7 +4430,7 @@ thread_local! {
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
     let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
-    if p.u8()? != blr::VERSION5 {
+    if !p.version5()? {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
     p.expr()
@@ -4442,7 +4454,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
     let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
-    if p.u8()? != blr::VERSION5 {
+    if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
     if p.u8()? != blr::BEGIN {
@@ -4582,7 +4594,7 @@ impl Trigger {
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
     let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
-    if p.u8()? != blr::VERSION5 {
+    if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
     let mut declares = 0usize;
@@ -15597,7 +15609,7 @@ pub fn function_arg_defaults(
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
     let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
-    if p.u8()? != blr::VERSION5 {
+    if !p.version5()? {
         return Err("default value not blr_version5".into());
     }
     let e = p.expr()?;

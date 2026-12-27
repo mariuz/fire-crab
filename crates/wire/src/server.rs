@@ -19603,9 +19603,35 @@ fn computed_sources_uncached(
                 // a stored COMPUTED source from an ENGINE-BUILT file may
                 // carry comments; the expression parser does not know
                 // them (review-caught: '--' read as double negation)
-                out.insert(id, strip_sql_comments(&text));
+                out.insert(id, gdml_concat_as_sql(strip_sql_comments(&text)));
             }
         }
+    }
+    out
+}
+
+/// A source written in GDML, InterBase's language before SQL, joins texts
+/// with ONE bar (`first_name | ' ' | last_name`, compiled to the same
+/// blr_concatenate). SQL has no such operator, so a lone bar outside the
+/// quotes can be nothing else: it is read as `||`.
+fn gdml_concat_as_sql(src: String) -> String {
+    let b = src.as_bytes();
+    if !b.contains(&b'|') {
+        return src;
+    }
+    let mut out = String::with_capacity(src.len() + 8);
+    let (mut quote, mut prev) = (None, ' ');
+    let mut it = src.chars().peekable();
+    while let Some(c) = it.next() {
+        out.push(c);
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '|' && prev != '|' && it.peek() != Some(&'|') => out.push('|'),
+            None => {}
+        }
+        prev = c;
     }
     out
 }
@@ -19741,6 +19767,7 @@ struct SessionCtx<'a> {
 /// a shape this server cannot evaluate (a full expression) - the
 /// INSERT then refuses when the column is omitted.
 fn decode_default_blr(b: &[u8]) -> Option<DefaultVal> {
+    let b = &*fire_crab_ods::blr::without_flags(b);
     if b.first() != Some(&5) {
         return None; // not blr_version5
     }
@@ -19926,6 +19953,7 @@ fn default_clock_timestamp(p: u8) -> (i32, u32) {
 /// as UTF-8. A non-ASCII default of any other set has
 /// no known set (`None`) and its call refuses in [bind_proc_args].
 fn decode_param_default_blr(b: &[u8]) -> Option<(DefaultVal, SrcCs)> {
+    let b = &*fire_crab_ods::blr::without_flags(b);
     use fire_crab_ods::intl;
     let dv = decode_default_blr(b);
     let text2 = b.first() == Some(&5) && b.get(1) == Some(&21) && b.get(2) == Some(&15);
@@ -96705,7 +96733,10 @@ fn answer_prepare(
     // describe's own names are the same law.
     fn name_bytes(s: &str, att: AttCs) -> Vec<u8> {
         if fire_crab_ods::intl::byte_carrier(att.id) && !s.is_ascii() {
-            if let Some(b) = fire_crab_ods::intl::carrier_encode(s) {
+            // (a name read as what it is, from the catalog or by
+            // [quoted_names_decoded], is no such spelling: packed it is
+            // no UTF-8, which a name always is on the wire)
+            if let Some(b) = fire_crab_ods::intl::carrier_encode(s).filter(|b| std::str::from_utf8(b).is_ok()) {
                 return b;
             }
         }
@@ -181753,6 +181784,15 @@ mod tests {
             assert_eq!(at, wire.len(), "cut at {cut}");
             let want: Vec<Vec<u8>> = [&b"abc"[..], b"defgh", b"xy"].iter().map(|s| s.to_vec()).collect();
             assert_eq!(blobs, vec![(true, want), (true, vec![vec![]])], "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_gdml_bar_is_a_concatenation() {
+        let f = |s: &str| gdml_concat_as_sql(s.to_string());
+        assert_eq!(f("a | ' | ' | b"), "a || ' | ' || b");
+        for s in ["a || b", "(a||b)", "a + 1", "'|' || \"x|y\""] {
+            assert_eq!(f(s), s);
         }
     }
 

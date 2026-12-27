@@ -651,6 +651,31 @@ fn dtype_name(dtype: u8) -> &'static str {
     }
 }
 
+/// The length of the `blr_flags` header at the start of `b` (what follows
+/// the version byte), 0 where there is none or it does not end.
+pub fn flags_len(b: &[u8]) -> usize {
+    if b.first() != Some(&234) {
+        return 0;
+    }
+    let mut i = 1;
+    while let Some(tag) = b.get(i) {
+        if *tag == 255 {
+            return i + 1;
+        }
+        let Some(n) = b.get(i + 1..i + 3) else { return 0 };
+        i += 3 + usize::from(u16::from_le_bytes([n[0], n[1]]));
+    }
+    0
+}
+
+/// A stored BLR without its `blr_flags` header.
+pub fn without_flags(b: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    match flags_len(b.get(1..).unwrap_or(&[])) {
+        0 => b.into(),
+        n => [&b[..1], &b[1 + n..]].concat().into(),
+    }
+}
+
 /// Decode a BLR blob. Verifies the version, walks the verb tree
 /// byte-exactly, and requires the stream to end cleanly at
 /// blr_eoc/blr_end with everything consumed.
@@ -1316,6 +1341,16 @@ mod tests {
         let d = decode(&[5, 234, 1, 0, 0, 255, 45, 76]).unwrap();
         assert!(d.lines.iter().any(|l| l.contains("blr_null")));
         assert_eq!(d.lines.last().unwrap(), "blr_eoc");
+    }
+
+    #[test]
+    fn a_flags_header_is_taken_off() {
+        assert_eq!(&*without_flags(&[5, 234, 1, 0, 0, 255, 45, 76]), &[5, 45, 76]);
+        assert_eq!(&*without_flags(&[5, 234, 1, 2, 0, 9, 9, 255, 45, 76]), &[5, 45, 76]);
+        // none there, or one that is cut
+        for b in [&[5, 45, 76][..], &[], &[5], &[5, 234, 1, 9], &[5, 234, 1, 9, 0]] {
+            assert_eq!(&*without_flags(b), b);
+        }
     }
 
     /// A blr_double literal is numeric TEXT with a word length

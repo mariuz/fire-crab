@@ -10228,7 +10228,10 @@ fn index_itype(d: &Descriptor) -> Option<u16> {
         // ...but for the ICU collations, whose keys are ICU's here too.
         dtype::TEXT | dtype::VARYING if crate::intl::collation_id(d.sub_type) != 0 => {
             let itype = btw::IDX_OFFSET_INTL.checked_add(u16::try_from(d.sub_type).ok()?)?;
-            btw::intl_icu_ttype(itype)?;
+            // ...and PXW_INTL, whose key is built too ([btw::index_key])
+            if itype != btw::IDX_OFFSET_INTL + crate::coll::TTYPE_PXW_INTL {
+                btw::intl_icu_ttype(itype)?;
+            }
             itype
         }
         // the TEXT key type is the column's SET (DFW_assign_index_type,

@@ -157,11 +157,35 @@ set list on; select list(id) a from t where a = 30; select list(id) s from t whe
 E
 done; same "an index over rows older than an ALTER TABLE: the engine finds every row by it" "$W/fmt.eng" "$W/fmt.fc"
 clean "... and the engine validates the file" "$D/fc-restoreall-fmt-$PORT-fc.fdb"
+# --- a title outside ASCII, over an attachment with no character set ----------------
+for w in "eng:$REAL" "fc:$PORT"; do F="$D/fc-restoreall-ttl-$PORT-${w%:*}.fdb"; rm -f "$F"
+    echo "create database '127.0.0.1/${w#*:}:$F';" | sql -ch NONE
+    sql -ch NONE "127.0.0.1/${w#*:}:$F" > "$W/ttl.${w%:*}" <<'E'
+recreate table t("ÇÒL1" smallint default 3, "CÒL1" int default 4); insert into t default values; commit;
+set list on; select * from t; select 1 "é", 2 as "€" from rdb$database;
+E
+done; same "titles outside ASCII are sent as they are, over an attachment with no character set" "$W/ttl.eng" "$W/ttl.fc"
 # --- backups of older versions, where the upstream suite is checked out -------------
 OLD="${FC_OLD_BACKUPS:-$(dirname "$0")/../../firebird-qa/backups}"
 if [ -d "$OLD" ]; then for n in employee-ods11 employee-ods12 core1999_30 core2431 core4417-ods-11_2 mon-stat-gathering-2_5; do
-    [ -f "$OLD/$n.fbk" ] || continue; [ $n = core4417-ods-11_2 ] && continue
+    [ -f "$OLD/$n.fbk" ] || continue;
     cp "$OLD/$n.fbk" "$D/fc-restoreall-old-$PORT-src.fbk"; restore old "$n" <<< 'select count(*) from rdb$relations;'; done
+    # code compiled before schemas gets a header from the restore, which every
+    # reader of BLR has to take; a computed column may be GDML (`a | ' ' | b`)
+    old_same() { # <backup> <name> <queries on stdin>: each server its own restore
+        local w F; [ -f "$OLD/$1.fbk" ] || return; cat > "$W/oq"
+        for w in "eng:$REAL" "fc:$PORT"; do F="$D/fc-restoreall-oldq-$PORT-${w%:*}.fdb"; rm -f "$F"
+            "$GBAK" -c -user "$U" -password "$P" "$OLD/$1.fbk" "127.0.0.1/${w#*:}:$F" >/dev/null 2>&1
+            sql -ch utf8 "127.0.0.1/${w#*:}:$F" < "$W/oq" > "$W/oq.${w%:*}"; done
+        same "$2" "$W/oq.eng" "$W/oq.fc"; }
+    old_same gtcs_atlas "computed columns written in GDML, alone and beside a join" <<'E'
+set list on; select c.* from cities c order by city, state rows 5; select c.city, c.longitude, s.state_name from cities c join states s on s.state=c.state where c.latitude like '3%' order by c.city, c.state rows 9;
+select mayor_name from mayors order by 1 rows 5; select count(longitude), count(*) from cities; select count(*) from cities c left join states s on s.state=c.state;
+E
+    old_same join-transformations "a call that leaves out an argument whose default was compiled before schemas" <<'E'
+set list on; set term ^; execute block returns(r varchar(50)) as begin select result from sp_run('select 1,2,3,4,null,null from rdb$database', 'select 1,2,3,4,null,null from rdb$database', 0) into r; suspend; end^ set term ;^
+select count(*) from gtt_check;
+E
 else echo "SKIP the older backups: no $OLD"; fi
 
 ran=$((ran + 1))

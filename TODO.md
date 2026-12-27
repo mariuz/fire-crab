@@ -213,9 +213,11 @@ tests that met one:
       column named outside ASCII under a domain's CHECK refuses its INSERTs; a procedure with such
       parameters does not run; DDL over an attachment with no character set stores such names garbled
       (queries and DML are right since 0.5.79)
-- [ ] LEFT OF A RESTORE OVER THE NETWORK (4 of the upstream suite's 64 old backups refuse, 9 differ in
+- [ ] MAX / MIN OF A TEXT THAT IGNORES CASE, inside IIF or over a join, in a HAVING (`.. group by d.ari having
+      max(t.tc) = 'rio'`, TC of UNICODE_CI) refuses; over one table it is answered. The two `dbp_4391` tests
+- [ ] LEFT OF A RESTORE OVER THE NETWORK (3 of the upstream suite's 64 old backups refuse, 9 differ in
       dependency rows): an index over an expression with a subquery (core_1006, core_6440); indexes of the
-      narrow-character collations of WIN1252 and WIN1250 (PXW_INTL, WIN_PTBR: core_4417, core_6116); rows for
+      narrow-character collations but PXW_INTL (WIN_PTBR and the like: core_6116); rows for
       a collation named only in BLR (core_0883), and rows for computed columns that the engine leaves out
       by the order it scans the tables in (ours are extra)
 - [ ] The server keeps two copies of a restored file's pages for a while: 4 GB at the end of a 1.9 GB restore

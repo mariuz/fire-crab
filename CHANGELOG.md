@@ -222,10 +222,16 @@ in is as old as v0.1.0.
   (`-i`), WHERE and expression of an index. Backups with collations, roles
   with system privileges, packages, mappings, filters or publications were
   refused, and so was any with a CHAR of UTF8 shorter than its bytes. Of the
-  upstream suite's 64 old backups, 60 restore, 51 of them equal to the
-  engine's in every catalog row, 9 but for rows of RDB$DEPENDENCIES; 4 are
-  refused with an error (an index over EXISTS, WIN1252 and WIN1250-family
-  narrow collations).
+  upstream suite's 64 old backups, 61 restore, 52 of them equal to the
+  engine's in every catalog row, 9 but for rows of RDB$DEPENDENCIES; 3 are
+  refused with an error (an index over EXISTS, WIN1250-family narrow
+  collations).
+- **Code compiled before schemas runs after a restore.** It gets a header
+  from the restore, Firebird's own too, that some readers here did not
+  take: a call that left out an argument with a default was refused. A
+  computed column written in GDML (`first_name | ' ' | last_name`) is
+  evaluated; a join with its table was refused.
+- An index over `PXW_INTL`, the usual collation of WIN1252, can be made.
 - **A table whose index over a user collation was made by the engine takes
   INSERTs**; it refused them all since v0.5.76.
 - **A file cut short is an error**, the engine's own, at the attach or the
@@ -250,6 +256,10 @@ in is as old as v0.1.0.
   it is used. An image's page table is shared in blocks of 512, so a
   statement's copy of it, the comparison after it and the page index cost
   what changed and not what there is. Index builds sort once, in bulk.
+- Two tests of the upstream suite that passed do not now (`dbp_4391`, both).
+  They compare grouped texts of a database whose texts ignore case. The
+  restore lost that, and they were compared by bytes; now it is kept, and
+  MAX of such a column in a HAVING over a join is refused.
 - Gates: `serve-real-restoreall` (every kind of object, names outside ASCII,
   blobs of many lengths, older row formats, five old backups),
   `serve-real-indexlife`, `serve-real-shortfile`, `serve-real-bigmeta`.
