@@ -43209,19 +43209,10 @@ fn plan_alter_column_position(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
     ))
 }
 
-/// Strip a SQL identifier's optional double quotes. A quoted identifier
-/// keeps its case (and `""` is an escaped quote); an unquoted one is
-/// returned as written (the catalog stores it upper-cased, and generator
-/// lookup matches case-insensitively).
+/// The catalog's spelling of an object's name in a DDL statement
+/// ([canon_ident]: a quoted name as it stands, a bare one folded).
 fn unquote_ident(t: &str) -> Option<String> {
-    let t = t.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        Some(t[1..t.len() - 1].replace("\"\"", "\""))
-    } else if !t.is_empty() && !t.contains('"') {
-        Some(t.to_string())
-    } else {
-        None
-    }
+    canon_ident(t)
 }
 
 /// Parse `SET GENERATOR <name> TO <n>` - set a generator to an absolute

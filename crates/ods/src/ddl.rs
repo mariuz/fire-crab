@@ -49,6 +49,14 @@ use crate::pointer::relation_data_pages;
 use crate::sysfmt::{compute_format, compute_format_mixed, system_relation_formats};
 use crate::{u16_at, u32_at, Descriptor};
 
+/// A name as the catalog keeps it. The names this file is given are
+/// CANONICAL already: the parser folded one written without quotes and took
+/// a quoted one as it stands, so `"low"` and `LOW` are two objects and no
+/// comparison past the parser ignores case.
+fn catalog_name(name: &str) -> String {
+    name.trim_end().to_string()
+}
+
 /// Whether a type's `RDB$FIELD_SUB_TYPE` is written at all: the engine
 /// stores one (0 or the declared NUMERIC/DECIMAL code) only for the
 /// exact-int family and text; FLOAT/DOUBLE/DATE/TIME/TIMESTAMP/BOOLEAN
@@ -2177,8 +2185,8 @@ pub fn rename_domain(
     old: &str,
     new: &str,
 ) -> Result<(), String> {
-    let old = old.trim().trim_matches('"').to_ascii_uppercase();
-    let new = new.trim().trim_matches('"').to_ascii_uppercase();
+    let old = catalog_name(old);
+    let new = catalog_name(new);
     if old.starts_with("RDB$") || new.starts_with("RDB$") {
         return Err("system domains cannot be renamed".into());
     }
@@ -2474,7 +2482,7 @@ fn domain_user(file: &crate::Image, page_size: usize, name: &str) -> Option<(Str
 /// with the user's name; `NOT NULL` sets `RDB$NULL_FLAG` on the domain
 /// itself (a table column keeps its NOT NULL on `RDB$RELATION_FIELDS`).
 pub fn create_domain(file: &mut crate::Image, page_size: usize, col: &ColumnDef) -> Result<(), String> {
-    let name = col.name.trim().trim_matches('"').to_ascii_uppercase();
+    let name = catalog_name(&col.name);
     if name.is_empty() {
         return Err("a domain needs a name".into());
     }
@@ -2574,7 +2582,7 @@ pub fn declare_filter(
     entry: &str,
     module: &str,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.is_empty() {
         return Err("a filter needs a name".into());
     }
@@ -2641,7 +2649,7 @@ fn filters(file: &crate::Image, page_size: usize) -> (Vec<String>, Vec<(i16, i16
 
 /// `DROP FILTER <name>`: the row and its security class go.
 pub fn drop_filter(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let (names, _) = filters(file, page_size);
     if !names.iter().any(|n| n == &want) {
         return Err(format!("BLOB Filter {} not found", want));
@@ -2680,7 +2688,7 @@ pub fn drop_filter(file: &mut crate::Image, page_size: usize, name: &str) -> Res
 /// `DROP FUNCTION <name>`: the RDB$FUNCTIONS row, its argument rows and
 /// their auto-domains, its security class, privileges and dependencies go.
 pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let (class, found) = {
         let formats = system_relation_formats(file, page_size, "RDB$FUNCTIONS").ok_or("no RDB$FUNCTIONS format")?;
         let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
@@ -2770,7 +2778,7 @@ pub fn drop_function(file: &mut crate::Image, page_size: usize, name: &str) -> R
 }
 
 pub fn drop_domain(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if !domain_exists(file, page_size, &want) {
         return Err(format!("Domain {} not found", want));
     }
@@ -2846,7 +2854,7 @@ pub fn alter_domain_default(
     name: &str,
     default: Option<&ColumnDefault>,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.starts_with("RDB$") || want.starts_with("SQL$") {
         return Err("system domains are read-only".into());
     }
@@ -2896,7 +2904,7 @@ pub fn alter_domain_not_null(
     name: &str,
     not_null: bool,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.starts_with("RDB$") || want.starts_with("SQL$") {
         return Err("system domains are read-only".into());
     }
@@ -3002,7 +3010,7 @@ fn domain_facts_read(file: &crate::Image, page_size: usize) -> Option<std::colle
             _ => None,
         };
         let Value::Text(name) = crate::format::decode_field(image, &descs[name_f], name_f) else { return };
-        let e: &mut DomainFacts = out.entry(name.trim_end().to_ascii_uppercase()).or_default();
+        let e: &mut DomainFacts = out.entry(name.trim_end().to_string()).or_default();
         let [ft, len, scale, sub] = ty_f.map(|f| int(f).unwrap_or(0));
         e.ty = (ft as i16, len as u16, scale as i8, sub as i16);
         let [charset, collation, precision] = more_f.map(|f| f.and_then(int));
@@ -3016,7 +3024,7 @@ fn domain_facts_read(file: &crate::Image, page_size: usize) -> Option<std::colle
 /// A domain's current `(field_type, byte length, scale, sub_type)` off its
 /// `RDB$FIELDS` row.
 pub fn domain_type_info(file: &crate::Image, page_size: usize, name: &str) -> Option<(i16, u16, i8, i16)> {
-    domain_facts(file, page_size).get(&name.to_ascii_uppercase()).map(|d| d.ty)
+    domain_facts(file, page_size).get(name.trim_end()).map(|d| d.ty)
 }
 
 /// A user domain's full resolved type, for a column declared with it. The
@@ -3104,7 +3112,7 @@ pub fn database_charset_name(file: &crate::Image, page_size: usize) -> Option<St
 /// to gate a text-domain CHECK compile to the NONE charset the stored
 /// literal shape is pinned for.
 pub fn domain_charset_id(file: &crate::Image, page_size: usize, name: &str) -> Option<i64> {
-    domain_facts(file, page_size).get(&name.to_ascii_uppercase())?.charset
+    domain_facts(file, page_size).get(name.trim_end())?.charset
 }
 
 /// A domain's `RDB$COLLATION_ID` (None when SQL NULL) - where a
@@ -3112,7 +3120,7 @@ pub fn domain_charset_id(file: &crate::Image, page_size: usize, name: &str) -> O
 /// collation (the parameter row's own RDB$COLLATION_ID stays NULL,
 /// measured on 2182).
 pub fn domain_collation_id(file: &crate::Image, page_size: usize, name: &str) -> Option<i64> {
-    domain_facts(file, page_size).get(&name.to_ascii_uppercase())?.collation
+    domain_facts(file, page_size).get(name.trim_end())?.collation
 }
 
 fn resolve_domain_type(file: &crate::Image, page_size: usize, dname: &str) -> Option<DomainType> {
@@ -3241,7 +3249,7 @@ pub fn alter_domain_type(
     name: &str,
     new_col: &ColumnDef,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.starts_with("RDB$") || want.starts_with("SQL$") {
         return Err("system domains are read-only".into());
     }
@@ -3272,7 +3280,7 @@ pub fn alter_domain_type(
         if matches!(old.dtype, crate::format::dtype::TEXT | crate::format::dtype::VARYING) {
             old.sub_type = domain_charset_id(file, page_size, &want).unwrap_or(0) as i16;
         }
-        let precision = domain_facts(file, page_size).get(&want.to_ascii_uppercase()).and_then(|d| d.precision).unwrap_or(0);
+        let precision = domain_facts(file, page_size).get(&want).and_then(|d| d.precision).unwrap_or(0);
         if !column_type_change_extended(&old, new_col, (old_sub as i64, precision)) {
             return Ok(false);
         }
@@ -7379,7 +7387,7 @@ pub fn create_user_trigger(
 /// DML is checked) - so neither does this.
 /// A user trigger's row: (relation, trigger type, sequence, inactive).
 pub fn trigger_info(file: &crate::Image, page_size: usize, name: &str) -> Option<(String, i64, i64, i64)> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let rel = crate::resolve_relation(file, page_size, "RDB$TRIGGERS")?;
     let formats = system_relation_formats(file, page_size, "RDB$TRIGGERS")?;
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
@@ -7418,7 +7426,7 @@ pub fn alter_trigger_attrs(
     inactive: Option<bool>,
     sequence: Option<i64>,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if trigger_info(file, page_size, &want).is_none() {
         return Err(format!("Trigger {} not found", want));
     }
@@ -7463,7 +7471,7 @@ pub fn alter_sequence_increment(
 
 /// `DROP TRIGGER <name>`: the row and the trigger's dependency rows go.
 pub fn drop_trigger(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     // THE RELATION IS READ BEFORE THE ROW GOES, because its runtime
     // summary has to be rebuilt afterwards and the name is only in the
     // row. Dropping a trigger left its name in `RDB$RUNTIME` - CREATE
@@ -7921,7 +7929,7 @@ pub fn comment_on(
                 &[("RDB$DESCRIPTION", value)])?;
         }
         CommentTarget::Sequence(name) => {
-            let name = name.trim().trim_matches('"').to_ascii_uppercase();
+            let name = catalog_name(name);
             let (_, system, _) = find_generator(file, page_size, &name)
                 .ok_or_else(|| format!("generator {} not found", name))?;
             if system != 0 {
@@ -7937,7 +7945,7 @@ pub fn comment_on(
                 &[("RDB$DESCRIPTION", value)])?;
         }
         CommentTarget::Exception(name) => {
-            let name = name.trim().trim_matches('"').to_ascii_uppercase();
+            let name = catalog_name(name);
             if find_exception(file, page_size, &name).is_none() {
                 return Err(format!("Exception {} not found", name));
             }
@@ -7951,7 +7959,7 @@ pub fn comment_on(
                 &[("RDB$DESCRIPTION", value)])?;
         }
         CommentTarget::Role(name) => {
-            let name = name.trim().trim_matches('"').to_ascii_uppercase();
+            let name = catalog_name(name);
             if find_role(file, page_size, &name).is_none() {
                 return Err(format!("Role {} not found", name));
             }
@@ -7965,7 +7973,7 @@ pub fn comment_on(
                 &[("RDB$DESCRIPTION", value)])?;
         }
         CommentTarget::Domain(name) => {
-            let name = name.trim().trim_matches('"').to_ascii_uppercase();
+            let name = catalog_name(name);
             // a domain is a user RDB$FIELDS row; the built-in RDB$/SQL$
             // fields the engine synthesises are read-only
             if name.starts_with("RDB$") || name.starts_with("SQL$") {
@@ -8024,7 +8032,7 @@ pub fn comment_on(
             }
         }
         CommentTarget::Procedure(name) => {
-            let name = name.trim().trim_matches('"').to_ascii_uppercase();
+            let name = catalog_name(name);
             // the PLAIN procedure (RDB$PACKAGE_NAME NULL); a packaged member
             // is commented via COMMENT ON PROCEDURE PKG.P, not this path
             if procedure_id(file, page_size, &name).is_none() {
@@ -8041,7 +8049,7 @@ pub fn comment_on(
                 &[("RDB$DESCRIPTION", value)])?;
         }
         CommentTarget::Function(name) => {
-            let name = name.trim().trim_matches('"').to_ascii_uppercase();
+            let name = catalog_name(name);
             if function_id_plain(file, page_size, &name).is_none() {
                 return Err(format!("Function {} not found", name));
             }
@@ -12710,7 +12718,7 @@ pub fn create_sequence(
     start: Option<i64>,
     increment: Option<i64>,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.is_empty() {
         return Err("a sequence needs a name".into());
     }
@@ -12744,7 +12752,7 @@ pub fn set_sequence_value(
     name: &str,
     value: i64,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let (id, _, _) = find_generator(file, page_size, &want)
         .ok_or_else(|| format!("Sequence {} does not exist", want))?;
     gen::write(file, page_size, id, value)
@@ -15080,7 +15088,7 @@ pub fn grant_procedure(
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
-    let proc = proc.trim().trim_matches('"').to_ascii_uppercase();
+    let proc = catalog_name(proc);
     let (owner, class) = procedure_owner_class(file, page_size, &proc)
         .ok_or_else(|| format!("Procedure {} not found", proc))?;
     grant_object(
@@ -15103,7 +15111,7 @@ pub fn grant_package(
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
-    let package = package.trim().trim_matches('"').to_ascii_uppercase();
+    let package = catalog_name(package);
     let (owner, class) =
         package_owner_class(file, page_size, &package).ok_or_else(|| format!("Package {} not found", package))?;
     grant_object(
@@ -15122,7 +15130,7 @@ pub fn grant_function(
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
-    let func = func.trim().trim_matches('"').to_ascii_uppercase();
+    let func = catalog_name(func);
     let (owner, class) = function_owner_class(file, page_size, &func)
         .ok_or_else(|| format!("Function {} not found", func))?;
     grant_object(
@@ -15171,7 +15179,7 @@ pub fn grant_sequence(
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
-    let seq = seq.trim().trim_matches('"').to_ascii_uppercase();
+    let seq = catalog_name(seq);
     let (_, system, _) = find_generator(file, page_size, &seq)
         .ok_or_else(|| format!("Sequence {} not found", seq))?;
     if system != 0 {
@@ -15224,7 +15232,7 @@ pub fn grant_exception(
     grant_option: bool,
     revoke: bool,
 ) -> Result<(), String> {
-    let exc = exc.trim().trim_matches('"').to_ascii_uppercase();
+    let exc = catalog_name(exc);
     if find_exception(file, page_size, &exc).is_none() {
         return Err(format!("Exception {} not found", exc));
     }
@@ -15414,7 +15422,7 @@ pub fn grant_role(
     default: bool,
     revoke: bool,
 ) -> Result<(), String> {
-    let role = role.trim().trim_matches('"').to_ascii_uppercase();
+    let role = catalog_name(role);
     if find_role(file, page_size, &role).is_none() {
         return Err(format!("SQL role \"{}\" does not exist", role));
     }
@@ -15501,7 +15509,7 @@ fn generator_id_by_name(file: &crate::Image, page_size: usize, name: &str) -> Op
 /// next `CREATE SEQUENCE` takes a fresh id from the master generator
 /// rather than reusing the hole.
 pub fn drop_sequence(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let (_, system, class) = find_generator(file, page_size, &want)
         .ok_or_else(|| format!("generator {} is not defined", want))?;
     if system != 0 {
@@ -15587,7 +15595,7 @@ fn find_exception(
 /// recorded boundary).
 /// A procedure's RDB$PROCEDURE_ID, if it exists.
 pub fn procedure_id(file: &crate::Image, page_size: usize, name: &str) -> Option<i64> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let rel = crate::resolve_relation(file, page_size, "RDB$PROCEDURES")?;
     let formats = system_relation_formats(file, page_size, "RDB$PROCEDURES")?;
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
@@ -15615,7 +15623,7 @@ pub fn procedure_id(file: &crate::Image, page_size: usize, name: &str) -> Option
 /// plain procedure (whose id create_package_body would otherwise reuse,
 /// colliding on the RDB$PROCEDURE_ID unique index). Mirrors function_id.
 fn procedure_id_in_package(file: &crate::Image, page_size: usize, name: &str, package: &str) -> Option<i64> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let rel = crate::resolve_relation(file, page_size, "RDB$PROCEDURES")?;
     let formats = system_relation_formats(file, page_size, "RDB$PROCEDURES")?;
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
@@ -15634,7 +15642,7 @@ fn procedure_id_in_package(file: &crate::Image, page_size: usize, name: &str, pa
 }
 
 pub fn drop_procedure(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     // the row, and its parameter domains, gathered before anything is
     // deleted
     let formats = system_relation_formats(file, page_size, "RDB$PROCEDURES")
@@ -15875,7 +15883,7 @@ pub fn create_procedure_with_id(
     keep_id: Option<i64>,
     declaration: bool,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.is_empty() {
         return Err("a procedure needs a name".into());
     }
@@ -15901,7 +15909,7 @@ pub fn create_procedure_with_id(
         // way the engine namespaces them (a pre-schema ODS has no package
         // column, so the old name-only rule stands there).
         let pkg_f = cols.iter().find(|c| c.name == "RDB$PACKAGE_NAME").map(|c| c.field_id as usize);
-        let want_pkg = package.map(|(p, _)| p.trim().trim_matches('"').to_ascii_uppercase());
+        let want_pkg = package.map(|(p, _)| catalog_name(p));
         let mut dup = false;
         walk_rows(file, page_size, prel, descs, |v| {
             if !text_eq(v.get(name_f), &want) {
@@ -16133,7 +16141,7 @@ pub fn set_domain_validation(
     blr: &[u8],
     source: &str,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let rel = crate::resolve_relation(file, page_size, "RDB$FIELDS")
         .ok_or("no RDB$FIELDS relation")?;
     let blr_blob = dml::insert_blob(file, page_size, rel, &[blr.to_vec()], 2)?;
@@ -16158,7 +16166,7 @@ pub fn set_domain_validation(
 /// order (an out-of-surface second check must still get the engine
 /// vector, not a compile refusal).
 pub fn domain_validation_present(file: &crate::Image, page_size: usize, name: &str) -> bool {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let (Some(rel), Some(formats)) = (
         crate::resolve_relation(file, page_size, "RDB$FIELDS"),
         system_relation_formats(file, page_size, "RDB$FIELDS"),
@@ -16199,7 +16207,7 @@ pub fn alter_domain_check(
     name: &str,
     check: Option<(&[u8], &str)>,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.starts_with("RDB$") || want.starts_with("SQL$") {
         return Err("system domains are read-only".into());
     }
@@ -17133,7 +17141,7 @@ pub fn restore_carried_function(
     declaration: bool,
     keep_id: Option<i64>,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.is_empty() {
         return Err("a function needs a name".into());
     }
@@ -17157,7 +17165,7 @@ pub fn restore_carried_function(
         // plain function of the same name coexist (the engine namespaces
         // members by their package)
         let pkg_f = cols.iter().find(|c| c.name == "RDB$PACKAGE_NAME").map(|c| c.field_id as usize);
-        let want_pkg = package.map(|(p, _)| p.trim().trim_matches('"').to_ascii_uppercase());
+        let want_pkg = package.map(|(p, _)| catalog_name(p));
         let mut dup = false;
         walk_rows(file, page_size, frel, descs, |v| {
             if !text_eq(v.get(name_f), &want) {
@@ -17412,7 +17420,7 @@ fn create_package_with_ids(
     keep_id: Option<i64>,
     member_id: MemberIds<'_>,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.is_empty() {
         return Err("a package needs a name".into());
     }
@@ -17473,7 +17481,7 @@ pub enum PackageBodyMember {
 /// confused with a same-named packaged member. Used by ALTER FUNCTION to
 /// preserve the id across a drop-and-recreate.
 pub fn function_id_plain(file: &crate::Image, page_size: usize, name: &str) -> Option<i64> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let rel = crate::resolve_relation(file, page_size, "RDB$FUNCTIONS")?;
     let formats = system_relation_formats(file, page_size, "RDB$FUNCTIONS")?;
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
@@ -17493,7 +17501,7 @@ pub fn function_id_plain(file: &crate::Image, page_size: usize, name: &str) -> O
 }
 
 fn function_id(file: &crate::Image, page_size: usize, name: &str, package: &str) -> Option<i64> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let rel = crate::resolve_relation(file, page_size, "RDB$FUNCTIONS")?;
     let formats = system_relation_formats(file, page_size, "RDB$FUNCTIONS")?;
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
@@ -17595,8 +17603,8 @@ fn carried_member_defaults(
         return out;
     };
     let pkg_f = fid("RDB$PACKAGE_NAME");
-    let want_m = member.trim().trim_matches('"').to_ascii_uppercase();
-    let want_p = package.trim().trim_matches('"').to_ascii_uppercase();
+    let want_m = catalog_name(member);
+    let want_p = catalog_name(package);
     // collect (name, def-blob, src-blob) in the walk; read the blobs after,
     // the way domain_type does (no blob read inside the row closure)
     let mut hits: Vec<(String, (u16, u64), Option<(u16, u64)>)> = Vec::new();
@@ -17620,7 +17628,7 @@ fn carried_member_defaults(
             Some(Value::Blob(sr, sn)) => Some((*sr, *sn)),
             _ => None,
         };
-        hits.push((pn.trim_end().to_ascii_uppercase(), (*dr, *dn), src));
+        hits.push((pn.trim_end().to_string(), (*dr, *dn), src));
     });
     for (nm, (dr, dn), src) in hits {
         let Some(blr) = crate::format::read_blob_content(file, page_size, dr, dn) else { continue };
@@ -17644,7 +17652,7 @@ pub fn create_package_body(
     body_source: &str,
     members: &[PackageBodyMember],
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let prel = crate::resolve_relation(file, page_size, "RDB$PACKAGES").ok_or("no RDB$PACKAGES relation")?;
     {
         let fmts = system_relation_formats(file, page_size, "RDB$PACKAGES").ok_or("no format")?;
@@ -17702,7 +17710,7 @@ pub fn create_package_body(
                 let mut ins = ins.clone();
                 for p in ins.iter_mut() {
                     if p.default.is_none() {
-                        if let Some(d) = carried.get(&p.name.trim().trim_matches('"').to_ascii_uppercase()) {
+                        if let Some(d) = carried.get(&catalog_name(&p.name)) {
                             p.default = Some(d.clone());
                         }
                     }
@@ -17717,7 +17725,7 @@ pub fn create_package_body(
                 for a in args.iter_mut() {
                     if a.default.is_none() {
                         if let Some(nm) = &a.name {
-                            if let Some(d) = carried.get(&nm.trim().trim_matches('"').to_ascii_uppercase()) {
+                            if let Some(d) = carried.get(&catalog_name(nm)) {
                                 a.default = Some(d.clone());
                             }
                         }
@@ -17763,7 +17771,7 @@ fn package_members(file: &crate::Image, page_size: usize, package: &str) -> Vec<
 }
 
 pub fn package_exists(file: &crate::Image, page_size: usize, name: &str) -> bool {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")
         .is_ok_and(|f| find_row(file, page_size, "RDB$PACKAGES", |v| text_eq(v.get(f), &want)).is_some())
 }
@@ -17779,7 +17787,7 @@ pub fn alter_package(
     header_source: &str,
     members: &[PackageMember],
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let fid = |file: &crate::Image, c: &str| sys_fid(file, page_size, "RDB$PACKAGES", c);
     let name_f = fid(file, "RDB$PACKAGE_NAME")?;
     let row = find_row(file, page_size, "RDB$PACKAGES", |v| text_eq(v.get(name_f), &want))
@@ -17797,7 +17805,7 @@ pub fn alter_package(
     keeping_identity(file, page_size, &target, |file| {
         drop_package(file, page_size, name)?;
         create_package_with_ids(file, page_size, name, header_source, members, id, &|function, n| {
-            let n = n.trim().trim_matches('"').to_ascii_uppercase();
+            let n = catalog_name(n);
             old.iter().find(|(f, o, ..)| *f == function && *o == n).map(|(_, _, i, _)| *i)
         })
     })?;
@@ -17830,7 +17838,7 @@ fn restore_member_comments(
 
 /// `DROP PACKAGE BODY` - the header stays, its members without code.
 pub fn drop_package_body(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if !package_exists(file, page_size, &want) {
         return Err(format!("Package {} not found", want));
     }
@@ -17863,7 +17871,7 @@ pub fn drop_package_body(file: &mut crate::Image, page_size: usize, name: &str) 
 /// `DROP PACKAGE <name>` - the package row, every member procedure/function
 /// with this package tag, their parameters and auto-domains.
 pub fn drop_package(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let prel = crate::resolve_relation(file, page_size, "RDB$PACKAGES").ok_or("no RDB$PACKAGES relation")?;
     {
         let fmts = system_relation_formats(file, page_size, "RDB$PACKAGES").ok_or("no format")?;
@@ -17939,7 +17947,7 @@ pub fn restore_carried_package(
     header: &[u8],
     body: &[u8],
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.is_empty() {
         return Err("a package needs a name".into());
     }
@@ -18011,7 +18019,7 @@ pub fn create_exception(
     name: &str,
     message: &str,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.is_empty() {
         return Err("an exception needs a name".into());
     }
@@ -18054,7 +18062,7 @@ pub fn alter_exception(
     name: &str,
     message: &str,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if find_exception(file, page_size, &want).is_none() {
         return Err(format!("Exception {} not found", want));
     }
@@ -18081,7 +18089,7 @@ pub fn create_or_alter_exception(
     name: &str,
     message: &str,
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if find_exception(file, page_size, &want).is_some() {
         alter_exception(file, page_size, name, message)
     } else {
@@ -18095,7 +18103,7 @@ pub fn create_or_alter_exception(
 /// `SQL$<n>` class row is gone, no orphan). The number counter is not
 /// rewound - the next exception takes the following number.
 pub fn drop_exception(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let (_, system, class) = find_exception(file, page_size, &want)
         .ok_or_else(|| format!("Exception {} not found", want))?;
     if system != 0 {
@@ -18174,7 +18182,7 @@ pub fn create_role(
     name: &str,
     sys_privileges: &[u8],
 ) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     if want.is_empty() {
         return Err("a role needs a name".into());
     }
@@ -18204,7 +18212,7 @@ pub fn create_role(
 /// (an engine probe: after the drop the `SQL$<n>` class is gone, no
 /// orphan); a role owns no privileges of its own to remove.
 pub fn drop_role(file: &mut crate::Image, page_size: usize, name: &str) -> Result<(), String> {
-    let want = name.trim().trim_matches('"').to_ascii_uppercase();
+    let want = catalog_name(name);
     let (system, class) = find_role(file, page_size, &want)
         .ok_or_else(|| format!("Role {} not found", want))?;
     if system != 0 {
