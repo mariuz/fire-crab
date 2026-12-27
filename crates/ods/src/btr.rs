@@ -230,6 +230,111 @@ impl<'a> BtreePage<'a> {
         let node = read_node(bytes, off, self.level == 0)?;
         (node.prefix as usize == len).then_some((off, best_key))
     }
+
+    /// [BtreePage::jump_start] for [seek]: the node to start at and how many
+    /// bytes the node before it shares with the target. The jump keys are
+    /// compressed against each other as the nodes' are, so they are compared
+    /// without being rebuilt either.
+    fn jump_seek(&self, target: &[u8]) -> Option<(usize, usize)> {
+        use std::cmp::Ordering::*;
+        let bytes = self.page;
+        let first = self.first_node();
+        let mut at = BTR_NODES_OFFSET;
+        // the jump key before: its length, what it shares with the target,
+        // and on which side of it that leaves the key (Equal: a prefix of it)
+        let (mut len, mut shared, mut side) = (0usize, 0usize, Equal);
+        let mut best: Option<(usize, usize, usize)> = None;
+        for _ in 0..self.jump_count {
+            if at >= first {
+                break;
+            }
+            let j = read_jump_node(bytes, at)?;
+            let prefix = j.prefix as usize;
+            if prefix > len || (j.offset as usize) < first || (j.offset as usize) >= bytes.len() {
+                return None; // not a table this reader understands
+            }
+            len = prefix + j.length as usize;
+            // (one that keeps more than the shared bytes stays on its side)
+            if prefix <= shared {
+                let (own, want) = (&bytes[j.data_at..j.next_at], &target[prefix..]);
+                let same = own.iter().zip(want).take_while(|(a, b)| a == b).count();
+                shared = prefix + same;
+                side = match (own.get(same), want.get(same)) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    (Some(_), None) => Greater,
+                    (None, _) => Equal,
+                };
+            }
+            match side {
+                Less => best = Some((j.offset as usize, len, shared)),
+                Greater => break,
+                Equal => {} // a prefix of the target: no word on the node
+            }
+            at = j.next_at;
+        }
+        let (off, len, shared) = best?;
+        // the node must decompress from exactly these bytes
+        let node = read_node(bytes, off, self.level == 0)?;
+        (node.prefix as usize == len).then_some((off, shared))
+    }
+}
+
+/// Where [seek] stopped: the first node that is not below the target, how
+/// many of its bytes it shares with the target through its prefix, and - on
+/// a page above the leaves - the child of the last node below it.
+struct Sought {
+    at: usize,
+    prefix: usize,
+    child: Option<u32>,
+}
+
+/// The first node of an ASCENDING page whose key is not below `target`,
+/// found the way the engine's `find_node` walks a page: no key is rebuilt.
+///
+/// `shared` is what the node before had in common with the target, that
+/// node being below it. A node that keeps MORE than that of its
+/// predecessor's key differs from the target at the same byte in the same
+/// direction and is below it too; one that keeps LESS has moved past the
+/// target at a byte the two agreed in; only one that keeps exactly that
+/// much has bytes to compare.
+///
+/// Above the leaves the first node is the leftmost child's whatever its key
+/// is, so it is never the answer there.
+fn seek(page: &BtreePage, target: &[u8]) -> Option<Sought> {
+    let bytes = page.bytes();
+    let leaf = page.level == 0;
+    let (mut at, mut shared) = page.jump_seek(target).unwrap_or((page.first_node(), 0));
+    let mut child = None;
+    loop {
+        let node = read_node(bytes, at, leaf)?;
+        let prefix = node.prefix as usize;
+        if node.is_end_level || node.is_end_bucket {
+            return Some(Sought { at, prefix: 0, child });
+        }
+        if prefix <= shared {
+            let mut below = false;
+            if prefix == shared {
+                let (own, want) = (&bytes[node.data_at..node.next_at], &target[shared..]);
+                let same = own.iter().zip(want).take_while(|(a, b)| a == b).count();
+                below = match (own.get(same), want.get(same)) {
+                    (Some(a), Some(b)) => a < b,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if below {
+                    shared += same;
+                }
+            }
+            if !below {
+                if !leaf && child.is_none() {
+                    child = Some(node.page_number);
+                }
+                return Some(Sought { at, prefix, child });
+            }
+        }
+        child = Some(node.page_number);
+        at = node.next_at;
+    }
 }
 
 /// One decoded index node (btn.h readNode).
@@ -654,11 +759,13 @@ pub fn check_jump_table(bp: &BtreePage) -> Result<usize, String> {
 
 /// Port of `IndexNode::readNode` (btn.h:111): decode the node at
 /// `at`, returning None if the page ends mid-node.
+#[inline]
 pub fn read_node(page: &[u8], at: usize, leaf: bool) -> Option<IndexNode> {
     read_node_header(page, at, leaf).filter(|n| n.next_at <= page.len())
 }
 
 /// [read_node] before it asks whether the key bytes are on the page too.
+#[inline(always)]
 fn read_node_header(page: &[u8], at: usize, leaf: bool) -> Option<IndexNode> {
     let mut p = at;
     let first = *page.get(p)?;
@@ -765,10 +872,8 @@ pub fn find_index_root<'a>(
     // order, without walking the whole file once per lookup (a fifth of
     // a correlated EXISTS probed through an index)
     let _ = page_size;
-    crate::memo::pages_of_kind(file, crate::memo::KIND_ROOT)
-        .into_iter()
-        .filter_map(|n| file.page(n))
-        .find_map(|p| IndexRootPage::decode(p).filter(|irt| irt.relation == relation))
+    let page = file.page(crate::memo::root_of(file, relation)?)?;
+    IndexRootPage::decode(page).filter(|irt| irt.relation == relation)
 }
 
 /// Walk one index's leaf level in order, yielding `(key, recno)` with
@@ -946,17 +1051,20 @@ pub fn for_each_in_range(
     // child whose range can hold it. With no lower bound the descent is
     // down the leftmost spine, which is where `walk_index_leaves`
     // starts too.
-    // the jump table, where the bound allows it ([BtreePage::jump_start])
-    let start = |page: &BtreePage| -> (usize, Vec<u8>) {
-        match lo {
-            Some((lo_key, _)) if !descending => page.jump_start(lo_key).unwrap_or((page.first_node(), Vec::new())),
-            _ => (page.first_node(), Vec::new()),
-        }
-    };
+    // (an ascending index is searched for its lower bound by [seek])
+    let sought = |page: &BtreePage| lo.filter(|_| !descending).map(|(lo_key, _)| (seek(page, lo_key), lo_key));
     let mut page = get(root_no)?;
     while page.level > 0 {
+        if let Some((found, _)) = sought(&page) {
+            match found?.child {
+                Some(next) => page = get(next)?,
+                None if page.sibling != 0 => page = get(page.sibling)?,
+                None => return Some(()),
+            }
+            continue;
+        }
         let bytes = page.bytes();
-        let (mut at, mut node_key) = start(&page);
+        let (mut at, mut node_key) = (page.first_node(), Vec::new());
         let mut chosen: Option<u32> = None;
         loop {
             let node = read_node(bytes, at, false)?;
@@ -999,9 +1107,15 @@ pub fn for_each_in_range(
     }
 
     // Walk the leaf level, keeping what the bounds admit and stopping
-    // at the first key past the upper one - the first leaf from the jump
-    // table's start, its siblings from their first node.
-    let (mut first_at, mut leaf_key) = start(&page);
+    // at the first key past the upper one - the first leaf from the lower
+    // bound's place in it, its siblings from their first node.
+    let mut first_at = usize::MAX;
+    let mut leaf_key: Vec<u8> = Vec::new();
+    if let Some((found, lo_key)) = sought(&page) {
+        let found = found?;
+        first_at = found.at;
+        leaf_key.extend_from_slice(&lo_key[..found.prefix]);
+    }
     loop {
         let bytes = page.bytes();
         let mut at = std::mem::replace(&mut first_at, usize::MAX);
@@ -1243,6 +1357,72 @@ mod tests {
         let (head, len) = jump_node_header(300, 5, 0x1234);
         assert_eq!(&head[..len], &[0xAC, 0x02, 0x05, 0x34, 0x12]);
         assert_eq!(read_jump_header(&head), (300, 5, 0x1234));
+    }
+
+    /// [seek] against the whole-level walk, over a tree of several levels:
+    /// keys of any length (one a prefix of the next, long shared runs, many
+    /// duplicates), and bounds that are keys, near keys, empty or absent.
+    #[test]
+    fn a_search_finds_what_the_whole_walk_does() {
+        let page_size = 1024usize;
+        let rel = 128u16;
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        };
+        for interval in [0u16, 64] {
+            let mut file = vec![0u8; page_size * 400];
+            // page 1 the page inventory, its first five taken; page 3 the
+            // index root, page 4 the tree's
+            file[page_size] = PageType::PageInventory as u8;
+            file[page_size + 28..2 * page_size].fill(0xff);
+            file[page_size + 28] = 0xe0;
+            let root_at = 3 * page_size;
+            file[root_at] = PageType::IndexRoot as u8;
+            file[root_at + 16..root_at + 18].copy_from_slice(&rel.to_le_bytes());
+            file[root_at + 18..root_at + 20].copy_from_slice(&1u16.to_le_bytes());
+            let entry_at = root_at + 24;
+            file[entry_at + 8..entry_at + 12].copy_from_slice(&4u32.to_le_bytes());
+            file[entry_at + 20] = IRT_NORMAL;
+            let mut file = crate::Image::from_bytes(&file, page_size);
+            crate::btw::write_empty_root(&mut file, page_size, 4, rel, 0, interval).unwrap();
+            let mut any_key = |rnd: &mut dyn FnMut(usize) -> usize| -> Vec<u8> {
+                let mut k = [&b""[..], b"aaaa", b"aaaabbbbcccc", b"b"][rnd(4)].to_vec();
+                for _ in 0..rnd(4) {
+                    k.push([0u8, 1, b'a', b'b', 255][rnd(5)]);
+                }
+                k
+            };
+            let mut stored = 0;
+            for recno in 0..20000u64 {
+                let k = any_key(&mut rnd);
+                crate::btw::insert_index_entry(&mut file, page_size, rel, 0, &k, recno, false, false).unwrap();
+                stored += 1;
+            }
+            let all = walk_index_leaves(&file, page_size, rel, 0).unwrap();
+            assert_eq!(all.len(), stored);
+            let root = find_index_root(&file, page_size, rel).unwrap().entry(0).unwrap().root_page;
+            let level = BtreePage::decode(crate::page_at(&file, page_size, root).unwrap()).unwrap().level;
+            assert!(level >= 1, "{} levels over {} entries", level, stored);
+            assert!(all.windows(2).all(|w| w[0].0 <= w[1].0));
+            for _ in 0..600 {
+                let (a, b) = (any_key(&mut rnd), any_key(&mut rnd));
+                let (ai, bi) = (rnd(2) == 0, rnd(2) == 0);
+                let lo = (rnd(8) != 0).then_some((a.as_slice(), ai));
+                let hi = (rnd(8) != 0).then_some((b.as_slice(), bi));
+                let want: Vec<(Vec<u8>, u64)> = all
+                    .iter()
+                    .filter(|(k, _)| lo.is_none_or(|(l, i)| k.as_slice() > l || i && k == l))
+                    .filter(|(k, _)| hi.is_none_or(|(h, i)| k.as_slice() < h || i && k == h))
+                    .cloned()
+                    .collect();
+                let got = lookup_range(&file, page_size, rel, 0, lo, hi, false).unwrap();
+                assert_eq!(got, want, "{:?} .. {:?} of {} entries", lo, hi, stored);
+            }
+        }
     }
 
     /// The RANGE half, on the same writer-built tree: each bound is

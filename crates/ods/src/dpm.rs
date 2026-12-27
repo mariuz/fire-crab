@@ -108,9 +108,8 @@ fn put32(page: &mut [u8], at: usize, v: u32) {
 
 /// `get_pointer_page`: the relation's pointer page of one sequence.
 fn pointer_page_no(file: &Image, rel: u16, sequence: u32) -> Option<u32> {
-    crate::memo::pages_of_kind(file, crate::memo::KIND_POINTER)
-        .into_iter()
-        .find(|&n| file.page(n).is_some_and(|p| u16_at(p, 26) == rel && u32_at(p, 16) == sequence))
+    // (read here as well, so that what is computed from it depends on it)
+    crate::memo::pointer_of(file, rel, sequence).filter(|&n| file.page(n).is_some())
 }
 
 fn page<'a>(file: &'a Image, page_size: usize, n: u32) -> Result<&'a [u8], String> {

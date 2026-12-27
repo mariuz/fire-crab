@@ -159,6 +159,20 @@ struct KindIndex {
     sets: [Vec<u32>; NKINDS],
     /// changes whenever a set's membership does; never reused
     gens: [u64; NKINDS],
+    /// [owner_key] -> the first page of the set that has it, for index root
+    /// and for pointer pages; None where it has to be read again
+    owners: Owners,
+}
+
+type Owners = [Option<std::collections::HashMap<u64, u32>>; NKINDS];
+
+/// Whose page this is: an index root's relation, a pointer page's relation
+/// and its place among that relation's.
+fn owner_key(kind: usize, page: &[u8]) -> u64 {
+    match kind {
+        KIND_POINTER => (crate::u16_at(page, 26) as u64) << 32 | crate::u32_at(page, 16) as u64,
+        _ => crate::u16_at(page, 16) as u64,
+    }
 }
 
 pub(crate) const KIND_TIP: usize = 0;
@@ -175,7 +189,7 @@ const KIND_BYTE: [u8; NKINDS] = [
 
 thread_local! {
     static KINDS: RefCell<KindIndex> = const { RefCell::new(KindIndex {
-        stamp: 0, page_size: 0, held: None, held_private: None, sets: [Vec::new(), Vec::new(), Vec::new()], gens: [0, 0, 0],
+        stamp: 0, page_size: 0, held: None, held_private: None, sets: [Vec::new(), Vec::new(), Vec::new()], gens: [0, 0, 0], owners: [None, None, None],
     }) };
 }
 
@@ -197,6 +211,7 @@ fn sync_run(
     ps: usize,
     sets: &mut [Vec<u32>; NKINDS],
     changed: &mut [bool; NKINDS],
+    owners: &mut Owners,
 ) {
     let was = held.take().filter(|_| same_size);
     let none = PageTable::default();
@@ -211,7 +226,14 @@ fn sync_run(
     for n in now.differing(was.as_ref().unwrap_or(&none)) {
         let no = first + n;
         // (a page the image no longer has is of no kind)
-        let kind = now.get(n as usize).and_then(|p| kind_of(p, ps));
+        let page = now.get(n as usize);
+        let kind = page.and_then(|p| kind_of(p, ps));
+        if let (Some(k), Some(p)) = (kind, page) {
+            // (a page written to is mostly still the same one's)
+            if owners[k].as_ref().is_some_and(|of| of.get(&owner_key(k, p)) != Some(&no)) {
+                owners[k] = None;
+            }
+        }
         for k in 0..NKINDS {
             match (kind == Some(k), sets[k].binary_search(&no)) {
                 (true, Err(pos)) => {
@@ -236,12 +258,13 @@ fn sync_kinds(ix: &mut KindIndex, file: &Image) {
     let ps = file.page_size();
     let same_size = ix.page_size == ps;
     let mut changed = [false; NKINDS];
-    let KindIndex { held, held_private, sets, .. } = ix;
-    sync_run(held, file.page_table(), 0, same_size, ps, sets, &mut changed);
+    let KindIndex { held, held_private, sets, owners, .. } = ix;
+    sync_run(held, file.page_table(), 0, same_size, ps, sets, &mut changed, owners);
     let private: PageTable = file.private_arcs().iter().cloned().collect();
-    sync_run(held_private, &private, crate::PRIVATE_PAGE, same_size, ps, sets, &mut changed);
+    sync_run(held_private, &private, crate::PRIVATE_PAGE, same_size, ps, sets, &mut changed, owners);
     for k in 0..NKINDS {
         if changed[k] {
+            ix.owners[k] = None;
             ix.gens[k] = next_stamp();
         }
     }
@@ -272,6 +295,53 @@ pub(crate) fn pages_of_kind(file: &Image, kind: usize) -> Vec<u32> {
         let mut ix = ix.borrow_mut();
         sync_kinds(&mut ix, file);
         ix.sets[kind].clone()
+    })
+}
+
+/// The index root page of relation `rel`: the first of [KIND_ROOT] that says
+/// so. Every index lookup asks, twice or more; a walk of the set read one
+/// page for each relation of the database.
+pub(crate) fn root_of(file: &Image, rel: u16) -> Option<u32> {
+    owned_page(file, KIND_ROOT, rel as u64)
+}
+
+/// The pointer page of relation `rel` that is `sequence` among its own - asked
+/// for every record fetched by its number.
+pub(crate) fn pointer_of(file: &Image, rel: u16, sequence: u32) -> Option<u32> {
+    owned_page(file, KIND_POINTER, (rel as u64) << 32 | sequence as u64)
+}
+
+fn owned_page(file: &Image, kind: usize, key: u64) -> Option<u32> {
+    if DEPTH.with(|d| d.get()) > 0 {
+        RECS.with(|r| {
+            if let Some(top) = r.borrow_mut().last_mut() {
+                top.kinds[kind] = true;
+            }
+        });
+    }
+    KINDS.with(|ix| {
+        let mut ix = ix.borrow_mut();
+        sync_kinds(&mut ix, file);
+        let KindIndex { sets, owners, .. } = &mut *ix;
+        // (twice at most: a page that has changed hands since, as a page
+        // given back and taken by another relation, is found out here)
+        for _ in 0..2 {
+            let of = owners[kind].get_or_insert_with(|| {
+                let mut of = std::collections::HashMap::new();
+                for n in &sets[kind] {
+                    if let Some(p) = file.page_arc(*n) {
+                        of.entry(owner_key(kind, p)).or_insert(*n);
+                    }
+                }
+                of
+            });
+            let no = *of.get(&key)?;
+            if file.page_arc(no).is_some_and(|p| owner_key(kind, p) == key) {
+                return Some(no);
+            }
+            owners[kind] = None;
+        }
+        None
     })
 }
 

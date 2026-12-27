@@ -7049,8 +7049,20 @@ impl Writable {
     }
 }
 
+/// What an index retrieval asks of a relation's catalog, kept for the
+/// request ([Exec::table]).
+struct Table {
+    rel: u16,
+    formats: Vec<(u8, Vec<fire_crab_ods::Descriptor>)>,
+    descs: Vec<fire_crab_ods::Descriptor>,
+    /// column name -> field id
+    fids: std::collections::HashMap<String, usize>,
+}
+
 struct Exec<'a> {
     file: &'a fire_crab_ods::Image,
+    tables: std::collections::HashMap<String, Option<std::rc::Rc<Table>>>,
+    tips: Option<std::rc::Rc<TipChain<'a>>>,
     page_size: usize,
     /// the relations found to have pages ([Exec::has_pages])
     paged: std::collections::BTreeSet<u16>,
@@ -7451,6 +7463,8 @@ fn bind_and_execute_mode_inner(
         open_rses: Vec::new(),
         rse_texts: Default::default(),
         octet_fields: Default::default(),
+        tables: Default::default(),
+        tips: None,
         store_of_for: false,
         merge_write: false,
         merged: Vec::new(),
@@ -10004,6 +10018,37 @@ impl<'a> Exec<'a> {
         Err(format!("generator {} not found", name))
     }
 
+    /// What [Table] says of `name`, read once: a correlated subquery opens
+    /// the same relation for every outer row, and each opening copied its
+    /// columns and formats out of the catalog's memo.
+    fn table(&mut self, name: &str) -> Option<std::rc::Rc<Table>> {
+        if let Some(known) = self.tables.get(name) {
+            return known.clone();
+        }
+        let read = || {
+            let rel = resolve_relation(self.file, self.page_size, name)?;
+            let formats = relation_or_system_formats(self.file, self.page_size, rel, name);
+            let descs = formats.iter().max_by_key(|(n, _)| *n)?.1.clone();
+            let mut fids = std::collections::HashMap::new();
+            for c in relation_columns(self.file, self.page_size, name) {
+                fids.entry(c.name.trim_end().to_string()).or_insert(c.field_id as usize);
+            }
+            Some(std::rc::Rc::new(Table { rel, formats, descs, fids }))
+        };
+        let table = read();
+        self.tables.insert(name.to_string(), table.clone());
+        table
+    }
+
+    /// The transaction inventory of the image the request runs over.
+    fn tip_chain(&mut self) -> Result<std::rc::Rc<TipChain<'a>>, String> {
+        if self.tips.is_none() {
+            let read = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
+            self.tips = Some(std::rc::Rc::new(read));
+        }
+        Ok(self.tips.clone().expect("read above"))
+    }
+
     /// AN INDEXED EQUALITY: a conjunct `<column> = <literal or ?>` of the
     /// stream's own WHERE, over an exact-numeric column with a live,
     /// plain, single-segment index, retrieves through that index - the
@@ -10063,13 +10108,11 @@ impl<'a> Exec<'a> {
             }
         }
         let key_value = |e: &Expr| key_value(e, context, &bound);
-        let Some(rel) = resolve_relation(self.file, self.page_size, name) else { return Ok(None) };
-        let formats = relation_or_system_formats(self.file, self.page_size, rel, name);
-        let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return Ok(None) };
-        let descs = descs.clone();
-        let cols = relation_columns(self.file, self.page_size, name);
+        let Some(table) = self.table(name) else { return Ok(None) };
+        let Table { rel, formats, descs, fids } = &*table;
+        let rel = *rel;
         let Some(irt) = fire_crab_ods::btr::find_index_root(self.file, self.page_size, rel) else { return Ok(None) };
-        let tips = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
+        let tips = self.tip_chain()?;
         for c in &cs {
             let Bool::Cmp(op, x, y) = c else { continue };
             if *op != blr::EQL {
@@ -10080,7 +10123,7 @@ impl<'a> Exec<'a> {
                 (v, Expr::Field(cx, f)) if *cx == context && key_value(v) => (f, v),
                 _ => continue,
             };
-            let Some(fid) = cols.iter().find(|c| c.name.trim_end() == field.trim_end()).map(|c| c.field_id as usize) else { continue };
+            let Some(fid) = fids.get(field.trim_end()).copied() else { continue };
             let Some(d) = descs.get(fid) else { continue };
             if !matches!(d.dtype, fire_crab_ods::format::dtype::SHORT | fire_crab_ods::format::dtype::LONG | fire_crab_ods::format::dtype::INT64) {
                 continue;
@@ -10123,7 +10166,7 @@ impl<'a> Exec<'a> {
                 let Some(hits) = fire_crab_ods::btr::lookup_key(self.file, self.page_size, rel, e.id, &key, desc) else { continue };
                 self.keyed_contexts.insert(context);
                 let w = self.wanted(context, name);
-                return Ok(Some(self.fetch_by_recno(rel, &formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?));
+                return Ok(Some(self.fetch_by_recno(rel, formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?));
             }
         }
         // NO EQUALITY: a RANGE over one column - `<`, `<=`, `>`, `>=` (BETWEEN
@@ -10169,7 +10212,7 @@ impl<'a> Exec<'a> {
             if !matches!(op, blr::LSS | blr::LEQ | blr::GTR | blr::GEQ) {
                 continue;
             }
-            let Some(fid) = cols.iter().find(|c| c.name.trim_end() == field.trim_end()).map(|c| c.field_id as usize) else { continue };
+            let Some(fid) = fids.get(field.trim_end()).copied() else { continue };
             let Some(d) = descs.get(fid) else { continue };
             // a TEXT bound: the engine's own band, both ends the literal's
             // key and inclusive (the filter decides the equal keys). The
@@ -10280,7 +10323,7 @@ impl<'a> Exec<'a> {
                     continue;
                 };
                 let w = self.wanted(context, name);
-                return Ok(Some(self.fetch_by_recno(rel, &formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?));
+                return Ok(Some(self.fetch_by_recno(rel, formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?));
             }
         }
         Ok(None)
@@ -10298,7 +10341,7 @@ impl<'a> Exec<'a> {
     ) -> Result<Vec<RowHit>, String> {
         recnos.sort_unstable();
         recnos.dedup();
-        let tips = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
+        let tips = self.tip_chain()?;
         let file = self.file;
         let page_size = self.page_size;
         let newest_defaults = self.newest_defaults(rel);

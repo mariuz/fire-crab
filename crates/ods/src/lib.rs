@@ -507,10 +507,8 @@ impl Image {
     /// The number of a relation's index root page - what [Image::find_page]
     /// finds, without reading the file.
     pub(crate) fn root_page(&self, rel: u16) -> Option<usize> {
-        memo::pages_of_kind(self, memo::KIND_ROOT)
-            .into_iter()
-            .find(|n| self.page(*n).is_some_and(|p| u16_at(p, 16) == rel))
-            .map(|n| n as usize)
+        // (read here as well, so that what is computed from it depends on it)
+        memo::root_of(self, rel).filter(|n| self.page(*n).is_some()).map(|n| n as usize)
     }
 
     #[inline]
