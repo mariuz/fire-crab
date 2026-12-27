@@ -838,6 +838,7 @@ tests.functional.arno.optimizer.test_opt_selectivity_02::test_1
 tests.functional.arno.optimizer.test_opt_selectivity_03::test_1
 tests.functional.arno.optimizer.test_opt_single_index_selection_01::test_1
 tests.functional.arno.optimizer.test_opt_single_index_selection_02::test_1
+tests.functional.arno.optimizer.test_opt_single_index_selection_03::test_1
 tests.functional.arno.optimizer.test_opt_single_index_selection_04::test_1
 tests.functional.arno.optimizer.test_opt_single_index_selection_05::test_1
 tests.functional.arno.optimizer.test_opt_single_index_selection_07::test_1
@@ -1294,6 +1295,7 @@ tests.functional.tabloid.test_dbp_4391_combo_full_join_and_windowed_funcs2::test
 tests.functional.tabloid.test_dbp_4391_combo_full_join_and_windowed_funcs::test_1
 tests.functional.tabloid.test_dsqlrequests::test_1
 tests.functional.tabloid.test_eqc_141347::test_1
+tests.functional.tabloid.test_eqc_166663::test_1
 tests.functional.tabloid.test_eqc_344124::test_1
 tests.functional.tabloid.test_full_join_push_where_predicate::test_1
 tests.functional.tabloid.test_gtt_unexpectedly_becomes_empty::test_1
