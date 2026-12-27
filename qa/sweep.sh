@@ -19,6 +19,7 @@
 #                 `-x 30` keeps 496 gates and 4403 s, `-x 20` keeps 461
 #                 and 3524 s. It is NOT a sweep: it never rewrites the
 #                 timings and says so in its summary line.
+#     -w "NAMES"  with -x: these gates too, however slow
 #     PATTERN...  run only gates whose name contains one of these
 #
 # The log keeps the SERIAL format - `=== <gate>`, the gate's own lines,
@@ -65,11 +66,13 @@ LOG=/tmp/fc-sweep.log
 KNOWN=qa/sweep-times.txt
 PATS=()
 QUICK=
+WITH=
 while [ $# -gt 0 ]; do
     case "$1" in
         -j) JOBS="$2"; shift 2 ;;
         -o) LOG="$2"; shift 2 ;;
         -x) QUICK="$2"; shift 2 ;;
+        -w) WITH="$2"; shift 2 ;;
         *) PATS+=("$1"); shift ;;
     esac
 done
@@ -101,6 +104,7 @@ for f in qa/serve-real-*.sh; do
     if [ -n "$QUICK" ] && [ -f "$KNOWN" ]; then
         # a gate with no record is NEW: it runs
         t=$(awk -v g="$n" '$2 == g {print $1}' "$KNOWN" | head -1)
+        case " $WITH " in *" $n "*) t=0 ;; esac
         [ "${t:-0}" -le "$QUICK" ] || { left=$((${left:-0} + 1)); continue; }
     fi
     gates+=("$n")

@@ -4731,14 +4731,17 @@ fn relation_frame(js: &JoinStream) -> impl FnMut(RowHit) -> Vec<StreamFrame> {
     let context = js.context;
     let relation: std::sync::Arc<str> = std::sync::Arc::from(js.name.as_str());
     move |hit| {
-        vec![StreamFrame {
+        // (room for the row of the next side: [joined] in place)
+        let mut binding = Vec::with_capacity(2);
+        binding.push(StreamFrame {
             context,
             relation: Some(relation.clone()),
             row: std::sync::Arc::new(hit.row),
             recno: Some(hit.recno),
             txn: Some(hit.txn),
             slot_descs: None,
-        }]
+        });
+        binding
     }
 }
 
@@ -7195,7 +7198,7 @@ struct Exec<'a> {
     /// RDB$RELATION_FIELDS, which was walked on EVERY evaluation (a 20,000
     /// row scan with one comparison took 6 s on the route)
     #[allow(clippy::type_complexity)]
-    field_ids: std::collections::HashMap<String, std::collections::HashMap<String, (usize, Option<Result<std::rc::Rc<Expr>, String>>)>>,
+    field_ids: FieldIds,
     /// EXECUTE PROCEDURE mode: the first blr_stall ends the request
     halt_at_stall: bool,
     /// fields referenced anywhere in the current request scope, per
@@ -7229,7 +7232,7 @@ struct Exec<'a> {
 /// [Exec::build_any_probe].
 struct AnyProbe {
     outer_key: Expr,
-    table: std::collections::HashMap<HKey, Vec<usize>>,
+    table: KeyRows,
     /// the one kind ([hash_key]'s first character) every key is of
     kind: char,
     /// a row whose key is NULL was seen (it is in no bucket)
@@ -7522,7 +7525,7 @@ fn bind_and_execute_mode_inner(
         leaving: None,
         continuing: None,
         computed: std::collections::HashMap::new(),
-        field_ids: std::collections::HashMap::new(),
+        field_ids: Default::default(),
         invariant_rows: std::collections::HashMap::new(),
         any_probes: std::collections::HashMap::new(),
         any_seen: std::collections::HashMap::new(),
@@ -8700,12 +8703,11 @@ impl<'a> Exec<'a> {
                             let mut next = Vec::new();
                             match probe {
                                 Some((left_key, right_key)) if !acc_ctx.is_empty() => {
-                                    let mut table: std::collections::HashMap<HKey, Vec<usize>> = std::collections::HashMap::new();
+                                    let mut table = KeyRows::default();
                                     let mut hashable = true;
                                     for (i, sb) in side.iter().enumerate() {
-                                        let v = self.with_binding(sb, |ex| ex.eval(&right_key))?;
-                                        match probe_key(&v) {
-                                            Some(Some(k)) => table.entry(k).or_default().push(i),
+                                        match self.key_in(sb, &right_key)? {
+                                            Some(Some(k)) => table.push(k, i),
                                             Some(None) => {} // NULL: never equal
                                             None => { hashable = false; break }
                                         }
@@ -8716,25 +8718,37 @@ impl<'a> Exec<'a> {
                                     // turns into a failed run - so it falls back
                                     let kinds: std::collections::HashSet<char> =
                                         table.keys().map(|k| k.kind()).collect();
+                                    // every key first: past this no pair falls back
+                                    let mut keys = Vec::with_capacity(if hashable { acc.len() } else { 0 });
                                     if hashable {
                                         for b in &acc {
-                                            let v = self.with_binding(b, |ex| ex.eval(&left_key))?;
-                                            match probe_key(&v) {
+                                            match self.key_in(b, &left_key)? {
                                                 Some(Some(k)) if !kinds.is_empty() && !kinds.contains(&k.kind()) => {
                                                     hashable = false;
                                                     break;
                                                 }
-                                                Some(Some(k)) => {
-                                                    if let Some(ix) = table.get(&k) {
-                                                        for &i in ix {
-                                                            next.push(joined(b, &side[i]));
-                                                            join_budget(next.len())?;
-                                                        }
-                                                    }
+                                                Some(k) => keys.push(k),
+                                                None => {
+                                                    hashable = false;
+                                                    break;
                                                 }
-                                                Some(None) => {}
-                                                None => { hashable = false; break }
                                             }
+                                        }
+                                    }
+                                    if hashable {
+                                        for (mut b, k) in std::mem::take(&mut acc).into_iter().zip(keys) {
+                                            let Some(k) = k else { continue };
+                                            let mut rows = table.rows(&k);
+                                            let Some(mut i) = rows.next() else { continue };
+                                            // (the last pair takes the binding itself)
+                                            for j in rows {
+                                                next.push(joined(&b, &side[i]));
+                                                join_budget(next.len())?;
+                                                i = j;
+                                            }
+                                            b.extend_from_slice(&side[i]);
+                                            next.push(b);
+                                            join_budget(next.len())?;
                                         }
                                     }
                                     decided = hashable
@@ -8750,6 +8764,11 @@ impl<'a> Exec<'a> {
                                             }
                                         }
                                     }
+                                }
+                                // (the first side: its rows are the bindings)
+                                _ if acc.len() == 1 && acc[0].is_empty() => {
+                                    join_budget(side.len())?;
+                                    next = side;
                                 }
                                 _ => {
                                     for b in &acc {
@@ -8792,14 +8811,14 @@ impl<'a> Exec<'a> {
                         let mut out = Vec::new();
                         // the preserved side drives, the left side is hashed
                         let probe = self.outer_probe(on.as_ref(), &side_a, &side_b, true)?;
-                        let all: Vec<usize> = (0..side_a.len()).collect();
+                        let all = side_a.len();
                         for bb in &side_b {
                             let mut hit = false;
                             let cand = match &probe {
-                                Some(p) => self.probe_candidates(p, bb, &all)?,
-                                None => &all,
+                                Some(p) => self.probe_candidates(p, bb, all)?,
+                                None => Candidates::All(0..all),
                             };
-                            for &ai in cand {
+                            for ai in cand {
                                 let ba = &side_a[ai];
                                 let binding = joined(ba, bb);
                                 let keep = match on {
@@ -8834,14 +8853,14 @@ impl<'a> Exec<'a> {
                         // measured 2026-12-13). The whole ON still decides
                         // every candidate pair.
                         let probe = self.outer_probe(on.as_ref(), &side_a, &side_b, false)?;
-                        let all: Vec<usize> = (0..side_b.len()).collect();
+                        let all = side_b.len();
                         for ba in &side_a {
                             let mut hit = false;
                             let cand = match &probe {
-                                Some(p) => self.probe_candidates(p, ba, &all)?,
-                                None => &all,
+                                Some(p) => self.probe_candidates(p, ba, all)?,
+                                None => Candidates::All(0..all),
                             };
-                            for &bi in cand {
+                            for bi in cand {
                                 let bb = &side_b[bi];
                                 let binding = joined(ba, bb);
                                 let keep = match on {
@@ -11954,8 +11973,8 @@ impl<'a> Exec<'a> {
         match probe_key(&v) {
             Some(None) => Ok(Some(false)), // NULL equals nothing
             Some(Some(k)) if k.kind() == probe.kind => {
-                if let Some(ix) = probe.table.get(&k) {
-                    for &i in ix {
+                {
+                    for i in probe.table.rows(&k) {
                         if self.with_binding(&rows[i], |ex| ex.bool_eval(filter))? == Some(true) {
                             return Ok(Some(true));
                         }
@@ -11987,11 +12006,10 @@ impl<'a> Exec<'a> {
         let Some((a_key, b_key)) = equi_key(on, &a_ctx, &b_ctx) else { return Ok(None) };
         let (drive_key, hash_key_expr, hashed) =
             if drive_right { (b_key, a_key, side_a) } else { (a_key, b_key, side_b) };
-        let mut table: std::collections::HashMap<HKey, Vec<usize>> = std::collections::HashMap::new();
+        let mut table = KeyRows::default();
         for (i, sb) in hashed.iter().enumerate() {
-            let v = self.with_binding(sb, |ex| ex.eval(&hash_key_expr))?;
-            match probe_key(&v) {
-                Some(Some(k)) => table.entry(k).or_default().push(i),
+            match self.key_in(sb, &hash_key_expr)? {
+                Some(Some(k)) => table.push(k, i),
                 Some(None) => {} // NULL: never equal
                 None => return Ok(None),
             }
@@ -12011,16 +12029,15 @@ impl<'a> Exec<'a> {
         &mut self,
         p: &'p OuterProbe,
         driver: &[StreamFrame],
-        all: &'p [usize],
-    ) -> Result<&'p [usize], String> {
-        let v = self.with_binding(driver, |ex| ex.eval(&p.drive_key))?;
-        Ok(match probe_key(&v) {
-            Some(None) => &[],
+        all: usize,
+    ) -> Result<Candidates<'p>, String> {
+        Ok(match self.key_in(driver, &p.drive_key)? {
+            Some(None) => Candidates::All(0..0),
             Some(Some(k)) => match p.kind {
-                Some(c) if k.kind() != c => all,
-                _ => p.table.get(&k).map(|v| v.as_slice()).unwrap_or(&[]),
+                Some(c) if k.kind() != c => Candidates::All(0..all),
+                _ => Candidates::Bucket(p.table.rows(&k)),
             },
-            None => all,
+            None => Candidates::All(0..all),
         })
     }
 
@@ -12040,18 +12057,17 @@ impl<'a> Exec<'a> {
             return Ok(None); // a context number bound on both sides
         }
         let Some((outer_key, inner_key)) = equi_key(c, &outer, &inner) else { return Ok(None) };
-        let mut table: std::collections::HashMap<HKey, Vec<usize>> = std::collections::HashMap::new();
+        let mut table = KeyRows::default();
         let mut kind: Option<char> = None;
         let mut nulls = false;
         for (i, row) in rows.iter().enumerate() {
-            let v = self.with_binding(row, |ex| ex.eval(&inner_key))?;
-            match probe_key(&v) {
+            match self.key_in(row, &inner_key)? {
                 Some(Some(k)) => {
                     let ch = k.kind();
                     if *kind.get_or_insert(ch) != ch {
                         return Ok(None);
                     }
-                    table.entry(k).or_default().push(i);
+                    table.push(k, i);
                 }
                 Some(None) => nulls = true, // NULL: equal to nothing
                 None => return Ok(None),
@@ -12059,6 +12075,20 @@ impl<'a> Exec<'a> {
         }
         let Some(kind) = kind else { return Ok(None) };
         Ok(Some(AnyProbe { outer_key, table, kind, nulls }))
+    }
+
+    /// [probe_key] of an expression over one binding. A plain column is
+    /// read where it is: no frame pushed, no value copied.
+    fn key_in(&mut self, binding: &[StreamFrame], key: &Expr) -> Result<Option<Option<HKey>>, String> {
+        if let Expr::Field(ctx, name) = key {
+            if let Some(StreamFrame { relation: Some(rel), row, .. }) = binding.iter().rev().find(|f| f.context == *ctx) {
+                if let (fid, None) = self.field_entry(rel, name)? {
+                    return Ok(probe_key(row.get(fid).unwrap_or(&Value::Null)));
+                }
+            }
+        }
+        let v = self.with_binding(binding, |ex| ex.eval(key))?;
+        Ok(probe_key(&v))
     }
 
     /// Run an evaluation with a binding's frames pushed.
@@ -14008,8 +14038,8 @@ impl<'a> Exec<'a> {
                             // unknown, and the fold answers false
                             Some(None) => return Ok(Some(false)),
                             Some(Some(k)) if Some(k.kind()) == Some(probe.kind) => {
-                                if let (Some(ix), Some(c)) = (probe.table.get(&k), comparison) {
-                                    for &i in ix {
+                                if let Some(c) = comparison {
+                                    for i in probe.table.rows(&k) {
                                         if self.with_binding(&rows[i], |ex| ex.bool_eval(c))? == Some(true) {
                                             return Ok(Some(true));
                                         }
@@ -14046,7 +14076,7 @@ impl<'a> Exec<'a> {
                                             return Ok(Some(false));
                                         }
                                         let twin = Bool::Cmp(blr::EQL, a.clone(), b.clone());
-                                        for &i in probe.table.get(&k).into_iter().flatten() {
+                                        for i in probe.table.rows(&k) {
                                             if self.with_binding(&rows[i], |ex| ex.bool_eval(&twin))? == Some(true) {
                                                 return Ok(Some(false));
                                             }
@@ -14396,7 +14426,7 @@ fn expr_contexts(e: &Expr, out: &mut Vec<u8>) -> Option<()> {
 /// An outer join step's probe: see [Exec::outer_probe].
 struct OuterProbe {
     drive_key: Expr,
-    table: std::collections::HashMap<HKey, Vec<usize>>,
+    table: KeyRows,
     kind: Option<char>,
 }
 
@@ -14482,6 +14512,126 @@ enum HKey {
     Stamp(i32, u32),
     TimeTz(u32),
     StampTz(i32, u32),
+}
+
+/// relation -> field name -> its id and, of a computed one, its expression
+/// ([Exec::field_entry]).
+type FieldIds = QuickMap<String, QuickMap<String, (usize, Option<Result<std::rc::Rc<Expr>, String>>)>>;
+type QuickMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<KeyHasher>>;
+
+/// A side's rows by their join key, in row order under each: one map entry
+/// and one link per row, where a list per key was an allocation per row.
+#[derive(Default)]
+struct KeyRows {
+    /// key -> its first and last row
+    ends: std::collections::HashMap<HKey, (u32, u32), std::hash::BuildHasherDefault<KeyHasher>>,
+    /// row -> the next one of the same key ([KeyRows::END]: none)
+    next: Vec<u32>,
+}
+
+impl KeyRows {
+    const END: u32 = u32::MAX;
+
+    /// `row`s come in ascending order.
+    fn push(&mut self, key: HKey, row: usize) {
+        let row = row as u32;
+        self.next.resize(row as usize + 1, Self::END);
+        match self.ends.entry(key) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((row, row));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let last = std::mem::replace(&mut e.get_mut().1, row);
+                self.next[last as usize] = row;
+            }
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &HKey> {
+        self.ends.keys()
+    }
+
+    fn rows(&self, key: &HKey) -> KeyRowsOf<'_> {
+        KeyRowsOf { next: &self.next, at: self.ends.get(key).map_or(Self::END, |e| e.0) }
+    }
+}
+
+/// The rows of one key, in row order.
+struct KeyRowsOf<'a> {
+    next: &'a [u32],
+    at: u32,
+}
+
+impl Iterator for KeyRowsOf<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        if self.at == KeyRows::END {
+            return None;
+        }
+        let row = self.at as usize;
+        self.at = self.next[row];
+        Some(row)
+    }
+}
+
+/// The hashed side's rows one driving binding is judged against.
+enum Candidates<'a> {
+    Bucket(KeyRowsOf<'a>),
+    All(std::ops::Range<usize>),
+}
+
+impl Iterator for Candidates<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Candidates::Bucket(b) => b.next(),
+            Candidates::All(r) => r.next(),
+        }
+    }
+}
+
+/// A multiply-and-rotate hash for the keys of one query's own rows: they
+/// are nearly always numbers, and SipHash cost more than the probe.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl KeyHasher {
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        // (the map takes its bucket from the low bits)
+        self.0 ^ (self.0 >> 32)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut w = [0; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.mix(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.mix(v as u64);
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.mix(v as u64);
+    }
+    fn write_i32(&mut self, v: i32) {
+        self.mix(v as u32 as u64);
+    }
+    fn write_i8(&mut self, v: i8) {
+        self.mix(v as u8 as u64);
+    }
+    fn write_isize(&mut self, v: isize) {
+        self.mix(v as u64);
+    }
+    fn write_i128(&mut self, v: i128) {
+        self.mix(v as u64);
+        self.mix((v >> 64) as u64);
+    }
 }
 
 impl HKey {

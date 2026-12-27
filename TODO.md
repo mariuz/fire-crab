@@ -211,20 +211,29 @@ tests that met one:
       `ALTER DOMAIN "a" TO "b"` succeeds where the engine reports a lock conflict in the same session
 - [ ] NAMES OUTSIDE ASCII: a column so named under a domain's CHECK refuses its INSERTs; a procedure with such
       parameters does not run; DDL over an attachment with no character set stores such names garbled
-- [ ] `ALTER TABLE .. ADD CHECK` takes fewer conditions than CREATE TABLE's: none over a quoted column (`"b" <> 'q'`),
-      nor two constraints in one statement; it should compile by the same route
+- [x] `ALTER TABLE .. ADD CHECK` BY CREATE TABLE'S ROUTE (2026-12-27, `qa/serve-real-altercheck.sh`): every condition,
+      several in a statement, a new column's own CHECK / REFERENCES / UNIQUE. Left, refused: a CHECK over a computed
+      column, one comparing an integer column with a text that is no number, a bare BOOLEAN column, `ADD .. PRIMARY KEY`
+      on the column; an unknown function in a CHECK refuses without the engine's -804; a NOT NULL that fails over rows
+      already there spends no names here
+- [x] `ALTER TABLE .. DROP <column>` takes the column's own constraints, identity generator and grants with it.
+      DELIBERATE DIFFERENCE: on the engine (LI-T6.0.0.2182) a DROP of a column with a CHECK of its own removes EVERY
+      CHECK of the table, silently (`beforeDeleteRelationField` in SystemTriggers.epp joins RDB$RELATION_CONSTRAINTS and
+      RDB$CHECK_CONSTRAINTS without the constraint's name); here the others stay. Worth a report upstream
 - [ ] A dropped index whose slot is still in use leaves its `RDB$TEMP_DEPEND_<rel>_<n>` row in RDB$INDICES until later
 - [ ] CREATE INDEX over rows that its own attachment has not committed waits for the lock time-out; the engine
       refuses at once (`lock conflict on no wait transaction`)
-- [ ] RDB$DEPENDENCIES has no rows for the character sets a routine or trigger names (type 17)
+- [x] RDB$DEPENDENCIES type 17 for literals of CHECKs, computed columns, indices and views (2026-12-27): their BLR
+      carries the attachment's character set. Left: an introduced literal (`_ascii 'abc'`) of a procedure
 - [x] MAX / MIN OF A TEXT THAT IGNORES CASE over joins and in HAVING (2026-12-27, `qa/serve-real-collagg.sh`).
       Left, refused: `MAX(CAST(c AS VARCHAR(n)))` with a HAVING and no GROUP BY; GROUP BY the collated
       column itself over a join with a HAVING on it
 - [ ] A packaged procedure that does EXECUTE PROCEDURE of a sibling and also calls a function a plain one shares
       its name with refuses
 - [x] A JOIN BY KEY of 2000 x 20000 rows reads the large side through its index (2026-12-27, `qa/serve-real-keyedjoin.sh`)
-- [ ] A JOIN OF TWO LARGE SIDES (20000 x 20000 by key): 58 ms, the engine 24. The hash keeps a `Vec` for every key
-      and every pair is its own `Vec<StreamFrame>`; text and compound keys still scan
+- [ ] A JOIN OF TWO LARGE SIDES (20000 x 20000 by key): 40 ms from 53 (2026-12-27), the engine 26. The hash is one
+      map entry and one link per row now. Left: a row is an `Arc<Vec<Value>>` of its own and a binding a `Vec` of frames
+      (malloc and free are a fifth); text and compound keys have no index path
 - [ ] LEFT OF A RESTORE OVER THE NETWORK (3 of the upstream suite's 64 old backups refuse, 9 differ in
       dependency rows): an index over an expression with a subquery (core_1006, core_6440); indexes of the
       narrow-character collations but PXW_INTL (WIN_PTBR and the like: core_6116); rows for
@@ -631,16 +640,13 @@ What it takes to make it a workflow, in the order to do it:
       `sudo -n rm` fallbacks in other gates are harmless (a plain `rm` follows).
 - [ ] The engine's `pthread_mutex_trylock failed. Error code 22` under parallel sweeps (2026-10-02 .. 10-04) did
       not recur in the two `-j 8` sweeps of 2026-12-12; `qa/sweep.sh` still probes the engine before and after.
-- [ ] **PRETESTS: find bugs before the full sweep** (asked for 2026-12-27). A quick stage that runs before
-      `qa/sweep.sh` and the upstream suite, kept only if measured to be faster and to catch what they catch:
-      - [ ] embedded-mode tests: the same SQL cells run in-process (no port, no login, no `isql` start per
-            cell), on the engine side through its embedded library with a private `FIREBIRD_LOCK`; time one
-            gate both ways first, to see whether embedded really is faster
-      - [ ] tests for single parts (ods, dsql, exe, opt, burp, wire's plan and message code) over small
-            fixture files, run as a pretest with `cargo test`
-      - [ ] a pretest list picked from the changed files, and the restore checks (the 64 old backups, a
-            database with every kind of object) in it: they found most of 0.5.79's bugs in minutes
-      - [ ] record its time and what it caught beside the sweep's, to decide what stays in it
+- [ ] **PRETESTS: find bugs before the full sweep** (asked for 2026-12-27). `qa/pretest.sh` since then: the unit
+      tests of the changed crates, every gate of at most 5 s, the gates the change touches or names, `restoreall`.
+      - [x] embedded mode, measured: NOT faster. One `isql` with one query: 111 ms embedded, 123 through the engine's
+            port, 122 through ours. The session is the cost, so judge many cells in one
+      - [ ] tests for single parts (opt, burp, wire's plan and message code) over small fixture files, with `cargo test`
+      - [ ] the 64 old backups in it: they need the upstream checkout's files, `restoreall` has only its own
+      - [ ] keep a record of what it caught beside the sweep's, to decide what stays in it
 - [ ] **SPEED OF THE TESTS** (2026-12-26): the sweep's gates add up to 14,364 s (`qa/sweep-times.txt`),
       so at `-j 8` no sweep beats ~30 min; the 52 gates over 60 s hold 45% of it. A battery that
       starts `isql` per cell pays an attachment each: `battery-dsql-proc-blr` 787 s to 31 s and
