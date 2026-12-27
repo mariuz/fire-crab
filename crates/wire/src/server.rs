@@ -155370,7 +155370,14 @@ fn agg_expr_src(e: Expr, descs: &[Descriptor]) -> Option<AggSrc> {
                 {
                     Some(AggSrc::Expr(Expr::Collate(Box::new(bare.clone()), tt)))
                 }
-                _ => Some(AggSrc::Expr(other)),
+                // ...AND ONE THAT HAS ITS COLLATION FROM A COLUMN IT READS
+                // (`MAX(IIF(ID < 3, CI, NULL))`), or is that column reached
+                // through a join: the same fold under the same key
+                _ => match (value_icu_coll(bare, descs), bare) {
+                    (Ok(Some(tt)), Expr::Col(fid)) => Some(AggSrc::CollField(*fid, tt)),
+                    (Ok(Some(tt)), _) => Some(AggSrc::Expr(Expr::Collate(Box::new(bare.clone()), tt))),
+                    _ => Some(AggSrc::Expr(other)),
+                },
             }
         }
     }
@@ -155429,7 +155436,9 @@ fn agg_needs_unkeyable_coll(gitems: &[GItem], descs: &[Descriptor]) -> bool {
                 // `COUNT(DISTINCT LPAD(...))` 4 on the engine, and the
                 // plain fold answered 'AB' and 7 (measured)
                 AggSrc::Expr(e) => {
-                    expr_reads_field(e, &|fid| descs.get(fid).is_some_and(collated))
+                    // (a number or a date made from such a text carries none:
+                    // `MAX(CHAR_LENGTH(CI))`)
+                    expr_reads_field(e, &|fid| descs.get(fid).is_some_and(collated)) && !expr_is_nontext(e, descs)
                         || explicit_collate_of(e, descs)
                             .is_some_and(|tt| fire_crab_ods::intl::collation_id(tt as i16) != 0)
                 }
@@ -160233,7 +160242,7 @@ fn resolve_having(
                         (Some(_), _) => {
                             gitems.push(GItem::Agg(
                                 *func,
-                                stat_dec_src(*func, AggSrc::Expr(src_expr.clone()?), decimal),
+                                stat_dec_src(*func, agg_expr_src(src_expr.clone()?, descs)?, decimal),
                                 distinct,
                             ));
                             slot_descs.push(agg_result_desc(*func, target, columns, descs));
