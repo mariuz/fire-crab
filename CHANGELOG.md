@@ -89,7 +89,8 @@ v0.5.75 (2026-12-26) deferred packets and faster tests,
 v0.5.76 (2026-12-27) a database's own collations,
 v0.5.77 (2026-12-27) more of a WHERE by index, faster index inserts,
 v0.5.78 (2026-12-27) stored functions and conditions anywhere in a routine, faster DDL,
-v0.5.79 (2026-12-27) restores over the network keep everything, and are faster. The full per-increment record is the git
+v0.5.79 (2026-12-27) restores over the network keep everything, and are faster,
+v0.5.80 (2026-12-27) quoted names kept, triggers in the engine's order, faster index lookups. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -197,6 +198,13 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.80 — 2026-12-27
+
+Quoted names are stored as written, triggers of one position fire in the
+engine's order, and a packaged procedure calls its own package's functions.
+MAX / MIN of collated text over joins. Index lookups are faster. The full sweep: 670 gates, 31,530 checks the same as the engine.
+The upstream suite: 1341 of 2892.
 
 ## 2026-12-27 — quoted names, collated extremes, the order triggers fire in (`ods`, `dsql`, `exe`, `wire`)
 
