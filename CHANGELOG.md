@@ -210,6 +210,10 @@ The upstream suite: 1271 of 2893.
   FETCH over a join, `AS CURSOR` over a join, any expression as an
   exception's message or as an argument of EXECUTE PROCEDURE and EXECUTE
   STATEMENT, a call without arguments where every input has a default.
+- **A generator drawn inside a larger expression or a condition of a body
+  runs**: `return A * 1000 + gen_id(G, 1)`, `if (gen_id(G, 1) > 5)`. Such a
+  routine was stored and failed when it was called; only a draw that was the
+  whole right-hand side ran.
 - A view over a derived table numbered the streams after it one too low in
   its stored BLR.
 - **CREATE and ALTER of a routine in a large schema are faster.** Every

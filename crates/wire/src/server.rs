@@ -141200,6 +141200,89 @@ enum PsqlStop {
     Failed(String),
 }
 
+/// [eval_psql_expr] where the DATABASE is at hand: a generator drawn inside
+/// a larger expression (`RETURN A * 1000 + GEN_ID(G, 1)`) is drawn here, as
+/// the one that is a whole right-hand side is. A routine with one was
+/// stored, and failed when it ran (until 2026-12-27).
+///
+/// The expression is first tried with a 1 for every draw, so that one with
+/// no rule here is handed to the planner before anything is drawn.
+fn eval_drawing(e: &fire_crab_ods::expr::Expr, f: &PsqlFrame, db: &mut Option<Database>) -> Result<Value, PsqlStop> {
+    if !expr_draws(e) || f.gen.borrow().mode != GenMode::Refuse {
+        return eval_psql_expr(e, f);
+    }
+    if let Err(PsqlStop::Unsupported) = eval_psql_expr(&draws_done(e, &mut |_, _| Ok(1))?, f) {
+        return Err(PsqlStop::Unsupported);
+    }
+    let drawn = draws_done(e, &mut |name, step| draw_now(name, step, f, db))?;
+    eval_psql_expr(&drawn, f)
+}
+
+/// [eval_psql_cond], as [eval_drawing]. A condition of several parts may
+/// not need them all, and which of them draw then is not settled: only a
+/// comparison alone is drawn for.
+fn eval_drawing_cond(
+    c: &fire_crab_ods::expr::Cond,
+    f: &PsqlFrame,
+    db: &mut Option<Database>,
+) -> Result<Option<bool>, PsqlStop> {
+    use fire_crab_ods::expr::Cond;
+    if cond_draws(c) && f.gen.borrow().mode == GenMode::Refuse {
+        if let Cond::Cmp(op, l, r) = c {
+            let mut one = |_: &str, _: Option<&fire_crab_ods::expr::Expr>| Ok(1);
+            let dry = Cond::Cmp(*op, draws_done(l, &mut one)?, draws_done(r, &mut one)?);
+            if let Err(PsqlStop::Unsupported) = eval_psql_cond(&dry, f) {
+                return Err(PsqlStop::Unsupported);
+            }
+            let l = draws_done(l, &mut |name, step| draw_now(name, step, f, db))?;
+            let r = draws_done(r, &mut |name, step| draw_now(name, step, f, db))?;
+            return eval_psql_cond(&Cond::Cmp(*op, l, r), f);
+        }
+    }
+    eval_psql_cond(c, f)
+}
+
+/// One draw of a body, its step evaluated.
+fn draw_now(
+    name: &str,
+    step: Option<&fire_crab_ods::expr::Expr>,
+    f: &PsqlFrame,
+    db: &mut Option<Database>,
+) -> Result<i64, PsqlStop> {
+    let step = match step {
+        None => None,
+        Some(s) => match eval_psql_expr(s, f)? {
+            Value::Int(n) => Some(n),
+            Value::Int128(n, 0) if i64::try_from(n).is_ok() => Some(n as i64),
+            _ => return Err(PsqlStop::Unsupported),
+        },
+    };
+    gen_id_increment(db, name, step).map_err(|_| PsqlStop::Unsupported)
+}
+
+/// The expression with each draw, left to right, replaced by what `draw`
+/// answers for it.
+fn draws_done(
+    e: &fire_crab_ods::expr::Expr,
+    draw: &mut impl FnMut(&str, Option<&fire_crab_ods::expr::Expr>) -> Result<i64, PsqlStop>,
+) -> Result<fire_crab_ods::expr::Expr, PsqlStop> {
+    use fire_crab_ods::expr::Expr as E;
+    let mut two = |l: &E, r: &E| -> Result<(Box<E>, Box<E>), PsqlStop> {
+        let l = draws_done(l, draw)?;
+        Ok((Box::new(l), Box::new(draws_done(r, draw)?)))
+    };
+    Ok(match e {
+        E::Add(l, r) => two(l, r).map(|(l, r)| E::Add(l, r))?,
+        E::Subtract(l, r) => two(l, r).map(|(l, r)| E::Subtract(l, r))?,
+        E::Multiply(l, r) => two(l, r).map(|(l, r)| E::Multiply(l, r))?,
+        E::Divide(l, r) => two(l, r).map(|(l, r)| E::Divide(l, r))?,
+        E::GenId { name, step } if !expr_draws(step) => E::Int64Literal(draw(name, Some(step))?),
+        E::GenId { .. } => return Err(PsqlStop::Unsupported),
+        E::GenId2 { name } => E::Int64Literal(draw(name, None)?),
+        e => e.clone(),
+    })
+}
+
 /// Evaluate a PSQL expression against the frame. Integer arithmetic,
 /// NULL-propagating (the engine's rule: any NULL operand gives NULL).
 fn eval_psql_expr(e: &fire_crab_ods::expr::Expr, f: &PsqlFrame) -> Result<Value, PsqlStop> {
@@ -145374,7 +145457,7 @@ fn exec_psql_stmt_inner(
                     };
                     Value::Int(gen_id_increment(db, name, Some(n)).map_err(|_| PsqlStop::Unsupported)?)
                 }
-                _ => match (eval_psql_expr(expr, f), fallback) {
+                _ => match (eval_drawing(expr, f, db), fallback) {
                     // no arithmetic rule for these values: the planner's
                     (Err(PsqlStop::Unsupported), Some((text, binds))) => {
                         let (v, cs) = eval_raw_scalar_to(text, binds, f, db, ctx, slot_type(target, f))?;
@@ -145429,7 +145512,7 @@ fn exec_psql_stmt_inner(
         TrigStmt::If { cond, then, otherwise, raw, .. } => {
             let yes = match raw {
                 Some((text, binds)) => eval_raw_cond(text, binds, f, db, ctx)?,
-                None => eval_psql_cond(cond, f)? == Some(true),
+                None => eval_drawing_cond(cond, f, db)? == Some(true),
             };
             if yes {
                 exec_psql_stmt(then, f, steps, db, ctx)
@@ -145442,7 +145525,7 @@ fn exec_psql_stmt_inner(
         TrigStmt::While { cond, body, label, raw, .. } => {
             while match raw {
                 Some((text, binds)) => eval_raw_cond(text, binds, f, db, ctx)?,
-                None => eval_psql_cond(cond, f)? == Some(true),
+                None => eval_drawing_cond(cond, f, db)? == Some(true),
             } {
                 // LEAVE ends THIS loop and nothing further: the
                 // innermost one catches it, an EXIT passes through
@@ -145835,7 +145918,7 @@ fn exec_psql_stmt_inner(
         TrigStmt::Exit { .. } => Err(PsqlStop::Exit),
         TrigStmt::Return { expr, fallback, .. } => {
             // a FUNCTION's RETURN: output 0 takes the value, the body ends
-            let (v, src) = match (eval_psql_expr(expr, f), fallback) {
+            let (v, src) = match (eval_drawing(expr, f, db), fallback) {
                 (Err(PsqlStop::Unsupported), Some((text, binds))) => eval_raw_scalar(text, binds, f, db, ctx)?,
                 (r, _) => (r?, psql_expr_src(expr, f)),
             };

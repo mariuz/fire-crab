@@ -347,6 +347,11 @@ tests that met one:
       half answers since 2026-12-17, the rest since 2026-12-17 through `plan_walks_literal`).
 - [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and
       everything that reads the view after.
+- [ ] THE ORDER A SELECT LIST'S SIDE EFFECTS RUN IN (measured 2026-12-27 on 2182): a top-level SELECT computes its items
+      LAST TO FIRST, each item left to right - `select FG(1), FG(2), FG(3)` over functions drawing one generator
+      answers 3, 2, 1. A body's FOR SELECT / INTO, INSERT .. VALUES and INSERT .. SELECT go first to last. Plain
+      GEN_ID items already do both here; stored functions run first to last in a top-level SELECT. Also: `coalesce(A,
+      gen_id(G, 1))` in a body is stored and fails when run, IIF over a draw refuses at CREATE.
 - [ ] INDEX BANDS LEFT (2026-12-27; the rest are in `qa/serve-real-indexband.sh`): SIMILAR TO by its literal prefix,
       a prefix of blanks alone, a NULL inside an IN list, an equality under NUMERIC-SORT, a prefix that is not
       ASCII; an IN list beside an OR prints its index once per item. The engine's compound index under
