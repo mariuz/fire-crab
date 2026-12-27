@@ -62,6 +62,12 @@ create view W6 as select count(*) C, max(W) M from T having count(*) > 0^
 create view W7 as select x.ID, x.N from (select ID, count(*) N from T group by ID) x left join U on U.TID = x.ID^
 create view W11 as select (select min(ID) from T) MI, (select max(ID) from T) MA from RDB$DATABASE^
 create view W12 as select U.ID, cast(T.S as varchar(5)) || '.' S from U join T on T.ID = U.TID where T.S is not null^
+create procedure APU1 (P1 integer) as begin for select ID from T as cursor CX do update T A set A.W = :P1 where current of CX; end^
+create procedure APU2 (P1 integer) as begin for select ID from T as cursor CX do update T A set W = :P1 where current of CX; end^
+create procedure AFW1 returns (R1 integer) as begin for select first 1 count(*) over () from T A join U B on A.ID = B.TID into :R1 do suspend; end^
+create procedure AFW2 returns (R1 integer) as begin for select first 2 skip 1 row_number() over (order by B.ID) from T A join U B on A.ID = B.TID into :R1 do suspend; end^
+create procedure AFW3 returns (R1 integer, R2 integer) as begin for select first 2 B.ID, sum(B.ID) over (partition by A.ID) from T A join U B on A.ID = B.TID order by B.ID desc into :R1, :R2 do suspend; end^
+create procedure AFG1 returns (R1 integer, R2 integer) as begin for select first 1 A.ID, count(*) from T A join U B on A.ID = B.TID group by A.ID order by 2 desc into :R1, :R2 do suspend; end^
 create trigger TR for T active before insert or update or delete position 0 as declare V varchar(30) = ''; begin if (inserting) then new.ID = coalesce(new.ID, 1); V = iif(not inserting, old.ID, new.ID) || iif(inserting, 'I', iif(updating, 'U', 'D')); end^
 create trigger TR2 for T active before update as begin new.W = (select count(*) from U where U.TID = new.ID); end^
 create trigger TC inactive on connect as begin if (rdb$get_context('SYSTEM', 'X') is null) then exit; end^
