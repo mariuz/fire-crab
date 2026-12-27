@@ -85,7 +85,8 @@ v0.5.71 (2026-12-26) an outer river read by an index, hashed,
 v0.5.72 (2026-12-26) an inner head in an outer river,
 v0.5.73 (2026-12-26) every generated outer chain explained,
 v0.5.74 (2026-12-26) FULL joins,
-v0.5.75 (2026-12-26) deferred packets and faster tests. The full per-increment record is the git
+v0.5.75 (2026-12-26) deferred packets and faster tests,
+v0.5.76 (2026-12-27) a database's own collations. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -193,6 +194,16 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.76 — 2026-12-27
+
+A database's own collations in columns, comparisons, keys and indexes,
+keyed by ICU 74.2's tables, and in backups; DROP COLLATION of one in use
+and an index key too long refuse; text FOREIGN KEYs by index. The full sweep: 660 gates, 31,398 checks the same as the engine. One
+more, a check of `concurrency` against a two-second timer, failed in that
+run and in none of seventeen reruns; the gate now waits for the statement itself,
+and passes.
+The upstream suite: 1307 of 2893.
 
 ## 2026-12-27 — a database's own collations in columns, keys and indexes (`ods`, `burp`, `opt`, `wire`)
 
