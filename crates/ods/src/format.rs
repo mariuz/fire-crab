@@ -530,6 +530,9 @@ pub fn field_bytes(image: &[u8], desc: &Descriptor, index: usize) -> Option<Vec<
 }
 
 pub fn decode_field(image: &[u8], desc: &Descriptor, index: usize) -> Value {
+    if desc.offset >= KEY_OFFSET {
+        return Value::Null; // ([key_descriptor]: the reader fills it)
+    }
     // null bitmap: bit `index`, set = NULL
     if image
         .get(index / 8)
@@ -851,6 +854,43 @@ pub fn encode_record(descs: &[Descriptor], values: &[Value]) -> Option<Vec<u8>> 
     Some(out)
 }
 
+/// A RECORD'S KEY AS A FIELD. `RDB$DB_KEY` is no field of a format: the
+/// engine makes it from the relation's id and the record's number
+/// (RecordKeyNode::execute). A reader that wants it puts [key_descriptor]
+/// past the newest format's last field and fills the slot with
+/// [record_key]; no record byte lies at this offset.
+const KEY_OFFSET: u32 = 0xFFFF_0000;
+
+/// CHAR(8) CHARACTER SET OCTETS, of the relation `rel`.
+pub fn key_descriptor(rel: u16) -> Descriptor {
+    Descriptor { dtype: dtype::TEXT, scale: 0, length: 8, sub_type: 1, flags: 0, offset: KEY_OFFSET | rel as u32 }
+}
+
+/// The relation whose record key this descriptor stands for.
+pub fn key_relation(d: &Descriptor) -> Option<u16> {
+    (d.offset >= KEY_OFFSET).then_some(d.offset as u16)
+}
+
+/// The eight bytes of a record's key (RecordNumber::bid_encode): the
+/// relation's id, the high byte of the 40-bit number, its low four bytes -
+/// the number counted from ONE.
+pub fn record_key(rel: u16, recno: u64) -> Value {
+    let n = recno + 1;
+    let mut b = [0u8; 8];
+    b[..2].copy_from_slice(&rel.to_le_bytes());
+    b[3] = (n >> 32) as u8;
+    b[4..].copy_from_slice(&(n as u32).to_le_bytes());
+    Value::Text(crate::intl::carrier_decode(&b))
+}
+
+/// [record_key] read back: the relation and the record number.
+pub fn key_record(key: &str) -> Option<(u16, u64)> {
+    let b: Vec<u8> = key.chars().map(|c| u8::try_from(c as u32).ok()).collect::<Option<_>>()?;
+    let b: [u8; 8] = b.try_into().ok()?;
+    let n = (b[3] as u64) << 32 | u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as u64;
+    Some((u16::from_le_bytes([b[0], b[1]]), n.checked_sub(1)?))
+}
+
 /// Decode a whole record image against a format.
 pub fn decode_record(image: &[u8], descs: &[Descriptor]) -> Vec<Value> {
     descs
@@ -1152,6 +1192,22 @@ fn scan_formats_uncached(
 #[cfg(test)]
 mod encode_tests {
     use super::*;
+
+    #[test]
+    fn a_record_key_reads_back_as_its_relation_and_number() {
+        // the engine's bytes for the first record of relation 128
+        assert_eq!(record_key(128, 0), Value::Text("\u{80}\0\0\0\u{1}\0\0\0".into()));
+        for (rel, recno) in [(0, 0), (128, 0), (0x1234, 0xFFFF_FFFE), (65535, 0xFFFF_FFFF), (300, (1 << 40) - 2)] {
+            let Value::Text(k) = record_key(rel, recno) else { panic!() };
+            assert_eq!(k.chars().count(), 8);
+            assert_eq!(key_record(&k), Some((rel, recno)));
+        }
+        // eight bytes of a number zero, seven bytes, no byte at all
+        assert_eq!(key_record(&"\0".repeat(8)), None);
+        assert_eq!(key_record("1234567"), None);
+        assert_eq!(key_record("1234567\u{100}"), None);
+        assert_eq!(key_relation(&key_descriptor(300)), Some(300));
+    }
 
     #[test]
     fn a_record_image_decodes_to_the_values_it_was_made_of() {

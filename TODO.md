@@ -81,7 +81,18 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
         5). Left: a body's use when the statement text does not name it (a trigger fired by a write - the write reserves first, so mostly
         moot); op_info_transaction's `next + 1` prediction before any id; `RDB$RECORD_VERSION` is refused in
         every form (new).
-- [ ] **P2** Then the refusals: `RDB$DB_KEY`, and `WHERE CURRENT OF` a DECLAREd cursor (a loop's: done
+- [ ] **P2** `RDB$DB_KEY` (done 2026-12-28, `qa/serve-real-dbkey.sh`: a record's key in any query, in a
+      view, in RETURNING and PSQL; `MAKE_DBKEY`; `= <key>` reads the record without a scan). Left: the key
+      of a grouped, UNION, DISTINCT, FIRST or derived view; `NEW.` / `OLD.` in a trigger;
+      `RDB$RECORD_VERSION` outside a compiled query; the plan text of a join on a key (`JOIN (.., "B" INDEX
+      ())`), of a key OR another condition and of UPDATE / DELETE; `rdb$db_key = (SELECT ..)` scans;
+      `MAKE_DBKEY('T', ?)` leaves the parameter untyped; the 42702 of a bare key over a USING join. Not
+      to follow: `rdb$db_key || x'' = <shorter key>` finds nothing on the engine, though it pads any stored
+      binary value with zeros there; `HEX_ENCODE(rdb$db_key)` raises 22023 on it.
+- [ ] **P2** The -206 of a name over a derived table or a CTE names it and its place (done 2026-12-28).
+      Left: a LATERAL item, a procedure's columns, a USING / NATURAL join; the engine's -104 texts for a
+      GROUP BY that a query breaks over an expression.
+- [ ] **P2** Then the refusals: `WHERE CURRENT OF` a DECLAREd cursor (a loop's: done
       2026-12-19, `qa/serve-real-forrange.sh`); a mixed multi-clause `ALTER TABLE` (done
       2026-12-17, `qa/serve-real-altermix.sh`; left: a clause naming a column an earlier clause
       renames, the engine's vector when a constraint names a dropped column, a late clause's syntax error

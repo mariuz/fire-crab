@@ -47,6 +47,8 @@ mod blr {
     pub const ERASE: u8 = 5;
     pub const STORE: u8 = 15;
     pub const DBKEY: u8 = 22;
+    /// the record's transaction, a BIGINT
+    pub const RECORD_VERSION2: u8 = 209;
     pub const DEFAULT: u8 = 212;
     pub const DEFAULT2: u8 = 232;
     /// ..2: a second statement, over the record written - RETURNING
@@ -1154,6 +1156,9 @@ impl<'a> P<'a> {
                 }
                 Ok(Expr::Field(ctx, name))
             }
+            // (a field by the name it is written with: [Exec::field_entry])
+            blr::DBKEY => Ok(Expr::Field(self.u8()?, DB_KEY.into())),
+            blr::RECORD_VERSION2 => Ok(Expr::Field(self.u8()?, RECORD_VERSION.into())),
             blr::VARIABLE => Ok(Expr::Variable(self.u16()?)),
             blr::PARAMETER2 => {
                 let msg = self.u8()?;
@@ -4695,6 +4700,14 @@ fn series_numbers([start, limit, step]: [Option<i128>; 3]) -> Result<Vec<i128>, 
     Ok((0..=last).map(|n| start + n * step).collect())
 }
 
+/// `RDB$DB_KEY` and `RDB$RECORD_VERSION`, read as fields of the record.
+const DB_KEY: &str = "RDB$DB_KEY";
+const RECORD_VERSION: &str = "RDB$RECORD_VERSION";
+/// ...and the field ids they stand under, past any table's: the record's
+/// version, its key, and the relation's id in the key's low bits.
+const VERSION_FID: usize = 0xFFFE_0000;
+const KEY_FID: usize = 0xFFFF_0000;
+
 /// A stream binding: the rows of the opened record source and the
 /// current position's decoded record, addressed by context number.
 #[derive(Clone)]
@@ -5068,6 +5081,12 @@ fn expr_desc(
             let f = frames.iter().find(|f| f.context == *c)?;
             let rel = f.relation.as_ref()?;
             let rel_id = resolve_relation(file, page_size, rel)?;
+            if name == DB_KEY {
+                return Some(SlotDesc { dtype: dtype::TEXT, len: 8, charset: 1, coll: 0 });
+            }
+            if name == RECORD_VERSION {
+                return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 });
+            }
             let formats = relation_or_system_formats(file, page_size, rel_id, rel);
             let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
             let cols = relation_columns(file, page_size, rel);
@@ -12082,7 +12101,7 @@ impl<'a> Exec<'a> {
     fn key_in(&mut self, binding: &[StreamFrame], key: &Expr) -> Result<Option<Option<HKey>>, String> {
         if let Expr::Field(ctx, name) = key {
             if let Some(StreamFrame { relation: Some(rel), row, .. }) = binding.iter().rev().find(|f| f.context == *ctx) {
-                if let (fid, None) = self.field_entry(rel, name)? {
+                if let (fid @ 0..VERSION_FID, None) = self.field_entry(rel, name)? {
                     return Ok(probe_key(row.get(fid).unwrap_or(&Value::Null)));
                 }
             }
@@ -13031,6 +13050,10 @@ impl<'a> Exec<'a> {
             },
             Expr::StrLen(kind, inner) => match self.eval(inner)? {
                 Value::Null => Value::Null,
+                // (text of OCTETS is decoded a character an octet)
+                Value::Text(t) if matches!(kind, 0 | 2) && !t.is_ascii() && self.is_octets(inner) => {
+                    Value::Int(t.chars().count() as i64 * if *kind == 0 { 8 } else { 1 })
+                }
                 Value::Text(t) => Value::Int(match kind {
                     // BIT_LENGTH (slice 71): eight times the octet count.
                     // The engine counts STORED bytes - CHAR padding counts,
@@ -13720,6 +13743,16 @@ impl<'a> Exec<'a> {
                 // name) key each time was three allocations a field
                 let (fid, stored) = self.field_entry(&rel_name, name)?;
                 match stored {
+                    None if fid >= VERSION_FID => {
+                        let f = &self.frames[fi];
+                        match (f.recno, f.txn) {
+                            (Some(n), _) if fid >= KEY_FID => fire_crab_ods::format::record_key(fid as u16, n),
+                            (_, Some(t)) if fid == VERSION_FID => Value::Int(t as i64),
+                            // an outer join's missing side
+                            _ if f.recno.is_none() && f.row.iter().all(|v| matches!(v, Value::Null)) => Value::Null,
+                            _ => return Err(format!("{} of a record without a number unconverted", name)),
+                        }
+                    }
                     None => self.frames[fi].row.get(fid).cloned().unwrap_or(Value::Null),
                     Some(Err(e)) => return Err(format!("computed field {}: {}", name, e)),
                     // the engine wraps a computed source in a DerivedExprNode
@@ -13747,6 +13780,15 @@ impl<'a> Exec<'a> {
         let known = self.field_ids.get(rel_name).and_then(|m| m.get(name)).cloned();
         Ok(match known {
             Some(k) => k,
+            None if name == DB_KEY || name == RECORD_VERSION => {
+                let rel = resolve_relation(self.file, self.page_size, rel_name).ok_or("relation unknown")?;
+                if fire_crab_ods::ddl::is_view(self.file, self.page_size, rel_name) {
+                    return Err(format!("{} of a view unconverted", name));
+                }
+                let f = if name == DB_KEY { KEY_FID | rel as usize } else { VERSION_FID };
+                self.field_ids.entry(rel_name.to_string()).or_default().insert(name.to_string(), (f, None));
+                (f, None)
+            }
             None => {
                 let cols = relation_columns(self.file, self.page_size, rel_name);
                 // EXACT: a BLR field name is the catalog's own spelling

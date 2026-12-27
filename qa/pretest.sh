@@ -52,7 +52,9 @@ if [ -n "$pkgs" ]; then
     out=$(cargo test --release $pkgs 2>&1) || { printf '%s\n' "$out" | grep -E '^error|FAILED|panicked|^test result' | head -40; echo "pretest: UNIT TESTS FAILED"; exit 1; }
     echo "pretest: $(printf '%s\n' "$out" | awk '/^test result/ {n += $4} END {print n + 0}') unit tests passed, $(($(date +%s) - t0))s"
 fi
-[ -n "${FCWIRE:-}" ] || cargo build --release --bin fcwire 2>&1 | grep -E '^error' && exit 1
+if [ -z "${FCWIRE:-}" ]; then
+    cargo build --release --bin fcwire 2>&1 | grep -E '^error' && exit 1
+fi
 t1=$(date +%s)
 bash qa/sweep.sh -x "$SECS" -w "$with" -o "${PRETEST_LOG:-/tmp/fc-pretest.log}"; rc=$?
 echo "pretest: gates $(($(date +%s) - t1))s, all $(($(date +%s) - t0))s, rc=$rc"

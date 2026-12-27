@@ -743,6 +743,20 @@ pub fn plan_query(
         None => (Vec::new(), true, false),
         Some(w) => parse_predicates(w, &|c| !by_col(c).is_empty())?,
     };
+    // THE RECORD ITSELF, named by its key in every branch: it is read where
+    // it is, `INDEX ()`, before any index and against any order (measured on
+    // 2182; a range of keys is a plain scan)
+    let by_key = |p: &Pred| p.column == "RDB$DB_KEY" && p.kind == PredKind::Eq;
+    if !preds.is_empty() && if is_or { preds.iter().all(by_key) } else { preds.iter().any(by_key) } {
+        return Ok(Plan {
+            explain: None,
+            costed: false,
+            streams: vec![Stream { name: qualified(&table), access: Access::Index(Vec::new()) }],
+            combine: Combine::Single,
+            sorted: order_s.is_some(),
+            node: None,
+        });
+    }
     let mut matched: Vec<&IndexInfo> = Vec::new();
     // each matched conjunct/branch with its index and its comparison's
     // shape - what the navigate-vs-sort arithmetic below prices

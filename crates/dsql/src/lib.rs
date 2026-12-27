@@ -347,6 +347,7 @@ mod blr {
     /// blr_dbkey + context byte - MERGE's matched test is
     /// missing(dbkey(target)) on the left-joined row (probed)
     pub const DBKEY: u8 = 0x16;
+    pub const RECORD_VERSION2: u8 = 209;
     /// DECLARE ... SCROLL CURSOR: blr_scrollable before the
     /// dcl_cursor's rse (probed)
     pub const SCROLLABLE: u8 = 0x6D;
@@ -2452,7 +2453,7 @@ impl<'a> P<'a> {
                     let st = &self.streams[idx];
                     if st.derived.is_none()
                         && catalog_columns(&st.name)
-                            .is_some_and(|cols| name != "RDB$DB_KEY" && !cols.contains(&name.to_string()))
+                            .is_some_and(|cols| !of_record(name) && !cols.contains(&name.to_string()))
                     {
                         return None;
                     }
@@ -2500,7 +2501,7 @@ impl<'a> P<'a> {
                     let st = &self.streams[idx];
                     if st.derived.is_none()
                         && catalog_columns(&st.name)
-                            .is_some_and(|cols| name != "RDB$DB_KEY" && !cols.contains(&name.to_string()))
+                            .is_some_and(|cols| !of_record(name) && !cols.contains(&name.to_string()))
                     {
                         return None;
                     }
@@ -2511,7 +2512,7 @@ impl<'a> P<'a> {
                     // outer stream's: a CHECK's row, a query's one table)
                     Some(si) if self.streams[si].derived.is_none()
                         && catalog_columns(&self.streams[si].name)
-                            .is_some_and(|c| name != "RDB$DB_KEY" && !c.iter().any(|n| n == name)) =>
+                            .is_some_and(|c| !of_record(name) && !c.iter().any(|n| n == name)) =>
                     {
                         let row = (n_outer == 0 && self.streams.len() > 1 && self.streams[0].name.is_empty()).then_some(1);
                         let mut hits: Vec<usize> = (0..n_outer).chain(self.host).chain(row).collect();
@@ -2555,7 +2556,7 @@ impl<'a> P<'a> {
     /// or the inner aggregate's (ctx + 1))
     fn stream_col_val(&self, idx: usize, name: &str) -> Option<Val> {
         let ctx = idx as u8 + self.base;
-        if name == "RDB$DB_KEY" && self.streams[idx].proc_args.is_some() {
+        if of_record(name) && self.streams[idx].proc_args.is_some() {
             return None;
         }
         if let Some(d) = &self.streams[idx].derived {
@@ -7548,10 +7549,17 @@ fn emit_val(out: &mut Vec<u8>, v: &Val) {
     DF_CHAIN.with(|c| c.set(ok));
 }
 
+/// The two values of a record that are no column of its table.
+fn of_record(name: &str) -> bool {
+    matches!(name, "RDB$DB_KEY" | "RDB$RECORD_VERSION")
+}
+
 fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
     match v {
         // the record's own key
         Val::Field(ctx, name) if name == "RDB$DB_KEY" => out.extend_from_slice(&[blr::DBKEY, *ctx]),
+        // ...and its transaction
+        Val::Field(ctx, name) if name == "RDB$RECORD_VERSION" => out.extend_from_slice(&[blr::RECORD_VERSION2, *ctx]),
         Val::Field(ctx, name) => {
             out.push(blr::FIELD);
             out.push(*ctx);
@@ -9087,7 +9095,9 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
                 None => !p.streams.is_empty() && p.streams.iter().all(|s| s.derived.is_some()),
             }
         };
-        if plain && !of_series && !context && !of_derived {
+        // ...and the record's key is a value of the record, no column
+        let record = matches!(&v, Some(Val::Field(_, n)) if of_record(n));
+        if plain && !of_series && !context && !of_derived && !record {
             out.push(None);
             continue;
         }

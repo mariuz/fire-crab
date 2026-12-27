@@ -4777,8 +4777,10 @@ fn build_describe(cols: &[ProjCol], params: &[Descriptor], att: AttCs) -> Vec<u8
         int_item(&mut d, 12, sub_type); // sub_type (blob text/binary, text ttype)
         int_item(&mut d, 13, scale); // scale (client divides scaled ints)
         int_item(&mut d, 14, length); // length
-        str_item(&mut d, 16, c.fname.as_deref().unwrap_or(&c.name)); // field name
-        str_item(&mut d, 19, &c.name); // alias (the client's column key)
+        // (the record key is announced by its short name)
+        let shown = |n: &'_ str| if n == KEY_NAME { "DB_KEY".to_string() } else { n.to_string() };
+        str_item(&mut d, 16, &shown(c.fname.as_deref().unwrap_or(&c.name))); // field name
+        str_item(&mut d, 19, &shown(&c.name)); // alias (the client's column key)
         d.push(8); // describe_end (column)
     }
     d.push(1); // isc_info_end
@@ -5549,11 +5551,26 @@ impl Database {
     /// every one of them a walk of a system relation's pages, for an
     /// answer that only DDL can change.
     fn relation_meta(&self, table: &str) -> Option<std::sync::Arc<crate::mdc::Relation>> {
-        let meta = self.relation_meta_read(table);
-        if let Some(m) = &meta {
-            self.note_local_use(m.id);
+        let meta = self.relation_meta_read(table)?;
+        self.note_local_use(meta.id);
+        if !KEY_WANTED.with(|k| k.get()) || !self.has_record_key(table, meta.id) {
+            return Some(meta);
         }
-        meta
+        // `RDB$DB_KEY`, a column past the newest format's last ([is_key_col])
+        let formats = select_formats(self, table, meta.id);
+        let mut columns = meta.columns.as_ref().clone();
+        columns.extend(key_column(&formats));
+        Some(std::sync::Arc::new(crate::mdc::Relation {
+            id: meta.id,
+            columns: std::sync::Arc::new(columns),
+            formats: std::sync::Arc::new(formats),
+        }))
+    }
+
+    /// Has a record of this relation a key of its own here: not a view's
+    /// (its bases' are), nor one of a table whose rows are computed.
+    fn has_record_key(&self, table: &str, rel: u16) -> bool {
+        !is_view(self, table) && !mon_computed_relation(self, rel)
     }
 
     /// The transaction uses a table; an attachment's own is remembered
@@ -5613,14 +5630,25 @@ impl Database {
     /// [invalidate_meta]) is what makes it stale and nothing else - the same
     /// safety argument, one level down. Returns an `Arc` so a hit is a hash
     /// lookup and a clone of a refcount, not of the vector.
-    fn columns(&self, table: &str) -> std::sync::Arc<Vec<fire_crab_ods::RelationColumn>> {
+    fn stored_columns(&self, table: &str) -> std::sync::Arc<Vec<fire_crab_ods::RelationColumn>> {
         let image = self.bytes();
         let ps = self.page_size;
         if self.own_catalog() {
             return std::sync::Arc::new(relation_columns(&image, ps, table));
         }
-        self.catalog_cache()
-            .memo("columns", table, || relation_columns(&image, ps, table))
+        self.catalog_cache().memo("columns", table, || relation_columns(&image, ps, table))
+    }
+
+    /// [Database::stored_columns], and the record key of a statement that
+    /// names one ([KEY_WANTED]).
+    fn columns(&self, table: &str) -> std::sync::Arc<Vec<fire_crab_ods::RelationColumn>> {
+        let columns = self.stored_columns(table);
+        if KEY_WANTED.with(|k| k.get()) {
+            if let Some(m) = self.relation_meta(table).filter(|m| m.columns.iter().any(is_key_col)) {
+                return std::sync::Arc::clone(&m.columns);
+            }
+        }
+        columns
     }
 
     /// The schema may have changed: everything the metadata cache holds
@@ -14154,7 +14182,7 @@ impl JoinProbe {
             // which is the ANSWER, not a reason to scan
             return Band::Nothing;
         }
-        Band::Index(IndexAccess { picks, list: false })
+        Band::Index(IndexAccess { picks, list: false, records: None })
     }
 }
 
@@ -25933,6 +25961,7 @@ fn text_form_m(
                     .map(|w| (true, w, TfCs::Ttype(fire_crab_ods::intl::CS_OCTETS as i32))),
                 // CHAR(36) ASCII / CHAR(16) OCTETS / VARYING(digest) OCTETS
                 SysFn::UuidToChar(_) => Some((false, 36, TfCs::Ttype(fire_crab_ods::intl::CS_ASCII as i32))),
+                SysFn::MakeDbkey => Some((false, 8, TfCs::Ttype(fire_crab_ods::intl::CS_OCTETS as i32))),
                 SysFn::CharToUuid(_) | SysFn::GenUuid(_) => Some((false, 16, TfCs::Ttype(fire_crab_ods::intl::CS_OCTETS as i32))),
                 SysFn::CryptHash(algo, _) => {
                     Some((true, algo.len(), TfCs::Ttype(fire_crab_ods::intl::CS_OCTETS as i32)))
@@ -26276,6 +26305,7 @@ fn fn_answers_text(f: &SysFn) -> bool {
             | SysFn::CryptHash(..)
             | SysFn::UuidToChar(_)
             | SysFn::CharToUuid(_)
+            | SysFn::MakeDbkey
             | SysFn::BlobNum
     ) && !fn_reads_number(f)
 }
@@ -26794,7 +26824,7 @@ fn build_projcols(
     computed: &std::collections::HashMap<usize, RawExpr>,
 ) -> Option<Vec<ProjCol>> {
     let selected: Vec<&RelationColumn> = if collist.len() == 1 && collist[0] == "*" {
-        columns.iter().collect()
+        columns.iter().filter(|c| !is_key_col(c)).collect()
     } else {
         let mut v = Vec::new();
         for name in collist {
@@ -33694,7 +33724,7 @@ fn expand_listless_inserts(text: &str, db: &Database) -> Option<String> {
         cols.sort_by_key(|c| c.position);
         let names: Vec<String> = cols
             .iter()
-            .filter(|c| !descs.get(c.field_id as usize).is_some_and(|d| d.offset == 0 && d.length != 0))
+            .filter(|c| !is_key_col(c) && !descs.get(c.field_id as usize).is_some_and(|d| d.offset == 0 && d.length != 0))
             .map(|c| format!("\"{}\"", c.name.replace('"', "\"\"")))
             .collect();
         out.push_str(&text[last..after]);
@@ -39069,7 +39099,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
                     .is_some_and(|rc| computed_sources(dbr, rel).contains_key(&(rc.field_id as usize))),
                 _ => false,
             };
-        let plain = agg.is_none() && (c.expr.is_none() || bare_computed) && c.relation.is_some() && c.fname.is_some();
+        let plain = agg.is_none() && c.fname.as_deref() != Some(KEY_NAME) && (c.expr.is_none() || bare_computed) && c.relation.is_some() && c.fname.is_some();
         if plain {
             let base_table = c.relation.clone().unwrap_or_default();
             let base_field = c.fname.clone().unwrap_or_default();
@@ -39348,6 +39378,7 @@ fn view_stars_written_out(select: &str, db: &Database) -> Option<String> {
             return Some(vec![format!("\"{}\".\"{}\"", a.replace('"', "\"\""), c.replace('"', "\"\""))]);
         }
         let mut cols = db.columns(&tr.table).to_vec();
+        cols.retain(|c| !is_key_col(c));
         if cols.is_empty() {
             return None;
         }
@@ -39444,7 +39475,7 @@ fn view_item_names_its_column(item: &str) -> bool {
         "TRUE" | "FALSE" | "UNKNOWN" | "NULL" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP"
             | "LOCALTIME" | "LOCALTIMESTAMP" | "CURRENT_USER" | "USER" | "CURRENT_ROLE"
             | "CURRENT_CONNECTION" | "CURRENT_TRANSACTION"
-    );
+    ) || ["RDB$DB_KEY", "RDB$RECORD_VERSION"].contains(&up.rsplit('.').next().unwrap_or(&up).trim());
     !keyword && (is_qualified_col(body) || (bare_ident_ok(body) && canon_ident(body).is_some()))
 }
 
@@ -44874,7 +44905,13 @@ fn wrap_returning(
         _ => {
             let formats = fire_crab_ods::relation_formats(&dbr.bytes(), dbr.page_size, rel);
             let (_, d) = formats.iter().max_by_key(|(n, _)| *n)?;
-            (d.clone(), dbr.columns(table))
+            // ...and the record key past the last field ([Affected::set_descs])
+            let mut d = d.clone();
+            d.push(fire_crab_ods::format::key_descriptor(rel));
+            let mut columns = dbr.columns(table).as_ref().clone();
+            columns.retain(|c| !is_key_col(c));
+            columns.push(RelationColumn { name: KEY_NAME.into(), field_id: (d.len() - 1) as u16, position: u16::MAX });
+            (d, std::sync::Arc::new(columns))
         }
     };
     let descs: &Vec<Descriptor> = &descs_own;
@@ -45069,7 +45106,7 @@ fn wrap_returning(
                 continue;
             }
             let old_star = star_ctx == StarCtx::Old;
-            for c in columns.iter() {
+            for c in columns.iter().filter(|c| !is_key_col(c)) {
                 let fid = c.field_id as usize;
                 if is_computed_fid(descs, fid) {
                     // as the spelled route answers one ([returning_computed])
@@ -46412,8 +46449,8 @@ fn plan_insert_select(
     // off the pages per statement was 5.6ms of an 8.2ms INSERT.
     let meta = dbr.relation_meta(table)?;
     let rel = meta.id;
-    let columns = meta.columns.as_ref().clone();
-    let formats = meta.formats.as_ref().clone();
+    let columns: Vec<RelationColumn> = meta.columns.iter().filter(|c| !is_key_col(c)).cloned().collect();
+    let formats = without_key(&meta.formats);
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
     // The target list, resolved ONCE - execute never recomputes it. The
     // implicit list is `relation_columns` order, which is
@@ -46818,6 +46855,7 @@ fn plan_insert_values_row(head: &str, values: &str, db: &Option<Database>) -> Op
 }
 
 fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    note_key_use(sql);
     let s = sql.trim().trim_end_matches(';').trim();
     let up = s.to_ascii_uppercase();
     let masked = mask_literals(&up);
@@ -46946,7 +46984,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                         Some(names) => names.len() == n,
                         None => d.relation_meta(table).is_some_and(|m| {
                             let descs = m.formats.iter().max_by_key(|(n, _)| *n).map(|(_, d)| d.clone()).unwrap_or_default();
-                            m.columns.iter().filter(|c| !is_computed_fid(&descs, c.field_id as usize)).count() == n
+                            m.columns.iter().filter(|c| !is_key_col(c) && !is_computed_fid(&descs, c.field_id as usize)).count() == n
                         }),
                     }
                 })
@@ -47007,6 +47045,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                     None => meta
                         .columns
                         .iter()
+                        .filter(|c| !is_key_col(c))
                         .map(|c| c.field_id as usize)
                         .filter(|f| !is_computed_fid(descs, *f))
                         .collect(),
@@ -47027,6 +47066,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
                     None => meta
                         .columns
                         .iter()
+                        .filter(|c| !is_key_col(c))
                         .map(|c| c.field_id as usize)
                         .filter(|f| !is_computed_fid(descs, *f))
                         .collect(),
@@ -47245,8 +47285,8 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
     // off the pages per statement was 5.6ms of an 8.2ms INSERT.
     let meta = db.relation_meta(table)?;
     let rel = meta.id;
-    let columns = meta.columns.as_ref().clone();
-    let formats = meta.formats.as_ref().clone();
+    let columns: Vec<RelationColumn> = meta.columns.iter().filter(|c| !is_key_col(c)).cloned().collect();
+    let formats = without_key(&meta.formats);
     let (format_no, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
     // every index on the relation must be maintainable (single-segment
     // ascending on a supported type) or the statement is refused - a
@@ -47566,7 +47606,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
             param_fields,
             param_exprs,
             triggers: insert_triggers,
-            trig_cols: columns.clone(),
+            trig_cols: columns.iter().filter(|c| !is_key_col(c)).cloned().collect(),
             gen_fields,
             gen_exprs,
             wasted_gens: Vec::new(),
@@ -50179,7 +50219,7 @@ fn plan_upsert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
             let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
             meta.columns
                 .iter()
-                .filter(|c| !is_computed_fid(descs, c.field_id as usize))
+                .filter(|c| !is_key_col(c) && !is_computed_fid(descs, c.field_id as usize))
                 .map(|c| c.name.clone())
                 .collect()
         }
@@ -50352,6 +50392,7 @@ fn plan_upsert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
 }
 
 fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    note_key_use(sql);
     if let Some(t) = dml_skip_locked(sql) {
         return plan_update(&t, db_outer);
     }
@@ -50403,7 +50444,7 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
     let columns = meta.columns.as_ref().clone();
     let formats = meta.formats.as_ref().clone();
     let (format_no, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
-    let index_ops = timed("plan:index-ops", || resolve_index_ops(db, rel, descs))?;
+    let index_ops = timed("plan:index-ops", || resolve_index_ops(db, rel, &descs[..stored_len(descs)]))?;
 
     let set_end = where_kw.unwrap_or(s.len());
     let set_text = &s[set_kw + "SET".len()..set_end];
@@ -51013,7 +51054,7 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
         Plan::Update {
             rel,
             triggers: update_triggers,
-            trig_cols: columns.clone(),
+            trig_cols: columns.iter().filter(|c| !is_key_col(c)).cloned().collect(),
             table: table.to_string(),
             format_no,
             formats,
@@ -51135,6 +51176,7 @@ fn kill_attachments(db: &Database, me: i32, which: &KillWhich) -> i32 {
 /// Parse `DELETE FROM <t> [WHERE <pred>]` and resolve it. Same
 /// contract as `plan_update`: None means SQL error, never a fallback.
 fn plan_delete(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    note_key_use(sql);
     if let Some(t) = dml_skip_locked(sql) {
         return plan_delete(&t, db_outer);
     }
@@ -51181,6 +51223,9 @@ fn plan_delete(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
     // the catalog's NOT NULL on the descriptors a WHERE `?` is typed
     // from ([stamp_param_nullability])
     stamp_param_nullability(&mut formats, &not_null_fids(db, table));
+    if columns.iter().any(is_key_col) {
+        formats.iter_mut().max_by_key(|(n, _)| *n)?.1.push(fire_crab_ods::format::key_descriptor(rel));
+    }
     // a relation with no RDB$FORMATS entry (a system relation) cannot
     // be walked by format - refuse rather than silently delete nothing
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
@@ -51305,7 +51350,7 @@ fn plan_delete(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
         Plan::Delete {
             rel,
             triggers: delete_triggers,
-            trig_cols: columns.as_ref().clone(),
+            trig_cols: columns.iter().filter(|c| !is_key_col(c)).cloned().collect(),
             formats,
             filter,
             fk_children,
@@ -51378,6 +51423,7 @@ fn dml_targets_at(
                 .into_iter()
                 .map(|(_, r)| r)
         })
+        .chain(access.records.iter().flatten().copied())
         .collect();
     for recno in candidates {
         if !seen.insert(recno) {
@@ -51417,7 +51463,8 @@ fn dml_targets_at(
             .find(|(n, _)| *n == format)
             .or_else(|| formats.iter().max_by_key(|(n, _)| *n));
         let Some((_, descs)) = descs else { continue };
-        let values = decode_stored(&image, descs, formats, &fc_defaults);
+        let mut values = decode_stored(&image, descs, formats, &fc_defaults);
+        set_row_key(&mut values, formats, db.page_size, dp.sequence, r.slot);
         DML_ROW_KEY.with(|k| k.set(Some((dp_no, r.slot))));
         let hit = filter.as_ref().map_or(Ok(true), |p| p.matches(&values));
         DML_ROW_KEY.with(|k| k.set(None));
@@ -51635,7 +51682,8 @@ fn collect_dml_targets_drawing(
                 .find(|(n, _)| *n == format)
                 .or_else(|| formats.iter().max_by_key(|(n, _)| *n));
             let Some((_, descs)) = descs else { continue };
-            let values = decode_stored(&image, descs, formats, &fc_defaults);
+            let mut values = decode_stored(&image, descs, formats, &fc_defaults);
+            set_row_key(&mut values, formats, db.page_size, dp.sequence, r.slot);
             let drawn = match cached {
                 Some(c) => {
                     let v = c.wrapping_add(step);
@@ -51916,7 +51964,8 @@ fn apply_dml_limit(
                 .or_else(|| formats.iter().max_by_key(|(n, _)| *n))
                 .map(|(_, d)| d.as_slice())
                 .unwrap_or(&[]);
-            let values = decode_stored(&t.3, descs, formats, &defaults);
+            let mut values = decode_stored(&t.3, descs, formats, &defaults);
+            set_page_key(&mut values, formats, db, t.0, t.1);
             let mut k = Vec::with_capacity(limit.order.len());
             for key in &limit.order {
                 k.push(key.value_of(&values)?);
@@ -51980,7 +52029,8 @@ fn collect_dml_targets(
                 .find(|(n, _)| *n == format)
                 .or_else(|| formats.iter().max_by_key(|(n, _)| *n));
             let Some((_, descs)) = descs else { continue };
-            let values = decode_stored(&image, descs, formats, &fc_defaults);
+            let mut values = decode_stored(&image, descs, formats, &fc_defaults);
+            set_row_key(&mut values, formats, db.page_size, dp.sequence, r.slot);
             // a WHERE eval error (divide by zero) aborts the DML like
             // the engine's - never a partial row set
             DML_ROW_KEY.with(|k| k.set(Some((dp_no, r.slot))));
@@ -52160,14 +52210,29 @@ struct Affected {
     /// carries NULL there; [Affected::poisoned] turns the slot back into
     /// [Value::OutOfRange] so RETURNING raises only if it presents it.
     poison: Vec<Vec<usize>>,
+    /// each row's record key, parallel to `images` (a view's rows have none)
+    keys: Vec<Value>,
 }
 
 impl Affected {
+    /// The format the rows are read by: the table's, then the record key.
+    fn set_descs(&mut self, rel: u16, descs: &[Descriptor]) {
+        self.descs = descs.to_vec();
+        self.descs.push(fire_crab_ods::format::key_descriptor(rel));
+    }
+
     /// Row `i` decoded as a RETURNING list reads it (`width` new fields,
     /// then `width` old ones when the caller extended it), with its
     /// overflowing fields poisoned in both halves.
     fn poisoned(&self, i: usize, mut r: Vec<Value>) -> Vec<Value> {
         let width = self.descs.len();
+        if let (Some(k), true) = (self.keys.get(i), stored_len(&self.descs) < width) {
+            r.resize(r.len().max(width), Value::Null);
+            r[width - 1] = k.clone();
+            if self.old_images.get(i).is_some_and(|o| !o.is_empty()) && r.len() >= width * 2 {
+                r[width * 2 - 1] = k.clone();
+            }
+        }
         for &fid in self.poison.get(i).map(Vec::as_slice).unwrap_or(&[]) {
             for at in [fid, width + fid] {
                 if let Some(v) = r.get_mut(at) {
@@ -54497,7 +54562,7 @@ fn execute_dml_collecting_inner(
             }
             let image = &image;
             if let Some(a) = affected.as_deref_mut() {
-                a.descs = descs.clone();
+                a.set_descs(*rel, descs);
                 a.images.push(image.clone());
                 // ...and an EMPTY before-image beside it, so the two
                 // vectors stay parallel. An INSERT has no OLD row -
@@ -54519,6 +54584,9 @@ fn execute_dml_collecting_inner(
                     &mut work, db.page_size, *rel, *format_no, image, dml_tx(stmt_tx)?,
                 )?
             };
+            if let Some(a) = affected.as_deref_mut() {
+                a.keys.push(fire_crab_ods::format::record_key(*rel, recno_of(&work, db.page_size, out.page_no, out.slot)?));
+            }
             if !index_ops.is_empty() {
                 let _t = TimeSpan::start("exec:index-maint");
                 let recno = recno_of(&work, db.page_size, out.page_no, out.slot)?;
@@ -54591,6 +54659,8 @@ fn execute_dml_collecting_inner(
             // the engine fires its AFTER UPDATE trigger
             let fk_acts = fk_children.iter().any(|f| f.on_update.synthesises_trigger());
             let publishing = triggers.iter().any(|t| t.needs_db) || fk_acts;
+            let read_formats = formats;
+            let formats = &without_key(formats);
             let descs = formats
                 .iter()
                 .find(|(n, _)| n == format_no)
@@ -54739,7 +54809,7 @@ fn execute_dml_collecting_inner(
             let found = match gen_filter {
                 Some(g) => {
                     let (rows, last) =
-                        collect_dml_targets_drawing(db, &mut work, *rel, formats, g)?;
+                        collect_dml_targets_drawing(db, &mut work, *rel, read_formats, g)?;
                     if let Some(v) = last {
                         if gen_cached(db, &g.name).is_some() {
                             db.gen_cache.insert(g.name.clone(), v);
@@ -54749,7 +54819,7 @@ fn execute_dml_collecting_inner(
                     }
                     rows
                 }
-                None => collect_dml_targets(db, *rel, formats, filter, index)
+                None => collect_dml_targets(db, *rel, read_formats, filter, index)
                     .map_err(ExecErr::Eval)?,
             };
             // the ORDER BY / ROWS tail picks and orders the targets
@@ -54761,7 +54831,7 @@ fn execute_dml_collecting_inner(
             if SKIP_LOCKED_DML.with(|s| s.get()) {
                 drop_held_targets(db, &mut found);
             }
-            let found = apply_dml_limit(db, *rel, formats, limit.as_deref(), bounds, found)
+            let found = apply_dml_limit(db, *rel, read_formats, limit.as_deref(), bounds, found)
                 .map_err(ExecErr::Eval)?;
             // NOTHING HAS BEEN WRITTEN YET, which is what makes the
             // wait possible: [execute_dml] releases the database's
@@ -54934,7 +55004,11 @@ fn execute_dml_collecting_inner(
                 // N it replaces, and two assignments in one SET list
                 // both see the old row (SQL's simultaneous assignment)
                 if !expr_sets.is_empty() {
-                    let old_values = decode_record(&upgraded, descs);
+                    let mut old_values = decode_record(&upgraded, descs);
+                    if stored_formats_have_key(read_formats) {
+                        old_values.push(Value::Null);
+                        set_page_key(&mut old_values, read_formats, db, page, slot);
+                    }
                     for (fid, e) in &expr_sets {
                         let d = descs.get(*fid).ok_or("field beyond format")?;
                         // THE SET LIST RAISES WHAT THE WHERE RAISES. A
@@ -55140,7 +55214,8 @@ fn execute_dml_collecting_inner(
                 // the PATCHED row is what RETURNING gives back for an
                 // UPDATE (probed: the values AFTER the update)
                 if let Some(a) = affected.as_deref_mut() {
-                    a.descs = descs.clone();
+                    a.set_descs(*rel, descs);
+                    a.keys.push(fire_crab_ods::format::record_key(*rel, recno_of(&work, db.page_size, page, slot)?));
                     a.images.push(img.clone());
                     a.deleted.push(false);
                     // ...and the row as it stood, for a deferred AFTER
@@ -55242,6 +55317,8 @@ fn execute_dml_collecting_inner(
             // AFTER DELETE trigger, once the parent row is gone
             let fk_acts = fk_children.iter().any(|f| f.on_delete.synthesises_trigger());
             let publishing = triggers.iter().any(|t| t.needs_db) || fk_acts;
+            let read_formats = formats;
+            let formats = &without_key(formats);
             let filter = &bind_filter(filter, args)?;
             // a parameterised WHERE keys at EXECUTE, as in the UPDATE arm
             let descs_now: Vec<Descriptor> = formats
@@ -55271,7 +55348,7 @@ fn execute_dml_collecting_inner(
             let found = match gen_filter {
                 Some(g) => {
                     let (rows, last) =
-                        collect_dml_targets_drawing(db, &mut work, *rel, formats, g)?;
+                        collect_dml_targets_drawing(db, &mut work, *rel, read_formats, g)?;
                     if let Some(v) = last {
                         if gen_cached(db, &g.name).is_some() {
                             db.gen_cache.insert(g.name.clone(), v);
@@ -55281,7 +55358,7 @@ fn execute_dml_collecting_inner(
                     }
                     rows
                 }
-                None => collect_dml_targets(db, *rel, formats, filter, index)
+                None => collect_dml_targets(db, *rel, read_formats, filter, index)
                     .map_err(ExecErr::Eval)?,
             };
             // the same wait an UPDATE makes: a row another transaction
@@ -55295,7 +55372,7 @@ fn execute_dml_collecting_inner(
             if SKIP_LOCKED_DML.with(|s| s.get()) {
                 drop_held_targets(db, &mut found);
             }
-            let found = apply_dml_limit(db, *rel, formats, limit.as_deref(), bounds, found)
+            let found = apply_dml_limit(db, *rel, read_formats, limit.as_deref(), bounds, found)
                 .map_err(ExecErr::Eval)?;
             if let Some(other) = blocking_transaction(db, &found) {
                 return Err(ExecErr::Conflict(other));
@@ -55401,7 +55478,8 @@ fn execute_dml_collecting_inner(
                         }
                         img
                     };
-                    a.descs = newest.clone();
+                    a.set_descs(*rel, newest);
+                    a.keys.push(fire_crab_ods::format::record_key(*rel, recno_of(&work, db.page_size, page, slot)?));
                     a.images.push(img.clone());
                     // a DELETE's `images` ARE the old rows; the parallel
                     // slot keeps every consumer's indexing uniform
@@ -56372,11 +56450,14 @@ struct IndexAccess {
     /// the bands are the items of one IN list, which the engine reads and
     /// names as ONE scan of the index
     list: bool,
+    /// the records a WHERE names by their `RDB$DB_KEY` ([key_access]) - read
+    /// where they are, no index at all: `INDEX ()` in a plan. No picks then.
+    records: Option<Vec<u64>>,
 }
 
 impl IndexAccess {
     fn one(pick: IndexPick) -> IndexAccess {
-        IndexAccess { picks: vec![pick], list: false }
+        IndexAccess { picks: vec![pick], list: false, records: None }
     }
     /// A union of bands has no single order to inherit, so navigation
     /// belongs to the single-band case only.
@@ -56384,6 +56465,9 @@ impl IndexAccess {
         matches!(self.picks.as_slice(), [p] if p.navigate)
     }
     fn describe(&self) -> String {
+        if let Some(r) = &self.records {
+            return format!("records={:?}", r);
+        }
         self.picks
             .iter()
             .map(|p| format!("index={} lo={:?} hi={:?} navigate={}", p.op.id, p.lo, p.hi, p.navigate))
@@ -56718,8 +56802,59 @@ fn choose_index(
     order_by: &[OrderKey],
 ) -> Option<IndexAccess> {
     timed("plan:choose-index", || {
+        if let Some(access) = key_access(rel, descs, filter) {
+            return Some(access);
+        }
         choose_index_inner(db, rel, table, descs, filter, sql, order_by)
     })
+}
+
+/// The records a predicate names by their key: every branch of it has an
+/// `RDB$DB_KEY = <constant>`. A constant that is no key of this relation -
+/// another's, of another length, a number - names none, whatever it would
+/// compare as (measured on 2182: x'8000000001' finds nothing, though filled
+/// with zeros it equals a key, and `= 5` does not raise).
+fn key_access(rel: u16, descs: &[Descriptor], filter: &Option<Predicate>) -> Option<IndexAccess> {
+    let fid = descs.len().checked_sub(1)?;
+    fire_crab_ods::format::key_relation(&descs[fid]).filter(|r| *r == rel)?;
+    fn constant(e: &Expr) -> bool {
+        match e {
+            Expr::Hex(_) | Expr::Str(_) | Expr::Int(_) | Expr::Null => true,
+            Expr::OctKey(a, _) | Expr::CarrierEnc(a, _) | Expr::CarrierDec(a, ..) | Expr::Cast(a, ..) => constant(a),
+            Expr::Func(SysFn::MakeDbkey, args) => args.iter().all(constant),
+            _ => false,
+        }
+    }
+    // the bytes themselves, not the zero-filled ones a comparison reads
+    fn bare(e: &Expr) -> &Expr {
+        match e {
+            Expr::OctKey(a, _) | Expr::TextNum(a, _) | Expr::TextNumKey(a, _) => bare(a),
+            e => e,
+        }
+    }
+    let is_key = |e: &Expr| matches!(bare(e), Expr::Col(f) if *f == fid);
+    let mut records = Vec::new();
+    for group in &filter.as_ref()?.groups {
+        let named = group.iter().find_map(|t| match t {
+            Term::TextNumCmp(f, Cmp::Eq, _) if *f == fid => Some(None),
+            Term::ExprCond(c) => {
+                let Cond2::Cmp(a, Cmp::Eq, b) = &**c else { return None };
+                let other = if is_key(a) { b } else if is_key(b) { a } else { return None };
+                if !constant(other) {
+                    return None;
+                }
+                match bare(other).eval(&[]).ok()? {
+                    Value::Text(t) => Some(fire_crab_ods::format::key_record(&t).filter(|(r, _)| *r == rel).map(|(_, n)| n)),
+                    _ => Some(None),
+                }
+            }
+            _ => None,
+        })?;
+        records.extend(named);
+    }
+    records.sort_unstable();
+    records.dedup();
+    Some(IndexAccess { picks: Vec::new(), list: false, records: Some(records) })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -56824,7 +56959,7 @@ fn choose_index_inner(
         }
     }
     let list = one_scan && picks.len() > 1 && picks.iter().all(|p| p.op.id == picks[0].op.id);
-    Some(IndexAccess { picks, list })
+    Some(IndexAccess { picks, list, records: None })
 }
 
 /// Do two resolved expressions compute the same thing? Structural, over
@@ -58568,6 +58703,83 @@ fn fill_format_defaults(
 }
 
 fn select_formats(db: &Database, table: &str, rel: u16) -> Vec<(u8, Vec<Descriptor>)> {
+    let mut formats = stored_formats(db, table, rel);
+    if KEY_WANTED.with(|k| k.get()) && db.has_record_key(table, rel) {
+        if let Some((_, newest)) = formats.iter_mut().max_by_key(|(n, _)| *n) {
+            newest.push(fire_crab_ods::format::key_descriptor(rel));
+        }
+    }
+    formats
+}
+
+thread_local! {
+    /// Does the statement being planned name `RDB$DB_KEY` ([note_key_use])?
+    /// Then every relation it reads has the column [key_column].
+    static KEY_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The text of a statement (or of a body's, a view's) about to be planned:
+/// one that names the record key arms [KEY_WANTED] until the next PREPARE.
+fn note_key_use(sql: &str) {
+    if sql.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"RDB$DB_KEY")) {
+        KEY_WANTED.with(|k| k.set(true));
+    }
+}
+
+const KEY_NAME: &str = "RDB$DB_KEY";
+
+/// The formats as they are stored, without the record key a reader's have.
+fn without_key(formats: &[(u8, Vec<Descriptor>)]) -> Vec<(u8, Vec<Descriptor>)> {
+    let mut formats = formats.to_vec();
+    for (_, d) in &mut formats {
+        d.retain(|d| fire_crab_ods::format::key_relation(d).is_none());
+    }
+    formats
+}
+
+/// The record key of a row a write walk decoded ([decode_stored]), when the
+/// statement's formats carry one.
+fn set_row_key(values: &mut [Value], formats: &[(u8, Vec<Descriptor>)], page_size: usize, page_seq: u32, slot: u16) {
+    let newest = formats.iter().max_by_key(|(n, _)| *n).map(|(_, d)| d.as_slice()).unwrap_or(&[]);
+    if let Some(rel) = newest.last().and_then(fire_crab_ods::format::key_relation) {
+        let recno = page_seq as u64 * fire_crab_ods::format::max_recs_per_dp(page_size) + slot as u64;
+        values[newest.len() - 1] = fire_crab_ods::format::record_key(rel, recno);
+    }
+}
+
+fn stored_formats_have_key(formats: &[(u8, Vec<Descriptor>)]) -> bool {
+    formats.iter().any(|(_, d)| stored_len(d) != d.len())
+}
+
+/// [set_row_key] for a row known by its page.
+fn set_page_key(values: &mut [Value], formats: &[(u8, Vec<Descriptor>)], db: &Database, page: u32, slot: u16) {
+    if stored_formats_have_key(formats) {
+        let seq = fire_crab_ods::page_at(&db.bytes(), db.page_size, page).and_then(DataPage::decode).map(|dp| dp.sequence);
+        if let Some(seq) = seq {
+            set_row_key(values, formats, db.page_size, seq, slot);
+        }
+    }
+}
+
+/// How many of the descriptors are the format's own.
+fn stored_len(descs: &[Descriptor]) -> usize {
+    descs.len() - usize::from(descs.last().is_some_and(|d| fire_crab_ods::format::key_relation(d).is_some()))
+}
+
+/// Is this the record key and no declared column: `*` and an implicit
+/// column list leave it out.
+fn is_key_col(c: &RelationColumn) -> bool {
+    c.name == KEY_NAME
+}
+
+/// The record key as a column of the relation, when its formats carry it.
+fn key_column(formats: &[(u8, Vec<Descriptor>)]) -> Option<RelationColumn> {
+    let (_, newest) = formats.iter().max_by_key(|(n, _)| *n)?;
+    fire_crab_ods::format::key_relation(newest.last()?)?;
+    Some(RelationColumn { name: KEY_NAME.into(), field_id: (newest.len() - 1) as u16, position: u16::MAX })
+}
+
+fn stored_formats(db: &Database, table: &str, rel: u16) -> Vec<(u8, Vec<Descriptor>)> {
     db.meta_memo("select-formats", table, || {
         let mut formats = relation_formats(&db.bytes(), db.page_size, rel);
         if formats.is_empty() {
@@ -61722,7 +61934,7 @@ fn plan_join_bound(
                 for rc in &side.columns {
                     // a merged-away column is the SAME column as one
                     // already emitted - `*` shows it once
-                    if side.merged_away.contains(&rc.field_id) {
+                    if side.merged_away.contains(&rc.field_id) || is_key_col(rc) {
                         continue;
                     }
                     // a computed column would need per-side expression
@@ -63861,6 +64073,10 @@ fn derived_columns_verdict(
         // FROM T2 X WHERE X.ID = 2) FROM T1 T) D` answers X - describe
         // `name: X table: T2` - where `(SELECT MAX(X.X) ..)` is unnamed);
         // keying on the missing `expr` called it unnamed
+        // (nor is the record key a field: it needs an alias)
+        if c.name == KEY_NAME {
+            return true;
+        }
         let plain = c.relation.is_some() && c.fname.is_some();
         !plain && c.fname.as_deref().unwrap_or(c.name.as_str()) == c.name.as_str()
     }) {
@@ -64232,6 +64448,9 @@ fn recursive_cte_verdict(name: &str, source: &str) -> Option<EvalErr> {
 // compiler evaluates those right to left ([QualCtx::operand]).
 // -------------------------------------------------------------------
 
+/// The columns of a query by name, each with the family of its type.
+type ContextColumns = std::rc::Rc<Vec<(String, Option<Fam>)>>;
+
 /// One name a qualified reference may resolve through at one query
 /// level: a FROM item's alias, or an unaliased item's relation name -
 /// with its schema when it is a base relation, so `PUBLIC.T.C` resolves
@@ -64248,6 +64467,10 @@ struct ScopeQual {
     /// -206 `"T"."NOPE"` too); None for a CTE, a procedure, a derived
     /// table - shapes whose columns this reader does not know
     relation: Option<String>,
+    /// the columns of a derived table or a CTE, which the diagnosis reads
+    /// off the plan of its query ([QualCtx::query_columns]); None where
+    /// that query does not plan on its own, and for any other scan
+    columns: Option<ContextColumns>,
     /// where the engine's pass PUSHED this context on its level's stack
     /// ([from_push_order]) - the order an ambiguous bare name lists its
     /// candidates in; `usize::MAX` where the diagnosis did not work it out
@@ -64278,6 +64501,10 @@ struct QualCtx<'a> {
     /// bodies the scan plans ahead of the FROM
     dbo: &'a Option<Database>,
     ctes: Vec<String>,
+    /// ...and for each the list up to it, `WITH .. AS (..) `, then the same
+    /// list with only the first member of its own query: the columns of a
+    /// recursive one whose other member is at fault
+    cte_lists: Vec<[String; 2]>,
     /// check the TOP level's derived tables too: the statement locks
     /// (`WITH LOCK`), and the engine's column checks come before its
     /// lock checks (measured: `(SELECT ID, ID FROM T) WITH LOCK` is the
@@ -64326,6 +64553,7 @@ fn first_unresolved_qualifier(sql: &str, dbo: &Option<Database>) -> Option<EvalE
         db,
         dbo,
         ctes: Vec::new(),
+        cte_lists: Vec::new(),
         check_top,
         bare: false,
         deferred: std::cell::RefCell::new(None),
@@ -64466,13 +64694,54 @@ impl QualCtx<'_> {
         // (a name bound twice - an outer level's too - is left to the
         // planner, since which context the engine picks is not measured)
         if let (Some(col), [one]) = (column, hits.as_slice()) {
-            if let Some(rel) = one.relation.as_deref() {
-                if let Some(meta) = self.db.relation_meta(rel) {
-                    return find_col(&meta.columns, col).is_some();
-                }
+            if let Some(has) = self.holds(one, col) {
+                return has;
             }
         }
         true
+    }
+
+    /// Has a context a column of that name? None where its columns are not
+    /// known.
+    fn holds(&self, q: &ScopeQual, name: &str) -> Option<bool> {
+        if let Some(cols) = &q.columns {
+            return Some(cols.iter().any(|(c, _)| c == name));
+        }
+        Some(find_col(&self.db.relation_meta(q.relation.as_deref()?)?.columns, name).is_some())
+    }
+
+    /// How many columns a context's `*` is.
+    fn width(&self, q: &ScopeQual) -> Option<usize> {
+        if let Some(cols) = &q.columns {
+            return Some(cols.len());
+        }
+        Some(self.db.relation_meta(q.relation.as_deref()?)?.columns.iter().filter(|c| !is_key_col(c)).count())
+    }
+
+    /// The column names a query answers with, where it plans on its own.
+    fn query_columns(&self, sql: &str) -> Option<ContextColumns> {
+        // (planned beside the statement: what it would warn of is not said)
+        let warnings = PREPARE_WARNINGS.take();
+        let plan = plan_query_inner(sql, self.dbo, &mut Vec::new());
+        PREPARE_WARNINGS.set(warnings);
+        let cols = output_cols_of(&plan?);
+        (!cols.is_empty()).then(|| std::rc::Rc::new(cols.into_iter().map(|c| (c.name.clone(), fam_of_desc(&desc_of_projcol(&c)))).collect()))
+    }
+
+    /// ...a CTE's.
+    fn cte_columns(&self, name: &str) -> Option<ContextColumns> {
+        let at = self.ctes.iter().position(|c| c == name)?;
+        self.cte_lists.get(at)?.iter().find_map(|l| self.query_columns(&format!("{l}SELECT * FROM \"{name}\"")))
+    }
+
+    /// ...a derived table's, under the names its own list declares.
+    fn derived_columns(&self, whole: &str) -> Option<ContextColumns> {
+        let (inner, _, declared) = parse_derived_table(whole)?;
+        let cols = self.query_columns(inner)?;
+        match declared.len() {
+            0 => Some(cols),
+            n => (n == cols.len()).then(|| std::rc::Rc::new(declared.into_iter().zip(cols.iter().map(|c| c.1)).collect())),
+        }
     }
 
     /// A SELECT (one query, or a UNION of them, each member in order).
@@ -64581,8 +64850,12 @@ impl QualCtx<'_> {
         let mut quals: Vec<ScopeQual> = Vec::new();
         for tr in &items {
             if tr.table.starts_with('(') {
-                if let Some(a) = tr.alias.as_ref().filter(|a| !a.is_empty()) {
-                    quals.push(ScopeQual { name: a.clone(), schema: None, relation: None, push: usize::MAX });
+                let columns = self.bare.then(|| self.derived_columns(tr.whole)).flatten();
+                // (the diagnosis binds a nameless one too: its columns
+                // answer to a bare name)
+                let alias = tr.alias.clone().filter(|a| !a.is_empty()).or(columns.is_some().then(String::new));
+                if let Some(a) = alias {
+                    quals.push(ScopeQual { name: a, schema: None, relation: None, columns, push: usize::MAX });
                 }
                 continue;
             }
@@ -64606,9 +64879,10 @@ impl QualCtx<'_> {
                 None
             };
             let relation = is_relation.then(|| tr.table.clone());
+            let columns = (is_cte && self.bare).then(|| self.cte_columns(&tr.table)).flatten();
             match &tr.alias {
-                Some(a) => quals.push(ScopeQual { name: a.clone(), schema: None, relation, push: usize::MAX }),
-                None => quals.push(ScopeQual { name: tr.table.clone(), schema, relation, push: usize::MAX }),
+                Some(a) => quals.push(ScopeQual { name: a.clone(), schema: None, relation, columns, push: usize::MAX }),
+                None => quals.push(ScopeQual { name: tr.table.clone(), schema, relation, columns, push: usize::MAX }),
             }
         }
         // THE DIAGNOSIS resolves bare names, so it needs every context of
@@ -64674,7 +64948,9 @@ impl QualCtx<'_> {
                 if let Some(close) = matching_paren(tr.span.as_bytes(), 0) {
                     let inner = tr.span[1..close].trim();
                     if self.up_of(inner).starts_with("SELECT") {
-                        match self.select(inner, &scopes) {
+                        // (the diagnosis has every context's columns, and
+                        // no item of this FROM is in a derived body's scope)
+                        match self.select(inner, if self.bare { outer } else { &scopes }) {
                             QualScan::Clean => {}
                             other => return other,
                         }
@@ -64833,9 +65109,7 @@ impl QualCtx<'_> {
         // the select list's width, `*` and `X.*` expanded
         let level = scopes.last().map(|l| &l[..]).unwrap_or(&[]);
         let width = || -> Option<usize> {
-            let cols_of = |q: &ScopeQual| -> Option<usize> {
-                Some(self.db.relation_meta(q.relation.as_deref()?)?.columns.len())
-            };
+            let cols_of = |q: &ScopeQual| self.width(q);
             let mut n = 0usize;
             for b in &bodies {
                 if *b == "*" {
@@ -65022,9 +65296,10 @@ impl QualCtx<'_> {
     /// does not know stands aside.
     fn select_lookup<'t>(&self, name: &str, items: &[&'t str], scopes: &[Vec<ScopeQual>]) -> Lookup<'t> {
         let level = scopes.last().map(|l| &l[..]).unwrap_or(&[]);
-        if level.iter().any(|q| q.relation.is_none()) {
+        if level.iter().any(|q| q.relation.is_none() && q.columns.is_none()) {
             return Lookup::Aside;
         }
+        let field_kind = |qi: usize| if level[qi].columns.is_some() { "a derived field" } else { "a field" };
         let mut hits: Vec<(&'static str, GroupKey, &'t str)> = Vec::new();
         for item in items {
             let (body, alias) = diag_split_alias(item);
@@ -65052,12 +65327,10 @@ impl QualCtx<'_> {
             };
             if let Some(ctxs) = star_of {
                 for qi in ctxs {
-                    let Some(meta) = level[qi].relation.as_deref().and_then(|r| self.db.relation_meta(r)) else {
-                        return Lookup::Aside;
-                    };
-                    if find_col(&meta.columns, name).is_some() {
+                    let Some(has) = self.holds(&level[qi], name) else { return Lookup::Aside };
+                    if has {
                         let key = GroupKey { norm: String::new(), col: Some(Placed::At(qi, name.to_string())) };
-                        hits.push(("a field", key, ""));
+                        hits.push((field_kind(qi), key, ""));
                     }
                 }
                 continue;
@@ -65069,7 +65342,10 @@ impl QualCtx<'_> {
             let [t] = toks.as_slice() else { continue };
             if t.parts.last().map(|p| p.0.as_str()) == Some(name) {
                 match self.group_key(body, scopes) {
-                    Some(k) => hits.push(("a field", k, body)),
+                    Some(k) => {
+                        let kind = if let Some(Placed::At(qi, _)) = &k.col { field_kind(*qi) } else { "a field" };
+                        hits.push((kind, k, body))
+                    }
                     None => return Lookup::Aside,
                 }
             }
@@ -65152,11 +65428,10 @@ impl QualCtx<'_> {
         for level in scopes.iter().rev() {
             let mut hits: Vec<&ScopeQual> = Vec::new();
             for q in level {
-                let Some(meta) = q.relation.as_deref().and_then(|r| self.db.relation_meta(r)) else {
-                    return BareVerdict::Aside;
-                };
-                if find_col(&meta.columns, name).is_some() {
-                    hits.push(q);
+                match self.holds(q, name) {
+                    Some(true) => hits.push(q),
+                    Some(false) => {}
+                    None => return BareVerdict::Aside,
                 }
             }
             match hits.len() {
@@ -65169,6 +65444,13 @@ impl QualCtx<'_> {
                     hits.sort_by_key(|q| q.push);
                     let mut named: Vec<String> = Vec::new();
                     for q in &hits {
+                        if q.columns.is_some() {
+                            if q.name.is_empty() {
+                                return BareVerdict::Aside;
+                            }
+                            named.push(format!("derived table \"{}\"", q.name));
+                            continue;
+                        }
                         let rel = q.relation.as_deref().unwrap_or_default();
                         let Some(sch) = relation_schema(self.db, rel) else { return BareVerdict::Aside };
                         let kind = if is_view(self.db, rel) { "view" } else { "table" };
@@ -65212,8 +65494,7 @@ impl QualCtx<'_> {
                 for (li, level) in scopes.iter().enumerate().rev() {
                     let mut hit = None;
                     for (qi, q) in level.iter().enumerate() {
-                        let meta = self.db.relation_meta(q.relation.as_deref()?)?;
-                        if find_col(&meta.columns, name).is_some() {
+                        if self.holds(q, name)? {
                             if hit.is_some() {
                                 return None;
                             }
@@ -66271,6 +66552,8 @@ impl QualCtx<'_> {
             }
             let Some(close) = matching_paren(b, i) else { return QualScan::Aside };
             bodies.push(&body[i + 1..close]);
+            let seed = find_word_depth0(&up[i + 1..close], "UNION", 0).map_or(close, |u| i + 1 + u);
+            self.cte_lists.push([format!("{} ", &body[..=close]), format!("{}) ", &body[..seed])]);
             i = close + 1;
             ws(&mut i);
             if b.get(i) == Some(&b',') {
@@ -66300,7 +66583,7 @@ impl QualCtx<'_> {
         let schema = relation_schema(self.db, &tr.table)?;
         let relation = Some(tr.table.clone());
         Some(vec![match &tr.alias {
-            Some(a) => ScopeQual { name: a.clone(), schema: None, relation, push: 0 },
+            Some(a) => ScopeQual { name: a.clone(), schema: None, relation, columns: None, push: 0 },
             None => ScopeQual {
                 name: tr.table.clone(),
                 schema: Some(match tr.schema {
@@ -66309,6 +66592,7 @@ impl QualCtx<'_> {
                     None => schema,
                 }),
                 relation,
+                columns: None,
                 push: 0,
             },
         }])
@@ -67094,7 +67378,11 @@ impl QualCtx<'_> {
             return None;
         }
         let Placed::At(qi, col) = self.place_column(&toks[0].parts, scopes)? else { return None };
-        let rel = scopes.last()?.get(qi)?.relation.clone()?;
+        let context = scopes.last()?.get(qi)?;
+        if let Some(cols) = &context.columns {
+            return cols.iter().find(|(c, _)| *c == col)?.1;
+        }
+        let rel = context.relation.clone()?;
         let meta = self.db.relation_meta(&rel)?;
         let fid = find_col(&meta.columns, &col)?.field_id as usize;
         let d = meta.formats.last()?.1.get(fid)?;
@@ -67563,6 +67851,7 @@ fn diagnose_refusal_inner(sql: &str, dbo: &Option<Database>) -> Option<EvalErr> 
         db,
         dbo,
         ctes: Vec::new(),
+        cte_lists: Vec::new(),
         check_top: false,
         bare: true,
         deferred: std::cell::RefCell::new(None),
@@ -67571,6 +67860,7 @@ fn diagnose_refusal_inner(sql: &str, dbo: &Option<Database>) -> Option<EvalErr> 
     };
     let scan = match head.as_str() {
         "SELECT" => ctx.select(body, &[]),
+        "WITH" => ctx.with(body),
         "UPDATE" => ctx.update(body),
         "DELETE" => ctx.delete(body),
         _ => QualScan::Aside,
@@ -67608,6 +67898,7 @@ fn diagnose_refusal_inner(sql: &str, dbo: &Option<Database>) -> Option<EvalErr> 
                     name: tr.alias.clone().unwrap_or_else(|| tr.table.clone()),
                     schema: None,
                     relation: Some(tr.table.clone()),
+                    columns: None,
                     push: 0,
                 });
             }
@@ -67640,6 +67931,7 @@ fn insert_verdict(sql: &str, body: &str, dbo: &Option<Database>) -> Option<EvalE
         db,
         dbo,
         ctes: Vec::new(),
+        cte_lists: Vec::new(),
         check_top: false,
         bare: true,
         deferred: std::cell::RefCell::new(None),
@@ -67697,7 +67989,7 @@ fn insert_verdict(sql: &str, body: &str, dbo: &Option<Database>) -> Option<EvalE
         // stores one value, two are 21S01)
         None => {
             let computed = computed_sources(db, &table);
-            meta.columns.iter().filter(|c| !computed.contains_key(&(c.field_id as usize))).count()
+            meta.columns.iter().filter(|c| !is_key_col(c) && !computed.contains_key(&(c.field_id as usize))).count()
         }
     };
     if ncols != vals.len() {
@@ -71244,6 +71536,7 @@ fn plan_query(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>) {
 }
 
 fn plan_query_outer(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>) {
+    note_key_use(sql);
     USER_FNS.with(|m| *m.borrow_mut() = db.as_ref().map(user_function_sigs).unwrap_or_default());
     PLAN_IMAGE.with(|c| {
         *c.borrow_mut() = db.as_ref().map(|d| (d.bytes(), d.page_size));
@@ -71590,14 +71883,22 @@ fn cast_int_literal_arg(t: &str) -> Option<i64> {
 /// answers under a NONE caller, where the literal arrives typed). A
 /// non-ASCII one is a value of its own set, which this list of plain
 /// values cannot carry, and refuses as before.
-/// `x'4142'` as a call argument, where its octets are ASCII - the same text
-/// in every set ([cast_ascii_text_arg]).
-fn ascii_hex_arg(t: &str) -> Option<String> {
+/// `x'4142'` as a call argument: the text its octets are where they are
+/// ASCII, the same in every set ([cast_ascii_text_arg]); else the octets
+/// after the mark that [bind_proc_args] reads their set by.
+fn hex_arg(t: &str) -> Option<String> {
     let chars: Vec<char> = t.chars().collect();
     let mut pos = 0;
-    let bytes = take_hex_literal(&chars, &mut pos).filter(|b| pos == chars.len() && b.is_ascii())?;
-    String::from_utf8(bytes).ok()
+    let bytes = take_hex_literal(&chars, &mut pos).filter(|_| pos == chars.len())?;
+    match String::from_utf8(bytes) {
+        Ok(t) if t.is_ascii() => Some(t),
+        Ok(t) => Some(format!("{}{}", OCTETS_ARG, fire_crab_ods::intl::carrier_decode(t.as_bytes()))),
+        Err(e) => Some(format!("{}{}", OCTETS_ARG, fire_crab_ods::intl::carrier_decode(e.as_bytes()))),
+    }
 }
+
+/// The mark of [hex_arg]: two noncharacters, which no text holds.
+const OCTETS_ARG: &str = "\u{10FFFF}\u{FFFE}";
 
 fn cast_ascii_text_arg(t: &str) -> Option<String> {
     let up = t.to_ascii_uppercase();
@@ -71797,7 +72098,7 @@ fn parse_call_args(text: &str, allow_placeholder: bool, clock: bool) -> Option<V
                 Some(Some(Value::Int(n)))
             } else if let Some(n) = cast_int_literal_arg(t) {
                 Some(Some(Value::Int(n)))
-            } else if let Some(txt) = cast_ascii_text_arg(t).or_else(|| ascii_hex_arg(t)) {
+            } else if let Some(txt) = cast_ascii_text_arg(t).or_else(|| hex_arg(t)) {
                 Some(Some(Value::Text(txt)))
             } else if let Some(v) = typed_literal_arg(t).or_else(|| clock.then(|| bare_clock(t)).flatten()) {
                 Some(Some(v))
@@ -72080,7 +72381,7 @@ fn expand_qualified_stars(proj_s: &str, table_s: &str, db: &Database, db_opt: &O
             // is MSG, X; `.. S.*, P.* FROM S1 S, P1 P` is MSG, ID, V, X)
             m.outs.iter().map(|o| o.name.clone()).collect()
         } else {
-            db.columns(&tr.table).iter().map(|c| c.name.clone()).collect()
+            db.stored_columns(&tr.table).iter().map(|c| c.name.clone()).collect()
         };
         if cols.is_empty() || cols.iter().any(|c| c.is_empty() || c.contains('.')) {
             return None;
@@ -72604,11 +72905,20 @@ fn plan_view(db: &Option<Database>, dbr: &Database, name: &str) -> Option<(Plan,
     // 1.234567890123456789012345678901235E+34 (the top-level statement
     // folds all five: 0.1, 1.1, 0.1, 0 and 22000); a COMPUTED BY of the
     // first, third and fourth alike.
+    // `RDB$DB_KEY` of the view, where the statement names one: its bases'
+    // keys as one item more, planned with the rest ([with_view_key])
+    let keyed = KEY_WANTED.with(|k| k.get()).then(|| with_view_key(dbr, body)).flatten();
+    let has_key = keyed.is_some();
+    let body = keyed.as_deref().unwrap_or(body);
     let mut inner = with_runtime_double_casts(|| plan_query_inner_ctx(body, db, &mut vparams, true))?;
     if !vparams.is_empty() || matches!(inner, Plan::Refused) {
         return None;
     }
     let mut cols = output_cols_of(&inner);
+    let mut names = vd.cols.clone();
+    if has_key && !names.is_empty() {
+        names.push(KEY_NAME.into());
+    }
     if cols.is_empty() {
         return None;
     }
@@ -72619,7 +72929,7 @@ fn plan_view(db: &Option<Database>, dbr: &Database, name: &str) -> Option<(Plan,
     // Re-read from its source text the star named the base's columns as
     // they are NOW, the counts no longer agreed and every read refused.
     // The star is spelled as the view's base fields and planned again.
-    if !vd.cols.is_empty() && vd.cols.len() != cols.len() {
+    if !names.is_empty() && names.len() != cols.len() {
         let body2 = star_as_view_bases(dbr, name, body)?;
         vparams.clear();
         inner = with_runtime_double_casts(|| plan_query_inner_ctx(&body2, db, &mut vparams, true))?;
@@ -72651,11 +72961,11 @@ fn plan_view(db: &Option<Database>, dbr: &Database, name: &str) -> Option<(Plan,
     // A view NAMES its own columns - `CREATE VIEW V (A, B) AS SELECT
     // ID, SALARY ...` - and the catalog holds those names whether they
     // were written or inherited. The body supplies only the values.
-    if !vd.cols.is_empty() {
-        if vd.cols.len() != cols.len() {
+    if !names.is_empty() {
+        if names.len() != cols.len() {
             return None;
         }
-        for (c, n) in cols.iter_mut().zip(vd.cols.iter()) {
+        for (c, n) in cols.iter_mut().zip(names.iter()) {
             c.name = n.clone();
             // the view column STOPS base-name propagation - unlike a
             // derived table, whose base name shines through (probed:
@@ -72664,6 +72974,57 @@ fn plan_view(db: &Option<Database>, dbr: &Database, name: &str) -> Option<(Plan,
         }
     }
     Some((inner, cols))
+}
+
+/// A view's body with the view's record key as one more item. Measured on
+/// 2182: the keys of its relations one after another, the LAST of the FROM
+/// first (RecordKeyNode::catenateNodes pops a stack); a relation without a
+/// row there (an outer join's) counts as eight zero bytes. None for a body
+/// whose item more would change its rows or that this does not place: a
+/// union, a DISTINCT, a grouped select, a FROM of anything but relations.
+fn with_view_key(db: &Database, body: &str) -> Option<String> {
+    let (item, _) = view_key_item(db, body)?;
+    let (proj, ..) = split_query(body)?;
+    let at = proj.trim_end().as_ptr() as usize + proj.trim_end().len() - body.as_ptr() as usize;
+    Some(format!("{}, {} AS {} {}", &body[..at], item, KEY_NAME, &body[at..]))
+}
+
+/// ...the item, and how many keys it is long.
+fn view_key_item(db: &Database, body: &str) -> Option<(String, usize)> {
+    let up = mask_literals(&body.to_ascii_uppercase());
+    let (proj, table, _, group, having, _) = split_query(body)?;
+    if group.is_some()
+        || having.is_some()
+        || proj.trim().starts_with('*')
+        || find_word_depth0(&up, "UNION", 0).is_some()
+        || find_word(&mask_literals(&proj.to_ascii_uppercase()), "DISTINCT", 0) == Some(0)
+        || find_word_depth0(&up, "WITH", 0) == Some(0)
+        || ["COUNT", "SUM", "AVG", "MIN", "MAX", "LIST"].iter().any(|w| find_word_depth0(&mask_literals(&proj.to_ascii_uppercase()), w, 0).is_some())
+    {
+        return None;
+    }
+    let (base, steps) = parse_from(table)?;
+    let outer = steps.iter().any(|(k, ..)| !matches!(k, JoinKind::Inner));
+    let mut keys = Vec::new();
+    let mut n = 0;
+    for tr in std::iter::once(&base).chain(steps.iter().map(|(_, r, _, _)| r)) {
+        if tr.table.contains('(') {
+            return None;
+        }
+        let own = match view_of(db, &tr.table) {
+            Some(v) => view_key_item(db, strip_check_option(&v.source).0)?.1,
+            None if db.stored_columns(&tr.table).is_empty() => return None,
+            None => 1,
+        };
+        n += own;
+        let key = format!("{}.{}", render_canon_ref(tr.key()), KEY_NAME);
+        keys.push(if outer { format!("COALESCE({key}, X'{}')", "00".repeat(own * 8)) } else { key });
+    }
+    if keys.len() == 1 {
+        return Some((keys.remove(0), n));
+    }
+    keys.reverse();
+    Some((format!("CAST({} AS CHAR({}) CHARACTER SET OCTETS)", keys.join(" || "), n * 8), n))
 }
 
 /// A view body `SELECT * FROM <one relation> ..` with its star spelled as
@@ -73035,7 +73396,7 @@ fn plan_over_source(
     let proj_params = renumber_proj_params_from(&mut proj_parsed, param_base);
     match proj_parsed {
         Proj::Star => {
-            for (i, c) in cols.iter().enumerate() {
+            for (i, c) in cols.iter().enumerate().filter(|(_, c)| c.name != KEY_NAME) {
                 // the inner relation shines through; the binding alias
                 // is OVERWRITTEN - outermost wins (probed: an inner
                 // `T QI` is replaced by the derived table's DT), and it
@@ -73763,7 +74124,7 @@ fn view_of_uncached(db: &Database, name: &str) -> Option<ViewDef> {
     // VIEW numbers the field ids alike, but a gbak restore numbers them as
     // the file's records arrive (widest first), and paired by id an
     // engine-restored `SELECT I, V, I * 2` read I * 2 as I
-    let mut cols: Vec<(u16, String)> = db.columns(name)
+    let mut cols: Vec<(u16, String)> = db.stored_columns(name)
         .iter()
         .map(|c| (c.position, c.name.clone()))
         .collect();
@@ -81969,6 +82330,7 @@ fn plan_query_inner_at_body(
     }
     PLAN_BODY_DEPTH.with(|d| d.set(d.get() + 1));
     let _depth = Depth;
+    note_key_use(sql);
     let trace = std::env::var("FC_SRV_TRACE").is_ok();
     // UNLIST(..) in a FROM, its arguments known: the rows it yields
     // ([rewrite_unlist])
@@ -82441,6 +82803,15 @@ fn plan_query_inner_at_body(
                 // order is a wrong answer, which outranks the speed of a
                 // shape this server was only fast at because it was
                 // answering in the wrong order.
+                // (no row to walk from: the branch still has to be a query)
+                if seed_rows.is_empty() {
+                    let none = BoundSrc::Rows(Vec::new());
+                    match plan_over_source(&rec_sql, name, &cols, none, db, &mut Vec::new(), Some(name)) {
+                        None | Some(Plan::Refused) => return Some(Plan::Refused),
+                        Some(e @ Plan::RefusedEval(_)) => return Some(e),
+                        Some(_) => {}
+                    }
+                }
                 let mut acc: Vec<Vec<Value>> = Vec::with_capacity(seed_rows.len());
                 let mut stack: Vec<(Vec<Value>, usize)> =
                     seed_rows.into_iter().rev().map(|r| (r, 1usize)).collect();
@@ -86060,7 +86431,7 @@ fn expr_nullable(e: &Expr, is_nn: &dyn Fn(usize) -> bool) -> bool {
             arms.iter().any(|(_, x)| expr_nullable(x, is_nn))
                 || els.as_ref().map_or(true, |x| expr_nullable(x, is_nn))
         }
-        Expr::Func(SysFn::GetContext, _) => true,
+        Expr::Func(SysFn::GetContext | SysFn::MakeDbkey, _) => true,
         Expr::GenDraw(name, _) => !is_random(name),
         Expr::Func(_, args) => args.iter().any(|a| expr_nullable(a, is_nn)),
         // a function's RETURN is always nullable (probed)
@@ -89307,6 +89678,17 @@ fn for_each_2pc_on(
     // and STOPS when the sink does, reading the first n rather than every
     // one the range names. A `FIRST 10` over a 200,000-row index that
     // built a 200,000-entry Vec to read ten now builds none.
+    for recno in access.records.iter().flatten() {
+        for values in records_at_in_with(image, page_size, formats, defaults, pages, per_page, &[*recno], view) {
+            fire_crab_ods::relstats::idx(rel, 1);
+            if matches!(sink(values)?, Flow::Stop) {
+                return Ok((Flow::Stop, view.limbo.get()));
+            }
+        }
+        if view.limbo.get() != 0 {
+            return Ok((Flow::Continue, view.limbo.get()));
+        }
+    }
     if access.navigate() {
         let pick = &access.picks[0];
         let mut outcome: Result<Flow, EvalErr> = Ok(Flow::Continue);
@@ -89612,6 +89994,7 @@ impl<'a> ReadView<'a> {
         formats: &[(u8, Vec<Descriptor>)],
         defaults: &[(usize, Value)],
         r: &fire_crab_ods::RecordHeader,
+        page_seq: u32,
     ) -> Option<Vec<Value>> {
         let (image, format) = self.version(bytes, page_size, r)?;
         let descs = formats
@@ -89634,7 +90017,12 @@ impl<'a> ReadView<'a> {
         // rewriting every row ([fill_format_defaults]). `defaults` is
         // the newest format's section; an empty one leaves the short
         // vector exactly as it was.
-        Some(fill_format_defaults(values, newest.len(), defaults))
+        let mut values = fill_format_defaults(values, newest.len(), defaults);
+        if let Some(rel) = newest.last().and_then(fire_crab_ods::format::key_relation) {
+            let recno = page_seq as u64 * fire_crab_ods::format::max_recs_per_dp(page_size) + r.slot as u64;
+            values[newest.len() - 1] = fire_crab_ods::format::record_key(rel, recno);
+        }
+        Some(values)
     }
 
 }
@@ -89820,7 +90208,7 @@ impl StreamCursor {
             while self.si < recs.len() {
                 let r = &recs[self.si];
                 self.si += 1;
-                let Some(values) = view.values(&self.image, db.page_size, &self.formats, &self.defaults, r) else {
+                let Some(values) = view.values(&self.image, db.page_size, &self.formats, &self.defaults, r, dp.sequence) else {
                     if view.limbo.get() != 0 {
                         let e = EvalErr::RecInLimbo(view.limbo.get());
                         if out.is_empty() {
@@ -90568,7 +90956,7 @@ fn frozen_side_rows(
             continue;
         };
         for r in dp.records() {
-            let Some(mut values) = view.values(image, page_size, formats, defaults, &r) else {
+            let Some(mut values) = view.values(image, page_size, formats, defaults, &r, dp.sequence) else {
                 if view.limbo.get() != 0 {
                     return Err(EvalErr::RecInLimbo(view.limbo.get()));
                 }
@@ -90767,7 +91155,7 @@ fn records_at_in_with(
         // `records()` skips released slots, so nth() shifts after a
         // garbage collection and fetches the wrong record entirely.
         let Some(r) = dp.record(slot as u16) else { continue };
-        let Some(values) = view.values(bytes, page_size, formats, defaults, &r) else { continue };
+        let Some(values) = view.values(bytes, page_size, formats, defaults, &r, seq) else { continue };
         out.push(values);
     }
     out
@@ -90836,7 +91224,7 @@ fn for_each_record_while<F: FnMut(&[Value]) -> Flow>(
             continue;
         };
         for r in dp.records() {
-            let Some(values) = view.values(&db_image, db.page_size, formats, &defaults, &r) else {
+            let Some(values) = view.values(&db_image, db.page_size, formats, &defaults, &r, dp.sequence) else {
                 if view.limbo.get() != 0 {
                     return view.limbo.get();
                 }
@@ -90987,7 +91375,7 @@ fn for_each_record<F: FnMut(&[Value])>(
             continue;
         };
         for r in dp.records() {
-            let Some(values) = view.values(&db_image, db.page_size, formats, &defaults, &r) else {
+            let Some(values) = view.values(&db_image, db.page_size, formats, &defaults, &r, dp.sequence) else {
                 if view.limbo.get() != 0 {
                     return view.limbo.get();
                 }
@@ -97067,13 +97455,15 @@ fn answer_prepare(
             let scale = blob_out_charset(&c, &att);
             let (sql_type, sub_type, scale, length) =
                 bind_describe(c.sql_type, c.sub_type, c.scale, c.length).unwrap_or((c.sql_type, sub_type, scale, length));
+            // (the record key is announced by its short name)
+            let shown = |n: String| if n == KEY_NAME { "DB_KEY".to_string() } else { n };
             Var {
                 sql_type,
                 sub_type,
                 scale,
                 length,
-                fname: c.fname.clone().unwrap_or_else(|| c.name.clone()),
-                name: c.name,
+                fname: shown(c.fname.clone().unwrap_or_else(|| c.name.clone())),
+                name: shown(c.name),
                 relation: c.relation.unwrap_or_default(),
                 rel_alias: c.rel_alias.unwrap_or_default(),
             }
@@ -106159,6 +106549,9 @@ enum SysFn {
     /// OCTETS. The u8 as above.
     UuidToChar(u8),
     CharToUuid(u8),
+    /// MAKE_DBKEY(relation, record [, data page [, pointer page]]):
+    /// CHAR(8) OCTETS, the record key those make ([make_dbkey])
+    MakeDbkey,
     /// RAND(): a DOUBLE in 0..=1, over one [RANDOM_DRAW]; GEN_UUID([4 |
     /// 7]): CHAR(16) OCTETS, over two
     Rand,
@@ -106420,6 +106813,7 @@ impl SysFn {
             SysFn::Base64Decode(_) => "BASE64_DECODE",
             SysFn::UuidToChar(_) => "UUID_TO_CHAR",
             SysFn::CharToUuid(_) => "CHAR_TO_UUID",
+            SysFn::MakeDbkey => "MAKE_DBKEY",
             SysFn::Rand => "RAND",
             SysFn::GenUuid(_) => "GEN_UUID",
             SysFn::CryptHash(..) => "CRYPT_HASH",
@@ -108645,6 +109039,7 @@ fn sysfn_named(word: &str) -> Option<SysFn> {
         "BASE64_DECODE" => SysFn::Base64Decode(NO_CS),
         "UUID_TO_CHAR" => SysFn::UuidToChar(NO_CS),
         "CHAR_TO_UUID" => SysFn::CharToUuid(NO_CS),
+        "MAKE_DBKEY" => SysFn::MakeDbkey,
         // the algorithm is a placeholder; parse_sysfn_call reads it
         "CRYPT_HASH" => SysFn::CryptHash(CryptAlgo::Md5, NO_CS),
         _ => return None,
@@ -109166,6 +109561,7 @@ fn parse_sysfn_call(up: &str, b: &[char], pos: &mut usize) -> Option<RawExpr> {
         SysFn::HexEncode(_) | SysFn::HexDecode(_) | SysFn::Base64Encode(_) | SysFn::Base64Decode(_) => (1, 1),
         SysFn::UuidToChar(_) | SysFn::CharToUuid(_) | SysFn::Rand => (1, 1),
         SysFn::GenUuid(_) => (2, 2),
+        SysFn::MakeDbkey => (2, 4),
         // evlMaxMinValue takes one argument or more (MAXVALUE(5) is 5)
         SysFn::MaxMin(_) => (1, usize::MAX),
         SysFn::BlobAppend => (2, usize::MAX),
@@ -122694,6 +123090,58 @@ fn hex_decode(b: &[u8]) -> Result<Vec<u8>, EvalErr> {
     Ok(out)
 }
 
+/// evlMakeDbkey over the database the statement runs on: a relation by its
+/// name (a schema before it, each folded or quoted as in a statement) or its
+/// id, a record number, and the data page and the pointer page it counts
+/// from. Measured on 2182: a NULL argument, a number below -1 in all and an
+/// id past 65535 are NULL; a name that is no relation's is *table .. is not
+/// defined*.
+fn make_dbkey(vs: &[Value]) -> Result<Value, EvalErr> {
+    use fire_crab_ods::format::{data_pages_per_pp, max_recs_per_dp, record_key};
+    let Some((image, page_size)) = BLOB_CTX.with(|c| c.borrow().clone()) else { return Err(EvalErr::Unsupported) };
+    let rel = match &vs[0] {
+        Value::Text(t) => {
+            let (parts, span) = split_name_parts(t.trim(), 2).ok_or(EvalErr::Unsupported)?;
+            if span != t.trim().len() {
+                return Err(EvalErr::Unsupported);
+            }
+            let canon = |p: &NamePart<'_>| if p.1 { p.0.replace("\"\"", "\"") } else { p.0.to_ascii_uppercase() };
+            let name = canon(parts.last().ok_or(EvalErr::Unsupported)?);
+            let schema = parts.len().checked_sub(2).map(|i| canon(&parts[i]));
+            let found = fire_crab_ods::resolve_relation(&image, page_size, &name).filter(|id| match schema.as_deref() {
+                None => true,
+                // (ids below 128 are the system's)
+                Some("SYSTEM") => *id < 128,
+                Some("PUBLIC") => *id >= 128,
+                Some(_) => false,
+            });
+            match found {
+                Some(id) => id,
+                None => {
+                    let schema = schema.unwrap_or_else(|| "PUBLIC".into());
+                    return Err(EvalErr::Bare(335544395, vec![ErrArg::Str(format!("\"{}\".\"{}\"", schema, name))]));
+                }
+            }
+        }
+        v => match u16::try_from(arg_int64(v, 0)?) {
+            Ok(id) => id,
+            Err(_) => return Ok(Value::Null),
+        },
+    };
+    let mut n = arg_int64(&vs[1], 0)? as i128;
+    let page = vs.get(2).map_or(Ok(0), |v| arg_int64(v, 0))?;
+    let pointer = vs.get(3).map_or(Ok(0), |v| arg_int64(v, 0))?;
+    let past = |n: i64| n > u32::MAX as i64;
+    if past(page) || past(pointer) || pointer < 0 || (vs.len() == 3 && page < 0) {
+        return Ok(Value::Null);
+    }
+    n += (pointer as i128 * data_pages_per_pp(page_size) as i128 + page as i128) * max_recs_per_dp(page_size) as i128;
+    Ok(match u64::try_from(n) {
+        Ok(n) if n < 1 << 40 => record_key(rel, n),
+        _ => Value::Null,
+    })
+}
+
 /// CHAR_TO_UUID (evlCharToUuid): trailing blanks past 36 characters are
 /// dropped (CORE-5062), then exactly 36 must remain, a `-` at 9, 14, 19
 /// and 24 and a hex digit everywhere else - each miss its own 42000,
@@ -124390,7 +124838,7 @@ impl Expr {
                     }
                     // the UUID pair describe on any operand: a non-text one
                     // is their run-time *... must be of string type*
-                    SysFn::UuidToChar(_) | SysFn::CharToUuid(_) | SysFn::GenUuid(_) => Some(ExprType::Text),
+                    SysFn::UuidToChar(_) | SysFn::CharToUuid(_) | SysFn::GenUuid(_) | SysFn::MakeDbkey => Some(ExprType::Text),
                     // the text it reads ([SysFn::BlobNum])
                     SysFn::BlobNum => Some(ExprType::Text),
                     SysFn::BlobStr(_) => Some(ExprType::Text),
@@ -128239,6 +128687,7 @@ impl Expr {
                             t,
                         ))?))
                     }
+                    SysFn::MakeDbkey => make_dbkey(&vs)?,
                     SysFn::CryptHash(algo, cs) => {
                         let b = text_bytes_in((*cs != NO_CS).then_some(*cs), &fn_text(&vs[0]));
                         Value::Text(fire_crab_ods::intl::carrier_decode(&algo.digest(&b)))
@@ -134448,6 +134897,11 @@ enum FoldColl {
     Plain,
     /// the literal carries the inner value's ICU collation (this ttype)
     Wrap(u16),
+    /// one of the two is OCTETS: the comparison is of BYTES, padded with
+    /// zeros, so the value is spelled as the bytes it has in its own set
+    /// (this one). As a character literal it was read in the attachment's:
+    /// `V IN (SELECT V ..)` over x'80FF' looked for C2 80 C3 BF.
+    Bytes(u8),
 }
 
 /// The ttype of the value a subquery answers when it is TEXT under an ICU
@@ -134517,6 +134971,13 @@ fn subq_fold_coll(
     outer_descs: &[Descriptor],
 ) -> Option<FoldColl> {
     let icu = |t: u16| fire_crab_ods::coll::icu_strength_of_ttype(t).is_some();
+    let octets = |t: u16| fire_crab_ods::intl::charset_id(t as i16) == fire_crab_ods::intl::CS_OCTETS;
+    if let Some((it, false)) = inner {
+        let outer = lhs.and_then(|l| lhs_col_desc(l, outer_cols, outer_descs)).filter(|d| d.dtype != dtype::BLOB);
+        if outer.and_then(|d| desc_text_ttype(&d)).is_some_and(|ot| octets(ot) || octets(it)) {
+            return Some(FoldColl::Bytes(fire_crab_ods::intl::charset_id(it as i16)));
+        }
+    }
     // a blob decides, the left one first ([blob_decides])
     if let Some(d) = lhs.and_then(|l| lhs_col_desc(l, outer_cols, outer_descs)) {
         if d.dtype == dtype::BLOB {
@@ -134676,6 +135137,9 @@ fn fold_value_tok(v: &Value, key: bool, fc: &FoldColl) -> Option<Tok> {
                 CastTarget::Text { len, pad: false, synthetic: false, cs: Some(cs) },
             );
             Some(Tok::FnExpr(RawExpr::Collate(Box::new(cast), name.to_string())))
+        }
+        (Value::Text(t), FoldColl::Bytes(cs)) => {
+            Some(Tok::FnExpr(RawExpr::Hex(blob_bytes_in(t, *cs).ok()?)))
         }
         _ => value_to_tok(v, key),
     }
@@ -141795,7 +142259,7 @@ fn run_body_returning(
     sql: &str,
     db: &mut Option<Database>,
     ctx: &SessionCtx,
-) -> Result<(i64, Vec<Vec<Value>>), PsqlStop> {
+) -> Result<(i64, Vec<Vec<Value>>, Vec<SrcCs>), PsqlStop> {
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!("[srv] psql dml returning: {}", sql);
     }
@@ -141850,7 +142314,7 @@ fn run_body_returning(
         let r = affected.poisoned(i, r);
         out.push(cols.iter().map(|c| c.value_of(&r)).collect::<Result<Vec<_>, _>>().map_err(psql_raise)?);
     }
-    Ok((i64::from(counts.0 + counts.1 + counts.2), out))
+    Ok((i64::from(counts.0 + counts.1 + counts.2), out, plan_out_cs(&plan)))
 }
 
 /// The error context variables, in [PsqlFrame::err_slots] order.
@@ -146236,7 +146700,7 @@ fn exec_psql_stmt_inner(
                 let kind = if find_word(&up, "UPDATE", 0) == Some(0) { DmlKind::Update } else { DmlKind::Insert };
                 return run_body_dml(&sql, db, ctx, kind).map(|n| set_row_count(f, n));
             }
-            let (count, rows) = run_body_returning(&sql, db, ctx)?;
+            let (count, rows, cs) = run_body_returning(&sql, db, ctx)?;
             // a blob the statement returned is one it has just stored
             if let Some(d) = db.as_ref() {
                 BLOB_CTX.with(|c| *c.borrow_mut() = Some((d.bytes(), d.page_size)));
@@ -146249,8 +146713,8 @@ fn exec_psql_stmt_inner(
                     if row.len() != into.len() {
                         return Err(PsqlStop::Unsupported);
                     }
-                    for (slot, v) in into.iter().zip(row) {
-                        store_slot_cs(f, *slot as usize, v, None)?;
+                    for (i, (slot, v)) in into.iter().zip(row).enumerate() {
+                        store_slot_cs(f, *slot as usize, v, cs.get(i).copied().flatten())?;
                     }
                     Ok(())
                 }
@@ -150551,18 +151015,20 @@ fn bind_proc_args(name: &str, meta: &ProcMeta, args: &[Value], given: usize) -> 
         let arg = match (arg, col_kind(d)) {
             (Value::Text(t), Some(ColKind::Text)) => {
                 let pcs = fire_crab_ods::intl::charset_id(d.sub_type);
-                let src = if i >= given && param.default.is_some() {
-                    param.default_cs
+                let (src, t) = if i >= given && param.default.is_some() {
+                    (param.default_cs, t.as_str())
+                } else if let Some(octets) = t.strip_prefix(OCTETS_ARG) {
+                    (Some(fire_crab_ods::intl::CS_OCTETS), octets)
                 } else {
-                    call_arg_cs(i)
+                    (call_arg_cs(i), t.as_str())
                 };
                 moved = Value::Text(match src {
-                    Some(src) => transcode_text(src, pcs, t.clone()).map_err(|e| ProcErr {
+                    Some(src) => transcode_text(src, pcs, t.to_string()).map_err(|e| ProcErr {
                         rows: Vec::new(),
                         text: format!("procedure {}: argument {} does not move into its set", name, param.name),
                         status: Some(e),
                     })?,
-                    None if t.is_ascii() => t.clone(),
+                    None if t.is_ascii() => t.to_string(),
                     None => {
                         return Err(ProcErr::from(format!(
                             "procedure {}: argument {} is text of an unknown character set",
@@ -150598,6 +151064,9 @@ fn bind_proc_args(name: &str, meta: &ProcMeta, args: &[Value], given: usize) -> 
                     });
                 }
                 Value::Int(*n)
+            }
+            (Value::Text(t), _) if t.starts_with(OCTETS_ARG) => {
+                return Err(ProcErr::from(format!("procedure {}: octets for {}", name, param.name)))
             }
             (Value::Text(t), Some(ColKind::Text)) => {
                 if t.chars().count() > declared_chars {
@@ -151596,7 +152065,9 @@ fn dml_fn_prepass(
             .into_iter()
             .filter_map(|(page, slot, fmt, image)| {
                 let (_, descs) = formats.iter().find(|(n, _)| *n == fmt).or_else(|| formats.iter().max_by_key(|(n, _)| *n))?;
-                Some((page, slot, decode_stored(&image, descs, formats, &fc_defaults)))
+                let mut values = decode_stored(&image, descs, formats, &fc_defaults);
+                set_page_key(&mut values, formats, db, page, slot);
+                Some((page, slot, values))
             })
             .collect()
     };
@@ -159138,6 +159609,7 @@ fn expr_no_raise(e: &Expr, descs: &[Descriptor]) -> bool {
                 | SysFn::Base64Decode(_)
                 | SysFn::UuidToChar(_)
                 | SysFn::CharToUuid(_)
+                | SysFn::MakeDbkey
                 | SysFn::BlobNum
                 | SysFn::BlobStr(_)
                 | SysFn::DecKey
@@ -162224,6 +162696,7 @@ fn after_auth(
                 prime_ctx_tx(&mut database, &text);
                 let resp_tx = started_tx.unwrap_or(op_tr);
                 let (ddl_kw, dml_kw) = immediate_verb(&text);
+                KEY_WANTED.with(|k| k.set(false));
                 clear_corr_registry(); // as a prepare does
                 let planned = plan_immediate(&text, &database);
                 match planned {
@@ -162561,6 +163034,7 @@ fn after_auth(
                 // record - and the driver refused to execute it. A fresh
                 // attachment per statement never saw it (measured
                 // 2026-12-12, serve-real-inselcond.sh on one attachment)
+                KEY_WANTED.with(|k| k.set(false));
                 clear_corr_registry();
                 // ...and so does a statement whose BYTES are not a string
                 // in the attachment's charset (see [stmt_text_malformed])
