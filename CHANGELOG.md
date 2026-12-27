@@ -222,8 +222,10 @@ The upstream suite: 1271 of 2893.
   search of an index page skips entries by their shared length and builds no key; the index root and
   the pointer page of a table are looked up, not searched for; a request reads a table's columns and
   formats once.
+- A join whose ON equals an indexed number column opens its smaller side first and reads the larger one by
+  those keys: 2000 x 20000 rows 8.0 ms from 29, the engine 7.2; a LEFT JOIN 9.7 from 31.
 
-Gates: `quotedbody`, `collagg` (new), `trigorder` (extended: the engine also runs over this server's file).
+Gates: `quotedbody`, `collagg`, `keyedjoin` (new), `trigorder` (extended: the engine also runs over this server's file).
 
 ## v0.5.79 — 2026-12-27
 

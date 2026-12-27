@@ -216,8 +216,9 @@ tests that met one:
       column itself over a join with a HAVING on it
 - [ ] A packaged procedure that does EXECUTE PROCEDURE of a sibling and also calls a function a plain one shares
       its name with refuses
-- [ ] A JOIN BY KEY of 2000 x 20000 rows: 21 ms, the engine 4.5 (2026-12-27). Half is malloc / free: the executor
-      builds a `Vec<StreamFrame>` for every pair. A row wants to be shared or reused, not cloned
+- [x] A JOIN BY KEY of 2000 x 20000 rows reads the large side through its index (2026-12-27, `qa/serve-real-keyedjoin.sh`)
+- [ ] A JOIN OF TWO LARGE SIDES (20000 x 20000 by key): 58 ms, the engine 24. The hash keeps a `Vec` for every key
+      and every pair is its own `Vec<StreamFrame>`; text and compound keys still scan
 - [ ] LEFT OF A RESTORE OVER THE NETWORK (3 of the upstream suite's 64 old backups refuse, 9 differ in
       dependency rows): an index over an expression with a subquery (core_1006, core_6440); indexes of the
       narrow-character collations but PXW_INTL (WIN_PTBR and the like: core_6116); rows for

@@ -4726,6 +4726,30 @@ struct StreamFrame {
     slot_descs: Option<std::sync::Arc<Vec<SlotDesc>>>,
 }
 
+/// A row of a joined relation, as the binding the join pairs.
+fn relation_frame(js: &JoinStream) -> impl FnMut(RowHit) -> Vec<StreamFrame> {
+    let context = js.context;
+    let relation: std::sync::Arc<str> = std::sync::Arc::from(js.name.as_str());
+    move |hit| {
+        vec![StreamFrame {
+            context,
+            relation: Some(relation.clone()),
+            row: std::sync::Arc::new(hit.row),
+            recno: Some(hit.recno),
+            txn: Some(hit.txn),
+            slot_descs: None,
+        }]
+    }
+}
+
+/// `a` and `b` as one binding.
+fn joined(a: &[StreamFrame], b: &[StreamFrame]) -> Vec<StreamFrame> {
+    let mut both = Vec::with_capacity(a.len() + b.len());
+    both.extend_from_slice(a);
+    both.extend_from_slice(b);
+    both
+}
+
 /// One scanned row with its record identity - what the sort record's
 /// dbkey/trans pair is built from.
 struct RowHit {
@@ -8648,8 +8672,22 @@ impl<'a> Exec<'a> {
                         // relation or a nested join whose bindings
                         // splice in whole (chains left-nest)
                         let mut acc: Vec<Vec<StreamFrame>> = vec![Vec::new()];
+                        let mut ready = Vec::new();
+                        if let [a, b, ..] = streams.as_slice() {
+                            let (a, b) = self.open_sides(a, b, on.as_ref(), (true, true))?;
+                            ready = vec![b, a];
+                        }
+                        // the ON is one equality of numbers, which the hash
+                        // has decided for every pair it gives
+                        let mut decided = false;
                         for src in streams {
-                            let side = self.open_source(src)?;
+                            let side = match ready.pop() {
+                                Some(side) => side,
+                                None => match self.open_by_keys(src, on.as_ref(), &acc)? {
+                                    Some(side) => side,
+                                    None => self.open_source(src)?,
+                                },
+                            };
                             // AN EQUALITY CONJUNCT ACROSS THE STEP hashes the
                             // new side by its key and probes it per
                             // accumulated binding - only CANDIDATE pairs are
@@ -8689,9 +8727,7 @@ impl<'a> Exec<'a> {
                                                 Some(Some(k)) => {
                                                     if let Some(ix) = table.get(&k) {
                                                         for &i in ix {
-                                                            let mut nb = b.clone();
-                                                            nb.extend(side[i].iter().cloned());
-                                                            next.push(nb);
+                                                            next.push(joined(b, &side[i]));
                                                             join_budget(next.len())?;
                                                         }
                                                     }
@@ -8701,13 +8737,15 @@ impl<'a> Exec<'a> {
                                             }
                                         }
                                     }
+                                    decided = hashable
+                                        && streams.len() == 2
+                                        && matches!(on, Some(Bool::Cmp(..)))
+                                        && kinds.iter().all(|k| *k == 'n');
                                     if !hashable {
                                         next.clear();
                                         for b in &acc {
                                             for sb in &side {
-                                                let mut nb = b.clone();
-                                                nb.extend(sb.iter().cloned());
-                                                next.push(nb);
+                                                next.push(joined(b, sb));
                                                 join_budget(next.len())?;
                                             }
                                         }
@@ -8716,9 +8754,7 @@ impl<'a> Exec<'a> {
                                 _ => {
                                     for b in &acc {
                                         for sb in &side {
-                                            let mut nb = b.clone();
-                                            nb.extend(sb.iter().cloned());
-                                            next.push(nb);
+                                            next.push(joined(b, sb));
                                             join_budget(next.len())?;
                                         }
                                     }
@@ -8728,6 +8764,7 @@ impl<'a> Exec<'a> {
                         }
                         match on {
                             None => acc,
+                            Some(_) if decided => acc,
                             Some(b) => {
                                 let mut kept = Vec::new();
                                 for binding in acc {
@@ -8750,8 +8787,7 @@ impl<'a> Exec<'a> {
                     // side's order, an unmatched one padded IN ITS POSITION
                     // (jointypes: the left-driven emission put RID 10 first)
                     JoinKind::Right => {
-                        let side_a = self.open_source(&streams[0])?;
-                        let side_b = self.open_source(&streams[1])?;
+                        let (side_a, side_b) = self.open_sides(&streams[0], &streams[1], on.as_ref(), (true, false))?;
                         let pad_a = padding_frames(&streams[0]);
                         let mut out = Vec::new();
                         // the preserved side drives, the left side is hashed
@@ -8765,8 +8801,7 @@ impl<'a> Exec<'a> {
                             };
                             for &ai in cand {
                                 let ba = &side_a[ai];
-                                let mut binding = ba.clone();
-                                binding.extend(bb.iter().cloned());
+                                let binding = joined(ba, bb);
                                 let keep = match on {
                                     None => Some(true),
                                     Some(cond) => self.with_binding(&binding, |ex| ex.bool_eval(cond))?,
@@ -8785,8 +8820,8 @@ impl<'a> Exec<'a> {
                         out
                     }
                     JoinKind::Left | JoinKind::Full => {
-                        let side_a = self.open_source(&streams[0])?;
-                        let side_b = self.open_source(&streams[1])?;
+                        let left = matches!(kind, JoinKind::Left);
+                        let (side_a, side_b) = self.open_sides(&streams[0], &streams[1], on.as_ref(), (false, left))?;
                         let pad_a = padding_frames(&streams[0]);
                         let pad_b = padding_frames(&streams[1]);
                         let mut out = Vec::new();
@@ -8808,8 +8843,7 @@ impl<'a> Exec<'a> {
                             };
                             for &bi in cand {
                                 let bb = &side_b[bi];
-                                let mut binding = ba.clone();
-                                binding.extend(bb.iter().cloned());
+                                let binding = joined(ba, bb);
                                 let keep = match on {
                                     None => Some(true),
                                     Some(cond) => self
@@ -9831,6 +9865,123 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// A JOIN SOURCE READ BY THE OTHER SIDE'S KEYS: where an equality of the
+    /// ON joins `driver`, already open, to an exact-numeric column of this
+    /// relation that has an index, only the rows the driver's values name
+    /// are fetched - in record order, so they are what the scan gives with
+    /// the rows that match nothing left out, and the ON decides as before.
+    /// None (the caller scans) where the lookups would cost more than that.
+    fn open_by_keys(
+        &mut self,
+        src: &JoinSource,
+        on: Option<&Bool>,
+        driver: &[Vec<StreamFrame>],
+    ) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
+        use fire_crab_ods::{btw, format::dtype};
+        /// what a lookup and its fetch cost, in rows scanned
+        const LOOKUP: u64 = 4;
+        let (JoinSource::Rel(js), Some(on), Some(first)) = (src, on, driver.first()) else { return Ok(None) };
+        let ctx: Vec<u8> = first.iter().map(|f| f.context).collect();
+        if ctx.is_empty() || ctx.contains(&js.context) {
+            return Ok(None);
+        }
+        let Some((drive_key, Expr::Field(_, field))) = equi_key(on, &ctx, &[js.context]) else { return Ok(None) };
+        let Some(table) = self.table(&js.name) else { return Ok(None) };
+        let rel = table.rel;
+        if self.overlay.contains_key(&rel) || self.stored.contains(&rel) {
+            return Ok(None); // (the index is the file's, not this request's)
+        }
+        if self.rows_about(rel) <= driver.len() as u64 * LOOKUP {
+            return Ok(None);
+        }
+        let Some(fid) = table.fids.get(field.trim_end()).copied() else { return Ok(None) };
+        let Some(d) = table.descs.get(fid) else { return Ok(None) };
+        if !matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64) {
+            return Ok(None);
+        }
+        let Some(irt) = fire_crab_ods::btr::find_index_root(self.file, self.page_size, rel) else { return Ok(None) };
+        let tips = self.tip_chain()?;
+        let index = irt.live_entries().filter(|e| e.key_count == 1 && !e.is_dropping(Some(&tips))).find_map(|e| {
+            let (segs, flags) = btw::index_segments(self.file, self.page_size, rel, e.id, 1)?;
+            let plain = flags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) == 0;
+            (plain && segs[0].0 as usize == fid).then_some((e.id, segs[0].1, flags))
+        });
+        let Some((id, itype, flags)) = index else { return Ok(None) };
+        let mut keys = Vec::with_capacity(driver.len());
+        for binding in driver {
+            let v = self.with_binding(binding, |ex| ex.eval(&drive_key))?;
+            if matches!(v, Value::Null) {
+                continue;
+            }
+            let Some((raw, sc)) = num_parts(&v) else { return Ok(None) };
+            // (a value the column cannot hold equals none of its rows)
+            if let Some(r) = exe_rescale(raw, sc, d.scale).filter(|r| exe_rescale(*r, d.scale, sc) == Some(raw)) {
+                keys.push(r);
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let desc = flags & btw::IRT_DESCENDING != 0;
+        let mut recnos = Vec::with_capacity(keys.len());
+        for k in keys {
+            let value = mk_num(k, d.scale);
+            let seg = btw::KeySeg { itype, value: &value, scale: d.scale, charset: 0 };
+            let Some((key, _)) = btw::build_index_key(&[seg], desc, flags & btw::IRT_UNIQUE != 0) else { return Ok(None) };
+            let Some(hits) = fire_crab_ods::btr::lookup_key(self.file, self.page_size, rel, id, &key, desc) else {
+                return Ok(None);
+            };
+            recnos.extend(hits.into_iter().map(|(_, n)| n));
+        }
+        let w = self.wanted(js.context, &js.name);
+        let rows = self.fetch_by_recno(rel, &table.formats, recnos, w.as_deref().map(|v| v.as_slice()))?;
+        Ok(Some(rows.into_iter().map(relation_frame(js)).collect()))
+    }
+
+    /// About how many records a relation holds: its data pages, each as full
+    /// as the first.
+    fn rows_about(&self, rel: u16) -> u64 {
+        let first = fire_crab_ods::dpm::page_of(self.file, self.page_size, rel, 0)
+            .and_then(|(no, _)| fire_crab_ods::page_at(self.file, self.page_size, no))
+            .and_then(DataPage::decode)
+            .map_or(1, |dp| dp.records().count() as u64);
+        first.max(1) * fire_crab_ods::pointer::relation_primary_data_pages(self.file, self.page_size, rel)
+    }
+
+    /// The two sides of a join step, the smaller read first and the larger
+    /// by its keys where it can be ([Exec::open_by_keys]). `by_keys` says
+    /// which side may lose the rows that match nothing.
+    #[allow(clippy::type_complexity)]
+    fn open_sides(
+        &mut self,
+        a: &JoinSource,
+        b: &JoinSource,
+        on: Option<&Bool>,
+        by_keys: (bool, bool),
+    ) -> Result<(Vec<Vec<StreamFrame>>, Vec<Vec<StreamFrame>>), String> {
+        let mut size = |s: &JoinSource| match s {
+            JoinSource::Rel(js) => self.table(&js.name).map_or(0, |t| self.rows_about(t.rel)),
+            JoinSource::Nested(_) => 0,
+        };
+        if by_keys.0 && (!by_keys.1 || size(b) < size(a)) {
+            let side_b = self.open_source(b)?;
+            let side_a = match self.open_by_keys(a, on, &side_b)? {
+                Some(rows) => rows,
+                None => self.open_source(a)?,
+            };
+            return Ok((side_a, side_b));
+        }
+        let side_a = self.open_source(a)?;
+        let side_b = match by_keys.1 {
+            true => self.open_by_keys(b, on, &side_a)?,
+            false => None,
+        };
+        let side_b = match side_b {
+            Some(rows) => rows,
+            None => self.open_source(b)?,
+        };
+        Ok((side_a, side_b))
+    }
+
     /// One join source's bindings: a relation scans, a nested join
     /// recurses (the chain's left-nested inner node).
     fn open_source(&mut self, src: &JoinSource) -> Result<Vec<Vec<StreamFrame>>, String> {
@@ -9840,16 +9991,7 @@ impl<'a> Exec<'a> {
                 self.scan_relation_wanted(&js.name, w.as_deref().map(|v| v.as_slice()))?
             }
                 .into_iter()
-                .map(|hit| {
-                    vec![StreamFrame {
-                        context: js.context,
-                        relation: Some(std::sync::Arc::from(js.name.as_str())),
-                        row: std::sync::Arc::new(hit.row),
-                        recno: Some(hit.recno),
-                        txn: Some(hit.txn),
-                        slot_descs: None,
-                    }]
-                })
+                .map(relation_frame(js))
                 .collect()),
             JoinSource::Nested(inner) => {
                 self.open_stream(inner, None, &[])
