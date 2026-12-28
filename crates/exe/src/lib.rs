@@ -6893,6 +6893,7 @@ struct Save {
     changed: bool,
     /// where the change list and the journal stood when it opened
     mark: (usize, usize),
+    kind: SaveKind,
 }
 
 impl PageOp {
@@ -7798,6 +7799,8 @@ struct Exec<'a> {
     /// whether anything was written under no savepoint of the request's
     /// own - into the one the request runs in
     base_changed: bool,
+    /// the change list and the page work as the last row went out
+    stood: (usize, usize),
     /// counts every write and every undo: "did anything change since"
     write_seq: u64,
     /// the scan being opened is a writing loop's own source: the ORDER
@@ -8260,6 +8263,7 @@ fn bind_and_execute_mode_inner(
         journal: Vec::new(),
         saves: Vec::new(),
         base_changed: false,
+        stood: (0, 0),
         write_seq: 0,
         write_scan: false,
         gen_overlay: std::collections::BTreeMap::new(),
@@ -8299,8 +8303,16 @@ fn bind_and_execute_mode_inner(
     GENERATORS.with(|g| *g.borrow_mut() = ex.gen_overlay.iter().map(|(k, v)| (*k, *v)).collect());
     if ran.is_err() {
         INTERRUPTED.with(|i| *i.borrow_mut() = std::mem::take(&mut ex.sends));
+        let (changes, pages) = ex.stood;
+        if pages > 0 && !ex.placement_lost {
+            ex.changes.truncate(changes);
+            ex.page_ops.truncate(pages);
+            let stood = (std::mem::take(&mut ex.changes), std::mem::take(&mut ex.page_ops));
+            STOOD.with(|s| *s.borrow_mut() = Some(stood));
+        }
     }
     ran?;
+    ex.save_leave(0);
     PAGE_OPS.with(|g| *g.borrow_mut() = (!ex.placement_lost).then(|| std::mem::take(&mut ex.page_ops)));
     Ok((ex.sends, ex.changes))
 }
@@ -8406,6 +8418,8 @@ thread_local! {
     /// the generators the last request advanced, and what to
     static GENERATORS: std::cell::RefCell<Vec<(i64, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// the page work of the last request, if all of it was followed
+    /// what stood of a request that raised ([Failed::stood])
+    static STOOD: std::cell::RefCell<Option<(Vec<Change>, Vec<PageOp>)>> = const { std::cell::RefCell::new(None) };
     static PAGE_OPS: std::cell::RefCell<Option<Vec<PageOp>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -8541,14 +8555,15 @@ fn execute_guarded(
     let hit = INCOMPARABLE.with(|f| f.replace(prev));
     let generators = GENERATORS.with(|g| g.take());
     let pages = PAGE_OPS.with(|g| g.take());
+    let stood = STOOD.with(|s| s.take()).map(|(changes, pages)| Writing { sends: Vec::new(), changes, generators: Vec::new(), pages: Some(pages) });
     if hit {
         // (not an error of the request's: its caller runs it elsewhere,
         // and nothing of this run counts)
-        return Err(Failed { error: "a comparison outside this executor".into(), generators: Vec::new(), at: None });
+        return Err(Failed { error: "a comparison outside this executor".into(), generators: Vec::new(), at: None, stood: None });
     }
     match out {
         Ok((sends, changes)) => Ok(Writing { sends, changes, generators, pages }),
-        Err(error) => Err(Failed { error, generators, at }),
+        Err(error) => Err(Failed { error, generators, at, stood }),
     }
 }
 
@@ -8562,6 +8577,9 @@ pub struct Failed {
     /// given to keep its place by (`marks`) - where the engine says the
     /// error was raised
     pub at: Option<u32>,
+    /// what it had written when the last row went to the client: an error
+    /// undoes no more than came after, where the client fetches its rows
+    pub stood: Option<Writing>,
 }
 
 /// The generators a request advanced ([execute_writing_generators]),
@@ -8791,6 +8809,8 @@ impl<'a> Exec<'a> {
                 // by zero answers X = 1, where running on raised 22012
                 if self.halt_at_stall && *msg == 1 {
                     self.leaving = Some(HALT_LABEL);
+                } else if *msg == 1 && !self.saves.iter().any(|s| matches!(s.kind, SaveKind::Call)) {
+                    self.sent();
                 }
             }
             Stmt::CallSub(name, args, outs) => {
@@ -12425,11 +12445,40 @@ impl<'a> Exec<'a> {
             SaveKind::For => self.saves.iter().rev().find(|s| s.started).map_or(self.base_changed, |s| s.changed),
             _ => true,
         };
-        self.saves.push(Save { started, changed: false, mark: (self.changes.len(), self.journal.len()) });
+        self.saves.push(Save { started, changed: false, mark: (self.changes.len(), self.journal.len()), kind });
         if started {
             self.page_ops.push(PageOp::Save(SaveOp::Start));
         }
         self.saves.len() - 1
+    }
+
+    /// A row went to the client ([Failed::stood]). The savepoints open then
+    /// are released into the caller's (`forgetSavepoint`), and what runs next
+    /// has a fresh one - with the number of the innermost of them, so it is
+    /// that one's from here on: a block that handles an error undoes nothing
+    /// that a SUSPEND of its own stood between, and a loop or an inner
+    /// statement what came after it (measured, `suspendkeep`).
+    fn sent(&mut self) {
+        let top = self.saves.iter().rposition(|s| s.started);
+        let opened = top.is_some() as usize;
+        let fresh = top.is_none_or(|n| !self.saves[n].changed);
+        if fresh && self.stood.1 > 0 && self.stood == (self.changes.len(), self.page_ops.len() - opened) {
+            return; // nothing was written since the last row
+        }
+        let mut changed = false;
+        for save in self.saves.iter_mut().rev().filter(|s| s.started) {
+            save.started = false;
+            changed |= save.changed;
+            self.page_ops.push(PageOp::Save(SaveOp::Release));
+        }
+        self.base_changed = top.is_some() && (self.base_changed || changed);
+        self.stood = (self.changes.len(), self.page_ops.len());
+        if let Some(n) = top {
+            let mark = (self.changes.len(), self.journal.len());
+            let save = &mut self.saves[n];
+            (save.started, save.changed, save.mark) = (true, false, mark);
+            self.page_ops.push(PageOp::Save(SaveOp::Start));
+        }
     }
 
     /// What was opened at `at` ended well: it, and any left open above

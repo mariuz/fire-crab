@@ -150699,7 +150699,7 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     let positions = procedure_debug_map(db, name);
     let frame = format!("At procedure {}", quoted_qualified_pkg(name));
     let outs = load_procedure(db, name).map(|m| m.outs).unwrap_or_default();
-    try_blr_writing(database, name, &blr, &bound_args, &positions, &frame, &outs, first_only)
+    try_blr_writing(database, name, &blr, &bound_args, &positions, &frame, &outs, first_only, false)
 }
 
 /// [try_procedure_blr_writing] with the request's BLR, its bound arguments
@@ -150713,6 +150713,7 @@ fn try_blr_writing(
     frame: &str,
     outs: &[ProcParam],
     first_only: bool,
+    fetched: bool,
 ) -> BlrProcOutcome {
     let Some(db) = database.as_mut() else {
         return BlrProcOutcome::Outside;
@@ -150792,6 +150793,22 @@ fn try_blr_writing(
                     // THE GENERATORS IT ADVANCED STAND, whatever it raised
                     if let Err(why) = exe_generators_stand(db, &failed.generators, None) {
                         return out(&why);
+                    }
+                    // ...and, where the client fetches the rows, what was
+                    // written up to the last of them
+                    if let Some(stood) = failed.stood.filter(|w| fetched && w.pages.as_ref().is_some_and(|p| !p.is_empty())) {
+                        let kept = db.work_copy_with_tx().and_then(|(mut work, tx)| {
+                            fire_crab_exe::apply_writing_under(&mut work, page_size, &stood, tx)?;
+                            Ok((work, tx))
+                        });
+                        match kept {
+                            Ok((work, tx)) => {
+                                db.install_dirty(work);
+                                db.adopt_tx(tx);
+                                db.refresh_reader_view();
+                            }
+                            Err(why) => return out(&why),
+                        }
                     }
                     BlrProcOutcome::Runtime(positions.place(typed, failed.at, frame))
                 }
@@ -150940,7 +150957,7 @@ fn try_function_blr_writing(database: &mut Option<Database>, name: &str, args: &
     };
     let positions = function_debug_map(db, name);
     let frame = format!("At function {}", quoted_qualified_pkg(name));
-    match try_blr_writing(database, name, &blr, &bound_args, &positions, &frame, &meta.outs, true) {
+    match try_blr_writing(database, name, &blr, &bound_args, &positions, &frame, &meta.outs, true, false) {
         BlrProcOutcome::Rows(rows, finals) if rows.is_empty() && finals.len() == 1 => {
             FnBlrOutcome::Value(finals.into_iter().next().unwrap_or(Value::Null))
         }
@@ -154281,7 +154298,7 @@ fn run_block_blr(
             }
             _ => BlrProcOutcome::Outside,
         },
-        _ => try_blr_writing(database, "a block", blr, &bound, positions, "At block", &meta.outs, false),
+        _ => try_blr_writing(database, "a block", blr, &bound, positions, "At block", &meta.outs, false, !meta.outs.is_empty()),
     };
     match outcome {
         BlrProcOutcome::Rows(rows, finals) => Ok((finals, rows)),
