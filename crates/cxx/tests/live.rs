@@ -712,13 +712,12 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     for r in &raised {
         eprintln!("  both raise: {}", r);
     }
-    // the refusals known: an UPDATE under a cursor over the relation it
-    // changes (the engine's cursor is lazy, this one is not), an
+    // the refusals known: an
     // INT128-typed product that fits BIGINT, past 2^53, assigned to a
     // DOUBLE (the value does not say its type), and a number longer than the
     // text it is assigned to (the engine's string truncation). A new one
     // is a regression
-    assert_eq!(refused.len(), 3, "{:?}", refused);
+    assert_eq!(refused.len(), 2, "{:?}", refused);
     // and the writes that break a constraint leave BOTH with the engine's
     // error, word for word: a duplicate primary key stored, a NULL for
     // the key, an UPDATE colliding on its way, a duplicate in a unique
