@@ -154360,6 +154360,26 @@ fn block_needs_blr_core(source: &str) -> bool {
     false
 }
 
+/// The text a body put in its BLOB outputs, made the blobs a client opens.
+fn blobs_of_outputs(name: &str, row: &mut [Value], outs: &[ProcParam]) -> Result<(), ProcErr> {
+    for (v, p) in row.iter_mut().zip(outs) {
+        if p.desc.dtype != dtype::BLOB || matches!(v, Value::Null | Value::Blob(..)) {
+            continue;
+        }
+        // (a number by its text: `B = 12`)
+        let t = match &*v {
+            Value::Text(t) => t.clone(),
+            other => other.render(),
+        };
+        if !t.is_ascii() {
+            return Err(ProcErr::from(format!("procedure {}: non-ASCII text in a BLOB output", name)));
+        }
+        *v = mint_computed_blob(&[t.as_bytes().to_vec()])
+            .map_err(|_| ProcErr::from(format!("procedure {}: no blob can be made here", name)))?;
+    }
+    Ok(())
+}
+
 /// A block through the BLR executor, its compiled body in hand
 /// ([block_needs_blr]).
 fn run_block_blr(
@@ -154402,15 +154422,19 @@ fn run_block_blr(
         },
         _ => try_blr_writing(database, "a block", blr, &bound, positions, "At block", &meta.outs, false, !meta.outs.is_empty()),
     };
+    let made = |mut rows: Vec<Vec<Value>>| -> Result<Vec<Vec<Value>>, ProcErr> {
+        rows.iter_mut().try_for_each(|r| blobs_of_outputs(ANONYMOUS_BLOCK, r, &meta.outs))?;
+        Ok(rows)
+    };
     match outcome {
-        BlrProcOutcome::Rows(rows, finals) => Ok((finals, rows)),
+        BlrProcOutcome::Rows(rows, finals) => Ok((finals, made(rows)?)),
         BlrProcOutcome::Runtime(e) => {
             let sent = fire_crab_exe::take_interrupted_sends();
             let rows = fire_crab_exe::parse_writing(blr).ok().and_then(|req| match blr_outcome(&req, sent, &meta.outs) {
                 BlrProcOutcome::Rows(rows, _) => Some(rows),
                 _ => None,
             });
-            Err(ProcErr { text: "the block raised".into(), status: Some(e), rows: rows.unwrap_or_default() })
+            Err(ProcErr { text: "the block raised".into(), status: Some(e), rows: made(rows.unwrap_or_default())? })
         }
         BlrProcOutcome::Outside => Err(outside("not a request it runs")),
     }
@@ -155572,21 +155596,7 @@ fn run_body_source(
     let mut final_row = final_row;
     if !meta.is_function {
         for row in std::iter::once(&mut final_row).chain(frame.suspended.iter_mut()) {
-            for (v, p) in row.iter_mut().zip(&meta.outs) {
-                if p.desc.dtype != dtype::BLOB || matches!(v, Value::Null | Value::Blob(..)) {
-                    continue;
-                }
-                // (a number by its text: `B = 12`)
-                let t = match &*v {
-                    Value::Text(t) => t.clone(),
-                    other => other.render(),
-                };
-                if !t.is_ascii() {
-                    return Err(ProcErr::from(format!("procedure {}: non-ASCII text in a BLOB output", name)));
-                }
-                *v = mint_computed_blob(&[t.as_bytes().to_vec()])
-                    .map_err(|_| ProcErr::from(format!("procedure {}: no blob can be made here", name)))?;
-            }
+            blobs_of_outputs(name, row, &meta.outs)?;
         }
     }
     if frame.suspended.is_empty() {

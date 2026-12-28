@@ -201,6 +201,36 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-28 — one end of an index, subqueries in loops (`exe`, `wire`, `dsql`)
+
+- **MIN and MAX of an indexed column** read one entry of the index: 4 ms from 131 over 100,000 rows. So does
+  `FIRST n .. ORDER BY` an indexed column of a view or a derived table (300,000 rows: 2 to 9 ms from 200).
+- **`WHERE ID = (SELECT MAX(ID) FROM T)`** works its subquery out once and finds the row by key: 0.05 s over 100,000
+  rows, from more than 200. The subquery was worked out for each row.
+- **`IN` over a subquery that is asked for each row** looks the row up in a set of the values: 0.25 s for 100,000 rows
+  against 40,000 values, from more than 40.
+- **A body that writes one row reads one key.** The check of a PRIMARY KEY, UNIQUE or FOREIGN KEY read every key of the
+  table before the first write of each call; it looks the key up in the index, and holds all keys only after two
+  hundred checks. An UPDATE that leaves the key alone checks nothing. What a write asks of the catalog is read by
+  the table's name.
+- **What is read from the catalog is held over commits.** It was read again after every one, since a commit writes the
+  transaction inventory and a new transaction the header page. What is held now remembers which transactions it asked
+  about and their states, and is read again when one of those changes. A block of two writes: 1.2 ms from 6.9 (the
+  engine 1.1), and with a commit after each 4.6 ms of processor time from 10 to 15.
+- **Every EXECUTE BLOCK runs compiled first**, and compiled bodies read views. An aggregate over a derived table with a
+  subquery compiles to the engine's bytes.
+- **A subquery inside a FOR SELECT** has the engine's value: one that reads no outer column is worked out once for the
+  loop, one over a UNION for each row, over the tables as they were when the loop began or at the last SUSPEND.
+- **An error after a SUSPEND** leaves the work done before it where the client fetches the rows, as in the engine;
+  `INSERT .. SELECT FROM P` undoes all of it. A handler undoes what the engine's does. All was undone.
+- **A subquery in the select list** that finds two rows raises when its row is fetched, after the rows before it, and
+  keeps its type beside a correlated one and with FIRST. `X.K IN (SELECT ..)` over a derived table X is answered.
+- **A row that refers to itself**: in a table whose foreign key names the table itself, a stored row counts as its own
+  target, and as the target of rows stored after it, in EXECUTE BLOCK as well.
+- **An EXECUTE BLOCK with a loop that returns a BLOB** made of text sent it empty (0.5.82).
+- Gates: `subqmix` (random subqueries in statements, blocks and loops), `indexends`, `bodychecks` (1,000 random blocks
+  that write three tables with keys).
+
 ## v0.5.82 — 2026-12-28
 
 Procedures and EXECUTE BLOCKs that write row by row find their rows by key, and

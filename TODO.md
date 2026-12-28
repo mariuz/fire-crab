@@ -428,6 +428,8 @@ tests that met one:
       (`FOR SELECT R FROM P INTO R DO SUSPEND`): the interpreter runs that, and undoes all of it.
 - [ ] A derived table with an aggregate and a subquery in its own WHERE is refused by the BLR compiler (`derived_body`:
       the subquery's contexts come before the aggregate's, as in a statement's own aggregate).
+- [ ] An EXECUTE BLOCK with a BLOB output refuses non-ASCII text, a domain as the output's type, and a FOR SELECT over a
+      procedure that returns a BLOB.
 - [ ] Which side of an AND / OR is asked first where one raises (`A = (<two rows>) OR B = 1`): the engine orders by cost.
 - [x] Views expanded from `RDB$VIEW_BLR` on the compiled route; the select compiled as a statement (2026-12-28, `viewexec`).
       Left: `WITH` in a view, `FIRST (<expression>)`, DISTINCT beside a subquery in its list; an aggregate's expression

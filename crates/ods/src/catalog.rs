@@ -190,7 +190,7 @@ fn cached_system_columns(
     if !(name.starts_with("RDB$") || name.starts_with("MON$") || name.starts_with("SEC$")) {
         return None;
     }
-    let ods = crate::header::HeaderPage::decode(crate::page_at(file, page_size, 0)?)?.ods_major();
+    let ods = file.ods_major()?;
     static CACHE: OnceLock<Mutex<HashMap<(u16, usize, String), Vec<RelationColumn>>>> =
         OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));

@@ -18,10 +18,17 @@
 //! the page in the image asked about, the image has the same number of
 //! pages, and the reader view and the DDL transaction are the same.
 //!
-//! So nothing is invalidated by hand, and nothing can be forgotten: a
-//! commit rewrites a TIP page, DDL rewrites a catalog page, and either one
-//! is a different `Arc`. A write to a USER table touches none of them and
-//! costs the memo nothing.
+//! So nothing is invalidated by hand, and nothing can be forgotten: DDL
+//! rewrites a catalog page, which is a different `Arc`. A write to a USER
+//! table touches none of them and costs the memo nothing.
+//!
+//! THE TRANSACTION INVENTORY is no such page: every commit rewrites it, and
+//! with it each short transaction read the whole catalog again. What a
+//! computation asks of it is the state of a few transactions, those that
+//! wrote the rows it met - so the entry holds the questions and their
+//! answers ([Asked]), and is served while they are answered the same. The
+//! reader's own transactions are asked about in the same way: is this row's
+//! writer one of mine?
 //!
 //! A computation that asks for the image as a whole (`pages()`,
 //! `to_bytes()`) depends on all of it and is not stored.
@@ -36,8 +43,87 @@ use std::sync::Arc;
 struct Rec {
     pages: Vec<u32>,
     whole: bool,
+    asked: Asked,
+    /// it asked how many pages there are
+    size: bool,
     /// it asked WHICH pages are TIP pages / pointer pages
     kinds: [bool; NKINDS],
+}
+
+/// What a computation asked about transactions, and was told.
+#[derive(Default, Clone)]
+struct Asked {
+    states: HashMap<u64, Option<crate::tip::TxState>>,
+    /// is it one of the reader's own?
+    own: HashMap<u64, bool>,
+    /// is any in limbo?
+    limbo: Option<bool>,
+    /// it looked at the reader's transactions as a whole
+    own_whole: bool,
+}
+
+impl Asked {
+    fn add(&mut self, o: &Asked) {
+        self.states.extend(o.states.iter().map(|(k, v)| (*k, *v)));
+        self.own.extend(o.own.iter().map(|(k, v)| (*k, *v)));
+        self.limbo = self.limbo.or(o.limbo);
+        self.own_whole |= o.own_whole;
+    }
+
+    /// Would the reader be told the same of its own transactions?
+    fn same_reader(&self, was: &Option<crate::tra::OwnTx>, now: &Option<crate::tra::OwnTx>) -> bool {
+        was == now
+            || !self.own_whole
+                && match (was, now) {
+                    (Some(a), Some(b)) => a.wide() == b.wide() && self.own.iter().all(|(id, mine)| b.has(*id) == *mine),
+                    _ => false,
+                }
+    }
+
+    /// Does the inventory of `file` answer the same?
+    fn same_states(&self, file: &Image) -> bool {
+        if self.states.is_empty() && self.limbo.is_none() {
+            return true;
+        }
+        let Some(tips) = crate::tra::TipChain::read(file, file.page_size()) else { return false };
+        self.states.iter().all(|(id, s)| tips.look(*id) == *s) && self.limbo.is_none_or(|l| tips.look_limbo() == l)
+    }
+}
+
+fn ask(f: impl FnOnce(&mut Asked)) {
+    if DEPTH.with(|d| d.get()) > 0 {
+        RECS.with(|r| {
+            if let Some(top) = r.borrow_mut().last_mut() {
+                f(&mut top.asked);
+            }
+        });
+    }
+}
+
+/// [crate::tra::TipChain::state] reports what it answers...
+#[inline]
+pub(crate) fn asked_state(id: u64, state: Option<crate::tip::TxState>) {
+    ask(|a| {
+        a.states.insert(id, state);
+    });
+}
+
+/// ...as `any_limbo` does...
+pub(crate) fn asked_limbo(any: bool) {
+    ask(|a| a.limbo = Some(any));
+}
+
+/// ...and [crate::tra::OwnTx]: of one transaction,
+#[inline]
+pub(crate) fn asked_own(id: u64, mine: bool) {
+    ask(|a| {
+        a.own.insert(id, mine);
+    });
+}
+
+/// or of all.
+pub(crate) fn asked_own_whole() {
+    ask(|a| a.own_whole = true);
 }
 
 struct Entry {
@@ -46,9 +132,11 @@ struct Entry {
     stamp: Cell<u64>,
     /// the generation of the TIP / pointer page SET it was computed over
     kinds: [Option<u64>; NKINDS],
-    num_pages: usize,
+    /// if it asked for that
+    num_pages: Option<usize>,
     ddl_tx: Option<u64>,
     view: Option<crate::tra::OwnTx>,
+    asked: Asked,
     deps: Vec<(u32, Option<Arc<[u8]>>)>,
     value: Box<dyn Any>,
 }
@@ -72,6 +160,18 @@ pub(crate) fn touch(page: u32) {
         RECS.with(|r| {
             if let Some(top) = r.borrow_mut().last_mut() {
                 top.pages.push(page);
+            }
+        });
+    }
+}
+
+/// The computation asked how many pages the image has.
+#[inline]
+pub(crate) fn touch_size() {
+    if DEPTH.with(|d| d.get()) > 0 {
+        RECS.with(|r| {
+            if let Some(top) = r.borrow_mut().last_mut() {
+                top.size = true;
             }
         });
     }
@@ -108,6 +208,8 @@ impl Drop for Recording {
                 if let Some(outer) = r.last_mut() {
                     outer.pages.extend(mine.pages);
                     outer.whole |= mine.whole;
+                    outer.size |= mine.size;
+                    outer.asked.add(&mine.asked);
                     for k in 0..NKINDS {
                         outer.kinds[k] |= mine.kinds[k];
                     }
@@ -118,19 +220,20 @@ impl Drop for Recording {
 }
 
 fn valid(e: &Entry, file: &Image, view: &Option<crate::tra::OwnTx>) -> bool {
-    if e.ddl_tx != file.ddl_tx || e.view != *view {
+    if e.ddl_tx != file.ddl_tx || !e.asked.same_reader(&e.view, view) {
         return false;
     }
     if e.stamp.get() == file.stamp() {
         return true;
     }
-    let ok = e.num_pages == file.num_pages()
+    let ok = e.num_pages.is_none_or(|n| n == file.page_table().len())
         && (0..NKINDS).all(|k| e.kinds[k].is_none_or(|g| kind_generation(file, k) == g))
         && e.deps.iter().all(|(n, was)| match (file.page_arc(*n), was) {
             (Some(now), Some(was)) => Arc::ptr_eq(now, was),
             (None, None) => true,
             _ => false,
-        });
+        })
+        && e.asked.same_states(file);
     if ok {
         e.stamp.set(file.stamp());
     }
@@ -443,6 +546,8 @@ pub fn memo<T: Clone + 'static>(file: &Image, what: &'static str, arg: &str, com
             RECS.with(|r| {
                 if let Some(top) = r.borrow_mut().last_mut() {
                     top.pages.extend(e.deps.iter().map(|(n, _)| *n));
+                    top.asked.add(&e.asked);
+                    top.size |= e.num_pages.is_some();
                     for k in 0..NKINDS {
                         top.kinds[k] |= e.kinds[k].is_some();
                     }
@@ -458,21 +563,21 @@ pub fn memo<T: Clone + 'static>(file: &Image, what: &'static str, arg: &str, com
     let (value, rec) = {
         let guard = Recording::start();
         let value = compute();
-        let rec = RECS.with(|r| r.borrow().last().map(|t| (t.pages.clone(), t.whole, t.kinds)));
+        let rec = RECS.with(|r| r.borrow().last().map(|t| (t.pages.clone(), t.whole, t.kinds, t.asked.clone(), t.size)));
         drop(guard);
         (value, rec)
     };
-    let Some((mut pages, whole, asked)) = rec else { return value };
+    let Some((mut pages, whole, of_kind, asked, size)) = rec else { return value };
     // an answer from a file that ends too early is asked again, so that it
     // is refused again (see [crate::note_past_end])
     if whole || pages.is_empty() || crate::past_end() != past {
         return value;
     }
-    let kinds = [0, 1, 2].map(|k| asked[k].then(|| kind_generation(file, k)));
+    let kinds = [0, 1, 2].map(|k| of_kind[k].then(|| kind_generation(file, k)));
     pages.sort_unstable();
     pages.dedup();
     let deps = pages.into_iter().map(|n| (n, file.page_arc(n).cloned())).collect();
-    let entry = Entry { stamp: Cell::new(file.stamp()), kinds, num_pages: file.num_pages(), ddl_tx: file.ddl_tx, view, deps, value: Box::new(value.clone()) };
+    let entry = Entry { stamp: Cell::new(file.stamp()), kinds, num_pages: size.then(|| file.page_table().len()), ddl_tx: file.ddl_tx, view, asked, deps, value: Box::new(value.clone()) };
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if ENTRIES.with(|n| n.get()) >= MAX_ENTRIES {

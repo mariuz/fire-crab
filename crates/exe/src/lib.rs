@@ -13169,6 +13169,15 @@ impl<'a> Exec<'a> {
         if let Some(w) = self.writable.get(relation) {
             return Ok(w.clone());
         }
+        let file = self.file;
+        let w = fire_crab_ods::memo::memo(file, "exe::writable", relation, || self.writable_read(relation))?;
+        self.writable.insert(relation.to_string(), w.clone());
+        Ok(w)
+    }
+
+    /// ...read from the catalog alone, nothing of the request's: what it says
+    /// is held as long as the pages it is read from ([fire_crab_ods::memo]).
+    fn writable_read(&mut self, relation: &str) -> Result<std::rc::Rc<Writable>, String> {
         let no = |what: &str| Err(format!("a write to a relation with {} unconverted", what));
         let rel = resolve_relation(self.file, self.page_size, relation)
             .ok_or_else(|| format!("relation {} not found", relation))?;
@@ -13243,7 +13252,7 @@ impl<'a> Exec<'a> {
             triggers.push(t);
         }
         if !checks.is_empty() {
-            let (cc, rows) = self.catalog("RDB$CHECK_CONSTRAINTS")?;
+            let (cc, rows) = self.catalog_of("RDB$CHECK_CONSTRAINTS", "RDB$TRIGGER_NAME", &|_| true, &["RDB$SCHEMA_NAME", "RDB$CONSTRAINT_NAME"])?;
             for i in checks {
                 let of = rows.iter().find(|r| named(r.get(cc("RDB$TRIGGER_NAME")), &triggers[i].name) && named(r.get(cc("RDB$SCHEMA_NAME")), &schema));
                 match of.and_then(|r| r.get(cc("RDB$CONSTRAINT_NAME"))) {
@@ -13255,8 +13264,8 @@ impl<'a> Exec<'a> {
         if pending_defaults {
             // a column's default: its own (RDB$RELATION_FIELDS), else its
             // domain's (MET_get_relation_field)
-            let (fc, fields) = self.catalog("RDB$RELATION_FIELDS")?;
-            let (dc, domains) = self.catalog("RDB$FIELDS")?;
+            let (fc, fields) = self.catalog_of("RDB$RELATION_FIELDS", "RDB$RELATION_NAME", &|_| true, &["RDB$FIELD_NAME", "RDB$FIELD_SOURCE", "RDB$DEFAULT_VALUE"])?;
+            let (dc, domains) = self.catalog_of("RDB$FIELDS", "RDB$FIELD_NAME", &|_| true, &["RDB$DEFAULT_VALUE"])?;
             for t in triggers.iter_mut() {
                 let mut found = Vec::new();
                 for (var, rel_name, field) in &t.column_vars {
@@ -13409,7 +13418,7 @@ impl<'a> Exec<'a> {
             Some(Value::Text(t)) => Some(t.trim_end().to_string()),
             _ => None,
         };
-        let (cc, constraints) = self.catalog("RDB$RELATION_CONSTRAINTS")?;
+        let (cc, constraints) = self.catalog_of("RDB$RELATION_CONSTRAINTS", "RDB$INDEX_NAME", &|_| true, &["RDB$CONSTRAINT_NAME"])?;
         let mut index_names = Vec::new();
         for ix in &unique {
             let Some(name) = indices
@@ -13428,12 +13437,9 @@ impl<'a> Exec<'a> {
         }
         let triggers = triggers.into_iter().map(std::rc::Rc::new).collect();
         let w = std::rc::Rc::new(Writable { slots, plain_store, defaults, identity, not_null, unique, foreign, referred, triggers, quoted, columns, index_names });
-        self.writable.insert(relation.to_string(), w.clone());
         Ok(w)
     }
 
-    /// A system relation's rows with a name -> field id lookup (a name
-    /// the relation does not have answers an id no row reaches).
     /// The foreign keys a write to `relation` has to keep: its own
     /// ([ForeignKey]) and the ones that refer to its keys ([Referred]).
     /// What `check_foreign_key` / `check_partner_index` (idx.cpp) do for
@@ -13468,7 +13474,7 @@ impl<'a> Exec<'a> {
         if !rows.iter().any(touches) {
             return Ok((Vec::new(), Vec::new()));
         }
-        let (cc, constraints) = self.catalog("RDB$RELATION_CONSTRAINTS")?;
+        let (cc, constraints) = self.catalog_of("RDB$RELATION_CONSTRAINTS", "RDB$INDEX_NAME", &|_| true, &["RDB$CONSTRAINT_NAME"])?;
         let (lc, relations) = self.catalog_of("RDB$RELATIONS", "RDB$RELATION_NAME", &|_| true, &["RDB$SCHEMA_NAME"])?;
         let mut other = |me: &mut Self, name: &str, id: u8| -> Result<(u16, PlainIndex, String), String> {
             let other_rel = resolve_relation(me.file, me.page_size, name).ok_or_else(|| format!("relation {} not found", name))?;
@@ -13712,9 +13718,11 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
-    /// [Exec::catalog]: only the rows whose `key` - a name, without its pad -
+    /// The rows of a system relation, with a name -> field id lookup (a name it
+    /// does not have answers an id no row reaches): only those whose `key` - a name, without its pad -
     /// `keep` takes, and of them `key` and the columns in `want` (the others
-    /// are NULL). A write read every column of every row of six system
+    /// are NULL), as the readers of the catalog see them and not the request's
+    /// snapshot. A write read every column of every row of six system
     /// relations to know one table (5 ms before each block's first store).
     fn catalog_of(&mut self, name: &str, key: &str, keep: &dyn Fn(&str) -> bool, want: &[&str]) -> Result<(impl Fn(&str) -> usize, Vec<Vec<Value>>), String> {
         let cols = relation_columns(self.file, self.page_size, name);
@@ -13730,31 +13738,21 @@ impl<'a> Exec<'a> {
         width.iter().for_each(|f| all[*f] = true);
         let rel = resolve_relation(self.file, self.page_size, name).ok_or_else(|| format!("relation {} not found", name))?;
         let taken = |row: &[Value]| matches!(row.get(at), Some(Value::Text(t)) if keep(t.trim_end()));
-        let rows = if self.overlay.contains_key(&rel) || self.stored.contains(&rel) {
-            self.scan_relation(name)?.into_iter().map(|h| h.row).filter(|r| taken(r)).collect()
-        } else {
-            let formats = relation_or_system_formats(self.file, self.page_size, rel, name);
-            let tips = self.tip_chain()?;
-            let defaults = self.newest_defaults(rel);
-            let mut rows = Vec::new();
-            visible_rows_now_each(self.file, self.page_size, rel, 0..usize::MAX, &tips, &mut |vr| {
-                let of = |mask: &[bool]| fire_crab_ods::format::present_record_wanted(&vr.image, vr.format, &formats, &defaults, mask);
+        let formats = relation_or_system_formats(self.file, self.page_size, rel, name);
+        let tips = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
+        let defaults = self.newest_defaults(rel);
+        let mut rows = Vec::new();
+        for no in relation_data_pages(self.file, self.page_size, rel) {
+            let Some(dp) = fire_crab_ods::page_at(self.file, self.page_size, no).and_then(DataPage::decode) else { continue };
+            for r in dp.records() {
+                let Some((image, format)) = fire_crab_ods::data::catalog_version(self.file, self.page_size, &r, Some(&tips)) else { continue };
+                let of = |mask: &[bool]| fire_crab_ods::format::present_record_wanted(&image, format, &formats, &defaults, mask);
                 if taken(&of(&first)) {
                     rows.push(of(&all));
                 }
-            });
-            rows
-        };
+            }
+        }
         Ok((move |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize).unwrap_or(usize::MAX), rows))
-    }
-
-    fn catalog(&mut self, name: &str) -> Result<(impl Fn(&str) -> usize, Vec<Vec<Value>>), String> {
-        let cols = relation_columns(self.file, self.page_size, name);
-        let rows = self.scan_relation(name)?.into_iter().map(|h| h.row).collect();
-        Ok((
-            move |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize).unwrap_or(usize::MAX),
-            rows,
-        ))
     }
 
     /// The fields of `name` the running tree reads through `context`, as

@@ -428,13 +428,22 @@ impl Image {
     /// Number of pages in the image.
     #[inline]
     pub fn num_pages(&self) -> usize {
+        memo::touch_size();
         self.pages.len()
     }
 
     /// The image's length in bytes - what `file.len()` used to answer.
     #[inline]
     pub fn byte_len(&self) -> usize {
+        memo::touch_size();
         self.pages.byte_len()
+    }
+
+    /// The file's major version. Its header is written again as every
+    /// transaction starts, and this is the same as long as the file is: what
+    /// is computed from it ([memo]) does not depend on that page.
+    pub(crate) fn ods_major(&self) -> Option<u16> {
+        self.page_arc(0).and_then(|p| HeaderPage::decode(p)).map(|h| h.ods_major())
     }
 
     /// The bytes of page `page`, `None` when there is no such page.

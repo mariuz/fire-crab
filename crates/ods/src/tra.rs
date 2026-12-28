@@ -29,7 +29,9 @@ impl<'a> TipChain<'a> {
         let _ = page_size;
         let mut tips: Vec<TipPage> = crate::memo::pages_of_kind(file, crate::memo::KIND_TIP)
             .into_iter()
-            .filter_map(|n| file.page(n))
+            // (not a page read as the others: what is asked of it is kept,
+            // [TipChain::state])
+            .filter_map(|n| file.page_arc(n).map(|a| a.as_ref()))
             .filter_map(TipPage::decode)
             .collect();
         if tips.is_empty() {
@@ -57,7 +59,14 @@ impl<'a> TipChain<'a> {
 
     /// State of transaction `id` (tra.cpp's TIP lookup: page
     /// `id / per_page`, index `id % per_page`).
+    #[inline]
     pub fn state(&self, id: u64) -> Option<TxState> {
+        let state = self.look(id);
+        crate::memo::asked_state(id, state);
+        state
+    }
+
+    pub(crate) fn look(&self, id: u64) -> Option<TxState> {
         let page = self.pages.get((id as usize) / self.per_page)?;
         page.state((id as usize) % self.per_page)
     }
@@ -65,6 +74,12 @@ impl<'a> TipChain<'a> {
     /// Is any transaction in limbo? A scan stops at a record of one, so an
     /// answer that reads only some of the records has to ask.
     pub fn any_limbo(&self) -> bool {
+        let any = self.look_limbo();
+        crate::memo::asked_limbo(any);
+        any
+    }
+
+    pub(crate) fn look_limbo(&self) -> bool {
         self.pages.iter().any(TipPage::any_limbo)
     }
 
@@ -281,14 +296,27 @@ impl OwnTx {
     }
 
     pub fn contains(&self, id: u64) -> bool {
+        let mine = self.has(id);
+        crate::memo::asked_own(id, mine);
+        mine
+    }
+
+    pub(crate) fn has(&self, id: u64) -> bool {
         self.ids.contains(&id)
     }
 
+    /// The catalog reader's rule (`any_active`)?
+    pub(crate) fn wide(&self) -> bool {
+        self.any_active
+    }
+
     pub fn is_empty(&self) -> bool {
+        crate::memo::asked_own_whole();
         self.ids.is_empty()
     }
 
     pub fn ids(&self) -> &[u64] {
+        crate::memo::asked_own_whole();
         &self.ids
     }
 }
@@ -962,5 +990,47 @@ mod tests {
         // the system transaction reads ACTIVE in the file and counts
         // anyway - the engine answers for id 0 in code
         assert_eq!(tips.state(0), Some(TxState::Active));
+    }
+
+    /// What was read from the catalog is held over the commits of others, and
+    /// asked again when a transaction it asked about has another state, or is
+    /// the reader's own where it was not.
+    #[test]
+    fn a_held_answer_outlives_the_transactions_it_did_not_ask_about() {
+        let ps = 4096;
+        let states = |c: TxState, d: TxState| tip_file(ps, &[(11, TxState::Committed), (12, c), (13, d)]);
+        let mut img = crate::Image::from_bytes(&states(TxState::Active, TxState::Active), ps);
+        let calls = std::cell::Cell::new(0);
+        let read = |img: &crate::Image| {
+            crate::memo::memo(img, "t-states", "", || {
+                calls.set(calls.get() + 1);
+                img.page(2);
+                let tips = TipChain::read(img, ps).unwrap();
+                let own = reader_view().unwrap_or_else(OwnTx::catalog);
+                [11, 12].map(|id| own.contains(id) || tips.state(id) == Some(TxState::Committed))
+            })
+        };
+        let set = |img: &mut crate::Image, c, d| img.page_mut(1).unwrap().copy_from_slice(&states(c, d)[ps..2 * ps]);
+        let _g = ReaderViewGuard::set(Some(OwnTx::owner(vec![20])));
+        assert_eq!((read(&img), calls.get()), ([true, false], 1));
+        set(&mut img, TxState::Active, TxState::Committed); // 13 was not asked about
+        assert_eq!((read(&img), calls.get()), ([true, false], 1));
+        {
+            let _g = ReaderViewGuard::set(Some(OwnTx::owner(vec![21, 22]))); // nor were these
+            assert_eq!((read(&img), calls.get()), ([true, false], 1));
+            let _g = ReaderViewGuard::set(Some(OwnTx::owner(vec![12])));
+            assert_eq!((read(&img), calls.get()), ([true, true], 2));
+            let _g = ReaderViewGuard::set(Some(OwnTx::owner(vec![23])));
+            assert_eq!((read(&img), calls.get()), ([true, false], 3));
+        }
+        set(&mut img, TxState::Committed, TxState::Committed);
+        assert_eq!((read(&img), calls.get()), ([true, true], 4));
+        set(&mut img, TxState::Dead, TxState::Committed);
+        assert_eq!((read(&img), calls.get()), ([true, false], 5));
+        // ...and through an answer that was held inside another
+        let outer = |img: &crate::Image| crate::memo::memo(img, "t-states-outer", "", || read(img));
+        assert_eq!(outer(&img), [true, false]);
+        set(&mut img, TxState::Committed, TxState::Committed);
+        assert_eq!(outer(&img), [true, true]);
     }
 }
