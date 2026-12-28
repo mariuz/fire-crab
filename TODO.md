@@ -419,6 +419,11 @@ tests that met one:
       of a literal beside COUNT(*); `FIRST (1/0)`; `'x' = 1`; `LEFT JOIN E ON 1/0 = 1` over an empty E (the engine raises).
 - [ ] An engine bug, not copied: `X > ALL (SELECT .. WHERE 1 = 0)` is FALSE on 6.0.0.2182 (ALL over no row is TRUE),
       also where the condition reads only the outer row; `<> ALL` and `NOT IN` are right.
+- [ ] Loops over what their body changes, left of `qa/serve-real-loops.sh` (2026-12-28): with a SUSPEND in the loop, a
+      join and an ORDER BY in index order over the table written (the plan decides what is fetched when), and rows
+      the loop stored itself (their place on the page: a line of a backed-out version is used again); an explicit
+      cursor sees every change at once (`csb_unstable`), the interpreter's sees none; an error after a SUSPEND leaves
+      the work done before that SUSPEND in the transaction.
 - [x] Views expanded from `RDB$VIEW_BLR` on the compiled route; the select compiled as a statement (2026-12-28, `viewexec`).
       Left: `WITH` in a view, `FIRST (<expression>)`, DISTINCT beside a subquery in its list; an aggregate's expression
       (`COALESCE(MAX(K), 9)`) on an outer join's empty side where the wire's plans answer it (collated tables: `view_pad`);

@@ -141223,17 +141223,21 @@ impl DebugMap {
     fn place(&self, e: EvalErr, at: Option<u32>, frame: &str) -> EvalErr {
         let find = |list: &[(usize, usize, usize)], at: Option<u32>| at.and_then(|at| list.iter().find(|p| p.2 as u32 == at).map(|p| (p.0, p.1)));
         let mut e = e;
+        let mut again = Vec::new();
         for (function, name, at) in fire_crab_exe::take_sub_trail() {
+            // raised in the body itself, and again by its handler
+            if name.is_empty() {
+                again.extend(find(&self.own, at).map(|(line, col)| format!("{} line: {}, col: {}", frame, line, col)));
+                continue;
+            }
             let here = self.nested.iter().find(|(f, n, _)| *f == function && *n == name).and_then(|m| find(&m.2, at));
             if let Some((line, col)) = here {
                 let kind = if function { "function" } else { "procedure" };
                 e = wrap_at_procedure(e, vec![format!("At sub {} \"{}\" line: {}, col: {}", kind, name, line, col)]);
             }
         }
-        match find(&self.own, at) {
-            Some((line, col)) => wrap_at_procedure(e, vec![format!("{} line: {}, col: {}", frame, line, col)]),
-            None => e,
-        }
+        again.extend(find(&self.own, at).map(|(line, col)| format!("{} line: {}, col: {}", frame, line, col)));
+        wrap_at_procedure(e, again)
     }
 }
 
@@ -154048,15 +154052,16 @@ fn run_execute_block(
 /// and the BLR executor has? `.. WHERE CURRENT OF <cursor>`: the record a
 /// cursor stands on, which the interpreter's rows do not name.
 fn block_needs_blr(source: &str) -> bool {
-    block_needs_blr_core(source) || block_locks(source) || body_quotes_names(source) || block_writes_in_a_loop(source)
+    block_needs_blr_core(source) || block_locks(source) || body_quotes_names(source) || block_loops(source)
 }
 
-/// Does this block write in a loop? The interpreter plans the statement anew
-/// each time round (50 us for an INSERT); compiled it is planned once.
-fn block_writes_in_a_loop(source: &str) -> bool {
+/// Has this block a loop? The interpreter plans a statement anew each time
+/// round (50 us for an INSERT), and collects a cursor's rows before the first:
+/// it does not see what the body makes of the rows further on, nor a
+/// condition's variable change.
+fn block_loops(source: &str) -> bool {
     let masked = mask_literals(&source.to_ascii_uppercase());
-    let has = |w: &str| find_word(&masked, w, 0).is_some();
-    (has("WHILE") || has("FOR")) && ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| has(w))
+    ["WHILE", "FOR"].iter().any(|w| find_word(&masked, w, 0).is_some())
 }
 
 /// Does this body spell a name in quotes? The interpreter reads its

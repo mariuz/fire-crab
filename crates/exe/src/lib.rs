@@ -643,6 +643,119 @@ pub enum Stmt {
     CallSub(String, Vec<Expr>, Vec<Target>),
 }
 
+/// The variables a statement gives a value.
+fn assigned_in(s: &Stmt, out: &mut std::collections::HashSet<u16>) {
+    let mut to = |t: &Target| {
+        if let Target::Variable(n) = t {
+            out.insert(*n);
+        }
+    };
+    match s {
+        Stmt::Assign(_, t) => to(t),
+        Stmt::CallSub(_, _, targets) => targets.iter().for_each(to),
+        Stmt::Modify { ret, .. } | Stmt::Store { ret, .. } | Stmt::Erase { ret, .. } => ret.iter().for_each(|(_, t)| to(t)),
+        Stmt::InitVariable(n) => {
+            out.insert(*n);
+        }
+        Stmt::ForRange { var, body, .. } => {
+            out.insert(*var);
+            assigned_in(body, out);
+        }
+        Stmt::Begin(list) => list.iter().for_each(|x| assigned_in(x, out)),
+        Stmt::Label(_, x) | Stmt::For(_, _, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Merge(x) | Stmt::Positioned(x) => {
+            assigned_in(x, out)
+        }
+        Stmt::If(_, then, els) => {
+            assigned_in(then, out);
+            els.iter().for_each(|x| assigned_in(x, out));
+        }
+        Stmt::Block(x, handlers) => {
+            assigned_in(x, out);
+            handlers.iter().for_each(|(_, h)| assigned_in(h, out));
+        }
+        Stmt::CheckViolated | Stmt::Raise(_) | Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) => {}
+    }
+}
+
+/// What a loop's own text says of how it is read ([Exec::reading_of]).
+struct LoopFacts {
+    /// a function is called for its rows, or the body is its own write
+    outside: bool,
+    /// one relation, its conditions reading nothing but its rows
+    simple: bool,
+    /// a condition names a variable the body gives a value
+    moving: bool,
+    /// the body has a SUSPEND
+    suspends: bool,
+}
+
+fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
+    let text = format!("{:?}", rse);
+    let own_write = matches!(body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(_) | Stmt::Store { .. });
+    let outside = own_write || rse.lock || text.contains("Function(");
+    let simple = !outside
+        && matches!(rse.stream, Stream::Relation { .. })
+        && !rse.singular
+        && rse.first.is_none()
+        && rse.skip.is_none()
+        && rse.project.is_empty()
+        && text.matches("Relation {").count() == 1;
+    let mut assigned = Default::default();
+    assigned_in(body, &mut assigned);
+    let moving = text.split("Variable(").skip(1).any(|x| x.split(')').next().and_then(|n| n.parse().ok()).is_some_and(|n| assigned.contains(&n)));
+    LoopFacts { outside, simple, moving, suspends: format!("{:?}", body).contains("Send(") }
+}
+
+/// A record's version: the request's own, erased (`Some(None)`), or none of
+/// its writing.
+type Written = Option<Option<std::sync::Arc<Vec<Value>>>>;
+
+/// How the engine goes through a loop's rows. A record is fetched, and
+/// judged, when the loop comes to it - by the variables of then, but as the
+/// record was when the loop began: what changed under the savepoint the loop
+/// runs in is read from the undo log (get_undo_data). A SUSPEND merges that
+/// savepoint away (EXE_receive), and the loop goes on over the records as
+/// they are at that moment.
+///
+/// The rows are collected here before the first turn; the rest is laid over
+/// them ([Exec::next_row]).
+#[derive(Default)]
+struct Reading {
+    rel: u16,
+    /// the rows collected are the rows, whatever the body does
+    fixed: bool,
+    /// a condition moves with the body: each record is judged again
+    moving: bool,
+    /// the record it stands on
+    at: Option<u64>,
+    /// the records changed since the last SUSPEND
+    pending: std::collections::BTreeSet<u64>,
+    /// those further on changed before it, as they were at it
+    shown: std::collections::BTreeMap<u64, Written>,
+    /// what the first change of a record replaced
+    before: std::collections::HashMap<u64, Written>,
+    /// the records the condition passed over when the loop began, where it moves
+    others: std::collections::BTreeMap<u64, StreamFrame>,
+}
+
+impl Reading {
+    fn changed(&mut self, recno: u64, before: &Written) {
+        if !self.fixed && self.at < Some(recno) {
+            self.pending.insert(recno);
+            self.before.entry(recno).or_insert_with(|| before.clone());
+        }
+    }
+}
+
+/// Whether an index of the table serves a loop's condition.
+enum Served {
+    No,
+    /// these of the conjuncts
+    By(Vec<Bool>),
+    /// a form this executor does not know the engine's choice for
+    Unknown,
+}
+
 /// `DECLARE PROCEDURE` / `DECLARE FUNCTION` in a body's declarations
 /// (blr_subproc_decl / blr_subfunc_decl): a request of its own inside
 /// the one that declares it, which alone can call it.
@@ -6553,14 +6666,18 @@ impl<'a> Exec<'a> {
             }
             let mut ids = Vec::with_capacity(frames.len());
             for (fi, _) in frames.iter().enumerate() {
-                if binding.get(fi).is_some_and(|fr| fr.txn == Some(WRITTEN_TXN)) {
-                    // the sort record carries the record's transaction, and
-                    // a row this request changed carries the request's own
+                // the sort record carries the record's transaction: this one,
+                // for a row the request wrote - if the record has its place
+                // (a transaction with no number yet gets one above any it reads)
+                let own = Some(WRITE_AS.with(|w| w.get()).unwrap_or(i64::MAX as u64))
+                    .filter(|_| binding.get(fi).is_some_and(|fr| fr.recno.is_some_and(|n| n < NEW_RECORD)));
+                let mine = binding.get(fi).is_some_and(|fr| fr.txn == Some(WRITTEN_TXN));
+                if mine && own.is_none() {
                     return Err("a sort tie over a row this request wrote unconverted".into());
                 }
                 let (db, tr, valid) = match binding.get(fi) {
                     Some(fr) => match (fr.recno, fr.txn) {
-                        (Some(r), Some(t)) => (r, t as i64, true),
+                        (Some(r), Some(t)) => (r, own.filter(|_| mine).unwrap_or(t) as i64, true),
                         _ => (0, 0, false),
                     },
                     None => (0, 0, false),
@@ -7523,7 +7640,8 @@ struct Exec<'a> {
     /// so who asks looks at the record; `None`: a value that is no number
     written_keys: std::collections::HashMap<(u16, usize), Option<WrittenKeys>>,
     /// the error the handler running now was given
-    caught: Option<String>,
+    /// (with the places it was raised at before)
+    caught: Option<(String, SubTrail)>,
     /// a join whose driving relation is being read a part at a time
     part: Option<DrivenPart>,
     /// what the filters above the open joins ask of one relation alone, by
@@ -7556,6 +7674,9 @@ struct Exec<'a> {
     /// text of its rse (every relation it reads is named in it), and
     /// that text kept per rse
     open_rses: Vec<std::rc::Rc<str>>,
+    /// ...and how each is read, where that is known ([Reading])
+    readings: Vec<Option<Reading>>,
+    loop_facts: std::collections::HashMap<usize, std::rc::Rc<LoopFacts>>,
     rse_texts: std::collections::HashMap<usize, std::rc::Rc<str>>,
     /// relation -> column -> is it text of OCTETS ([Exec::is_octets])
     octet_fields: std::collections::HashMap<String, std::collections::HashMap<String, bool>>,
@@ -7929,6 +8050,8 @@ fn bind_and_execute_mode_inner(
         var_defaults: Default::default(),
         cursor_relations: Vec::new(),
         open_rses: Vec::new(),
+        readings: Vec::new(),
+        loop_facts: Default::default(),
         rse_texts: Default::default(),
         octet_fields: Default::default(),
         tables: Default::default(),
@@ -7986,7 +8109,7 @@ fn bind_and_execute_mode_inner(
         LAST_AT.with(|a| a.set(ex.at));
     }
     GENERATORS.with(|g| *g.borrow_mut() = ex.gen_overlay.iter().map(|(k, v)| (*k, *v)).collect());
-    if matches!(&ran, Err(e) if e == TIMED_OUT || !request.subs.is_empty()) {
+    if ran.is_err() {
         INTERRUPTED.with(|i| *i.borrow_mut() = std::mem::take(&mut ex.sends));
     }
     ran?;
@@ -8374,12 +8497,17 @@ impl<'a> Exec<'a> {
             .collect())
     }
 
-    fn stmt(&mut self, s: &Stmt) -> Result<(), String> {
+    /// An error from here on is this statement's.
+    fn stands_at(&mut self, s: &Stmt) {
         if !self.marked.is_empty() {
             if let Some(at) = self.marked.get(&(s as *const Stmt)) {
                 self.at = Some(*at);
             }
         }
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        self.stands_at(s);
         match s {
             Stmt::Begin(list) => {
                 for s in list {
@@ -8422,7 +8550,8 @@ impl<'a> Exec<'a> {
             }
             // (with none to raise again it does nothing)
             Stmt::Raise(None) => {
-                if let Some(e) = self.caught.take() {
+                if let Some((e, trail)) = self.caught.take() {
+                    SUB_TRAIL.with(|t| *t.borrow_mut() = trail);
                     return Err(e);
                 }
             }
@@ -8453,6 +8582,12 @@ impl<'a> Exec<'a> {
                     .ok_or("send names an undeclared message")?
                     .clone();
                 self.sends.push((*msg, buf));
+                for r in self.readings.iter_mut().flatten().filter(|r| !r.pending.is_empty()) {
+                    let written = self.overlay.get(&r.rel);
+                    for recno in std::mem::take(&mut r.pending).into_iter().filter(|n| r.at < Some(*n)) {
+                        r.shown.insert(recno, written.and_then(|w| w.get(&recno)).cloned());
+                    }
+                }
                 // A SUSPEND IS THE SEND ITSELF on the 2182 engine: the
                 // compiler emits `blr_send 1` with no stall after it (the
                 // only stall is the prologue's, before any send), so under
@@ -8595,8 +8730,10 @@ impl<'a> Exec<'a> {
                         _ => format!("{:?}", rse).into(),
                     })
                     .clone();
+                let reading = self.reading_of(rse, body, &bindings)?;
                 let open = self.open_rses.len();
                 self.open_rses.push(reads);
+                self.readings.push(reading);
                 let merges = self.merged.len();
                 if matches!(**body, Stmt::Merge(_)) {
                     self.merged.push(Default::default());
@@ -8616,7 +8753,7 @@ impl<'a> Exec<'a> {
                         let values = sets.iter().map(|(e, _)| self.eval(e)).collect::<Result<Vec<_>, _>>();
                         self.frames.truncate(depth);
                         if values.is_err() {
-                            self.open_rses.truncate(open);
+                            self.cursors_closed(open);
                         }
                         ahead.push(values?);
                     }
@@ -8627,7 +8764,7 @@ impl<'a> Exec<'a> {
                 let lock_rel = match &rse.stream {
                     Stream::Relation { name, context } if rse.lock => Some((name.clone(), *context)),
                     _ if rse.lock => {
-                        self.open_rses.truncate(open);
+                        self.cursors_closed(open);
                         self.merged.truncate(merges);
                         return Err("WITH LOCK over a stream that is no relation unconverted".into());
                     }
@@ -8635,7 +8772,18 @@ impl<'a> Exec<'a> {
                 };
                 // (an error leaves the loop's savepoint to the block that handles it)
                 let save = self.save_enter(SaveKind::For);
-                for binding in bindings {
+                let mut bindings = bindings.into_iter().peekable();
+                loop {
+                    self.stands_at(s);
+                    let binding = match self.next_row(open, rse, &mut bindings) {
+                        Ok(Some(binding)) => binding,
+                        Ok(None) => break,
+                        Err(e) => {
+                            self.cursors_closed(open);
+                            self.merged.truncate(merges);
+                            return Err(e);
+                        }
+                    };
                     let depth = self.frames.len();
                     self.frames.extend(binding);
                     self.affected.fetched += 1;
@@ -8651,7 +8799,7 @@ impl<'a> Exec<'a> {
                     self.for_depth -= 1;
                     self.frames.truncate(depth);
                     if r.is_err() {
-                        self.open_rses.truncate(open);
+                        self.cursors_closed(open);
                         self.merged.truncate(merges);
                     }
                     r?;
@@ -8670,7 +8818,7 @@ impl<'a> Exec<'a> {
                     }
                 }
                 self.save_leave(save);
-                self.open_rses.truncate(open);
+                self.cursors_closed(open);
                 self.merged.truncate(merges);
             }
             Stmt::Loop(label, body) => {
@@ -8787,11 +8935,13 @@ impl<'a> Exec<'a> {
                             // "undo all savepoints up to, but not
                             // including, the savepoint of this block"
                             self.save_rollback(block + 1);
-                            SUB_TRAIL.with(|t| t.borrow_mut().clear());
+                            let mut trail = SUB_TRAIL.with(|t| t.take());
+                            // (the body's own place: under no name)
+                            trail.push((false, String::new(), self.at));
                             self.leaving = None;
                             self.continuing = None;
                             // (req_last_xcp: until the handler is done)
-                            self.caught = Some(e);
+                            self.caught = Some((e, trail));
                             let mut done = self.stmt(&handlers[first].1);
                             // the engine's walk goes on past a handler that
                             // ran, the error cleared: every WHEN ANY after it
@@ -8929,7 +9079,9 @@ impl<'a> Exec<'a> {
                         .enumerate()
                         // (INSERT .. SELECT's own cursor does not meet what its
                         // store wrote: the engine reads it by the undo log)
-                        .any(|(i, t)| (t.contains(named.as_str()) && !(direct && i + 1 == around)) || t.contains("Function("))
+                        .any(|(i, t)| {
+                            self.readings[i].is_none() && ((t.contains(named.as_str()) && !(direct && i + 1 == around)) || t.contains("Function("))
+                        })
                 {
                     return Err("a store under a cursor that reads the relation stored into - unconverted".into());
                 }
@@ -9005,6 +9157,9 @@ impl<'a> Exec<'a> {
                         self.overlay_put(rel, recno, Some(std::sync::Arc::new(row.clone())));
                     }
                     None => {
+                        if self.readings.iter().flatten().any(|r| r.rel == rel && !r.fixed) {
+                            return Err("a store of no known place under a cursor over its relation unconverted".into());
+                        }
                         self.stored.insert(rel);
                     }
                 }
@@ -11569,7 +11724,7 @@ impl<'a> Exec<'a> {
             let named = format!("{:?}", relation);
             // (the last one open is the writing loop's own)
             let around = &self.open_rses[..self.open_rses.len().saturating_sub(1)];
-            if around.iter().any(|t| t.contains(named.as_str()) || t.contains("Function(")) {
+            if around.iter().zip(&self.readings).any(|(t, r)| r.is_none() && (t.contains(named.as_str()) || t.contains("Function("))) {
                 return Err("a write under a cursor that reads the relation written - unconverted".into());
             }
         }
@@ -11616,6 +11771,216 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// The cursors from `open` on are closed.
+    fn cursors_closed(&mut self, open: usize) {
+        self.open_rses.truncate(open);
+        self.readings.truncate(open);
+    }
+
+    /// Does an index serve the condition? The retrieval takes a comparison of
+    /// an index's first column with a value; the engine's choice among the
+    /// forms beyond the plain ones is not worked out here.
+    fn served(&self, table: &Table, context: u8, b: Option<&Bool>) -> Served {
+        use fire_crab_ods::btw;
+        let mut cs = Vec::new();
+        conjuncts_of(b, &mut cs);
+        let mut first = std::collections::HashSet::new();
+        let mut any = std::collections::HashSet::new();
+        if let Some(irt) = fire_crab_ods::btr::find_index_root(self.file, self.page_size, table.rel) {
+            for e in irt.live_entries() {
+                match btw::index_segments(self.file, self.page_size, table.rel, e.id, e.key_count as usize) {
+                    Some((segs, flags)) if flags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) == 0 => {
+                        first.extend(segs.first().map(|s| s.0 as usize));
+                        any.extend(segs.iter().map(|s| s.0 as usize));
+                    }
+                    _ => return if cs.is_empty() { Served::No } else { Served::Unknown },
+                }
+            }
+        }
+        let fid = |f: &str| table.fids.get(f.trim_end()).copied();
+        let keyed = |e: &Expr| matches!(e, Expr::Field(c, f) if *c == context && fid(f).is_some_and(|f| first.contains(&f)));
+        let value = |e: &Expr| !format!("{:?}", e).contains("Field(");
+        fn leaf(b: &Bool, keyed: &dyn Fn(&Expr) -> bool, value: &dyn Fn(&Expr) -> bool) -> Option<bool> {
+            Some(match b {
+                Bool::Cmp(op, x, y) if matches!(*op, blr::EQL | blr::GTR | blr::GEQ | blr::LSS | blr::LEQ) => {
+                    if keyed(x) && value(y) || keyed(y) && value(x) {
+                        true
+                    } else if matches!((x, y), (Expr::Field(..), v) | (v, Expr::Field(..)) if value(v)) {
+                        false
+                    } else {
+                        return None;
+                    }
+                }
+                Bool::Cmp(op, ..) if *op == blr::NEQ => false,
+                Bool::Between(x, lo, hi) if keyed(x) && value(lo) && value(hi) => true,
+                Bool::Missing(x) if keyed(x) => true,
+                Bool::Starting(x, v) if keyed(x) && value(v) => true,
+                Bool::InList(x, l) if keyed(x) && l.iter().all(value) => true,
+                Bool::Or(x, y) => match (leaf(x, keyed, value), leaf(y, keyed, value)) {
+                    (Some(true), Some(true)) => true,
+                    (Some(false), _) | (_, Some(false)) => false,
+                    _ => return None,
+                },
+                _ => return None,
+            })
+        }
+        let mut by = Vec::new();
+        for c in cs {
+            let mut w = FieldWalker::default();
+            w.boolean(c);
+            if !w.exact.values().flatten().any(|f| fid(f).is_none_or(|f| any.contains(&f))) {
+                continue;
+            }
+            match leaf(c, &keyed, &value) {
+                Some(true) => by.push(c.clone()),
+                Some(false) => {}
+                None => return Served::Unknown,
+            }
+        }
+        if by.is_empty() {
+            Served::No
+        } else {
+            Served::By(by)
+        }
+    }
+
+    /// How a loop over these rows is read, where this executor knows it.
+    fn reading_of(&mut self, rse: &Rse, body: &Stmt, bindings: &[Vec<StreamFrame>]) -> Result<Option<Reading>, String> {
+        let facts = self.loop_facts.entry(rse as *const Rse as usize).or_insert_with(|| std::rc::Rc::new(loop_facts(rse, body))).clone();
+        if facts.outside {
+            return Ok(None);
+        }
+        if !facts.moving && !facts.suspends {
+            return Ok(Some(Reading { fixed: true, ..Default::default() }));
+        }
+        let (true, Stream::Relation { name, context }) = (facts.simple, &rse.stream) else { return Ok(None) };
+        let Some(table) = self.table(name) else { return Ok(None) };
+        let mut reading = Reading { rel: table.rel, moving: facts.moving, ..Default::default() };
+        if !rse.sort.is_empty() {
+            // (in the order of an index the records are fetched one by one;
+            // so are the long ones after a sort, by their keys)
+            let by = Bool::Missing(rse.sort[0].expr.clone());
+            let long = table.descs.iter().map(|d| d.length as usize).sum::<usize>() > 1000;
+            reading.fixed = !long && matches!(rse.sort[0].expr, Expr::Field(..)) && !matches!(self.served(&table, *context, Some(&by)), Served::By(_));
+            return Ok(reading.fixed.then_some(reading));
+        }
+        let place = |b: &Vec<StreamFrame>| match b.as_slice() {
+            [f] => f.recno.filter(|n| *n < NEW_RECORD),
+            _ => None,
+        };
+        if !bindings.iter().all(|b| place(b).is_some()) || !bindings.windows(2).all(|w| place(&w[0]) < place(&w[1])) {
+            return Ok(None);
+        }
+        if facts.moving {
+            // (an index has given its records when the loop begins)
+            let by = match self.served(&table, *context, rse.boolean.as_ref()) {
+                Served::No => Vec::new(),
+                Served::By(by) => by,
+                Served::Unknown => return Ok(None),
+            };
+            let all = by.into_iter().reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
+            let listed: std::collections::HashSet<u64> = bindings.iter().filter_map(place).collect();
+            for b in self.open_stream(&rse.stream, all.as_ref(), &[])? {
+                let Some(n) = place(&b) else { return Ok(None) };
+                if listed.contains(&n) {
+                    continue;
+                }
+                if let Some(c) = &all {
+                    if self.with_binding(&b, |ex| ex.bool_eval(c))? != Some(true) {
+                        continue;
+                    }
+                }
+                reading.others.extend(b.into_iter().map(|f| (n, f)));
+            }
+        }
+        Ok(Some(reading))
+    }
+
+    /// The next row of the loop opened at `open` ([Reading]).
+    fn next_row(
+        &mut self,
+        open: usize,
+        rse: &Rse,
+        rows: &mut std::iter::Peekable<std::vec::IntoIter<Vec<StreamFrame>>>,
+    ) -> Result<Option<Vec<StreamFrame>>, String> {
+        loop {
+            let (Some(Some(reading)), Stream::Relation { name, context }) = (self.readings.get_mut(open), &rse.stream) else {
+                return Ok(rows.next());
+            };
+            if reading.fixed {
+                return Ok(rows.next());
+            }
+            let listed = rows.peek().and_then(|b| b[0].recno);
+            let next = [listed, reading.shown.keys().next().copied(), reading.others.keys().next().copied()].into_iter().flatten().min();
+            let Some(recno) = next else { return Ok(None) };
+            reading.at = Some(recno);
+            let (rel, moving) = (reading.rel, reading.moving);
+            let shown = reading.shown.remove(&recno);
+            let passed_over = reading.others.remove(&recno);
+            let was = if listed == Some(recno) { rows.next().and_then(|mut b| b.pop()) } else { None };
+            let known = was.is_some() || passed_over.is_some();
+            let frame_of = |row: std::sync::Arc<Vec<Value>>| StreamFrame {
+                context: *context,
+                relation: Some(std::sync::Arc::from(name.as_str())),
+                row,
+                recno: Some(recno),
+                txn: Some(WRITTEN_TXN),
+                slot_descs: None,
+            };
+            let judged = moving || shown.is_some();
+            let frame = match shown {
+                Some(Some(None)) => continue,
+                Some(Some(Some(row))) => frame_of(row),
+                _ => match was.or(passed_over) {
+                    Some(f) => f,
+                    None => continue,
+                },
+            };
+            let binding = vec![frame];
+            let Some(b) = rse.boolean.as_ref().filter(|_| judged) else { return Ok(Some(binding)) };
+            if self.with_binding(&binding, |ex| ex.bool_eval(b))? != Some(true) {
+                continue;
+            }
+            if known {
+                return Ok(Some(binding));
+            }
+            // it came under the condition since the loop began: an index
+            // would have it if what it has served held then
+            let Some(table) = self.table(name) else { return Err("a loop's table is gone".into()) };
+            let by = match self.served(&table, *context, Some(b)) {
+                Served::No => return Ok(Some(binding)),
+                Served::By(_) if moving => continue,
+                Served::By(by) => by,
+                Served::Unknown => return Err("a record that came under a loop's condition, which an index may serve, unconverted".into()),
+            };
+            let first = self.readings.get(open).and_then(|r| r.as_ref()).and_then(|r| r.before.get(&recno)).cloned().flatten();
+            let before = match first {
+                Some(None) => continue,
+                Some(Some(row)) => row,
+                None => match self.fetch_by_recno(rel, &table.formats, vec![recno], None)?.pop() {
+                    Some(hit) => std::sync::Arc::new(hit.row),
+                    None => continue,
+                },
+            };
+            let before = vec![frame_of(before)];
+            // (the conditions on one column are one range of its index)
+            let mut held: std::collections::HashMap<Vec<String>, bool> = Default::default();
+            for c in &by {
+                let mut w = FieldWalker::default();
+                w.boolean(c);
+                let on = w.exact.into_values().flatten().collect();
+                let holds = self.with_binding(&before, |ex| ex.bool_eval(c))? == Some(true);
+                *held.entry(on).or_insert(true) &= holds;
+            }
+            if held.values().all(|h| *h) {
+                return Ok(Some(binding));
+            }
+            if held.values().any(|h| *h) {
+                return Err("a record that came under a loop's condition, served by one of two indexes, unconverted".into());
+            }
+        }
+    }
+
     /// A record of the overlay written, what it replaced kept.
     fn overlay_put(&mut self, rel: u16, recno: u64, row: Option<std::sync::Arc<Vec<Value>>>) {
         if let Some(row) = &row {
@@ -11626,6 +11991,9 @@ impl<'a> Exec<'a> {
             }
         }
         let before = self.overlay.entry(rel).or_default().insert(recno, row);
+        for r in self.readings.iter_mut().flatten().filter(|r| r.rel == rel) {
+            r.changed(recno, &before);
+        }
         self.journal.push(Journal::Overlay(rel, recno, before));
         self.wrote();
     }
@@ -11776,6 +12144,10 @@ impl<'a> Exec<'a> {
         for j in self.journal.drain(mark.1.min(self.journal.len())..).rev() {
             match j {
                 Journal::Overlay(rel, recno, before) => {
+                    if !self.readings.is_empty() {
+                        let now = self.overlay.get(&rel).and_then(|o| o.get(&recno)).cloned();
+                        self.readings.iter_mut().flatten().filter(|r| r.rel == rel).for_each(|r| r.changed(recno, &now));
+                    }
                     let Some(records) = self.overlay.get_mut(&rel) else { continue };
                     match before {
                         Some(row) => {

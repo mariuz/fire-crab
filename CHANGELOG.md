@@ -215,7 +215,14 @@ The upstream suite: 1271 of 2893.
   directly; the body was run a second time for its words, and refused where the interpreter could not read it.
 - **Several handlers of one block**: after the first that matches, every `WHEN ANY` behind it runs too, as in the
   engine. A `WHEN ANY` was taken before the named handlers, and only the last one ran.
-- Gates: `bodykeys` (200 random procedures against the engine, loops of 20,000 keys), `bigsubq`, `raise`.
+- **A FOR SELECT loop whose body changes what it reads** gives the engine's rows. A record is judged when the loop
+  comes to it, by the variables of then (`WHERE K > :X` with X changed in the body, `:X + K` as a running total), and
+  seen as it was when the loop began or at the last SUSPEND after that. All rows were taken before the first turn:
+  after a SUSPEND, erased rows came back and changed ones showed their old values. Every EXECUTE BLOCK with a loop
+  runs compiled for it, and so do bodies that write under a join or a subquery over the table written.
+- **A bare `EXCEPTION;`** names both places in the error, and rows sent before a loop's own condition fails arrive.
+- Gates: `bodykeys` (200 random procedures against the engine, loops of 20,000 keys), `bigsubq`, `raise`, `loops`
+  (800 random loops).
 
 ## v0.5.81 — 2026-12-28
 
