@@ -36,7 +36,7 @@ use fire_crab_ods::sortrec::{self, SlotDesc, TieField};
 /// drift in lockstep by sharing a constant.
 pub mod cvt_datetime;
 mod views;
-pub use views::{expand_views, number_texts, ViewsRead};
+pub use views::{expand_views, number_texts, reads_one_of, view_names, ViewsRead};
 
 mod blr {
     pub const ASSIGNMENT: u8 = 1;
@@ -687,6 +687,8 @@ struct LoopFacts {
     moving: bool,
     /// the body has a SUSPEND
     suspends: bool,
+    /// the condition, less the subqueries worked out once for the loop
+    again: std::rc::Rc<str>,
 }
 
 fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
@@ -694,15 +696,12 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let body_text = format!("{:?}", body);
     let own_write = matches!(body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(_) | Stmt::Store { .. });
     let outside = own_write || rse.lock || text.contains("Function(");
-    // (a condition's subqueries, where the body writes nothing they read)
-    let writes = ["Modify", "Erase", "Merge(", "Store {", "CallSub(", "Function("].iter().any(|w| body_text.contains(w));
     let simple = !outside
         && matches!(rse.stream, Stream::Relation { .. })
         && !rse.singular
         && rse.first.is_none()
         && rse.skip.is_none()
-        && rse.project.is_empty()
-        && (text.matches("Relation {").count() == 1 || !writes);
+        && rse.project.is_empty();
     let mut assigned = Default::default();
     assigned_in(body, &mut assigned);
     // (a subquery's value that is the loop's own does not move)
@@ -710,7 +709,9 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     rse.boolean.iter().for_each(|b| w.boolean(b));
     let rest = w.fixed.iter().fold(text, |t, f| t.replace(f.as_str(), ""));
     let moving = rest.split("Variable(").skip(1).any(|x| x.split(')').next().and_then(|n| n.parse().ok()).is_some_and(|n| assigned.contains(&n)));
-    LoopFacts { outside, simple, moving, suspends: body_text.contains("Send(") }
+    let again = rse.boolean.as_ref().map_or(String::new(), |b| format!("{:?}", b));
+    let again = w.fixed.iter().fold(again, |t, f| t.replace(f.as_str(), "")).into();
+    LoopFacts { outside, simple, moving, suspends: body_text.contains("Send("), again }
 }
 
 /// A record's version: the request's own, erased (`Some(None)`), or none of
@@ -747,9 +748,16 @@ struct Reading {
     /// ([Exec::via]): worked out once for the loop, whatever its body does to
     /// their tables and variables
     values: std::collections::HashMap<usize, (Vec<Value>, Value)>,
+    /// [LoopFacts::again]: a table read in it is read anew for each row
+    again: Option<std::rc::Rc<str>>,
 }
 
 impl Reading {
+    /// Does the loop read the relation `named` beyond what is laid over its rows?
+    fn meets(&self, named: &str) -> bool {
+        !self.fixed && self.again.as_ref().is_some_and(|a| a.contains(named))
+    }
+
     fn changed(&mut self, recno: u64, before: &Written) {
         if !self.fixed && self.at < Some(recno) {
             self.pending.insert(recno);
@@ -9268,7 +9276,8 @@ impl<'a> Exec<'a> {
                         // (INSERT .. SELECT's own cursor does not meet what its
                         // store wrote: the engine reads it by the undo log)
                         .any(|(i, t)| {
-                            self.readings[i].is_none() && ((t.contains(named.as_str()) && !(direct && i + 1 == around)) || t.contains("Function("))
+                            self.readings[i].as_ref().is_some_and(|r| r.meets(&named))
+                                || self.readings[i].is_none() && ((t.contains(named.as_str()) && !(direct && i + 1 == around)) || t.contains("Function("))
                         })
                 {
                     return Err("a store under a cursor that reads the relation stored into - unconverted".into());
@@ -12070,7 +12079,10 @@ impl<'a> Exec<'a> {
             let named = format!("{:?}", relation);
             // (the last one open is the writing loop's own)
             let around = &self.open_rses[..self.open_rses.len().saturating_sub(1)];
-            if around.iter().zip(&self.readings).any(|(t, r)| r.is_none() && (t.contains(named.as_str()) || t.contains("Function("))) {
+            if around.iter().zip(&self.readings).any(|(t, r)| match r {
+                Some(r) => r.meets(&named),
+                None => t.contains(named.as_str()) || t.contains("Function("),
+            }) {
                 return Err("a write under a cursor that reads the relation written - unconverted".into());
             }
         }
@@ -12145,21 +12157,18 @@ impl<'a> Exec<'a> {
         }
         let fid = |f: &str| table.fids.get(f.trim_end()).copied();
         let keyed = |e: &Expr| matches!(e, Expr::Field(c, f) if *c == context && fid(f).is_some_and(|f| first.contains(&f)));
-        // (a subquery that is worked out once is a value; one that reads a
-        // UNION is worked out for each row, and no index is read by it)
+        // (a subquery that reads no outer row is a value: the index is read by
+        // what it comes to when the loop begins)
         let value = |e: &Expr| match e {
-            Expr::Via(r, a, b) => fixed_via(r, a, b).is_some() && !reads_union(r),
+            Expr::Via(r, a, b) => fixed_via(r, a, b).is_some(),
             e => !format!("{:?}", e).contains("Field("),
         };
-        fn each_row(e: &Expr) -> bool {
-            matches!(e, Expr::Via(r, a, b) if fixed_via(r, a, b).is_some() && reads_union(r))
-        }
         fn leaf(b: &Bool, keyed: &dyn Fn(&Expr) -> bool, value: &dyn Fn(&Expr) -> bool) -> Option<bool> {
             Some(match b {
                 Bool::Cmp(op, x, y) if matches!(*op, blr::EQL | blr::GTR | blr::GEQ | blr::LSS | blr::LEQ) => {
                     if keyed(x) && value(y) || keyed(y) && value(x) {
                         true
-                    } else if matches!((x, y), (Expr::Field(..), v) | (v, Expr::Field(..)) if value(v) || each_row(v)) {
+                    } else if matches!((x, y), (Expr::Field(..), v) | (v, Expr::Field(..)) if value(v)) || !matches!(x, Expr::Field(..)) && !matches!(y, Expr::Field(..)) {
                         false
                     } else {
                         return None;
@@ -12209,7 +12218,7 @@ impl<'a> Exec<'a> {
         }
         let (true, Stream::Relation { name, context }) = (facts.simple, &rse.stream) else { return Ok(None) };
         let Some(table) = self.table(name) else { return Ok(None) };
-        let mut reading = Reading { rel: table.rel, moving: facts.moving, ..Default::default() };
+        let mut reading = Reading { rel: table.rel, moving: facts.moving, again: Some(facts.again.clone()), ..Default::default() };
         if !rse.sort.is_empty() {
             // (in the order of an index the records are fetched one by one;
             // so are the long ones after a sort, by their keys)

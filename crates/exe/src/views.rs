@@ -691,6 +691,39 @@ impl<'a> Expander<'a> {
     }
 }
 
+/// The views of a database, by name.
+pub fn view_names(file: &fire_crab_ods::Image, page_size: usize) -> std::collections::HashSet<String> {
+    catalog_rows(file, page_size, "RDB$RELATIONS", &[], &["RDB$RELATION_NAME", "RDB$VIEW_BLR"])
+        .into_iter()
+        .filter_map(|r| match (&r[0], &r[1]) {
+            (Value::Text(n), Value::Blob(..)) => Some(n.trim_end().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+struct Named<'a>(&'a std::collections::HashSet<String>, bool);
+
+impl Walk for Named<'_> {
+    fn stream(&mut self, s: &mut Stream) {
+        if let Stream::Relation { name, .. } = s {
+            self.1 |= self.0.contains(name.trim_end());
+        }
+    }
+    fn side(&mut self, s: &mut JoinSource) {
+        if let JoinSource::Rel(r) = s {
+            self.1 |= self.0.contains(r.name.trim_end());
+        }
+    }
+}
+
+/// Does `req` read one of the relations `names`?
+pub fn reads_one_of(req: &mut Request, names: &std::collections::HashSet<String>) -> bool {
+    let mut w = Named(names, false);
+    stmt(&mut w, &mut req.body);
+    w.1
+}
+
 /// Every view `req` reads, replaced by its definition. An error: a view this
 /// does not expand, or one that is written.
 pub fn expand_views(file: &fire_crab_ods::Image, page_size: usize, req: &mut Request) -> Result<ViewsRead, String> {

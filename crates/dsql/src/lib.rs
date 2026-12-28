@@ -17348,9 +17348,6 @@ impl<'a> P<'a> {
                 vec![where_subs, item_subs, order_subs]
             };
             let total: usize = groups.iter().map(|g| g.len()).sum();
-            if stream.derived.is_some() && total > 0 && (aggregate || total > 1) {
-                return None;
-            }
             // the aggregate map's entries share their group keys'
             // (and lifted sort keys') subqueries by context - those
             // clones are collected above; any other entry subquery

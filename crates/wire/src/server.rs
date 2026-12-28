@@ -150092,6 +150092,30 @@ fn collated_relations(db: &Database) -> std::sync::Arc<Vec<String>> {
     })
 }
 
+/// The views of the database, by name.
+fn view_names(db: &Database) -> std::sync::Arc<std::collections::HashSet<String>> {
+    db.meta_memo("view-names", "", || fire_crab_exe::view_names(&db.bytes(), db.page_size))
+}
+
+/// A body's request with the views it reads replaced by their definitions
+/// ([fire_crab_exe::expand_views]), as a query's are. An error: one the BLR
+/// executor does not read - the source interpreter has the body then.
+fn body_seen_through(db: &Database, parsed: Result<fire_crab_exe::Request, String>) -> Result<fire_crab_exe::Request, String> {
+    let mut req = parsed?;
+    let views = view_names(db);
+    if views.is_empty() || !fire_crab_exe::reads_one_of(&mut req, &views) {
+        return Ok(req);
+    }
+    let behind = fire_crab_exe::expand_views(&db.bytes(), db.page_size, &mut req)?;
+    if behind.foreign_text {
+        return Err("a view with text that is not ASCII".into());
+    }
+    if collated_relations(db).iter().chain(codepage_relations(db).iter()).any(|c| behind.tables.iter().any(|t| c.eq_ignore_ascii_case(t))) {
+        return Err("a view of a collated or codepage relation".into());
+    }
+    Ok(req)
+}
+
 /// Does this BLR read a relation with a text column in a CODEPAGE set -
 /// one ordered and compared by its bytes ([single_byte_order_cs]), which
 /// the BLR executor's code-point comparison would get wrong? An
@@ -150350,7 +150374,7 @@ fn try_procedure_blr_at(
         Err(o) => return o,
     };
     let args = &bound_args[..];
-    let Ok(req) = fire_crab_exe::parse(&blr) else {
+    let Ok(req) = body_seen_through(db, fire_crab_exe::parse(&blr)) else {
         return BlrProcOutcome::Outside;
     };
     proc_blr_run(db, name, req, args, first_only, first_only && !lit_ok)
@@ -150711,7 +150735,7 @@ fn try_blr_writing(
     // another id of the attachment's gets a new version over it
     // ([fire_crab_exe] `head_for_write`).
     let write_tx = db.write_tx().map(u64::from);
-    let req = match fire_crab_exe::parse_writing(blr) {
+    let req = match body_seen_through(db, fire_crab_exe::parse_writing(blr)) {
         Ok(r) => r,
         Err(e) => return out(&e),
     };
@@ -150935,7 +150959,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
         Ok(p) => p,
         Err(o) => return o,
     };
-    let Ok(req) = fire_crab_exe::parse(&blr) else {
+    let Ok(req) = body_seen_through(db, fire_crab_exe::parse(&blr)) else {
         return FnBlrOutcome::Outside;
     };
     let shape = fire_crab_exe::shape(&req);
@@ -154233,7 +154257,11 @@ fn run_block_blr(
     if database.as_ref().is_some_and(|db| blr_reads_collated_relation(db, blr)) {
         return Err(outside("a collation"));
     }
-    let outcome = match fire_crab_exe::parse(blr) {
+    let parsed = fire_crab_exe::parse(blr).and_then(|r| match database.as_ref() {
+        Some(db) => body_seen_through(db, Ok(r)),
+        None => Ok(r),
+    });
+    let outcome = match parsed {
         // it writes nothing and draws nothing: its answer is its sends
         Ok(req) if !req.uses_generators => match database.as_ref() {
             Some(db) if !fire_crab_exe::shape(&req).collated_cast => {
@@ -164875,7 +164903,12 @@ fn after_auth(
                     };
                     let ran = match &blr {
                         Some(blr) => run_block_routed(&mut database, blr, &meta, &block_args, &ctx),
-                        None => run_body_source(&mut database, ANONYMOUS_BLOCK, &meta, &block_args, &ctx, None),
+                        None => {
+                            if trace_on() {
+                                eprintln!("[srv] a block not compiled: the source interpreter runs it");
+                            }
+                            run_body_source(&mut database, ANONYMOUS_BLOCK, &meta, &block_args, &ctx, None)
+                        }
                     };
                     match ran {
                         Ok((_, suspended)) => {
