@@ -12481,6 +12481,8 @@ impl<'a> Exec<'a> {
         if let Some(names) = needs.fields.names.get(&context) {
             for n in names {
                 match self.field_entry(name, n) {
+                    // (the record's key and version are no fields of it)
+                    Ok((fid, None)) if fid >= KEY_FID.min(VERSION_FID) => {}
                     Ok((fid, None)) => set(&mut mask, fid),
                     _ => mask = None,
                 }

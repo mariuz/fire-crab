@@ -11,7 +11,8 @@ ISQL="${ISQL:-isql}"
 PORT="${1:-4986}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 D="/tmp/fbhandson"
-"$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >/tmp/fc-serve-dbkey.log 2>&1 &
+# (under a cap: a key read as a field once sized a list by its number, 4 GB)
+( ulimit -c 0; ulimit -v 3000000; exec "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" ) >/tmp/fc-serve-dbkey.log 2>&1 &
 srv=$!
 trap 'kill $srv 2>/dev/null; rm -f "$D"/dbkey-*.fdb' EXIT
 i=0; while [ $i -lt 20 ]; do
