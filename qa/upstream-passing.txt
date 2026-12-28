@@ -195,6 +195,7 @@ tests.bugs.core_2081_test::test_1
 tests.bugs.core_2098_test::test_1
 tests.bugs.core_2101_test::test_2
 tests.bugs.core_2115_test::test_1
+tests.bugs.core_2117_test::test_1
 tests.bugs.core_2118_test::test_1
 tests.bugs.core_2140_test::test_1
 tests.bugs.core_2153_test::test_1
@@ -740,6 +741,7 @@ tests.bugs.gh_7476_test::test_1
 tests.bugs.gh_7482_test::test_1
 tests.bugs.gh_7488_test::test_1
 tests.bugs.gh_7506_test::test_1
+tests.bugs.gh_7554_test::test_1
 tests.bugs.gh_7558_test::test_1
 tests.bugs.gh_7569_test::test_1
 tests.bugs.gh_7591_test::test_1
@@ -924,6 +926,7 @@ tests.functional.basic.isql.test_autoterm_01::test_1
 tests.functional.basic.isql.test_autoterm_03::test_1
 tests.functional.blob.test_open_blob_without_select::test_1
 tests.functional.ctas.test_field_ddl_explicit_not_null_01::test_1
+tests.functional.ctas.test_import_from_table_vs_view_01::test_1
 tests.functional.database.create.test_00::test_1
 tests.functional.database.create.test_11::test_1
 tests.functional.database.create.test_13::test_2
