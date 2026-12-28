@@ -1085,41 +1085,40 @@ impl<'a> P<'a> {
         Ok(Stream::Series { context, args, wide: dtype == 26, scale })
     }
 
+    /// One of the streams that a join, or the FROM of an rse, lists.
+    fn join_source(&mut self) -> Result<JoinSource, String> {
+        Ok(match self.u8()? {
+            blr::RELATION => {
+                let name = self.counted_name()?;
+                let context = self.u8()?;
+                JoinSource::Rel(JoinStream { name, context })
+            }
+            blr::RELATION2 => {
+                let name = self.counted_name()?;
+                let _alias = self.counted_name()?;
+                let context = self.u8()?;
+                JoinSource::Rel(JoinStream { name, context })
+            }
+            blr::RELATION3 => {
+                let (name, context) = self.relation3()?;
+                JoinSource::Rel(JoinStream { name, context })
+            }
+            blr::RS_STREAM => JoinSource::Nested(Box::new(self.rs_stream()?)),
+            blr::TABLE_VALUE_FUN => JoinSource::Nested(Box::new(self.series()?)),
+            // a select of its own: a MERGE's source
+            blr::RSE => {
+                let rse = self.rse_body()?;
+                JoinSource::Nested(Box::new(Stream::Derived(Box::new(rse))))
+            }
+            other => return Err(format!("join stream verb {} unconverted", other)),
+        })
+    }
+
     fn rs_stream(&mut self) -> Result<Stream, String> {
         let n = self.u8()? as usize;
         let mut streams = Vec::new();
         for _ in 0..n {
-            match self.u8()? {
-                blr::RELATION => {
-                    let name = self.counted_name()?;
-                    let context = self.u8()?;
-                    streams.push(JoinSource::Rel(JoinStream { name, context }));
-                }
-                blr::RELATION2 => {
-                    let name = self.counted_name()?;
-                    let _alias = self.counted_name()?;
-                    let context = self.u8()?;
-                    streams.push(JoinSource::Rel(JoinStream { name, context }));
-                }
-                blr::RELATION3 => {
-                    let (name, context) = self.relation3()?;
-                    streams.push(JoinSource::Rel(JoinStream { name, context }));
-                }
-                blr::RS_STREAM => {
-                    streams.push(JoinSource::Nested(Box::new(self.rs_stream()?)));
-                }
-                blr::TABLE_VALUE_FUN => {
-                    streams.push(JoinSource::Nested(Box::new(self.series()?)));
-                }
-                // a select of its own: a MERGE's source
-                blr::RSE => {
-                    let rse = self.rse_body()?;
-                    streams.push(JoinSource::Nested(Box::new(Stream::Derived(Box::new(rse)))));
-                }
-                other => {
-                    return Err(format!("join stream verb {} unconverted", other))
-                }
-            }
+            streams.push(self.join_source()?);
         }
         let mut on = None;
         let mut kind = JoinKind::Inner;
@@ -1509,10 +1508,15 @@ impl<'a> P<'a> {
     fn rse_body(&mut self) -> Result<Rse, String> {
         self.rses += 1;
         let streams = self.u8()?;
-        if streams != 1 {
-            return Err(format!("{}-stream rse unconverted", streams));
-        }
-        let stream = match self.u8()? {
+        // `FROM A, B`: an inner join, whose condition the WHERE holds
+        let listed = streams > 1;
+        let stream = if listed {
+            let streams = (0..streams).map(|_| self.join_source()).collect::<Result<_, _>>()?;
+            Stream::Join { streams, kind: JoinKind::Inner, on: None }
+        } else if streams == 0 {
+            return Err("an rse of no stream unconverted".into());
+        } else {
+            match self.u8()? {
             blr::RELATION => {
                 let name = self.counted_name()?;
                 let context = self.u8()?;
@@ -1852,6 +1856,7 @@ impl<'a> P<'a> {
                 Stream::Aggregate(Aggregate { context, source, group_by, map })
             }
             other => return Err(format!("stream verb {} unconverted", other)),
+            }
         };
         let mut boolean = None;
         let mut sort = Vec::new();
@@ -1938,6 +1943,15 @@ impl<'a> P<'a> {
                 blr::END => break,
                 other => return Err(format!("rse clause {} unconverted", other)),
             }
+        }
+        let mut stream = stream;
+        if let (true, Stream::Join { on, .. }) = (listed, &mut stream) {
+            // (a subquery stays with the filter, over the rows that joined)
+            let mut all = Vec::new();
+            conjuncts_of(boolean.as_ref(), &mut all);
+            let (late, joining): (Vec<&Bool>, Vec<&Bool>) = all.into_iter().partition(|b| format!("{b:?}").contains("Rse {"));
+            let and = |bs: Vec<&Bool>| bs.into_iter().cloned().reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
+            (*on, boolean) = (and(joining), and(late));
         }
         Ok(Rse {
             stream,
@@ -4738,6 +4752,41 @@ struct StreamFrame {
     /// declines); Some(empty) for window-extra frames, whose
     /// computed columns the tiebreak omits (roadmap boundary).
     slot_descs: Option<std::sync::Arc<Vec<SlotDesc>>>,
+}
+
+/// The streams of an inner join in the order they are joined: as listed, but
+/// that a stream no equality joins to those before it waits for one that is
+/// - `FROM A, B, C WHERE C.X = A.X AND C.Y = B.Y` would pair every A with
+/// every B.
+fn connected<'j>(streams: &'j [JoinSource], on: Option<&Bool>) -> Vec<&'j JoinSource> {
+    let mut left: Vec<&JoinSource> = streams.iter().collect();
+    let Some(on) = on.filter(|_| left.len() > 2) else { return left };
+    let mut out = vec![left.remove(0)];
+    let mut before = stream_contexts(out[0]);
+    while !left.is_empty() {
+        let next = left.iter().position(|s| equi_key(on, &before, &stream_contexts(s)).is_some()).unwrap_or(0);
+        let s = left.remove(next);
+        before.extend(stream_contexts(s));
+        out.push(s);
+    }
+    out
+}
+
+/// The contexts whose rows a join source binds.
+fn stream_contexts(s: &JoinSource) -> Vec<u8> {
+    fn of(s: &Stream) -> Vec<u8> {
+        match s {
+            Stream::Relation { context, .. } | Stream::Union { context, .. } | Stream::Series { context, .. } | Stream::Recurse { context, .. } => vec![*context],
+            Stream::Aggregate(a) => vec![a.context],
+            Stream::Join { streams, .. } => streams.iter().flat_map(stream_contexts).collect(),
+            Stream::Derived(r) => of(&r.stream),
+            Stream::Window { source, .. } => of(&source.stream),
+        }
+    }
+    match s {
+        JoinSource::Rel(js) => vec![js.context],
+        JoinSource::Nested(n) => of(n),
+    }
 }
 
 /// The conditions a filter ANDs together.
@@ -8965,14 +9014,14 @@ impl<'a> Exec<'a> {
                         // splice in whole (chains left-nest)
                         let mut acc: Vec<Vec<StreamFrame>> = vec![Vec::new()];
                         let mut ready = Vec::new();
-                        if let [a, b, ..] = streams.as_slice() {
+                        if let [a, b, ..] = connected(streams, on.as_ref())[..] {
                             let (a, b) = self.open_sides(a, b, on.as_ref(), (true, true))?;
                             ready = vec![b, a];
                         }
                         // the ON is one equality of numbers, which the hash
                         // has decided for every pair it gives
                         let mut decided = false;
-                        for src in streams {
+                        for src in connected(streams, on.as_ref()) {
                             let side = match ready.pop() {
                                 Some(side) => side,
                                 None if acc.is_empty() => Vec::new(),

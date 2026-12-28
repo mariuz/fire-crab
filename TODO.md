@@ -242,6 +242,14 @@ tests that met one:
 - [ ] A packaged procedure that does EXECUTE PROCEDURE of a sibling and also calls a function a plain one shares
       its name with refuses
 - [x] A JOIN BY KEY of 2000 x 20000 rows reads the large side through its index (2026-12-27, `qa/serve-real-keyedjoin.sh`)
+- [x] A JOIN UNDER A SELECTIVE WHERE read both tables whole and filtered the product: each relation is now read
+      under the conditions on it alone, by an index where one serves, and the other side by its keys
+      (2026-12-28, `qa/serve-real-joinwhere.sh`; 300,000 rows, `a.n = 5`: 2 ms from 900). FIRST over a scan, a
+      join, a view or a derived table stops the reading. A comma list goes the compiled route.
+- [ ] ...what still reads whole: a comma list MIXED with JOIN (`FROM A, B JOIN C`) and one beside an EXISTS (the
+      compiler declines both, and the interpreter pairs every A with every B); FIRST over a UNION ALL; a FULL
+      join under a WHERE on both sides; the driver of a join is chosen by table sizes and equalities, not by the
+      engine's costs.
 - [ ] A JOIN OF TWO LARGE SIDES (20000 x 20000 by key): 40 ms from 53 (2026-12-27), the engine 26. The hash is one
       map entry and one link per row now. Left: a row is an `Arc<Vec<Value>>` of its own and a binding a `Vec` of frames
       (malloc and free are a fifth); text and compound keys have no index path

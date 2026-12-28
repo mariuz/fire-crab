@@ -199,6 +199,32 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-28 — joins under a WHERE, FIRST that stops, `RDB$DB_KEY`, checks added later (`ods`, `dsql`, `exe`, `opt`, `wire`)
+
+- **A join reads each table under the conditions on it alone.** `A JOIN B ON B.ID = A.ID WHERE A.N = 5` read
+  both tables whole, joined them and filtered the product. The conditions of a WHERE and of an ON that one table
+  answers alone now go to that table - for an outer join, only where a row that fails them cannot show - and an
+  index serves them; the other side is read by the keys of the rows found, also inside a chain of joins. On
+  300,000 rows: 2 ms from 900, the engine 1.
+- **A comma list** (`FROM A, B WHERE ..`) goes the compiled route, and a table that no equality joins to those
+  before it waits for one that is: 2 ms from 73 seconds.
+- **FIRST stops the reading** under a derived table, a view and a join: 1 ms from 170 to 900.
+- **An index retrieval no longer decodes every data page** of the table to learn where its records lie: the
+  pointer page says it. A single-row UPDATE in a table of 26 MB takes 0.50 ms of the server's time, from 0.78.
+- **A recursive CTE plans its recursive member once**, not for each row, and it is checked when no row starts it.
+- A join of two large sides makes one allocation less for each row.
+- **`RDB$DB_KEY`**: the key of a record in any query, in a view (a join's: its tables' keys), in RETURNING and in
+  bodies; `MAKE_DBKEY`; `WHERE RDB$DB_KEY = <key>` reads the record directly, `PLAN (T INDEX ())` as the engine
+  says. Binary values of 0x80 and above that a subselect gives are compared as their bytes: they matched the
+  wrong rows.
+- **A binary literal as a procedure's argument** (`EXECUTE PROCEDURE P(x'80')`), and binary values in RETURNING .. INTO.
+- **`ALTER TABLE .. ADD`** takes a CHECK, and a column with its own CHECK, UNIQUE, PRIMARY KEY or REFERENCES;
+  `DROP` of a column takes its constraints with it. (The engine then loses every CHECK of the table; here the others stay.)
+- **A column that a derived table or a CTE does not have** is told as the engine tells it, -206 with its name,
+  line and column, and one that two of them have as 42702.
+- `qa/pretest.sh`: the unit tests of what changed and the short gates, before a sweep.
+- Gates: `altercheck`, `dbkey`, `derivedname`, `joinwhere`.
+
 ## v0.5.80 — 2026-12-27
 
 Quoted names are stored as written, triggers of one position fire in the
