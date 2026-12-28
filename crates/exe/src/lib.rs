@@ -711,11 +711,13 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let moving = rest.split("Variable(").skip(1).any(|x| x.split(')').next().and_then(|n| n.parse().ok()).is_some_and(|n| assigned.contains(&n)));
     let again = rse.boolean.as_ref().map_or(String::new(), |b| format!("{:?}", b));
     let again = w.fixed.iter().fold(again, |t, f| t.replace(f.as_str(), ""));
-    // (a UNION's value moves with what the body writes, too)
+    // (a UNION's value moves with what the body writes, too, where a SUSPEND
+    // shows it that)
     let writes = ["Modify", "Erase", "Merge(", "Store {", "CallSub("].iter().any(|w| body_text.contains(w));
-    let moving = moving || writes && again.contains("Union {");
+    let suspends = body_text.contains("Send(");
+    let moving = moving || writes && suspends && again.contains("Union {");
     let again = again.into();
-    LoopFacts { outside, simple, moving, suspends: body_text.contains("Send("), again }
+    LoopFacts { outside, simple, moving, suspends, again }
 }
 
 /// A record's version: the request's own, erased (`Some(None)`), or none of
