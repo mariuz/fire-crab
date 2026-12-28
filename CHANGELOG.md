@@ -226,6 +226,10 @@ The upstream suite: 1271 of 2893.
   wrote instead: 20,000 updates by key 1.0 s from 1.7, a loop of deletes 0.2 from 0.5.
 - Gates: `bodykeys` (200 random procedures against the engine, loops of 20,000 keys), `bigsubq`, `raise`, `loops`
   (800 random loops).
+- **A block that writes wide rows keeps them packed** until it ends, and one that
+  writes over 512 MB of text runs in the source interpreter. 200,000 rows of a
+  `VARCHAR(32000)` need 6.4 GB unpacked, and ended the server once blocks ran
+  compiled (upstream's `core_2966`). Gate `widerows`.
 
 ## v0.5.81 — 2026-12-28
 

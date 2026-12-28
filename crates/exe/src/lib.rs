@@ -6743,11 +6743,49 @@ impl Affected {
 pub struct Change {
     pub relation: String,
     pub recno: Option<u64>,
-    pub row: Option<Vec<Value>>,
+    /// (shared with what the request's later reads find)
+    pub row: Option<std::sync::Arc<Vec<Value>>>,
     /// for a NEW record, the record number the request took it to have
     /// when it read the relation afterwards - where `DPM_store` puts it
     /// (`fire_crab_ods::dpm`). [apply_changes] stores it there or fails.
     pub placed: Option<u64>,
+}
+
+/// A record's data as a request's page work keeps it until the request ends:
+/// long data packed, as on its page. (200,000 rows of a VARCHAR(32000) hold
+/// 6.4 GB unpacked, and a few MB packed.)
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kept {
+    Plain(Vec<u8>),
+    Packed(Vec<u8>),
+}
+
+impl Kept {
+    fn bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Kept::Plain(b) => std::borrow::Cow::Borrowed(b),
+            // (packed by [Kept::pack]: it unpacks)
+            Kept::Packed(b) => std::borrow::Cow::Owned(fire_crab_ods::sqz::unpack(b).unwrap_or_default()),
+        }
+    }
+
+    fn pack(&mut self) {
+        let Kept::Plain(b) = self else { return };
+        if b.len() < 256 || b.len() > fire_crab_ods::sqz::MAX_UNPACKED {
+            return;
+        }
+        let mut packed = fire_crab_ods::sqz::pack(b);
+        if packed.len() < b.len() / 2 {
+            packed.shrink_to_fit();
+            *self = Kept::Packed(packed);
+        }
+    }
+}
+
+impl From<Vec<u8>> for Kept {
+    fn from(b: Vec<u8>) -> Self {
+        Kept::Plain(b)
+    }
 }
 
 /// One thing a request did to a relation's pages, as the engine's data
@@ -6758,27 +6796,27 @@ pub struct Change {
 pub enum PageOp {
     /// `DPM_store`; `recno` is the number the record was given, and must
     /// be given again
-    Store { rel: u16, recno: u64, format_no: u8, image: Vec<u8> },
+    Store { rel: u16, recno: u64, format_no: u8, image: Kept },
     /// `VIO_modify`: a new version, the old one behind it
-    Modify { rel: u16, recno: u64, format_no: u8, image: Vec<u8> },
+    Modify { rel: u16, recno: u64, format_no: u8, image: Kept },
     /// `VIO_erase`: a deleted stub, the old version behind it
     Erase { rel: u16, recno: u64 },
     /// `VIO_update_in_place`: the transaction's own version written again
     /// (`None`: as a deleted stub)
-    Rewrite { rel: u16, recno: u64, format_no: u8, image: Option<Vec<u8>> },
+    Rewrite { rel: u16, recno: u64, format_no: u8, image: Option<Kept> },
     /// an undone store: `VIO_backout` of a record with nothing behind it
     Delete { rel: u16, recno: u64 },
     /// an undone change or erase: `VIO_backout` to the version behind,
     /// whose data is `image`
-    Backout { rel: u16, recno: u64, image: Vec<u8> },
+    Backout { rel: u16, recno: u64, image: Kept },
     /// BEFORE A WRITE, the version of a DEAD transaction at the record's
     /// head backed out (`VIO_chase_record_version` meeting `tra_dead`:
     /// `VIO_backout`) to the version behind it - the one the request
     /// read - whose data is `image`
-    Clear { rel: u16, recno: u64, image: Vec<u8> },
+    Clear { rel: u16, recno: u64, image: Kept },
     /// an undone change of a record the request had written before: the
     /// savepoint's undo data written back (`VIO_update_in_place`)
-    Restore { rel: u16, recno: u64, format_no: u8, image: Option<Vec<u8>> },
+    Restore { rel: u16, recno: u64, format_no: u8, image: Option<Kept> },
     /// not page work: one of the engine's savepoints opened, released
     /// into the one under it, or - the `n` on top, merged into one -
     /// rolled back. The undoing that follows a rollback is in the list;
@@ -6800,7 +6838,7 @@ enum Journal {
     Overlay(u16, u64, Option<Option<std::sync::Arc<Vec<Value>>>>),
     /// the values of a change in the list, rewritten where it stands (a
     /// record stored without a place, then changed or erased)
-    Row(usize, Option<Vec<Value>>),
+    Row(usize, Option<std::sync::Arc<Vec<Value>>>),
 }
 
 /// Where the engine opens a savepoint in a request.
@@ -6834,6 +6872,16 @@ struct Save {
 }
 
 impl PageOp {
+    /// ...done, and kept to be done again when the request is written.
+    fn kept(mut self) -> Self {
+        match &mut self {
+            PageOp::Store { image, .. } | PageOp::Modify { image, .. } | PageOp::Backout { image, .. } | PageOp::Clear { image, .. } => image.pack(),
+            PageOp::Rewrite { image: Some(image), .. } | PageOp::Restore { image: Some(image), .. } => image.pack(),
+            _ => {}
+        }
+        self
+    }
+
     /// Do it, under transaction `tx`. A store answers the record number
     /// the record was given.
     fn run(
@@ -6849,13 +6897,13 @@ impl PageOp {
         };
         match self {
             PageOp::Store { rel, format_no, image, .. } => {
-                let at = dpm::store(file, page_size, *rel, *format_no, image, tx, hints.entry(*rel).or_default())?;
+                let at = dpm::store(file, page_size, *rel, *format_no, &image.bytes(), tx, hints.entry(*rel).or_default())?;
                 return Ok(dpm::record_number(file, page_size, at.page_no, at.slot));
             }
             PageOp::Save(_) => {}
             PageOp::Modify { rel, recno, format_no, image } => {
                 let (page, line) = at(file, *rel, *recno)?;
-                dpm::modify(file, page_size, *rel, tx, page, line, image, *format_no, hints.entry(*rel).or_default())?;
+                dpm::modify(file, page_size, *rel, tx, page, line, &image.bytes(), *format_no, hints.entry(*rel).or_default())?;
             }
             PageOp::Erase { rel, recno } => {
                 let (page, line) = at(file, *rel, *recno)?;
@@ -6863,7 +6911,7 @@ impl PageOp {
             }
             PageOp::Rewrite { rel, recno, format_no, image } | PageOp::Restore { rel, recno, format_no, image } => {
                 let (page, line) = at(file, *rel, *recno)?;
-                dpm::rewrite(file, page_size, *rel, page, line, image.as_deref(), *format_no, hints.entry(*rel).or_default())?;
+                dpm::rewrite(file, page_size, *rel, page, line, image.as_ref().map(Kept::bytes).as_deref(), *format_no, hints.entry(*rel).or_default())?;
             }
             PageOp::Delete { rel, recno } => {
                 let (page, line) = at(file, *rel, *recno)?;
@@ -6871,7 +6919,7 @@ impl PageOp {
             }
             PageOp::Backout { rel, recno, image } | PageOp::Clear { rel, recno, image } => {
                 let (page, line) = at(file, *rel, *recno)?;
-                dpm::backout(file, page_size, *rel, page, line, image, hints.entry(*rel).or_default())?;
+                dpm::backout(file, page_size, *rel, page, line, &image.bytes(), hints.entry(*rel).or_default())?;
             }
         }
         Ok(None)
@@ -7174,7 +7222,7 @@ impl<'a> IndexRefs<'a> {
             PageOp::Delete { .. } | PageOp::Backout { .. } | PageOp::Restore { .. } => {}
             PageOp::Clear { rel, recno, image } => {
                 if self.indexed(*rel)? {
-                    let row = format::decode_record(image, &self.shapes[rel].0);
+                    let row = format::decode_record(&image.bytes(), &self.shapes[rel].0);
                     self.cleared.insert((*rel, *recno), row);
                 }
             }
@@ -7182,7 +7230,7 @@ impl<'a> IndexRefs<'a> {
                 if !self.indexed(*rel)? {
                     return Ok(());
                 }
-                let row = format::decode_record(image, &self.shapes[rel].0);
+                let row = format::decode_record(&image.bytes(), &self.shapes[rel].0);
                 let keys = self.keys(*rel, &row)?;
                 self.put(*rel, *recno, keys, &[], 1);
                 self.current.insert((*rel, *recno), Some(row));
@@ -7194,7 +7242,7 @@ impl<'a> IndexRefs<'a> {
                     return Ok(());
                 }
                 let at = (*rel, *recno);
-                let row = format::decode_record(image, &self.shapes[rel].0);
+                let row = format::decode_record(&image.bytes(), &self.shapes[rel].0);
                 let old = self.replaced(*rel, *recno)?;
                 let mine = match &old.1 {
                     Some(row) => Some(self.keys(*rel, row)?),
@@ -7634,6 +7682,8 @@ struct Exec<'a> {
     /// what this request has written, by relation id and record number
     /// (None = erased) - every scan of the relation reads through it
     overlay: std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>,
+    /// the long text among the rows kept ([Exec::keep]), in bytes
+    long_kept: usize,
     /// the records of [Exec::overlay] by the value of a column a key looked
     /// them up by: (relation, field) -> value at the column's scale ->
     /// records. Never too few - one written again keeps its earlier entry -
@@ -8035,6 +8085,7 @@ fn bind_and_execute_mode_inner(
         page_size,
         paged: std::collections::BTreeSet::new(),
         overlay: Default::default(),
+        long_kept: 0,
         written_keys: Default::default(),
         caught: None,
         part: None,
@@ -9048,12 +9099,13 @@ impl<'a> Exec<'a> {
                 self.constraints(rel, relation, &w, Some(&before), Some(&row))?;
                 if recno >= NEW_RECORD {
                     // a record this request stored: it is stored as changed
-                    self.change_row((recno - NEW_RECORD) as usize, Some(row.clone()));
+                    self.change_row((recno - NEW_RECORD) as usize, Some(std::sync::Arc::new(row.clone())));
                 } else {
                     self.conflict(rel, recno)?;
                     self.follow(rel, recno, Some(&row));
-                    self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: Some(row.clone()), placed: None });
-                    self.overlay_put(rel, recno, Some(std::sync::Arc::new(row.clone())));
+                    let kept = self.keep(&row)?;
+                    self.changes.push(Change { relation: relation.clone(), recno: Some(recno), row: Some(kept.clone()), placed: None });
+                    self.overlay_put(rel, recno, Some(kept));
                 }
                 self.forget_reads();
                 self.fire(&w, relation, false, 2, Some(&before), Some(&mut row))?;
@@ -9151,10 +9203,11 @@ impl<'a> Exec<'a> {
                 self.fire(&w, relation, true, 1, None, Some(&mut row))?;
                 self.constraints(rel, relation, &w, None, Some(&row))?;
                 let placed = self.place(rel, &row);
+                let kept = self.keep(&row)?;
                 match placed {
                     // it has a record number like any other: later reads find it there
                     Some(recno) => {
-                        self.overlay_put(rel, recno, Some(std::sync::Arc::new(row.clone())));
+                        self.overlay_put(rel, recno, Some(kept.clone()));
                     }
                     None => {
                         if self.readings.iter().flatten().any(|r| r.rel == rel && !r.fixed) {
@@ -9163,7 +9216,7 @@ impl<'a> Exec<'a> {
                         self.stored.insert(rel);
                     }
                 }
-                self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(row.clone()), placed });
+                self.changes.push(Change { relation: relation.clone(), recno: None, row: Some(kept), placed });
                 self.wrote();
                 self.forget_reads();
                 self.fire(&w, relation, false, 1, None, Some(&mut row))?;
@@ -11712,8 +11765,9 @@ impl<'a> Exec<'a> {
         self.writable(relation)?;
         self.conflict(rel, recno)?;
         self.follow(rel, recno, Some(&row));
+        let row = std::sync::Arc::new(row);
         self.changes.push(Change { relation: relation.to_string(), recno: Some(recno), row: Some(row.clone()), placed: None });
-        self.overlay_put(rel, recno, Some(std::sync::Arc::new(row)));
+        self.overlay_put(rel, recno, Some(row));
         self.locked.insert((rel, recno));
         self.forget_reads();
         Ok(())
@@ -11981,6 +12035,25 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// A written row, to be kept until the request ends. One that writes
+    /// more long text than memory should hold is not this executor's: the
+    /// source interpreter writes each row as it goes.
+    fn keep(&mut self, row: &[Value]) -> Result<std::sync::Arc<Vec<Value>>, String> {
+        const MOST: usize = 512 << 20;
+        self.long_kept += row
+            .iter()
+            .map(|v| match v {
+                Value::Text(t) => t.len(),
+                _ => 0,
+            })
+            .filter(|n| *n > 64)
+            .sum::<usize>();
+        if self.long_kept > MOST {
+            return Err("a request that writes over 512 MB of text unconverted".into());
+        }
+        Ok(std::sync::Arc::new(row.to_vec()))
+    }
+
     /// A record of the overlay written, what it replaced kept.
     fn overlay_put(&mut self, rel: u16, recno: u64, row: Option<std::sync::Arc<Vec<Value>>>) {
         if let Some(row) = &row {
@@ -11999,7 +12072,7 @@ impl<'a> Exec<'a> {
     }
 
     /// A change of the list given other values, the ones it had kept.
-    fn change_row(&mut self, at: usize, row: Option<Vec<Value>>) {
+    fn change_row(&mut self, at: usize, row: Option<std::sync::Arc<Vec<Value>>>) {
         let before = std::mem::replace(&mut self.changes[at].row, row);
         self.journal.push(Journal::Row(at, before));
         self.wrote();
@@ -12120,10 +12193,10 @@ impl<'a> Exec<'a> {
                             Some(image) => Some(image.clone()),
                             None => dpm::page_of(file, page_size, rel, recno).and_then(|(p, l)| dpm::whole_image(file, page_size, rel, p, l)),
                         }
-                        .map(|image| PageOp::Backout { rel, recno, image }),
+                        .map(|image| PageOp::Backout { rel, recno, image: image.into() }),
                         Undo::Rewrite(row) => format::relation_formats(file, page_size, rel).into_iter().max_by_key(|(n, _)| *n).and_then(|(format_no, descs)| {
                             let image = match row {
-                                Some(row) => Some(format::encode_record(&descs, row)?),
+                                Some(row) => Some(Kept::from(format::encode_record(&descs, row)?)),
                                 None => None,
                             };
                             Some(PageOp::Restore { rel, recno, format_no, image })
@@ -12131,7 +12204,7 @@ impl<'a> Exec<'a> {
                     };
                     match op {
                         Some(op) if op.run(scratch, page_size, 0, &mut self.place_hints).is_ok() => {
-                            self.page_ops.push(op);
+                            self.page_ops.push(op.kept());
                             true
                         }
                         _ => false,
@@ -12502,7 +12575,7 @@ impl<'a> Exec<'a> {
                 }
                 Ok(Head::Read(images)) => {
                     for image in images {
-                        let op = PageOp::Clear { rel, recno, image: image.clone() };
+                        let op = PageOp::Clear { rel, recno, image: image.clone().into() };
                         let page_size = self.page_size;
                         let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
                         if let Err(e) = op.run(scratch, page_size, 0, &mut self.place_hints) {
@@ -12512,7 +12585,7 @@ impl<'a> Exec<'a> {
                             self.placement_lost = true;
                             return;
                         }
-                        self.page_ops.push(op);
+                        self.page_ops.push(op.kept());
                         self.cleared.insert((rel, recno), image);
                     }
                 }
@@ -12529,7 +12602,7 @@ impl<'a> Exec<'a> {
         let op = (|| {
             let (format_no, descs) = format::relation_formats(self.file, page_size, rel).into_iter().max_by_key(|(n, _)| *n)?;
             let image = match row {
-                Some(row) => Some(format::encode_record(&descs, row)?),
+                Some(row) => Some(Kept::from(format::encode_record(&descs, row)?)),
                 None => None,
             };
             Some(match image {
@@ -12541,7 +12614,7 @@ impl<'a> Exec<'a> {
         let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
         let ran = op.as_ref().map(|op| op.run(scratch, page_size, 0, &mut self.place_hints));
         match (op, ran) {
-            (Some(op), Some(Ok(_))) => self.page_ops.push(op),
+            (Some(op), Some(Ok(_))) => self.page_ops.push(op.kept()),
             (_, ran) => {
                 if std::env::var("FC_EXE_TRACE").is_ok() {
                     eprintln!("[exe] page work lost at record {} of relation {}: {:?}", recno, rel, ran.map(|r| r.err()));
@@ -12567,13 +12640,13 @@ impl<'a> Exec<'a> {
         let image = format::encode_record(&descs, row)?;
         let page_size = self.page_size;
         let scratch = self.scratch.get_or_insert_with(|| self.file.clone());
-        let mut op = PageOp::Store { rel, recno: 0, format_no, image };
+        let mut op = PageOp::Store { rel, recno: 0, format_no, image: image.into() };
         match op.run(scratch, page_size, 0, &mut self.place_hints) {
             Ok(Some(at)) => {
                 if let PageOp::Store { recno, .. } = &mut op {
                     *recno = at;
                 }
-                self.page_ops.push(op);
+                self.page_ops.push(op.kept());
                 Some(at)
             }
             _ => {
@@ -13252,7 +13325,7 @@ impl<'a> Exec<'a> {
             for (i, c) in self.changes.iter().enumerate() {
                 if let (None, Some(row)) = (c.recno, &c.row) {
                     if resolve_relation(self.file, self.page_size, &c.relation) == Some(rel) {
-                        rows.push(RowHit { row: row.clone(), recno: NEW_RECORD + i as u64, txn: WRITTEN_TXN });
+                        rows.push(RowHit { row: (**row).clone(), recno: NEW_RECORD + i as u64, txn: WRITTEN_TXN });
                     }
                 }
             }
