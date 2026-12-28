@@ -4,7 +4,7 @@
 # block undoes, what leaves the procedure and with which words. After a handler
 # has run, every WHEN ANY behind it in the block runs too (the engine's walk
 # does not stop). Both servers run the same script, the engine's output the
-# only expectation; then 100 random procedures.
+# only expectation; then 100 random procedures and 100 random blocks.
 #
 # Not here, where the engine goes wrong itself once a second handler runs: a
 # SUSPEND in a handler loses its row, after a LEAVE the next error is not caught.
@@ -111,7 +111,9 @@ SQL
 gen() { sed -n "/^gen() {/,/^P$/p" "$(dirname "$0")/serve-real-bodykeys.sh" | sed '1d;$d' |
     sed "s/x = 1\/0; when any do x = 5;/exception boom; when exception boom do x = 5; when any do x = 6;/" | python3 - "$1" "$2"; }
 same "100 random procedures" 5000 <<< "$(gen 7 100)"
+# the same as EXECUTE BLOCK: one that writes in a loop is compiled
+same "100 random blocks" 4000 <<< "$(gen 21 100 | sed -E 's/^create procedure (p[0-9]+) as/execute block as/; /^execute procedure p[0-9]+;$/d')"
 served=$(grep -c 'exe_proc_write served' /tmp/fc-serve-raise.log)
-[ "$served" -ge 100 ] && echo "OK   the compiled route ran them" || { echo "FAIL only $served ran on the compiled route"; fail=1; }
+[ "$served" -ge 140 ] && echo "OK   the compiled route ran them" || { echo "FAIL only $served ran on the compiled route"; fail=1; }
 [ $fail = 0 ] && echo "PASS raise" || echo "FAIL raise"
 exit $fail

@@ -154048,7 +154048,15 @@ fn run_execute_block(
 /// and the BLR executor has? `.. WHERE CURRENT OF <cursor>`: the record a
 /// cursor stands on, which the interpreter's rows do not name.
 fn block_needs_blr(source: &str) -> bool {
-    block_needs_blr_core(source) || block_locks(source) || body_quotes_names(source)
+    block_needs_blr_core(source) || block_locks(source) || body_quotes_names(source) || block_writes_in_a_loop(source)
+}
+
+/// Does this block write in a loop? The interpreter plans the statement anew
+/// each time round (50 us for an INSERT); compiled it is planned once.
+fn block_writes_in_a_loop(source: &str) -> bool {
+    let masked = mask_literals(&source.to_ascii_uppercase());
+    let has = |w: &str| find_word(&masked, w, 0).is_some();
+    (has("WHILE") || has("FOR")) && ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| has(w))
 }
 
 /// Does this body spell a name in quotes? The interpreter reads its

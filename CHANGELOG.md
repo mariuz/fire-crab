@@ -208,8 +208,8 @@ The upstream suite: 1271 of 2893.
   was a scan of the table: 2,000 updates 71 ms from 2,520, 2,000 lookups 10 from 1,960.
 - **A subquery of more than 32,768 values** (`ID IN (SELECT ..)`, `EXISTS`, `= ANY`) was refused; it is asked for each
   row and goes the compiled route: 0.08 to 0.15 s for 40,000 rows, about the engine's time or better.
-- **`INSERT` in an EXECUTE BLOCK**: the functions, the triggers, the table's name and a record's length are looked up
-  once and not for each row: 50 us a row from 92.
+- **An EXECUTE BLOCK that writes in a loop is compiled**: its statements are planned once and not for each row.
+  40,000 inserts into a table with two indexes 1.6 s from 4.9 (the engine 1.9), 20,000 updates by key 1.6 from 2.7.
 - **`EXCEPTION <name>` on the compiled route**, with a message or `USING`, alone in a handler, and `WHEN EXCEPTION
   <name>`: a procedure that raises writes as fast as one that does not. A constraint's error leaves such a procedure
   directly; the body was run a second time for its words, and refused where the interpreter could not read it.
