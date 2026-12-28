@@ -78604,6 +78604,24 @@ fn materialise_procedures(
     // see [PsqlFrame::stop_after]. `None` runs the body out.
     cap: Option<BodyCap>,
 ) -> Result<bool, ProcErr> {
+    materialise_fetched(plan, database, ctx, params, cap, false)
+}
+
+/// [materialise_procedures], where `fetched` says that the call is the whole
+/// statement and the client fetches its rows from the body: what the body
+/// wrote before the last of them stands though it raises.
+fn materialise_fetched(
+    plan: &mut Plan,
+    database: &mut Option<Database>,
+    ctx: &SessionCtx,
+    // the STATEMENT's arguments, for binding a cap's predicate - the
+    // consumer's WHERE may carry `?` and cannot judge a row until it does
+    params: &[WireParam],
+    // the consumer's row limit, when the walk has PROVEN one applies -
+    // see [PsqlFrame::stop_after]. `None` runs the body out.
+    cap: Option<BodyCap>,
+    fetched: bool,
+) -> Result<bool, ProcErr> {
     if let Plan::ProcSelect { name, args, cols, picks, arg_slots } = &*plan {
         let (name, mut args, cols, picks, arg_slots) =
             (name.clone(), args.clone(), cols.clone(), picks.clone(), arg_slots.clone());
@@ -78679,13 +78697,13 @@ fn materialise_procedures(
             // owes the client the rows suspended before the error
             // (nothing was written by the attempt).
             // (a body with nested routines: the source path runs none)
-            match try_procedure_blr_writing(database, &name, &args, false) {
+            match try_procedure_blr_fetched(database, &name, &args, false, fetched) {
                 BlrProcOutcome::Rows(suspended, _finals) => {
                     let rows = project(&suspended);
                     *plan = Plan::ProcRows { cols, rows, then: None };
                     return Ok(true);
                 }
-                BlrProcOutcome::Runtime(e) if matches!(e, EvalErr::AtProcedure { .. }) && procedure_nests(database, &name) => {
+                BlrProcOutcome::Runtime(e) if matches!(e, EvalErr::AtProcedure { .. }) && (fetched || procedure_nests(database, &name)) => {
                     let (e, rows) = runtime_with_position_rows(database, &name, &args, ctx, e, false);
                     *plan = if rows.is_empty() {
                         Plan::RefusedEval(e)
@@ -150687,6 +150705,12 @@ fn generator_name_of(db: &Database, id: i64) -> Option<String> {
 /// typed runtime classes - is `Outside`: NOTHING was written, and the
 /// source interpreter runs the call as before.
 fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: &[Value], first_only: bool) -> BlrProcOutcome {
+    try_procedure_blr_fetched(database, name, args, first_only, false)
+}
+
+/// ...and what stands of it though it raises, where the client fetches its
+/// rows ([fire_crab_exe::Failed::stood]).
+fn try_procedure_blr_fetched(database: &mut Option<Database>, name: &str, args: &[Value], first_only: bool, fetched: bool) -> BlrProcOutcome {
     let Some(db) = database.as_ref() else {
         return BlrProcOutcome::Outside;
     };
@@ -150699,7 +150723,7 @@ fn try_procedure_blr_writing(database: &mut Option<Database>, name: &str, args: 
     let positions = procedure_debug_map(db, name);
     let frame = format!("At procedure {}", quoted_qualified_pkg(name));
     let outs = load_procedure(db, name).map(|m| m.outs).unwrap_or_default();
-    try_blr_writing(database, name, &blr, &bound_args, &positions, &frame, &outs, first_only, false)
+    try_blr_writing(database, name, &blr, &bound_args, &positions, &frame, &outs, first_only, fetched)
 }
 
 /// [try_procedure_blr_writing] with the request's BLR, its bound arguments
@@ -165004,7 +165028,8 @@ fn after_auth(
                     let mut p = (*plan).clone();
                     // the walk starts UNCAPPED and earns a cap on the way
                     // down, at a bounded non-DISTINCT limit
-                    match materialise_procedures(&mut p, &mut database, &ctx, &bound_args, None) {
+                    let fetched = matches!(p, Plan::ProcSelect { .. });
+                    match materialise_fetched(&mut p, &mut database, &ctx, &bound_args, None, fetched) {
                         Ok(subst) => {
                             if std::env::var("FC_SRV_TRACE").is_ok() {
                                 eprintln!(
