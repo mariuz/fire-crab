@@ -210,7 +210,12 @@ The upstream suite: 1271 of 2893.
   row and goes the compiled route: 0.08 to 0.15 s for 40,000 rows, about the engine's time or better.
 - **`INSERT` in an EXECUTE BLOCK**: the functions, the triggers, the table's name and a record's length are looked up
   once and not for each row: 50 us a row from 92.
-- Gates: `bodykeys` (200 random procedures against the engine, loops of 20,000 keys), `bigsubq`.
+- **`EXCEPTION <name>` on the compiled route**, with a message or `USING`, alone in a handler, and `WHEN EXCEPTION
+  <name>`: a procedure that raises writes as fast as one that does not. A constraint's error leaves such a procedure
+  directly; the body was run a second time for its words, and refused where the interpreter could not read it.
+- **Several handlers of one block**: after the first that matches, every `WHEN ANY` behind it runs too, as in the
+  engine. A `WHEN ANY` was taken before the named handlers, and only the last one ran.
+- Gates: `bodykeys` (200 random procedures against the engine, loops of 20,000 keys), `bigsubq`, `raise`.
 
 ## v0.5.81 — 2026-12-28
 

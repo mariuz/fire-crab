@@ -193,6 +193,11 @@ mod blr {
     pub const ERROR_HANDLER: u8 = 130;
     /// a blr_error_handler condition: WHEN ANY
     pub const DEFAULT_CODE: u8 = 4;
+    pub const EXCEPTION: u8 = 2;
+    pub const RAISE: u8 = 5;
+    pub const EXCEPTION_MSG: u8 = 6;
+    pub const EXCEPTION_PARAMS: u8 = 7;
+    pub const EXCEPTION2: u8 = 9;
     pub const SORT: u8 = 70;
     pub const ASCENDING: u8 = 72;
     pub const DESCENDING: u8 = 73;
@@ -565,6 +570,10 @@ pub struct Rse {
 pub enum Stmt {
     /// a CHECK constraint's trigger finding its condition not met
     CheckViolated,
+    /// blr_abort of a user exception: its name, and its message or the values
+    /// of its USING - or, without one, the error a handler is dealing with
+    /// raised again
+    Raise(Option<(String, Raised)>),
     /// blr_init_variable: the variable takes its column's default, or NULL
     InitVariable(u16),
     Begin(Vec<Stmt>),
@@ -645,11 +654,54 @@ pub struct SubRoutine {
     pub defaults: Vec<Option<Expr>>,
 }
 
+/// What an `EXCEPTION <name>` says beside the name.
+#[derive(Clone, Debug)]
+pub enum Raised {
+    Plain,
+    /// its message
+    Message(Expr),
+    /// USING: the values of the message's `@1`, `@2` ..
+    Values(Vec<Expr>),
+}
+
 /// What a blr_error_handler catches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Condition {
     /// blr_default_code - WHEN ANY
     Any,
+    /// blr_exception2 - WHEN EXCEPTION <name>, of the body's own schema
+    Exception(String),
+}
+
+impl Condition {
+    /// BlockNode::testAndFixupError
+    fn holds(&self, e: &str) -> bool {
+        match self {
+            Condition::Any => true,
+            Condition::Exception(name) => user_exception(e).is_some_and(|(n, _)| n == name),
+        }
+    }
+}
+
+/// The error of an `EXCEPTION <name>`: the name follows, and after a
+/// [NAMED] the message, where the statement gives one.
+const USER_EXCEPTION: &str = "exception ";
+const NAMED: char = '\u{1}';
+/// The message of an exception this executor does not put together (USING, a
+/// text that is not ASCII): one that leaves the request is the source path's.
+pub const MESSAGE_NOT_FORMED: &str = "\u{2}";
+
+/// Added to an error a user's trigger left: the engine names the trigger,
+/// and this executor does not know where in it that was.
+pub const IN_TRIGGER: &str = " -At trigger of the user's";
+
+/// The name of the user exception this error is, and its own message.
+pub fn user_exception(e: &str) -> Option<(&str, Option<&str>)> {
+    let e = e.strip_suffix(IN_TRIGGER).unwrap_or(e).strip_prefix(USER_EXCEPTION)?;
+    Some(match e.split_once(NAMED) {
+        Some((name, message)) => (name, Some(message)),
+        None => (e, None),
+    })
 }
 
 /// The errors this executor RAISES as the engine raises them at run
@@ -747,6 +799,12 @@ pub const RANGE_NOT_EXACT: &str = "Arguments for range-based FOR must be exact n
 /// length follow (`2, actual 3`).
 pub const TRUNCATED: &str = "string right truncation: expected length ";
 
+/// A constraint's error, or a user exception: those whose text the server
+/// takes from here ([IN_TRIGGER]).
+fn names_a_record(e: &str) -> bool {
+    e.starts_with("violation of ") || e.starts_with("attempt to store duplicate ") || e.starts_with("validation error ") || e.starts_with(USER_EXCEPTION)
+}
+
 pub fn is_runtime_error(e: &str) -> bool {
     matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range" | SERIES_STEP_ZERO)
         || e.starts_with("conversion error from string ")
@@ -758,6 +816,7 @@ pub fn is_runtime_error(e: &str) -> bool {
         || e.starts_with("validation error for column ")
         || e.starts_with("Operation violates CHECK constraint ")
         || e.starts_with(FLOAT_DIVIDE_BY_ZERO)
+        || e.starts_with(USER_EXCEPTION)
         // an INT128 value its target cannot hold (Int128::toInt64 /
         // toInteger): isc_arith_except with the integer overflow
         || e == INT128_NARROWED
@@ -2248,6 +2307,12 @@ impl<'a> P<'a> {
                     for _ in 0..n {
                         match self.u8()? {
                             blr::DEFAULT_CODE => conditions.push(Condition::Any),
+                            blr::EXCEPTION2 => {
+                                if !self.counted_name()?.is_empty() {
+                                    return Err("a handler of another schema's exception unconverted".into());
+                                }
+                                conditions.push(Condition::Exception(self.counted_name()?));
+                            }
                             other => return Err(format!("error handler condition {} unconverted", other)),
                         }
                     }
@@ -2268,6 +2333,27 @@ impl<'a> P<'a> {
                     return Err(format!("blr_abort of {} - unconverted", code));
                 }
                 Ok(Stmt::CheckViolated)
+            }
+            // ExceptionNode::parse (a trigger's error names the trigger: the
+            // source path's)
+            blr::ABORT if !self.trigger => {
+                let kind = self.u8()?;
+                if kind == blr::RAISE {
+                    return Ok(Stmt::Raise(None));
+                }
+                if !matches!(kind, blr::EXCEPTION | blr::EXCEPTION_MSG | blr::EXCEPTION_PARAMS) {
+                    return Err(format!("blr_abort of kind {} unconverted", kind));
+                }
+                let name = self.counted_name()?;
+                let raised = match kind {
+                    blr::EXCEPTION_MSG => Raised::Message(self.expr()?),
+                    blr::EXCEPTION_PARAMS => {
+                        let n = self.u16()?;
+                        Raised::Values((0..n).map(|_| self.expr()).collect::<Result<_, _>>()?)
+                    }
+                    _ => Raised::Plain,
+                };
+                Ok(Stmt::Raise(Some((name, raised))))
             }
             blr::IF_STMT => {
                 let cond = self.boolean()?;
@@ -5345,7 +5431,9 @@ impl FieldWalker {
                 self.whole.insert(*context);
                 ret.iter().for_each(|(x, _)| self.expr(x))
             }
-            Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::CheckViolated | Stmt::InitVariable(_) => {}
+            Stmt::Raise(Some((_, Raised::Message(x)))) => self.expr(x),
+            Stmt::Raise(Some((_, Raised::Values(values)))) => values.iter().for_each(|x| self.expr(x)),
+            Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) | Stmt::CheckViolated | Stmt::Raise(_) | Stmt::InitVariable(_) => {}
         }
     }
 }
@@ -7434,6 +7522,8 @@ struct Exec<'a> {
     /// records. Never too few - one written again keeps its earlier entry -
     /// so who asks looks at the record; `None`: a value that is no number
     written_keys: std::collections::HashMap<(u16, usize), Option<WrittenKeys>>,
+    /// the error the handler running now was given
+    caught: Option<String>,
     /// a join whose driving relation is being read a part at a time
     part: Option<DrivenPart>,
     /// what the filters above the open joins ask of one relation alone, by
@@ -7825,6 +7915,7 @@ fn bind_and_execute_mode_inner(
         paged: std::collections::BTreeSet::new(),
         overlay: Default::default(),
         written_keys: Default::default(),
+        caught: None,
         part: None,
         pushed: Vec::new(),
         opened: Vec::new(),
@@ -7952,6 +8043,7 @@ fn statement_offsets(body: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)],
             | Stmt::Leave(_)
             | Stmt::Continue(_)
             | Stmt::CheckViolated
+            | Stmt::Raise(_)
             | Stmt::CallSub(..)
             | Stmt::InitVariable(_) => {}
         }
@@ -8308,6 +8400,32 @@ impl<'a> Exec<'a> {
             Stmt::Leave(n) => self.leaving = Some(*n),
             // ([Exec::fire] names the constraint)
             Stmt::CheckViolated => return Err(CHECK_VIOLATED.into()),
+            Stmt::Raise(Some((name, raised))) => {
+                let message = match raised {
+                    Raised::Plain => None,
+                    Raised::Message(e) => match self.eval(e)? {
+                        Value::Null => None,
+                        Value::Text(m) if m.is_ascii() && m.len() < 1000 => Some(m).filter(|m| !m.is_empty()),
+                        _ => Some(MESSAGE_NOT_FORMED.to_string()),
+                    },
+                    Raised::Values(values) => {
+                        for v in values {
+                            self.eval(v)?;
+                        }
+                        Some(MESSAGE_NOT_FORMED.to_string())
+                    }
+                };
+                return Err(match message {
+                    Some(m) => format!("{USER_EXCEPTION}{name}{NAMED}{m}"),
+                    None => format!("{USER_EXCEPTION}{name}"),
+                });
+            }
+            // (with none to raise again it does nothing)
+            Stmt::Raise(None) => {
+                if let Some(e) = self.caught.take() {
+                    return Err(e);
+                }
+            }
             // InitVariableNode::execute
             Stmt::InitVariable(var) => {
                 let defaults = self.var_defaults.clone();
@@ -8662,17 +8780,35 @@ impl<'a> Exec<'a> {
                 if let Err(e) = result {
                     self.for_depth = depth_before;
                     let caught = is_runtime_error(&e)
-                        .then(|| handlers.iter().find(|(c, _)| c.contains(&Condition::Any)))
+                        .then(|| handlers.iter().position(|(c, _)| c.iter().any(|c| c.holds(&e))))
                         .flatten();
                     result = match caught {
-                        Some((_, handler)) => {
+                        Some(first) => {
                             // "undo all savepoints up to, but not
                             // including, the savepoint of this block"
                             self.save_rollback(block + 1);
                             SUB_TRAIL.with(|t| t.borrow_mut().clear());
                             self.leaving = None;
                             self.continuing = None;
-                            self.stmt(handler)
+                            // (req_last_xcp: until the handler is done)
+                            self.caught = Some(e);
+                            let mut done = self.stmt(&handlers[first].1);
+                            // the engine's walk goes on past a handler that
+                            // ran, the error cleared: every WHEN ANY after it
+                            // runs too, a LEAVE of the first forgotten
+                            for (_, h) in handlers[first + 1..].iter().filter(|(c, _)| c.contains(&Condition::Any)) {
+                                if done.is_err() {
+                                    break;
+                                }
+                                self.caught = None;
+                                self.leaving = None;
+                                self.continuing = None;
+                                done = self.stmt(h);
+                            }
+                            if done.is_ok() && self.leaving.is_none() && self.continuing.is_none() {
+                                self.caught = None;
+                            }
+                            done
                         }
                         None => Err(e),
                     };
@@ -12536,6 +12672,9 @@ impl<'a> Exec<'a> {
                 // the error left, then each one around it on a line of its
                 // own. A trigger of the system's has no line and column to
                 // name; a user's has, and is not named here.
+                if !t.system && e != CHECK_VIOLATED && !e.ends_with(IN_TRIGGER) && names_a_record(&e) {
+                    e += IN_TRIGGER;
+                }
                 if t.system && is_runtime_error(&e) {
                     let schema = w.quoted.split('.').next().unwrap_or("");
                     e += if e.contains("At trigger ") { "\nAt trigger " } else { " -At trigger " };

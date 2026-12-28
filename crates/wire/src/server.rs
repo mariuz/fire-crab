@@ -147270,34 +147270,19 @@ fn exec_psql_stmt_inner(
             match run() {
                 Ok(()) => Ok(()),
                 Err(PsqlStop::Raise(ex)) if !handlers.is_empty() && !ends_the_statement(&ex.as_eval_err()) => {
-                    // WHICH HANDLER RUNS, measured rather than assumed -
-                    // and it is NOT what the engine's own loop over a
-                    // block's handlers looks like (StmtNodes.cpp:604,
-                    // first match in list order):
-                    //
-                    //   * a `WHEN ANY` BEATS a named handler wherever it
-                    //     sits. `WHEN EXCEPTION E_M ... WHEN ANY ...`
-                    //     answers from the ANY, though the named one is
-                    //     first AND matches;
-                    //   * among several `WHEN ANY`, the LAST one wins;
-                    //   * with no `WHEN ANY`, the FIRST handler whose
-                    //     conditions match wins, in source order.
-                    //
-                    // So the list the engine walks is evidently not the
-                    // source-order one; what is reproduced here is the
-                    // OBSERVED rule, which `qa/serve-real-exceptions.sh`
-                    // and `qa/serve-real-psqlerrors.sh` hold against the
-                    // live engine in each shape that distinguishes it.
-                    let chosen = handlers
+                    // WHICH HANDLERS RUN (BlockNode::execute): the first whose
+                    // conditions match - and then EVERY `WHEN ANY` after it.
+                    // The engine's walk goes on past a handler that ran, with
+                    // the error cleared, and WHEN ANY asks nothing: `WHEN
+                    // EXCEPTION E DO <a> WHEN ANY DO <b>` does a, then b. (It
+                    // was read as "a WHEN ANY beats a named handler, the last
+                    // one wins", by a variable both assigned.) A LEAVE or an
+                    // EXIT of the first is forgotten when another runs; what
+                    // it RAISES leaves the block.
+                    if let Some(first) = handlers
                         .iter()
-                        .rev()
-                        .find(|(conds, _)| conds.is_empty())
-                        .or_else(|| {
-                            handlers
-                                .iter()
-                                .find(|(conds, _)| conds.iter().any(|c| ex.matches(c)))
-                        });
-                    if let Some((_, body)) = chosen {
+                        .position(|(conds, _)| conds.is_empty() || conds.iter().any(|c| ex.matches(c)))
+                    {
                         // the handler's body runs with what it caught in
                         // scope, so a bare EXCEPTION; inside it re-raises
                         // THAT. The engine does NOT restore an outer
@@ -147307,8 +147292,14 @@ fn exec_psql_stmt_inner(
                         // any handler) is a no-op, not a re-raise of the
                         // outer one (probed against the live engine).
                         set_caught(f, Some(ex));
-                        let r = exec_psql_stmt(body, f, steps, db, ctx);
+                        let mut r = exec_psql_stmt(&handlers[first].1, f, steps, db, ctx);
                         set_caught(f, None);
+                        for (_, body) in handlers[first + 1..].iter().filter(|(conds, _)| conds.is_empty()) {
+                            if !matches!(r, Ok(()) | Err(PsqlStop::Leave(_) | PsqlStop::Continue(_) | PsqlStop::Exit)) {
+                                break;
+                            }
+                            r = exec_psql_stmt(body, f, steps, db, ctx);
+                        }
                         return r;
                     }
                     Err(PsqlStop::Raise(ex))
@@ -150661,7 +150652,20 @@ fn try_blr_writing(
             // that the debug blob places, as the engine's
             // `req_src_line` / `req_src_column` say
             let placed = failed.at.is_some_and(|at| positions.own.iter().any(|p| p.2 as u32 == at));
-            let known = if req.subs.is_empty() && !req.only_here { exe_runtime(&e) } else { exe_runtime_write(&e) };
+            // (a constraint's error and a user exception, too, where the place
+            // is known and no trigger stands between: running the body again
+            // in the source interpreter for the words of it is a second run,
+            // and a refusal of what that one does not read)
+            let direct = placed && !e.contains("At trigger ");
+            let known = match fire_crab_exe::user_exception(&e).filter(|(_, m)| direct && *m != Some(fire_crab_exe::MESSAGE_NOT_FORMED)) {
+                Some((name, own)) => exception_identity(db, name).map(|(number, message)| EvalErr::UserException {
+                    number,
+                    name: quoted_qualified(name),
+                    message: own.map_or(message, str::to_string),
+                }),
+                None if direct || !req.subs.is_empty() || req.only_here => exe_runtime_write(&e),
+                None => exe_runtime(&e),
+            };
             let typed = known.or_else(|| e
                     .strip_prefix(fire_crab_exe::UPDATE_CONFLICT)
                     .and_then(|n| n.parse::<u64>().ok())

@@ -214,6 +214,9 @@ fn target<W: Walk>(w: &mut W, t: &mut Target) {
 
 fn stmt<W: Walk>(w: &mut W, s: &mut Stmt) {
     match s {
+        Stmt::Raise(Some((_, Raised::Message(x)))) => expr(w, x),
+        Stmt::Raise(Some((_, Raised::Values(values)))) => values.iter_mut().for_each(|x| expr(w, x)),
+        Stmt::Raise(_) => {}
         Stmt::CheckViolated | Stmt::InitVariable(_) | Stmt::Stall | Stmt::Leave(_) | Stmt::Continue(_) => {}
         Stmt::Begin(list) => list.iter_mut().for_each(|x| stmt(w, x)),
         Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Merge(x) | Stmt::Positioned(x) => stmt(w, x),
