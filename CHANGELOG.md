@@ -211,9 +211,10 @@ The upstream suite: 1271 of 2893.
 - **Subqueries and joins together** are compiled to the engine's bytes: a subquery in the WHERE, an ON or the
   items of a join, joins inside a subquery, one subquery within another, a comma list mixed with JOIN, a derived
   table whose WHERE holds a subquery. They were refused in stored bodies, and queries read them row by row.
-- **A condition over a UNION** - a view, a derived table - goes to each branch, which an index can then answer, and
+- **A condition over a UNION** in a derived table goes to each branch, which an index can then answer, and
   FIRST stops at the branch that has enough rows. A branch without rows has its say in the columns' types.
-- **FIRST stops the reading** under a derived table, a view and a join: 1 ms from 170 to 900.
+- **FIRST stops the reading** under a derived table and a join: 1 ms from 170 to 900.
+- Queries through a VIEW have none of this yet: they are answered by the other route.
 - **An index retrieval no longer decodes every data page** of the table to learn where its records lie: the
   pointer page says it. A single-row UPDATE in a table of 26 MB takes 0.50 ms of the server's time, from 0.78.
 - **A recursive CTE plans its recursive member once**, not for each row, and it is checked when no row starts it.
