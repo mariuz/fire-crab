@@ -23436,6 +23436,17 @@ fn user_triggers(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigD
     if WRITELOCK.with(|w| w.get()) {
         return Some(Vec::new());
     }
+    let event = match dml {
+        DmlGuard::Insert => 1,
+        DmlGuard::Update(_) => 2,
+        DmlGuard::Delete => 3,
+    };
+    let about = format!("{event}:{}:{table}", CURRENT_ATT_CS.with(|c| c.get()));
+    db.meta_memo("user-triggers", &about, || user_triggers_read(db, table, dml)).as_ref().clone()
+}
+
+/// [user_triggers], off the catalog.
+fn user_triggers_read(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<TrigDef>> {
     let want_rel = rel_row_name(db, table);
     use fire_crab_ods::format::Value;
     // 1 INSERT, 2 UPDATE, 3 DELETE - the action slots' own numbering
@@ -50081,7 +50092,13 @@ fn encode_wire_value(d: &Descriptor, wp: &WireParam) -> Option<Option<Vec<u8>>> 
 
 /// The unpacked image length of an existing primary record in this
 /// format, if the relation has one.
+/// Looked for once: a format does not change, and a table in which none was
+/// found yet has no record to disagree with.
 fn sample_image_len(db: &Database, rel: u16, format_no: u8) -> Option<usize> {
+    *db.meta_memo("sample-image", &format!("{rel}:{format_no}"), || sample_image_len_read(db, rel, format_no))
+}
+
+fn sample_image_len_read(db: &Database, rel: u16, format_no: u8) -> Option<usize> {
     let db_image = db.bytes();
     for dp_no in relation_data_pages(&db_image, db.page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(&db_image, db.page_size, dp_no)
@@ -74416,6 +74433,10 @@ fn rel_row_name(db: &Database, name: &str) -> String {
 
 /// The catalog's spelling of a relation named in a statement.
 fn canon_relation_name(db: &Database, name: &str) -> Option<String> {
+    db.meta_memo("rel-name", name, || canon_relation_name_read(db, name)).as_ref().clone()
+}
+
+fn canon_relation_name_read(db: &Database, name: &str) -> Option<String> {
     let rel = fire_crab_ods::resolve_relation(&db.bytes(), db.page_size, name)?;
     fire_crab_ods::list_relations(&db.bytes(), db.page_size)
         .into_iter()
@@ -134508,7 +134529,7 @@ fn resolve_subqueries(
                 // try the correlated (semi-join) reading first: an EQUALITY
                 // correlation folds to a membership test
                 let semi = if !per_row && (correlated || scan.is_none()) {
-                    eval_subquery(sql, db, db_opt, Some(outer_cols), Some(outer_bind), true).and_then(|r| blob_rows_as_text(r, db))
+                    eval_subquery(sql, db, db_opt, Some(outer_cols), Some(outer_bind), true).and_then(|r| blob_rows_as_text(r, db)).filter(|r| fits_or_list(&r.values))
                 } else {
                     None
                 };
@@ -134673,7 +134694,7 @@ fn resolve_subqueries(
                 let folded = match (&lhs_tok, correlated) {
                     // a `?` inside it defers to the per-row route
                     (Tok::Ident(_), false) if !text_has_param(sql) => {
-                        eval_subquery(sql, db, db_opt, None, Some(outer_bind), false).and_then(|r| blob_rows_as_text(r, db))
+                        eval_subquery(sql, db, db_opt, None, Some(outer_bind), false).and_then(|r| blob_rows_as_text(r, db)).filter(|r| fits_or_list(&r.values))
                     }
                     _ => None,
                 };
@@ -134767,7 +134788,7 @@ fn resolve_subqueries(
                 }
                 let correlated = scan.as_ref().is_some_and(|s| !s.refs.is_empty());
                 let folded = if !correlated && !text_has_param(sql) {
-                    eval_subquery(sql, db, db_opt, None, Some(outer_bind), false).and_then(|r| blob_rows_as_text(r, db))
+                    eval_subquery(sql, db, db_opt, None, Some(outer_bind), false).and_then(|r| blob_rows_as_text(r, db)).filter(|r| fits_or_list(&r.values))
                 } else {
                     None
                 };
@@ -140158,6 +140179,24 @@ const DNF_MAX_GROUPS: usize = 64;
 /// `WHERE ID IN (SELECT ...)` refused as soon as the subquery returned
 /// 65 distinct values, on a statement the engine answers.
 const DNF_MAX_OR_GROUPS: usize = 32768;
+
+/// Do a subquery's values make a list the predicate takes, one group for
+/// each distinct value ([DNF_MAX_OR_GROUPS])? Past it the subquery is
+/// asked per row ([corr_register]) - the statement was refused.
+fn fits_or_list(vals: &[Value]) -> bool {
+    if vals.len() < DNF_MAX_OR_GROUPS {
+        return true;
+    }
+    let mut ints = std::collections::HashSet::new();
+    let mut others = std::collections::HashSet::new();
+    vals.iter().all(|v| {
+        match v {
+            Value::Int(n) => ints.insert(*n),
+            v => others.insert(format!("{v:?}")),
+        };
+        ints.len() + others.len() < DNF_MAX_OR_GROUPS
+    })
+}
 
 /// Normalize the tree to OR-of-ANDs, pushing `neg` down by De Morgan.
 fn to_dnf(ast: &Ast, neg: bool) -> Option<Vec<Vec<RawTerm>>> {
@@ -151571,42 +151610,29 @@ fn sql_calls_name(up: &str, name: &str) -> bool {
 /// Every USER function the database holds (not a package's, not a
 /// system one) with its RETURN descriptor - what the expression atom
 /// and resolver need to type a call. Loaded at each prepare.
-fn user_function_sigs(db: &Database) -> std::collections::HashMap<String, (Descriptor, Vec<String>, usize)> {
-    // MEMOISED PER IMAGE AND TRANSACTION. This walk loads every user
+fn user_function_sigs(db: &Database) -> UserFnSigs {
+    // HELD UNTIL DDL ([Database::meta_memo]). This walk loads every user
     // function - each one its own pass over the catalog - and a prepare
     // asks for it half a dozen times. On a database holding a few hundred
     // routines that was the whole cost of a statement: `SELECT 1 FROM
-    // RDB$DATABASE` took 640 ms on the psqlassign gate's fixture, 13 of 14
-    // stack samples in here (measured 2026-12-12; the engine: 10 ms).
-    // A published image is never edited in place ([SharedImage::
-    // publish_image]), so the image this was read from, held by its Arc,
-    // and the transaction that read it identify the answer exactly; any
-    // write, commit or DDL publishes another image and misses.
-    let image = db.bytes();
-    let hit = USER_FN_SIGS_MEMO.with(|m| {
-        m.borrow().as_ref().and_then(|(img, tx, nested, sigs, params)| {
-            (std::sync::Arc::ptr_eq(img, &image) && *tx == db.tx && *nested == db.nested_tx)
-                .then(|| (sigs.clone(), params.clone()))
-        })
+    // RDB$DATABASE` took 640 ms on the psqlassign gate's fixture (measured
+    // 2026-12-12; the engine: 10 ms). It was then remembered by the image it
+    // was read from, which every row a body writes replaces: a third of the
+    // time of an INSERT in a loop (2026-12-28).
+    let held = db.meta_memo("fn-sigs", "", || {
+        let sigs = user_function_sigs_load(db);
+        (sigs, USER_FN_PARAMS.with(|m| m.borrow().clone()))
     });
-    if let Some((sigs, params)) = hit {
-        USER_FN_PARAMS.with(|m| *m.borrow_mut() = params);
-        return sigs;
-    }
-    let sigs = user_function_sigs_load(db);
-    let params = USER_FN_PARAMS.with(|m| m.borrow().clone());
-    USER_FN_SIGS_MEMO.with(|m| *m.borrow_mut() = Some((image, db.tx, db.nested_tx.clone(), sigs.clone(), params)));
-    sigs
+    USER_FN_PARAMS.with(|m| {
+        if !(held.1.is_empty() && m.borrow().is_empty()) {
+            *m.borrow_mut() = held.1.clone();
+        }
+    });
+    held.0.clone()
 }
 
 type UserFnSigs = std::collections::HashMap<String, (Descriptor, Vec<String>, usize)>;
 type UserFnParams = std::collections::HashMap<String, Vec<Descriptor>>;
-thread_local! {
-    /// [user_function_sigs]'s last answer and what it was read from.
-    #[allow(clippy::type_complexity)]
-    static USER_FN_SIGS_MEMO: std::cell::RefCell<Option<(std::sync::Arc<fire_crab_ods::Image>, Option<u32>, Vec<u32>, UserFnSigs, UserFnParams)>> =
-        const { std::cell::RefCell::new(None) };
-}
 
 fn user_function_sigs_load(db: &Database) -> UserFnSigs {
     use fire_crab_ods::format::Value;

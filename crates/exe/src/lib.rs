@@ -7395,6 +7395,30 @@ struct Table {
     fids: std::collections::HashMap<String, usize>,
 }
 
+/// See [Exec::written_keys]: the column's scale, and the records by value.
+struct WrittenKeys {
+    scale: i8,
+    at: std::collections::HashMap<i64, Vec<u64>>,
+}
+
+impl WrittenKeys {
+    /// Is the value of `row` in the column one that can be looked up (a NULL
+    /// equals none)?
+    fn put(&mut self, fid: usize, recno: u64, row: &[Value]) -> bool {
+        let v = match row.get(fid) {
+            None | Some(Value::Null) => return true,
+            Some(v) => v,
+        };
+        let raw = num_parts(v).and_then(|(raw, sc)| exe_rescale(raw, sc, self.scale));
+        let Some(raw) = raw.and_then(|r| i64::try_from(r).ok()) else { return false };
+        let held = self.at.entry(raw).or_default();
+        if held.last() != Some(&recno) {
+            held.push(recno);
+        }
+        true
+    }
+}
+
 struct Exec<'a> {
     file: &'a fire_crab_ods::Image,
     tables: std::collections::HashMap<String, Option<std::rc::Rc<Table>>>,
@@ -7405,6 +7429,11 @@ struct Exec<'a> {
     /// what this request has written, by relation id and record number
     /// (None = erased) - every scan of the relation reads through it
     overlay: std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>,
+    /// the records of [Exec::overlay] by the value of a column a key looked
+    /// them up by: (relation, field) -> value at the column's scale ->
+    /// records. Never too few - one written again keeps its earlier entry -
+    /// so who asks looks at the record; `None`: a value that is no number
+    written_keys: std::collections::HashMap<(u16, usize), Option<WrittenKeys>>,
     /// a join whose driving relation is being read a part at a time
     part: Option<DrivenPart>,
     /// what the filters above the open joins ask of one relation alone, by
@@ -7795,6 +7824,7 @@ fn bind_and_execute_mode_inner(
         page_size,
         paged: std::collections::BTreeSet::new(),
         overlay: Default::default(),
+        written_keys: Default::default(),
         part: None,
         pushed: Vec::new(),
         opened: Vec::new(),
@@ -10959,6 +10989,35 @@ impl<'a> Exec<'a> {
         self.keyed_scan_of(name, context, boolean, true)
     }
 
+    /// The records this request wrote that have (or had) `value` in a column
+    /// ([Exec::written_keys]); None where a value there is no number.
+    fn written_with(&mut self, rel: u16, fid: usize, scale: i8, value: i128) -> Option<Vec<u64>> {
+        let overlay = &self.overlay;
+        let keys = self.written_keys.entry((rel, fid)).or_insert_with(|| {
+            let mut keys = WrittenKeys { scale, at: Default::default() };
+            let mut rows = overlay.get(&rel).into_iter().flatten().filter_map(|(n, row)| Some((*n, row.as_ref()?)));
+            let all = rows.all(|(n, row)| keys.put(fid, n, row));
+            all.then_some(keys)
+        });
+        let at = &keys.as_ref()?.at;
+        Some(i64::try_from(value).ok().and_then(|v| at.get(&v)).cloned().unwrap_or_default())
+    }
+
+    /// The records an index of the file found, as this request has them now
+    /// - changed, or gone - and with them `mine`, those it wrote: in the
+    /// order of their numbers, as a scan gives them.
+    fn through_written(&self, rel: u16, found: Vec<RowHit>, mine: Vec<u64>) -> Vec<RowHit> {
+        let Some(written) = self.overlay.get(&rel) else { return found };
+        let mut rows: Vec<RowHit> = found.into_iter().filter(|h| !written.contains_key(&h.recno)).collect();
+        let hits: std::collections::BTreeSet<u64> = mine.into_iter().collect();
+        rows.extend(hits.into_iter().filter_map(|recno| {
+            let row = written.get(&recno)?.as_ref()?;
+            Some(RowHit { row: (**row).clone(), recno, txn: WRITTEN_TXN })
+        }));
+        rows.sort_by_key(|h| h.recno);
+        rows
+    }
+
     /// ...or, without `ranges`, by an equality only.
     fn keyed_scan_of(
         &mut self,
@@ -10968,12 +11027,16 @@ impl<'a> Exec<'a> {
         ranges: bool,
     ) -> Result<Option<Vec<RowHit>>, String> {
         use fire_crab_ods::btw;
-        if (!self.overlay.is_empty() || !self.stored.is_empty())
-            && resolve_relation(self.file, self.page_size, name)
-                .is_some_and(|r| self.overlay.contains_key(&r) || self.stored.contains(&r))
-        {
-            // the index is the file's, not this request's: scan
-            return Ok(None);
+        // the index is the file's, not this request's: what the request wrote
+        // is laid over what the index finds ([Exec::through_written])
+        let mut written = false;
+        if !self.overlay.is_empty() || !self.stored.is_empty() {
+            if let Some(r) = resolve_relation(self.file, self.page_size, name) {
+                if self.stored.contains(&r) {
+                    return Ok(None);
+                }
+                written = self.overlay.contains_key(&r);
+            }
         }
         fn conjuncts<'b>(b: &'b Bool, out: &mut Vec<&'b Bool>) {
             match b {
@@ -10996,16 +11059,20 @@ impl<'a> Exec<'a> {
         let bound: Vec<u8> = self.frames.iter().map(|f| f.context).collect();
         fn key_value(e: &Expr, context: u8, bound: &[u8]) -> bool {
             match e {
-                Expr::Literal(_) | Expr::Parameter(..) => true,
+                Expr::Literal(_) | Expr::Parameter(..) | Expr::Variable(_) => true,
                 // ...or a CAST of one - a PSQL body's variable bound as
                 // `CAST(? AS INTEGER)` (the wire's bound SELECT INTO): the
                 // engine's optimizer takes any invariant as the key
                 Expr::Cast(_, inner) => key_value(inner, context, bound),
-                // ...or any expression over such streams alone (`U.ID + 1`)
+                // ...or any expression over such streams, and over variables
+                // (`U.ID + 1`, `:I + 1`)
                 _ => {
                     let mut cs = Vec::new();
-                    expr_contexts(e, &mut cs).is_some()
-                        && !cs.is_empty()
+                    let plain = plain_contexts(e, &mut cs).is_some();
+                    if !plain {
+                        cs.clear();
+                    }
+                    (plain || expr_contexts(e, &mut cs).is_some() && !cs.is_empty())
                         && cs.iter().all(|c| *c != context && bound.contains(c))
                 }
             }
@@ -11034,10 +11101,15 @@ impl<'a> Exec<'a> {
             // the value AT THE COLUMN'S SCALE, exactly - one the column
             // cannot hold matches no row, and the scan answers that
             let v = self.eval(val)?;
-            let Some((raw, sc)) = num_parts(&v) else { continue };
+            let null = matches!(v, Value::Null);
+            let (raw, sc) = match num_parts(&v) {
+                Some(p) => p,
+                None if null => (0, 0),
+                None => continue,
+            };
             let Some(r) = exe_rescale(raw, sc, d.scale) else { continue };
-            if exe_rescale(r, d.scale, sc) != Some(raw) {
-                // a value the column cannot hold equals no row: with an
+            if null || exe_rescale(r, d.scale, sc) != Some(raw) {
+                // a value the column cannot hold, or NULL, equals no row: with an
                 // index on the column the engine's retrieval finds nothing
                 // and no other conjunct is evaluated - answer that, rather
                 // than scan the whole relation to learn it
@@ -11069,10 +11141,19 @@ impl<'a> Exec<'a> {
                 let Some(hits) = fire_crab_ods::btr::lookup_key(self.file, self.page_size, rel, e.id, &key, desc) else { continue };
                 self.keyed_contexts.insert(context);
                 let w = self.wanted(context, name);
-                return Ok(Some(self.fetch_by_recno(rel, formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?));
+                let mine = if written {
+                    match self.written_with(rel, fid, d.scale, r) {
+                        Some(mine) => mine,
+                        None => return Ok(None),
+                    }
+                } else {
+                    Vec::new()
+                };
+                let found = self.fetch_by_recno(rel, formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?;
+                return Ok(Some(if written { self.through_written(rel, found, mine) } else { found }));
             }
         }
-        if !ranges {
+        if !ranges || written {
             return Ok(None);
         }
         // NO EQUALITY: a RANGE over one column - `<`, `<=`, `>`, `>=` (BETWEEN
@@ -11401,6 +11482,13 @@ impl<'a> Exec<'a> {
 
     /// A record of the overlay written, what it replaced kept.
     fn overlay_put(&mut self, rel: u16, recno: u64, row: Option<std::sync::Arc<Vec<Value>>>) {
+        if let Some(row) = &row {
+            for ((_, fid), keys) in self.written_keys.iter_mut().filter(|((r, _), _)| *r == rel) {
+                if keys.as_mut().is_some_and(|k| !k.put(*fid, recno, row)) {
+                    *keys = None;
+                }
+            }
+        }
         let before = self.overlay.entry(rel).or_default().insert(recno, row);
         self.journal.push(Journal::Overlay(rel, recno, before));
         self.wrote();
@@ -11583,6 +11671,7 @@ impl<'a> Exec<'a> {
         self.write_seq += 1;
         // the keys in use are read again from what is left
         self.keys.clear();
+        self.written_keys.clear();
         if !followed {
             self.placement_lost = true;
         }

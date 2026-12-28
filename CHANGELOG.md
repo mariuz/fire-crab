@@ -200,6 +200,18 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-28 — procedures that find rows by key, large subqueries (`exe`, `wire`)
+
+- **A loop in a procedure that finds rows by a key** - `UPDATE`, `DELETE`, `SELECT .. INTO`, `EXISTS` with an indexed
+  column equal to a variable or an expression - reads them through the index, also after the procedure has changed
+  the table: the index's records are taken as the request has them now, with those it gave the key itself. Each
+  was a scan of the table: 2,000 updates 71 ms from 2,520, 2,000 lookups 10 from 1,960.
+- **A subquery of more than 32,768 values** (`ID IN (SELECT ..)`, `EXISTS`, `= ANY`) was refused; it is asked for each
+  row and goes the compiled route: 0.08 to 0.15 s for 40,000 rows, about the engine's time or better.
+- **`INSERT` in an EXECUTE BLOCK**: the functions, the triggers, the table's name and a record's length are looked up
+  once and not for each row: 50 us a row from 92.
+- Gates: `bodykeys` (200 random procedures against the engine, loops of 20,000 keys), `bigsubq`.
+
 ## v0.5.81 — 2026-12-28
 
 A join under a selective WHERE takes the engine's time: milliseconds, where it

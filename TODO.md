@@ -408,9 +408,13 @@ tests that met one:
 - [ ] Service starts not framed (21): trace sessions (action 22), validate / repair, `local_backup`.
 - [x] A self-referencing CTE beside another CTE (14): see the recursive-CTE line above (the plain-CTE
       half answers since 2026-12-17, the rest since 2026-12-17 through `plan_walks_literal`).
-- [ ] A correlated EXISTS over a large table (300,000 rows, `EXISTS (SELECT 1 FROM T B WHERE B.ID = A.ID)`) is refused by
-      the interpreter's planner before the compiled route is asked, which answers it: ask it first. The same planner
-      scans the table for `SELECT COUNT(*) FROM T WHERE 1 = 0` (0.12 s; the engine 1 ms).
+- [ ] `SELECT COUNT(*) FROM T WHERE 1 = 0`: the interpreter's planner scans the table first (0.12 s; the engine 1 ms).
+- [ ] An `IN` over a large subquery that the compiled route declines (`SELECT * FROM (SELECT COUNT(*) FROM T WHERE ID IN
+      (SELECT ID FROM U)) D`) compares every row with every value: 14.5 s for 40,000 of each; keep the values hashed.
+- [ ] `EXCEPTION <name>` in the compiled executor (blr_abort with blr_exception*, blr_raise): a procedure that writes and
+      raises is interpreted, 40 to 60 us a statement; and WHEN with a named condition (only ANY is converted).
+- [ ] `INSERT` in an EXECUTE BLOCK is planned for each row (50 us, the engine 3): plan it once, or compile the block.
+- [ ] `INSERT .. SELECT .. FROM GENERATE_SERIES(..) AS G(X)` is refused.
 - [ ] Refused or different, found with the conditions asked before a row is read (2026-12-28): a view over a UNION
       of a literal beside COUNT(*); `FIRST (1/0)`; `'x' = 1`; `LEFT JOIN E ON 1/0 = 1` over an empty E (the engine raises).
 - [ ] An engine bug, not copied: `X > ALL (SELECT .. WHERE 1 = 0)` is FALSE on 6.0.0.2182 (ALL over no row is TRUE),
