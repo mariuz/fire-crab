@@ -4968,6 +4968,16 @@ fn reads_only(b: &Bool, context: u8, outer: &[u8]) -> Option<bool> {
     }
 }
 
+/// Does a condition read nothing but values, and the contexts `outer` that
+/// are already placed?
+fn reads_only_placed(b: &Bool, outer: &[u8]) -> bool {
+    match outer.split_first() {
+        Some((one, rest)) => reads_only(b, *one, rest).is_some(),
+        // (no stream has a context placed: any that is read fails)
+        None => (0..=1).all(|c| reads_only(b, c, &[]) == Some(false)),
+    }
+}
+
 /// [expr_contexts] without the functions of the engine, some of which answer
 /// anew each time.
 fn plain_contexts(e: &Expr, out: &mut Vec<u8>) -> Option<()> {
@@ -8914,11 +8924,43 @@ impl<'a> Exec<'a> {
     /// stream frames one "row" of the source stands for - one frame
     /// for a scan, one per joined stream for a join.
     fn open_rse(&mut self, rse: &Rse) -> Result<Vec<Vec<StreamFrame>>, String> {
+        if self.passes_nothing(rse)? {
+            return self.finish_rse(rse, Vec::new());
+        }
         if let Some(bindings) = self.open_first(rse)? {
             return self.finish_rows(rse, bindings);
         }
         let bindings = self.open_filtered(rse, rse.boolean.as_ref())?;
         self.finish_rse(rse, bindings)
+    }
+
+    /// Is the filter false before a row is read? The engine asks the
+    /// conditions that read none of the rse's own streams once, ahead of the
+    /// retrieval (PreFilteredStream), in their order: `WHERE 1 = 0` opens no
+    /// table, `WHERE 1/0 = 1` raises over an empty one.
+    fn passes_nothing(&mut self, rse: &Rse) -> Result<bool, String> {
+        let mut over = Vec::new();
+        conjuncts_of(rse.boolean.as_ref(), &mut over);
+        if over.is_empty() {
+            return Ok(false);
+        }
+        let outer: Vec<u8> = self.frames.iter().map(|f| f.context).collect();
+        let mut fails = false;
+        for c in over {
+            if reads_only_placed(c, &outer) {
+                let v = self.bool_eval(c)?;
+                fails |= v != Some(true);
+                // (an AND goes on after UNKNOWN, not after FALSE)
+                if v == Some(false) {
+                    break;
+                }
+            }
+        }
+        if let (true, Some(b)) = (fails, &rse.boolean) {
+            // (not evaluated in the engine either)
+            or_in_passed_by(b);
+        }
+        Ok(fails)
     }
 
     /// The rows of an rse's stream: all that can pass its filter, and of the
@@ -9542,7 +9584,7 @@ impl<'a> Exec<'a> {
         let same = |ex: &Self, slot: u16| -> bool {
             let mut one: Option<SlotDesc> = None;
             branches.iter().zip(&blank).all(|((_, map), frames)| {
-                let (Some(frames), Some((_, e @ Expr::Field(..)))) = (frames, map.iter().find(|(s, _)| *s == slot)) else { return false };
+                let (Some(frames), Some((_, e @ (Expr::Field(..) | Expr::Literal(Value::Int(_)))))) = (frames, map.iter().find(|(s, _)| *s == slot)) else { return false };
                 let Some(d) = expr_desc(ex.file, ex.page_size, &ex.msg_slots, &ex.var_slots, frames, e) else { return false };
                 let first = one.get_or_insert(d);
                 (first.dtype, first.charset, first.coll) == (d.dtype, d.charset, d.coll)
@@ -15493,6 +15535,25 @@ pub fn run_tracking_or_in<T>(req: &Request, f: impl FnOnce() -> T) -> (T, bool) 
     let seen = OR_IN_SEEN.with(|s| s.replace(prev)).unwrap_or_default();
     let all = shape(req).or_in_nodes.iter().all(|n| seen.contains(n));
     (out, all)
+}
+
+/// The OR and IN-list nodes of a filter that is known to be false ahead of
+/// its rows: the engine does not come to them.
+fn or_in_passed_by(b: &Bool) {
+    match b {
+        Bool::And(x, y) => {
+            or_in_passed_by(x);
+            or_in_passed_by(y);
+        }
+        Bool::Or(x, y) => {
+            or_in_reached(b);
+            or_in_passed_by(x);
+            or_in_passed_by(y);
+        }
+        Bool::InList(..) => or_in_reached(b),
+        Bool::Not(x) => or_in_passed_by(x),
+        _ => {}
+    }
 }
 
 fn or_in_reached(b: &Bool) {

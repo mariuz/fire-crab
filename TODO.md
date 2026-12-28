@@ -408,6 +408,13 @@ tests that met one:
 - [ ] Service starts not framed (21): trace sessions (action 22), validate / repair, `local_backup`.
 - [x] A self-referencing CTE beside another CTE (14): see the recursive-CTE line above (the plain-CTE
       half answers since 2026-12-17, the rest since 2026-12-17 through `plan_walks_literal`).
+- [ ] A correlated EXISTS over a large table (300,000 rows, `EXISTS (SELECT 1 FROM T B WHERE B.ID = A.ID)`) is refused by
+      the interpreter's planner before the compiled route is asked, which answers it: ask it first. The same planner
+      scans the table for `SELECT COUNT(*) FROM T WHERE 1 = 0` (0.12 s; the engine 1 ms).
+- [ ] Refused or different, found with the conditions asked before a row is read (2026-12-28): a view over a UNION
+      of a literal beside COUNT(*); `FIRST (1/0)`; `'x' = 1`; `LEFT JOIN E ON 1/0 = 1` over an empty E (the engine raises).
+- [ ] An engine bug, not copied: `X > ALL (SELECT .. WHERE 1 = 0)` is FALSE on 6.0.0.2182 (ALL over no row is TRUE),
+      also where the condition reads only the outer row; `<> ALL` and `NOT IN` are right.
 - [x] Views expanded from `RDB$VIEW_BLR` on the compiled route; the select compiled as a statement (2026-12-28, `viewexec`).
       Left: `WITH` in a view, `FIRST (<expression>)`, DISTINCT beside a subquery in its list; an aggregate's expression
       (`COALESCE(MAX(K), 9)`) on an outer join's empty side where the wire's plans answer it (collated tables: `view_pad`);

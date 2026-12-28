@@ -223,6 +223,9 @@ The upstream suite: 1271 of 2893.
   join a plain one.
 - **`CREATE VIEW`** takes FIRST / SKIP / ROWS, windows, DISTINCT and aggregates over joins and expressions; bodies
   and queries take DISTINCT over a join and beside an aggregate. The stored BLR is the engine's.
+- **A condition that reads no table is asked once, before any row is read**, as the engine does (PreFilteredStream):
+  `WHERE 1 = 0`, a subquery whose condition reads only the outer row, the branches of a UNION that a literal column
+  rules out. 3 ms from 860 for a UNION of 600,000 rows. `WHERE 1/0 = 1` raises over an empty table too.
 - `COALESCE` over texts, a negated column and a number written as text (`ID = '7'`) go the compiled route.
 - **An index retrieval no longer decodes every data page** of the table to learn where its records lie: the
   pointer page says it. A single-row UPDATE in a table of 26 MB takes 0.50 ms of the server's time, from 0.78.

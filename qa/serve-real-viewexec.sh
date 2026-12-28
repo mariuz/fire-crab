@@ -256,5 +256,89 @@ for v in V:
 P
 }
 same "4,000 rows: each side of a join by the other's keys" 2000 <<< "$(big)"
+# conditions that read no table: asked once, in their order, before a row is
+# read (PreFilteredStream) - also those a UNION's literal columns make so
+same "conditions decided before a row is read" 60 <<'SQL'
+create table t(id int not null primary key, k int, s varchar(5));
+create table e(id int, s varchar(5));
+insert into t values(1,10,'a');
+insert into t values(2,20,'b');
+insert into t values(3,null,'c');
+commit;
+create view u3 as select 0 as x, id from t union all select 1, id from t union all select 2, id from e;
+create view u4 as select 'a' as x, id from t union all select 'bcd', id from t;
+create view u5 as select 1.5 as x, id from t union all select 2, id from t;
+create view u6 as select 1 as x, id from t union all select null, id from t;
+create view u7 as select 1 as x from t union select 2 from t;
+commit;
+select x, id from u3 where x = 1;
+select x, id from u3 where x = 5;
+select x, id from u3 where x = 2;
+select count(*) from u3 where x = 5;
+select x, id from u3 where x <> 1 and id = 2;
+select x, id from u3 where x in (1, 2) order by id;
+select x, id from u3 where x is null;
+select x, id from u3 where x = '1';
+select x, id from u3 where x = 'q';
+select x, id from u4 where x = 'a';
+select x, id from u4 where x = 'a  ';
+select x, id from u5 where x = 2;
+select x, id from u6 where x is null;
+select x, id from u6 where x = 1;
+select x from u7 where x = 2;
+select count(*), max(id), sum(k) from t where 1 = 0;
+select k, count(*) from t where 1 = 0 group by k;
+select count(*) from t having 1 = 0;
+select id from t where 1 = 0 and 1/0 = 1;
+select id from t where 1/0 = 1 and 1 = 0;
+select id from e where 1/0 = 1 and 1 = 0;
+select id from e where 1 = 0 and 1/0 = 1;
+select id from t where 1 = 0 and id/0 = 1;
+select id from t where id/0 = 1 and 1 = 0;
+select id from t where 1 = 1 and id = 2;
+select id from t where null = 1;
+select id from t where not (null = 1);
+select id from t where 1 = 0 or 2 = 3;
+select id from t where 1 in (2, 3);
+select id from t where 1 in (2, 1/0);
+select id from t where (1 = 0 or 1/0 = 1) and 1 = 0;
+select id from t where 1 = 0 and (id = 1 or 1/0 = 1);
+select id from t where 1 = 0 and (id = 1 or id/0 = 1);
+select a.id, b.id from t a left join t b on b.id = a.id and 1 = 0;
+select a.id, b.id from t a left join t b on b.id = a.id where 1 = 0;
+select a.id, b.id from t a join t b on b.id = a.id and 1 = 0;
+select a.id from t a where exists (select 1 from t b where a.id = 2);
+select a.id from t a where not exists (select 1 from t b where a.id = 2 and b.id = 1);
+select a.id, (select count(*) from t b where a.id = 2) from t a;
+select a.id, (select max(b.id) from t b where a.k > 15) from t a;
+select a.id from t a where a.id in (select b.id from t b where a.k = 10);
+select a.id, u.x from t a left join u3 u on u.id = a.id and u.x = 1;
+select a.id, u.x from t a join u3 u on u.id = a.id and u.x = a.id;
+select first 1 id from t where 1 = 0;
+select id from (select id from t where 1 = 0) d;
+select count(*) from (select id from t where 1 = 0 union all select id from t) d;
+select id from t where 1 = 0 order by id;
+select distinct k from t where 1 = 0;
+select id from t where 'a' = 'a ' and id = 1;
+select id from t where current_user = 'NOBODY';
+select id from t where rand() < 0;
+select id from e where null = 1 and 1/0 = 1;
+select id from t where null = 1 and 1/0 = 1;
+select id from e where 1/0 = 1;
+select id from e where id = 1 and 1/0 = 1;
+select id from t where id = 9 and 1/0 = 1;
+select id from e where 1/0 = 1 or id = 1;
+select count(*) from e where 1/0 = 1;
+select t.id from t left join e on e.id = t.id where 1/0 = 1;
+select id from u3 where 1/0 = 1;
+select id from u3 where x = 1/0;
+select id from (select id from e where 1/0 = 1) d;
+select id from t where exists (select 1 from e where 1/0 = 1);
+select id from t where exists (select 1 from e where t.id/0 = 1);
+select id from t where 1 = 0 and exists (select 1 from e where 1/0 = 1);
+select first 1 id from e where 1/0 = 1;
+select id from e where cast('x' as int) = 1;
+select id from e where cast('x' as int) = 1 and 1 = 0;
+SQL
 [ $fail = 0 ] && echo "PASS viewexec" || echo "FAIL viewexec"
 exit $fail
