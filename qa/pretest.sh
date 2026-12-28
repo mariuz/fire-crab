@@ -39,6 +39,9 @@ pkgs=$(for c in $crates; do sed -n 's/^name *= *"\(.*\)"/-p \1/p' "crates/$c/Car
 # the gates that changed, and those the change's comments name (`fetchdup`)
 words=$(git diff -U0 "$BASE" -- crates | grep '^[-+]' | grep -oE '[a-z][a-z0-9]{3,}' | sort -u)
 with="restoreall$MORE"
+# (what runs a body, or its compiler: the gates of what a body may hold, slow as
+# they are - two bugs of 0.5.83 were found by the sweep alone)
+case " $(echo $crates) " in *" exe "*|*" dsql "*) with="$with psqlgram psqlassign psqlfetch semchk" ;; esac
 for f in qa/serve-real-*.sh; do
     n=${f#qa/serve-real-}; n=${n%.sh}
     if printf '%s\n' "$changed" | grep -qxF "$f" || printf '%s\n' "$words" | grep -qxF "$n"; then with="$with $n"; fi

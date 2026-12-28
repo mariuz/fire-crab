@@ -549,7 +549,7 @@ err_differs "4 RECORDED (R JOIN T3) LEFT JOIN T2" "$RB select r.n + 1 from (r jo
 pin  "4 RECORDED R LEFT JOIN T3 USING (K) (answers since the qshape chunk)" "$RB select r.n + 1 from r left join t3 using (k) where r.n < 3) select * from r;" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error|-SQL error code = -104|-Recursive member of CTE can't be member of an outer join"
 refused "4 RECORDED two recursive members" "$RB select r.n + 1 from r where r.n < 2 union all select r.n + 10 from r where r.n < 2) select * from r;"
 refused "4 RECORDED FIRST 1 in a member" "$RB select first 1 r.n + 1 from r where r.n < 3) select * from r;"
-refused "4 RECORDED a subquery beside the reference" "$RB select r.n + 1 from r where r.n < 3 and r.n in (select k from t3)) select * from r;"
+same "4 a subquery beside the reference (answers since 2026-12-28)" "$RB select r.n + 1 from r where r.n < 3 and r.n in (select k from t3)) select * from r;"
 same "4 two recursive CTEs, one read" "$RB select r.n + 1 from r where r.n < 3), s (m) as (select 1 from rdb\$database union all select s.m + 1 from s where s.m < 3) select * from r;"
 same "4 a sound recursive CTE left unread (the engine warns and answers)" "$RB select r.n + 1 from r inner join t3 on t3.k = r.n where r.n < 3) select 1 from rdb\$database;"
 # (agrees since 2026-12-17: the plain R beside the recursive one is
@@ -642,7 +642,7 @@ refused "4c RECORDED a windowed subquery (the planner's -204, as before)" "$RM s
 refused "4c RECORDED a LIST subquery" "with recursive r (n, m) as (select 1, cast('' as varchar(50)) from rdb\$database union all select r.n + 1, (select list(name) from t3) from r where r.n < 3) select * from r;"
 refused "4c RECORDED an ORDER BY in the member" "$RM select r.n + 1, (select count(*) from t3) from r where r.n < 3 order by r.n) select * from r;"
 refused "4c RECORDED a derived table the WHERE reads" "$RM select r.n + 1, (select max(k) from t3 where t3.k = r.n) from r, (select max(k) mk from t3) d where r.n < d.mk) select * from r;"
-refused "4c RECORDED IN (a grouped subquery)" "$RM select r.n + 1, r.m from r where r.n < 3 and r.n in (select k from t3 group by k)) select * from r;"
+same "4c IN (a grouped subquery) (answers since 2026-12-28)" "$RM select r.n + 1, r.m from r where r.n < 3 and r.n in (select k from t3 group by k)) select * from r;"
 err_differs "4c RECORDED an aggregate in a subquery's WHERE (the engine's aggregate message)" "$RM select r.n + 1, (select 1 from t3 where max(r.m) > 1 rows 1) from r where r.n < 3) select * from r;" "cannot use aggregate or window function"
 err_differs "4c RECORDED ...GROUP BY R.N inside a subquery" "$RM select r.n + 1, (select r.n from t3 group by r.n) from r where r.n < 3) select * from r;" "Cannot use an aggregate or window function in a GROUP BY clause"
 same "4c ...COUNT(*) in an EXISTS's WHERE" "$RM select r.n + 1, r.m from r where r.n < 3 and exists (select 1 from t3 left join t2 on t2.id = t3.k where t3.k = r.n and count(*) > 0)) select * from r;" "Cannot use an aggregate or window function in a WHERE clause"
@@ -889,7 +889,7 @@ pin  "1d CONTROL an aliased inner item" "select * from (select (select x.x c fro
 pin  "1d CONTROL the subquery's describe" "set sqlda_display on; select (select x.x from t2 x where x.id = 2) from t1 t where t.id < 2;" "INPUT message field count: 0|OUTPUT message field count: 1|01: sqltype: 496 LONG Nullable scale: 0 subtype: 0 len: 4|: name: X alias: X|: table: T2 schema: PUBLIC owner: SYSDBA|X|6"
 refused "1d RECORDED a qualified key under an ALIAS of its name (the alias-first law's refusal)" "select 1 id from t1 t order by t.id;"
 refused "1d RECORDED ...a subquery aliased so" "select (select x.id from t2 x where x.id = 1) id from t1 t order by t.id;"
-refused "1d RECORDED a FIRST .. ORDER BY inner in a derived table" "select * from (select (select first 1 x.x from t2 x order by 1) from t1 t where t.id < 3) d;"
+same "1d a FIRST .. ORDER BY inner in a derived table (answers since 2026-12-28)" "select * from (select (select first 1 x.x from t2 x order by 1) from t1 t where t.id < 3) d;"
 
 echo "--- 1e. A CORRELATED SUBQUERY's NAME IS NO ALIAS EITHER (the fourth review: a regression from master to a refusal, and wrong sorts)"
 pin  "1e the member: GROUP BY a qualified key of a correlated subquery's name" "select (select x.id from t2 x where x.id = t.id) from t1 t group by t.id;" "ID|1|2|3|4|5|6"

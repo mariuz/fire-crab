@@ -428,6 +428,9 @@ tests that met one:
       (`FOR SELECT R FROM P INTO R DO SUSPEND`): the interpreter runs that, and undoes all of it.
 - [ ] A derived table with an aggregate and a subquery in its own WHERE is refused by the BLR compiler (`derived_body`:
       the subquery's contexts come before the aggregate's, as in a statement's own aggregate).
+- [ ] A text into a number, in a body: `'0x1F'` is 31 for the engine and 22018 here; `EXECUTE PROCEDURE P('1.5')` into an
+      INTEGER parameter is 2 and an error here (`'x1'` is refused in other words).
+- [ ] An error inside a stored function that a compiled block with a loop calls lacks its `At function` line.
 - [ ] An EXECUTE BLOCK with a BLOB output refuses non-ASCII text, a domain as the output's type, and a FOR SELECT over a
       procedure that returns a BLOB.
 - [ ] Which side of an AND / OR is asked first where one raises (`A = (<two rows>) OR B = 1`): the engine orders by cost.

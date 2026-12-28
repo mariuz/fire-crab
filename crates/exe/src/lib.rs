@@ -3394,7 +3394,8 @@ fn sys_fn(name: &str, args: &[Value]) -> Result<Value, String> {
             if b == 0 {
                 return Err("MOD by zero: the engine's 22012".into());
             }
-            mk_num(a % b, 0)
+            // (the least value by -1)
+            mk_num(a.checked_rem(b).unwrap_or(0), 0)
         }
         "SQRT" => dbldec1(name, arg(0)?, &|x| if x < 0.0 { Err("SQRT of a negative".into()) } else { Ok(x.sqrt()) }, fire_crab_ods::decmath::sqrt)?,
         "EXP" => dbldec1(name, arg(0)?, &|x| Ok(x.exp()), fire_crab_ods::decmath::exp)?,
@@ -4286,7 +4287,7 @@ fn exe_numeric_bin(r1: i128, s1: i8, verb: u8, r2: i128, s2: i8) -> Result<(i128
                 return Err("integer divide by zero".into());
             }
             let scaled = align(r1, (-2 * s2 as i32) as u32)?;
-            (scaled / r2, s1 + s2)
+            (scaled.checked_div(r2).ok_or(INT128_NARROWED)?, s1 + s2)
         }
         _ => return Err("unexpected arithmetic verb".into()),
     })
@@ -4507,6 +4508,15 @@ fn coerce_bool(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     match (dt == blr::DT_BOOL, &v) {
         (_, Value::Null) => Ok(v),
         (true, Value::Bool(_)) => Ok(v),
+        // CVT_get_boolean: the two words, blanks around them or not
+        (true, Value::Text(t)) => match t.trim_matches(' ').to_ascii_uppercase().as_str() {
+            "TRUE" => Ok(Value::Bool(true)),
+            "FALSE" => Ok(Value::Bool(false)),
+            _ => Err(format!("conversion error from string \"{}\"", t)),
+        },
+        (false, Value::Bool(b)) if matches!(dt, blr::DT_TEXT | blr::DT_TEXT2 | blr::DT_VARYING | blr::DT_VARYING2) => {
+            Ok(Value::Text(if *b { "TRUE" } else { "FALSE" }.into()))
+        }
         (false, Value::Bool(_)) | (true, _) => Err("a BOOLEAN assignment unconverted".into()),
         _ => Ok(v),
     }
@@ -4562,10 +4572,44 @@ fn coerce_approx(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
 /// assignment looks up ([Exec::narrowing_error]) and no other caller.
 const NARROWED_UNKNOWN: &str = "a value past BIGINT narrowed into an integer - unconverted";
 
+/// The number a text spells, where it is plain digits with a point or
+/// without; one that begins with a letter spells none (CVT_decompose's
+/// 22018). Any other spelling is the interpreter's.
+fn text_exact(t: &str) -> Result<Value, String> {
+    let s = t.trim_matches(' ');
+    let (minus, digits) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, "0"));
+    let plain = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+    if plain(whole) && plain(part) && whole.len() + part.len() <= 18 {
+        let part = if digits.contains('.') { part } else { "" };
+        let raw: i64 = format!("{whole}{part}").parse().map_err(|_| "a text that is no number unconverted")?;
+        return Ok(scaled(if minus { -raw } else { raw }, -(part.len() as i8)));
+    }
+    // (INF and NAN are words some numbers know)
+    if s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() && !b"iInN".contains(&b)) {
+        return Err(format!("conversion error from string \"{}\"", t));
+    }
+    Err("a text of this spelling assigned to a number - unconverted".into())
+}
+
 fn coerce_num(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     let (raw, from) = match num_parts(&v) {
         Some(p) => p,
-        None => return Ok(v),
+        None => {
+            // (it was let through: an INTEGER variable then held 'x1')
+            return match (&v, slot.map(|s| s.dtype)) {
+                (Value::Null, _) => Ok(v),
+                (Value::Text(t), Some(blr::DT_SHORT | blr::DT_LONG | blr::DT_INT64 | blr::DT_INT128)) => coerce_num(text_exact(t)?, slot),
+                (_, Some(blr::DT_SHORT | blr::DT_LONG | blr::DT_INT64 | blr::DT_INT128)) => {
+                    Err("a value of this kind assigned to a number - unconverted".into())
+                }
+                _ => Ok(v),
+            };
+        }
     };
     let slot = match slot {
         Some(s) => s,
@@ -8405,6 +8449,9 @@ thread_local! {
     static SUB_MARKS: std::cell::RefCell<Vec<(bool, String, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
     static SUB_TRAIL: std::cell::RefCell<SubTrail> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// Before the name of a STORED function in the trail of an error.
+pub const IN_STORED: char = '\u{1}';
 
 /// The offsets the nested routines of the next request keep their place
 /// by, each by kind and name - what `marks` is to the request itself.
@@ -15564,6 +15611,10 @@ impl<'a> Exec<'a> {
                 FN_DEPTH.with(|c| c.set(depth + 1));
                 let sends = bind_and_execute(file, ps, &req, &argv);
                 FN_DEPTH.with(|c| c.set(depth));
+                if sends.is_err() {
+                    // (where in it is not known here)
+                    SUB_TRAIL.with(|t| t.borrow_mut().push((true, format!("{IN_STORED}{qname}"), None)));
+                }
                 let sends = sends?;
                 // the callee's ONE output rides message 1 (value, null-flag,
                 // EOF); the nested Exec already coerced it to the return
@@ -15594,7 +15645,7 @@ impl<'a> Exec<'a> {
                 }
                 Value::Int(n) => Value::Int(-n),
                 Value::Scaled(raw, sc) => Value::Scaled(-raw, sc),
-                Value::Int128(raw, sc) => Value::Int128(-raw, sc),
+                Value::Int128(raw, sc) => Value::Int128(raw.checked_neg().ok_or("integer overflow")?, sc),
                 // (a DECFLOAT: unconverted)
                 Value::Double(d) => Value::Double(-d),
                 Value::Float(f) => Value::Float(-f),
@@ -15710,7 +15761,9 @@ impl<'a> Exec<'a> {
                             if b == 0 {
                                 return Err("integer divide by zero".into());
                             }
-                            a / b
+                            // (the BIGINT minimum by -1 is past BIGINT)
+                            let Some(q) = a.checked_div(b) else { return Ok(Value::Int128(a as i128 / b as i128, 0)) };
+                            q
                         }
                         _ => unreachable!("parse admitted the verb"),
                     })

@@ -141405,6 +141405,10 @@ impl DebugMap {
         let mut e = e;
         let mut again = Vec::new();
         for (function, name, at) in fire_crab_exe::take_sub_trail() {
+            if name.starts_with(fire_crab_exe::IN_STORED) {
+                PLACE_LOST.with(|p| p.set(true));
+                continue;
+            }
             // raised in the body itself, and again by its handler
             if name.is_empty() {
                 again.extend(find(&self.own, at).map(|(line, col)| format!("{} line: {}, col: {}", frame, line, col)));
@@ -141419,6 +141423,12 @@ impl DebugMap {
         again.extend(find(&self.own, at).map(|(line, col)| format!("{} line: {}, col: {}", frame, line, col)));
         wrap_at_procedure(e, again)
     }
+}
+
+thread_local! {
+    /// [DebugMap::place] met a stored function the error came through, whose
+    /// own place it does not know
+    static PLACE_LOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn debug_walk(blob: &[u8], nested: &mut Vec<(bool, String, Vec<(usize, usize, usize)>)>) -> Vec<(usize, usize, usize)> {
@@ -148566,6 +148576,7 @@ fn declared_type_target(type_text: &str) -> Option<CastTarget> {
         | CastTarget::Approx
         | CastTarget::Float
         | CastTarget::DecFloat { .. }
+        | CastTarget::Bool
         | CastTarget::Temporal(_) => Some(t),
         // a named CHARACTER SET is the slot's own; an unnamed one is the
         // DATABASE default, which the caller fills in ([fill_default_cs])
@@ -154400,6 +154411,7 @@ fn run_block_blr(
         Some(db) => body_seen_through(db, Ok(r)),
         None => Ok(r),
     });
+    PLACE_LOST.with(|p| p.set(false));
     let outcome = match parsed {
         // it writes nothing and draws nothing: its answer is its sends
         Ok(req) if !req.uses_generators => match database.as_ref() {
@@ -154430,6 +154442,10 @@ fn run_block_blr(
         BlrProcOutcome::Rows(rows, finals) => Ok((finals, made(rows)?)),
         BlrProcOutcome::Runtime(e) => {
             let sent = fire_crab_exe::take_interrupted_sends();
+            // (nothing of it stands: the interpreter raises it with both places)
+            if PLACE_LOST.with(|p| p.get()) && sent.is_empty() && !block_loops(&meta.source) {
+                return Err(outside("an error in a stored function"));
+            }
             let rows = fire_crab_exe::parse_writing(blr).ok().and_then(|req| match blr_outcome(&req, sent, &meta.outs) {
                 BlrProcOutcome::Rows(rows, _) => Some(rows),
                 _ => None,

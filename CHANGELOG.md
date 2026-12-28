@@ -228,6 +228,7 @@ The upstream suite: 1271 of 2893.
 - **A row that refers to itself**: in a table whose foreign key names the table itself, a stored row counts as its own
   target, and as the target of rows stored after it, in EXECUTE BLOCK as well.
 - **An EXECUTE BLOCK with a loop that returns a BLOB** made of text sent it empty (0.5.82).
+- **A BOOLEAN variable took any text**: `X = 'x1'` is the engine's conversion error, `X = ' true '` is TRUE.
 - Gates: `subqmix` (random subqueries in statements, blocks and loops), `indexends`, `bodychecks` (1,000 random blocks
   that write three tables with keys).
 

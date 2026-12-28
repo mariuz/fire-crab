@@ -617,6 +617,9 @@ pin  "3 ...and a stored FUNCTION's RETURN, framed At function" "SELECT G6F(12345
 pin  "3 CONTROL the function in range" "SELECT G6F(12) $DUAL;" "G6F|12"
 pin  "3 a text integer converts into an INTEGER local" "$(eb 'EXECUTE BLOCK RETURNS (R VARCHAR(30)) AS DECLARE X INTEGER; BEGIN X = '"'12'"'; R = X + 1; SUSPEND; END')" "R|13"
 pin  "3 ...a non-number is 22018 at the assignment" "$(eb 'EXECUTE BLOCK RETURNS (R VARCHAR(30)) AS DECLARE X INTEGER; BEGIN X = '"'x1'"'; R = X; SUSPEND; END')" "R|Statement failed, SQLSTATE = 22018|conversion error from string \"x1\"|-At block line: 1, col: 67"
+pin  "3 ...a text that is no truth value into a BOOLEAN local" "$(eb 'EXECUTE BLOCK RETURNS (R VARCHAR(30)) AS DECLARE X BOOLEAN; BEGIN X = '"'x1'"'; R = X; SUSPEND; END')" "R|Statement failed, SQLSTATE = 22018|conversion error from string \"x1\"|-At block line: 1, col: 67"
+pin  "3 ...nor a number" "$(eb 'EXECUTE BLOCK RETURNS (R VARCHAR(30)) AS DECLARE X BOOLEAN; BEGIN X = 5; R = 1; SUSPEND; END')" "R|Statement failed, SQLSTATE = 22018|conversion error from string \"5\"|-At block line: 1, col: 67"
+pin  "3 the two words into a BOOLEAN local, and back into a text" "$(eb 'EXECUTE BLOCK RETURNS (R VARCHAR(30)) AS DECLARE X BOOLEAN; BEGIN X = '"' true '"'; R = X; SUSPEND; END')" "R|TRUE"
 pin  "3 a text into a DATE output" "$(eb 'EXECUTE BLOCK RETURNS (R DATE) AS BEGIN R = '"'2020-01-02'"'; SUSPEND; END')" "R|2020-01-02"
 pin  "3 CONTROL a CHAR(5) output sent directly" "$(eb 'EXECUTE BLOCK RETURNS (R CHAR(5)) AS BEGIN R = '"'ab'"'; SUSPEND; END')" "R|ab"
 
