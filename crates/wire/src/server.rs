@@ -83658,7 +83658,7 @@ fn plan_query_inner_at_body(
         if c.as_ref().is_some_and(|c| !routine_locked_ok(db, &c.locked_tables)) {
             return None;
         }
-        let blr = c.filter(|_| block_needs_blr(&source)).map(|c| (c.blob, debug_map(&c.debug)));
+        let blr = c.map(|c| (c.blob, debug_map(&c.debug)));
         return Some(Plan::ExecBlock { source, body_at, in_names, in_descs, blr });
     }
     // EXECUTE PROCEDURE is not a SELECT, but isql prepares and FETCHES
@@ -155959,7 +155959,7 @@ fn parse_execute_block_select(
     // - and a block whose text is all ASCII has no such octet to cut: its
     // literals are the same characters in every set (core_4326 returns
     // TYPE OF COLUMN sec$users.sec$user_name, UTF8, over the rig's NONE)
-    let mut on_blr = block_needs_blr(body);
+    let mut on_blr = true;
     if CURRENT_ATT_CS.with(|c| c.get()) == 0 && out_sets(|cs| cs != 0) {
         if compiled_body.is_some() && !out_sets(|cs| cs > 1) {
             on_blr = true;

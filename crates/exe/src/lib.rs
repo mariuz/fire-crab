@@ -691,19 +691,26 @@ struct LoopFacts {
 
 fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let text = format!("{:?}", rse);
+    let body_text = format!("{:?}", body);
     let own_write = matches!(body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(_) | Stmt::Store { .. });
     let outside = own_write || rse.lock || text.contains("Function(");
+    // (a condition's subqueries, where the body writes nothing they read)
+    let writes = ["Modify", "Erase", "Merge(", "Store {", "CallSub(", "Function("].iter().any(|w| body_text.contains(w));
     let simple = !outside
         && matches!(rse.stream, Stream::Relation { .. })
         && !rse.singular
         && rse.first.is_none()
         && rse.skip.is_none()
         && rse.project.is_empty()
-        && text.matches("Relation {").count() == 1;
+        && (text.matches("Relation {").count() == 1 || !writes);
     let mut assigned = Default::default();
     assigned_in(body, &mut assigned);
-    let moving = text.split("Variable(").skip(1).any(|x| x.split(')').next().and_then(|n| n.parse().ok()).is_some_and(|n| assigned.contains(&n)));
-    LoopFacts { outside, simple, moving, suspends: format!("{:?}", body).contains("Send(") }
+    // (a subquery's value that is the loop's own does not move)
+    let mut w = FieldWalker::default();
+    rse.boolean.iter().for_each(|b| w.boolean(b));
+    let rest = w.fixed.iter().fold(text, |t, f| t.replace(f.as_str(), ""));
+    let moving = rest.split("Variable(").skip(1).any(|x| x.split(')').next().and_then(|n| n.parse().ok()).is_some_and(|n| assigned.contains(&n)));
+    LoopFacts { outside, simple, moving, suspends: body_text.contains("Send(") }
 }
 
 /// A record's version: the request's own, erased (`Some(None)`), or none of
@@ -736,6 +743,10 @@ struct Reading {
     before: std::collections::HashMap<u64, Written>,
     /// the records the condition passed over when the loop began, where it moves
     others: std::collections::BTreeMap<u64, StreamFrame>,
+    /// the values of the condition's subqueries that read no outer row
+    /// ([Exec::via]): worked out once for the loop, whatever its body does to
+    /// their tables and variables
+    values: std::collections::HashMap<usize, (Vec<Value>, Value)>,
 }
 
 impl Reading {
@@ -5292,6 +5303,8 @@ fn collect_sort_fields(rse: &Rse, body: &Stmt) -> SortFields {
 /// writes through (whose whole record is the before image).
 #[derive(Default)]
 struct FieldWalker {
+    /// the scalar subqueries that are worked out once ([fixed_via]), as text
+    fixed: Vec<String>,
     out: SortFields,
     whole: std::collections::HashSet<u8>,
     /// the names as the BLR spells them - `out` folds them for the sort
@@ -5382,6 +5395,9 @@ impl FieldWalker {
                 self.expr(b);
             }
             Expr::Via(r, a, b) => {
+                if fixed_via(r, a, b).is_some() && !reads_union(r) {
+                    self.fixed.push(format!("{:?}", e));
+                }
                 self.rse(r);
                 self.expr(a);
                 self.expr(b);
@@ -7834,6 +7850,8 @@ struct Exec<'a> {
     /// how many trees built at run time are being read, and the addresses
     /// things were kept by since ([Exec::copied])
     copies: usize,
+    /// a loop's condition is judged: [Exec::fixed_values] are the loop's
+    of_loop: bool,
     kept_since: Vec<usize>,
     /// each relation's newest format defaults ([Exec::newest_defaults]),
     /// read once per run rather than once per fetched record - forgotten
@@ -7956,6 +7974,12 @@ fn fixed_via(rse: &Rse, value: &Expr, els: &Expr) -> Option<Vec<u16>> {
         w.vars.dedup();
         w.vars
     })
+}
+
+/// ...and is a UNION read in it? The engine works such a one out for each row
+/// of a loop, and any other once for the loop ([Reading::values]).
+fn reads_union(rse: &Rse) -> bool {
+    format!("{:?}", rse).contains("Union {")
 }
 
 /// Can this stream's rows differ between two openings in one execution?
@@ -8247,6 +8271,7 @@ fn bind_and_execute_mode_inner(
         fixed: std::collections::HashMap::new(),
         fixed_values: std::collections::HashMap::new(),
         copies: 0,
+        of_loop: false,
         kept_since: Vec::new(),
         defaults: std::cell::RefCell::new(std::collections::HashMap::new()),
         keyed_contexts: std::collections::HashSet::new(),
@@ -12120,13 +12145,21 @@ impl<'a> Exec<'a> {
         }
         let fid = |f: &str| table.fids.get(f.trim_end()).copied();
         let keyed = |e: &Expr| matches!(e, Expr::Field(c, f) if *c == context && fid(f).is_some_and(|f| first.contains(&f)));
-        let value = |e: &Expr| !format!("{:?}", e).contains("Field(");
+        // (a subquery that is worked out once is a value; one that reads a
+        // UNION is worked out for each row, and no index is read by it)
+        let value = |e: &Expr| match e {
+            Expr::Via(r, a, b) => fixed_via(r, a, b).is_some() && !reads_union(r),
+            e => !format!("{:?}", e).contains("Field("),
+        };
+        fn each_row(e: &Expr) -> bool {
+            matches!(e, Expr::Via(r, a, b) if fixed_via(r, a, b).is_some() && reads_union(r))
+        }
         fn leaf(b: &Bool, keyed: &dyn Fn(&Expr) -> bool, value: &dyn Fn(&Expr) -> bool) -> Option<bool> {
             Some(match b {
                 Bool::Cmp(op, x, y) if matches!(*op, blr::EQL | blr::GTR | blr::GEQ | blr::LSS | blr::LEQ) => {
                     if keyed(x) && value(y) || keyed(y) && value(x) {
                         true
-                    } else if matches!((x, y), (Expr::Field(..), v) | (v, Expr::Field(..)) if value(v)) {
+                    } else if matches!((x, y), (Expr::Field(..), v) | (v, Expr::Field(..)) if value(v) || each_row(v)) {
                         false
                     } else {
                         return None;
@@ -12214,7 +12247,30 @@ impl<'a> Exec<'a> {
                 reading.others.extend(b.into_iter().map(|f| (n, f)));
             }
         }
+        for (key, (then, v)) in &self.fixed_values {
+            let vars = self.fixed.get(key).cloned().flatten();
+            if vars.is_some_and(|vars| vars.iter().zip(then).all(|(n, v)| self.variables.get(*n as usize) == Some(v))) {
+                reading.values.insert(*key, (then.clone(), v.clone()));
+            }
+        }
         Ok(Some(reading))
+    }
+
+    /// A loop's condition over a row it comes to, its subqueries' values the
+    /// loop's own ([Reading::values]).
+    fn judge(&mut self, open: usize, binding: &[StreamFrame], b: &Bool) -> Result<bool, String> {
+        let Some(own) = self.readings.get_mut(open).and_then(|r| r.as_mut()).map(|r| std::mem::take(&mut r.values)) else {
+            return Err("a loop that is not open".into());
+        };
+        let kept = std::mem::replace(&mut self.fixed_values, own);
+        let was = std::mem::replace(&mut self.of_loop, true);
+        let held = self.with_binding(binding, |ex| ex.bool_eval(b));
+        self.of_loop = was;
+        let own = std::mem::replace(&mut self.fixed_values, kept);
+        if let Some(Some(r)) = self.readings.get_mut(open) {
+            r.values = own;
+        }
+        Ok(held? == Some(true))
     }
 
     /// The next row of the loop opened at `open` ([Reading]).
@@ -12259,7 +12315,7 @@ impl<'a> Exec<'a> {
             };
             let binding = vec![frame];
             let Some(b) = rse.boolean.as_ref().filter(|_| judged) else { return Ok(Some(binding)) };
-            if self.with_binding(&binding, |ex| ex.bool_eval(b))? != Some(true) {
+            if !self.judge(open, &binding, b)? {
                 continue;
             }
             if known {
@@ -12964,7 +13020,7 @@ impl<'a> Exec<'a> {
         };
         let now: Option<Vec<Value>> = vars.and_then(|v| v.iter().map(|n| self.variables.get(*n as usize).cloned()).collect());
         if let (Some(now), Some((then, v))) = (&now, self.fixed_values.get(&key)) {
-            if now == then {
+            if now == then || self.of_loop && !reads_union(rse) {
                 return Ok(v.clone());
             }
         }
