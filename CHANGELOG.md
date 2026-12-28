@@ -90,7 +90,8 @@ v0.5.76 (2026-12-27) a database's own collations,
 v0.5.77 (2026-12-27) more of a WHERE by index, faster index inserts,
 v0.5.78 (2026-12-27) stored functions and conditions anywhere in a routine, faster DDL,
 v0.5.79 (2026-12-27) restores over the network keep everything, and are faster,
-v0.5.80 (2026-12-27) quoted names kept, triggers in the engine's order, faster index lookups. The full per-increment record is the git
+v0.5.80 (2026-12-27) quoted names kept, triggers in the engine's order, faster index lookups,
+v0.5.81 (2026-12-28) joins under a WHERE as fast as the engine's, FIRST that stops, RDB$DB_KEY. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -198,6 +199,15 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.81 — 2026-12-28
+
+A join under a selective WHERE takes the engine's time: milliseconds, where it
+took up to a minute. FIRST stops the reading, `RDB$DB_KEY` works, `ALTER TABLE
+ADD` takes checks and constraints. The full sweep: 677 gates, 31,668 checks the same as the engine. Four
+gates (`fkaction`, `psqlgram`, `window`, `errvec`) lost their connection in that run when the
+reference server aborted and restarted; run again alone, all four pass.
+The upstream suite: 1382 of 2892.
 
 ## 2026-12-28 — joins under a WHERE, FIRST that stops, `RDB$DB_KEY`, checks added later (`ods`, `dsql`, `exe`, `opt`, `wire`)
 
