@@ -295,7 +295,7 @@ echo "--- 8 DECLINED bound values: the engine compares what the move would chang
 proute "8 a fractional bound against an INTEGER slot - no row equals 2.4, the move made it 2" declined "SELECT ID FROM T WHERE ID = ? ORDER BY ID" '["2.4"]'
 proute "8 ...COALESCE of 1.25 described INTEGER - the executor kept the double and encoded 0" declined "SELECT COALESCE(?, 0) FROM T WHERE ID = 1" '[1.25]'
 proute "8 a TIMESTAMP message into a TIME slot - the engine promotes the TIME to TODAY" declined "SELECT ID FROM T WHERE IIF(TM = ?, 1, 0) = 1 ORDER BY ID" '["2024-01-10 10:00:00"]'
-proute "8 a negated parameter - the executor's negate cannot know the overflow" declined "SELECT ID FROM T WHERE -CAST(? AS INTEGER) = -2" '[2]'
+proute "8 a negated parameter" served "SELECT ID FROM T WHERE -CAST(? AS INTEGER) = -2" '[2]'
 proute "8 control: a whole number bound - NAVIGATED" declined "SELECT ID FROM T WHERE ID = ? ORDER BY ID" '[2]'
 else echo "SKIP 7 node-firebird not resolvable"; fi
 
@@ -403,7 +403,7 @@ route "9 ...an IN list over a system NAME column (each literal cast to CHAR(63) 
 route "9 ...NOT IN beside a numeric key" served "SELECT COUNT(*) FROM RDB\$RELATIONS WHERE RDB\$RELATION_ID < 12 AND RDB\$RELATION_NAME NOT IN ('RDB\$DATABASE')"
 route "9 a VIRTUAL relation declines (its rows are computed)" declined "SELECT MON\$PAGE_SIZE FROM MON\$DATABASE"
 route "9 ...and a MON\$ column beside a numeric expression" declined "SELECT MON\$SQL_DIALECT + 0 FROM MON\$DATABASE"
-route "4 a view joined to a table (the BLR's relation list names only the base: COUNT 0)" declined "SELECT COUNT(*) FROM VT JOIN U ON U.T_ID = VT.ID"
+route "4 a view joined to a table, expanded" served "SELECT COUNT(*) FROM VT JOIN U ON U.T_ID = VT.ID"
 route "4 a text literal against an INTEGER over an EMPTY indexed table (the engine raises at compile)" declined "SELECT ID FROM E WHERE N = 'x'"
 
 echo "--- 5 the BLR compiler: an ORDER BY ordinal is the item it names"

@@ -99,8 +99,7 @@
 # generically; a DROP VIEW dependency fires at EXECUTE here where the
 # engine defers it to COMMIT (the DROP TABLE convention); a refused
 # CREATE / ALTER draws no INTEG_n number here where the engine's failed
-# statement consumed one; FIRST n / SKIP n / ALL views and a DISTINCT
-# over an aliased literal refuse at prepare; a RECREATE TABLE whose FK
+# statement consumed one; a RECREATE TABLE whose FK
 # names a non-key column refuses generically (the table survives); the
 # engine leaves a renamed RDB$TEMP_DEPEND_* row after DROP INDEX of an
 # expression index, this server deletes the row; CREATE OR ALTER VIEW
@@ -531,10 +530,10 @@ pin "10 FIRST 1 over a literal" "CREATE VIEW VD5 AS SELECT FIRST 1 1 FROM T1;" "
 pin "10 a column list over DISTINCT" "CREATE VIEW VD6 (A) AS SELECT DISTINCT ID FROM T1; COMMIT; $VF'VD6';" "RDB\$FIELD_NAME|A"
 pin "10 ...of the wrong length" "CREATE VIEW VD6B (A, B) AS SELECT DISTINCT ID FROM T1;" "Statement failed, SQLSTATE = 07002|unsuccessful metadata update|-CREATE VIEW \"PUBLIC\".\"VD6B\" failed|-SQL error code = -607|-Invalid command|-number of columns does not match select list"
 pin "10 the DISTINCT view answers" "INSERT INTO T1 (ID, S) VALUES (1, 'a'); INSERT INTO T1 (ID, S) VALUES (1, 'a'); SELECT * FROM VD1; ROLLBACK;" "ID S|1 a"
-refused "10 RECORDED FIRST n refuses at prepare here" "CREATE VIEW VD7 AS SELECT FIRST 1 ID FROM T1 ORDER BY ID; COMMIT; $VF'VD7';" "RDB\$FIELD_NAME|ID"
-refused "10 RECORDED SKIP n" "CREATE VIEW VD8 AS SELECT SKIP 1 ID FROM T1 ORDER BY ID; COMMIT; $VF'VD8';" "RDB\$FIELD_NAME|ID"
-refused "10 RECORDED SELECT ALL" "CREATE VIEW VD9 AS SELECT ALL ID FROM T1; COMMIT; $VF'VD9';" "RDB\$FIELD_NAME|ID"
-refused "10 RECORDED DISTINCT over an aliased literal" "CREATE VIEW VD10 AS SELECT DISTINCT 1 AS C FROM T1; COMMIT; $VF'VD10';" "RDB\$FIELD_NAME|C"
+pin "10 FIRST n in a view" "CREATE VIEW VD7 AS SELECT FIRST 1 ID FROM T1 ORDER BY ID; COMMIT; $VF'VD7';" "RDB\$FIELD_NAME|ID"
+pin "10 SKIP n in a view" "CREATE VIEW VD8 AS SELECT SKIP 1 ID FROM T1 ORDER BY ID; COMMIT; $VF'VD8';" "RDB\$FIELD_NAME|ID"
+pin "10 SELECT ALL in a view" "CREATE VIEW VD9 AS SELECT ALL ID FROM T1; COMMIT; $VF'VD9';" "RDB\$FIELD_NAME|ID"
+pin "10 DISTINCT over an aliased literal in a view" "CREATE VIEW VD10 AS SELECT DISTINCT 1 AS C FROM T1; COMMIT; $VF'VD10';" "RDB\$FIELD_NAME|C"
 
 echo "--- 11. AN EXPRESSION INDEX GOES WITH ITS TABLE (DEPENDENT TYPE 6)"
 pin "11 the engine's rows (a control)" "SELECT RDB\$DEPENDENT_NAME, RDB\$DEPENDENT_TYPE FROM RDB\$DEPENDENCIES WHERE RDB\$DEPENDED_ON_NAME IN ('XT', 'XT2') ORDER BY 1;" "RDB\$DEPENDENT_NAME RDB\$DEPENDENT_TYPE|IX_XT 6|IX_XT2 6"
