@@ -92,7 +92,8 @@ v0.5.78 (2026-12-27) stored functions and conditions anywhere in a routine, fast
 v0.5.79 (2026-12-27) restores over the network keep everything, and are faster,
 v0.5.80 (2026-12-27) quoted names kept, triggers in the engine's order, faster index lookups,
 v0.5.81 (2026-12-28) joins under a WHERE as fast as the engine's, FIRST that stops, RDB$DB_KEY,
-v0.5.82 (2026-12-28) procedures and blocks that write by key, EXCEPTION compiled, loops that see what they change as the engine's do. The full per-increment record is the git
+v0.5.82 (2026-12-28) procedures and blocks that write by key, EXCEPTION compiled, loops that see what they change as the engine's do,
+v0.5.83 (2026-12-28) every EXECUTE BLOCK compiled, MIN, MAX and FIRST from one end of an index, subqueries in loops as the engine's. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -200,6 +201,13 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.83 — 2026-12-28
+
+Every EXECUTE BLOCK runs compiled, also over views. MIN, MAX and FIRST read one
+end of an index. A subquery gives the engine's value inside a loop, and an error
+after a SUSPEND leaves the work done before it. The full sweep: 685 gates, 31,736 checks the same as the engine.
+The upstream suite: 1390 of 2892.
 
 ## 2026-12-28 — one end of an index, subqueries in loops (`exe`, `wire`, `dsql`)
 

@@ -143,6 +143,7 @@ tests.bugs.core_1554_test::test_1
 tests.bugs.core_1555_test::test_1
 tests.bugs.core_1559_test::test_1
 tests.bugs.core_1560_test::test_1
+tests.bugs.core_1572_test::test_1
 tests.bugs.core_1582_test::test_1
 tests.bugs.core_1592_test::test_1
 tests.bugs.core_1606_test::test_1
@@ -287,6 +288,7 @@ tests.bugs.core_2981_test::test_1
 tests.bugs.core_2988_test::test_2
 tests.bugs.core_3003_test::test_1
 tests.bugs.core_3024_test::test_1
+tests.bugs.core_3029_test::test_1
 tests.bugs.core_3038_test::test_1
 tests.bugs.core_3055_test::test_1
 tests.bugs.core_3090_test::test_1
@@ -543,6 +545,7 @@ tests.bugs.core_5304_test::test_1
 tests.bugs.core_5309_test::test_1
 tests.bugs.core_5322_test::test_1
 tests.bugs.core_5330_test::test_1
+tests.bugs.core_5337_test::test_1
 tests.bugs.core_5351_test::test_1
 tests.bugs.core_5364_test::test_1
 tests.bugs.core_5367_test::test_1
@@ -767,6 +770,7 @@ tests.bugs.gh_7899_test::test_1
 tests.bugs.gh_7903_test::test_1
 tests.bugs.gh_7908_test::test_1
 tests.bugs.gh_7916_test::test_1
+tests.bugs.gh_7931_test::test_1
 tests.bugs.gh_7937_test::test_1
 tests.bugs.gh_7962_test::test_1
 tests.bugs.gh_7976_test::test_1
@@ -954,6 +958,7 @@ tests.functional.dml.join.test_02::test_1
 tests.functional.dml.merge.test_01::test_1
 tests.functional.dml.skip_locked.test_skip_locked_basic::test_1
 tests.functional.dml.update_or_insert.test_01::test_1
+tests.functional.dml.update_or_insert.test_02::test_1
 tests.functional.dml.update_or_insert.test_03::test_1
 tests.functional.domain.alter.test_01::test_1
 tests.functional.domain.alter.test_02::test_1
@@ -1311,6 +1316,7 @@ tests.functional.sqlite.test_dfd66334cf::test_1
 tests.functional.sqlite.test_e12a0ae526::test_1
 tests.functional.sqlite.test_e1e07ef202::test_1
 tests.functional.sqlite.test_ebdbadade5::test_1
+tests.functional.sqlite.test_f09fcd1781::test_1
 tests.functional.sqlite.test_f2369304e4::test_1
 tests.functional.sqlite.test_f617ea3125::test_1
 tests.functional.sqlite.test_f7d890858f::test_1
