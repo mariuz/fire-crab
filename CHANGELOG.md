@@ -221,6 +221,9 @@ The upstream suite: 1271 of 2893.
   after a SUSPEND, erased rows came back and changed ones showed their old values. Every EXECUTE BLOCK with a loop
   runs compiled for it, and so do bodies that write under a join or a subquery over the table written.
 - **A bare `EXCEPTION;`** names both places in the error, and rows sent before a loop's own condition fails arrive.
+- **Index writes in a transaction's own pages**: what finds a table's index root and pointer pages kept a hold of every
+  page, and each write after a lookup copied the page and its block of the page table. It follows the pages an image
+  wrote instead: 20,000 updates by key 1.0 s from 1.7, a loop of deletes 0.2 from 0.5.
 - Gates: `bodykeys` (200 random procedures against the engine, loops of 20,000 keys), `bigsubq`, `raise`, `loops`
   (800 random loops).
 

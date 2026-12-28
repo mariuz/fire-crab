@@ -107,7 +107,7 @@ both "1 an overflow at one step" "$(blk 'DECLARE B BIGINT = 9223372036854775000;
 both "1 into a narrower target: the target's range" "$(printf 'SET TERM ^;\nEXECUTE BLOCK RETURNS (S SMALLINT) AS DECLARE I INTEGER = 32760; BEGIN WHILE (I < 32770) DO BEGIN S = ABS(I) + 1; SUSPEND; I = I + 3; END END^\nSET TERM ;^')" "SQLSTATE = 22003"
 rec "1 a DECFLOAT target (refused here before this change too)" "$(printf 'SET TERM ^;\nEXECUTE BLOCK RETURNS (D DECFLOAT(34)) AS DECLARE I INTEGER = 1; BEGIN D = POWER(I + 1, 0.5); SUSPEND; D = MOD(I, 3) / 3.0; SUSPEND; END^\nSET TERM ;^')" "D|1.4142135623730951|0.3|" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error|"
 rec "1 a variable of another kind keeps the literal route" "$(printf 'SET TERM ^;\nEXECUTE BLOCK RETURNS (V VARCHAR(20)) AS DECLARE N NUMERIC(9,2) = 2.5; DECLARE I INTEGER = 3; BEGIN V = MOD(I, 2) || \x27/\x27 || ROUND(N * I, 0); SUSPEND; END^\nSET TERM ;^')" "V|1/8|" "V|1/8.00|"
-rec "1 a subquery beside a variable (refused here before this change too)" "$(blk 'DECLARE I INTEGER = 1; BEGIN WHILE (I < 3) DO BEGIN R = ABS(I) + (SELECT V FROM T WHERE ID = :I); SUSPEND; I = I + 1; END END')" "R|11|22|" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error|"
+both "1 a subquery beside a variable" "$(blk 'DECLARE I INTEGER = 1; BEGIN WHILE (I < 3) DO BEGIN R = ABS(I) + (SELECT V FROM T WHERE ID = :I); SUSPEND; I = I + 1; END END')" "R|11|22|"
 both "1 a procedure called twice keeps no value of the first call" "$(printf 'SET TERM ^;\nCREATE PROCEDURE P (I INTEGER) RETURNS (R BIGINT) AS BEGIN R = MOD(I, 5) * 10 + ABS(I); SUSPEND; END^\nSET TERM ;^\nSELECT R FROM P(7);\nSELECT R FROM P(-13);\nROLLBACK;')"
 
 echo "--- 2 a client statement: a built-in function over CAST(? AS <type>)"

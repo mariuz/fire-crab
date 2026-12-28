@@ -178,6 +178,8 @@ pub struct Image {
     /// A clone keeps it (same pages), every write takes a new one - so
     /// "the image I answered about" is one comparison ([memo]).
     stamp: u64,
+    /// the pages it wrote last, for [memo]
+    trail: memo::Trail,
     /// THE TRANSACTION A DDL STATEMENT WRITES UNDER. While set, every
     /// catalog row and back version the `ddl` module writes carries this
     /// id instead of a freshly minted committed one (`dml::
@@ -400,6 +402,7 @@ impl Image {
             private_writes: false,
             page_size,
             stamp: memo::next_stamp(),
+            trail: memo::Trail::default(),
             ddl_tx: None,
             ddl_residue: Vec::new(),
             ddl_deferred: Vec::new(),
@@ -460,7 +463,7 @@ impl Image {
 
     /// A zeroed page of the attachment's own, by number.
     pub fn push_private(&mut self) -> u32 {
-        self.stamp = memo::next_stamp();
+        self.changed();
         self.private.push(std::sync::Arc::from(vec![0u8; self.page_size]));
         PRIVATE_PAGE + (self.private.len() - 1) as u32
     }
@@ -479,7 +482,7 @@ impl Image {
     pub fn take_private(&mut self) -> Vec<std::sync::Arc<[u8]>> {
         self.private_writes = false;
         if !self.private.is_empty() {
-            self.stamp = memo::next_stamp();
+            self.changed();
         }
         std::mem::take(&mut self.private)
     }
@@ -488,7 +491,7 @@ impl Image {
     pub fn with_private(&self, private: &[std::sync::Arc<[u8]>]) -> Image {
         let mut i = self.clone();
         i.private = private.to_vec();
-        i.stamp = memo::next_stamp();
+        i.changed();
         i
     }
 
@@ -511,6 +514,16 @@ impl Image {
         memo::root_of(self, rel).filter(|n| self.page(*n).is_some()).map(|n| n as usize)
     }
 
+    /// Other bytes from here on, and not only of a page or two.
+    fn changed(&mut self) {
+        self.stamp = memo::next_stamp();
+        self.trail.cut(self.stamp);
+    }
+
+    pub(crate) fn trail(&self) -> &memo::Trail {
+        &self.trail
+    }
+
     #[inline]
     pub(crate) fn stamp(&self) -> u64 {
         self.stamp
@@ -527,6 +540,7 @@ impl Image {
     #[inline]
     pub fn page_mut(&mut self, page: u32) -> Option<&mut [u8]> {
         self.stamp = memo::next_stamp();
+        self.trail.wrote(self.stamp, page);
         let arc = match page.checked_sub(PRIVATE_PAGE) {
             None => self.pages.get_mut(page as usize)?,
             Some(n) => self.private.get_mut(n as usize)?,
@@ -554,11 +568,16 @@ impl Image {
     /// whole pages - what `file.resize(bytes, 0)` did for a file that only
     /// ever grows by whole pages.
     pub fn grow(&mut self, bytes: usize) {
-        self.stamp = memo::next_stamp();
         if self.page_size == 0 {
-            return;
+            return self.changed();
         }
         let want = bytes.div_ceil(self.page_size);
+        if self.pages.len() + 1 == want {
+            self.stamp = memo::next_stamp();
+            self.trail.wrote(self.stamp, self.pages.len() as u32);
+        } else {
+            self.changed();
+        }
         while self.pages.len() < want {
             self.pages
                 .push(std::sync::Arc::from(vec![0u8; self.page_size]));

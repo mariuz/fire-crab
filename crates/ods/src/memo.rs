@@ -150,11 +150,17 @@ pub(crate) fn next_stamp() -> u64 {
 /// and brought up to an image by comparing page identities with the image
 /// it was last brought up to: only a page that is a different `Arc` has
 /// its type byte read again. Same stamp, nothing to do at all.
+#[derive(Clone, Default)]
 struct KindIndex {
     stamp: u64,
     page_size: usize,
     held: Option<PageTable>,
     held_private: Option<PageTable>,
+    /// the pages read again since, by the images' own [Trail]s: `held` is
+    /// behind in these. (Taking the image anew each time shares every page
+    /// with the writer, who then copies the page, and its block of the
+    /// table, for every write after a lookup: a third of an index insert.)
+    since: std::collections::HashSet<u32>,
     /// page numbers, ascending - the order the whole-file scan gave
     sets: [Vec<u32>; NKINDS],
     /// changes whenever a set's membership does; never reused
@@ -188,9 +194,9 @@ const KIND_BYTE: [u8; NKINDS] = [
 ];
 
 thread_local! {
-    static KINDS: RefCell<KindIndex> = const { RefCell::new(KindIndex {
-        stamp: 0, page_size: 0, held: None, held_private: None, sets: [Vec::new(), Vec::new(), Vec::new()], gens: [0, 0, 0], owners: [None, None, None],
-    }) };
+    /// one for each of the images asked about in turn (a statement reads the
+    /// file, and its own copy of it), the last asked first
+    static KINDS: RefCell<Vec<KindIndex>> = const { RefCell::new(Vec::new()) };
 }
 
 fn kind_of(page: &[u8], page_size: usize) -> Option<usize> {
@@ -201,8 +207,71 @@ fn kind_of(page: &[u8], page_size: usize) -> Option<usize> {
     KIND_BYTE.iter().position(|b| page.first() == Some(b))
 }
 
+/// WHICH PAGES AN IMAGE WROTE LAST, each with the stamp it took by that: what
+/// was known of it at one of these stamps is known again by a look at the
+/// pages after it.
+#[derive(Clone, Default)]
+pub(crate) struct Trail {
+    from: u64,
+    log: Vec<(u64, u32)>,
+}
+
+impl Trail {
+    const KEPT: usize = 128;
+
+    #[inline]
+    pub(crate) fn wrote(&mut self, stamp: u64, page: u32) {
+        if self.log.len() == Self::KEPT {
+            self.from = self.log[Self::KEPT / 2 - 1].0;
+            self.log.drain(..Self::KEPT / 2);
+        }
+        self.log.push((stamp, page));
+    }
+
+    /// Changed in a way that names no pages.
+    pub(crate) fn cut(&mut self, stamp: u64) {
+        self.from = stamp;
+        self.log.clear();
+    }
+
+    /// The pages written since the image had `stamp`; None if that is too long
+    /// ago, or was never so.
+    fn since(&self, stamp: u64) -> Option<&[(u64, u32)]> {
+        match self.log.iter().rposition(|(s, _)| *s == stamp) {
+            Some(i) => Some(&self.log[i + 1..]),
+            None => (self.from == stamp).then_some(&self.log[..]),
+        }
+    }
+}
+
+/// The page `no` is not what it was: which kind is it of now?
+fn sort_page(no: u32, page: Option<&Arc<[u8]>>, ps: usize, sets: &mut [Vec<u32>; NKINDS], changed: &mut [bool; NKINDS], owners: &mut Owners) {
+    // (a page the image no longer has is of no kind)
+    let kind = page.and_then(|p| kind_of(p, ps));
+    if let (Some(k), Some(p)) = (kind, page) {
+        // (a page written to is mostly still the same one's)
+        if owners[k].as_ref().is_some_and(|of| of.get(&owner_key(k, p)) != Some(&no)) {
+            owners[k] = None;
+        }
+    }
+    for k in 0..NKINDS {
+        match (kind == Some(k), sets[k].binary_search(&no)) {
+            (true, Err(pos)) => {
+                sets[k].insert(pos, no);
+                changed[k] = true;
+            }
+            (false, Ok(pos)) => {
+                sets[k].remove(pos);
+                changed[k] = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Bring one run of pages, numbered from `first`, up to date: what is not
 /// the page last seen under its number has its type byte read.
+#[allow(clippy::too_many_arguments)]
 fn sync_run(
     held: &mut Option<PageTable>,
     now: &PageTable,
@@ -212,6 +281,7 @@ fn sync_run(
     sets: &mut [Vec<u32>; NKINDS],
     changed: &mut [bool; NKINDS],
     owners: &mut Owners,
+    since: &std::collections::HashSet<u32>,
 ) {
     let was = held.take().filter(|_| same_size);
     let none = PageTable::default();
@@ -223,45 +293,55 @@ fn sync_run(
             changed[k] |= sets[k].len() != before;
         }
     }
-    for n in now.differing(was.as_ref().unwrap_or(&none)) {
-        let no = first + n;
-        // (a page the image no longer has is of no kind)
-        let page = now.get(n as usize);
-        let kind = page.and_then(|p| kind_of(p, ps));
-        if let (Some(k), Some(p)) = (kind, page) {
-            // (a page written to is mostly still the same one's)
-            if owners[k].as_ref().is_some_and(|of| of.get(&owner_key(k, p)) != Some(&no)) {
-                owners[k] = None;
-            }
-        }
-        for k in 0..NKINDS {
-            match (kind == Some(k), sets[k].binary_search(&no)) {
-                (true, Err(pos)) => {
-                    sets[k].insert(pos, no);
-                    changed[k] = true;
-                }
-                (false, Ok(pos)) => {
-                    sets[k].remove(pos);
-                    changed[k] = true;
-                }
-                _ => {}
-            }
-        }
+    let behind = since.iter().filter(|p| (**p >= crate::PRIVATE_PAGE) == (first >= crate::PRIVATE_PAGE)).map(|p| p - first);
+    for n in now.differing(was.as_ref().unwrap_or(&none)).into_iter().chain(behind) {
+        sort_page(first + n, now.get(n as usize), ps, sets, changed, owners);
     }
     *held = Some(now.clone());
 }
 
-fn sync_kinds(ix: &mut KindIndex, file: &Image) {
+/// How many images are kept track of.
+const IMAGES: usize = 3;
+
+/// The index brought up to `file`: the one that was of it, or of it a few
+/// writes ago, else a copy of the last asked.
+fn sync_kinds<'a>(all: &'a mut Vec<KindIndex>, file: &Image) -> &'a mut KindIndex {
+    let of = |ix: &KindIndex| ix.stamp == file.stamp() || ix.held.is_some() && file.trail().since(ix.stamp).is_some();
+    match all.iter().position(of) {
+        Some(i) => all[..=i].rotate_right(1),
+        None => {
+            let last = all.first().cloned().unwrap_or_default();
+            all.truncate(IMAGES - 1);
+            all.insert(0, last);
+        }
+    }
+    let ix = &mut all[0];
+    sync_index(ix, file);
+    ix
+}
+
+fn sync_index(ix: &mut KindIndex, file: &Image) {
     if ix.stamp == file.stamp() {
         return;
     }
     let ps = file.page_size();
     let same_size = ix.page_size == ps;
     let mut changed = [false; NKINDS];
-    let KindIndex { held, held_private, sets, owners, .. } = ix;
-    sync_run(held, file.page_table(), 0, same_size, ps, sets, &mut changed, owners);
-    let private: PageTable = file.private_arcs().iter().cloned().collect();
-    sync_run(held_private, &private, crate::PRIVATE_PAGE, same_size, ps, sets, &mut changed, owners);
+    let KindIndex { stamp, held, held_private, since, sets, owners, .. } = ix;
+    match file.trail().since(*stamp).filter(|_| same_size && held.is_some() && since.len() < 1 << 16) {
+        Some(pages) => {
+            for (_, no) in pages {
+                sort_page(*no, file.page_arc(*no), ps, sets, &mut changed, owners);
+                since.insert(*no);
+            }
+        }
+        None => {
+            sync_run(held, file.page_table(), 0, same_size, ps, sets, &mut changed, owners, since);
+            let private: PageTable = file.private_arcs().iter().cloned().collect();
+            sync_run(held_private, &private, crate::PRIVATE_PAGE, same_size, ps, sets, &mut changed, owners, since);
+            since.clear();
+        }
+    }
     for k in 0..NKINDS {
         if changed[k] {
             ix.owners[k] = None;
@@ -274,9 +354,8 @@ fn sync_kinds(ix: &mut KindIndex, file: &Image) {
 
 fn kind_generation(file: &Image, kind: usize) -> u64 {
     KINDS.with(|ix| {
-        let mut ix = ix.borrow_mut();
-        sync_kinds(&mut ix, file);
-        ix.gens[kind]
+        let mut all = ix.borrow_mut();
+        sync_kinds(&mut all, file).gens[kind]
     })
 }
 
@@ -292,9 +371,8 @@ pub(crate) fn pages_of_kind(file: &Image, kind: usize) -> Vec<u32> {
         });
     }
     KINDS.with(|ix| {
-        let mut ix = ix.borrow_mut();
-        sync_kinds(&mut ix, file);
-        ix.sets[kind].clone()
+        let mut all = ix.borrow_mut();
+        sync_kinds(&mut all, file).sets[kind].clone()
     })
 }
 
@@ -320,9 +398,8 @@ fn owned_page(file: &Image, kind: usize, key: u64) -> Option<u32> {
         });
     }
     KINDS.with(|ix| {
-        let mut ix = ix.borrow_mut();
-        sync_kinds(&mut ix, file);
-        let KindIndex { sets, owners, .. } = &mut *ix;
+        let mut all = ix.borrow_mut();
+        let KindIndex { sets, owners, .. } = sync_kinds(&mut all, file);
         // (twice at most: a page that has changed hands since, as a page
         // given back and taken by another relation, is found out here)
         for _ in 0..2 {
@@ -514,6 +591,51 @@ mod tests {
         // and it is what the whole-file scan finds
         let scan: Vec<u32> = img.pages().enumerate().filter(|(_, p)| p[0] == tip).map(|(i, _)| i as u32).collect();
         assert_eq!(pages_of_kind(&img, KIND_TIP), scan);
+    }
+
+    /// Images written, copied and grown at random, asked in turn: always what
+    /// the whole-file scan finds.
+    #[test]
+    fn the_pages_of_a_kind_are_right_for_any_image_in_any_order() {
+        let tip = crate::PageType::TransactionInventory as u8;
+        let mut x = 7u64;
+        let mut rnd = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let mut images = vec![image()];
+        for _ in 0..4000 {
+            let i = rnd(images.len() as u64) as usize;
+            match rnd(20) {
+                0 if images.len() < 6 => images.push(images[i].clone()),
+                1 if images.len() > 2 => {
+                    images.swap_remove(i);
+                    continue;
+                }
+                2 => {
+                    let pages = images[i].num_pages() + rnd(3) as usize;
+                    if pages < 700 {
+                        images[i].grow(16 * pages);
+                    }
+                }
+                3..=5 => {
+                    // more writes than a trail keeps
+                    for _ in 0..rnd(300) {
+                        let n = rnd(images[i].num_pages() as u64) as u32;
+                        images[i].page_mut(n).unwrap()[0] = if rnd(2) == 0 { tip } else { 0 };
+                    }
+                }
+                _ => {
+                    let n = rnd(images[i].num_pages() as u64) as u32;
+                    images[i].page_mut(n).unwrap()[0] = if rnd(2) == 0 { tip } else { 0 };
+                }
+            }
+            if rnd(3) > 0 {
+                let img = &images[i];
+                let scan: Vec<u32> = img.pages().enumerate().filter(|(_, p)| p[0] == tip).map(|(i, _)| i as u32).collect();
+                assert_eq!(pages_of_kind(img, KIND_TIP), scan);
+            }
+        }
     }
 
     #[test]
