@@ -762,7 +762,7 @@ pub fn visible_rows_as(
     strict: bool,
 ) -> Result<Vec<VisibleRow>, u64> {
     let mut out = Vec::new();
-    visible_rows_each(file, page_size, relation, descs, tips, own, snap, strict, &mut |r| out.push(r))?;
+    visible_rows_each(file, page_size, relation, 0..usize::MAX, descs, tips, own, snap, strict, &mut |r| out.push(r))?;
     Ok(out)
 }
 
@@ -773,21 +773,27 @@ pub fn visible_rows_as(
 /// wants the VALUES must not hold every image at once: collected, a
 /// scan of 200,000 such rows was 6 GB (the upstream suite's core_2966,
 /// which the kernel ended the server for).
+///
+/// `pages` is the part of the relation's list of data pages to read; the
+/// answer is whether the list goes on past it.
 #[allow(clippy::too_many_arguments)]
 pub fn visible_rows_each(
     file: &crate::Image,
     page_size: usize,
     relation: u16,
+    pages: std::ops::Range<usize>,
     descs: &[Descriptor],
     tips: &TipChain,
     own: &OwnTx,
     snap: Option<&Snapshot>,
     strict: bool,
     each: &mut dyn FnMut(VisibleRow),
-) -> Result<(), u64> {
+) -> Result<bool, u64> {
     let recs_per_dp = crate::format::max_recs_per_dp(page_size);
 
-    for dp_no in relation_data_pages(file, page_size, relation) {
+    let list = relation_data_pages(file, page_size, relation);
+    let end = pages.end.min(list.len());
+    for &dp_no in list.get(pages.start..end).unwrap_or(&[]) {
         let Some(dp) = crate::page_at(file, page_size, dp_no)
             .and_then(DataPage::decode)
         else {
@@ -822,7 +828,7 @@ pub fn visible_rows_each(
             });
         }
     }
-    Ok(())
+    Ok(end < list.len())
 }
 
 /// Header-vs-TIP invariants a healthy database file satisfies; each

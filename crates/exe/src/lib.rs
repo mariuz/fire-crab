@@ -4409,9 +4409,10 @@ fn visible_rows_now_each(
     file: &fire_crab_ods::Image,
     page_size: usize,
     rel: u16,
+    pages: std::ops::Range<usize>,
     tips: &TipChain,
     each: &mut dyn FnMut(fire_crab_ods::tra::VisibleRow),
-) {
+) -> bool {
     READ_AS.with(|r| {
         let none = fire_crab_ods::tra::OwnTx::none();
         let b = r.borrow();
@@ -4419,7 +4420,7 @@ fn visible_rows_now_each(
             None => (&none, None),
             Some((own, snap)) => (own, snap.as_ref()),
         };
-        let _ = fire_crab_ods::tra::visible_rows_each(file, page_size, rel, &[], tips, own, snap, false, each);
+        fire_crab_ods::tra::visible_rows_each(file, page_size, rel, pages, &[], tips, own, snap, false, each).unwrap_or(false)
     })
 }
 
@@ -4739,10 +4740,136 @@ struct StreamFrame {
     slot_descs: Option<std::sync::Arc<Vec<SlotDesc>>>,
 }
 
+/// The conditions a filter ANDs together.
+fn conjuncts_of<'b>(b: Option<&'b Bool>, out: &mut Vec<&'b Bool>) {
+    match b {
+        Some(Bool::And(x, y)) => {
+            conjuncts_of(Some(x), out);
+            conjuncts_of(Some(y), out);
+        }
+        Some(other) => out.push(other),
+        None => {}
+    }
+}
+
+/// THE CONDITIONS A JOIN'S RELATIONS ANSWER ALONE, each with the context of
+/// its relation: those of the filter above (`over`), and of an ON, that read
+/// one relation - beside values, and the streams of the requests around it
+/// (`outer`). Only where a row that fails cannot show: of the filter above,
+/// the sides an outer join preserves; of an ON, the sides it does not.
+fn push_down(stream: &Stream, over: &[&Bool], outer: &[u8], out: &mut Vec<(u8, Bool)>) {
+    let to = |context: u8, conds: &[&Bool], out: &mut Vec<(u8, Bool)>| {
+        for c in conds {
+            if reads_only(c, context, outer) == Some(true) {
+                out.push((context, (*c).clone()));
+            }
+        }
+    };
+    match stream {
+        Stream::Relation { context, .. } => to(*context, over, out),
+        Stream::Derived(inner) if inner.first.is_none() && inner.skip.is_none() && inner.project.is_empty() => {
+            // (its own filter goes with its own opening)
+            push_down(&inner.stream, over, outer, out)
+        }
+        Stream::Join { streams, kind, on } => {
+            let mut ons = Vec::new();
+            conjuncts_of(on.as_ref(), &mut ons);
+            let both: Vec<&Bool> = over.iter().chain(&ons).copied().collect();
+            for (i, src) in streams.iter().enumerate() {
+                let conds: &[&Bool] = match (kind, i) {
+                    (JoinKind::Inner, _) => &both,
+                    (JoinKind::Left, 0) | (JoinKind::Right, 1) => over,
+                    (JoinKind::Left, 1) | (JoinKind::Right, 0) => &ons,
+                    _ => continue,
+                };
+                match src {
+                    JoinSource::Rel(js) => to(js.context, conds, out),
+                    JoinSource::Nested(inner) => push_down(inner, conds, outer, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Is a condition one that `context` decides, with the contexts `outer` that
+/// are already placed? None where it holds what this does not read: a
+/// subquery, a function, a value that may differ from one reading to the
+/// next.
+fn reads_only(b: &Bool, context: u8, outer: &[u8]) -> Option<bool> {
+    let value = |e: &Expr| -> Option<bool> {
+        let mut cs = Vec::new();
+        plain_contexts(e, &mut cs)?;
+        cs.iter().all(|c| *c == context || outer.contains(c)).then(|| cs.contains(&context))
+    };
+    let some = |es: &[&Expr]| -> Option<bool> {
+        es.iter().try_fold(false, |any, e| Some(value(e)? || any))
+    };
+    match b {
+        Bool::Cmp(_, x, y) | Bool::Like(x, y) | Bool::Starting(x, y) => some(&[x, y]),
+        Bool::Between(v, lo, hi) => some(&[v, lo, hi]),
+        Bool::InList(v, list) => some(&std::iter::once(v).chain(list).collect::<Vec<_>>()),
+        Bool::Missing(v) => value(v),
+        Bool::Not(a) => reads_only(a, context, outer),
+        Bool::And(a, b) | Bool::Or(a, b) => Some(reads_only(a, context, outer)? | reads_only(b, context, outer)?),
+        _ => None,
+    }
+}
+
+/// [expr_contexts] without the functions of the engine, some of which answer
+/// anew each time.
+fn plain_contexts(e: &Expr, out: &mut Vec<u8>) -> Option<()> {
+    match e {
+        Expr::SysFn(..) => None,
+        Expr::Derived(streams, value) => {
+            out.extend(streams);
+            plain_contexts(value, out)
+        }
+        Expr::Arith(_, a, b) => {
+            plain_contexts(a, out)?;
+            plain_contexts(b, out)
+        }
+        Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => plain_contexts(a, out),
+        Expr::Variable(_) => Some(()),
+        _ => expr_contexts(e, out),
+    }
+}
+
+/// The part of a join's driving relation that is read at a time
+/// ([Exec::open_first]).
+struct DrivenPart {
+    context: u8,
+    /// of its list of data pages
+    pages: std::ops::Range<usize>,
+    /// the list goes on past them
+    more: bool,
+    /// another side of the join was read whole
+    scanned: bool,
+}
+
+/// The relation whose rows a stream's rows follow, in its order: itself, or
+/// the first of an INNER or a LEFT join.
+fn driving_relation(stream: &Stream) -> Option<(&String, &u8)> {
+    match stream {
+        Stream::Relation { name, context } => Some((name, context)),
+        Stream::Join { streams, kind: JoinKind::Inner | JoinKind::Left, .. } => match streams.first()? {
+            JoinSource::Rel(js) => Some((&js.name, &js.context)),
+            JoinSource::Nested(inner) => match &**inner {
+                Stream::Join { .. } => driving_relation(inner),
+                _ => None,
+            },
+        },
+        _ => None,
+    }
+}
+
 /// A row of a joined relation, as the binding the join pairs.
-fn relation_frame(js: &JoinStream) -> impl FnMut(RowHit) -> Vec<StreamFrame> {
-    let context = js.context;
-    let relation: std::sync::Arc<str> = std::sync::Arc::from(js.name.as_str());
+fn relation_frame(js: &JoinStream) -> impl Fn(RowHit) -> Vec<StreamFrame> {
+    relation_frame_of(&js.name, js.context)
+}
+
+fn relation_frame_of(name: &str, context: u8) -> impl Fn(RowHit) -> Vec<StreamFrame> {
+    let relation: std::sync::Arc<str> = std::sync::Arc::from(name);
     move |hit| {
         // (room for the row of the next side: [joined] in place)
         let mut binding = Vec::with_capacity(2);
@@ -7115,6 +7242,14 @@ struct Exec<'a> {
     /// what this request has written, by relation id and record number
     /// (None = erased) - every scan of the relation reads through it
     overlay: std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>,
+    /// a join whose driving relation is being read a part at a time
+    part: Option<DrivenPart>,
+    /// what the filters above the open joins ask of one relation alone, by
+    /// its context ([push_down])
+    pushed: Vec<(u8, Bool)>,
+    /// a relation of a join below, by its context, already read by the keys
+    /// of the side that join is joined to ([Exec::open_within_by_keys])
+    opened: Vec<(u8, Vec<Vec<StreamFrame>>)>,
     changes: Vec<Change>,
     affected: Affected,
     /// blr_for loops open around the statement running now
@@ -7497,6 +7632,9 @@ fn bind_and_execute_mode_inner(
         page_size,
         paged: std::collections::BTreeSet::new(),
         overlay: Default::default(),
+        part: None,
+        pushed: Vec::new(),
+        opened: Vec::new(),
         changes: Vec::new(),
         affected: Affected::default(),
         for_depth: 0,
@@ -8623,8 +8761,146 @@ impl<'a> Exec<'a> {
     /// stream frames one "row" of the source stands for - one frame
     /// for a scan, one per joined stream for a join.
     fn open_rse(&mut self, rse: &Rse) -> Result<Vec<Vec<StreamFrame>>, String> {
-        let bindings = self.open_stream(&rse.stream, rse.boolean.as_ref(), &rse.plan_indices)?;
+        if let Some(bindings) = self.open_first(rse)? {
+            return self.finish_rows(rse, bindings);
+        }
+        let bindings = self.open_filtered(rse, rse.boolean.as_ref())?;
         self.finish_rse(rse, bindings)
+    }
+
+    /// The rows of an rse's stream: all that can pass its filter, and of the
+    /// others those no single relation tells - a join reads each of its
+    /// relations under the conditions on it alone.
+    fn open_filtered(&mut self, rse: &Rse, boolean: Option<&Bool>) -> Result<Vec<Vec<StreamFrame>>, String> {
+        let mark = self.pushed.len();
+        if !matches!(rse.stream, Stream::Relation { .. }) {
+            let mut over = Vec::new();
+            conjuncts_of(rse.boolean.as_ref(), &mut over);
+            let outer: Vec<u8> = self.frames.iter().map(|f| f.context).collect();
+            push_down(&rse.stream, &over, &outer, &mut self.pushed);
+        }
+        let bindings = self.open_stream(&rse.stream, boolean, &rse.plan_indices);
+        self.pushed.truncate(mark);
+        bindings
+    }
+
+    /// The condition pushed down to a relation, all of it as one.
+    fn pushed_to(&self, context: u8) -> Option<Bool> {
+        let mine = self.pushed.iter().filter(|(c, _)| *c == context).map(|(_, b)| b.clone());
+        mine.reduce(|a, b| Bool::And(Box::new(a), Box::new(b)))
+    }
+
+    /// A relation's rows without those that fail what was pushed down to it.
+    /// A row whose condition does not evaluate stays: the filter it came from
+    /// decides, if the row gets that far.
+    fn narrowed(&mut self, context: u8, mut rows: Vec<Vec<StreamFrame>>) -> Vec<Vec<StreamFrame>> {
+        let Some(b) = self.pushed_to(context) else { return rows };
+        rows.retain(|r| self.with_binding(r, |ex| ex.bool_eval(&b)).map_or(true, |v| v == Some(true)));
+        rows
+    }
+
+    /// A join source that an index gives by what was pushed down to it.
+    fn open_keyed(&mut self, src: &JoinSource, ranges: bool) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
+        let JoinSource::Rel(js) = src else { return Ok(None) };
+        if let Some(i) = self.opened.iter().position(|(c, _)| *c == js.context) {
+            let (_, rows) = self.opened.swap_remove(i);
+            return Ok(Some(self.narrowed(js.context, rows)));
+        }
+        let Some(b) = self.pushed_to(js.context) else { return Ok(None) };
+        let Ok(Some(rows)) = self.keyed_scan_of(&js.name, js.context, Some(&b), ranges) else { return Ok(None) };
+        let rows = rows.into_iter().map(relation_frame(js)).collect();
+        Ok(Some(self.narrowed(js.context, rows)))
+    }
+
+    /// FIRST over the scan of one relation, with no sort or DISTINCT
+    /// between: the relation is read until enough of its rows pass the
+    /// filter, a few pages at a time and each time twice as many. The rows,
+    /// filtered; None for any other rse.
+    /// ...and over a join, the relation that drives it read so.
+    fn open_first(&mut self, rse: &Rse) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
+        if !(rse.sort.is_empty() && rse.project.is_empty() && rse.plan_indices.is_empty()) || rse.lock || rse.singular {
+            return Ok(None);
+        }
+        // a derived table or a view that only filters: its filter first
+        if let Stream::Derived(inner) = &rse.stream {
+            let plain = inner.sort.is_empty() && inner.project.is_empty() && inner.plan_indices.is_empty();
+            if !plain || inner.first.is_some() || inner.skip.is_some() || inner.lock || inner.singular || rse.first.is_none() {
+                return Ok(None);
+            }
+            let boolean = match (inner.boolean.clone(), rse.boolean.clone()) {
+                (Some(a), Some(b)) => Some(Bool::And(Box::new(a), Box::new(b))),
+                (a, b) => a.or(b),
+            };
+            return self.open_first(&Rse { stream: inner.stream.clone(), boolean, ..rse.clone() });
+        }
+        let Some((name, context)) = driving_relation(&rse.stream) else { return Ok(None) };
+        let Some(asked) = self.rows_asked(rse) else { return Ok(None) };
+        match resolve_relation(self.file, self.page_size, name) {
+            Some(rel) if !self.overlay.contains_key(&rel) && !self.stored.contains(&rel) => {}
+            _ => return Ok(None),
+        }
+        if !matches!(rse.stream, Stream::Relation { .. }) {
+            if self.part.is_some() {
+                return Ok(None);
+            }
+            let mut kept = Vec::new();
+            let mut pages = 0..4usize;
+            while kept.len() < asked {
+                self.part = Some(DrivenPart { context: *context, pages: pages.clone(), more: false, scanned: false });
+                let bindings = self.open_filtered(rse, None);
+                let part = self.part.take();
+                kept.extend(self.filter_rows(rse, bindings?, asked - kept.len())?);
+                match part {
+                    Some(p) if p.more && kept.len() < asked => {
+                        // (another side has no index to be read by: each
+                        // part would scan it again)
+                        if p.scanned {
+                            return Ok(None);
+                        }
+                    }
+                    _ => break,
+                }
+                pages = pages.end..pages.end * 5;
+            }
+            return Ok(Some(kept));
+        }
+        let frame = relation_frame_of(name, *context);
+        if let Some(rows) = self.keyed_scan(name, *context, rse.boolean.as_ref())? {
+            let bindings = rows.into_iter().map(frame).collect();
+            return self.filter_rows(rse, bindings, asked).map(Some);
+        }
+        let wanted = self.wanted(*context, name);
+        let mut kept = Vec::new();
+        let (mut from, mut pages) = (0usize, 4usize);
+        let mut more = true;
+        while more && kept.len() < asked {
+            let part = self.scan_relation_pages(name, wanted.as_deref().map(|v| v.as_slice()), from..from + pages)?;
+            more = part.1;
+            let bindings = part.0.into_iter().map(&frame).collect();
+            kept.extend(self.filter_rows(rse, bindings, asked - kept.len())?);
+            from += pages;
+            pages *= 2;
+        }
+        Ok(Some(kept))
+    }
+
+    /// FilteredStream - over an aggregate this is HAVING - until `asked`
+    /// rows have passed.
+    fn filter_rows(&mut self, rse: &Rse, mut bindings: Vec<Vec<StreamFrame>>, asked: usize) -> Result<Vec<Vec<StreamFrame>>, String> {
+        let Some(b) = &rse.boolean else {
+            bindings.truncate(asked);
+            return Ok(bindings);
+        };
+        let mut kept = Vec::new();
+        for binding in bindings {
+            if kept.len() == asked {
+                break;
+            }
+            if self.with_binding(&binding, |ex| ex.bool_eval(b))? == Some(true) {
+                kept.push(binding);
+            }
+        }
+        Ok(kept)
     }
 
     /// The rows of a STREAM alone - no filter, sort, limit or projection.
@@ -8641,8 +8917,13 @@ impl<'a> Exec<'a> {
     ) -> Result<Vec<Vec<StreamFrame>>, String> {
         let bindings: Vec<Vec<StreamFrame>> = match stream {
             Stream::Relation { name, context } => {
+                let pushed = self.pushed_to(*context);
+                let both = match (boolean, &pushed) {
+                    (Some(a), Some(b)) => Some(Bool::And(Box::new(a.clone()), Box::new(b.clone()))),
+                    _ => None,
+                };
                 let rows = if plan_indices.is_empty() {
-                    match self.keyed_scan(name, *context, boolean)? {
+                    match self.keyed_scan(name, *context, both.as_ref().or(boolean).or(pushed.as_ref()))? {
                         Some(rows) => rows,
                         None => {
                             let w = self.wanted(*context, name);
@@ -8657,19 +8938,8 @@ impl<'a> Exec<'a> {
                     // records MIGHT be)
                     self.scan_relation_bitmap(name, plan_indices)?
                 };
-                let rel_name: std::sync::Arc<str> = std::sync::Arc::from(name.as_str());
-                rows.into_iter()
-                    .map(|hit| {
-                        vec![StreamFrame {
-                            context: *context,
-                            relation: Some(rel_name.clone()),
-                            row: std::sync::Arc::new(hit.row),
-                            recno: Some(hit.recno),
-                            txn: Some(hit.txn),
-                            slot_descs: None,
-                        }]
-                    })
-                    .collect()
+                let rows = rows.into_iter().map(relation_frame_of(name, *context)).collect();
+                self.narrowed(*context, rows)
             }
             Stream::Aggregate(agg) => {
                 let (rows, descs) = self.open_aggregate(agg)?;
@@ -8705,6 +8975,7 @@ impl<'a> Exec<'a> {
                         for src in streams {
                             let side = match ready.pop() {
                                 Some(side) => side,
+                                None if acc.is_empty() => Vec::new(),
                                 None => match self.open_by_keys(src, on.as_ref(), &acc)? {
                                     Some(side) => side,
                                     None => self.open_source(src)?,
@@ -9134,17 +9405,13 @@ impl<'a> Exec<'a> {
 
     /// What an [Rse] does to its stream's rows: filter, DISTINCT, sort,
     /// FIRST/SKIP.
-    fn finish_rse(&mut self, rse: &Rse, mut bindings: Vec<Vec<StreamFrame>>) -> Result<Vec<Vec<StreamFrame>>, String> {
-        // FilteredStream - over an aggregate this is HAVING
-        if let Some(b) = &rse.boolean {
-            let mut kept = Vec::new();
-            for binding in bindings {
-                if self.with_binding(&binding, |ex| ex.bool_eval(b))? == Some(true) {
-                    kept.push(binding);
-                }
-            }
-            bindings = kept;
-        }
+    fn finish_rse(&mut self, rse: &Rse, bindings: Vec<Vec<StreamFrame>>) -> Result<Vec<Vec<StreamFrame>>, String> {
+        let bindings = self.filter_rows(rse, bindings, usize::MAX)?;
+        self.finish_rows(rse, bindings)
+    }
+
+    /// ...what an rse does with the rows that passed its filter.
+    fn finish_rows(&mut self, rse: &Rse, mut bindings: Vec<Vec<StreamFrame>>) -> Result<Vec<Vec<StreamFrame>>, String> {
         // the DISTINCT project: sort-based unique on the projected
         // values, NULL grouping with NULL (set semantics). Of equal keys
         // the engine keeps the LAST row in record order (collkey: PAD
@@ -9903,6 +10170,41 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// A join source opened whole - but where it is an INNER join itself, and
+    /// the ON joins `driver` to one of its relations, that relation by the
+    /// driver's keys, which then drives the join it is in.
+    fn open_within_by_keys(
+        &mut self,
+        src: &JoinSource,
+        on: Option<&Bool>,
+        driver: &[Vec<StreamFrame>],
+    ) -> Result<Vec<Vec<StreamFrame>>, String> {
+        fn leaves<'s>(s: &'s JoinSource, out: &mut Vec<&'s JoinSource>) {
+            match s {
+                JoinSource::Rel(_) => out.push(s),
+                JoinSource::Nested(n) => {
+                    if let Stream::Join { streams, kind: JoinKind::Inner, .. } = &**n {
+                        streams.iter().for_each(|s| leaves(s, out));
+                    }
+                }
+            }
+        }
+        let mut within = Vec::new();
+        if matches!(src, JoinSource::Nested(_)) {
+            leaves(src, &mut within);
+        }
+        let mark = self.opened.len();
+        for leaf in within {
+            if let (JoinSource::Rel(js), Some(rows)) = (leaf, self.open_by_keys(leaf, on, driver)?) {
+                self.opened.push((js.context, rows));
+                break;
+            }
+        }
+        let rows = self.open_source(src);
+        self.opened.truncate(mark);
+        rows
+    }
+
     /// A JOIN SOURCE READ BY THE OTHER SIDE'S KEYS: where an equality of the
     /// ON joins `driver`, already open, to an exact-numeric column of this
     /// relation that has an index, only the rows the driver's values name
@@ -9996,19 +10298,56 @@ impl<'a> Exec<'a> {
         on: Option<&Bool>,
         by_keys: (bool, bool),
     ) -> Result<(Vec<Vec<StreamFrame>>, Vec<Vec<StreamFrame>>), String> {
-        let mut size = |s: &JoinSource| match s {
-            JoinSource::Rel(js) => self.table(&js.name).map_or(0, |t| self.rows_about(t.rel)),
-            JoinSource::Nested(_) => 0,
+        // (a join read a part at a time is driven by its first side)
+        let parted = self.part.as_ref().map(|p| p.context);
+        let drives = |s: &JoinSource| match s {
+            JoinSource::Rel(js) => Some(js.context) == parted,
+            JoinSource::Nested(n) => parted.is_some() && driving_relation(n).map(|(_, c)| *c) == parted,
         };
-        if by_keys.0 && (!by_keys.1 || size(b) < size(a)) {
-            let side_b = self.open_source(b)?;
+        let by_a = drives(a);
+        let by_b = self.open_keyed(b, false)?;
+        let keyed_a = self.open_keyed(a, false)?;
+        let (keyed_a, by_b) = match (keyed_a, by_b) {
+            (Some(a), Some(b)) => return Ok((a, b)),
+            one => one,
+        };
+        let mut size = |s: &JoinSource, keyed: &Option<Vec<Vec<StreamFrame>>>| match (keyed, s) {
+            (Some(rows), _) => rows.len() as u64,
+            // (what a condition on it leaves is not known: say a quarter)
+            (None, JoinSource::Rel(js)) => {
+                let all = self.table(&js.name).map_or(0, |t| self.rows_about(t.rel));
+                if self.pushed.iter().any(|(c, _)| *c == js.context) { all / 4 } else { all }
+            }
+            (None, JoinSource::Nested(n)) => {
+                driving_relation(n).and_then(|(name, _)| self.table(name)).map_or(0, |t| self.rows_about(t.rel))
+            }
+        };
+        let b_first = by_keys.0 && !by_a && (!by_keys.1 || size(b, &by_b) < size(a, &keyed_a));
+        if b_first && keyed_a.is_none() {
+            let side_b = match by_b {
+                Some(rows) => rows,
+                None => self.open_source(b)?,
+            };
+            // (no row to match: the other side is not read)
+            if side_b.is_empty() {
+                return Ok((Vec::new(), side_b));
+            }
             let side_a = match self.open_by_keys(a, on, &side_b)? {
                 Some(rows) => rows,
-                None => self.open_source(a)?,
+                None => self.open_within_by_keys(a, on, &side_b)?,
             };
             return Ok((side_a, side_b));
         }
-        let side_a = self.open_source(a)?;
+        let side_a = match keyed_a {
+            Some(rows) => rows,
+            None => self.open_source(a)?,
+        };
+        if let Some(side_b) = by_b {
+            return Ok((side_a, side_b));
+        }
+        if side_a.is_empty() && by_keys.1 {
+            return Ok((side_a, Vec::new()));
+        }
         let side_b = match by_keys.1 {
             true => self.open_by_keys(b, on, &side_a)?,
             false => None,
@@ -10025,13 +10364,33 @@ impl<'a> Exec<'a> {
     fn open_source(&mut self, src: &JoinSource) -> Result<Vec<Vec<StreamFrame>>, String> {
         match src {
             JoinSource::Rel(js) => Ok({
+                if let Some(rows) = self.open_keyed(src, true)? {
+                    return Ok(rows);
+                }
                 let w = self.wanted(js.context, &js.name);
-                self.scan_relation_wanted(&js.name, w.as_deref().map(|v| v.as_slice()))?
+                let w = w.as_deref().map(|v| v.as_slice());
+                // (a small one costs little to scan again)
+                let big = self.part.is_some() && self.table(&js.name).is_none_or(|t| self.rows_about(t.rel) > 1000);
+                let part = self.part.as_mut().and_then(|p| {
+                    p.scanned |= big && p.context != js.context;
+                    (p.context == js.context).then(|| p.pages.clone())
+                });
+                match part {
+                    Some(pages) => {
+                        let (rows, more) = self.scan_relation_pages(&js.name, w, pages)?;
+                        self.part.iter_mut().for_each(|p| p.more = more);
+                        rows
+                    }
+                    None => self.scan_relation_wanted(&js.name, w)?,
+                }
             }
                 .into_iter()
                 .map(relation_frame(js))
-                .collect()),
+                .collect()).map(|rows| self.narrowed(js.context, rows)),
             JoinSource::Nested(inner) => {
+                if !matches!(**inner, Stream::Join { .. }) {
+                    self.part.iter_mut().for_each(|p| p.scanned = true);
+                }
                 self.open_stream(inner, None, &[])
             }
         }
@@ -10075,7 +10434,7 @@ impl<'a> Exec<'a> {
         // it too
         let newest_defaults = self.newest_defaults(rel);
         let mut rows: Vec<RowHit> = Vec::new();
-        visible_rows_now_each(self.file, self.page_size, rel, &tips, &mut |vr| {
+        visible_rows_now_each(self.file, self.page_size, rel, 0..usize::MAX, &tips, &mut |vr| {
             if bitmap.contains(&vr.recno) {
                 rows.push(RowHit {
                     row: fire_crab_ods::format::present_record(
@@ -10244,6 +10603,17 @@ impl<'a> Exec<'a> {
         context: u8,
         boolean: Option<&Bool>,
     ) -> Result<Option<Vec<RowHit>>, String> {
+        self.keyed_scan_of(name, context, boolean, true)
+    }
+
+    /// ...or, without `ranges`, by an equality only.
+    fn keyed_scan_of(
+        &mut self,
+        name: &str,
+        context: u8,
+        boolean: Option<&Bool>,
+        ranges: bool,
+    ) -> Result<Option<Vec<RowHit>>, String> {
         use fire_crab_ods::btw;
         if (!self.overlay.is_empty() || !self.stored.is_empty())
             && resolve_relation(self.file, self.page_size, name)
@@ -10348,6 +10718,9 @@ impl<'a> Exec<'a> {
                 let w = self.wanted(context, name);
                 return Ok(Some(self.fetch_by_recno(rel, formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?));
             }
+        }
+        if !ranges {
+            return Ok(None);
         }
         // NO EQUALITY: a RANGE over one column - `<`, `<=`, `>`, `>=` (BETWEEN
         // compiles to two of them) - through an ASCENDING plain index, whose
@@ -11034,7 +11407,7 @@ impl<'a> Exec<'a> {
                 return true;
             }
             let mut seen = 0usize;
-            visible_rows_now_each(self.file, self.page_size, rel, &tips, &mut |_| seen += 1);
+            visible_rows_now_each(self.file, self.page_size, rel, 0..usize::MAX, &tips, &mut |_| seen += 1);
             fire_crab_ods::dpm::plain_records(self.file, self.page_size, rel) == Some(seen)
         });
         self.placeable.insert(rel, s);
@@ -11831,6 +12204,13 @@ impl<'a> Exec<'a> {
     }
 
     fn scan_relation_wanted(&mut self, name: &str, wanted: Option<&[bool]>) -> Result<Vec<RowHit>, String> {
+        Ok(self.scan_relation_pages(name, wanted, 0..usize::MAX)?.0)
+    }
+
+    /// ...a part of its data pages, and whether there are more
+    /// ([fire_crab_ods::tra::visible_rows_each]) - a part only of a relation
+    /// this request has not written.
+    fn scan_relation_pages(&mut self, name: &str, wanted: Option<&[bool]>, pages: std::ops::Range<usize>) -> Result<(Vec<RowHit>, bool), String> {
         let rel = resolve_relation(self.file, self.page_size, name)
             .ok_or_else(|| format!("relation {} not found", name))?;
         self.has_pages(rel, name)?;
@@ -11858,7 +12238,7 @@ impl<'a> Exec<'a> {
         // (each row PRESENTED as it is read and its image dropped: the
         // image is the record's full declared length, the values are not)
         let mut rows: Vec<RowHit> = Vec::new();
-        visible_rows_now_each(self.file, self.page_size, rel, &tips, &mut |vr| {
+        let more = visible_rows_now_each(self.file, self.page_size, rel, pages, &tips, &mut |vr| {
             rows.push(RowHit {
                 row: match wanted {
                     Some(w) => fire_crab_ods::format::present_record_wanted(&vr.image, vr.format, &formats, &newest_defaults, w),
@@ -11922,7 +12302,7 @@ impl<'a> Exec<'a> {
                 }
             }
         }
-        Ok(rows)
+        Ok((rows, more))
     }
 
     /// The newest RDB$FORMATS default section of a relation - the values
@@ -12170,7 +12550,7 @@ impl<'a> Exec<'a> {
         self.has_pages(rel, name)?;
         let tips = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
         let mut n: i64 = 0;
-        visible_rows_now_each(self.file, self.page_size, rel, &tips, &mut |_| n += 1);
+        visible_rows_now_each(self.file, self.page_size, rel, 0..usize::MAX, &tips, &mut |_| n += 1);
         let width = agg.map.iter().map(|(s, _)| *s as usize + 1).max().unwrap_or(0);
         let mut row = vec![Value::Null; width];
         let mut descs = vec![SlotDesc { dtype: fire_crab_ods::format::dtype::LONG, len: 4, charset: 0, coll: 0 }; width];

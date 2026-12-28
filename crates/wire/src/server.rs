@@ -19,6 +19,7 @@ use crate::crypto::Rc4;
 use crate::srp::SrpVerifier;
 use fire_crab_exe::cvt_datetime::{civil_of, days_of_civil, string_to_datetime, string_to_datetime_why, CvtFail, ExpectTemporal};
 use fire_crab_ods::data::DataPage;
+use fire_crab_ods::dpm::DataPages;
 use fire_crab_ods::ddl::{Grantee, RefAction};
 
 #[path = "privs.rs"]
@@ -11624,17 +11625,17 @@ impl RowSource {
             // It passes rows through, which is what it does to them.
             RowSource::Sort { input, keys, .. } if keys.is_empty() => input.for_each(db, sink),
             // A QUERY'S ROWS, as it produces them: a COUNT over a derived
-            // table of a join holds none of them. [branch_rows_each] has
-            // no way to stop early, so a sink that says Stop is not asked
-            // again and the rest of the walk is thrown away.
+            // table of a join holds none of them. A sink that says Stop
+            // ends the walk: it fails, and that failure is no error.
             RowSource::PlanRows(plan) => {
                 let mut flow = Flow::Continue;
-                branch_rows_each(plan, db, &[], &mut |row| {
-                    if !matches!(flow, Flow::Stop) {
-                        flow = sink(row)?;
-                    }
-                    Ok(())
-                })?;
+                let walked = branch_rows_each(plan, db, &[], &mut |row| {
+                    flow = sink(row)?;
+                    if matches!(flow, Flow::Stop) { Err(EvalErr::Unsupported) } else { Ok(()) }
+                });
+                if !matches!(flow, Flow::Stop) {
+                    walked?;
+                }
                 Ok(flow)
             }
             // A LEFT or INNER join STREAMS ITS DRIVER. Both read only
@@ -12878,6 +12879,12 @@ enum Plan {
         skip: usize,
         /// rows to keep after the skip; None = all of them
         take: Option<usize>,
+    },
+    /// The row a recursive CTE stands on ([BoundSrc::Walk]): its recursive
+    /// branch is planned once over this, and run again as the walk moves.
+    WalkRow {
+        cols: Vec<ProjCol>,
+        row: WalkCell,
     },
     /// The rows a selectable procedure SUSPENDed, ready to serve.
     ProcRows {
@@ -51385,18 +51392,9 @@ fn dml_targets_at(
     if per_page == 0 {
         return Ok(Vec::new());
     }
-    // sequence -> page number, by LOOKUP: see `records_at_in`
     let db_image = db.bytes();
     let view = ReadView::of(db, &db_image);
-    let pages: std::collections::HashMap<u32, u32> =
-        relation_data_pages(&db_image, db.page_size, rel)
-            .into_iter()
-            .filter_map(|no| {
-                let dp = fire_crab_ods::page_at(&db_image, db.page_size, no)
-                    .and_then(DataPage::decode)?;
-                Some((dp.sequence, no))
-            })
-            .collect();
+    let pages = DataPages::of(rel);
     // collected WITH the record number, because the walk's answer must
     // leave here in record-number order - see the sort below
     let mut out: Vec<(u64, u32, u16, u8, Vec<u8>)> = Vec::new();
@@ -51431,7 +51429,7 @@ fn dml_targets_at(
         }
         let seq = (recno / per_page) as u32;
         let slot = (recno % per_page) as u16;
-        let Some(&dp_no) = pages.get(&seq) else { continue };
+        let Some(dp_no) = pages.page(&db_image, db.page_size, seq) else { continue };
         let Some(dp) = fire_crab_ods::page_at(&db_image, db.page_size, dp_no)
             .and_then(DataPage::decode)
         else {
@@ -73079,11 +73077,16 @@ fn sql_over_from(sql: &str, name: &str) -> String {
 enum BoundSrc {
     Rows(Vec<Vec<Value>>),
     Inner(Plan),
+    /// one row, replaced between the runs of the plan
+    Walk(WalkCell),
 }
 
+type WalkCell = std::rc::Rc<std::cell::RefCell<Vec<Value>>>;
+
 impl BoundSrc {
-    fn into_row_source(self) -> RowSource {
+    fn into_row_source(self, cols: &[ProjCol]) -> RowSource {
         match self {
+            BoundSrc::Walk(_) => RowSource::PlanRows(std::rc::Rc::new(self.into_plan(cols))),
             BoundSrc::Rows(rows) => RowSource::Rows(rows),
             BoundSrc::Inner(plan) => RowSource::PlanRows(std::rc::Rc::new(plan)),
         }
@@ -73092,6 +73095,7 @@ impl BoundSrc {
         match self {
             BoundSrc::Rows(rows) => Plan::ProcRows { cols: cols.to_vec(), rows, then: None },
             BoundSrc::Inner(plan) => plan,
+            BoundSrc::Walk(row) => Plan::WalkRow { cols: cols.to_vec(), row },
         }
     }
 }
@@ -73153,7 +73157,7 @@ fn plan_over_source(
             // WHERE keeps numbering from params.len() as before
             0,
             params,
-            Some((name, cols, &src.into_row_source())),
+            Some((name, cols, &src.into_row_source(cols))),
         );
     }
     // the bound name must BE the FROM - and BARE: a bound name is a CTE,
@@ -73355,7 +73359,7 @@ fn plan_over_source(
         if src_key_coll.iter().any(|tt| fire_crab_ods::coll::icu_strength_of_ttype(*tt).is_some())
             && match &src {
                 BoundSrc::Inner(p) => distinct_tie_unknown(p),
-                BoundSrc::Rows(_) => true,
+                BoundSrc::Rows(_) | BoundSrc::Walk(_) => true,
             }
         {
             return Some(Plan::Refused);
@@ -73366,7 +73370,7 @@ fn plan_over_source(
             return Some(Plan::Refused);
         }
         return Some(Plan::JoinGroup {
-            base: src.into_row_source(),
+            base: src.into_row_source(cols),
             base_width: descs.len(),
             parts: Vec::new(),
             cols: gcols,
@@ -79156,6 +79160,20 @@ fn stream_first_n(
             }
             Ok(Some(out))
         }
+        // A DERIVED TABLE OR A UNION ALL OF PIPELINES, each row as
+        // [branch_rows_each] delivers it: past the limit the sink fails, and
+        // that failure is the end asked for, no error
+        Plan::Derived { windows, order_by, .. } if windows.is_empty() && order_by.is_empty() => {
+            let mut out: Vec<Vec<Value>> = Vec::new();
+            let walked = branch_rows_each(inner, db, args, &mut |row| {
+                out.push(row);
+                if out.len() < stop { Ok(()) } else { Err(EvalErr::Unsupported) }
+            });
+            if out.len() < stop {
+                walked?;
+            }
+            Ok(Some(out))
+        }
         _ => Ok(None),
     }
 }
@@ -79265,6 +79283,9 @@ fn branch_rows_res(
             rows.sort_by(|a, b| order_cmp(a, b, &keys));
         }
         return Ok(rows);
+    }
+    if let Plan::WalkRow { row, .. } = plan {
+        return Ok(vec![row.borrow().clone()]);
     }
     if let Plan::ProcRows { rows, then, .. } = plan {
         // A TRAILING RAISE IS NOT DROPPED by a consumer that reads the
@@ -82790,27 +82811,48 @@ fn plan_query_inner_at_body(
                 // precedes its children), expand that one row, and push
                 // its children in REVERSE so they pop in storage order.
                 //
-                // THE COST IS REAL AND IS THE POINT OF THE TRADE. The
-                // branch is re-planned once per ROW instead of once per
-                // LEVEL, because `plan_over_source` consumes its
-                // `BoundSrc` at three shape-dependent sites and there is
-                // no single node to re-bind. Measured (attach amortised,
-                // repeatable to the millisecond): a ~950-node BUSHY tree
-                // cost 1 ms at ~3 expansions and costs about 140 ms at one
-                // per row, in the same range as the engine's own time for
-                // that shape; a CHAIN is unchanged, since one row per
-                // level was already one expansion per row. A wrong row
-                // order is a wrong answer, which outranks the speed of a
-                // shape this server was only fast at because it was
-                // answering in the wrong order.
-                // (no row to walk from: the branch still has to be a query)
-                if seed_rows.is_empty() {
-                    let none = BoundSrc::Rows(Vec::new());
-                    match plan_over_source(&rec_sql, name, &cols, none, db, &mut Vec::new(), Some(name)) {
-                        None | Some(Plan::Refused) => return Some(Plan::Refused),
-                        Some(e @ Plan::RefusedEval(_)) => return Some(e),
-                        Some(_) => {}
+                // THE RECURSIVE BRANCH IS PLANNED ONCE, over a cell that
+                // holds the row the walk stands on (it was planned again
+                // for every row: 60 us each, where the engine takes 2)
+                let here: WalkCell = Default::default();
+                let mut rec_params: Vec<Option<Descriptor>> = Vec::new();
+                let step = plan_over_source(&rec_sql, name, &cols, BoundSrc::Walk(here.clone()), db, &mut rec_params, Some(name));
+                let step = match step {
+                    Some(e @ Plan::RefusedEval(_)) => return Some(e),
+                    Some(p) if rec_params.is_empty() && !matches!(p, Plan::Refused) => p,
+                    _ => {
+                        return Some({ if trace { eprintln!("[srv] recursive CTE refused: the recursive branch does not plan over the accumulated rows"); } Plan::Refused });
                     }
+                };
+                // THE RECURSIVE MEMBER MUST ANSWER IN THE ANCHOR'S
+                // SHAPE. The CTE column is described from the SEED
+                // and each frontier row is read back under those
+                // descriptors, so a step that answers at a different
+                // scale has its RAW integer read as the anchor's:
+                // `SELECT 1 X ... UNION ALL SELECT X + 0.5 FROM N`
+                // answered 1 then **15** - the raw of 1.5 at scale
+                // -1 read as a scale-0 integer - and 15 then failed
+                // the `X < 3` guard, truncating the result set too.
+                //
+                // The engine's own rule, probed: it keeps the
+                // recursion in FULL PRECISION and only RENDERS at
+                // the anchor's description, so that query answers
+                // 1, 2, 2, 3, 3 - the values 1, 1.5, 2.0, 2.5, 3.0
+                // each rounded at output. Reproducing that needs two
+                // column sets (a reconciled one to recurse on, the
+                // anchor's to announce) which this planner does not
+                // yet carry, so the shape-changing case REFUSES
+                // rather than answering 15. A same-shape recursion -
+                // the ordinary integer generator and every tree walk
+                // - is untouched.
+                // Only the SCALE is checked, not the announced
+                // width: `SELECT X + 1` widens to INT64 where the
+                // anchor is a LONG and the values are identical
+                // either way, so comparing the type too refused the
+                // ordinary integer generator - the shape every
+                // recursive CTE in practice has.
+                if output_cols_of(&step).iter().zip(cols.iter()).any(|(sc, ac)| sc.scale != ac.scale) {
+                    return Some({ if trace { eprintln!("[srv] recursive CTE refused: the recursive member's column shape differs from the anchor's"); } Plan::Refused });
                 }
                 let mut acc: Vec<Vec<Value>> = Vec::with_capacity(seed_rows.len());
                 let mut stack: Vec<(Vec<Value>, usize)> =
@@ -82818,49 +82860,7 @@ fn plan_query_inner_at_body(
                 while let Some((row, depth)) = stack.pop() {
                     // pre-order: the row is answered BEFORE its subtree
                     acc.push(row.clone());
-                    let mut rec_params: Vec<Option<Descriptor>> = Vec::new();
-                    let step = plan_over_source(
-                        &rec_sql,
-                        name,
-                        &cols,
-                        BoundSrc::Rows(vec![row]),
-                        db,
-                        &mut rec_params,
-                        Some(name),
-                    );
-                    let Some(step) = step.filter(|_| rec_params.is_empty()) else {
-                        return Some({ if trace { eprintln!("[srv] recursive CTE refused: the recursive branch does not plan over the accumulated rows"); } Plan::Refused });
-                    };
-                    // THE RECURSIVE MEMBER MUST ANSWER IN THE ANCHOR'S
-                    // SHAPE. The CTE column is described from the SEED
-                    // and each frontier row is read back under those
-                    // descriptors, so a step that answers at a different
-                    // scale has its RAW integer read as the anchor's:
-                    // `SELECT 1 X ... UNION ALL SELECT X + 0.5 FROM N`
-                    // answered 1 then **15** - the raw of 1.5 at scale
-                    // -1 read as a scale-0 integer - and 15 then failed
-                    // the `X < 3` guard, truncating the result set too.
-                    //
-                    // The engine's own rule, probed: it keeps the
-                    // recursion in FULL PRECISION and only RENDERS at
-                    // the anchor's description, so that query answers
-                    // 1, 2, 2, 3, 3 - the values 1, 1.5, 2.0, 2.5, 3.0
-                    // each rounded at output. Reproducing that needs two
-                    // column sets (a reconciled one to recurse on, the
-                    // anchor's to announce) which this planner does not
-                    // yet carry, so the shape-changing case REFUSES
-                    // rather than answering 15. A same-shape recursion -
-                    // the ordinary integer generator and every tree walk
-                    // - is untouched.
-                    // Only the SCALE is checked, not the announced
-                    // width: `SELECT X + 1` widens to INT64 where the
-                    // anchor is a LONG and the values are identical
-                    // either way, so comparing the type too refused the
-                    // ordinary integer generator - the shape every
-                    // recursive CTE in practice has.
-                    if output_cols_of(&step).iter().zip(cols.iter()).any(|(sc, ac)| sc.scale != ac.scale) {
-                        return Some({ if trace { eprintln!("[srv] recursive CTE refused: the recursive member's column shape differs from the anchor's"); } Plan::Refused });
-                    }
+                    here.replace(row);
                     let Some(next) = branch_rows(&step, dbr, &[]) else {
                         return Some({ if trace { eprintln!("[srv] recursive CTE refused: the recursive branch does not materialise"); } Plan::Refused });
                     };
@@ -83351,6 +83351,7 @@ fn plan_query_inner_at_body(
             Plan::Project { .. }
                 | Plan::Union { .. }
                 | Plan::ProcRows { .. }
+                | Plan::WalkRow { .. }
                 | Plan::ProcSelect { .. }
                 | Plan::Join { .. }
                 | Plan::JoinGroup { .. }
@@ -89609,19 +89610,13 @@ fn for_each_2pc(
     sink: &mut dyn FnMut(Vec<Value>) -> Result<Flow, EvalErr>,
 ) -> Result<(Flow, u64), EvalErr> {
     db.reserve_relation_read(rel);
-    // ONCE, not once per row. The map costs a walk of the whole file and
-    // a decode of every data page of the relation; the loop below asks
-    // for ONE record at a time, so building it inside the fetch made an
-    // index retrieval cost O(rows x pages) and, past a few hundred rows,
-    // several times more than ignoring the index altogether. See
-    // [page_sequence_map] for the measurements.
     let per_page = fire_crab_ods::format::max_recs_per_dp(db.page_size);
     if per_page == 0 {
         return Ok((Flow::Continue, 0));
     }
     let image = db.bytes();
     let view = ReadView::of(db, &image);
-    let pages = page_sequence_map(&image, db.page_size, rel);
+    let pages = DataPages::of(rel);
     let defaults = newest_format_defaults(db, rel);
     for_each_2pc_on(
         &image, &view, db.page_size, &pages, per_page, rel, formats, &defaults, access, sink,
@@ -89639,7 +89634,7 @@ fn for_each_2pc_on(
     image: &fire_crab_ods::Image,
     view: &ReadView,
     page_size: usize,
-    pages: &std::collections::HashMap<u32, u32>,
+    pages: &DataPages,
     per_page: u64,
     rel: u16,
     formats: &[(u8, Vec<Descriptor>)],
@@ -89782,50 +89777,12 @@ fn records_for_2pc(
     (out, limbo)
 }
 
-/// The relation's `sequence -> page number` map.
-///
-/// A record number names a page by its SEQUENCE, and the sequence is not
-/// the page's POSITION in the list: a relation's data pages are listed in
-/// pointer-page order, and a freed page leaves a gap, so indexing
-/// positionally reads the wrong page - or, with the sequence check at the
-/// use site, reads nothing and silently DROPS the row. One deleted row
-/// was enough to hide every later key.
-///
-/// Building it walks the whole file (`relation_data_pages`) and decodes
-/// every data page of the relation, so it is built ONCE PER RETRIEVAL and
-/// handed to the per-record fetch. It used to be built inside that fetch,
-/// which `records_for` calls with a ONE-ELEMENT slice per accepted
-/// record: the prologue ran once per row.
-///
-/// MEASURED on a 200,000-row / 26 MB database, the same statement with
-/// the index path against `FC_NO_INDEX=1`:
-///
-///   rows returned |  index  |  scan
-///   ------------- | ------- | ------
-///            99   |  100 ms | 157 ms
-///           499   |  184 ms | 185 ms   <- parity
-///           999   |  283 ms | 149 ms
-///          4999   | 1132 ms | 152 ms   <- 7.4x SLOWER than ignoring it
-///
-/// The engine and `fcopt` both plan every one of those as an index
-/// retrieval, so fire-crab was executing the plan the two agree on and
-/// paying seven times the cost of ignoring it. A slower plan, not a wrong
-/// answer - and the only defect of its kind on the live single-relation
-/// path.
-fn page_sequence_map(
-    bytes: &fire_crab_ods::Image,
-    page_size: usize,
-    rel: u16,
-) -> std::collections::HashMap<u32, u32> {
-    relation_data_pages(bytes, page_size, rel)
-        .into_iter()
-        .filter_map(|no| {
-            let dp = fire_crab_ods::page_at(bytes, page_size, no).and_then(DataPage::decode)?;
-            Some((dp.sequence, no))
-        })
-        .collect()
-}
-
+/// The records of these numbers. A record number names a page by its
+/// SEQUENCE, which is not the page's POSITION in the relation's list (a freed
+/// page leaves a gap): the pointer page's slot says where it is
+/// ([DataPages]). This was a map of every data page, each one decoded, built
+/// for every retrieval: a recursive walk of 1000 single-row lookups in a
+/// 26 MB table took 265 ms with it, 21 without.
 fn records_at_in(
     bytes: &fire_crab_ods::Image,
     page_size: usize,
@@ -89839,7 +89796,7 @@ fn records_at_in(
     if per_page == 0 {
         return Vec::new();
     }
-    let pages = page_sequence_map(bytes, page_size, rel);
+    let pages = DataPages::of(rel);
     records_at_in_with(bytes, page_size, formats, defaults, &pages, per_page, recnos, view)
 }
 
@@ -90268,7 +90225,7 @@ struct PartData {
 /// otherwise rebuild from the live database on every call.
 struct ProbedSide {
     /// the relation's `sequence -> page` map on the frozen image
-    pages: std::collections::HashMap<u32, u32>,
+    pages: DataPages,
     per_page: u64,
     /// the relation's data pages, for the [Band::Scan] whole-side fallback
     data_pages: Vec<u32>,
@@ -90501,7 +90458,7 @@ impl JoinCursor {
                     inner: Vec::new(),
                     key_hash: None,
                     probed: Some(ProbedSide {
-                        pages: page_sequence_map(&image, db.page_size, rel),
+                        pages: DataPages::of(rel),
                         per_page,
                         data_pages: scanned_pages(&image, db.page_size, rel),
                         fallback: None,
@@ -91138,7 +91095,7 @@ fn records_at_in_with(
     page_size: usize,
     formats: &[(u8, Vec<Descriptor>)],
     defaults: &[(usize, Value)],
-    pages: &std::collections::HashMap<u32, u32>,
+    pages: &DataPages,
     per_page: u64,
     recnos: &[u64],
     view: &ReadView,
@@ -91147,7 +91104,7 @@ fn records_at_in_with(
     for &recno in recnos {
         let seq = (recno / per_page) as u32;
         let slot = (recno % per_page) as usize;
-        let Some(&dp_no) = pages.get(&seq) else { continue };
+        let Some(dp_no) = pages.page(bytes, page_size, seq) else { continue };
         let Some(dp) = fire_crab_ods::page_at(bytes, page_size, dp_no).and_then(DataPage::decode) else {
             continue;
         };
@@ -96866,6 +96823,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         | Plan::ProcSelect { cols, .. }
         | Plan::ExecBlockSelect { cols, .. }
         | Plan::ProcRows { cols, .. }
+        | Plan::WalkRow { cols, .. }
         | Plan::Modified { cols, .. }
         | Plan::Derived { cols, .. } => build_describe(cols, params, att),
         Plan::Refused | Plan::RefusedEval(_) => build_describe(&[], params, att),
@@ -96962,6 +96920,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         | Plan::ProcSelect { .. }
         | Plan::ExecBlockSelect { .. }
         | Plan::ProcRows { .. }
+        | Plan::WalkRow { .. }
         | Plan::Modified { .. }
         | Plan::Derived { .. } => 1,
         Plan::Scalar(..)
@@ -97337,6 +97296,7 @@ fn output_cols_of(plan: &Plan) -> Vec<ProjCol> {
         | Plan::ProcSelect { cols, .. }
         | Plan::ExecBlockSelect { cols, .. }
         | Plan::ProcRows { cols, .. }
+        | Plan::WalkRow { cols, .. }
         | Plan::Modified { cols, .. }
         | Plan::Derived { cols, .. }
         | Plan::Group { cols, .. } => cols.clone(),
@@ -102001,6 +101961,8 @@ fn emit_rows_inner(
                 }
             }
         }
+        // (never a statement's own plan: the walk runs it for its rows)
+        Plan::WalkRow { .. } => {}
         Plan::ProcRows { cols, rows, then } => {
             if trace_on() {
                 eprintln!(

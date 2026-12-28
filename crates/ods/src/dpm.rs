@@ -1534,6 +1534,39 @@ pub fn page_of(file: &Image, page_size: usize, rel: u16, recno: u64) -> Option<(
     (dp != 0).then_some((dp, (recno % per_dp) as u16))
 }
 
+/// Where one relation's data pages lie, asked by SEQUENCE (a record number's
+/// high part): the pointer page's slot, as [page_of], with the pointer page
+/// last used kept - so a walk over an image frozen earlier does not ask the
+/// page index again for each record.
+pub struct DataPages {
+    rel: u16,
+    last: std::cell::Cell<Option<(u32, u32)>>,
+}
+
+impl DataPages {
+    pub fn of(rel: u16) -> Self {
+        DataPages { rel, last: Default::default() }
+    }
+
+    pub fn page(&self, file: &Image, page_size: usize, sequence: u32) -> Option<u32> {
+        let capacity = data_pages_per_pp(page_size) as u32;
+        let (nth, slot) = (sequence / capacity, (sequence % capacity) as usize);
+        let pp = match self.last.get() {
+            Some((n, pp)) if n == nth => pp,
+            _ => {
+                let pp = pointer_page_no(file, self.rel, nth)?;
+                self.last.set(Some((nth, pp)));
+                pp
+            }
+        };
+        let p = crate::page_at(file, page_size, pp)?;
+        if slot >= u16_at(p, 24) as usize {
+            return None;
+        }
+        Some(u32_at(p, PPG_PAGE + slot * 4)).filter(|&dp| dp != 0)
+    }
+}
+
 /// The record number of a line of a data page: `dpg_sequence *
 /// max_records + line`.
 pub fn record_number(file: &Image, page_size: usize, page_no: u32, line: u16) -> Option<u64> {
