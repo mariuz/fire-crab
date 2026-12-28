@@ -1407,6 +1407,8 @@ struct SubUnion {
 struct SubQ {
     stream: Stream,
     ctx: u8,
+    /// what the FROM joins to that stream, as a statement's
+    joins: Vec<(u8, Stream, u8, Bool)>,
     wher: Option<Box<Bool>>,
     col: Option<Val>,
     /// an EXPRESSION select item (quantified subqueries only): the
@@ -1470,6 +1472,10 @@ fn stamp_bool(b: &mut Bool, cn: &str) {
 
 fn stamp_subq(sub: &mut SubQ, cn: &str) {
     sub.stream.cur = Some(cn.to_string());
+    for (_, st, _, on) in &mut sub.joins {
+        st.cur = Some(cn.to_string());
+        stamp_bool(on, cn);
+    }
     if let Some(w) = &mut sub.wher {
         stamp_bool(w, cn);
     }
@@ -2023,6 +2029,9 @@ struct Stream {
     /// cursor name paired with the stream's alias or its
     /// schema-qualified name (probed); stamped post-parse
     cur: Option<String>,
+    /// of a subquery that is read: no name of the statement around it, or
+    /// of the subqueries after it, means this stream
+    inner: bool,
 }
 
 impl Stream {
@@ -2214,6 +2223,11 @@ struct P<'a> {
     /// qualified names may bind to - and bare column names refuse
     /// (catalog-free)
     merge_scope: Option<(usize, usize)>,
+    /// the `merge_scope` of a FROM's join, whose subqueries compile
+    join_scope: Option<(usize, usize)>,
+    /// the streams around the subquery that is read, outermost first: what
+    /// its own FROM does not name is looked for there, innermost first
+    around: Vec<(usize, usize)>,
     /// a FUNCTION body: RETURN allowed, SUSPEND refused
     in_func: bool,
     /// a SUBROUTINE body: nested subroutine declarations refuse
@@ -2340,6 +2354,8 @@ impl<'a> P<'a> {
             for_cursors: Vec::new(),
             for_cursor_cols: Vec::new(),
             merge_scope: None,
+            join_scope: None,
+            around: Vec::new(),
             in_func: false,
             in_sub: false,
         sub_name: None,
@@ -2417,7 +2433,10 @@ impl<'a> P<'a> {
         let ctx = if let Some((start, end)) = self.merge_scope {
             match qualifier {
                 None => {
-                    let hits: Vec<usize> = (start..end).filter(|&i| has_col(&self.streams[i])).collect();
+                    let hits: Vec<usize> = (start..end).filter(|&i| !self.streams[i].inner && has_col(&self.streams[i])).collect();
+                    if hits.is_empty() && !self.around.is_empty() {
+                        return self.field_around((start, end), None, name);
+                    }
                     if hits.len() != 1 {
                         if hits.len() == 2 {
                             if let Some(v) = self.using_coalesce(&hits, name) {
@@ -2435,8 +2454,11 @@ impl<'a> P<'a> {
                     // mixed set takes the LAST match (G6/H1), and a
                     // catalog-known table missing the column is -206/42S22
                     let v: Vec<usize> = (start..end)
-                        .filter(|&i| hits_q(&self.streams[i], q))
+                        .filter(|&i| !self.streams[i].inner && hits_q(&self.streams[i], q))
                         .collect();
+                    if v.is_empty() && !self.around.is_empty() {
+                        return self.field_around((start, end), qualifier, name);
+                    }
                     let (mut bare, mut alias) = (0, 0);
                     for &i in &v {
                         let st = &self.streams[i];
@@ -2493,11 +2515,15 @@ impl<'a> P<'a> {
                     // stream answers before any outer match (SL70:
                     // `SRC.AMT` two levels down binds the inner SRC,
                     // not the outer one)
-                    let idx = self
+                    let Some(idx) = self
                         .sub
                         .filter(|&si| hit(&self.streams[si]))
                         .or_else(|| v.last().copied())
-                        .or_else(|| self.host.filter(|&hi| hit(&self.streams[hi])))?;
+                        .or_else(|| self.host.filter(|&hi| hit(&self.streams[hi])))
+                    else {
+                        let si = self.sub?;
+                        return self.field_around((si, si + 1), qualifier, name);
+                    };
                     let st = &self.streams[idx];
                     if st.derived.is_none()
                         && catalog_columns(&st.name)
@@ -2520,6 +2546,9 @@ impl<'a> P<'a> {
                         hits.dedup();
                         hits.retain(|&i| i != si && has_col(&self.streams[i]));
                         match hits[..] {
+                            [] if self.around.iter().any(|&(a, b)| b > a + 1) => {
+                                return self.field_around((si, si + 1), None, name);
+                            }
                             [] => si as u8 + self.base,
                             [i] => i as u8 + self.base,
                             _ => return None,
@@ -2548,6 +2577,45 @@ impl<'a> P<'a> {
         };
         let idx = (ctx - self.base) as usize;
         self.stream_col_val(idx, name)
+    }
+
+    /// A name that the streams `own` of a subquery's FROM do not have, among
+    /// the streams around the subquery: the innermost scope that has it says
+    /// which. A bare name passes only scopes whose columns are all known.
+    fn field_around(&self, own: (usize, usize), qualifier: Option<&str>, name: &str) -> Option<Val> {
+        let known = |i: usize| self.streams[i].derived.is_some() || catalog_columns(&self.streams[i].name).is_some();
+        let mut passed = own;
+        for &(start, end) in self.around.iter().rev() {
+            if qualifier.is_none() && !(passed.0..passed.1).all(|i| self.streams[i].inner || known(i)) {
+                return None;
+            }
+            passed = (start, end);
+            let hits: Vec<usize> = (start..end)
+                .filter(|&i| {
+                    let st = &self.streams[i];
+                    !st.inner
+                        && match (qualifier, &st.derived) {
+                            (Some(q), d) => st.alias.as_deref().map_or(d.is_none() && st.name == q, |a| a == q),
+                            (None, None) => st.table_has(name),
+                            (None, Some(d)) => d.cols.iter().any(|(o, _)| o == name),
+                        }
+                })
+                .collect();
+            match hits[..] {
+                [] => continue,
+                [i] => {
+                    let st = &self.streams[i];
+                    if st.derived.is_none()
+                        && catalog_columns(&st.name).is_some_and(|c| !of_record(name) && !c.iter().any(|n| n == name))
+                    {
+                        return None;
+                    }
+                    return self.stream_col_val(i, name);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// A known stream's column as a value: a plain table names the
@@ -2674,7 +2742,7 @@ impl<'a> P<'a> {
             _ => None,
         };
         Some(Stream { name, alias, derived: None, sub: self.in_sub, cur: None, proc_args, series: None,
-        using: Vec::new(),
+        using: Vec::new(), inner: false,
     })
     }
 
@@ -2753,7 +2821,7 @@ impl<'a> P<'a> {
             cur: None,
             proc_args: Some(args),
             series: Some((column, dtype, scale)),
-            using: Vec::new(),
+            using: Vec::new(), inner: false,
         })
     }
 
@@ -2886,7 +2954,7 @@ impl<'a> P<'a> {
             cur: None,
             proc_args: None,
             series: None,
-            using: Vec::new(),
+            using: Vec::new(), inner: false,
         });
         let si = self.streams.len() - 1;
         let saved = self.sub.replace(si);
@@ -2953,6 +3021,7 @@ impl<'a> P<'a> {
         let saved_scope = self.merge_scope;
         if !joins.is_empty() {
             self.merge_scope = Some((si, self.streams.len()));
+            self.join_scope = self.merge_scope;
         }
         let outer_found = std::mem::take(&mut self.win_found);
         let saved_agg = (std::mem::take(&mut self.agg_map), self.agg_fid_ctx, self.agg_mode);
@@ -3302,7 +3371,7 @@ impl<'a> P<'a> {
             cur: None,
             proc_args: None,
             series: None,
-            using: Vec::new(),
+            using: Vec::new(), inner: false,
         })
     }
 
@@ -3447,15 +3516,25 @@ impl<'a> P<'a> {
         // a window inside a subquery is the subquery's own: never captured
         // into the outer item
         let saved = self.win_cap.take();
+        let scope = self.merge_scope;
+        if scope.is_some() && scope != self.join_scope {
+            return None; // a MERGE's, a cursor's, a recursion's: unprobed
+        }
+        let (first, depth) = (self.streams.len(), self.around.len());
+        self.around.extend(scope.or(self.sub.map(|s| (s, s + 1))));
+        self.merge_scope = None;
         let r = self.subselect_ex_inner(need_col, allow_agg);
+        self.merge_scope = scope;
+        self.around.truncate(depth);
         self.win_cap = saved;
+        if r.is_some() {
+            self.streams[first..].iter_mut().for_each(|s| s.inner = true);
+        }
         r
     }
 
     fn subselect_ex_inner(&mut self, need_col: bool, allow_agg: bool) -> Option<SubQ> {
-        if self.outer.is_none() || self.merge_scope.is_some() {
-            // a subquery inside an ON clause (or any multi-stream
-            // scope) would interleave the stream numbering: unprobed
+        if self.outer.is_none() {
             return None;
         }
         if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
@@ -3676,6 +3755,19 @@ impl<'a> P<'a> {
         // statement's numbering - view and body alike (probed: a
         // body FOR's EXISTS put its stream at ctx 1 over the FOR's 0)
         let ctx = si as u8 + self.base;
+        // what is joined to it, read under the subquery's own scope
+        let host = self.sub.replace(si);
+        let joins = self.join_rest(si);
+        self.sub = host;
+        let joins = joins?;
+        let own = (!joins.is_empty()).then_some((si, self.streams.len()));
+        if own.is_some()
+            && (expr_span.is_some() && !allow_agg
+                || stream.derived.is_some()
+                || joins.iter().any(|(_, st, ..)| st.derived.is_some() || !st.using.is_empty()))
+        {
+            return None; // (unmeasured)
+        }
         // an aggregate claims the slot after its stream, as always
         let agg_slot = if agg_raw.is_some() || agg_expr {
             self.streams.push(Stream {
@@ -3686,7 +3778,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),
+                using: Vec::new(), inner: false,
             });
             (self.streams.len() - 1) as u8 + self.base
         } else {
@@ -3698,7 +3790,7 @@ impl<'a> P<'a> {
         // table by name)
         let saved = self.sub.replace(si);
         let saved_host = self.host;
-        self.host = saved;
+        self.host = saved.filter(|_| self.around.last().is_none_or(|&(a, b)| b == a + 1));
         // the scope restores on failure too: a `?` below once leaked
         // the subquery's `sub` into the enclosing parse, and a
         // select-item retry (which rewinds the cursor and truncates
@@ -3706,6 +3798,10 @@ impl<'a> P<'a> {
         // first bare field against a dead stream index (measured:
         // `... || (SELECT FIRST 1 U FROM TU)` panicked the compiler)
         let mut aggs: Vec<(u8, Option<Val>)> = Vec::new();
+        let saved_join = self.join_scope;
+        if own.is_some() {
+            (self.merge_scope, self.join_scope) = (own, own);
+        }
         let r = (|| {
             let col = match col {
                 None => None,
@@ -3815,6 +3911,7 @@ impl<'a> P<'a> {
         })();
         self.sub = saved;
         self.host = saved_host;
+        (self.merge_scope, self.join_scope) = (None, saved_join);
         let (col, expr, agg, wher, sort) = r?;
         if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
             return None; // joins, comma-FROM etc. in a subquery: unconverted
@@ -3823,6 +3920,7 @@ impl<'a> P<'a> {
         Some(SubQ {
             stream,
             ctx,
+            joins,
             wher,
             col,
             expr,
@@ -3860,7 +3958,7 @@ impl<'a> P<'a> {
             cur: None,
             proc_args: None,
             series: None,
-            using: Vec::new(),
+            using: Vec::new(), inner: false,
         });
         let ctx = (self.streams.len() - 1) as u8 + self.base;
         let mut branches: Vec<(
@@ -3945,7 +4043,7 @@ impl<'a> P<'a> {
             let bctx = si as u8 + self.base;
             let saved = self.sub.replace(si);
             let saved_host = self.host;
-            self.host = saved;
+            self.host = saved.filter(|_| self.around.last().is_none_or(|&(a, b)| b == a + 1));
             let base_item = self.field(col.0.as_deref(), &col.1)?;
             let item = match arith {
                 None => base_item,
@@ -4010,12 +4108,13 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),},
+                using: Vec::new(), inner: false,},
             ctx,
             wher: None,
             col: None,
             expr: None,
             agg: None,
+            joins: Vec::new(),
             union_: Some(SubUnion { branches }),
             more: Vec::new(),
             sort: Vec::new(),
@@ -5200,7 +5299,7 @@ impl<'a> P<'a> {
             cur: None,
             proc_args: None,
             series: None,
-            using: Vec::new(),
+            using: Vec::new(), inner: false,
         });
         let r = self.derived_union_inner(alias, dctx);
         self.streams.truncate(base_len);
@@ -5266,7 +5365,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),};
+                using: Vec::new(), inner: false,};
             self.streams.push(bst.clone());
             let bidx = self.streams.len() - 1;
             let bctx = bidx as u8 + self.base;
@@ -5347,7 +5446,7 @@ impl<'a> P<'a> {
             cur: None,
             proc_args: None,
             series: None,
-            using: Vec::new(),
+            using: Vec::new(), inner: false,
         })
     }
 
@@ -5509,7 +5608,9 @@ impl<'a> P<'a> {
         // a derived table's WINDOWS occupy the contexts after its own, as
         // does each inner JOIN step (the steps number past the relation)
         let n_wins = st.derived.as_ref().map_or(0, |d| {
-            d.wins.len() + d.union.as_ref().map_or(0, |u| u.branches.len()) + d.joins.len()
+            let subs = d.wher.as_ref().map_or(Vec::new(), |w| collect_subqs(|c| c.bool(w)));
+            let subs: usize = subs.into_iter().map(|q| engine_slots_subq(q).map_or(0, |s| s.len())).sum();
+            d.wins.len() + d.union.as_ref().map_or(0, |u| u.branches.len()) + d.joins.len() + subs
         });
         for _ in 0..n_wins {
             self.streams.push(Stream {
@@ -5520,7 +5621,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),
+                using: Vec::new(), inner: false,
             });
         }
         if st.derived.as_ref().is_some_and(|d| d.agg.is_some()) {
@@ -5532,7 +5633,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),
+                using: Vec::new(), inner: false,
             });
         }
     }
@@ -7772,15 +7873,15 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
             out.push(blr::VIA);
             out.push(blr::SINGULAR);
             out.push(blr::RSE);
-            out.push(1);
+            out.push(if sub.agg.is_some() { 1 } else { rse_stream_count(&sub.joins) });
             if let Some((verb, arg, agg_ctx)) = &sub.agg {
                 // the aggregate wrap: inner rse (its WHERE inside),
                 // zero group keys, a one-slot map, the fid result
                 out.push(blr::AGGREGATE);
                 out.push(*agg_ctx);
                 out.push(blr::RSE);
-                out.push(1);
-                emit_stream(out, &sub.stream, sub.ctx);
+                out.push(rse_stream_count(&sub.joins));
+                emit_join_chain(out, &sub.stream, sub.ctx, &sub.joins);
                 if let Some(w) = &sub.wher {
                     out.push(blr::BOOLEAN);
                     emit_bool(out, w);
@@ -7800,7 +7901,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
                 out.push(blr::END);
                 emit_val(out, sub.expr.as_ref().unwrap_or(&Val::Fid(*agg_ctx, 0)));
             } else {
-                emit_stream(out, &sub.stream, sub.ctx);
+                emit_join_chain(out, &sub.stream, sub.ctx, &sub.joins);
                 if let Some(n) = &sub.first {
                     out.push(blr::FIRST);
                     emit_val(out, n);
@@ -8020,8 +8121,8 @@ fn emit_bool_node(out: &mut Vec<u8>, b: &Bool) {
                 blr::UNIQUE
             });
             out.push(blr::RSE);
-            out.push(1);
-            emit_stream(out, &sub.stream, sub.ctx);
+            out.push(rse_stream_count(&sub.joins));
+            emit_join_chain(out, &sub.stream, sub.ctx, &sub.joins);
             if let Some(w) = &sub.wher {
                 out.push(blr::BOOLEAN);
                 emit_bool(out, w);
@@ -8041,7 +8142,7 @@ fn emit_bool_node(out: &mut Vec<u8>, b: &Bool) {
             out.push(blr::RSE);
             out.push(1);
             out.push(blr::RSE);
-            out.push(1);
+            out.push(rse_stream_count(&sub.joins));
             if let Some(u) = &sub.union_ {
                 // the subquery rse's stream is a UNION: it holds the
                 // reserved context, branches carry rse + positional
@@ -8085,7 +8186,7 @@ fn emit_bool_node(out: &mut Vec<u8>, b: &Bool) {
                 out.push(blr::END);
                 return;
             }
-            emit_stream(out, &sub.stream, sub.ctx);
+            emit_join_chain(out, &sub.stream, sub.ctx, &sub.joins);
             if let Some(w) = &sub.wher {
                 out.push(blr::BOOLEAN);
                 emit_bool(out, w);
@@ -8111,31 +8212,36 @@ fn emit_bool_node(out: &mut Vec<u8>, b: &Bool) {
 /// How many streams the rse header counts: a comma list is flat (all of
 /// its streams), a JOIN chain is one nested stream.
 fn rse_stream_count(joins: &[(u8, Stream, u8, Bool)]) -> u8 {
-    if !joins.is_empty() && joins.iter().all(|j| j.0 == JOIN_COMMA) {
-        1 + joins.len() as u8
-    } else {
-        1
-    }
+    1 + joins.iter().filter(|j| j.0 == JOIN_COMMA).count() as u8
 }
 
-/// The FROM streams: a flat comma list, or the left-nested JOIN chain
-/// (n join heads, the first stream, then per join its stream, the type
-/// (absent for INNER) and the ON).
-fn emit_join_chain(out: &mut Vec<u8>, first: &Stream, ctx: u8, joins: &[(u8, Stream, u8, Bool)]) {
-    if !joins.is_empty() && joins.iter().all(|j| j.0 == JOIN_COMMA) {
-        emit_stream(out, first, ctx);
-        for (_, st, jctx, _) in joins {
-            emit_stream(out, st, *jctx);
+/// The FROM streams: the items of the comma list one after another, each a
+/// stream or a left-nested JOIN chain (n join heads, the first stream, then
+/// per join its stream, the type (absent for INNER) and the ON). `FROM A, B
+/// JOIN C ON ..` is `rse 2, A, join 2 {B, C, ON}` (measured 2026-12-28).
+/// `emit` writes one stream.
+fn emit_from_items(
+    out: &mut Vec<u8>,
+    first: &Stream,
+    ctx: u8,
+    joins: &[(u8, Stream, u8, Bool)],
+    mut emit: impl FnMut(&mut Vec<u8>, &Stream, u8),
+) {
+    let heads = |out: &mut Vec<u8>, rest: &[(u8, Stream, u8, Bool)]| {
+        for _ in rest.iter().take_while(|j| j.0 != JOIN_COMMA) {
+            out.push(blr::JOIN);
+            out.push(2);
         }
-        return;
-    }
-    for _ in joins {
-        out.push(blr::JOIN);
-        out.push(2);
-    }
-    emit_stream(out, first, ctx);
-    for (jt, st, jctx, on) in joins {
-        emit_stream(out, st, *jctx);
+    };
+    heads(out, joins);
+    emit(out, first, ctx);
+    for (k, (jt, st, jctx, on)) in joins.iter().enumerate() {
+        if *jt == JOIN_COMMA {
+            heads(out, &joins[k + 1..]);
+            emit(out, st, *jctx);
+            continue;
+        }
+        emit(out, st, *jctx);
         if *jt != 0 {
             out.push(blr::JOIN_TYPE);
             out.push(*jt);
@@ -8144,6 +8250,10 @@ fn emit_join_chain(out: &mut Vec<u8>, first: &Stream, ctx: u8, joins: &[(u8, Str
         emit_bool(out, on);
         out.push(blr::END);
     }
+}
+
+fn emit_join_chain(out: &mut Vec<u8>, first: &Stream, ctx: u8, joins: &[(u8, Stream, u8, Bool)]) {
+    emit_from_items(out, first, ctx, joins, emit_stream);
 }
 
 /// The recursion tower: a wrapper rse whose stream is blr_recurse
@@ -8294,36 +8404,14 @@ fn emit_rec_join_streams(
     joins: &[(u8, Stream, u8, Bool)],
 ) {
     let mut slot = 0usize;
-    let mut emit_slot = |out: &mut Vec<u8>, st: &Stream, c: u8| {
+    emit_from_items(out, first, ctx, joins, |out, st, c| {
         if let Some(j) = rc.cte_slots.iter().position(|&s| s == slot) {
             emit_rec_tower_at(out, rc, rc.towers[j]);
         } else {
             emit_stream(out, st, c);
         }
         slot += 1;
-    };
-    if joins.iter().all(|j| j.0 == JOIN_COMMA) {
-        emit_slot(out, first, ctx);
-        for (_, st, jctx, _) in joins {
-            emit_slot(out, st, *jctx);
-        }
-        return;
-    }
-    for _ in joins {
-        out.push(blr::JOIN);
-        out.push(2);
-    }
-    emit_slot(out, first, ctx);
-    for (jt, st, jctx, on) in joins {
-        emit_slot(out, st, *jctx);
-        if *jt != 0 {
-            out.push(blr::JOIN_TYPE);
-            out.push(*jt);
-        }
-        out.push(blr::BOOLEAN);
-        emit_bool(out, on);
-        out.push(blr::END);
-    }
+    });
 }
 
 /// The window list after a blr_window's source rse: the count, then each
@@ -8517,27 +8605,11 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
             // PD3, PDALX): the nested heads (absent when flat), each
             // stream with the derived alias text, the type (absent for
             // INNER) and the ON per join; the WHERE follows the chain
-            let all_comma = d.joins.iter().all(|j| j.0 == JOIN_COMMA);
-            if !all_comma {
-                for _ in &d.joins {
-                    out.push(blr::JOIN);
-                    out.push(2);
-                }
-            }
-            emit_derived_inner_stream(out, &st.name, d.inner_alias.as_deref(), st.alias.as_deref(), ctx);
-            for (jt, st2, jctx, on) in &d.joins {
-                emit_derived_inner_stream(out, &st2.name, st2.alias.as_deref(), st.alias.as_deref(), *jctx);
-                if all_comma {
-                    continue;
-                }
-                if *jt != 0 {
-                    out.push(blr::JOIN_TYPE);
-                    out.push(*jt);
-                }
-                out.push(blr::BOOLEAN);
-                emit_bool(out, on);
-                out.push(blr::END);
-            }
+            let mut inner_alias = Some(d.inner_alias.as_deref());
+            emit_from_items(out, st, ctx, &d.joins, |out, inner, c| {
+                let alias = inner_alias.take().unwrap_or(inner.alias.as_deref());
+                emit_derived_inner_stream(out, &inner.name, alias, st.alias.as_deref(), c);
+            });
             if let Some(w) = &d.wher {
                 out.push(blr::BOOLEAN);
                 emit_bool(out, w);
@@ -8845,6 +8917,8 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
         for_cursors: Vec::new(),
         for_cursor_cols: Vec::new(),
         merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
         in_func: false,
         in_sub: false,
         sub_name: None,
@@ -8958,6 +9032,8 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         for_cursors: Vec::new(),
         for_cursor_cols: Vec::new(),
         merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
         in_func: false,
         in_sub: false,
         sub_name: None,
@@ -9179,6 +9255,8 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         for_cursors: Vec::new(),
         for_cursor_cols: Vec::new(),
         merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
         in_func: false,
         in_sub: false,
         sub_name: None,
@@ -9522,7 +9600,7 @@ fn compile_union(p: &mut P) -> Option<Vec<u8>> {
         cur: None,
         proc_args: None,
         series: None,
-        using: Vec::new(),
+        using: Vec::new(), inner: false,
     });
     // no outer scope: qualified names resolve only through the
     // current branch's stream, bare names bind to it
@@ -10179,6 +10257,12 @@ fn engine_slots_subq(sub: &SubQ) -> Option<Vec<u8>> {
         return Some(flat);
     }
     let mut slots = vec![sub.ctx];
+    for (_, _, c, on) in &sub.joins {
+        if bool_has_subq(on) {
+            return None; // (unmeasured)
+        }
+        slots.push(*c);
+    }
     for n in nested_engine_subs(sub) {
         slots.extend(engine_slots_subq(n)?);
     }
@@ -10256,6 +10340,9 @@ fn count_subqs_bool_opt(w: &Option<Box<Bool>>) -> usize {
 
 fn count_subqs_subq(sub: &SubQ) -> usize {
     let mut n = 0;
+    for (_, _, _, on) in &sub.joins {
+        n += count_subqs_bool_opt(&Some(Box::new(on.clone())));
+    }
     n += count_subqs_bool_opt(&sub.wher);
     n += count_subqs_val_opt(&sub.col);
     n += count_subqs_val_opt(&sub.expr);
@@ -10382,6 +10469,11 @@ fn reslot_rec_subq(sub: &SubQ, r: &Reslot) -> SubQ {
     let mut s = sub.clone();
     s.ctx = m(s.ctx);
     s.stream = reslot_rec_stream(&s.stream, r);
+    for (_, st, c, on) in &mut s.joins {
+        *st = reslot_rec_stream(st, r);
+        *c = m(*c);
+        *on = reslot_rec_bool(on, r, false);
+    }
     if let Some(w) = &mut s.wher {
         *w = Box::new(reslot_rec_bool(w, r, false));
     }
@@ -10743,6 +10835,40 @@ fn stream_has_subq(st: &Stream) -> bool {
         || st.derived.as_ref().map(|d| derived_has_subq(d)).unwrap_or(false)
 }
 
+/// Whether the one subquery of a derived table is in its WHERE - its streams
+/// are then under the derived table's name, as the others inside are
+/// (measured).
+fn derived_where_subq(st: &mut Stream) -> bool {
+    let Some(alias) = st.alias.clone() else { return false };
+    let Some(d) = st.derived.as_mut().filter(|d| d.agg.is_none() && d.wins.is_empty()) else { return false };
+    let Some(mut w) = d.wher.take() else { return false };
+    let mut c = SubqCollector { entries: &[], slot_ctx: 0, descend_slots: false, seen: Vec::new(), seen_slots: Vec::new(), out: Vec::new() };
+    c.bool(&w);
+    let one = matches!(c.out[..], [q] if q.union_.is_none() && count_subqs_subq(q) == 0);
+    if one {
+        stamp_bool(&mut w, &alias);
+    }
+    if let Some(d) = &mut st.derived {
+        d.wher = Some(w);
+    }
+    let Some(d) = &mut st.derived else { return false };
+    let w = d.wher.take();
+    let alone = one && !stream_has_subq(st);
+    if let Some(d) = &mut st.derived {
+        d.wher = w;
+    }
+    alone
+}
+
+/// Whether each subquery inside this one holds at most one of its own.
+fn nested_singly(sub: &SubQ) -> bool {
+    match nested_engine_subs(sub)[..] {
+        [] => count_subqs_subq(sub) == 0,
+        [n] => sub.union_.is_none() && nested_singly(n) && count_subqs_subq(sub) == 1 + count_subqs_subq(n),
+        _ => false,
+    }
+}
+
 /// Slice 54: the plain-path subquery allocation order. `mains` are
 /// the statement's own contexts in stream order - they stay fixed,
 /// leading and contiguous; `groups` are the clauses' subqueries in
@@ -10769,7 +10895,8 @@ fn plain_slot_map(
 ) -> Option<([u8; 256], u8)> {
     for g in groups {
         for s in g {
-            if count_subqs_subq(s) > 0 {
+            // (one within one is measured; more to a subquery are not)
+            if !nested_singly(s) {
                 return None;
             }
         }
@@ -11040,7 +11167,7 @@ fn within_direct_bool(b: &Bool) -> bool {
 /// field-reading subqueries are group-constant too, but unprobed -
 /// P66F's field-free shape is the measured one)
 fn direct_subq_const(q: &SubQ) -> bool {
-    if q.union_.is_some() {
+    if q.union_.is_some() || !q.joins.is_empty() {
         return false;
     }
     if let Some((_, arg, _)) = &q.agg {
@@ -11318,6 +11445,9 @@ fn map_bool_children(b: &Bool, f: &mut dyn FnMut(&Val) -> Option<Val>) -> Option
 /// Rebuild a subquery's CONDITIONS through `f` (its items live in their
 /// own scope - mirrors [`stamp_subq`]).
 fn map_subq_children(sub: &mut SubQ, f: &mut dyn FnMut(&Val) -> Option<Val>) -> Option<()> {
+    for (_, _, _, on) in &mut sub.joins {
+        *on = map_bool_children(on, f)?;
+    }
     if let Some(w) = &mut sub.wher {
         *w = Box::new(map_bool_children(w, f)?);
     }
@@ -11496,6 +11626,12 @@ fn map_plain_subq(map: &[MapEntry], sub: &SubQ, fid_ctx: u8) -> Option<SubQ> {
             .map(|a| map_plain_subq_val(map, a, fid_ctx))
             .collect();
         *args = rebuilt?;
+    }
+    if s.joins.iter().any(|(_, st, ..)| st.derived.is_some() || st.proc_args.is_some()) {
+        return None;
+    }
+    for (_, _, _, on) in &mut s.joins {
+        *on = map_plain_subq_bool(map, on, fid_ctx)?;
     }
     if let Some(w) = &mut s.wher {
         *w = Box::new(map_plain_subq_bool(map, w, fid_ctx)?);
@@ -12001,7 +12137,7 @@ fn rec_scope_stream(
     Stream {
         name: cte.to_string(),
         alias: Some(alias.unwrap_or_else(|| cte.to_string())),
-        using: Vec::new(),
+        using: Vec::new(), inner: false,
         proc_args: None,
         series: None,
         derived: Some(Box::new(Derived {
@@ -12031,7 +12167,7 @@ fn rec_table_stream(name: &str, alias: Option<String>, in_sub: bool) -> Stream {
     Stream {
         name: name.to_string(),
         alias,
-        using: Vec::new(),
+        using: Vec::new(), inner: false,
         proc_args: None,
         series: None,
         derived: None,
@@ -12263,6 +12399,9 @@ fn map_rec_subq(
             .map(|a| map_rec_subq_val(map, gfields, a, fid_ctx, rec_ctx))
             .collect();
         *args = rebuilt?;
+    }
+    if !s.joins.is_empty() {
+        return None;
     }
     if let Some(w) = &mut s.wher {
         *w = Box::new(map_rec_subq_bool(map, gfields, w, fid_ctx, rec_ctx)?);
@@ -15220,6 +15359,9 @@ impl<'a> P<'a> {
     /// numbering, probed); USING ≡ AND of equalities (U4==U4C). Shared by
     /// statements and derived tables (PDJ..PD3 inside).
     fn join_rest(&mut self, sidx: usize) -> Option<Vec<(u8, Stream, u8, Bool)>> {
+        // where the comma list's present item begins: an ON or a USING sees
+        // the streams of its own item only (measured: -206 for the others)
+        let mut sidx = sidx;
         let mut joins: Vec<(u8, Stream, u8, Bool)> = Vec::new();
         loop {
             let jt = if self.kw("INNER") {
@@ -15247,6 +15389,17 @@ impl<'a> P<'a> {
                     return None;
                 }
                 3
+            } else if matches!(self.t.get(self.i), Some(Tok::Comma)) {
+                // `FROM sales s, customer c`: the engine compiles the list to
+                // ONE rse with all its items and the WHERE as its boolean
+                // (measured), which [JOIN_COMMA] marks for the emitter
+                self.i += 1;
+                let st2 = self.stream_item()?;
+                self.streams.push(st2.clone());
+                sidx = self.streams.len() - 1;
+                self.claim_derived_agg_slot(&st2);
+                joins.push((JOIN_COMMA, st2, sidx as u8 + self.base, Bool::Missing(Val::Null)));
+                continue;
             } else {
                 break;
             };
@@ -15327,28 +15480,15 @@ impl<'a> P<'a> {
                     return None;
                 }
                 let saved_scope = self.merge_scope;
+                let saved_join = self.join_scope;
                 self.merge_scope = Some((sidx, self.streams.len()));
+                self.join_scope = self.merge_scope;
                 let on = self.bool_or()?;
                 self.merge_scope = saved_scope;
+                self.join_scope = saved_join;
                 on
             };
             joins.push((jt, st2, ctx2, on));
-        }
-        // a COMMA-SEPARATED stream list (`FROM sales s, customer c`, the
-        // employee sample's SHIP_ORDER): the engine compiles it to ONE
-        // flat rse with all the streams and the WHERE as its boolean
-        // (measured), which [JOIN_COMMA] marks for the emitter; mixing it
-        // with an explicit JOIN chain is unprobed and refuses
-        while matches!(self.t.get(self.i), Some(Tok::Comma)) {
-            if joins.iter().any(|j| j.0 != JOIN_COMMA) {
-                return None;
-            }
-            self.i += 1;
-            let st2 = self.stream_item()?;
-            self.streams.push(st2.clone());
-            let ctx2 = (self.streams.len() - 1) as u8 + self.base;
-            self.claim_derived_agg_slot(&st2);
-            joins.push((JOIN_COMMA, st2, ctx2, Bool::Missing(Val::Null)));
         }
         Some(joins)
     }
@@ -15438,7 +15578,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),
+                using: Vec::new(), inner: false,
             });
             Some((self.streams.len() - 1) as u8 + self.base)
         } else {
@@ -15474,6 +15614,7 @@ impl<'a> P<'a> {
         if !joins.is_empty() {
             // every FROM stream - a derived aggregate's placeholder slot included
             self.merge_scope = Some((sidx, self.streams.len()));
+            self.join_scope = self.merge_scope;
         }
         // A GROUP BY ahead (depth 0, before INTO / DO / UNION): a WINDOW in
         // this list then sits OVER THE AGGREGATE (measured: blr_window's rse
@@ -16246,7 +16387,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),
+                using: Vec::new(), inner: false,
             });
             let mut gfields: Vec<Val> = Vec::new();
             for k in &group_keys {
@@ -16308,7 +16449,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),
+                using: Vec::new(), inner: false,
             });
             // the map takes each select item's contribution in
             // SELECT-LIST order: a column or expression contributes
@@ -16703,7 +16844,7 @@ impl<'a> P<'a> {
                     cur: None,
                     proc_args: None,
                     series: None,
-                    using: Vec::new(),
+                    using: Vec::new(), inner: false,
                 });
             }
             // the partition keys join each window's map after its items:
@@ -17132,11 +17273,16 @@ impl<'a> P<'a> {
                 }
             }
         } else {
-            if stream_has_subq(&stream) {
-                return None;
+            // a derived table whose WHERE holds a subquery
+            for st in std::iter::once(&mut stream).chain(joins.iter_mut().map(|j| &mut j.1)) {
+                if stream_has_subq(st) && !(cursor.is_none() && derived_where_subq(st)) {
+                    return None;
+                }
             }
-            for (_, st, _, on) in &joins {
-                if stream_has_subq(st) || bool_has_subq(on) {
+            for (_, _, _, on) in &joins {
+                // (an ON's lone subquery stands where it was read, among
+                // the FROM's contexts)
+                if count_subqs_bool_opt(&Some(Box::new(on.clone()))) > 1 {
                     return None;
                 }
             }
@@ -17183,9 +17329,6 @@ impl<'a> P<'a> {
                 vec![where_subs, item_subs, order_subs]
             };
             let total: usize = groups.iter().map(|g| g.len()).sum();
-            if !joins.is_empty() && total > 0 {
-                return None;
-            }
             if stream.derived.is_some() && total > 0 && (aggregate || total > 1) {
                 return None;
             }
@@ -17216,16 +17359,8 @@ impl<'a> P<'a> {
                 // first subquery (a derived main's inner slots ride
                 // along); an aggregate's is the lone stream - the
                 // marker slot lays separately, after every subquery
-                let mains: Vec<u8> = if aggregate {
-                    vec![ctx]
-                } else {
-                    let min_sub = groups
-                        .iter()
-                        .flat_map(|g| g.iter().map(|s| s.ctx))
-                        .min()
-                        .unwrap();
-                    (ctx..min_sub).collect()
-                };
+                let min_sub = groups.iter().flat_map(|g| g.iter().map(|s| s.ctx)).min().unwrap();
+                let mains: Vec<u8> = (ctx..min_sub).filter(|&c| !aggregate || c != self.agg_fid_ctx).collect();
                 let marker = if aggregate {
                     Some(self.agg_fid_ctx)
                 } else {
@@ -17864,7 +17999,7 @@ impl<'a> P<'a> {
             cur: None,
             proc_args: None,
             series: None,
-            using: Vec::new(),
+            using: Vec::new(), inner: false,
         });
         let sidx = self.streams.len() - 1;
         let ctx = sidx as u8 + self.base;
@@ -17924,7 +18059,7 @@ impl<'a> P<'a> {
                 cur: Some(name.clone()),
                 proc_args: None,
                 series: None,
-                using: Vec::new(),};
+                using: Vec::new(), inner: false,};
             self.streams.push(st2.clone());
             let ctx2 = (self.streams.len() - 1) as u8 + self.base;
             if !self.kw("ON") {
@@ -17975,7 +18110,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),
+                using: Vec::new(), inner: false,
             });
             Some((self.streams.len() - 1) as u8 + self.base)
         } else {
@@ -18265,7 +18400,7 @@ impl<'a> P<'a> {
             cur: None,
             proc_args: None,
             series: None,
-            using: Vec::new(),
+            using: Vec::new(), inner: false,
         });
         let new_ctx = (self.streams.len() - 1) as u8 + self.base;
         if !self.kw("SET") {
@@ -18875,7 +19010,7 @@ impl<'a> P<'a> {
             Stream {
                 name: cte.to_string(),
                 alias: want.alias.clone(),
-                using: Vec::new(),
+                using: Vec::new(), inner: false,
                 proc_args: None,
                 series: None,
                 derived: None,
@@ -18971,7 +19106,7 @@ impl<'a> P<'a> {
                             cur: None,
                             proc_args: None,
                             series: None,
-                            using: Vec::new(),
+                            using: Vec::new(), inner: false,
                         });
                     }
                     tower_idx.push((t0, t0 + 1, t0 + 2));
@@ -19002,7 +19137,7 @@ impl<'a> P<'a> {
                     cur: None,
                     proc_args: None,
                     series: None,
-                    using: Vec::new(),
+                    using: Vec::new(), inner: false,
                 });
             }
             let t0 = self.streams.len() - 3;
@@ -19625,7 +19760,7 @@ impl<'a> P<'a> {
                     cur: None,
                     proc_args: None,
                     series: None,
-                    using: Vec::new(),
+                    using: Vec::new(), inner: false,
                 },
                 ctx,
                 Vec::new(),
@@ -21199,7 +21334,7 @@ impl<'a> P<'a> {
                     cur: None,
                     proc_args: None,
                     series: None,
-                    using: Vec::new(),};
+                    using: Vec::new(), inner: false,};
                 self.streams.push(st.clone());
                 let ctx = (self.streams.len() - 1) as u8 + self.base;
                 return Some(TrigStmt::Insert(st, ctx, Vec::new(), Vec::new()));
@@ -21248,7 +21383,7 @@ impl<'a> P<'a> {
                         cur: None,
                         proc_args: None,
                         series: None,
-                        using: Vec::new(),
+                        using: Vec::new(), inner: false,
                     });
                 }
                 let tgt = Stream {
@@ -21259,7 +21394,7 @@ impl<'a> P<'a> {
                     cur: None,
                     proc_args: None,
                     series: None,
-                    using: Vec::new(),};
+                    using: Vec::new(), inner: false,};
                 self.streams.push(tgt.clone());
                 let tgt_ctx = (self.streams.len() - 1) as u8 + self.base;
                 let ret = self.returning_into(&tgt.name, self.streams.len() - 1, None)?;
@@ -21317,7 +21452,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),};
+                using: Vec::new(), inner: false,};
             self.streams.push(st.clone());
             let ret = self.returning_into(&st.name, self.streams.len() - 1, None)?;
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
@@ -21455,7 +21590,7 @@ impl<'a> P<'a> {
                     cur: None,
                     proc_args: None,
                     series: None,
-                    using: Vec::new(),
+                    using: Vec::new(), inner: false,
                 })
             };
             let tgt = named(self)?;
@@ -21632,7 +21767,7 @@ impl<'a> P<'a> {
                                     cur: None,
                                     proc_args: None,
                                     series: None,
-                                    using: Vec::new(),
+                                    using: Vec::new(), inner: false,
                                 });
                                 MergeAct::Upd(
                                     (self.streams.len() - 1) as u8
@@ -21657,7 +21792,7 @@ impl<'a> P<'a> {
                             cur: None,
                             proc_args: None,
                             series: None,
-                            using: Vec::new(),
+                            using: Vec::new(), inner: false,
                         });
                         (
                             c,
@@ -21783,7 +21918,7 @@ impl<'a> P<'a> {
                     cur: None,
                     proc_args: None,
                     series: None,
-                    using: Vec::new(),};
+                    using: Vec::new(), inner: false,};
                 // contexts: store, modify-new, rse-org - in order
                 let base = self.base;
                 self.streams.push(st.clone());
@@ -21796,7 +21931,7 @@ impl<'a> P<'a> {
                     cur: None,
                     proc_args: None,
                     series: None,
-                    using: Vec::new(),
+                    using: Vec::new(), inner: false,
                 });
                 let new_ctx = (self.streams.len() - 1) as u8 + base;
                 self.streams.push(Stream {
@@ -21807,7 +21942,7 @@ impl<'a> P<'a> {
                     cur: None,
                     proc_args: None,
                     series: None,
-                    using: Vec::new(),
+                    using: Vec::new(), inner: false,
                 });
                 let org_ctx = (self.streams.len() - 1) as u8 + base;
                 // (written once, compiled for the record stored and for the
@@ -21853,7 +21988,7 @@ impl<'a> P<'a> {
                             cur: None,
                             proc_args: None,
                             series: None,
-                            using: Vec::new(),
+                            using: Vec::new(), inner: false,
                         });
                     }
                     vals.iter().map(|v| reslot_rec_val(v, &r, false)).collect()
@@ -21935,7 +22070,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),
+                using: Vec::new(), inner: false,
             });
             let new_ctx = (self.streams.len() - 1) as u8 + self.base;
             let st = Stream {
@@ -21946,7 +22081,7 @@ impl<'a> P<'a> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),};
+                using: Vec::new(), inner: false,};
             self.streams.push(st.clone());
             let org_idx = self.streams.len() - 1;
             let org_ctx = org_idx as u8 + self.base;
@@ -22121,6 +22256,8 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         for_cursors: Vec::new(),
         for_cursor_cols: Vec::new(),
         merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
         in_func: false,
         in_sub: false,
         sub_name: None,
@@ -22202,7 +22339,7 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
             cur: None,
             proc_args: None,
             series: None,
-            using: Vec::new(),}],
+            using: Vec::new(), inner: false,}],
         base: 0,
         outer: Some(1),
         sub: None,
@@ -22238,6 +22375,8 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
         for_cursors: Vec::new(),
         for_cursor_cols: Vec::new(),
         merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
         in_func: false,
         in_sub: false,
         sub_name: None,
@@ -22304,7 +22443,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
             cur: None,
             proc_args: None,
             series: None,
-            using: Vec::new(),}],
+            using: Vec::new(), inner: false,}],
         base: 0,
         outer: Some(1),
         sub: None,
@@ -22340,6 +22479,8 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         for_cursors: Vec::new(),
         for_cursor_cols: Vec::new(),
         merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
         in_func: false,
         in_sub: false,
         sub_name: None,
@@ -22405,7 +22546,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),},
+                using: Vec::new(), inner: false,},
             Stream {
                 name: table.to_string(),
                 alias: None,
@@ -22414,7 +22555,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),},
+                using: Vec::new(), inner: false,},
         ],
         base: 0,
         outer: Some(0),
@@ -22451,6 +22592,8 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         for_cursors: Vec::new(),
         for_cursor_cols: Vec::new(),
         merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
         in_func: false,
         in_sub: false,
         sub_name: None,
@@ -22770,6 +22913,8 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         for_cursors: Vec::new(),
         for_cursor_cols: Vec::new(),
         merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
         in_func: false,
         in_sub: false,
         sub_name: None,
@@ -22894,7 +23039,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),},
+                using: Vec::new(), inner: false,},
             Stream {
                 name: "NEW".to_string(),
                 alias: None,
@@ -22903,7 +23048,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
                 cur: None,
                 proc_args: None,
                 series: None,
-                using: Vec::new(),},
+                using: Vec::new(), inner: false,},
         ] },
         base: 0,
         outer: Some(if row { 2 } else { 0 }),
@@ -22940,6 +23085,8 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         for_cursors: Vec::new(),
         for_cursor_cols: Vec::new(),
         merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
         in_func: false,
         in_sub: false,
         sub_name: None,
@@ -25234,8 +25381,6 @@ mod tests {
             "CREATE PROCEDURE X AS BEGIN FOR SELECT A.ID FROM T A JOIN U2 B ON A.ID = B.UID AS CURSOR CU DO DELETE FROM T WHERE CURRENT OF CU; END",
             // bare columns across a join need the catalog
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR SELECT ID FROM T A JOIN U2 B ON A.ID = B.UID INTO :R1 DO SUSPEND; END",
-            // subqueries inside an ON clause: unprobed
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR SELECT A.ID FROM T A JOIN U2 B ON EXISTS (SELECT 1 FROM T) INTO :R1 DO SUSPEND; END",
         ] {
             assert!(compile_procedure(sql).is_none(), "{sql} was compiled");
         }
@@ -26436,11 +26581,7 @@ mod tests {
             "SELECT ID FROM T WHERE COALESCE(A) = 5",
             // unprobed cast targets and unprobed unifications
             "SELECT ID FROM T WHERE CASE WHEN A > 5 THEN NULL ELSE NULL END IS NULL",
-            // a subquery inside an ON clause would interleave the
-            // join chain's stream numbering: unprobed
-            "SELECT T.ID FROM T JOIN U2 ON EXISTS (SELECT 1 FROM V3T WHERE V3T.VID = T.ID)",
-            // multi-stream subqueries and multi-column select lists
-            "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM U2 JOIN V3T ON U2.UID = V3T.VID)",
+            // multi-column select lists
             "SELECT ID FROM T WHERE A IN (SELECT UA, UID FROM U2)",
             // non-integer IN-list items: the engine casts each to the
             // left side's CATALOG type (probed: S IN ('a','b') stores
