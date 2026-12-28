@@ -7751,6 +7751,8 @@ struct Exec<'a> {
     /// the keys in use in each unique index a request has written to
     /// ([Exec::constraints]): (relation, index) -> key -> records
     keys: std::collections::HashMap<(u16, u8), std::collections::HashMap<Vec<u8>, u32>>,
+    /// how often each was asked for a key while not held ([Exec::key_uses])
+    keys_asked: std::collections::HashMap<(u16, u8), u32>,
     /// what fired the trigger running now (0 outside one)
     trigger_action: i64,
     /// the running trigger's [Trigger::defaults]
@@ -8245,6 +8247,7 @@ fn bind_and_execute_mode_inner(
         writable: Default::default(),
         stored: Default::default(),
         keys: Default::default(),
+        keys_asked: Default::default(),
         trigger_action: 0,
         var_defaults: Default::default(),
         cursor_relations: Vec::new(),
@@ -12727,8 +12730,9 @@ impl<'a> Exec<'a> {
         let mut tracked: Vec<(&PlainIndex, Option<&ForeignKey>)> =
             w.unique.iter().map(|ix| (ix, None)).chain(w.foreign.iter().map(|f| (&f.ix, Some(f)))).collect();
         tracked.sort_by_key(|t| t.0.id);
+        // a row may refer to itself, by a key counted a moment before
+        let itself = w.foreign.iter().any(|f| f.parent_rel == rel);
         for (ix, fk) in tracked {
-            self.key_map(rel, relation, ix)?;
             let key_of = |row: Option<&[Value]>| -> Result<Option<Vec<u8>>, String> {
                 match row {
                     None => Ok(None),
@@ -12739,10 +12743,15 @@ impl<'a> Exec<'a> {
             if old == new {
                 continue;
             }
+            if itself {
+                self.key_map(rel, relation, ix)?;
+            }
             if let (Some(f), Some(k)) = (fk, new.as_ref().filter(|_| after.is_some_and(|r| !ix.any_null(r)))) {
                 // check_partner_index: the key is in the index referred to
-                self.key_map(f.parent_rel, &f.parent, &f.parent_ix)?;
-                if !self.keys[&(f.parent_rel, f.parent_ix.id)].contains_key(k) {
+                if itself && f.parent_rel == rel {
+                    self.key_map(f.parent_rel, &f.parent, &f.parent_ix)?;
+                }
+                if self.key_uses(f.parent_rel, &f.parent, &f.parent_ix, k)? == 0 {
                     let key = w
                         .print_key(ix, after.expect("a new key has a record"))
                         .ok_or("a foreign key whose value is not printed as the engine prints it - unconverted")?;
@@ -12752,9 +12761,8 @@ impl<'a> Exec<'a> {
                     ));
                 }
             }
-            let set = self.keys.get_mut(&(rel, ix.id)).expect("just made");
             if let (true, Some(k)) = (ix.unique, &new) {
-                if set.get(k).copied().unwrap_or(0) > 0 {
+                if self.key_uses(rel, relation, ix, k)? > 0 {
                     // ERR_duplicate_error (btr.cpp)
                     let key = w
                         .print_key(ix, after.expect("a new key has a record"))
@@ -12773,6 +12781,8 @@ impl<'a> Exec<'a> {
                     });
                 }
             }
+            // (keys that are not held are read as they are when next asked for)
+            let Some(set) = self.keys.get_mut(&(rel, ix.id)) else { continue };
             if let Some(k) = old {
                 match set.get_mut(&k) {
                     Some(n) if *n > 1 => *n -= 1,
@@ -12815,8 +12825,7 @@ impl<'a> Exec<'a> {
                 // (a unique key with a NULL in ONE segment is held by a child
                 // with the same NULL - measured - though that child was never
                 // verified against it)
-                self.key_map(r.child_rel, &r.child, &r.child_ix)?;
-                if self.keys[&(r.child_rel, r.child_ix.id)].get(&k).copied().unwrap_or(0) > 0 {
+                if self.key_uses(r.child_rel, &r.child, &r.child_ix, &k)? > 0 {
                     let key = w
                         .print_key(ix, org)
                         .ok_or("a referred key whose value is not printed as the engine prints it - unconverted")?;
@@ -13166,7 +13175,8 @@ impl<'a> Exec<'a> {
         let null = |v: Option<&Value>| matches!(v, None | Some(Value::Null));
         let zero = |v: Option<&Value>| matches!(v, None | Some(Value::Null) | Some(Value::Int(0)));
         let named = |v: Option<&Value>, n: &str| matches!(v, Some(Value::Text(t)) if t.trim_end() == n);
-        let (rc, rows) = self.catalog("RDB$RELATIONS")?;
+        let of_it = |t: &str| t == relation;
+        let (rc, rows) = self.catalog_of("RDB$RELATIONS", "RDB$RELATION_NAME", &of_it, &["RDB$SCHEMA_NAME", "RDB$VIEW_BLR", "RDB$EXTERNAL_FILE", "RDB$RELATION_TYPE", "RDB$SYSTEM_FLAG"])?;
         let mine: Vec<&Vec<Value>> =
             rows.iter().filter(|r| named(r.get(rc("RDB$RELATION_NAME")), relation)).collect();
         if mine.len() != 1 {
@@ -13187,7 +13197,12 @@ impl<'a> Exec<'a> {
         }
         // its triggers, in the order they fire (EXE_execute_triggers runs
         // the vector MET_load_trigger filled by RDB$TRIGGER_SEQUENCE)
-        let (tc, rows) = self.catalog("RDB$TRIGGERS")?;
+        let (tc, rows) = self.catalog_of(
+            "RDB$TRIGGERS",
+            "RDB$RELATION_NAME",
+            &of_it,
+            &["RDB$SYSTEM_FLAG", "RDB$TRIGGER_INACTIVE", "RDB$TRIGGER_NAME", "RDB$TRIGGER_TYPE", "RDB$TRIGGER_BLR", "RDB$ENGINE_NAME", "RDB$TRIGGER_SEQUENCE"],
+        )?;
         let mut triggers: Vec<Trigger> = Vec::new();
         let mut checks: Vec<usize> = Vec::new();
         let mut pending_defaults = false;
@@ -13275,8 +13290,12 @@ impl<'a> Exec<'a> {
                 .cmp(&(b.system, b.sequence))
                 .then_with(|| fire_crab_ods::sortrec::cmp_trigger_names(&a.name, &b.name))
         });
-        let (ic, rows) = self.catalog("RDB$INDICES")?;
-        let (fc, rows) = self.catalog("RDB$RELATION_FIELDS")?;
+        let (fc, rows) = self.catalog_of(
+            "RDB$RELATION_FIELDS",
+            "RDB$RELATION_NAME",
+            &of_it,
+            &["RDB$FIELD_ID", "RDB$NULL_FLAG", "RDB$FIELD_SOURCE", "RDB$GENERATOR_NAME", "RDB$DEFAULT_VALUE"],
+        )?;
         let mut sources = Vec::new();
         let mut plain_store = true;
         // (field id, domain) of every column that takes no NULL, by its own
@@ -13306,7 +13325,12 @@ impl<'a> Exec<'a> {
                 _ => return no("a column of no domain"),
             }
         }
-        let (dc, rows) = self.catalog("RDB$FIELDS")?;
+        let (dc, rows) = self.catalog_of(
+            "RDB$FIELDS",
+            "RDB$FIELD_NAME",
+            &|t| sources.iter().any(|s| s == t),
+            &["RDB$VALIDATION_BLR", "RDB$COMPUTED_BLR", "RDB$NULL_FLAG", "RDB$DEFAULT_VALUE"],
+        )?;
         for r in &rows {
             let Some(Value::Text(t)) = r.get(dc("RDB$FIELD_NAME")) else { continue };
             if !sources.iter().any(|s| s == t.trim_end()) {
@@ -13371,7 +13395,8 @@ impl<'a> Exec<'a> {
             Err(e) => return Err(format!("a write to a relation whose {} unconverted", e)),
         };
         let unique: Vec<PlainIndex> = all.iter().filter(|ix| ix.unique).cloned().collect();
-        let (foreign, referred) = self.foreign_keys(relation, rel, &all)?;
+        let (ic, indices) = self.catalog_of("RDB$INDICES", "RDB$INDEX_NAME", &|_| true, &["RDB$RELATION_NAME", "RDB$INDEX_ID", "RDB$FOREIGN_KEY"])?;
+        let (foreign, referred) = self.foreign_keys(relation, rel, &all, &ic, &indices)?;
         // what an error names
         let columns = relation_columns(self.file, self.page_size, relation)
             .iter()
@@ -13384,7 +13409,6 @@ impl<'a> Exec<'a> {
             Some(Value::Text(t)) => Some(t.trim_end().to_string()),
             _ => None,
         };
-        let (ic, indices) = self.catalog("RDB$INDICES")?;
         let (cc, constraints) = self.catalog("RDB$RELATION_CONSTRAINTS")?;
         let mut index_names = Vec::new();
         for ix in &unique {
@@ -13421,13 +13445,12 @@ impl<'a> Exec<'a> {
     /// is then on both lists. The rest refuses: a key more than one foreign key refers to (the engine asks
     /// ONE of them - `idx_foreign_dep` - and which is its catalog's
     /// business).
-    fn foreign_keys(&mut self, relation: &str, rel: u16, all: &[PlainIndex]) -> Result<(Vec<ForeignKey>, Vec<Referred>), String> {
+    fn foreign_keys(&mut self, relation: &str, rel: u16, all: &[PlainIndex], ic: &impl Fn(&str) -> usize, indices: &[Vec<Value>]) -> Result<(Vec<ForeignKey>, Vec<Referred>), String> {
         let no = |what: &str| Err(format!("a write to a relation with {} unconverted", what));
         let text = |v: Option<&Value>| match v {
             Some(Value::Text(t)) => Some(t.trim_end().to_string()),
             _ => None,
         };
-        let (ic, indices) = self.catalog("RDB$INDICES")?;
         // (index name, relation name, index id, the key it refers to)
         let rows: Vec<(String, String, u8, Option<String>)> = indices
             .iter()
@@ -13446,7 +13469,7 @@ impl<'a> Exec<'a> {
             return Ok((Vec::new(), Vec::new()));
         }
         let (cc, constraints) = self.catalog("RDB$RELATION_CONSTRAINTS")?;
-        let (lc, relations) = self.catalog("RDB$RELATIONS")?;
+        let (lc, relations) = self.catalog_of("RDB$RELATIONS", "RDB$RELATION_NAME", &|_| true, &["RDB$SCHEMA_NAME"])?;
         let mut other = |me: &mut Self, name: &str, id: u8| -> Result<(u16, PlainIndex, String), String> {
             let other_rel = resolve_relation(me.file, me.page_size, name).ok_or_else(|| format!("relation {} not found", name))?;
             let formats = relation_or_system_formats(me.file, me.page_size, other_rel, name);
@@ -13619,6 +13642,56 @@ impl<'a> Exec<'a> {
         result
     }
 
+    /// How many records have `key` in an index, as the request sees the
+    /// relation now. The first times by the index itself, with what the
+    /// request wrote beside it: a block that stores one row read every key
+    /// of the table for it. Then from the keys held ([Exec::key_map]).
+    fn key_uses(&mut self, rel: u16, relation: &str, ix: &PlainIndex, key: &[u8]) -> Result<u32, String> {
+        const BY_INDEX_FIRST: u32 = 200;
+        if !self.keys.contains_key(&(rel, ix.id)) {
+            let asked = self.keys_asked.entry((rel, ix.id)).or_default();
+            *asked += 1;
+            if *asked <= BY_INDEX_FIRST {
+                if let Some(n) = self.key_uses_by_index(rel, relation, ix, key)? {
+                    return Ok(n);
+                }
+            }
+            self.key_map(rel, relation, ix)?;
+        }
+        Ok(self.keys[&(rel, ix.id)].get(key).copied().unwrap_or(0))
+    }
+
+    fn key_uses_by_index(&mut self, rel: u16, relation: &str, ix: &PlainIndex, key: &[u8]) -> Result<Option<u32>, String> {
+        let Some(table) = self.table(relation).filter(|t| t.rel == rel) else { return Ok(None) };
+        let Some(hits) = fire_crab_ods::btr::lookup_key(self.file, self.page_size, rel, ix.id, key, ix.descending) else { return Ok(None) };
+        // (what a check reads is no read of the statement's)
+        let _uncounted = fire_crab_ods::relstats::freeze();
+        let found = self.fetch_by_recno(rel, &table.formats, hits.into_iter().map(|(_, n)| n).collect(), None)?;
+        let has = |row: &[Value]| -> Result<u32, String> {
+            let (k, nulls) = ix.key_nulls(row).map_err(|e| format!("{} unconverted", e))?;
+            Ok(u32::from(!nulls && k == key))
+        };
+        let written = self.overlay.get(&rel);
+        let mut n = 0;
+        for h in found.iter().filter(|h| written.is_none_or(|w| !w.contains_key(&h.recno))) {
+            n += has(&h.row)?;
+        }
+        for row in written.into_iter().flat_map(|w| w.values()).flatten() {
+            n += has(row)?;
+        }
+        // ...and the records stored without a known place
+        if self.stored.contains(&rel) {
+            for c in self.changes.iter().filter(|c| c.recno.is_none() && c.placed.is_none()) {
+                if let Some(row) = &c.row {
+                    if resolve_relation(self.file, self.page_size, &c.relation) == Some(rel) {
+                        n += has(row)?;
+                    }
+                }
+            }
+        }
+        Ok(Some(n))
+    }
+
     /// The keys in use in an index, counted, as the request sees the
     /// relation now - made once and kept current by [Exec::constraints].
     fn key_map(&mut self, rel: u16, relation: &str, ix: &PlainIndex) -> Result<(), String> {
@@ -13637,6 +13710,42 @@ impl<'a> Exec<'a> {
         }
         self.keys.insert((rel, ix.id), set);
         Ok(())
+    }
+
+    /// [Exec::catalog]: only the rows whose `key` - a name, without its pad -
+    /// `keep` takes, and of them `key` and the columns in `want` (the others
+    /// are NULL). A write read every column of every row of six system
+    /// relations to know one table (5 ms before each block's first store).
+    fn catalog_of(&mut self, name: &str, key: &str, keep: &dyn Fn(&str) -> bool, want: &[&str]) -> Result<(impl Fn(&str) -> usize, Vec<Vec<Value>>), String> {
+        let cols = relation_columns(self.file, self.page_size, name);
+        let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize).ok_or_else(|| format!("{}.{} not found", name, n));
+        let at = fid(key)?;
+        let mut width = vec![at];
+        for w in want {
+            width.push(fid(w)?);
+        }
+        let last = width.iter().max().map_or(0, |m| m + 1);
+        let (mut first, mut all) = (vec![false; last], vec![false; last]);
+        first[at] = true;
+        width.iter().for_each(|f| all[*f] = true);
+        let rel = resolve_relation(self.file, self.page_size, name).ok_or_else(|| format!("relation {} not found", name))?;
+        let taken = |row: &[Value]| matches!(row.get(at), Some(Value::Text(t)) if keep(t.trim_end()));
+        let rows = if self.overlay.contains_key(&rel) || self.stored.contains(&rel) {
+            self.scan_relation(name)?.into_iter().map(|h| h.row).filter(|r| taken(r)).collect()
+        } else {
+            let formats = relation_or_system_formats(self.file, self.page_size, rel, name);
+            let tips = self.tip_chain()?;
+            let defaults = self.newest_defaults(rel);
+            let mut rows = Vec::new();
+            visible_rows_now_each(self.file, self.page_size, rel, 0..usize::MAX, &tips, &mut |vr| {
+                let of = |mask: &[bool]| fire_crab_ods::format::present_record_wanted(&vr.image, vr.format, &formats, &defaults, mask);
+                if taken(&of(&first)) {
+                    rows.push(of(&all));
+                }
+            });
+            rows
+        };
+        Ok((move |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize).unwrap_or(usize::MAX), rows))
     }
 
     fn catalog(&mut self, name: &str) -> Result<(impl Fn(&str) -> usize, Vec<Vec<Value>>), String> {

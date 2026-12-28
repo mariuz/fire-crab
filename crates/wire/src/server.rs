@@ -125699,10 +125699,16 @@ impl Expr {
                     CorrKind::Exists { negated } => Value::Bool(!rows.is_empty() != *negated),
                     CorrKind::In { lhs, negated, coll } => {
                         let l = lhs.eval(values)?;
+                        if let Some(v) = corr_held(cache, &rows, &l, Cmp::Eq, false, *negated) {
+                            return Ok(v);
+                        }
                         corr_quantified(&l, Cmp::Eq, false, *negated, &blob_contents(&rows)?, *coll)
                     }
                     CorrKind::Quant { lhs, op, all, negated, coll } => {
                         let l = lhs.eval(values)?;
+                        if let Some(v) = corr_held(cache, &rows, &l, *op, *all, *negated) {
+                            return Ok(v);
+                        }
                         corr_quantified(&l, *op, *all, *negated, &blob_contents(&rows)?, *coll)
                     }
                 }
@@ -132290,6 +132296,16 @@ struct CorrCache {
     epoch: u64,
     bytes: usize,
     rows: std::collections::HashMap<Vec<String>, std::sync::Arc<Vec<Value>>>,
+    /// the rows a membership was asked of last, and their keys once it is
+    /// asked of the same rows again ([corr_held])
+    held: Option<(std::sync::Arc<Vec<Value>>, Option<HeldInts>)>,
+}
+
+/// Whole numbers a subquery gave, to look one up in, and whether a NULL is
+/// among them. `None` in place of the set: they are not whole numbers.
+struct HeldInts {
+    set: Option<std::collections::HashSet<i64>>,
+    null: bool,
 }
 
 const CORR_MEMO_MAX_ENTRIES: usize = 10_000;
@@ -132310,6 +132326,7 @@ impl CorrCache {
     }
     fn clear(&mut self) {
         self.rows.clear();
+        self.held = None;
         self.bytes = 0;
     }
 }
@@ -132621,6 +132638,46 @@ fn blob_contents(set: &[Value]) -> Result<std::borrow::Cow<'_, [Value]>, EvalErr
     Ok(set.iter().map(text).collect::<Result<Vec<_>, _>>()?.into())
 }
 
+/// `<lhs> = ANY (..)` (an IN) or `<> ALL` over the rows `corr_rows` gave, by
+/// one look into a set of them instead of a walk for every outer row. None:
+/// the rows are few, or asked for the first time, or not whole numbers - they
+/// are walked ([corr_quantified]).
+fn corr_held(
+    cache: &std::sync::Arc<std::sync::Mutex<CorrCache>>,
+    rows: &std::sync::Arc<Vec<Value>>,
+    lhs: &Value,
+    op: Cmp,
+    all: bool,
+    negated: bool,
+) -> Option<Value> {
+    let Value::Int(l) = lhs else { return None };
+    if rows.len() < 32 || !matches!((op, all), (Cmp::Eq, false) | (Cmp::Ne, true)) {
+        return None;
+    }
+    let mut c = cache.lock().ok()?;
+    let Some((_, keys)) = c.held.as_mut().filter(|(of, _)| std::sync::Arc::ptr_eq(of, rows)) else {
+        c.held = Some((rows.clone(), None));
+        return None;
+    };
+    let keys = keys.get_or_insert_with(|| HeldInts {
+        null: rows.iter().any(|v| matches!(v, Value::Null)),
+        set: rows
+            .iter()
+            .filter(|v| !matches!(v, Value::Null))
+            .map(|v| match v {
+                Value::Int(n) => Some(*n),
+                _ => None,
+            })
+            .collect(),
+    });
+    let found = match keys.set.as_ref()?.contains(l) {
+        true => Some(true),
+        false if keys.null => None,
+        false => Some(false),
+    };
+    Some(found.map_or(Value::Null, |found| Value::Bool((found != all) != negated)))
+}
+
 /// A quantified comparison over a materialised set, three-valued
 /// (measured laws, see [resolve_subqueries]): an EMPTY set makes ALL
 /// vacuously TRUE and ANY FALSE - NULL left side included; otherwise a
@@ -132630,7 +132687,9 @@ fn blob_contents(set: &[Value]) -> Result<std::borrow::Cow<'_, [Value]>, EvalErr
 /// compare under `coll`, an ICU collation, when the statement names one
 /// ([corr_member_coll]).
 fn corr_quantified(lhs: &Value, op: Cmp, all: bool, negated: bool, set: &[Value], coll: Option<u16>) -> Value {
-    let verdict: Option<bool> = if set.is_empty() {
+    let verdict: Option<bool> = if matches!(lhs, Value::Null) && !set.is_empty() {
+        None
+    } else if set.is_empty() {
         Some(all)
     } else {
         let mut unknown = false;

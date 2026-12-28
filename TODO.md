@@ -409,11 +409,11 @@ tests that met one:
 - [x] A self-referencing CTE beside another CTE (14): see the recursive-CTE line above (the plain-CTE
       half answers since 2026-12-17, the rest since 2026-12-17 through `plan_walks_literal`).
 - [ ] `SELECT COUNT(*) FROM T WHERE 1 = 0`: the interpreter's planner scans the table first (0.12 s; the engine 1 ms).
-- [ ] An `IN` over a large subquery that the compiled route declines (`SELECT * FROM (SELECT COUNT(*) FROM T WHERE ID IN
-      (SELECT ID FROM U)) D`) compares every row with every value: 14.5 s for 40,000 of each; keep the values hashed.
+- [x] An `IN` over a large subquery that the compiled route declines (`SELECT * FROM (SELECT COUNT(*) FROM T WHERE ID IN
+      (SELECT ID FROM U)) D`) looks each row up in a set of the values (whole numbers; others are still walked).
 - [ ] `EXCEPTION <name>` in the compiled executor (blr_abort with blr_exception*, blr_raise): a procedure that writes and
       raises is interpreted, 40 to 60 us a statement; and WHEN with a named condition (only ANY is converted).
-- [ ] `INSERT` in an EXECUTE BLOCK is planned for each row (50 us, the engine 3): plan it once, or compile the block.
+- [x] Every EXECUTE BLOCK runs compiled first, with the views it reads expanded (2026-12-28).
 - [ ] `INSERT .. SELECT .. FROM GENERATE_SERIES(..) AS G(X)` is refused.
 - [ ] Refused or different, found with the conditions asked before a row is read (2026-12-28): a view over a UNION
       of a literal beside COUNT(*); `FIRST (1/0)`; `'x' = 1`; `LEFT JOIN E ON 1/0 = 1` over an empty E (the engine raises).
@@ -422,13 +422,18 @@ tests that met one:
 - [ ] Loops over what their body changes, left of `qa/serve-real-loops.sh` (2026-12-28): with a SUSPEND in the loop, a
       join and an ORDER BY in index order over the table written (the plan decides what is fetched when), and rows
       the loop stored itself (their place on the page: a line of a backed-out version is used again); an explicit
-      cursor sees every change at once (`csb_unstable`), the interpreter's sees none; an error after a SUSPEND leaves
-      the work done before that SUSPEND in the transaction.
+      cursor sees every change at once (`csb_unstable`), the interpreter's sees none.
+- [x] An error after a SUSPEND leaves the work done before it, and a handler undoes no more than the engine's
+      (2026-12-28, `qa/serve-real-subqmix.sh`). Left: a procedure that writes and raises, read by another routine's loop
+      (`FOR SELECT R FROM P INTO R DO SUSPEND`): the interpreter runs that, and undoes all of it.
+- [ ] A derived table with an aggregate and a subquery in its own WHERE is refused by the BLR compiler (`derived_body`:
+      the subquery's contexts come before the aggregate's, as in a statement's own aggregate).
+- [ ] Which side of an AND / OR is asked first where one raises (`A = (<two rows>) OR B = 1`): the engine orders by cost.
 - [x] Views expanded from `RDB$VIEW_BLR` on the compiled route; the select compiled as a statement (2026-12-28, `viewexec`).
       Left: `WITH` in a view, `FIRST (<expression>)`, DISTINCT beside a subquery in its list; an aggregate's expression
       (`COALESCE(MAX(K), 9)`) on an outer join's empty side where the wire's plans answer it (collated tables: `view_pad`);
-      FIRST with an ORDER BY an index gives, in a view or a derived table (reads and sorts all: 0.25 s for 2 ms),
-      `ORDER BY ID DESC` and `MAX(ID)` over an ascending index (0.3 s, the engine 0.1).
+      `ORDER BY ID DESC` over an ascending index with a WHERE; `MIN(ID), MAX(ID)` together; MIN / MAX with a WHERE.
+      (FIRST n in an index's order, and MIN / MAX alone, read one end: 2026-12-28, `qa/serve-real-indexends.sh`.)
 - [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and
       everything that reads the view after.
 - [ ] THE ORDER A SELECT LIST'S SIDE EFFECTS RUN IN (measured 2026-12-27 on 2182): a top-level SELECT computes its items
