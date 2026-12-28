@@ -9,8 +9,8 @@
 # character type to a non-character type.* for text into anything else;
 # a column of a PRIMARY KEY / UNIQUE / FOREIGN KEY index is JRD 218
 # *Cannot update index segment used by an Integrity Constraint*. This
-# server refused each with a bare 42000. A retype the engine ACCEPTS and
-# this server does not (a number into a wide enough VARCHAR) stays bare.
+# server refused each with a bare 42000. (A number into a wide enough
+# VARCHAR: qa/serve-real-coltext.sh.)
 #
 #   qa/serve-real-retype.sh [port]
 set -u

@@ -97,8 +97,12 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
       2026-12-17, `qa/serve-real-altermix.sh`; left: a clause naming a column an earlier clause
       renames, the engine's vector when a constraint names a dropped column, a late clause's syntax error
       is raised at execute rather than prepare);
-      `ALTER COLUMN TYPE` on an indexed column into a type whose keys differ (INTEGER -> DOUBLE: ddlref cell 6;
-      the engine's own refusals carry its reasons since 2026-12-17, `qa/serve-real-retype.sh`); CTE shapes; scalar subqueries over non-exact types; the refused DDL list.
+      `ALTER COLUMN TYPE` of a column that a view, a CHECK or a computed column reads into a type whose form
+      differs, of a domain used by an indexed column, of a text into another character set than UTF8 (a number, date or
+      BOOLEAN into a text and indexed columns: done 2026-12-29, `qa/serve-real-coltext.sh`);
+      an ALTER VIEW not yet committed is read by the old definition on the engine and by the new one here;
+      a statement of isql's NO WAIT DDL that finds the table in use is *lock conflict on no wait transaction* there,
+      *lock time-out on wait transaction* here; CTE shapes; scalar subqueries over non-exact types; the refused DDL list.
 - [ ] **P2** `SET PLAN ON` / `SET EXPLAIN ON` print a plan for a single-table statement only (2026-12-16,
       `qa/serve-real-planline.sh`); joins, aggregates, views and the Sort node are left.
 - [ ] **P2** The bare `42000` messages (list in the roadmap).

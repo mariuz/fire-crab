@@ -2740,6 +2740,26 @@ thread_local! {
     static SEQ_FAILED_STEP: std::cell::RefCell<Option<Plan>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The engine's DYN 207 to 210 - why a column or a domain cannot be of the
+/// type an ALTER asks for - and their arguments, from the words
+/// fire_crab_ods refuses it in. `named` spells the column.
+fn retype_reason(err_text: &str, named: impl Fn(&str) -> String) -> Option<(i32, Vec<String>)> {
+    if let Some(c) = err_text.strip_prefix("changing datatype of BLOB or ARRAY column ").and_then(|r| r.strip_suffix(" is not supported")) {
+        return Some((336068815, vec![named(c)]));
+    }
+    if let Some(r) = err_text.strip_prefix("new size specified for column ") {
+        let (c, n) = r.strip_suffix(" characters")?.split_once(" must be at least ")?;
+        return Some((336068816, vec![named(c), n.to_string()]));
+    }
+    let r = err_text.strip_prefix("cannot change datatype for ")?;
+    if let Some(c) = r.strip_prefix("column ").and_then(|r| r.strip_suffix(" from a character type to a non-character type")) {
+        return Some((336068818, vec![named(c)]));
+    }
+    let (c, r) = r.split_once("; conversion from base type ")?;
+    let (from, to) = r.strip_suffix(" is not supported")?.split_once(" to ")?;
+    Some((336068817, vec![named(c), from.to_string(), to.to_string()]))
+}
+
 fn respond_ddl_meta<K: PacketSink>(
     s: &mut K,
     enc: &mut Option<Rc4>,
@@ -3283,20 +3303,8 @@ fn respond_ddl_meta<K: PacketSink>(
     {
         let qt = format!("\"PUBLIC\".\"{}\"", table.trim_end());
         let retype = matches!(plan, Plan::AlterColumnType { .. });
-        let dyn209 = err_text
-            .strip_prefix("cannot change datatype for ")
-            .and_then(|r| r.split_once("; conversion from base type "))
-            .and_then(|(c, r)| r.strip_suffix(" is not supported").map(|r| (c, r)))
-            .and_then(|(c, r)| r.split_once(" to ").map(|(o, n)| (c, o, n)));
-        let reason: Option<(i32, Vec<String>)> = if let (true, Some((c, o, n))) = (retype, dyn209) {
-            Some((336068817, vec![format!("\"{}\"", c), o.to_string(), n.to_string()]))
-        } else if let (true, Some(c)) = (
-            retype,
-            err_text
-                .strip_prefix("cannot change datatype for column ")
-                .and_then(|r| r.strip_suffix(" from a character type to a non-character type")),
-        ) {
-            Some((336068818, vec![format!("\"{}\"", c)]))
+        let reason: Option<(i32, Vec<String>)> = if let (true, Some(r)) = (retype, retype_reason(err_text, |c| format!("\"{}\"", c))) {
+            Some(r)
         } else if retype && lc.starts_with("cannot update index segment used by an integrity constraint") {
             Some((335544538, Vec::new()))
         } else if retype && lc.starts_with("cannot add or remove computed from column") {
@@ -3353,6 +3361,22 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE).int(1).int(ALTER_TABLE_FAILED).int(2).bytes(qt.as_bytes());
+            w.int(1).int(code);
+            for a in &args {
+                w.int(2).bytes(a.as_bytes());
+            }
+            w.int(0);
+            s.put(&w, enc)?;
+            return Ok(true);
+        }
+    }
+    if let Plan::AlterDomainType { domain, .. } = plan {
+        // (DYN 89 *Domain not found*)
+        let absent = || (err_text.starts_with("Domain ") && err_text.ends_with(" not found")).then(|| (336068697, Vec::new()));
+        if let Some((code, args)) = retype_reason(err_text, |_| q(domain)).or_else(absent) {
+            let mut w = W::default();
+            w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(336397278).int(2).bytes(q(domain).as_bytes()); // ALTER DOMAIN @1 failed
             w.int(1).int(code);
             for a in &args {
                 w.int(2).bytes(a.as_bytes());
@@ -47783,13 +47807,14 @@ fn upgrade_image_poisoned(
             // an array) still falls through to NULL rather than
             // guessing at bytes.
             let vals = old_vals.get_or_insert_with(|| decode_record(image, old));
-            if let Some(v) = vals.get(fid) {
-                if fire_crab_ods::format::present_field(v, o, d) == Some(Value::OutOfRange) {
-                    poison.push(fid);
-                    continue;
-                }
+            // (as it is read in the new type: a number stored before its
+            // column became a VARCHAR is its text)
+            let shown = vals.get(fid).and_then(|v| fire_crab_ods::format::present_field(v, o, d));
+            if shown == Some(Value::OutOfRange) {
+                poison.push(fid);
+                continue;
             }
-            let Some(wp) = vals.get(fid).and_then(value_to_wireparam) else {
+            let Some(wp) = shown.as_ref().or(vals.get(fid)).and_then(value_to_wireparam) else {
                 continue;
             };
             let Some(Some(b)) = encode_wire_value(d, &wp) else { continue };
@@ -54238,10 +54263,8 @@ fn execute_dml_collecting_inner(
             if col.computed.is_some() {
                 fire_crab_ods::ddl::alter_table_alter_computed(&mut work, db.page_size, table, column, col)?;
             } else {
-                let mut col = col.clone();
-                apply_db_charset(std::slice::from_mut(&mut col), db_default_charset(&work, db.page_size));
                 fire_crab_ods::ddl::alter_table_alter_column_type(
-                    &mut work, db.page_size, table, column, &col,
+                    &mut work, db.page_size, table, column, col,
                 )?;
             }
             (0, 0, 0)
@@ -57774,6 +57797,13 @@ fn resolve_index_ops_uncached(db: &Database, rel: u16, descs: &[Descriptor]) -> 
         )?;
         if segs.is_empty() {
             return None;
+        }
+        // the tree a retype of its column replaced: its keys are of the old
+        // type, no key of it can be made of the new one's values, and
+        // nothing reads it
+        let of_its_type = |(field, itype): &(u16, u16)| descs.get(*field as usize).and_then(fire_crab_ods::ddl::index_itype) == Some(*itype);
+        if dropping && iflags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) == 0 && !segs.iter().all(of_its_type) {
+            continue;
         }
         // an EXPRESSION or PARTIAL index is maintained from its compiled
         // sources ([IdxEval]); a whole (unconditioned) expression index
@@ -125315,7 +125345,9 @@ impl Expr {
                     Some(0)
                 }
             }
-            _ => None,
+            // what is typed a whole number has no decimals: CHAR_LENGTH(V) *
+            // 1.5, EXTRACT(YEAR FROM D) / 2.0, N / MOD(X, 4) were refused
+            _ => matches!(self.type_of(descs), Some(ExprType::Int)).then_some(0),
         }
     }
 
@@ -153379,10 +153411,17 @@ fn exe_select_route(
         } else if quoted || ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
             cur.push(if quoted { ch } else { ch.to_ascii_uppercase() });
         } else if !cur.is_empty() {
-            idents.push(std::mem::take(&mut cur));
+            // A NUMBER IS NO NAME: asked about, every new `ID = 17` walked
+            // RDB$RELATIONS and left an answer in the cache until the next DDL
+            if !cur.starts_with(|c: char| c.is_ascii_digit()) {
+                idents.push(std::mem::take(&mut cur));
+            }
+            cur.clear();
         }
     }
-    idents.push(cur);
+    if !cur.starts_with(|c: char| c.is_ascii_digit()) {
+        idents.push(cur);
+    }
     // (a view the BLR does not name as a relation: none was expanded)
     if behind.views == 0 && idents.iter().any(|n| !n.is_empty() && is_view(db, n)) {
         return Err("a view".to_string());

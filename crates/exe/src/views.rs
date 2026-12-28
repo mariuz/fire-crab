@@ -576,8 +576,13 @@ impl<'a> Expander<'a> {
             return Ok(d.clone());
         }
         // (a recursion's name is no relation's)
-        let rows = catalog_rows(self.file, self.page_size, "RDB$RELATIONS", &[("RDB$RELATION_NAME", name)], &["RDB$VIEW_BLR"]);
-        let blr = rows.iter().find_map(|r| self.blob(&r[0]));
+        // (how many relations are so named, and the first definition: held,
+        // since every statement asks it of every relation it reads)
+        let (named, blr) = fire_crab_ods::memo::memo(self.file, "exe::view_blr", name, || {
+            let rows = catalog_rows(self.file, self.page_size, "RDB$RELATIONS", &[("RDB$RELATION_NAME", name)], &["RDB$VIEW_BLR"]);
+            let blr = rows.iter().find_map(|r| self.blob(&r[0]));
+            (rows.len(), blr)
+        });
         let d = match blr {
             None => {
                 if !self.open.is_empty() {
@@ -586,7 +591,7 @@ impl<'a> Expander<'a> {
                 None
             }
             // one name in two schemas: which of them is meant is not in reach
-            Some(_) if rows.len() > 1 => return Err(format!("{} in more than one schema unconverted", name)),
+            Some(_) if named > 1 => return Err(format!("{} in more than one schema unconverted", name)),
             Some(_) if self.open.iter().any(|v| v == name) || self.open.len() > 32 => {
                 return Err(format!("the view {} over itself", name));
             }
@@ -615,13 +620,15 @@ impl<'a> Expander<'a> {
         let mut streams = Vec::new();
         row_streams(&body.stream, &mut streams);
         let mut cols = HashMap::new();
-        let fields = catalog_rows(
-            self.file,
-            self.page_size,
-            "RDB$RELATION_FIELDS",
-            &[("RDB$RELATION_NAME", name)],
-            &["RDB$FIELD_NAME", "RDB$BASE_FIELD", "RDB$VIEW_CONTEXT", "RDB$FIELD_SOURCE"],
-        );
+        let fields = fire_crab_ods::memo::memo(self.file, "exe::view_fields", name, || {
+            catalog_rows(
+                self.file,
+                self.page_size,
+                "RDB$RELATION_FIELDS",
+                &[("RDB$RELATION_NAME", name)],
+                &["RDB$FIELD_NAME", "RDB$BASE_FIELD", "RDB$VIEW_CONTEXT", "RDB$FIELD_SOURCE"],
+            )
+        });
         for f in fields {
             let text = |v: &Value| match v {
                 Value::Text(t) => Some(t.trim_end().to_string()),
@@ -631,8 +638,11 @@ impl<'a> Expander<'a> {
             let value = match (text(&f[1]), &f[2], text(&f[3])) {
                 (Some(base), Value::Int(c), _) => u8::try_from(*c).ok().map(|c| Expr::Field(c, base)),
                 (_, _, Some(source)) => {
-                    let stored = catalog_rows(self.file, self.page_size, "RDB$FIELDS", &[("RDB$FIELD_NAME", &source)], &["RDB$COMPUTED_BLR"]);
-                    match stored.first().and_then(|r| self.blob(&r[0])) {
+                    let computed = fire_crab_ods::memo::memo(self.file, "exe::field_blr", &source, || {
+                        let stored = catalog_rows(self.file, self.page_size, "RDB$FIELDS", &[("RDB$FIELD_NAME", &source)], &["RDB$COMPUTED_BLR"]);
+                        stored.first().and_then(|r| self.blob(&r[0]))
+                    });
+                    match computed {
                         Some(b) => {
                             let mut p = reader(&b);
                             let e = if p.version5()? { p.expr() } else { Err("not blr_version5".into()) };

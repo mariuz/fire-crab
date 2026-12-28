@@ -7782,6 +7782,8 @@ struct Exec<'a> {
     /// a relation of a join below, by its context, already read by the keys
     /// of the side that join is joined to ([Exec::open_within_by_keys])
     opened: Vec<(u8, Vec<Vec<StreamFrame>>)>,
+    /// what the next scan of a join source is to keep
+    keep: Option<Keep>,
     changes: Vec<Change>,
     affected: Affected,
     /// blr_for loops open around the statement running now
@@ -8285,6 +8287,7 @@ fn bind_and_execute_mode_inner(
         part: None,
         pushed: Vec::new(),
         opened: Vec::new(),
+        keep: None,
         changes: Vec::new(),
         affected: Affected::default(),
         for_depth: 0,
@@ -9707,7 +9710,7 @@ impl<'a> Exec<'a> {
         let (mut from, mut pages) = (0usize, 4usize);
         let mut more = true;
         while more && kept.len() < asked {
-            let part = self.scan_relation_pages(name, wanted.as_deref().map(|v| v.as_slice()), from..from + pages)?;
+            let part = self.scan_relation_pages(name, wanted.as_deref().map(|v| v.as_slice()), from..from + pages, None)?;
             more = part.1;
             let bindings = part.0.into_iter().map(&frame).collect();
             kept.extend(self.filter_rows(rse, bindings, asked - kept.len())?);
@@ -11222,9 +11225,55 @@ impl<'a> Exec<'a> {
         if let (JoinSource::Nested(inner), Some(on)) = (src, on) {
             self.place_by_keys(inner, on, driver)?;
         }
+        self.keep = self.keys_to_keep(src, on, driver)?;
         let rows = self.open_source(src);
+        self.keep = None;
         self.opened.truncate(mark);
         rows
+    }
+
+    /// The keys of `driver`, already open, that a scan of `src` is to keep the
+    /// rows of: where an equality of the ON joins them to an exact-numeric
+    /// column of it. The rows left out match nothing, as those
+    /// [Exec::open_by_keys] does not fetch. None where they are too many to
+    /// be worth asking.
+    fn keys_to_keep(&mut self, src: &JoinSource, on: Option<&Bool>, driver: &[Vec<StreamFrame>]) -> Result<Option<Keep>, String> {
+        use fire_crab_ods::format::dtype;
+        let (JoinSource::Rel(js), Some(on), Some(first)) = (src, on, driver.first()) else { return Ok(None) };
+        let ctx: Vec<u8> = first.iter().map(|f| f.context).collect();
+        if ctx.is_empty() || ctx.contains(&js.context) {
+            return Ok(None);
+        }
+        let Some((drive_key, Expr::Field(_, field))) = equi_key(on, &ctx, &[js.context]) else { return Ok(None) };
+        let Some(table) = self.table(&js.name) else { return Ok(None) };
+        // (a row this request wrote is not the file's)
+        if self.overlay.contains_key(&table.rel) || self.stored.contains(&table.rel) {
+            return Ok(None);
+        }
+        if self.rows_about(table.rel) <= driver.len() as u64 * 4 {
+            return Ok(None);
+        }
+        let Some(fid) = table.fids.get(field.trim_end()).copied() else { return Ok(None) };
+        let exact = |d: &fire_crab_ods::format::Descriptor| matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64);
+        // (under any format: a column that was a text is not compared as it is stored)
+        if !table.formats.iter().all(|(_, descs)| descs.get(fid).is_none_or(exact)) {
+            return Ok(None);
+        }
+        if self.wanted(js.context, &js.name).is_some_and(|w| !w.get(fid).copied().unwrap_or(false)) {
+            return Ok(None);
+        }
+        let mut keys = std::collections::HashSet::default();
+        for binding in driver {
+            let v = self.with_binding(binding, |ex| ex.eval(&drive_key))?;
+            if matches!(v, Value::Null) {
+                continue;
+            }
+            match num_parts(&v).and_then(|_| probe_key(&v)).flatten() {
+                Some(k) => keys.insert(k),
+                None => return Ok(None),
+            };
+        }
+        Ok(Some(Keep { fid, keys }))
     }
 
     /// The relation under `s` that `on` joins to `driver`, read by the
@@ -11483,6 +11532,7 @@ impl<'a> Exec<'a> {
                 if let Some(rows) = self.open_keyed(src, true)? {
                     return Ok(rows);
                 }
+                let keep = self.keep.take();
                 let w = self.wanted(js.context, &js.name);
                 let w = w.as_deref().map(|v| v.as_slice());
                 // (a small one costs little to scan again)
@@ -11493,11 +11543,11 @@ impl<'a> Exec<'a> {
                 });
                 match part {
                     Some(pages) => {
-                        let (rows, more) = self.scan_relation_pages(&js.name, w, pages)?;
+                        let (rows, more) = self.scan_relation_pages(&js.name, w, pages, keep.as_ref())?;
                         self.part.iter_mut().for_each(|p| p.more = more);
                         rows
                     }
-                    None => self.scan_relation_wanted(&js.name, w)?,
+                    None => self.scan_relation_pages(&js.name, w, 0..usize::MAX, keep.as_ref())?.0,
                 }
             }
                 .into_iter()
@@ -13864,13 +13914,13 @@ impl<'a> Exec<'a> {
     }
 
     fn scan_relation_wanted(&mut self, name: &str, wanted: Option<&[bool]>) -> Result<Vec<RowHit>, String> {
-        Ok(self.scan_relation_pages(name, wanted, 0..usize::MAX)?.0)
+        Ok(self.scan_relation_pages(name, wanted, 0..usize::MAX, None)?.0)
     }
 
     /// ...a part of its data pages, and whether there are more
     /// ([fire_crab_ods::tra::visible_rows_each]) - a part only of a relation
     /// this request has not written.
-    fn scan_relation_pages(&mut self, name: &str, wanted: Option<&[bool]>, pages: std::ops::Range<usize>) -> Result<(Vec<RowHit>, bool), String> {
+    fn scan_relation_pages(&mut self, name: &str, wanted: Option<&[bool]>, pages: std::ops::Range<usize>, keep: Option<&Keep>) -> Result<(Vec<RowHit>, bool), String> {
         let rel = resolve_relation(self.file, self.page_size, name)
             .ok_or_else(|| format!("relation {} not found", name))?;
         self.has_pages(rel, name)?;
@@ -13899,14 +13949,13 @@ impl<'a> Exec<'a> {
         // image is the record's full declared length, the values are not)
         let mut rows: Vec<RowHit> = Vec::new();
         let more = visible_rows_now_each(self.file, self.page_size, rel, pages, &tips, &mut |vr| {
-            rows.push(RowHit {
-                row: match wanted {
-                    Some(w) => fire_crab_ods::format::present_record_wanted(&vr.image, vr.format, &formats, &newest_defaults, w),
-                    None => fire_crab_ods::format::present_record(&vr.image, vr.format, &formats, &newest_defaults),
-                },
-                recno: vr.recno,
-                txn: vr.txn,
-            })
+            let row = match wanted {
+                Some(w) => fire_crab_ods::format::present_record_wanted(&vr.image, vr.format, &formats, &newest_defaults, w),
+                None => fire_crab_ods::format::present_record(&vr.image, vr.format, &formats, &newest_defaults),
+            };
+            if keep.is_none_or(|k| k.keeps(&row)) {
+                rows.push(RowHit { row, recno: vr.recno, txn: vr.txn })
+            }
         });
         // an old row whose value the newest format cannot PRESENT rides as
         // OutOfRange; the engine raises 22003 LAZILY, only where that value
@@ -16637,6 +16686,24 @@ enum HKey {
 /// ([Exec::field_entry]).
 type FieldIds = QuickMap<String, QuickMap<String, (usize, Option<Result<std::rc::Rc<Expr>, String>>)>>;
 type QuickMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<KeyHasher>>;
+
+/// The rows of a scan worth keeping: those whose column is one of the keys.
+struct Keep {
+    fid: usize,
+    keys: std::collections::HashSet<HKey, std::hash::BuildHasherDefault<KeyHasher>>,
+}
+
+impl Keep {
+    fn keeps(&self, row: &[Value]) -> bool {
+        match row.get(self.fid) {
+            // (a value out of the range of the newest format fails the scan)
+            _ if row.iter().any(|v| matches!(v, Value::OutOfRange)) => true,
+            Some(v @ (Value::Int(_) | Value::Scaled(..) | Value::Int128(..))) => hash_key(v).flatten().is_none_or(|k| self.keys.contains(&k)),
+            Some(Value::Null) => false,
+            _ => true,
+        }
+    }
+}
 
 /// A side's rows by their join key, in row order under each: one map entry
 /// and one link per row, where a list per key was an allocation per row.

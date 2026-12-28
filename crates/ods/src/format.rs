@@ -1614,6 +1614,16 @@ pub fn present_field(v: &Value, stored: &Descriptor, newest: &Descriptor) -> Opt
             _ => None,
         };
     }
+    // a number, a date or a truth value under a text descriptor: its text
+    // (the engine's MOV: 2.50, 2020-01-02, TRUE), a CHAR padded
+    if matches!(newest.dtype, dtype::TEXT | dtype::VARYING) && !matches!(stored.dtype, dtype::TEXT | dtype::VARYING) {
+        let text = match v {
+            Value::Null | Value::Text(_) | Value::Blob(..) | Value::Unsupported(_) | Value::OutOfRange => return None,
+            v => v.render(),
+        };
+        let nw = crate::intl::char_length(newest.dtype, newest.length, newest.sub_type);
+        return Some(Value::Text(if newest.dtype == dtype::TEXT { crate::intl::fit_char(&text, nw) } else { text }));
+    }
     if stored.dtype == dtype::SQL_DATE && newest.dtype == dtype::TIMESTAMP {
         return match v {
             Value::Date(d) => Some(Value::Timestamp(*d, 0)),
@@ -1625,7 +1635,12 @@ pub fn present_field(v: &Value, stored: &Descriptor, newest: &Descriptor) -> Opt
         let nw = crate::intl::char_length(newest.dtype, newest.length, newest.sub_type);
         if nw != sw {
             if let Value::Text(t) = v {
-                return Some(Value::Text(crate::intl::fit_char(t, nw)));
+                let mut t = crate::intl::fit_char(t, nw);
+                // (a CHAR of OCTETS is filled with zero bytes)
+                if crate::intl::charset_id(newest.sub_type) == crate::intl::CS_OCTETS && nw > sw {
+                    t = t.chars().take(sw).chain(std::iter::repeat_n('\0', nw - sw)).collect();
+                }
+                return Some(Value::Text(t));
             }
         }
         return None;

@@ -202,6 +202,24 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-29 — a column that becomes a text, joins by the keys of the other side (`ods`, `exe`, `wire`)
+
+- **`ALTER TABLE .. ALTER .. TYPE VARCHAR(n)` of a number, a date, a time or a BOOLEAN** was refused. Rows stored
+  before read as their text (`present_field`); the catalog has the character set (NONE for what was no text, the
+  column's own for a text), no precision, and the engine's DYN 207, 208 and 89 where it refuses. The same of a domain.
+- **An indexed column** is retyped, and its index built again; the tree it replaces goes at the commit
+  (`RemoveIndexTree`). Before, INTEGER to DOUBLE over an index was refused.
+- A text retyped to a longer one kept a wrong RDB$FIELD_LENGTH where its character set was not the database's.
+- An UPDATE of a row stored before a retype lays the retyped columns out as they are read.
+- **A whole-number function beside a decimal** (`CHAR_LENGTH(V) * 1.5`, `EXTRACT(YEAR FROM D) / 2.0`, `N / MOD(X, 4)`)
+  was refused.
+- **Speed.** Every number in a statement was asked for as if it named a view, reading RDB$RELATIONS and leaving an entry in
+  memory until the next DDL. A view's definition is held between statements. A join side without an index keeps
+  only the rows that match the other side's keys as it is scanned (`Exec::keys_to_keep`). Measured per statement
+  (v0.5.83, now, the engine): a SELECT by key 1.04, 0.76, 0.75 ms; by key through a view 3.5, 0.95, 0.90 ms;
+  a join of one row to 40,000 27.8, 8.5, 11.7 ms.
+- Gates: `coltext`, `joinkeys`, `intscale`; ddlref cell 6 promoted.
+
 ## v0.5.83 — 2026-12-28
 
 Every EXECUTE BLOCK runs compiled, also over views. MIN, MAX and FIRST read one

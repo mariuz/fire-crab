@@ -3269,7 +3269,11 @@ pub fn alter_domain_type(
         dtype: old_dtype,
         scale: old_scale,
         length: old_dsc_len,
-        sub_type: old_sub,
+        // (a text's is its character set)
+        sub_type: match old_dtype {
+            crate::format::dtype::TEXT | crate::format::dtype::VARYING => domain_charset_id(file, page_size, &want).unwrap_or(0) as i16,
+            _ => old_sub,
+        },
         flags: 0,
         offset: 0,
     };
@@ -3277,12 +3281,8 @@ pub fn alter_domain_type(
     // the guards it takes it: over every column of this domain no index and
     // nothing compiled from the old type
     let wider = || -> Result<bool, String> {
-        let mut old = old_desc.clone();
-        if matches!(old.dtype, crate::format::dtype::TEXT | crate::format::dtype::VARYING) {
-            old.sub_type = domain_charset_id(file, page_size, &want).unwrap_or(0) as i16;
-        }
         let precision = domain_facts(file, page_size).get(&want).and_then(|d| d.precision).unwrap_or(0);
-        if !column_type_change_extended(&old, new_col, (old_sub as i64, precision)) {
+        if !column_type_change_extended(&old_desc, new_col, (old_sub as i64, precision)) {
             return Ok(false);
         }
         for (t, c) in &domain_dependents(file, page_size, &want)? {
@@ -3293,6 +3293,9 @@ pub fn alter_domain_type(
         Ok(true)
     };
     if !type_change_supported(&old_desc, new_col) && !wider()? {
+        if let Some(why) = retype_refusal(&old_desc, new_col, &want) {
+            return Err(why);
+        }
         return Err(format!(
             "cannot change datatype for domain {}; conversion not supported",
             want
@@ -3369,6 +3372,10 @@ pub fn alter_domain_type(
     }
     if let Some(cl) = new_col.char_len {
         patch_field(&mut f_image, "RDB$CHARACTER_LENGTH", SysVal::I(cl as i64))?;
+        patch_field(&mut f_image, "RDB$CHARACTER_SET_ID", SysVal::I(new_col.charset_id.unwrap_or(0) as i64))?;
+        patch_field(&mut f_image, "RDB$COLLATION_ID", SysVal::I(collation_of(new_col)))?;
+        let fid = f_fid("RDB$FIELD_PRECISION").ok_or("no RDB$FIELD_PRECISION column")?;
+        f_image[fid / 8] |= 1 << (fid % 8);
     }
     dml::update_records(file, page_size, 2, &[(fpage, fslot, f_image)], f_format_no)?;
     // every dependent table gets ONE new format version with all its
@@ -4050,10 +4057,13 @@ fn column_type_change_extended(old: &Descriptor, new: &ColumnDef, (old_sub, old_
         dtype::TIMESTAMP => o == dtype::SQL_DATE || o == dtype::TIMESTAMP,
         dtype::TEXT | dtype::VARYING => {
             if !matches!(o, dtype::TEXT | dtype::VARYING) {
-                return false;
+                return retype_text_chars(old).is_some_and(|need| new_text_chars(new) >= need);
             }
             let old_cs = (old.sub_type as u16 & 0xFF) as u8;
-            if new.charset_id.is_some_and(|c| c != old_cs) {
+            // (into UTF8 from a set this server reads by its table: every
+            // character is there, and the value is held as characters)
+            let new_cs = new.charset_id.unwrap_or(0);
+            if new_cs != old_cs && !(new_cs == crate::intl::CS_UTF8 && crate::intl::tabled(old_cs)) {
                 return false;
             }
             let old_chars = crate::intl::char_length(o, old.length, old.sub_type);
@@ -4062,6 +4072,64 @@ fn column_type_change_extended(old: &Descriptor, new: &ColumnDef, (old_sub, old_
         }
         _ => false,
     }
+}
+
+/// How many characters a column needs to take the values of `old` as text:
+/// DSC_string_length (common/dsc.cpp), what checkUpdate asks of a new CHAR
+/// or VARCHAR. None for what has no text (a BLOB, an ARRAY).
+fn retype_text_chars(old: &Descriptor) -> Option<u16> {
+    use crate::format::dtype::*;
+    const TZ_NAME: u16 = 32;
+    let plain = match old.dtype {
+        TEXT | VARYING => return Some(crate::intl::char_length(old.dtype, old.length, old.sub_type) as u16),
+        SHORT => 6,
+        LONG => 11,
+        REAL => 15,
+        DOUBLE => 24,
+        SQL_DATE => 10,
+        SQL_TIME => 13,
+        TIMESTAMP => 25,
+        INT64 => 20,
+        BOOLEAN => 5,
+        DEC64 => 23,
+        DEC128 => 42,
+        INT128 => 47,
+        SQL_TIME_TZ => 14 + TZ_NAME,
+        TIMESTAMP_TZ => 26 + TZ_NAME,
+        _ => return None,
+    };
+    let point = matches!(old.dtype, SHORT | LONG | INT64 | INT128) && old.scale < 0;
+    Some(plain + point as u16)
+}
+
+/// Why the engine refuses to retype `old` to `new` (checkUpdate), in the words
+/// the server knows its DYN 207 to 210 by; None where it does not.
+fn retype_refusal(old: &Descriptor, new: &ColumnDef, name: &str) -> Option<String> {
+    use crate::format::dtype::*;
+    let blob = |d: u8| matches!(d, BLOB | ARRAY);
+    let temporal = matches!(old.dtype, SQL_DATE | SQL_TIME | SQL_TIME_TZ | TIMESTAMP | TIMESTAMP_TZ | BOOLEAN);
+    if blob(old.dtype) || (blob(new.dtype) && !temporal) {
+        return Some(format!("changing datatype of BLOB or ARRAY column {} is not supported", name));
+    }
+    match engine_retype_dtype_refusal(old.dtype, new.dtype) {
+        Some(209) => Some(format!(
+            "cannot change datatype for {}; conversion from base type {} to {} is not supported",
+            name,
+            dsc_dtype_name(old.dtype),
+            dsc_dtype_name(new.dtype)
+        )),
+        Some(_) => Some(format!("cannot change datatype for column {} from a character type to a non-character type", name)),
+        None if matches!(new.dtype, TEXT | VARYING) => {
+            let need = retype_text_chars(old).filter(|need| new_text_chars(new) < *need)?;
+            Some(format!("new size specified for column {} must be at least {} characters", name, need))
+        }
+        None => None,
+    }
+}
+
+/// The characters a CHAR or VARCHAR column is declared with.
+fn new_text_chars(new: &ColumnDef) -> u16 {
+    new.char_len.map_or_else(|| crate::intl::char_length(new.dtype, new.length, new.sub_type) as u16, |c| c as u16)
 }
 
 /// The engine's name for a dtype in DYN 209 (`DSC_dtype_names`,
@@ -4136,7 +4204,9 @@ fn type_change_supported(old: &Descriptor, new: &ColumnDef) -> bool {
     }
     // text: same kind (CHAR or VARCHAR), same or longer
     match (old.dtype, new.dtype) {
-        (dtype::TEXT, dtype::TEXT) | (dtype::VARYING, dtype::VARYING) => new.length >= old.length,
+        (dtype::TEXT, dtype::TEXT) | (dtype::VARYING, dtype::VARYING) => {
+            crate::intl::charset_id(old.sub_type) == new.charset_id.unwrap_or(0) && new.length >= old.length
+        }
         _ => false,
     }
 }
@@ -4183,34 +4253,35 @@ pub fn alter_table_alter_column_type(
         .max_by_key(|(n, _)| *n)
         .ok_or("relation has no format")?;
     let old_desc = cur_descs.get(fid).ok_or("field beyond format")?;
+    // A TEXT TYPE THAT NAMES NO CHARACTER SET keeps the column's own, and is of
+    // NONE where the column was no text - not the database's default (measured
+    // in a UTF8 database: INTEGER to VARCHAR(12) is 12 octets of set 0)
+    let mut kept = new_col.clone();
+    if matches!(kept.dtype, crate::format::dtype::TEXT | crate::format::dtype::VARYING) && kept.charset_id.is_none() {
+        let text = matches!(old_desc.dtype, crate::format::dtype::TEXT | crate::format::dtype::VARYING);
+        let cs = if text { crate::intl::charset_id(old_desc.sub_type) } else { crate::intl::CS_NONE };
+        let bytes = kept.char_len.unwrap_or(0) as u16 * crate::intl::bytes_per_char(cs) as u16;
+        kept.charset_id = Some(cs);
+        kept.sub_type = (kept.sub_type & !0xFF) | cs as i16;
+        kept.length = if kept.dtype == crate::format::dtype::VARYING { bytes + 2 } else { bytes };
+    }
+    let new_col = &kept;
     // the widenings this path always took, or - over a column no index
     // reads, whose stored values the readers PRESENT in the new type
     // (crate::format::present_field) - the engine's wider matrix
     // ([column_type_change_extended])
     // (...and no view, CHECK or computed column reads - whose own
     // formats and compiled expressions were built over the old type)
-    if !type_change_supported(old_desc, new_col)
+    // (an index over it is built again, of the new type's keys)
+    let same_keys = type_change_supported(old_desc, new_col);
+    let rebuilt = if same_keys { Vec::new() } else { indices_containing(file, page_size, &table, &col_up)? };
+    if !same_keys
         && !(column_type_change_extended(old_desc, new_col, column_field_precision(file, page_size, &table, &col_up))
-            && indices_containing(file, page_size, &table, &col_up)?.is_empty()
             && column_dependent(file, page_size, &table, &col_up)?.is_none())
     {
         // the engine refuses the pair itself: its reason, its type names
-        match engine_retype_dtype_refusal(old_desc.dtype, new_col.dtype) {
-            Some(209) => {
-                return Err(format!(
-                    "cannot change datatype for {}; conversion from base type {} to {} is not supported",
-                    col_up,
-                    dsc_dtype_name(old_desc.dtype),
-                    dsc_dtype_name(new_col.dtype)
-                ))
-            }
-            Some(_) => {
-                return Err(format!(
-                    "cannot change datatype for column {} from a character type to a non-character type",
-                    col_up
-                ))
-            }
-            None => {}
+        if let Some(why) = retype_refusal(old_desc, new_col, &col_up) {
+            return Err(why);
         }
         return Err(format!(
             "cannot change datatype for {}; conversion not supported",
@@ -4357,6 +4428,13 @@ pub fn alter_table_alter_column_type(
             f_image[fid / 8] |= 1 << (fid % 8);
         }
     }
+    // ...and a text has its character set, its collation and no precision
+    if new_col.char_len.is_some() {
+        patch_field(&mut f_image, "RDB$CHARACTER_SET_ID", SysVal::I(new_col.charset_id.unwrap_or(0) as i64))?;
+        patch_field(&mut f_image, "RDB$COLLATION_ID", SysVal::I(collation_of(new_col)))?;
+        let fid = f_fid("RDB$FIELD_PRECISION").ok_or("no RDB$FIELD_PRECISION column")?;
+        f_image[fid / 8] |= 1 << (fid % 8);
+    }
     if let Some(p) = new_col.precision {
         // the engine retypes precision too (probed: INTEGER ->
         // NUMERIC(12) sets 12; int -> int keeps 0)
@@ -4367,7 +4445,8 @@ pub fn alter_table_alter_column_type(
     }
     dml::update_records(file, page_size, 2, &[(fpage, fslot, f_image)], f_format_no)?;
 
-    // the column's own collation is cleared, whatever the type (measured)
+    // the column's own collation is cleared, whatever the type - or is the
+    // one the new type names (measured)
     {
         let rel_fid = sys_fid(file, page_size, "RDB$RELATION_FIELDS", "RDB$RELATION_NAME")?;
         let fld_fid = sys_fid(file, page_size, "RDB$RELATION_FIELDS", "RDB$FIELD_NAME")?;
@@ -4378,7 +4457,13 @@ pub fn alter_table_alter_column_type(
             "RDB$RELATION_FIELDS",
             5,
             move |v| text_is(v.get(rel_fid), &want_t) && text_is(v.get(fld_fid), &want_c),
-            &[("RDB$COLLATION_ID", SysVal::Null)],
+            &[(
+                "RDB$COLLATION_ID",
+                match new_col.char_len.map(|_| collation_of(new_col)) {
+                    Some(c) if c != 0 => SysVal::I(c),
+                    _ => SysVal::Null,
+                },
+            )],
         )?;
     }
 
@@ -4407,6 +4492,18 @@ pub fn alter_table_alter_column_type(
         dispose_row_purge(file, page_size, 6, rel_page, rel_slot);
     }
 
+    for (index, _) in &rebuilt {
+        if index_row_state(file, page_size, index)?.0 == 0 {
+            let old = index_id_of(file, page_size, index)?;
+            alter_index_active(file, page_size, index, false)?;
+            alter_index_active(file, page_size, index, true)?;
+            // (no writer can key the old tree now: it goes at the commit)
+            let irt_page = file.root_page(rel).ok_or("relation has no index root page")? as u32;
+            if old != 0 && old != index_id_of(file, page_size, index)? {
+                file.ddl_deferred.push(crate::DdlDeferred::RemoveIndexTree { irt_page, rel, slot: old - 1 });
+            }
+        }
+    }
     advance_oldest_transactions(file, page_size)?;
     Ok(())
 }
@@ -10315,7 +10412,7 @@ fn sys_row_by_name(
 
 /// The index key type for a stored column (`DFW_assign_index_type`,
 /// dfw.epp:1236) - None for a type this write path cannot key.
-fn index_itype(d: &Descriptor) -> Option<u16> {
+pub fn index_itype(d: &Descriptor) -> Option<u16> {
     use crate::format::dtype;
     Some(match d.dtype {
         dtype::SHORT | dtype::LONG | dtype::REAL | dtype::DOUBLE => btw::IDX_NUMERIC,
