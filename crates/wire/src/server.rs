@@ -5285,6 +5285,22 @@ struct DbGate {
     killed: std::sync::Mutex<Vec<i32>>,
 }
 
+impl DbGate {
+    /// Was the database shut down under an attachment that began at `mine`?
+    fn kicked(&self, mine: u64) -> bool {
+        mine < self.kick_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// ...or was this connection's row deleted from `MON$ATTACHMENTS`?
+    fn kick_reason(&self, mine: u64) -> Option<i32> {
+        if self.kicked(mine) {
+            return Some(GDS_ATT_SHUT_DB_DOWN);
+        }
+        let me = session_info().attach_id?;
+        self.killed.lock().unwrap_or_else(|e| e.into_inner()).contains(&me).then_some(GDS_ATT_SHUT_KILLED)
+    }
+}
+
 /// One listener's AUXILIARY CONNECTION - the second socket an event
 /// client opens, and the only thing `op_event` is ever written to.
 ///
@@ -6045,27 +6061,17 @@ impl Database {
     /// statement answers `isc_att_shutdown` and does no work - see
     /// [DbGate::kick_gen].
     fn kicked(&self) -> bool {
-        self.my_kick_gen
-            < self.attachments.kick_gen.load(std::sync::atomic::Ordering::SeqCst)
+        self.attachments.kicked(self.my_kick_gen)
     }
 
     /// Why this attachment's next request answers `isc_att_shutdown`,
     /// when it does: the database was shut down under it ([kicked]), or
     /// an administrator deleted its row from `MON$ATTACHMENTS`.
     fn kick_reason(&self) -> Option<i32> {
-        if self.kicked() {
-            return Some(GDS_ATT_SHUT_DB_DOWN);
-        }
-        if SESSION_INFO.with(|s| s.borrow().idled_out) {
+        if !self.kicked() && SESSION_INFO.with(|s| s.borrow().idled_out) {
             return Some(GDS_ATT_SHUT_IDLE);
         }
-        let me = session_info().attach_id?;
-        self.attachments
-            .killed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&me)
-            .then_some(GDS_ATT_SHUT_KILLED)
+        self.attachments.kick_reason(self.my_kick_gen)
     }
 
     /// The header's shutdown mode - `hdr_shutdown_mode`, the byte at
@@ -44209,6 +44215,9 @@ enum Interrupt {
     None,
     Cancelled,
     Memory,
+    /// the attachment is to go: the database shut down under it, or its row
+    /// deleted from MON$ATTACHMENTS ([Database::kick_reason])
+    Shutdown(i32),
 }
 
 thread_local! {
@@ -44217,6 +44226,8 @@ thread_local! {
     /// `fb_cancel_disable` (isql's state between statements): a raise is
     /// ignored (jrd.cpp JRD_cancel_operation)
     static CANCEL_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// what says that this connection's attachment is to go
+    static GATE: std::cell::RefCell<Option<(std::sync::Arc<DbGate>, u64)>> = const { std::cell::RefCell::new(None) };
     static POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// a raise that came during a call which ended without taking it: the
     /// attachment's next call raises it (the engine's ATT_cancel_raise,
@@ -44282,7 +44293,8 @@ const FB_CANCEL_RAISE: i32 = 3;
 const INTERRUPT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A statement begins (or a fetch of it): from here on it can be ended.
-fn arm_interrupts(s: &TcpStream, dec: &Option<Rc4>) {
+fn arm_interrupts(s: &TcpStream, dec: &Option<Rc4>, db: Option<&Database>) {
+    GATE.with(|g| *g.borrow_mut() = db.map(|d| (d.attachments.clone(), d.my_kick_gen)));
     INTERRUPT.with(|i| i.set(Interrupt::None));
     let next = std::time::Instant::now() + INTERRUPT_EVERY;
     CANCEL_WATCH.with(|c| {
@@ -44328,12 +44340,23 @@ fn poll_interrupts() -> bool {
             Interrupt::Cancelled
         } else if memory_exhausted() {
             Interrupt::Memory
+        } else if let Some(why) = told_to_go() {
+            Interrupt::Shutdown(why)
         } else {
             Interrupt::None
         }
     });
     INTERRUPT.with(|i| i.set(why));
     why != Interrupt::None
+}
+
+/// [Database::kick_reason], asked while a statement runs.
+fn told_to_go() -> Option<i32> {
+    GATE.with(|g| {
+        let g = g.borrow();
+        let (gate, mine) = g.as_ref()?;
+        gate.kick_reason(*mine)
+    })
 }
 
 /// Is an op_cancel that raises the next thing on the wire?
@@ -44460,6 +44483,7 @@ fn timed_out_err() -> EvalErr {
     match INTERRUPT.with(|i| i.get()) {
         Interrupt::Cancelled => EvalErr::Cancelled,
         Interrupt::Memory => EvalErr::MemoryExhausted,
+        Interrupt::Shutdown(why) => EvalErr::AttShutdown(why),
         Interrupt::None => EvalErr::StatementTimeout(TIMEOUT_CODE.with(|c| c.get())),
     }
 }
@@ -150406,6 +150430,8 @@ fn exe_runtime(e: &str) -> Option<EvalErr> {
 /// runs asks for these (one with nested routines): any other is run again
 /// by the source interpreter, which raises them in its own words.
 fn exe_runtime_write(e: &str) -> Option<EvalErr> {
+    // (the mark of a trigger's error is not a word of it)
+    let e = e.strip_suffix(fire_crab_exe::IN_TRIGGER).unwrap_or(e);
     if let Some(known) = exe_runtime(e) {
         return Some(known);
     }
@@ -162712,7 +162738,7 @@ fn after_auth(
                     read_int(&mut s, &mut dec)?; // p_sqlst_flags
                 }
                 arm_deadline(statement_deadline(0));
-                arm_interrupts(&s, &dec);
+                arm_interrupts(&s, &dec, database.as_ref());
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
                 // (an INSERT's index keys may be a user collation's, and
                 // nothing before it may have asked for one)
@@ -162939,7 +162965,7 @@ fn after_auth(
                     read_int(&mut s, &mut dec)?; // p_sqlst_flags
                 }
                 arm_deadline(statement_deadline(0));
-                arm_interrupts(&s, &dec);
+                arm_interrupts(&s, &dec, database.as_ref());
                 CURRENT_ATT_CS.with(|c| c.set(att_cs.id));
                 // (an INSERT's index keys may be a user collation's, and
                 // nothing before it may have asked for one)
@@ -163887,7 +163913,7 @@ fn after_auth(
                     None => deadlines.remove(&cur_stmt),
                 };
                 arm_deadline(deadline);
-                arm_interrupts(&s, &dec);
+                arm_interrupts(&s, &dec, database.as_ref());
                 if let Some(d) = database.as_mut() {
                     d.statement_begins();
                 }
@@ -165499,7 +165525,7 @@ fn after_auth(
                 // execute come ahead of the error they were kept with)
                 let owed = matches!(&*plan, Plan::ProcRows { then: Some(e), .. } if ends_the_statement(e));
                 arm_deadline(if owed { None } else { deadlines.get(&cur_stmt).copied() });
-                arm_interrupts(&s, &dec);
+                arm_interrupts(&s, &dec, database.as_ref());
                 if let Err(e) = check_deadline() {
                     respond_eval_error(&mut s, &mut enc, &e)?;
                     continue;
@@ -167683,7 +167709,7 @@ fn after_auth(
                     None => deadlines.remove(&cur_stmt),
                 };
                 arm_deadline(deadline);
-                arm_interrupts(&s, &dec);
+                arm_interrupts(&s, &dec, database.as_ref());
                 if let Some(d) = database.as_mut() {
                     d.statement_begins();
                 }

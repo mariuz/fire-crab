@@ -230,6 +230,10 @@ The upstream suite: 1271 of 2893.
   writes over 512 MB of text runs in the source interpreter. 200,000 rows of a
   `VARCHAR(32000)` need 6.4 GB unpacked, and ended the server once blocks ran
   compiled (upstream's `core_2966`). Gate `widerows`.
+- **A running statement ends when its attachment is deleted from
+  `MON$ATTACHMENTS`**, or its database is shut down: a query, and a loop on the
+  compiled route, too. Only the source interpreter's loops asked. Gate
+  `stmttimeout`, which now deletes it once the statement runs.
 
 ## v0.5.81 — 2026-12-28
 

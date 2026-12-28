@@ -120,10 +120,11 @@ both "4 a loop of 1,500,000 steps" "SET TERM ^;
 EXECUTE BLOCK RETURNS (N INTEGER) AS BEGIN N = 0; WHILE (N < 1500000) DO N = N + 1; SUSPEND; END^" "1500000"
 # (the statement's own error: what isql says of the lost connection
 # afterwards - the engine's 08006 - is not compared)
-killed() { # <database> - a runaway block, and its attachment deleted from another
+killed() { # <database> <statement> - one that runs away, and its attachment deleted from another once it runs
     local o="/tmp/stmttimeout-kill-$PORT.out" k i=0
-    printf 'SET TERM ^;\nEXECUTE BLOCK RETURNS (N BIGINT) AS BEGIN N = 0; WHILE (1 = 1) DO N = N + 1; SUSPEND; END^\n' \
+    printf 'SET TERM ^;\n%s^\n' "$2" \
         | timeout -s KILL 30 "$ISQL" -q -user "$U" -pas "$P" "$1" > "$o" 2>&1 & k=$!
+    sleep 1
     while [ $i -lt 50 ]; do
         printf 'DELETE FROM MON$ATTACHMENTS WHERE MON$ATTACHMENT_ID <> CURRENT_CONNECTION;\nCOMMIT;\n' \
             | "$ISQL" -q -user "$U" -pas "$P" "$1" > /dev/null 2>&1
@@ -133,9 +134,15 @@ killed() { # <database> - a runaway block, and its attachment deleted from anoth
     wait $k 2>/dev/null
     tr -d '\r' < "$o" | grep -a -v -E '^[= ]*$' | grep -a -E '08003|shutdown|Killed' | sort -u | tr '\n' '|'; rm -f "$o"
 }
-ran=$((ran + 1)); e=$(killed "127.0.0.1/$REAL:$ENG"); c=$(killed "127.0.0.1/$PORT:$FC")
-if [ -n "$e" ] && [ "$c" = "$e" ]; then echo "OK   4 a runaway loop ends with its attachment [$e]"
-else echo "DIFF 4 a runaway loop ends with its attachment"; echo "     eng: [$e]"; echo "     fc:  [$c]"; fail=1; fi
+while IFS='~' read -r what sql; do
+    ran=$((ran + 1)); e=$(killed "127.0.0.1/$REAL:$ENG" "$sql"); c=$(killed "127.0.0.1/$PORT:$FC" "$sql")
+    if [ -n "$e" ] && [ "$c" = "$e" ]; then echo "OK   4 $what ends with its attachment [$e]"
+    else echo "DIFF 4 $what ends with its attachment"; echo "     eng: [$e]"; echo "     fc:  [$c]"; fail=1; fi
+done <<'Q'
+a runaway loop~EXECUTE BLOCK RETURNS (N BIGINT) AS BEGIN N = 0; WHILE (1 = 1) DO N = N + 1; SUSPEND; END
+a loop that writes~EXECUTE BLOCK AS DECLARE N BIGINT = 0; BEGIN WHILE (1 = 1) DO BEGIN N = N + 1; UPDATE R SET ID = ID WHERE ID = -1; END WHEN ANY DO N = 0; END
+a long query~SELECT COUNT(*) FROM W A, W B, W C, W D, W E WHERE A.ID + B.ID + C.ID + D.ID + E.ID < 0
+Q
 
 kill $srv 2>/dev/null; wait $srv 2>/dev/null
 ran=$((ran + 1))
