@@ -23,6 +23,8 @@ trait Walk {
     /// a condition, before what it holds
     fn boolean(&mut self, _b: &mut Bool) {}
     fn stream(&mut self, _s: &mut Stream) {}
+    /// a record selection, before what it holds
+    fn rse(&mut self, _r: &mut Rse) {}
     fn side(&mut self, _s: &mut JoinSource) {}
     /// a relation read or written by its record: `MODIFY`, `ERASE`, `STORE`
     fn target(&mut self, _relation: &str) {}
@@ -117,6 +119,7 @@ fn boolean<W: Walk>(w: &mut W, b: &mut Bool) {
 }
 
 fn rse<W: Walk>(w: &mut W, r: &mut Rse) {
+    w.rse(r);
     stream(w, &mut r.stream);
     r.boolean.iter_mut().for_each(|b| boolean(w, b));
     keys(w, &mut r.sort);
@@ -358,6 +361,38 @@ fn row_streams(s: &Stream, out: &mut Vec<u8>) {
     }
 }
 
+/// Whether NULLs in every column of `streams` settle a condition against the
+/// row - as the engine reads it off the tree (`ExprNode::ignoreNulls`), with
+/// a view's column still the column it is written as.
+fn ignores_nulls(b: &Bool, streams: &[u8]) -> bool {
+    let e = |x: &Expr| value_ignores_nulls(x, streams);
+    match b {
+        Bool::Cmp(op, ..) if *op == blr::EQUIV => false,
+        Bool::Cmp(_, x, y) | Bool::Like(x, y) | Bool::Starting(x, y) => e(x) || e(y),
+        Bool::Between(x, lo, hi) => e(x) || e(lo) || e(hi),
+        Bool::And(x, y) => ignores_nulls(x, streams) || ignores_nulls(y, streams),
+        Bool::Or(x, y) => ignores_nulls(x, streams) && ignores_nulls(y, streams),
+        Bool::Not(x) => ignores_nulls(x, streams),
+        Bool::InList(x, v) => e(x) || v.iter().all(e),
+        Bool::NoRecord(_) | Bool::Missing(_) | Bool::Any(_) | Bool::UniqueRse(_) | Bool::Quantified { .. } => false,
+    }
+}
+
+fn value_ignores_nulls(x: &Expr, streams: &[u8]) -> bool {
+    let e = |x: &Expr| value_ignores_nulls(x, streams);
+    match x {
+        Expr::Field(c, _) | Expr::Fid(c, _) => streams.contains(c),
+        Expr::Derived(_, a) | Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => e(a),
+        Expr::Arith(_, a, b) => e(a) || e(b),
+        Expr::Substr(a, b, c) => e(a) || e(b) || e(c),
+        Expr::AtTz(a, zone) => e(a) || zone.as_deref().is_some_and(e),
+        Expr::GenId(_, step) => step.as_deref().is_some_and(e),
+        Expr::SysFn(_, v) => v.iter().any(e),
+        Expr::BoolAsValue(b) => ignores_nulls(b, streams),
+        _ => false,
+    }
+}
+
 /// The first walk: each stream that is a view becomes the view's rse.
 struct Streams<'e, 'a> {
     ex: &'e mut Expander<'a>,
@@ -367,6 +402,57 @@ struct Streams<'e, 'a> {
 }
 
 impl Streams<'_, '_> {
+    /// AN OUTER JOIN UNDER A WHERE THAT DROPS ITS EMPTY SIDE is a plain join
+    /// (`RseNode::pass1Source`). For a table that changes no row; a view's
+    /// column can have a value on the empty side (`COALESCE(K, 9)`), and
+    /// `WHERE V.K = 9` finds none of those rows. `above`: the conditions of the
+    /// record selections the join stands in.
+    fn plain_joins(&mut self, s: &mut Stream, above: &mut Vec<Bool>) {
+        let Stream::Join { streams, kind, .. } = s else {
+            if let Stream::Derived(r) = s {
+                let own = r.boolean.clone();
+                let n = above.len();
+                above.extend(own);
+                self.plain_joins(&mut r.stream, above);
+                above.truncate(n);
+            }
+            return;
+        };
+        if *kind != JoinKind::Inner && streams.len() == 2 && streams.iter().any(|s| self.has_view(s)) {
+            let drops = |side: &JoinSource| {
+                let mut of = Vec::new();
+                match side {
+                    JoinSource::Rel(r) => of.push(r.context),
+                    JoinSource::Nested(n) => row_streams(n, &mut of),
+                }
+                above.iter().any(|b| ignores_nulls(b, &of))
+            };
+            *kind = match (*kind, drops(&streams[0]), drops(&streams[1])) {
+                (JoinKind::Left, _, true) | (JoinKind::Right, true, _) | (JoinKind::Full, true, true) => JoinKind::Inner,
+                (JoinKind::Full, true, false) => JoinKind::Left,
+                (JoinKind::Full, false, true) => JoinKind::Right,
+                (same, ..) => same,
+            };
+        }
+        for side in streams {
+            if let JoinSource::Nested(n) = side {
+                self.plain_joins(n, above);
+            }
+        }
+    }
+
+    fn has_view(&mut self, side: &JoinSource) -> bool {
+        match side {
+            JoinSource::Rel(r) => matches!(self.ex.defined(&r.name), Ok(Some(_))),
+            JoinSource::Nested(n) => match &**n {
+                Stream::Relation { name, .. } => matches!(self.ex.defined(name), Ok(Some(_))),
+                Stream::Join { streams, .. } => streams.iter().any(|s| self.has_view(s)),
+                Stream::Derived(_) => true,
+                _ => false,
+            },
+        }
+    }
+
     fn place(&mut self, name: &str, context: u8) -> Option<Rse> {
         if self.failed.is_some() {
             return None;
@@ -405,6 +491,12 @@ impl Streams<'_, '_> {
 }
 
 impl Walk for Streams<'_, '_> {
+    fn rse(&mut self, r: &mut Rse) {
+        if self.failed.is_none() {
+            let mut above: Vec<Bool> = r.boolean.iter().cloned().collect();
+            self.plain_joins(&mut r.stream, &mut above);
+        }
+    }
     fn stream(&mut self, s: &mut Stream) {
         if let Stream::Relation { name, context } = s {
             if let Some(body) = self.place(name, *context) {

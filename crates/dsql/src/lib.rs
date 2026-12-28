@@ -8870,20 +8870,77 @@ fn emit_relation3(out: &mut Vec<u8>, name: &str) {
 /// stream only: a join, DISTINCT, ORDER BY, FIRST / SKIP, a window or a
 /// UNION is not this slice.
 pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
-    // the singular form takes an INTO: one throw-away local per column
+    let fs = view_statement(sql, ncols)?;
+    if !fs.aggregate
+        || fs.union_.is_some()
+        || !fs.joins.is_empty()
+        || !fs.windows.is_empty()
+        || fs.distinct
+        || fs.plan.is_some()
+        || fs.first.is_some()
+        || fs.skip.is_some()
+        || !fs.sort.is_empty()
+        || fs.cursor.is_some()
+        || fs.lock
+        || fs.recurse.is_some()
+    {
+        return None;
+    }
+    let mut out = vec![blr::VERSION5];
+    emit_for_rse(&mut out, &fs);
+    out.push(blr::EOC);
+    let cols = fs.col_vals.iter().map(view_column).collect();
+    Some((out, cols))
+}
+
+/// A view's column stored as an expression.
+fn view_column(v: &Val) -> Vec<u8> {
+    let mut b = vec![blr::VERSION5];
+    emit_val(&mut b, v);
+    b.push(blr::EOC);
+    b
+}
+
+/// A view's BLR and its columns' - `None` for a plain field of a stream -
+/// built as a statement's: FIRST and ORDER BY, windows, aggregates over joins,
+/// a DISTINCT of expressions, a WITH.
+#[allow(clippy::type_complexity)]
+pub fn compile_view_statement(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<Option<Vec<u8>>>)> {
+    let fs = view_statement(sql, ncols)?;
+    if fs.cursor.is_some() || fs.lock || fs.union_.is_some() || fs.recurse.is_some() {
+        return None;
+    }
+    let mut out = vec![blr::VERSION5];
+    emit_for_rse(&mut out, &fs);
+    out.push(blr::EOC);
+    let cols = fs
+        .col_vals
+        .iter()
+        .map(|v| match v {
+            Val::Field(_, n) if !of_record(n) => None,
+            v => Some(view_column(v)),
+        })
+        .collect();
+    Some((out, cols))
+}
+
+/// A view's SELECT as a body's FOR SELECT reads it, its streams from
+/// context 1.
+fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
+    // a FOR takes an INTO: one throw-away local per column
     // (the INTO leaves no trace in the rse or the map)
     let targets: Vec<String> = (0..ncols).map(|i| format!("FC_VIEW_COLUMN_{}", i)).collect();
     if ncols == 0 {
         return None;
     }
-    let text = format!("{} INTO {};", sql.trim().trim_end_matches(';'), targets.join(", "));
+    let text = format!("{} INTO {} DO EXIT;", sql.trim().trim_end_matches(';'), targets.join(", "));
     let toks = lex(&text)?;
     let mut p = P {
         t: &toks,
         i: 0,
         streams: Vec::new(),
         base: 1,
-        outer: None,
+        outer: Some(0),
         sub: None,
         agg_map: Vec::new(),
         agg_mode: false,
@@ -8934,61 +8991,13 @@ pub fn compile_view_aggregate(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<V
         return None;
     }
     p.local_vars = targets;
-    let TrigStmt::ForSel(fs) = p.select_stmt(false)? else {
+    let TrigStmt::ForSel(fs) = p.select_stmt(true)? else {
         return None;
     };
     if p.i != p.t.len() {
         return None;
     }
-    let fs = *fs;
-    if !fs.aggregate
-        || fs.union_.is_some()
-        || !fs.joins.is_empty()
-        || !fs.windows.is_empty()
-        || fs.distinct
-        || fs.plan.is_some()
-        || fs.first.is_some()
-        || fs.skip.is_some()
-        || !fs.sort.is_empty()
-        || fs.cursor.is_some()
-        || fs.lock
-        || fs.recurse.is_some()
-        || fs.col_vals.len() != ncols
-    {
-        return None;
-    }
-    let mut out = vec![blr::VERSION5, blr::RSE, 1, blr::AGGREGATE, fs.agg_ctx, blr::RSE, 1];
-    emit_stream(&mut out, &fs.stream, fs.ctx);
-    if let Some(b) = &fs.boolean {
-        out.push(blr::BOOLEAN);
-        emit_bool(&mut out, b);
-    }
-    out.push(blr::END);
-    out.push(blr::GROUP_BY);
-    out.push(fs.group_keys.len() as u8);
-    for k in &fs.group_keys {
-        emit_val(&mut out, k);
-    }
-    out.push(blr::MAP);
-    out.extend_from_slice(&(fs.map.len() as u16).to_le_bytes());
-    emit_map_entries(&mut out, &fs.map);
-    if let Some(h) = &fs.having {
-        out.push(blr::BOOLEAN);
-        emit_bool(&mut out, h);
-    }
-    out.push(blr::END);
-    out.push(blr::EOC);
-    let cols = fs
-        .col_vals
-        .iter()
-        .map(|v| {
-            let mut b = vec![blr::VERSION5];
-            emit_val(&mut b, v);
-            b.push(blr::EOC);
-            b
-        })
-        .collect();
-    Some((out, cols))
+    (fs.col_vals.len() == ncols).then_some(*fs)
 }
 
 pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
@@ -9285,6 +9294,12 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         return compile_union(&mut p);
     }
     if !p.kw("SELECT") {
+        return None;
+    }
+    // FIRST / SKIP and a window are no part of a list: [compile_view_statement]
+    if matches!(p.t.get(p.i), Some(Tok::Ident(w)) if w == "FIRST" || w == "SKIP")
+        || toks.windows(2).any(|t| matches!(t, [Tok::Ident(w), Tok::LParen | Tok::Ident(_)] if w == "OVER"))
+    {
         return None;
     }
     // the select list leaves NO trace in the view BLR (probed) -
@@ -17149,7 +17164,11 @@ impl<'a> P<'a> {
         // reference, so the guard term fell in slice 43; DISTINCT
         // as a UNION branch's own fell in slice 46 - it moved into
         // the branch above, so the union term is gone too)
-        if distinct && (aggregate || !joins.is_empty() || cursor.is_some() || lock) {
+        // ...beside a JOIN and an AGGREGATE it is that same project, over the
+        // joined streams' values and the map's fids (measured 2026-12-28)
+        // (its subqueries have streams of their own there, and the list's
+        // others: not numbered here)
+        if distinct && (cursor.is_some() || lock || col_vals.iter().any(val_has_subq)) {
             return None;
         }
         // the engine's plain-path subquery allocation (slice 54): a
@@ -23643,8 +23662,23 @@ pub fn compile_procedure_hex(sql: &str) -> Option<String> {
 /// The emitted BLR as uppercase hex - what the gate compares against
 /// isql's OCTETS rendering of `RDB$VIEW_BLR`.
 pub fn compile_view_select_hex(sql: &str) -> Option<String> {
+    // (what the view's own compiler does not take, as a statement)
+    let statement = || {
+        let toks = lex(sql.trim().trim_end_matches(';'))?;
+        let (mut depth, mut items) = (0i32, 1);
+        for t in &toks {
+            match t {
+                Tok::LParen => depth += 1,
+                Tok::RParen => depth -= 1,
+                Tok::Comma if depth == 0 => items += 1,
+                Tok::Ident(w) if depth == 0 && w == "FROM" => break,
+                _ => {}
+            }
+        }
+        compile_view_statement(sql, items).map(|(rse, _)| rse)
+    };
     Some(
-        compile_view_select(sql)?
+        compile_view_select(sql).or_else(statement)?
             .iter()
             .map(|b| format!("{:02X}", b))
             .collect(),
@@ -26141,10 +26175,6 @@ mod tests {
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR SELECT EMP_NO FROM EMPLOYEE ORDER BY EMP_NO OFFSET 1 ROW FETCH FIRST 2 ROWS ONLY ROWS 2 TO 4 INTO :R1 DO SUSPEND; END",
             // DISTINCT in the singular form: unprobed
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN SELECT DISTINCT DEPT_ID FROM EMPLOYEE INTO :R1; SUSPEND; END",
-            // DISTINCT over aggregates: unprobed
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR SELECT DISTINCT COUNT(*) FROM EMPLOYEE INTO :R1 DO SUSPEND; END",
-            // DISTINCT over a join: unprobed
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS BEGIN FOR SELECT DISTINCT A.ID FROM T A JOIN U2 B ON A.ID = B.UID INTO :R1 DO SUSPEND; END",
             // PLAN INDEX with an empty index list: malformed
             "CREATE PROCEDURE X (P1 INTEGER) RETURNS (R1 INTEGER) AS BEGIN FOR SELECT ID FROM T WHERE ID = :P1 PLAN (T INDEX ()) INTO :R1 DO SUSPEND; END",
             // PLAN over a join: unprobed

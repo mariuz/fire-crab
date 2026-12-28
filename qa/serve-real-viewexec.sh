@@ -64,13 +64,18 @@ create view x1 (id, k, n, s) as select a.id, a.k, b.n, a.s from a, b where a.id=
 create view x2 (id, k, n, s) as select a.id, a.pc, a.n, a.s from a;
 create view x3 (id, k, n, s) as select id, case when n>1 then k else -k end, iif(s is null, 1, 0), upper(s) from a;
 create view x4 (id, k, n, s) as select 1, 2, 3, 'one' from rdb$database;
+create view x5 (id, k, n, s) as select first 7 id, k, n, s from a order by id desc;
+create view x6 (id, k, n, s) as select distinct a.id, b.n, mod(a.k,3), a.s||b.s from a join b on b.id=a.id;
+create view x7 (id, k, n, s) as select id, row_number() over(order by id), sum(n) over(partition by k), s from a;
+create view x8 (id, k, n, s) as select a.id, count(*), sum(b.n), max(b.s) from a join b on b.n=a.n group by a.id;
+create view x9 (id, k, n, s) as select id, k, n, s from a where n>0 order by id rows 3 to 12;
 commit;
 SQL
 }
 statements() { # <kind>
 python3 - "$1" <<'PY'
 import re, sys
-views = "v1 v2 v3 v4 v5 v6 v7 v8 v9 w1 w2 w3 w4 w5 w6 w7 w8 w9 x1 x2 x3 x4".split()
+views = "v1 v2 v3 v4 v5 v6 v7 v8 v9 w1 w2 w3 w4 w5 w6 w7 w8 w9 x1 x2 x3 x4 x5 x6 x7 x8 x9".split()
 conds = ["", "id=5", "id=5 and n=1", "n=2", "id between 3 and 6", "k is null", "s='s1'", "s starting 's'", "s is null", "id in (1,5,9)", "id=5 or n=3",
          "not (n=2)", "k=7", "id>k", "upper(s)='S2' and k>1", "id='7'"]
 out = []
@@ -117,5 +122,96 @@ same "FIRST, EXISTS, scalar subqueries and IN over them" 4000 <<< "$SETUP $VIEW 
 $(statements else)"
 declined=$(grep -c 'exe_select declined at a view' /tmp/fc-serve-viewexec.log)
 [ "$declined" = 0 ] && echo "OK   every view expanded" || { echo "FAIL $declined statement(s) declined at a view"; grep 'declined at a view' /tmp/fc-serve-viewexec.log | sort | uniq -c | sort -rn | head -5 | cut -c1-200; fail=1; }
+# A VIEW'S EXPRESSION ON AN OUTER JOIN'S EMPTY SIDE is worked out over the
+# NULLs below it, and a WHERE that a NULL column would fail makes the join a
+# plain one. Over a collated table the wire server's own plans answer it.
+OUTER="create table a(id int, k int, s varchar(5)); create table b(id int, k int, s varchar(5) character set utf8 collate unicode_ci);
+insert into a values(1,1,'a'); insert into a values(2,2,null); insert into a values(3,null,'c'); insert into b values(1,1,'x'); insert into b values(5,2,null);
+create view v1(id,k,s,c) as select id, coalesce(k,9), coalesce(s,'none'), 3 from b;
+create view v2(id,k,s,c) as select b.id, coalesce(a.k,b.k,7), a.s||'z', iif(b.s is null,1,0) from b left join a on a.id=b.id;
+create view v3(id,k,s,c) as select v1.id, v1.k+1, v1.s, v1.c from v1;
+create view v4(id,k,s,c) as select id, coalesce(k,9), s, row_number() over(order by id) from b;
+create view v6(id,k,s,c) as select a.id, v1.k, v1.s, v1.c from a left join v1 on v1.id=a.id;
+commit;
+select a.id, v.* from a left join v1 v on v.id=a.id order by 1;
+select a.id, v.* from a left join v2 v on v.id=a.id order by 1;
+select a.id, v.* from a left join v3 v on v.id=a.id order by 1;
+select a.id, v.* from a left join v4 v on v.id=a.id order by 1;
+select a.id, v.* from a left join v6 v on v.id=a.id+1 order by 1;
+select a.id, v.* from v1 v right join a on v.id=a.id order by 1;
+select a.id, v.* from v1 v full join a on v.id=a.id order by 1,2;
+select a.id, v.* from a full join v2 v on v.id=a.id order by 1,2;
+select a.id, v.* from v3 v right join a on v.id=a.id left join v1 w on w.id=a.id and v.k=10 order by 1;
+select a.id, v.s from a left join v1 v on v.id=a.id where v.s='none' order by 1;
+select a.id, v.k from a left join v1 v on v.id=a.id where v.k=9 and a.id>1 order by 1;
+select a.id, v.k from a left join v1 v on v.id=a.id where v.k is null order by 1;
+select a.id, v.k from a left join v1 v on v.id=a.id where v.k>5 order by v.k, 1;
+select v.k, count(*), min(v.s) from a left join v1 v on v.id=a.id group by v.k order by 1;
+select a.id, d.k from a left join (select id, coalesce(k,9) k from v1) d on d.id=a.id order by 1;
+select a.id, d.k from a left join (select id, coalesce(k,9) k from b) d on d.id=a.id order by 1;
+select first 2 a.id, v.s from a left join v1 v on v.id=a.id order by v.s desc, a.id;
+select a.id, (select v.k from b left join v1 v on v.id=a.id and b.id=v.id where b.id=1) from a order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.s||''='none' order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.s||''='none' order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.s||''='none' order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where coalesce(v.s,'q')='none' order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where coalesce(v.s,'q')='none' order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where coalesce(v.s,'q')='none' order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.k+1=10 order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.k+1=10 order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.k+1=10 order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.k in (9,10) order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.k in (9,10) order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.k in (9,10) order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.k between 8 and 9 order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.k between 8 and 9 order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.k between 8 and 9 order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.k=9 or v.k=1 order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.k=9 or v.k=1 order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.k=9 or v.k=1 order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where not v.k=1 order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where not v.k=1 order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where not v.k=1 order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.s like 'n%' order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.s like 'n%' order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.s like 'n%' order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.s starting 'n' order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.s starting 'n' order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.s starting 'n' order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.s is not null order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.s is not null order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.s is not null order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.k is distinct from 1 order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.k is distinct from 1 order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.k is distinct from 1 order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.k=a.id+7 order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.k=a.id+7 order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.k=a.id+7 order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where a.id=2 and v.s='none' order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where a.id=2 and v.s='none' order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where a.id=2 and v.s='none' order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.k>all(select id from a) order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.k>all(select id from a) order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.k>all(select id from a) order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.k=(select 9 from rdb\$database) order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.k=(select 9 from rdb\$database) order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.k=(select 9 from rdb\$database) order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where exists(select 1 from a x where x.id+6=v.k) order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where exists(select 1 from a x where x.id+6=v.k) order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where exists(select 1 from a x where x.id+6=v.k) order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where upper(v.s)='NONE' order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where upper(v.s)='NONE' order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where upper(v.s)='NONE' order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.c is null order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.c is null order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.c is null order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where v.id is null and v.k=9 order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where v.id is null and v.k=9 order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where v.id is null and v.k=9 order by 1;
+select a.id, v.k, v.s from a left join v1 v on v.id=a.id where case when v.k=9 then 1 else 0 end=1 order by 1;
+select a.id, v.k, v.s from v1 v right join a on v.id=a.id where case when v.k=9 then 1 else 0 end=1 order by 1;
+select a.id, v.k, v.s from v1 v full join a on v.id=a.id where case when v.k=9 then 1 else 0 end=1 order by 1;"
+same "a view on an outer join's empty side, under each condition" 90 <<< "${OUTER/ character set utf8 collate unicode_ci/}"
+same "...the same over a collated table" 90 <<< "$OUTER"
 [ $fail = 0 ] && echo "PASS viewexec" || echo "FAIL viewexec"
 exit $fail

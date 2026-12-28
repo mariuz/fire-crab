@@ -11831,7 +11831,7 @@ impl RowSource {
                     // open the ON, exactly as join_step guards it.
                     if !matched && !(rrows.is_empty() && matches!(part.kind, JoinKind::Right)) {
                         let mut row = l.clone();
-                        row.resize(*left_width + part.width, Value::Null);
+                        row.extend(padded(&part.pad, part.width));
                         if open(&lgate, &row)? {
                             part.on.matches(&row)?;
                         }
@@ -11854,7 +11854,7 @@ impl RowSource {
                     if right_matched[ri] {
                         continue;
                     }
-                    let mut row = vec![Value::Null; *left_width];
+                    let mut row = padded(&part.pad_left, *left_width);
                     row.extend(r.iter().cloned());
                     if open(&rgate, &row)? {
                         part.on.matches(&row)?;
@@ -13939,6 +13939,11 @@ struct TxSlot {
 #[derive(Clone)]
 struct JoinPart {
     kind: JoinKind,
+    /// what this side's columns hold in a row it has no partner for: empty
+    /// for all NULL, else a view's own columns ([view_pad])
+    pad: Vec<Value>,
+    /// the same of everything to its left (a RIGHT or a FULL join's rows)
+    pad_left: Vec<Value>,
     /// where this side's rows come from - a relation to scan, or an
     /// inner plan when the side is a DERIVED TABLE
     src: RowSource,
@@ -39061,6 +39066,14 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     // EVERY column (a plain group key too) a computed BLR over its map
     // ([fire_crab_dsql::compile_view_aggregate])
     let agg = with_routine_default_cs(|| fire_crab_dsql::compile_view_aggregate(&compiled, out_cols.len()));
+    // ...and what the view's own compilers do not take, as a statement
+    // ([fire_crab_dsql::compile_view_statement])
+    let statement = || {
+        fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &compiled));
+        let c = with_routine_default_cs(|| fire_crab_dsql::compile_view_statement(&compiled, out_cols.len()));
+        fire_crab_dsql::set_catalog(Vec::new());
+        c
+    };
     let col_blrs = match &agg {
         Some((_, c)) => c.iter().cloned().map(Some).collect(),
         // (a bare name over two streams resolves through the catalog, as
@@ -39073,10 +39086,13 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
             c
         } {
             Some(c) => c,
-            None => {
-                tr("the column BLR (outside the dsql crate's surface)");
-                return None;
-            }
+            None => match statement() {
+                Some((_, c)) => c,
+                None => {
+                    tr("the column BLR (outside the dsql crate's surface)");
+                    return None;
+                }
+            },
         },
     };
     if col_blrs.len() != out_cols.len() {
@@ -39106,7 +39122,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
                     .is_some_and(|rc| computed_sources(dbr, rel).contains_key(&(rc.field_id as usize))),
                 _ => false,
             };
-        let plain = agg.is_none() && c.fname.as_deref() != Some(KEY_NAME) && (c.expr.is_none() || bare_computed) && c.relation.is_some() && c.fname.is_some();
+        let plain = agg.is_none() && col_blrs[i].is_none() && c.fname.as_deref() != Some(KEY_NAME) && (c.expr.is_none() || bare_computed) && c.relation.is_some() && c.fname.is_some();
         if plain {
             let base_table = c.relation.clone().unwrap_or_default();
             let base_field = c.fname.clone().unwrap_or_default();
@@ -39147,7 +39163,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     }
     let blr = match agg {
         Some((b, _)) => b,
-        None => match with_routine_default_cs(|| fire_crab_dsql::compile_view_select(&compiled)) {
+        None => match with_routine_default_cs(|| fire_crab_dsql::compile_view_select(&compiled)).or_else(|| statement().map(|(b, _)| b)) {
             Some(b) => b,
             None => {
                 tr("the BLR (outside the dsql crate's surface)");
@@ -59326,6 +59342,8 @@ fn is_qualified_col(body: &str) -> bool {
 /// table name behind an alias), the relation's columns and newest
 /// descriptors, and this side's offset into the combined row.
 struct JoinSide {
+    /// its columns in a row without a partner; empty for all NULL ([view_pad])
+    pad: Vec<Value>,
     key: String,
     /// the schema a 3-PART qualifier must name to reach this side: the
     /// relation's own schema, and only for an UNALIASED table or view
@@ -60435,6 +60453,81 @@ fn mark_dec_nan_keys(on: &mut Predicate, offset: usize, part_width: usize) {
     }
 }
 
+/// A comparison one of whose sides is NULL with the window's columns, as the
+/// engine reads it off the tree (`ExprNode::ignoreNulls`): not through a
+/// conditional, a subquery or a stored function.
+fn cmp_ignores_nulls(t: &Term, win: &std::ops::Range<usize>) -> bool {
+    fn value(e: &Expr, win: &std::ops::Range<usize>) -> bool {
+        match e {
+            Expr::Col(i) | Expr::BlobText(i, _) => win.contains(i),
+            Expr::Neg(a)
+            | Expr::Cast(a, ..)
+            | Expr::TextNum(a, _)
+            | Expr::TextNumKey(a, _)
+            | Expr::TextBool(a, _)
+            | Expr::CollKey(a, _)
+            | Expr::CollCanon(a, ..)
+            | Expr::Collate(a, _)
+            | Expr::OctKey(a, _)
+            | Expr::CarrierEnc(a, _)
+            | Expr::CarrierDec(a, ..) => value(a, win),
+            Expr::Bin(a, _, b) | Expr::Concat(a, b) => value(a, win) || value(b, win),
+            Expr::Func(_, args) => args.iter().any(|a| value(a, win)),
+            _ => false,
+        }
+    }
+    matches!(t, Term::ExprCond(c) if matches!(c.as_ref(), Cond2::Cmp(l, _, r) if value(l, win) || value(r, win)))
+}
+
+/// A join side's columns where it has no row ([JoinPart::pad]).
+fn padded(pad: &[Value], width: usize) -> Vec<Value> {
+    if pad.is_empty() { vec![Value::Null; width] } else { pad.to_vec() }
+}
+
+/// A view's columns in a joined row it gives nothing to. The engine takes a
+/// view for its own SELECT, so an expression of it is evaluated over the NULLs
+/// of the tables below: `COALESCE(S, 'none')` reads 'none' there, not NULL.
+/// One that reads no column (`3`) is NULL. Empty for a view with neither.
+fn view_pad(db: &Database, inner: &Plan) -> Vec<Value> {
+    let (cols, below) = match inner {
+        Plan::Project { cols, .. } => (cols, Vec::new()),
+        Plan::Join { cols, base_width, parts, .. } => {
+            let mut row = vec![Value::Null; *base_width];
+            parts.iter().for_each(|p| row.extend(padded(&p.pad, p.width)));
+            (cols, row)
+        }
+        // a view over a view
+        Plan::Derived { inner, cols, .. }
+            if cols.iter().filter_map(|c| c.relation.as_deref()).next().is_some_and(|r| is_view(db, r)) =>
+        {
+            (cols, view_pad(db, inner))
+        }
+        _ => return Vec::new(),
+    };
+    let width = cols.iter().filter_map(|c| c.expr.as_ref().and_then(expr_max_col)).max().map_or(0, |m| m + 1);
+    let mut row = below;
+    row.resize(row.len().max(width), Value::Null);
+    let pad: Vec<Value> = cols
+        .iter()
+        .map(|c| match &c.expr {
+            Some(e) if expr_has_col(e) => e.eval(&row).unwrap_or(Value::Null),
+            Some(_) => Value::Null,
+            None => row.get(c.field_id).cloned().unwrap_or(Value::Null),
+        })
+        .collect();
+    if pad.iter().all(|v| matches!(v, Value::Null)) { Vec::new() } else { pad }
+}
+
+/// The last column an expression reads.
+fn expr_max_col(e: &Expr) -> Option<usize> {
+    let top = std::cell::Cell::new(None);
+    expr_reads(e, &|fid| {
+        top.set(top.get().max(Some(fid as usize)));
+        false
+    });
+    top.get()
+}
+
 /// A view or derived side the engine FLATTENS to one base relation, when
 /// its inner plan is a PURE PROJECTION of a single table - no WHERE,
 /// order, generator or window, each of which is a transform the flatten
@@ -61056,6 +61149,7 @@ fn plan_join_bound(
             // row source: the side's own columns cannot answer it
             let base_fids = side_base_fids(Some(&inner), &inner_cols);
             sides.push(JoinSide {
+                pad: Vec::new(),
                 // an UNNAMED derived side keys on the EMPTY name: a
                 // qualifier is always a written identifier, so nothing
                 // can ever bind to it - which is the engine's rule
@@ -61103,6 +61197,7 @@ fn plan_join_bound(
             let flatten = build_flatten(db, &inner);
             let base_fids = side_base_fids(Some(&inner), &view_cols);
             sides.push(JoinSide {
+                pad: view_pad(db, &inner),
                 key: tr.key().to_string(),
                 // a view is a relation like any other, and an ALIAS
                 // kills the 3-part binding as it kills the bare one
@@ -61135,6 +61230,7 @@ fn plan_join_bound(
                 let (columns, descs) = derived_view(bcols);
                 let offset: usize = sides.iter().map(|s: &JoinSide| s.descs.len()).sum();
                 sides.push(JoinSide {
+                    pad: Vec::new(),
                     key: tr.key().to_string(),
                     // a CTE lives in the statement, not in a schema
                     schema: None,
@@ -61230,6 +61326,7 @@ fn plan_join_bound(
             let flatten = build_flatten(db, &inner);
             let base_fids = side_base_fids(Some(&inner), &tcols);
             sides.push(JoinSide {
+                pad: Vec::new(),
                 key: tr.key().to_string(),
                 schema: tr.alias.is_none().then(|| relation_schema(db, &tr.table)).flatten(),
                 src: RowSource::PlanRows(std::rc::Rc::new(inner)),
@@ -61265,6 +61362,7 @@ fn plan_join_bound(
             formats: formats.clone(),
         });
         sides.push(JoinSide {
+            pad: Vec::new(),
             key: tr.key().to_string(),
             schema: tr.alias.is_none().then(|| relation_schema(db, &tr.table)).flatten(),
             src: RowSource::TableScan {
@@ -61465,6 +61563,12 @@ fn plan_join_bound(
             None
         };
         parts.push(JoinPart {
+            pad: sides[k + 1].pad.clone(),
+            pad_left: if matches!(kind, JoinKind::Right | JoinKind::Full) && sides[..=k].iter().any(|s| !s.pad.is_empty()) {
+                sides[..=k].iter().flat_map(|s| padded(&s.pad, s.descs.len())).collect()
+            } else {
+                Vec::new()
+            },
             kind: *kind,
             src: sides[k + 1].src.clone(),
             width: sides[k + 1].descs.len(),
@@ -61543,11 +61647,25 @@ fn plan_join_bound(
     // the strict conversion grammar. That last is the point: `LEFT JOIN
     // … WHERE J1.A = J2.T` answered here and raised on the engine.
     if let Some(f) = filter.as_ref() {
-        if f.groups.len() == 1 {
+        if f.groups.len() == 1 || parts.iter().any(|p| !p.pad.is_empty() || !p.pad_left.is_empty()) {
             let mut at = sides[0].descs.len();
             for p in parts.iter_mut() {
                 let win = at..at + p.width;
-                if matches!(p.kind, JoinKind::Left)
+                // a view's column may have a value on the empty side, so there
+                // a FULL and a RIGHT join change their rows too, and `IS NOT
+                // NULL` drops none of them (`ExprNode::ignoreNulls`)
+                if !p.pad.is_empty() || !p.pad_left.is_empty() {
+                    let drops = |win: &std::ops::Range<usize>| {
+                        f.groups.iter().all(|g| g.iter().any(|t| !matches!(t, Term::IsNotNull(_)) && (null_rejecting(t, win) || cmp_ignores_nulls(t, win))))
+                    };
+                    p.kind = match (p.kind, drops(&(0..at)), drops(&win)) {
+                        (JoinKind::Left, _, true) | (JoinKind::Right, true, _) | (JoinKind::Full, true, true) => JoinKind::Inner,
+                        (JoinKind::Full, true, false) => JoinKind::Left,
+                        (JoinKind::Full, false, true) => JoinKind::Right,
+                        (kind, ..) => kind,
+                    };
+                } else if f.groups.len() == 1
+                    && matches!(p.kind, JoinKind::Left)
                     && f.groups[0].iter().any(|t| null_rejecting(t, &win))
                 {
                     p.kind = JoinKind::Inner;
@@ -90783,7 +90901,7 @@ impl JoinCursor {
             // RIGHT drops it, an empty last side does not open the ON at all
             if !matched && !(side.len() == 0 && matches!(part.kind, JoinKind::Right)) {
                 let mut row = acc_row.clone();
-                row.resize(*mirror_left_width + part.width, Value::Null);
+                row.extend(padded(&part.pad, part.width));
                 if match lgate {
                     None => true,
                     Some(p) => p.matches(&row)?,
@@ -90828,7 +90946,7 @@ impl JoinCursor {
             if right_matched[ri] {
                 continue;
             }
-            let mut row = vec![Value::Null; *mirror_left_width];
+            let mut row = padded(&part.pad_left, *mirror_left_width);
             row.extend(side.get(ri)?);
             if match rgate {
                 None => true,
@@ -91602,7 +91720,7 @@ impl OpenLaw {
         if let Some(s) = &self.inner {
             if !matches!(part.kind, JoinKind::Right) {
                 let mut row = l.to_vec();
-                row.resize(acc_width + part.width, Value::Null);
+                row.extend(padded(&part.pad, part.width));
                 if Self::gate(&self.lgate, &row)? && Self::gate(&self.on_lgate, &row)? {
                     return Err(EvalErr::ConversionError(Some(s.clone())));
                 }
@@ -91621,7 +91739,7 @@ impl OpenLaw {
         let _ = part;
         if let Some(s) = &self.left {
             for r in rrows {
-                let mut row = vec![Value::Null; acc_width];
+                let mut row = padded(&part.pad_left, acc_width);
                 row.extend(r.iter().cloned());
                 if Self::gate(&self.rgate, &row)? && Self::gate(&self.on_rgate, &row)? {
                     return Err(EvalErr::ConversionError(Some(s.clone())));
@@ -91746,7 +91864,7 @@ fn join_step(
         // discarded - with no partner the row cannot match.
         if !matched && !(rrows.is_empty() && matches!(part.kind, JoinKind::Right)) {
             let mut row = l.clone();
-            row.resize(acc_width + part.width, Value::Null);
+            row.extend(padded(&part.pad, part.width));
             if open(&lgate, &row)? {
                 part.on.matches(&row)?;
             }
@@ -91761,7 +91879,7 @@ fn join_step(
             if right_matched[ri] {
                 continue;
             }
-            let mut row = vec![Value::Null; acc_width];
+            let mut row = padded(&part.pad_left, acc_width);
             row.extend(r.iter().cloned());
             // the mirror of the rule above: a RIGHT (or the
             // right-preserved pass of a FULL) join walks the RIGHT
@@ -172627,6 +172745,8 @@ mod tests {
         // does, which is the part that has no analogue anywhere else.
         let part = |kind: JoinKind, on: bool| {
             Box::new(JoinPart {
+                pad: Vec::new(),
+                pad_left: Vec::new(),
                 kind,
                 src: RowSource::Rows(Vec::new()),
                 width: 2,
@@ -175747,6 +175867,7 @@ mod tests {
         let d = |dtype| Descriptor { dtype, scale: 0, length: 0, sub_type: 0, flags: 0, offset: 0 };
         [
             JoinSide {
+                pad: Vec::new(),
                 key: "E".into(),
                 // aliased, so no 3-part binding (an alias is exclusive)
                 schema: None,
@@ -175768,6 +175889,7 @@ mod tests {
                 flatten: None,
             },
             JoinSide {
+                pad: Vec::new(),
                 key: "D".into(),
                 schema: None,
                 src: RowSource::TableScan { rel: 11, formats: vec![(1, vec![d(dtype::LONG), d(dtype::VARYING)])], width: None, decode_len: usize::MAX },
@@ -175853,6 +175975,8 @@ mod tests {
         // the FOLD itself: one step of it, with the padding rule. The
         // accumulated side is two columns wide, the new side one.
         let part = |kind| JoinPart {
+            pad: Vec::new(),
+            pad_left: Vec::new(),
             kind,
             src: RowSource::Rows(Vec::new()),
             width: 1,
@@ -175987,6 +176111,8 @@ mod tests {
     #[test]
     fn join_step_per_outer_row_concatenates_to_the_whole_pass_for_left() {
         let part = JoinPart {
+            pad: Vec::new(),
+            pad_left: Vec::new(),
             kind: JoinKind::Left,
             src: RowSource::Rows(Vec::new()),
             width: 1,
@@ -176033,6 +176159,8 @@ mod tests {
     fn join_step_evaluates_the_on_over_an_empty_inner_stream() {
         // ON acc[1] = new[2] AND <raiser gated on acc[0]>
         let raiser_part = |kind| JoinPart {
+            pad: Vec::new(),
+            pad_left: Vec::new(),
             kind,
             src: RowSource::Rows(Vec::new()),
             width: 1,
@@ -176072,6 +176200,8 @@ mod tests {
         // ... and a FALSE conjunct short-circuits it (probed: `ON A.ID =
         // B.ID AND A.ID = -1 AND A.N = 'x'` answers every row padded)
         let sc_part = JoinPart {
+            pad: Vec::new(),
+            pad_left: Vec::new(),
             kind: JoinKind::Left,
             src: RowSource::Rows(Vec::new()),
             width: 1,
@@ -176094,6 +176224,8 @@ mod tests {
         // RIGHT with an EMPTY accumulated side: the right stream is the
         // outer one, so a raiser gated on ITS column fires
         let rt_raiser = JoinPart {
+            pad: Vec::new(),
+            pad_left: Vec::new(),
             kind: JoinKind::Right,
             src: RowSource::Rows(Vec::new()),
             width: 1,
@@ -176118,6 +176250,8 @@ mod tests {
     fn join_step_evaluates_the_on_for_a_partnerless_row() {
         // ON acc[1] = new[2] AND <raiser gated on acc[0]>
         let raiser_part = |kind| JoinPart {
+            pad: Vec::new(),
+            pad_left: Vec::new(),
             kind,
             src: RowSource::Rows(Vec::new()),
             width: 1,
@@ -176259,6 +176393,8 @@ mod tests {
         let rows = side_rows();
         let keys = vec![ProbeKey { out_pos: 1, outer: Expr::Col(0) }];
         let part = JoinPart {
+            pad: Vec::new(),
+            pad_left: Vec::new(),
             kind: JoinKind::Inner,
             src: RowSource::Rows(rows.clone()),
             width: 2,
