@@ -9397,7 +9397,7 @@ impl<'a> Exec<'a> {
     /// filtered; None for any other rse.
     /// ...and over a join, the relation that drives it read so.
     fn open_first(&mut self, rse: &Rse) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
-        if !(rse.sort.is_empty() && rse.project.is_empty() && rse.plan_indices.is_empty()) || rse.lock || rse.singular {
+        if !(rse.project.is_empty() && rse.plan_indices.is_empty()) || rse.lock || rse.singular {
             return Ok(None);
         }
         // a derived table or a view that only filters: its filter first
@@ -9411,6 +9411,9 @@ impl<'a> Exec<'a> {
                 (a, b) => a.or(b),
             };
             return self.open_first(&Rse { stream: inner.stream.clone(), boolean, ..rse.clone() });
+        }
+        if !rse.sort.is_empty() {
+            return self.open_in_order(rse);
         }
         if let Stream::Union { context, branches } = &rse.stream {
             let Some(asked) = self.rows_asked(rse) else { return Ok(None) };
@@ -9475,6 +9478,132 @@ impl<'a> Exec<'a> {
             from += pages;
             pages *= 2;
         }
+        Ok(Some(kept))
+    }
+
+    /// FIRST n .. ORDER BY a column with an index in that order: the index is
+    /// walked from its first entry until n rows have passed (the engine's
+    /// navigation). Only where the order leaves no doubt: rows of equal keys
+    /// among them, or too many read for the few that pass, and the sort
+    /// decides as before.
+    fn open_in_order(&mut self, rse: &Rse) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
+        use fire_crab_ods::btw;
+        use fire_crab_ods::format::dtype;
+        const MOST: usize = 5000;
+        let (Stream::Relation { name, context }, [key]) = (&rse.stream, &rse.sort[..]) else { return Ok(None) };
+        let Expr::Field(c, field) = &key.expr else { return Ok(None) };
+        if c != context || key.nulls.is_some() || self.pushed_to(*context).is_some() || self.opened.iter().any(|(c, _)| c == context) {
+            return Ok(None);
+        }
+        let Some(asked) = self.rows_asked(rse).filter(|n| *n < MOST) else { return Ok(None) };
+        let Some(table) = self.table(name) else { return Ok(None) };
+        let rel = table.rel;
+        if self.overlay.contains_key(&rel) || self.stored.contains(&rel) {
+            return Ok(None);
+        }
+        let Some(fid) = table.fids.get(field.trim_end()).copied() else { return Ok(None) };
+        let Some(scale) = table.descs.get(fid).filter(|d| matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64)).map(|d| d.scale) else {
+            return Ok(None);
+        };
+        // (a condition another index serves finds its rows faster)
+        match self.served(&table, *context, rse.boolean.as_ref()) {
+            Served::No => {}
+            Served::By(by) => {
+                let mut w = FieldWalker::default();
+                by.iter().for_each(|b| w.boolean(b));
+                if w.exact.values().flatten().any(|f| f.trim_end() != field.trim_end()) {
+                    return Ok(None);
+                }
+            }
+            Served::Unknown => return Ok(None),
+        }
+        let Some(irt) = fire_crab_ods::btr::find_index_root(self.file, self.page_size, rel) else { return Ok(None) };
+        let tips = self.tip_chain()?;
+        let Some((id, itype, unique)) = irt.live_entries().filter(|e| e.key_count == 1 && !e.is_dropping(Some(&tips))).find_map(|e| {
+            let (segs, flags) = btw::index_segments(self.file, self.page_size, rel, e.id, 1)?;
+            let plain = flags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) == 0 && (flags & btw::IRT_DESCENDING != 0) == key.desc;
+            (plain && segs.first()?.0 as usize == fid).then_some((e.id, segs[0].1, flags & btw::IRT_UNIQUE != 0))
+        }) else {
+            return Ok(None);
+        };
+        let key_of = |v: &Value| btw::build_index_key(&[btw::KeySeg { itype, value: v, scale, charset: 0 }], key.desc, unique).map(|k| k.0);
+        // where the walk may begin: at the condition's own bound, if it has
+        // one on this side (`ID > :LAST ORDER BY ID`)
+        let mut lo: Option<Vec<u8>> = None;
+        let mut over = Vec::new();
+        conjuncts_of(rse.boolean.as_ref(), &mut over);
+        for b in over {
+            let Bool::Cmp(op, x, y) = b else { continue };
+            let is_key = |e: &Expr| matches!(e, Expr::Field(c, f) if c == context && f.trim_end() == field.trim_end());
+            let plain = |e: &Expr| matches!(e, Expr::Literal(_) | Expr::Parameter(..) | Expr::Variable(_));
+            let above = matches!(*op, blr::GTR | blr::GEQ);
+            let below = matches!(*op, blr::LSS | blr::LEQ);
+            let value = if is_key(x) && plain(y) && if key.desc { below } else { above } {
+                y
+            } else if is_key(y) && plain(x) && if key.desc { above } else { below } {
+                x
+            } else {
+                continue;
+            };
+            let v = self.eval(value)?;
+            let Some((raw, sc)) = num_parts(&v) else { continue };
+            let Some(at) = exe_rescale(raw, sc, scale).filter(|r| exe_rescale(*r, scale, sc) == Some(raw)) else { continue };
+            lo = key_of(&mk_num(at, scale)).or(lo);
+        }
+        let wanted = self.wanted(*context, name);
+        let frame = relation_frame_of(name, *context);
+        let mut kept: Vec<Vec<StreamFrame>> = Vec::new();
+        let mut last: Option<(Vec<u8>, u64)> = None;
+        let (mut read, mut batch) = (0usize, asked + 16);
+        // (one more than asked for: is it of the last one's key?)
+        while kept.len() <= asked {
+            let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
+            let from = last.as_ref().map(|l| &l.0[..]).or(lo.as_deref()).map(|k| (k, true));
+            let mut waiting = last.is_some();
+            let walked = fire_crab_ods::btr::for_each_in_range(self.file, self.page_size, rel, id, from, None, key.desc, |k, n| {
+                if waiting {
+                    // (of the last batch's last key: those behind it)
+                    let l = last.as_ref().expect("the last entry");
+                    if k == &l.0[..] && n <= l.1 {
+                        return true;
+                    }
+                    waiting = false;
+                }
+                // (a key changed and changed back is there twice)
+                if entries.last().is_none_or(|e| e.1 != n || e.0 != k) {
+                    entries.push((k.to_vec(), n));
+                }
+                entries.len() < batch
+            });
+            if walked.is_none() {
+                return Ok(None);
+            }
+            let Some(end) = entries.last().cloned() else { break };
+            read += entries.len();
+            if read > MOST * 2 {
+                return Ok(None);
+            }
+            let found = self.fetch_by_recno(rel, &table.formats, entries.iter().map(|e| e.1).collect(), wanted.as_deref().map(|v| v.as_slice()))?;
+            let mut rows = Vec::new();
+            for (k, n) in &entries {
+                let Ok(i) = found.binary_search_by_key(n, |h| h.recno) else { continue };
+                let v = found[i].row.get(fid).unwrap_or(&Value::Null);
+                match key_of(v) {
+                    // an entry of an older version is not the row's place
+                    Some(now) if now != *k => {}
+                    Some(_) => rows.push(frame(RowHit { row: found[i].row.clone(), recno: *n, txn: found[i].txn })),
+                    None => return Ok(None),
+                }
+            }
+            kept.extend(self.filter_rows(rse, rows, asked + 1 - kept.len())?);
+            last = Some(end);
+            batch *= 4;
+        }
+        let of = |b: &Vec<StreamFrame>| b[0].row.get(fid).cloned();
+        if kept.windows(2).any(|w| of(&w[0]) == of(&w[1])) {
+            return Ok(None);
+        }
+        kept.truncate(asked);
         Ok(Some(kept))
     }
 
