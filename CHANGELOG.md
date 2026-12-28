@@ -214,7 +214,16 @@ The upstream suite: 1271 of 2893.
 - **A condition over a UNION** in a derived table goes to each branch, which an index can then answer, and
   FIRST stops at the branch that has enough rows. A branch without rows has its say in the columns' types.
 - **FIRST stops the reading** under a derived table and a join: 1 ms from 170 to 900.
-- Queries through a VIEW have none of this yet: they are answered by the other route.
+- **A view is expanded into the query that reads it**, from `RDB$VIEW_BLR` as the engine does, so all of the above
+  holds through a view: its conditions reach an index, FIRST stops. On 300,000 rows: 2 to 8 ms from 450 to 1,400.
+- **A side of a join is read by the other's keys wherever its table stands**: under a view's or a derived table's
+  own WHERE, in a join inside it, in a UNION's branch, in a GROUP BY of the key. 5 to 10 ms from 300 to 950.
+- **A view's expression on the empty side of an outer join** is worked out over the NULLs below it, as the engine
+  does: `COALESCE(S, 'none')` reads `none` there, and it read NULL. A WHERE that a NULL column would fail makes the
+  join a plain one.
+- **`CREATE VIEW`** takes FIRST / SKIP / ROWS, windows, DISTINCT and aggregates over joins and expressions; bodies
+  and queries take DISTINCT over a join and beside an aggregate. The stored BLR is the engine's.
+- `COALESCE` over texts, a negated column and a number written as text (`ID = '7'`) go the compiled route.
 - **An index retrieval no longer decodes every data page** of the table to learn where its records lie: the
   pointer page says it. A single-row UPDATE in a table of 26 MB takes 0.50 ms of the server's time, from 0.78.
 - **A recursive CTE plans its recursive member once**, not for each row, and it is checked when no row starts it.
@@ -229,7 +238,7 @@ The upstream suite: 1271 of 2893.
 - **A column that a derived table or a CTE does not have** is told as the engine tells it, -206 with its name,
   line and column, and one that two of them have as 42702.
 - `qa/pretest.sh`: the unit tests of what changed and the short gates, before a sweep.
-- Gates: `altercheck`, `dbkey`, `derivedname`, `joinwhere`, `subjoin`, `unionwhere`.
+- Gates: `altercheck`, `dbkey`, `derivedname`, `joinwhere`, `subjoin`, `unionwhere`, `viewexec`.
 
 ## v0.5.80 — 2026-12-27
 

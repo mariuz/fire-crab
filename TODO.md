@@ -408,6 +408,11 @@ tests that met one:
 - [ ] Service starts not framed (21): trace sessions (action 22), validate / repair, `local_backup`.
 - [x] A self-referencing CTE beside another CTE (14): see the recursive-CTE line above (the plain-CTE
       half answers since 2026-12-17, the rest since 2026-12-17 through `plan_walks_literal`).
+- [x] Views expanded from `RDB$VIEW_BLR` on the compiled route; the select compiled as a statement (2026-12-28, `viewexec`).
+      Left: `WITH` in a view, `FIRST (<expression>)`, DISTINCT beside a subquery in its list; an aggregate's expression
+      (`COALESCE(MAX(K), 9)`) on an outer join's empty side where the wire's plans answer it (collated tables: `view_pad`);
+      FIRST with an ORDER BY an index gives, in a view or a derived table (reads and sorts all: 0.25 s for 2 ms),
+      `ORDER BY ID DESC` and `MAX(ID)` over an ascending index (0.3 s, the engine 0.1).
 - [ ] `CREATE VIEW` refused at a column's BLR or at the select (~35 over `V_TEST`, `V_CHECK`, ...), and
       everything that reads the view after.
 - [ ] THE ORDER A SELECT LIST'S SIDE EFFECTS RUN IN (measured 2026-12-27 on 2182): a top-level SELECT computes its items

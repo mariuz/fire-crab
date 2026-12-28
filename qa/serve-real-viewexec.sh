@@ -213,5 +213,48 @@ select a.id, v.k, v.s from v1 v right join a on v.id=a.id where case when v.k=9 
 select a.id, v.k, v.s from v1 v full join a on v.id=a.id where case when v.k=9 then 1 else 0 end=1 order by 1;"
 same "a view on an outer join's empty side, under each condition" 90 <<< "${OUTER/ character set utf8 collate unicode_ci/}"
 same "...the same over a collated table" 90 <<< "$OUTER"
+# A SIDE OF A JOIN READ BY THE OTHER'S KEYS, wherever its relation stands:
+# under a view's WHERE, a join inside, a UNION's branch, a GROUP BY.
+big() {
+cat <<'SQL'
+create table t (id int not null primary key, k int, n int, m bigint, s varchar(6));
+create index t_k on t (k); create descending index t_m on t (m);
+set term ^;
+execute block as declare i int = 0; begin
+  while (i < 4000) do begin
+    insert into t values (:i, nullif(mod(:i*7, 900), 5), mod(:i, 97), nullif(mod(:i*3, 1000), 3)-500, 's'||mod(:i, 7)); i = i + 1; end end^
+set term ;^
+commit;
+create view b1 (id, k, n) as select id, k, n from t where n<>7;
+create view b2 (id, k, n) as select a.id, b.k, a.n from t a join t b on b.id=a.id;
+create view b3 (id, k, n) as select a.id, a.k, coalesce(b.n,-1) from t a left join t b on b.id=a.id+1 and b.n>50;
+create view b4 (id, k, n) as select id, k, n from t union all select id, m, n from t where n<50;
+create view b5 (id, k, n) as select k, max(id), count(*) from t group by k;
+create view b6 (id, k, n) as select distinct id, k, 4 from t where n>3;
+create view b7 (id, k, n) as select first 50 id, k, n from t;
+create view b8 (id, k, n) as select b1.id, b5.k, b5.n from b1 join b5 on b5.id=b1.k;
+create view b9 (id, k, n) as select b.id, b.k, a.n from t a right join t b on b.id=a.id+3000;
+create view c1 (id, k, n) as select id, k, n from t union select k, id, n from t where id<900;
+create view c2 (id, k, n) as select id, k, n from t where exists (select 1 from b5 where b5.id=t.k and b5.n>4);
+commit;
+SQL
+python3 - <<'P'
+V='t b1 b2 b3 b4 b5 b6 b7 b8 b9 c1 c2'.split()
+agg='count(*), count(v.id), sum(v.id), sum(v.k), min(v.n)'
+for v in V:
+    for kind in ('', 'left ', 'right '):
+        for c in ('id', 'k'):
+            for w in ('a.n=5', 'a.id between 20 and 24', 'a.k=17 or a.id=9'):
+                print('select %s from t a %sjoin %s v on v.%s=a.id where %s;' % (agg, kind, v, c, w))
+    print('select %s from t a full join %s v on v.id=a.id where a.n=5;' % (agg, v))
+    print('select %s from t a left join %s v on v.id=a.m and v.k>3 where a.n=5;' % (agg, v))
+    # (the engine takes up to 24 s for a pair with one of these)
+    for x in V if v not in ('b8', 'b9', 'c2') else []:
+        if x in ('b8', 'b9', 'c2'): continue
+        print('select %s from t a join %s u on u.id=a.id join %s v on v.id=u.id where a.n=5;' % (agg, x, v))
+        print('select %s from t a join %s u on u.id=a.id left join %s v on v.k=u.id where a.id<30;' % (agg, x, v))
+P
+}
+same "4,000 rows: each side of a join by the other's keys" 2000 <<< "$(big)"
 [ $fail = 0 ] && echo "PASS viewexec" || echo "FAIL viewexec"
 exit $fail

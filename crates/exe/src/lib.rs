@@ -4791,6 +4791,22 @@ fn stream_contexts(s: &JoinSource) -> Vec<u8> {
     }
 }
 
+/// The relations a stream reads whole: none under a FIRST, which stops.
+fn relations_of(s: &Stream, out: &mut Vec<String>) {
+    match s {
+        Stream::Relation { name, .. } => out.push(name.clone()),
+        Stream::Join { streams, .. } => streams.iter().for_each(|side| match side {
+            JoinSource::Rel(js) => out.push(js.name.clone()),
+            JoinSource::Nested(n) => relations_of(n, out),
+        }),
+        Stream::Derived(r) if r.first.is_none() => relations_of(&r.stream, out),
+        Stream::Aggregate(a) => relations_of(&a.source.stream, out),
+        Stream::Window { source, .. } => relations_of(&source.stream, out),
+        Stream::Union { branches, .. } => branches.iter().for_each(|(r, _)| relations_of(&r.stream, out)),
+        _ => {}
+    }
+}
+
 /// The conditions a filter ANDs together.
 fn conjuncts_of<'b>(b: Option<&'b Bool>, out: &mut Vec<&'b Bool>) {
     match b {
@@ -9078,6 +9094,10 @@ impl<'a> Exec<'a> {
         plan_indices: &[String],
     ) -> Result<Vec<Vec<StreamFrame>>, String> {
         let bindings: Vec<Vec<StreamFrame>> = match stream {
+            Stream::Relation { context, .. } if self.opened.iter().any(|(c, _)| c == context) => {
+                let i = self.opened.iter().position(|(c, _)| c == context).unwrap_or(0);
+                self.opened.swap_remove(i).1
+            }
             Stream::Relation { name, context } => {
                 let pushed = self.pushed_to(*context);
                 let both = match (boolean, &pushed) {
@@ -9140,7 +9160,7 @@ impl<'a> Exec<'a> {
                                 None if acc.is_empty() => Vec::new(),
                                 None => match self.open_by_keys(src, on.as_ref(), &acc)? {
                                     Some(side) => side,
-                                    None => self.open_source(src)?,
+                                    None => self.open_within_by_keys(src, on.as_ref(), &acc)?,
                                 },
                             };
                             // AN EQUALITY CONJUNCT ACROSS THE STEP hashes the
@@ -10385,39 +10405,107 @@ impl<'a> Exec<'a> {
         }
     }
 
-    /// A join source opened whole - but where it is an INNER join itself, and
-    /// the ON joins `driver` to one of its relations, that relation by the
-    /// driver's keys, which then drives the join it is in.
+    /// A join source opened whole - but where the ON joins `driver` to a
+    /// column of a relation inside it, that relation by the driver's keys.
     fn open_within_by_keys(
         &mut self,
         src: &JoinSource,
         on: Option<&Bool>,
         driver: &[Vec<StreamFrame>],
     ) -> Result<Vec<Vec<StreamFrame>>, String> {
-        fn leaves<'s>(s: &'s JoinSource, out: &mut Vec<&'s JoinSource>) {
-            match s {
-                JoinSource::Rel(_) => out.push(s),
-                JoinSource::Nested(n) => {
-                    if let Stream::Join { streams, kind: JoinKind::Inner, .. } = &**n {
-                        streams.iter().for_each(|s| leaves(s, out));
-                    }
-                }
-            }
-        }
-        let mut within = Vec::new();
-        if matches!(src, JoinSource::Nested(_)) {
-            leaves(src, &mut within);
-        }
         let mark = self.opened.len();
-        for leaf in within {
-            if let (JoinSource::Rel(js), Some(rows)) = (leaf, self.open_by_keys(leaf, on, driver)?) {
-                self.opened.push((js.context, rows));
-                break;
-            }
+        if let (JoinSource::Nested(inner), Some(on)) = (src, on) {
+            self.place_by_keys(inner, on, driver)?;
         }
         let rows = self.open_source(src);
         self.opened.truncate(mark);
         rows
+    }
+
+    /// The relation under `s` that `on` joins to `driver`, read by the
+    /// driver's keys and kept for when `s` is opened. A row of it that matches
+    /// no key gives no row of `s` that does: so it is in an inner join, on the
+    /// side an outer join keeps, under a derived table's or a view's own
+    /// WHERE (FIRST and SKIP count the rows), in a branch of a UNION, and in a
+    /// GROUP BY of the key.
+    fn place_by_keys(&mut self, s: &Stream, on: &Bool, driver: &[Vec<StreamFrame>]) -> Result<bool, String> {
+        use fire_crab_ods::format::dtype;
+        let plain = |r: &Rse| r.first.is_none() && r.skip.is_none() && r.plan_indices.is_empty() && !r.lock;
+        // the key, where it is an output slot of a union or an aggregate
+        let slot_key = |context: u8| {
+            let of: Vec<u8> = driver.first()?.iter().map(|f| f.context).collect();
+            match equi_key(on, &of, &[context])? {
+                (key, Expr::Fid(_, slot)) => Some((key, slot)),
+                _ => None,
+            }
+        };
+        let equal = |key: &Expr, field: &Expr| Bool::Cmp(blr::EQL, key.clone(), field.clone());
+        match s {
+            Stream::Relation { name, context } => {
+                let src = JoinSource::Rel(JoinStream { name: name.clone(), context: *context });
+                let Some(rows) = self.open_by_keys(&src, Some(on), driver)? else { return Ok(false) };
+                self.opened.push((*context, rows));
+                Ok(true)
+            }
+            Stream::Join { streams, kind, .. } => {
+                let kept = match kind {
+                    JoinKind::Inner => &streams[..],
+                    JoinKind::Left => &streams[..1],
+                    JoinKind::Right => &streams[1..],
+                    JoinKind::Full => &[],
+                };
+                for side in kept {
+                    let placed = match side {
+                        JoinSource::Rel(js) => {
+                            let rows = self.open_by_keys(side, Some(on), driver)?;
+                            rows.map(|rows| self.opened.push((js.context, rows))).is_some()
+                        }
+                        JoinSource::Nested(inner) => self.place_by_keys(inner, on, driver)?,
+                    };
+                    if placed {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Stream::Derived(r) if plain(r) => self.place_by_keys(&r.stream, on, driver),
+            Stream::Union { context, branches } => {
+                let Some((key, slot)) = slot_key(*context) else { return Ok(false) };
+                // (whole numbers in every branch: compared as they are stored)
+                let mut fields = Vec::new();
+                for (r, map) in branches {
+                    let field = map.iter().find(|(s, _)| *s == slot).map(|(_, e)| e);
+                    let desc = match (field, null_frames(&r.stream)) {
+                        (Some(e @ Expr::Field(..)), Some(frames)) => {
+                            expr_desc(self.file, self.page_size, &self.msg_slots, &self.var_slots, &frames, e)
+                        }
+                        _ => None,
+                    };
+                    match (field, desc) {
+                        (Some(e), Some(d)) if matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64) => fields.push(e),
+                        _ => return Ok(false),
+                    }
+                }
+                let mut any = false;
+                for ((r, _), field) in branches.iter().zip(fields) {
+                    any |= plain(r) && self.place_by_keys(&r.stream, &equal(&key, field), driver)?;
+                }
+                Ok(any)
+            }
+            Stream::Aggregate(a) if !a.group_by.is_empty() && plain(&a.source) => {
+                let Some((key, slot)) = slot_key(a.context) else { return Ok(false) };
+                let item = a.map.iter().find(|(s, _)| *s == slot).map(|(_, m)| m);
+                match item {
+                    Some(MapItem::Value(field @ Expr::Field(c, name)))
+                        if a.group_by.iter().any(|g| matches!(g, Expr::Field(d, n) if d == c && n == name)) =>
+                    {
+                        self.place_by_keys(&a.source.stream, &equal(&key, field), driver)
+                    }
+                    _ => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
     }
 
     /// A JOIN SOURCE READ BY THE OTHER SIDE'S KEYS: where an equality of the
@@ -10533,9 +10621,16 @@ impl<'a> Exec<'a> {
                 let all = self.table(&js.name).map_or(0, |t| self.rows_about(t.rel));
                 if self.pushed.iter().any(|(c, _)| *c == js.context) { all / 4 } else { all }
             }
-            (None, JoinSource::Nested(n)) => {
-                driving_relation(n).and_then(|(name, _)| self.table(name)).map_or(0, |t| self.rows_about(t.rel))
-            }
+            (None, JoinSource::Nested(n)) => match driving_relation(n) {
+                Some((name, _)) => self.table(name).map_or(0, |t| self.rows_about(t.rel)),
+                // (a derived table, a view: what they read)
+                None => {
+                    let mut read = Vec::new();
+                    relations_of(n, &mut read);
+                    let sizes = read.iter().filter_map(|name| self.table(name).map(|t| t.rel)).collect::<Vec<_>>();
+                    sizes.into_iter().map(|rel| self.rows_about(rel)).max().unwrap_or(0)
+                }
+            },
         };
         let b_first = by_keys.0 && !by_a && (!by_keys.1 || size(b, &by_b) < size(a, &keyed_a));
         if b_first && keyed_a.is_none() {
@@ -10569,6 +10664,7 @@ impl<'a> Exec<'a> {
         };
         let side_b = match side_b {
             Some(rows) => rows,
+            None if by_keys.1 => self.open_within_by_keys(b, on, &side_a)?,
             None => self.open_source(b)?,
         };
         Ok((side_a, side_b))
