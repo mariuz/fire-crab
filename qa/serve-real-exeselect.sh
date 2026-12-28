@@ -737,7 +737,7 @@ route "62 an inner join in a derived table" served "SELECT I, V FROM (SELECT T.I
 route "62 ...a LEFT join, NULL-extended" served "SELECT I, V FROM (SELECT T.ID I, U.V V FROM T LEFT JOIN U ON U.T_ID = T.ID) D ORDER BY I, V"
 route "62 ...a USING self-join, the merged column bare" served "SELECT G, N FROM (SELECT G, A.N N FROM T A JOIN T B USING (G)) D ORDER BY G, N"
 route "62 ...an expression item over the chain" served "SELECT I, V2 FROM (SELECT T.ID I, U.V * 2 V2 FROM T JOIN U ON U.T_ID = T.ID) D ORDER BY I, V2"
-route "62 ...a comma list declines to the interpreter" declined "SELECT I, V FROM (SELECT T.ID I, U.V V FROM T, U WHERE U.T_ID = T.ID) D ORDER BY I, V"
+route "62 ...a comma list" served "SELECT I, V FROM (SELECT T.ID I, U.V V FROM T, U WHERE U.T_ID = T.ID) D ORDER BY I, V"
 
 echo "--- 63 FILTER over expression arguments (slice 63): the desugared CAST serves"
 route "63 COUNT DISTINCT over MOD with FILTER" served "SELECT G, COUNT(DISTINCT MOD(B,2)) FILTER (WHERE B > 3) C FROM T GROUP BY G ORDER BY G"

@@ -246,10 +246,16 @@ tests that met one:
       under the conditions on it alone, by an index where one serves, and the other side by its keys
       (2026-12-28, `qa/serve-real-joinwhere.sh`; 300,000 rows, `a.n = 5`: 2 ms from 900). FIRST over a scan, a
       join, a view or a derived table stops the reading. A comma list goes the compiled route.
-- [ ] ...what still reads whole: a comma list MIXED with JOIN (`FROM A, B JOIN C`) and one beside an EXISTS (the
-      compiler declines both, and the interpreter pairs every A with every B); FIRST over a UNION ALL; a FULL
-      join under a WHERE on both sides; the driver of a join is chosen by table sizes and equalities, not by the
-      engine's costs.
+- [x] SUBQUERIES beside joins, joins inside subqueries, one subquery within another, a comma list mixed with JOIN, a
+      derived table whose WHERE holds a subquery: compiled to the engine's bytes (2026-12-28, `qa/dsql-proc-blr.sh`,
+      `qa/serve-real-subjoin.sh`). A condition over a UNION goes to its branches, FIRST stops at the branch that has
+      enough (`qa/serve-real-unionwhere.sh`).
+- [ ] ...left: SINGULAR, and IN over a UNION, in the WHERE of a join; a condition (`IIF(EXISTS ..)`) among a join's
+      items; a body's variable named as a table's alias (`X` beside `FROM C X`) is refused; a subquery in a derived
+      table's items or beside its GROUP BY; two subqueries inside one; a FULL join under a WHERE on both sides reads
+      whole; the driver of a join is chosen by table sizes and equalities, not by the engine's costs.
+- [ ] WHAT THE COMPILER TAKES AND THE PLANNER REFUSES could be served, the output's types read from the compiled
+      request (`expr_desc`): the refusals above are the planner's.
 - [ ] A JOIN OF TWO LARGE SIDES (20000 x 20000 by key): 40 ms from 53 (2026-12-27), the engine 26. The hash is one
       map entry and one link per row now. Left: a row is an `Arc<Vec<Value>>` of its own and a binding a `Vec` of frames
       (malloc and free are a fifth); text and compound keys have no index path

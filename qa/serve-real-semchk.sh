@@ -295,7 +295,7 @@ pin  "1 ...(1 X, 1 X) used" "with c as (select 1 x, 1 x from rdb\$database) sele
 pin  "1 RECORDED T1.*, T2.* over a join (a refusal here) (answers since the qshape chunk)" "select * from (select t1.*, t2.* from t1 join t2 on t2.t1id = t1.id) dt;" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error|-SQL error code = -104|-Invalid command|-column ID was specified multiple times for derived table DT"
 pin  "1 ...a scalar subquery over a derived table" "select (select first 1 x.id from (select id, id from t1) x) from rdb\$database;" "$I104|-column ID $DUP X"
 err_differs "1 RECORDED LATERAL" "select * from t1 x, lateral (select x.id, x.id from rdb\$database) l;" "column ID $DUP L"
-err_differs "1 RECORDED a quoted \"id\" is the engine's -206" "select * from (select id, \"id\" from t1) dt;" "Column unknown|-\"id\""
+same "1 a quoted \"id\" is the engine's -206" "select * from (select id, \"id\" from t1) dt;" "Column unknown|-\"id\""
 err_differs "1 RECORDED inside an EXECUTE BLOCK" "$(eb 'execute block returns (n integer) as begin select count(*) from (select id, id from t1) into n; suspend; end')" "column ID $DUP <unnamed>"
 same "1 a CREATE VIEW over the pair is the catalog's 23000 (answers since the view column check)" "create view v1 as select id, id from t1;"
 err_differs "1 RECORDED CREATE PROCEDURE" "$(eb 'create procedure psem returns (n integer) as begin select count(*) from (select id, id from t1) into n; suspend; end')" "column ID $DUP <unnamed>"
@@ -645,7 +645,7 @@ refused "4c RECORDED a derived table the WHERE reads" "$RM select r.n + 1, (sele
 refused "4c RECORDED IN (a grouped subquery)" "$RM select r.n + 1, r.m from r where r.n < 3 and r.n in (select k from t3 group by k)) select * from r;"
 err_differs "4c RECORDED an aggregate in a subquery's WHERE (the engine's aggregate message)" "$RM select r.n + 1, (select 1 from t3 where max(r.m) > 1 rows 1) from r where r.n < 3) select * from r;" "cannot use aggregate or window function"
 err_differs "4c RECORDED ...GROUP BY R.N inside a subquery" "$RM select r.n + 1, (select r.n from t3 group by r.n) from r where r.n < 3) select * from r;" "Cannot use an aggregate or window function in a GROUP BY clause"
-err_differs "4c RECORDED ...COUNT(*) in an EXISTS's WHERE" "$RM select r.n + 1, r.m from r where r.n < 3 and exists (select 1 from t3 left join t2 on t2.id = t3.k where t3.k = r.n and count(*) > 0)) select * from r;" "Cannot use an aggregate or window function in a WHERE clause"
+same "4c ...COUNT(*) in an EXISTS's WHERE" "$RM select r.n + 1, r.m from r where r.n < 3 and exists (select 1 from t3 left join t2 on t2.id = t3.k where t3.k = r.n and count(*) > 0)) select * from r;" "Cannot use an aggregate or window function in a WHERE clause"
 
 echo "--- 2c. THE WARNING RIDES THE FIRST PREPARE OF A TEXT ONLY (the engine's statement cache serves a repeat silently)"
 SESS_FRESH=1
@@ -918,7 +918,7 @@ pin "1e ...DISTINCT" "select distinct (select x.x from t2 x where x.id = t.id) f
 pin "1e ...beside an EXISTS" "select (select x.s from t2 x where x.id = t.id) from t1 t where exists (select 1 from t2 z where z.t1id = t.id) order by s;" "Statement failed, SQLSTATE = 42S22|Dynamic SQL Error|-SQL error code = -206|-Column unknown|-\"S\"|-At line 1, column 122"
 pin "1e ...grouped" "select (select x.s from t2 x where x.id = t.id) from t1 t group by t.id order by s;" "Statement failed, SQLSTATE = 42S22|Dynamic SQL Error|-SQL error code = -206|-Column unknown|-\"S\"|-At line 1, column 82"
 pin "1e ...GROUP BY" "select (select x.x from t2 x where x.id = t.id) from t1 t group by x;" "Statement failed, SQLSTATE = 42S22|Dynamic SQL Error|-SQL error code = -206|-Column unknown|-\"X\"|-At line 1, column 68"
-err_differs "1e ...over a derived table" "select (select x.x from t2 x where x.id = d.id) from (select id, a from t1) d order by x;" "-\"X\"|-At line 1, column 88"
+same "1e ...over a derived table" "select (select x.x from t2 x where x.id = d.id) from (select id, a from t1) d order by x;" "-\"X\"|-At line 1, column 88"
 pin  "1e CONTROL a real alias of its name still sorts by the subquery" "select (select x.x from t2 x where x.id = t.id) as x from t1 t order by x;" "X|<null>|5|6|8|9|10"
 pin  "1e CONTROL ...ORDER BY 1 DESC" "select (select x.x from t2 x where x.id = t.id) from t1 t order by 1 desc;" "X|10|9|8|6|5|<null>"
 pin  "1e CONTROL a per-row one beside a lookup one keeps its name" "select (select x.s from t2 x where x.id = 7 - t.id), (select y.v from t1 y where y.id = t.id) from t1 t order by v;" "S V|three <null>|one Apple|two a_b%c|six apple|five banana|<null> cherry"

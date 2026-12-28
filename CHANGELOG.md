@@ -208,6 +208,11 @@ The upstream suite: 1271 of 2893.
   300,000 rows: 2 ms from 900, the engine 1.
 - **A comma list** (`FROM A, B WHERE ..`) goes the compiled route, and a table that no equality joins to those
   before it waits for one that is: 2 ms from 73 seconds.
+- **Subqueries and joins together** are compiled to the engine's bytes: a subquery in the WHERE, an ON or the
+  items of a join, joins inside a subquery, one subquery within another, a comma list mixed with JOIN, a derived
+  table whose WHERE holds a subquery. They were refused in stored bodies, and queries read them row by row.
+- **A condition over a UNION** - a view, a derived table - goes to each branch, which an index can then answer, and
+  FIRST stops at the branch that has enough rows. A branch without rows has its say in the columns' types.
 - **FIRST stops the reading** under a derived table, a view and a join: 1 ms from 170 to 900.
 - **An index retrieval no longer decodes every data page** of the table to learn where its records lie: the
   pointer page says it. A single-row UPDATE in a table of 26 MB takes 0.50 ms of the server's time, from 0.78.
@@ -223,7 +228,7 @@ The upstream suite: 1271 of 2893.
 - **A column that a derived table or a CTE does not have** is told as the engine tells it, -206 with its name,
   line and column, and one that two of them have as 42702.
 - `qa/pretest.sh`: the unit tests of what changed and the short gates, before a sweep.
-- Gates: `altercheck`, `dbkey`, `derivedname`, `joinwhere`.
+- Gates: `altercheck`, `dbkey`, `derivedname`, `joinwhere`, `subjoin`, `unionwhere`.
 
 ## v0.5.80 — 2026-12-27
 

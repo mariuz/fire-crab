@@ -4815,7 +4815,7 @@ fn push_down(stream: &Stream, over: &[&Bool], outer: &[u8], out: &mut Vec<(u8, B
         }
     };
     match stream {
-        Stream::Relation { context, .. } => to(*context, over, out),
+        Stream::Relation { context, .. } | Stream::Union { context, .. } => to(*context, over, out),
         Stream::Derived(inner) if inner.first.is_none() && inner.skip.is_none() && inner.project.is_empty() => {
             // (its own filter goes with its own opening)
             push_down(&inner.stream, over, outer, out)
@@ -4838,6 +4838,91 @@ fn push_down(stream: &Stream, over: &[&Bool], outer: &[u8], out: &mut Vec<(u8, B
             }
         }
         _ => {}
+    }
+}
+
+/// The slots of a UNION's output that a condition reads, when it is one that
+/// a branch can be asked ([on_branch]).
+fn over_slots(b: &Bool, context: u8, out: &mut Vec<u16>) -> Option<()> {
+    let mut value = |e: &Expr| -> Option<()> {
+        match e {
+            Expr::Fid(c, slot) if *c == context => out.push(*slot),
+            Expr::Fid(..) | Expr::Field(..) | Expr::Literal(_) | Expr::Parameter(..) | Expr::Variable(_) => {}
+            _ => return None,
+        }
+        Some(())
+    };
+    match b {
+        Bool::Cmp(_, x, y) | Bool::Like(x, y) | Bool::Starting(x, y) => {
+            value(x)?;
+            value(y)
+        }
+        Bool::Between(v, lo, hi) => {
+            value(v)?;
+            value(lo)?;
+            value(hi)
+        }
+        Bool::InList(v, list) => std::iter::once(v).chain(list).try_for_each(value),
+        Bool::Missing(v) => value(v),
+        Bool::Not(a) => over_slots(a, context, out),
+        Bool::And(a, b) | Bool::Or(a, b) => {
+            over_slots(a, context, out)?;
+            over_slots(b, context, out)
+        }
+        _ => None,
+    }
+}
+
+/// A condition over a UNION's output as one over a branch's own columns.
+fn on_branch(b: &Bool, context: u8, map: &[(u16, Expr)]) -> Option<Bool> {
+    let value = |e: &Expr| -> Option<Expr> {
+        match e {
+            Expr::Fid(c, slot) if *c == context => map.iter().find(|(s, _)| s == slot).map(|(_, e)| e.clone()),
+            other => Some(other.clone()),
+        }
+    };
+    let both = |a: &Bool, b: &Bool| Some((Box::new(on_branch(a, context, map)?), Box::new(on_branch(b, context, map)?)));
+    Some(match b {
+        Bool::Cmp(op, x, y) => Bool::Cmp(*op, value(x)?, value(y)?),
+        Bool::Like(x, y) => Bool::Like(value(x)?, value(y)?),
+        Bool::Starting(x, y) => Bool::Starting(value(x)?, value(y)?),
+        Bool::Between(v, lo, hi) => Bool::Between(value(v)?, value(lo)?, value(hi)?),
+        Bool::InList(v, list) => Bool::InList(value(v)?, list.iter().map(value).collect::<Option<_>>()?),
+        Bool::Missing(v) => Bool::Missing(value(v)?),
+        Bool::Not(a) => Bool::Not(Box::new(on_branch(a, context, map)?)),
+        Bool::And(a, b) => both(a, b).map(|(a, b)| Bool::And(a, b))?,
+        Bool::Or(a, b) => both(a, b).map(|(a, b)| Bool::Or(a, b))?,
+        _ => return None,
+    })
+}
+
+/// A row of NULLs of a stream of stored relations, for the types of its
+/// columns.
+fn null_frames(stream: &Stream) -> Option<Vec<StreamFrame>> {
+    let one = |name: &str, context: u8| {
+        vec![StreamFrame {
+            context,
+            relation: Some(std::sync::Arc::from(name)),
+            row: std::sync::Arc::new(Vec::new()),
+            recno: None,
+            txn: None,
+            slot_descs: None,
+        }]
+    };
+    match stream {
+        Stream::Relation { name, context } => Some(one(name, *context)),
+        Stream::Derived(inner) => null_frames(&inner.stream),
+        Stream::Join { streams, .. } => {
+            let mut all = Vec::new();
+            for src in streams {
+                all.extend(match src {
+                    JoinSource::Rel(js) => one(&js.name, js.context),
+                    JoinSource::Nested(inner) => null_frames(inner)?,
+                });
+            }
+            Some(all)
+        }
+        _ => None,
     }
 }
 
@@ -8833,6 +8918,16 @@ impl<'a> Exec<'a> {
         bindings
     }
 
+    /// The ON over a row of an outer join that found no partner, the other
+    /// side NULL: what stands beside the key raises there, as in the engine
+    /// (`ON B.ID = A.K AND A.S > 0`, S not a number: measured).
+    fn partnerless(&mut self, on: Option<&Bool>, binding: &[StreamFrame]) -> Result<(), String> {
+        if let Some(cond @ Bool::And(..)) = on {
+            self.with_binding(binding, |ex| ex.bool_eval(cond))?;
+        }
+        Ok(())
+    }
+
     /// The condition pushed down to a relation, all of it as one.
     fn pushed_to(&self, context: u8) -> Option<Bool> {
         let mine = self.pushed.iter().filter(|(c, _)| *c == context).map(|(_, b)| b.clone());
@@ -8881,6 +8976,21 @@ impl<'a> Exec<'a> {
                 (a, b) => a.or(b),
             };
             return self.open_first(&Rse { stream: inner.stream.clone(), boolean, ..rse.clone() });
+        }
+        if let Stream::Union { context, branches } = &rse.stream {
+            let Some(asked) = self.rows_asked(rse) else { return Ok(None) };
+            let mark = self.pushed.len();
+            let mut over = Vec::new();
+            conjuncts_of(rse.boolean.as_ref(), &mut over);
+            let outer: Vec<u8> = self.frames.iter().map(|f| f.context).collect();
+            push_down(&rse.stream, &over, &outer, &mut self.pushed);
+            // (a condition that stays here says nothing of how many to ask for)
+            let all = self.pushed.len() - mark == over.len();
+            let rows = if all { self.open_union(*context, branches, Some(asked)).map(Some) } else { Ok(None) };
+            self.pushed.truncate(mark);
+            let Some((rows, whole)) = rows? else { return Ok(None) };
+            let kept = self.filter_rows(rse, rows, asked)?;
+            return Ok((whole || kept.len() >= asked).then_some(kept));
         }
         let Some((name, context)) = driving_relation(&rse.stream) else { return Ok(None) };
         let Some(asked) = self.rows_asked(rse) else { return Ok(None) };
@@ -9172,6 +9282,7 @@ impl<'a> Exec<'a> {
                             if !hit {
                                 let mut binding = pad_a.clone();
                                 binding.extend(bb.iter().cloned());
+                                self.partnerless(on.as_ref(), &binding)?;
                                 out.push(binding);
                             }
                         }
@@ -9216,6 +9327,7 @@ impl<'a> Exec<'a> {
                             if !hit && matches!(kind, JoinKind::Left | JoinKind::Full) {
                                 let mut binding = ba.clone();
                                 binding.extend(pad_b.iter().cloned());
+                                self.partnerless(on.as_ref(), &binding)?;
                                 out.push(binding);
                             }
                         }
@@ -9379,77 +9491,128 @@ impl<'a> Exec<'a> {
                     .collect::<Result<_, String>>()?
             }
             Stream::Union { context, branches } => {
-                // branches concatenate in order; each row is the
-                // branch map's slot values on the union's context.
-                // The per-slot descriptors unify across branches
-                // (the engine's union output desc); an underivable
-                // slot stamps None and a sort over ties declines.
-                let mut opened: Vec<(Vec<Vec<StreamFrame>>, Vec<(u16, Expr)>)> = Vec::new();
-                for (rse, map) in branches {
-                    opened.push((self.open_rse(rse)?, map.clone()));
-                }
-                let width = opened
-                    .iter()
-                    .flat_map(|(_, m)| m.iter().map(|(sl, _)| *sl as usize + 1))
-                    .max()
-                    .unwrap_or(0);
-                let union_descs: Option<Vec<SlotDesc>> = (|| {
-                    let mut acc: Vec<Option<SlotDesc>> = vec![None; width];
-                    for (bindings, map) in &opened {
-                        let Some(frames) = bindings.first() else { continue };
-                        for (slot, e) in map {
-                            let d = expr_desc(
-                                self.file,
-                                self.page_size,
-                                &self.msg_slots,
-                                &self.var_slots,
-                                frames,
-                                e,
-                            )?;
-                            let entry = &mut acc[*slot as usize];
-                            *entry = match entry.take() {
-                                Some(a) => Some(unify_descs(&a, &d)?),
-                                None => Some(d),
-                            };
-                        }
-                    }
-                    let mut stamped = Vec::with_capacity(width);
-                    for e in acc {
-                        // a slot no branch maps: the engine's union
-                        // output still types it - LONG here
-                        stamped.push(e.unwrap_or(SlotDesc {
-                            dtype: fire_crab_ods::format::dtype::LONG,
-                            len: 4,
-                            charset: 0,
-                            coll: 0,
-                        }));
-                    }
-                    Some(stamped)
-                })();
-                let mut out = Vec::new();
-                for (bindings, map) in &opened {
-                    for binding in bindings {
-                        let row = self.with_binding(binding, |ex| {
-                            let mut row = vec![Value::Null; width];
-                            for (slot, e) in map {
-                                row[*slot as usize] = ex.eval(e)?;
-                            }
-                            Ok(row)
-                        })?;
-                        out.push(vec![StreamFrame {
-                            context: *context,
-                            relation: None,
-                            row: std::sync::Arc::new(row),
-                            recno: None,
-                            txn: None,
-                            slot_descs: union_descs.clone().map(std::sync::Arc::new),
-                        }]);
-                    }
-                }
-                out
+                self.open_union(*context, branches, None)?.0
             }
         };
         Ok(bindings)
+    }
+
+    /// The rows of a UNION's branches, one after another, under what was
+    /// pushed down to it; with `asked`, no more branches - and of a branch no
+    /// more rows - than give so many. And whether those are all there are.
+    fn open_union(
+        &mut self,
+        context: u8,
+        branches: &[(Rse, Vec<(u16, Expr)>)],
+        asked: Option<usize>,
+    ) -> Result<(Vec<Vec<StreamFrame>>, bool), String> {
+        // branches concatenate in order; each row is the
+        // branch map's slot values on the union's context.
+        // The per-slot descriptors unify across branches
+        // (the engine's union output desc); an underivable
+        // slot stamps None and a sort over ties declines.
+        let mut opened: Vec<(Vec<Vec<StreamFrame>>, Vec<(u16, Expr)>)> = Vec::new();
+        // (a branch no row comes of has its say in the types: NULLs
+        // stand for its rows)
+        let blank: Vec<Option<Vec<StreamFrame>>> = branches.iter().map(|(r, _)| null_frames(&r.stream)).collect();
+        let conds: Vec<Bool> = self.pushed.iter().filter(|(c, _)| *c == context).map(|(_, b)| b.clone()).collect();
+        let same = |ex: &Self, slot: u16| -> bool {
+            let mut one: Option<SlotDesc> = None;
+            branches.iter().zip(&blank).all(|((_, map), frames)| {
+                let (Some(frames), Some((_, e @ Expr::Field(..)))) = (frames, map.iter().find(|(s, _)| *s == slot)) else { return false };
+                let Some(d) = expr_desc(ex.file, ex.page_size, &ex.msg_slots, &ex.var_slots, frames, e) else { return false };
+                let first = one.get_or_insert(d);
+                (first.dtype, first.charset, first.coll) == (d.dtype, d.charset, d.coll)
+            })
+        };
+        let conds: Vec<&Bool> = conds.iter().filter(|b| {
+            let mut slots = Vec::new();
+            over_slots(b, context, &mut slots).is_some() && slots.iter().all(|s| same(self, *s))
+        }).collect();
+        let mut found = 0;
+        let mut whole = true;
+        for (rse, map) in branches {
+            if asked.is_some_and(|n| found >= n) {
+                whole = false;
+                opened.push((Vec::new(), map.clone()));
+                continue;
+            }
+            let plain = rse.first.is_none() && rse.skip.is_none();
+            let limit = asked.filter(|_| plain && rse.project.is_empty() && rse.sort.is_empty()).map(|n| n - found);
+            let rows = if limit.is_none() && (conds.is_empty() || !plain) {
+                self.open_rse(rse)?
+            } else {
+                let mine = conds.iter().filter_map(|b| on_branch(b, context, map));
+                let boolean = rse.boolean.clone().into_iter().chain(mine).reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
+                let first = match limit {
+                    Some(n) => Some(Expr::Literal(Value::Int(n as i64))),
+                    None => rse.first.clone(),
+                };
+                self.open_rse(&Rse { boolean, first, ..rse.clone() })?
+            };
+            found += rows.len();
+            whole &= limit.is_none_or(|n| rows.len() < n);
+            opened.push((rows, map.clone()));
+        }
+        let width = opened
+            .iter()
+            .flat_map(|(_, m)| m.iter().map(|(sl, _)| *sl as usize + 1))
+            .max()
+            .unwrap_or(0);
+        let union_descs: Option<Vec<SlotDesc>> = (|| {
+            let mut acc: Vec<Option<SlotDesc>> = vec![None; width];
+            for ((bindings, map), blank) in opened.iter().zip(&blank) {
+                let Some(frames) = bindings.first().or(blank.as_ref()) else { continue };
+                for (slot, e) in map {
+                    let d = expr_desc(
+                        self.file,
+                        self.page_size,
+                        &self.msg_slots,
+                        &self.var_slots,
+                        frames,
+                        e,
+                    )?;
+                    let entry = &mut acc[*slot as usize];
+                    *entry = match entry.take() {
+                        Some(a) => Some(unify_descs(&a, &d)?),
+                        None => Some(d),
+                    };
+                }
+            }
+            let mut stamped = Vec::with_capacity(width);
+            for e in acc {
+                // a slot no branch maps: the engine's union
+                // output still types it - LONG here
+                stamped.push(e.unwrap_or(SlotDesc {
+                    dtype: fire_crab_ods::format::dtype::LONG,
+                    len: 4,
+                    charset: 0,
+                    coll: 0,
+                }));
+            }
+            Some(stamped)
+        })();
+        let mut out = Vec::new();
+        for (bindings, map) in &opened {
+            for binding in bindings {
+                let row = self.with_binding(binding, |ex| {
+                    let mut row = vec![Value::Null; width];
+                    for (slot, e) in map {
+                        row[*slot as usize] = ex.eval(e)?;
+                    }
+                    Ok(row)
+                })?;
+                out.push(vec![StreamFrame {
+                    context,
+                    relation: None,
+                    row: std::sync::Arc::new(row),
+                    recno: None,
+                    txn: None,
+                    slot_descs: union_descs.clone().map(std::sync::Arc::new),
+                }]);
+            }
+        }
+        Ok((out, whole))
     }
 
     /// What an [Rse] does to its stream's rows: filter, DISTINCT, sort,

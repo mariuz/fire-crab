@@ -45066,6 +45066,7 @@ fn wrap_returning(
                 if bare_new == Some(Some("*")) {
                     columns
                         .iter()
+                        .filter(|c| !is_key_col(c))
                         .map(|c| format!("NEW.\"{}\"", c.name.replace('"', "\"\"")))
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -45085,7 +45086,7 @@ fn wrap_returning(
     // ID; over O2(OID, K) it answers T's row, never O2's columns)
     if let Some((_, src, _, _)) = &merge {
         if split_top_level_commas(list).iter().any(|i| i.trim() == "*") {
-            if let Some(c) = columns.iter().find(|c| src.iter().any(|n| *n == c.name)) {
+            if let Some(c) = columns.iter().find(|c| !is_key_col(c) && src.iter().any(|n| *n == c.name)) {
                 post_ambiguous(&c.name);
                 return None;
             }

@@ -315,9 +315,8 @@ pin  "9 SET NOT NULL over NULLs: the same vector (was a bare 42000)" \
 recorded "9 DEFAULT NULL NOT NULL: both refuse, the vector differs" \
      "ALTER TABLE TE ADD XZ INTEGER DEFAULT NULL NOT NULL;" \
      "Statement failed, SQLSTATE = 42000|unsuccessful metadata update|-ALTER TABLE \"PUBLIC\".\"TE\" failed|-SQL error code = -204|-can not define a not null column with NULL as default value|-invalid clause --- 'default null not null'"
-# an inline CHECK on ALTER TABLE ADD is refused (a bare 42000) where
-# the engine adds the column and its constraint
-recorded "9 ADD ... CHECK (...) inline: refused here" \
+# (refused before 2026-12-27)
+pin "9 ADD ... CHECK (...) inline" \
      "ALTER TABLE TM ADD XQ VARCHAR(5) DEFAULT 'q' CHECK (XQ <> 'z'); COMMIT; INSERT INTO TM (K) VALUES (3); SELECT XQ FROM TM WHERE K = 3; ROLLBACK;" "XQ|q"
 
 echo "--- 10. A CASE-INSENSITIVE COLUMN IN A VALUE EXPRESSION (rddlmeta15 - a byte compare answered)"
