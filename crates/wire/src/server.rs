@@ -84116,7 +84116,7 @@ fn plan_query_inner_at_body(
                 // expression's own name applies.
                 let subq_name = |sub: &str| -> Option<String> {
                     let (p, _, _, _, _, _) = split_query(sub)?;
-                    match parse_projection(p)? {
+                    match parse_projection(strip_select_modifiers(p))? {
                         Proj::Items(items) => match items.first()? {
                             // an alias comes canonical from the parse
                             // (a quoted `"q"` keeps its case, measured on
@@ -84468,6 +84468,11 @@ fn plan_query_inner_at_body(
                     } else {
                         with_runtime_double_casts(|| eval_subquery(sub, dbr, db, None, None, false))
                     };
+                    // MORE THAN ONE ROW is an error of the first outer row that
+                    // asks for it: none is, where there is no outer row, and
+                    // the statement prepares all the same. So it is worked out
+                    // per row, as a correlated one is.
+                    let folded_v = folded_v.filter(|rows| rows.values.len() <= 1 || scan.is_none());
                     let Some(rows) = folded_v else {
                         let whole = split_top_level_commas(&folded).iter().any(|item| {
                             let (body, _) = split_alias(item);
@@ -84674,6 +84679,20 @@ fn plan_query_inner_at_body(
                         for (idx, n) in &name_patches {
                             if let Some(c) = cols.get_mut(*idx) {
                                 c.name = n.clone();
+                            }
+                        }
+                        // ...and the one worked out here its own type
+                        for (idx, fname, rel, ralias, sty) in &fname_patches {
+                            if let (Some(c), Some(ty)) = (cols.get_mut(*idx), sty) {
+                                c.fname = Some(fname.clone());
+                                c.relation = rel.clone();
+                                c.rel_alias = ralias.clone();
+                                c.wire = ty.wire;
+                                c.sql_type = nullable(ty.sql_type);
+                                c.length = ty.length;
+                                c.oct_length = ty.oct_length;
+                                c.scale = ty.scale;
+                                c.sub_type = ty.sub_type;
                             }
                         }
                     }
@@ -133162,7 +133181,7 @@ fn plan_correlated_select(
 /// alias M; a bare-column subquery passes the column through as both).
 fn subquery_item_name(sub: &str) -> Option<(String, String)> {
     let (p, _, _, _, _, _) = split_query(sub)?;
-    match parse_projection(p)? {
+    match parse_projection(strip_select_modifiers(p))? {
         Proj::Items(items) => match items.first()? {
             SelItem::Col(c, alias) => {
                 let bare = c.rsplit('.').next().unwrap_or(c).to_string();
@@ -133196,7 +133215,7 @@ fn subquery_item_name(sub: &str) -> Option<(String, String)> {
 /// an aggregate or expression item answers neither.
 fn subquery_source(sub: &str) -> (Option<String>, Option<String>) {
     let item_is_col = split_query(sub)
-        .and_then(|(p, ..)| parse_projection(p))
+        .and_then(|(p, ..)| parse_projection(strip_select_modifiers(p)))
         .is_some_and(|proj| {
             matches!(proj, Proj::Items(v) if matches!(v.first(), Some(SelItem::Col(..))))
         });
