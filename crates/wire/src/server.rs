@@ -149861,7 +149861,22 @@ fn collated_relations(db: &Database) -> std::sync::Arc<Vec<String>> {
 /// the BLR executor's code-point comparison would get wrong? An
 /// undecodable BLR counts as one.
 fn blr_reads_codepage_relation(db: &Database, blr: &[u8]) -> bool {
-    let codepaged = db.meta_memo("codepage-relations", "", || {
+    let codepaged = codepage_relations(db);
+    if codepaged.is_empty() {
+        return false;
+    }
+    match fire_crab_ods::blr::decode(blr) {
+        Err(_) => true,
+        Ok(decoded) => decoded
+            .relations
+            .iter()
+            .any(|n| codepaged.iter().any(|c| c.eq_ignore_ascii_case(n.trim_end()))),
+    }
+}
+
+/// The relations with a text column in a codepage set, in capitals.
+fn codepage_relations(db: &Database) -> std::sync::Arc<Vec<String>> {
+    db.meta_memo("codepage-relations", "", || {
         let image = db.bytes();
         let ps = db.page_size;
         fire_crab_ods::catalog::list_relations(&image, ps)
@@ -149880,17 +149895,7 @@ fn blr_reads_codepage_relation(db: &Database, blr: &[u8]) -> bool {
             })
             .map(|(_, name)| name.trim_end().to_ascii_uppercase())
             .collect::<Vec<String>>()
-    });
-    if codepaged.is_empty() {
-        return false;
-    }
-    match fire_crab_ods::blr::decode(blr) {
-        Err(_) => true,
-        Ok(decoded) => decoded
-            .relations
-            .iter()
-            .any(|n| codepaged.iter().any(|c| c.eq_ignore_ascii_case(n.trim_end()))),
-    }
+    })
 }
 
 /// Does this BLR read a relation that carries a COLLATED text column?
@@ -152931,15 +152936,26 @@ fn exe_select_route(
     // transaction N is stuck in limbo") where the executor's visibility
     // walk reads past it (limbo under the switch)
 
+    // A VIEW is expanded as the engine expands it, from RDB$VIEW_BLR
+    // (fire_crab_exe::expand_views): the tables it reads are not in this
+    // BLR's list, and are asked about beside those that are
+    let mut req = match fire_crab_exe::parse(&compiled.blob) {
+        Ok(r) => r,
+        Err(e) => return Err(format!("parse ({})", e)),
+    };
+    let behind = match fire_crab_exe::expand_views(&db.bytes(), db.page_size, &mut req) {
+        Ok(v) => v,
+        Err(e) => return Err(format!("a view ({})", e)),
+    };
+    if collated_relations(db).iter().chain(codepage_relations(db).iter()).any(|c| behind.tables.iter().any(|t| c.eq_ignore_ascii_case(t))) {
+        return Err("a view of a collated or codepage relation".to_string());
+    }
     match fire_crab_ods::blr::decode(&compiled.blob) {
-        Ok(decoded) if decoded.relations.iter().any(|n| is_view(db, n.trim_end())) => {
-            return Err("a view".to_string());
-        }
         // a VIRTUAL relation (RDB$RELATION_TYPE 3, read from the engine)
         // has no records in the file - its rows are computed - and a
         // GLOBAL TEMPORARY one keeps them per attachment, not on disk
         Ok(decoded)
-            if decoded.relations.iter().any(|n| {
+            if decoded.relations.iter().chain(&behind.tables).any(|n| {
                 let n = n.trim_end();
                 n.starts_with("MON$")
                     || n.starts_with("SEC$")
@@ -152975,7 +152991,8 @@ fn exe_select_route(
         }
     }
     idents.push(cur);
-    if idents.iter().any(|n| !n.is_empty() && is_view(db, n)) {
+    // (a view the BLR does not name as a relation: none was expanded)
+    if behind.views == 0 && idents.iter().any(|n| !n.is_empty() && is_view(db, n)) {
         return Err("a view".to_string());
     }
     // ...and a VIRTUAL or TEMPORARY relation the same way: joined to a user
@@ -153005,13 +153022,11 @@ fn exe_select_route(
     // (xlit: a NONE column's 'caf\xE9' row matched a UTF-8 'café';
     // utf8routines: a NONE routine parameter). The database default set
     // decides a routine's parameters; the relations read decide columns.
-    let (octet_length, codepage_cast) = fire_crab_exe::parse(&compiled.blob)
-        .map(|r| {
-            let sh = fire_crab_exe::shape(&r);
-            (sh.octet_length, sh.codepage_cast)
-        })
-        // (an unparsable BLR keeps its own decline below)
-        .unwrap_or((true, false));
+    let (octet_length, codepage_cast) = {
+        let sh = fire_crab_exe::shape(&req);
+        (sh.octet_length, sh.codepage_cast)
+    };
+    let foreign_text = !text.is_ascii() || behind.foreign_text;
     // a CAST to a text type in a CODEPAGE set (the rewrite of an introducer
     // `_win1252 'é'` is one): the engine transliterates into the set's
     // bytes, this executor concatenates decoded characters (concatcs:
@@ -153019,13 +153034,13 @@ fn exe_select_route(
     if codepage_cast {
         return Err("a cast to a codepage set".to_string());
     }
-    if !text.is_ascii() || octet_length {
+    if foreign_text || octet_length {
         let image = db.bytes();
         let ps = db.page_size;
         let byteish = |cs: u8| matches!(cs, 0 | 1);
         let rel_byteish = match fire_crab_ods::blr::decode(&compiled.blob) {
             Err(_) => true,
-            Ok(decoded) => decoded.relations.iter().any(|n| {
+            Ok(decoded) => decoded.relations.iter().chain(&behind.tables).any(|n| {
                 fire_crab_ods::catalog::resolve_relation(&image, ps, n.trim_end()).is_none_or(|id| {
                     // (a system relation keeps no formats in the file:
                     // RDB$EXCEPTIONS' messages are NONE)
@@ -153045,14 +153060,10 @@ fn exe_select_route(
         };
         // (an OCTET_LENGTH beside such bytes counts them on the engine,
         // the decoded characters' UTF-8 here - the same decline)
-        if rel_byteish || (!text.is_ascii() && byteish(db_default_cs(db) as u8)) {
+        if rel_byteish || (foreign_text && byteish(db_default_cs(db) as u8)) {
             return Err("a non-ASCII text or OCTET_LENGTH beside NONE / OCTETS bytes".to_string());
         }
     }
-    let req = match fire_crab_exe::parse(&compiled.blob) {
-        Ok(r) => r,
-        Err(e) => return Err(format!("parse ({})", e)),
-    };
     if req.uses_generators {
         return Err("generators".to_string());
     }
@@ -153072,9 +153083,6 @@ fn exe_select_route(
                 && b.bytes().all(|c| c.is_ascii_digit())
         };
         let shape = fire_crab_exe::shape(&req);
-        if shape.negates {
-            return Err("a negated value".to_string());
-        }
         if shape.row_reading_window {
             return Err("a window".to_string());
         }
@@ -153111,15 +153119,31 @@ fn exe_select_route(
                 return Err("a text field against a non-text one".to_string());
             }
         }
+        // A COALESCE OVER TEXT with a VARCHAR column among its operands is a
+        // VARCHAR, unpadded
+        for fields in &shape.coalesce_fields {
+            let varying = |(rel, f): &(String, String)| {
+                field_desc(rel, f).is_some_and(|d| d.dtype == dtype::VARYING)
+            };
+            if !fields.iter().any(varying) {
+                return Err("a COALESCE over text".to_string());
+            }
+        }
+        let mut numbers = false;
         for (rel, field, lit) in shape.text_cmps {
             let Some(d) = field_desc(&rel, &field) else {
                 return Err("a text literal against an unresolved field".to_string());
             };
             match col_kind(&d) {
                 Some(ColKind::Text) => {}
-                Some(ColKind::Int) if plain_decimal(&lit) => {}
+                Some(ColKind::Int) if plain_decimal(&lit) => numbers = true,
                 _ => return Err("a text literal against a non-text column".to_string()),
             }
+        }
+        if numbers {
+            fire_crab_exe::number_texts(&mut req, |rel, field| {
+                field_desc(rel, field).is_some_and(|d| matches!(col_kind(&d), Some(ColKind::Int)))
+            });
         }
     }
                 Ok(req)

@@ -35,6 +35,8 @@ use fire_crab_ods::sortrec::{self, SlotDesc, TieField};
 /// (one writes the bytes, one runs them) and must not be able to
 /// drift in lockstep by sharing a constant.
 pub mod cvt_datetime;
+mod views;
+pub use views::{expand_views, number_texts, ViewsRead};
 
 mod blr {
     pub const ASSIGNMENT: u8 = 1;
@@ -5717,8 +5719,9 @@ fn unify_ttype(a: &SlotDesc, b: &SlotDesc) -> Option<(u8, u8)> {
 /// must match. None = incompatible (the engine errors there too).
 fn unify_descs(a: &SlotDesc, b: &SlotDesc) -> Option<SlotDesc> {
     use fire_crab_ods::format::dtype;
-    if a.dtype == b.dtype {
-        if matches!(a.dtype, dtype::TEXT | dtype::VARYING | sortrec::CSTRING) {
+    let text = |d: &SlotDesc| matches!(d.dtype, dtype::TEXT | dtype::VARYING | sortrec::CSTRING);
+    if a.dtype == b.dtype || text(a) && text(b) {
+        if text(a) {
             let (charset, coll) = unify_ttype(a, b)?;
             let pay = |d: &SlotDesc| {
                 if d.dtype == dtype::VARYING {
@@ -14158,13 +14161,18 @@ impl<'a> Exec<'a> {
             }
             Expr::Negate(inner) => match self.eval(inner)? {
                 Value::Null => Value::Null,
+                // THE LEAST VALUE OF ITS TYPE has no negative: an integer
+                // overflow (NegateNode::execute). Which type it is of is not
+                // known here - -2147483648 of a BIGINT negates - so the least
+                // SMALLINT and INTEGER are another route's
+                Value::Int(i64::MIN) | Value::Scaled(i64::MIN, _) => return Err("integer overflow".into()),
+                Value::Int(n) | Value::Scaled(n, _) if n == i32::MIN as i64 || n == i16::MIN as i64 => {
+                    return Err("the negative of a type's least value unconverted".into())
+                }
                 Value::Int(n) => Value::Int(-n),
                 Value::Scaled(raw, sc) => Value::Scaled(-raw, sc),
                 Value::Int128(raw, sc) => Value::Int128(-raw, sc),
-                // no DECFLOAT arm: a non-literal negate never reaches
-                // this executor (the shape's `negates` refuses it for
-                // the integer-overflow hole), and a DECFLOAT negate is
-                // never a literal - serving one waits on that redesign
+                // (a DECFLOAT: unconverted)
                 Value::Double(d) => Value::Double(-d),
                 Value::Float(f) => Value::Float(-f),
                 _ => return Err("negate over a non-numeric value".into()),
@@ -15306,12 +15314,8 @@ fn relation_or_system_formats(
 /// (an index key is built from it) and beside an empty join inner, where
 /// this executor compares nothing and answers no rows. A caller that
 /// cannot prove every such literal converts declines the request.
-/// `negates` says a NON-LITERAL value is negated somewhere: this executor's
-/// negate does not know its operand's type, so `-CAST(? AS INTEGER)` over
-/// -2147483648 answers where the engine raises an integer overflow.
 pub struct Shape {
     pub text_cmps: Vec<(String, String, String)>,
-    pub negates: bool,
     /// every comparison of a FIELD with a FIELD, as ((relation, field),
     /// (relation, field)): a text column against a numeric one converts the
     /// text side when the engine BUILDS a semi-join's hash - over a NULL
@@ -15331,8 +15335,12 @@ pub struct Shape {
     /// operands): the engine types it as the WIDEST CHAR of its operands
     /// and pads every value to it - `COALESCE(IIF(.., NULL, 'ab'), 'zzzz')`
     /// is 'ab  ' - where this executor passes the operand through
-    /// (inselcond under the switch)
+    /// (inselcond under the switch). NOT one with a VARCHAR operand: its type
+    /// is VARCHAR and nothing is padded
     pub text_coalesce: bool,
+    /// ...and those whose operands do not say it themselves, by the fields
+    /// among them: to be asked of their types
+    pub coalesce_fields: Vec<Vec<(String, String)>>,
     /// an OCTET_LENGTH - or a BIT_LENGTH, eight times the same count
     /// (slice 71) - anywhere: over a NONE / OCTETS column the engine
     /// counts the stored BYTES, where this executor's text is decoded
@@ -15402,11 +15410,11 @@ pub fn shape(req: &Request) -> Shape {
     struct W {
         ctx: std::collections::HashMap<u8, String>,
         cmps: Vec<(u8, String, String)>,
-        negates: bool,
         fields: Vec<((u8, String), (u8, String))>,
         row_window: bool,
         pattern: bool,
         text_coalesce: bool,
+        coalesces: Vec<Vec<(u8, String)>>,
         octets: bool,
         codepage_cast: bool,
         collated_cast: bool,
@@ -15450,7 +15458,6 @@ pub fn shape(req: &Request) -> Shape {
         fn expr(&mut self, e: &Expr) {
             match e {
                 Expr::Arith(_, a, b) => { self.expr(a); self.expr(b) }
-                Expr::Negate(a) if !matches!(**a, Expr::Literal(_)) => { self.negates = true; self.expr(a) }
                 Expr::StrLen(0 | 2, a) => { self.octets = true; self.expr(a) }
                 Expr::Cast(slot, a)
                     if matches!(slot.dtype, blr::DT_TEXT | blr::DT_TEXT2 | blr::DT_VARYING | blr::DT_VARYING2)
@@ -15477,8 +15484,19 @@ pub fn shape(req: &Request) -> Shape {
                             blr::DT_TEXT | blr::DT_TEXT2 | blr::DT_VARYING | blr::DT_VARYING2
                         ),
                         _ => false,
-                    }) {
-                        self.text_coalesce = true;
+                    }) && !v.iter().any(|x| matches!(x, Expr::Cast(slot, _) if matches!(slot.dtype, blr::DT_VARYING | blr::DT_VARYING2))) {
+                        let fields: Vec<_> = v
+                            .iter()
+                            .filter_map(|x| match x {
+                                Expr::Field(c, f) => Some((*c, f.clone())),
+                                _ => None,
+                            })
+                            .collect();
+                        if fields.is_empty() {
+                            self.text_coalesce = true;
+                        } else {
+                            self.coalesces.push(fields);
+                        }
                     }
                     v.iter().for_each(|x| self.expr(x))
                 }
@@ -15615,15 +15633,15 @@ pub fn shape(req: &Request) -> Shape {
     for sub in &req.subs {
         w.stmt(&sub.request.body);
     }
-    let W { ctx, cmps, negates, fields, row_window, pattern, text_coalesce, octets, codepage_cast, collated_cast, unslotted, or_in } = w;
+    let W { ctx, cmps, fields, row_window, pattern, text_coalesce, coalesces, octets, codepage_cast, collated_cast, unslotted, or_in } = w;
     let rel = |c: u8| ctx.get(&c).cloned().unwrap_or_default();
     Shape {
         text_cmps: cmps.into_iter().map(|(c, f, t)| (rel(c), f, t)).collect(),
-        negates,
         field_cmps: fields.into_iter().map(|((c1, f1), (c2, f2))| ((rel(c1), f1), (rel(c2), f2))).collect(),
         row_reading_window: row_window,
         non_literal_pattern: pattern,
         text_coalesce,
+        coalesce_fields: coalesces.into_iter().map(|fs| fs.into_iter().map(|(c, f)| (rel(c), f)).collect()).collect(),
         octet_length: octets,
         codepage_cast,
         collated_cast,
@@ -16301,6 +16319,22 @@ fn catalog_lookup_read(
     keys: &[(&str, &str)],
     want: &str,
 ) -> Option<Value> {
+    catalog_read(file, page_size, relation, keys, &[want], true)?.pop()?.pop()
+}
+
+/// [catalog_lookup] of every such row, several columns of each.
+fn catalog_rows(file: &fire_crab_ods::Image, page_size: usize, relation: &str, keys: &[(&str, &str)], want: &[&str]) -> Vec<Vec<Value>> {
+    catalog_read(file, page_size, relation, keys, want, false).unwrap_or_default()
+}
+
+fn catalog_read(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    relation: &str,
+    keys: &[(&str, &str)],
+    want: &[&str],
+    one: bool,
+) -> Option<Vec<Vec<Value>>> {
     let rel = resolve_relation(file, page_size, relation)?;
     let formats = system_relation_formats(file, page_size, relation)?;
     let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
@@ -16308,7 +16342,8 @@ fn catalog_lookup_read(
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let key_f: Vec<(usize, &str)> =
         keys.iter().map(|(c, v)| fid(c).map(|f| (f, *v))).collect::<Option<_>>()?;
-    let want_f = fid(want)?;
+    let want_f: Vec<usize> = want.iter().map(|w| fid(w)).collect::<Option<_>>()?;
+    let mut out = Vec::new();
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
         else {
@@ -16324,11 +16359,14 @@ fn catalog_lookup_read(
                 matches!(values.get(*f), Some(Value::Text(t)) if t.trim_end() == *v)
             });
             if hit {
-                return values.get(want_f).cloned();
+                out.push(want_f.iter().map(|f| values.get(*f).cloned().unwrap_or(Value::Null)).collect());
+                if one {
+                    return Some(out);
+                }
             }
         }
     }
-    None
+    Some(out)
 }
 
 /// The stored `RDB$COMPUTED_BLR` of a COMPUTED BY column: the column's
