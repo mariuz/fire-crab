@@ -321,7 +321,7 @@ pin  "8b FIRST_DAY in a PSQL assignment (was -204 \"DATE\")" "$(eb "execute bloc
 pin  "8b EXTRACT(YEAR) in a PSQL assignment" "$(eb "execute block returns (r integer) as begin r = extract(year from date '2024-11-01'); suspend; end")" "R|2024"
 
 echo "--- 8. RECORDED: the engine answers, this server refuses"
-refused "8 a VIEW whose select item is IS NOT DISTINCT (the compiler has no boolean item)" "create view vd4 as select id, val is not distinct from 20 b from w; commit; select count(*) from rdb\$relations where rdb\$relation_name = 'VD4';" "COUNT|1"
+pin "8 a VIEW whose select item is IS NOT DISTINCT" "create view vd4 as select id, val is not distinct from 20 b from w; commit; select count(*) from rdb\$relations where rdb\$relation_name = 'VD4';" "COUNT|1"
 # (promoted 2026-10-07: OVERLAY is a system function dsql emits now - slice 15)
 pin "8 a VIEW over OVERLAY (the compiler emits blr_sys_function OVERLAY now)" "create view vd5 as select overlay(s placing 'x' from 1) o from d; commit; select count(*) from rdb\$relations where rdb\$relation_name = 'VD5';" "COUNT|1"
 # PROMOTED 2026-10-03: a CAST over a LIST answers (serve-real-listexpr.sh)
