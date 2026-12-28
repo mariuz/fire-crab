@@ -710,13 +710,20 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let rest = w.fixed.iter().fold(text, |t, f| t.replace(f.as_str(), ""));
     let moving = rest.split("Variable(").skip(1).any(|x| x.split(')').next().and_then(|n| n.parse().ok()).is_some_and(|n| assigned.contains(&n)));
     let again = rse.boolean.as_ref().map_or(String::new(), |b| format!("{:?}", b));
-    let again = w.fixed.iter().fold(again, |t, f| t.replace(f.as_str(), "")).into();
+    let again = w.fixed.iter().fold(again, |t, f| t.replace(f.as_str(), ""));
+    // (a UNION's value moves with what the body writes, too)
+    let writes = ["Modify", "Erase", "Merge(", "Store {", "CallSub("].iter().any(|w| body_text.contains(w));
+    let moving = moving || writes && again.contains("Union {");
+    let again = again.into();
     LoopFacts { outside, simple, moving, suspends: body_text.contains("Send("), again }
 }
 
 /// A record's version: the request's own, erased (`Some(None)`), or none of
 /// its writing.
 type Written = Option<Option<std::sync::Arc<Vec<Value>>>>;
+
+/// What a request has written: by relation, by record ([Exec::overlay]).
+type Overlay = std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>;
 
 /// How the engine goes through a loop's rows. A record is fetched, and
 /// judged, when the loop comes to it - by the variables of then, but as the
@@ -750,12 +757,16 @@ struct Reading {
     values: std::collections::HashMap<usize, (Vec<Value>, Value)>,
     /// [LoopFacts::again]: a table read in it is read anew for each row
     again: Option<std::rc::Rc<str>>,
+    /// where a subquery is worked out anew for each row (a UNION's): what the
+    /// request had written when the loop began, or at the last SUSPEND - the
+    /// tables it reads are as they were then
+    image: Option<Overlay>,
 }
 
 impl Reading {
     /// Does the loop read the relation `named` beyond what is laid over its rows?
     fn meets(&self, named: &str) -> bool {
-        !self.fixed && self.again.as_ref().is_some_and(|a| a.contains(named))
+        !self.fixed && self.image.is_none() && self.again.as_ref().is_some_and(|a| a.contains(named))
     }
 
     fn changed(&mut self, recno: u64, before: &Written) {
@@ -7706,7 +7717,7 @@ struct Exec<'a> {
     paged: std::collections::BTreeSet<u16>,
     /// what this request has written, by relation id and record number
     /// (None = erased) - every scan of the relation reads through it
-    overlay: std::collections::BTreeMap<u16, std::collections::BTreeMap<u64, Option<std::sync::Arc<Vec<Value>>>>>,
+    overlay: Overlay,
     /// the long text among the rows kept ([Exec::keep]), in bytes
     long_kept: usize,
     /// the records of [Exec::overlay] by the value of a column a key looked
@@ -8792,6 +8803,14 @@ impl<'a> Exec<'a> {
                     let written = self.overlay.get(&r.rel);
                     for recno in std::mem::take(&mut r.pending).into_iter().filter(|n| r.at < Some(*n)) {
                         r.shown.insert(recno, written.and_then(|w| w.get(&recno)).cloned());
+                    }
+                }
+                if self.readings.iter().flatten().any(|r| r.image.is_some()) {
+                    if self.overlay.values().map(|w| w.len()).sum::<usize>() > 20_000 {
+                        return Err("a UNION worked out for each row of a loop that writes much, unconverted".into());
+                    }
+                    for r in self.readings.iter_mut().flatten().filter(|r| r.image.is_some()) {
+                        r.image = Some(self.overlay.clone());
                     }
                 }
                 // (a loop sees more of its table now, and so may a subquery
@@ -12239,6 +12258,9 @@ impl<'a> Exec<'a> {
         let (true, Stream::Relation { name, context }) = (facts.simple, &rse.stream) else { return Ok(None) };
         let Some(table) = self.table(name) else { return Ok(None) };
         let mut reading = Reading { rel: table.rel, moving: facts.moving, again: Some(facts.again.clone()), ..Default::default() };
+        if facts.again.contains("Union {") {
+            reading.image = Some(self.overlay.clone());
+        }
         if !rse.sort.is_empty() {
             // (in the order of an index the records are fetched one by one;
             // so are the long ones after a sort, by their keys)
@@ -12291,13 +12313,24 @@ impl<'a> Exec<'a> {
         let Some(own) = self.readings.get_mut(open).and_then(|r| r.as_mut()).map(|r| std::mem::take(&mut r.values)) else {
             return Err("a loop that is not open".into());
         };
+        let image = self.readings.get_mut(open).and_then(|r| r.as_mut()).and_then(|r| r.image.take());
+        let now = image.map(|image| (std::mem::replace(&mut self.overlay, image), std::mem::take(&mut self.written_keys)));
+        if now.is_some() {
+            self.forget_reads();
+        }
         let kept = std::mem::replace(&mut self.fixed_values, own);
         let was = std::mem::replace(&mut self.of_loop, true);
         let held = self.with_binding(binding, |ex| ex.bool_eval(b));
         self.of_loop = was;
         let own = std::mem::replace(&mut self.fixed_values, kept);
+        let image = now.map(|(overlay, keys)| {
+            self.forget_reads();
+            self.written_keys = keys;
+            std::mem::replace(&mut self.overlay, overlay)
+        });
         if let Some(Some(r)) = self.readings.get_mut(open) {
             r.values = own;
+            r.image = image;
         }
         Ok(held? == Some(true))
     }
@@ -13078,7 +13111,7 @@ impl<'a> Exec<'a> {
         };
         let now: Option<Vec<Value>> = vars.and_then(|v| v.iter().map(|n| self.variables.get(*n as usize).cloned()).collect());
         if let (Some(now), Some((then, v))) = (&now, self.fixed_values.get(&key)) {
-            if now == then || self.of_loop && !reads_union(rse) {
+            if if self.of_loop { !reads_union(rse) } else { now == then } {
                 return Ok(v.clone());
             }
         }
