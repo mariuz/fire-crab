@@ -175,14 +175,18 @@ both() {
 both "a FOR SELECT sums another table into NEW, and logs each row" \
   "INSERT INTO T (ID, A, K) VALUES (1, 0, 1); COMMIT;
    SELECT ID, A, K FROM T ORDER BY ID; SELECT ID, W, N FROM LOGT ORDER BY W, N;"
+# (before any row of the log is deleted: whether the engine puts a new one in
+# a deleted one's place depends on whether its cleaner has been there)
+both "...and the log rows in the ORDER the statement wrote them" \
+  "SELECT ID, W, N FROM LOGT;"
 both "...the loop query reads BY THE ROW THAT FIRED IT" \
   "DELETE FROM LOGT; DELETE FROM T; COMMIT;
    INSERT INTO T (ID, A, K) VALUES (1, 0, 1);
    INSERT INTO T (ID, A, K) VALUES (2, 0, 2);
    INSERT INTO T (ID, A, K) VALUES (3, 0, 9); COMMIT;
    SELECT ID, W, N FROM LOGT WHERE W = 'bykey' ORDER BY ID;"
-both "...and the log rows in the ORDER the statement wrote them" \
-  "SELECT ID, W, N FROM LOGT;"
+both "...and all the log rows" \
+  "SELECT ID, W, N FROM LOGT ORDER BY ID, W, N;"
 both "a LEAVE ends the loop, in an AFTER body" \
   "SELECT ID, W, N FROM LOGT WHERE W = 'after' ORDER BY ID, N;"
 both "a raise from inside a loop takes the statement back" \
