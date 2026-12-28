@@ -7818,14 +7818,23 @@ struct Exec<'a> {
     /// A quantified subquery's rows, by the address of its node in the
     /// request tree, when its stream is invariant (`None`: it is not) -
     /// see [Bool::Quantified]'s evaluation. The tree is borrowed for the
-    /// whole execution and no node is ever built at run time, so an
-    /// address is a node.
+    /// whole execution, so an address is a node - and what is kept by the
+    /// address in a tree built at run time goes with it ([Exec::copied]).
     #[allow(clippy::type_complexity)]
     invariant_rows: std::collections::HashMap<usize, Option<std::rc::Rc<Vec<Vec<StreamFrame>>>>>,
     /// ...and their hash for an equality ANY, by the same address
     any_probes: std::collections::HashMap<usize, Option<std::rc::Rc<AnyProbe>>>,
     /// how often an EXISTS node has been evaluated ([Exec::any_by_probe])
     any_seen: std::collections::HashMap<usize, u32>,
+    /// the variables a scalar subquery's value hangs on ([fixed_via]), by the
+    /// address of its rse
+    fixed: std::collections::HashMap<usize, Option<std::rc::Rc<Vec<u16>>>>,
+    /// ...and its value, with those variables' then
+    fixed_values: std::collections::HashMap<usize, (Vec<Value>, Value)>,
+    /// how many trees built at run time are being read, and the addresses
+    /// things were kept by since ([Exec::copied])
+    copies: usize,
+    kept_since: Vec<usize>,
     /// each relation's newest format defaults ([Exec::newest_defaults]),
     /// read once per run rather than once per fetched record - forgotten
     /// with the other reads at a write
@@ -7856,6 +7865,97 @@ fn collated_cmp(a: &str, b: &str, ttype: u16) -> Option<std::cmp::Ordering> {
     }
     let strength = coll::icu_strength_of_ttype(ttype)?;
     Some(coll::icu_cmp(a, b, strength))
+}
+
+/// Does a scalar subquery read nothing but its own tables, constants and
+/// variables, so that its value is one while they stay as they are? The
+/// variables it reads; None where anything else is in it.
+fn fixed_via(rse: &Rse, value: &Expr, els: &Expr) -> Option<Vec<u16>> {
+    #[derive(Default)]
+    struct Walk {
+        own: Vec<u8>,
+        vars: Vec<u16>,
+    }
+    impl Walk {
+        fn stream(&mut self, s: &Stream) -> bool {
+            match s {
+                Stream::Relation { context, .. } => self.own.push(*context),
+                Stream::Derived(r) => return self.rse(r),
+                Stream::Aggregate(a) => {
+                    let inner = self.rse(&a.source)
+                        && a.group_by.iter().all(|e| self.expr(e))
+                        && a.map.iter().all(|(_, m)| match m {
+                            MapItem::Agg(_, e) => e.as_ref().is_none_or(|e| self.expr(e)),
+                            MapItem::Value(e) => self.expr(e),
+                            _ => false,
+                        });
+                    self.own.push(a.context);
+                    return inner;
+                }
+                Stream::Join { streams, on, .. } => {
+                    return streams.iter().all(|s| match s {
+                        JoinSource::Rel(r) => {
+                            self.own.push(r.context);
+                            true
+                        }
+                        JoinSource::Nested(s) => self.stream(s),
+                    }) && on.as_ref().is_none_or(|b| self.boolean(b))
+                }
+                Stream::Union { context, branches } => {
+                    let inner = branches.iter().all(|(r, map)| self.rse(r) && map.iter().all(|(_, e)| self.expr(e)));
+                    self.own.push(*context);
+                    return inner;
+                }
+                _ => return false,
+            }
+            true
+        }
+        fn rse(&mut self, r: &Rse) -> bool {
+            !r.lock
+                && self.stream(&r.stream)
+                && r.boolean.as_ref().is_none_or(|b| self.boolean(b))
+                && r.sort.iter().all(|k| self.expr(&k.expr))
+                && r.first.iter().chain(&r.skip).chain(&r.project).all(|e| self.expr(e))
+        }
+        fn expr(&mut self, e: &Expr) -> bool {
+            match e {
+                Expr::Field(c, _) | Expr::Fid(c, _) => self.own.contains(c),
+                Expr::Derived(cs, e) => cs.iter().all(|c| self.own.contains(c)) && self.expr(e),
+                Expr::Variable(v) => {
+                    self.vars.push(*v);
+                    true
+                }
+                Expr::Parameter(..) | Expr::Literal(_) | Expr::Null => true,
+                Expr::Arith(_, a, b) => self.expr(a) && self.expr(b),
+                Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => self.expr(a),
+                Expr::Substr(a, b, c) => self.expr(a) && self.expr(b) && self.expr(c),
+                Expr::Coalesce(l) => l.iter().all(|e| self.expr(e)),
+                Expr::Decode(v, a, b) => self.expr(v) && a.iter().chain(b).all(|e| self.expr(e)),
+                Expr::ValueIf(c, a, b) => self.boolean(c) && self.expr(a) && self.expr(b),
+                Expr::Via(r, a, b) => self.rse(r) && self.expr(a) && self.expr(b),
+                Expr::BoolAsValue(b) => self.boolean(b),
+                _ => false,
+            }
+        }
+        fn boolean(&mut self, b: &Bool) -> bool {
+            match b {
+                Bool::NoRecord(c) => self.own.contains(c),
+                Bool::Cmp(_, a, b) | Bool::Like(a, b) | Bool::Starting(a, b) => self.expr(a) && self.expr(b),
+                Bool::And(a, b) | Bool::Or(a, b) => self.boolean(a) && self.boolean(b),
+                Bool::Not(a) => self.boolean(a),
+                Bool::Missing(a) => self.expr(a),
+                Bool::InList(v, l) => self.expr(v) && l.iter().all(|e| self.expr(e)),
+                Bool::Between(a, b, c) => self.expr(a) && self.expr(b) && self.expr(c),
+                Bool::Any(r) | Bool::UniqueRse(r) | Bool::Quantified { rse: r, .. } => self.rse(r),
+            }
+        }
+    }
+    let mut w = Walk::default();
+    (w.rse(rse) && w.expr(value) && w.expr(els)).then(|| {
+        w.vars.sort_unstable();
+        w.vars.dedup();
+        w.vars
+    })
 }
 
 /// Can this stream's rows differ between two openings in one execution?
@@ -8144,6 +8244,10 @@ fn bind_and_execute_mode_inner(
         invariant_rows: std::collections::HashMap::new(),
         any_probes: std::collections::HashMap::new(),
         any_seen: std::collections::HashMap::new(),
+        fixed: std::collections::HashMap::new(),
+        fixed_values: std::collections::HashMap::new(),
+        copies: 0,
+        kept_since: Vec::new(),
         defaults: std::cell::RefCell::new(std::collections::HashMap::new()),
         keyed_contexts: std::collections::HashSet::new(),
         halt_at_stall,
@@ -8638,6 +8742,13 @@ impl<'a> Exec<'a> {
                     for recno in std::mem::take(&mut r.pending).into_iter().filter(|n| r.at < Some(*n)) {
                         r.shown.insert(recno, written.and_then(|w| w.get(&recno)).cloned());
                     }
+                }
+                // (a loop sees more of its table now, and so may a subquery
+                // of its condition)
+                if self.readings.iter().any(|r| r.is_some()) {
+                    self.fixed_values.clear();
+                    self.invariant_rows.clear();
+                    self.any_probes.clear();
                 }
                 // A SUSPEND IS THE SEND ITSELF on the 2182 engine: the
                 // compiler emits `blr_send 1` with no stall after it (the
@@ -9410,10 +9521,10 @@ impl<'a> Exec<'a> {
                 (Some(a), Some(b)) => Some(Bool::And(Box::new(a), Box::new(b))),
                 (a, b) => a.or(b),
             };
-            return self.open_first(&Rse { stream: inner.stream.clone(), boolean, ..rse.clone() });
+            return self.copied(&Rse { stream: inner.stream.clone(), boolean, ..rse.clone() }, |ex, r| ex.open_first(r));
         }
         if !rse.sort.is_empty() {
-            return self.open_in_order(rse);
+            return self.open_in_order(rse, false);
         }
         if let Stream::Union { context, branches } = &rse.stream {
             let Some(asked) = self.rows_asked(rse) else { return Ok(None) };
@@ -9486,7 +9597,9 @@ impl<'a> Exec<'a> {
     /// navigation). Only where the order leaves no doubt: rows of equal keys
     /// among them, or too many read for the few that pass, and the sort
     /// decides as before.
-    fn open_in_order(&mut self, rse: &Rse) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
+    /// `any`: the rows of a value are asked for, and which of those of equal
+    /// keys does not matter (a MIN's, a MAX's).
+    fn open_in_order(&mut self, rse: &Rse, any: bool) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
         use fire_crab_ods::btw;
         use fire_crab_ods::format::dtype;
         const MOST: usize = 5000;
@@ -9519,14 +9632,22 @@ impl<'a> Exec<'a> {
         }
         let Some(irt) = fire_crab_ods::btr::find_index_root(self.file, self.page_size, rel) else { return Ok(None) };
         let tips = self.tip_chain()?;
-        let Some((id, itype, unique)) = irt.live_entries().filter(|e| e.key_count == 1 && !e.is_dropping(Some(&tips))).find_map(|e| {
-            let (segs, flags) = btw::index_segments(self.file, self.page_size, rel, e.id, 1)?;
-            let plain = flags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) == 0 && (flags & btw::IRT_DESCENDING != 0) == key.desc;
-            (plain && segs.first()?.0 as usize == fid).then_some((e.id, segs[0].1, flags & btw::IRT_UNIQUE != 0))
-        }) else {
-            return Ok(None);
-        };
-        let key_of = |v: &Value| btw::build_index_key(&[btw::KeySeg { itype, value: v, scale, charset: 0 }], key.desc, unique).map(|k| k.0);
+        // an index of the other direction is read from its end - with no
+        // condition, whose error over a row the engine's sort would read
+        // first, and no record in limbo, where that would stop
+        let turn = rse.boolean.is_none() && !tips.any_limbo();
+        let mut found = Vec::new();
+        for e in irt.live_entries().filter(|e| e.key_count == 1 && !e.is_dropping(Some(&tips))) {
+            let Some((segs, flags)) = btw::index_segments(self.file, self.page_size, rel, e.id, 1) else { continue };
+            let plain = flags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) == 0;
+            let desc = flags & btw::IRT_DESCENDING != 0;
+            if plain && segs.first().is_some_and(|s| s.0 as usize == fid) && (desc == key.desc || turn) {
+                found.push((desc != key.desc, e.id, segs[0].1, flags & btw::IRT_UNIQUE != 0));
+            }
+        }
+        let Some((back, id, itype, unique)) = found.into_iter().min_by_key(|f| f.0) else { return Ok(None) };
+        let desc = key.desc != back;
+        let key_of = |v: &Value| btw::build_index_key(&[btw::KeySeg { itype, value: v, scale, charset: 0 }], desc, unique).map(|k| k.0);
         // where the walk may begin: at the condition's own bound, if it has
         // one on this side (`ID > :LAST ORDER BY ID`)
         let mut lo: Option<Vec<u8>> = None;
@@ -9556,12 +9677,19 @@ impl<'a> Exec<'a> {
         let mut last: Option<(Vec<u8>, u64)> = None;
         let (mut read, mut batch) = (0usize, asked + 16);
         // (one more than asked for: is it of the last one's key?)
-        while kept.len() <= asked {
+        while kept.len() < asked + usize::from(!any) {
             let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
             let from = last.as_ref().map(|l| &l.0[..]).or(lo.as_deref()).map(|k| (k, true));
             let mut waiting = last.is_some();
-            let walked = fire_crab_ods::btr::for_each_in_range(self.file, self.page_size, rel, id, from, None, key.desc, |k, n| {
-                if waiting {
+            let mut passed = 0;
+            let entry = |k: &[u8], n: u64| {
+                if back {
+                    // (from the end again, past those read)
+                    passed += 1;
+                    if passed <= read {
+                        return true;
+                    }
+                } else if waiting {
                     // (of the last batch's last key: those behind it)
                     let l = last.as_ref().expect("the last entry");
                     if k == &l.0[..] && n <= l.1 {
@@ -9570,11 +9698,15 @@ impl<'a> Exec<'a> {
                     waiting = false;
                 }
                 // (a key changed and changed back is there twice)
-                if entries.last().is_none_or(|e| e.1 != n || e.0 != k) {
+                if back || entries.last().is_none_or(|e| e.1 != n || e.0 != k) {
                     entries.push((k.to_vec(), n));
                 }
                 entries.len() < batch
-            });
+            };
+            let walked = match back {
+                false => fire_crab_ods::btr::for_each_in_range(self.file, self.page_size, rel, id, from, None, desc, entry),
+                true => fire_crab_ods::btr::for_each_from_end(self.file, self.page_size, rel, id, entry),
+            };
             if walked.is_none() {
                 return Ok(None);
             }
@@ -9588,6 +9720,9 @@ impl<'a> Exec<'a> {
             for (k, n) in &entries {
                 let Ok(i) = found.binary_search_by_key(n, |h| h.recno) else { continue };
                 let v = found[i].row.get(fid).unwrap_or(&Value::Null);
+                if any && matches!(v, Value::Null) {
+                    continue;
+                }
                 match key_of(v) {
                     // an entry of an older version is not the row's place
                     Some(now) if now != *k => {}
@@ -9600,7 +9735,7 @@ impl<'a> Exec<'a> {
             batch *= 4;
         }
         let of = |b: &Vec<StreamFrame>| b[0].row.get(fid).cloned();
-        if kept.windows(2).any(|w| of(&w[0]) == of(&w[1])) {
+        if !any && kept.windows(2).any(|w| of(&w[0]) == of(&w[1])) {
             return Ok(None);
         }
         kept.truncate(asked);
@@ -10116,7 +10251,7 @@ impl<'a> Exec<'a> {
                     Some(n) => Some(Expr::Literal(Value::Int(n as i64))),
                     None => rse.first.clone(),
                 };
-                self.open_rse(&Rse { boolean, first, ..rse.clone() })?
+                self.copied(&Rse { boolean, first, ..rse.clone() }, |ex, r| ex.open_rse(r))?
             };
             found += rows.len();
             whole &= limit.is_none_or(|n| rows.len() < n);
@@ -11533,6 +11668,9 @@ impl<'a> Exec<'a> {
         fn key_value(e: &Expr, context: u8, bound: &[u8]) -> bool {
             match e {
                 Expr::Literal(_) | Expr::Parameter(..) | Expr::Variable(_) => true,
+                // ...or an aggregate that reads no outer row: one value, and
+                // always one row (`ID = (SELECT MAX(ID) FROM T)`)
+                Expr::Via(r, value, els) if matches!(&r.stream, Stream::Aggregate(a) if a.group_by.is_empty()) => fixed_via(r, value, els).is_some(),
                 // ...or a CAST of one - a PSQL body's variable bound as
                 // `CAST(? AS INTEGER)` (the wire's bound SELECT INTO): the
                 // engine's optimizer takes any invariant as the key
@@ -12785,6 +12923,67 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Read a tree built at run time. What is kept by the addresses of its
+    /// nodes goes when it does: another may be built where it was.
+    fn copied<T>(&mut self, rse: &Rse, read: impl FnOnce(&mut Self, &Rse) -> T) -> T {
+        let mark = self.kept_since.len();
+        self.copies += 1;
+        let out = read(self, rse);
+        self.copies -= 1;
+        for key in self.kept_since.drain(mark..) {
+            self.invariant_rows.remove(&key);
+            self.any_probes.remove(&key);
+            self.any_seen.remove(&key);
+            self.fixed.remove(&key);
+            self.fixed_values.remove(&key);
+        }
+        out
+    }
+
+    /// Something is to be kept by this address.
+    fn keeping(&mut self, key: usize) {
+        if self.copies > 0 {
+            self.kept_since.push(key);
+        }
+    }
+
+    /// A scalar subquery's value. One that reads no outer row is worked out
+    /// once, and again where a variable of it has changed or the request has
+    /// written: `WHERE ID = (SELECT MAX(ID) FROM T)` was a scan of T for each
+    /// row of T.
+    fn via(&mut self, rse: &Rse, value: &Expr, els: &Expr) -> Result<Value, String> {
+        let key = rse as *const Rse as usize;
+        let vars = match self.fixed.get(&key) {
+            Some(v) => v.clone(),
+            None => {
+                self.keeping(key);
+                let v = fixed_via(rse, value, els).map(std::rc::Rc::new);
+                self.fixed.insert(key, v.clone());
+                v
+            }
+        };
+        let now: Option<Vec<Value>> = vars.and_then(|v| v.iter().map(|n| self.variables.get(*n as usize).cloned()).collect());
+        if let (Some(now), Some((then, v))) = (&now, self.fixed_values.get(&key)) {
+            if now == then {
+                return Ok(v.clone());
+            }
+        }
+        let bindings = self.open_rse(rse)?;
+        let v = match bindings.len() {
+            0 => self.eval(els)?,
+            1 => {
+                let b = bindings.into_iter().next().expect("len checked");
+                self.with_binding(&b, |ex| ex.eval(value))?
+            }
+            // the engine's sing_err, as everywhere singular
+            _ => return Err("multiple rows in singleton select".into()),
+        };
+        if let Some(now) = now {
+            self.fixed_values.insert(key, (now, v.clone()));
+        }
+        Ok(v)
+    }
+
     /// Everything read and kept for later rows is read again after a
     /// write: an invariant subquery, an EXISTS probe table.
     fn forget_reads(&mut self) {
@@ -12793,6 +12992,7 @@ impl<'a> Exec<'a> {
         self.invariant_rows.clear();
         self.any_probes.clear();
         self.any_seen.clear();
+        self.fixed_values.clear();
         self.defaults.borrow_mut().clear();
     }
 
@@ -13512,6 +13712,9 @@ impl<'a> Exec<'a> {
             }
         }
         let key = rse as *const Rse as usize;
+        if !self.any_seen.contains_key(&key) {
+            self.keeping(key);
+        }
         let seen = self.any_seen.entry(key).or_insert(0);
         *seen += 1;
         if *seen <= PER_ROW_FIRST {
@@ -13720,6 +13923,36 @@ impl<'a> Exec<'a> {
         Ok(Some((vec![row], if n == 0 { None } else { Some(descs) })))
     }
 
+    /// The one row a lone MIN or MAX of an indexed column needs: the first
+    /// that has a value, in the index's order.
+    fn open_extreme(&mut self, agg: &Aggregate) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
+        let [(_, MapItem::Agg(verb, Some(column @ Expr::Field(..))))] = &agg.map[..] else { return Ok(None) };
+        let desc = match *verb {
+            blr::AGG_MIN => false,
+            blr::AGG_MAX => true,
+            _ => return Ok(None),
+        };
+        // (derived tables and views that only filter: their conditions together)
+        let (mut src, mut over) = (&*agg.source, Vec::new());
+        loop {
+            let plain = src.sort.is_empty() && src.project.is_empty() && src.plan_indices.is_empty();
+            if !plain || !agg.group_by.is_empty() || src.first.is_some() || src.skip.is_some() || src.singular || src.lock {
+                return Ok(None);
+            }
+            over.extend(src.boolean.clone());
+            match &src.stream {
+                Stream::Derived(inner) => src = inner,
+                Stream::Relation { .. } => break,
+                _ => return Ok(None),
+            }
+        }
+        let mut one = src.clone();
+        one.boolean = over.into_iter().rev().reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
+        one.first = Some(Expr::Literal(Value::Int(1)));
+        one.sort = vec![SortKey { expr: column.clone(), desc, nulls: None }];
+        self.copied(&one, |ex, r| ex.open_in_order(r, true))
+    }
+
     fn open_aggregate(
         &mut self,
         agg: &Aggregate,
@@ -13730,7 +13963,10 @@ impl<'a> Exec<'a> {
         if let Some(out) = self.count_star_only(agg)? {
             return Ok(out);
         }
-        let source_bindings = self.open_rse(&agg.source)?;
+        let source_bindings = match self.open_extreme(agg)? {
+            Some(rows) => rows,
+            None => self.open_rse(&agg.source)?,
+        };
         // the output descriptors stamp the aggregate's frames for
         // sorts above (a group key's desc is its expression's, a
         // map slot's its item's)
@@ -14989,18 +15225,7 @@ impl<'a> Exec<'a> {
                     }
                 }
             }
-            Expr::Via(rse, value, els) => {
-                let bindings = self.open_rse(rse)?;
-                match bindings.len() {
-                    0 => self.eval(els)?,
-                    1 => {
-                        let b = bindings.into_iter().next().expect("len checked");
-                        self.with_binding(&b, |ex| ex.eval(value))?
-                    }
-                    // the engine's sing_err, as everywhere singular
-                    _ => return Err("multiple rows in singleton select".into()),
-                }
-            }
+            Expr::Via(rse, value, els) => self.via(rse, value, els)?,
             Expr::SubFunction(name, args) => self.call_sub(true, name, args)?.into_iter().next().unwrap_or(Value::Null),
             Expr::Function(pkg, name, args) => {
                 // a call to another user FUNCTION (a packaged sibling, or a
@@ -15593,6 +15818,7 @@ impl<'a> Exec<'a> {
                         } else {
                             None
                         };
+                        self.keeping(key);
                         self.invariant_rows.insert(key, h.clone());
                         h
                     }

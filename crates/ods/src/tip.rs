@@ -58,6 +58,12 @@ impl<'a> TipPage<'a> {
         (page_size - TIP_TRANSACTIONS_OFFSET) * 4
     }
 
+    /// Is any transaction of this page in limbo?
+    pub fn any_limbo(&self) -> bool {
+        // (01 in one of a byte's four pairs)
+        self.bits.iter().any(|b| b & 0x55 & !(b >> 1) != 0)
+    }
+
     /// The state of the transaction at `index` WITHIN this page
     /// (i.e. transaction id modulo transactions_per_page).
     pub fn state(&self, index: usize) -> Option<TxState> {

@@ -62,6 +62,12 @@ impl<'a> TipChain<'a> {
         page.state((id as usize) % self.per_page)
     }
 
+    /// Is any transaction in limbo? A scan stops at a record of one, so an
+    /// answer that reads only some of the records has to ask.
+    pub fn any_limbo(&self) -> bool {
+        self.pages.iter().any(TipPage::any_limbo)
+    }
+
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }

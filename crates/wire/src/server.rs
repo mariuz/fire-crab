@@ -89512,6 +89512,52 @@ fn scalar_value(v: &ScalarVal, db: Option<&Database>) -> Result<Option<i64>, Sca
     }
 }
 
+/// The least or the greatest value of an integer column, read from that end
+/// of an index of it: the first entry whose record is there, and still has
+/// that key. `Some(None)`: no record has a value. None where there is no such
+/// index, where too many entries say nothing (NULLs, deleted records), and
+/// where a transaction in limbo may own a record the whole scan would meet.
+fn extreme_by_index(db: &Database, rel: u16, formats: &[(u8, Vec<Descriptor>)], descs: &[Descriptor], fid: usize, greatest: bool) -> Option<Option<i64>> {
+    const MOST: usize = 4000;
+    if db.consistency || mon_computed_relation(db, rel) {
+        return None;
+    }
+    let ops = resolve_index_ops(db, rel, descs)?;
+    let of = |op: &&IndexOp| op.retrievable && op.eval.is_none() && matches!(op.segs[..], [(f, ..)] if f == fid);
+    let op = ops.iter().filter(of).min_by_key(|op| op.descending != greatest)?;
+    let image = db.bytes();
+    let view = ReadView::of(db, &image);
+    if view.tips.as_ref()?.any_limbo() {
+        return None;
+    }
+    let defaults = newest_format_defaults(db, rel);
+    let (mut read, mut found, mut lost) = (0, None, false);
+    let mut look = |key: &[u8], recno: u64| {
+        read += 1;
+        if read > MOST {
+            lost = true;
+            return false;
+        }
+        for row in records_at_in(&image, db.page_size, rel, formats, &defaults, &[recno], &view) {
+            match row.get(fid) {
+                Some(Value::Null) => {}
+                Some(Value::Int(n)) => match op.key_for(&row) {
+                    Some((k, _)) if k == key => found = Some(*n),
+                    Some(_) => {}
+                    None => lost = true,
+                },
+                _ => lost = true,
+            }
+        }
+        found.is_none() && !lost
+    };
+    let walked = match op.descending == greatest {
+        true => fire_crab_ods::btr::for_each_in_range(&image, db.page_size, rel, op.id, None, None, op.descending, &mut look),
+        false => fire_crab_ods::btr::for_each_from_end(&image, db.page_size, rel, op.id, &mut look),
+    };
+    (walked.is_some() && !lost).then_some(found)
+}
+
 /// Why a [ScalarVal] could not be computed: the plan's referent is gone
 /// (a dropped generator, an unsupported shape - the caller reports it
 /// as a bind failure, as ever), or the fold's scan MET A LIMBO RECORD -
@@ -89679,6 +89725,11 @@ fn aggregate(
     // SUM. MIN/MAX over the same column do not widen and stay here.
     if matches!(func, AggFn::Sum) && descs.get(fid)?.dtype == dtype::INT64 {
         return None;
+    }
+    if filter.is_none() && matches!(func, AggFn::Min | AggFn::Max) {
+        if let Some(found) = extreme_by_index(db, rel, formats, descs, fid, func == AggFn::Max) {
+            return Some(found);
+        }
     }
     let mut acc: Option<i64> = None;
     let hit = for_each_candidate(db, rel, formats, index, usize::MAX, |v| {

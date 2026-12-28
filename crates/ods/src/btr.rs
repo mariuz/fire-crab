@@ -1170,6 +1170,88 @@ pub fn for_each_in_range(
     }
 }
 
+/// [for_each_in_range] over the whole index, from its LAST entry to its
+/// first: the highest keys of an ascending index. The left siblings are
+/// only trusted where their own right sibling is the page come from;
+/// `None` there, and on a decode failure.
+pub fn for_each_from_end(
+    file: &crate::Image,
+    page_size: usize,
+    relation: u16,
+    index_id: u8,
+    mut f: impl FnMut(&[u8], u64) -> bool,
+) -> Option<()> {
+    let root_no = find_index_root(file, page_size, relation)?.entry(index_id)?.root_page;
+    if root_no == 0 {
+        return None;
+    }
+    // (no more pages than the file has: a damaged chain may go round)
+    let left = std::cell::Cell::new(file.num_pages() + 1);
+    let get = |no: u32| {
+        left.set(left.get().checked_sub(1)?);
+        crate::page_at(file, page_size, no).and_then(BtreePage::decode)
+    };
+    let mut no = root_no;
+    let mut page = get(no)?;
+    loop {
+        // the level's last page
+        while page.sibling != 0 {
+            no = page.sibling;
+            page = get(no)?;
+        }
+        if page.level == 0 {
+            break;
+        }
+        let mut at = page.first_node();
+        let mut last = None;
+        loop {
+            let node = read_node(page.bytes(), at, false)?;
+            if node.is_end_level || node.is_end_bucket {
+                break;
+            }
+            last = Some(node.page_number);
+            at = node.next_at;
+        }
+        no = last?;
+        page = get(no)?;
+    }
+    let mut key: Vec<u8> = Vec::new();
+    loop {
+        let bytes = page.bytes();
+        // (the keys one after another, and where each ends)
+        let mut keys: Vec<u8> = Vec::new();
+        let mut entries: Vec<(usize, u64)> = Vec::new();
+        let mut at = page.first_node();
+        key.clear();
+        loop {
+            let node = read_node(bytes, at, true)?;
+            if node.is_end_level || node.is_end_bucket {
+                break;
+            }
+            key.truncate(node.prefix as usize);
+            key.extend_from_slice(&bytes[node.data_at..node.data_at + node.length as usize]);
+            keys.extend_from_slice(&key);
+            entries.push((keys.len(), node.record_number));
+            at = node.next_at;
+        }
+        for i in (0..entries.len()).rev() {
+            let from = if i == 0 { 0 } else { entries[i - 1].0 };
+            if !f(&keys[from..entries[i].0], entries[i].1) {
+                return Some(());
+            }
+        }
+        if page.left_sibling == 0 {
+            return Some(());
+        }
+        let left = get(page.left_sibling)?;
+        if left.sibling != no || left.level != 0 {
+            return None;
+        }
+        no = page.left_sibling;
+        page = left;
+    }
+}
+
 /// [for_each_in_range], collected whole - the callers that want the entire
 /// candidate list in hand (a bounded band, a non-navigating retrieval that
 /// must sort its rows by record number before it fetches them).
@@ -1211,6 +1293,42 @@ mod tests {
 
     fn recnos_of(r: Option<Vec<(Vec<u8>, u64)>>) -> Vec<u64> {
         r.unwrap().into_iter().map(|(_, n)| n).collect()
+    }
+
+    /// The walk from the end is the walk from the start reversed, over a
+    /// tree of several levels grown by inserts in no order, and stops
+    /// where it is told to.
+    #[test]
+    fn the_walk_from_the_end_is_the_walk_reversed() {
+        let page_size = 1024usize;
+        let rel = 128u16;
+        let mut file = vec![0u8; page_size * 8];
+        file[page_size] = PageType::IndexRoot as u8;
+        file[page_size + 16..page_size + 18].copy_from_slice(&rel.to_le_bytes());
+        file[page_size + 18..page_size + 20].copy_from_slice(&1u16.to_le_bytes());
+        let entry_at = page_size + 24;
+        file[entry_at + 8..entry_at + 12].copy_from_slice(&2u32.to_le_bytes());
+        file[entry_at + 20] = IRT_NORMAL;
+        let mut file = crate::Image::from_bytes(&file, page_size);
+        crate::btw::write_empty_root(&mut file, page_size, 2, rel, 0, 0).unwrap();
+        let mut seen = Vec::new();
+        assert!(for_each_from_end(&file, page_size, rel, 0, |_, n| { seen.push(n); true }).is_some() && seen.is_empty());
+        for i in 0..60u32 {
+            let n = i * 37 % 61;
+            let key = [&[0xC0, n as u8][..], &[n as u8; 60][..]].concat();
+            if crate::btw::insert_index_entry(&mut file, page_size, rel, 0, &key, n as u64, false, false).is_err() {
+                break; // (no page left in this small file)
+            }
+        }
+        let mut ahead = walk_index_leaves(&file, page_size, rel, 0).unwrap();
+        assert!(ahead.len() > 12, "{}", ahead.len());
+        ahead.reverse();
+        let mut back = Vec::new();
+        for_each_from_end(&file, page_size, rel, 0, |k, n| { back.push((k.to_vec(), n)); true }).unwrap();
+        assert_eq!(ahead, back);
+        let mut three = 0;
+        for_each_from_end(&file, page_size, rel, 0, |_, _| { three += 1; three < 3 }).unwrap();
+        assert_eq!(three, 3);
     }
 
     /// The retrieval half against the WRITE half: build a real index
