@@ -132074,6 +132074,15 @@ fn lift_corr_text(
 ) -> Option<String> {
     let select_list = names.is_some();
     let (folded, subs) = extract_subqueries(text)?;
+    // a column by the name of the one source there is (`X.K IN (SELECT ..)`
+    // over `(SELECT ..) X`): its columns are bound without it
+    let own_name = |e: RawExpr| match (&e, &scope.rels[..]) {
+        (RawExpr::Col(n), [r]) => match n.rsplit_once('.') {
+            Some((q, bare)) if canon_ident(q).is_some_and(|q| q == r.key) => RawExpr::Col(bare.to_string()),
+            _ => e,
+        },
+        _ => e,
+    };
     if subs.is_empty() {
         return Some(text.to_string());
     }
@@ -132114,14 +132123,14 @@ fn lift_corr_text(
                     _ => (ws, false),
                 };
                 let (ls, lhs) = corr_lhs_before(&out, ns)?;
-                let lhs = parse_raw_expr_any(lhs)?;
+                let lhs = own_name(parse_raw_expr_any(lhs)?);
                 (ls, CorrKindRaw::In { lhs, negated, coll: None }, true)
             }
             Some((ws, w)) if matches!(w.as_str(), "ANY" | "SOME" | "ALL") => {
                 let all = w == "ALL";
                 let (cs, op) = corr_cmp_before(&out, ws)?;
                 let (ls, lhs) = corr_lhs_before(&out, cs)?;
-                let lhs = parse_raw_expr_any(lhs)?;
+                let lhs = own_name(parse_raw_expr_any(lhs)?);
                 (ls, CorrKindRaw::Quant { lhs, op, all, negated: false, coll: None }, true)
             }
             _ => (at, CorrKindRaw::Scalar, false),
