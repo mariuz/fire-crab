@@ -94,7 +94,8 @@ v0.5.80 (2026-12-27) quoted names kept, triggers in the engine's order, faster i
 v0.5.81 (2026-12-28) joins under a WHERE as fast as the engine's, FIRST that stops, RDB$DB_KEY,
 v0.5.82 (2026-12-28) procedures and blocks that write by key, EXCEPTION compiled, loops that see what they change as the engine's do,
 v0.5.83 (2026-12-28) every EXECUTE BLOCK compiled, MIN, MAX and FIRST from one end of an index, subqueries in loops as the engine's,
-v0.5.84 (2026-12-29) columns that become texts, faster lookups through views and joins without an index. The full per-increment record is the git
+v0.5.84 (2026-12-29) columns that become texts, faster lookups through views and joins without an index,
+v0.5.85 (2026-12-29) backups over the network, connections that outlast 32,764 statements, faster restores of blobs. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -202,6 +203,16 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.85 — 2026-12-29
+
+gbak -b works over the network, and its file is the engine's byte for byte. A
+connection no longer ends after 32,764 statements. Restoring many small blobs is
+about as fast as the engine. The full sweep: 689 gates, 31,750 checks the same as the engine. One
+more check, in `fromloc`, failed in that run: the reference server's `isql` printed
+nothing for one statement. The gate passes in three reruns, and the statement
+answered in 3,200 repeats; the cause was not found.
+The upstream suite: 1399 of 2892.
 
 ## 2026-12-29 — backups over the network, connections that last, loads of many blobs (`wire`, `ods`, `blb`)
 
