@@ -205,6 +205,18 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-29 — declared cursors as the engine has them, totals folded as they are read (`dsql`, `exe`, `wire`)
+
+`UPDATE` and `DELETE .. WHERE CURRENT OF` a declared cursor, with `RETURNING`; `SCROLL` with every direction of
+`FETCH` and any expression as its offset; cursors over `UNION`, `GROUP BY`, `WITH`, derived tables, computed columns,
+`FIRST` and `ROWS`, and `WITH LOCK`. An unsorted cursor over one table reads its rows as they are fetched, and sees
+what is written under it, which was a wrong answer. `FETCH ABSOLUTE NULL` finds no row, and is no error.
+
+`COUNT`, `SUM`, `AVG`, `MIN` and `MAX` of whole-number columns over one table are added up record by record, with no
+row made of any of them: `SUM` over 200,000 rows from 130 ms to 31.
+
+Gates: `qa/serve-real-cursorforms.sh`, `qa/serve-real-totals.sh`.
+
 ## v0.5.86 — 2026-12-29
 
 EXECUTE PROCEDURE, handlers of GDSCODE, SQLCODE and SQLSTATE, and explicit

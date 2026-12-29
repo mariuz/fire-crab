@@ -76,7 +76,7 @@
 # RECORDED (the engine answers, this server refuses - a clean refusal,
 # never a wrong value): NEXT VALUE FOR in a block; a selectable procedure
 # in a scalar subquery or a join; a CAST argument; a SELECT from a
-# sub-procedure; FETCH ABSOLUTE NULL; a DOMAIN-typed
+# sub-procedure; a DOMAIN-typed
 # block output; RETURNING OLD.<col> INTO; a trigger with COALESCE. And the
 # engine's prepare-time vectors this server answers with its generic
 # refusal: section 11's vectors but the -204, the -313 and the derived
@@ -344,7 +344,7 @@ known   $'6 ...and out of scope after it: the engine\'s -206 at prepare, this se
 pin     $'6 a stored procedure with a SCROLL cursor' $'SELECT * FROM PSCR;' $'X|3|2|20'
 pin     $'6 UPDATE ... WHERE CURRENT OF' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER, Y BIGINT) AS BEGIN FOR SELECT ID, BI FROM T1 WHERE ID < 3 ORDER BY ID AS CURSOR C DO BEGIN UPDATE T1 SET BI = BI + 1 WHERE CURRENT OF C; X = C.ID; Y = C.BI; SUSPEND; END END^\nSET TERM ;^\nROLLBACK;' $'X Y|1 11|2 21'
 pin     $'6 DELETE ... WHERE CURRENT OF' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER) AS BEGIN FOR SELECT ID FROM T1 WHERE ID = 3 AS CURSOR C DO DELETE FROM T1 WHERE CURRENT OF C; SELECT COUNT(*) FROM T1 INTO :X; SUSPEND; END^\nSET TERM ;^\nROLLBACK;' $'X|2'
-refused $'6 FETCH ABSOLUTE NULL' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER) AS DECLARE C SCROLL CURSOR FOR (SELECT ID FROM T1 ORDER BY ID); BEGIN OPEN C; FETCH FIRST FROM C INTO :X; FETCH ABSOLUTE NULL FROM C INTO :X; SUSPEND; CLOSE C; END^\nSET TERM ;^' $'X|1'
+pin     $'6 FETCH ABSOLUTE NULL' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (X INTEGER) AS DECLARE C SCROLL CURSOR FOR (SELECT ID FROM T1 ORDER BY ID); BEGIN OPEN C; FETCH FIRST FROM C INTO :X; FETCH ABSOLUTE NULL FROM C INTO :X; SUSPEND; CLOSE C; END^\nSET TERM ;^' $'X|1'
 echo $'--- 7. TYPED LOCALS: DOMAINS, TYPE OF, TYPE OF COLUMN, NOT NULL'
 pin     $'7 a CHECK domain local: NULL passes, 5 stores' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER, S INTEGER) AS DECLARE X DPOS; DECLARE Y DPOS; BEGIN R = X; Y = 5; S = Y; SUSPEND; END^\nSET TERM ;^' $'R S|<null> 5'
 pin     $'7 ...-1 fails at the assignment' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE X DPOS; BEGIN X = -1; R = X; SUSPEND; END^\nSET TERM ;^' $'R|Statement failed, SQLSTATE = 42000|validation error for variable "X", value "-1"|-At block line: 1, col: 60'
