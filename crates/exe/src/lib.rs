@@ -4638,6 +4638,35 @@ fn scaled_text(raw: i64, sc: i8) -> String {
     format!("{}{}.{:0width$}", if raw < 0 { "-" } else { "" }, abs / pow, abs % pow, width = digits)
 }
 
+/// Whether `v` is already what the conversions of an assignment
+/// ([coerce_bool] .. [coerce_temporal]) would leave in `slot`: a loop
+/// assigns millions of values that need none of them.
+fn fits_as_it_is(v: &Value, slot: &MsgSlot) -> bool {
+    let holds = |raw: i64| match slot.dtype {
+        blr::DT_SHORT => i16::try_from(raw).is_ok(),
+        blr::DT_LONG => i32::try_from(raw).is_ok(),
+        dt => dt == blr::DT_INT64,
+    };
+    match v {
+        Value::Null => true,
+        Value::Int(n) => slot.scale == 0 && holds(*n),
+        Value::Scaled(raw, scale) => *scale != 0 && *scale == slot.scale && holds(*raw),
+        Value::Text(t) => {
+            matches!(slot.dtype, blr::DT_VARYING | blr::DT_VARYING2) && {
+                let bpc = fire_crab_ods::intl::bytes_per_char(fire_crab_ods::intl::charset_id(slot.ttype as i16)).max(1) as usize;
+                // (no more bytes than characters allowed: no need to count)
+                t.len() <= slot.length as usize / bpc
+            }
+        }
+        Value::Double(_) => slot.dtype == blr::DT_DOUBLE,
+        Value::Bool(_) => slot.dtype == blr::DT_BOOL,
+        Value::Date(_) => slot.dtype == blr::DT_SQL_DATE,
+        Value::Time(_) => slot.dtype == blr::DT_SQL_TIME,
+        Value::Timestamp(..) => slot.dtype == blr::DT_TIMESTAMP,
+        _ => false,
+    }
+}
+
 /// What a fixed text is padded with, and what may be cut off one: the zero
 /// octet for OCTETS, a blank in every other set (CVT_move's fill_char).
 fn text_fill(slot: &MsgSlot) -> char {
@@ -8089,7 +8118,7 @@ struct Exec<'a> {
     /// (with the places it was raised at before)
     caught: Option<(String, SubTrail)>,
     /// the explicit cursors that are open, by number
-    cursors: std::collections::HashMap<u16, OpenCursor>,
+    cursors: QuickMap<u16, OpenCursor>,
     /// a join whose driving relation is being read a part at a time
     part: Option<DrivenPart>,
     /// what the filters above the open joins ask of one relation alone, by
@@ -8163,10 +8192,10 @@ struct Exec<'a> {
     owned: std::collections::HashMap<(u16, u64), std::sync::Arc<Vec<Value>>>,
     /// the statements a server's request keeps its place by, and the BLR
     /// offset of each ([statement_offsets]); the last one begun
-    marked: std::rc::Rc<std::collections::HashMap<*const Stmt, u32>>,
+    marked: std::rc::Rc<StmtPlaces>,
     /// the routines the request declares, and what each reads
     subs: Vec<std::sync::Arc<SubRoutine>>,
-    sub_needs: std::collections::HashMap<usize, (std::rc::Rc<RequestNeeds>, std::rc::Rc<std::collections::HashMap<*const Stmt, u32>>)>,
+    sub_needs: std::collections::HashMap<usize, (std::rc::Rc<RequestNeeds>, std::rc::Rc<StmtPlaces>)>,
     at: Option<u32>,
     placement_lost: bool,
     /// everything done to that copy, in order ([PageOp])
@@ -8707,8 +8736,8 @@ fn bind_and_execute_mode_inner(
 /// order - and is CHECKED to (the same number of them, each of the kind
 /// the parser made there). `None` where it does not hold: no position
 /// is better than a wrong one. Only the offsets in `wanted` are kept.
-fn statement_offsets(body: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], wanted: &[u32]) -> Option<std::collections::HashMap<*const Stmt, u32>> {
-    fn walk(s: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], next: &mut usize, wanted: &[u32], out: &mut std::collections::HashMap<*const Stmt, u32>) -> Option<()> {
+fn statement_offsets(body: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], wanted: &[u32]) -> Option<StmtPlaces> {
+    fn walk(s: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], next: &mut usize, wanted: &[u32], out: &mut StmtPlaces) -> Option<()> {
         // (the parser's wrapper has no entry of its own)
         if let Stmt::Merge(x) = s {
             return walk(x, order, next, wanted, out);
@@ -9298,7 +9327,11 @@ impl<'a> Exec<'a> {
                     return Err(format!("{INVALID_FETCH}{word}"));
                 }
                 let mut cursor = self.cursors.remove(number).ok_or(CURSOR_NOT_OPEN)?;
-                let same = |a: &Value, b: Option<&Value>| b.is_some_and(|b| format!("{:?}", a) == format!("{:?}", b));
+                let same = |a: &Value, b: Option<&Value>| b.is_some_and(|b| match (a, b) {
+                    (Value::Int(a), Value::Int(b)) => a == b,
+                    (Value::Text(a), Value::Text(b)) => a == b,
+                    _ => format!("{:?}", a) == format!("{:?}", b),
+                });
                 if cursor.given.iter().any(|(n, v)| !same(v, self.variables.get(*n as usize)))
                     || cursor.input.as_ref().is_some_and(|i| format!("{:?}", Some(i)) != format!("{:?}", self.msg_bufs.first()))
                 {
@@ -9452,6 +9485,13 @@ impl<'a> Exec<'a> {
             }
             Stmt::Assign(from, to) => {
                 let v = self.eval(from)?;
+                if let Target::Variable(n) = to {
+                    let n = *n as usize;
+                    if self.var_slots.get(n).and_then(|s| s.as_ref()).is_some_and(|slot| fits_as_it_is(&v, slot)) {
+                        *self.variables.get_mut(n).ok_or("assignment to an undeclared variable")? = v;
+                        return Ok(());
+                    }
+                }
                 // coerce an exact-numeric source to the TARGET's declared
                 // scale (the engine's implicit conversion: into an INTEGER
                 // slot it rounds half-away-from-zero, into a finer NUMERIC
@@ -16875,6 +16915,18 @@ impl<'a> Exec<'a> {
             Expr::Arith(verb, l, r) => {
                 let lv = self.eval(l)?;
                 let rv = self.eval(r)?;
+                // (two integers whose result is one: most of them)
+                if let (Value::Int(a), Value::Int(b)) = (&lv, &rv) {
+                    let plain = match *verb {
+                        blr::ADD => a.checked_add(*b),
+                        blr::SUBTRACT => a.checked_sub(*b),
+                        blr::MULTIPLY => a.checked_mul(*b),
+                        _ => None,
+                    };
+                    if let Some(n) = plain {
+                        return Ok(Value::Int(n));
+                    }
+                }
                 if matches!(lv, Value::Null) || matches!(rv, Value::Null) {
                     return Ok(Value::Null);
                 }
@@ -17025,6 +17077,13 @@ impl<'a> Exec<'a> {
                 let Some(fi) = self.frames.iter().rposition(|f| f.context == *ctx) else {
                     return self.eval_of_cursor(*ctx, e);
                 };
+                // (a stored column met before: nothing to copy but its value)
+                let known = self.frames[fi].relation.as_deref().and_then(|r| self.field_ids.get(r)).and_then(|m| m.get(name));
+                if let Some((fid, None)) = known {
+                    if *fid < VERSION_FID {
+                        return Ok(self.frames[fi].row.get(*fid).cloned().unwrap_or(Value::Null));
+                    }
+                }
                 // resolve the NAME through the catalog to the field id -
                 // decoded rows index by field id; cached per (relation, name)
                 let rel_name = self.frames[fi]
@@ -17179,6 +17238,9 @@ impl<'a> Exec<'a> {
     /// (CVT2_compare's `pad`) - asked of the expressions only where the
     /// two answers differ.
     fn cmp_of(&mut self, l: &Expr, lv: &Value, r: &Expr, rv: &Value) -> Option<std::cmp::Ordering> {
+        if let (Value::Int(a), Value::Int(b)) = (lv, rv) {
+            return Some(a.cmp(b));
+        }
         let blanks = value_cmp(lv, rv);
         if let (Value::Text(x), Value::Text(y)) = (lv, rv) {
             // the higher text type decides (INTL_compare's MAX of the two)
@@ -17853,6 +17915,8 @@ enum HKey {
 /// relation -> field name -> its id and, of a computed one, its expression
 /// ([Exec::field_entry]).
 type FieldIds = QuickMap<String, QuickMap<String, (usize, Option<Result<std::rc::Rc<Expr>, String>>)>>;
+/// Where statements of a request begin in its BLR ([statement_offsets]).
+type StmtPlaces = QuickMap<*const Stmt, u32>;
 type QuickMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<KeyHasher>>;
 
 /// The rows of a scan worth keeping: those whose column is one of the keys.
