@@ -1337,7 +1337,7 @@ impl CmpOp {
 
 /// The join "type" of a comma-listed stream: no ON, one flat rse.
 const JOIN_COMMA: u8 = 0xFE;
-/// `CROSS JOIN` in a view: a join node with neither a type nor an ON (measured).
+/// `CROSS JOIN`: a join node with neither a type nor an ON (measured).
 const JOIN_CROSS: u8 = 0xFD;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2190,6 +2190,10 @@ struct P<'a> {
     /// set while an INSERT's VALUES list is read: a bare name is not a
     /// variable there
     no_bare: bool,
+    /// in a write's RETURNING: the name its table is written by, which
+    /// means the record stored or modified there (measured), and the alias
+    /// that record's stream goes by meanwhile
+    written: Option<(String, &'static str)>,
     /// the next free label number (0 is the body wrapper's)
     next_label: u8,
     /// labels of the loops enclosing the statement being parsed, innermost
@@ -2339,6 +2343,7 @@ impl<'a> P<'a> {
             cursor_columns: Vec::new(),
             var_dscs: Default::default(),
             no_bare: false,
+            written: None,
             next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -4504,6 +4509,10 @@ impl<'a> P<'a> {
                         }
                         return Some(Val::PkgFn(first, f, args));
                     }
+                    let first = match &self.written {
+                        Some((name, stream)) if *name == first => stream.to_string(),
+                        _ => first,
+                    };
                     if let Some(v) = self.cursor_field(&first, &f) {
                         return Some(v);
                     }
@@ -5838,6 +5847,11 @@ impl<'a> P<'a> {
             }
             _ => None,
         }
+    }
+
+    /// The type of an IN list's item: a derived table's column among them.
+    fn listed_dsc(&self, v: &Val) -> Option<BranchDsc> {
+        self.branch_dsc(v).or_else(|| self.derived_dsc(v))
     }
 
     fn branch_dsc(&self, v: &Val) -> Option<BranchDsc> {
@@ -7303,11 +7317,11 @@ impl<'a> P<'a> {
                 // same way (measured: `N IN (1, DB)` casts the 1 to DOUBLE,
                 // `N IN (1, F)` to FLOAT, the column itself staying raw)
                 let kinds: Vec<BranchDsc> =
-                    items.iter().map(|it| self.branch_dsc(it)).collect::<Option<_>>()?;
+                    items.iter().map(|it| self.listed_dsc(it)).collect::<Option<_>>()?;
                 if !kinds.iter().all(|k| matches!(k, BranchDsc::Exact(..) | BranchDsc::Approx(_))) {
                     return None;
                 }
-                let common = self.unify_branches(&items.iter().collect::<Vec<_>>())?;
+                let common = self.unify_branches_typed(&items.iter().collect::<Vec<_>>(), Self::listed_dsc)?;
                 let own = |k: &BranchDsc| match k {
                     BranchDsc::Exact(dt, sc) => Some(Dsc::Num(*dt, *sc)),
                     BranchDsc::Approx(true) => Some(Dsc::Double),
@@ -8248,6 +8262,10 @@ fn emit_from_items(
             continue;
         }
         emit(out, st, *jctx);
+        if *jt == JOIN_CROSS {
+            out.push(blr::END);
+            continue;
+        }
         if *jt != 0 {
             out.push(blr::JOIN_TYPE);
             out.push(*jt);
@@ -8961,6 +8979,7 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
+        written: None,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -9030,6 +9049,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
+        written: None,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -9255,6 +9275,7 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
+        written: None,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -12746,6 +12767,10 @@ fn emit_cursor_decl(out: &mut Vec<u8>, d: &CursorDecl) {
     out.push(d.ctx);
     for (jt, st, jctx, on) in &d.joins {
         emit_stream(out, st, *jctx);
+        if *jt == JOIN_CROSS {
+            out.push(blr::END);
+            continue;
+        }
         if *jt != 0 {
             out.push(blr::JOIN_TYPE);
             out.push(*jt);
@@ -15469,6 +15494,16 @@ impl<'a> P<'a> {
                     return None;
                 }
                 3
+            } else if self.kw("CROSS") {
+                if !self.kw("JOIN") {
+                    return None;
+                }
+                let st2 = self.stream_item()?;
+                self.streams.push(st2.clone());
+                let ctx2 = (self.streams.len() - 1) as u8 + self.base;
+                self.claim_derived_agg_slot(&st2);
+                joins.push((JOIN_CROSS, st2, ctx2, Bool::Missing(Val::Null)));
+                continue;
             } else if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                 // `FROM sales s, customer c`: the engine compiles the list to
                 // ONE rse with all its items and the WHERE as its boolean
@@ -17845,18 +17880,27 @@ impl<'a> P<'a> {
     /// is; an UPDATE's may name `NEW.X` and `OLD.X`, the latter of `old`
     /// (measured: the modify's two contexts). An absent clause answers the
     /// empty list.
-    fn returning_into(&mut self, rel: &str, new: usize, old: Option<usize>) -> Option<Vec<(Val, u16)>> {
+    fn returning_into(&mut self, rel: &str, written: Option<&str>, new: usize, old: Option<usize>) -> Option<Vec<(Val, u16)>> {
         if !self.kw("RETURNING") {
             return Some(Vec::new());
         }
         let was = (self.sub.replace(new), std::mem::replace(&mut self.no_bare, true), self.outer.take());
         let names = (self.streams[new].clone(), old.map(|o| self.streams[o].clone()));
         if let Some(o) = old {
+            // (a cursor's stream has the names its SELECT gave it: the
+            // caller says what the write calls the table)
+            let called = written.or(self.streams[o].alias.as_deref()).unwrap_or(rel);
+            self.written = Some((called.to_string(), "NEW"));
             self.streams[new].name = rel.to_string();
             self.streams[new].alias = Some("NEW".into());
             self.streams[o].alias = Some("OLD".into());
+        } else {
+            let called = self.streams[new].alias.as_deref().unwrap_or(rel);
+            self.written = Some((called.to_string(), " NEW"));
+            self.streams[new].alias = Some(" NEW".into());
         }
         let cols = self.returning_values();
+        self.written = None;
         self.streams[new] = names.0;
         if let (Some(o), Some(st)) = (old, names.1) {
             self.streams[o] = st;
@@ -18288,6 +18332,11 @@ impl<'a> P<'a> {
                     return None;
                 }
                 3
+            } else if self.kw("CROSS") {
+                if !self.kw("JOIN") {
+                    return None;
+                }
+                JOIN_CROSS
             } else {
                 break;
             };
@@ -18318,6 +18367,10 @@ impl<'a> P<'a> {
                 using: Vec::new(), inner: false,};
             self.streams.push(st2.clone());
             let ctx2 = (self.streams.len() - 1) as u8 + self.base;
+            if jt == JOIN_CROSS {
+                joins.push((jt, st2, ctx2, Bool::Missing(Val::Null)));
+                continue;
+            }
             if !self.kw("ON") {
                 return None;
             }
@@ -18693,7 +18746,7 @@ impl<'a> P<'a> {
         if sets.iter().any(|(_, v)| val_has_subq(v)) && self.cursor_decls.iter().any(|d| d.name == cur && d.outs.iter().any(val_has_subq)) {
             return None;
         }
-        let ret = self.returning_into(&rel, (new_ctx - self.base) as usize, Some(org_idx))?;
+        let ret = self.returning_into(&rel, Some(alias.as_deref().unwrap_or(&rel)), (new_ctx - self.base) as usize, Some(org_idx))?;
         if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
             return None;
         }
@@ -21658,7 +21711,7 @@ impl<'a> P<'a> {
                     using: Vec::new(), inner: false,};
                 self.streams.push(tgt.clone());
                 let tgt_ctx = (self.streams.len() - 1) as u8 + self.base;
-                let ret = self.returning_into(&tgt.name, self.streams.len() - 1, None)?;
+                let ret = self.returning_into(&tgt.name, None, self.streams.len() - 1, None)?;
                 if !ret.is_empty() {
                     if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                         return None;
@@ -21715,7 +21768,7 @@ impl<'a> P<'a> {
                 series: None,
                 using: Vec::new(), inner: false,};
             self.streams.push(st.clone());
-            let ret = self.returning_into(&st.name, self.streams.len() - 1, None)?;
+            let ret = self.returning_into(&st.name, None, self.streams.len() - 1, None)?;
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                 return None;
             }
@@ -21760,7 +21813,7 @@ impl<'a> P<'a> {
                 self.i += 1;
                 let idx = (ctx - self.base) as usize;
                 let alias = self.streams[idx].alias.take();
-                let ret = self.returning_into(&st.name, idx, None);
+                let ret = self.returning_into(&st.name, None, idx, None);
                 self.streams[idx].alias = alias;
                 let ret = ret?;
                 if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
@@ -21780,7 +21833,7 @@ impl<'a> P<'a> {
             };
             let tail = self.write_tail()?;
             self.sub = saved;
-            let ret = self.returning_into(&st.name, idx, None)?;
+            let ret = self.returning_into(&st.name, None, idx, None)?;
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                 return None;
             }
@@ -21975,15 +22028,7 @@ impl<'a> P<'a> {
                         }
                         let mut sets = Vec::new();
                         loop {
-                            let Some(Tok::Ident(col)) = self.t.get(self.i)
-                            else {
-                                return None;
-                            };
-                            if is_keyword(col) {
-                                return None;
-                            }
-                            let col = col.clone();
-                            self.i += 1;
+                            let col = self.set_target(&tgt.name, tgt.alias.as_deref())?;
                             if !matches!(
                                 self.t.get(self.i),
                                 Some(Tok::Cmp(CmpOp::Eql))
@@ -22214,10 +22259,10 @@ impl<'a> P<'a> {
                 // (written once, compiled for the record stored and for the
                 // record modified)
                 let at = self.i;
-                let ret = self.returning_into(&st.name, (store_ctx - base) as usize, None)?;
+                let ret = self.returning_into(&st.name, None, (store_ctx - base) as usize, None)?;
                 self.i = at;
                 self.streams[(new_ctx - base) as usize].name = st.name.clone();
-                let ret_again = self.returning_into(&st.name, (new_ctx - base) as usize, None);
+                let ret_again = self.returning_into(&st.name, None, (new_ctx - base) as usize, None);
                 self.streams[(new_ctx - base) as usize].name = String::new();
                 let ret_again = ret_again?;
                 if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
@@ -22378,7 +22423,7 @@ impl<'a> P<'a> {
             };
             let tail = self.write_tail()?;
             self.sub = saved;
-            let ret = self.returning_into(&st.name, org_idx - 1, Some(org_idx))?;
+            let ret = self.returning_into(&st.name, None, org_idx - 1, Some(org_idx))?;
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                 return None;
             }
@@ -22503,6 +22548,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
+        written: None,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -22624,6 +22670,7 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
+        written: None,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -22730,6 +22777,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
+        written: None,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -22845,6 +22893,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
+        written: None,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -23168,6 +23217,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
+        written: None,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,
@@ -23342,6 +23392,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
+        written: None,
         next_label: 1,
             loop_labels: Vec::new(),
             package: None,

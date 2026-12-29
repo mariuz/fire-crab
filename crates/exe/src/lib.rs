@@ -795,12 +795,16 @@ struct LoopFacts {
     moving: bool,
     /// the body has a SUSPEND
     suspends: bool,
+    /// nothing in the query but tables, and conditions on their rows
+    walks: bool,
     /// the condition, less the subqueries worked out once for the loop
     again: std::rc::Rc<str>,
 }
 
 fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let text = format!("{:?}", rse);
+    // (a derived table is an Rse, an EXISTS and its like hold one)
+    let walks = !["Function(", "GenId(", "Any(", "UniqueRse(", "Quantified {", "Via("].iter().any(|w| text.contains(w));
     let body_text = format!("{:?}", body);
     let own_write = matches!(body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(_) | Stmt::Store { .. });
     let outside = own_write || rse.lock || text.contains("Function(");
@@ -825,7 +829,7 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let suspends = body_text.contains("Send(");
     let moving = moving || writes && suspends && again.contains("Union {");
     let again = again.into();
-    LoopFacts { outside, simple, moving, suspends, writes, again }
+    LoopFacts { outside, simple, moving, suspends, writes, walks, again }
 }
 
 /// A record's version: the request's own, erased (`Some(None)`), or none of
@@ -4530,6 +4534,73 @@ fn exe_rescale(raw: i128, from: i8, to: i8) -> Option<i128> {
     }
 }
 
+/// Sums and differences of dates, times and timestamps (ArithmeticNode's
+/// addDateTime family, measured on 2182): a date and a number of days,
+/// rounded to whole ones; a time and seconds, within its day; a timestamp
+/// and days to nine decimals; a date and a time; and the difference of two
+/// of a kind - days, days to nine decimals, seconds to four.
+fn temporal_arith(verb: u8, l: &Value, r: &Value) -> Result<Value, String> {
+    const DAY: i128 = 864_000_000;
+    let declined = || "arithmetic of these temporal values - unconverted".to_string();
+    let plus = verb == blr::ADD;
+    if !plus && verb != blr::SUBTRACT {
+        return Err(declined());
+    }
+    // a number at a scale, as MOV_get_int64 rounds it: half away from nought
+    let number = |v: &Value, scale: i8| -> Option<i128> {
+        if let Value::Double(d) = v {
+            let x = d * 10f64.powi(-(scale as i32));
+            return (x.abs() < 1e15).then(|| x.round() as i128);
+        }
+        let (raw, from) = num_parts(v)?;
+        if raw.unsigned_abs() >= 1 << 62 {
+            return None;
+        }
+        if from >= scale {
+            return raw.checked_mul(10i128.checked_pow((from - scale) as u32)?);
+        }
+        let by = 10i128.checked_pow((scale - from) as u32)?;
+        Some((raw.abs() * 2 + by) / (2 * by) * raw.signum())
+    };
+    // 0001-01-01 .. 9999-12-31
+    let day = |d: i128| -> Result<i32, String> {
+        i32::try_from(d).ok().filter(|d| (-678_575..=2_973_483).contains(d)).ok_or_else(|| "a date out of range - unconverted".to_string())
+    };
+    let ticks = |d: &i32, t: &u32| *d as i128 * DAY + *t as i128;
+    Ok(match (l, r) {
+        (Value::Date(d), Value::Time(t)) | (Value::Time(t), Value::Date(d)) if plus => Value::Timestamp(*d, *t),
+        (Value::Date(a), Value::Date(b)) if !plus => Value::Int(*a as i64 - *b as i64),
+        (Value::Time(a), Value::Time(b)) if !plus => Value::Scaled(*a as i64 - *b as i64, -4),
+        (Value::Timestamp(ad, at), Value::Timestamp(bd, bt)) if !plus => {
+            let n = (ticks(ad, at) - ticks(bd, bt)) * 1_000_000_000;
+            Value::Scaled(((n.abs() * 2 + DAY) / (2 * DAY) * n.signum()) as i64, -9)
+        }
+        _ => {
+            let first = !matches!(l, Value::Int(_) | Value::Scaled(..) | Value::Int128(..) | Value::Double(_));
+            if !first && !plus {
+                return Err(declined());
+            }
+            let (v, n) = if first { (l, r) } else { (r, l) };
+            let sign = if plus { 1 } else { -1 };
+            match v {
+                Value::Date(d) => Value::Date(day(*d as i128 + sign * number(n, 0).ok_or_else(declined)?)?),
+                Value::Time(t) => {
+                    let at = *t as i128 + sign * number(n, -4).ok_or_else(declined)?;
+                    Value::Time(at.rem_euclid(DAY) as u32)
+                }
+                Value::Timestamp(d, t) => {
+                    let days = number(n, -9).ok_or_else(declined)?;
+                    let part = days * DAY;
+                    let part = (part.abs() * 2 + 1_000_000_000) / 2_000_000_000 * part.signum();
+                    let at = ticks(d, t) + sign * part;
+                    Value::Timestamp(day(at.div_euclid(DAY))?, at.rem_euclid(DAY) as u32)
+                }
+                _ => return Err(declined()),
+            }
+        }
+    })
+}
+
 /// Dialect-3 exact-numeric arithmetic, byte-identical to the wire
 /// server's `numeric_bin`: `+`/`-` align to the finer (more negative)
 /// scale, `*` adds scales, `/` scales the dividend up by `2*|s2|` and
@@ -4684,8 +4755,7 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
         Value::Null => return Ok(v),
         Value::Text(t) => (t, false),
         // an exact number is its text (cvt.cpp's integer_to_text), where
-        // it fits; one that does not is the engine's string truncation,
-        // left to the interpreter
+        // it fits; one that does not is the engine's string truncation
         Value::Int(n) => (n.to_string(), true),
         Value::Scaled(raw, sc) => (scaled_text(raw, sc), true),
         // as the CAST of one is
@@ -4705,7 +4775,8 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     let chars: Vec<char> = t.chars().collect();
     let mut out: String = if chars.len() > width {
         if number || chars[width..].iter().any(|&c| c != text_fill(slot)) {
-            return Err("an assignment to text past its width - unconverted".into());
+            // (counted in characters, whatever was cut off)
+            return Err(format!("{}{}, actual {}", TRUNCATED, width, chars.len()));
         }
         chars[..width].iter().collect()
     } else {
@@ -9592,10 +9663,17 @@ impl<'a> Exec<'a> {
             }
             Stmt::For(label, rse, body) => {
                 self.sort_fields = collect_sort_fields(rse, body);
-                self.write_scan = matches!(**body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(_));
-                let bindings = self.open_rse(rse);
-                self.write_scan = false;
-                let bindings = bindings?;
+                // (a join's rows are placed one by one, where nothing the
+                // body does can change which they are)
+                let mut walk = if self.walks(rse, body) { self.join_walk(rse)? } else { None };
+                let bindings = if walk.is_some() {
+                    Vec::new()
+                } else {
+                    self.write_scan = matches!(**body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(_));
+                    let bindings = self.open_rse(rse);
+                    self.write_scan = false;
+                    bindings?
+                };
                 // ForNode::execute: the cursor opens, the counters clear
                 self.affected = Affected::default();
                 if rse.singular && bindings.len() > 1 {
@@ -9658,17 +9736,24 @@ impl<'a> Exec<'a> {
                 let mut bindings = bindings.into_iter().peekable();
                 loop {
                     self.stands_at(s);
-                    let binding = match self.next_row(open, rse, &mut bindings) {
-                        Ok(Some(binding)) => binding,
-                        Ok(None) => break,
+                    let mut depth = self.frames.len();
+                    let found = match &mut walk {
+                        Some(w) => w.next(self),
+                        None => self.next_row(open, rse, &mut bindings).map(|b| b.map(|b| self.frames.extend(b)).is_some()),
+                    };
+                    match found {
+                        Ok(true) => {}
+                        Ok(false) => break,
                         Err(e) => {
                             self.cursors_closed(open);
                             self.merged.truncate(merges);
                             return Err(e);
                         }
-                    };
-                    let depth = self.frames.len();
-                    self.frames.extend(binding);
+                    }
+                    // (the walk takes its row off itself, as far as it must)
+                    if walk.is_some() {
+                        depth = self.frames.len();
+                    }
                     self.affected.fetched += 1;
                     self.for_depth += 1;
                     self.store_of_for = direct;
@@ -9682,6 +9767,9 @@ impl<'a> Exec<'a> {
                     self.for_depth -= 1;
                     self.frames.truncate(depth);
                     if r.is_err() {
+                        if let Some(w) = &walk {
+                            w.leave(self);
+                        }
                         self.cursors_closed(open);
                         self.merged.truncate(merges);
                     }
@@ -9699,6 +9787,9 @@ impl<'a> Exec<'a> {
                         }
                         break; // continue targets an outer loop: propagate
                     }
+                }
+                if let Some(w) = &walk {
+                    w.leave(self);
                 }
                 self.save_leave(save);
                 self.cursors_closed(open);
@@ -13021,6 +13112,21 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// May a loop over a join go through its rows as they are found? The
+    /// join's sides are read when it begins either way; the conditions are
+    /// then asked between the turns of the body, which may not move them.
+    fn walks(&mut self, rse: &Rse, body: &Stmt) -> bool {
+        if !matches!(rse.stream, Stream::Join { .. } | Stream::Derived(_)) || rse.first.is_some() || rse.skip.is_some() || self.part.is_some() {
+            return false;
+        }
+        let facts = self.loop_facts.entry(rse as *const Rse as usize).or_insert_with(|| std::rc::Rc::new(loop_facts(rse, body))).clone();
+        let stores = match body {
+            Stmt::Store { sets, .. } => !sets.iter().any(|(e, _)| holds_subquery(e)),
+            _ => !facts.outside,
+        };
+        stores && !facts.moving && facts.walks
+    }
+
     /// How a loop over these rows is read, where this executor knows it.
     fn reading_of(&mut self, rse: &Rse, body: &Stmt, bindings: &[Vec<StreamFrame>]) -> Result<Option<Reading>, String> {
         let facts = self.loop_facts.entry(rse as *const Rse as usize).or_insert_with(|| std::rc::Rc::new(loop_facts(rse, body))).clone();
@@ -14335,6 +14441,7 @@ impl<'a> Exec<'a> {
         let mut not_null: Vec<usize> = Vec::new();
         let mut of_domain: Vec<(String, usize)> = Vec::new();
         let mut default_blobs = Vec::new();
+        let mut computed: Vec<usize> = Vec::new();
         let mut identity = Vec::new();
         for r in rows.iter().filter(|r| named(r.get(fc("RDB$RELATION_NAME")), relation)) {
             let Some(Value::Int(fid)) = r.get(fc("RDB$FIELD_ID")) else {
@@ -14368,8 +14475,14 @@ impl<'a> Exec<'a> {
             if !sources.iter().any(|s| s == t.trim_end()) {
                 continue;
             }
-            if !null(r.get(dc("RDB$VALIDATION_BLR"))) || !null(r.get(dc("RDB$COMPUTED_BLR"))) {
-                return no("a validated or a computed column");
+            if !null(r.get(dc("RDB$VALIDATION_BLR"))) {
+                return no("a validated column");
+            }
+            // (a computed column is no part of a record: nothing is written
+            // for it, and nothing may be assigned to it - it has no slot)
+            if !null(r.get(dc("RDB$COMPUTED_BLR"))) {
+                computed.extend(of_domain.iter().filter(|(d, _)| d == t.trim_end()).map(|(_, f)| *f));
+                continue;
             }
             if !zero(r.get(dc("RDB$NULL_FLAG"))) {
                 not_null.extend(of_domain.iter().filter(|(d, _)| d == t.trim_end()).map(|(_, f)| *f));
@@ -14384,6 +14497,7 @@ impl<'a> Exec<'a> {
             }
         }
         default_blobs.sort_by_key(|d| d.0);
+        default_blobs.retain(|d| !computed.contains(&d.0));
         let mut defaults = Vec::new();
         for (f, a, b) in default_blobs {
             match fire_crab_ods::format::read_blob_content(self.file, self.page_size, a, b).and_then(|bytes| parse_default_expr(&bytes).ok()) {
@@ -14396,8 +14510,12 @@ impl<'a> Exec<'a> {
         let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("relation has no format")?;
         let slots = descs
             .iter()
-            .map(|d| {
+            .enumerate()
+            .map(|(f, d)| {
                 use fire_crab_ods::format::dtype;
+                if computed.contains(&f) {
+                    return None;
+                }
                 let (dt, length) = match d.dtype {
                     dtype::SHORT => (blr::DT_SHORT, 2),
                     dtype::LONG => (blr::DT_LONG, 4),
@@ -16949,6 +17067,10 @@ impl<'a> Exec<'a> {
                     };
                     return Ok(Value::Text(format!("{}{}", text(&lv)?, text(&rv)?)));
                 }
+                let temporal = |v: &Value| matches!(v, Value::Date(_) | Value::Time(_) | Value::Timestamp(..));
+                if temporal(&lv) || temporal(&rv) {
+                    return temporal_arith(*verb, &lv, &rv);
+                }
                 // A DECFLOAT OPERAND makes it decimal arithmetic (even
                 // beside a double, which converts - [dec_arith]) -
                 // EXCEPT beside a double LITERAL, whose TEXT the engine
@@ -17886,7 +18008,8 @@ fn hash_key(v: &Value) -> Option<Option<HKey>> {
             HKey::Num(r, s)
         }
         Value::Text(t) => HKey::Text(t.trim_end_matches(' ').to_string()),
-        Value::Date(d) => HKey::Date(*d),
+        // (equal to the timestamp of its midnight, as [value_cmp] has it)
+        Value::Date(d) => HKey::Stamp(*d, 0),
         Value::Time(t) => HKey::Time(*t),
         Value::Timestamp(d, t) => HKey::Stamp(*d, *t),
         // zoned keys hash by UTC instant, the equality value_cmp uses - the
@@ -17905,7 +18028,6 @@ fn hash_key(v: &Value) -> Option<Option<HKey>> {
 enum HKey {
     Num(i128, i8),
     Text(String),
-    Date(i32),
     Time(u32),
     Stamp(i32, u32),
     TimeTz(u32),
@@ -18063,7 +18185,6 @@ impl HKey {
         match self {
             HKey::Num(..) => 'n',
             HKey::Text(_) => 't',
-            HKey::Date(_) => 'd',
             HKey::Time(_) => 'm',
             HKey::Stamp(..) => 's',
             HKey::TimeTz(_) => 'z',
@@ -18484,6 +18605,9 @@ pub fn value_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
         (Date(x), Date(y)) => Some(x.cmp(y)),
         (Time(x), Time(y)) => Some(x.cmp(y)),
         (Timestamp(xd, xt), Timestamp(yd, yt)) => Some((xd, xt).cmp(&(yd, yt))),
+        // a date beside a timestamp is the midnight it begins with
+        (Date(x), Timestamp(yd, yt)) => Some((x, &0).cmp(&(yd, yt))),
+        (Timestamp(xd, xt), Date(y)) => Some((xd, xt).cmp(&(y, &0))),
         // WITH TIME ZONE values compare by UTC INSTANT across spellings -
         // the stored halves already are UTC, the zone riding along - while
         // a zoned value beside anything not zoned (a zoneless temporal, a

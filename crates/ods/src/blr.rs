@@ -437,6 +437,8 @@ pub struct BlrDecode {
     /// PAR_desc 520/594/610). Contexts are resolved by the caller, which
     /// knows what a trigger's 0/1 stand for.
     pub deps: Vec<DepEvent>,
+    /// which of `deps` are fields a value is assigned to
+    pub assigned: Vec<usize>,
 }
 
 /// One dependency-recording event met in a BLR walk.
@@ -833,6 +835,7 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
     let mut words: Vec<u16> = Vec::new();
     let mut n: usize = 0;
     let mut fired = false;
+    let mut operands = 0;
     macro_rules! emit {
         () => {
             if !fired {
@@ -893,7 +896,13 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                 // a stream verb's context is bound BEFORE its arguments
                 // are walked (a procedure's inputs follow its context)
                 emit!();
-                walk_verb(r, out, level + 1)?
+                let at = out.deps.len();
+                walk_verb(r, out, level + 1)?;
+                operands += 1;
+                // blr_assignment: the value, then where it goes
+                if verb == 1 && operands == 2 && matches!(out.deps.get(at), Some(DepEvent::Field { .. })) {
+                    out.assigned.push(at);
+                }
             }
             Op::Begin => {
                 while r.b.get(r.pos) != Some(&255) {

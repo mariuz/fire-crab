@@ -14134,6 +14134,25 @@ fn domain_ref_name(written: &str) -> String {
     }
 }
 
+/// How [blr_names_resolve]'s finding of a computed column that is assigned
+/// to begins; the relation and the column follow.
+pub const READ_ONLY_COLUMN: &str = "Column read-only ";
+
+/// Is the field of a table a COMPUTED BY one? (Its place in the record is
+/// the offset 0, where no stored column is.)
+fn is_computed(file: &crate::Image, page_size: usize, relation: &str, field: &str) -> bool {
+    let Some(rel) = crate::resolve_relation(file, page_size, relation) else { return false };
+    if is_view(file, page_size, relation) {
+        return false;
+    }
+    let Some(fid) = relation_columns(file, page_size, relation).iter().find(|c| c.name == field).map(|c| c.field_id as usize) else {
+        return false;
+    };
+    let formats = crate::relation_formats(file, page_size, rel);
+    let newest = formats.iter().max_by_key(|(n, _)| *n);
+    newest.and_then(|(_, d)| d.get(fid)).is_some_and(|d| d.offset == 0 && d.length > 0)
+}
+
 pub fn blr_names_resolve(
     file: &crate::Image,
     page_size: usize,
@@ -14154,7 +14173,7 @@ pub fn blr_names_resolve(
         ctx.insert(1, CtxBind::Relation(rel.to_string()));
     }
     let is_own = |n: &str| n.trim().eq_ignore_ascii_case(own.trim());
-    for ev in &decoded.deps {
+    for (i, ev) in decoded.deps.iter().enumerate() {
         match ev {
             crate::blr::DepEvent::RelCtx { ctx: c, name: r } => {
                 if crate::resolve_relation(file, page_size, r.trim()).is_some() {
@@ -14182,6 +14201,9 @@ pub fn blr_names_resolve(
                 if let Some(CtxBind::Relation(r)) = ctx.get(c) {
                     if !relation_columns(file, page_size, r.trim()).iter().any(|col| col.name == *f) {
                         return Err(format!("Column unknown {}.{}", r.trim(), f));
+                    }
+                    if decoded.assigned.contains(&i) && is_computed(file, page_size, r.trim(), f) {
+                        return Err(format!("{}{}.{}", READ_ONLY_COLUMN, r.trim(), f));
                     }
                 }
             }

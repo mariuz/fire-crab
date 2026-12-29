@@ -34039,6 +34039,35 @@ fn given_names(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The word a text ends with; empty where it ends with a sign.
+fn last_word(text: &str) -> &str {
+    let at = text.bytes().rposition(|c| !is_ident_byte(c)).map_or(0, |i| i + 1);
+    &text[at..]
+}
+
+/// Does a name that follows `prev` stand where a table, a cursor or an alias
+/// is named, and so never for a value? A value follows a sign, an opening
+/// parenthesis or one of the words below; a name right after another name or
+/// a closing parenthesis is an alias (`FROM C Q`, `(SELECT ..) Q`).
+fn names_a_source(prev: &str) -> bool {
+    let word = last_word(prev);
+    if word.is_empty() {
+        return prev.ends_with(')') || prev.ends_with('"');
+    }
+    if word.as_bytes()[0].is_ascii_digit() {
+        return false;
+    }
+    !matches!(
+        word,
+        "SELECT" | "DISTINCT" | "ALL" | "AND" | "OR" | "NOT" | "THEN" | "ELSE" | "WHEN" | "CASE" | "IN" | "IS" | "LIKE"
+            | "BETWEEN" | "BY" | "ON" | "WHERE" | "HAVING" | "FROM" | "CONTAINING" | "WITH" | "TO" | "ESCAPE" | "STARTING"
+            | "SIMILAR" | "FIRST" | "SKIP" | "ROWS" | "ROW" | "OFFSET" | "FETCH" | "NEXT" | "SET" | "VALUES" | "RETURNING"
+            | "FOR" | "USING" | "ANY" | "SOME" | "EXISTS" | "UNIQUE" | "DEFAULT" | "NULL" | "END" | "DO" | "IF" | "AT" | "ZONE"
+            | "DATE" | "TIME" | "TIMESTAMP" | "INTERVAL" | "BOTH" | "LEADING" | "TRAILING" | "PLACING" | "OVER" | "RANGE"
+            | "PRECEDING" | "FOLLOWING" | "UNION" | "RETURN" | "EXECUTE" | "PLAN" | "FILTER" | "TIES" | "ONLY"
+    )
+}
+
 /// A LOCAL NAME WRITTEN BARE INSIDE A DML STATEMENT of a PSQL body. The
 /// engine resolves every bare name in a SELECT / INSERT / UPDATE / DELETE /
 /// MERGE as a COLUMN - a variable there needs its colon - so `VALUES (V,
@@ -34162,7 +34191,9 @@ fn bare_var_in_dml(body: &str, vars: &[String], columns_of: &dyn Fn(&str) -> Vec
                     let next = region[e..].trim_start();
                     let set_target = next.starts_with('=')
                         && (prev.ends_with(',') || prev.ends_with("SET"));
-                    let qualified = prev.ends_with(':') || prev.ends_with('.') || set_target;
+                    let qualified = prev.ends_with(':') || prev.ends_with('.') || next.starts_with('.') || set_target;
+                    let named = names_a_source(prev) || (last_word(prev) == "FROM" && !columns_of(word).is_empty());
+                    let qualified = qualified || named;
                     if !qualified
                         && vars.iter().any(|v| v.eq_ignore_ascii_case(word))
                         && !cols.iter().any(|c| c.eq_ignore_ascii_case(word))
@@ -38225,7 +38256,15 @@ fn routine_names_ok(sql: &str, db: &Option<Database>, blr: &[u8], own: &str, par
     // an anonymous block leaves a procedure it calls to its own run-time
     // -204 ("Procedure unknown"), which names it as the engine does
     let check_procs = own != "FC$BLOCK";
-    if fire_crab_ods::ddl::blr_names_resolve(&dbr.bytes(), dbr.page_size, blr, own, None, check_procs).is_err() {
+    if let Err(found) = fire_crab_ods::ddl::blr_names_resolve(&dbr.bytes(), dbr.page_size, blr, own, None, check_procs) {
+        // (a block's own error; a routine's CREATE wraps it: not made here)
+        if let (false, Some(name)) = (check_procs, found.strip_prefix(fire_crab_ods::ddl::READ_ONLY_COLUMN)) {
+            if let Some((rel, col)) = name.rsplit_once('.') {
+                let schema = relation_schema(dbr, rel).unwrap_or_else(|| "PUBLIC".to_string());
+                let name = format!("\"{}\".\"{}\".\"{}\"", schema, rel, col);
+                PREPARE_REFUSAL.with(|r| *r.borrow_mut() = Some(EvalErr::ReadOnlyField(name)));
+            }
+        }
         return false;
     }
     let up = mask_literals(&sql.to_ascii_uppercase());
@@ -154946,7 +154985,12 @@ fn run_block_blr(
                     Ok(sends) => blr_outcome(&req, sends, &meta.outs),
                     Err((e, at)) => match exe_runtime(&e) {
                         Some(e) => BlrProcOutcome::Runtime(positions.place(e, at, "At block")),
-                        None => BlrProcOutcome::Outside,
+                        None => {
+                            if std::env::var("FC_SRV_TRACE").is_ok() {
+                                eprintln!("[srv] exe_read declined a block: {e}");
+                            }
+                            BlrProcOutcome::Outside
+                        }
                     },
                 }
             }

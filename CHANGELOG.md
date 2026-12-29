@@ -207,6 +207,31 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-29 — joins that feed loops are read a row at a time, CROSS JOIN in bodies, compiled writes beside computed columns (`dsql`, `exe`, `ods`, `wire`)
+
+An inner join under a FOR loop or an `INSERT .. SELECT` is walked a row at a time, as one under a total is since v0.5.88:
+a loop over a join of 3 million rows takes 0.92 s and 135 MB (the engine 0.98 s), where it did not end in five minutes.
+A loop whose body changes what the join reads, or that ends the cursor's row by itself, still collects it first.
+
+`CROSS JOIN` compiles in stored bodies, declared cursors and derived tables: a join node with neither a type nor a
+condition. So does an IN list that holds a column of a grouped derived table.
+
+Writes to a table with computed columns are compiled: the record has no place for the column, nothing may be assigned to
+it, and triggers, RETURNING and cursors read it as any other. 60,000 such inserts from 3.6 s to 0.9 (the engine 0.4 to
+1.2). Assigning one in a block is the engine's "attempted update of read-only column".
+
+A date beside a timestamp is its midnight, in comparisons and as the key of a hashed join; sums and differences of dates,
+times and timestamps are computed in bodies (days rounded to whole ones, seconds within the day, nine decimals for
+timestamps, measured). A number or a text too long for a text variable is the engine's 22001 with both lengths; a number
+was "conversion error" (22018).
+
+In RETURNING the written table's own name or alias is the record stored or modified. An alias or a cursor with the name
+of a parameter or a variable no longer refuses the body; a bare variable in a statement still does.
+
+Gates: `qa/serve-real-computedwrite.sh` (450 random writing blocks, and the file as the engine reads it),
+`qa/serve-real-datestamp.sh` (136 comparisons, 500 random sums), 800 joins that feed loops and INSERTs in `joinwalk`,
+18 cells in `dsql-proc-blr`.
+
 ## v0.5.88 — 2026-12-29
 
 Totals over a join no longer keep the joined rows, which could use up the

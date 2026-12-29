@@ -51,14 +51,14 @@ P
     else echo "DIFF $1"; diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") | head -12 | sed 's/^/     /'; fail=1; fi
 }
 
-gen() { # <seed> <queries>
-python3 - "$1" "$2" <<'P'
+gen() { # <seed> <queries> [loops | order]  (loops: the join feeds a loop or an INSERT; order: and its rows' order tells)
+python3 - "$1" "$2" "${3:-}" <<'P'
 import random,sys
-r=random.Random(int(sys.argv[1])); n=int(sys.argv[2])
+r=random.Random(int(sys.argv[1])); n=int(sys.argv[2]); mode=sys.argv[3]
 print("""create table a(id int not null primary key, k int, m numeric(9,2), c varchar(6), d date, v bigint);
 create table b(id int not null primary key, k smallint, m decimal(18,3), c char(6), d date, v int, x computed by (k * 2));
 create table e(id int not null primary key, k bigint, m int, c varchar(6) character set none, d timestamp, v int);
-create index bk on b(k); create descending index ek on e(k); create index ac on a(c);
+create table z(x bigint, y numeric(18,3)); create index bk on b(k); create descending index ek on e(k); create index ac on a(c);
 create view w as select id, k, m, v from b where k > 0; create view j(id, k, v) as select a.id, b.k, a.v + b.v from a join b on a.k = b.k;
 commit;""")
 def num(lo,hi,dec=0): return 'null' if r.random()<.12 else (str(r.randint(lo,hi)) if not dec else "%.*f"%(dec,r.randint(lo*4,hi*4)/4))
@@ -74,7 +74,7 @@ cols=['id','k','m','v']
 def query():
     many=r.choice([2,2,3,3,3,4]); src=[]
     for i in range(many):
-        t=r.choice(['a','b','e','a','b','e','w','j','(select id, k, m, v from e where v > -50)','(select a.k id, count(*) k, sum(a.v) m, max(a.v) v from a group by a.k)'])
+        t=r.choice(['a','b','e','a','b','e','w','j','(select id, k, m, v from e where v > -50)','(select a.k id, cast(count(*) as integer) k, sum(a.v) m, max(a.v) v from a group by a.k)'])
         src.append((t,f"t{i}"))
     def col(i,odd=.08):
         t=src[i][0]
@@ -107,7 +107,7 @@ def query():
         f=f"{src[0][0]} t0"
         for i in range(1,many):
             t,a=src[i]
-            f+=(f" cross join {t} {a}" if r.random()<.06 else f" {'left ' if r.random()<.08 else ''}join {t} {a} on {link(i)}"+(f" and {col(i,0)} > {r.randint(-3,5)}" if r.random()<.2 else ''))
+            f+=(f" cross join {t} {a}" if r.random()<(.06 if not mode or 'cross' not in f else 0) else f" {'left ' if r.random()<.08 else ''}join {t} {a} on {link(i)}"+(f" and {col(i,0)} > {r.randint(-3,5)}" if r.random()<.2 else ''))
     w=' where '+' and '.join(ws) if ws else ''
     def agg():
         a=r.choice(['count(*)','count(*)','count','sum','sum','min','max','avg','count(distinct ']); i=r.randrange(many)
@@ -116,6 +116,18 @@ def query():
         e=col(i,.1 if a in('count','min','max') else 0)
         if a=='sum' and r.random()<.3: e+=' + '+col(r.randrange(many),0)
         return f"{a}({e})"
+    if mode:
+        x,y=col(0,0),col(many-1,0); k=r.random(); sums="select count(*), sum(x), sum(y), sum(mod(x, 7) * y) from z;"
+        if k<.2 and mode=='loops': return f"insert into z select {x}, {y} from {f}{w}; {sums} rollback"
+        top="declare x bigint; declare y numeric(18,3); declare c int = 2; begin n = 0; s = 0;"
+        each={'order':"s = mod(s * 31 + coalesce(x, 5) + 7 * coalesce(y, 3), 1000003);"}.get(mode,"s = s + coalesce(x, 5) * (coalesce(y, 0) + 1);")
+        if k<.35: each+=" insert into z values(:x, :y); update b set v = 1, k = 3 where id = :x; update a set v = v + 1 where id = :x;"
+        elif k<.45: each+=" if (n > 30) then leave;" if mode=='order' else " if (mod(n, 3) = 0) then continue;"
+        elif k<.55: w+=(' and ' if w else ' where ')+f"{col(0,0)} > :c"; each+=r.choice([""," c = c + 1;"]) if mode=='order' else ""
+        elif k<.65: each=f"begin {each} s = s {'/ (n - 7)' if mode=='order' else '+ 5 / (coalesce(x, 0) - 3)'}; when any do s = s + 1; end"
+        elif k<.75: each+=" if (n < 5) then suspend;" if mode=='order' else ""
+        elif k<.85: each+=" n = n + (select count(*) from b q where q.k = :x);"
+        return f"set term ^; execute block returns (n bigint, s numeric(18,3)) as {top} for select {x}, {y} from {f}{w} into x, y do begin n = n + 1; {each} end suspend; end^ set term ;^ {sums} rollback"
     k=r.random()
     if k<.25: return f"select count(*) from {f}{w}"
     if k<.6: return "select "+', '.join(f"{agg()} r{j}" for j in range(r.randint(1,4)))+f" from {f}{w}"
@@ -132,18 +144,21 @@ for q in range(n):
     else: print(s+';')
 P
 }
-for seed in 1 2 3 4; do
-    same "500 random joins, seed $seed" 900 <<< "$(gen $seed 500)"
-done
-
+# (first: what the joins below collect stays with the server a while)
 echo "-- a product of 26 million rows"
 DB="$D/joinwalk-big.fdb"; rm -f "$DB"
 echo "create database '127.0.0.1/$PORT:$DB' user '$U' password '$P';" | "$ISQL" -q
 T='RDB$TYPES a, RDB$TYPES b, RDB$TYPES c'
-echo 5 > /proc/$srv/clear_refs # (the peak from here on: outer joins above are collected)
 got=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" 2>&1 <<< "set heading off; select count(*) - (select count(*) from rdb\$types) * (select count(*) from rdb\$types) * (select count(*) from rdb\$types) from $T; select sum(a.rdb\$type) - (select sum(rdb\$type) from rdb\$types) * (select count(*) from rdb\$types) * (select count(*) from rdb\$types) from $T; select first 1 1 from $T;" | tr -s ' \n' ' ')
 most=$(awk '/VmHWM/{print int($2 / 1024)}' /proc/$srv/status)
 if [ "$got" = " 0 0 1 " ]; then echo "OK   its count, its sum, its first row"; else echo "FAIL the product: $got"; fail=1; fi
 if [ "$most" -lt 200 ]; then echo "OK   the server never held 200 MB"; else echo "FAIL the server held $most MB"; fail=1; fi
+
+for seed in 1 2 3 4; do
+    same "500 random joins, seed $seed" 900 <<< "$(gen $seed 500)"
+done
+for seed in 5 6; do
+    same "400 joins that feed loops and INSERTs, seed $seed" 900 <<< "$(gen $seed 400 loops)"
+done
 [ $fail = 0 ] && echo "PASS joinwalk" || echo "FAIL joinwalk"
 exit $fail

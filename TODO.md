@@ -441,8 +441,14 @@ tests that met one:
       raises 22003 for a value past 9.2E18 / 10^scale; the comparison is answered here.
 - [ ] Statements nested deep in a body: the engine has no limit for IF and WHILE (2000 here, a loop counted twice), and refuses more than 256
       contexts (`Too many Contexts of Relation/Procedure/Views`), which are taken here.
-- [ ] Joins that are still collected before they are read: outer joins, and a plain join that feeds a FOR loop,
-      an INSERT .. SELECT or a sort (inner joins under COUNT, SUM, GROUP BY and FIRST n are walked a row at a time).
+- [ ] Joins that are still collected before they are read: outer joins, a join that feeds a sort, and one whose loop
+      changes a variable the join reads (inner joins under COUNT, SUM, GROUP BY, FIRST n, FOR loops and
+      INSERT .. SELECT are walked a row at a time).
+- [ ] A computed column that names a column declared after it is accepted here; the engine refuses it (-206).
+- [ ] Assigning a computed column in CREATE PROCEDURE or CREATE TRIGGER is refused as "Dynamic SQL Error", without the
+      engine's "attempted update of read-only column" and its line about the BLR (a block has the engine's text).
+- [ ] `MERGE .. RETURNING` in a stored body, and a compiled write to a table with an index on an expression, run in the
+      interpreter or refuse.
 - [ ] Subqueries beside aggregates: inside an aggregate (`MAX((SELECT ..))`), inside a CASE, one that is also the
       ORDER BY key, and in a UNION refuse in stored bodies.
 - [ ] The product of two scalar subqueries is described BIGINT where the engine has INT128 (NUMERIC times NUMERIC
