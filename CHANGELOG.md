@@ -96,7 +96,8 @@ v0.5.82 (2026-12-28) procedures and blocks that write by key, EXCEPTION compiled
 v0.5.83 (2026-12-28) every EXECUTE BLOCK compiled, MIN, MAX and FIRST from one end of an index, subqueries in loops as the engine's,
 v0.5.84 (2026-12-29) columns that become texts, faster lookups through views and joins without an index,
 v0.5.85 (2026-12-29) backups over the network, connections that outlast 32,764 statements, faster restores of blobs,
-v0.5.86 (2026-12-29) procedures that call procedures, handlers of one error and explicit cursors on the compiled route. The full per-increment record is the git
+v0.5.86 (2026-12-29) procedures that call procedures, handlers of one error and explicit cursors on the compiled route,
+v0.5.87 (2026-12-29) declared cursors as the engine has them, totals folded as they are read. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -204,6 +205,20 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.87 — 2026-12-29
+
+Declared cursors: WHERE CURRENT OF, SCROLL, every form of query, and rows read
+as they are fetched, which was a wrong answer. Deeply nested
+bodies no longer end the server. Totals over a whole table are
+about four times faster. The full sweep: 694 gates, 31,722 checks the same as the engine.
+Three gates had news there. `users` differs in the name of a constraint of the private
+engine's own user database. `indexends` had a table too small for the faster totals and
+passes with a larger one. In `cancel` the isql client dumped core once after the right
+answer; 280 repeats did not show it again, and the cause is not known.
+Upstream's core_5229 needs IPv6, which the private engine did not offer in the full run;
+it passes in a run of its own.
+The upstream suite: 1412 of 2892.
 
 ## 2026-12-29 — declared cursors as the engine has them, totals folded as they are read (`dsql`, `exe`, `wire`)
 
