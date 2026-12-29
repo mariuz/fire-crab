@@ -33,7 +33,20 @@ same() { # <label> <least lines>  (script on stdin)
     sql=$(cat)
     a=$(run 3050 "$D/joinwalk-eng.fdb" <<< "$sql")
     b=$(run "$PORT" "$D/joinwalk-fc.fdb" <<< "$sql")
-    if [ "$(printf '%s\n' "$a" | wc -l)" -lt "$2" ]; then echo "FAIL $1: the engine answered too little"; printf '%s\n' "$a" | head -5 | sed 's/^/     /'; fail=1
+    # (the engine ends a few joins over a grouped table in "no current record
+    # for fetch operation": those are left out, and there may only be a few)
+    printf '%s\n' "$a" > "$D/joinwalk-a.txt"; printf '%s\n' "$b" > "$D/joinwalk-b.txt"
+    { read -r lost; } < <(python3 - "$D/joinwalk-a.txt" "$D/joinwalk-b.txt" <<'P'
+import re,sys
+a,b=(re.split(r'(?m)^(?=Q\d+$)',open(f).read()) for f in sys.argv[1:])
+lost=[i for i,x in enumerate(a) if 'no current record for fetch operation' in x] if len(a)==len(b) else []
+for f,t in zip(sys.argv[1:],(a,b)): open(f,'w').write(''.join(x for i,x in enumerate(t) if i not in lost))
+print(len(lost))
+P
+)
+    a=$(cat "$D/joinwalk-a.txt"); b=$(cat "$D/joinwalk-b.txt"); rm -f "$D"/joinwalk-?.txt
+    if [ "$lost" -gt 5 ]; then echo "FAIL $1: the engine lost $lost answers"; fail=1
+    elif [ "$(printf '%s\n' "$a" | wc -l)" -lt "$2" ]; then echo "FAIL $1: the engine answered too little"; printf '%s\n' "$a" | head -5 | sed 's/^/     /'; fail=1
     elif [ "$a" = "$b" ]; then echo "OK   $1 [$(printf '%s\n' "$a" | wc -l) lines]"
     else echo "DIFF $1"; diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") | head -12 | sed 's/^/     /'; fail=1; fi
 }
@@ -113,6 +126,7 @@ def query():
     return f"select count(*), sum(z) from (select {col(0,0)} z from {f}{w}) q where z > 0"
 for q in range(n):
     s=query()
+    print(f"set heading off; select 'Q{q}' from rdb$database; set heading on;")
     if r.random()<.15 and s.startswith('select count(*) from'):
         print(f"set term ^; execute block returns (n bigint) as begin {s} into n; suspend; end^ set term ;^")
     else: print(s+';')
@@ -126,6 +140,7 @@ echo "-- a product of 26 million rows"
 DB="$D/joinwalk-big.fdb"; rm -f "$DB"
 echo "create database '127.0.0.1/$PORT:$DB' user '$U' password '$P';" | "$ISQL" -q
 T='RDB$TYPES a, RDB$TYPES b, RDB$TYPES c'
+echo 5 > /proc/$srv/clear_refs # (the peak from here on: outer joins above are collected)
 got=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" 2>&1 <<< "set heading off; select count(*) - (select count(*) from rdb\$types) * (select count(*) from rdb\$types) * (select count(*) from rdb\$types) from $T; select sum(a.rdb\$type) - (select sum(rdb\$type) from rdb\$types) * (select count(*) from rdb\$types) * (select count(*) from rdb\$types) from $T; select first 1 1 from $T;" | tr -s ' \n' ' ')
 most=$(awk '/VmHWM/{print int($2 / 1024)}' /proc/$srv/status)
 if [ "$got" = " 0 0 1 " ]; then echo "OK   its count, its sum, its first row"; else echo "FAIL the product: $got"; fail=1; fi

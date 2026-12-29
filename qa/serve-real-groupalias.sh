@@ -148,15 +148,25 @@ echo "-- 5. recorded, NOT fixed: HAVING over a select alias (both refuse, differ
 both_refuse "HAVING CNT > 1 over alias CNT" \
     "select count(*) as cnt from t group by n having cnt > 1;" "SQL error code = -206"
 
+echo "-- 6. a key written QUALIFIED is the column, an alias of that name or not --"
+agree "GROUP BY t.k beside COUNT(*) k"  "select t.k id, count(*) k from t group by t.k order by 1;"
+agree "...in a derived table, joined"   "select count(*) cnt from (select t.k id, count(*) k from t group by t.k) q join t on q.k = t.id;"
+agree "...of a derived table"           "select q.k i, count(*) k from (select id i, k from t) q group by q.k order by 1;"
+agree "...two keys, one an alias"       "select t.id, t.n k, count(*) from t group by t.id, t.n, t.k order by 1;"
+agree "...with HAVING"                  "select t.k id, count(*) k from t group by t.k having count(*) > 0 order by 1;"
+agree "ORDER BY t.k, an item"           "select t.k id, count(*) k from t group by t.k order by t.k desc;"
+agree "ORDER BY t.k without groups"     "select t.k n, t.id k from t order by t.k, t.id desc;"
+both_refuse "the key is not the aliased column" "select n k, count(*) from t group by t.k;" "Invalid expression in the select list"
+
 kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
 rm -f "$ENG" "$FC"
 echo "ran $ran checks"
-# THE FLOOR IS COUNTED FROM A MEASURED RUN (20 on the fixing binary), never
+# THE FLOOR IS COUNTED FROM A MEASURED RUN (28 on the fixing binary), never
 # typed. It catches the failure a pass/fail tally cannot: cells SILENTLY
 # DISAPPEARING - an early `exit`, a helper renamed, a section deleted - which
 # otherwise reports a clean sweep over nothing.
-if [ "$ran" -lt 20 ]; then
-    echo "FAIL only $ran checks ran; 20 were measured - cells went missing"; fail=1
+if [ "$ran" -lt 28 ]; then
+    echo "FAIL only $ran checks ran; 28 were measured - cells went missing"; fail=1
 fi
 # THE VERDICT MUST REACH THE CALLER - a gate that ends on an `echo` exits 0
 # with every cell failing.

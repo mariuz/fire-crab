@@ -73684,7 +73684,10 @@ fn plan_over_source(
             // over `FROM (SELECT A FROM T) X` is ordinary SQL, and
             // parse_group_by now REFUSES a qualifier that survived the
             // strip (it is the engine's -206 over a real relation)
-            Some(g) => parse_group_by(&unq(g), &items, &columns, &descs, synth_base, np0, params)?,
+            Some(g) => {
+                let g = mark_column_keys(g, proj_s, g).map_or_else(|| unq(g), |m| unq(&m));
+                parse_group_by(&g, &items, &columns, &descs, synth_base, np0, params)?
+            }
         };
         let (mut gcols, mut gitems, slot_descs) =
             build_group_items(&items, &columns, &descs, &[], &key_fids, &key_exprs, synth_base, params)?;
@@ -77176,14 +77179,9 @@ fn ident_span(b: &[char], at: usize) -> Option<(String, usize)> {
     Some((b[at..i].iter().collect(), i))
 }
 
-/// Does a GROUP BY or ORDER BY key name a column QUALIFIED (`W.ID`,
-/// `E.ID`) whose bare name is one of the select list's ALIASES? Such a
-/// key is the column on the engine, while the alias-first law
-/// ([parse_group_by]) would take the alias once the qualifier is
-/// stripped - so the single-relation path refuses it rather than
-/// answer the alias's grouping (measured, see the caller).
-fn alias_shadowed_qualified_key(proj_s: &str, group_s: Option<&str>, order_s: Option<&str>) -> bool {
-    let aliases: Vec<String> = split_top_level_commas(proj_s)
+/// The select list's written aliases, canonical.
+fn written_aliases(proj_s: &str) -> Vec<String> {
+    split_top_level_commas(proj_s)
         .into_iter()
         .filter_map(|it| {
             let (_, alias) = split_alias(it.trim());
@@ -77193,19 +77191,92 @@ fn alias_shadowed_qualified_key(proj_s: &str, group_s: Option<&str>, order_s: Op
                 None => a.to_ascii_uppercase(),
             })
         })
-        .collect();
+        .collect()
+}
+
+/// Is `key` a column written QUALIFIED (`W.ID`) whose bare name is one of
+/// `aliases`? Such a key is the column on the engine, while the
+/// alias-first law ([parse_group_by]) would take the alias once the
+/// qualifier is stripped.
+fn qualified_alias_twin(key: &str, aliases: &[String]) -> bool {
+    let k = key.trim();
+    is_qualified_col(k) && k.rsplit('.').next().and_then(canon_ident).is_some_and(|n| aliases.contains(&n))
+}
+
+/// Does an ORDER BY key name such a column? The single-relation path
+/// refuses it rather than sort by the alias (measured, see the caller).
+fn alias_shadowed_order_key(proj_s: &str, order_s: Option<&str>) -> bool {
+    let Some(o) = order_s else { return false };
+    let aliases = written_aliases(proj_s);
+    !aliases.is_empty()
+        && split_top_level_commas(o).iter().any(|k| qualified_alias_twin(split_order_direction(k.trim()).0, &aliases))
+}
+
+/// `sql` with each such ORDER BY key that is one of the select list's own
+/// items (`SELECT A.K ID, COUNT(*) K .. ORDER BY A.K`) written as that
+/// item's number, which sorts by the same column; None when nothing was.
+fn order_keys_by_number(sql: &str, proj_s: &str, order_s: Option<&str>) -> Option<String> {
+    let aliases = written_aliases(proj_s);
     if aliases.is_empty() {
-        return false;
+        return None;
     }
-    let names_alias = |key: &str| -> bool {
-        let k = key.trim();
-        is_qualified_col(k)
-            && k.rsplit('.').next().and_then(canon_ident).is_some_and(|n| aliases.contains(&n))
-    };
-    group_s.is_some_and(|g| split_top_level_commas(g).iter().any(|k| names_alias(k)))
-        || order_s.is_some_and(|o| {
-            split_top_level_commas(o).iter().any(|k| names_alias(split_order_direction(k.trim()).0))
-        })
+    let items: Vec<Option<String>> =
+        split_top_level_commas(proj_s).into_iter().map(|it| canon_ref(split_alias(it.trim()).0.trim(), 3)).collect();
+    // (a `*` before the item would shift the numbers)
+    if split_top_level_commas(proj_s).iter().any(|it| it.trim().ends_with('*')) {
+        return None;
+    }
+    let mut edits: Vec<(usize, usize, usize)> = Vec::new();
+    for k in split_top_level_commas(order_s?) {
+        let key = split_order_direction(k.trim()).0.trim();
+        if !qualified_alias_twin(key, &aliases) {
+            continue;
+        }
+        let name = canon_ref(key, 3)?;
+        let n = items.iter().position(|i| i.as_ref() == Some(&name))?;
+        let off = (key.as_ptr() as usize).checked_sub(sql.as_ptr() as usize)?;
+        sql.get(off..).filter(|t| t.starts_with(key))?;
+        edits.push((off, key.len(), n + 1));
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = sql.to_string();
+    for (off, len, n) in edits.into_iter().rev() {
+        out.replace_range(off..off + len, &n.to_string());
+    }
+    Some(out)
+}
+
+/// What a GROUP BY key begins with when it was written qualified and an
+/// alias has its bare name: [parse_group_by] takes the COLUMN then, though
+/// the qualifier is stripped by the time it reads the key.
+const COLUMN_KEY: char = '\u{1}';
+
+/// `text` - the GROUP BY list itself or the statement `group_s` is a part
+/// of - with [COLUMN_KEY] before each such key; None when there is none.
+fn mark_column_keys(text: &str, proj_s: &str, group_s: &str) -> Option<String> {
+    let aliases = written_aliases(proj_s);
+    if aliases.is_empty() {
+        return None;
+    }
+    let mut at: Vec<usize> = Vec::new();
+    for k in split_top_level_commas(group_s) {
+        let k = k.trim();
+        if qualified_alias_twin(k, &aliases) {
+            let off = (k.as_ptr() as usize).checked_sub(text.as_ptr() as usize)?;
+            text.get(off..).filter(|t| t.starts_with(k))?;
+            at.push(off);
+        }
+    }
+    if at.is_empty() {
+        return None;
+    }
+    let mut out = text.to_string();
+    for off in at.into_iter().rev() {
+        out.insert(off, COLUMN_KEY);
+    }
+    Some(out)
 }
 
 /// Drop a qualifier that names the query's ONE relation: `E.ID` and
@@ -85175,11 +85246,18 @@ fn plan_query_inner_at_body(
             // `GROUP BY ID, W.ID` groups five ways where `GROUP BY ID`
             // groups four; `ORDER BY W.ID` over the grouped alias is the
             // -104 of the ORDER BY clause). Stripped to its bare name the
-            // key would resolve to the ALIAS ([parse_group_by]'s law), so
-            // the shape is refused here, before the strip.
-            if alias_shadowed_qualified_key(proj_s, group_s, order_s) {
+            // key would resolve to the ALIAS ([parse_group_by]'s law): a
+            // GROUP BY key is marked before the strip, an ORDER BY key is
+            // written as its item's number or refuses.
+            if let Some(numbered) = order_keys_by_number(sql, proj_s, order_s) {
+                params.clear();
+                return plan_query_inner(&numbered, db, params).map(downgrade_rewritten);
+            }
+            if alias_shadowed_order_key(proj_s, order_s) {
                 return Some(Plan::Refused);
             }
+            let marked = group_s.and_then(|g| mark_column_keys(sql, proj_s, g));
+            let sql: &str = marked.as_deref().unwrap_or(sql);
             if let Some(rewritten) = unqualify_single(sql, &bind) {
                 if trace {
                     eprintln!("[srv] plan: unqualified to {:?}", rewritten);
@@ -89602,6 +89680,9 @@ fn parse_group_by(
         // bare one folded - `GROUP BY "a"` groups by `a`, not by A. An
         // ordinal is only ever bare.
         let raw_key = part.trim();
+        // the column of that name, whatever the aliases ([COLUMN_KEY])
+        let column_key = raw_key.starts_with(COLUMN_KEY);
+        let raw_key = raw_key.trim_start_matches(COLUMN_KEY);
         let quoted_key = raw_key.starts_with('"');
         let canon = canon_ident(raw_key);
         let qual = if canon.is_none() && is_qualified_col(raw_key) {
@@ -89625,7 +89706,7 @@ fn parse_group_by(
                 }
                 _ => return None,
             }
-        } else if qual.is_some() {
+        } else if qual.is_some() || (column_key && canon.is_some()) {
             // A QUALIFIED key - `GROUP BY D.ID`. A join's combined view
             // carries the qualified spelling, so it is tried first; a
             // single relation has no qualifiers, so the part after the
@@ -176295,6 +176376,32 @@ mod tests {
         assert!(parse_order_by("ID NULLS", &cols, &[], by_col).is_none());
         assert!(parse_order_by("3", &cols, &[], by_col).is_none()); // ordinal out of range
         assert!(parse_order_by("BOGUS", &cols, &[], by_col).is_none()); // unknown column
+    }
+
+    #[test]
+    fn qualified_keys_an_alias_shadows_are_the_columns() {
+        let sql = "SELECT A.K ID, COUNT(*) K FROM A GROUP BY A.K, A.V ORDER BY A.K DESC";
+        let (proj, _, _, group, _, order) = split_query(sql).unwrap();
+        assert_eq!(
+            mark_column_keys(sql, proj, group.unwrap()).as_deref(),
+            Some("SELECT A.K ID, COUNT(*) K FROM A GROUP BY \u{1}A.K, A.V ORDER BY A.K DESC")
+        );
+        assert_eq!(
+            order_keys_by_number(sql, proj, order).as_deref(),
+            Some("SELECT A.K ID, COUNT(*) K FROM A GROUP BY A.K, A.V ORDER BY 1 DESC")
+        );
+        // no alias of that name, a bare key, a key that is no item
+        for q in [
+            "SELECT A.K ID, COUNT(*) FROM A GROUP BY A.K ORDER BY A.K",
+            "SELECT A.V K, COUNT(*) FROM A GROUP BY K ORDER BY K",
+        ] {
+            let (proj, _, _, group, _, order) = split_query(q).unwrap();
+            assert_eq!(mark_column_keys(q, proj, group.unwrap()), None);
+            assert_eq!(order_keys_by_number(q, proj, order), None);
+        }
+        let q = "SELECT A.K + 1 ID, COUNT(*) K FROM A GROUP BY A.K ORDER BY A.K";
+        let (proj, _, _, _, _, order) = split_query(q).unwrap();
+        assert_eq!(order_keys_by_number(q, proj, order), None);
     }
 
     #[test]

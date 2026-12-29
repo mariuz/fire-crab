@@ -80,6 +80,9 @@ runs:
         sudo rm -rf /opt/firebird && sudo cp -a ~/firebird-built /opt/firebird
         sudo chown -R "$(id -un)":"$(id -gn)" /opt/firebird
         mkdir -p /tmp/fbhandson && chmod 1777 /tmp/fbhandson
+        # core_4058 takes the last line with this name and a '=' in it for
+        # the port, and newer snapshots explain the setting in such a line
+        sed -i '/^#.*RemoteServicePort.*=.*listener/d' /opt/firebird/firebird.conf
         echo "ExternalFileAccess = Restrict /tmp/fbhandson" >> /opt/firebird/firebird.conf
         # the engine runs as the user the gates run as: every scratch
         # database is then both sides' to read and to remove
