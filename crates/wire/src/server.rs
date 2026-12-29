@@ -22814,15 +22814,25 @@ fn stmt_too_deep(sql: &str) -> bool {
 
 /// How deep the statements of a PSQL text stand in one another: its BEGIN ..
 /// END blocks alone, and those with every IF, WHILE, FOR and WHEN whose body
-/// has not ended. `b` is the text in capitals, its literals masked.
+/// has not ended - a loop counted twice, for the stack it takes. `b` is the text in capitals, its literals masked.
 fn psql_nesting(b: &str) -> (usize, usize) {
     #[derive(PartialEq)]
     enum Open {
         Block,
         Case,
         /// a statement that is still to have its body, or an ELSE
-        Head,
+        Head { twice: bool },
     }
+    let head = |o: Option<&Open>| matches!(o, Some(Open::Head { .. }));
+    // the heads that a statement ended with; how many counted twice
+    let close = |open: &mut Vec<Open>, loops: &mut usize| {
+        while head(open.last()) {
+            if let Some(Open::Head { twice: true }) = open.pop() {
+                *loops -= 1;
+            }
+        }
+    };
+    let mut loops = 0;
     let bytes = b.as_bytes();
     let (mut open, mut blocks): (Vec<Open>, usize) = (Vec::new(), 0);
     let (mut most, mut most_blocks) = (0, 0);
@@ -22834,9 +22844,7 @@ fn psql_nesting(b: &str) -> (usize, usize) {
         let c = bytes[i];
         if !(c.is_ascii_alphabetic() || c == b'_' || c == b'$') {
             if ended && !c.is_ascii_whitespace() {
-                while open.last() == Some(&Open::Head) {
-                    open.pop();
-                }
+                close(&mut open, &mut loops);
                 ended = false;
             }
             match c {
@@ -22860,9 +22868,7 @@ fn psql_nesting(b: &str) -> (usize, usize) {
         }
         let word = &b[from..i];
         if std::mem::take(&mut ended) && word != "ELSE" {
-            while open.last() == Some(&Open::Head) {
-                open.pop();
-            }
+            close(&mut open, &mut loops);
         }
         match word {
             "BEGIN" => {
@@ -22870,11 +22876,13 @@ fn psql_nesting(b: &str) -> (usize, usize) {
                 blocks += 1;
             }
             "CASE" => open.push(Open::Case),
-            "IF" | "WHILE" | "FOR" | "WHEN" if parens == 0 && open.last() != Some(&Open::Case) => open.push(Open::Head),
+            "IF" | "WHILE" | "FOR" | "WHEN" if parens == 0 && open.last() != Some(&Open::Case) => {
+                let twice = matches!(word, "WHILE" | "FOR");
+                loops += twice as usize;
+                open.push(Open::Head { twice });
+            }
             "END" => {
-                while open.last() == Some(&Open::Head) {
-                    open.pop();
-                }
+                close(&mut open, &mut loops);
                 if open.pop() == Some(Open::Block) {
                     blocks -= 1;
                     ended = true;
@@ -22882,7 +22890,7 @@ fn psql_nesting(b: &str) -> (usize, usize) {
             }
             _ => {}
         }
-        most = most.max(open.len());
+        most = most.max(open.len() + loops);
         most_blocks = most_blocks.max(blocks);
     }
     (most_blocks, most)
@@ -22891,11 +22899,12 @@ fn psql_nesting(b: &str) -> (usize, usize) {
 /// A PSQL text nested deeper than the engine lets it be, or than this
 /// server's own walks of a body are safe for: 512 BEGIN .. END are the
 /// engine's limit, raised as it raises it (CompoundStmtNode::dsqlPass);
-/// 1000 statements in one another are ours - a connection's stack holds
-/// twice that ([CONNECTION_STACK]).
+/// 2000 statements in one another, a loop counted twice, are ours - a
+/// connection's stack holds twice that ([CONNECTION_STACK]). (Upstream's
+/// core_0039 chains 1000 ELSE IF.)
 fn psql_too_deep(sql: &str) -> Option<EvalErr> {
     const MAX_NESTING: usize = 512;
-    const MAX_STATEMENTS: usize = 1000;
+    const MAX_STATEMENTS: usize = 2000;
     // (most statements are no PSQL at all; the shortest nest that is too
     // deep is thousands of bytes long)
     if sql.len() < 3 * MAX_NESTING {
@@ -22951,7 +22960,7 @@ fn psql_too_deep(sql: &str) -> Option<EvalErr> {
 }
 
 /// The stack of a connection's thread (reserved, and used only as deep as
-/// a statement goes): [psql_too_deep]'s 1000 statements in one another fit
+/// a statement goes): [psql_too_deep]'s 2000 statements in one another fit
 /// in half of it, whatever their kinds.
 const CONNECTION_STACK: usize = 64 * 1024 * 1024;
 
@@ -183899,6 +183908,7 @@ mod tests {
         assert_eq!(n("BEGIN IF (A = 1) THEN B = 2; ELSE IF (A = 2) THEN B = 3; ELSE B = 4; C = 1; END"), (1, 3));
         assert_eq!(n("BEGIN BEGIN END BEGIN END X = CASE WHEN A = 1 THEN 2 END; END"), (2, 2));
         assert_eq!(n("BEGIN IF (A = 1) THEN BEGIN B = 1; END ELSE BEGIN B = 2; END WHILE (A = 1) DO B = 1; END"), (2, 3));
+        assert_eq!(n("BEGIN WHILE (A = 1) DO WHILE (B = 1) DO B = 2; IF (A = 1) THEN B = 1; END"), (1, 5));
         assert_eq!(n("BEGIN B = 1; WHEN ANY DO BEGIN B = 2; END END"), (2, 3));
         let deep = format!("CREATE PROCEDURE P AS {}{}", "BEGIN ".repeat(513), "END ".repeat(513));
         assert!(matches!(psql_too_deep(&deep), Some(EvalErr::DdlFailed { .. })));

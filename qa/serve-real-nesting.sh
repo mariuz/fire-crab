@@ -3,8 +3,8 @@
 # and refuses more; IF, WHILE and WHEN have no limit there. Here a body is
 # walked recursively, and a stack that overflows ends the SERVER, with every
 # connection (upstream's core_4884 did it to v0.5.86): so the engine's limit,
-# in the engine's words, and this server's own - 1000 statements in one
-# another - with the server alive after each.
+# in the engine's words, and this server's own - 2000 statements in one
+# another, a loop counted twice - with the server alive after each.
 #
 # Usage: qa/serve-real-nesting.sh [port]   (default 4919)
 set -u
@@ -46,7 +46,7 @@ o = "set term ^;\n"
 for d in (511, 512, 8000): o += block(nest(d))
 for d in (511, 2000): o += block("begin\n" * d + "n = 1;" + "when any do n = 2; end\n" * d)
 o += block("for select 1 from rdb$database into n do\n" * 250 + "n = 1;")
-for d in (513, 990):
+for d in (513, 1990):
     o += block("if (1 = 1) then\n" * d + "n = 1;") + block("if (n = 1) then n = 2; else\n" * d + "n = 3;")
 o += block("if (1 = 1) then begin\n" * 300 + "while (n is null) do for select 1 from rdb$database into n do if (1 = 1) then\n" * 80 + "n = 1;\n" + "end\n" * 300)
 o += block("n = case when 1 = 1 then 1 else 2 end;\n" * 1500 + "if (n = 1) then n = 2; if (n = 2) then n = 3; else n = 4;\n" * 3000)
@@ -61,7 +61,7 @@ same "the engine's limit, and nests it takes" 60 <<< "$(gen)"
 run "$PORT" "$D/nesting-fc.fdb" >/dev/null 2>&1 <<< "$(python3 -c '
 print("set term ^;")
 for w in ("if (1 = 1) then", "while (1 = 1) do", "for select 1 from rdb$database into n do", "if (n = 1) then n = 2; else"):
-    for d in (998, 1100, 20000): print("execute block returns (n int) as begin\n" + (w + "\n") * d + "exit; end^")
+    for d in (990, 2100, 20000): print("execute block returns (n int) as begin\n" + (w + "\n") * d + "exit; end^")
 ')"
 kill -0 $srv 2>/dev/null && echo "OK   the server lives after nests of 20000" || { echo "FAIL the server ended"; fail=1; }
 [ $fail = 0 ] && echo "PASS nesting" || echo "FAIL nesting"
