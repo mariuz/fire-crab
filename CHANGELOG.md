@@ -97,7 +97,8 @@ v0.5.83 (2026-12-28) every EXECUTE BLOCK compiled, MIN, MAX and FIRST from one e
 v0.5.84 (2026-12-29) columns that become texts, faster lookups through views and joins without an index,
 v0.5.85 (2026-12-29) backups over the network, connections that outlast 32,764 statements, faster restores of blobs,
 v0.5.86 (2026-12-29) procedures that call procedures, handlers of one error and explicit cursors on the compiled route,
-v0.5.87 (2026-12-29) declared cursors as the engine has them, totals folded as they are read. The full per-increment record is the git
+v0.5.87 (2026-12-29) declared cursors as the engine has them, totals folded as they are read,
+v0.5.88 (2026-12-29) joins added up a row at a time, subqueries beside aggregates. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -205,6 +206,15 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.88 — 2026-12-29
+
+Totals over a join no longer keep the joined rows, which could use up the
+machine's memory. Subqueries beside aggregates compile. A count can be
+cancelled. Loops in procedures take about a third less time. The full sweep: 695 gates, 31,748 checks the same as the engine.
+One gate had news there: `stmttimeout` waits for a count over a join of 655 million rows to pass its
+time limit, and the count is now done before it. With counts that need every row the gate passes.
+The upstream suite: 1412 of 2892.
 
 ## 2026-12-29 — joins added up a row at a time, subqueries beside aggregates, loops with less work for each value (`dsql`, `exe`, `wire`)
 
