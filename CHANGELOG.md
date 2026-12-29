@@ -211,7 +211,7 @@ The upstream suite: 1271 of 2893.
 
 An inner join under a FOR loop or an `INSERT .. SELECT` is walked a row at a time, as one under a total is since v0.5.88:
 a loop over a join of 3 million rows takes 0.92 s and 135 MB (the engine 0.98 s), where it did not end in five minutes.
-A loop whose body changes what the join reads, or that ends the cursor's row by itself, still collects it first.
+A loop whose body changes what the join reads still collects it first.
 
 `CROSS JOIN` compiles in stored bodies, declared cursors and derived tables: a join node with neither a type nor a
 condition. So does an IN list that holds a column of a grouped derived table.
