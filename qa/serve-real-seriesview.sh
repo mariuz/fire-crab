@@ -106,9 +106,9 @@ raises "a step of zero" 42000 "set term ^; create procedure pz (k int) returns (
 raises "...in a function" 42000 "set term ^; create function fz (k int) returns bigint as declare s bigint; begin select sum(n) from generate_series(1, 5, :k) as g(n) into :s; return s; end^ set term ;^ commit; select fz(0) from rdb\$database;"
 same "a function" "select fz(2) q from rdb\$database;"
 same "a block" "set term ^; execute block returns (n bigint) as declare k int = 2; begin for select n from generate_series(1, 5, :k) as g(n) into :n do suspend; end^ set term ;^"
+proc "a declared cursor" "returns (n bigint) as declare c cursor for (select n from generate_series(1, 3) as g(n)); begin open c; fetch c into :n; suspend; end" ""
 # (refused here, the engine runs them: nothing may be stored)
-for body in "returns (n bigint) as declare c cursor for (select n from generate_series(1, 3) as g(n)); begin open c; fetch c into :n; suspend; end" \
-    "returns (n bigint) as begin for select g.n from t, generate_series(1, t.id) as g(n) into :n do suspend; end"; do
+for body in "returns (n bigint) as begin for select g.n from t, generate_series(1, t.id) as g(n) into :n do suspend; end"; do
     ran=$((ran + 1)); f=$(ask "127.0.0.1/$PORT:$FC" "set term ^; create procedure prf $body^ set term ;^ commit; select count(*) c from rdb\$procedures where rdb\$procedure_name = 'PRF';")
     if [[ "$f" == *42000* && "$f" == *" 0" ]]; then echo "OK   refused, nothing stored: ${body:20:40}.."; else echo "DIFF recorded refusal: $f"; fail=1; fi
 done
