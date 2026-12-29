@@ -27,7 +27,11 @@ done
 kill -0 $srv 2>/dev/null || { echo "FAIL fcwire is not running - port $PORT already in use?"; exit 1; }
 fail=0
 backup() { # <port> <database> <file> [gbak's switches]
-    local p=$1 db=$2 f=$3; shift 3
+    local p=$1 db=$2 f=$3 bare=${#2}; shift 3
+    # The address is in the file, and what follows the end in its last block
+    # is left from the block before: both addresses must be as long. The
+    # sweep's ports are not all as long as 3050; slashes make up for it.
+    while [ $((${#p} + ${#db})) -lt $((6 + bare)) ]; do db="/$db"; done
     "$GBAK" -b "$@" -user "$U" -pas "$P" "127.0.0.1/$p:$db" "$f" 2>&1
 }
 alike() { # <label> <file> <file> <least bytes>
@@ -36,7 +40,7 @@ import re, sys
 label, a, b, least, port = sys.argv[1:6]
 def read(f):
     b = open(f, 'rb').read()
-    for p in (b'3050', port.encode()): b = b.replace(b'127.0.0.1/' + p, b'127.0.0.1/PORT')
+    b = re.sub(rb'127\.0\.0\.1/\d+:/+', lambda m: b'@' * len(m.group()), b)
     return re.sub(rb'[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4}', b'CLOCK', b, count=1)
 try: x, y = read(a), read(b)
 except OSError as e: print('FAIL %s: %s' % (label, e)); sys.exit(1)
@@ -85,8 +89,6 @@ insert into old (id,x) values (5,'new');
 commit;
 create table many (id int not null primary key, t blob sub_type text); commit;
 insert into many select n, iif(mod(n, 50) = 0, '', 'blob ' || n) from generate_series(1, 34000) as g(n); commit;
-alter database set linger to 7;
-commit;
 SQL
 gfix -h 1234 -user "$U" -pas "$P" "127.0.0.1/3050:$TY"
 both "every type, old rows, 34,000 blobs" "$TY" 1000000
