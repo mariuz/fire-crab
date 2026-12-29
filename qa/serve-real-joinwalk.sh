@@ -51,10 +51,14 @@ P
     else echo "DIFF $1"; diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") | head -12 | sed 's/^/     /'; fail=1; fi
 }
 
-gen() { # <seed> <queries> [loops | order]  (loops: the join feeds a loop or an INSERT; order: and its rows' order tells)
+gen() { # <seed> <queries> [loops | order | outer | loopsouter | orderouter]  (loops: the join feeds a loop or an INSERT; order: and its rows' order tells)
 python3 - "$1" "$2" "${3:-}" <<'P'
 import random,sys
-r=random.Random(int(sys.argv[1])); n=int(sys.argv[2]); mode=sys.argv[3]
+r=random.Random(int(sys.argv[1])); n=int(sys.argv[2]); mode=sys.argv[3].removesuffix('outer')
+outer=sys.argv[3].endswith('outer')
+def kind():
+    if outer: return r.choice(['left ','left ','right ','',''])
+    return 'left ' if r.random()<.08 else ''
 print("""create table a(id int not null primary key, k int, m numeric(9,2), c varchar(6), d date, v bigint);
 create table b(id int not null primary key, k smallint, m decimal(18,3), c char(6), d date, v int, x computed by (k * 2));
 create table e(id int not null primary key, k bigint, m int, c varchar(6) character set none, d timestamp, v int);
@@ -101,13 +105,13 @@ def query():
         if k<.8: return f"{col(i,0)} in (1, 2, 3, {col(r.randrange(many),0)})"
         return f"{col(i,0)} between 0 and {r.randint(3,30)}"
     ws=[cond() for _ in range(r.choice([0,0,1,1,2]))]
-    if r.random()<.45:
+    if r.random()<(.05 if outer else .45):
         f=', '.join(f"{t} {a}" for t,a in src); ws=[link(i) for i in range(1,many) if r.random()<.92]+ws; r.shuffle(ws)
     else:
         f=f"{src[0][0]} t0"
         for i in range(1,many):
             t,a=src[i]
-            f+=(f" cross join {t} {a}" if r.random()<(.06 if not mode or 'cross' not in f else 0) else f" {'left ' if r.random()<.08 else ''}join {t} {a} on {link(i)}"+(f" and {col(i,0)} > {r.randint(-3,5)}" if r.random()<.2 else ''))
+            f+=(f" cross join {t} {a}" if r.random()<(.06 if not mode or 'cross' not in f else 0) else f" {kind()}join {t} {a} on {link(i)}"+(f" and {col(i,0)} > {r.randint(-3,5)}" if r.random()<.2 else ''))
     w=' where '+' and '.join(ws) if ws else ''
     def agg():
         a=r.choice(['count(*)','count(*)','count','sum','sum','min','max','avg','count(distinct ']); i=r.randrange(many)
@@ -144,14 +148,14 @@ for q in range(n):
     else: print(s+';')
 P
 }
-# (first: what the joins below collect stays with the server a while)
+# (first: what the joins below hold stays with the server a while)
 echo "-- a product of 26 million rows"
 DB="$D/joinwalk-big.fdb"; rm -f "$DB"
 echo "create database '127.0.0.1/$PORT:$DB' user '$U' password '$P';" | "$ISQL" -q
 T='RDB$TYPES a, RDB$TYPES b, RDB$TYPES c'
-got=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" 2>&1 <<< "set heading off; select count(*) - (select count(*) from rdb\$types) * (select count(*) from rdb\$types) * (select count(*) from rdb\$types) from $T; select sum(a.rdb\$type) - (select sum(rdb\$type) from rdb\$types) * (select count(*) from rdb\$types) * (select count(*) from rdb\$types) from $T; select first 1 1 from $T;" | tr -s ' \n' ' ')
+got=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" 2>&1 <<< "set heading off; select count(*) - (select count(*) from rdb\$types) * (select count(*) from rdb\$types) * (select count(*) from rdb\$types) from $T; select sum(a.rdb\$type) - (select sum(rdb\$type) from rdb\$types) * (select count(*) from rdb\$types) * (select count(*) from rdb\$types) from $T; select first 1 1 from $T; select count(*) - (select count(*) from rdb\$types) * (select count(*) from rdb\$types) * 9 from rdb\$types a left join rdb\$types b on b.rdb\$type > -1000000 right join (select first 9 rdb\$type t from rdb\$types) c on c.t is not null;" | tr -s ' \n' ' ')
 most=$(awk '/VmHWM/{print int($2 / 1024)}' /proc/$srv/status)
-if [ "$got" = " 0 0 1 " ]; then echo "OK   its count, its sum, its first row"; else echo "FAIL the product: $got"; fail=1; fi
+if [ "$got" = " 0 0 1 0 " ]; then echo "OK   its count, its sum, its first row; the count of an outer one"; else echo "FAIL the product: $got"; fail=1; fi
 if [ "$most" -lt 200 ]; then echo "OK   the server never held 200 MB"; else echo "FAIL the server held $most MB"; fail=1; fi
 
 for seed in 1 2 3 4; do
@@ -160,5 +164,10 @@ done
 for seed in 5 6; do
     same "400 joins that feed loops and INSERTs, seed $seed" 900 <<< "$(gen $seed 400 loops)"
 done
+for seed in 7 8; do
+    same "400 joins, most of them LEFT and RIGHT, seed $seed" 900 <<< "$(gen $seed 400 outer)"
+done
+same "200 of those that feed loops and INSERTs, seed 9" 900 <<< "$(gen 9 200 loopsouter)"
+
 [ $fail = 0 ] && echo "PASS joinwalk" || echo "FAIL joinwalk"
 exit $fail

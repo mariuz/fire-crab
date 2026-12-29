@@ -441,8 +441,8 @@ tests that met one:
       raises 22003 for a value past 9.2E18 / 10^scale; the comparison is answered here.
 - [ ] Statements nested deep in a body: the engine has no limit for IF and WHILE (2000 here, a loop counted twice), and refuses more than 256
       contexts (`Too many Contexts of Relation/Procedure/Views`), which are taken here.
-- [ ] Joins that are still collected before they are read: outer joins, a join that feeds a sort, and one whose loop
-      changes a variable the join reads (inner joins under COUNT, SUM, GROUP BY, FIRST n, FOR loops and
+- [ ] Joins that are still collected before they are read: FULL joins, a join that feeds a sort, and one whose loop
+      changes a variable the join reads (inner, LEFT and RIGHT joins under COUNT, SUM, GROUP BY, FIRST n, FOR loops and
       INSERT .. SELECT are walked a row at a time).
 - [ ] `CAST(12345 AS VARCHAR(3))` and `INSERT .. VALUES (12345)` into such a column of a multi-byte set give 22018; the
       engine gives 22001 there (a number that has the bytes and not the characters), as compiled bodies do.

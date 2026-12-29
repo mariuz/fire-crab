@@ -1,9 +1,11 @@
-//! INNER JOINS WALKED A ROW AT A TIME, as `NestedLoopJoin::internalGetRecord`
+//! JOINS WALKED A ROW AT A TIME, as `NestedLoopJoin::internalGetRecord`
 //! and `HashJoin` give theirs: each side is opened once, and the rows of the
 //! join are then placed one after another on the evaluation stack, where the
 //! consumer reads them. What the join holds is its sides, never its rows -
 //! three times 298 rows of `RDB$TYPES` are 26 million rows of a join, which
-//! no consumer that adds them up needs together.
+//! no consumer that adds them up needs together. A side joined by LEFT or
+//! RIGHT is asked its own ON, and where no row of it meets that one the row
+//! of NULLs stands in, once; a FULL join is collected.
 //!
 //! The rows come in the order the materialising join ([Exec::open_stream])
 //! gives them: by the first side's rows, then by the second's, and so on.
@@ -11,14 +13,33 @@
 use super::*;
 
 /// A side after the first, and where the walk stands in it.
-struct Step {
+struct Step<'r> {
     side: Vec<Vec<StreamFrame>>,
     /// the equality the side is hashed by: the value of the sides before it,
     /// and this side's rows by theirs
     probe: Option<Probe>,
+    /// of a side whose lack does not lose the row before it
+    outer: Option<Outer<'r>>,
     /// what stood on the stack before this side's row
     mark: usize,
     at: At,
+}
+
+struct Outer<'r> {
+    on: Option<&'r Bool>,
+    /// the ON is one equality, which the hash decides
+    hashed: bool,
+    /// the row of NULLs
+    pad: Vec<StreamFrame>,
+    /// the row before has had one of this side's, or the NULLs
+    met: bool,
+}
+
+/// A side of a join as it is written.
+struct Side<'r> {
+    src: &'r JoinSource,
+    on: Option<&'r Bool>,
+    outer: bool,
 }
 
 struct Probe {
@@ -48,7 +69,7 @@ pub(crate) struct JoinWalk<'r> {
     /// what stood on the stack before the first side's row
     base: usize,
     first: std::vec::IntoIter<Vec<StreamFrame>>,
-    steps: Vec<Step>,
+    steps: Vec<Step<'r>>,
     /// per side, the conditions asked there
     conds: Vec<Vec<Cond<'r>>>,
     /// all of them, in the order they are written
@@ -77,22 +98,14 @@ impl JoinWalk<'_> {
         let mut level = if self.started { last } else { 0 };
         self.started = true;
         loop {
-            self.ticks = self.ticks.wrapping_add(1);
-            if self.ticks % 1024 == 0 && timed_out() {
-                return Err(TIMED_OUT.into());
-            }
             if level == 0 {
+                self.tick()?;
                 ex.frames.truncate(self.base);
                 let Some(row) = self.first.next() else { return Ok(false) };
                 ex.frames.extend(row);
-            } else {
-                let step = &mut self.steps[level - 1];
-                ex.frames.truncate(step.mark);
-                let Some(i) = step.next() else {
-                    level -= 1;
-                    continue;
-                };
-                ex.frames.extend_from_slice(&step.side[i]);
+            } else if !self.place(ex, level)? {
+                level -= 1;
+                continue;
             }
             if !self.passes(ex, level)? {
                 continue;
@@ -105,11 +118,52 @@ impl JoinWalk<'_> {
         }
     }
 
+    fn tick(&mut self) -> Result<(), String> {
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks % 1024 == 0 && timed_out() {
+            return Err(TIMED_OUT.into());
+        }
+        Ok(())
+    }
+
+    /// Place the next row of a side; false when there is none.
+    fn place(&mut self, ex: &mut Exec, level: usize) -> Result<bool, String> {
+        loop {
+            self.tick()?;
+            let step = &mut self.steps[level - 1];
+            ex.frames.truncate(step.mark);
+            let Some(i) = step.next() else {
+                let Some(o) = step.outer.as_mut().filter(|o| !o.met) else { return Ok(false) };
+                o.met = true;
+                ex.frames.extend_from_slice(&o.pad);
+                // (what stands beside the key raises there: [Exec::partnerless])
+                if let Some(on @ Bool::And(..)) = o.on {
+                    ex.bool_eval(on)?;
+                }
+                return Ok(true);
+            };
+            ex.frames.extend_from_slice(&step.side[i]);
+            let by_key = matches!(step.at, At::Chain(_));
+            let Some(o) = &mut step.outer else { return Ok(true) };
+            let holds = match o.on {
+                Some(on) if !(o.hashed && by_key) => ex.bool_eval(on)? == Some(true),
+                _ => true,
+            };
+            if holds {
+                o.met = true;
+                return Ok(true);
+            }
+        }
+    }
+
     /// Begin with a side anew, for the rows placed before it.
     fn enter(&mut self, ex: &mut Exec, level: usize) -> Result<(), String> {
         let step = &mut self.steps[level - 1];
         step.mark = ex.frames.len();
         step.at = At::All(0);
+        if let Some(o) = &mut step.outer {
+            o.met = false;
+        }
         if let Some(p) = &step.probe {
             step.at = match probe_key(&ex.eval(&p.key)?) {
                 // (NULL: never equal)
@@ -163,23 +217,21 @@ impl JoinWalk<'_> {
 
     fn count_rows(&mut self, ex: &mut Exec, last: usize) -> Result<i64, String> {
         let mut n = 0i64;
+        if last == 0 {
+            return Ok(0);
+        }
         while self.advance(ex, last - 1)? {
             self.enter(ex, last)?;
             let by_key = matches!(self.steps[last - 1].at, At::Chain(_));
             let asked = self.conds[last].iter().any(|c| !(c.hashed && by_key)) || self.owed[..last].contains(&true);
-            if !asked {
-                n += self.steps[last - 1].left() as i64;
+            let step = &self.steps[last - 1];
+            let own = step.outer.as_ref().is_some_and(|o| o.on.is_some() && !(o.hashed && by_key));
+            if !asked && !own {
+                n += step.left().max(step.outer.is_some() as usize) as i64;
                 continue;
             }
-            let mark = ex.frames.len();
-            while let Some(i) = self.steps[last - 1].next() {
-                self.ticks = self.ticks.wrapping_add(1);
-                if self.ticks % 1024 == 0 && timed_out() {
-                    return Err(TIMED_OUT.into());
-                }
-                ex.frames.extend_from_slice(&self.steps[last - 1].side[i]);
-                n += self.passes(ex, last)? as i64;
-                ex.frames.truncate(mark);
+            while self.place(ex, last)? {
+                n += (!asked || self.passes(ex, last)?) as i64;
             }
         }
         Ok(n)
@@ -196,7 +248,7 @@ impl JoinWalk<'_> {
     }
 }
 
-impl Step {
+impl Step<'_> {
     fn next(&mut self) -> Option<usize> {
         match &mut self.at {
             At::Chain(KeyRows::END) => None,
@@ -223,8 +275,8 @@ impl Step {
 }
 
 impl Exec<'_> {
-    /// The rows of an rse that is an inner join with filters over it, to be
-    /// walked. None for any other.
+    /// The rows of an rse that is a join with filters over it, to be walked.
+    /// None for any other, and for a FULL join.
     pub(crate) fn join_walk<'r>(&mut self, rse: &'r Rse) -> Result<Option<JoinWalk<'r>>, String> {
         // (derived tables and views that only filter: their conditions with it)
         let (mut src, mut filters) = (rse, Vec::new());
@@ -238,25 +290,32 @@ impl Exec<'_> {
             filters.push(src);
             match &src.stream {
                 Stream::Derived(inner) => src = inner,
-                s @ Stream::Join { kind: JoinKind::Inner, .. } => break s,
+                s @ Stream::Join { kind: JoinKind::Inner | JoinKind::Left | JoinKind::Right, .. } => break s,
                 _ => return Ok(None),
             }
         };
-        // the sides, each with the ON that joins it: an inner join of an
-        // inner join is one of them all
-        let mut sides: Vec<(&'r JoinSource, Option<&'r Bool>)> = Vec::new();
+        // the sides, each with the ON that joins it: a join whose first side
+        // is one itself is one of them all
+        let mut sides: Vec<Side<'r>> = Vec::new();
         let mut at = stream;
         loop {
-            let Stream::Join { streams, on, .. } = at else { return Ok(None) };
+            let Stream::Join { streams, on, kind } = at else { return Ok(None) };
+            let on = on.as_ref();
             let nested = match &streams[0] {
-                JoinSource::Nested(n) if matches!(**n, Stream::Join { kind: JoinKind::Inner, .. }) => Some(&**n),
+                JoinSource::Nested(n) if matches!(**n, Stream::Join { kind: JoinKind::Inner | JoinKind::Left | JoinKind::Right, .. }) => Some(&**n),
                 _ => None,
             };
-            let own = match nested {
-                Some(_) => streams.iter().skip(1).collect(),
-                None => connected(streams, on.as_ref()),
+            let side = |src, on, outer| Side { src, on, outer };
+            let (own, nested): (Vec<_>, _) = match (kind, nested, &streams[..]) {
+                (JoinKind::Inner, Some(n), [_, rest @ ..]) => (rest.iter().map(|s| side(s, on, false)).collect(), Some(n)),
+                (JoinKind::Inner, None, _) => (connected(streams, on).into_iter().map(|s| side(s, on, false)).collect(), None),
+                (JoinKind::Left, Some(n), [_, b]) => (vec![side(b, on, true)], Some(n)),
+                (JoinKind::Left, None, [a, b]) => (vec![side(a, None, false), side(b, on, true)], None),
+                // (the preserved side drives)
+                (JoinKind::Right, _, [a, b]) => (vec![side(b, None, false), side(a, on, true)], None),
+                _ => return Ok(None),
             };
-            sides.splice(0..0, own.into_iter().map(|s| (s, on.as_ref())));
+            sides.splice(0..0, own);
             match nested {
                 Some(n) => at = n,
                 None => break,
@@ -280,9 +339,10 @@ impl Exec<'_> {
                 return Ok(Some(walk));
             }
         }
-        // the conditions: the ONs', the inner ones first, then the filters'
+        // the conditions: the inner joins' ONs, the inner ones first, then the
+        // filters'. An outer join's is its side's own ([JoinWalk::place])
         let mut last_on: Option<&Bool> = None;
-        for (_, on) in &sides {
+        for Side { on, .. } in sides.iter().filter(|s| !s.outer) {
             if on.map(|b| b as *const Bool) != last_on.map(|b| b as *const Bool) {
                 conjuncts_of(*on, &mut walk.whole);
                 last_on = *on;
@@ -305,23 +365,30 @@ impl Exec<'_> {
         let mut placed: Vec<u8> = Vec::new();
         let mut taken = vec![false; walk.whole.len()];
         for (n, rows) in opened.into_iter().enumerate() {
-            let own = stream_contexts(sides[n].0);
+            let own = stream_contexts(sides[n].src);
             let mut hashed = None;
             if n == 0 {
                 walk.first = rows.into_iter();
             } else {
-                let found = walk.whole.iter().enumerate().find_map(|(i, c)| Some((i, equi_key(c, &placed, &own)?)));
+                let Side { src, on, outer } = sides[n];
+                let found = match (outer, on) {
+                    (true, on) => on.and_then(|on| Some((None, equi_key(on, &placed, &own)?))),
+                    _ => walk.whole.iter().enumerate().find_map(|(i, c)| Some((Some(i), equi_key(c, &placed, &own)?))),
+                };
                 let mut probe = None;
+                let mut decided = false;
                 if let Some((i, (key, right))) = found {
                     if let Some((table, kinds)) = self.rows_by_key(&rows, &right)? {
                         if kinds.iter().all(|k| *k == 'n') {
-                            hashed = Some(i);
+                            hashed = i;
+                            decided = matches!(on, Some(Bool::Cmp(..)));
                         }
                         let kind = kinds.first().copied().filter(|_| kinds.len() == 1);
                         probe = Some(Probe { key, rows: table, kind });
                     }
                 }
-                walk.steps.push(Step { side: rows, probe, mark: 0, at: At::All(0) });
+                let outer = outer.then(|| Outer { on, hashed: decided, pad: padding_frames(src), met: false });
+                walk.steps.push(Step { side: rows, probe, outer, mark: 0, at: At::All(0) });
             }
             placed.extend(own);
             let bound: Vec<u8> = placed.iter().chain(&outer).copied().collect();
@@ -337,21 +404,22 @@ impl Exec<'_> {
         Ok(Some(walk))
     }
 
-    /// The rows of each side; fewer than there are sides when one has none.
-    fn join_sides(&mut self, sides: &[(&JoinSource, Option<&Bool>)]) -> Result<Vec<Vec<Vec<StreamFrame>>>, String> {
-        let (a, b) = self.open_sides(sides[0].0, sides[1].0, sides[1].1, (true, true))?;
+    /// The rows of each side; fewer than there are sides when one that the
+    /// join needs has none.
+    fn join_sides(&mut self, sides: &[Side]) -> Result<Vec<Vec<Vec<StreamFrame>>>, String> {
+        let (a, b) = self.open_sides(sides[0].src, sides[1].src, sides[1].on, (!sides[1].outer, true))?;
         let mut opened = Vec::new();
-        for rows in [a, b] {
-            if rows.is_empty() {
+        for (rows, side) in [a, b].into_iter().zip(sides) {
+            if rows.is_empty() && !side.outer {
                 return Ok(opened);
             }
             opened.push(rows);
         }
-        for (n, (src, on)) in sides.iter().enumerate().skip(2) {
+        for (n, Side { src, on, outer }) in sides.iter().enumerate().skip(2) {
             // the least of the sides before it that an equality joins it to
             let own = stream_contexts(src);
             let by = (0..n)
-                .filter(|p| on.is_some_and(|on| equi_key(on, &stream_contexts(sides[*p].0), &own).is_some()))
+                .filter(|p| on.is_some_and(|on| equi_key(on, &stream_contexts(sides[*p].src), &own).is_some()))
                 .min_by_key(|p| opened[*p].len());
             let rows = match by {
                 Some(p) => match self.open_by_keys(src, *on, &opened[p])? {
@@ -360,7 +428,7 @@ impl Exec<'_> {
                 },
                 None => self.open_source(src)?,
             };
-            if rows.is_empty() {
+            if rows.is_empty() && !outer {
                 return Ok(opened);
             }
             opened.push(rows);
