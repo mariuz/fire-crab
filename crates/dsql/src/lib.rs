@@ -17761,7 +17761,10 @@ impl<'a> P<'a> {
             }
             return Some(Val::DerivedWrap(ctx, Box::new(v.clone())));
         }
-        let d = self.cursor_decls.iter().find(|d| d.name == cursor && d.agg.is_none())?;
+        let d = self.cursor_decls.iter().find(|d| d.name == cursor)?;
+        if d.agg.is_some() {
+            return Some(d.outs[d.names.iter().position(|n| n == col)?].clone());
+        }
         wrap(&d.outs[d.names.iter().position(|n| n == col)?])
     }
 
@@ -17976,6 +17979,10 @@ impl<'a> P<'a> {
                 if is_keyword(a) {
                     return None;
                 }
+                names.push(a.clone());
+                self.i += 1;
+            } else if let Some(Tok::Ident(a)) = self.t.get(self.i).filter(|t| matches!(t, Tok::Ident(a) if !is_keyword(a))) {
+                // (the AS left out)
                 names.push(a.clone());
                 self.i += 1;
             } else if matches!(items.last(), Some(RawItem::Agg(..))) {

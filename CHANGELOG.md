@@ -218,7 +218,15 @@ The upstream suite: 1271 of 2893.
 - A date, a time or a timestamp assigned to a text, a date to a timestamp and back, and any of them or a BOOLEAN in
   `||`, in a compiled body.
 - `WHEN ANY` around a `SELECT INTO` of several rows did not catch it on the compiled route.
-- Gates: `callproc`, `whencode`.
+- **Explicit cursors on the compiled route**: `OPEN`, `FETCH`, `CLOSE`, `ROW_COUNT`, and a column of the row a cursor
+  stands on (`C.ID`). A cursor with a variable in its `WHERE` was refused. The rows are those of the `OPEN`; a query that
+  an index walks is judged row by row, by the variables of the `FETCH`.
+- `C.ID` in a `SELECT`, `INSERT`, `UPDATE` or `DELETE` of the body, `IF (..) THEN FETCH C`, a column of an aggregating
+  cursor and a column alias without `AS` were refused at `CREATE`; the BLR stored is the engine's.
+- **A wrong answer**: `FOR SELECT .. WHERE ID > :V ORDER BY ID` whose body changes `V` returned rows that no longer pass,
+  where an index gives the order. Now each row is judged when the loop comes to it.
+- A selectable procedure that raises is no longer run a second time to find the line and the rows before the error.
+- Gates: `callproc`, `whencode`, `bodycursor`.
 
 ## v0.5.85 — 2026-12-29
 

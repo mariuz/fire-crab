@@ -1003,6 +1003,11 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                     r.byte().ok_or_else(|| trunc(r))?; // scroll code
                     walk_verb(r, out, level + 1)?;
                 }
+                // (the assignments of a fetch are its own, not the statement
+                // after it: under an IF they would stand for the ELSE)
+                if op >= 2 {
+                    walk_verb(r, out, level)?;
+                }
             }
             Op::PartitionArgs => {
                 let k = r.byte().ok_or_else(|| trunc(r))? as usize;

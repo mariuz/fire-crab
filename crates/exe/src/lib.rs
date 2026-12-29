@@ -644,6 +644,53 @@ pub enum Stmt {
     /// blr_invoke_procedure of a nested routine ([SubRoutine]): its
     /// name, the argument values, what its outputs are assigned to
     CallSub(String, Vec<Expr>, Vec<Target>),
+    /// blr_cursor_stmt, open: the declared cursor's number and its query -
+    /// with its columns as statements, for the walks that ask what is read
+    Open(u16, Box<Rse>, Box<Stmt>),
+    /// ...close
+    Close(u16),
+    /// ...fetch, the next row: the assignments of it
+    Fetch(u16, Vec<Stmt>),
+}
+
+/// An explicit cursor of a body, open.
+struct OpenCursor {
+    /// (the rows are those of the moment it was opened)
+    rows: std::vec::IntoIter<Vec<StreamFrame>>,
+    /// the row it stands on
+    at: Option<Vec<StreamFrame>>,
+    /// the variables its query reads, as they were then: the engine reads
+    /// them as it fetches, so one that changed is not for this executor
+    given: Vec<(u16, Value)>,
+    /// ...and the parameters, if it reads any
+    input: Option<Vec<Value>>,
+    /// each row is judged as it is fetched, so many of them
+    judged: Option<(Box<Rse>, usize)>,
+}
+
+/// [Exec::as_fetched]
+enum Fetched {
+    /// all of them when it is opened: what changes later changes nothing
+    AtOnce,
+    /// one after another, each judged by the variables of the moment; so
+    /// many of those that pass
+    OneByOne(Vec<Vec<StreamFrame>>, usize),
+}
+
+/// FETCH from a cursor that is not open (`isc_cursor_not_open`).
+pub const CURSOR_NOT_OPEN: &str = "Cursor is not open";
+
+/// The variables a query names, and does it name a parameter?
+fn read_by(rse: &Rse) -> (Vec<u16>, bool) {
+    let text = format!("{:?}", rse);
+    let mut vars: Vec<u16> = text
+        .split("Variable(")
+        .skip(1)
+        .filter_map(|s| s[..s.find(|c: char| !c.is_ascii_digit())?].parse().ok())
+        .collect();
+    vars.sort_unstable();
+    vars.dedup();
+    (vars, text.contains("Parameter"))
 }
 
 /// The variables a statement gives a value.
@@ -657,6 +704,7 @@ fn assigned_in(s: &Stmt, out: &mut std::collections::HashSet<u16>) {
         Stmt::Assign(_, t) => to(t),
         Stmt::CallSub(_, _, targets) => targets.iter().for_each(to),
         Stmt::Modify { ret, .. } | Stmt::Store { ret, .. } | Stmt::Erase { ret, .. } => ret.iter().for_each(|(_, t)| to(t)),
+        Stmt::Open(..) | Stmt::Close(_) => {}
         Stmt::InitVariable(n) => {
             out.insert(*n);
         }
@@ -664,7 +712,7 @@ fn assigned_in(s: &Stmt, out: &mut std::collections::HashSet<u16>) {
             out.insert(*var);
             assigned_in(body, out);
         }
-        Stmt::Begin(list) => list.iter().for_each(|x| assigned_in(x, out)),
+        Stmt::Begin(list) | Stmt::Fetch(_, list) => list.iter().for_each(|x| assigned_in(x, out)),
         Stmt::Label(_, x) | Stmt::For(_, _, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Merge(x) | Stmt::Positioned(x) => {
             assigned_in(x, out)
         }
@@ -682,6 +730,8 @@ fn assigned_in(s: &Stmt, out: &mut std::collections::HashSet<u16>) {
 
 /// What a loop's own text says of how it is read ([Exec::reading_of]).
 struct LoopFacts {
+    /// the body writes, or calls what may
+    writes: bool,
     /// a function is called for its rows, or the body is its own write
     outside: bool,
     /// one relation, its conditions reading nothing but its rows
@@ -720,7 +770,7 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let suspends = body_text.contains("Send(");
     let moving = moving || writes && suspends && again.contains("Union {");
     let again = again.into();
-    LoopFacts { outside, simple, moving, suspends, again }
+    LoopFacts { outside, simple, moving, suspends, writes, again }
 }
 
 /// A record's version: the request's own, erased (`Some(None)`), or none of
@@ -766,6 +816,9 @@ struct Reading {
     /// request had written when the loop began, or at the last SUSPEND - the
     /// tables it reads are as they were then
     image: Option<Overlay>,
+    /// the rows an index gives in its order, each judged as it is come to
+    /// ([Exec::as_fetched]), and how many are still asked for
+    ahead: Option<(std::vec::IntoIter<Vec<StreamFrame>>, usize)>,
 }
 
 impl Reading {
@@ -981,7 +1034,7 @@ fn names_a_record(e: &str) -> bool {
 }
 
 pub fn is_runtime_error(e: &str) -> bool {
-    matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range" | "multiple rows in singleton select" | SERIES_STEP_ZERO)
+    matches!(e, CURSOR_NOT_OPEN | "integer divide by zero" | "integer overflow" | "numeric value is out of range" | "multiple rows in singleton select" | SERIES_STEP_ZERO)
         || e.starts_with("conversion error from string ")
         || e.starts_with("MOD by zero")
         // a write's (execute_writing; no reading request raises them)
@@ -1106,6 +1159,8 @@ struct P<'a> {
     /// the contexts of the series opened so far ([Stream::Series]): a field
     /// of one is read by slot, there being no relation to find it in
     series: Vec<u8>,
+    /// blr_dcl_cursor: number, query, columns
+    cursors: Vec<(u16, Rse, Vec<Stmt>)>,
     /// a [Stmt::Modify] with `ahead` was read
     ahead: bool,
     /// under `IF (ROW_COUNT = 0) THEN`, the second half of an UPDATE OR INSERT
@@ -1449,7 +1504,7 @@ impl<'a> P<'a> {
                 Expr::Literal(Value::Int(kind @ (3 | 4 | 7))) => Ok(Expr::ErrInfo(kind as u8)),
                 _ => Err("blr_internal_info of no literal unconverted".into()),
             },
-            blr::INTERNAL_INFO if self.allow_writes => match self.expr()? {
+            blr::INTERNAL_INFO => match self.expr()? {
                 // InternalInfoNode: INFO_TYPE_ROWS_AFFECTED = 5
                 Expr::Literal(Value::Int(5)) => Ok(Expr::RowCount),
                 // INFO_TYPE_TRIGGER_ACTION
@@ -2378,6 +2433,46 @@ impl<'a> P<'a> {
                 }
                 self.writes = true;
                 Ok(if self.merging { s } else { Stmt::Positioned(Box::new(s)) })
+            }
+            // blr_dcl_cursor: kept for the OPENs, no statement itself
+            166 if !self.trigger => {
+                let number = self.u16()?;
+                if self.b.get(self.i) == Some(&109) {
+                    return Err("a scrollable cursor unconverted".into());
+                }
+                let rse = self.rse_entry()?;
+                if rse.lock {
+                    return Err("a cursor WITH LOCK unconverted".into());
+                }
+                let mut columns = Vec::new();
+                for _ in 0..self.u16()? {
+                    columns.push(Stmt::Assign(self.expr()?, Target::Variable(0)));
+                }
+                self.cursors.push((number, rse, columns));
+                Ok(Stmt::Begin(Vec::new()))
+            }
+            // blr_cursor_stmt
+            167 if !self.trigger => {
+                let (op, number) = (self.u8()?, self.u16()?);
+                match op {
+                    0 => {
+                        let (_, rse, columns) = self.cursors.iter().find(|c| c.0 == number).cloned().ok_or("OPEN of a cursor not declared")?;
+                        Ok(Stmt::Open(number, Box::new(rse), Box::new(Stmt::Begin(columns))))
+                    }
+                    1 => Ok(Stmt::Close(number)),
+                    2 => {
+                        let into = self.stmt()?;
+                        if let Some(&me) = self.open.last() {
+                            self.forget_under(me);
+                        }
+                        let Stmt::Begin(list) = into else { return Err("a FETCH without its assignments unconverted".into()) };
+                        if !list.iter().all(|s| matches!(s, Stmt::Assign(..))) {
+                            return Err("a FETCH with more than assignments unconverted".into());
+                        }
+                        Ok(Stmt::Fetch(number, list))
+                    }
+                    _ => Err("a scrolling FETCH unconverted".into()),
+                }
             }
             blr::FOR if self.b.get(self.i) == Some(&blr::MARKS) => self.writing_for(),
             blr::FOR => {
@@ -4824,7 +4919,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -4848,7 +4943,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -4990,7 +5085,7 @@ impl Trigger {
 /// Parse a trigger's BLR ([Trigger]); the writing statements are
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
-    let mut p = P { calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -5699,6 +5794,12 @@ impl FieldWalker {
             }
             Stmt::Assign(x, _) => self.expr(x),
             Stmt::CallSub(_, args, _) => args.iter().for_each(|x| self.expr(x)),
+            Stmt::Open(_, r, columns) => {
+                self.rse(r);
+                self.stmt(columns);
+            }
+            Stmt::Fetch(_, sets) => sets.iter().for_each(|x| self.stmt(x)),
+            Stmt::Close(_) => {}
             Stmt::ForRange { from, to, by, body, .. } => {
                 self.expr(from);
                 self.expr(to);
@@ -7891,6 +7992,8 @@ struct Exec<'a> {
     /// the error the handler running now was given
     /// (with the places it was raised at before)
     caught: Option<(String, SubTrail)>,
+    /// the explicit cursors that are open, by number
+    cursors: std::collections::HashMap<u16, OpenCursor>,
     /// a join whose driving relation is being read a part at a time
     part: Option<DrivenPart>,
     /// what the filters above the open joins ask of one relation alone, by
@@ -8401,6 +8504,7 @@ fn bind_and_execute_mode_inner(
         long_kept: 0,
         written_keys: Default::default(),
         caught: None,
+        cursors: Default::default(),
         part: None,
         pushed: Vec::new(),
         opened: Vec::new(),
@@ -8548,6 +8652,9 @@ fn statement_offsets(body: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)],
             | Stmt::CheckViolated
             | Stmt::Raise(_)
             | Stmt::CallSub(..)
+            | Stmt::Open(..)
+            | Stmt::Close(_)
+            | Stmt::Fetch(..)
             | Stmt::InitVariable(_) => {}
         }
         Some(())
@@ -8859,6 +8966,7 @@ impl<'a> Exec<'a> {
             (self.leaving.take(), self.continuing.take()),
             std::mem::replace(&mut self.halt_at_stall, !function),
             self.caught.take(),
+            std::mem::take(&mut self.cursors),
         );
         let reads = (
             std::mem::replace(&mut self.needs, needs),
@@ -8888,6 +8996,7 @@ impl<'a> Exec<'a> {
         (self.leaving, self.continuing) = saved.8;
         self.halt_at_stall = saved.9;
         self.caught = saved.10;
+        self.cursors = saved.11;
         self.cursor_relations.truncate(cursors);
         self.forget_reads();
         if let Err(e) = ran {
@@ -8899,6 +9008,18 @@ impl<'a> Exec<'a> {
             .chunks_exact(2)
             .map(|pair| if matches!(pair[1], Value::Int(f) if f != 0) { Value::Null } else { pair[0].clone() })
             .collect())
+    }
+
+    /// A column of the row an explicit cursor stands on, read outside its
+    /// FETCH (`C.ID`).
+    fn eval_of_cursor(&mut self, context: u8, e: &Expr) -> Result<Value, String> {
+        let row = self.cursors.values().filter_map(|c| c.at.as_ref()).find(|r| r.iter().any(|f| f.context == context));
+        let row = row.cloned().ok_or_else(|| format!("context {} not bound", context))?;
+        let depth = self.frames.len();
+        self.frames.extend(row);
+        let v = self.eval(e);
+        self.frames.truncate(depth);
+        v
     }
 
     /// An error from here on is this statement's.
@@ -9017,6 +9138,58 @@ impl<'a> Exec<'a> {
                     self.leaving = Some(HALT_LABEL);
                 } else if *msg == 1 && !self.saves.iter().any(|s| matches!(s.kind, SaveKind::Call)) {
                     self.sent();
+                }
+            }
+            Stmt::Open(number, rse, columns) => {
+                self.sort_fields = collect_sort_fields(rse, columns);
+                let (vars, parameters) = read_by(rse);
+                let mut cursor = OpenCursor { rows: Vec::new().into_iter(), at: None, given: Vec::new(), input: None, judged: None };
+                // (an error of a row is the engine's at the FETCH that meets
+                // it: not told here)
+                let aside = |e: String| format!("a cursor's query - unconverted: {}", e);
+                let how = if vars.is_empty() && !parameters { Some(Fetched::AtOnce) } else { self.as_fetched(rse).map_err(aside)? };
+                if let Some(Fetched::OneByOne(rows, asked)) = how {
+                    cursor.rows = rows.into_iter();
+                    cursor.judged = Some((rse.clone(), asked));
+                } else {
+                    cursor.rows = self.open_rse(rse).map_err(aside)?.into_iter();
+                    if how.is_none() {
+                        cursor.given = vars.into_iter().map(|n| (n, self.variables.get(n as usize).cloned().unwrap_or(Value::Null))).collect();
+                        cursor.input = parameters.then(|| self.msg_bufs.first().cloned().unwrap_or_default());
+                    }
+                }
+                self.cursors.insert(*number, cursor);
+            }
+            Stmt::Close(number) => {
+                self.cursors.remove(number);
+            }
+            Stmt::Fetch(number, sets) => {
+                let mut cursor = self.cursors.remove(number).ok_or(CURSOR_NOT_OPEN)?;
+                let same = |a: &Value, b: Option<&Value>| b.is_some_and(|b| format!("{:?}", a) == format!("{:?}", b));
+                if cursor.given.iter().any(|(n, v)| !same(v, self.variables.get(*n as usize)))
+                    || cursor.input.as_ref().is_some_and(|i| format!("{:?}", Some(i)) != format!("{:?}", self.msg_bufs.first()))
+                {
+                    return Err("a cursor whose query reads what has changed since it was opened - unconverted".into());
+                }
+                self.affected = Affected::default();
+                cursor.at = loop {
+                    let Some((rse, asked)) = &mut cursor.judged else { break cursor.rows.next() };
+                    let Some(row) = cursor.rows.next().filter(|_| *asked > 0) else { break None };
+                    // (as for the opening)
+                    if self.passes(rse, &row).map_err(|e| format!("a cursor's query - unconverted: {}", e))? {
+                        *asked -= 1;
+                        break Some(row);
+                    }
+                };
+                let row = cursor.at.clone();
+                self.cursors.insert(*number, cursor);
+                if let Some(row) = row {
+                    self.affected.fetched = 1;
+                    let depth = self.frames.len();
+                    self.frames.extend(row);
+                    let done = sets.iter().try_for_each(|x| self.stmt(x));
+                    self.frames.truncate(depth);
+                    done?;
                 }
             }
             Stmt::CallSub(name, args, outs) => {
@@ -12497,6 +12670,11 @@ impl<'a> Exec<'a> {
         if !facts.moving && !facts.suspends {
             return Ok(Some(Reading { fixed: true, ..Default::default() }));
         }
+        if facts.moving && !facts.writes && !rse.sort.is_empty() {
+            if let Some(Fetched::OneByOne(rows, asked)) = self.as_fetched(rse)? {
+                return Ok(Some(Reading { ahead: Some((rows.into_iter(), asked)), ..Default::default() }));
+            }
+        }
         let (true, Stream::Relation { name, context }) = (facts.simple, &rse.stream) else { return Ok(None) };
         let Some(table) = self.table(name) else { return Ok(None) };
         let mut reading = Reading { rel: table.rel, moving: facts.moving, again: Some(facts.again.clone()), ..Default::default() };
@@ -12549,6 +12727,71 @@ impl<'a> Exec<'a> {
         Ok(Some(reading))
     }
 
+    /// How the engine comes by the rows of a query whose variables change
+    /// while it is read, where that is known: a query over one relation.
+    fn as_fetched(&mut self, rse: &Rse) -> Result<Option<Fetched>, String> {
+        use fire_crab_ods::btw;
+        let Stream::Relation { name, context } = &rse.stream else { return Ok(None) };
+        let plain = rse.project.is_empty() && rse.plan_indices.is_empty() && rse.skip.is_none() && !rse.singular && !rse.lock;
+        let text = format!("{:?}", rse.boolean);
+        if !plain || text.contains("Rse {") || text.contains("Function(") {
+            return Ok(None);
+        }
+        let asked = match &rse.first {
+            None => usize::MAX,
+            Some(Expr::Literal(Value::Int(n))) => usize::try_from(*n).unwrap_or(0),
+            _ => return Ok(None),
+        };
+        let Some(table) = self.table(name) else { return Ok(None) };
+        let mut along = None;
+        if let Some(key) = rse.sort.first() {
+            let Expr::Field(_, field) = &key.expr else { return Ok(None) };
+            let Some(fid) = table.fids.get(field.trim_end()).copied() else { return Ok(None) };
+            let mut walked = false;
+            if let Some(irt) = fire_crab_ods::btr::find_index_root(self.file, self.page_size, table.rel) {
+                for e in irt.live_entries() {
+                    let Some((segs, flags)) = btw::index_segments(self.file, self.page_size, table.rel, e.id, e.key_count as usize) else { return Ok(None) };
+                    if flags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) != 0 {
+                        return Ok(None);
+                    }
+                    walked |= segs.first().is_some_and(|s| s.0 as usize == fid) && (flags & btw::IRT_DESCENDING != 0) == key.desc;
+                }
+            }
+            if !walked {
+                // (a sort has read all of them when the first one comes)
+                return Ok(Some(Fetched::AtOnce));
+            }
+            if rse.sort.len() > 1 || key.nulls.is_some() {
+                return Ok(None);
+            }
+            along = Some(field.trim_end().to_string());
+        }
+        let by = match self.served(&table, *context, rse.boolean.as_ref()) {
+            Served::No => Vec::new(),
+            Served::By(by) => by,
+            Served::Unknown => return Ok(None),
+        };
+        if let Some(along) = along {
+            let mut w = FieldWalker::default();
+            by.iter().for_each(|b| w.boolean(b));
+            if w.exact.values().flatten().any(|f| f.trim_end() != along) {
+                return Ok(None);
+            }
+        }
+        // (an index is given its bounds when the reading begins)
+        let boolean = by.into_iter().reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
+        let all = Rse { boolean, first: None, ..rse.clone() };
+        Ok(Some(Fetched::OneByOne(self.copied(&all, |ex, r| ex.open_rse(r))?, asked)))
+    }
+
+    /// Does a row pass the query's condition, by the variables of now?
+    fn passes(&mut self, rse: &Rse, binding: &[StreamFrame]) -> Result<bool, String> {
+        match &rse.boolean {
+            Some(b) => Ok(self.with_binding(binding, |ex| ex.bool_eval(b))? == Some(true)),
+            None => Ok(true),
+        }
+    }
+
     /// A loop's condition over a row it comes to, its subqueries' values the
     /// loop's own ([Reading::values]).
     fn judge(&mut self, open: usize, binding: &[StreamFrame], b: &Bool) -> Result<bool, String> {
@@ -12590,6 +12833,19 @@ impl<'a> Exec<'a> {
             };
             if reading.fixed {
                 return Ok(rows.next());
+            }
+            if let Some((ahead, asked)) = &mut reading.ahead {
+                if *asked == 0 {
+                    return Ok(None);
+                }
+                let Some(binding) = ahead.next() else { return Ok(None) };
+                if self.passes(rse, &binding)? {
+                    if let Some(Some(Reading { ahead: Some((_, asked)), .. })) = self.readings.get_mut(open) {
+                        *asked -= 1;
+                    }
+                    return Ok(Some(binding));
+                }
+                continue;
             }
             let listed = rows.peek().and_then(|b| b[0].recno);
             let next = [listed, reading.shown.keys().next().copied(), reading.others.keys().next().copied()].into_iter().flatten().min();
@@ -16062,20 +16318,15 @@ impl<'a> Exec<'a> {
                 .cloned()
                 .ok_or("parameter slot out of range")?,
             Expr::Fid(ctx, slot) => {
-                let frame = self
-                    .frames
-                    .iter()
-                    .rev()
-                    .find(|f| f.context == *ctx)
-                    .ok_or_else(|| format!("context {} not bound", ctx))?;
+                let Some(frame) = self.frames.iter().rev().find(|f| f.context == *ctx) else {
+                    return self.eval_of_cursor(*ctx, e);
+                };
                 frame.row.get(*slot as usize).cloned().unwrap_or(Value::Null)
             }
             Expr::Field(ctx, name) => {
-                let fi = self
-                    .frames
-                    .iter()
-                    .rposition(|f| f.context == *ctx)
-                    .ok_or_else(|| format!("context {} not bound", ctx))?;
+                let Some(fi) = self.frames.iter().rposition(|f| f.context == *ctx) else {
+                    return self.eval_of_cursor(*ctx, e);
+                };
                 // resolve the NAME through the catalog to the field id -
                 // decoded rows index by field id; cached per (relation, name)
                 let rel_name = self.frames[fi]
@@ -17395,6 +17646,8 @@ pub fn shape(req: &Request) -> Shape {
                 }
                 Stmt::Assign(e, _) => self.expr(e),
                 Stmt::CallSub(_, args, _) => args.iter().for_each(|x| self.expr(x)),
+                Stmt::Open(_, r, x) => { self.rse(r); self.stmt(x) }
+                Stmt::Fetch(_, sets) => sets.iter().for_each(|x| self.stmt(x)),
                 Stmt::ForRange { from, to, by, body, .. } => {
                     self.expr(from);
                     self.expr(to);
@@ -18411,7 +18664,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("default value not blr_version5".into());
     }

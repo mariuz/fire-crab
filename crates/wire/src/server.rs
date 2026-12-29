@@ -34029,6 +34029,10 @@ fn declared_names(head: &str) -> Vec<String> {
         if w.eq_ignore_ascii_case("VARIABLE") {
             w = words.next().unwrap_or("");
         }
+        // (a cursor is no variable: `C.ID` is a column of its row)
+        if words.next().is_some_and(|k| ["CURSOR", "SCROLL", "NO"].iter().any(|c| k.eq_ignore_ascii_case(c))) {
+            continue;
+        }
         let w = w.trim_end_matches(';');
         if let Some(n) = canon_ident(w) {
             out.push(n);
@@ -150691,10 +150695,16 @@ fn try_procedure_blr_at(
         Err(o) => return o,
     };
     let args = &bound_args[..];
-    let Ok(req) = body_seen_through(db, fire_crab_exe::parse(&blr)) else {
-        return BlrProcOutcome::Outside;
+    let req = match body_seen_through(db, fire_crab_exe::parse(&blr)) {
+        Ok(r) => r,
+        Err(e) => {
+            if trace_on() {
+                eprintln!("[srv] exe_proc declined {}: {}", name, e);
+            }
+            return BlrProcOutcome::Outside;
+        }
     };
-    proc_blr_run(db, name, req, args, first_only, first_only && !lit_ok)
+    proc_blr_run(db, name, req, args, first_only, !lit_ok)
 }
 
 /// A procedure's BLR and its arguments bound as the source path binds
@@ -150776,14 +150786,12 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
     // the executor's AT TIME ZONE reads the session zone from its own
     // thread-local (slice 70)
     fire_crab_exe::set_session_zone(session_zone_id());
-    // AN ERROR'S PLACE, for `EXECUTE PROCEDURE` from the client: the
+    // AN ERROR'S PLACE: the
     // statements the debug blob places are the request's marks, and the
     // error is answered `At procedure ... line, col` here - without the
     // second run in the source interpreter that recovers it otherwise
-    // ([runtime_with_position]). Not for a selectable caller, which is
-    // owed the rows suspended before the error (that second run finds
-    // them), nor for a call from inside a body, whose frames the source
-    // interpreter stacks.
+    // ([runtime_with_position]); the rows suspended before it are kept
+    // ([fire_crab_exe::take_interrupted_sends]).
     // (a body with nested routines is run by nothing else: its errors are
     // placed here for every caller)
     let place = place || req.runs_only_here();
@@ -150824,6 +150832,7 @@ fn exe_runtime(e: &str) -> Option<EvalErr> {
         fire_crab_exe::MERGE_DUP => EvalErr::Bare(335545269, Vec::new()),
         fire_crab_exe::RANGE_NOT_EXACT => EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()),
         "numeric value is out of range" => EvalErr::NumericOutOfRange,
+        fire_crab_exe::CURSOR_NOT_OPEN => EvalErr::CursorNotOpen,
         _ => {
             let (expected, actual) = e.strip_prefix(fire_crab_exe::TRUNCATED)?.split_once(", actual ")?;
             EvalErr::StringTruncation { expected: expected.parse().ok()?, actual: actual.parse().ok()? }
