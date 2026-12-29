@@ -93,7 +93,8 @@ v0.5.79 (2026-12-27) restores over the network keep everything, and are faster,
 v0.5.80 (2026-12-27) quoted names kept, triggers in the engine's order, faster index lookups,
 v0.5.81 (2026-12-28) joins under a WHERE as fast as the engine's, FIRST that stops, RDB$DB_KEY,
 v0.5.82 (2026-12-28) procedures and blocks that write by key, EXCEPTION compiled, loops that see what they change as the engine's do,
-v0.5.83 (2026-12-28) every EXECUTE BLOCK compiled, MIN, MAX and FIRST from one end of an index, subqueries in loops as the engine's. The full per-increment record is the git
+v0.5.83 (2026-12-28) every EXECUTE BLOCK compiled, MIN, MAX and FIRST from one end of an index, subqueries in loops as the engine's,
+v0.5.84 (2026-12-29) columns that become texts, faster lookups through views and joins without an index. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -201,6 +202,13 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.84 — 2026-12-29
+
+ALTER COLUMN TYPE turns a number, a date or a BOOLEAN into a text, and takes
+indexed columns. Lookups by key are faster, most of all through a view, and so
+are joins whose other side has no index. The full sweep: 688 gates, 31,747 checks the same as the engine.
+The upstream suite: 1397 of 2892.
 
 ## 2026-12-29 — a column that becomes a text, joins by the keys of the other side (`ods`, `exe`, `wire`)
 

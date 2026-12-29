@@ -33,6 +33,7 @@ tests.bugs.core_0198_test::test_1
 tests.bugs.core_0200_test::test_1
 tests.bugs.core_0209_test::test_1
 tests.bugs.core_0210_test::test_1
+tests.bugs.core_0223_test::test_1
 tests.bugs.core_0336_test::test_1
 tests.bugs.core_0337_test::test_1
 tests.bugs.core_0389_test::test_1
@@ -290,6 +291,7 @@ tests.bugs.core_3003_test::test_1
 tests.bugs.core_3024_test::test_1
 tests.bugs.core_3029_test::test_1
 tests.bugs.core_3038_test::test_1
+tests.bugs.core_3045_test::test_1
 tests.bugs.core_3055_test::test_1
 tests.bugs.core_3090_test::test_1
 tests.bugs.core_3091_test::test_1
@@ -373,6 +375,7 @@ tests.bugs.core_3858_1_test::test_1
 tests.bugs.core_3858_2_test::test_1
 tests.bugs.core_3874_test::test_1
 tests.bugs.core_3884_test::test_1
+tests.bugs.core_3894_test::test_1
 tests.bugs.core_3937_test::test_1
 tests.bugs.core_3942_test::test_1
 tests.bugs.core_3947_test::test_1
@@ -1345,6 +1348,7 @@ tests.functional.table.alter.test_02::test_1
 tests.functional.table.alter.test_03::test_1
 tests.functional.table.alter.test_04::test_1
 tests.functional.table.alter.test_05::test_1
+tests.functional.table.alter.test_06::test_1
 tests.functional.table.alter.test_07::test_1
 tests.functional.table.alter.test_08::test_1
 tests.functional.table.alter.test_09::test_1
