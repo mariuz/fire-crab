@@ -213,12 +213,8 @@ both "6 UPDATE by a native key"                            dec34 3.75 "UPDATE W 
 both "6 UPDATE SET to a native value"                      dec16 9.5 "UPDATE W SET D16 = ? WHERE ID = 1"
 both "6 DELETE by a native key"                            int128:3 7.125 "DELETE FROM W WHERE D34 = ?"
 state "6 ...and the table holds the same rows" "SELECT * FROM W ORDER BY ID;"
-rec  "6 Infinity into INTEGER: refused on both, the message differs" \
-     "ERR | Decimal float invalid operation.  An indeterminant error occurred during an operation." "ERR | Dynamic SQL Error" \
-     dec34 Infinity "INSERT INTO W (ID, N) VALUES (20, ?)"
-rec  "6 a finite value past INTEGER: refused on both, the message differs" \
-     "ERR | Decimal float invalid operation.  An indeterminant error occurred during an operation." "ERR | Dynamic SQL Error" \
-     dec34 1e20 "INSERT INTO W (ID, N) VALUES (21, ?)"
+both "6 Infinity into INTEGER"      dec34 Infinity "INSERT INTO W (ID, N) VALUES (20, ?)"
+both "6 a finite value past INTEGER"      dec34 1e20 "INSERT INTO W (ID, N) VALUES (21, ?)"
 state "6 ...and neither refusal left a row" "SELECT COUNT(*) FROM W WHERE ID >= 20;"
 
 echo "--- panic check"

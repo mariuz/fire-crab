@@ -219,6 +219,7 @@ The upstream suite: 1271 of 2893.
   It was tested after both.
 - A condition is a value wherever the grammar has one in a stored body: `VALUES (:I, :I > 2)`, `SET B = ID = 3`, the
   branches of IIF, CASE, COALESCE and NULLIF.
+- A bound DECFLOAT that no integer column holds is refused with the engine's own words (gate `dfnativebind`).
 - Gate `viewoption`; four cells in `dsql-proc-blr`.
 
 ## 2026-12-30 — INSERT .. SELECT three times faster, outer joins a row at a time, checks that read other rows (`exe`, `wire`)

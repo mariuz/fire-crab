@@ -54826,6 +54826,14 @@ fn execute_dml_collecting_inner(
                 match encode_wire_value(d, arg).ok_or_else(|| {
                     // a text that is no such value names itself
                     let said = match arg {
+                        // (a DECFLOAT as the client's message carries it)
+                        WireParam::Text(_)
+                            if param_msg_is_native_dec(*slot)
+                                && matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128)
+                                && DECFLOAT_TRAPS.with(|t| t.get()) & DF_TRAP_INVALID != 0 =>
+                        {
+                            Some(EvalErr::DecfloatInvalidOperation)
+                        }
                         WireParam::Text(t) => insert_literal_error(d, &InsVal::Str(t.clone())),
                         _ => None,
                     };
