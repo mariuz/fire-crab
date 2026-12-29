@@ -206,6 +206,29 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-29 — joins added up a row at a time, subqueries beside aggregates, loops with less work for each value (`dsql`, `exe`, `wire`)
+
+Inner joins under `COUNT`, `SUM`, `GROUP BY` and `FIRST n` are walked a row at a time (`crates/exe/src/joins.rs`): the
+sides are held, the joined rows are not. A count over three copies of `RDB$TYPES` (26 million rows) goes from 15.7 s and
+520 MB to 9 ms and 22 MB, since the last side is counted and not visited; `SUM` over the same join, which ran out of
+6 GB, takes 4.3 s (the engine 7.4).
+
+Subqueries beside aggregates in a select list (`SUM(X) - (SELECT ..)`) compile, in stored bodies too, with the engine's
+bytes; they are numbered after those of WHERE and before those of ORDER BY and HAVING.
+
+A key written qualified is the column, though an alias has its name: `SELECT A.K ID, COUNT(*) K .. GROUP BY A.K` was
+refused, and `ORDER BY A.K` where it is an item.
+
+A cancel is seen behind the fetch a client sends with its execute, so a count can be cancelled while it runs.
+
+In a body, a value that already is what its variable holds is moved and not converted, a column's number is found without
+copying its table's name, and whole numbers are added as such: a FOR loop over 200,000 rows from 242 ms to 154, the same
+with a cursor from 301 to 203 (the engine 111 and 135).
+
+Gates: `qa/serve-real-joinwalk.sh` (2,000 random joins; over 4,000 the only two differences were joins the engine ends in
+"no current record for fetch operation", which the gate leaves out and counts), more cells in `cancel`, `groupalias`,
+`aggwindow` and `dsql-proc-blr`.
+
 ## v0.5.87 — 2026-12-29
 
 Declared cursors: WHERE CURRENT OF, SCROLL, every form of query, and rows read
