@@ -441,6 +441,10 @@ tests that met one:
       raises 22003 for a value past 9.2E18 / 10^scale; the comparison is answered here.
 - [ ] Statements nested deep in a body: the engine has no limit for IF and WHILE (2000 here, a loop counted twice), and refuses more than 256
       contexts (`Too many Contexts of Relation/Procedure/Views`), which are taken here.
+- **Memory of a count over a join of many tables.** `SELECT COUNT(*) FROM (SELECT 1 I
+  FROM RDB$TYPES A, .. five times)` holds 410 MB while it runs (measured, 0.5.86 and 0.5.87):
+  the rows of the inner joins are kept, not read as they are needed. 24 of them at once
+  took 14.5 GB and the system killed the server; the engine cancelled all 240 of its own.
 - [ ] A text into a number, in a body: `'0x1F'` is 31 for the engine and 22018 here; `EXECUTE PROCEDURE P('1.5')` into an
       INTEGER parameter is 2 and an error here (`'x1'` is refused in other words).
 - [ ] An error inside a stored function that a compiled block with a loop calls lacks its `At function` line.

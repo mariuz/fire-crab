@@ -87,8 +87,10 @@ done
 for seed in 1 2 3; do
     same "200 random FIRST .. ORDER BY, seed $seed" 300 <<< "$(firsts $seed 200)"
 done
+# (600,000 rows: a total is folded while it is read, and a scan of 100,000 was
+# no longer three times what thirty answers cost to send)
 DB="$D/indexends-big.fdb"; rm -f "$DB"
-echo "create database '127.0.0.1/$PORT:$DB' user '$U' password '$P'; create table t(id int not null primary key, k int); create view v as select * from t; insert into t select n, n from generate_series(1, 100000) as g(n); commit;" | "$ISQL" -q
+echo "create database '127.0.0.1/$PORT:$DB' user '$U' password '$P'; create table t(id int not null primary key, k int); create view v as select * from t; insert into t select n, n from generate_series(1, 600000) as g(n); commit;" | "$ISQL" -q
 took() { # <statement>: thirty times, in ms
     local a b sql=''
     for _ in $(seq 30); do sql+="$1"$'\n'; done
