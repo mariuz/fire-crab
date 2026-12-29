@@ -3020,8 +3020,15 @@ fn respond_ddl_meta<K: PacketSink>(
     // -607 / Invalid command / <reason>" - the reason isc_specify_field_err
     // (42000) or isc_num_field_err (07002), measured on 2182.
     if let Plan::CreateViewRefused { .. } = plan {
-        if let Some((verb, qn)) = verb_of(plan).filter(|_| lc.contains("column name") || lc.contains("number of columns")) {
-            let reason = if lc.contains("number of columns") { 335544599 } else { 335544598 };
+        if let Some((verb, qn)) = verb_of(plan).filter(|_| lc.contains("column name") || lc.contains("number of columns") || lc.contains("check option")) {
+            let reason = match lc.as_str() {
+                t if t.contains("number of columns") => 335544599,
+                t if t.starts_with("only simple column") => 335544600, // isc_col_name_err
+                t if t.starts_with("no where") => 335544601,           // isc_where_err
+                t if t.starts_with("only one table") => 335544602,     // isc_table_view_err
+                t if t.starts_with("distinct") => 335544603,           // isc_distinct_err
+                _ => 335544598,
+            };
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
@@ -13117,6 +13124,9 @@ enum Plan {
         source: String,
         fields: Vec<fire_crab_ods::ddl::ViewFieldSpec>,
         contexts: Vec<fire_crab_ods::ddl::RestoredViewContext>,
+        /// WITH CHECK OPTION: its two triggers' BLR
+        /// ([fire_crab_ods::ddl::store_view_check])
+        check: Option<(Vec<u8>, Vec<u8>)>,
     },
     /// A `CREATE VIEW` the engine refuses when it RUNS, with a -607 reason
     /// (measured on 2182 through the two-phase rig: PREPARE succeeds, the
@@ -13175,6 +13185,9 @@ enum Plan {
         source: String,
         fields: Vec<fire_crab_ods::ddl::ViewFieldSpec>,
         contexts: Vec<fire_crab_ods::ddl::RestoredViewContext>,
+        /// WITH CHECK OPTION: its two triggers' BLR
+        /// ([fire_crab_ods::ddl::store_view_check])
+        check: Option<(Vec<u8>, Vec<u8>)>,
     },
     /// `RECREATE <kind> ...` = DROP the object if it exists (of the wrapped
     /// CREATE's kind), then run the CREATE. The CREATE is planned at prepare
@@ -24432,7 +24445,7 @@ fn check_predicates_uncached(
             .map(|(_, cn)| cn.clone())
             .unwrap_or_else(|| trig.clone());
         let trigger = if trig.is_empty() { None } else { Some(trig) };
-        out.push(TableCheck { constraint, trigger, pred: p, live, view: None });
+        out.push(TableCheck { constraint, trigger, pred: p, live, view: None, unseen: Vec::new() });
     }
     Some(out)
 }
@@ -24540,6 +24553,10 @@ struct TableCheck {
     /// "PUBLIC"."VC"` - two spaces), and `pred` is the POSITIVE view
     /// condition the row must satisfy
     view: Option<String>,
+    /// base columns that the view does not show, by field id: an INSERT
+    /// through it leaves them NULL for its trigger, whatever default the
+    /// table then gives them (`createCheckTrigger`, CTX_view_with_check_store)
+    unseen: Vec<usize>,
 }
 
 impl TableCheck {
@@ -24551,6 +24568,19 @@ impl TableCheck {
     /// = NULL` and `INSERT INTO VC (ID, A) VALUES (50, NULL)` raise
     /// CHECK_1 / CHECK_2 where a table CHECK would let NULL through).
     fn violated(&self, values: &[Value]) -> Result<bool, EvalErr> {
+        let blanked;
+        let values = if self.unseen.is_empty() {
+            values
+        } else {
+            let mut row = values.to_vec();
+            for &fid in &self.unseen {
+                if let Some(v) = row.get_mut(fid) {
+                    *v = Value::Null;
+                }
+            }
+            blanked = row;
+            &blanked[..]
+        };
         // (an error inside the condition is one inside its trigger)
         let m = self.pred.matches(values).map_err(|e| match (&self.view, &self.trigger) {
             (None, Some(t)) => wrap_at_procedure(e, vec![format!("At trigger {}", quoted_qualified(t))]),
@@ -24558,6 +24588,22 @@ impl TableCheck {
         })?;
         Ok(if self.view.is_some() { !m } else { m })
     }
+}
+
+/// A VIEW'S CHECKS ARE TRIGGERS OF THE VIEW: they test the row as the
+/// statement has it, before a trigger of the table changes it (measured: a
+/// BEFORE INSERT that mends the column comes too late).
+fn view_checks_first(checks: &[TableCheck], table: &str, image: &[u8], descs: &[Descriptor]) -> Result<(), ExecErr> {
+    if checks.iter().all(|c| c.view.is_none()) {
+        return Ok(());
+    }
+    let values = decode_record(image, descs);
+    for c in checks.iter().filter(|c| c.view.is_some()) {
+        if c.violated(&values).map_err(ExecErr::Eval)? {
+            return Err(check_violation_err(table, c));
+        }
+    }
+    Ok(())
 }
 
 /// One column's DOMAIN CHECK, as a NEGATED predicate over the table's
@@ -39251,7 +39297,7 @@ fn plan_create_union_view(
         let blr = vec![5, 24, 1, lo, hi, 76];
         fields.push(fire_crab_ods::ddl::ViewFieldSpec { name: column, base: None, expr: Some(col), computed_blr: Some(blr) });
     }
-    Some((Plan::CreateView { name, blr, source: select.to_string(), fields, contexts }, Vec::new()))
+    Some((Plan::CreateView { name, blr, source: select.to_string(), fields, contexts, check: None }, Vec::new()))
 }
 
 /// The stored functions a view's text may call, known to the BLR compiler
@@ -39269,6 +39315,45 @@ impl Drop for ViewFuncs {
     fn drop(&mut self) {
         fire_crab_dsql::set_trigger_functions(Vec::new());
     }
+}
+
+/// `CREATE VIEW .. WITH CHECK OPTION`: the view of the text before the option,
+/// and the two triggers that hold its WHERE to every row written through it.
+/// `body` is its SELECT, `written` that with the option.
+fn plan_create_checked_view(sql: &str, body: &str, written: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let (plan, params) = plan_create_view(sql, db)?;
+    let Plan::CreateView { name, blr, fields, contexts, .. } = plan else { return Some((plan, params)) };
+    // the engine's own order of them (`CreateAlterViewNode::execute`)
+    let refused = |reason: &str| {
+        let reason = format!("{reason} VIEW WITH CHECK OPTION");
+        Some((Plan::CreateViewRefused { name: name.clone(), reason, verb: 336397298 }, Vec::new()))
+    };
+    if split_union(body).is_some() || fields.iter().any(|f| f.base.is_none()) {
+        return refused("Only simple column names permitted for");
+    }
+    let (proj, from, filter, group, having, ..) = split_query(body)?;
+    let up_from = mask_literals(&from.to_ascii_uppercase());
+    if contexts.len() != 1 || up_from.contains('(') {
+        return refused("Only one table allowed for");
+    }
+    if filter.is_none() {
+        return refused("No WHERE clause for");
+    }
+    let up_proj = mask_literals(&proj.to_ascii_uppercase());
+    if find_word(&up_proj, "DISTINCT", 0) == Some(0) || group.is_some() || having.is_some() {
+        return refused("DISTINCT, GROUP or HAVING not permitted for");
+    }
+    let columns: Vec<(String, String)> = fields.iter().map(|f| Some((f.name.clone(), f.base.as_ref()?.1.clone()))).collect::<Option<_>>()?;
+    let compiled = strip_public_qualifiers(body);
+    let star = proj.trim() == "*";
+    let compiled = view_stars_written_out(&compiled, db.as_ref()?).unwrap_or(compiled);
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &compiled));
+    let check = with_routine_default_cs(|| fire_crab_dsql::compile_view_check(&compiled, &columns, star));
+    fire_crab_dsql::set_catalog(Vec::new());
+    if check.is_none() && trace_on() {
+        eprintln!("[srv] create view {name}: refused at the check option's triggers");
+    }
+    Some((Plan::CreateView { name, blr, source: written.to_string(), fields, contexts, check: Some(check?) }, params))
 }
 
 fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
@@ -39296,8 +39381,9 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     let name = canon_ident(name_raw)?;
     let select = s[as_at + "AS".len()..].trim();
     let sel_up = mask_literals(&select.to_ascii_uppercase());
-    if find_word(&sel_up, "WITH", 0).is_some() && sel_up.contains("CHECK OPTION") {
-        return None; // WITH CHECK OPTION: a later slice
+    if let (body, true) = strip_check_option(select) {
+        let end = s.len() - select.len() + body.len();
+        return plan_create_checked_view(&s[..end], body, select, db);
     }
     let dbr = db.as_ref()?;
     // RDB$SYSTEM_PRIVILEGE's keyword as its number for the plan and the
@@ -39529,7 +39615,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
             }
         },
     };
-    Some((Plan::CreateView { name, blr, source: written.to_string(), fields, contexts }, Vec::new()))
+    Some((Plan::CreateView { name, blr, source: written.to_string(), fields, contexts, check: None }, Vec::new()))
 }
 
 /// The contexts a view's BLR names, as RDB$VIEW_RELATIONS rows: each relation
@@ -39724,7 +39810,7 @@ fn plan_create_derived_view(
             }
         }
     }
-    Some((Plan::CreateView { name: name.to_string(), blr, source: select.to_string(), fields, contexts }, Vec::new()))
+    Some((Plan::CreateView { name: name.to_string(), blr, source: select.to_string(), fields, contexts, check: None }, Vec::new()))
 }
 
 /// A projection without its leading result modifiers - `FIRST <n>`,
@@ -40076,8 +40162,8 @@ fn plan_alter_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descri
     let create_sql = format!("CREATE VIEW {}", s[vk + "VIEW".len()..].trim_start());
     let (create, descs) = plan_create_view(&create_sql, db)?;
     match create {
-        Plan::CreateView { name, blr, source, fields, contexts } => {
-            Some((Plan::AlterView { name, blr, source, fields, contexts }, descs))
+        Plan::CreateView { name, blr, source, fields, contexts, check } => {
+            Some((Plan::AlterView { name, blr, source, fields, contexts, check }, descs))
         }
         // the same execute-phase refusal under the ALTER VIEW verb
         Plan::CreateViewRefused { name, reason, .. } => {
@@ -40115,7 +40201,7 @@ fn plan_create_or_alter_view(sql: &str, db: &Option<Database>) -> Option<(Plan, 
     }
     let create_sql = format!("CREATE VIEW {}", s[vk + "VIEW".len()..].trim_start());
     let (create, descs) = plan_create_view(&create_sql, db)?;
-    let Plan::CreateView { name, blr, source, fields, contexts } = create else {
+    let Plan::CreateView { name, blr, source, fields, contexts, check } = create else {
         return None;
     };
     // a column named twice: the engine's RDB$INDEX_72 violation, under
@@ -40142,9 +40228,9 @@ fn plan_create_or_alter_view(sql: &str, db: &Option<Database>) -> Option<(Plan, 
     }
     let exists = db.as_ref().is_some_and(|d| view_of(d, &name).is_some());
     if exists {
-        Some((Plan::AlterView { name, blr, source, fields, contexts }, descs))
+        Some((Plan::AlterView { name, blr, source, fields, contexts, check }, descs))
     } else {
-        Some((Plan::CreateView { name, blr, source, fields, contexts }, descs))
+        Some((Plan::CreateView { name, blr, source, fields, contexts, check }, descs))
     }
 }
 
@@ -53848,11 +53934,14 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::drop_filter(&mut work, db.page_size, name)?;
             (0, 0, 0)
         }
-        Plan::CreateView { name, blr, source, fields, contexts } => {
+        Plan::CreateView { name, blr, source, fields, contexts, check } => {
             fire_crab_ods::ddl::create_view(&mut work, db.page_size, name, blr, source, fields, contexts)?;
             // the dependency rows the engine's MET_get_dependencies records
             // for a view, from the stored BLR (measured: PHONE_LIST has 10)
             fire_crab_ods::ddl::store_dependencies_deferred(&mut work, db.page_size, 1, name)?;
+            if let Some(blrs) = check {
+                fire_crab_ods::ddl::store_view_check(&mut work, db.page_size, name, blrs)?;
+            }
             (0, 0, 0)
         }
         Plan::CreateMapping(m) | Plan::AlterMapping(m) => {
@@ -53912,13 +54001,16 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::create_package_body(&mut work, db.page_size, name, source, members)?;
             (0, 0, 0)
         }
-        Plan::AlterView { name, blr, source, fields, contexts } => {
+        Plan::AlterView { name, blr, source, fields, contexts, check } => {
             fire_crab_ods::ddl::alter_view(&mut work, db.page_size, name, blr, source, fields, contexts)?;
             // the redefinition's own rows: alter_view deleted the old
             // ones with the old definition, and the engine records the new
             // body's (measured on 2182: CREATE OR ALTER VIEW V1 moved from
             // T1 to T2 lists V1 -> T2 NULL / V1 -> T2 ID; none was left)
             fire_crab_ods::ddl::store_dependencies_deferred(&mut work, db.page_size, 1, name)?;
+            if let Some(blrs) = check {
+                fire_crab_ods::ddl::store_view_check(&mut work, db.page_size, name, blrs)?;
+            }
             (0, 0, 0)
         }
         Plan::DropView { name } => {
@@ -54919,6 +55011,7 @@ fn execute_dml_collecting_inner(
             // client's value would be. What the body assigns to
             // `NEW.<col>` is what gets stored.
             if !triggers.is_empty() {
+                view_checks_first(checks, table, &image, descs)?;
                 let before_row = decode_record(&image, descs);
                 let mut row = before_row.clone();
                 // NO DATABASE: a runnable trigger body reads and writes
@@ -54990,7 +55083,7 @@ fn execute_dml_collecting_inner(
                 // (NULL-operand) check passes
                 if !checks.is_empty() {
                     let values = decode_record(image, descs);
-                    for c in checks {
+                    for c in checks.iter().filter(|c| triggers.is_empty() || c.view.is_none()) {
                         match c.violated(&values) {
                             Ok(true) => return Err(check_violation_err(table, c)),
                             Ok(false) => {}
@@ -55590,6 +55683,7 @@ fn execute_dml_collecting_inner(
                 // (OLD) beside it, before any validation. What the body
                 // assigns to `NEW.<col>` is what gets written.
                 if !triggers.is_empty() {
+                    view_checks_first(checks, table, &img, descs)?;
                     let old_row = decode_record(&upgraded, descs);
                     let before_row = decode_record(&img, descs);
                     let mut new_row = before_row.clone();
@@ -55647,7 +55741,7 @@ fn execute_dml_collecting_inner(
                 // trigger order here)
                 if !checks.is_empty() {
                     let new_values = decode_record(&img, descs);
-                    for c in checks {
+                    for c in checks.iter().filter(|c| triggers.is_empty() || c.view.is_none()) {
                         match c.violated(&new_values) {
                             Ok(true) => return Err(check_violation_err(table, c)),
                             Ok(false) => {}
@@ -74773,6 +74867,8 @@ struct ViewCheck {
     /// THIS level's own WHERE, in base-column terms (empty when the
     /// level has none - nothing to test)
     wheres: Vec<String>,
+    /// the base columns that this level shows
+    shown: Vec<String>,
     /// RDB$TRIGGER_TYPE 3 (BEFORE UPDATE) - `UPDATE` violations cite it
     update_trigger: Option<String>,
     /// RDB$TRIGGER_TYPE 1 (BEFORE INSERT) - `INSERT` violations cite it
@@ -75876,7 +75972,12 @@ fn view_dml_target_at(db: &Database, name: &str, event: u8, depth: usize) -> Vie
         let Some((update_trigger, insert_trigger)) = view_check_triggers(db, &view) else {
             return ViewDml::Unplannable;
         };
-        checks.push(ViewCheck { view: view.clone(), wheres: own_where, update_trigger, insert_trigger });
+        let shown = cols.iter().filter_map(|(_, s)| match s {
+            ViewColSrc::Base(b) => Some(b.clone()),
+            ViewColSrc::Expr(_) => None,
+        });
+        let shown = shown.collect();
+        checks.push(ViewCheck { view: view.clone(), wheres: own_where, shown, update_trigger, insert_trigger });
     }
     if let Some(it) = &inner {
         checks.extend(it.checks.iter().cloned());
@@ -75929,6 +76030,7 @@ fn view_check_table_check(
         pred: p,
         live: None,
         view: Some(vc.view.clone()),
+        unseen: Vec::new(),
     })
 }
 
@@ -75940,7 +76042,12 @@ fn view_check_list(db: &Database, vt: &ViewDmlTarget, insert: bool) -> Option<Ve
         let trig = if insert { &vc.insert_trigger } else { &vc.update_trigger };
         if let Some(t) = trig {
             if !vc.wheres.is_empty() {
-                out.push(view_check_table_check(db, vc, t, &vt.base)?);
+                let mut check = view_check_table_check(db, vc, t, &vt.base)?;
+                if insert {
+                    let hidden = db.relation_meta(&vt.base)?.columns.iter().filter(|c| !vc.shown.contains(&c.name)).map(|c| c.field_id as usize).collect();
+                    check.unseen = hidden;
+                }
+                out.push(check);
             }
         }
     }
@@ -76654,6 +76761,7 @@ fn plan_view_trig(
                     let own = ViewCheck {
                         view: vt.view.clone(),
                         wheres,
+                        shown: Vec::new(),
                         update_trigger: vc.update_trigger.clone(),
                         insert_trigger: vc.insert_trigger.clone(),
                     };
@@ -76817,8 +76925,9 @@ fn plan_update_view(
         // a CHECK OPTION at an OUTER level still applies over a
         // trigger-backed view below it (its checks are over that view's
         // columns - the chain's `base`)
+        // (a view's trigger fires for its own row, before the write below it)
         Plan::Update { checks, .. } => {
-            checks.extend(view_check_list(db, vt, false)?);
+            checks.splice(0..0, view_check_list(db, vt, false)?);
         }
         // ...and fires BEFORE the trigger view's own triggers
         Plan::ViewTrig { outer_checks, .. } => {
@@ -76996,7 +77105,7 @@ fn plan_insert_view_inner(
     let (mut plan, params) = plan_insert(&sql, db_opt)?;
     match &mut plan {
         Plan::Insert { checks, gen_fields, gen_exprs, wasted_gens, .. } => {
-            checks.extend(view_check_list(db, vt, true)?);
+            checks.splice(0..0, view_check_list(db, vt, true)?);
             // a drawing expression beside a view's wasted identity draw:
             // which the engine makes first is unprobed - refuse
             if !gen_exprs.is_empty() {

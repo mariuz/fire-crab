@@ -208,6 +208,19 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-30 — CREATE VIEW .. WITH CHECK OPTION, conditions as values (`dsql`, `exe`, `ods`, `wire`)
+
+- `CREATE`, `ALTER`, `RECREATE` and `CREATE OR ALTER VIEW` take `WITH CHECK OPTION`: the two `CHECK_<n>` triggers are
+  written as the engine writes them, byte for byte, and the engine fires them in a file made here. The four forms it
+  does not take are its own errors. One departure: over `SELECT *` with a list of names the engine 2182 pairs the names
+  with the columns the wrong way round, and its triggers compare the wrong ones; those written here pair them in order.
+- Through such a view an INSERT leaves the columns it does not show NULL for the condition, whatever default the table
+  gives them; the view's condition is tested before the table's CHECKs and before its BEFORE triggers change the row.
+  It was tested after both.
+- A condition is a value wherever the grammar has one in a stored body: `VALUES (:I, :I > 2)`, `SET B = ID = 3`, the
+  branches of IIF, CASE, COALESCE and NULLIF.
+- Gate `viewoption`; four cells in `dsql-proc-blr`.
+
 ## 2026-12-30 — INSERT .. SELECT three times faster, outer joins a row at a time, checks that read other rows (`exe`, `wire`)
 
 - `LEFT` and `RIGHT` joins that feed a total, a loop or an INSERT .. SELECT are read a row at a time, as inner joins

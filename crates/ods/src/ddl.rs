@@ -6557,6 +6557,39 @@ fn write_check(
     Ok(())
 }
 
+/// The two system triggers of a view WITH CHECK OPTION, their BLR for an
+/// UPDATE and for an INSERT: numbered in that order from the engine's
+/// generator, with no source, no constraint and RDB$SYSTEM_FLAG 5 (measured).
+pub fn store_view_check(file: &mut crate::Image, page_size: usize, view: &str, blrs: &(Vec<u8>, Vec<u8>)) -> Result<(), String> {
+    let slot = generator_id_by_name(file, page_size, "RDB$TRIGGER_NAME").ok_or("no RDB$TRIGGER_NAME generator")?;
+    let trel = crate::resolve_relation(file, page_size, "RDB$TRIGGERS").ok_or("no RDB$TRIGGERS relation")?;
+    for (blr, ttype) in [(&blrs.0, 3i64), (&blrs.1, 1i64)] {
+        let name = format!("CHECK_{}", gen::bump(file, page_size, slot, 1)?);
+        let blr = dml::insert_blob(file, page_size, trel, &[blr.clone()], 2)?;
+        sys_insert(
+            file,
+            page_size,
+            "RDB$TRIGGERS",
+            trel,
+            &[
+                ("RDB$TRIGGER_NAME", SysVal::S(&name)),
+                ("RDB$RELATION_NAME", SysVal::S(view.trim())),
+                ("RDB$TRIGGER_SEQUENCE", SysVal::I(0)),
+                ("RDB$TRIGGER_TYPE", SysVal::I(ttype)),
+                ("RDB$TRIGGER_BLR", SysVal::B(blob_id_bytes(trel, blr))),
+                ("RDB$TRIGGER_INACTIVE", SysVal::I(0)),
+                // fb_sysflag_view_check
+                ("RDB$SYSTEM_FLAG", SysVal::I(5)),
+                ("RDB$FLAGS", SysVal::I(1)),
+                ("RDB$VALID_BLR", SysVal::I(1)),
+                ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
+            ],
+        )?;
+        store_dependencies_deferred(file, page_size, 2, &name)?;
+    }
+    update_relation_runtime(file, page_size, view.trim())
+}
+
 /// One field of a restored VIEW, as the backup carries it.
 #[derive(Clone, Debug)]
 pub struct RestoredViewField {

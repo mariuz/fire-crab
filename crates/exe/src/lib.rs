@@ -16662,6 +16662,7 @@ impl<'a> Exec<'a> {
                     return Ok(Value::Null);
                 }
                 match slot.dtype {
+                    blr::DT_BOOL => coerce_bool(v, Some(slot))?,
                     blr::DT_SHORT | blr::DT_LONG | blr::DT_INT64 => {
                         // a DECFLOAT rounds to the SLOT's scale (half-up
                         // on the magnitude - the dec_to_slot_value law,

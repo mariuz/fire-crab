@@ -4935,10 +4935,10 @@ impl<'a> P<'a> {
             "COALESCE" => {
                 // blr_coalesce with its count byte; a single argument
                 // is a syntax error IN THE ENGINE, so it refuses here
-                let mut vs = vec![self.val()?];
+                let mut vs = vec![self.any_val()?];
                 while matches!(self.t.get(self.i), Some(Tok::Comma)) {
                     self.i += 1;
-                    vs.push(self.val()?);
+                    vs.push(self.any_val()?);
                 }
                 if vs.len() < 2 {
                     return None;
@@ -4950,12 +4950,12 @@ impl<'a> P<'a> {
                 // a)) - and the unified dsc comes from the BRANCHES
                 // (NULL and a), so b never shapes it (probed:
                 // NULLIF(1, 2.55) casts to long scale 0)
-                let a = self.val()?;
+                let a = self.any_val()?;
                 if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
                     return None;
                 }
                 self.i += 1;
-                let b = self.val()?;
+                let b = self.any_val()?;
                 let dsc = self.unify_case(&[&Val::Null, &a])?;
                 Val::Cast(
                     dsc,
@@ -4978,12 +4978,12 @@ impl<'a> P<'a> {
                     return None;
                 }
                 self.i += 1;
-                let a = self.val()?;
+                let a = self.any_val()?;
                 if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
                     return None;
                 }
                 self.i += 1;
-                let b = self.val()?;
+                let b = self.any_val()?;
                 // typed as the CASE it is ([P::case_branch_dsc])
                 let dsc = self.unify_case(&[&a, &b])?;
                 Val::Cast(
@@ -6558,10 +6558,10 @@ impl<'a> P<'a> {
                 if !self.kw("THEN") {
                     return None;
                 }
-                arms.push((c, self.val()?));
+                arms.push((c, self.any_val()?));
             }
             let els = if self.kw("ELSE") {
-                self.val()?
+                self.any_val()?
             } else {
                 Val::Null
             };
@@ -6587,13 +6587,13 @@ impl<'a> P<'a> {
             if !self.kw("THEN") {
                 return None;
             }
-            results.push(self.val()?);
+            results.push(self.any_val()?);
         }
         if comparands.is_empty() {
             return None;
         }
         if self.kw("ELSE") {
-            results.push(self.val()?);
+            results.push(self.any_val()?);
         }
         if !self.kw("END") {
             return None;
@@ -9251,6 +9251,131 @@ pub fn compile_view_select_named(sql: &str) -> Option<Vec<u8>> {
     let blr = compile_view_select_inner(sql);
     VIEW_NAMES_COLUMNS.with(|c| c.set(false));
     blr
+}
+
+/// The two triggers of a view WITH CHECK OPTION, `CreateAlterViewNode::
+/// createCheckTrigger`: the one before an UPDATE and the one before an INSERT.
+/// `columns` are the view's in order, each with its base column; `sql` is the
+/// SELECT without the option, one relation with a WHERE.
+///
+/// Both abort where the WHERE does not hold for the row to come, its columns
+/// read under the view's names in the NEW context. A column that the view does
+/// not show is NULL in an INSERT; an UPDATE reads it in the base table's row,
+/// which it finds by the view's columns as they were.
+pub fn compile_view_check(sql: &str, columns: &[(String, String)], star: bool) -> Option<(Vec<u8>, Vec<u8>)> {
+    let toks = lex(sql.trim().trim_end_matches(';'))?;
+    let mut p = P {
+        t: &toks,
+        i: 0,
+        streams: Vec::new(),
+        base: 2,
+        outer: None,
+        sub: None,
+        agg_map: Vec::new(),
+        agg_mode: false,
+        win_cap: None,
+        win_found: Vec::new(),
+        in_params: Vec::new(),
+        ruled_params: Vec::new(),
+        local_vars: Vec::new(),
+        hidden: Vec::new(),
+        insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
+        var_dscs: Default::default(),
+        no_bare: false,
+        written: None,
+        next_label: 1,
+            loop_labels: Vec::new(),
+            package: None,
+            pkg_members: Vec::new(),
+            plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
+            saw_user_fn: false,
+            saw_hypo_agg: false,
+            saw_percentile: false,
+            saw_at_tz: false,
+            locked_tables: Vec::new(),
+            pending_loop_label: None,
+        proc: None,
+        agg_fid_ctx: 1,
+        rec_fid_ctxs: Vec::new(),
+        rec_col_dsc: Vec::new(),
+        domain_value: false,
+        cursors: Vec::new(),
+        cursor_decls: Vec::new(),
+        for_cursors: Vec::new(),
+        for_cursor_cols: Vec::new(),
+        merge_scope: None,
+        join_scope: None,
+        around: Vec::new(),
+        in_func: false,
+        in_sub: false,
+        sub_name: None,
+        saw_suspend: false,
+        host: None,
+        ctes: Vec::new(),
+        sub_decls: Vec::new(),
+        sub_debug: Vec::new(),
+        sub_procs: Vec::new(),
+        sub_funcs: Vec::new(),
+    };
+    if !p.kw("SELECT") {
+        return None;
+    }
+    p.select_list()?;
+    let first = p.stream_item()?;
+    if first.derived.is_some() || first.proc_args.is_some() {
+        return None;
+    }
+    p.push_view_stream(first);
+    p.outer = Some(p.streams.len());
+    if !p.kw("WHERE") {
+        return None;
+    }
+    let cond = p.bool_or()?;
+    // (a subquery takes a context the engine's own trigger runs into)
+    if p.i != p.t.len() || p.streams.len() != 1 {
+        return None;
+    }
+    // the last of two view columns over one base column answers for it
+    let shown = |name: &str| columns.iter().rev().find(|(_, b)| b == name).map(|(v, _)| Val::Field(1, v.clone()));
+    let as_new = |hidden: &dyn Fn(&str) -> Val| -> Option<Bool> {
+        fn swap(v: &Val, to: &dyn Fn(&str) -> Val) -> Option<Val> {
+            match v {
+                Val::Field(2, name) => Some(to(name)),
+                leaf if is_leaf_val(leaf) => Some(leaf.clone()),
+                other => map_children(other, &mut |c| swap(c, to)),
+            }
+        }
+        let to = |name: &str| shown(name).unwrap_or_else(|| hidden(name));
+        map_bool_children(&cond, &mut |v| swap(v, &to))
+    };
+    let guard = |out: &mut Vec<u8>, cond: &Bool| {
+        out.push(blr::IF);
+        emit_bool(out, cond);
+        out.extend_from_slice(&[blr::BEGIN, blr::END, blr::ABORT, 0]); // blr_gds_code
+        let msg = b"check_constraint";
+        out.push(msg.len() as u8);
+        out.extend_from_slice(msg);
+        out.extend_from_slice(&[blr::END, blr::EOC]);
+    };
+    let mut update = vec![blr::VERSION5, blr::BEGIN, blr::FOR, blr::RSE, 1];
+    emit_stream(&mut update, &p.streams[0], 2);
+    update.push(blr::BOOLEAN);
+    let mut found = cond.clone();
+    // (a `*` list is the relation's fields as the engine holds them: the last
+    // one first)
+    let order: Vec<&(String, String)> = if star { columns.iter().rev().collect() } else { columns.iter().collect() };
+    for (view, base) in order {
+        let same = Bool::Equiv(Val::Field(0, view.clone()), Val::Field(2, base.clone()));
+        found = Bool::And(Box::new(found), Box::new(same));
+    }
+    emit_bool(&mut update, &found);
+    update.push(blr::END);
+    guard(&mut update, &as_new(&|name| Val::Field(2, name.to_string()))?);
+    let mut insert = vec![blr::VERSION5, blr::BEGIN];
+    guard(&mut insert, &as_new(&|_| Val::Null)?);
+    Some((update, insert))
 }
 
 fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
@@ -18725,7 +18850,7 @@ impl<'a> P<'a> {
                 return None;
             }
             self.i += 1;
-            sets.push((target, self.val()?));
+            sets.push((target, self.any_val()?));
             if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                 self.i += 1;
             } else {
@@ -20939,6 +21064,34 @@ impl<'a> P<'a> {
         Some(l)
     }
 
+    /// A value where the grammar takes any (`value`, parse.y): an item of a
+    /// VALUES list, a SET's right side, a branch of a CASE. A CONDITION is
+    /// one too - `VALUES (:I, :I > 2)`, `SET B = ID = 3` - as in
+    /// [P::val_stmt]. One in parentheses reads as a value first, so only a
+    /// word that begins a condition is tried again where no value is read.
+    fn any_val(&mut self) -> Option<Val> {
+        let (start, streams, wins, sub, host) = (self.i, self.streams.len(), self.win_found.len(), self.sub, self.host);
+        let goes_on = |p: &Self| {
+            p.predicate_ahead() || matches!(p.t.get(p.i), Some(Tok::Ident(w)) if w == "AND" || w == "OR")
+        };
+        let v = self.val();
+        let begins = match self.t.get(start) {
+            Some(Tok::Ident(w)) => matches!(w.as_str(), "NOT" | "EXISTS" | "SINGULAR"),
+            other => matches!(other, Some(Tok::LParen)),
+        };
+        match v {
+            Some(v) if !goes_on(self) => return Some(v),
+            None if !begins => return None,
+            _ => {}
+        }
+        self.i = start;
+        self.streams.truncate(streams);
+        self.win_found.truncate(wins);
+        self.sub = sub;
+        self.host = host;
+        Some(Val::BoolVal(Box::new(self.bool_or()?)))
+    }
+
     /// The slot a body may assign `name` through: a local or output variable,
     /// or an input parameter ([PARAM_SLOT]). A parameter with a rule of its
     /// own - NOT NULL, a domain's - is refused: the executor has none for a
@@ -21740,7 +21893,7 @@ impl<'a> P<'a> {
                 loop {
                     let v = match cols.get(vals.len()) {
                         Some(c) if self.default_word() => Val::ColumnDefault(rel.clone(), c.clone(), false),
-                        _ => self.val()?,
+                        _ => self.any_val()?,
                     };
                     vals.push(v);
                     match self.t.get(self.i)? {
@@ -21993,7 +22146,7 @@ impl<'a> P<'a> {
                     self.i += 1;
                     let mut vals = Vec::new();
                     loop {
-                        vals.push(self.val()?);
+                        vals.push(self.any_val()?);
                         match self.t.get(self.i)? {
                             Tok::Comma => self.i += 1,
                             Tok::RParen => {
@@ -22036,7 +22189,7 @@ impl<'a> P<'a> {
                                 return None;
                             }
                             self.i += 1;
-                            sets.push((col, self.val()?));
+                            sets.push((col, self.any_val()?));
                             if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                                 self.i += 1;
                             } else {
@@ -22172,7 +22325,7 @@ impl<'a> P<'a> {
                 let first_sub = self.streams.len();
                 let mut vals = Vec::new();
                 loop {
-                    vals.push(self.val()?);
+                    vals.push(self.any_val()?);
                     match self.t.get(self.i)? {
                         Tok::Comma => self.i += 1,
                         Tok::RParen => {
@@ -22408,7 +22561,7 @@ impl<'a> P<'a> {
                     return None;
                 }
                 self.i += 1;
-                let v = if self.default_word() { Val::ColumnDefault(st.name.clone(), col.clone(), true) } else { self.val()? };
+                let v = if self.default_word() { Val::ColumnDefault(st.name.clone(), col.clone(), true) } else { self.any_val()? };
                 sets.push((target, v));
                 if matches!(self.t.get(self.i), Some(Tok::Comma)) {
                     self.i += 1;
