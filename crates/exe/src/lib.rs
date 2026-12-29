@@ -8072,6 +8072,9 @@ struct Exec<'a> {
     opened: Vec<(u8, Vec<Vec<StreamFrame>>)>,
     /// what the next scan of a join source is to keep
     keep: Option<Keep>,
+    /// an index range is asked for by its record numbers alone, and those
+    /// found ([Exec::plain_totals])
+    hits: Option<Option<Vec<u64>>>,
     changes: Vec<Change>,
     affected: Affected,
     /// blr_for loops open around the statement running now
@@ -8577,6 +8580,7 @@ fn bind_and_execute_mode_inner(
         pushed: Vec::new(),
         opened: Vec::new(),
         keep: None,
+        hits: None,
         changes: Vec::new(),
         affected: Affected::default(),
         for_depth: 0,
@@ -12668,6 +12672,11 @@ impl<'a> Exec<'a> {
                 ) else {
                     continue;
                 };
+                // (what reads them itself takes their numbers: [Exec::plain_totals])
+                if let Some(numbers @ None) = &mut self.hits {
+                    *numbers = Some(hits.into_iter().map(|(_, n)| n).collect());
+                    return Ok(Some(Vec::new()));
+                }
                 let w = self.wanted(context, name);
                 return Ok(Some(self.fetch_by_recno(rel, formats, hits.into_iter().map(|(_, n)| n).collect(), w.as_deref().map(|v| v.as_slice()))?));
             }
@@ -12682,15 +12691,33 @@ impl<'a> Exec<'a> {
         &mut self,
         rel: u16,
         formats: &[(u8, Vec<fire_crab_ods::Descriptor>)],
-        mut recnos: Vec<u64>,
+        recnos: Vec<u64>,
         wanted: Option<&[bool]>,
     ) -> Result<Vec<RowHit>, String> {
+        let newest_defaults = self.newest_defaults(rel);
+        let mut out = Vec::new();
+        self.each_by_recno(rel, recnos, &mut |v, recno| {
+            // only the fields the request reads, as a scan presents them
+            // ([Exec::wanted]): the others ride as NULL, never looked at
+            let row = match wanted {
+                Some(w) => fire_crab_ods::format::present_record_wanted(&v.image, v.format, formats, &newest_defaults, w),
+                None => fire_crab_ods::format::present_record(&v.image, v.format, formats, &newest_defaults),
+            };
+            out.push(RowHit { row, recno, txn: v.txn });
+        })?;
+        if out.iter().any(|h| h.row.iter().any(|x| matches!(x, Value::OutOfRange))) {
+            return Err("an out-of-range presentation unconverted".into());
+        }
+        Ok(out)
+    }
+
+    /// ...each handed on as it is read.
+    fn each_by_recno(&mut self, rel: u16, mut recnos: Vec<u64>, each: &mut dyn FnMut(fire_crab_ods::tra::VisibleVersion, u64)) -> Result<(), String> {
         recnos.sort_unstable();
         recnos.dedup();
         let tips = self.tip_chain()?;
         let file = self.file;
         let page_size = self.page_size;
-        let newest_defaults = self.newest_defaults(rel);
         let (own, snap) = READ_AS.with(|r| match &*r.borrow() {
             Some((o, s)) => (o.clone(), s.clone()),
             None => (fire_crab_ods::tra::OwnTx::none(), None),
@@ -12704,7 +12731,6 @@ impl<'a> Exec<'a> {
         // decoding the same page again - perf, 2026-12-26).
         let per_dp = fire_crab_ods::format::max_recs_per_dp(page_size);
         let mut cur: Option<(u64, Option<DataPage<'_>>)> = None;
-        let mut out = Vec::new();
         for recno in recnos {
             let seq = recno / per_dp;
             if cur.as_ref().map(|(s, _)| *s) != Some(seq) {
@@ -12731,18 +12757,9 @@ impl<'a> Exec<'a> {
                 Err(_) => return Err("a limbo record unconverted".into()),
             };
             fire_crab_ods::relstats::idx(rel, 1);
-            // only the fields the request reads, as a scan presents them
-            // ([Exec::wanted]): the others ride as NULL, never looked at
-            let row = match wanted {
-                Some(w) => fire_crab_ods::format::present_record_wanted(&v.image, v.format, formats, &newest_defaults, w),
-                None => fire_crab_ods::format::present_record(&v.image, v.format, formats, &newest_defaults),
-            };
-            if row.iter().any(|x| matches!(x, Value::OutOfRange)) {
-                return Err("an out-of-range presentation unconverted".into());
-            }
-            out.push(RowHit { row, recno, txn: v.txn });
+            each(v, recno);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The committed-visibility scan of one relation.
@@ -15101,6 +15118,224 @@ impl<'a> Exec<'a> {
         Ok(Some((vec![row], if n == 0 { None } else { Some(descs) })))
     }
 
+    /// COUNT, SUM, AVG, MIN and MAX of whole-number columns over one
+    /// relation, each record folded as it is read: the general path made a
+    /// row of values and a frame of every record, and held them all, before
+    /// it added up the first (`SUM(A)` over 200000 rows: a third of the time
+    /// was in taking them down again - perf, 2026-12-29). What the condition
+    /// may be: comparisons of such columns with values, IS [NOT] NULL, all
+    /// of them ANDed. None takes the general path.
+    #[allow(clippy::type_complexity)]
+    fn plain_totals(&mut self, agg: &Aggregate) -> Result<Option<(Vec<Vec<Value>>, Option<Vec<SlotDesc>>)>, String> {
+        use fire_crab_ods::format::dtype;
+        enum Test {
+            Null(bool),
+            Is(u8, i128),
+        }
+        #[derive(Default, Clone)]
+        struct Total {
+            n: i64,
+            sum: i128,
+            least: Option<i128>,
+            most: Option<i128>,
+        }
+        if !agg.group_by.is_empty() || agg.map.is_empty() || decode_all() {
+            return Ok(None);
+        }
+        let mut src = &*agg.source;
+        let mut over = Vec::new();
+        let (name, context) = loop {
+            if !src.sort.is_empty() || src.first.is_some() || src.skip.is_some() || !src.project.is_empty() || !src.plan_indices.is_empty() || src.singular || src.lock {
+                return Ok(None);
+            }
+            over.extend(src.boolean.as_ref());
+            match &src.stream {
+                Stream::Derived(inner) => src = inner,
+                Stream::Relation { name, context } => break (name.clone(), *context),
+                _ => return Ok(None),
+            }
+        };
+        let Some(rel) = resolve_relation(self.file, self.page_size, &name) else { return Ok(None) };
+        if self.overlay.contains_key(&rel) || self.stored.contains(&rel) {
+            return Ok(None);
+        }
+        let formats = relation_or_system_formats(self.file, self.page_size, rel, &name);
+        let Some((newest, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return Ok(None) };
+        // the columns, each read once
+        let mut fids: Vec<usize> = Vec::new();
+        let mut column = |ex: &mut Self, e: &Expr, whole: bool| -> Option<(usize, i8)> {
+            let Expr::Field(c, field) = e else { return None };
+            if *c != context {
+                return None;
+            }
+            let (fid, None) = ex.field_entry(&name, field).ok()? else { return None };
+            let d = descs.get(fid)?;
+            if whole && !matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64) {
+                return None;
+            }
+            let at = fids.iter().position(|f| *f == fid).unwrap_or_else(|| {
+                fids.push(fid);
+                fids.len() - 1
+            });
+            Some((at, d.scale))
+        };
+        let mut items: Vec<Option<usize>> = Vec::new();
+        for (_, item) in &agg.map {
+            items.push(match item {
+                MapItem::Agg(blr::AGG_COUNT, None) => None,
+                MapItem::Agg(v @ (blr::AGG_COUNT2 | blr::AGG_TOTAL | blr::AGG_AVERAGE | blr::AGG_MIN | blr::AGG_MAX), Some(e)) => {
+                    let Some((at, _)) = column(self, e, *v != blr::AGG_COUNT2) else { return Ok(None) };
+                    Some(at)
+                }
+                _ => return Ok(None),
+            });
+        }
+        let whole = over.iter().rev().map(|b| (*b).clone()).reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
+        let mut tests: Vec<(usize, Test)> = Vec::new();
+        while let Some(b) = over.pop() {
+            let mut compare = |ex: &mut Self, op: u8, e: &Expr, value: &Expr| -> Option<()> {
+                let (at, scale) = column(ex, e, true)?;
+                if !matches!(value, Expr::Literal(_) | Expr::Parameter(..) | Expr::Variable(_)) {
+                    return None;
+                }
+                let (raw, sc) = num_parts(&ex.eval(value).ok()?)?;
+                let same = exe_rescale(raw, sc, scale).filter(|r| exe_rescale(*r, scale, sc) == Some(raw))?;
+                tests.push((at, Test::Is(op, same)));
+                Some(())
+            };
+            let known = match b {
+                Bool::And(x, y) => {
+                    over.extend([&**x, &**y]);
+                    Some(())
+                }
+                Bool::Cmp(op @ (blr::EQL | blr::NEQ | blr::GTR | blr::GEQ | blr::LSS | blr::LEQ), x, y) => match (x, y) {
+                    (Expr::Field(..), v) => compare(self, *op, x, v),
+                    (v, Expr::Field(..)) => {
+                        let turned = match *op {
+                            blr::GTR => blr::LSS,
+                            blr::GEQ => blr::LEQ,
+                            blr::LSS => blr::GTR,
+                            blr::LEQ => blr::GEQ,
+                            same => same,
+                        };
+                        compare(self, turned, y, v)
+                    }
+                    _ => None,
+                },
+                Bool::Between(e, lo, hi) => compare(self, blr::GEQ, e, lo).and_then(|_| compare(self, blr::LEQ, e, hi)),
+                Bool::Missing(e) => column(self, e, false).map(|(at, _)| tests.push((at, Test::Null(true)))),
+                Bool::Not(e) => match &**e {
+                    Bool::Missing(e) => column(self, e, false).map(|(at, _)| tests.push((at, Test::Null(false)))),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if known.is_none() {
+                return Ok(None);
+            }
+        }
+        let (mut rows, mut totals) = (0i64, vec![Total::default(); fids.len()]);
+        let mut fold = |row: &[Value]| {
+            let raw = |v: &Value| match v {
+                Value::Int(n) | Value::Scaled(n, _) => Some(*n as i128),
+                Value::Int128(n, _) => Some(*n),
+                _ => None,
+            };
+            let kept = tests.iter().all(|(at, t)| match t {
+                Test::Null(is) => matches!(row[*at], Value::Null) == *is,
+                Test::Is(op, value) => raw(&row[*at]).is_some_and(|n| match *op {
+                    blr::EQL => n == *value,
+                    blr::NEQ => n != *value,
+                    blr::GTR => n > *value,
+                    blr::GEQ => n >= *value,
+                    blr::LSS => n < *value,
+                    _ => n <= *value,
+                }),
+            });
+            if !kept {
+                return;
+            }
+            rows += 1;
+            for (v, t) in row.iter().zip(&mut totals) {
+                if matches!(v, Value::Null) {
+                    continue;
+                }
+                t.n += 1;
+                if let Some(n) = raw(v) {
+                    t.sum += n;
+                    t.least = Some(t.least.map_or(n, |m| m.min(n)));
+                    t.most = Some(t.most.map_or(n, |m| m.max(n)));
+                }
+            }
+        };
+        self.has_pages(rel, &name)?;
+        self.hits = whole.is_some().then(|| None);
+        let found = self.keyed_scan(&name, context, whole.as_ref());
+        let hits = self.hits.take().flatten();
+        let found = found?;
+        if let (Some(found), None) = (&found, &hits) {
+            for h in found {
+                let row: Vec<Value> = fids.iter().map(|f| h.row.get(*f).cloned().unwrap_or(Value::Null)).collect();
+                fold(&row);
+            }
+        } else {
+            let defaults = self.newest_defaults(rel);
+            let mut wanted = vec![false; descs.len()];
+            fids.iter().for_each(|f| wanted[*f] = true);
+            let mut row: Vec<Value> = Vec::with_capacity(fids.len());
+            let mut outside = false;
+            let mut each = |image: &[u8], format: u8| {
+                row.clear();
+                if format == *newest {
+                    row.extend(fids.iter().map(|f| fire_crab_ods::format::decode_field(image, &descs[*f], *f)));
+                } else {
+                    let all = fire_crab_ods::format::present_record_wanted(image, format, &formats, &defaults, &wanted);
+                    row.extend(fids.iter().map(|f| all.get(*f).cloned().unwrap_or(Value::Null)));
+                }
+                outside |= row.iter().any(|v| matches!(v, Value::OutOfRange));
+                fold(&row);
+            };
+            match hits {
+                Some(hits) => self.each_by_recno(rel, hits, &mut |v, _| each(&v.image, v.format))?,
+                None => {
+                    let tips = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
+                    visible_rows_now_each(self.file, self.page_size, rel, 0..usize::MAX, &tips, &mut |v| each(&v.image, v.format));
+                }
+            }
+            if outside {
+                return Err("an out-of-range presentation unconverted".into());
+            }
+        }
+        let width = agg.map.iter().map(|(s, _)| *s as usize + 1).max().unwrap_or(0);
+        let mut out = vec![Value::Null; width];
+        let mut stamped = vec![SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 }; width];
+        for ((slot, item), at) in agg.map.iter().zip(items) {
+            let MapItem::Agg(verb, _) = item else { continue };
+            let big = SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 };
+            let (value, desc) = match at {
+                None => (Value::Int(rows), big),
+                Some(at) => {
+                    let (t, d) = (&totals[at], &descs[fids[at]]);
+                    let number = |n: Option<i128>| n.map_or(Value::Null, |n| mk_num(n, d.scale));
+                    let own = SlotDesc { dtype: d.dtype, len: d.length as _, charset: 0, coll: 0 };
+                    match *verb {
+                        blr::AGG_COUNT2 => (Value::Int(t.n), big),
+                        blr::AGG_TOTAL => match d.dtype {
+                            dtype::INT64 => (number((t.n > 0).then_some(t.sum)), SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0 }),
+                            _ => (number((t.n > 0).then_some(t.sum)), big),
+                        },
+                        blr::AGG_AVERAGE => (number((t.n > 0).then(|| t.sum / t.n as i128)), big),
+                        blr::AGG_MIN => (number(t.least), own),
+                        _ => (number(t.most), own),
+                    }
+                }
+            };
+            out[*slot as usize] = value;
+            stamped[*slot as usize] = desc;
+        }
+        Ok(Some((vec![out], (rows > 0).then_some(stamped))))
+    }
+
     /// The rows that MIN and MAX of indexed columns need, where nothing else is
     /// asked: for each the first that has a value, in the index's order.
     fn open_extreme(&mut self, agg: &Aggregate) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
@@ -15159,7 +15394,12 @@ impl<'a> Exec<'a> {
         }
         let source_bindings = match self.open_extreme(agg)? {
             Some(rows) => rows,
-            None => self.open_rse(&agg.source)?,
+            None => {
+                if let Some(out) = self.plain_totals(agg)? {
+                    return Ok(out);
+                }
+                self.open_rse(&agg.source)?
+            }
         };
         // the output descriptors stamp the aggregate's frames for
         // sorts above (a group key's desc is its expression's, a

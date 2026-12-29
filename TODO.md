@@ -437,6 +437,8 @@ tests that met one:
       of a cursor at OPEN; `ORDER BY` an aggregate's name or with COLLATE; the engine's -104 for a column
       without a name (a general refusal here); a variable of a join's or a grouped query's condition that changes
       while the cursor is open. Not copied: the engine's `no current record` when a sorted row's key was changed since.
+- [ ] A BIGINT compared with a decimal literal (`B < 1.5`): the engine brings both to the finer scale in 64 bits and
+      raises 22003 for a value past 9.2E18 / 10^scale; the comparison is answered here.
 - [ ] A text into a number, in a body: `'0x1F'` is 31 for the engine and 22018 here; `EXECUTE PROCEDURE P('1.5')` into an
       INTEGER parameter is 2 and an error here (`'x1'` is refused in other words).
 - [ ] An error inside a stored function that a compiled block with a loop calls lacks its `At function` line.
