@@ -14466,15 +14466,23 @@ impl<'a> Exec<'a> {
         Ok(Some((vec![row], if n == 0 { None } else { Some(descs) })))
     }
 
-    /// The one row a lone MIN or MAX of an indexed column needs: the first
-    /// that has a value, in the index's order.
+    /// The rows that MIN and MAX of indexed columns need, where nothing else is
+    /// asked: for each the first that has a value, in the index's order.
     fn open_extreme(&mut self, agg: &Aggregate) -> Result<Option<Vec<Vec<StreamFrame>>>, String> {
-        let [(_, MapItem::Agg(verb, Some(column @ Expr::Field(..))))] = &agg.map[..] else { return Ok(None) };
-        let desc = match *verb {
-            blr::AGG_MIN => false,
-            blr::AGG_MAX => true,
-            _ => return Ok(None),
-        };
+        let mut ends: Vec<(&Expr, bool)> = Vec::new();
+        for (_, item) in &agg.map {
+            let end = match item {
+                MapItem::Agg(blr::AGG_MIN, Some(column @ Expr::Field(..))) => (column, false),
+                MapItem::Agg(blr::AGG_MAX, Some(column @ Expr::Field(..))) => (column, true),
+                _ => return Ok(None),
+            };
+            if !ends.iter().any(|(c, d)| *d == end.1 && format!("{c:?}") == format!("{:?}", end.0)) {
+                ends.push(end);
+            }
+        }
+        if ends.is_empty() || ends.len() > 8 {
+            return Ok(None);
+        }
         // (derived tables and views that only filter: their conditions together)
         let (mut src, mut over) = (&*agg.source, Vec::new());
         loop {
@@ -14492,8 +14500,16 @@ impl<'a> Exec<'a> {
         let mut one = src.clone();
         one.boolean = over.into_iter().rev().reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
         one.first = Some(Expr::Literal(Value::Int(1)));
-        one.sort = vec![SortKey { expr: column.clone(), desc, nulls: None }];
-        self.copied(&one, |ex, r| ex.open_in_order(r, true))
+        // (the row of each: the least of them all is the least of the table's)
+        let mut rows = Vec::new();
+        for (column, desc) in ends {
+            one.sort = vec![SortKey { expr: column.clone(), desc, nulls: None }];
+            match self.copied(&one, |ex, r| ex.open_in_order(r, true))? {
+                Some(found) => rows.extend(found),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(rows))
     }
 
     fn open_aggregate(

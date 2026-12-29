@@ -15929,6 +15929,17 @@ impl Predicate {
     /// conjunct stops the row's walk (`ID = 99 AND <bad LIKE ?>`
     /// answers no rows), an UNKNOWN one fails the row but the walk
     /// continues (`ID = NULL AND <bad LIKE ?>` raises).
+    /// No row makes this raise: comparisons of columns with constants of
+    /// their own kind, null tests, and what [Predicate::bind] has settled.
+    fn never_raises(&self) -> bool {
+        self.groups.iter().flatten().all(|t| {
+            matches!(
+                t,
+                Term::Cmp(_, _, Rhs::Int(_) | Rhs::Str(_)) | Term::NumCmp(_, _, Rhs::Int(_) | Rhs::Num(..)) | Term::IsNull(_) | Term::IsNotNull(_) | Term::Const(_) | Term::Never | Term::Unknown
+            )
+        })
+    }
+
     fn matches(&self, values: &[Value]) -> Result<bool, EvalErr> {
         if self.groups.is_empty() {
             return Ok(false);
@@ -86039,7 +86050,7 @@ fn plan_query_inner_at_body(
                 // cache kept the plan.
                 if aggregate(
                     db, rel, &formats, &columns, &descs, *func, target, &filter, &agg_index,
-                    &std::cell::Cell::new(0),
+                    &std::cell::Cell::new(0), true,
                 )
                 .is_some()
                 {
@@ -89621,6 +89632,7 @@ fn scalar_value(v: &ScalarVal, db: Option<&Database>) -> Result<Option<i64>, Sca
                 &a.filter,
                 &a.index,
                 &limbo,
+                false,
             );
             if limbo.get() != 0 {
                 return Err(ScalarErr::Limbo(limbo.get()));
@@ -89685,6 +89697,10 @@ enum ScalarErr {
     Limbo(u64),
 }
 
+fn target_is_star(target: &AggTarget) -> bool {
+    matches!(target, AggTarget::Star)
+}
+
 /// Compute a scalar aggregate over the matching rows. COUNT works on any
 /// column (and `*`); MIN/MAX/SUM require an integer column. Returns
 /// Some(None) for a NULL result (MIN/MAX/SUM over no rows), or None if the
@@ -89702,6 +89718,7 @@ fn aggregate(
     filter: &Option<Predicate>,
     index: &Option<IndexAccess>,
     limbo: &std::cell::Cell<u64>,
+    probe: bool,
 ) -> Option<Option<i64>> {
     // an eval error in the filter DECLINES the prepare-time fast path
     // (poisons the flag); the caller then routes through the group
@@ -89726,6 +89743,12 @@ fn aggregate(
         None => None,
     };
     let filter = &bound;
+    // Asked at prepare whether the shape is one it does: no row is read for
+    // that where none can raise (every such query read its table twice)
+    let settled = probe && filter.as_ref().is_none_or(Predicate::never_raises);
+    // (a value stored before its column had another type may not fit it now)
+    let one_type = || formats.iter().all(|(_, f)| f.iter().zip(descs).all(|(a, b)| (a.dtype, a.scale, a.length, a.sub_type) == (b.dtype, b.scale, b.length, b.sub_type)));
+    let settled = settled && (filter.is_none() && target_is_star(target) || one_type());
     let matches = |vals: &[Value]| match filter.as_ref().map_or(Ok(true), |p| p.matches(vals)) {
         Ok(b) => b,
         Err(_) => {
@@ -89753,6 +89776,9 @@ fn aggregate(
         // and the scan counts what [mon_rows] produced.
         if mon_computed_relation(db, rel) {
             return None;
+        }
+        if settled {
+            return Some(None);
         }
         let n = match filter {
             None => match count_visible_records(db, rel) {
@@ -89795,6 +89821,9 @@ fn aggregate(
 
     // COUNT(col) counts non-null values; MIN/MAX/SUM need an integer column
     if matches!(func, AggFn::Count) {
+        if settled {
+            return Some(None);
+        }
         let mut n = 0i64;
         let hit = for_each_candidate(db, rel, formats, index, usize::MAX, |v| {
             // an out-of-range old row presents its value even to COUNT(col)
@@ -89843,6 +89872,9 @@ fn aggregate(
     // SUM. MIN/MAX over the same column do not widen and stay here.
     if matches!(func, AggFn::Sum) && descs.get(fid)?.dtype == dtype::INT64 {
         return None;
+    }
+    if settled {
+        return Some(None);
     }
     if filter.is_none() && matches!(func, AggFn::Min | AggFn::Max) {
         if let Some(found) = extreme_by_index(db, rel, formats, descs, fid, func == AggFn::Max) {

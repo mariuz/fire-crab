@@ -204,6 +204,22 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-29 — procedures that call procedures, handlers of one error, aggregates read once (`exe`, `wire`)
+
+- **`EXECUTE PROCEDURE` in a body runs on the compiled route**, recursion, packages and a nested routine's calls
+  included. The server adds the procedures a request calls to it as routines of its own; an error names the whole
+  `At procedure` stack. 100,000 calls 1.49 s, now 0.21 to 0.23 s, the engine 0.13 to 0.23 s. A packaged procedure called
+  from a body, and a call from a nested routine, were refused.
+- **`WHEN GDSCODE`, `SQLCODE` and `SQLSTATE`** and the variables of those names, on the compiled route. The keys in use of an index stay counted
+  through an undo: 2,000 duplicate keys caught in a loop 0.87 s, now 0.29 s.
+- **A lone aggregate read its table twice**: at prepare, to learn whether its shape is one the server does, and at
+  fetch. Where no row can raise, prepare reads nothing.
+- `MIN` and `MAX` of indexed columns asked for together read one row each.
+- A date, a time or a timestamp assigned to a text, a date to a timestamp and back, and any of them or a BOOLEAN in
+  `||`, in a compiled body.
+- `WHEN ANY` around a `SELECT INTO` of several rows did not catch it on the compiled route.
+- Gates: `callproc`, `whencode`.
+
 ## v0.5.85 — 2026-12-29
 
 gbak -b works over the network, and its file is the engine's byte for byte. A
