@@ -89749,6 +89749,10 @@ fn aggregate(
     // (a value stored before its column had another type may not fit it now)
     let one_type = || formats.iter().all(|(_, f)| f.iter().zip(descs).all(|(a, b)| (a.dtype, a.scale, a.length, a.sub_type) == (b.dtype, b.scale, b.length, b.sub_type)));
     let settled = settled && (filter.is_none() && target_is_star(target) || one_type());
+    if settled {
+        // (what reading it does for a CONSISTENCY transaction)
+        db.reserve_relation_read(rel);
+    }
     let matches = |vals: &[Value]| match filter.as_ref().map_or(Ok(true), |p| p.matches(vals)) {
         Ok(b) => b,
         Err(_) => {
