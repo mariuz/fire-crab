@@ -44534,6 +44534,8 @@ fn take_pending_cancel() -> bool {
 const FB_CANCEL_DISABLE: i32 = 1;
 const FB_CANCEL_ENABLE: i32 = 2;
 const FB_CANCEL_RAISE: i32 = 3;
+/// how much of what waits on the wire is looked at for a cancel
+const CANCEL_READS: usize = 4096;
 /// how often a running statement looks at its socket and its memory
 const INTERRUPT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -44605,7 +44607,10 @@ fn told_to_go() -> Option<i32> {
     })
 }
 
-/// Is an op_cancel that raises the next thing on the wire?
+/// Is an op_cancel that raises on the wire, with nothing before it but the
+/// fetch of the statement that runs? (A client sends its execute and the
+/// first fetch together, so the cancel of a statement that has its answer
+/// when it is executed - a count - comes behind that.)
 fn cancel_waits(w: &mut CancelWatch) -> bool {
     use std::io::Read;
     // (under wire compression the bytes are deflated and a copy of the
@@ -44618,7 +44623,7 @@ fn cancel_waits(w: &mut CancelWatch) -> bool {
         let (buf, at) = &mut *r;
         // what a client may send unasked is a cancel, so a statement that
         // runs for hours reads ahead a few packets and not a flood
-        if buf.len() - *at < 64 && w.sock.set_nonblocking(true).is_ok() {
+        if buf.len() - *at < CANCEL_READS && w.sock.set_nonblocking(true).is_ok() {
             let mut more = [0u8; 256];
             let got = w.sock.read(&mut more);
             let _ = w.sock.set_nonblocking(false);
@@ -44626,7 +44631,7 @@ fn cancel_waits(w: &mut CancelWatch) -> bool {
                 buf.extend_from_slice(&more[..g]);
             }
         }
-        buf[*at..].iter().take(64).copied().collect()
+        buf[*at..].iter().take(CANCEL_READS).copied().collect()
     });
     if raw.len() < 8 {
         return false;
@@ -44640,16 +44645,25 @@ fn cancel_waits(w: &mut CancelWatch) -> bool {
         None => raw,
     };
     let mut disabled = CANCEL_DISABLED.with(|d| d.get());
-    for p in plain.chunks_exact(8) {
-        let int = |b: &[u8]| i32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-        if int(&p[..4]) != OP_CANCEL {
-            return false;
-        }
-        match int(&p[4..]) {
-            FB_CANCEL_DISABLE => disabled = true,
-            FB_CANCEL_ENABLE => disabled = false,
-            FB_CANCEL_RAISE if !disabled => return true,
-            _ => {}
+    let int = |at: usize| plain.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let mut at = 0;
+    while let (Some(op), Some(arg)) = (int(at), int(at + 4)) {
+        match (op, arg) {
+            (OP_CANCEL, FB_CANCEL_RAISE) if !disabled => return true,
+            (OP_CANCEL, kind) => {
+                match kind {
+                    FB_CANCEL_DISABLE => disabled = true,
+                    FB_CANCEL_ENABLE => disabled = false,
+                    _ => {}
+                }
+                at += 8;
+            }
+            // the statement, its BLR, a message's number, how many rows
+            (OP_FETCH, _) => {
+                let Some(blr) = int(at + 8).and_then(|n| usize::try_from(n).ok()) else { return false };
+                at += 12 + blr.next_multiple_of(4) + 8;
+            }
+            _ => return false,
         }
     }
     false

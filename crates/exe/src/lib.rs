@@ -35,6 +35,7 @@ use fire_crab_ods::sortrec::{self, SlotDesc, TieField};
 /// (one writes the bytes, one runs them) and must not be able to
 /// drift in lockstep by sharing a constant.
 pub mod cvt_datetime;
+mod joins;
 mod views;
 pub use views::{expand_views, number_texts, reads_one_of, view_names, ViewsRead};
 
@@ -10287,9 +10288,24 @@ impl<'a> Exec<'a> {
             let mut pages = 0..4usize;
             while kept.len() < asked {
                 self.part = Some(DrivenPart { context: *context, pages: pages.clone(), more: false, scanned: false });
-                let bindings = self.open_filtered(rse, None);
-                let part = self.part.take();
-                kept.extend(self.filter_rows(rse, bindings?, asked - kept.len())?);
+                let mut part = None;
+                let walk = self.join_walk(rse);
+                if !matches!(walk, Ok(None)) {
+                    part = self.part.take();
+                }
+                match walk? {
+                    Some(mut w) => {
+                        while kept.len() < asked && w.next(self)? {
+                            kept.push(w.placed(self));
+                        }
+                        w.leave(self);
+                    }
+                    None => {
+                        let bindings = self.open_filtered(rse, None);
+                        part = self.part.take();
+                        kept.extend(self.filter_rows(rse, bindings?, asked - kept.len())?);
+                    }
+                }
                 match part {
                     Some(p) if p.more && kept.len() < asked => {
                         // (another side has no index to be read by: each
@@ -15133,6 +15149,12 @@ impl<'a> Exec<'a> {
         let tips = TipChain::read(self.file, self.page_size).ok_or("cannot read transaction inventory")?;
         let mut n: i64 = 0;
         visible_rows_now_each(self.file, self.page_size, rel, 0..usize::MAX, &tips, &mut |_| n += 1);
+        Ok(Some(Self::counted(agg, n)))
+    }
+
+    /// The one row of an aggregate that only counts rows.
+    #[allow(clippy::type_complexity)]
+    fn counted(agg: &Aggregate, n: i64) -> (Vec<Vec<Value>>, Option<Vec<SlotDesc>>) {
         let width = agg.map.iter().map(|(s, _)| *s as usize + 1).max().unwrap_or(0);
         let mut row = vec![Value::Null; width];
         let mut descs = vec![SlotDesc { dtype: fire_crab_ods::format::dtype::LONG, len: 4, charset: 0, coll: 0 }; width];
@@ -15142,7 +15164,7 @@ impl<'a> Exec<'a> {
         }
         // (the general path stamps no descriptors when the source had no
         // row - the same here)
-        Ok(Some((vec![row], if n == 0 { None } else { Some(descs) })))
+        (vec![row], if n == 0 { None } else { Some(descs) })
     }
 
     /// COUNT, SUM, AVG, MIN and MAX of whole-number columns over one
@@ -15419,13 +15441,26 @@ impl<'a> Exec<'a> {
         if let Some(out) = self.count_star_only(agg)? {
             return Ok(out);
         }
+        let mut walk = None;
         let source_bindings = match self.open_extreme(agg)? {
             Some(rows) => rows,
             None => {
                 if let Some(out) = self.plain_totals(agg)? {
                     return Ok(out);
                 }
-                self.open_rse(&agg.source)?
+                walk = self.join_walk(&agg.source)?;
+                match &mut walk {
+                    Some(w) if agg.group_by.is_empty() && agg.map.iter().all(|(_, m)| matches!(m, MapItem::Agg(blr::AGG_COUNT, None))) => {
+                        let n = w.count(self)?;
+                        return Ok(Self::counted(agg, n));
+                    }
+                    // (the first row, for the types; it stays placed)
+                    Some(w) => match w.next(self)? {
+                        true => vec![w.placed(self)],
+                        false => Vec::new(),
+                    },
+                    None => self.open_rse(&agg.source)?,
+                }
             }
         };
         // the output descriptors stamp the aggregate's frames for
@@ -15600,9 +15635,25 @@ impl<'a> Exec<'a> {
             Some(first) => self.with_binding(&first, |ex| Ok(agg.group_by.iter().map(|k| ex.is_octets(k)).collect()))?,
             None => Vec::new(),
         };
-        for binding in source_bindings {
-            let depth = self.frames.len();
-            self.frames.extend(binding);
+        let mut rows = source_bindings.into_iter();
+        let mut first = true;
+        loop {
+            let depth = match &mut walk {
+                Some(w) => {
+                    let placed = if first { rows.next().is_some() } else { w.next(self)? };
+                    if !placed {
+                        break;
+                    }
+                    self.frames.len()
+                }
+                None => {
+                    let Some(binding) = rows.next() else { break };
+                    let depth = self.frames.len();
+                    self.frames.extend(binding);
+                    depth
+                }
+            };
+            first = false;
             let mut keys = Vec::new();
             for k in &agg.group_by {
                 keys.push(self.eval(k)?);
@@ -15654,6 +15705,7 @@ impl<'a> Exec<'a> {
                 }
             }
             let found = match (&by_hash, &hashed) {
+                _ if agg.group_by.is_empty() => (!groups.is_empty()).then_some(0),
                 (Some(ix), Some(h)) => ix.get(h).copied(),
                 _ => groups.iter().position(|g| {
                     g.keys.len() == keys.len()
@@ -17853,8 +17905,13 @@ impl KeyRows {
         self.ends.keys()
     }
 
+    /// the first row of a key
+    fn first(&self, key: &HKey) -> u32 {
+        self.ends.get(key).map_or(Self::END, |e| e.0)
+    }
+
     fn rows(&self, key: &HKey) -> KeyRowsOf<'_> {
-        KeyRowsOf { next: &self.next, at: self.ends.get(key).map_or(Self::END, |e| e.0) }
+        KeyRowsOf { next: &self.next, at: self.first(key) }
     }
 }
 

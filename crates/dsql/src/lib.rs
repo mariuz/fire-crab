@@ -11014,6 +11014,24 @@ fn rebuild_agg_item(map: &mut Vec<MapEntry>, v: &Val, gfields: &[Val], fid_ctx: 
             }
             Some(Val::Fid(fid_ctx, slot_of(map, MapEntry::Key(v.clone()))))
         }
+        // a scalar subquery beside the aggregates reads the keys as one in
+        // HAVING does; a key that it alone reads joins the map after those
+        // before it (measured)
+        Val::ScalarSub(sub) => {
+            if let Some(mapped) = map_plain_subq(map, sub, fid_ctx) {
+                return Some(Val::ScalarSub(Box::new(mapped)));
+            }
+            // (two such keys: their order is not measured)
+            let new = gfields.iter().map(|k| MapEntry::Key(k.clone())).filter(|e| !map.contains(e)).collect::<Vec<_>>();
+            new.into_iter().find_map(|e| {
+                map.push(e);
+                let mapped = map_plain_subq(map, sub, fid_ctx);
+                if mapped.is_none() {
+                    map.pop();
+                }
+                mapped.map(|m| Val::ScalarSub(Box::new(m)))
+            })
+        }
         v if is_leaf_val(v) => Some(v.clone()),
         _ => map_children(v, &mut |c| rebuild_agg_item(map, c, gfields, fid_ctx, parse_map)),
     }
@@ -15776,6 +15794,42 @@ impl<'a> P<'a> {
             self.agg_fid_ctx = self.streams.len() as u8 + self.base;
             self.agg_map = Vec::new();
         }
+        // SUBQUERIES IN AN AGGREGATE'S LIST (`SUM(N) - (SELECT ..)`): the
+        // aggregate's own place is taken before theirs, as HAVING's
+        // subqueries find it; the engine's order is laid at the end
+        let subs_in_list = {
+            let list = &self.t[list_start.min(list_end)..list_end];
+            let sub = list.windows(2).any(|w| matches!(w, [Tok::LParen, Tok::Ident(s)] if s == "SELECT"));
+            let window = || (list_start..list_end).any(|k| self.window_call_end(k).is_some());
+            let mut depth = Vec::new();
+            let mut aggregates = grouped_ahead || agg_expr_ahead;
+            for w in list.windows(2) {
+                match w {
+                    [Tok::LParen, next] => depth.push(matches!(next, Tok::Ident(s) if s == "SELECT")),
+                    [Tok::RParen, _] => {
+                        depth.pop();
+                    }
+                    [Tok::Ident(f), Tok::LParen] if matches!(f.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") => {
+                        aggregates |= !depth.contains(&true);
+                    }
+                    _ => {}
+                }
+            }
+            sub && aggregates && !window()
+        };
+        if subs_in_list {
+            self.agg_fid_ctx = self.streams.len() as u8 + self.base;
+            self.streams.push(Stream {
+                name: String::new(),
+                alias: None,
+                derived: None,
+                sub: self.in_sub,
+                cur: None,
+                proc_args: None,
+                series: None,
+                using: Vec::new(), inner: false,
+            });
+        }
         let mut items: Vec<Item> = Vec::new();
         let mut aliases: Vec<String> = Vec::new();
         self.win_found.clear();
@@ -16186,6 +16240,9 @@ impl<'a> P<'a> {
         // call - a CASE's condition included, which then refuses in the
         // rebuild rather than compile a map slot with no aggregate node)
         let _ = agg_ctx_ahead;
+        if subs_in_list && union_ctx.is_some() {
+            return None;
+        }
         let has_aggs = items.iter().any(|it| matches!(it, Item::Agg(..))) || agg_expr_ahead;
         let mut boolean = if self.kw("WHERE") {
             Some(self.bool_or()?)
@@ -16503,17 +16560,19 @@ impl<'a> P<'a> {
             // stream AND any join streams (probed: a joined COUNT
             // put the aggregate at 2 over streams 0 and 1); claim
             // its slot so later statements keep counting correctly
-            self.agg_fid_ctx = self.streams.len() as u8 + self.base;
-            self.streams.push(Stream {
-                name: String::new(),
-                alias: None,
-                derived: None,
-                sub: self.in_sub,
-                cur: None,
-                proc_args: None,
-                series: None,
-                using: Vec::new(), inner: false,
-            });
+            if !subs_in_list {
+                self.agg_fid_ctx = self.streams.len() as u8 + self.base;
+                self.streams.push(Stream {
+                    name: String::new(),
+                    alias: None,
+                    derived: None,
+                    sub: self.in_sub,
+                    cur: None,
+                    proc_args: None,
+                    series: None,
+                    using: Vec::new(), inner: false,
+                });
+            }
             // the map takes each select item's contribution in
             // SELECT-LIST order: a column or expression contributes
             // the BARE FIELDS it references (which must appear in
@@ -16558,7 +16617,7 @@ impl<'a> P<'a> {
             let parse_map = std::mem::take(&mut self.agg_map);
             for it in &items {
                 match it {
-                    Item::Col(v) | Item::Expr(v) if agg_expr_ahead => {
+                    Item::Col(v) | Item::Expr(v) if agg_expr_ahead || subs_in_list => {
                         vals.push(rebuild_agg_item(&mut map, v, &gfields, fid_ctx, &parse_map)?);
                     }
                     Item::Col(v) | Item::Expr(v) => {
@@ -17226,8 +17285,8 @@ impl<'a> P<'a> {
         // the engine's plain-path subquery allocation (slice 54): a
         // plain select holds its mains fixed and orders subqueries
         // WHERE, ITEMS, ORDER; an aggregate keeps the main stream
-        // first, orders them WHERE, ORDER, GROUP, HAVING, and numbers
-        // the aggregate node last; a union
+        // first, orders them WHERE, ITEMS, ORDER, GROUP, HAVING, and
+        // numbers the aggregate node last; a union
         // holds every branch stream fixed and orders each branch's
         // WHERE subqueries right-first, branches forward. Clauses the
         // probes never reached refuse with company (joins, windows,
@@ -17379,6 +17438,11 @@ impl<'a> P<'a> {
                 c.val(v);
             }
             let item_subs = std::mem::take(&mut c.out);
+            // (a sort by such an item compiles its subquery a second time,
+            // with streams of its own: not made here)
+            if aggregate && !item_subs.is_empty() && sort.iter().any(|(_, k)| col_vals.iter().any(|v| val_has_subq(v) && v == k)) {
+                return None;
+            }
             for (_, k) in &sort {
                 c.val(k);
             }
@@ -17395,7 +17459,7 @@ impl<'a> P<'a> {
                 return None;
             }
             let groups: Vec<Vec<&SubQ>> = if aggregate {
-                vec![where_subs, order_subs, group_subs, having_subs]
+                vec![where_subs, item_subs, order_subs, group_subs, having_subs]
             } else {
                 vec![where_subs, item_subs, order_subs]
             };

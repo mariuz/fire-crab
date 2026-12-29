@@ -80,8 +80,9 @@ FOUR='RDB$TYPES A, RDB$TYPES B, RDB$TYPES C, RDB$TYPES D'
 NOMEM='Statement failed, SQLSTATE = HY001|unable to allocate memory from operating system'
 verdict 'a sort of 298^4 rows raises, and the session goes on' \
     "$(printf 'SET HEADING OFF;\nSELECT A.RDB$TYPE FROM %s ORDER BY B.RDB$TYPE;\nSELECT 8 FROM RDB$DATABASE;\n' "$FOUR" | run "127.0.0.1/$PORT:$FC")" "$NOMEM|8"
+# (what it collects are values, each its own)
 verdict 'a fold that collects raises' \
-    "$(printf 'SET HEADING OFF;\nSELECT SUM(I) FROM (SELECT 1 I FROM %s);\nSELECT 9 FROM RDB$DATABASE;\n' "$FOUR" | run "127.0.0.1/$PORT:$FC")" "$NOMEM|9"
+    "$(printf 'SET HEADING OFF;\nSELECT COUNT(DISTINCT A.RDB$TYPE || B.RDB$TYPE_NAME || C.RDB$TYPE_NAME || D.RDB$TYPE_NAME) FROM %s;\nSELECT 9 FROM RDB$DATABASE;\n' "$FOUR" | run "127.0.0.1/$PORT:$FC")" "$NOMEM|9"
 verdict 'a statement that needs little is served after them' \
     "$(printf 'SET HEADING OFF;\nSELECT COUNT(*) FROM RDB$TYPES A, RDB$TYPES B WHERE A.RDB$TYPE = B.RDB$TYPE;\n' | run "127.0.0.1/$PORT:$FC")" \
     "$(printf 'SET HEADING OFF;\nSELECT COUNT(*) FROM RDB$TYPES A, RDB$TYPES B WHERE A.RDB$TYPE = B.RDB$TYPE;\n' | run "127.0.0.1/$REAL:$ENG")"
