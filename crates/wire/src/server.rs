@@ -4110,6 +4110,12 @@ fn respond_ddl_meta<K: PacketSink>(
 /// table, raised at prepare exactly as the engine raises it
 const GDS_PRIMARY_KEY_REQUIRED: i32 = 336003098;
 
+/// The install root, with its closing slash: `FIREBIRD`, else /opt/firebird.
+fn install_root() -> String {
+    let root = std::env::var("FIREBIRD").unwrap_or_else(|_| "/opt/firebird".into());
+    format!("{}/", root.trim_end_matches('/'))
+}
+
 /// THE SERVER'S firebird.conf, as the engine reads it at start-up
 /// (common/config/config_file.cpp): each `Name = value` line, a `#`
 /// starting a comment, read ONCE per process from the install root
@@ -8210,10 +8216,10 @@ fn server_info() -> fire_crab_svc::ServerInfo {
         // look like a Firebird version banner
         server_version: "LI-V6.0.0.2182 Firebird 6.0 fire-crab".to_string(),
         implementation: "Firebird/Linux/ARM64".to_string(),
-        security_db: "/opt/firebird/security6.fdb".to_string(),
-        root: "/opt/firebird/".to_string(),
+        security_db: format!("{}security6.fdb", install_root()),
+        root: install_root(),
         lock_dir: "/tmp/firebird/".to_string(),
-        msg_dir: "/opt/firebird/".to_string(),
+        msg_dir: install_root(),
         service_version: 2,
         capabilities: 0,
         // fire-crab's service manager enumerates no attachments: it holds
@@ -11459,7 +11465,11 @@ fn mon_rows(
             fire_crab_ods::config::CONFIG
                 .iter()
                 .map(|c| {
-                    let text = |v: Option<&str>| v.map_or(Value::Null, |t| Value::Text(t.to_string()));
+                    // (the rows are of an install in /opt/firebird)
+                    let text = |v: Option<&str>| v.map_or(Value::Null, |t| Value::Text(match t.strip_prefix("/opt/firebird/") {
+                        Some(file) => format!("{}{file}", install_root()),
+                        None => t.to_string(),
+                    }));
                     let mine = set.iter().find(|(k, _)| k.eq_ignore_ascii_case(c.name)).map(|(_, v)| config_value_as_engine(c.default, v));
                     let mut row = vec![Value::Null; width];
                     if let Some(f) = at("RDB$CONFIG_ID") { row[f] = Value::Int(c.id as i64); }

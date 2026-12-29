@@ -215,6 +215,8 @@ what is written under it, which was a wrong answer. `FETCH ABSOLUTE NULL` finds 
 `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` of whole-number columns over one table are added up record by record, with no
 row made of any of them: `SUM` over 200,000 rows from 130 ms to 31.
 
+`RDB$CONFIG` and the service manager report the folder that `FIREBIRD` names, not always `/opt/firebird`.
+
 Gates: `qa/serve-real-cursorforms.sh`, `qa/serve-real-totals.sh`.
 
 ## v0.5.86 — 2026-12-29
