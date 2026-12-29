@@ -334,6 +334,9 @@ pub enum Expr {
     RowCount,
     /// a clock keyword: its verb and precision ([clock_value])
     Clock(u8, u8),
+    /// blr_internal_info 3, 4, 7: GDSCODE, SQLCODE, SQLSTATE of the error
+    /// the handler around it is dealing with
+    ErrInfo(u8),
     /// blr_internal_info 6 in a trigger: what fired it - 1 INSERT,
     /// 2 UPDATE, 3 DELETE (INSERTING / UPDATING / DELETING compare it)
     TriggerAction,
@@ -816,15 +819,42 @@ pub enum Condition {
     Any,
     /// blr_exception2 - WHEN EXCEPTION <name>, of the body's own schema
     Exception(String),
+    /// blr_gds_code: the first code of the error, by its symbol
+    Gds(String),
+    /// blr_sql_code
+    Sql(i16),
+    /// blr_sql_state
+    State(String),
+}
+
+/// What an error is to a client: the symbol of its first code, that code,
+/// its SQLCODE, and the SQLSTATE of all of it.
+pub type Identity = (&'static str, i32, i32, &'static str);
+
+thread_local! {
+    static IDENTITY: std::cell::Cell<Option<fn(&str) -> Option<Identity>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The caller's reading of this executor's errors, which a handler of a
+/// code asks; none for an error it does not know.
+pub fn set_error_identity(f: fn(&str) -> Option<Identity>) {
+    IDENTITY.with(|i| i.set(Some(f)));
+}
+
+fn identity_of(e: &str) -> Result<Identity, String> {
+    IDENTITY.with(|i| i.get()).and_then(|f| f(e)).ok_or_else(|| "a handler of a code, for an error whose codes are not known here - unconverted".into())
 }
 
 impl Condition {
     /// BlockNode::testAndFixupError
-    fn holds(&self, e: &str) -> bool {
-        match self {
+    fn holds(&self, e: &str) -> Result<bool, String> {
+        Ok(match self {
             Condition::Any => true,
             Condition::Exception(name) => user_exception(e).is_some_and(|(n, _)| n == name),
-        }
+            Condition::Gds(symbol) => identity_of(e)?.0.eq_ignore_ascii_case(symbol),
+            Condition::Sql(code) => identity_of(e)?.2 == i32::from(*code),
+            Condition::State(state) => identity_of(e)?.3 == state,
+        })
     }
 }
 
@@ -951,7 +981,7 @@ fn names_a_record(e: &str) -> bool {
 }
 
 pub fn is_runtime_error(e: &str) -> bool {
-    matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range" | SERIES_STEP_ZERO)
+    matches!(e, "integer divide by zero" | "integer overflow" | "numeric value is out of range" | "multiple rows in singleton select" | SERIES_STEP_ZERO)
         || e.starts_with("conversion error from string ")
         || e.starts_with("MOD by zero")
         // a write's (execute_writing; no reading request raises them)
@@ -1413,6 +1443,11 @@ impl<'a> P<'a> {
             verb @ (blr::CURRENT_TIMESTAMP2 | blr::CURRENT_TIME2 | blr::LOCAL_TIMESTAMP | blr::LOCAL_TIME) => match self.u8()? {
                 p @ 0..=3 => Ok(Expr::Clock(verb, p)),
                 p => Err(format!("time precision {} unconverted", p)),
+            },
+            // INFO_TYPE_GDSCODE, _SQLCODE, _SQLSTATE: a literal, as every kind is
+            blr::INTERNAL_INFO if matches!(self.b.get(self.i + 3), Some(3 | 4 | 7)) => match self.expr()? {
+                Expr::Literal(Value::Int(kind @ (3 | 4 | 7))) => Ok(Expr::ErrInfo(kind as u8)),
+                _ => Err("blr_internal_info of no literal unconverted".into()),
             },
             blr::INTERNAL_INFO if self.allow_writes => match self.expr()? {
                 // InternalInfoNode: INFO_TYPE_ROWS_AFFECTED = 5
@@ -2501,6 +2536,9 @@ impl<'a> P<'a> {
                                 }
                                 conditions.push(Condition::Exception(self.counted_name()?));
                             }
+                            blr::GDS_CODE => conditions.push(Condition::Gds(self.counted_name()?)),
+                            1 => conditions.push(Condition::Sql(self.u16()? as i16)),
+                            8 => conditions.push(Condition::State(self.counted_name()?)),
                             other => return Err(format!("error handler condition {} unconverted", other)),
                         }
                     }
@@ -5530,7 +5568,7 @@ impl FieldWalker {
                 self.expr(b);
             }
             Expr::BoolAsValue(b) => self.boolean(b),
-            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => {}
+            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => {}
         }
     }
     fn boolean(&mut self, b: &Bool) {
@@ -5875,6 +5913,8 @@ fn expr_desc(
             };
             Some(SlotDesc { dtype, len, charset: 0, coll: 0 })
         }
+        Expr::ErrInfo(7) => None,
+        Expr::ErrInfo(_) => Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 }),
         Expr::RowCount | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
     }
 }
@@ -7760,6 +7800,21 @@ struct Writable {
     index_names: Vec<(u8, String, Option<String>)>,
 }
 
+/// A record's key in the count of the keys in use: `old` gone, `new` there.
+fn recount(set: &mut std::collections::HashMap<Vec<u8>, u32>, old: Option<Vec<u8>>, new: Option<Vec<u8>>) {
+    if let Some(k) = old {
+        match set.get_mut(&k) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => {
+                set.remove(&k);
+            }
+        }
+    }
+    if let Some(k) = new {
+        *set.entry(k).or_default() += 1;
+    }
+}
+
 impl Writable {
     /// `print_key` (btr.cpp): `("COL" = value, ...)` - `DescPrinter`'s
     /// text of each segment. A number and a string are printed; another
@@ -8803,6 +8858,7 @@ impl<'a> Exec<'a> {
             std::mem::replace(&mut self.for_depth, 0),
             (self.leaving.take(), self.continuing.take()),
             std::mem::replace(&mut self.halt_at_stall, !function),
+            self.caught.take(),
         );
         let reads = (
             std::mem::replace(&mut self.needs, needs),
@@ -8831,6 +8887,7 @@ impl<'a> Exec<'a> {
         self.for_depth = saved.7;
         (self.leaving, self.continuing) = saved.8;
         self.halt_at_stall = saved.9;
+        self.caught = saved.10;
         self.cursor_relations.truncate(cursors);
         self.forget_reads();
         if let Err(e) = ran {
@@ -9291,9 +9348,17 @@ impl<'a> Exec<'a> {
                 let mut result = self.stmt(action);
                 if let Err(e) = result {
                     self.for_depth = depth_before;
-                    let caught = is_runtime_error(&e)
-                        .then(|| handlers.iter().position(|(c, _)| c.iter().any(|c| c.holds(&e))))
-                        .flatten();
+                    let mut caught = None;
+                    if is_runtime_error(&e) {
+                        'found: for (at, (conditions, _)) in handlers.iter().enumerate() {
+                            for c in conditions {
+                                if c.holds(&e)? {
+                                    caught = Some(at);
+                                    break 'found;
+                                }
+                            }
+                        }
+                    }
                     result = match caught {
                         Some(first) => {
                             // "undo all savepoints up to, but not
@@ -12804,7 +12869,29 @@ impl<'a> Exec<'a> {
                 None => todo.is_empty(),
             }
         };
+        let mut undone: std::collections::HashMap<u16, (String, std::collections::HashMap<u64, _>)> = Default::default();
+        for c in &self.changes[kept.min(self.changes.len())..] {
+            let Some(rel) = resolve_relation(self.file, self.page_size, &c.relation) else { continue };
+            let (_, records) = undone.entry(rel).or_insert_with(|| (c.relation.clone(), Default::default()));
+            // (without a number: nothing tells its row, the index is read again)
+            let recno = c.recno.or(c.placed).unwrap_or(u64::MAX);
+            records.entry(recno).or_insert_with(|| match held.get(&(rel, recno)) {
+                Some(Some(row)) => Some(row.clone()),
+                _ if c.recno.is_none() => Some(None),
+                _ => None,
+            });
+        }
+        // (a record written before the mark, and again since)
+        for (&(rel, recno), before) in &held {
+            match undone.get_mut(&rel) {
+                Some((_, records)) => {
+                    records.entry(recno).or_insert_with(|| (*before).clone());
+                }
+                None => self.keys.retain(|k, _| k.0 != rel),
+            }
+        }
         drop(held);
+        self.keys_undone(undone);
         for j in self.journal.drain(mark.1.min(self.journal.len())..).rev() {
             match j {
                 Journal::Overlay(rel, recno, before) => {
@@ -12841,8 +12928,6 @@ impl<'a> Exec<'a> {
             .filter_map(|c| resolve_relation(self.file, self.page_size, &c.relation))
             .collect();
         self.write_seq += 1;
-        // the keys in use are read again from what is left
-        self.keys.clear();
         self.written_keys.clear();
         if !followed {
             self.placement_lost = true;
@@ -12871,11 +12956,16 @@ impl<'a> Exec<'a> {
         before: Option<&[Value]>,
         after: Option<&[Value]>,
     ) -> Result<(), String> {
-        let done = self.constraints_of(rel, relation, w, before, after);
+        let mut counted = Vec::new();
+        let done = self.constraints_of(rel, relation, w, before, after, &mut counted);
         if done.is_err() {
             // the record is not written: what was counted for it on the
-            // way is counted again from the relation
-            self.keys.clear();
+            // way is taken back
+            for (ix, old, new) in counted.into_iter().rev() {
+                if let Some(set) = self.keys.get_mut(&(rel, ix)) {
+                    recount(set, new, old);
+                }
+            }
         }
         done
     }
@@ -12887,6 +12977,7 @@ impl<'a> Exec<'a> {
         w: &Writable,
         before: Option<&[Value]>,
         after: Option<&[Value]>,
+        counted: &mut Vec<(u8, Option<Vec<u8>>, Option<Vec<u8>>)>,
     ) -> Result<(), String> {
         if let Some(row) = after {
             // (the first such column, as the engine's validation walks them)
@@ -12955,19 +13046,44 @@ impl<'a> Exec<'a> {
             }
             // (keys that are not held are read as they are when next asked for)
             let Some(set) = self.keys.get_mut(&(rel, ix.id)) else { continue };
-            if let Some(k) = old {
-                match set.get_mut(&k) {
-                    Some(n) if *n > 1 => *n -= 1,
+            recount(set, old.clone(), new.clone());
+            counted.push((ix.id, old, new));
+        }
+        Ok(())
+    }
+
+    /// The keys in use as an undo leaves them. `undone`: the relations and
+    /// their records it takes back, each as it was before - `None` where that
+    /// is the file's own, `Some(None)` for one that was not there. An index
+    /// whose keys cannot be told that way is read again when next asked for.
+    #[allow(clippy::type_complexity)]
+    fn keys_undone(&mut self, undone: std::collections::HashMap<u16, (String, std::collections::HashMap<u64, Option<Option<std::sync::Arc<Vec<Value>>>>>)>) {
+        if self.keys.is_empty() {
+            return;
+        }
+        for (rel, (relation, records)) in undone {
+            let w = self.writable.get(&relation).cloned();
+            let held: Vec<u8> = self.keys.keys().filter(|k| k.0 == rel).map(|k| k.1).collect();
+            for id in held {
+                let ix = w.as_ref().and_then(|w| w.unique.iter().chain(w.foreign.iter().map(|f| &f.ix)).find(|ix| ix.id == id));
+                let key = |row: &[Value]| ix.and_then(|ix| ix.key_nulls(row).ok()).map(|(k, nulls)| (!nulls).then_some(k));
+                let moves: Option<Vec<_>> = records
+                    .iter()
+                    .map(|(recno, before)| {
+                        let now = self.overlay.get(&rel)?.get(recno)?;
+                        let of = |row: &Option<std::sync::Arc<Vec<Value>>>| row.as_ref().map_or(Some(None), |r| key(r));
+                        Some((of(now)?, of(before.as_ref()?)?))
+                    })
+                    .collect();
+                match (moves, self.keys.get_mut(&(rel, id))) {
+                    (Some(moves), Some(set)) => moves.into_iter().for_each(|(now, before)| recount(set, now, before)),
                     _ => {
-                        set.remove(&k);
+                        self.keys.remove(&(rel, id));
+                        self.keys_asked.remove(&(rel, id));
                     }
                 }
             }
-            if let Some(k) = new {
-                *set.entry(k).or_default() += 1;
-            }
         }
-        Ok(())
     }
 
     /// `IDX_erase` / `IDX_modify_check_constraints`: a key that goes -
@@ -15178,6 +15294,17 @@ impl<'a> Exec<'a> {
                 self.eval(value)?
             }
             Expr::RowCount => Value::Int(self.affected.count()),
+            Expr::ErrInfo(kind) => {
+                let (_, gds, sql, state) = match &self.caught {
+                    Some((e, _)) => identity_of(e)?,
+                    None => ("", 0, 0, "00000"),
+                };
+                match kind {
+                    3 => Value::Int(gds.into()),
+                    4 => Value::Int(sql.into()),
+                    _ => Value::Text(state.into()),
+                }
+            }
             Expr::Clock(verb, prec) => clock_value(*verb, *prec)?,
             Expr::TriggerAction => Value::Int(self.trigger_action),
             Expr::ColumnDefault(relation, field) => {
@@ -17566,7 +17693,7 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         Expr::Via(_, _, els) => expr_has_double_literal(els),
         Expr::BoolAsValue(b) => bool_has_double_literal(b),
         Expr::Function(_, _, args) | Expr::SubFunction(_, args) | Expr::SysFn(_, args) => args.iter().any(expr_has_double_literal),
-        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => false,
+        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => false,
     }
 }
 

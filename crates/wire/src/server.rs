@@ -44380,6 +44380,7 @@ fn arm_interrupts(s: &TcpStream, dec: &Option<Rc4>, db: Option<&Database>) {
     });
     fire_crab_exe::set_interrupt_poll(Some(poll_interrupts));
     fire_crab_exe::set_request_instant(now_date_time);
+    fire_crab_exe::set_error_identity(exe_identity);
 }
 
 /// What [fire_crab_exe::timed_out] asks on every row and loop iteration:
@@ -150824,6 +150825,21 @@ fn exe_runtime_write(e: &str) -> Option<EvalErr> {
     }
     let column = e.strip_prefix("validation error for column ")?.strip_suffix(", value \"*** null ***\"")?;
     Some(EvalErr::NotValid { column: column.to_string(), value: "*** null ***".into() })
+}
+
+/// What a handler of a code asks of an error the executor raised: its codes
+/// as the client would get them ([eval_identity]).
+fn exe_identity(e: &str) -> Option<fire_crab_exe::Identity> {
+    let known = match fire_crab_exe::user_exception(e) {
+        Some((name, _)) => EvalErr::UserException { number: 0, name: name.to_string(), message: String::new() },
+        None => match e.strip_prefix(fire_crab_exe::UPDATE_CONFLICT) {
+            Some(n) => EvalErr::UpdateConflict(n.parse().ok()?),
+            None => exe_runtime_write(e)?,
+        },
+    };
+    let (codes, sqlcode, state) = eval_identity(&known);
+    let gds = *codes.first()?;
+    Some((crate::gdscodes::entry_by_code(gds)?.name, gds, sqlcode?, state))
 }
 
 /// What a procedure's request SENT, as the rows and the final output

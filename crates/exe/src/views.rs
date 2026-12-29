@@ -86,6 +86,7 @@ fn expr<W: Walk>(w: &mut W, e: &mut Expr) {
         | Expr::Literal(_)
         | Expr::Null
         | Expr::RowCount
+        | Expr::ErrInfo(_)
         | Expr::Clock(..)
         | Expr::TriggerAction => {}
     }
