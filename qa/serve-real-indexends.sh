@@ -94,7 +94,7 @@ echo "create database '127.0.0.1/$PORT:$DB' user '$U' password '$P'; create tabl
 took() { # <statement>: thirty times, in ms
     local a b sql=''
     for _ in $(seq 30); do sql+="$1"$'\n'; done
-    a=$(date +%s%N); "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" <<< "$sql" >/dev/null 2>&1; b=$(date +%s%N)
+    a=$(awk '{printf "%d", $1 * 1000000000}' /proc/uptime); "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" <<< "$sql" >/dev/null 2>&1; b=$(awk '{printf "%d", $1 * 1000000000}' /proc/uptime)
     echo $(((b - a) / 1000000))
 }
 whole=$(took 'select sum(k) from t;')
