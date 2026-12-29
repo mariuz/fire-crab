@@ -24,6 +24,8 @@ use fire_crab_ods::ddl::{Grantee, RefAction};
 
 #[path = "privs.rs"]
 mod privs;
+#[path = "rowdump.rs"]
+mod rowdump;
 use fire_crab_ods::format::{decode_record, dtype, Descriptor, Value};
 use fire_crab_ods::{
     relation_columns, relation_data_pages, relation_formats, resolve_relation, RelationColumn,
@@ -1879,6 +1881,8 @@ const GDS_WISH_LIST: i32 = 335544378;
 /// the database it was given (the real server answers exactly this for a
 /// file its own user cannot read).
 const GDS_IO_ERROR: i32 = 335544344;
+/// `isc_too_many_handles` - *too many open handles to database*
+const GDS_TOO_MANY_HANDLES: i32 = 335544761;
 /// `isc_io_open_err` - the second cluster of an `isc_io_error` whose
 /// failing syscall was `open`: "Error while trying to open file".
 const GDS_IO_OPEN_ERR: i32 = 335544734;
@@ -4620,6 +4624,24 @@ fn settle_exec(prev_op: i32) {
 
 fn exec_failed(h: i32) -> bool {
     LAZY_WIRE.with(|l| l.get()) && EXEC_FAILED.with(|f| f.borrow().contains(&h))
+}
+
+/// The highest number an object may have. A client keeps it in 16 bits and
+/// sends it as a SIGNED short (`xdr_short` over `OBJCT`, protocol.cpp): one
+/// past this comes back negative. (The engine gives 65,000 out.)
+const MAX_HANDLES: i32 = 32767;
+
+/// The next number nobody holds, going round from `first` once the numbers
+/// are used up. They only climbed: a connection could prepare 32,764
+/// statements in its life, or write 25,767 blobs, and no more.
+fn free_handle(last: &mut i32, first: i32, held: impl Fn(i32) -> bool) -> Option<i32> {
+    for _ in first..=MAX_HANDLES {
+        *last = if *last >= MAX_HANDLES || *last < first { first } else { *last + 1 };
+        if !held(*last) {
+            return Some(*last);
+        }
+    }
+    None
 }
 
 fn handed_out(h: i32) -> i32 {
@@ -162783,6 +162805,9 @@ fn after_auth(
     // handles open FOR WRITING: handle -> temp blob id (see Database::temp_blobs)
     let mut write_blobs: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
     let mut next_blob_handle: i32 = 7000;
+    // the statements and requests the client holds: their numbers are not
+    // given out again before it drops them
+    let mut live_handles: std::collections::HashSet<i32> = std::collections::HashSet::new();
     // the legacy BLR request (isql SHOW): the compiled request, the
     // queue of xdr-encoded output messages built at start, and the
     // read cursor the op_receive loop advances
@@ -163402,13 +163427,15 @@ fn after_auth(
                 // STEPPING OVER any number a live transaction holds:
                 // handles name one kind of object each, and this
                 // counter climbs with every statement of the session
-                loop {
-                    next_stmt_handle += 1;
-                    if !database.as_ref().is_some_and(|d| d.knows_tx(next_stmt_handle)) {
-                        break;
+                match free_handle(&mut next_stmt_handle, 3, |h| {
+                    live_handles.contains(&h) || database.as_ref().is_some_and(|d| d.knows_tx(h))
+                }) {
+                    Some(h) => {
+                        live_handles.insert(h);
+                        respond(&mut s, &mut enc, handed_out(h))?;
                     }
+                    None => respond_error(&mut s, &mut enc, GDS_TOO_MANY_HANDLES)?,
                 }
-                respond(&mut s, &mut enc, handed_out(next_stmt_handle))?;
             }
             x if x == OP_PREPARE_STATEMENT => {
                 // a prepare's own reads are not the statement's ([relstats::freeze])
@@ -166574,6 +166601,7 @@ fn after_auth(
                 // cursor and leaves the statement prepared for another
                 // execute, so its working set must survive.
                 if how == 2 {
+                    live_handles.remove(&h);
                     stmts.remove(&h);
                     prepared_plans.remove(&h);
                     stale_plans.remove(&h);
@@ -166982,7 +167010,12 @@ fn after_auth(
                         db.next_temp_blob += 1;
                         let temp = db.next_temp_blob;
                         db.temp_blobs.insert(temp, TempBlob { stream, ..TempBlob::default() });
-                        next_blob_handle += 1;
+                        let Some(_) = free_handle(&mut next_blob_handle, 7001, |h| {
+                            blobs.contains_key(&h) || write_blobs.contains_key(&h)
+                        }) else {
+                            respond_error(&mut s, &mut enc, GDS_TOO_MANY_HANDLES)?;
+                            continue;
+                        };
                         write_blobs.insert(next_blob_handle, temp);
                         // the handle in p_resp_object, the TEMP id (relation 0,
                         // bid::set_temporary) in p_resp_blob_id - the same 8
@@ -167172,7 +167205,12 @@ fn after_auth(
                 };
                 match content {
                     Some(rb) => {
-                        next_blob_handle += 1;
+                        let Some(_) = free_handle(&mut next_blob_handle, 7001, |h| {
+                            blobs.contains_key(&h) || write_blobs.contains_key(&h)
+                        }) else {
+                            respond_error(&mut s, &mut enc, GDS_TOO_MANY_HANDLES)?;
+                            continue;
+                        };
                         if std::env::var("FC_SRV_TRACE").is_ok() {
                             eprintln!(
                                 "[srv] open blob {}:{} -> handle {} ({} bytes, {} segments, stream={})",
@@ -167516,6 +167554,7 @@ fn after_auth(
                         .unwrap_or(0),
                     val_counts: database.as_ref().and_then(|d| d.val_counts),
                     read_only: database.as_ref().is_some_and(|d| d.is_read_only()),
+                    header: database.as_ref().map(|d| header_info(&d.bytes())).unwrap_or_default(),
                     att_charset: att_cs.id,
                     protocol: best,
                     crypted: enc.is_some(),
@@ -167762,6 +167801,10 @@ fn after_auth(
                 }
                 privs::act_as(user, &database);
                 match parse_blr_request(&blr) {
+                    Some(req) if req.dump.as_ref().is_some_and(|d| d.has_text()) && att_cs.id != 0 => {
+                        // the engine converts the texts to that set
+                        respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
+                    }
                     Some(req) if request_refusal(&req, &database).is_some() => {
                         if let Some(e) = request_refusal(&req, &database) {
                             respond_eval_error(&mut s, &mut enc, &e)?;
@@ -167770,12 +167813,13 @@ fn after_auth(
                     Some(req) => {
                         // one id space with statements and transactions
                         // (see the note on the retired BLR_REQ_HANDLE)
-                        let handle = loop {
-                            next_stmt_handle += 1;
-                            if !database.as_ref().is_some_and(|d| d.knows_tx(next_stmt_handle)) {
-                                break next_stmt_handle;
-                            }
+                        let Some(handle) = free_handle(&mut next_stmt_handle, 3, |h| {
+                            live_handles.contains(&h) || database.as_ref().is_some_and(|d| d.knows_tx(h))
+                        }) else {
+                            respond_error(&mut s, &mut enc, GDS_TOO_MANY_HANDLES)?;
+                            continue;
                         };
+                        live_handles.insert(handle);
                         let req = Rc::new(req);
                         blr_slots
                             .insert(handle, BlrSlot { req: req.clone(), m: BlrMachine::start(req) });
@@ -167898,6 +167942,24 @@ fn after_auth(
                             continue;
                         }
                         let (queue, cursor) = (&slot.m.out, &mut slot.m.cursor);
+                        if slot.req.dump.is_some() {
+                            // as many as the client asked for, in one write;
+                            // past the last one there is nothing to wait for
+                            if queue.len() == *cursor {
+                                respond_error(&mut s, &mut enc, GDS_REQ_SYNC)?;
+                                continue;
+                            }
+                            let end = queue.len().min(*cursor + want);
+                            let mut w = W::default();
+                            for (n, (no, msg)) in queue[*cursor..end].iter().enumerate() {
+                                w.int(OP_SEND).int(handle).int(0).int(tx).int(*no);
+                                w.int(i32::from(*cursor + n + 1 < end)); // more of the batch follow
+                                w.raw(msg);
+                            }
+                            *cursor = end;
+                            w.send(&mut s, &mut enc)?;
+                            continue;
+                        }
                         send_request_batch(
                             &mut s, &mut enc, handle, queue, cursor, msgno, batch, tx,
                         )?;
@@ -167955,6 +168017,7 @@ fn after_auth(
             x if x == OP_RELEASE => {
                 let handle = read_int(&mut s, &mut dec)?; // request handle
                 blr_slots.remove(&handle);
+                live_handles.remove(&handle);
                 respond(&mut s, &mut enc, 0)?;
             }
             // `op_disconnect` - the client's one-way goodbye. It is NOT
@@ -168756,6 +168819,9 @@ struct BlrReq {
     msgs: Vec<Vec<BField>>,
     vars: Vec<BField>,
     stmt: Rc<BStmt>,
+    /// the request a backup reads a table with, which runs on its own
+    /// ([rowdump])
+    dump: Option<Rc<rowdump::Dump>>,
 }
 
 /// A cursor over BLR bytes.
@@ -168934,6 +169000,12 @@ fn request_refusal(req: &BlrReq, database: &Option<Database>) -> Option<EvalErr>
         }
     }
     let db = database.as_ref()?;
+    if let Some(d) = &req.dump {
+        return match d.relation(db) {
+            Some(name) => privs::relation_refusal(db, &name, false),
+            None => Some(EvalErr::Unsupported),
+        };
+    }
     let mut used = Vec::new();
     walk(&req.stmt, &mut Vec::new(), &mut used);
     used.iter().find_map(|(n, write)| privs::relation_refusal(db, n, *write))
@@ -168942,6 +169014,12 @@ fn request_refusal(req: &BlrReq, database: &Option<Database>) -> Option<EvalErr>
 /// Parse a compiled BLR request, and refuse one this executor cannot
 /// RUN. None on either, and the caller then answers an SQL error.
 fn parse_blr_request(blr: &[u8]) -> Option<BlrReq> {
+    if let Some(d) = rowdump::parse(blr) {
+        // (a worker of a parallel backup receives its two bounds first)
+        let bounds = if d.part { vec![BField::Long; 2] } else { Vec::new() };
+        let stmt = if d.part { BStmt::Receive(0, Rc::new(BStmt::Nop)) } else { BStmt::Nop };
+        return Some(BlrReq { msgs: vec![bounds], vars: Vec::new(), stmt: Rc::new(stmt), dump: Some(Rc::new(d)) });
+    }
     let req = parse_blr_program(blr)?;
     if !blr_stmt_runnable(&req.stmt) {
         return None;
@@ -169018,7 +169096,7 @@ fn parse_blr_program(blr: &[u8]) -> Option<BlrReq> {
     if c.peek() != Some(BLR_EOC) {
         return None;
     }
-    Some(BlrReq { msgs, vars, stmt: Rc::new(stmt) })
+    Some(BlrReq { msgs, vars, stmt: Rc::new(stmt), dump: None })
 }
 
 fn parse_blr_field(c: &mut BlrCur) -> Option<BField> {
@@ -170624,6 +170702,8 @@ struct BlrMachine {
     /// the declared variables' current values, by number
     vars: Vec<Value>,
     done: bool,
+    /// where a table's backup is in it ([rowdump])
+    reader: Option<rowdump::Reader>,
 }
 
 impl BlrMachine {
@@ -170641,6 +170721,7 @@ impl BlrMachine {
             awaiting: Vec::new(),
             vars,
             done: false,
+            reader: None,
         }
     }
 
@@ -171052,6 +171133,28 @@ impl BlrMachine {
     /// the request parks or ends. This is `EXE_receive`'s drive-forward
     /// loop (exe.cpp:733-748): run until there is something to send.
     fn pump(&mut self, database: &mut Option<Database>, want: usize) -> Option<String> {
+        if self.cursor == self.out.len() {
+            // (all of them are delivered: a table's rows are not kept)
+            self.out.clear();
+            self.cursor = 0;
+        }
+        if let (Some(dump), Some(db)) = (self.req.dump.clone(), database.as_ref()) {
+            let have = self.out.len() - self.cursor;
+            if have >= want {
+                return None;
+            }
+            if self.reader.is_none() {
+                let bounds = match self.input.as_slice() {
+                    [Value::Int(from), Value::Int(to)] => Some((*from, *to)),
+                    _ => None,
+                };
+                match rowdump::Reader::start(&dump, db, bounds) {
+                    Ok(r) => self.reader = Some(r),
+                    Err(e) => return Some(e),
+                }
+            }
+            return self.reader.as_mut().and_then(|r| r.next(db, want - have, &mut self.out).err());
+        }
         while self.out.len().saturating_sub(self.cursor) < want {
             match self.run(database) {
                 BlrStep::Sent => continue,
@@ -171792,6 +171895,35 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The info items the header page answers: the sweep interval, forced
+/// writes, the space reserved for versions, the page buffers asked for and
+/// the four transaction markers. gbak writes the first four into a backup;
+/// unanswered, a restore from it lost them.
+fn header_info(image: &fire_crab_ods::Image) -> Vec<(u8, Vec<u8>)> {
+    use fire_crab_ods::header::{hdr_clump, hdr_flags};
+    let Some(page) = image.page(0) else { return Vec::new() };
+    let Some(head) = fire_crab_ods::header::HeaderPage::decode(page) else { return Vec::new() };
+    // INF_convert: four bytes, eight for what does not fit
+    let number = |n: u64| match u32::try_from(n) {
+        Ok(n) if n <= i32::MAX as u32 => n.to_le_bytes().to_vec(),
+        _ => n.to_le_bytes().to_vec(),
+    };
+    let sweep = fire_crab_ods::header::variable_header(page)
+        .iter()
+        .rfind(|c| c.tag == hdr_clump::SWEEP_INTERVAL && c.data.len() >= 4)
+        .map_or(20000, |c| u32::from_le_bytes([c.data[0], c.data[1], c.data[2], c.data[3]]));
+    vec![
+        (31, number(u64::from(sweep))),
+        (34, vec![u8::from(head.flags & hdr_flags::NO_RESERVE != 0)]),
+        (52, vec![u8::from(head.flags & hdr_flags::FORCE_WRITE != 0)]),
+        (61, number(u64::from(head.page_buffers))),
+        (104, number(head.oldest_transaction as u64)),
+        (105, number(head.oldest_active as u64)),
+        (106, number(head.oldest_snapshot as u64)),
+        (107, number(head.next_transaction as u64)),
+    ]
+}
+
 fn build_db_info(items: &[u8], ctx: &DbInfoCtx) -> Vec<u8> {
     let mut out = Vec::new();
     fn put_int(out: &mut Vec<u8>, code: u8, val: i32) {
@@ -172007,6 +172139,13 @@ fn build_db_info(items: &[u8], ctx: &DbInfoCtx) -> Vec<u8> {
                 out.extend_from_slice(&[IMPL_CPU, IMPL_OS, IMPL_CC, 0, CLASS_REMOTE_SERVER, 1]);
             }
             1 => break, // isc_info_end already in the request
+            other if ctx.header.iter().any(|(item, _)| *item == other) => {
+                for (item, value) in ctx.header.iter().filter(|(item, _)| *item == other) {
+                    out.push(*item);
+                    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                    out.extend_from_slice(value);
+                }
+            }
             other => {
                 // AN ITEM fire-crab DOES NOT SERVE SAYS SO, in the
                 // protocol's own terms. Skipping it silently is what
@@ -172066,6 +172205,8 @@ struct DbInfoCtx {
     /// `hdr_read_only` off the header - `isc_info_db_read_only` (63)
     /// answered 0 unconditionally until the mode existed
     read_only: bool,
+    /// what the header page answers by itself ([header_info])
+    header: Vec<(u8, Vec<u8>)>,
     /// `frb_info_att_charset` (101): THIS attachment's character set id,
     /// the dpb's `isc_dpb_lc_ctype` - what isql reads right after the
     /// dialect. Answering it with an isc_info_error made isql abandon
@@ -177900,6 +178041,7 @@ mod tests {
             limbo: Vec::new(),
             val_counts: None,
             read_only: false,
+            header: vec![(52, vec![1]), (31, 20000i32.to_le_bytes().to_vec())],
             db_path: "/tmp/x.fdb".into(),
             attach_id: 7,
             ods_major: 14,
@@ -177912,6 +178054,23 @@ mod tests {
             compressed: false,
             host: "testhost".into(),
         }
+    }
+
+    #[test]
+    fn a_number_given_back_is_given_out_again() {
+        let mut last = 2;
+        assert_eq!(free_handle(&mut last, 3, |_| false), Some(3));
+        assert_eq!(free_handle(&mut last, 3, |h| h < 9), Some(9));
+        // past the last one it goes round, over what is held
+        last = MAX_HANDLES;
+        assert_eq!(free_handle(&mut last, 3, |h| h == 3), Some(4));
+        assert_eq!(free_handle(&mut last, 3, |h| h != 4), Some(4));
+        assert_eq!(free_handle(&mut last, 3, |_| true), None);
+    }
+
+    #[test]
+    fn db_info_answers_from_the_header() {
+        assert_eq!(build_db_info(&[52, 31, 1], &dbctx()), [52, 1, 0, 1, 31, 4, 0, 0x20, 0x4e, 0, 0, 1]);
     }
 
     #[test]
@@ -188315,6 +188474,7 @@ mod tests {
             replica_mode: 0,
             val_counts: None,
             read_only: false,
+            header: Vec::new(),
             att_charset: 0,
             protocol: 20,
             crypted: false,

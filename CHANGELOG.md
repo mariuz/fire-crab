@@ -203,6 +203,23 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-29 — backups over the network, connections that last, loads of many blobs (`wire`, `ods`, `blb`)
+
+- **`gbak -b host:db`** works, `-par n` too. gbak reads a table with a request it builds itself, by relation and field number;
+  `rowdump.rs` takes that request, walks the table a page at a time and sends each field as the bytes it is
+  stored in. The file is the engine's byte for byte, but for the server's name and the clock.
+- **A connection was lost after 32,764 statements** (a client sends an object's number as a signed short, and ours only
+  climbed), and after 25,767 blobs written. A number given back is given out again.
+- **A restore of many small blobs** walked every blob of the transaction for each row: 200,000 rows with 333,000
+  blobs 214.6 s, now 2.6 to 4.2 s, the engine 2.3 s. A batch's blobs are given back when it has run: a 2 GB file
+  is restored in 2.1 GB of memory, it was 4.0 GB.
+- **Every write statement**: the page table is shared in two levels of 64 (a page written to copied 512 counts), the SCN page is
+  written only when it changes, the pointer page's slot is computed.
+- An empty segment at the end of a blob was not read (`''` is one).
+- `isc_database_info` answers the sweep interval, forced writes, reserved space, page buffers and the four
+  transaction markers.
+- Gate: `netbackup`.
+
 ## v0.5.84 — 2026-12-29
 
 ALTER COLUMN TYPE turns a number, a date or a BOOLEAN into a text, and takes

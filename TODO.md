@@ -268,13 +268,12 @@ tests that met one:
       narrow-character collations but PXW_INTL (WIN_PTBR and the like: core_6116); rows for
       a collation named only in BLR (core_0883), and rows for computed columns that the engine leaves out
       by the order it scans the tables in (ours are extra)
-- [ ] The server keeps two copies of a restored file's pages for a while: 4 GB at the end of a 1.9 GB restore
+- [ ] A restore's pages stay in memory until its commit, and then as the cache: 2.1 GB for a 2 GB file (it was 4 GB,
+      a batch's blobs were kept beside their pages; 2026-12-29)
 - [ ] Gate for the service path beside the wire: `gbak -c -se` of the same databases as `restoreall`
 - [ ] A procedure with a variable of an explicit collation is stored (gbak stores its BLR) but refuses to run
-- [ ] `gbak -b host:db`: the metadata is read since 0.5.79's fixes; the first table's rows are asked for by
-      `blr_rid` / `blr_fid` over a user table, which the request runner does not take. Before that
-- [ ] `gbak -b host:db` (gbak's own requests, not `-se`) fails at its first one: `gds_$compile_request failed`
-      (measured 2026-12-19, v0.4.0 the same); `-se host:service_mgr` works.
+- [x] 2026-12-29 `gbak -b host:db` (gbak's own requests): `qa/serve-real-netbackup.sh`, the file is the engine's byte
+      for byte. Left: an attachment with a character set that reads a text through `blr_rid`/`blr_fid` is refused.
 - [ ] THE SOURCE MAP (2026-12-19, `qa/serve-real-debuginfo.sh`), what is left: the entry the engine adds for a
       subquery in an expression (`SubQueryNode`, `RseBoolNode`); a compile error still cannot say `At line N,
       column M` (a bare variable in VALUES is refused generically, not as -206), though the compiler now has
@@ -432,8 +431,6 @@ tests that met one:
       (`FOR SELECT R FROM P INTO R DO SUSPEND`): the interpreter runs that, and undoes all of it.
 - [ ] A derived table with an aggregate and a subquery in its own WHERE is refused by the BLR compiler (`derived_body`:
       the subquery's contexts come before the aggregate's, as in a statement's own aggregate).
-- [ ] A restore over the network holds twice the file in memory (2 GB of blobs, 4 GB: upstream gh_8444): give a temporary
-      blob back once its row has it. The load is 20 s there; the rest is the disk, which gets nothing before the commit.
 - [ ] A text into a number, in a body: `'0x1F'` is 31 for the engine and 22018 here; `EXECUTE PROCEDURE P('1.5')` into an
       INTEGER parameter is 2 and an error here (`'x1'` is refused in other words).
 - [ ] An error inside a stored function that a compiled block with a loop calls lacks its `At function` line.

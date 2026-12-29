@@ -194,7 +194,7 @@ impl Blob {
 
     /// The segments, in order - `BLB_get_segment`'s view.
     pub fn segments(&self) -> SegmentIter<'_> {
-        SegmentIter { raw: &self.raw, at: 0, remaining: self.header.length as usize }
+        SegmentIter { raw: &self.raw, at: 0, remaining: self.header.length as usize, count: self.header.count }
     }
 }
 
@@ -203,15 +203,23 @@ pub struct SegmentIter<'a> {
     raw: &'a [u8],
     at: usize,
     remaining: usize,
+    /// segments the header counts beyond those returned: the empty ones at
+    /// the end hold no byte of the length (`''` is one segment of none, and
+    /// gbak reads as many as it is told there are)
+    count: u32,
 }
 
 impl<'a> Iterator for SegmentIter<'a> {
     type Item = &'a [u8];
     fn next(&mut self) -> Option<&'a [u8]> {
-        if self.remaining == 0 || self.at + 2 > self.raw.len() {
+        if (self.remaining == 0 && self.count == 0) || self.at + 2 > self.raw.len() {
             return None;
         }
         let n = u16le(self.raw, self.at) as usize;
+        if self.remaining == 0 && n != 0 {
+            return None;
+        }
+        self.count = self.count.saturating_sub(1);
         self.at += 2;
         let seg = self.raw.get(self.at..self.at + n)?;
         self.at += n;
@@ -578,5 +586,16 @@ mod tests {
         assert_eq!(max0, 4038);
         // one byte more must go to pages: ceil((2 + 4039) / (4096-28)) = 1 page
         assert_eq!((2usize + max0 + 1).div_ceil(ps - BLP_DATA_OFFSET), 1);
+    }
+
+    #[test]
+    fn empty_segments_at_the_end_are_segments() {
+        let blob = |length, count, raw: &[u8]| Blob { header: BlobHeader { length, count, ..header() }, raw: raw.to_vec() };
+        let lens = |b: &Blob| b.segments().map(|s| s.len()).collect::<Vec<_>>();
+        assert_eq!(lens(&blob(0, 1, &[0, 0])), [0]);
+        assert_eq!(lens(&blob(0, 0, &[0, 0])), [0usize; 0]);
+        assert_eq!(lens(&blob(2, 4, &[0, 0, 2, 0, 7, 8, 0, 0, 0, 0, 0, 0])), [0, 2, 0, 0]);
+        // a count that is wrong does not read past the data
+        assert_eq!(lens(&blob(1, 9, &[1, 0, 7, 5, 0, 1, 1, 1, 1, 1])), [1]);
     }
 }
