@@ -559,7 +559,7 @@ impl Walk for Columns {
 }
 
 fn reader(b: &[u8]) -> P<'_> {
-    P { b, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false }
+    P { calls: Vec::new(), b, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false }
 }
 
 impl<'a> Expander<'a> {

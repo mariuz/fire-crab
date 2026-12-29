@@ -37587,7 +37587,7 @@ fn plan_drop_procedure(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
 /// and exe declines a body that draws a generator: such a body is refused at
 /// CREATE rather than stored and then failed at fetch.
 fn exe_can_run(blr: &[u8]) -> bool {
-    fire_crab_exe::parse(blr).map(|r| !r.uses_generators).unwrap_or(false)
+    fire_crab_exe::parse(blr).map(|r| !r.uses_generators && r.calls.is_empty()).unwrap_or(false)
 }
 
 /// The (name, input arity) of the function a `CREATE FUNCTION` defines,
@@ -141485,6 +141485,20 @@ struct DebugMap {
 }
 
 impl DebugMap {
+    /// This map with those of the stored procedures the request calls.
+    fn with_called<'a>(&'a self, db: &Database, req: &fire_crab_exe::Request) -> std::borrow::Cow<'a, DebugMap> {
+        if self.own.is_empty() || req.calls.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut all = self.clone();
+        for sub in &req.subs {
+            if let Some(name) = sub.name.strip_prefix(fire_crab_exe::IN_STORED) {
+                all.nested.push((false, sub.name.clone(), procedure_debug_map(db, name).own.clone()));
+            }
+        }
+        std::borrow::Cow::Owned(all)
+    }
+
     /// Tell the executor which statements to keep its place by; what it
     /// is to be given as its own `marks` comes back.
     fn mark(&self) -> Vec<u32> {
@@ -141501,8 +141515,12 @@ impl DebugMap {
         let mut e = e;
         let mut again = Vec::new();
         for (function, name, at) in fire_crab_exe::take_sub_trail() {
-            if name.starts_with(fire_crab_exe::IN_STORED) {
-                PLACE_LOST.with(|p| p.set(true));
+            if let Some(stored) = name.strip_prefix(fire_crab_exe::IN_STORED) {
+                let known = self.nested.iter().find(|(f, n, _)| *f == function && *n == name).and_then(|m| find(&m.2, at));
+                match known {
+                    Some((line, col)) => e = wrap_at_procedure(e, vec![format!("At procedure {} line: {}, col: {}", quoted_qualified_pkg(stored), line, col)]),
+                    None => PLACE_LOST.with(|p| p.set(true)),
+                }
                 continue;
             }
             // raised in the body itself, and again by its handler
@@ -150304,6 +150322,65 @@ fn view_names(db: &Database) -> std::sync::Arc<std::collections::HashSet<String>
 /// ([fire_crab_exe::expand_views]), as a query's are. An error: one the BLR
 /// executor does not read - the source interpreter has the body then.
 fn body_seen_through(db: &Database, parsed: Result<fire_crab_exe::Request, String>) -> Result<fire_crab_exe::Request, String> {
+    let mut req = body_through_views(db, parsed)?;
+    let mut calls = req.calls.clone();
+    let mut at = 0;
+    while at < calls.len() {
+        let call = calls[at].clone();
+        at += 1;
+        let key = format!("{}{}", fire_crab_exe::IN_STORED, call.name);
+        let sub = match req.subs.iter().find(|s| !s.function && s.name == key) {
+            Some(known) => known.clone(),
+            None => {
+                let kind = if req.may_write { "called-writing" } else { "called" };
+                let sub = db.meta_memo(kind, &call.name, || procedure_called(db, &call.name, req.may_write));
+                let sub = Result::clone(&sub)?;
+                req.uses_generators |= sub.request.uses_generators;
+                req.writes |= sub.request.writes;
+                req.only_here |= sub.request.only_here;
+                for c in &sub.request.calls {
+                    if !calls.contains(c) {
+                        calls.push(c.clone());
+                    }
+                }
+                req.subs.push(sub.clone());
+                sub
+            }
+        };
+        let slots = |n: u8| sub.request.messages.iter().find(|(m, _)| *m == n).map_or(0, |(_, s)| s.len() / 2);
+        if slots(0) != call.given || slots(1) != call.taken {
+            return Err(format!("{} called with another number of arguments", call.name));
+        }
+    }
+    Ok(req)
+}
+
+/// A stored procedure as a body that calls it runs it: as one of its own
+/// routines ([fire_crab_exe::SubRoutine]). What [proc_blr_prepare] leaves to
+/// the source interpreter is an error, and a parameter held to a domain's
+/// conditions too, as nothing binds these arguments.
+fn procedure_called(db: &Database, name: &str, may_write: bool) -> Result<std::sync::Arc<fire_crab_exe::SubRoutine>, String> {
+    let blr = fire_crab_exe::procedure_blr(&db.bytes(), db.page_size, name)?;
+    let meta = load_procedure(db, name).ok_or("a procedure that is not there")?;
+    let parsed = if may_write { fire_crab_exe::parse_writing(&blr) } else { fire_crab_exe::parse(&blr) };
+    let request = body_through_views(db, parsed)?;
+    if blr_reads_collated_relation(db, &blr)
+        || blr_has_non_ascii_literal(&blr)
+        || meta.ins.iter().chain(&meta.outs).any(|p| p.collated || p.rule.is_some() || blob_param(&p.desc))
+        || body_declares_collated_slot(Some(db), &meta)
+        || !request.subs.is_empty()
+    {
+        return Err(format!("{}: a procedure called that is the source interpreter's", name));
+    }
+    Ok(std::sync::Arc::new(fire_crab_exe::SubRoutine {
+        name: format!("{}{}", fire_crab_exe::IN_STORED, name),
+        function: false,
+        request,
+        defaults: Vec::new(),
+    }))
+}
+
+fn body_through_views(db: &Database, parsed: Result<fire_crab_exe::Request, String>) -> Result<fire_crab_exe::Request, String> {
     let mut req = parsed?;
     let views = view_names(db);
     if views.is_empty() || !fire_crab_exe::reads_one_of(&mut req, &views) {
@@ -150672,8 +150749,9 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
     // interpreter stacks.
     // (a body with nested routines is run by nothing else: its errors are
     // placed here for every caller)
-    let place = place || !req.subs.is_empty() || req.only_here;
+    let place = place || req.runs_only_here();
     let positions = if place { procedure_debug_map(db, name) } else { Default::default() };
+    let positions = positions.with_called(db, &req);
     let marks = positions.mark();
     let sends = match exe_read(db, &req, args, first_only, &marks) {
         Ok(s) => s,
@@ -150684,6 +150762,9 @@ fn proc_blr_run(db: &Database, name: &str, req: fire_crab_exe::Request, args: &[
             // fire_crab_exe::is_runtime_error, or a WHEN ANY handler
             // in the body will not catch it
             let Some(typed) = exe_runtime(&e) else {
+                if trace_on() {
+                    eprintln!("[srv] exe_proc declined {}: {}", name, e);
+                }
                 return BlrProcOutcome::Outside;
             };
             debug_assert!(fire_crab_exe::is_runtime_error(&e) || e == fire_crab_exe::TIMED_OUT);
@@ -150951,7 +151032,7 @@ fn try_blr_writing(
     };
     // (a body with nested routines that only draws a generator is run by
     // nothing else)
-    let wanted = req.writes || (req.uses_generators && !req.subs.is_empty());
+    let wanted = req.writes || (req.uses_generators && req.runs_only_here());
     if !wanted || fire_crab_exe::shape(&req).collated_cast {
         return out("not a writing request, or a collated cast");
     }
@@ -150964,6 +151045,7 @@ fn try_blr_writing(
     fire_crab_exe::set_session_zone(session_zone_id());
     let image = db.bytes();
     let page_size = db.page_size;
+    let positions = positions.with_called(db, &req);
     let marks = positions.mark();
     let written = fire_crab_exe::with_read_view(db.own_tx(), db.view_snapshot(), || {
         fire_crab_exe::execute_writing_values(&image, page_size, &req, bound_args, first_only, write_tx, &marks)
@@ -150987,7 +151069,7 @@ fn try_blr_writing(
                     name: quoted_qualified(name),
                     message: own.map_or(message, str::to_string),
                 }),
-                None if direct || !req.subs.is_empty() || req.only_here => exe_runtime_write(&e),
+                None if direct || req.runs_only_here() => exe_runtime_write(&e),
                 None => exe_runtime(&e),
             };
             let typed = known.or_else(|| e
@@ -151198,7 +151280,7 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     // the executor's AT TIME ZONE reads the session zone from its own
     // thread-local (slice 70)
     fire_crab_exe::set_session_zone(session_zone_id());
-    let positions = if req.subs.is_empty() && !req.only_here { Default::default() } else { function_debug_map(db, name) };
+    let positions = if !req.runs_only_here() { Default::default() } else { function_debug_map(db, name) };
     let marks = positions.mark();
     let placed = |e: EvalErr, at| FnBlrOutcome::Runtime(positions.place(e, at, &format!("At function {}", quoted_qualified_pkg(name))));
     let sends = match exe_read(db, &req, &bound_args, false, &marks)
@@ -154520,6 +154602,7 @@ fn run_block_blr(
         Ok(req) if !req.uses_generators => match database.as_ref() {
             Some(db) if !fire_crab_exe::shape(&req).collated_cast => {
                 fire_crab_exe::set_session_zone(session_zone_id());
+                let positions = positions.with_called(db, &req);
                 let marks = positions.mark();
                 match exe_read(db, &req, &bound, false, &marks) {
                     Ok(sends) if meta.outs.is_empty() => {

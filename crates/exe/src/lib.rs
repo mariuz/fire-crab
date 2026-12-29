@@ -1012,15 +1012,38 @@ pub struct Request {
     pub order: Vec<(u32, std::mem::Discriminant<Stmt>)>,
     /// the routines the body declares
     pub subs: Vec<std::sync::Arc<SubRoutine>>,
+    /// the stored procedures it calls ([Call]); the caller finds each and adds
+    /// it to `subs`, under its name after an [IN_STORED]
+    pub calls: Vec<Call>,
+    /// read by [parse_writing]
+    pub may_write: bool,
     /// it holds what nothing else runs in a body - a [Stream::Series], a
     /// subquery in an UPDATE's assignments: its errors are whole, and placed,
     /// from here
     pub only_here: bool,
 }
 
+impl Request {
+    /// Nothing else runs it: its errors are whole, and placed, from here.
+    pub fn runs_only_here(&self) -> bool {
+        self.only_here || self.subs.iter().any(|s| !s.name.starts_with(IN_STORED))
+    }
+}
+
+/// An `EXECUTE PROCEDURE` in a body: the procedure (`P`, `PKG.P`), how many
+/// arguments it is given and how many outputs are taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub name: String,
+    pub given: usize,
+    pub taken: usize,
+}
+
 // ---------------------------------------------------------------- parse
 
 struct P<'a> {
+    /// [Request::calls]
+    calls: Vec<Call>,
     b: &'a [u8],
     i: usize,
     /// the request reads-and-advances a generator somewhere
@@ -2261,6 +2284,7 @@ impl<'a> P<'a> {
         }
         self.uses_generators |= request.uses_generators;
         self.writes |= request.writes;
+        self.calls.extend(request.calls.iter().cloned());
         Ok(SubRoutine { name, function, request, defaults })
     }
 
@@ -2333,6 +2357,25 @@ impl<'a> P<'a> {
             blr::SEND => {
                 let msg = self.u8()?;
                 Ok(Stmt::Send(msg, Box::new(self.stmt()?)))
+            }
+            // blr_exec_proc, blr_exec_proc2: a stored procedure, by name (a
+            // trigger's: the source path's)
+            verb @ (120 | 193) if !self.trigger => {
+                let package = if verb == 193 { self.counted_name()? + "." } else { String::new() };
+                let name = package + &self.counted_name()?;
+                let (mut args, mut outs) = (Vec::new(), Vec::new());
+                for _ in 0..self.u16()? {
+                    args.push(self.expr()?);
+                }
+                for _ in 0..self.u16()? {
+                    outs.push(self.target()?);
+                }
+                let call = Call { name, given: args.len(), taken: outs.len() };
+                let name = format!("{IN_STORED}{}", call.name);
+                if !self.calls.contains(&call) {
+                    self.calls.push(call);
+                }
+                Ok(Stmt::CallSub(name, args, outs))
             }
             // blr_exec_subproc: the same from inside a nested routine
             204 => {
@@ -4390,6 +4433,15 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
         // left to the interpreter
         Value::Int(n) => (n.to_string(), true),
         Value::Scaled(raw, sc) => (scaled_text(raw, sc), true),
+        // as the CAST of one is
+        Value::Date(_) | Value::Time(_) | Value::Timestamp(..) => {
+            let t = v.render();
+            let width = bytes / fire_crab_ods::intl::bytes_per_char(fire_crab_ods::intl::charset_id(slot.ttype as i16)).max(1) as usize;
+            if t.len() > width {
+                return Err(format!("{}{}, actual {}", TRUNCATED, width, t.len()));
+            }
+            (t, true)
+        }
         _ => return Err("an assignment to text of a value that is no text and no exact number - unconverted".into()),
     };
     let bpc = fire_crab_ods::intl::bytes_per_char(fire_crab_ods::intl::charset_id(slot.ttype as i16))
@@ -4443,6 +4495,14 @@ fn coerce_temporal(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
             Err(CvtFail::Range) => Err("a date out of range assigned from a string - unconverted".into()),
         };
     }
+    // a date is midnight, a timestamp loses its other half (CVT_move); a TIME
+    // into a TIMESTAMP takes the current date: the source path's
+    let v = match (slot.map(|s| s.dtype), v) {
+        (Some(blr::DT_TIMESTAMP), Value::Date(d)) => Value::Timestamp(d, 0),
+        (Some(blr::DT_SQL_DATE), Value::Timestamp(d, _)) => Value::Date(d),
+        (Some(blr::DT_SQL_TIME), Value::Timestamp(_, t)) => Value::Time(t),
+        (_, v) => v,
+    };
     let ok = match (slot.map(|s| s.dtype), &v) {
         (_, Value::Null) => true,
         (Some(blr::DT_SQL_DATE), Value::Date(_)) => true,
@@ -4726,7 +4786,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -4750,7 +4810,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -4848,6 +4908,8 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
         order,
         subs,
         only_here: !p.series.is_empty() || p.ahead,
+        calls: p.calls,
+        may_write: allow_writes,
     })
 }
 
@@ -4890,7 +4952,7 @@ impl Trigger {
 /// Parse a trigger's BLR ([Trigger]); the writing statements are
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
-    let mut p = P { b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -7844,10 +7906,10 @@ struct Exec<'a> {
     owned: std::collections::HashMap<(u16, u64), std::sync::Arc<Vec<Value>>>,
     /// the statements a server's request keeps its place by, and the BLR
     /// offset of each ([statement_offsets]); the last one begun
-    marked: std::collections::HashMap<*const Stmt, u32>,
+    marked: std::rc::Rc<std::collections::HashMap<*const Stmt, u32>>,
     /// the routines the request declares, and what each reads
     subs: Vec<std::sync::Arc<SubRoutine>>,
-    sub_needs: std::collections::HashMap<usize, std::rc::Rc<RequestNeeds>>,
+    sub_needs: std::collections::HashMap<usize, (std::rc::Rc<RequestNeeds>, std::rc::Rc<std::collections::HashMap<*const Stmt, u32>>)>,
     at: Option<u32>,
     placement_lost: bool,
     /// everything done to that copy, in order ([PageOp])
@@ -8316,7 +8378,7 @@ fn bind_and_execute_mode_inner(
         cleared: Default::default(),
         locked: Default::default(),
         owned: Default::default(),
-        marked: statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default(),
+        marked: statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default().into(),
         fired_alone: None,
         subs: request.subs.clone(),
         sub_needs: Default::default(),
@@ -8592,6 +8654,8 @@ pub fn execute_trigger_values(
         order: Vec::new(),
         subs: Default::default(),
         only_here: true,
+        calls: Vec::new(),
+        may_write: true,
     };
     let fired = Fired { relation, trigger, before, action, old, new };
     execute_guarded(file, page_size, &nothing, &[], false, write_tx, marks, Some(fired))
@@ -8674,6 +8738,7 @@ impl<'a> Exec<'a> {
         if function && sub.request.writes && !self.frames.is_empty() {
             return Err("a nested function that writes, called from a row - unconverted".into());
         }
+        let stored = name.starts_with(IN_STORED);
         let depth = FN_DEPTH.with(|c| c.get());
         if depth >= 48 {
             return Err("too many levels of function recursion".into());
@@ -8689,6 +8754,10 @@ impl<'a> Exec<'a> {
         let mut input = Vec::with_capacity(slots.len());
         for (arg, slot) in args.iter().zip(slots.iter().step_by(2)) {
             let v = self.eval(arg)?;
+            // (the server binds such a text to a stored one's parameter)
+            if stored && matches!(&v, Value::Text(t) if !t.is_ascii()) {
+                return Err("text that is not ASCII for a stored procedure - unconverted".into());
+            }
             let v = coerce_temporal(coerce_parameter(v, slot)?, Some(slot))?;
             let null = matches!(v, Value::Null);
             input.push(v);
@@ -8705,11 +8774,17 @@ impl<'a> Exec<'a> {
             *buf = input;
         }
         let key = std::sync::Arc::as_ptr(&sub) as usize;
-        let needs = self.sub_needs.entry(key).or_insert_with(|| request_needs(&request.body)).clone();
-        let wanted = SUB_MARKS.with(|m| {
-            m.borrow().iter().find(|(f, n, _)| *f == function && n == name).map(|m| m.2.clone()).unwrap_or_default()
-        });
-        let marked = statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default();
+        // (the marks are set once for the whole request)
+        let (needs, marked) = self
+            .sub_needs
+            .entry(key)
+            .or_insert_with(|| {
+                let wanted = SUB_MARKS.with(|m| {
+                    m.borrow().iter().find(|(f, n, _)| *f == function && n == name).map(|m| m.2.clone()).unwrap_or_default()
+                });
+                (request_needs(&request.body), statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default().into())
+            })
+            .clone();
         let cursors = self.cursor_relations.len();
         // (a record a cursor stands on: a trigger's OLD and NEW are none)
         let around: Vec<String> =
@@ -13641,7 +13716,7 @@ impl<'a> Exec<'a> {
         if t.uses_generators {
             return Err("a trigger that draws a generator, fired alone - unconverted".into());
         }
-        self.marked = statement_offsets(&t.body, &t.order, wanted).unwrap_or_default();
+        self.marked = statement_offsets(&t.body, &t.order, wanted).unwrap_or_default().into();
         self.fired_alone = Some(t.name.clone());
         self.fire(&w, f.relation, f.before, f.action, f.old, f.new)
     }
@@ -15711,15 +15786,16 @@ impl<'a> Exec<'a> {
                     // converts each side): an integer renders in plain
                     // decimal beside text - the CAST arm's law, not a
                     // refusal - and a scaled one with its point where
-                    // the scale puts it (cvt.cpp's integer_to_text:
+                    // the scale puts it, a date as a CAST gives it (cvt.cpp's integer_to_text:
                     // `0.0050`, `-0.5`, zeros appended for a scale above
-                    // nought). A double or a temporal beside text stays
+                    // nought). A double beside text stays
                     // declined, as a CAST of one is - and declined is
                     // what it says, not an error of the request's
                     let text = |v: &Value| match v {
                         Value::Text(t) => Ok(t.clone()),
                         Value::Int(n) => Ok(n.to_string()),
                         Value::Scaled(raw, sc) => Ok(scaled_text(*raw, *sc)),
+                        Value::Date(_) | Value::Time(_) | Value::Timestamp(..) | Value::Bool(_) => Ok(v.render()),
                         _ => Err("concatenation over a value that is no text and no exact number - unconverted".to_string()),
                     };
                     return Ok(Value::Text(format!("{}{}", text(&lv)?, text(&rv)?)));
@@ -18192,7 +18268,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("default value not blr_version5".into());
     }
