@@ -217,7 +217,11 @@ row made of any of them: `SUM` over 200,000 rows from 130 ms to 31.
 
 `RDB$CONFIG` and the service manager report the folder that `FIREBIRD` names, not always `/opt/firebird`.
 
-Gates: `qa/serve-real-cursorforms.sh`, `qa/serve-real-totals.sh`.
+A body of deeply nested statements ended the server, and every connection with it: a stack overflowed (upstream's
+`core_4884`, 511 `BEGIN .. END`, on v0.5.86; IF and WHILE at some depth before it too). More than 512 blocks are now
+refused as the engine refuses them, more than 1000 statements of any kind in one another by this server's own limit.
+
+Gates: `qa/serve-real-cursorforms.sh`, `qa/serve-real-totals.sh`, `qa/serve-real-nesting.sh`.
 
 ## v0.5.86 — 2026-12-29
 

@@ -2341,6 +2341,10 @@ impl<'a> P<'a> {
     }
 
     fn stmt(&mut self) -> Result<Stmt, String> {
+        // (a stored body may be the engine's, which has no such limit)
+        if self.open.len() > 2100 {
+            return Err("statements nested this deep - unconverted".into());
+        }
         let my = self.order.len();
         self.order.push((self.i as u32, None));
         self.open.push(my);
@@ -2433,43 +2437,116 @@ impl<'a> P<'a> {
         Ok(SubRoutine { name, function, request, defaults })
     }
 
+    /// The statements that hold others are read by functions of their own:
+    /// each level of a body costs the frame of one, not of the reader of
+    /// every other verb ([Exec]'s server ended on a stack overflow at 511
+    /// BEGIN .. END, which the engine takes).
     fn stmt_inner(&mut self) -> Result<Stmt, String> {
         match self.u8()? {
-            blr::BEGIN => {
-                let mut list = Vec::new();
-                loop {
-                    if self.b.get(self.i) == Some(&blr::END) {
-                        self.i += 1;
-                        break;
-                    }
-                    list.push(self.stmt()?);
+            blr::BEGIN => self.block(),
+            blr::LABEL => self.labelled(),
+            blr::BLOCK => self.handled(),
+            blr::IF_STMT => self.conditional(),
+            verb => self.other_stmt(verb),
+        }
+    }
+
+    #[inline(never)]
+    fn block(&mut self) -> Result<Stmt, String> {
+            let mut list = Vec::new();
+            loop {
+                if self.b.get(self.i) == Some(&blr::END) {
+                    self.i += 1;
+                    break;
                 }
-                Ok(Stmt::Begin(list))
+                list.push(self.stmt()?);
             }
-            blr::LABEL => {
-                let n = self.u8()?;
-                // a label immediately wrapping a blr_loop names the loop -
-                // fold them so leave/continue for this label resolve here
-                if self.b.get(self.i) == Some(&blr::LOOP) {
-                    self.i += 1;
-                    Ok(Stmt::Loop(n, Box::new(self.stmt()?)))
-                } else if self.b.get(self.i) == Some(&blr::FOR) {
-                    self.i += 1;
-                    let rse = self.rse_entry()?;
-                    self.loop_over(Some(n), rse)
-                } else if self.b.get(self.i) == Some(&blr::FOR_RANGE) {
-                    // (the debug blob places the loop at this verb, not
-                    // at its label - ForRangeNode::genBlr)
-                    let at = self.i as u32;
-                    if let Some(entry) = self.open.last().copied().and_then(|my| self.order.get_mut(my)) {
-                        entry.0 = at;
-                    }
-                    self.i += 1;
-                    self.for_range(Some(n))
-                } else {
-                    Ok(Stmt::Label(n, Box::new(self.stmt()?)))
+            Ok(Stmt::Begin(list))
+    }
+
+    #[inline(never)]
+    fn labelled(&mut self) -> Result<Stmt, String> {
+            let n = self.u8()?;
+            // a label immediately wrapping a blr_loop names the loop -
+            // fold them so leave/continue for this label resolve here
+            if self.b.get(self.i) == Some(&blr::LOOP) {
+                self.i += 1;
+                Ok(Stmt::Loop(n, Box::new(self.stmt()?)))
+            } else if self.b.get(self.i) == Some(&blr::FOR) {
+                self.i += 1;
+                let rse = self.rse_entry()?;
+                self.loop_over(Some(n), rse)
+            } else if self.b.get(self.i) == Some(&blr::FOR_RANGE) {
+                // (the debug blob places the loop at this verb, not
+                // at its label - ForRangeNode::genBlr)
+                let at = self.i as u32;
+                if let Some(entry) = self.open.last().copied().and_then(|my| self.order.get_mut(my)) {
+                    entry.0 = at;
                 }
+                self.i += 1;
+                self.for_range(Some(n))
+            } else {
+                Ok(Stmt::Label(n, Box::new(self.stmt()?)))
             }
+    }
+
+    #[inline(never)]
+    fn handled(&mut self) -> Result<Stmt, String> {
+            // BlockNode::parse: the action, then handlers to blr_end
+            let action = Box::new(self.stmt()?);
+            let mut handlers = Vec::new();
+            loop {
+                if self.b.get(self.i) == Some(&blr::END) {
+                    self.i += 1;
+                    break;
+                }
+                if self.u8()? != blr::ERROR_HANDLER {
+                    return Err("a blr_block handler that is not blr_error_handler - unconverted".into());
+                }
+                // ErrorHandlerNode::parse: a count of conditions, then
+                // the handler's statement
+                let n = self.u16()?;
+                let mut conditions = Vec::new();
+                for _ in 0..n {
+                    match self.u8()? {
+                        blr::DEFAULT_CODE => conditions.push(Condition::Any),
+                        blr::EXCEPTION2 => {
+                            if !self.counted_name()?.is_empty() {
+                                return Err("a handler of another schema's exception unconverted".into());
+                            }
+                            conditions.push(Condition::Exception(self.counted_name()?));
+                        }
+                        blr::GDS_CODE => conditions.push(Condition::Gds(self.counted_name()?)),
+                        1 => conditions.push(Condition::Sql(self.u16()? as i16)),
+                        8 => conditions.push(Condition::State(self.counted_name()?)),
+                        other => return Err(format!("error handler condition {} unconverted", other)),
+                    }
+                }
+                handlers.push((conditions, self.stmt()?));
+            }
+            Ok(Stmt::Block(action, handlers))
+    }
+
+    #[inline(never)]
+    fn conditional(&mut self) -> Result<Stmt, String> {
+            let cond = self.boolean()?;
+            self.upsert = matches!(&cond, Bool::Cmp(blr::EQL, Expr::RowCount, Expr::Literal(Value::Int(0))));
+            let then = self.stmt();
+            self.upsert = false;
+            let then = Box::new(then?);
+            // a missing ELSE is a bare blr_end byte in the else slot
+            let els = if self.b.get(self.i) == Some(&blr::END) {
+                self.i += 1;
+                None
+            } else {
+                Some(Box::new(self.stmt()?))
+            };
+            Ok(Stmt::If(cond, then, els))
+    }
+
+    #[inline(never)]
+    fn other_stmt(&mut self, verb: u8) -> Result<Stmt, String> {
+        match verb {
             blr::CONTINUE_LOOP => Ok(Stmt::Continue(self.u8()?)),
             blr::FOR_RANGE => self.for_range(None),
             // `.. WHERE CURRENT OF`: the record a loop around it stands on
@@ -2671,41 +2748,6 @@ impl<'a> P<'a> {
                 }
                 Ok(Stmt::Savepoint(Box::new(inner)))
             }
-            blr::BLOCK => {
-                // BlockNode::parse: the action, then handlers to blr_end
-                let action = Box::new(self.stmt()?);
-                let mut handlers = Vec::new();
-                loop {
-                    if self.b.get(self.i) == Some(&blr::END) {
-                        self.i += 1;
-                        break;
-                    }
-                    if self.u8()? != blr::ERROR_HANDLER {
-                        return Err("a blr_block handler that is not blr_error_handler - unconverted".into());
-                    }
-                    // ErrorHandlerNode::parse: a count of conditions, then
-                    // the handler's statement
-                    let n = self.u16()?;
-                    let mut conditions = Vec::new();
-                    for _ in 0..n {
-                        match self.u8()? {
-                            blr::DEFAULT_CODE => conditions.push(Condition::Any),
-                            blr::EXCEPTION2 => {
-                                if !self.counted_name()?.is_empty() {
-                                    return Err("a handler of another schema's exception unconverted".into());
-                                }
-                                conditions.push(Condition::Exception(self.counted_name()?));
-                            }
-                            blr::GDS_CODE => conditions.push(Condition::Gds(self.counted_name()?)),
-                            1 => conditions.push(Condition::Sql(self.u16()? as i16)),
-                            8 => conditions.push(Condition::State(self.counted_name()?)),
-                            other => return Err(format!("error handler condition {} unconverted", other)),
-                        }
-                    }
-                    handlers.push((conditions, self.stmt()?));
-                }
-                Ok(Stmt::Block(action, handlers))
-            }
             blr::LEAVE => Ok(Stmt::Leave(self.u8()?)),
             blr::INIT_VARIABLE if self.trigger => Ok(Stmt::InitVariable(self.u16()?)),
             // blr_abort blr_gds_code "check_constraint": what a CHECK's
@@ -2740,21 +2782,6 @@ impl<'a> P<'a> {
                     _ => Raised::Plain,
                 };
                 Ok(Stmt::Raise(Some((name, raised))))
-            }
-            blr::IF_STMT => {
-                let cond = self.boolean()?;
-                self.upsert = matches!(&cond, Bool::Cmp(blr::EQL, Expr::RowCount, Expr::Literal(Value::Int(0))));
-                let then = self.stmt();
-                self.upsert = false;
-                let then = Box::new(then?);
-                // a missing ELSE is a bare blr_end byte in the else slot
-                let els = if self.b.get(self.i) == Some(&blr::END) {
-                    self.i += 1;
-                    None
-                } else {
-                    Some(Box::new(self.stmt()?))
-                };
-                Ok(Stmt::If(cond, then, els))
             }
             other => Err(format!("statement verb {} unconverted", other)),
         }

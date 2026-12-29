@@ -22812,6 +22812,149 @@ fn stmt_too_deep(sql: &str) -> bool {
     ops > MAX_OPS || max_depth > MAX_PAREN
 }
 
+/// How deep the statements of a PSQL text stand in one another: its BEGIN ..
+/// END blocks alone, and those with every IF, WHILE, FOR and WHEN whose body
+/// has not ended. `b` is the text in capitals, its literals masked.
+fn psql_nesting(b: &str) -> (usize, usize) {
+    #[derive(PartialEq)]
+    enum Open {
+        Block,
+        Case,
+        /// a statement that is still to have its body, or an ELSE
+        Head,
+    }
+    let bytes = b.as_bytes();
+    let (mut open, mut blocks): (Vec<Open>, usize) = (Vec::new(), 0);
+    let (mut most, mut most_blocks) = (0, 0);
+    let (mut i, mut parens) = (0, 0i32);
+    // a statement ended: the heads it was the body of end with it, unless
+    // an ELSE goes on
+    let mut ended = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if !(c.is_ascii_alphabetic() || c == b'_' || c == b'$') {
+            if ended && !c.is_ascii_whitespace() {
+                while open.last() == Some(&Open::Head) {
+                    open.pop();
+                }
+                ended = false;
+            }
+            match c {
+                b'(' => parens += 1,
+                b')' => parens -= 1,
+                b';' => (ended, parens) = (true, 0),
+                // (a number, with the letters of its exponent)
+                b'0'..=b'9' => {
+                    while bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$') {
+            i += 1;
+        }
+        let word = &b[from..i];
+        if std::mem::take(&mut ended) && word != "ELSE" {
+            while open.last() == Some(&Open::Head) {
+                open.pop();
+            }
+        }
+        match word {
+            "BEGIN" => {
+                open.push(Open::Block);
+                blocks += 1;
+            }
+            "CASE" => open.push(Open::Case),
+            "IF" | "WHILE" | "FOR" | "WHEN" if parens == 0 && open.last() != Some(&Open::Case) => open.push(Open::Head),
+            "END" => {
+                while open.last() == Some(&Open::Head) {
+                    open.pop();
+                }
+                if open.pop() == Some(Open::Block) {
+                    blocks -= 1;
+                    ended = true;
+                }
+            }
+            _ => {}
+        }
+        most = most.max(open.len());
+        most_blocks = most_blocks.max(blocks);
+    }
+    (most_blocks, most)
+}
+
+/// A PSQL text nested deeper than the engine lets it be, or than this
+/// server's own walks of a body are safe for: 512 BEGIN .. END are the
+/// engine's limit, raised as it raises it (CompoundStmtNode::dsqlPass);
+/// 1000 statements in one another are ours - a connection's stack holds
+/// twice that ([CONNECTION_STACK]).
+fn psql_too_deep(sql: &str) -> Option<EvalErr> {
+    const MAX_NESTING: usize = 512;
+    const MAX_STATEMENTS: usize = 1000;
+    // (most statements are no PSQL at all; the shortest nest that is too
+    // deep is thousands of bytes long)
+    if sql.len() < 3 * MAX_NESTING {
+        return None;
+    }
+    let b = mask_literals(&sql.to_ascii_uppercase());
+    let words: Vec<&str> = b.split_ascii_whitespace().take(8).collect();
+    let verbs = match words[..] {
+        ["CREATE", "OR", "ALTER", ..] => 3,
+        ["CREATE" | "ALTER" | "RECREATE", ..] => 1,
+        ["EXECUTE", ..] => 0,
+        _ => return None,
+    };
+    let (blocks, statements) = psql_nesting(&b);
+    if blocks <= MAX_NESTING {
+        return (statements > MAX_STATEMENTS).then(|| EvalErr::Status(vec![StatusItem::Gds(GDS_DSQL_ERROR)]));
+    }
+    let limit = dsql_status(-901, GDS_IMP_EXC, vec![StatusItem::Gds(336397333), StatusItem::Num(MAX_NESTING as i32)]);
+    if verbs == 0 {
+        return Some(limit);
+    }
+    let body = words.get(verbs..verbs + 2) == Some(&["PACKAGE", "BODY"]);
+    let first = match words.get(verbs) {
+        Some(&"FUNCTION") => 972,
+        Some(&"PROCEDURE") => 977,
+        Some(&"TRIGGER") => 982,
+        Some(&"PACKAGE") if body => 1007,
+        _ => return Some(limit),
+    };
+    let which = match (words[0], verbs, body) {
+        ("RECREATE", _, true) => 2,
+        ("RECREATE", ..) => 4,
+        ("ALTER", _, false) => 1,
+        (_, 3, false) => 2,
+        _ => 0,
+    };
+    let mut at = verbs + 1 + body as usize;
+    if words.get(at..at + 3) == Some(&["IF", "NOT", "EXISTS"]) {
+        at += 3;
+    }
+    // the name as it was written: quoted ones are masked in `b`
+    let name = sql.split_ascii_whitespace().nth(at).unwrap_or("");
+    let name = name.split('(').next().unwrap_or("");
+    let parts: Vec<String> = name
+        .split('.')
+        .map(|p| match p.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+            Some(q) => format!("\"{q}\""),
+            None => format!("\"{}\"", p.to_ascii_uppercase()),
+        })
+        .collect();
+    let object = if parts.len() == 1 { format!("\"PUBLIC\".{}", parts[0]) } else { parts.join(".") };
+    Some(EvalErr::DdlFailed { verb: 0x14000000 | (13 << 16) | (first + which), object, inner: Box::new(limit) })
+}
+
+/// The stack of a connection's thread (reserved, and used only as deep as
+/// a statement goes): [psql_too_deep]'s 1000 statements in one another fit
+/// in half of it, whatever their kinds.
+const CONNECTION_STACK: usize = 64 * 1024 * 1024;
+
 fn stmt_text_malformed(bytes: &[u8], att_id: u8) -> bool {
     use fire_crab_ods::intl;
     if bytes.is_ascii() || intl::byte_carrier(att_id) || intl::tabled(att_id) {
@@ -163271,6 +163414,10 @@ fn after_auth(
                 // isc_dsql_execute_immediate - a common driver path for
                 // DDL - reaches here; that is precisely why it was
                 // missed.
+                if let Some(e) = psql_too_deep(&text) {
+                    respond_eval_error(&mut s, &mut enc, &e)?;
+                    continue;
+                }
                 if stmt_too_deep(&text) {
                     respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
                     continue;
@@ -163496,6 +163643,10 @@ fn after_auth(
                 // isc_dsql_execute_immediate - a common driver path for
                 // DDL - reaches here; that is precisely why it was
                 // missed.
+                if let Some(e) = psql_too_deep(&text) {
+                    respond_eval_error(&mut s, &mut enc, &e)?;
+                    continue;
+                }
                 if stmt_too_deep(&text) {
                     respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
                     continue;
@@ -163726,6 +163877,12 @@ fn after_auth(
                 // ...and a statement deep enough to overflow the
                 // planner's recursion refuses rather than aborting the
                 // PROCESS (see [stmt_too_deep])
+                if let Some(e) = psql_too_deep(&stmt_sql) {
+                    plan = std::rc::Rc::new(Plan::Refused);
+                    stmt_params = std::rc::Rc::new(Vec::new());
+                    respond_eval_error(&mut s, &mut enc, &e)?;
+                    continue;
+                }
                 if stmt_too_deep(&stmt_sql) {
                     plan = std::rc::Rc::new(Plan::Refused);
                     stmt_params = std::rc::Rc::new(Vec::new());
@@ -172479,7 +172636,7 @@ pub fn serve(addr: &str, user: &str, password: &str) -> std::io::Result<()> {
                 // makes the crash unreachable, because no stack size
                 // makes unbounded recursion safe.
                 let _ = std::thread::Builder::new()
-                    .stack_size(16 * 1024 * 1024)
+                    .stack_size(CONNECTION_STACK)
                     .spawn(move || {
                         let _ = handle(s, &u, &p);
                     });
@@ -183733,6 +183890,19 @@ mod tests {
         let rt = |s: &str| render_toks(&tokenize(s).unwrap()).unwrap();
         assert_eq!(rt("\"a\" = 1 AND \"Mixed Col\" = 2 AND b = 3"), "\"a\" = 1 AND \"Mixed Col\" = 2 AND B = 3");
         assert_eq!(rt("t.\"a\" = \"T\".A"), "T.\"a\" = T.A");
+    }
+
+    #[test]
+    fn nesting_is_counted_as_the_statements_stand() {
+        let n = |s: &str| psql_nesting(s);
+        assert_eq!(n("BEGIN IF (A = 1) THEN B = 2; IF (A = 1) THEN B = 2; END"), (1, 2));
+        assert_eq!(n("BEGIN IF (A = 1) THEN B = 2; ELSE IF (A = 2) THEN B = 3; ELSE B = 4; C = 1; END"), (1, 3));
+        assert_eq!(n("BEGIN BEGIN END BEGIN END X = CASE WHEN A = 1 THEN 2 END; END"), (2, 2));
+        assert_eq!(n("BEGIN IF (A = 1) THEN BEGIN B = 1; END ELSE BEGIN B = 2; END WHILE (A = 1) DO B = 1; END"), (2, 3));
+        assert_eq!(n("BEGIN B = 1; WHEN ANY DO BEGIN B = 2; END END"), (2, 3));
+        let deep = format!("CREATE PROCEDURE P AS {}{}", "BEGIN ".repeat(513), "END ".repeat(513));
+        assert!(matches!(psql_too_deep(&deep), Some(EvalErr::DdlFailed { .. })));
+        assert!(psql_too_deep(&deep.replacen("BEGIN END", "", 1)).is_none());
     }
 
     #[test]
