@@ -646,11 +646,12 @@ pub enum Stmt {
     CallSub(String, Vec<Expr>, Vec<Target>),
     /// blr_cursor_stmt, open: the declared cursor's number and its query -
     /// with its columns as statements, for the walks that ask what is read
-    Open(u16, Box<Rse>, Box<Stmt>),
+    Open(u16, bool, Box<Rse>, Box<Stmt>),
     /// ...close
     Close(u16),
     /// ...fetch, the next row: the assignments of it
-    Fetch(u16, Vec<Stmt>),
+    /// - and, scrolling, which way, whether the cursor may, and how far
+    Fetch(u16, Option<(u8, bool, Box<Expr>)>, Vec<Stmt>),
 }
 
 /// An explicit cursor of a body, open.
@@ -659,6 +660,8 @@ struct OpenCursor {
     rows: std::vec::IntoIter<Vec<StreamFrame>>,
     /// the row it stands on
     at: Option<Vec<StreamFrame>>,
+    /// a FETCH found no more: the engine still writes the last row then
+    ended: bool,
     /// the variables its query reads, as they were then: the engine reads
     /// them as it fetches, so one that changed is not for this executor
     given: Vec<(u16, Value)>,
@@ -666,19 +669,70 @@ struct OpenCursor {
     input: Option<Vec<Value>>,
     /// each row is judged as it is fetched, so many of them
     judged: Option<(Box<Rse>, usize)>,
+    /// SKIP: so many of them are passed over yet
+    passed: usize,
+    /// declared SCROLL
+    scroll: Option<Scroll>,
+    /// WITH LOCK: the relation and its context, each row taken as it is
+    /// fetched
+    lock: Option<(String, u8)>,
+    /// its query, while what is written under it may show in the rows still
+    /// to come ([Exec::catch_up])
+    rse: Option<Box<Rse>>,
+    /// ...which it never does
+    settled: bool,
+    /// how much this request had written when it was last looked at
+    looked: usize,
+    /// the records it has been on
+    seen: Vec<u64>,
+    /// the row it stands on as it was fetched
+    stood: Option<Vec<StreamFrame>>,
+    /// a record stored since: met when the others are through
+    stored: bool,
+}
+
+/// A SCROLL cursor's rows, all of them read by its first FETCH, and where
+/// it stands: before them (-1), on one, or past them
+#[derive(Default)]
+struct Scroll {
+    rows: Option<Vec<Vec<StreamFrame>>>,
+    at: i64,
+}
+
+/// [Exec::how_fetched]
+struct Walk {
+    /// all read into a sort by the first row
+    sorted: bool,
+    /// the column whose index gives the order
+    along: Option<String>,
+    /// an index serves the condition
+    by_index: bool,
+    /// FIRST n, SKIP n
+    asked: usize,
+    passed: usize,
+    /// the query of every record the reading comes to: the index's part of
+    /// the condition alone
+    all: Rse,
 }
 
 /// [Exec::as_fetched]
 enum Fetched {
-    /// all of them when it is opened: what changes later changes nothing
+    /// all of them when it is opened
     AtOnce,
     /// one after another, each judged by the variables of the moment; so
     /// many of those that pass
-    OneByOne(Vec<Vec<StreamFrame>>, usize),
+    OneByOne(Vec<Vec<StreamFrame>>, usize, usize),
 }
 
 /// FETCH from a cursor that is not open (`isc_cursor_not_open`).
 pub const CURSOR_NOT_OPEN: &str = "Cursor is not open";
+
+/// `.. WHERE CURRENT OF` a declared cursor that is on no row
+pub const NO_CURRENT_RECORD: &str = "no current record for fetch operation";
+
+/// A FETCH in a direction a cursor not declared SCROLL does not take; the
+/// word follows
+pub const INVALID_FETCH: &str = "Fetch option is invalid for a non-scrollable cursor: ";
 
 /// The variables a query names, and does it name a parameter?
 fn read_by(rse: &Rse) -> (Vec<u16>, bool) {
@@ -712,7 +766,7 @@ fn assigned_in(s: &Stmt, out: &mut std::collections::HashSet<u16>) {
             out.insert(*var);
             assigned_in(body, out);
         }
-        Stmt::Begin(list) | Stmt::Fetch(_, list) => list.iter().for_each(|x| assigned_in(x, out)),
+        Stmt::Begin(list) | Stmt::Fetch(_, _, list) => list.iter().for_each(|x| assigned_in(x, out)),
         Stmt::Label(_, x) | Stmt::For(_, _, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Merge(x) | Stmt::Positioned(x) => {
             assigned_in(x, out)
         }
@@ -1034,8 +1088,9 @@ fn names_a_record(e: &str) -> bool {
 }
 
 pub fn is_runtime_error(e: &str) -> bool {
-    matches!(e, CURSOR_NOT_OPEN | "integer divide by zero" | "integer overflow" | "numeric value is out of range" | "multiple rows in singleton select" | SERIES_STEP_ZERO)
+    matches!(e, CURSOR_NOT_OPEN | NO_CURRENT_RECORD | "integer divide by zero" | "integer overflow" | "numeric value is out of range" | "multiple rows in singleton select" | SERIES_STEP_ZERO)
         || e.starts_with("conversion error from string ")
+        || e.starts_with(INVALID_FETCH)
         || e.starts_with("MOD by zero")
         // a write's (execute_writing; no reading request raises them)
         || e.starts_with("violation of PRIMARY or UNIQUE KEY constraint ")
@@ -1160,7 +1215,7 @@ struct P<'a> {
     /// of one is read by slot, there being no relation to find it in
     series: Vec<u8>,
     /// blr_dcl_cursor: number, query, columns
-    cursors: Vec<(u16, Rse, Vec<Stmt>)>,
+    cursors: Vec<(u16, bool, Rse, Vec<Stmt>)>,
     /// a [Stmt::Modify] with `ahead` was read
     ahead: bool,
     /// under `IF (ROW_COUNT = 0) THEN`, the second half of an UPDATE OR INSERT
@@ -2425,30 +2480,34 @@ impl<'a> P<'a> {
                     .iter()
                     .rfind(|l| l.0 == context)
                     .map(|l| l.1.clone())
+                    // (or a declared cursor's)
+                    .or_else(|| {
+                        self.cursors.iter().find_map(|(_, _, rse, _)| match &rse.stream {
+                            Stream::Relation { name, context: c } if *c == context && rse.project.is_empty() => Some(name.clone()),
+                            _ => None,
+                        })
+                    })
                     .ok_or("a positioned write outside a loop over its relation unconverted")?;
-                let (before, under) = (self.rses, *self.open.last().ok_or("no open statement")?);
+                let under = *self.open.last().ok_or("no open statement")?;
                 let s = self.write_statement(verb, relation, context, under)?;
-                if self.rses != before {
-                    return Err("a subquery in a positioned write unconverted".into());
-                }
                 self.writes = true;
                 Ok(if self.merging { s } else { Stmt::Positioned(Box::new(s)) })
             }
             // blr_dcl_cursor: kept for the OPENs, no statement itself
             166 if !self.trigger => {
                 let number = self.u16()?;
-                if self.b.get(self.i) == Some(&109) {
-                    return Err("a scrollable cursor unconverted".into());
-                }
+                // blr_scrollable
+                let scrolls = self.b.get(self.i) == Some(&109);
+                self.i += scrolls as usize;
                 let rse = self.rse_entry()?;
-                if rse.lock {
-                    return Err("a cursor WITH LOCK unconverted".into());
+                if rse.lock && (scrolls || !matches!(rse.stream, Stream::Relation { .. })) {
+                    return Err("such a cursor WITH LOCK unconverted".into());
                 }
                 let mut columns = Vec::new();
                 for _ in 0..self.u16()? {
                     columns.push(Stmt::Assign(self.expr()?, Target::Variable(0)));
                 }
-                self.cursors.push((number, rse, columns));
+                self.cursors.push((number, scrolls, rse, columns));
                 Ok(Stmt::Begin(Vec::new()))
             }
             // blr_cursor_stmt
@@ -2456,11 +2515,17 @@ impl<'a> P<'a> {
                 let (op, number) = (self.u8()?, self.u16()?);
                 match op {
                     0 => {
-                        let (_, rse, columns) = self.cursors.iter().find(|c| c.0 == number).cloned().ok_or("OPEN of a cursor not declared")?;
-                        Ok(Stmt::Open(number, Box::new(rse), Box::new(Stmt::Begin(columns))))
+                        let (_, scrolls, rse, columns) = self.cursors.iter().find(|c| c.0 == number).cloned().ok_or("OPEN of a cursor not declared")?;
+                        Ok(Stmt::Open(number, scrolls, Box::new(rse), Box::new(Stmt::Begin(columns))))
                     }
                     1 => Ok(Stmt::Close(number)),
-                    2 => {
+                    // (3, blr_cursor_fetch_scroll: which way, and how far)
+                    2 | 3 => {
+                        let way = if op == 3 { {
+                            let way = self.u8()?;
+                            let scrolls = self.cursors.iter().any(|c| c.0 == number && c.1);
+                            Some((way, scrolls, Box::new(self.expr()?)))
+                        } } else { None };
                         let into = self.stmt()?;
                         if let Some(&me) = self.open.last() {
                             self.forget_under(me);
@@ -2469,9 +2534,9 @@ impl<'a> P<'a> {
                         if !list.iter().all(|s| matches!(s, Stmt::Assign(..))) {
                             return Err("a FETCH with more than assignments unconverted".into());
                         }
-                        Ok(Stmt::Fetch(number, list))
+                        Ok(Stmt::Fetch(number, way, list))
                     }
-                    _ => Err("a scrolling FETCH unconverted".into()),
+                    _ => Err("a cursor statement of this kind unconverted".into()),
                 }
             }
             blr::FOR if self.b.get(self.i) == Some(&blr::MARKS) => self.writing_for(),
@@ -5794,11 +5859,14 @@ impl FieldWalker {
             }
             Stmt::Assign(x, _) => self.expr(x),
             Stmt::CallSub(_, args, _) => args.iter().for_each(|x| self.expr(x)),
-            Stmt::Open(_, r, columns) => {
+            Stmt::Open(_, _, r, columns) => {
                 self.rse(r);
                 self.stmt(columns);
             }
-            Stmt::Fetch(_, sets) => sets.iter().for_each(|x| self.stmt(x)),
+            Stmt::Fetch(_, way, sets) => {
+                way.iter().for_each(|w| self.expr(&w.2));
+                sets.iter().for_each(|x| self.stmt(x));
+            }
             Stmt::Close(_) => {}
             Stmt::ForRange { from, to, by, body, .. } => {
                 self.expr(from);
@@ -9035,6 +9103,17 @@ impl<'a> Exec<'a> {
         self.stands_at(s);
         match s {
             Stmt::Begin(list) => {
+                // `DELETE .. WHERE CURRENT OF .. RETURNING` reads the record
+                // before it erases it, and one already erased is still there
+                // to read on the engine: here it is NULLs
+                if let [Stmt::Begin(_), Stmt::Positioned(write)] = &list[..] {
+                    if let Stmt::Erase { context, .. } = &**write {
+                        let gone = |f: &StreamFrame| f.context == *context && !f.row.is_empty() && f.row.iter().all(|v| matches!(v, Value::Null));
+                        if self.frames.iter().any(gone) || self.cursors.values().filter_map(|c| c.at.as_ref()).flatten().any(gone) {
+                            return Err("RETURNING of a record already erased unconverted".into());
+                        }
+                    }
+                }
                 for s in list {
                     self.stmt(s)?;
                     if self.leaving.is_some() || self.continuing.is_some() {
@@ -9140,15 +9219,22 @@ impl<'a> Exec<'a> {
                     self.sent();
                 }
             }
-            Stmt::Open(number, rse, columns) => {
+            Stmt::Open(number, scrolls, rse, columns) => {
                 self.sort_fields = collect_sort_fields(rse, columns);
                 let (vars, parameters) = read_by(rse);
-                let mut cursor = OpenCursor { rows: Vec::new().into_iter(), at: None, given: Vec::new(), input: None, judged: None };
+                let mut cursor = OpenCursor { rows: Vec::new().into_iter(), at: None, ended: false, given: Vec::new(), input: None, judged: None, passed: 0, scroll: scrolls.then(|| Scroll { rows: None, at: -1 }), lock: None, rse: None, settled: false, looked: self.changes.len(), seen: Vec::new(), stood: None, stored: false };
+                if matches!(rse.stream, Stream::Relation { .. }) {
+                    cursor.rse = Some(rse.clone());
+                }
+                if let (true, Stream::Relation { name, context }) = (rse.lock, &rse.stream) {
+                    cursor.lock = Some((name.clone(), *context));
+                }
                 // (an error of a row is the engine's at the FETCH that meets
                 // it: not told here)
                 let aside = |e: String| format!("a cursor's query - unconverted: {}", e);
                 let how = if vars.is_empty() && !parameters { Some(Fetched::AtOnce) } else { self.as_fetched(rse).map_err(aside)? };
-                if let Some(Fetched::OneByOne(rows, asked)) = how {
+                if let Some(Fetched::OneByOne(rows, asked, passed)) = how {
+                    cursor.passed = passed;
                     cursor.rows = rows.into_iter();
                     cursor.judged = Some((rse.clone(), asked));
                 } else {
@@ -9163,7 +9249,22 @@ impl<'a> Exec<'a> {
             Stmt::Close(number) => {
                 self.cursors.remove(number);
             }
-            Stmt::Fetch(number, sets) => {
+            Stmt::Fetch(number, way, sets) => {
+                let far = match way {
+                    Some((_, _, far)) => self.eval(far)?,
+                    None => Value::Null,
+                };
+                let (way, scrolls) = way.as_ref().map_or((0, true), |w| (w.0, w.1));
+                // (NULL finds no row, whatever the cursor, and leaves it
+                // where it is - measured)
+                if way > 3 && matches!(far, Value::Null) {
+                    self.affected = Affected::default();
+                    return Ok(());
+                }
+                if way != 0 && !scrolls {
+                    let word = ["NEXT", "PRIOR", "FIRST", "LAST", "ABSOLUTE", "RELATIVE"].get(way as usize).ok_or("a FETCH of this direction unconverted")?;
+                    return Err(format!("{INVALID_FETCH}{word}"));
+                }
                 let mut cursor = self.cursors.remove(number).ok_or(CURSOR_NOT_OPEN)?;
                 let same = |a: &Value, b: Option<&Value>| b.is_some_and(|b| format!("{:?}", a) == format!("{:?}", b));
                 if cursor.given.iter().any(|(n, v)| !same(v, self.variables.get(*n as usize)))
@@ -9172,19 +9273,135 @@ impl<'a> Exec<'a> {
                     return Err("a cursor whose query reads what has changed since it was opened - unconverted".into());
                 }
                 self.affected = Affected::default();
-                cursor.at = loop {
-                    let Some((rse, asked)) = &mut cursor.judged else { break cursor.rows.next() };
-                    let Some(row) = cursor.rows.next().filter(|_| *asked > 0) else { break None };
-                    // (as for the opening)
-                    if self.passes(rse, &row).map_err(|e| format!("a cursor's query - unconverted: {}", e))? {
-                        *asked -= 1;
-                        break Some(row);
+                let read = cursor.scroll.as_ref().is_some_and(|s| s.rows.is_some());
+                if cursor.looked != self.changes.len() && cursor.rse.is_some() && !cursor.settled && !read {
+                    self.catch_up(&mut cursor)?;
+                }
+                let next = |me: &mut Self, cursor: &mut OpenCursor| -> Result<Option<Vec<StreamFrame>>, String> { loop {
+                    let row = match cursor.rows.next() {
+                        // (what was stored since, and is not met yet)
+                        None if std::mem::take(&mut cursor.stored) => {
+                            let mut all = cursor.rse.clone().ok_or("a cursor without its query")?;
+                            (all.first, all.skip) = (None, None);
+                            let last = cursor.seen.last().copied();
+                            let mut rows = me.copied(&all, |ex, r| ex.open_rse(r))?;
+                            rows.retain(|b| b.iter().all(|f| f.recno.is_some_and(|r| !cursor.seen.contains(&r) && last.is_none_or(|l| r > l))));
+                            cursor.rows = rows.into_iter();
+                            continue;
+                        }
+                        row => row,
+                    };
+                    let kept = match (row, &mut cursor.judged) {
+                        (Some(row), Some((rse, asked))) => {
+                            if *asked == 0 {
+                                return Ok(None);
+                            }
+                            // (as for the opening)
+                            if !me.passes(rse, &row).map_err(|e| format!("a cursor's query - unconverted: {}", e))? {
+                                continue;
+                            }
+                            if cursor.passed > 0 {
+                                cursor.passed -= 1;
+                                continue;
+                            }
+                            *asked -= 1;
+                            Some(row)
+                        }
+                        (row, _) => row,
+                    };
+                    if let (Some([f]), true) = (kept.as_deref(), cursor.rse.is_some()) {
+                        cursor.seen.extend(f.recno);
                     }
-                };
+                    return Ok(kept);
+                } };
+                // (a row that is not new is not counted)
+                let mut counts = true;
+                match cursor.scroll.take() {
+                    None => {
+                        cursor.at = loop {
+                            let row = next(self, &mut cursor)?;
+                            // WITH LOCK passes over a record erased since
+                            // (measured)
+                            let (Some(held), Some((name, context))) = (&row, &cursor.lock) else { break row };
+                            let rel = resolve_relation(self.file, self.page_size, name).ok_or_else(|| format!("relation {} not found", name))?;
+                            let Some(f) = held.iter().find(|f| f.context == *context) else { break row };
+                            match f.recno.and_then(|r| self.overlay.get(&rel)?.get(&r)) {
+                                None => break row,
+                                Some(None) => {}
+                                Some(Some(now)) if *now == f.row => break row,
+                                // ...and takes one written as it is by now
+                                Some(Some(now)) => {
+                                    let now = now.clone();
+                                    let mut held = held.clone();
+                                    held.iter_mut().filter(|f| f.context == *context).for_each(|f| f.row = now.clone());
+                                    let passes = match &cursor.rse {
+                                        Some(rse) => self.passes(rse, &held)?,
+                                        None => return Err("a record written since its cursor WITH LOCK was opened unconverted".into()),
+                                    };
+                                    if passes {
+                                        break Some(held);
+                                    }
+                                }
+                            }
+                        };
+                    }
+                    Some(mut scroll) => {
+                        let rows = match scroll.rows.take() {
+                            Some(rows) => rows,
+                            None => {
+                                let mut all = Vec::new();
+                                while let Some(row) = next(self, &mut cursor)? {
+                                    all.push(row);
+                                }
+                                // (what its query read may change now)
+                                (cursor.given, cursor.input) = (Vec::new(), None);
+                                all
+                            }
+                        };
+                        let count = rows.len() as i64;
+                        let far = match (way, far) {
+                            (0 | 2, _) => 1,
+                            (1 | 3, _) => -1,
+                            (_, Value::Int(n)) => n,
+                            _ => return Err("a FETCH by an offset of this type unconverted".into()),
+                        };
+                        // Cursor::fetchAbsolute, fetchRelative
+                        let to = match (way, far) {
+                            (2..=4, 0) => -1,
+                            (2..=4, n) if n > 0 => n - 1,
+                            (2..=4, n) => count.saturating_add(n),
+                            (_, n) => {
+                                counts = n != 0;
+                                scroll.at.saturating_add(n)
+                            }
+                        };
+                        scroll.at = to.clamp(-1, count);
+                        // (staying, it holds the row as written since)
+                        if !counts && cursor.at.iter().flatten().any(|f| !f.row.is_empty() && f.row.iter().all(|v| matches!(v, Value::Null))) {
+                            return Err("a FETCH that stays on an erased record unconverted".into());
+                        }
+                        if counts {
+                            cursor.at = usize::try_from(to).ok().and_then(|to| rows.get(to).cloned());
+                        }
+                        scroll.rows = Some(rows);
+                        cursor.scroll = Some(scroll);
+                    }
+                }
                 let row = cursor.at.clone();
+                cursor.ended = row.is_none();
+                if cursor.rse.as_ref().is_some_and(|r| !r.sort.is_empty()) {
+                    cursor.stood = row.clone();
+                }
+                if let (Some(row), Some((name, context))) = (&row, cursor.lock.clone()) {
+                    let depth = self.frames.len();
+                    self.frames.extend(row.iter().cloned());
+                    let done = self.writelock(&name, context);
+                    self.frames.truncate(depth);
+                    done?;
+                }
                 self.cursors.insert(*number, cursor);
                 if let Some(row) = row {
-                    self.affected.fetched = 1;
+                    self.affected.fetched = counts as _;
                     let depth = self.frames.len();
                     self.frames.extend(row);
                     let done = sets.iter().try_for_each(|x| self.stmt(x));
@@ -9587,6 +9804,41 @@ impl<'a> Exec<'a> {
                     Stmt::Erase { relation, context, .. } => (relation, *context),
                     _ => return Err("a positioned statement that writes nothing".into()),
                 };
+                if !self.frames.iter().any(|f| f.context == context) {
+                    // the row a declared cursor stands on, as if a loop did
+                    let on = self.cursors.iter().find(|(_, c)| c.at.as_ref().is_some_and(|a| a.iter().any(|f| f.context == context)));
+                    let Some((number, mut row)) = on.and_then(|(n, c)| Some((*n, c.at.clone()?))) else {
+                        return Err(if self.cursors.values().any(|c| c.ended) {
+                            "a positioned write past a cursor's last row unconverted".into()
+                        } else {
+                            NO_CURRENT_RECORD.into()
+                        });
+                    };
+                    // the write begins from the record as it is by now
+                    // (measured, however the cursor reads its table)
+                    let rel = resolve_relation(self.file, self.page_size, relation).ok_or_else(|| format!("relation {} not found", relation))?;
+                    if let Some(f) = row.iter_mut().find(|f| f.context == context) {
+                        match f.recno.and_then(|r| self.overlay.get(&rel)?.get(&r)) {
+                            Some(Some(now)) => f.row = now.clone(),
+                            Some(None) if !f.row.iter().all(|v| matches!(v, Value::Null)) => return Err(NO_CURRENT_RECORD.into()),
+                            _ => {}
+                        }
+                    }
+                    let (depth, open) = (self.frames.len(), self.open_rses.len());
+                    self.frames.extend(row);
+                    self.open_rses.push("".into());
+                    self.readings.push(Some(Reading { fixed: true, ..Default::default() }));
+                    self.for_depth += 1;
+                    let done = self.stmt(s);
+                    self.for_depth -= 1;
+                    self.cursors_closed(open);
+                    let row = self.frames.split_off(depth);
+                    done?;
+                    if let Some(c) = self.cursors.get_mut(&number) {
+                        c.at = Some(row);
+                    }
+                    return Ok(());
+                }
                 let cursor = self.frames.last().filter(|f| f.context == context);
                 let recno = cursor
                     .and_then(|f| f.recno)
@@ -9595,8 +9847,16 @@ impl<'a> Exec<'a> {
                 // since, it is not what the loop holds
                 let rel = resolve_relation(self.file, self.page_size, relation)
                     .ok_or_else(|| format!("relation {} not found", relation))?;
-                if self.overlay.get(&rel).is_some_and(|o| o.contains_key(&recno)) && !self.locked.contains(&(rel, recno)) {
-                    return Err("a positioned write of a record already written unconverted".into());
+                let held = cursor.map(|f| f.row.clone()).unwrap_or_default();
+                match self.overlay.get(&rel).and_then(|o| o.get(&recno)) {
+                    // ...unless the cursor is what wrote it: the loop holds
+                    // that row, and on one it erased nothing is written
+                    // (nor counted - measured)
+                    Some(None) if held.iter().all(|v| matches!(v, Value::Null)) => return Ok(()),
+                    Some(Some(now)) if std::sync::Arc::ptr_eq(now, &held) || *now == held => {}
+                    None => {}
+                    _ if self.locked.contains(&(rel, recno)) => {}
+                    _ => return Err("a positioned write of a record already written unconverted".into()),
                 }
                 self.stmt(write)?;
                 // the cursor stands on the record as written, what a BEFORE
@@ -12671,7 +12931,7 @@ impl<'a> Exec<'a> {
             return Ok(Some(Reading { fixed: true, ..Default::default() }));
         }
         if facts.moving && !facts.writes && !rse.sort.is_empty() {
-            if let Some(Fetched::OneByOne(rows, asked)) = self.as_fetched(rse)? {
+            if let (false, Some(Fetched::OneByOne(rows, asked, 0))) = (rse.lock, self.as_fetched(rse)?) {
                 return Ok(Some(Reading { ahead: Some((rows.into_iter(), asked)), ..Default::default() }));
             }
         }
@@ -12730,18 +12990,35 @@ impl<'a> Exec<'a> {
     /// How the engine comes by the rows of a query whose variables change
     /// while it is read, where that is known: a query over one relation.
     fn as_fetched(&mut self, rse: &Rse) -> Result<Option<Fetched>, String> {
+        Ok(match self.how_fetched(rse)? {
+            None => None,
+            Some(Walk { sorted: true, .. }) => Some(Fetched::AtOnce),
+            Some(w) => Some(Fetched::OneByOne(self.copied(&w.all, |ex, r| ex.open_rse(r))?, w.asked, w.passed)),
+        })
+    }
+
+    fn how_fetched(&mut self, rse: &Rse) -> Result<Option<Walk>, String> {
         use fire_crab_ods::btw;
         let Stream::Relation { name, context } = &rse.stream else { return Ok(None) };
-        let plain = rse.project.is_empty() && rse.plan_indices.is_empty() && rse.skip.is_none() && !rse.singular && !rse.lock;
+        let plain = rse.project.is_empty() && rse.plan_indices.is_empty() && !rse.singular;
         let text = format!("{:?}", rse.boolean);
         if !plain || text.contains("Rse {") || text.contains("Function(") {
             return Ok(None);
         }
-        let asked = match &rse.first {
-            None => usize::MAX,
-            Some(Expr::Literal(Value::Int(n))) => usize::try_from(*n).unwrap_or(0),
-            _ => return Ok(None),
+        // (`ROWS 2 TO 5` is arithmetic over literals)
+        fn number(e: &Expr) -> Option<i64> {
+            match e {
+                Expr::Literal(Value::Int(n)) => Some(*n),
+                Expr::Arith(blr::ADD, a, b) => number(a)?.checked_add(number(b)?),
+                Expr::Arith(blr::SUBTRACT, a, b) => number(a)?.checked_sub(number(b)?),
+                _ => None,
+            }
+        }
+        let limit = |e: &Option<Expr>, none: usize| match e {
+            None => Some(none),
+            Some(e) => usize::try_from(number(e)?).ok(),
         };
+        let (Some(asked), Some(passed)) = (limit(&rse.first, usize::MAX), limit(&rse.skip, 0)) else { return Ok(None) };
         let Some(table) = self.table(name) else { return Ok(None) };
         let mut along = None;
         if let Some(key) = rse.sort.first() {
@@ -12759,7 +13036,7 @@ impl<'a> Exec<'a> {
             }
             if !walked {
                 // (a sort has read all of them when the first one comes)
-                return Ok(Some(Fetched::AtOnce));
+                return Ok(Some(Walk { sorted: true, along: None, by_index: false, asked, passed, all: rse.clone() }));
             }
             if rse.sort.len() > 1 || key.nulls.is_some() {
                 return Ok(None);
@@ -12771,17 +13048,119 @@ impl<'a> Exec<'a> {
             Served::By(by) => by,
             Served::Unknown => return Ok(None),
         };
-        if let Some(along) = along {
+        if let Some(along) = &along {
             let mut w = FieldWalker::default();
             by.iter().for_each(|b| w.boolean(b));
             if w.exact.values().flatten().any(|f| f.trim_end() != along) {
                 return Ok(None);
             }
         }
+        // (nothing asks for the index but the order: a sort is cheaper -
+        // measured, and FIRST turns it)
+        let sorted = along.is_some() && by.is_empty() && rse.first.is_none();
+        let by_index = !by.is_empty();
         // (an index is given its bounds when the reading begins)
         let boolean = by.into_iter().reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
-        let all = Rse { boolean, first: None, ..rse.clone() };
-        Ok(Some(Fetched::OneByOne(self.copied(&all, |ex, r| ex.open_rse(r))?, asked)))
+        let all = Rse { boolean, first: None, skip: None, ..rse.clone() };
+        Ok(Some(Walk { sorted, along, by_index, asked, passed, all }))
+    }
+
+    /// The rows a declared cursor has still to fetch, after a write to the
+    /// table it reads: the engine reads them as they are fetched, unlike a
+    /// FOR SELECT's (measured: a record changed ahead of the cursor is
+    /// fetched as changed, an erased one is not, a stored one is) - but what
+    /// a sort has read is kept as it was.
+    fn catch_up(&mut self, cursor: &mut OpenCursor) -> Result<(), String> {
+        let from = std::mem::replace(&mut cursor.looked, self.changes.len());
+        let Some(rse) = cursor.rse.clone() else { return Ok(()) };
+        let Stream::Relation { name, context } = &rse.stream else { return Ok(()) };
+        // (fewer: some were undone)
+        let undone = from > self.changes.len();
+        let last = cursor.seen.last().copied();
+        let (mut ahead, mut stored) = (undone, undone);
+        let end = |b: &Vec<StreamFrame>| b.iter().find(|f| f.context == *context).and_then(|f| f.recno);
+        let until = match cursor.rows.as_slice().last() {
+            Some(b) => end(b),
+            None => Some(last.unwrap_or(0)),
+        };
+        for c in &self.changes[from.min(self.changes.len())..] {
+            if c.relation == *name {
+                match c.recno.or(c.placed) {
+                    None => stored = true,
+                    // (past all the others: it can wait until they are
+                    // through)
+                    Some(r) if c.recno.is_none() && until.is_some_and(|u| r > u) => stored = true,
+                    Some(r) => ahead |= !cursor.seen.contains(&r),
+                }
+            }
+        }
+        if !(ahead || stored) {
+            return Ok(());
+        }
+        let walk = match self.how_fetched(&rse)? {
+            Some(w) if !w.sorted => w,
+            _ => {
+                cursor.settled = true;
+                return Ok(());
+            }
+        };
+        let left = walk.asked.saturating_sub(cursor.seen.len());
+        if cursor.judged.is_none() && cursor.seen.is_empty() && !walk.by_index && (ahead || walk.along.is_some()) {
+            cursor.passed = walk.passed;
+        }
+        let at = |b: &Vec<StreamFrame>| b.iter().find(|f| f.context == *context).and_then(|f| f.recno);
+        if walk.by_index && walk.along.is_none() {
+            // the records are those the index gave when it began
+            if ahead {
+                let mut rows: Vec<_> = std::mem::take(&mut cursor.rows).collect();
+                let rel = resolve_relation(self.file, self.page_size, name).ok_or_else(|| format!("relation {} not found", name))?;
+                rows.retain_mut(|b| {
+                    let Some(f) = b.iter_mut().find(|f| f.context == *context) else { return true };
+                    match f.recno.and_then(|r| self.overlay.get(&rel)?.get(&r)) {
+                        None => true,
+                        Some(None) => false,
+                        Some(Some(now)) => {
+                            f.row = now.clone();
+                            true
+                        }
+                    }
+                });
+                cursor.rows = rows.into_iter();
+                cursor.judged = Some((rse.clone(), left));
+            }
+            return Ok(());
+        }
+        // (stored ones come last, when the table is read as it lies)
+        if !ahead && walk.along.is_none() {
+            cursor.stored = true;
+            if cursor.judged.is_none() {
+                cursor.judged = Some((rse.clone(), left));
+            }
+            return Ok(());
+        }
+        cursor.stored = false;
+        let mut rows = self.copied(&walk.all, |ex, r| ex.open_rse(r))?;
+        rows.retain(|b| at(b).is_some_and(|r| !cursor.seen.contains(&r) && (walk.along.is_some() || last.is_none_or(|l| r > l))));
+        if let (Some(field), Some(was)) = (&walk.along, &cursor.at) {
+            // (the index walked on from the key the cursor stands on)
+            let key = Expr::Field(*context, field.clone());
+            let Value::Int(from) = self.with_binding(&cursor.stood.clone().unwrap_or_else(|| was.clone()), |ex| ex.eval(&key))? else {
+                return Err("a table written under a cursor that walks its index by this key unconverted".into());
+            };
+            let desc = rse.sort[0].desc;
+            let mut kept = Vec::new();
+            for b in rows {
+                match self.with_binding(&b, |ex| ex.eval(&key))? {
+                    Value::Int(k) if (k >= from) != desc || k == from => kept.push(b),
+                    Value::Int(_) => {}
+                    _ => return Err("a table written under a cursor that walks its index by this key unconverted".into()),
+                }
+            }
+            rows = kept;
+        }
+        cursor.rows = rows.into_iter();
+        cursor.judged = Some((rse.clone(), left));
+        Ok(())
     }
 
     /// Does a row pass the query's condition, by the variables of now?
@@ -17646,8 +18025,11 @@ pub fn shape(req: &Request) -> Shape {
                 }
                 Stmt::Assign(e, _) => self.expr(e),
                 Stmt::CallSub(_, args, _) => args.iter().for_each(|x| self.expr(x)),
-                Stmt::Open(_, r, x) => { self.rse(r); self.stmt(x) }
-                Stmt::Fetch(_, sets) => sets.iter().for_each(|x| self.stmt(x)),
+                Stmt::Open(_, _, r, x) => { self.rse(r); self.stmt(x) }
+                Stmt::Fetch(_, way, sets) => {
+                way.iter().for_each(|w| self.expr(&w.2));
+                sets.iter().for_each(|x| self.stmt(x));
+            }
                 Stmt::ForRange { from, to, by, body, .. } => {
                     self.expr(from);
                     self.expr(to);

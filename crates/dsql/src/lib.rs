@@ -2178,6 +2178,10 @@ struct P<'a> {
     hidden: Vec<Dsc>,
     /// the select to come is an INSERT's source: no INTO
     insert_src: bool,
+    /// ...or a declared cursor's, of this name: it ends at the parenthesis
+    cursor_src: Option<String>,
+    /// ...its columns' names, once it is read
+    cursor_columns: Vec<String>,
     /// a routine's DECLARED types by name - its inputs, outputs and
     /// locals - so a CASE / IIF / COALESCE branch naming one types by
     /// its declaration ([P::branch_dsc]); a name not here refuses as
@@ -2331,6 +2335,8 @@ impl<'a> P<'a> {
             local_vars: Vec::new(),
             hidden: Vec::new(),
             insert_src: false,
+            cursor_src: None,
+            cursor_columns: Vec::new(),
             var_dscs: Default::default(),
             no_bare: false,
             next_label: 1,
@@ -8951,6 +8957,8 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -9018,6 +9026,8 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -9241,6 +9251,8 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -12673,6 +12685,19 @@ fn emit_cursor_decl(out: &mut Vec<u8>, d: &CursorDecl) {
     if d.scroll {
         out.push(blr::SCROLLABLE);
     }
+    if let Some(f) = &d.sel {
+        emit_for_rse(out, f);
+        out.extend_from_slice(&(d.outs.len() as u16).to_le_bytes());
+        for o in &d.outs {
+            match o {
+                // (a stream's own column is wrapped here, and not where it
+                // is fetched into a variable - measured)
+                Val::Field(c, _) if f.stream.derived.is_none() => emit_val(out, &Val::DerivedWrap(*c, Box::new(o.clone()))),
+                _ => emit_val(out, o),
+            }
+        }
+        return;
+    }
     out.push(blr::RSE);
     out.push(1);
     if let Some(agg_ctx) = d.agg {
@@ -13302,6 +13327,13 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         p.i += 1;
         // DECLARE <name> [SCROLL] CURSOR FOR (SELECT ...); - shared
         // with trigger bodies (numbering continues past OLD/NEW)
+        // (NO SCROLL: what it is without the words)
+        if matches!((p.t.get(p.i), p.t.get(p.i + 1)), (Some(Tok::Ident(a)), Some(Tok::Ident(b))) if a == "NO" && b == "SCROLL") {
+            p.i += 2;
+            if !matches!(p.t.get(p.i), Some(Tok::Ident(w)) if w == "CURSOR") {
+                return None;
+            }
+        }
         let scroll = p.kw("SCROLL");
         if p.kw("CURSOR") {
             decl_seq.push(DeclItem::Cur(p.cursor_decls.len()));
@@ -13717,7 +13749,7 @@ enum TrigStmt {
     CursorFetch(u16, Vec<(Val, u16)>),
     /// FETCH <direction> FROM c: sub-verb 3, direction byte, the
     /// offset value (blr_null unless ABSOLUTE/RELATIVE), assigns
-    CursorFetchDir(u16, u8, Option<i32>, Vec<(Val, u16)>),
+    CursorFetchDir(u16, u8, Option<Val>, Vec<(Val, u16)>),
     /// EXECUTE STATEMENT '<sql>'; - blr_exec_sql + the sql literal
     ExecSql(Val),
     /// RETURN <expr>; in a function body: begin(assign to the
@@ -13796,11 +13828,13 @@ enum TrigStmt {
     },
     /// DELETE ... WHERE CURRENT OF c - blr_erase at the CURSOR's
     /// context, then marks(1, 1) - MARK_POSITIONED trails the erase
-    /// where a DML loop's marks lead its rse (probed)
-    PosDelete(u8),
+    /// where a DML loop's marks lead its rse (probed). RETURNING's values
+    /// are read before it, in a begin around both
+    PosDelete(u8, Vec<(Val, u16)>),
     /// UPDATE ... SET ... WHERE CURRENT OF c - blr_modify from the
     /// cursor's context to a FRESH one, marks(1, 1), the assignments
-    PosUpdate(u8, u8, Vec<(Val, Val)>),
+    /// and RETURNING's (then blr_modify2, measured)
+    PosUpdate(u8, u8, Vec<(Val, Val)>, Vec<(Val, u16)>),
 }
 
 /// `ORDER BY .. ROWS ..` of an UPDATE or a DELETE, the limits and the sort of
@@ -13852,6 +13886,9 @@ struct CursorDecl {
     /// DECLARE ... SCROLL CURSOR - blr_scrollable before the rse;
     /// backward/positioned fetch directions demand it
     scroll: bool,
+    /// a query read as a FOR SELECT's is, the rse of which is its own
+    /// (the fields up to `outs` say nothing then)
+    sel: Option<Box<ForSel>>,
     /// (SELECT ... WITH LOCK) - blr_writelock in the cursor's rse
     lock: bool,
     /// declared inside a subroutine: the rse takes blr_relation3
@@ -14798,7 +14835,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             out.extend_from_slice(&num.to_le_bytes());
             out.push(*code);
             match off {
-                Some(n) => emit_val(out, &Val::Int(*n)),
+                Some(n) => emit_val(out, n),
                 None => out.push(blr::NULL),
             }
             out.push(blr::BEGIN);
@@ -15154,15 +15191,22 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 }
             }
         }
-        TrigStmt::PosDelete(ctx) => {
+        TrigStmt::PosDelete(ctx, ret) => {
+            if !ret.is_empty() {
+                out.push(blr::BEGIN);
+                emit_returning(out, ret);
+            }
             out.push(blr::ERASE);
             out.push(*ctx);
             out.push(blr::MARKS);
             out.push(1);
             out.push(1);
+            if !ret.is_empty() {
+                out.push(blr::END);
+            }
         }
-        TrigStmt::PosUpdate(org, new, sets) => {
-            out.push(blr::MODIFY);
+        TrigStmt::PosUpdate(org, new, sets, ret) => {
+            out.push(if ret.is_empty() { blr::MODIFY } else { blr::MODIFY2 });
             out.push(*org);
             out.push(*new);
             out.push(blr::MARKS);
@@ -15175,6 +15219,9 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 emit_val(out, target);
             }
             out.push(blr::END);
+            if !ret.is_empty() {
+                emit_returning(out, ret);
+            }
         }
         TrigStmt::UpdateOrInsert {
             rel,
@@ -15513,7 +15560,8 @@ impl<'a> P<'a> {
     /// GROUP BY/HAVING, ORDER BY, INTO variables, and for the FOR
     /// form a DO statement (its label numbers with the WHILEs).
     fn select_stmt(&mut self, is_for: bool) -> Option<TrigStmt> {
-        let insert_src = std::mem::take(&mut self.insert_src);
+        let cursor_src = self.cursor_src.take();
+        let insert_src = std::mem::take(&mut self.insert_src) || cursor_src.is_some();
         let mut first: Option<Val> = None;
         let mut skip: Option<Val> = None;
         // (also set by the OFFSET/FETCH spelling after the sort)
@@ -17133,7 +17181,11 @@ impl<'a> P<'a> {
             }
             // (an INSERT's RETURNING follows its source)
             let returning = insert_src && matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "RETURNING");
-            if !returning {
+            if cursor_src.is_some() {
+                if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
+                    return None;
+                }
+            } else if !returning {
                 if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                     return None;
                 }
@@ -17431,6 +17483,38 @@ impl<'a> P<'a> {
                     self.agg_fid_ctx = final_;
                 }
             }
+        }
+        if let Some(cn) = &cursor_src {
+            // (a derived table: every column named, no two alike)
+            for (k, n) in item_names.iter().enumerate() {
+                if n.is_none() || item_names[..k].contains(n) {
+                    return None;
+                }
+            }
+            if item_names.len() != col_vals.len() {
+                return None;
+            }
+            self.cursor_columns = item_names.into_iter().flatten().collect();
+            // every stream goes by the cursor's name beside its own
+            // (measured)
+            let stamp = |st: &mut Stream| {
+                st.cur = Some(cn.clone());
+                if st.derived.is_some() {
+                    st.alias = Some(st.alias.as_ref().map_or(cn.clone(), |a| format!("{cn}\" \"{a}")));
+                }
+            };
+            stamp(&mut stream);
+            for (_, st, _, on) in joins.iter_mut() {
+                stamp(st);
+                stamp_bool(on, cn);
+            }
+            for (st, _, wher, cols, ..) in union_.iter_mut().flat_map(|u| u.branches.iter_mut()) {
+                stamp(st);
+                wher.iter_mut().for_each(|w| stamp_bool(w, cn));
+                cols.iter_mut().for_each(|v| stamp_val(v, cn));
+            }
+            boolean.iter_mut().chain(having.iter_mut()).for_each(|b| stamp_bool(b, cn));
+            col_vals.iter_mut().chain(sort.iter_mut().map(|k| &mut k.1)).for_each(|v| stamp_val(v, cn));
         }
         Some(TrigStmt::ForSel(Box::new(ForSel {
             label,
@@ -17749,6 +17833,7 @@ impl<'a> P<'a> {
         }
         let wrap = |v: &Val| match v {
             Val::Field(c, _) => Some(Val::DerivedWrap(*c, Box::new(v.clone()))),
+            Val::DerivedWrapN(..) => Some(v.clone()),
             _ => None,
         };
         if let Some(k) = self.for_cursors.iter().rposition(|(n, ..)| n == cursor) {
@@ -17762,7 +17847,8 @@ impl<'a> P<'a> {
             return Some(Val::DerivedWrap(ctx, Box::new(v.clone())));
         }
         let d = self.cursor_decls.iter().find(|d| d.name == cursor)?;
-        if d.agg.is_some() {
+        // (a derived table's columns are bare too)
+        if d.agg.is_some() || d.sel.as_ref().is_some_and(|f| f.stream.derived.is_some()) {
             return Some(d.outs[d.names.iter().position(|n| n == col)?].clone());
         }
         wrap(&d.outs[d.names.iter().position(|n| n == col)?])
@@ -17872,6 +17958,89 @@ impl<'a> P<'a> {
     /// nest blr_aggregate and consume a SECOND context slot (all
     /// probed). Shared by procedure and trigger declaration sections.
     fn cursor_decl(&mut self, name: String, scroll: bool) -> Option<()> {
+        let was = (self.i, self.streams.len(), self.locked_tables.len(), self.sub, self.outer.clone(), self.merge_scope, self.agg_fid_ctx, self.next_label);
+        if self.plain_cursor_decl(name.clone(), scroll).is_some() {
+            return Some(());
+        }
+        // not of the few shapes read there: as a FOR SELECT's query
+        self.streams.truncate(was.1);
+        self.locked_tables.truncate(was.2);
+        (self.i, self.sub, self.outer, self.merge_scope, self.agg_fid_ctx, self.next_label) = (was.0, was.3, was.4, was.5, was.6, was.7);
+        self.agg_map.clear();
+        if !self.kw("FOR") || !matches!(self.t.get(self.i), Some(Tok::LParen)) {
+            return None;
+        }
+        self.i += 1;
+        let with = self.kw("WITH");
+        if with {
+            self.parse_cte()?;
+        }
+        if !self.kw("SELECT") {
+            return None;
+        }
+        self.cursor_src = Some(name.clone());
+        let Some(TrigStmt::ForSel(f)) = self.select_stmt(false) else { return None };
+        if with && std::mem::take(&mut self.ctes).iter().any(|(.., used)| !used) {
+            return None;
+        }
+        self.i += 1; // the parenthesis it ended at
+        if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
+            return None;
+        }
+        self.i += 1;
+        // (an aggregate's context is a number, not a stream)
+        if f.aggregate && self.streams.len() as u8 + self.base == f.agg_ctx {
+            self.streams.push(Stream {
+                name: String::new(),
+                alias: None,
+                derived: None,
+                sub: self.in_sub,
+                cur: None,
+                proc_args: None,
+                series: None,
+                using: Vec::new(), inner: false,
+            });
+        }
+        let grouped = f.aggregate || f.union_.is_some() || !f.windows.is_empty();
+        let streams: Vec<u8> = std::iter::once(f.ctx).chain(f.joins.iter().map(|j| j.2)).collect();
+        let outs: Vec<Val> = f
+            .col_vals
+            .iter()
+            .map(|v| match v {
+                Val::Field(..) | Val::Fid(..) => Some(v.clone()),
+                // (a value over the slots of a map, or of a derived table,
+                // is unmeasured)
+                _ if grouped || f.stream.derived.is_some() => None,
+                _ => Some(Val::DerivedWrapN(streams.clone(), Box::new(v.clone()))),
+            })
+            .collect::<Option<_>>()?;
+        let plain = !grouped && !f.distinct && f.joins.is_empty() && f.stream.derived.is_none() && f.stream.proc_args.is_none();
+        let num = self.cursors.len() as u16;
+        self.cursors.push(name.clone());
+        self.cursor_decls.push(CursorDecl {
+            name,
+            num,
+            scroll,
+            lock: f.lock,
+            sub: self.in_sub,
+            joins: Vec::new(),
+            // (one written through by WHERE CURRENT OF)
+            table: if plain { f.stream.name.clone() } else { String::new() },
+            alias: None,
+            ctx: f.ctx,
+            agg: grouped.then_some(f.agg_ctx),
+            map: Vec::new(),
+            group_keys: Vec::new(),
+            outs,
+            names: std::mem::take(&mut self.cursor_columns),
+            boolean: None,
+            sort: Vec::new(),
+            sel: Some(f),
+        });
+        Some(())
+    }
+
+    fn plain_cursor_decl(&mut self, name: String, scroll: bool) -> Option<()> {
         if !self.kw("FOR") || !matches!(self.t.get(self.i), Some(Tok::LParen)) {
             return None;
         }
@@ -18366,6 +18535,7 @@ impl<'a> P<'a> {
             name,
             num,
             scroll,
+            sel: None,
             lock,
             sub: self.in_sub,
             joins,
@@ -18404,7 +18574,8 @@ impl<'a> P<'a> {
                             break n.clone();
                         }
                     }
-                    return None;
+                    // (a subquery's)
+                    j += 1;
                 }
                 Tok::Semi => return None,
                 _ => j += 1,
@@ -18453,11 +18624,17 @@ impl<'a> P<'a> {
             return None;
         }
         self.i += 1;
+        // (a cursor's column that is a subquery, in a write through it, is
+        // BLR the engine does not take back: "context already in use")
+        if sets.iter().any(|(_, v)| val_has_subq(v)) && self.cursor_decls.iter().any(|d| d.name == cur && d.outs.iter().any(val_has_subq)) {
+            return None;
+        }
+        let ret = self.returning_into(&rel, (new_ctx - self.base) as usize, Some(org_idx))?;
         if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
             return None;
         }
         self.i += 1;
-        Some(TrigStmt::PosUpdate(org_ctx, new_ctx, sets))
+        Some(TrigStmt::PosUpdate(org_ctx, new_ctx, sets, ret))
     }
 
     /// OVER ( [PARTITION BY cols] [ORDER BY key [ASC|DESC], ...] ) -
@@ -21176,7 +21353,7 @@ impl<'a> P<'a> {
             // SCROLL fetch sub-verb (3) with a direction byte and an
             // offset value - blr_null unless ABSOLUTE/RELATIVE; only
             // NEXT is legal on an unscrolled cursor (probed)
-            let dir: Option<(u8, Option<i32>)> = if self.kw("NEXT") {
+            let dir: Option<(u8, Option<Val>)> = if self.kw("NEXT") {
                 Some((0, None))
             } else if self.kw("PRIOR") {
                 Some((1, None))
@@ -21192,15 +21369,17 @@ impl<'a> P<'a> {
                 let code = if w == "ABSOLUTE" { 4 } else { 5 };
                 self.i += 1;
                 let neg = matches!(self.t.get(self.i), Some(Tok::Minus));
-                if neg {
-                    self.i += 1;
-                }
-                let Some(Tok::Int(v)) = self.t.get(self.i) else {
-                    return None;
+                let n = match self.t.get(self.i + neg as usize) {
+                    Some(Tok::Int(v)) if matches!(self.t.get(self.i + neg as usize + 1), Some(Tok::Ident(w)) if w == "FROM") => i32::try_from(*v).ok(),
+                    _ => None,
                 };
-                let v = i32::try_from(*v).ok()?;
-                self.i += 1;
-                Some((code, Some(if neg { -v } else { v })))
+                Some((code, Some(match n {
+                    Some(v) => {
+                        self.i += 1 + neg as usize;
+                        Val::Int(if neg { -v } else { v })
+                    }
+                    None => self.val()?,
+                })))
             } else {
                 None
             };
@@ -21213,13 +21392,8 @@ impl<'a> P<'a> {
             let num = self.cursors.iter().position(|n| n == name)? as u16;
             let name = name.clone();
             self.i += 1;
-            if let Some((code, _)) = &dir {
-                let decl =
-                    self.cursor_decls.iter().find(|d| d.name == name)?;
-                if *code != 0 && !decl.scroll {
-                    return None;
-                }
-            }
+            // (a direction the cursor does not take is an error of the FETCH,
+            // not of the CREATE - measured)
             // an INTO-less FETCH (positioning a cursor for WHERE
             // CURRENT OF) carries an empty begin/end (probed)
             if matches!(self.t.get(self.i), Some(Tok::Semi)) {
@@ -21520,11 +21694,16 @@ impl<'a> P<'a> {
                     return None;
                 }
                 self.i += 1;
+                let idx = (ctx - self.base) as usize;
+                let alias = self.streams[idx].alias.take();
+                let ret = self.returning_into(&st.name, idx, None);
+                self.streams[idx].alias = alias;
+                let ret = ret?;
                 if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                     return None;
                 }
                 self.i += 1;
-                return Some(TrigStmt::PosDelete(ctx));
+                return Some(TrigStmt::PosDelete(ctx, ret));
             }
             self.streams.push(st.clone());
             let idx = self.streams.len() - 1;
@@ -22256,6 +22435,8 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -22375,6 +22556,8 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -22479,6 +22662,8 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -22592,6 +22777,8 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -22913,6 +23100,8 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -23085,6 +23274,8 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
+        cursor_src: None,
+        cursor_columns: Vec::new(),
         var_dscs: Default::default(),
         no_bare: false,
         next_label: 1,
@@ -23202,6 +23393,13 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         }
         let name = name.clone();
         p.i += 1;
+        // (NO SCROLL: what it is without the words)
+        if matches!((p.t.get(p.i), p.t.get(p.i + 1)), (Some(Tok::Ident(a)), Some(Tok::Ident(b))) if a == "NO" && b == "SCROLL") {
+            p.i += 2;
+            if !matches!(p.t.get(p.i), Some(Tok::Ident(w)) if w == "CURSOR") {
+                return None;
+            }
+        }
         let scroll = p.kw("SCROLL");
         if p.kw("CURSOR") {
             decl_seq.push(TDecl::Cur(p.cursor_decls.len()));
@@ -26271,13 +26469,22 @@ mod tests {
         }
     }
 
+    /// Declared cursors that were refused before (their stored bytes
+    /// against the engine's: `qa/serve-real-cursorforms.sh`).
+    #[test]
+    fn cursor_forms() {
+        for sql in [
+            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE CX CURSOR FOR (SELECT UID FROM U2); BEGIN OPEN CX; FETCH PRIOR FROM CX INTO :R1; CLOSE CX; SUSPEND; END",
+            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE CX CURSOR FOR (SELECT UID FROM U2); BEGIN OPEN CX; FETCH CX; DELETE FROM U2 WHERE CURRENT OF CX RETURNING UID INTO :R1; CLOSE CX; SUSPEND; END",
+            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE C1 CURSOR FOR (SELECT COUNT(DISTINCT UID) AS C FROM U2); BEGIN OPEN C1; FETCH C1 INTO :R1; CLOSE C1; SUSPEND; END",
+        ] {
+            assert!(compile_procedure(sql).is_some(), "{sql} was refused");
+        }
+    }
+
     #[test]
     fn slice_twenty_four_refusals() {
         for sql in [
-            // backward fetch on an UNSCROLLED cursor is an engine error
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE CX CURSOR FOR (SELECT UID FROM U2); BEGIN OPEN CX; FETCH PRIOR FROM CX INTO :R1; CLOSE CX; SUSPEND; END",
-            // RETURNING on positioned DML: unprobed
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE CX CURSOR FOR (SELECT UID FROM U2); BEGIN OPEN CX; FETCH CX; DELETE FROM U2 WHERE CURRENT OF CX RETURNING UID INTO :R1; CLOSE CX; SUSPEND; END",
             // a subquery in RETURNING: unprobed
             "CREATE PROCEDURE X (P1 INTEGER) RETURNS (R1 INTEGER) AS BEGIN INSERT INTO U2 (UID) VALUES (:P1) RETURNING (SELECT MAX(ID) FROM T) INTO :R1; SUSPEND; END",
             // no MATCHING, and no primary key to match by
@@ -26324,10 +26531,8 @@ mod tests {
     #[test]
     fn cursor_refusals() {
         for sql in [
-            // ORDER BY over an aggregate cursor: unprobed
+            // ORDER BY the name of an aggregate, in a cursor (TODO)
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE C1 CURSOR FOR (SELECT COUNT(*) AS C FROM U2 ORDER BY C); BEGIN OPEN C1; FETCH C1 INTO :R1; CLOSE C1; SUSPEND; END",
-            // DISTINCT aggregates in a cursor: unprobed
-            "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE C1 CURSOR FOR (SELECT COUNT(DISTINCT UID) AS C FROM U2); BEGIN OPEN C1; FETCH C1 INTO :R1; CLOSE C1; SUSPEND; END",
             // a qualifier that matches NO stream
             "CREATE PROCEDURE X RETURNS (R1 INTEGER) AS DECLARE C1 CURSOR FOR (SELECT B.ID FROM T A); BEGIN OPEN C1; FETCH C1 INTO :R1; CLOSE C1; SUSPEND; END",
             // WHERE CURRENT OF against the WRONG table

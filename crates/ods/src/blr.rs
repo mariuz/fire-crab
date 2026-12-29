@@ -180,6 +180,9 @@ fn verb_format(verb: u8) -> Option<(&'static str, &'static [Op])> {
         106 => ("matching2", &[Line, Verb, Verb, Verb]),
         107 => ("index", &[Line, Verb, Indent, Byte, Line, Args]),
         108 => ("ansi_like", &[Line, Verb, Verb, Verb]),
+        // (before the rse of a SCROLL cursor; the engine's own printer does
+        // not know it)
+        109 => ("scrollable", &[Line, Verb]),
         112 => ("seek", &[Line, Verb, Verb]),
         119 => ("rs_stream", &[Byte, Line, Begin, Verb]),
         120 => (

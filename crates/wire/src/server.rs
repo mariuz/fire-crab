@@ -147479,6 +147479,18 @@ fn exec_psql_stmt_inner(
                         Value::Int(n) => Some(n),
                         // an INT128-typed operand (`A - 3` over an INT128 A)
                         Value::Int128(n, 0) if i64::try_from(n).is_ok() => Some(n as i64),
+                        // (NULL finds no row, whatever the cursor, and
+                        // leaves it where it is - measured)
+                        Value::Null => {
+                            if let Some(rc) = f.row_count_slot {
+                                let n = rc as usize;
+                                if n >= f.vars.len() {
+                                    f.vars.resize(n + 1, Value::Null);
+                                }
+                                f.vars[n] = Value::Int(0);
+                            }
+                            return Ok(());
+                        }
                         _ => return Err(PsqlStop::Unsupported),
                     }
                 }
@@ -150833,7 +150845,11 @@ fn exe_runtime(e: &str) -> Option<EvalErr> {
         fire_crab_exe::RANGE_NOT_EXACT => EvalErr::Bare(GDS_RANGE_FOR_EXACT, Vec::new()),
         "numeric value is out of range" => EvalErr::NumericOutOfRange,
         fire_crab_exe::CURSOR_NOT_OPEN => EvalErr::CursorNotOpen,
+        fire_crab_exe::NO_CURRENT_RECORD => EvalErr::Bare(335544348, Vec::new()),
         _ => {
+            if let Some(way) = e.strip_prefix(fire_crab_exe::INVALID_FETCH) {
+                return Some(EvalErr::InvalidFetchOption(way.to_string()));
+            }
             let (expected, actual) = e.strip_prefix(fire_crab_exe::TRUNCATED)?.split_once(", actual ")?;
             EvalErr::StringTruncation { expected: expected.parse().ok()?, actual: actual.parse().ok()? }
         }

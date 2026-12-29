@@ -92,8 +92,7 @@ appendix of [`docs/roadmap-ledger.md`](docs/roadmap-ledger.md).
 - [ ] **P2** The -206 of a name over a derived table or a CTE names it and its place (done 2026-12-28).
       Left: a LATERAL item, a procedure's columns, a USING / NATURAL join; the engine's -104 texts for a
       GROUP BY that a query breaks over an expression.
-- [ ] **P2** Then the refusals: `WHERE CURRENT OF` a DECLAREd cursor (a loop's: done
-      2026-12-19, `qa/serve-real-forrange.sh`); a mixed multi-clause `ALTER TABLE` (done
+- [ ] **P2** Then the refusals: a mixed multi-clause `ALTER TABLE` (done
       2026-12-17, `qa/serve-real-altermix.sh`; left: a clause naming a column an earlier clause
       renames, the engine's vector when a constraint names a dropped column, a late clause's syntax error
       is raised at execute rather than prepare);
@@ -431,9 +430,13 @@ tests that met one:
       (`FOR SELECT R FROM P INTO R DO SUSPEND`): the interpreter runs that, and undoes all of it.
 - [ ] A derived table with an aggregate and a subquery in its own WHERE is refused by the BLR compiler (`derived_body`:
       the subquery's contexts come before the aggregate's, as in a statement's own aggregate).
-- [ ] Explicit cursors, still refused or handed to the interpreter: a value as a column (`SELECT 1/(ID-2) Q`), `SCROLL`
-      and its FETCHes, `WITH LOCK`, `FOR UPDATE` and `WHERE CURRENT OF` a declared one, a variable of a join's or a
-      grouped query's condition that changes while the cursor is open (the engine reads some at the FETCH).
+- [ ] Declared cursors (positioned writes, SCROLL, WITH LOCK, every query form, rows read as they are fetched: done
+      2026-12-29, `qa/serve-real-cursorforms.sh`). Left: a positioned write past the last row (the engine writes the
+      last row again) and RETURNING of a record already erased, both refused; a cursor over a join, or with a
+      subquery, still gives the rows as they were at OPEN when the body writes them; the source interpreter reads all
+      of a cursor at OPEN; `ORDER BY` an aggregate's name or with COLLATE; the engine's -104 for a column
+      without a name (a general refusal here); a variable of a join's or a grouped query's condition that changes
+      while the cursor is open. Not copied: the engine's `no current record` when a sorted row's key was changed since.
 - [ ] A text into a number, in a body: `'0x1F'` is 31 for the engine and 22018 here; `EXECUTE PROCEDURE P('1.5')` into an
       INTEGER parameter is 2 and an error here (`'x1'` is refused in other words).
 - [ ] An error inside a stored function that a compiled block with a loop calls lacks its `At function` line.

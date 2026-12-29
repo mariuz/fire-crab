@@ -271,12 +271,15 @@ fn stmt<W: Walk>(w: &mut W, s: &mut Stmt) {
                 target(w, t);
             }
         }
-        Stmt::Open(_, r, columns) => {
+        Stmt::Open(_, _, r, columns) => {
             rse(w, r);
             stmt(w, columns);
         }
         Stmt::Close(_) => {}
-        Stmt::Fetch(_, sets) => sets.iter_mut().for_each(|x| stmt(w, x)),
+        Stmt::Fetch(_, way, sets) => {
+            way.iter_mut().for_each(|x| expr(w, &mut x.2));
+            sets.iter_mut().for_each(|x| stmt(w, x));
+        }
         Stmt::CallSub(_, args, outs) => {
             exprs(w, args);
             outs.iter_mut().for_each(|t| target(w, t));
