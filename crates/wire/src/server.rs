@@ -1220,6 +1220,11 @@ struct BatchState {
     bs: BatchStreamState,
     default_segmented: bool,
     blob_map: std::collections::HashMap<[u8; 8], [u8; 8]>,
+    /// the temp blobs this batch's stream made. The client knows them by its
+    /// own ids only and the map is spent with the execute, so nobody can name
+    /// one afterwards: they are given back then ([Database::free_temp_blobs]).
+    /// A restore kept every blob of the file until its commit.
+    own_blobs: Vec<u32>,
     /// TAG_BUFFER_BYTES_SIZE (the client's, or the engine's 16 MB default)
     buffer_bytes: u32,
 }
@@ -1278,6 +1283,7 @@ impl BatchStreamState {
         default_segmented: bool,
         db: &mut Database,
         map: &mut std::collections::HashMap<[u8; 8], [u8; 8]>,
+        own: &mut Vec<u32>,
     ) -> std::io::Result<()> {
         let mut read = |n: usize| read_n(s, dec, n);
         self.take_bytes(&mut read, len, default_segmented, &mut |id, segmented, last, segs| {
@@ -1287,6 +1293,7 @@ impl BatchStreamState {
                     let temp = db.next_temp_blob;
                     db.temp_blobs.insert(temp, TempBlob { stream: !segmented, closed: true, ..TempBlob::default() });
                     map.insert(id, encode_blob_id(0, u64::from(temp)));
+                    own.push(temp);
                     temp
                 }
                 (None, Some(temp)) => temp,
@@ -5448,6 +5455,13 @@ fn write_wait() -> std::time::Duration {
 }
 
 impl Database {
+    /// A batch's own blobs, after its execute ([BatchState::own_blobs])
+    fn free_temp_blobs(&mut self, ids: Vec<u32>) {
+        for id in ids {
+            self.temp_blobs.remove(&id);
+        }
+    }
+
     /// Apply the header changes an attachment's DPB asked for - what
     /// `gfix` IS. Answers what actually moved, for the trace.
     ///
@@ -6398,11 +6412,19 @@ impl Database {
             }
             let seq = pno as usize / per_scn;
             let scn_page = fire_crab_ods::dml::scn_page_no(ps, seq);
-            if let Some(p) = work.page_mut(pno) {
-                p[8..12].copy_from_slice(&scn.to_le_bytes());
+            // (what says so already is left alone: the inventory page was
+            // copied, and written to the disk, for every statement)
+            let era = scn.to_le_bytes();
+            if work.page(pno).is_some_and(|p| p[8..12] != era) {
+                if let Some(p) = work.page_mut(pno) {
+                    p[8..12].copy_from_slice(&era);
+                }
+            }
+            let at = 20 + (pno as usize % per_scn) * 4;
+            if work.page(scn_page).is_some_and(|p| p.get(at..at + 4) == Some(&era[..])) {
+                continue;
             }
             if let Some(sp) = work.page_mut(scn_page) {
-                let at = 20 + (pno as usize % per_scn) * 4;
                 if at + 4 <= ps {
                     sp[at..at + 4].copy_from_slice(&scn.to_le_bytes());
                     if !scns_dirty.contains(&scn_page) {
@@ -52799,12 +52821,10 @@ fn execute_dml_collecting(
             WindowKind::Statement
         },
     );
-    // the temp blobs NOT yet materialised as this statement starts: the
-    // ones it materialises are exactly those that flip
-    let fresh: Vec<u32> = database
-        .as_ref()
-        .map(|d| d.temp_blobs.iter().filter(|(_, tb)| tb.materialised.is_none()).map(|(k, _)| *k).collect())
-        .unwrap_or_default();
+    // the temp blobs THIS statement moves into a row are the ones added to
+    // the list from here on. (It walked every temp blob of the transaction,
+    // for each statement: a load of many blobs took the square of them.)
+    let moved_before = BLOBS_MOVED.with(|m| m.borrow().len());
     // DDL TRIGGERS fire AROUND the statement, inside its own undo
     // window: a BEFORE body's raise stops the statement before it runs,
     // and what an AFTER body writes goes back if the statement is
@@ -52845,12 +52865,20 @@ fn execute_dml_collecting(
         // landed. Earlier statements' materialisations stand (their
         // pages are in the image), as the engine's bli_materialized does.
         if let Some(d) = database.as_mut() {
-            for k in &fresh {
-                if let Some(tb) = d.temp_blobs.get_mut(k) {
-                    tb.materialised = None;
+            BLOBS_MOVED.with(|m| {
+                for k in m.borrow().iter().skip(moved_before) {
+                    if let Some(tb) = d.temp_blobs.get_mut(k) {
+                        tb.materialised = None;
+                    }
                 }
-            }
+            });
         }
+    }
+    // an outer statement keeps what this one moved: it may fail yet
+    if moved_before == 0 {
+        BLOBS_MOVED.with(|m| m.borrow_mut().clear());
+    } else if out.is_err() {
+        BLOBS_MOVED.with(|m| m.borrow_mut().truncate(moved_before));
     }
     undo_window_unwind(database, mark, out.is_err());
     // the statement may have adopted an id (a DDL's wide-view guard put
@@ -105032,6 +105060,12 @@ fn store_blob_param(
 /// `CS_BINARY` (intl.h:97): the charset of every blob that is not text.
 const CS_BINARY: u8 = 1;
 
+thread_local! {
+    /// The temp blobs moved into rows by the statement that runs, and by the
+    /// ones around it ([execute_dml_collecting]).
+    static BLOBS_MOVED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn materialise_temp_blob(
     db: &mut Database,
     work: &mut fire_crab_ods::Image,
@@ -105049,12 +105083,19 @@ fn materialise_temp_blob(
     // a text blob carries the database's charset (UTF8 here), a binary one none
     let charset = if sub_type == 1 { 4 } else { 0 };
     let recno = if tb.stream {
-        let content: Vec<u8> = tb.segments.concat();
+        let joined: Vec<u8>;
+        let content: &[u8] = match tb.segments.as_slice() {
+            [one] => one,
+            many => {
+                joined = many.concat();
+                &joined
+            }
+        };
         fire_crab_blb::create_stream_blob_counted(
             work,
             db.page_size,
             rel,
-            &content,
+            content,
             sub_type,
             charset,
             tb.puts,
@@ -105066,6 +105107,7 @@ fn materialise_temp_blob(
     let perm = encode_blob_id(rel, recno);
     if let Some(tb) = db.temp_blobs.get_mut(&temp) {
         tb.materialised = Some(perm);
+        BLOBS_MOVED.with(|m| m.borrow_mut().push(temp));
     }
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!("[srv] blob temp {} materialised into relation {} as record {}", temp, rel, recno);
@@ -165441,6 +165483,7 @@ fn after_auth(
                         bs: BatchStreamState::default(),
                         default_segmented: false, // DsqlBatch initBlobParameters: isc_bpb_type_stream
                         blob_map: std::collections::HashMap::new(),
+                        own_blobs: Vec::new(),
                         buffer_bytes,
                     },
                 );
@@ -165567,11 +165610,11 @@ fn after_auth(
                 let len = read_int(&mut s, &mut dec)?.max(0) as u64;
                 match (batches.get_mut(&h), database.as_mut()) {
                     (Some(b), Some(db)) => {
-                        let BatchState { bs, default_segmented, blob_map, .. } = b;
+                        let BatchState { bs, default_segmented, blob_map, own_blobs, .. } = b;
                         // the decoder reads what the machine says is on the
                         // wire; a refused stream cannot be consumed, so the
                         // connection ends (as an undecodable message does)
-                        bs.take_packet(&mut s, &mut dec, len, *default_segmented, db, blob_map)?;
+                        bs.take_packet(&mut s, &mut dec, len, *default_segmented, db, blob_map, own_blobs)?;
                         if std::env::var("FC_SRV_TRACE").is_ok() {
                             eprintln!(
                                 "[srv] batch blob stream: stmt {} +{} bytes (pos {}, {} blobs mapped)",
@@ -165609,6 +165652,7 @@ fn after_auth(
                 // whole execute with isc_batch_blob_id before any message
                 // runs
                 let mut map = std::mem::take(&mut b.blob_map);
+                let own_blobs = std::mem::take(&mut b.own_blobs);
                 let slots = b.slots.clone();
                 b.bs = BatchStreamState::default(); // DsqlBatch::cancel: the stream is spent
                 if !map.is_empty() && std::env::var("FC_SRV_TRACE").is_ok() {
@@ -165687,6 +165731,9 @@ fn after_auth(
                         }
                     }
                 }
+                if let Some(db) = database.as_mut() {
+                    db.free_temp_blobs(own_blobs);
+                }
                 last_dml = (0, 0, 0);
                 if std::env::var("FC_SRV_TRACE").is_ok() {
                     eprintln!(
@@ -165739,10 +165786,20 @@ fn after_auth(
                 let h = lazy_obj(read_int(&mut s, &mut dec)?);
                 if x == OP_BATCH_CANCEL {
                     if let Some(b) = batches.get_mut(&h) {
-                        b.msgs.clear(); // IBatch::cancel: the queue, not the batch
+                        // DsqlBatch::cancel: the messages, the blobs and
+                        // their map, not the batch
+                        b.msgs.clear();
+                        b.blob_map.clear();
+                        b.bs = BatchStreamState::default();
+                        let own = std::mem::take(&mut b.own_blobs);
+                        if let Some(db) = database.as_mut() {
+                            db.free_temp_blobs(own);
+                        }
                     }
-                } else {
-                    batches.remove(&h);
+                } else if let Some(b) = batches.remove(&h) {
+                    if let Some(db) = database.as_mut() {
+                        db.free_temp_blobs(b.own_blobs);
+                    }
                 }
                 respond(&mut s, &mut enc, 0)?;
             }

@@ -609,17 +609,20 @@ fn clear_fill_bits(file: &mut crate::Image, page_size: usize, page_no: u32, mask
         Some(no) => vec![no],
         None => crate::pointer::relation_pointer_pages(file, rel),
     };
-    for pp in pps {
-        // (looked at first, and made this image's own only to change it)
-        let page = crate::page_at(file, page_size, pp)
-            .expect("clear_fill_bits: pointer page out of range");
-        let Some(slot) = (0..capacity).find(|s| u32_at(page, 32 + s * 4) == page_no) else { continue };
-        let at = 32 + capacity * 4 + slot;
-        if page[at] & mask != 0 {
-            crate::page_mut(file, page_size, pp)
-                .expect("clear_fill_bits: pointer page out of range")[at] &= !mask;
-        }
-        return;
+    // the page's own sequence says where it is; every slot of every pointer
+    // page is looked through only for one whose sequence is wrong
+    let slot_is = |file: &crate::Image, pp: u32, slot: usize| {
+        crate::page_at(file, page_size, pp).is_some_and(|p| u32_at(p, 32 + slot * 4) == page_no)
+    };
+    let own = sequence % capacity;
+    let found = pps.iter().find(|pp| slot_is(file, **pp, own)).map(|pp| (*pp, own)).or_else(|| {
+        pps.iter().find_map(|pp| (0..capacity).find(|s| slot_is(file, *pp, *s)).map(|s| (*pp, s)))
+    });
+    let Some((pp, slot)) = found else { return };
+    // (looked at first, and made this image's own only to change it)
+    let at = 32 + capacity * 4 + slot;
+    if crate::page_at(file, page_size, pp).is_some_and(|p| p[at] & mask != 0) {
+        crate::page_mut(file, page_size, pp).expect("clear_fill_bits: pointer page out of range")[at] &= !mask;
     }
 }
 
