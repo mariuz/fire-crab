@@ -5,6 +5,7 @@
 tests.bugs.core_0000_test::test_1
 tests.bugs.core_0002_test::test_1
 tests.bugs.core_0010_test::test_1
+tests.bugs.core_0014_test::test_1
 tests.bugs.core_0039_test::test_1
 tests.bugs.core_0058_test::test_1
 tests.bugs.core_0059_test::test_1

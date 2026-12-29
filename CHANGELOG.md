@@ -98,7 +98,8 @@ v0.5.84 (2026-12-29) columns that become texts, faster lookups through views and
 v0.5.85 (2026-12-29) backups over the network, connections that outlast 32,764 statements, faster restores of blobs,
 v0.5.86 (2026-12-29) procedures that call procedures, handlers of one error and explicit cursors on the compiled route,
 v0.5.87 (2026-12-29) declared cursors as the engine has them, totals folded as they are read,
-v0.5.88 (2026-12-29) joins added up a row at a time, subqueries beside aggregates. The full per-increment record is the git
+v0.5.88 (2026-12-29) joins added up a row at a time, subqueries beside aggregates,
+v0.5.89 (2026-12-29) loops over joins a row at a time, CROSS JOIN and computed columns in stored bodies. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -206,6 +207,15 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.89 — 2026-12-29
+
+A loop over a join no longer collects the joined rows first. CROSS JOIN,
+writes to tables with computed columns, and arithmetic of dates compile in
+stored bodies. The full sweep: 697 gates, 31,780 checks the same as the engine.
+One gate had news there: `indexends` measured a scan at -25 ms, because the machine's clock had stepped back.
+It now times with a clock that does not, and passes.
+The upstream suite: 1413 of 2892.
 
 ## 2026-12-29 — joins that feed loops are read a row at a time, CROSS JOIN in bodies, compiled writes beside computed columns (`dsql`, `exe`, `ods`, `wire`)
 
