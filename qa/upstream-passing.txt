@@ -282,6 +282,7 @@ tests.bugs.core_2932_test::test_1
 tests.bugs.core_2943_test::test_1
 tests.bugs.core_2952_test::test_2
 tests.bugs.core_2957_test::test_2
+tests.bugs.core_2965_test::test_1
 tests.bugs.core_2966_test::test_1
 tests.bugs.core_2969_test::test_1
 tests.bugs.core_2974_test::test_1

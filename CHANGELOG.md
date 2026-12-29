@@ -95,7 +95,8 @@ v0.5.81 (2026-12-28) joins under a WHERE as fast as the engine's, FIRST that sto
 v0.5.82 (2026-12-28) procedures and blocks that write by key, EXCEPTION compiled, loops that see what they change as the engine's do,
 v0.5.83 (2026-12-28) every EXECUTE BLOCK compiled, MIN, MAX and FIRST from one end of an index, subqueries in loops as the engine's,
 v0.5.84 (2026-12-29) columns that become texts, faster lookups through views and joins without an index,
-v0.5.85 (2026-12-29) backups over the network, connections that outlast 32,764 statements, faster restores of blobs. The full per-increment record is the git
+v0.5.85 (2026-12-29) backups over the network, connections that outlast 32,764 statements, faster restores of blobs,
+v0.5.86 (2026-12-29) procedures that call procedures, handlers of one error and explicit cursors on the compiled route. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -203,6 +204,13 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.86 — 2026-12-29
+
+EXECUTE PROCEDURE, handlers of GDSCODE, SQLCODE and SQLSTATE, and explicit
+cursors in a body run compiled. A loop in the order of an index judges each row
+as it comes to it, which was a wrong answer. The full sweep: 691 gates, 31,752 checks the same as the engine.
+The upstream suite: 1400 of 2892.
 
 ## 2026-12-29 — procedures that call procedures, handlers of one error, aggregates read once (`exe`, `wire`)
 
