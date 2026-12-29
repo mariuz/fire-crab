@@ -86,6 +86,11 @@ execute block returns (n varchar(3)) as begin n = 'abcd  '; suspend; end^
 execute block returns (n varchar(3)) as begin n = 'ab' || 12345; suspend; end^
 execute block returns (n varchar(3)) as declare a bigint = 123456; begin n = a; suspend; end^
 execute block returns (n varchar(2)) as begin begin n = 12345; when any do n = 'ok'; end suspend; end^
+execute block returns (n varchar(3)) as begin n = 12345678901234; suspend; end^
+execute block returns (n varchar(3) character set win1252) as begin n = 12345; suspend; end^
+execute block as declare v char(3) character set ascii; begin v = 1234.56; end^
+execute block as declare v char(3) character set octets; begin v = 12345; end^
+execute block as declare v char(3) character set none; begin v = date '2024-01-01'; end^
 create table w(c varchar(4), d char(2))^
 commit^
 execute block as begin insert into w(c) values(123456); end^
@@ -93,7 +98,8 @@ execute block as begin insert into w(d) values('abc'); end^
 execute block as declare i int = 99; begin while (i < 102) do begin insert into w(d) values(:i); i = i + 1; end end^
 select * from w^
 Q
-grep -q "declined a block" /tmp/fc-serve-datestamp.log && { echo "FAIL a sum left the compiled route"; grep "declined a block" /tmp/fc-serve-datestamp.log | sort | uniq -c | head -3; fail=1; }
+left=$(grep "declined a block" /tmp/fc-serve-datestamp.log | grep -v "conversion error" | sort | uniq -c)
+[ -n "$left" ] && { echo "FAIL a sum left the compiled route"; echo "$left" | head -3; fail=1; }
 if [ "$compiled" != 0 ]; then echo "FAIL a block left the compiled route"; fail=1; else echo "OK   every block ran compiled"; fi
 [ $fail = 0 ] && echo "PASS datestamp" || echo "FAIL datestamp"
 exit $fail

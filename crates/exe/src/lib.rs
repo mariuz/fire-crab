@@ -4751,11 +4751,11 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
         blr::DT_VARYING | blr::DT_VARYING2 => (false, slot.length as usize),
         _ => return Ok(v),
     };
+    let temporal = matches!(v, Value::Date(_) | Value::Time(_) | Value::Timestamp(..));
     let (t, number) = match v {
         Value::Null => return Ok(v),
         Value::Text(t) => (t, false),
-        // an exact number is its text (cvt.cpp's integer_to_text), where
-        // it fits; one that does not is the engine's string truncation
+        // an exact number is its text (cvt.cpp's integer_to_text)
         Value::Int(n) => (n.to_string(), true),
         Value::Scaled(raw, sc) => (scaled_text(raw, sc), true),
         // as the CAST of one is
@@ -4772,6 +4772,11 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     let bpc = fire_crab_ods::intl::bytes_per_char(fire_crab_ods::intl::charset_id(slot.ttype as i16))
         .max(1) as usize;
     let width = bytes / bpc;
+    // (a number longer than the target's BYTES is a conversion error, one
+    // that has the bytes and not the characters a truncation: measured)
+    if number && !temporal && t.len() > bytes {
+        return Err(format!("conversion error from string \"{}\"", t));
+    }
     let chars: Vec<char> = t.chars().collect();
     let mut out: String = if chars.len() > width {
         if number || chars[width..].iter().any(|&c| c != text_fill(slot)) {

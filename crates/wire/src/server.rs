@@ -84012,7 +84012,9 @@ fn plan_query_inner_at_body(
         let synth = db.as_ref().and_then(|d| expand_listless_inserts(&synth, d)).unwrap_or(synth);
         fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
         fire_crab_dsql::set_source_text(Some(sql.trim().trim_end_matches(';').trim().to_string()));
-        let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &plain_function_arities(db));
+        let plain_funcs = plain_function_arities(db);
+        let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &plain_funcs);
+        let blr = c.as_ref().map(|c| block_body(db, &synth, &plain_funcs, c));
         fire_crab_dsql::set_source_text(None);
         fire_crab_dsql::set_catalog(Vec::new());
         let compiled = c.is_some();
@@ -84058,7 +84060,6 @@ fn plan_query_inner_at_body(
         if c.as_ref().is_some_and(|c| !routine_locked_ok(db, &c.locked_tables)) {
             return None;
         }
-        let blr = c.map(|c| (c.blob, debug_map(&c.debug)));
         return Some(Plan::ExecBlock { source, body_at, in_names, in_descs, blr });
     }
     // EXECUTE PROCEDURE is not a SELECT, but isql prepares and FETCHES
@@ -154813,6 +154814,29 @@ fn exe_after_refusal(database: &Option<Database>, meta: &ProcMeta) -> bool {
     calls_stored_fn(db, &meta.source)
 }
 
+/// The body a block runs, `c` its compile without a character set: in a
+/// database whose default set takes several octets a character, compiled
+/// under that set - a `VARCHAR(3)` there has room for twelve octets, which
+/// decides what a number too long for it is called (measured).
+fn block_body(
+    db: &Option<Database>,
+    synth: &str,
+    funcs: &[(String, usize, usize)],
+    c: &fire_crab_dsql::ProcCompiled,
+) -> (Vec<u8>, DebugMap) {
+    let cs = db.as_ref().map_or(0, db_default_cs);
+    let width = fire_crab_ods::intl::bytes_per_char(cs).max(1) as u16;
+    if width > 1 && synth.to_ascii_uppercase().contains("CHAR") {
+        fire_crab_dsql::set_default_charset(cs as u16, width);
+        let again = fire_crab_dsql::compile_procedure_full_with_funcs(synth, funcs);
+        fire_crab_dsql::set_default_charset(0, 1);
+        if let Some(again) = again {
+            return (again.blob, debug_map(&again.debug));
+        }
+    }
+    (c.blob.clone(), debug_map(&c.debug))
+}
+
 /// `EXECUTE BLOCK AS ... BEGIN ... END` - a procedure with no name and
 /// no catalog row, run where it stands.
 ///
@@ -156590,6 +156614,7 @@ fn parse_execute_block_select(
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
     fire_crab_dsql::set_source_text(Some(s.to_string()));
     let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &plain_funcs);
+    let compiled_body = c.as_ref().map(|c| block_body(db, &synth, &plain_funcs, c));
     fire_crab_dsql::set_source_text(None);
     fire_crab_dsql::set_catalog(Vec::new());
     // A BODY THE BLR COMPILER CANNOT HOLD IS NOT A BLOCK THE ENGINE
@@ -156604,7 +156629,6 @@ fn parse_execute_block_select(
     // reaches - and a body it cannot read still refuses, at execute,
     // with the same bare 42000.
     let compiled = c.is_some();
-    let compiled_body = c.as_ref().map(|c| (c.blob.clone(), debug_map(&c.debug)));
     // ...and a body that DID compile is held to the names it carries, as
     // a procedure's is ([routine_names_ok]): `SELECT NOSUCH FROM T1 INTO N`
     // in a branch never taken is the engine's -206 at prepare - this

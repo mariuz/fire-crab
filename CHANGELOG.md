@@ -222,8 +222,8 @@ it, and triggers, RETURNING and cursors read it as any other. 60,000 such insert
 
 A date beside a timestamp is its midnight, in comparisons and as the key of a hashed join; sums and differences of dates,
 times and timestamps are computed in bodies (days rounded to whole ones, seconds within the day, nine decimals for
-timestamps, measured). A number or a text too long for a text variable is the engine's 22001 with both lengths; a number
-was "conversion error" (22018).
+timestamps, measured). A number too long for a text variable is the engine's error: a conversion error (22018) where it
+passes the variable's bytes, and 22001 with both lengths where it passes only its characters (UTF8).
 
 In RETURNING the written table's own name or alias is the record stored or modified. An alias or a cursor with the name
 of a parameter or a variable no longer refuses the body; a bare variable in a statement still does.

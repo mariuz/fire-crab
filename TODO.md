@@ -444,6 +444,8 @@ tests that met one:
 - [ ] Joins that are still collected before they are read: outer joins, a join that feeds a sort, and one whose loop
       changes a variable the join reads (inner joins under COUNT, SUM, GROUP BY, FIRST n, FOR loops and
       INSERT .. SELECT are walked a row at a time).
+- [ ] `CAST(12345 AS VARCHAR(3))` and `INSERT .. VALUES (12345)` into such a column of a multi-byte set give 22018; the
+      engine gives 22001 there (a number that has the bytes and not the characters), as compiled bodies do.
 - [ ] A computed column that names a column declared after it is accepted here; the engine refuses it (-206).
 - [ ] Assigning a computed column in CREATE PROCEDURE or CREATE TRIGGER is refused as "Dynamic SQL Error", without the
       engine's "attempted update of read-only column" and its line about the BLR (a block has the engine's text).
