@@ -208,6 +208,19 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-30 — INSERT .. SELECT three times faster, outer joins a row at a time, checks that read other rows (`exe`, `wire`)
+
+- `LEFT` and `RIGHT` joins that feed a total, a loop or an INSERT .. SELECT are read a row at a time, as inner joins
+  are since 0.5.89. FULL joins, and joins that feed a sort, are still collected.
+- `INSERT .. SELECT` in the wire server keeps its row's plan and stores up to 256 rows in one working copy, where no
+  row can see the ones before it. 200,000 rows from a join: 1.05 s, it was 3.4 s.
+- **A CHECK that reads other rows was worked out once and remembered**, so INSERT .. SELECT, UPDATE and procedures could
+  store rows that break it: `check ((select count(*) from t) < 5)` let 700 rows in. Each row now asks it anew, and sees
+  the rows before it. A domain's CHECK with a subquery, refused until now, works the same way.
+- `INSERT .. SELECT` of a BLOB into a column of text, a number or a date converts it; text that is not ASCII goes into a
+  text BLOB.
+- Gate `insertrows`; `joinwalk` has 1,000 more joins, most of them LEFT and RIGHT.
+
 ## v0.5.89 — 2026-12-29
 
 A loop over a join no longer collects the joined rows first. CROSS JOIN,

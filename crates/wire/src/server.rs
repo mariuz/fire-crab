@@ -13608,6 +13608,9 @@ AlterDomainRename {
         /// sub_type - 1 for a string, 0 for `_octets`), stored as blobs of
         /// this relation at execute (the engine's blb::move of a temp blob)
         blob_lits: Vec<(usize, Vec<u8>, i16)>,
+        /// the records of more rows, stored after `image` like it
+        /// ([KeptInsert::many])
+        more: Vec<Vec<u8>>,
     },
     /// `UPDATE <t> SET col = <lit|?> [, ...] [WHERE ...]`: literal SET
     /// values are encoded at prepare, parameter ones bind at execute;
@@ -24422,13 +24425,14 @@ fn check_predicates_uncached(
     let mut out = Vec::new();
     for (src, trig) in sources {
         let p = check_predicate(db, db_opt, table, columns, descs, &src)?;
+        let live = extract_subqueries(&src).is_some_and(|(_, subs)| !subs.is_empty()).then_some(src);
         let constraint = cnames
             .iter()
             .find(|(tn, _)| *tn == trig)
             .map(|(_, cn)| cn.clone())
             .unwrap_or_else(|| trig.clone());
         let trigger = if trig.is_empty() { None } else { Some(trig) };
-        out.push(TableCheck { constraint, trigger, pred: p, view: None });
+        out.push(TableCheck { constraint, trigger, pred: p, live, view: None });
     }
     Some(out)
 }
@@ -24527,6 +24531,9 @@ struct TableCheck {
     constraint: String,
     trigger: Option<String>,
     pred: Predicate,
+    /// its source, when it reads more than its row: `pred` is then what it
+    /// was when it was planned, and each row asks anew ([checks_now])
+    live: Option<String>,
     /// a view's WITH CHECK OPTION ([view_check_table_check]): the
     /// vector names the VIEW and an EMPTY constraint (measured:
     /// `Operation violates CHECK constraint  on view or table
@@ -24565,6 +24572,43 @@ struct DomainCheck {
     fid: usize,
     column: String,
     pred: Predicate,
+    /// as [TableCheck::live]
+    live: Option<String>,
+}
+
+/// THE CHECKS THAT READ OTHER ROWS, AS THOSE ARE NOW. The engine runs a CHECK
+/// as a trigger, for each row, over what the rows before it left: a table
+/// whose CHECK counts its own rows takes the first few of an INSERT .. SELECT
+/// and raises at the next.
+fn checks_now(
+    database: &Option<Database>,
+    table: &str,
+    checks: &mut [TableCheck],
+    domain_checks: &mut [DomainCheck],
+) -> Result<(), ExecErr> {
+    let lost = || ExecErr::Text("a CHECK outside this server's surface".into());
+    let db = database.as_ref().ok_or("no database attached")?;
+    let meta = db.relation_meta(table).ok_or_else(lost)?;
+    let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n).ok_or_else(lost)?;
+    let columns: Vec<RelationColumn> = meta.columns.iter().filter(|c| !is_key_col(c)).cloned().collect();
+    bump_exec_epoch();
+    let now = |src: &str| check_predicate(db, database, table, &columns, descs, src).ok_or_else(lost);
+    for c in checks {
+        if let Some(src) = &c.live {
+            c.pred = now(src)?;
+        }
+    }
+    for c in domain_checks {
+        if let Some(src) = &c.live {
+            c.pred = now(src)?;
+        }
+    }
+    Ok(())
+}
+
+/// Does one of a statement's checks read more than its row?
+fn any_live(checks: &[TableCheck], domain_checks: &[DomainCheck]) -> bool {
+    checks.iter().any(|c| c.live.is_some()) || domain_checks.iter().any(|c| c.live.is_some())
 }
 
 /// The domain CHECKs binding a table's columns, in FIELD ORDER - the
@@ -24580,12 +24624,13 @@ struct DomainCheck {
 /// [domain_check_predicates_uncached], held in the metadata cache.
 fn domain_check_predicates(
     db: &Database,
+    db_opt: &Option<Database>,
     table: &str,
     columns: &[RelationColumn],
     descs: &[Descriptor],
 ) -> Option<Vec<DomainCheck>> {
     db.meta_memo("domain-checks", table, || {
-        domain_check_predicates_uncached(db, table, columns, descs)
+        domain_check_predicates_uncached(db, db_opt, table, columns, descs)
     })
     .as_ref()
     .clone()
@@ -24593,6 +24638,7 @@ fn domain_check_predicates(
 
 fn domain_check_predicates_uncached(
     db: &Database,
+    db_opt: &Option<Database>,
     table: &str,
     columns: &[RelationColumn],
     descs: &[Descriptor],
@@ -24700,6 +24746,17 @@ fn domain_check_predicates_uncached(
         // inside a function argument substitutes too: between quotes, a
         // name is itself whatever it is made of
         let bare = &format!("\"{}\"", column.trim_end().replace('"', "\"\""));
+        // (in a subquery the column is the row's, whatever the subquery reads)
+        if extract_subqueries(&t[5..]).is_some_and(|(_, subs)| !subs.is_empty()) {
+            let own = format!("\"{}\"", table.replace('"', "\"\""));
+            if find_word(&mask_literals(&t.to_ascii_uppercase()), table, 0).is_some() || t.contains(&own) {
+                return None; // the table itself, under the same name
+            }
+            let src = format!("CHECK {}", substitute_value_word(&t[5..], &format!("{own}.{bare}")));
+            let pred = check_predicate(db, db_opt, table, columns, descs, &src)?;
+            out.push(DomainCheck { fid: *fid, column, pred, live: Some(src) });
+            continue;
+        }
         let cond = substitute_value_word(&t[5..], bare);
         let negated = format!("NOT {}", cond);
         let toks = tokenize(&negated)?;
@@ -24713,7 +24770,7 @@ fn domain_check_predicates_uncached(
         if !params.is_empty() {
             return None;
         }
-        out.push(DomainCheck { fid: *fid, column, pred: p });
+        out.push(DomainCheck { fid: *fid, column, pred: p, live: None });
     }
     out.sort_by_key(|c| c.fid);
     Some(out)
@@ -47932,7 +47989,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
     // the columns' DOMAIN CHECKs; an unevaluatable one refuses the
     // whole statement, exactly as a table check does
     let domain_checks = timed("plan:domain-checks", || {
-        domain_check_predicates(db, table, &columns, descs)
+        domain_check_predicates(db, db_outer, table, &columns, descs)
     })?;
     let descs = descs.clone();
     let not_null = timed("plan:not-null", || not_null_fids(db, table));
@@ -47974,6 +48031,7 @@ fn plan_insert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
             fk_refs,
             default_fields,
             blob_lits,
+            more: Vec::new(),
         },
         params,
     ))
@@ -51347,7 +51405,7 @@ fn plan_update(sql: &str, db_outer: &Option<Database>) -> Option<(Plan, Vec<Desc
     // DOMAIN CHECKs: the engine validates EVERY validated column of the
     // patched row, not just the SET list's (measured), so the list does
     // not narrow by assignment
-    let domain_checks = domain_check_predicates(db, table, &columns, descs)?;
+    let domain_checks = domain_check_predicates(db, db_outer, table, &columns, descs)?;
     let format_no = *format_no;
     let not_null = not_null_fids(db, table);
     // THE USER TRIGGERS this UPDATE fires ([user_triggers]); None means
@@ -52964,8 +53022,8 @@ where
 /// already wrote behind.
 fn plan_publishing_triggers(plan: &Plan) -> bool {
     let t = match plan {
-        Plan::Update { triggers, fk_children, .. } => {
-            if fk_children.iter().any(|f| f.on_update.synthesises_trigger()) {
+        Plan::Update { triggers, fk_children, checks, domain_checks, .. } => {
+            if fk_children.iter().any(|f| f.on_update.synthesises_trigger()) || any_live(checks, domain_checks) {
                 return true;
             }
             triggers
@@ -54631,7 +54689,7 @@ fn execute_dml_collecting_inner(
             )?;
             (0, 0, 0)
         }
-        Plan::Insert { rel, table, format_no, image, descs, index_ops, param_fields, param_exprs, triggers, trig_cols, gen_fields, gen_exprs, wasted_gens, not_null, checks, domain_checks, fk_refs, default_fields, blob_lits } => {
+        Plan::Insert { rel, table, format_no, image, descs, index_ops, param_fields, param_exprs, triggers, trig_cols, gen_fields, gen_exprs, wasted_gens, not_null, checks, domain_checks, fk_refs, default_fields, blob_lits, more } => {
             let mut image = image.clone();
             // MATERIALISE the temporary blobs the parameters name (blb::move):
             // the closed temp blob's segments land in THIS relation's pages
@@ -54639,15 +54697,24 @@ fn execute_dml_collecting_inner(
             let args: Vec<WireParam> = args
                 .iter()
                 .enumerate()
-                .map(|(slot, a)| -> Result<WireParam, String> { match a {
+                .map(|(slot, a)| -> Result<WireParam, ExecErr> { match a {
                     WireParam::BlobId(b) => {
                         let fid = param_fields.iter().find(|(_, s)| *s == slot).map(|(f, _)| *f);
                         let d = fid.and_then(|f| descs.get(f)).ok_or("field beyond format")?;
                         Ok(WireParam::BlobId(store_blob_param(db, &mut work, *rel, d, b)?))
                     }
+                    // (a text of a known set, as an INSERT .. SELECT has it)
+                    WireParam::TextCs(t, cs) => {
+                        let fid = param_fields.iter().find(|(_, s)| *s == slot).map(|(f, _)| *f);
+                        let Some(d) = fid.and_then(|f| descs.get(f)).filter(|d| d.dtype == dtype::BLOB) else {
+                            return Ok(a.clone());
+                        };
+                        let bytes = blob_literal_bytes(t, *cs, d.scale as u8);
+                        Ok(WireParam::BlobId(store_blob_literal(db, &mut work, *rel, d, &bytes, 1)?))
+                    }
                     other => Ok(other.clone()),
                 } })
-                .collect::<Result<_, String>>()?;
+                .collect::<Result<_, ExecErr>>()?;
             let args = &args[..];
             for (fid, slot) in param_fields {
                 let d = descs.get(*fid).ok_or("field beyond format")?;
@@ -54664,9 +54731,14 @@ fn execute_dml_collecting_inner(
                     Ok(None) => arg,
                     Err(ev) => return Err(ExecErr::Eval(ev)),
                 };
-                match encode_wire_value(d, arg)
-                    .ok_or_else(|| fit_or(d, arg, "parameter type does not match its column"))?
-                {
+                match encode_wire_value(d, arg).ok_or_else(|| {
+                    // a text that is no such value names itself
+                    let said = match arg {
+                        WireParam::Text(t) => insert_literal_error(d, &InsVal::Str(t.clone())),
+                        _ => None,
+                    };
+                    said.map_or_else(|| fit_or(d, arg, "parameter type does not match its column"), ExecErr::Eval)
+                })? {
                     None => {} // NULL: the flag is already set
                     Some(bytes) => {
                         let at = d.offset as usize;
@@ -54891,89 +54963,108 @@ fn execute_dml_collecting_inner(
                 }
                 apply_row_changes(&mut image, descs, &before_row, &row)?;
             }
-            // CHECK constraints FIRST - the engine's PRE-STORE check
-            // triggers fire before the per-field validations (measured:
-            // a NULL NOT NULL column beside a violated table CHECK
-            // reports the CHECK). The stored predicate is the NEGATED
-            // condition, so a match is a violation; an UNKNOWN
-            // (NULL-operand) check passes
-            if !checks.is_empty() {
-                let values = decode_record(&image, descs);
-                for c in checks {
-                    match c.violated(&values) {
-                        Ok(true) => return Err(check_violation_err(table, c)),
-                        Ok(false) => {}
-                        Err(e) => return Err(ExecErr::Eval(e)),
-                    }
+            // (the defaults of more rows are those of the first)
+            let mut more = more.clone();
+            for (fid, _) in default_fields {
+                let d = descs.get(*fid).ok_or("field beyond format")?;
+                let held = d.offset as usize..d.offset as usize + d.length as usize;
+                let flag = 1u8 << (fid % 8);
+                for next in &mut more {
+                    next[held.clone()].copy_from_slice(&image[held.clone()]);
+                    next[fid / 8] = next[fid / 8] & !flag | image[fid / 8] & flag;
                 }
             }
-            // the VALIDATIONS - domain CHECKs and NOT NULL - in FIELD
-            // ORDER, where the engine validates: at store, one walk
-            // over the fields, so an earlier field's violation wins
-            // regardless of kind (measured: field 0's NOT NULL beats
-            // field 1's domain check)
-            validate_row_fields(db, table, &image, descs, domain_checks, not_null)?;
-            // FOREIGN KEY child-side partner check, where the engine
-            // checks at store: the bound row's key must reference an
-            // existing parent row (a NULL component passes)
-            if !fk_refs.is_empty() {
-                let values = decode_record(&image, descs);
-                fk_check_child_row(db, fk_refs, &values, None).map_err(ExecErr::Eval)?;
-            }
             let image = &image;
-            if let Some(a) = affected.as_deref_mut() {
-                a.set_descs(*rel, descs);
-                a.images.push(image.clone());
-                // ...and an EMPTY before-image beside it, so the two
-                // vectors stay parallel. An INSERT has no OLD row -
-                // `RETURNING OLD.x` refuses on one - but a MERGE mixes
-                // inserted and updated rows in ONE answer, where the
-                // engine's OLD is NULL for the inserted ones
-                // ([wrap_returning]'s two_rows).
-                a.old_images.push(Vec::new());
-                a.deleted.push(false);
+            let (mut checks, mut domain_checks) = (std::borrow::Cow::Borrowed(checks), std::borrow::Cow::Borrowed(domain_checks));
+            if any_live(&checks, &domain_checks) {
+                checks_now(database, table, checks.to_mut(), domain_checks.to_mut())?;
+                db = database.as_mut().ok_or("no database attached")?;
             }
-            let out = {
-                // timed as a SCOPE, so the error the write returns is
-                // still the error the statement raises - wrapping it in
-                // a closure that swallowed it into `None` would have
-                // turned every ODS refusal into "insert failed"
-                let _t = TimeSpan::start("exec:insert-record");
-                // where the engine's DPM_store puts it (ods::dpm)
-                fire_crab_ods::dpm::store_first(
-                    &mut work, db.page_size, *rel, *format_no, image, dml_tx(stmt_tx)?,
-                )?
-            };
-            if let Some(a) = affected.as_deref_mut() {
-                a.keys.push(fire_crab_ods::format::record_key(*rel, recno_of(&work, db.page_size, out.page_no, out.slot)?));
-            }
-            if !index_ops.is_empty() {
-                let _t = TimeSpan::start("exec:index-maint");
-                let recno = recno_of(&work, db.page_size, out.page_no, out.slot)?;
-                let values = decode_record(image, descs);
-                for op in index_ops {
-                    // a PARTIAL index holds only the rows its condition takes
-                    if !op.holds(&values)? {
-                        continue;
+            let (checks, domain_checks) = (&checks[..], &domain_checks[..]);
+            for image in std::iter::once(image).chain(&more) {
+                // CHECK constraints FIRST - the engine's PRE-STORE check
+                // triggers fire before the per-field validations (measured:
+                // a NULL NOT NULL column beside a violated table CHECK
+                // reports the CHECK). The stored predicate is the NEGATED
+                // condition, so a match is a violation; an UNKNOWN
+                // (NULL-operand) check passes
+                if !checks.is_empty() {
+                    let values = decode_record(image, descs);
+                    for c in checks {
+                        match c.violated(&values) {
+                            Ok(true) => return Err(check_violation_err(table, c)),
+                            Ok(false) => {}
+                            Err(e) => return Err(ExecErr::Eval(e)),
+                        }
                     }
-                    let (key, all_null) = op
-                        .key_for(&values)
-                        .ok_or_else(|| index_key_err(db, table, op, &values))?;
-                    // only an ALL-NULL key is exempt from uniqueness
-                    // (btr.cpp:5629 key_all_nulls) - and a key held only
-                    // by entries whose records are GONE is not taken
-                    insert_entry_verified(
-                        &mut work,
-                        db.page_size,
-                        *rel,
-                        op,
-                        &key,
-                        recno,
-                        all_null,
-                        key_carries_nan(op, &values),
-                        &stmt_own,
-                    )
-                    .map_err(|e| entry_err_to_exec(db, table, op, &values, e))?;
+                }
+                // the VALIDATIONS - domain CHECKs and NOT NULL - in FIELD
+                // ORDER, where the engine validates: at store, one walk
+                // over the fields, so an earlier field's violation wins
+                // regardless of kind (measured: field 0's NOT NULL beats
+                // field 1's domain check)
+                validate_row_fields(db, table, image, descs, domain_checks, not_null)?;
+                // FOREIGN KEY child-side partner check, where the engine
+                // checks at store: the bound row's key must reference an
+                // existing parent row (a NULL component passes)
+                if !fk_refs.is_empty() {
+                    let values = decode_record(image, descs);
+                    fk_check_child_row(db, fk_refs, &values, None).map_err(ExecErr::Eval)?;
+                }
+                if let Some(a) = affected.as_deref_mut() {
+                    a.set_descs(*rel, descs);
+                    a.images.push(image.clone());
+                    // ...and an EMPTY before-image beside it, so the two
+                    // vectors stay parallel. An INSERT has no OLD row -
+                    // `RETURNING OLD.x` refuses on one - but a MERGE mixes
+                    // inserted and updated rows in ONE answer, where the
+                    // engine's OLD is NULL for the inserted ones
+                    // ([wrap_returning]'s two_rows).
+                    a.old_images.push(Vec::new());
+                    a.deleted.push(false);
+                }
+                let out = {
+                    // timed as a SCOPE, so the error the write returns is
+                    // still the error the statement raises - wrapping it in
+                    // a closure that swallowed it into `None` would have
+                    // turned every ODS refusal into "insert failed"
+                    let _t = TimeSpan::start("exec:insert-record");
+                    // where the engine's DPM_store puts it (ods::dpm)
+                    fire_crab_ods::dpm::store_first(
+                        &mut work, db.page_size, *rel, *format_no, image, dml_tx(stmt_tx)?,
+                    )?
+                };
+                if let Some(a) = affected.as_deref_mut() {
+                    a.keys.push(fire_crab_ods::format::record_key(*rel, recno_of(&work, db.page_size, out.page_no, out.slot)?));
+                }
+                if !index_ops.is_empty() {
+                    let _t = TimeSpan::start("exec:index-maint");
+                    let recno = recno_of(&work, db.page_size, out.page_no, out.slot)?;
+                    let values = decode_record(image, descs);
+                    for op in index_ops {
+                        // a PARTIAL index holds only the rows its condition takes
+                        if !op.holds(&values)? {
+                            continue;
+                        }
+                        let (key, all_null) = op
+                            .key_for(&values)
+                            .ok_or_else(|| index_key_err(db, table, op, &values))?;
+                        // only an ALL-NULL key is exempt from uniqueness
+                        // (btr.cpp:5629 key_all_nulls) - and a key held only
+                        // by entries whose records are GONE is not taken
+                        insert_entry_verified(
+                            &mut work,
+                            db.page_size,
+                            *rel,
+                            op,
+                            &key,
+                            recno,
+                            all_null,
+                            key_carries_nan(op, &values),
+                            &stmt_own,
+                        )
+                        .map_err(|e| entry_err_to_exec(db, table, op, &values, e))?;
+                    }
                 }
             }
             // AFTER INSERT TRIGGERS: the row is stored, so NEW is
@@ -55018,7 +55109,8 @@ fn execute_dml_collecting_inner(
             // before the cascade writes the children, which is where
             // the engine fires its AFTER UPDATE trigger
             let fk_acts = fk_children.iter().any(|f| f.on_update.synthesises_trigger());
-            let publishing = triggers.iter().any(|t| t.needs_db) || fk_acts;
+            let live = any_live(checks, domain_checks);
+            let publishing = triggers.iter().any(|t| t.needs_db) || fk_acts || live;
             let read_formats = formats;
             let formats = &without_key(formats);
             let descs = formats
@@ -55532,6 +55624,22 @@ fn execute_dml_collecting_inner(
                     }
                     apply_row_changes(&mut img, descs, &before_row, &new_row)?;
                 }
+                // (a check that reads other rows finds the ones before this
+                // one written)
+                let (mut checks, mut domain_checks) = (std::borrow::Cow::Borrowed(checks), std::borrow::Cow::Borrowed(domain_checks));
+                let mut _as_it_is = None;
+                if live {
+                    db.install_dirty(work);
+                    if let Some(tx) = stmt_tx {
+                        db.adopt_tx(tx);
+                    }
+                    db.refresh_reader_view();
+                    checks_now(database, table, checks.to_mut(), domain_checks.to_mut())?;
+                    db = database.as_mut().ok_or("no database attached")?;
+                    work = db.work_copy().map_err(ExecErr::Text)?;
+                    _as_it_is = Some(StmtImageGuard::arm(None));
+                }
+                let (checks, domain_checks) = (&checks[..], &domain_checks[..]);
                 // CHECK constraints on the PATCHED row FIRST (negated -
                 // a match is a violation, an UNKNOWN check passes; the
                 // engine's PRE-UPDATE check triggers fire before its
@@ -75819,6 +75927,7 @@ fn view_check_table_check(
         constraint: String::new(),
         trigger: Some(trigger.to_string()),
         pred: p,
+        live: None,
         view: Some(vc.view.clone()),
     })
 }
@@ -144559,6 +144668,157 @@ fn source_calls_run(db: &Option<Database>, src: &Plan, found: &SourceCalls, one_
         })
 }
 
+/// THE PLAN OF AN `INSERT .. SELECT`'S ROW, KEPT FOR THE NEXT ONE. What a
+/// row brings of its own is its values, and those the plan holds in its
+/// record only, so they are written there anew; the rest is the table's.
+struct KeptInsert {
+    plan: Plan,
+    /// per column of the list: its field, and whether it is a parameter
+    targets: Vec<(usize, bool)>,
+    /// no row can see the ones before it: they are stored together
+    many: bool,
+    /// the rows laid and not stored
+    waiting: usize,
+}
+
+/// How many rows are stored together.
+const KEPT_ROWS: usize = 256;
+
+impl KeptInsert {
+    /// None where a row's plan may hold more of the row than its record, or
+    /// where a row may change what the next one's plan would read.
+    fn of(db: &Database, plan: Plan, table: &str, cols: &[String], taken: Vec<bool>) -> Option<KeptInsert> {
+        let Plan::Insert {
+            rel, table: into, descs, blob_lits, triggers, gen_fields, gen_exprs, wasted_gens, param_fields, checks,
+            domain_checks, fk_refs, default_fields, ..
+        } = &plan
+        else {
+            return None;
+        };
+        let many = param_fields.is_empty()
+            && !any_live(checks, domain_checks)
+            && triggers.is_empty()
+            && checks.iter().map(|c| &c.pred).chain(domain_checks.iter().map(|c| &c.pred)).all(reads_own_row)
+            && fk_refs.iter().all(|f| f.other_rel != *rel)
+            && default_fields.iter().all(|(f, _)| descs.get(*f).is_some_and(|d| d.dtype != dtype::BLOB));
+        let drawn = !(gen_fields.is_empty() && gen_exprs.is_empty() && wasted_gens.is_empty());
+        // (a view's row is its table's, under the table's name)
+        if into != table || drawn || !blob_lits.is_empty() || triggers.iter().any(|t| t.needs_db) {
+            return None;
+        }
+        let meta = db.relation_meta(table)?;
+        let fids = cols.iter().map(|c| find_col(&meta.columns, c).map(|rc| rc.field_id as usize));
+        let targets = fids.zip(taken).map(|(f, t)| Some((f?, t))).collect::<Option<_>>()?;
+        Some(KeptInsert { plan, targets, many, waiting: 0 })
+    }
+
+    /// Lay a row's values into the record; false where the row needs a plan
+    /// of its own, which also says what is wrong with it.
+    fn take(&mut self, row: &[Value], binds: &[Option<WireParam>]) -> bool {
+        let Plan::Insert { image, descs, more, .. } = &mut self.plan else { return false };
+        if row.len() != self.targets.len() || self.targets.iter().zip(binds).any(|(t, b)| t.1 != b.is_some()) {
+            return false;
+        }
+        let mut next = image.clone();
+        for (v, &(fid, bound)) in row.iter().zip(&self.targets) {
+            let image = &mut next;
+            let Some(d) = descs.get(fid).filter(|_| !bound) else {
+                if bound {
+                    continue; // (NULL in the record until it is bound)
+                }
+                return false;
+            };
+            let Some(bytes) = kept_value(v, d).and_then(|v| encode_set_value(d, &v)) else { return false };
+            let at = d.offset as usize;
+            // (nothing stays of the value before it)
+            image[at..at + d.length as usize].fill(0);
+            match bytes {
+                None => image[fid / 8] |= 1 << (fid % 8),
+                Some(bytes) => {
+                    image[at..at + bytes.len()].copy_from_slice(&bytes);
+                    image[fid / 8] &= !(1 << (fid % 8));
+                }
+            }
+        }
+        match self.waiting {
+            0 => *image = next,
+            _ => more.push(next),
+        }
+        self.waiting += 1;
+        true
+    }
+
+    /// Store the rows laid.
+    fn store(
+        &mut self,
+        database: &mut Option<Database>,
+        bound: &[WireParam],
+        ctx: &SessionCtx,
+        affected: Option<&mut Affected>,
+    ) -> Result<(), ExecErr> {
+        if std::mem::take(&mut self.waiting) > 0 {
+            execute_dml_collecting(&self.plan, database, bound, ctx, affected)?;
+        }
+        if let Plan::Insert { more, .. } = &mut self.plan {
+            more.clear();
+        }
+        Ok(())
+    }
+}
+
+/// Does a condition read its own row and constants, and nothing else?
+fn reads_own_row(p: &Predicate) -> bool {
+    let constant = |r: &Rhs| {
+        matches!(r, Rhs::Int(_) | Rhs::Num(..) | Rhs::Int128(_) | Rhs::DecFloat34(_) | Rhs::Dbl(_) | Rhs::Str(_) | Rhs::StrKey(_) | Rhs::Oct(_) | Rhs::Null)
+    };
+    p.groups.iter().flatten().all(|t| match t {
+        Term::Cmp(_, _, r) | Term::NumCmp(_, _, r) | Term::TextNumCmp(_, _, r) | Term::Like(_, r, ..) | Term::Starting(_, r, _) => constant(r),
+        Term::IsNull(_) | Term::IsNotNull(_) | Term::Similar(..) | Term::Const(_) | Term::Never | Term::Unknown => true,
+        _ => false,
+    })
+}
+
+/// A BLOB as the value a column of another type (its dtype and charset) is
+/// given: its text, in the set it is in.
+fn blob_text(database: &Option<Database>, rel: u16, num: u64, into: (u8, u8)) -> Option<WireParam> {
+    let db = database.as_ref()?;
+    let image = db.bytes();
+    let binary = rel != 0 && fire_crab_blb::read_blob(&image, db.page_size, rel, num).ok()?.header.sub_type as i16 == 0;
+    let held = BLOB_CTX.with(|c| c.replace(Some((image, db.page_size))));
+    let text = blob_value_text(rel, num);
+    BLOB_CTX.with(|c| c.replace(held));
+    let (mut text, mut cs) = text.ok()?;
+    if !matches!(into.0, dtype::TEXT | dtype::VARYING) {
+        return Some(WireParam::Text(text));
+    }
+    // a BLOB of no text goes through the engine's filter, unless into bytes
+    if binary && into.1 != fire_crab_ods::intl::CS_OCTETS {
+        let octets = fire_crab_ods::intl::carrier_encode(&text)?;
+        text = String::from_utf8(blob_binary_text(&octets)).ok()?;
+        cs = fire_crab_ods::intl::CS_NONE;
+    }
+    Some(WireParam::TextCs(text, cs))
+}
+
+/// The item of a VALUES list that a value's literal is read as; None for one
+/// whose literal is an expression that the column's type has a say in.
+fn kept_value(v: &Value, d: &Descriptor) -> Option<InsVal> {
+    Some(match v {
+        Value::Null => InsVal::Null,
+        _ if matches!(d.dtype, dtype::BLOB | dtype::ARRAY) => return None,
+        Value::Int(n) if *n != i64::MIN => InsVal::Int(*n),
+        Value::Scaled(r, s) if *s < 0 && *r != i64::MIN => InsVal::Dec(*r, *s),
+        Value::Text(t) => InsVal::Str(t.clone()),
+        Value::Bool(b) => InsVal::Bool(*b),
+        Value::Double(x) if d.dtype == dtype::DOUBLE => InsVal::Wire(WireParam::Double(*x)),
+        Value::Float(x) if d.dtype == dtype::REAL => InsVal::Wire(WireParam::Single(*x)),
+        Value::Date(n) if d.dtype == dtype::SQL_DATE => InsVal::Wire(WireParam::Date(*n)),
+        Value::Time(t) if d.dtype == dtype::SQL_TIME => InsVal::Wire(WireParam::Time(*t)),
+        Value::Timestamp(n, t) if d.dtype == dtype::TIMESTAMP => InsVal::Wire(WireParam::Timestamp(*n, *t)),
+        _ => return None,
+    })
+}
+
 /// Run `INSERT INTO <t> (cols) [OVERRIDING ...] SELECT ...`: materialise
 /// the PREPARED source plan's rows, then insert each one as a literal
 /// INSERT through the ordinary path. Returns the row count.
@@ -144694,13 +144954,27 @@ fn insert_select(
 
     let mark = undo_window_push(database, WindowKind::Nested);
     let mut n = 0i32;
+    let mut kept: Option<KeptInsert> = None;
+    // the columns that take a BLOB's text and not the BLOB
+    // (what it is: [blob_text])
+    let texts: Vec<Option<(u8, u8)>> = database
+        .as_ref()
+        .and_then(|d| {
+            let meta = d.relation_meta(table)?;
+            let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
+            let of = |c: &String| {
+                let d = descs.get(find_col(&meta.columns, c)?.field_id as usize)?;
+                (!matches!(d.dtype, dtype::BLOB | dtype::ARRAY)).then_some((d.dtype, fire_crab_ods::intl::charset_id(d.sub_type)))
+            };
+            Some(cols.iter().map(of).collect())
+        })
+        .unwrap_or_default();
     for row in rows {
         let step = (|| -> Result<(), ExecErr> {
             if row.len() != cols.len() {
                 return Err("the SELECT's column count does not match the INSERT's".into());
             }
-            let mut bound: Vec<WireParam> = Vec::new();
-            let vals: Vec<String> = row
+            let binds: Vec<Option<WireParam>> = row
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
@@ -144708,9 +144982,13 @@ fn insert_select(
                     // the store COPIES it (a stored blob) or materialises
                     // it (one this statement computed) - the same path a
                     // client's own blob parameter takes
+                    if let (Value::Blob(r, n), Some(Some(into))) = (v, texts.get(i)) {
+                        if let Some(text) = blob_text(database, *r, *n, *into) {
+                            return Some(text);
+                        }
+                    }
                     if let Value::Blob(r, n) = v {
-                        bound.push(WireParam::BlobId(encode_blob_id(*r, *n)));
-                        return Some("?".to_string());
+                        return Some(WireParam::BlobId(encode_blob_id(*r, *n)));
                     }
                     let cs = src_cs.get(i).copied().unwrap_or(fire_crab_ods::intl::CS_UTF8);
                     // ...and a NON-ASCII UTF8 value too: spelled as a
@@ -144722,8 +145000,7 @@ fn insert_select(
                         && matches!(v, Value::Text(t) if !t.is_ascii());
                     if cs != fire_crab_ods::intl::CS_UTF8 || non_ascii {
                         if let Value::Text(t) = v {
-                            bound.push(WireParam::TextCs(t.clone(), cs));
-                            return Some("?".to_string());
+                            return Some(WireParam::TextCs(t.clone(), cs));
                         }
                     }
                     // a ROUND result binds as its EXACT (raw, scale): every
@@ -144731,8 +145008,7 @@ fn insert_select(
                     // the cohort - ROUND(dp, -2) stores 1E+2, not the 100 a
                     // flattened literal spelled (measured)
                     if let Value::Rounded(r, sc) = v {
-                        bound.push(WireParam::Int(*r, *sc));
-                        return Some("?".to_string());
+                        return Some(WireParam::Int(*r, *sc));
                     }
                     // a NaN / an infinity has no literal at all, so it
                     // binds as the runtime double it is (measured: the
@@ -144742,14 +145018,39 @@ fn insert_select(
                     // refused the row with a bare Dynamic SQL Error)
                     match v {
                         Value::Double(x) if !x.is_finite() => {
-                            bound.push(WireParam::Double(*x));
-                            return Some("?".to_string());
+                            return Some(WireParam::Double(*x));
                         }
                         Value::Float(f) if !f.is_finite() => {
-                            bound.push(WireParam::Single(*f));
-                            return Some("?".to_string());
+                            return Some(WireParam::Single(*f));
                         }
                         _ => {}
+                    }
+                    None
+                })
+                .collect();
+            // A ROW LIKE THE ONE BEFORE IT differs in its values only: the
+            // plan stays, and they go into its record ([KeptInsert])
+            let fits = kept.as_mut().is_some_and(|k| k.take(&row, &binds));
+            if let Some(k) = kept.as_mut() {
+                if fits {
+                    if let Some(d) = database.as_mut() {
+                        flush_minted_blobs(d);
+                    }
+                    if k.many && k.waiting < KEPT_ROWS {
+                        return Ok(());
+                    }
+                    let bound: Vec<WireParam> = binds.into_iter().flatten().collect();
+                    return k.store(database, &bound, ctx, affected.as_deref_mut());
+                }
+                // (the rows before this one come first, and what is wrong with them)
+                k.store(database, &[], ctx, affected.as_deref_mut())?;
+            }
+            let vals: Vec<String> = row
+                .iter()
+                .zip(&binds)
+                .map(|(v, b)| {
+                    if b.is_some() {
+                        return Some("?".to_string());
                     }
                     // a DOUBLE has no literal spelling that keeps its
                     // type - it travels as a cast over its shortest
@@ -144797,7 +145098,10 @@ fn insert_select(
             // order, which is the order the engine's RETURNING cursor
             // answered in the probe. On a row failure the local
             // Affected is dropped with the error - no phantom rows.
+            let taken: Vec<bool> = binds.iter().map(Option::is_some).collect();
+            let bound: Vec<WireParam> = binds.into_iter().flatten().collect();
             execute_dml_collecting(&plan, database, &bound, ctx, affected.as_deref_mut())?;
+            kept = database.as_ref().and_then(|d| KeptInsert::of(d, plan, table, cols, taken));
             Ok(())
         })();
         if let Err(e) = step {
@@ -144805,6 +145109,10 @@ fn insert_select(
             return Err(e);
         }
         n += 1;
+    }
+    if let Some(Err(e)) = kept.as_mut().map(|k| k.store(database, &[], ctx, affected)) {
+        undo_window(database, mark);
+        return Err(e);
     }
     undo_window_unwind(database, mark, false);
     Ok(n)
@@ -184468,6 +184776,7 @@ mod tests {
             fk_refs: Vec::new(),
             default_fields: Vec::new(),
             blob_lits: Vec::new(),
+            more: Vec::new(),
         };
         let delete = Plan::Delete {
             triggers: Vec::new(),
@@ -184651,6 +184960,7 @@ mod tests {
                 fk_refs: Vec::new(),
                 default_fields: Vec::new(),
                 blob_lits: Vec::new(),
+                more: Vec::new(),
             })
         };
         let update = || {
