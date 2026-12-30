@@ -405,6 +405,9 @@ pub struct Snapshot {
     /// old_number), read by TRA_snapshot_state ahead of the snapshot).
     /// They count even though they are at or past `limit`.
     pub committed_own: Vec<u64>,
+    /// alive for as long as any copy of this snapshot is: what its owner
+    /// asks to know whether a version may still be read under it
+    pub hold: Option<std::sync::Arc<()>>,
 }
 
 impl Snapshot {
@@ -430,7 +433,7 @@ impl Snapshot {
                 }
             }
         }
-        Snapshot { limit, active, committed_own: Vec::new() }
+        Snapshot { limit, active, committed_own: Vec::new(), hold: None }
     }
 
     /// Was transaction `tx` committed as of this snapshot?

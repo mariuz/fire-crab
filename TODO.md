@@ -465,8 +465,16 @@ tests that met one:
       into a NUMERIC(9,2), the engine 3.00; `SET SM = ..` ['1.999999999 '] raises, the engine stores 2.
 - [ ] `SET F = ..` of a FLOAT column in a block is not compiled. DOUBLEs below 2.2e-308 are 0 in the engine; a literal
       `7e-300` in an INSERT .. SELECT is refused.
-- [ ] `UPDATE .. WHERE EXISTS (.. AND U.N < ? + 1)` runs its subquery for each row; without the `?` it is read once as a
-      set, some 20 times faster.
+- [ ] An EXISTS in an UPDATE or DELETE over two keys, or with a join, OR, BETWEEN or a quoted text in it, still runs for each row
+      (`corr_whole_text` takes one table and plain conjuncts).
+- [ ] `MERGE .. WHEN MATCHED AND EXISTS (..)`: refused with a `?`, and 7 s for 3000 rows without (the engine 0.6 s).
+- [ ] `EXISTS (.. COALESCE(U.N, ?) < ? + 1)` is refused.
+- [ ] `WHERE EXISTS (.. 10 / U.Z ..) AND ID > ?`: the engine asks `ID > ?` first and may not divide by zero.
+- [ ] An INSERT or a DELETE of one row with its commit takes 26 ms here, 13 on the engine: one sync more.
+- [ ] A server killed while a table grows can leave pages in a pointer page that `gfix` calls errors (v0.5.93 did, in the second of
+      its rounds); not seen since the flush orders data pages, and not looked for in the taking of pages itself.
+- [ ] Not collected at a transaction's end: tables with an expression or partial index, system tables, a savepoint undone
+      inside a transaction (until it ends).
 - [ ] `MERGE .. RETURNING` into a view is refused where a branch deletes or a trigger writes.
 - [ ] The executor does not read `CURRENT_TRANSACTION` (blr_internal_info 2); CURRENT_CONNECTION it does.
 - [ ] `UPDATE T SET ID = ID + 1` that ends in a duplicate key reports the rows of its whole pass and not those before
@@ -935,9 +943,9 @@ What it takes to make it a workflow, in the order to do it:
             entries and the inventory, not byte for byte (Rust writes a page whole, jump nodes
             regenerated, where the engine edits it); then garbage collection between two requests; a record stored WITHOUT a known place and then
             changed still goes down in its last state only; the wire server rewrites its own version too
-            (`modify_first`, `erase_first`; `qa/serve-real-ownversion.sh`) - but a rollback and a
-            savepoint undone still leave their versions to the collector where the engine's undo log
-            takes them off the pages at once; the wire server's INSERT, UPDATE and DELETE go through `ods::dpm` (`store_first`,
+            (`modify_first`, `erase_first`; `qa/serve-real-ownversion.sh`), and collects on the pages
+            it wrote when its transaction ends (`gc::collect_pages`; the engine's undo log takes a
+            savepoint's off at once); the wire server's INSERT, UPDATE and DELETE go through `ods::dpm` (`store_first`,
             `modify_first`, `erase_first` - nothing remembered between statements); DDL's catalog rows,
             the GTT purge and `gbak`-style restore still through `ods::dml`'s first-fit; plain indexes are kept by `apply_changes` (the engine's entries exactly, 22
             workloads) - unique / key / expression / partial indexes still refuse there, and the executor

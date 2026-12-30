@@ -57,7 +57,7 @@ const DPG_ORPHAN: u8 = 0x01;
 const DPG_FULL: u8 = 0x02;
 const DPG_LARGE: u8 = 0x04;
 const DPG_SWEPT: u8 = 0x08;
-const DPG_SECONDARY: u8 = 0x10;
+pub const DPG_SECONDARY: u8 = 0x10;
 
 const PPG_EOF: u8 = 1;
 const PPG_DP_FULL: u8 = 0x01;

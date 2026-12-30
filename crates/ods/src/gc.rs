@@ -747,6 +747,8 @@ struct IndexGc {
     indexes: Vec<(u8, Vec<(u16, u16)>, bool, bool)>,
     formats: Vec<(u8, Vec<crate::format::Descriptor>)>,
     recs: u64,
+    /// an index of the relation is not among them: its entries stay
+    partial: bool,
 }
 
 /// What is happening to a record's versions, which decides the keys
@@ -769,17 +771,20 @@ impl IndexGc {
         let irt = crate::btr::find_index_root(file, page_size, rel)?;
         let plain = crate::btw::IRT_UNIQUE | crate::btw::IRT_DESCENDING | crate::btw::IRT_FOREIGN | crate::btw::IRT_PRIMARY;
         let mut indexes = Vec::new();
+        let mut partial = false;
         for e in irt.entries() {
+            partial |= e.root_page != 0;
             if e.root_page == 0 || e.state != crate::btr::IRT_NORMAL || e.flags & !plain != 0 || e.key_count == 0 {
                 continue;
             }
             let Some((segs, _)) = crate::btw::index_segments(file, page_size, rel, e.id, e.key_count as usize) else { continue };
             indexes.push((e.id, segs, e.flags & crate::btw::IRT_DESCENDING != 0, e.flags & crate::btw::IRT_UNIQUE != 0));
         }
-        if indexes.is_empty() {
+        partial &= irt.entries().filter(|e| e.root_page != 0).count() != indexes.len();
+        if indexes.is_empty() && !partial {
             return None;
         }
-        Some(IndexGc { indexes, formats: crate::relation_formats(file, page_size, rel), recs: crate::format::max_recs_per_dp(page_size) })
+        Some(IndexGc { indexes, formats: crate::relation_formats(file, page_size, rel), recs: crate::format::max_recs_per_dp(page_size), partial })
     }
 
     /// A version's key in one index; `None` when it cannot be built -
@@ -905,6 +910,74 @@ pub fn sweep(
     page_size: usize,
     is_held: &dyn Fn(u64) -> bool,
 ) -> Result<SweepOutcome, String> {
+    pass(file, page_size, is_held, &|_| true, None)
+}
+
+/// [sweep] beside transactions that still read: `seen` answers whether
+/// every living snapshot sees what a transaction committed. Where one does
+/// not, the versions behind that transaction's stay for it.
+pub fn sweep_beside(
+    file: &mut crate::Image,
+    page_size: usize,
+    is_held: &dyn Fn(u64) -> bool,
+    seen: &dyn Fn(u64) -> bool,
+) -> Result<SweepOutcome, String> {
+    pass(file, page_size, is_held, seen, None)
+}
+
+/// Collect on the data pages a transaction has written, once it has ended:
+/// what a rollback left (the engine takes it off by its undo log) and what
+/// a commit put out of every reader's sight (`seen`, as [sweep_beside]).
+/// User relations only, and only those whose every index [IndexGc] keeps -
+/// a record number is used again as soon as its line is free, and must not
+/// be named by an entry of the record that is gone. A transaction still
+/// active is left alone, whoever holds it.
+pub fn collect_pages(
+    file: &mut crate::Image,
+    page_size: usize,
+    pages: &[u32],
+    seen: &dyn Fn(u64) -> bool,
+) -> Result<SweepOutcome, String> {
+    let mut of: std::collections::BTreeMap<u16, Vec<u32>> = std::collections::BTreeMap::new();
+    for &n in pages {
+        let Some(p) = file.page(n).filter(|p| p[0] == crate::PageType::Data as u8) else { continue };
+        let rel = crate::u16_at(p, 20);
+        // (most pages hold nothing to collect: an INSERT's)
+        let garbage = DataPage::decode(p).is_some_and(|dp| {
+            dp.records().any(|r| r.flags & (flags::CHAIN | flags::FRAGMENT | flags::BLOB) == 0 && (r.back_page != 0 || r.flags & flags::DELETED != 0))
+        });
+        if rel >= 128 && (garbage || dead_inserts(file, page_size, n)) {
+            of.entry(rel).or_default().push(n);
+        }
+    }
+    if of.is_empty() {
+        return Ok(SweepOutcome::default());
+    }
+    pass(file, page_size, &|_| true, seen, Some(&of))
+}
+
+/// Does a data page hold a record of a transaction that is dead?
+fn dead_inserts(file: &crate::Image, page_size: usize, page: u32) -> bool {
+    let Some(tips) = TipChain::read(file, page_size) else { return false };
+    let mut last = 0;
+    file.page(page).and_then(DataPage::decode).is_some_and(|dp| {
+        dp.records().any(|r| {
+            if r.flags & (flags::CHAIN | flags::FRAGMENT | flags::BLOB) != 0 || r.transaction == last {
+                return false;
+            }
+            last = r.transaction;
+            last != 0 && tips.state(last) == Some(TxState::Dead)
+        })
+    })
+}
+
+fn pass(
+    file: &mut crate::Image,
+    page_size: usize,
+    is_held: &dyn Fn(u64) -> bool,
+    seen: &dyn Fn(u64) -> bool,
+    only: Option<&std::collections::BTreeMap<u16, Vec<u32>>>,
+) -> Result<SweepOutcome, String> {
     let mut out = SweepOutcome::default();
     // the sweeper's `tra_oldest`: the oldest interesting transaction as
     // the header has it when the sweep begins (`check_swept`)
@@ -912,15 +985,27 @@ pub fn sweep(
     let mut stale_marked: Vec<u64> = Vec::new();
     // relation names, for resolving SYSTEM relations' computed formats
     // when a version's blob fields need decoding
-    let names: std::collections::HashMap<u16, String> =
-        crate::list_relations(file, page_size).into_iter().collect();
-    for rel in relations_of(file, page_size) {
-        let pages = relation_data_pages(file, page_size, rel);
+    let names: std::collections::HashMap<u16, String> = match only {
+        None => crate::list_relations(file, page_size).into_iter().collect(),
+        Some(_) => Default::default(),
+    };
+    // (a pass over some pages changes no transaction's state)
+    let begun = only.map(|_| file.clone());
+    let known = begun.as_ref().and_then(|f| TipChain::read(f, page_size));
+    let rels = only.map_or_else(|| relations_of(file, page_size), |o| o.keys().copied().collect());
+    for rel in rels {
+        let pages = match only {
+            None => relation_data_pages(file, page_size, rel),
+            Some(o) => o[&rel].clone(),
+        };
         // the page work is the engine's: a version goes as `delete_record`
         // takes it (`DPM_delete` - the page's count, its full mark, an
         // emptied page out of the relation and back in the inventory)
         let mut hints = crate::dpm::Hints::default();
         let index_gc = IndexGc::of(file, page_size, rel);
+        if only.is_some() && index_gc.as_ref().is_some_and(|g| g.partial) {
+            continue;
+        }
         let mut unkey = |file: &mut crate::Image, dp_no: u32, slot: u16, what: Going| {
             index_gc.as_ref().map_or(0, |g| g.collect(file, page_size, rel, dp_no, slot, what))
         };
@@ -932,7 +1017,10 @@ pub fn sweep(
                 .and_then(DataPage::decode)
                 .map(|dp| dp.records().any(|r| r.flags & flags::BLOB != 0))
                 .unwrap_or(false)
-        });
+        }) || only.is_some()
+            && crate::relation_formats(file, page_size, rel)
+                .iter()
+                .any(|(_, descs)| descs.iter().any(|d| d.dtype == crate::format::dtype::BLOB));
         out.relations_swept += 1;
         for dp_no in pages {
             let Some(dp) = crate::page_at(file, page_size, dp_no).and_then(DataPage::decode) else {
@@ -954,8 +1042,14 @@ pub fn sweep(
                         out.chains_skipped += 1;
                         continue 'heads;
                     }
-                    let tips = TipChain::read(file, page_size)
-                        .ok_or("no transaction inventory to sweep against")?;
+                    let read;
+                    let tips = match &known {
+                        Some(t) => t,
+                        None => {
+                            read = TipChain::read(file, page_size).ok_or("no transaction inventory to sweep against")?;
+                            &read
+                        }
+                    };
                     let state = if head.transaction == 0 {
                         Some(TxState::Committed)
                     } else {
@@ -1209,6 +1303,8 @@ pub fn sweep(
                             out.versions_removed += 1;
                             // loop: judge the promoted head
                         }
+                        // a living snapshot reads what is behind it
+                        Some(TxState::Committed) if !seen(head.transaction) => continue 'heads,
                         Some(TxState::Committed) => {
                             if head.flags & flags::DELETED != 0 {
                                 // an expunge: the stub, its whole chain,
@@ -1350,10 +1446,13 @@ pub fn sweep(
             // here for the next sweep?
             // (not of a page it has just emptied: the pointer page calls
             // that one empty, and `DPM_next` steps over it)
-            if crate::page_at(file, page_size, dp_no).is_some_and(|p| crate::u16_at(p, 22) != 0) {
+            if only.is_none() && crate::page_at(file, page_size, dp_no).is_some_and(|p| crate::u16_at(p, 22) != 0) {
                 crate::dpm::check_swept(file, page_size, rel, dp_no, oldest, &mut hints)?;
             }
         }
+    }
+    if only.is_some() {
+        return Ok(out);
     }
     // the header: nothing below next is interesting any more - the
     // engine lands oldest-active and oldest-snapshot at next and

@@ -212,6 +212,24 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-30 — old versions go when their transaction ends (`ods`, `wire`)
+
+- `gfix -sweep` TOOK ROWS FROM AN OPEN SNAPSHOT: 500 rows it read before were 200 after the sweep. Versions a living
+  snapshot reads stay now (`gc::sweep_beside`, `DbGate::live_snapshots`).
+- THE FILE GREW WITH EVERY UPDATE AND EVERY ROLLBACK, and each scan of the table with it: 60 rounds over 3000 rows went
+  from 314 pages to 1849 and an UPDATE beside an EXISTS from 0.1 s to 1.4 s. A transaction's end collects on the pages
+  it wrote (`gc::collect_pages`, the sweep's own page work): a rollback's versions, and those behind a committed
+  version that every living snapshot sees. A few pages wait for more, for 32 transactions at most, and pages a snapshot
+  holds for a later one. Left to the sweep as before: tables with an expression or partial index, system tables, temporary
+  ones.
+- `UPDATE` / `DELETE .. WHERE EXISTS (.. U.ID = T.ID AND U.N < ? + 1)` read the inner table by a request for each row. After as many rows
+  as it has pages it is read once for its keys (`corr_exists_held`): 0.44 s to 0.04 over 20,000 rows, the engine 0.02.
+- A flush writes the pages of old versions before the records that point at them, and a collection's the other way round:
+  the records, the pointer page, the page given up, the inventory. A server killed 40 times amid updates and rollbacks of
+  4000 rows lost none, and `gfix` finds warnings only.
+- Gate `garbage`: 157 answers beside the engine's, then readers and writers at once with every snapshot read twice over,
+  and the engine's `gfix` over the files.
+
 ## v0.5.93 — 2026-12-30
 
 `WHERE D > ? * 2` over any numeric column, and a `?` under an operator in a

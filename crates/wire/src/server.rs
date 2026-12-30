@@ -5054,6 +5054,13 @@ struct Database {
     private: Vec<std::sync::Arc<[u8]>>,
     /// have they changed since the monitoring tables were told?
     private_news: std::cell::Cell<bool>,
+    /// the pages written since garbage was last collected
+    /// ([Database::collect_written])
+    written: std::collections::BTreeSet<u32>,
+    /// transactions ended since then
+    uncollected: u32,
+    /// the image being flushed is a collection's ([flush_careful])
+    collecting: bool,
     /// the metadata cache of an attachment that has them
     private_meta: std::sync::Arc<crate::mdc::DbMetadata>,
     /// may that cache answer for this transaction's own DDL, and how many
@@ -5331,9 +5338,22 @@ struct DbGate {
     /// the attachments a `DELETE FROM MON$ATTACHMENTS` named, by id:
     /// each finds itself here at its next request
     killed: std::sync::Mutex<Vec<i32>>,
+    /// the snapshots transactions of this file read under, each for as
+    /// long as its hold lives ([Database::take_snapshot])
+    snapshots: std::sync::Mutex<Vec<(std::sync::Weak<()>, fire_crab_ods::tra::Snapshot)>>,
+    /// pages with versions a snapshot still held when their transaction
+    /// ended: a later end tries them again
+    held_back: std::sync::Mutex<std::collections::BTreeSet<u32>>,
 }
 
 impl DbGate {
+    /// The snapshots still read under.
+    fn live_snapshots(&self) -> Vec<fire_crab_ods::tra::Snapshot> {
+        let mut s = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        s.retain(|(w, _)| w.strong_count() > 0);
+        s.iter().map(|(_, s)| s.clone()).collect()
+    }
+
     /// Was the database shut down under an attachment that began at `mine`?
     fn kicked(&self, mine: u64) -> bool {
         mine < self.kick_gen.load(std::sync::atomic::Ordering::SeqCst)
@@ -6087,6 +6107,7 @@ impl Database {
             limit: u64::MAX,
             active: self.autonomous_ids.iter().map(|&id| u64::from(id)).collect(),
             committed_own: Vec::new(),
+            hold: None,
         })
     }
 
@@ -6370,7 +6391,7 @@ impl Database {
         }
         self.stamp_page_scns(&mut work);
         let flushed = self.shared.flushed();
-        timed("flush", || flush_careful(&self.path, &flushed, &work, self.page_size))?;
+        timed("flush", || flush_careful(&self.path, &flushed, &work, self.page_size, self.collecting))?;
         self.install_flushed(work);
         Ok(())
     }
@@ -6384,7 +6405,8 @@ impl Database {
     /// chained on a level-0. One SCN page covers (page_size-20)/4
     /// pages; pages beyond it are stamped on the page only (a database
     /// that large is the next slice's measurement, not a guess here).
-    fn stamp_page_scns(&self, work: &mut fire_crab_ods::Image) {
+    /// Answers the pages that differ from the installed image.
+    fn stamp_page_scns(&self, work: &mut fire_crab_ods::Image) -> Vec<u32> {
         let base = self.bytes();
         let ps = self.page_size;
         // A DATA PAGE WRITTEN TO IS NO LONGER SWEPT - for every writer,
@@ -6396,14 +6418,14 @@ impl Database {
             fire_crab_ods::dpm::unsweep(work, ps, &changed);
         }
         if ps < 28 || work.num_pages() < 3 {
-            return;
+            return Vec::new();
         }
         let scn = u32::from_le_bytes(
             work.page(0).and_then(|p| p.get(8..12)).map(|b| [b[0], b[1], b[2], b[3]]).unwrap_or_default(),
         );
         let changed = work.changed_pages(&base);
         if changed.is_empty() {
-            return;
+            return changed;
         }
         // Every page's slot lives on the SCN page that OWNS it: page N
         // sits on SCN page N / pagesPerSCN (page 2 for the first, seq *
@@ -6416,7 +6438,7 @@ impl Database {
         // nobody reads, while page 2041 itself is an SCN page.
         let per_scn = fire_crab_ods::dml::pages_per_scn(ps);
         let mut scns_dirty: Vec<u32> = Vec::new();
-        for pno in changed {
+        for &pno in &changed {
             if pno == 0 {
                 continue; // the header IS the era
             }
@@ -6460,6 +6482,7 @@ impl Database {
                 sp[at..at + 4].copy_from_slice(&scn.to_le_bytes());
             }
         }
+        changed
     }
 
     /// A STATEMENT'S WRITE STOPS AT THE POOL. Its pages are installed
@@ -6481,9 +6504,106 @@ impl Database {
     fn install_dirty(&mut self, work: fire_crab_ods::Image) {
         let mut work = work;
         if !self.apart {
-            self.stamp_page_scns(&mut work);
+            let changed = self.stamp_page_scns(&mut work);
+            self.written.extend(changed);
         }
         self.install(work);
+    }
+
+    /// A snapshot of the inventory as it stands, known to [DbGate] from
+    /// the moment it is taken: whoever collects garbage finds it there, or
+    /// it was taken later and sees all that was committed by then.
+    fn take_snapshot(&self) -> fire_crab_ods::tra::Snapshot {
+        let mut known = self.attachments.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut snap = fire_crab_ods::tra::Snapshot::capture(&self.bytes(), self.page_size);
+        known.retain(|(w, _)| w.strong_count() > 0);
+        let hold = std::sync::Arc::new(());
+        known.push((std::sync::Arc::downgrade(&hold), snap.clone()));
+        snap.hold = Some(hold);
+        snap
+    }
+
+    /// The transaction has ended, on the disk too: collect on the pages it
+    /// wrote. A rollback's versions go at once - no reader ever saw them,
+    /// and the engine takes them off by its undo log - and so do the ones
+    /// behind a committed version every living snapshot sees. Left to a
+    /// sweep they made the file grow with every UPDATE, and each scan of
+    /// the table with it. What a snapshot still holds waits in
+    /// [DbGate::held_back] for a later transaction's end. The pages go to
+    /// the disk in a flush of their own, after the one that ended the
+    /// transaction.
+    fn collect_written(&mut self) {
+        /// waiting pages looked at per transaction end
+        const RETRIED: usize = 256;
+        /// ...and kept at most
+        const KEPT: usize = 65_536;
+        // A FEW PAGES WAIT FOR MORE: an index page thinned out is one more
+        // write, with a sync of its own, in the next commit's flush - for
+        // a row deleted per transaction, a third of what that costs
+        const FEW: usize = 24;
+        const ENDS: u32 = 32;
+        self.uncollected += 1;
+        if self.written.len() < FEW && self.uncollected < ENDS {
+            return;
+        }
+        self.uncollected = 0;
+        let mut pages: Vec<u32> = std::mem::take(&mut self.written).into_iter().collect();
+        if pages.is_empty() || self.apart || !self.private.is_empty() || self.is_read_only() {
+            return;
+        }
+        let gate = std::sync::Arc::clone(&self.attachments);
+        {
+            let mut held = gate.held_back.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..RETRIED {
+                match held.pop_first() {
+                    Some(p) => pages.push(p),
+                    None => break,
+                }
+            }
+        }
+        pages.sort_unstable();
+        pages.dedup();
+        if self.take_write_side().is_err() {
+            return;
+        }
+        arm_collations(Some(self));
+        let snaps = gate.live_snapshots();
+        let waits = std::cell::Cell::new(false);
+        let seen = |tx: u64| {
+            let all = snaps.iter().all(|s| s.sees(tx));
+            waits.set(waits.get() || !all);
+            all
+        };
+        let mut work = self.bytes().as_ref().clone();
+        match fire_crab_ods::gc::collect_pages(&mut work, self.page_size, &pages, &seen) {
+            Ok(out) if out.versions_removed > 0 => {
+                // pages taken since the last flush, by a statement beside
+                // or by this, want the other order: not now
+                if takes_pages(&self.shared.flushed(), &work) {
+                    waits.set(true);
+                } else {
+                    self.collecting = true;
+                    let flushed = self.flush_and_install(work);
+                    self.collecting = false;
+                    if let (Err(e), true) = (flushed, trace_on()) {
+                        eprintln!("[srv] garbage not written: {e}");
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if trace_on() {
+                    eprintln!("[srv] garbage left to the sweep: {e}");
+                }
+            }
+        }
+        self.write = None;
+        if waits.get() {
+            let mut held = gate.held_back.lock().unwrap_or_else(|e| e.into_inner());
+            if held.len() < KEPT {
+                held.extend(pages);
+            }
+        }
     }
 
     /// Put whatever is dirty on the disk, without touching any
@@ -7400,6 +7520,9 @@ fn load_database(path: &str) -> Option<Database> {
             did_ddl: false,
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
+            written: Default::default(),
+            uncollected: 0,
+            collecting: false,
             private_meta: crate::mdc::private(),
             settled: Default::default(),
             catalog_moves: Default::default(),
@@ -44586,7 +44709,7 @@ fn reset_session(database: &mut Option<Database>, ctx: &SessionCtx) -> Result<bo
     fire_db_triggers(database, ctx, DB_TRIG_CONNECT).map_err(of_trigger)?;
     if had_tx {
         if let Some(db) = database.as_mut() {
-            db.snapshot = snapshot.then(|| fire_crab_ods::tra::Snapshot::capture(&db.bytes(), db.page_size));
+            db.snapshot = snapshot.then(|| db.take_snapshot());
             db.note_tx_begun();
         }
         fire_db_triggers(database, ctx, DB_TRIG_TX_START).map_err(of_trigger)?;
@@ -49647,7 +49770,9 @@ impl Database {
         let held = move |tx: u64| {
             u32::try_from(tx).map(|t| locks.transaction_is_held(t)).unwrap_or(true)
         };
-        let out = fire_crab_ods::gc::sweep(&mut work, self.page_size, &held)
+        let snaps = self.attachments.live_snapshots();
+        let seen = |tx: u64| snaps.iter().all(|s| s.sees(tx));
+        let out = fire_crab_ods::gc::sweep_beside(&mut work, self.page_size, &held, &seen)
             .map_err(HeaderDpbErr::Other)?;
         self.sweeping = true;
         let flushed = self.flush_and_install(work);
@@ -56452,6 +56577,17 @@ fn execute_dml_collecting_inner(
     Ok(counts)
 }
 
+/// Is a page free by the inventory of `before` and taken by `after`'s?
+fn takes_pages(before: &fire_crab_ods::Image, after: &fire_crab_ods::Image) -> bool {
+    after.num_pages() != before.num_pages()
+        || after.changed_pages(before).into_iter().any(|p| match (before.page(p), after.page(p)) {
+            (Some(b), Some(a)) if a[0] == 2 => {
+                b.iter().zip(a).skip(fire_crab_ods::pip::PIP_BITS_OFFSET).any(|(b, a)| b & !a != 0)
+            }
+            _ => false,
+        })
+}
+
 /// Flush a modified database image to disk THE WAY THE ENGINE DOES: one
 /// page at a time, in an order where every page a reader might follow is
 /// already there.
@@ -56476,7 +56612,12 @@ fn execute_dml_collecting_inner(
 /// with no sync under Forced Writes: for as long as that write took, the
 /// only copy of the database was in this process's memory.) Only a file
 /// that SHRANK, or one with no baseline, is still written whole.
-fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_ods::Image, page_size: usize) -> Result<(), String> {
+///
+/// Two data pages may also wait for each other: the page that takes an old
+/// version for the page whose record points at it. So the pages of back
+/// versions go first - and last in a flush that has COLLECTED them, after
+/// the records that no longer point there.
+fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_ods::Image, page_size: usize, collected: bool) -> Result<(), String> {
     // FC_NO_CAREFUL restores the whole-file write. It exists for the
     // GATE, for the same reason FC_NO_INDEX does: an assertion that the
     // ordering happened is worth nothing unless it can be seen not to.
@@ -56526,6 +56667,34 @@ fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_od
     order.extend(cache.write_order().iter().copied().filter(|p| *p < old_end));
     if order.is_empty() {
         return Ok(()); // nothing changed
+    }
+    let is_data = |p: u32| after.page(p).is_some_and(|b| b[0] == fire_crab_ods::PageType::Data as u8);
+    let holds_old = |p: u32| after.page(p).is_some_and(|b| b[1] & fire_crab_ods::dpm::DPG_SECONDARY != 0);
+    let grown = (after.num_pages() as u32).saturating_sub(old_end) as usize;
+    for part in [0..grown.min(order.len()), grown.min(order.len())..order.len()] {
+        let at: Vec<usize> = part.filter(|i| is_data(order[*i])).collect();
+        let mut pages: Vec<u32> = at.iter().map(|i| order[*i]).collect();
+        pages.sort_by_key(|p| holds_old(*p) == collected);
+        for (i, p) in at.into_iter().zip(pages) {
+            order[i] = p;
+        }
+    }
+    // A COLLECTION FREES PAGES, and what frees one goes the other way round
+    // (dpm.epp: "pip -> pp -> deallocated page -> prior_page"): the records
+    // that pointed into it, the pointer page that names it, the page
+    // itself, the inventory that calls it free. In the order pages are
+    // taken in, a crash left them free and still named.
+    let freeing = |p: u32| match after.page(p).map_or(0, |b| b[0]) {
+        1 => 0,
+        5 if !holds_old(p) => 1,
+        6 | 7 => 2,
+        4 => 3,
+        2 => 5,
+        3 => 6,
+        _ => 4,
+    };
+    if collected {
+        order.sort_by_key(|p| freeing(*p));
     }
     // FORCED WRITES IS AN OPEN MODE, NOT AN FSYNC PER WRITE. The first
     // version of this flush synced every page unconditionally, which is
@@ -56585,7 +56754,10 @@ fn flush_careful(path: &str, before: &fire_crab_ods::Image, after: &fire_crab_od
     let mut syncs = 0usize;
     if forced {
         let type_of = |p: u32| after.page(p).and_then(|b| b.first().copied()).unwrap_or(0);
-        let levels = fire_crab_cch::write_levels(old, type_of);
+        let levels = match collected {
+            false => fire_crab_cch::write_levels(old, type_of),
+            true => old.chunk_by(|a, b| freeing(*a) == freeing(*b)).map(|l| l.to_vec()).collect(),
+        };
         for batch in std::iter::once(tail.to_vec()).chain(levels) {
             if batch.is_empty() {
                 continue;
@@ -126597,6 +126769,11 @@ impl Expr {
                 }
             }
             Expr::CorrSub { text, outer, args, kind, cache, .. } => {
+                if let CorrKind::Exists { negated } = kind.as_ref() {
+                    if let Some(found) = corr_exists_held(text, outer, args, cache, values)? {
+                        return Ok(Value::Bool(found != *negated));
+                    }
+                }
                 let rows = corr_rows(text, outer, args, cache, values)?;
                 match kind.as_ref() {
                     CorrKind::Scalar => {
@@ -133248,6 +133425,21 @@ struct CorrCache {
     /// the rows a membership was asked of last, and their keys once it is
     /// asked of the same rows again ([corr_held])
     held: Option<(std::sync::Arc<Vec<Value>>, Option<HeldInts>)>,
+    /// how an EXISTS is answered in this epoch ([corr_exists_held])
+    whole: WholeSet,
+}
+
+/// The inner side of an EXISTS, read once in place of a probe per outer row.
+#[derive(Default)]
+enum WholeSet {
+    /// not looked at yet
+    #[default]
+    New,
+    /// asked per row until this many tuples were
+    After(usize, String),
+    Keys(std::collections::HashSet<i64>),
+    /// this body is asked per row
+    Never,
 }
 
 /// Whole numbers a subquery gave, to look one up in, and whether a NULL is
@@ -133277,6 +133469,7 @@ impl CorrCache {
         self.rows.clear();
         self.unbound = false;
         self.held = None;
+        self.whole = WholeSet::New;
         self.bytes = 0;
     }
 }
@@ -133760,6 +133953,152 @@ fn corr_rows(
         c.insert(key, rc.clone());
     }
     Ok(rc)
+}
+
+/// `EXISTS (SELECT .. FROM R WHERE R.K = <outer column> AND ..)` for one
+/// outer row out of R's keys, read ONCE: a probe per outer row costs a
+/// request each, the set one pass over R. The rows are asked one by one
+/// until as many were as R has data pages, so the pass never costs much more
+/// than the probes before it. `Ok(None)`: ask per row - the pass is not
+/// worth it yet, the body has another shape, or the pass itself failed (a
+/// row no probe would have reached may hold the value that raises).
+fn corr_exists_held(
+    text: &str,
+    outer: &[(usize, Expr, Descriptor)],
+    args: &[WireParam],
+    cache: &std::sync::Arc<std::sync::Mutex<CorrCache>>,
+    values: &[Value],
+) -> Result<Option<bool>, EvalErr> {
+    let [(out, e, d)] = outer else { return Ok(None) };
+    if !matches!((d.dtype, d.scale), (dtype::SHORT | dtype::LONG | dtype::INT64, 0)) {
+        return Ok(None);
+    }
+    let sql = {
+        let Ok(mut c) = cache.lock() else { return Ok(None) };
+        let epoch = EXEC_EPOCH.with(|c| c.get());
+        if c.epoch != epoch {
+            c.epoch = epoch;
+            c.clear();
+        }
+        match &mut c.whole {
+            WholeSet::Never => return Ok(None),
+            WholeSet::Keys(set) => {
+                return Ok(match e.eval(values)? {
+                    Value::Int(k) => Some(set.contains(&k)),
+                    Value::Null => Some(false),
+                    _ => None,
+                })
+            }
+            WholeSet::New => {
+                c.whole = corr_whole_shape(text, *out).map_or(WholeSet::Never, |(n, sql)| WholeSet::After(n, sql));
+                return Ok(None);
+            }
+            WholeSet::After(n, _) if *n > 0 => {
+                *n -= 1;
+                return Ok(None);
+            }
+            WholeSet::After(_, sql) => std::mem::take(sql),
+        }
+    };
+    let ptr = SUBQ_DB.with(|c| c.get());
+    // SAFETY: as in [corr_rows]
+    let rows = ptr.and_then(|p| corr_rows_bound(&sql, &[], args, unsafe { &*p }));
+    let set = rows.and_then(|rows| {
+        rows.into_iter()
+            .filter(|v| !matches!(v, Value::Null))
+            .map(|v| match v {
+                Value::Int(k) => Some(k),
+                _ => None,
+            })
+            .collect::<Option<std::collections::HashSet<i64>>>()
+    });
+    if trace_on() {
+        eprintln!("[srv] corrsub whole: {:?} -> {:?}", sql, set.as_ref().map(|s| s.len()));
+    }
+    let Ok(mut c) = cache.lock() else { return Ok(None) };
+    c.whole = set.map_or(WholeSet::Never, WholeSet::Keys);
+    drop(c);
+    corr_exists_held(text, outer, args, cache, values)
+}
+
+/// The pass [corr_exists_held] makes over an EXISTS body - its keys, under
+/// what is left of its WHERE - and the probes to wait for first.
+fn corr_whole_shape(text: &str, out: usize) -> Option<(usize, String)> {
+    /// a table of more data pages is probed: its keys are not held
+    const MAX_PAGES: u64 = 8192;
+    let ptr = SUBQ_DB.with(|c| c.get())?;
+    // SAFETY: as in [corr_rows]
+    let db = unsafe { &*ptr }.as_ref()?;
+    let (table, sql) = corr_whole_text(text, out)?;
+    let rel = db.relation_meta(&table)?.id;
+    let pages = fire_crab_ods::pointer::relation_primary_data_pages(&db.bytes(), db.page_size, rel);
+    (1..=MAX_PAGES).contains(&pages).then(|| (pages.max(64) as usize, sql))
+}
+
+/// `SELECT .. FROM R WHERE R.K = FC$OUT<i> AND <rest>` as R's name and
+/// `SELECT R.K FROM R WHERE <rest>`. Only over one table, a WHERE of plain
+/// conjuncts, and nothing that may answer otherwise the next time it runs.
+fn corr_whole_text(text: &str, out: usize) -> Option<(String, String)> {
+    if !text.is_ascii() || text.contains(['\'', '"']) {
+        return None;
+    }
+    let up = text.to_ascii_uppercase();
+    let b = up.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$');
+    let mut i = 0;
+    let mut selects = 0;
+    while i < b.len() {
+        if !word(b[i]) {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < b.len() && word(b[i]) {
+            i += 1;
+        }
+        let called = up[i..].trim_start().starts_with('(');
+        match &up[s..i] {
+            "SELECT" => selects += 1,
+            "OR" if paren_depth_at(&up, s) == 0 => return None,
+            "BETWEEN" | "CASE" | "NEXT" | "UNION" | "GROUP" | "HAVING" | "ORDER" | "ROWS" | "OFFSET" | "FETCH" | "SKIP"
+            | "DISTINCT" | "PLAN" | "JOIN" | "WITH" | "FOR" | "OVER" => return None,
+            "AND" | "OR" | "NOT" | "IN" | "WHERE" | "CAST" | "COALESCE" | "ABS" | "NUMERIC" | "DECIMAL" => {}
+            _ if called => return None,
+            _ => {}
+        }
+    }
+    let (proj, table_s, where_s, None, None, None) = split_query(text)? else { return None };
+    if selects != 1 || proj.contains('?') {
+        return None;
+    }
+    let (from, joins) = parse_from(table_s)?;
+    if !joins.is_empty() || table_s.contains(['(', ',', '?']) {
+        return None;
+    }
+    let where_s = where_s?;
+    let up = where_s.to_ascii_uppercase();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut at = 0;
+    while let Some(p) = find_word_depth0(&up, "AND", at) {
+        parts.push(where_s[at..p].trim());
+        at = p + 3;
+    }
+    parts.push(where_s[at..].trim());
+    let mark = format!("FC$OUT{out}");
+    let key = |p: &str| -> Option<String> {
+        let (l, r) = p.split_once('=')?;
+        let (l, r) = (l.trim(), r.trim());
+        let k = if r == mark { l } else { (l == mark).then_some(r)? };
+        let name = |n: &str| n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.bytes().all(word);
+        (k != mark && k.split('.').count() <= 2 && k.split('.').all(name)).then(|| k.to_string())
+    };
+    let k = parts.iter().position(|p| key(p).is_some())?;
+    let col = key(parts.remove(k))?;
+    if parts.iter().any(|p| p.contains("FC$OUT")) {
+        return None;
+    }
+    let rest = if parts.is_empty() { String::new() } else { format!(" WHERE {}", parts.join(" AND ")) };
+    Some((from.table.to_string(), format!("SELECT {col} FROM {table_s}{rest}")))
 }
 
 /// [corr_rows]' answer by the BLR route, the outer row's values BOUND: the
@@ -145091,6 +145430,9 @@ fn end_transaction(database: &mut Option<Database>, outcome: TxEnd) -> Result<()
     // one. What the failure must NOT do is disappear - see the doc
     // comment above.
     db.end_write();
+    if r.is_ok() {
+        db.collect_written();
+    }
     r
 }
 
@@ -164624,7 +164966,7 @@ fn after_auth(
                     db.snapshot = if read_committed {
                         None
                     } else {
-                        Some(fire_crab_ods::tra::Snapshot::capture(&db.bytes(), db.page_size))
+                        Some(db.take_snapshot())
                     };
                     if std::env::var("FC_SRV_TRACE").is_ok() {
                         eprintln!(
@@ -164766,10 +165108,7 @@ fn after_auth(
                         db.snapshot = if spec.read_committed {
                             None
                         } else {
-                            Some(fire_crab_ods::tra::Snapshot::capture(
-                                &db.bytes(),
-                                db.page_size,
-                            ))
+                            Some(db.take_snapshot())
                         };
                     }
                     publish_txs(&database, attach_id);
@@ -174494,6 +174833,9 @@ mod tests {
             did_ddl: false,
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
+            written: Default::default(),
+            uncollected: 0,
+            collecting: false,
             private_meta: crate::mdc::private(),
             settled: Default::default(),
             catalog_moves: Default::default(),
@@ -174820,6 +175162,9 @@ mod tests {
             did_ddl: false,
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
+            written: Default::default(),
+            uncollected: 0,
+            collecting: false,
             private_meta: crate::mdc::private(),
             settled: Default::default(),
             catalog_moves: Default::default(),
@@ -178239,6 +178584,9 @@ mod tests {
             did_ddl: false,
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
+            written: Default::default(),
+            uncollected: 0,
+            collecting: false,
             private_meta: crate::mdc::private(),
             settled: Default::default(),
             catalog_moves: Default::default(),
@@ -188362,6 +188710,9 @@ mod tests {
             did_ddl: false,
             private: Vec::new(),
             private_news: std::cell::Cell::new(false),
+            written: Default::default(),
+            uncollected: 0,
+            collecting: false,
             private_meta: crate::mdc::private(),
             settled: Default::default(),
             catalog_moves: Default::default(),
@@ -189713,6 +190064,30 @@ mod tests {
         // the literal a correlated INT128 outer value travels as reads back
         let d = Descriptor { dtype: dtype::INT128, scale: 0, length: 16, sub_type: 0, flags: 0, offset: 0 };
         assert_eq!(corr_literal(&Value::Int128(i128::MIN, 0), &d).unwrap(), format!("CAST('{}' AS NUMERIC(38))", min));
+    }
+
+    #[test]
+    fn corr_whole_text_takes_one_table_and_plain_conjuncts() {
+        let whole = |t: &str| corr_whole_text(t, 0).map(|(_, s)| s);
+        assert_eq!(
+            whole("SELECT FIRST 1 1 FROM U WHERE U.K = FC$OUT0 AND U.N < ? + 1").as_deref(),
+            Some("SELECT U.K FROM U WHERE U.N < ? + 1")
+        );
+        assert_eq!(whole("SELECT FIRST 1 1 FROM U X WHERE FC$OUT0 = X.K").as_deref(), Some("SELECT X.K FROM U X"));
+        for no in [
+            "SELECT 1 FROM U WHERE U.K = FC$OUT0 OR U.N < 1",
+            "SELECT 1 FROM U WHERE U.K = FC$OUT0 + 1",
+            "SELECT 1 FROM U WHERE U.K >= FC$OUT0",
+            "SELECT 1 FROM U WHERE NOT U.K = FC$OUT0",
+            "SELECT 1 FROM U WHERE U.K = FC$OUT0 AND U.N < FC$OUT0",
+            "SELECT 1 FROM U WHERE U.K = FC$OUT0 AND U.N < RAND()",
+            "SELECT 1 FROM U WHERE U.K = FC$OUT0 AND U.N BETWEEN 1 AND 2",
+            "SELECT 1 FROM U, W WHERE U.K = FC$OUT0",
+            "SELECT 1 FROM P(1) WHERE K = FC$OUT0",
+            "SELECT 1 FROM U WHERE U.K = FC$OUT0 AND U.N IN (SELECT 1 FROM W)",
+        ] {
+            assert_eq!(whole(no), None, "{no}");
+        }
     }
 
     #[test]
