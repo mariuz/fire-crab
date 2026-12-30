@@ -101,7 +101,8 @@ v0.5.87 (2026-12-29) declared cursors as the engine has them, totals folded as t
 v0.5.88 (2026-12-29) joins added up a row at a time, subqueries beside aggregates,
 v0.5.89 (2026-12-29) loops over joins a row at a time, CROSS JOIN and computed columns in stored bodies,
 v0.5.90 (2026-12-30) INSERT .. SELECT three times faster, checks that read other rows, WITH CHECK OPTION,
-v0.5.91 (2026-12-30) MERGE compiled and its wrong writes fixed, CREATE DATABASE keeps the file that is there. The full per-increment record is the git
+v0.5.91 (2026-12-30) MERGE compiled and its wrong writes fixed, CREATE DATABASE keeps the file that is there,
+v0.5.92 (2026-12-30) numbers read as the operator reads them, DOUBLE beside NUMERIC a hundred times faster. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -209,6 +210,16 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.92 — 2026-12-30
+
+A text or double bound under arithmetic is read as the operator reads it, not at
+the column's scale. A DOUBLE goes into a NUMERIC(38), and one beside a NUMERIC
+is compiled.
+The full sweep: 702 gates, 31,832 checks the same as the engine.
+One gate had news there: `coalescesib` still recorded three parameter descriptions as different, and they
+now match. They are checks now, and the gate passes.
+The upstream suite: 1422 of 2892.
 
 ## 2026-12-30 — how an operator reads a number (`wire`, `exe`)
 
