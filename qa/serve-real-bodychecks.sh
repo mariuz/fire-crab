@@ -152,7 +152,7 @@ echo "create database '127.0.0.1/$PORT:$DB' user '$U' password '$P'; create tabl
 took() { # <statement>: forty times, in ms
     local a b sql=$'set autoddl off;\nset term ^;\n'
     for i in $(seq 40); do sql+="${1//#/$i}^"$'\n'; done
-    a=$(date +%s%N); "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" <<< "$sql" >/dev/null 2>&1; b=$(date +%s%N)
+    a=$(awk '{printf "%d", $1 * 1000000000}' /proc/uptime); "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$DB" <<< "$sql" >/dev/null 2>&1; b=$(awk '{printf "%d", $1 * 1000000000}' /proc/uptime)
     echo $(((b - a) / 1000000))
 }
 whole=$(took 'select sum(k) from t')
