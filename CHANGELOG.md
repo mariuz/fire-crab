@@ -209,6 +209,20 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-30 — MERGE compiled, and written by record (`dsql`, `exe`, `wire`)
+
+- A `MERGE` INTO A TABLE WITHOUT A PRIMARY KEY could write a row several times: where one row of the source matched
+  several of the target, each pair wrote all of them (`SET V = V + 1` over four such rows added four to each). A pair
+  now writes its own record, in every table.
+- A plain `MERGE` is compiled and run by the BLR executor: 3,000 rows took 3.7 s.
+- In stored bodies: RETURNING .. INTO in every branch, `BY TARGET`, `BY SOURCE` (over a derived source too), `INSERT
+  VALUES` without a list, DEFAULT, several branches of a kind with no condition - the engine's bytes.
+- RETURNING's rows come in the join's order and `NEW.<col>` is named as the engine names it. A bare name both sides have
+  is 42702. After an error `Records affected` tells the rows written before it, for `INSERT .. SELECT` too.
+- A target read first (`BY SOURCE` and no INSERT) and matched twice: the engine tests the second pair against the row
+  the first one wrote, and may pass; here it is "Multiple source records cannot match the same target".
+- Gate `mergewalk` (`merge-random.py`: 600 random statements); 21 cells in `dsql-proc-blr`.
+
 ## v0.5.90 — 2026-12-30
 
 A CHECK that reads other rows asks them for each row: until now rows that

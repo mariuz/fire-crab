@@ -13730,6 +13730,8 @@ AlterDomainRename {
         /// literal value, which decides whether the conversion would flip
         /// the verdict ([nullif_double_flips_slot]).
         param_slots: Vec<(Descriptor, bool, bool, Option<Option<f64>>)>,
+        /// the statement as the body of a block, compiled ([merge_compiled])
+        blr: Option<Vec<u8>>,
     },
     /// `DELETE FROM <t> [WHERE ...]`: op_execute rewrites each matching
     /// primary record as a deleted stub over its version chain
@@ -34078,14 +34080,22 @@ fn expand_listless_inserts(text: &str, db: &Database) -> Option<String> {
     let mut from = 0usize;
     while let Some(ins) = find_word(&masked, "INSERT", from) {
         from = ins + "INSERT".len();
-        let Some(into) = find_word(&masked, "INTO", from) else { continue };
-        if !masked[from..into].trim().is_empty() {
-            continue;
-        }
+        // (a MERGE's branch names no table: it is the MERGE's)
+        let branch = masked[from..].trim_start().starts_with("VALUES");
+        let into = if branch {
+            let mut at = None;
+            while let Some(m) = find_word(&masked[..ins], "MERGE", at.map_or(0, |a| a + "MERGE".len())) {
+                at = Some(m);
+            }
+            at.and_then(|m| find_word(&masked, "INTO", m))
+        } else {
+            find_word(&masked, "INTO", from).filter(|&i| masked[from..i].trim().is_empty())
+        };
+        let Some(into) = into else { continue };
         let name_at = into + "INTO".len();
         let name_at = name_at + (masked[name_at..].len() - masked[name_at..].trim_start().len());
         let Some((table, used)) = scan_canon_ref(&text[name_at..], 0, 1, false) else { continue };
-        let after = name_at + used;
+        let after = if branch { from } else { name_at + used };
         let rest = masked[after..].trim_start();
         if !(rest.starts_with("VALUES") || rest.starts_with("SELECT")) {
             continue; // a column list (or something else) follows
@@ -45451,21 +45461,8 @@ fn wrap_returning(
     let post_ambiguous = |name: &str| {
         if let Plan::Merge { source_sql, src_alias, .. } = &plan {
             let from = source_sql.trim();
-            let from = from.get(14..).filter(|_| from.to_ascii_uppercase().starts_with("SELECT * FROM "));
-            let first = match from.map(str::trim_start) {
-                Some(f) if f.starts_with('(') => format!("derived table \"{}\"", src_alias),
-                Some(f) => {
-                    let t = f.split_whitespace().next().unwrap_or("");
-                    let n = canon_relation_name(dbr, t).unwrap_or_else(|| t.to_ascii_uppercase());
-                    format!("table \"PUBLIC\".\"{}\"", n)
-                }
-                None => return,
-            };
-            let e = EvalErr::AmbiguousField {
-                first,
-                second: format!("table \"PUBLIC\".\"{}\"", canon),
-                name: name.to_string(),
-            };
+            let Some(from) = from.get(14..).filter(|_| from.to_ascii_uppercase().starts_with("SELECT * FROM ")) else { return };
+            let e = merge_ambiguous(dbr, from.trim_start(), src_alias, &canon, name);
             PREPARE_REFUSAL.with(|r| *r.borrow_mut() = Some(e));
         }
     };
@@ -45485,18 +45482,17 @@ fn wrap_returning(
         }
         _ => false,
     };
-    // ...and if ANY branch deletes, `NEW.<col>` stops being a COLUMN even
-    // where it keeps the column's type: the engine folds it to an
-    // expression that is NULL on a deleted row, so the describe names it
-    // CONSTANT with NO table origin. Probed three ways - a delete-only
-    // merge names CONSTANT and types CHAR(1) NONE, a MIXED merge names
-    // CONSTANT and types the column, and a merge with NO delete branch
-    // names the column itself with `table: T`.
-    let merge_any_delete = match &plan {
-        Plan::Merge { matched, by_source, .. } => {
-            matched.iter().any(|(_, a)| matches!(a, MergeAction::Delete))
-                || by_source.iter().any(|(_, a)| matches!(a, MergeAction::Delete))
-        }
+    // ...and where the FIRST branch deletes, `NEW.<col>` is described as that
+    // branch's NULL: named CONSTANT, with no table origin, its type the
+    // column's (from the branches that have one). First means in the order the
+    // engine keeps them - matched, not matched by target, not matched by
+    // source - and not as written (measured on 2182 over nine mixtures).
+    let merge_new_constant = match &plan {
+        Plan::Merge { matched, not_matched, by_source, .. } => match (matched.first(), not_matched.is_empty()) {
+            (Some((_, a)), _) => matches!(a, MergeAction::Delete),
+            (None, false) => false,
+            (None, true) => matches!(by_source.first(), Some((_, MergeAction::Delete))),
+        },
         _ => false,
     };
     // THE ROW CONTEXTS OF `RETURNING`, measured on Firebird 6:
@@ -46072,11 +46068,11 @@ fn wrap_returning(
         // A `NEW.<col>` UNDER A MERGE THAT CAN DELETE IS AN EXPRESSION,
         // not that column: the engine names it CONSTANT and gives it no
         // table origin, because on a deleted row it answers NULL rather
-        // than the column's value (see [merge_any_delete]).
+        // than the column's value (see [merge_new_constant]).
         // ...and an UPSERT's `OLD.<col>` likewise: NULL wherever the insert
         // half produced the row, so the engine names it CONSTANT with the
         // column's own type and no table (measured)
-        let new_expr = (new_qual && merge_any_delete) || (old_ctx && upsert);
+        let new_expr = (new_qual && merge_new_constant) || (old_ctx && upsert);
         cols.push(ProjCol {
             name: if new_expr { "CONSTANT".to_string() } else { c.name.clone() },
             fname: if new_expr { Some("CONSTANT".to_string()) } else { None },
@@ -52599,6 +52595,17 @@ thread_local! {
     static DML_PROGRESS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// [DML_PROGRESS] of a statement that writes through others - an INSERT
+    /// .. SELECT, a MERGE: the rows inserted, updated and deleted before it
+    /// raised.
+    static DML_FAILED: std::cell::Cell<(i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+fn dml_failed_set(counts: (i32, i32, i32)) {
+    DML_FAILED.with(|c| c.set(counts));
+}
+
 /// Record how far the running DML has got ([DML_PROGRESS]).
 fn dml_progress_set(n: usize) {
     DML_PROGRESS.with(|c| c.set(i32::try_from(n).unwrap_or(i32::MAX)));
@@ -52872,6 +52879,7 @@ fn execute_dml(
     ctx: &SessionCtx,
 ) -> Result<(i32, i32, i32), ExecErr> {
     dml_progress_set(0);
+    dml_failed_set((0, 0, 0));
     // SET TIME ZONE touches no page - it is the session's own state
     // (att_current_timezone), and every execute route lands here
     if let Plan::SetTimeZone { zone } = plan {
@@ -55082,7 +55090,8 @@ fn execute_dml_collecting_inner(
                 db = database.as_mut().ok_or("no database attached")?;
             }
             let (checks, domain_checks) = (&checks[..], &domain_checks[..]);
-            for image in std::iter::once(image).chain(&more) {
+            for (done, image) in std::iter::once(image).chain(&more).enumerate() {
+                dml_progress_set(done);
                 // CHECK constraints FIRST - the engine's PRE-STORE check
                 // triggers fire before the per-field validations (measured:
                 // a NULL NOT NULL column beside a violated table CHECK
@@ -144796,6 +144805,8 @@ struct KeptInsert {
     many: bool,
     /// the rows laid and not stored
     waiting: usize,
+    /// how many of the rows laid were not stored when one of them failed
+    lost: usize,
 }
 
 /// How many rows are stored together.
@@ -144826,7 +144837,7 @@ impl KeptInsert {
         let meta = db.relation_meta(table)?;
         let fids = cols.iter().map(|c| find_col(&meta.columns, c).map(|rc| rc.field_id as usize));
         let targets = fids.zip(taken).map(|(f, t)| Some((f?, t))).collect::<Option<_>>()?;
-        Some(KeptInsert { plan, targets, many, waiting: 0 })
+        Some(KeptInsert { plan, targets, many, waiting: 0, lost: 0 })
     }
 
     /// Lay a row's values into the record; false where the row needs a plan
@@ -144873,8 +144884,13 @@ impl KeptInsert {
         ctx: &SessionCtx,
         affected: Option<&mut Affected>,
     ) -> Result<(), ExecErr> {
-        if std::mem::take(&mut self.waiting) > 0 {
-            execute_dml_collecting(&self.plan, database, bound, ctx, affected)?;
+        let laid = std::mem::take(&mut self.waiting);
+        if laid > 0 {
+            dml_progress_set(0);
+            if let Err(e) = execute_dml_collecting(&self.plan, database, bound, ctx, affected) {
+                self.lost = laid.saturating_sub(dml_progress().max(0) as usize);
+                return Err(e);
+            }
         }
         if let Plan::Insert { more, .. } = &mut self.plan {
             more.clear();
@@ -145072,6 +145088,7 @@ fn insert_select(
     let mark = undo_window_push(database, WindowKind::Nested);
     let mut n = 0i32;
     let mut kept: Option<KeptInsert> = None;
+    let mut laid = 0i32; // (the row in hand, where it is with those waiting)
     // the columns that take a BLOB's text and not the BLOB
     // (what it is: [blob_text])
     let texts: Vec<Option<(u8, u8)>> = database
@@ -145087,6 +145104,7 @@ fn insert_select(
         })
         .unwrap_or_default();
     for row in rows {
+        laid = 0;
         let step = (|| -> Result<(), ExecErr> {
             if row.len() != cols.len() {
                 return Err("the SELECT's column count does not match the INSERT's".into());
@@ -145150,6 +145168,7 @@ fn insert_select(
             let fits = kept.as_mut().is_some_and(|k| k.take(&row, &binds));
             if let Some(k) = kept.as_mut() {
                 if fits {
+                    laid = 1;
                     if let Some(d) = database.as_mut() {
                         flush_minted_blobs(d);
                     }
@@ -145223,12 +145242,14 @@ fn insert_select(
         })();
         if let Err(e) = step {
             undo_window(database, mark);
+            dml_failed_set((n + laid - kept.map_or(0, |k| k.lost as i32), 0, 0));
             return Err(e);
         }
         n += 1;
     }
     if let Some(Err(e)) = kept.as_mut().map(|k| k.store(database, &[], ctx, affected)) {
         undo_window(database, mark);
+        dml_failed_set((n - kept.map_or(0, |k| k.lost as i32), 0, 0));
         return Err(e);
     }
     undo_window_unwind(database, mark, false);
@@ -145239,6 +145260,64 @@ fn insert_select(
 /// RefAction it names. "NO ACTION" is its OWN rule, not RESTRICT - the
 /// engine stores what was written, so a backup taken from a NO ACTION
 /// key restores to a NO ACTION key.
+/// The names a clause's text writes bare: no qualifier before them, and not a
+/// call's. None of a text with a query of its own, which has its own names.
+fn bare_names(text: &str) -> Vec<String> {
+    let masked = mask_literals(text);
+    let upper = masked.to_ascii_uppercase();
+    if find_word(&upper, "SELECT", 0).is_some() {
+        return Vec::new();
+    }
+    let b = upper.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if !(b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$')) {
+            i += 1;
+        }
+        let before = upper[..start].trim_end().as_bytes().last().copied();
+        let after = upper[i..].trim_start().as_bytes().first().copied();
+        if b[start].is_ascii_alphabetic() && !matches!(before, Some(b'.' | b':')) && !matches!(after, Some(b'.' | b'(')) {
+            out.push(upper[start..i].to_string());
+        }
+    }
+    out
+}
+
+/// The engine's 42702 for a name both the source and the target of a MERGE
+/// have: the source first. `source` is the item of its FROM.
+fn merge_ambiguous(db: &Database, source: &str, alias: &str, target: &str, name: &str) -> EvalErr {
+    let first = if source.starts_with('(') {
+        format!("derived table \"{}\"", alias)
+    } else {
+        let t = source.split_whitespace().next().unwrap_or("");
+        let n = canon_relation_name(db, t).unwrap_or_else(|| t.to_ascii_uppercase());
+        format!("table \"PUBLIC\".\"{}\"", n)
+    };
+    EvalErr::AmbiguousField { first, second: format!("table \"PUBLIC\".\"{}\"", target), name: name.to_string() }
+}
+
+/// A MERGE as the body of a block, compiled: joined once and written a record
+/// at a time by the BLR executor, where [merge_exec] plans and runs three
+/// statements for every row of the source (3,000 rows: 3.7 s, the engine
+/// 0.03). None where the compiler does not hold it, and into a view.
+fn merge_compiled(sql: &str, db: &Option<Database>) -> Option<Vec<u8>> {
+    let d = db.as_ref()?;
+    let synth = format!("CREATE PROCEDURE FC$BLOCK AS BEGIN {}; END", sql.trim().trim_end_matches(';').trim());
+    let synth = expand_listless_inserts(&synth, d).unwrap_or(synth);
+    let funcs = plain_function_arities(db);
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
+    let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &funcs);
+    let blr = c.as_ref().map(|c| block_body(db, &synth, &funcs, c).0);
+    fire_crab_dsql::set_catalog(Vec::new());
+    blr
+}
+
 /// `MERGE INTO <t> [[AS] a] USING <s | (subselect)> [[AS] b] ON <cond>
 /// {WHEN MATCHED [AND c] THEN UPDATE SET ... | DELETE | WHEN NOT MATCHED
 /// [BY TARGET] [AND c] THEN INSERT [(cols)] VALUES (...)}+` (parse.y:7579).
@@ -145458,6 +145537,25 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
     // the target must be a table this server writes
     let d = db.as_ref()?;
     let meta = d.relation_meta(&target)?;
+    // A NAME BOTH SIDES HAVE is ambiguous wherever both stand: in the ON, and
+    // in a matched branch's condition and values (a NOT MATCHED branch sees
+    // one of them)
+    let mut both: Vec<&str> = vec![&on];
+    for (cond, act) in &matched {
+        both.extend(cond.as_deref());
+        if let MergeAction::Update(sets) = act {
+            both.extend(split_top_level_commas(sets).into_iter().filter_map(|x| x.split_once('=').map(|(_, v)| v)));
+        }
+    }
+    let named: Vec<String> = both.iter().flat_map(|t| bare_names(t)).filter(|n| find_col(&meta.columns, n).is_some()).collect();
+    if !named.is_empty() {
+        let (source, _) = plan_query(&format!("SELECT * FROM {} {}", src_item, src_alias), db);
+        let theirs = output_cols_of(&source);
+        if let Some(name) = named.iter().find(|n| theirs.iter().any(|c| c.name == **n)) {
+            let table = canon_relation_name(d, &target).unwrap_or_else(|| target.clone());
+            return Some((Plan::RefusedEval(merge_ambiguous(d, &src_item, &src_alias, &table, name)), Vec::new()));
+        }
+    }
     // EVERY MARKER MUST EARN A DESCRIPTOR, or the describe would
     // announce a parameter with no type. A SET value and an INSERT
     // value take the destination COLUMN's descriptor; a parameter
@@ -145538,6 +145636,7 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
             not_matched,
             by_source,
             param_slots,
+            blr: if nparams == 0 { merge_compiled(sql, db) } else { None },
         },
         params,
     ))
@@ -146476,10 +146575,30 @@ fn merge_exec(
         not_matched,
         by_source,
         param_slots,
+        blr,
     } = plan
     else {
         return Err("not a MERGE plan".into());
     };
+    if let (Some(blr), None) = (blr, &affected) {
+        let meta = ProcMeta {
+            ins: Vec::new(),
+            outs: Vec::new(),
+            source: String::new(),
+            body_at: None,
+            prc_type: None,
+            is_function: false,
+        };
+        match run_block_blr(database, &(blr.clone(), DebugMap::default()), &meta, &[]) {
+            Ok(_) => return Ok(fire_crab_exe::merge_counts()),
+            Err(ProcErr { status: Some(e), .. }) => {
+                dml_failed_set(fire_crab_exe::merge_counts());
+                return Err(ExecErr::Eval(e));
+            }
+            Err(e) if trace_on() => eprintln!("[srv] merge declined: {}", e.text),
+            Err(_) => {}
+        }
+    }
     // THE SWITCH IS READ ONCE, not once per source row: the desugared
     // statement is traced inside the per-row loops below, and an
     // `env::var` there would put a lookup on every row of every MERGE -
@@ -146527,22 +146646,12 @@ fn merge_exec(
         };
         (rows, cols, runtime)
     };
-    // the target's primary key, for a per-row identity predicate
-    let (rel, pk_cols, rel_cols) = {
-        let db = database.as_ref().ok_or("no database attached")?;
-        let image = db.bytes();
-        let ps = db.page_size;
-        let rel = fire_crab_ods::resolve_relation(&image, ps, target).ok_or("MERGE target not found")?;
-        let pk = fire_crab_ods::ddl::primary_key_columns(&image, ps, target).unwrap_or_default();
-        let cols = relation_columns(&image, ps, target);
-        (rel, pk, cols)
-    };
     // PHASE 1 - THE JOIN: every source row paired with the target rows
     // its ON reaches, read against the state the statement STARTED from
     // (the engine's join is one cursor over that state: a row this MERGE
     // deletes still pairs with a later source row - and raises). The
     // rows are read through the audited DELETE planner's predicate.
-    let mut pairs: Vec<(String, Vec<(u64, Vec<u8>, u8)>)> = Vec::new();
+    let mut pairs: Vec<Vec<u64>> = Vec::new();
     let mut touched: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for row in &rows {
         let sub = |t: &str, mode: u8| {
@@ -146554,36 +146663,27 @@ fn merge_exec(
             .ok_or_else(|| format!("the MERGE ON clause is outside this server's surface: {}", probe))?;
         let targets = match &dplan {
             Plan::RefusedEval(e) => return Err(ExecErr::Eval(e.clone())),
-            Plan::Delete { rel: drel, formats, filter, .. } => {
+            Plan::Delete { rel: drel, formats, filter, index, .. } => {
                 let filter = bind_filter(filter, &[])?;
                 let db = database.as_ref().ok_or("no database attached")?;
-                let found = collect_dml_targets(db, *drel, formats, &filter, &None).map_err(ExecErr::Eval)?;
+                let found = collect_dml_targets(db, *drel, formats, &filter, index).map_err(ExecErr::Eval)?;
                 let image = db.bytes();
                 let mut out = Vec::new();
-                for (page, slot, fmt, img) in found {
+                for (page, slot, _, _) in found {
                     let recno = recno_of(&image, db.page_size, page, slot)?;
-                    // ForNode::checkRecordUpdated: a target row reached twice
-                    if !touched.insert(recno) {
-                        return Err(ExecErr::Gds(
-                            335545269,
-                            "Multiple source records cannot match the same target during MERGE".into(),
-                        ));
-                    }
-                    out.push((recno, img, fmt));
+                    touched.insert(recno);
+                    out.push(recno);
                 }
                 out
             }
             _ => return Err(format!("the MERGE ON clause is outside this server's surface: {}", probe).into()),
         };
-        pairs.push((on_s, targets));
+        pairs.push(targets);
     }
-    // PHASE 1b - THE ORPHANS: with a BY SOURCE branch the join is FULL,
-    // and every target row no pair reached is one more row of it. Read
-    // from the same start state, identified by its primary key - or by
-    // every column when the table has none (identical rows are one
-    // identity: they take the same branch, as the engine's do, and the
-    // one statement moves them together)
-    let mut orphans: Vec<String> = Vec::new();
+    // PHASE 1b - THE ORPHANS: with a BY SOURCE branch every target row no
+    // pair reached is one more row of the join. Read from the same start
+    // state.
+    let mut orphans: Vec<u64> = Vec::new();
     if !by_source.is_empty() {
         let probe = format!("DELETE FROM {}", render_canon_ref(target));
         let (dplan, _) = plan_delete(&probe, database)
@@ -146595,49 +146695,49 @@ fn merge_exec(
         let db = database.as_ref().ok_or("no database attached")?;
         let found = collect_dml_targets(db, *drel, formats, &filter, &None).map_err(ExecErr::Eval)?;
         let image = db.bytes();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (page, slot, fmt, img) in found {
+        for (page, slot, _, _) in found {
             let recno = recno_of(&image, db.page_size, page, slot)?;
-            if touched.contains(&recno) {
-                continue;
-            }
-            let descs = formats
-                .iter()
-                .find(|(n, _)| *n == fmt)
-                .map(|(_, d)| d.clone())
-                .ok_or("MERGE target format unknown")?;
-            // the row's own format decodes it; the newest one PRESENTS
-            // it, so a key column whose scale changed writes the number
-            // as a literal and not the old mantissa ([present_through])
-            let newest: &[Descriptor] =
-                formats.iter().max_by_key(|(n, _)| *n).map(|(_, d)| d.as_slice()).unwrap_or(&[]);
-            let values = present_through(decode_record(&img, &descs), &descs, newest);
-            let key_cols: Vec<&str> = if pk_cols.is_empty() {
-                rel_cols.iter().map(|c| c.name.as_str()).collect()
-            } else {
-                pk_cols.iter().map(|s| s.as_str()).collect()
-            };
-            let mut parts = Vec::new();
-            for name in key_cols {
-                let col = rel_cols
-                    .iter()
-                    .find(|c| c.name == name)
-                    .ok_or("MERGE target key column unknown")?;
-                let v = values.get(col.field_id as usize).cloned().unwrap_or(Value::Null);
-                match v {
-                    Value::Null => parts.push(format!("{} IS NULL", render_canon_ref(name))),
-                    v => {
-                        let lit = psql_literal(&v).ok_or("a key value cannot be written as a literal")?;
-                        parts.push(format!("{} = {}", render_canon_ref(name), lit));
-                    }
-                }
-            }
-            let identity = parts.join(" AND ");
-            if seen.insert(identity.clone()) {
-                orphans.push(identity);
+            if !touched.contains(&recno) {
+                orphans.push(recno);
             }
         }
     }
+    // THE ORDER OF THE JOIN: where no branch inserts, the engine reads the
+    // target and looks the source up (a RIGHT join), so the rows come in the
+    // target's order; where one does, the source's rows come first and the
+    // orphans after them (FULL). Measured on 2182 by RETURNING.
+    enum Pair {
+        Orphan(u64),
+        Row(usize, Vec<u64>),
+    }
+    let mut work: Vec<Pair> = Vec::new();
+    let by_target = !by_source.is_empty() && not_matched.is_empty();
+    for (i, targets) in pairs.into_iter().enumerate() {
+        match by_target {
+            true => work.extend(targets.into_iter().map(|t| Pair::Row(i, vec![t]))),
+            false => work.push(Pair::Row(i, targets)),
+        }
+    }
+    let found = orphans.len();
+    work.extend(orphans.into_iter().map(Pair::Orphan));
+    if by_target {
+        work.sort_by_key(|p| match p {
+            Pair::Orphan(r) => *r,
+            Pair::Row(_, t) => t[0],
+        });
+    }
+    // A BRANCH'S STATEMENT WRITES THE ONE RECORD ITS PAIR HOLDS, whatever
+    // the table has for a key and whatever the rows before it changed
+    let of_record = |mut plan: Plan, recno: u64| -> Result<Plan, ExecErr> {
+        match &mut plan {
+            Plan::Update { index, gen_filter: None, .. } | Plan::Delete { index, gen_filter: None, .. } => {
+                *index = Some(IndexAccess { picks: Vec::new(), list: false, records: Some(vec![recno]) });
+            }
+            Plan::RefusedEval(e) => return Err(ExecErr::Eval(e.clone())),
+            _ => return Err("a MERGE branch outside this server's surface".into()),
+        }
+        Ok(plan)
+    };
     // PHASE 2 - THE ACTIONS, all or nothing
     let mark = undo_window_push(database, WindowKind::Nested);
     // the image the MERGE STARTED FROM - every SET / `AND` / VALUES
@@ -146651,19 +146751,23 @@ fn merge_exec(
     // the BY SOURCE branches name the target alone; the source's
     // columns are all NULL there (RETURNING S.X answers NULL, probed)
     let null_row: Vec<Value> = vec![Value::Null; src_cols.len()];
-    for identity in &orphans {
+    let mut written: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for pair in work {
+        let (row, targets) = match pair {
+            Pair::Row(i, targets) => (&rows[i], targets),
+            Pair::Orphan(recno) => {
         let step = (|| -> Result<(), ExecErr> {
             let sub = |t: &str, mode: u8| {
                 merge_subst(t, src_alias, &src_cols, &null_row, tgt_alias, target, args, param_slots, &src_runtime, mode)
             };
             for (cond, action) in by_source {
-                let mut where_ = identity.clone();
-                if let Some(c) = cond {
-                    where_ = format!("({}) AND ({})", where_, sub(c, 0)?);
-                }
+                let where_ = match cond {
+                    Some(c) => format!(" WHERE {}", sub(c, 0)?),
+                    None => String::new(),
+                };
                 let (sql, kind) = match action {
-                    MergeAction::Update(sets) => (format!("UPDATE {} SET {} WHERE {}", render_canon_ref(target), sub(sets, 1)?, where_), 1),
-                    MergeAction::Delete => (format!("DELETE FROM {} WHERE {}", render_canon_ref(target), where_), 2),
+                    MergeAction::Update(sets) => (format!("UPDATE {} SET {}{}", render_canon_ref(target), sub(sets, 1)?, where_), 1),
+                    MergeAction::Delete => (format!("DELETE FROM {}{}", render_canon_ref(target), where_), 2),
                 };
                 // FOLD the branch's SET / condition subqueries against
                 // the MERGE's start image (statement stability), then
@@ -146690,9 +146794,7 @@ fn merge_exec(
                             .ok_or_else(|| format!("the MERGE DELETE branch is outside this server's surface: {}", sql))?
                     }
                 };
-                if let Plan::RefusedEval(e) = &aplan {
-                    return Err(ExecErr::Eval(e.clone()));
-                }
+                let aplan = of_record(aplan, recno)?;
                 let before = affected.as_deref().map_or(0, |a| a.images.len());
                 let (_, u, d) = execute_dml_collecting(&aplan, database, &[], ctx, affected.as_deref_mut())?;
                 merge_note_source(&mut affected, before, &null_row);
@@ -146706,10 +146808,12 @@ fn merge_exec(
         })();
         if let Err(e) = step {
             undo_window(database, mark);
+            dml_failed_set((ins, upd, del));
             return Err(e);
         }
-    }
-    for (row, (on_s, targets)) in rows.iter().zip(pairs) {
+                continue;
+            }
+        };
         let step = (|| -> Result<(), ExecErr> {
             let sub = |t: &str, mode: u8| {
                 merge_subst(t, src_alias, &src_cols, row, tgt_alias, target, args, param_slots, &src_runtime, mode)
@@ -146750,47 +146854,24 @@ fn merge_exec(
                 }
                 return Ok(());
             }
-            for (_recno, img, fmt) in targets {
-                // the row's identity: its primary key as literals, or the
-                // ON clause alone when the table has none
-                let identity = if pk_cols.is_empty() {
-                    on_s.clone()
-                } else {
-                    let db = database.as_ref().ok_or("no database attached")?;
-                    let formats = relation_formats(&db.bytes(), db.page_size, rel);
-                    let descs = formats
-                        .iter()
-                        .find(|(n, _)| *n == fmt)
-                        .map(|(_, d)| d.clone())
-                        .ok_or("MERGE target format unknown")?;
-                    let newest: &[Descriptor] = formats
-                        .iter()
-                        .max_by_key(|(n, _)| *n)
-                        .map(|(_, d)| d.as_slice())
-                        .unwrap_or(&[]);
-                    let values = present_through(decode_record(&img, &descs), &descs, newest);
-                    let mut parts = Vec::new();
-                    for pk in &pk_cols {
-                        let col = rel_cols
-                            .iter()
-                            .find(|c| c.name == *pk)
-                            .ok_or("MERGE target key column unknown")?;
-                        let v = values.get(col.field_id as usize).cloned().unwrap_or(Value::Null);
-                        let lit = psql_literal(&v).ok_or("a key value cannot be written as a literal")?;
-                        parts.push(format!("{} = {}", render_canon_ref(pk), lit));
-                    }
-                    parts.join(" AND ")
-                };
+            for recno in targets {
+                // ForNode::checkRecordUpdated: a target row written twice
+                if written.contains(&recno) {
+                    return Err(ExecErr::Gds(
+                        335545269,
+                        "Multiple source records cannot match the same target during MERGE".into(),
+                    ));
+                }
                 for (cond, action) in matched {
-                    let mut where_ = identity.clone();
-                    if let Some(c) = cond {
-                        where_ = format!("({}) AND ({})", where_, sub(c, 0)?);
-                    }
+                    let where_ = match cond {
+                        Some(c) => format!(" WHERE {}", sub(c, 0)?),
+                        None => String::new(),
+                    };
                     let (sql, kind) = match action {
                         MergeAction::Update(sets) => {
-                            (format!("UPDATE {} SET {} WHERE {}", render_canon_ref(target), sub(sets, 1)?, where_), 1)
+                            (format!("UPDATE {} SET {}{}", render_canon_ref(target), sub(sets, 1)?, where_), 1)
                         }
-                        MergeAction::Delete => (format!("DELETE FROM {} WHERE {}", render_canon_ref(target), where_), 2),
+                        MergeAction::Delete => (format!("DELETE FROM {}{}", render_canon_ref(target), where_), 2),
                     };
                     // the MATCHED branch's desugared statement, printed
                     // for the same reason as the by-source one above:
@@ -146814,13 +146895,12 @@ fn merge_exec(
                                 .ok_or_else(|| format!("the MERGE DELETE branch is outside this server's surface: {}", sql))?
                         }
                     };
-                    if let Plan::RefusedEval(e) = &aplan {
-                        return Err(ExecErr::Eval(e.clone()));
-                    }
+                    let aplan = of_record(aplan, recno)?;
                     let before = affected.as_deref().map_or(0, |a| a.images.len());
                 let (_, u, d) = execute_dml_collecting(&aplan, database, &[], ctx, affected.as_deref_mut())?;
                 merge_note_source(&mut affected, before, row);
                     if u + d > 0 {
+                        written.insert(recno);
                         upd += u;
                         del += d;
                         break; // the first branch whose condition held
@@ -146831,6 +146911,7 @@ fn merge_exec(
         })();
         if let Err(e) = step {
             undo_window(database, mark);
+            dml_failed_set((ins, upd, del));
             return Err(e);
         }
     }
@@ -146839,7 +146920,7 @@ fn merge_exec(
         eprintln!(
             "[srv] merge: {} source rows, {} orphans -> {} inserted, {} updated, {} deleted",
             rows.len(),
-            orphans.len(),
+            found,
             ins,
             upd,
             del
@@ -151603,6 +151684,11 @@ fn exe_runtime_write(e: &str) -> Option<EvalErr> {
         let (constraint, table) = named(rest)?;
         return Some(EvalErr::ForeignKeyViolation { constraint, table, missing_target: why.starts_with("reference target"), key });
     }
+    if let Some(rest) = e.strip_prefix("Operation violates CHECK constraint ") {
+        let (constraint, rest) = rest.split_once(" on view or table ")?;
+        let (table, trigger) = rest.split_once(" -At trigger ")?;
+        return Some(EvalErr::CheckViolation { constraint: constraint.into(), table: table.into(), trigger: Some(trigger.into()) });
+    }
     if let Some(index) = head.strip_prefix("attempt to store duplicate value (visible to active transactions) in unique index ") {
         return Some(EvalErr::NoDup { index: index.to_string(), key });
     }
@@ -151861,7 +151947,11 @@ fn try_blr_writing(
             // is known and no trigger stands between: running the body again
             // in the source interpreter for the words of it is a second run,
             // and a refusal of what that one does not read)
-            let direct = placed && !e.contains("At trigger ");
+            // (a statement of its own, [merge_compiled], has no place to name)
+            let statement = frame.is_empty();
+            // (a CHECK's own trigger is a part of its error)
+            let through = e.matches("At trigger ").count() - e.starts_with("Operation violates CHECK constraint ") as usize;
+            let direct = (placed || statement) && through == 0;
             let known = match fire_crab_exe::user_exception(&e).filter(|(_, m)| direct && *m != Some(fire_crab_exe::MESSAGE_NOT_FORMED)) {
                 Some((name, own)) => exception_identity(db, name).map(|(number, message)| EvalErr::UserException {
                     number,
@@ -155445,7 +155535,10 @@ fn run_block_blr(
             }
             _ => BlrProcOutcome::Outside,
         },
-        _ => try_blr_writing(database, "a block", blr, &bound, positions, "At block", &meta.outs, false, !meta.outs.is_empty()),
+        _ => {
+            let frame = if meta.source.is_empty() { "" } else { "At block" };
+            try_blr_writing(database, "a block", blr, &bound, positions, frame, &meta.outs, false, !meta.outs.is_empty())
+        }
     };
     let made = |mut rows: Vec<Vec<Value>>| -> Result<Vec<Vec<Value>>, ProcErr> {
         rows.iter_mut().try_for_each(|r| blobs_of_outputs(ANONYMOUS_BLOCK, r, &meta.outs))?;
@@ -165882,6 +165975,7 @@ fn after_auth(
                             last_dml = match (&e, &*plan) {
                                 (ExecErr::Eval(_), Plan::Update { .. }) => (0, dml_progress(), 0),
                                 (ExecErr::Eval(_), Plan::Delete { .. }) => (0, 0, dml_progress()),
+                                (ExecErr::Eval(_), Plan::InsertSelect { .. } | Plan::Merge { .. }) => DML_FAILED.with(|c| c.get()),
                                 _ => (0, 0, 0),
                             };
                             if let (ExecErr::Eval(_), Plan::Update { gen_filter: Some(_), .. } | Plan::Delete { gen_filter: Some(_), .. }, Some(d)) =

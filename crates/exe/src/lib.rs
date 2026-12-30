@@ -1035,6 +1035,18 @@ thread_local! {
     static INTERRUPTED: std::cell::RefCell<Vec<(u8, Vec<Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// what the MERGE of the request run last did: rows inserted, updated,
+    /// deleted (a trigger's MERGE is not counted)
+    static MERGED: std::cell::Cell<(i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// The rows inserted, updated and deleted by the MERGEs that stood in the body
+/// of the writing request run last.
+pub fn merge_counts() -> (i32, i32, i32) {
+    MERGED.with(|m| m.get())
+}
+
 /// What a request that ended in [TIMED_OUT] had sent before it: the rows
 /// its client is owed ahead of the error.
 ///
@@ -8981,6 +8993,7 @@ pub fn execute_writing_values(
     write_tx: Option<u64>,
     marks: &[u32],
 ) -> Result<Writing, Failed> {
+    MERGED.with(|m| m.set((0, 0, 0)));
     execute_guarded(file, page_size, request, args, halt_at_stall, write_tx, marks, None)
 }
 
@@ -10042,6 +10055,7 @@ impl<'a> Exec<'a> {
             }
             Stmt::Modify { relation, org, new, sets, ret, .. } => {
                 let mut ready = self.ready.take().map(Vec::into_iter);
+                let own = self.merge_write;
                 let (rel, recno, mut row) = self.row_to_write(relation, *org)?;
                 let before = row.clone();
                 // ModifyNode::modify, req_evaluate: the write flag
@@ -10090,6 +10104,7 @@ impl<'a> Exec<'a> {
                 self.fire(&w, relation, false, 2, Some(&before), Some(&mut row))?;
                 self.referred_check(&w, &before, Some(&row))?;
                 self.affected.modified += 1;
+                self.merge_did(own, (0, 1, 0));
                 self.give_back(relation, *new, &row, ret)?;
             }
             Stmt::Store { relation, context, sets, ret } => {
@@ -10201,9 +10216,11 @@ impl<'a> Exec<'a> {
                 self.forget_reads();
                 self.fire(&w, relation, false, 1, None, Some(&mut row))?;
                 self.affected.modified += 1;
+                self.merge_did(own != 0, (1, 0, 0));
                 self.give_back(relation, *context, &row, ret)?;
             }
             Stmt::Erase { relation, context, ret } => {
+                let own = self.merge_write;
                 let (rel, recno, before) = self.row_to_write(relation, *context)?;
                 // (its blr has the assignments before the erase)
                 self.give_back(relation, *context, &before, ret)?;
@@ -10224,6 +10241,7 @@ impl<'a> Exec<'a> {
                 self.fire(&w, relation, false, 3, Some(&before), None)?;
                 self.referred_check(&w, &before, None)?;
                 self.affected.modified += 1;
+                self.merge_did(own, (0, 0, 1));
             }
             Stmt::If(cond, then, els) => {
                 // a TRUE condition runs the then; FALSE or UNKNOWN (a NULL
@@ -12982,6 +13000,16 @@ impl<'a> Exec<'a> {
         self.locked.insert((rel, recno));
         self.forget_reads();
         Ok(())
+    }
+
+    /// A write of the body's own MERGE is done ([merge_counts]).
+    fn merge_did(&self, own: bool, (ins, upd, del): (i32, i32, i32)) {
+        if own && self.merged.len() == 1 {
+            MERGED.with(|m| {
+                let (i, u, d) = m.get();
+                m.set((i + ins, u + upd, d + del));
+            });
+        }
     }
 
     fn row_to_write(&mut self, relation: &str, context: u8) -> Result<(u16, u64, Vec<Value>), String> {

@@ -385,7 +385,7 @@ tests that met one:
       ALTER DOMAIN from a number to a text, or over an indexed column; a window over OCTETS keys with ties.
 - [ ] BLOBS IN A ROUTINE'S INTERFACE: text that is not ASCII in a BLOB output, or a blob of it used in a body's
       expression, is refused; such routines run in the source interpreter only (the BLR executor has no blob values).
-- [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): `MERGE .. RETURNING` in a body, and a subquery in a
+- [ ] PSQL FORMS STILL REFUSED (measured 2026-12-19): a subquery in a
       branch of a MERGE from a select; a select-list subquery of an outer
       derived column alone (`(SELECT B.V FROM RDB$DATABASE)`); a trigger run from its BLR that draws a
       generator or reads a collated column; a trigger
@@ -449,8 +449,11 @@ tests that met one:
 - [ ] A computed column that names a column declared after it is accepted here; the engine refuses it (-206).
 - [ ] Assigning a computed column in CREATE PROCEDURE or CREATE TRIGGER is refused as "Dynamic SQL Error", without the
       engine's "attempted update of read-only column" and its line about the BLR (a block has the engine's text).
-- [ ] `MERGE .. RETURNING` in a stored body, and a compiled write to a table with an index on an expression, run in the
-      interpreter or refuse.
+- [ ] A compiled write to a table with an index on an expression runs in the interpreter.
+- [ ] A `MERGE` with `?` parameters or with RETURNING as a statement of its own, and one into a view, run a statement
+      per row of the source (`merge_exec`); the others are compiled (`merge_compiled`).
+- [ ] `UPDATE T SET ID = ID + 1` that ends in a duplicate key reports the rows of its whole pass and not those before
+      the row that failed ("Records affected" after an error; the engine: 0).
 - [ ] Subqueries beside aggregates: inside an aggregate (`MAX((SELECT ..))`), inside a CASE, one that is also the
       ORDER BY key, and in a UNION refuse in stored bodies.
 - [ ] The product of two scalar subqueries is described BIGINT where the engine has INT128 (NUMERIC times NUMERIC
