@@ -4939,44 +4939,57 @@ fn coerce_bool(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     }
 }
 
+/// A number as the engine's double (CVT_get_double): the whole value as the
+/// nearest one, then a single division by its power of ten.
+fn as_double(v: &Value) -> Option<f64> {
+    match v {
+        Value::Double(d) => Some(*d),
+        Value::Float(x) => Some(f64::from(*x)),
+        Value::Int(n) => Some(*n as f64),
+        Value::Scaled(raw, s) if (-22..=0).contains(s) => Some(*raw as f64 / 10f64.powi(-i32::from(*s))),
+        // an INT128 is `Int128::toDouble`: its four 32-bit words summed in
+        // doubles from the top one (signed) down, each step rounding - not
+        // always the nearest double of the whole
+        Value::Int128(raw, s) if (-22..=0).contains(s) => {
+            let u = *raw as u128;
+            let mut rc = f64::from((u >> 96) as u32 as i32);
+            for shift in [64u32, 32, 0] {
+                rc = rc * 4294967296.0 + f64::from((u >> shift) as u32);
+            }
+            Some(if *s == 0 { rc } else { rc / 10f64.powi(-i32::from(*s)) })
+        }
+        _ => None,
+    }
+}
+
 /// An assignment touching the APPROXIMATE kinds: into a DOUBLE / FLOAT
-/// slot an exact value moves as its correctly rounded double (one IEEE
-/// division of exactly-held operands - outside 53 bits or 22 digits it is
-/// unconverted) and a FLOAT / DOUBLE widens or narrows; an approximate
-/// value into an EXACT slot rounds by the engine's own rules, which this
-/// executor does not make - both of those, and text, fail the run so the
-/// source interpreter answers.
+/// slot an exact value moves as its double ([as_double]) and a FLOAT / DOUBLE widens or narrows; an approximate
+/// value into an EXACT slot of up to eight bytes is scaled, moved by a half
+/// and a little away from zero and cut (CVT_get_long, CVT_get_int64). A NaN,
+/// an INT128 slot and text fail the run so the source interpreter answers.
 fn coerce_approx(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
     let Some(dt) = slot.map(|s| s.dtype) else { return Ok(v) };
-    let to_f64 = |v: &Value| -> Option<f64> {
-        match v {
-            Value::Double(d) => Some(*d),
-            Value::Float(x) => Some(*x as f64),
-            // an INT128 is `Int128::toDouble`: its four 32-bit words summed
-            // in doubles from the top one (signed) down, each step rounding
-            // - not always the nearest double of the whole - then the scale
-            // divided out (CVT_get_double; a power of ten to 22 is exact)
-            Value::Int128(raw, s) if (-22..=0).contains(s) => {
-                let u = *raw as u128;
-                let mut rc = ((u >> 96) as u32 as i32) as f64;
-                for shift in [64u32, 32, 0] {
-                    rc = rc * 4294967296.0 + ((u >> shift) as u32) as f64;
-                }
-                Some(if *s == 0 { rc } else { rc / 10f64.powi(-(*s as i32)) })
-            }
-            _ => {
-                let (r, s) = num_parts(v)?;
-                if r.unsigned_abs() >= 1u128 << 53 || s > 0 || s < -22 {
-                    return None;
-                }
-                Some(r as f64 / 10f64.powi(-(s as i32)))
-            }
-        }
-    };
+    let to_f64 = as_double;
     match (dt, &v) {
         (_, Value::Null) => Ok(v),
         (blr::DT_DOUBLE, _) => to_f64(&v).map(Value::Double).ok_or_else(|| "assignment into a DOUBLE unconverted".into()),
         (blr::DT_FLOAT, _) => to_f64(&v).map(|x| Value::Float(x as f32)).ok_or_else(|| "assignment into a FLOAT unconverted".into()),
+        (blr::DT_SHORT | blr::DT_LONG | blr::DT_INT64, Value::Double(_) | Value::Float(_))
+            if to_f64(&v).is_some_and(|d| !d.is_nan()) && slot.is_some_and(|s| (-18..=0).contains(&s.scale)) =>
+        {
+            let (scale, away) = (slot.map_or(0, |s| s.scale), if matches!(v, Value::Float(_)) { 0.5 + 1e-5 } else { 0.5 + 1e-14 });
+            let d = to_f64(&v).unwrap_or(0.0) * 10f64.powi(-i32::from(scale));
+            let cut = if d > 0.0 { d + away } else { d - away }.trunc();
+            let (low, high) = match dt {
+                blr::DT_SHORT => (-32768.0, 32767.0),
+                blr::DT_LONG => (-2147483648.0, 2147483647.0),
+                _ => (-9223372036854775808.0, 9223372036854774784.0),
+            };
+            if !(low..=high).contains(&cut) {
+                return Err("numeric value is out of range".into());
+            }
+            Ok(scaled(cut as i64, scale))
+        }
         (blr::DT_SHORT | blr::DT_LONG | blr::DT_INT64 | blr::DT_INT128, Value::Double(_) | Value::Float(_)) => {
             Err("an approximate value into an exact slot unconverted".into())
         }
@@ -17142,21 +17155,11 @@ impl<'a> Exec<'a> {
                     return dec_arith(*verb, &lv, &rv);
                 }
                 // AN APPROXIMATE OPERAND makes it double arithmetic: IEEE,
-                // as the engine's C++ doubles are. An integer operand joins
-                // exactly while under 2^53; a scaled one (whose conversion
-                // to double the engine makes its own way) and a result that
-                // is not finite or divides by zero (the engine raises) fail
-                // the run
+                // as the engine's C++ doubles are, an exact operand joining as
+                // its own double ([as_double]). A result that is not finite
+                // fails the run
                 if matches!(lv, Value::Double(_) | Value::Float(_)) || matches!(rv, Value::Double(_) | Value::Float(_)) {
-                    let f = |v: &Value| -> Option<f64> {
-                        match v {
-                            Value::Double(d) => Some(*d),
-                            Value::Float(x) => Some(*x as f64),
-                            Value::Int(n) if n.unsigned_abs() < 1u64 << 53 => Some(*n as f64),
-                            _ => None,
-                        }
-                    };
-                    let (Some(a), Some(b)) = (f(&lv), f(&rv)) else {
+                    let (Some(a), Some(b)) = (as_double(&lv), as_double(&rv)) else {
                         return Err("double arithmetic over this operand unconverted".into());
                     };
                     let r = match *verb {

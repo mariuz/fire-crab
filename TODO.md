@@ -452,12 +452,10 @@ tests that met one:
 - [ ] A compiled write to a table with an index on an expression runs in the interpreter.
 - [ ] A `MERGE` with RETURNING as a statement of its own, one into a view, and one bound a CHAR, DECFLOAT, zoned or
       INT128 value run a statement per row of the source (`merge_exec`); the others are compiled (`merge_compiled`).
-- [ ] A text or double for a `?` under arithmetic has no scale of its own, and the operator decides how it is read
-  (`multiplyDialect3`, `divideDialect3`, `addDialect3`): `+` and `-` at the node's scale; `*` in INT64 the left one whole,
-  the right one at the rest; `*` in INT128 the right one whole; `/` the divisor whole. Here all but the left of a `*` are
-  read at the column's scale: `10 / ?` ['1.25'] is 8.00, the engine's 10.00.
+- [ ] A double literal into a NUMERIC(38) variable is 10.07 for `10.075e0`, the engine's 10.08; as a procedure argument the
+  other way round. `P(1e300)` and `P(CAST(7.5 AS DOUBLE PRECISION))` are refused as arguments.
 - [ ] `WHERE D > ? * 2` and `F < ? + 1` over DOUBLE, FLOAT, DECFLOAT and INT128 are refused; a `?` beside a FLOAT column
-  is described DOUBLE, the engine's FLOAT; `CASE .. THEN ? * 2 ELSE N END` is described with the column's scale only.
+  is described DOUBLE, the engine's FLOAT.
 - [ ] `MERGE .. RETURNING` into a view is refused where a branch deletes or a trigger writes.
 - [ ] The executor does not read `CURRENT_TRANSACTION` (blr_internal_info 2); CURRENT_CONNECTION it does.
 - [ ] `UPDATE T SET ID = ID + 1` that ends in a duplicate key reports the rows of its whole pass and not those before

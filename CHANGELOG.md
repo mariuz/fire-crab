@@ -210,6 +210,19 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-30 — how an operator reads a number (`wire`, `exe`)
+
+- A TEXT OR DOUBLE BOUND UNDER ARITHMETIC WAS READ AT THE COLUMN'S SCALE. It has none of its own and the operator
+  decides (`addDialect3`, `multiplyDialect3`, `divideDialect3`): `SET N = 10 / ?` ['1.25'] stored 8.00, the engine's
+  10.00; `SET I = N + ?` 13 for 14. `operator_reads` sizes both sides; an exact value keeps its scale and shifts the
+  other's. Trigger views go the same way, without a cast of their own spelling.
+- A `?` in a CASE, IIF or NULLIF under an assignment has the union of the column's type and the other values'.
+- A DOUBLE or FLOAT is stored in a NUMERIC(38) or INT128 column (it was refused but as a CAST), past 2^53 too.
+- The executor assigns a DOUBLE to an exact variable or column, and computes a DOUBLE beside a NUMERIC, a BIGINT past
+  2^53 or an INT128. Such a routine ran in the source interpreter: 300,000 passes took 16 s, now 0.15 s.
+- An error in the values of an UPDATE or INSERT through a view with triggers keeps its text.
+- Gate `operandread`; 59 cells of `cmpparam` recorded as differences are now checks.
+
 ## v0.5.91 — 2026-12-30
 
 MERGE into a table without a primary key could write a row several times, and

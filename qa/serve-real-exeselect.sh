@@ -369,7 +369,7 @@ route "10 IN over a FLOAT (slice 15: the items are typed among THEMSELVES - int6
 route "10 BETWEEN over a DOUBLE" served "SELECT ID, D FROM A WHERE D BETWEEN 0 AND 3 ORDER BY D"
 route "10 MIN / MAX keep the kind" served "SELECT MIN(R), MAX(D), MAX(R) FROM A"
 route "10 arithmetic over a double: IEEE, an integer operand exact under 2^53 (slice 10)" served "SELECT D * 2, R * 3, D + R, R / 3 FROM A ORDER BY ID"
-route "10 ...a scaled operand still declines" declined "SELECT N * D FROM A ORDER BY ID"
+route "10 ...a scaled operand joins as its double" served "SELECT N * D FROM A ORDER BY ID"
 route "10 ...and a division by zero (the engine raises)" declined "SELECT D / 0 FROM A WHERE ID = 1"
 echo "--- 11 BOOLEAN (slice 7): outputs, TRUE / FALSE literals, ordered FALSE before TRUE"
 route "11 a BOOLEAN output" served "SELECT ID, B FROM BO ORDER BY ID"

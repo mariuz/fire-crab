@@ -48547,6 +48547,10 @@ fn set_value_wireparam(d: &Descriptor, v: &InsVal) -> Option<WireParam> {
         // stored 9.9999999999999997E+199. A value with no single spelling
         // (arithmetic, a call) keeps the refusal.
         InsVal::ApproxConst(wp, text) => {
+            // (a bare literal is its own decimal in an INT128 one too)
+            if let Some(t) = text.as_ref().filter(|t| d.dtype == dtype::INT128 && text_number(t).is_some()) {
+                return Some(WireParam::Text(t.clone()));
+            }
             if matches!(d.dtype, dtype::DEC64 | dtype::DEC128) {
                 let t = text.as_ref()?;
                 match text_to_dec128_clamped(t) {
@@ -50050,11 +50054,6 @@ enum ApproxFit {
     /// the engine's 22003 *numeric value is out of range*: +-Infinity, or
     /// a magnitude the target's storage width cannot hold after rounding
     OutOfRange,
-    /// an INT128 magnitude at or past 2^53, where a double's DECIMAL
-    /// significance and its binary value part company and the engine's
-    /// choice is unmeasured (node cannot send such a double) - the caller
-    /// keeps whatever refusal it had before
-    TooWide,
 }
 
 /// Is `x` a value an INT64/INT128 KEY at `scale` holds EXACTLY, so the
@@ -50121,23 +50120,22 @@ fn exact_backing(bytes: u8) -> u8 {
 /// source and 1e-5 for a FLOAT one. NaN converts by the platform's cast
 /// ([nan_exact]: 0 where it was measured first, INT32_MIN / INT64_MIN on
 /// x86-64 - INSERT, UPDATE, CAST and a procedure argument alike); +-Infinity
-/// and an overflow are 22003. INT128 takes the same law BELOW 2^53 (a
-/// runtime 10.075 stores 10.07 where the double LITERAL 10.075e0 stores
-/// 10.08 by its decimal text); at or past 2^53 it answers `TooWide`.
+/// and an overflow are 22003. INT128 has its own ([cvt_double_to_int128]); a
+/// runtime 10.075 stores 10.07 there where the double LITERAL 10.075e0 stores
+/// 10.08 by its decimal text.
 /// Callers pass ONLY RUNTIME values.
 fn approx_to_exact(x: f64, eps: f64, dt: u8, scale: i8) -> Result<i128, ApproxFit> {
     if x.is_nan() {
         return nan_exact(dt);
     }
+    if dt == dtype::INT128 {
+        return cvt_double_to_int128(x, eps == 1e-5, scale).map_err(|_| ApproxFit::OutOfRange);
+    }
     let scaled = x * 10f64.powi(-(scale as i32));
     if !scaled.is_finite() {
         return Err(ApproxFit::OutOfRange);
     }
-    if dt == dtype::INT128 {
-        if scaled.abs() >= 9_007_199_254_740_992.0 {
-            return Err(ApproxFit::TooWide);
-        }
-    } else if scaled.abs() >= 9_223_372_036_854_775_808.0 {
+    if scaled.abs() >= 9_223_372_036_854_775_808.0 {
         return Err(ApproxFit::OutOfRange);
     }
     let r = if scaled > 0.0 { scaled + (0.5 + eps) } else { scaled - (0.5 + eps) }.trunc() as i128;
@@ -50258,7 +50256,6 @@ fn bound_double_into_int128(d: &Descriptor, wp: &WireParam) -> Result<Option<Wir
             Ok(v) => WireParam::Int(v, d.scale),
             Err(_) => WireParam::Int128(r, d.scale),
         })),
-        Err(ApproxFit::TooWide) => Ok(None),
         Err(ApproxFit::OutOfRange) => Err(EvalErr::NumericOutOfRange),
     }
 }
@@ -50444,7 +50441,7 @@ fn encode_wire_value(d: &Descriptor, wp: &WireParam) -> Option<Option<Vec<u8>>> 
         // text column; every other destination takes the widened double
         WireParam::Single(f) => Some(match d.dtype {
             dtype::REAL => f.to_le_bytes().to_vec(),
-            dtype::SHORT | dtype::LONG | dtype::INT64 => {
+            dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128 => {
                 int_bytes(approx_to_exact(*f as f64, 1e-5, d.dtype, d.scale).ok()?)?
             }
             dtype::TEXT | dtype::VARYING => {
@@ -50462,7 +50459,7 @@ fn encode_wire_value(d: &Descriptor, wp: &WireParam) -> Option<Option<Vec<u8>>> 
                 }
                 (*x as f32).to_le_bytes().to_vec()
             }
-            dtype::SHORT | dtype::LONG | dtype::INT64 => {
+            dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128 => {
                 // engine rounding: scale to the target, then half away
                 // WITH the CVT epsilon (cvt.cpp: d += 0.5 + 1e-14, then
                 // truncate) - the fudge that lands the .xx5 binary-
@@ -54981,7 +54978,9 @@ fn execute_dml_collecting_inner(
                 }
                 let d = descs.get(*fid).ok_or("field beyond format")?;
                 let v = e.eval(&vals).map_err(ExecErr::Eval)?;
-                let wp = expr_value_to_wireparam(e, &v, &[]).ok_or("a value that does not match its column")?;
+                let wp = double_literal_wide(e, d)
+                    .or_else(|| expr_value_to_wireparam(e, &v, &[]))
+                    .ok_or("a value that does not match its column")?;
                 match encode_wire_value(d, &wp)
                     .ok_or_else(|| fit_or(d, &wp, "a value that does not match its column"))?
                 {
@@ -55733,7 +55732,7 @@ fn execute_dml_collecting_inner(
                             (Value::Bool(b), dtype::TEXT | dtype::VARYING) => {
                                 WireParam::Text((if *b { "TRUE" } else { "FALSE" }).to_string())
                             }
-                            _ => match expr_value_to_wireparam(e, &v, descs) {
+                            _ => match double_literal_wide(e, d).or_else(|| expr_value_to_wireparam(e, &v, descs)) {
                                 Some(wp) => wp,
                                 None => {
                                     return Err("expression type cannot be stored".into())
@@ -56231,8 +56230,10 @@ fn execute_dml_collecting_inner(
             } else {
                 rows
             };
-            let found: Vec<Vec<Value>> = branch_rows(rows, db, args)
-                .ok_or("the SELECT behind this view statement is not one this server can run")?;
+            let found: Vec<Vec<Value>> = branch_rows_res(rows, db, args).map_err(|e| match e {
+                EvalErr::Unsupported => ExecErr::from("the SELECT behind this view statement is not one this server can run"),
+                e => ExecErr::Eval(e),
+            })?;
             let n = cols.len();
             let width = descs.len();
             let place = |vals: &[Value]| -> Vec<Value> {
@@ -56713,6 +56714,10 @@ fn wire_value_fit_error(d: &Descriptor, wp: &WireParam) -> Option<EvalErr> {
             if approx_to_exact(x, eps, d.dtype, d.scale) == Err(ApproxFit::OutOfRange) {
                 return Some(EvalErr::NumericOutOfRange);
             }
+        }
+        // (a double literal arrives as its text: [double_literal_wide])
+        if let (dtype::INT128, WireParam::Text(s)) = (d.dtype, wp) {
+            return text_number(s).filter(|n| matches!(n, TextNum::Dec { .. })).map(|_| EvalErr::NumericOutOfRange);
         }
         return None;
     }
@@ -76213,9 +76218,9 @@ fn view_trig_rows_sql_marked(
     view: &str,
     cols: &[(String, String)],
     shape: &ViewTrigShape<'_>,
-) -> Option<(String, Vec<usize>, Vec<(usize, i8)>)> {
+) -> Option<(String, Vec<usize>, Vec<usize>)> {
     let names: Vec<String> = cols.iter().map(|(n, _)| view_ident_text(n)).collect();
-    let generated: std::cell::RefCell<(usize, Vec<(usize, i8)>)> = std::cell::RefCell::new((0, Vec::new()));
+    let generated: std::cell::RefCell<(usize, Vec<usize>)> = std::cell::RefCell::new((0, Vec::new()));
     let alias: Option<&str> = match shape {
         ViewTrigShape::Update { alias, .. } | ViewTrigShape::Delete { alias, .. } => *alias,
         ViewTrigShape::Insert { .. } => None,
@@ -76253,10 +76258,10 @@ fn view_trig_rows_sql_marked(
         }
         let (text, marks) = view_trig_type_params_marked(v, &cols[ix].1);
         let mut g = generated.borrow_mut();
-        for (made, scale) in marks {
+        for made in marks {
             let k = g.0;
             if made {
-                g.1.push((k, scale));
+                g.1.push(k);
             }
             g.0 += 1;
         }
@@ -76390,53 +76395,6 @@ fn view_trig_stmt_type(action: u8) -> i32 {
 /// that subquery's own (the query planner types it from what it
 /// compares against); every other `?` takes `ty`. String literals are
 /// left alone.
-/// The SCALE-0 TWIN of an exact scaled type's spelling - the type a
-/// multiply's LEFT parameter operand converts at ([resolve_dest_param_expr]'s
-/// Bin arm: into a NUMERIC(9,2), `? * 2` bound 1.25 stores 2, not 2.50).
-/// [desc_type_sql] spells a scaled exact column as `NUMERIC(<precision>,
-/// <scale>)` and only ever with precision 4, 9, 18 or 38, so the twin is
-/// that precision's own integer keyword. `None` for anything else - a
-/// DOUBLE, a text or temporal type, or an already-integral one - which
-/// leaves the destination's own type in place, as measured.
-fn scale0_twin(ty: &str) -> Option<&'static str> {
-    let t = ty.trim();
-    let rest = t.strip_prefix("NUMERIC(").or_else(|| t.strip_prefix("DECIMAL("))?;
-    let (prec, tail) = rest.split_once(',')?;
-    // a scale of 0 is not written by `desc_type_sql`, but a hand-spelled
-    // `NUMERIC(9,0)` must not be twinned either: it already converts whole
-    if tail.trim_end_matches(')').trim() == "0" {
-        return None;
-    }
-    match prec.trim() {
-        "4" => Some("SMALLINT"),
-        "9" => Some("INTEGER"),
-        "18" => Some("BIGINT"),
-        "38" => Some("NUMERIC(38)"),
-        _ => None,
-    }
-}
-
-/// Is the `?` at `at` the LEFT OPERAND of a multiplication? Whitespace
-/// and the closing parens of groups that hold only the parameter are
-/// skipped - `(?) * 2` is the same shape as `? * 2`, measured. A `?`
-/// followed by anything else (`? + 1`, `? / 2`, `COALESCE(?, 0) * 2`
-/// where the comma comes first) is not.
-fn param_is_mul_left(masked: &str, at: usize) -> bool {
-    let b = masked.as_bytes();
-    let mut j = at + 1;
-    loop {
-        while j < b.len() && b[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if b.get(j) == Some(&b')') {
-            j += 1;
-            continue;
-        }
-        break;
-    }
-    b.get(j) == Some(&b'*')
-}
-
 #[cfg(test)]
 fn view_trig_type_params(value: &str, ty: &str) -> String {
     view_trig_type_params_marked(value, ty).0
@@ -76449,11 +76407,8 @@ fn view_trig_type_params(value: &str, ty: &str) -> String {
 /// user's once it is text, and the two read a bound text differently
 /// ([int_cast_gates_coefficient]) - [plan_view_trig] hands these ordinals
 /// to the resolver through [GENERATED_SLOT_CASTS] (round 9, P1).
-///
-/// Beside the flag, the scale the `?` is described with where its cast is
-/// to a whole number ([scale0_twin]): the column's, as in a table's own.
-fn view_trig_type_params_marked(value: &str, ty: &str) -> (String, Vec<(bool, i8)>) {
-    let mut marks: Vec<(bool, i8)> = Vec::new();
+fn view_trig_type_params_marked(value: &str, ty: &str) -> (String, Vec<bool>) {
+    let mut marks: Vec<bool> = Vec::new();
     let masked = mask_literals(&value.to_ascii_uppercase());
     let m = masked.as_bytes();
     let mut out = String::with_capacity(value.len() + 32);
@@ -76483,39 +76438,11 @@ fn view_trig_type_params_marked(value: &str, ty: &str) -> (String, Vec<(bool, i8
                     .map(|h| h.trim_end())
                     .and_then(|h| h.strip_suffix("CAST"))
                     .is_some_and(|h| !h.ends_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_'));
-                marks.push((!(in_subquery || cast_operand), 0));
+                marks.push(!(in_subquery || cast_operand));
                 if in_subquery || cast_operand {
                     out.push('?');
                 } else {
-                    // A MULTIPLY'S LEFT PARAMETER OPERAND CONVERTS AT
-                    // SCALE 0, and this path used to spell the
-                    // destination's own type here for every `?` - so
-                    // `UPDATE <trigger view> SET NM = ? * 2` bound 1.25
-                    // generated `CAST(? AS NUMERIC(9,2)) * 2` and stored
-                    // 2.50 where the engine stores 2. A SILENT WRONG
-                    // WRITE, and this server was answering correctly for
-                    // the statement it had rewritten to rather than the
-                    // one the client sent: the engine gives 2.50 for that
-                    // generated text too (measured both ways).
-                    //
-                    // The table planner has carried this rule since
-                    // `e81c64f`; the trigger path never reached it,
-                    // because it hands the SET clause on as TEXT and
-                    // plans it as an ordinary SELECT. Same rule, second
-                    // router. The twin text was validated against the
-                    // engine before it was written here:
-                    // `CAST(? AS INTEGER) * 2` is 2 and
-                    // `-CAST(? AS INTEGER) * 2` is -2, while
-                    // `2 * CAST(? AS NUMERIC(9,2))` stays 2.5.
-                    let t = match scale0_twin(ty).filter(|_| param_is_mul_left(&masked, i)) {
-                        Some(t) => {
-                            let scale = ty.rsplit(',').next().and_then(|s| s.trim_end_matches(')').trim().parse::<i8>().ok());
-                            marks.last_mut().unwrap().1 = -scale.unwrap_or(0);
-                            t
-                        }
-                        None => ty,
-                    };
-                    out.push_str(&format!("CAST(? AS {})", t));
+                    out.push_str(&format!("CAST(? AS {})", ty));
                 }
             }
             _ => {
@@ -76804,7 +76731,7 @@ fn plan_view_trig(
     // the casts this path spelled are IMPLICIT slot casts, not the
     // statement's own ([GENERATED_SLOT_CASTS], round 9)
     let rows = {
-        let _generated = GeneratedSlotCasts::set(generated.iter().map(|g| g.0).collect());
+        let _generated = GeneratedSlotCasts::set(generated);
         plan_query_inner(&sql, db_outer, &mut params)
     }?;
     let default_values = matches!(
@@ -76818,12 +76745,7 @@ fn plan_view_trig(
         }
     }
     // every `?` must have earned a descriptor (the describe announces it)
-    let mut params: Vec<Descriptor> = params.into_iter().collect::<Option<_>>()?;
-    for (k, scale) in generated {
-        if let Some(d) = params.get_mut(k).filter(|_| scale != 0) {
-            d.scale = scale;
-        }
-    }
+    let params: Vec<Descriptor> = params.into_iter().collect::<Option<_>>()?;
     let assigned: Vec<usize> = assigned_ix.iter().map(|i| cols[*i].field_id as usize).collect();
     // THIS view's CHECK OPTION, over the VIEW's own columns: its WHERE
     // in view names (part 1 holds it in base names) - a rename through
@@ -99010,7 +98932,7 @@ fn plain_decimal_syntax(t: &str) -> bool {
 
 fn conv_err(cs: u8, s: String) -> EvalErr {
     use fire_crab_ods::intl;
-    let cs = if matches!(cs, CS_SLOT_CAST | CS_SLOT_OPERAND | CS_MUL_I64 | CS_TEXT_FIT | CS_TEXT_FIT_CHAR | CS_OPERATOR_READ | CS_COMPUTED_UTF8) {
+    let cs = if matches!(cs, CS_SLOT_CAST | CS_SLOT_OPERAND | CS_SLOT_REST | CS_MUL_I64 | CS_TEXT_FIT | CS_TEXT_FIT_CHAR | CS_OPERATOR_READ | CS_COMPUTED_UTF8) {
         intl::CS_UTF8
     } else if cs == CS_COMPUTED_CARRIER {
         intl::CS_NONE
@@ -102134,6 +102056,30 @@ fn param_to_expr_msg(i: usize, args: &[WireParam]) -> Option<Expr> {
     param_to_expr(arg)
 }
 
+/// Is this the side [operator_reads] reads at what the other leaves?
+fn slot_rest(e: &Expr) -> bool {
+    match e {
+        Expr::Neg(a) => slot_rest(a),
+        Expr::Cast(_, CastTarget::Numeric { .. }, cs) => *cs == CS_SLOT_REST,
+        _ => false,
+    }
+}
+
+/// The scale of the exact value bound where a `?` is read whole.
+fn kept_scale(e: &Expr, args: &[WireParam]) -> Option<i8> {
+    match e {
+        Expr::Neg(a) => kept_scale(a, args),
+        Expr::Cast(p, CastTarget::Int { .. }, CS_SLOT_REST) => match (&**p, args) {
+            (Expr::Param(i), args) => match args.get(*i) {
+                Some(WireParam::Int(_, s)) if *s < 0 => Some(*s),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A bare `?`, or one under nothing but unary minuses - a node with no
 /// type of its own, typed by the CAST above it.
 fn is_untyped_param(e: &Expr) -> bool {
@@ -102234,7 +102180,7 @@ fn subst_params_expr(e: &Expr, args: &[WireParam]) -> Option<Expr> {
         // `SET NM = ? * 2`: a double or a text is read there as a whole
         // number, a scaled exact one as it is (1.25 stores 2.00 from the
         // first two and 2.50 from this one: measured on 2182)
-        Expr::Cast(p, CastTarget::Int { .. }, CS_SLOT_OPERAND)
+        Expr::Cast(p, CastTarget::Int { .. }, CS_SLOT_OPERAND | CS_SLOT_REST)
             if matches!(**p, Expr::Param(i) if matches!(args.get(i), Some(WireParam::Int(_, s)) if *s < 0)) =>
         {
             if let Expr::Param(i) = **p {
@@ -102349,6 +102295,29 @@ fn subst_params_expr(e: &Expr, args: &[WireParam]) -> Option<Expr> {
             }
         }
         Expr::Cast(a, t, cs) => Expr::Cast(Box::new(subst_params_expr(a, args)?), *t, *cs),
+        // the side read whole keeps an exact value's own scale, and the
+        // other is read at what that leaves of the node's ([operator_reads])
+        Expr::Bin(a, op @ (ArithOp::Mul | ArithOp::Div), b)
+            if (slot_rest(a) && kept_scale(b, args).is_some()) || (slot_rest(b) && kept_scale(a, args).is_some()) =>
+        {
+            fn shift(e: &Expr, by: i8) -> Expr {
+                match e {
+                    Expr::Neg(x) => Expr::Neg(Box::new(shift(x, by))),
+                    Expr::Cast(x, CastTarget::Numeric { scale, bytes, sub_type }, cs) => {
+                        let t = CastTarget::Numeric { scale: scale.saturating_sub(by), bytes: *bytes, sub_type: *sub_type };
+                        Expr::Cast(x.clone(), t, *cs)
+                    }
+                    other => other.clone(),
+                }
+            }
+            let before = KEPT_SCALE.with(|k| k.get());
+            let (l, r) = match kept_scale(a, args).filter(|_| slot_rest(b)) {
+                Some(s) => (subst_params_expr(a, args)?, subst_params_expr(&shift(b, s), args)?),
+                None => (subst_params_expr(&shift(a, kept_scale(b, args)?), args)?, subst_params_expr(b, args)?),
+            };
+            KEPT_SCALE.with(|k| k.set(before));
+            Expr::Bin(Box::new(l), *op, Box::new(r))
+        }
         Expr::Bin(a, op, b) => Expr::Bin(
             Box::new(subst_params_expr(a, args)?),
             *op,
@@ -113847,6 +113816,127 @@ fn cast_text_bytes(len: usize, cs: Option<u8>) -> (u16, i16) {
     }
 }
 
+/// The `?` an operand is, under any minuses: a bare one, or one a trigger
+/// view's select list spells with its column's cast.
+fn operand_slot(raw: &RawExpr) -> Option<usize> {
+    match raw {
+        RawExpr::Param(i) => Some(*i),
+        RawExpr::Neg(a) => operand_slot(a),
+        RawExpr::Cast(a, _) => match **a {
+            RawExpr::Param(i) if generated_slot_cast(i) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The bytes the engine computes an exact operand of an assignment in.
+fn operand_width(raw: &RawExpr, dest: &Descriptor, columns: &[RelationColumn], descs: &[Descriptor]) -> Option<u8> {
+    if operand_slot(raw).is_some() {
+        return exact_dtype_bytes(dest.dtype);
+    }
+    match raw {
+        RawExpr::Cast(_, CastTarget::Int { bytes } | CastTarget::Numeric { bytes, .. }) => Some(*bytes),
+        r if !raw_has_param(r) => mul_sibling_width(r, columns, descs),
+        RawExpr::Neg(a) => operand_width(a, dest, columns, descs),
+        RawExpr::Bin(a, op, b) => {
+            let w = operand_width(a, dest, columns, descs)?.max(operand_width(b, dest, columns, descs)?);
+            let wide = if matches!(op, ArithOp::Mul | ArithOp::Div) { w > 4 } else { w > 8 };
+            Some(if wide { 16 } else { 8 })
+        }
+        _ => None,
+    }
+}
+
+/// The scale the engine gave an exact operand at prepare: a `?` has its
+/// column's, whatever it is read at.
+fn operand_scale(raw: &RawExpr, e: &Expr, dest: &Descriptor, descs: &[Descriptor]) -> Option<i8> {
+    if operand_slot(raw).is_some() {
+        return Some(dest.scale);
+    }
+    match (raw, e) {
+        (_, Expr::Cast(x, _, CS_SLOT_REST)) => operand_scale(raw, x, dest, descs),
+        (RawExpr::Neg(a), Expr::Neg(x)) => operand_scale(a, x, dest, descs),
+        (RawExpr::Bin(a, op, b), Expr::Bin(x, _, y)) if raw_has_param(raw) => {
+            let (l, r) = (operand_scale(a, x, dest, descs)?, operand_scale(b, y, dest, descs)?);
+            Some(if matches!(op, ArithOp::Mul | ArithOp::Div) { l.checked_add(r)? } else { l.min(r) })
+        }
+        _ => e.result_scale(descs),
+    }
+}
+
+/// HOW AN OPERATOR READS A BOUND TEXT OR DOUBLE, which has no scale of its
+/// own (`addDialect3`, `multiplyDialect3`, `divideDialect3`):
+///
+///   * `+` and `-` read both at the node's scale;
+///   * `*` computed in 8 bytes reads the left one at its own scale - whole -
+///     and the right one at what the node's leaves over; in 16 bytes the
+///     other way round;
+///   * `/` reads the divisor at its own, the dividend at the rest;
+///   * a node computed in DOUBLE reads them as they are.
+///
+/// The one read whole is cast to a whole number, the other side to the rest,
+/// so the node has the scale it was announced with. An exact value has a
+/// scale and keeps it: [subst_params_expr] shifts the other side's.
+/// None: not a shape sized here, the operands stay as they were.
+fn operator_reads(
+    (a, l): (&RawExpr, &Expr),
+    op: ArithOp,
+    (b, r): (&RawExpr, &Expr),
+    dest: &Descriptor,
+    columns: &[RelationColumn],
+    descs: &[Descriptor],
+) -> Option<(Expr, Expr)> {
+    fn recast(e: &Expr, t: CastTarget, cs: u8) -> Expr {
+        match e {
+            Expr::Neg(x) => Expr::Neg(Box::new(recast(x, t, cs))),
+            Expr::Cast(x, ..) => Expr::Cast(x.clone(), t, cs),
+            other => other.clone(),
+        }
+    }
+    let (sa, sb) = (operand_slot(a).is_some(), operand_slot(b).is_some());
+    if !(sa || sb) || exact_dtype_bytes(dest.dtype).is_none() {
+        return None;
+    }
+    let (tl, tr) = (l.type_of(descs)?, r.type_of(descs)?);
+    if tl == ExprType::Approx || tr == ExprType::Approx {
+        let read = |slot: bool, e: &Expr| if slot { recast(e, CastTarget::Approx, CS_SLOT_OPERAND) } else { e.clone() };
+        return Some((read(sa, l), read(sb, r)));
+    }
+    if ![&tl, &tr].iter().all(|t| matches!(t, ExprType::Int | ExprType::Numeric)) {
+        return None;
+    }
+    let (la, lb) = (operand_scale(a, l, dest, descs)?, operand_scale(b, r, dest, descs)?);
+    if la == 0 && lb == 0 {
+        return None;
+    }
+    // (the width is the one announced; the value is read at sixteen bytes)
+    let slot_bytes = exact_dtype_bytes(dest.dtype)?;
+    let rest = |slot: bool, e: &Expr, scale: i8| {
+        if slot {
+            recast(e, CastTarget::Numeric { scale, bytes: slot_bytes, sub_type: dest.sub_type }, CS_SLOT_REST)
+        } else {
+            let (bytes, sub_type) = (result_width_bytes(e, descs), numeric_subtype(e, descs));
+            Expr::Cast(Box::new(e.clone()), CastTarget::Numeric { scale, bytes, sub_type }, CS_SLOT_REST)
+        }
+    };
+    if matches!(op, ArithOp::Add | ArithOp::Sub) {
+        let node = la.min(lb);
+        let read = |slot: bool, e: &Expr| if slot { rest(true, e, node) } else { e.clone() };
+        return Some((read(sa, l), read(sb, r)));
+    }
+    let node = la.checked_add(lb)?;
+    let left_whole = op == ArithOp::Mul
+        && operand_width(a, dest, columns, descs)?.max(operand_width(b, dest, columns, descs)?) <= 4;
+    let whole = CastTarget::Int { bytes: slot_bytes };
+    Some(match (left_whole, sa, sb) {
+        (true, true, _) => (recast(l, whole, CS_SLOT_REST), rest(sb, r, node)),
+        (true, false, _) => (l.clone(), rest(true, r, lb)),
+        (false, _, true) => (rest(sa, l, node), recast(r, whole, CS_SLOT_REST)),
+        (false, _, false) => (rest(true, l, la), r.clone()),
+    })
+}
+
 /// Resolve a PROJECTION expression that may carry `?` parameters,
 /// registering each one's describe into `sink` at its index. A subtree
 /// with no parameter takes the ordinary [resolve_expr]; only the
@@ -114091,11 +114181,9 @@ fn resolve_dest_param_expr(
                 }
                 _ => slot_operand(resolve_dest_param_expr(a, dest, columns, descs, sink)?),
             };
-            Expr::Bin(
-                Box::new(left),
-                *op,
-                Box::new(slot_operand(resolve_dest_param_expr(b, dest, columns, descs, sink)?)),
-            )
+            let right = slot_operand(resolve_dest_param_expr(b, dest, columns, descs, sink)?);
+            let (left, right) = operator_reads((a, &left), *op, (b, &right), dest, columns, descs).unwrap_or((left, right));
+            Expr::Bin(Box::new(left), *op, Box::new(right))
         }
         // (a DML VALUE keeps the concatenation: `SET N = CASE ID WHEN 2
         // THEN ? ELSE 0 END || ''` ['2.4'] stores 2 on the engine and the
@@ -114105,10 +114193,13 @@ fn resolve_dest_param_expr(
             Box::new(resolve_dest_param_expr(a, dest, columns, descs, sink)?),
             Box::new(resolve_dest_param_expr(b, dest, columns, descs, sink)?),
         ),
-        RawExpr::NullIf(a, b) => Expr::NullIf(
-            Box::new(resolve_dest_param_expr(a, dest, columns, descs, sink)?),
-            Box::new(resolve_dest_param_expr(b, dest, columns, descs, sink)?),
-        ),
+        RawExpr::NullIf(a, b) => {
+            let dest = &conditional_dest(dest, &[&**a, &**b], columns, descs);
+            Expr::NullIf(
+                Box::new(resolve_dest_param_expr(a, dest, columns, descs, sink)?),
+                Box::new(resolve_dest_param_expr(b, dest, columns, descs, sink)?),
+            )
+        }
         RawExpr::Coalesce(v) => {
             // the node's OWN descriptor, RECONCILED across the arguments
             // that are not parameters ([coalesce_sibling_desc]) -
@@ -114256,23 +114347,7 @@ fn resolve_dest_param_expr(
                     | SysFn::Floor
                     | SysFn::Ceil
                     | SysFn::Ceiling
-            ) && args.iter().any(|a| matches!(a, RawExpr::Param(_)))
-                // CAPPED AT AN INT128-BACKED DESTINATION, and the cap is
-                // measured, not cautious: this server's DML store path
-                // REFUSES AT PREPARE when an INT128 / NUMERIC(38,x)
-                // column is fed an APPROXIMATE source, so typing the
-                // slot DOUBLE there turned `SET H2 = CEIL(?)` [2.1] and
-                // `SET H2 = FLOOR(?)` / `ABS(?)` - which the previous
-                // binary answered EXACTLY like the engine - into
-                // refusals.  Three floor cells for one wrong answer is
-                // the wrong trade, so the INT128 widths keep the
-                // destination's own slot and their one remaining
-                // divergence (`SET H = CEIL(?)` [2.1] stores 2 where the
-                // engine stores 3) is RECORDED rather than swapped for a
-                // regression.  Lifting the cap means teaching the store
-                // path an approximate INT128 source, which is its own
-                // chunk.
-                && dest.dtype != dtype::INT128 =>
+            ) && args.iter().any(|a| matches!(a, RawExpr::Param(_))) =>
         {
             let approx = Descriptor {
                 dtype: dtype::DOUBLE,
@@ -114347,26 +114422,33 @@ fn resolve_dest_param_expr(
                 descs,
             )
         }
-        RawExpr::Iif(c, a, b) => Expr::Iif(
-            Box::new(resolve_raw_cond_sink(c, columns, descs, sink)?),
-            Box::new(resolve_dest_param_expr(a, dest, columns, descs, sink)?),
-            Box::new(resolve_dest_param_expr(b, dest, columns, descs, sink)?),
-        ),
-        RawExpr::Case(branches, else_, simple) => simple_case_nullable(*simple, Expr::Case(
-            branches
-                .iter()
-                .map(|(c, t)| {
-                    Some((
-                        resolve_raw_cond_sink(c, columns, descs, sink)?,
-                        resolve_dest_param_expr(t, dest, columns, descs, sink)?,
-                    ))
-                })
-                .collect::<Option<Vec<_>>>()?,
-            match else_ {
-                Some(e) => Some(Box::new(resolve_dest_param_expr(e, dest, columns, descs, sink)?)),
-                None => None,
-            },
-        )),
+        RawExpr::Iif(c, a, b) => {
+            let dest = &conditional_dest(dest, &[&**a, &**b], columns, descs);
+            Expr::Iif(
+                Box::new(resolve_raw_cond_sink(c, columns, descs, sink)?),
+                Box::new(resolve_dest_param_expr(a, dest, columns, descs, sink)?),
+                Box::new(resolve_dest_param_expr(b, dest, columns, descs, sink)?),
+            )
+        }
+        RawExpr::Case(branches, else_, simple) => {
+            let values: Vec<&RawExpr> = branches.iter().map(|(_, v)| v).chain(else_.iter().map(|e| &**e)).collect();
+            let dest = &conditional_dest(dest, &values, columns, descs);
+            simple_case_nullable(*simple, Expr::Case(
+                branches
+                    .iter()
+                    .map(|(c, t)| {
+                        Some((
+                            resolve_raw_cond_sink(c, columns, descs, sink)?,
+                            resolve_dest_param_expr(t, dest, columns, descs, sink)?,
+                        ))
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+                match else_ {
+                    Some(e) => Some(Box::new(resolve_dest_param_expr(e, dest, columns, descs, sink)?)),
+                    None => None,
+                },
+            ))
+        }
         // every other shape carrying a `?` keeps its refusal
         _ => return None,
     })
@@ -114797,6 +114879,10 @@ const CS_SLOT_CAST: u8 = 0xFD;
 /// scale-0 multiply rounding cast of chunk 45 carries it too - round 8,
 /// Q1).
 const CS_SLOT_OPERAND: u8 = 0xFA;
+
+/// The stamp of the operand an arithmetic node reads at what its scale
+/// leaves over beside the other one's ([operator_reads]).
+const CS_SLOT_REST: u8 = 0xF4;
 
 /// Every stamp at or above this marks a cast THE STATEMENT DID NOT WRITE
 /// (an implicit slot cast, a compare rung, a check-only wrap). A real
@@ -116390,6 +116476,32 @@ fn coalesce_sibling_desc(
         .filter(|a| !raw_has_param(a) && !matches!(**a, RawExpr::Null))
         .map(|a| build_expr_col(a, "", columns, descs).map(|c| desc_of_projcol(&c)))
         .collect::<Option<Vec<_>>>()?;
+    union_desc(sibs)
+}
+
+/// The type a conditional's `?` has under an assignment: the column's and
+/// its other values' together (`DataTypeUtil::makeFromList`). `SET N = IIF(C,
+/// ?, NM)` describes NM's scale. The column's alone where they do not join.
+fn conditional_dest(
+    dest: &Descriptor,
+    values: &[&RawExpr],
+    columns: &[RelationColumn],
+    descs: &[Descriptor],
+) -> Descriptor {
+    let free: Vec<&RawExpr> = values
+        .iter()
+        .copied()
+        .filter(|v| !raw_has_param(v) && !matches!(v, RawExpr::Null))
+        .collect();
+    if free.is_empty() {
+        return dest.clone();
+    }
+    coalesce_sibling_desc(&free, columns, descs)
+        .and_then(|d| union_desc(vec![dest.clone(), d]))
+        .unwrap_or_else(|| dest.clone())
+}
+
+fn union_desc(sibs: Vec<Descriptor>) -> Option<Descriptor> {
     let first = sibs.first()?;
     let flags = first.flags;
     let is_text = |d: &Descriptor| matches!(d.dtype, dtype::VARYING | dtype::TEXT);
@@ -116723,11 +116835,16 @@ fn resolve_proj_expr_body(
         // [slot_operand] touches nothing but a [CS_SLOT_CAST] stamp, which
         // only a trigger view's generated cast carries here; round 9)
         RawExpr::Neg(a) => Expr::Neg(Box::new(slot_operand(resolve_proj_expr(a, columns, descs, sink)?))),
-        RawExpr::Bin(a, op, b) => Expr::Bin(
-            Box::new(slot_operand(resolve_proj_expr(a, columns, descs, sink)?)),
-            *op,
-            Box::new(slot_operand(resolve_proj_expr(b, columns, descs, sink)?)),
-        ),
+        RawExpr::Bin(a, op, b) => {
+            let l = slot_operand(resolve_proj_expr(a, columns, descs, sink)?);
+            let r = slot_operand(resolve_proj_expr(b, columns, descs, sink)?);
+            let dest = [a, b].into_iter().filter_map(|x| operand_slot(x)).find_map(|i| sink.get(i)?.clone());
+            let (l, r) = match dest {
+                Some(d) => operator_reads((a, &l), *op, (b, &r), &d, columns, descs).unwrap_or((l, r)),
+                None => (l, r),
+            };
+            Expr::Bin(Box::new(l), *op, Box::new(r))
+        }
         // A SIMPLE CASE WHOSE BARE `?` VALUE HAS A NUMERIC SIBLING, UNDER
         // A `||`, REFUSES AT PREPARE ([raw_concat_over_numeric_simple_case]):
         // `CASE ID WHEN 2 THEN ? ELSE 0 END || '' = 2` [2.4] took row 2
@@ -123751,6 +123868,20 @@ fn wall_to_utc_time(t: u32, zone: u16) -> Option<u32> {
 /// binary one carries its charset with it, so the store path encodes
 /// the carrier's bytes rather than their UTF-8 spelling (`x'41FF'`
 /// into an OCTETS column is `41 FF`, not `41 C3 BF`).
+/// A DOUBLE LITERAL into an INT128 column is stored by its decimal text -
+/// `10.075e0` is 10.08 there, a computed 10.075 is 10.07 - and `1e21` whole.
+fn double_literal_wide(e: &Expr, d: &Descriptor) -> Option<WireParam> {
+    let x = match e {
+        Expr::Double(x) => *x,
+        Expr::Neg(a) => match **a {
+            Expr::Double(x) => -x,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (d.dtype == dtype::INT128 && x.is_finite()).then(|| WireParam::Text(format!("{x:e}")))
+}
+
 fn expr_value_to_wireparam(e: &Expr, v: &Value, descs: &[Descriptor]) -> Option<WireParam> {
     match value_to_wireparam(v)? {
         // the value travels with the character set it IS in, so the
@@ -126874,7 +127005,7 @@ impl Expr {
             Expr::Neg(e) => {
                 let mut op: &Expr = &**e;
                 let mut through = false;
-                while let Expr::Cast(inner, CastTarget::Int { .. } | CastTarget::Numeric { .. } | CastTarget::Approx, CS_SLOT_CAST | CS_SLOT_OPERAND) = op {
+                while let Expr::Cast(inner, CastTarget::Int { .. } | CastTarget::Numeric { .. } | CastTarget::Approx, CS_SLOT_CAST | CS_SLOT_OPERAND | CS_SLOT_REST) = op {
                     op = inner;
                     through = true;
                 }
@@ -127282,6 +127413,14 @@ impl Expr {
                 }
             },
             Expr::Cast(e, t, cs) => {
+                // an operand is read at the operator's width, not its own
+                let t = &match t {
+                    CastTarget::Int { .. } if *cs == CS_SLOT_REST => CastTarget::Int { bytes: 16 },
+                    CastTarget::Numeric { scale, sub_type, .. } if *cs == CS_SLOT_REST => {
+                        CastTarget::Numeric { scale: *scale, bytes: 16, sub_type: *sub_type }
+                    }
+                    _ => *t,
+                };
                 let v = if matches!(t, CastTarget::Approx | CastTarget::Float)
                     && matches!(**e, Expr::Cast(_, CastTarget::DecFloat { .. }, _))
                 {
@@ -153089,12 +153228,6 @@ fn bind_proc_args(name: &str, meta: &ProcMeta, args: &[Value], given: usize) -> 
                             ),
                             status: Some(EvalErr::NumericOutOfRange),
                         })
-                    }
-                    Err(ApproxFit::TooWide) => {
-                        return Err(ProcErr::from(format!(
-                            "procedure {}: argument type does not match parameter {}",
-                            name, param.name
-                        )))
                     }
                 }
             }
@@ -182639,29 +182772,35 @@ mod tests {
         // round 6: a multiply / divide casts at the DESTINATION'S width
         let is_rounded_w = |e: &Expr, w: u8| matches!(e, Expr::Cast(_, CastTarget::Int { bytes }, _) if *bytes == w);
         let is_at_scale_w = |e: &Expr, sc: i8, w: u8| matches!(e, Expr::Cast(_, CastTarget::Numeric { scale, bytes, .. }, _) if *scale == sc && *bytes == w);
-        // NUMERIC(18,1): the LEFT `?` rounds at eight bytes, a right `?`
-        // casts into the destination
+        // the side read at its own scale is whole, the other is read at what
+        // that leaves of the node's ([operator_reads]). NUMERIC(18,1) is
+        // computed in sixteen bytes: the RIGHT one is whole
         let Expr::Bin(l, _, r) = shape("? * 2", &descs[2]) else { panic!() };
-        assert!(is_rounded_w(&l, 8) && matches!(*r, Expr::Int(2)));
+        assert!(is_at_scale_w(&l, -1, 8) && matches!(*r, Expr::Int(2)));
         let Expr::Bin(l, _, r) = shape("2 * ?", &descs[2]) else { panic!() };
-        assert!(matches!(*l, Expr::Int(2)) && is_at_scale_w(&r, -1, 8));
+        assert!(is_at_scale_w(&l, -1, 4) && is_rounded_w(&r, 8));
         let Expr::Bin(l, _, r) = shape("? * ?", &descs[2]) else { panic!() };
-        assert!(is_rounded_w(&l, 8) && is_at_scale_w(&r, -1, 8));
-        // NUMERIC(9,2): the LEFT `?` rounds at four bytes whatever the sibling
-        let Expr::Bin(l, _, _) = shape("? * 2", &descs[3]) else { panic!() };
-        assert!(is_rounded_w(&l, 4));
+        assert!(is_at_scale_w(&l, -2, 8) && is_rounded_w(&r, 8));
+        // NUMERIC(9,2) in eight: the LEFT one, but beside a BIGINT
+        let Expr::Bin(l, _, r) = shape("? * 2", &descs[3]) else { panic!() };
+        assert!(is_rounded_w(&l, 4) && is_at_scale_w(&r, -2, 4));
         let Expr::Bin(l, _, r) = shape("? * BI", &descs[3]) else { panic!() };
-        assert!(is_rounded_w(&l, 4) && matches!(*r, Expr::Col(1)));
+        assert!(is_at_scale_w(&l, -2, 4) && matches!(*r, Expr::Col(1)));
         let Expr::Bin(l, _, r) = shape("BI * ?", &descs[3]) else { panic!() };
-        assert!(matches!(*l, Expr::Col(1)) && is_at_scale_w(&r, -2, 4));
-        // a `-?` left operand: the negation sits on top of the rounding cast
+        assert!(is_at_scale_w(&l, -2, 8) && is_rounded_w(&r, 4));
         let Expr::Bin(l, _, _) = shape("-? * 2", &descs[3]) else { panic!() };
         assert!(matches!(&*l, Expr::Neg(inner) if is_rounded_w(inner, 4)));
-        // a divisor `?` casts into the destination (no rounding)
+        // a divisor is whole at any width
         let Expr::Bin(l, _, r) = shape("2 / ?", &descs[2]) else { panic!() };
-        assert!(matches!(*l, Expr::Int(2)) && is_at_scale_w(&r, -1, 8));
-        let Expr::Bin(_, _, r) = shape("2 / ?", &descs[3]) else { panic!() };
-        assert!(is_at_scale_w(&r, -2, 4));
+        assert!(is_at_scale_w(&l, -1, 4) && is_rounded_w(&r, 8));
+        let Expr::Bin(l, _, r) = shape("2 / ?", &descs[3]) else { panic!() };
+        assert!(is_at_scale_w(&l, -2, 4) && is_rounded_w(&r, 4));
+        // an exact value keeps its scale and the other side makes room:
+        // 10 / 1.25 at the node's -2, and 10 / '1.25' is 10 / 1
+        let e = shape("10 / ?", &descs[3]);
+        let ten = |a: WireParam| subst_params_expr(&e, &[a]).unwrap().eval(&[]).unwrap();
+        assert_eq!(ten(WireParam::Int(125, -2)), Value::Scaled(800, -2));
+        assert_eq!(ten(WireParam::Text("1.25".into())), Value::Scaled(1000, -2));
         // a TEXT destination under arithmetic refuses (the one guard kept)
         let mut sink = Vec::new();
         assert!(resolve_dest_param_expr(&raw("? * 2"), &desc(dtype::VARYING, 10, 0), &columns, &descs, &mut sink).is_none());
@@ -182697,7 +182836,7 @@ mod tests {
         assert!(!raw_conditional_bare_param(&raw("CAST(CASE N WHEN 2 THEN ? ELSE 0 END AS INTEGER)")));
         assert!(raw_conditional_bare_param(&raw("-IIF(N = 1, ?, 0) + 1")));
         let Expr::Bin(_, _, r) = shape("ABS(?) / ?", &descs[3]) else { panic!() };
-        assert!(is_at_scale_w(&r, -2, 4));
+        assert!(matches!(&*r, Expr::Cast(_, CastTarget::Approx, CS_SLOT_OPERAND)));
         // a scaled dividend over a `?` divisor answers (the previous tree)
         assert!(resolve_dest_param_expr(&raw("NM / ?"), &descs[3], &columns, &descs, &mut sink).is_some());
         assert!(resolve_dest_param_expr(&raw("(? + 1) / ?"), &descs[3], &columns, &descs, &mut sink).is_some());
@@ -182829,15 +182968,15 @@ mod tests {
         // so the minus looks through it to the MESSAGE's width
         let e = dest("-? * 1", &n41);
         let Expr::Bin(l, ArithOp::Mul, _) = &e else { panic!() };
-        assert!(matches!(&**l, Expr::Neg(c) if matches!(**c, Expr::Cast(_, CastTarget::Int { bytes: 2 }, CS_SLOT_OPERAND))));
+        assert!(matches!(&**l, Expr::Neg(c) if matches!(**c, Expr::Cast(_, CastTarget::Int { bytes: 2 }, CS_SLOT_REST))));
         note_param_message_widths(&[PSlot::Int32(0)]);
-        assert_eq!(run(&e, &[WireParam::Int(-32768, 0)]).unwrap(), Value::Int(32768));
+        assert_eq!(run(&e, &[WireParam::Int(-32768, 0)]).unwrap(), Value::Scaled(327680, -1));
         note_param_message_widths(&[]);
-        assert_eq!(run(&e, &t("-32768")).unwrap(), Value::Int(32768));
+        assert_eq!(run(&e, &t("-32768")).unwrap(), Value::Scaled(327680, -1));
         // ...and an operand's cast reads the text as the previous binary did
-        assert_eq!(run(&e, &t("-32767.6")).unwrap(), Value::Int(32768));
+        assert_eq!(run(&e, &t("-32767.6")).unwrap(), Value::Scaled(327680, -1));
         let e = dest("-? * 1", &descs[3]);
-        assert_eq!(run(&e, &t("-2147483648")).unwrap(), Value::Int(2147483648));
+        assert_eq!(run(&e, &t("-2147483648")).unwrap(), Value::Scaled(214748364800, -2));
         note_param_message_widths(&[PSlot::Int32(0)]);
         assert!(matches!(run(&e, &[WireParam::Int(i64::from(i32::MIN), 0)]), Err(EvalErr::IntegerOverflow)));
         note_param_message_widths(&[]);
@@ -182985,22 +183124,20 @@ mod tests {
         assert_eq!(m7(false).unwrap(), Value::Int(2));
         assert_eq!(m7(true).unwrap(), Value::Int(2));
         // the trigger view: the casts it GENERATES are implicit slot casts
-        assert_eq!(view_trig_type_params_marked("? + 1", "INTEGER"), ("CAST(? AS INTEGER) + 1".to_string(), vec![(true, 0)]));
+        assert_eq!(view_trig_type_params_marked("? + 1", "INTEGER"), ("CAST(? AS INTEGER) + 1".to_string(), vec![true]));
         assert_eq!(
             view_trig_type_params_marked("CAST(? AS BIGINT) + ?", "INTEGER"),
-            ("CAST(? AS BIGINT) + CAST(? AS INTEGER)".to_string(), vec![(false, 0), (true, 0)])
+            ("CAST(? AS BIGINT) + CAST(? AS INTEGER)".to_string(), vec![false, true])
         );
         assert_eq!(
             view_trig_type_params_marked("(SELECT A FROM D WHERE ID = ?) + ?", "INTEGER").1,
-            vec![(false, 0), (true, 0)]
+            vec![false, true]
         );
-        // (a whole-number cast is described with the column's scale)
-        assert_eq!(view_trig_type_params_marked("? * 2", "NUMERIC(9,2)"), ("CAST(? AS INTEGER) * 2".to_string(), vec![(true, -2)]));
         let cols = vec![("ID".to_string(), "INTEGER".to_string()), ("N".to_string(), "INTEGER".to_string()), ("BI".to_string(), "BIGINT".to_string())];
         let shape = ViewTrigShape::Update { set_text: "N = ? + 1, BI = CAST(? AS BIGINT) + ?", where_text: Some("ID = ?"), alias: None };
         let (_, assigned, generated) = view_trig_rows_sql_marked("V", &cols, &shape).unwrap();
         assert_eq!(assigned, vec![1, 2]);
-        assert_eq!(generated, vec![(0, 0), (2, 0)]);
+        assert_eq!(generated, vec![0, 2]);
         let proj = |s: &str, gen: Vec<usize>| {
             let _g = GeneratedSlotCasts::set(gen);
             let mut sink = Vec::new();
@@ -188832,15 +188969,11 @@ mod tests {
     fn view_trig_type_params_types_every_free_placeholder_by_the_destination() {
         assert_eq!(view_trig_type_params("?", "INTEGER"), "CAST(? AS INTEGER)");
         assert_eq!(view_trig_type_params("A + ?", "INTEGER"), "A + CAST(? AS INTEGER)");
-        // A MULTIPLY'S LEFT OPERAND TAKES THE SCALE-0 TWIN. This
-        // assertion used to read `CAST(? AS NUMERIC(9,2)) * 2 + ...`,
-        // encoding the defect: bound 1.25 that generated text stores 2.50
-        // where the engine stores 2. The SECOND `?` here is an addend,
-        // not a multiply's left operand, so it keeps the column's type.
-        assert_eq!(view_trig_type_params("? * 2 + ?", "NUMERIC(9,2)"), "CAST(? AS INTEGER) * 2 + CAST(? AS NUMERIC(9,2))");
+        // (what a multiply reads its left one at is [operator_reads]'s)
+        assert_eq!(view_trig_type_params("? * 2 + ?", "NUMERIC(9,2)"), "CAST(? AS NUMERIC(9,2)) * 2 + CAST(? AS NUMERIC(9,2))");
         // the negated form, and the paren form, are the same shape
-        assert_eq!(view_trig_type_params("-? * 2", "NUMERIC(9,2)"), "-CAST(? AS INTEGER) * 2");
-        assert_eq!(view_trig_type_params("(?) * 2", "NUMERIC(9,2)"), "(CAST(? AS INTEGER)) * 2");
+        assert_eq!(view_trig_type_params("-? * 2", "NUMERIC(9,2)"), "-CAST(? AS NUMERIC(9,2)) * 2");
+        assert_eq!(view_trig_type_params("(?) * 2", "NUMERIC(9,2)"), "(CAST(? AS NUMERIC(9,2))) * 2");
         // the RIGHT operand keeps the destination's scale, measured 2.5
         assert_eq!(view_trig_type_params("2 * ?", "NUMERIC(9,2)"), "2 * CAST(? AS NUMERIC(9,2))");
         // every other operator keeps it too
@@ -188848,11 +188981,6 @@ mod tests {
         assert_eq!(view_trig_type_params("? + 1", "NUMERIC(9,2)"), "CAST(? AS NUMERIC(9,2)) + 1");
         // a COMMA before the `*` is not this shape (COALESCE's argument)
         assert_eq!(view_trig_type_params("COALESCE(?, 0) * 2", "NUMERIC(9,2)"), "COALESCE(CAST(? AS NUMERIC(9,2)), 0) * 2");
-        // the twin follows the destination's WIDTH, and leaves alone what
-        // is not an exact scaled type
-        assert_eq!(view_trig_type_params("? * 2", "NUMERIC(4,2)"), "CAST(? AS SMALLINT) * 2");
-        assert_eq!(view_trig_type_params("? * 2", "NUMERIC(18,4)"), "CAST(? AS BIGINT) * 2");
-        assert_eq!(view_trig_type_params("? * 2", "NUMERIC(38,4)"), "CAST(? AS NUMERIC(38)) * 2");
         assert_eq!(view_trig_type_params("? * 2", "INTEGER"), "CAST(? AS INTEGER) * 2");
         assert_eq!(view_trig_type_params("? * 2", "DOUBLE PRECISION"), "CAST(? AS DOUBLE PRECISION) * 2");
         assert_eq!(view_trig_type_params("CAST(? AS BIGINT)", "INTEGER"), "CAST(? AS BIGINT)");
@@ -190781,11 +190909,9 @@ mod computed_wide_types {
         // an INT128 RUNTIME value below 2^53 takes the same law
         assert_eq!(approx_to_exact(10.075, 1e-14, dt::INT128, -2), Ok(1007));
         assert_eq!(approx_to_exact(0.004_999_999_999_999_999_4, 1e-14, dt::INT128, -2), Ok(1));
-        // ...and at or past 2^53 it is the old refusal, not an answer
-        assert_eq!(
-            approx_to_exact(9.007_199_254_740_993e15, 1e-14, dt::INT128, 0),
-            Err(ApproxFit::TooWide)
-        );
+        // ...and past 2^64 the engine's own ([int128_set_double])
+        assert_eq!(approx_to_exact(9.007_199_254_740_992e15, 1e-14, dt::INT128, 0), Ok(9_007_199_254_740_992));
+        assert_eq!(approx_to_exact(1e21, 1e-14, dt::INT128, 0), Ok(999_999_999_996_264_972_288));
         // a FLOAT source carries the wider epsilon
         assert_eq!(approx_to_exact(2.674_999_952_316_284, 1e-5, dt::LONG, -2), Ok(268));
     }
