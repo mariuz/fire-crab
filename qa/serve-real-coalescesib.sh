@@ -232,9 +232,9 @@ eng_only "COALESCE(?, 0, F34)   decfloat sibling"   "COALESCE(?, 0, F34)"
 eng_only "COALESCE(?, F16, F34) 34 would win"       "COALESCE(?, F16, F34)"
 eng_only "COALESCE(?, 0.5, F16)"                    "COALESCE(?, 0.5, F16)"
 eng_only "COALESCE(?, DP, F16)  over a double"      "COALESCE(?, DP, F16)"
-desc_differs "NULLIF(?, 0.5)"       "NULLIF(?, 0.5)"
-desc_differs "CASE ... THEN ? ELSE 0.5 END" "CASE WHEN ID=1 THEN ? ELSE 0.5 END"
-desc_differs "IIF(ID=1, ?, 0.5)"    "IIF(ID=1, ?, 0.5)"
+both         "NULLIF(?, 0.5)"       "NULLIF(?, 0.5)"
+both         "CASE ... THEN ? ELSE 0.5 END" "CASE WHEN ID=1 THEN ? ELSE 0.5 END"
+both         "IIF(ID=1, ?, 0.5)"    "IIF(ID=1, ?, 0.5)"
 
 kill $srv 2>/dev/null; wait $srv 2>/dev/null; trap - EXIT
 rm -f "$ENG" "$FC"
