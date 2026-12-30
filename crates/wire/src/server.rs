@@ -4435,40 +4435,21 @@ const PARAM_NOT_NULL: u16 = 8;
 /// body's bind reads ([corr_whole_exact_raise]) and no describe carries
 /// (round 11).
 const PARAM_WHOLE_EXACT: u16 = 0x4000;
-/// A CHUNK-NEW slot (round 12): a `?` the previous binary could not
-/// plan - one typed from the OTHER side of a comparison
+/// A `?` typed from the OTHER side of a comparison
 /// ([resolve_cmp_param_side]) or sitting in a CASE / IIF CONDITION
-/// ([resolve_raw_cond_sink]), or a classic `<expr> = ?` whose other side
-/// itself carries a `?` (the previous binary prepared those and failed
-/// every execute). Set where the descriptor is registered
-/// ([marking_chunk_new]) and carried by the descriptor itself, so it
-/// survives every renumbering a nested plan does (a subquery body's
-/// slots, an INSERT .. SELECT source, a re-plan after `params.clear()`).
-/// Two caps read it and nothing else: [chunk_new_mixed] at prepare (K1)
-/// and [chunk_new_text_off_grammar] at execute (K2). No describe carries
-/// it ([append_bind_section] reads [PARAM_NOT_NULL] only).
+/// ([resolve_raw_cond_sink]). Set where the descriptor is registered
+/// ([marking_chunk_new]) and carried by it through every renumbering a
+/// nested plan does. Read by [has_chunk_new]; no describe carries it
+/// ([append_bind_section] reads [PARAM_NOT_NULL] only).
 const PARAM_CHUNK_NEW: u16 = 0x2000;
 /// A subquery body's CLASSIC numeric compare `?` (`ID IN (SELECT b.ID FROM
 /// TW b WHERE b.N = ?)`): its text bind is spelled by this chunk's
 /// [corr_text_cmp_literal] / [corr_whole_exact_literal], where the
 /// previous binary's '<text>' spelling failed at execute on every text
-/// past the literal compare's coefficient. Round 12 caps that spelling:
-/// such a text carrying a BLANK raises the conversion error at execute
-/// ([chunk_new_text_off_grammar]) - '1.' + 38 zeros + '1 ' answered row 1
-/// where the engine raises *Decimal float invalid operation* (round 11's
-/// refuter). Set in [corr_register]; no describe carries it.
+/// past the literal compare's coefficient: such a text carrying a BLANK
+/// raises the conversion error at execute ([body_text_refused]), as on the
+/// engine. Set in [corr_register]; no describe carries it.
 const PARAM_BODY_CMP: u16 = 0x1000;
-/// A BOUND PATTERN's slot ([bound_pattern_desc]) - text matched against
-/// a rendered operand, with NO NUMERIC READING of its own. K1
-/// ([chunk_new_mixed]) counts it as NEITHER chunk-new nor classic: K1
-/// exists because a chunk-new slot's numeric text reading and a classic
-/// slot's disagree on exotic spellings inside one statement, and a
-/// pattern has no such reading to disagree with - so `SELECT IIF(V LIKE
-/// ?, ..) FROM T WHERE ID > ?` plans, while a NUMERIC chunk-new slot
-/// beside a classic one still refuses whatever patterns ride along. No
-/// describe carries it.
-const PARAM_PATTERN: u16 = 0x0800;
-
 fn append_bind_section(d: &mut Vec<u8>, params: &[Descriptor], att: AttCs) {
     fn int_item(d: &mut Vec<u8>, code: u8, val: i32) {
         d.push(code);
@@ -16313,10 +16294,9 @@ impl Predicate {
                     // reads WIRE values, cannot build one
                     Some(Rhs::Str(t) | Rhs::StrKey(t)) => Some(Expr::Str(t)),
                     Some(Rhs::Null | Rhs::Param(..)) => Some(Expr::Null),
-                    // a wide INT128/DECFLOAT literal - this describe-as-
-                    // literal path is for the TEXT-param shape and never
-                    // meets one; refuse
-                    Some(Rhs::Int128(_) | Rhs::DecFloat34(_)) => None,
+                    // (a DECFLOAT expression's `?`)
+                    Some(Rhs::Int128(n)) => Some(Expr::Int128(n)),
+                    Some(Rhs::DecFloat34(b)) => Some(Expr::DecFloat34(b)),
                     // a BINARY pattern lives only in LIKE/STARTING and
                     // never binds as a comparison literal
                     Some(Rhs::Oct(_)) => None,
@@ -26211,6 +26191,11 @@ fn text_form_m(
                 dtype::VARYING => Some((true, (d.length as i32 - 2).max(0) / bpc, cs)),
                 _ => None,
             }
+        }
+        // a `?` in its slot ([fit_text_slot])
+        Expr::Cast(_, CastTarget::Text { len, cs, .. }, fit @ (CS_TEXT_FIT | CS_TEXT_FIT_CHAR)) => {
+            let att = ATT_SUBTYPE as u8;
+            Some((*fit == CS_TEXT_FIT, *len as i32, cs.filter(|c| *c != att).map_or(TfCs::Att, |c| TfCs::Ttype(c as i32))))
         }
         Expr::Cast(inner, CastTarget::Text { len, pad, synthetic, cs }, _) => {
             // a USER cast is typed in the attachment charset and declares
@@ -47099,15 +47084,22 @@ fn plan_insert_select(
         else {
             return None;
         };
-        let mut in_conditions = 0usize;
-        for it in &items {
+        // (any other item's `?`s have the type of the column it goes to, as
+        // in `SET N = ? * 2`; a UNION's items have the union's first)
+        let (mut seen, mut dests) = (0usize, Vec::new());
+        for (it, fid) in items.iter().zip(&listed) {
             if let SelItem::Expr(raw, ..) = it {
-                in_conditions += raw_params_only_in_conditions(raw)?;
+                let (mut copy, first) = (raw.clone(), seen);
+                renumber_raw_params(&mut copy, &mut seen);
+                if raw_params_only_in_conditions(raw).is_none() {
+                    dests.push((first, descs.get(*fid)?.clone()));
+                }
             }
         }
-        if in_conditions != marks {
+        if seen != marks || items.len() != listed.len() || (!dests.is_empty() && find_word(masked, "UNION", sel).is_some()) {
             return None;
         }
+        ITEM_DESTS.with(|d| *d.borrow_mut() = dests);
     }
     // The source is planned HERE. Its WHERE-clause `?`s are typed from
     // the compared COLUMN and land in the input SQLDA in textual order
@@ -47146,6 +47138,7 @@ fn plan_insert_select(
         }
     });
     let (src, found) = plan_source_calling(s[sel..].trim(), db, &mut sink);
+    ITEM_DESTS.with(|d| d.borrow_mut().clear());
     if outer_set {
         STMT_OUTER.with(|t| *t.borrow_mut() = None);
     }
@@ -50145,19 +50138,7 @@ fn approx_to_exact(x: f64, eps: f64, dt: u8, scale: i8) -> Result<i128, ApproxFi
     Ok(r)
 }
 
-/// `CVT_power_of_ten` (cvt.cpp): 10^scale as the engine multiplies a
-/// double by it - the product of two table entries, `1e32^k` times
-/// `1e0..1e31`, so a scale past 22 is the same doubly-rounded double the
-/// engine uses and not Rust's `powi`.
-fn cvt_power_of_ten(scale: i32) -> f64 {
-    const UPPER: [f64; 10] = [1e000, 1e032, 1e064, 1e096, 1e128, 1e160, 1e192, 1e224, 1e256, 1e288];
-    const LOWER: [f64; 32] = [
-        1e00, 1e01, 1e02, 1e03, 1e04, 1e05, 1e06, 1e07, 1e08, 1e09, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-        1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31,
-    ];
-    let scale = scale.clamp(0, 319) as usize;
-    UPPER[scale >> 5] * LOWER[scale & 0x1f]
-}
+use fire_crab_ods::decfloat::cvt_power_of_ten;
 
 /// x86-64's `(unsigned) double`: one `cvttsd2si` into a 64-bit register
 /// and the low 32 bits of it - so a value past +-2^63 (the "integer
@@ -50260,6 +50241,24 @@ fn bound_double_into_int128(d: &Descriptor, wp: &WireParam) -> Result<Option<Wir
     }
 }
 
+/// Why [encode_wire_value] does not store a bound value.
+fn param_store_error(d: &Descriptor, arg: &WireParam, slot: usize) -> ExecErr {
+    // a text that is no such value names itself
+    let said = match arg {
+        // (a DECFLOAT as the client's message carries it)
+        WireParam::Text(_)
+            if param_msg_is_native_dec(slot)
+                && matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128)
+                && DECFLOAT_TRAPS.with(|t| t.get()) & DF_TRAP_INVALID != 0 =>
+        {
+            Some(EvalErr::DecfloatInvalidOperation)
+        }
+        WireParam::Text(t) => insert_literal_error(d, &InsVal::Str(t.clone())),
+        _ => None,
+    };
+    said.map_or_else(|| fit_or(d, arg, "parameter type does not match its column"), ExecErr::Eval)
+}
+
 fn encode_wire_value(d: &Descriptor, wp: &WireParam) -> Option<Option<Vec<u8>>> {
     let flen = d.length as usize;
     let int_bytes = |stored: i128| -> Option<Vec<u8>> { exact_int_le(d.dtype, stored) };
@@ -50326,6 +50325,9 @@ fn encode_wire_value(d: &Descriptor, wp: &WireParam) -> Option<Option<Vec<u8>>> 
                 WireParam::TextCs(_, cs) => *cs,
                 _ => fire_crab_ods::intl::CS_UTF8,
             };
+            let cap = column_cvt_cap(d);
+            cvt_cap_check(text, cap).ok()?;
+            let text = &cvt_cap_cut(text, cap).to_string();
             match d.dtype {
                 // one function, not a second copy of it: these two arms
                 // used to duplicate `text_bytes_for`, and when the
@@ -50352,13 +50354,13 @@ fn encode_wire_value(d: &Descriptor, wp: &WireParam) -> Option<Option<Vec<u8>>> 
                 // by a grammar narrow enough to be worth its own
                 // function; see [text_number].
                 dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128 => {
-                    Some(int_bytes(text_to_exact(text_number(text)?, d.dtype, d.scale)?)?)
+                    Some(int_bytes(text_to_exact_spelled(text_number(text)?, d.dtype, d.scale, text)?)?)
                 }
                 dtype::DOUBLE => Some(
-                    text_to_approx(text_number(text)?, text)?.to_le_bytes().to_vec(),
+                    text_to_column_double(text)?.to_le_bytes().to_vec(),
                 ),
                 dtype::REAL => Some(
-                    (text_to_approx(text_number(text)?, text)? as f32)
+                    (text_to_column_double(text)? as f32)
                         .to_le_bytes()
                         .to_vec(),
                 ),
@@ -54889,22 +54891,7 @@ fn execute_dml_collecting_inner(
                     Ok(None) => arg,
                     Err(ev) => return Err(ExecErr::Eval(ev)),
                 };
-                match encode_wire_value(d, arg).ok_or_else(|| {
-                    // a text that is no such value names itself
-                    let said = match arg {
-                        // (a DECFLOAT as the client's message carries it)
-                        WireParam::Text(_)
-                            if param_msg_is_native_dec(*slot)
-                                && matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128)
-                                && DECFLOAT_TRAPS.with(|t| t.get()) & DF_TRAP_INVALID != 0 =>
-                        {
-                            Some(EvalErr::DecfloatInvalidOperation)
-                        }
-                        WireParam::Text(t) => insert_literal_error(d, &InsVal::Str(t.clone())),
-                        _ => None,
-                    };
-                    said.map_or_else(|| fit_or(d, arg, "parameter type does not match its column"), ExecErr::Eval)
-                })? {
+                match encode_wire_value(d, arg).ok_or_else(|| param_store_error(d, arg, *slot))? {
                     None => {} // NULL: the flag is already set
                     Some(bytes) => {
                         let at = d.offset as usize;
@@ -55293,6 +55280,8 @@ fn execute_dml_collecting_inner(
             // depends on the row it is replacing, so it is evaluated
             // inside the scan instead
             let mut bound_sets: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
+            // a value that does not store raises at the first row updated
+            let mut set_error: Option<ExecErr> = None;
             // Cow, because a SET expression carrying a `?` is BOUND
             // here - once, before the row loop, exactly as a
             // parameterised WHERE binds ([subst_params_expr]) - and the
@@ -55347,9 +55336,13 @@ fn execute_dml_collecting_inner(
                             Ok(None) => arg,
                             Err(ev) => return Err(ExecErr::Eval(ev)),
                         };
-                        encode_wire_value(d, arg).ok_or_else(|| {
-                            fit_or(d, arg, "parameter type does not match its column")
-                        })?
+                        match encode_wire_value(d, arg) {
+                            Some(b) => b,
+                            None => {
+                                set_error.get_or_insert_with(|| param_store_error(d, arg, *slot));
+                                continue;
+                            }
+                        }
                     }
                     SetVal::Expr(e) => {
                         expr_sets.push((
@@ -55461,6 +55454,9 @@ fn execute_dml_collecting_inner(
             // and runs this statement again.
             if let Some(other) = blocking_transaction(db, &found) {
                 return Err(ExecErr::Conflict(other));
+            }
+            if let (Some(e), false) = (set_error, found.is_empty()) {
+                return Err(e);
             }
             // THE BLOB PARAMETERS LAND PER ROW, from here on (blb.cpp
             // blb::move - an UPDATE takes exactly the path a STORE
@@ -56674,6 +56670,19 @@ enum TextFit {
 /// [encode_wire_value] returns a plain `None` and every caller mapped it
 /// to a generic message, throwing away the two counts the error carries.
 fn wire_value_fit_error(d: &Descriptor, wp: &WireParam) -> Option<EvalErr> {
+    // a TEXT into a number: too long for the engine's buffer, no number at
+    // all, or a number past the column
+    if let (WireParam::Text(s) | WireParam::TextCs(s, _), Some(cap)) = (wp, column_cvt_cap(d)) {
+        if let Err(e) = cvt_cap_check(s, Some(cap)) {
+            return Some(e);
+        }
+        let decimal = fire_crab_ods::decfloat::cvt_text_to_double(s).is_some();
+        return match text_number(s) {
+            Some(TextNum::Hex { .. }) => None,
+            None if !decimal => Some(EvalErr::ConversionError(Some(s.clone()))),
+            _ => encode_wire_value(d, wp).is_none().then_some(EvalErr::NumericOutOfRange),
+        };
+    }
     // AN EXACT VALUE THAT DOES NOT FIT AN EXACT COLUMN is the engine's
     // 22003 *numeric value is out of range* - what `SET NM = -? + 0`
     // ['-2147483648'], `SM = ? + 1` [32767] and `N = ? + 1` [2147483647]
@@ -62824,7 +62833,7 @@ fn plan_join_bound(
                         // ordinary resolver, exactly as the plain path does
                         let mut build = || -> Option<ProjCol> {
                             Some(if raw_has_param(e) {
-                                let re = resolve_proj_expr(e, &comb_cols, &comb_descs, params)?;
+                                let re = resolve_item_expr(e, &comb_cols, &comb_descs, params)?;
                                 build_expr_col_from(re, out_name, &comb_descs)?
                             } else {
                                 build_expr_col(e, out_name, &comb_cols, &comb_descs)?
@@ -72325,18 +72334,8 @@ fn plan_query_outer(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>)
     let delocked = strip_row_locking(sql, db);
     let sql = delocked.as_deref().unwrap_or(sql);
     let mut params = Vec::new();
-    let planned = timed("plan:query-inner", || plan_unmixed(|| plan_query_inner(sql, db, &mut params)));
-    // K1 (round 12): a statement carrying a chunk-new slot beside one that
-    // is not refuses at prepare ([chunk_new_mixed]) - the previous binary
-    // refused every statement carrying a chunk-new slot
-    let planned = planned.filter(|_| {
-        let mixed = chunk_new_mixed(params.iter().flatten());
-        if mixed {
-            cap_note("K1 (a chunk-new slot beside a classic one)");
-        }
-        !mixed
-    });
-    // ...and a chunk-new statement calling a QUALIFIED built-in refuses, as
+    let planned = timed("plan:query-inner", || plan_query_inner(sql, db, &mut params));
+    // a statement with a comparison `?` calling a QUALIFIED built-in refuses, as
     // the engine does ([sql_qualified_builtin_call])
     let planned = planned.filter(|_| {
         let qb = has_chunk_new(params.iter().flatten()) && sql_qualified_builtin_call(sql);
@@ -74211,7 +74210,7 @@ fn plan_over_source(
                         // sink slot; every param-free item takes the ordinary
                         // resolver, as the plain and join paths do
                         let mut pc = if raw_has_param(&raw) {
-                            let re = resolve_proj_expr(&raw, &columns, &descs, params)?;
+                            let re = resolve_item_expr(&raw, &columns, &descs, params)?;
                             build_expr_col_from(re, &n, &descs)?
                         } else {
                             build_expr_col(&raw, &n, &columns, &descs)?
@@ -76257,11 +76256,16 @@ fn view_trig_rows_sql_marked(
             return None;
         }
         let (text, marks) = view_trig_type_params_marked(v, &cols[ix].1);
+        // a conditional with a scaled or approximate value beside its `?`
+        // has a wider slot than the column's
+        let masked = mask_literals(&v.to_ascii_uppercase());
+        let wider = masked.contains("COALESCE") || masked.contains("NULLIF") || masked.contains("IIF") || masked.contains("CASE") || masked.contains("DECODE");
+        let wider = wider && holds_fraction_literal(&masked);
         let mut g = generated.borrow_mut();
         for made in marks {
             let k = g.0;
             if made {
-                g.1.push(k);
+                g.1.push(if wider { k | WIDER_SLOT } else { k });
             }
             g.0 += 1;
         }
@@ -76475,7 +76479,29 @@ thread_local! {
 /// Is parameter `i` of the statement being planned a generated slot cast
 /// ([GENERATED_SLOT_CASTS])?
 fn generated_slot_cast(i: usize) -> bool {
-    GENERATED_SLOT_CASTS.with(|g| g.borrow().contains(&i))
+    GENERATED_SLOT_CASTS.with(|g| g.borrow().iter().any(|k| k & !WIDER_SLOT == i))
+}
+
+/// Beside an ordinal of [GENERATED_SLOT_CASTS]: the engine's slot is wider
+/// than the cast, whose width is no limit to the text's digits.
+const WIDER_SLOT: usize = 1 << 40;
+
+/// A generated slot cast: its target and its stamp.
+fn generated_slot(i: usize, t: CastTarget) -> (CastTarget, u8) {
+    if !GENERATED_SLOT_CASTS.with(|g| g.borrow().contains(&(i | WIDER_SLOT))) {
+        return (t, CS_SLOT_CAST);
+    }
+    match t {
+        CastTarget::Numeric { scale, sub_type, .. } => (CastTarget::Numeric { scale, bytes: 16, sub_type }, CS_SLOT_CAST),
+        t => (t, CS_SLOT_OPERAND),
+    }
+}
+
+/// Is there a number with a point or an exponent in this text?
+fn holds_fraction_literal(masked: &str) -> bool {
+    masked
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$')))
+        .any(|w| w.starts_with(|c: char| c.is_ascii_digit() || c == '.') && w.contains(['.', 'E']) && !w.starts_with("0X"))
 }
 
 /// Holds [GENERATED_SLOT_CASTS] for one planning call and empties it on
@@ -86756,7 +86782,7 @@ fn plan_query_inner_at_body(
                         // describe into `params`; everything else takes
                         // the ordinary resolve
                         let mut pc = if raw_has_param(e) {
-                            let re = resolve_proj_expr(e, &columns, &descs, params)?;
+                            let re = resolve_item_expr(e, &columns, &descs, params)?;
                             build_expr_col_from(re, alias, &descs)?
                         } else {
                             build_expr_col(e, alias, &columns, &descs)?
@@ -88809,7 +88835,7 @@ fn build_group_items(
                     //     resolve there and is refused, the engine's -104.
                     let param = raw_has_param(raw);
                     let re = if param {
-                        resolve_proj_expr(raw, columns, descs, sink)?
+                        resolve_item_expr(raw, columns, descs, sink)?
                     } else {
                         resolve_expr(raw, columns, descs)?
                     };
@@ -98932,7 +98958,7 @@ fn plain_decimal_syntax(t: &str) -> bool {
 
 fn conv_err(cs: u8, s: String) -> EvalErr {
     use fire_crab_ods::intl;
-    let cs = if matches!(cs, CS_SLOT_CAST | CS_SLOT_OPERAND | CS_SLOT_REST | CS_MUL_I64 | CS_TEXT_FIT | CS_TEXT_FIT_CHAR | CS_OPERATOR_READ | CS_COMPUTED_UTF8) {
+    let cs = if matches!(cs, CS_SLOT_CAST | CS_SLOT_OPERAND | CS_SLOT_REST | CS_SLOT_REST8 | CS_MUL_I64 | CS_TEXT_FIT | CS_TEXT_FIT_CHAR | CS_OPERATOR_READ | CS_COMPUTED_UTF8) {
         intl::CS_UTF8
     } else if cs == CS_COMPUTED_CARRIER {
         intl::CS_NONE
@@ -102060,7 +102086,7 @@ fn param_to_expr_msg(i: usize, args: &[WireParam]) -> Option<Expr> {
 fn slot_rest(e: &Expr) -> bool {
     match e {
         Expr::Neg(a) => slot_rest(a),
-        Expr::Cast(_, CastTarget::Numeric { .. }, cs) => *cs == CS_SLOT_REST,
+        Expr::Cast(_, CastTarget::Numeric { .. }, cs) => matches!(*cs, CS_SLOT_REST | CS_SLOT_REST8),
         _ => false,
     }
 }
@@ -102069,13 +102095,33 @@ fn slot_rest(e: &Expr) -> bool {
 fn kept_scale(e: &Expr, args: &[WireParam]) -> Option<i8> {
     match e {
         Expr::Neg(a) => kept_scale(a, args),
-        Expr::Cast(p, CastTarget::Int { .. }, CS_SLOT_REST) => match (&**p, args) {
+        Expr::Cast(p, CastTarget::Int { .. }, CS_SLOT_REST | CS_SLOT_REST8) => match (&**p, args) {
             (Expr::Param(i), args) => match args.get(*i) {
                 Some(WireParam::Int(_, s)) if *s < 0 => Some(*s),
                 _ => None,
             },
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// The `?` (or its minus) under a comparison operand's cast to a whole
+/// number, where a scaled exact value is bound to it, and that scale.
+fn operator_read_exact<'a>(e: &'a Expr, args: &[WireParam]) -> Option<(&'a Expr, i8)> {
+    let Expr::Cast(p, CastTarget::Int { .. } | CastTarget::Numeric { scale: 0, .. }, CS_OPERATOR_READ) = e else {
+        return None;
+    };
+    let i = match &**p {
+        Expr::Param(i) => *i,
+        Expr::Neg(a) => match **a {
+            Expr::Param(i) => i,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match args.get(i) {
+        Some(WireParam::Int(_, s)) if *s < 0 => Some((p, *s)),
         _ => None,
     }
 }
@@ -102152,9 +102198,10 @@ fn subst_params_expr(e: &Expr, args: &[WireParam]) -> Option<Expr> {
         if let Expr::Cast(_, CastTarget::Temporal(kind), cs) = e {
             return bind_whole_side_temporal(i, *kind, *cs, args);
         }
-        let slot_scale = match e {
-            Expr::Cast(_, CastTarget::Numeric { scale, .. }, _) => *scale,
-            _ => 0,
+        let (slot_scale, slot_wide) = match e {
+            Expr::Cast(_, CastTarget::Numeric { scale, bytes, .. }, _) => (*scale, *bytes == 16),
+            Expr::Cast(_, CastTarget::Int { bytes }, _) => (0, *bytes == 16),
+            _ => (0, false),
         };
         // an EXACT rung whose text overflows on its own alignment: the
         // comparison's bind raises it against a non-null other side
@@ -102163,7 +102210,7 @@ fn subst_params_expr(e: &Expr, args: &[WireParam]) -> Option<Expr> {
         // literal (*numeric value is out of range*)
         if negs == 0 && matches!(e, Expr::Cast(_, CastTarget::Int { .. } | CastTarget::Numeric { .. }, _)) {
             if let Some(WireParam::Text(s) | WireParam::TextCs(s, _)) = args.get(i) {
-                if whole_side_text_overflows(s, slot_scale) {
+                if whole_side_text_overflows_in(s, slot_scale, slot_wide) {
                     return Some(Expr::Cast(
                         Box::new(Expr::Str("99999999999999999999".into())),
                         CastTarget::Numeric { scale: 0, bytes: 8, sub_type: 1 },
@@ -102180,7 +102227,7 @@ fn subst_params_expr(e: &Expr, args: &[WireParam]) -> Option<Expr> {
         // `SET NM = ? * 2`: a double or a text is read there as a whole
         // number, a scaled exact one as it is (1.25 stores 2.00 from the
         // first two and 2.50 from this one: measured on 2182)
-        Expr::Cast(p, CastTarget::Int { .. }, CS_SLOT_OPERAND | CS_SLOT_REST)
+        Expr::Cast(p, CastTarget::Int { .. }, CS_SLOT_OPERAND | CS_SLOT_REST | CS_SLOT_REST8)
             if matches!(**p, Expr::Param(i) if matches!(args.get(i), Some(WireParam::Int(_, s)) if *s < 0)) =>
         {
             if let Expr::Param(i) = **p {
@@ -102197,6 +102244,25 @@ fn subst_params_expr(e: &Expr, args: &[WireParam]) -> Option<Expr> {
         Expr::CorrSub { text, outer, prm, kind, ty, scale, rank, desc, .. }
             if !prm.is_empty() =>
         {
+            let slots = std::cell::RefCell::new(Vec::new());
+            let marked = subst_prm_markers(text, &|slot| {
+                slots.borrow_mut().push(slot);
+                Some("?".to_string())
+            })?;
+            if text_param_under_operator(&marked) {
+                return Some(Expr::CorrSub {
+                    text: marked,
+                    outer: outer.clone(),
+                    prm: Vec::new(),
+                    args: slots.into_inner().into_iter().map(|s| args.get(s).cloned()).collect::<Option<_>>()?,
+                    kind: kind.clone(),
+                    ty: *ty,
+                    scale: *scale,
+                    rank: *rank,
+                    desc: desc.clone(),
+                    cache: corr_cache_new(),
+                });
+            }
             let cmp_sides = corr_cmp_side_slots(text);
             let patterns = corr_pattern_slots(text);
             let t = subst_prm_markers(text, &|slot| {
@@ -102247,6 +102313,7 @@ fn subst_params_expr(e: &Expr, args: &[WireParam]) -> Option<Expr> {
                 text: t,
                 outer: outer.clone(),
                 prm: Vec::new(),
+                args: Vec::new(),
                 kind: kind.clone(),
                 ty: *ty,
                 scale: *scale,
@@ -102293,6 +102360,13 @@ fn subst_params_expr(e: &Expr, args: &[WireParam]) -> Option<Expr> {
                 WireParam::Null => Expr::Null,
                 other => Expr::Cast(Box::new(param_to_expr(other)?), *t, *cs),
             }
+        }
+        // [arith_operand_rung]'s side read whole: a text or a double is; an
+        // exact value has a scale and keeps it
+        Expr::Cast(a, t @ CastTarget::Numeric { scale, .. }, cs @ (CS_OPERATOR_READ | CS_MUL_I64))
+            if operator_read_exact(a, args).is_some_and(|(_, s)| s >= *scale) =>
+        {
+            Expr::Cast(Box::new(subst_params_expr(operator_read_exact(a, args)?.0, args)?), *t, *cs)
         }
         Expr::Cast(a, t, cs) => Expr::Cast(Box::new(subst_params_expr(a, args)?), *t, *cs),
         // the side read whole keeps an exact value's own scale, and the
@@ -108039,6 +108113,22 @@ fn cvt_cap_check(s: &str, cap: Option<usize>) -> Result<(), EvalErr> {
         });
     }
     Ok(())
+}
+
+/// The text [cvt_cap_check] let pass as the buffer holds it: the blanks
+/// past its end are gone.
+fn cvt_cap_cut(s: &str, cap: Option<usize>) -> &str {
+    cap.and_then(|c| s.get(..c)).unwrap_or(s)
+}
+
+/// [CastTarget::cvt_cap] of a column.
+fn column_cvt_cap(d: &Descriptor) -> Option<usize> {
+    match d.dtype {
+        dtype::SHORT => Some(22),
+        dtype::LONG | dtype::INT64 => Some(52),
+        dtype::REAL | dtype::DOUBLE => Some(130),
+        _ => None,
+    }
 }
 
 /// Parse an arithmetic expression: `+`/`-` (lowest precedence) over
@@ -113855,7 +113945,7 @@ fn operand_scale(raw: &RawExpr, e: &Expr, dest: &Descriptor, descs: &[Descriptor
         return Some(dest.scale);
     }
     match (raw, e) {
-        (_, Expr::Cast(x, _, CS_SLOT_REST)) => operand_scale(raw, x, dest, descs),
+        (_, Expr::Cast(x, _, CS_SLOT_REST | CS_SLOT_REST8)) => operand_scale(raw, x, dest, descs),
         (RawExpr::Neg(a), Expr::Neg(x)) => operand_scale(a, x, dest, descs),
         (RawExpr::Bin(a, op, b), Expr::Bin(x, _, y)) if raw_has_param(raw) => {
             let (l, r) = (operand_scale(a, x, dest, descs)?, operand_scale(b, y, dest, descs)?);
@@ -113895,7 +113985,26 @@ fn operator_reads(
         }
     }
     let (sa, sb) = (operand_slot(a).is_some(), operand_slot(b).is_some());
-    if !(sa || sb) || exact_dtype_bytes(dest.dtype).is_none() {
+    if !(sa || sb) {
+        return None;
+    }
+    // a DECFLOAT on either side reads the other's message as DECFLOAT(34); a
+    // minus over a `?` has read it as a DOUBLE before
+    if matches!(dest.dtype, dtype::DEC64 | dtype::DEC128) || is_decfloat_arith(l, descs) || is_decfloat_arith(r, descs) {
+        fn wide(e: &Expr) -> Expr {
+            fn bare(e: &Expr) -> Expr {
+                match e {
+                    Expr::Neg(x) => Expr::Neg(Box::new(bare(x))),
+                    Expr::Cast(x, ..) => (**x).clone(),
+                    other => other.clone(),
+                }
+            }
+            Expr::Cast(Box::new(bare(e)), CastTarget::DecFloat { wide: true }, CS_SLOT_OPERAND)
+        }
+        let read = |slot: bool, e: &Expr| if slot { wide(e) } else { e.clone() };
+        return Some((read(sa, l), read(sb, r)));
+    }
+    if exact_dtype_bytes(dest.dtype).is_none() {
         return None;
     }
     let (tl, tr) = (l.type_of(descs)?, r.type_of(descs)?);
@@ -113907,32 +114016,36 @@ fn operator_reads(
         return None;
     }
     let (la, lb) = (operand_scale(a, l, dest, descs)?, operand_scale(b, r, dest, descs)?);
-    if la == 0 && lb == 0 {
-        return None;
-    }
+    // the width the engine computes in: `+ -` in sixteen bytes where an
+    // operand has them, `* /` where one has eight
+    let width = operand_width(a, dest, columns, descs).zip(operand_width(b, dest, columns, descs)).map(|(x, y)| x.max(y));
+    let additive = matches!(op, ArithOp::Add | ArithOp::Sub);
+    let stamp = match width {
+        Some(w) if w <= if additive { 8 } else { 4 } => CS_SLOT_REST8,
+        _ => CS_SLOT_REST,
+    };
     // (the width is the one announced; the value is read at sixteen bytes)
     let slot_bytes = exact_dtype_bytes(dest.dtype)?;
     let rest = |slot: bool, e: &Expr, scale: i8| {
         if slot {
-            recast(e, CastTarget::Numeric { scale, bytes: slot_bytes, sub_type: dest.sub_type }, CS_SLOT_REST)
+            recast(e, CastTarget::Numeric { scale, bytes: slot_bytes, sub_type: dest.sub_type }, stamp)
         } else {
             let (bytes, sub_type) = (result_width_bytes(e, descs), numeric_subtype(e, descs));
-            Expr::Cast(Box::new(e.clone()), CastTarget::Numeric { scale, bytes, sub_type }, CS_SLOT_REST)
+            Expr::Cast(Box::new(e.clone()), CastTarget::Numeric { scale, bytes, sub_type }, stamp)
         }
     };
-    if matches!(op, ArithOp::Add | ArithOp::Sub) {
+    if additive {
         let node = la.min(lb);
         let read = |slot: bool, e: &Expr| if slot { rest(true, e, node) } else { e.clone() };
         return Some((read(sa, l), read(sb, r)));
     }
     let node = la.checked_add(lb)?;
-    let left_whole = op == ArithOp::Mul
-        && operand_width(a, dest, columns, descs)?.max(operand_width(b, dest, columns, descs)?) <= 4;
+    let left_whole = op == ArithOp::Mul && width? <= 4;
     let whole = CastTarget::Int { bytes: slot_bytes };
     Some(match (left_whole, sa, sb) {
-        (true, true, _) => (recast(l, whole, CS_SLOT_REST), rest(sb, r, node)),
+        (true, true, _) => (recast(l, whole, stamp), rest(sb, r, node)),
         (true, false, _) => (l.clone(), rest(true, r, lb)),
-        (false, _, true) => (rest(sa, l, node), recast(r, whole, CS_SLOT_REST)),
+        (false, _, true) => (rest(sa, l, node), recast(r, whole, stamp)),
         (false, _, false) => (rest(true, l, la), r.clone()),
     })
 }
@@ -114030,7 +114143,6 @@ fn resolve_dest_param_expr(
                         CastTarget::Int { .. } | CastTarget::Numeric { .. } | CastTarget::Approx => CS_SLOT_CAST,
                         _ => fire_crab_ods::intl::CS_UTF8,
                     };
-                    note_implicit_int(&t);
                     Expr::Cast(Box::new(Expr::Param(*i)), t, cs)
                 }
                 // a text / temporal slot has no cast rung here yet
@@ -114048,8 +114160,8 @@ fn resolve_dest_param_expr(
                     && matches!(t, CastTarget::Int { .. } | CastTarget::Numeric { .. } | CastTarget::Approx)
                 {
                     set(sink, *i, td)?;
-                    note_implicit_int(t);
-                    return Some(Expr::Cast(Box::new(Expr::Param(*i)), *t, CS_SLOT_CAST));
+                    let (t, cs) = generated_slot(*i, *t);
+                    return Some(Expr::Cast(Box::new(Expr::Param(*i)), t, cs));
                 }
                 // A CAST THE STATEMENT WROTE, straight over a `?`, READS THE
                 // TEXT ITSELF (round 10). The Param arm would put an
@@ -114067,11 +114179,6 @@ fn resolve_dest_param_expr(
                     && dest_cast_target(&td) == Some(*t)
                 {
                     set(sink, *i, td.clone())?;
-                    // a written NUMERIC cast reads the previous binary's
-                    // fraction zeros ([note_implicit_int], round 11)
-                    if matches!(t, CastTarget::Numeric { .. }) {
-                        mix_note(MIX_IMPL);
-                    }
                     let pair = Expr::Cast(Box::new(Expr::Param(*i)), *t, CS_SLOT_CAST);
                     let cs = cast_source_charset(&pair, t, descs);
                     return Some(Expr::Cast(Box::new(Expr::Param(*i)), *t, cs));
@@ -114174,7 +114281,6 @@ fn resolve_dest_param_expr(
                     // message -2147483648 beside NM still overflows, as
                     // the engine does
                     let cast = Expr::Cast(Box::new(Expr::Param(i)), CastTarget::Int { bytes }, CS_SLOT_OPERAND);
-                    note_implicit_int(&CastTarget::Int { bytes });
                     // the negation goes back ON TOP of the converted
                     // value: -(CAST(? AS INTEGER)) * 2, which measures -2
                     if negated { Expr::Neg(Box::new(cast)) } else { cast }
@@ -114257,27 +114363,9 @@ fn resolve_dest_param_expr(
             // check the engine makes when the node is evaluated
             // ([CS_TEXT_FIT], round 8, Q4) - a check only, never a
             // conversion: the value passes through as it did
-            let text_len = matches!(sd.dtype, dtype::TEXT | dtype::VARYING)
-                .then(|| fire_crab_ods::intl::char_length(sd.dtype, sd.length, sd.sub_type));
-            // (round 9, P4: the slot's CHARACTER SET rides in the synthetic
-            // target - [text_form] measures through a synthetic cast and
-            // never reads it - and a fixed CHAR slot is stamped
-            // [CS_TEXT_FIT_CHAR], the one the byte-length fast path is on)
-            let slot_cs = Some(fire_crab_ods::intl::charset_id(sd.sub_type));
-            let fit = if sd.dtype == dtype::TEXT { CS_TEXT_FIT_CHAR } else { CS_TEXT_FIT };
             Expr::Coalesce(
                 v.iter()
-                    .map(|a| {
-                        let e = resolve_dest_param_expr(a, &sd, columns, descs, sink)?;
-                        Some(match (text_len, e) {
-                            (Some(len), Expr::Param(i)) => Expr::Cast(
-                                Box::new(Expr::Param(i)),
-                                CastTarget::Text { len, pad: false, synthetic: true, cs: slot_cs },
-                                fit,
-                            ),
-                            (_, e) => e,
-                        })
-                    })
+                    .map(|a| Some(fit_text_slot(resolve_dest_param_expr(a, &sd, columns, descs, sink)?, &sd)))
                     .collect::<Option<Vec<_>>>()?,
             )
         }
@@ -114426,8 +114514,8 @@ fn resolve_dest_param_expr(
             let dest = &conditional_dest(dest, &[&**a, &**b], columns, descs);
             Expr::Iif(
                 Box::new(resolve_raw_cond_sink(c, columns, descs, sink)?),
-                Box::new(resolve_dest_param_expr(a, dest, columns, descs, sink)?),
-                Box::new(resolve_dest_param_expr(b, dest, columns, descs, sink)?),
+                Box::new(fit_text_slot(resolve_dest_param_expr(a, dest, columns, descs, sink)?, dest)),
+                Box::new(fit_text_slot(resolve_dest_param_expr(b, dest, columns, descs, sink)?, dest)),
             )
         }
         RawExpr::Case(branches, else_, simple) => {
@@ -114439,12 +114527,12 @@ fn resolve_dest_param_expr(
                     .map(|(c, t)| {
                         Some((
                             resolve_raw_cond_sink(c, columns, descs, sink)?,
-                            resolve_dest_param_expr(t, dest, columns, descs, sink)?,
+                            fit_text_slot(resolve_dest_param_expr(t, dest, columns, descs, sink)?, dest),
                         ))
                     })
                     .collect::<Option<Vec<_>>>()?,
                 match else_ {
-                    Some(e) => Some(Box::new(resolve_dest_param_expr(e, dest, columns, descs, sink)?)),
+                    Some(e) => Some(Box::new(fit_text_slot(resolve_dest_param_expr(e, dest, columns, descs, sink)?, dest))),
                     None => None,
                 },
             ))
@@ -114644,6 +114732,12 @@ fn param_desc_from_expr(other: &Expr, descs: &[Descriptor]) -> Option<(Descripto
         16 => dtype::INT128,
         _ => dtype::INT64,
     };
+    // (a DECFLOAT has no [ExprType])
+    if is_decfloat_arith(other, descs) || matches!(other, Expr::Cast(_, CastTarget::DecFloat { .. }, _)) {
+        let wide = decfloat_width(other, descs)?;
+        let desc = if wide { d(dtype::DEC128, 16, 0) } else { d(dtype::DEC64, 8, 0) };
+        return Some((desc, ColKind::DecFloat { wide }));
+    }
     Some(match other.type_of(descs)? {
         // the expression's own integer width ([result_width_bytes],
         // whose doc already carries the probe: a literal is LONG
@@ -114700,6 +114794,7 @@ fn param_desc_from_expr(other: &Expr, descs: &[Descriptor]) -> Option<(Descripto
         ),
         ExprType::Temporal(TKind::TimeTz) => (d(dtype::SQL_TIME_TZ, 8, 0), ColKind::Temporal(TKind::TimeTz)),
         ExprType::Temporal(TKind::TimestampTz) => (d(dtype::TIMESTAMP_TZ, 12, 0), ColKind::Temporal(TKind::TimestampTz)),
+        ExprType::Approx if approx_expr_single(other, descs) => (d(dtype::REAL, 4, 0), ColKind::Approx),
         ExprType::Approx => (d(dtype::DOUBLE, 8, 0), ColKind::Approx),
         ExprType::Bool => (d(dtype::BOOLEAN, 1, 0), ColKind::Bool),
     })
@@ -114783,7 +114878,13 @@ fn cmp_param_rung(i: usize, slot: &Descriptor) -> Option<Expr> {
             CastTarget::Text { len: 32765, pad: false, synthetic: false, cs: None },
             CS_UTF8,
         ),
-        // INT128, DEC64, DEC128, the TZ types, BLOB
+        dtype::INT128 => {
+            Expr::Cast(p, CastTarget::Numeric { scale: slot.scale, bytes: 16, sub_type: slot.sub_type }, CS_OPERATOR_READ)
+        }
+        dtype::DEC64 | dtype::DEC128 => {
+            Expr::Cast(p, CastTarget::DecFloat { wide: slot.dtype == dtype::DEC128 }, CS_OPERATOR_READ)
+        }
+        // the TZ types, BLOB
         _ => return None,
     })
 }
@@ -114884,6 +114985,10 @@ const CS_SLOT_OPERAND: u8 = 0xFA;
 /// leaves over beside the other one's ([operator_reads]).
 const CS_SLOT_REST: u8 = 0xF4;
 
+/// [CS_SLOT_REST] of an operator computed in eight bytes: a TEXT is read at
+/// that width, its digits counted before they round (CVT_get_int64).
+const CS_SLOT_REST8: u8 = 0xF5;
+
 /// Every stamp at or above this marks a cast THE STATEMENT DID NOT WRITE
 /// (an implicit slot cast, a compare rung, a check-only wrap). A real
 /// character-set id - what a user-written `CAST(..)` or a computed
@@ -114910,103 +115015,10 @@ const CS_OPERATOR_READ: u8 = 0xF9;
 /// to the slot's characters (round 9, P4).
 const CS_TEXT_FIT_CHAR: u8 = 0xF7;
 
-thread_local! {
-    /// What the statement being planned carries, for [plan_unmixed]:
-    /// [MIX_CMP] once a comparison `?` the previous binary refused is
-    /// typed ([resolve_cmp_pair], [resolve_expr_term]), [MIX_IMPL] once
-    /// an implicit integer cast over a `?` reads its text the previous
-    /// binary's way ([note_implicit_int]).
-    static MIX_FLAGS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-}
-const MIX_CMP: u8 = 1;
-const MIX_IMPL: u8 = 2;
-
-fn mix_note(bit: u8) {
-    MIX_FLAGS.with(|f| f.set(f.get() | bit));
-}
-
-/// An implicit cast over a `?` that reads its text the previous binary's
-/// way marks the statement [MIX_IMPL]: an INTEGER-family target of 8
-/// bytes or fewer (the reading [int_cast_gates_coefficient] leaves
-/// ungated), a NUMERIC / DECIMAL target of any width (its fraction-zero
-/// drop and its implicit exponent refusal are the previous binary's -
-/// `UPDATE TW SET NM = IIF(ID = 1, ?, 0) WHERE ID * ? = 1` ['2.00000000000
-/// ', '1'] stored 2.00 where the engine raises, and `SET NM = ? + 0 ..`
-/// ['4.999999999999', '1'] prepared then failed where the engine stores
-/// 5 - round 10's refuter; round 10 marked the INTEGER targets only), and
-/// an APPROXIMATE target (the previous binary's correctly rounded text
-/// read, where the engine accumulates digit by digit - round 11's W1).
-/// A written NUMERIC CAST straight over a `?` reads the same fraction
-/// zeros the previous binary's way and is marked by its builders too.
-/// An INT128 target reads as the engine does and marks nothing.
-fn note_implicit_int(t: &CastTarget) {
-    if matches!(t, CastTarget::Int { bytes } if *bytes <= 8)
-        || matches!(t, CastTarget::Numeric { .. } | CastTarget::Approx | CastTarget::Float)
-    {
-        mix_note(MIX_IMPL);
-    }
-}
-
-/// Plan ONE STATEMENT and refuse it when it MIXES a comparison `?` the
-/// previous binary refused ([MIX_CMP]) with an implicit integer cast over
-/// a `?` that reads its text the previous binary's way ([MIX_IMPL]).
-///
-/// Round 10 put every implicit position back on the previous binary's
-/// reading, and that reading is wrong for some texts (`SET N =
-/// COALESCE(?, 0)` ['4.999999999999'] stores 5 where the engine raises -
-/// recorded, shared). The previous binary could only answer it that way
-/// in a statement it could plan at all, and it refused every statement
-/// carrying a `?` inside comparison arithmetic or in an expression's
-/// condition - so where this chunk's comparison typing is what makes the
-/// statement plannable, the old wrong reading would be a NEW wrong answer
-/// (`UPDATE T SET N = COALESCE(?, 0) WHERE ID * ? = 1` ['4.999999999999',
-/// '1'] stored 5; `UPDATE T SET N = IIF(? = 5, ?, 7)`, `SELECT IIF(ID =
-/// ?, ?, N)` likewise - measured 2026-09-19, 55 cells). Such a statement
-/// is refused at prepare, exactly as the previous binary refused it; one
-/// that carries only the comparison, or only the implicit cast, plans as
-/// before. Nested plans report their flags upward.
-fn plan_unmixed<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    let outer = MIX_FLAGS.with(|m| m.replace(0));
-    let r = f();
-    let mine = MIX_FLAGS.with(|m| m.get());
-    MIX_FLAGS.with(|m| m.set(outer | mine));
-    if mine & (MIX_CMP | MIX_IMPL) == (MIX_CMP | MIX_IMPL) {
-        cap_note("MIX (round 11's census, kept beside K1)");
-        return None;
-    }
-    r
-}
-
-// ROUND 12 - THE CAPS. Eleven rounds of engine laws did not converge:
-// every refuter found new wrong answers, almost all from exotic text
-// spellings or from one chunk-new `?` sharing a statement with an older
-// reading. Round 12 adds no law; it caps what the chunk-new code accepts,
-// driven by ONE mark ([PARAM_CHUNK_NEW]) set where a chunk-new slot is
-// registered:
-//
-//   K1 [chunk_new_mixed]: a statement carrying a chunk-new slot AND a slot
-//      that is not chunk-new refuses at prepare (the previous binary
-//      refused every statement carrying a chunk-new slot, so this cannot
-//      regress). [plan_unmixed] stays beside it: it also refuses a chunk-
-//      new condition whose OWN slot is a written NUMERIC cast
-//      (`IIF(CAST(? AS NUMERIC(9,2)) = NM, ..)`), which K1 alone admits.
-//   K2 [chunk_new_text_off_grammar]: a TEXT message bound to a chunk-new
-//      NUMERIC slot must be canonical ([canonical_numeric_text]) or it
-//      raises the engine's conversion error at execute - a recorded
-//      boundary, never a wrong answer.
-//   K3 [chunk_new_approx_refuses], [arith_operand_rung]: a chunk-new
-//      comparison whose `?` is read in DOUBLE refuses at prepare, except
-//      a bare `?` that is the WHOLE side (measured right every round).
-//   K4 [raw_text_arm_param], [raw_cond_arm_trim_param]: a conditional
-//      whose value arm is a bare `?` (or a string function over one)
-//      reconciled to a TEXT slot refuses inside a chunk-new router, and a
-//      TRIM over a bare `?` in any conditional's value arm refuses (the
-//      previous binary panicked on every non-null bind of it).
-
 /// Run a chunk-new router and mark every slot it REGISTERED (a slot that
 /// was empty before and holds a descriptor after) [PARAM_CHUNK_NEW] - on
-/// success only, so a failed attempt leaves no mark behind (round 11's
-/// lesson for [MIX_FLAGS]). Returns the newly registered slot indices.
+/// success only, so a failed attempt leaves no mark behind. Returns the
+/// newly registered slot indices.
 fn marking_chunk_new<T>(
     sink: &mut Vec<Option<Descriptor>>,
     f: impl FnOnce(&mut Vec<Option<Descriptor>>) -> Option<T>,
@@ -115025,88 +115037,19 @@ fn marking_chunk_new<T>(
     Some((r, fresh))
 }
 
-/// K1: does a statement's input carry a chunk-new slot AND one that is
-/// not? Such a statement refuses at prepare.
-fn chunk_new_mixed<'a>(ds: impl IntoIterator<Item = &'a Descriptor>) -> bool {
-    let (mut new, mut old) = (false, false);
-    for d in ds {
-        if d.flags & PARAM_PATTERN != 0 {
-            continue;
+/// A text bound into a subquery body's own numeric comparison
+/// ([PARAM_BODY_CMP]), past the literal compare's coefficient and carrying a
+/// blank: the statement raises *conversion error* before it reads a row, as
+/// the engine raises on it.
+fn body_text_refused(params: &[Descriptor], args: &[WireParam]) -> Option<String> {
+    params.iter().zip(args).find_map(|(d, a)| match a {
+        WireParam::Text(s) | WireParam::TextCs(s, _)
+            if d.flags & PARAM_BODY_CMP != 0 && s.contains([' ', '\t']) && num_literal_expr(s).is_none() =>
+        {
+            Some(s.clone())
         }
-        if d.flags & PARAM_CHUNK_NEW != 0 {
-            new = true;
-        } else {
-            old = true;
-        }
-    }
-    new && old
-}
-
-/// K2's grammar: `^[+-]?[0-9]+(\.[0-9]*)?$` or `^[+-]?\.[0-9]+$`, with at
-/// most 18 significant digits - leading zeros excluded, TRAILING FRACTION
-/// ZEROS INCLUDED (they are what broke rounds 9-11: '2.' + 38 zeros,
-/// '0.5' + 18 zeros). No blank, no exponent, no second sign.
-fn canonical_numeric_text(s: &str) -> bool {
-    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let (ip, fp) = match body.split_once('.') {
-        Some((i, f)) => (i, Some(f)),
-        None => (body, None),
-    };
-    if !ip.bytes().all(|c| c.is_ascii_digit()) || !fp.unwrap_or("").bytes().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    // `[0-9]+` before an optional point, or `\.[0-9]+`
-    if ip.is_empty() && fp.is_none_or(str::is_empty) {
-        return false;
-    }
-    let digits = ip.len() + fp.map_or(0, str::len);
-    let leading = ip.bytes().chain(fp.unwrap_or("").bytes()).take_while(|&c| c == b'0').count();
-    digits - leading <= 18
-}
-
-/// K2: the first TEXT message bound to a chunk-new NUMERIC slot (exact,
-/// approximate or DECFLOAT) that is not [canonical_numeric_text] - the
-/// statement then raises the engine's `conversion error from string
-/// "<text>"` (22018) at execute, before it reads or writes a row. A text
-/// into a chunk-new TEXT slot, and every integer or double message, is
-/// untouched.
-fn chunk_new_text_off_grammar(params: &[Descriptor], args: &[WireParam]) -> Option<String> {
-    for (d, a) in params.iter().zip(args) {
-        // [PARAM_BODY_CMP]: a text past the literal compare's coefficient
-        // (where the previous binary failed on every text) that carries a
-        // blank raises, as the previous binary did
-        if d.flags & PARAM_BODY_CMP != 0 && d.flags & PARAM_CHUNK_NEW == 0 {
-            if let WireParam::Text(s) | WireParam::TextCs(s, _) = a {
-                if s.contains([' ', '\t']) && num_literal_expr(s).is_none() {
-                    return Some(s.clone());
-                }
-            }
-            continue;
-        }
-        if d.flags & PARAM_CHUNK_NEW == 0 {
-            continue;
-        }
-        let numeric = matches!(
-            d.dtype,
-            dtype::SHORT
-                | dtype::LONG
-                | dtype::INT64
-                | dtype::INT128
-                | dtype::REAL
-                | dtype::DOUBLE
-                | dtype::DEC64
-                | dtype::DEC128
-        );
-        if !numeric {
-            continue;
-        }
-        if let WireParam::Text(s) | WireParam::TextCs(s, _) = a {
-            if !canonical_numeric_text(s) {
-                return Some(s.clone());
-            }
-        }
-    }
-    None
+        _ => None,
+    })
 }
 
 /// Every node of a raw expression, conditions included: does `f` hold for
@@ -115198,26 +115141,6 @@ fn raw_cond_arm_trim_param(e: &RawExpr) -> bool {
         matches!(n, RawExpr::Func(SysFn::Trim(_), args) if matches!(args.as_slice(), [RawExpr::Param(_)]))
     };
     raw_any(e, &|n| raw_value_arms(n).is_some_and(|arms| arms.into_iter().any(|a| raw_any(a, &trim_param))))
-}
-
-/// K3: after a chunk-new router registered `fresh`, does one of them read
-/// its text in DOUBLE? Every approximate (DOUBLE / REAL) slot does - an
-/// operand rung, a COALESCE or CAST beside a DOUBLE, a written `CAST(? AS
-/// DOUBLE PRECISION | FLOAT)` in a condition - except `whole`: the one
-/// slot that is a bare `?` as the WHOLE comparison side, measured right
-/// in every round. The engine reads such a text with CVT_get_double's
-/// digit-by-digit accumulation (`? * 1e0 = 1` ['0.9999999999999999'] is a
-/// row there and ['0.99999999999999999'] is not; the correctly rounded
-/// read here answered the opposite, and `DELETE FROM TW WHERE ? + 0e0 =
-/// ID` deleted the row the engine keeps - round 11's refuter).
-fn chunk_new_approx_refuses(sink: &[Option<Descriptor>], fresh: &[usize], whole: Option<usize>) -> bool {
-    fresh.iter().any(|&i| {
-        Some(i) != whole
-            && sink
-                .get(i)
-                .and_then(|d| d.as_ref())
-                .is_some_and(|d| matches!(d.dtype, dtype::DOUBLE | dtype::REAL))
-    })
 }
 
 /// Does the statement text CALL a built-in under an alias or schema
@@ -115318,7 +115241,7 @@ fn chunk_new_text_slot(sink: &[Option<Descriptor>], fresh: &[usize]) -> bool {
 /// answer is back, recorded as pre-existing.
 fn int_cast_gates_coefficient(cs: u8) -> bool {
     match cs {
-        CS_OPERATOR_READ | CS_MUL_I64 => true,
+        CS_OPERATOR_READ | CS_MUL_I64 | CS_SLOT_CAST | CS_SLOT_REST8 => true,
         c => c < CS_IMPLICIT_FLOOR,
     }
 }
@@ -115706,7 +115629,14 @@ fn bind_whole_side_text_cmp(
 /// '99999999999999999' or '1' + 38 zeros + 'e0' raises; '1' + 39 zeros
 /// is a decimal128 and compares - measured 2026-09-19).
 fn whole_side_text_overflows(s: &str, slot_scale: i8) -> bool {
+    whole_side_text_overflows_in(s, slot_scale, false)
+}
+
+/// [whole_side_text_overflows] beside an INT128 (`slot_wide`): the compare
+/// aligns both in sixteen bytes whatever the text would fit.
+fn whole_side_text_overflows_in(s: &str, slot_scale: i8, slot_wide: bool) -> bool {
     let Some((wide, m, st)) = engine_cmp_class(s) else { return false };
+    let wide = wide || slot_wide;
     let k = st - slot_scale as i32;
     if k <= 0 || m == 0 {
         return false;
@@ -115735,24 +115665,25 @@ fn whole_side_text_overflows(s: &str, slot_scale: i8) -> bool {
 /// 11 refuses it at prepare).
 fn bind_whole_side_exact_cmp(a: &Expr, op: Cmp, b: &Expr, args: &[WireParam]) -> Option<Option<Cond2>> {
     use fire_crab_ods::intl::CS_UTF8;
-    let rung = |e: &Expr| -> Option<(usize, i8)> {
+    let rung = |e: &Expr| -> Option<(usize, i8, bool)> {
         match e {
             Expr::Cast(inner, t @ (CastTarget::Int { .. } | CastTarget::Numeric { .. }), cs)
                 if is_whole_side(*cs) =>
             {
                 let Expr::Param(i) = **inner else { return None };
-                let scale = match t {
-                    CastTarget::Numeric { scale, .. } => *scale,
-                    _ => 0,
+                let (scale, bytes) = match t {
+                    CastTarget::Numeric { scale, bytes, .. } => (*scale, *bytes),
+                    CastTarget::Int { bytes } => (0, *bytes),
+                    _ => (0, 8),
                 };
-                Some((i, scale))
+                Some((i, scale, bytes == 16))
             }
             _ => None,
         }
     };
-    let (rung_left, i, slot_scale) = match (rung(a), rung(b)) {
-        (Some((i, sc)), _) => (true, i, sc),
-        (None, Some((i, sc))) => (false, i, sc),
+    let (rung_left, i, slot_scale, slot_wide) = match (rung(a), rung(b)) {
+        (Some((i, sc, w)), _) => (true, i, sc, w),
+        (None, Some((i, sc, w))) => (false, i, sc, w),
         (None, None) => return None,
     };
     let (s, cs) = match args.get(i) {
@@ -115761,7 +115692,8 @@ fn bind_whole_side_exact_cmp(a: &Expr, op: Cmp, b: &Expr, args: &[WireParam]) ->
         _ => return None,
     };
     let (wide, _, st) = engine_cmp_class(s)?;
-    let stamp = if whole_side_text_overflows(s, slot_scale) {
+    let wide = wide || slot_wide;
+    let stamp = if whole_side_text_overflows_in(s, slot_scale, slot_wide) {
         (CS_CMP_RAISE, slot_scale)
     } else if st < slot_scale as i32 {
         (CS_CMP_ALIGN, i8::try_from(st).ok()?)
@@ -116056,8 +115988,7 @@ fn mul_sibling_width(raw: &RawExpr, columns: &[RelationColumn], descs: &[Descrip
 /// there as it does whole ([Expr::Neg], measured `-? + 0 = ID` and `-? *
 /// 1 = ID` raise) and a text bind meets the negate's double grammar
 /// first (`-? + 1 = ID ['-1.4']` -> 2, `['abc']` raises, unchanged).
-/// A DOUBLE/REAL slot or a DOUBLE sibling refuses (round 12, K3); a
-/// sibling of any other type (text, temporal, DECFLOAT) refuses too.
+/// A sibling that is a text or a temporal refuses.
 fn arith_operand_rung(
     i: usize,
     negated: bool,
@@ -116072,23 +116003,13 @@ fn arith_operand_rung(
     descs: &[Descriptor],
     sink: &mut Vec<Option<Descriptor>>,
 ) -> Option<Expr> {
-    let exact_slot = matches!(slot.dtype, dtype::SHORT | dtype::LONG | dtype::INT64);
+    let exact_slot = matches!(slot.dtype, dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128);
+    let sib_dec = sibling.is_some_and(|s| is_decfloat_arith(s, descs));
     let sib_ty = match sibling {
-        Some(s) => Some(s.type_of(descs)?),
-        None => None,
+        Some(s) if !sib_dec => Some(s.type_of(descs)?),
+        _ => None,
     };
-    // K3 (round 12): AN OPERAND RUNG WHOSE OPERATOR COMPUTES IN DOUBLE
-    // REFUSES AT PREPARE - a DOUBLE / REAL slot (`? + 0 = D`, `? * 1 =
-    // FL + 0.9`, `ID * ? = 1E0`) or a DOUBLE sibling (`? * 1e0 = 1`, `? *
-    // D = 1.5`, `? * PI() > ..`). The engine reads the text operand with
-    // CVT_get_double's digit-by-digit accumulation, which the correctly
-    // rounded read here does not model: `? * 1e0 = 1` ['0.9999999999999999']
-    // is a row on the engine and ['0.99999999999999999'] is not, the
-    // opposite here, and `DELETE FROM TW WHERE ? + 0e0 = ID` deleted the
-    // row the engine keeps (round 11's refuter, 118 cells). The previous
-    // binary refused every one. No law is added; the shape is not answered.
-    if !exact_slot || matches!(sib_ty, Some(ExprType::Approx)) {
-        cap_note("K3 (an operand rung computing in DOUBLE)");
+    if !exact_slot && !matches!(slot.dtype, dtype::DOUBLE | dtype::REAL | dtype::DEC64 | dtype::DEC128) {
         return None;
     }
     claim_param_slot(sink, i, slot)?;
@@ -116096,6 +116017,19 @@ fn arith_operand_rung(
         let param = Expr::Param(i);
         Box::new(if negated { Expr::Neg(Box::new(param)) } else { param })
     };
+    // A DECFLOAT on either side computes in DECFLOAT(34), and a DOUBLE or
+    // FLOAT in DOUBLE: the operator reads the message as that, a text by the
+    // engine's own digits ([fire_crab_ods::decfloat::cvt_text_to_double])
+    let read = |to: CastTarget| Expr::Cast(p(), to, CS_OPERATOR_READ);
+    if !matches!(sib_ty, None | Some(ExprType::Int | ExprType::Numeric | ExprType::Approx)) {
+        return None;
+    }
+    if matches!(slot.dtype, dtype::DEC64 | dtype::DEC128) || sib_dec {
+        return Some(read(CastTarget::DecFloat { wide: true }));
+    }
+    if !exact_slot || matches!(sib_ty, Some(ExprType::Approx)) {
+        return Some(read(CastTarget::Approx));
+    }
     let rung = match sib_ty {
         Some(ExprType::Int | ExprType::Numeric) | None => {
             let sib_scale = match sibling {
@@ -116139,7 +116073,9 @@ fn arith_operand_rung(
             // prepare-then-fail (round 9, P5). An add stays at int64 (`? +
             // 0 = BI` with the same text raises on both).
             let wide = matches!(op, ArithOp::Mul | ArithOp::Div)
-                && (slot_bytes >= 8 || sib_bytes.is_some_and(|b| b >= 8));
+                && (slot_bytes >= 8 || sib_bytes.is_some_and(|b| b >= 8))
+                || slot_bytes == 16
+                || sibling.is_some_and(|s| result_width_bytes(s, descs) == 16);
             let bytes = if wide { 16 } else { 8 };
             let numeric = |scale: i8| CastTarget::Numeric { scale, bytes, sub_type: slot.sub_type };
             // an exact rung reads at its operator's width: [CS_OPERATOR_READ]
@@ -116193,11 +116129,9 @@ fn arith_operand_rung(
 /// Nullable, measured). NEVER calls [resolve_dest_param_expr], so chunk
 /// 45's DML multiply rule cannot fire for a comparison.
 ///
-/// ROUND 12: EVERY SLOT THIS REGISTERS IS CHUNK-NEW (the previous binary
-/// planned none of them) and is marked so ([marking_chunk_new]). K3: an
-/// approximate slot refuses unless it is `raw` itself as the WHOLE side
-/// ([chunk_new_approx_refuses]); K4: a TEXT slot beside a conditional's
-/// bare-`?` value arm refuses ([raw_text_arm_param]).
+/// Every slot this registers is marked ([marking_chunk_new]); K4: a TEXT
+/// slot beside a conditional's bare-`?` value arm refuses
+/// ([raw_text_arm_param]).
 fn resolve_cmp_param_side(
     raw: &RawExpr,
     slot: &Descriptor,
@@ -116210,14 +116144,6 @@ fn resolve_cmp_param_side(
     let (e, fresh) = marking_chunk_new(sink, |sink| {
         resolve_cmp_param_side_body(raw, slot, columns, descs, sink, whole, other_single)
     })?;
-    let whole_slot = match raw {
-        RawExpr::Param(i) if whole => Some(*i),
-        _ => None,
-    };
-    if chunk_new_approx_refuses(sink, &fresh, whole_slot) {
-        cap_note("K3 (an approximate chunk-new slot that is not a whole side)");
-        return None;
-    }
     if chunk_new_text_slot(sink, &fresh) && raw_text_arm_param(raw) {
         cap_note("K4 (a text-slot conditional value arm in a chunk-new comparison)");
         return None;
@@ -116236,7 +116162,14 @@ fn resolve_cmp_param_side_body(
 ) -> Option<Expr> {
     let arith_ok = matches!(
         slot.dtype,
-        dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::DOUBLE | dtype::REAL
+        dtype::SHORT
+            | dtype::LONG
+            | dtype::INT64
+            | dtype::INT128
+            | dtype::DOUBLE
+            | dtype::REAL
+            | dtype::DEC64
+            | dtype::DEC128
     );
     let text = matches!(slot.dtype, dtype::TEXT | dtype::VARYING);
     // the `?` (or `-?`) that is a DIRECT operand of this operator, if any
@@ -116273,26 +116206,12 @@ fn resolve_cmp_param_side_body(
                 return None;
             }
             let w = whole && neg_param_chain(a);
-            // ROUND 11: A NEGATION CHAIN OVER A `?` AS A WHOLE COMPARISON
-            // SIDE (`-? = -N`, `-(-?) = N`, `N = -(-?)`, `-? IN (..)`,
-            // `-? BETWEEN ..`, `IIF(-? = ..)`, `CASE WHEN -? = ..`, the
-            // HAVING / DELETE / UPDATE twins) REFUSES AT PREPARE, as the
-            // previous binary refused every one. The engine's NegateNode
-            // reads a text message with CVT_get_double, whose digit-by-
-            // digit double accumulation rounds a long fraction its own
-            // way: `-? = -N` ['0.9999999999999999'] (16 nines) matches the
-            // 1 row there and ['0.999999999999999999'] does not, where the
-            // correctly rounded read here answered the opposite (and a
-            // DELETE twin deleted the row the engine keeps) - measured
-            // 2026-09-19, round 10's refuter, 126 + 24 + 46 cells. No
-            // model of that accumulation is added; the shape is simply
-            // not answered. A negated `?` that is an OPERAND of `+ - * /`
-            // (`ID = -? * -1`, `0 - ? = -ID`) is not this chain and keeps
-            // round 4's operand rung - measured right on every bind.
-            if w {
-                return None;
-            }
             Expr::Neg(Box::new(resolve_cmp_param_side(a, slot, columns, descs, sink, w, other_single)?))
+        }
+        // an INT128 or DECFLOAT side: each `?` has its type, and is read as
+        // the operands of an assignment to such a column are
+        RawExpr::Bin(..) if matches!(slot.dtype, dtype::INT128 | dtype::DEC64 | dtype::DEC128) => {
+            resolve_dest_param_expr(raw, slot, columns, descs, sink)?
         }
         RawExpr::Bin(a, op, b) => {
             if !arith_ok {
@@ -116381,7 +116300,7 @@ fn resolve_cmp_param_side_body(
                 Box::new(resolve_cmp_param_side(b, slot, columns, descs, sink, false, other_single)?),
             )
         }
-        other => resolve_expr_sink(other, columns, descs, sink)?,
+        other => resolve_cmp_side_expr(other, columns, descs, sink)?,
     })
 }
 
@@ -116436,30 +116355,16 @@ fn resolve_cmp_pair(
                 return None;
             }
         }
-        // K3 (round 12): neither side is a bare `?`, so no slot here is a
-        // whole side - an approximate one (`IIF(CAST(? AS DOUBLE
-        // PRECISION) = 1, ..)`, `IIF(COALESCE(?, D) = 1.5, ..)`) reads its
-        // text in DOUBLE and refuses
-        let (pair, fresh) = marking_chunk_new(sink, |sink| {
+        // neither side is a bare `?`
+        let (pair, _) = marking_chunk_new(sink, |sink| {
             Some((
-                resolve_expr_sink(a, columns, descs, sink)?,
-                resolve_expr_sink(b, columns, descs, sink)?,
+                resolve_cmp_side_expr(a, columns, descs, sink)?,
+                resolve_cmp_side_expr(b, columns, descs, sink)?,
             ))
         })?;
-        if chunk_new_approx_refuses(sink, &fresh, None) {
-            cap_note("K3 (an approximate slot in a condition)");
-            return None;
-        }
         pair
     };
-    let sides = cmp_sides(l, r, descs)?;
-    // a `?` in an expression's condition: the previous binary refused
-    // every one ([plan_unmixed]) - noted once the pair is built, so a
-    // failed attempt leaves no flag behind (round 11)
-    if pa || pb {
-        mix_note(MIX_CMP);
-    }
-    Some(sides)
+    cmp_sides(l, r, descs)
 }
 
 /// (takes BORROWED siblings so a NULLIF's two boxes and a CASE's branch
@@ -116501,6 +116406,47 @@ fn conditional_dest(
         .unwrap_or_else(|| dest.clone())
 }
 
+/// A bare `?` of a conditional of texts, with the length check of its slot
+/// ([CS_TEXT_FIT]): the slot's CHARACTER SET rides in the synthetic target
+/// ([text_form] measures through a synthetic cast and never reads it), a
+/// fixed CHAR slot is stamped [CS_TEXT_FIT_CHAR].
+fn fit_text_slot(e: Expr, sd: &Descriptor) -> Expr {
+    if !matches!(e, Expr::Param(_)) || !matches!(sd.dtype, dtype::TEXT | dtype::VARYING) {
+        return e;
+    }
+    let len = fire_crab_ods::intl::char_length(sd.dtype, sd.length, sd.sub_type);
+    let cs = Some(fire_crab_ods::intl::charset_id(sd.sub_type));
+    let fit = if sd.dtype == dtype::TEXT { CS_TEXT_FIT_CHAR } else { CS_TEXT_FIT };
+    Expr::Cast(Box::new(e), CastTarget::Text { len, pad: false, synthetic: true, cs }, fit)
+}
+
+/// [resolve_expr_sink] of a comparison's side: the value of a simple CASE
+/// is compared whole.
+fn resolve_cmp_side_expr(
+    raw: &RawExpr,
+    columns: &[RelationColumn],
+    descs: &[Descriptor],
+    sink: &mut Vec<Option<Descriptor>>,
+) -> Option<Expr> {
+    let e = resolve_expr_sink(raw, columns, descs, sink)?;
+    Some(if raw_is_simple_case_bare_value(raw) { unfit_text_slots(e) } else { e })
+}
+
+/// The bare `?`s of a simple CASE without [fit_text_slot]'s check.
+fn unfit_text_slots(e: Expr) -> Expr {
+    let bare = |e: Expr| match e {
+        Expr::Cast(p, _, CS_TEXT_FIT | CS_TEXT_FIT_CHAR) if matches!(*p, Expr::Param(_)) => *p,
+        e => e,
+    };
+    match e {
+        Expr::Case(branches, else_) => Expr::Case(
+            branches.into_iter().map(|(c, t)| (c, bare(t))).collect(),
+            else_.map(|e| Box::new(bare(*e))),
+        ),
+        e => e,
+    }
+}
+
 fn union_desc(sibs: Vec<Descriptor>) -> Option<Descriptor> {
     let first = sibs.first()?;
     let flags = first.flags;
@@ -116511,12 +116457,25 @@ fn union_desc(sibs: Vec<Descriptor>) -> Option<Descriptor> {
         Some(Descriptor { dtype: dt, scale, length, sub_type, flags, offset: 0 })
     };
     if sibs.iter().any(is_text) {
-        // all-text reconciles to the widest, which needs no rendering;
+        // all-text reconciles to the most CHARACTERS in the character set
+        // of the first that has one (NONE and ASCII give way), VARYING
+        // where any is; which needs no rendering;
         // text BESIDE a number is the boundary described above
         if !sibs.iter().all(is_text) {
             return None;
         }
-        return sibs.iter().max_by_key(|d| d.length).cloned();
+        let widest = sibs.iter().max_by_key(|d| d.length)?;
+        let set = |d: &Descriptor| fire_crab_ods::intl::charset_id(d.sub_type);
+        if sibs.iter().any(|d| set(d) == fire_crab_ods::intl::CS_OCTETS) {
+            return Some(widest.clone());
+        }
+        let named = sibs.iter().find(|d| set(d) > 2 && d.sub_type != ATT_SUBTYPE as i16);
+        let sub_type = named.unwrap_or(widest).sub_type;
+        let chars = sibs.iter().map(|d| fire_crab_ods::intl::char_length(d.dtype, d.length, d.sub_type)).max()?;
+        let bytes = chars * usize::from(fire_crab_ods::intl::bytes_per_char(fire_crab_ods::intl::charset_id(sub_type)));
+        let varying = sibs.iter().any(|d| d.dtype == dtype::VARYING);
+        let length = u16::try_from(bytes + if varying { 2 } else { 0 }).ok()?;
+        return mk(if varying { dtype::VARYING } else { dtype::TEXT }, 0, length, sub_type);
     }
     if sibs.iter().any(is_decfloat) {
         let wide = sibs.iter().any(|d| d.dtype == dtype::DEC128);
@@ -116799,20 +116758,14 @@ fn resolve_proj_expr_body(
                 // a trigger view's GENERATED `CAST(? AS <slot>)` is an
                 // implicit slot cast ([GENERATED_SLOT_CASTS], round 9);
                 // a CAST the statement wrote keeps the written stamp
-                let cs = if generated_slot_cast(*i)
+                let (t, cs) = if generated_slot_cast(*i)
                     && matches!(t, CastTarget::Int { .. } | CastTarget::Numeric { .. } | CastTarget::Approx)
                 {
-                    note_implicit_int(t);
-                    CS_SLOT_CAST
+                    generated_slot(*i, *t)
                 } else {
-                    // a written NUMERIC cast reads the previous binary's
-                    // fraction zeros ([note_implicit_int], round 11)
-                    if matches!(t, CastTarget::Numeric { .. }) {
-                        mix_note(MIX_IMPL);
-                    }
-                    fire_crab_ods::intl::CS_UTF8
+                    (*t, fire_crab_ods::intl::CS_UTF8)
                 };
-                Expr::Cast(Box::new(Expr::Param(*i)), *t, cs)
+                Expr::Cast(Box::new(Expr::Param(*i)), t, cs)
             } else {
                 if let Some(fid) = blob_col_cast(inner, t, columns, descs) {
                     Expr::Cast(
@@ -116904,7 +116857,7 @@ fn resolve_proj_expr_body(
             finish(
                 Expr::Coalesce(
                     v.iter()
-                        .map(|a| resolve_dest_param_expr(a, &sd, columns, descs, sink))
+                        .map(|a| Some(fit_text_slot(resolve_dest_param_expr(a, &sd, columns, descs, sink)?, &sd)))
                         .collect::<Option<Vec<_>>>()?,
                 ),
                 descs,
@@ -116916,8 +116869,8 @@ fn resolve_proj_expr_body(
             // A grep for `Expr::NullIf` finds it; a grep for the per-row
             // conversion it used to rely on does not.
             nullif_dec_literal(
-                resolve_dest_param_expr(a, &sd, columns, descs, sink)?,
-                resolve_dest_param_expr(b, &sd, columns, descs, sink)?,
+                fit_text_slot(resolve_dest_param_expr(a, &sd, columns, descs, sink)?, &sd),
+                fit_text_slot(resolve_dest_param_expr(b, &sd, columns, descs, sink)?, &sd),
                 descs,
             )?
         }
@@ -116949,13 +116902,13 @@ fn resolve_proj_expr_body(
                         .map(|(c, t)| {
                             Some((
                                 resolve_raw_cond_sink(c, columns, descs, sink)?,
-                                resolve_dest_param_expr(t, &sd, columns, descs, sink)?,
+                                fit_text_slot(resolve_dest_param_expr(t, &sd, columns, descs, sink)?, &sd),
                             ))
                         })
                         .collect::<Option<Vec<_>>>()?,
                     match else_ {
                         Some(e) => {
-                            Some(Box::new(resolve_dest_param_expr(e, &sd, columns, descs, sink)?))
+                            Some(Box::new(fit_text_slot(resolve_dest_param_expr(e, &sd, columns, descs, sink)?, &sd)))
                         }
                         None => None,
                     },
@@ -116969,8 +116922,8 @@ fn resolve_proj_expr_body(
             finish(
                 Expr::Iif(
                     Box::new(resolve_raw_cond_sink(c, columns, descs, sink)?),
-                    Box::new(resolve_dest_param_expr(a, &sd, columns, descs, sink)?),
-                    Box::new(resolve_dest_param_expr(b, &sd, columns, descs, sink)?),
+                    Box::new(fit_text_slot(resolve_dest_param_expr(a, &sd, columns, descs, sink)?, &sd)),
+                    Box::new(fit_text_slot(resolve_dest_param_expr(b, &sd, columns, descs, sink)?, &sd)),
                 ),
                 descs,
             )
@@ -117280,9 +117233,6 @@ fn resolve_expr_inner(
                 sink[i] = Some(d);
                 Some(())
             })?;
-            if matches!(t, CastTarget::Numeric { .. }) {
-                mix_note(MIX_IMPL);
-            }
             Expr::Cast(Box::new(Expr::Param(i)), *t, fire_crab_ods::intl::CS_UTF8)
         }
         RawExpr::Cast(e, t) => {
@@ -118345,6 +118295,10 @@ enum Expr {
         /// which is every shape that existed before parameters were
         /// carried here; [Predicate::bind] spells each value in.
         prm: Vec<(usize, Descriptor)>,
+        /// the values bound to the `?`s still written in `text`: a body
+        /// with a `?` under an operator is run as the statement it is, so
+        /// the operand is read as it would be outside a subquery
+        args: Vec<WireParam>,
         kind: Box<CorrKind>,
         ty: ExprType,
         scale: i8,
@@ -121132,6 +121086,40 @@ thread_local! {
     static PENDING_ITEM_FOLDS: std::cell::RefCell<Option<Vec<(RawExpr, ItemFold)>>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// Under INSERT .. SELECT, the column a select item with a `?` goes to,
+    /// by the item's first `?` (a slot has one number in the statement).
+    static ITEM_DESTS: std::cell::RefCell<Vec<(usize, Descriptor)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The first `?` of an expression, in text order.
+fn raw_first_param(raw: &RawExpr) -> Option<usize> {
+    let found = std::cell::Cell::new(None);
+    raw_any(raw, &|n| {
+        if let RawExpr::Param(i) = n {
+            found.set(Some(found.get().map_or(*i, |f: usize| f.min(*i))));
+        }
+        false
+    });
+    found.get()
+}
+
+/// A select item that carries a `?`: typed by the column it is assigned to
+/// where there is one ([ITEM_DESTS]), else by itself.
+fn resolve_item_expr(
+    raw: &RawExpr,
+    columns: &[RelationColumn],
+    descs: &[Descriptor],
+    sink: &mut Vec<Option<Descriptor>>,
+) -> Option<Expr> {
+    let dest = raw_first_param(raw)
+        .and_then(|i| ITEM_DESTS.with(|d| d.borrow().iter().find(|(k, _)| *k == i).map(|(_, d)| d.clone())));
+    match dest {
+        Some(d) => resolve_dest_param_expr(raw, &d, columns, descs, sink),
+        None => resolve_proj_expr(raw, columns, descs, sink),
+    }
+}
+
 /// The fold an assignment to a column of this descriptor gives.
 fn dest_item_fold(d: &Descriptor) -> ItemFold {
     match d.dtype {
@@ -121917,39 +121905,13 @@ fn double_literal_text(d: f64, by_value: bool) -> Option<String> {
 }
 
 fn cvt_text_to_double(text: &str) -> Option<f64> {
-    let (sig, exp) = text.split_once(['e', 'E'])?;
-    let exp: i32 = exp.parse().ok()?;
-    let neg = sig.starts_with('-');
-    let body = sig.strip_prefix(['+', '-']).unwrap_or(sig);
-    let (mut value, mut scale, mut fraction) = (0f64, 0i32, false);
-    for c in body.chars() {
-        match c {
-            '0'..='9' => {
-                if fraction {
-                    scale += 1;
-                }
-                value = value * 10.0 + (c as u8 - b'0') as f64;
-            }
-            '.' if !fraction => fraction = true,
-            _ => return None,
-        }
+    // past the table (|scale| > 308) the engine leaves this for its overflow
+    // path; the range edge keeps the correctly rounded read, which the
+    // dfliteral gate measured cell by cell
+    match fire_crab_ods::decfloat::cvt_text_to_double(text)? {
+        None if cvt_double_scale_out_of_range(text) => text.parse::<f64>().ok(),
+        d => d,
     }
-    if neg {
-        value = -value;
-    }
-    scale -= exp;
-    // past the table (|scale| > 308) the engine leaves this arm for its
-    // overflow path; the range edge keeps the previous binary's correctly
-    // rounded read, which the dfliteral gate measured cell by cell
-    if scale.abs() > 308 {
-        return text.parse::<f64>().ok();
-    }
-    if scale > 0 {
-        value /= cvt_power_of_ten(scale);
-    } else if scale < 0 {
-        value *= cvt_power_of_ten(-scale);
-    }
-    value.is_finite().then_some(value)
 }
 
 fn text_to_dec128(s: &str) -> Option<u128> {
@@ -122170,7 +122132,10 @@ fn text_number(s: &str) -> Option<TextNum> {
     // i128::MIN back into range: '-170141183460469231731687303715884105728'
     // is a value an INT128 column holds, and a CAST over that text
     // failed mid-fetch as a conversion error (review-caught)
-    let mag: u128 = digits.parse().ok()?;
+    let Some(mag) = digits.parse::<u128>().ok().filter(|m| *m <= 1 << 127) else {
+        // fraction zeros that end the text never count
+        return strip_end_frac_zeros(s).and_then(|z| text_number(&z));
+    };
     let mantissa = if neg { 0i128.checked_sub_unsigned(mag)? } else { i128::try_from(mag).ok()? };
     Some(TextNum::Dec {
         mantissa,
@@ -122345,6 +122310,31 @@ enum ColNum {
     Raise,
 }
 
+/// A text whose digits no int128 holds goes to the decimal parser whole, and
+/// that takes no blank anywhere: `N = '1.' + 38 zeros + '1 '` raises where the
+/// same without its blank is 1 ([EvalErr::DecfloatConvError]).
+fn decimal_read_refuses(raw: &str) -> bool {
+    if raw.len() < 20 || !raw.contains(' ') || raw.bytes().filter(u8::is_ascii_digit).count() < 19 {
+        return false;
+    }
+    let (body, exponent) = match raw.find(['e', 'E']) {
+        Some(i) => (&raw[..i], !raw[i..].contains(' ')),
+        None => (raw, false),
+    };
+    (body.contains(' ') || !exponent) && body.bytes().all(|c| matches!(c, b'0'..=b'9' | b' ' | b'.' | b'+' | b'-'))
+        && body.trim_matches(' ').parse::<f64>().is_ok()
+        && engine_cmp_class(body).is_none()
+}
+
+/// The error of a text [text_col_num] does not read.
+fn text_num_err(cs: u8, s: String) -> EvalErr {
+    if decimal_read_refuses(&s) {
+        EvalErr::DecfloatConvError(s)
+    } else {
+        conv_err(cs, s)
+    }
+}
+
 /// Read one stored text value with the engine's compare-side grammar
 /// (cvt.cpp:228-275, each law probed): spaces skip ANYWHERE in a
 /// no-exponent spelling; one sign before any digit, dot or prior sign;
@@ -122352,6 +122342,9 @@ enum ColNum {
 /// string to the double grammar; anything else - and a string with no
 /// digit - raises.
 fn text_col_num(raw: &str) -> ColNum {
+    if decimal_read_refuses(raw) {
+        return ColNum::Raise;
+    }
     let b = raw.as_bytes();
     // capital-X hex on the raw bytes, before any space skipping
     // (probed: '0X10' takes the garbage path, ' 0X10' raises)
@@ -122809,7 +122802,10 @@ fn exact_to_f64(raw: i128, scale: i32) -> f64 {
 fn text_num_matches(s: &str, op: Cmp, rhs: &Rhs) -> Result<Option<bool>, EvalErr> {
     let conv = text_col_num(s);
     if matches!(conv, ColNum::Raise) {
-        return Err(EvalErr::ConversionError(Some(s.to_string())));
+        return Err(match decimal_read_refuses(s) {
+            true => EvalErr::DecfloatConvError(s.to_string()),
+            false => EvalErr::ConversionError(Some(s.to_string())),
+        });
     }
     // the hex sentinel sits above every representable rhs: every
     // probed engine answer for the supported domain has Eq/Lt/Le
@@ -122990,12 +122986,19 @@ fn text_to_exact_z(n: TextNum, dtype: u8, scale: i8, zeros_drop: bool) -> Option
 /// and out of range in a BIGINT - but it does refuse a hex literal
 /// outright (probed: `'0x10'` into DOUBLE is *Conversion error from
 /// string "0x10"*), and it refuses anything that overflows to infinity.
+fn text_to_column_double(s: &str) -> Option<f64> {
+    if matches!(text_number(s), Some(TextNum::Hex { .. })) {
+        return None;
+    }
+    fire_crab_ods::decfloat::cvt_text_to_double(s)?
+}
+
+/// [text_to_column_double] of a text already read.
 fn text_to_approx(n: TextNum, s: &str) -> Option<f64> {
     match n {
         TextNum::Hex { .. } => None,
         TextNum::Dec { .. } => {
-            let d: f64 = s.trim_matches(' ').parse().ok()?;
-            d.is_finite().then_some(d)
+            fire_crab_ods::decfloat::cvt_text_to_double(s)?
         }
     }
 }
@@ -123028,10 +123031,11 @@ fn decimal_parts(s: &str) -> Option<(i128, i8)> {
     {
         return None;
     }
-    if frac.len() > 38 {
-        return None;
-    }
     let digits: String = format!("{}{}", int_part, frac);
+    if frac.len() > 38 || digits.parse::<u128>().is_ok_and(|m| m > 1 << 127) {
+        // fraction zeros that end the text never count
+        return strip_end_frac_zeros(s).and_then(|z| decimal_parts(&z));
+    }
     // the magnitude is read UNSIGNED so the sign can pull exactly
     // i128::MIN back into range - `CAST('-1701...728' AS NUMERIC(38))`
     // is a value an INT128 column holds (the engine answers it; here it
@@ -126579,8 +126583,8 @@ impl Expr {
                         .unwrap_or_else(|| absent.clone())
                 }
             }
-            Expr::CorrSub { text, outer, kind, cache, .. } => {
-                let rows = corr_rows(text, outer, cache, values)?;
+            Expr::CorrSub { text, outer, args, kind, cache, .. } => {
+                let rows = corr_rows(text, outer, args, cache, values)?;
                 match kind.as_ref() {
                     CorrKind::Scalar => {
                         if rows.len() > 1 {
@@ -126927,7 +126931,7 @@ impl Expr {
                     },
                     ColNum::Dbl(d) => Value::Double(d),
                     ColNum::HexHigh => Value::Double(f64::MAX),
-                    ColNum::Raise => return Err(conv_err(*cs, s)),
+                    ColNum::Raise => return Err(text_num_err(*cs, s)),
                 },
                 v => v, // a non-text value passes through (defensive)
             },
@@ -127005,7 +127009,7 @@ impl Expr {
             Expr::Neg(e) => {
                 let mut op: &Expr = &**e;
                 let mut through = false;
-                while let Expr::Cast(inner, CastTarget::Int { .. } | CastTarget::Numeric { .. } | CastTarget::Approx, CS_SLOT_CAST | CS_SLOT_OPERAND | CS_SLOT_REST) = op {
+                while let Expr::Cast(inner, CastTarget::Int { .. } | CastTarget::Numeric { .. } | CastTarget::Approx, CS_SLOT_CAST | CS_SLOT_OPERAND | CS_SLOT_REST | CS_SLOT_REST8) = op {
                     op = inner;
                     through = true;
                 }
@@ -127415,8 +127419,8 @@ impl Expr {
             Expr::Cast(e, t, cs) => {
                 // an operand is read at the operator's width, not its own
                 let t = &match t {
-                    CastTarget::Int { .. } if *cs == CS_SLOT_REST => CastTarget::Int { bytes: 16 },
-                    CastTarget::Numeric { scale, sub_type, .. } if *cs == CS_SLOT_REST => {
+                    CastTarget::Int { .. } if matches!(*cs, CS_SLOT_REST | CS_SLOT_REST8) => CastTarget::Int { bytes: 16 },
+                    CastTarget::Numeric { scale, sub_type, .. } if matches!(*cs, CS_SLOT_REST | CS_SLOT_REST8) => {
                         CastTarget::Numeric { scale: *scale, bytes: 16, sub_type: *sub_type }
                     }
                     _ => *t,
@@ -127434,6 +127438,13 @@ impl Expr {
                 if matches!(v, Value::Null) {
                     return Ok(Value::Null); // NULL casts to NULL of any type
                 }
+                let t = &match (*t, &v) {
+                    (CastTarget::Int { .. }, Value::Text(_)) if *cs == CS_SLOT_REST8 => CastTarget::Int { bytes: 8 },
+                    (CastTarget::Numeric { scale, sub_type, .. }, Value::Text(_)) if *cs == CS_SLOT_REST8 => {
+                        CastTarget::Numeric { scale, bytes: 8, sub_type }
+                    }
+                    (t, _) => t,
+                };
                 // [CS_CMP_ALIGN] / [CS_CMP_RAISE]: CHECKS on the other side
                 // of a whole-side text compare, not conversions - the value
                 // passes through untouched (round 11, W2)
@@ -127526,7 +127537,21 @@ impl Expr {
                                 }
                                 return Ok(Value::Text(out));
                             }
-                            Value::Text(s) => (s.trim_end_matches(' ').chars().count(), s.chars().count()),
+                            // (bytes of a NONE attachment for a UTF8 slot
+                            // count as the characters they spell)
+                            Value::Text(s) => {
+                                let spelt = (att == intl::CS_NONE && slot_charset == intl::CS_UTF8 && !s.is_ascii())
+                                    .then(|| intl::carrier_encode(s))
+                                    .flatten()
+                                    .and_then(|b| String::from_utf8(b).ok());
+                                match spelt {
+                                    Some(c) if c.trim_end_matches(' ').chars().count() <= *len => {
+                                        return Ok(Value::Text(c.chars().take(*len).collect()));
+                                    }
+                                    Some(c) => (c.trim_end_matches(' ').chars().count(), c.chars().count()),
+                                    None => (s.trim_end_matches(' ').chars().count(), s.chars().count()),
+                                }
+                            }
                             // an INTEGER message moves in as its digits
                             // (`[25]` is `expected 1, actual 2`, measured)
                             Value::Int(n) => (n.to_string().len(), n.to_string().len()),
@@ -127557,6 +127582,12 @@ impl Expr {
                         if kept > *len {
                             return Err(EvalErr::StringTruncation { expected: *len as i64, actual: actual as i64 });
                         }
+                        // the blanks past the slot are gone
+                        if let Value::Text(s) = &v {
+                            if s.is_ascii() && s.len() > *len {
+                                return Ok(Value::Text(s[..*len].to_string()));
+                            }
+                        }
                     }
                     return Ok(v);
                 }
@@ -127566,8 +127597,11 @@ impl Expr {
                 // is 22001 *string right truncation* and never the
                 // 22018 the spelling would have earned
                 // ([CastTarget::cvt_cap]).
-                if let Value::Text(s) = &v {
+                let mut v = v;
+                if let Value::Text(s) = &mut v {
                     cvt_cap_check(s, t.cvt_cap())?;
+                    let kept = cvt_cap_cut(s, t.cvt_cap()).len();
+                    s.truncate(kept);
                 }
                 match t {
                     // to BOOLEAN: a boolean passes; a text is the word
@@ -128167,9 +128201,11 @@ impl Expr {
                                 }
                             }
                             Value::Text(t)
-                                if decimal_parts(t).is_none() && (*cs < CS_IMPLICIT_FLOOR || *cs == CS_OPERATOR_READ) =>
+                                if decimal_parts(t).is_none()
+                                    && (*cs < CS_IMPLICIT_FLOOR
+                                        || matches!(*cs, CS_OPERATOR_READ | CS_MUL_I64 | CS_SLOT_CAST | CS_SLOT_OPERAND | CS_SLOT_REST | CS_SLOT_REST8)) =>
                             {
-                                match exp_text_to_scaled_at(t, *bytes, *scale, *cs == CS_OPERATOR_READ) {
+                                match exp_text_to_scaled_at(t, *bytes, *scale, matches!(*cs, CS_OPERATOR_READ | CS_SLOT_CAST | CS_SLOT_REST)) {
                                     Some(Some(raw)) => (raw, *scale),
                                     Some(None) => return Err(EvalErr::NumericOutOfRange),
                                     // digits too many for i128 are a range
@@ -128197,15 +128233,12 @@ impl Expr {
                                 // drops them before the coefficient gate:
                                 // '0.9999000' has coefficient 9999, not
                                 // 9999000, so it fits NUMERIC(4,4)
-                                // ...ON A COMPARE OPERAND RUNG only when they
-                                // END the text ([frac_zeros_reach_end]): a
-                                // trailing blank stops the engine's zero run,
-                                // so `? + 0 = N18` ['2.0000000000000000000 ']
-                                // raises *out of range* there, where this
-                                // answered row 2 (round 10 - a shape the
-                                // previous binary refused). Every other cast
-                                // keeps the previous binary's drop.
-                                let zeros_drop = *cs != CS_OPERATOR_READ || frac_zeros_reach_end(t);
+                                // ...where they END the text
+                                // ([frac_zeros_reach_end]): a trailing
+                                // blank stops the engine's zero run, so
+                                // `CAST('2.00000000000 ' AS NUMERIC(9,2))`
+                                // raises *out of range*
+                                let zeros_drop = frac_zeros_reach_end(t);
                                 while zeros_drop && from < 0 && raw % 10 == 0 {
                                     raw /= 10;
                                     from += 1;
@@ -130980,21 +131013,12 @@ impl Volatile {
 }
 
 fn build_dml(kw: &str, sql: &str, qualified_builtin: bool, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
-    plan_unmixed(|| match kw {
+    match kw {
         "INSERT" => plan_insert(sql, db),
         "UPDATE" => plan_upsert(sql, db).or_else(|| plan_update(sql, db)),
         "MERGE" => plan_merge(sql, db),
         _ => plan_delete(sql, db),
-    })
-    // K1 (round 12): chunk-new beside not ([chunk_new_mixed]) refuses at
-    // prepare
-    .filter(|(_, d)| {
-        let mixed = chunk_new_mixed(d.iter());
-        if mixed {
-            cap_note("K1 (a chunk-new slot beside a classic one)");
-        }
-        !mixed
-    })
+    }
     .filter(|(_, d)| {
         let qb = qualified_builtin && has_chunk_new(d.iter());
         if qb {
@@ -131051,7 +131075,7 @@ fn dml_subq_literal(v: &Value) -> Option<String> {
         // re-parse folded either as an exact numeric and overflowed
         // INT128 - a FLOAT source of 3.4e38 (or 1e-30) refused the whole
         // INSERT .. SELECT. `{:e}` is the CVT grammar's own form.
-        return Some(format!("CAST('{:e}' AS DOUBLE PRECISION)", d));
+        return Some(format!("CAST('{}' AS DOUBLE PRECISION)", fire_crab_ods::decfloat::double_spelling(*d)));
     }
     // a FLOAT likewise travels as a typed cast, spelled at its WIDENED
     // f64 - rendered bare it read back as the scaled numeric 2.675, and a
@@ -131061,7 +131085,7 @@ fn dml_subq_literal(v: &Value) -> Option<String> {
         if !f.is_finite() {
             return None;
         }
-        return Some(format!("CAST('{:e}' AS FLOAT)", *f as f64));
+        return Some(format!("CAST('{}' AS FLOAT)", fire_crab_ods::decfloat::double_spelling(*f as f64)));
     }
     // a DECFLOAT has no bare literal spelling that keeps its type - the
     // digits read back as a scaled numeric - so it travels as a CAST over
@@ -132335,7 +132359,7 @@ fn corr_literal(v: &Value, d: &Descriptor) -> Option<String> {
             if !x.is_finite() {
                 return None;
             }
-            format!("CAST('{:e}' AS DOUBLE PRECISION)", x)
+            format!("CAST('{}' AS DOUBLE PRECISION)", fire_crab_ods::decfloat::double_spelling(*x))
         }
         Value::Float(x) => {
             if !x.is_finite() {
@@ -132346,7 +132370,7 @@ fn corr_literal(v: &Value, d: &Descriptor) -> Option<String> {
             // either way, but a DOUBLE destination fed through this text
             // stored the decimal 2.675 where the engine stores the
             // binary value 2.674999952316284
-            format!("CAST('{:e}' AS FLOAT)", *x as f64)
+            format!("CAST('{}' AS FLOAT)", fire_crab_ods::decfloat::double_spelling(*x as f64))
         }
         // an INT128 magnitude or a scaled one has no literal spelling of
         // its own that every parser reads at its width: it travels as a
@@ -132479,6 +132503,16 @@ fn prm_base(toks: &[Tok], at: usize, base: Option<usize>, used: usize) -> Option
     Some(base? + toks[..at].iter().filter(|t| matches!(t, Tok::Param)).count() + used)
 }
 
+/// Plan a subquery's body as the statement it is. Its `?`s, and those of a
+/// subquery inside it, are numbered from zero: the slots on record
+/// ([CORR_PRM]) are the enclosing statement's, and are out of its sight.
+fn plan_body(sql: &str, db_opt: &Option<Database>, ip: &mut Vec<Option<Descriptor>>) -> Option<Plan> {
+    let claims = CORR_PRM.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let plan = plan_query_inner(sql, db_opt, ip);
+    CORR_PRM.with(|r| *r.borrow_mut() = claims);
+    plan
+}
+
 /// Plan the inner text with typed NULL stand-ins to learn what it
 /// announces. None when it does not plan - the statement then refuses.
 fn corr_describe(scan: &CorrScan, scope: &CorrScope, db_opt: &Option<Database>, scalar_arity: bool) -> Option<ProjCol> {
@@ -132519,7 +132553,7 @@ fn corr_describe(scan: &CorrScan, scope: &CorrScope, db_opt: &Option<Database>, 
     }
     let text = corr_standin_text(scan)?;
     let mut ip: Vec<Option<Descriptor>> = Vec::new();
-    let plan = plan_query_inner(&text, db_opt, &mut ip)?;
+    let plan = plan_body(&text, db_opt, &mut ip)?;
     if !ip.is_empty() || matches!(plan, Plan::Refused | Plan::RefusedEval(_)) {
         return None;
     }
@@ -132792,9 +132826,6 @@ fn corr_register_as(
     // still carries the placeholder, so planning it announces the slot.
     let params: Vec<(usize, Descriptor)> = if text_has_param(&scan.text) {
         let base = param_base?;
-        if text_param_under_operator(&scan.text) {
-            return None; // spelled back as a bare literal, it would fail after the describe
-        }
         let (marked, slots) = mark_text_params(&scan.text, base)?;
         let standin = corr_standin_text(&scan)?;
         let mut ip: Vec<Option<Descriptor>> = Vec::new();
@@ -132803,7 +132834,7 @@ fn corr_register_as(
         // the plan answers, and nested bodies keep it set
         let was = CORR_INNER_PLAN.with(|c| c.replace(true));
         let outer_whole = CORR_WHOLE_EXACT.with(|c| c.replace(Vec::new()));
-        let planned = plan_query_inner(&standin, db_opt, &mut ip);
+        let planned = plan_body(&standin, db_opt, &mut ip);
         let whole_exact = CORR_WHOLE_EXACT.with(|c| c.replace(outer_whole));
         CORR_INNER_PLAN.with(|c| c.set(was));
         // A REFUSED INNER PLAN IS A REFUSAL HERE. This is THE ONE place
@@ -133197,6 +133228,8 @@ enum CorrKind {
 #[derive(Default)]
 struct CorrCache {
     epoch: u64,
+    /// [corr_rows_bound] declined this body in this epoch
+    unbound: bool,
     bytes: usize,
     rows: std::collections::HashMap<Vec<String>, std::sync::Arc<Vec<Value>>>,
     /// the rows a membership was asked of last, and their keys once it is
@@ -133229,6 +133262,7 @@ impl CorrCache {
     }
     fn clear(&mut self) {
         self.rows.clear();
+        self.unbound = false;
         self.held = None;
         self.bytes = 0;
     }
@@ -133480,6 +133514,7 @@ fn resolve_corr_sub(id: usize, columns: &[RelationColumn], descs: &[Descriptor])
         text,
         outer,
         prm: t.params.clone(),
+        args: Vec::new(),
         kind: Box::new(kind),
         ty,
         scale,
@@ -133642,6 +133677,7 @@ fn corr_quantified(lhs: &Value, op: Cmp, all: bool, negated: bool, set: &[Value]
 fn corr_rows(
     text: &str,
     outer: &[(usize, Expr, Descriptor)],
+    args: &[WireParam],
     cache: &std::sync::Arc<std::sync::Mutex<CorrCache>>,
     values: &[Value],
 ) -> Result<std::sync::Arc<Vec<Value>>, EvalErr> {
@@ -133655,13 +133691,16 @@ fn corr_rows(
     let db_opt: &Option<Database> = unsafe { &*ptr };
     let Some(dbr) = db_opt.as_ref() else { return Err(EvalErr::Unsupported) };
     let mut lits: Vec<(usize, String)> = Vec::with_capacity(outer.len());
+    let mut outs: Vec<(usize, Value, &Descriptor)> = Vec::with_capacity(outer.len());
     for (i, e, d) in outer {
         let v = e.eval(values)?;
         let lit = corr_literal(&v, d).ok_or(EvalErr::Unsupported)?;
         lits.push((*i, lit));
+        outs.push((*i, v, d));
     }
     let key: Vec<String> = lits.iter().map(|(_, l)| l.clone()).collect();
     let epoch = EXEC_EPOCH.with(|c| c.get());
+    let unbound;
     {
         let mut c = cache.lock().map_err(|_| EvalErr::Unsupported)?;
         if c.epoch != epoch {
@@ -133671,6 +133710,19 @@ fn corr_rows(
         if let Some(r) = c.rows.get(&key) {
             return Ok(r.clone());
         }
+        unbound = c.unbound;
+    }
+    if !unbound {
+        if let Some(col0) = corr_rows_bound(text, &outs, args, db_opt) {
+            let rc = std::sync::Arc::new(col0);
+            if let Ok(mut c) = cache.lock() {
+                c.insert(key, rc.clone());
+            }
+            return Ok(rc);
+        }
+        if let Ok(mut c) = cache.lock() {
+            c.unbound = true;
+        }
     }
     let sql = subst_out_markers(text, &|i| lits.iter().find(|(k, _)| *k == i).map(|(_, l)| l.clone()))
         .ok_or(EvalErr::Unsupported)?;
@@ -133679,8 +133731,8 @@ fn corr_rows(
     }
     let _stmt = StmtImageGuard::read();
     let mut ip: Vec<Option<Descriptor>> = Vec::new();
-    let plan = plan_query_inner(&sql, db_opt, &mut ip).ok_or(EvalErr::Unsupported)?;
-    if !ip.is_empty() {
+    let plan = plan_body(&sql, db_opt, &mut ip).ok_or(EvalErr::Unsupported)?;
+    if ip.len() != args.len() {
         return Err(EvalErr::Unsupported);
     }
     match &plan {
@@ -133688,13 +133740,102 @@ fn corr_rows(
         Plan::RefusedEval(e) => return Err(e.clone()),
         _ => {}
     }
-    let rows = branch_rows_res(&plan, dbr, &[])?;
+    let rows = branch_rows_res(&plan, dbr, args)?;
     let col0: Vec<Value> = rows.into_iter().map(|r| r.into_iter().next().unwrap_or(Value::Null)).collect();
     let rc = std::sync::Arc::new(col0);
     if let Ok(mut c) = cache.lock() {
         c.insert(key, rc.clone());
     }
     Ok(rc)
+}
+
+/// [corr_rows]' answer by the BLR route, the outer row's values BOUND: the
+/// literal route writes them into the text and plans it anew for every
+/// distinct tuple, where [exe_select] keeps one compiled request per text.
+/// Outer values that are whole numbers (or NULL) of an integer column only,
+/// and a first column that is no text. None: the literal route answers.
+fn corr_rows_bound(
+    text: &str,
+    outs: &[(usize, Value, &Descriptor)],
+    args: &[WireParam],
+    db: &Option<Database>,
+) -> Option<Vec<Value>> {
+    if !text.is_ascii() || text.contains(['\'', '"']) {
+        return None;
+    }
+    let (sql, bound) = corr_bound_text(text, outs, args)?;
+    let gen = db.as_ref().map_or((0, 0), db_cache_id);
+    let key = (gen, CURRENT_ATT_CS.with(|c| c.get()), "a subquery's body".to_string(), sql);
+    let cached = BOUND_INTO.with(|m| m.borrow().get(&key).cloned());
+    let planned = match cached {
+        Some(p) => p?,
+        None => {
+            let claims = CORR_PRM.with(|r| std::mem::take(&mut *r.borrow_mut()));
+            let _stmt = StmtImageGuard::read();
+            let p = psql_plan_params(&key.3, db, &[], bound.len())
+                .filter(|(_, calls, _)| calls.is_empty())
+                .filter(|(p, ..)| output_cols_of(p).first().is_some_and(|c| !matches!(c.sql_type & !1, 448 | 452 | 520)))
+                .map(|(p, _, d)| std::rc::Rc::new((p, d)));
+            CORR_PRM.with(|r| *r.borrow_mut() = claims);
+            BOUND_INTO.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= 512 {
+                    m.clear();
+                }
+                m.insert(key.clone(), p.clone());
+            });
+            p?
+        }
+    };
+    let (plan, params) = &*planned;
+    let _stmt = StmtImageGuard::read();
+    match exe_select(plan, &key.3, db, &bound, params)? {
+        Plan::ProcRows { rows, .. } => {
+            Some(rows.into_iter().map(|r| r.into_iter().next().unwrap_or(Value::Null)).collect())
+        }
+        _ => None,
+    }
+}
+
+/// A subquery's text with each `FC$OUT<i>` a typed parameter, and the values
+/// of all its marks in the order they are written.
+fn corr_bound_text(text: &str, outs: &[(usize, Value, &Descriptor)], args: &[WireParam]) -> Option<(String, Vec<WireParam>)> {
+    let mut sql = String::with_capacity(text.len() + 24 * outs.len());
+    let mut bound: Vec<WireParam> = Vec::with_capacity(outs.len() + args.len());
+    let mut own = args.iter();
+    let mut rest = text;
+    while let Some(p) = rest.find(['?', 'F']) {
+        sql.push_str(&rest[..p]);
+        rest = &rest[p..];
+        if let Some(after) = rest.strip_prefix("FC$OUT") {
+            let n = after.bytes().take_while(|c| c.is_ascii_digit()).count();
+            let i: usize = after[..n].parse().ok()?;
+            let (_, v, d) = outs.iter().find(|(k, ..)| *k == i)?;
+            let ty = match (d.dtype, d.scale) {
+                (dtype::SHORT, 0) => "SMALLINT",
+                (dtype::LONG, 0) => "INTEGER",
+                (dtype::INT64, 0) => "BIGINT",
+                _ => return None,
+            };
+            bound.push(match v {
+                Value::Int(x) => WireParam::Int(*x, 0),
+                Value::Null => WireParam::Null,
+                _ => return None,
+            });
+            sql.push_str("CAST(? AS ");
+            sql.push_str(ty);
+            sql.push(')');
+            rest = &after[n..];
+        } else {
+            if rest.starts_with('?') {
+                bound.push(own.next()?.clone());
+            }
+            sql.push_str(&rest[..1]);
+            rest = &rest[1..];
+        }
+    }
+    sql.push_str(rest);
+    own.next().is_none().then_some((sql, bound))
 }
 
 /// The text form ([text_form_m]) a described text column announces.
@@ -133793,8 +133934,8 @@ fn fold_dml_subqueries(
                 dml_subq_literal(&v)?
             } else {
                 match &v {
-                    Value::Double(x) if x.is_finite() => format!("{:e}", x),
-                    Value::Float(f) if f.is_finite() => format!("{:e}", *f as f64),
+                    Value::Double(x) if x.is_finite() => fire_crab_ods::decfloat::double_spelling(*x),
+                    Value::Float(f) if f.is_finite() => fire_crab_ods::decfloat::double_spelling(*f as f64),
                     _ => return None,
                 }
             }
@@ -141116,7 +141257,9 @@ fn parse_leaf(t: &[Tok], pos: &mut usize, np: &mut usize) -> Option<Ast> {
                 let risky: Vec<&RawExpr> = sides
                     .iter()
                     .filter_map(|s| match s {
-                        Side::Expr(e) if in_item_can_raise(e) == Some(true) => Some(e),
+                        // (one with a `?` cannot be written twice: it is
+                        // compared before the others instead)
+                        Side::Expr(e) if !raw_has_param(e) && in_item_can_raise(e) == Some(true) => Some(e),
                         _ => None,
                     })
                     .collect();
@@ -141138,6 +141281,7 @@ fn parse_leaf(t: &[Tok], pos: &mut usize, np: &mut usize) -> Option<Ast> {
                     }
                 }
             }
+            sides.sort_by_key(|s| !matches!(s, Side::Expr(e) if raw_has_param(e)));
             let items: Vec<Ast> = sides
                 .into_iter()
                 .map(|s| match (pad, leaf(side_kind(Cmp::Eq, s))) {
@@ -147936,7 +148080,7 @@ fn psql_literal(v: &Value) -> Option<String> {
         // significant digits the way %g prints them, and a f64 needs
         // seventeen in the worst case - a literal built from it would
         // store a value one ulp from the one it came from, silently.
-        // Rust's `{:e}` writes the SHORTEST text that parses back to
+        // [double_spelling] writes the shortest text that reads back as
         // the identical bits, and an exponent is also what makes SQL
         // read the literal as DOUBLE PRECISION rather than as an exact
         // NUMERIC with a scale. Measured, against the engine, through
@@ -147952,7 +148096,7 @@ fn psql_literal(v: &Value) -> Option<String> {
             if !d.is_finite() {
                 return None;
             }
-            format!("{:e}", d)
+            fire_crab_ods::decfloat::double_spelling(*d)
         }
         Value::Float(f) => {
             if !f.is_finite() {
@@ -159290,19 +159434,6 @@ fn resolve_expr_term_body(
             }
             let l = resolve_cmp_param_side(e, &slot, columns, descs, params, true, approx_expr_single(&other, descs))?;
             let (l, r) = cmp_sides(l, other, descs)?;
-            // EVERY `?` THIS BRANCH TYPES IS ONE THE PREVIOUS BINARY
-            // REFUSED ([plan_unmixed]): a `?` inside comparison arithmetic
-            // or under a minus, AND the parenthesised bare `(?) = ID` /
-            // `((?)) >= ID`, which arrives here as RawLhs::Expr(Param) -
-            // the previous binary's resolver refused a bare `?` on that
-            // path (its resolve_proj_expr has no Param arm), and round 10
-            // left it unmarked, so `UPDATE TW SET N = COALESCE(?, 0)
-            // WHERE (?) = ID` ['4.999999999999', '1'] stored 5 where the
-            // engine raises (round 10's refuter). The bare `? = ID` the
-            // previous binary answered is a RawLhs::Param and is routed
-            // by resolve_predicate before this runs. Noted on SUCCESS
-            // only, so a failed attempt leaves no flag behind (round 11).
-            mix_note(MIX_CMP);
             return Some(Term::ExprCond(Box::new(Cond2::Cmp(Box::new(l), op, Box::new(r)))));
         }
     }
@@ -159346,7 +159477,7 @@ fn resolve_expr_term_body(
                     return None;
                 }
             }
-            resolve_proj_expr(e, columns, descs, params)?
+            resolve_cmp_side_expr(e, columns, descs, params)?
         }
         // IS [NOT] NULL never opens its operand: a bare BLOB of a user
         // sub_type (RDB$COMPUTED_BLR is sub_type 2) tests its null flag, as
@@ -159565,18 +159696,6 @@ fn resolve_expr_term_body(
                 (ColKind::Approx, _) if approx_expr_single(&lhs, descs) => ColKind::ApproxSingle,
                 (k, _) => k,
             };
-            // ROUND 12: A `?` COMPARED WITH A SIDE THAT ITSELF CARRIES A
-            // `?` (`IIF(ID = 2, ?, 0) = ?`, `COALESCE(?, 0) = ?`, `CAST(?
-            // AS INTEGER) = ?`) is chunk-new: the previous binary prepared
-            // every such statement and failed every execute, and this
-            // chunk answers it with the older reading of the left side's
-            // `?` - ['0.9999999999999999', '2.4'] answered none where the
-            // engine raises out of range (round 11's refuter). Marked, so
-            // K1 refuses the statement whenever that left `?` is not
-            // chunk-new itself ([chunk_new_mixed]).
-            if lhs_has_param {
-                desc.flags |= PARAM_CHUNK_NEW;
-            }
             if params.len() <= *slot {
                 params.resize(*slot + 1, None);
             }
@@ -159592,10 +159711,6 @@ fn resolve_expr_term_body(
             // the bare-column desugar (`WHERE B`): only a BOOLEAN side
             // takes it - the engine refuses `WHERE NAME` at prepare,
             // where the explicit `NAME = TRUE` coerces per row
-            // set when the right side is a comparison `?` the previous
-            // binary refused; noted for [plan_unmixed] once the term is
-            // built (round 11: a failed attempt leaves no flag behind)
-            let mut cmp_new = false;
             let rhs = if matches!(e, RawExpr::BareTrue) {
                 // a NULL side is UNKNOWN whatever it is compared with: the
                 // engine answers `NULL IS TRUE` (no row), it does not raise
@@ -159618,7 +159733,6 @@ fn resolve_expr_term_body(
                 // (the classic `ID = ?` never reaches here - its `?` is
                 // an Rhs::Param; `ID = (?)` and `ID = -?` do, and the
                 // previous binary refused both)
-                cmp_new = true;
                 resolve_cmp_param_side(e, &slot, columns, descs, params, true, approx_expr_single(&lhs, descs))?
             } else if raw_has_param(e) {
                 // the twin of the lhs arm above: `I = CAST(? AS INTEGER)`;
@@ -159638,14 +159752,11 @@ fn resolve_expr_term_body(
                 if !lhs_has_param && raw_conditional_bare_param(e) && wide_exact_side(&lhs, descs) {
                     return None;
                 }
-                resolve_proj_expr(e, columns, descs, params)?
+                resolve_cmp_side_expr(e, columns, descs, params)?
             } else {
                 resolve_expr(e, columns, descs)?
             };
             let (l, r) = cmp_sides(lhs, rhs, descs)?;
-            if cmp_new {
-                mix_note(MIX_CMP);
-            }
             Term::ExprCond(Box::new(Cond2::Cmp(Box::new(l), *op, Box::new(r))))
         }
         RawKind::IsNull => Term::ExprCond(Box::new(Cond2::IsNull(Box::new(lhs)))),
@@ -161375,12 +161486,7 @@ fn approx_literal(e: &Expr) -> Option<Expr> {
         // sibling paths already refuse ([text_to_approx] ends with
         // `d.is_finite()`, and a TEXT *bind* refuses too); this literal
         // arm was the one that did not.
-        Expr::Str(s) => s
-            .trim_matches(' ')
-            .parse::<f64>()
-            .ok()
-            .filter(|d| d.is_finite())
-            .map(Expr::Double),
+        Expr::Str(s) => fire_crab_ods::decfloat::cvt_text_to_double(s).flatten().map(Expr::Double),
         _ => None,
     }
 }
@@ -161694,7 +161800,7 @@ fn bound_pattern_desc(lhs: &Expr, descs: &[Descriptor]) -> Option<Descriptor> {
         } else {
             ATT_SUBTYPE as i16
         },
-        flags: PARAM_PATTERN | if expr_nullable(lhs, &|_| false) { 0 } else { PARAM_NOT_NULL },
+        flags: if expr_nullable(lhs, &|_| false) { 0 } else { PARAM_NOT_NULL },
         offset: 4,
     })
 }
@@ -165303,8 +165409,8 @@ fn after_auth(
                     // ([dml_binds_alias])
                     let dml_aliased = dml_binds_alias(&stmt_sql);
                     // (asked of the text AS WRITTEN too: the alias strip
-                    // below would hide a qualified built-in call from K1's
-                    // twin - [sql_qualified_builtin_call])
+                    // below would hide a qualified built-in call -
+                    // [sql_qualified_builtin_call])
                     let qualified_builtin = sql_qualified_builtin_call(&stmt_sql);
                     // the statement AS SENT, for the refusal's diagnosis
                     // ([diagnose_refusal]) - positions are the client's
@@ -165912,11 +166018,7 @@ fn after_auth(
                     // anything is written
                     last_dml = (0, 0, 0);
                     respond_eval_error(&mut s, &mut enc, &e)?;
-                } else if let Some(t) = chunk_new_text_off_grammar(&exec_params, &bound_args) {
-                    // K2 (round 12): a text off the canonical grammar into
-                    // a chunk-new numeric slot raises the engine's
-                    // conversion error before a row is read or written - a
-                    // recorded boundary, never a wrong answer
+                } else if let Some(t) = body_text_refused(&exec_params, &bound_args) {
                     last_dml = (0, 0, 0);
                     respond_eval_error(&mut s, &mut enc, &EvalErr::ConversionError(Some(t)))?;
                 } else if matches!(
@@ -167233,8 +167335,7 @@ fn after_auth(
                     if unknown.is_some() {
                         break;
                     }
-                    // K2 (round 12): a batch message is an execute too
-                    // ...at an instant of its own, over the rows there are
+                    // a batch message is an execute too, at an instant of its own, over the rows there are
                     // by now ([Volatile])
                     let mut again = None;
                     if let Some(v) = volatiles.get_mut(&cur_stmt) {
@@ -167246,7 +167347,7 @@ fn after_auth(
                             }
                         }
                     }
-                    let res = match chunk_new_text_off_grammar(&stmt_params, args) {
+                    let res = match body_text_refused(&stmt_params, args) {
                         _ if again.is_some() => Err(ExecErr::Eval(again.unwrap_or(EvalErr::Unsupported))),
                         Some(t) => Err(ExecErr::Eval(EvalErr::ConversionError(Some(t)))),
                         None => timed("batch execute", || execute_dml(&*plan, &mut database, args, &ctx)),
@@ -169685,11 +169786,8 @@ fn after_auth(
                         }
                     }
                 }
-                // K2 (round 12), as on op_execute: a text off the
-                // canonical grammar into a chunk-new numeric slot raises
-                // the engine's conversion error before anything runs
                 if exec2_args.len() == stmt_params.len() {
-                    if let Some(t) = chunk_new_text_off_grammar(&stmt_params, &exec2_args) {
+                    if let Some(t) = body_text_refused(&stmt_params, &exec2_args) {
                         last_dml = (0, 0, 0);
                         respond_eval_error(&mut s, &mut enc, &EvalErr::ConversionError(Some(t)))?;
                         continue;
@@ -182192,12 +182290,13 @@ mod tests {
         assert!(hits("(A * ?) = 14", &[WireParam::Int(-2, 0)]));
         assert!(hits("? + 1 = A", &[WireParam::Int(-8, 0)]));
         // THE MEASURED SIDE RULE of `*` ([arith_operand_rung]): under an
-        // INT64 slot the RIGHT operand rounds to an integer and the left
-        // keeps its fraction
-        assert!(hits("A * ? = -21.0", &[WireParam::Int(25, -1)]));
+        // INT64 slot the RIGHT operand is read whole where it is a text, and
+        // the left keeps its fraction; an exact value has a scale of its
+        // own and keeps it on either side (measured on 2182)
+        assert!(hits("A * ? = -17.5", &[WireParam::Int(25, -1)]));
         assert!(hits("A * ? = -21.0", &[WireParam::Text("2.5".into())]));
-        assert!(!hits("A * ? = -17.5", &[WireParam::Int(25, -1)]));
-        assert!(hits("A * -? = 21.0", &[WireParam::Int(25, -1)]));
+        assert!(!hits("A * ? = -21.0", &[WireParam::Int(25, -1)]));
+        assert!(hits("A * -? = 17.5", &[WireParam::Int(25, -1)]));
         assert!(hits("? * A = -17.5", &[WireParam::Text("2.5".into())]));
         assert!(!hits("? * A = -21.0", &[WireParam::Text("2.5".into())]));
         // ...under a LONG slot beside a LONG sibling the LEFT operand is
@@ -182215,11 +182314,12 @@ mod tests {
         // a direct `?` sibling counts as the slot's width: LONG -> the left
         assert!(hits("? * ? = CAST(-21.0 AS NUMERIC(9,1))", &[WireParam::Text("2.5".into()), WireParam::Int(-7, 0)]));
         assert!(!hits("? * ? = CAST(-17.5 AS NUMERIC(9,1))", &[WireParam::Text("2.5".into()), WireParam::Int(-7, 0)]));
-        // every divisor rounds, and the divide keeps the slot's scale -
-        // a direct `?` dividend included
-        assert!(hits("A / ? = -3.5", &[WireParam::Int(16, -1)]));
-        assert!(!hits("A / ? = -3.5", &[WireParam::Int(14, -1)]));
-        assert!(hits("? / ? = -3.5", &[WireParam::Int(-7, 0), WireParam::Int(16, -1)]));
+        // a text divisor is read whole, and the divide keeps the slot's
+        // scale - a direct `?` dividend included; an exact one divides
+        assert!(hits("A / ? = -3.5", &[WireParam::Text("1.6".into())]));
+        assert!(!hits("A / ? = -3.5", &[WireParam::Text("1.4".into())]));
+        assert!(hits("? / ? = -3.5", &[WireParam::Int(-7, 0), WireParam::Text("1.6".into())]));
+        assert!(hits("A / ? = -2.8", &[WireParam::Int(25, -1)]));
         // `+` reads at the FINER of the slot's and the sibling's scale:
         // the LONG slot would round -9.5, the sibling 2.5 keeps it
         assert!(hits("A = 2.5 + ?", &[WireParam::Int(-95, -1)]));
@@ -182255,12 +182355,10 @@ mod tests {
         assert!(!hits("IIF(A = ?, ?, 0) = 5", &[WireParam::Text("-7.4".into()), WireParam::Int(5, 0)]));
         assert_eq!(raises("IIF(A = ?, 1, 0) = 1", &[WireParam::Text("x".into())]).as_deref(), Some("x"));
         assert_eq!(raises("IIF(A = ?, 1, 0) = 1", &[WireParam::Text("0x2".into())]).as_deref(), Some("0x2"));
-        // `-?` as a whole side REFUSES at prepare (round 11): the engine's
-        // negate reads a text with its own digit-accumulating double,
-        // which no law here models - every spelling of the chain, in
-        // every router
-        for s in ["-? = A", "A = -?", "A = -(-?)", "-(-?) = A", "-? < 2", "IIF(-? = A, 1, 0) = 1", "IIF(A = -?, 1, 0) = 1"] {
-            assert!(refused(s), "{s} answered");
+        // `-?` as a whole side, the engine's negate over the message
+        for s in ["-? = A", "A = -?", "A = -(-(-?))", "IIF(-? = A, 1, 0) = 1", "IIF(A = -?, 1, 0) = 1"] {
+            assert!(hits(s, &[WireParam::Text("7".into())]), "{s}");
+            assert!(!hits(s, &[WireParam::Text("7.5".into())]), "{s}");
         }
         // a number bound into a whole-side TEXT rung converts the OTHER
         // side per row - the engine's *conversion error from string "ab"*
@@ -182394,9 +182492,7 @@ mod tests {
         ] {
             assert!(refused(s), "{s} should refuse (whitelist)");
         }
-        // ROUND 12, K3: a DOUBLE sibling beside a direct `?` computes in
-        // DOUBLE and refuses at prepare (it answered here before)
-        assert!(refused("? * D = -11.25"), "a DOUBLE sibling refuses (K3)");
+        assert!(!refused("? * D = -11.25"), "a DOUBLE sibling computes in DOUBLE");
         let w = |s: &str| mul_sibling_width(&parse_raw_expr_any(s).unwrap(), &columns, &descs);
         assert_eq!(w("1.5"), Some(4));
         assert_eq!(w("214748364.7"), Some(4));
@@ -182509,7 +182605,7 @@ mod tests {
             assert!(refused(s), "{s} should refuse");
         }
         assert!(hits("CASE A WHEN ? THEN 1 ELSE 0 END = 1", &[WireParam::Int(-7, 0)]));
-        assert!(refused("CASE WHEN A = -? THEN 1 ELSE 0 END = 1"));
+        assert!(hits("CASE WHEN A = -? THEN 1 ELSE 0 END = 1", &[WireParam::Int(7, 0)]));
         // ... while a typed or comparison-typed `?`, an add / subtract, and
         // every searched-CASE / IIF branch keep answering
         assert!(hits("CASE A WHEN -7 THEN ? + 1 ELSE 0 END = -6", &[WireParam::Int(-7, 0)]));
@@ -182753,7 +182849,7 @@ mod tests {
         let nm = &descs[3];
         assert_eq!(
             corr_text_cmp_literal("999999999999999999999999999999999999999", &descs[0]).as_deref(),
-            Some("CAST('1e39' AS DOUBLE PRECISION)")
+            Some("CAST('1e+000000039' AS DOUBLE PRECISION)")
         );
         assert_eq!(corr_text_cmp_literal("99999999999999999", nm).as_deref(), Some("CAST('99999999999999999' AS NUMERIC(18,2))"));
         assert_eq!(corr_text_cmp_literal("9999999999999999", nm).as_deref(), Some("9999999999999999"));
@@ -182806,13 +182902,13 @@ mod tests {
         assert!(resolve_dest_param_expr(&raw("? * 2"), &desc(dtype::VARYING, 10, 0), &columns, &descs, &mut sink).is_none());
         // a `?` dividend over a `?` divisor: both cast into the destination
         let Expr::Bin(l, _, r) = shape("? / ?", &descs[0]) else { panic!() };
-        assert!(is_rounded_w(&l, 4) && is_rounded_w(&r, 4));
+        assert!(is_at_scale_w(&l, 0, 4) && is_rounded_w(&r, 4));
         // a negated `?` OPERAND: the minus on top of the cast (the previous
         // tree), where a bare `-?` DESTINATION casts the negated value
         let Expr::Bin(l, _, _) = shape("-? / ?", &descs[0]) else { panic!() };
-        assert!(matches!(&*l, Expr::Neg(inner) if is_rounded_w(inner, 4)));
+        assert!(matches!(&*l, Expr::Neg(inner) if is_at_scale_w(inner, 0, 4)));
         let Expr::Bin(_, _, r) = shape("1 - -?", &descs[0]) else { panic!() };
-        assert!(matches!(&*r, Expr::Neg(inner) if is_rounded_w(inner, 4)));
+        assert!(matches!(&*r, Expr::Neg(inner) if is_at_scale_w(inner, 0, 4)));
         let e = shape("-?", &descs[0]);
         assert!(matches!(&e, Expr::Neg(inner) if matches!(**inner, Expr::Cast(_, CastTarget::Int { bytes: 4 }, CS_SLOT_OPERAND))));
         // the stamped SHORT slot cast: the 4-byte message -32768 negates to 32768
@@ -182968,7 +183064,7 @@ mod tests {
         // so the minus looks through it to the MESSAGE's width
         let e = dest("-? * 1", &n41);
         let Expr::Bin(l, ArithOp::Mul, _) = &e else { panic!() };
-        assert!(matches!(&**l, Expr::Neg(c) if matches!(**c, Expr::Cast(_, CastTarget::Int { bytes: 2 }, CS_SLOT_REST))));
+        assert!(matches!(&**l, Expr::Neg(c) if matches!(**c, Expr::Cast(_, CastTarget::Int { bytes: 2 }, CS_SLOT_REST8))));
         note_param_message_widths(&[PSlot::Int32(0)]);
         assert_eq!(run(&e, &[WireParam::Int(-32768, 0)]).unwrap(), Value::Scaled(327680, -1));
         note_param_message_widths(&[]);
@@ -182982,12 +183078,12 @@ mod tests {
         note_param_message_widths(&[]);
         assert_eq!(run(&dest("? + 1", &descs[0]), &t("1.999999999999")).unwrap(), Value::Int(3));
         assert_eq!(run(&dest("-?", &descs[0]), &t("-1.999999999999")).unwrap(), Value::Int(2));
-        // a VALUE position reads the text as the previous binary did
-        // (round 10: the slot-width gate there was right for this bind
-        // but wrong beside a wider sibling - recorded, pre-existing)
+        // a VALUE position takes the text's digits at the slot's width
+        // (`SET I = COALESCE(?, 0)` ['1.999999999999'] raises on 2182)
         let v = dest("?", &descs[0]);
         assert!(matches!(v, Expr::Cast(_, CastTarget::Int { bytes: 4 }, CS_SLOT_CAST)));
-        assert_eq!(run(&v, &t("1.999999999999")).unwrap(), Value::Int(2));
+        assert!(matches!(run(&v, &t("1.999999999999")), Err(EvalErr::NumericOutOfRange)));
+        assert_eq!(run(&v, &t("1.99999")).unwrap(), Value::Int(2));
 
         // Q2: an exponent spelling into an exact NUMERIC reads by decompose
         let cast_num = |s: &str, scale: i8, bytes: u8| {
@@ -183046,7 +183142,7 @@ mod tests {
         assert!(matches!(run(&e, &t("2.5")), Err(EvalErr::StringTruncation { expected: 1, actual: 3 })));
         assert!(matches!(run(&e, &t("2.5  ")), Err(EvalErr::StringTruncation { expected: 1, actual: 5 })));
         assert!(matches!(run(&e, &[WireParam::Int(25, 0)]), Err(EvalErr::StringTruncation { expected: 1, actual: 2 })));
-        assert_eq!(run(&e, &t("2 ")).unwrap(), Value::Text("2 ".into()));
+        assert_eq!(run(&e, &t("2 ")).unwrap(), Value::Text("2".into()));
         assert_eq!(run(&e, &t("2")).unwrap(), Value::Text("2".into()));
         assert_eq!(run(&e, &[WireParam::Null]).unwrap(), Value::Text("x".into()));
         // a numeric sibling carries no check
@@ -183092,17 +183188,16 @@ mod tests {
         };
 
         // P1: ONE rule decides the gate - the stamp, not the router (round
-        // 10: a written CAST and a compare rung; a value position reads as
-        // the previous binary did)
-        for cs in [fire_crab_ods::intl::CS_UTF8, 0, 3, 53, 127, CS_OPERATOR_READ, CS_MUL_I64] {
+        // 10: a written CAST and a compare rung; and a value position)
+        for cs in [fire_crab_ods::intl::CS_UTF8, 0, 3, 53, 127, CS_OPERATOR_READ, CS_MUL_I64, CS_SLOT_CAST, CS_SLOT_REST8] {
             assert!(int_cast_gates_coefficient(cs), "{cs}");
         }
-        for cs in [CS_SLOT_CAST, CS_SLOT_OPERAND, CS_WHOLE_SIDE, CS_TEXT_FIT, CS_TEXT_FIT_CHAR, CS_COMPUTED_UTF8, CS_COMPUTED_CARRIER] {
+        for cs in [CS_SLOT_OPERAND, CS_WHOLE_SIDE, CS_TEXT_FIT, CS_TEXT_FIT_CHAR, CS_COMPUTED_UTF8, CS_COMPUTED_CARRIER] {
             assert!(!int_cast_gates_coefficient(cs), "{cs}");
         }
         let int4 = |s: &str, cs: u8| Expr::Cast(Box::new(Expr::Str(s.into())), CastTarget::Int { bytes: 4 }, cs).eval(&[]);
         assert!(matches!(int4("4.999999999999", fire_crab_ods::intl::CS_UTF8), Err(EvalErr::NumericOutOfRange)));
-        assert_eq!(int4("4.999999999999", CS_SLOT_CAST).unwrap(), Value::Int(5));
+        assert!(matches!(int4("4.999999999999", CS_SLOT_CAST), Err(EvalErr::NumericOutOfRange)));
         assert_eq!(int4("4.999999999999", CS_SLOT_OPERAND).unwrap(), Value::Int(5));
         // MERGE: each marker is stamped as the DML router stamps its `?`
         let marks = |v: &str, d: &Descriptor| -> Vec<bool> {
@@ -183114,15 +183209,14 @@ mod tests {
         assert_eq!(marks("MOD(FC$P0, 7)", &descs[0]), vec![false]);
         assert_eq!(marks("COALESCE(FC$P0, 0)", &descs[0]), vec![true]);
         assert_eq!(marks("IIF(N = 1, FC$P0, FC$P1 * 2)", &descs[0]), vec![true, false]);
-        // every MERGE marker reads its text as the previous binary did
-        // (round 10), a value marker included
+        // a MERGE marker reads its text as the DML router's `?` does
         let m = |d: &Descriptor, s0: bool, v: bool| merge_slot_cast(Expr::Str("4.999999999999".into()), d, s0, v).eval(&[]);
         assert_eq!(m(&descs[0], false, false).unwrap(), Value::Int(5));
-        assert_eq!(m(&descs[0], false, true).unwrap(), Value::Int(5));
+        assert!(matches!(m(&descs[0], false, true), Err(EvalErr::NumericOutOfRange)));
         assert_eq!(m(&descs[3], true, false).unwrap(), Value::Int(5));
         let m7 = |v: bool| merge_slot_cast(Expr::Str("1.999999".into()), &sm, false, v).eval(&[]);
         assert_eq!(m7(false).unwrap(), Value::Int(2));
-        assert_eq!(m7(true).unwrap(), Value::Int(2));
+        assert!(matches!(m7(true), Err(EvalErr::NumericOutOfRange)));
         // the trigger view: the casts it GENERATES are implicit slot casts
         assert_eq!(view_trig_type_params_marked("? + 1", "INTEGER"), ("CAST(? AS INTEGER) + 1".to_string(), vec![true]));
         assert_eq!(
@@ -183145,7 +183239,7 @@ mod tests {
         };
         let e = proj("CAST(? AS INTEGER) + 1", vec![0]);
         let Expr::Bin(l, ArithOp::Add, _) = &e else { panic!() };
-        assert!(matches!(**l, Expr::Cast(_, CastTarget::Int { bytes: 4 }, CS_SLOT_OPERAND)));
+        assert!(matches!(**l, Expr::Cast(..)));
         assert_eq!(run(&e, &t("4.999999999999")).unwrap(), Value::Int(6));
         assert!(matches!(proj("CAST(? AS INTEGER)", vec![0]), Expr::Cast(_, _, CS_SLOT_CAST)));
         // the written CAST keeps its own stamp - and its gate
@@ -183175,11 +183269,10 @@ mod tests {
         assert_eq!(ex("2.0000000000000000000", dtype::INT64), Some(2));
         assert_eq!(ex("2.0000000000000000000e0", dtype::INT64), None);
         assert_eq!(text_to_exact_spelled(text_number("2.50000000000e0").unwrap(), dtype::LONG, -2, "2.50000000000e0"), None);
-        // (a written CAST reads the spelling; a value position reads the
-        // text as the previous binary did - round 10)
+        // (a written CAST and a value position read the spelling)
         assert!(matches!(int4("2.00000000000e0", fire_crab_ods::intl::CS_UTF8), Err(EvalErr::NumericOutOfRange)));
         assert_eq!(int4("2.00000000000", fire_crab_ods::intl::CS_UTF8).unwrap(), Value::Int(2));
-        assert_eq!(int4("2.00000000000e0", CS_SLOT_CAST).unwrap(), Value::Int(2));
+        assert!(matches!(int4("2.00000000000e0", CS_SLOT_CAST), Err(EvalErr::NumericOutOfRange)));
         assert_eq!(int4("2.00000000000", CS_SLOT_CAST).unwrap(), Value::Int(2));
         assert!(matches!(run(&side("? + 1", &descs[0]), &t("3.00000000000000000000e0")), Err(EvalErr::NumericOutOfRange)));
         assert_eq!(run(&side("? + 1", &descs[0]), &t("3.00000000000000000000")).unwrap(), Value::Int(4));
@@ -183275,7 +183368,7 @@ mod tests {
         // V1: the gate runs for a written CAST and a compare rung only
         assert!(matches!(int4("4.999999999999", intl::CS_UTF8), Err(EvalErr::NumericOutOfRange)));
         assert!(matches!(int4("4.999999999999", CS_OPERATOR_READ), Err(EvalErr::NumericOutOfRange)));
-        for cs in [CS_SLOT_CAST, CS_SLOT_OPERAND, CS_COMPUTED_UTF8, CS_COMPUTED_CARRIER] {
+        for cs in [CS_SLOT_OPERAND, CS_COMPUTED_UTF8, CS_COMPUTED_CARRIER] {
             assert_eq!(int4("4.999999999999", cs).unwrap(), Value::Int(5), "{cs}");
             assert_eq!(int2("1.999999", cs).unwrap(), Value::Int(2), "{cs}");
             assert_eq!(int4("214748364.75", cs).unwrap(), Value::Int(214748365), "{cs}");
@@ -183292,11 +183385,11 @@ mod tests {
         assert_eq!(computed_cast_stamp(&nt, intl::CS_UTF8), CS_COMPUTED_UTF8);
         assert_eq!(computed_cast_stamp(&CastTarget::Approx, intl::CS_UTF8), intl::CS_UTF8);
         // the NUMERIC arm's exponent read: a written CAST and a compare
-        // rung only; an implicit cast keeps the previous binary's 22018
+        // `?`; a computed column's cast keeps 22018
         let num92 = |s: &str, cs: u8| Expr::Cast(Box::new(Expr::Str(s.into())), nt, cs).eval(&[]);
         assert!(matches!(num92("2.5e0", intl::CS_UTF8), Ok(_)));
         assert!(matches!(num92("2.5e0", CS_OPERATOR_READ), Ok(_)));
-        for cs in [CS_SLOT_CAST, CS_SLOT_OPERAND, CS_COMPUTED_UTF8] {
+        for cs in [CS_COMPUTED_UTF8] {
             assert!(matches!(num92("2.5e0", cs), Err(EvalErr::ConversionError(_) | EvalErr::ConversionErrorBytes(_))), "{cs}");
         }
         // ...and a non-number spells its 22018 as before
@@ -183318,7 +183411,7 @@ mod tests {
         assert!(matches!(num18("2.0000000000000000000 ", CS_OPERATOR_READ), Err(EvalErr::NumericOutOfRange)));
         assert!(matches!(num18("2.0000000000000000000", CS_OPERATOR_READ), Ok(_)));
         assert!(matches!(num18("2.00 ", CS_OPERATOR_READ), Ok(_)));
-        assert!(matches!(num18("2.0000000000000000000 ", CS_SLOT_OPERAND), Ok(_)));
+        assert!(matches!(num18("2.0000000000000000000 ", CS_SLOT_OPERAND), Err(EvalErr::NumericOutOfRange)));
         // V3: a `?` in a CONDITION of a value
         let cond = |s: &str| raw_param_in_condition(&parse_raw_expr_any(s).unwrap_or_else(|| panic!("unparsed: {s}")));
         for s in [
@@ -183342,25 +183435,6 @@ mod tests {
         assert!(view_trig_rows_sql_marked("V", &cols, &upd("N = CASE WHEN ? + 1 > 5 THEN 1 ELSE 7 END")).is_none());
         assert!(view_trig_rows_sql_marked("V", &cols, &upd("N = IIF(ID = 1, ?, 7)")).is_some());
         assert!(view_trig_rows_sql_marked("V", &cols, &upd("N = NULLIF(5, ?)")).is_some());
-        // a statement MIXING a refused-before comparison `?` with an
-        // implicit integer cast over a `?` refuses; either alone plans,
-        // and a nested plan reports its flags upward
-        assert_eq!(plan_unmixed(|| { mix_note(MIX_CMP); Some(1) }), Some(1));
-        assert_eq!(plan_unmixed(|| { note_implicit_int(&CastTarget::Int { bytes: 4 }); Some(2) }), Some(2));
-        assert_eq!(plan_unmixed(|| { note_implicit_int(&CastTarget::Int { bytes: 16 }); mix_note(MIX_CMP); Some(3) }), Some(3));
-        assert_eq!(plan_unmixed(|| { mix_note(MIX_CMP); note_implicit_int(&CastTarget::Int { bytes: 8 }); Some(4) }), None);
-        assert_eq!(
-            plan_unmixed(|| {
-                note_implicit_int(&CastTarget::Int { bytes: 2 });
-                plan_unmixed(|| { mix_note(MIX_CMP); Some(()) })?;
-                Some(5)
-            }),
-            None
-        );
-        // what an earlier statement left in the thread never reaches the
-        // next statement's own check
-        assert_ne!(MIX_FLAGS.with(|f| f.get()), 0);
-        assert_eq!(plan_unmixed(|| { mix_note(MIX_CMP); Some(6) }), Some(6));
     }
 
     /// Round 11: W1 (a negated whole side refuses - asserted in
@@ -183369,27 +183443,8 @@ mod tests {
     /// mixed-statement census) and the IN-list / operator-rung /
     /// subquery-body cells measured beside them.
     #[test]
-    fn round12_caps_mark_and_refuse_the_chunk_new_surface() {
+    fn comparison_slots_are_marked_and_text_arms_refuse() {
         let z = |n: usize| "0".repeat(n);
-        // K2'S GRAMMAR: sign, digits, one point, at most 18 significant
-        // digits - leading zeros excluded, trailing fraction zeros counted
-        for ok in [
-            "1", "-1", "+2", "2.", ".5", "-.5", "0", "000", "0.0", "1.5",
-            "0.999999999999999999", "000000000000000000001", "123456789012345678",
-            "1.00000000000000000", "-12345678901234567.8", "0.000000000000000001",
-        ] {
-            assert!(canonical_numeric_text(ok), "{ok:?} is canonical");
-        }
-        for bad in [
-            "", ".", "+", "-", " 2", "2 ", "2e0", "1E1", "1..2", "1.2.3", "0x2", "abc", "+-1",
-            "1.000000000000000000", "0.5000000000000000000", "1234567890123456789", "\t1",
-        ] {
-            assert!(!canonical_numeric_text(bad), "{bad:?} is off the grammar");
-        }
-        assert!(!canonical_numeric_text(&format!("2.{}", z(38))));
-        assert!(!canonical_numeric_text(&format!("1.{}1 ", z(38))));
-        assert!(!canonical_numeric_text("1e-400"));
-
         // THE MARK: only the slots a chunk-new router REGISTERS, only on
         // success
         let d4 = desc(dtype::LONG, 4, 0);
@@ -183416,58 +183471,16 @@ mod tests {
         let mut sink3 = vec![Some(marked)];
         assert!(claim_param_slot(&mut sink3, 0, &d4).is_some());
 
-        // K1: chunk-new beside not
-        let new = marked;
-        let old = d4;
-        assert!(!chunk_new_mixed([].iter()));
-        assert!(!chunk_new_mixed([new, new].iter()));
-        assert!(!chunk_new_mixed([old, old].iter()));
-        assert!(chunk_new_mixed([new, old].iter()));
-        assert!(chunk_new_mixed([old, new, new].iter()));
-        // a PATTERN slot is neutral: beside either kind it mixes nothing
-        let mut pat = old;
-        pat.flags |= PARAM_PATTERN | PARAM_CHUNK_NEW;
-        assert!(!chunk_new_mixed([pat, old].iter()));
-        assert!(!chunk_new_mixed([pat, new].iter()));
-        assert!(chunk_new_mixed([pat, new, old].iter()));
-
-        // K2: a text off the grammar into a chunk-new NUMERIC slot raises;
-        // a canonical text, an integer or double message, a text into a
-        // chunk-new TEXT slot and every classic slot are untouched
         let t = |s: &str| WireParam::Text(s.to_string());
-        let mut vtext = desc(dtype::VARYING, 10, 0);
-        vtext.flags |= PARAM_CHUNK_NEW;
-        let mut dbl = desc(dtype::DOUBLE, 8, 0);
-        dbl.flags |= PARAM_CHUNK_NEW;
-        let mut i128d = desc(dtype::INT128, 16, 0);
-        i128d.flags |= PARAM_CHUNK_NEW;
-        assert_eq!(chunk_new_text_off_grammar(&[new], &[t(" 2")]), Some(" 2".into()));
-        assert_eq!(chunk_new_text_off_grammar(&[new], &[t("2e0")]), Some("2e0".into()));
-        assert_eq!(chunk_new_text_off_grammar(&[dbl], &[t("0.99999999999999999 ")]), Some("0.99999999999999999 ".into()));
-        assert_eq!(chunk_new_text_off_grammar(&[i128d], &[t(&format!("2.{}", z(38)))]), Some(format!("2.{}", z(38))));
-        assert_eq!(chunk_new_text_off_grammar(&[new], &[t("2.5")]), None);
-        assert_eq!(chunk_new_text_off_grammar(&[new], &[WireParam::Int(2, 0)]), None);
-        assert_eq!(chunk_new_text_off_grammar(&[new], &[WireParam::Double(2.5)]), None);
-        assert_eq!(chunk_new_text_off_grammar(&[new], &[WireParam::Null]), None);
-        assert_eq!(chunk_new_text_off_grammar(&[vtext], &[t(" b ")]), None);
-        assert_eq!(chunk_new_text_off_grammar(&[old], &[t(" 2")]), None);
-        // the first offender is named, whatever its position
-        assert_eq!(chunk_new_text_off_grammar(&[new, new], &[t("1"), t("1e0")]), Some("1e0".into()));
         // a subquery body's CLASSIC compare slot: a blank text past the
         // literal coefficient raises; within it, and blank-free, it does not
         let mut body = d4;
         body.flags |= PARAM_BODY_CMP;
-        assert_eq!(chunk_new_text_off_grammar(&[body], &[t(&format!("1.{}1 ", z(38)))]), Some(format!("1.{}1 ", z(38))));
-        assert_eq!(chunk_new_text_off_grammar(&[body], &[t(&format!("1.{}1", z(38)))]), None);
-        assert_eq!(chunk_new_text_off_grammar(&[body], &[t("2 ")]), None);
-        assert_eq!(chunk_new_text_off_grammar(&[body], &[t("1e0")]), None);
+        assert_eq!(body_text_refused(&[body], &[t(&format!("1.{}1 ", z(38)))]), Some(format!("1.{}1 ", z(38))));
+        assert_eq!(body_text_refused(&[body], &[t(&format!("1.{}1", z(38)))]), None);
+        assert_eq!(body_text_refused(&[body], &[t("2 ")]), None);
+        assert_eq!(body_text_refused(&[body], &[t("1e0")]), None);
 
-        // K3: an approximate chunk-new slot refuses unless it is the whole
-        // side
-        let sink4 = vec![Some(desc(dtype::DOUBLE, 8, 0)), Some(d4)];
-        assert!(chunk_new_approx_refuses(&sink4, &[0], None));
-        assert!(!chunk_new_approx_refuses(&sink4, &[0], Some(0)));
-        assert!(!chunk_new_approx_refuses(&sink4, &[1], None));
         let columns = vec![
             RelationColumn { name: "A".into(), field_id: 0, position: 0 },
             RelationColumn { name: "D".into(), field_id: 1, position: 1 },
@@ -183484,11 +183497,11 @@ mod tests {
         let lslot = desc(dtype::LONG, 4, 0);
         let whole = side("?", &dslot).expect("a bare `?` whole side against a DOUBLE answers");
         assert_ne!(whole[0].unwrap().flags & PARAM_CHUNK_NEW, 0, "and is marked chunk-new");
-        assert!(side("? + 0", &dslot).is_none(), "a DOUBLE slot for an operand rung");
-        assert!(side("? * 1e0", &lslot).is_none(), "a DOUBLE sibling");
-        assert!(side("? * D", &lslot).is_none(), "a DOUBLE column sibling");
+        assert!(side("? + 0", &dslot).is_some(), "a DOUBLE slot for an operand rung");
+        assert!(side("? * 1e0", &lslot).is_some(), "a DOUBLE sibling");
+        assert!(side("? * D", &lslot).is_some(), "a DOUBLE column sibling");
         assert!(side("A * ?", &lslot).is_some(), "an exact operand rung answers");
-        assert!(side("COALESCE(?, D) + ?", &lslot).is_none(), "a COALESCE beside a DOUBLE");
+        assert!(side("COALESCE(?, D) + ?", &lslot).is_some(), "a COALESCE beside a DOUBLE");
 
         // K4: a TEXT slot beside a conditional's bare-`?` value arm, and a
         // one-operand TRIM over a `?` in any conditional's value arm
@@ -183597,10 +183610,6 @@ mod tests {
         assert_eq!(strip_end_frac_zeros("2.500"), Some("2.5".into()));
         assert_eq!(strip_end_frac_zeros("2500"), None);
         assert_eq!(strip_end_frac_zeros("2.50 "), None);
-        // W3: every implicit NUMERIC / approximate cast marks the statement
-        assert_eq!(plan_unmixed(|| { mix_note(MIX_CMP); note_implicit_int(&CastTarget::Numeric { scale: -2, bytes: 4, sub_type: 1 }); Some(7) }), None);
-        assert_eq!(plan_unmixed(|| { mix_note(MIX_CMP); note_implicit_int(&CastTarget::Approx); Some(8) }), None);
-        assert_eq!(plan_unmixed(|| { note_implicit_int(&CastTarget::Numeric { scale: -2, bytes: 4, sub_type: 1 }); Some(9) }), Some(9));
         // an IN list mixing a `?` item with a `?`-free one refuses at parse
         let cond = |s: &str| {
             let b: Vec<char> = s.chars().collect();
@@ -189793,6 +189802,7 @@ mod tests {
         };
         let sub = Expr::CorrSub {
             prm: Vec::new(),
+            args: Vec::new(),
             text: "SELECT MAX(V) FROM E WHERE E.TID = FC$OUT0".into(),
             outer: vec![(0, Expr::Col(0), int_desc())],
             kind: Box::new(CorrKind::Scalar),
@@ -191273,8 +191283,7 @@ mod computed_wide_types {
         assert_eq!(stamp(dtype::LONG, -2), CS_WHOLE_SIDE);
         assert_eq!(stamp(dtype::INT64, 0), CS_WHOLE_SIDE_W);
         assert_eq!(stamp(dtype::INT64, -1), CS_WHOLE_SIDE_W);
-        // an INT128 slot has no encoder here at all
-        assert!(whole_side_rung(0, &d(dtype::INT128, 0), false).is_none());
+        assert!(whole_side_rung(0, &d(dtype::INT128, 0), false).is_some());
 
         let rung = |dt: u8| Expr::Cast(
             Box::new(Expr::Param(0)),

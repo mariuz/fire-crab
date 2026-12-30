@@ -454,8 +454,19 @@ tests that met one:
       INT128 value run a statement per row of the source (`merge_exec`); the others are compiled (`merge_compiled`).
 - [ ] A double literal into a NUMERIC(38) variable is 10.07 for `10.075e0`, the engine's 10.08; as a procedure argument the
   other way round. `P(1e300)` and `P(CAST(7.5 AS DOUBLE PRECISION))` are refused as arguments.
-- [ ] `WHERE D > ? * 2` and `F < ? + 1` over DOUBLE, FLOAT, DECFLOAT and INT128 are refused; a `?` beside a FLOAT column
-  is described DOUBLE, the engine's FLOAT.
+- [ ] Parameters still refused: a subquery with one in HAVING; `MAX(N) + ?` with a GROUP BY and `SELECT DISTINCT ?, ? + 1`
+      in an INSERT .. SELECT; `-?` in a UNION; `SUM(N * ?)`; several long texts under one `*` or `/` of mixed kinds.
+- [ ] Parameters read otherwise (`qa/paramstmt.py`, OPEN): `I IN (?, ? + 1, ?)` ['1.1'] - the engine casts every item to
+      the list's common type; `N38 < 10 / ?` with a text of 30 digits; `N38 = -? * 2` ['1e-400']; `IIF(DF > ?, 1, 0)`
+      over a DECFLOAT with ' 3 ' or '1e400'.
+- [ ] `MERGE .. USING (SELECT 1 X FROM RDB$DATABASE) .. SET I = ?` is refused at prepare. A text that is no number in a
+      literal or an expression of an UPDATE into an INT128 column says "Dynamic SQL Error" and not 22018.
+- [ ] `UPPER(COALESCE(?, S))` is refused. Through a view with a trigger `SET N = COALESCE(?, 0)` [' 2.5 '] stores 2.50
+      into a NUMERIC(9,2), the engine 3.00; `SET SM = ..` ['1.999999999 '] raises, the engine stores 2.
+- [ ] `SET F = ..` of a FLOAT column in a block is not compiled. DOUBLEs below 2.2e-308 are 0 in the engine; a literal
+      `7e-300` in an INSERT .. SELECT is refused.
+- [ ] `UPDATE .. WHERE EXISTS (.. AND U.N < ? + 1)` runs its subquery for each row; without the `?` it is read once as a
+      set, some 20 times faster.
 - [ ] `MERGE .. RETURNING` into a view is refused where a branch deletes or a trigger writes.
 - [ ] The executor does not read `CURRENT_TRANSACTION` (blr_internal_info 2); CURRENT_CONNECTION it does.
 - [ ] `UPDATE T SET ID = ID + 1` that ends in a duplicate key reports the rows of its whole pass and not those before

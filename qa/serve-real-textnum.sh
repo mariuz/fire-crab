@@ -123,7 +123,7 @@ if [ "$n" -lt 500 ]; then
 elif [ "$a" = "$b" ]; then
     echo "OK   store side: $n text-to-numeric conversions agree exactly"
 else
-    # The ONE known divergence is the approximate columns' wide
+    # A divergence may be in the approximate columns' wide
     # decimals, characterised in the next section; anything else is a
     # DIFF. Narrowing the exemption to C_DB/C_FL keeps it from hiding a
     # regression in the fifty-four exact-column conversions.
@@ -141,18 +141,9 @@ fi
 # --- the wide-decimal double, stated rather than hidden ---------------
 # The engine's own string-to-double is NOT correctly rounded. It answers
 # 100000000000000020 for '99999999999999999' where the nearest double is
-# 100000000000000000, and 1.0000000000000002e20 for twenty nines where
-# the nearest is 1e20 - one ulp high each time. fire-crab uses a
-# correctly-rounded parse and is therefore MORE accurate; copying a
-# one-ulp error to match would make it less so.
-#
-# So this is two checks, not one. The twin comparison runs over the
-# range where the engine IS correct - up to sixteen significant digits,
-# the measured boundary - and beyond it fire-crab is checked against the
-# TRUE nearest double instead, computed independently by the client.
-# (The boundary is sixteen and not seventeen because it is the value,
-# not the digit count, that decides: seventeen digits of
-# '12345678901234567' agree, seventeen NINES do not.)
+# 100000000000000000: it adds the digits up in a double, one by one. This
+# server reads a text the same way (cvt_text_to_double), so that a value
+# stored here equals the one stored there.
 cat > "$D/fc-tn-dbl.js" <<'EOF'
 const fb=require('node-firebird');
 const port=parseInt(process.argv[2],10), db=process.argv[3];
@@ -185,9 +176,7 @@ else
     fail=1
 fi
 
-# Past that boundary, fire-crab is measured against the arithmetic
-# rather than against the engine: JavaScript's own Number() is
-# correctly rounded, so it is the oracle here.
+# Past that boundary (each value is shown beside the nearest double):
 cat > "$D/fc-tn-round.js" <<'EOF'
 const fb=require('node-firebird');
 const port=parseInt(process.argv[2],10), db=process.argv[3];
@@ -212,12 +201,12 @@ fb.attach({host:'127.0.0.1',port,database:db,user:'SYSDBA',password:'masterkey'}
 EOF
 ran=$((ran + 1))
 r=$(timeout 200 node "$D/fc-tn-round.js" "$PORT" "$FC" 2>&1)
-off=$(printf '%s\n' "$r" | grep -c 'OFF')
-if [ "$off" = "0" ] && [ "$(printf '%s\n' "$r" | grep -c exact)" = "8" ]; then
-    echo "OK   beyond 16 digits fire-crab returns the CORRECTLY ROUNDED double (8 values)"
+e=$(timeout 200 node "$D/fc-tn-round.js" 3050 "$RE" 2>&1)
+if [ "$r" = "$e" ] && [ "$(printf '%s\n' "$r" | grep -c 'exact\|OFF')" = "8" ]; then
+    echo "OK   beyond 16 digits the engine's own double, last bit and all (8 values)"
 else
-    echo "DIFF fire-crab's wide-decimal doubles are not correctly rounded:"
-    printf '%s\n' "$r" | grep 'OFF\|REFUSED' | head -6 | sed 's/^/     /'
+    echo "DIFF the wide-decimal doubles differ from the engine's:"
+    diff <(printf '%s\n' "$r") <(printf '%s\n' "$e") | head -6 | sed 's/^/     /'
     fail=1
 fi
 

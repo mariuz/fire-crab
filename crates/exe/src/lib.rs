@@ -800,7 +800,7 @@ struct LoopFacts {
     /// nothing in the query but tables, and conditions on their rows
     walks: bool,
     /// the condition, less the subqueries worked out once for the loop
-    again: std::rc::Rc<str>,
+    again: std::sync::Arc<str>,
 }
 
 fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
@@ -872,7 +872,7 @@ struct Reading {
     /// their tables and variables
     values: std::collections::HashMap<usize, (Vec<Value>, Value)>,
     /// [LoopFacts::again]: a table read in it is read anew for each row
-    again: Option<std::rc::Rc<str>>,
+    again: Option<std::sync::Arc<str>>,
     /// where a subquery is worked out anew for each row (a UNION's): what the
     /// request had written when the loop began, or at the last SUSPEND - the
     /// tables it reads are as they were then
@@ -1188,9 +1188,55 @@ pub struct Request {
     /// subquery in an UPDATE's assignments: its errors are whole, and placed,
     /// from here
     pub only_here: bool,
+    /// what a run would work out of the tree anew each time
+    pub kept: TreeFacts,
+}
+
+/// WHAT A REQUEST'S TREE SAYS, worked out by its first run: every node is on
+/// the heap under `body` and is never changed, so its address names it for
+/// as long as the request is there.
+#[derive(Default)]
+pub struct TreeFacts(std::sync::OnceLock<KeptFacts>);
+
+struct KeptFacts {
+    fields: std::sync::Arc<SortFields>,
+    whole: std::sync::Arc<std::collections::HashSet<u8>>,
+    /// each loop's, and the text of what it reads
+    loops: std::sync::Arc<LoopsKept>,
+    /// [Shape::or_in_nodes]
+    or_in: Vec<usize>,
+}
+
+type LoopsKept = std::collections::HashMap<usize, (std::sync::Arc<LoopFacts>, std::sync::Arc<str>)>;
+
+/// The text a store under a loop is judged by ([Exec::open_rses]).
+fn reads_of(rse: &Rse) -> std::sync::Arc<str> {
+    match &rse.stream {
+        // (one group: its one row comes after all it reads)
+        Stream::Aggregate(a) if a.group_by.is_empty() => "".into(),
+        _ => format!("{:?}", rse).into(),
+    }
 }
 
 impl Request {
+    fn kept(&self) -> &KeptFacts {
+        self.kept.0.get_or_init(|| {
+            let mut w = FieldWalker { loops: Some(Default::default()), ..Default::default() };
+            w.stmt(&self.body);
+            KeptFacts {
+                fields: std::sync::Arc::new(SortFields { names: w.exact, slots: w.out.slots }),
+                whole: std::sync::Arc::new(w.whole),
+                loops: std::sync::Arc::new(w.loops.unwrap_or_default()),
+                or_in: shape(self).or_in_nodes,
+            }
+        })
+    }
+
+    fn needs(&self) -> std::rc::Rc<RequestNeeds> {
+        let k = self.kept();
+        std::rc::Rc::new(RequestNeeds { fields: k.fields.clone(), whole: k.whole.clone(), masks: Default::default() })
+    }
+
     /// Nothing else runs it: its errors are whole, and placed, from here.
     pub fn runs_only_here(&self) -> bool {
         self.only_here || self.subs.iter().any(|s| !s.name.starts_with(IN_STORED))
@@ -1768,7 +1814,7 @@ impl<'a> P<'a> {
                         let bytes = self.b.get(self.i..self.i + n).ok_or("literal ends early")?.to_vec();
                         self.i += n;
                         let text = String::from_utf8(bytes).map_err(|_| "literal not utf8")?;
-                        Value::Double(text.trim().parse::<f64>().map_err(|_| format!("a double literal {:?} unconverted", text))?)
+                        Value::Double(fire_crab_ods::decfloat::cvt_text_to_double(&text).flatten().ok_or_else(|| format!("a double literal {:?} unconverted", text))?)
                     }
                     other => return Err(format!("literal dtype {} unconverted", other)),
                 });
@@ -5280,6 +5326,7 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
         only_here: !p.series.is_empty() || p.ahead,
         calls: p.calls,
         may_write: allow_writes,
+        kept: Default::default(),
     })
 }
 
@@ -5807,6 +5854,8 @@ struct FieldWalker {
     /// the names as the BLR spells them - `out` folds them for the sort
     /// map, and a quoted `"a"` beside A is another field
     exact: std::collections::HashMap<u8, std::collections::HashSet<String>>,
+    /// the loops met, where they are asked for ([TreeFacts])
+    loops: Option<LoopsKept>,
 }
 
 /// WHAT ONE REQUEST TREE READS OF EACH STREAM: the fields its
@@ -5819,8 +5868,8 @@ struct FieldWalker {
 #[derive(Default)]
 struct RequestNeeds {
     /// `names` exact, as [FieldWalker::exact]
-    fields: SortFields,
-    whole: std::collections::HashSet<u8>,
+    fields: std::sync::Arc<SortFields>,
+    whole: std::sync::Arc<std::collections::HashSet<u8>>,
     /// (context, relation) -> the field ids a scan decodes; None: all
     #[allow(clippy::type_complexity)]
     masks: std::cell::RefCell<std::collections::HashMap<(u8, String), Option<std::rc::Rc<Vec<bool>>>>>,
@@ -5830,7 +5879,7 @@ fn request_needs(body: &Stmt) -> std::rc::Rc<RequestNeeds> {
     let mut w = FieldWalker::default();
     w.stmt(body);
     let fields = SortFields { names: w.exact, slots: w.out.slots };
-    std::rc::Rc::new(RequestNeeds { fields, whole: w.whole, masks: Default::default() })
+    std::rc::Rc::new(RequestNeeds { fields: fields.into(), whole: w.whole.into(), masks: Default::default() })
 }
 
 /// `FC_EXE_DECODE_ALL=1` decodes every field of every scanned row, as
@@ -6022,6 +6071,9 @@ impl FieldWalker {
             Stmt::Begin(v) => v.iter().for_each(|x| self.stmt(x)),
             Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Positioned(x) | Stmt::Merge(x) => self.stmt(x),
             Stmt::For(_, r, b) => {
+                if let Some(loops) = &mut self.loops {
+                    loops.insert(r as *const Rse as usize, (loop_facts(r, b).into(), reads_of(r)));
+                }
                 self.rse(r);
                 self.stmt(b);
             }
@@ -8272,11 +8324,13 @@ struct Exec<'a> {
     /// the cursors open around the statement running now, each as the
     /// text of its rse (every relation it reads is named in it), and
     /// that text kept per rse
-    open_rses: Vec<std::rc::Rc<str>>,
+    open_rses: Vec<std::sync::Arc<str>>,
     /// ...and how each is read, where that is known ([Reading])
     readings: Vec<Option<Reading>>,
-    loop_facts: std::collections::HashMap<usize, std::rc::Rc<LoopFacts>>,
-    rse_texts: std::collections::HashMap<usize, std::rc::Rc<str>>,
+    loop_facts: std::collections::HashMap<usize, std::sync::Arc<LoopFacts>>,
+    rse_texts: std::collections::HashMap<usize, std::sync::Arc<str>>,
+    /// the two above, of the request's own loops
+    kept: std::sync::Arc<LoopsKept>,
     /// relation -> column -> is it text of OCTETS ([Exec::is_octets])
     octet_fields: std::collections::HashMap<String, std::collections::HashMap<String, bool>>,
     /// the statement about to run is a blr_for's own blr_store
@@ -8817,7 +8871,8 @@ fn bind_and_execute_mode_inner(
         keyed_contexts: std::collections::HashSet::new(),
         halt_at_stall,
         sort_fields: SortFields::default(),
-        needs: request_needs(&request.body),
+        needs: request.needs(),
+        kept: request.kept().loops.clone(),
     };
     // (the generators first: a request that RAISES has advanced them
     // all the same - they are no part of what an error undoes)
@@ -9063,6 +9118,7 @@ pub fn execute_trigger_values(
         only_here: true,
         calls: Vec::new(),
         may_write: true,
+        kept: Default::default(),
     };
     let fired = Fired { relation, trigger, before, action, old, new };
     execute_guarded(file, page_size, &nothing, &[], false, write_tx, marks, Some(fired))
@@ -9189,7 +9245,7 @@ impl<'a> Exec<'a> {
                 let wanted = SUB_MARKS.with(|m| {
                     m.borrow().iter().find(|(f, n, _)| *f == function && n == name).map(|m| m.2.clone()).unwrap_or_default()
                 });
-                (request_needs(&request.body), statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default().into())
+                (request.needs(), statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default().into())
             })
             .clone();
         let cursors = self.cursor_relations.len();
@@ -9727,15 +9783,11 @@ impl<'a> Exec<'a> {
                     return Err("multiple rows in singleton select".into());
                 }
                 // what this cursor reads, for a store under it to be judged by
-                let reads = self
-                    .rse_texts
-                    .entry(rse as *const Rse as usize)
-                    .or_insert_with(|| match &rse.stream {
-                        // (one group: its one row comes after all it reads)
-                        Stream::Aggregate(a) if a.group_by.is_empty() => "".into(),
-                        _ => format!("{:?}", rse).into(),
-                    })
-                    .clone();
+                let at = rse as *const Rse as usize;
+                let reads = match self.kept.get(&at) {
+                    Some((_, reads)) => reads.clone(),
+                    None => self.rse_texts.entry(at).or_insert_with(|| reads_of(rse)).clone(),
+                };
                 let reading = self.reading_of(rse, body, &bindings)?;
                 let open = self.open_rses.len();
                 self.open_rses.push(reads);
@@ -13172,6 +13224,14 @@ impl<'a> Exec<'a> {
         }
     }
 
+    fn facts_of(&mut self, rse: &Rse, body: &Stmt) -> std::sync::Arc<LoopFacts> {
+        let at = rse as *const Rse as usize;
+        match self.kept.get(&at) {
+            Some((facts, _)) => facts.clone(),
+            None => self.loop_facts.entry(at).or_insert_with(|| loop_facts(rse, body).into()).clone(),
+        }
+    }
+
     /// May a loop over a join go through its rows as they are found? The
     /// join's sides are read when it begins either way; the conditions are
     /// then asked between the turns of the body, which may not move them.
@@ -13179,7 +13239,7 @@ impl<'a> Exec<'a> {
         if !matches!(rse.stream, Stream::Join { .. } | Stream::Derived(_)) || rse.first.is_some() || rse.skip.is_some() || self.part.is_some() {
             return false;
         }
-        let facts = self.loop_facts.entry(rse as *const Rse as usize).or_insert_with(|| std::rc::Rc::new(loop_facts(rse, body))).clone();
+        let facts = self.facts_of(rse, body);
         let stores = match body {
             Stmt::Store { sets, .. } => !sets.iter().any(|(e, _)| holds_subquery(e)),
             _ => !facts.outside,
@@ -13189,7 +13249,7 @@ impl<'a> Exec<'a> {
 
     /// How a loop over these rows is read, where this executor knows it.
     fn reading_of(&mut self, rse: &Rse, body: &Stmt, bindings: &[Vec<StreamFrame>]) -> Result<Option<Reading>, String> {
-        let facts = self.loop_facts.entry(rse as *const Rse as usize).or_insert_with(|| std::rc::Rc::new(loop_facts(rse, body))).clone();
+        let facts = self.facts_of(rse, body);
         if facts.outside {
             return Ok(None);
         }
@@ -16890,10 +16950,8 @@ impl<'a> Exec<'a> {
                                 if fire_crab_ods::decfloat::cvt_double_scale_out_of_range(t) {
                                     return Err("a text past the double's decimal scale unconverted".into());
                                 }
-                                t.trim_matches(' ')
-                                    .parse::<f64>()
-                                    .ok()
-                                    .filter(|f| f.is_finite())
+                                fire_crab_ods::decfloat::cvt_text_to_double(t)
+                                    .flatten()
                                     .map(Value::Double)
                                     .ok_or("cast of text to double unconverted")?
                             }
@@ -18347,7 +18405,7 @@ pub fn run_tracking_or_in<T>(req: &Request, f: impl FnOnce() -> T) -> (T, bool) 
     let prev = OR_IN_SEEN.with(|s| s.replace(Some(Default::default())));
     let out = f();
     let seen = OR_IN_SEEN.with(|s| s.replace(prev)).unwrap_or_default();
-    let all = shape(req).or_in_nodes.iter().all(|n| seen.contains(n));
+    let all = req.kept().or_in.iter().all(|n| seen.contains(n));
     (out, all)
 }
 
@@ -19359,6 +19417,12 @@ pub fn computed_field_blr(
     relation: &str,
     field: &str,
 ) -> Option<Vec<u8>> {
+    fire_crab_ods::memo::memo(file, "exe::computed_field_blr", &format!("{relation}\u{1f}{field}"), || {
+        computed_field_blr_read(file, page_size, relation, field)
+    })
+}
+
+fn computed_field_blr_read(file: &fire_crab_ods::Image, page_size: usize, relation: &str, field: &str) -> Option<Vec<u8>> {
     let source = match catalog_lookup(
         file,
         page_size,

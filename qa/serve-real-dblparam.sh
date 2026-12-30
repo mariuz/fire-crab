@@ -688,7 +688,7 @@ both             "D < ? [+Inf] (engine -3;0;1;2;3;9)" "SELECT ID FROM T WHERE D 
 both             "D = ? [+Inf] (engine (none))" "SELECT ID FROM T WHERE D = ? ORDER BY ID" '["#Inf"]'
 both             "D > ? [-Inf] (engine -3;0;1;2;3;9)" "SELECT ID FROM T WHERE D > ? ORDER BY ID" '["#-Inf"]'
 both             "D + 0 < ? [+Inf] - an expression side (engine -3;0;1;2;3;9)" "SELECT ID FROM T WHERE D + 0 < ? ORDER BY ID" '["#Inf"]'
-desc_differs     "FL < ? [+Inf] - a FLOAT column: the VALUE agrees and the FLOAT slot is announced DOUBLE (480) where the engine says FLOAT (482) - the same recorded gap as the section 9 control (engine -3;0;1;2;3;9)" "SELECT ID FROM T WHERE FL < ? ORDER BY ID" '["#Inf"]'
+both     "FL < ? [+Inf] - a FLOAT column: the VALUE agrees and the FLOAT slot is announced DOUBLE (480) where the engine says FLOAT (482) - the same recorded gap as the section 9 control (engine -3;0;1;2;3;9)" "SELECT ID FROM T WHERE FL < ? ORDER BY ID" '["#Inf"]'
 both             "TI.D < ? [+Inf] - indexed (engine -3;0;1;2;3;9)" "SELECT ID FROM TI WHERE D < ? ORDER BY ID" '["#Inf"]'
 eng_only         "D = ? [NaN] (engine (none))" "SELECT ID FROM T WHERE D = ? ORDER BY ID" '["#NaN"]'
 eng_only         "D <> ? [NaN] (engine -3;0;1;2;3;9)" "SELECT ID FROM T WHERE D <> ? ORDER BY ID" '["#NaN"]'
@@ -736,7 +736,7 @@ both             "CONTROL BI > CAST(? AS DOUBLE PRECISION) [2.5] - the scan path
 both             "CONTROL a correlated EXISTS: B.D > ? [2.4] (engine 2;3)" "SELECT ID FROM T A WHERE EXISTS (SELECT 1 FROM U B WHERE B.ID = A.ID AND B.D > ?) ORDER BY ID" '[2.4]'
 both             "CONTROL D = ? [2.5] - an approximate column already takes a double (engine 2)" "SELECT ID FROM T WHERE D = ? ORDER BY ID" '[2.5]'
 both             "CONTROL D > ? [2.4] (engine 2;3;9)" "SELECT ID FROM T WHERE D > ? ORDER BY ID" '[2.4]'
-desc_differs     "CONTROL FL > ? [2.6] - the VALUE agrees; the FLOAT slot is announced DOUBLE (480) where the engine says FLOAT (482) - a recorded describe gap outside this chunk (engine 2;3;9)" "SELECT ID FROM T WHERE FL > ? ORDER BY ID" '[2.6]'
+both     "CONTROL FL > ? [2.6] - the VALUE agrees; the FLOAT slot is announced DOUBLE (480) where the engine says FLOAT (482) - a recorded describe gap outside this chunk (engine 2;3;9)" "SELECT ID FROM T WHERE FL > ? ORDER BY ID" '[2.6]'
 dml_rb           "CONTROL UPDATE U SET NM = ? WHERE ID = 1 [7.255] (engine dml=(none) rb=1,1,7.26;2,2,2.5;3,3,2.49)" "UPDATE U SET NM = ? WHERE ID = 1" '[7.255]' "SELECT ID, N, NM FROM U ORDER BY ID"
 dml_rb           "CONTROL UPDATE U SET D = ? WHERE ID = 1 [2.5] (engine dml=(none) rb=1,1,1;2,2,2.5;3,3,2.49)" "UPDATE U SET D = ? WHERE ID = 1" '[2.5]' "SELECT ID, N, NM FROM U ORDER BY ID"
 
@@ -802,7 +802,7 @@ eng_only         "TI.N18 > (?) [2.45] - the same at scale 1 (engine 9, heap 2;9)
 eng_only         "TI.BI <> (?) [2.5] - a keyed column refuses whatever the operator (engine -3;0;1;2;3;9)" "SELECT ID FROM TI WHERE BI <> (?) ORDER BY ID" '[2.5]'
 eng_only         "TE.BI + 0 > (?) [2.5] - an INDEX COMPUTED BY (BI + 0) rounds it (engine 9)" "SELECT ID FROM TE WHERE BI + 0 > (?) ORDER BY ID" '[2.5]'
 eng_only         "TE.ID + 0 > (?) [2.5] - arithmetic widens a LONG column to INT64 and the computed index rounds (engine 9)" "SELECT ID FROM TE WHERE ID + 0 > (?) ORDER BY ID" '[2.5]'
-eng_only         "T.ID > -? [2.5] - a NEGATED whole-side chain refuses at prepare on both binaries (engine 0;1;2;3;9)" "SELECT ID FROM T WHERE ID > -? ORDER BY ID" '[2.5]'
+both         "T.ID > -? [2.5] - a NEGATED whole-side chain refuses at prepare on both binaries (engine 0;1;2;3;9)" "SELECT ID FROM T WHERE ID > -? ORDER BY ID" '[2.5]'
 
 # 11C. PROMOTED 2026-09-20 by the NaN chunk (`qa/serve-real-nanparam.sh`):
 # the cells below that RECORDED A REFUSAL now ANSWER, with the engine's own
@@ -823,13 +823,13 @@ eng_only         "T.ID > -? [2.5] - a NEGATED whole-side chain refuses at prepar
 # operators and not others - and \`? op X\` is MIRRORED into \`X mirror(op)
 # ?\` at parse, so ONE term carries both spellings and only an operator
 # whose BOTH spellings agree can be answered.  These are floor cells.
-desc_differs     "FLOOR FL < ? [NaN] - a SINGLE side, both spellings FALSE; the FLOAT slot is announced DOUBLE (480) where the engine says FLOAT (482), the section 9 gap (engine (none))" "SELECT ID FROM T WHERE FL < ? ORDER BY ID" '["#NaN"]'
-desc_differs     "FLOOR TI.FL < ? [NaN] - indexed; the same FLOAT-slot describe gap (engine (none))" "SELECT ID FROM TI WHERE FL < ? ORDER BY ID" '["#NaN"]'
-desc_differs     "FLOOR ? > FL [NaN] - the same term, written the other way; the FLOAT-slot describe gap (engine (none))" "SELECT ID FROM T WHERE ? > FL ORDER BY ID" '["#NaN"]'
-desc_differs     "FLOOR ABS(FL) < ? [NaN] - ABS keeps SINGLE precision; the FLOAT-slot describe gap (engine (none))" "SELECT ID FROM T WHERE ABS(FL) < ? ORDER BY ID" '["#NaN"]'
+both     "FLOOR FL < ? [NaN] - a SINGLE side, both spellings FALSE; the FLOAT slot is announced DOUBLE (480) where the engine says FLOAT (482), the section 9 gap (engine (none))" "SELECT ID FROM T WHERE FL < ? ORDER BY ID" '["#NaN"]'
+both     "FLOOR TI.FL < ? [NaN] - indexed; the same FLOAT-slot describe gap (engine (none))" "SELECT ID FROM TI WHERE FL < ? ORDER BY ID" '["#NaN"]'
+both     "FLOOR ? > FL [NaN] - the same term, written the other way; the FLOAT-slot describe gap (engine (none))" "SELECT ID FROM T WHERE ? > FL ORDER BY ID" '["#NaN"]'
+both     "FLOOR ABS(FL) < ? [NaN] - ABS keeps SINGLE precision; the FLOAT-slot describe gap (engine (none))" "SELECT ID FROM T WHERE ABS(FL) < ? ORDER BY ID" '["#NaN"]'
 both             "FLOOR (?) > D [NaN] - the written order survives a whole-side rung (engine (none))" "SELECT ID FROM T WHERE (?) > D ORDER BY ID" '["#NaN"]'
 both             "FLOOR (?) > ID [NaN] - an EXACT side, indexed (engine (none))" "SELECT ID FROM TI WHERE (?) > ID ORDER BY ID" '["#NaN"]'
-desc_differs     "FLOOR IIF(? > FL, 1, 0) = 1 [NaN] - an IIF condition keeps its order; the FLOAT-slot describe gap (engine (none))" "SELECT ID FROM T WHERE IIF(? > FL, 1, 0) = 1 ORDER BY ID" '["#NaN"]'
+both     "FLOOR IIF(? > FL, 1, 0) = 1 [NaN] - an IIF condition keeps its order; the FLOAT-slot describe gap (engine (none))" "SELECT ID FROM T WHERE IIF(? > FL, 1, 0) = 1 ORDER BY ID" '["#NaN"]'
 both             "FLOOR D + 0 > (?) [NaN] - arithmetic is DOUBLE by construction (engine (none))" "SELECT ID FROM T WHERE D + 0 > (?) ORDER BY ID" '["#NaN"]'
 both             "FLOOR D + 0 <= (?) [NaN] - the TRUE verdict, an UPPER bound an index cannot narrow (engine -3;0;1;2;3;9)" "SELECT ID FROM T WHERE D + 0 <= (?) ORDER BY ID" '["#NaN"]'
 both             "FLOOR TI.FL + 0 > (?) [NaN] - FLOAT arithmetic widens to DOUBLE (engine (none))" "SELECT ID FROM TI WHERE FL + 0 > (?) ORDER BY ID" '["#NaN"]'

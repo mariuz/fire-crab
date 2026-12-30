@@ -312,6 +312,89 @@ pub fn cvt_double_scale_out_of_range(s: &str) -> bool {
     (frac - exp).abs() > 308
 }
 
+/// cvt.cpp's CVT_power_of_ten: a table entry in steps of 1e32 times one
+/// below it, so past 1e32 it is not always the nearest double.
+pub fn cvt_power_of_ten(scale: i32) -> f64 {
+    const UPPER: [f64; 10] = [1e000, 1e032, 1e064, 1e096, 1e128, 1e160, 1e192, 1e224, 1e256, 1e288];
+    const LOWER: [f64; 32] = [
+        1e00, 1e01, 1e02, 1e03, 1e04, 1e05, 1e06, 1e07, 1e08, 1e09, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
+        1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31,
+    ];
+    let scale = scale.clamp(0, 319) as usize;
+    UPPER[scale >> 5] * LOWER[scale & 0x1f]
+}
+
+/// A text as a DOUBLE the engine's way (cvt.cpp CVT_get_double): the digits
+/// accumulate in a double, `value * 10 + digit`, and ONE multiplication or
+/// division by [cvt_power_of_ten] sets the scale. That is not the nearest
+/// double - from the 17th digit on, or past 1e22, the last bit differs. The
+/// one copy both executors read. `None`: no number (22018); `Some(None)`:
+/// past the double's range or its decimal scale (22003).
+pub fn cvt_text_to_double(s: &str) -> Option<Option<f64>> {
+    let t = s.trim_matches(' ');
+    let (mantissa, exponent) = match t.find(['e', 'E']) {
+        Some(i) => (&t[..i], Some(&t[i + 1..])),
+        None => (t, None),
+    };
+    let body = mantissa.strip_prefix(['+', '-']).unwrap_or(mantissa);
+    let (mut value, mut scale, mut fraction, mut seen) = (0f64, 0i32, false, false);
+    for c in body.bytes() {
+        match c {
+            b'0'..=b'9' => {
+                seen = true;
+                scale += i32::from(fraction);
+                value = value * 10.0 + f64::from(c - b'0');
+            }
+            b'.' if !fraction => fraction = true,
+            _ => return None,
+        }
+    }
+    if let Some(e) = exponent {
+        let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    if !seen {
+        return None;
+    }
+    if exponent.is_some_and(|e| e.len() == 10 && e.as_bytes()[1] == b'0') {
+        // [double_spelling]'s
+        return Some(t.parse().ok().filter(|v: &f64| v.is_finite()));
+    }
+    if cvt_double_scale_out_of_range(t) {
+        return Some(None);
+    }
+    if let Some(e) = exponent {
+        scale -= e.parse::<i32>().ok()?;
+    }
+    if mantissa.starts_with('-') {
+        value = -value;
+    }
+    if scale > 0 {
+        value /= cvt_power_of_ten(scale);
+    } else if scale < 0 {
+        value *= cvt_power_of_ten(-scale);
+    }
+    Some(value.is_finite().then_some(value))
+}
+
+/// A double's text that [cvt_text_to_double] reads back as the same double; a
+/// value carried through SQL text is spelled by this. The shortest one, and
+/// where that comes to a neighbour, or out of range - the engine's reading
+/// does not reach every double - the same with its exponent in nine digits,
+/// `1.2962185627776395e+000000017`, which is read as the nearest.
+pub fn double_spelling(d: f64) -> String {
+    let short = format!("{d:e}");
+    if !d.is_finite() || cvt_text_to_double(&short) == Some(Some(d)) {
+        return short;
+    }
+    match short.split_once('e').and_then(|(m, e)| Some((m, e.parse::<i32>().ok()?))) {
+        Some((m, e)) => format!("{m}e{}{:09}", if e < 0 { '-' } else { '+' }, e.abs()),
+        None => short,
+    }
+}
+
 /// Decode a decimal64 from its little-endian-loaded 64 bits
 /// (decimal64.c decimal64ToNumber): bit 57 is the signaling flag and
 /// the low 50 bits (5 declets) the payload - `sourhi &= 0x0003ffff`.
@@ -2188,6 +2271,32 @@ mod tests {
             ),
             Dec::Nan { neg: false, signaling: false, payload: 456 }
         );
+    }
+
+    #[test]
+    fn a_text_accumulates_into_its_double() {
+        // sixteen nines are 1 and seventeen are not: the engine's, measured
+        assert_eq!(cvt_text_to_double("0.9999999999999999"), Some(Some(1.0)));
+        assert_ne!(cvt_text_to_double("0.99999999999999999"), Some(Some(1.0)));
+        assert_eq!(cvt_text_to_double(" -8.5e2 "), Some(Some(-850.0)));
+        assert_eq!(cvt_text_to_double("1e-309"), Some(None));
+        assert_eq!(cvt_text_to_double("1.8e308"), Some(None));
+        for bad in ["", ".", "e5", "1e", "1e+-5", "1 2", "0x10", "inf", "nan", "1.2.3", "--1"] {
+            assert_eq!(cvt_text_to_double(bad), None, "{bad}");
+        }
+        // every double comes back from its spelling
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for i in 0..200_000u32 {
+            x = x.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(0x1405_7B7E_F767_814F);
+            let d = f64::from_bits(x ^ (x >> 31));
+            let d = if i % 2 == 0 { d } else { (x >> 40) as f64 / 1e3 * 10f64.powi((x % 80) as i32 - 40) };
+            if d.is_finite() {
+                let s = double_spelling(d);
+                assert_eq!(cvt_text_to_double(&s), Some(Some(d)), "{s}");
+            }
+        }
+        assert_eq!(double_spelling(1.5), "1.5e0");
+        assert_eq!(cvt_text_to_double(&double_spelling(1e-30)), Some(Some(1e-30)));
     }
 
     #[test]

@@ -211,6 +211,33 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-30 — parameters under arithmetic, wherever they stand (`wire`, `exe`, `ods`)
+
+- `WHERE D > ? * 2` OVER A DOUBLE, FLOAT, DECFLOAT OR INT128 COLUMN was refused; so was a `?` under an operator in a
+  subquery's body, in an IN list and in the select list of an INSERT .. SELECT. They are answered, and a `?` beside a
+  FLOAT is described FLOAT.
+- A subquery's `?` stays a parameter where its body reads it under an operator, and is bound for each run
+  (`Expr::CorrSub`'s `args`); a subquery inside it numbers its own (`plan_body`).
+- `SET I = COALESCE(?, 0)` ['4.999999999999'] raises 22003 as on the engine: a value position takes the text's digits
+  at the slot's width, an operand does not.
+- `IIF(N38 > ?, 1, 0)` ['0.9999999999999999'] raised over a NUMERIC(38); the two are aligned in sixteen bytes.
+- A text is read into a DOUBLE the engine's way, its digits first and one power of ten after (`cvt_text_to_double`):
+  the last digit could differ.
+- A SUBQUERY RUN FOR EACH ROW BY THE INTERPRETER WAS PLANNED ANEW FOR EACH OUTER VALUE. Where those are whole numbers
+  they are bound to one compiled request (`corr_rows_bound`).
+- What a request's tree says of its loops and fields is worked out by its first run and kept with it (`TreeFacts`); it
+  was printed and searched at every execution, a fifth of a short statement's time.
+- `COALESCE(?, S)`, `IIF`, `NULLIF` AND `CASE` OF TEXTS IN A SELECT took a text longer than `S`; it is 22001 now. The
+  column was described 32,765 bytes wide, and has its own width; a UTF8 column beside a NONE one counts characters.
+- `UPDATE T SET I = ?` ['2.00000000000'] failed where the engine stores 2, and a text that does not fit says so (22003,
+  22001 past the engine's buffer, 22018) and not "Dynamic SQL Error"; only when a row is updated.
+- Zeros at the end of a text's fraction never count, however many ('2.' and 40 zeros); blanks after them do.
+- An UPDATE of a view with a trigger reads `COALESCE(?, 0e0)` at the width of the conditional.
+- A DOUBLE carried through a statement's text keeps its last bit (`double_spelling`); 309 of them are copied from table
+  to table in the gate.
+- Gate `paramstmt`: 17,222 answers and descriptions, 157 refused. Some 330 cells of `cmpparam`, `dblparam` and
+  `nanparam` recorded as different are the engine's now.
+
 ## v0.5.92 — 2026-12-30
 
 A text or double bound under arithmetic is read as the operator reads it, not at

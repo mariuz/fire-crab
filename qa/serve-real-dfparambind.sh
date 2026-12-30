@@ -380,7 +380,7 @@ refuses_fc() { local f; f=$(node_run "$PORT" "$FC" "$2" "$3"); if [ "$f" = "ERR"
 # answers what the engine answers, the 17-significant-digit double expansion
 # against the DECFLOAT(34) cohort included
 both "D34 = CAST(? AS DOUBLE)"  "SELECT ID FROM PB WHERE D34 = CAST(? AS DOUBLE PRECISION) ORDER BY ID" "[1.1]"
-refuses_fc "D16 = ? + 0"              "SELECT ID FROM PB WHERE D16 = ? + 0 ORDER BY ID" "[1.1]"
+both "D16 = ? + 0"              "SELECT ID FROM PB WHERE D16 = ? + 0 ORDER BY ID" "[1.1]"
 echo "-- boundary (recorded): a ? INSIDE an expression stored into a DECFLOAT column refuses --"
 # the engine types the slot from the EXPRESSION'S context and converts the
 # bound value THERE, before the decimal arithmetic (INSERT ... VALUES (? * 3)

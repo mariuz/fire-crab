@@ -852,17 +852,17 @@ both "(? + 1) = ID"                                  "SELECT ID FROM T WHERE (? 
 both "? * 2 = ID"                                    "SELECT ID FROM T WHERE ? * 2 = ID" '[1]'
 both "? - 1 = ID"                                    "SELECT ID FROM T WHERE ? - 1 = ID" '[2]'
 both "ID = ? - 1"                                    "SELECT ID FROM T WHERE ID = ? - 1" '[3]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = ID - unary minus"                         "SELECT ID FROM T WHERE -? = ID" '[-3]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): ID = -?"                                       "SELECT ID FROM T WHERE ID = -?" '[-2]'
+both "-? = ID - unary minus"                         "SELECT ID FROM T WHERE -? = ID" '[-3]'
+both "ID = -?"                                       "SELECT ID FROM T WHERE ID = -?" '[-2]'
 # a WHOLE-SIDE `-?` keeps the client's value whole (a negated text is a
 # DOUBLE) - the first cut rounded '-2.4' into the LONG slot and took row 2
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = ID ['-2.4'] -> none (the whole side is not converted)" "SELECT ID FROM T WHERE -? = ID" '["-2.4"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): ID = -? ['-2.5'] -> none"                      "SELECT ID FROM T WHERE ID = -?" '["-2.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? < 2 ['-1.5'] -> every row"                  "SELECT ID FROM T WHERE -? < 2" '["-1.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = NM ['-7.25'] -> 1"                        "SELECT ID FROM T WHERE -? = NM" '["-7.25"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = NM ['-7.245'] -> none"                    "SELECT ID FROM T WHERE -? = NM" '["-7.245"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): ID = -(-?) ['2.4'] -> none"                    "SELECT ID FROM T WHERE ID = -(-?)" '["2.4"]'
-eng_raises_fc_refuses "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = ID ['1 2'] - the negate's DOUBLE grammar raises on both (prepared on both)" "SELECT ID FROM T WHERE -? = ID" '["1 2"]'
+both "-? = ID ['-2.4'] -> none (the whole side is not converted)" "SELECT ID FROM T WHERE -? = ID" '["-2.4"]'
+both "ID = -? ['-2.5'] -> none"                      "SELECT ID FROM T WHERE ID = -?" '["-2.5"]'
+both "-? < 2 ['-1.5'] -> every row"                  "SELECT ID FROM T WHERE -? < 2" '["-1.5"]'
+both "-? = NM ['-7.25'] -> 1"                        "SELECT ID FROM T WHERE -? = NM" '["-7.25"]'
+both "-? = NM ['-7.245'] -> none"                    "SELECT ID FROM T WHERE -? = NM" '["-7.245"]'
+both "ID = -(-?) ['2.4'] -> none"                    "SELECT ID FROM T WHERE ID = -(-?)" '["2.4"]'
+both_err "-? = ID ['1 2'] - the negate's DOUBLE grammar raises on both (prepared on both)" "SELECT ID FROM T WHERE -? = ID" '["1 2"]'
 # ...while UNDER an operator the operator's rung converts (measured)
 both "-? + 1 = ID ['-1.4'] -> 2 (rounded by the + rung)" "SELECT ID FROM T WHERE -? + 1 = ID" '["-1.4"]'
 both "ID = -? * 1 ['-2.4'] -> 2"                     "SELECT ID FROM T WHERE ID = -? * 1" '["-2.4"]'
@@ -873,14 +873,14 @@ both "? + ? = ID - two ? on one side"                "SELECT ID FROM T WHERE ? +
 both "ID * ? = 2 AND N + ? = 5 - two terms"          "SELECT ID FROM T WHERE ID * ? = 2 AND N + ? = 5" '[1,1]'
 both "(ID * ?) + (N * ?) = 8"                        "SELECT ID FROM T WHERE (ID * ?) + (N * ?) = 8" '[2,1]'
 both "ID * ? = 2 OR N * ? = 8"                       "SELECT ID FROM T WHERE ID * ? = 2 OR N * ? = 8" '[2,2]'
-eng_only "R12 cap: K1: ID * ? = 2 AND S = ? - beside a bare ?"        "SELECT ID FROM T WHERE ID * ? = 2 AND S = ?" '[1,"cd"]'
+both "R12 K1: ID * ? = 2 AND S = ? - beside a bare ?"        "SELECT ID FROM T WHERE ID * ? = 2 AND S = ?" '[1,"cd"]'
 both "ID * ? = 3.0 AND ID * ? = 2 - two different slots" "SELECT ID FROM T WHERE ID * ? = 3.0 AND ID * ? = 2" '["2.5",2]'
 both "ID * ? <> 2"                                   "SELECT ID FROM T WHERE ID * ? <> 2" '[2]'
 both "NOT (ID * ? = 2)"                              "SELECT ID FROM T WHERE NOT (ID * ? = 2)" '[1]'
 both "ID * ? = 2 OR ID = 3"                          "SELECT ID FROM T WHERE ID * ? = 2 OR ID = 3" '[2]'
 both "ID * ? = NN - NOT NULL column"                 "SELECT ID FROM T WHERE ID * ? = NN" '[5]'
 both "ID * ? = NM - LONG scale -2 subtype 1"         "SELECT ID FROM T WHERE ID * ? = NM" '["7.25"]'
-eng_only "R12 cap: K3: ID * ? = D - DOUBLE column"                    "SELECT ID FROM T WHERE ID * ? = D" '["1.5"]'
+both "R12 K3: ID * ? = D - DOUBLE column"                    "SELECT ID FROM T WHERE ID * ? = D" '["1.5"]'
 both "ID * ? = BI - INT64 column"                    "SELECT ID FROM T WHERE ID * ? = BI" '[9]'
 both "N + ? = BI"                                    "SELECT ID FROM T WHERE N + ? = BI" '[4]'
 both "BI * ? = 18"                                   "SELECT ID FROM T WHERE BI * ? = 18" '[2]'
@@ -890,12 +890,12 @@ both "? * NM = 14.5"                                 "SELECT ID FROM T WHERE ? *
 both "ID * ? = 2.50 - scale -2 from the spelling"    "SELECT ID FROM T WHERE ID * ? = 2.50" '["2.5"]'
 both "ID * ? = 12345678901 - INT64 literal"          "SELECT ID FROM T WHERE ID * ? = 12345678901" '[12345678901]'
 both "ID * ? = 100000000000"                         "SELECT ID FROM T WHERE ID * ? = 100000000000" '[50000000000]'
-eng_only "R12 cap: K3: ID * ? = 1.5e0 - DOUBLE literal"               "SELECT ID FROM T WHERE ID * ? = 1.5e0" '["1.5"]'
+both "R12 K3: ID * ? = 1.5e0 - DOUBLE literal"               "SELECT ID FROM T WHERE ID * ? = 1.5e0" '["1.5"]'
 both "ID * ? = -2"                                   "SELECT ID FROM T WHERE ID * ? = -2" '[-1]'
 both "ID * ? = CAST(2 AS SMALLINT) - SHORT slot"     "SELECT ID FROM T WHERE ID * ? = CAST(2 AS SMALLINT)" '[2]'
-boundary_err "R12 boundary: conversion error by design (K2): ID * ? = 1.123456789012345678 - scale -18"     "SELECT ID FROM T WHERE ID * ? = 1.123456789012345678" '["1.123456789012345678"]'
+both "R12 ID * ? = 1.123456789012345678 - scale -18"     "SELECT ID FROM T WHERE ID * ? = 1.123456789012345678" '["1.123456789012345678"]'
 both "6.0 = ID * ? - the ? side on the right"        "SELECT ID FROM T WHERE 6.0 = ID * ?" '["2.5"]'
-eng_only "R12 cap: K3: D * ? = 3"                                     "SELECT ID FROM T WHERE D * ? = 3" '["1.2"]'
+both "R12 K3: D * ? = 3"                                     "SELECT ID FROM T WHERE D * ? = 3" '["1.2"]'
 both "S || ? = 'abx' - TEXT len 3 NONE NOT NULL"     "SELECT ID FROM T WHERE S || ? = 'abx'" '["x"]'
 both "S || ? = 'abx' bound 'xy' - no row"            "SELECT ID FROM T WHERE S || ? = 'abx'" '["xy"]'
 both "? || 'b' = S - VARYING 10 Nullable"            "SELECT ID FROM T WHERE ? || 'b' = S" '["a"]'
@@ -906,7 +906,7 @@ both "COUNT(*) over WHERE ID * ? > 1"                "SELECT COUNT(*) AS C FROM 
 # a CAST-typed ? on the left and a bare ? on the right: the bare one is
 # typed from the CAST side (measured: refused on c34c1c8 - not a both-
 # sides shape, since the CAST side carries a type of its own)
-eng_only "R12 cap: K1: CAST(? AS INTEGER) = ?  - a typed ? beside a bare one" "SELECT ID FROM T WHERE CAST(? AS INTEGER) = ?" '[2,2]'
+both "R12 K1: CAST(? AS INTEGER) = ?  - a typed ? beside a bare one" "SELECT ID FROM T WHERE CAST(? AS INTEGER) = ?" '[2,2]'
 
 echo "-- 2. HAVING sides --"
 both "SUM(ID) > ? + 1 - INT64 Nullable"              "SELECT N FROM T GROUP BY N HAVING SUM(ID) > ? + 1" '[2]'
@@ -915,9 +915,9 @@ both "SUM(ID) > (? + 1)"                             "SELECT N FROM T GROUP BY N
 both "SUM(ID) > (? * 2) + 1"                         "SELECT N FROM T GROUP BY N HAVING SUM(ID) > (? * 2) + 1" '[1]'
 both "SUM(ID) * ? > 3 - LONG NOT NULL"               "SELECT N FROM T GROUP BY N HAVING SUM(ID) * ? > 3" '[2]'
 both "SUM(ID) - ? = 0"                               "SELECT N FROM T GROUP BY N HAVING SUM(ID) - ? = 0" '[5]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? < SUM(ID)"                                  "SELECT N FROM T GROUP BY N HAVING -? < SUM(ID)" '[0]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? < SUM(ID) ['-4.5'] -> 4 (the whole side, not converted)" "SELECT N FROM T GROUP BY N HAVING -? < SUM(ID)" '["-4.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = SUM(ID) ['-4.5'] -> none"                 "SELECT N FROM T GROUP BY N HAVING -? = SUM(ID)" '["-4.5"]'
+both "-? < SUM(ID)"                                  "SELECT N FROM T GROUP BY N HAVING -? < SUM(ID)" '[0]'
+both "-? < SUM(ID) ['-4.5'] -> 4 (the whole side, not converted)" "SELECT N FROM T GROUP BY N HAVING -? < SUM(ID)" '["-4.5"]'
+both "-? = SUM(ID) ['-4.5'] -> none"                 "SELECT N FROM T GROUP BY N HAVING -? = SUM(ID)" '["-4.5"]'
 both "MAX(NM) = ? * MAX(ID) ['7.25'] -> none (LONG slot, LONG sibling: the LEFT rounds)" "SELECT N FROM T GROUP BY N HAVING MAX(NM) = ? * MAX(ID)" '["7.25"]'
 both "COUNT(*) * ? = MAX(NM) ['1.25'] -> none (an INT64 sibling: the RIGHT rounds)" "SELECT N FROM T GROUP BY N HAVING COUNT(*) * ? = MAX(NM)" '["1.25"]'
 both "COUNT(*) > ? + 1 - INT64 NOT NULL"             "SELECT N FROM T GROUP BY N HAVING COUNT(*) > ? + 1" '[0]'
@@ -933,12 +933,12 @@ both "SUM(ID) > ? + ?"                               "SELECT N FROM T GROUP BY N
 both "MAX(NN) > ? + 1 - Nullable over a NOT NULL column" "SELECT N FROM T GROUP BY N HAVING MAX(NN) > ? + 1" '[5]'
 both "SUM(ID) * ? > MAX(NM) - the aggregate's NUMERIC" "SELECT N FROM T GROUP BY N HAVING SUM(ID) * ? > MAX(NM)" '[3]'
 both "? * 2 > SUM(ID) + 1"                           "SELECT N FROM T GROUP BY N HAVING ? * 2 > SUM(ID) + 1" '[3]'
-eng_only "R12 cap: K3: MAX(D) * ? > 10"                               "SELECT N FROM T GROUP BY N HAVING MAX(D) * ? > 10" '[3]'
-eng_only "R12 cap: K1: SUM(ID) > ? + 1 AND COUNT(*) > ? - two slots, two nullabilities"  "SELECT N FROM T GROUP BY N HAVING SUM(ID) > ? + 1 AND COUNT(*) > ?" '[0,1]'
+both "R12 K3: MAX(D) * ? > 10"                               "SELECT N FROM T GROUP BY N HAVING MAX(D) * ? > 10" '[3]'
+both "R12 K1: SUM(ID) > ? + 1 AND COUNT(*) > ? - two slots, two nullabilities"  "SELECT N FROM T GROUP BY N HAVING SUM(ID) > ? + 1 AND COUNT(*) > ?" '[0,1]'
 both "SUM(ID) BETWEEN ? + 1 AND 10"                  "SELECT N FROM T GROUP BY N HAVING SUM(ID) BETWEEN ? + 1 AND 10" '[3]'
-eng_only "SUM(ID) > COALESCE(?, 0) + ? - a sibling-typed and a comparison-typed slot (round 10: refuses - a comparison '?' the previous binary refused MIXED with an implicit integer cast over a '?' (plan_unmixed); the previous binary refuses it too)" \
+both "SUM(ID) > COALESCE(?, 0) + ? - a sibling-typed and a comparison-typed slot (round 10: refuses - a comparison '?' the previous binary refused MIXED with an implicit integer cast over a '?' (plan_unmixed); the previous binary refuses it too)" \
      "SELECT N FROM T GROUP BY N HAVING SUM(ID) > COALESCE(?, 0) + ?" '[null,4]'
-eng_only "R12 cap: K1: NUMBERING: HAVING's slot before ORDER BY's"     "SELECT N, SUM(ID) AS SM FROM T GROUP BY N HAVING SUM(ID) > ? + 1 ORDER BY SUM(ID * CAST(? AS INTEGER))" '[0,-1]'
+both "R12 K1: NUMBERING: HAVING's slot before ORDER BY's"     "SELECT N, SUM(ID) AS SM FROM T GROUP BY N HAVING SUM(ID) > ? + 1 ORDER BY SUM(ID * CAST(? AS INTEGER))" '[0,-1]'
 both "WHERE ID * ? > 1 GROUP BY N"                   "SELECT N, COUNT(*) AS C FROM T WHERE ID * ? > 1 GROUP BY N" '[2]'
 both "HAVING N + ? > 4 - a group key with a ?"       "SELECT N FROM T GROUP BY N HAVING N + ? > 4" '[1]'
 both "HAVING N * ? = 8"                              "SELECT N FROM T GROUP BY N HAVING N * ? = 8" '[2]'
@@ -972,7 +972,7 @@ both "IIF(ID = ? + 1, 1, 0)"                         "SELECT IIF(ID = ? + 1, 1, 
 both "IIF(NN > ? + 1, 1, 0)"                         "SELECT IIF(NN > ? + 1, 1, 0) AS X FROM T" '[5]'
 both "IIF(NM * ? = 2, 1, 0) - LONG scale 0 from the literal" "SELECT IIF(NM * ? = 2, 1, 0) AS X FROM T" '[2]'
 both "IIF(ID * ? = NM, 1, 0)"                        "SELECT IIF(ID * ? = NM, 1, 0) AS X FROM T" '["7.25"]'
-eng_only "R12 cap: K1: NUMBERING: a select-list condition's slot before the WHERE's"  "SELECT IIF(ID = ?, 7, 0) AS X FROM T WHERE N = ?" '[2,4]'
+both "R12 K1: NUMBERING: a select-list condition's slot before the WHERE's"  "SELECT IIF(ID = ?, 7, 0) AS X FROM T WHERE N = ?" '[2,4]'
 both "NUMBERING: the select list's before the ORDER BY's" \
      "SELECT IIF(ID = ?, 1, 0) AS X FROM T ORDER BY IIF(N = ?, 0, 1), ID" '[2,4]'
 both "WHERE IIF(ID = ?, 1, 0) = 1"                   "SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = 1" '[2]'
@@ -989,9 +989,9 @@ both "SELECT IIF(ID = ?, 1, 0) ['2.4'] -> 0;0;0"     "SELECT IIF(ID = ?, 1, 0) A
 both "SELECT CASE ID WHEN ? THEN 1 ELSE 0 END ['2.4'] -> 0;0;0 (the describe agreed on 2026-09-26)" "SELECT CASE ID WHEN ? THEN 1 ELSE 0 END AS X FROM T" '["2.4"]'
 both "ORDER BY IIF(ID = ?, 0, 1) ['2.4'] -> 1;2;3"   "SELECT ID FROM T ORDER BY IIF(ID = ?, 0, 1), ID" '["2.4"]'
 both "SUM(IIF(ID = ?, 1, 0)) ['2.4'] -> 0"           "SELECT SUM(IIF(ID = ?, 1, 0)) AS X FROM T" '["2.4"]'
-eng_only "IIF(ID = ?, ?, 0) = 7 ['1.4', '6.5'] -> none (round 10: refuses - a comparison '?' the previous binary refused MIXED with an implicit integer cast over a '?' (plan_unmixed); the previous binary refuses it too)" "SELECT ID FROM T WHERE IIF(ID = ?, ?, 0) = 7" '["1.4","6.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): IIF(-? = ID, 1, 0) ['-2.5'] -> 0;0;0"          "SELECT IIF(-? = ID, 1, 0) AS X FROM T" '["-2.5"]'
-boundary_err "R12 boundary: conversion error by design (K2): IIF(ID = ?, 1, 0) = 1 ['1 2'] -> none (the compare grammar reads 12, no raise)" "SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = 1" '["1 2"]'
+desc_differs "IIF(ID = ?, ?, 0) = 7 ['1.4', '6.5'] -> none (round 10: refuses - a comparison '?' the previous binary refused MIXED with an implicit integer cast over a '?' (plan_unmixed); the previous binary refuses it too)" "SELECT ID FROM T WHERE IIF(ID = ?, ?, 0) = 7" '["1.4","6.5"]'
+both "IIF(-? = ID, 1, 0) ['-2.5'] -> 0;0;0"          "SELECT IIF(-? = ID, 1, 0) AS X FROM T" '["-2.5"]'
+both "R12 IIF(ID = ?, 1, 0) = 1 ['1 2'] -> none (the compare grammar reads 12, no raise)" "SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = 1" '["1 2"]'
 both_err "IIF(ID = ?, 1, 0) = 1 ['0x2'] - conversion error from string on both (prepared on both)" "SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = 1" '["0x2"]'
 both_err "IIF(S = ?, 1, 0) = 1 [2] - an integer against the TEXT slot converts the column and raises on both (prepared on both)" "SELECT ID FROM T WHERE IIF(S = ?, 1, 0) = 1" '[2]'
 both "IIF(? = '2', 1, 0) [2] -> 1;1;1 (the literal converts)" "SELECT IIF(? = '2', 1, 0) AS X FROM T" '[2]'
@@ -1009,12 +1009,12 @@ both "ORDER BY IIF(ID = CAST(? AS INTEGER), 0, 1)"   "SELECT ID FROM T ORDER BY 
 # the branch's implicit cast would read a text the previous binary's way
 # - `IIF(ID = ?, ?, N)` ['2', '4.999999999999'] answered 3;5;4 where the
 # engine raises - in a statement the previous binary never planned)
-eng_only "IIF(ID = ?, ?, 0) - a condition slot and a branch slot (round 10: refuses - a comparison '?' the previous binary refused MIXED with an implicit integer cast over a '?' (plan_unmixed); the previous binary refuses it too)" \
+desc_differs "IIF(ID = ?, ?, 0) - a condition slot and a branch slot (round 10: refuses - a comparison '?' the previous binary refused MIXED with an implicit integer cast over a '?' (plan_unmixed); the previous binary refuses it too)" \
      "SELECT IIF(ID = ?, ?, 0) AS X FROM T" '[2,77]'
-eng_only "IIF(NN = ?, ?, 0) - the same (round 10: refuses - a comparison '?' the previous binary refused MIXED with an implicit integer cast over a '?' (plan_unmixed); the previous binary refuses it too)"  "SELECT IIF(NN = ?, ?, 0) AS X FROM T" '[6,77]'
+desc_differs "IIF(NN = ?, ?, 0) - the same (round 10: refuses - a comparison '?' the previous binary refused MIXED with an implicit integer cast over a '?' (plan_unmixed); the previous binary refuses it too)"  "SELECT IIF(NN = ?, ?, 0) AS X FROM T" '[6,77]'
 # PRE-EXISTING (identical on c34c1c8): a text-branch IIF's OUTPUT width
 # is announced 32765 where the engine says the sibling column's 10
-eng_only "R12 cap: K1: IIF(ID = ?, S, ?) - the text output width"        "SELECT IIF(ID = ?, S, ?) AS X FROM T" '[2,"zz"]'
+both "R12 K1: IIF(ID = ?, S, ?) - the text output width"        "SELECT IIF(ID = ?, S, ?) AS X FROM T" '[2,"zz"]'
 # Until 2026-09-26 (identical on c34c1c8, and with no parameter at all) the
 # engine announced a simple CASE's output Nullable and this server NOT NULL
 both "CASE ID WHEN ? THEN 1 ELSE 0 END - the simple CASE's output nullability (Nullable on both since 2026-09-26)" \
@@ -1027,7 +1027,7 @@ both "UPDATE SET S = IIF(S = ?, 'hit', S)"           "UPDATE T SET S = IIF(S = ?
 both "UPDATE WHERE IIF(ID = ?, 1, 0) = 1"            "UPDATE T SET N = 97 WHERE IIF(ID = ?, 1, 0) = 1 RETURNING N" '[3]'
 both "UPDATE SET N = IIF(ID = ?, 99, N) ['2.4'] - no row changes" "UPDATE T SET N = IIF(ID = ?, 99, N) WHERE ID = 2 RETURNING N" '["2.4"]'
 both "UPDATE WHERE NM = ? * ID ['7.25'] - no row (the LEFT rounds)" "UPDATE T SET N = 94 WHERE NM = ? * ID RETURNING N" '["7.25"]'
-dml_rb_eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): DELETE WHERE -? = ID ['-2.4'] - no row (rolled back: a binary that takes row 2 cannot pollute the cells after it)" "DELETE FROM T WHERE -? = ID RETURNING ID" '["-2.4"]'
+dml_rb "DELETE WHERE -? = ID ['-2.4'] - no row (rolled back: a binary that takes row 2 cannot pollute the cells after it)" "DELETE FROM T WHERE -? = ID RETURNING ID" '["-2.4"]'
 both "UPDATE WHERE ID * ? = 2"                       "UPDATE T SET N = 96 WHERE ID * ? = 2 RETURNING N" '[2]'
 both "UPDATE SET N = IIF(ID * ? = 3, 95, N)"         "UPDATE T SET N = IIF(ID * ? = 3, 95, N) WHERE ID = 3 RETURNING N" '[1]'
 both "a NULL bound into the condition - the ELSE branch" "UPDATE T SET N = IIF(N = ?, 55, N) WHERE ID = 2 RETURNING N" '[null]'
@@ -1093,9 +1093,9 @@ both "ID / ? = CAST(0.5 AS NUMERIC(9,1)) ['1.4'] -> none" "SELECT ID FROM T WHER
 both_refuse "ID / ? = 2.5 ['0.4'] - the divisor rounds to 0: divide by zero at execute on both" \
      "SELECT ID FROM T WHERE ID / ? = 2.5" '["0.4"]'
 both "? / ID = 0.5 ['0.5'] -> 1 (a dividend keeps the fraction)" "SELECT ID FROM T WHERE ? / ID = 0.5" '["0.5"]'
-eng_only "R12 cap: K3: ID * ? = D ['1.5'] -> 1 (a DOUBLE slot keeps it)" "SELECT ID FROM T WHERE ID * ? = D" '["1.5"]'
-eng_only "R12 cap: K3: ID * ? = 1E0 ['0.5'] -> 2"                     "SELECT ID FROM T WHERE ID * ? = 1E0" '["0.5"]'
-eng_only "R12 cap: K3: D * ? = 3 ['1.2'] -> 2 (a LONG slot beside a DOUBLE column)" "SELECT ID FROM T WHERE D * ? = 3" '["1.2"]'
+both "R12 K3: ID * ? = D ['1.5'] -> 1 (a DOUBLE slot keeps it)" "SELECT ID FROM T WHERE ID * ? = D" '["1.5"]'
+both "R12 K3: ID * ? = 1E0 ['0.5'] -> 2"                     "SELECT ID FROM T WHERE ID * ? = 1E0" '["0.5"]'
+both "R12 K3: D * ? = 3 ['1.2'] -> 2 (a LONG slot beside a DOUBLE column)" "SELECT ID FROM T WHERE D * ? = 3" '["1.2"]'
 both "NM + ? = 8.25 ['5.75'] -> 3 (+ keeps the scale)" "SELECT ID FROM T WHERE NM + ? = 8.25" '["5.75"]'
 both "ID + ? = 2.5 ['1.5'] -> 1"                     "SELECT ID FROM T WHERE ID + ? = 2.5" '["1.5"]'
 both "ID - ? = 0.5 ['0.5'] -> 1"                     "SELECT ID FROM T WHERE ID - ? = 0.5" '["0.5"]'
@@ -1232,29 +1232,29 @@ dml_rb "DELETE WHERE IIF(ID > ?, 1, 0) = 1 ['1.5'] -> rows 2 and 3 go, read-back
 both "the fixture rows survived the rolled-back DML on both servers" "SELECT ID, N FROM T ORDER BY ID"
 
 echo "-- 4d. -? AS A WHOLE SIDE keeps the client's value (a negated text is a DOUBLE) --"
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = 2 ['-2.4'] -> none (rounded: every row)" "SELECT ID FROM T WHERE -? = 2" '["-2.4"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = 2.5 ['-2.45'] -> none (INT64 -1 slot; rounded: every row)" "SELECT ID FROM T WHERE -? = 2.5" '["-2.45"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = BI ['-8.4'] -> none" "SELECT ID FROM T WHERE -? = BI" '["-8.4"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = NN ['-5.5'] -> none (a NOT NULL slot; rounded to 6: 2)" "SELECT ID FROM T WHERE -? = NN" '["-5.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = CAST(2 AS SMALLINT) ['-2.4'] -> none (a SHORT slot; rounded: every row)" "SELECT ID FROM T WHERE -? = CAST(2 AS SMALLINT)" '["-2.4"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): ID = -(?) ['-2.4'] -> none" "SELECT ID FROM T WHERE ID = -(?)" '["-2.4"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): ID > -? ['-1.5'] -> 2;3 (rounded to 2: 3)" "SELECT ID FROM T WHERE ID > -?" '["-1.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? < ID ['-1.5'] -> 2;3" "SELECT ID FROM T WHERE -? < ID" '["-1.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = 12345678901 ['-12345678901.4'] -> none (an INT64 literal slot; rounded: every row)" "SELECT ID FROM T WHERE -? = 12345678901" '["-12345678901.4"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): WHERE IIF(-? = ID, 1, 0) = 1 ['-2.4'] -> none" "SELECT ID FROM T WHERE IIF(-? = ID, 1, 0) = 1" '["-2.4"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): WHERE IIF(ID > -?, 1, 0) = 1 ['-1.5'] -> 2;3 (rounded: 3)" "SELECT ID FROM T WHERE IIF(ID > -?, 1, 0) = 1" '["-1.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): select list CASE WHEN -? > ID ['-2.5'] -> 1;1;0" "SELECT CASE WHEN -? > ID THEN 1 ELSE 0 END AS X FROM T" '["-2.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): select list CASE WHEN -? >= ID ['-2.5'] -> 1;1;0 (rounded to 3: 1;1;1)" "SELECT CASE WHEN -? >= ID THEN 1 ELSE 0 END AS X FROM T" '["-2.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): HAVING SUM(ID) > -? ['-4.5'] -> 4 (the aggregate on the left)" "SELECT N FROM T GROUP BY N HAVING SUM(ID) > -?" '["-4.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): HAVING -? = SUM(ID) ['-5'] -> 4 (an integer text)" "SELECT N FROM T GROUP BY N HAVING -? = SUM(ID)" '["-5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): HAVING -? = MAX(NM) ['-7.245'] -> none (rounded to 7.25: 3)" "SELECT N FROM T GROUP BY N HAVING -? = MAX(NM)" '["-7.245"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): HAVING -? <= SUM(ID) ['-4.5'] -> 4 (rounded to 5: none)" "SELECT N FROM T GROUP BY N HAVING -? <= SUM(ID)" '["-4.5"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): HAVING -? >= SUM(ID) ['-4.5'] -> 3 (rounded to 5: 3;4)" "SELECT N FROM T GROUP BY N HAVING -? >= SUM(ID)" '["-4.5"]'
-eng_raises_fc_refuses "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = ID ['abc'] - conversion error on both (prepared on both)" "SELECT ID FROM T WHERE -? = ID" '["abc"]'
-dml_rb_eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): UPDATE WHERE ID = -? ['-2.5'] -> no row (rounded to 3: row 3)" "UPDATE T SET N = 99 WHERE ID = -? RETURNING N" '["-2.5"]'
-dml_rb_eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): UPDATE SET N = IIF(-? = ID, 95, N) WHERE ID = 2 ['-2.4'] -> 4 (rounded: 95)" "UPDATE T SET N = IIF(-? = ID, 95, N) WHERE ID = 2 RETURNING N" '["-2.4"]'
-dml_rb_eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): DELETE WHERE -? = ID ['-2.4'] -> no row, read-back 1,2,3 (rounded: row 2 gone)" "DELETE FROM T WHERE -? = ID RETURNING ID" '["-2.4"]'
-dml_rb_eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): DELETE WHERE -? = ID [-2] -> row 2 goes, read-back 1 and 3, then ROLLED BACK" "DELETE FROM T WHERE -? = ID RETURNING ID" '[-2]'
+both "-? = 2 ['-2.4'] -> none (rounded: every row)" "SELECT ID FROM T WHERE -? = 2" '["-2.4"]'
+both "-? = 2.5 ['-2.45'] -> none (INT64 -1 slot; rounded: every row)" "SELECT ID FROM T WHERE -? = 2.5" '["-2.45"]'
+both "-? = BI ['-8.4'] -> none" "SELECT ID FROM T WHERE -? = BI" '["-8.4"]'
+both "-? = NN ['-5.5'] -> none (a NOT NULL slot; rounded to 6: 2)" "SELECT ID FROM T WHERE -? = NN" '["-5.5"]'
+both "-? = CAST(2 AS SMALLINT) ['-2.4'] -> none (a SHORT slot; rounded: every row)" "SELECT ID FROM T WHERE -? = CAST(2 AS SMALLINT)" '["-2.4"]'
+both "ID = -(?) ['-2.4'] -> none" "SELECT ID FROM T WHERE ID = -(?)" '["-2.4"]'
+both "ID > -? ['-1.5'] -> 2;3 (rounded to 2: 3)" "SELECT ID FROM T WHERE ID > -?" '["-1.5"]'
+both "-? < ID ['-1.5'] -> 2;3" "SELECT ID FROM T WHERE -? < ID" '["-1.5"]'
+both "-? = 12345678901 ['-12345678901.4'] -> none (an INT64 literal slot; rounded: every row)" "SELECT ID FROM T WHERE -? = 12345678901" '["-12345678901.4"]'
+both "WHERE IIF(-? = ID, 1, 0) = 1 ['-2.4'] -> none" "SELECT ID FROM T WHERE IIF(-? = ID, 1, 0) = 1" '["-2.4"]'
+both "WHERE IIF(ID > -?, 1, 0) = 1 ['-1.5'] -> 2;3 (rounded: 3)" "SELECT ID FROM T WHERE IIF(ID > -?, 1, 0) = 1" '["-1.5"]'
+both "select list CASE WHEN -? > ID ['-2.5'] -> 1;1;0" "SELECT CASE WHEN -? > ID THEN 1 ELSE 0 END AS X FROM T" '["-2.5"]'
+both "select list CASE WHEN -? >= ID ['-2.5'] -> 1;1;0 (rounded to 3: 1;1;1)" "SELECT CASE WHEN -? >= ID THEN 1 ELSE 0 END AS X FROM T" '["-2.5"]'
+both "HAVING SUM(ID) > -? ['-4.5'] -> 4 (the aggregate on the left)" "SELECT N FROM T GROUP BY N HAVING SUM(ID) > -?" '["-4.5"]'
+both "HAVING -? = SUM(ID) ['-5'] -> 4 (an integer text)" "SELECT N FROM T GROUP BY N HAVING -? = SUM(ID)" '["-5"]'
+both "HAVING -? = MAX(NM) ['-7.245'] -> none (rounded to 7.25: 3)" "SELECT N FROM T GROUP BY N HAVING -? = MAX(NM)" '["-7.245"]'
+both "HAVING -? <= SUM(ID) ['-4.5'] -> 4 (rounded to 5: none)" "SELECT N FROM T GROUP BY N HAVING -? <= SUM(ID)" '["-4.5"]'
+both "HAVING -? >= SUM(ID) ['-4.5'] -> 3 (rounded to 5: 3;4)" "SELECT N FROM T GROUP BY N HAVING -? >= SUM(ID)" '["-4.5"]'
+both_err "-? = ID ['abc'] - conversion error on both (prepared on both)" "SELECT ID FROM T WHERE -? = ID" '["abc"]'
+dml_rb "UPDATE WHERE ID = -? ['-2.5'] -> no row (rounded to 3: row 3)" "UPDATE T SET N = 99 WHERE ID = -? RETURNING N" '["-2.5"]'
+dml_rb "UPDATE SET N = IIF(-? = ID, 95, N) WHERE ID = 2 ['-2.4'] -> 4 (rounded: 95)" "UPDATE T SET N = IIF(-? = ID, 95, N) WHERE ID = 2 RETURNING N" '["-2.4"]'
+dml_rb "DELETE WHERE -? = ID ['-2.4'] -> no row, read-back 1,2,3 (rounded: row 2 gone)" "DELETE FROM T WHERE -? = ID RETURNING ID" '["-2.4"]'
+dml_rb "DELETE WHERE -? = ID [-2] -> row 2 goes, read-back 1 and 3, then ROLLED BACK" "DELETE FROM T WHERE -? = ID RETURNING ID" '[-2]'
 both "the fixture rows survived the rolled-back DML on both servers" "SELECT ID, N FROM T ORDER BY ID"
 
 echo "-- 4e. THE SIBLING WIDTH OF A SCALED DECIMAL LITERAL under a LONG slot (the side rule's second input) --"
@@ -1360,20 +1360,20 @@ echo "-- 4g. A WHOLE-SIDE TEXT BIND INTO A DOUBLE SLOT takes the compare grammar
 # whole side and raised *conversion error* on the first four. The
 # CLASSIC bare \`D = ?\` does NOT share the rung: it still raises on '1 2',
 # '- 2.5' and '0X2' on both binaries (pre-existing, recorded as eng_only).
-boundary_err "R12 boundary: conversion error by design (K2): IIF(D = ?, 1, 0) = 1 ['1 2'] -> none (the second cut raised)" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["1 2"]'
-boundary_err "R12 boundary: conversion error by design (K2): IIF(D = ?, 1, 0) = 1 ['- 2.5'] -> none" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["- 2.5"]'
-boundary_err "R12 boundary: conversion error by design (K2): IIF(D = ?, 1, 0) = 1 ['0X2'] -> none" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["0X2"]'
-boundary_err "R12 boundary: conversion error by design (K2): IIF(D = ?, 1, 0) = 1 ['1e400'] -> none (the second cut raised numeric overflow)" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["1e400"]'
-boundary_err "R12 boundary: conversion error by design (K2): IIF(D = ?, 1, 0) = 0 ['1 2'] -> 1;2;3" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 0" '["1 2"]'
+both "R12 IIF(D = ?, 1, 0) = 1 ['1 2'] -> none (the second cut raised)" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["1 2"]'
+both "R12 IIF(D = ?, 1, 0) = 1 ['- 2.5'] -> none" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["- 2.5"]'
+both "R12 IIF(D = ?, 1, 0) = 1 ['0X2'] -> none" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["0X2"]'
+both "R12 IIF(D = ?, 1, 0) = 1 ['1e400'] -> none (the second cut raised numeric overflow)" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["1e400"]'
+both "R12 IIF(D = ?, 1, 0) = 0 ['1 2'] -> 1;2;3" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 0" '["1 2"]'
 both "IIF(D = ?, 1, 0) = 1 ['2.5'] -> 2 (control)" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["2.5"]'
-boundary_err "R12 boundary: conversion error by design (K2): IIF(? = D, 1, 0) = 1 ['0X2'] -> none (the ? on the left)" "SELECT ID FROM T WHERE IIF(? = D, 1, 0) = 1" '["0X2"]'
-boundary_err "R12 boundary: conversion error by design (K2): select list IIF(D = ?, 1, 0) ['0X2'] -> 0;0;0" "SELECT IIF(D = ?, 1, 0) AS X FROM T" '["0X2"]'
-boundary_err "R12 boundary: conversion error by design (K2): ORDER BY IIF(D = ?, 0, 1) ['1 2'] -> 1;2;3" "SELECT ID FROM T ORDER BY IIF(D = ?, 0, 1), ID" '["1 2"]'
-boundary_err "R12 boundary: conversion error by design (K2): HAVING IIF(MAX(D) = ?, 1, 0) = 1 ['1 2'] -> none" "SELECT N FROM T GROUP BY N HAVING IIF(MAX(D) = ?, 1, 0) = 1" '["1 2"]'
+both "R12 IIF(? = D, 1, 0) = 1 ['0X2'] -> none (the ? on the left)" "SELECT ID FROM T WHERE IIF(? = D, 1, 0) = 1" '["0X2"]'
+both "R12 select list IIF(D = ?, 1, 0) ['0X2'] -> 0;0;0" "SELECT IIF(D = ?, 1, 0) AS X FROM T" '["0X2"]'
+both "R12 ORDER BY IIF(D = ?, 0, 1) ['1 2'] -> 1;2;3" "SELECT ID FROM T ORDER BY IIF(D = ?, 0, 1), ID" '["1 2"]'
+both "R12 HAVING IIF(MAX(D) = ?, 1, 0) = 1 ['1 2'] -> none" "SELECT N FROM T GROUP BY N HAVING IIF(MAX(D) = ?, 1, 0) = 1" '["1 2"]'
 both_err "IIF(D = ?, 1, 0) = 1 ['0x2'] - conversion error on both" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["0x2"]'
 both_err "IIF(D = ?, 1, 0) = 1 ['2.5x'] - conversion error on both" "SELECT ID FROM T WHERE IIF(D = ?, 1, 0) = 1" '["2.5x"]'
 # a REAL whole side: the value agrees, FLOAT is announced DOUBLE (pre-existing)
-boundary_err "R12 boundary: conversion error by design (K2): IIF(CAST(D AS FLOAT) = ?, 1, 0) = 1 ['1 2'] -> none (482 FLOAT announced 480 DOUBLE)" "SELECT ID FROM T WHERE IIF(CAST(D AS FLOAT) = ?, 1, 0) = 1" '["1 2"]'
+both "R12 IIF(CAST(D AS FLOAT) = ?, 1, 0) = 1 ['1 2'] -> none (482 FLOAT announced 480 DOUBLE)" "SELECT ID FROM T WHERE IIF(CAST(D AS FLOAT) = ?, 1, 0) = 1" '["1 2"]'
 # the classic bare twins
 both "CLASSIC D = ? ['2.5'] -> 2" "SELECT ID FROM T WHERE D = ?" '["2.5"]'
 both "CLASSIC D = ? ['1e400'] -> none on both" "SELECT ID FROM T WHERE D = ?" '["1e400"]'
@@ -1389,15 +1389,15 @@ echo "-- 4h. -? OF THE 32-BIT MINIMUM negates in the MESSAGE width and overflows
 # second cut negated in i64 and answered no row. The same value in an
 # INT64 slot (-? = BI) still arrives as a LONG message and overflows the
 # same way; -2147483649 is an INT64 message and negates fine.
-eng_raises_fc_refuses "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = ID [-2147483648] - Integer overflow on both (a LONG message)" "SELECT ID FROM T WHERE -? = ID" '[-2147483648]'
-eng_raises_fc_refuses "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): ID = -? [-2147483648] - Integer overflow on both" "SELECT ID FROM T WHERE ID = -?" '[-2147483648]'
-eng_raises_fc_refuses "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = BI [-2147483648] - an INT64 slot, still a LONG message: overflow on both" "SELECT ID FROM T WHERE -? = BI" '[-2147483648]'
-eng_raises_fc_refuses "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): IIF(-? = ID, 1, 0) = 1 [-2147483648] - overflow on both" "SELECT ID FROM T WHERE IIF(-? = ID, 1, 0) = 1" '[-2147483648]'
+both_err "-? = ID [-2147483648] - Integer overflow on both (a LONG message)" "SELECT ID FROM T WHERE -? = ID" '[-2147483648]'
+both_err "ID = -? [-2147483648] - Integer overflow on both" "SELECT ID FROM T WHERE ID = -?" '[-2147483648]'
+both_err "-? = BI [-2147483648] - an INT64 slot, still a LONG message: overflow on both" "SELECT ID FROM T WHERE -? = BI" '[-2147483648]'
+both_err "IIF(-? = ID, 1, 0) = 1 [-2147483648] - overflow on both" "SELECT ID FROM T WHERE IIF(-? = ID, 1, 0) = 1" '[-2147483648]'
 both_err "CLASSIC ID = -CAST(? AS INTEGER) [-2147483648] - overflow on both (the previous binary answered no row)" "SELECT ID FROM T WHERE ID = -CAST(? AS INTEGER)" '[-2147483648]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = ID [-2147483647] -> none (control: one above the minimum)" "SELECT ID FROM T WHERE -? = ID" '[-2147483647]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = BI [-2147483649] -> none (an INT64 message negates)" "SELECT ID FROM T WHERE -? = BI" '[-2147483649]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = ID [2147483648] -> none (an INT64 message)" "SELECT ID FROM T WHERE -? = ID" '[2147483648]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): -? = ID ['-2147483648'] -> none (a TEXT bind takes the DOUBLE grammar, no overflow)" "SELECT ID FROM T WHERE -? = ID" '["-2147483648"]'
+both "-? = ID [-2147483647] -> none (control: one above the minimum)" "SELECT ID FROM T WHERE -? = ID" '[-2147483647]'
+both "-? = BI [-2147483649] -> none (an INT64 message negates)" "SELECT ID FROM T WHERE -? = BI" '[-2147483649]'
+both "-? = ID [2147483648] -> none (an INT64 message)" "SELECT ID FROM T WHERE -? = ID" '[2147483648]'
+both "-? = ID ['-2147483648'] -> none (a TEXT bind takes the DOUBLE grammar, no overflow)" "SELECT ID FROM T WHERE -? = ID" '["-2147483648"]'
 both "CLASSIC ID = -CAST(? AS INTEGER) [-2147483647] -> none (control)" "SELECT ID FROM T WHERE ID = -CAST(? AS INTEGER)" '[-2147483647]'
 both "CLASSIC ID = -CAST(? AS BIGINT) [-2147483648] -> none (an 8-byte cast negates)" "SELECT ID FROM T WHERE ID = -CAST(? AS BIGINT)" '[-2147483648]'
 
@@ -1413,7 +1413,7 @@ both_refuse "select list CASE ID WHEN -? THEN .. ['-2'] - refused" "SELECT CASE 
 both "CASE ID WHEN ? THEN 1 ELSE 0 END = 1 ['2'] -> 2 (control: the bare WHEN value)" "SELECT ID FROM T WHERE CASE ID WHEN ? THEN 1 ELSE 0 END = 1" '["2"]'
 both "CASE ID WHEN ? THEN .. ['2.4'] -> none (a whole-side value, kept)" "SELECT ID FROM T WHERE CASE ID WHEN ? THEN 1 ELSE 0 END = 1" '["2.4"]'
 both "CASE ID WHEN CAST(? AS INTEGER) THEN .. ['2'] -> 2 (control)" "SELECT ID FROM T WHERE CASE ID WHEN CAST(? AS INTEGER) THEN 1 ELSE 0 END = 1" '["2"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): CASE WHEN ID = -? THEN .. ['-2'] -> 2 (a searched CASE condition types -?)" "SELECT ID FROM T WHERE CASE WHEN ID = -? THEN 1 ELSE 0 END = 1" '["-2"]'
+both "CASE WHEN ID = -? THEN .. ['-2'] -> 2 (a searched CASE condition types -?)" "SELECT ID FROM T WHERE CASE WHEN ID = -? THEN 1 ELSE 0 END = 1" '["-2"]'
 
 echo "-- 4j. A -? OR ARITHMETIC ? INSIDE A SUBQUERY BODY is refused at PREPARE, never described-then-failed --"
 # The subquery text is re-planned per row with its \`?\` markers spelled
@@ -1421,10 +1421,10 @@ echo "-- 4j. A -? OR ARITHMETIC ? INSIDE A SUBQUERY BODY is refused at PREPARE, 
 # operator; the second cut described these and failed at execute with
 # *Dynamic SQL Error*. They are refused at prepare again (the previous
 # binary's boundary); a whole-side bare \`?\` inside the body answers.
-eng_only "EXISTS (.. AND -? = b.ID) ['-2'] - engine 2, refused at prepare" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND -? = b.ID)" '["-2"]'
-eng_only "ID = (SELECT b.ID .. WHERE b.NM = ? * b.ID) ['2.5'] - engine none, refused" "SELECT ID FROM T WHERE ID = (SELECT b.ID FROM T b WHERE b.NM = ? * b.ID)" '["2.5"]'
-eng_only "ID IN (SELECT b.ID .. WHERE ? * b.ID = CAST(9.0 ..)) ['2.5'] - engine 3, refused" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE ? * b.ID = CAST(9.0 AS NUMERIC(9,1)))" '["2.5"]'
-eng_only "ID IN (SELECT b.ID .. WHERE -? = b.ID) ['-2.4'] - engine none, refused" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE -? = b.ID)" '["-2.4"]'
+both "EXISTS (.. AND -? = b.ID) ['-2'] - engine 2, refused at prepare" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND -? = b.ID)" '["-2"]'
+both "ID = (SELECT b.ID .. WHERE b.NM = ? * b.ID) ['2.5'] - engine none, refused" "SELECT ID FROM T WHERE ID = (SELECT b.ID FROM T b WHERE b.NM = ? * b.ID)" '["2.5"]'
+both "ID IN (SELECT b.ID .. WHERE ? * b.ID = CAST(9.0 ..)) ['2.5'] - engine 3, refused" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE ? * b.ID = CAST(9.0 AS NUMERIC(9,1)))" '["2.5"]'
+both "ID IN (SELECT b.ID .. WHERE -? = b.ID) ['-2.4'] - engine none, refused" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE -? = b.ID)" '["-2.4"]'
 both "EXISTS (.. AND IIF(b.ID = ?, 1, 0) = 1) ['2'] -> 2 (control: a whole-side ? in the body)" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.ID = ?, 1, 0) = 1)" '["2"]'
 both "EXISTS (.. AND IIF(b.ID = ?, 1, 0) = 1) ['2.4'] -> none (kept whole)" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.ID = ?, 1, 0) = 1)" '["2.4"]'
 both "ID = (SELECT b.ID .. WHERE IIF(b.ID = ?, 1, 0) = 1) ['2'] -> 2" "SELECT ID FROM T WHERE ID = (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["2"]'
@@ -1463,18 +1463,18 @@ dml_rb "X2 DELETE FROM T WHERE IIF(DT = ?, 1, 0) = 1 ['2024-01-10 12:30:00'] -> 
 dml_rb "X2 UPDATE T SET N = 99 WHERE IIF(DT < ?, 1, 0) = 1 ['2024-01-10 12:30:00'] -> row 1" "UPDATE T SET N = 99 WHERE IIF(DT < ?, 1, 0) = 1" '["2024-01-10 12:30:00"]'
 # X3: a whole-side text inside a subquery body reads by the compare
 # grammar (it used to prepare, then fail at execute)
-boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.ID .. IIF(b.ID = ?, 1, 0) = 1) ['0X2'] -> none (hex garbage: orders-high)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["0X2"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.ID .. IIF(b.ID < ?, 1, 0) = 1) ['0X2'] -> 1;2;3" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID < ?, 1, 0) = 1)" '["0X2"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.ID .. IIF(b.ID = ?, 1, 0) = 1) ['1e400'] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["1e400"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.ID .. IIF(b.ID < ?, 1, 0) = 1) ['2.0000000000000000001'] -> 1;2 (19 decimals kept)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID < ?, 1, 0) = 1)" '["2.0000000000000000001"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.ID .. IIF(b.D = ?, 1, 0) = 1) ['1 2'] -> none (12)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["1 2"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 ID IN (SELECT b.ID .. IIF(b.D = ?, 1, 0) = 1) ['2 .5'] -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["2 .5"]'
+both "R12 X3 ID IN (SELECT b.ID .. IIF(b.ID = ?, 1, 0) = 1) ['0X2'] -> none (hex garbage: orders-high)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["0X2"]'
+both "R12 X3 ID IN (SELECT b.ID .. IIF(b.ID < ?, 1, 0) = 1) ['0X2'] -> 1;2;3" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID < ?, 1, 0) = 1)" '["0X2"]'
+both "R12 X3 ID IN (SELECT b.ID .. IIF(b.ID = ?, 1, 0) = 1) ['1e400'] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["1e400"]'
+both "R12 X3 ID IN (SELECT b.ID .. IIF(b.ID < ?, 1, 0) = 1) ['2.0000000000000000001'] -> 1;2 (19 decimals kept)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID < ?, 1, 0) = 1)" '["2.0000000000000000001"]'
+both "R12 X3 ID IN (SELECT b.ID .. IIF(b.D = ?, 1, 0) = 1) ['1 2'] -> none (12)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["1 2"]'
+both "R12 X3 ID IN (SELECT b.ID .. IIF(b.D = ?, 1, 0) = 1) ['2 .5'] -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["2 .5"]'
 # (this cell bound '0X2' until 2026-12-13: capital-X hex reads UNINITIALISED
 # MEMORY in the engine - serve-real-textcolcmp.sh law 6 - and in one loaded
 # sweep the engine answered [2;3] for it. '1 2' is 12 by the same grammar
 # and is stable.)
 both "X3 ID IN (SELECT b.ID .. b.ID IN (?, 3)) ['1 2'] -> 3 (an IN-list element reads the same way)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE b.ID IN (?, 3))" '["1 2"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 EXISTS (.. IIF(b.D = ?, 1, 0) = 1) ['1 2'] -> none" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.D = ?, 1, 0) = 1)" '["1 2"]'
+both "R12 X3 EXISTS (.. IIF(b.D = ?, 1, 0) = 1) ['1 2'] -> none" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.D = ?, 1, 0) = 1)" '["1 2"]'
 both_err "X3 ID IN (SELECT b.ID .. IIF(b.ID = ?, 1, 0) = 1) ['abc'] (conversion error from string on both)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["abc"]'
 both_err "X3 ID IN (SELECT b.ID .. IIF(b.ID = ?, 1, 0) = 1) ['0x2'] (a lowercase hex raises on both)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["0x2"]'
 both_err "X3 ID IN (SELECT b.ID .. IIF(b.ID = ?, 1, 0) = 1) ['2 -- x'] (a comment inside the text raises on both)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["2 -- x"]'
@@ -1634,11 +1634,11 @@ both "4l(g) (agrees since 2026-09-27) NN > 0 AND (ID) * ? = CAST(2.8 ..) ['1.4']
 eng_only "4l(g) boundary: IIF((ID) * ? = CAST(2.8 ..), 1, 0) = 1 ['1.4'] (engine 2)" "SELECT ID FROM T WHERE IIF((ID) * ? = CAST(2.8 AS NUMERIC(9,1)), 1, 0) = 1" '["1.4"]'
 # an APPROXIMATE sibling is never sized: the node is DOUBLE and no
 # operand rounds (the approximate rung, unchanged by the whitelist)
-eng_only "R12 cap: K3: 4l approx: ? * 1.5e0 = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> none (a DOUBLE compare, 1.4 * 1.5 is not 2.1 exactly)" "SELECT ID FROM T WHERE ? * 1.5e0 = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
-eng_only "R12 cap: K3: 4l approx: 1.5e0 * ? = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> none" "SELECT ID FROM T WHERE 1.5e0 * ? = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
-eng_only "R12 cap: K3: 4l approx: ? * CAST(1.5 AS DOUBLE PRECISION) = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> none" "SELECT ID FROM T WHERE ? * CAST(1.5 AS DOUBLE PRECISION) = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
-eng_only "R12 cap: K3: 4l approx: ? * PI() > CAST(4.0 AS NUMERIC(9,1)) ['1.4'] -> 1;2;3" "SELECT ID FROM T WHERE ? * PI() > CAST(4.0 AS NUMERIC(9,1))" '["1.4"]'
-eng_only "R12 cap: K3: 4l approx: ? * D = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> none" "SELECT ID FROM T WHERE ? * D = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
+both "R12 K3: 4l approx: ? * 1.5e0 = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> none (a DOUBLE compare, 1.4 * 1.5 is not 2.1 exactly)" "SELECT ID FROM T WHERE ? * 1.5e0 = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
+both "R12 K3: 4l approx: 1.5e0 * ? = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> none" "SELECT ID FROM T WHERE 1.5e0 * ? = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
+both "R12 K3: 4l approx: ? * CAST(1.5 AS DOUBLE PRECISION) = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> none" "SELECT ID FROM T WHERE ? * CAST(1.5 AS DOUBLE PRECISION) = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
+both "R12 K3: 4l approx: ? * PI() > CAST(4.0 AS NUMERIC(9,1)) ['1.4'] -> 1;2;3" "SELECT ID FROM T WHERE ? * PI() > CAST(4.0 AS NUMERIC(9,1))" '["1.4"]'
+both "R12 K3: 4l approx: ? * D = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> none" "SELECT ID FROM T WHERE ? * D = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
 # the whitelist in DML, under rollback
 dml_rb "4l DML: UPDATE T SET N = 99 WHERE ? * BI = CAST(11.2 AS NUMERIC(9,1)) ['1.4'] -> row 2 (the left keeps beside BI)" "UPDATE T SET N = 99 WHERE ? * BI = CAST(11.2 AS NUMERIC(9,1))" '["1.4"]'
 dml_rb "4l DML: DELETE FROM T WHERE CAST(ID AS SMALLINT) * ? = CAST(2.8 AS NUMERIC(9,1)) ['1.4'] -> row 2 gone (the right keeps beside a SHORT cast)" "DELETE FROM T WHERE CAST(ID AS SMALLINT) * ? = CAST(2.8 AS NUMERIC(9,1))" '["1.4"]'
@@ -1702,9 +1702,9 @@ eng_only "4l boundary HAVING MIN(1.5) (narrow): ? * MIN(1.5) = CAST(1.5 ..) ['1.
 eng_only "4l boundary HAVING MAX(ID + 0) (wide): ? * MAX(ID + 0) = CAST(2.8 ..) ['1.4'] -> 2" "SELECT ID FROM T GROUP BY ID HAVING ? * MAX(ID + 0) = CAST(2.8 AS NUMERIC(9,1))" '["1.4"]'
 eng_only "4l boundary HAVING MIN(d.L) over a derived column (narrow): ? * MIN(d.L) = CAST(1.5 ..) ['1.4'] -> 1;2;3" "SELECT d.ID FROM (SELECT ID, 1.5 AS L FROM T) d GROUP BY d.ID HAVING ? * MIN(d.L) = CAST(1.5 AS NUMERIC(9,1))" '["1.4"]'
 eng_only "4l boundary HAVING (COUNT(*) + 0) arithmetic over a fold (wide): ? * (COUNT(*) + 0) = CAST(1.4 ..) ['1.4'] -> 1;2;3" "SELECT ID FROM T GROUP BY ID HAVING ? * (COUNT(*) + 0) = CAST(1.4 AS NUMERIC(9,1))" '["1.4"]'
-eng_only "4l boundary CAST(1.5 AS DECFLOAT(16)): ? * (..) = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> 1;2;3" "SELECT ID FROM T WHERE ? * CAST(1.5 AS DECFLOAT(16)) = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
+both "4l boundary CAST(1.5 AS DECFLOAT(16)): ? * (..) = CAST(2.1 AS NUMERIC(9,2)) ['1.4'] -> 1;2;3" "SELECT ID FROM T WHERE ? * CAST(1.5 AS DECFLOAT(16)) = CAST(2.1 AS NUMERIC(9,2))" '["1.4"]'
 both "4l promoted (CAST AS INT128 parses now): ? * (..) = CAST(2.8 ..) ['1.4'] -> 1;2;3" "SELECT ID FROM T WHERE ? * CAST(2 AS INT128) = CAST(2.8 AS NUMERIC(9,1))" '["1.4"]'
-eng_only "4l boundary ? * ABS(?) (a function over the other ?): = CAST(2.0 ..) ['1.4', '1.4'] -> none (engine: a DOUBLE slot for the second)" "SELECT ID FROM T WHERE ? * ABS(?) = CAST(2.0 AS NUMERIC(9,1))" '["1.4", "1.4"]'
+both "4l boundary ? * ABS(?) (a function over the other ?): = CAST(2.0 ..) ['1.4', '1.4'] -> none (engine: a DOUBLE slot for the second)" "SELECT ID FROM T WHERE ? * ABS(?) = CAST(2.0 AS NUMERIC(9,1))" '["1.4", "1.4"]'
 eng_only "4l boundary a NEGATED column -ID: ? * -ID = CAST(-2.0 ..) ['1.4'] -> 2" "SELECT ID FROM T WHERE ? * -ID = CAST(-2.0 AS NUMERIC(9,1))" '["1.4"]'
 eng_only "4l boundary -ID * ? = CAST(-2.8 ..) ['1.4'] -> 2" "SELECT ID FROM T WHERE -ID * ? = CAST(-2.8 AS NUMERIC(9,1))" '["1.4"]'
 eng_only "4l boundary ? * -BI = CAST(-11.2 ..) ['1.4'] -> 2" "SELECT ID FROM T WHERE ? * -BI = CAST(-11.2 AS NUMERIC(9,1))" '["1.4"]'
@@ -1763,31 +1763,31 @@ dml_rb "X2 UPDATE TS SET ID = 99 WHERE IIF(TSP = ?, 1, 0) = 1 ['2024-02-10 00:00
 # and scalar bodies, every slot type
 both "X3 numeric '+2' into b.ID -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["+2"]'
 both "X3 numeric '2.' into b.ID -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["2."]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 numeric '2e0' into b.ID -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["2e0"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 numeric ' 2 ' into b.ID -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '[" 2 "]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 numeric '25e-1' into b.D -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["25e-1"]'
+both "R12 X3 numeric '2e0' into b.ID -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["2e0"]'
+both "R12 X3 numeric ' 2 ' into b.ID -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '[" 2 "]'
+both "R12 X3 numeric '25e-1' into b.D -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["25e-1"]'
 both "X3 numeric '1.000' into b.NM -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.NM = ?, 1, 0) = 1)" '["1.000"]'
 both "X3 numeric '8' into b.BI -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.BI = ?, 1, 0) = 1)" '["8"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 no-match '0XG' into b.ID -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["0XG"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 no-match '- 2' into b.ID -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["- 2"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 no-match '1 2' into b.ID -> none (12)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["1 2"]'
+both "R12 X3 no-match '0XG' into b.ID -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["0XG"]'
+both "R12 X3 no-match '- 2' into b.ID -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["- 2"]'
+both "R12 X3 no-match '1 2' into b.ID -> none (12)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["1 2"]'
 both "X3 no-match '2.4' into b.ID -> none (a whole side is never rounded)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["2.4"]'
 both "X3 no-match '2.5' into b.ID -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["2.5"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 no-match '2.0000000000000000001' into b.ID -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["2.0000000000000000001"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 no-match '- 2.5' into b.D -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["- 2.5"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 no-match '0X2' into b.D -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["0X2"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 no-match '1e400' into b.D -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["1e400"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 no-match '0X2' into b.NM -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.NM = ?, 1, 0) = 1)" '["0X2"]'
+both "R12 X3 no-match '2.0000000000000000001' into b.ID -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["2.0000000000000000001"]'
+both "R12 X3 no-match '- 2.5' into b.D -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["- 2.5"]'
+both "R12 X3 no-match '0X2' into b.D -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["0X2"]'
+both "R12 X3 no-match '1e400' into b.D -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["1e400"]'
+both "R12 X3 no-match '0X2' into b.NM -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.NM = ?, 1, 0) = 1)" '["0X2"]'
 both "X3 no-match '1.001' into b.NM -> none (a third decimal is kept whole)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.NM = ?, 1, 0) = 1)" '["1.001"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 no-match '0X2' into b.BI -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.BI = ?, 1, 0) = 1)" '["0X2"]'
+both "R12 X3 no-match '0X2' into b.BI -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.BI = ?, 1, 0) = 1)" '["0X2"]'
 both "X3 text slot: a quote inside the text into b.S ['a'b'] -> none (spelled back escaped)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.S = ?, 1, 0) = 1)" "[\"a'b\"]"
 both "X3 text slot: 'cd' into b.S -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.S = ?, 1, 0) = 1)" '["cd"]'
 both "X3 date slot: '2024-02-10' into b.DT -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.DT = ?, 1, 0) = 1)" '["2024-02-10"]'
 both "X3 date slot: '2024-02-10 12:30:00' into b.DT -> none (X2's law inside the body)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.DT = ?, 1, 0) = 1)" '["2024-02-10 12:30:00"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 scalar body: ID = (SELECT b.ID .. AND IIF(b.D = ?, 1, 0) = 1) ['1 2'] -> none" "SELECT ID FROM T WHERE ID = (SELECT b.ID FROM T b WHERE b.ID = T.ID AND IIF(b.D = ?, 1, 0) = 1)" '["1 2"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 scalar body: ID = (SELECT MAX(b.ID) .. IIF(b.D = ?, 1, 0) = 1) ['2 .5'] -> 2" "SELECT ID FROM T WHERE ID = (SELECT MAX(b.ID) FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["2 .5"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 EXISTS body: '0X2' into b.ID -> none" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.ID = ?, 1, 0) = 1)" '["0X2"]'
-boundary_err "R12 boundary: conversion error by design (K2): X3 EXISTS body: '2 .5' into b.D -> 2" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.D = ?, 1, 0) = 1)" '["2 .5"]'
+both "R12 X3 scalar body: ID = (SELECT b.ID .. AND IIF(b.D = ?, 1, 0) = 1) ['1 2'] -> none" "SELECT ID FROM T WHERE ID = (SELECT b.ID FROM T b WHERE b.ID = T.ID AND IIF(b.D = ?, 1, 0) = 1)" '["1 2"]'
+both "R12 X3 scalar body: ID = (SELECT MAX(b.ID) .. IIF(b.D = ?, 1, 0) = 1) ['2 .5'] -> 2" "SELECT ID FROM T WHERE ID = (SELECT MAX(b.ID) FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["2 .5"]'
+both "R12 X3 EXISTS body: '0X2' into b.ID -> none" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.ID = ?, 1, 0) = 1)" '["0X2"]'
+both "R12 X3 EXISTS body: '2 .5' into b.D -> 2" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.D = ?, 1, 0) = 1)" '["2 .5"]'
 both_err "X3 conversion error: '' into b.ID (both prepare, both raise at execute)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '[""]'
 both_err "X3 conversion error: a trailing quote into b.ID [2']" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" "[\"2'\"]"
 both_err "X3 conversion error: two quotes into b.ID [2'']" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" "[\"2''\"]"
@@ -1798,7 +1798,7 @@ both_err "X3 conversion error: '0x2' into b.D" "SELECT ID FROM T WHERE ID IN (SE
 both_err "X3 conversion error: '2.5x' into b.D" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["2.5x"]'
 both_err "X3 conversion error: an INTEGER bind into the TEXT slot b.S [2]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.S = ?, 1, 0) = 1)" '[2]'
 both_err "X3 conversion error in an EXISTS body: 'abc' into b.ID" "SELECT ID FROM T WHERE EXISTS (SELECT 1 FROM T b WHERE b.ID = T.ID AND IIF(b.ID = ?, 1, 0) = 1)" '["abc"]'
-boundary_err "X3 DML: UPDATE T SET N = 99 WHERE ID IN (SELECT b.ID .. IIF(b.D = ?, 1, 0) = 1) ['2 .5'] (engine row 2; a DML's WHERE subquery numbers its ? since 2026-10-02 (inselcond section 7) and this off-grammar text takes K2's conversion error, exactly as the SELECT twin does)" "UPDATE T SET N = 99 WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["2 .5"]'
+dml_rb "X3 DML: UPDATE T SET N = 99 WHERE ID IN (SELECT b.ID .. IIF(b.D = ?, 1, 0) = 1) ['2 .5'] (engine row 2; a DML's WHERE subquery numbers its ? since 2026-10-02 (inselcond section 7) and this off-grammar text takes K2's conversion error, exactly as the SELECT twin does)" "UPDATE T SET N = 99 WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["2 .5"]'
 # X4 IN FULL: SIGN and MOD over an approximate operand, every spelling,
 # parameter-free (they prepared and failed at execute on both binaries)
 both "X4 SIGN(-D) -> -1;-1;-1" "SELECT SIGN(-D) AS X FROM T ORDER BY ID"
@@ -1846,8 +1846,8 @@ both "X7 ID * ? = (SELECT MAX(b.NM) .. b.ID > T.ID) ['1.25'] -> 2" "SELECT ID FR
 both "X7 ? * 1.5 = (SELECT CAST(4.5 AS NUMERIC(9,1)) .. b.ID = T.ID) ['2.5'] -> 1;2;3 (LONG -1 st1)" "SELECT ID FROM T WHERE ? * 1.5 = (SELECT CAST(4.5 AS NUMERIC(9,1)) FROM T b WHERE b.ID = T.ID)" '["2.5"]'
 both "X7 1.5 * ? = (SELECT CAST(4.5 AS NUMERIC(9,1)) .. b.ID = T.ID) ['2.5'] -> none" "SELECT ID FROM T WHERE 1.5 * ? = (SELECT CAST(4.5 AS NUMERIC(9,1)) FROM T b WHERE b.ID = T.ID)" '["2.5"]'
 both "X7 ? * ID = (SELECT b.NM .. b.ID = 9) ['1.25'] -> none (an empty subquery)" "SELECT ID FROM T WHERE ? * ID = (SELECT b.NM FROM T b WHERE b.ID = 9)" '["1.25"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): X7 -? = (SELECT b.NM .. b.ID = 9) ['1'] -> none" "SELECT ID FROM T WHERE -? = (SELECT b.NM FROM T b WHERE b.ID = 9)" '["1"]'
-eng_only "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): X7 -? = (SELECT b.NM .. b.ID = T.ID + 1) ['-1'] -> 1" "SELECT ID FROM T WHERE -? = (SELECT b.NM FROM T b WHERE b.ID = T.ID + 1)" '["-1"]'
+both "X7 -? = (SELECT b.NM .. b.ID = 9) ['1'] -> none" "SELECT ID FROM T WHERE -? = (SELECT b.NM FROM T b WHERE b.ID = 9)" '["1"]'
+both "X7 -? = (SELECT b.NM .. b.ID = T.ID + 1) ['-1'] -> 1" "SELECT ID FROM T WHERE -? = (SELECT b.NM FROM T b WHERE b.ID = T.ID + 1)" '["-1"]'
 both "X7 ? * ID = (SELECT b.BI ..) ['4.0'] -> none (an INT64 slot: the RIGHT rounds)" "SELECT ID FROM T WHERE ? * ID = (SELECT b.BI FROM T b WHERE b.ID = T.ID + 1)" '["4.0"]'
 both "X7 ? * ID = (SELECT CAST(b.NM AS NUMERIC(18,2)) ..) ['1.25'] -> 2 (INT64 -2 st1: the left keeps)" "SELECT ID FROM T WHERE ? * ID = (SELECT CAST(b.NM AS NUMERIC(18,2)) FROM T b WHERE b.ID = T.ID + 1)" '["1.25"]'
 both "X7 ? * ID = (SELECT CAST(b.NM AS DECIMAL(9,2)) ..) ['1.25'] -> 1 (SUBTYPE 2)" "SELECT ID FROM T WHERE ? * ID = (SELECT CAST(b.NM AS DECIMAL(9,2)) FROM T b WHERE b.ID = T.ID + 1)" '["1.25"]'
@@ -1970,12 +1970,12 @@ eng_only "E PRE-EXISTING: classic CAST(TSP AS TIME) = ? ['12:30:00'] (engine 1) 
 # <col>; a text past 38 digits / 38 decimals is the double class (f64,
 # clamped); a text into a CHARACTER whole side is spelled at the TEXT's
 # own length instead of CAST to the slot's (string right truncation).
-boundary_err "R12 boundary: conversion error by design (K2): F CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1 in an IN body ['2.0000000000000000001'] -> none (round 4 failed at execute)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2.0000000000000000001"]'
-boundary_err "R12 boundary: conversion error by design (K2): F CASE b.ID WHEN ? ['1e400'] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["1e400"]'
-boundary_err "R12 boundary: conversion error by design (K2): F CASE b.ID WHEN ? ['2.00000000000000000000000000000000000001'] -> 2 (38 decimals: the exact class)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2.00000000000000000000000000000000000001"]'
-boundary_err "R12 boundary: conversion error by design (K2): F CASE b.ID WHEN ? ['2.000000000000000000000000000000000000001'] -> 2 (39 decimals: the double class)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2.000000000000000000000000000000000000001"]'
-boundary_err "R12 boundary: conversion error by design (K2): F CASE b.ID WHEN ? [39 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["999999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): F CASE b.ID WHEN ? [38 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["99999999999999999999999999999999999999"]'
+both "R12 F CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1 in an IN body ['2.0000000000000000001'] -> none (round 4 failed at execute)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2.0000000000000000001"]'
+both "R12 F CASE b.ID WHEN ? ['1e400'] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["1e400"]'
+both "R12 F CASE b.ID WHEN ? ['2.00000000000000000000000000000000000001'] -> 2 (38 decimals: the exact class)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2.00000000000000000000000000000000000001"]'
+both "R12 F CASE b.ID WHEN ? ['2.000000000000000000000000000000000000001'] -> 2 (39 decimals: the double class)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2.000000000000000000000000000000000000001"]'
+both "R12 F CASE b.ID WHEN ? [39 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F CASE b.ID WHEN ? [38 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["99999999999999999999999999999999999999"]'
 both "F CASE b.ID WHEN ? ['2'] -> 2 (control)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2"]'
 both "F CASE b.ID WHEN ? ['2.4'] -> none (a whole side keeps its fraction)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2.4"]'
 both_err "F CASE b.ID WHEN ? ['abc'] (conversion error from string on both)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["abc"]'
@@ -1983,15 +1983,15 @@ both_err "F CASE b.ID WHEN ? ['abc'] (conversion error from string on both)" "SE
 # searched FOR is typed from the subject); one whose RESULT is a `?`
 # still refuses (the B and J boundaries)
 both "F DECODE(b.ID, ?, 1, 0) = 1 in a body ['2']" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE DECODE(b.ID, ?, 1, 0) = 1)" '["2"]'
-boundary_err "R12 boundary: conversion error by design (K2): F IIF(b.ID = ?, 1, 0) = 1 in an IN body [39 nines] -> none (a 39-digit text is the double class; round 4 failed at execute)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): F IIF(b.NM = ?, 1, 0) = 1 [39 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.NM = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): F IIF(b.D = ?, 1, 0) = 1 [39 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): F IIF(b.BI = ?, 1, 0) = 1 [39 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.BI = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): F IIF(b.SM = ?, 1, 0) = 1 on TS [39 nines] -> none (a SHORT slot)" "SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.SM = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): F scalar body ID = (SELECT .. IIF(b.ID = ?, 1, 0) = 1) [39 nines] -> none" "SELECT ID FROM T WHERE ID = (SELECT b.ID FROM T b WHERE b.ID = T.ID AND IIF(b.ID = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): F ID = ANY (SELECT .. IIF(b.ID = ?, 1, 0) = 1) [39 nines] -> none" "SELECT ID FROM T WHERE ID = ANY (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): F ID > ALL (SELECT .. IIF(b.ID = ?, 1, 0) = 1) [39 nines] -> 1;2;3 (an empty ALL)" "SELECT ID FROM T WHERE ID > ALL (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): F IIF(b.ID < ?, 1, 0) = 1 [39 nines] -> 1;2;3" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID < ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F IIF(b.ID = ?, 1, 0) = 1 in an IN body [39 nines] -> none (a 39-digit text is the double class; round 4 failed at execute)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F IIF(b.NM = ?, 1, 0) = 1 [39 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.NM = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F IIF(b.D = ?, 1, 0) = 1 [39 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.D = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F IIF(b.BI = ?, 1, 0) = 1 [39 nines] -> none" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.BI = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F IIF(b.SM = ?, 1, 0) = 1 on TS [39 nines] -> none (a SHORT slot)" "SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.SM = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F scalar body ID = (SELECT .. IIF(b.ID = ?, 1, 0) = 1) [39 nines] -> none" "SELECT ID FROM T WHERE ID = (SELECT b.ID FROM T b WHERE b.ID = T.ID AND IIF(b.ID = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F ID = ANY (SELECT .. IIF(b.ID = ?, 1, 0) = 1) [39 nines] -> none" "SELECT ID FROM T WHERE ID = ANY (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F ID > ALL (SELECT .. IIF(b.ID = ?, 1, 0) = 1) [39 nines] -> 1;2;3 (an empty ALL)" "SELECT ID FROM T WHERE ID > ALL (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
+both "R12 F IIF(b.ID < ?, 1, 0) = 1 [39 nines] -> 1;2;3" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID < ?, 1, 0) = 1)" '["999999999999999999999999999999999999999"]'
 both "F IIF(b.S = ?, 1, 0) = 1 in an IN body ['abcdefghijklmnopqrstu'] -> none (a 21-char text into VARCHAR(10): round 4 raised string right truncation)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.S = ?, 1, 0) = 1)" '["abcdefghijklmnopqrstu"]'
 both "F IIF(b.S = ?, 1, 0) = 1 ['ab          x'] -> none (13 chars)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.S = ?, 1, 0) = 1)" '["ab          x"]'
 both "F IIF(b.S = ?, 1, 0) = 1 ['2.0000000000000000001'] -> none (a numeric text into the text slot)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.S = ?, 1, 0) = 1)" '["2.0000000000000000001"]'
@@ -2004,7 +2004,7 @@ both "F IIF(b.C = ?, 1, 0) = 1 ['2024-01-10 12:30:00'] -> none" "SELECT ID FROM 
 both "F IIF(b.C = ?, 1, 0) = 1 ['ab'] -> 1;3" "SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.C = ?, 1, 0) = 1)" '["ab"]'
 both "F IIF(b.C = ?, 1, 0) = 1 ['ab   '] -> 1;3 (five chars, blank-padded compare)" "SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.C = ?, 1, 0) = 1)" '["ab   "]'
 both "F control: the outer IIF(S = ?, 1, 0) = 1 ['abcdefghijklmnopqrstu'] -> none" "SELECT ID FROM T WHERE IIF(S = ?, 1, 0) = 1" '["abcdefghijklmnopqrstu"]'
-boundary_err "F design boundary DML: UPDATE T SET N = 99 WHERE ID IN (SELECT .. CASE b.ID WHEN ? ..) ['2.00000000000000000000000000000000000001'] (engine row 2; a DML's WHERE subquery numbers its ? since 2026-10-02 (inselcond section 7) and this off-grammar text takes K2's conversion error, exactly as the SELECT twin does)" "UPDATE T SET N = 99 WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2.00000000000000000000000000000000000001"]'
+dml_rb "F design boundary DML: UPDATE T SET N = 99 WHERE ID IN (SELECT .. CASE b.ID WHEN ? ..) ['2.00000000000000000000000000000000000001'] (engine row 2; a DML's WHERE subquery numbers its ? since 2026-10-02 (inselcond section 7) and this off-grammar text takes K2's conversion error, exactly as the SELECT twin does)" "UPDATE T SET N = 99 WHERE ID IN (SELECT b.ID FROM T b WHERE CASE b.ID WHEN ? THEN 1 ELSE 0 END = 1)" '["2.00000000000000000000000000000000000001"]'
 dml_rb "F design boundary DML: UPDATE T SET N = 99 WHERE ID IN (SELECT .. IIF(b.S = ?, 1, 0) = 1) ['abcdefghijklmnopqrstu'] (engine: no row)" "UPDATE T SET N = 99 WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.S = ?, 1, 0) = 1)" '["abcdefghijklmnopqrstu"]'
 # G: with B's rule an Add/Sub whose BOTH operands are untyped is untypable
 # in a simple-CASE / DECODE / COALESCE value - the engine's -802 (the
@@ -2136,7 +2136,7 @@ dml_rb "K chunk 45 stays: UPDATE T SET NM = 2 * ? WHERE ID = 1 ['2.5'] -> 1,5.00
 dml_rb "K chunk 45 stays: UPDATE TS SET N41 = ? * 2 WHERE ID = 1 ['2.5'] -> 1,6.0 (a SHORT destination)" "UPDATE TS SET N41 = ? * 2 WHERE ID = 1" '["2.5"]' "SELECT ID, N41 FROM TS ORDER BY ID"
 dml_rb "K chunk 45 stays: UPDATE TS SET N41 = 2 * ? WHERE ID = 1 ['2.5'] -> 1,5.0" "UPDATE TS SET N41 = 2 * ? WHERE ID = 1" '["2.5"]' "SELECT ID, N41 FROM TS ORDER BY ID"
 dml_rb "K UPDATE T SET BI = ? * 2 WHERE ID = 1 ['2.5'] -> 1,6 (a scale-0 INT64 destination: the ? is typed at scale 0 and rounds to 3)" "UPDATE T SET BI = ? * 2 WHERE ID = 1" '["2.5"]' "SELECT ID, BI FROM T ORDER BY ID"
-dml_rb_recorded "R7 recorded: pre-existing - K UPDATE TS SET SM = ? + 1 WHERE ID = 1 [-32769] -> 1,-32768 (the add runs on the message and only the SUM is range-checked; both binaries raised) (engine ok => 1,-32768,2.5,2.5,2.5,ab  ,2.5;2,-3 rb 1,-32768,2.5,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;; this server rb 1,2,2.5,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;3,3,1; prev prepared then Arithmetic exception, numeric ov)" "UPDATE TS SET SM = ? + 1 WHERE ID = 1" '[-32769]' "SELECT ID, SM FROM TS ORDER BY ID" 'dml=ERR rb=1,2;2,-32768;3,3'
+dml_rb "R7 recorded: pre-existing - K UPDATE TS SET SM = ? + 1 WHERE ID = 1 [-32769] -> 1,-32768 (the add runs on the message and only the SUM is range-checked; both binaries raised) (engine ok => 1,-32768,2.5,2.5,2.5,ab  ,2.5;2,-3 rb 1,-32768,2.5,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;; this server rb 1,2,2.5,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;3,3,1; prev prepared then Arithmetic exception, numeric ov)" "UPDATE TS SET SM = ? + 1 WHERE ID = 1" '[-32769]' "SELECT ID, SM FROM TS ORDER BY ID" 'dml=ERR rb=1,2;2,-32768;3,3'
 dml_rb_both_err "K UPDATE TS SET SM = ? + 1 WHERE ID = 1 [32767] (the sum 32768 is out of range on both)" "UPDATE TS SET SM = ? + 1 WHERE ID = 1" '[32767]' "SELECT ID, SM FROM TS ORDER BY ID"
 dml_rb_both_err "K UPDATE TS SET SM = ? * 1 WHERE ID = 1 [-32769] (out of range on both)" "UPDATE TS SET SM = ? * 1 WHERE ID = 1" '[-32769]' "SELECT ID, SM FROM TS ORDER BY ID"
 dml_rb_eng_only "K UPDATE T SET S = ? * 2 WHERE ID = 1 ['2.5'] (engine stores '5.0000000'; a TEXT destination for ? * k is refused at prepare - the previous binary prepared it and failed at execute)" "UPDATE T SET S = ? * 2 WHERE ID = 1" '["2.5"]' "SELECT ID, S FROM T ORDER BY ID"
@@ -2154,15 +2154,15 @@ both_err "L IIF(NM = ?, 1, 0) = 1 ['9223372036854775807'] (out of range on both)
 both_err "L IIF(NM = ?, 1, 0) = 1 [37 nines]" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["9999999999999999999999999999999999999"]'
 both_err "L IIF(NM = ?, 1, 0) = 1 ['99999999999999999'] (17 integer digits + scale 2 = 19: out of range)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["99999999999999999"]'
 both "L IIF(NM = ?, 1, 0) = 1 ['9999999999999999'] -> none (16 + 2 = 18 fits)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["9999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): L IIF(NM = ?, 1, 0) = 1 ['92233720368547758.08'] -> none (exactly INT64::MAX at scale -2 fits)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["92233720368547758.08"]'
+both "R12 L IIF(NM = ?, 1, 0) = 1 ['92233720368547758.08'] -> none (exactly INT64::MAX at scale -2 fits)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["92233720368547758.08"]'
 both_err "L IIF(NM = ?, 1, 0) = 1 ['92233720368547759.0'] (one past INT64::MAX at scale -2: out of range)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["92233720368547759.0"]'
 both_err "L IIF(NM = ?, 1, 0) = 1 ['-99999999999999999'] (the negative side raises too)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["-99999999999999999"]'
 both "L control: IIF(NM = ?, 1, 0) = 1 ['7.250'] -> 1" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["7.250"]'
 both_err "L IIF(NM < ?, 1, 0) = 1 ['9223372036854775807'] (the operator does not matter)" "SELECT ID FROM T WHERE IIF(NM < ?, 1, 0) = 1" '["9223372036854775807"]'
 both_err "L IIF(N41 = ?, 1, 0) = 1 ['922337203685477581'] (a NUMERIC(4,1) slot: 18 digits + scale 1 = 19)" "SELECT ID FROM TS WHERE IIF(N41 = ?, 1, 0) = 1" '["922337203685477581"]'
-boundary_err "R12 boundary: conversion error by design (K2): L IIF(N41 = ?, 1, 0) = 1 ['922337203685477580.7'] -> none (fits INT64 at scale -1)" "SELECT ID FROM TS WHERE IIF(N41 = ?, 1, 0) = 1" '["922337203685477580.7"]'
-boundary_err "R12 boundary: conversion error by design (K2): L control: IIF(ID = ?, 1, 0) = 1 [38 nines] -> none (a scale-0 LONG slot compares in INT128: no raise)" "SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = 1" '["99999999999999999999999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): L control: IIF(BI = ?, 1, 0) = 1 [38 nines] -> none" "SELECT ID FROM T WHERE IIF(BI = ?, 1, 0) = 1" '["99999999999999999999999999999999999999"]'
+both "R12 L IIF(N41 = ?, 1, 0) = 1 ['922337203685477580.7'] -> none (fits INT64 at scale -1)" "SELECT ID FROM TS WHERE IIF(N41 = ?, 1, 0) = 1" '["922337203685477580.7"]'
+both "R12 L control: IIF(ID = ?, 1, 0) = 1 [38 nines] -> none (a scale-0 LONG slot compares in INT128: no raise)" "SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = 1" '["99999999999999999999999999999999999999"]'
+both "R12 L control: IIF(BI = ?, 1, 0) = 1 [38 nines] -> none" "SELECT ID FROM T WHERE IIF(BI = ?, 1, 0) = 1" '["99999999999999999999999999999999999999"]'
 both_err "L subquery body: ID IN (SELECT .. IIF(b.NM = ?, 1, 0) = 1) [38 nines] (out of range on both)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.NM = ?, 1, 0) = 1)" '["99999999999999999999999999999999999999"]'
 dml_rb_both_err "L UPDATE T SET N = 99 WHERE IIF(NM = ?, 1, 0) = 1 [38 nines] (out of range on both, rows untouched)" "UPDATE T SET N = 99 WHERE IIF(NM = ?, 1, 0) = 1" '["99999999999999999999999999999999999999"]'
 both_err "L ID = CAST(? AS INTEGER) ['2.0000000000000000001'] (out of range on both: more than 18 significant digits; both binaries answered 2)" "SELECT ID FROM T WHERE ID = CAST(? AS INTEGER)" '["2.0000000000000000001"]'
@@ -2222,7 +2222,7 @@ desc_differs "R6 floor: SELECT ID FROM T WHERE IIF(ID = 2, -? / ?, 0) = -2 ['5',
 desc_differs "R6 floor: SELECT IIF(ID = 2, ? / ?, 0) AS X FROM T ORDER BY ID ['5','2'] -> 0;2;0 (describe gap recorded; prev 0;2;0)" "SELECT IIF(ID = 2, ? / ?, 0) AS X FROM T ORDER BY ID" '["5","2"]'
 desc_differs "R6 floor: SELECT IIF(ID = 2, -? / ?, 0) AS X FROM T ORDER BY ID ['5','2'] -> 0;-2;0 (describe gap recorded; prev 0;-2;0)" "SELECT IIF(ID = 2, -? / ?, 0) AS X FROM T ORDER BY ID" '["5","2"]'
 desc_differs "R6 floor: SELECT IIF(ID = 2, -? / ?, 0) AS X FROM T ORDER BY ID [5,2] -> 0;-2;0 (describe gap recorded; prev 0;-2;0)" "SELECT IIF(ID = 2, -? / ?, 0) AS X FROM T ORDER BY ID" '[5,2]'
-eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = 2, ? / 2, 0) = 2) [5] (engine [2]; prev 2)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = 2, ? / 2, 0) = 2)" '[5]'
+desc_differs "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = 2, ? / 2, 0) = 2) [5] (engine [2]; prev 2)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = 2, ? / 2, 0) = 2)" '[5]'
 dml_rb "UPDATE TS SET N18 = ? / ? WHERE ID = 1 ['2.5','1.5'] -> rb 1,1.3;2,3.5;3,1.5 (prev rb 1,1.7;2,3.5;3,1.5) (engine ok => 1,2,1.3,2.5,2.5,ab  ,2.5;2,-32768, rb 1,2,1.3,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;3,3,1; this server rb 1,2,1.7,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;3,3,1; prev ok/1,2,1.7,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5)" "UPDATE TS SET N18 = ? / ? WHERE ID = 1" '["2.5","1.5"]' "SELECT ID, N18 FROM TS ORDER BY ID" 'dml=(none) rb=1,1.7;2,3.5;3,1.5'
 dml_rb "UPDATE TS SET N18 = 2 / ? WHERE ID = 1 ['2.5'] -> rb 1,0.6;2,3.5;3,1.5 (prev rb 1,0.8;2,3.5;3,1.5) (engine ok => 1,2,0.6,2.5,2.5,ab  ,2.5;2,-32768, rb 1,2,0.6,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;3,3,1; this server rb 1,2,0.8,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;3,3,1; prev ok/1,2,0.8,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5)" "UPDATE TS SET N18 = 2 / ? WHERE ID = 1" '["2.5"]' "SELECT ID, N18 FROM TS ORDER BY ID" 'dml=(none) rb=1,0.8;2,3.5;3,1.5'
 dml_rb "UPDATE T SET NM = 2 / ? WHERE ID = 1 ['2.5'] -> rb 1,0.66;2,1;3,2.5 (prev rb 1,0.8;2,1;3,2.5) (engine ok => 1,3,ab,0.66,9,2024-01-10T00:00:00. rb 1,3,ab,0.66,9;2,4,cd,1,8;3,4,ef,2.5,7; this server rb 1,3,ab,0.8,9;2,4,cd,1,8;3,4,ef,2.5,7; prev ok/1,3,ab,0.8,9,2024-01-10T00:00:00.000Z;2,4,cd,)" "UPDATE T SET NM = 2 / ? WHERE ID = 1" '["2.5"]' "SELECT ID, NM FROM T ORDER BY ID" 'dml=(none) rb=1,0.8;2,1;3,2.5'
@@ -2268,7 +2268,7 @@ eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE CASE ID WHE
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 0 END = ? [2,2] (engine [2]; prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 0 END = ?" '[2,2]'
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE ? = CASE ID WHEN 2 THEN ? ELSE 0 END ['2.4','2.4'] (engine [2]; prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE ? = CASE ID WHEN 2 THEN ? ELSE 0 END" '["2.4","2.4"]'
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 0 END = CAST(? AS INTEGER) ['2.4','2.4'] (engine [(none)]; prev 2)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 0 END = CAST(? AS INTEGER)" '["2.4","2.4"]'
-eng_only "R12 cap: K1: R6 SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = ? ['2.4','2.4'] -> (none) (prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = ?" '["2.4","2.4"]'
+both "R12 K1: R6 SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = ? ['2.4','2.4'] -> (none) (prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = ?" '["2.4","2.4"]'
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 1.5 END = ? ['2.4','2.4'] (engine [2]; prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 1.5 END = ?" '["2.4","2.4"]'
 both "R6 floor: SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = CAST(? AS INTEGER) ['2.4','2.4'] -> 2 (prev agreed)" "SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = CAST(? AS INTEGER)" '["2.4","2.4"]'
 dml_rb_eng_only "R6 stabilised: refuses - UPDATE T SET N = 99 WHERE CASE ID WHEN 2 THEN ? ELSE 0 END = ? ['2.4','2.4'] (engine 1,3;2,99;3,4; prev prepared then Dynamic SQL Error => 1,3,a)" "UPDATE T SET N = 99 WHERE CASE ID WHEN 2 THEN ? ELSE 0 END = ?" '["2.4","2.4"]' "SELECT ID, N FROM T ORDER BY ID"
@@ -2276,11 +2276,11 @@ eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE IIF(ID = 2,
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE CASE ID WHEN 2 THEN TRIM(?) ELSE 0 END = 3 ['2'] (engine [(none)]; prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN TRIM(?) ELSE 0 END = 3" '["2"]'
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE COALESCE(TRIM(?), 0) = 3 [2] (engine [(none)]; prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE COALESCE(TRIM(?), 0) = 3" '[2]'
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE NULLIF(TRIM(?), 0) = 3 [2] (engine [(none)]; prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE NULLIF(TRIM(?), 0) = 3" '[2]'
-eng_only "R12 cap: K4: R6 SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?), 'a') = 'b' ['b '] -> 2 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?), 'a') = 'b'" '["b "]'
-eng_only "R12 cap: K4: R6 SELECT ID FROM T WHERE COALESCE(TRIM(?), 'a') = 'b' ['b '] -> 1;2;3 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE COALESCE(TRIM(?), 'a') = 'b'" '["b "]'
-eng_only "R12 cap: K4: R6 SELECT IIF(ID = 2, TRIM(?), 'a') AS X FROM T ORDER BY ID ['b '] -> a;b;a (describe gap recorded; prev PANICKED)" "SELECT IIF(ID = 2, TRIM(?), 'a') AS X FROM T ORDER BY ID" '["b "]'
+eng_only "R12 K4: R6 SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?), 'a') = 'b' ['b '] -> 2 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?), 'a') = 'b'" '["b "]'
+eng_only "R12 K4: R6 SELECT ID FROM T WHERE COALESCE(TRIM(?), 'a') = 'b' ['b '] -> 1;2;3 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE COALESCE(TRIM(?), 'a') = 'b'" '["b "]'
+eng_only "R12 K4: R6 SELECT IIF(ID = 2, TRIM(?), 'a') AS X FROM T ORDER BY ID ['b '] -> a;b;a (describe gap recorded; prev PANICKED)" "SELECT IIF(ID = 2, TRIM(?), 'a') AS X FROM T ORDER BY ID" '["b "]'
 both "R6 SELECT ID FROM T WHERE IIF(ID = 2, TRIM(CAST(? AS VARCHAR(10))), 'a') = 'b' ['b '] -> 2 (prev PANICKED)" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(CAST(? AS VARCHAR(10))), 'a') = 'b'" '["b "]'
-eng_only "R12 cap: K4: R6 SELECT ID FROM T WHERE IIF(ID = 2, TRIM(LEADING FROM ?), 'a') = 'b' [' b'] -> 2 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(LEADING FROM ?), 'a') = 'b'" '[" b"]'
+eng_only "R12 K4: R6 SELECT ID FROM T WHERE IIF(ID = 2, TRIM(LEADING FROM ?), 'a') = 'b' [' b'] -> 2 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(LEADING FROM ?), 'a') = 'b'" '[" b"]'
 dml_rb "R6 UPDATE T SET S = TRIM(?) WHERE ID = 1 [' ab '] -> rb 1,ab;2,cd;3,ef (prev PANICKED)" "UPDATE T SET S = TRIM(?) WHERE ID = 1" '[" ab "]' "SELECT ID, S FROM T ORDER BY ID"
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE TRIM(?) = 'b' ['b '] (engine [1;2;3]; prev refused)" "SELECT ID FROM T WHERE TRIM(?) = 'b'" '["b "]'
 panic_free "R6 S5: no connection thread PANICKED on TRIM(?) with a bare ? operand under IIF / CASE / COALESCE / NULLIF (both earlier binaries panicked at the Trim eval, index out of bounds with one argument; a panic reads as ERR in the cells above, so this cell reads the server log)"
@@ -2312,7 +2312,7 @@ eng_raises_fc_refuses "R7 scope cut: refuses (the engine prepares and raises Int
 eng_raises_fc_refuses "R7 scope cut: refuses (the engine prepares and raises Integer overflow) - SELECT ID FROM T WHERE -(-?) * 1 = -2147483648 [-2147483648] (Integer overflow.The result of an in on both; prev refused) (engine [ERR Integer overflow.The result of an intege]; prev refused)" "SELECT ID FROM T WHERE -(-?) * 1 = -2147483648" '[-2147483648]'
 eng_raises_fc_refuses "R7 scope cut: refuses (the engine prepares and raises Integer overflow) - SELECT ID FROM T WHERE -(-(-?)) + 0 = -2147483648 [-2147483648] (Integer overflow.The result of an in on both; prev refused) (engine [ERR Integer overflow.The result of an intege]; prev refused)" "SELECT ID FROM T WHERE -(-(-?)) + 0 = -2147483648" '[-2147483648]'
 eng_raises_fc_refuses "R7 scope cut: refuses (the engine prepares and raises Integer overflow) - SELECT ID FROM T WHERE -(-(-?)) * 1 = -2147483648 [-2147483648] (Integer overflow.The result of an in on both; prev refused) (engine [ERR Integer overflow.The result of an intege]; prev refused)" "SELECT ID FROM T WHERE -(-(-?)) * 1 = -2147483648" '[-2147483648]'
-eng_raises_fc_refuses "R11 refuses (a negated whole side / a mixed IN list; the previous binary refused): R6 SELECT ID FROM T WHERE -(-?) = -2147483648 [-2147483648] (Integer overflow.The result of an in on both; prev refused)" "SELECT ID FROM T WHERE -(-?) = -2147483648" '[-2147483648]'
+both_err "R6 SELECT ID FROM T WHERE -(-?) = -2147483648 [-2147483648] (Integer overflow.The result of an in on both; prev refused)" "SELECT ID FROM T WHERE -(-?) = -2147483648" '[-2147483648]'
 eng_only "R7 scope cut: refuses - SELECT ID FROM T WHERE -(-?) + 0 = -2147483648 ['-2147483648'] -> 1;2;3 (prev refused) (engine [1;2;3]; prev refused)" "SELECT ID FROM T WHERE -(-?) + 0 = -2147483648" '["-2147483648"]'
 both_err "R6 SELECT ID FROM T WHERE -? + 0 = 2147483648 [-2147483648] (Integer overflow.The result of an in on both; prev refused)" "SELECT ID FROM T WHERE -? + 0 = 2147483648" '[-2147483648]'
 eng_only "R7 scope cut: refuses - SELECT ID FROM T WHERE -(-?) + 0 = 3 [3] -> 1;2;3 (prev refused) (engine [1;2;3]; prev refused)" "SELECT ID FROM T WHERE -(-?) + 0 = 3" '[3]'
@@ -2327,9 +2327,9 @@ both_err "R6 SELECT ID FROM TS WHERE IIF(N18 = ?, 1, 0) = 1 ['-92233720368547758
 both_err "R6 SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.NM = ?, 1, 0) = 1) ['-9223372036854775808'] (Arithmetic exception, numeric overfl on both; prev refused)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.NM = ?, 1, 0) = 1)" '["-9223372036854775808"]'
 dml_rb_both_err "R6 UPDATE T SET N = 99 WHERE IIF(NM = ?, 1, 0) = 1 ['-9223372036854775808'] (Arithmetic exception, numeric overflow,  on both; prev refused)" "UPDATE T SET N = 99 WHERE IIF(NM = ?, 1, 0) = 1" '["-9223372036854775808"]' "SELECT ID, N FROM T ORDER BY ID"
 both_err "R6 SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1 ['9223372036854775807'] (Arithmetic exception, numeric overfl on both; prev refused)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["9223372036854775807"]'
-boundary_err "R12 boundary: conversion error by design (K2): R6 SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1 ['-92233720368547758.08'] -> (none) (prev refused)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["-92233720368547758.08"]'
+both "R12 R6 SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1 ['-92233720368547758.08'] -> (none) (prev refused)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["-92233720368547758.08"]'
 both_err "R6 SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1 ['-99999999999999999'] (Arithmetic exception, numeric overfl on both; prev refused)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["-99999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): R6 SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1 ['-92233720368547758.07'] -> (none) (prev refused)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["-92233720368547758.07"]'
+both "R12 R6 SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1 ['-92233720368547758.07'] -> (none) (prev refused)" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1" '["-92233720368547758.07"]'
 both "R8 promoted (a zoned TIME into a TIMESTAMP is dated on the session's date) - R6 stabilised: raises at execute (restored) - SELECT CAST(TIME '01:30:00 +03:00' AS TIMESTAMP) AS X FROM RDB\$DATABASE (engine [2026-09-18T22:30:00.000Z]; prev prepared then Conversion error from stri)" "SELECT CAST(TIME '01:30:00 +03:00' AS TIMESTAMP) AS X FROM RDB\$DATABASE"
 both "R8 promoted (a zoned TIME into a TIMESTAMP is dated on the session's date) - R6 stabilised: raises at execute (restored) - SELECT CAST(TIME '23:30:00 -03:00' AS TIMESTAMP) AS X FROM RDB\$DATABASE (engine [2026-09-20T02:30:00.000Z]; prev prepared then Conversion error from stri)" "SELECT CAST(TIME '23:30:00 -03:00' AS TIMESTAMP) AS X FROM RDB\$DATABASE"
 both "R8 promoted (a zoned TIME into a TIMESTAMP is dated on the session's date) - R6 stabilised: raises at execute (restored) - SELECT CAST(CAST(TIME '01:30:00 +03:00' AS TIMESTAMP) AS DATE) AS X FROM RDB\$DATABASE (engine [2026-09-18T00:00:00.000Z]; prev prepared then Conversion error from stri)" "SELECT CAST(CAST(TIME '01:30:00 +03:00' AS TIMESTAMP) AS DATE) AS X FROM RDB\$DATABASE"
@@ -2367,7 +2367,7 @@ dml_rb_both_err "R6 floor: UPDATE T SET NM = -(+?) + 0 WHERE ID = 1 ['-214748364
 dml_rb_both_err "R6 floor: UPDATE TS SET SM = ? + 1 WHERE ID = 1 [32767] (Arithmetic exception, numeric overflow,  on both; prev prepared then Dynamic SQL Error => 1,2,2)" "UPDATE TS SET SM = ? + 1 WHERE ID = 1" '[32767]' "SELECT ID, SM FROM TS ORDER BY ID"
 dml_rb_both_err "R6 floor: UPDATE TS SET SM = ? + 0 WHERE ID = 1 [-32769] (Arithmetic exception, numeric overflow,  on both; prev prepared then Arithmetic exception, nume)" "UPDATE TS SET SM = ? + 0 WHERE ID = 1" '[-32769]' "SELECT ID, SM FROM TS ORDER BY ID"
 dml_rb_both_err "R6 floor: UPDATE T SET N = ? + 1 WHERE ID = 1 [2147483647] (Arithmetic exception, numeric overflow,  on both; prev prepared then Dynamic SQL Error => 1,3,a)" "UPDATE T SET N = ? + 1 WHERE ID = 1" '[2147483647]' "SELECT ID, N FROM T ORDER BY ID"
-dml_rb_recorded "R7 recorded: pre-existing - UPDATE TS SET SM = ? + 1 WHERE ID = 1 [-32769] -> rb 1,-32768;2,-32768;3,3 (prev prepared then failed) (engine ok => 1,-32768,2.5,2.5,2.5,ab  ,2.5;2,-3 rb 1,-32768,2.5,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;; this server rb 1,2,2.5,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;3,3,1; prev prepared then Arithmetic exception, numeric ov)" "UPDATE TS SET SM = ? + 1 WHERE ID = 1" '[-32769]' "SELECT ID, SM FROM TS ORDER BY ID" 'dml=ERR rb=1,2;2,-32768;3,3'
+dml_rb "R7 recorded: pre-existing - UPDATE TS SET SM = ? + 1 WHERE ID = 1 [-32769] -> rb 1,-32768;2,-32768;3,3 (prev prepared then failed) (engine ok => 1,-32768,2.5,2.5,2.5,ab  ,2.5;2,-3 rb 1,-32768,2.5,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;; this server rb 1,2,2.5,2.5,2.5,ab  ,2.5;2,-32768,3.5,3.5,3.5,cd  ,3.5;3,3,1; prev prepared then Arithmetic exception, numeric ov)" "UPDATE TS SET SM = ? + 1 WHERE ID = 1" '[-32769]' "SELECT ID, SM FROM TS ORDER BY ID" 'dml=ERR rb=1,2;2,-32768;3,3'
 both "R6 SELECT ID FROM T WHERE ID IN (SELECT x.ID FROM (SELECT ID, NM FROM T) x WHERE IIF(x.NM = ?, 1... ['7.25'] -> 1 (prev refused)" "SELECT ID FROM T WHERE ID IN (SELECT x.ID FROM (SELECT ID, NM FROM T) x WHERE IIF(x.NM = ?, 1, 0) = 1)" '["7.25"]'
 both "R6 floor: SELECT ID FROM T WHERE ID IN (SELECT x.ID FROM (SELECT ID FROM T WHERE ID > ?) x) [1] -> 2;3 (prev agreed)" "SELECT ID FROM T WHERE ID IN (SELECT x.ID FROM (SELECT ID FROM T WHERE ID > ?) x)" '[1]'
 both "R6 floor: SELECT ID FROM T WHERE ID IN (SELECT x.ID FROM (SELECT ID, S FROM T) x WHERE x.S = ?) ['cd'] -> 2 (prev agreed)" "SELECT ID FROM T WHERE ID IN (SELECT x.ID FROM (SELECT ID, S FROM T) x WHERE x.S = ?)" '["cd"]'
@@ -2379,12 +2379,12 @@ both "R6 SELECT ID FROM T WHERE ID = (SELECT x.ID FROM (SELECT ID, NM FROM T) x 
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.TM = ?, 1, 0) = 1) ['12:30:00'] (engine [1]; prev refused)" "SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.TM = ?, 1, 0) = 1)" '["12:30:00"]'
 both "R6 SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.TSP = ?, 1, 0) = 1) ['2024-01-10 12:30:00'] -> 1 (prev refused)" "SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.TSP = ?, 1, 0) = 1)" '["2024-01-10 12:30:00"]'
 both_refuse "R6 SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.DT = ?, 1, 0) = 1 UNION SELE... ['2024-01-10','2024-02-10'] (prev refused)" "SELECT ID FROM TS WHERE ID IN (SELECT b.ID FROM TS b WHERE IIF(b.DT = ?, 1, 0) = 1 UNION SELECT b.ID FROM T b WHERE IIF(b.DT = ?, 1, 0) = 1)" '["2024-01-10","2024-02-10"]'
-eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = 2, ? / 2, 0) = 2) ['5'] (engine [2]; prev (none))" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = 2, ? / 2, 0) = 2)" '["5"]'
+desc_differs "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = 2, ? / 2, 0) = 2) ['5'] (engine [2]; prev (none))" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = 2, ? / 2, 0) = 2)" '["5"]'
 eng_only "R6 stabilised: refuses at prepare - SELECT ID FROM T WHERE CAST(? AS INTEGER) = CASE ID WHEN 2 THEN ? ELSE 0 END ['2.4','2.4'] (engine [(none)]; prev 2)" "SELECT ID FROM T WHERE CAST(? AS INTEGER) = CASE ID WHEN 2 THEN ? ELSE 0 END" '["2.4","2.4"]'
-eng_only "R12 cap: K1: R7 answers (prev prepared then failed): SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 0 END + 1 = ? ['2.4','3'] (engine [2]; prev prepared then Dynamic SQL Error) -> 2 (prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 0 END + 1 = ?" '["2.4","3"]'
-eng_only "R12 cap: K1: R6 SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? + 1 ELSE 0 END = ? [2,3] -> 2 (describe gap recorded; prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? + 1 ELSE 0 END = ?" '[2,3]'
-eng_only "R12 cap: K1: R6 SELECT ID FROM T WHERE COALESCE(?, 0) = ? ['2','2'] -> 1;2;3 (prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE COALESCE(?, 0) = ?" '["2","2"]'
-eng_only "R12 cap: K1: R6 SELECT ID FROM T WHERE CASE WHEN ID = 2 THEN ? ELSE 0 END = ? ['2.4','2.4'] -> (none) (prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE CASE WHEN ID = 2 THEN ? ELSE 0 END = ?" '["2.4","2.4"]'
+both "R12 K1: R7 answers (prev prepared then failed): SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 0 END + 1 = ? ['2.4','3'] (engine [2]; prev prepared then Dynamic SQL Error) -> 2 (prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? ELSE 0 END + 1 = ?" '["2.4","3"]'
+desc_differs "R12 K1: R6 SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? + 1 ELSE 0 END = ? [2,3] -> 2 (describe gap recorded; prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN ? + 1 ELSE 0 END = ?" '[2,3]'
+both "R12 K1: R6 SELECT ID FROM T WHERE COALESCE(?, 0) = ? ['2','2'] -> 1;2;3 (prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE COALESCE(?, 0) = ?" '["2","2"]'
+both "R12 K1: R6 SELECT ID FROM T WHERE CASE WHEN ID = 2 THEN ? ELSE 0 END = ? ['2.4','2.4'] -> (none) (prev prepared then Dynamic SQL Error)" "SELECT ID FROM T WHERE CASE WHEN ID = 2 THEN ? ELSE 0 END = ?" '["2.4","2.4"]'
 both_refuse "R6 SELECT ID FROM T WHERE ID * ? = ? [1,2] (prev refused)" "SELECT ID FROM T WHERE ID * ? = ?" '[1,2]'
 recorded "R7 recorded: pre-existing - SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = 2.5 ['2.5'] -> 2 (describe gap recorded; prev (none)) (engine [2], this server [(none)]; prev (none))" "SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = 2.5" '["2.5"]' "(none)"
 recorded "R7 recorded: pre-existing - SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) + 0 = 2.5 ['2.5'] -> 2 (describe gap recorded; prev (none)) (engine [2], this server [(none)]; prev (none))" "SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) + 0 = 2.5" '["2.5"]' "(none)"
@@ -2405,11 +2405,11 @@ eng_only "R7 scope cut: refuses - SELECT ID FROM T WHERE -(-?) + 0 = -2147483649
 eng_only "R7 scope cut: refuses - SELECT ID FROM T WHERE -(-?) * 1 = 3 ['3'] -> 1;2;3 (prev refused) (engine [1;2;3]; prev refused)" "SELECT ID FROM T WHERE -(-?) * 1 = 3" '["3"]'
 eng_only "R7 scope cut: refuses - SELECT ID FROM T WHERE -(-?) + 0 = D ['1.5'] -> 1 (prev refused) (engine [1]; prev refused)" "SELECT ID FROM T WHERE -(-?) + 0 = D" '["1.5"]'
 eng_only "R7 scope cut: refuses - SELECT ID FROM T WHERE -(-?) - 0 = BI ['9'] -> 1 (prev refused) (engine [1]; prev refused)" "SELECT ID FROM T WHERE -(-?) - 0 = BI" '["9"]'
-eng_only "R12 cap: K4: R6 floor: SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?), 'a') = 'b' [null] -> (none) (describe gap recorded; prev (none))" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?), 'a') = 'b'" '[null]'
-eng_only "R12 cap: K4: R6 SELECT ID FROM T WHERE CASE ID WHEN 2 THEN TRIM(?) ELSE 'a' END = 'b' ['b '] -> 2 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN TRIM(?) ELSE 'a' END = 'b'" '["b "]'
-eng_only "R12 cap: K4: R6 SELECT ID FROM T WHERE NULLIF(TRIM(?), 'a') = 'b' ['b '] -> 1;2;3 (prev PANICKED)" "SELECT ID FROM T WHERE NULLIF(TRIM(?), 'a') = 'b'" '["b "]'
+eng_only "R12 K4: R6 floor: SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?), 'a') = 'b' [null] -> (none) (describe gap recorded; prev (none))" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?), 'a') = 'b'" '[null]'
+eng_only "R12 K4: R6 SELECT ID FROM T WHERE CASE ID WHEN 2 THEN TRIM(?) ELSE 'a' END = 'b' ['b '] -> 2 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE CASE ID WHEN 2 THEN TRIM(?) ELSE 'a' END = 'b'" '["b "]'
+eng_only "R12 K4: R6 SELECT ID FROM T WHERE NULLIF(TRIM(?), 'a') = 'b' ['b '] -> 1;2;3 (prev PANICKED)" "SELECT ID FROM T WHERE NULLIF(TRIM(?), 'a') = 'b'" '["b "]'
 desc_differs "R6 floor: SELECT ID FROM T WHERE IIF(ID = 2, TRIM(' ' FROM ?), 'a') = 'b' ['b '] -> 2 (describe gap recorded; prev 2)" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(' ' FROM ?), 'a') = 'b'" '["b "]'
-eng_only "R12 cap: K4: R6 SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?) || 'x', 'a') = 'bx' ['b '] -> 2 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?) || 'x', 'a') = 'bx'" '["b "]'
+eng_only "R12 K4: R6 SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?) || 'x', 'a') = 'bx' ['b '] -> 2 (describe gap recorded; prev PANICKED)" "SELECT ID FROM T WHERE IIF(ID = 2, TRIM(?) || 'x', 'a') = 'bx'" '["b "]'
 dml_rb "R6 floor: UPDATE T SET S = TRIM(?) WHERE ID = 1 [null] -> rb 1,;2,cd;3,ef (prev agreed)" "UPDATE T SET S = TRIM(?) WHERE ID = 1" '[null]' "SELECT ID, S FROM T ORDER BY ID"
 dml_rb "R6 UPDATE T SET S = TRIM(LEADING FROM ?) WHERE ID = 1 [' ab '] -> rb 1,ab ;2,cd;3,ef (prev PANICKED)" "UPDATE T SET S = TRIM(LEADING FROM ?) WHERE ID = 1" '[" ab "]' "SELECT ID, S FROM T ORDER BY ID"
 dml_rb "R6 UPDATE T SET S = TRIM(?) || 'x' WHERE ID = 1 [' ab '] -> rb 1,abx;2,cd;3,ef (prev PANICKED)" "UPDATE T SET S = TRIM(?) || 'x' WHERE ID = 1" '[" ab "]' "SELECT ID, S FROM T ORDER BY ID"
@@ -2501,12 +2501,12 @@ both "R8 Q1 floor: IIF(ID = 2, ? / 1, N) ['1.999999999999'] -> 3;2;4" "SELECT II
 # so the implicit position no longer carries the law: the previous
 # binary's wrong answer is back, recorded with the engine's raise
 # (measured three-way 2026-09-19, scratchpad r10fx/fail18.out)
-recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R8 Q1 IIF(ID = 2, ?, N) ['1.999999999999'] - engine raises out of range; this server and the previous binary answer 3;2;4" "SELECT IIF(ID = 2, ?, N) AS X FROM T ORDER BY ID" '["1.999999999999"]' '3;2;4'
-recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R8 Q1 COALESCE(?, N) ['1.999999999999'] - engine raises out of range; this server and the previous binary answer 2;2;2" "SELECT COALESCE(?, N) AS X FROM T ORDER BY ID" '["1.999999999999"]' '2;2;2'
-recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R8 Q1 WHERE IIF(ID = 2, ?, N) = 2 ['1.999999999999'] - engine raises out of range; this server and the previous binary answer 2" "SELECT ID FROM T WHERE IIF(ID = 2, ?, N) = 2 ORDER BY ID" '["1.999999999999"]' '2'
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R8 Q1 UPDATE T SET N = IIF(ID = 1, ?, N) WHERE ID = 1 ['1.999999999999'] - engine raises out of range; this server and the previous binary store 2" "UPDATE T SET N = IIF(ID = 1, ?, N) WHERE ID = 1" '["1.999999999999"]' "SELECT ID, N FROM T ORDER BY ID" 'dml=(none) rb=1,2;2,4;3,4'
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R8 Q1 UPDATE T SET N = ? || '' WHERE ID = 1 ['1.999999999999'] - engine raises out of range; this server and the previous binary store 2" "UPDATE T SET N = ? || '' WHERE ID = 1" '["1.999999999999"]' "SELECT ID, N FROM T ORDER BY ID" 'dml=(none) rb=1,2;2,4;3,4'
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R8 Q1 UPDATE T SET N = COALESCE(?, 0) WHERE ID = 1 ['1.999999999999'] - engine raises out of range; this server and the previous binary store 2" "UPDATE T SET N = COALESCE(?, 0) WHERE ID = 1" '["1.999999999999"]' "SELECT ID, N FROM T ORDER BY ID" 'dml=(none) rb=1,2;2,4;3,4'
+both_err "R8 Q1 IIF(ID = 2, ?, N) ['1.999999999999']" "SELECT IIF(ID = 2, ?, N) AS X FROM T ORDER BY ID" '["1.999999999999"]'
+both_err "R8 Q1 COALESCE(?, N) ['1.999999999999']" "SELECT COALESCE(?, N) AS X FROM T ORDER BY ID" '["1.999999999999"]'
+both_err "R8 Q1 WHERE IIF(ID = 2, ?, N) = 2 ['1.999999999999']" "SELECT ID FROM T WHERE IIF(ID = 2, ?, N) = 2 ORDER BY ID" '["1.999999999999"]'
+dml_rb_both_err "R8 Q1 UPDATE T SET N = IIF(ID = 1, ?, N) WHERE ID = 1 ['1.999999999999']" "UPDATE T SET N = IIF(ID = 1, ?, N) WHERE ID = 1" '["1.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb_both_err "R8 Q1 UPDATE T SET N = ? || '' WHERE ID = 1 ['1.999999999999']" "UPDATE T SET N = ? || '' WHERE ID = 1" '["1.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb_both_err "R8 Q1 UPDATE T SET N = COALESCE(?, 0) WHERE ID = 1 ['1.999999999999']" "UPDATE T SET N = COALESCE(?, 0) WHERE ID = 1" '["1.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
 
 # Q2: an exponent spelling into an exact NUMERIC - the parameter-free CAST
 both "R8 Q2: CAST('2.5e0' AS NUMERIC(9,2)) -> 2.5" "SELECT CAST('2.5e0' AS NUMERIC(9,2)) AS X FROM RDB\$DATABASE"
@@ -2543,26 +2543,26 @@ both_err "R8 Q2 control: CAST('1e+-1' AS NUMERIC(9,2))" "SELECT CAST('1e+-1' AS 
 recorded "R8 Q2 recorded: pre-existing - CAST('2.5e0' AS NUMERIC(38,2)) (an INT128 backing; the engine 2.5, both binaries Conversion error)" "SELECT CAST('2.5e0' AS NUMERIC(38,2)) AS X FROM RDB\$DATABASE" '[]' 'ERR'
 recorded "R8 Q2 recorded: pre-existing - CAST('0x10' AS NUMERIC(9,2)) (a hex text; the engine 16, both binaries Conversion error)" "SELECT CAST('0x10' AS NUMERIC(9,2)) AS X FROM RDB\$DATABASE" '[]' 'ERR'
 # ...under the compare-side rung (prev refused every one; the cut prepared then raised)
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? + 0 = NM ['2.5e0'] -> 3" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["2.5e0"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? + 0 = NM ['1e0'] -> 2" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["1e0"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? + 0 = NM ['3e2'] -> none" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["3e2"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? + 0 = NM ['1e-40'] -> none" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["1e-40"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: NM = ? + 0 ['25e-1'] -> 3" "SELECT ID FROM T WHERE NM = ? + 0 ORDER BY ID" '["25e-1"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? / 1 = NM ['0.25e1'] -> 3" "SELECT ID FROM T WHERE ? / 1 = NM ORDER BY ID" '["0.25e1"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? * 1.5 = 3.0 ['2e0'] -> 1;2;3" "SELECT ID FROM T WHERE ? * 1.5 = 3.0 ORDER BY ID" '["2e0"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? * 1 = N18 ['1e0'] -> none" "SELECT ID FROM TS WHERE ? * 1 = N18 ORDER BY ID" '["1e0"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? * 1 = N18 ['2.5E0'] -> 1" "SELECT ID FROM TS WHERE ? * 1 = N18 ORDER BY ID" '["2.5E0"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? + 0 = N41 ['250e-2'] -> 1" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["250e-2"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: IIF(? + 0 = NM, 1, 0) = 1 ['2.5e+0'] -> 3" "SELECT ID FROM T WHERE IIF(? + 0 = NM, 1, 0) = 1 ORDER BY ID" '["2.5e+0"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: ? + 0 = NM ['7.25e0'] -> 1" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["7.25e0"]'
+both "R12 R8 Q2: ? + 0 = NM ['2.5e0'] -> 3" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["2.5e0"]'
+both "R12 R8 Q2: ? + 0 = NM ['1e0'] -> 2" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["1e0"]'
+both "R12 R8 Q2: ? + 0 = NM ['3e2'] -> none" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["3e2"]'
+both "R12 R8 Q2: ? + 0 = NM ['1e-40'] -> none" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["1e-40"]'
+both "R12 R8 Q2: NM = ? + 0 ['25e-1'] -> 3" "SELECT ID FROM T WHERE NM = ? + 0 ORDER BY ID" '["25e-1"]'
+both "R12 R8 Q2: ? / 1 = NM ['0.25e1'] -> 3" "SELECT ID FROM T WHERE ? / 1 = NM ORDER BY ID" '["0.25e1"]'
+both "R12 R8 Q2: ? * 1.5 = 3.0 ['2e0'] -> 1;2;3" "SELECT ID FROM T WHERE ? * 1.5 = 3.0 ORDER BY ID" '["2e0"]'
+both "R12 R8 Q2: ? * 1 = N18 ['1e0'] -> none" "SELECT ID FROM TS WHERE ? * 1 = N18 ORDER BY ID" '["1e0"]'
+both "R12 R8 Q2: ? * 1 = N18 ['2.5E0'] -> 1" "SELECT ID FROM TS WHERE ? * 1 = N18 ORDER BY ID" '["2.5E0"]'
+both "R12 R8 Q2: ? + 0 = N41 ['250e-2'] -> 1" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["250e-2"]'
+both "R12 R8 Q2: IIF(? + 0 = NM, 1, 0) = 1 ['2.5e+0'] -> 3" "SELECT ID FROM T WHERE IIF(? + 0 = NM, 1, 0) = 1 ORDER BY ID" '["2.5e+0"]'
+both "R12 R8 Q2: ? + 0 = NM ['7.25e0'] -> 1" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["7.25e0"]'
 both_err "R8 Q2: ? + 0 = NM ['1e'] - conversion error on both" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["1e"]'
-boundary_err "R12 boundary: conversion error by design (K2): R8 Q2: UPDATE T SET N = 99 WHERE ? + 0 = NM ['2.5e0'] -> row 3" "UPDATE T SET N = 99 WHERE ? + 0 = NM" '["2.5e0"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R12 R8 Q2: UPDATE T SET N = 99 WHERE ? + 0 = NM ['2.5e0'] -> row 3" "UPDATE T SET N = 99 WHERE ? + 0 = NM" '["2.5e0"]' "SELECT ID, N FROM T ORDER BY ID"
 both "R8 Q2: CAST(? AS NUMERIC(9,2)) = NM ['2.5e0'] -> 3 (both binaries raised)" "SELECT ID FROM T WHERE CAST(? AS NUMERIC(9,2)) = NM ORDER BY ID" '["2.5e0"]'
 # (the exponent read is a written CAST's and a compare rung's; an OPERAND
 # keeps the previous binary's conversion error - round 10)
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R8 Q2 UPDATE T SET NM = ? + 0 WHERE ID = 1 ['2.5e0'] - engine stores 2.5; this server and the previous binary fail (conversion error)" "UPDATE T SET NM = ? + 0 WHERE ID = 1" '["2.5e0"]' "SELECT ID, NM FROM T ORDER BY ID" 'dml=ERR rb=1,7.25;2,1;3,2.5'
+dml_rb "R8 Q2 UPDATE T SET NM = ? + 0 WHERE ID = 1 ['2.5e0']" "UPDATE T SET NM = ? + 0 WHERE ID = 1" '["2.5e0"]' "SELECT ID, NM FROM T ORDER BY ID"
 dml_rb "R8 Q2: UPDATE T SET NM = CAST(? AS NUMERIC(9,2)) WHERE ID = 1 ['2.555e0'] -> 1,2.56" "UPDATE T SET NM = CAST(? AS NUMERIC(9,2)) WHERE ID = 1" '["2.555e0"]' "SELECT ID, NM FROM T ORDER BY ID"
-recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R8 Q2 IIF(ID = 2, ? + 0, NM) ['25e-1'] - engine 7.25;2.5;2.5; this server and the previous binary fail (conversion error)" "SELECT IIF(ID = 2, ? + 0, NM) AS X FROM T ORDER BY ID" '["25e-1"]' 'ERR'
+both "R8 Q2 IIF(ID = 2, ? + 0, NM) ['25e-1']" "SELECT IIF(ID = 2, ? + 0, NM) AS X FROM T ORDER BY ID" '["25e-1"]'
 
 # Q3: `? * ?` under a 2/4-byte slot multiplies in INT64
 both_err "R8 Q3: ? * ? = 4 [3037000500, 3037000500] - Integer overflow on both" "SELECT ID FROM T WHERE ? * ? = 4 ORDER BY ID" '[3037000500, 3037000500]'
@@ -2604,7 +2604,7 @@ dml_rb_both_err "R8 Q4: UPDATE T SET N = 99 WHERE IIF(ID = 2, COALESCE(?, 'x'), 
 dml_rb "R8 Q4: UPDATE T SET N = 99 WHERE IIF(ID = 2, COALESCE(?, 'x'), 0) = 2 ['2'] -> row 2" "UPDATE T SET N = 99 WHERE IIF(ID = 2, COALESCE(?, 'x'), 0) = 2" '["2"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb_both_err "R8 Q4: UPDATE T SET S = COALESCE(?, 'x') WHERE ID = 1 ['abc'] (the previous binary stored abc)" "UPDATE T SET S = COALESCE(?, 'x') WHERE ID = 1" '["abc"]' "SELECT ID, S FROM T ORDER BY ID"
 dml_rb "R8 Q4 floor: UPDATE T SET S = COALESCE(?, 'x') WHERE ID = 1 ['a'] -> 1,a" "UPDATE T SET S = COALESCE(?, 'x') WHERE ID = 1" '["a"]' "SELECT ID, S FROM T ORDER BY ID"
-recorded "R8 Q4 recorded: pre-existing - COALESCE(?, 'x') = 'x' ['abc'] -> none (the top-level COALESCE of the projection router carries no check; the engine string right truncation; prev none)" "SELECT ID FROM T WHERE COALESCE(?, 'x') = 'x' ORDER BY ID" '["abc"]' '(none)'
+both_err "R8 Q4 COALESCE(?, 'x') = 'x' ['abc']" "SELECT ID FROM T WHERE COALESCE(?, 'x') = 'x' ORDER BY ID" '["abc"]'
 both "4o fixture survived the round-8 DML cells (T)" "SELECT ID, N, NM, BI, S FROM T ORDER BY ID"
 both "4o fixture survived the round-8 DML cells (TS)" "SELECT ID, SM, N18, N10, N41, I1 FROM TS ORDER BY ID"
 panic_free "R8 section 4o ran without a server panic"
@@ -2634,9 +2634,9 @@ dml_rb "floor: R9 P1 MERGE WHEN NOT MATCHED INSERT (ID, SM) VALUES (9, ? + 1) ['
 dml_rb "floor: R9 P1 MERGE WHEN NOT MATCHED INSERT (ID, NM, NN) VALUES (9, ? * 2, 1) ['4.999999999999'] -> 9,10" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 99 WHEN NOT MATCHED THEN INSERT (ID, NM, NN) VALUES (9, ? * 2, 1)" '["4.999999999999"]' "SELECT ID, NM FROM T ORDER BY ID"
 dml_rb "floor: R9 P1 MERGE USING (SELECT ..) S WHEN MATCHED UPDATE SET N = ? + 1 ['4.999999999999'] -> 6" "MERGE INTO T USING (SELECT 1 AS K FROM RDB\$DATABASE) S ON T.ID = S.K WHEN MATCHED THEN UPDATE SET N = ? + 1" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb "floor: R9 P1 MERGE USING (SELECT ..) S WHEN MATCHED UPDATE SET N = -? ['4.999999999999'] -> -5" "MERGE INTO T USING (SELECT 1 AS K FROM RDB\$DATABASE) S ON T.ID = S.K WHEN MATCHED THEN UPDATE SET N = -?" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P1 MERGE SET N = ? ['1.999999999999'] (a MERGE value marker) - engine raises out of range; this server and the previous binary store 2" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = ?" '["1.999999999999"]' "SELECT ID, N FROM T ORDER BY ID" 'dml=(none) rb=1,2;2,4;3,4'
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P1 MERGE SET N = COALESCE(?, 0) ['4.999999999999'] (a COALESCE value arm) - engine raises out of range; this server and the previous binary store 5" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = COALESCE(?, 0)" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID" 'dml=(none) rb=1,5;2,4;3,4'
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P1 MERGE SET N = COALESCE(?, 0) + 1 ['4.999999999999'] (the arm, not the add) - engine raises out of range; this server and the previous binary store 6" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = COALESCE(?, 0) + 1" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID" 'dml=(none) rb=1,6;2,4;3,4'
+dml_rb_both_err "R9 P1 MERGE SET N = ? ['1.999999999999'] (a MERGE value marker)" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = ?" '["1.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb_both_err "R9 P1 MERGE SET N = COALESCE(?, 0) ['4.999999999999'] (a COALESCE value arm)" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = COALESCE(?, 0)" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb_both_err "R9 P1 MERGE SET N = COALESCE(?, 0) + 1 ['4.999999999999'] (the arm, not the add)" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = COALESCE(?, 0) + 1" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb "R9 P1 control MERGE SET N = ? ['2']" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = ?" '["2"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb "R9 P1 control MERGE SET N = ? + 1 ['2']" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = ? + 1" '["2"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb_recorded "R9 P1 recorded MERGE SET BI = ? + 1 ['1.9999999999999999999'] (engine reads an add at int64; both binaries at int128)" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET BI = ? + 1" '["1.9999999999999999999"]' "SELECT ID, BI FROM T ORDER BY ID" 'dml=(none) rb=1,3;2,8;3,7'
@@ -2654,16 +2654,16 @@ dml_rb "floor: R9 P1 UPDATE <trigger view> SET NM = -? * 2 ['4.999999999999'] ->
 dml_rb "floor: R9 P1 INSERT INTO <trigger view> (ID, N) VALUES (9, ? + 1) ['4.999999999999'] -> 9,6" "INSERT INTO VT (ID, N) VALUES (9, ? + 1)" '["4.999999999999"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
 dml_rb "floor: R9 P1 UPDATE <trigger view> SET N = ? + 1, BI = ? (two generated casts, text order)" "UPDATE VT SET N = ? + 1, BI = ? WHERE ID = 1" '["4.999999999999", "4.999999999999"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
 dml_rb "floor: R9 P1 UPDATE <trigger view> SET N = ? + 1 WHERE ID = ? (a WHERE ? after the generated one)" "UPDATE VT SET N = ? + 1 WHERE ID = ?" '["4.999999999999", "1"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P1 UPDATE <trigger view> SET N = ? ['4.999999999999'] (a generated value cast) - engine raises out of range; this server and the previous binary store 5" "UPDATE VT SET N = ? WHERE ID = 1" '["4.999999999999"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID" 'dml=(none) rb=1,5,7.25,9;2,4,1,8;3,4,2.5,7'
+dml_rb_both_err "R9 P1 UPDATE <trigger view> SET N = ? ['4.999999999999'] (a generated value cast)" "UPDATE VT SET N = ? WHERE ID = 1" '["4.999999999999"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
 dml_rb_both_err "R9 P1 control UPDATE <trigger view> SET N = CAST(? AS INTEGER) + 1 ['4.999999999999'] (the statement's own CAST keeps the gate)" "UPDATE VT SET N = CAST(? AS INTEGER) + 1 WHERE ID = 1" '["4.999999999999"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P1 UPDATE <trigger view> SET N = NULLIF(?, 0) ['4.999999999999'] - engine raises out of range; this server and the previous binary store 5" "UPDATE VT SET N = NULLIF(?, 0) WHERE ID = 1" '["4.999999999999"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID" 'dml=(none) rb=1,5,7.25,9;2,4,1,8;3,4,2.5,7'
+dml_rb_both_err "R9 P1 UPDATE <trigger view> SET N = NULLIF(?, 0) ['4.999999999999']" "UPDATE VT SET N = NULLIF(?, 0) WHERE ID = 1" '["4.999999999999"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
 dml_rb "R9 P1 control UPDATE <trigger view> SET N = ? + 1 ['2']" "UPDATE VT SET N = ? + 1 WHERE ID = 1" '["2"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
-dml_rb_recorded "R9 P1 recorded UPDATE <trigger view> SET BI = ? + 1 ['1.9999999999999999999'] (engine reads an add at int64; both binaries at int128)" "UPDATE VT SET BI = ? + 1 WHERE ID = 1" '["1.9999999999999999999"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID" 'dml=(none) rb=1,3,7.25,3;2,4,1,8;3,4,2.5,7'
+dml_rb_both_err "R9 P1 UPDATE <trigger view> SET BI = ? + 1 ['1.9999999999999999999']" "UPDATE VT SET BI = ? + 1 WHERE ID = 1" '["1.9999999999999999999"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
 dml_rb "floor: R9 P1 census UPDATE SET N = ? + 1 ['4.999999999999'] (the DML router, round 8's repair)" "UPDATE T SET N = ? + 1 WHERE ID = 1" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb "floor: R9 P1 census INSERT VALUES (9, ? + 1, 1) ['4.999999999999']" "INSERT INTO T (ID, N, NN) VALUES (9, ? + 1, 1)" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb "floor: R9 P1 census UPDATE OR INSERT .. VALUES (1, ? + 1, 5) ['4.999999999999']" "UPDATE OR INSERT INTO T (ID, N, NN) VALUES (1, ? + 1, 5) MATCHING (ID)" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb "floor: R9 P1 census UPDATE .. RETURNING N, SET N = ? + 1 ['4.999999999999']" "UPDATE T SET N = ? + 1 WHERE ID = 1 RETURNING N" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
-recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P1 census LAG(N, 1, '4.999999999999') (an implicit cast of the default) - engine raises out of range; this server and the previous binary answer 5;3;4" "SELECT LAG(N, 1, '4.999999999999') OVER (ORDER BY ID) FROM T" '[]' '5;3;4'
+both_err "R9 P1 census LAG(N, 1, '4.999999999999') (an implicit cast of the default)" "SELECT LAG(N, 1, '4.999999999999') OVER (ORDER BY ID) FROM T" '[]'
 both_err "R9 P1 census compare rung ? + 1 = N ['1.9999999999999999999'] (an OPERATOR read keeps the gate at its width)" "SELECT ID FROM T WHERE ? + 1 = N" '["1.9999999999999999999"]'
 both "R9 P1 census compare rung ? + 1 = N ['4.999999999999']" "SELECT ID FROM T WHERE ? + 1 = N" '["4.999999999999"]'
 both "R9 P1 census select list IIF(ID = 2, ? + 1, N) ['4.999999999999']" "SELECT IIF(ID = 2, ? + 1, N) FROM T" '["4.999999999999"]'
@@ -2679,24 +2679,24 @@ dml_rb_both_err "R9 P2 UPDATE T SET BI = ? WHERE ID = 1 [\"2.0000000000000000000
 dml_rb_both_err "R9 P2 UPDATE T SET NM = ? WHERE ID = 1 [\"2.50000000000e0\"]" "UPDATE T SET NM = ? WHERE ID = 1" '["2.50000000000e0"]' "SELECT ID, NM FROM T ORDER BY ID"
 dml_rb_both_err "R9 P2 INSERT INTO T (ID, N, NN) VALUES (9, ?, 1) [\"2.00000000000e0\"]" "INSERT INTO T (ID, N, NN) VALUES (9, ?, 1)" '["2.00000000000e0"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb_both_err "R9 P2 UPDATE T SET N = CAST(? AS VARCHAR(40)) WHERE ID = 1 [\"2.00000000000e0\"]" "UPDATE T SET N = CAST(? AS VARCHAR(40)) WHERE ID = 1" '["2.00000000000e0"]' "SELECT ID, N FROM T ORDER BY ID"
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P2 MERGE .. SET N = ? [\"2.00000000000e0\"] - engine raises out of range; this server and the previous binary store 2" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = ?" '["2.00000000000e0"]' "SELECT ID, N FROM T ORDER BY ID" 'dml=(none) rb=1,2;2,4;3,4'
+dml_rb_both_err "R9 P2 MERGE .. SET N = ? [\"2.00000000000e0\"]" "MERGE INTO T USING RDB\$DATABASE ON T.ID = 1 WHEN MATCHED THEN UPDATE SET N = ?" '["2.00000000000e0"]' "SELECT ID, N FROM T ORDER BY ID"
 # (the STORE path reads as the previous binary did - round 10: the
 # trailing-zero forgiveness had answered a text past the engine's 22-byte
 # SMALLINT buffer, `SET SM = ?` ['1.000000000000000000000'] wrote 1)
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P2 UPDATE T SET N = ? WHERE ID = 1 [\"2.00000000000\"] - engine stores 2; this server and the previous binary fail" "UPDATE T SET N = ? WHERE ID = 1" '["2.00000000000"]' "SELECT ID, N FROM T ORDER BY ID" 'dml=ERR rb=1,3;2,4;3,4'
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P2 UPDATE T SET N = ? WHERE ID = 1 [\" 2.00000000000\"] - engine stores 2; this server and the previous binary fail" "UPDATE T SET N = ? WHERE ID = 1" '[" 2.00000000000"]' "SELECT ID, N FROM T ORDER BY ID" 'dml=ERR rb=1,3;2,4;3,4'
+dml_rb "R9 P2 UPDATE T SET N = ? WHERE ID = 1 [\"2.00000000000\"]" "UPDATE T SET N = ? WHERE ID = 1" '["2.00000000000"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R9 P2 UPDATE T SET N = ? WHERE ID = 1 [\" 2.00000000000\"]" "UPDATE T SET N = ? WHERE ID = 1" '[" 2.00000000000"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb "R9 P2 UPDATE TS SET SM = ? WHERE ID = 1 [\"1.0e0\"]" "UPDATE TS SET SM = ? WHERE ID = 1" '["1.0e0"]' "SELECT ID, SM FROM TS ORDER BY ID"
 dml_rb "R9 P2 UPDATE TS SET SM = ? WHERE ID = 1 [\"3.2767e4\"]" "UPDATE TS SET SM = ? WHERE ID = 1" '["3.2767e4"]' "SELECT ID, SM FROM TS ORDER BY ID"
 dml_rb "R9 P2 UPDATE T SET NM = ? WHERE ID = 1 [\"2.5000000e0\"]" "UPDATE T SET NM = ? WHERE ID = 1" '["2.5000000e0"]' "SELECT ID, NM FROM T ORDER BY ID"
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P2 UPDATE T SET BI = ? WHERE ID = 1 [\"2.0000000000000000000\"] - engine stores 2; this server and the previous binary fail" "UPDATE T SET BI = ? WHERE ID = 1" '["2.0000000000000000000"]' "SELECT ID, BI FROM T ORDER BY ID" 'dml=ERR rb=1,9;2,8;3,7'
+dml_rb "R9 P2 UPDATE T SET BI = ? WHERE ID = 1 [\"2.0000000000000000000\"]" "UPDATE T SET BI = ? WHERE ID = 1" '["2.0000000000000000000"]' "SELECT ID, BI FROM T ORDER BY ID"
 dml_rb_both_refuse "R9 P2 UPDATE T SET N = '2.00000000000e0' (a literal)" "UPDATE T SET N = '2.00000000000e0' WHERE ID = 1" '[]' "SELECT ID, N FROM T ORDER BY ID"
 both_err "R9 P2 SELECT ID FROM T WHERE ? + 1 = N [\"3.00000000000000000000e0\"]" "SELECT ID FROM T WHERE ? + 1 = N" '["3.00000000000000000000e0"]'
 both_err "R9 P2 SELECT ID FROM T WHERE N = ? - 1 [\"3.00000000000000000000e0\"]" "SELECT ID FROM T WHERE N = ? - 1" '["3.00000000000000000000e0"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P2 SELECT ID FROM T WHERE ? + 1 = N [\"3.00000000000000000000\"]" "SELECT ID FROM T WHERE ? + 1 = N" '["3.00000000000000000000"]'
+both "R12 R9 P2 SELECT ID FROM T WHERE ? + 1 = N [\"3.00000000000000000000\"]" "SELECT ID FROM T WHERE ? + 1 = N" '["3.00000000000000000000"]'
 both_err "R9 P2 SELECT CAST(? AS INTEGER) FROM RDB\$DATABASE [\"2.00000000000e0\"]" "SELECT CAST(? AS INTEGER) FROM RDB\$DATABASE" '["2.00000000000e0"]'
 both_err "R9 P2 SELECT CAST('2.00000000000e0' AS INTEGER) FROM RDB\$DATABASE []" "SELECT CAST('2.00000000000e0' AS INTEGER) FROM RDB\$DATABASE" '[]'
-recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P2 SELECT ID FROM T WHERE IIF(ID = 2, ?, N) = 2 [\"2.00000000000e0\"] - engine raises out of range; this server and the previous binary answer 2" "SELECT ID FROM T WHERE IIF(ID = 2, ?, N) = 2" '["2.00000000000e0"]' '2'
-recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R9 P2 SELECT LAG(N, 1, '2.00000000000e0') OVER (ORDER BY ID) FROM T [] - engine raises out of range; this server and the previous binary answer 2;3;4" "SELECT LAG(N, 1, '2.00000000000e0') OVER (ORDER BY ID) FROM T" '[]' '2;3;4'
+both_err "R9 P2 SELECT ID FROM T WHERE IIF(ID = 2, ?, N) = 2 [\"2.00000000000e0\"]" "SELECT ID FROM T WHERE IIF(ID = 2, ?, N) = 2" '["2.00000000000e0"]'
+both_err "R9 P2 SELECT LAG(N, 1, '2.00000000000e0') OVER (ORDER BY ID) FROM T []" "SELECT LAG(N, 1, '2.00000000000e0') OVER (ORDER BY ID) FROM T" '[]'
 both "R9 P2 SELECT CAST(? AS INTEGER) FROM RDB\$DATABASE [\"2.00000000000\"]" "SELECT CAST(? AS INTEGER) FROM RDB\$DATABASE" '["2.00000000000"]'
 both_err "R9 P3 ? * N = 12 [\"4611686018427387904\"]" "SELECT ID FROM T WHERE ? * N = 12" '["4611686018427387904"]'
 both_err "R9 P3 ? * N = 12 [4611686018427387904]" "SELECT ID FROM T WHERE ? * N = 12" '[4611686018427387904]'
@@ -2744,33 +2744,33 @@ both_err "R9 P4 SELECT ID FROM T WHERE IIF(ID = 2, COALESCE(?, 'xyz'), 'q') = 'a
 both "R9 P4 SELECT ID FROM T WHERE CASE WHEN ID = 2 THEN COALESCE(?, 'x') ELSE 'q' END = 'q' [\"\\u00e9\\u00e9\"]" "SELECT ID FROM T WHERE CASE WHEN ID = 2 THEN COALESCE(?, 'x') ELSE 'q' END = 'q'" '["\u00e9\u00e9"]'
 both "R9 P4 SELECT ID FROM T WHERE IIF(ID = 2, COALESCE(?, 'x'), 'q') = 'x' [\"\\u00e9\\u00e9\"]" "SELECT ID FROM T WHERE IIF(ID = 2, COALESCE(?, 'x'), 'q') = 'x'" '["\u00e9\u00e9"]'
 both_err "R9 P4 SELECT ID FROM T WHERE IIF(ID = 2, COALESCE(?, 'x'), 'q') = 'x' [\"\\u00e9\\u00e9\\u00e9\"]" "SELECT ID FROM T WHERE IIF(ID = 2, COALESCE(?, 'x'), 'q') = 'x'" '["\u00e9\u00e9\u00e9"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE BI = ? * 1 [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE BI = ? * 1" '["8.9999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? * 1 = BI [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE ? * 1 = BI" '["8.9999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? / 1 = BI [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE ? / 1 = BI" '["8.9999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? * 2 = BI [\"2.49999999999999999999\"]" "SELECT ID FROM T WHERE ? * 2 = BI" '["2.49999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE BI = ? * 2 - 9 [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE BI = ? * 2 - 9" '["8.9999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? * 1 = BI [\"9223372036854775808\"]" "SELECT ID FROM T WHERE ? * 1 = BI" '["9223372036854775808"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? * 1 = BI [\"3e20\"]" "SELECT ID FROM T WHERE ? * 1 = BI" '["3e20"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? * 1.5 = 3.0 [\"300000000000000000000\"]" "SELECT ID FROM T WHERE ? * 1.5 = 3.0" '["300000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? * 1.5 = 3.0 [\"3e20\"]" "SELECT ID FROM T WHERE ? * 1.5 = 3.0" '["3e20"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE BI = ? * 1 [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE BI = ? * 1" '["8.9999999999999999999"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? * 1 = BI [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE ? * 1 = BI" '["8.9999999999999999999"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? / 1 = BI [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE ? / 1 = BI" '["8.9999999999999999999"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? * 2 = BI [\"2.49999999999999999999\"]" "SELECT ID FROM T WHERE ? * 2 = BI" '["2.49999999999999999999"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE BI = ? * 2 - 9 [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE BI = ? * 2 - 9" '["8.9999999999999999999"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? * 1 = BI [\"9223372036854775808\"]" "SELECT ID FROM T WHERE ? * 1 = BI" '["9223372036854775808"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? * 1 = BI [\"3e20\"]" "SELECT ID FROM T WHERE ? * 1 = BI" '["3e20"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? * 1.5 = 3.0 [\"300000000000000000000\"]" "SELECT ID FROM T WHERE ? * 1.5 = 3.0" '["300000000000000000000"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? * 1.5 = 3.0 [\"3e20\"]" "SELECT ID FROM T WHERE ? * 1.5 = 3.0" '["3e20"]'
 both "R9 P5 SELECT ID FROM T WHERE ? * 1.5 = 3.0 [\"2\"]" "SELECT ID FROM T WHERE ? * 1.5 = 3.0" '["2"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? * BI = 18 [\"1.9999999999999999999\"]" "SELECT ID FROM T WHERE ? * BI = 18" '["1.9999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? / BI = 1 [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE ? / BI = 1" '["8.9999999999999999999"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? * BI = 18 [\"1.9999999999999999999\"]" "SELECT ID FROM T WHERE ? * BI = 18" '["1.9999999999999999999"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? / BI = 1 [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE ? / BI = 1" '["8.9999999999999999999"]'
 both_err "R9 P5 SELECT ID FROM T WHERE ? + 0 = BI [\"8.9999999999999999999\"]" "SELECT ID FROM T WHERE ? + 0 = BI" '["8.9999999999999999999"]'
 both "R9 P5 SELECT ID FROM T WHERE ? * 1 = BI [9]" "SELECT ID FROM T WHERE ? * 1 = BI" '[9]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"3e20\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["3e20"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"2.49999999999999999999\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["2.49999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"300000000000000000000\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["300000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"25e-1\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["25e-1"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM TS WHERE ? * ? = N18 [\"9223372036854775807\", \"1\"]" "SELECT ID FROM TS WHERE ? * ? = N18" '["9223372036854775807", "1"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM TS WHERE ? * ? = N10 [\"-9223372036854775808\", \"-1\"]" "SELECT ID FROM TS WHERE ? * ? = N10" '["-9223372036854775808", "-1"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? + 0 = NM [\"0x10\"]" "SELECT ID FROM T WHERE ? + 0 = NM" '["0x10"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"0x10\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["0x10"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? + 0 = N [\"0xFFFFFFFFFFFFFFFF\"]" "SELECT ID FROM T WHERE ? + 0 = N" '["0xFFFFFFFFFFFFFFFF"]'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 SELECT ID FROM T WHERE ? + 0 = N [\"0x8000000000000000\"]" "SELECT ID FROM T WHERE ? + 0 = N" '["0x8000000000000000"]'
+both "R12 R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"3e20\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["3e20"]'
+both "R12 R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"2.49999999999999999999\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["2.49999999999999999999"]'
+both "R12 R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"300000000000000000000\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["300000000000000000000"]'
+both "R12 R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"25e-1\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["25e-1"]'
+both "R12 R9 P5 SELECT ID FROM TS WHERE ? * ? = N18 [\"9223372036854775807\", \"1\"]" "SELECT ID FROM TS WHERE ? * ? = N18" '["9223372036854775807", "1"]'
+both "R12 R9 P5 SELECT ID FROM TS WHERE ? * ? = N10 [\"-9223372036854775808\", \"-1\"]" "SELECT ID FROM TS WHERE ? * ? = N10" '["-9223372036854775808", "-1"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? + 0 = NM [\"0x10\"]" "SELECT ID FROM T WHERE ? + 0 = NM" '["0x10"]'
+both "R12 R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"0x10\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["0x10"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? + 0 = N [\"0xFFFFFFFFFFFFFFFF\"]" "SELECT ID FROM T WHERE ? + 0 = N" '["0xFFFFFFFFFFFFFFFF"]'
+both "R12 R9 P5 SELECT ID FROM T WHERE ? + 0 = N [\"0x8000000000000000\"]" "SELECT ID FROM T WHERE ? + 0 = N" '["0x8000000000000000"]'
 recorded "R9 P5 SELECT ID FROM TS WHERE ? * 1 = N18 [\"0x10000000000000000\"]" "SELECT ID FROM TS WHERE ? * 1 = N18" '["0x10000000000000000"]' 'ERR'
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 UPDATE .. WHERE ? * 1 = BI ['8.9999999999999999999']" "UPDATE T SET S = 'z' WHERE ? * 1 = BI" '["8.9999999999999999999"]' "SELECT ID, S FROM T ORDER BY ID"
-boundary_err "R12 boundary: conversion error by design (K2): R9 P5 DELETE .. WHERE ? / 1 = BI ['8.9999999999999999999']" "DELETE FROM T WHERE ? / 1 = BI" '["8.9999999999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R12 R9 P5 UPDATE .. WHERE ? * 1 = BI ['8.9999999999999999999']" "UPDATE T SET S = 'z' WHERE ? * 1 = BI" '["8.9999999999999999999"]' "SELECT ID, S FROM T ORDER BY ID"
+dml_rb "R12 R9 P5 DELETE .. WHERE ? / 1 = BI ['8.9999999999999999999']" "DELETE FROM T WHERE ? / 1 = BI" '["8.9999999999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
 
 echo "-- 4q. ROUND 10 PINS (back to the previous binary by construction; every helper chosen from the three-way measurement against /tmp/fcwire-prev-c34c1c8, scratchpad r10fx/pin10.out) --"
 # V3: a `?` in a CONDITION of a MERGE or trigger-view value is refused at
@@ -2787,20 +2787,20 @@ dml_rb_desc_differs "floor: R10 V3 control UPDATE <trigger view> SET N = NULLIF(
 # implicit integer cast over a `?` is refused at prepare: the cast's
 # previous-binary reading would be a NEW wrong answer there (measured:
 # ['4.999999999999', '1'] stored 5 where the engine raises)
-dml_rb_eng_raises_fc_refuses "R10 mixed UPDATE T SET N = COALESCE(?, 0) WHERE ID * ? = 1 ['4.999999999999', '1'] (round 10: refuses; the engine raises)" "UPDATE T SET N = COALESCE(?, 0) WHERE ID * ? = 1" '["4.999999999999","1"]' "SELECT ID, N FROM T ORDER BY ID"
-dml_rb_eng_only "R10 mixed UPDATE T SET N = COALESCE(?, 0) WHERE ID * ? = 1 ['2', '1'] (round 10: refuses; engine 2)" "UPDATE T SET N = COALESCE(?, 0) WHERE ID * ? = 1" '["2","1"]' "SELECT ID, N FROM T ORDER BY ID"
-dml_rb_eng_raises_fc_refuses "R10 mixed UPDATE T SET N = IIF(? = 5, ?, 7) ['5', '4.999999999999'] (round 10: refuses; the engine raises)" "UPDATE T SET N = IIF(? = 5, ?, 7) WHERE ID = 1" '["5","4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
-eng_raises_fc_refuses "R10 mixed SELECT IIF(ID = ?, ?, N) ['2', '4.999999999999'] (round 10: refuses; the engine raises)" "SELECT IIF(ID = ?, ?, N) AS X FROM T ORDER BY ID" '["2","4.999999999999"]'
+dml_rb_both_err "R10 mixed UPDATE T SET N = COALESCE(?, 0) WHERE ID * ? = 1 ['4.999999999999', '1'] (round 10: refuses; the engine raises)" "UPDATE T SET N = COALESCE(?, 0) WHERE ID * ? = 1" '["4.999999999999","1"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R10 mixed UPDATE T SET N = COALESCE(?, 0) WHERE ID * ? = 1 ['2', '1'] (round 10: refuses; engine 2)" "UPDATE T SET N = COALESCE(?, 0) WHERE ID * ? = 1" '["2","1"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb_both_err "R10 mixed UPDATE T SET N = IIF(? = 5, ?, 7) ['5', '4.999999999999'] (round 10: refuses; the engine raises)" "UPDATE T SET N = IIF(? = 5, ?, 7) WHERE ID = 1" '["5","4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
+both_err "R10 mixed SELECT IIF(ID = ?, ?, N) ['2', '4.999999999999'] (round 10: refuses; the engine raises)" "SELECT IIF(ID = ?, ?, N) AS X FROM T ORDER BY ID" '["2","4.999999999999"]'
 dml_rb "floor: R10 mixed control UPDATE T SET N = COALESCE(?, 0) WHERE ID = ? ['2', '1'] (the classic WHERE ? - the previous binary's statement)" "UPDATE T SET N = COALESCE(?, 0) WHERE ID = ?" '["2","1"]' "SELECT ID, N FROM T ORDER BY ID"
-dml_rb_eng_only "R12 cap: K1: R10 mixed control UPDATE T SET N = ? WHERE ID * ? = 1 ['2', '1'] (a bare value is the store path, not an implicit cast)" "UPDATE T SET N = ? WHERE ID * ? = 1" '["2","1"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R12 K1: R10 mixed control UPDATE T SET N = ? WHERE ID * ? = 1 ['2', '1'] (a bare value is the store path, not an implicit cast)" "UPDATE T SET N = ? WHERE ID * ? = 1" '["2","1"]' "SELECT ID, N FROM T ORDER BY ID"
 # V2: a compare rung forgives trailing fraction zeros only when they END
 # the text; the store path reads as the previous binary did
 both_err "R10 V2 ? - 0 = NM ['7.2500000000000000000 '] (a trailing blank stops the zero run)" "SELECT ID FROM T WHERE ? - 0 = NM ORDER BY ID" '["7.2500000000000000000 "]'
-boundary_err "R12 boundary: conversion error by design (K2): R10 V2 ? - 0 = NM ['7.2500000000000000000'] -> 1" "SELECT ID FROM T WHERE ? - 0 = NM ORDER BY ID" '["7.2500000000000000000"]'
+both "R12 R10 V2 ? - 0 = NM ['7.2500000000000000000'] -> 1" "SELECT ID FROM T WHERE ? - 0 = NM ORDER BY ID" '["7.2500000000000000000"]'
 both_err "R10 V2 ? + 0 = N ['3.0000000000000000000 ']" "SELECT ID FROM T WHERE ? + 0 = N ORDER BY ID" '["3.0000000000000000000 "]'
-boundary_err "R12 boundary: conversion error by design (K2): R10 V2 ? + 0 = SM ['1.000000000000000000000'] -> none (a compare rung reads at int64, never the 22-byte SMALLINT buffer)" "SELECT ID FROM TS WHERE ? + 0 = SM ORDER BY ID" '["1.000000000000000000000"]'
+both "R12 R10 V2 ? + 0 = SM ['1.000000000000000000000'] -> none (a compare rung reads at int64, never the 22-byte SMALLINT buffer)" "SELECT ID FROM TS WHERE ? + 0 = SM ORDER BY ID" '["1.000000000000000000000"]'
 dml_rb_both_err "R10 V2 UPDATE TS SET SM = ? ['1.000000000000000000000'] (past the 22-byte buffer: both raise; round 9 wrote 1)" "UPDATE TS SET SM = ? WHERE ID = 1" '["1.000000000000000000000"]' "SELECT ID, SM FROM TS ORDER BY ID"
-dml_rb_recorded "recorded: pre-existing (round 10 - the previous binary's reading is back): R10 V2 UPDATE TS SET SM = ? ['1.00000000000000000000'] - engine stores 1; this server and the previous binary fail" "UPDATE TS SET SM = ? WHERE ID = 1" '["1.00000000000000000000"]' "SELECT ID, SM FROM TS ORDER BY ID" 'dml=ERR rb=1,2;2,-32768;3,3'
+dml_rb "R10 V2 UPDATE TS SET SM = ? ['1.00000000000000000000']" "UPDATE TS SET SM = ? WHERE ID = 1" '["1.00000000000000000000"]' "SELECT ID, SM FROM TS ORDER BY ID"
 # V1: the gate is a WRITTEN cast's (the DML router's too), and a value arm
 # beside a WIDER sibling reads as the engine and the previous binary do
 dml_rb_both_err "R10 V1 UPDATE T SET N = CAST(? AS INTEGER) + 1 ['4.999999999999'] (the written cast reads the text; both raise)" "UPDATE T SET N = CAST(? AS INTEGER) + 1 WHERE ID = 1" '["4.999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
@@ -2814,16 +2814,16 @@ echo "-- 4r. ROUND 11 PINS (a negated whole side refuses; the engine's alignment
 # prepare, as the previous binary refused every one - the engine's negate
 # reads a text with its own digit-accumulating double (16 nines match the
 # 4 rows, 18 do not), which no law here models
-eng_only "R11 W1 -? = -N ['3.9999999999999999'] (round 11: refuses; the engine's accumulating double)" "SELECT ID FROM T WHERE -? = -N ORDER BY ID" '["3.9999999999999999"]'
-eng_only "R11 W1 -? = -N ['3.999999999999999999'] (round 11: refuses)" "SELECT ID FROM T WHERE -? = -N ORDER BY ID" '["3.999999999999999999"]'
-eng_only "R11 W1 N = -(-?) ['3.9999999999999999'] (round 11: refuses)" "SELECT ID FROM T WHERE N = -(-?) ORDER BY ID" '["3.9999999999999999"]'
-eng_only "R11 W1 -? IN (-3, -4) ['3.5'] (round 11: refuses)" "SELECT ID FROM T WHERE -? IN (-3, -4) ORDER BY ID" '["3.5"]'
-eng_only "R11 W1 -? BETWEEN -N AND -N ['4'] (round 11: refuses)" "SELECT ID FROM T WHERE -? BETWEEN -N AND -N ORDER BY ID" '["4"]'
-eng_only "R11 W1 IIF(-? = -N, 1, 0) ['3.9999999999999999'] (round 11: refuses)" "SELECT IIF(-? = -N, 1, 0) FROM T ORDER BY ID" '["3.9999999999999999"]'
-eng_only "R11 W1 CASE WHEN -? = -ID THEN 1 ELSE 0 END ['2'] (round 11: refuses)" "SELECT CASE WHEN -? = -ID THEN 1 ELSE 0 END FROM T ORDER BY ID" '["2"]'
-eng_only "R11 W1 HAVING -? = -SUM(ID) ['6'] (round 11: refuses)" "SELECT SUM(ID) FROM T HAVING -? = -SUM(ID)" '["6"]'
-dml_rb_eng_only "R11 W1 DELETE FROM T WHERE -? = -N ['3.9999999999999999'] (round 11: refuses; engine deletes rows 2 and 3, rolled back)" "DELETE FROM T WHERE -? = -N" '["3.9999999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
-dml_rb_eng_only "R11 W1 UPDATE T SET S = ? WHERE -? = -N ['hit', '3.9999999999999999'] (round 11: refuses)" "UPDATE T SET S = ? WHERE -? = -N" '["hit","3.9999999999999999"]' "SELECT ID, S FROM T ORDER BY ID"
+both "R11 W1 -? = -N ['3.9999999999999999'] (round 11: refuses; the engine's accumulating double)" "SELECT ID FROM T WHERE -? = -N ORDER BY ID" '["3.9999999999999999"]'
+both "R11 W1 -? = -N ['3.999999999999999999'] (round 11: refuses)" "SELECT ID FROM T WHERE -? = -N ORDER BY ID" '["3.999999999999999999"]'
+both "R11 W1 N = -(-?) ['3.9999999999999999'] (round 11: refuses)" "SELECT ID FROM T WHERE N = -(-?) ORDER BY ID" '["3.9999999999999999"]'
+both "R11 W1 -? IN (-3, -4) ['3.5'] (round 11: refuses)" "SELECT ID FROM T WHERE -? IN (-3, -4) ORDER BY ID" '["3.5"]'
+both "R11 W1 -? BETWEEN -N AND -N ['4'] (round 11: refuses)" "SELECT ID FROM T WHERE -? BETWEEN -N AND -N ORDER BY ID" '["4"]'
+both "R11 W1 IIF(-? = -N, 1, 0) ['3.9999999999999999'] (round 11: refuses)" "SELECT IIF(-? = -N, 1, 0) FROM T ORDER BY ID" '["3.9999999999999999"]'
+both "R11 W1 CASE WHEN -? = -ID THEN 1 ELSE 0 END ['2'] (round 11: refuses)" "SELECT CASE WHEN -? = -ID THEN 1 ELSE 0 END FROM T ORDER BY ID" '["2"]'
+both "R11 W1 HAVING -? = -SUM(ID) ['6'] (round 11: refuses)" "SELECT SUM(ID) FROM T HAVING -? = -SUM(ID)" '["6"]'
+dml_rb "R11 W1 DELETE FROM T WHERE -? = -N ['3.9999999999999999'] (round 11: refuses; engine deletes rows 2 and 3, rolled back)" "DELETE FROM T WHERE -? = -N" '["3.9999999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R11 W1 UPDATE T SET S = ? WHERE -? = -N ['hit', '3.9999999999999999'] (round 11: refuses)" "UPDATE T SET S = ? WHERE -? = -N" '["hit","3.9999999999999999"]' "SELECT ID, S FROM T ORDER BY ID"
 # ...while a negated `?` that is an OPERAND of + - * / keeps round 4's
 # operand rung (measured right on every bind by round 10's refuter)
 both "floor: R11 W1 kept operand ID = -? * -1 ['2'] -> 2" "SELECT ID FROM T WHERE ID = -? * -1 ORDER BY ID" '["2"]'
@@ -2835,21 +2835,21 @@ both "floor: R11 W1 kept operand -? + 0 = -N ['4'] -> 2;3" "SELECT ID FROM T WHE
 # (int64 accumulator / int128 decompose / neither) and BOTH operands align
 # to the finer scale in that width - the column's value too, row by row
 both_err "R11 W2 IIF(ID = ?, 1, 0) ['1.'+38 zeros] (int128 at -38: row 2 leaves int128)" "SELECT IIF(ID = ?, 1, 0) FROM T ORDER BY ID" '["1.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): R11 W2 IIF(ID = ?, 1, 0) .. WHERE ID = 1 ['1.'+38 zeros] -> 1 (row 1 fits)" "SELECT IIF(ID = ?, 1, 0) FROM T WHERE ID = 1" '["1.00000000000000000000000000000000000000"]'
+both "R12 R11 W2 IIF(ID = ?, 1, 0) .. WHERE ID = 1 ['1.'+38 zeros] -> 1 (row 1 fits)" "SELECT IIF(ID = ?, 1, 0) FROM T WHERE ID = 1" '["1.00000000000000000000000000000000000000"]'
 both_err "R11 W2 IIF(N = ?, 1, 0) ['0.5'+18 zeros] (int64 at -19)" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["0.5000000000000000000"]'
 both_err "R11 W2 WHERE IIF(NM = ?, 1, 0) = 1 ['0.5'+18 zeros]" "SELECT ID FROM T WHERE IIF(NM = ?, 1, 0) = 1 ORDER BY ID" '["0.5000000000000000000"]'
 both_err "R11 W2 (?) = ID ['0.5'+18 zeros]" "SELECT ID FROM T WHERE (?) = ID ORDER BY ID" '["0.5000000000000000000"]'
 both_err "R11 W2 IIF(NM = ?, 1, 0) ['1'+38 zeros+'e0'] (the text's own alignment leaves int128)" "SELECT IIF(NM = ?, 1, 0) FROM T ORDER BY ID" '["100000000000000000000000000000000000000e0"]'
-boundary_err "R12 boundary: conversion error by design (K2): R11 W2 IIF(N = ?, 1, 0) ['1'+38 zeros+'e0'] -> 0;0;0 (a scale-0 slot: no alignment)" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["100000000000000000000000000000000000000e0"]'
-boundary_err "R12 boundary: conversion error by design (K2): R11 W2 control IIF(ID = ?, 1, 0) ['2.'+38 zeros] -> 0;1;0 (its last zero dropped: int128 at -37)" "SELECT IIF(ID = ?, 1, 0) FROM T ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): R11 W2 control IIF(ID = ?, 1, 0) ['1.'+37 zeros] -> 1;0;0" "SELECT IIF(ID = ?, 1, 0) FROM T ORDER BY ID" '["1.0000000000000000000000000000000000000"]'
+both "R12 R11 W2 IIF(N = ?, 1, 0) ['1'+38 zeros+'e0'] -> 0;0;0 (a scale-0 slot: no alignment)" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["100000000000000000000000000000000000000e0"]'
+both "R12 R11 W2 control IIF(ID = ?, 1, 0) ['2.'+38 zeros] -> 0;1;0 (its last zero dropped: int128 at -37)" "SELECT IIF(ID = ?, 1, 0) FROM T ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+both "R12 R11 W2 control IIF(ID = ?, 1, 0) ['1.'+37 zeros] -> 1;0;0" "SELECT IIF(ID = ?, 1, 0) FROM T ORDER BY ID" '["1.0000000000000000000000000000000000000"]'
 both_err "R11 W2 WHERE CASE N WHEN ? THEN 1 ELSE 0 END = 1 ['0.5'+18 zeros]" "SELECT ID FROM T WHERE CASE N WHEN ? THEN 1 ELSE 0 END = 1 ORDER BY ID" '["0.5000000000000000000"]'
 both_err "R11 W2 subquery body IIF(b.N = ?, 1, 0) = 1 ['0.5'+18 zeros] (the body's literal carries the raise)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.N = ?, 1, 0) = 1) ORDER BY ID" '["0.5000000000000000000"]'
 both_err "R11 W2 subquery body IIF(b.ID = ?, 1, 0) = 1 ['1.'+38 zeros] (a constant text past int64; row 2 raises)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1) ORDER BY ID" '["1.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): R11 W2 subquery body control IIF(b.ID = ?, 1, 0) = 1 ['2.'+38 zeros] -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1) ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+both "R12 R11 W2 subquery body control IIF(b.ID = ?, 1, 0) = 1 ['2.'+38 zeros] -> 2" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.ID = ?, 1, 0) = 1) ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
 both_err "R11 W2 subquery body b.N = ? ['0.'+38 ones] (the previous binary failed Dynamic SQL Error; the engine raises)" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE b.N = ?) ORDER BY ID" '["0.11111111111111111111111111111111111111"]'
-boundary_err "R12 boundary: conversion error by design (K2): R11 W2 ? + 0 = ID ['2.'+38 zeros] -> 2 (an operator rung: end-running fraction zeros never count)" "SELECT ID FROM T WHERE ? + 0 = ID ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): R11 W2 ID * ? = 2 ['1.'+38 zeros] -> 2" "SELECT ID FROM T WHERE ID * ? = 2 ORDER BY ID" '["1.00000000000000000000000000000000000000"]'
+both "R12 R11 W2 ? + 0 = ID ['2.'+38 zeros] -> 2 (an operator rung: end-running fraction zeros never count)" "SELECT ID FROM T WHERE ? + 0 = ID ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+both "R12 R11 W2 ID * ? = 2 ['1.'+38 zeros] -> 2" "SELECT ID FROM T WHERE ID * ? = 2 ORDER BY ID" '["1.00000000000000000000000000000000000000"]'
 dml_rb_both_err "R11 W2 UPDATE T SET N = N WHERE IIF(ID = ?, 1, 0) = 1 ['1.'+38 zeros]" "UPDATE T SET N = N WHERE IIF(ID = ?, 1, 0) = 1" '["1.00000000000000000000000000000000000000"]' "SELECT ID, N FROM T ORDER BY ID"
 # the LITERAL twin: an exact expression against a text literal aligns the
 # same way (the previous binary answered 0;0;0 / no row)
@@ -2866,14 +2866,14 @@ recorded "recorded: pre-existing (the previous binary's WHERE IN): SM IN (?, 7) 
 # W3: THE MIXED-STATEMENT CENSUS - every comparison `?` the previous binary
 # refused is marked (the parenthesised `(?) = ID` included) and every
 # implicit NUMERIC / approximate cast and written NUMERIC cast over a `?`
-dml_rb_eng_raises_fc_refuses "R11 W3 UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID ['4.999999999999', '1'] (round 11: refuses; the engine raises)" "UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID" '["4.999999999999","1"]' "SELECT ID, N FROM T ORDER BY ID"
-dml_rb_eng_only "R11 W3 UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID ['2', '1'] (round 11: refuses; engine 2)" "UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID" '["2","1"]' "SELECT ID, N FROM T ORDER BY ID"
-dml_rb_eng_only "R11 W3 UPDATE <trigger view> SET N = ? WHERE (?) = ID ['2', '1'] (round 11: refuses; engine 2)" "UPDATE VT SET N = ? WHERE (?) = ID" '["2","1"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
-dml_rb_eng_raises_fc_refuses "R11 W3 UPDATE T SET NM = IIF(ID = 1, ?, 0) WHERE ID * ? = 1 ['2.00000000000 ', '1'] (round 11: refuses; the engine raises)" "UPDATE T SET NM = IIF(ID = 1, ?, 0) WHERE ID * ? = 1" '["2.00000000000 ","1"]' "SELECT ID, NM FROM T ORDER BY ID"
-dml_rb_eng_only "R11 W3 UPDATE T SET NM = ? + 0 WHERE ID * ? = 1 ['4.999999999999', '1'] (round 11: refuses; engine 5.00, round 10 prepared then failed)" "UPDATE T SET NM = ? + 0 WHERE ID * ? = 1" '["4.999999999999","1"]' "SELECT ID, NM FROM T ORDER BY ID"
-dml_rb_eng_raises_fc_refuses "R11 W3 UPDATE T SET NM = CAST(? AS NUMERIC(9,2)) WHERE ID * ? = 1 ['2.00000000000 ', '1'] (round 11: refuses; a written NUMERIC cast)" "UPDATE T SET NM = CAST(? AS NUMERIC(9,2)) WHERE ID * ? = 1" '["2.00000000000 ","1"]' "SELECT ID, NM FROM T ORDER BY ID"
-eng_raises_fc_refuses "R11 W3 SELECT COALESCE(?, NM) .. WHERE ID * ? = 1 ['2.00000000000 ', '1'] (round 11: refuses; the engine raises)" "SELECT COALESCE(?, NM) FROM T WHERE ID * ? = 1" '["2.00000000000 ","1"]'
-eng_raises_fc_refuses "R11 W3 SELECT COALESCE(?, N) .. WHERE (?) = ID ['4.999999999999', '1'] (round 11: refuses; the engine raises)" "SELECT COALESCE(?, N) FROM T WHERE (?) = ID" '["4.999999999999","1"]'
+dml_rb_both_err "R11 W3 UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID ['4.999999999999', '1'] (round 11: refuses; the engine raises)" "UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID" '["4.999999999999","1"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R11 W3 UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID ['2', '1'] (round 11: refuses; engine 2)" "UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID" '["2","1"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R11 W3 UPDATE <trigger view> SET N = ? WHERE (?) = ID ['2', '1'] (round 11: refuses; engine 2)" "UPDATE VT SET N = ? WHERE (?) = ID" '["2","1"]' "SELECT ID, N, NM, BI FROM T ORDER BY ID"
+dml_rb_both_err "R11 W3 UPDATE T SET NM = IIF(ID = 1, ?, 0) WHERE ID * ? = 1 ['2.00000000000 ', '1'] (round 11: refuses; the engine raises)" "UPDATE T SET NM = IIF(ID = 1, ?, 0) WHERE ID * ? = 1" '["2.00000000000 ","1"]' "SELECT ID, NM FROM T ORDER BY ID"
+dml_rb "R11 W3 UPDATE T SET NM = ? + 0 WHERE ID * ? = 1 ['4.999999999999', '1'] (round 11: refuses; engine 5.00, round 10 prepared then failed)" "UPDATE T SET NM = ? + 0 WHERE ID * ? = 1" '["4.999999999999","1"]' "SELECT ID, NM FROM T ORDER BY ID"
+dml_rb_both_err "R11 W3 UPDATE T SET NM = CAST(? AS NUMERIC(9,2)) WHERE ID * ? = 1 ['2.00000000000 ', '1'] (round 11: refuses; a written NUMERIC cast)" "UPDATE T SET NM = CAST(? AS NUMERIC(9,2)) WHERE ID * ? = 1" '["2.00000000000 ","1"]' "SELECT ID, NM FROM T ORDER BY ID"
+both_err "R11 W3 SELECT COALESCE(?, NM) .. WHERE ID * ? = 1 ['2.00000000000 ', '1'] (round 11: refuses; the engine raises)" "SELECT COALESCE(?, NM) FROM T WHERE ID * ? = 1" '["2.00000000000 ","1"]'
+both_err "R11 W3 SELECT COALESCE(?, N) .. WHERE (?) = ID ['4.999999999999', '1'] (round 11: refuses; the engine raises)" "SELECT COALESCE(?, N) FROM T WHERE (?) = ID" '["4.999999999999","1"]'
 dml_rb "floor: R11 W3 control UPDATE T SET N = COALESCE(?, 0) WHERE ? = ID ['2', '1'] (the bare ? = ID the previous binary answered)" "UPDATE T SET N = COALESCE(?, 0) WHERE ? = ID" '["2","1"]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb "floor: R11 W3 control UPDATE T SET NM = IIF(ID = 1, ?, 0) WHERE ID = ? ['2', '1']" "UPDATE T SET NM = IIF(ID = 1, ?, 0) WHERE ID = ?" '["2","1"]' "SELECT ID, NM FROM T ORDER BY ID"
 dml_rb "floor: R11 W3 control UPDATE T SET NM = ? + 0 WHERE ID IN (?, ?) ['4', '1', '2']" "UPDATE T SET NM = ? + 0 WHERE ID IN (?, ?)" '["4","1","2"]' "SELECT ID, NM FROM T ORDER BY ID"
@@ -2887,16 +2887,16 @@ both_err "R12 K2 IIF(N = ?, 1, 0) [0.9999999999..44 chars]" "SELECT IIF(N = ?, 1
 both_err "R12 K2 IIF(N = ?, 1, 0) [100000000000..42 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["100000000000000000000000000000000000000.5 "]'
 both_err "R12 K2 IIF(N = ?, 1, 0) [1.0000000000..44 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["1.000000000000000000000000000000000000001e0 "]'
 both_err "R12 K2 IIF(N = ?, 1, 0) [-1.000000000..43 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["-1.000000000000000000000000000000000000001 "]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 IIF(N = ?, 1, 0) [2.0000000000..40 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 IIF(N = ?, 1, 0) [1.0000000000..41 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["1.000000000000000000000000000000000000001"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 IIF(N = ?, 1, 0) [ 2.000000000..41 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '[" 2.00000000000000000000000000000000000000"]'
+both "R12 K2 IIF(N = ?, 1, 0) [2.0000000000..40 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+both "R12 K2 IIF(N = ?, 1, 0) [1.0000000000..41 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["1.000000000000000000000000000000000000001"]'
+both "R12 K2 IIF(N = ?, 1, 0) [ 2.000000000..41 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '[" 2.00000000000000000000000000000000000000"]'
 both_err "R12 K2 IIF(N = ?, 1, 0) [0.5000000000..21 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["0.5000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 IIF(N = ?, 1, 0) [1.9999999999..21 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["1.9999999999999999999"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 IIF(N = ?, 1, 0) [ 2..2 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '[" 2"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 IIF(N = ?, 1, 0) [2 ..2 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["2 "]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 IIF(N = ?, 1, 0) [2e0..3 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["2e0"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 IIF(N = ?, 1, 0) [1E0..3 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["1E0"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 IIF(N = ?, 1, 0) [+2.0e0..6 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["+2.0e0"]'
+both "R12 K2 IIF(N = ?, 1, 0) [1.9999999999..21 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["1.9999999999999999999"]'
+both "R12 K2 IIF(N = ?, 1, 0) [ 2..2 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '[" 2"]'
+both "R12 K2 IIF(N = ?, 1, 0) [2 ..2 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["2 "]'
+both "R12 K2 IIF(N = ?, 1, 0) [2e0..3 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["2e0"]'
+both "R12 K2 IIF(N = ?, 1, 0) [1E0..3 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["1E0"]'
+both "R12 K2 IIF(N = ?, 1, 0) [+2.0e0..6 chars]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '["+2.0e0"]'
 both_err "R12 K2 WHERE (?) = N [1.0000000000..42 chars]" "SELECT ID FROM T WHERE (?) = N ORDER BY ID" '["1.000000000000000000000000000000000000001 "]'
 both_err "R12 K2 body IIF(b.N = ?) [1.0000000000..42 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.N = ?, 1, 0) = 1) ORDER BY ID" '["1.000000000000000000000000000000000000001 "]'
 dml_rb_both_err "R12 K2 DELETE WHERE (?) = N [1.0000000000..42 chars]" "DELETE FROM T WHERE (?) = N" '["1.000000000000000000000000000000000000001 "]' "SELECT ID, N FROM T ORDER BY ID"
@@ -2909,42 +2909,42 @@ both_err "R12 K2 WHERE (?) = N [2.0000000000..41 chars]" "SELECT ID FROM T WHERE
 both_err "R12 K2 body IIF(b.N = ?) [2.0000000000..41 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.N = ?, 1, 0) = 1) ORDER BY ID" '["2.00000000000000000000000000000000000000 "]'
 dml_rb_both_err "R12 K2 DELETE WHERE (?) = N [2.0000000000..41 chars]" "DELETE FROM T WHERE (?) = N" '["2.00000000000000000000000000000000000000 "]' "SELECT ID, N FROM T ORDER BY ID"
 dml_rb_both_err "R12 K2 UPDATE WHERE IIF(N = ?) [2.0000000000..41 chars]" "UPDATE T SET S = 'x' WHERE IIF(N = ?, 1, 0) = 1" '["2.00000000000000000000000000000000000000 "]' "SELECT ID, S FROM T ORDER BY ID"
-boundary_err "R12 boundary: conversion error by design (K2): K2 WHERE (?) = N [2.0000000000..40 chars]" "SELECT ID FROM T WHERE (?) = N ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 CASE N WHEN ? [2.0000000000..40 chars]" "SELECT CASE N WHEN ? THEN 1 ELSE 0 END FROM T ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 body IIF(b.N = ?) [2.0000000000..40 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.N = ?, 1, 0) = 1) ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 DELETE WHERE (?) = N [2.0000000000..40 chars]" "DELETE FROM T WHERE (?) = N" '["2.00000000000000000000000000000000000000"]' "SELECT ID, N FROM T ORDER BY ID"
-boundary_err "R12 boundary: conversion error by design (K2): K2 UPDATE WHERE IIF(N = ?) [2.0000000000..40 chars]" "UPDATE T SET S = 'x' WHERE IIF(N = ?, 1, 0) = 1" '["2.00000000000000000000000000000000000000"]' "SELECT ID, S FROM T ORDER BY ID"
-boundary_err "R12 boundary: conversion error by design (K2): K2 WHERE (?) = N [1.0000000000..41 chars]" "SELECT ID FROM T WHERE (?) = N ORDER BY ID" '["1.000000000000000000000000000000000000001"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 CASE N WHEN ? [1.0000000000..41 chars]" "SELECT CASE N WHEN ? THEN 1 ELSE 0 END FROM T ORDER BY ID" '["1.000000000000000000000000000000000000001"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 body IIF(b.N = ?) [1.0000000000..41 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.N = ?, 1, 0) = 1) ORDER BY ID" '["1.000000000000000000000000000000000000001"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 DELETE WHERE (?) = N [1.0000000000..41 chars]" "DELETE FROM T WHERE (?) = N" '["1.000000000000000000000000000000000000001"]' "SELECT ID, N FROM T ORDER BY ID"
-boundary_err "R12 boundary: conversion error by design (K2): K2 UPDATE WHERE IIF(N = ?) [1.0000000000..41 chars]" "UPDATE T SET S = 'x' WHERE IIF(N = ?, 1, 0) = 1" '["1.000000000000000000000000000000000000001"]' "SELECT ID, S FROM T ORDER BY ID"
-boundary_err "R12 boundary: conversion error by design (K2): K2 WHERE (?) = N [ 2.000000000..41 chars]" "SELECT ID FROM T WHERE (?) = N ORDER BY ID" '[" 2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 CASE N WHEN ? [ 2.000000000..41 chars]" "SELECT CASE N WHEN ? THEN 1 ELSE 0 END FROM T ORDER BY ID" '[" 2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 body IIF(b.N = ?) [ 2.000000000..41 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.N = ?, 1, 0) = 1) ORDER BY ID" '[" 2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 DELETE WHERE (?) = N [ 2.000000000..41 chars]" "DELETE FROM T WHERE (?) = N" '[" 2.00000000000000000000000000000000000000"]' "SELECT ID, N FROM T ORDER BY ID"
-boundary_err "R12 boundary: conversion error by design (K2): K2 UPDATE WHERE IIF(N = ?) [ 2.000000000..41 chars]" "UPDATE T SET S = 'x' WHERE IIF(N = ?, 1, 0) = 1" '[" 2.00000000000000000000000000000000000000"]' "SELECT ID, S FROM T ORDER BY ID"
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ? + 0 = N41 [2.0000000000..40 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung -? + 0 = -N [2.0000000000..40 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ID * ? = NM [2.0000000000..40 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ? + 0 = N41 [2.0000000000..41 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["2.000000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung -? + 0 = -N [2.0000000000..41 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["2.000000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ID * ? = NM [2.0000000000..41 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["2.000000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ? + 0 = N41 [0.5000000000..43 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["0.50000000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung -? + 0 = -N [0.5000000000..43 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["0.50000000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ID * ? = NM [0.5000000000..43 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["0.50000000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ? + 0 = N41 [1.5000000000..41 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["1.500000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung -? + 0 = -N [1.5000000000..41 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["1.500000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ID * ? = NM [1.5000000000..41 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["1.500000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ? + 0 = N41 [-2.000000000..41 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["-2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung -? + 0 = -N [-2.000000000..41 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["-2.00000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ID * ? = NM [-2.000000000..41 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["-2.00000000000000000000000000000000000000"]'
+both "R12 K2 WHERE (?) = N [2.0000000000..40 chars]" "SELECT ID FROM T WHERE (?) = N ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+both "R12 K2 CASE N WHEN ? [2.0000000000..40 chars]" "SELECT CASE N WHEN ? THEN 1 ELSE 0 END FROM T ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+both "R12 K2 body IIF(b.N = ?) [2.0000000000..40 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.N = ?, 1, 0) = 1) ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+dml_rb "R12 K2 DELETE WHERE (?) = N [2.0000000000..40 chars]" "DELETE FROM T WHERE (?) = N" '["2.00000000000000000000000000000000000000"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R12 K2 UPDATE WHERE IIF(N = ?) [2.0000000000..40 chars]" "UPDATE T SET S = 'x' WHERE IIF(N = ?, 1, 0) = 1" '["2.00000000000000000000000000000000000000"]' "SELECT ID, S FROM T ORDER BY ID"
+both "R12 K2 WHERE (?) = N [1.0000000000..41 chars]" "SELECT ID FROM T WHERE (?) = N ORDER BY ID" '["1.000000000000000000000000000000000000001"]'
+both "R12 K2 CASE N WHEN ? [1.0000000000..41 chars]" "SELECT CASE N WHEN ? THEN 1 ELSE 0 END FROM T ORDER BY ID" '["1.000000000000000000000000000000000000001"]'
+both "R12 K2 body IIF(b.N = ?) [1.0000000000..41 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.N = ?, 1, 0) = 1) ORDER BY ID" '["1.000000000000000000000000000000000000001"]'
+dml_rb "R12 K2 DELETE WHERE (?) = N [1.0000000000..41 chars]" "DELETE FROM T WHERE (?) = N" '["1.000000000000000000000000000000000000001"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R12 K2 UPDATE WHERE IIF(N = ?) [1.0000000000..41 chars]" "UPDATE T SET S = 'x' WHERE IIF(N = ?, 1, 0) = 1" '["1.000000000000000000000000000000000000001"]' "SELECT ID, S FROM T ORDER BY ID"
+both "R12 K2 WHERE (?) = N [ 2.000000000..41 chars]" "SELECT ID FROM T WHERE (?) = N ORDER BY ID" '[" 2.00000000000000000000000000000000000000"]'
+both "R12 K2 CASE N WHEN ? [ 2.000000000..41 chars]" "SELECT CASE N WHEN ? THEN 1 ELSE 0 END FROM T ORDER BY ID" '[" 2.00000000000000000000000000000000000000"]'
+both "R12 K2 body IIF(b.N = ?) [ 2.000000000..41 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE IIF(b.N = ?, 1, 0) = 1) ORDER BY ID" '[" 2.00000000000000000000000000000000000000"]'
+dml_rb "R12 K2 DELETE WHERE (?) = N [ 2.000000000..41 chars]" "DELETE FROM T WHERE (?) = N" '[" 2.00000000000000000000000000000000000000"]' "SELECT ID, N FROM T ORDER BY ID"
+dml_rb "R12 K2 UPDATE WHERE IIF(N = ?) [ 2.000000000..41 chars]" "UPDATE T SET S = 'x' WHERE IIF(N = ?, 1, 0) = 1" '[" 2.00000000000000000000000000000000000000"]' "SELECT ID, S FROM T ORDER BY ID"
+both "R12 K2 rung ? + 0 = N41 [2.0000000000..40 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+both "R12 K2 rung -? + 0 = -N [2.0000000000..40 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+both "R12 K2 rung ID * ? = NM [2.0000000000..40 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["2.00000000000000000000000000000000000000"]'
+both "R12 K2 rung ? + 0 = N41 [2.0000000000..41 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["2.000000000000000000000000000000000000000"]'
+both "R12 K2 rung -? + 0 = -N [2.0000000000..41 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["2.000000000000000000000000000000000000000"]'
+both "R12 K2 rung ID * ? = NM [2.0000000000..41 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["2.000000000000000000000000000000000000000"]'
+both "R12 K2 rung ? + 0 = N41 [0.5000000000..43 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["0.50000000000000000000000000000000000000000"]'
+both "R12 K2 rung -? + 0 = -N [0.5000000000..43 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["0.50000000000000000000000000000000000000000"]'
+both "R12 K2 rung ID * ? = NM [0.5000000000..43 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["0.50000000000000000000000000000000000000000"]'
+both "R12 K2 rung ? + 0 = N41 [1.5000000000..41 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["1.500000000000000000000000000000000000000"]'
+both "R12 K2 rung -? + 0 = -N [1.5000000000..41 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["1.500000000000000000000000000000000000000"]'
+both "R12 K2 rung ID * ? = NM [1.5000000000..41 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["1.500000000000000000000000000000000000000"]'
+both "R12 K2 rung ? + 0 = N41 [-2.000000000..41 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["-2.00000000000000000000000000000000000000"]'
+both "R12 K2 rung -? + 0 = -N [-2.000000000..41 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["-2.00000000000000000000000000000000000000"]'
+both "R12 K2 rung ID * ? = NM [-2.000000000..41 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["-2.00000000000000000000000000000000000000"]'
 both_err "R12 K2 rung ? + 0 = N41 [1.0000000000..54 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["1.0000000000000000000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung -? + 0 = -N [1.0000000000..54 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["1.0000000000000000000000000000000000000000000000000000"]'
+both "R12 K2 rung -? + 0 = -N [1.0000000000..54 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["1.0000000000000000000000000000000000000000000000000000"]'
 both_err "R12 K2 rung ID * ? = NM [1.0000000000..54 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["1.0000000000000000000000000000000000000000000000000000"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ? + 0 = N41 [1e-400..6 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["1e-400"]'
+both "R12 K2 rung ? + 0 = N41 [1e-400..6 chars]" "SELECT ID FROM TS WHERE ? + 0 = N41 ORDER BY ID" '["1e-400"]'
 both_err "R12 K2 rung -? + 0 = -N [1e-400..6 chars]" "SELECT ID FROM T WHERE -? + 0 = -N ORDER BY ID" '["1e-400"]'
-boundary_err "R12 boundary: conversion error by design (K2): K2 rung ID * ? = NM [1e-400..6 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["1e-400"]'
+both "R12 K2 rung ID * ? = NM [1e-400..6 chars]" "SELECT ID FROM T WHERE ID * ? = NM ORDER BY ID" '["1e-400"]'
 both_err "R12 body cap: classic b.N = ? [1.0000000000..42 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE b.N = ?) ORDER BY ID" '["1.000000000000000000000000000000000000001 "]'
 both_err "R12 body cap: classic b.N = ? [200000000000..42 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE b.N = ?) ORDER BY ID" '["20000000000000000000000000000000000000000 "]'
 both "R12 body cap: classic b.N = ? [2 ..2 chars]" "SELECT ID FROM T WHERE ID IN (SELECT b.ID FROM T b WHERE b.N = ?) ORDER BY ID" '["2 "]'
@@ -2968,32 +2968,32 @@ both "R12 K2 control IIF(N = ?, 1, 0) [2]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER
 both "R12 K2 control ? + 0 = N [2]" "SELECT ID FROM T WHERE ? + 0 = N ORDER BY ID" '[2]'
 both "R12 K2 control IIF(N = ?, 1, 0) [3.0]" "SELECT IIF(N = ?, 1, 0) FROM T ORDER BY ID" '[3.0]'
 both "R12 K2 control ? + 0 = N [3.0]" "SELECT ID FROM T WHERE ? + 0 = N ORDER BY ID" '[3.0]'
-eng_only "R12 K1 SELECT ID FROM T WHERE ID * ? = 1 AND N = ? ORDER BY ID" "SELECT ID FROM T WHERE ID * ? = 1 AND N = ? ORDER BY ID" '["1", "3"]'
-eng_only "R12 K1 SELECT ID FROM TS WHERE ID * ? = 1 AND SM IN (?, 7) ORDER BY ID" "SELECT ID FROM TS WHERE ID * ? = 1 AND SM IN (?, 7) ORDER BY ID" '["1", "0.5000000000000000000"]'
-eng_raises_fc_refuses "R12 K1 SELECT IIF(ID = ?, 1, 0), COALESCE(?, S) FROM T ORDER BY ID" "SELECT IIF(ID = ?, 1, 0), COALESCE(?, S) FROM T ORDER BY ID" '[2, "xxxxxxxxxxx"]'
-eng_only "R12 K1 SELECT IIF(ID = ?, S, ?) AS X FROM T ORDER BY ID" "SELECT IIF(ID = ?, S, ?) AS X FROM T ORDER BY ID" '[2, "xx"]'
-eng_raises_fc_refuses "R12 K1 SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = ? ORDER BY ID" "SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = ? ORDER BY ID" '["0.9999999999999999", "2.4"]'
-eng_only "R12 K1 SELECT ID FROM T WHERE COALESCE(?, 0) = ? ORDER BY ID" "SELECT ID FROM T WHERE COALESCE(?, 0) = ? ORDER BY ID" '["2", "2"]'
-eng_only "R12 K1 SELECT ID FROM T WHERE CAST(? AS INTEGER) = ? ORDER BY ID" "SELECT ID FROM T WHERE CAST(? AS INTEGER) = ? ORDER BY ID" '["2", "2"]'
-eng_only "R12 K1 SELECT N FROM T GROUP BY N HAVING SUM(ID) > ? + 1 AND COUNT(*) > ?" "SELECT N FROM T GROUP BY N HAVING SUM(ID) > ? + 1 AND COUNT(*) > ?" '[0, "1"]'
-eng_only "R12 K1 SELECT IIF(ID = ?, 7, 0) AS X FROM T WHERE N = ? ORDER BY ID" "SELECT IIF(ID = ?, 7, 0) AS X FROM T WHERE N = ? ORDER BY ID" '[2, 4]'
-dml_rb_eng_only "R12 K1 UPDATE .. WHERE ID * ? = 1 AND N = ?" "UPDATE T SET S = 'x' WHERE ID * ? = 1 AND N = ?" '["1", "3"]' "SELECT ID, S FROM T ORDER BY ID"
-dml_rb_eng_raises_fc_refuses "R12 K1 UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID" "UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID" '["4.999999999999", "1"]' "SELECT ID, N FROM T ORDER BY ID"
+both "R12 K1 SELECT ID FROM T WHERE ID * ? = 1 AND N = ? ORDER BY ID" "SELECT ID FROM T WHERE ID * ? = 1 AND N = ? ORDER BY ID" '["1", "3"]'
+both "R12 K1 SELECT ID FROM TS WHERE ID * ? = 1 AND SM IN (?, 7) ORDER BY ID" "SELECT ID FROM TS WHERE ID * ? = 1 AND SM IN (?, 7) ORDER BY ID" '["1", "0.5000000000000000000"]'
+both_err "R12 K1 SELECT IIF(ID = ?, 1, 0), COALESCE(?, S) FROM T ORDER BY ID" "SELECT IIF(ID = ?, 1, 0), COALESCE(?, S) FROM T ORDER BY ID" '[2, "xxxxxxxxxxx"]'
+both "R12 K1 SELECT IIF(ID = ?, S, ?) AS X FROM T ORDER BY ID" "SELECT IIF(ID = ?, S, ?) AS X FROM T ORDER BY ID" '[2, "xx"]'
+both_err "R12 K1 SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = ? ORDER BY ID" "SELECT ID FROM T WHERE IIF(ID = 2, ?, 0) = ? ORDER BY ID" '["0.9999999999999999", "2.4"]'
+both "R12 K1 SELECT ID FROM T WHERE COALESCE(?, 0) = ? ORDER BY ID" "SELECT ID FROM T WHERE COALESCE(?, 0) = ? ORDER BY ID" '["2", "2"]'
+both "R12 K1 SELECT ID FROM T WHERE CAST(? AS INTEGER) = ? ORDER BY ID" "SELECT ID FROM T WHERE CAST(? AS INTEGER) = ? ORDER BY ID" '["2", "2"]'
+both "R12 K1 SELECT N FROM T GROUP BY N HAVING SUM(ID) > ? + 1 AND COUNT(*) > ?" "SELECT N FROM T GROUP BY N HAVING SUM(ID) > ? + 1 AND COUNT(*) > ?" '[0, "1"]'
+both "R12 K1 SELECT IIF(ID = ?, 7, 0) AS X FROM T WHERE N = ? ORDER BY ID" "SELECT IIF(ID = ?, 7, 0) AS X FROM T WHERE N = ? ORDER BY ID" '[2, 4]'
+dml_rb "R12 K1 UPDATE .. WHERE ID * ? = 1 AND N = ?" "UPDATE T SET S = 'x' WHERE ID * ? = 1 AND N = ?" '["1", "3"]' "SELECT ID, S FROM T ORDER BY ID"
+dml_rb_both_err "R12 K1 UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID" "UPDATE T SET N = COALESCE(?, 0) WHERE (?) = ID" '["4.999999999999", "1"]' "SELECT ID, N FROM T ORDER BY ID"
 both "R12 K1 control SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = 1 AND ID * ? = 1 ORDER BY I" "SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = 1 AND ID * ? = 1 ORDER BY ID" '["1", "1"]'
 both "R12 K1 control SELECT IIF(ID = ? OR N = ?, 1, 0) AS X FROM T ORDER BY ID" "SELECT IIF(ID = ? OR N = ?, 1, 0) AS X FROM T ORDER BY ID" '[1, 4]'
 both "R12 K1 control SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = ? ORDER BY ID" "SELECT ID FROM T WHERE IIF(ID = ?, 1, 0) = ? ORDER BY ID" '[2, 1]'
 both "R12 K1 control SELECT ID FROM T WHERE ? = ID AND N = ? ORDER BY ID" "SELECT ID FROM T WHERE ? = ID AND N = ? ORDER BY ID" '["1", "3"]'
-eng_only "R12 K3 SELECT 1 FROM RDB\$DATABASE WHERE ? * 1e0 = 1" "SELECT 1 FROM RDB\$DATABASE WHERE ? * 1e0 = 1" '["0.9999999999999999"]'
-eng_only "R12 K3 SELECT 1 FROM RDB\$DATABASE WHERE ? + 0 = 1e0" "SELECT 1 FROM RDB\$DATABASE WHERE ? + 0 = 1e0" '["0.99999999999999999"]'
-eng_only "R12 K3 SELECT ID FROM T WHERE ? * D = 1.5 ORDER BY ID" "SELECT ID FROM T WHERE ? * D = 1.5 ORDER BY ID" '["1.5"]'
-eng_only "R12 K3 SELECT ID FROM T WHERE ? + D = 2.5 ORDER BY ID" "SELECT ID FROM T WHERE ? + D = 2.5 ORDER BY ID" '["1"]'
-eng_only "R12 K3 SELECT ID FROM TS WHERE ? * 1 = FL + 0.9 ORDER BY ID" "SELECT ID FROM TS WHERE ? * 1 = FL + 0.9 ORDER BY ID" '["1"]'
-eng_only "R12 K3 SELECT IIF(CAST(? AS DOUBLE PRECISION) = 1, 1, 0) FROM RDB\$DATABASE" "SELECT IIF(CAST(? AS DOUBLE PRECISION) = 1, 1, 0) FROM RDB\$DATABASE" '["1"]'
-eng_only "R12 K3 SELECT IIF(CAST(? AS FLOAT) = 1, 1, 0) FROM RDB\$DATABASE" "SELECT IIF(CAST(? AS FLOAT) = 1, 1, 0) FROM RDB\$DATABASE" '["1"]'
-eng_only "R12 K3 SELECT IIF(COALESCE(?, D) = 1.5, 1, 0) FROM T ORDER BY ID" "SELECT IIF(COALESCE(?, D) = 1.5, 1, 0) FROM T ORDER BY ID" '["1.5"]'
-eng_only "R12 K3 SELECT ID FROM T WHERE ? * PI() > 3 ORDER BY ID" "SELECT ID FROM T WHERE ? * PI() > 3 ORDER BY ID" '["1"]'
-eng_only "R12 K3 SELECT ID FROM T WHERE ID * ? = 1E0 ORDER BY ID" "SELECT ID FROM T WHERE ID * ? = 1E0 ORDER BY ID" '["1"]'
-dml_rb_eng_only "R12 K3 DELETE FROM T WHERE ? + 0e0 = ID" "DELETE FROM T WHERE ? + 0e0 = ID" '["0.99999999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
+both "R12 K3 SELECT 1 FROM RDB\$DATABASE WHERE ? * 1e0 = 1" "SELECT 1 FROM RDB\$DATABASE WHERE ? * 1e0 = 1" '["0.9999999999999999"]'
+both "R12 K3 SELECT 1 FROM RDB\$DATABASE WHERE ? + 0 = 1e0" "SELECT 1 FROM RDB\$DATABASE WHERE ? + 0 = 1e0" '["0.99999999999999999"]'
+both "R12 K3 SELECT ID FROM T WHERE ? * D = 1.5 ORDER BY ID" "SELECT ID FROM T WHERE ? * D = 1.5 ORDER BY ID" '["1.5"]'
+both "R12 K3 SELECT ID FROM T WHERE ? + D = 2.5 ORDER BY ID" "SELECT ID FROM T WHERE ? + D = 2.5 ORDER BY ID" '["1"]'
+both "R12 K3 SELECT ID FROM TS WHERE ? * 1 = FL + 0.9 ORDER BY ID" "SELECT ID FROM TS WHERE ? * 1 = FL + 0.9 ORDER BY ID" '["1"]'
+both "R12 K3 SELECT IIF(CAST(? AS DOUBLE PRECISION) = 1, 1, 0) FROM RDB\$DATABASE" "SELECT IIF(CAST(? AS DOUBLE PRECISION) = 1, 1, 0) FROM RDB\$DATABASE" '["1"]'
+both "R12 K3 SELECT IIF(CAST(? AS FLOAT) = 1, 1, 0) FROM RDB\$DATABASE" "SELECT IIF(CAST(? AS FLOAT) = 1, 1, 0) FROM RDB\$DATABASE" '["1"]'
+both "R12 K3 SELECT IIF(COALESCE(?, D) = 1.5, 1, 0) FROM T ORDER BY ID" "SELECT IIF(COALESCE(?, D) = 1.5, 1, 0) FROM T ORDER BY ID" '["1.5"]'
+both "R12 K3 SELECT ID FROM T WHERE ? * PI() > 3 ORDER BY ID" "SELECT ID FROM T WHERE ? * PI() > 3 ORDER BY ID" '["1"]'
+both "R12 K3 SELECT ID FROM T WHERE ID * ? = 1E0 ORDER BY ID" "SELECT ID FROM T WHERE ID * ? = 1E0 ORDER BY ID" '["1"]'
+dml_rb "R12 K3 DELETE FROM T WHERE ? + 0e0 = ID" "DELETE FROM T WHERE ? + 0e0 = ID" '["0.99999999999999999"]' "SELECT ID, N FROM T ORDER BY ID"
 both "R12 K3 control (whole side) SELECT IIF(D = ?, 1, 0) FROM T ORDER BY ID" "SELECT IIF(D = ?, 1, 0) FROM T ORDER BY ID" '["1.5"]'
 both "R12 K3 control (whole side) SELECT ID FROM T WHERE (?) = D ORDER BY ID" "SELECT ID FROM T WHERE (?) = D ORDER BY ID" '["2.5"]'
 both "R12 K3 control (whole side) SELECT IIF(? = 1e0, 1, 0) FROM RDB\$DATABASE" "SELECT IIF(? = 1e0, 1, 0) FROM RDB\$DATABASE" '["0.9999999999999999"]'
@@ -3111,8 +3111,8 @@ eng_only "HAVING MAX(DT) > ? + 1 - a DATE slot"                "SELECT N FROM T 
 # the SAME gdscode this server gives.  Identical on the previous committed
 # binary, and reproduced standalone against the live engine.
 both_refuse "ID * ? = '2' - a TEXT len 1 slot: the ENGINE refuses it too (invalid data type for multiplication)" "SELECT ID FROM T WHERE ID * ? = '2'" '["2"]'
-eng_only "ID * ? = CAST(2.5 AS DECFLOAT) - a DECFLOAT slot"    "SELECT ID FROM T WHERE ID * ? = CAST(2.5 AS DECFLOAT)" '["1.25"]'
-eng_only "ID * ? = 2 * 1.5 - an INT128 scale -1 slot"          "SELECT ID FROM T WHERE ID * ? = 2 * 1.5" '["1.5"]'
+both "ID * ? = CAST(2.5 AS DECFLOAT) - a DECFLOAT slot"    "SELECT ID FROM T WHERE ID * ? = CAST(2.5 AS DECFLOAT)" '["1.25"]'
+both "ID * ? = 2 * 1.5 - an INT128 scale -1 slot"          "SELECT ID FROM T WHERE ID * ? = 2 * 1.5" '["1.5"]'
 eng_only "ID * ? > ALL (SELECT 1 FROM RDB\$DATABASE) - a quantified side" "SELECT ID FROM T WHERE ID * ? > ALL (SELECT 1 FROM RDB\$DATABASE)" '[1]'
 # IN / BETWEEN with a DECIMAL list or bound (the reconciled INT64 scale)
 eng_only "ID * ? IN (2, 3.5) - the reconciled list type"       "SELECT ID FROM T WHERE ID * ? IN (2, 3.5)" '[1]'
