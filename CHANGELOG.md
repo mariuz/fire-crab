@@ -100,7 +100,8 @@ v0.5.86 (2026-12-29) procedures that call procedures, handlers of one error and 
 v0.5.87 (2026-12-29) declared cursors as the engine has them, totals folded as they are read,
 v0.5.88 (2026-12-29) joins added up a row at a time, subqueries beside aggregates,
 v0.5.89 (2026-12-29) loops over joins a row at a time, CROSS JOIN and computed columns in stored bodies,
-v0.5.90 (2026-12-30) INSERT .. SELECT three times faster, checks that read other rows, WITH CHECK OPTION. The full per-increment record is the git
+v0.5.90 (2026-12-30) INSERT .. SELECT three times faster, checks that read other rows, WITH CHECK OPTION,
+v0.5.91 (2026-12-30) MERGE compiled and its wrong writes fixed, CREATE DATABASE keeps the file that is there. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -208,6 +209,16 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.91 — 2026-12-30
+
+MERGE into a table without a primary key could write a row several times, and
+CREATE DATABASE deleted a file that was no database: both fixed. MERGE is
+compiled, with parameters, RETURNING and BY SOURCE in stored bodies.
+The full sweep: 701 gates, 31,826 checks the same as the engine.
+One gate had news there: `bodychecks` measured a scan at -296 ms, because the machine's clock had stepped back.
+It now times with a clock that does not, and passes.
+The upstream suite: 1421 of 2892.
 
 ## 2026-12-30 — a scaled value multiplied keeps its decimals (`wire`)
 

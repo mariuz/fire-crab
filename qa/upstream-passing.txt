@@ -726,6 +726,7 @@ tests.bugs.gh_6889_test::test_1
 tests.bugs.gh_6915_cs_cz_test::test_1
 tests.bugs.gh_6915_hu_hu_test::test_1
 tests.bugs.gh_6915_test::test_1
+tests.bugs.gh_6942_test::test_1
 tests.bugs.gh_6954_test::test_1
 tests.bugs.gh_6963_test::test_1
 tests.bugs.gh_6987_test::test_1
