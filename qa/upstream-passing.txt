@@ -1296,6 +1296,7 @@ tests.functional.sqlite.test_a976c487d1::test_1
 tests.functional.sqlite.test_aa43786930::test_1
 tests.functional.sqlite.test_ae3c5670b6::test_1
 tests.functional.sqlite.test_af4556bb5c::test_1
+tests.functional.sqlite.test_afdc5a29dc::test_1
 tests.functional.sqlite.test_b1d8c79314::test_1
 tests.functional.sqlite.test_b2d4edaffd::test_1
 tests.functional.sqlite.test_b65cb2c8d9::test_1

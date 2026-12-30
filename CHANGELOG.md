@@ -102,7 +102,8 @@ v0.5.88 (2026-12-29) joins added up a row at a time, subqueries beside aggregate
 v0.5.89 (2026-12-29) loops over joins a row at a time, CROSS JOIN and computed columns in stored bodies,
 v0.5.90 (2026-12-30) INSERT .. SELECT three times faster, checks that read other rows, WITH CHECK OPTION,
 v0.5.91 (2026-12-30) MERGE compiled and its wrong writes fixed, CREATE DATABASE keeps the file that is there,
-v0.5.92 (2026-12-30) numbers read as the operator reads them, DOUBLE beside NUMERIC a hundred times faster. The full per-increment record is the git
+v0.5.92 (2026-12-30) numbers read as the operator reads them, DOUBLE beside NUMERIC a hundred times faster,
+v0.5.93 (2026-12-30) parameters under arithmetic wherever they stand, subqueries run per row twice as fast. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -210,6 +211,14 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.93 — 2026-12-30
+
+`WHERE D > ? * 2` over any numeric column, and a `?` under an operator in a
+subquery, an IN list or an INSERT .. SELECT, are answered. A subquery run for each
+row is planned once.
+The full sweep: 703 gates, 31,846 checks the same as the engine.
+The upstream suite: 1423 of 2892.
 
 ## 2026-12-30 — parameters under arithmetic, wherever they stand (`wire`, `exe`, `ods`)
 
