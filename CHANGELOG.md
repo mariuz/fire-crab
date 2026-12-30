@@ -217,10 +217,12 @@ The upstream suite: 1271 of 2893.
   10.00; `SET I = N + ?` 13 for 14. `operator_reads` sizes both sides; an exact value keeps its scale and shifts the
   other's. Trigger views go the same way, without a cast of their own spelling.
 - A `?` in a CASE, IIF or NULLIF under an assignment has the union of the column's type and the other values'.
-- A DOUBLE or FLOAT is stored in a NUMERIC(38) or INT128 column (it was refused but as a CAST), past 2^53 too.
+- A DOUBLE or FLOAT is stored in a NUMERIC(38) or INT128 column (it was refused but as a CAST), past 2^53 too; and ABS, CEIL, ROUND and
+  the like read their `?` as a DOUBLE there: `SET H = CEIL(?)` [2.1] stored 2, the engine's 3.
 - The executor assigns a DOUBLE to an exact variable or column, and computes a DOUBLE beside a NUMERIC, a BIGINT past
   2^53 or an INT128. Such a routine ran in the source interpreter: 300,000 passes took 16 s, now 0.15 s.
 - An error in the values of an UPDATE or INSERT through a view with triggers keeps its text.
+- The text of a whole DOUBLE of 16 digits keeps its point (`1234567890123456.`) in LIST, `||` and compiled routines.
 - Gate `operandread`; 59 cells of `cmpparam` recorded as differences are now checks.
 
 ## v0.5.91 — 2026-12-30

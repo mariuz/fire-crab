@@ -83,6 +83,24 @@ select a from z where a > 3e0;
 select a from z;
 S
 
+same "a double's text" 15 <<'S'
+create table t(id int, d double precision, f float);
+commit;
+insert into t values(1, 3860228252031854e0, 12345678); insert into t values(2, 123456789012345e0, 1234567.5);
+insert into t values(3, -9007199254740992e0, -87654320); insert into t values(4, 1e15, 1e7); insert into t values(5, 1e16, 1e8);
+commit;
+set heading off;
+select id, cast(d as varchar(40)) || '<', d || '<', cast(f as varchar(40)) || '<', f || '<' from t order by id;
+select cast(list(d) as varchar(400)), cast(list(f, ';') as varchar(400)) from t;
+select cast(cast(id as double precision) * 3860228252031854 as varchar(40)) || '<' from t where id = 1;
+set term ^;
+create procedure v returns (v varchar(40), w varchar(40)) as declare d double precision; declare f float;
+begin for select d, f from t order by id into d, f do begin v = d; w = d || '<' || f; suspend; end end^
+set term ;^
+commit;
+select * from v;
+S
+
 same "doubles into variables" 60 <<'S'
 create table t(id int not null primary key, n numeric(9,2), i int, s smallint, b bigint, n18 numeric(18,4), d double precision);
 commit;

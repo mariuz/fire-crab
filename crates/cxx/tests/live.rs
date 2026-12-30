@@ -712,10 +712,8 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     for r in &raised {
         eprintln!("  both raise: {}", r);
     }
-    // the refusals known: an
-    // INT128-typed product that fits BIGINT, past 2^53, assigned to a
-    // DOUBLE (the value does not say its type). A new one is a regression
-    assert_eq!(refused.len(), 1, "{:?}", refused);
+    // none is refused: one is a regression
+    assert!(refused.is_empty(), "{:?}", refused);
     // and the writes that break a constraint leave BOTH with the engine's
     // error, word for word: a duplicate primary key stored, a NULL for
     // the key, an UPDATE colliding on its way, a duplicate in a unique
@@ -747,7 +745,6 @@ fn the_engines_executor_against_the_rust_executor_on_one_request() {
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key reference target does not exist")).count(), 5);
     assert_eq!(raised.iter().filter(|r| r.contains("Foreign key references are present")).count(), 14);
     assert!(compiled >= 20 && same_bytes >= 15 && compiled_runs >= 38, "{} compiled, {} byte-exact, {} runs", compiled, same_bytes, compiled_runs);
-    assert!(refused.iter().all(|r| r.starts_with("P_X_SELF[") || r.starts_with("P_X_CURSELF[") || r.starts_with("P_WIDE_DBL[")), "{:?}", refused);
     assert!(requests >= 270 && messages >= 5430);
     // the writing requests ran, against the overlay: every change they
     // made came back in the list (P_W_DEL alone erases 50 + 200 + 0 rows)

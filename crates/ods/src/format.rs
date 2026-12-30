@@ -398,7 +398,9 @@ fn render_approx(d: f64, p: i32) -> String {
         let sign = if exp < 0 { '-' } else { '+' };
         return format!("{}e{}{:02}", mantissa, sign, exp.abs());
     }
-    format!("{:.*}", (P - 1 - exp).max(0) as usize, d)
+    // (the point stays where no digit follows it: `1234567890123456.`)
+    let places = (P - 1 - exp).max(0) as usize;
+    format!("{:.*}{}", places, d, if places == 0 { "." } else { "" })
 }
 
 fn render_scaled(raw: i64, scale: i8) -> String {

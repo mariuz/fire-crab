@@ -191244,11 +191244,8 @@ mod computed_wide_types {
         // because rounding into scale 2 leaves the fraction FLOOR reads
         assert_eq!(slot("FLOOR(?)", &nm).dtype, dtype::DOUBLE);
 
-        // THE CAP: an INT128-backed destination keeps its OWN slot, because
-        // this server's store path refuses an approximate source there and
-        // typing it DOUBLE turned three cells the previous binary answered
-        // exactly like the engine into refusals
-        assert_eq!(slot("FLOOR(?)", &i128d).dtype, dtype::INT128);
+        // ...an INT128 one too: a DOUBLE is stored there
+        assert_eq!(slot("FLOOR(?)", &i128d).dtype, dtype::DOUBLE);
 
         // ...and nothing else moves: a PLAIN `?` and an ARITHMETIC rung
         // still convert at the destination's own slot first

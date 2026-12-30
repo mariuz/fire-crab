@@ -972,14 +972,9 @@ dml_rb_desc_differs "13 FLOOR UPDATE W SET NM = FLOOR(?) [2.5] - NUMERIC(9,2)" "
 dml_rb_desc_differs "13 FLOOR UPDATE W SET N18 = TRUNC(?) [2.9] - NUMERIC(18,1)" "UPDATE W SET N18 = TRUNC(?) WHERE ID = 1" '[2.9]' "SELECT ID AS A, CAST(NM AS VARCHAR(30)) AS B, CAST(N18 AS VARCHAR(30)) AS C, CAST(N41 AS VARCHAR(30)) AS D, CAST(H2 AS VARCHAR(40)) AS E FROM W ORDER BY ID"
 dml_rb_desc_differs "13 FLOOR UPDATE W SET N41 = FLOOR(?) [2.5] - NUMERIC(4,1)" "UPDATE W SET N41 = FLOOR(?) WHERE ID = 1" '[2.5]' "SELECT ID AS A, CAST(NM AS VARCHAR(30)) AS B, CAST(N18 AS VARCHAR(30)) AS C, CAST(N41 AS VARCHAR(30)) AS D, CAST(H2 AS VARCHAR(40)) AS E FROM W ORDER BY ID"
 dml_rb_desc_differs "13 FLOOR UPDATE W SET NM = ROUND(?, 1) [2.45] - the scaled ROUND" "UPDATE W SET NM = ROUND(?, 1) WHERE ID = 1" '[2.45]' "SELECT ID AS A, CAST(NM AS VARCHAR(30)) AS B, CAST(N18 AS VARCHAR(30)) AS C, CAST(N41 AS VARCHAR(30)) AS D, CAST(H2 AS VARCHAR(40)) AS E FROM W ORDER BY ID"
-dml_rb_desc_differs "13 FLOOR UPDATE W SET H2 = CEIL(?) [2.1] - NUMERIC(38,2): the INT128 CAP keeps this one on the destination's own slot and it is RIGHT there" "UPDATE W SET H2 = CEIL(?) WHERE ID = 1" '[2.1]' "SELECT ID AS A, CAST(NM AS VARCHAR(30)) AS B, CAST(N18 AS VARCHAR(30)) AS C, CAST(N41 AS VARCHAR(30)) AS D, CAST(H2 AS VARCHAR(40)) AS E FROM W ORDER BY ID"
-# THE CAP, stated as a divergence rather than swapped for a regression:
-# the DML store path refuses an APPROXIMATE source for an INT128 column
-# at prepare, so typing this slot DOUBLE turned three cells the previous
-# binary answered EXACTLY like the engine into refusals.  The INT128
-# widths therefore keep the destination's slot, and the one wrong answer
-# that leaves is pinned here on both sides.
-dml_divergence   "13 CAP UPDATE W SET H = CEIL(?) [2.1] - an INT128 destination still converts first" "UPDATE W SET H = CEIL(?) WHERE ID = 1" '[2.1]' "SELECT ID AS A, CAST(H AS VARCHAR(40)) AS B FROM W ORDER BY ID" "dml=(none) rb=1,3;2,2" "dml=(none) rb=1,2;2,2"
+dml_rb_desc_differs "13 FLOOR UPDATE W SET H2 = CEIL(?) [2.1] - NUMERIC(38,2): the same" "UPDATE W SET H2 = CEIL(?) WHERE ID = 1" '[2.1]' "SELECT ID AS A, CAST(NM AS VARCHAR(30)) AS B, CAST(N18 AS VARCHAR(30)) AS C, CAST(N41 AS VARCHAR(30)) AS D, CAST(H2 AS VARCHAR(40)) AS E FROM W ORDER BY ID"
+# (an INT128 column's slot is the DOUBLE too)
+dml_rb_desc_differs "13 UPDATE W SET H = CEIL(?) [2.1] - an INT128 destination: CEIL reads the double" "UPDATE W SET H = CEIL(?) WHERE ID = 1" '[2.1]' "SELECT ID AS A, CAST(H AS VARCHAR(40)) AS B FROM W ORDER BY ID"
 # ...and the CONTROLS: an INTEGER message and the plain store are
 # untouched, which is what says the change is about the DOUBLE and not
 # about the function.
