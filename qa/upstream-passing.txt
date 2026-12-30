@@ -414,6 +414,7 @@ tests.bugs.core_4115_test::test_1
 tests.bugs.core_4123_test::test_1
 tests.bugs.core_4127_test::test_1
 tests.bugs.core_4131_test::test_1
+tests.bugs.core_4135_test::test_1
 tests.bugs.core_4139_test::test_1
 tests.bugs.core_4142_test::test_1
 tests.bugs.core_4144_test::test_1
@@ -814,6 +815,7 @@ tests.bugs.gh_8136_test::test_1
 tests.bugs.gh_8178_addi_test::test_1
 tests.bugs.gh_8182_test::test_1
 tests.bugs.gh_8185_test::test_1
+tests.bugs.gh_8203_test::test_1
 tests.bugs.gh_8211_test::test_1
 tests.bugs.gh_8221_test::test_1
 tests.bugs.gh_8223_test::test_1

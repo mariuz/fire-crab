@@ -103,7 +103,8 @@ v0.5.89 (2026-12-29) loops over joins a row at a time, CROSS JOIN and computed c
 v0.5.90 (2026-12-30) INSERT .. SELECT three times faster, checks that read other rows, WITH CHECK OPTION,
 v0.5.91 (2026-12-30) MERGE compiled and its wrong writes fixed, CREATE DATABASE keeps the file that is there,
 v0.5.92 (2026-12-30) numbers read as the operator reads them, DOUBLE beside NUMERIC a hundred times faster,
-v0.5.93 (2026-12-30) parameters under arithmetic wherever they stand, subqueries run per row twice as fast. The full per-increment record is the git
+v0.5.93 (2026-12-30) parameters under arithmetic wherever they stand, subqueries run per row twice as fast,
+v0.5.94 (2026-12-30) old versions go when their transaction ends, a sweep keeps what a snapshot reads. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -211,6 +212,16 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.94 — 2026-12-30
+
+`gfix -sweep` took rows from an open snapshot, and does not. The file no longer grows
+with every UPDATE and rollback. `UPDATE` and `DELETE .. WHERE EXISTS` with a parameter
+read the inner table once.
+The full sweep: 704 gates, 31,852 checks the same as the engine.
+One gate had news there: `createover` allows two CREATE DATABASE three seconds, and the engine took longer beside
+the other gates. It allows nine now, and passes.
+The upstream suite: 1425 of 2892.
 
 ## 2026-12-30 — old versions go when their transaction ends (`ods`, `wire`)
 
