@@ -47,4 +47,16 @@ for sql,args in [
     except Exception as e: r=str(e)[:150]
     c.execute("select * from t order by id"); print(r,c.fetchall())
 con.commit()
+# `? * 2` into a scaled column, by the form of the value: a table, a view its
+# triggers write, a MERGE into each
+for x in ["recreate table t(id int, nm numeric(9,2), v int)", "insert into t values(1, 0, 0)", "create view w as select id, nm, v from t",
+          "create trigger wt for w before update as begin update t set nm = new.nm, v = new.v where id = old.id; end"]:
+    c.execute(x); con.commit()
+MERGE = "merge into {} a using (select 1 k from rdb$database) s on a.id = s.k when matched then update set nm = {}"
+for value in ["? * 2", "2 * ?", "-? * 2", "? + 1", "?"]:
+    for q in ["update t set nm = " + value, "update w set nm = " + value, MERGE.format("t", value), MERGE.format("w", value), "insert into t(nm) values (" + value + ")"]:
+        for a in (1.25, "1.25", 3):
+            try: c.execute(q, (a,)); r = "ok"
+            except Exception as e: r = str(e)[:80]
+            c.execute("select nm from t order by id"); print(q[:12], value, repr(a), r, c.fetchall()); con.rollback()
 con.drop_database()

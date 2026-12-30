@@ -83,6 +83,23 @@ create trigger tt for t before insert as begin new.w = iif(current_connection > 
 select * from pc; insert into t(id) values (1000); select * from t order by id; select current_connection - (select mon$attachment_id from mon$attachments where mon$attachment_id = current_connection) from rdb$database;
 Q
 
+same 'conditions of every kind, and views' 60 <<'Q'
+create table t(id int, v int, s varchar(10)); create table src(id int, v int, s varchar(10)); create view w as select id, v, s from t where v < 1000 with check option; commit; insert into t values(1,1,'a'); insert into t values(2,2,'b'); insert into t values(2,3,'c'); insert into src values(1,2,'A'); insert into src values (2, 7, 'c'); commit;
+merge into t using src on t.id = src.id when matched and upper(t.s) = src.s then update set v = 50 returning t.id, new.v, old.v; select * from t; rollback;
+merge into t using src on t.id = src.id when matched and t.v * 2 > src.v - 2 then update set v = t.v + src.v returning t.id, new.v, old.v; select * from t; rollback;
+merge into t using src on t.id = src.id when matched and t.v in (select v + 1 from src) then update set v = 50 returning t.id, new.v, old.v; select * from t; rollback;
+merge into t using src on t.id = src.id when matched and exists (select 1 from src x where x.v = t.v) then delete returning old.id, old.v; select * from t; rollback;
+merge into t using src on t.id = src.id when matched and t.s || 'x' like '%bx' then update set s = upper(t.s) when matched then delete returning old.id, new.s; select * from t; rollback;
+merge into t using src on t.id = src.id + 5 when not matched by source and mod(t.id, 2) = 0 or char_length(t.s) > 4 then update set v = -t.v returning old.id, new.v; select * from t; rollback;
+merge into w using src on w.id = src.id when matched then update set v = w.v + src.v; select * from t; rollback;
+merge into w using src on w.id = src.id when matched then update set v = w.v * 900; select * from t; rollback;
+merge into w using src on w.id = src.id + 5 when not matched then insert values (src.id, src.v, src.s) when not matched by source then update set v = 9; select * from t; rollback;
+set term ^; create trigger wu for w before update as begin update t set v = new.v + 1 where id = old.id and v = old.v; end^ set term ;^ commit;
+merge into w using src on w.id = src.id when matched then update set v = w.v + src.v; select * from t; rollback;
+merge into w using src on w.id = src.id when matched and w.v > 2 then update set v = w.v * 9; select * from t; rollback;
+merge into w using src on w.id = src.id + 5 when not matched by source then update set v = 9; select * from t; rollback;
+Q
+
 same 'a name a branch cannot see' 90 <<'Q'
 create table t(id int, v int, w int); create table src(id int, v int, z int); commit; insert into t values(1,1,1); insert into src values(1,2,3); commit;
 merge into t using src on t.id = src.id + 1 when not matched then insert (id, v) values (src.id, t.w);

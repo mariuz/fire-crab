@@ -76213,9 +76213,9 @@ fn view_trig_rows_sql_marked(
     view: &str,
     cols: &[(String, String)],
     shape: &ViewTrigShape<'_>,
-) -> Option<(String, Vec<usize>, Vec<usize>)> {
+) -> Option<(String, Vec<usize>, Vec<(usize, i8)>)> {
     let names: Vec<String> = cols.iter().map(|(n, _)| view_ident_text(n)).collect();
-    let generated: std::cell::RefCell<(usize, Vec<usize>)> = std::cell::RefCell::new((0, Vec::new()));
+    let generated: std::cell::RefCell<(usize, Vec<(usize, i8)>)> = std::cell::RefCell::new((0, Vec::new()));
     let alias: Option<&str> = match shape {
         ViewTrigShape::Update { alias, .. } | ViewTrigShape::Delete { alias, .. } => *alias,
         ViewTrigShape::Insert { .. } => None,
@@ -76253,10 +76253,10 @@ fn view_trig_rows_sql_marked(
         }
         let (text, marks) = view_trig_type_params_marked(v, &cols[ix].1);
         let mut g = generated.borrow_mut();
-        for m in marks {
+        for (made, scale) in marks {
             let k = g.0;
-            if m {
-                g.1.push(k);
+            if made {
+                g.1.push((k, scale));
             }
             g.0 += 1;
         }
@@ -76449,8 +76449,11 @@ fn view_trig_type_params(value: &str, ty: &str) -> String {
 /// user's once it is text, and the two read a bound text differently
 /// ([int_cast_gates_coefficient]) - [plan_view_trig] hands these ordinals
 /// to the resolver through [GENERATED_SLOT_CASTS] (round 9, P1).
-fn view_trig_type_params_marked(value: &str, ty: &str) -> (String, Vec<bool>) {
-    let mut marks: Vec<bool> = Vec::new();
+///
+/// Beside the flag, the scale the `?` is described with where its cast is
+/// to a whole number ([scale0_twin]): the column's, as in a table's own.
+fn view_trig_type_params_marked(value: &str, ty: &str) -> (String, Vec<(bool, i8)>) {
+    let mut marks: Vec<(bool, i8)> = Vec::new();
     let masked = mask_literals(&value.to_ascii_uppercase());
     let m = masked.as_bytes();
     let mut out = String::with_capacity(value.len() + 32);
@@ -76480,7 +76483,7 @@ fn view_trig_type_params_marked(value: &str, ty: &str) -> (String, Vec<bool>) {
                     .map(|h| h.trim_end())
                     .and_then(|h| h.strip_suffix("CAST"))
                     .is_some_and(|h| !h.ends_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_'));
-                marks.push(!(in_subquery || cast_operand));
+                marks.push((!(in_subquery || cast_operand), 0));
                 if in_subquery || cast_operand {
                     out.push('?');
                 } else {
@@ -76505,7 +76508,11 @@ fn view_trig_type_params_marked(value: &str, ty: &str) -> (String, Vec<bool>) {
                     // `-CAST(? AS INTEGER) * 2` is -2, while
                     // `2 * CAST(? AS NUMERIC(9,2))` stays 2.5.
                     let t = match scale0_twin(ty).filter(|_| param_is_mul_left(&masked, i)) {
-                        Some(t) => t,
+                        Some(t) => {
+                            let scale = ty.rsplit(',').next().and_then(|s| s.trim_end_matches(')').trim().parse::<i8>().ok());
+                            marks.last_mut().unwrap().1 = -scale.unwrap_or(0);
+                            t
+                        }
                         None => ty,
                     };
                     out.push_str(&format!("CAST(? AS {})", t));
@@ -76797,7 +76804,7 @@ fn plan_view_trig(
     // the casts this path spelled are IMPLICIT slot casts, not the
     // statement's own ([GENERATED_SLOT_CASTS], round 9)
     let rows = {
-        let _generated = GeneratedSlotCasts::set(generated);
+        let _generated = GeneratedSlotCasts::set(generated.iter().map(|g| g.0).collect());
         plan_query_inner(&sql, db_outer, &mut params)
     }?;
     let default_values = matches!(
@@ -76811,7 +76818,12 @@ fn plan_view_trig(
         }
     }
     // every `?` must have earned a descriptor (the describe announces it)
-    let params: Vec<Descriptor> = params.into_iter().collect::<Option<_>>()?;
+    let mut params: Vec<Descriptor> = params.into_iter().collect::<Option<_>>()?;
+    for (k, scale) in generated {
+        if let Some(d) = params.get_mut(k).filter(|_| scale != 0) {
+            d.scale = scale;
+        }
+    }
     let assigned: Vec<usize> = assigned_ix.iter().map(|i| cols[*i].field_id as usize).collect();
     // THIS view's CHECK OPTION, over the VIEW's own columns: its WHERE
     // in view names (part 1 holds it in base names) - a rename through
@@ -102172,6 +102184,13 @@ fn expr_has_param(e: &Expr) -> bool {
     }
 }
 
+thread_local! {
+    /// The scales of the values [subst_params_expr] left as they are where
+    /// the plan has a cast to a whole number: what the column's announced
+    /// scale falls short by ([bind_plan_params]).
+    static KEPT_SCALE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
 /// Substitute the bound arguments into a projection expression's `?`
 /// placeholders, once, before the row loop - the CAST that types each
 /// one then converts it (reusing the string->integer rounding and the
@@ -102212,6 +102231,19 @@ fn subst_params_expr(e: &Expr, args: &[WireParam]) -> Option<Expr> {
     Some(match e {
         // the bound value, a 4-byte message's minimum kept at its width
         Expr::Param(i) => param_to_expr_msg(*i, args)?,
+        // `SET NM = ? * 2`: a double or a text is read there as a whole
+        // number, a scaled exact one as it is (1.25 stores 2.00 from the
+        // first two and 2.50 from this one: measured on 2182)
+        Expr::Cast(p, CastTarget::Int { .. }, CS_SLOT_OPERAND)
+            if matches!(**p, Expr::Param(i) if matches!(args.get(i), Some(WireParam::Int(_, s)) if *s < 0)) =>
+        {
+            if let Expr::Param(i) = **p {
+                if let Some(WireParam::Int(_, s)) = args.get(i) {
+                    KEPT_SCALE.with(|k| k.set(k.get() + i32::from(*s)));
+                }
+            }
+            subst_params_expr(p, args)?
+        }
         // the subquery's own `?`s: each marker becomes the bound value's
         // SQL literal, so the text the per-row walk plans has none left.
         // The bound node takes a FRESH cache - two executions of one
@@ -102521,7 +102553,9 @@ fn bind_plan_params(plan: &Plan, args: &[WireParam]) -> Option<Plan> {
         for c in cols.iter_mut() {
             if c.expr.as_ref().is_some_and(expr_has_param) {
                 let e = c.expr.as_ref()?;
+                KEPT_SCALE.with(|k| k.set(0));
                 c.expr = Some(subst_params_expr(e, args)?);
+                c.scale += KEPT_SCALE.with(|k| k.get());
             }
         }
         // an ORDER BY expression key binds the same way - the sort then
@@ -146701,6 +146735,8 @@ fn merge_subst(
                 // condition are COMPARISONS, not assignments, and keep
                 // the value as it arrived.
                 let e = match (typed_mode == 1, slots.get(n)) {
+                    // (a scaled exact value as it is: [subst_params_expr])
+                    (true, Some((_, true, ..))) if matches!(args.get(n), Some(WireParam::Int(_, s)) if *s < 0) => e,
                     (true, Some((d, s0, v, _))) => merge_slot_cast(e, d, *s0, *v),
                     _ => e,
                 };
@@ -146805,6 +146841,20 @@ fn merge_subst(
         i += 1;
     }
     Ok(out)
+}
+
+/// Has a view's SELECT read the record `recno` of its base table `rel` and no
+/// other. False where it is no plain read of that table.
+fn pin_record(plan: &mut Plan, rel: u16, recno: u64) -> bool {
+    match plan {
+        Plan::Project { rel: r, index, defer, .. } if *r == rel => {
+            *index = Some(IndexAccess { picks: Vec::new(), list: false, records: Some(vec![recno]) });
+            *defer = None;
+            true
+        }
+        Plan::Derived { inner, .. } => pin_record(inner, rel, recno),
+        _ => false,
+    }
 }
 
 /// [Plan::Merge] at execute - see the variant's doc for the law.
@@ -146921,6 +146971,7 @@ fn merge_exec(
     // rows are read through the audited DELETE planner's predicate.
     let mut pairs: Vec<Vec<u64>> = Vec::new();
     let mut touched: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut base: Option<u16> = None;
     for row in &rows {
         let sub = |t: &str, mode: u8| {
             merge_subst(t, src_alias, &src_cols, row, tgt_alias, target, args, param_slots, &src_runtime, mode)
@@ -146935,6 +146986,7 @@ fn merge_exec(
                 let filter = bind_filter(filter, &[])?;
                 let db = database.as_ref().ok_or("no database attached")?;
                 let found = collect_dml_targets(db, *drel, formats, &filter, index).map_err(ExecErr::Eval)?;
+                base = Some(*drel);
                 let image = db.bytes();
                 let mut out = Vec::new();
                 for (page, slot, _, _) in found {
@@ -146959,6 +147011,7 @@ fn merge_exec(
         let Plan::Delete { rel: drel, formats, filter, .. } = &dplan else {
             return Err(format!("the MERGE target is outside this server's surface: {}", probe).into());
         };
+        base = Some(*drel);
         let filter = bind_filter(filter, &[])?;
         let db = database.as_ref().ok_or("no database attached")?;
         let found = collect_dml_targets(db, *drel, formats, &filter, &None).map_err(ExecErr::Eval)?;
@@ -146998,6 +147051,13 @@ fn merge_exec(
     // the table has for a key and whatever the rows before it changed
     let of_record = |mut plan: Plan, recno: u64| -> Result<Plan, ExecErr> {
         match &mut plan {
+            // (a view its triggers write: the row they are given is read from
+            // the one table below it)
+            Plan::ViewTrig { rows, .. } => {
+                if !base.is_some_and(|rel| pin_record(rows, rel, recno)) {
+                    return Err("a MERGE into a view that is no plain read of one table".into());
+                }
+            }
             Plan::Update { index, gen_filter: None, .. } | Plan::Delete { index, gen_filter: None, .. } => {
                 *index = Some(IndexAccess { picks: Vec::new(), list: false, records: Some(vec![recno]) });
             }
@@ -182925,20 +182985,22 @@ mod tests {
         assert_eq!(m7(false).unwrap(), Value::Int(2));
         assert_eq!(m7(true).unwrap(), Value::Int(2));
         // the trigger view: the casts it GENERATES are implicit slot casts
-        assert_eq!(view_trig_type_params_marked("? + 1", "INTEGER"), ("CAST(? AS INTEGER) + 1".to_string(), vec![true]));
+        assert_eq!(view_trig_type_params_marked("? + 1", "INTEGER"), ("CAST(? AS INTEGER) + 1".to_string(), vec![(true, 0)]));
         assert_eq!(
             view_trig_type_params_marked("CAST(? AS BIGINT) + ?", "INTEGER"),
-            ("CAST(? AS BIGINT) + CAST(? AS INTEGER)".to_string(), vec![false, true])
+            ("CAST(? AS BIGINT) + CAST(? AS INTEGER)".to_string(), vec![(false, 0), (true, 0)])
         );
         assert_eq!(
             view_trig_type_params_marked("(SELECT A FROM D WHERE ID = ?) + ?", "INTEGER").1,
-            vec![false, true]
+            vec![(false, 0), (true, 0)]
         );
+        // (a whole-number cast is described with the column's scale)
+        assert_eq!(view_trig_type_params_marked("? * 2", "NUMERIC(9,2)"), ("CAST(? AS INTEGER) * 2".to_string(), vec![(true, -2)]));
         let cols = vec![("ID".to_string(), "INTEGER".to_string()), ("N".to_string(), "INTEGER".to_string()), ("BI".to_string(), "BIGINT".to_string())];
         let shape = ViewTrigShape::Update { set_text: "N = ? + 1, BI = CAST(? AS BIGINT) + ?", where_text: Some("ID = ?"), alias: None };
         let (_, assigned, generated) = view_trig_rows_sql_marked("V", &cols, &shape).unwrap();
         assert_eq!(assigned, vec![1, 2]);
-        assert_eq!(generated, vec![0, 2]);
+        assert_eq!(generated, vec![(0, 0), (2, 0)]);
         let proj = |s: &str, gen: Vec<usize>| {
             let _g = GeneratedSlotCasts::set(gen);
             let mut sink = Vec::new();

@@ -209,6 +209,12 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-30 — a scaled value multiplied keeps its decimals (`wire`)
+
+- `SET NM = ? * 2` INTO A SCALED COLUMN STORED 2.00 FOR AN EXACT 1.25 (as the Python driver sends it), where the engine
+  stores 2.50: only a double and a text are read there as whole numbers. In UPDATE, INSERT, MERGE and views alike.
+- A MERGE into a view its triggers write gave the rows of a pair to every pair; each now writes its own.
+
 ## 2026-12-30 — CREATE DATABASE where a file already is (`wire`)
 
 - `CREATE DATABASE` OVER A FILE THAT IS NO DATABASE DELETED IT; over a database it opened the old one. Both are now
