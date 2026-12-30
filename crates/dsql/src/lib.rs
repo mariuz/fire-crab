@@ -22187,6 +22187,9 @@ impl<'a> P<'a> {
                         orphan_raw.push(branch?);
                         continue;
                     }
+                    // (the source alone has a row here: a name both have is
+                    // the source's, one of the target's is unknown)
+                    let scope = self.merge_scope.replace((src_idx, tgt_idx));
                     let cond = if self.kw("AND") {
                         Some(self.bool_or()?)
                     } else {
@@ -22237,6 +22240,7 @@ impl<'a> P<'a> {
                             _ => return None,
                         }
                     }
+                    self.merge_scope = scope;
                     if vals.len() != cols.len() {
                         return None;
                     }
@@ -26793,9 +26797,8 @@ mod tests {
     #[test]
     fn merge_refusals() {
         for sql in [
-            // a branch AFTER its kind's unconditional one is
-            // unreachable - the chain has one else slot to fill
-            "CREATE PROCEDURE X (P1 INTEGER) AS BEGIN MERGE INTO U2 USING T ON U2.UID = T.ID WHEN MATCHED THEN DELETE WHEN MATCHED THEN UPDATE SET UA = :P1; END",
+            // a NOT MATCHED branch has no row of the target
+            "CREATE PROCEDURE X AS BEGIN MERGE INTO U2 USING T ON U2.UID = T.ID WHEN NOT MATCHED THEN INSERT (UID) VALUES (U2.UA); END",
             // bare names in the ON clause need the catalog
             "CREATE PROCEDURE X AS BEGIN MERGE INTO U2 USING T ON UID = ID WHEN MATCHED THEN DELETE; END",
         ] {

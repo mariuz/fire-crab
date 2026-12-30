@@ -27,7 +27,7 @@
 # a silent pick, and a source column inside the expression refuses.
 #
 # Boundaries (recorded, all refuse rather than answer): a parameter in
-# the USING source query, one compared with the SOURCE's column, one
+# the USING source query with no type (`SELECT ?`), one
 # standing outside a comparison in a condition, a RETURNING expression
 # naming the source, and `ORDER BY`/`PLAN`/`OVERRIDING` on a MERGE
 # (unchanged).
@@ -149,10 +149,8 @@ refuses() { ran=$((ran + 1))
         *) echo "DIFF boundary MOVED: $1"; echo "     [$r]"; fail=1 ;;
     esac
 }
-refuses "a parameter in the USING source refuses" \
+refuses "an untyped parameter in the USING source refuses" \
   "MERGE INTO T tg USING (SELECT ? AS K FROM RDB\$DATABASE) s ON tg.ID = s.K WHEN MATCHED THEN DELETE;"
-refuses "one compared with the SOURCE's column refuses" \
-  "MERGE INTO T tg USING SRC s ON tg.ID = s.K WHEN MATCHED AND s.V > ? THEN DELETE;"
 refuses "one outside a comparison refuses" \
   "MERGE INTO T tg USING SRC s ON tg.ID = s.K WHEN MATCHED AND ? THEN DELETE;"
 # a RETURNING expression naming the SOURCE was a boundary here; it

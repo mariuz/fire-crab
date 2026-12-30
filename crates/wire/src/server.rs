@@ -1886,6 +1886,7 @@ const GDS_TOO_MANY_HANDLES: i32 = 335544761;
 /// `isc_io_open_err` - the second cluster of an `isc_io_error` whose
 /// failing syscall was `open`: "Error while trying to open file".
 const GDS_IO_OPEN_ERR: i32 = 335544734;
+const GDS_IO_CREATE_ERR: i32 = 335544733;
 /// `isc_io_read_err` - the same for a failing `read`: "Error while
 /// trying to read from file". A DIRECTORY opens and then fails to
 /// read, which is why the engine names `read` for one.
@@ -7588,6 +7589,62 @@ fn header_guid() -> [u8; 16] {
     g
 }
 
+/// Has the database `db` is attached to another attachment? One that has just
+/// said goodbye is given a moment to be gone.
+fn others_attached(db: &Database) -> bool {
+    let others = || db.attachments.attaches.load(std::sync::atomic::Ordering::SeqCst) > 1;
+    for _ in 0..50 {
+        if !others() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    others()
+}
+
+/// The engine's answer to a create over a database others are attached to.
+fn database_in_use() -> EvalErr {
+    EvalErr::Status(vec![StatusItem::Gds(335544351), StatusItem::Gds(GDS_OBJ_IN_USE), StatusItem::Str("DATABASE".into())])
+}
+
+/// CREATE DATABASE where a file already is: refused, database or not, unless
+/// the client asks to overwrite it (jrd.cpp, JProvider::createDatabase). A
+/// database goes then where its user may drop it and nobody is attached.
+fn create_over(path: &str, overwrite: bool, user: &str) -> Result<(), CreateRefusal> {
+    let p = path.trim();
+    if std::fs::symlink_metadata(p).is_err() {
+        return Ok(());
+    }
+    let db = load_database(p);
+    if db.as_ref().is_some_and(others_attached) {
+        return Err(CreateRefusal::Status(database_in_use()));
+    }
+    if !overwrite {
+        return Err(CreateRefusal::Attach(AttachRefusal::Io {
+            syscall: "open O_CREAT",
+            gds: GDS_IO_CREATE_ERR,
+            os_text: "File exists".into(),
+        }));
+    }
+    if db.is_some() {
+        privs::act_as(user, &db);
+        if db.as_ref().and_then(privs::drop_database_refusal).is_some() {
+            let words = ["overwrite", "database", p].map(|w| StatusItem::Str(w.into()));
+            return Err(CreateRefusal::Status(EvalErr::Status([StatusItem::Gds(335544352)].into_iter().chain(words).collect())));
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_file(p);
+    fire_crab_cch::pool::forget(p);
+    Ok(())
+}
+
+/// Why [create_over] leaves the file that is there.
+enum CreateRefusal {
+    Attach(AttachRefusal),
+    Status(EvalErr),
+}
+
 /// Materialise an empty real database at `path` (op_create): the native
 /// catalog assembly ([catalog_assemble]) for the page size asked
 /// ([engine_page_size]) with a new GUID and creation time (an
@@ -7606,12 +7663,6 @@ fn create_database_file(path: &str, want: CreateDpb, owner: &str) -> Result<(), 
     if p.is_empty() {
         return Err("empty database path".into());
     }
-    // an existing file with a decodable header is already a database
-    if load_database(p).is_some() {
-        return Ok(());
-    }
-    let _ = std::fs::remove_file(p);
-    fire_crab_cch::pool::forget(p);
     let page_size = engine_page_size(want.page_size);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     // days since 1858-11-17 (the Unix epoch is day 40587) and 1/10000 s
@@ -7623,7 +7674,13 @@ fn create_database_file(path: &str, want: CreateDpb, owner: &str) -> Result<(), 
         (date, ticks),
         &owner.to_ascii_uppercase(),
     )?;
-    std::fs::write(p, &image).map_err(|e| format!("write {}: {}", p, os_error_text(&e)))?;
+    // (what was there is [create_over]'s to judge: nothing is written over)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(p)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &image))
+        .map_err(|e| format!("write {}: {}", p, os_error_text(&e)))?;
     if let Some(cs) = want.db_charset.as_deref().map(|c| c.trim().to_ascii_uppercase()).filter(|c| c != "NONE") {
         set_default_charset(p, &cs)?;
     }
@@ -8718,6 +8775,7 @@ fn backup_attachment(
         return Ok(None);
     }
     let attach_id = ATTACH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fire_crab_exe::set_connection(Some(attach_id.into()));
     let address = s.peer_addr().ok().map(|a| format!("{}/{}", a.ip(), a.port()));
     SESSION_INFO.with(|si| {
         let mut si = si.borrow_mut();
@@ -49768,6 +49826,8 @@ impl ShutDpb {
 /// restore.
 #[derive(Default, Clone)]
 struct CreateDpb {
+    /// `isc_dpb_overwrite` (54): a database already there may go
+    overwrite: bool,
     /// `isc_dpb_page_size` (4)
     page_size: Option<u32>,
     /// `isc_dpb_set_db_charset` (68) - the new database's DEFAULT
@@ -49819,6 +49879,7 @@ fn parse_create_dpb(dpb: &[u8]) -> CreateDpb {
                     want.db_charset = Some(name);
                 }
             }
+            54 => want.overwrite = v != 0,
             59 => want.gbak_attach = len > 0,
             107 => want.restore_has_schema = true,
             _ => {}
@@ -145256,20 +145317,31 @@ fn insert_select(
     Ok(n)
 }
 
-/// A backup's RDB$UPDATE_RULE / RDB$DELETE_RULE spelling as the
-/// RefAction it names. "NO ACTION" is its OWN rule, not RESTRICT - the
-/// engine stores what was written, so a backup taken from a NO ACTION
-/// key restores to a NO ACTION key.
 /// The names a clause's text writes bare: no qualifier before them, and not a
 /// call's. None of a text with a query of its own, which has its own names.
 fn bare_names(text: &str) -> Vec<String> {
-    let masked = mask_literals(text);
-    let upper = masked.to_ascii_uppercase();
-    if find_word(&upper, "SELECT", 0).is_some() {
+    names_in(text).into_iter().filter(|(q, ..)| q.is_none()).map(|(_, n, _)| n).collect()
+}
+
+/// The column names in a clause's text, each with its qualifier and where it
+/// begins; words of the language are among the bare ones.
+fn names_in(text: &str) -> Vec<(Option<String>, String, usize)> {
+    // (the literals as `#`: masked with letters they would be a word)
+    let mut quoted = false;
+    let upper: String = text
+        .chars()
+        .map(|c| {
+            let inside = quoted || c == '\'';
+            quoted ^= c == '\'';
+            if inside { "#".repeat(c.len_utf8()) } else { c.to_ascii_uppercase().to_string() }
+        })
+        .collect();
+    if text.contains('"') || find_word(&upper, "SELECT", 0).is_some() {
         return Vec::new();
     }
     let b = upper.as_bytes();
-    let mut out = Vec::new();
+    let mut out: Vec<(Option<String>, String, usize)> = Vec::new();
+    let mut qualifier: Option<(String, usize)> = None;
     let mut i = 0;
     while i < b.len() {
         if !(b[i].is_ascii_alphanumeric() || b[i] == b'_') {
@@ -145280,13 +145352,51 @@ fn bare_names(text: &str) -> Vec<String> {
         while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$')) {
             i += 1;
         }
+        let word = upper[start..i].to_string();
         let before = upper[..start].trim_end().as_bytes().last().copied();
         let after = upper[i..].trim_start().as_bytes().first().copied();
-        if b[start].is_ascii_alphabetic() && !matches!(before, Some(b'.' | b':')) && !matches!(after, Some(b'.' | b'(')) {
-            out.push(upper[start..i].to_string());
+        let of = qualifier.take();
+        if !b[start].is_ascii_alphabetic() || before == Some(b':') || after == Some(b'(') {
+            continue;
+        }
+        match (before == Some(b'.'), after == Some(b'.')) {
+            (false, true) => qualifier = Some((word, start)),
+            (false, false) => out.push((None, word, start)),
+            (true, false) => out.extend(of.map(|(q, at)| (Some(q), word, at))),
+            (true, true) => {}
         }
     }
     out
+}
+
+/// `text` with the bare names among `names` given `alias`: what the
+/// interpreter's statements for a row know the source's columns by.
+fn qualify_bare(text: &str, names: &[String], alias: &str) -> String {
+    let mut out = text.to_string();
+    for (_, _, at) in names_in(text).into_iter().rev().filter(|(q, n, _)| q.is_none() && names.contains(n)) {
+        out.insert_str(at, &format!("{}.", alias));
+    }
+    out
+}
+
+/// The engine's -206 for a name of the side a branch of a MERGE has no row
+/// of: the target's where nothing matched, the source's BY SOURCE. `clause`
+/// is a part of `sql`, `part` a part of it; `seen` and `unseen` are the
+/// columns of the two sides, `called` the name of the one not there.
+fn merge_unseen(sql: &str, clause: &str, part: &str, seen: &[String], unseen: &[String], called: &str) -> Option<EvalErr> {
+    let (q, name, at) = names_in(part).into_iter().find(|(q, n, _)| match q {
+        Some(q) => q == called,
+        None => unseen.contains(n) && !seen.contains(n),
+    })?;
+    let mut places = sql.match_indices(clause);
+    let (from, _) = places.next()?;
+    if places.next().is_some() {
+        return None;
+    }
+    let from = from + (part.as_ptr() as usize).checked_sub(clause.as_ptr() as usize)? + at;
+    let (line, col) = line_col_of(sql.get(..from)?);
+    let name = q.map_or(format!("\"{}\"", name), |q| format!("\"{}\".\"{}\"", q, name));
+    Some(EvalErr::ColumnUnknown { name, line, col })
 }
 
 /// The engine's 42702 for a name both the source and the target of a MERGE
@@ -145306,9 +145416,22 @@ fn merge_ambiguous(db: &Database, source: &str, alias: &str, target: &str, name:
 /// at a time by the BLR executor, where [merge_exec] plans and runs three
 /// statements for every row of the source (3,000 rows: 3.7 s, the engine
 /// 0.03). None where the compiler does not hold it, and into a view.
-fn merge_compiled(sql: &str, db: &Option<Database>) -> Option<Vec<u8>> {
+/// `text` has its `?`s as `FC$P<n>`, which are the block's inputs, each of the
+/// type its place has.
+fn merge_compiled(text: &str, params: &[Descriptor], db: &Option<Database>) -> Option<Vec<u8>> {
     let d = db.as_ref()?;
-    let synth = format!("CREATE PROCEDURE FC$BLOCK AS BEGIN {}; END", sql.trim().trim_end_matches(';').trim());
+    let mut inputs = Vec::new();
+    for (i, p) in params.iter().enumerate() {
+        merge_slot_plain(p).then(|| inputs.push(format!("{}{} {}", MERGE_PARAM_MARK, i, desc_type_sql(&merge_block_desc(p)))))?;
+    }
+    let inputs = if inputs.is_empty() { String::new() } else { format!(" ({})", inputs.join(", ")) };
+    let named: String = text
+        .split('\'')
+        .enumerate()
+        .map(|(i, part)| if i % 2 == 0 { part.replace(MERGE_PARAM_MARK, &format!(":{}", MERGE_PARAM_MARK)) } else { part.to_string() })
+        .collect::<Vec<_>>()
+        .join("'");
+    let synth = format!("CREATE PROCEDURE FC$BLOCK{} AS BEGIN {}; END", inputs, named);
     let synth = expand_listless_inserts(&synth, d).unwrap_or(synth);
     let funcs = plain_function_arities(db);
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
@@ -145316,6 +145439,60 @@ fn merge_compiled(sql: &str, db: &Option<Database>) -> Option<Vec<u8>> {
     let blr = c.as_ref().map(|c| block_body(db, &synth, &funcs, c).0);
     fire_crab_dsql::set_catalog(Vec::new());
     blr
+}
+
+/// A slot's type as the compiled block's input declares it: text in the
+/// attachment's set (`CAST(? AS VARCHAR(5))` in the source; its length is in
+/// characters) as UTF8.
+fn merge_block_desc(d: &Descriptor) -> Descriptor {
+    if d.dtype != dtype::VARYING || d.sub_type >= 0 {
+        return *d;
+    }
+    Descriptor { sub_type: 4, length: (d.length - 2) * 4 + 2, ..*d }
+}
+
+/// A type whose bound values [merge_values] can tell to be values of it.
+fn merge_slot_plain(d: &Descriptor) -> bool {
+    // (four bytes to a character: [merge_block_desc])
+    (d.sub_type >= 0 || d.length < 8000) && matches!(
+        d.dtype,
+        dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::DOUBLE | dtype::VARYING | dtype::SQL_DATE | dtype::SQL_TIME | dtype::TIMESTAMP | dtype::BOOLEAN
+    )
+}
+
+/// The bound values of a MERGE, as the inputs of its compiled block. None
+/// where one is not a value of its slot's type as it stands: how that one
+/// converts is the interpreter's to say ([merge_subst]).
+fn merge_values(args: &[WireParam], slots: &[(Descriptor, bool, bool, Option<Option<f64>>)]) -> Option<Vec<Value>> {
+    slots
+        .iter()
+        .enumerate()
+        .map(|(i, (d, ..))| {
+            let exact = matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64);
+            Some(match args.get(i)? {
+                WireParam::Null => Value::Null,
+                WireParam::Int(v, 0) if exact && d.scale == 0 => {
+                    exact_int_le(d.dtype, *v as i128)?;
+                    Value::Int(*v)
+                }
+                WireParam::Int(v, s) if exact && *s == d.scale => {
+                    exact_int_le(d.dtype, *v as i128)?;
+                    Value::Scaled(*v, *s)
+                }
+                WireParam::Double(v) if d.dtype == dtype::DOUBLE && v.is_finite() => Value::Double(*v),
+                WireParam::Text(t) if d.dtype == dtype::VARYING && (t.is_ascii() || fire_crab_ods::intl::charset_id(d.sub_type) == 4) => {
+                    let d = merge_block_desc(d);
+                    let chars = fire_crab_ods::intl::char_length(d.dtype, d.length, d.sub_type);
+                    (t.chars().count() <= chars as usize).then(|| Value::Text(t.clone()))?
+                }
+                WireParam::Date(v) if d.dtype == dtype::SQL_DATE => Value::Date(*v),
+                WireParam::Time(v) if d.dtype == dtype::SQL_TIME => Value::Time(*v),
+                WireParam::Timestamp(v, t) if d.dtype == dtype::TIMESTAMP => Value::Timestamp(*v, *t),
+                WireParam::Bool(v) if d.dtype == dtype::BOOLEAN => Value::Bool(*v),
+                _ => return None,
+            })
+        })
+        .collect()
 }
 
 /// `MERGE INTO <t> [[AS] a] USING <s | (subselect)> [[AS] b] ON <cond>
@@ -145415,14 +145592,16 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
     if src_alias == tgt_alias {
         return None;
     }
+    // The source as a query of its own, its markers `?` again: they are the
+    // statement's first ones, so its slots are the statement's.
+    let source_sql = format!("SELECT * FROM {} {}", merge_markers_as_params(&src_item)?, src_alias);
     // a source column that is drawn again at each reference, more than once
     // referred to ([redraws_a_reference]: INSERT VALUES (S.G, S.G) over a
     // source of GEN_UUID() stores two values on 2182)
     let view = |d: &Database| canon_ident(&src_item).is_some_and(|n| is_view(d, &n));
     if src_item.starts_with('(') || db.as_ref().is_some_and(view) {
-        let source = format!("SELECT * FROM {src_item} {src_alias}");
         let mut none = Vec::new();
-        if let Some(p) = plan_query_inner(&source, db, &mut none).filter(|_| RANDOM_CALLS.with(|c| c.get()) > 0) {
+        if let Some(p) = plan_query_inner(&source_sql, db, &mut none).filter(|_| RANDOM_CALLS.with(|c| c.get()) > 0) {
             let cols = output_cols_of(&p);
             let rest = &up[on_kw..];
             for name in redrawn_columns(&p).into_iter().filter_map(|i| cols.get(i).map(|c| c.name.as_str())) {
@@ -145500,17 +145679,6 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
                 return None;
             };
             if kind == 2 {
-                // the source has no row here: a reference to it is
-                // Column unknown on the engine, at prepare
-                let names_source = |t: &str| mentions_qualifier(t, &src_alias);
-                if cond.as_deref().is_some_and(names_source) {
-                    return None;
-                }
-                if let MergeAction::Update(sets) = &act {
-                    if names_source(sets) {
-                        return None;
-                    }
-                }
                 by_source.push((cond, act));
             } else {
                 matched.push((cond, act));
@@ -145548,12 +145716,86 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
         }
     }
     let named: Vec<String> = both.iter().flat_map(|t| bare_names(t)).filter(|n| find_col(&meta.columns, n).is_some()).collect();
+    let (source, source_params) = plan_query(&source_sql, db);
+    let theirs = output_cols_of(&source);
     if !named.is_empty() {
-        let (source, _) = plan_query(&format!("SELECT * FROM {} {}", src_item, src_alias), db);
-        let theirs = output_cols_of(&source);
         if let Some(name) = named.iter().find(|n| theirs.iter().any(|c| c.name == **n)) {
             let table = canon_relation_name(d, &target).unwrap_or_else(|| target.clone());
             return Some((Plan::RefusedEval(merge_ambiguous(d, &src_item, &src_alias, &table, name)), Vec::new()));
+        }
+    }
+    let source_cols: Vec<(String, Descriptor)> = theirs.iter().map(|c| (c.name.clone(), desc_of_projcol(c))).collect();
+    {
+        let theirs: Vec<String> = theirs.iter().map(|c| c.name.clone()).collect();
+        let ours: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+        let (target_called, source_called) = (tgt_alias.to_ascii_uppercase(), src_alias.to_ascii_uppercase());
+        let inserts = not_matched.iter().flat_map(|(cond, _, vals)| cond.iter().chain([vals])).find_map(|c| merge_unseen(sql, c, c, &theirs, &ours, &target_called));
+        let orphans = || {
+            by_source.iter().find_map(|(cond, act)| {
+                let source_s = |clause: &str, part: &str| merge_unseen(sql, clause, part, &ours, &theirs, &source_called);
+                cond.as_deref().and_then(|c| source_s(c, c)).or_else(|| match act {
+                    MergeAction::Update(sets) => {
+                        split_top_level_commas(sets).into_iter().filter_map(|x| x.split_once('=')).find_map(|(_, v)| source_s(sets, v))
+                    }
+                    MergeAction::Delete => None,
+                })
+            })
+        };
+        if let Some(e) = inserts.or_else(orphans) {
+            return Some((Plan::RefusedEval(e), Vec::new()));
+        }
+        // A NAME NEITHER SIDE HAS, in a clause where a word that is not the
+        // language's can be nothing else (no call, cast, collation, zone
+        // or sequence, nor an operator whose word is not reserved)
+        let all: Vec<String> = ours.iter().chain(&theirs).cloned().collect();
+        let nowhere = |clause: &str, part: &str| {
+            let words = names_in(part);
+            if part.contains('(') || words.iter().any(|(_, n, _)| ["COLLATE", "AT", "FOR", "STARTING", "STARTS", "CONTAINING", "SIMILAR", "ESCAPE"].contains(&n.as_str())) {
+                return None;
+            }
+            let stray: Vec<String> = words
+                .into_iter()
+                .filter(|(q, n, _)| q.is_none() && !all.contains(n) && !n.contains('$') && RESERVED_WORDS.binary_search(&n.as_str()).is_err())
+                .map(|(_, n, _)| n)
+                .collect();
+            merge_unseen(sql, clause, part, &all, &stray, "")
+        };
+        let strays = matched.iter().chain(&by_source).find_map(|(cond, act)| {
+            cond.as_deref().and_then(|c| nowhere(c, c)).or_else(|| match act {
+                MergeAction::Update(sets) => {
+                    split_top_level_commas(sets).into_iter().filter_map(|x| x.split_once('=')).find_map(|(_, v)| nowhere(sets, v))
+                }
+                MergeAction::Delete => None,
+            })
+        });
+        let strays = strays.or_else(|| not_matched.iter().flat_map(|(cond, _, vals)| cond.iter().chain([vals])).find_map(|c| nowhere(c, c)));
+        if let Some(e) = strays {
+            return Some((Plan::RefusedEval(e), Vec::new()));
+        }
+        // from here on the clauses are the interpreter's
+        let only_theirs: Vec<String> = theirs.iter().filter(|n| !ours.contains(n)).cloned().collect();
+        for (cond, act) in matched.iter_mut() {
+            if let Some(c) = cond {
+                *c = qualify_bare(c, &only_theirs, &src_alias);
+            }
+            if let MergeAction::Update(sets) = act {
+                *sets = split_top_level_commas(sets)
+                    .into_iter()
+                    .map(|x| x.split_once('=').map_or(x.to_string(), |(c, v)| format!("{}={}", c, qualify_bare(v, &only_theirs, &src_alias))))
+                    .collect::<Vec<_>>()
+                    .join(",");
+            }
+        }
+        for (cond, _, vals) in not_matched.iter_mut() {
+            if let Some(c) = cond {
+                *c = qualify_bare(c, &theirs, &src_alias);
+            }
+            *vals = qualify_bare(vals, &theirs, &src_alias);
+        }
+        // (one whose place was not found, a quoted one)
+        let source_s = |t: &str| mentions_qualifier(t, &src_alias);
+        if by_source.iter().any(|(cond, act)| cond.as_deref().is_some_and(source_s) || matches!(act, MergeAction::Update(sets) if source_s(sets))) {
+            return None;
         }
     }
     // EVERY MARKER MUST EARN A DESCRIPTOR, or the describe would
@@ -145571,10 +145813,19 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
         let columns = meta.columns.as_ref().clone();
         let (_, descs) = meta.formats.iter().max_by_key(|(n, _)| *n)?;
         let mut slots: Vec<Option<Descriptor>> = vec![None; nparams];
-        type_markers_in_cond(&on, &columns, descs, &tgt_alias, &mut slots)?;
+        // the source's own, as its query types them
+        let in_source = marker_slots(&src_item);
+        if in_source.len() != source_params.len() {
+            return None;
+        }
+        for (slot, d) in in_source.into_iter().zip(source_params) {
+            set_marker_desc(&mut slots, slot, d)?;
+        }
+        let source_side = (src_alias.as_str(), source_cols.as_slice());
+        type_markers_in_cond(&on, &columns, descs, &tgt_alias, source_side, &mut slots)?;
         for (cond, act) in matched.iter().chain(by_source.iter()) {
             if let Some(c) = cond {
-                type_markers_in_cond(c, &columns, descs, &tgt_alias, &mut slots)?;
+                type_markers_in_cond(c, &columns, descs, &tgt_alias, source_side, &mut slots)?;
             }
             match act {
                 MergeAction::Update(sets) => {
@@ -145585,7 +145836,7 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
         }
         for (cond, cols, vals) in &not_matched {
             if let Some(c) = cond {
-                type_markers_in_cond(c, &columns, descs, &tgt_alias, &mut slots)?;
+                type_markers_in_cond(c, &columns, descs, &tgt_alias, source_side, &mut slots)?;
             }
             type_markers_in_values(cols.as_ref(), vals, &columns, descs, &mut slots, &mut value_slots, &mut raw_cmp_slots)?;
         }
@@ -145625,18 +145876,21 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
             )
         })
         .collect();
+    // (a marker the value typing has a law of its own for is the
+    // interpreter's: an INSERT's `? * 2`, a NULLIF's operand)
+    let plain = param_slots.iter().all(|(_, s0, _, sib)| !s0 && sib.is_none());
     Some((
         Plan::Merge {
             target,
             tgt_alias,
-            source_sql: format!("SELECT * FROM {} {}", src_item, src_alias),
+            source_sql,
             src_alias,
             on,
             matched,
             not_matched,
             by_source,
             param_slots,
-            blr: if nparams == 0 { merge_compiled(sql, db) } else { None },
+            blr: if plain { merge_compiled(text, &params, db) } else { None },
         },
         params,
     ))
@@ -146159,15 +146413,16 @@ fn type_markers_in_values(
 }
 
 /// Type every marker in an `ON` clause or a branch's `AND` condition: a
-/// parameter COMPARED with a target column takes that column's
-/// descriptor (the engine types a comparison's parameter from the other
-/// side). Any other shape - a parameter compared with the source, with
-/// another parameter, or standing outside a comparison - refuses.
+/// parameter COMPARED with a column, the target's or the source's, takes
+/// that column's descriptor (the engine types a comparison's parameter from
+/// the other side). Any other shape - a parameter compared with another
+/// parameter, or standing outside a comparison - refuses.
 fn type_markers_in_cond(
     cond: &str,
     columns: &[RelationColumn],
     descs: &[Descriptor],
     tgt_alias: &str,
+    (src_alias, source): (&str, &[(String, Descriptor)]),
     params: &mut [Option<Descriptor>],
 ) -> Option<()> {
     let b = cond.as_bytes();
@@ -146197,8 +146452,18 @@ fn type_markers_in_cond(
         if i == name_end {
             return None;
         }
-        let col = merge_target_col(&cond[i..name_end], columns, tgt_alias)?;
-        let d = descs.get(col.field_id as usize)?.clone();
+        let name = &cond[i..name_end];
+        let d = match merge_target_col(name, columns, tgt_alias) {
+            Some(col) => descs.get(col.field_id as usize)?.clone(),
+            None => {
+                let r = canon_ref(name, 2)?;
+                let (q, bare) = r.rsplit_once('.').map_or((None, r.as_str()), |(q, c)| (Some(q), c));
+                if q.is_some_and(|q| q != src_alias) {
+                    return None;
+                }
+                source.iter().find(|(n, _)| n == bare)?.1
+            }
+        };
         set_marker_desc(params, slot, d)?;
     }
     Some(())
@@ -146580,16 +146845,18 @@ fn merge_exec(
     else {
         return Err("not a MERGE plan".into());
     };
-    if let (Some(blr), None) = (blr, &affected) {
+    if let (Some(blr), None, Some(values)) = (blr, &affected, merge_values(args, param_slots)) {
+        let names: Vec<String> = (0..values.len()).map(|i| format!("{}{}", MERGE_PARAM_MARK, i)).collect();
+        let descs: Vec<Descriptor> = param_slots.iter().map(|s| merge_block_desc(&s.0)).collect();
         let meta = ProcMeta {
-            ins: Vec::new(),
+            ins: block_in_params(&names, &descs),
             outs: Vec::new(),
             source: String::new(),
             body_at: None,
             prc_type: None,
             is_function: false,
         };
-        match run_block_blr(database, &(blr.clone(), DebugMap::default()), &meta, &[]) {
+        match run_block_blr(database, &(blr.clone(), DebugMap::default()), &meta, &values) {
             Ok(_) => return Ok(fire_crab_exe::merge_counts()),
             Err(ProcErr { status: Some(e), .. }) => {
                 dml_failed_set(fire_crab_exe::merge_counts());
@@ -146611,7 +146878,8 @@ fn merge_exec(
             return Err(ExecErr::Eval(e.clone()));
         }
         let db = database.as_ref().ok_or("no database attached")?;
-        let rows = branch_rows(&splan, db, args)
+        let bound = bind_plan_params(&splan, args).ok_or("the MERGE source's parameters")?;
+        let rows = branch_rows(&bound, db, args)
             .ok_or("the MERGE source is not one this server can run")?;
         let ocols = output_cols_of(&splan);
         let cols: Vec<String> = ocols.iter().map(|c| c.name.clone()).collect();
@@ -146929,6 +147197,10 @@ fn merge_exec(
     Ok((ins, upd, del))
 }
 
+/// A backup's RDB$UPDATE_RULE / RDB$DELETE_RULE spelling as the
+/// RefAction it names. "NO ACTION" is its OWN rule, not RESTRICT - the
+/// engine stores what was written, so a backup taken from a NO ACTION
+/// key restores to a NO ACTION key.
 fn restore_ref_action(rule: &str) -> Result<fire_crab_ods::ddl::RefAction, String> {
     Ok(match rule.trim() {
         // an ABSENT rule and an explicit RESTRICT both read RESTRICT;
@@ -163178,6 +163450,24 @@ fn end_attachment(database: &mut Option<Database>) {
     }
 }
 
+/// THE CONNECTION OUTLIVES A REFUSED ATTACH, as on the engine:
+/// node-firebird's attachOrCreate sends op_create on the SAME socket after
+/// its op_attach fails, and hanging up lost the connection
+/// (samples/nodejs/metadata_cache.js on a fresh path).
+fn after_refusal(
+    mut s: TcpStream,
+    best: i32,
+    mut enc: Option<Rc4>,
+    mut dec: Option<Rc4>,
+    user: &str,
+    password: &str,
+) -> std::io::Result<()> {
+    match read_int(&mut s, &mut dec) {
+        Ok(next) if next == OP_ATTACH || next == OP_CREATE => after_auth(s, best, next, &mut enc, &mut dec, user, password),
+        _ => Ok(()),
+    }
+}
+
 /// Everything after the handshake: the service loop or the attachment
 /// loop, over whatever cipher (and compression) the handshake settled on.
 /// `best` is the protocol version accepted.
@@ -163236,6 +163526,7 @@ fn after_auth(
         None => attach_name.clone(),
     };
     let mut pre_schema_restore = false;
+    let mut cut: Option<AttachRefusal> = None;
     if attach_op == OP_CREATE {
         if let Some(e) = privs::create_database_refusal(user, &db_path) {
             respond_eval_error(&mut s, &mut enc, &e)?;
@@ -163243,7 +163534,16 @@ fn after_auth(
         }
         let want = parse_create_dpb(&dpb);
         pre_schema_restore = want.gbak_attach && !want.restore_has_schema;
-        if let Err(e) = create_database_file(&db_path, want, user) {
+        match create_over(&db_path, want.overwrite, user) {
+            Ok(()) => {}
+            Err(CreateRefusal::Attach(why)) => cut = Some(why),
+            Err(CreateRefusal::Status(e)) => {
+                respond_eval_error(&mut s, &mut enc, &e)?;
+                return after_refusal(s, best, enc, dec, user, password);
+            }
+        }
+        let made = if cut.is_none() { create_database_file(&db_path, want, user) } else { Ok(()) };
+        if let Err(e) = made {
             if std::env::var("FC_SRV_TRACE").is_ok() {
                 eprintln!("[srv] create_database failed: {}", e);
             }
@@ -163255,10 +163555,9 @@ fn after_auth(
     // When it does, queries answer from its pages; when it does not (the
     // client attached to a name with no file behind it), the server falls
     // back to the fixed constant so the pipeline still round-trips.
-    let mut database: Option<Database> = load_database(&db_path);
+    let mut database: Option<Database> = if cut.is_none() { load_database(&db_path) } else { None };
     // a header alone is not a database: the file must hold one whole page
     // (`isc_bad_db_format`) and the pages an attach reads
-    let mut cut: Option<AttachRefusal> = None;
     SHORT_FILE.with(|f| *f.borrow_mut() = None);
     if let Some(d) = &database {
         let img = d.shared.image();
@@ -163317,16 +163616,7 @@ fn after_auth(
         why.write_items(&mut w, &db_path);
         w.int(0); // isc_arg_end
         w.send(&mut s, &mut enc)?;
-        // THE CONNECTION OUTLIVES A REFUSED ATTACH, as on the engine:
-        // node-firebird's attachOrCreate sends op_create on the SAME
-        // socket after its op_attach fails, and hanging up here lost the
-        // connection (samples/nodejs/metadata_cache.js on a fresh path)
-        return match read_int(&mut s, &mut dec) {
-            Ok(next) if next == OP_ATTACH || next == OP_CREATE => {
-                after_auth(s, best, next, &mut enc, &mut dec, user, password)
-            }
-            _ => Ok(()),
-        };
+        return after_refusal(s, best, enc, dec, user, password);
     }
     // A SHUT-DOWN DATABASE REFUSES THE ATTACH ITSELF, before any of the
     // DPB's work - and the order of the two exemptions was MEASURED, not
@@ -163576,6 +163866,7 @@ fn after_auth(
         eprintln!("[srv] mdc: {}", crate::mdc::stats_line());
     }
     let attach_id = ATTACH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fire_crab_exe::set_connection(Some(attach_id.into()));
     // THIS ATTACHMENT IS ON THE RECORD from here, so `MON$ATTACHMENTS`
     // can name it. Removed wherever the session ends - see the teardown.
     if let Some(db) = database.as_ref() {
@@ -163958,6 +164249,11 @@ fn after_auth(
                 privs::act_as(user, &database);
                 if let Some(e) = database.as_ref().and_then(privs::drop_database_refusal) {
                     respond_eval_error(&mut s, &mut enc, &e)?;
+                    continue;
+                }
+                if database.as_ref().is_some_and(others_attached) {
+                    let of = [StatusItem::Gds(335544510), StatusItem::Gds(GDS_OBJ_IN_USE), StatusItem::Str(db_path.clone())];
+                    respond_eval_error(&mut s, &mut enc, &EvalErr::Status(of.into()))?;
                     continue;
                 }
                 let gone = std::fs::remove_file(&db_path).is_ok();

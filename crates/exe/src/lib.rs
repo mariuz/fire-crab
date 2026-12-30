@@ -333,6 +333,8 @@ pub enum Expr {
     /// blr_internal_info 5: ROW_COUNT - the records the last statement
     /// fetched, or changed when it was a writing one ([Affected])
     RowCount,
+    /// blr_internal_info 1: CURRENT_CONNECTION ([set_connection])
+    Connection,
     /// a clock keyword: its verb and precision ([clock_value])
     Clock(u8, u8),
     /// blr_internal_info 3, 4, 7: GDSCODE, SQLCODE, SQLSTATE of the error
@@ -1036,6 +1038,16 @@ thread_local! {
 }
 
 thread_local! {
+    /// the attachment's id
+    static CONNECTION: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The attachment whose requests this thread runs, for CURRENT_CONNECTION.
+pub fn set_connection(id: Option<i64>) {
+    CONNECTION.with(|c| c.set(id));
+}
+
+thread_local! {
     /// what the MERGE of the request run last did: rows inserted, updated,
     /// deleted (a trigger's MERGE is not counted)
     static MERGED: std::cell::Cell<(i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 0)) };
@@ -1579,6 +1591,8 @@ impl<'a> P<'a> {
             blr::INTERNAL_INFO => match self.expr()? {
                 // InternalInfoNode: INFO_TYPE_ROWS_AFFECTED = 5
                 Expr::Literal(Value::Int(5)) => Ok(Expr::RowCount),
+                // INFO_TYPE_CONNECTION_ID, where the caller has told it
+                Expr::Literal(Value::Int(1)) if CONNECTION.with(|c| c.get()).is_some() => Ok(Expr::Connection),
                 // INFO_TYPE_TRIGGER_ACTION
                 Expr::Literal(Value::Int(6)) if self.trigger => Ok(Expr::TriggerAction),
                 _ => Err("blr_internal_info other than ROW_COUNT unconverted".into()),
@@ -5873,7 +5887,7 @@ impl FieldWalker {
                 self.expr(b);
             }
             Expr::BoolAsValue(b) => self.boolean(b),
-            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => {}
+            Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Null | Expr::RowCount | Expr::Connection | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => {}
         }
     }
     fn boolean(&mut self, b: &Bool) {
@@ -6229,7 +6243,7 @@ fn expr_desc(
         }
         Expr::ErrInfo(7) => None,
         Expr::ErrInfo(_) => Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 }),
-        Expr::RowCount | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
+        Expr::RowCount | Expr::Connection | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
     }
 }
 
@@ -16455,6 +16469,7 @@ impl<'a> Exec<'a> {
                 self.eval(value)?
             }
             Expr::RowCount => Value::Int(self.affected.count()),
+            Expr::Connection => CONNECTION.with(|c| c.get()).map_or(Value::Null, Value::Int),
             Expr::ErrInfo(kind) => {
                 let (_, gds, sql, state) = match &self.caught {
                     Some((e, _)) => identity_of(e)?,
@@ -18890,7 +18905,7 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         Expr::Via(_, _, els) => expr_has_double_literal(els),
         Expr::BoolAsValue(b) => bool_has_double_literal(b),
         Expr::Function(_, _, args) | Expr::SubFunction(_, args) | Expr::SysFn(_, args) => args.iter().any(expr_has_double_literal),
-        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => false,
+        Expr::Field(..) | Expr::Variable(_) | Expr::Parameter(..) | Expr::Fid(..) | Expr::Null | Expr::RowCount | Expr::Connection | Expr::ErrInfo(_) | Expr::Clock(..) | Expr::TriggerAction | Expr::ColumnDefault(..) => false,
     }
 }
 

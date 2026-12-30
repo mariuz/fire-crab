@@ -450,8 +450,9 @@ tests that met one:
 - [ ] Assigning a computed column in CREATE PROCEDURE or CREATE TRIGGER is refused as "Dynamic SQL Error", without the
       engine's "attempted update of read-only column" and its line about the BLR (a block has the engine's text).
 - [ ] A compiled write to a table with an index on an expression runs in the interpreter.
-- [ ] A `MERGE` with `?` parameters or with RETURNING as a statement of its own, and one into a view, run a statement
-      per row of the source (`merge_exec`); the others are compiled (`merge_compiled`).
+- [ ] A `MERGE` with RETURNING as a statement of its own, one into a view, and one bound a CHAR, DECFLOAT, zoned or
+      INT128 value run a statement per row of the source (`merge_exec`); the others are compiled (`merge_compiled`).
+- [ ] The executor does not read `CURRENT_TRANSACTION` (blr_internal_info 2); CURRENT_CONNECTION it does.
 - [ ] `UPDATE T SET ID = ID + 1` that ends in a duplicate key reports the rows of its whole pass and not those before
       the row that failed ("Records affected" after an error; the engine: 0).
 - [ ] Subqueries beside aggregates: inside an aggregate (`MAX((SELECT ..))`), inside a CASE, one that is also the
