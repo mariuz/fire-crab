@@ -388,8 +388,8 @@ both "8 a pattern slot beside a NUMERIC chunk-new one (no classic)" "SELECT ID, 
 both "8 .. WHERE ID > ? with a NULL classic bind" "$MX ID > ? ORDER BY ID" '["1%",null]'
 # CONTROLS: K1 still refuses a NUMERIC chunk-new slot beside a classic one,
 # with or without a pattern riding along
-eng_only "8 CONTROL IIF(ID > ?) .. WHERE ID > ? - numeric new + classic" "SELECT ID, IIF(ID > ?, 'y', 'n') FROM T WHERE ID > ? ORDER BY ID" '[1,1]'
-eng_only "8 CONTROL + a pattern slot - still mixed"  "SELECT ID, IIF(ID > ? AND V LIKE ?, 'y', 'n') FROM T WHERE ID > ? ORDER BY ID" '[1,"1%",1]'
+both "8 IIF(ID > ?) .. WHERE ID > ? - numeric new + classic" "SELECT ID, IIF(ID > ?, 'y', 'n') FROM T WHERE ID > ? ORDER BY ID" '[1,1]'
+both "8 + a pattern slot"  "SELECT ID, IIF(ID > ? AND V LIKE ?, 'y', 'n') FROM T WHERE ID > ? ORDER BY ID" '[1,"1%",1]'
 
 # ---------------------------------------------------------------
 echo "--- 9 a PATTERN PREDICATE whose OPERAND carries a condition ?"
@@ -426,7 +426,7 @@ done
 # 22018, this server's refusal) and K1's numeric mix
 both "9 <text expr> STARTING WITH ? - the text-expression arm (promoted: the exe route answers it)" "$W $X STARTING WITH ? ORDER BY ID" '[1,"s"]'
 eng_only "9 <text expr> CONTAINING ?"                               "$W $X CONTAINING ? ORDER BY ID" '[1,"IG"]'
-eng_only "9 .. LIKE 'b%' AND ID > ? - K1's numeric mix"              "$W $X LIKE 'b%' AND ID > ? ORDER BY ID" '[1,2]'
+both "9 .. LIKE 'b%' AND ID > ?"              "$W $X LIKE 'b%' AND ID > ? ORDER BY ID" '[1,2]'
 # (a LITERAL condition: isql cannot bind, and this server already raises
 # the engine's prepare-time 22018 there - the BOUND twin is the refusal)
 err_same "9 IIF(ID > 1, DT, ..) LIKE '2%' - a temporal conditional's literal pattern converts" "$W IIF(ID > 1, DT, DATE '2000-01-01') LIKE '2%'"

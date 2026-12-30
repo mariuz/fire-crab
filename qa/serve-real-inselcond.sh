@@ -290,16 +290,16 @@ dml  "2 UPDATE SET <padded COALESCE> || '!'" "UPDATE U SET TAG = COALESCE(IIF(ID
 # ---------------------------------------------------------------
 echo "--- 3 RECORDED BOUNDARIES (each fails loudly the day it moves)"
 dml_refused "3 INSERT .. SELECT ? - a bare item, typed from the target" "$I SELECT ?, 'z' FROM T RETURNING ID, TAG" '[10]'
-dml_refused "3 INSERT .. SELECT ID + ? - an operand"                 "$I SELECT ID + ?, 'z' FROM T RETURNING ID, TAG" '[10]'
-dml_refused "3 INSERT .. SELECT IIF(V = ?, ?, 'n') - a BRANCH ?, typed from TAG" "$I SELECT ID + 10, IIF(V = ?, ?, 'n') FROM T RETURNING ID, TAG" '["10.00","q"]'
+dml "3 INSERT .. SELECT ID + ? - an operand"                 "$I SELECT ID + ?, 'z' FROM T RETURNING ID, TAG" '[10]'
+dml "3 INSERT .. SELECT IIF(V = ?, ?, 'n') - a BRANCH ?, typed from TAG" "$I SELECT ID + 10, IIF(V = ?, ?, 'n') FROM T RETURNING ID, TAG" '["10.00","q"]'
 dml         "3 INSERT .. SELECT SUBSTRING(IIF(V = ?, ..)) - promoted with section 4's function arm" "$I SELECT ID + 10, SUBSTRING(IIF(V = ?, 'yes', 'no') FROM 1 FOR 1) FROM T RETURNING ID, TAG" '["10.00"]'
 # a PATTERN slot beside a WHERE `?` - promoted the day K1 learned the
 # pattern slot is neutral (`serve-real-condpattern.sh` section 8)
 dml         "3 INSERT .. SELECT IIF(V LIKE ?) .. WHERE ID > ? - a pattern slot mixes nothing" "$I SELECT ID + 10, IIF(V LIKE ?, 'y', 'n') FROM T WHERE ID > ? RETURNING ID, TAG" '["1%",1]'
 # ...while a NUMERIC condition slot beside a WHERE `?` is K1's mix, in the
 # INSERT and the plain SELECT alike
-dml_refused "3 INSERT .. SELECT IIF(ID > ?) .. WHERE ID > ? - K1"     "$I SELECT ID + 10, IIF(ID > ?, 'y', 'n') FROM T WHERE ID > ? RETURNING ID, TAG" '[1,1]'
-dml_refused "3 ...and the plain SELECT refuses that mix too"          "SELECT ID, IIF(ID > ?, 'y', 'n') FROM T WHERE ID > ?" '[1,1]'
+dml "3 INSERT .. SELECT IIF(ID > ?) .. WHERE ID > ?"     "$I SELECT ID + 10, IIF(ID > ?, 'y', 'n') FROM T WHERE ID > ? RETURNING ID, TAG" '[1,1]'
+dml "3 ...and the plain SELECT"          "SELECT ID, IIF(ID > ?, 'y', 'n') FROM T WHERE ID > ?" '[1,1]'
 dml         "3 CHAR_LENGTH(IIF(ID > ?, ..)) - promoted with section 4's function arm"    "SELECT ID, CHAR_LENGTH(IIF(ID > ?, 'big', 's')) FROM T ORDER BY ID" '[1]'
 
 # ---------------------------------------------------------------
@@ -335,7 +335,7 @@ both        "4 WHERE UPPER(..) LIKE 'B%' - promoted with condpattern section 9's
 both        "4 a scalar subquery's CHAR_LENGTH(IIF(T.ID > ?)) - promoted with section 6"             "SELECT ID, (SELECT CHAR_LENGTH(IIF(T.ID > ?, 'big', 's')) FROM RDB\$DATABASE) FROM T ORDER BY ID" '[1]'
 dml_refused "4 UPPER(IIF(ID > ?, ?, 's')) - a BRANCH ?"                    "SELECT ID, UPPER(IIF(ID > ?, ?, 's')) FROM T ORDER BY ID" '[1,"q"]'
 dml_refused "4 LPAD(.., ?, '*') - a function ARGUMENT ?"                   "SELECT ID, LPAD($X, ?, '*') FROM T ORDER BY ID" '[1,5]'
-dml_refused "4 UPPER(IIF(ID > ?)) .. WHERE ID > ? - K1's numeric mix"      "SELECT ID, UPPER($X) FROM T WHERE ID > ? ORDER BY ID" '[1,1]'
+dml "4 UPPER(IIF(ID > ?)) .. WHERE ID > ?"      "SELECT ID, UPPER($X) FROM T WHERE ID > ? ORDER BY ID" '[1,1]'
 
 # ---------------------------------------------------------------
 echo "--- 5 a GROUPED projection: a condition ? over the keys, and an aggregate slot's nullability"
@@ -366,7 +366,7 @@ both "5 IIF(COUNT(*) > ?) with no GROUP BY"       "SELECT IIF(COUNT(*) > ?, 'man
 both "5 CASE WHEN COUNT(*) > ? .. END"            "SELECT V, CASE WHEN COUNT(*) > ? THEN 1 END $G V ORDER BY V" '[0]'
 both "5 HAVING IIF(COUNT(*) > ?, 1, 0) = 1"       "SELECT V $G V HAVING IIF(COUNT(*) > ?, 1, 0) = 1 ORDER BY V" '[0]'
 # RECORDED
-dml_refused "5 IIF(ID > ?) .. WHERE V LIKE ? - K1: a classic text pattern beside a numeric condition slot" "SELECT ID, IIF(ID > ?, 'y', 'n') FROM T WHERE V LIKE ? GROUP BY ID ORDER BY ID" '[1,"1%"]'
+dml "5 IIF(ID > ?) .. WHERE V LIKE ?" "SELECT ID, IIF(ID > ?, 'y', 'n') FROM T WHERE V LIKE ? GROUP BY ID ORDER BY ID" '[1,"1%"]'
 dml_refused "5 IIF(ID > ?, ?, 'n') .. GROUP BY ID - a BRANCH ?" "SELECT ID, IIF(ID > ?, ?, 'n') $G ID ORDER BY ID" '[1,"q"]'
 
 # ---------------------------------------------------------------
@@ -415,7 +415,7 @@ both "6 a CTE's item, and the outer WHERE ?" "WITH c AS (SELECT ID, $C AS K FROM
 # RECORDED: K1's numeric mix, a repeated or overlapping subquery text (its
 # position is ambiguous - refused rather than risk a swapped slot), a
 # `FIRST ?`, and a second UNION branch after a first one's WHERE `?`
-dml_refused "6 .. and a NUMERIC condition ? - K1"       "SELECT ID, IIF(ID > ?, 1, 0), $C FROM T ORDER BY ID" '[1,1]'
+dml "6 .. and a NUMERIC condition ?"       "SELECT ID, IIF(ID > ?, 1, 0), $C FROM T ORDER BY ID" '[1,1]'
 dml_refused "6 the SAME subquery text twice"            "SELECT ID, $C, $C FROM T ORDER BY ID" '[1,2]'
 # PROMOTED 2026-10-03: a bound row window answers (serve-real-boundwindow.sh)
 both "6 FIRST ? ahead of the select list"               "SELECT FIRST ? ID, $C FROM T ORDER BY ID" '[2,1]'

@@ -122965,6 +122965,13 @@ fn text_to_exact_z(n: TextNum, dtype: u8, scale: i8, zeros_drop: bool) -> Option
     if mantissa < lo || mantissa > hi {
         return None;
     }
+    // (the engine's scan takes no exponent of 3276)
+    if exp <= -3276 {
+        return None;
+    }
+    if mantissa == 0 && exp > 0 {
+        return zero_text(exp);
+    }
     let k = exp - scale as i32;
     let stored = if k >= 0 {
         mantissa.checked_mul(pow10_i128(u32::try_from(k).ok()?)?)?
@@ -123077,9 +123084,8 @@ fn exp_text_to_scaled(s: &str, bytes: u8, scale: i8) -> Option<Option<i128>> {
 
 /// [exp_text_to_scaled], and at an INT128 backing too when `int128` - the
 /// read an int128 multiply or divide makes of its operand (MOV_get_int128
-/// runs the same decompose with the Int128 limits; round 9, P5). Only the
-/// compare operand rung asks for it ([CS_OPERATOR_READ]); a CAST to
-/// NUMERIC(38, x) keeps its recorded conversion error.
+/// runs the same decompose with the Int128 limits; round 9, P5), and a
+/// written CAST to INT128 or NUMERIC(38, x).
 fn exp_text_to_scaled_at(s: &str, bytes: u8, scale: i8, int128: bool) -> Option<Option<i128>> {
     let b = s.as_bytes();
     let end = b.len();
@@ -123267,9 +123273,16 @@ fn round_scaled_to_int(raw: i128, scale: i8) -> i128 {
 /// literal) with its rounding, HALF AWAY FROM ZERO. `None` when the
 /// magnitude leaves `i128`, which the CAST reports as OUT OF RANGE
 /// (22003), not the conversion error a non-numeric spelling earns.
+/// Zero with a positive exponent (`'0e999'`): zero, up to the exponent
+/// the engine's scan takes.
+fn zero_text(exp: i32) -> Option<i128> {
+    (exp < 3276).then_some(0)
+}
+
 fn textnum_to_int128(tn: TextNum) -> Option<i128> {
     match tn {
         TextNum::Hex { value, .. } => Some(value as i128),
+        TextNum::Dec { mantissa: 0, exp } if exp > 0 => zero_text(exp),
         TextNum::Dec { mantissa, exp } => {
             if exp >= 0 {
                 let p = 10i128.checked_pow(u32::try_from(exp).ok()?)?;
@@ -128205,7 +128218,7 @@ impl Expr {
                                     && (*cs < CS_IMPLICIT_FLOOR
                                         || matches!(*cs, CS_OPERATOR_READ | CS_MUL_I64 | CS_SLOT_CAST | CS_SLOT_OPERAND | CS_SLOT_REST | CS_SLOT_REST8)) =>
                             {
-                                match exp_text_to_scaled_at(t, *bytes, *scale, matches!(*cs, CS_OPERATOR_READ | CS_SLOT_CAST | CS_SLOT_REST)) {
+                                match exp_text_to_scaled_at(t, *bytes, *scale, *cs < CS_IMPLICIT_FLOOR || matches!(*cs, CS_OPERATOR_READ | CS_SLOT_CAST | CS_SLOT_REST)) {
                                     Some(Some(raw)) => (raw, *scale),
                                     Some(None) => return Err(EvalErr::NumericOutOfRange),
                                     // digits too many for i128 are a range

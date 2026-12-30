@@ -550,9 +550,9 @@ echo "--- 11. recorded boundaries (fire-crab refuses; the engine answers)"
 # its target column and runs ([plan_insert_select_late])
 both  "select-list ? (engine types it from the TARGET column: 496 LONG + 448 VARYING len 10)" \
       "INSERT INTO BND (A,B) SELECT ?, ? FROM SRC" '[1,"z"]'
-bound "select-list ? mixed with a WHERE ? (engine: 01 target BND.A, 02 SRC.X)" \
+both "select-list ? mixed with a WHERE ?" \
       "INSERT INTO BND (A,B) SELECT ?, Y FROM SRC WHERE X = ?" '[1,7001]'
-bound "? + 1 in the select list (engine keeps the target typing: 496 LONG)" \
+both "? + 1 in the select list" \
       "INSERT INTO BND (A,B) SELECT ? + 1, Y FROM SRC" '[1]'
 # PROMOTED (2026-12-22): a `CAST(? AS T)` item is typed by its CAST
 # ([plan_insert_select_late])

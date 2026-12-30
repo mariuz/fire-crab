@@ -2540,7 +2540,7 @@ both_err "R8 Q2: CAST('1e18' AS NUMERIC(18,1)) - the INT64 backing" "SELECT CAST
 both_err "R8 Q2 control: CAST('1e' AS NUMERIC(9,2)) - conversion error on both" "SELECT CAST('1e' AS NUMERIC(9,2)) AS X FROM RDB\$DATABASE"
 both_err "R8 Q2 control: CAST('2.5 e0' AS NUMERIC(9,2))" "SELECT CAST('2.5 e0' AS NUMERIC(9,2)) AS X FROM RDB\$DATABASE"
 both_err "R8 Q2 control: CAST('1e+-1' AS NUMERIC(9,2))" "SELECT CAST('1e+-1' AS NUMERIC(9,2)) AS X FROM RDB\$DATABASE"
-recorded "R8 Q2 recorded: pre-existing - CAST('2.5e0' AS NUMERIC(38,2)) (an INT128 backing; the engine 2.5, both binaries Conversion error)" "SELECT CAST('2.5e0' AS NUMERIC(38,2)) AS X FROM RDB\$DATABASE" '[]' 'ERR'
+both "R8 Q2 CAST('2.5e0' AS NUMERIC(38,2)) (an INT128 backing)" "SELECT CAST('2.5e0' AS NUMERIC(38,2)) AS X FROM RDB\$DATABASE" '[]'
 recorded "R8 Q2 recorded: pre-existing - CAST('0x10' AS NUMERIC(9,2)) (a hex text; the engine 16, both binaries Conversion error)" "SELECT CAST('0x10' AS NUMERIC(9,2)) AS X FROM RDB\$DATABASE" '[]' 'ERR'
 # ...under the compare-side rung (prev refused every one; the cut prepared then raised)
 both "R12 R8 Q2: ? + 0 = NM ['2.5e0'] -> 3" "SELECT ID FROM T WHERE ? + 0 = NM ORDER BY ID" '["2.5e0"]'

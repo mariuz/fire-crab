@@ -428,8 +428,8 @@ refused '10 RECORDED a window over an aggregate' 'SELECT SUM(COUNT(*)) OVER () F
 refused '10 RECORDED text beside a DATE column in a COALESCE (the text wins)' 'SELECT COALESCE(D, '\''none'\'') FROM T1 ORDER BY ID;' 'COALESCE|2020-01-01|2021-06-15|none'
 refused '10 RECORDED DATEADD(WEEKDAY) is the engine'\''s execute-time '\''Invalid part'\''' 'SELECT DATEADD(WEEKDAY, 1, DATE '\''2020-01-01'\'') FROM RDB$DATABASE;' 'DATEADD|Statement failed, SQLSTATE = 42000|expression evaluation not supported|-Invalid part WEEKDAY to be added to a DATE/TIME/TIMESTAMP value in DATEADD'
 refused '10 RECORDED a UNION of a number and a DATE is HY004 '\''UNION'\''' 'SELECT ID FROM T1 UNION ALL SELECT D FROM T1;' 'Statement failed, SQLSTATE = HY004|SQL error code = -104|-Datatypes are not comparable in expression UNION'
-refused '10 RECORDED a numeric string past 22 characters is the engine'\''s truncation' 'INSERT INTO TS (S) VALUES ('\''99999999999999999999999'\''); ROLLBACK;' 'Statement failed, SQLSTATE = 22001|arithmetic exception, numeric overflow, or string truncation|-string right truncation|-expected length 22, actual 23'
-refused '10 RECORDED an UPDATE'\''s unconvertible literal: the engine raises per row at EXECUTE' 'INSERT INTO TS (S) VALUES (1); UPDATE TS SET S = '\''x'\''; ROLLBACK;' 'Statement failed, SQLSTATE = 22018|conversion error from string "x"'
+pin '10 a numeric string past 22 characters is the engine'\''s truncation' 'INSERT INTO TS (S) VALUES ('\''99999999999999999999999'\''); ROLLBACK;' 'Statement failed, SQLSTATE = 22001|arithmetic exception, numeric overflow, or string truncation|-string right truncation|-expected length 22, actual 23'
+pin '10 an UPDATE'\''s unconvertible literal: the engine raises per row at EXECUTE' 'INSERT INTO TS (S) VALUES (1); UPDATE TS SET S = '\''x'\''; ROLLBACK;' 'Statement failed, SQLSTATE = 22018|conversion error from string "x"'
 pin '10 the tie order of a UNION ALL under ORDER BY is the record, length before letters (slice 39)' 'SELECT ID, V FROM T1 UNION ALL SELECT T1ID, S FROM T2 ORDER BY 1;' 'ID V|1 one|1 two|1 apple|2 three|2 banana|3 cherry'
 
 ran=$((ran + 1))
@@ -506,7 +506,7 @@ pin '11 answered (the builtins merge): one value for a table with a COMPUTED col
 bare '11 REFUSED BARE: a TIMESTAMP with an offset' 'INSERT INTO TT (TSP) VALUES ('\''2020-01-01 10:00:00 +03:00'\''); ROLLBACK;' ''
 bare '11 REFUSED BARE: a TIMESTAMP with a region' 'INSERT INTO TT (TSP) VALUES ('\''2020-01-01 10:00 Europe/Paris'\''); ROLLBACK;' ''
 bare '11 REFUSED BARE: a TIMESTAMP with a negative offset' 'INSERT INTO TT (TSP) VALUES ('\''2020-01-01 -03:00'\''); ROLLBACK;' ''
-bare '11 REFUSED BARE: '\''0e999'\'' into an INTEGER stores 0' 'INSERT INTO TT (I) VALUES ('\''0e999'\''); ROLLBACK;' ''
+pin '11 '\''0e999'\'' into an INTEGER stores 0' 'INSERT INTO TT (I) VALUES ('\''0e999'\''); ROLLBACK;' ''
 pin '11 answered (2026-12-16, qa/serve-real-dfspecial.sh): '\''snan'\'' into a DECFLOAT stores sNaN' 'INSERT INTO TT (DC) VALUES ('\''snan'\''); ROLLBACK;' ''
 bare '11 REFUSED BARE (22009 region AM): a TIME with AM' 'INSERT INTO TT (TM) VALUES ('\''10:00 AM'\''); ROLLBACK;' 'Statement failed, SQLSTATE = 22009|Invalid time zone region: AM'
 bare '11 REFUSED BARE (22009 region .00): a TIME with dots' 'INSERT INTO TT (TM) VALUES ('\''10.00.00'\''); ROLLBACK;' 'Statement failed, SQLSTATE = 22009|Invalid time zone region: .00'

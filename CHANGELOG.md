@@ -231,6 +231,8 @@ The upstream suite: 1271 of 2893.
   column was described 32,765 bytes wide, and has its own width; a UTF8 column beside a NONE one counts characters.
 - `UPDATE T SET I = ?` ['2.00000000000'] failed where the engine stores 2, and a text that does not fit says so (22003,
   22001 past the engine's buffer, 22018) and not "Dynamic SQL Error"; only when a row is updated.
+- `'0e999'` is 0 in a number column, not out of range; `CAST('5e-1' AS INT128)` and any other text with an exponent
+  raised, and is read.
 - Zeros at the end of a text's fraction never count, however many ('2.' and 40 zeros); blanks after them do.
 - An UPDATE of a view with a trigger reads `COALESCE(?, 0e0)` at the width of the conditional.
 - A DOUBLE carried through a statement's text keeps its last bit (`double_spelling`); 309 of them are copied from table

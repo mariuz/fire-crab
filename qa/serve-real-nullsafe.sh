@@ -267,7 +267,7 @@ dsame "5 ...a DATE" "SELECT COUNT(*) FROM M WHERE D IS NOT DISTINCT FROM ?;"
 dsame "5 ...HAVING" "SELECT K FROM G GROUP BY K HAVING MAX(V) IS DISTINCT FROM ?;"
 ppin "5 a JOIN ON ... IS NOT DISTINCT FROM ? (refused until 2026-12-13)" "SELECT COUNT(*) FROM M X JOIN M Y ON X.ID = Y.ID AND X.I IS NOT DISTINCT FROM ?" "NULL" "2"
 ppin "5 ...a join WHERE (refused until 2026-12-13)" "SELECT COUNT(*) FROM M X JOIN M Y ON X.ID = Y.ID WHERE X.I IS DISTINCT FROM ?" "1" "3"
-prefused "5 RECORDED -? (a negated ? refuses everywhere)" "SELECT COUNT(*) FROM M WHERE I IS DISTINCT FROM -?" "1"
+ppin "5 -?" "SELECT COUNT(*) FROM M WHERE I IS DISTINCT FROM -?" "1" "4"
 prefused "5 RECORDED ? IS TRUE" "SELECT COUNT(*) FROM M WHERE ? IS TRUE" "TRUE"
 
 echo "--- 6. HAVING: the right side's own null test"
