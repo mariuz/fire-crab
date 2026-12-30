@@ -99,7 +99,8 @@ v0.5.85 (2026-12-29) backups over the network, connections that outlast 32,764 s
 v0.5.86 (2026-12-29) procedures that call procedures, handlers of one error and explicit cursors on the compiled route,
 v0.5.87 (2026-12-29) declared cursors as the engine has them, totals folded as they are read,
 v0.5.88 (2026-12-29) joins added up a row at a time, subqueries beside aggregates,
-v0.5.89 (2026-12-29) loops over joins a row at a time, CROSS JOIN and computed columns in stored bodies. The full per-increment record is the git
+v0.5.89 (2026-12-29) loops over joins a row at a time, CROSS JOIN and computed columns in stored bodies,
+v0.5.90 (2026-12-30) INSERT .. SELECT three times faster, checks that read other rows, WITH CHECK OPTION. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -207,6 +208,14 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.90 — 2026-12-30
+
+A CHECK that reads other rows asks them for each row: until now rows that
+break it could be stored. INSERT .. SELECT is three times faster, LEFT and
+RIGHT joins are read a row at a time, CREATE VIEW takes WITH CHECK OPTION.
+The full sweep: 699 gates, 31,798 checks the same as the engine.
+The upstream suite: 1420 of 2892.
 
 ## 2026-12-30 — CREATE VIEW .. WITH CHECK OPTION, conditions as values (`dsql`, `exe`, `ods`, `wire`)
 
