@@ -4951,6 +4951,22 @@ fn coerce_text(v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
         // an exact number is its text (cvt.cpp's integer_to_text)
         Value::Int(n) => (n.to_string(), true),
         Value::Scaled(raw, sc) => (scaled_text(raw, sc), true),
+        // a wide one and a DECFLOAT, where the whole of it fits
+        Value::Int128(..) | Value::DecFloat16(_) | Value::DecFloat34(_) => {
+            let t = match &v {
+                Value::DecFloat16(x) => fire_crab_ods::decfloat::to_string(&fire_crab_ods::decfloat::decode_dec64(*x)),
+                Value::DecFloat34(x) => fire_crab_ods::decfloat::to_string(&fire_crab_ods::decfloat::decode_dec128(*x)),
+                _ => v.render(),
+            };
+            let bpc = fire_crab_ods::intl::bytes_per_char(fire_crab_ods::intl::charset_id(slot.ttype as i16)).max(1) as usize;
+            if t.len() > bytes / bpc {
+                if matches!(v, Value::Int128(..)) {
+                    return Err(format!("{}{}, actual {}", TRUNCATED, bytes / bpc, t.len()));
+                }
+                return Err("an assignment of a number longer than the text - unconverted".into());
+            }
+            (t, true)
+        }
         // as the CAST of one is
         Value::Date(_) | Value::Time(_) | Value::Timestamp(..) => {
             let t = v.render();
@@ -6644,6 +6660,59 @@ fn literal_desc(v: &Value) -> Option<SlotDesc> {
 }
 
 /// A message slot's descriptor (CAST targets, parameters, variables).
+/// The slot a CAST to a stored field's type carries; None for a type no CAST
+/// here takes (a blob).
+fn cast_slot(d: &SlotDesc) -> Option<MsgSlot> {
+    use fire_crab_ods::format::dtype;
+    let exact = |dt| Some((dt, 0, d.scale));
+    let plain = |dt| Some((dt, 0, 0));
+    let (dt, length, scale) = match d.dtype {
+        dtype::SHORT => exact(blr::DT_SHORT),
+        dtype::LONG => exact(blr::DT_LONG),
+        dtype::INT64 => exact(blr::DT_INT64),
+        dtype::INT128 => exact(blr::DT_INT128),
+        dtype::TEXT => Some((blr::DT_TEXT2, d.len as u16, 0)),
+        dtype::VARYING => Some((blr::DT_VARYING2, d.len.saturating_sub(2) as u16, 0)),
+        dtype::SQL_DATE => plain(blr::DT_SQL_DATE),
+        dtype::SQL_TIME => plain(blr::DT_SQL_TIME),
+        dtype::TIMESTAMP => plain(blr::DT_TIMESTAMP),
+        dtype::DOUBLE => plain(blr::DT_DOUBLE),
+        dtype::REAL => plain(blr::DT_FLOAT),
+        dtype::BOOLEAN => plain(blr::DT_BOOL),
+        dtype::DEC64 => plain(blr::DT_DEC64),
+        dtype::DEC128 => plain(blr::DT_DEC128),
+        _ => None,
+    }?;
+    let ttype = if length > 0 { u16::from(d.charset) | u16::from(d.coll) << 8 } else { 0 };
+    Some(MsgSlot { dtype: dt, length, scale, ttype, blob_sub: 0 })
+}
+
+/// A computed column's expression as a value of the column's own type: the
+/// engine casts it (FieldNode::pass1, CORE-5097) - `INTEGER COMPUTED BY (1.2)`
+/// is 1. One that is of that type already is left as it is.
+fn as_the_field(file: &fire_crab_ods::Image, page_size: usize, relation: &str, name: &str, e: Expr) -> Expr {
+    let frames = [StreamFrame {
+        context: 0,
+        relation: Some(relation.into()),
+        row: Default::default(),
+        recno: None,
+        txn: None,
+        slot_descs: None,
+    }];
+    let desc = |e: &Expr| expr_desc(file, page_size, &[], &[], &frames, e);
+    let Some(field) = desc(&Expr::Field(0, name.to_string())) else { return e };
+    let same = desc(&e).is_some_and(|d| {
+        let text = matches!(d.dtype, fire_crab_ods::format::dtype::TEXT | fire_crab_ods::format::dtype::VARYING);
+        d.dtype == field.dtype
+            && d.len == field.len
+            && if text { d.charset == field.charset } else { d.scale == NO_SCALE || field.scale == NO_SCALE || d.scale == field.scale }
+    });
+    match cast_slot(&field) {
+        Some(slot) if !same => Expr::Cast(slot, Box::new(e)),
+        _ => e,
+    }
+}
+
 fn msgslot_desc(s: &MsgSlot) -> SlotDesc {
     use fire_crab_ods::format::dtype;
     let (dt, len) = match s.dtype {
@@ -18064,6 +18133,19 @@ impl<'a> Exec<'a> {
                             }
                         }
                     }
+                    blr::DT_FLOAT => {
+                        let x = match &v {
+                            Value::Float(x) => *x,
+                            Value::Double(d) => *d as f32,
+                            Value::Int(n) => *n as f64 as f32,
+                            Value::Scaled(r, s) => format!("{r}e{s}").parse::<f64>().map_err(|_| "cast of a numeric to float unconverted")? as f32,
+                            _ => return Err("cast to float unconverted for this value".into()),
+                        };
+                        if !x.is_finite() {
+                            return Err("cast past a float's range unconverted".into());
+                        }
+                        Value::Float(x)
+                    }
                     blr::DT_DEC64 | blr::DT_DEC128 => {
                         // everything a CAST to DECFLOAT takes: a DECFLOAT
                         // (widened, or narrowed HALF-UP), an exact numeric
@@ -18101,13 +18183,14 @@ impl<'a> Exec<'a> {
                         // CAST to INT128 over integers (slice 69): the
                         // value rescales to the slot's scale and stays
                         // INT128-backed whatever its size (the engine's
-                        // dtype); a fractional source, and every other
-                        // kind, refuse (the rounding unprobed)
-                        let (raw, from) = num_parts(&v)
-                            .ok_or("cast to INT128 unconverted for this value")?;
-                        if from != 0 {
-                            return Err("cast of a fractional value to INT128 unconverted".into());
+                        // dtype); a fractional one rounds half away from
+                        // nought (measured); every other kind refuses
+                        let (raw, from) = match &v {
+                            // (a text of a whole number; one of another form refuses)
+                            Value::Text(t) if t.len() <= 22 => t.trim_matches(' ').parse::<i128>().ok().map(|n| (n, 0)),
+                            _ => num_parts(&v),
                         }
+                        .ok_or("cast to INT128 unconverted for this value")?;
                         let r = exe_rescale(raw, from, slot.scale).ok_or("integer overflow")?;
                         Value::Int128(r, slot.scale)
                     }
@@ -18162,15 +18245,16 @@ impl<'a> Exec<'a> {
                     // refusal - and a scaled one with its point where
                     // the scale puts it, a date as a CAST gives it (cvt.cpp's integer_to_text:
                     // `0.0050`, `-0.5`, zeros appended for a scale above
-                    // nought). A double beside text stays
-                    // declined, as a CAST of one is - and declined is
-                    // what it says, not an error of the request's
+                    // nought), an approximate one at its type's whole
+                    // width (`2.500000000000000`)
                     let text = |v: &Value| match v {
                         Value::Text(t) => Ok(t.clone()),
                         Value::Int(n) => Ok(n.to_string()),
                         Value::Scaled(raw, sc) => Ok(scaled_text(*raw, *sc)),
-                        Value::Date(_) | Value::Time(_) | Value::Timestamp(..) | Value::Bool(_) => Ok(v.render()),
-                        _ => Err("concatenation over a value that is no text and no exact number - unconverted".to_string()),
+                        Value::Date(_) | Value::Time(_) | Value::Timestamp(..) | Value::Bool(_) | Value::Int128(..) | Value::Double(_) | Value::Float(_) => Ok(v.render()),
+                        Value::DecFloat16(x) => Ok(fire_crab_ods::decfloat::to_string(&fire_crab_ods::decfloat::decode_dec64(*x))),
+                        Value::DecFloat34(x) => Ok(fire_crab_ods::decfloat::to_string(&fire_crab_ods::decfloat::decode_dec128(*x))),
+                        _ => Err("concatenation over a value without a text form - unconverted".to_string()),
                     };
                     return Ok(Value::Text(format!("{}{}", text(&lv)?, text(&rv)?)));
                 }
@@ -18268,6 +18352,21 @@ impl<'a> Exec<'a> {
                     let (r2, s2) = num_parts(&rv)
                         .ok_or("arithmetic over a non-numeric value")?;
                     let (raw, sc) = exe_numeric_bin(r1, s1, *verb, r2, s2)?;
+                    // PAST BIGINT the node's type decides here too: a BIGINT
+                    // beside a NUMERIC(18, 2) is an INT64 node - an operand
+                    // that does not take the common scale is out of range, a
+                    // sum past it the integer overflow
+                    if i64::try_from(raw).is_err() && !matches!(lv, Value::Int128(..)) && !matches!(rv, Value::Int128(..)) {
+                        match self.int128_typed(e) {
+                            Some(true) => {}
+                            Some(false) => {
+                                let past = |r, s| exe_rescale(r, s, sc).and_then(|r| i64::try_from(r).ok()).is_none();
+                                let add = matches!(*verb, blr::ADD | blr::SUBTRACT);
+                                return Err(if add && (past(r1, s1) || past(r2, s2)) { "numeric value is out of range" } else { "integer overflow" }.into());
+                            }
+                            None => return Err("arithmetic past BIGINT of a type not derived - unconverted".into()),
+                        }
+                    }
                     mk_num(raw, sc)
                 }
             }
@@ -18381,7 +18480,7 @@ impl<'a> Exec<'a> {
                     // as `blr_field 0`, and a slot read answered NULL for
                     // every manager in ORG_CHART)
                     let c = computed_field_blr(file, ps, rel_name, name)
-                        .map(|b| parse_value_blr(&b).map(std::rc::Rc::new));
+                        .map(|b| parse_value_blr(&b).map(|e| std::rc::Rc::new(as_the_field(file, ps, rel_name, name, e))));
                     Ok::<_, String>((f, c))
                 })?;
                 self.field_ids.entry(rel_name.to_string()).or_default().insert(name.to_string(), (f, c.clone()));

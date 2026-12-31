@@ -27361,6 +27361,8 @@ fn computed_field_target(d: &Descriptor) -> Option<CastTarget> {
         },
         dtype::DEC64 => Some(CastTarget::DecFloat { wide: false }),
         dtype::DEC128 => Some(CastTarget::DecFloat { wide: true }),
+        dtype::REAL => Some(CastTarget::Float),
+        dtype::BOOLEAN => Some(CastTarget::Bool),
         dtype::SQL_DATE => Some(CastTarget::Temporal(TKind::Date)),
         dtype::SQL_TIME => Some(CastTarget::Temporal(TKind::Time)),
         dtype::TIMESTAMP => Some(CastTarget::Temporal(TKind::Timestamp)),

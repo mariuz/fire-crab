@@ -27,6 +27,9 @@ that can be run, [`qa/backlog.txt`](qa/backlog.txt) (`qa/backlog.sh`). Dates say
       the value's own; a subquery or a stored function in the list gives no scale; a double or float beside a date or
       timestamp is answered, not HY004; `NULLIF(<number>, <date>)` is answered, not 22018; ROUND / TRUNC with two
       arguments keep the operand's scale; CHARs of two character sets are not padded.
+- [ ] A computed column of a declared type (`qa/serve-real-computedtypes.sh`: 78 refused, 52 differ), left: in a body a
+      double assigned to a narrower text; a DECFLOAT column over a double literal (engine `2.500000000000000`, here
+      `2.5`); a date's text to a TIME gives 22018, not 22009; a double or a text of a fraction cast to an exact type.
 - [ ] MAXVALUE / MINVALUE over CHARs whose result is UTF8 raise 22001 on 2182, `MINVALUE(B)` alone too: an engine bug,
       not followed here.
 - [ ] A column sent in the type the client asks for (`qa/serve-real-outcoerce.sh`), left: a BLOB source; a
