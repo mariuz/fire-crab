@@ -164,7 +164,7 @@ fn main() {
             let mut rels = fire_crab_ods::list_relations(&image, h.page_size as usize);
             rels.sort();
             for (id, name) in rels {
-                println!("{}\t{}", id, name);
+                println!("{}\t{}", id, fire_crab_ods::names::bare(&name));
             }
         }
         "columns" => {
@@ -177,7 +177,7 @@ fn main() {
             let h = decode_header(&data);
             let image = fire_crab_ods::Image::from_bytes(&data, h.page_size as usize);
             for c in fire_crab_ods::relation_columns(&image, h.page_size as usize, &name) {
-                println!("{}\t{}", c.field_id, c.name);
+                println!("{}\t{}", c.field_id, fire_crab_ods::names::bare(&c.name));
             }
         }
         "count" => {

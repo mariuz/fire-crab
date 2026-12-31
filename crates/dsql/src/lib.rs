@@ -87,6 +87,9 @@
 //! branch under a cast wrapper refuses: its descriptor lives in the
 //! catalog, and this compiler never guesses one.
 
+mod names;
+use names::PutName;
+
 /// The BLR bytes this slice emits, every constant read back from the
 /// engine's own stored view BLR (see the module doc).
 mod blr {
@@ -1616,7 +1619,7 @@ fn token_lines(text: &str, at: &[usize]) -> Vec<(u32, u32)> {
                 line += 1;
                 col = 1;
             } else {
-                col += c.len_utf8() as u32;
+                col += names::width(c);
             }
         }
         found.push((line, col));
@@ -1697,6 +1700,7 @@ fn dbg_item(head: &[u8], name: &str, tail: &[u8]) {
     DBG.with(|d| {
         let mut d = d.borrow_mut();
         d.extend_from_slice(head);
+        let name = names::bare(name);
         let name = &name.as_bytes()[..name.len().min(255)];
         d.push(name.len() as u8);
         d.extend_from_slice(name);
@@ -7694,8 +7698,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         Val::Field(ctx, name) => {
             out.push(blr::FIELD);
             out.push(*ctx);
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
         }
         // measured (SHOW_LANGS): blr_index, the field, a one-byte count,
         // then the subscripts
@@ -7857,8 +7860,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         Val::ColumnDefault(rel, col, update) => {
             out.extend_from_slice(if *update { &[0xE8, 0] } else { &[0xD4] });
             for n in [rel, col] {
-                out.push(n.len() as u8);
-                out.extend_from_slice(n.as_bytes());
+                out.put_name(&n);
             }
         }
         Val::CurrentDate => out.push(blr::CURRENT_DATE),
@@ -7890,14 +7892,12 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         Val::CurrentRole => out.push(0xAE),
         Val::GenId(name, inc) => {
             out.push(blr::GEN_ID);
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
             emit_val(out, inc);
         }
         Val::GenId2(name) => {
             out.push(blr::GEN_ID2);
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
         }
         Val::ScalarSub(sub) => {
             out.push(blr::VIA);
@@ -7976,8 +7976,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         }
         Val::SysFn(name, args) => {
             out.push(186); // blr_sys_function
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
             out.push(args.len() as u8);
             for a in args {
                 emit_val(out, a);
@@ -8011,8 +8010,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         Val::WinRef(_) => unreachable!("a window reference reached the emitter"),
         Val::Fn(name, args) => {
             out.push(blr::FUNCTION);
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
             out.push(args.len() as u8);
             for a in args {
                 emit_val(out, a);
@@ -8020,10 +8018,8 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         }
         Val::PkgFn(pkg, name, args) => {
             out.push(blr::FUNCTION2);
-            out.push(pkg.len() as u8);
-            out.extend_from_slice(pkg.as_bytes());
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&pkg);
+            out.put_name(&name);
             out.push(args.len() as u8);
             for a in args {
                 emit_val(out, a);
@@ -8031,8 +8027,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         }
         Val::SubFn(name, args) if IN_SUB.with(|s| s.get()) => {
             out.push(blr::SUBFUNC);
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
             out.push(args.len() as u8);
             for a in args {
                 emit_val(out, a);
@@ -8043,8 +8038,7 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
             out.push(1); // id clause
             out.push(4); // ... a subroutine
             out.push(3); // ... by name
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
             out.push(blr::END);
             out.push(3); // argument values
             out.extend_from_slice(&(args.len() as u16).to_le_bytes());
@@ -8311,11 +8305,9 @@ fn emit_rec_tower(out: &mut Vec<u8>, rc: &RecCte) {
         emit_relation3(out, &rc.anchor_table);
     } else {
         out.push(0x92); // blr_relation2
-        out.push(rc.anchor_table.len() as u8);
-        out.extend_from_slice(rc.anchor_table.as_bytes());
+        out.put_name(&rc.anchor_table);
     }
-    out.push(rc.anchor_alias.len() as u8);
-    out.extend_from_slice(rc.anchor_alias.as_bytes());
+    out.put_name(&rc.anchor_alias);
     out.push(rc.anchor_ctx);
     if let Some(v) = &rc.anchor_first {
         out.push(blr::FIRST);
@@ -8542,12 +8534,10 @@ fn emit_derived_inner_stream(
                 emit_relation3(out, name);
             } else {
                 out.push(blr::RELATION2);
-                out.push(name.len() as u8);
-                out.extend_from_slice(name.as_bytes());
+                out.put_name(&name);
             }
             let text = format!("\"{ia}\"");
-            out.push(text.len() as u8);
-            out.extend_from_slice(text.as_bytes());
+            out.put_name(&text);
         }
         // alias-less: a plain blr_relation inside (measured)
         None if system => {
@@ -8556,23 +8546,20 @@ fn emit_derived_inner_stream(
         }
         None => {
             out.push(0x4A); // blr_relation
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
         }
         Some(alias) => {
             if system {
                 emit_relation3(out, name);
             } else {
                 out.push(blr::RELATION2);
-                out.push(name.len() as u8);
-                out.extend_from_slice(name.as_bytes());
+                out.put_name(&name);
             }
             let text = match inner_alias {
                 Some(ia) => format!("\"{}\" \"{}\"", alias, ia),
                 None => format!("\"{}\" \"{}\".\"{}\"", alias, relation_schema(name), name),
             };
-            out.push(text.len() as u8);
-            out.extend_from_slice(text.as_bytes());
+            out.put_name(&text);
         }
     }
     out.push(ctx);
@@ -8596,30 +8583,26 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
         // a cursor's stream is under the cursor's name too (measured)
         let mut alias = st.cur.as_ref().map_or(String::new(), |c| format!("\"{c}\" "));
         alias.push_str(&format!("\"{}\"", st.alias.as_deref().unwrap_or("")));
-        out.push(alias.len() as u8);
-        out.extend_from_slice(alias.as_bytes());
+        out.put_name(&alias);
         out.extend_from_slice(&(args.len() as u16).to_le_bytes());
         for a in args {
             emit_val(out, a);
         }
-        out.extend_from_slice(&[1, 0, *dtype, *scale as u8, column.len() as u8]);
-        out.extend_from_slice(column.as_bytes());
+        out.extend_from_slice(&[1, 0, *dtype, *scale as u8]);
+        out.put_name(column);
         return;
     }
     if let Some(args) = &st.proc_args {
         match &st.alias {
             None => {
                 out.push(blr::PROCEDURE);
-                out.push(st.name.len() as u8);
-                out.extend_from_slice(st.name.as_bytes());
+                out.put_name(&st.name);
             }
             Some(a) => {
                 out.push(blr::PROCEDURE2);
-                out.push(st.name.len() as u8);
-                out.extend_from_slice(st.name.as_bytes());
+                out.put_name(&st.name);
                 let quoted = format!("\"{}\"", a);
-                out.push(quoted.len() as u8);
-                out.extend_from_slice(quoted.as_bytes());
+                out.put_name(&quoted);
             }
         }
         out.push(ctx);
@@ -8661,20 +8644,17 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
                 match &st.alias {
                     None => {
                         out.push(0x4A); // blr_relation
-                        out.push(table.len() as u8);
-                        out.extend_from_slice(table.as_bytes());
+                        out.put_name(&table);
                     }
                     Some(alias) => {
                         if is_system_relation(table) {
                             emit_relation3(out, table);
                         } else {
                             out.push(blr::RELATION2);
-                            out.push(table.len() as u8);
-                            out.extend_from_slice(table.as_bytes());
+                            out.put_name(&table);
                         }
                         let text = format!("\"{}\" \"{}\".\"{}\"", alias, relation_schema(table), table);
-                        out.push(text.len() as u8);
-                        out.extend_from_slice(text.as_bytes());
+                        out.put_name(&text);
                     }
                 }
                 out.push(*bctx);
@@ -8805,11 +8785,9 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
             emit_relation3(out, &st.name);
         } else {
             out.push(blr::RELATION2);
-            out.push(st.name.len() as u8);
-            out.extend_from_slice(st.name.as_bytes());
+            out.put_name(&st.name);
         }
-        out.push(alias.len() as u8);
-        out.extend_from_slice(alias.as_bytes());
+        out.put_name(&alias);
         out.push(ctx);
         return;
     }
@@ -8824,8 +8802,7 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
         match &st.alias {
             Some(a) => {
                 let quoted = format!("\"{}\"", a);
-                out.push(quoted.len() as u8);
-                out.extend_from_slice(quoted.as_bytes());
+                out.put_name(&quoted);
             }
             None => out.push(0),
         }
@@ -8835,16 +8812,13 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
     match &st.alias {
         None => {
             out.push(blr::RELATION);
-            out.push(st.name.len() as u8);
-            out.extend_from_slice(st.name.as_bytes());
+            out.put_name(&st.name);
         }
         Some(a) => {
             out.push(blr::RELATION2);
-            out.push(st.name.len() as u8);
-            out.extend_from_slice(st.name.as_bytes());
+            out.put_name(&st.name);
             let quoted = format!("\"{}\"", a);
-            out.push(quoted.len() as u8);
-            out.extend_from_slice(quoted.as_bytes());
+            out.put_name(&quoted);
         }
     }
     out.push(ctx);
@@ -8869,11 +8843,9 @@ fn is_system_relation(name: &str) -> bool {
 fn emit_relation3(out: &mut Vec<u8>, name: &str) {
     let schema = relation_schema(name);
     out.push(blr::RELATION3);
-    out.push(schema.len() as u8);
-    out.extend_from_slice(schema.as_bytes());
+    out.put_name(&schema);
     out.push(0);
-    out.push(name.len() as u8);
-    out.extend_from_slice(name.as_bytes());
+    out.put_name(&name);
 }
 
 /// Compile a view-shaped SELECT to the BLR the engine's DSQL stores in
@@ -12890,15 +12862,13 @@ fn emit_cursor_decl(out: &mut Vec<u8>, d: &CursorDecl) {
         emit_relation3(out, &d.table);
     } else {
         out.push(blr::RELATION2);
-        out.push(d.table.len() as u8);
-        out.extend_from_slice(d.table.as_bytes());
+        out.put_name(&d.table);
     }
     let alias = match &d.alias {
         Some(a) => format!("\"{}\" \"{}\"", d.name, a),
         None => format!("\"{}\" \"{}\".\"{}\"", d.name, relation_schema(&d.table), d.table),
     };
-    out.push(alias.len() as u8);
-    out.extend_from_slice(alias.as_bytes());
+    out.put_name(&alias);
     out.push(d.ctx);
     for (jt, st, jctx, on) in &d.joins {
         emit_stream(out, st, *jctx);
@@ -13130,16 +13100,13 @@ fn emit_decl(out: &mut Vec<u8>, d: Dsc, t: &DeclType) {
         Some(Written::Domain { name, full }) => {
             out.push(if t.collate.is_some() { 19 } else { 18 }); // blr_domain_name2 / blr_domain_name
             out.push(u8::from(*full));
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
         }
         Some(Written::Column { rel, col }) => {
             out.push(if t.collate.is_some() { 22 } else { 21 }); // blr_column_name2 / blr_column_name
             out.push(0); // blr_domain_type_of
-            out.push(rel.len() as u8);
-            out.extend_from_slice(rel.as_bytes());
-            out.push(col.len() as u8);
-            out.extend_from_slice(col.as_bytes());
+            out.put_name(&rel);
+            out.put_name(&col);
         }
     }
     if let (Some(_), Some(ttype)) = (&t.written, t.collate) {
@@ -14228,8 +14195,7 @@ fn emit_map_entries(out: &mut Vec<u8>, map: &[MapEntry]) {
             }
             MapEntry::Fn(name, args) => {
                 out.push(blr::AGG_FUNCTION);
-                out.push(name.len() as u8);
-                out.extend_from_slice(name.as_bytes());
+                out.put_name(&name);
                 out.push(args.len() as u8);
                 for a in args {
                     emit_val(out, a);
@@ -14249,8 +14215,7 @@ fn emit_map_entries(out: &mut Vec<u8>, map: &[MapEntry]) {
             }
             MapEntry::Hypo(name, args, order) => {
                 out.push(blr::AGG_FUNCTION);
-                out.push(name.len() as u8);
-                out.extend_from_slice(name.as_bytes());
+                out.put_name(&name);
                 out.push(args.len() as u8);
                 for a in args {
                     emit_val(out, a);
@@ -14656,8 +14621,7 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
             emit_relation3(out, &f.stream.name);
         } else {
             out.push(blr::RELATION2);
-            out.push(f.stream.name.len() as u8);
-            out.extend_from_slice(f.stream.name.as_bytes());
+            out.put_name(&f.stream.name);
         }
         // with a table alias the cursor name pairs with IT -
         // the DECLARE CURSOR law (probed)
@@ -14667,8 +14631,7 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
                 format!("\"{}\" \"{}\".\"{}\"", cn, relation_schema(&f.stream.name), f.stream.name)
             }
         };
-        out.push(alias.len() as u8);
-        out.extend_from_slice(alias.as_bytes());
+        out.put_name(&alias);
         out.push(f.ctx);
         if f.lock {
             out.push(blr::WRITELOCK);
@@ -14750,14 +14713,12 @@ fn emit_plan_kind(out: &mut Vec<u8>, pk: &PlanKind) {
             out.push(blr::INDICES);
             out.push(names.len() as u8);
             for n in names {
-                out.push(n.len() as u8);
-                out.extend_from_slice(n.as_bytes());
+                out.put_name(&n);
             }
         }
         PlanKind::Order(name) => {
             out.push(0x8F); // blr_navigational
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
         }
     }
 }
@@ -14813,8 +14774,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 emit_val(out, v);
                 out.push(blr::FIELD);
                 out.push(*ctx);
-                out.push(col.len() as u8);
-                out.extend_from_slice(col.as_bytes());
+                out.put_name(&col);
             }
             out.push(blr::END);
             if !ret.is_empty() {
@@ -14856,8 +14816,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
         TrigStmt::Suspend(n) => emit_send(out, *n, 1),
         TrigStmt::ExecProc(name, ins, outs) => {
             out.push(blr::EXEC_PROC);
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
             out.extend_from_slice(&(ins.len() as u16).to_le_bytes());
             for v in ins {
                 emit_val(out, v);
@@ -14872,15 +14831,13 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             match message {
                 None => {
                     out.push(2); // condition 2: exception by name
-                    out.push(name.len() as u8);
-                    out.extend_from_slice(name.as_bytes());
+                    out.put_name(&name);
                 }
                 Some(Val::Str(msg)) => {
                     // condition 6: exception with a message override,
                     // then a blr_literal blr_text2 (charset 0, u16 length)
                     out.push(6);
-                    out.push(name.len() as u8);
-                    out.extend_from_slice(name.as_bytes());
+                    out.put_name(&name);
                     out.push(21); // blr_literal
                     out.push(15); // blr_text2
                     out.extend_from_slice(&0u16.to_le_bytes());
@@ -14889,8 +14846,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 }
                 Some(msg) => {
                     out.push(6);
-                    out.push(name.len() as u8);
-                    out.extend_from_slice(name.as_bytes());
+                    out.put_name(&name);
                     emit_val(out, msg);
                 }
             }
@@ -14900,8 +14856,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             // blr_exception_params, 2, 'E','1', 2,0, <v1>, <v2>`
             out.push(blr::ABORT);
             out.push(7);
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
             out.extend_from_slice(&(args.len() as u16).to_le_bytes());
             for a in args {
                 emit_val(out, a);
@@ -14957,13 +14912,11 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                         HandlerCode::Exception(name) => {
                             out.push(blr::EXCEPTION_CODE);
                             out.push(0);
-                            out.push(name.len() as u8);
-                            out.extend_from_slice(name.as_bytes());
+                            out.put_name(&name);
                         }
                         HandlerCode::Gds(name) => {
                             out.push(blr::GDS_CODE);
-                            out.push(name.len() as u8);
-                            out.extend_from_slice(name.as_bytes());
+                            out.put_name(&name);
                         }
                         HandlerCode::SqlCode(n) => {
                             out.push(blr::SQLCODE_CODE);
@@ -14971,8 +14924,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                         }
                         HandlerCode::SqlState(s) => {
                             out.push(blr::SQLSTATE_CODE);
-                            out.push(s.len() as u8);
-                            out.extend_from_slice(s.as_bytes());
+                            out.put_name(&s);
                         }
                     }
                 }
@@ -15056,10 +15008,8 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
         }
         TrigStmt::PkgCall(pkg, name, ins, outs) => {
             out.push(blr::EXEC_PROC2);
-            out.push(pkg.len() as u8);
-            out.extend_from_slice(pkg.as_bytes());
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&pkg);
+            out.put_name(&name);
             out.extend_from_slice(&(ins.len() as u16).to_le_bytes());
             for v in ins {
                 emit_val(out, v);
@@ -15071,8 +15021,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
         }
         TrigStmt::SubCall(name, ins, outs) if IN_SUB.with(|s| s.get()) => {
             out.push(blr::EXEC_SUBPROC);
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
             out.extend_from_slice(&(ins.len() as u16).to_le_bytes());
             for v in ins {
                 emit_val(out, v);
@@ -15087,8 +15036,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
             out.push(1); // id clause
             out.push(4); // ... a subroutine
             out.push(3); // ... by name
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
             out.push(blr::END);
             if !ins.is_empty() {
                 out.push(3); // input values
@@ -15172,8 +15120,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 out.push(if named { 12 } else { 11 });
                 for (n, v) in ins {
                     if let Some(n) = n {
-                        out.push(n.len() as u8);
-                        out.extend_from_slice(n.as_bytes());
+                        out.put_name(&n);
                     }
                     emit_val(out, v);
                 }
@@ -15203,8 +15150,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 emit_val(out, v);
                 out.push(blr::FIELD);
                 out.push(*tgt_ctx);
-                out.push(c.len() as u8);
-                out.extend_from_slice(c.as_bytes());
+                out.put_name(&c);
             }
             out.push(blr::END);
             if !ret.is_empty() {
@@ -15314,8 +15260,8 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                             for (col, v) in sets {
                                 out.push(blr::ASSIGNMENT);
                                 emit_val(out, v);
-                                out.extend_from_slice(&[blr::FIELD, *new_ctx, col.len() as u8]);
-                                out.extend_from_slice(col.as_bytes());
+                                out.extend_from_slice(&[blr::FIELD, *new_ctx]);
+                                out.put_name(col);
                             }
                             out.push(blr::END);
                             if !ret.is_empty() {
@@ -15361,8 +15307,8 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 for (c, v) in cols.iter().zip(vals) {
                     out.push(blr::ASSIGNMENT);
                     emit_val(out, v);
-                    out.extend_from_slice(&[blr::FIELD, *store_ctx, c.len() as u8]);
-                    out.extend_from_slice(c.as_bytes());
+                    out.extend_from_slice(&[blr::FIELD, *store_ctx]);
+                                out.put_name(c);
                 }
                 out.push(blr::END);
                 if !ret.is_empty() {
@@ -15429,8 +15375,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                     emit_val(out, &v);
                     out.push(blr::FIELD);
                     out.push(ctx);
-                    out.push(c.len() as u8);
-                    out.extend_from_slice(c.as_bytes());
+                    out.put_name(&c);
                 }
                 out.push(blr::END);
             };
@@ -15463,8 +15408,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 out.push(if *by_key { blr::EQL } else { blr::EQUIV });
                 out.push(blr::FIELD);
                 out.push(*org_ctx);
-                out.push(mcol.len() as u8);
-                out.extend_from_slice(mcol.as_bytes());
+                out.put_name(&mcol);
                 emit_val(out, held(*i).as_ref().unwrap_or(&vals[*i]));
             }
             out.push(blr::END);
@@ -18247,8 +18191,7 @@ impl<'a> P<'a> {
         } else {
             blr::SUBPROC_DECL
         });
-        blob.push(name.len() as u8);
-        blob.extend_from_slice(name.as_bytes());
+        blob.put_name(&name);
         blob.push(0); // SUB_ROUTINE_TYPE_PSQL
         blob.push(if func {
             bo.deterministic as u8
@@ -18259,8 +18202,7 @@ impl<'a> P<'a> {
         for (inputs, list) in [(true, &bo.ins), (false, &bo.outs)] {
             blob.extend_from_slice(&(list.len() as u16).to_le_bytes());
             for (k, (n, _)) in list.iter().enumerate() {
-                blob.push(n.len() as u8);
-                blob.extend_from_slice(n.as_bytes());
+                blob.put_name(&n);
                 match bo.in_defaults.get(k).and_then(|d| d.as_ref()).filter(|_| inputs) {
                     // the value of its default stands beside the name
                     Some(source) => {

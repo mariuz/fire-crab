@@ -19,6 +19,7 @@
 //! DML is refused at PREPARE, DDL at EXECUTE inside its own `.. failed`
 //! wrapper, as measured on the engine.
 
+use fire_crab_ods::names::guard;
 use super::*;
 use fire_crab_ods::format::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -425,7 +426,7 @@ impl Who {
 /// started with, the database's owner.
 fn above_checks(db: &Database, name: &str) -> bool {
     name == "SYSDBA"
-        || SERVER_USER.get().is_some_and(|u| u == name)
+        || SERVER_USER.get().is_some_and(|u| guard(u) == name)
         || object(db, Kind::Database, None, None, "").is_some_and(|d| d.owner == name)
 }
 
@@ -487,8 +488,8 @@ fn who(db: &Database, name: &str, role: Option<&str>) -> Who {
 /// has RDB$ADMIN in use and every privilege (measured: SYSDBA's
 /// `RDB$ROLE_IN_USE('RDB$ADMIN')` is TRUE).
 pub(super) fn session_roles(db: &Database) -> (BTreeSet<String>, u64) {
-    let name = session_user();
-    let role = current_role();
+    let name = guard(&session_user()).into_owned();
+    let role = guard(&current_role()).into_owned();
     if above_checks(db, &name) {
         let mut roles = BTreeSet::new();
         roles.insert("RDB$ADMIN".to_string());
@@ -507,11 +508,11 @@ pub(super) fn session_user() -> String {
 
 /// The session's user, or None when it passes every check.
 fn checked_user(db: &Database) -> Option<Who> {
-    let name = session_user();
-    if name == "SYSDBA" || SERVER_USER.get().is_some_and(|u| *u == name) {
+    let name = guard(&session_user()).into_owned();
+    if name == "SYSDBA" || SERVER_USER.get().is_some_and(|u| guard(u) == name) {
         return None;
     }
-    let w = who(db, &name, Some(&current_role()));
+    let w = who(db, &name, Some(&guard(&current_role())));
     (w.system != !0).then_some(w)
 }
 
@@ -545,11 +546,12 @@ const ID_FUNCTION: u8 = 13;
 /// `walk_acl`: what the list gives this user, or this caller. An ACL that
 /// cannot be read gives nothing.
 fn walk_acl(acl: &[u8], user: &Who, caller: Option<&Caller>) -> u32 {
-    fn string<'a>(acl: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+    /// a name of the list, as this process has names
+    fn string(acl: &[u8], at: &mut usize) -> Option<String> {
         let n = *acl.get(*at)? as usize;
         let s = acl.get(*at + 1..*at + 1 + n)?;
         *at += 1 + n;
-        Some(s)
+        Some(guard(&String::from_utf8_lossy(s)).into_owned())
     }
     let mut walk = || -> Option<u32> {
         if *acl.first()? != 2 {
@@ -568,20 +570,20 @@ fn walk_acl(acl: &[u8], user: &Who, caller: Option<&Caller>) -> u32 {
                         at += 1;
                         match id {
                             0 => break,
-                            3 => hit &= string(acl, &mut at)? == user.name.as_bytes(),
+                            3 => hit &= string(acl, &mut at)? == user.name,
                             11 => {
-                                let role = String::from_utf8_lossy(string(acl, &mut at)?).into_owned();
+                                let role = string(acl, &mut at)?;
                                 hit &= user.roles.contains(&role);
                             }
                             7 | ID_TRIGGER | ID_PROCEDURE | ID_PACKAGE | ID_FUNCTION => {
                                 let schema = string(acl, &mut at)?;
                                 let name = string(acl, &mut at)?;
                                 hit &= caller.is_some_and(|c| {
-                                    c.acl_id == id && c.schema.as_bytes() == schema && c.name.as_bytes() == name
+                                    c.acl_id == id && c.schema == schema && c.name == name
                                 });
                             }
                             15 => {
-                                let n: Option<u32> = std::str::from_utf8(string(acl, &mut at)?).ok()?.trim().parse().ok();
+                                let n: Option<u32> = string(acl, &mut at)?.trim().parse().ok();
                                 hit &= n.is_some_and(|n| n < 64 && user.holds(n));
                             }
                             // a node is let through; groups, projects and
@@ -1871,7 +1873,7 @@ pub(super) fn act_as(user: &str, database: &Option<Database>) {
     if CURRENT_USER_NAME.with(|u| *u.borrow() != user) {
         CURRENT_USER_NAME.with(|u| *u.borrow_mut() = user.to_string());
     }
-    fire_crab_ods::ddl::set_effective_user(user);
+    fire_crab_ods::ddl::set_effective_user(&guard(user));
     fire_crab_ods::ddl::take_revoke_misses();
     let checked = database.as_ref().is_some_and(|db| !session_is_admin(db));
     CHECKED.with(|c| c.set(checked));

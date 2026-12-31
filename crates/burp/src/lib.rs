@@ -894,7 +894,10 @@ pub fn write_backup_verbose(
             .max_by_key(|(n, _)| *n)
             .map(|(_, d)| d.clone())
             .ok_or_else(|| Refused(format!("relation {} has no format", name)))?;
-        let names = fire_crab_ods::catalog::relation_columns(image, page_size, name);
+        let mut names = fire_crab_ods::catalog::relation_columns(image, page_size, name);
+        for c in &mut names {
+            c.name = fire_crab_ods::names::bare_string(std::mem::take(&mut c.name));
+        }
         if names.len() != descs.len() {
             return Err(Refused(format!(
                 "relation {}: {} columns, {} descriptors - a computed or dropped column shape",
@@ -919,7 +922,7 @@ pub fn write_backup_verbose(
             // an ARRAY column rides as its element type plus dimensions
             // (gbak's fld_type / fld_dimensions / fld_ranges)
             let array = if d.dtype == dtype::ARRAY {
-                Some(fire_crab_ods::ddl::array_shape(image, page_size, name, &names[i].name).ok_or_else(|| {
+                Some(fire_crab_ods::ddl::array_shape(image, page_size, &fire_crab_ods::names::guard(name), &fire_crab_ods::names::guard(&names[i].name)).ok_or_else(|| {
                     Refused(format!("relation {}: array column {} has no shape in the catalog", name, names[i].name))
                 })?)
             } else {
@@ -2383,7 +2386,7 @@ fn sys_rows(
     let cols = fire_crab_ods::catalog::relation_columns(image, page_size, rel_name)
         .into_iter()
         .enumerate()
-        .map(|(i, c)| (c.name, i))
+        .map(|(i, c)| (fire_crab_ods::names::bare_string(c.name), i))
         .collect();
     Some((
         cols,

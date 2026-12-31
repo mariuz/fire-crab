@@ -82,6 +82,7 @@ pub mod relstats {
     }
 }
 pub mod memo;
+pub mod names;
 pub mod blr;
 pub mod btr;
 pub mod btw;

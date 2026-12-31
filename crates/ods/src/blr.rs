@@ -512,7 +512,16 @@ const LEN_PREFIXED: usize = usize::MAX;
 /// A counted name: one length byte, then the bytes.
 fn read_name(r: &mut Reader) -> Option<String> {
     let n = r.byte()? as usize;
-    Some(String::from_utf8_lossy(r.take(n)?).into_owned())
+    Some(as_name(String::from_utf8_lossy(r.take(n)?).into_owned()))
+}
+
+/// A name read from BLR, as this process carries it ([crate::names]); a
+/// text of names - `"PUBLIC"."T"`, an alias - is not one.
+fn as_name(text: String) -> String {
+    match crate::names::guard(&text) {
+        std::borrow::Cow::Owned(name) if !text.starts_with('"') => name,
+        _ => text,
+    }
 }
 
 /// Consume a datatype descriptor (gds.cpp blr_print_dtype), returning
@@ -875,6 +884,7 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                     // every literal but blr_literal's data is a NAME
                     let text = String::from_utf8_lossy(data).into_owned();
                     *out.lines.last_mut().unwrap() += &format!(" '{}'", text);
+                    let text = as_name(text);
                     if verb == 23 {
                         out.fields.push((bytes.first().copied().unwrap_or(0), text.clone()));
                     } else if verb == 74

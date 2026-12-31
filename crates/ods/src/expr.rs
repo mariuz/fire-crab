@@ -10,6 +10,8 @@
 //! function and string operators - the rest of the surface a CHECK or a
 //! trigger needs - build on this same tree.
 
+use crate::names::PutName;
+
 // BLR opcodes (blr.h), confirmed against RDB$COMPUTED_BLR.
 const BLR_VERSION5: u8 = 5;
 const BLR_EOC: u8 = 76;
@@ -132,8 +134,7 @@ impl Expr {
             Expr::Field { context, name } => {
                 out.push(BLR_FIELD);
                 out.push(*context);
-                out.push(name.len() as u8);
-                out.extend_from_slice(name.as_bytes());
+                out.put_name(&name);
             }
             Expr::Variable(n) => {
                 out.push(BLR_VARIABLE);
@@ -190,14 +191,12 @@ impl Expr {
             }
             Expr::GenId { name, step } => {
                 out.push(BLR_GEN_ID);
-                out.push(name.len() as u8);
-                out.extend_from_slice(name.as_bytes());
+                out.put_name(&name);
                 step.emit(out);
             }
             Expr::GenId2 { name } => {
                 out.push(BLR_GEN_ID2);
-                out.push(name.len() as u8);
-                out.extend_from_slice(name.as_bytes());
+                out.put_name(&name);
             }
         }
     }
@@ -480,6 +479,8 @@ pub fn field_names_of_blr(b: &[u8]) -> Option<Vec<String>> {
             BLR_FIELD => {
                 let len = *b.get(i + 2)? as usize;
                 let name = std::str::from_utf8(b.get(i + 3..i + 3 + len)?).ok()?;
+                let name = crate::names::guard(name);
+                let name = name.as_ref();
                 if !names.iter().any(|n| n == name) {
                     names.push(name.to_string());
                 }

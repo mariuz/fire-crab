@@ -466,7 +466,7 @@ fn indexes_of_read(
                 continue;
             }
             let Some(image) = assembled_image(file, page_size, &r) else { continue };
-            let values = decode_record(&image, descs);
+            let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let (Some(Value::Text(iname)), Some(Value::Text(rname))) =
                 (values.get(name_f), values.get(rel_f))
             else {
@@ -552,7 +552,7 @@ fn index_columns(
                 continue;
             }
             let Some(image) = assembled_image(file, page_size, &r) else { continue };
-            let values = decode_record(&image, descs);
+            let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let (Some(Value::Text(iname)), Some(Value::Text(fname))) =
                 (values.get(name_f), values.get(field_f))
             else {
@@ -609,8 +609,10 @@ fn unalias_single(up: &str, from_at: usize, len: usize, from_s: &str) -> Option<
                     continue;
                 }
             }
-            out.push(c);
-            i += 1;
+            // (a character whole: a name may hold any)
+            let whole = s[i..].chars().next().unwrap_or(c);
+            out.push(whole);
+            i += whole.len_utf8();
         }
         out
     };
@@ -4595,7 +4597,7 @@ fn segment_selectivity(
                 continue;
             }
             let Some(image) = assembled_image(file, page_size, &r) else { continue };
-            let values = decode_record(&image, descs);
+            let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(n)) = values.get(name_f) else { continue };
             if n.trim_end() != index {
                 continue;
@@ -4644,7 +4646,7 @@ fn whole_index_selectivity(
                 continue;
             }
             let Some(image) = assembled_image(file, page_size, &r) else { continue };
-            let values = decode_record(&image, descs);
+            let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(n)) = values.get(name_f) else { continue };
             if n.trim_end() != index {
                 continue;

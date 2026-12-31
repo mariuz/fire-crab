@@ -240,7 +240,7 @@ fn each_row<F: FnMut(Vec<Value>)>(file: &crate::Image, page_size: usize, rel: u1
         };
         for r in dp.records() {
             if let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) {
-                f(decode_record(&image, descs));
+                f(crate::names::guard_row(decode_record(&image, descs), descs));
             }
         }
     }

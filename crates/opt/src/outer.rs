@@ -229,7 +229,7 @@ fn split_top(b: &str, kw: &str) -> Vec<String> {
 fn word_at(up: &str, i: usize, w: &str) -> bool {
     let b = up.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.' || c == b'"';
-    up[i..].starts_with(w)
+    b[i..].starts_with(w.as_bytes())
         && (i == 0 || !ident(b[i - 1]))
         && b.get(i + w.len()).is_none_or(|c| !ident(*c))
 }

@@ -15,6 +15,7 @@
 //! (the `ods` crate) is the work that follows; the protocol server it
 //! runs on is proven here.
 
+use fire_crab_ods::names::PutName;
 use crate::crypto::Rc4;
 use crate::srp::SrpVerifier;
 use fire_crab_exe::cvt_datetime::{civil_of, days_of_civil, string_to_datetime, string_to_datetime_why, CvtFail, ExpectTemporal};
@@ -375,6 +376,11 @@ impl W {
         self.buf.extend(std::iter::repeat(0).take(pad));
         self
     }
+    /// A text of ours that may name something: a name as it is written
+    /// outside ([fire_crab_ods::names]).
+    fn text(&mut self, b: &[u8]) -> &mut Self {
+        self.bytes(&fire_crab_ods::names::bare_bytes(b))
+    }
     /// A fetched row's header - counted, for the trace's "records fetched".
     fn row_header(&mut self) -> &mut Self {
         TRACE_ROWS.with(|c| c.set(c.get() + 1));
@@ -696,6 +702,7 @@ fn parse_sdl(b: &[u8]) -> Option<Sdl> {
                 i += 1;
                 let name = String::from_utf8_lossy(b.get(i..i + n)?).into_owned();
                 i += n;
+                let name = fire_crab_ods::names::guard(&name).into_owned();
                 if op == 2 {
                     out.relation = name;
                 } else if op == 4 {
@@ -1638,7 +1645,7 @@ fn respond(s: &mut TcpStream, enc: &mut Option<Rc4>, handle: i32) -> std::io::Re
     for miss in misses {
         w.int(ISC_ARG_WARNING).int(GDS_DYN_MISS_PRIV_WARNING);
         for part in miss {
-            w.int(2).bytes(part.as_bytes());
+            w.int(2).text(part.as_bytes());
         }
     }
     w.int(0); // isc_arg_end
@@ -1750,13 +1757,13 @@ fn respond_write_failed(
     w.int(1) // isc_arg_gds
         .int(GDS_IO_ERROR)
         .int(2) // isc_arg_string - the operation
-        .bytes(b"write")
+        .text(b"write")
         .int(2) // isc_arg_string - the file
-        .bytes(path.as_bytes())
+        .text(path.as_bytes())
         .int(1) // isc_arg_gds - isc_random, prints its string arg
         .int(GDS_RANDOM)
         .int(2)
-        .bytes(msg.as_bytes())
+        .text(msg.as_bytes())
         .int(0); // isc_arg_end
     w.send(s, enc)
 }
@@ -2385,7 +2392,7 @@ fn respond_drop_refused(
     w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
     w.int(1).int(GDS_NO_META_UPDATE)
         .int(1).int(335544673) // isc_no_delete - "cannot delete"
-        .int(1).int(kind).int(2).bytes(qn.as_bytes())
+        .int(1).int(kind).int(2).text(qn.as_bytes())
         .int(1).int(335544630).int(4).int(n as i32) // isc_dependency
         .int(0);
     w.send(s, enc)
@@ -2431,7 +2438,7 @@ fn respond_commit_refused(s: &mut TcpStream, enc: &mut Option<Rc4>, why: &Commit
     match exe_runtime_write(message) {
         Some(e) => eval_status_items(&mut w, &e),
         None => {
-            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(GDS_RANDOM).int(2).bytes(message.as_bytes());
+            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(GDS_RANDOM).int(2).text(message.as_bytes());
         }
     }
     w.int(0);
@@ -2800,7 +2807,7 @@ fn respond_ddl_meta<K: PacketSink>(
             .int(1) // isc_arg_gds - CHARACTER SET @1 is not defined
             .int(335544509)
             .int(2)
-            .bytes(format!("\"PUBLIC\".\"{}\"", n).as_bytes())
+            .text(format!("\"PUBLIC\".\"{}\"", n).as_bytes())
             .int(0);
         s.put(&w, enc)?;
         return Ok(true);
@@ -2824,7 +2831,7 @@ fn respond_ddl_meta<K: PacketSink>(
         w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
         w.int(1).int(GDS_NO_META_UPDATE);
         w.int(1).int(if revoke { 336397320 } else { 336397319 });
-        w.int(1).int(code).int(2).bytes(qn.as_bytes());
+        w.int(1).int(code).int(2).text(qn.as_bytes());
         w.int(0);
         s.put(&w, enc)?;
         return Ok(true);
@@ -2836,8 +2843,8 @@ fn respond_ddl_meta<K: PacketSink>(
         let mut w = W::default();
         w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
         w.int(1).int(GDS_NO_META_UPDATE);
-        w.int(1).int(336397308).int(2).bytes(n.as_bytes());
-        w.int(1).int(336068763).int(2).bytes(n.as_bytes());
+        w.int(1).int(336397308).int(2).text(n.as_bytes());
+        w.int(1).int(336068763).int(2).text(n.as_bytes());
         w.int(0);
         s.put(&w, enc)?;
         return Ok(true);
@@ -2856,11 +2863,11 @@ fn respond_ddl_meta<K: PacketSink>(
             .int(1)
             .int(verb)
             .int(2)
-            .bytes(name.as_bytes())
+            .text(name.as_bytes())
             .int(1)
             .int(335545111)
             .int(2)
-            .bytes(p.as_bytes())
+            .text(p.as_bytes())
             .int(0);
         s.put(&w, enc)?;
         return Ok(true);
@@ -3033,7 +3040,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(verb).int(2).bytes(qn.as_bytes())
+                .int(1).int(verb).int(2).text(qn.as_bytes())
                 .int(1).int(335544436).int(4).int(-607) // isc_sqlerr
                 .int(1).int(335544570) // isc_dsql_command_err - "Invalid command"
                 .int(1).int(reason)
@@ -3060,8 +3067,8 @@ fn respond_ddl_meta<K: PacketSink>(
                 if meta {
                     w.int(1).int(GDS_NO_META_UPDATE);
                 }
-                w.int(1).int(336397259).int(2).bytes(format!("{}.{}", quoted, param).as_bytes())
-                    .int(1).int(code).int(2).bytes(param.as_bytes()).int(2).bytes(quoted.as_bytes())
+                w.int(1).int(336397259).int(2).text(format!("{}.{}", quoted, param).as_bytes())
+                    .int(1).int(code).int(2).text(param.as_bytes()).int(2).text(quoted.as_bytes())
                     .int(0);
                 s.put(&w, enc)?;
                 return Ok(true);
@@ -3076,8 +3083,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397259).int(2).bytes(qn.as_bytes())
-                .int(1).int(336068864).int(2).bytes(qn.as_bytes())
+                .int(1).int(336397259).int(2).text(qn.as_bytes())
+                .int(1).int(336068864).int(2).text(qn.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3093,8 +3100,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(verb).int(2).bytes(qn.as_bytes())
-                .int(1).int(336068840).int(2).bytes(a.as_bytes()).int(2).bytes(b.as_bytes())
+                .int(1).int(verb).int(2).text(qn.as_bytes())
+                .int(1).int(336068840).int(2).text(a.as_bytes()).int(2).text(b.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3108,8 +3115,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(verb).int(2).bytes(qn.as_bytes())
-                .int(1).int(336068850).int(2).bytes(format!("\"PUBLIC\".\"{}\"", view.trim()).as_bytes())
+                .int(1).int(verb).int(2).text(qn.as_bytes())
+                .int(1).int(336068850).int(2).text(format!("\"PUBLIC\".\"{}\"", view.trim()).as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3133,9 +3140,9 @@ fn respond_ddl_meta<K: PacketSink>(
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE).int(1).int(verb);
             if let Some(o) = &object {
-                w.int(2).bytes(o.as_bytes());
+                w.int(2).text(o.as_bytes());
             }
-            w.int(1).int(336003114).int(2).bytes(quoted(table).as_bytes()).int(2).bytes(what.as_bytes()).int(0);
+            w.int(1).int(336003114).int(2).text(quoted(table).as_bytes()).int(2).text(what.as_bytes()).int(0);
             s.put(&w, enc)?;
             return Ok(true);
         }
@@ -3170,8 +3177,8 @@ fn respond_ddl_meta<K: PacketSink>(
                 let mut w = W::default();
                 w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
                 w.int(1).int(GDS_NO_META_UPDATE)
-                    .int(1).int(verb).int(2).bytes(qn.as_bytes())
-                    .int(1).int(kind_code).int(2).bytes(spelled.as_bytes())
+                    .int(1).int(verb).int(2).text(qn.as_bytes())
+                    .int(1).int(kind_code).int(2).text(spelled.as_bytes())
                     .int(0);
                 s.put(&w, enc)?;
                 return Ok(true);
@@ -3195,10 +3202,10 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(verb).int(2).bytes(qn.as_bytes())
+                .int(1).int(verb).int(2).text(qn.as_bytes())
                 .int(1).int(335544436).int(4).int(-607)
                 .int(1).int(335544570)
-                .int(1).int(336397206).int(2).bytes(qn.as_bytes()) // isc_dsql_table_not_found
+                .int(1).int(336397206).int(2).text(qn.as_bytes()) // isc_dsql_table_not_found
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3248,7 +3255,7 @@ fn respond_ddl_meta<K: PacketSink>(
             if kind == 1 {
                 w.int(1).int(v.parse::<i32>().unwrap_or(0));
             } else {
-                w.int(2).bytes(v.as_bytes());
+                w.int(2).text(v.as_bytes());
             }
         }
         w.int(0);
@@ -3292,10 +3299,10 @@ fn respond_ddl_meta<K: PacketSink>(
             let qt = format!("\"PUBLIC\".\"{}\"", table.trim_end());
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(ALTER_TABLE_FAILED).int(2).bytes(qt.as_bytes());
-            w.int(1).int(code).int(2).bytes(arg.as_bytes());
+            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(ALTER_TABLE_FAILED).int(2).text(qt.as_bytes());
+            w.int(1).int(code).int(2).text(arg.as_bytes());
             if code == 336068784 {
-                w.int(2).bytes(qt.as_bytes());
+                w.int(2).text(qt.as_bytes());
             }
             w.int(0);
             s.put(&w, enc)?;
@@ -3353,10 +3360,10 @@ fn respond_ddl_meta<K: PacketSink>(
         if let Some((code, args)) = reason {
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(ALTER_TABLE_FAILED).int(2).bytes(qt.as_bytes());
+            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(ALTER_TABLE_FAILED).int(2).text(qt.as_bytes());
             w.int(1).int(code);
             for a in &args {
-                w.int(2).bytes(a.as_bytes());
+                w.int(2).text(a.as_bytes());
             }
             w.int(0);
             s.put(&w, enc)?;
@@ -3379,10 +3386,10 @@ fn respond_ddl_meta<K: PacketSink>(
         if let Some((code, args)) = reason {
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(ALTER_TABLE_FAILED).int(2).bytes(qt.as_bytes());
+            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(ALTER_TABLE_FAILED).int(2).text(qt.as_bytes());
             w.int(1).int(code);
             for a in &args {
-                w.int(2).bytes(a.as_bytes());
+                w.int(2).text(a.as_bytes());
             }
             w.int(0);
             s.put(&w, enc)?;
@@ -3395,10 +3402,10 @@ fn respond_ddl_meta<K: PacketSink>(
         if let Some((code, args)) = retype_reason(err_text, |_| q(domain)).or_else(absent) {
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(336397278).int(2).bytes(q(domain).as_bytes()); // ALTER DOMAIN @1 failed
+            w.int(1).int(GDS_NO_META_UPDATE).int(1).int(336397278).int(2).text(q(domain).as_bytes()); // ALTER DOMAIN @1 failed
             w.int(1).int(code);
             for a in &args {
-                w.int(2).bytes(a.as_bytes());
+                w.int(2).text(a.as_bytes());
             }
             w.int(0);
             s.put(&w, enc)?;
@@ -3415,7 +3422,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397278).int(2).bytes(qn.as_bytes()) // ALTER DOMAIN @1 failed
+                .int(1).int(336397278).int(2).text(qn.as_bytes()) // ALTER DOMAIN @1 failed
                 .int(1).int(336068768) // "Only one constraint allowed for a domain"
                 .int(0);
             s.put(&w, enc)?;
@@ -3428,8 +3435,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397290).int(2).bytes(qn.as_bytes()) // CREATE PACKAGE @1 failed
-                .int(1).int(336068921).int(2).bytes(qn.as_bytes()) // Package @1 already exists
+                .int(1).int(336397290).int(2).text(qn.as_bytes()) // CREATE PACKAGE @1 failed
+                .int(1).int(336068921).int(2).text(qn.as_bytes()) // Package @1 already exists
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3441,8 +3448,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397293).int(2).bytes(qn.as_bytes()) // DROP PACKAGE @1 failed
-                .int(1).int(336068864).int(2).bytes(qn.as_bytes()) // Package @1 not found
+                .int(1).int(336397293).int(2).text(qn.as_bytes()) // DROP PACKAGE @1 failed
+                .int(1).int(336068864).int(2).text(qn.as_bytes()) // Package @1 not found
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3464,8 +3471,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397295).int(2).bytes(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
-                .int(1).int(dyn_code).int(2).bytes(qn.as_bytes()).int(2).bytes(memqn.as_bytes())
+                .int(1).int(336397295).int(2).text(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
+                .int(1).int(dyn_code).int(2).text(qn.as_bytes()).int(2).text(memqn.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3474,8 +3481,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397295).int(2).bytes(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
-                .int(1).int(336068877).int(2).bytes(qn.as_bytes()) // Package body @1 already exists
+                .int(1).int(336397295).int(2).text(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
+                .int(1).int(336068877).int(2).text(qn.as_bytes()) // Package body @1 already exists
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3484,8 +3491,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397295).int(2).bytes(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
-                .int(1).int(336068864).int(2).bytes(qn.as_bytes()) // Package @1 not found
+                .int(1).int(336397295).int(2).text(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
+                .int(1).int(336068864).int(2).text(qn.as_bytes()) // Package @1 not found
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3497,8 +3504,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397275).int(2).bytes(qn.as_bytes()) // CREATE COLLATION @1 failed
-                .int(1).int(336068920).int(2).bytes(qn.as_bytes()) // Collation @1 already exists
+                .int(1).int(336397275).int(2).text(qn.as_bytes()) // CREATE COLLATION @1 failed
+                .int(1).int(336068920).int(2).text(qn.as_bytes()) // Collation @1 already exists
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3507,7 +3514,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397275).int(2).bytes(qn.as_bytes())
+                .int(1).int(336397275).int(2).text(qn.as_bytes())
                 .int(1).int(336068830) // Invalid collation attributes (no name arg)
                 .int(0);
             s.put(&w, enc)?;
@@ -3540,8 +3547,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397276).int(2).bytes(qn.as_bytes()) // DROP COLLATION @1 failed
-                .int(1).int(336068760).int(2).bytes(qn.as_bytes()) // Collation @1 not found
+                .int(1).int(336397276).int(2).text(qn.as_bytes()) // DROP COLLATION @1 failed
+                .int(1).int(336068760).int(2).text(qn.as_bytes()) // Collation @1 not found
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3552,8 +3559,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397322).int(2).bytes(m.name.as_bytes()).int(2).bytes(b"CREATE") // MAPPING @1 failed, @2
-                .int(1).int(335545079).int(2).bytes(m.name.as_bytes()) // Map @1 already exists
+                .int(1).int(336397322).int(2).text(m.name.as_bytes()).int(2).text(b"CREATE") // MAPPING @1 failed, @2
+                .int(1).int(335545079).int(2).text(m.name.as_bytes()) // Map @1 already exists
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3562,8 +3569,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397322).int(2).bytes(m.name.as_bytes()).int(2).bytes(b"ALTER")
-                .int(1).int(335545080).int(2).bytes(m.name.as_bytes()) // Map @1 not found
+                .int(1).int(336397322).int(2).text(m.name.as_bytes()).int(2).text(b"ALTER")
+                .int(1).int(335545080).int(2).text(m.name.as_bytes()) // Map @1 not found
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3574,8 +3581,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397322).int(2).bytes(name.as_bytes()).int(2).bytes(b"DROP")
-                .int(1).int(335545080).int(2).bytes(name.as_bytes())
+                .int(1).int(336397322).int(2).text(name.as_bytes()).int(2).text(b"DROP")
+                .int(1).int(335545080).int(2).text(name.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3601,8 +3608,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(verb).int(2).bytes(qn.as_bytes())
-                .int(1).int(336068822).int(2).bytes(qn.as_bytes()) // isc_dyn_gen_not_found
+                .int(1).int(verb).int(2).text(qn.as_bytes())
+                .int(1).int(336068822).int(2).text(qn.as_bytes()) // isc_dyn_gen_not_found
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3614,8 +3621,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397323).int(2).bytes(qn.as_bytes()) // isc_dsql_alter_sequence_failed
-                .int(1).int(336068896).int(2).bytes(qn.as_bytes()) // isc_dyn_cant_use_zero_increment
+                .int(1).int(336397323).int(2).text(qn.as_bytes()) // isc_dsql_alter_sequence_failed
+                .int(1).int(336068896).int(2).text(qn.as_bytes()) // isc_dyn_cant_use_zero_increment
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3633,12 +3640,12 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(ALTER_TABLE_FAILED).int(2).bytes(format!("\"PUBLIC\".\"{}\"", t).as_bytes())
+                .int(1).int(ALTER_TABLE_FAILED).int(2).text(format!("\"PUBLIC\".\"{}\"", t).as_bytes())
                 .int(1).int(GDS_UNIQUE_KEY_VIOLATION)
-                .int(2).bytes(b"\"RDB$INDEX_72\"")
-                .int(2).bytes(b"\"SYSTEM\".\"RDB$RELATION_FIELDS\"")
+                .int(2).text(b"\"RDB$INDEX_72\"")
+                .int(2).text(b"\"SYSTEM\".\"RDB$RELATION_FIELDS\"")
                 .int(1).int(GDS_IDX_KEY_VALUE)
-                .int(2).bytes(format!(
+                .int(2).text(format!(
                     "(\"RDB$FIELD_NAME\" = '{}', \"RDB$SCHEMA_NAME\" = 'PUBLIC', \"RDB$PACKAGE_NAME\" = NULL, \"RDB$RELATION_NAME\" = '{}')",
                     f.replace('\'', "''"), t.replace('\'', "''")
                 ).as_bytes())
@@ -3663,8 +3670,8 @@ fn respond_ddl_meta<K: PacketSink>(
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
                 .int(1).int(335544989) // isc_cannot_make_not_null
-                .int(2).bytes(format!("\"{}\"", f).as_bytes())
-                .int(2).bytes(format!("\"PUBLIC\".\"{}\"", t.trim_end()).as_bytes())
+                .int(2).text(format!("\"{}\"", f).as_bytes())
+                .int(2).text(format!("\"PUBLIC\".\"{}\"", t.trim_end()).as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3680,7 +3687,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397288).int(2).bytes(qn.as_bytes()) // isc_dsql_drop_table_failed
+                .int(1).int(336397288).int(2).text(qn.as_bytes()) // isc_dsql_drop_table_failed
                 .int(1).int(335544530) // isc_primary_key_ref (fixed message, no args)
                 .int(0);
             s.put(&w, enc)?;
@@ -3702,7 +3709,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(335544626).int(2).bytes(q(table).as_bytes()) // isc_table_name
+                .int(1).int(335544626).int(2).text(q(table).as_bytes()) // isc_table_name
                 .int(1).int(335544858) // "Can't have relation with only computed fields or constraints"
                 .int(0);
             s.put(&w, enc)?;
@@ -3712,7 +3719,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(ALTER_TABLE_FAILED).int(2).bytes(q(table).as_bytes())
+                .int(1).int(ALTER_TABLE_FAILED).int(2).text(q(table).as_bytes())
                 .int(1).int(code)
                 .int(0);
             s.put(&w, enc)?;
@@ -3727,11 +3734,11 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(ALTER_TABLE_FAILED).int(2).bytes(qt.as_bytes())
+                .int(1).int(ALTER_TABLE_FAILED).int(2).text(qt.as_bytes())
                 .int(1).int(if index { 336068795 } else { 336068660 }) // DYN 187, 52
-                .int(2).bytes(format!("\"{}\"", column.trim()).as_bytes())
-                .int(2).bytes(qt.as_bytes())
-                .int(2).bytes(if index { format!("\"{by}\"") } else { format!("\"PUBLIC\".\"{by}\"") }.as_bytes())
+                .int(2).text(format!("\"{}\"", column.trim()).as_bytes())
+                .int(2).text(qt.as_bytes())
+                .int(2).text(if index { format!("\"{by}\"") } else { format!("\"PUBLIC\".\"{by}\"") }.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3751,7 +3758,7 @@ fn respond_ddl_meta<K: PacketSink>(
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
                 .int(1).int(335544673) // isc_no_delete - "cannot delete"
-                .int(1).int(335544611).int(2).bytes(qn.as_bytes()) // isc_field_name - "COLUMN @1"
+                .int(1).int(335544611).int(2).text(qn.as_bytes()) // isc_field_name - "COLUMN @1"
                 .int(1).int(335544630).int(4).int(n) // isc_dependency
                 .int(0);
             s.put(&w, enc)?;
@@ -3787,7 +3794,7 @@ fn respond_ddl_meta<K: PacketSink>(
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
                 .int(1).int(335544673) // isc_no_delete - "cannot delete"
-                .int(1).int(kind).int(2).bytes(qn.as_bytes())
+                .int(1).int(kind).int(2).text(qn.as_bytes())
                 .int(1).int(335544630).int(4).int(n) // isc_dependency - "there are @1 dependencies"
                 .int(0);
             s.put(&w, enc)?;
@@ -3809,9 +3816,9 @@ fn respond_ddl_meta<K: PacketSink>(
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
                 .int(1).int(336397299) // isc_dsql_alter_view_failed
-                .int(2).bytes(qn.as_bytes())
+                .int(2).text(qn.as_bytes())
                 .int(1).int(336068662) // view not found
-                .int(2).bytes(qn.as_bytes())
+                .int(2).text(qn.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3836,11 +3843,11 @@ fn respond_ddl_meta<K: PacketSink>(
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
                 .int(1).int(verb) // isc_dsql_drop_view_failed / isc_dsql_recreate_view_failed
-                .int(2).bytes(qn.as_bytes())
+                .int(2).text(qn.as_bytes())
                 .int(1).int(335544436).int(4).int(-607)
                 .int(1).int(335544570)
                 .int(1).int(336397207) // isc_dsql_view_not_found
-                .int(2).bytes(qn.as_bytes())
+                .int(2).text(qn.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3854,11 +3861,11 @@ fn respond_ddl_meta<K: PacketSink>(
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
                 .int(1).int(ALTER_TABLE_FAILED)
-                .int(2).bytes(qn.as_bytes())
+                .int(2).text(qn.as_bytes())
                 .int(1).int(335544436).int(4).int(-607) // isc_sqlerr
                 .int(1).int(335544570) // isc_dsql_command_err
                 .int(1).int(336397206) // isc_dsql_table_not_found, 42S02
-                .int(2).bytes(qn.as_bytes())
+                .int(2).text(qn.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3872,7 +3879,7 @@ fn respond_ddl_meta<K: PacketSink>(
                 .int(1)
                 .int(336397288) // isc_dsql_drop_table_failed
                 .int(2)
-                .bytes(qn.as_bytes())
+                .text(qn.as_bytes())
                 .int(1)
                 .int(335544436) // isc_sqlerr - "SQL error code = @1"
                 .int(4) // isc_arg_number
@@ -3882,7 +3889,7 @@ fn respond_ddl_meta<K: PacketSink>(
                 .int(1)
                 .int(336397206) // isc_dsql_table_not_found - "Table @1 does not exist", 42S02
                 .int(2)
-                .bytes(qn.as_bytes())
+                .text(qn.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -3906,7 +3913,7 @@ fn respond_ddl_meta<K: PacketSink>(
                 .int(1)
                 .int(failed)
                 .int(2)
-                .bytes(qn.as_bytes())
+                .text(qn.as_bytes())
                 .int(1)
                 .int(336068734) // DYN 126
                 .int(0);
@@ -3952,7 +3959,7 @@ fn respond_ddl_meta<K: PacketSink>(
                     .int(1)
                     .int(failed)
                     .int(2)
-                    .bytes(qn.as_bytes());
+                    .text(qn.as_bytes());
                 match seg {
                     // isc_partner_idx_incompat_type, its one argument the
                     // 1-based number of the first segment that does not fit
@@ -3993,11 +4000,11 @@ fn respond_ddl_meta<K: PacketSink>(
             .int(1)
             .int(failed)
             .int(2)
-            .bytes(qn.as_bytes())
+            .text(qn.as_bytes())
             .int(1)
             .int(335544382) // isc_random - "@1"
             .int(2)
-            .bytes(err_text.trim().as_bytes())
+            .text(err_text.trim().as_bytes())
             .int(0);
         s.put(&w, enc)?;
         return Ok(true);
@@ -4019,8 +4026,8 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(failed).int(2).bytes(qt.as_bytes())
-                .int(1).int(336068859).int(2).bytes(qi.as_bytes()) // isc_dyn_dup_index
+                .int(1).int(failed).int(2).text(qt.as_bytes())
+                .int(1).int(336068859).int(2).text(qi.as_bytes()) // isc_dyn_dup_index
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -4036,11 +4043,11 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(ALTER_TABLE_FAILED).int(2).bytes(q(table).as_bytes())
+                .int(1).int(ALTER_TABLE_FAILED).int(2).text(q(table).as_bytes())
                 .int(1).int(GDS_UNIQUE_KEY_VIOLATION)
-                .int(2).bytes(b"\"RDB$INDEX_69\"")
-                .int(2).bytes(b"\"SYSTEM\".\"RDB$RELATION_CONSTRAINTS\"")
-                .int(1).int(GDS_IDX_KEY_VALUE).int(2).bytes(key.as_bytes())
+                .int(2).text(b"\"RDB$INDEX_69\"")
+                .int(2).text(b"\"SYSTEM\".\"RDB$RELATION_CONSTRAINTS\"")
+                .int(1).int(GDS_IDX_KEY_VALUE).int(2).text(key.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
             return Ok(true);
@@ -4103,11 +4110,11 @@ fn respond_ddl_meta<K: PacketSink>(
         .int(1) // isc_arg_gds - <VERB> @1 failed
         .int(failed)
         .int(2) // isc_arg_string - the qualified name
-        .bytes(qn.as_bytes())
+        .text(qn.as_bytes())
         .int(1) // isc_arg_gds - the specific reason
         .int(reason);
     if reason_named {
-        w.int(2).bytes(qn.as_bytes());
+        w.int(2).text(qn.as_bytes());
     }
     w.int(0); // isc_arg_end
     s.put(&w, enc)?;
@@ -4767,7 +4774,7 @@ fn write_cte_unused_warnings(w: &mut W, unused: &[String]) {
         w.int(ISC_ARG_WARNING)
             .int(GDS_DSQL_CTE_NOT_USED)
             .int(2) // isc_arg_string - @1, bare: the template quotes it
-            .bytes(name.as_bytes());
+            .text(name.as_bytes());
     }
 }
 
@@ -4783,6 +4790,7 @@ fn build_describe(cols: &[ProjCol], params: &[Descriptor], att: AttCs) -> Vec<u8
         d.extend_from_slice(&val.to_le_bytes());
     }
     fn str_item(d: &mut Vec<u8>, code: u8, s: &str) {
+        let s = fire_crab_ods::names::bare(s);
         d.push(code);
         d.extend_from_slice(&(s.len() as u16).to_le_bytes());
         d.extend_from_slice(s.as_bytes());
@@ -5453,8 +5461,7 @@ fn deliver_events(path: &str, db_handle: i32, deliveries: &[fire_crab_evt::Deliv
     for d in deliveries {
         let Some(sink) = g.get(&d.session) else { continue };
         let mut buf: Vec<u8> = vec![1]; // epb_version
-        buf.push(d.name.len() as u8);
-        buf.extend_from_slice(d.name.as_bytes());
+        buf.put_name(&d.name);
         buf.extend_from_slice(&(d.count as i32).to_le_bytes());
         let mut w = W::default();
         w.int(OP_EVENT)
@@ -7606,9 +7613,9 @@ impl AttachRefusal {
                 w.int(1) // isc_arg_gds
                     .int(GDS_IO_ERROR)
                     .int(2) // isc_arg_string - the operation
-                    .bytes(syscall.as_bytes())
+                    .text(syscall.as_bytes())
                     .int(2) // isc_arg_string - the file
-                    .bytes(path.as_bytes())
+                    .text(path.as_bytes())
                     .int(1) // isc_arg_gds - which syscall it was
                     .int(*gds)
                     .int(ISC_ARG_INTERPRETED)
@@ -7618,15 +7625,15 @@ impl AttachRefusal {
                 w.int(1) // isc_arg_gds
                     .int(GDS_BAD_DB_FORMAT)
                     .int(2) // isc_arg_string - the file
-                    .bytes(path.as_bytes());
+                    .text(path.as_bytes());
             }
             AttachRefusal::ShortFile => {
                 w.int(1) // isc_arg_gds
                     .int(GDS_IO_ERROR)
                     .int(2) // isc_arg_string - the operation
-                    .bytes(b"read")
+                    .text(b"read")
                     .int(2) // isc_arg_string - the file
-                    .bytes(path.as_bytes())
+                    .text(path.as_bytes())
                     .int(1) // isc_arg_gds
                     .int(GDS_BLOCK_SIZE);
             }
@@ -8251,7 +8258,7 @@ fn serve_service(
                         }
                         let mut w = W::default();
                         w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-                        w.int(1).int(GDS_BAD_SHUTDOWN_MODE).int(2).bytes(path.as_bytes()).int(0);
+                        w.int(1).int(GDS_BAD_SHUTDOWN_MODE).int(2).text(path.as_bytes()).int(0);
                         w.send(s, enc)?;
                     }
                     Err(SpecialErr::Limbo(id)) => {
@@ -8282,7 +8289,7 @@ fn serve_service(
                         w.int(1) // isc_arg_gds
                             .int(GDS_GBAK_DB_EXISTS)
                             .int(2) // isc_arg_string - the file
-                            .bytes(db.as_bytes())
+                            .text(db.as_bytes())
                             .int(1) // isc_arg_gds
                             .int(GDS_GBAK_EXITING)
                             .int(0); // isc_arg_end
@@ -19946,7 +19953,7 @@ fn computed_sources_uncached(
         }
     });
     for (id, r, n) in blobs {
-        if let Some(bytes) = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, r, n) {
+        if let Some(bytes) = read_source_blob(db, r, n) {
             if let Ok(text) = String::from_utf8(bytes) {
                 // a stored COMPUTED source from an ENGINE-BUILT file may
                 // carry comments; the expression parser does not know
@@ -22588,7 +22595,7 @@ fn db_triggers(db: &Database, event: i64) -> Option<Vec<TrigDef>> {
             refuse = true;
             return;
         };
-        let Some(source) = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n)
+        let Some(source) = read_source_blob(db, *r, *n)
             .and_then(|b| String::from_utf8(b).ok())
         else {
             refuse = true;
@@ -22754,7 +22761,7 @@ fn ddl_triggers(db: &Database, event: u32, before: bool) -> Option<Vec<TrigDef>>
             refuse = true;
             return;
         };
-        let Some(source) = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n)
+        let Some(source) = read_source_blob(db, *r, *n)
             .and_then(|b| String::from_utf8(b).ok())
         else {
             refuse = true;
@@ -23941,7 +23948,7 @@ fn user_triggers_read(db: &Database, table: &str, dml: &DmlGuard) -> Option<Vec<
             refuse = true;
             return;
         };
-        let Some(source) = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n)
+        let Some(source) = read_source_blob(db, *r, *n)
             .and_then(|b| String::from_utf8(b).ok())
         else {
             refuse = true;
@@ -24589,7 +24596,7 @@ fn check_predicates_uncached(
             .then_with(|| fire_crab_ods::sortrec::cmp_trigger_names(&a.0, &b.0))
     });
     for (trig, _, r, n) in blobs {
-        let bytes = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, r, n)?;
+        let bytes = read_source_blob(db, r, n)?;
         // an engine-built CHECK source may carry comments the predicate
         // parser does not know (review-caught)
         let text = strip_sql_comments(&String::from_utf8(bytes).ok()?);
@@ -24932,7 +24939,7 @@ fn domain_check_predicates_uncached(
         // a validation BLR with no readable source: the rule exists but
         // cannot be known here - refuse the statement, never bypass
         let (r, n) = (*vsrc)?;
-        let bytes = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, r, n)?;
+        let bytes = read_source_blob(db, r, n)?;
         let text = strip_sql_comments(&String::from_utf8(bytes).ok()?);
         // the engine TRANSLITERATES the source to the DDL connection's
         // charset LOSSILY ('?' for an unmappable character) while its
@@ -25200,9 +25207,9 @@ fn quoted_qualified_pkg(name: &str) -> String {
 /// newline the DDL left in front of it.
 fn source_line_col(src: &str, off: usize) -> (usize, usize) {
     let off = off.min(src.len());
-    let before = &src[..off];
+    let before = &*fire_crab_ods::names::bare(&src[..off]);
     let line = before.matches('\n').count() + 1;
-    let col = before.rfind('\n').map(|n| off - n - 1).unwrap_or(off) + 1;
+    let col = before.rfind('\n').map_or(before.len(), |n| before.len() - n - 1) + 1;
     (line, col)
 }
 
@@ -25383,6 +25390,7 @@ fn line_col_of(before: &str) -> (i64, i64) {
     // single-byte set it was one byte, and the other multi-byte sets
     // keep the character count they always had.
     let utf8_att = matches!(CURRENT_ATT_CS.with(|c| c.get()), 3 | 4);
+    let before = &*fire_crab_ods::names::bare(before);
     let (mut line, mut col) = (1i64, 1i64);
     let mut after_cr = false;
     for c in before.chars() {
@@ -25430,7 +25438,7 @@ fn constraint_key_text(parts: &[(String, &Value)]) -> Option<String> {
             rendered.truncate(cut);
             rendered.push_str("...");
         }
-        segs.push(format!("\"{}\" = {}", name.trim_end(), rendered));
+        segs.push(format!("\"{}\" = {}", fire_crab_ods::names::bare(name.trim_end()), rendered));
     }
     Some(format!("({})", segs.join(", ")))
 }
@@ -28332,7 +28340,7 @@ fn unknown_cast_domain(sql: &str, db: &Database) -> Option<String> {
                 b'(' => depth += 1,
                 b')' => depth -= 1,
                 _ => {
-                    if depth == 0 && up[i..].starts_with("AS") && (i == 0 || !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_')
+                    if depth == 0 && up.as_bytes()[i..].starts_with(b"AS") && (i == 0 || !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_')
                         && b.get(i + 2).is_some_and(|c| c.is_ascii_whitespace())
                     {
                         as_at = Some(i);
@@ -30380,6 +30388,16 @@ fn parse_body_cond(text: &str, vars: &[String]) -> Option<fire_crab_ods::expr::C
     Some(cond_resolve_vars(&c, vars))
 }
 
+/// The variable a `:name` or `:"name"` at byte `at` names, and where the
+/// reference ends.
+fn colon_name(text: &str, at: usize) -> Option<(String, usize)> {
+    let b = text.as_bytes();
+    if b.get(at) != Some(&b':') || !b.get(at + 1).is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'"')) {
+        return None;
+    }
+    scan_canon_ref(text, at + 1, 1, false)
+}
+
 /// The `:variable` marker pass shared by every expression position
 /// inside an embedded DML statement: collect the marked names (each
 /// must be a DECLAREd variable), blank the colons out for the plain
@@ -30401,17 +30419,7 @@ fn colon_clean(text: &str, vars: &[String]) -> Option<(String, Vec<String>)> {
             continue;
         }
         if bytes[i] == b':' {
-            let start = i + 1;
-            let mut j = start;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
-            {
-                j += 1;
-            }
-            if j == start {
-                return None;
-            }
-            let name = text[start..j].to_ascii_uppercase();
+            let (name, j) = colon_name(text, i)?;
             let Some(slot) = vars.iter().position(|v| *v == name) else {
                 return None; // `:x` must name a DECLAREd variable
             };
@@ -30715,9 +30723,13 @@ fn skip_trig_ws(s: &str, pos: &mut usize, limit: usize) {
     }
 }
 
-/// The identifier-shaped word at `pos` (uppercased), if any.
+/// The identifier-shaped word at `pos` (uppercased), if any; a quoted name
+/// as it stands, quotes and all.
 fn peek_trig_word(s: &str, pos: usize, limit: usize) -> Option<String> {
     let b = s.as_bytes();
+    if pos < limit && b[pos] == b'"' {
+        return s.get(pos..quoted_span_end(b, pos).min(limit)).map(str::to_string);
+    }
     let mut j = pos;
     while j < limit && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$') {
         j += 1;
@@ -31504,7 +31516,9 @@ thread_local! {
 fn raw_source(blanked_stmt: &str, blanked_src: &str) -> String {
     RAW_STMT.with(|r| {
         let raw = r.borrow();
-        if raw.len() == blanked_stmt.len() && entry_strip_comments(&raw) == blanked_stmt {
+        let guarded = fire_crab_ods::names::guard_sql(&raw);
+        let raw = guarded.as_deref().unwrap_or(raw.as_str());
+        if raw.len() == blanked_stmt.len() && entry_strip_comments(raw) == blanked_stmt {
             if let Some(off) = blanked_stmt.find(blanked_src) {
                 if let Some(slice) = raw.get(off..off + blanked_src.len()) {
                     return slice.to_string();
@@ -31529,7 +31543,7 @@ fn client_text(before_end: usize) -> Option<String> {
 
 /// `compile` with [client_text] as the text places are counted in.
 fn with_client_text<T>(before_end: usize, compile: impl FnOnce() -> T) -> T {
-    fire_crab_dsql::set_source_text(client_text(before_end));
+    set_source_text(client_text(before_end));
     let r = compile();
     fire_crab_dsql::set_source_text(None);
     r
@@ -31998,6 +32012,8 @@ fn domain_type_spelling(db: &Database, name: &str, type_of: bool) -> Option<Stri
 }
 
 fn rewrite_entry_literals(text: String, att: u8) -> String {
+    // a quoted name that reads like SQL, in the form it travels in
+    let text = fire_crab_ods::names::guard_sql(&text).unwrap_or(text);
     let head = text
         .trim_start()
         .split(|c: char| !c.is_ascii_alphabetic())
@@ -32261,7 +32277,7 @@ fn parse_trig_stmt(
             if matches!(peek_trig_word(s, r, limit).as_deref(), Some("WHILE") | Some("FOR")) {
                 *pos = r;
                 let mut inner = parse_trig_stmt(s, pos, limit, vars)?;
-                let lbl = word.to_ascii_uppercase();
+                let lbl = canon_ident(&word)?;
                 match &mut inner {
                     TrigStmt::While { label, .. }
                     | TrigStmt::ForSelect { label, .. }
@@ -32382,22 +32398,23 @@ fn parse_trig_stmt(
         // body's DML rendering uses).
         let raw_query = s[after_for..into_kw].trim();
         let mut query = String::with_capacity(raw_query.len());
-        let qb: Vec<char> = raw_query.chars().collect();
+        let qb = raw_query.as_bytes();
         let mut qi = 0usize;
         while qi < qb.len() {
-            if qb[qi] == ':' {
-                let mut j = qi + 1;
-                while j < qb.len() && (qb[j].is_alphanumeric() || qb[j] == '_' || qb[j] == '$') {
-                    j += 1;
-                }
-                let nm: String = qb[qi + 1..j].iter().collect::<String>().to_ascii_uppercase();
+            if matches!(qb[qi], b'\'' | b'"') {
+                let end = quoted_span_end(qb, qi);
+                query.push_str(&raw_query[qi..end]);
+                qi = end;
+                continue;
+            }
+            if qb[qi] == b':' {
+                let (nm, j) = colon_name(raw_query, qi)?;
                 let slot = vars.iter().position(|v| *v == nm)?;
                 query.push_str(&format!("{}{}", PSQL_VAR_MARK, slot));
                 qi = j;
                 continue;
             }
-            query.push(qb[qi]);
-            qi += 1;
+            qi = push_char_at(&mut query, raw_query, qi);
         }
         let mut into = Vec::new();
         if into_kw < into_end {
@@ -32774,8 +32791,8 @@ fn parse_trig_stmt(
         if rest.is_empty() {
             return Some(TrigStmt::Leave { target: None, src_off: start });
         }
-        if ident_ok(rest) {
-            return Some(TrigStmt::Leave { target: Some(rest.to_ascii_uppercase()), src_off: start });
+        if let Some(label) = canon_ident(rest) {
+            return Some(TrigStmt::Leave { target: Some(label), src_off: start });
         }
     }
     if find_word(&up, "CONTINUE", 0) == Some(0) {
@@ -32783,8 +32800,8 @@ fn parse_trig_stmt(
         if rest.is_empty() {
             return Some(TrigStmt::Continue { target: None, src_off: start });
         }
-        if ident_ok(rest) {
-            return Some(TrigStmt::Continue { target: Some(rest.to_ascii_uppercase()), src_off: start });
+        if let Some(label) = canon_ident(rest) {
+            return Some(TrigStmt::Continue { target: Some(label), src_off: start });
         }
     }
     if find_word(&up, "EXIT", 0) == Some(0) && text.trim().len() == "EXIT".len() {
@@ -33397,8 +33414,7 @@ fn emit_trigger_stmt(
                 TrigTarget::Field(col) => {
                     b.push(23); // blr_field: NEW.<col>
                     b.push(1);
-                    b.push(col.len() as u8);
-                    b.extend_from_slice(col.as_bytes());
+                    b.put_name(&col);
                 }
                 TrigTarget::Var(slot) => {
                     b.push(26); // blr_variable
@@ -33460,15 +33476,13 @@ fn emit_trigger_stmt(
             match message {
                 None => {
                     b.push(2); // condition kind: exception, by name
-                    b.push(name.len() as u8);
-                    b.extend_from_slice(name.as_bytes());
+                    b.put_name(&name);
                 }
                 Some(msg) => {
                     // condition 6: exception with a message override,
                     // then a blr_literal blr_text2 (charset 0, u16 length)
                     b.push(6);
-                    b.push(name.len() as u8);
-                    b.extend_from_slice(name.as_bytes());
+                    b.put_name(&name);
                     b.push(21); // blr_literal
                     b.push(15); // blr_text2
                     b.extend_from_slice(&0u16.to_le_bytes()); // charset
@@ -33507,8 +33521,7 @@ fn emit_trigger_stmt(
             *next_ctx += 1;
             b.push(15); // blr_store
             b.push(74); // blr_relation
-            b.push(table.len() as u8);
-            b.extend_from_slice(table.as_bytes());
+            b.put_name(&table);
             b.push(ctx);
             b.push(2); // begin: one assignment per stored column
             for (c, e) in cols.iter().zip(exprs) {
@@ -33516,8 +33529,7 @@ fn emit_trigger_stmt(
                 e.emit(b);
                 b.push(23); // blr_field in the store's own context
                 b.push(ctx);
-                b.push(c.len() as u8);
-                b.extend_from_slice(c.as_bytes());
+                b.put_name(&c);
             }
             b.push(255);
         }
@@ -33533,8 +33545,7 @@ fn emit_trigger_stmt(
             b.push(67); // blr_rse
             b.push(1); // one stream
             b.push(74); // blr_relation
-            b.push(table.len() as u8);
-            b.extend_from_slice(table.as_bytes());
+            b.put_name(&table);
             b.push(rse_ctx);
             if let Some(c) = wher {
                 b.push(71); // blr_boolean
@@ -33550,8 +33561,7 @@ fn emit_trigger_stmt(
                 expr_plain_ctx(e, rse_ctx).emit(b);
                 b.push(23); // blr_field in the assign-to context
                 b.push(new_ctx);
-                b.push(col.len() as u8);
-                b.extend_from_slice(col.as_bytes());
+                b.put_name(&col);
             }
             b.push(255);
         }
@@ -33563,8 +33573,7 @@ fn emit_trigger_stmt(
             b.push(67); // blr_rse
             b.push(1);
             b.push(74); // blr_relation
-            b.push(table.len() as u8);
-            b.extend_from_slice(table.as_bytes());
+            b.put_name(&table);
             b.push(ctx);
             if let Some(c) = wher {
                 b.push(71); // blr_boolean
@@ -33614,13 +33623,11 @@ fn emit_trigger_stmt(
                                 HandlerCond::Exception(n) => {
                                     b.push(9);
                                     b.push(0);
-                                    b.push(n.len() as u8);
-                                    b.extend_from_slice(n.as_bytes());
+                                    b.put_name(&n);
                                 }
                                 HandlerCond::Gds(n) => {
                                     b.push(0);
-                                    b.push(n.len() as u8);
-                                    b.extend_from_slice(n.as_bytes());
+                                    b.put_name(&n);
                                 }
                                 HandlerCond::Sql(v) => {
                                     b.push(1);
@@ -33655,14 +33662,11 @@ fn trigger_debug_blob(
     for (i, (name, _, _)) in vars.iter().enumerate() {
         d.push(3);
         d.extend_from_slice(&(i as u16).to_le_bytes());
-        d.push(name.len() as u8);
-        d.extend_from_slice(name.as_bytes());
+        d.put_name(&name);
     }
     for (src, blr) in entries {
-        let before = &sql.as_bytes()[..*src];
-        let line = 1 + before.iter().filter(|&&c| c == b'\n').count() as u32;
-        let line_start = before.iter().rposition(|&c| c == b'\n').map(|i| i + 1).unwrap_or(0);
-        let col = (*src - line_start + 1) as u32;
+        let (line, col) = source_line_col(sql, *src);
+        let (line, col) = (line as u32, col as u32);
         d.push(2);
         d.extend_from_slice(&line.to_le_bytes());
         d.extend_from_slice(&col.to_le_bytes());
@@ -34386,7 +34390,7 @@ fn bare_var_in_dml(body: &str, vars: &[String], columns_of: &dyn Fn(&str) -> Vec
                         end = i;
                         break;
                     }
-                    _ if depth <= 0 && masked[i..].starts_with("DO") && i > 0 && !is_ident_byte(b[i - 1])
+                    _ if depth <= 0 && b[i..].starts_with(b"DO") && i > 0 && !is_ident_byte(b[i - 1])
                         && !b.get(i + 2).is_some_and(|c| is_ident_byte(*c)) =>
                     {
                         end = i;
@@ -34769,8 +34773,8 @@ fn plan_create_trigger_strict(sql: &str, db: &Option<Database>) -> Option<(Plan,
             ["DECLARE", "VARIABLE", _, ty, size] => text_decl(ty, size)?,
             _ => return None,
         };
-        let name = raw_words.get(2)?.trim_matches('"').to_ascii_uppercase();
-        if !ident_ok(&name) || declares.iter().any(|(n, _, _)| *n == name) {
+        let name = canon_ident(raw_words.get(2)?)?;
+        if declares.iter().any(|(n, _, _)| *n == name) {
             return None;
         }
         declares.push((name, dtype, at));
@@ -35182,7 +35186,18 @@ fn plan_create_trigger_strict(sql: &str, db: &Option<Database>) -> Option<(Plan,
 
     let mut dbg_entries = Vec::new();
     let blr = emit_trigger_blr_init(&body, &declares, &inits, &mut dbg_entries, if table.is_empty() { 0 } else { 2 });
-    let debug = trigger_debug_blob(s, &declares, &dbg_entries);
+    // (positions are the client's text's: an `ON <table>` header stands
+    // rewritten in `s`, the body as it was)
+    let client = client_text(0).map(|t| fire_crab_ods::names::guard_sql(&t).unwrap_or(t));
+    let client = client.as_deref().map(|t| t.trim().trim_end_matches(';').trim_end());
+    let debug = match client.filter(|t| *t != s && t.ends_with(&s[as_kw..])) {
+        Some(t) => {
+            let moved: Vec<(usize, usize)> =
+                dbg_entries.iter().map(|(at, blr)| ((at + t.len()).saturating_sub(s.len()), *blr)).collect();
+            trigger_debug_blob(t, &declares, &moved)
+        }
+        None => trigger_debug_blob(s, &declares, &dbg_entries),
+    };
     Some((
         Plan::CreateTrigger {
             table: table.to_string(),
@@ -35301,7 +35316,7 @@ fn catalog_has(db: &Database, relation: &str, fields: &[(&str, Option<&str>)]) -
     let mut found = false;
     for_each_catalog_record(db, rel, &fmts, usize::MAX, |values| {
         if want.iter().all(|(fid, v)| match (values.get(*fid), v) {
-            (Some(Value::Text(t)), Some(w)) => t.trim_end() == *w,
+            (Some(Value::Text(t)), Some(w)) => t.trim_end() == fire_crab_ods::names::guard(w),
             (None | Some(Value::Null), None) => true,
             _ => false,
         }) {
@@ -38538,6 +38553,9 @@ fn routine_names_ok(sql: &str, db: &Option<Database>, blr: &[u8], own: &str, par
     // -204 ("Procedure unknown"), which names it as the engine does
     let check_procs = own != "FC$BLOCK";
     if let Err(found) = fire_crab_ods::ddl::blr_names_resolve(&dbr.bytes(), dbr.page_size, blr, own, None, check_procs) {
+        if trace_on() {
+            eprintln!("[psql] {own}: {found}");
+        }
         // (a block's own error; a routine's CREATE wraps it: not made here)
         if let (false, Some(name)) = (check_procs, found.strip_prefix(fire_crab_ods::ddl::READ_ONLY_COLUMN)) {
             if let Some((rel, col)) = name.rsplit_once('.') {
@@ -38562,7 +38580,11 @@ fn routine_names_ok(sql: &str, db: &Option<Database>, blr: &[u8], own: &str, par
         }
         load_procedure(dbr, &n).map(|m| m.outs.iter().map(|p| p.name.clone()).collect()).unwrap_or_default()
     };
-    !bare_var_in_dml(&sql[begin_kw..], &names, &columns_of)
+    let hidden = bare_var_in_dml(&sql[begin_kw..], &names, &columns_of);
+    if hidden && trace_on() {
+        eprintln!("[psql] {own}: a variable stands bare in a statement");
+    }
+    !hidden
 }
 
 /// A ROUTINE BODY's locked tables against the catalog: WITH LOCK over
@@ -40512,6 +40534,8 @@ struct UserDdl {
 /// The words of a user statement: bare words, `'strings'` and `"names"`
 /// whole (their quotes kept), and `( ) , =` each on its own.
 fn user_ddl_tokens(sql: &str) -> Option<Vec<String>> {
+    // (a user is a row of the security database: its name as it is)
+    let sql = fire_crab_ods::names::bare(sql);
     let b: Vec<char> = sql.trim().trim_end_matches(';').chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -44554,7 +44578,8 @@ const NO_ROLE: &str = "NONE";
 
 /// `CURRENT_ROLE`: the role the attachment asked for, or SET ROLE since.
 fn current_role() -> String {
-    SESSION_INFO.with(|s| s.borrow().role.clone()).unwrap_or_else(|| NO_ROLE.into())
+    let role = SESSION_INFO.with(|s| s.borrow().role.clone()).unwrap_or_else(|| NO_ROLE.into());
+    fire_crab_ods::names::bare_string(role)
 }
 
 /// `isc_dpb_sql_role_name` (60), as a name: upper-cased unless quoted.
@@ -46395,7 +46420,7 @@ fn rewrite_qual_refs(text: &str, qual: &str, prefix: &str) -> String {
         let is_word_start = i == 0
             || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$'
                 || b[i - 1] == b'.' || b[i - 1] == b'"');
-        if is_word_start && masked[i..].starts_with(qual) {
+        if is_word_start && masked.as_bytes()[i..].starts_with(qual.as_bytes()) {
             let after = i + qual.len();
             // `OLD` then optional blanks then `.` then an identifier
             let mut j = after;
@@ -49829,7 +49854,7 @@ impl HeaderDpbErr {
                     .int(1) // isc_arg_gds
                     .int(GDS_OBJ_IN_USE)
                     .int(2) // isc_arg_string - the object, which is the file
-                    .bytes(path.as_bytes());
+                    .text(path.as_bytes());
             }
             HeaderDpbErr::ReadOnly => {
                 w.int(1).int(GDS_READ_ONLY_DATABASE);
@@ -49838,7 +49863,7 @@ impl HeaderDpbErr {
                 w.int(1)
                     .int(GDS_BAD_SHUTDOWN_MODE)
                     .int(2) // isc_arg_string - the file; the template quotes it
-                    .bytes(path.as_bytes());
+                    .text(path.as_bytes());
             }
             HeaderDpbErr::ShutFail => {
                 w.int(1).int(GDS_SHUTFAIL);
@@ -58757,7 +58782,7 @@ fn index_sources(db: &Database, rel_name: &str, index_id: u8) -> Option<(Option<
     let (ex, co) = found?;
     let text = |v: Value| -> Option<String> {
         match v {
-            Value::Blob(r, n) => fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, r, n)
+            Value::Blob(r, n) => read_source_blob(db, r, n)
                 .map(|b| String::from_utf8_lossy(&b).into_owned()),
             _ => None,
         }
@@ -59131,9 +59156,9 @@ fn not_valid_err(db: &Database, table: &str, fid: usize) -> ExecErr {
     match name {
         Some(n) => ExecErr::Eval(EvalErr::NotValid {
             column: format!(
-                "\"PUBLIC\".\"{}\".\"{}\"",
-                table,
-                n.trim_end()
+                "\"PUBLIC\".{}.\"{}\"",
+                fire_crab_ods::names::bare(&format!("\"{table}\"")),
+                fire_crab_ods::names::bare(n.trim_end())
             ),
             value: "*** null ***".into(),
         }),
@@ -61013,7 +61038,7 @@ fn plan_lateral(
     // byte, and the per-row re-plan ([lateral_rows]) splices them beside
     // a decoded outer value: `T.S || 'é'` answered 'abcdefÃ©' where 2182
     // answers the two bytes it was sent. A non-ASCII body there refuses.
-    if CURRENT_ATT_CS.with(|a| a.get()) == 0 && !sub.is_ascii() {
+    if CURRENT_ATT_CS.with(|a| a.get()) == 0 && !fire_crab_ods::names::plain_ascii(&sub) {
         return None;
     }
     let null_sub = subst_lateral(&sub, &outer_alias, &columns, &outer_descs, None)?;
@@ -64672,8 +64697,7 @@ impl WinLift {
                 out.push_str(&text[start..i]);
                 continue;
             }
-            out.push(c as char);
-            i += 1;
+            i = push_char_at(&mut out, text, i);
         }
         out
     }
@@ -64820,6 +64844,11 @@ fn is_cte_name(masked_up: &str, name: &str) -> bool {
         }
     }
     false
+}
+
+/// ...and one with a quoted name, which the mask hides.
+fn quoted_cte(sql: &str, name: &str) -> bool {
+    parse_with(sql).is_some_and(|(ctes, ..)| ctes.iter().any(|(n, _)| n == name))
 }
 
 /// Does the FROM at byte `k` of the (upper-cased, literal-masked) text
@@ -65083,7 +65112,7 @@ fn with_lock_relation_refusal(db: &Database, name: &str) -> Option<EvalErr> {
 /// carries it, which is how the engine's findCTE walks the list; a
 /// second CTE of the same name is therefore never used.
 fn cte_used(ctes: &[(String, ViewDef)], main: &str) -> Vec<bool> {
-    let idx_of = |r: &str| ctes.iter().position(|(n, _)| n.eq_ignore_ascii_case(r));
+    let idx_of = |r: &str| ctes.iter().position(|(n, _)| n == r);
     let mut used = vec![false; ctes.len()];
     let mut stack: Vec<usize> = from_names(main).iter().filter_map(|r| idx_of(r)).collect();
     while let Some(i) = stack.pop() {
@@ -65229,7 +65258,7 @@ fn recursive_member_verdict(name: &str, member: &str) -> Option<EvalErr> {
     let (proj, table_s, _, group, having, _) = split_query(member)?;
     let quoted = || format!("\"{}\"", name);
     let is_self =
-        |tr: &TableRef<'_>| tr.schema.is_none() && tr.table.eq_ignore_ascii_case(name);
+        |tr: &TableRef<'_>| tr.schema.is_none() && tr.table == name;
     // the join walk, one comma item (one join tree) at a time: the tree
     // up to step k holds items 0..=k+1, and a node whose subtree holds
     // the reference must be an INNER join. The step's own keyword decides
@@ -65319,7 +65348,7 @@ fn recursive_member_verdict(name: &str, member: &str) -> Option<EvalErr> {
     // a self-reference somewhere other than a plain FROM item: every
     // FROM/JOIN mention minus the top-level ones is inside a subquery or
     // a derived table
-    let mentions = from_names(member).iter().filter(|r| r.eq_ignore_ascii_case(name)).count();
+    let mentions = from_names(member).iter().filter(|r| *r == name).count();
     if mentions > refs_total {
         return Some(EvalErr::CteWrongReference(quoted()));
     }
@@ -65340,7 +65369,7 @@ fn recursive_cte_verdict(name: &str, source: &str) -> Option<EvalErr> {
     if members.len() == 1 {
         return Some(EvalErr::CteNotAUnion(name.to_string()));
     }
-    let names_it = |m: &str| from_names(m).iter().any(|r| r.eq_ignore_ascii_case(name));
+    let names_it = |m: &str| from_names(m).iter().any(|r| r == name);
     let mut seen_rec = false;
     for (i, (m, linked_all)) in members.iter().enumerate() {
         if !names_it(m) {
@@ -69019,7 +69048,7 @@ fn first_unknown_relation(sql: &str, db: &Database) -> Option<(usize, usize, boo
             if !quoted && name == "LATERAL" {
                 continue;
             }
-            if is_cte_name(&masked, name) {
+            if is_cte_name(&masked, name) || (quoted && quoted_cte(sql, name)) {
                 continue;
             }
             // a known relation (table/view/GTT/system/MON$) or procedure
@@ -70159,8 +70188,7 @@ fn map_column_refs(text: &str, f: &dyn Fn(Option<&str>, &str) -> Option<String>)
             }
             continue;
         }
-        out.push(c as char);
-        i += 1;
+        i = push_char_at(&mut out, text, i);
     }
     out
 }
@@ -73144,7 +73172,7 @@ fn splice_ctes(sql: &str, ctes: &[(String, ViewDef)]) -> Option<String> {
         if tr.schema.is_some() {
             continue;
         }
-        let Some((_, def)) = ctes.iter().find(|(n, _)| n.eq_ignore_ascii_case(&tr.table)) else {
+        let Some((_, def)) = ctes.iter().find(|(n, _)| *n == tr.table) else {
             continue;
         };
         // An EXPLICIT column list RENAMES the body's columns, and a
@@ -73161,15 +73189,14 @@ fn splice_ctes(sql: &str, ctes: &[(String, ViewDef)]) -> Option<String> {
                         SelItem::Col(c, alias) => Some(
                             alias
                                 .clone()
-                                .unwrap_or_else(|| c.rsplit('.').next().unwrap_or(c).to_string())
-                                .to_ascii_uppercase(),
+                                .unwrap_or_else(|| c.rsplit('.').next().unwrap_or(c).to_string()),
                         ),
                         SelItem::Expr(_, n, _)
                         | SelItem::WinExpr(_, _, n, _)
-                        | SelItem::Gen(_, _, n) => Some(n.to_ascii_uppercase()),
-                        SelItem::Agg(_, _, alias) => alias.clone().map(|a| a.to_ascii_uppercase()),
+                        | SelItem::Gen(_, _, n) => Some(n.clone()),
+                        SelItem::Agg(_, _, alias) => alias.clone(),
                         SelItem::Win(_, _, _, _, alias, fname) => Some(
-                            alias.clone().unwrap_or_else(|| fname.clone()).to_ascii_uppercase(),
+                            alias.clone().unwrap_or_else(|| fname.clone()),
                         ),
                     })
                     .collect::<Option<Vec<_>>>(),
@@ -73182,7 +73209,7 @@ fn splice_ctes(sql: &str, ctes: &[(String, ViewDef)]) -> Option<String> {
         // list is explicit exactly when it DIFFERS from what the body
         // itself names, which is the only signal available here.
         let rename = if !def.cols.is_empty() && def.cols != body_cols {
-            format!(" ({})", def.cols.join(", "))
+            format!(" ({})", def.cols.iter().map(|c| render_canon_ref(c)).collect::<Vec<_>>().join(", "))
         } else {
             String::new()
         };
@@ -74761,7 +74788,8 @@ fn from_names(sql: &str) -> Vec<String> {
         if sb.get(after) == Some(&b'.') {
             return None;
         }
-        Some(up[start..end].to_string())
+        // (a quoted name as it is spelled)
+        Some(if sb[i] == b'"' { sql[start..end].replace("\"\"", "\"") } else { up[start..end].to_string() })
     };
     let mut out: Vec<String> = Vec::new();
     for kw in ["FROM", "JOIN"] {
@@ -74878,30 +74906,41 @@ fn parse_with(sql: &str) -> Option<(Vec<(String, ViewDef)>, String, bool)> {
         skip_ws(b, &mut i);
         // the name
         let start = i;
-        while i < b.len() && is_name(b[i]) {
-            i += 1;
-        }
-        if i == start {
-            return None;
-        }
-        let mut name: String = t[start..i].to_string();
-        // `WITH RECURSIVE` marks the whole list; the name follows it -
-        // right after WITH only (after a comma the parser's -104 at the
-        // word: [token_unknown_verdict])
-        if name.eq_ignore_ascii_case("RECURSIVE") && !ctes.is_empty() {
-            return None;
-        }
-        if name.eq_ignore_ascii_case("RECURSIVE") {
-            recursive = true;
-            skip_ws(b, &mut i);
-            let start = i;
+        let mut name: String = if b.get(i) == Some(&b'"') {
+            let (name, end) = scan_canon_ref(t, i, 1, false)?;
+            i = end;
+            name
+        } else {
             while i < b.len() && is_name(b[i]) {
                 i += 1;
             }
             if i == start {
                 return None;
             }
-            name = t[start..i].to_string();
+            t[start..i].to_ascii_uppercase()
+        };
+        let quoted = b[start] == b'"';
+        // `WITH RECURSIVE` marks the whole list; the name follows it -
+        // right after WITH only (after a comma the parser's -104 at the
+        // word: [token_unknown_verdict])
+        if !quoted && name == "RECURSIVE" && !ctes.is_empty() {
+            return None;
+        }
+        if !quoted && name == "RECURSIVE" {
+            recursive = true;
+            skip_ws(b, &mut i);
+            let start = i;
+            if b.get(i) == Some(&b'"') {
+                (name, i) = scan_canon_ref(t, i, 1, false)?;
+            } else {
+                while i < b.len() && is_name(b[i]) {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                name = t[start..i].to_ascii_uppercase();
+            }
             skip_ws(b, &mut i);
         }
         skip_ws(b, &mut i);
@@ -74911,11 +74950,7 @@ fn parse_with(sql: &str) -> Option<(Vec<(String, ViewDef)>, String, bool)> {
             let close = matching_paren(b, i)?;
             let inner: String = t[i + 1..close].to_string();
             for c in inner.split(',') {
-                let c = c.trim().trim_matches('"');
-                if !ident_ok(c) {
-                    return None;
-                }
-                cols.push(c.to_ascii_uppercase());
+                cols.push(canon_ident(c)?);
             }
             i = close + 1;
             skip_ws(b, &mut i);
@@ -74951,18 +74986,15 @@ fn parse_with(sql: &str) -> Option<(Vec<(String, ViewDef)>, String, bool)> {
                                     .clone()
                                     .unwrap_or_else(|| {
                                         c.rsplit('.').next().unwrap_or(c).to_string()
-                                    })
-                                    .to_ascii_uppercase(),
+                                    }),
                             ),
                             SelItem::Expr(_, n, _)
                             | SelItem::WinExpr(_, _, n, _)
-                            | SelItem::Gen(_, _, n) => Some(n.to_ascii_uppercase()),
-                            SelItem::Agg(_, _, alias) => {
-                                alias.clone().map(|a| a.to_ascii_uppercase())
+                            | SelItem::Gen(_, _, n) => Some(n.clone()),
+                            SelItem::Agg(_, _, alias) => alias.clone(),
+                            SelItem::Win(_, _, _, _, alias, fname) => {
+                                Some(alias.clone().unwrap_or_else(|| fname.clone()))
                             }
-                            SelItem::Win(_, _, _, _, alias, fname) => Some(
-                                alias.clone().unwrap_or_else(|| fname.clone()).to_ascii_uppercase(),
-                            ),
                         })
                         .collect::<Option<Vec<_>>>(),
                     Proj::Star => None,
@@ -74971,7 +75003,7 @@ fn parse_with(sql: &str) -> Option<(Vec<(String, ViewDef)>, String, bool)> {
         } else {
             cols
         };
-        ctes.push((name.to_ascii_uppercase(), ViewDef { source: source.trim().to_string(), cols }));
+        ctes.push((name, ViewDef { source: source.trim().to_string(), cols }));
         skip_ws(b, &mut i);
         if b.get(i) == Some(&b',') {
             i += 1;
@@ -75048,7 +75080,7 @@ fn view_of_uncached(db: &Database, name: &str) -> Option<ViewDef> {
         }
         resolved = true;
         if let Some(Value::Blob(r, n)) = v.get(src_f) {
-            if let Some(b) = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n) {
+            if let Some(b) = read_source_blob(db, *r, *n) {
                 // an engine-built VIEW source may carry comments the
                 // re-planner does not know (review-caught)
                 source = Some(strip_sql_comments(&String::from_utf8_lossy(&b)));
@@ -78083,7 +78115,7 @@ fn limit_lint_scan_db(sql: &str, db: &Option<Database>) -> LimitLint {
             let masked = mask_literals(&sql.to_ascii_uppercase());
             limit_lint_scan(sql, &|name, quoted| {
                 let n = if quoted { name.to_string() } else { name.to_ascii_uppercase() };
-                is_cte_name(&masked, &n) || relation_schema(d, &n).is_some() || procedure_defined(d, &n)
+                is_cte_name(&masked, &n) || (quoted && quoted_cte(sql, &n)) || relation_schema(d, &n).is_some() || procedure_defined(d, &n)
             })
         }
         None => limit_lint_scan(sql, &|_, _| true),
@@ -78341,7 +78373,10 @@ fn limit_lint_scan(sql: &str, known: &dyn Fn(&str, bool) -> bool) -> LimitLint {
                 '\r' => (line, col) = (line + 1, 1),
                 '\n' if after_cr => {}
                 '\n' => (line, col) = (line + 1, 1),
-                c if c.is_ascii() || !att.multibyte => col += 1,
+                c if fire_crab_ods::names::plain_ascii(c.encode_utf8(&mut [0; 4])) => {
+                    col += fire_crab_ods::names::written_width(c) as i64
+                }
+                _ if !att.multibyte => col += 1,
                 c if att.id == 3 || att.id == 4 => col += c.len_utf8() as i64,
                 _ => unknown_width = true,
             }
@@ -82576,7 +82611,7 @@ fn honour_plan_clause(sql: &str, db: &Option<Database>) -> Option<Result<String,
         }
         if ["WHERE", "GROUP", "HAVING", "WINDOW"].contains(&&up[n..e]) {
             let line = sql[..n].matches('\n').count() as i64 + 1;
-            let col = sql[..n].rsplit('\n').next().map(|l| l.chars().count()).unwrap_or(0) as i64 + 1;
+            let col = sql[..n].rsplit('\n').next().map_or(0, |l| fire_crab_ods::names::bare(l).chars().count()) as i64 + 1;
             return Some(Err(EvalErr::TokenUnknown { line, col, token: sql[n..e].to_string() }));
         }
     }
@@ -82589,7 +82624,7 @@ fn honour_plan_clause(sql: &str, db: &Option<Database>) -> Option<Result<String,
         // after ORDER BY it is the grammar's Token unknown, at the word
         // as written (measured: `.. ORDER BY ID PLAN (..)`)
         let line = sql[..p].matches('\n').count() as i64 + 1;
-        let col = sql[..p].rsplit('\n').next().map(|l| l.chars().count()).unwrap_or(0) as i64 + 1;
+        let col = sql[..p].rsplit('\n').next().map_or(0, |l| fire_crab_ods::names::bare(l).chars().count()) as i64 + 1;
         return Some(Err(EvalErr::TokenUnknown { line, col, token: sql[p..p + 4].to_string() }));
     }
     // the plan's leaves: (stream, INDEX names, ORDER index)
@@ -84442,7 +84477,7 @@ fn plan_query_inner_at_body(
         let synth = format!("CREATE PROCEDURE FC$BLOCK {}AS {}", ins_clause, source);
         let synth = db.as_ref().and_then(|d| expand_listless_inserts(&synth, d)).unwrap_or(synth);
         fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
-        fire_crab_dsql::set_source_text(Some(sql.trim().trim_end_matches(';').trim().to_string()));
+        set_source_text(Some(sql.trim().trim_end_matches(';').trim().to_string()));
         let plain_funcs = plain_function_arities(db);
         let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &plain_funcs);
         let blr = c.as_ref().map(|c| block_body(db, &synth, &plain_funcs, c));
@@ -87792,12 +87827,10 @@ fn parse_derived_table(from_s: &str) -> Option<(&str, String, Vec<String>)> {
         }
         for c in split_top_level_commas(&rest[open + 1..cl]) {
             let c = c.trim();
-            let quoted = c.starts_with('"') && c.ends_with('"') && c.len() > 1;
-            let c = c.trim_matches('"');
-            if !(if quoted { ident_ok(c) } else { bare_ident_ok(c) }) {
+            if !c.starts_with('"') && !bare_ident_ok(c) {
                 return None;
             }
-            cols.push(if quoted { c.to_string() } else { c.to_ascii_uppercase() });
+            cols.push(canon_ident(c)?);
         }
         if cols.is_empty() {
             return None;
@@ -92411,7 +92444,30 @@ fn for_each_catalog_record<F: FnMut(&[Value])>(
         }
     }
     let _reset = Reset(CATALOG_WALK.with(|c| c.replace(true)));
-    for_each_record(db, rel, formats, decode_len, f)
+    let newest = formats.iter().max_by_key(|(n, _)| *n).map_or(&[][..], |(_, d)| d.as_slice());
+    let mut f = f;
+    for_each_record(db, rel, formats, decode_len, |row| {
+        if fire_crab_ods::names::row_reads_like_sql(row, newest) {
+            f(&fire_crab_ods::names::guard_row(row.to_vec(), newest));
+        } else {
+            f(row);
+        }
+    })
+}
+
+/// The client's own text for a routine's source map, its names as the
+/// compiled text has them.
+fn set_source_text(text: Option<String>) {
+    fire_crab_dsql::set_source_text(text.map(|t| fire_crab_ods::names::guard_sql(&t).unwrap_or(t)));
+}
+
+/// A stored SQL source, its quoted names in the form they travel in.
+fn read_source_blob(db: &Database, rel: u16, num: u64) -> Option<Vec<u8>> {
+    let bytes = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, rel, num)?;
+    Some(match std::str::from_utf8(&bytes).ok().and_then(fire_crab_ods::names::guard_sql) {
+        Some(t) => t.into_bytes(),
+        None => bytes,
+    })
 }
 
 /// A small catalog relation's rows, read once for the pages they stand on:
@@ -98483,12 +98539,14 @@ fn answer_prepare(
         s.as_bytes().to_vec()
     }
     fn str_item_cs(d: &mut Vec<u8>, code: u8, s: &str, att: AttCs) {
+        let s = &*fire_crab_ods::names::bare(s);
         let b = name_bytes(s, att);
         d.push(code);
         d.extend_from_slice(&(b.len() as u16).to_le_bytes());
         d.extend_from_slice(&b);
     }
     fn str_item(d: &mut Vec<u8>, code: u8, s: &str) {
+        let s = fire_crab_ods::names::bare(s);
         d.push(code);
         d.extend_from_slice(&(s.len() as u16).to_le_bytes());
         d.extend_from_slice(s.as_bytes());
@@ -99566,7 +99624,7 @@ fn write_err_args(w: &mut W, args: &[ErrArg]) {
                 w.int(ISC_ARG_NUMBER).int(*n as i32);
             }
             ErrArg::Str(t) => {
-                w.int(2).bytes(t.as_bytes()); // isc_arg_string
+                w.int(2).text(t.as_bytes()); // isc_arg_string
             }
             ErrArg::Gds(c) => {
                 w.int(1).int(*c); // isc_arg_gds
@@ -99633,7 +99691,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 match it {
                     StatusItem::Gds(c) => w.int(1).int(*c),
                     StatusItem::Num(n) => w.int(ISC_ARG_NUMBER).int(*n),
-                    StatusItem::Str(t) => w.int(2).bytes(t.as_bytes()),
+                    StatusItem::Str(t) => w.int(2).text(t.as_bytes()),
                 };
             }
         }
@@ -99772,7 +99830,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 // isc_arg_string travels as an XDR counted string, and
                 // the engine escapes the unprintable bytes on the way in
                 .int(2)
-                .bytes(conversion_error_arg(text).as_bytes());
+                .text(conversion_error_arg(text).as_bytes());
         }
         EvalErr::DecfloatConvError(text) => {
             w.int(1) // isc_arg_gds
@@ -99780,13 +99838,13 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_CONVERT_ERROR)
                 .int(2)
-                .bytes(conversion_error_arg(text).as_bytes());
+                .text(conversion_error_arg(text).as_bytes());
         }
         EvalErr::ConversionErrorBytes(raw) => {
             w.int(1) // isc_arg_gds
                 .int(GDS_CONVERT_ERROR)
                 .int(2)
-                .bytes(conversion_error_arg_bytes(raw).as_bytes());
+                .text(conversion_error_arg_bytes(raw).as_bytes());
         }
         EvalErr::ConversionError(None) | EvalErr::Unsupported => {
             w.int(1) // isc_arg_gds
@@ -99823,7 +99881,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds - "Argument for @1 must be ..."
                 .int(*code)
                 .int(2) // isc_arg_string - @1 = the function name
-                .bytes(func.as_bytes());
+                .text(func.as_bytes());
         }
         // the percentile fraction range error is posted by the engine as a
         // DSQL error (ERRD_post), so the primary is "Dynamic SQL Error", not
@@ -99832,7 +99890,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1) // isc_arg_gds - "Invalid HASH algorithm @1"
                 .int(GDS_SYSF_INVALID_HASH_ALGORITHM)
                 .int(2) // isc_arg_string - @1 = the algorithm as written
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         EvalErr::DsqlDomain { func, code } => {
             w.int(1) // isc_arg_gds - Dynamic SQL Error
@@ -99840,7 +99898,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds - "Argument for @1 must be ..."
                 .int(*code)
                 .int(2) // isc_arg_string - @1 = the function name
-                .bytes(func.as_bytes());
+                .text(func.as_bytes());
         }
         EvalErr::MathOverflow { func } => {
             w.int(1) // isc_arg_gds - arithmetic exception, ...
@@ -99848,7 +99906,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds - "Floating point overflow in ... @1"
                 .int(GDS_SYSF_FP_OVERFLOW)
                 .int(2) // isc_arg_string - @1 = the function name
-                .bytes(func.as_bytes());
+                .text(func.as_bytes());
         }
         EvalErr::ReadOnlyDatabase { dsql } => {
             if *dsql {
@@ -99865,7 +99923,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 w.int(1) // isc_arg_gds
                     .int(GDS_STACK_TRACE)
                     .int(2) // isc_arg_string
-                    .bytes(line.as_bytes());
+                    .text(line.as_bytes());
             }
         }
         EvalErr::UserException { number, name, message } => {
@@ -99876,11 +99934,11 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_RANDOM)
                 .int(2) // isc_arg_string
-                .bytes(name.as_bytes())
+                .text(name.as_bytes())
                 .int(1) // isc_arg_gds
                 .int(GDS_RANDOM)
                 .int(2) // isc_arg_string
-                .bytes(message.as_bytes());
+                .text(message.as_bytes());
         }
         EvalErr::InvalidLength(n) => {
             w.int(1) // isc_arg_gds
@@ -99894,7 +99952,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // CREATE TABLE @1 failed
                 .int(336397286)
                 .int(2)
-                .bytes(qname.as_bytes())
+                .text(qname.as_bytes())
                 .int(1) // Dynamic SQL Error
                 .int(GDS_DSQL_ERROR)
                 .int(1) // SQL error code = -204
@@ -99926,7 +99984,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1)
                 .int(335544382)
                 .int(2)
-                .bytes(disp.as_bytes());
+                .text(disp.as_bytes());
         }
         EvalErr::FnArity { name, missing } => {
             // isc_fun_param_mismatch '"PUBLIC"."F"', then isc_wronumarg
@@ -99941,13 +99999,13 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                     _ => parts.iter().map(|p| format!("\"{}\"", p)).collect::<Vec<_>>().join("."),
                 }
             };
-            w.int(1).int(335545101).int(2).bytes(disp.as_bytes());
+            w.int(1).int(335545101).int(2).text(disp.as_bytes());
             match missing {
                 None => {
                     w.int(1).int(335544380);
                 }
                 Some(a) => {
-                    w.int(1).int(335545291).int(2).bytes(a.as_bytes());
+                    w.int(1).int(335545291).int(2).text(a.as_bytes());
                 }
             }
         }
@@ -99955,17 +100013,17 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1) // isc_arg_gds
                 .int(335544844)
                 .int(2)
-                .bytes(ns.as_bytes())
+                .text(ns.as_bytes())
                 .int(2)
-                .bytes(func.as_bytes());
+                .text(func.as_bytes());
         }
         EvalErr::CtxVarNotFound(var, ns) => {
             w.int(1) // isc_arg_gds - isc_ctx_var_not_found, SQLSTATE HY000
                 .int(335544843)
                 .int(2)
-                .bytes(var.as_bytes())
+                .text(var.as_bytes())
                 .int(2)
-                .bytes(ns.as_bytes());
+                .text(ns.as_bytes());
         }
         EvalErr::NoFilter(from, to) => {
             w.int(1) // isc_arg_gds - filter not found to convert type @1 to type @2
@@ -100000,7 +100058,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds - isc_random, prints its string arg
                 .int(GDS_RANDOM)
                 .int(2) // isc_arg_string
-                .bytes(msg.as_bytes());
+                .text(msg.as_bytes());
         }
         EvalErr::ProcOutParamMismatch(name) => {
             w.int(1) // isc_arg_gds
@@ -100008,7 +100066,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_PRC_OUT_PARAM_MISMATCH)
                 .int(2) // isc_arg_string
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         EvalErr::DsqlCountMismatch => {
             w.int(1) // isc_arg_gds
@@ -100026,7 +100084,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_PRIMARY_KEY_REQUIRED)
                 .int(2) // isc_arg_string
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
         }
         EvalErr::StringTruncation { expected, actual } => {
             w.int(1) // isc_arg_gds
@@ -100066,46 +100124,46 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1) // isc_arg_gds
                 .int(GDS_UNIQUE_KEY_VIOLATION)
                 .int(2) // isc_arg_string
-                .bytes(constraint.as_bytes())
+                .text(constraint.as_bytes())
                 .int(2) // isc_arg_string
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
             if let Some(k) = key {
-                w.int(1).int(GDS_IDX_KEY_VALUE).int(2).bytes(k.as_bytes());
+                w.int(1).int(GDS_IDX_KEY_VALUE).int(2).text(k.as_bytes());
             }
         }
         EvalErr::NoDup { index, key } => {
             w.int(1) // isc_arg_gds
                 .int(GDS_NO_DUP)
                 .int(2) // isc_arg_string
-                .bytes(index.as_bytes());
+                .text(index.as_bytes());
             if let Some(k) = key {
-                w.int(1).int(GDS_IDX_KEY_VALUE).int(2).bytes(k.as_bytes());
+                w.int(1).int(GDS_IDX_KEY_VALUE).int(2).text(k.as_bytes());
             }
         }
         EvalErr::ForeignKeyViolation { constraint, table, missing_target, key } => {
             w.int(1) // isc_arg_gds
                 .int(GDS_FOREIGN_KEY)
                 .int(2) // isc_arg_string
-                .bytes(constraint.as_bytes())
+                .text(constraint.as_bytes())
                 .int(2) // isc_arg_string
-                .bytes(table.as_bytes())
+                .text(table.as_bytes())
                 .int(1) // isc_arg_gds - the direction item
                 .int(if *missing_target { GDS_FK_TARGET_MISSING } else { GDS_FK_REFS_PRESENT });
             if let Some(k) = key {
-                w.int(1).int(GDS_IDX_KEY_VALUE).int(2).bytes(k.as_bytes());
+                w.int(1).int(GDS_IDX_KEY_VALUE).int(2).text(k.as_bytes());
             }
         }
         EvalErr::InvalidTzOffset(text) => {
             w.int(1) // isc_arg_gds
                 .int(335545213) // isc_invalid_timezone_offset (jrd 893)
                 .int(2) // isc_arg_string
-                .bytes(text.as_bytes());
+                .text(text.as_bytes());
         }
         EvalErr::InvalidTzRegion(text) => {
             w.int(1) // isc_arg_gds
                 .int(335545214) // isc_invalid_timezone_region (jrd 894)
                 .int(2) // isc_arg_string
-                .bytes(text.as_bytes());
+                .text(text.as_bytes());
         }
         EvalErr::DatetimeRange => {
             w.int(1) // isc_arg_gds
@@ -100121,7 +100179,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1) // isc_arg_gds - "function @1 could not be matched"
                 .int(GDS_FUNMISMAT)
                 .int(2) // isc_arg_string - @1 = the function name
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         EvalErr::NotComparable(name) => {
             w.int(1) // isc_arg_gds - SQL error code = -104
@@ -100154,7 +100212,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(ISC_ARG_NUMBER)
                 .int(*argno)
                 .int(2) // isc_arg_string - @2 = the function name
-                .bytes(func.as_bytes());
+                .text(func.as_bytes());
         }
         EvalErr::ImplementationLimit => {
             w.int(1) // isc_arg_gds - arithmetic exception, ...
@@ -100166,26 +100224,26 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1).int(335544834);
         }
         EvalErr::CursorNotPositioned(name) => {
-            w.int(1).int(335545092).int(2).bytes(name.as_bytes());
+            w.int(1).int(335545092).int(2).text(name.as_bytes());
         }
         EvalErr::InvalidFetchOption(word) => {
-            w.int(1).int(335544993).int(2).bytes(word.as_bytes());
+            w.int(1).int(335544993).int(2).text(word.as_bytes());
         }
         EvalErr::NotValidVar { var, value } => {
             w.int(1) // isc_arg_gds - isc_not_valid_for_var
                 .int(335544879)
                 .int(2) // isc_arg_string
-                .bytes(var.as_bytes())
+                .text(var.as_bytes())
                 .int(2) // isc_arg_string
-                .bytes(value.as_bytes());
+                .text(value.as_bytes());
         }
         EvalErr::NotValid { column, value } => {
             w.int(1) // isc_arg_gds
                 .int(GDS_NOT_VALID)
                 .int(2) // isc_arg_string
-                .bytes(column.as_bytes())
+                .text(column.as_bytes())
                 .int(2) // isc_arg_string - `*** null ***`, unquoted
-                .bytes(value.as_bytes());
+                .text(value.as_bytes());
         }
         EvalErr::OverridingMissing(table) => {
             // no GDS_DSQL_ERROR wrapper (unlike PrimaryKeyRequired):
@@ -100195,7 +100253,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1) // isc_arg_gds
                 .int(GDS_OVERRIDING_MISSING)
                 .int(2) // isc_arg_string
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
         }
         // the sibling vectors, identical in shape - one gds code, one
         // pre-quoted schema-qualified table argument, no wrapper. Which
@@ -100206,13 +100264,13 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1) // isc_arg_gds
                 .int(GDS_OVERRIDING_WITHOUT_IDENTITY)
                 .int(2) // isc_arg_string
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
         }
         EvalErr::OverridingSystemInvalid(table) => {
             w.int(1) // isc_arg_gds
                 .int(GDS_OVERRIDING_SYSTEM_INVALID)
                 .int(2) // isc_arg_string
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
         }
         // the two view refusals: one gds code, one string, no wrapper
         // a WITH LOCK target refusal: the -104 wrapper every DSQL refusal
@@ -100229,7 +100287,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(*code);
             if let Some(kw) = what {
                 w.int(2) // isc_arg_string - @1
-                    .bytes(kw.as_bytes());
+                    .text(kw.as_bytes());
             }
         }
         // ALONE, with no wrapper: the engine's isql prints one line for
@@ -100258,7 +100316,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(ISC_ARG_NUMBER) // @1 - the column's 1-based position
                 .int(*pos)
                 .int(2) // isc_arg_string - @2 - the derived table's alias
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
         }
         // THREE LINES, not four: the engine prints "Dynamic SQL Error",
         // "SQL error code = -104" and then the diagnosis, with NO
@@ -100274,7 +100332,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds - the diagnosis
                 .int(GDS_DSQL_CTE_CYCLE)
                 .int(2) // isc_arg_string - @1, quotes already applied
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         // the three window-frame vectors are BARE: the gds code and its
         // arguments, no "Dynamic SQL Error" primary (measured: isql prints
@@ -100283,9 +100341,9 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1)
                 .int(GDS_DSQL_WINDOW_INCOMPAT_FRAMES)
                 .int(2) // isc_arg_string - @1, what bound 1 specifies
-                .bytes(b1.as_bytes())
+                .text(b1.as_bytes())
                 .int(2) // isc_arg_string - @2, what bound 2 may not
-                .bytes(b2.as_bytes());
+                .text(b2.as_bytes());
         }
         EvalErr::WindowFrameValueType => {
             w.int(1).int(GDS_DSQL_WINDOW_FRAME_VALUE_INV_TYPE);
@@ -100305,7 +100363,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1)
                 .int(GDS_DSQL_WINDOW_DUPLICATE)
                 .int(2)
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         EvalErr::CteNotAUnion(name) => {
             w.int(1)
@@ -100317,7 +100375,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1)
                 .int(GDS_DSQL_CTE_NOT_A_UNION)
                 .int(2) // isc_arg_string - @1 BARE: the template parenthesises it
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         // three lines, as the CTE vectors: "Dynamic SQL Error", "SQL
         // error code = -104", "Invalid usage of boolean expression"
@@ -100342,7 +100400,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1)
                 .int(GDS_DSQL_CTE_MISS_NONRECURSIVE)
                 .int(2) // isc_arg_string - @1 bare: the template quotes it
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         // the derived-table column family: the four lines of the unnamed
         // vector above, then the diagnosis's own arguments
@@ -100358,9 +100416,9 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds - the diagnosis
                 .int(GDS_DSQL_DERIVED_FIELD_DUP_NAME)
                 .int(2) // isc_arg_string - @1 the column's name
-                .bytes(name.as_bytes())
+                .text(name.as_bytes())
                 .int(2) // isc_arg_string - @2 the derived table's alias
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
         }
         // three lines: "Dynamic SQL Error", "SQL error code = -104", the
         // code (measured: `R = COUNT(*)` in a block is "Invalid command",
@@ -100403,7 +100461,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                     GDS_DSQL_DERIVED_TABLE_LESS_COLUMNS
                 })
                 .int(2) // isc_arg_string - @1 the derived table's alias
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
         }
         // three lines: "Dynamic SQL Error", "SQL error code = -204", the
         // conflict (captured raw: no "Invalid command", no position)
@@ -100417,7 +100475,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds - the conflict
                 .int(GDS_ALIAS_CONFLICT_ERR)
                 .int(2) // isc_arg_string - @1, PRE-QUOTED
-                .bytes(alias.as_bytes());
+                .text(alias.as_bytes());
         }
         // the error's own items first, then the warnings - the shape
         // captured raw off 2182: ONE "SQL warning code = -104" header,
@@ -100441,7 +100499,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds - isc_random
                 .int(GDS_RANDOM)
                 .int(2) // isc_arg_string - the reference, PRE-QUOTED
-                .bytes(name.as_bytes())
+                .text(name.as_bytes())
                 .int(1) // isc_arg_gds - At line @1, column @2
                 .int(GDS_DSQL_LINE_COL_ERROR)
                 .int(ISC_ARG_NUMBER)
@@ -100455,7 +100513,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1) // isc_arg_gds
                 .int(*code)
                 .int(2) // isc_arg_string - "SCHEMA"."NAME"
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         // the recursive-member family: three lines, as the CTE vectors
         // above, plus the diagnosis's own arguments where it has any
@@ -100489,19 +100547,19 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 EvalErr::CteWrongReference(name) => {
                     w.int(GDS_DSQL_CTE_WRONG_REFERENCE)
                         .int(2) // isc_arg_string - @1 PRE-QUOTED (the template parenthesises)
-                        .bytes(name.as_bytes());
+                        .text(name.as_bytes());
                 }
                 EvalErr::CteWrongClause { name, clause } => {
                     w.int(GDS_DSQL_CTE_WRONG_CLAUSE)
                         .int(2) // isc_arg_string - @1 bare: the template quotes it
-                        .bytes(name.as_bytes())
+                        .text(name.as_bytes())
                         .int(2) // isc_arg_string - @2 the clause keyword
-                        .bytes(clause.as_bytes());
+                        .text(clause.as_bytes());
                 }
                 EvalErr::CteUnionAll(name) => {
                     w.int(GDS_DSQL_CTE_UNION_ALL)
                         .int(2) // isc_arg_string - @1 bare: the template parenthesises
-                        .bytes(name.as_bytes());
+                        .text(name.as_bytes());
                 }
                 EvalErr::CteNestedWith => {
                     w.int(GDS_DSQL_CTE_NESTED_WITH);
@@ -100509,17 +100567,17 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 EvalErr::AggColumnSelectList => {
                     w.int(GDS_DSQL_AGG_COLUMN_ERR)
                         .int(2) // isc_arg_string - @1
-                        .bytes(b"select list");
+                        .text(b"select list");
                 }
                 EvalErr::UsingColTwice(name) => {
                     w.int(GDS_DSQL_COL_MORE_THAN_ONCE_USING)
                         .int(2) // isc_arg_string - @1 bare
-                        .bytes(name.as_bytes());
+                        .text(name.as_bytes());
                 }
                 EvalErr::CteNonRecursAfterRecurs(name) => {
                     w.int(GDS_DSQL_CTE_NONRECURS_AFTER_RECURS)
                         .int(2) // isc_arg_string - @1 bare: the template quotes it
-                        .bytes(name.as_bytes());
+                        .text(name.as_bytes());
                 }
                 _ => unreachable!("narrowed by the arm above"),
             }
@@ -100528,21 +100586,21 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1) // isc_arg_gds
                 .int(GDS_READ_ONLY_VIEW)
                 .int(2) // isc_arg_string
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         EvalErr::ReadOnlyField(name) => {
             w.int(1) // isc_arg_gds
                 .int(GDS_READ_ONLY_FIELD)
                 .int(2) // isc_arg_string
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         EvalErr::IndexEval { index, table, inner } => {
             w.int(1) // isc_arg_gds
                 .int(GDS_EXPRESSION_EVAL_INDEX)
                 .int(2) // isc_arg_string - the index
-                .bytes(index.as_bytes())
+                .text(index.as_bytes())
                 .int(2) // isc_arg_string - its table
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
             eval_status_items(w, inner);
         }
         EvalErr::DdlFailed { verb, object, inner } => {
@@ -100551,7 +100609,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1)
                 .int(*verb)
                 .int(2) // isc_arg_string - the object, quoted and qualified
-                .bytes(object.as_bytes());
+                .text(object.as_bytes());
             eval_status_items(w, inner);
         }
         EvalErr::InTrigger { .. } => {
@@ -100606,20 +100664,20 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 }))
                 .collect::<Vec<_>>()
                 .join("\n");
-            w.int(1).int(GDS_STACK_TRACE).int(2).bytes(text.as_bytes());
+            w.int(1).int(GDS_STACK_TRACE).int(2).text(text.as_bytes());
         }
         EvalErr::CheckViolation { constraint, table, trigger } => {
             w.int(1) // isc_arg_gds
                 .int(GDS_CHECK_CONSTRAINT)
                 .int(2) // isc_arg_string
-                .bytes(constraint.as_bytes())
+                .text(constraint.as_bytes())
                 .int(2) // isc_arg_string
-                .bytes(table.as_bytes());
+                .text(table.as_bytes());
             if let Some(t) = trigger {
                 w.int(1)
                     .int(GDS_STACK_TRACE)
                     .int(2)
-                    .bytes(format!("At trigger {}", t).as_bytes());
+                    .text(format!("At trigger {}", t).as_bytes());
             }
         }
         EvalErr::NotSelectable { procedure, offset } => {
@@ -100632,7 +100690,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_ILLEGAL_PRC_TYPE)
                 .int(2) // isc_arg_string - PRE-QUOTED "SCHEMA"."NAME"
-                .bytes(procedure.as_bytes());
+                .text(procedure.as_bytes());
         }
         EvalErr::TokenUnknown { line, col, token } => {
             w.int(1) // isc_arg_gds
@@ -100650,7 +100708,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_RANDOM)
                 .int(2) // isc_arg_string
-                .bytes(token.as_bytes());
+                .text(token.as_bytes());
         }
         EvalErr::BadLimitParam => {
             w.int(1).int(GDS_BAD_LIMIT_PARAM); // isc_arg_gds
@@ -100678,7 +100736,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_DSQL_PROCEDURE_USE_ERR)
                 .int(2) // isc_arg_string
-                .bytes(procedure.as_bytes())
+                .text(procedure.as_bytes())
                 .int(1) // isc_arg_gds
                 .int(GDS_DSQL_LINE_COL_ERROR)
                 .int(ISC_ARG_NUMBER)
@@ -100704,7 +100762,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_CHARSET_NOT_FOUND)
                 .int(2) // isc_arg_string - PRE-QUOTED "SCHEMA"."NAME"
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         EvalErr::AmbiguousField { first, second, name } => {
             w.int(1) // isc_arg_gds
@@ -100716,13 +100774,13 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_DSQL_AMBIGUOUS_FIELD)
                 .int(2) // isc_arg_string
-                .bytes(first.as_bytes())
+                .text(first.as_bytes())
                 .int(2) // isc_arg_string
-                .bytes(second.as_bytes())
+                .text(second.as_bytes())
                 .int(1) // isc_arg_gds
                 .int(GDS_RANDOM)
                 .int(2) // isc_arg_string
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         EvalErr::ExtractInputMismatch => {
             w.int(1) // isc_arg_gds
@@ -100756,9 +100814,9 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_COLLATION_NOT_FOUND)
                 .int(2) // isc_arg_string - PRE-QUOTED "SCHEMA"."NAME"
-                .bytes(coll.as_bytes())
+                .text(coll.as_bytes())
                 .int(2) // isc_arg_string
-                .bytes(charset.as_bytes());
+                .text(charset.as_bytes());
         }
         EvalErr::TableUnknown { name, line, col } => {
             w.int(1) // isc_arg_gds
@@ -100772,7 +100830,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_RANDOM)
                 .int(2) // isc_arg_string - PRE-QUOTED "SCHEMA"."NAME"
-                .bytes(name.as_bytes())
+                .text(name.as_bytes())
                 .int(1) // isc_arg_gds
                 .int(GDS_DSQL_LINE_COL_ERROR)
                 .int(ISC_ARG_NUMBER)
@@ -100792,7 +100850,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_RANDOM)
                 .int(2) // isc_arg_string - PRE-QUOTED as written
-                .bytes(name.as_bytes());
+                .text(name.as_bytes());
         }
         EvalErr::ProcUnknown { name, line, col } => {
             w.int(1) // isc_arg_gds
@@ -100806,7 +100864,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_RANDOM)
                 .int(2) // isc_arg_string - PRE-QUOTED "SCHEMA"."NAME"
-                .bytes(name.as_bytes())
+                .text(name.as_bytes())
                 .int(1) // isc_arg_gds
                 .int(GDS_DSQL_LINE_COL_ERROR)
                 .int(ISC_ARG_NUMBER)
@@ -100818,17 +100876,17 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
             w.int(1)
                 .int(GDS_PRCMISMAT)
                 .int(2)
-                .bytes(procedure.as_bytes())
+                .text(procedure.as_bytes())
                 .int(1) // isc_param_no_default_not_specified
                 .int(335545291)
                 .int(2)
-                .bytes(param.as_bytes());
+                .text(param.as_bytes());
         }
         EvalErr::ProcWrongArgCount(procedure) => {
             w.int(1)
                 .int(GDS_PRCMISMAT)
                 .int(2)
-                .bytes(procedure.as_bytes())
+                .text(procedure.as_bytes())
                 .int(1) // isc_wronumarg
                 .int(335544380);
         }
@@ -100838,7 +100896,7 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
                 .int(1) // isc_arg_gds
                 .int(GDS_PRCMISMAT)
                 .int(2) // isc_arg_string
-                .bytes(procedure.as_bytes());
+                .text(procedure.as_bytes());
         }
     }
 }
@@ -106411,6 +106469,8 @@ fn stmt_name_too_long(sql: &str) -> Option<(i64, i64)> {
                 '\r' => (line, col) = (line + 1, 1),
                 '\n' if i > 0 && b[i - 1] == '\r' => {}
                 '\n' => (line, col) = (line + 1, 1),
+                // (a quote inside a name was written twice)
+                c if fire_crab_ods::names::bare(c.encode_utf8(&mut [0; 4])) == "\"" => col += 1 + i64::from(c != '"'),
                 _ => col += 1,
             }
             i += 1;
@@ -113401,8 +113461,7 @@ fn strip_qual_prefix(text: &str, alias: &str, taken: &mut Vec<String>) -> String
             out.push_str(&text[start..i]);
             continue;
         }
-        out.push(c as char);
-        i += 1;
+        i = push_char_at(&mut out, text, i);
     }
     out
 }
@@ -116781,7 +116840,7 @@ fn strip_fn_conjuncts(w: &str, residual: &str) -> Option<String> {
     let up = w.to_ascii_uppercase();
     let b = up.as_bytes();
     let word_at = |i: usize, kw: &str| {
-        up[i..].starts_with(kw)
+        b[i..].starts_with(kw.as_bytes())
             && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$'))
             && b.get(i + kw.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$'))
     };
@@ -130852,8 +130911,7 @@ fn extract_subqueries(where_text: &str) -> Option<(String, Vec<String>)> {
                 continue;
             }
         }
-        out.push(b[i] as char);
-        i += 1;
+        i = push_char_at(&mut out, where_text, i);
     }
     Some((out, subs))
 }
@@ -132025,8 +132083,7 @@ fn corr_scan_text(
                 }
                 depth = depth.saturating_sub(1);
             }
-            out.push(c as char);
-            i += 1;
+            i = push_char_at(&mut out, text, i);
             if !c.is_ascii_whitespace() {
                 prev_word = None;
             }
@@ -142415,7 +142472,7 @@ fn load_procedure_read(db: &Database, name: &str) -> Option<ProcMeta> {
             prc_type = Some(*t);
         }
         if let Some(Value::Blob(r, n)) = v.get(src_f) {
-            if let Some(bytes) = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n) {
+            if let Some(bytes) = read_source_blob(db, *r, *n) {
                 source = Some(String::from_utf8_lossy(&bytes).into_owned());
             }
         }
@@ -142647,7 +142704,7 @@ fn package_body_source(db: &Database, schema: &str, pkg: &str) -> Option<String>
         found = true;
         if let Some(Value::Blob(r, n)) = v.get(body_f) {
             if let Some(bytes) =
-                fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n)
+                read_source_blob(db, *r, *n)
             {
                 body = Some(String::from_utf8_lossy(&bytes).into_owned());
             }
@@ -143680,7 +143737,7 @@ fn domain_row_of(db: &Database, dom: &str) -> Option<(Descriptor, bool, Option<S
     let blob_text = |v: Option<&Value>| -> Option<Option<String>> {
         match v {
             Some(Value::Blob(r, n)) => {
-                let b = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n)?;
+                let b = read_source_blob(db, *r, *n)?;
                 Some(Some(strip_sql_comments(&String::from_utf8(b).ok()?)))
             }
             _ => Some(None),
@@ -147413,8 +147470,7 @@ fn merge_subst(
             // the MERGE - review-caught)
             let start = i;
             let Some((first, after_first)) = scan_canon_ref(text, start, 1, false) else {
-                out.push(c as char);
-                i += 1;
+                i = push_char_at(&mut out, text, i);
                 continue;
             };
             i = after_first;
@@ -147617,8 +147673,7 @@ fn merge_subst(
             out.push_str(&text[start..i]);
             continue;
         }
-        out.push(c as char);
-        i += 1;
+        i = push_char_at(&mut out, text, i);
     }
     Ok(out)
 }
@@ -148098,17 +148153,8 @@ fn named_refs(sql: &str) -> Vec<String> {
         if b[i] == b'\'' {
             in_str = !in_str;
             i += 1;
-        } else if b[i] == b':'
-            && !in_str
-            && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-        {
-            let start = i + 1;
-            let mut j = start;
-            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$') {
-                j += 1;
-            }
-            // a bare reference FOLDS to the declared (canonical) name
-            out.push(sql[start..j].to_ascii_uppercase());
+        } else if let Some((name, j)) = colon_name(sql, i).filter(|_| !in_str) {
+            out.push(name);
             i = j;
         } else {
             i += 1;
@@ -148442,14 +148488,7 @@ fn subst_body_query_pass(sql: &str, binds: &[(String, u16)], f: &PsqlFrame) -> O
             i += 1;
             continue;
         }
-        if !in_str && c == b':' && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-        {
-            let start = i + 1;
-            let mut j = start;
-            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$') {
-                j += 1;
-            }
-            let name = sql[start..j].to_ascii_uppercase();
+        if let Some((name, j)) = colon_name(sql, i).filter(|_| !in_str) {
             match binds.iter().find(|(n, _)| *n == name) {
                 Some((_, slot)) => {
                     out.push_str(&psql_slot_literal(f, *slot as usize, subst_literal)?)
@@ -148486,8 +148525,7 @@ fn subst_body_query_pass(sql: &str, binds: &[(String, u16)], f: &PsqlFrame) -> O
             } else if up.starts_with("OLD.") {
                 0u8
             } else {
-                out.push(c as char);
-                i += 1;
+                i = push_char_at(&mut out, sql, i);
                 continue;
             };
             // the column CANONICAL: `NEW."a"` is "a", `NEW.a` is A
@@ -151398,7 +151436,7 @@ fn eval_raw_scalar_bound(
     ctx: &SessionCtx,
     dest: Option<CastTarget>,
 ) -> Option<Result<(Value, SrcCs), PsqlStop>> {
-    if binds.is_empty() || !text.is_ascii() || text.contains('\'') || f.trig.is_some() {
+    if binds.is_empty() || !fire_crab_ods::names::plain_ascii(text) || text.contains('\'') || f.trig.is_some() {
         return None;
     }
     // a query of its own, or a window: the prepare-time lints
@@ -151497,7 +151535,7 @@ fn select_into_bound(
     db: &mut Option<Database>,
     dests: &[Option<CastTarget>],
 ) -> Option<(Vec<Vec<Value>>, Vec<SrcCs>, usize)> {
-    if binds.is_empty() || !sql.is_ascii() || sql.contains('\'') || f.trig.is_some() {
+    if binds.is_empty() || !fire_crab_ods::names::plain_ascii(sql) || sql.contains('\'') || f.trig.is_some() {
         return None;
     }
     if std::env::var("FC_EXEC_SELECT").is_ok_and(|v| v == "0") {
@@ -151590,12 +151628,7 @@ fn bound_body_text(text: &str, binds: &[(String, u16)], f: &PsqlFrame) -> Option
     let mut args: Vec<WireParam> = Vec::new();
     let mut i = 0usize;
     while i < b.len() {
-        if b[i] == b':' && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
-            let mut j = i + 1;
-            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$') {
-                j += 1;
-            }
-            let name = text[i + 1..j].to_ascii_uppercase();
+        if let Some((name, j)) = colon_name(text, i) {
             let (_, slot) = binds.iter().find(|(n, _)| *n == name)?;
             let slot = *slot as usize;
             let ty = match f.types.get(slot).copied().flatten()? {
@@ -151614,8 +151647,7 @@ fn bound_body_text(text: &str, binds: &[(String, u16)], f: &PsqlFrame) -> Option
             out.push(')');
             i = j;
         } else {
-            out.push(b[i] as char);
-            i += 1;
+            i = push_char_at(&mut out, text, i);
         }
     }
     Some((out, args))
@@ -152035,6 +152067,8 @@ fn run_dyn_statement(
 ) -> Result<Option<Vec<Vec<Value>>>, PsqlStop> {
     // a request of its own, at an instant of its own
     let _clock = OwnClock::begin();
+    let guarded = fire_crab_ods::names::guard_sql(sql);
+    let sql = guarded.as_deref().unwrap_or(sql);
     if std::env::var("FC_SRV_TRACE").is_ok() {
         eprintln!("[srv] psql execute statement: {:?}", sql);
     }
@@ -154962,7 +154996,7 @@ fn load_function(db: &Database, name: &str) -> Option<ProcMeta> {
             found_schema = Some(t.trim_end().to_string());
         }
         if let Some(Value::Blob(r, n)) = v.get(src_f) {
-            if let Some(bytes) = fire_crab_blb::read_blob_content(&db.bytes(), db.page_size, *r, *n) {
+            if let Some(bytes) = read_source_blob(db, *r, *n) {
                 source = Some(String::from_utf8_lossy(&bytes).into_owned());
             }
         }
@@ -155608,7 +155642,8 @@ fn exe_select_route(
     // A NON-ASCII LITERAL under a non-UTF8 attachment is bytes of the
     // ATTACHMENT's set (NONE / WIN1252: 'é' is one byte), where dsql spells
     // the text as UTF-8 (litcs / xlit under the switch: OCTET_LENGTH 6 for 4)
-    if !text.is_ascii() && CURRENT_ATT_CS.with(|c| c.get()) != fire_crab_ods::intl::CS_UTF8 {
+    let ascii = fire_crab_ods::names::plain_ascii(text);
+    if !ascii && CURRENT_ATT_CS.with(|c| c.get()) != fire_crab_ods::intl::CS_UTF8 {
         return Err("a non-ASCII text under a non-UTF8 attachment".to_string());
     }
     // ...and beside NONE / OCTETS text a non-ASCII literal compares by its
@@ -155620,7 +155655,7 @@ fn exe_select_route(
         let sh = fire_crab_exe::shape(&req);
         (sh.octet_length, sh.codepage_cast)
     };
-    let foreign_text = !text.is_ascii() || behind.foreign_text;
+    let foreign_text = !ascii || behind.foreign_text;
     // a CAST to a text type in a CODEPAGE set (the rewrite of an introducer
     // `_win1252 'é'` is one): the engine transliterates into the set's
     // bytes, this executor concatenates decoded characters (concatcs:
@@ -156004,7 +156039,8 @@ fn trig_position(d: &TrigDef, off: usize) -> Option<(u32, u32)> {
     if off < base || off > d.source.len() {
         return None;
     }
-    let between = &d.source.as_bytes()[base..off];
+    let between = fire_crab_ods::names::bare(d.source.get(base..off)?);
+    let between = between.as_bytes();
     let newlines = between.iter().filter(|&&c| c == b'\n').count() as u32;
     if newlines == 0 {
         return Some((aline, acol + between.len() as u32));
@@ -157061,12 +157097,7 @@ impl VerdictCx<'_> {
                 i += 1;
                 continue;
             }
-            if !in_str && c == b':' && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
-                let mut j = i + 1;
-                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$') {
-                    j += 1;
-                }
-                let name = t[i + 1..j].to_ascii_uppercase();
+            if let Some((name, j)) = colon_name(&t, i).filter(|_| !in_str) {
                 let slot = binds
                     .iter()
                     .find(|(n, _)| *n == name)
@@ -158258,7 +158289,7 @@ fn parse_execute_block_select(
     // where the engine answers 'fab' (measured)
     let plain_funcs = plain_function_arities(db);
     fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &synth));
-    fire_crab_dsql::set_source_text(Some(s.to_string()));
+    set_source_text(Some(s.to_string()));
     let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &plain_funcs);
     let compiled_body = c.as_ref().map(|c| block_body(db, &synth, &plain_funcs, c));
     fire_crab_dsql::set_source_text(None);
@@ -158370,7 +158401,7 @@ fn parse_execute_block_select(
     if CURRENT_ATT_CS.with(|c| c.get()) == 0 && out_sets(|cs| cs != 0) {
         if compiled_body.is_some() && !out_sets(|cs| cs > 1) {
             on_blr = true;
-        } else if !s.is_ascii() {
+        } else if !fire_crab_ods::names::plain_ascii(s) {
             return None;
         }
     }
@@ -164170,7 +164201,7 @@ fn handle(mut s: TcpStream, user: &str, password: &str) -> std::io::Result<()> {
                 }
                 let mut w = W::default();
                 w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-                w.int(1).int(335545073).int(2).bytes(plugin.as_bytes()).int(0);
+                w.int(1).int(335545073).int(2).text(plugin.as_bytes()).int(0);
                 w.send(&mut s, &mut none)?;
                 return Ok(());
             }
@@ -164473,7 +164504,7 @@ fn after_auth(
             w.int(1) // isc_arg_gds
                 .int(GDS_SHUTDOWN)
                 .int(2) // isc_arg_string - the file
-                .bytes(db.path.as_bytes());
+                .text(db.path.as_bytes());
             w.int(0); // isc_arg_end
             w.send(&mut s, &mut enc)?;
             return Ok(());
@@ -164570,9 +164601,9 @@ fn after_auth(
                     w.int(1) // isc_arg_gds
                         .int(GDS_IO_ERROR)
                         .int(2) // isc_arg_string - the operation
-                        .bytes(b"read")
+                        .text(b"read")
                         .int(2) // isc_arg_string - the file
-                        .bytes(path.as_bytes())
+                        .text(path.as_bytes())
                         .int(1) // isc_arg_gds
                         .int(GDS_BLOCK_SIZE)
                         .int(0); // isc_arg_end
@@ -164597,7 +164628,7 @@ fn after_auth(
                     w.int(1) // isc_arg_gds
                         .int(GDS_DB_CORRUPT)
                         .int(2) // isc_arg_string - the file
-                        .bytes(path.as_bytes())
+                        .text(path.as_bytes())
                         .int(1) // isc_arg_gds
                         .int(GDS_PAGE_TYPE_ERR)
                         .int(1) // isc_arg_gds
@@ -164605,9 +164636,9 @@ fn after_auth(
                         .int(ISC_ARG_NUMBER)
                         .int(page as i32)
                         .int(2) // isc_arg_string - expected
-                        .bytes(fire_crab_ods::val::page_type_name(expected).as_bytes())
+                        .text(fire_crab_ods::val::page_type_name(expected).as_bytes())
                         .int(2) // isc_arg_string - found
-                        .bytes(fire_crab_ods::val::page_type_name(found).as_bytes())
+                        .text(fire_crab_ods::val::page_type_name(found).as_bytes())
                         .int(0); // isc_arg_end
                     w.send(&mut s, &mut enc)?;
                     return Ok(());
@@ -164757,7 +164788,7 @@ fn after_auth(
                 w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
                 w.int(1).int(335544788); // isc_adm_task_denied
                 w.int(1).int(335545112); // isc_miss_prvlg
-                w.int(2).bytes(b"IGNORE_DB_TRIGGERS");
+                w.int(2).text(b"IGNORE_DB_TRIGGERS");
                 w.int(0);
                 w.send(&mut s, &mut enc)?;
                 return Ok(());
@@ -166700,7 +166731,7 @@ fn after_auth(
                             // one a COMMIT/ROLLBACK RETAIN took with it
                             let mut w = W::default();
                             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-                            w.int(1).int(335544820).int(2).bytes(format!("\"{}\"", name).as_bytes()).int(0);
+                            w.int(1).int(335544820).int(2).text(format!("\"{}\"", name).as_bytes()).int(0);
                             w.send(&mut s, &mut enc)?;
                         } else {
                             respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
@@ -167900,7 +167931,7 @@ fn after_auth(
                     w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
                     w.int(1).int(GDS_DSQL_ERROR);
                     w.int(1).int(GDS_SQLERR).int(ISC_ARG_NUMBER).int(-104);
-                    w.int(1).int(GDS_BATCH_BLOB_ID).int(2).bytes(format!("{:x}:{:x}", hi, lo).as_bytes()).int(0);
+                    w.int(1).int(GDS_BATCH_BLOB_ID).int(2).text(format!("{:x}:{:x}", hi, lo).as_bytes()).int(0);
                     w.send(&mut s, &mut enc)?;
                     continue;
                 }
@@ -168054,7 +168085,7 @@ fn after_auth(
                     };
                     let mut w = W::default();
                     w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
-                    w.int(1).int(GDS_INVALID_FETCH_OPTION).int(2).bytes(name.as_bytes()).int(0);
+                    w.int(1).int(GDS_INVALID_FETCH_OPTION).int(2).text(name.as_bytes()).int(0);
                     w.send(&mut s, &mut enc)?;
                     continue;
                 }
@@ -168945,7 +168976,7 @@ fn after_auth(
                         .int(4) // isc_arg_number - the id
                         .int(id as i32)
                         .int(2) // isc_arg_string
-                        .bytes(b"in an ill-defined state")
+                        .text(b"in an ill-defined state")
                         .int(0);
                     w.send(&mut s, &mut enc)?;
                     continue;

@@ -68,7 +68,7 @@ fn relation_row(image: &[u8]) -> Option<(u16, String)> {
     if name.is_empty() {
         return None;
     }
-    Some((id, name))
+    Some((id, crate::names::guard(&name).into_owned()))
 }
 
 /// Every (relation id, name) pair in the database, read from the raw
@@ -124,7 +124,7 @@ fn list_relations_read(file: &crate::Image, page_size: usize) -> Vec<(u16, Strin
 /// caller holding a raw spelling must canonicalise before asking.
 /// Returns None if no relation of that name exists.
 pub fn resolve_relation(file: &crate::Image, page_size: usize, name: &str) -> Option<u16> {
-    relations_shared(file, page_size).1.get(name.trim()).copied()
+    relations_shared(file, page_size).1.get(crate::names::guard(name.trim_end()).as_ref()).copied()
 }
 
 /// One column of a relation: its name, the field id that indexes the
@@ -147,7 +147,7 @@ fn cstr(image: &[u8], off: usize) -> Option<String> {
     if s.is_empty() {
         None
     } else {
-        Some(s)
+        Some(crate::names::guard(&s).into_owned())
     }
 }
 
@@ -215,7 +215,8 @@ fn relation_columns_uncached(
     // the relation name is CANONICAL (the catalog spelling), so the
     // rows compare EXACTLY: `"tq"` beside TQ has its own columns, not
     // both tables' - see [resolve_relation]
-    let want = relation_name.trim();
+    let want = crate::names::guard(relation_name.trim_end());
+    let want = want.as_ref();
     let mut out = Vec::new();
     let tips = crate::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, REL_RELATION_FIELDS) {

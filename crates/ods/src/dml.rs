@@ -1374,6 +1374,14 @@ pub fn insert_blob_cs(
 ) -> Result<u64, String> {
     let mut own = crate::PagesOf::relation(file, rel);
     let file: &mut crate::Image = &mut own;
+    // a source has its names as they are written ([crate::names])
+    let named: Vec<Vec<u8>>;
+    let segments = if sub_type == 1 && charset == 4 {
+        named = segments.iter().map(|s| crate::names::bare_bytes(s).into_owned()).collect();
+        &named
+    } else {
+        segments
+    };
     // the engine stores metadata in puts of 32768 bytes (blb::BLB_put_data)
     let split: Vec<Vec<u8>>;
     let segments = if segments.iter().any(|s| s.len() > 32768) {

@@ -38,6 +38,7 @@
 //! refuses on the RDB$RELATIONS unique index exactly like a duplicate
 //! key anywhere else).
 
+use crate::names::PutName;
 use crate::btr::find_index_root;
 use crate::btw;
 use crate::catalog::{list_relations, relation_columns};
@@ -489,7 +490,7 @@ fn walk_rows(
     descs: &[Descriptor],
     mut cb: impl FnMut(&[Value]),
 ) {
-    walk_images(file, page_size, rel, |image| cb(&decode_record(image, descs)));
+    walk_images(file, page_size, rel, |image| cb(&decode_names(image, descs)));
 }
 
 /// [walk_rows] for the rows whose field `at` holds `name` (trimmed, either
@@ -507,10 +508,15 @@ fn walk_rows_named(
 ) {
     let Some(desc) = descs.get(at) else { return };
     walk_images(file, page_size, rel, |image| {
-        if text_eq(Some(&crate::format::decode_field(image, desc, at)), name) {
-            cb(&decode_record(image, descs));
+        if text_eq(Some(&crate::format::decode_field(image, desc, at)), &crate::names::bare(name)) {
+            cb(&decode_names(image, descs));
         }
     });
+}
+
+/// A catalog row, its names in the form they travel in ([crate::names]).
+fn decode_names(image: &[u8], descs: &[Descriptor]) -> Vec<Value> {
+    crate::names::guard_row(decode_record(image, descs), descs)
 }
 
 fn walk_images(file: &crate::Image, page_size: usize, rel: u16, mut cb: impl FnMut(&[u8])) {
@@ -553,6 +559,7 @@ fn encode_sys_value(d: &Descriptor, v: &SysVal<'_>) -> Result<Vec<u8>, String> {
         (SysVal::I(n), dtype::INT64) => n.to_le_bytes().to_vec(),
         (SysVal::I(n), dtype::BOOLEAN) => vec![(*n != 0) as u8],
         (SysVal::S(s), dtype::TEXT) => {
+            let s = crate::names::bare(s);
             let b = s.as_bytes();
             if b.len() > d.length as usize {
                 return Err("text too long for catalog column".into());
@@ -562,6 +569,7 @@ fn encode_sys_value(d: &Descriptor, v: &SysVal<'_>) -> Result<Vec<u8>, String> {
             out
         }
         (SysVal::S(s), dtype::VARYING) => {
+            let s = crate::names::bare(s);
             let b = s.as_bytes();
             if b.len() + 2 > d.length as usize {
                 return Err("varchar too long for catalog column".into());
@@ -634,7 +642,7 @@ pub(crate) fn sys_insert(
         image[fid / 8] &= !(1 << (fid % 8));
         key_values[fid] = match v {
             SysVal::I(n) => Value::Int(*n),
-            SysVal::S(s) => Value::Text((*s).to_string()),
+            SysVal::S(s) => Value::Text(crate::names::bare(s).into_owned()),
             // no catalog index covers a blob, a selectivity or a NULL
             SysVal::B(_) | SysVal::F(_) | SysVal::O(_) | SysVal::Null => Value::Null,
         };
@@ -688,7 +696,7 @@ fn row_values_at(
         }
         let r = dp.record(slot)?;
         let image = crate::data::catalog_image(file, page_size, &r, tips.as_ref())?;
-        return Some(decode_record(&image, descs));
+        return Some(decode_names(&image, descs));
     }
     None
 }
@@ -1251,7 +1259,7 @@ fn find_sys_row_slot(
             .and_then(DataPage::decode)?;
         for r in dp.records() {
             let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
-            if pred(&decode_record(&image, descs)) {
+            if pred(&decode_names(&image, descs)) {
                 return Some((dp_no, r.slot));
             }
         }
@@ -1279,7 +1287,7 @@ fn find_relations_row(
             .and_then(DataPage::decode)?;
         for r in dp.records() {
             let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
-            let vals = decode_record(&image, descs);
+            let vals = decode_names(&image, descs);
             if let Some(Value::Text(t)) = vals.get(name_fid) {
                 if t.trim_end() == table {
                     return Some((dp_no, r.slot, image, r.format));
@@ -1411,7 +1419,7 @@ fn rebuild_runtime_blob(
                     if !sources.contains(fname.as_str()) {
                         return;
                     }
-                    let vals = &decode_record(image, f_descs)[..];
+                    let vals = &decode_names(image, f_descs)[..];
                     if let Some(Value::Blob(r, n)) = vals.get(cblr_f) {
                         computed_blobs.push((fname.clone(), (*r, *n)));
                     }
@@ -1716,7 +1724,7 @@ pub fn alter_table_add_columns(
             .map(|c| c.field_id as usize);
         if let (Some(sys), Some(fid_f)) = (sys, fid_f) {
             if let Some((_, d)) = sys.iter().max_by_key(|(n, _)| *n) {
-                if let Some(Value::Int(n)) = decode_record(&image, d).get(fid_f) {
+                if let Some(Value::Int(n)) = decode_names(&image, d).get(fid_f) {
                     new_fid = new_fid.max(u16::try_from(*n).unwrap_or(0));
                 }
             }
@@ -1840,7 +1848,7 @@ pub fn alter_table_add_columns(
             .find(|c| c.name == name)
             .map(|c| c.field_id as usize)
     };
-    let cur_vals = decode_record(&rel_image, rel_descs);
+    let cur_vals = decode_names(&rel_image, rel_descs);
     let cur_format_no = match cur_vals.get(rel_field("RDB$FORMAT").ok_or("no RDB$FORMAT")?) {
         Some(Value::Int(n)) => *n,
         _ => return Err("RDB$FORMAT unreadable".into()),
@@ -2217,7 +2225,7 @@ pub fn rename_domain(
         };
         for r in dp.records() {
             let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
-            let vals = decode_record(&image, &f_descs);
+            let vals = decode_names(&image, &f_descs);
             if text_eq(vals.get(name_fid), &old) {
                 hit = Some((dp_no, r.slot, image, r.format));
             }
@@ -2266,7 +2274,7 @@ pub fn rename_domain(
         };
         for r in dp.records() {
             let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
-            let vals = decode_record(&image, &rf_descs);
+            let vals = decode_names(&image, &rf_descs);
             if !text_eq(vals.get(src_fid), &old) {
                 continue;
             }
@@ -2382,7 +2390,7 @@ fn reformat_for_retype(
     let rel_cols = relation_columns(file, page_size, "RDB$RELATIONS");
     let rel_field =
         |name: &str| rel_cols.iter().find(|c| c.name == name).map(|c| c.field_id as usize);
-    let cur_format_no = match decode_record(&rel_image, rel_descs)
+    let cur_format_no = match decode_names(&rel_image, rel_descs)
         .get(rel_field("RDB$FORMAT").ok_or("no RDB$FORMAT")?)
     {
         Some(Value::Int(n)) => *n,
@@ -3614,7 +3622,7 @@ pub fn alter_table_drop_column(
     let (_, rel_descs) = sys_formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
     let rel_cols = relation_columns(file, page_size, "RDB$RELATIONS");
     let rel_field = |name: &str| rel_cols.iter().find(|c| c.name == name).map(|c| c.field_id as usize);
-    let cur_vals = decode_record(&rel_image, rel_descs);
+    let cur_vals = decode_names(&rel_image, rel_descs);
     let cur_format_no = match cur_vals.get(rel_field("RDB$FORMAT").ok_or("no RDB$FORMAT")?) {
         Some(Value::Int(n)) => *n,
         _ => return Err("RDB$FORMAT unreadable".into()),
@@ -4347,7 +4355,7 @@ pub fn alter_table_alter_column_type(
     let (_, rel_descs) = sys_formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
     let rel_cols = relation_columns(file, page_size, "RDB$RELATIONS");
     let rel_field = |name: &str| rel_cols.iter().find(|c| c.name == name).map(|c| c.field_id as usize);
-    let cur_format_no = match decode_record(&rel_image, rel_descs)
+    let cur_format_no = match decode_names(&rel_image, rel_descs)
         .get(rel_field("RDB$FORMAT").ok_or("no RDB$FORMAT")?)
     {
         Some(Value::Int(n)) => *n,
@@ -4527,7 +4535,7 @@ fn commit_new_format(
     let (_, rel_descs) = sys_formats.iter().max_by_key(|(n, _)| *n).ok_or("empty format")?;
     let rel_cols = relation_columns(file, page_size, "RDB$RELATIONS");
     let rel_field = |name: &str| rel_cols.iter().find(|c| c.name == name).map(|c| c.field_id as usize);
-    let cur_format_no = match decode_record(&rel_image, rel_descs).get(rel_field("RDB$FORMAT").ok_or("no RDB$FORMAT")?) {
+    let cur_format_no = match decode_names(&rel_image, rel_descs).get(rel_field("RDB$FORMAT").ok_or("no RDB$FORMAT")?) {
         Some(Value::Int(n)) => *n,
         _ => return Err("RDB$FORMAT unreadable".into()),
     };
@@ -9342,7 +9350,7 @@ fn deferred_drop_index(
     // RDB$INDEX_ID is the irt slot + 1 (both here and in the engine)
     let index_id = {
         let d = ix_descs.get(id_fid).ok_or("field beyond format")?;
-        let vals = decode_record(&image, &ix_descs);
+        let vals = decode_names(&image, &ix_descs);
         match vals.get(id_fid) {
             Some(Value::Int(i)) => *i as usize,
             _ => return Err(format!("index {} has no id (dsc {:?})", index_name, d.dtype)),
@@ -9466,8 +9474,7 @@ fn next_integ_name(file: &mut crate::Image, page_size: usize) -> Result<String, 
 fn blr_field(b: &mut Vec<u8>, ctx: u8, name: &str) {
     b.push(23);
     b.push(ctx);
-    b.push(name.len() as u8);
-    b.extend_from_slice(name.as_bytes());
+    b.put_name(&name);
 }
 
 /// The BLR of a referential-action trigger the engine synthesises on the
@@ -9509,10 +9516,8 @@ fn fk_trigger_blr(
                 b.extend_from_slice(&v.to_le_bytes());
                 b.push(21); // blr_column_name (dtype by column reference)
                 b.push(flag);
-                b.push(child_rel.len() as u8);
-                b.extend_from_slice(child_rel.as_bytes());
-                b.push(col.len() as u8);
-                b.extend_from_slice(col.as_bytes());
+                b.put_name(&child_rel);
+                b.put_name(&col);
             }
             b.push(1); // blr_assignment: NULL -> var2i
             b.push(45); // blr_null
@@ -9552,8 +9557,7 @@ fn fk_trigger_blr(
     b.push(67); // blr_rse
     b.push(1); // stream count 1
     b.push(74); // blr_relation
-    b.push(child_rel.len() as u8);
-    b.extend_from_slice(child_rel.as_bytes());
+    b.put_name(&child_rel);
     b.push(2); // context 2
     b.push(71); // blr_boolean
     for i in 0..fk_cols.len() {
@@ -11144,7 +11148,7 @@ fn walk_rows_at(
         };
         for r in dp.records() {
             let Some(image) = crate::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
-            cb(dp_no, r.slot, &decode_record(&image, descs));
+            cb(dp_no, r.slot, &decode_names(&image, descs));
         }
     }
 }
@@ -11635,7 +11639,7 @@ pub fn relation_head_owner(file: &crate::Image, page_size: usize, name: &str) ->
                     .map(|v| v.image)
             };
             let Some(image) = image else { continue };
-            let values = decode_record(&image, descs);
+            let values = decode_names(&image, descs);
             if text_is(values.get(name_fid), &want) {
                 let rel = match values.get(id_fid) {
                     Some(Value::Int(i)) => *i as u16,
@@ -13364,11 +13368,9 @@ fn acl_serialize(acl: &AclList) -> Vec<u8> {
                 _ => 3,   // id_person
             });
             if let Some(schema) = grantee_schema(*kind) {
-                out.push(schema.len() as u8);
-                out.extend_from_slice(schema.as_bytes());
+                out.put_name(&schema);
             }
-            out.push(name.len() as u8);
-            out.extend_from_slice(name.as_bytes());
+            out.put_name(&name);
         }
         out.push(0); // id_end
         out.push(2); // ACL_priv_list

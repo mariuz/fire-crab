@@ -1345,7 +1345,9 @@ impl<'a> P<'a> {
             .ok_or("name ends early")?
             .to_vec();
         self.i += n;
-        String::from_utf8(s).map_err(|_| "name not utf8".into())
+        // (a text of names - `"PUBLIC"."T"` - is not one)
+        let name = String::from_utf8(s).map_err(|_| "name not utf8")?;
+        Ok(if name.starts_with('"') { name } else { fire_crab_ods::names::guard(&name).into_owned() })
     }
 
     /// One message-descriptor dtype - the subset the dsql crate emits
@@ -15263,7 +15265,11 @@ impl<'a> Exec<'a> {
             let Some(dp) = fire_crab_ods::page_at(self.file, self.page_size, no).and_then(DataPage::decode) else { continue };
             for r in dp.records() {
                 let Some((image, format)) = fire_crab_ods::data::catalog_version(self.file, self.page_size, &r, Some(&tips)) else { continue };
-                let of = |mask: &[bool]| fire_crab_ods::format::present_record_wanted(&image, format, &formats, &defaults, mask);
+                let descs = formats.iter().find(|(n, _)| *n == format).map_or(&[][..], |(_, d)| d);
+                let of = |mask: &[bool]| {
+                    let row = fire_crab_ods::format::present_record_wanted(&image, format, &formats, &defaults, mask);
+                    fire_crab_ods::names::guard_row(row, descs)
+                };
                 if taken(&of(&first)) {
                     rows.push(of(&all));
                 }
@@ -19557,7 +19563,7 @@ fn catalog_read(
                 continue;
             }
             let Some(image) = fire_crab_ods::data::assembled_image(file, page_size, &r) else { continue };
-            let values = decode_record(&image, descs);
+            let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let hit = key_f.iter().all(|(f, v)| {
                 matches!(values.get(*f), Some(Value::Text(t)) if t.trim_end() == *v)
             });
@@ -19649,7 +19655,7 @@ pub fn procedure_blr(file: &fire_crab_ods::Image, page_size: usize, name: &str) 
                 continue;
             }
             let Some(image) = fire_crab_ods::data::assembled_image(file, page_size, &r) else { continue };
-            let values = decode_record(&image, descs);
+            let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(t)) = values.get(name_f) else {
                 continue;
             };
@@ -19732,7 +19738,7 @@ fn function_row(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Re
                 continue;
             }
             let Some(image) = fire_crab_ods::data::assembled_image(file, page_size, &r) else { continue };
-            let values = decode_record(&image, descs);
+            let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(t)) = values.get(name_f) else {
                 continue;
             };
@@ -19836,7 +19842,7 @@ pub fn function_arg_defaults(
             let Some(image) = fire_crab_ods::data::assembled_image(file, page_size, &r) else {
                 continue;
             };
-            let values = decode_record(&image, descs);
+            let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(t)) = values.get(name_f) else { continue };
             if t.trim_end() != mname {
                 continue;
