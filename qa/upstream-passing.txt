@@ -1398,6 +1398,7 @@ tests.functional.tabloid.test_c8849946::test_1
 tests.functional.tabloid.test_comment_in_object_names::test_1
 tests.functional.tabloid.test_dbp_0951_multiple_nested_cte::test_1
 tests.functional.tabloid.test_dbp_1697_windowed_funcs::test_1
+tests.functional.tabloid.test_dbp_1940_20110426_1906::test_1
 tests.functional.tabloid.test_dbp_2146_distinct_not_in::test_1
 tests.functional.tabloid.test_dbp_4391_combo_full_join_and_windowed_funcs2::test_1
 tests.functional.tabloid.test_dbp_4391_combo_full_join_and_windowed_funcs::test_1
