@@ -1446,7 +1446,12 @@ fn rebuild_runtime_blob(
     let seg = |tag: u8, data: &[u8]| {
         let mut s = Vec::with_capacity(1 + data.len());
         s.push(tag);
-        s.extend_from_slice(data);
+        // (the summary is a file's, its names bare)
+        let named = matches!(tag, 1 | 3 | 8 | 9 | 22 | 25);
+        match named {
+            true => s.extend_from_slice(&crate::names::bare_bytes(data)),
+            false => s.extend_from_slice(data),
+        }
         s
     };
     let mut runtime: Vec<Vec<u8>> = Vec::new();
@@ -5949,7 +5954,12 @@ pub fn create_table(
     let seg = |tag: u8, data: &[u8]| {
         let mut s = Vec::with_capacity(1 + data.len());
         s.push(tag);
-        s.extend_from_slice(data);
+        // (the summary is a file's, its names bare)
+        let named = matches!(tag, 1 | 3 | 8 | 9 | 22 | 25);
+        match named {
+            true => s.extend_from_slice(&crate::names::bare_bytes(data)),
+            false => s.extend_from_slice(data),
+        }
         s
     };
     for (i, c) in cols.iter().enumerate() {
@@ -8525,7 +8535,8 @@ pub fn index_sources(file: &crate::Image, page_size: usize, index_name: &str) ->
         let source = |(blr, src): (usize, usize)| {
             let text = match v.get(src) {
                 Some(Value::Blob(r, n)) => crate::format::read_blob_content(file, page_size, *r, *n)
-                    .map(|b| String::from_utf8_lossy(&b).into_owned()),
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .map(|t| crate::names::guard_sql(&t).unwrap_or(t)),
                 _ => None,
             };
             match (v.get(blr), text) {
@@ -12868,6 +12879,7 @@ const ACL_ROLE_OWNER: &[u8] = &[6, 1, 3];
 /// engine's own encoding (acl.h): version 2, an id list naming the
 /// owner as a person, then the privilege list for that kind of object.
 fn owner_acl(owner: &str, privileges: &[u8]) -> Vec<u8> {
+    let owner = &*crate::names::bare(owner);
     let mut acl = vec![
         2u8, // ACL_version
         1,   // ACL_id_list

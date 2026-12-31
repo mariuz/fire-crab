@@ -44641,7 +44641,13 @@ fn parse_dpb_role(dpb: &[u8]) -> Option<String> {
             let t = String::from_utf8_lossy(data).trim().to_string();
             let name = match t.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
                 Some(q) => q.replace("\"\"", "\""),
-                None => t.to_uppercase(),
+                // (fb_utils::dpbItemUpper: ASCII letters, and only of a text
+                // that could be a name without quotes; any other is taken
+                // as it stands)
+                None if t.bytes().enumerate().all(|(i, b)| {
+                    b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') || (i > 0 && b.is_ascii_digit())
+                }) => t.to_ascii_uppercase(),
+                None => t,
             };
             return (!name.is_empty()).then_some(name);
         }
@@ -129098,7 +129104,7 @@ impl Expr {
                 }
                 match f {
                     SysFn::RoleInUse => {
-                        let name = fn_text(&vs[0]).trim_end().to_string();
+                        let name = fire_crab_ods::names::guard(fn_text(&vs[0]).trim_end()).into_owned();
                         Value::Bool(SESSION_ROLES.with(|r| r.borrow().as_ref().is_some_and(|(roles, _)| roles.contains(&name))))
                     }
                     SysFn::SystemPrivilege => {
@@ -172075,6 +172081,15 @@ fn restored_collation(db: &mut Database, vals: &[(String, Value)], temp: (u16, u
     }
 }
 
+/// A name a client's request stores, as this process carries it
+/// ([fire_crab_ods::names]).
+fn carried(v: &Value) -> Value {
+    match v {
+        Value::Text(t) => Value::Text(fire_crab_ods::names::guard(t.trim_end()).into_owned()),
+        v => v.clone(),
+    }
+}
+
 fn write_stored_row(
     database: &mut Option<Database>,
     relation: &str,
@@ -172261,6 +172276,10 @@ fn write_stored_row(
     }
     let r =
         fire_crab_ods::ddl::insert_system_row(&mut work, db.page_size, relation, rel, &named);
+    // (what this row owes at commit is looked up by the names as this
+    // process carries them)
+    let vals: Vec<(String, Value)> = vals.iter().map(|(n, v)| (n.clone(), carried(v))).collect();
+    let generated_class = generated_class.map(|(name, kind)| (fire_crab_ods::names::guard(&name).into_owned(), kind));
     // the slot the new id names starts at zero (DPM_gen_id(id, true, 0)
     // from set_generator's phase 3 - a slot a dropped generator left
     // behind would otherwise read its stale value)
@@ -172657,7 +172676,14 @@ fn write_modified_row(
     // as a DDL statement's rows do - that is what makes it undoable by
     // state and invisible to everyone else until commit
     work.ddl_tx = Some(u64::from(tx));
-    let pred_want = want.clone();
+    // (the catalog's rows are met with their names as this process carries
+    // them)
+    let pred_want = {
+        let formats = fire_crab_ods::system_relation_formats(&work, db.page_size, relation)
+            .ok_or("no computed system format")?;
+        let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("empty system format")?;
+        fire_crab_ods::names::guard_row(want.clone(), descs)
+    };
     let raw: Vec<Option<Vec<u8>>> = vals
         .iter()
         .map(|(_, v)| if let Value::Text(t) = v { request_text_bytes(t) } else { None })
@@ -172701,7 +172727,7 @@ fn write_modified_row(
         let deferred = matches!(at(old_row, "RDB$INDEX_INACTIVE"), Some(Value::Int(3)));
         let active = matches!(at(new_row, "RDB$INDEX_INACTIVE"), None | Some(Value::Null | Value::Int(0)));
         if deferred && active {
-            if let Some(Value::Text(name)) = at(new_row, "RDB$INDEX_NAME") {
+            if let Some(Value::Text(name)) = at(new_row, "RDB$INDEX_NAME").as_ref().map(carried) {
                 // this transaction's own rows, the flag just patched
                 // among them, count before it is adopted
                 let _wide = fire_crab_ods::tra::ReaderViewGuard::wide();
@@ -172741,7 +172767,7 @@ fn write_modified_row(
             .find(|rc| rc.name == "RDB$FIELD_NAME")
             .and_then(|rc| new_row.get(rc.field_id as usize))
         {
-            let name = f.trim_end().to_string();
+            let name = fire_crab_ods::names::guard(f.trim_end()).into_owned();
             work.ddl_deferred.push(fire_crab_ods::DdlDeferred::FieldChanged { name: name.clone() });
             if blob_vals.iter().any(|(c, _)| c == "RDB$COMPUTED_BLR") {
                 work.ddl_deferred.push(fire_crab_ods::DdlDeferred::StoreDependencies { kind: 3, name });
