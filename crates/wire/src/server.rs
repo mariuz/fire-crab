@@ -384,6 +384,7 @@ impl W {
     /// A fetched row's header - counted, for the trace's "records fetched".
     fn row_header(&mut self) -> &mut Self {
         TRACE_ROWS.with(|c| c.set(c.get() + 1));
+        SENT_ROWS.with(|c| c.set(c.get() + 1));
         self.int(OP_FETCH_RESPONSE).int(0).int(1)
     }
     fn send(&self, s: &mut TcpStream, enc: &mut Option<Rc4>) -> std::io::Result<()> {
@@ -4532,17 +4533,18 @@ fn describe_dml(stmt_type: i32, params: &[Descriptor], att: AttCs) -> Vec<u8> {
 /// The op_info_sql answer for isc_info_sql_records: the per-verb row
 /// counts of the last executed statement, in the standard cluster form
 /// (code 23, 2-byte total length, nested count items, isc_info_end).
-fn build_records_info(inserted: i32, updated: i32, deleted: i32) -> Vec<u8> {
+fn build_records_info(selected: i32, inserted: i32, updated: i32, deleted: i32) -> Vec<u8> {
     let mut inner = Vec::new();
     let item = |d: &mut Vec<u8>, code: u8, val: i32| {
         d.push(code);
         d.extend_from_slice(&4u16.to_le_bytes());
         d.extend_from_slice(&val.to_le_bytes());
     };
-    item(&mut inner, 13, 0); // isc_info_req_select_count
-    item(&mut inner, 14, inserted); // isc_info_req_insert_count
+    // (in the engine's order)
     item(&mut inner, 15, updated); // isc_info_req_update_count
     item(&mut inner, 16, deleted); // isc_info_req_delete_count
+    item(&mut inner, 13, selected); // isc_info_req_select_count
+    item(&mut inner, 14, inserted); // isc_info_req_insert_count
     let mut d = Vec::new();
     d.push(23); // isc_info_sql_records
     d.extend_from_slice(&(inner.len() as u16).to_le_bytes());
@@ -13907,6 +13909,14 @@ AlterDomainRename {
         only_blr: bool,
         /// the statement as the body of a block, compiled ([merge_compiled])
         blr: Option<Vec<u8>>,
+    },
+    /// An INSERT (1), UPDATE (2) or DELETE (3) that calls a stored function
+    /// which reads or writes tables, compiled whole ([plan_called_write])
+    CalledWrite {
+        verb: u8,
+        target: String,
+        blr: Vec<u8>,
+        slots: Vec<Descriptor>,
     },
     /// `DELETE FROM <t> [WHERE ...]`: op_execute rewrites each matching
     /// primary record as a deleted stub over its version chain
@@ -52988,6 +52998,7 @@ fn dml_target_rel(plan: &Plan, db: &Database) -> Option<u16> {
         // reserved the view's id, and a consistency transaction no
         // longer blocked a concurrent writer of the base table)
         Plan::Merge { target, .. } => view_base_rel(db, target, 2),
+        Plan::CalledWrite { target, verb, .. } => view_base_rel(db, target, *verb),
         Plan::InsertSelect { table, .. } => view_base_rel(db, table, 1),
         _ => None,
     }
@@ -53837,6 +53848,24 @@ fn execute_dml_collecting_inner(
     }
     if let Plan::Merge { .. } = plan {
         return merge_exec(plan, database, args, ctx, affected);
+    }
+    if let Plan::CalledWrite { blr, slots, .. } = plan {
+        if affected.is_some() {
+            return Err("RETURNING of a compiled write".into());
+        }
+        let slots: Vec<_> = slots.iter().map(|d| (*d, false, true, None)).collect();
+        let values = match merge_values(args, &slots) {
+            Some(v) => v,
+            None => converted_merge_values(args, &slots)?,
+        };
+        return match run_block_blr(database, &(blr.clone(), DebugMap::default()), &statement_block_meta(&slots), &values) {
+            Ok(_) => Ok(fire_crab_exe::merge_counts()),
+            Err(ProcErr { status: Some(e), .. }) => {
+                dml_failed_set(fire_crab_exe::merge_counts());
+                Err(ExecErr::Eval(e))
+            }
+            Err(e) => Err(e.text.into()),
+        };
     }
     // INSERT INTO ... SELECT: materialise the query's rows and store
     // each through the ORDINARY insert path (defaults, NOT NULL,
@@ -77174,6 +77203,7 @@ fn plan_update_view(
     if trace_on() {
         eprintln!("[srv] view dml: {}", sql);
     }
+    note_view_base(&sql, view_check_list(db, vt, false).is_some_and(|c| c.is_empty()));
     let (mut plan, params) = plan_update(&sql, db_outer)?;
     match &mut plan {
         // a CHECK OPTION at an OUTER level still applies over a
@@ -77190,6 +77220,21 @@ fn plan_update_view(
         _ => {}
     }
     Some((plan, view_params_nullable(params)))
+}
+
+thread_local! {
+    /// the text a view's UPDATE or DELETE was last rewritten to: over the
+    /// base table, and whether that is all there is to it (no CHECK OPTION)
+    static VIEW_BASE_TEXT: std::cell::RefCell<Option<(String, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_view_base(sql: &str, whole: bool) {
+    VIEW_BASE_TEXT.with(|t| {
+        let mut t = t.borrow_mut();
+        // (a view of a view: the levels above it too)
+        let whole = whole && t.as_ref().is_none_or(|(_, w)| *w);
+        *t = Some((sql.to_string(), whole));
+    });
 }
 
 /// `DELETE FROM <view> [WHERE ...]` rewritten onto the base table and
@@ -77231,6 +77276,7 @@ fn plan_delete_view(
     if trace_on() {
         eprintln!("[srv] view dml: {}", sql);
     }
+    note_view_base(&sql, true);
     let (plan, params) = plan_delete(&sql, db_outer)?;
     Some((plan, view_params_nullable(params)))
 }
@@ -84528,6 +84574,9 @@ fn plan_query_inner_at_body(
             is_function: false,
         };
         if let Some(refused) = block_prepare_gate(&meta, db, compiled) {
+            if trace {
+                eprintln!("[srv] a block refused at its prepare: compiled {compiled}, {}", refused.is_some());
+            }
             return refused;
         }
         if names_bad {
@@ -98049,6 +98098,7 @@ fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
         Plan::UpdateOrInsert { .. } => describe_dml(2, params, att),
         // MergeNode::dsqlPass: TYPE_INSERT without RETURNING (StmtNodes.cpp:7646)
         Plan::Merge { .. } => describe_dml(2, params, att),
+        Plan::CalledWrite { verb, .. } => describe_dml(*verb as i32 + 1, params, att),
         Plan::Update { .. } => describe_dml(3, params, att), // isc_info_sql_stmt_update
         Plan::Delete { .. } | Plan::KillAttachments { .. } => describe_dml(4, params, att), // isc_info_sql_stmt_delete
         Plan::ViewTrig { action, .. } => describe_dml(view_trig_stmt_type(*action), params, att),
@@ -98145,6 +98195,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         }
         Plan::Insert { .. } | Plan::InsertRefused(_) | Plan::UpdateOrInsert { .. } | Plan::Merge { .. } => 2,
         Plan::Update { .. } => 3,
+        Plan::CalledWrite { verb, .. } => *verb as i32 + 1,
         Plan::Delete { .. } | Plan::KillAttachments { .. } => 4,
         Plan::ViewTrig { action, .. } => view_trig_stmt_type(*action),
         Plan::CreateTable { .. } | Plan::CreateIndex { .. } | Plan::DropTable { .. }
@@ -98750,13 +98801,14 @@ fn answer_info_sql(
     items: &[u8],
     plan: &Plan,
     last_dml: (i32, i32, i32),
+    selected: i32,
     for_update: bool,
 ) -> Vec<u8> {
     let mut d = Vec::new();
     for &it in items {
         match it {
             23 => {
-                let cluster = build_records_info(last_dml.0, last_dml.1, last_dml.2);
+                let cluster = build_records_info(selected, last_dml.0, last_dml.1, last_dml.2);
                 // build_records_info already ends with isc_info_end
                 d.extend_from_slice(&cluster[..cluster.len() - 1]);
             }
@@ -102945,6 +102997,7 @@ fn emit_rows_inner(
         | Plan::InsertSelect { .. }
         | Plan::Insert { .. } | Plan::InsertRefused(_) | Plan::UpdateOrInsert { .. } | Plan::Merge { .. }
         | Plan::Update { .. } | Plan::Delete { .. } | Plan::KillAttachments { .. } | Plan::ViewTrig { .. }
+        | Plan::CalledWrite { .. }
         | Plan::CreateTable { .. } | Plan::CreateIndex { .. } | Plan::DropTable { .. }
         | Plan::DropIndex { .. }
         | Plan::CreateSequence { .. } | Plan::DropSequence { .. }
@@ -108872,6 +108925,9 @@ fn parse_raw_cond(b: &[char], pos: &mut usize) -> Option<RawCond> {
             | RawExpr::Iif(..)
             | RawExpr::Case(..)
             | RawExpr::Cast(_, CastTarget::Bool)
+            // (a stored function's value, a subquery's)
+            | RawExpr::UserFn(..)
+            | RawExpr::Subq(_)
     ) && !matches!(b.get(*pos), Some('=' | '<' | '>' | '!'))
     {
         if matches!(left, RawExpr::Null) {
@@ -116942,8 +116998,8 @@ fn fn_native_plannable(plan: &Plan) -> Option<bool> {
     }
     match plan {
         Plan::Project { windows, .. } if windows.is_empty() => Some(true),
-        // a window beside a call: no runner takes it
-        Plan::Project { .. } => Some(false),
+        // a window beside a call: no runner takes it, the memo may
+        Plan::Project { .. } => None,
         // a fold: the WHERE, the aggregates' arguments, the keys, HAVING,
         // the ORDER BY and the select list all run their calls
         // ([group_fn_rows])
@@ -116957,12 +117013,13 @@ fn fn_native_plannable(plan: &Plan) -> Option<bool> {
 /// a join, a UNION branch, a correlated subquery - when every call is
 /// PURE ([user_fn_pure]), through the memo fallback ([memo_fn_rows]).
 fn fn_plannable(plan: &Plan, calls: &[FnCall], db: &Option<Database>) -> bool {
-    if calls.is_empty() {
+    // (a block's statements run their own, as the body reaches them)
+    if calls.is_empty() || matches!(plan, Plan::ExecBlock { .. }) {
         return true;
     }
     match fn_native_plannable(plan) {
         Some(v) => v,
-        None => db.as_ref().is_some_and(|d| calls.iter().all(|c| user_fn_pure(d, &c.name, &mut Vec::new()))),
+        None => db.as_ref().is_some_and(|d| fns_memoable(d, calls)),
     }
 }
 
@@ -145579,7 +145636,7 @@ fn insert_source_rows(
     let kept = FN_VALS.with(|m| m.borrow().clone());
     let rows = match materialise_user_fn_rows(database, src, calls, args, ctx) {
         Err(EvalErr::Unsupported)
-            if database.as_ref().is_some_and(|d| calls.iter().all(|c| user_fn_pure(d, &c.name, &mut Vec::new()))) =>
+            if database.as_ref().is_some_and(|d| fns_memoable(d, calls)) =>
         {
             memo_fn_rows(database, src, calls, args, ctx)
         }
@@ -146235,6 +146292,156 @@ fn merge_compiled(text: &str, params: &[Descriptor], db: &Option<Database>) -> O
         eprintln!("[srv] merge not compiled: {} {:?}", synth, c.is_some());
     }
     blr
+}
+
+/// The block a statement was compiled as ([merge_compiled]): its inputs.
+fn statement_block_meta(slots: &[(Descriptor, bool, bool, Option<Option<f64>>)]) -> ProcMeta {
+    let names: Vec<String> = (0..slots.len()).map(|i| format!("{}{}", MERGE_PARAM_MARK, i)).collect();
+    let descs: Vec<Descriptor> = slots.iter().map(|s| merge_block_desc(&s.0)).collect();
+    ProcMeta {
+        ins: block_in_params(&names, &descs),
+        outs: Vec::new(),
+        source: String::new(),
+        body_at: None,
+        prc_type: None,
+        is_function: false,
+    }
+}
+
+/// An INSERT, UPDATE or DELETE that calls a stored function the planner has
+/// no way to run beside its own writes - one that reads tables, and so sees
+/// what the statement has written so far: compiled as the body of a block, as
+/// a MERGE is, where the function is a routine of the same request.
+///
+/// The types of its `?`s are read off a stand-in, the same statement with a
+/// NULL of the function's type for each call.
+fn plan_called_write(kw: &str, sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let dbr = db.as_ref()?;
+    let verb = match kw {
+        "INSERT" => 1,
+        // (UpdateOrInsertNode sets TYPE_INSERT)
+        "UPDATE" if sql.split_whitespace().nth(1).is_some_and(|w| w.eq_ignore_ascii_case("OR")) => 1,
+        "UPDATE" => 2,
+        "DELETE" => 3,
+        _ => return None,
+    };
+    let target = dml_table_name(sql)?;
+    // (a column twice is -206 on the engine; the compiler takes it)
+    let masked = mask_literals(&sql.to_ascii_uppercase());
+    let assigned: Vec<Option<String>> = match verb {
+        2 => {
+            let from = find_word(&masked, "SET", 0)? + "SET".len();
+            let to = find_word(&masked, "WHERE", from).unwrap_or(sql.len());
+            split_set_list(&sql[from..to]).iter().map(|a| a.split_once('=').and_then(|(c, _)| canon_ident(c.trim()))).collect()
+        }
+        _ => masked
+            .find('(')
+            .filter(|o| ["VALUES", "SELECT"].iter().all(|w| find_word(&masked, w, 0).is_none_or(|k| k > *o)))
+            .and_then(|o| Some((o, matching_paren(masked.as_bytes(), o)?)))
+            .map(|(o, c)| split_set_list(&sql[o + 1..c]).iter().map(|c| canon_ident(c.trim())).collect())
+            .unwrap_or_default(),
+    };
+    if assigned.iter().enumerate().any(|(i, c)| c.is_some() && assigned[..i].contains(c)) {
+        return None;
+    }
+    let written;
+    let sql = if verb > 1 && is_view(dbr, &target) {
+        VIEW_BASE_TEXT.with(|t| t.borrow_mut().take());
+        let calls = FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+        build_dml(kw, sql, false, db);
+        FN_CALLS.with(|l| *l.borrow_mut() = calls);
+        written = VIEW_BASE_TEXT.with(|t| t.borrow_mut().take()).filter(|(_, whole)| *whole)?.0;
+        // (one with triggers of its own is no rewriting)
+        if dml_table_name(&written).is_none_or(|t| is_view(dbr, &t)) {
+            return None;
+        }
+        &written[..]
+    } else {
+        sql
+    };
+    let (marked, n) = mark_merge_params(sql);
+    let slots = if n == 0 {
+        Vec::new()
+    } else {
+        let saved = (FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut())), PREPARE_REFUSAL.with(|r| r.borrow_mut().take()));
+        let (text, asked) = calls_stood_for(sql, db)?;
+        let stood = build_dml(kw, &text, false, db);
+        FN_CALLS.with(|l| *l.borrow_mut() = saved.0);
+        PREPARE_REFUSAL.with(|r| *r.borrow_mut() = saved.1);
+        let (_, own) = stood.filter(|(p, _)| !matches!(p, Plan::Refused | Plan::RefusedEval(_) | Plan::InsertRefused(_)))?;
+        let mut own = own.into_iter();
+        let slots: Vec<Descriptor> = asked.into_iter().map(|a| a.or_else(|| own.next())).collect::<Option<_>>()?;
+        if own.next().is_some() || slots.len() != n || !slots.iter().all(merge_slot_plain) {
+            return None;
+        }
+        slots
+    };
+    let blr = merge_compiled(&marked, &slots, db)?;
+    let names: Vec<String> = (0..n).map(|i| format!("{}{}", MERGE_PARAM_MARK, i)).collect();
+    // (a name of no such column, and the like, is the planner's to refuse)
+    if !routine_names_ok(&format!("AS BEGIN {}; END", sql), db, &blr, "FC$BLOCK", &names) {
+        return None;
+    }
+    Some((Plan::CalledWrite { verb, target, blr, slots: slots.clone() }, slots))
+}
+
+/// The statement with each call of a stored function replaced by a NULL of
+/// the type it returns; and for each `?`, in order, the type a call's
+/// argument gives it - its parameter's where it is the argument - or None
+/// for one the statement types.
+fn calls_stood_for(sql: &str, database: &Option<Database>) -> Option<(String, Vec<Option<Descriptor>>)> {
+    let sigs = user_function_sigs(database.as_ref()?);
+    let masked = mask_literals(sql);
+    let mut asked = Vec::new();
+    let mut out = String::with_capacity(sql.len());
+    let b = sql.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\'' || b[i] == b'"' {
+            let end = sql[i + 1..].find(b[i] as char).map_or(b.len(), |e| i + 1 + e + 1);
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        }
+        if !word(b[i]) || i > 0 && (word(b[i - 1]) || b[i - 1] == b'.') {
+            let c = sql[i..].chars().next()?;
+            if c == '?' {
+                asked.push(None);
+            }
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        }
+        let end = (i..b.len()).find(|&k| !word(b[k])).unwrap_or(b.len());
+        let open = end + (sql[end..].len() - sql[end..].trim_start().len());
+        let name = sql[i..end].to_ascii_uppercase();
+        let (Some((ret, _, _)), Some(b'(')) = (sigs.get(&name), b.get(open)) else {
+            out.push_str(&sql[i..end]);
+            i = end;
+            continue;
+        };
+        let close = matching_paren(masked.as_bytes(), open)?;
+        let types = USER_FN_PARAMS.with(|m| m.borrow().get(&name).cloned()).unwrap_or_default();
+        for (k, a) in split_set_list(&sql[open + 1..close]).iter().enumerate() {
+            if a.trim() == "?" {
+                asked.push(Some(*types.get(k)?));
+            } else if mask_literals(a).contains('?') {
+                let (a, inner) = calls_stood_for(a, database)?;
+                let (p, own) = plan_query(&format!("SELECT {} FROM RDB$DATABASE", a), database);
+                if matches!(p, Plan::Refused | Plan::RefusedEval(_)) {
+                    return None;
+                }
+                let mut own = own.into_iter();
+                for d in inner {
+                    asked.push(Some(d.or_else(|| own.next())?));
+                }
+            }
+        }
+        out.push_str(&format!("CAST(NULL AS {})", desc_type_sql_cs(ret)));
+        i = close + 1;
+    }
+    Some((out, asked))
 }
 
 /// A slot's type as the compiled block's input declares it: text in the
@@ -147751,16 +147958,7 @@ fn merge_exec(
         }
     }
     if let (Some(blr), None, Some(values)) = (blr, &affected, values) {
-        let names: Vec<String> = (0..values.len()).map(|i| format!("{}{}", MERGE_PARAM_MARK, i)).collect();
-        let descs: Vec<Descriptor> = param_slots.iter().map(|s| merge_block_desc(&s.0)).collect();
-        let meta = ProcMeta {
-            ins: block_in_params(&names, &descs),
-            outs: Vec::new(),
-            source: String::new(),
-            body_at: None,
-            prc_type: None,
-            is_function: false,
-        };
+        let meta = statement_block_meta(param_slots);
         match run_block_blr(database, &(blr.clone(), DebugMap::default()), &meta, &values) {
             Ok(_) => return Ok(fire_crab_exe::merge_counts()),
             Err(ProcErr { status: Some(e), .. }) => {
@@ -149315,6 +149513,9 @@ fn exec_psql_stmt_inner(
                 let dests: Vec<Option<CastTarget>> =
                     into.iter().map(|n| f.types.get(*n as usize).copied().flatten()).collect();
                 let (plan, calls) = psql_plan_into(&q, db, &dests)?;
+                if db.as_ref().is_some_and(|d| loop_moves_its_calls(d, body, &calls)) {
+                    return Err(PsqlStop::Unsupported);
+                }
                 let cols: Vec<String> = output_cols_of(&plan).iter().map(|c| c.name.to_ascii_uppercase()).collect();
                 (psql_plan_rows_then(&plan, &calls, db, ctx, *src_off)?, plan_out_cs(&plan), cols, cursor_colls(&plan))
             };
@@ -154579,6 +154780,88 @@ fn user_fn_pure(db: &Database, name: &str, seen: &mut Vec<String>) -> bool {
     user_fn_keeps_to(db, name, &FN_WRITES, seen) && user_fn_keeps_to(db, name, &FN_READS, &mut Vec::new())
 }
 
+/// Does this stored function answer the same to the same arguments while the
+/// tables it reads stay as they are ([fire_crab_exe::steady_function]) - and
+/// does it read any?
+fn user_fn_steady(db: &Database, name: &str) -> bool {
+    *db.meta_memo("fn-steady", name, || {
+        fire_crab_exe::steady_function(&db.bytes(), db.page_size, name).is_some_and(|reads| !reads.is_empty())
+            && load_function(db, name).is_some_and(|m| !m.source.to_ascii_uppercase().contains("DETERMINISTIC"))
+    })
+}
+
+/// May [memo_fn_rows] answer these calls: is the value of each its arguments'
+/// alone, while the statement runs?
+fn fns_memoable(db: &Database, calls: &[FnCall]) -> bool {
+    calls.iter().all(|c| user_fn_pure(db, &c.name, &mut Vec::new()) || user_fn_steady(db, &c.name))
+}
+
+/// Does a loop's body write what a function in the loop's query reads? The
+/// engine calls it at each row, after what the body has done with those before
+/// it; the rows here are all read first.
+fn loop_moves_its_calls(db: &Database, body: &TrigStmt, calls: &[FnCall]) -> bool {
+    /// the tables the body writes; None, any
+    fn writes(s: &TrigStmt, db: &Database, out: &mut Vec<String>) -> Option<()> {
+        match s {
+            TrigStmt::Store { table, .. } | TrigStmt::Update { table, .. } | TrigStmt::Delete { table, .. } => {
+                out.push(table.clone());
+            }
+            TrigStmt::ForSelect { body, .. } | TrigStmt::While { body, .. } | TrigStmt::ForRange { body, .. } => writes(body, db, out)?,
+            TrigStmt::If { then, otherwise, .. } => {
+                writes(then, db, out)?;
+                if let Some(e) = otherwise {
+                    writes(e, db, out)?;
+                }
+            }
+            TrigStmt::Block { stmts, handlers, .. } => {
+                for st in stmts.iter().chain(handlers.iter().map(|(_, h)| h)) {
+                    writes(st, db, out)?;
+                }
+            }
+            TrigStmt::CallProc { .. }
+            | TrigStmt::Call { .. }
+            | TrigStmt::ExecStmt { .. }
+            | TrigStmt::ForExecStmt { .. }
+            | TrigStmt::DmlInto { .. }
+            | TrigStmt::Autonomous { .. } => return None,
+            _ => {}
+        }
+        Some(())
+    }
+    if calls.iter().all(|c| user_fn_pure(db, &c.name, &mut Vec::new())) {
+        return false;
+    }
+    let mut written = Vec::new();
+    if writes(body, db, &mut written).is_none() {
+        return true;
+    }
+    if written.is_empty() {
+        return false;
+    }
+    let image = db.bytes();
+    let of = |t: &String| fire_crab_ods::catalog::resolve_relation(&image, db.page_size, &catalog_name(t));
+    let triggers = |t: &str| {
+        let none: &[String] = &[];
+        [DmlGuard::Insert, DmlGuard::Update(none), DmlGuard::Delete].iter().any(|g| user_triggers(db, t, g).is_none_or(|t| !t.is_empty()))
+    };
+    calls.iter().any(|c| match fire_crab_exe::steady_function(&image, db.page_size, &c.name) {
+        // (a view, or a table with a trigger, may write another)
+        Some(reads) => written.iter().any(|t| {
+            of(t).is_none_or(|r| reads.contains(&r)) || !reads.is_empty() && triggers(&catalog_name(t))
+        }),
+        None => !user_fn_pure(db, &c.name, &mut Vec::new()),
+    })
+}
+
+type SteadyVals = (u64, std::collections::HashMap<(String, String), Value>);
+
+thread_local! {
+    /// The values of such functions, for one request of the client's (nothing
+    /// is written while a fetch goes on, and the next begins anew) and for the
+    /// file as it was, by its stamp.
+    static STEADY_VALS: std::cell::RefCell<SteadyVals> = std::cell::RefCell::new(Default::default());
+}
+
 /// The words of a body that writes, and of one that reads (or draws, or sets a
 /// context) beyond its arguments.
 const FN_WRITES: [&str; 7] = ["INSERT", "UPDATE", "DELETE", "MERGE", "EXECUTE", "POST_EVENT", "AUTONOMOUS"];
@@ -154886,8 +155169,29 @@ fn run_user_fn_call(
         };
         argv.push(lazy_fn_eval(database, calls, args, ctx, values, &|| a.eval(values))?);
     }
+    let steady = database.as_ref().filter(|db| user_fn_steady(db, &c.name)).map(|db| (db.bytes().stamp(), (c.name.clone(), format!("{:?}", argv))));
+    if let Some((stamp, key)) = &steady {
+        let kept = STEADY_VALS.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.0 != *stamp || k.1.len() >= fire_crab_exe::KEPT_VALUES {
+                *k = (*stamp, Default::default());
+            }
+            k.1.get(key).cloned()
+        });
+        if let Some(v) = kept {
+            return Ok(v);
+        }
+    }
     let saved = FN_VALS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     let v = run_user_fn_body(database, c, &argv, ctx);
+    if let (Some((stamp, key)), Ok(v)) = (steady, &v) {
+        STEADY_VALS.with(|k| {
+            let mut k = k.borrow_mut();
+            if k.0 == stamp {
+                k.1.insert(key, v.clone());
+            }
+        });
+    }
     FN_VALS.with(|m| *m.borrow_mut() = saved);
     v
 }
@@ -157168,11 +157472,17 @@ impl VerdictCx<'_> {
 
     /// A DML statement the body renders: planned, not run
     fn dml(&self, sql: &str, kind: DmlKind) -> Result<(), BlockVerdict> {
+        // (the calls it meets are the block's, not the statement's prepared)
+        let calls = FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+        let flags = (FN_LEXED.with(|f| f.get()), FN_NESTED.with(|f| f.get()));
         let planned = match kind {
             DmlKind::Insert => plan_insert(sql, self.db),
             DmlKind::Update => plan_update(sql, self.db),
             DmlKind::Delete => plan_delete(sql, self.db),
         };
+        FN_CALLS.with(|l| *l.borrow_mut() = calls);
+        FN_LEXED.with(|f| f.set(flags.0));
+        FN_NESTED.with(|f| f.set(flags.1));
         match planned {
             Some((Plan::Refused | Plan::RefusedEval(_), _)) | None => Err(BlockVerdict::Refuse { certain: false }),
             Some((_, params)) if !params.is_empty() => Err(BlockVerdict::Refuse { certain: false }),
@@ -163878,7 +164188,46 @@ fn resolve_having(
 // Each handle now owns its working set. The op-loop keeps ONE set live
 // in locals - every arm reads them directly, unchanged - and swaps it
 // against this map whenever an op names a different statement.
+thread_local! {
+    /// the rows sent of the live statement since it was executed, for
+    /// `isc_info_req_select_count`; [fire_crab_exe::loop_rows] is what a
+    /// block's own loops read
+    static SENT_ROWS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many records the statement `sql` selected: a query, the rows sent; a
+/// write, the rows its loop read - none for an INSERT of VALUES; a block, the
+/// rows of its loops (measured on engine 2182).
+fn selected_count(sql: &str, (ins, upd, del): (i32, i32, i32)) -> i32 {
+    let up = mask_literals(&strip_sql_comments(sql).to_ascii_uppercase());
+    let mut words = up.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty());
+    match (words.next().unwrap_or(""), words.next().unwrap_or("")) {
+        ("UPDATE", "OR") => upd,
+        ("UPDATE" | "DELETE", _) => upd + del,
+        ("MERGE", _) => match fire_crab_exe::loop_rows(0) {
+            0 => ins + upd + del,
+            n => {
+                fire_crab_exe::loop_rows(n);
+                n
+            }
+        },
+        ("INSERT", _) => match find_word(&up, "SELECT", 0) {
+            Some(s) if find_word(&up, "VALUES", 0).is_none_or(|v| s < v) => ins,
+            _ => 0,
+        },
+        ("EXECUTE", "BLOCK") => {
+            let n = fire_crab_exe::loop_rows(0);
+            fire_crab_exe::loop_rows(n);
+            n
+        }
+        ("EXECUTE", _) => 0,
+        _ => SENT_ROWS.with(|c| c.get()),
+    }
+}
+
 struct StmtSlot {
+    /// ([SENT_ROWS], and the loops' rows)
+    selected: (i32, i32),
     sql: String,
     plan: std::rc::Rc<Plan>,
     params: std::rc::Rc<Vec<Descriptor>>,
@@ -163927,6 +164276,7 @@ fn switch_stmt(
         bound: std::mem::take(bound),
         last_dml: *last_dml,
         fn_calls: std::mem::take(fn_calls),
+        selected: (SENT_ROWS.with(|c| c.replace(0)), fire_crab_exe::loop_rows(0)),
     };
     if !parked.sql.is_empty() {
         slots.insert(*cur, parked);
@@ -163939,6 +164289,8 @@ fn switch_stmt(
             *bound = sl.bound;
             *last_dml = sl.last_dml;
             *fn_calls = sl.fn_calls;
+            SENT_ROWS.with(|c| c.set(sl.selected.0));
+            fire_crab_exe::loop_rows(sl.selected.1);
         }
         // a handle the client allocated but never prepared
         None => {
@@ -165047,6 +165399,7 @@ fn after_auth(
             Err(_) => break,
         };
         if std::env::var("FC_SRV_TRACE").is_ok() { eprintln!("[srv] op-loop got op = {}", op); }
+        STEADY_VALS.with(|k| k.borrow_mut().1.clear());
         settle_exec(last_op);
         last_op = op;
         trace_op(op);
@@ -166055,6 +166408,40 @@ fn after_auth(
                             }),
                         }
                     }) };
+                    // a write that calls a stored function, where the planner
+                    // has no way to run it beside the writing
+                    let calls_reader = returning.is_none()
+                        && kw != "MERGE"
+                        && planned.as_ref().is_none_or(|(p, _)| {
+                            matches!(&**p, Plan::Refused | Plan::RefusedEval(EvalErr::Unsupported))
+                                || FN_CALLS.with(|l| {
+                                    let calls = l.borrow();
+                                    !calls.is_empty() && !dml_fn_plannable(p, &calls, &database)
+                                })
+                        })
+                        && database.as_ref().is_some_and(|db| {
+                            let up = call_text(&dml_sql);
+                            user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n))
+                        });
+                    let compiled = match (calls_reader, database.as_ref()) {
+                        (true, Some(db)) => db.stmts.plan_if(
+                            gen,
+                            &format!("called:{}", dml_sql),
+                            || plan_called_write(kw, &dml_sql, &database),
+                            || true,
+                        ),
+                        _ => None,
+                    };
+                    let planned = match compiled {
+                        Some(c) => {
+                            FN_CALLS.with(|l| l.borrow_mut().clear());
+                            FN_LEXED.with(|f| f.set(false));
+                            PREPARE_REFUSAL.with(|r| *r.borrow_mut() = None);
+                            clear_plan_read_rows();
+                            Some(c)
+                        }
+                        None => planned,
+                    };
                     // A LATE INSERT .. SELECT ([plan_insert_select_late]) runs
                     // again at execute for its count alone: with RETURNING it
                     // would hand back no rows, so it stays refused (inselcond
@@ -166279,6 +166666,9 @@ fn after_auth(
                     SEMANTIC_SCAN_ARMED.with(|a| a.set(false));
                     LEX_USER_FNS.with(|a| a.set(false));
                     fn_calls = std::rc::Rc::new(FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut())));
+                    if matches!(&*p, Plan::ExecBlock { .. }) {
+                        fn_calls = Default::default();
+                    }
                     let p = if !calls_fn || fn_plannable(&p, &fn_calls, &database) { p } else { std::rc::Rc::new(Plan::Refused) };
                     stmt_sql = written_sql;
                     // the window's parameters join the describe where the
@@ -166373,6 +166763,8 @@ fn after_auth(
                 let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt
                 use_stmt!(h);
                 EXEC_HANDLE.with(|x| x.set(Some(h)));
+                SENT_ROWS.with(|c| c.set(0));
+                fire_crab_exe::loop_rows(0);
                 cursors.remove(&h); // a fresh execute opens a fresh cursor
                 scroll.remove(&h);
                 // ...and a fresh execute runs the PREPARED plan, not what
@@ -166591,6 +166983,7 @@ fn after_auth(
                         | Plan::Returning { .. }
                         | Plan::InsertSelect { .. }
                         | Plan::Merge { .. }
+                        | Plan::CalledWrite { .. }
                         | Plan::TxControl { .. }
                         | Plan::Savepoint { .. }
                         | Plan::Update { .. }
@@ -167123,7 +167516,7 @@ fn after_auth(
                             last_dml = match (&e, &*plan) {
                                 (ExecErr::Eval(_), Plan::Update { .. }) => (0, dml_progress(), 0),
                                 (ExecErr::Eval(_), Plan::Delete { .. }) => (0, 0, dml_progress()),
-                                (ExecErr::Eval(_), Plan::InsertSelect { .. } | Plan::Merge { .. }) => DML_FAILED.with(|c| c.get()),
+                                (ExecErr::Eval(_), Plan::InsertSelect { .. } | Plan::Merge { .. } | Plan::CalledWrite { .. }) => DML_FAILED.with(|c| c.get()),
                                 _ => (0, 0, 0),
                             };
                             if let (ExecErr::Eval(_), Plan::Update { gen_filter: Some(_), .. } | Plan::Delete { gen_filter: Some(_), .. }, Some(d)) =
@@ -167458,6 +167851,7 @@ fn after_auth(
                         continue;
                     };
                     let ctx = SessionCtx { user, attach_id };
+                    fire_crab_exe::no_counts();
                     match run_execute_block(
                         &mut database,
                         &source,
@@ -167467,7 +167861,10 @@ fn after_auth(
                         &block_args,
                         blr.as_ref(),
                     ) {
-                        Ok(()) => respond(&mut s, &mut enc, resp_tx)?,
+                        Ok(()) => {
+                            last_dml = fire_crab_exe::merge_counts();
+                            respond(&mut s, &mut enc, resp_tx)?
+                        }
                         Err(e) => {
                             if std::env::var("FC_SRV_TRACE").is_ok() {
                                 eprintln!("[srv] execute block failed: {}", e);
@@ -167630,7 +168027,7 @@ fn after_auth(
                 // `stmt_sql` is this HANDLE's text - [switch_stmt] restored
                 // it at the use_stmt! above, beside the plan
                 note_plan_text_for(&items, &plan, &database, &stmt_sql);
-                let info = answer_info_sql(&items, &*plan, last_dml, stmt_for_update(&stmt_sql));
+                let info = answer_info_sql(&items, &*plan, last_dml, if items.contains(&23) { selected_count(&stmt_sql, last_dml) } else { 0 }, stmt_for_update(&stmt_sql));
                 let mut w = W::default();
                 w.int(OP_RESPONSE).int(0).int(0).int(0).bytes(&info).int(0);
                 w.send(&mut s, &mut enc)?;
@@ -168117,9 +168514,7 @@ fn after_auth(
                     // runs through the memo, for pure calls ([memo_fn_rows])
                     let rows = match materialise_user_fn_rows(&mut database, &*plan, &calls, &bound_args, &ctx) {
                         Err(EvalErr::Unsupported)
-                            if database.as_ref().is_some_and(|db| {
-                                calls.iter().all(|c| user_fn_pure(db, &c.name, &mut Vec::new()))
-                            }) =>
+                            if database.as_ref().is_some_and(|db| fns_memoable(db, &calls)) =>
                         {
                             memo_fn_rows(&mut database, &*plan, &calls, &bound_args, &ctx)
                         }
@@ -168195,6 +168590,8 @@ fn after_auth(
                             }
                         }
                     }
+                    // (a row served again is not selected again)
+                    SENT_ROWS.with(|c| c.set(st.rows.len() as i32));
                     match err {
                         Some(e) => write_eval_error(&mut w, &e),
                         None => {
@@ -170207,6 +170604,8 @@ fn after_auth(
                 let h = lazy_obj(read_int(&mut s, &mut dec)?); // stmt
                 use_stmt!(h);
                 EXEC_HANDLE.with(|x| x.set(Some(h)));
+                SENT_ROWS.with(|c| c.set(0));
+                fire_crab_exe::loop_rows(0);
                 cursors.remove(&h); // a fresh execute opens a fresh cursor
                 scroll.remove(&h);
                 // ...and a fresh execute runs the PREPARED plan, not what

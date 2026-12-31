@@ -215,6 +215,31 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-31 — functions that read tables, called anywhere (`exe`, `wire`)
+
+**Converted**
+- A plain `UPDATE`, `DELETE`, `INSERT .. SELECT` or `UPDATE OR INSERT` that calls a stored function which reads
+  tables. It is compiled and run row by row, so the function sees what the statement has written so far. A write
+  through a view whose text is all there is to it (no CHECK OPTION, no trigger) is compiled over its base table.
+- A loop that writes is refused for the functions in its query only where one of them reads a table the loop writes
+  and the order of the reads is not known; it was refused for a function that reads any table.
+- Such functions in joins, derived tables, views, UNIONs, windows and correlated subqueries: 182 of 304 queries
+  refused, 2 now. A function, or a subquery, that answers BOOLEAN is a condition: `IIF(F(ID), 1, 0)`.
+- `isc_info_req_select_count`, 0 until now: the rows sent of a query, the rows the loop of a write read, the rows of
+  a block's loops. An EXECUTE BLOCK reports its writes. The four counters come in the engine's order.
+
+**Fixed**
+- `FOR SELECT F(..) FROM T .. DO UPDATE T ..`, interpreted, called F for every row before the body ran for the first:
+  the engine calls it at each row, after the updates of the rows before. Refused where F reads what the body writes.
+- An EXECUTE BLOCK that holds an UPDATE with such a function was refused at its prepare.
+
+**Faster**
+- The value of a function that only reads is kept for the same arguments while the tables it reads stay as they are
+  (`steady_function`): 100,000 calls over 10 different arguments 1190 -> 126 ms, the engine 310. A table's description,
+  its columns' and its defaults are read once, not at each call.
+
+- Gate `fncalls`.
+
 ## v0.5.96 — 2026-12-31
 
 A quoted name may hold any characters. A transaction starts without looking at every

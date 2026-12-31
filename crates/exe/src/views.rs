@@ -738,6 +738,35 @@ impl Walk for Named<'_> {
     }
 }
 
+struct Read(Vec<String>);
+
+impl Walk for Read {
+    fn stream(&mut self, s: &mut Stream) {
+        if let Stream::Relation { name, .. } = s {
+            self.0.push(name.trim_end().to_string());
+        }
+    }
+    fn side(&mut self, s: &mut JoinSource) {
+        if let JoinSource::Rel(r) = s {
+            self.0.push(r.name.trim_end().to_string());
+        }
+    }
+}
+
+/// The relations `body` reads, anywhere in it.
+pub(crate) fn relations_read(body: &Stmt) -> Vec<String> {
+    let mut w = Read(Vec::new());
+    stmt(&mut w, &mut body.clone());
+    w.0.sort();
+    w.0.dedup();
+    w.0
+}
+
+/// ...and those of one query.
+pub(crate) fn relations_of_query(rse: &Rse) -> Vec<String> {
+    relations_read(&Stmt::For(None, rse.clone(), Box::new(Stmt::Begin(Vec::new()))))
+}
+
 /// Does `req` read one of the relations `names`?
 pub fn reads_one_of(req: &mut Request, names: &std::collections::HashSet<String>) -> bool {
     let mut w = Named(names, false);

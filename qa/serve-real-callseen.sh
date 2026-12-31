@@ -12,7 +12,7 @@ FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 PORT="${1:-4753}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 D="/tmp/fbhandson"
-REFUSED=52
+REFUSED=31
 if [ -z "${FCPY:-}" ]; then echo "SKIP callseen: no FCPY"; exit 0; fi
 here=$(cd "$(dirname "$0")" && pwd)
 FC_SRV_TRACE=1 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >/tmp/fc-serve-callseen.log 2>&1 &

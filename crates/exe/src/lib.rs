@@ -822,15 +822,7 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
         && rse.skip.is_none()
         && rse.project.is_empty();
     let simple = !outside && one;
-    let mut calls = Vec::new();
-    for (i, _) in text.match_indices("Function(\"") {
-        let mut names = text[i + "Function(".len()..].split('"').skip(1).step_by(2).map(str::to_string);
-        let first = names.next().unwrap_or_default();
-        match text[..i].ends_with("Sub") {
-            true => calls.push((None, first)),
-            false => calls.push((Some(first), names.next().unwrap_or_default())),
-        }
-    }
+    let calls = calls_in(&text);
     let mut assigned = Default::default();
     assigned_in(body, &mut assigned);
     // (a subquery's value that is the loop's own does not move)
@@ -847,6 +839,28 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let moving = moving || writes && suspends && again.contains("Union {");
     let again = again.into();
     LoopFacts { outside, simple, moving, suspends, writes, walks, again, one, calls }
+}
+
+/// The functions called in what a debug text shows (one of a nested declaration
+/// without a package).
+fn calls_in(text: &str) -> Vec<(Option<String>, String)> {
+    let mut calls = Vec::new();
+    for (i, _) in text.match_indices("Function(\"") {
+        let mut names = text[i + "Function(".len()..].split('"').skip(1).step_by(2).map(str::to_string);
+        let first = names.next().unwrap_or_default();
+        match text[..i].ends_with("Sub") {
+            true => calls.push((None, first)),
+            false => calls.push((Some(first), names.next().unwrap_or_default())),
+        }
+    }
+    calls
+}
+
+/// The string a debug text begins with.
+fn quoted_debug(text: &str) -> Option<String> {
+    let rest = text.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    (!rest[..end].contains('\\')).then(|| rest[..end].to_string())
 }
 
 /// A record's version: the request's own, erased (`Some(None)`), or none of
@@ -1063,13 +1077,29 @@ pub fn set_connection(id: Option<i64>) {
 }
 
 thread_local! {
-    /// what the MERGE of the request run last did: rows inserted, updated,
-    /// deleted (a trigger's MERGE is not counted)
+    /// what the body of the request run last did: rows inserted, updated,
+    /// deleted (not a trigger's, nor a called routine's)
     static MERGED: std::cell::Cell<(i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
-/// The rows inserted, updated and deleted by the MERGEs that stood in the body
-/// of the writing request run last.
+thread_local! {
+    static LOOP_ROWS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows the loops of the requests of this thread have served since it was
+/// last set to `to` (Cursor.cpp, `req_records_selected`); what a function or a
+/// trigger reads is its own request's.
+pub fn loop_rows(to: i32) -> i32 {
+    LOOP_ROWS.with(|c| c.replace(to))
+}
+
+/// [merge_counts] starts again.
+pub fn no_counts() {
+    MERGED.with(|m| m.set((0, 0, 0)));
+}
+
+/// The rows inserted, updated and deleted by the statements that stood in the
+/// body of the writing request run last.
 pub fn merge_counts() -> (i32, i32, i32) {
     MERGED.with(|m| m.get())
 }
@@ -8283,6 +8313,9 @@ struct KeptReads {
 struct Called {
     routine: SubRoutine,
     deterministic: bool,
+    /// its body as a debug text, and the relations it reads
+    text: String,
+    reads: Vec<String>,
 }
 
 /// See [Exec::written_keys]: the column's scale, and the records by value.
@@ -8393,6 +8426,11 @@ struct Exec<'a> {
     /// the values of the calls the engine makes once in a request
     /// ([Exec::call_stored]), by the address of the call's name
     called_once: std::collections::HashMap<usize, (u64, Value)>,
+    /// the values of functions that only read ([steady_function]), by the
+    /// function and its arguments
+    steady_values: std::collections::HashMap<(usize, String), Value>,
+    /// (its address names it as long as it is held)
+    steady_held: Vec<std::rc::Rc<Called>>,
     /// the values of the [Stmt::Modify] about to run, worked out ahead
     ready: Option<Vec<Value>>,
     /// triggers running now, one inside another
@@ -8884,6 +8922,8 @@ fn bind_and_execute_mode_inner(
         begun: Vec::new(),
         as_begun: false,
         called_once: Default::default(),
+        steady_values: Default::default(),
+        steady_held: Vec::new(),
         ready: None,
         trigger_depth: 0,
         scratch: None,
@@ -9433,6 +9473,16 @@ impl<'a> Exec<'a> {
         if args.len() * 2 > slots.len() {
             return Err(format!("function {} called with too many arguments", qname));
         }
+        // (one that only reads what the request has not written to answers the
+        // same to the same arguments; what reads nothing is as soon run)
+        let steady = (!called.deterministic && !self.as_begun)
+            .then(|| steady_function(file, ps, &qname))
+            .flatten()
+            .filter(|reads| !reads.is_empty() && !reads.iter().any(|r| self.overlay.contains_key(r) || self.stored.contains(r)));
+        let key = steady.map(|_| (std::rc::Rc::as_ptr(&called) as usize, format!("{:?}", input)));
+        if let Some(v) = key.as_ref().and_then(|k| self.steady_values.get(k)) {
+            return Ok(v.clone());
+        }
         let begun = self.as_begun;
         if begun {
             self.change_seen();
@@ -9450,6 +9500,12 @@ impl<'a> Exec<'a> {
         }
         if let Some(at) = once {
             self.called_once.insert(at, (self.write_seq, v.clone()));
+        }
+        if let Some(k) = key.filter(|_| self.steady_values.len() < KEPT_VALUES) {
+            self.steady_values.insert(k, v.clone());
+            if !self.steady_held.iter().any(|h| std::rc::Rc::ptr_eq(h, &called)) {
+                self.steady_held.push(called);
+            }
         }
         Ok(v)
     }
@@ -9912,7 +9968,7 @@ impl<'a> Exec<'a> {
                 let judged = match (&**body, &rse.boolean) {
                     (Stmt::Merge(..), Some(b)) => {
                         let facts = self.facts_of(rse, body);
-                        self.calls_a_reader(&facts)?.then_some(b)
+                        self.calls_a_reader(&facts, body)?.then_some(b)
                     }
                     _ => None,
                 };
@@ -10018,6 +10074,9 @@ impl<'a> Exec<'a> {
                             }
                             continue;
                         }
+                    }
+                    if self.trigger_depth == 0 && FN_DEPTH.with(|c| c.get()) == 0 {
+                        LOOP_ROWS.with(|c| c.set(c.get() + 1));
                     }
                     // (the walk takes its row off itself, as far as it must)
                     if walk.is_some() {
@@ -12756,17 +12815,18 @@ impl<'a> Exec<'a> {
         if let Some(known) = self.tables.get(name) {
             return known.clone();
         }
-        let read = || {
-            let rel = resolve_relation(self.file, self.page_size, name)?;
-            let formats = relation_or_system_formats(self.file, self.page_size, rel, name);
+        let (file, ps) = (self.file, self.page_size);
+        // (kept from request to request: a function called at each row is one)
+        let table = fire_crab_ods::memo::memo(file, "exe::table", name, || {
+            let rel = resolve_relation(file, ps, name)?;
+            let formats = relation_or_system_formats(file, ps, rel, name);
             let descs = formats.iter().max_by_key(|(n, _)| *n)?.1.clone();
             let mut fids = std::collections::HashMap::new();
-            for c in relation_columns(self.file, self.page_size, name) {
+            for c in relation_columns(file, ps, name) {
                 fids.entry(c.name.trim_end().to_string()).or_insert(c.field_id as usize);
             }
             Some(std::rc::Rc::new(Table { rel, formats, descs, fids }))
-        };
-        let table = read();
+        });
         self.tables.insert(name.to_string(), table.clone());
         table
     }
@@ -13292,9 +13352,13 @@ impl<'a> Exec<'a> {
         std::mem::swap(&mut self.fixed_values, &mut kept.fixed_values);
     }
 
-    /// A write of the body's own MERGE is done ([merge_counts]).
+    /// A write of a MERGE (`own`) or of another statement is done ([merge_counts]).
     fn merge_did(&self, own: bool, (ins, upd, del): (i32, i32, i32)) {
-        if own && self.merged.len() == 1 {
+        let counted = match own {
+            true => self.merged.len() == 1,
+            false => self.merged.is_empty() && self.trigger_depth == 0 && FN_DEPTH.with(|c| c.get()) == 0,
+        };
+        if counted {
             MERGED.with(|m| {
                 let (i, u, d) = m.get();
                 m.set((i + ins, u + upd, d + del));
@@ -13461,33 +13525,131 @@ impl<'a> Exec<'a> {
     /// The pairs of a MERGE, before its conditions.
     fn open_unjudged(&mut self, rse: &Rse, body: &Stmt) -> Result<Vec<Vec<StreamFrame>>, String> {
         let pairs = Rse { boolean: None, ..rse.clone() };
-        if self.calls_a_reader(&loop_facts(&pairs, body))? {
+        if self.calls_a_reader(&loop_facts(&pairs, body), body)? {
             return Err("a MERGE whose source or ON calls a function that reads tables - unconverted".into());
         }
         self.copied(&pairs, |ex, r| ex.open_rse(r))
     }
 
-    /// Does the loop's query call a function that reads a table (or one that
-    /// calls another: what that reads is not looked for)?
-    fn calls_a_reader(&self, facts: &LoopFacts) -> Result<bool, String> {
-        let reads = |r: &Request| {
-            let text = format!("{:?}", r.body);
-            text.contains("Rse {") || text.contains("Function(")
-        };
-        for (package, name) in &facts.calls {
-            let reader = match package {
-                None => self.subs.iter().find(|s| s.function && s.name == *name).is_none_or(|s| reads(&s.request)),
-                Some(p) => {
-                    let qname = if p.is_empty() { name.clone() } else { format!("{}.{}", p, name) };
-                    let (file, ps) = (self.file, self.page_size);
-                    reads(&fire_crab_ods::memo::memo(file, "exe::called", &qname, || called_function(file, ps, &qname))?.routine.request)
-                }
-            };
-            if reader {
+    /// Does the loop's query call a function whose value the body may move:
+    /// one that reads a table the body writes? Where it is not known what the
+    /// body writes, or the function reads, it does.
+    fn calls_a_reader(&mut self, facts: &LoopFacts, body: &Stmt) -> Result<bool, String> {
+        if facts.calls.is_empty() {
+            return Ok(false);
+        }
+        let written = self.written_by(body);
+        let mut seen = Vec::new();
+        for call in &facts.calls {
+            if self.function_reads(call, written.as_deref(), &mut seen)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The tables a loop's body writes, where that is all it does to any: no
+    /// routine called, no trigger fired.
+    fn written_by(&mut self, body: &Stmt) -> Option<Vec<String>> {
+        let text = format!("{:?}", body);
+        if ["CallSub(", "Function("].iter().any(|w| text.contains(w)) && !self.calls_only_readers(&text) {
+            return None;
+        }
+        let mut out: Vec<String> = Vec::new();
+        for verb in ["Modify { relation: ", "Erase { relation: ", "Store { relation: "] {
+            for (i, _) in text.match_indices(verb) {
+                let name = quoted_debug(&text[i + verb.len()..])?;
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        if out.is_empty() || out.iter().any(|n| self.names_view(n) || self.table(n).is_none()) {
+            return None;
+        }
+        out.iter().all(|n| self.writable(n).is_ok_and(|w| w.triggers.is_empty() && w.referred.is_empty())).then_some(out)
+    }
+
+    fn names_view(&self, name: &str) -> bool {
+        let (file, ps) = (self.file, self.page_size);
+        fire_crab_ods::memo::memo(file, "exe::view_names", "", || std::rc::Rc::new(views::view_names(file, ps))).contains(name)
+    }
+
+    /// Are the calls in this text all of stored functions that write nothing?
+    fn calls_only_readers(&self, text: &str) -> bool {
+        // ([called_function] takes no other)
+        let (file, ps) = (self.file, self.page_size);
+        !text.contains("CallSub(")
+            && !text.contains("SubFunction(")
+            && calls_in(text).iter().all(|(package, name)| {
+                let p = package.as_deref().unwrap_or("");
+                let qname = if p.is_empty() { name.clone() } else { format!("{}.{}", p, name) };
+                fire_crab_ods::memo::memo(file, "exe::called", &qname, || called_function(file, ps, &qname)).is_ok()
+            })
+    }
+
+    fn function_reads(&mut self, call: &(Option<String>, String), written: Option<&[String]>, seen: &mut Vec<String>) -> Result<bool, String> {
+        let (package, name) = call;
+        let (text, reads) = match package {
+            None => match self.subs.iter().find(|s| s.function && s.name == *name) {
+                Some(s) => (format!("{:?}", s.request.body), views::relations_read(&s.request.body)),
+                None => return Ok(true),
+            },
+            Some(p) => {
+                let qname = if p.is_empty() { name.clone() } else { format!("{}.{}", p, name) };
+                if seen.contains(&qname) {
+                    return Ok(false);
+                }
+                let (file, ps) = (self.file, self.page_size);
+                let called = fire_crab_ods::memo::memo(file, "exe::called", &qname, || called_function(file, ps, &qname))?;
+                seen.push(qname);
+                (called.text.clone(), called.reads.clone())
+            }
+        };
+        let calls = calls_in(&text);
+        let Some(written) = written else { return Ok(text.contains("Rse {") || !calls.is_empty()) };
+        if text.contains("CallSub(") {
+            return Ok(true);
+        }
+        for n in reads {
+            if self.names_view(&n) || self.table(&n).is_none() || written.contains(&n) {
+                return Ok(true);
+            }
+        }
+        // (a stream of any other kind, a procedure's rows)
+        if text.contains("Procedure {") {
+            return Ok(true);
+        }
+        for c in &calls {
+            if self.function_reads(c, Some(written), seen)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Are a loop's rows sorted, and so all read and judged before the first
+    /// of them is there? In the order of an index they are not.
+    fn sorted_before(&mut self, rse: &Rse) -> bool {
+        // (a DISTINCT over a function's value is a sort of its own)
+        if rse.project.iter().any(|e| !matches!(e, Expr::Field(..))) {
+            return true;
+        }
+        let Some(first) = rse.sort.first() else { return false };
+        if !matches!(first.expr, Expr::Field(..)) {
+            // (an index may hold an expression, too)
+            let tables = views::relations_of_query(rse);
+            return tables.iter().all(|t| {
+                self.table(t).is_some_and(|t| !fire_crab_ods::btr::find_index_root(self.file, self.page_size, t.rel).is_some_and(|irt| {
+                    irt.live_entries().any(|e| {
+                        fire_crab_ods::btw::index_segments(self.file, self.page_size, t.rel, e.id, e.key_count as usize)
+                            .is_none_or(|(_, flags)| flags & fire_crab_ods::btw::IRT_EXPRESSION != 0)
+                    })
+                }))
+            });
+        }
+        let bare = Rse { boolean: None, first: None, skip: None, ..rse.clone() };
+        matches!(self.how_fetched(&bare), Ok(Some(Walk { along: None, sorted: true, .. })))
     }
 
     /// How a loop over these rows is read, where this executor knows it.
@@ -13499,8 +13661,11 @@ impl<'a> Exec<'a> {
         }
         let facts = self.facts_of(rse, body);
         // (a function's value moves with what the body writes)
-        let moving = facts.moving || facts.writes && !bindings.is_empty() && self.calls_a_reader(&facts)?;
+        let moving = facts.moving || facts.writes && !bindings.is_empty() && self.calls_a_reader(&facts, body)?;
         let called = moving && !facts.moving;
+        if called && !rse.lock && self.sorted_before(rse) {
+            return Ok(Some(Reading { fixed: true, ..Default::default() }));
+        }
         if called && (!facts.one || rse.lock || !rse.sort.is_empty()) {
             return Err("a loop that writes, its query calling a function that reads tables - unconverted".into());
         }
@@ -15447,13 +15612,11 @@ impl<'a> Exec<'a> {
         if let Some(d) = self.defaults.borrow().get(&rel) {
             return d.clone();
         }
-        let d = std::rc::Rc::new(
-            fire_crab_ods::relation_format_defaults(self.file, self.page_size, rel)
-                .into_iter()
-                .max_by_key(|(n, _)| *n)
-                .map(|(_, d)| d)
-                .unwrap_or_default(),
-        );
+        let (file, ps) = (self.file, self.page_size);
+        let d = fire_crab_ods::memo::memo(file, "exe::newest_defaults", &rel.to_string(), || {
+            let all = fire_crab_ods::relation_format_defaults(file, ps, rel);
+            std::rc::Rc::new(all.into_iter().max_by_key(|(n, _)| *n).map(|(_, d)| d).unwrap_or_default())
+        });
         self.defaults.borrow_mut().insert(rel, d.clone());
         d
     }
@@ -17534,24 +17697,28 @@ impl<'a> Exec<'a> {
                 (f, None)
             }
             None => {
-                let cols = relation_columns(self.file, self.page_size, rel_name);
-                // EXACT: a BLR field name is the catalog's own spelling
-                // (`"a"` beside A are two fields - a case-blind first
-                // match read A for "a", review-caught)
-                let col = cols
-                    .iter()
-                    .find(|c| c.name == *name)
-                    .ok_or_else(|| format!("field {} unknown", name))?;
-                let f = col.field_id as usize;
-                // A COMPUTED BY column has NO record bytes: its stored
-                // expression is evaluated over THIS row, with context 0
-                // bound to the relation - the engine's own numbering in
-                // RDB$COMPUTED_BLR (probed on the employee sample:
-                // EMPLOYEE.FULL_NAME is `last_name || ', ' || first_name`
-                // as `blr_field 0`, and a slot read answered NULL for
-                // every manager in ORG_CHART)
-                let c = computed_field_blr(self.file, self.page_size, rel_name, name)
-                    .map(|b| parse_value_blr(&b).map(std::rc::Rc::new));
+                let (file, ps) = (self.file, self.page_size);
+                let (f, c) = fire_crab_ods::memo::memo(file, "exe::field", &format!("{rel_name}\u{0}{name}"), || {
+                    let cols = relation_columns(file, ps, rel_name);
+                    // EXACT: a BLR field name is the catalog's own spelling
+                    // (`"a"` beside A are two fields - a case-blind first
+                    // match read A for "a", review-caught)
+                    let col = cols
+                        .iter()
+                        .find(|c| c.name == *name)
+                        .ok_or_else(|| format!("field {} unknown", name))?;
+                    let f = col.field_id as usize;
+                    // A COMPUTED BY column has NO record bytes: its stored
+                    // expression is evaluated over THIS row, with context 0
+                    // bound to the relation - the engine's own numbering in
+                    // RDB$COMPUTED_BLR (probed on the employee sample:
+                    // EMPLOYEE.FULL_NAME is `last_name || ', ' || first_name`
+                    // as `blr_field 0`, and a slot read answered NULL for
+                    // every manager in ORG_CHART)
+                    let c = computed_field_blr(file, ps, rel_name, name)
+                        .map(|b| parse_value_blr(&b).map(std::rc::Rc::new));
+                    Ok::<_, String>((f, c))
+                })?;
                 self.field_ids.entry(rel_name.to_string()).or_default().insert(name.to_string(), (f, c.clone()));
                 (f, c)
             }
@@ -19769,10 +19936,64 @@ fn function_row(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Re
     Err(format!("function {} not found", name))
 }
 
+/// The relations a stored function reads, with all it calls, where its value
+/// hangs on them and its arguments alone: it writes nothing, draws from no
+/// generator, and asks for nothing that answers anew (RAND, a context
+/// variable). Called again with the same arguments, while they stay as they
+/// are, it answers the same.
+pub fn steady_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Option<std::rc::Rc<Vec<u16>>> {
+    fn walk(file: &fire_crab_ods::Image, ps: usize, name: &str, seen: &mut Vec<String>, reads: &mut Vec<u16>) -> Option<()> {
+        if seen.iter().any(|s| s == name) {
+            return Some(());
+        }
+        seen.push(name.to_string());
+        let called = fire_crab_ods::memo::memo(file, "exe::called", name, || called_function(file, ps, name)).ok()?;
+        let up = called.text.to_ascii_uppercase();
+        const ANEW: [&str; 11] =
+            ["CALLSUB(", "SUBFUNCTION(", "SYSFN(\"RAND", "UUID", "CONTEXT\"", "\"NOW", "PROCEDURE {", "GENID", "RDB$", "MON$", "SEC$"];
+        if called.routine.request.writes || !called.routine.request.subs.is_empty() || ANEW.iter().any(|w| up.contains(w)) {
+            return None;
+        }
+        for t in &called.reads {
+            let rel = resolve_relation(file, ps, t)?;
+            if !reads.contains(&rel) {
+                reads.push(rel);
+            }
+        }
+        for (package, n) in calls_in(&called.text) {
+            let p = package?;
+            walk(file, ps, &if p.is_empty() { n } else { format!("{p}.{n}") }, seen, reads)?;
+        }
+        Some(())
+    }
+    fire_crab_ods::memo::memo(file, "exe::steady", name, || {
+        let mut reads = Vec::new();
+        walk(file, page_size, name, &mut Vec::new(), &mut reads).map(|_| std::rc::Rc::new(reads))
+    })
+}
+
+/// How many values of functions are kept at a time.
+pub const KEPT_VALUES: usize = 20_000;
+
 /// A stored function as [Exec::call_stored] runs it.
 fn called_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<std::rc::Rc<Called>, String> {
     let (blr, deterministic) = function_row(file, page_size, name)?;
-    let request = parse(&blr)?;
+    let mut request = parse(&blr)?;
+    let views = views::view_names(file, page_size);
+    if !views.is_empty() && views::reads_one_of(&mut request, &views) {
+        let behind = views::expand_views(file, page_size, &mut request)?;
+        let odd = |t: &String| {
+            resolve_relation(file, page_size, t).is_none_or(|rel| {
+                relation_or_system_formats(file, page_size, rel, t).iter().any(|(_, descs)| {
+                    // (a set or a collation compared by more than its bytes)
+                    descs.iter().any(|d| matches!(d.dtype, fire_crab_ods::format::dtype::TEXT | fire_crab_ods::format::dtype::VARYING) && !matches!(d.sub_type, 0 | 2..=4))
+                })
+            })
+        };
+        if behind.foreign_text || behind.tables.iter().any(odd) {
+            return Err("a function over a view with text of another set or collation - unconverted".into());
+        }
+    }
     if request.uses_generators {
         // (the caller may keep no generators)
         return Err("nested function uses a generator".into());
@@ -19782,7 +20003,8 @@ fn called_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) ->
         defaults.push(d.map(|blr| parse_default_expr(&blr)).transpose()?);
     }
     let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: true, request, defaults };
-    Ok(std::rc::Rc::new(Called { routine, deterministic }))
+    let (text, reads) = (format!("{:?}", routine.request.body), views::relations_read(&routine.request.body));
+    Ok(std::rc::Rc::new(Called { routine, deterministic, text, reads }))
 }
 
 /// Whether an argument's value is the same throughout a request.

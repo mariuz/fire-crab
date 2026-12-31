@@ -198,11 +198,15 @@ tests that met one:
 - [ ] A generator drawn over a join in more than one item (the engine evaluates the list right to left), under an
       ORDER BY (it draws for every row first), DISTINCT (twice a row), in a derived table or a view (only for the
       columns read above), or in a FOR SELECT of a PSQL body.
-- [ ] Stored functions in writes of a statement of its own: UPDATE, DELETE and INSERT .. SELECT of more than one row calling a
-      function that reads a table (the engine runs it between the rows; `SELECT CNT() FROM RDB$TYPES ROWS 3` inserts 0, 1, 2)
-      are refused, as `UPDATE OR INSERT` values that call one, and a VALUES list with DEFAULT or a `?` beside a call. A block, a
-      procedure and a MERGE run them (2026-12-31, `callseen`: 52 of 132 answers refused); a DETERMINISTIC one under an operator
-      of a SET, or in a condition, in a loop that writes is refused there.
+- [x] Stored functions in writes of a statement of its own: UPDATE, DELETE and INSERT .. SELECT of more than one row
+      calling a function that reads a table, and such functions in joins, derived tables, views, UNIONs and windows
+      (`qa/serve-real-fncalls.sh`).
+- [ ] ...left of it, refused (the gate counts them, 107): a function that WRITES called by a write or in a join; one
+      that selects from a procedure (stream verb 124 in `exe`); the write with RETURNING; into a view WITH CHECK OPTION;
+      `DELETE .. WHERE EXISTS (.. F(U.ID) ..)` where F reads the table deleted from; INSERT of a UNION; a DETERMINISTIC
+      function whose value changed; a VALUES list with DEFAULT beside a call; a function that returns a BLOB; one in the ON-less side of a LATERAL join.
+- [ ] A client that reads only part of a cursor: the engine sends a batch ahead, and counts it in
+      `isc_info_req_select_count`; this server counts what it has sent.
 - [ ] A domain's rule broken by a write to an OUTPUT parameter raises without the engine's `line: N, col: M`.
 - [x] The death by memory: a full scan held every record image (`core_2966`, 6 GB) - fixed 2026-12-16.
 - [x] The deaths under `core_5488_running_sttm_test.py` and `gh_8661_test.py` were memory after all: a join

@@ -365,10 +365,10 @@ both "8 INSERT .. VALUES RETURNING FZ(2) raises"   "INSERT INTO T (ID, V) VALUES
 both "8 INSERT .. SELECT RETURNING F1"             "INSERT INTO T (ID, V) SELECT ID + 10, V FROM T RETURNING F1(ID)" '[]' "$RT"
 both "8 CONTROL - a DML with no call"               "UPDATE T SET V = 'z' WHERE ID = 3" '[]' "$RT"
 both "8 CONTROL - a SELECT after the DML lexed a call" "SELECT ID FROM T WHERE ID = 1" '[]'
-echo "--- 8b RECORDED - an IMPURE function: the engine's calls see the statement's own writes"
+echo "--- 8b an IMPURE function: the engine's calls see the statement's own writes"
 # `DELETE FROM T WHERE ID < FC()`, FC counting T: the engine deletes ONE
-# row of three (the count falls as rows go); a pre-pass cannot reproduce it
-eng_only "8b DELETE .. WHERE ID < FC() - FC reads the target" "DELETE FROM T WHERE ID < FC()" '[]'
+# row of three (the count falls as rows go); compiled, and run row by row
+both "8b DELETE .. WHERE ID < FC() - FC reads the target" "DELETE FROM T WHERE ID < FC()" '[]'
 eng_only "8b an IMPURE call in a RETURNING list"     "UPDATE T SET N = 1 WHERE ID = 1 RETURNING FC()" '[]'
 
 echo "--- 9 THE MEMO: a PURE call in any other shape - derived tables, joins,"
@@ -398,10 +398,8 @@ both "9 an inner join's ON beside a key"            "SELECT T.ID, TI.ID FROM T J
 both "9 a LEFT JOIN's ON, written order"            "SELECT T.ID, TI.ID FROM T LEFT JOIN TI ON TI.ID = T.ID AND TI.ID <> 2 AND FZ(TI.ID) > 0 ORDER BY 1" '[]'
 both "9 a RIGHT JOIN's ON"                          "SELECT T.ID, TI.ID FROM T RIGHT JOIN TI ON F1(T.ID) = TI.ID ORDER BY 2" '[]'
 echo "--- 9b RECORDED"
-# an IMPURE call outside the per-row runners' shapes refuses at prepare -
-# the memo answers a call once per argument list, a reading function's
-# answer may move between rows
-eng_only "9b an impure call in a derived table"     "SELECT D.ID FROM (SELECT ID FROM T WHERE ID < FC()) D" '[]'
+# a function that only reads answers the same throughout a query: the memo's
+both "9b an impure call in a derived table"     "SELECT D.ID FROM (SELECT ID FROM T WHERE ID < FC()) D" '[]'
 
 echo "--- 10 a GENERATOR column beside a call: drawn per delivered row, before the select list"
 # (a generator is not transactional: every cell's draws - and its describe

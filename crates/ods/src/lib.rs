@@ -535,7 +535,7 @@ impl Image {
     }
 
     #[inline]
-    pub(crate) fn stamp(&self) -> u64 {
+    pub fn stamp(&self) -> u64 {
         self.stamp
     }
 
