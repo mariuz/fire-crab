@@ -2210,6 +2210,11 @@ pub fn rename_domain(
     if domain_exists(file, page_size, &new) {
         return Err(format!("domain {} already exists", new));
     }
+    // (a routine's BLR names it)
+    match object_dependents(file, page_size, &old, 9) {
+        0 => {}
+        n => return Err(format!("cannot delete DOMAIN: there are {} dependencies", n)),
+    }
 
     // the RDB$FIELDS row: patch RDB$FIELD_NAME in place
     let formats =
@@ -14331,6 +14336,17 @@ pub fn blr_names_resolve(
                     return Err(format!("Function unknown {}", f.trim()));
                 }
             }
+            crate::blr::DepEvent::Member { function, package, name, .. } if *function || check_procs => {
+                let known = match function {
+                    true => function_id(file, page_size, name, package),
+                    false => procedure_id_in_package(file, page_size, name, package),
+                };
+                // (the package compiled has members that are not stored yet)
+                if known.is_none() && package.trim() != own && package_exists(file, page_size, package) {
+                    let kind = if *function { "Function" } else { "Procedure" };
+                    return Err(format!("{kind} unknown {}.{}", package.trim(), name.trim()));
+                }
+            }
             _ => {}
         }
     }
@@ -17823,16 +17839,46 @@ fn create_package_with_ids(
     sys_insert(file, page_size, "RDB$PACKAGES", prel, &row)?;
     store_privileges(file, page_size, &want, 18, &["X"])?;
     for m in members {
-        match m {
-            PackageMember::Procedure { name, ins, outs } => {
-                create_procedure_with_id(file, page_size, name, ins, outs, false, "", &[], None, Some((&want, 0)), member_id(false, name), true)?;
-            }
-            PackageMember::Function { name, args, deterministic } => {
-                restore_carried_function(file, page_size, name, args, 0, *deterministic, "", &[], None, Some((&want, 0)), None, true, member_id(true, name))?;
-            }
-        }
+        let id = match m {
+            PackageMember::Procedure { name, .. } => member_id(false, name),
+            PackageMember::Function { name, .. } => member_id(true, name),
+        };
+        create_member(file, page_size, &want, m, 0, id)?;
     }
     advance_oldest_transactions(file, page_size)
+}
+
+/// The row of a member declared without a body, in the header or (`private`)
+/// in the package's body.
+fn create_member(file: &mut crate::Image, page_size: usize, package: &str, m: &PackageMember, private: i64, id: Option<i64>) -> Result<(), String> {
+    let of = Some((package, private));
+    match m {
+        PackageMember::Procedure { name, ins, outs } => create_procedure_with_id(file, page_size, name, ins, outs, false, "", &[], None, of, id, true),
+        PackageMember::Function { name, args, deterministic } => {
+            restore_carried_function(file, page_size, name, args, 0, *deterministic, "", &[], None, of, None, true, id)
+        }
+    }
+}
+
+/// The members a package's body alone has: (function?, package, name); of
+/// every package for `None`.
+pub fn private_members(file: &crate::Image, page_size: usize, package: Option<&str>) -> Vec<(bool, String, String)> {
+    let mut out = Vec::new();
+    for (function, relation, column) in [(false, "RDB$PROCEDURES", "RDB$PROCEDURE_NAME"), (true, "RDB$FUNCTIONS", "RDB$FUNCTION_NAME")] {
+        let f = |c: &str| sys_fid(file, page_size, relation, c).ok();
+        let (Some(name_f), Some(flag_f), Some(pkg_f)) = (f(column), f("RDB$PRIVATE_FLAG"), f("RDB$PACKAGE_NAME")) else { continue };
+        let (Some(rel), Some(formats)) = (crate::resolve_relation(file, page_size, relation), system_relation_formats(file, page_size, relation)) else { continue };
+        let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { continue };
+        walk_rows(file, page_size, rel, descs, |v| {
+            if let (Some(Value::Text(n)), Some(Value::Text(p)), Some(Value::Int(1))) = (v.get(name_f), v.get(pkg_f), v.get(flag_f)) {
+                let p = p.trim_end();
+                if package.is_none_or(|want| want == p) {
+                    out.push((function, p.to_string(), n.trim_end().to_string()));
+                }
+            }
+        });
+    }
+    out
 }
 
 /// A member of a package BODY (a full implementation, with compiled blr).
@@ -18016,6 +18062,7 @@ pub fn create_package_body(
     page_size: usize,
     name: &str,
     body_source: &str,
+    declared: &[PackageMember],
     members: &[PackageBodyMember],
 ) -> Result<(), String> {
     let want = catalog_name(name);
@@ -18042,33 +18089,69 @@ pub fn create_package_body(
             return Err(format!("Package body {} already exists", want));
         }
     }
+    // PRIVATE MEMBERS: those of the body alone, declared in it (DECLARED: the
+    // text before their implementation) or not
+    let header = package_members(file, page_size, &want);
+    let of_header = |function: bool, name: &str| header.iter().any(|(f, n, ..)| *f == function && *n == catalog_name(name));
+    let mut before: Vec<(bool, String)> = Vec::new();
+    for m in declared {
+        let (function, name) = match m {
+            PackageMember::Procedure { name, .. } => (false, catalog_name(name)),
+            PackageMember::Function { name, .. } => (true, catalog_name(name)),
+        };
+        if before.contains(&(function, name.clone())) {
+            return Err(format!("pkgtwice {} {}", if function { "FUNCTION" } else { "PROCEDURE" }, name));
+        }
+        before.push((function, name));
+    }
+    let known = |function: bool, name: &str| of_header(function, name) || before.contains(&(function, catalog_name(name)));
+    let mut made: Vec<(bool, String)> = Vec::new();
+    for m in members {
+        let key = match m {
+            PackageBodyMember::Procedure { name, .. } => (false, catalog_name(name)),
+            PackageBodyMember::Function { name, .. } => (true, catalog_name(name)),
+        };
+        if made.contains(&key) {
+            return Err(format!("pkgtwice {} {}", if key.0 { "FUNCTION" } else { "PROCEDURE" }, key.1));
+        }
+        made.push(key);
+    }
+    if let Some((function, name)) = before.iter().find(|(f, n)| of_header(*f, n)) {
+        return Err(format!("pkgagain {} {}", if *function { "FUNCTION" } else { "PROCEDURE" }, name));
+    }
     // A parameter DEFAULT belongs on the package HEADER declaration, never
     // on the BODY definition of a previously declared member: the engine
     // rejects it with the DYN dyn_defvaldecl_package_{proc,func} vector
     // ("Default values for parameters are not allowed in the definition of
-    // a previously declared packaged {procedure,function} @1.@2"). fc emits
-    // no header-declaration defaults yet, so ANY default here is a body one
-    // - refuse it fast, before writing, in member (source) order so the
+    // a previously declared packaged {procedure,function} @1.@2"). Refused
+    // before writing, in member (source) order so the
     // FIRST offending member is named, as the engine names it. The marker
     // text is decoded by respond_ddl_meta into the byte-exact vector.
     for m in members {
         let bad = match m {
             PackageBodyMember::Procedure { name, ins, .. } => {
-                ins.iter().any(|p| p.default.is_some()).then(|| ("procedure", name.clone()))
+                (known(false, name) && ins.iter().any(|p| p.default.is_some())).then(|| ("procedure", name.clone()))
             }
             PackageBodyMember::Function { name, args, .. } => {
-                args.iter().any(|a| a.default.is_some()).then(|| ("function", name.clone()))
+                (known(true, name) && args.iter().any(|a| a.default.is_some())).then(|| ("function", name.clone()))
             }
         };
         if let Some((kind, mem)) = bad {
             return Err(format!("pkgdefault {} {}", kind, mem));
         }
     }
-    let comments = package_members(file, page_size, &want);
+    for m in declared {
+        create_member(file, page_size, &want, m, 1, None)?;
+    }
+    let signature = |file: &crate::Image, (function, name): &(bool, String)| member_signature(file, page_size, *function, name, &want);
+    let mut promised: Vec<(bool, String)> = header.iter().map(|(f, n, ..)| (*f, n.clone())).chain(before.iter().cloned()).collect();
+    promised.sort_by(|a, b| (!a.0, &a.1).cmp(&(!b.0, &b.1)));
+    let signatures: Vec<_> = promised.iter().map(|m| signature(file, m)).collect();
     for m in members {
         match m {
             PackageBodyMember::Procedure { name, ins, outs, selectable, blr, debug } => {
-                let id = procedure_id_in_package(file, page_size, name, &want).ok_or_else(|| format!("member {} not declared in the header", name))?;
+                let private = i64::from(!of_header(false, name));
+                let id = known(false, name).then(|| procedure_id_in_package(file, page_size, name, &want)).flatten();
                 // carry the header declaration's input defaults onto the
                 // re-written parameter rows (the body has none - guarded
                 // above; the engine keeps the header's)
@@ -18081,11 +18164,14 @@ pub fn create_package_body(
                         }
                     }
                 }
-                delete_package_member(file, page_size, true, name, &want)?;
-                create_procedure_with_id(file, page_size, name, &ins, outs, *selectable, "", blr, Some(debug), Some((&want, 0)), Some(id), false)?;
+                if id.is_some() {
+                    delete_package_member(file, page_size, true, name, &want)?;
+                }
+                create_procedure_with_id(file, page_size, name, &ins, outs, *selectable, "", blr, Some(debug), Some((&want, private)), id, false)?;
             }
             PackageBodyMember::Function { name, args, deterministic, blr, debug } => {
-                let id = function_id(file, page_size, name, &want).ok_or_else(|| format!("member {} not declared in the header", name))?;
+                let private = i64::from(!of_header(true, name));
+                let id = known(true, name).then(|| function_id(file, page_size, name, &want)).flatten();
                 let carried = carried_member_defaults(file, page_size, false, name, &want);
                 let mut args = args.clone();
                 for a in args.iter_mut() {
@@ -18097,12 +18183,23 @@ pub fn create_package_body(
                         }
                     }
                 }
-                delete_package_member(file, page_size, false, name, &want)?;
-                restore_carried_function(file, page_size, name, &args, 0, *deterministic, "", blr, Some(debug), Some((&want, 0)), None, false, Some(id))?;
+                if id.is_some() {
+                    delete_package_member(file, page_size, false, name, &want)?;
+                }
+                restore_carried_function(file, page_size, name, &args, 0, *deterministic, "", blr, Some(debug), Some((&want, private)), None, false, id)?;
             }
         }
     }
-    restore_member_comments(file, page_size, &want, &comments)?;
+    for (m, declared) in promised.iter().zip(&signatures) {
+        let kind = if m.0 { "FUNCTION" } else { "PROCEDURE" };
+        if !made.contains(m) {
+            return Err(format!("pkgbodiless {} {}", kind, m.1));
+        }
+        if signature(file, m) != *declared {
+            return Err(format!("pkgsignature {} {}", kind, m.1));
+        }
+    }
+    restore_member_comments(file, page_size, &want, &header)?;
     let body_blob = dml::insert_blob_cs(file, page_size, prel, &[body_source.as_bytes().to_vec()], 1, 4)?;
     let name_fid = sys_fid(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME")?;
     let w = want.clone();
@@ -18112,6 +18209,106 @@ pub fn create_package_body(
     ])?;
     store_dependencies_deferred(file, page_size, 19, &want)?;
     advance_oldest_transactions(file, page_size)
+}
+
+/// What the engine compares of a member's declaration and its body (dsql.h
+/// `Signature`): of each parameter its place, name, how its type is written
+/// and the type; of a function whether it is DETERMINISTIC. A type written out
+/// has a domain of its own (RDB$n), whose name does not count.
+fn member_signature(file: &crate::Image, page_size: usize, function: bool, member: &str, package: &str) -> Vec<Vec<Value>> {
+    let (relation, routine, columns): (_, _, &[&str]) = match function {
+        true => (
+            "RDB$FUNCTION_ARGUMENTS",
+            ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME"),
+            &["RDB$ARGUMENT_POSITION", "RDB$ARGUMENT_NAME", "RDB$ARGUMENT_MECHANISM", "RDB$FIELD_NAME", "RDB$RELATION_NAME", "RDB$COLLATION_ID"],
+        ),
+        false => (
+            "RDB$PROCEDURE_PARAMETERS",
+            ("RDB$PROCEDURES", "RDB$PROCEDURE_NAME"),
+            &["RDB$PARAMETER_TYPE", "RDB$PARAMETER_NUMBER", "RDB$PARAMETER_NAME", "RDB$PARAMETER_MECHANISM", "RDB$FIELD_NAME", "RDB$RELATION_NAME", "RDB$COLLATION_ID"],
+        ),
+    };
+    let trimmed = |v: Option<&Value>| match v {
+        Some(Value::Text(t)) => Value::Text(t.trim_end().to_string()),
+        Some(v) => v.clone(),
+        None => Value::Null,
+    };
+    // (a flag that is not there is a 0)
+    let flag = |v: Option<&Value>| Value::Int(i64::from(matches!(v, Some(Value::Int(n)) if *n != 0)));
+    let rows_of = |relation: &str, keep: &dyn Fn(&[Value]) -> bool| -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        if let (Some(rel), Some(formats)) = (crate::resolve_relation(file, page_size, relation), system_relation_formats(file, page_size, relation)) {
+            if let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) {
+                walk_rows(file, page_size, rel, descs, |v| {
+                    if keep(v) {
+                        rows.push(v.to_vec());
+                    }
+                });
+            }
+        }
+        rows
+    };
+    let f = |relation: &str, c: &str| sys_fid(file, page_size, relation, c).unwrap_or(usize::MAX);
+    let of_member = |relation: &'static str| {
+        let (name_f, pkg_f) = (f(relation, routine.1), f(relation, "RDB$PACKAGE_NAME"));
+        rows_of(relation, &|v| text_eq(v.get(name_f), member) && text_eq(v.get(pkg_f), package))
+    };
+    let (source_f, null_f) = (f(relation, "RDB$FIELD_SOURCE"), f(relation, "RDB$NULL_FLAG"));
+    let arguments = of_member(relation);
+    let sources: Vec<String> = arguments
+        .iter()
+        .map(|v| match v.get(source_f) {
+            Some(Value::Text(t)) => t.trim_end().to_string(),
+            _ => String::new(),
+        })
+        .collect();
+    let domain_f = f("RDB$FIELDS", "RDB$FIELD_NAME");
+    let domains = rows_of("RDB$FIELDS", &|v| matches!(v.get(domain_f), Some(Value::Text(t)) if sources.iter().any(|s| s == t.trim_end())));
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    for (v, source) in arguments.iter().zip(&sources) {
+        let mut one: Vec<Value> = columns.iter().map(|c| trimmed(v.get(f(relation, c)))).collect();
+        one.push(flag(v.get(null_f)));
+        let own = source.strip_prefix("RDB$").is_some_and(|n| n.parse::<u64>().is_ok());
+        one.push(Value::Text(if own { String::new() } else { source.clone() }));
+        if let Some(d) = domains.iter().find(|d| text_eq(d.get(domain_f), source)) {
+            for c in ["RDB$FIELD_LENGTH", "RDB$FIELD_SCALE", "RDB$FIELD_TYPE", "RDB$SEGMENT_LENGTH", "RDB$CHARACTER_LENGTH", "RDB$CHARACTER_SET_ID", "RDB$FIELD_PRECISION"] {
+                one.push(trimmed(d.get(f("RDB$FIELDS", c))));
+            }
+            for c in ["RDB$FIELD_SUB_TYPE", "RDB$COLLATION_ID"] {
+                one.push(match trimmed(d.get(f("RDB$FIELDS", c))) {
+                    Value::Null => Value::Int(0),
+                    v => v,
+                });
+            }
+            one.push(flag(d.get(f("RDB$FIELDS", "RDB$NULL_FLAG"))));
+        }
+        out.push(one);
+    }
+    out.sort_by_key(|one| {
+        let n = |i: usize| if let Some(Value::Int(n)) = one.get(i) { *n } else { 0 };
+        if function { (n(0), 0) } else { (n(0), n(1)) }
+    });
+    if function {
+        out.extend(of_member(routine.0).iter().map(|v| vec![flag(v.get(f(routine.0, "RDB$DETERMINISTIC_FLAG")))]));
+    }
+    out
+}
+
+/// The members of a package's header, for its body's compile: (function?,
+/// name, how many arguments, how many of them have no default).
+pub fn package_member_arities(file: &crate::Image, page_size: usize, package: &str) -> Vec<(bool, String, usize, usize)> {
+    let want = catalog_name(package);
+    package_members(file, page_size, &want)
+        .into_iter()
+        .map(|(function, name, ..)| {
+            let inputs = member_signature(file, page_size, function, &name, &want)
+                .iter()
+                .filter(|p| p.len() > 1 && if function { !matches!(p[0], Value::Int(0)) } else { matches!(p[0], Value::Int(0)) })
+                .count();
+            let defaults = carried_member_defaults(file, page_size, !function, &name, &want).len();
+            (function, name, inputs, inputs.saturating_sub(defaults))
+        })
+        .collect()
 }
 
 /// The members of a package: (function?, name, id, comment).
@@ -18207,6 +18404,9 @@ pub fn drop_package_body(file: &mut crate::Image, page_size: usize, name: &str) 
     let want = catalog_name(name);
     if !package_exists(file, page_size, &want) {
         return Err(format!("Package {} not found", want));
+    }
+    for (function, _, member) in private_members(file, page_size, Some(&want)) {
+        delete_package_member(file, page_size, !function, &member, &want)?;
     }
     for (function, member, ..) in package_members(file, page_size, &want) {
         let (relation, column, columns): (_, _, &[&str]) = match function {

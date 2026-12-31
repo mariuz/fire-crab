@@ -763,7 +763,8 @@ fn read_by(rse: &Rse) -> (Vec<u16>, bool) {
 /// The variables a statement gives a value.
 fn assigned_in(s: &Stmt, out: &mut std::collections::HashSet<u16>) {
     let mut to = |t: &Target| {
-        if let Target::Variable(n) = t {
+        let t = if let Target::Held(Some(t), _) = t { t } else { t };
+        if let Target::Variable(n) | Target::Initial(n, _) = t {
             out.insert(*n);
         }
     };
@@ -995,6 +996,8 @@ pub struct SubRoutine {
     pub request: Request,
     /// each input's default
     pub defaults: Vec<Option<Expr>>,
+    /// of a stored function: its statements' (line, column, BLR offset)
+    pub places: Vec<(u32, u32, u32)>,
 }
 
 /// What an `EXCEPTION <name>` says beside the name.
@@ -1213,6 +1216,45 @@ fn names_a_record(e: &str) -> bool {
     e.starts_with("violation of ") || e.starts_with("attempt to store duplicate ") || e.starts_with("validation error ") || e.starts_with(USER_EXCEPTION)
 }
 
+/// `07-JUN-2019` - the engine's internal date-to-text form, used only
+/// where a status vector shows a value.
+pub fn legacy_date_text(days: i32) -> String {
+    // the ISO render already solves civil-from-days; re-split it
+    let iso = Value::Date(days).render();
+    let mut parts = iso.split('-');
+    let (y, m, d) = (
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or("01"),
+        parts.next().unwrap_or("01"),
+    );
+    const MON: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    let mi = m.parse::<usize>().unwrap_or(1).clamp(1, 12);
+    format!("{}-{}-{}", d, MON[mi - 1], y)
+}
+
+/// `8:09:10.5000` - hour unpadded, the rest 2-digit, 4-digit fraction.
+pub fn legacy_time_text(t: u32) -> String {
+    let s = t / 10_000;
+    format!("{}:{:02}:{:02}.{:04}", s / 3600, (s / 60) % 60, s % 60, t % 10_000)
+}
+
+/// isc_not_valid_for_var
+pub const NOT_VALID_VAR: &str = "validation error for variable ";
+
+/// ...the item and the value follow.
+fn refused(rule: &Rule, v: &Value) -> String {
+    let v = match v {
+        Value::Null => "*** null ***".into(),
+        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+        Value::Timestamp(d, t) => format!("{} {}", legacy_date_text(*d), legacy_time_text(*t)),
+        Value::TimestampTz(..) => return "a value with a time zone its domain refuses - unconverted".into(),
+        v => v.render(),
+    };
+    format!("{NOT_VALID_VAR}{}, value \"{v}\"", rule.item)
+}
+
 pub fn is_runtime_error(e: &str) -> bool {
     matches!(e, CURSOR_NOT_OPEN | NO_CURRENT_RECORD | "integer divide by zero" | "integer overflow" | "numeric value is out of range" | "multiple rows in singleton select" | SERIES_STEP_ZERO)
         || e.starts_with("conversion error from string ")
@@ -1223,6 +1265,7 @@ pub fn is_runtime_error(e: &str) -> bool {
         || e.starts_with("violation of FOREIGN KEY constraint ")
         || e.starts_with("attempt to store duplicate value ")
         || e.starts_with("validation error for column ")
+        || e.starts_with(NOT_VALID_VAR)
         || e.starts_with("Operation violates CHECK constraint ")
         || e.starts_with(FLOAT_DIVIDE_BY_ZERO)
         || e.starts_with(USER_EXCEPTION)
@@ -1245,6 +1288,11 @@ pub fn is_runtime_error(e: &str) -> bool {
 #[derive(Clone, Debug)]
 pub enum Target {
     Variable(u16),
+    /// a variable or an output whose type has a [Rule], or - `None`, a
+    /// blr_null - what an input parameter is read into to be checked
+    Held(Option<Box<Target>>, std::sync::Arc<Rule>),
+    /// blr_init_variable of such a variable
+    Initial(u16, std::sync::Arc<Rule>),
     /// blr_parameter: (message, slot)
     Parameter(u8, u16),
     /// blr_parameter2: (message, value slot, null-flag slot)
@@ -1252,6 +1300,97 @@ pub enum Target {
     /// blr_field under a blr_modify: a field of the new record. Only the
     /// parser holds one - [Stmt::Modify] carries the assignments apart.
     Field(u8, String),
+}
+
+/// WHAT A DOMAIN ASKS of a parameter's or a variable's value (EVL_validate):
+/// NOT NULL, and its CHECK, where the value is slot 0 of context 0.
+#[derive(Debug)]
+pub struct Rule {
+    /// the item as the error names it (Item::getDescription)
+    item: String,
+    slot: MsgSlot,
+    not_null: bool,
+    check: Option<Bool>,
+    default: Option<Expr>,
+}
+
+/// Where the names of a body's parameters and variables are.
+#[derive(Clone, Copy)]
+pub enum Body<'a> {
+    Unnamed,
+    /// a stored function (or a procedure): its RDB$DEBUG_INFO
+    Stored(bool, &'a str),
+    /// a debug blob in hand, of a function or not
+    Map(bool, &'a [u8]),
+}
+
+/// (kind 3 a variable, 0 an input, 1 an output; its number; its name), and the
+/// nested routines' own blobs.
+#[derive(Default)]
+struct DebugNames {
+    items: Vec<(u8, u16, String)>,
+    /// the statements' (line, column, BLR offset)
+    places: Vec<(u32, u32, u32)>,
+    nested: Vec<(bool, String, Vec<u8>)>,
+}
+
+fn debug_names(blob: &[u8]) -> Option<DebugNames> {
+    let mut found = DebugNames::default();
+    let wide = *blob.get(1)? > 1;
+    let mut at = 2;
+    let name = |at: usize| -> Option<(String, usize)> {
+        let len = *blob.get(at)? as usize;
+        let raw = std::str::from_utf8(blob.get(at + 1..at + 1 + len)?).ok()?;
+        Some((raw.to_string(), at + 1 + len))
+    };
+    let word = |at: usize| Some(u16::from_le_bytes([*blob.get(at)?, *blob.get(at + 1)?]));
+    loop {
+        let code = *blob.get(at)?;
+        at += 1;
+        match code {
+            2 => {
+                let wide_at = |at: usize| Some(u32::from_le_bytes(blob.get(at..at + 4)?.try_into().ok()?));
+                found.places.push(match wide {
+                    true => (wide_at(at)?, wide_at(at + 4)?, wide_at(at + 8)?),
+                    false => (word(at)?.into(), word(at + 2)?.into(), word(at + 4)?.into()),
+                });
+                at += if wide { 12 } else { 6 };
+            }
+            3 | 7 => {
+                let (n, end) = name(at + 2)?;
+                if code == 3 {
+                    found.items.push((3, word(at)?, n));
+                }
+                at = end;
+            }
+            4 => {
+                let (n, end) = name(at + 3)?;
+                found.items.push((*blob.get(at)?, word(at + 1)?, n));
+                at = end;
+            }
+            8 => at = name(at + 4)?.1,
+            5 | 6 => {
+                let (n, end) = name(at)?;
+                let size = u32::from_le_bytes(blob.get(end..end + 4)?.try_into().ok()?) as usize;
+                found.nested.push((code == 6, n, blob.get(end + 4..end + 4 + size)?.to_vec()));
+                at = end + 4 + size;
+            }
+            _ => return Some(found),
+        }
+    }
+}
+
+/// A stored routine's RDB$DEBUG_INFO.
+fn stored_debug_blob(file: &fire_crab_ods::Image, page_size: usize, function: bool, name: &str) -> Option<Vec<u8>> {
+    let (relation, key) = if function { ("RDB$FUNCTIONS", "RDB$FUNCTION_NAME") } else { ("RDB$PROCEDURES", "RDB$PROCEDURE_NAME") };
+    let (package, member) = name.rsplit_once('.').map_or(("", name), |(p, n)| (p.rsplit('.').next().unwrap_or(p), n));
+    let package = if package == "PUBLIC" { "" } else { package };
+    let rows = catalog_rows(file, page_size, relation, &[(key, member)], &["RDB$PACKAGE_NAME", "RDB$DEBUG_INFO"]);
+    let row = rows.iter().find(|r| if let Value::Text(t) = &r[0] { t.trim_end() == package } else { package.is_empty() });
+    match row.map(|r| &r[1]) {
+        Some(Value::Blob(rel, rec)) => read_blob_content(file, page_size, *rel, *rec),
+        _ => None,
+    }
 }
 
 /// A parsed request: the message formats and the body.
@@ -1398,6 +1537,16 @@ struct P<'a> {
     upsert: bool,
     /// under a MERGE's loop: its writes are positioned on the loop's target
     merging: bool,
+    /// the database whose domains and columns a type may name
+    names: Option<(&'a fire_crab_ods::Image, usize)>,
+    /// what the type read last asks of its values
+    rule: Option<Rule>,
+    /// ...of the parameters by message and slot, and of the variables; named
+    /// before the body is read
+    param_rules: Vec<(u8, u16, std::sync::Arc<Rule>)>,
+    var_rules: Vec<(u16, std::sync::Arc<Rule>)>,
+    /// whose body it is, for the names in its debug blob
+    of: Body<'a>,
 }
 
 impl<'a> P<'a> {
@@ -1436,11 +1585,118 @@ impl<'a> P<'a> {
         Ok(if name.starts_with('"') { name } else { fire_crab_ods::names::guard(&name).into_owned() })
     }
 
+    /// Item::getDescription: the name in the debug blob, else the number.
+    fn name_rules(&mut self, outputs: usize) -> Option<Vec<(bool, String, Vec<u8>)>> {
+        let (function, blob) = match self.of {
+            Body::Unnamed => (false, Vec::new()),
+            Body::Map(function, blob) => (function, blob.to_vec()),
+            Body::Stored(function, name) => {
+                let (file, page_size) = self.names?;
+                (function, stored_debug_blob(file, page_size, function, name).unwrap_or_default())
+            }
+        };
+        let known = debug_names(&blob).unwrap_or(DebugNames::default());
+        let named = |kind: u8, n: u16| {
+            known.items.iter().find(|i| (i.0, i.1) == (kind, n) && !i.2.is_empty()).map(|i| format!("\"{}\"", i.2.replace('"', "\"\"")))
+        };
+        // (declarations stand among the statements: those named already are
+        // in use)
+        for (n, rule) in self.var_rules.iter_mut().filter(|r| r.1.item.is_empty()) {
+            let at = *n as usize + 1;
+            std::sync::Arc::get_mut(rule)?.item = named(3, *n).unwrap_or_else(|| match function {
+                false if at <= outputs => format!("[output parameter number {at}]"),
+                false => format!("[number {}]", at - outputs),
+                true => format!("[number {at}]"),
+            });
+        }
+        for (m, slot, rule) in self.param_rules.iter_mut().filter(|r| r.2.item.is_empty()) {
+            let at = *slot / 2;
+            std::sync::Arc::get_mut(rule)?.item = named(*m, at).unwrap_or_else(|| match m {
+                0 => format!("[input parameter number {}]", at + 1),
+                _ => format!("[output parameter number {}]", *slot + 1),
+            });
+        }
+        Some(known.nested)
+    }
+
+    /// blr_domain_name and blr_column_name in their three forms
+    /// (PAR_desc): whether the domain's checks hold too, a schema (the
+    /// third form), the names, a collation (the second and the third).
+    fn named_type(&mut self, verb: u8) -> Result<MsgSlot, String> {
+        let (file, page_size) = self.names.ok_or("a type by name unconverted")?;
+        let full = self.u8()? == 1;
+        if matches!(verb, 32 | 33) && self.counted_name()? != "PUBLIC" {
+            return Err("a type of another schema - unconverted".into());
+        }
+        let of = self.counted_name()?;
+        let column = if matches!(verb, 21 | 22 | 33) { Some(self.counted_name()?) } else { None };
+        let collate = matches!(verb, 19 | 22) || (matches!(verb, 32 | 33) && self.u8()? != 0);
+        let own = if collate { Some(self.u16()?) } else { None };
+        let text = |v: &Value| match v {
+            Value::Text(t) => t.trim_end().to_string(),
+            _ => String::new(),
+        };
+        let (domain, column_set) = match &column {
+            None => (of, Value::Null),
+            Some(c) if !full => {
+                let keys = [("RDB$RELATION_NAME", &of[..]), ("RDB$FIELD_NAME", &c[..])];
+                let rows = catalog_rows(file, page_size, "RDB$RELATION_FIELDS", &keys, &["RDB$FIELD_SOURCE", "RDB$COLLATION_ID"]);
+                let [row] = &rows[..] else { return Err("a type of a column that is not one - unconverted".into()) };
+                (text(&row[0]), row[1].clone())
+            }
+            Some(_) => return Err("a column's whole type - unconverted".into()),
+        };
+        let want = [
+            "RDB$FIELD_TYPE", "RDB$FIELD_LENGTH", "RDB$FIELD_SCALE", "RDB$FIELD_SUB_TYPE", "RDB$CHARACTER_SET_ID", "RDB$COLLATION_ID",
+            "RDB$NULL_FLAG", "RDB$VALIDATION_BLR", "RDB$DEFAULT_VALUE", "RDB$DIMENSIONS",
+        ];
+        let rows = catalog_rows(file, page_size, "RDB$FIELDS", &[("RDB$FIELD_NAME", &domain)], &want);
+        let [row] = &rows[..] else { return Err("a domain that is not one - unconverted".into()) };
+        let int = |i: usize| if let Value::Int(n) = row[i] { n } else { 0 };
+        if int(9) != 0 {
+            return Err("an array's domain - unconverted".into());
+        }
+        let coll = if let Value::Int(n) = column_set { n } else { int(5) };
+        let ttype = own.unwrap_or(int(4) as u16 | (coll as u16) << 8);
+        let plain = |dtype| MsgSlot { dtype, length: 0, scale: 0, ttype: 0, blob_sub: 0 };
+        let slot = match int(0) as u8 {
+            d @ (blr::DT_SHORT | blr::DT_LONG | blr::DT_INT64 | blr::DT_INT128) => MsgSlot { scale: int(2) as i8, ..plain(d) },
+            blr::DT_TEXT => MsgSlot { length: int(1) as u16, ttype, ..plain(blr::DT_TEXT2) },
+            blr::DT_VARYING => MsgSlot { length: int(1) as u16, ttype, ..plain(blr::DT_VARYING2) },
+            d @ (blr::DT_SQL_DATE | blr::DT_SQL_TIME | blr::DT_TIMESTAMP | blr::DT_DOUBLE | blr::DT_FLOAT | blr::DT_BOOL | blr::DT_DEC64
+            | blr::DT_DEC128 | blr::DT_TIME_TZ | blr::DT_TIMESTAMP_TZ) => plain(d),
+            _ => return Err("a domain of a blob - unconverted".into()),
+        };
+        if full {
+            let blob = |v: &Value| match v {
+                Value::Blob(rel, rec) => read_blob_content(file, page_size, *rel, *rec).map(Some).ok_or("a domain's BLR is not read - unconverted"),
+                _ => Ok(None),
+            };
+            let not_null = !matches!(row[6], Value::Null | Value::Int(0));
+            let check = blob(&row[7])?.map(|b| parse_check(&b)).transpose()?;
+            let default = blob(&row[8])?.map(|b| parse_default_expr(&b)).transpose()?;
+            if not_null || check.is_some() || default.is_some() {
+                self.rule = Some(Rule { item: String::new(), slot: slot.clone(), not_null, check, default });
+            }
+        }
+        Ok(slot)
+    }
+
     /// One message-descriptor dtype - the subset the dsql crate emits
     /// for INTEGER/SMALLINT/BIGINT/VARCHAR outputs.
     fn msg_slot(&mut self) -> Result<MsgSlot, String> {
+        self.rule = None;
         let dtype = self.u8()?;
         Ok(match dtype {
+            // a domain, or a column's type, by name; blr_not_nullable
+            18 | 19 | 21 | 22 | 32 | 33 if self.names.is_some() => return self.named_type(dtype),
+            20 if self.names.is_some() => {
+                let slot = self.msg_slot()?;
+                let of = self.rule.take();
+                let (check, default) = of.map_or((None, None), |r| (r.check, r.default));
+                self.rule = Some(Rule { item: String::new(), slot: slot.clone(), not_null: true, check, default });
+                return Ok(slot);
+            }
             blr::DT_SHORT | blr::DT_LONG | blr::DT_INT64 | blr::DT_INT128 => MsgSlot {
                 dtype,
                 length: 0,
@@ -1766,6 +2022,9 @@ impl<'a> P<'a> {
             blr::BOOL_AS_VALUE => Ok(Expr::BoolAsValue(Box::new(self.boolean()?))),
             blr::CAST => {
                 let slot = self.msg_slot()?;
+                if self.rule.take().is_some_and(|r| r.not_null || r.check.is_some()) {
+                    return Err("a cast to a domain with conditions - unconverted".into());
+                }
                 Ok(Expr::Cast(slot, Box::new(self.expr()?)))
             }
             blr::AT_TZ => {
@@ -2564,7 +2823,13 @@ impl<'a> P<'a> {
     /// What an assignment, or a call's output, is stored into.
     fn target(&mut self) -> Result<Target, String> {
         Ok(match self.u8()? {
-            blr::VARIABLE => Target::Variable(self.u16()?),
+            blr::VARIABLE => {
+                let n = self.u16()?;
+                match self.var_rules.iter().find(|r| r.0 == n) {
+                    Some((_, rule)) => Target::Held(Some(Box::new(Target::Variable(n))), rule.clone()),
+                    None => Target::Variable(n),
+                }
+            }
             blr::PARAMETER => {
                 let m = self.u8()?;
                 Target::Parameter(m, self.u16()?)
@@ -2573,7 +2838,13 @@ impl<'a> P<'a> {
                 let m = self.u8()?;
                 let v = self.u16()?;
                 let f = self.u16()?;
-                Target::Parameter2(m, v, f)
+                let to = Target::Parameter2(m, v, f);
+                // (what an output is given was its variable's, and checked
+                // there but for one that was given nothing)
+                match self.param_rules.iter().find(|r| (r.0, r.1) == (m, v) && (m == 0 || r.2.not_null)) {
+                    Some((.., rule)) => Target::Held(Some(Box::new(to)), rule.clone()),
+                    None => to,
+                }
             }
             blr::FIELD => {
                 let ctx = self.u8()?;
@@ -2625,7 +2896,12 @@ impl<'a> P<'a> {
         let len = self.u16()? as usize | (self.u16()? as usize) << 16;
         let body = self.b.get(self.i..self.i + len).ok_or("a nested routine ends early")?;
         self.i += len;
-        let request = parse_as(body, self.allow_writes)?;
+        // (its names are in the blob of the body around it)
+        let blob = match self.names {
+            Some(_) => self.name_rules(0).unwrap_or_default().into_iter().find(|n| (n.0, &n.1) == (function, &name)).map(|n| n.2),
+            None => None,
+        };
+        let request = parse_as(body, self.allow_writes, self.names, Body::Map(function, blob.as_deref().unwrap_or(&[])))?;
         if !request.subs.is_empty() {
             return Err("a routine nested in a nested one".into());
         }
@@ -2633,7 +2909,7 @@ impl<'a> P<'a> {
         self.writes |= request.writes;
         self.calls.extend(request.calls.iter().cloned());
         self.streamed |= request.streamed;
-        Ok(SubRoutine { name, function, request, defaults })
+        Ok(SubRoutine { name, function, request, defaults, places: Vec::new() })
     }
 
     /// The statements that hold others are read by functions of their own:
@@ -2884,6 +3160,17 @@ impl<'a> P<'a> {
             }
             blr::ASSIGNMENT => {
                 let from = self.expr()?;
+                // (`<parameter> -> blr_null`: read for its type's checks)
+                if self.names.is_some() && self.b.get(self.i) == Some(&blr::NULL) {
+                    let Expr::Parameter(0, slot) = from else {
+                        return Err("a value read for nothing - unconverted".into());
+                    };
+                    self.i += 1;
+                    return Ok(match self.param_rules.iter().find(|r| (r.0, r.1) == (0, slot)) {
+                        Some((.., rule)) => Stmt::Assign(from, Target::Held(None, rule.clone())),
+                        None => Stmt::Stall,
+                    });
+                }
                 let to = self.target()?;
                 Ok(Stmt::Assign(from, to))
             }
@@ -2946,7 +3233,15 @@ impl<'a> P<'a> {
                 Ok(Stmt::Savepoint(Box::new(inner)))
             }
             blr::LEAVE => Ok(Stmt::Leave(self.u8()?)),
-            blr::INIT_VARIABLE if self.trigger => Ok(Stmt::InitVariable(self.u16()?)),
+            // InitVariableNode::execute: the domain's default, or NULL
+            blr::INIT_VARIABLE if self.trigger || self.names.is_some() => {
+                let n = self.u16()?;
+                Ok(match self.var_rules.iter().find(|r| r.0 == n) {
+                    Some((_, rule)) => Stmt::Assign(rule.default.clone().unwrap_or(Expr::Null), Target::Initial(n, rule.clone())),
+                    None if self.trigger => Stmt::InitVariable(n),
+                    None => Stmt::Assign(Expr::Null, Target::Variable(n)),
+                })
+            }
             // blr_abort blr_gds_code "check_constraint": what a CHECK's
             // trigger does when its condition does not hold
             blr::ABORT if self.trigger => {
@@ -3094,6 +3389,7 @@ impl<'a> P<'a> {
             }
         }
         match (var, from, to, body) {
+            (Some(var), ..) if self.var_rules.iter().any(|r| r.0 == var) => Err("a range over a variable of a domain with conditions - unconverted".into()),
             (Some(var), Some(from), Some(to), Some(body)) => Ok(Stmt::ForRange { label, var, from, to, by, down, body }),
             _ => Err("blr_for_range incomplete".into()),
         }
@@ -5339,7 +5635,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
     if !p.version5()? {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -5347,7 +5643,26 @@ pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
 }
 
 pub fn parse(blr_bytes: &[u8]) -> Result<Request, String> {
-    parse_as(blr_bytes, false)
+    parse_as(blr_bytes, false, None, Body::Unnamed)
+}
+
+/// [parse] and - `writes` - [parse_writing] of a body that may name domains
+/// and columns as types: they are looked up in `file`.
+pub fn parse_in(file: &fire_crab_ods::Image, page_size: usize, blr_bytes: &[u8], writes: bool, of: Body) -> Result<Request, String> {
+    parse_as(blr_bytes, writes, Some((file, page_size)), of)
+}
+
+/// A domain's RDB$VALIDATION_BLR: a condition over `blr_fid 0, 0`.
+fn parse_check(blr: &[u8]) -> Result<Bool, String> {
+    let mut p = views::reader(blr);
+    if !p.version5()? {
+        return Err("a domain's check is not blr_version5 - unconverted".into());
+    }
+    let b = p.boolean()?;
+    if p.u8()? != blr::EOC || p.i != p.b.len() || p.uses_generators || p.rses != 0 {
+        return Err("a domain's check with a query or a generator - unconverted".into());
+    }
+    Ok(b)
 }
 
 /// [parse], with the WRITING statements admitted: `blr_for` under
@@ -5359,11 +5674,12 @@ pub fn parse(blr_bytes: &[u8]) -> Result<Request, String> {
 /// serves answers from this executor meets a request whose writes it
 /// would have to make durable.
 pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
-    parse_as(blr_bytes, true)
+    parse_as(blr_bytes, true, None, Body::Unnamed)
 }
 
-fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false };
+fn parse_as<'a>(blr_bytes: &'a [u8], allow_writes: bool, names: Option<(&'a fire_crab_ods::Image, usize)>, of: Body<'a>) -> Result<Request, String> {
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    (p.names, p.of) = (names, of);
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -5376,8 +5692,11 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
         let num = p.u8()?;
         let count = p.u16()?;
         let mut slots = Vec::new();
-        for _ in 0..count {
+        for at in 0..count {
             slots.push(p.msg_slot()?);
+            if let Some(rule) = p.rule.take().filter(|r| r.not_null || r.check.is_some()) {
+                p.param_rules.push((num, at, std::sync::Arc::new(rule)));
+            }
         }
         messages.push((num, slots));
     }
@@ -5395,6 +5714,8 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
     if p.u8()? != blr::BEGIN {
         return Err("no inner blr_begin".into());
     }
+    let outputs = messages.iter().find(|m: &&(u8, Vec<MsgSlot>)| m.0 == 1).map_or(0, |m| m.1.len() / 2);
+    let mut unnamed = !p.param_rules.is_empty();
     let mut subs = Vec::new();
     let mut declares = 0usize;
     let mut var_slots: Vec<Option<MsgSlot>> = Vec::new();
@@ -5409,6 +5730,10 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
                 p.i += 1;
                 let var = p.u16()?;
                 let slot = p.msg_slot()?;
+                if let Some(rule) = p.rule.take() {
+                    p.var_rules.push((var, std::sync::Arc::new(rule)));
+                    unnamed = true;
+                }
                 declares = declares.max(var as usize + 1);
                 if var as usize >= var_slots.len() {
                     var_slots.resize(var as usize + 1, None);
@@ -5420,7 +5745,12 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
                 subs.push(std::sync::Arc::new(p.sub_routine(*verb == 207)?));
             }
             None => return Err("BLR ends inside the body".into()),
-            _ => body.push(p.stmt()?),
+            _ => {
+                if std::mem::take(&mut unnamed) {
+                    p.name_rules(outputs);
+                }
+                body.push(p.stmt()?)
+            }
         }
     }
     // the trailing EOF send, the outer begin's close, blr_eoc
@@ -5507,7 +5837,17 @@ impl Trigger {
 /// Parse a trigger's BLR ([Trigger]); the writing statements are
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false };
+    parse_trigger_as(blr_bytes, None, &[])
+}
+
+/// ...as [parse_in] does a routine's: its variables may be of domains.
+/// `debug`: its RDB$DEBUG_INFO, for their names in an error.
+pub fn parse_trigger_in(file: &fire_crab_ods::Image, page_size: usize, blr_bytes: &[u8], debug: &[u8]) -> Result<Trigger, String> {
+    parse_trigger_as(blr_bytes, Some((file, page_size)), debug)
+}
+
+fn parse_trigger_as<'a>(blr_bytes: &'a [u8], names: Option<(&'a fire_crab_ods::Image, usize)>, debug: &'a [u8]) -> Result<Trigger, String> {
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Map(false, debug) };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -5540,7 +5880,7 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
                 // or blr_domain_full, the relation, the field. It takes what
                 // it is given as it is given: the field it is assigned to
                 // converts. Only the FULL one has the column's default.
-                if p.b.get(p.i) == Some(&blr::COLUMN_NAME) {
+                if p.b.get(p.i) == Some(&blr::COLUMN_NAME) && (p.names.is_none() || p.b.get(p.i + 1) == Some(&1)) {
                     p.i += 1;
                     let full = p.u8()? == 1;
                     let (relation, field) = (p.counted_name()?, p.counted_name()?);
@@ -5550,6 +5890,10 @@ pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
                     continue;
                 }
                 var_slots[var as usize] = Some(p.msg_slot()?);
+                if let Some(rule) = p.rule.take() {
+                    p.var_rules.push((var, std::sync::Arc::new(rule)));
+                    p.name_rules(0);
+                }
             }
             None => return Err("BLR ends inside the trigger".into()),
             _ => body.push(p.stmt()?),
@@ -8710,6 +9054,9 @@ struct Exec<'a> {
     trigger_action: i64,
     /// the running trigger's [Trigger::defaults]
     var_defaults: std::rc::Rc<Vec<(u16, Expr)>>,
+    /// the variables whose first value their domain's CHECK refuses, and the
+    /// error a read of one is
+    unchecked: Vec<(u16, String)>,
     /// the relations the loops around a running trigger are reading: a
     /// trigger's store into one of them is a write under an open cursor
     cursor_relations: Vec<String>,
@@ -9229,6 +9576,7 @@ fn bind_and_execute_mode_inner(
         keys_asked: Default::default(),
         trigger_action: 0,
         var_defaults: Default::default(),
+        unchecked: Vec::new(),
         cursor_relations: Vec::new(),
         open_rses: Vec::new(),
         readings: Vec::new(),
@@ -9392,7 +9740,17 @@ fn statement_offsets(body: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)],
 /// A nested routine an error left ([take_sub_trail]): whether it is a
 /// function, its name, and the BLR offset - in its own body - of the last
 /// statement it began among its marks.
-pub type SubTrail = Vec<(bool, String, Option<u32>)>;
+pub type SubTrail = Vec<Left>;
+
+#[derive(Clone, Debug)]
+pub struct Left {
+    pub function: bool,
+    pub name: String,
+    pub at: Option<u32>,
+    /// the line and column of that statement, of a routine that knows them
+    /// ([SubRoutine::places])
+    pub place: Option<(u32, u32)>,
+}
 
 thread_local! {
     static SUB_MARKS: std::cell::RefCell<Vec<(bool, String, Vec<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -9653,6 +10011,42 @@ impl<'a> Exec<'a> {
         self.run_routine(std::sync::Arc::as_ptr(&sub) as usize, &sub, input)
     }
 
+    /// MOV_move into a slot of this type; `from` words the error.
+    fn moved(&mut self, from: &Expr, v: Value, slot: Option<&MsgSlot>) -> Result<Value, String> {
+        let v = coerce_bool(v, slot)?;
+        let v = coerce_approx(v, slot)?;
+        let given = v.clone();
+        let v = match (coerce_num(v, slot), slot) {
+            (Ok(v), _) => v,
+            (Err(e), Some(slot)) if e == "numeric value is out of range" || e == NARROWED_UNKNOWN => {
+                return Err(self.narrowing_error(from, slot, &given));
+            }
+            (Err(e), _) => return Err(e),
+        };
+        let v = coerce_text(v, slot)?;
+        coerce_temporal(v, slot)
+    }
+
+    /// EVL_validate: the CHECK is asked of the value as the domain holds it.
+    fn takes(&mut self, rule: &Rule, v: &Value) -> Result<bool, String> {
+        if rule.not_null && matches!(v, Value::Null) {
+            return Ok(false);
+        }
+        let Some(check) = &rule.check else { return Ok(true) };
+        let v = self.moved(&Expr::Literal(v.clone()), v.clone(), Some(&rule.slot))?;
+        self.frames.push(StreamFrame {
+            context: 0,
+            relation: None,
+            row: vec![v].into(),
+            recno: None,
+            txn: None,
+            slot_descs: Some(vec![msgslot_desc(&rule.slot)].into()),
+        });
+        let held = self.bool_eval(check);
+        self.frames.pop();
+        Ok(held? != Some(false))
+    }
+
     /// ...with the values of its message 0. `key` tells the routine from the
     /// others the request runs.
     fn run_routine(&mut self, key: usize, sub: &SubRoutine, input: Vec<Value>) -> Result<Vec<Value>, String> {
@@ -9681,9 +10075,9 @@ impl<'a> Exec<'a> {
             .sub_needs
             .entry(key)
             .or_insert_with(|| {
-                let wanted = SUB_MARKS.with(|m| {
-                    m.borrow().iter().find(|(f, n, _)| *f == function && n == name).map(|m| m.2.clone()).unwrap_or_default()
-                });
+                let wanted = SUB_MARKS
+                    .with(|m| m.borrow().iter().find(|(f, n, _)| *f == function && n == name).map(|m| m.2.clone()))
+                    .unwrap_or_else(|| sub.places.iter().map(|p| p.2).collect());
                 (request.needs(), statement_offsets(&request.body, &request.order, &wanted).unwrap_or_default().into())
             })
             .clone();
@@ -9727,6 +10121,7 @@ impl<'a> Exec<'a> {
             std::mem::take(&mut self.keyed_contexts),
         );
         let place = (std::mem::replace(&mut self.marked, marked), self.at.take());
+        let unchecked = std::mem::take(&mut self.unchecked);
         FN_DEPTH.with(|c| c.set(depth + 1));
         let call = self.save_enter(SaveKind::Call);
         let ran = self.stmt(&request.body);
@@ -9737,6 +10132,7 @@ impl<'a> Exec<'a> {
         FN_DEPTH.with(|c| c.set(depth));
         let stopped_at = self.at;
         (self.marked, self.at) = place;
+        self.unchecked = unchecked;
         (self.needs, self.sort_fields, self.keyed_contexts) = reads;
         self.frames = saved.0;
         self.variables = saved.1;
@@ -9760,7 +10156,8 @@ impl<'a> Exec<'a> {
             if rows && sends.iter().any(|(n, _)| *n == 1) {
                 return Err("an error of a procedure past its first row - unconverted".into());
             }
-            SUB_TRAIL.with(|t| t.borrow_mut().push((function, name.to_string(), stopped_at)));
+            let place = sub.places.iter().find(|p| Some(p.2) == stopped_at).map(|p| (p.0, p.1));
+            SUB_TRAIL.with(|t| t.borrow_mut().push(Left { function, name: name.to_string(), at: stopped_at, place }));
             return Err(e);
         }
         Ok(sends)
@@ -10238,6 +10635,29 @@ impl<'a> Exec<'a> {
                     self.stmt(&Stmt::Assign(Expr::Literal(v), to.clone()))?;
                 }
             }
+            Stmt::Assign(from, Target::Held(to, rule)) => {
+                let v = self.eval(from)?;
+                if !self.takes(rule, &v)? {
+                    return Err(refused(rule, &v));
+                }
+                match to.as_deref() {
+                    Some(Target::Variable(n)) => {
+                        self.unchecked.retain(|u| u.0 != *n);
+                        self.stmt(&Stmt::Assign(Expr::Literal(v), Target::Variable(*n)))?;
+                    }
+                    Some(to) => self.stmt(&Stmt::Assign(Expr::Literal(v), to.clone()))?,
+                    None => {}
+                }
+            }
+            // what it begins with is checked where it is first read
+            Stmt::Assign(from, Target::Initial(n, rule)) => {
+                self.stmt(&Stmt::Assign(from.clone(), Target::Variable(*n)))?;
+                let v = self.variables.get(*n as usize).cloned().unwrap_or(Value::Null);
+                self.unchecked.retain(|u| u.0 != *n);
+                if !self.takes(rule, &v)? {
+                    self.unchecked.push((*n, refused(rule, &v)));
+                }
+            }
             Stmt::Assign(from, to) => {
                 let v = self.eval(from)?;
                 if let Target::Variable(n) = to {
@@ -10253,6 +10673,7 @@ impl<'a> Exec<'a> {
                 // it rescales exactly). A non-numeric value, or a target
                 // whose descriptor is unknown/non-numeric, passes through.
                 let tslot = match to {
+                    Target::Held(..) | Target::Initial(..) => unreachable!("taken above"),
                     Target::Variable(n) => {
                         self.var_slots.get(*n as usize).and_then(|o| o.clone())
                     }
@@ -10278,24 +10699,14 @@ impl<'a> Exec<'a> {
                         Some(w.slots.get(fid).and_then(|s| s.clone()).ok_or("an assignment to a field of this type unconverted")?)
                     }
                 };
-                let v = coerce_bool(v, tslot.as_ref())?;
-                let v = coerce_approx(v, tslot.as_ref())?;
-                let given = v.clone();
-                let v = match (coerce_num(v, tslot.as_ref()), tslot.as_ref()) {
-                    (Ok(v), _) => v,
-                    (Err(e), Some(slot)) if e == "numeric value is out of range" || e == NARROWED_UNKNOWN => {
-                        return Err(self.narrowing_error(from, slot, &given));
-                    }
-                    (Err(e), _) => return Err(e),
-                };
-                let v = coerce_text(v, tslot.as_ref())?;
-                let v = coerce_temporal(v, tslot.as_ref())?;
+                let v = self.moved(from, v, tslot.as_ref())?;
                 // an input parameter is no longer what reads kept for later
                 // rows took it for ([stream_is_invariant])
                 if matches!(to, Target::Parameter(0, _) | Target::Parameter2(0, ..)) {
                     self.forget_reads();
                 }
                 match to {
+                    Target::Held(..) | Target::Initial(..) => {}
                     Target::Variable(n) => {
                         let slot = self
                             .variables
@@ -10670,7 +11081,7 @@ impl<'a> Exec<'a> {
                             self.save_rollback(block + 1);
                             let mut trail = SUB_TRAIL.with(|t| t.take());
                             // (the body's own place: under no name)
-                            trail.push((false, String::new(), self.at));
+                            trail.push(Left { function: false, name: String::new(), at: self.at, place: None });
                             self.leaving = None;
                             self.continuing = None;
                             // (req_last_xcp: until the handler is done)
@@ -15609,7 +16020,7 @@ impl<'a> Exec<'a> {
             "RDB$TRIGGERS",
             "RDB$RELATION_NAME",
             &of_it,
-            &["RDB$SYSTEM_FLAG", "RDB$TRIGGER_INACTIVE", "RDB$TRIGGER_NAME", "RDB$TRIGGER_TYPE", "RDB$TRIGGER_BLR", "RDB$ENGINE_NAME", "RDB$TRIGGER_SEQUENCE"],
+            &["RDB$SYSTEM_FLAG", "RDB$TRIGGER_INACTIVE", "RDB$TRIGGER_NAME", "RDB$TRIGGER_TYPE", "RDB$TRIGGER_BLR", "RDB$ENGINE_NAME", "RDB$TRIGGER_SEQUENCE", "RDB$DEBUG_INFO"],
         )?;
         let mut triggers: Vec<Trigger> = Vec::new();
         let mut checks: Vec<usize> = Vec::new();
@@ -15640,7 +16051,11 @@ impl<'a> Exec<'a> {
                 _ => 0,
             };
             let bytes = fire_crab_ods::format::read_blob_content(self.file, self.page_size, *brel, *brec).ok_or("a trigger's BLR is not read - unconverted")?;
-            let mut t = parse_trigger(&bytes).map_err(|e| format!("trigger {}: {}{}", name.trim_end(), e, if e.ends_with("unconverted") { "" } else { " - unconverted" }))?;
+            let debug = match r.get(tc("RDB$DEBUG_INFO")) {
+                Some(Value::Blob(rel, rec)) => fire_crab_ods::format::read_blob_content(self.file, self.page_size, *rel, *rec).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let mut t = parse_trigger_in(self.file, self.page_size, &bytes, &debug).map_err(|e| format!("trigger {}: {}{}", name.trim_end(), e, if e.ends_with("unconverted") { "" } else { " - unconverted" }))?;
             (t.name, t.sequence, t.kind) = (name.trim_end().to_string(), sequence, *kind);
             t.system = check || action;
             pending_defaults |= !t.column_vars.is_empty();
@@ -15996,6 +16411,7 @@ impl<'a> Exec<'a> {
         let alone = self.fired_alone.take();
         for t in w.triggers.iter().filter(|t| t.fires(before, action) && alone.as_ref().is_none_or(|n| *n == t.name)) {
             let frames = vec![frame(0, old), frame(1, new_row.as_deref())];
+            let unchecked = std::mem::take(&mut self.unchecked);
             let saved = (
                 std::mem::replace(&mut self.frames, frames),
                 std::mem::replace(&mut self.variables, vec![Value::Null; t.declares]),
@@ -16020,6 +16436,7 @@ impl<'a> Exec<'a> {
             self.needs = outer_needs;
             let frames = std::mem::replace(&mut self.frames, saved.0);
             self.variables = saved.1;
+            self.unchecked = unchecked;
             self.var_slots = saved.2;
             self.affected = saved.3;
             self.trigger_action = saved.4;
@@ -18375,6 +18792,9 @@ impl<'a> Exec<'a> {
                 let v = sys_fn(name, &vals)?;
                 if matches!(name.as_str(), "MAXVALUE" | "MINVALUE") { self.of_list_type(args, v, false)? } else { v }
             }
+            Expr::Variable(n) if self.unchecked.iter().any(|u| u.0 == *n) => {
+                return Err(self.unchecked.iter().find(|u| u.0 == *n).map(|u| u.1.clone()).unwrap_or_default());
+            }
             Expr::Variable(n) => self
                 .variables
                 .get(*n as usize)
@@ -19834,12 +20254,13 @@ pub fn value_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
             Int(n) => Some((*n as i128, 0)),
             Scaled(raw, s) => Some((*raw as i128, *s)),
             Int128(raw, s) => Some((*raw, *s)),
-            Bool(b) => Some((*b as i128, 0)),
             _ => None,
         }
     };
     match (a, b) {
         (Null, _) | (_, Null) => None,
+        // (a BOOLEAN beside anything else is a conversion error: no order)
+        (Bool(x), Bool(y)) => Some(x.cmp(y)),
         (Text(x), Text(y)) => {
             Some(x.trim_end_matches(' ').cmp(y.trim_end_matches(' ')))
         }
@@ -20804,7 +21225,7 @@ fn called_routine(file: &fire_crab_ods::Image, page_size: usize, procedure: bool
 
 /// See [Called]. An error: one this executor leaves to the source interpreter.
 fn called_procedure(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<std::rc::Rc<Called>, String> {
-    let request = parse(&procedure_blr(file, page_size, name)?)?;
+    let request = parse_in(file, page_size, &procedure_blr(file, page_size, name)?, false, Body::Stored(false, name))?;
     let params = procedure_params(file, page_size, name)?;
     if request.writes || !request.calls.is_empty() || !request.subs.is_empty() || params.iter().any(|p| p.held) {
         return Err(format!("{name}: a procedure read that is the source interpreter's - unconverted"));
@@ -20843,7 +21264,8 @@ fn called_procedure(file: &fire_crab_ods::Image, page_size: usize, name: &str) -
     for p in params.iter().filter(|p| !p.output) {
         defaults.push(p.default.as_ref().map(|blr| parse_default_expr(blr)).transpose()?);
     }
-    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: false, request, defaults };
+    let places = stored_debug_blob(file, page_size, false, name).and_then(|b| debug_names(&b)).unwrap_or_default().places;
+    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: false, request, defaults, places };
     let text = format!("{:?}", routine.request.body);
     Ok(std::rc::Rc::new(Called { routine, deterministic: false, text, reads: texts, columns, descs }))
 }
@@ -20879,11 +21301,10 @@ fn procedure_params(file: &fire_crab_ods::Image, page_size: usize, name: &str) -
             Value::Blob(rel, rec) => read_blob_content(file, page_size, *rel, *rec),
             _ => None,
         };
-        let mut held = set(&v[5]) || set(&v[6]);
+        let mut held = set(&v[6]);
         let domain = text(&v[7]);
         if !domain.starts_with("RDB$") {
-            let rules = ["RDB$NULL_FLAG", "RDB$VALIDATION_BLR", "RDB$DEFAULT_VALUE", "RDB$COLLATION_ID"];
-            held |= catalog_rows(file, page_size, "RDB$FIELDS", &[("RDB$FIELD_NAME", &domain)], &rules).iter().flatten().any(set);
+            held |= catalog_rows(file, page_size, "RDB$FIELDS", &[("RDB$FIELD_NAME", &domain)], &["RDB$COLLATION_ID"]).iter().flatten().any(set);
         }
         let output = matches!(v[2], Value::Int(1));
         out.push((output, at, ProcParameter { name: text(&v[1]), output, default, held }));
@@ -20923,12 +21344,13 @@ fn settled(file: &fire_crab_ods::Image, page_size: usize, mut request: Request) 
 
 fn called_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<std::rc::Rc<Called>, String> {
     let (blr, deterministic) = function_row(file, page_size, name)?;
-    let request = settled(file, page_size, parse(&blr)?)?;
+    let request = settled(file, page_size, parse_in(file, page_size, &blr, false, Body::Stored(true, name))?)?;
     let mut defaults = Vec::new();
     for d in function_arg_defaults(file, page_size, name)? {
         defaults.push(d.map(|blr| parse_default_expr(&blr)).transpose()?);
     }
-    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: true, request, defaults };
+    let places = stored_debug_blob(file, page_size, true, name).and_then(|b| debug_names(&b)).unwrap_or_default().places;
+    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: true, request, defaults, places };
     let (text, reads) = (format!("{:?}", routine.request.body), views::relations_read(&routine.request.body));
     Ok(std::rc::Rc::new(Called { routine, deterministic, text, reads, columns: Vec::new(), descs: Default::default() }))
 }
@@ -21022,7 +21444,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
     if !p.version5()? {
         return Err("default value not blr_version5".into());
     }

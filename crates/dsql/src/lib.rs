@@ -1660,6 +1660,20 @@ fn begin_source(text: &str, toks: &[Tok]) {
         .unwrap_or_else(|| token_lines(text, &at).into_iter().map(Some).collect());
     SRC_AT.with(|s| *s.borrow_mut() = map);
     DBG.with(|d| d.borrow_mut().clear());
+    ROUTINE_TEXT.with(|t| *t.borrow_mut() = (text.to_string(), at));
+}
+
+thread_local! {
+    /// The routine compiled, and where each of its tokens starts.
+    static ROUTINE_TEXT: std::cell::RefCell<(String, Vec<usize>)> = const { std::cell::RefCell::new((String::new(), Vec::new())) };
+}
+
+/// The routine's own text of the tokens `from..to`.
+fn text_as_written(from: usize, to: usize) -> Option<String> {
+    ROUTINE_TEXT.with(|t| {
+        let (text, at) = &*t.borrow();
+        Some(text.get(*at.get(from)?..at.get(to).copied().unwrap_or(text.len()))?.trim_end().to_string())
+    })
 }
 
 /// The map kept since [begin_source], as RDB$DEBUG_INFO holds it.
@@ -2184,8 +2198,6 @@ struct P<'a> {
     /// the procedure's INPUT parameter names, in message-0 order;
     /// `:name` in an expression resolves against this
     in_params: Vec<String>,
-    /// those NOT NULL or typed by a domain
-    ruled_params: Vec<usize>,
     /// local variable names declared in a trigger body, in
     /// declaration order; a bare name resolves here FIRST
     local_vars: Vec<String>,
@@ -2300,7 +2312,9 @@ struct P<'a> {
     /// unqualified value call may bind to inside a package body; empty
     /// outside one. Procedures are NOT here - a bare `P(...)` in value
     /// position is not a sibling function and refuses, as the engine does.
-    pkg_members: Vec<(String, usize)>,
+    pkg_members: Vec<(String, usize, usize)>,
+    /// ...and its procedures ([set_package_procedures])
+    pkg_procedures: Vec<String>,
     /// plain (non-packaged) user functions visible to the body - name
     /// (uppercased) and input arity - so a bare `F(...)` in value position
     /// binds to blr_function. Passed from the catalog by the server; empty
@@ -2351,7 +2365,6 @@ impl<'a> P<'a> {
             win_cap: None,
             win_found: Vec::new(),
             in_params: Vec::new(),
-            ruled_params: Vec::new(),
             local_vars: Vec::new(),
             hidden: Vec::new(),
             insert_src: false,
@@ -2364,6 +2377,7 @@ impl<'a> P<'a> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -4821,8 +4835,8 @@ impl<'a> P<'a> {
         // RDB$FUNCTION_BLR). Only a declared sibling binds this way; any
         // other unknown name still refuses below.
         if let Some(pkg) = self.package.clone() {
-            if let Some(&(_, arity)) =
-                self.pkg_members.iter().find(|(m, _)| m == name)
+            if let Some(&(_, total, required)) =
+                self.pkg_members.iter().find(|(m, ..)| m == name)
             {
                 self.i += 1; // (
                 let mut args = Vec::new();
@@ -4841,12 +4855,8 @@ impl<'a> P<'a> {
                         }
                     }
                 }
-                // the sibling's declared arity must match, as the engine
-                // checks at compile - a wrong count refuses the member. A
-                // sibling with a defaulted parameter cannot be called here
-                // with the tail omitted (a recorded boundary: the header's
-                // required arity is not reliably visible at body-compile).
-                if args.len() != arity {
+                // (an omitted argument is the callee's default, at run)
+                if args.len() < required || args.len() > total {
                     return None;
                 }
                 return Some(Val::PkgFn(pkg, name.to_string(), args));
@@ -5955,6 +5965,7 @@ impl<'a> P<'a> {
             Val::Null => BranchDsc::Skip,
             Val::Cast(d, _) => dsc_to_branch(*d)?,
             Val::Fn(name, _) => dsc_to_branch(function_type(name)?)?,
+            Val::PkgFn(package, name, _) => dsc_to_branch(function_type(&format!("{package}.{name}"))?)?,
             Val::SubFn(name, _) => dsc_to_branch(function_type(&format!("declared {name}"))?)?,
             Val::CurrentTransaction | Val::CurrentConnection => BranchDsc::Exact(blr::INT64, 0),
             // a routine's parameter or local: its DECLARED type
@@ -7445,6 +7456,7 @@ impl<'a> P<'a> {
             Val::Cast(d, _) => matches!(d, Dsc::Boolean),
             // a stored function's call, and a variable, by their declared type
             Val::Fn(name, _) => matches!(function_type(name), Some(Dsc::Boolean)),
+            Val::PkgFn(package, name, _) => matches!(function_type(&format!("{package}.{name}")), Some(Dsc::Boolean)),
             Val::SubFn(name, _) => matches!(function_type(&format!("declared {name}")), Some(Dsc::Boolean)),
             Val::LocalVar(_) | Val::InParam(_) => matches!(self.branch_dsc(&left), Some(BranchDsc::Boolean)),
             _ => false,
@@ -9063,7 +9075,6 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -9076,6 +9087,7 @@ fn view_statement(sql: &str, ncols: usize) -> Option<ForSel> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -9133,7 +9145,6 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -9146,6 +9157,7 @@ pub fn compile_view_columns(sql: &str) -> Option<Vec<Option<Vec<u8>>>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -9368,7 +9380,6 @@ pub fn compile_view_check(sql: &str, columns: &[(String, String)], star: bool) -
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -9381,6 +9392,7 @@ pub fn compile_view_check(sql: &str, columns: &[(String, String)], star: bool) -
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -9484,7 +9496,6 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -9497,6 +9508,7 @@ fn compile_view_select_inner(sql: &str) -> Option<Vec<u8>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -13432,6 +13444,7 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
             // requires (a plain parameter after a defaulted one refuses).
             // the engine PRESERVES the form in RDB$DEFAULT_SOURCE
             // ("DEFAULT 5" vs "= 7"), so capture which one was written
+            let at = p.i;
             let form = if p.kw("DEFAULT") {
                 Some("DEFAULT")
             } else if matches!(p.t.get(p.i), Some(Tok::Cmp(CmpOp::Eql))) {
@@ -13441,7 +13454,11 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
                 None
             };
             let default = if let Some(form) = form {
-                Some(format!("{} {}", form, param_default_source(p)?))
+                let folded = format!("{} {}", form, param_default_source(p)?);
+                // (as the client wrote it: `=6`, `default  current_date`)
+                let written = text_as_written(at, p.i);
+                let blankless = |s: &str| s.split_whitespace().collect::<String>().to_uppercase();
+                Some(written.filter(|w| blankless(w) == blankless(&folded)).unwrap_or(folded))
             } else {
                 if in_defaults.iter().any(|d| d.is_some()) {
                     return None; // a plain parameter after a defaulted one
@@ -13461,7 +13478,6 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
         }
     }
     p.in_params = inputs.iter().map(|(n, _)| n.clone()).collect();
-    p.ruled_params = in_types.iter().enumerate().filter(|(_, t)| t.checks()).map(|(i, _)| i).collect();
     p.var_dscs = inputs.iter().map(|(n, d)| (n.clone(), *d)).collect();
     // RETURNS: optional (name TYPE, ...) list for procedures - a
     // function takes ONE bare type, its return slot UNNAMED (probed:
@@ -13826,8 +13842,9 @@ fn body_compile(p: &mut P, func: bool, sub: bool) -> Option<BodyOut> {
 /// The value of a [param_default_source] with its `=` / `DEFAULT`, when it
 /// is a literal.
 fn literal_default(source: &str) -> Option<Val> {
-    let text = source.strip_prefix("DEFAULT ").or_else(|| source.strip_prefix("= "))?;
-    if text == "NULL" {
+    let word = source.get(..7).filter(|w| w.eq_ignore_ascii_case("DEFAULT"));
+    let text = word.map(|w| &source[w.len()..]).or_else(|| source.strip_prefix('='))?.trim();
+    if text.eq_ignore_ascii_case("NULL") {
         return Some(Val::Null);
     }
     if let Some(body) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
@@ -21272,15 +21289,13 @@ impl<'a> P<'a> {
     }
 
     /// The slot a body may assign `name` through: a local or output variable,
-    /// or an input parameter ([PARAM_SLOT]). A parameter with a rule of its
-    /// own - NOT NULL, a domain's - is refused: the executor has none for a
-    /// message's slot.
+    /// or an input parameter ([PARAM_SLOT]).
     fn target(&self, name: &str) -> Option<u16> {
         if let Some(i) = self.local_vars.iter().position(|n| n == name) {
             return Some(i as u16);
         }
         let i = self.in_params.iter().position(|n| n == name)?;
-        (!self.ruled_params.contains(&i)).then_some(PARAM_SLOT | i as u16)
+        Some(PARAM_SLOT | i as u16)
     }
 
     /// One statement, with its place when a source map is kept.
@@ -21698,6 +21713,9 @@ impl<'a> P<'a> {
                     return None;
                 }
                 return Some(TrigStmt::SubCall(name, ins, outs));
+            }
+            if let Some(pkg) = self.package.clone().filter(|_| self.pkg_procedures.contains(&name)) {
+                return Some(TrigStmt::PkgCall(pkg, name, ins, outs));
             }
             return Some(TrigStmt::ExecProc(name, ins, outs));
         }
@@ -22848,7 +22866,6 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -22861,6 +22878,7 @@ pub fn compile_default(sql: &str) -> Option<Vec<u8>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -22970,7 +22988,6 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -22983,6 +23000,7 @@ fn compile_computed_in(sql: &str, table: &str) -> Option<Vec<u8>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -23077,7 +23095,6 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -23090,6 +23107,7 @@ pub fn compile_index_condition(sql: &str) -> Option<Vec<u8>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -23193,7 +23211,6 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -23206,6 +23223,7 @@ fn compile_check_inner(sql: &str, table: &str) -> Option<Vec<u8>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -23470,6 +23488,11 @@ pub fn set_function_types(types: Vec<(String, TypeSpec)>) {
     FUNC_TYPES.with(|f| *f.borrow_mut() = types.into_iter().map(|(n, t)| (n, t.dsc())).collect());
 }
 
+/// ...and one compiled along with its caller (a package's member).
+pub fn add_function_type(name: String, t: TypeSpec) {
+    FUNC_TYPES.with(|f| f.borrow_mut().push((name, t.dsc())));
+}
+
 fn function_type(name: &str) -> Option<Dsc> {
     FUNC_TYPES.with(|f| f.borrow().iter().find(|(n, _)| n == name).map(|(_, t)| *t))
 }
@@ -23517,7 +23540,6 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -23530,6 +23552,7 @@ pub fn compile_validation(sql: &str) -> Option<Vec<u8>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: Vec::new(),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -23692,7 +23715,6 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
         win_cap: None,
         win_found: Vec::new(),
         in_params: Vec::new(),
-        ruled_params: Vec::new(),
         local_vars: Vec::new(),
         hidden: Vec::new(),
         insert_src: false,
@@ -23705,6 +23727,7 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
             loop_labels: Vec::new(),
             package: None,
             pkg_members: Vec::new(),
+            pkg_procedures: Vec::new(),
             plain_funcs: TRIG_FUNCS.with(|f| f.borrow().clone()),
             saw_user_fn: false,
             saw_hypo_agg: false,
@@ -23833,12 +23856,8 @@ fn compile_trigger_rows_inner(sql: &str, row: bool) -> Option<Vec<u8>> {
             return None;
         }
         let (dsc, written) = p.decl_type()?;
-        // A TRIGGER's local of a whole DOMAIN, or NOT NULL, stays refused:
-        // the bytes below are the engine's, but the server's trigger frames
-        // carry no variable rules and no domain defaults yet (a routine's
-        // do), so the body would run unvalidated. `TYPE OF` takes the type
-        // and no rule; one with a collation waits for a key that honours it
-        if written.checks() || written.collate.is_some() {
+        // (a collation waits for a key that honours it)
+        if written.collate.is_some() {
             return None;
         }
         decl_types.push(written);
@@ -24115,7 +24134,7 @@ pub fn last_stop() -> String {
 fn compile_routine_full(
     sql: &str,
     is_function: bool,
-    pkg: Option<(&str, &[(String, usize)])>,
+    pkg: Option<(&str, &[(String, usize, usize)])>,
     plain_funcs: &[(String, usize, usize)],
 ) -> Option<ProcCompiled> {
     STMT_MARK.with(|m| *m.borrow_mut() = (0, String::new()));
@@ -24132,7 +24151,7 @@ fn compile_routine_full(
 fn compile_routine_full_inner(
     sql: &str,
     is_function: bool,
-    pkg: Option<(&str, &[(String, usize)])>,
+    pkg: Option<(&str, &[(String, usize, usize)])>,
     plain_funcs: &[(String, usize, usize)],
 ) -> Option<ProcCompiled> {
     let trimmed = sql.trim().trim_end_matches(';');
@@ -24142,7 +24161,8 @@ fn compile_routine_full_inner(
     if let Some((pkn, mems)) = pkg {
         // a PACKAGE BODY member: sibling members resolve unqualified
         p.package = Some(pkn.to_string());
-        p.pkg_members = mems.iter().map(|(m, a)| (m.to_string(), *a)).collect();
+        p.pkg_members = mems.to_vec();
+        p.pkg_procedures = PACKAGE_PROCEDURES.with(|m| m.borrow().clone());
     }
     p.plain_funcs = plain_funcs
         .iter()
@@ -24224,13 +24244,23 @@ pub fn compile_procedure_full(sql: &str) -> Option<ProcCompiled> {
     compile_routine_full(sql, false, None, &[])
 }
 
+thread_local! {
+    static PACKAGE_PROCEDURES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The procedures of the package whose member is compiled next, that it sees:
+/// `EXECUTE PROCEDURE P` of one calls it (blr_exec_proc2).
+pub fn set_package_procedures(names: Vec<String>) {
+    PACKAGE_PROCEDURES.with(|m| *m.borrow_mut() = names);
+}
+
 /// [compile_procedure_full] with the enclosing package's name and its
 /// sibling member names, so an unqualified sibling call in the body binds
 /// to the package (blr_function2 with THIS package).
 pub fn compile_procedure_full_in_package(
     sql: &str,
     package: &str,
-    members: &[(String, usize)],
+    members: &[(String, usize, usize)],
     plain_funcs: &[(String, usize, usize)],
 ) -> Option<ProcCompiled> {
     compile_routine_full(sql, false, Some((package, members)), plain_funcs)
@@ -24269,7 +24299,7 @@ pub fn compile_function_full_with_funcs(
 pub fn compile_function_full_in_package(
     sql: &str,
     package: &str,
-    members: &[(String, usize)],
+    members: &[(String, usize, usize)],
     plain_funcs: &[(String, usize, usize)],
 ) -> Option<ProcCompiled> {
     compile_routine_full(sql, true, Some((package, members)), plain_funcs)

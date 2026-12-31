@@ -22,11 +22,10 @@ that can be run, [`qa/backlog.txt`](qa/backlog.txt) (`qa/backlog.sh`). Dates say
 
 ## SQL, left of what is done
 
-- [ ] FIRST: the common type of a value list where the older interpreter works it out (`qa/serve-real-listtypes.sh`, 426
-      answers differ, 2026-12-31): DECODE and a simple CASE in INSERT .. SELECT take the list's type, the engine keeps
-      the value's own; a subquery or a stored function in the list gives no scale; a double or float beside a date or
-      timestamp is answered, not HY004; `NULLIF(<number>, <date>)` is answered, not 22018; ROUND / TRUNC with two
-      arguments keep the operand's scale; CHARs of two character sets are not padded.
+- [ ] Value lists in the older interpreter (`qa/serve-real-listtypes.sh`, 32 answers differ, 1,277 refused, 2026-12-31):
+      the scale of a subquery without a row, a stored function, a timestamp difference, ROUND / TRUNC with two
+      arguments; `INSERT .. SELECT DECODE(..)` into a text column takes the list's scale; HY004 is given only for a
+      list that stands bare in a SELECT, 42000 inside a CAST, a `||` or an INSERT.
 - [ ] A computed column of a declared type (`qa/serve-real-computedtypes.sh`: 78 refused, 52 differ), left: in a body a
       double assigned to a narrower text; a DECFLOAT column over a double literal (engine `2.500000000000000`, here
       `2.5`); a date's text to a TIME gives 22018, not 22009; a double or a text of a fraction cast to an exact type.
@@ -91,8 +90,20 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       2026-12-17), `SET TIME ZONE`, `LOCALTIME`, `BREAK`; `SQL SECURITY DEFINER / INVOKER` (needs the body to
       RUN as its owner, not only the flag); packages (29 tests' first refusal); UDR `EXTERNAL NAME`.
 - [ ] A TRIGGER's local typed by a domain / `TYPE OF` / `NOT NULL`, a function call as a statement, IN
-      AUTONOMOUS .. - left: a local that starts as its domain's DEFAULT; the -607 text of a `TYPE OF COLUMN`
-      naming no column.
+      AUTONOMOUS .. - left: the -607 text of a `TYPE OF COLUMN` naming no column.
+- [ ] A DOMAIN OF BOOLEAN with a CHECK (`CHECK (VALUE)`, `CHECK (NOT VALUE)`) is refused at CREATE.
+- [ ] REPORT UPSTREAM: the engine (2182) keeps what it knows of a routine's parameter or variable from one call to
+      the next (VLU_checked is never cleared): once a parameter with a CHECK was given NULL, `F(-1)` is not checked
+      any more in that attachment; a NOT NULL local read before it is assigned raises only until one call assigned
+      it. Here every call is checked (`qa/serve-real-domainvars.sh` asks in an order that avoids it).
+- [ ] A routine of a package WITHOUT A BODY, called: the engine's 2F000 `Cannot execute function "F" of the
+      unimplemented package ..` (isc 335544995, 335544996); here "Function unknown" or a bare refusal.
+- [ ] TABLES and CONSTANTS of a package, in its header or its body (Firebird 6), are not read.
+- [ ] REPORT UPSTREAM: two functions of a package that call each other answer 07000 "Statement format outdated" at
+      the first call (2182, `H4.FA` and `H4.FB`); a call after DROP PACKAGE BODY in the attachment that called
+      before answers the same, and sometimes takes the server down (signal 11 in libEngine14).
+- [ ] An error in a procedure read by a subquery of an UPDATE or DELETE has no `At procedure` line; a UNION whose
+      second branch raises gives no rows of the first.
 - [ ] A VIEW over a derived table inside a derived table (the dsql crate's `Derived` holds a relation name where
       the engine nests a whole rse), or over UNLIST (others are done, `qa/serve-real-derivedview.sh`). A view
       whose columns repeat a name answers the engine's 23000 now (2026-12-21, `qa/serve-real-viewdupcol.sh`).
@@ -106,8 +117,7 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       reads the table deleted from; INSERT of a UNION; a DETERMINISTIC function whose value changed; a VALUES
       list with DEFAULT beside a call; a function that returns a BLOB; one in the ON-less side of a LATERAL
       join.
-- [ ] ...left of it, refused (the gate counts them, 47): **a routine with a parameter or local typed by a DOMAIN
-      (`blr_domain_name`, message dtype 18) is not compiled at all** and runs in the source interpreter; a
+- [ ] ...left of it, refused (the gate counts them, 47): a
       procedure that writes, read inside another statement (verb 15); a package's function in compiled code; an
       error past a procedure's first row; a derived table over a UNION of procedures; `P.RDB$DB_KEY`; a `?` as
       the argument inside a write's subquery; the interpreter reads the subqueries of a FOR's list as the tables
@@ -118,7 +128,6 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       engine names the parameter's DOMAIN); DROP INDEX of one already dropped.
 - [ ] A client that reads only part of a cursor: the engine sends a batch ahead, and counts it in
       `isc_info_req_select_count`; this server counts what it has sent.
-- [ ] A domain's rule broken by a write to an OUTPUT parameter raises without the engine's `line: N, col: M`.
 - [ ] `SET STATEMENT TIMEOUT` - left: a lock wait does not poll it (`gh_6802`); the config's StatementTimeout
       and ConnectionIdleTimeout. `core_5488` still fails: its second half is an `EXECUTE STATEMENT .. ON
       EXTERNAL`.
@@ -178,8 +187,6 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       subquery in an expression (`SubQueryNode`, `RseBoolNode`); a compile error still cannot say `At line N,
       column M` (a bare variable in VALUES is refused generically, not as -206), though the compiler now has
       its tokens' places.
-- [ ] A PARAMETER THAT IS NOT NULL or typed by a domain cannot be assigned in a stored routine: the executor has
-      no rule for a message's slot (the engine: `validation error for variable "A"`).
 - [ ] CREATE DOMAIN, what still refuses: (a `DATE '..'` literal in a CHECK's BETWEEN, `char varying` with no
       length, DECFLOAT and INT128 defaults past INT64 all answer since 2026-12-17, `qa/serve-real-unsized.sh`).
       (COMMENT ON PACKAGE answers since 2026-12-17, `qa/serve-real-catalognotes.sh`.) CREATE COLLATION `FROM

@@ -7,13 +7,13 @@ What is left between this server and Firebird 6, in the order it is taken up. Th
 The rule for all of it: the engine is the specification, and every claim is checked against the live server. When its
 answer is not known, this server refuses.
 
-## Where it stands (2026-12-31)
+## Where it stands (2027-01-01)
 
 | | |
 |---|---|
 | Reference engine | LI-T6.0.0.2182 |
-| Upstream suite | 1,426 of 2,892 tests (49.3%, v0.5.97); the engine 2,485 of 2,899 |
-| Gates | 712 `qa/serve-real-*.sh`; a full sweep takes about half an hour at eight gates at once |
+| Upstream suite | 1,454 of 2,892 tests (50.3%, v0.5.98); the engine 2,485 of 2,899 |
+| Gates | 714 `qa/serve-real-*.sh`; a full sweep takes about half an hour at eight gates at once |
 | Expected red | 8 gates in [`qa/known-red.txt`](../qa/known-red.txt), all pinned to a newer engine build |
 
 A statement is compiled to BLR by `dsql`, planned by `opt` and run by `exe`, as in the engine. This holds for queries,
