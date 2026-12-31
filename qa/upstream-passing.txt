@@ -342,6 +342,7 @@ tests.bugs.core_3491_test::test_1
 tests.bugs.core_3493_test::test_1
 tests.bugs.core_3502_test::test_1
 tests.bugs.core_3503_test::test_1
+tests.bugs.core_3511_test::test_1
 tests.bugs.core_3517_test::test_1
 tests.bugs.core_3523_test::test_1
 tests.bugs.core_3526_test::test_1

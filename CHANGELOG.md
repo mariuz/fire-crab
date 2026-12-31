@@ -105,7 +105,8 @@ v0.5.91 (2026-12-30) MERGE compiled and its wrong writes fixed, CREATE DATABASE 
 v0.5.92 (2026-12-30) numbers read as the operator reads them, DOUBLE beside NUMERIC a hundred times faster,
 v0.5.93 (2026-12-30) parameters under arithmetic wherever they stand, subqueries run per row twice as fast,
 v0.5.94 (2026-12-30) old versions go when their transaction ends, a sweep keeps what a snapshot reads,
-v0.5.95 (2026-12-31) functions see the writes before them, parameters kept across a UNION, MERGE with subqueries in one pass. The full per-increment record is the git
+v0.5.95 (2026-12-31) functions see the writes before them, parameters kept across a UNION, MERGE with subqueries in one pass,
+v0.5.96 (2026-12-31) quoted names of any characters, a transaction starts without walking the old ones. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -213,6 +214,15 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.96 — 2026-12-31
+
+A quoted name may hold any characters. A transaction starts without looking at every
+older one.
+The full sweep: 708 gates, 31,867 checks the same as the engine.
+Three checks of `semchk` were recorded as differences and agree now: names of CTEs in quotes. They are pinned, and
+the gate passes.
+The upstream suite: 1426 of 2892.
 
 ## 2026-12-31 — quoted names of any characters (`ods`, `dsql`, `wire`)
 
