@@ -107,7 +107,8 @@ v0.5.93 (2026-12-30) parameters under arithmetic wherever they stand, subqueries
 v0.5.94 (2026-12-30) old versions go when their transaction ends, a sweep keeps what a snapshot reads,
 v0.5.95 (2026-12-31) functions see the writes before them, parameters kept across a UNION, MERGE with subqueries in one pass,
 v0.5.96 (2026-12-31) quoted names of any characters, a transaction starts without walking the old ones,
-v0.5.97 (2026-12-31) functions that read tables called from any statement, SELECT reports its row count. The full per-increment record is the git
+v0.5.97 (2026-12-31) functions that read tables called from any statement, SELECT reports its row count,
+v0.5.98 (2026-12-31) selectable procedures as tables, views over them, IN and BETWEEN of variables by index. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -215,6 +216,13 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.98 — 2026-12-31
+
+A selectable procedure is read wherever a table is, and a view may stand on one.
+BETWEEN and IN of variables use the index in compiled code.
+The full sweep: 712 gates, 31,903 checks the same as the engine.
+The upstream suite: 1454 of 2892.
 
 ## 2026-12-31 — selectable procedures as tables, keys a variable names (`exe`, `dsql`, `ods`, `burp`, `wire`)
 
