@@ -431,30 +431,14 @@ comes back to the head — not at a null.
 
 ## Roadmap
 
-1. **Series semantics** — bring `jrd/lck.cpp`'s typed layer over.
-   **The server arbitrates two of its own attachments through this
-   table now**, and what it needed turned out to be one series:
-   `LCK_tra`. Firebird does not lock records — a writer that meets a
-   version belonging to another transaction reads that transaction's
-   state and, if it is still active, waits on the lock that transaction
-   holds over its own id. So the wiring is `enqueue` (exclusive, at a
-   transaction's first write), `enqueue_deadline` (shared, by the
-   waiter), `dequeue` the moment it is granted, and `purge_owner` when
-   the transaction ends — with `Verdict::Deadlock` from the wait-for
-   scan answering as the engine's `isc_deadlock`. The typed layer is
-   still worth having for the rest of the series.
-
-   **There is now something to arbitrate.** When this list was written
-   the server gave every attachment a private `std::fs::read` copy of
-   the database file, so a lock over it would have protected nothing —
-   `qa/serve-real-concurrency.sh` measured exactly that. The pages now
-   live once per file per process (`fire_crab_cch::pool`) and the
-   writers over them are serialized **per database**: one write side,
-   taken at a transaction's first write, held to its commit. What this
-   crate's typed layer buys is the granularity — the engine blocks a
-   second writer only on a CONFLICTING row, and the gate records
-   fire-crab making an unrelated writer wait as the divergence that
-   closing this item removes.
+1. **Series semantics**: `jrd/lck.cpp`'s typed layer. The server uses one
+   series of it, `LCK_tra`. Firebird does not lock records: a writer that
+   meets a version of another active transaction waits on the lock that
+   transaction holds over its own id. That is `enqueue` at a transaction's
+   first write, `enqueue_deadline` by the waiter, `dequeue` when it is
+   granted and `purge_owner` at the end, with `Verdict::Deadlock` from the
+   wait-for scan answered as `isc_deadlock`. Writers of different rows do
+   not wait for each other.
 2. **`-w`, the "waiting for" cycles** — `prt_owner_wait_cycle` walks from a
    blocked owner to whoever holds what it wants, recursively, and prints the
    chain that a deadlock scan would follow. The data is all decoded now; the

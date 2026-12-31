@@ -1,6 +1,7 @@
 # The statements of serve-real-callseen.sh, run against one server.
 # usage: callseen.py <port> <scratch .fdb>; one line per answer:
 #   F  stored functions that read tables, called from writes and bodies
+#   W  in the subqueries of a condition or a SET (callseen.sql): asked once, or at each row
 #   D  DETERMINISTIC ones: which calls keep their first answer
 # What this server does not serve is "refused".
 import sys
@@ -75,6 +76,24 @@ for i,q in enumerate(Q):
             c.execute("select id,k from t order by id,k"); print("F",i,w,a,str(c.fetchall()).replace("None","-"))
         except Exception as e: print("F",i,w,a,"FETCH",why(e))
         con.rollback()
+con.drop_database()
+
+con, c = fresh()
+for s in ("create table t(id int,n int,k int)","create table s(id int,k int)","create table si(id int primary key,k int)"): c.execute(s)
+con.commit()
+for i in range(1,5): c.execute("insert into t(id,n) values(?,?)",(i,i)); c.execute("insert into si values(?,?)",(i,i))
+for i,k in ((1,1),(2,2),(3,2)): c.execute("insert into s values(?,?)",(i,k))
+con.commit()
+c.execute("create function cnt returns int as begin return (select count(*) from t where k is not null); end")
+c.execute("create function cnf(x int) returns int as begin return (select count(*) from t where k is not null); end")
+c.execute("create procedure q(x int) returns(r int) as begin select count(*) from t where k is not null into r; suspend; end")
+con.commit()
+for i,q in enumerate(open(__file__[:-2]+"sql").read().splitlines()):
+    try: c.execute(q); a="ok"
+    except Exception as e: a=why(e)
+    if a=="refused": print("W",i,"refused",q[:60])
+    else: c.execute("select id,k from t order by id,k"); print("W",i,a,str(c.fetchall()).replace("None","-"),q[:60])
+    con.rollback()
 con.drop_database()
 
 con, c = fresh()

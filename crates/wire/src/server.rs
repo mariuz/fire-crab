@@ -9372,10 +9372,12 @@ fn run_gbak_restore_core(
                 let contexts: Vec<fire_crab_ods::ddl::RestoredViewContext> = t
                     .view_contexts
                     .iter()
-                    .map(|(rel, ctx, cname)| fire_crab_ods::ddl::RestoredViewContext {
+                    .map(|(rel, ctx, cname, kind, package)| fire_crab_ods::ddl::RestoredViewContext {
                         relation: rel.clone(),
                         context: *ctx,
                         context_name: cname.clone(),
+                        kind: *kind,
+                        package: package.clone(),
                     })
                     .collect();
                 fire_crab_ods::ddl::restore_view(
@@ -13146,6 +13148,10 @@ enum Plan {
         /// rows to keep after the skip; None = all of them
         take: Option<usize>,
     },
+    /// A SELECT over a selectable procedure no plan here reads, described by
+    /// `described` - the same statement with a derived table for each
+    /// procedure ([plan_procedures_select]) - and run compiled, or not at all.
+    Compiled { described: Box<Plan> },
     /// The row a recursive CTE stands on ([BoundSrc::Walk]): its recursive
     /// branch is planned once over this, and run again as the walk moves.
     WalkRow {
@@ -38498,7 +38504,25 @@ fn dsql_catalog_of(db: &Database, sql: &str) -> Vec<(String, Vec<(String, Option
             if meta.ins.iter().all(|p| p.default.is_some() || p.default_ctx.is_some()) {
                 argless.push(word.to_string());
             }
-            out.push((word.to_string(), meta.outs.iter().map(|p| (p.name.clone(), None)).collect()));
+            out.push((word.to_string(), procedure_columns(&meta)));
+        }
+    }
+    // (a package's procedure: `PK.P`)
+    let part = |s: &str, last: bool| {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c as u32 >= 0x80;
+        match last {
+            true => s.rsplit(|c| !word(c)).next().unwrap_or("").to_string(),
+            false => s.split(|c| !word(c)).next().unwrap_or("").to_string(),
+        }
+    };
+    for (i, _) in masked.match_indices('.') {
+        let (package, member) = (part(&masked[..i], true), part(&masked[i + 1..], false));
+        let name = format!("{package}.{member}");
+        let plain = !package.is_empty() && !member.is_empty() && !package.as_bytes()[0].is_ascii_digit();
+        if plain && !out.iter().any(|(n, _)| *n == name) {
+            if let Some(meta) = load_procedure(db, &name) {
+                out.push((name, procedure_columns(&meta)));
+            }
         }
     }
     fire_crab_dsql::set_argless_procedures(argless);
@@ -38515,6 +38539,11 @@ fn dsql_catalog_of(db: &Database, sql: &str) -> Vec<(String, Vec<(String, Option
     }
     fire_crab_dsql::set_primary_keys(keys);
     out
+}
+
+/// The outputs of a selectable procedure, as a stream's columns.
+fn procedure_columns(meta: &ProcMeta) -> Vec<(String, Option<fire_crab_dsql::TypeSpec>)> {
+    meta.outs.iter().map(|p| (p.name.clone(), if p.collated { None } else { dsql_type_spec_of_desc(&p.desc) })).collect()
 }
 
 /// A stored column's descriptor as the dsql compiler's [TypeSpec]: the
@@ -38589,6 +38618,9 @@ fn routine_names_ok(sql: &str, db: &Option<Database>, blr: &[u8], own: &str, par
     // a `SELECT R FROM PY(:I)` reads by name as columns too
     let columns_of = |w: &str| -> Vec<String> {
         let Some(n) = canon_ident(w) else { return Vec::new() };
+        if n == own {
+            return declared_outputs(sql).map(|o| o.1.into_iter().map(|c| c.0).collect()).unwrap_or_default();
+        }
         if fire_crab_ods::resolve_relation(&dbr.bytes(), dbr.page_size, &n).is_some() {
             return dbr.columns(&n).iter().map(|c| c.name.clone()).collect();
         }
@@ -38621,6 +38653,20 @@ fn routine_locked_ok(db: &Option<Database>, locked: &[String]) -> bool {
     true
 }
 
+/// The name of a procedure and its outputs, off its declaration
+/// (`.. PROCEDURE P (..) RETURNS (..) AS`): what a SELECT from it, in its own
+/// body or beside it in a package, reads.
+fn declared_outputs(sql: &str) -> Option<(String, Vec<(String, Option<fire_crab_dsql::TypeSpec>)>)> {
+    let up = mask_literals(&sql.to_ascii_uppercase());
+    let at = find_word(&up, "PROCEDURE", 0)? + "PROCEDURE".len();
+    let (name, _) = scan_canon_ref(sql[at..].trim_start(), 0, 1, false)?;
+    let end = find_word(&up, "AS", at)?;
+    let open = find_word(&up[..end], "RETURNS", at).and_then(|r| Some(r + up[r..end].find('(')?))?;
+    let close = matching_paren(up.as_bytes(), open)?;
+    let named = |p: &String| Some((scan_canon_ref(p.trim(), 0, 1, false)?.0, None));
+    Some((name, split_set_list(&sql[open + 1..close]).iter().map(named).collect::<Option<Vec<_>>>()?))
+}
+
 fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
     let up = sql.trim_start().to_ascii_uppercase();
     if find_word(&up, "CREATE", 0) != Some(0)
@@ -38636,7 +38682,13 @@ fn plan_create_procedure(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<
     // client's own text
     let expanded = db.as_ref().and_then(|d| expand_listless_inserts(sql, d));
     let compiled_text: &str = expanded.as_deref().unwrap_or(sql);
-    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, compiled_text));
+    let mut known = dsql_catalog_for(db, compiled_text);
+    // (one that reads its own rows)
+    if let Some(own) = declared_outputs(sql) {
+        known.retain(|k| k.0 != own.0);
+        known.push(own);
+    }
+    fire_crab_dsql::set_catalog_typed(known);
     let c = with_client_text(0, || with_routine_default_cs(|| fire_crab_dsql::compile_procedure_full_with_funcs(compiled_text, &plain_funcs)));
     fire_crab_dsql::set_catalog(Vec::new());
     let mut c = c?;
@@ -38880,6 +38932,20 @@ fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(P
             Some((name, arity))
         })
         .collect();
+    // the procedures beside a member, whose rows it may read
+    let beside: Vec<(String, Vec<(String, Option<fire_crab_dsql::TypeSpec>)>)> = segs
+        .iter()
+        .filter_map(|seg| {
+            (find_word(&seg.to_ascii_uppercase(), "PROCEDURE", 0) == Some(0)).then_some(())?;
+            let (member, columns) = declared_outputs(seg)?;
+            Some((format!("{name}.{member}"), columns))
+        })
+        .collect();
+    let with_beside = |mut known: Vec<(String, Vec<(String, Option<fire_crab_dsql::TypeSpec>)>)>| {
+        known.retain(|(n, _)| !beside.iter().any(|(b, _)| b == n));
+        known.extend(beside.iter().cloned());
+        known
+    };
     let mut members: Vec<fire_crab_ods::ddl::PackageBodyMember> = Vec::new();
     let whole = sql.trim_end();
     for seg in &segs {
@@ -38889,7 +38955,7 @@ fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(P
         if find_word(&su, "PROCEDURE", 0) == Some(0) {
             // the compiler resolves a bare column across streams through the
             // catalog of the tables and procedures the body names
-            fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, sql));
+            fire_crab_dsql::set_catalog_typed(with_beside(dsql_catalog_for(db, sql)));
             let c = with_client_text(after, || with_routine_default_cs(|| {
                 fire_crab_dsql::compile_procedure_full_in_package(&format!("CREATE {}", seg), &name, &member_names, &plain_funcs)
             }));
@@ -38904,7 +38970,7 @@ fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(P
                 debug: c.debug,
             });
         } else if find_word(&su, "FUNCTION", 0) == Some(0) {
-            fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, sql));
+            fire_crab_dsql::set_catalog_typed(with_beside(dsql_catalog_for(db, sql)));
             let c = with_client_text(after, || with_routine_default_cs(|| {
                 fire_crab_dsql::compile_function_full_in_package(&format!("CREATE {}", seg), &name, &member_names, &plain_funcs)
             }))?;
@@ -39461,7 +39527,8 @@ fn plan_create_union_view(
         }
     };
     let mut contexts: Vec<fire_crab_ods::ddl::RestoredViewContext> = Vec::new();
-    for (i, branch) in branches.iter().enumerate() {
+    let procedures = reads_a_procedure(dbr, &mask_literals(&select.to_ascii_uppercase()));
+    for (i, branch) in branches.iter().enumerate().filter(|_| !procedures) {
         let masked = mask_literals(&branch.to_ascii_uppercase());
         if find_word(&masked, "SELECT", 0).is_none_or(|at| find_word(&masked, "SELECT", at + 1).is_some()) {
             refused("a subquery in a branch of the union");
@@ -39481,7 +39548,7 @@ fn plan_create_union_view(
             Some(a) => format!("\"{}\"", a),
             None => format!("\"{}\".\"{}\"", schema, from.table),
         };
-        contexts.push(fire_crab_ods::ddl::RestoredViewContext { relation: from.table.clone(), context: (i + 2) as i64, context_name });
+        contexts.push(fire_crab_ods::ddl::RestoredViewContext { relation: from.table.clone(), context: (i + 2) as i64, context_name, kind: 0, package: None });
     }
     let compiled = strip_public_qualifiers(select);
     let blr = if cols.is_some() {
@@ -39493,6 +39560,9 @@ fn plan_create_union_view(
         refused("the union's BLR (outside the dsql crate's surface)");
         return None;
     };
+    if procedures {
+        contexts = view_contexts_from_blr(&blr)?;
+    }
     let mut fields: Vec<fire_crab_ods::ddl::ViewFieldSpec> = Vec::with_capacity(out_cols.len());
     for (i, c) in out_cols.iter().enumerate() {
         let column = match &cols {
@@ -39615,6 +39685,10 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     // view is read, [reaches_stored_fn])
     let (plan, _) = plan_source_calling(select, db, &mut params);
     let _funcs = ViewFuncs::set(db);
+    let plan = match plan {
+        Some(plan) if !matches!(plan, Plan::Refused) => Some(plan),
+        plan => plan_procedures_select(&strip_public_qualifiers(select), db).map(|p| p.0).or(plan),
+    };
     let Some(plan) = plan else {
         tr("the SELECT's plan");
         return None;
@@ -39675,12 +39749,16 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
         return planned;
     }
     // A DERIVED TABLE IN THE FROM ([plan_create_derived_view])
-    if let Some((_, table_s, ..)) = split_query(select) {
+    if let Some((_, table_s, ..)) = split_query(select).filter(|_| !reads_a_procedure(dbr, &sel_up)) {
         let up_from = mask_literals(&table_s.to_ascii_uppercase());
         if up_from.contains('(') && find_word(&up_from, "SELECT", 0).is_some() && !sel_up.contains("GENERATE_SERIES") {
             tr("(a derived table in the FROM)");
             return plan_create_derived_view(&name, &cols, select, table_s, &out_cols, db, dbr, &tr);
         }
+    }
+    // A PROCEDURE in it, or in a subquery
+    if reads_a_procedure(dbr, &sel_up) {
+        return plan_create_procedure_view(&name, &cols, select, &out_cols, db, dbr, &tr);
     }
     // the FROM items, in order: context 1.. (probed: `FROM T a JOIN T b`
     // is contexts 1 "A" and 2 "B"; an unaliased item is "PUBLIC"."T")
@@ -39708,7 +39786,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
             Some(a) => format!("\"{}\"", a),
             None => format!("\"PUBLIC\".\"{}\"", table),
         };
-        contexts.push(fire_crab_ods::ddl::RestoredViewContext { relation: table.clone(), context: (i + 1) as i64, context_name });
+        contexts.push(fire_crab_ods::ddl::RestoredViewContext { relation: table.clone(), context: (i + 1) as i64, context_name, kind: 0, package: None });
         keys.push((key, table));
     }
     // the expression columns' BLR over the view's streams (the engine's
@@ -39832,6 +39910,68 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     Some((Plan::CreateView { name, blr, source: written.to_string(), fields, contexts, check: None }, Vec::new()))
 }
 
+/// CREATE VIEW over a selectable procedure: compiled as a statement is, its
+/// contexts read off the BLR, and a column of a procedure as one of a table -
+/// its base field, over the output's own domain (measured on 2182).
+fn plan_create_procedure_view(
+    name: &str,
+    cols: &Option<Vec<String>>,
+    select: &str,
+    out_cols: &[ProjCol],
+    db: &Option<Database>,
+    dbr: &Database,
+    tr: &dyn Fn(&str),
+) -> Option<(Plan, Vec<Descriptor>)> {
+    let compiled = strip_public_qualifiers(select);
+    let compiled = view_stars_written_out(&compiled, dbr).unwrap_or(compiled);
+    fire_crab_dsql::set_catalog_typed(dsql_catalog_for(db, &compiled));
+    let whole = with_routine_default_cs(|| {
+        let n = out_cols.len();
+        Some((fire_crab_dsql::compile_view_statement(&compiled, n)?, fire_crab_dsql::view_stream_columns(&compiled, n)?))
+    });
+    fire_crab_dsql::set_catalog(Vec::new());
+    let Some(((blr, blrs), streams)) = whole else {
+        tr("the BLR over a procedure (outside the dsql crate's surface)");
+        return None;
+    };
+    // (a subquery's streams are no context of the view: measured)
+    let contexts = view_contexts_from_blr(&blr)?;
+    let mut fields = Vec::with_capacity(out_cols.len());
+    for (i, c) in out_cols.iter().enumerate() {
+        let column = cols.as_ref().map_or_else(|| c.name.trim().to_string(), |l| l[i].clone());
+        if column.is_empty() {
+            return None;
+        }
+        let of = streams.get(i)?.as_ref().and_then(|(ctx, f)| Some((contexts.iter().find(|x| x.context == *ctx as i64)?, f)));
+        // (one a derived table yields is an expression: `"Z" "PUBLIC"."PS"`)
+        let derived = of.filter(|(x, _)| x.context_name.contains("\" \"")).map(|(x, f)| {
+            let mut b = vec![5, 23, x.context as u8, f.len() as u8];
+            b.extend_from_slice(f.as_bytes());
+            b.push(76);
+            b
+        });
+        let computed = blrs.get(i)?.as_ref().or(derived.as_ref());
+        fields.push(match (of, computed) {
+            (Some((of, field)), None) => {
+                let (image, ps) = (dbr.bytes(), dbr.page_size);
+                let source = match (of.kind, &of.package) {
+                    (2, Some(p)) => fire_crab_ods::ddl::procedure_output_source(&image, ps, &format!("{p}.{}", of.relation), field),
+                    (2, None) => fire_crab_ods::ddl::procedure_output_source(&image, ps, &of.relation, field),
+                    _ => fire_crab_ods::ddl::relation_field_source(&image, ps, &of.relation, field),
+                };
+                let Some(source) = source else { tr(&format!("the field source of {}.{}", of.relation, field)); return None };
+                fire_crab_ods::ddl::ViewFieldSpec { name: column, base: Some((source, field.clone(), of.context)), expr: None, computed_blr: None }
+            }
+            (_, Some(b)) => {
+                let Some(col) = projcol_to_coldef(c, &column) else { tr(&format!("the type of column {column}")); return None };
+                fire_crab_ods::ddl::ViewFieldSpec { name: column, base: None, expr: Some(col), computed_blr: Some(b.clone()) }
+            }
+            _ => return None,
+        });
+    }
+    Some((Plan::CreateView { name: name.to_string(), blr, source: select.to_string(), fields, contexts, check: None }, Vec::new()))
+}
+
 /// The contexts a view's BLR names, as RDB$VIEW_RELATIONS rows: each relation
 /// stream, its context, and its alias string as the context's name - or, with
 /// no alias, `"<schema>"."<name>"` (measured on 2182: a derived table's
@@ -39854,18 +39994,31 @@ fn view_contexts_from_blr(blr: &[u8]) -> Option<Vec<fire_crab_ods::ddl::Restored
     };
     let mut out = Vec::new();
     let mut i = 0;
+    // the streams of a subquery are no contexts of the view: of one open, how
+    // many of its record selections are
+    let mut inside: Option<u32> = None;
     while i < toks.len() {
-        let op = toks[i];
+        // (`blr_literal, blr_text, ..` prints two to a token)
+        let op = toks[i].split_whitespace().last().unwrap_or("");
         i += 1;
         if !op.starts_with("blr_") {
             continue;
         }
+        inside = match (inside, op) {
+            (None, "blr_any" | "blr_unique" | "blr_ansi_any" | "blr_ansi_all" | "blr_via" | "blr_exists") => Some(0),
+            (Some(n), "blr_rse" | "blr_rs_stream" | "blr_lateral_rse") => Some(n + 1),
+            (Some(0 | 1), "blr_end") => None,
+            (Some(n), "blr_end") => Some(n - 1),
+            (n, _) => n,
+        };
         let parts = match op {
             "blr_relation" => 1,
             "blr_relation2" => 2,
             "blr_relation3" => 4,
-            _ if op.starts_with("blr_procedure")
-                || op.starts_with("blr_rid")
+            "blr_procedure" => 1,
+            "blr_procedure2" | "blr_procedure3" => 2,
+            "blr_procedure4" => 3,
+            _ if op.starts_with("blr_rid")
                 || op.starts_with("blr_local_table")
                 || op.starts_with("blr_table_value_fun") =>
             {
@@ -39886,14 +40039,24 @@ fn view_contexts_from_blr(blr: &[u8]) -> Option<Vec<fire_crab_ods::ddl::Restored
         }
         let ctx = byte(toks.get(i)?)? as i64;
         i += 1;
+        // (a procedure: its package first)
+        let procedure = op.starts_with("blr_procedure");
+        let package = matches!(op, "blr_procedure3" | "blr_procedure4").then(|| strings.remove(0));
         let (schema, name, alias) = match strings.as_slice() {
             [name] => ("PUBLIC".to_string(), name.clone(), None),
             [name, alias] => ("PUBLIC".to_string(), name.clone(), Some(alias.clone())),
             [schema, _, name, alias] => (schema.clone(), name.clone(), (!alias.is_empty()).then(|| alias.clone())),
             _ => return None,
         };
-        let context_name = alias.unwrap_or_else(|| format!("\"{schema}\".\"{name}\""));
-        out.push(fire_crab_ods::ddl::RestoredViewContext { relation: name, context: ctx, context_name });
+        let whole = match &package {
+            Some(p) => format!("\"{schema}\".\"{p}\".\"{name}\""),
+            None => format!("\"{schema}\".\"{name}\""),
+        };
+        let context_name = alias.unwrap_or(whole);
+        let kind = if procedure { 2 } else { 0 };
+        if inside.is_none() {
+            out.push(fire_crab_ods::ddl::RestoredViewContext { relation: name, context: ctx, context_name, kind, package });
+        }
     }
     (!out.is_empty()).then_some(out)
 }
@@ -40057,6 +40220,12 @@ fn view_stars_written_out(select: &str, db: &Database) -> Option<String> {
         }
         if let Some((a, c)) = series.iter().find(|(a, _)| a == tr.key()) {
             return Some(vec![format!("\"{}\".\"{}\"", a.replace('"', "\"\""), c.replace('"', "\"\""))]);
+        }
+        // (a procedure, with its arguments)
+        let called = tr.table.split('(').next().unwrap_or("").trim();
+        if let Some(meta) = canon_ident(called).filter(|n| db.columns(n).is_empty()).and_then(|n| load_procedure(db, &n)) {
+            let q = tr.alias.clone().or_else(|| canon_ident(called))?.replace('"', "\"\"");
+            return Some(meta.outs.iter().map(|p| format!("\"{}\".\"{}\"", q, p.name.replace('"', "\"\""))).collect());
         }
         let mut cols = db.columns(&tr.table).to_vec();
         cols.retain(|c| !is_key_col(c));
@@ -54197,7 +54366,7 @@ fn execute_dml_collecting_inner(
             fire_crab_ods::ddl::create_view(&mut work, db.page_size, name, blr, source, fields, contexts)?;
             // the dependency rows the engine's MET_get_dependencies records
             // for a view, from the stored BLR (measured: PHONE_LIST has 10)
-            fire_crab_ods::ddl::store_dependencies_deferred(&mut work, db.page_size, 1, name)?;
+            fire_crab_ods::ddl::store_view_dependencies(&mut work, db.page_size, name)?;
             if let Some(blrs) = check {
                 fire_crab_ods::ddl::store_view_check(&mut work, db.page_size, name, blrs)?;
             }
@@ -54266,7 +54435,7 @@ fn execute_dml_collecting_inner(
             // ones with the old definition, and the engine records the new
             // body's (measured on 2182: CREATE OR ALTER VIEW V1 moved from
             // T1 to T2 lists V1 -> T2 NULL / V1 -> T2 ID; none was left)
-            fire_crab_ods::ddl::store_dependencies_deferred(&mut work, db.page_size, 1, name)?;
+            fire_crab_ods::ddl::store_view_dependencies(&mut work, db.page_size, name)?;
             if let Some(blrs) = check {
                 fire_crab_ods::ddl::store_view_check(&mut work, db.page_size, name, blrs)?;
             }
@@ -72501,6 +72670,11 @@ fn plan_query(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>) {
     // the client's own statement, whole: its select items reach the
     // client's fields ([deliver_plan_items])
     let mut out = out;
+    if outermost && matches!(out.0, Plan::Refused) {
+        if let Some(p) = plan_procedures_select(sql, db) {
+            out = p;
+        }
+    }
     // ...and refused BARE, it is diagnosed for the vector the engine
     // would have raised ([diagnose_refusal])
     if armed && matches!(out.0, Plan::Refused) {
@@ -72537,6 +72711,182 @@ fn plan_query(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>) {
         STMT_TEXT.with(|t| *t.borrow_mut() = None);
     }
     out
+}
+
+/// A SELECT no plan here reads, over selectable procedures or views: described
+/// by the same statement with a derived table of typed NULLs for each, and run
+/// compiled ([Plan::Compiled]).
+fn plan_procedures_select(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>)> {
+    let sql = sql.trim().trim_end_matches(';');
+    if !sql.get(..6)?.eq_ignore_ascii_case("SELECT") {
+        return None;
+    }
+    let (text, asked, stood) = procedures_stood_for(sql, db)?;
+    if stood.is_empty() {
+        return None;
+    }
+    PREPARE_REFUSAL.with(|r| *r.borrow_mut() = None);
+    let (mut plan, own) = plan_query_outer(&text, db);
+    PREPARE_REFUSAL.with(|r| *r.borrow_mut() = None);
+    if matches!(plan, Plan::Refused | Plan::RefusedEval(_) | Plan::Compiled { .. }) {
+        return None;
+    }
+    let mut own = own.into_iter();
+    let params: Vec<Descriptor> = asked.into_iter().map(|a| a.or_else(|| own.next())).collect::<Option<_>>()?;
+    if own.next().is_some() {
+        return None;
+    }
+    // (a column of a procedure is described as one of a table)
+    if let Plan::Project { cols, .. } | Plan::Join { cols, .. } | Plan::JoinGroup { cols, .. } | Plan::Lateral { cols, .. } | Plan::Group { cols, .. } | Plan::Modified { cols, .. } =
+        &mut plan
+    {
+        for c in cols.iter_mut().filter(|c| c.relation.is_none()) {
+            if let Some((key, name, aliased)) = c.rel_alias.as_ref().and_then(|a| stood.iter().find(|s| s.0 == *a)) {
+                c.relation = Some(name.rsplit('.').next().unwrap_or(name).to_string());
+                c.rel_alias = aliased.then(|| key.clone());
+            }
+        }
+    }
+    Some((Plan::Compiled { described: Box::new(plan) }, params))
+}
+
+/// Each selectable procedure or view of the statement's FROM lists as a derived table
+/// of typed NULLs; for each `?`, in order, the type a procedure's parameter
+/// gives it, or None for one the statement types; and of each procedure the
+/// name its columns go by, its own, and whether that is an alias.
+fn procedures_stood_for(sql: &str, database: &Option<Database>) -> Option<(String, Vec<Option<Descriptor>>, Vec<(String, String, bool)>)> {
+    const AFTER: [&str; 30] = [
+        "ON", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL", "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "PLAN", "ROWS",
+        "OFFSET", "FETCH", "FOR", "WITH", "USING", "INTO", "WINDOW", "RETURNING", "OPTIMIZE", "SKIP", "AS", "WHEN", "SET", "VALUES",
+    ];
+    let db = database.as_ref()?;
+    let masked = mask_literals(sql);
+    let b = sql.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    let blank = |i: usize| i + (sql[i..].len() - sql[i..].trim_start().len());
+    // the name at `i`, and where it ends
+    let name_at = |i: usize| -> Option<(String, usize)> {
+        let end = match b.get(i)? {
+            b'"' => i + 1 + sql[i + 1..].find('"')? + 1,
+            c if word(*c) && !c.is_ascii_digit() => (i..b.len()).find(|&k| !word(b[k])).unwrap_or(b.len()),
+            _ => return None,
+        };
+        Some((canon_ident(&sql[i..end])?, end))
+    };
+    let (mut out, mut asked, mut stood) = (String::with_capacity(sql.len()), Vec::new(), Vec::new());
+    // of each open parenthesis: whether a SELECT is in it, and its FROM list open
+    let mut open: Vec<(bool, bool)> = vec![(false, false)];
+    // whether a stream may stand here
+    let mut item = false;
+    let mut last = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            out.push(c as char);
+            i += 1;
+            continue;
+        }
+        if c == b'\'' {
+            let end = sql[i + 1..].find('\'').map_or(b.len(), |e| i + 1 + e + 1);
+            out.push_str(&sql[i..end]);
+            (i, item) = (end, false);
+            last.clear();
+            continue;
+        }
+        let Some((first, mut end)) = name_at(i) else {
+            match c {
+                b'(' => open.push((false, false)),
+                b')' => {
+                    open.pop();
+                }
+                b'?' => asked.push(None),
+                _ => {}
+            }
+            item = c == b',' && open.last()?.1;
+            last.clear();
+            let c = sql[i..].chars().next()?;
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        };
+        let quoted = c == b'"';
+        let (mut name, mut own) = (first.clone(), first.clone());
+        let called = item && (quoted || !AFTER.contains(&first.as_str())) && {
+            if b.get(blank(end)) == Some(&b'.') {
+                let (member, e) = name_at(blank(blank(end) + 1))?;
+                (name, end) = (format!("{first}.{member}"), e);
+                own = member;
+            }
+            true
+        };
+        let columns: Option<Vec<(String, Descriptor)>> = match called {
+            false => None,
+            true if db.columns(&name).is_empty() => load_procedure(db, &name).filter(|m| m.prc_type != Some(2)).map(|m| m.outs.iter().map(|p| (p.name.clone(), p.desc)).collect()),
+            true if is_view(db, &name) => {
+                let format = db.relation_meta(&name).and_then(|m| m.formats.last().map(|f| f.1.clone()))?;
+                let mut cols = db.columns(&name).to_vec();
+                cols.sort_by_key(|c| c.position);
+                Some(cols.iter().map(|c| Some((c.name.clone(), *format.get(c.field_id as usize)?))).collect::<Option<_>>()?)
+            }
+            _ => None,
+        };
+        let Some(columns) = columns else {
+            out.push_str(&sql[i..end]);
+            i = end;
+            let level = open.last_mut()?;
+            item = false;
+            if !quoted {
+                match first.as_str() {
+                    "SELECT" => *level = (true, false),
+                    "FROM" if level.0 && last != "DISTINCT" => (level.1, item) = (true, true),
+                    "JOIN" => item = level.1,
+                    "WHERE" | "GROUP" | "ORDER" | "HAVING" | "UNION" | "PLAN" | "ROWS" | "OFFSET" | "FETCH" | "WINDOW" => level.1 = false,
+                    _ => {}
+                }
+            }
+            last = first;
+            continue;
+        };
+        if columns.is_empty() {
+            return None;
+        }
+        if b.get(blank(end)) == Some(&b'(') {
+            let meta = load_procedure(db, &name)?;
+            let from = blank(end);
+            let close = matching_paren(masked.as_bytes(), from)?;
+            for (k, a) in split_set_list(&sql[from + 1..close]).iter().enumerate() {
+                match a.trim() {
+                    "?" => asked.push(Some(meta.ins.get(k)?.desc)),
+                    a if mask_literals(a).contains('?') => return None,
+                    _ => {}
+                }
+            }
+            end = close + 1;
+        }
+        let columns: Vec<String> = columns
+            .iter()
+            .map(|(name, desc)| {
+                let plain = !matches!(desc.dtype, dtype::BLOB | dtype::ARRAY);
+                plain.then(|| format!("CAST(NULL AS {}) {}", desc_type_sql_cs(desc), render_canon_ref(name)))
+            })
+            .collect::<Option<_>>()?;
+        out.push_str(&format!("(SELECT {} FROM RDB$DATABASE)", columns.join(", ")));
+        i = end;
+        (item, last) = (false, String::new());
+        let next = blank(end);
+        let alias = match name_at(next) {
+            Some((w, e)) if w == "AS" && b[next] != b'"' => name_at(blank(e)),
+            Some((w, _)) if b[next] != b'"' && AFTER.contains(&w.as_str()) => None,
+            a => a,
+        };
+        if alias.is_none() {
+            out.push_str(&format!(" {}", render_canon_ref(&own)));
+        }
+        let aliased = alias.is_some();
+        stood.push((alias.map_or(own, |a| a.0), name, aliased));
+    }
+    Some((out, asked, stood))
 }
 
 fn plan_query_outer(sql: &str, db: &Option<Database>) -> (Plan, Vec<Descriptor>) {
@@ -79442,6 +79792,28 @@ fn plan_has_procselect(plan: &Plan) -> bool {
         Plan::Lateral { base, .. } => plan_has_procselect_src(base),
         _ => false,
     }
+}
+
+/// An INSERT of rows a procedure is joined into, run per row of the other
+/// side: no source [insert_select] can read.
+fn joins_a_procedure(plan: &Plan) -> bool {
+    fn lateral(plan: &Plan) -> bool {
+        match plan {
+            Plan::Lateral { .. } => true,
+            Plan::Derived { inner, .. } | Plan::Modified { inner, .. } => lateral(inner),
+            Plan::Union { branches, .. } => branches.iter().any(lateral),
+            Plan::Join { base, parts, .. } | Plan::JoinGroup { base, parts, .. } => from(base) || parts.iter().any(|p| from(&p.src)),
+            _ => false,
+        }
+    }
+    fn from(src: &RowSource) -> bool {
+        match src {
+            RowSource::PlanRows(p) => lateral(p),
+            RowSource::Filter { input, .. } | RowSource::Sort { input, .. } => from(input),
+            _ => false,
+        }
+    }
+    matches!(plan, Plan::InsertSelect { src, .. } if lateral(src))
 }
 
 /// Does this plan end in a RAISE the client is owed AFTER its rows?
@@ -98048,6 +98420,7 @@ fn compute_group(rows: &[Vec<Value>], gitems: &[GItem]) -> Result<Vec<Value>, Ev
 /// columns for `Project`, the output columns for `Group`.
 fn describe_for(plan: &Plan, params: &[Descriptor], att: AttCs) -> Vec<u8> {
     match plan {
+        Plan::Compiled { described } => describe_for(described, params, att),
         Plan::Scalar(_, name, fname, ty) => {
             build_describe(&[scalar_col(name, fname, *ty)], params, att)
         }
@@ -98153,6 +98526,7 @@ fn stmt_type_of(plan: &Plan) -> i32 {
         Plan::SetTimeZone { .. } | Plan::SetDecfloat { .. } | Plan::SetBind(_) | Plan::SetStatementTimeout(_) | Plan::SetIdleTimeout(_) | Plan::SetRole(_) | Plan::SessionReset | Plan::SetTimeZoneRefused(_) => 5,
         Plan::Savepoint { .. } => 14,
         Plan::Union { .. }
+        | Plan::Compiled { .. }
         | Plan::ProcSelect { .. }
         | Plan::ExecBlockSelect { .. }
         | Plan::ProcRows { .. }
@@ -98499,6 +98873,7 @@ fn peel_delivery_wrap(plan: &mut Plan) {
 
 fn output_cols_of(plan: &Plan) -> Vec<ProjCol> {
     match plan {
+        Plan::Compiled { described } => output_cols_of(described),
         Plan::Project { cols, .. }
         | Plan::Join { cols, .. }
         | Plan::JoinGroup { cols, .. }
@@ -103065,7 +103440,7 @@ fn emit_rows_inner(
         }
         // ProcSelect is replaced at op_execute; reaching a fetch still
         // holding one means the statement never executed
-        Plan::ProcSelect { .. } | Plan::ExecBlockSelect { .. } => return Err(EmitErr::Eval(EvalErr::ConversionError(None))),
+        Plan::ProcSelect { .. } | Plan::ExecBlockSelect { .. } | Plan::Compiled { .. } => return Err(EmitErr::Eval(EvalErr::ConversionError(None))),
         Plan::Modified { inner, cols, distinct, skip, take } => {
             if let Some(db) = db {
                 // FIRST 0 delivers NO rows, whatever the inner or the SKIP.
@@ -146294,6 +146669,18 @@ fn merge_compiled(text: &str, params: &[Descriptor], db: &Option<Database>) -> O
     blr
 }
 
+/// Does a statement, in capitals and its literals masked, read the rows of a
+/// stored procedure?
+fn reads_a_procedure(db: &Database, up: &str) -> bool {
+    let mut seen = Vec::new();
+    // (`PK.P` too: a packaged one)
+    up.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.' || c as u32 >= 0x80)).any(|w| {
+        let first = !w.is_empty() && !w.starts_with(|c: char| c.is_ascii_digit()) && !seen.contains(&w);
+        seen.push(w);
+        first && load_procedure(db, w).is_some()
+    })
+}
+
 /// The block a statement was compiled as ([merge_compiled]): its inputs.
 fn statement_block_meta(slots: &[(Descriptor, bool, bool, Option<Option<f64>>)]) -> ProcMeta {
     let names: Vec<String> = (0..slots.len()).map(|i| format!("{}{}", MERGE_PARAM_MARK, i)).collect();
@@ -146364,7 +146751,10 @@ fn plan_called_write(kw: &str, sql: &str, db: &Option<Database>) -> Option<(Plan
         Vec::new()
     } else {
         let saved = (FN_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut())), PREPARE_REFUSAL.with(|r| r.borrow_mut().take()));
-        let (text, asked) = calls_stood_for(sql, db)?;
+        let (text, of_procedures, _) = procedures_stood_for(sql, db)?;
+        let (text, of_calls) = calls_stood_for(&text, db)?;
+        let mut of_calls = of_calls.into_iter();
+        let asked: Vec<Option<Descriptor>> = of_procedures.into_iter().map(|a| a.or_else(|| of_calls.next().flatten())).collect();
         let stood = build_dml(kw, &text, false, db);
         FN_CALLS.with(|l| *l.borrow_mut() = saved.0);
         PREPARE_REFUSAL.with(|r| *r.borrow_mut() = saved.1);
@@ -152608,6 +152998,7 @@ fn body_through_views(db: &Database, parsed: Result<fire_crab_exe::Request, Stri
     let mut req = parsed?;
     let views = view_names(db);
     if views.is_empty() || !fire_crab_exe::reads_one_of(&mut req, &views) {
+        fire_crab_exe::place_procedures(&db.bytes(), db.page_size, &mut req)?;
         return Ok(req);
     }
     let behind = fire_crab_exe::expand_views(&db.bytes(), db.page_size, &mut req)?;
@@ -152617,6 +153008,7 @@ fn body_through_views(db: &Database, parsed: Result<fire_crab_exe::Request, Stri
     if collated_relations(db).iter().chain(codepage_relations(db).iter()).any(|c| behind.tables.iter().any(|t| c.eq_ignore_ascii_case(t))) {
         return Err("a view of a collated or codepage relation".into());
     }
+    fire_crab_exe::place_procedures(&db.bytes(), db.page_size, &mut req)?;
     Ok(req)
 }
 
@@ -155537,7 +155929,7 @@ thread_local! {
 
 /// A SELECT SERVED BY THE BLR PATH - SQL -> fire-crab-dsql's BLR ->
 /// fire-crab-exe's record sources -> rows - instead of this crate's
-/// interpreter: item 3 of docs/full-conversion-plan.md, moving SQL
+/// interpreter: the first step of docs/roadmap.md, moving SQL
 /// execution out of `wire`, one statement family at a time. ON BY DEFAULT
 /// since its switch-on sweeps left no served-wrong cell (slices 1-14);
 /// FC_EXEC_SELECT=0 turns it off - the gates that count the INTERPRETER's
@@ -155606,6 +155998,10 @@ fn exe_select_route(
             eprintln!("[srv] exe_select declined at {}: {:?}", step, text);
         }
         None
+    };
+    let plan = match plan {
+        Plan::Compiled { described } => described,
+        plan => plan,
     };
     let cols = output_cols_of(plan);
     if cols.is_empty() {
@@ -155804,6 +156200,10 @@ fn exe_select_route(
                     // describe already resolved - other attachments still
                     // decline (slice 6)
                     (fire_crab_ods::intl::CS_UTF8, c.length)
+                } else if c.sub_type == ATT_SUBTYPE && CURRENT_ATT_CS.with(|a| a.get()) == 0 && body.is_ascii() {
+                    // (isql without a character set: bytes, and one to a
+                    // character where the statement writes no other)
+                    (0, c.length)
                 } else {
                     return Err("a text output in the attachment's set".to_string());
                 };
@@ -155882,6 +156282,9 @@ fn exe_select_route(
         Ok(v) => v,
         Err(e) => return Err(format!("a view ({})", e)),
     };
+    if let Err(e) = fire_crab_exe::place_procedures(&db.bytes(), db.page_size, &mut req) {
+        return Err(format!("a procedure ({})", e));
+    }
     if collated_relations(db).iter().chain(codepage_relations(db).iter()).any(|c| behind.tables.iter().any(|t| c.eq_ignore_ascii_case(t))) {
         return Err("a view of a collated or codepage relation".to_string());
     }
@@ -166414,6 +166817,7 @@ fn after_auth(
                         && kw != "MERGE"
                         && planned.as_ref().is_none_or(|(p, _)| {
                             matches!(&**p, Plan::Refused | Plan::RefusedEval(EvalErr::Unsupported))
+                                || joins_a_procedure(p)
                                 || FN_CALLS.with(|l| {
                                     let calls = l.borrow();
                                     !calls.is_empty() && !dml_fn_plannable(p, &calls, &database)
@@ -166422,6 +166826,9 @@ fn after_auth(
                         && database.as_ref().is_some_and(|db| {
                             let up = call_text(&dml_sql);
                             user_function_sigs(db).keys().any(|n| sql_calls_name(&up, n))
+                                || planned.as_ref().is_some_and(|(p, _)| joins_a_procedure(p))
+                                || planned.as_ref().is_none_or(|(p, _)| matches!(&**p, Plan::Refused | Plan::RefusedEval(EvalErr::Unsupported)))
+                                    && reads_a_procedure(db, &up)
                         });
                     let compiled = match (calls_reader, database.as_ref()) {
                         (true, Some(db)) => db.stmts.plan_if(
@@ -167780,6 +168187,9 @@ fn after_auth(
                     // THE BLR PATH SERVES IT ([exe_select], FC_EXEC_SELECT)
                     plan = std::rc::Rc::new(p);
                     respond(&mut s, &mut enc, resp_tx)?;
+                } else if matches!(*plan, Plan::Compiled { .. }) {
+                    // (no other way to its rows)
+                    respond_error(&mut s, &mut enc, GDS_DSQL_ERROR)?;
                 } else if plan_has_procselect(&plan) {
                     // A SELECTABLE PROCEDURE ANYWHERE IN THE PLAN: the
                     // bare call, and now also a derived table, a grouped

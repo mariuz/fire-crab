@@ -300,6 +300,9 @@ impl Exec<'_> {
         let mut at = stream;
         loop {
             let Stream::Join { streams, on, kind } = at else { return Ok(None) };
+            if streams.iter().any(|s| lateral(s, streams)) {
+                return Ok(None);
+            }
             let on = on.as_ref();
             let nested = match &streams[0] {
                 JoinSource::Nested(n) if matches!(**n, Stream::Join { kind: JoinKind::Inner | JoinKind::Left | JoinKind::Right, .. }) => Some(&**n),

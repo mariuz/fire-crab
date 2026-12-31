@@ -12,7 +12,7 @@ FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 PORT="${1:-4753}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 D="/tmp/fbhandson"
-REFUSED=31
+REFUSED=92
 if [ -z "${FCPY:-}" ]; then echo "SKIP callseen: no FCPY"; exit 0; fi
 here=$(cd "$(dirname "$0")" && pwd)
 FC_SRV_TRACE=1 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >/tmp/fc-serve-callseen.log 2>&1 &
@@ -29,11 +29,11 @@ fail=0
 "$FCPY" "$here/callseen.py" "$PORT" "$D/callseen-f.fdb" > "$D/callseen-b" 2>&1
 wait $!
 n=$(wc -l < "$D/callseen-a")
-if [ "$n" -lt 130 ] || [ "$n" != "$(wc -l < "$D/callseen-b")" ]; then
+if [ "$n" -lt 360 ] || [ "$n" != "$(wc -l < "$D/callseen-b")" ]; then
     echo "FAIL $n answers from the engine, $(wc -l < "$D/callseen-b") here"; fail=1
     tail -2 "$D/callseen-a"; tail -2 "$D/callseen-b"
 else
-    for k in F D; do
+    for k in F D W; do
         paste -d $'\x01' "$D/callseen-a" "$D/callseen-b" | grep -a "^$k " > "$D/callseen-k"
         awk -F $'\x01' '$1 != $2 && $2 !~ / refused/ { print "     engine: " $1; print "     here:   " $2 }' "$D/callseen-k" > "$D/callseen-d"
         if [ -s "$D/callseen-d" ]; then echo "DIFF $k lines"; head -20 "$D/callseen-d" | cut -c1-260; fail=1

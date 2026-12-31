@@ -142,6 +142,9 @@ mod blr {
     /// quoted alias> <ctx> <u16 input count> <inputs> (measured: `FROM
     /// PS(1) P` is `85 02 "PS" 03 "\"P\"" 00 01 00 ..`)
     pub const PROCEDURE2: u8 = 0x85;
+    /// the two for a procedure of a package: its counted name first
+    pub const PROCEDURE3: u8 = 0xC0;
+    pub const PROCEDURE4: u8 = 0xC6;
     /// join-type sub-clause inside blr_join: absent for INNER,
     /// 1=LEFT, 2=RIGHT, 3=FULL (probed)
     pub const JOIN_TYPE: u8 = 0x50;
@@ -2040,6 +2043,12 @@ struct Stream {
 }
 
 impl Stream {
+    /// Is `q` the name an unaliased stream's columns are qualified by? A
+    /// package's procedure goes by its own (measured).
+    fn goes_by(&self, q: &str) -> bool {
+        self.name == q || self.proc_args.is_some() && self.name.rsplit_once('.').is_some_and(|(_, n)| n == q)
+    }
+
     /// Has this source, where it is no derived table, a column of that name?
     fn table_has(&self, col: &str) -> bool {
         match &self.series {
@@ -2063,6 +2072,8 @@ struct Derived {
     /// the inner relation's own alias: the nested relation2's alias text
     /// is then `"D" "A"` instead of `"D" "PUBLIC"."T"` (measured)
     inner_alias: Option<String>,
+    /// the arguments, where what is inside is a selectable procedure
+    proc_args: Option<Vec<Val>>,
     /// the inner select's FIRST / SKIP, WHERE (`wher`), ORDER BY and
     /// DISTINCT (blr_project over the items) - inside the nested rse in
     /// that order (measured)
@@ -2439,7 +2450,7 @@ impl<'a> P<'a> {
         // MERGE / JOIN scope only the scope's streams are asked; a subquery
         // asks its own stream first, then the host's.
         let hits_q = |st: &Stream, q: &str| {
-            st.alias.as_deref().map_or(st.derived.is_none() && st.name == q, |a| a == q)
+            st.alias.as_deref().map_or(st.derived.is_none() && st.goes_by(q), |a| a == q)
         };
         let has_col = |st: &Stream| match &st.derived {
             None => st.table_has(name),
@@ -2618,7 +2629,7 @@ impl<'a> P<'a> {
                     let st = &self.streams[i];
                     !st.inner
                         && match (qualifier, &st.derived) {
-                            (Some(q), d) => st.alias.as_deref().map_or(d.is_none() && st.name == q, |a| a == q),
+                            (Some(q), d) => st.alias.as_deref().map_or(d.is_none() && st.goes_by(q), |a| a == q),
                             (None, None) => st.table_has(name),
                             (None, Some(d)) => d.cols.iter().any(|(o, _)| o == name),
                         }
@@ -2733,8 +2744,16 @@ impl<'a> P<'a> {
         if name == "GENERATE_SERIES" && matches!(self.t.get(self.i + 1), Some(Tok::LParen)) {
             return self.series_item();
         }
-        let name = name.clone();
+        let mut name = name.clone();
         self.i += 1;
+        // a package's procedure: `PK.P`, or one beside the member compiled
+        if let (Some(Tok::Dot), Some(Tok::Ident(member))) = (self.t.get(self.i), self.t.get(self.i + 1)) {
+            name = format!("{name}.{member}");
+            catalog_columns(&name)?;
+            self.i += 2;
+        } else if let Some(beside) = self.package.as_ref().map(|p| format!("{p}.{name}")).filter(|n| catalog_columns(n).is_some()) {
+            name = beside;
+        }
         // `name(args)`: a selectable procedure as the source
         let proc_args = if matches!(self.t.get(self.i), Some(Tok::LParen)) {
             self.i += 1;
@@ -2751,11 +2770,14 @@ impl<'a> P<'a> {
             }
             self.i += 1; // )
             Some(args)
-        } else if is_argless_procedure(&name) {
+        } else if is_argless_procedure(&name) || name.contains('.') {
             Some(Vec::new())
         } else {
             None
         };
+        if matches!((self.t.get(self.i), self.t.get(self.i + 1)), (Some(Tok::Ident(w)), Some(Tok::Ident(a))) if w == "AS" && !is_keyword(a)) {
+            self.i += 1;
+        }
         let alias = match self.t.get(self.i) {
             Some(Tok::Ident(a)) if !is_keyword(a) => {
                 let a = a.clone();
@@ -2846,6 +2868,30 @@ impl<'a> P<'a> {
             series: Some((column, dtype, scale)),
             using: Vec::new(), inner: false,
         })
+    }
+
+    /// `(<value>, ..)`, each a literal, a variable, or arithmetic over them.
+    fn plain_arguments(&mut self) -> Option<Vec<Val>> {
+        fn plain(v: &Val) -> bool {
+            match v {
+                Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) | Val::Div(a, b) => plain(a) && plain(b),
+                Val::Neg(a) => plain(a),
+                Val::Int(_) | Val::Int64(_) | Val::Dec(..) | Val::Str(_) | Val::Null | Val::InParam(_) | Val::LocalVar(_) => true,
+                _ => false,
+            }
+        }
+        self.i += 1; // (
+        let mut args = Vec::new();
+        while !matches!(self.t.get(self.i), Some(Tok::RParen)) {
+            args.push(self.val().filter(plain)?);
+            match self.t.get(self.i)? {
+                Tok::Comma => self.i += 1,
+                Tok::RParen => {}
+                _ => return None,
+            }
+        }
+        self.i += 1;
+        Some(args)
     }
 
     /// A derived table: pass-through column list, ONE underlying
@@ -2961,6 +3007,12 @@ impl<'a> P<'a> {
         }
         let name = name.clone();
         self.i += 1;
+        // a selectable procedure inside, of plain arguments
+        let proc_args = match self.t.get(self.i) {
+            Some(Tok::LParen) => Some(self.plain_arguments()?),
+            _ if is_argless_procedure(&name) => Some(Vec::new()),
+            _ => None,
+        };
         let inner_alias = match self.t.get(self.i) {
             Some(Tok::Ident(a)) if !is_keyword(a) => {
                 let a = a.clone();
@@ -2975,7 +3027,7 @@ impl<'a> P<'a> {
             derived: None,
             sub: self.in_sub,
             cur: None,
-            proc_args: None,
+            proc_args: proc_args.clone(),
             series: None,
             using: Vec::new(), inner: false,
         });
@@ -2988,6 +3040,9 @@ impl<'a> P<'a> {
         let joins = self.join_rest(si)?;
         if joins.iter().any(|(_, st, _, _)| st.derived.is_some() || st.proc_args.is_some()) {
             return None; // a derived or procedure step inside: unprobed
+        }
+        if proc_args.is_some() && !joins.is_empty() {
+            return None; // unprobed
         }
         let after_from = self.i;
         // an AGGREGATE inside (an aggregate item, or a GROUP BY after the
@@ -3381,6 +3436,7 @@ impl<'a> P<'a> {
                 wher,
                 cols,
                 inner_alias,
+                proc_args,
                 first,
                 skip,
                 sort,
@@ -5462,6 +5518,7 @@ impl<'a> P<'a> {
                 wher: None,
                 cols,
                 inner_alias: None,
+                proc_args: None,
                 first: None,
                 skip: None,
                 sort: Vec::new(),
@@ -5761,7 +5818,7 @@ impl<'a> P<'a> {
         if let Some((c, dtype, scale)) = &st.series {
             return (c == name).then_some(Dsc::Num(*dtype, *scale));
         }
-        if st.proc_args.is_some() || st.cur.is_some() {
+        if st.cur.is_some() {
             return None;
         }
         if st.name.is_empty() && st.derived.is_none() {
@@ -5865,7 +5922,11 @@ impl<'a> P<'a> {
 
     /// The type of an IN list's item: a derived table's column among them.
     fn listed_dsc(&self, v: &Val) -> Option<BranchDsc> {
-        self.branch_dsc(v).or_else(|| self.derived_dsc(v))
+        match v {
+            Val::Add(..) | Val::Sub(..) | Val::Mul(..) | Val::Div(..) | Val::Neg(..) => self.case_branch_dsc(v),
+            Val::SysFn(..) | Val::Coalesce(..) => self.union_branch_dsc(v),
+            _ => self.branch_dsc(v).or_else(|| self.derived_dsc(v)),
+        }
     }
 
     fn branch_dsc(&self, v: &Val) -> Option<BranchDsc> {
@@ -7312,7 +7373,7 @@ impl<'a> P<'a> {
                 let body = Bool::InList(left, items);
                 return Some(if negated { Bool::Not(Box::new(body)) } else { body });
             }
-            let items: Vec<Val> = if items.iter().any(|it| matches!(it, Val::InParam(_) | Val::Cast(..))) {
+            let items: Vec<Val> = if items.iter().any(|it| matches!(it, Val::InParam(_) | Val::Cast(..)) && self.listed_dsc(it).is_none()) {
                 // a `?` has no type to unify with; the probed shape keeps
                 // the items raw beside integer literals and casts
                 if items.iter().any(|it| {
@@ -7332,7 +7393,8 @@ impl<'a> P<'a> {
                 // `N IN (1, F)` to FLOAT, the column itself staying raw)
                 let kinds: Vec<BranchDsc> =
                     items.iter().map(|it| self.listed_dsc(it)).collect::<Option<_>>()?;
-                if !kinds.iter().all(|k| matches!(k, BranchDsc::Exact(..) | BranchDsc::Approx(_))) {
+                // (a NULL is cast)
+                if !kinds.iter().all(|k| matches!(k, BranchDsc::Exact(..) | BranchDsc::Approx(_) | BranchDsc::Skip)) {
                     return None;
                 }
                 let common = self.unify_branches_typed(&items.iter().collect::<Vec<_>>(), Self::listed_dsc)?;
@@ -8565,6 +8627,27 @@ fn emit_derived_inner_stream(
     out.push(ctx);
 }
 
+/// ...and of a selectable procedure's (measured: `"Z" "PUBLIC"."PS"`, or
+/// `"Z" "P"` with an alias inside).
+fn emit_derived_procedure(out: &mut Vec<u8>, name: &str, args: &[Val], inner_alias: Option<&str>, outer: Option<&str>, ctx: u8) {
+    let own = inner_alias.map(|a| format!("\"{a}\""));
+    let text = match (outer, own) {
+        (None, own) => own,
+        (Some(z), Some(own)) => Some(format!("\"{z}\" {own}")),
+        (Some(z), None) => Some(format!("\"{z}\" \"PUBLIC\".\"{name}\"")),
+    };
+    out.push(if text.is_some() { blr::PROCEDURE2 } else { blr::PROCEDURE });
+    out.put_name(&name);
+    if let Some(text) = text {
+        out.put_name(&text);
+    }
+    out.push(ctx);
+    out.extend_from_slice(&(args.len() as u16).to_le_bytes());
+    for a in args {
+        emit_val(out, a);
+    }
+}
+
 fn emit_sub_sort(out: &mut Vec<u8>, sub: &SubQ) {
     if !sub.sort.is_empty() {
         out.push(blr::SORT);
@@ -8593,16 +8676,28 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
         return;
     }
     if let Some(args) = &st.proc_args {
-        match &st.alias {
+        let mut named = |plain: u8, packaged: u8| match st.name.split_once('.') {
             None => {
-                out.push(blr::PROCEDURE);
+                out.push(plain);
                 out.put_name(&st.name);
             }
+            Some((package, name)) => {
+                out.push(packaged);
+                out.put_name(package);
+                out.put_name(name);
+            }
+        };
+        let own = st.alias.as_ref().map(|a| format!("\"{a}\""));
+        // (a cursor's: under its name)
+        let alias = match &st.cur {
+            Some(c) => Some(format!("\"{c}\" {}", own.unwrap_or_else(|| format!("\"PUBLIC\".\"{}\"", st.name.replace('.', "\".\""))))),
+            None => own,
+        };
+        match alias {
+            None => named(blr::PROCEDURE, blr::PROCEDURE3),
             Some(a) => {
-                out.push(blr::PROCEDURE2);
-                out.put_name(&st.name);
-                let quoted = format!("\"{}\"", a);
-                out.put_name(&quoted);
+                named(blr::PROCEDURE2, blr::PROCEDURE4);
+                out.put_name(&a);
             }
         }
         out.push(ctx);
@@ -8707,7 +8802,11 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
             out.push(blr::RSE);
             out.push(1);
         }
-        emit_derived_inner_stream(out, &st.name, d.inner_alias.as_deref(), st.alias.as_deref(), ctx);
+        if let Some(args) = &d.proc_args {
+            emit_derived_procedure(out, &st.name, args, d.inner_alias.as_deref(), st.alias.as_deref(), ctx);
+        } else {
+            emit_derived_inner_stream(out, &st.name, d.inner_alias.as_deref(), st.alias.as_deref(), ctx);
+        }
         if let Some(agg) = &d.agg {
             // the aggregate's own rse holds the WHERE; its map follows, then
             // the HAVING as the nested rse's boolean (measured)
@@ -8928,6 +9027,17 @@ pub fn compile_view_statement(sql: &str, ncols: usize) -> Option<(Vec<u8>, Vec<O
         })
         .collect();
     Some((out, cols))
+}
+
+/// The columns of a view's SELECT that are a column of one of its streams: its
+/// context and name.
+pub fn view_stream_columns(sql: &str, ncols: usize) -> Option<Vec<Option<(u8, String)>>> {
+    let fs = view_statement(sql, ncols)?;
+    let of = |v: &Val| match v {
+        Val::Field(c, n) if !of_record(n) => Some((*c, n.clone())),
+        _ => None,
+    };
+    Some(fs.col_vals.iter().map(of).collect())
 }
 
 /// A view's SELECT as a body's FOR SELECT reads it, its streams from
@@ -12321,6 +12431,7 @@ fn rec_scope_stream(
                 .map(|(s, c)| (c.clone(), DCol::Fid(Val::Fid(ctx, s as u16))))
                 .collect(),
             inner_alias: None,
+            proc_args: None,
             first: None,
             skip: None,
             sort: Vec::new(),
@@ -14613,7 +14724,7 @@ fn emit_for_rse(out: &mut Vec<u8>, f: &ForSel) {
             out.push(blr::SKIP);
             emit_val(out, v);
         }
-    } else if let Some(cn) = f.cursor.as_ref().filter(|_| f.joins.is_empty()) {
+    } else if let Some(cn) = f.cursor.as_ref().filter(|_| f.joins.is_empty() && f.stream.proc_args.is_none()) {
         // AS CURSOR: the name rides the relation2 alias
         // exactly like a DECLAREd cursor's - relation3 with
         // the same alias string inside a subroutine (probed)
@@ -15546,11 +15657,31 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
 }
 
 impl<'a> P<'a> {
+    /// The next stream of a join or a comma list whose first is `from`.
+    fn joined_stream(&mut self, from: usize) -> Option<Stream> {
+        let called = match self.t.get(self.i + 1) {
+            Some(Tok::LParen) => matches!(self.t.get(self.i), Some(Tok::Ident(_))),
+            Some(Tok::Dot) => matches!(self.t.get(self.i + 3), Some(Tok::LParen)),
+            _ => false,
+        };
+        if !called {
+            return self.stream_item();
+        }
+        // (a procedure's arguments see the streams before it)
+        let saved = (self.merge_scope, self.join_scope);
+        self.merge_scope = Some((from, self.streams.len()));
+        self.join_scope = self.merge_scope;
+        let st = self.stream_item();
+        (self.merge_scope, self.join_scope) = saved;
+        st
+    }
+
     /// The JOIN chain and comma-list after a FROM stream: each ON resolves
     /// across the accumulated streams from `sidx` on (the view laws at body
     /// numbering, probed); USING ≡ AND of equalities (U4==U4C). Shared by
     /// statements and derived tables (PDJ..PD3 inside).
     fn join_rest(&mut self, sidx: usize) -> Option<Vec<(u8, Stream, u8, Bool)>> {
+        let from = sidx;
         // where the comma list's present item begins: an ON or a USING sees
         // the streams of its own item only (measured: -206 for the others)
         let mut sidx = sidx;
@@ -15585,7 +15716,7 @@ impl<'a> P<'a> {
                 if !self.kw("JOIN") {
                     return None;
                 }
-                let st2 = self.stream_item()?;
+                let st2 = self.joined_stream(from)?;
                 self.streams.push(st2.clone());
                 let ctx2 = (self.streams.len() - 1) as u8 + self.base;
                 self.claim_derived_agg_slot(&st2);
@@ -15596,7 +15727,7 @@ impl<'a> P<'a> {
                 // ONE rse with all its items and the WHERE as its boolean
                 // (measured), which [JOIN_COMMA] marks for the emitter
                 self.i += 1;
-                let st2 = self.stream_item()?;
+                let st2 = self.joined_stream(from)?;
                 self.streams.push(st2.clone());
                 sidx = self.streams.len() - 1;
                 self.claim_derived_agg_slot(&st2);
@@ -15605,7 +15736,7 @@ impl<'a> P<'a> {
             } else {
                 break;
             };
-            let mut st2 = self.stream_item()?;
+            let mut st2 = self.joined_stream(from)?;
             self.streams.push(st2.clone());
             let right = self.streams.len() - 1;
             let ctx2 = right as u8 + self.base;
@@ -16189,7 +16320,7 @@ impl<'a> P<'a> {
                     let hits: Vec<usize> = (sidx..self.streams.len())
                         .filter(|&k| {
                             let st = &self.streams[k];
-                            st.alias.as_deref().map_or(st.derived.is_none() && st.name == q, |a| a == q)
+                            st.alias.as_deref().map_or(st.derived.is_none() && st.goes_by(&q), |a| a == q)
                         })
                         .collect();
                     if hits.len() != 1 {
@@ -17285,7 +17416,7 @@ impl<'a> P<'a> {
             if !self.kw("CURSOR") || !is_for {
                 return None;
             }
-            let plain = |st: &Stream| st.derived.is_none() && st.proc_args.is_none();
+            let plain = |st: &Stream| st.derived.is_none() && st.series.is_none();
             if aggregate || has_wins || !plain(&stream) || !joins.iter().all(|(_, st, ..)| plain(st)) {
                 return None;
             }
@@ -17330,7 +17461,7 @@ impl<'a> P<'a> {
                 // (over a join there is no one table to write through it, and
                 // every stream goes by the cursor's name beside its own)
                 let mut table = stream.name.clone();
-                if !joins.is_empty() {
+                if !joins.is_empty() || stream.proc_args.is_some() {
                     table.clear();
                     stream.cur = Some(cn.clone());
                     for (_, st, _, on) in joins.iter_mut() {
@@ -18451,7 +18582,7 @@ impl<'a> P<'a> {
         let Some(Tok::Ident(tbl)) = self.t.get(self.i) else {
             return None;
         };
-        if is_keyword(tbl) {
+        if is_keyword(tbl) || is_argless_procedure(tbl) {
             return None;
         }
         let tbl = tbl.clone();
@@ -19985,7 +20116,7 @@ impl<'a> P<'a> {
                         let st = &self.streams[k];
                         st.alias
                             .as_deref()
-                            .map_or(st.derived.is_none() && st.name == q, |a| a == q)
+                            .map_or(st.derived.is_none() && st.goes_by(&q), |a| a == q)
                     })
                     .collect();
                 if hits.len() != 1 {
@@ -22123,6 +22254,10 @@ impl<'a> P<'a> {
                 let s = self.stream_item()?;
                 s.alias.as_ref()?;
                 s
+            } else if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if is_argless_procedure(w))
+                || matches!(self.t.get(self.i + 1), Some(Tok::LParen | Tok::Dot))
+            {
+                self.stream_item()?
             } else {
                 named(self)?
             };

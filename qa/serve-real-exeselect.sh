@@ -1,7 +1,7 @@
 #!/bin/bash
 # A SELECT SERVED BY THE BLR PATH - SQL -> fire-crab-dsql's BLR ->
 # fire-crab-exe's record sources -> rows: item 3 of
-# docs/full-conversion-plan.md, moving SQL execution out of `wire` one
+# docs/roadmap.md, moving SQL execution out of `wire` one
 # statement family at a time. The route is EXPERIMENTAL and off unless
 # FC_EXEC_SELECT is set; this gate runs the server with it ON and holds
 # every answer to the engine's.
@@ -256,7 +256,7 @@ CS=UTF8 route "6 ...GROUP BY a CHAR" served "SELECT K, COUNT(*) FROM W GROUP BY 
 CS=UTF8 route "6 ...LIKE / STARTING WITH" served "SELECT ID, V FROM W WHERE V STARTING WITH 'c' OR V LIKE 'Z%' ORDER BY 1"
 route "6 UTF8 outputs under a NONE attachment" served "SELECT ID, V FROM W ORDER BY ID"
 CS=UTF8 route "6 a text in the ATTACHMENT's set under a UTF8 attachment: a literal, a CAST, a concatenation (slice 6)" served "SELECT ID, 'x' || V, CAST(ID AS VARCHAR(5)), 'lit' FROM W ORDER BY ID"
-route "6 ...under a NONE attachment it still declines" declined "SELECT ID, 'x' || S FROM T ORDER BY ID"
+route "6 ...under a NONE attachment, a statement of ASCII only" served "SELECT ID, 'x' || S FROM T ORDER BY ID"
 
 echo "--- 7 bound parameters (slice 3): each ? an input of the procedure, typed as the prepare described it"
 if command -v node >/dev/null 2>&1 && node -e 'require("node-firebird")' 2>/dev/null; then
@@ -699,7 +699,7 @@ route "58 DECODE with a default" served "SELECT DECODE(ID, 1, 100, 200) FROM T O
 route "58 DECODE without a default" served "SELECT DECODE(ID, 1, 100) FROM T ORDER BY ID"
 route "58 DECODE in WHERE" served "SELECT ID FROM T WHERE DECODE(ID, 1, 100, 200) > 150 ORDER BY ID"
 route "58 nested DECODE" served "SELECT DECODE(DECODE(ID, 1, 2, 3), 2, 20, 30) FROM T ORDER BY ID"
-route "58 text DECODE declines on the text output" declined "SELECT DECODE(ID, 1, 'aa', 'zz') FROM T ORDER BY ID"
+route "58 DECODE of texts" served "SELECT DECODE(ID, 1, 'aa', 'zz') FROM T ORDER BY ID"
 # (no route cell past 254 pairs: the engine stores lossy there and the
 #  compiler refuses - pinned by unit test)
 

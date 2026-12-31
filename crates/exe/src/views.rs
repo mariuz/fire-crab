@@ -177,6 +177,10 @@ fn stream<W: Walk>(w: &mut W, s: &mut Stream) {
             w.ctx(context);
             exprs(w, &mut args[..]);
         }
+        Stream::Procedure { context, args, .. } => {
+            w.ctx(context);
+            exprs(w, args);
+        }
         Stream::Recurse { context, anchor, anchor_map, rec_boolean, rec_map, rec_first, rec_skip } => {
             w.ctx(context);
             rse(w, anchor);
@@ -360,6 +364,7 @@ fn row_streams(s: &Stream, out: &mut Vec<u8>) {
         Stream::Relation { context, .. }
         | Stream::Union { context, .. }
         | Stream::Series { context, .. }
+        | Stream::Procedure { context, .. }
         | Stream::Recurse { context, .. } => out.push(*context),
         Stream::Aggregate(a) => out.push(a.context),
         Stream::Join { streams, .. } => {
@@ -570,7 +575,7 @@ impl Walk for Columns {
 }
 
 fn reader(b: &[u8]) -> P<'_> {
-    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false }
+    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false }
 }
 
 impl<'a> Expander<'a> {
@@ -767,6 +772,48 @@ pub(crate) fn relations_of_query(rse: &Rse) -> Vec<String> {
     relations_read(&Stmt::For(None, rse.clone(), Box::new(Stmt::Begin(Vec::new()))))
 }
 
+/// The columns of the procedures `req` reads rows of, by their place among the
+/// outputs. An error: a procedure, or a column, this executor does not know.
+pub fn place_procedures(file: &fire_crab_ods::Image, page_size: usize, req: &mut Request) -> Result<(), String> {
+    #[derive(Default)]
+    struct Found(Vec<(u8, String)>);
+    impl Walk for Found {
+        fn stream(&mut self, s: &mut Stream) {
+            if let Stream::Procedure { name, context, .. } = s {
+                self.0.push((*context, name.clone()));
+            }
+        }
+    }
+    struct Placed(HashMap<u8, Vec<String>>, Option<String>);
+    impl Walk for Placed {
+        fn expr(&mut self, e: &mut Expr) -> bool {
+            if let Expr::Field(c, name) = e {
+                if let Some(called) = self.0.get(c) {
+                    match called.iter().position(|n| n == name.trim_end()) {
+                        Some(i) => *e = Expr::Fid(*c, i as u16),
+                        None => self.1 = Some(format!("column {} of a procedure - unconverted", name.trim_end())),
+                    }
+                }
+            }
+            false
+        }
+    }
+    if !req.streamed {
+        return Ok(());
+    }
+    let mut found = Found::default();
+    stmt(&mut found, &mut req.body);
+    let mut placed = Placed(HashMap::new(), None);
+    for (context, name) in found.0 {
+        let called = procedure_outputs(file, page_size, &name)?;
+        if placed.0.insert(context, called.clone()).is_some_and(|was| was != called) {
+            return Err("a context of two procedures - unconverted".into());
+        }
+    }
+    stmt(&mut placed, &mut req.body);
+    placed.1.map_or(Ok(()), Err)
+}
+
 /// Does `req` read one of the relations `names`?
 pub fn reads_one_of(req: &mut Request, names: &std::collections::HashSet<String>) -> bool {
     let mut w = Named(names, false);
@@ -797,6 +844,7 @@ pub fn expand_views(file: &fire_crab_ods::Image, page_size: usize, req: &mut Req
     let mut read = ex.read;
     read.tables.sort();
     read.tables.dedup();
+    req.streamed |= read.views > 0;
     Ok(read)
 }
 

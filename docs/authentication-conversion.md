@@ -1,7 +1,7 @@
 # Converting authentication: `src/auth/SecureRemotePassword` → `fire-crab-auth`
 
 The paper's companion chapter is
-[security-architecture.md](../../../security-architecture.md); this file is the
+[security-architecture.md](https://github.com/mariuz/conceptual-architecture-for-firebird-paper/blob/master/security-architecture.md); this file is the
 conversion record — what the C++ actually computes, the four places it departs
 from the RFC it cites, and how each claim is checked against the running engine
 rather than against our own opinion.
@@ -145,10 +145,6 @@ right and the login worked; the bytes were not what a real client sends.
 * **`Legacy_Auth`** — DES `crypt` over an 8-character password, kept only for
   pre-3.0 clients. Converting it would add a weak path to fire-crab for no
   differential value.
-* **The wire-crypt plugins beyond Arc4** — ChaCha20/ChaCha64 are what the
-  native client negotiates (`MON$WIRE_CRYPT_PLUGIN` shows `ChaCha64` for isql
-  and `Arc4` for fire-crab, which makes a clean discriminator in
-  `qa/diff-login.sh`).
 * **Random `a`/`b` in the oracle.** `fcauth` uses fixed private keys so its
   vectors are reproducible. That is right for an oracle and wrong for a client:
   `fire_crab_wire::login` takes its randomness from the caller, because a
@@ -159,8 +155,8 @@ right and the login worked; the bytes were not what a real client sends.
 
 * `Legacy_UserManager` and the `PLG$USERS` table (the legacy hash) — readable
   with the same ODS route, if a differential is ever wanted.
-* Mapping and roles (`RDB$AUTH_MAPPING`): who the authenticated identity
-  BECOMES inside the database is a separate subsystem from proving it.
+* Mapping (`RDB$AUTH_MAPPING`): who the authenticated identity becomes
+  inside the database. Roles and privileges are converted.
 * The `Srp` variant against a server configured to serve it — the gate already
   accepts that outcome if it appears (`AUTH OK plugin=Srp`).
 * Multi-hop authentication (`op_cont_auth` loops for plugins that need more

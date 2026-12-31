@@ -6630,6 +6630,10 @@ pub struct RestoredViewContext {
     pub relation: String,
     pub context: i64,
     pub context_name: String,
+    /// RDB$CONTEXT_TYPE: 0 a relation, 2 a procedure
+    pub kind: i64,
+    /// the package of a procedure
+    pub package: Option<String>,
 }
 
 /// Store a VIEW as gbak's restore does: the RDB$RELATIONS row
@@ -6772,8 +6776,9 @@ fn create_view_impl(
     }
     let class = next_security_class(file, page_size, ACL_TABLE_OWNER)?;
     let default_class = next_default_class(file, page_size)?;
-    // 8 bytes of dbkey per context (probed: a two-table view is 16)
-    let dbkey = 8 * contexts.len().max(1) as i64;
+    // 8 bytes of dbkey per table (probed: a two-table view is 16), a view's own
+    // length for one of a view's, and none for a procedure
+    let dbkey = contexts.iter().filter(|c| c.kind != 2).map(|c| relation_dbkey_length(file, page_size, &c.relation)).sum();
     restore_view_with(
         file,
         page_size,
@@ -6954,6 +6959,25 @@ fn drop_view_rows(file: &mut crate::Image, page_size: usize, name: &str, check_d
     advance_oldest_transactions(file, page_size)
 }
 
+/// RDB$DBKEY_LENGTH of a relation: 8 where the row has none.
+fn relation_dbkey_length(file: &crate::Image, page_size: usize, name: &str) -> i64 {
+    let (Some(formats), Some(name_f), Some(len_f)) = (
+        system_relation_formats(file, page_size, "RDB$RELATIONS"),
+        sys_fid(file, page_size, "RDB$RELATIONS", "RDB$RELATION_NAME").ok(),
+        sys_fid(file, page_size, "RDB$RELATIONS", "RDB$DBKEY_LENGTH").ok(),
+    ) else {
+        return 8;
+    };
+    let Some((_, descs)) = formats.iter().max_by_key(|(n, _)| *n) else { return 8 };
+    let mut length = 8;
+    walk_rows(file, page_size, 6, descs, |v| {
+        if let (true, Some(Value::Int(n))) = (text_is(v.get(name_f), name), v.get(len_f)) {
+            length = *n;
+        }
+    });
+    length
+}
+
 /// Whether a relation is a VIEW (RDB$RELATION_TYPE 1 / a view BLR).
 pub fn is_view(file: &crate::Image, page_size: usize, name: &str) -> bool {
     let Some(formats) = system_relation_formats(file, page_size, "RDB$RELATIONS") else { return false };
@@ -6981,6 +7005,32 @@ pub fn relation_field_source(file: &crate::Image, page_size: usize, relation: &s
     let mut out = None;
     walk_rows(file, page_size, 5, descs, |v| {
         if out.is_none() && text_is(v.get(rel_f), relation) && text_is(v.get(fld_f), field) {
+            if let Some(Value::Text(t)) = v.get(src_f) {
+                out = Some(t.trim_end().to_string());
+            }
+        }
+    });
+    out
+}
+
+/// The domain of a procedure's output (`P`, `PKG.P`).
+pub fn procedure_output_source(file: &crate::Image, page_size: usize, procedure: &str, output: &str) -> Option<String> {
+    let (package, member) = procedure.rsplit_once('.').map_or((None, procedure), |(p, n)| (Some(p), n));
+    let formats = system_relation_formats(file, page_size, "RDB$PROCEDURE_PARAMETERS")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
+    let cols = relation_columns(file, page_size, "RDB$PROCEDURE_PARAMETERS");
+    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+    let (name_f, out_f, type_f, src_f) =
+        (fid("RDB$PROCEDURE_NAME")?, fid("RDB$PARAMETER_NAME")?, fid("RDB$PARAMETER_TYPE")?, fid("RDB$FIELD_SOURCE")?);
+    let pkg_f = fid("RDB$PACKAGE_NAME")?;
+    let rel = crate::resolve_relation(file, page_size, "RDB$PROCEDURE_PARAMETERS")?;
+    let mut out = None;
+    walk_rows(file, page_size, rel, descs, |v| {
+        let of_package = match package {
+            Some(p) => text_is(v.get(pkg_f), p),
+            None => !matches!(v.get(pkg_f), Some(Value::Text(_))),
+        };
+        if of_package && text_is(v.get(name_f), member) && text_is(v.get(out_f), output) && matches!(v.get(type_f), Some(Value::Int(1))) {
             if let Some(Value::Text(t)) = v.get(src_f) {
                 out = Some(t.trim_end().to_string());
             }
@@ -7065,8 +7115,9 @@ pub fn restore_view(
     // table's, which the privilege pass does (grant_privileges_deferred
     // gives a relation without one the next SQL$DEFAULT<n>)
     let class = next_security_class(file, page_size, ACL_TABLE_OWNER)?;
-    // 8 bytes of dbkey per context (probed: a two-table view is 16)
-    let dbkey = 8 * contexts.len().max(1) as i64;
+    // 8 bytes of dbkey per table (probed: a two-table view is 16), a view's own
+    // length for one of a view's, and none for a procedure
+    let dbkey = contexts.iter().filter(|c| c.kind != 2).map(|c| relation_dbkey_length(file, page_size, &c.relation)).sum();
     restore_view_with(file, page_size, name, view_blr, view_source, fields, contexts, Some((dbkey, &class, "")), None)
 }
 
@@ -7382,15 +7433,21 @@ fn restore_view_with(
         sys_insert(file, page_size, "RDB$RELATION_FIELDS", relfields_rel, &fvals)?;
     }
     for c in contexts {
-        sys_insert(file, page_size, "RDB$VIEW_RELATIONS", viewrels_rel, &[
+        // (of a view: 1)
+        let kind = if c.kind == 0 && is_view(file, page_size, &c.relation) { 1 } else { c.kind };
+        let mut row = vec![
             ("RDB$VIEW_NAME", SysVal::S(&name)),
             ("RDB$RELATION_NAME", SysVal::S(&c.relation)),
             ("RDB$VIEW_CONTEXT", SysVal::I(c.context)),
             ("RDB$CONTEXT_NAME", SysVal::S(&c.context_name)),
-            ("RDB$CONTEXT_TYPE", SysVal::I(0)),
+            ("RDB$CONTEXT_TYPE", SysVal::I(kind)),
             ("RDB$RELATION_SCHEMA_NAME", SysVal::S(if c.context_name.starts_with("\"SYSTEM\".") { "SYSTEM" } else { "PUBLIC" })),
             ("RDB$SCHEMA_NAME", SysVal::S("PUBLIC")),
-        ])?;
+        ];
+        if let Some(p) = &c.package {
+            row.push(("RDB$PACKAGE_NAME", SysVal::S(p)));
+        }
+        sys_insert(file, page_size, "RDB$VIEW_RELATIONS", viewrels_rel, &row)?;
     }
     // THE RUNTIME SUMMARY IS THE FIELD LIST: the engine's relation
     // loader reads its fields from the RDB$RUNTIME blob, not from the
@@ -14416,8 +14473,7 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
     };
     // (depended-on name, its type, field) in encounter order
     let mut deps: Vec<(String, i64, Option<String>)> = Vec::new();
-    // (function?, package, name) of the packaged routines called
-    let mut members: Vec<(bool, String, String)> = Vec::new();
+    // (a packaged routine: [packaged_name])
     let rels = crate::catalog::list_relations(file, page_size);
     let rel_type = |file: &crate::Image, r: &str| -> i64 { if is_view(file, page_size, r) { 1 } else { 0 } };
     for blr in std::iter::once(&blr).chain(&more) {
@@ -14431,8 +14487,8 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
         let mut ctx: std::collections::HashMap<u8, CtxBind> = std::collections::HashMap::new();
         if let Some(view) = own_relation.as_ref().filter(|r| kind == 3 && is_view(file, page_size, r)) {
             // a view's computed column reads the view's own contexts
-            for (c, r) in view_context_relations(file, page_size, view) {
-                ctx.insert(c as u8, CtxBind::Relation(r));
+            for (c, r, procedure) in view_context_relations(file, page_size, view) {
+                ctx.insert(c as u8, if procedure { CtxBind::Procedure(r) } else { CtxBind::Relation(r) });
             }
         } else if let Some(rel) = &own_relation {
             ctx.insert(0, CtxBind::Relation(rel.clone()));
@@ -14496,10 +14552,11 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
                         deps.push((f.clone(), 15, None));
                     }
                 }
-                crate::blr::DepEvent::Member { function, package, name } => {
-                    let m = (*function, package.clone(), name.clone());
-                    if !members.contains(&m) {
-                        members.push(m);
+                crate::blr::DepEvent::Member { function, package, name, ctx: c } => {
+                    let name = packaged_name(package, name);
+                    deps.push((name.clone(), if *function { 15 } else { 5 }, None));
+                    if let Some(c) = c {
+                        ctx.insert(*c, CtxBind::Procedure(name));
                     }
                 }
                 crate::blr::DepEvent::Domain { name: d } => deps.push((d.clone(), 9, None)),
@@ -14523,6 +14580,7 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
     if kind == 19 {
         // a call of a sibling is not a call of the plain routine of its name
         deps.retain(|(n, t, _)| match t {
+            _ if n.contains('\0') => true,
             5 => procedure_id(file, page_size, n).is_some(),
             15 => function_id_plain(file, page_size, n).is_some(),
             _ => true,
@@ -14531,10 +14589,10 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
     // a view's columns: the base field each names, on the relation of its
     // context (RSR_base_field -> PAR_make_field -> PAR_dependency)
     if kind == 1 {
-        let vrel_of_ctx: Vec<(i64, String)> = view_context_relations(file, page_size, name);
+        let vrel_of_ctx = view_context_relations(file, page_size, name);
         for (vctx, base) in view_base_fields(file, page_size, name) {
-            if let Some((_, r)) = vrel_of_ctx.iter().find(|(c, _)| *c == vctx) {
-                deps.push((r.clone(), rel_type(file, r), Some(base)));
+            if let Some((_, r, procedure)) = vrel_of_ctx.iter().find(|(c, ..)| *c == vctx) {
+                deps.push((r.clone(), if *procedure { 5 } else { rel_type(file, r) }, Some(base)));
             }
         }
     }
@@ -14557,6 +14615,15 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
     }
     let drel = crate::resolve_relation(file, page_size, "RDB$DEPENDENCIES").ok_or("no RDB$DEPENDENCIES relation")?;
     for (on, otype, field) in &seen {
+        let (package, on) = on.split_once('\0').map_or((None, on.as_str()), |(p, n)| (Some(p), n));
+        // (a system package's routines are not recorded)
+        if let Some(p) = package {
+            if !package_exists(file, page_size, p)
+                || sys_text_of(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME", p, "RDB$SCHEMA_NAME").as_deref() == Some("SYSTEM")
+            {
+                continue;
+            }
+        }
         // the depended-on object's schema: a relation's own (a system
         // relation lives in SYSTEM), PUBLIC for everything else here
         let on_schema = if *otype == 0 || *otype == 1 {
@@ -14577,26 +14644,9 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
         if let Some(f) = field {
             row.push(("RDB$FIELD_NAME", SysVal::S(f)));
         }
-        sys_insert(file, page_size, "RDB$DEPENDENCIES", drel, &row)?;
-    }
-    for (function, package, member) in members.iter().rev() {
-        // (a system package's routines are not recorded)
-        if !package_exists(file, page_size, package) {
-            continue;
+        if let Some(p) = package {
+            row.push(("RDB$PACKAGE_NAME", SysVal::S(p)));
         }
-        let schema = sys_text_of(file, page_size, "RDB$PACKAGES", "RDB$PACKAGE_NAME", package, "RDB$SCHEMA_NAME");
-        if schema.as_deref() == Some("SYSTEM") {
-            continue;
-        }
-        let row: Vec<(&str, SysVal<'_>)> = vec![
-            ("RDB$DEPENDENT_NAME", SysVal::S(name)),
-            ("RDB$DEPENDED_ON_NAME", SysVal::S(member)),
-            ("RDB$DEPENDENT_TYPE", SysVal::I(kind)),
-            ("RDB$DEPENDED_ON_TYPE", SysVal::I(if *function { 15 } else { 5 })),
-            ("RDB$PACKAGE_NAME", SysVal::S(package)),
-            ("RDB$DEPENDENT_SCHEMA_NAME", SysVal::S("PUBLIC")),
-            ("RDB$DEPENDED_ON_SCHEMA_NAME", SysVal::S("PUBLIC")),
-        ];
         sys_insert(file, page_size, "RDB$DEPENDENCIES", drel, &row)?;
     }
     Ok(())
@@ -14610,9 +14660,15 @@ fn procedure_param_name(file: &crate::Image, page_size: usize, proc: &str, ptype
     let cols = relation_columns(file, page_size, "RDB$PROCEDURE_PARAMETERS");
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let (p_f, n_f, t_f, num_f) = (fid("RDB$PROCEDURE_NAME")?, fid("RDB$PARAMETER_NAME")?, fid("RDB$PARAMETER_TYPE")?, fid("RDB$PARAMETER_NUMBER")?);
+    let (package, proc) = proc.split_once('\0').map_or((None, proc), |(p, n)| (Some(p), n));
+    let pkg_f = fid("RDB$PACKAGE_NAME")?;
     let mut out = None;
     walk_rows(file, page_size, rel, descs, |v| {
-        if out.is_none() && text_eq(v.get(p_f), proc) && int_eq(v.get(t_f), ptype) && int_eq(v.get(num_f), number) {
+        let of_package = match package {
+            Some(p) => text_eq(v.get(pkg_f), p),
+            None => !matches!(v.get(pkg_f), Some(Value::Text(_))),
+        };
+        if out.is_none() && of_package && text_eq(v.get(p_f), proc) && int_eq(v.get(t_f), ptype) && int_eq(v.get(num_f), number) {
             if let Some(Value::Text(t)) = v.get(n_f) {
                 out = Some(t.trim_end().to_string());
             }
@@ -14678,7 +14734,8 @@ fn collation_name(file: &crate::Image, page_size: usize, ttype: u16) -> Option<S
 }
 
 /// A view's (context, base relation) pairs from RDB$VIEW_RELATIONS.
-fn view_context_relations(file: &crate::Image, page_size: usize, view: &str) -> Vec<(i64, String)> {
+/// (and whether it is a procedure, [packaged_name] where it is a package's)
+fn view_context_relations(file: &crate::Image, page_size: usize, view: &str) -> Vec<(i64, String, bool)> {
     let mut out = Vec::new();
     let (Some(rel), Some(formats)) = (
         crate::resolve_relation(file, page_size, "RDB$VIEW_RELATIONS"),
@@ -14692,14 +14749,61 @@ fn view_context_relations(file: &crate::Image, page_size: usize, view: &str) -> 
     let (Some(v_f), Some(r_f), Some(c_f)) = (fid("RDB$VIEW_NAME"), fid("RDB$RELATION_NAME"), fid("RDB$VIEW_CONTEXT")) else {
         return out;
     };
+    let (type_f, pkg_f) = (fid("RDB$CONTEXT_TYPE"), fid("RDB$PACKAGE_NAME"));
     walk_rows(file, page_size, rel, descs, |v| {
         if text_eq(v.get(v_f), view) {
             if let (Some(Value::Text(r)), Some(Value::Int(c))) = (v.get(r_f), v.get(c_f)) {
-                out.push((*c, r.trim_end().to_string()));
+                let name = match pkg_f.and_then(|i| v.get(i)) {
+                    Some(Value::Text(p)) => packaged_name(p.trim_end(), r.trim_end()),
+                    _ => r.trim_end().to_string(),
+                };
+                out.push((*c, name, type_f.is_some_and(|i| int_eq(v.get(i), 2))));
             }
         }
     });
     out
+}
+
+/// A package's routine as one name of [store_dependencies_deferred]'s list.
+fn packaged_name(package: &str, name: &str) -> String {
+    format!("{package}\0{name}")
+}
+
+/// The dependency rows of a view new made: its own, and those of the
+/// expressions its columns are, under the names of their domains.
+pub fn store_view_dependencies(file: &mut crate::Image, page_size: usize, view: &str) -> Result<(), String> {
+    store_dependencies_deferred(file, page_size, 1, view)?;
+    let sources = relation_field_sources(file, page_size, view);
+    // (a column that is one of a table's has that column's domain)
+    let (names, computed) = (sys_fid(file, page_size, "RDB$FIELDS", "RDB$FIELD_NAME")?, sys_fid(file, page_size, "RDB$FIELDS", "RDB$COMPUTED_BLR")?);
+    let rel = crate::resolve_relation(file, page_size, "RDB$FIELDS").ok_or("no RDB$FIELDS")?;
+    let formats = system_relation_formats(file, page_size, "RDB$FIELDS").ok_or("no format")?;
+    let (_, descs) = formats.iter().max_by_key(|(n, _)| *n).ok_or("no format")?;
+    let mut own = Vec::new();
+    walk_rows(file, page_size, rel, descs, |v| {
+        if let (Some(Value::Text(n)), Some(Value::Blob(..))) = (v.get(names), v.get(computed)) {
+            if sources.iter().any(|s| s == n.trim_end()) {
+                own.push(n.trim_end().to_string());
+            }
+        }
+    });
+    let bases: Vec<String> = view_base_sources(file, page_size, view);
+    for domain in own.iter().filter(|d| !bases.contains(d)) {
+        store_dependencies_deferred(file, page_size, 3, domain)?;
+    }
+    Ok(())
+}
+
+/// The domains of a view's columns that are a table's columns.
+fn view_base_sources(file: &crate::Image, page_size: usize, view: &str) -> Vec<String> {
+    let contexts = view_context_relations(file, page_size, view);
+    view_base_fields(file, page_size, view)
+        .into_iter()
+        .filter_map(|(ctx, base)| {
+            let (_, r, _) = contexts.iter().find(|(c, ..)| *c == ctx)?;
+            relation_field_source(file, page_size, r, &base)
+        })
+        .collect()
 }
 
 /// A view's (context, base field) pairs from its RDB$RELATION_FIELDS rows.

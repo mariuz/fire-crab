@@ -15,7 +15,7 @@ FCWIRE="${FCWIRE:-$(dirname "$0")/../target/release/fcwire}"
 PORT="${1:-4757}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
 D="/tmp/fbhandson"
-REFUSED=107
+REFUSED=75
 if [ -z "${FCPY:-}" ]; then echo "SKIP fncalls: no FCPY"; exit 0; fi
 here=$(cd "$(dirname "$0")" && pwd)
 "$FCWIRE" serve "127.0.0.1:$PORT" "$U" "$P" >/tmp/fc-serve-fncalls.log 2>&1 &

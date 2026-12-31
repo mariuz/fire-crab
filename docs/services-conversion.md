@@ -1,6 +1,6 @@
 # Converting the Services manager: `src/jrd/svc.cpp` → `fire-crab-svc`
 
-The paper's companion chapter is [services-api.md](../../../services-api.md);
+The paper's companion chapter is [services-api.md](https://github.com/mariuz/conceptual-architecture-for-firebird-paper/blob/master/services-api.md);
 this file is the conversion record.
 
 ## A second protocol inside the first
@@ -285,14 +285,8 @@ than one from gfix.
 
 ## Frontier
 
-* **The remaining actions**: `gbak`'s backup and restore, `gfix`'s repair and
-  sweep, user management. Each is a whole utility behind an SPB. `db_stats` is
-  done for the header report (below); its data-page, index and record-version
-  analyses need the page walks `fcstat census` already does offline.
-* **`isc_info_svc_data_not_ready`** — the marker for "the action is still
-  running, ask again". fire-crab computes its whole answer inside
-  `op_service_start`, so its stream is complete before the first poll and the
-  marker never arises; a long-running action would need it.
+* **The remaining actions**: repair, validate and some properties. Backup,
+  restore, nbackup, sweep, statistics, users and trace sessions are done.
 * **The `isc_info_length` prefix** on a query whose first item is
   `isc_info_length`, and `isc_info_svc_timeout` as a *response* item.
 * `isc_info_svc_limbo_trans` (the real server answers it as an empty string

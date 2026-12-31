@@ -37,7 +37,7 @@ use fire_crab_ods::sortrec::{self, SlotDesc, TieField};
 pub mod cvt_datetime;
 mod joins;
 mod views;
-pub use views::{expand_views, number_texts, reads_one_of, view_names, ViewsRead};
+pub use views::{expand_views, number_texts, place_procedures, reads_one_of, view_names, ViewsRead};
 
 mod blr {
     pub const ASSIGNMENT: u8 = 1;
@@ -181,6 +181,12 @@ mod blr {
     pub const RETRIEVE: u8 = 145;
     pub const RELATION2: u8 = 146;
     pub const TABLE_VALUE_FUN: u8 = 229;
+    /// a selectable procedure as a stream: name, (alias,) context, inputs
+    pub const PROCEDURE: u8 = 124;
+    pub const PROCEDURE2: u8 = 133;
+    /// ...of a package, its name first
+    pub const PROCEDURE3: u8 = 192;
+    pub const PROCEDURE4: u8 = 198;
     /// schema, package, name, alias, context - the engine's form for a
     /// SYSTEM relation everywhere (and for every relation inside a
     /// subroutine body, which this executor does not run)
@@ -525,6 +531,9 @@ pub enum Stream {
     /// start, the limit and the step, and the one column - its scale, and
     /// whether it is an INT128
     Series { context: u8, args: Box<[Expr; 3]>, wide: bool, scale: i8 },
+    /// blr_procedure, blr_procedure2 (ProcedureScan): a stored procedure's
+    /// rows, its outputs in slots once [views::place_procedures] has found it
+    Procedure { name: String, context: u8, args: Vec<Expr> },
     /// blr_recurse: the recursion tower - its own context, a
     /// SECONDARY recursive-context byte, an ANCHOR branch (a real
     /// rse + map) and a STREAM-LESS recursive branch whose boolean
@@ -804,18 +813,17 @@ struct LoopFacts {
     again: std::sync::Arc<str>,
     /// one relation, whatever its condition calls or its body writes
     one: bool,
-    /// the functions the query calls (one of a nested declaration without
-    /// a package)
-    calls: Vec<(Option<String>, String)>,
+    /// the routines the query calls
+    calls: Vec<Callee>,
 }
 
 fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let text = format!("{:?}", rse);
     // (a derived table is an Rse, an EXISTS and its like hold one)
-    let walks = !["Function(", "GenId(", "Any(", "UniqueRse(", "Quantified {", "Via("].iter().any(|w| text.contains(w));
+    let walks = !["Function(", "Procedure {", "GenId(", "Any(", "UniqueRse(", "Quantified {", "Via("].iter().any(|w| text.contains(w));
     let body_text = format!("{:?}", body);
     let own_write = matches!(body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(..) | Stmt::Store { .. });
-    let outside = own_write || rse.lock || text.contains("Function(");
+    let outside = own_write || rse.lock || text.contains("Function(") || text.contains("Procedure {");
     let one = matches!(rse.stream, Stream::Relation { .. })
         && !rse.singular
         && rse.first.is_none()
@@ -841,17 +849,29 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     LoopFacts { outside, simple, moving, suspends, writes, walks, again, one, calls }
 }
 
-/// The functions called in what a debug text shows (one of a nested declaration
-/// without a package).
-fn calls_in(text: &str) -> Vec<(Option<String>, String)> {
+/// A routine that a request calls: a function of a nested declaration, a
+/// stored function (`PKG.F`), or a stored procedure whose rows are read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Callee {
+    Nested(String),
+    Function(String),
+    Procedure(String),
+}
+
+/// The routines called in what a debug text shows.
+fn calls_in(text: &str) -> Vec<Callee> {
     let mut calls = Vec::new();
     for (i, _) in text.match_indices("Function(\"") {
-        let mut names = text[i + "Function(".len()..].split('"').skip(1).step_by(2).map(str::to_string);
-        let first = names.next().unwrap_or_default();
-        match text[..i].ends_with("Sub") {
-            true => calls.push((None, first)),
-            false => calls.push((Some(first), names.next().unwrap_or_default())),
-        }
+        let mut names = text[i + "Function(".len()..].split('"').skip(1).step_by(2);
+        let first = names.next().unwrap_or_default().to_string();
+        calls.push(match (text[..i].ends_with("Sub"), names.next().unwrap_or_default()) {
+            (true, _) => Callee::Nested(first),
+            (false, name) if first.is_empty() => Callee::Function(name.to_string()),
+            (false, name) => Callee::Function(format!("{first}.{name}")),
+        });
+    }
+    for (i, verb) in text.match_indices("Procedure { name: ") {
+        calls.push(Callee::Procedure(quoted_debug(&text[i + verb.len()..]).unwrap_or_default()));
     }
     calls
 }
@@ -909,6 +929,38 @@ struct Reading {
     /// the rows an index gives in its order, each judged as it is come to
     /// ([Exec::as_fetched]), and how many are still asked for
     ahead: Option<(std::vec::IntoIter<Vec<StreamFrame>>, usize)>,
+    /// the subqueries whose routines read what the body writes, asked once
+    once: Option<Box<Once>>,
+}
+
+/// The subqueries of a loop's condition that read nothing of its row and call
+/// a routine that reads what the body writes: worked out once for the loop,
+/// over the tables as they were when it began ([Exec::once_for_loop]).
+struct Once {
+    /// by address, with the answer where it is one for all rows
+    nodes: std::collections::HashMap<usize, Option<Value>>,
+    /// those to be true now as well
+    again: Vec<usize>,
+    start: Box<Seen>,
+}
+
+/// A subquery standing in a condition, as [FieldWalker::nodes] finds it.
+struct Node {
+    at: usize,
+    /// a scalar one is run at each row where it reads of the row; an EXISTS or
+    /// an IN may be hashed
+    scalar: bool,
+    /// the contexts it reads, and those the arguments of each call in it read
+    reads: std::collections::HashSet<u8>,
+    calls: Vec<std::collections::HashSet<u8>>,
+    /// a subquery in it calls, too
+    deeper: bool,
+    /// of an IN or its like: the contexts of what is looked for, where the
+    /// engine hashes the rest, and whether the comparison calls: a row the
+    /// hash finds is compared again, by the values of now
+    row: Option<(std::collections::HashSet<u8>, bool)>,
+    /// the contexts its equalities read
+    equal: std::collections::HashSet<u8>,
 }
 
 impl Reading {
@@ -1227,6 +1279,8 @@ pub struct Request {
     /// the stored procedures it calls ([Call]); the caller finds each and adds
     /// it to `subs`, under its name after an [IN_STORED]
     pub calls: Vec<Call>,
+    /// it reads the rows of a stored procedure ([Stream::Procedure])
+    pub streamed: bool,
     /// read by [parse_writing]
     pub may_write: bool,
     /// it holds what nothing else runs in a body - a [Stream::Series], a
@@ -1334,6 +1388,8 @@ struct P<'a> {
     /// the contexts of the series opened so far ([Stream::Series]): a field
     /// of one is read by slot, there being no relation to find it in
     series: Vec<u8>,
+    /// [Request::streamed]
+    streamed: bool,
     /// blr_dcl_cursor: number, query, columns
     cursors: Vec<(u16, bool, Rse, Vec<Stmt>)>,
     /// a [Stmt::Modify] with `ahead` was read
@@ -1556,6 +1612,22 @@ impl<'a> P<'a> {
         Ok((name, context))
     }
 
+    /// blr_procedure and its like, the verb taken.
+    fn procedure(&mut self, verb: u8) -> Result<Stream, String> {
+        let mut name = self.counted_name()?.trim_end().to_string();
+        if matches!(verb, blr::PROCEDURE3 | blr::PROCEDURE4) {
+            name = format!("{name}.{}", self.counted_name()?.trim_end());
+        }
+        if matches!(verb, blr::PROCEDURE2 | blr::PROCEDURE4) {
+            self.counted_name()?;
+        }
+        let context = self.u8()?;
+        let n = self.u16()?;
+        let args = (0..n).map(|_| self.expr()).collect::<Result<_, _>>()?;
+        self.streamed = true;
+        Ok(Stream::Procedure { name, context, args })
+    }
+
     /// blr_table_value_fun, its verb taken.
     fn series(&mut self) -> Result<Stream, String> {
         if self.u8()? != 2 {
@@ -1596,6 +1668,7 @@ impl<'a> P<'a> {
             }
             blr::RS_STREAM => JoinSource::Nested(Box::new(self.rs_stream()?)),
             blr::TABLE_VALUE_FUN => JoinSource::Nested(Box::new(self.series()?)),
+            v @ (blr::PROCEDURE | blr::PROCEDURE2 | blr::PROCEDURE3 | blr::PROCEDURE4) => JoinSource::Nested(Box::new(self.procedure(v)?)),
             // a select of its own: a MERGE's source
             blr::RSE => {
                 let rse = self.rse_body()?;
@@ -2032,6 +2105,7 @@ impl<'a> P<'a> {
             }
             blr::RS_STREAM => self.rs_stream()?,
             blr::TABLE_VALUE_FUN => self.series()?,
+            v @ (blr::PROCEDURE | blr::PROCEDURE2 | blr::PROCEDURE3 | blr::PROCEDURE4) => self.procedure(v)?,
             blr::RSE => {
                 // a derived table: an rse standing in the stream slot
                 Stream::Derived(Box::new(self.rse_body()?))
@@ -2558,6 +2632,7 @@ impl<'a> P<'a> {
         self.uses_generators |= request.uses_generators;
         self.writes |= request.writes;
         self.calls.extend(request.calls.iter().cloned());
+        self.streamed |= request.streamed;
         Ok(SubRoutine { name, function, request, defaults })
     }
 
@@ -2848,12 +2923,9 @@ impl<'a> P<'a> {
                     }
                 }
                 let subquery = self.rses != before;
-                // (a trigger's: worked out before the store, and for a loop's
-                // every row before its first - [Exec::ready]; a MERGE's reads the
-                // tables as it began with them - [Exec::begun])
-                if subquery && !upsert && !self.trigger && !self.merging {
-                    return Err("a subquery among an INSERT's values unconverted".into());
-                }
+                // (one is worked out before the store, and for a loop's every row
+                // before its first - [Exec::ready]; a MERGE's reads the tables as
+                // it began with them - [Exec::begun])
                 let ret = if verb == blr::STORE2 { self.returning(context)? } else { Vec::new() };
                 if let Some(&me) = self.open.last() {
                     self.forget_under(me);
@@ -5251,7 +5323,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -5275,7 +5347,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -5374,6 +5446,7 @@ fn parse_as(blr_bytes: &[u8], allow_writes: bool) -> Result<Request, String> {
         subs,
         only_here: !p.series.is_empty() || p.ahead,
         calls: p.calls,
+        streamed: p.streamed,
         may_write: allow_writes,
         kept: Default::default(),
     })
@@ -5418,7 +5491,7 @@ impl Trigger {
 /// Parse a trigger's BLR ([Trigger]); the writing statements are
 /// admitted as in [parse_writing].
 pub fn parse_trigger(blr_bytes: &[u8]) -> Result<Trigger, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -5577,11 +5650,27 @@ fn connected<'j>(streams: &'j [JoinSource], on: Option<&Bool>) -> Vec<&'j JoinSo
     out
 }
 
+/// Do the arguments of a procedure among a join's streams read one of the
+/// others?
+fn lateral(s: &JoinSource, streams: &[JoinSource]) -> bool {
+    streams.iter().any(|o| !std::ptr::eq(o, s) && asks_for(s, o))
+}
+
+fn asks_for(s: &JoinSource, of: &JoinSource) -> bool {
+    let JoinSource::Nested(n) = s else { return false };
+    let Stream::Procedure { args, .. } = &**n else { return false };
+    if args.iter().all(|a| matches!(a, Expr::Literal(_) | Expr::Null | Expr::Variable(_) | Expr::Parameter(..))) {
+        return false;
+    }
+    let text = format!("{:?}", args);
+    stream_contexts(of).iter().any(|c| text.contains(&format!("Field({c}, ")) || text.contains(&format!("Fid({c}, ")))
+}
+
 /// The contexts whose rows a join source binds.
 fn stream_contexts(s: &JoinSource) -> Vec<u8> {
     fn of(s: &Stream) -> Vec<u8> {
         match s {
-            Stream::Relation { context, .. } | Stream::Union { context, .. } | Stream::Series { context, .. } | Stream::Recurse { context, .. } => vec![*context],
+            Stream::Relation { context, .. } | Stream::Union { context, .. } | Stream::Series { context, .. } | Stream::Procedure { context, .. } | Stream::Recurse { context, .. } => vec![*context],
             Stream::Aggregate(a) => vec![a.context],
             Stream::Join { streams, .. } => streams.iter().flat_map(stream_contexts).collect(),
             Stream::Derived(r) => of(&r.stream),
@@ -5905,6 +5994,9 @@ struct FieldWalker {
     exact: std::collections::HashMap<u8, std::collections::HashSet<String>>,
     /// the loops met, where they are asked for ([TreeFacts])
     loops: Option<LoopsKept>,
+    /// the outermost subqueries met, and what the calls read, where asked for
+    nodes: Option<Vec<Node>>,
+    calls: Vec<std::collections::HashSet<u8>>,
 }
 
 /// WHAT ONE REQUEST TREE READS OF EACH STREAM: the fields its
@@ -5938,6 +6030,13 @@ fn decode_all() -> bool {
     *ALL.get_or_init(|| std::env::var_os("FC_EXE_DECODE_ALL").is_some())
 }
 
+/// What an expression reads, the calls in it told.
+fn of_expr(e: &Expr) -> FieldWalker {
+    let mut w = FieldWalker { nodes: Some(Vec::new()), ..Default::default() };
+    w.expr(e);
+    w
+}
+
 impl FieldWalker {
     fn field(&mut self, c: u8, name: &str) {
         self.exact.entry(c).or_default().insert(name.to_string());
@@ -5945,6 +6044,34 @@ impl FieldWalker {
     }
     fn fid(&mut self, c: u8, slot: u16) {
         self.out.slots.entry(c).or_default().insert(slot);
+    }
+    fn contexts(&self) -> std::collections::HashSet<u8> {
+        self.exact.keys().chain(self.out.slots.keys()).copied().collect()
+    }
+    fn call(&mut self, args: &[Expr]) {
+        if self.nodes.is_some() {
+            let mut w = FieldWalker::default();
+            args.iter().for_each(|x| w.expr(x));
+            self.calls.push(w.contexts());
+        }
+    }
+    fn subquery(&mut self, r: &Rse, scalar: bool, walk: impl Fn(&mut FieldWalker)) {
+        let Some(nodes) = &mut self.nodes else { return };
+        let mut w = FieldWalker { nodes: Some(Vec::new()), ..Default::default() };
+        walk(&mut w);
+        let mut equal = FieldWalker::default();
+        let mut cs = Vec::new();
+        conjuncts_of(r.boolean.as_ref(), &mut cs);
+        cs.iter().filter(|c| matches!(c, Bool::Cmp(blr::EQL, ..))).for_each(|c| equal.boolean(c));
+        nodes.push(Node {
+            at: r as *const Rse as usize,
+            scalar,
+            reads: w.contexts(),
+            deeper: w.nodes.iter().flatten().any(|n| !n.calls.is_empty() || n.deeper),
+            calls: w.calls,
+            equal: equal.contexts(),
+            row: None,
+        });
     }
     fn expr(&mut self, e: &Expr) {
         match e {
@@ -5977,6 +6104,9 @@ impl FieldWalker {
                 self.expr(c);
             }
             Expr::Coalesce(v) | Expr::Function(_, _, v) | Expr::SubFunction(_, v) | Expr::SysFn(_, v) => {
+                if matches!(e, Expr::Function(..) | Expr::SubFunction(..)) {
+                    self.call(v);
+                }
                 v.iter().for_each(|x| self.expr(x));
             }
             Expr::Decode(a, c, r) => {
@@ -5993,6 +6123,11 @@ impl FieldWalker {
                 if fixed_via(r, a, b).is_some() && !reads_union(r) {
                     self.fixed.push(format!("{:?}", e));
                 }
+                self.subquery(r, true, |w| {
+                    w.rse(r);
+                    w.expr(a);
+                    w.expr(b);
+                });
                 self.rse(r);
                 self.expr(a);
                 self.expr(b);
@@ -6023,8 +6158,37 @@ impl FieldWalker {
                 self.expr(lo);
                 self.expr(hi);
             }
-            Bool::Any(r) | Bool::UniqueRse(r) => self.rse(r),
-            Bool::Quantified { rse, .. } => self.rse(rse),
+            Bool::Any(r) | Bool::UniqueRse(r) => {
+                self.subquery(r, false, |w| w.rse(r));
+                self.rse(r);
+            }
+            Bool::Quantified { all, rse: r } => {
+                // (`<of the row> IN (<a value no index holds>)` is hashed: one asked once)
+                let hashed = match r.boolean.as_ref() {
+                    Some(Bool::Cmp(blr::EQL, x, y)) if !*all => [(x, y), (y, x)].into_iter().find_map(|(own, other)| {
+                        let (own, other) = (of_expr(own), of_expr(other));
+                        let mut inner = FieldWalker { nodes: Some(Vec::new()), ..Default::default() };
+                        inner.stream(&r.stream);
+                        let (row, set) = (own.contexts(), inner.contexts());
+                        let bare = matches!((x, y), (Expr::Field(c, _), _) | (_, Expr::Field(c, _)) if !row.contains(c));
+                        let held = own.calls.is_empty()
+                            && !row.is_empty()
+                            && row.is_disjoint(&other.contexts())
+                            && row.is_disjoint(&set)
+                            && inner.nodes.as_ref().is_some_and(|n| n.is_empty())
+                            && (other.calls.is_empty() || other.contexts().is_empty())
+                            && (inner.calls.is_empty() || other.calls.is_empty() && other.nodes.as_ref().is_some_and(|n| n.is_empty()))
+                            && (!bare || matches!(r.stream, Stream::Procedure { .. } | Stream::Aggregate(_)));
+                        held.then_some((row, inner.calls.is_empty()))
+                    }),
+                    _ => None,
+                };
+                self.subquery(r, false, |w| w.rse(r));
+                if let Some(n) = self.nodes.iter_mut().flatten().last() {
+                    n.row = Some(hashed.unwrap_or_default());
+                }
+                self.rse(r);
+            }
         }
     }
     fn rse(&mut self, r: &Rse) {
@@ -6047,6 +6211,10 @@ impl FieldWalker {
         match s {
             Stream::Relation { .. } => {}
             Stream::Series { args, .. } => args.iter().for_each(|x| self.expr(x)),
+            Stream::Procedure { args, .. } => {
+                self.call(args);
+                args.iter().for_each(|x| self.expr(x));
+            }
             Stream::Aggregate(a) => {
                 self.rse(&a.source);
                 a.group_by.iter().for_each(|x| self.expr(x));
@@ -8167,14 +8335,18 @@ fn plain_indexes(file: &fire_crab_ods::Image, page_size: usize, rel: u16, descs:
     let Some(irt) = fire_crab_ods::btr::find_index_root(file, page_size, rel) else {
         return Ok(Vec::new());
     };
+    let tips = TipChain::read(file, page_size);
     let mut out = Vec::new();
     for e in irt.entries().filter(|e| e.state != fire_crab_ods::btr::IRT_UNUSED) {
+        // (one dropped is keyed as long as its tree stands, and enforces
+        // nothing)
+        let dropped = e.is_dropping(tips.as_ref());
         // irt_rollback (2) is an index whose CREATE has committed and
         // whose slot nobody has moved on to irt_normal yet
         let made = e.state == fire_crab_ods::btr::IRT_NORMAL
             || (e.state == 2
-                && TipChain::read(file, page_size).and_then(|t| t.state(e.transaction)) == Some(fire_crab_ods::tip::TxState::Committed));
-        if e.root_page == 0 || !made {
+                && tips.as_ref().and_then(|t| t.state(e.transaction)) == Some(fire_crab_ods::tip::TxState::Committed));
+        if e.root_page == 0 || !(made || dropped) {
             return Err(format!("index {} is being made or dropped (root {}, state {}) - its changes are not applied", e.id, e.root_page, e.state));
         }
         let (segs, flags) = btw::index_segments(file, page_size, rel, e.id, e.key_count as usize).ok_or("an index without segments")?;
@@ -8199,8 +8371,8 @@ fn plain_indexes(file: &fire_crab_ods::Image, page_size: usize, rel: u16, descs:
             id: e.id,
             segs: s,
             descending: flags & btw::IRT_DESCENDING != 0,
-            unique: flags & (btw::IRT_UNIQUE | btw::IRT_PRIMARY) != 0,
-            foreign: flags & btw::IRT_FOREIGN != 0,
+            unique: !dropped && flags & (btw::IRT_UNIQUE | btw::IRT_PRIMARY) != 0,
+            foreign: !dropped && flags & btw::IRT_FOREIGN != 0,
         });
     }
     Ok(out)
@@ -8309,13 +8481,17 @@ struct KeptReads {
     fixed_values: std::collections::HashMap<usize, (Vec<Value>, Value)>,
 }
 
-/// A stored function as a request calls it, read once ([memo]).
+/// A stored function, or a procedure whose rows are read, as a request calls
+/// it, read once ([memo]).
 struct Called {
     routine: SubRoutine,
     deterministic: bool,
     /// its body as a debug text, and the relations it reads
     text: String,
     reads: Vec<String>,
+    /// a procedure's outputs
+    columns: Vec<String>,
+    descs: std::sync::Arc<Vec<SlotDesc>>,
 }
 
 /// See [Exec::written_keys]: the column's scale, and the records by value.
@@ -8341,6 +8517,18 @@ impl WrittenKeys {
         true
     }
 }
+
+/// The rows a procedure gave.
+type ProcRows = std::rc::Rc<[std::sync::Arc<Vec<Value>>]>;
+
+/// The values of message 1, without their null flags.
+fn sent_values(buf: &[Value]) -> Vec<Value> {
+    buf.chunks_exact(2).map(|pair| if matches!(pair[1], Value::Int(f) if f != 0) { Value::Null } else { pair[0].clone() }).collect()
+}
+
+/// How many rows a procedure may give at once: one that never ends is stopped
+/// by who reads it.
+const PROCEDURE_ROWS: usize = 2_000_000;
 
 struct Exec<'a> {
     file: &'a fire_crab_ods::Image,
@@ -8429,10 +8617,15 @@ struct Exec<'a> {
     /// the values of functions that only read ([steady_function]), by the
     /// function and its arguments
     steady_values: std::collections::HashMap<(usize, String), Value>,
+    /// ...and of procedures' rows, with how many they are
+    steady_rows: std::collections::HashMap<(usize, String), ProcRows>,
+    steady_kept: usize,
     /// (its address names it as long as it is held)
     steady_held: Vec<std::rc::Rc<Called>>,
     /// the values of the [Stmt::Modify] about to run, worked out ahead
     ready: Option<Vec<Value>>,
+    /// [values_read_before] of each loop's body
+    own_values: std::collections::HashMap<usize, usize>,
     /// triggers running now, one inside another
     trigger_depth: usize,
     /// the one trigger the next [Exec::fire] is for ([Exec::fire_alone])
@@ -8533,6 +8726,8 @@ struct Exec<'a> {
     copies: usize,
     /// a loop's condition is judged: [Exec::fixed_values] are the loop's
     of_loop: bool,
+    /// the one of the loop judged ([Reading::once])
+    once: Option<Box<Once>>,
     kept_since: Vec<usize>,
     /// each relation's newest format defaults ([Exec::newest_defaults]),
     /// read once per run rather than once per fetched record - forgotten
@@ -8923,8 +9118,11 @@ fn bind_and_execute_mode_inner(
         as_begun: false,
         called_once: Default::default(),
         steady_values: Default::default(),
+        steady_rows: Default::default(),
+        steady_kept: 0,
         steady_held: Vec::new(),
         ready: None,
+        own_values: std::collections::HashMap::new(),
         trigger_depth: 0,
         scratch: None,
         place_hints: Default::default(),
@@ -8963,6 +9161,7 @@ fn bind_and_execute_mode_inner(
         fixed_values: std::collections::HashMap::new(),
         copies: 0,
         of_loop: false,
+        once: None,
         kept_since: Vec::new(),
         defaults: std::cell::RefCell::new(std::collections::HashMap::new()),
         keyed_contexts: std::collections::HashSet::new(),
@@ -9214,6 +9413,7 @@ pub fn execute_trigger_values(
         subs: Default::default(),
         only_here: true,
         calls: Vec::new(),
+        streamed: false,
         may_write: true,
         kept: Default::default(),
     };
@@ -9329,9 +9529,15 @@ impl<'a> Exec<'a> {
     /// ...with the values of its message 0. `key` tells the routine from the
     /// others the request runs.
     fn run_routine(&mut self, key: usize, sub: &SubRoutine, input: Vec<Value>) -> Result<Vec<Value>, String> {
+        let sends = self.run_sends(key, sub, input, false)?;
+        Ok(sends.iter().rev().find(|(n, _)| *n == 1).map_or_else(Vec::new, |(_, buf)| sent_values(buf)))
+    }
+
+    /// ...and all it sends; `rows`: past a SUSPEND, too.
+    fn run_sends(&mut self, key: usize, sub: &SubRoutine, input: Vec<Value>, rows: bool) -> Result<Vec<(u8, Vec<Value>)>, String> {
         let (request, function, name) = (&sub.request, sub.function, &sub.name[..]);
         // (what a routine that writes nothing leaves of the caller's is as it was)
-        let pure = function && !request.writes;
+        let pure = (function || rows) && !request.writes;
         let depth = FN_DEPTH.with(|c| c.get());
         let last = request.messages.iter().map(|(n, _)| *n as usize + 1).max().unwrap_or(0);
         let mut msg_bufs = vec![Vec::new(); last];
@@ -9384,7 +9590,7 @@ impl<'a> Exec<'a> {
             std::mem::take(&mut self.affected),
             std::mem::replace(&mut self.for_depth, 0),
             (self.leaving.take(), self.continuing.take()),
-            std::mem::replace(&mut self.halt_at_stall, !function),
+            std::mem::replace(&mut self.halt_at_stall, !function && !rows),
             self.caught.take(),
             std::mem::take(&mut self.cursors),
         );
@@ -9424,14 +9630,13 @@ impl<'a> Exec<'a> {
             false => self.forget_reads(),
         }
         if let Err(e) = ran {
+            if rows && sends.iter().any(|(n, _)| *n == 1) {
+                return Err("an error of a procedure past its first row - unconverted".into());
+            }
             SUB_TRAIL.with(|t| t.borrow_mut().push((function, name.to_string(), stopped_at)));
             return Err(e);
         }
-        let Some((_, buf)) = sends.iter().rev().find(|(n, _)| *n == 1) else { return Ok(Vec::new()) };
-        Ok(buf
-            .chunks_exact(2)
-            .map(|pair| if matches!(pair[1], Value::Int(f) if f != 0) { Value::Null } else { pair[0].clone() })
-            .collect())
+        Ok(sends)
     }
 
     /// A stored function's value: its request run inside this one, over the
@@ -9448,7 +9653,7 @@ impl<'a> Exec<'a> {
         }
         let qname = if pkg.is_empty() { name.to_string() } else { format!("{}.{}", pkg, name) };
         let (file, ps) = (self.file, self.page_size);
-        let called = fire_crab_ods::memo::memo(file, "exe::called", &qname, || called_function(file, ps, &qname))?;
+        let called = called_routine(file, ps, false, &qname)?;
         // UdfCallNode::pass2: a DETERMINISTIC one whose arguments read
         // nothing is called once
         let once = (called.deterministic && self.copies == 0 && args.iter().all(is_constant)).then_some(name.as_ptr() as usize);
@@ -9456,23 +9661,7 @@ impl<'a> Exec<'a> {
         if let Some((_, v)) = kept.as_ref().filter(|(when, _)| *when == self.write_seq || self.frames.is_empty()) {
             return Ok(v.clone());
         }
-        // An argument left out is its parameter's default, and each is
-        // converted to the parameter's type (a value past it raises)
-        let routine = &called.routine;
-        let slots = routine.request.messages.iter().find(|(n, _)| *n == 0).map(|(_, s)| &s[..]).unwrap_or(&[]);
-        let rest = routine.defaults.get(args.len()..).unwrap_or(&[]);
-        let mut input = Vec::with_capacity(slots.len());
-        for (i, slot) in slots.iter().step_by(2).enumerate() {
-            let arg = args.get(i).or_else(|| rest.get(i - args.len()).and_then(|d| d.as_ref()));
-            let arg = arg.ok_or_else(|| format!("function {} called with too few arguments", qname))?;
-            let v = coerce_arg(self.eval(arg)?, slot)?;
-            let null = matches!(v, Value::Null);
-            input.push(v);
-            input.push(Value::Int(if null { -1 } else { 0 }));
-        }
-        if args.len() * 2 > slots.len() {
-            return Err(format!("function {} called with too many arguments", qname));
-        }
+        let input = self.input_of(&called.routine, &qname, args)?;
         // (one that only reads what the request has not written to answers the
         // same to the same arguments; what reads nothing is as soon run)
         let steady = (!called.deterministic && !self.as_begun)
@@ -9487,7 +9676,7 @@ impl<'a> Exec<'a> {
         if begun {
             self.change_seen();
         }
-        let out = self.run_routine(std::rc::Rc::as_ptr(&called) as usize, routine, input);
+        let out = self.run_routine(std::rc::Rc::as_ptr(&called) as usize, &called.routine, input);
         if begun {
             self.change_seen();
         }
@@ -9508,6 +9697,71 @@ impl<'a> Exec<'a> {
             }
         }
         Ok(v)
+    }
+
+    /// Message 0 of a stored routine: an argument left out is its parameter's
+    /// default, and each is converted to the parameter's type (a value past it
+    /// raises).
+    fn input_of(&mut self, routine: &SubRoutine, qname: &str, args: &[Expr]) -> Result<Vec<Value>, String> {
+        let slots = routine.request.messages.iter().find(|(n, _)| *n == 0).map(|(_, s)| &s[..]).unwrap_or(&[]);
+        let rest = routine.defaults.get(args.len()..).unwrap_or(&[]);
+        let mut input = Vec::with_capacity(slots.len());
+        for (i, slot) in slots.iter().step_by(2).enumerate() {
+            let arg = args.get(i).or_else(|| rest.get(i - args.len()).and_then(|d| d.as_ref()));
+            let arg = arg.ok_or_else(|| format!("{} called with too few arguments", qname))?;
+            let v = coerce_arg(self.eval(arg)?, slot)?;
+            let null = matches!(v, Value::Null);
+            input.push(v);
+            input.push(Value::Int(if null { -1 } else { 0 }));
+        }
+        if args.len() * 2 > slots.len() {
+            return Err(format!("{} called with too many arguments", qname));
+        }
+        Ok(input)
+    }
+
+    /// THE ROWS OF A STORED PROCEDURE (`ProcedureScan`), all of them at once:
+    /// one that only reads is taken, so it does not matter that the engine has
+    /// it run on between the rows - but for an error past the first, which the
+    /// rows before it reach there.
+    fn rows_of_procedure(&mut self, name: &str, args: &[Expr]) -> Result<ProcRows, String> {
+        if FN_DEPTH.with(|c| c.get()) >= 48 {
+            return Err("too many levels of function recursion".into());
+        }
+        let (file, ps) = (self.file, self.page_size);
+        let called = called_routine(file, ps, true, name)?;
+        let input = self.input_of(&called.routine, name, args)?;
+        let steady = (!self.as_begun)
+            .then(|| steady_routine(file, ps, &Callee::Procedure(name.to_string())))
+            .flatten()
+            .filter(|reads| !reads.iter().any(|r| self.overlay.contains_key(r) || self.stored.contains(r)));
+        let key = steady.map(|_| (std::rc::Rc::as_ptr(&called) as usize, format!("{:?}", input)));
+        if let Some(rows) = key.as_ref().and_then(|k| self.steady_rows.get(k)) {
+            return Ok(rows.clone());
+        }
+        let begun = self.as_begun;
+        if begun {
+            self.change_seen();
+        }
+        let out = self.run_sends(std::rc::Rc::as_ptr(&called) as usize, &called.routine, input, true);
+        if begun {
+            self.change_seen();
+        }
+        // (the last send is the end of the rows)
+        let rows: ProcRows = out?
+            .into_iter()
+            .filter(|(n, buf)| *n == 1 && matches!(buf.last(), Some(Value::Int(1))))
+            .map(|(_, buf)| std::sync::Arc::new(sent_values(&buf)))
+            .collect::<Vec<_>>()
+            .into();
+        if let Some(k) = key.filter(|_| self.steady_rows.len() + self.steady_kept + rows.len() < KEPT_VALUES) {
+            self.steady_kept += rows.len();
+            self.steady_rows.insert(k, rows.clone());
+            if !self.steady_held.iter().any(|h| std::rc::Rc::ptr_eq(h, &called)) {
+                self.steady_held.push(called);
+            }
+        }
+        Ok(rows)
     }
 
     /// A column of the row an explicit cursor stands on, read outside its
@@ -9618,6 +9872,9 @@ impl<'a> Exec<'a> {
                     .ok_or("send names an undeclared message")?
                     .clone();
                 self.sends.push((*msg, buf));
+                if self.sends.len() > PROCEDURE_ROWS && self.saves.iter().any(|s| matches!(s.kind, SaveKind::Call)) {
+                    return Err("a procedure read that gives this many rows - unconverted".into());
+                }
                 for r in self.readings.iter_mut().flatten().filter(|r| !r.pending.is_empty()) {
                     let written = self.overlay.get(&r.rel);
                     for recno in std::mem::take(&mut r.pending).into_iter().filter(|n| r.at < Some(*n)) {
@@ -10020,7 +10277,15 @@ impl<'a> Exec<'a> {
                     Stmt::Store { sets, .. } if sets.iter().any(|(e, _)| holds_subquery(e)) => Some(sets),
                     _ => None,
                 };
-                if let Some(sets) = wanted {
+                // (a routine sees the rows written so far, though the subquery
+                // it stands in does not: each row's turn, then)
+                let mut each = match wanted {
+                    Some(sets) if self.sets_call_a_reader(sets, body)? => {
+                        Some((sets, Box::new(Seen { overlay: self.overlay.clone(), stored: self.stored.clone(), ..Default::default() })))
+                    }
+                    _ => None,
+                };
+                if let Some(sets) = wanted.filter(|_| each.is_none()) {
                     for binding in &bindings {
                         let depth = self.frames.len();
                         self.frames.extend(binding.iter().cloned());
@@ -10046,6 +10311,13 @@ impl<'a> Exec<'a> {
                 };
                 // (an error leaves the loop's savepoint to the block that handles it)
                 let save = self.save_enter(SaveKind::For);
+                // (the row's own values read the tables as they were when the loop
+                // began, the statement it runs as they are: measured)
+                let own = *self.own_values.entry(&**body as *const Stmt as usize).or_insert_with(|| values_read_before(body));
+                let mut before = (own > 0).then(|| {
+                    let kept = KeptReads::default();
+                    Box::new(Seen { overlay: self.overlay.clone(), stored: self.stored.clone(), kept, ..Default::default() })
+                });
                 let mut bindings = bindings.into_iter().peekable();
                 loop {
                     self.stands_at(s);
@@ -10090,7 +10362,31 @@ impl<'a> Exec<'a> {
                         Some((name, ctx)) => self.writelock(name, *ctx),
                         None => Ok(()),
                     };
-                    let r = r.and_then(|_| self.stmt(body));
+                    let r = r.and_then(|_| {
+                        if let Some((sets, seen)) = &mut each {
+                            self.begun.push(Some(std::mem::take(seen)));
+                            let values = self.as_begun(true, |ex| sets.iter().map(|(e, _)| ex.eval(e)).collect::<Result<Vec<_>, _>>());
+                            *seen = self.begun.pop().flatten().unwrap_or_default();
+                            self.ready = Some(values?);
+                        }
+                        Ok(())
+                    });
+                    let r = r.and_then(|_| match (&mut before, &**body) {
+                        (Some(before), Stmt::Begin(list)) => {
+                            self.begun.push(Some(std::mem::take(before)));
+                            let r = self.as_begun(true, |ex| list[..own].iter().try_for_each(|s| ex.stmt(s)));
+                            *before = self.begun.pop().flatten().unwrap_or_default();
+                            r?;
+                            for s in &list[own..] {
+                                self.stmt(s)?;
+                                if self.leaving.is_some() || self.continuing.is_some() {
+                                    break;
+                                }
+                            }
+                            Ok(())
+                        }
+                        _ => self.stmt(body),
+                    });
                     self.store_of_for = false;
                     self.for_depth -= 1;
                     self.frames.truncate(depth);
@@ -11032,6 +11328,9 @@ impl<'a> Exec<'a> {
                     })
                     .collect()
             }
+            Stream::Join { streams, kind, on } if streams.iter().any(|s| lateral(s, streams)) => {
+                self.open_lateral(streams, *kind, on.as_ref())?
+            }
             Stream::Join { streams, kind, on } => {
                 match kind {
                     JoinKind::Inner => {
@@ -11379,6 +11678,23 @@ impl<'a> Exec<'a> {
                     wave = next;
                 }
                 out
+            }
+            Stream::Procedure { name, context, args } => {
+                let rows = self.rows_of_procedure(name, args)?;
+                let (file, ps) = (self.file, self.page_size);
+                let called = called_routine(file, ps, true, name)?;
+                rows.iter()
+                    .map(|row| {
+                        vec![StreamFrame {
+                            context: *context,
+                            relation: None,
+                            row: row.clone(),
+                            recno: None,
+                            txn: None,
+                            slot_descs: Some(called.descs.clone()),
+                        }]
+                    })
+                    .collect()
             }
             Stream::Series { context, args, wide, scale } => {
                 let mut at = [None; 3];
@@ -12298,6 +12614,71 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// A join with a procedure whose arguments are of the streams beside it:
+    /// its rows for each row of theirs.
+    fn open_lateral(&mut self, streams: &[JoinSource], kind: JoinKind, on: Option<&Bool>) -> Result<Vec<Vec<StreamFrame>>, String> {
+        let holds = |ex: &mut Self, row: &[StreamFrame]| match on {
+            None => Ok(true),
+            Some(b) => ex.with_binding(row, |ex| ex.bool_eval(b)).map(|v| v == Some(true)),
+        };
+        if kind == JoinKind::Left && !lateral(&streams[0], streams) {
+            let pad = padding_frames(&streams[1]);
+            let mut out = Vec::new();
+            for a in self.open_source(&streams[0])? {
+                let before = out.len();
+                for b in self.with_binding(&a, |ex| ex.open_source(&streams[1]))? {
+                    let row = joined(&a, &b);
+                    if holds(self, &row)? {
+                        out.push(row);
+                    }
+                }
+                if out.len() == before {
+                    let row = joined(&a, &pad);
+                    self.partnerless(on, &row)?;
+                    out.push(row);
+                }
+                join_budget(out.len())?;
+            }
+            return Ok(out);
+        }
+        if kind != JoinKind::Inner {
+            return Err("an outer join that its procedure's arguments cross - unconverted".into());
+        }
+        let mut rows: Vec<Vec<StreamFrame>> = vec![Vec::new()];
+        let mut left: Vec<&JoinSource> = streams.iter().collect();
+        while !left.is_empty() {
+            // (the first that asks for none of those still to come)
+            let next = left
+                .iter()
+                .position(|s| !left.iter().any(|o| !std::ptr::eq(*o, *s) && asks_for(s, o)))
+                .ok_or("procedures whose arguments are of each other - unconverted")?;
+            let src = left.remove(next);
+            let mut out = Vec::new();
+            if lateral(src, streams) {
+                for a in &rows {
+                    for b in self.with_binding(a, |ex| ex.open_source(src))? {
+                        out.push(joined(a, &b));
+                    }
+                    join_budget(out.len())?;
+                }
+            } else {
+                let side = self.open_source(src)?;
+                for a in &rows {
+                    out.extend(side.iter().map(|b| joined(a, b)));
+                    join_budget(out.len())?;
+                }
+            }
+            rows = out;
+        }
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows {
+            if holds(self, &row)? {
+                kept.push(row);
+            }
+        }
+        Ok(kept)
+    }
+
     /// A join source opened whole - but where the ON joins `driver` to a
     /// column of a relation inside it, that relation by the driver's keys.
     fn open_within_by_keys(
@@ -12725,6 +13106,7 @@ impl<'a> Exec<'a> {
         let name_f = fid("RDB$INDEX_NAME").ok_or("no RDB$INDEX_NAME")?;
         let relname_f = fid("RDB$RELATION_NAME").ok_or("no RDB$RELATION_NAME")?;
         let id_f = fid("RDB$INDEX_ID").ok_or("no RDB$INDEX_ID")?;
+        let tips = fire_crab_ods::tra::TipChain::read(self.file, self.page_size);
         for dp_no in
             fire_crab_ods::relation_data_pages(self.file, self.page_size, rel)
         {
@@ -12734,10 +13116,7 @@ impl<'a> Exec<'a> {
                 continue;
             };
             for r in dp.records() {
-                if !r.is_primary_record() {
-                    continue;
-                }
-                let Some(image) = fire_crab_ods::data::assembled_image(self.file, self.page_size, &r) else { continue };
+                let Some(image) = fire_crab_ods::data::catalog_image(self.file, self.page_size, &r, tips.as_ref()) else { continue };
                 let values = fire_crab_ods::decode_record(&image, descs);
                 let (Some(Value::Text(iname)), Some(Value::Text(rname))) =
                     (values.get(name_f), values.get(relname_f))
@@ -12775,6 +13154,7 @@ impl<'a> Exec<'a> {
         let name_f = fid("RDB$GENERATOR_NAME").ok_or("no name column")?;
         let id_f = fid("RDB$GENERATOR_ID").ok_or("no id column")?;
         let inc_f = fid("RDB$GENERATOR_INCREMENT");
+        let tips = fire_crab_ods::tra::TipChain::read(self.file, self.page_size);
         for dp_no in
             fire_crab_ods::relation_data_pages(self.file, self.page_size, rel)
         {
@@ -12784,10 +13164,7 @@ impl<'a> Exec<'a> {
                 continue;
             };
             for r in dp.records() {
-                if !r.is_primary_record() {
-                    continue;
-                }
-                let Some(image) = fire_crab_ods::data::assembled_image(self.file, self.page_size, &r) else { continue };
+                let Some(image) = fire_crab_ods::data::catalog_image(self.file, self.page_size, &r, tips.as_ref()) else { continue };
                 let values = decode_record(&image, descs);
                 let Some(Value::Text(t)) = values.get(name_f) else {
                     continue;
@@ -13025,6 +13402,55 @@ impl<'a> Exec<'a> {
                 return Ok(Some(if written { self.through_written(rel, found, mine) } else { found }));
             }
         }
+        // A LIST OF VALUES: the rows of each, in the order they are stored
+        for c in &cs {
+            let Bool::InList(Expr::Field(cx, field), list) = c else { continue };
+            if *cx != context || !list.iter().all(&key_value) {
+                continue;
+            }
+            let Some(fid) = fids.get(field.trim_end()).copied() else { continue };
+            let Some(d) = descs.get(fid) else { continue };
+            if !matches!(d.dtype, fire_crab_ods::format::dtype::SHORT | fire_crab_ods::format::dtype::LONG | fire_crab_ods::format::dtype::INT64) {
+                continue;
+            }
+            let index = irt.live_entries().filter(|e| e.key_count == 1 && !e.is_dropping(Some(&tips))).find_map(|e| {
+                let (segs, flags) = btw::index_segments(self.file, self.page_size, rel, e.id, 1)?;
+                let plain = flags & (btw::IRT_EXPRESSION | btw::IRT_CONDITION) == 0;
+                (plain && segs.first()?.0 as usize == fid).then(|| (e.id, segs[0].1, flags))
+            });
+            let Some((id, itype, flags)) = index else { continue };
+            let desc = flags & btw::IRT_DESCENDING != 0;
+            let mut keys = Vec::new();
+            for e in list {
+                let v = self.eval(e)?;
+                match num_parts(&v) {
+                    // (one the column cannot hold equals no row, nor does NULL)
+                    Some((raw, sc)) => keys.extend(exe_rescale(raw, sc, d.scale).filter(|r| exe_rescale(*r, d.scale, sc) == Some(raw))),
+                    None if matches!(v, Value::Null) => {}
+                    None => return Ok(None),
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            let (mut hits, mut mine) = (Vec::new(), Vec::new());
+            for r in keys {
+                let value = mk_num(r, d.scale);
+                let seg = btw::KeySeg { itype, value: &value, scale: d.scale, charset: 0 };
+                let Some((key, _)) = btw::build_index_key(&[seg], desc, flags & btw::IRT_UNIQUE != 0) else { return Ok(None) };
+                let Some(found) = fire_crab_ods::btr::lookup_key(self.file, self.page_size, rel, id, &key, desc) else { return Ok(None) };
+                hits.extend(found.into_iter().map(|(_, n)| n));
+                if written {
+                    let Some(own) = self.written_with(rel, fid, d.scale, r) else { return Ok(None) };
+                    mine.extend(own);
+                }
+            }
+            hits.sort_unstable();
+            hits.dedup();
+            self.keyed_contexts.insert(context);
+            let w = self.wanted(context, name);
+            let found = self.fetch_by_recno(rel, formats, hits, w.as_deref().map(|v| v.as_slice()))?;
+            return Ok(Some(if written { self.through_written(rel, found, mine) } else { found }));
+        }
         if !ranges || written {
             return Ok(None);
         }
@@ -13056,11 +13482,7 @@ impl<'a> Exec<'a> {
                     }
                     _ => {}
                 },
-                Bool::Between(
-                    Expr::Field(cx, f),
-                    lo @ (Expr::Literal(_) | Expr::Parameter(..)),
-                    hi @ (Expr::Literal(_) | Expr::Parameter(..)),
-                ) if *cx == context => {
+                Bool::Between(Expr::Field(cx, f), lo, hi) if *cx == context && key_value(lo) && key_value(hi) => {
                     tests.push((f, lo, blr::GEQ));
                     tests.push((f, hi, blr::LEQ));
                 }
@@ -13335,14 +13757,18 @@ impl<'a> Exec<'a> {
     /// The tables as they are, and as the MERGE began with them, change places.
     fn change_seen(&mut self) {
         let Some(mut seen) = self.begun.last_mut().and_then(|b| b.take()) else { return };
-        std::mem::swap(&mut self.overlay, &mut seen.overlay);
-        std::mem::swap(&mut self.stored, &mut seen.stored);
-        std::mem::swap(&mut self.written_keys, &mut seen.written_keys);
-        self.change_kept(&mut seen.kept);
+        self.change_with(&mut seen);
         if let Some(b) = self.begun.last_mut() {
             *b = Some(seen);
         }
         self.as_begun = !self.as_begun;
+    }
+
+    fn change_with(&mut self, seen: &mut Seen) {
+        std::mem::swap(&mut self.overlay, &mut seen.overlay);
+        std::mem::swap(&mut self.stored, &mut seen.stored);
+        std::mem::swap(&mut self.written_keys, &mut seen.written_keys);
+        self.change_kept(&mut seen.kept);
     }
 
     fn change_kept(&mut self, kept: &mut KeptReads) {
@@ -13552,7 +13978,7 @@ impl<'a> Exec<'a> {
     /// routine called, no trigger fired.
     fn written_by(&mut self, body: &Stmt) -> Option<Vec<String>> {
         let text = format!("{:?}", body);
-        if ["CallSub(", "Function("].iter().any(|w| text.contains(w)) && !self.calls_only_readers(&text) {
+        if ["CallSub(", "Function(", "Procedure {"].iter().any(|w| text.contains(w)) && !self.calls_only_readers(&text) {
             return None;
         }
         let mut out: Vec<String> = Vec::new();
@@ -13581,28 +14007,25 @@ impl<'a> Exec<'a> {
         let (file, ps) = (self.file, self.page_size);
         !text.contains("CallSub(")
             && !text.contains("SubFunction(")
-            && calls_in(text).iter().all(|(package, name)| {
-                let p = package.as_deref().unwrap_or("");
-                let qname = if p.is_empty() { name.clone() } else { format!("{}.{}", p, name) };
-                fire_crab_ods::memo::memo(file, "exe::called", &qname, || called_function(file, ps, &qname)).is_ok()
+            && calls_in(text).iter().all(|c| match c {
+                Callee::Nested(_) => false,
+                Callee::Function(n) => called_routine(file, ps, false, n).is_ok(),
+                Callee::Procedure(n) => called_routine(file, ps, true, n).is_ok(),
             })
     }
 
-    fn function_reads(&mut self, call: &(Option<String>, String), written: Option<&[String]>, seen: &mut Vec<String>) -> Result<bool, String> {
-        let (package, name) = call;
-        let (text, reads) = match package {
-            None => match self.subs.iter().find(|s| s.function && s.name == *name) {
+    fn function_reads(&mut self, call: &Callee, written: Option<&[String]>, seen: &mut Vec<Callee>) -> Result<bool, String> {
+        let (text, reads) = match call {
+            Callee::Nested(name) => match self.subs.iter().find(|s| s.function && s.name == *name) {
                 Some(s) => (format!("{:?}", s.request.body), views::relations_read(&s.request.body)),
                 None => return Ok(true),
             },
-            Some(p) => {
-                let qname = if p.is_empty() { name.clone() } else { format!("{}.{}", p, name) };
-                if seen.contains(&qname) {
+            Callee::Function(name) | Callee::Procedure(name) => {
+                if seen.contains(call) {
                     return Ok(false);
                 }
-                let (file, ps) = (self.file, self.page_size);
-                let called = fire_crab_ods::memo::memo(file, "exe::called", &qname, || called_function(file, ps, &qname))?;
-                seen.push(qname);
+                let called = called_routine(self.file, self.page_size, matches!(call, Callee::Procedure(_)), name)?;
+                seen.push(call.clone());
                 (called.text.clone(), called.reads.clone())
             }
         };
@@ -13615,10 +14038,6 @@ impl<'a> Exec<'a> {
             if self.names_view(&n) || self.table(&n).is_none() || written.contains(&n) {
                 return Ok(true);
             }
-        }
-        // (a stream of any other kind, a procedure's rows)
-        if text.contains("Procedure {") {
-            return Ok(true);
         }
         for c in &calls {
             if self.function_reads(c, Some(written), seen)? {
@@ -13727,6 +14146,9 @@ impl<'a> Exec<'a> {
                 reading.others.extend(b.into_iter().map(|f| (n, f)));
             }
         }
+        if called {
+            reading.once = self.asked_once(rse, *context)?;
+        }
         for (key, (then, v)) in &self.fixed_values {
             let vars = self.fixed.get(key).cloned().flatten();
             if vars.is_some_and(|vars| vars.iter().zip(then).all(|(n, v)| self.variables.get(*n as usize) == Some(v))) {
@@ -13734,6 +14156,75 @@ impl<'a> Exec<'a> {
             }
         }
         Ok(Some(reading))
+    }
+
+    /// The subqueries of a loop's condition that call: one that reads nothing
+    /// of the row is asked once, a scalar one that does at each row (measured).
+    /// An EXISTS or an IN tied to the row by an equality may be hashed - asked
+    /// once - or not: that is not worked out here.
+    fn asked_once(&mut self, rse: &Rse, context: u8) -> Result<Option<Box<Once>>, String> {
+        let mut w = FieldWalker { nodes: Some(Vec::new()), ..Default::default() };
+        rse.boolean.iter().for_each(|b| w.boolean(b));
+        let mut cs = Vec::new();
+        conjuncts_of(rse.boolean.as_ref(), &mut cs);
+        let joined = |at: usize| cs.iter().any(|c| matches!(c, Bool::Quantified { rse, .. } if &**rse as *const Rse as usize == at));
+        let (mut nodes, mut again) = (std::collections::HashMap::new(), Vec::new());
+        for n in w.nodes.into_iter().flatten().filter(|n| !n.calls.is_empty() || n.deeper) {
+            let once = match &n.row {
+                Some((row, compared)) => {
+                    if *compared {
+                        again.push(n.at);
+                    }
+                    row.len() == 1 && row.contains(&context) && joined(n.at)
+                }
+                None => !n.reads.contains(&context),
+            };
+            if once {
+                nodes.insert(n.at, None);
+            } else if n.row.is_some() || n.deeper || !n.scalar && (n.equal.contains(&context) || !n.calls.iter().all(|c| c.contains(&context))) {
+                return Err("a loop that writes, a subquery of its condition calling a routine that reads tables - unconverted".into());
+            }
+        }
+        Ok((!nodes.is_empty()).then(|| {
+            Box::new(Once { nodes, again, start: Box::new(Seen { overlay: self.overlay.clone(), stored: self.stored.clone(), ..Default::default() }) })
+        }))
+    }
+
+    /// What `f` answers where the subquery `key` is one of [Once]; `kept`:
+    /// that is the same for every row.
+    fn once_for_loop(&mut self, key: usize, kept: bool, f: impl FnOnce(&mut Self) -> Result<Value, String>) -> Result<Option<Value>, String> {
+        let Some(mut once) = self.once.take_if(|o| o.nodes.contains_key(&key)) else { return Ok(None) };
+        if let Some(Some(v)) = once.nodes.get(&key).cloned() {
+            self.once = Some(once);
+            return Ok(Some(v));
+        }
+        self.change_with(&mut once.start);
+        let was = std::mem::replace(&mut self.as_begun, false);
+        let v = f(self);
+        self.as_begun = was;
+        self.change_with(&mut once.start);
+        if let (Ok(v), true) = (&v, kept) {
+            once.nodes.insert(key, Some(v.clone()));
+        }
+        self.once = Some(once);
+        v.map(Some)
+    }
+
+    /// Do these assignments call a routine that reads what the body writes?
+    fn sets_call_a_reader(&mut self, sets: &[(Expr, String)], body: &Stmt) -> Result<bool, String> {
+        let text = format!("{:?}", sets);
+        let calls = calls_in(&text);
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        let written = self.written_by(body);
+        let mut seen = Vec::new();
+        for call in &calls {
+            if self.function_reads(call, written.as_deref(), &mut seen)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// How the engine comes by the rows of a query whose variables change
@@ -13931,11 +14422,14 @@ impl<'a> Exec<'a> {
         if now.is_some() {
             self.forget_reads();
         }
+        let once = self.readings.get_mut(open).and_then(|r| r.as_mut()).and_then(|r| r.once.take());
+        let around = std::mem::replace(&mut self.once, once);
         let kept = std::mem::replace(&mut self.fixed_values, own);
         let was = std::mem::replace(&mut self.of_loop, true);
         let held = self.with_binding(binding, |ex| ex.bool_eval(b));
         self.of_loop = was;
         let own = std::mem::replace(&mut self.fixed_values, kept);
+        let once = std::mem::replace(&mut self.once, around);
         let image = now.map(|(overlay, keys)| {
             self.forget_reads();
             self.written_keys = keys;
@@ -13943,6 +14437,7 @@ impl<'a> Exec<'a> {
         });
         if let Some(Some(r)) = self.readings.get_mut(open) {
             r.values = own;
+            r.once = once;
             r.image = image;
         }
         Ok(held? == Some(true))
@@ -14783,6 +15278,9 @@ impl<'a> Exec<'a> {
     /// row of T.
     fn via(&mut self, rse: &Rse, value: &Expr, els: &Expr) -> Result<Value, String> {
         let key = rse as *const Rse as usize;
+        if let Some(v) = self.once_for_loop(key, true, |ex| ex.via(rse, value, els))? {
+            return Ok(v);
+        }
         let vars = match self.fixed.get(&key) {
             Some(v) => v.clone(),
             None => {
@@ -17925,6 +18423,23 @@ impl<'a> Exec<'a> {
                     _ => return Err("STARTING over non-text values".into()),
                 }
             }
+            Bool::Any(r) | Bool::UniqueRse(r) | Bool::Quantified { rse: r, .. }
+                if self.once.as_ref().is_some_and(|o| o.nodes.contains_key(&(&**r as *const Rse as usize))) =>
+            {
+                let held = self.once_for_loop(&**r as *const Rse as usize, !matches!(b, Bool::Quantified { .. }), |ex| {
+                    Ok(ex.bool_eval(b)?.map_or(Value::Null, Value::Bool))
+                })?;
+                match held {
+                    Some(Value::Bool(true)) if self.once.as_ref().is_some_and(|o| o.again.contains(&(&**r as *const Rse as usize))) => {
+                        let once = self.once.take();
+                        let now = self.bool_eval(b);
+                        self.once = once;
+                        now?
+                    }
+                    Some(Value::Bool(v)) => Some(v),
+                    _ => None,
+                }
+            }
             Bool::Any(rse) => match self.any_by_probe(rse)? {
                 Some(found) => Some(found),
                 None => Some(!self.open_rse(rse)?.is_empty()),
@@ -18176,7 +18691,7 @@ fn padding_of(stream: &Stream) -> Vec<StreamFrame> {
         Stream::Relation { name, context } => vec![empty_frame(*context, Some(name))],
         Stream::Derived(rse) => padding_of(&rse.stream),
         Stream::Aggregate(a) => vec![empty_frame(a.context, None)],
-        Stream::Union { context, .. } | Stream::Series { context, .. } | Stream::Recurse { context, .. } => {
+        Stream::Union { context, .. } | Stream::Series { context, .. } | Stream::Procedure { context, .. } | Stream::Recurse { context, .. } => {
             vec![empty_frame(*context, None)]
         }
         Stream::Window { source, windows } => {
@@ -18362,6 +18877,20 @@ fn returns_subquery(s: &Stmt) -> bool {
         Stmt::Begin(list) => list.iter().any(returns_subquery),
         _ => false,
     }
+}
+
+/// Of a loop's body, how many of the assignments it begins with - the values
+/// of the row - are to read the tables as the loop found them: none where no
+/// subquery is among them, or the body writes nothing.
+fn values_read_before(body: &Stmt) -> usize {
+    let Stmt::Begin(list) = body else { return 0 };
+    let own = list.iter().take_while(|s| matches!(s, Stmt::Assign(..))).count();
+    let writes = |s: &Stmt| {
+        let text = format!("{:?}", s);
+        ["Store {", "Modify {", "Erase {"].iter().any(|w| text.contains(w))
+    };
+    let asks = list[..own].iter().any(|s| matches!(s, Stmt::Assign(e, _) if holds_subquery(e)));
+    if asks && list[own..].iter().any(writes) { own } else { 0 }
 }
 
 fn holds_subquery(e: &Expr) -> bool {
@@ -18947,6 +19476,7 @@ pub fn shape(req: &Request) -> Shape {
                 }
                 Stream::Derived(r) => self.rse(r),
                 Stream::Series { args, .. } => args.iter().for_each(|x| self.expr(x)),
+                Stream::Procedure { args, .. } => args.iter().for_each(|x| self.expr(x)),
                 Stream::Union { branches, .. } => for (r, m) in branches {
                     self.rse(r);
                     m.iter().for_each(|(_, x)| self.expr(x))
@@ -19720,16 +20250,14 @@ fn catalog_read(
         keys.iter().map(|(c, v)| fid(c).map(|f| (f, *v))).collect::<Option<_>>()?;
     let want_f: Vec<usize> = want.iter().map(|w| fid(w)).collect::<Option<_>>()?;
     let mut out = Vec::new();
+    let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
         else {
             continue;
         };
         for r in dp.records() {
-            if !r.is_primary_record() {
-                continue;
-            }
-            let Some(image) = fire_crab_ods::data::assembled_image(file, page_size, &r) else { continue };
+            let Some(image) = fire_crab_ods::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
             let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let hit = key_f.iter().all(|(f, v)| {
                 matches!(values.get(*f), Some(Value::Text(t)) if t.trim_end() == *v)
@@ -19812,16 +20340,14 @@ pub fn procedure_blr(file: &fire_crab_ods::Image, page_size: usize, name: &str) 
     let blr_f = fid("RDB$PROCEDURE_BLR").ok_or("no RDB$PROCEDURE_BLR column")?;
     let pkg_f = fid("RDB$PACKAGE_NAME");
     let schema_f = fid("RDB$SCHEMA_NAME");
+    let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
         else {
             continue;
         };
         for r in dp.records() {
-            if !r.is_primary_record() {
-                continue;
-            }
-            let Some(image) = fire_crab_ods::data::assembled_image(file, page_size, &r) else { continue };
+            let Some(image) = fire_crab_ods::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
             let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(t)) = values.get(name_f) else {
                 continue;
@@ -19895,16 +20421,14 @@ fn function_row(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Re
     let blr_f = fid("RDB$FUNCTION_BLR").ok_or("no RDB$FUNCTION_BLR column")?;
     let pkg_f = fid("RDB$PACKAGE_NAME");
     let once_f = fid("RDB$DETERMINISTIC_FLAG");
+    let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
         else {
             continue;
         };
         for r in dp.records() {
-            if !r.is_primary_record() {
-                continue;
-            }
-            let Some(image) = fire_crab_ods::data::assembled_image(file, page_size, &r) else { continue };
+            let Some(image) = fire_crab_ods::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
             let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(t)) = values.get(name_f) else {
                 continue;
@@ -19942,15 +20466,23 @@ fn function_row(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Re
 /// variable). Called again with the same arguments, while they stay as they
 /// are, it answers the same.
 pub fn steady_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Option<std::rc::Rc<Vec<u16>>> {
-    fn walk(file: &fire_crab_ods::Image, ps: usize, name: &str, seen: &mut Vec<String>, reads: &mut Vec<u16>) -> Option<()> {
-        if seen.iter().any(|s| s == name) {
+    steady_routine(file, page_size, &Callee::Function(name.to_string()))
+}
+
+fn steady_routine(file: &fire_crab_ods::Image, page_size: usize, callee: &Callee) -> Option<std::rc::Rc<Vec<u16>>> {
+    fn walk(file: &fire_crab_ods::Image, ps: usize, callee: &Callee, seen: &mut Vec<Callee>, reads: &mut Vec<u16>) -> Option<()> {
+        if seen.contains(callee) {
             return Some(());
         }
-        seen.push(name.to_string());
-        let called = fire_crab_ods::memo::memo(file, "exe::called", name, || called_function(file, ps, name)).ok()?;
+        seen.push(callee.clone());
+        let (procedure, name) = match callee {
+            Callee::Nested(_) => return None,
+            Callee::Function(n) => (false, n),
+            Callee::Procedure(n) => (true, n),
+        };
+        let called = called_routine(file, ps, procedure, name).ok()?;
         let up = called.text.to_ascii_uppercase();
-        const ANEW: [&str; 11] =
-            ["CALLSUB(", "SUBFUNCTION(", "SYSFN(\"RAND", "UUID", "CONTEXT\"", "\"NOW", "PROCEDURE {", "GENID", "RDB$", "MON$", "SEC$"];
+        const ANEW: [&str; 10] = ["CALLSUB(", "SUBFUNCTION(", "SYSFN(\"RAND", "UUID", "CONTEXT\"", "\"NOW", "GENID", "RDB$", "MON$", "SEC$"];
         if called.routine.request.writes || !called.routine.request.subs.is_empty() || ANEW.iter().any(|w| up.contains(w)) {
             return None;
         }
@@ -19960,51 +20492,179 @@ pub fn steady_function(file: &fire_crab_ods::Image, page_size: usize, name: &str
                 reads.push(rel);
             }
         }
-        for (package, n) in calls_in(&called.text) {
-            let p = package?;
-            walk(file, ps, &if p.is_empty() { n } else { format!("{p}.{n}") }, seen, reads)?;
-        }
-        Some(())
+        calls_in(&called.text).iter().try_for_each(|c| walk(file, ps, c, seen, reads))
     }
-    fire_crab_ods::memo::memo(file, "exe::steady", name, || {
+    let (kind, name) = match callee {
+        Callee::Procedure(n) => ("exe::steady_rows", n),
+        Callee::Function(n) | Callee::Nested(n) => ("exe::steady", n),
+    };
+    fire_crab_ods::memo::memo(file, kind, name, || {
         let mut reads = Vec::new();
-        walk(file, page_size, name, &mut Vec::new(), &mut reads).map(|_| std::rc::Rc::new(reads))
+        walk(file, page_size, callee, &mut Vec::new(), &mut reads).map(|_| std::rc::Rc::new(reads))
     })
 }
 
 /// How many values of functions are kept at a time.
 pub const KEPT_VALUES: usize = 20_000;
 
-/// A stored function as [Exec::call_stored] runs it.
-fn called_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<std::rc::Rc<Called>, String> {
-    let (blr, deterministic) = function_row(file, page_size, name)?;
-    let mut request = parse(&blr)?;
+thread_local! {
+    /// the procedures being read by [called_routine]
+    static MET: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The outputs of a procedure whose rows a request reads - one this executor
+/// can run, or one that reads its own.
+fn procedure_outputs(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<Vec<String>, String> {
+    if MET.with(|m| m.borrow().iter().any(|n| n == name)) {
+        let params = procedure_params(file, page_size, name)?;
+        return Ok(params.into_iter().filter(|p| p.output).map(|p| p.name).collect());
+    }
+    called_routine(file, page_size, true, name).map(|c| c.columns.clone())
+}
+
+/// A stored function as [Exec::call_stored] runs it, or a procedure as
+/// [Exec::rows_of_procedure] does; read once.
+fn called_routine(file: &fire_crab_ods::Image, page_size: usize, procedure: bool, name: &str) -> Result<std::rc::Rc<Called>, String> {
+    match procedure {
+        true => fire_crab_ods::memo::memo(file, "exe::rows_called", name, || {
+            MET.with(|m| m.borrow_mut().push(name.to_string()));
+            let called = called_procedure(file, page_size, name);
+            MET.with(|m| m.borrow_mut().pop());
+            called
+        }),
+        false => fire_crab_ods::memo::memo(file, "exe::called", name, || called_function(file, page_size, name)),
+    }
+}
+
+/// See [Called]. An error: one this executor leaves to the source interpreter.
+fn called_procedure(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<std::rc::Rc<Called>, String> {
+    let request = parse(&procedure_blr(file, page_size, name)?)?;
+    let params = procedure_params(file, page_size, name)?;
+    if request.writes || !request.calls.is_empty() || !request.subs.is_empty() || params.iter().any(|p| p.held) {
+        return Err(format!("{name}: a procedure read that is the source interpreter's - unconverted"));
+    }
+    let (package, member) = name.rsplit_once('.').map_or((None, name), |(p, m)| (Some(p), m));
+    let of_name = catalog_rows(file, page_size, "RDB$PROCEDURES", &[("RDB$PROCEDURE_NAME", member)], &["RDB$PACKAGE_NAME", "RDB$PROCEDURE_TYPE"]);
+    let same = |v: &Value| match v {
+        Value::Text(t) => Some(t.trim_end()) == package,
+        _ => package.is_none(),
+    };
+    // (prc_executable: it holds no SUSPEND, and the engine says so)
+    if of_name.iter().any(|r| same(&r[0]) && matches!(r[1], Value::Int(2))) {
+        return Err(format!("{name}: a procedure that is not selectable - unconverted"));
+    }
+    let request = settled(file, page_size, request)?;
+    let texts = views::relations_read(&request.body);
+    // (rows of an attachment's own, or worked out by the server)
+    let kind = |t: &String| catalog_rows(file, page_size, "RDB$RELATIONS", &[("RDB$RELATION_NAME", t)], &["RDB$RELATION_TYPE"]);
+    if texts.iter().any(|t| kind(t).iter().any(|r| matches!(r[0], Value::Int(k) if k > 1))) {
+        return Err("a procedure read over a temporary or a virtual table - unconverted".into());
+    }
+    if texts.iter().any(|t| odd_text(file, page_size, t)) {
+        return Err("a procedure read over text of another set or collation - unconverted".into());
+    }
+    let out = request.messages.iter().find(|(n, _)| *n == 1).map(|(_, s)| &s[..]).unwrap_or(&[]);
+    let columns: Vec<String> = params.iter().filter(|p| p.output).map(|p| p.name.clone()).collect();
+    if columns.is_empty() || out.len() != columns.len() * 2 + 1 {
+        return Err(format!("{name}: a procedure read without outputs - unconverted"));
+    }
+    let of_blob = |s: &MsgSlot| msgslot_desc(s).dtype == fire_crab_ods::format::dtype::BLOB;
+    if request.messages.iter().any(|(_, s)| s.iter().any(of_blob)) {
+        return Err(format!("{name}: a procedure read with a BLOB - unconverted"));
+    }
+    let descs = std::sync::Arc::new(out.chunks_exact(2).map(|s| msgslot_desc(&s[0])).collect());
+    let mut defaults = Vec::new();
+    for p in params.iter().filter(|p| !p.output) {
+        defaults.push(p.default.as_ref().map(|blr| parse_default_expr(blr)).transpose()?);
+    }
+    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: false, request, defaults };
+    let text = format!("{:?}", routine.request.body);
+    Ok(std::rc::Rc::new(Called { routine, deterministic: false, text, reads: texts, columns, descs }))
+}
+
+/// A parameter of a stored procedure, in the order of its declaration, the
+/// inputs first.
+struct ProcParameter {
+    name: String,
+    output: bool,
+    default: Option<Vec<u8>>,
+    /// NOT NULL, of a domain with a CHECK, or of a collation of its own
+    held: bool,
+}
+
+fn procedure_params(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<Vec<ProcParameter>, String> {
+    let (package, member) = match name.rsplit_once('.') {
+        Some((p, n)) => (p.rsplit('.').next().filter(|p| *p != "PUBLIC"), n),
+        None => (None, name),
+    };
+    let text = |v: &Value| match v {
+        Value::Text(t) => t.trim_end().to_string(),
+        _ => String::new(),
+    };
+    let set = |v: &Value| !matches!(v, Value::Null | Value::Int(0));
+    let asked = ["RDB$PACKAGE_NAME", "RDB$PARAMETER_NAME", "RDB$PARAMETER_TYPE", "RDB$PARAMETER_NUMBER", "RDB$DEFAULT_VALUE", "RDB$NULL_FLAG", "RDB$COLLATION_ID", "RDB$FIELD_SOURCE"];
+    let mut out: Vec<(bool, i64, ProcParameter)> = Vec::new();
+    for v in catalog_rows(file, page_size, "RDB$PROCEDURE_PARAMETERS", &[("RDB$PROCEDURE_NAME", member)], &asked) {
+        if text(&v[0]) != package.unwrap_or_default() {
+            continue;
+        }
+        let at = if let Value::Int(n) = v[3] { n } else { 0 };
+        let default = match &v[4] {
+            Value::Blob(rel, rec) => read_blob_content(file, page_size, *rel, *rec),
+            _ => None,
+        };
+        let mut held = set(&v[5]) || set(&v[6]);
+        let domain = text(&v[7]);
+        if !domain.starts_with("RDB$") {
+            let rules = ["RDB$NULL_FLAG", "RDB$VALIDATION_BLR", "RDB$DEFAULT_VALUE", "RDB$COLLATION_ID"];
+            held |= catalog_rows(file, page_size, "RDB$FIELDS", &[("RDB$FIELD_NAME", &domain)], &rules).iter().flatten().any(set);
+        }
+        let output = matches!(v[2], Value::Int(1));
+        out.push((output, at, ProcParameter { name: text(&v[1]), output, default, held }));
+    }
+    out.sort_by_key(|p| (p.0, p.1));
+    Ok(out.into_iter().map(|p| p.2).collect())
+}
+
+/// Has the relation a text column of another set, or a collation compared by
+/// more than its bytes?
+fn odd_text(file: &fire_crab_ods::Image, page_size: usize, table: &str) -> bool {
+    use fire_crab_ods::format::dtype::{TEXT, VARYING};
+    resolve_relation(file, page_size, table).is_none_or(|rel| {
+        relation_or_system_formats(file, page_size, rel, table)
+            .iter()
+            .any(|(_, descs)| descs.iter().any(|d| matches!(d.dtype, TEXT | VARYING) && !matches!(d.sub_type, 0 | 2..=4)))
+    })
+}
+
+/// A stored body's request with its views replaced by what they are, and the
+/// columns of the procedures it reads found.
+fn settled(file: &fire_crab_ods::Image, page_size: usize, mut request: Request) -> Result<Request, String> {
     let views = views::view_names(file, page_size);
     if !views.is_empty() && views::reads_one_of(&mut request, &views) {
         let behind = views::expand_views(file, page_size, &mut request)?;
-        let odd = |t: &String| {
-            resolve_relation(file, page_size, t).is_none_or(|rel| {
-                relation_or_system_formats(file, page_size, rel, t).iter().any(|(_, descs)| {
-                    // (a set or a collation compared by more than its bytes)
-                    descs.iter().any(|d| matches!(d.dtype, fire_crab_ods::format::dtype::TEXT | fire_crab_ods::format::dtype::VARYING) && !matches!(d.sub_type, 0 | 2..=4))
-                })
-            })
-        };
-        if behind.foreign_text || behind.tables.iter().any(odd) {
+        if behind.foreign_text || behind.tables.iter().any(|t| odd_text(file, page_size, t)) {
             return Err("a function over a view with text of another set or collation - unconverted".into());
         }
     }
+    views::place_procedures(file, page_size, &mut request)?;
     if request.uses_generators {
         // (the caller may keep no generators)
         return Err("nested function uses a generator".into());
     }
+    Ok(request)
+}
+
+fn called_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<std::rc::Rc<Called>, String> {
+    let (blr, deterministic) = function_row(file, page_size, name)?;
+    let request = settled(file, page_size, parse(&blr)?)?;
     let mut defaults = Vec::new();
     for d in function_arg_defaults(file, page_size, name)? {
         defaults.push(d.map(|blr| parse_default_expr(&blr)).transpose()?);
     }
     let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: true, request, defaults };
     let (text, reads) = (format!("{:?}", routine.request.body), views::relations_read(&routine.request.body));
-    Ok(std::rc::Rc::new(Called { routine, deterministic, text, reads }))
+    Ok(std::rc::Rc::new(Called { routine, deterministic, text, reads, columns: Vec::new(), descs: Default::default() }))
 }
 
 /// Whether an argument's value is the same throughout a request.
@@ -20052,18 +20712,14 @@ pub fn function_arg_defaults(
     let pkg_f = fid("RDB$PACKAGE_NAME");
     // collect (position, default-blr) for every INPUT row of this function
     let mut rows: Vec<(i64, Option<Vec<u8>>)> = Vec::new();
+    let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
         else {
             continue;
         };
         for r in dp.records() {
-            if !r.is_primary_record() {
-                continue;
-            }
-            let Some(image) = fire_crab_ods::data::assembled_image(file, page_size, &r) else {
-                continue;
-            };
+            let Some(image) = fire_crab_ods::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
             let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(t)) = values.get(name_f) else { continue };
             if t.trim_end() != mname {
@@ -20100,7 +20756,7 @@ pub fn function_arg_defaults(
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), ahead: false, upsert: false, merging: false };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false };
     if !p.version5()? {
         return Err("default value not blr_version5".into());
     }

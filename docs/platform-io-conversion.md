@@ -1,8 +1,8 @@
 # Converting platform I/O: `src/jrd/os/posix/unix.cpp` → `fire-crab-pio`
 
 The paper's companion chapters are
-[on-disk-structure.md](../../../on-disk-structure.md) and
-[careful-writes-and-crash-safety.md](../../../careful-writes-and-crash-safety.md);
+[on-disk-structure.md](https://github.com/mariuz/conceptual-architecture-for-firebird-paper/blob/master/on-disk-structure.md) and
+[careful-writes-and-crash-safety.md](https://github.com/mariuz/conceptual-architecture-for-firebird-paper/blob/master/careful-writes-and-crash-safety.md);
 this file is the conversion record for the layer underneath both.
 
 ## The floor
@@ -168,13 +168,10 @@ returning zero, because a caller that asked to zero page 3 has a bug.
 
 ## Frontier
 
-* **`PIO_open`'s own locking**, if fire-crab ever writes to a database the
-  server might also hold. Today the write paths (`fcblb write`, the wire
-  server's DML) work on scratch files the engine is not attached to, which is
-  a discipline rather than a mechanism.
-* **Shadowing** (`hdr_active_shadow`, the shadow file chain) and **nbackup
-  state** (`hdr_nbak_*`, the difference file): both change what "the file" is
-  for a page read.
+* **`PIO_open`'s own locking**: nothing stops a second server process from
+  opening a file this one writes.
+* **Shadowing** (`hdr_active_shadow`, the shadow file chain). The nbackup
+  states and the difference file are converted (`ods::delta`).
 * **Raw devices** (`PIO_on_raw_device`, `BLKGETSIZE64`) — the page count of a
   block device comes from an ioctl, not from `stat`.
 * **O_DIRECT** for real, which means an aligned buffer allocator.

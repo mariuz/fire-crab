@@ -1,5 +1,9 @@
 # The expression surface: engine sources, converted semantics, refusal policy
 
+*This describes the evaluator in `wire`, which came first (July and August 2026). Statements are compiled to BLR and
+run by `exe` now, and this evaluator answers what that route does not take. The rules measured on the engine hold for
+both.*
+
 The SQL expression evaluator inside `fire-crab-wire::server` is a
 conversion of several engine subsystems that meet in one place — the
 DSQL parser's expression grammar, the expression node tree, the system
@@ -259,48 +263,7 @@ mechanisms:
    fire-crab surfaces them at first FETCH - one leading blank line in
    isql's output.
 
-Known refusals that the engine supports (named next slices, each a
-refusal today rather than a silent gap): `LIST` (its result is a
-blob, which an expression cannot serve yet), `?` parameters INSIDE an
-expression (a bare `?` binds on EITHER side of a comparison, but not
-inside an operand), QUALIFIED names in join-predicate expressions,
-temporal aggregates in HAVING, temporal parameters against expression
-sides, `TIME + n`, and `CURRENT_TIME`/`CURRENT_TIMESTAMP` (TIME ZONE
-results). (`DECODE` was on this list until the increment that converted
-it - a refusal list is only true on the day it is written.)
-
-Refusals around VIEWS in a join, each because the rewrite is a
-different one rather than a harder one:
-
-- **A view with RENAMED columns** — every reference in the outer query
-  would have to be rewritten, not the table's name.
-- **A view over a JOIN**, or over another view — there is no single base
-  table for its name to become.
-- **A RIGHT or FULL join with any view in it** — those make an EARLIER
-  side nullable, so where the view's own predicate belongs stops being a
-  local question about that side.
-
-Each of these REFUSES rather than falling through, because a view is a
-relation with a relation id and no records: an unexpanded one scans its
-empty storage and answers zero rows, which reads as a legitimate result.
-
-Refusals in the approximate and temporal families, each for a stated
-reason rather than an omission:
-
-- **TIME against DATE or TIMESTAMP**, in a comparison and in a CAST
-  alike. The engine promotes a TIME to a TIMESTAMP using the CURRENT
-  DATE (probed); this server does not, and comparing the two by rendered
-  text would answer every row confidently and wrongly.
-- **An unknown CAST target** refuses rather than falling back to another
-  conversion.
-- **An approximate branch mixed with another family** in one
-  `CASE`/`COALESCE` describe - the wire form could not carry both.
-- **A TIMESTAMP-shaped `?` value for a TIME slot.** Drivers encode from
-  the value's language type, not the published descriptor, so a JS Date
-  arrives as `blr_timestamp` for every temporal slot. For a DATE that is
-  the engine's own midnight conversion; for a TIME it is the
-  current-date promotion above, so the bind refuses. A real TIME value
-  binds normally.
+What is refused today is in [TODO.md](../TODO.md) and the backlog of [roadmap.md](roadmap.md).
 
 ## The evaluator's shape
 

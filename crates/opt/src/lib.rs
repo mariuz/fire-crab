@@ -456,16 +456,14 @@ fn indexes_of_read(
     let inactive_f = fid("RDB$INDEX_INACTIVE");
     let unique_f = fid("RDB$UNIQUE_FLAG");
     let mut out = Vec::new();
+    let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
         else {
             continue;
         };
         for r in dp.records() {
-            if !r.is_primary_record() {
-                continue;
-            }
-            let Some(image) = assembled_image(file, page_size, &r) else { continue };
+            let Some(image) = fire_crab_ods::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
             let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let (Some(Value::Text(iname)), Some(Value::Text(rname))) =
                 (values.get(name_f), values.get(rel_f))
@@ -542,16 +540,14 @@ fn index_columns(
     let field_f = fid("RDB$FIELD_NAME").ok_or("no field column")?;
     let pos_f = fid("RDB$FIELD_POSITION");
     let mut out: Vec<(i64, String)> = Vec::new();
+    let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
         else {
             continue;
         };
         for r in dp.records() {
-            if !r.is_primary_record() {
-                continue;
-            }
-            let Some(image) = assembled_image(file, page_size, &r) else { continue };
+            let Some(image) = fire_crab_ods::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
             let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let (Some(Value::Text(iname)), Some(Value::Text(fname))) =
                 (values.get(name_f), values.get(field_f))
@@ -4588,15 +4584,13 @@ fn segment_selectivity(
     let name_f = fid("RDB$INDEX_NAME")?;
     let pos_f = fid("RDB$FIELD_POSITION")?;
     let stat_f = fid("RDB$STATISTICS")?;
+    let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode) else {
             continue;
         };
         for r in dp.records() {
-            if !r.is_primary_record() {
-                continue;
-            }
-            let Some(image) = assembled_image(file, page_size, &r) else { continue };
+            let Some(image) = fire_crab_ods::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
             let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(n)) = values.get(name_f) else { continue };
             if n.trim_end() != index {
@@ -4636,16 +4630,14 @@ fn whole_index_selectivity(
     let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
     let name_f = fid("RDB$INDEX_NAME").ok_or("no name column")?;
     let stat_f = fid("RDB$STATISTICS").ok_or("no statistics column")?;
+    let tips = fire_crab_ods::tra::TipChain::read(file, page_size);
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
         else {
             continue;
         };
         for r in dp.records() {
-            if !r.is_primary_record() {
-                continue;
-            }
-            let Some(image) = assembled_image(file, page_size, &r) else { continue };
+            let Some(image) = fire_crab_ods::data::catalog_image(file, page_size, &r, tips.as_ref()) else { continue };
             let values = fire_crab_ods::names::guard_row(decode_record(&image, descs), descs);
             let Some(Value::Text(n)) = values.get(name_f) else { continue };
             if n.trim_end() != index {

@@ -1136,14 +1136,17 @@ pub fn write_backup_verbose(
                         .end();
                 }
             }
-            for (rel, ctx, cname) in &v.contexts {
-                Rec::new(&mut out, rec::VIEW)
+            for (rel, ctx, cname, kind, package) in &v.contexts {
+                let mut r = Rec::new(&mut out, rec::VIEW)
                     .text(20, "PUBLIC")
                     .text(8, rel)
                     .int(9, *ctx as i32)
                     .text(10, cname)
-                    .int(11, 0)
-                    .end();
+                    .int(11, *kind as i32);
+                if let Some(p) = package {
+                    r = r.text(12, p);
+                }
+                r.end();
             }
             out.push(rec::RELATION_END);
             continue;
@@ -2502,6 +2505,10 @@ fn read_triggers(
     Ok(out)
 }
 
+/// A context of a view: its relation or procedure, number, name,
+/// RDB$CONTEXT_TYPE, and the package of a procedure.
+pub type ViewContext = (String, i64, String, i64, Option<String>);
+
 /// One VIEW as the backup carries it: the two blobs verbatim, the
 /// fields with their base/context links, the FROM contexts.
 struct UView {
@@ -2510,7 +2517,7 @@ struct UView {
     /// NUL-terminated
     source: Vec<u8>,
     fields: Vec<UViewField>,
-    contexts: Vec<(String, i64, String)>, // (relation, context, context name)
+    contexts: Vec<ViewContext>,
 }
 
 struct UViewField {
@@ -2550,7 +2557,7 @@ fn read_views(
     };
     let cats = read_field_cats(image, page_size);
     // contexts, per view
-    let vctx: Vec<(String, String, i64, String)> =
+    let vctx: Vec<(String, ViewContext)> =
         sys_rows(image, page_size, "RDB$VIEW_RELATIONS")
             .map(|(vc, vr)| {
                 let vat = |n: &str| {
@@ -2566,9 +2573,13 @@ fn read_views(
                     .filter_map(|r| {
                         Some((
                             text_opt(r, vat("RDB$VIEW_NAME"))?,
-                            text_opt(r, vat("RDB$RELATION_NAME"))?,
-                            vint(r, vat("RDB$VIEW_CONTEXT")),
-                            text_opt(r, vat("RDB$CONTEXT_NAME")).unwrap_or_default(),
+                            (
+                                text_opt(r, vat("RDB$RELATION_NAME"))?,
+                                vint(r, vat("RDB$VIEW_CONTEXT")),
+                                text_opt(r, vat("RDB$CONTEXT_NAME")).unwrap_or_default(),
+                                vint(r, vat("RDB$CONTEXT_TYPE")),
+                                text_opt(r, vat("RDB$PACKAGE_NAME")),
+                            ),
                         ))
                     })
                     .collect()
@@ -2594,10 +2605,10 @@ fn read_views(
             .ok_or_else(|| Refused(format!("view {}: its BLR blob is unreadable", vname)))?;
         let mut source = blob(vrow, rat("RDB$VIEW_SOURCE")).unwrap_or_default();
         source.push(0);
-        let contexts: Vec<(String, i64, String)> = vctx
+        let contexts: Vec<ViewContext> = vctx
             .iter()
             .filter(|(v, ..)| v == vname)
-            .map(|(_, r, c, n)| (r.clone(), *c, n.clone()))
+            .map(|(_, c)| c.clone())
             .collect();
         let mut fields = Vec::new();
         for fr in &frows {
@@ -3880,7 +3891,8 @@ pub struct RTable {
     /// (name, source domain, base field, context, position, collation)
     pub view_fields: Vec<(String, String, String, i64, i64, Option<i64>)>,
     /// (base relation, context id, context name)
-    pub view_contexts: Vec<(String, i64, String)>,
+    /// relation, context, its name, RDB$CONTEXT_TYPE and the package
+    pub view_contexts: Vec<ViewContext>,
 }
 
 /// What a .fbk holds, as far as this slice carries it.
@@ -5461,6 +5473,8 @@ pub fn read_backup(f: &[u8]) -> Result<Restored, Refused> {
                         .ok_or_else(|| Refused("a view context with no relation".into()))?,
                     att(&atts, 9).map(|a| a.int()).unwrap_or(0),
                     att(&atts, 10).map(|a| a.text()).unwrap_or_default(),
+                    att(&atts, 11).map(|a| a.int()).unwrap_or(0),
+                    att(&atts, 12).map(|a| a.text()).filter(|p| !p.is_empty()),
                 ));
             }
             29 => {

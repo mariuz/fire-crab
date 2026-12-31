@@ -21,7 +21,7 @@ The on-disk structure is the best possible start:
   before the bytes they operate on can be read.
 
 The sequence within the storage layer: generic page header → database header →
-TIP → **(next)** PIP → pointer pages → data pages and the record walk → index
+TIP → PIP → pointer pages → data pages and the record walk → index
 (B-tree) pages → blob pages. Each step unlocks a new differential test against
 the engine (e.g. the record walk diffs against `SELECT` output; the B-tree walk
 against index scans).
@@ -59,14 +59,13 @@ Each converted unit climbs as many rungs as its nature allows:
    including pseudorandom data and malformed-input rejection.
 3. **Real-artifact tests** — decode actual files the C++ engine wrote.
 4. **Differential tests** — compare output field-for-field against the C++
-   engine's own tooling on the same artifact (`qa/diff-gstat.sh`; currently
-   123 databases, zero diffs).
+   engine's own tooling on the same artifact (`qa/diff-gstat.sh`, and
+   the gates of `qa/`).
 5. **Conformance suite** — the
    [firebird-qa](https://github.com/FirebirdSQL/firebird-qa) pytest suite,
-   which drives a *server*; applicable only once fire-crab exposes the wire
-   protocol or an embedded API. Tracked in
-   [qa-and-benchmarks.md](qa-and-benchmarks.md); not claimable today, and the
-   docs say so rather than gesturing at it.
+   which drives a *server*. fire-crab runs it since December 2026; the
+   number that passes is on the status page and in each release's notes
+   ([qa-and-benchmarks.md](qa-and-benchmarks.md)).
 
 Beside the ladder, where a unit is small and pure: a **proof** that a property
 holds for every input within a bound ([formal-verification.md](formal-verification.md)).

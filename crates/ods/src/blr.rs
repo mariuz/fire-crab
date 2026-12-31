@@ -472,7 +472,8 @@ pub enum DepEvent {
     /// system function or a sub-routine
     Function { name: String },
     /// a routine of a package, called or selected from
-    Member { function: bool, package: String, name: String },
+    /// (selected from: with the context it is bound to)
+    Member { function: bool, package: String, name: String, ctx: Option<u8> },
     /// a domain named in a descriptor (`blr_domain_name*`)
     Domain { name: String },
     /// a relation column named in a descriptor (`blr_column_name*`)
@@ -1145,7 +1146,7 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                             match pkg {
                                 _ if sub || fname.is_empty() => {}
                                 None => out.deps.push(DepEvent::Function { name: fname }),
-                                Some(package) => out.deps.push(DepEvent::Member { function: true, package, name: fname }),
+                                Some(package) => out.deps.push(DepEvent::Member { function: true, package, name: fname, ctx: None }),
                             }
                         }
                         2 => {
@@ -1203,7 +1204,7 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                     Ok(())
                 })?;
                 if let (Some(package), false) = (&pkg, sub || pname.is_empty()) {
-                    out.deps.push(DepEvent::Member { function: false, package: package.clone(), name: pname.clone() });
+                    out.deps.push(DepEvent::Member { function: false, package: package.clone(), name: pname.clone(), ctx: None });
                 }
                 if !sub && pkg.is_none() && !pname.is_empty() {
                     match (verb, ctx) {
@@ -1266,7 +1267,7 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
 /// recursion point and at the verb's end, and emits once).
 fn stream_event(verb: u8, strings: &[String], bytes: &[u8], words: &[u16]) -> Option<DepEvent> {
     let member = |function| {
-        Some(DepEvent::Member { function, package: strings.first()?.clone(), name: strings.get(1)?.clone() })
+        Some(DepEvent::Member { function, package: strings.first()?.clone(), name: strings.get(1)?.clone(), ctx: None })
     };
     match verb {
         // blr_relation (74): name, ctx | blr_relation2 (146): name, alias, ctx
@@ -1313,7 +1314,14 @@ fn stream_event(verb: u8, strings: &[String], bytes: &[u8], words: &[u16]) -> Op
             }
             Some(DepEvent::ProcCtx { ctx: *bytes.last()?, name: strings.first()?.clone() })
         }
-        192 | 198 => member(false),
+        192 | 198 => {
+            let need = if verb == 192 { 2 } else { 3 };
+            if strings.len() < need {
+                return None;
+            }
+            let Some(DepEvent::Member { function, package, name, .. }) = member(false) else { return None };
+            Some(DepEvent::Member { function, package, name, ctx: Some(*bytes.last()?) })
+        }
         // blr_exec_proc (120): name | exec_proc2 (193): package, name
         120 => Some(DepEvent::ExecProc { name: strings.first()?.clone() }),
         193 => member(false),
