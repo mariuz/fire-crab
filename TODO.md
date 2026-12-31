@@ -22,6 +22,13 @@ that can be run, [`qa/backlog.txt`](qa/backlog.txt) (`qa/backlog.sh`). Dates say
 
 ## SQL, left of what is done
 
+- [ ] FIRST: the common type of a value list where the older interpreter works it out (`qa/serve-real-listtypes.sh`, 426
+      answers differ, 2026-12-31): DECODE and a simple CASE in INSERT .. SELECT take the list's type, the engine keeps
+      the value's own; a subquery or a stored function in the list gives no scale; a double or float beside a date or
+      timestamp is answered, not HY004; `NULLIF(<number>, <date>)` is answered, not 22018; ROUND / TRUNC with two
+      arguments keep the operand's scale; CHARs of two character sets are not padded.
+- [ ] MAXVALUE / MINVALUE over CHARs whose result is UTF8 raise 22001 on 2182, `MINVALUE(B)` alone too: an engine bug,
+      not followed here.
 - [ ] A column sent in the type the client asks for (`qa/serve-real-outcoerce.sh`), left: a BLOB source; a
       temporal / boolean / INT128 / DECFLOAT target;
 - [ ] A condition with no column that raises beside an indexed one (`WHERE ID = 1 OR 1/0 > 0`) through a derived

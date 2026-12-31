@@ -243,12 +243,16 @@ The upstream suite: 1271 of 2893.
   engine does; an EXISTS or IN it may hash is refused where the two ways differ. Of 295 such statements v0.5.97 gave 86
   another result; now 98 are refused and one error text differs.
 - A procedure without a SUSPEND is refused as a table of compiled code.
+- Compiled code gave COALESCE, MAXVALUE and MINVALUE the type of the value picked, not the list's: `COALESCE(1, 2.50)`
+  is `1.00` as text, `MINVALUE('a', 'bc')` is `'a '`, a CHAR column in COALESCE is padded to the longest. A descriptor
+  now carries its scale, through aggregates, subqueries and stored functions.
 
 **Faster**
 - `BETWEEN :A AND :B` and `IN (:A, :B)` in compiled code read the index; they read the whole table. 300 such lookups in
   20,000 rows 3,460 -> 4 ms.
 
-- Gate `procrows`; 235 statements more in `callseen`.
+- Gates `procrows` and `listtypes` (6,627 answers of value lists; 426 are known to differ, 501 before); 235 statements
+  more in `callseen`.
 - The documents: the README, the roadmap, the subsystem map, the QA page and TODO.md rewritten to what holds today. The
   frozen history and ledger of the roadmap and the old conversion plan are removed (they are in v0.5.97), and the entries
   before v0.1.0 moved to two files under `docs/`. `qa/backlog.sh` runs the statements known to differ.

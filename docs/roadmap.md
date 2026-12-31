@@ -13,7 +13,7 @@ answer is not known, this server refuses.
 |---|---|
 | Reference engine | LI-T6.0.0.2182 |
 | Upstream suite | 1,426 of 2,892 tests (49.3%, v0.5.97); the engine 2,485 of 2,899 |
-| Gates | 710 `qa/serve-real-*.sh`; a full sweep takes about half an hour at eight gates at once |
+| Gates | 711 `qa/serve-real-*.sh`; a full sweep takes about half an hour at eight gates at once |
 | Expected red | 8 gates in [`qa/known-red.txt`](../qa/known-red.txt), all pinned to a newer engine build |
 
 A statement is compiled to BLR by `dsql`, planned by `opt` and run by `exe`, as in the engine. This holds for queries,

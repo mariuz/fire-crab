@@ -27,7 +27,7 @@ use fire_crab_ods::{
     resolve_relation, system_relation_formats, visible_rows, DataPage, TipChain,
     Value,
 };
-use fire_crab_ods::sortrec::{self, SlotDesc, TieField};
+use fire_crab_ods::sortrec::{self, SlotDesc, TieField, NO_SCALE};
 
 /// The BLR verbs this executor understands - `blr.h` values. The
 /// numbers are the same table `fire-crab-dsql` emits from; this crate
@@ -5806,6 +5806,40 @@ fn on_branch(b: &Bool, context: u8, map: &[(u16, Expr)]) -> Option<Bool> {
     })
 }
 
+/// `outer` and a row without values of each stream under `stream`, for the
+/// types of its columns.
+fn type_frames(
+    file: &fire_crab_ods::Image,
+    page_size: usize,
+    msg_slots: &[Vec<MsgSlot>],
+    var_slots: &[Option<MsgSlot>],
+    outer: &[StreamFrame],
+    stream: &Stream,
+) -> Vec<StreamFrame> {
+    let mut all = outer.to_vec();
+    match stream {
+        Stream::Aggregate(a) => {
+            let within = type_frames(file, page_size, msg_slots, var_slots, outer, &a.source.stream);
+            let width = a.map.iter().map(|(s, _)| *s as usize + 1).max().unwrap_or(0);
+            let of = |s: usize| {
+                let (_, item) = a.map.iter().find(|(m, _)| *m as usize == s)?;
+                mapitem_desc(file, page_size, msg_slots, var_slots, &within, item)
+            };
+            all.push(StreamFrame {
+                context: a.context,
+                relation: None,
+                row: std::sync::Arc::new(Vec::new()),
+                recno: None,
+                txn: None,
+                slot_descs: (0..width).map(of).collect::<Option<Vec<_>>>().map(std::sync::Arc::new),
+            });
+        }
+        Stream::Derived(r) => return type_frames(file, page_size, msg_slots, var_slots, outer, &r.stream),
+        other => all.extend(null_frames(other).unwrap_or_default()),
+    }
+    all
+}
+
 /// A row of NULLs of a stream of stored relations, for the types of its
 /// columns.
 fn null_frames(stream: &Stream) -> Option<Vec<StreamFrame>> {
@@ -6363,10 +6397,10 @@ fn expr_desc(
             let rel = f.relation.as_ref()?;
             let rel_id = resolve_relation(file, page_size, rel)?;
             if name == DB_KEY {
-                return Some(SlotDesc { dtype: dtype::TEXT, len: 8, charset: 1, coll: 0 });
+                return Some(SlotDesc { dtype: dtype::TEXT, len: 8, charset: 1, coll: 0, scale: NO_SCALE });
             }
             if name == RECORD_VERSION {
-                return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 });
+                return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 });
             }
             let formats = relation_or_system_formats(file, page_size, rel_id, rel);
             let (_, descs) = formats.iter().max_by_key(|(n, _)| *n)?;
@@ -6378,8 +6412,7 @@ fn expr_desc(
                 dtype: d.dtype,
                 len: d.length as usize,
                 charset: fire_crab_ods::intl::charset_id(d.sub_type),
-                coll: fire_crab_ods::intl::collation_id(d.sub_type),
-            })
+                coll: fire_crab_ods::intl::collation_id(d.sub_type), scale: d.scale })
         }
         Expr::Fid(c, slot) => {
             let f = frames.iter().find(|f| f.context == *c)?;
@@ -6398,9 +6431,9 @@ fn expr_desc(
         Expr::AtTz(a, _) => {
             let da = expr_desc(file, page_size, msg_slots, var_slots, frames, a)?;
             if da.dtype == dtype::SQL_TIME || da.dtype == dtype::SQL_TIME_TZ {
-                Some(SlotDesc { dtype: dtype::SQL_TIME_TZ, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::SQL_TIME_TZ, len: 8, charset: 0, coll: 0, scale: NO_SCALE })
             } else if da.dtype == dtype::TIMESTAMP || da.dtype == dtype::TIMESTAMP_TZ {
-                Some(SlotDesc { dtype: dtype::TIMESTAMP_TZ, len: 12, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::TIMESTAMP_TZ, len: 12, charset: 0, coll: 0, scale: NO_SCALE })
             } else {
                 None
             }
@@ -6415,9 +6448,9 @@ fn expr_desc(
         Expr::StrLen(_, a) => {
             let da = expr_desc(file, page_size, msg_slots, var_slots, frames, a)?;
             if da.dtype == dtype::BLOB {
-                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 })
             } else {
-                Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: 0 })
             }
         }
         Expr::CaseMap(_, a) => expr_desc(file, page_size, msg_slots, var_slots, frames, a),
@@ -6459,7 +6492,7 @@ fn expr_desc(
                     payload = payload.min((*n as usize).saturating_mul(bpc)).min(32765);
                 }
             }
-            Some(SlotDesc { dtype: dtype::VARYING, len: payload + 2, charset: da.charset, coll: da.coll })
+            Some(SlotDesc { dtype: dtype::VARYING, len: payload + 2, charset: da.charset, coll: da.coll, scale: NO_SCALE })
         }
         Expr::Coalesce(v) => {
             let mut acc: Option<SlotDesc> = None;
@@ -6496,17 +6529,25 @@ fn expr_desc(
             let db = expr_desc(file, page_size, msg_slots, var_slots, frames, b)?;
             unify_descs(&da, &db)
         }
-        Expr::Via(_, value, _) => expr_desc(file, page_size, msg_slots, var_slots, frames, value),
+        Expr::Via(rse, value, _) => {
+            let within = type_frames(file, page_size, msg_slots, var_slots, frames, &rse.stream);
+            expr_desc(file, page_size, msg_slots, var_slots, &within, value)
+        }
         Expr::GenId(_, _) => {
-            Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+            Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 })
         }
         Expr::SysFn(name, args) => sysfn_desc(file, page_size, msg_slots, var_slots, frames, name, args),
-        // a UDF's return type lives in the catalog; the engine reads
-        // it at compile time and this port declines instead
-        Expr::Function(..) | Expr::SubFunction(..) => None,
+        // a stored function's type is its output message's
+        Expr::Function(pkg, name, _) => {
+            let qname = if pkg.is_empty() { name.to_string() } else { format!("{}.{}", pkg, name) };
+            let called = called_routine(file, page_size, false, &qname).ok()?;
+            let out = called.routine.request.messages.iter().find(|(n, _)| *n == 1)?;
+            out.1.first().map(msgslot_desc)
+        }
+        Expr::SubFunction(..) => None,
         // a boolean as a value is BOOLEAN, one byte
         Expr::BoolAsValue(_) => {
-            Some(SlotDesc { dtype: dtype::BOOLEAN, len: 1, charset: 0, coll: 0 })
+            Some(SlotDesc { dtype: dtype::BOOLEAN, len: 1, charset: 0, coll: 0, scale: NO_SCALE })
         }
         // `ORDER BY NULL` is a constant sort: unreachable past the
         // keys-tie prescan unless a row exists, and then declined
@@ -6521,12 +6562,26 @@ fn expr_desc(
                 blr::LOCAL_TIMESTAMP => (dtype::TIMESTAMP, 8),
                 _ => (dtype::TIMESTAMP_TZ, 12),
             };
-            Some(SlotDesc { dtype, len, charset: 0, coll: 0 })
+            Some(SlotDesc { dtype, len, charset: 0, coll: 0, scale: NO_SCALE })
         }
         Expr::ErrInfo(7) => None,
-        Expr::ErrInfo(_) => Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 }),
-        Expr::RowCount | Expr::Connection | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
+        Expr::ErrInfo(_) => Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: 0 }),
+        Expr::RowCount | Expr::Connection | Expr::TriggerAction => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 }),
     }
+}
+
+/// What a value list's common type asks of its value ([Exec::of_list_type]).
+#[derive(Clone, Copy)]
+enum ListForm {
+    AsIs,
+    /// a CHAR of so many characters
+    Chars(usize),
+    /// an exact number of this scale
+    Exact(i8),
+    /// a float, or a double
+    Approx(bool),
+    Dec,
+    Unknown,
 }
 
 /// A BLR literal's descriptor, from its decoded value. Integer
@@ -6539,16 +6594,16 @@ fn literal_desc(v: &Value) -> Option<SlotDesc> {
         if n >= i16::MIN as i64 && n <= i16::MAX as i64 {
             // provisional SHORT: the engine's literal typing probe
             // decides SHORT-vs-LONG for small engine literals
-            SlotDesc { dtype: dtype::SHORT, len: 2, charset: 0, coll: 0 }
+            SlotDesc { dtype: dtype::SHORT, len: 2, charset: 0, coll: 0, scale: 0 }
         } else if n >= i32::MIN as i64 && n <= i32::MAX as i64 {
-            SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 }
+            SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: 0 }
         } else {
-            SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }
+            SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 }
         }
     };
     Some(match v {
         Value::Int(n) => num(*n),
-        Value::Scaled(raw, _s) | Value::Rounded(raw, _s) => {
+        Value::Scaled(raw, sc) | Value::Rounded(raw, sc) => {
             // a decimal literal's NUMERIC precision is its written
             // digits; the width follows the p<=4/9/18/38 ladder
             let digits = raw.unsigned_abs().to_string().len();
@@ -6561,21 +6616,21 @@ fn literal_desc(v: &Value) -> Option<SlotDesc> {
             } else {
                 (dtype::INT128, 16)
             };
-            SlotDesc { dtype, len, charset: 0, coll: 0 }
+            SlotDesc { dtype, len, charset: 0, coll: 0, scale: *sc }
         }
-        Value::Int128(_, _) => SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0 },
-        Value::Float(_) => SlotDesc { dtype: dtype::REAL, len: 4, charset: 0, coll: 0 },
-        Value::Double(_) => SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 },
-        Value::Bool(_) => SlotDesc { dtype: dtype::BOOLEAN, len: 1, charset: 0, coll: 0 },
-        Value::Date(_) => SlotDesc { dtype: dtype::SQL_DATE, len: 4, charset: 0, coll: 0 },
-        Value::Time(_) => SlotDesc { dtype: dtype::SQL_TIME, len: 4, charset: 0, coll: 0 },
-        Value::Timestamp(_, _) => SlotDesc { dtype: dtype::TIMESTAMP, len: 8, charset: 0, coll: 0 },
-        Value::TimeTz(_, _) => SlotDesc { dtype: dtype::SQL_TIME_TZ, len: 8, charset: 0, coll: 0 },
+        Value::Int128(_, sc) => SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0, scale: *sc },
+        Value::Float(_) => SlotDesc { dtype: dtype::REAL, len: 4, charset: 0, coll: 0, scale: NO_SCALE },
+        Value::Double(_) => SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE },
+        Value::Bool(_) => SlotDesc { dtype: dtype::BOOLEAN, len: 1, charset: 0, coll: 0, scale: NO_SCALE },
+        Value::Date(_) => SlotDesc { dtype: dtype::SQL_DATE, len: 4, charset: 0, coll: 0, scale: NO_SCALE },
+        Value::Time(_) => SlotDesc { dtype: dtype::SQL_TIME, len: 4, charset: 0, coll: 0, scale: NO_SCALE },
+        Value::Timestamp(_, _) => SlotDesc { dtype: dtype::TIMESTAMP, len: 8, charset: 0, coll: 0, scale: NO_SCALE },
+        Value::TimeTz(_, _) => SlotDesc { dtype: dtype::SQL_TIME_TZ, len: 8, charset: 0, coll: 0, scale: NO_SCALE },
         Value::TimestampTz(_, _, _) => {
-            SlotDesc { dtype: dtype::TIMESTAMP_TZ, len: 12, charset: 0, coll: 0 }
+            SlotDesc { dtype: dtype::TIMESTAMP_TZ, len: 12, charset: 0, coll: 0, scale: NO_SCALE }
         }
-        Value::DecFloat16(_) => SlotDesc { dtype: dtype::DEC64, len: 8, charset: 0, coll: 0 },
-        Value::DecFloat34(_) => SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0 },
+        Value::DecFloat16(_) => SlotDesc { dtype: dtype::DEC64, len: 8, charset: 0, coll: 0, scale: NO_SCALE },
+        Value::DecFloat34(_) => SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0, scale: NO_SCALE },
         // a string literal is CHAR in the connection charset (NONE
         // here: one byte per char); the PSQL-BLR probe confirms the
         // CHAR-vs-VARCHAR shape for engine literals
@@ -6583,8 +6638,7 @@ fn literal_desc(v: &Value) -> Option<SlotDesc> {
             dtype: dtype::TEXT,
             len: s.len(),
             charset: fire_crab_ods::intl::CS_NONE,
-            coll: 0,
-        },
+            coll: 0, scale: NO_SCALE },
         _ => return None,
     })
 }
@@ -6620,8 +6674,7 @@ fn msgslot_desc(s: &MsgSlot) -> SlotDesc {
         dtype: dt,
         len,
         charset: (s.ttype & 0xFF) as u8,
-        coll: ((s.ttype >> 8) & 0xFF) as u8,
-    }
+        coll: ((s.ttype >> 8) & 0xFF) as u8, scale: s.scale }
 }
 
 /// Dialect-3 arithmetic result descriptors (ExprNodes.cpp addDialect3
@@ -6631,7 +6684,7 @@ fn arith_desc(verb: u8, a: &SlotDesc, b: &SlotDesc) -> Option<SlotDesc> {
     use fire_crab_ods::format::dtype;
     if verb == blr::CONCATENATE {
         if a.dtype == dtype::BLOB || b.dtype == dtype::BLOB {
-            return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: a.charset, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: a.charset, coll: 0, scale: NO_SCALE });
         }
         let pay = |d: &SlotDesc| -> Option<usize> {
             if d.dtype == dtype::VARYING {
@@ -6644,7 +6697,7 @@ fn arith_desc(verb: u8, a: &SlotDesc, b: &SlotDesc) -> Option<SlotDesc> {
         };
         let total = pay(a)?.saturating_add(pay(b)?).min(32765);
         let (charset, coll) = unify_ttype(a, b)?;
-        return Some(SlotDesc { dtype: dtype::VARYING, len: total + 2, charset, coll });
+        return Some(SlotDesc { dtype: dtype::VARYING, len: total + 2, charset, coll, scale: NO_SCALE });
     }
     let num = |d: &SlotDesc| {
         matches!(
@@ -6665,14 +6718,14 @@ fn arith_desc(verb: u8, a: &SlotDesc, b: &SlotDesc) -> Option<SlotDesc> {
     };
     if verb == blr::SUBTRACT && temporal(a) && temporal(b) {
         if a.dtype == dtype::SQL_DATE && b.dtype == dtype::SQL_DATE {
-            return Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: NO_SCALE });
         }
         if matches!(a.dtype, dtype::SQL_TIME | dtype::SQL_TIME_TZ)
             && matches!(b.dtype, dtype::SQL_TIME | dtype::SQL_TIME_TZ)
         {
-            return Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: NO_SCALE });
         }
-        return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 });
+        return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: NO_SCALE });
     }
     if (verb == blr::ADD || verb == blr::SUBTRACT) && temporal(a) && num(b) {
         return Some(*a);
@@ -6683,34 +6736,39 @@ fn arith_desc(verb: u8, a: &SlotDesc, b: &SlotDesc) -> Option<SlotDesc> {
     if temporal(a) || temporal(b) {
         return None;
     }
+    // dialect 3: a sum has the longer scale, a product and a quotient both
+    let (longer, both) = match (a.scale, b.scale) {
+        (NO_SCALE, _) | (_, NO_SCALE) => (NO_SCALE, NO_SCALE),
+        (a, b) => (a.min(b), a.checked_add(b).unwrap_or(NO_SCALE)),
+    };
     if verb == blr::ADD || verb == blr::SUBTRACT {
         if decf(a) || decf(b) {
-            return Some(SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0, scale: NO_SCALE });
         }
         if a.dtype == dtype::INT128 || b.dtype == dtype::INT128 {
-            return Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0, scale: longer });
         }
         if approx(a) || approx(b) || texty(a) || texty(b) {
-            return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE });
         }
         if num(a) && num(b) {
-            return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: longer });
         }
         return None;
     }
     if verb == blr::MULTIPLY || verb == blr::DIVIDE {
         if decf(a) || decf(b) {
-            return Some(SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0, scale: NO_SCALE });
         }
         if approx(a) || approx(b) || texty(a) || texty(b) {
-            return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE });
         }
         let small = |d: &SlotDesc| matches!(d.dtype, dtype::SHORT | dtype::LONG);
         if small(a) && small(b) {
-            return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: both });
         }
         if num(a) && num(b) {
-            return Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0, scale: both });
         }
         return None;
     }
@@ -6755,17 +6813,16 @@ fn unify_descs(a: &SlotDesc, b: &SlotDesc) -> Option<SlotDesc> {
                     dtype: dtype::VARYING,
                     len: pay(a).max(pay(b)) + 2,
                     charset,
-                    coll,
-                });
+                    coll, scale: NO_SCALE });
             }
-            return Some(SlotDesc { dtype: a.dtype, len: a.len.max(b.len), charset, coll });
+            return Some(SlotDesc { dtype: a.dtype, len: a.len.max(b.len), charset, coll, scale: NO_SCALE });
         }
         return Some(SlotDesc {
             dtype: a.dtype,
             len: a.len.max(b.len),
             charset: a.charset,
             coll: a.coll,
-        });
+            scale: if a.scale == NO_SCALE || b.scale == NO_SCALE { NO_SCALE } else { a.scale.min(b.scale) } });
     }
     let width = |d: &SlotDesc| match d.dtype {
         dtype::SHORT => Some(2),
@@ -6776,13 +6833,14 @@ fn unify_descs(a: &SlotDesc, b: &SlotDesc) -> Option<SlotDesc> {
     };
     if let (Some(wa), Some(wb)) = (width(a), width(b)) {
         let (dtype, len) = if wa >= wb { (a.dtype, a.len) } else { (b.dtype, b.len) };
-        return Some(SlotDesc { dtype, len, charset: 0, coll: 0 });
+        let scale = if a.scale == NO_SCALE || b.scale == NO_SCALE { NO_SCALE } else { a.scale.min(b.scale) };
+        return Some(SlotDesc { dtype, len, charset: 0, coll: 0, scale });
     }
     let approx = |d: &SlotDesc| matches!(d.dtype, dtype::REAL | dtype::DOUBLE);
     if approx(a) || approx(b) {
         let other = if approx(a) { b } else { a };
         if width(other).is_some() || approx(other) {
-            return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 });
+            return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE });
         }
         return None;
     }
@@ -6805,7 +6863,7 @@ fn mapitem_desc(
     match item {
         MapItem::Agg(v, op) => {
             if *v == blr::AGG_COUNT || *v == blr::AGG_COUNT2 || *v == blr::AGG_COUNT_DISTINCT {
-                return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 });
+                return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 });
             }
             let e = op.as_ref()?;
             let d = expr_desc(file, page_size, msg_slots, var_slots, frames, e)?;
@@ -6815,16 +6873,16 @@ fn mapitem_desc(
             if *v == blr::AGG_TOTAL {
                 match d.dtype {
                     dtype::SHORT | dtype::LONG => {
-                        return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+                        return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: d.scale })
                     }
                     dtype::INT64 | dtype::INT128 => {
-                        return Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0 })
+                        return Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0, scale: d.scale })
                     }
                     dtype::REAL | dtype::DOUBLE | dtype::TEXT | dtype::VARYING | sortrec::CSTRING => {
-                        return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 })
+                        return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE })
                     }
                     dtype::DEC64 | dtype::DEC128 => {
-                        return Some(SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0 })
+                        return Some(SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0, scale: NO_SCALE })
                     }
                     _ => return None,
                 }
@@ -6832,14 +6890,14 @@ fn mapitem_desc(
             if *v == blr::AGG_AVERAGE {
                 match d.dtype {
                     dtype::SHORT | dtype::LONG | dtype::INT64 => {
-                        return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+                        return Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: d.scale })
                     }
                     dtype::INT128 => {
-                        return Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0 })
+                        return Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0, scale: d.scale })
                     }
                     dtype::DEC64 | dtype::DEC128 => return Some(d),
                     dtype::REAL | dtype::DOUBLE => {
-                        return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 })
+                        return Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE })
                     }
                     _ => return None,
                 }
@@ -6848,22 +6906,22 @@ fn mapitem_desc(
         }
         MapItem::Fn(name, _) => {
             if name == "REGR_COUNT" {
-                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 })
             } else if stat_kind(name).is_some() {
-                Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE })
             } else {
                 None
             }
         }
-        MapItem::List { .. } => Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 0, coll: 0 }),
+        MapItem::List { .. } => Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 0, coll: 0, scale: NO_SCALE }),
         // slice 72: CONT answers DOUBLE, DISC keeps the sort key's type
         // slice 73: the hypothetical ranks are BIGINT, the two
         // distributions DOUBLE
         MapItem::Hypo { name, order, .. } => {
             if matches!(name.as_str(), "RANK" | "DENSE_RANK") {
-                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 })
             } else if matches!(name.as_str(), "PERCENTILE_CONT" | "PERCENT_RANK" | "CUME_DIST") {
-                Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE })
             } else {
                 order
                     .first()
@@ -6897,10 +6955,10 @@ fn winitem_desc(
         WinItem::Value(e) => expr_desc(file, page_size, msg_slots, var_slots, frames, e),
         WinItem::Fn(name, args) => match name.as_str() {
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" => {
-                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: NO_SCALE })
             }
             "PERCENT_RANK" | "CUME_DIST" => {
-                Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE })
             }
             "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => {
                 expr_desc(file, page_size, msg_slots, var_slots, frames, args.first()?)
@@ -6934,7 +6992,7 @@ fn sysfn_desc(
     let arg = |i: usize| -> Option<SlotDesc> {
         expr_desc(file, page_size, msg_slots, var_slots, frames, args.get(i)?)
     };
-    let dbl = || SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0 };
+    let dbl = || SlotDesc { dtype: dtype::DOUBLE, len: 8, charset: 0, coll: 0, scale: NO_SCALE };
     // the transcendental family and friends: DOUBLE (DEC128 over a
     // decimal argument - makeDblDecResult)
     if matches!(
@@ -6946,7 +7004,7 @@ fn sysfn_desc(
         if name != "PI" {
             let d = arg(0)?;
             if matches!(d.dtype, dtype::DEC64 | dtype::DEC128) {
-                return Some(SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0 });
+                return Some(SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0, scale: NO_SCALE });
             }
         }
         return Some(dbl());
@@ -6956,29 +7014,29 @@ fn sysfn_desc(
         "ABS" => {
             let d = arg(0)?;
             Some(match d.dtype {
-                dtype::SHORT => SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 },
-                dtype::LONG => SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 },
+                dtype::SHORT => SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: d.scale },
+                dtype::LONG => SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: d.scale },
                 dtype::REAL | dtype::DOUBLE | dtype::INT64 | dtype::INT128 | dtype::DEC64
                 | dtype::DEC128 => d,
                 _ => return Some(dbl()),
             })
         }
-        "SIGN" | "ASCII_VAL" => Some(SlotDesc { dtype: dtype::SHORT, len: 2, charset: 0, coll: 0 }),
-        "COMPARE_DECFLOAT" => Some(SlotDesc { dtype: dtype::SHORT, len: 2, charset: 0, coll: 0 }),
+        "SIGN" | "ASCII_VAL" => Some(SlotDesc { dtype: dtype::SHORT, len: 2, charset: 0, coll: 0, scale: 0 }),
+        "COMPARE_DECFLOAT" => Some(SlotDesc { dtype: dtype::SHORT, len: 2, charset: 0, coll: 0, scale: 0 }),
         "POSITION" | "UNICODE_VAL" => {
-            Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 })
+            Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: 0 })
         }
         // CEIL/FLOOR widen small ints (makeCeilFloor)
         "CEIL" | "CEILING" | "FLOOR" => {
             let d = arg(0)?;
             Some(match d.dtype {
-                dtype::SHORT => SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 },
+                dtype::SHORT => SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: 0 },
                 dtype::LONG | dtype::INT64 => {
-                    SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }
+                    SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 }
                 }
-                dtype::INT128 => SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0 },
+                dtype::INT128 => SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0, scale: 0 },
                 dtype::DEC64 | dtype::DEC128 => {
-                    SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0 }
+                    SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0, scale: 0 }
                 }
                 _ => return Some(dbl()),
             })
@@ -6998,7 +7056,7 @@ fn sysfn_desc(
                     | dtype::DEC64
                     | dtype::DEC128
             ) {
-                Some(d)
+                Some(SlotDesc { scale: if args.len() == 1 { 0 } else { NO_SCALE }, ..d })
             } else {
                 None
             }
@@ -7009,7 +7067,7 @@ fn sysfn_desc(
                 d.dtype,
                 dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128 | dtype::DEC64 | dtype::DEC128
             ) {
-                Some(d)
+                Some(SlotDesc { scale: if args.len() == 1 { 0 } else { NO_SCALE }, ..d })
             } else {
                 Some(dbl())
             }
@@ -7020,7 +7078,7 @@ fn sysfn_desc(
             if matches!(d.dtype, dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128) {
                 Some(d)
             } else {
-                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: NO_SCALE })
             }
         }
         // bitwise: the widest exact operand, at least LONG (makeBin);
@@ -7041,34 +7099,34 @@ fn sysfn_desc(
             }
             let (dtype, len) =
                 if w <= 4 { (dtype::LONG, 4) } else if w <= 8 { (dtype::INT64, 8) } else { (dtype::INT128, 16) };
-            Some(SlotDesc { dtype, len, charset: 0, coll: 0 })
+            Some(SlotDesc { dtype, len, charset: 0, coll: 0, scale: 0 })
         }
         "BIN_SHL" | "BIN_SHR" => {
             let d = arg(0)?;
             if d.dtype == dtype::INT128 {
-                Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0, scale: 0 })
             } else {
-                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 })
             }
         }
         // ExtractNode::getDesc: SECOND and MILLISECOND are INTEGERs (scaled),
         // the others SMALLINT (the time zone's name is not converted)
         "EXTRACT" => match args.first() {
-            Some(Expr::Literal(Value::Int(5 | 8))) => Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 }),
+            Some(Expr::Literal(Value::Int(5 | 8))) => Some(SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: NO_SCALE }),
             Some(Expr::Literal(Value::Int(12))) => None,
-            _ => Some(SlotDesc { dtype: dtype::SHORT, len: 2, charset: 0, coll: 0 }),
+            _ => Some(SlotDesc { dtype: dtype::SHORT, len: 2, charset: 0, coll: 0, scale: NO_SCALE }),
         },
         // DATEADD is its temporal; DATEDIFF is INT64 (makeDateAdd/Diff)
         "DATEADD" => arg(2),
-        "DATEDIFF" => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
+        "DATEDIFF" => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 }),
         "FIRST_DAY" | "LAST_DAY" => {
             let d = arg(1)?;
             if d.dtype == dtype::TIMESTAMP {
-                Some(SlotDesc { dtype: dtype::TIMESTAMP, len: 8, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::TIMESTAMP, len: 8, charset: 0, coll: 0, scale: NO_SCALE })
             } else if d.dtype == dtype::TIMESTAMP_TZ {
-                Some(SlotDesc { dtype: dtype::TIMESTAMP_TZ, len: 12, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::TIMESTAMP_TZ, len: 12, charset: 0, coll: 0, scale: NO_SCALE })
             } else {
-                Some(SlotDesc { dtype: dtype::SQL_DATE, len: 4, charset: 0, coll: 0 })
+                Some(SlotDesc { dtype: dtype::SQL_DATE, len: 4, charset: 0, coll: 0, scale: NO_SCALE })
             }
         }
         "MAXVALUE" | "MINVALUE" => {
@@ -7083,13 +7141,13 @@ fn sysfn_desc(
             acc
         }
         "ASCII_CHAR" => {
-            Some(SlotDesc { dtype: dtype::TEXT, len: 1, charset: intl::CS_NONE, coll: 0 })
+            Some(SlotDesc { dtype: dtype::TEXT, len: 1, charset: intl::CS_NONE, coll: 0, scale: NO_SCALE })
         }
         "UNICODE_CHAR" => {
-            Some(SlotDesc { dtype: dtype::TEXT, len: 4, charset: intl::CS_UTF8, coll: 0 })
+            Some(SlotDesc { dtype: dtype::TEXT, len: 4, charset: intl::CS_UTF8, coll: 0, scale: NO_SCALE })
         }
         // HASH is INT64; CRYPT_HASH is VARYING BINARY (makeHash)
-        "HASH" => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 }),
+        "HASH" => Some(SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 }),
         // CRYPT_HASH digests to VARYING BINARY sized by the named
         // algorithm (makeHash) - underived, declines over ties
         "CRYPT_HASH" => None,
@@ -7110,8 +7168,7 @@ fn sysfn_desc(
                 dtype: dtype::VARYING,
                 len: payload + 2,
                 charset: d.charset,
-                coll: d.coll,
-            })
+                coll: d.coll, scale: NO_SCALE })
         }
         // LPAD/RPAD size by the constant length, else MAX_STR_SIZE
         "LPAD" | "RPAD" => {
@@ -7133,8 +7190,7 @@ fn sysfn_desc(
                 dtype: dtype::VARYING,
                 len: payload + 2,
                 charset: d.charset,
-                coll: d.coll,
-            })
+                coll: d.coll, scale: NO_SCALE })
         }
         // OVERLAY concatenates the two sides' bytes (makeOverlay)
         "OVERLAY" => {
@@ -7160,8 +7216,7 @@ fn sysfn_desc(
                 dtype: dtype::VARYING,
                 len: pay(&a)?.saturating_add(pay(&b)?).min(32765) + 2,
                 charset,
-                coll,
-            })
+                coll, scale: NO_SCALE })
         }
         // REPLACE sizes by the substitution math (makeReplace)
         "REPLACE" => {
@@ -7190,15 +7245,15 @@ fn sysfn_desc(
                 sl.max(sl + (sl / fl) * rl.saturating_sub(fl)).min(32765)
             };
             let ab = unify_ttype(&s, &f)?;
-            let tmp = SlotDesc { dtype: dtype::VARYING, len: 0, charset: ab.0, coll: ab.1 };
+            let tmp = SlotDesc { dtype: dtype::VARYING, len: 0, charset: ab.0, coll: ab.1, scale: NO_SCALE };
             let (charset, coll) = unify_ttype(&tmp, &r)?;
-            Some(SlotDesc { dtype: dtype::VARYING, len: total + 2, charset, coll })
+            Some(SlotDesc { dtype: dtype::VARYING, len: total + 2, charset, coll, scale: NO_SCALE })
         }
         // BASE64/HEX encodings: ASCII VARYING over the expanded bytes
         "BASE64_ENCODE" => {
             let d = arg(0)?;
             if d.dtype == dtype::BLOB {
-                return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 2, coll: 0 });
+                return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 2, coll: 0, scale: NO_SCALE });
             }
             let payload = if d.dtype == dtype::VARYING {
                 d.len.saturating_sub(2)
@@ -7209,14 +7264,14 @@ fn sysfn_desc(
             };
             let total = (payload + 2) / 3 * 4;
             if total > 32765 {
-                return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 2, coll: 0 });
+                return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 2, coll: 0, scale: NO_SCALE });
             }
-            Some(SlotDesc { dtype: dtype::VARYING, len: total + 2, charset: 2, coll: 0 })
+            Some(SlotDesc { dtype: dtype::VARYING, len: total + 2, charset: 2, coll: 0, scale: NO_SCALE })
         }
         "HEX_ENCODE" => {
             let d = arg(0)?;
             if d.dtype == dtype::BLOB {
-                return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 2, coll: 0 });
+                return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 2, coll: 0, scale: NO_SCALE });
             }
             let payload = if d.dtype == dtype::VARYING {
                 d.len.saturating_sub(2)
@@ -7227,9 +7282,9 @@ fn sysfn_desc(
             };
             let total = payload.saturating_mul(2);
             if total > 32765 {
-                return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 2, coll: 0 });
+                return Some(SlotDesc { dtype: dtype::BLOB, len: 8, charset: 2, coll: 0, scale: NO_SCALE });
             }
-            Some(SlotDesc { dtype: dtype::VARYING, len: total + 2, charset: 2, coll: 0 })
+            Some(SlotDesc { dtype: dtype::VARYING, len: total + 2, charset: 2, coll: 0, scale: NO_SCALE })
         }
         _ => None,
     }
@@ -8537,6 +8592,8 @@ struct Exec<'a> {
     page_size: usize,
     /// the relations found to have pages ([Exec::has_pages])
     paged: std::collections::BTreeSet<u16>,
+    /// the common type of the value lists met, by where they stand
+    list_forms: std::collections::HashMap<usize, ListForm>,
     /// what this request has written, by relation id and record number
     /// (None = erased) - every scan of the relation reads through it
     overlay: Overlay,
@@ -9161,6 +9218,7 @@ fn bind_and_execute_mode_inner(
         fixed_values: std::collections::HashMap::new(),
         copies: 0,
         of_loop: false,
+        list_forms: Default::default(),
         once: None,
         kept_since: Vec::new(),
         defaults: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -11594,8 +11652,7 @@ impl<'a> Exec<'a> {
                             dtype: fire_crab_ods::format::dtype::LONG,
                             len: 4,
                             charset: 0,
-                            coll: 0
-                        };
+                            coll: 0, scale: NO_SCALE };
                         width
                     ];
                     for (slot, e) in anchor_map {
@@ -11702,7 +11759,7 @@ impl<'a> Exec<'a> {
                     *n = series_number(&self.eval(a)?, *scale)?;
                 }
                 let dtype = if *wide { fire_crab_ods::format::dtype::INT128 } else { fire_crab_ods::format::dtype::INT64 };
-                let descs = std::sync::Arc::new(vec![SlotDesc { dtype, len: if *wide { 16 } else { 8 }, charset: 0, coll: 0 }]);
+                let descs = std::sync::Arc::new(vec![SlotDesc { dtype, len: if *wide { 16 } else { 8 }, charset: 0, coll: 0, scale: NO_SCALE }]);
                 series_numbers(at)?
                     .into_iter()
                     .map(|n| {
@@ -11819,8 +11876,7 @@ impl<'a> Exec<'a> {
                     dtype: fire_crab_ods::format::dtype::LONG,
                     len: 4,
                     charset: 0,
-                    coll: 0,
-                }));
+                    coll: 0, scale: NO_SCALE }));
             }
             Some(stamped)
         })();
@@ -12433,8 +12489,7 @@ impl<'a> Exec<'a> {
                             dtype: fire_crab_ods::format::dtype::LONG,
                             len: 4,
                             charset: 0,
-                            coll: 0
-                        };
+                            coll: 0, scale: NO_SCALE };
                         width
                     ];
                     for (slot, item) in &w.map {
@@ -13818,6 +13873,110 @@ impl<'a> Exec<'a> {
         let rel = resolve_relation(self.file, self.page_size, relation)
             .ok_or_else(|| format!("relation {} not found", relation))?;
         Ok((rel, recno, row))
+    }
+
+    /// COALESCE, MAXVALUE and MINVALUE give a value of the list's common
+    /// type (makeFromList, then a move): over CHARs alone a CHAR of the
+    /// longest, the value padded to it - `MINVALUE('a', 'bc')` is `'a '`;
+    /// over exact numbers the longest scale - `COALESCE(1, 2.50)` is
+    /// `1.00`; a double beside any number makes a double.
+    fn of_list_type(&mut self, args: &[Expr], v: Value) -> Result<Value, String> {
+        if matches!(v, Value::Null) {
+            return Ok(v);
+        }
+        // (a tree copied for one use is not kept: [Exec::called_once])
+        let at = args.as_ptr() as usize;
+        let form = match self.list_forms.get(&at).filter(|_| self.copies == 0) {
+            Some(f) => *f,
+            None => {
+                let f = self.list_form(args);
+                if self.copies == 0 {
+                    self.list_forms.insert(at, f);
+                }
+                f
+            }
+        };
+        let exact = matches!(v, Value::Int(_) | Value::Scaled(..) | Value::Rounded(..) | Value::Int128(..));
+        Ok(match (form, v) {
+            (ListForm::AsIs, v) => v,
+            (ListForm::Chars(n), Value::Text(mut s)) => {
+                let have = s.chars().count();
+                s.extend(std::iter::repeat(' ').take(n.saturating_sub(have)));
+                Value::Text(s)
+            }
+            (ListForm::Exact(to), v) if exact => {
+                let (raw, scale) = num_parts(&v).ok_or("a list's value is no number")?;
+                if scale == to {
+                    return Ok(v);
+                }
+                let r = exe_rescale(raw, scale, to).ok_or("integer overflow")?;
+                if matches!(v, Value::Int128(..)) { Value::Int128(r, to) } else { mk_num(r, to) }
+            }
+            (ListForm::Approx(double), v) if exact => {
+                let (raw, scale) = num_parts(&v).ok_or("a list's value is no number")?;
+                let f = format!("{raw}e{scale}").parse::<f64>().map_err(|e| e.to_string())?;
+                if double { Value::Double(f) } else { Value::Float(f as f32) }
+            }
+            (ListForm::Approx(true), Value::Float(f)) => Value::Double(f as f64),
+            (ListForm::Dec, v) if !matches!(v, Value::Float(_) | Value::Double(_)) => v,
+            (ListForm::Unknown | ListForm::Dec, _) => return Err("a list of a type not derived - unconverted".into()),
+            (_, v) => v,
+        })
+    }
+
+    fn list_form(&self, args: &[Expr]) -> ListForm {
+        use fire_crab_ods::format::dtype;
+        let mut form = None;
+        let mut utf8 = None;
+        for a in args {
+            if matches!(a, Expr::Null | Expr::Literal(Value::Null)) {
+                continue;
+            }
+            let Some(d) = self.desc_of(a) else { return ListForm::Unknown };
+            let of = match d.dtype {
+                dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128 if d.scale != NO_SCALE => ListForm::Exact(d.scale),
+                dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128 => ListForm::Unknown,
+                dtype::REAL => ListForm::Approx(false),
+                dtype::DOUBLE => ListForm::Approx(true),
+                dtype::DEC64 | dtype::DEC128 => ListForm::Dec,
+                dtype::TEXT => {
+                    let wide = d.charset == fire_crab_ods::intl::CS_UTF8;
+                    // UTF8 beside a single-byte set has another length (measured)
+                    if utf8.replace(wide).is_some_and(|u| u != wide) {
+                        return ListForm::Unknown;
+                    }
+                    let bpc = fire_crab_ods::intl::bytes_per_char(d.charset).max(1) as usize;
+                    ListForm::Chars(match a {
+                        Expr::Literal(Value::Text(l)) => l.chars().count(),
+                        _ => d.len / bpc,
+                    })
+                }
+                _ => ListForm::AsIs,
+            };
+            form = Some(match (form, of) {
+                (None, f) => f,
+                (Some(ListForm::AsIs), _) | (_, ListForm::AsIs) => ListForm::AsIs,
+                (Some(ListForm::Chars(a)), ListForm::Chars(b)) => ListForm::Chars(a.max(b)),
+                // text beside a number: a text, the value as it is
+                (Some(ListForm::Chars(_)), _) | (_, ListForm::Chars(_)) => ListForm::AsIs,
+                (Some(ListForm::Unknown), _) | (_, ListForm::Unknown) => ListForm::Unknown,
+                (Some(ListForm::Exact(a)), ListForm::Exact(b)) => ListForm::Exact(a.min(b)),
+                (Some(ListForm::Dec), _) | (_, ListForm::Dec) => ListForm::Dec,
+                (Some(ListForm::Approx(a)), ListForm::Approx(b)) => ListForm::Approx(a || b),
+                (Some(ListForm::Approx(a)), _) | (_, ListForm::Approx(a)) => ListForm::Approx(a),
+            });
+        }
+        form.unwrap_or(ListForm::AsIs)
+    }
+
+    fn desc_of(&self, e: &Expr) -> Option<SlotDesc> {
+        let of = |frames: &[StreamFrame]| expr_desc(self.file, self.page_size, &self.msg_slots, &self.var_slots, frames, e);
+        of(&self.frames).or_else(|| {
+            // a column of the row a cursor stands on ([Exec::eval_of_cursor])
+            let mut all = self.frames.clone();
+            all.extend(self.cursors.values().filter_map(|c| c.at.as_ref()).flatten().cloned());
+            (all.len() > self.frames.len()).then(|| of(&all)).flatten()
+        })
     }
 
     /// The type of an expression where its VALUE does not say it - an
@@ -16358,10 +16517,10 @@ impl<'a> Exec<'a> {
     fn counted(agg: &Aggregate, n: i64) -> (Vec<Vec<Value>>, Option<Vec<SlotDesc>>) {
         let width = agg.map.iter().map(|(s, _)| *s as usize + 1).max().unwrap_or(0);
         let mut row = vec![Value::Null; width];
-        let mut descs = vec![SlotDesc { dtype: fire_crab_ods::format::dtype::LONG, len: 4, charset: 0, coll: 0 }; width];
+        let mut descs = vec![SlotDesc { dtype: fire_crab_ods::format::dtype::LONG, len: 4, charset: 0, coll: 0, scale: NO_SCALE }; width];
         for (slot, _) in &agg.map {
             row[*slot as usize] = Value::Int(n);
-            descs[*slot as usize] = SlotDesc { dtype: fire_crab_ods::format::dtype::INT64, len: 8, charset: 0, coll: 0 };
+            descs[*slot as usize] = SlotDesc { dtype: fire_crab_ods::format::dtype::INT64, len: 8, charset: 0, coll: 0, scale: NO_SCALE };
         }
         // (the general path stamps no descriptors when the source had no
         // row - the same here)
@@ -16558,23 +16717,23 @@ impl<'a> Exec<'a> {
         }
         let width = agg.map.iter().map(|(s, _)| *s as usize + 1).max().unwrap_or(0);
         let mut out = vec![Value::Null; width];
-        let mut stamped = vec![SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0 }; width];
+        let mut stamped = vec![SlotDesc { dtype: dtype::LONG, len: 4, charset: 0, coll: 0, scale: NO_SCALE }; width];
         for ((slot, item), at) in agg.map.iter().zip(items) {
             let MapItem::Agg(verb, _) = item else { continue };
-            let big = SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0 };
+            let big = SlotDesc { dtype: dtype::INT64, len: 8, charset: 0, coll: 0, scale: 0 };
             let (value, desc) = match at {
                 None => (Value::Int(rows), big),
                 Some(at) => {
                     let (t, d) = (&totals[at], &descs[fids[at]]);
                     let number = |n: Option<i128>| n.map_or(Value::Null, |n| mk_num(n, d.scale));
-                    let own = SlotDesc { dtype: d.dtype, len: d.length as _, charset: 0, coll: 0 };
+                    let own = SlotDesc { dtype: d.dtype, len: d.length as _, charset: 0, coll: 0, scale: d.scale };
                     match *verb {
                         blr::AGG_COUNT2 => (Value::Int(t.n), big),
                         blr::AGG_TOTAL => match d.dtype {
-                            dtype::INT64 => (number((t.n > 0).then_some(t.sum)), SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0 }),
-                            _ => (number((t.n > 0).then_some(t.sum)), big),
+                            dtype::INT64 => (number((t.n > 0).then_some(t.sum)), SlotDesc { dtype: dtype::INT128, len: 16, charset: 0, coll: 0, scale: d.scale }),
+                            _ => (number((t.n > 0).then_some(t.sum)), SlotDesc { scale: d.scale, ..big }),
                         },
-                        blr::AGG_AVERAGE => (number((t.n > 0).then(|| t.sum / t.n as i128)), big),
+                        blr::AGG_AVERAGE => (number((t.n > 0).then(|| t.sum / t.n as i128)), SlotDesc { scale: d.scale, ..big }),
                         blr::AGG_MIN => (number(t.least), own),
                         _ => (number(t.most), own),
                     }
@@ -16675,14 +16834,20 @@ impl<'a> Exec<'a> {
             .unwrap_or(0)
             .max(agg.group_by.len());
         let agg_descs: Option<Vec<SlotDesc>> = (|| {
-            let frames = source_bindings.first()?;
+            let typed;
+            let frames = match source_bindings.first() {
+                Some(f) => f,
+                None => {
+                    typed = type_frames(self.file, self.page_size, &self.msg_slots, &self.var_slots, &[], &agg.source.stream);
+                    &typed
+                }
+            };
             let mut stamped = vec![
                 SlotDesc {
                     dtype: fire_crab_ods::format::dtype::LONG,
                     len: 4,
                     charset: 0,
-                    coll: 0
-                };
+                    coll: 0, scale: NO_SCALE };
                 width
             ];
             for (slot, item) in &agg.map {
@@ -17510,7 +17675,7 @@ impl<'a> Exec<'a> {
                         break;
                     }
                 }
-                out
+                self.of_list_type(ops, out)?
             }
             Expr::GenId(name, step) => {
                 let (id, increment) = self.generator_by_name(name)?;
@@ -18107,7 +18272,8 @@ impl<'a> Exec<'a> {
             }
             Expr::SysFn(name, args) => {
                 let vals = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
-                sys_fn(name, &vals)?
+                let v = sys_fn(name, &vals)?;
+                if matches!(name.as_str(), "MAXVALUE" | "MINVALUE") { self.of_list_type(args, v)? } else { v }
             }
             Expr::Variable(n) => self
                 .variables

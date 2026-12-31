@@ -904,7 +904,7 @@ pin  '16 ... through a derived table' 'SELECT * FROM (SELECT X, Z FROM VK);' \
 pin  '16 a computed column likewise' 'SELECT C, C2 FROM TK;' \
      'C C2|0.10000000000000001 0.10000000000000001'
 rec  '16 RECORDED a view with a double literal beside a DECFLOAT is refused' 'SELECT X FROM VK2;' \
-     'X|0.10000000000000001' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
+     'X|0.10000000000000001' 'X|Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
 pin  '16 an inner join key: a NaN meets only a NaN of its own form' 'SELECT N1.ID, N2.ID FROM TJ N1 JOIN TJ N2 ON N1.A16 = N2.B16 ORDER BY 1, 2;' \
      'ID ID|1 2|4 4|5 1|5 5'
 pin  '16 ... never a number' 'SELECT N1.ID, N2.ID FROM TJ N1 JOIN TJ N2 ON N1.A16 = N2.I ORDER BY 1, 2;' \

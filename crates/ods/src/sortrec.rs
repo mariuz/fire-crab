@@ -444,7 +444,12 @@ pub struct SlotDesc {
     pub len: usize,
     pub charset: u8,
     pub coll: u8,
+    /// an exact number's scale; [NO_SCALE] where it is not derived
+    pub scale: i8,
 }
+
+/// See [SlotDesc::scale].
+pub const NO_SCALE: i8 = i8::MIN;
 
 impl SlotDesc {
     /// The text type word (charset + collation), as sub_type carries it.
