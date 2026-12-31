@@ -471,9 +471,12 @@ tests that met one:
       (`corr_whole_text` takes one table and plain conjuncts).
 - [ ] In a branch of a MERGE: `IIF(EXISTS (..), ..)` and `CASE WHEN EXISTS (..)` as a value, `IN (<a UNION>)` and a subquery in
       RETURNING are not compiled. A `?` of a subquery that no row asks for is converted all the same (`U.N < 'x'` raises here).
-- [ ] QUOTED COLUMN NAMES WITH PUNCTUATION: a table may be called anything (`oddnames`), a column holding a bracket, comma, dot,
-      colon or question mark is refused in most statements (`SELECT "a.b"`, `INSERT INTO T("a,b")`, `ALTER TABLE .. ADD`): of
-      1456 answers over 91 names 685 are not served.
+- [x] QUOTED NAMES WITH PUNCTUATION AND SPACES (2026-12-31, `qa/serve-real-namesql.sh`): of 1456 answers over 91 names 685 were not
+      served, all are now, and backups of such files restore both ways. Left: a FOR SELECT cursor with such a name in a trigger that is
+      interpreted; an error over a renamed table names the constraint's index (`RDB$3`) where the engine names `CHECK_2`.
+- [ ] A text literal in a trigger's or a procedure's body: the engine records a dependency on the character set (`UTF8`), this server none.
+- [ ] `RDB$GET_CONTEXT` under a UTF8 attachment is described as 1020 bytes, 255 on the engine. `GRANT SELECT (<column>)` is refused by
+      both, here without the engine's "Token unknown".
 - [ ] A `?` in a subquery over one derived table (`FROM (SELECT ..) D WHERE EXISTS (.. U.N < ?)`), and in subqueries of both the
       select list and the WHERE of a join.
 - [ ] `CAST(<a BLR blob> AS BLOB SUB_TYPE 0)` gives the readable text of the BLR; the engine gives the bytes.

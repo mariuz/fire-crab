@@ -71,6 +71,34 @@ impl<'a> TipChain<'a> {
         page.state((id as usize) % self.per_page)
     }
 
+    /// The first transaction at `from` or later, before `to`, that is
+    /// active or in limbo ([TipPage::next_undecided]). Not told to
+    /// [crate::memo]: for what is asked of the file as it stands.
+    pub fn next_undecided(&self, from: u64, to: u64) -> Option<u64> {
+        let per = self.per_page as u64;
+        let mut at = from;
+        while at < to {
+            let page = at / per;
+            let first = page * per;
+            let end = (to - first).min(per) as usize;
+            if let Some(i) = self.pages.get(page as usize)?.next_undecided((at - first) as usize, end) {
+                return Some(first + i as u64);
+            }
+            at = first + per;
+        }
+        None
+    }
+
+    /// Every such transaction of `from..to`, and its state.
+    pub fn undecided(&self, from: u64, to: u64) -> impl Iterator<Item = (u64, TxState)> + '_ {
+        let mut at = from;
+        std::iter::from_fn(move || {
+            let id = self.next_undecided(at, to)?;
+            at = id + 1;
+            Some((id, self.look(id)?))
+        })
+    }
+
     /// Is any transaction in limbo? A scan stops at a record of one, so an
     /// answer that reads only some of the records has to ask.
     pub fn any_limbo(&self) -> bool {
@@ -426,19 +454,14 @@ impl Snapshot {
             .unwrap_or(0);
         let mut active = Vec::new();
         if let Some(tips) = TipChain::read(file, page_size) {
-            for tx in 1..limit {
-                match tips.state(tx) {
-                    Some(TxState::Active) | Some(TxState::Limbo) => active.push(tx),
-                    _ => {}
-                }
-            }
+            active.extend(tips.undecided(1, limit).map(|(id, _)| id));
         }
         Snapshot { limit, active, committed_own: Vec::new(), hold: None }
     }
 
     /// Was transaction `tx` committed as of this snapshot?
     pub fn sees(&self, tx: u64) -> bool {
-        (tx < self.limit && !self.active.contains(&tx)) || self.committed_own.contains(&tx)
+        (tx < self.limit && self.active.binary_search(&tx).is_err()) || self.committed_own.contains(&tx)
     }
 }
 
@@ -689,9 +712,7 @@ pub fn limbo_ids(file: &crate::Image, page_size: usize) -> Vec<u64> {
     let next = crate::page_at(file, page_size, 0).and_then(|hdr| hdr.get(40..48))
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
         .unwrap_or(0);
-    (1..=next)
-        .filter(|id| tips.state(*id) == Some(TxState::Limbo))
-        .collect()
+    tips.undecided(1, next + 1).filter(|(_, s)| *s == TxState::Limbo).map(|(id, _)| id).collect()
 }
 
 /// Is there a version of this chain the reader counts, and is it a row?

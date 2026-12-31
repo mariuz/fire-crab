@@ -263,9 +263,10 @@ pub fn update_oldest(
             // them). With OIT = D - 1 the sweep collects them.
             oit = oit.saturating_sub(1).max(stored_oit);
         }
-        while oat <= last && chain.state(oat) != Some(crate::tip::TxState::Active) {
-            oat += 1;
-        }
+        oat = chain
+            .undecided(oat, last + 1)
+            .find(|(_, state)| *state == crate::tip::TxState::Active)
+            .map_or(oat.max(last + 1), |(id, _)| id);
     }
     // CLAMPED to the stored next-transaction field. This server stores
     // the LAST id assigned there where the engine stores the next to

@@ -64,11 +64,39 @@ impl<'a> TipPage<'a> {
         self.bits.iter().any(|b| b & 0x55 & !(b >> 1) != 0)
     }
 
+    /// The first transaction at `from` or later, before `to`, that is
+    /// active or in limbo. A file's transactions have nearly all ended:
+    /// they are passed 32 at a time.
+    pub fn next_undecided(&self, from: usize, to: usize) -> Option<usize> {
+        let mut at = from;
+        while at < to {
+            let word = at / 32;
+            let bytes = self.bits.get(word * 8..).filter(|b| !b.is_empty())?;
+            // (past the array's end there is nothing undecided)
+            let mut eight = [0xFFu8; 8];
+            let n = bytes.len().min(8);
+            eight[..n].copy_from_slice(&bytes[..n]);
+            let left = undecided_in(u64::from_le_bytes(eight)) >> ((at % 32) * 2);
+            if left != 0 {
+                let found = at + left.trailing_zeros() as usize / 2;
+                return (found < to).then_some(found);
+            }
+            at = (word + 1) * 32;
+        }
+        None
+    }
+
     /// The state of the transaction at `index` WITHIN this page
     /// (i.e. transaction id modulo transactions_per_page).
     pub fn state(&self, index: usize) -> Option<TxState> {
         self.bits.get(index / 4).map(|b| state_in(*b, (index % 4) * 2))
     }
+}
+
+/// Of eight bytes of the array, a bit (the low one of its pair) for each
+/// transaction that has not ended: 00 active, 01 limbo.
+fn undecided_in(word: u64) -> u64 {
+    !(word >> 1) & 0x5555_5555_5555_5555
 }
 
 /// The state at `shift` (0, 2, 4 or 6) of one byte of the array.
@@ -161,6 +189,29 @@ mod tests {
         assert_eq!(tip.state(2), Some(TxState::Limbo));
         assert_eq!(tip.state(3), Some(TxState::Active));
         assert_eq!(tip.state(4), Some(TxState::Committed));
+    }
+
+    /// The scan by words finds what a look at every transaction finds,
+    /// from and up to any place, a short last word included.
+    #[test]
+    fn the_undecided_are_found_by_words() {
+        let mut seed = 7u32;
+        for sparse in [false, true] {
+            let mut page = vec![0u8; TIP_TRANSACTIONS_OFFSET + 45];
+            page[0] = 3;
+            for b in &mut page[TIP_TRANSACTIONS_OFFSET..] {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                *b = if sparse && seed >> 16 & 15 != 0 { 0xFF } else { (seed >> 16) as u8 };
+            }
+            let tip = TipPage::decode(&page).unwrap();
+            let n = 45 * 4;
+            for from in 0..=n {
+                for to in from..=n + 40 {
+                    let slow = (from..to).find(|&i| matches!(tip.state(i), Some(TxState::Active | TxState::Limbo)));
+                    assert_eq!(tip.next_undecided(from, to), slow, "{from}..{to}");
+                }
+            }
+        }
     }
 
     #[test]

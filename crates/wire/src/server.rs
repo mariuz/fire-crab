@@ -6112,7 +6112,11 @@ impl Database {
         }
         Some(fire_crab_ods::tra::Snapshot {
             limit: u64::MAX,
-            active: self.autonomous_ids.iter().map(|&id| u64::from(id)).collect(),
+            active: {
+                let mut ids: Vec<u64> = self.autonomous_ids.iter().map(|&id| u64::from(id)).collect();
+                ids.sort_unstable();
+                ids
+            },
             committed_own: Vec::new(),
             hold: None,
         })

@@ -214,6 +214,19 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-31 — quoted names of any characters (`ods`, `dsql`, `wire`)
+
+- A QUOTED NAME MAY HOLD ANYTHING: a dot, a comma, a bracket, a colon, a quote, a space, a leading blank. `SELECT "a.b"`,
+  `INSERT INTO T("a,b")`, `ALTER TABLE .. ADD "Price (EUR)"` were refused or read as something else: of 1456 answers over 91 names 685
+  were not the engine's. The many scans of a statement's text took such characters for syntax. A name of that kind now travels inside
+  the process with its ASCII characters written as private-use ones (`names.rs`), which no scan stops at; it is bare again in the file,
+  in BLR, in every answer and in a position an error names. The gate `namesql` also looks for the inner form in the files.
+- A panic on slicing a statement inside a character of several bytes, in two places: any name outside ASCII could reach them.
+- An index, a CHECK or a view over such a name restores from a backup, in both directions. A role named `"r.d"` is found when the
+  attachment asks for it, and `RDB$ROLE_IN_USE` knows it.
+- THE START OF A TRANSACTION LOOKED AT EVERY TRANSACTION SINCE THE FILE WAS MADE, one by one. The inventory is passed 32 at a time
+  (`TipPage::next_undecided`): with 130,000 of them behind, a one-row read with its commit takes 1.0 ms, 3.3 before.
+
 ## v0.5.95 — 2026-12-31
 
 A stored function sees what its caller wrote before it. Parameters of a UNION's branches
