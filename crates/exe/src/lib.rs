@@ -6393,7 +6393,7 @@ fn expr_desc(
     use fire_crab_ods::format::dtype;
     match e {
         Expr::Field(c, name) => {
-            let f = frames.iter().find(|f| f.context == *c)?;
+            let f = frames.iter().rfind(|f| f.context == *c)?;
             let rel = f.relation.as_ref()?;
             let rel_id = resolve_relation(file, page_size, rel)?;
             if name == DB_KEY {
@@ -6415,7 +6415,7 @@ fn expr_desc(
                 coll: fire_crab_ods::intl::collation_id(d.sub_type), scale: d.scale })
         }
         Expr::Fid(c, slot) => {
-            let f = frames.iter().find(|f| f.context == *c)?;
+            let f = frames.iter().rfind(|f| f.context == *c)?;
             let stamped = f.slot_descs.as_ref()?;
             stamped.get(*slot as usize).copied()
         }
@@ -13880,7 +13880,7 @@ impl<'a> Exec<'a> {
     /// longest, the value padded to it - `MINVALUE('a', 'bc')` is `'a '`;
     /// over exact numbers the longest scale - `COALESCE(1, 2.50)` is
     /// `1.00`; a double beside any number makes a double.
-    fn of_list_type(&mut self, args: &[Expr], v: Value) -> Result<Value, String> {
+    fn of_list_type(&mut self, args: &[Expr], v: Value, coalesce: bool) -> Result<Value, String> {
         if matches!(v, Value::Null) {
             return Ok(v);
         }
@@ -13889,7 +13889,7 @@ impl<'a> Exec<'a> {
         let form = match self.list_forms.get(&at).filter(|_| self.copies == 0) {
             Some(f) => *f,
             None => {
-                let f = self.list_form(args);
+                let f = self.list_form(args, coalesce);
                 if self.copies == 0 {
                     self.list_forms.insert(at, f);
                 }
@@ -13924,7 +13924,7 @@ impl<'a> Exec<'a> {
         })
     }
 
-    fn list_form(&self, args: &[Expr]) -> ListForm {
+    fn list_form(&self, args: &[Expr], coalesce: bool) -> ListForm {
         use fire_crab_ods::format::dtype;
         let mut form = None;
         let mut utf8 = None;
@@ -13941,8 +13941,9 @@ impl<'a> Exec<'a> {
                 dtype::DEC64 | dtype::DEC128 => ListForm::Dec,
                 dtype::TEXT => {
                     let wide = d.charset == fire_crab_ods::intl::CS_UTF8;
-                    // UTF8 beside a single-byte set has another length (measured)
-                    if utf8.replace(wide).is_some_and(|u| u != wide) {
+                    // COALESCE counts characters whatever the sets; MAXVALUE over
+                    // UTF8 and a single-byte set has another length (measured)
+                    if utf8.replace(wide).is_some_and(|u| u != wide) && !coalesce {
                         return ListForm::Unknown;
                     }
                     let bpc = fire_crab_ods::intl::bytes_per_char(d.charset).max(1) as usize;
@@ -17675,7 +17676,7 @@ impl<'a> Exec<'a> {
                         break;
                     }
                 }
-                self.of_list_type(ops, out)?
+                self.of_list_type(ops, out, true)?
             }
             Expr::GenId(name, step) => {
                 let (id, increment) = self.generator_by_name(name)?;
@@ -18273,7 +18274,7 @@ impl<'a> Exec<'a> {
             Expr::SysFn(name, args) => {
                 let vals = args.iter().map(|a| self.eval(a)).collect::<Result<Vec<_>, _>>()?;
                 let v = sys_fn(name, &vals)?;
-                if matches!(name.as_str(), "MAXVALUE" | "MINVALUE") { self.of_list_type(args, v)? } else { v }
+                if matches!(name.as_str(), "MAXVALUE" | "MINVALUE") { self.of_list_type(args, v, false)? } else { v }
             }
             Expr::Variable(n) => self
                 .variables

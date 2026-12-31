@@ -31,6 +31,14 @@ for e in ["coalesce(a,b)","coalesce(b,a)","coalesce(a,'zz')","coalesce(null,a,b)
   for q in (f"select {e}||'|' from h where id=1", f"select {e}||'|' from h where id=2", f"insert into g select {e}||'|' from h where id=1 returning x", f"select char_length({e}) from h where id=1", f"select id from h where {e}||'|'='a  |'"):
     try: x.execute(q); v=x.fetchone(); print(q,'->',repr(v and v[0]))
     except DatabaseError as z: print(q,'-> E'+str(z.sqlstate))
+# in a body: columns of three sets, a computed one, read through a cursor
+for n, cs in enumerate(("NONE", "UTF8", "WIN1252")):
+  x.execute(f"create table k{n}(id int primary key, a char(1) character set {cs}, b char(3) character set {cs}, v varchar(4) character set {cs}, m int, s numeric(9,2), tot computed by (m*s))"); c.commit()
+  x.execute(f"insert into k{n}(id,a,b,v,m,s) values(1,'a','bcd','v',2,3)"); x.execute(f"insert into k{n}(id) values(2)"); c.commit()
+  for e in ("coalesce(q.a,'zz')","coalesce(q.b,'zz')","coalesce('zz',q.b)","coalesce(q.a,'zzzzzzz')","coalesce(q.a,q.b)","coalesce(q.a,'')","coalesce(q.a,q.v)","coalesce(upper(q.a),'zz')","coalesce(q.tot,1)","coalesce(0,q.tot)","coalesce(q.m,q.tot)"):
+    try:
+      x.execute(f"execute block returns(m varchar(60)) as begin for select id,a,b,v,m,tot from k{n} order by id as cursor q do begin m={e}||'|'; insert into g values(:m); suspend; end end"); print(cs,e,'->',[str(z[0]) for z in x.fetchall()])
+    except DatabaseError as z: print(cs,e,'-> E'+str(z.sqlstate))
 for e in G:
   for w in ("","where 1=0","group by id","where 1=0 group by id"):
     r=[]

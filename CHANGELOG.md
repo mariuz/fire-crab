@@ -251,7 +251,7 @@ The upstream suite: 1271 of 2893.
 - `BETWEEN :A AND :B` and `IN (:A, :B)` in compiled code read the index; they read the whole table. 300 such lookups in
   20,000 rows 3,460 -> 4 ms.
 
-- Gates `procrows` and `listtypes` (6,627 answers of value lists; 426 are known to differ, 501 before); 235 statements
+- Gates `procrows` and `listtypes` (6,660 answers of value lists; 426 are known to differ, 501 before); 235 statements
   more in `callseen`.
 - The documents: the README, the roadmap, the subsystem map, the QA page and TODO.md rewritten to what holds today. The
   frozen history and ledger of the roadmap and the old conversion plan are removed (they are in v0.5.97), and the entries
