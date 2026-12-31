@@ -635,7 +635,8 @@ pub enum Stmt {
     /// what a MERGE does to each pair its loop makes: the branches, whose
     /// writes are of the loop's own target. The parser's wrapper, no
     /// statement of the BLR
-    Merge(Box<Stmt>),
+    /// (`true`: a branch holds a subquery)
+    Merge(Box<Stmt>, bool),
     /// [Stmt::Modify] or [Stmt::Erase] of the record a loop AROUND it
     /// stands on: `.. WHERE CURRENT OF`
     Positioned(Box<Stmt>),
@@ -770,7 +771,7 @@ fn assigned_in(s: &Stmt, out: &mut std::collections::HashSet<u16>) {
             assigned_in(body, out);
         }
         Stmt::Begin(list) | Stmt::Fetch(_, _, list) => list.iter().for_each(|x| assigned_in(x, out)),
-        Stmt::Label(_, x) | Stmt::For(_, _, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Merge(x) | Stmt::Positioned(x) => {
+        Stmt::Label(_, x) | Stmt::For(_, _, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Merge(x, _) | Stmt::Positioned(x) => {
             assigned_in(x, out)
         }
         Stmt::If(_, then, els) => {
@@ -801,6 +802,11 @@ struct LoopFacts {
     walks: bool,
     /// the condition, less the subqueries worked out once for the loop
     again: std::sync::Arc<str>,
+    /// one relation, whatever its condition calls or its body writes
+    one: bool,
+    /// the functions the query calls (one of a nested declaration without
+    /// a package)
+    calls: Vec<(Option<String>, String)>,
 }
 
 fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
@@ -808,14 +814,23 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     // (a derived table is an Rse, an EXISTS and its like hold one)
     let walks = !["Function(", "GenId(", "Any(", "UniqueRse(", "Quantified {", "Via("].iter().any(|w| text.contains(w));
     let body_text = format!("{:?}", body);
-    let own_write = matches!(body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(_) | Stmt::Store { .. });
+    let own_write = matches!(body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(..) | Stmt::Store { .. });
     let outside = own_write || rse.lock || text.contains("Function(");
-    let simple = !outside
-        && matches!(rse.stream, Stream::Relation { .. })
+    let one = matches!(rse.stream, Stream::Relation { .. })
         && !rse.singular
         && rse.first.is_none()
         && rse.skip.is_none()
         && rse.project.is_empty();
+    let simple = !outside && one;
+    let mut calls = Vec::new();
+    for (i, _) in text.match_indices("Function(\"") {
+        let mut names = text[i + "Function(".len()..].split('"').skip(1).step_by(2).map(str::to_string);
+        let first = names.next().unwrap_or_default();
+        match text[..i].ends_with("Sub") {
+            true => calls.push((None, first)),
+            false => calls.push((Some(first), names.next().unwrap_or_default())),
+        }
+    }
     let mut assigned = Default::default();
     assigned_in(body, &mut assigned);
     // (a subquery's value that is the loop's own does not move)
@@ -831,7 +846,7 @@ fn loop_facts(rse: &Rse, body: &Stmt) -> LoopFacts {
     let suspends = body_text.contains("Send(");
     let moving = moving || writes && suspends && again.contains("Union {");
     let again = again.into();
-    LoopFacts { outside, simple, moving, suspends, writes, walks, again }
+    LoopFacts { outside, simple, moving, suspends, writes, walks, again, one, calls }
 }
 
 /// A record's version: the request's own, erased (`Some(None)`), or none of
@@ -2802,8 +2817,9 @@ impl<'a> P<'a> {
                 }
                 let subquery = self.rses != before;
                 // (a trigger's: worked out before the store, and for a loop's
-                // every row before its first - [Exec::ready])
-                if subquery && !upsert && !self.trigger {
+                // every row before its first - [Exec::ready]; a MERGE's reads the
+                // tables as it began with them - [Exec::begun])
+                if subquery && !upsert && !self.trigger && !self.merging {
                     return Err("a subquery among an INSERT's values unconverted".into());
                 }
                 let ret = if verb == blr::STORE2 { self.returning(context)? } else { Vec::new() };
@@ -3031,11 +3047,12 @@ impl<'a> P<'a> {
         self.merging = around;
         self.loops.truncate(depth);
         let body = body?;
-        if self.rses != before {
-            return Err("a subquery in a MERGE's branch unconverted".into());
+        let reads = self.rses != before;
+        if reads && returns_subquery(&body) {
+            return Err("a subquery in a MERGE's RETURNING unconverted".into());
         }
         self.writes = true;
-        Ok(Stmt::For(None, rse, Box::new(Stmt::Merge(Box::new(body)))))
+        Ok(Stmt::For(None, rse, Box::new(Stmt::Merge(Box::new(body), reads))))
     }
 
     /// What a writing loop does to each record of `rse`: blr_modify or
@@ -6069,7 +6086,7 @@ impl FieldWalker {
     fn stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Begin(v) => v.iter().for_each(|x| self.stmt(x)),
-            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Positioned(x) | Stmt::Merge(x) => self.stmt(x),
+            Stmt::Label(_, x) | Stmt::Send(_, x) | Stmt::Loop(_, x) | Stmt::Savepoint(x) | Stmt::Positioned(x) | Stmt::Merge(x, _) => self.stmt(x),
             Stmt::For(_, r, b) => {
                 if let Some(loops) = &mut self.loops {
                     loops.insert(r as *const Rse as usize, (loop_facts(r, b).into(), reads_of(r)));
@@ -8240,6 +8257,32 @@ struct Table {
     fids: std::collections::HashMap<String, usize>,
 }
 
+/// What a statement reads the tables by: the request's writes, and what is
+/// kept of what was read ([Exec::begun]).
+#[derive(Default)]
+struct Seen {
+    overlay: Overlay,
+    stored: std::collections::BTreeSet<u16>,
+    written_keys: std::collections::HashMap<(u16, usize), Option<WrittenKeys>>,
+    kept: KeptReads,
+}
+
+/// The rows and values of subqueries kept for the rows to come.
+#[derive(Default)]
+struct KeptReads {
+    #[allow(clippy::type_complexity)]
+    invariant_rows: std::collections::HashMap<usize, Option<std::rc::Rc<Vec<Vec<StreamFrame>>>>>,
+    any_probes: std::collections::HashMap<usize, Option<std::rc::Rc<AnyProbe>>>,
+    any_seen: std::collections::HashMap<usize, u32>,
+    fixed_values: std::collections::HashMap<usize, (Vec<Value>, Value)>,
+}
+
+/// A stored function as a request calls it, read once ([memo]).
+struct Called {
+    routine: SubRoutine,
+    deterministic: bool,
+}
+
 /// See [Exec::written_keys]: the column's scale, and the records by value.
 struct WrittenKeys {
     scale: i8,
@@ -8339,6 +8382,15 @@ struct Exec<'a> {
     merge_write: bool,
     /// per MERGE running, the target records it has written
     merged: Vec<std::collections::HashSet<u64>>,
+    /// ...and, where its branches hold subqueries, what those see: the
+    /// tables as the request had them when the MERGE began, whatever it and
+    /// its triggers have written since (measured). The one in use changes
+    /// places with the request's own ([Exec::as_begun])
+    begun: Vec<Option<Box<Seen>>>,
+    as_begun: bool,
+    /// the values of the calls the engine makes once in a request
+    /// ([Exec::call_stored]), by the address of the call's name
+    called_once: std::collections::HashMap<usize, (u64, Value)>,
     /// the values of the [Stmt::Modify] about to run, worked out ahead
     ready: Option<Vec<Value>>,
     /// triggers running now, one inside another
@@ -8827,6 +8879,9 @@ fn bind_and_execute_mode_inner(
         store_of_for: false,
         merge_write: false,
         merged: Vec::new(),
+        begun: Vec::new(),
+        as_begun: false,
+        called_once: Default::default(),
         ready: None,
         trigger_depth: 0,
         scratch: None,
@@ -8909,7 +8964,7 @@ fn bind_and_execute_mode_inner(
 fn statement_offsets(body: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], wanted: &[u32]) -> Option<StmtPlaces> {
     fn walk(s: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)], next: &mut usize, wanted: &[u32], out: &mut StmtPlaces) -> Option<()> {
         // (the parser's wrapper has no entry of its own)
-        if let Stmt::Merge(x) = s {
+        if let Stmt::Merge(x, _) = s {
             return walk(x, order, next, wanted, out);
         }
         let (at, kind) = *order.get(*next)?;
@@ -8941,7 +8996,7 @@ fn statement_offsets(body: &Stmt, order: &[(u32, std::mem::Discriminant<Stmt>)],
             }
             Stmt::Assign(..)
             | Stmt::Positioned(_)
-            | Stmt::Merge(_)
+            | Stmt::Merge(..)
             | Stmt::Modify { .. }
             | Stmt::Store { .. }
             | Stmt::Erase { .. }
@@ -9226,6 +9281,16 @@ impl<'a> Exec<'a> {
             input.push(v);
             input.push(Value::Int(if null { -1 } else { 0 }));
         }
+        self.run_routine(std::sync::Arc::as_ptr(&sub) as usize, &sub, input)
+    }
+
+    /// ...with the values of its message 0. `key` tells the routine from the
+    /// others the request runs.
+    fn run_routine(&mut self, key: usize, sub: &SubRoutine, input: Vec<Value>) -> Result<Vec<Value>, String> {
+        let (request, function, name) = (&sub.request, sub.function, &sub.name[..]);
+        // (what a routine that writes nothing leaves of the caller's is as it was)
+        let pure = function && !request.writes;
+        let depth = FN_DEPTH.with(|c| c.get());
         let last = request.messages.iter().map(|(n, _)| *n as usize + 1).max().unwrap_or(0);
         let mut msg_bufs = vec![Vec::new(); last];
         let mut msg_slots = vec![Vec::new(); last];
@@ -9236,7 +9301,6 @@ impl<'a> Exec<'a> {
         if let Some(buf) = msg_bufs.first_mut().filter(|_| !input.is_empty()) {
             *buf = input;
         }
-        let key = std::sync::Arc::as_ptr(&sub) as usize;
         // (the marks are set once for the whole request)
         let (needs, marked) = self
             .sub_needs
@@ -9254,7 +9318,20 @@ impl<'a> Exec<'a> {
             self.frames.iter().filter(|f| f.recno.is_some()).filter_map(|f| f.relation.as_ref().map(|r| r.to_string())).collect();
         self.cursor_relations.extend(around);
         // (what was kept of a stream's rows may hang on the arguments)
-        self.forget_reads();
+        let mut kept = KeptReads::default();
+        match pure {
+            true => self.change_kept(&mut kept),
+            false => self.forget_reads(),
+        }
+        let around = (
+            std::mem::replace(&mut self.of_loop, false),
+            std::mem::replace(&mut self.store_of_for, false),
+            std::mem::replace(&mut self.merge_write, false),
+            self.ready.take(),
+            std::mem::take(&mut self.var_defaults),
+            std::mem::replace(&mut self.trigger_action, 0),
+            std::mem::replace(&mut self.write_scan, false),
+        );
         let saved = (
             std::mem::take(&mut self.frames),
             std::mem::replace(&mut self.variables, vec![Value::Null; request.declares]),
@@ -9299,7 +9376,11 @@ impl<'a> Exec<'a> {
         self.caught = saved.10;
         self.cursors = saved.11;
         self.cursor_relations.truncate(cursors);
-        self.forget_reads();
+        (self.of_loop, self.store_of_for, self.merge_write, self.ready, self.var_defaults, self.trigger_action, self.write_scan) = around;
+        match pure {
+            true => self.change_kept(&mut kept),
+            false => self.forget_reads(),
+        }
         if let Err(e) = ran {
             SUB_TRAIL.with(|t| t.borrow_mut().push((function, name.to_string(), stopped_at)));
             return Err(e);
@@ -9309,6 +9390,66 @@ impl<'a> Exec<'a> {
             .chunks_exact(2)
             .map(|pair| if matches!(pair[1], Value::Int(f) if f != 0) { Value::Null } else { pair[0].clone() })
             .collect())
+    }
+
+    /// A stored function's value: its request run inside this one, over the
+    /// tables AS THEY ARE - what the statement calling it has written so far
+    /// among them, though a subquery beside the call does not see that
+    /// (measured, a call inside a MERGE's subquery too).
+    fn call_stored(&mut self, pkg: &str, name: &str, args: &[Expr]) -> Result<Value, String> {
+        // bound recursion the way the source interpreter's psql_depth_guard
+        // (server.rs, LIMIT 48) does: fc REFUSES a body that recurses too deep
+        // rather than match the engine's ~1000-deep "Too many concurrent
+        // executions" (a recorded stand-in)
+        if FN_DEPTH.with(|c| c.get()) >= 48 {
+            return Err("too many levels of function recursion".into());
+        }
+        let qname = if pkg.is_empty() { name.to_string() } else { format!("{}.{}", pkg, name) };
+        let (file, ps) = (self.file, self.page_size);
+        let called = fire_crab_ods::memo::memo(file, "exe::called", &qname, || called_function(file, ps, &qname))?;
+        // UdfCallNode::pass2: a DETERMINISTIC one whose arguments read
+        // nothing is called once
+        let once = (called.deterministic && self.copies == 0 && args.iter().all(is_constant)).then_some(name.as_ptr() as usize);
+        let kept = once.and_then(|at| self.called_once.get(&at)).cloned();
+        if let Some((_, v)) = kept.as_ref().filter(|(when, _)| *when == self.write_seq || self.frames.is_empty()) {
+            return Ok(v.clone());
+        }
+        // An argument left out is its parameter's default, and each is
+        // converted to the parameter's type (a value past it raises)
+        let routine = &called.routine;
+        let slots = routine.request.messages.iter().find(|(n, _)| *n == 0).map(|(_, s)| &s[..]).unwrap_or(&[]);
+        let rest = routine.defaults.get(args.len()..).unwrap_or(&[]);
+        let mut input = Vec::with_capacity(slots.len());
+        for (i, slot) in slots.iter().step_by(2).enumerate() {
+            let arg = args.get(i).or_else(|| rest.get(i - args.len()).and_then(|d| d.as_ref()));
+            let arg = arg.ok_or_else(|| format!("function {} called with too few arguments", qname))?;
+            let v = coerce_arg(self.eval(arg)?, slot)?;
+            let null = matches!(v, Value::Null);
+            input.push(v);
+            input.push(Value::Int(if null { -1 } else { 0 }));
+        }
+        if args.len() * 2 > slots.len() {
+            return Err(format!("function {} called with too many arguments", qname));
+        }
+        let begun = self.as_begun;
+        if begun {
+            self.change_seen();
+        }
+        let out = self.run_routine(std::rc::Rc::as_ptr(&called) as usize, routine, input);
+        if begun {
+            self.change_seen();
+        }
+        let v = out?.into_iter().next().unwrap_or(Value::Null);
+        // (how long the engine keeps the value hangs on where the call stands:
+        // in a query's condition, or under an operator of a SET, it is worked
+        // out anew; bare there, and outside any row, it is not - measured. It matters to a function that is not what it says it is)
+        if kept.is_some_and(|(_, was)| was != v) {
+            return Err("a DETERMINISTIC function whose value changed - unconverted".into());
+        }
+        if let Some(at) = once {
+            self.called_once.insert(at, (self.write_seq, v.clone()));
+        }
+        Ok(v)
     }
 
     /// A column of the row an explicit cursor stands on, read outside its
@@ -9764,14 +9905,26 @@ impl<'a> Exec<'a> {
             }
             Stmt::For(label, rse, body) => {
                 self.sort_fields = collect_sort_fields(rse, body);
+                // (a function in a MERGE's conditions sees what the pairs before
+                // have written: they are asked at each)
+                let judged = match (&**body, &rse.boolean) {
+                    (Stmt::Merge(..), Some(b)) => {
+                        let facts = self.facts_of(rse, body);
+                        self.calls_a_reader(&facts)?.then_some(b)
+                    }
+                    _ => None,
+                };
                 // (a join's rows are placed one by one, where nothing the
                 // body does can change which they are)
                 let mut walk = if self.walks(rse, body) { self.join_walk(rse)? } else { None };
                 let bindings = if walk.is_some() {
                     Vec::new()
                 } else {
-                    self.write_scan = matches!(**body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(_));
-                    let bindings = self.open_rse(rse);
+                    self.write_scan = matches!(**body, Stmt::Modify { .. } | Stmt::Erase { .. } | Stmt::Merge(..));
+                    let bindings = match judged {
+                        Some(_) => self.open_unjudged(rse, body),
+                        None => self.open_rse(rse),
+                    };
                     self.write_scan = false;
                     bindings?
                 };
@@ -9793,8 +9946,13 @@ impl<'a> Exec<'a> {
                 self.open_rses.push(reads);
                 self.readings.push(reading);
                 let merges = self.merged.len();
-                if matches!(**body, Stmt::Merge(_)) {
+                if let Stmt::Merge(_, reads) = **body {
                     self.merged.push(Default::default());
+                    // (its first row's branch reads before anything is written)
+                    let begun = (reads && bindings.len() > 1).then(|| {
+                        Box::new(Seen { overlay: self.overlay.clone(), stored: self.stored.clone(), ..Default::default() })
+                    });
+                    self.begun.push(begun);
                 }
                 let direct = matches!(**body, Stmt::Store { .. });
                 let mut ahead = Vec::new();
@@ -9823,7 +9981,7 @@ impl<'a> Exec<'a> {
                     Stream::Relation { name, context } if rse.lock => Some((name.clone(), *context)),
                     _ if rse.lock => {
                         self.cursors_closed(open);
-                        self.merged.truncate(merges);
+                        self.merge_over(merges);
                         return Err("WITH LOCK over a stream that is no relation unconverted".into());
                     }
                     _ => None,
@@ -9843,8 +10001,20 @@ impl<'a> Exec<'a> {
                         Ok(false) => break,
                         Err(e) => {
                             self.cursors_closed(open);
-                            self.merged.truncate(merges);
+                            self.merge_over(merges);
                             return Err(e);
+                        }
+                    }
+                    if let Some(b) = judged {
+                        let holds = self.as_begun(true, |ex| ex.bool_eval(b));
+                        if !matches!(holds, Ok(Some(true))) {
+                            self.frames.truncate(depth);
+                            if let Err(e) = holds {
+                                self.cursors_closed(open);
+                                self.merge_over(merges);
+                                return Err(e);
+                            }
+                            continue;
                         }
                     }
                     // (the walk takes its row off itself, as far as it must)
@@ -9868,7 +10038,7 @@ impl<'a> Exec<'a> {
                             w.leave(self);
                         }
                         self.cursors_closed(open);
-                        self.merged.truncate(merges);
+                        self.merge_over(merges);
                     }
                     r?;
                     if let Some(t) = self.leaving {
@@ -9890,7 +10060,7 @@ impl<'a> Exec<'a> {
                 }
                 self.save_leave(save);
                 self.cursors_closed(open);
-                self.merged.truncate(merges);
+                self.merge_over(merges);
             }
             Stmt::Loop(label, body) => {
                 // blr_loop repeats until interrupted; WHILE's inner
@@ -10047,7 +10217,7 @@ impl<'a> Exec<'a> {
                 result?;
                 self.save_leave(block);
             }
-            Stmt::Merge(inner) => {
+            Stmt::Merge(inner, _) => {
                 self.merge_write = true;
                 let r = self.stmt(inner);
                 self.merge_write = false;
@@ -10145,7 +10315,7 @@ impl<'a> Exec<'a> {
                     // every source reads the row as the loop fetched it
                     let v = match ready.as_mut().and_then(|r| r.next()) {
                         Some(v) => v,
-                        None => self.eval(e)?,
+                        None => self.as_begun(own, |ex| ex.eval(e))?,
                     };
                     let fid = cols
                         .iter()
@@ -10232,7 +10402,7 @@ impl<'a> Exec<'a> {
                 for (e, field) in sets {
                     let v = match ready.as_mut().and_then(|r| r.next()) {
                         Some(v) => v,
-                        None => self.eval(e)?,
+                        None => self.as_begun(own != 0, |ex| ex.eval(e))?,
                     };
                     let fid = cols
                         .iter()
@@ -10323,11 +10493,12 @@ impl<'a> Exec<'a> {
                 self.merge_did(own, (0, 0, 1));
             }
             Stmt::If(cond, then, els) => {
+                let branch = self.merge_write;
                 // a TRUE condition runs the then; FALSE or UNKNOWN (a NULL
                 // condition) runs the else, as the engine does. A leave/
                 // RETURN inside a branch sets self.leaving, which the
                 // enclosing block/loop then observes.
-                if self.bool_eval(cond)? == Some(true) {
+                if self.as_begun(branch, |ex| ex.bool_eval(cond))? == Some(true) {
                     self.stmt(then)?;
                 } else if let Some(e) = els {
                     self.stmt(e)?;
@@ -13081,6 +13252,44 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
+    /// The MERGEs under `merges` are the ones still running.
+    fn merge_over(&mut self, merges: usize) {
+        self.merged.truncate(merges);
+        self.begun.truncate(merges);
+    }
+
+    /// `f` over the tables as the MERGE running saw them when it began, where
+    /// what is evaluated is its branch's (`of_branch`) and reads any.
+    fn as_begun<T>(&mut self, of_branch: bool, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if !of_branch || self.as_begun || !matches!(self.begun.last(), Some(Some(_))) {
+            return f(self);
+        }
+        self.change_seen();
+        let r = f(self);
+        self.change_seen();
+        r
+    }
+
+    /// The tables as they are, and as the MERGE began with them, change places.
+    fn change_seen(&mut self) {
+        let Some(mut seen) = self.begun.last_mut().and_then(|b| b.take()) else { return };
+        std::mem::swap(&mut self.overlay, &mut seen.overlay);
+        std::mem::swap(&mut self.stored, &mut seen.stored);
+        std::mem::swap(&mut self.written_keys, &mut seen.written_keys);
+        self.change_kept(&mut seen.kept);
+        if let Some(b) = self.begun.last_mut() {
+            *b = Some(seen);
+        }
+        self.as_begun = !self.as_begun;
+    }
+
+    fn change_kept(&mut self, kept: &mut KeptReads) {
+        std::mem::swap(&mut self.invariant_rows, &mut kept.invariant_rows);
+        std::mem::swap(&mut self.any_probes, &mut kept.any_probes);
+        std::mem::swap(&mut self.any_seen, &mut kept.any_seen);
+        std::mem::swap(&mut self.fixed_values, &mut kept.fixed_values);
+    }
+
     /// A write of the body's own MERGE is done ([merge_counts]).
     fn merge_did(&self, own: bool, (ins, upd, del): (i32, i32, i32)) {
         if own && self.merged.len() == 1 {
@@ -13247,13 +13456,56 @@ impl<'a> Exec<'a> {
         stores && !facts.moving && facts.walks
     }
 
+    /// The pairs of a MERGE, before its conditions.
+    fn open_unjudged(&mut self, rse: &Rse, body: &Stmt) -> Result<Vec<Vec<StreamFrame>>, String> {
+        let pairs = Rse { boolean: None, ..rse.clone() };
+        if self.calls_a_reader(&loop_facts(&pairs, body))? {
+            return Err("a MERGE whose source or ON calls a function that reads tables - unconverted".into());
+        }
+        self.copied(&pairs, |ex, r| ex.open_rse(r))
+    }
+
+    /// Does the loop's query call a function that reads a table (or one that
+    /// calls another: what that reads is not looked for)?
+    fn calls_a_reader(&self, facts: &LoopFacts) -> Result<bool, String> {
+        let reads = |r: &Request| {
+            let text = format!("{:?}", r.body);
+            text.contains("Rse {") || text.contains("Function(")
+        };
+        for (package, name) in &facts.calls {
+            let reader = match package {
+                None => self.subs.iter().find(|s| s.function && s.name == *name).is_none_or(|s| reads(&s.request)),
+                Some(p) => {
+                    let qname = if p.is_empty() { name.clone() } else { format!("{}.{}", p, name) };
+                    let (file, ps) = (self.file, self.page_size);
+                    reads(&fire_crab_ods::memo::memo(file, "exe::called", &qname, || called_function(file, ps, &qname))?.routine.request)
+                }
+            };
+            if reader {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// How a loop over these rows is read, where this executor knows it.
     fn reading_of(&mut self, rse: &Rse, body: &Stmt, bindings: &[Vec<StreamFrame>]) -> Result<Option<Reading>, String> {
+        // (a MERGE has all its pairs before the first of them is written, and
+        // its own conditions do not see what it writes)
+        if matches!(body, Stmt::Merge(..)) {
+            return Ok(Some(Reading { fixed: true, ..Default::default() }));
+        }
         let facts = self.facts_of(rse, body);
-        if facts.outside {
+        // (a function's value moves with what the body writes)
+        let moving = facts.moving || facts.writes && !bindings.is_empty() && self.calls_a_reader(&facts)?;
+        let called = moving && !facts.moving;
+        if called && (!facts.one || rse.lock || !rse.sort.is_empty()) {
+            return Err("a loop that writes, its query calling a function that reads tables - unconverted".into());
+        }
+        if facts.outside && !called {
             return Ok(None);
         }
-        if !facts.moving && !facts.suspends {
+        if !moving && !facts.suspends {
             return Ok(Some(Reading { fixed: true, ..Default::default() }));
         }
         if facts.moving && !facts.writes && !rse.sort.is_empty() {
@@ -13261,9 +13513,13 @@ impl<'a> Exec<'a> {
                 return Ok(Some(Reading { ahead: Some((rows.into_iter(), asked)), ..Default::default() }));
             }
         }
-        let (true, Stream::Relation { name, context }) = (facts.simple, &rse.stream) else { return Ok(None) };
-        let Some(table) = self.table(name) else { return Ok(None) };
-        let mut reading = Reading { rel: table.rel, moving: facts.moving, again: Some(facts.again.clone()), ..Default::default() };
+        let (true, Stream::Relation { name, context }) = (facts.simple || called, &rse.stream) else { return Ok(None) };
+        let unknown = || match called {
+            true => Err("a loop that writes, by a function that reads tables, in an order that is not known - unconverted".into()),
+            false => Ok(None),
+        };
+        let Some(table) = self.table(name) else { return unknown() };
+        let mut reading = Reading { rel: table.rel, moving, again: Some(facts.again.clone()), ..Default::default() };
         if facts.again.contains("Union {") {
             reading.image = Some(self.overlay.clone());
         }
@@ -13280,19 +13536,19 @@ impl<'a> Exec<'a> {
             _ => None,
         };
         if !bindings.iter().all(|b| place(b).is_some()) || !bindings.windows(2).all(|w| place(&w[0]) < place(&w[1])) {
-            return Ok(None);
+            return unknown();
         }
-        if facts.moving {
+        if moving {
             // (an index has given its records when the loop begins)
             let by = match self.served(&table, *context, rse.boolean.as_ref()) {
                 Served::No => Vec::new(),
                 Served::By(by) => by,
-                Served::Unknown => return Ok(None),
+                Served::Unknown => return unknown(),
             };
             let all = by.into_iter().reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
             let listed: std::collections::HashSet<u64> = bindings.iter().filter_map(place).collect();
             for b in self.open_stream(&rse.stream, all.as_ref(), &[])? {
-                let Some(n) = place(&b) else { return Ok(None) };
+                let Some(n) = place(&b) else { return unknown() };
                 if listed.contains(&n) {
                     continue;
                 }
@@ -17029,109 +17285,7 @@ impl<'a> Exec<'a> {
             }
             Expr::Via(rse, value, els) => self.via(rse, value, els)?,
             Expr::SubFunction(name, args) => self.call_sub(true, name, args)?.into_iter().next().unwrap_or(Value::Null),
-            Expr::Function(pkg, name, args) => {
-                // a call to another user FUNCTION (a packaged sibling, or a
-                // qualified PKG.F): run the callee's stored BLR recursively.
-                // A depth guard prevents a runaway recursion from
-                // overflowing the stack (the fresh nested Exec would not
-                // otherwise share a counter).
-                // bound recursion the way the source interpreter's
-                // psql_depth_guard (server.rs, LIMIT 48) does: fc REFUSES a
-                // body that recurses too deep rather than match the engine's
-                // ~1000-deep "Too many concurrent executions" (a recorded
-                // stand-in). 48 * ~5 KB/level sits well under the 2 MB
-                // connection-thread stack, so the guard fires before an
-                // overflow could abort the process.
-                const MAX_FN_DEPTH: u32 = 48;
-                let depth = FN_DEPTH.with(|c| c.get());
-                if depth >= MAX_FN_DEPTH {
-                    return Err("too many levels of function recursion".into());
-                }
-                let qname = if pkg.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{}.{}", pkg, name)
-                };
-                let mut argv = Vec::with_capacity(args.len());
-                for a in args {
-                    argv.push(self.eval(a)?);
-                }
-                let file = self.file;
-                let ps = self.page_size;
-                let blr = function_blr(file, ps, &qname)?;
-                let req = parse(&blr)?;
-                if req.uses_generators {
-                    // a generator advance must persist; the fresh nested Exec
-                    // would lose it - refuse so the source path answers
-                    return Err("nested function uses a generator".into());
-                }
-                // A call may OMIT the callee's defaulted trailing arguments:
-                // the engine stores `blr_function` with only the passed args
-                // and fills the rest from the callee's catalog at run time.
-                // Message 0 holds the input params (a value + a null slot
-                // each), so its slot count / 2 is the full input arity; when
-                // fewer were passed, fill the tail from the stored defaults,
-                // evaluated in this context (a literal needs none).
-                let in_count = req
-                    .messages
-                    .iter()
-                    .find(|(n, _)| *n == 0)
-                    .map(|(_, s)| s.len() / 2)
-                    .unwrap_or(argv.len());
-                if argv.len() < in_count {
-                    let defs = function_arg_defaults(file, ps, &qname)?;
-                    for slot in defs.iter().skip(argv.len()) {
-                        match slot {
-                            Some(dblr) => {
-                                let dex = parse_default_expr(dblr)?;
-                                let dv = self.eval(&dex)?;
-                                argv.push(dv);
-                            }
-                            None => {
-                                return Err(format!(
-                                    "function {} called with too few arguments",
-                                    qname
-                                ))
-                            }
-                        }
-                    }
-                }
-                // coerce each argument to the callee's PARAMETER scale/width
-                // (the engine's implicit conversion; bind_and_execute does
-                // not) - a value past the param width raises 22003
-                if let Some((_, slots)) = req.messages.iter().find(|(n, _)| *n == 0) {
-                    for (i, v) in argv.iter_mut().enumerate() {
-                        if let Some(slot) = slots.get(2 * i) {
-                            let cv = coerce_arg(std::mem::replace(v, Value::Null), slot)?;
-                            *v = cv;
-                        }
-                    }
-                }
-                FN_DEPTH.with(|c| c.set(depth + 1));
-                let sends = bind_and_execute(file, ps, &req, &argv);
-                FN_DEPTH.with(|c| c.set(depth));
-                if sends.is_err() {
-                    // (where in it is not known here)
-                    SUB_TRAIL.with(|t| t.borrow_mut().push((true, format!("{IN_STORED}{qname}"), None)));
-                }
-                let sends = sends?;
-                // the callee's ONE output rides message 1 (value, null-flag,
-                // EOF); the nested Exec already coerced it to the return
-                // scale on the send
-                let mut out = Value::Null;
-                for (msg, buf) in &sends {
-                    if *msg != 1 {
-                        continue;
-                    }
-                    let null = matches!(buf.get(1), Some(Value::Int(fl)) if *fl != 0);
-                    out = if null {
-                        Value::Null
-                    } else {
-                        buf.first().cloned().unwrap_or(Value::Null)
-                    };
-                }
-                out
-            }
+            Expr::Function(pkg, name, args) => self.call_stored(pkg, name, args)?,
             Expr::Negate(inner) => match self.eval(inner)? {
                 Value::Null => Value::Null,
                 // THE LEAST VALUE OF ITS TYPE has no negative: an integer
@@ -18027,6 +18181,16 @@ fn at_wall_to_utc_time(t: u32, zone: u16) -> Option<u32> {
 
 /// Does it hold a subquery? (By its text: every kind of node that reads
 /// rows prints its [Rse].)
+/// Whether a write of a MERGE's branches gives back a subquery's value.
+fn returns_subquery(s: &Stmt) -> bool {
+    match s {
+        Stmt::Modify { ret, .. } | Stmt::Store { ret, .. } | Stmt::Erase { ret, .. } => ret.iter().any(|(e, _)| holds_subquery(e)),
+        Stmt::If(_, then, els) => returns_subquery(then) || els.as_ref().is_some_and(|e| returns_subquery(e)),
+        Stmt::Begin(list) => list.iter().any(returns_subquery),
+        _ => false,
+    }
+}
+
 fn holds_subquery(e: &Expr) -> bool {
     !matches!(e, Expr::Field(..) | Expr::Fid(..) | Expr::Literal(_) | Expr::Null | Expr::Variable(_)) && format!("{:?}", e).contains("Rse {")
 }
@@ -19523,6 +19687,11 @@ pub fn procedure_blr(file: &fire_crab_ods::Image, page_size: usize, name: &str) 
 /// functions fall to the source interpreter (their bodies may call
 /// siblings via blr_function2, which this executor does not run).
 pub fn function_blr(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<Vec<u8>, String> {
+    function_row(file, page_size, name).map(|r| r.0)
+}
+
+/// ...and whether it is DETERMINISTIC.
+fn function_row(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<(Vec<u8>, bool), String> {
     // A DOTTED name is a PACKAGED member (PKG.F, or SCHEMA.PKG.F); a bare
     // name (or PUBLIC.F) is a plain function. A bare name matches only a
     // row with NO package (so a plain call never grabs a packaged member's
@@ -19552,6 +19721,7 @@ pub fn function_blr(file: &fire_crab_ods::Image, page_size: usize, name: &str) -
     let name_f = fid("RDB$FUNCTION_NAME").ok_or("no RDB$FUNCTION_NAME column")?;
     let blr_f = fid("RDB$FUNCTION_BLR").ok_or("no RDB$FUNCTION_BLR column")?;
     let pkg_f = fid("RDB$PACKAGE_NAME");
+    let once_f = fid("RDB$DETERMINISTIC_FLAG");
     for dp_no in relation_data_pages(file, page_size, rel) {
         let Some(dp) = fire_crab_ods::page_at(file, page_size, dp_no).and_then(DataPage::decode)
         else {
@@ -19579,9 +19749,11 @@ pub fn function_blr(file: &fire_crab_ods::Image, page_size: usize, name: &str) -
             if !pkg_ok {
                 continue;
             }
+            let once = matches!(once_f.and_then(|i| values.get(i)), Some(Value::Int(n)) if *n != 0);
             return match values.get(blr_f) {
                 Some(Value::Blob(brel, brec)) => {
                     read_blob_content(file, page_size, *brel, *brec)
+                        .map(|blr| (blr, once))
                         .ok_or_else(|| "cannot read the BLR blob".into())
                 }
                 _ => Err(format!("function {} has no BLR", name)),
@@ -19589,6 +19761,32 @@ pub fn function_blr(file: &fire_crab_ods::Image, page_size: usize, name: &str) -
         }
     }
     Err(format!("function {} not found", name))
+}
+
+/// A stored function as [Exec::call_stored] runs it.
+fn called_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> Result<std::rc::Rc<Called>, String> {
+    let (blr, deterministic) = function_row(file, page_size, name)?;
+    let request = parse(&blr)?;
+    if request.uses_generators {
+        // (the caller may keep no generators)
+        return Err("nested function uses a generator".into());
+    }
+    let mut defaults = Vec::new();
+    for d in function_arg_defaults(file, page_size, name)? {
+        defaults.push(d.map(|blr| parse_default_expr(&blr)).transpose()?);
+    }
+    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: true, request, defaults };
+    Ok(std::rc::Rc::new(Called { routine, deterministic }))
+}
+
+/// Whether an argument's value is the same throughout a request.
+fn is_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(_) | Expr::Null | Expr::Parameter(..) => true,
+        Expr::Cast(_, a) | Expr::Negate(a) => is_constant(a),
+        Expr::Arith(_, a, b) => is_constant(a) && is_constant(b),
+        _ => false,
+    }
 }
 
 /// The stored parameter DEFAULTs of a FUNCTION, one entry per INPUT

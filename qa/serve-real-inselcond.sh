@@ -419,7 +419,8 @@ dml "6 .. and a NUMERIC condition ?"       "SELECT ID, IIF(ID > ?, 1, 0), $C FRO
 dml_refused "6 the SAME subquery text twice"            "SELECT ID, $C, $C FROM T ORDER BY ID" '[1,2]'
 # PROMOTED 2026-10-03: a bound row window answers (serve-real-boundwindow.sh)
 both "6 FIRST ? ahead of the select list"               "SELECT FIRST ? ID, $C FROM T ORDER BY ID" '[2,1]'
-dml_refused "6 a UNION's second branch after a WHERE ?" "SELECT ID, 0 FROM T WHERE ID > ? UNION ALL SELECT ID, (SELECT COUNT(*) FROM T T3 WHERE T3.ID < ?) FROM T WHERE ID = 3" '[2,3]'
+# PROMOTED 2026-12-31: a branch planned again keeps the slots before it
+both "6 a UNION's second branch after a WHERE ?" "SELECT ID, 0 FROM T WHERE ID > ? UNION ALL SELECT ID, (SELECT COUNT(*) FROM T T3 WHERE T3.ID < ?) FROM T WHERE ID = 3" '[2,3]'
 
 # ---------------------------------------------------------------
 echo "--- 7 a DML WHERE's subquery carrying a ? (rolled back)"

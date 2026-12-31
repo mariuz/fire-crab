@@ -198,9 +198,11 @@ tests that met one:
 - [ ] A generator drawn over a join in more than one item (the engine evaluates the list right to left), under an
       ORDER BY (it draws for every row first), DISTINCT (twice a row), in a derived table or a view (only for the
       columns read above), or in a FOR SELECT of a PSQL body.
-- [ ] Stored functions in writes: an INSERT .. SELECT of more than one row calling a function that reads a table (the
-      engine runs it between the rows; `SELECT CNT() FROM RDB$TYPES ROWS 3` inserts 0, 1, 2); `UPDATE OR INSERT`
-      and MERGE values that call one; a VALUES list with DEFAULT or a `?` beside a call.
+- [ ] Stored functions in writes of a statement of its own: UPDATE, DELETE and INSERT .. SELECT of more than one row calling a
+      function that reads a table (the engine runs it between the rows; `SELECT CNT() FROM RDB$TYPES ROWS 3` inserts 0, 1, 2)
+      are refused, as `UPDATE OR INSERT` values that call one, and a VALUES list with DEFAULT or a `?` beside a call. A block, a
+      procedure and a MERGE run them (2026-12-31, `callseen`: 52 of 132 answers refused); a DETERMINISTIC one under an operator
+      of a SET, or in a condition, in a loop that writes is refused there.
 - [ ] A domain's rule broken by a write to an OUTPUT parameter raises without the engine's `line: N, col: M`.
 - [x] The death by memory: a full scan held every record image (`core_2966`, 6 GB) - fixed 2026-12-16.
 - [x] The deaths under `core_5488_running_sttm_test.py` and `gh_8661_test.py` were memory after all: a join
@@ -467,7 +469,14 @@ tests that met one:
       `7e-300` in an INSERT .. SELECT is refused.
 - [ ] An EXISTS in an UPDATE or DELETE over two keys, or with a join, OR, BETWEEN or a quoted text in it, still runs for each row
       (`corr_whole_text` takes one table and plain conjuncts).
-- [ ] `MERGE .. WHEN MATCHED AND EXISTS (..)`: refused with a `?`, and 7 s for 3000 rows without (the engine 0.6 s).
+- [ ] In a branch of a MERGE: `IIF(EXISTS (..), ..)` and `CASE WHEN EXISTS (..)` as a value, `IN (<a UNION>)` and a subquery in
+      RETURNING are not compiled. A `?` of a subquery that no row asks for is converted all the same (`U.N < 'x'` raises here).
+- [ ] QUOTED COLUMN NAMES WITH PUNCTUATION: a table may be called anything (`oddnames`), a column holding a bracket, comma, dot,
+      colon or question mark is refused in most statements (`SELECT "a.b"`, `INSERT INTO T("a,b")`, `ALTER TABLE .. ADD`): of
+      1456 answers over 91 names 685 are not served.
+- [ ] A `?` in a subquery over one derived table (`FROM (SELECT ..) D WHERE EXISTS (.. U.N < ?)`), and in subqueries of both the
+      select list and the WHERE of a join.
+- [ ] `CAST(<a BLR blob> AS BLOB SUB_TYPE 0)` gives the readable text of the BLR; the engine gives the bytes.
 - [ ] `EXISTS (.. COALESCE(U.N, ?) < ? + 1)` is refused.
 - [ ] `WHERE EXISTS (.. 10 / U.Z ..) AND ID > ?`: the engine asks `ID > ?` first and may not divide by zero.
 - [ ] An INSERT or a DELETE of one row with its commit takes 26 ms here, 13 on the engine: one sync more.

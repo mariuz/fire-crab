@@ -13999,14 +13999,14 @@ enum TrigStmt {
         tgt_ctx: u8,
         on: Bool,
         /// WHEN MATCHED [AND cond] THEN <action>, in SQL order
-        matched: Vec<(Option<Bool>, MergeAct)>,
+        matched: Vec<(MergeCond, MergeAct)>,
         /// WHEN NOT MATCHED [AND cond] THEN INSERT: (cond, store
         /// ctx, columns, values, RETURNING), in SQL order
-        notmatched: Vec<(Option<Bool>, u8, Vec<String>, Vec<Val>, Vec<(Val, u16)>)>,
+        notmatched: Vec<(MergeCond, u8, Vec<String>, Vec<Val>, Vec<(Val, u16)>)>,
         /// WHEN NOT MATCHED BY SOURCE [AND cond] THEN <action>: the join is
         /// RIGHT, or FULL beside an INSERT, and these branches come before
         /// the others under a test of the source's own stream
-        orphans: Vec<(Option<Bool>, MergeAct)>,
+        orphans: Vec<(MergeCond, MergeAct)>,
     },
     /// DELETE ... WHERE CURRENT OF c - blr_erase at the CURSOR's
     /// context, then marks(1, 1) - MARK_POSITIONED trails the erase
@@ -14048,6 +14048,10 @@ impl WriteTail {
         }
     }
 }
+
+/// A MERGE's branch condition: as the branch tests it, and as the join's
+/// boolean does (none where a branch of the kind has no condition).
+type MergeCond = (Option<Bool>, Option<Bool>);
 
 /// A branch of a MERGE as it is read, before it has its contexts.
 enum MatRaw {
@@ -15270,14 +15274,14 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                     1 => there(&no_target),
                     _ => both(blr::AND, there(&no_target), there(&no_source)),
                 };
-                wanted = both(blr::AND, pair, any_of(matched.iter().map(|(c, _)| c.as_ref()).collect()));
+                wanted = both(blr::AND, pair, any_of(matched.iter().map(|(c, _)| c.1.as_ref()).collect()));
             }
             if !notmatched.is_empty() {
-                let term = both(blr::AND, no_target.clone(), any_of(notmatched.iter().map(|n| n.0.as_ref()).collect()));
+                let term = both(blr::AND, no_target.clone(), any_of(notmatched.iter().map(|n| n.0 .1.as_ref()).collect()));
                 wanted = both(blr::OR, wanted, term);
             }
             if !orphans.is_empty() {
-                let term = both(blr::AND, no_source.clone(), any_of(orphans.iter().map(|(c, _)| c.as_ref()).collect()));
+                let term = both(blr::AND, no_source.clone(), any_of(orphans.iter().map(|(c, _)| c.1.as_ref()).collect()));
                 wanted = both(blr::OR, wanted, term);
             }
             if !wanted.is_empty() {
@@ -15299,8 +15303,8 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 }
                 None => {}
             };
-            let acts = |out: &mut Vec<u8>, kind: &[(Option<Bool>, MergeAct)]| {
-                for (k, (cond, act)) in kind.iter().enumerate() {
+            let acts = |out: &mut Vec<u8>, kind: &[(MergeCond, MergeAct)]| {
+                for (k, ((cond, _), act)) in kind.iter().enumerate() {
                     let last = k + 1 == kind.len();
                     link(out, cond, last);
                     match act {
@@ -15348,7 +15352,7 @@ fn emit_trig_stmt_bare(out: &mut Vec<u8>, st: &TrigStmt) {
                 out.push(blr::NOT);
             }
             out.extend_from_slice(&no_target);
-            for (k, (cond, store_ctx, cols, vals, ret)) in notmatched.iter().enumerate() {
+            for (k, ((cond, _), store_ctx, cols, vals, ret)) in notmatched.iter().enumerate() {
                 let last = k + 1 == notmatched.len();
                 link(out, cond, last);
                 out.push(if ret.is_empty() { blr::STORE } else { blr::STORE2 });
@@ -17983,9 +17987,38 @@ impl<'a> P<'a> {
         Some(tail)
     }
 
+    /// `[AND <cond>]` of a MERGE's branch. `twice`: once more for the join's
+    /// own boolean, as the engine passes it - its subqueries then have
+    /// contexts of their own, after the first reading's (measured).
+    fn merge_cond(&mut self, twice: bool) -> Option<(Option<Bool>, Option<Bool>)> {
+        let mut one = |p: &mut Self| -> Option<Bool> {
+            let c = p.bool_or()?;
+            let order = engine_order(collect_subqs(|s| s.bool(&c)));
+            Some(order.map_or_else(|| c.clone(), |r| reslot_rec_bool(&c, &r, false)))
+        };
+        if !self.kw("AND") {
+            return Some((None, None));
+        }
+        let at = self.i;
+        let cond = one(self)?;
+        if !twice {
+            return Some((Some(cond), None));
+        }
+        self.i = at;
+        let again = one(self)?;
+        Some((Some(cond), Some(again)))
+    }
+
+    /// A value a MERGE's branch writes.
+    fn merge_val(&mut self) -> Option<Val> {
+        let v = self.any_val()?;
+        let order = engine_order(collect_subqs(|s| s.val(&v)));
+        Some(order.map_or_else(|| v.clone(), |r| reslot_rec_val(&v, &r, false)))
+    }
+
     /// `[AND <cond>] THEN UPDATE SET .. | DELETE`, a branch of a MERGE.
-    fn merge_branch(&mut self, tgt: &Stream) -> Option<(Option<Bool>, MatRaw)> {
-        let cond = if self.kw("AND") { Some(self.bool_or()?) } else { None };
+    fn merge_branch(&mut self, tgt: &Stream, twice: bool) -> Option<(MergeCond, MatRaw)> {
+        let cond = self.merge_cond(twice)?;
         if !self.kw("THEN") {
             return None;
         }
@@ -18002,7 +18035,7 @@ impl<'a> P<'a> {
                 return None;
             }
             self.i += 1;
-            let v = if self.default_word() { Val::ColumnDefault(tgt.name.clone(), col.clone(), true) } else { self.any_val()? };
+            let v = if self.default_word() { Val::ColumnDefault(tgt.name.clone(), col.clone(), true) } else { self.merge_val()? };
             sets.push((col, v));
             if !matches!(self.t.get(self.i), Some(Tok::Comma)) {
                 return Some((cond, MatRaw::Upd(sets)));
@@ -22163,105 +22196,112 @@ impl<'a> P<'a> {
             if !self.kw("ON") {
                 return None;
             }
-            self.merge_scope = Some((src_idx, tgt_idx + 1));
+            // (the subqueries of a part see the streams the part does)
+            let scopes = (self.merge_scope, self.join_scope);
+            let see = |p: &mut Self, from: usize, to: usize| {
+                p.merge_scope = Some((from, to));
+                p.join_scope = p.merge_scope;
+            };
+            see(self, src_idx, tgt_idx + 1);
             let on = self.bool_or()?;
-            // branches in SQL order
-            let mut orphan_raw: Vec<(Option<Bool>, MatRaw)> = Vec::new();
-            let mut mat_raw: Vec<(Option<Bool>, MatRaw)> = Vec::new();
-            let mut nm_raw: Vec<(Option<Bool>, Vec<String>, Vec<Val>)> =
-                Vec::new();
+            let on = match engine_order(collect_subqs(|s| s.bool(&on))) {
+                Some(r) => reslot_rec_bool(&on, &r, false),
+                None => on,
+            };
+            // `(cols) VALUES (vals)`, as the source alone has a row here: a
+            // name both have is the source's, one of the target's is unknown
+            let insert = |p: &mut Self, twice: bool| -> Option<(MergeCond, Vec<String>, Vec<Val>)> {
+                let cond = p.merge_cond(twice)?;
+                if !(p.kw("THEN") && p.kw("INSERT")) {
+                    return None;
+                }
+                let named = matches!(p.t.get(p.i), Some(Tok::LParen));
+                p.i += named as usize;
+                let mut cols = if named { Vec::new() } else { catalog_columns(&tgt.name)? };
+                while named {
+                    let Some(Tok::Ident(c)) = p.t.get(p.i) else {
+                        return None;
+                    };
+                    if is_keyword(c) {
+                        return None;
+                    }
+                    cols.push(c.clone());
+                    p.i += 1;
+                    match p.t.get(p.i)? {
+                        Tok::Comma => p.i += 1,
+                        Tok::RParen => {
+                            p.i += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+                if !p.kw("VALUES") || !matches!(p.t.get(p.i), Some(Tok::LParen)) {
+                    return None;
+                }
+                p.i += 1;
+                let mut vals = Vec::new();
+                loop {
+                    vals.push(match cols.get(vals.len()) {
+                        Some(c) if p.default_word() => Val::ColumnDefault(tgt.name.clone(), c.clone(), false),
+                        _ => p.merge_val()?,
+                    });
+                    match p.t.get(p.i)? {
+                        Tok::Comma => p.i += 1,
+                        Tok::RParen => {
+                            p.i += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+                (vals.len() == cols.len()).then_some((cond, cols, vals))
+            };
+            // The branches are read twice. This time for where each stands:
+            // the engine passes them kind by kind, whatever the SQL's order,
+            // and the contexts of one's subqueries come before its record's
+            let was = (self.streams.len(), self.locked_tables.len(), self.local_vars.len(), self.hidden.len());
+            let (mut mat_at, mut nm_at, mut orphan_at) = (Vec::new(), Vec::new(), Vec::new());
             while self.kw("WHEN") {
+                let by_source;
                 if self.kw("NOT") {
                     if !self.kw("MATCHED") {
                         return None;
                     }
-                    if self.kw("BY") && !self.kw("TARGET") {
-                        // the target's own rows: the source has no columns
-                        // here (a derived one's windows are unmeasured)
-                        if !self.kw("SOURCE") || src.derived.as_ref().is_some_and(|d| !d.wins.is_empty()) {
-                            return None;
-                        }
-                        let scope = self.merge_scope.replace((tgt_idx, tgt_idx + 1));
-                        let branch = self.merge_branch(&tgt);
-                        self.merge_scope = scope;
-                        orphan_raw.push(branch?);
+                    by_source = self.kw("BY") && !self.kw("TARGET");
+                    // the target's own rows: the source has no columns
+                    // here (a derived one's windows are unmeasured)
+                    if by_source && (!self.kw("SOURCE") || src.derived.as_ref().is_some_and(|d| !d.wins.is_empty())) {
+                        return None;
+                    }
+                    if !by_source {
+                        nm_at.push((self.i, matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "AND")));
+                        see(self, src_idx, tgt_idx);
+                        insert(self, false)?;
                         continue;
                     }
-                    // (the source alone has a row here: a name both have is
-                    // the source's, one of the target's is unknown)
-                    let scope = self.merge_scope.replace((src_idx, tgt_idx));
-                    let cond = if self.kw("AND") {
-                        Some(self.bool_or()?)
-                    } else {
-                        None
-                    };
-                    if !(self.kw("THEN") && self.kw("INSERT")) {
-                        return None;
-                    }
-                    let named = matches!(self.t.get(self.i), Some(Tok::LParen));
-                    self.i += named as usize;
-                    let mut cols = if named { Vec::new() } else { catalog_columns(&tgt.name)? };
-                    while named {
-                        let Some(Tok::Ident(c)) = self.t.get(self.i) else {
-                            return None;
-                        };
-                        if is_keyword(c) {
-                            return None;
-                        }
-                        cols.push(c.clone());
-                        self.i += 1;
-                        match self.t.get(self.i)? {
-                            Tok::Comma => self.i += 1,
-                            Tok::RParen => {
-                                self.i += 1;
-                                break;
-                            }
-                            _ => return None,
-                        }
-                    }
-                    if !self.kw("VALUES")
-                        || !matches!(self.t.get(self.i), Some(Tok::LParen))
-                    {
-                        return None;
-                    }
-                    self.i += 1;
-                    let mut vals = Vec::new();
-                    loop {
-                        vals.push(match cols.get(vals.len()) {
-                            Some(c) if self.default_word() => Val::ColumnDefault(tgt.name.clone(), c.clone(), false),
-                            _ => self.any_val()?,
-                        });
-                        match self.t.get(self.i)? {
-                            Tok::Comma => self.i += 1,
-                            Tok::RParen => {
-                                self.i += 1;
-                                break;
-                            }
-                            _ => return None,
-                        }
-                    }
-                    self.merge_scope = scope;
-                    if vals.len() != cols.len() {
-                        return None;
-                    }
-                    nm_raw.push((cond, cols, vals));
                 } else {
+                    by_source = false;
                     if !self.kw("MATCHED") {
                         return None;
                     }
-                    mat_raw.push(self.merge_branch(&tgt)?);
                 }
+                let at = (self.i, matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "AND"));
+                if by_source { &mut orphan_at } else { &mut mat_at }.push(at);
+                see(self, if by_source { tgt_idx } else { src_idx }, tgt_idx + 1);
+                self.merge_branch(&tgt, false)?;
             }
-            self.merge_scope = None;
-            if mat_raw.is_empty() && nm_raw.is_empty() && orphan_raw.is_empty() {
+            if mat_at.is_empty() && nm_at.is_empty() && orphan_at.is_empty() {
                 return None;
             }
-            // branch contexts allocate BY KIND, branch order within:
-            // every matched UPDATE claims a new-record slot, then
-            // every INSERT its store slot, then the orphans' UPDATEs -
-            // independent of the SQL's interleaving (probed). Each
-            // branch reads the one RETURNING anew, in its contexts
             let returning_at = self.i;
+            self.streams.truncate(was.0);
+            self.locked_tables.truncate(was.1);
+            self.local_vars.truncate(was.2);
+            self.hidden.truncate(was.3);
+            // ...and this time for the statement. Every UPDATE has its new
+            // record's context and every INSERT its store's after what it
+            // reads; each reads the one RETURNING anew, in its contexts
             let slot = |p: &mut Self| {
                 p.streams.push(Stream {
                     name: String::new(),
@@ -22275,31 +22315,39 @@ impl<'a> P<'a> {
                 });
                 p.streams.len() - 1
             };
-            let act = |p: &mut Self, raw: MatRaw| -> Option<MergeAct> {
+            let act = |p: &mut Self, from: usize, at: usize, twice: bool| -> Option<(MergeCond, MergeAct)> {
+                p.i = at;
+                see(p, from, tgt_idx + 1);
+                let (cond, raw) = p.merge_branch(&tgt, twice)?;
                 p.i = returning_at;
-                Some(match raw {
+                Some((cond, match raw {
                     MatRaw::Upd(sets) => {
                         let new = slot(p);
                         MergeAct::Upd(new as u8 + p.base, sets, p.merge_returning(src_idx, tgt_idx, Some(new))?)
                     }
                     MatRaw::Del => MergeAct::Del(p.merge_returning(src_idx, tgt_idx, None)?),
-                })
+                }))
             };
+            let twice = |kind: &[(usize, bool)]| kind.iter().all(|k| k.1);
             let mut matched = Vec::new();
-            for (c, raw) in mat_raw {
-                matched.push((c, act(self, raw)?));
+            for (at, _) in &mat_at {
+                matched.push(act(self, src_idx, *at, twice(&mat_at))?);
             }
             let mut notmatched = Vec::new();
-            for (c, cols, vals) in nm_raw {
+            for (at, _) in &nm_at {
+                self.i = *at;
+                see(self, src_idx, tgt_idx);
+                let (cond, cols, vals) = insert(self, twice(&nm_at))?;
                 self.i = returning_at;
                 let new = slot(self);
                 let ret = self.merge_returning(src_idx, tgt_idx, Some(new))?;
-                notmatched.push((c, new as u8 + self.base, cols, vals, ret));
+                notmatched.push((cond, new as u8 + self.base, cols, vals, ret));
             }
             let mut orphans = Vec::new();
-            for (c, raw) in orphan_raw {
-                orphans.push((c, act(self, raw)?));
+            for (at, _) in &orphan_at {
+                orphans.push(act(self, tgt_idx, *at, twice(&orphan_at))?);
             }
+            (self.merge_scope, self.join_scope) = scopes;
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
                 return None;
             }

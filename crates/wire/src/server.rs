@@ -990,7 +990,7 @@ fn rewrite_system_sql(sql: &str) -> Option<String> {
         let u = out.to_ascii_uppercase();
         let Some(rel) = u[from..].find("RDB$GET_CONTEXT") else { break };
         let at = from + rel;
-        let Some(open) = u[at..].find('(') else { break };
+        let Some(open) = open_paren(&u[at..]) else { break };
         let Some(close) = u[at + open..].find(')') else { break };
         let inner = out[at + open + 1..at + open + close].to_string();
         let args: Vec<String> = inner.split(',').map(|a| a.trim().trim_matches('\'').to_ascii_uppercase()).collect();
@@ -1032,7 +1032,7 @@ fn rewrite_system_sql(sql: &str) -> Option<String> {
                 break;
             }
         }
-        let Some(open) = u[p..].find('(') else { break };
+        let Some(open) = open_paren(&u[p..]) else { break };
         let Some(close) = u[p + open..].find(')') else { break };
         let arg = out[p + open + 1..p + open + close].trim().to_string();
         let names: Vec<String> = match arg.strip_prefix('\'').and_then(|a| a.strip_suffix('\'')) {
@@ -13892,6 +13892,8 @@ AlterDomainRename {
         /// literal value, which decides whether the conversion would flip
         /// the verdict ([nullif_double_flips_slot]).
         param_slots: Vec<(Descriptor, bool, bool, Option<Option<f64>>)>,
+        /// a parameter stands in a subquery: compiled, or not run
+        only_blr: bool,
         /// the statement as the body of a block, compiled ([merge_compiled])
         blr: Option<Vec<u8>>,
     },
@@ -28099,7 +28101,7 @@ fn ddl_charset_plan(sql: &str, db: &Database) -> Option<(Plan, Vec<Descriptor>)>
     // (items, wrapper verb, object, under no_meta_update)
     let (items, verb, object, meta): (Vec<&str>, i32, String, bool) = match words.as_slice() {
         ["CREATE", "TABLE", name, ..] => {
-            let open = up.find('(')?;
+            let open = open_paren(&up)?;
             let close = matching_paren(up.as_bytes(), open)?;
             (split_top_level_commas(&s[open + 1..close]), 336397286, qn(name), true)
         }
@@ -28501,7 +28503,7 @@ fn splice_lateral_call(sql: &str, at: usize, table_s: &str, db: &Database) -> Op
     if !ident_ok(&lat_alias) {
         return None;
     }
-    let call_end = right.find('(').and_then(|o| matching_paren(right.as_bytes(), o))? + 1;
+    let call_end = open_paren(&right).and_then(|o| matching_paren(right.as_bytes(), o))? + 1;
     let call = &right[..call_end];
     let inner = match cond {
         Some(c) if !c.eq_ignore_ascii_case("TRUE") => format!("SELECT * FROM {} {} WHERE {}", call, lat_alias, c),
@@ -29178,7 +29180,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
         };
         let mut end = gp + "GENERATED".len() + id_rel + "IDENTITY".len();
         let opts = if up0[end..].trim_start().starts_with('(') {
-            let open = up0[end..].find('(')? + end;
+            let open = open_paren(&up0[end..])? + end;
             let close = up0[open..].find(')')? + open;
             let o = &up0[open..=close];
             end = close + 1;
@@ -29491,7 +29493,7 @@ fn parse_column_def(item: &str) -> Option<(fire_crab_ods::ddl::ColumnDef, Option
     } else {
         ty
     };
-    let (base, args) = match ty.find('(') {
+    let (base, args) = match open_paren(&ty) {
         Some(p) => {
             if !ty.ends_with(')') {
                 return None;
@@ -32929,7 +32931,7 @@ fn parse_trig_stmt(
         //
         // THE COLUMN LIST IS OPTIONAL, as it is everywhere else in SQL:
         // without one the values land in the relation's own column
-        // order. This used to take `text.find('(')` as the start of the
+        // order. This used to take `open_paren(&text)` as the start of the
         // list, so `INSERT INTO LG VALUES (1, 1)` read its table name as
         // `LG VALUES`, failed [ident_ok], and returned None for the
         // WHOLE body - which made the trigger unrunnable and refused
@@ -32981,7 +32983,7 @@ fn parse_trig_stmt(
                 });
             }
         }
-        let paren = text.find('(');
+        let paren = open_paren(&text);
         let listed = matches!(paren, Some(o) if o < values_kw);
         let (head_end, tail_start, cols) = if listed {
             let open = paren?;
@@ -33005,7 +33007,7 @@ fn parse_trig_stmt(
         if !up[tail_start..values_kw].trim().is_empty() {
             return None;
         }
-        let vopen = text[values_kw + "VALUES".len()..].find('(')? + values_kw + "VALUES".len();
+        let vopen = open_paren(&text[values_kw + "VALUES".len()..])? + values_kw + "VALUES".len();
         // the matching close paren (the value exprs may nest parens)
         let mut depth = 0i32;
         let mut vclose = None;
@@ -34760,7 +34762,7 @@ fn plan_create_trigger_strict(sql: &str, db: &Option<Database>) -> Option<(Plan,
                 "INTEGER" | "INT" => DeclType::Int(8), // blr_long
                 "BIGINT" => DeclType::Int(16),         // blr_int64
                 _ => {
-                    let open = ty.find('(')?;
+                    let open = open_paren(&ty)?;
                     text_decl(&ty[..open], &ty[open..])?
                 }
             },
@@ -35774,7 +35776,7 @@ fn plan_create_table_as(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<D
     let head_at = table_kw + "TABLE".len();
     let as_at = find_word_depth0(&masked, "AS", head_at)?;
     let head = s[head_at..as_at].trim();
-    let (name_raw, names) = match head.find('(') {
+    let (name_raw, names) = match open_paren(&head) {
         Some(p) => {
             let close = head.rfind(')')?;
             if !head[close + 1..].trim().is_empty() {
@@ -36212,7 +36214,7 @@ fn plan_create_table_late(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec
     if find_word(&masked, "CREATE", 0) != Some(0) || find_word(&masked, "TABLE", 6).is_none() {
         return None;
     }
-    let open = s.find('(')?;
+    let open = open_paren(&s)?;
     // the column list's close: the matching paren (text and names skipped)
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
@@ -36369,7 +36371,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
         "GLOBAL TEMPORARY" | "LOCAL TEMPORARY" => true,
         _ => return None, // CREATE <something else> TABLE
     };
-    let open = s.find('(')?;
+    let open = open_paren(&s)?;
     // the matching close paren of the column list (the body may hold nested
     // parens for type args); a trailing ON COMMIT clause follows it for a GTT
     let mut depth = 0i32;
@@ -36536,7 +36538,7 @@ fn plan_create_table(sql: &str, db: Option<&Database>) -> Option<(Plan, Vec<Desc
         let mut check_spans: Vec<(usize, usize)> = Vec::new();
         let mut from = 0usize;
         while let Some(kw) = find_word_depth0(&masked, "CHECK", from) {
-            let open = match masked[kw..].find('(') {
+            let open = match open_paren(&masked[kw..]) {
                 Some(o) => kw + o,
                 None => break,
             };
@@ -37443,7 +37445,7 @@ fn parse_references_tail(
     // referenced table, optionally with an explicit (columns) list. An
     // EMPTY list means the parent's PRIMARY KEY, resolved by the writer
     // (find_partner_key) - the same rule for both forms, not restated.
-    let (ref_table, ref_columns) = match ref_part.find('(') {
+    let (ref_table, ref_columns) = match open_paren(&ref_part) {
         Some(p) => {
             let rc_close = ref_part.rfind(')')?;
             if rc_close <= p {
@@ -37601,7 +37603,7 @@ fn plan_create_index(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
             Vec::new(),
         ));
     }
-    let open = masked[on_kw..].find('(')? + on_kw;
+    let open = open_paren(&masked[on_kw..])? + on_kw;
     let close = matching_paren(s.as_bytes(), open)?;
     // `... (<cols>) WHERE <condition>` - a PARTIAL index
     let cond = index_where(&s[close + 1..])?;
@@ -38818,7 +38820,7 @@ fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(P
             // in a type (NUMERIC(9,2)) is skipped by the depth count
             let header_end = find_word(&su, "AS", 0).unwrap_or(seg.len());
             let header = &seg[..header_end];
-            let arity = header.find('(').map_or(0, |open| {
+            let arity = open_paren(&header).map_or(0, |open| {
                 let b = header.as_bytes();
                 let (mut depth, mut count, mut any) = (0i32, 0usize, false);
                 let mut i = open;
@@ -39545,7 +39547,7 @@ fn plan_create_view(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descr
     }
     let as_at = find_word(&masked, "AS", vw)?;
     let head = s[vw + "VIEW".len()..as_at].trim();
-    let (name_raw, cols): (&str, Option<Vec<String>>) = match head.find('(') {
+    let (name_raw, cols): (&str, Option<Vec<String>>) = match open_paren(&head) {
         Some(p) => {
             let close = head.rfind(')')?;
             // CANONICAL: `(eid, ename)` stores EID, ENAME; `("a")` stores a
@@ -42471,7 +42473,7 @@ fn parse_priv_list(s: &str) -> Option<Vec<char>> {
 /// the engine rejects `SELECT (col)` anyway - so they parse to None.
 fn parse_priv_and_fields(s: &str) -> Option<(Vec<char>, Vec<String>)> {
     let t = s.trim();
-    if let Some(open) = t.find('(') {
+    if let Some(open) = open_paren(&t) {
         if !t.ends_with(')') {
             return None;
         }
@@ -43435,7 +43437,7 @@ fn plan_add_column_constrained(
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut from = 0;
     while let Some(kw) = find_word_depth0(&masked, "CHECK", from) {
-        let open = kw + masked[kw..].find('(')?;
+        let open = kw + open_paren(&masked[kw..])?;
         if !masked[kw + "CHECK".len()..open].trim().is_empty() {
             return None;
         }
@@ -46960,7 +46962,7 @@ fn split_insert_head(
 ) -> Option<(Option<NamePart<'_>>, String, Option<Vec<String>>, Overriding)> {
     let up = head.to_ascii_uppercase();
     let masked = mask_literals(&up);
-    let (name_end, collist, after) = match masked.find('(') {
+    let (name_end, collist, after) = match open_paren(&masked) {
         Some(open) => {
             // the matching close paren, on the MASKED text
             let mut depth = 0i32;
@@ -50916,7 +50918,7 @@ fn plan_upsert(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor
     };
     // the (value list) - paren depth on the MASKED text, so parens
     // and commas inside string literals do not count
-    let vopen = masked[vals_kw..].find('(')? + vals_kw;
+    let vopen = open_paren(&masked[vals_kw..])? + vals_kw;
     if !masked[vals_kw + "VALUES".len()..vopen].trim().is_empty() {
         return None;
     }
@@ -59719,7 +59721,7 @@ fn parse_table_ref(s: &str) -> Option<TableRef<'_>> {
         // `(SELECT ...) X (A, B)` names the derived table's columns; the
         // list belongs to the REFERENCE, so it is kept with the paren
         // span for `parse_derived_table` to read back
-        let span_end = match rest.find('(') {
+        let span_end = match open_paren(&rest) {
             Some(open) => {
                 let cl = matching_paren(rest.as_bytes(), open)?;
                 if !rest[cl + 1..].trim().is_empty() {
@@ -64462,7 +64464,7 @@ impl WinLift {
     fn rewrite_call(&mut self, call: &str) -> Option<(String, String)> {
         let t = call.trim();
         let b = t.as_bytes();
-        let lp = t.find('(')?;
+        let lp = open_paren(&t)?;
         let call_end = matching_paren(b, lp)?;
         let fname = t[..lp].trim();
         if !bare_ident_ok(fname) {
@@ -65760,7 +65762,7 @@ impl QualCtx<'_> {
                 return QualScan::Aside;
             };
             for def in split_top_level_commas(&tail["WINDOW".len()..]) {
-                let open = def.find('(');
+                let open = open_paren(&def);
                 let spec = open.and_then(|o| {
                     let close = matching_paren(def.as_bytes(), o)?;
                     Some(&def[o + 1..close])
@@ -66930,7 +66932,7 @@ impl QualCtx<'_> {
                 }
             }
         }
-        if let Some(open) = up.find('(') {
+        if let Some(open) = open_paren(&up) {
             let head = up[..open].trim_end();
             let is_name = !head.is_empty()
                 && head.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.');
@@ -68262,7 +68264,7 @@ impl QualCtx<'_> {
             return Some(Fam::Num);
         }
         if up.starts_with("CAST") && t.ends_with(')') {
-            let open = t.find('(')?;
+            let open = open_paren(&t)?;
             if matching_paren(t.as_bytes(), open)? != t.len() - 1 || !t[4..open].trim().is_empty() {
                 return None;
             }
@@ -68877,7 +68879,7 @@ fn insert_verdict(sql: &str, body: &str, dbo: &Option<Database>) -> Option<EvalE
     let into = find_word_depth0(ub, "INTO", 0)?;
     let vpos = find_word_depth0(ub, "VALUES", 0)?;
     let target = body[into + "INTO".len()..vpos].trim();
-    let (name_part, cols) = match target.find('(') {
+    let (name_part, cols) = match open_paren(&target) {
         Some(o) => {
             let close = matching_paren(target.as_bytes(), o)?;
             if !target[close + 1..].trim().is_empty() {
@@ -71928,7 +71930,7 @@ fn lone_minmax_of(proj: &str) -> Option<(bool, String)> {
     let (value, _) = split_alias(items[0].trim());
     let v = value.trim();
     let up = v.to_ascii_uppercase();
-    let open = up.find('(')?;
+    let open = open_paren(&up)?;
     let func = up[..open].trim();
     if !matches!(func, "MIN" | "MAX") || !v.ends_with(')') {
         return None;
@@ -72056,7 +72058,7 @@ fn aggregate_plan_text_line(db: &Option<Database>, sql: &str) -> Option<(String,
         let (value, _) = split_alias(items[0].trim());
         let v = value.trim();
         let up = v.to_ascii_uppercase();
-        let open = up.find('(')?;
+        let open = open_paren(&up)?;
         let func = up[..open].trim();
         if !matches!(func, "MIN" | "MAX") || !v.ends_with(')') {
             return None;
@@ -72679,7 +72681,7 @@ fn split_proc_call(table_s: &str) -> Option<(String, Option<String>, Option<Stri
     // `FROM GEN(5) G`, `FROM GEN(5) AS G`, `FROM ONEROW G` - and the
     // describe carries the alias as item 25 (`[K, K, PGEN, G, SYSDBA,
     // PUBLIC]`), exactly as a table's does.
-    let (head, args, tail) = match t.find('(') {
+    let (head, args, tail) = match open_paren(&t) {
         None => (t, None, ""),
         Some(at) => {
             let close = matching_paren(t.as_bytes(), at)?;
@@ -72764,7 +72766,7 @@ fn cast_null_arg(t: &str) -> bool {
     // (`GEN(S.ID - 1)`'s stand-in): NULL whichever side it stands on
     let up0 = t.trim().to_ascii_uppercase();
     if up0.starts_with("CAST") {
-        if let Some(close) = up0.find('(').and_then(|o| matching_paren(up0.as_bytes(), o)) {
+        if let Some(close) = open_paren(&up0).and_then(|o| matching_paren(up0.as_bytes(), o)) {
             let rest = up0[close + 1..].trim();
             if !rest.is_empty() {
                 let op_ok = rest.starts_with(['+', '-', '*', '/']) && rest[1..].trim().parse::<i64>().is_ok();
@@ -81678,9 +81680,8 @@ fn plan_union(
     // 0` for a union that has one - so the client sent a value for a
     // slot the server had just denied having, and the execute failed.
     //
-    // The five other `params.clear()` in this file are correct because
-    // each precedes `return plan_query_inner(&rewritten, ..)` - a
-    // RE-PLAN that re-claims every slot. This one cleared and carried on
+    // (a rewrite that plans a branch again puts the sink back to what the
+    // branch was given, no further.) This one cleared and carried on
     // building. A branch that plans and is then rejected needs no clear
     // either: the whole union returns None and the statement refuses.
     // a distinct UNION deduplicates by the collation too ([coll_keyable])
@@ -83343,6 +83344,9 @@ fn plan_query_inner_at_body(
     }
     PLAN_BODY_DEPTH.with(|d| d.set(d.get() + 1));
     let _depth = Depth;
+    // (the slots of a UNION's branches before this one, or of what stands
+    // before a derived table)
+    let (given, earlier) = (params.len(), params.len().max(base));
     note_key_use(sql);
     let trace = std::env::var("FC_SRV_TRACE").is_ok();
     // UNLIST(..) in a FROM, its arguments known: the rows it yields
@@ -84225,11 +84229,11 @@ fn plan_query_inner_at_body(
             if trace {
                 eprintln!("[srv] plan: WITH expanded to {:?}", cur);
             }
-            params.clear();
+            params.truncate(given);
             // the CTE text is REWRITTEN - a positional refusal computed
             // against it would name the wrong column (see
             // [downgrade_rewritten])
-            let planned = plan_query_inner(&cur, db, params).map(downgrade_rewritten);
+            let planned = plan_query_inner_at(&cur, db, params, false, base).map(downgrade_rewritten);
             match planned {
                 Some(Plan::Refused) | Some(Plan::RefusedEval(_)) | None => return planned,
                 _ => {}
@@ -84280,17 +84284,16 @@ fn plan_query_inner_at_body(
         if trace {
             eprintln!("[srv] plan: windowed rewrite {:?}", rw);
         }
-        let mut ps: Vec<Option<Descriptor>> = Vec::new();
+        let mut ps: Vec<Option<Descriptor>> = params[..given].to_vec();
         let depth = WIN_REWRITE_DEPTH.with(|d| d.get());
         WIN_REWRITE_DEPTH.with(|d| d.set(depth + 1));
-        let planned = plan_query_inner(&rw, db, &mut ps).map(downgrade_rewritten);
+        let planned = plan_query_inner_at(&rw, db, &mut ps, false, base).map(downgrade_rewritten);
         WIN_REWRITE_DEPTH.with(|d| d.set(depth));
         match planned {
             Some(Plan::Refused) | None => {}
             Some(mut p) => {
                 attach_win_tie(&mut p, &tie);
-                params.clear();
-                params.extend(ps);
+                *params = ps;
                 return Some(inherit_rel_alias(p));
             }
         }
@@ -84880,8 +84883,20 @@ fn plan_query_inner_at_body(
                     }
                 }
                 let mut out = format!("SELECT {} FROM {}", proj_s, from_out);
+                let mark = corr_claimed_mark();
                 if let Some(w) = where_s {
-                    let w = if joined && has_sub(Some(w)) { lift(w)? } else { w.to_string() };
+                    let w = if joined && has_sub(Some(w)) {
+                        // (a select list with subqueries of its own would
+                        // number after these: no slots for them then)
+                        let ahead = |t: &str| mask_literals(t).matches('?').count();
+                        let base = (!has_sub(Some(proj_s)) && (earlier == 0 || ahead(proj_s) == 0)).then(|| earlier + ahead(proj_s) + ahead(table_s));
+                        let prev = LIFT_PARAM_BASE.with(|b| b.replace(base));
+                        let lifted = lift(w);
+                        LIFT_PARAM_BASE.with(|b| b.set(prev));
+                        lifted?
+                    } else {
+                        w.to_string()
+                    };
                     out.push_str(&format!(" WHERE {}", w));
                 }
                 if let Some(g) = group_s {
@@ -84898,8 +84913,16 @@ fn plan_query_inner_at_body(
                 if trace {
                     eprintln!("[srv] plan: clause subqueries lifted to {:?}", out);
                 }
-                params.clear();
-                return plan_query_inner_ctx(&out, db, params, in_view).map(downgrade_rewritten);
+                params.truncate(given);
+                let claimed = corr_claimed_since(mark);
+                let plan = plan_query_inner_at(&out, db, params, in_view, base).map(downgrade_rewritten)?;
+                for (slot, d) in claimed {
+                    if params.len() <= slot {
+                        params.resize(slot + 1, None);
+                    }
+                    params[slot] = Some(d);
+                }
+                return Some(plan);
             }
         }
     }
@@ -85512,10 +85535,10 @@ fn plan_query_inner_at_body(
                 if trace {
                     eprintln!("[srv] plan: select-list subqueries folded to {:?}", out);
                 }
-                params.clear();
+                params.truncate(given);
                 // folded text: the FROM item has moved, so a positional
                 // refusal from it is downgraded ([downgrade_rewritten])
-                let mut plan = downgrade_rewritten(plan_query_inner(&out, db, params)?);
+                let mut plan = downgrade_rewritten(plan_query_inner_at(&out, db, params, false, base)?);
                 // the folded text carries `FC$CORR(<id>)` where a select-list
                 // subquery stood, and that subquery's own `?`s are slots the
                 // re-plan cannot see: published again past the clear
@@ -85718,8 +85741,8 @@ fn plan_query_inner_at_body(
             // GROUP BY key is marked before the strip, an ORDER BY key is
             // written as its item's number or refuses.
             if let Some(numbered) = order_keys_by_number(sql, proj_s, order_s) {
-                params.clear();
-                return plan_query_inner(&numbered, db, params).map(downgrade_rewritten);
+                params.truncate(given);
+                return plan_query_inner_at(&numbered, db, params, false, base).map(downgrade_rewritten);
             }
             if alias_shadowed_order_key(proj_s, order_s) {
                 return Some(Plan::Refused);
@@ -85730,10 +85753,10 @@ fn plan_query_inner_at_body(
                 if trace {
                     eprintln!("[srv] plan: unqualified to {:?}", rewritten);
                 }
-                params.clear();
+                params.truncate(given);
                 // the qualifier strip moves every later character, so a
                 // positional refusal is downgraded ([downgrade_rewritten])
-                return plan_query_inner(&rewritten, db, params).map(downgrade_rewritten);
+                return plan_query_inner_at(&rewritten, db, params, false, base).map(downgrade_rewritten);
             }
         }
     }
@@ -86142,9 +86165,8 @@ fn plan_query_inner_at_body(
                         .collect();
                     let picks: Vec<usize> = picked.iter().map(|(p, _)| *p).collect();
                     // ...but NOT the slots this call's own `?` arguments
-                    // just claimed. Every other `params.clear()` in this
-                    // function precedes `return plan_query_inner(&rewritten,
-                    // ..)` - a RE-PLAN that re-claims every slot from
+                    // just claimed. Every other clear in this
+                    // function precedes a RE-PLAN that re-claims every slot from
                     // scratch - so clearing is right there. THIS one
                     // returns a plan DIRECTLY, with nothing to refill the
                     // sink, and it silently discarded every argument slot:
@@ -86153,7 +86175,7 @@ fn plan_query_inner_at_body(
                     // Harmless until now only because a call's arguments
                     // were always literals.
                     if arg_slots.is_empty() {
-                        params.clear();
+                        params.truncate(given);
                     }
                     // NOT SELECTABLE (RDB$PROCEDURE_TYPE = 2): the
                     // engine refuses at PREPARE, at BLR COMPILE, and
@@ -86346,8 +86368,8 @@ fn plan_query_inner_at_body(
             if trace {
                 eprintln!("[srv] plan: procedure calls in the FROM read as derived tables: {:?}", rw);
             }
-            params.clear();
-            return plan_query_inner(&rw, db_all, params).map(downgrade_rewritten);
+            params.truncate(given);
+            return plan_query_inner_at(&rw, db_all, params, false, base).map(downgrade_rewritten);
         }
         return None;
     };
@@ -86362,8 +86384,8 @@ fn plan_query_inner_at_body(
             if trace {
                 eprintln!("[srv] plan: procedures in the join read as derived tables: {:?}", rw);
             }
-            params.clear();
-            return plan_query_inner(&rw, db_all, params).map(downgrade_rewritten);
+            params.truncate(given);
+            return plan_query_inner_at(&rw, db_all, params, false, base).map(downgrade_rewritten);
         }
     }
     if !join.is_empty() {
@@ -87763,7 +87785,7 @@ fn parse_derived_table(from_s: &str) -> Option<(&str, String, Vec<String>)> {
     // a view's or a CTE's column list does - the inner query supplies
     // only the values. Probed: the engine takes it.
     let mut cols: Vec<String> = Vec::new();
-    if let Some(open) = rest.find('(') {
+    if let Some(open) = open_paren(&rest) {
         let cl = matching_paren(rest.as_bytes(), open)?;
         if !rest[cl + 1..].trim().is_empty() {
             return None;
@@ -106544,7 +106566,7 @@ fn parse_gen_id_query(proj_s: &str, table_s: &str) -> Option<(String, i64)> {
     }
     // Projection must be exactly GEN_ID ( <name-arg> , <step> ).
     let p = proj_s.trim();
-    let open = p.find('(')?;
+    let open = open_paren(&p)?;
     if !p[..open].trim().eq_ignore_ascii_case("GEN_ID") {
         return None;
     }
@@ -106582,7 +106604,7 @@ fn parse_gen_id_const_step(proj_s: &str, table_s: &str) -> Option<(String, Expr)
         return None;
     }
     let p = proj_s.trim();
-    let open = p.find('(')?;
+    let open = open_paren(&p)?;
     if !p[..open].trim().eq_ignore_ascii_case("GEN_ID") {
         return None;
     }
@@ -106656,7 +106678,7 @@ fn parse_gen_sel_item(part: &str) -> Option<(String, Option<i64>)> {
         return if name.is_empty() { None } else { Some((name, None)) };
     }
     // GEN_ID ( <name> , <step> )
-    let open = p.find('(')?;
+    let open = open_paren(&p)?;
     if !p[..open].trim().eq_ignore_ascii_case("GEN_ID") {
         return None;
     }
@@ -131609,8 +131631,9 @@ fn scope_rel_of(tr: &TableRef<'_>, db: &Database, db_opt: &Option<Database>) -> 
         // have built clean and changed nothing
         let alias = tr.alias.as_deref().unwrap_or("");
         let joined = format!("{} {}", tr.table, alias);
-        let (inner_sql, dalias, declared) = parse_derived_table(&tr.table)
-            .or_else(|| parse_derived_table(&joined))
+        // (read with its alias first: the span alone is one without a name)
+        let (inner_sql, dalias, declared) = parse_derived_table(&joined)
+            .or_else(|| parse_derived_table(&tr.table))
             .map(|(i, a, d)| (i.to_string(), a, d))?;
         let mut ip: Vec<Option<Descriptor>> = Vec::new();
         let plan = plan_query_inner(&inner_sql, db_opt, &mut ip)?;
@@ -133225,9 +133248,10 @@ fn corr_cmp_before(text: &str, at: usize) -> Option<(usize, Cmp)> {
 /// The text comes back unchanged when it holds no subquery; None when one
 /// cannot be lifted (the statement then keeps its refusal).
 thread_local! {
-    /// The statement slot an UPDATE SET value's lone subquery numbers its
-    /// `?`s from - set by `plan_update` around its own [lift_corr_text]
-    /// call only, when that subquery holds every `?` of the value; every
+    /// The statement slot a text's first `?` takes, for the subqueries in
+    /// it - set by `plan_update` around its own [lift_corr_text] call for a
+    /// SET value whose lone subquery holds every `?` of it, and for the
+    /// WHERE of a join (what stands before it counted); every
     /// other lift registers with no base and keeps its refusal.
     static LIFT_PARAM_BASE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -133272,6 +133296,13 @@ fn lift_corr_text(
         vec![false; subs.len()]
     };
     let items: Vec<String> = items.iter().map(|it| it.to_string()).collect();
+    let count = |t: &str| mask_literals(t).matches('?').count();
+    let before = (0..subs.len())
+        .map(|i| {
+            let at = folded.find(&format!("{}{}", SUBQ_MARK, i))?;
+            Some(count(&folded[..at]) + subs[..i].iter().map(|s| count(s)).sum::<usize>())
+        })
+        .collect::<Option<Vec<usize>>>()?;
     let mut out = folded;
     for (i, sub) in subs.iter().enumerate().rev() {
         let mark = format!("{}{}", SUBQ_MARK, i);
@@ -133309,8 +133340,9 @@ fn lift_corr_text(
         // test compares its values per row under the ICU side's collation
         // ([corr_member_coll]).
         // a slot base LENT by the one caller that can number this text
-        // ([LIFT_PARAM_BASE]) applies to a lone subquery only
-        let base = if subs.len() == 1 { LIFT_PARAM_BASE.with(|b| b.get()) } else { None };
+        // ([LIFT_PARAM_BASE]): after every `?` written before this one,
+        // those of the subqueries before it included
+        let base = LIFT_PARAM_BASE.with(|b| b.get()).map(|b| b + before[i]);
         let id = corr_register(sub, scan, kind.clone(), scope, db_opt, base)?;
         let icu = corr_icu_ttype(id, sub, db_opt);
         let inner_blob = corr_text(id, sub, db_opt).filter(|(_, blob)| *blob).map(|(tt, _)| tt);
@@ -137231,7 +137263,7 @@ fn parse_window_item(
     let t = body.trim();
     let bytes = t.as_bytes();
     // the function call's own parentheses come first
-    let lp = t.find('(')?;
+    let lp = open_paren(&t)?;
     let call_end = matching_paren(bytes, lp)?;
     let mut after = t[call_end + 1..].trim_start();
     // `NTH_VALUE(...) FROM FIRST | FROM LAST` - the direction, read off
@@ -137358,7 +137390,7 @@ fn parse_window_item(
 /// LAG(x)/LEAD(x), or an aggregate) is not one.
 fn parse_rank_call(call: &str) -> Option<RankFn> {
     let t = call.trim();
-    let open = t.find('(')?;
+    let open = open_paren(&t)?;
     if !t.ends_with(')') {
         return None;
     }
@@ -137402,7 +137434,7 @@ fn parse_rank_call(call: &str) -> Option<RankFn> {
 /// NULL). Returns the function, the argument, the offset and the default.
 fn parse_nav_call(call: &str) -> Option<(NavFn, RawExpr, i64, Option<RawExpr>)> {
     let t = call.trim();
-    let open = t.find('(')?;
+    let open = open_paren(&t)?;
     if !t.ends_with(')') {
         return None;
     }
@@ -137437,7 +137469,7 @@ fn parse_nav_call(call: &str) -> Option<(NavFn, RawExpr, i64, Option<RawExpr>)> 
 /// NTH_VALUE).
 fn parse_val_call(call: &str) -> Option<(ValFn, RawExpr, Option<usize>)> {
     let t = call.trim();
-    let open = t.find('(')?;
+    let open = open_paren(&t)?;
     if !t.ends_with(')') {
         return None;
     }
@@ -137960,7 +137992,7 @@ fn window_frame_lint(sql: &str) -> Option<EvalErr> {
 /// are not this shape and fall through (their own later slices).
 fn split_agg_filter(t: &str) -> Option<(&str, &str)> {
     let b = t.as_bytes();
-    let lp = t.find('(')?;
+    let lp = open_paren(&t)?;
     let call_end = matching_paren(b, lp)?;
     let after = t[call_end + 1..].trim_start();
     if after.get(..6).is_none_or(|w| !w.eq_ignore_ascii_case("FILTER")) {
@@ -138197,7 +138229,7 @@ fn parse_percentile_item(func: AggFn, t: &str, open: usize) -> Option<(AggFn, Ag
 /// bare aggregate item and by [rewrite_agg_filters], which lifts a
 /// FILTER out of an EXPRESSION (`SUM(V) FILTER (WHERE c) + 0`).
 fn agg_filter_rewrite(call: &str, cond: &str) -> Option<String> {
-    let open = call.find('(')?;
+    let open = open_paren(&call)?;
     if !call.ends_with(')') {
         return None;
     }
@@ -138376,7 +138408,7 @@ fn parse_agg_item(item: &str) -> Option<(AggFn, AggTarget)> {
     if let Some((call, cond)) = split_agg_filter(t) {
         return parse_agg_item(&agg_filter_rewrite(call, cond)?);
     }
-    let open = t.find('(')?;
+    let open = open_paren(&t)?;
     if !t.ends_with(')') {
         return None;
     }
@@ -140044,9 +140076,29 @@ fn matching_bracket(b: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+/// The first `(` of a text that is no part of a literal or a quoted name
+/// (`"a(b"` is a table like another).
+fn open_paren(s: impl AsRef<str>) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    s.as_ref().bytes().position(|b| match quote {
+        Some(q) => {
+            if b == q {
+                quote = None;
+            }
+            false
+        }
+        None => {
+            if b == b'\'' || b == b'"' {
+                quote = Some(b);
+            }
+            b == b'('
+        }
+    })
+}
+
 /// The index of the parenthesis matching the one at `open`, skipping
-/// single-quoted string literals ('' is an escaped quote inside one).
-/// None when the parens never balance.
+/// single-quoted string literals ('' is an escaped quote inside one) and
+/// quoted names. None when the parens never balance.
 fn matching_paren(b: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0i32;
     let mut i = open;
@@ -140068,6 +140120,8 @@ fn matching_paren(b: &[u8], open: usize) -> Option<usize> {
                     i += 1;
                 }
             }
+            // (`""` inside a name ends it and begins it again)
+            b'"' => i += 1 + b[i + 1..].iter().position(|c| *c == b'"')?,
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
@@ -146110,6 +146164,9 @@ fn merge_compiled(text: &str, params: &[Descriptor], db: &Option<Database>) -> O
     let c = fire_crab_dsql::compile_procedure_full_with_funcs(&synth, &funcs);
     let blr = c.as_ref().map(|c| block_body(db, &synth, &funcs, c).0);
     fire_crab_dsql::set_catalog(Vec::new());
+    if trace_on() && blr.is_none() {
+        eprintln!("[srv] merge not compiled: {} {:?}", synth, c.is_some());
+    }
     blr
 }
 
@@ -146165,6 +146222,24 @@ fn merge_values(args: &[WireParam], slots: &[(Descriptor, bool, bool, Option<Opt
             })
         })
         .collect()
+}
+
+/// ...converted, as the arguments of a routine with such parameters are.
+fn converted_merge_values(args: &[WireParam], slots: &[(Descriptor, bool, bool, Option<Option<f64>>)]) -> Result<Vec<Value>, ExecErr> {
+    let given = args.iter().map(wireparam_arg_value).collect::<Option<Vec<Value>>>().ok_or("a parameter of a MERGE")?;
+    let descs: Vec<Descriptor> = slots.iter().map(|s| merge_block_desc(&s.0)).collect();
+    let meta = ProcMeta {
+        ins: block_in_params(&vec![String::new(); descs.len()], &descs),
+        outs: Vec::new(),
+        source: String::new(),
+        body_at: None,
+        prc_type: None,
+        is_function: false,
+    };
+    bind_proc_args(ANONYMOUS_BLOCK, &meta, &given, given.len()).map_err(|e| match e.status {
+        Some(e) => ExecErr::Eval(e),
+        None => e.text.into(),
+    })
 }
 
 /// `MERGE INTO <t> [[AS] a] USING <s | (subselect)> [[AS] b] ON <cond>
@@ -146479,6 +146554,7 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
     let mut value_slots: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut raw_cmp_slots: std::collections::HashMap<usize, Option<f64>> =
         std::collections::HashMap::new();
+    let queried = std::cell::Cell::new(false);
     let params: Vec<Descriptor> = if nparams == 0 {
         Vec::new()
     } else {
@@ -146494,23 +146570,58 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
             set_marker_desc(&mut slots, slot, d)?;
         }
         let source_side = (src_alias.as_str(), source_cols.as_slice());
-        type_markers_in_cond(&on, &columns, descs, &tgt_alias, source_side, &mut slots)?;
+        // A `?` INSIDE A SUBQUERY is typed as a query over both sides types it
+        let both = format!("{} {}, {} {}", merge_markers_as_params(&src_item)?, render_canon_ref(&src_alias), render_canon_ref(&target), render_canon_ref(&tgt_alias));
+        let given = marker_slots(&src_item).len();
+        let by_query = |clause: &str, sql: String, slots: &mut Vec<Option<Descriptor>>| -> Option<()> {
+            let (plan, typed) = plan_query(&sql, db);
+            let here = marker_slots(clause);
+            if matches!(plan, Plan::Refused | Plan::RefusedEval(_)) || typed.len() != given + here.len() {
+                return None;
+            }
+            queried.set(true);
+            here.into_iter().zip(typed.into_iter().skip(given)).try_for_each(|(slot, d)| set_marker_desc(slots, slot, d))
+        };
+        let in_cond = |c: &str, slots: &mut Vec<Option<Descriptor>>| -> Option<()> {
+            if marker_slots(c).is_empty() || !holds_select(c) {
+                return type_markers_in_cond(c, &columns, descs, &tgt_alias, source_side, slots);
+            }
+            by_query(c, format!("SELECT 1 FROM {} WHERE {}", both, merge_markers_as_params(c)?), slots)
+        };
+        // (a value whose every `?` is in a subquery of it: NULL in its place
+        // for what types the others by where they are stored)
+        let in_value = |v: &str, slots: &mut Vec<Option<Descriptor>>| -> Option<String> {
+            if marker_slots(v).is_empty() || !holds_select(v) {
+                return Some(v.to_string());
+            }
+            if !marker_slots(&less_subqueries(v)).is_empty() {
+                return None;
+            }
+            by_query(v, format!("SELECT {} FROM {}", merge_markers_as_params(v)?, both), slots)?;
+            Some("NULL".to_string())
+        };
+        in_cond(&on, &mut slots)?;
         for (cond, act) in matched.iter().chain(by_source.iter()) {
             if let Some(c) = cond {
-                type_markers_in_cond(c, &columns, descs, &tgt_alias, source_side, &mut slots)?;
+                in_cond(c, &mut slots)?;
             }
             match act {
                 MergeAction::Update(sets) => {
-                    type_markers_in_sets(sets, &columns, descs, &tgt_alias, &mut slots, &mut value_slots, &mut raw_cmp_slots)?
+                    let sets = split_set_list(sets)
+                        .iter()
+                        .map(|x| x.split_once('=').map_or(Some(x.clone()), |(c, v)| Some(format!("{}={}", c, in_value(v, &mut slots)?))))
+                        .collect::<Option<Vec<_>>>()?;
+                    type_markers_in_sets(&sets.join(","), &columns, descs, &tgt_alias, &mut slots, &mut value_slots, &mut raw_cmp_slots)?
                 }
                 MergeAction::Delete => {}
             }
         }
         for (cond, cols, vals) in &not_matched {
             if let Some(c) = cond {
-                type_markers_in_cond(c, &columns, descs, &tgt_alias, source_side, &mut slots)?;
+                in_cond(c, &mut slots)?;
             }
-            type_markers_in_values(cols.as_ref(), vals, &columns, descs, &mut slots, &mut value_slots, &mut raw_cmp_slots)?;
+            let vals = split_set_list(vals).iter().map(|v| in_value(v, &mut slots)).collect::<Option<Vec<_>>>()?;
+            type_markers_in_values(cols.as_ref(), &vals.join(","), &columns, descs, &mut slots, &mut value_slots, &mut raw_cmp_slots)?;
         }
         // a marker in the SOURCE query - or anywhere else this walk did
         // not reach - has no type here
@@ -146551,6 +146662,11 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
     // (a marker the value typing has a law of its own for is the
     // interpreter's: an INSERT's `? * 2`, a NULLIF's operand)
     let plain = param_slots.iter().all(|(_, s0, _, sib)| !s0 && sib.is_none());
+    let blr = if plain { merge_compiled(text, &params, db) } else { None };
+    // (the interpreter would write the value as it came into the subquery)
+    if queried.get() && blr.is_none() {
+        return None;
+    }
     Some((
         Plan::Merge {
             target,
@@ -146562,7 +146678,8 @@ fn plan_merge(sql: &str, db: &Option<Database>) -> Option<(Plan, Vec<Descriptor>
             not_matched,
             by_source,
             param_slots,
-            blr: if plain { merge_compiled(text, &params, db) } else { None },
+            blr,
+            only_blr: queried.get(),
         },
         params,
     ))
@@ -147084,6 +147201,31 @@ fn type_markers_in_values(
     Some(())
 }
 
+/// Does a clause hold a subquery?
+fn holds_select(text: &str) -> bool {
+    find_word(&mask_literals(&text.to_ascii_uppercase()).replace('(', " "), "SELECT", 0).is_some()
+}
+
+/// A value without the subqueries in it.
+fn less_subqueries(text: &str) -> String {
+    let up = mask_literals(&text.to_ascii_uppercase());
+    let (mut out, mut at) = (String::new(), 0);
+    for (i, c) in up.char_indices() {
+        if i < at || c != '(' || !up[i + 1..].trim_start().starts_with("SELECT") {
+            continue;
+        }
+        let mut depth = 0i32;
+        let end = up[i..].char_indices().find(|(_, c)| {
+            depth += (*c == '(') as i32 - (*c == ')') as i32;
+            depth == 0
+        });
+        out.push_str(&text[at..i]);
+        at = end.map_or(text.len(), |(n, _)| i + n + 1);
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
 /// Type every marker in an `ON` clause or a branch's `AND` condition: a
 /// parameter COMPARED with a column, the target's or the source's, takes
 /// that column's descriptor (the engine types a comparison's parameter from
@@ -147529,11 +147671,21 @@ fn merge_exec(
         by_source,
         param_slots,
         blr,
+        only_blr,
     } = plan
     else {
         return Err("not a MERGE plan".into());
     };
-    if let (Some(blr), None, Some(values)) = (blr, &affected, merge_values(args, param_slots)) {
+    let mut values = merge_values(args, param_slots);
+    if *only_blr {
+        if affected.is_some() {
+            return Err("a MERGE .. RETURNING with a parameter in a subquery".into());
+        }
+        if values.is_none() {
+            values = Some(converted_merge_values(args, param_slots)?);
+        }
+    }
+    if let (Some(blr), None, Some(values)) = (blr, &affected, values) {
         let names: Vec<String> = (0..values.len()).map(|i| format!("{}{}", MERGE_PARAM_MARK, i)).collect();
         let descs: Vec<Descriptor> = param_slots.iter().map(|s| merge_block_desc(&s.0)).collect();
         let meta = ProcMeta {
@@ -147550,6 +147702,7 @@ fn merge_exec(
                 dml_failed_set(fire_crab_exe::merge_counts());
                 return Err(ExecErr::Eval(e));
             }
+            Err(e) if *only_blr => return Err(e.text.into()),
             Err(e) if trace_on() => eprintln!("[srv] merge declined: {}", e.text),
             Err(_) => {}
         }
@@ -153048,52 +153201,63 @@ fn try_function_blr(database: &Option<Database>, name: &str, args: &[Value]) -> 
     try_function_blr_at(database, name, args, false)
 }
 
-/// What a run of a stored function from its BLR starts with: the BLR, the
-/// arguments bound, and what the catalogue says of it - or why it is not
-/// the executor's.
-fn function_blr_prepare(db: &Database, name: &str, args: &[Value], lit_ok: bool) -> Result<(Vec<u8>, Vec<Value>, ProcMeta), FnBlrOutcome> {
-    let Ok(blr) = fire_crab_exe::function_blr(&db.bytes(), db.page_size, name) else {
+/// What a run of a stored function from its BLR starts with, whatever its
+/// arguments. A scalar FUNCTION is asked once PER ROW: this is read once,
+/// until DDL ([function_ready]).
+struct FnReady {
+    blr: Vec<u8>,
+    meta: ProcMeta,
+    /// [blr_has_non_ascii_literal]
+    wide_literal: bool,
+    /// the request, its shape seen to; None where the executor does not read
+    /// it (one that writes, for [try_blr_writing] to read, too)
+    request: Option<fire_crab_exe::Request>,
+}
+
+/// None where the function is not the executor's.
+fn function_ready(db: &Database, name: &str) -> std::sync::Arc<Option<FnReady>> {
+    db.meta_memo("fn-ready", name, || {
+        let blr = fire_crab_exe::function_blr(&db.bytes(), db.page_size, name).ok()?;
+        if blr_reads_collated_relation(db, &blr) {
+            return None; // a COLLATION decides in there
+        }
+        let meta = load_function(db, name)?;
+        if meta.ins.iter().chain(&meta.outs).any(|p| blob_param(&p.desc)) {
+            return None; // the source interpreter's ([blob_param])
+        }
+        if body_declares_collated_slot(Some(db), &meta)
+            && !fire_crab_exe::parse(&blr).is_ok_and(|req| blr_carries_collation(&meta, &req))
+        {
+            return None;
+        }
+        let request = body_seen_through(db, fire_crab_exe::parse(&blr)).ok().filter(|req| {
+            let shape = fire_crab_exe::shape(req);
+            // (an inline COLLATE: Shape::collated_cast)
+            !(shape.collated_cast && shape.meets_unslotted) && !req.uses_generators
+        });
+        Some(FnReady { wide_literal: blr_has_non_ascii_literal(&blr), blr, meta, request })
+    })
+}
+
+/// The arguments as the function's request takes them.
+fn function_args(ready: &FnReady, name: &str, args: &[Value], lit_ok: bool) -> Result<Vec<Value>, FnBlrOutcome> {
+    if !lit_ok && ready.wide_literal {
         return Err(FnBlrOutcome::Outside);
-    };
-    // memoised by name: a scalar FUNCTION is asked once PER ROW, and
-    // decoding the BLR each time would be a real cost for a guard whose
-    // answer only DDL can change
-    // ...and a FUNCTION keyed apart from a PROCEDURE: the two name
-    // spaces overlap, and one memo for both would answer a same-named
-    // pair from whichever BLR was decoded first
-    if *db.meta_memo("blrcoll-fn", name, || blr_reads_collated_relation(db, &blr)) {
-        return Err(FnBlrOutcome::Outside); // a COLLATION decides in there
     }
-    if !lit_ok && blr_has_non_ascii_literal(&blr) {
-        return Err(FnBlrOutcome::Outside);
-    }
-    let Some(meta) = load_function(db, name) else {
-        return Err(FnBlrOutcome::Outside);
-    };
-    if meta.ins.iter().chain(&meta.outs).any(|p| blob_param(&p.desc)) {
-        return Err(FnBlrOutcome::Outside); // the source interpreter's ([blob_param])
-    }
-    if body_declares_collated_slot(Some(db), &meta)
-        && !fire_crab_exe::parse(&blr).is_ok_and(|req| blr_carries_collation(&meta, &req))
-    {
-        return Err(FnBlrOutcome::Outside);
-    }
+    let meta = &ready.meta;
     // fill omitted trailing defaults, then require exact arity (as the
     // procedure fast path does) - a mismatch falls to the source path
-    let filled = with_proc_defaults(&meta, args, None);
+    let filled = with_proc_defaults(meta, args, None);
     if filled.len() != meta.ins.len() {
         return Err(FnBlrOutcome::Outside);
     }
-    let given = args.len();
-    let args = &filled[..];
     // the SAME argument binding as the source path (typed CVT errors surface)
-    let bound_args = match bind_proc_args(name, &meta, args, given) {
-        Ok(b) if text_not_ascii(&b, &meta.ins) => return Err(FnBlrOutcome::Outside),
-        Ok(b) => b,
-        Err(ProcErr { status: Some(ev), .. }) => return Err(FnBlrOutcome::Runtime(ev)),
-        Err(_) => return Err(FnBlrOutcome::Outside),
-    };
-    Ok((blr, bound_args, meta))
+    match bind_proc_args(name, meta, &filled, args.len()) {
+        Ok(b) if text_not_ascii(&b, &meta.ins) => Err(FnBlrOutcome::Outside),
+        Ok(b) => Ok(b),
+        Err(ProcErr { status: Some(ev), .. }) => Err(FnBlrOutcome::Runtime(ev)),
+        Err(_) => Err(FnBlrOutcome::Outside),
+    }
 }
 
 /// A function whose body WRITES, run from its BLR: its changes stand as a procedure's do ([try_blr_writing]).
@@ -153101,13 +153265,17 @@ fn try_function_blr_writing(database: &mut Option<Database>, name: &str, args: &
     let Some(db) = database.as_ref() else {
         return FnBlrOutcome::Outside;
     };
-    let (blr, bound_args, meta) = match function_blr_prepare(db, name, args, false) {
-        Ok(p) => p,
+    let ready = function_ready(db, name);
+    let Some(ready) = ready.as_ref() else {
+        return FnBlrOutcome::Outside;
+    };
+    let bound_args = match function_args(ready, name, args, false) {
+        Ok(b) => b,
         Err(o) => return o,
     };
     let positions = function_debug_map(db, name);
     let frame = format!("At function {}", quoted_qualified_pkg(name));
-    match try_blr_writing(database, name, &blr, &bound_args, &positions, &frame, &meta.outs, true, false) {
+    match try_blr_writing(database, name, &ready.blr, &bound_args, &positions, &frame, &ready.meta.outs, true, false) {
         BlrProcOutcome::Rows(rows, finals) if rows.is_empty() && finals.len() == 1 => {
             FnBlrOutcome::Value(finals.into_iter().next().unwrap_or(Value::Null))
         }
@@ -153122,28 +153290,24 @@ fn try_function_blr_at(database: &Option<Database>, name: &str, args: &[Value], 
     let Some(db) = database.as_ref() else {
         return FnBlrOutcome::Outside;
     };
-    let (blr, bound_args, meta) = match function_blr_prepare(db, name, args, lit_ok) {
-        Ok(p) => p,
+    let ready = function_ready(db, name);
+    let Some(ready) = ready.as_ref() else {
+        return FnBlrOutcome::Outside;
+    };
+    let bound_args = match function_args(ready, name, args, lit_ok) {
+        Ok(b) => b,
         Err(o) => return o,
     };
-    let Ok(req) = body_seen_through(db, fire_crab_exe::parse(&blr)) else {
+    let (Some(req), meta) = (&ready.request, &ready.meta) else {
         return FnBlrOutcome::Outside;
     };
-    let shape = fire_crab_exe::shape(&req);
-    if shape.collated_cast && shape.meets_unslotted {
-        return FnBlrOutcome::Outside; // an inline COLLATE (Shape::collated_cast)
-    }
-    if req.uses_generators {
-        return FnBlrOutcome::Outside;
-    }
     // the executor's AT TIME ZONE reads the session zone from its own
     // thread-local (slice 70)
     fire_crab_exe::set_session_zone(session_zone_id());
     let positions = if !req.runs_only_here() { Default::default() } else { function_debug_map(db, name) };
     let marks = positions.mark();
     let placed = |e: EvalErr, at| FnBlrOutcome::Runtime(positions.place(e, at, &format!("At function {}", quoted_qualified_pkg(name))));
-    let sends = match exe_read(db, &req, &bound_args, false, &marks)
-    {
+    let sends = match exe_read(db, req, &bound_args, false, &marks) {
         Ok(s) => s,
         Err((e, at)) => {
             // the executor's runtime classes surface with the engine's own
@@ -157726,7 +157890,7 @@ fn declared_cursor_at(header: &str, at: usize) -> Option<(String, String)> {
     if rest_up[cursor + "CURSOR".len()..for_kw].trim() != "" {
         return None;
     }
-    let open = rest[for_kw + "FOR".len()..].find('(')? + for_kw + "FOR".len();
+    let open = open_paren(&rest[for_kw + "FOR".len()..])? + for_kw + "FOR".len();
     // the matching close paren, so a subquery inside the SELECT keeps its own
     let mut depth = 0i32;
     let mut close = None;

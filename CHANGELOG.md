@@ -213,6 +213,24 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
+## 2026-12-31 — subqueries in a MERGE, functions that see the writes before them (`dsql`, `exe`, `wire`)
+
+- A STORED FUNCTION THAT READS TABLES DID NOT SEE WHAT ITS CALLER HAD WRITTEN: in a block, a procedure or a MERGE, `I = CNT()`
+  after an UPDATE counted the rows of before it. A function is a routine of the calling request now (`call_stored`), and its
+  conditions are asked row by row as the engine asks them. A DETERMINISTIC one keeps the answers the engine keeps.
+- PARAMETERS LOST IN A UNION AND IN A DERIVED TABLE: `SELECT ID FROM S WHERE N < ? UNION ALL SELECT S.ID FROM S WHERE S.ID < ?`
+  was described with one parameter. A branch, a derived table or a CTE with a qualified name, a subquery in its list or a
+  modifier is planned again, and the parameters before it went. They stay (`plan_query_inner_at_body`, `given`).
+- `MERGE .. WHEN MATCHED AND EXISTS (..)`, and subqueries in SET, INSERT values and ON, are compiled in the engine's own order of
+  contexts (218 of 225 stored shapes have the engine's BLR to the byte, the others are refused) and run in the one pass: 3000 rows
+  0.55 to 7.5 s before, 0.04 to 0.17 s now, the engine 0.02 to 0.2. They see each table as the MERGE found it.
+- A `?` in a subquery of a MERGE, of a join's WHERE and of one over a derived table is answered; it was refused. A derived table
+  joined to another lost its alias for the subqueries beside it.
+- A function called from a query is prepared once: `SELECT SUM(F(ID))` over 3000 rows 155 ms to 17, `R = R + F(I)` in a loop 110 to 10.
+- `CREATE TABLE "a(b"` and every name with an open bracket was refused, and lines after it with it. Upstream's gh_8203 draws names at
+  random and failed on them now and then.
+- Gates `mergesub`, `callseen` and `oddnames`.
+
 ## v0.5.94 — 2026-12-30
 
 `gfix -sweep` took rows from an open snapshot, and does not. The file no longer grows
