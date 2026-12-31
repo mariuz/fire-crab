@@ -106,7 +106,8 @@ v0.5.92 (2026-12-30) numbers read as the operator reads them, DOUBLE beside NUME
 v0.5.93 (2026-12-30) parameters under arithmetic wherever they stand, subqueries run per row twice as fast,
 v0.5.94 (2026-12-30) old versions go when their transaction ends, a sweep keeps what a snapshot reads,
 v0.5.95 (2026-12-31) functions see the writes before them, parameters kept across a UNION, MERGE with subqueries in one pass,
-v0.5.96 (2026-12-31) quoted names of any characters, a transaction starts without walking the old ones. The full per-increment record is the git
+v0.5.96 (2026-12-31) quoted names of any characters, a transaction starts without walking the old ones,
+v0.5.97 (2026-12-31) functions that read tables called from any statement, SELECT reports its row count. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -214,6 +215,13 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## v0.5.97 — 2026-12-31
+
+A write, a join or a view may call a stored function that reads tables. A SELECT
+reports how many rows it sent.
+The full sweep: 709 gates, 31,879 checks the same as the engine.
+The upstream suite: 1426 of 2892.
 
 ## 2026-12-31 — functions that read tables, called anywhere (`exe`, `wire`)
 

@@ -780,12 +780,14 @@ tests.bugs.gh_7676_test::test_1
 tests.bugs.gh_7710_test::test_1
 tests.bugs.gh_7729_test::test_1
 tests.bugs.gh_7730_test::test_1
+tests.bugs.gh_7744_test::test_1
 tests.bugs.gh_7767_test::test_1
 tests.bugs.gh_7795_test::test_1
 tests.bugs.gh_7810_test::test_1
 tests.bugs.gh_7839_test::test_1
 tests.bugs.gh_7844_test::test_1
 tests.bugs.gh_7854_test::test_1
+tests.bugs.gh_7865_test::test_1
 tests.bugs.gh_7886_test::test_1
 tests.bugs.gh_7899_test::test_1
 tests.bugs.gh_7903_test::test_1
