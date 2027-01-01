@@ -12,8 +12,8 @@ answer is not known, this server refuses.
 | | |
 |---|---|
 | Reference engine | LI-T6.0.0.2182 |
-| Upstream suite | 1,454 of 2,892 tests (50.3%, v0.5.98); the engine 2,485 of 2,899 |
-| Gates | 716 `qa/serve-real-*.sh`; a full sweep takes about half an hour at eight gates at once |
+| Upstream suite | 1,468 of 2,893 tests (50.7%, v0.5.99); the engine 2,485 of 2,899 |
+| Gates | 719 `qa/serve-real-*.sh`; a full sweep takes about half an hour at eight gates at once |
 | Expected red | 8 gates in [`qa/known-red.txt`](../qa/known-red.txt), all pinned to a newer engine build |
 
 A statement is compiled to BLR by `dsql`, planned by `opt` and run by `exe`, as in the engine. This holds for queries,
@@ -24,7 +24,7 @@ older interpreter in `wire`, or is refused. The interpreter is still the larger 
 
 **1. Finish the compiled route.** It decides both how much works and how fast it is.
 
-- Routines whose parameters and variables are typed by a domain or `TYPE OF COLUMN`. This is next.
+- Scalar subqueries of any shape: a recursion, a `LIST`, a UNION beside another subquery. This is next.
 - Functions and procedures that write, called from a query or a write.
 - What the interpreter still answers: MERGE with subqueries in RETURNING, views over UNIONs in loops, named exceptions
   in handlers, collated text in some shapes.

@@ -109,7 +109,8 @@ v0.5.95 (2026-12-31) functions see the writes before them, parameters kept acros
 v0.5.96 (2026-12-31) quoted names of any characters, a transaction starts without walking the old ones,
 v0.5.97 (2026-12-31) functions that read tables called from any statement, SELECT reports its row count,
 v0.5.98 (2026-12-31) selectable procedures as tables, views over them, IN and BETWEEN of variables by index,
-v0.5.99 (2027-01-01) parameters and variables of domains compiled and checked, private members of packages, nested procedures read as rows, events and context of DDL triggers, totals of expressions read a row at a time. The full per-increment record is the git
+v0.5.99 (2027-01-01) parameters and variables of domains compiled and checked, private members of packages, nested procedures read as rows, events and context of DDL triggers, totals of expressions read a row at a time,
+v0.5.100 (2027-01-01) arguments by name, selects and computed columns of any shape, faster DDL. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -218,13 +219,37 @@ The upstream suite: 1271 of 2893.
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
 
-## 2027-01-01 — arguments by name, faster DDL (`ods`, `dsql`, `exe`, `wire`)
+## 2027-01-01 — arguments by name, selects of any shape, computed columns (`ods`, `dsql`, `exe`, `wire`)
+
+**Converted**
+- Arguments by name and `DEFAULT` in calls of procedures and functions, `FROM P(A => 1)` too, each with the engine's error.
+- Views and compiled bodies: UNION branches that join, group, number rows or read derived tables; recursive and derived
+  selects of any shape (the recursion compiler of its own is gone, 2,800 lines); windows over derived tables; `INTO
+  NEW.<column>` in BEFORE triggers; lists in HAVING; hex, INT128 and DECFLOAT literals; `FETCH FIRST ROW ONLY`.
+- **A SELECT, a view or a write the planner has no reading of is described and run by the compiler**
+  (`dsql::describe_select`): types, names, sources and nullability as the engine describes them.
+- Computed columns of any expression: subqueries, procedures, stored functions, sequences, other computed columns, wide
+  literals; several in one ALTER; `ALTER .. TYPE .. COMPUTED BY`. An unknown column, one declared later and the column
+  itself are the engine's errors, placed.
+- UPDATE, DELETE and INSERT .. SELECT over such columns.
+
+**Fixed**
+- A view's column that is a computed column of its table was stored with the expression in the relation's summary
+  (RDB$RUNTIME). The engine compiles it over the view: where it reads a column the view has not, the engine refused every
+  read of the view with 42S22.
+- A computed text over columns of a UTF8 database was stored without its character set.
+- A subquery in a computed column read no row of its own table in compiled selects.
+- What a computed column draws from a sequence is kept after a SELECT.
+- `CAST(.. AS VARCHAR(n))` in a stored view has the database's character set.
+- INT128 arithmetic out of range gives the engine's error for each case.
 
 **Faster**
 - DDL in a database with many objects: a walk of a system table compares the name in the stored row and decodes only the
   rows that have it; a record is unpacked into a buffer of its size; the functions' signatures are found by name. With
-  200 of each object, CREATE VIEW 191 -> 40 ms, CREATE FUNCTION 24 -> 8.5, DROP PROCEDURE 33 -> 9, CREATE PROCEDURE
-  14 -> 4.
+  200 of each object, CREATE VIEW 168 -> 36 ms, CREATE OR ALTER PROCEDURE 26 -> 6, DROP PROCEDURE 30 -> 5, CREATE
+  TRIGGER 24 -> 6.
+
+New gates: `argnames`, `selects`, `compiled`.
 
 ## v0.5.99 — 2027-01-01
 

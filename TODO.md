@@ -22,6 +22,12 @@ that can be run, [`qa/backlog.txt`](qa/backlog.txt) (`qa/backlog.sh`). Dates say
 
 ## SQL, left of what is done
 
+- [ ] **Left by the compiled selects** (v0.5.100): a recursion or a `LIST` in a scalar subquery; `GEN_UUID()` in `exe` (a
+      select the compiler alone describes prepares and then fails); UNION beside UNION ALL, NATURAL joins of derived tables
+      and LATERAL in views; `EXISTS (SELECT .. FROM P())` under OR; an INT128 identity column; non-ASCII literals of a DDL
+      through a NONE attachment (stored encoded twice); updating a view's computed column names the column where the engine
+      prints `<unknown>`; a column set twice beside a computed one in WHERE; `COMPUTED BY .. DEFAULT` is a bare refusal;
+      upstream `gh_8203`: a `pthread_mutex_lock` error of Firebird's library seen twice, unexplained.
 - [ ] Value lists in the older interpreter (`qa/serve-real-listtypes.sh`, 32 answers differ, 1,277 refused, 2026-12-31):
       the scale of a subquery without a row, a stored function, a timestamp difference, ROUND / TRUNC with two
       arguments; `INSERT .. SELECT DECODE(..)` into a text column takes the list's scale; HY004 is given only for a
