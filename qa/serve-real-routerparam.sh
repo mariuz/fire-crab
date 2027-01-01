@@ -226,7 +226,7 @@ both "ORDER BY IIF(ID = CAST(? AS INTEGER), 0, 1)" "SELECT ID FROM T ORDER BY II
 
 echo "-- 8. RECORDED: a grouped query's NON-AGGREGATE order expression (not a parameter matter) --"
 eng_only "GROUP BY N ORDER BY COALESCE(?, N) DESC" "SELECT N, COUNT(*) FROM T GROUP BY N ORDER BY COALESCE(?, N) DESC" '[null]'
-eng_only "GROUP BY N ORDER BY N + 1 DESC - no parameter, same refusal" "SELECT N, COUNT(*) FROM T GROUP BY N ORDER BY N + 1 DESC"
+both "GROUP BY N ORDER BY N + 1 DESC - no parameter" "SELECT N, COUNT(*) FROM T GROUP BY N ORDER BY N + 1 DESC"
 eng_only "..so the four-clause statement refuses on its ORDER BY" \
      "SELECT COUNT(*) FROM T WHERE ID > CAST(? AS SMALLINT) GROUP BY CAST(? AS VARCHAR(5)) HAVING COUNT(*) > CAST(? AS BIGINT) ORDER BY CAST(? AS DOUBLE PRECISION)" '[1,"x",1,2.5]'
 # the grouped DERIVED planner parses its WHERE after its GROUP BY, so a

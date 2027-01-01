@@ -3099,7 +3099,7 @@ eng_only "IIF(NULL = ?, 1, 0)"                                 "SELECT IIF(NULL 
 # PRE-EXISTING (L7): pure arithmetic over a group key in HAVING refuses
 # with NO parameter, so its ? twins refuse for that reason - while
 # `HAVING N + ? > 4` above answers because its ? enters the fold block
-eng_only "HAVING N + 1 > 4 - no parameter, the pre-existing refusal" "SELECT N FROM T GROUP BY N HAVING N + 1 > 4"
+both "HAVING N + 1 > 4 - no parameter" "SELECT N FROM T GROUP BY N HAVING N + 1 > 4"
 eng_only "HAVING N + 1 > ? - refuses for the same reason"      "SELECT N FROM T GROUP BY N HAVING N + 1 > ?" '[4]'
 eng_only "HAVING N * 2 > ?"                                    "SELECT N FROM T GROUP BY N HAVING N * 2 > ?" '[7]'
 # date arithmetic under an aggregate: the engine types the ? DATE

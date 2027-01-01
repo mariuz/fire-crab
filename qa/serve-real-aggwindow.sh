@@ -197,6 +197,14 @@ dpin() { # <label> <select> <engine-describe>
     else echo "OK   $1 [${ed:0:70}]"; fi
 }
 # the engine answers, this server REFUSES - recorded (never a wrong answer)
+same() { # <label> <script>
+    ran=$((ran + 1))
+    local ev fv
+    ev=$(sess "127.0.0.1/$REAL:$ENG" "$2"); fv=$(sess "127.0.0.1/$PORT:$FC" "$2")
+    if [ "${ev#*SQLSTATE}" != "$ev" ]; then echo "FAIL $1 - the engine raises [$ev]"; fail=1
+    elif [ "$ev" != "$fv" ]; then echo "FAIL $1"; echo "     eng=[$ev]"; echo "     fc =[$fv]"; fail=1
+    else echo "OK   $1 [${ev:0:60}]"; fi
+}
 refused() { # <label> <script>
     ran=$((ran + 1))
     local ev fv
@@ -372,7 +380,7 @@ pin  "9 a string offset: numerical type" "SELECT ID, SUM(VAL) OVER (ORDER BY ID 
 pin  "9 the parse error outranks the bound rule" "SELECT ID, SUM(VAL) OVER (ORDER BY ID ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW), SUM(VAL) OVER (ORDER BY ID ROWS UNBOUNDED FOLLOWING) FROM W;" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error|-SQL error code = -104|-Token unknown - line 1, column 124|-FOLLOWING"
 pin  "9 CONTROL the legal frames answer" "SELECT ID, SUM(VAL) OVER (ORDER BY ID ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), SUM(VAL) OVER (ORDER BY ID ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM W;" "ID SUM SUM|1 30 55|2 50 45|3 40 25|4 25 5|5 5 5"
 refused "9 RECORDED a fractional offset (engine rounds it)" "SELECT ID, SUM(VAL) OVER (ORDER BY ID ROWS BETWEEN 1.5 PRECEDING AND CURRENT ROW) FROM W;"
-refused "9 RECORDED a column offset" "SELECT ID, SUM(VAL) OVER (ORDER BY ID ROWS BETWEEN ID PRECEDING AND CURRENT ROW) FROM W;"
+same "9 a column offset" "SELECT ID, SUM(VAL) OVER (ORDER BY ID ROWS BETWEEN ID PRECEDING AND CURRENT ROW) FROM W;"
 refused "9 RECORDED a frame without ORDER BY" "SELECT ID, SUM(VAL) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM W;"
 
 echo "--- 10. DELIVERY ORDER: THE LAST SORTED WINDOW'S"
@@ -405,7 +413,7 @@ pin "12 CREATE VIEW over a GROUP BY (answers since the aggregate-view chunk)" "C
 pin "12 CREATE VIEW over an aggregate (answers since the aggregate-view chunk)" "CREATE VIEW AGV4 AS SELECT COUNT(*) C FROM W; SELECT * FROM AGV4;" "C|5"
 pin "12 CREATE VIEW over a window" "CREATE VIEW VWIN AS SELECT ID, ROW_NUMBER() OVER (ORDER BY ID) RN FROM W; SELECT * FROM VWIN ORDER BY 1;" "ID RN|1 1|2 2|3 3|4 4|5 5"
 refused "12 RECORDED LAG with a NULL offset" "SELECT ID, LEAD(VAL, NULL) OVER (ORDER BY ID) FROM W ORDER BY ID;"
-refused "12 RECORDED LAG with a column offset" "SELECT ID, LAG(VAL, ID - 1) OVER (ORDER BY ID) FROM W ORDER BY ID;"
+same "12 LAG with a column offset" "SELECT ID, LAG(VAL, ID - 1) OVER (ORDER BY ID) FROM W ORDER BY ID;"
 refused "12 RECORDED RANGE offset over a NUMERIC key" "SELECT ID, SUM(AMT) OVER (ORDER BY AMT RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM W ORDER BY ID;"
 refused "12 RECORDED RANGE offset over a DATE key" "SELECT ID, COUNT(*) OVER (ORDER BY D RANGE BETWEEN 31 PRECEDING AND CURRENT ROW) FROM W ORDER BY ID;"
 refused "12 RECORDED MIN over a BLOB" "SELECT MIN(BL) FROM CS;"

@@ -1517,6 +1517,8 @@ struct P<'a> {
     b: &'a [u8],
     i: usize,
     /// the request reads-and-advances a generator somewhere
+    /// INT128 literals of 34 digits and more read so far
+    long_literals: usize,
     uses_generators: bool,
     /// [parse_writing]: the writing statements are admitted
     allow_writes: bool,
@@ -2051,7 +2053,13 @@ impl<'a> P<'a> {
             blr::CAST => {
                 let slot = self.msg_slot()?;
                 let rule = self.rule.take().filter(|r| r.not_null || r.check.is_some());
+                let long = std::mem::take(&mut self.long_literals);
+                let wide = slot.dtype == blr::DT_INT128;
                 let cast = Expr::Cast(slot, Box::new(self.expr()?));
+                if wide && self.long_literals > 0 {
+                    return Err("a long literal under a CAST to INT128 (a DECFLOAT item reads it as its own) unconverted".into());
+                }
+                self.long_literals += long;
                 Ok(match rule {
                     Some(rule) => Expr::Checked(std::sync::Arc::new(Rule { item: "CAST".into(), ..rule }), Box::new(cast)),
                     None => cast,
@@ -2237,6 +2245,7 @@ impl<'a> P<'a> {
                             Value::DecFloat34(fire_crab_ods::decfloat::dec_to_bits(&d))
                         } else {
                             let v = fire_crab_ods::decfloat::int128_literal(text).ok_or("an INT128 literal unconverted")?;
+                            self.long_literals += (v.unsigned_abs() >= 10u128.pow(33)) as usize;
                             Value::Int128(v, s.scale)
                         }
                     }
@@ -4648,6 +4657,9 @@ fn list_result(mut items: Vec<(Vec<Value>, String)>, delim: Option<String>, dist
         if order.iter().any(|k| k.nulls.is_some()) {
             return Err("LIST WITHIN GROUP with a NULLS placement unconverted".into());
         }
+        if items.iter().flat_map(|i| &i.0).any(|k| matches!(k, Value::Text(t) if !t.is_ascii())) {
+            return Err("LIST WITHIN GROUP by non-ASCII text (its set's order) unconverted".into());
+        }
         items.sort_by(|a, b| {
             for (i, k) in order.iter().enumerate() {
                 let o = null_aware_cmp(&a.0[i], &b.0[i], k.desc);
@@ -5739,7 +5751,7 @@ thread_local! {
 /// executor's surface is an Err, which the caller turns into "outside"
 /// so the source interpreter runs the body instead.
 pub fn parse_value_blr(blr_bytes: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
     if !p.version5()? {
         return Err("computed blr is not blr_version5 - unconverted".into());
     }
@@ -5782,7 +5794,7 @@ pub fn parse_writing(blr_bytes: &[u8]) -> Result<Request, String> {
 }
 
 fn parse_as<'a>(blr_bytes: &'a [u8], allow_writes: bool, names: Option<(&'a fire_crab_ods::Image, usize)>, of: Body<'a>) -> Result<Request, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
     (p.names, p.of) = (names, of);
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
@@ -5951,7 +5963,7 @@ pub fn parse_trigger_in(file: &fire_crab_ods::Image, page_size: usize, blr_bytes
 }
 
 fn parse_trigger_as<'a>(blr_bytes: &'a [u8], names: Option<(&'a fire_crab_ods::Image, usize)>, debug: &'a [u8]) -> Result<Trigger, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, recursing: false, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Map(false, debug) };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr_bytes, i: 0, long_literals: 0, uses_generators: false, allow_writes: true, writes: false, rses: 0, recursing: false, field_target: None, trigger: true, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Map(false, debug) };
     if !p.version5()? {
         return Err("not blr_version5 - unconverted".into());
     }
@@ -7053,7 +7065,8 @@ enum ListForm {
     Exact(i8),
     /// a float, or a double
     Approx(bool),
-    Dec,
+    /// a DECFLOAT, of 34 digits or 16
+    Dec(bool),
     Unknown,
 }
 
@@ -7527,9 +7540,10 @@ fn sysfn_desc(
             | "SIN" | "SINH" | "TAN" | "TANH" | "EXP" | "LN" | "LOG" | "LOG10" | "POWER" | "SQRT"
             | "PI"
     ) {
-        if name != "PI" {
-            let d = arg(0)?;
-            if matches!(d.dtype, dtype::DEC64 | dtype::DEC128) {
+        if matches!(name, "EXP" | "LN" | "LOG" | "LOG10" | "POWER" | "SQRT") {
+            let wide = |d: SlotDesc| matches!(d.dtype, dtype::DEC64 | dtype::DEC128 | dtype::INT128);
+            let double = |d: SlotDesc| matches!(d.dtype, dtype::REAL | dtype::DOUBLE);
+            if (0..args.len()).any(|i| arg(i).is_some_and(wide)) && !(0..args.len()).any(|i| arg(i).is_some_and(double)) {
                 return Some(SlotDesc { dtype: dtype::DEC128, len: 16, charset: 0, coll: 0, scale: NO_SCALE });
             }
         }
@@ -14508,8 +14522,9 @@ impl<'a> Exec<'a> {
                 if double { Value::Double(f) } else { Value::Float(f as f32) }
             }
             (ListForm::Approx(true), Value::Float(f)) => Value::Double(f as f64),
-            (ListForm::Dec, v) if !matches!(v, Value::Float(_) | Value::Double(_)) => v,
-            (ListForm::Unknown | ListForm::Dec, _) => return Err("a list of a type not derived - unconverted".into()),
+            (ListForm::Dec(wide), v) if exact => dec_cast_target(&v, wide)?,
+            (ListForm::Dec(_), v) if !matches!(v, Value::Float(_) | Value::Double(_)) => v,
+            (ListForm::Unknown | ListForm::Dec(_), _) => return Err("a list of a type not derived - unconverted".into()),
             (_, v) => v,
         })
     }
@@ -14528,7 +14543,7 @@ impl<'a> Exec<'a> {
                 dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128 => ListForm::Unknown,
                 dtype::REAL => ListForm::Approx(false),
                 dtype::DOUBLE => ListForm::Approx(true),
-                dtype::DEC64 | dtype::DEC128 => ListForm::Dec,
+                dtype::DEC64 | dtype::DEC128 => ListForm::Dec(d.dtype == dtype::DEC128),
                 dtype::TEXT => {
                     let wide = d.charset == fire_crab_ods::intl::CS_UTF8;
                     // COALESCE counts characters whatever the sets; MAXVALUE over
@@ -14552,7 +14567,8 @@ impl<'a> Exec<'a> {
                 (Some(ListForm::Chars(_)), _) | (_, ListForm::Chars(_)) => ListForm::AsIs,
                 (Some(ListForm::Unknown), _) | (_, ListForm::Unknown) => ListForm::Unknown,
                 (Some(ListForm::Exact(a)), ListForm::Exact(b)) => ListForm::Exact(a.min(b)),
-                (Some(ListForm::Dec), _) | (_, ListForm::Dec) => ListForm::Dec,
+                (Some(ListForm::Dec(a)), ListForm::Dec(b)) => ListForm::Dec(a || b),
+                (Some(ListForm::Dec(a)), _) | (_, ListForm::Dec(a)) => ListForm::Dec(a),
                 (Some(ListForm::Approx(a)), ListForm::Approx(b)) => ListForm::Approx(a || b),
                 (Some(ListForm::Approx(a)), _) | (_, ListForm::Approx(a)) => ListForm::Approx(a),
             });
@@ -17473,6 +17489,20 @@ impl<'a> Exec<'a> {
             }
             Some(stamped)
         })();
+        // A DRAWN KEY is drawn again at every boundary: a row joins the
+        // group before it only where the two draws happen to meet.
+        let drawn = |words: &[&str]| {
+            agg.group_by.iter().any(|e| {
+                !matches!(e, Expr::Field(..) | Expr::Fid(..)) && {
+                    let d = format!("{e:?}").to_ascii_uppercase();
+                    words.iter().any(|w| d.contains(w))
+                }
+            })
+        };
+        if drawn(&["GENID("]) {
+            return Err("a group by a sequence's draw unconverted".into());
+        }
+        let redrawn = drawn(&["SYSFN(\"RAND", "GEN_UUID"]);
         // fold state per group, keyed by the group-by values; groups
         // keep FIRST-ENCOUNTER order and sort by key below
         struct Acc {
@@ -17672,6 +17702,10 @@ impl<'a> Exec<'a> {
             }
             let found = match (&by_hash, &hashed) {
                 _ if agg.group_by.is_empty() => (!groups.is_empty()).then_some(0),
+                _ if redrawn => groups
+                    .last()
+                    .filter(|g| g.keys.iter().zip(&keys).all(|(a, b)| group_eq(a, b)))
+                    .map(|_| groups.len() - 1),
                 (Some(ix), Some(h)) => ix.get(h).copied(),
                 _ => groups.iter().position(|g| {
                     g.keys.len() == keys.len()
@@ -20749,33 +20783,11 @@ fn dec_to_f64(d: &fire_crab_ods::decfloat::Dec) -> f64 {
     }
 }
 
-/// A DECFLOAT as the raw a scaled-exact slot answers: HALF-UP to the
-/// slot's scale on the magnitude. None past i128 (the chain's own range
+/// A DECFLOAT as the raw a scaled-exact slot answers, rounded to the slot's
+/// scale by the session's mode. None past i128 (the chain's own range
 /// check still applies after - this is only the decimal rounding).
 fn dec_to_scaled(d: &fire_crab_ods::decfloat::Dec, scale: i8) -> Option<i128> {
-    use fire_crab_ods::decfloat::Dec;
-    let Dec::Finite { neg, coeff, exp } = d else { return None };
-    let shift = *exp as i64 - scale as i64;
-    let mag: u128 = if shift >= 0 {
-        coeff.checked_mul(10u128.checked_pow(shift as u32)?)?
-    } else {
-        let div = 10u128.checked_pow((-shift) as u32)?;
-        let (q, r) = (coeff / div, coeff % div);
-        if r.checked_mul(2)? >= div {
-            q.checked_add(1)?
-        } else {
-            q
-        }
-    };
-    if *neg {
-        if mag == i128::MAX as u128 + 1 {
-            Some(i128::MIN)
-        } else {
-            i128::try_from(mag).ok().and_then(|m| m.checked_neg())
-        }
-    } else {
-        i128::try_from(mag).ok()
-    }
+    fire_crab_ods::decfloat::round_to_exp(d, scale as i32)
 }
 
 /// A DECFLOAT moved into a non-DECFLOAT slot: the slot kind's own
@@ -21680,7 +21692,7 @@ fn function_args(file: &fire_crab_ods::Image, page_size: usize, name: &str) -> R
 /// caller evaluates it in the current context (so a keyword default such as
 /// CURRENT_DATE would resolve too, though only literals are stored today).
 fn parse_default_expr(blr: &[u8]) -> Result<Expr, String> {
-    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
+    let mut p = P { cursors: Vec::new(), calls: Vec::new(), b: blr, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed };
     if !p.version5()? {
         return Err("default value not blr_version5".into());
     }

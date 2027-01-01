@@ -342,7 +342,8 @@ pin  "9 CONTROL: in a UNION branch the literal stays the double" "SELECT SQRT(CA
 
 echo "--- 10. RECORDED (the review round): the engine answers, this server refuses or differs"
 pin  "10 a decfloat beside a DOUBLE LITERAL - the assignment fold under a DECFLOAT output (promoted: the literal is its text in any DECFLOAT item)" "SELECT SQRT(I) * 1.5e0, D34 + 0.1e0 FROM FX WHERE ID = 1;" "MULTIPLY ADD|3.354101966249684544613760503096914 2.1"
-refused "10 GROUP BY a decfloat expression" "SELECT SQRT(I), COUNT(*) FROM FX GROUP BY 1 ORDER BY 1;" "SQRT COUNT|<null> 1|2.236067977499789696409173668731276 1"
+same "10 ...an INT128 and a NUMERIC(38,0) under the DblDec functions" "SELECT SQRT(M), COUNT(*) FROM BIG2 GROUP BY 1 ORDER BY 1; SELECT LN(I), POWER(I, 2) FROM BIG2 ORDER BY ID; SELECT POWER(I, 2e0), COUNT(*) FROM BIG2 GROUP BY 1 ORDER BY 1;"
+pin "10 GROUP BY a decfloat expression" "SELECT SQRT(I), COUNT(*) FROM FX GROUP BY 1 ORDER BY 1;" "SQRT COUNT|<null> 1|2.236067977499789696409173668731276 1"
 refused "10 a TEXT places count (the exact family refuses it too)" "SELECT ROUND(CAST('1.5' AS DECFLOAT(34)), '2') $DUAL;" "ROUND|1.50"
 pin  "10 a derived table's literal cast under an AGGREGATE runs the double conversion (recorded; the assignment's fold agrees now)" "SELECT SUM(X) FROM (SELECT CAST(1e30 AS NUMERIC(38,6)) X $DUAL);" "SUM|1000000000000000042420637374017.961984"
 differs "10 COVAR_POP(NULL, I) is a TEXT NULL on the engine" "SELECT COVAR_POP(NULL, I) FROM BIG2;" "COVAR_POP|<null>" "COVAR_POP|0.000000000000000"
@@ -378,7 +379,7 @@ pin  "11 TRUNC of an Infinity is Inf - Inf, the 22000; of a NaN, NaN" "SELECT TR
 
 echo "--- 12. RECORDED (the merged-binary review): the engine answers, this server refuses or differs"
 pin "12 a DECFLOAT scalar subquery in the SELECT LIST" "SELECT (SELECT VAR_POP(I) FROM BIG2) $DUAL;" "VAR_POP|1.555555555555555555555555555555557"
-refused "12 a non-finite DECFLOAT folded into an IN list" "SELECT COUNT(*) FROM BIG2 WHERE I IN (SELECT CAST('Inf' AS DECFLOAT(34)) $DUAL);" "COUNT|0"
+pin "12 a non-finite DECFLOAT folded into an IN list" "SELECT COUNT(*) FROM BIG2 WHERE I IN (SELECT CAST('Inf' AS DECFLOAT(34)) $DUAL);" "COUNT|0"
 pin "12 CEILING of a SIGNALLING NaN traps 22000 as the engine" "SELECT CEILING(CAST('sNaN' AS DECFLOAT(34))) $DUAL;" "CEILING|Statement failed, SQLSTATE = 22000|Decimal float invalid operation. An indeterminant error occurred during an operation."
 pin "12 SIGN of a NEGATIVE NaN is -1, the NaN keeps its sign" "SELECT SIGN(CAST('-NaN' AS DECFLOAT(34))), CAST('-NaN' AS DECFLOAT(34)) $DUAL;" "SIGN CAST|-1 -NaN"
 differs "12 a bare literal cast under a VARCHAR item still folds here (the engine converts cvt.cpp's double)" "SELECT CAST(1e37 AS NUMERIC(38,0)) || '' $DUAL;" "CONCATENATION|10000000000000000719354278919532445696" "CONCATENATION|10000000000000000000000000000000000000"

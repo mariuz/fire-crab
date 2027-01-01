@@ -150,7 +150,7 @@ c "4 > ANY"                                           "T WHERE G > ANY (SELECT I
 c "4 an expression on each side"                      "T WHERE G + 1 IN (SELECT ID - 1 FROM U WHERE ID BETWEEN 5 AND 9)"
 # two memberships ANDed ARE a product (19 x 600 groups): past the
 # multiplicative cap of 64, the prepare's normal form refuses
-refused "4 two subqueries in one WHERE" "SELECT COUNT(*) FROM T WHERE G IN (SELECT ID FROM U WHERE ID < 20) AND X IN (SELECT Y FROM U);"
+both "4 two subqueries in one WHERE" "SELECT COUNT(*) FROM T WHERE G IN (SELECT ID FROM U WHERE ID < 20) AND X IN (SELECT Y FROM U);"
 c "4 ...two small ones"                               "T WHERE G IN (SELECT ID FROM U WHERE ID < 6) AND X IN (SELECT Y FROM U WHERE ID < 9)"
 both "4 the rows, ordered" "SELECT FIRST 4 ID, G FROM T WHERE G IN (SELECT ID FROM U WHERE ID BETWEEN 97 AND 99) ORDER BY ID DESC;"
 

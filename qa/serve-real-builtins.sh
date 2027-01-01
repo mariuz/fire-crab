@@ -398,8 +398,8 @@ pin  '5 in AND / OR' 'SELECT ID FROM T WHERE DECODE(G, 1, K, 0) > 1 OR ID = 4 OR
      'ID|1|4'
 pin  '5 in an UPDATE WHERE' 'UPDATE T SET K = K WHERE DECODE(ID, 3, 1, 0) = 1; SELECT COUNT(*) FROM T WHERE DECODE(ID, 3, 1, 0) = 1;' \
      'COUNT|1'
-rec  '5 RECORDED a HAVING over any conditional (DECODE, IIF, COALESCE alike) still refuses' 'SELECT G, COUNT(*) FROM T GROUP BY G HAVING DECODE(G, 1, 1, 0) = 1;' \
-     'G COUNT|1 3' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
+pin  '5 a HAVING over a conditional' 'SELECT G, COUNT(*) FROM T GROUP BY G HAVING DECODE(G, 1, 1, 0) = 1;' \
+     'G COUNT|1 3'
 pin  'CONTROL 5 IIF in a WHERE' 'SELECT ID FROM T WHERE IIF(ID = 2, 1, 0) = 1;' \
      'ID|2'
 echo '--- 6. The argument coercions: SIGN / MOD / ASCII_VAL / DATEADD'
@@ -690,8 +690,8 @@ rec  '14 RECORDED two real character sets (the engine transliterates, and raises
      'ID MAXVALUE|1 é|Statement failed, SQLSTATE = 22018|arithmetic exception, numeric overflow, or string truncation|-Cannot transliterate character between character sets' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
 pin  'CONTROL 14 eight nested calls answer (inside the budget)' 'SELECT MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(ID, 0), 1), 2), 3), 4), 5), 6), 7) FROM T WHERE ID = 1;' \
      'MAXVALUE|7'
-rec  '14 RECORDED twelve nested calls are past the lowering budget: refused at once' 'SELECT MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(ID, 0), 1), 2), 3), 4), 5), 6), 7), 8), 9), 10), 11) FROM T WHERE ID = 1;' \
-     'MAXVALUE|11' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
+pin  '14 twelve nested calls' 'SELECT MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(MAXVALUE(ID, 0), 1), 2), 3), 4), 5), 6), 7), 8), 9), 10), 11) FROM T WHERE ID = 1;' \
+     'MAXVALUE|11'
 pin  '14 SIN of a DECFLOAT past the double'"'"'s range: the conversion'"'"'s 22003' 'SELECT SIN(CAST('"'"'1e400'"'"' AS DECFLOAT(34))) FROM RDB$DATABASE;' \
      'SIN|Statement failed, SQLSTATE = 22003|Floating-point overflow. The exponent of a floating-point operation is greater than the magnitude allowed.'
 pin  '14 ATAN of a DECFLOAT past the double'"'"'s range: the conversion'"'"'s 22003' 'SELECT ATAN(CAST('"'"'1e400'"'"' AS DECFLOAT(34))) FROM RDB$DATABASE;' \
@@ -859,7 +859,7 @@ pin  'CONTROL 15 ... a NULL blob answers NULL' 'SELECT LPAD('"'"'a'"'"', BL), DA
 rec  '15 RECORDED SUBSTRING FROM a blob (-607 at prepare) is refused' 'SELECT SUBSTRING('"'"'abcdef'"'"' FROM BL) FROM TB WHERE ID = 1;' \
      'Statement failed, SQLSTATE = HY000|Dynamic SQL Error|-SQL error code = -607|-Array/BLOB/DATE data types not allowed in arithmetic' 'Statement failed, SQLSTATE = 42000|expression evaluation not supported'
 rec  '15 RECORDED ROUND'"'"'s places from a blob is refused' 'SELECT ROUND(1.55, BL) FROM TB WHERE ID = 1;' \
-     'ROUND|Statement failed, SQLSTATE = 22018|conversion error from string "BLOB"' 'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
+     'ROUND|Statement failed, SQLSTATE = 22018|conversion error from string "BLOB"' 'ROUND|Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
 echo '--- 16. The review of section 15: which literal an INT128 cast re-reads, an assignment'"'"'s target, a stored view or computed column, a join key over a NaN, a NaN'"'"'s form, the binary-to-text filter'
 pin  '16 an INT128 or NUMERIC(38,1) COLUMN of 35 digits rounds into a DECFLOAT' 'SELECT CAST(I128 AS DECFLOAT(34)), CAST(I128 AS DECFLOAT(16)), I128 + D34, MAXVALUE(I128, D34), CAST(N381 AS DECFLOAT(34)) FROM TK;' \
      'CAST CAST ADD MAXVALUE CAST|1.234567890123456789012345678901235E+34 1.234567890123457E+34 1.234567890123456789012345678901235E+34 1.234567890123456789012345678901235E+34 1234567890123456789012345678901235'

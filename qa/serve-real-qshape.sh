@@ -204,6 +204,14 @@ dpin() { # <label> <script> <engine-describe>
         echo "FAIL $1 (describe)"; echo "     eng=[$ev]"; echo "     fc =[$fv]"; fail=1
     else echo "OK   $1 [$ev]"; fi
 }
+same() { # <label> <script>
+    ran=$((ran + 1))
+    local ev fv
+    ev=$(sess "127.0.0.1/$REAL:$ENG" "$2"); fv=$(sess "127.0.0.1/$PORT:$FC" "$2")
+    if [ "${ev#*SQLSTATE}" != "$ev" ]; then echo "FAIL $1 - the engine raises [$ev]"; fail=1
+    elif [ "$ev" != "$fv" ]; then echo "FAIL $1"; echo "     eng=[$ev]"; echo "     fc =[$fv]"; fail=1
+    else echo "OK   $1 [${ev:0:60}]"; fi
+}
 refused() { # <label> <script>
     ran=$((ran + 1))
     local ev fv
@@ -461,15 +469,15 @@ pin  "11 CONTROL NUMERIC against text and number" "select id from t1 where n in 
 
 echo "--- 12. recorded, not fixed: each still refuses (or raises another error) where the engine answers"
 refused "12 a parenthesised join as ONE operand of a join" "select t1.id, t2.id, t3.k from t1 join (t2 join t3 on t3.k = t2.id) on t2.t1id = t1.id order by 1,2;"
-refused "12 a CORRELATED IN as a value" "select id, a in (select t1id from t2 where t2.t1id = t1.id) r from t1 order by 1;"
-refused "12 NOT (IN) as a value" "select id, not (a in (select x from t2)) r from t1 order by 1;"
-refused "12 a merged name in WHERE over a FULL join" "select k from t3 a full join (select 5 k, 'q' n from rdb\$database) b using (k) where k > 1 order by 1;"
-refused "12 an expression left side over an empty IN" "select 7 from rdb\$database where 1 + 1 in (select id from e);"
-refused "12 a subquery in a WHERE function argument" "select id from b where coalesce((select i from b where id = 2), 0) < 7 order by 1;"
+same "12 a CORRELATED IN as a value" "select id, a in (select t1id from t2 where t2.t1id = t1.id) r from t1 order by 1;"
+same "12 NOT (IN) as a value" "select id, not (a in (select x from t2)) r from t1 order by 1;"
+same "12 a merged name in WHERE over a FULL join" "select k from t3 a full join (select 5 k, 'q' n from rdb\$database) b using (k) where k > 1 order by 1;"
+same "12 an expression left side over an empty IN" "select 7 from rdb\$database where 1 + 1 in (select id from e);"
+same "12 a subquery in a WHERE function argument" "select id from b where coalesce((select i from b where id = 2), 0) < 7 order by 1;"
 refused "12 a LIST() in a scalar subquery" "select (select list(s, ',') from t2 where id < 3) from rdb\$database;"
 refused "12 HAVING > ALL" "select a from t1 group by a having count(*) > all (select 1 from rdb\$database) order by 1;"
-refused "12 a correlated subquery in a grouped ORDER BY" "select a, count(*) from t1 group by a order by (select count(*) from t2 where t2.x = t1.a);"
-refused "12 SINGULAR" "select id from t1 where singular (select * from t2 where t2.t1id = t1.id) order by 1;"
+same "12 a correlated subquery in a grouped ORDER BY" "select a, count(*) from t1 group by a order by (select count(*) from t2 where t2.x = t1.a);"
+same "12 SINGULAR" "select id from t1 where singular (select * from t2 where t2.t1id = t1.id) order by 1;"
 refused "12 two recursive members" "with recursive r (n) as (select 1 from rdb\$database union all select n+1 from r where n < 3 union all select n+10 from r where n < 3) select n from r order by 1;"
 refused "12 an unbounded recursive CTE under FIRST" "with recursive r (n) as (select 1 from rdb\$database union all select n+1 from r) select first 5 n from r;"
 refused "12 FIRST (expr)" "select first (1+1) id from t1 order by id;"
@@ -494,7 +502,7 @@ differs "12 GROUP BY the TEXT of a subquery-predicate item is the engine's -104;
 differs "12 a two-column IN subquery as a value is the engine's 07002; this server's bare refusal" "select id, a in (select x, id from t2) r from t1 order by 1;" "Statement failed, SQLSTATE = 07002|Dynamic SQL Error|-SQL error code = -104|-Invalid command|-count of column list and variable list do not match" "Statement failed, SQLSTATE = 42000|Dynamic SQL Error"
 
 refused "12 a union of parenthesised members as an IN operand" "select * from pp where id in ((select k from qq) union (select 2 from rdb\$database)) order by 1;"
-refused "12 IN ((SELECT .. ROWS 1)), the engine's one-item list" "select * from pp where id in ((select k from qq rows 1));"
+same "12 IN ((SELECT .. ROWS 1)), the engine's one-item list" "select * from pp where id in ((select k from qq rows 1));"
 pin  "12 a recursive CTE read by a subquery of the final query" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5) select sum(n), (select count(*) from r) from r;" "SUM COUNT|15 5"
 pin  "12 ...shadowing a base table of its name (read the table's rows)" "with recursive rs (n) as (select 1 from rdb\$database union all select n + 1 from rs where n < 5) select sum(n), (select count(*) from rs) from rs;" "SUM COUNT|15 5"
 pin  "12 ...in an IN subquery" "with recursive r (n) as (select 1 from rdb\$database union all select n + 1 from r where n < 5) select n from r where n in (select n * 2 from r) order by 1;" "N|2|4"

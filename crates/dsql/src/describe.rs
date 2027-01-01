@@ -188,11 +188,13 @@ impl<'a> P<'a> {
                 Some(Approx(true))
             }
             "EXP" | "LN" | "LOG" | "LOG10" | "POWER" | "SQRT" => {
-                let mut decimal = false;
+                let (mut decimal, mut double) = (false, false);
                 for i in 0..args.len() {
-                    decimal |= matches!(of(i)?, DecFloat(_));
+                    let k = of(i)?;
+                    decimal |= matches!(k, DecFloat(_) | Exact(26, _));
+                    double |= matches!(k, Approx(_));
                 }
-                Some(if decimal { DecFloat(true) } else { Approx(true) })
+                Some(if decimal && !double { DecFloat(true) } else { Approx(true) })
             }
             "CEIL" | "CEILING" | "FLOOR" => match of(0)? {
                 Exact(blr::SHORT, _) => Some(Exact(blr::LONG, 0)),

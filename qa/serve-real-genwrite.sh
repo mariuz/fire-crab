@@ -604,8 +604,9 @@ drefuse "a WHERE draw on an INDEXED relation, the UPDATE spelling" \
     G1 "UPDATE TP SET V = 1 WHERE ID = GEN_ID(G1,1)"
 drefuse "the SAME sequence in the SET list and the WHERE (the draws interleave)" \
     G1 "UPDATE T SET V = GEN_ID(G1,1) WHERE ID = GEN_ID(G1,1)"
-drefuse "a draw buried in a larger SET expression" \
-    G1 "UPDATE T SET V = GEN_ID(G1,1) + 100"
+dsame "a draw buried in a larger SET expression" \
+    "UPDATE T SET V = GEN_ID(G1,1) + 100;
+COMMIT;"
 drefuse "a draw in a RETURNING clause" \
     G2 "UPDATE T SET V = 1 RETURNING GEN_ID(G2,1)"
 drefuse "a drawing SET list that rewrites a UNIQUE key over more than one row" \

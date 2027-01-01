@@ -574,7 +574,7 @@ impl Walk for Columns {
 }
 
 pub(crate) fn reader(b: &[u8]) -> P<'_> {
-    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed }
+    P { cursors: Vec::new(), calls: Vec::new(), b, i: 0, long_literals: 0, uses_generators: false, allow_writes: false, writes: false, rses: 0, recursing: false, field_target: None, trigger: false, order: Vec::new(), open: Vec::new(), loops: Vec::new(), series: Vec::new(), streamed: false, ahead: false, upsert: false, merging: false, names: None, rule: None, param_rules: Vec::new(), var_rules: Vec::new(), of: Body::Unnamed }
 }
 
 impl<'a> Expander<'a> {

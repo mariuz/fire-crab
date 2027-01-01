@@ -268,8 +268,8 @@ refused() { # <label> <script> <engine-output>
     elif [ "${fv#*SQLSTATE}" = "$fv" ]; then echo "FAIL $1 - this server answers [$fv] where it must refuse"; fail=1
     else echo "OK   $1 (engine [$ev], this server refuses - recorded)"; fi
 }
-refused "12 a correlated EXISTS over a zoned key" "SELECT ID FROM CO WHERE EXISTS (SELECT 1 FROM CI WHERE CI.Y = CO.Y) ORDER BY ID;" "ID|1"
-refused "12 IN (<subquery>) over a zoned key" "SELECT ID FROM CO WHERE CO.X IN (SELECT X FROM CI) ORDER BY ID;" "ID|1|2"
+pin "12 a correlated EXISTS over a zoned key" "SELECT ID FROM CO WHERE EXISTS (SELECT 1 FROM CI WHERE CI.Y = CO.Y) ORDER BY ID;" "ID|1"
+pin "12 IN (<subquery>) over a zoned key" "SELECT ID FROM CO WHERE CO.X IN (SELECT X FROM CI) ORDER BY ID;" "ID|1|2"
 # CLIENT_OS_USER: the client's OS user, from the connect block's CNCT_user
 # (promoted 2026-10-05 - it answered NULL here; qa/serve-real-session.sh
 # owns the law). The same isql, so the same user on both.

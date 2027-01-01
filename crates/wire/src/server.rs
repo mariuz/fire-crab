@@ -31753,7 +31753,8 @@ fn rewrite_alt_literals(sql: &str, enc: Option<u8>) -> Option<String> {
         if word_start && matches!(c, b'q' | b'Q') && b.get(i + 1) == Some(&b'\'') {
             if let Some((content, end)) = q_string_at(sql, i) {
                 let mut lit = format!("'{}'", content.replace('\'', "''"));
-                while lit.len() < end - i {
+                let written: usize = sql[i..end].chars().map(fire_crab_ods::names::written_width).sum();
+                while lit.len() < written {
                     lit.push(' ');
                 }
                 out.push_str(&lit);
@@ -167999,8 +168000,19 @@ fn after_auth(
                         });
                     // ...and one the planner has no reading of at all, where
                     // nothing says what is wrong with it
+                    // (a condition that draws from a sequence draws as the
+                    // engine's walk goes, a row at a time, and twice beside
+                    // an index: not as the compiled body's does)
+                    let searched_draw = || {
+                        let up = mask_literals(&dml_sql.to_ascii_uppercase());
+                        find_word(&up, "WHERE", 0).is_some_and(|w| {
+                            find_word(&up, "GEN_ID", w).is_some()
+                                || find_word(&up, "NEXT", w).is_some_and(|k| find_word(&up, "VALUE", k).is_some())
+                        })
+                    };
                     let unread = !calls_reader
                         && returning.is_none()
+                        && !searched_draw()
                         && kw != "MERGE"
                         && planned.as_ref().is_none_or(|(p, _)| matches!(&**p, Plan::Refused | Plan::RefusedEval(EvalErr::Unsupported)))
                         && PREPARE_REFUSAL.with(|r| r.borrow().is_none())

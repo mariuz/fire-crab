@@ -3523,7 +3523,38 @@ impl<'a> P<'a> {
                 }
                 self.agg_mode = false;
                 loop {
-                    match self.val() {
+                    // (a position or an item's name is that item, as in a
+                    // statement's own GROUP BY)
+                    let named = match self.t.get(self.i) {
+                        Some(Tok::Ident(w))
+                            if whole_sort_key(&self.t, self.i)
+                                || matches!(self.t.get(self.i + 1), Some(Tok::RParen))
+                                    && matches!(self.t.get(self.i - 1), Some(Tok::Comma | Tok::Ident(_))) =>
+                        {
+                            let mut hits = raw_items.iter().filter(|(n, _)| n == w);
+                            let hit = hits.next().map(|(_, v)| v.clone());
+                            if hits.next().is_some() {
+                                restore_agg(self, saved_agg);
+                                return None;
+                            }
+                            hit
+                        }
+                        _ => None,
+                    };
+                    let key = match named {
+                        Some(v) => {
+                            self.i += 1;
+                            Some(v)
+                        }
+                        None => match self.val() {
+                            Some(Val::Int(n)) => usize::try_from(n)
+                                .ok()
+                                .and_then(|n| raw_items.get(n.checked_sub(1)?))
+                                .map(|(_, v)| v.clone()),
+                            k => k,
+                        },
+                    };
+                    match key.filter(|k| !contains_fid_ctx(k, agg_ctx)) {
                         Some(k) => group_keys.push(k),
                         None => {
                             restore_agg(self, saved_agg);
@@ -4470,17 +4501,32 @@ impl<'a> P<'a> {
         Some(Val::ArrayElem(Box::new(base), subs))
     }
 
+    /// A string is no operand of arithmetic in dialect 3
+    /// (isc_dsql_nostring_*_dial3).
+    fn no_text(&self, a: &Val, b: &Val) -> Option<()> {
+        let text = |v: &Val| match v {
+            Val::Str(_) | Val::StrCs(..) | Val::Concat(..) => true,
+            Val::Add(..) | Val::Sub(..) | Val::Mul(..) | Val::Div(..) | Val::Int(_) | Val::Int64(_) | Val::Dec(..) | Val::InParam(_) => false,
+            v => matches!(self.union_branch_dsc(v), Some(BranchDsc::Text { .. })),
+        };
+        (!text(a) && !text(b)).then_some(())
+    }
+
     fn val(&mut self) -> Option<Val> {
         let mut left = self.val_mul()?;
         loop {
             match self.t.get(self.i) {
                 Some(Tok::Plus) => {
                     self.i += 1;
-                    left = Val::Add(Box::new(left), Box::new(self.val_mul()?));
+                    let right = self.val_mul()?;
+                    self.no_text(&left, &right)?;
+                    left = Val::Add(Box::new(left), Box::new(right));
                 }
                 Some(Tok::Minus) => {
                     self.i += 1;
-                    left = Val::Sub(Box::new(left), Box::new(self.val_mul()?));
+                    let right = self.val_mul()?;
+                    self.no_text(&left, &right)?;
+                    left = Val::Sub(Box::new(left), Box::new(right));
                 }
                 _ => return Some(left),
             }
@@ -4493,11 +4539,15 @@ impl<'a> P<'a> {
             match self.t.get(self.i) {
                 Some(Tok::Star) => {
                     self.i += 1;
-                    left = Val::Mul(Box::new(left), Box::new(self.val_unary()?));
+                    let right = self.val_unary()?;
+                    self.no_text(&left, &right)?;
+                    left = Val::Mul(Box::new(left), Box::new(right));
                 }
                 Some(Tok::Slash) => {
                     self.i += 1;
-                    left = Val::Div(Box::new(left), Box::new(self.val_unary()?));
+                    let right = self.val_unary()?;
+                    self.no_text(&left, &right)?;
+                    left = Val::Div(Box::new(left), Box::new(right));
                 }
                 _ => return Some(left),
             }
@@ -5201,7 +5251,7 @@ impl<'a> P<'a> {
                     self.i += 1;
                     vs.push(self.any_val()?);
                 }
-                if vs.len() < 2 {
+                if vs.len() < 2 || self.at_odds(&vs) {
                     return None;
                 }
                 Val::Coalesce(vs)
@@ -5281,6 +5331,9 @@ impl<'a> P<'a> {
                 }
                 if rest.len() % 2 == 1 {
                     results.push(rest[rest.len() - 1].clone());
+                }
+                if self.at_odds(&results) {
+                    return None;
                 }
                 Val::Decode(Box::new(sel), comparands, results)
             }
@@ -6651,6 +6704,21 @@ impl<'a> P<'a> {
         text_beside_others(&kinds)
     }
 
+    /// Whether a list holds a moment beside anything of another type with no
+    /// text among them: no common type (HY004, "are not comparable").
+    fn at_odds(&self, values: &[Val]) -> bool {
+        let kinds: Vec<BranchDsc> = values
+            .iter()
+            .filter_map(|v| self.case_branch_dsc(v).or_else(|| self.union_branch_dsc(v)))
+            .filter(|k| !matches!(k, BranchDsc::Skip))
+            .collect();
+        let moment = |k: &BranchDsc| matches!(k, BranchDsc::Date | BranchDsc::Time | BranchDsc::Timestamp);
+        !kinds.iter().any(|k| matches!(k, BranchDsc::Text { .. }))
+            && kinds.iter().find(|k| moment(k)).is_some_and(|m| {
+                kinds.iter().any(|k| std::mem::discriminant(k) != std::mem::discriminant(m))
+            })
+    }
+
     /// A system function call, self.i past the opening paren; leaves
     /// self.i ON the closing paren like every arm of [P::func]. The
     /// engine stores every spelling in ONE argument order (measured on
@@ -6968,8 +7036,13 @@ impl<'a> P<'a> {
                     let Some(Tok::Ident(cs_name)) = self.t.get(self.i) else {
                         return None;
                     };
-                    let (cs, _) = charset_by_name(cs_name)?;
+                    let (cs, bpc) = charset_by_name(cs_name)?;
                     self.i += 1;
+                    // (past the format's length: the engine's -204)
+                    let bytes = l as u32 * bpc.max(1) as u32;
+                    if bytes > if varying { 32765 } else { 32767 } {
+                        return None;
+                    }
                     if varying {
                         Dsc::VaryingCs(l, cs)
                     } else {
@@ -7060,7 +7133,7 @@ impl<'a> P<'a> {
                     if sub_type != 1 {
                         return None;
                     }
-                    let (cs, _) = charset_by_name(cs_name)?;
+                    let (cs, bpc) = charset_by_name(cs_name)?;
                     charset = Some(cs);
                     self.i += 1;
                 }
@@ -24929,7 +25002,7 @@ mod tests {
             "CREATE PROCEDURE SA6 RETURNS (R1 BIGINT) AS BEGIN SELECT COUNT(*) - (SELECT COUNT(*) FROM NUMS) FROM SRC INTO :R1; SUSPEND; END",
             "050204010300100007000700020300001000012D1A00009B11000202077F43014F0343014A0353524300FF4E004D0100000053FF020123180300002B7F43014F0243014A044E554D5301FF4E004D0100000053FF180200002D1A0000FF0E0102011A000029010000010001150700010019010200FFFFFFFF0E0102011A000029010000010001150700000019010200FFFF4C",
         );
-        // not made: such an item as the ORDER BY key, a subquery inside an aggregate
+        // not made: such an item as the ORDER BY key
         assert!(compile_procedure_full(
             "CREATE PROCEDURE X RETURNS (R1 BIGINT, R2 BIGINT) AS BEGIN FOR SELECT A.AMT, (SELECT COUNT(*) FROM NUMS B WHERE B.SC = A.AMT) FROM SRC A GROUP BY A.AMT ORDER BY 2 INTO :R1, :R2 DO SUSPEND; END"
         )
@@ -24937,7 +25010,7 @@ mod tests {
         assert!(compile_procedure_full(
             "CREATE PROCEDURE X RETURNS (R1 BIGINT) AS BEGIN FOR SELECT MAX((SELECT MAX(ID) FROM NUMS)) FROM SRC INTO :R1 DO SUSPEND; END"
         )
-        .is_none());
+        .is_some());
     }
 
     #[test]

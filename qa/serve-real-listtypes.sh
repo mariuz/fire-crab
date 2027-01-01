@@ -13,7 +13,7 @@ PORT="${1:-4764}"; REAL="${FC_REAL_PORT:-3050}"
 here=$(cd "$(dirname "$0")" && pwd)
 FCWIRE="${FCWIRE:-$here/../target/release/fcwire}"
 U="${ISC_USER:-SYSDBA}"; P="${ISC_PASSWORD:-masterkey}"
-REFUSED=1277; DIFFERENT=32
+REFUSED=1045; DIFFERENT=26
 FCPY="${FCPY:-python3}"
 "$FCPY" -c 'import firebird.driver' 2>/dev/null || { echo "SKIP: no firebird-driver"; exit 0; }
 W=$(mktemp -d); fail=0
