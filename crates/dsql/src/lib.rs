@@ -2088,11 +2088,32 @@ fn lex(sql: &str) -> Option<Vec<Tok>> {
         }
     }
     at.resize(out.len(), from);
+    if out.iter().enumerate().any(|(i, t)| reserved_as_name(&out, i, t) && b.get(at[i]) != Some(&'"')) {
+        return None;
+    }
     TOK_AT.with(|t| *t.borrow_mut() = at);
     Some(out)
 }
 
 // --------------------------------------------------------------- parser
+
+/// Is a reserved word where only a name can be: before FROM or a dot, as an
+/// item's or a table's alias is (`X OVER FROM`, `TO.X`)?
+fn reserved_as_name(t: &[Tok], i: usize, tok: &Tok) -> bool {
+    let Tok::Ident(w) = tok else { return false };
+    let name = match t.get(i + 1) {
+        Some(Tok::Dot) => true,
+        Some(Tok::Ident(f)) if f == "FROM" => match i.checked_sub(1).map(|k| &t[k]) {
+            None | Some(Tok::LParen | Tok::Comma) => false,
+            // (FIRST_DAY(OF MONTH FROM X), X AT LOCAL FROM)
+            Some(Tok::Ident(b)) => !matches!(b.as_str(), "OF" | "AT"),
+            _ => true,
+        },
+        Some(Tok::Comma) => matches!(w.as_str(), "OVER" | "TO" | "ROW" | "OF" | "WINDOW" | "WITHIN" | "WITHOUT" | "RECURSIVE" | "LATERAL"),
+        _ => false,
+    };
+    name && is_rec_order_reserved(w)
+}
 
 /// One FROM stream: relation name, optional alias, 1-based context.
 #[derive(Clone, Debug, PartialEq)]
@@ -4924,6 +4945,10 @@ impl<'a> P<'a> {
             if contains_fid_ctx(&v, self.agg_fid_ctx) || contains_fid_ctx(&d, self.agg_fid_ctx) {
                 return None;
             }
+            let v = match self.filter_clause()? {
+                Some(cond) => self.filtered(cond, v)?,
+                None => v,
+            };
             let entry = MapEntry::List(distinct, v, d, order);
             let slot = match self.agg_map.iter().position(|e| *e == entry) {
                 Some(i) => i,
@@ -7070,6 +7095,32 @@ impl<'a> P<'a> {
         })
     }
 
+    /// An aggregate's `FILTER (WHERE <condition>)`, if one is next.
+    fn filter_clause(&mut self) -> Option<Option<Bool>> {
+        if !self.kw("FILTER") {
+            return Some(None);
+        }
+        if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
+            return None;
+        }
+        self.i += 1;
+        if !self.kw("WHERE") {
+            return None;
+        }
+        let cond = self.bool_or()?;
+        if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
+            return None;
+        }
+        self.i += 1;
+        (!matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "OVER")).then_some(Some(cond))
+    }
+
+    /// The argument of an aggregate that has one: NULL where it is not met.
+    fn filtered(&self, cond: Bool, arg: Val) -> Option<Val> {
+        let d = self.unify_branches_typed(&[&arg, &Val::Null], Self::filter_branch_dsc)?;
+        Some(Val::Cast(d, Box::new(Val::ValueIf(Box::new(cond), Box::new(arg), Box::new(Val::Null)))))
+    }
+
     /// `COUNT(*)`, `COUNT(v)`, `SUM(v)`, `AVG(v)`, `MIN(v)`,
     /// `MAX(v)` - self.i ON the opening paren. DISTINCT inside an
     /// aggregate is unprobed and refuses.
@@ -7101,22 +7152,7 @@ impl<'a> P<'a> {
         // CAST(CASE WHEN c THEN <arg> END AS <arg's type>) - COUNT(*)
         // becoming blr_agg_count2 over CAST(CASE WHEN c THEN 1 END AS
         // INTEGER). A window's FILTER is unmeasured and refuses.
-        let out = if self.kw("FILTER") {
-            if !matches!(self.t.get(self.i), Some(Tok::LParen)) {
-                return None;
-            }
-            self.i += 1;
-            if !self.kw("WHERE") {
-                return None;
-            }
-            let cond = self.bool_or()?;
-            if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
-                return None;
-            }
-            self.i += 1;
-            if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "OVER") {
-                return None;
-            }
+        let out = if let Some(cond) = self.filter_clause()? {
             match out {
                 (verb, None) if verb == blr::AGG_COUNT => (
                     blr::AGG_COUNT2,
@@ -7125,10 +7161,7 @@ impl<'a> P<'a> {
                         Box::new(Val::ValueIf(Box::new(cond), Box::new(Val::Int(1)), Box::new(Val::Null))),
                     )),
                 ),
-                (verb, Some(arg)) => {
-                    let d = self.unify_branches_typed(&[&arg, &Val::Null], Self::filter_branch_dsc)?;
-                    (verb, Some(Val::Cast(d, Box::new(Val::ValueIf(Box::new(cond), Box::new(arg), Box::new(Val::Null))))))
-                }
+                (verb, Some(arg)) => (verb, Some(self.filtered(cond, arg)?)),
                 _ => return None,
             }
         } else {
@@ -10393,6 +10426,33 @@ fn compile_union(p: &mut P) -> Option<Vec<u8>> {
 /// group-key column becomes blr_fid(1, its slot); fids (from
 /// aggregate calls) pass through; literals and expressions over them
 /// recurse. A column that is not a group key refuses.
+/// Does a FROM call two sources by one name (the engine's -204 "alias
+/// conflicts")? A table without an alias conflicts with none. A recursion
+/// goes by its own name too, for those before it (measured).
+fn alias_twice(from: &[&Stream]) -> bool {
+    let cte = |s: &Stream| s.derived.as_ref().and_then(|d| d.tree.as_ref()).and_then(|t| t.cte.clone());
+    from.iter().enumerate().any(|(i, s)| {
+        from[..i].iter().any(|b| {
+            let (one, two) = (b.alias.clone().or_else(|| cte(b)), s.alias.clone().or_else(|| cte(s)));
+            let same = |a: &Option<String>, b: &Option<String>| a.is_some() && a == b;
+            same(&one, &two) || same(&one, &cte(s))
+        })
+    })
+}
+
+/// The group's keys that `v` reads and the map has not yet join it, in order
+/// of appearance (measured: HAVING and ORDER BY over one not selected).
+fn map_group_keys(map: &mut Vec<MapEntry>, v: &Val, gfields: &[Val]) {
+    let mut read = Vec::new();
+    collect_group_fields(v, &mut read);
+    for k in read {
+        let entry = MapEntry::Key(k);
+        if matches!(&entry, MapEntry::Key(k) if gfields.contains(k)) && !map.contains(&entry) {
+            map.push(entry);
+        }
+    }
+}
+
 /// Collect the bare fields a value references, first-appearance
 /// order, deduped - the group keys' contribution to an aggregate map.
 fn collect_fields(v: &Val, out: &mut Vec<Val>) {
@@ -10430,7 +10490,8 @@ fn collect_fields(v: &Val, out: &mut Vec<Val>) {
 /// as they already do, measured W1-W3)
 fn collect_group_fields(k: &Val, out: &mut Vec<Val>) {
     match k {
-        Val::Field(..) => {
+        // (a column of a derived table or a recursion, by its slot)
+        Val::Field(..) | Val::Fid(..) => {
             if !out.contains(k) {
                 out.push(k.clone());
             }
@@ -10482,7 +10543,7 @@ fn covered_by_keys(v: &Val, keys: &[Val]) -> bool {
     if keys.contains(v) {
         return true;
     }
-    if matches!(v, Val::Field(..)) {
+    if matches!(v, Val::Field(..) | Val::Fid(..)) {
         return false;
     }
     let mut parts = true;
@@ -11349,8 +11410,10 @@ fn derived_where_subq(st: &mut Stream) -> bool {
 /// Whether each subquery inside this one holds at most one of its own.
 fn nested_singly(sub: &SubQ) -> bool {
     match nested_engine_subs(sub)[..] {
+        // (a union's: one in all, in a branch of it)
+        _ if sub.union_.is_some() => count_subqs_subq(sub) < 2,
         [] => count_subqs_subq(sub) == 0,
-        [n] => sub.union_.is_none() && nested_singly(n) && count_subqs_subq(sub) == 1 + count_subqs_subq(n),
+        [n] => nested_singly(n) && count_subqs_subq(sub) == 1 + count_subqs_subq(n),
         _ => false,
     }
 }
@@ -11465,7 +11528,7 @@ fn rebuild_agg_item(map: &mut Vec<MapEntry>, v: &Val, gfields: &[Val], (from, fi
             let e = parse_map.get(*s as usize)?.clone();
             Some(Val::Fid(fid_ctx, slot_of(map, e)))
         }
-        Val::Field(..) => {
+        Val::Field(..) | Val::Fid(..) => {
             if of_trigger_row(v) {
                 return Some(v.clone());
             }
@@ -12044,9 +12107,36 @@ fn patch_fid_ctx(v: &Val, ctx: u8) -> Val {
     }
 }
 
+/// The slots of context `ctx` that a value reads, each once, in order.
+fn slots_read(v: &Val, ctx: u8, out: &mut Vec<usize>) {
+    match v {
+        Val::Fid(c, s) if *c == ctx => {
+            if !out.contains(&(*s as usize)) {
+                out.push(*s as usize);
+            }
+        }
+        v => {
+            map_children(v, &mut |c| {
+                slots_read(c, ctx, out);
+                Some(c.clone())
+            });
+        }
+    }
+}
+
+/// A value's slots of context `ctx` in their new places.
+fn move_slots(v: &Val, ctx: u8, place: &dyn Fn(u16) -> u16) -> Option<Val> {
+    match v {
+        Val::Fid(c, s) if *c == ctx => Some(Val::Fid(ctx, place(*s))),
+        v if is_leaf_val(v) || matches!(v, Val::Field(..) | Val::Fid(..)) => Some(v.clone()),
+        v => map_children(v, &mut |c| move_slots(c, ctx, place)),
+    }
+}
+
 fn map_val_to_fid(map: &[MapEntry], v: &Val, fid_ctx: u8) -> Option<Val> {
     match v {
-        Val::Field(..) => {
+        Val::Fid(c, _) if *c >= fid_ctx => Some(v.clone()),
+        Val::Field(..) | Val::Fid(..) => {
             if of_trigger_row(v) {
                 return Some(v.clone());
             }
@@ -12058,8 +12148,7 @@ fn map_val_to_fid(map: &[MapEntry], v: &Val, fid_ctx: u8) -> Option<Val> {
         // parameters and variables pass through an aggregate's
         // boundary plainly (probed: HAVING SUM(AMT) > :P1 - the
         // slice-9 refusal fell to the gate's own battery statement)
-        Val::Fid(..)
-        | Val::Int(_)
+        Val::Int(_)
         | Val::Int64(_)
         | Val::Dec(..)
         | Val::Str(_)
@@ -12186,7 +12275,7 @@ fn map_plain_subq(map: &[MapEntry], sub: &SubQ, fid_ctx: u8) -> Option<SubQ> {
 }
 
 fn map_plain_subq_val(map: &[MapEntry], v: &Val, fid_ctx: u8) -> Option<Val> {
-    if let Val::Field(c, _) = v {
+    if let Val::Field(c, _) | Val::Fid(c, _) = v {
         if *c >= fid_ctx {
             return Some(v.clone());
         }
@@ -12194,9 +12283,6 @@ fn map_plain_subq_val(map: &[MapEntry], v: &Val, fid_ctx: u8) -> Option<Val> {
             .iter()
             .position(|e| matches!(e, MapEntry::Key(k) if k == v))?;
         return Some(Val::Fid(fid_ctx, idx as u16));
-    }
-    if matches!(v, Val::Fid(..)) {
-        return Some(v.clone());
     }
     if let Val::ScalarSub(sub) = v {
         return Some(Val::ScalarSub(Box::new(map_plain_subq(map, sub, fid_ctx)?)));
@@ -15602,6 +15688,9 @@ impl<'a> P<'a> {
         // JOIN chain - the view laws at body numbering (probed):
         // each ON resolves across the accumulated statement streams
         let mut joins = self.join_rest(sidx)?;
+        if alias_twice(&std::iter::once(&stream).chain(joins.iter().map(|j| &j.1)).collect::<Vec<_>>()) {
+            return None;
+        }
         let after_from = self.i;
         self.i = list_start;
         enum Item {
@@ -16141,7 +16230,14 @@ impl<'a> P<'a> {
         // column unknown, measured E3). A WHOLE GROUP/ORDER BY key
         // naming one is resolved against the item names in the
         // group/sort loop (an alias shadows a same-named column,
-        // measured P12)
+        // measured P12). One that is a column's name too means the column
+        // (`X AS SALARY .. HAVING SALARY > 1`, measured)
+        let is_column = |p: &Self, w: &str| {
+            p.streams[sidx..].iter().any(|st| match &st.derived {
+                Some(d) => d.cols.iter().any(|c| c.0 == w),
+                None => st.table_has(w),
+            })
+        };
         if !aliases.is_empty() {
             let mut j = after_from;
             let mut depth = 0i32;
@@ -16158,6 +16254,7 @@ impl<'a> P<'a> {
                     Tok::Ident(w)
                         if clause != 0
                             && aliases.iter().any(|a| a == w)
+                            && !is_column(self, w)
                             && !matches!(self.t.get(j.wrapping_sub(1)), Some(Tok::Dot))
                             && !((clause == 1 || clause == 2)
                                 && depth == 0
@@ -16525,7 +16622,7 @@ impl<'a> P<'a> {
             // X1-X3, Y1-Y4 - a bare field under an expression key is
             // the engine's error, as is an expression over one)
             let bare_or_const = |k: &Val| -> bool {
-                if matches!(k, Val::Field(..)) {
+                if matches!(k, Val::Field(..) | Val::Fid(..)) {
                     return true;
                 }
                 let mut f = Vec::new();
@@ -16557,6 +16654,11 @@ impl<'a> P<'a> {
                         vals.push(rebuild_agg_item(&mut map, v, &gfields, (agg_ctx_ahead, fid_ctx), &parse_map)?);
                     }
                     Item::Col(v) | Item::Expr(v) => {
+                        let mut read = Vec::new();
+                        collect_group_fields(v, &mut read);
+                        if read.iter().any(|k| matches!(k, Val::Fid(..)) && !gfields.contains(k)) {
+                            return None; // (a column that is no key)
+                        }
                         vals.push(rebuild_over_keys(
                             &mut map, v, &gfields, fid_ctx,
                         )?);
@@ -16581,6 +16683,8 @@ impl<'a> P<'a> {
             self.agg_map = map;
             agg_vals = Some(vals);
         }
+        let of_items = self.agg_map.len();
+        let mut keys_of_having = false;
         let mut having = if self.kw("HAVING") {
             if !aggregate {
                 return None;
@@ -16588,10 +16692,20 @@ impl<'a> P<'a> {
             self.agg_mode = true;
             let b = self.bool_or()?;
             self.agg_mode = false;
+            let mut gf = Vec::new();
+            group_keys.iter().for_each(|k| collect_group_fields(k, &mut gf));
+            let before = self.agg_map.len();
+            let map = &mut self.agg_map;
+            map_bool_children(&b, &mut |v| {
+                map_group_keys(map, v, &gf);
+                Some(v.clone())
+            });
+            keys_of_having = self.agg_map.len() > before;
             Some(map_bool_to_fids(&self.agg_map, b, self.agg_fid_ctx)?)
         } else {
             None
         };
+        let of_having = self.agg_map.len();
         let mut sort: Vec<(bool, Val)> = Vec::new();
         // the statement ORDER BY over windows: (descending, nulls byte,
         // the item's position or the key to compile over the windows)
@@ -16734,16 +16848,9 @@ impl<'a> P<'a> {
                     // map slot after the items (measured: `SELECT COUNT(*) ..
                     // GROUP BY DEPT_ID ORDER BY DEPT_ID` maps the count, then
                     // the key, and sorts on fid 1)
-                    if let Val::Field(..) = &key {
-                        let mut gf = Vec::new();
-                        for k in &group_keys {
-                            collect_fields(k, &mut gf);
-                        }
-                        let entry = MapEntry::Key(key.clone());
-                        if gf.contains(&key) && !self.agg_map.contains(&entry) {
-                            self.agg_map.push(entry);
-                        }
-                    }
+                    let mut gf = Vec::new();
+                    group_keys.iter().for_each(|k| collect_group_fields(k, &mut gf));
+                    map_group_keys(&mut self.agg_map, &key, &gf);
                     map_val_to_fid(&self.agg_map, &key, self.agg_fid_ctx)?
                 } else {
                     key
@@ -16760,6 +16867,35 @@ impl<'a> P<'a> {
                     self.i += 1;
                 } else {
                     break;
+                }
+            }
+        }
+        // what the ORDER BY adds to the map goes before what the HAVING does,
+        // each in order of appearance (measured)
+        if aggregate && !has_wins && self.agg_map.len() > of_items {
+            let (ctx, n) = (self.agg_fid_ctx, self.agg_map.len());
+            let mut order: Vec<usize> = (0..of_items).collect();
+            sort.iter().for_each(|(_, k)| slots_read(k, ctx, &mut order));
+            if let Some(h) = &having {
+                map_bool_children(h, &mut |v| {
+                    slots_read(v, ctx, &mut order);
+                    Some(v.clone())
+                });
+            }
+            if having.as_ref().is_some_and(bool_has_subq) || sort.iter().any(|(_, k)| val_has_subq(k)) {
+                // (what a subquery reads is not followed)
+                if keys_of_having || n > of_having && of_having > of_items {
+                    return None;
+                }
+            } else if order.len() == n {
+                let old = std::mem::take(&mut self.agg_map);
+                self.agg_map = order.iter().map(|i| old[*i].clone()).collect();
+                let place = |slot: u16| order.iter().position(|o| *o == slot as usize).unwrap_or(slot as usize) as u16;
+                if let Some(h) = &mut having {
+                    *h = map_bool_children(h, &mut |v| move_slots(v, ctx, &place))?;
+                }
+                for (_, k) in &mut sort {
+                    *k = move_slots(k, ctx, &place)?;
                 }
             }
         }
@@ -17275,67 +17411,53 @@ impl<'a> P<'a> {
             {
                 return None;
             }
-            let mut c = SubqCollector {
-                entries: &[],
-                slot_ctx: 0,
-                descend_slots: false,
-                seen: Vec::new(),
-                seen_slots: Vec::new(),
-                out: Vec::new(),
-            };
-            if let Some(w) = &boolean {
-                c.bool(w);
-            }
-            let where_subs = std::mem::take(&mut c.out);
-            for v in &col_vals {
-                c.val(v);
-            }
-            let item_subs = std::mem::take(&mut c.out);
-            // (a sort by such an item compiles its subquery a second time,
-            // with streams of its own: not made here)
-            if aggregate && !item_subs.is_empty() && sort.iter().any(|(_, k)| col_vals.iter().any(|v| val_has_subq(v) && v == k)) {
-                return None;
-            }
-            for (_, k) in &sort {
-                c.val(k);
-            }
-            let order_subs = std::mem::take(&mut c.out);
-            for k in &group_keys {
-                c.val(k);
-            }
-            let group_subs = std::mem::take(&mut c.out);
-            if let Some(h) = &having {
-                c.bool(h);
-            }
-            let having_subs = std::mem::take(&mut c.out);
-            if !aggregate && (!group_subs.is_empty() || !having_subs.is_empty()) {
-                return None;
-            }
-            let groups: Vec<Vec<&SubQ>> = if aggregate {
-                vec![where_subs, item_subs, order_subs, group_subs, having_subs]
-            } else {
-                vec![where_subs, item_subs, order_subs]
-            };
-            let total: usize = groups.iter().map(|g| g.len()).sum();
-            // the aggregate map's entries share their group keys'
-            // (and lifted sort keys') subqueries by context - those
-            // clones are collected above; any other entry subquery
-            // is an unprobed placement and refuses
-            let owned: Vec<u8> = groups.iter().flat_map(|g| g.iter().map(|s| s.ctx)).collect();
-            for e in &map {
-                let mut ce = SubqCollector {
-                    entries: &[],
-                    slot_ctx: 0,
-                    descend_slots: false,
+            // the aggregate map's entries share their group keys' (and
+            // lifted sort keys') subqueries by context; where an entry has
+            // one of its own (`SUM((SELECT ..))`), each stands where the
+            // entry is first read
+            let collect = |slots: bool| {
+                let mut c = SubqCollector {
+                    entries: &map,
+                    slot_ctx: self.agg_fid_ctx,
+                    descend_slots: slots,
                     seen: Vec::new(),
                     seen_slots: Vec::new(),
                     out: Vec::new(),
                 };
-                ce.entry(e);
-                if ce.out.iter().any(|s| !owned.contains(&s.ctx)) {
+                boolean.iter().for_each(|w| c.bool(w));
+                let wher = std::mem::take(&mut c.out);
+                col_vals.iter().for_each(|v| c.val(v));
+                let items = std::mem::take(&mut c.out);
+                sort.iter().for_each(|(_, k)| c.val(k));
+                let order = std::mem::take(&mut c.out);
+                group_keys.iter().for_each(|k| c.val(k));
+                let group = std::mem::take(&mut c.out);
+                having.iter().for_each(|h| c.bool(h));
+                let having = std::mem::take(&mut c.out);
+                vec![wher, items, order, group, having]
+            };
+            let mut groups = collect(false);
+            // (a sort by such an item compiles its subquery a second time,
+            // with streams of its own: not made here)
+            if aggregate && !groups[1].is_empty() && sort.iter().any(|(_, k)| col_vals.iter().any(|v| val_has_subq(v) && v == k)) {
+                return None;
+            }
+            if !aggregate && (!groups[3].is_empty() || !groups[4].is_empty()) {
+                return None;
+            }
+            let has = |groups: &[Vec<&SubQ>]| {
+                let owned: Vec<u8> = groups.iter().flat_map(|g| g.iter().map(|s| s.ctx)).collect();
+                let mut all = SubqCollector { entries: &[], slot_ctx: 0, descend_slots: false, seen: Vec::new(), seen_slots: Vec::new(), out: Vec::new() };
+                map.iter().for_each(|e| all.entry(e));
+                all.out.iter().all(|s| owned.contains(&s.ctx))
+            };
+            if !has(&groups) {
+                groups = collect(true);
+                if !has(&groups) {
                     return None;
                 }
             }
+            let total: usize = groups.iter().map(|g| g.len()).sum();
             if aggregate && has_wins && total > 0 {
                 return None;
             }

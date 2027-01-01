@@ -22,7 +22,7 @@ pub(crate) struct Tree {
     body: Rc<Body>,
     /// a CTE's: what is inside goes under that name, whatever the reference
     /// is called
-    cte: Option<String>,
+    pub(crate) cte: Option<String>,
 }
 
 enum Body {
