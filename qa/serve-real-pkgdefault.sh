@@ -8,13 +8,12 @@
 # packaged function in a select list or a body, a packaged procedure via
 # EXECUTE PROCEDURE - reusing the same catalog-driven, package-aware
 # machinery a plain routine uses (user_function_sigs / load_procedure /
-# the exe default fill). An un-encodable (> i32) header default refuses at
-# CREATE, as on the standalone paths.
+# the exe default fill). A header default past i32 is stored as well.
 #
 # Covered (fc vs the live engine, and the ENGINE runs fc's file): the
 # header default surviving in BOTH catalogs; a function select-list call
 # and a string default; a procedure EXECUTE PROCEDURE call; provided and
-# omitted; the un-encodable refusal; gfix.
+# omitted; gfix.
 #
 # Boundary (recorded): a package body member's UNQUALIFIED SIBLING call
 # cannot omit the sibling's defaulted tail - the header's required arity is
@@ -92,7 +91,7 @@ callof() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/call.sql" 2>&1 | norm; }
 check "external calls fill the header default (fn select-list/string, EXECUTE PROCEDURE)" \
     "$(callof "127.0.0.1/$PORT:$A")" "$(callof "127.0.0.1/$REAL:$B")"
 
-# un-encodable header default refuses on fc (no bogus catalog); engine accepts
+# a header default past i32
 ran=$((ran + 1))
 bad=$("$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" <<'SQL' 2>&1
 SET TERM ^;
@@ -102,8 +101,7 @@ COMMIT;
 SELECT RDB$PACKAGE_NAME FROM RDB$PACKAGES WHERE RDB$PACKAGE_NAME='BIG';
 SQL
 )
-if echo "$bad" | grep -q "BIG"; then echo "DIFF fc stored a >i32 header-default package: $bad"; fail=1;
-else echo "OK   fc refuses a > i32 header default (no bogus catalog)"; fi
+if echo "$bad" | grep -q "BIG"; then echo "OK   a header default past i32 is stored"; else echo "DIFF a header default past i32: $bad"; fail=1; fi
 
 # the ENGINE runs fc's stored header-default package
 kill $srv 2>/dev/null; wait $srv 2>/dev/null

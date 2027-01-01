@@ -423,6 +423,8 @@ impl std::fmt::Display for BlrError {
 /// and relation references.
 #[derive(Default, Debug)]
 pub struct BlrDecode {
+    /// what the routines it declares name, each by itself
+    pub nested: Vec<BlrDecode>,
     pub lines: Vec<String>,
     /// (context, field name) from every `blr_field`
     pub fields: Vec<(u8, String)>,
@@ -1042,10 +1044,9 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
             Op::SubRoutineDecl => {
                 // name, type byte, kind byte, two (word count of (name,
                 // default flag [+verb])) lists, four bytes, then a
-                // whole nested BLR program (version .. eoc). Nothing in
-                // a sub-routine is a dependency of the outer object
-                // (isSubRoutine() is excluded everywhere), so its body
-                // is walked into a THROWAWAY decode.
+                // whole nested BLR program (version .. eoc), with
+                // contexts of its own. What it names the routine that
+                // declares it depends on (measured on 2182).
                 read_name(r).ok_or_else(|| trunc(r))?;
                 r.byte().ok_or_else(|| trunc(r))?;
                 r.byte().ok_or_else(|| trunc(r))?;
@@ -1068,6 +1069,7 @@ fn walk_verb(r: &mut Reader, out: &mut BlrDecode, level: usize) -> Result<(), Bl
                 if r.byte().ok_or_else(|| trunc(r))? != 76 {
                     return Err(BlrError::UnknownVerb { verb: r.b[r.pos - 1], offset: r.pos - 1 });
                 }
+                out.nested.push(inner);
             }
             Op::WindowWin => {
                 walk_tags(r, out, level, |tag, r, out, level| {

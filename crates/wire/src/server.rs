@@ -3456,7 +3456,35 @@ fn respond_ddl_meta<K: PacketSink>(
             return Ok(true);
         }
     }
-    if let Plan::CreatePackageBody { name, .. } = plan {
+    // Duplicate @1 @2 in a package's header: found as it is compiled
+    let header = match plan {
+        Plan::CreatePackage { name, .. } => Some((name, 336397290)),
+        Plan::AlterPackage { name, or_create, .. } => Some((name, if *or_create { 336397292 } else { 336397291 })),
+        Plan::Recreate(inner) => match &**inner {
+            Plan::CreatePackage { name, .. } => Some((name, 336397294)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let (Some((name, verb)), Some((kind, member))) = (header, err_text.strip_prefix("pkgtwice ").and_then(|r| r.split_once(' '))) {
+        let mut w = W::default();
+        w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
+        w.int(1).int(verb).int(2).text(q(name).as_bytes())
+            .int(1).int(336068894).int(2).text(kind.as_bytes()).int(2).text(format!("\"{}\"", member.trim_end()).as_bytes())
+            .int(0);
+        s.put(&w, enc)?;
+        return Ok(true);
+    }
+    let body = match plan {
+        Plan::CreatePackageBody { name, .. } => Some((name, 336397295)),
+        // RECREATE PACKAGE BODY @1 failed
+        Plan::Recreate(inner) => match &**inner {
+            Plan::CreatePackageBody { name, .. } => Some((name, 336397297)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((name, verb)) = body {
         let qn = q(name);
         // A parameter DEFAULT on a body member (create_package_body's
         // "pkgdefault <kind> <member>" marker): the engine's DYN
@@ -3472,7 +3500,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397295).int(2).text(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
+                .int(1).int(verb).int(2).text(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
                 .int(1).int(dyn_code).int(2).text(qn.as_bytes()).int(2).text(memqn.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
@@ -3486,7 +3514,7 @@ fn respond_ddl_meta<K: PacketSink>(
             if again.is_some() {
                 w.int(1).int(GDS_NO_META_UPDATE);
             }
-            w.int(1).int(336397295).int(2).text(qn.as_bytes())
+            w.int(1).int(verb).int(2).text(qn.as_bytes())
                 .int(1).int(336068894).int(2).text(kind.as_bytes()).int(2).text(format!("\"{}\"", member.trim_end()).as_bytes())
                 .int(0);
             s.put(&w, enc)?;
@@ -3499,7 +3527,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397295).int(2).text(qn.as_bytes())
+                .int(1).int(verb).int(2).text(qn.as_bytes())
                 .int(1).int(if kind == "FUNCTION" { 336068871 } else { 336068872 } + if mismatch.is_some() { 2 } else { 0 }).int(2).text(member.trim_end().as_bytes()).int(2).text(qn.as_bytes())
                 .int(0);
             s.put(&w, enc)?;
@@ -3509,7 +3537,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397295).int(2).text(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
+                .int(1).int(verb).int(2).text(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
                 .int(1).int(336068877).int(2).text(qn.as_bytes()) // Package body @1 already exists
                 .int(0);
             s.put(&w, enc)?;
@@ -3519,7 +3547,7 @@ fn respond_ddl_meta<K: PacketSink>(
             let mut w = W::default();
             w.int(OP_RESPONSE).int(0).int(0).int(0).int(0);
             w.int(1).int(GDS_NO_META_UPDATE)
-                .int(1).int(336397295).int(2).text(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
+                .int(1).int(verb).int(2).text(qn.as_bytes()) // CREATE PACKAGE BODY @1 failed
                 .int(1).int(336068864).int(2).text(qn.as_bytes()) // Package @1 not found
                 .int(0);
             s.put(&w, enc)?;
@@ -22759,6 +22787,7 @@ fn ddl_verb_gds(event: u32) -> Option<i32> {
         DDL_ALTER_DOMAIN => 990,
         DDL_DROP_DOMAIN => 991,
         DDL_CREATE_SEQUENCE => 997,
+        DDL_ALTER_SEQUENCE => 1035,
         DDL_DROP_SEQUENCE => 1015,
         DDL_CREATE_INDEX => 1028,
         DDL_ALTER_INDEX => 1024,
@@ -23279,12 +23308,18 @@ fn stmt_text_decode(bytes: &[u8], att_id: u8) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// What the `DDL_TRIGGER` context answers while one is firing:
-/// `(DDL_EVENT, OBJECT_NAME, SQL_TEXT)`. `None` everywhere else, which
-/// is what the engine answers outside such a body.
+/// What the `DDL_TRIGGER` context answers while one is firing;
+/// everywhere else the namespace is an error (isc_sysf_invalid_trig_namespace).
 thread_local! {
-    static DDL_CTX: std::cell::RefCell<Option<(String, String, String)>> =
-        const { std::cell::RefCell::new(None) };
+    static DDL_CTX: std::cell::RefCell<Option<DdlContext>> = const { std::cell::RefCell::new(None) };
+}
+
+struct DdlContext {
+    event: String,
+    object: String,
+    sql: String,
+    /// the names of a rename: before it, after it
+    renamed: Option<(String, String)>,
 }
 
 /// Fire the DDL triggers of one event, around a DDL statement.
@@ -23298,7 +23333,7 @@ fn fire_ddl_triggers(
     ctx: &SessionCtx,
     event: u32,
     before: bool,
-    ddl_ctx: (String, String, String),
+    ddl_ctx: DdlContext,
 ) -> Result<(), ExecErr> {
     let defs = {
         let Some(db) = database.as_ref() else { return Ok(()) };
@@ -23759,11 +23794,13 @@ fn ddl_event_words(verb: &str, obj: &str, third: Option<&str>) -> Option<(u32, u
         ("ALTER", "DOMAIN") => DDL_ALTER_DOMAIN,
         ("DROP", "DOMAIN") => DDL_DROP_DOMAIN,
         ("CREATE", "ROLE") => DDL_CREATE_ROLE,
+        ("ALTER", "ROLE") => DDL_ALTER_ROLE,
         ("DROP", "ROLE") => DDL_DROP_ROLE,
         ("CREATE", "INDEX") => DDL_CREATE_INDEX,
         ("ALTER", "INDEX") => DDL_ALTER_INDEX,
         ("DROP", "INDEX") => DDL_DROP_INDEX,
         ("CREATE", "SEQUENCE") | ("CREATE", "GENERATOR") => DDL_CREATE_SEQUENCE,
+        ("ALTER", "SEQUENCE") | ("ALTER", "GENERATOR") => DDL_ALTER_SEQUENCE,
         ("DROP", "SEQUENCE") | ("DROP", "GENERATOR") => DDL_DROP_SEQUENCE,
         ("CREATE", "COLLATION") => DDL_CREATE_COLLATION,
         ("DROP", "COLLATION") => DDL_DROP_COLLATION,
@@ -23809,6 +23846,7 @@ const DDL_CREATE_INDEX: u32 = 28;
 const DDL_ALTER_INDEX: u32 = 29;
 const DDL_DROP_INDEX: u32 = 30;
 const DDL_CREATE_SEQUENCE: u32 = 31;
+const DDL_ALTER_SEQUENCE: u32 = 32;
 const DDL_DROP_SEQUENCE: u32 = 33;
 const DDL_CREATE_COLLATION: u32 = 37;
 const DDL_DROP_COLLATION: u32 = 38;
@@ -23874,6 +23912,8 @@ fn ddl_event_of(plan: &Plan) -> Option<(u32, String, &'static str)> {
         P::CreateDomain { col, .. } => (DDL_CREATE_DOMAIN, col.name.clone(), "CREATE DOMAIN"),
         P::AlterDomainCheck { domain, .. }
         | P::AlterDomainNotNull { domain, .. }
+        | P::AlterDomainRename { domain, .. }
+        | P::AlterDomainDefault { domain, .. }
         | P::AlterDomainType { domain, .. } => {
             (DDL_ALTER_DOMAIN, domain.clone(), "ALTER DOMAIN")
         }
@@ -23882,6 +23922,9 @@ fn ddl_event_of(plan: &Plan) -> Option<(u32, String, &'static str)> {
         P::AlterIndex { name, .. } => (DDL_ALTER_INDEX, name.clone(), "ALTER INDEX"),
         P::DropIndex { name } => (DDL_DROP_INDEX, name.clone(), "DROP INDEX"),
         P::CreateSequence { name, .. } => (DDL_CREATE_SEQUENCE, name.clone(), "CREATE SEQUENCE"),
+        P::SetGenerator { name, .. } => {
+            (DDL_ALTER_SEQUENCE, name.clone(), "ALTER SEQUENCE")
+        }
         P::DropSequence { name } => (DDL_DROP_SEQUENCE, name.clone(), "DROP SEQUENCE"),
         P::CreateRole { name, .. } => (DDL_CREATE_ROLE, name.clone(), "CREATE ROLE"),
         P::AlterRolePrivs { name, .. } => (DDL_ALTER_ROLE, name.clone(), "ALTER ROLE"),
@@ -25770,6 +25813,8 @@ fn numeric_subtype(e: &Expr, descs: &[Descriptor]) -> i16 {
             .get(*fid)
             .filter(|d| exact_dtype_bytes(d.dtype).is_some())
             .map_or(0, |d| d.sub_type),
+        // (a stored function's value, as declared)
+        Expr::UserFn { ret, .. } if exact_dtype_bytes(ret.dtype).is_some() => ret.sub_type,
         Expr::Neg(a) => numeric_subtype(a, descs),
         // ABS keeps the operand's family code when its result type is the
         // operand's own (INT64 -> INT64, INT128 -> INT128): ABS(NUMERIC(18,4))
@@ -38413,12 +38458,23 @@ fn proc_default_of(src: &str) -> Option<(Vec<u8>, String)> {
         fire_crab_ods::ddl::str_default_blr(&parse_string_literal(lit)?)
     } else if lit.eq_ignore_ascii_case("NULL") {
         fire_crab_ods::ddl::null_default_blr()
+    } else if lit.eq_ignore_ascii_case("TRUE") || lit.eq_ignore_ascii_case("FALSE") {
+        vec![5, 21, 23, lit.eq_ignore_ascii_case("TRUE") as u8, 76]
     } else if let Some(kw) = ctx_default_blr(lit) {
         // a session/clock CONTEXT default (CURRENT_USER, CURRENT_DATE, ...) -
         // stored as the engine's own keyword BLR, resolved per call
         kw
+    } else if ["DATE", "TIME", "TIMESTAMP"].iter().any(|t| {
+        // `DATE '2020-02-03'`, as a column's default is written
+        lit.get(..t.len()).is_some_and(|w| w.eq_ignore_ascii_case(t)) && lit[t.len()..].trim_start().starts_with('\'')
+    }) {
+        let (d, rest) = parse_default_value(lit)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        d.value_blr
     } else {
-        num_literal_default_blr(lit)?
+        num_literal_default_blr(lit).or_else(|| wide_literal_default_blr(lit))?
     };
     Some((value_blr, src.to_string()))
 }
@@ -38665,10 +38721,22 @@ fn routine_names_ok(sql: &str, db: &Option<Database>, blr: &[u8], own: &str, par
     let Some(begin_kw) = find_word(&up, "BEGIN", as_kw) else { return true };
     let mut names: Vec<String> = params.to_vec();
     names.extend(declared_names(&sql[as_kw..begin_kw]));
+    // (and those of the procedures it declares)
+    let mut nested = Vec::new();
+    let mut from = as_kw;
+    while let Some(d) = find_word(&up, "DECLARE", from) {
+        from = d + "DECLARE".len();
+        if first_word_at(&up, from).is_some_and(|w| find_word(&up, "PROCEDURE", w) == Some(w)) {
+            nested.extend(declared_outputs(&sql[from..]));
+        }
+    }
     // a relation's columns - or a selectable procedure's outputs, which
     // a `SELECT R FROM PY(:I)` reads by name as columns too
     let columns_of = |w: &str| -> Vec<String> {
         let Some(n) = canon_ident(w) else { return Vec::new() };
+        if let Some((_, outputs)) = nested.iter().find(|p| p.0 == n) {
+            return outputs.iter().map(|c| c.0.clone()).collect();
+        }
         if n == own {
             return declared_outputs(sql).map(|o| o.1.into_iter().map(|c| c.0).collect()).unwrap_or_default();
         }
@@ -38997,9 +39065,17 @@ fn plan_create_package_body_inner(sql: &str, db: &Option<Database>) -> Option<(P
             }
             _ => true,
         };
-        fire_crab_ods::blr::decode(blr).map_or(true, |b| b.deps.iter().all(own))
+        fire_crab_ods::blr::decode(blr).map_or(true, |b| b.nested.iter().flat_map(|n| &n.deps).chain(&b.deps).all(own))
             && fire_crab_ods::ddl::blr_names_resolve(&d.bytes(), d.page_size, blr, &name, None, true).is_ok()
     };
+    // (what the header's functions answer: one without a body yet is none of the others)
+    if let Some(d) = db.as_ref() {
+        for (member, desc) in header.iter().filter(|m| m.0).filter_map(|m| Some((&m.1, package_function_answer(d, &name, &m.1)?))) {
+            if let Some(t) = dsql_type_spec_of_desc(&desc) {
+                fire_crab_dsql::add_function_type(format!("{name}.{member}"), t);
+            }
+        }
+    }
     let mut members: Vec<fire_crab_ods::ddl::PackageBodyMember> = Vec::new();
     // the private ones declared ahead of their implementation
     let mut declared: Vec<fire_crab_ods::ddl::PackageMember> = Vec::new();
@@ -42655,8 +42731,12 @@ fn plan_comment(sql: &str) -> Option<(Plan, Vec<Descriptor>)> {
                 Some(parse_string_literal(text_str)?)
             };
             let (r, p) = split_qualified(s[after..is_kw].trim())?;
+            let (package, r, p) = match split_qualified(&p) {
+                Some((routine, p)) => (Some(canon_ident(&r)?), routine, p),
+                None => (None, r, p),
+            };
             let target =
-                fire_crab_ods::ddl::CommentTarget::Parameter(kind, canon_ident(&r)?, canon_ident(&p)?);
+                fire_crab_ods::ddl::CommentTarget::Parameter(kind, package, canon_ident(&r)?, canon_ident(&p)?);
             return Some((Plan::Comment { target, text }, Vec::new()));
         }
     }
@@ -53650,25 +53730,72 @@ fn ddl_firing_for(
             | Plan::Update { .. }
             | Plan::Delete { .. }
             | Plan::ViewTrig { .. }
-            | Plan::SetGenerator { .. }
             | Plan::Returning { .. }
             // (the step before it fired the event)
             | Plan::SetSqlSecurity { alone: false, .. }
     ) {
         return Ok(None);
     }
-    // a RECREATE is the drop and the create of ITS OWN kind; the event
-    // it fires for is the inner statement's
+    // a RECREATE is the drop and the create of its own kind, and each of
+    // the two fires for itself (DdlNodes.h RecreateNode::execute)
     let inner = match plan {
-        Plan::Recreate(i) => i.as_ref(),
+        Plan::Recreate(_) => return Ok(None),
         other => other,
     };
+    // CREATE OR ALTER is the one or the other, as the name is there or not
+    let made = |there: bool, create: u32, name: &String, what: [&'static str; 2]| {
+        Ok(Some(if there { (create + 1, name.clone(), what[1]) } else { (create, name.clone(), what[0]) }))
+    };
+    let named = |relation: &str, column: &str, name: &str| catalog_has(db, relation, &[(column, Some(name))]);
+    match inner {
+        Plan::CreateOrAlterProcedure { name, .. } => {
+            return made(procedure_defined(db, name), DDL_CREATE_PROCEDURE, name, ["CREATE PROCEDURE", "ALTER PROCEDURE"]);
+        }
+        Plan::CreateOrAlterFunction { name, .. } => {
+            let there = user_function_sigs(db).contains_key(name);
+            return made(there, DDL_CREATE_FUNCTION, name, ["CREATE FUNCTION", "ALTER FUNCTION"]);
+        }
+        Plan::CreateOrAlterTrigger { def, .. } => {
+            let there = named("RDB$TRIGGERS", "RDB$TRIGGER_NAME", &def.name);
+            return made(there, DDL_CREATE_TRIGGER, &def.name, ["CREATE TRIGGER", "ALTER TRIGGER"]);
+        }
+        Plan::CreateOrAlterException { name, .. } => {
+            return made(exception_exists(db, name), DDL_CREATE_EXCEPTION, name, ["CREATE EXCEPTION", "ALTER EXCEPTION"]);
+        }
+        Plan::AlterPackage { name, or_create: true, .. } => {
+            let there = fire_crab_ods::ddl::package_exists(&db.bytes(), db.page_size, name);
+            return made(there, DDL_CREATE_PACKAGE, name, ["CREATE PACKAGE", "ALTER PACKAGE"]);
+        }
+        // the engine has no event for these (DdlNodes.epp: no executeDdlTrigger)
+        Plan::Comment { .. }
+        | Plan::Grant { .. }
+        | Plan::GrantDdl { .. }
+        | Plan::GrantRole { .. }
+        | Plan::GrantProcedure { .. }
+        | Plan::GrantUsage { .. }
+        | Plan::GrantedBy { .. }
+        | Plan::RevokeAll { .. }
+        | Plan::AlterDatabaseBackup { .. }
+        | Plan::AlterDatabaseCharset { .. }
+        | Plan::AlterDatabaseLinger { .. } => return Ok(None),
+        _ => {}
+    }
     match ddl_event_of(inner) {
         Some(e) => Ok(Some(e)),
         None if plan_is_ddl(inner) => Err(ExecErr::Text(
             "this server cannot name the DDL event a trigger would fire for".into(),
         )),
         None => Ok(None),
+    }
+}
+
+/// The name of the DDL trigger that a statement creates.
+fn first_ddl_trigger(plan: &Plan) -> Option<&String> {
+    match plan {
+        Plan::CreateTrigger { def, .. } | Plan::CreateOrAlterTrigger { def, .. } => {
+            (def.trigger_type as u64 & TRIGGER_TYPE_MASK == TRIGGER_TYPE_DDL).then_some(&def.name)
+        }
+        _ => None,
     }
 }
 
@@ -53712,6 +53839,8 @@ fn execute_dml_collecting(
         // a working copy cannot take back (measured: the audit row of a
         // REFUSED `DROP VIEW` survived, where the engine has none)
         if plan_publishing_triggers(plan)
+            || first_ddl_trigger(plan).is_some()
+            || matches!(plan, Plan::Recreate(_)) && database.as_ref().is_some_and(|d| d.has_ddl_triggers())
             || matches!(ddl_firing_for(plan, database), Ok(Some(_)))
         {
             WindowKind::Nested
@@ -53730,25 +53859,60 @@ fn execute_dml_collecting(
     // as `RDB$GET_CONTEXT('DDL_TRIGGER', 'SQL_TEXT')`.
     let out = match ddl_firing_for(plan, database) {
         Err(e) => Err(e),
+        // the first DDL trigger of a database is fired by its own creation
+        Ok(None) if first_ddl_trigger(plan).is_some() => {
+            execute_dml_collecting_inner(plan, database, args, ctx, affected).and_then(|counts| {
+                let made = DdlContext {
+                    event: "CREATE TRIGGER".into(),
+                    object: first_ddl_trigger(plan).cloned().unwrap_or_default(),
+                    sql: CURRENT_SQL.with(|c| c.borrow().clone()),
+                    renamed: None,
+                };
+                if !IN_DB_TRIGGER.with(|f| f.get()) {
+                    fire_ddl_triggers(database, ctx, DDL_CREATE_TRIGGER, false, made)?;
+                }
+                Ok(counts)
+            })
+        }
         Ok(None) => execute_dml_collecting_inner(plan, database, args, ctx, affected),
         Ok(Some((event, object, verb))) => {
-            let ctxv =
-                || (verb.to_string(), object.clone(), CURRENT_SQL.with(|c| c.borrow().clone()));
+            let ctxv = |before: bool| {
+                let renamed = match plan {
+                    Plan::AlterDomainRename { domain, new_name } => Some((domain.clone(), new_name.clone())),
+                    _ => None,
+                };
+                DdlContext {
+                    event: verb.to_string(),
+                    object: renamed.as_ref().filter(|_| !before).map_or(&object, |n| &n.1).clone(),
+                    sql: CURRENT_SQL.with(|c| c.borrow().clone()),
+                    renamed,
+                }
+            };
             let wrap = |e: ExecErr| match (e, ddl_verb_gds(event)) {
                 // the engine wraps EVERY DDL failure, its triggers' own
                 // raises included
                 (ExecErr::Eval(inner), Some(verb)) => ExecErr::Eval(EvalErr::DdlFailed {
-                    verb,
+                    // (the old statement keeps its own words: isc_dsql_set_generator_failed)
+                    verb: if matches!(plan, Plan::SetGenerator { mode: GenWrite::Absolute(_), .. }) { 336397325 } else { verb },
                     object: quoted_qualified(&object),
                     inner: Box::new(inner),
                 }),
                 (e, _) => e,
             };
-            match fire_ddl_triggers(database, ctx, event, true, ctxv()) {
+            // CREATE OR ALTER of a new trigger: the engine's attempt to alter
+            // it has fired its AFTER event before it finds there is none
+            // (TriggerDefinition::modify calls postModify either way)
+            let tried = if matches!(plan, Plan::CreateOrAlterTrigger { .. }) && event == DDL_CREATE_TRIGGER {
+                let altered = DdlContext { event: "ALTER TRIGGER".into(), ..ctxv(false) };
+                fire_ddl_triggers(database, ctx, DDL_ALTER_TRIGGER, false, altered)
+            } else {
+                Ok(())
+            };
+            match tried.and_then(|()| fire_ddl_triggers(database, ctx, event, true, ctxv(true))) {
                 Err(e) => Err(wrap(e)),
                 Ok(()) => match execute_dml_collecting_inner(plan, database, args, ctx, affected) {
                     Err(e) => Err(e),
-                    Ok(counts) => match fire_ddl_triggers(database, ctx, event, false, ctxv()) {
+                    Ok(counts) => match fire_ddl_triggers(database, ctx, event, false, ctxv(false)) {
                         Ok(()) => Ok(counts),
                         Err(e) => Err(wrap(e)),
                     },
@@ -100970,6 +101134,9 @@ fn eval_status_items(w: &mut W, e: &EvalErr) {
         EvalErr::InvalidFetchOption(word) => {
             w.int(1).int(335544993).int(2).text(word.as_bytes());
         }
+        EvalErr::NotValidCast(value) => {
+            w.int(1).int(335544880).int(2).text(b"CAST").int(2).text(value.as_bytes());
+        }
         EvalErr::NotValidVar { var, value } => {
             w.int(1) // isc_arg_gds - isc_not_valid_for_var
                 .int(335544879)
@@ -120091,6 +120258,9 @@ enum EvalErr {
     /// quoted variable name and the value text - "validation error for
     /// variable "X", value "-1"" (evl.cpp EVL_validate)
     NotValidVar { var: String, value: String },
+    /// the result of a `CAST(.. AS <domain>)` the domain refuses: "validation
+    /// error for CAST, value .." (isc_not_valid_for)
+    NotValidCast(String),
     /// a PSQL cursor read or fetched while closed: `isc_cursor_not_open`
     /// (335544834, SQLSTATE 24000) "Cursor is not open"
     CursorNotOpen,
@@ -126460,8 +126630,8 @@ impl Expr {
                 }
             }
             Expr::UserFn { ret, .. } => match ret.dtype {
-                dtype::SHORT | dtype::LONG | dtype::INT64 if ret.scale == 0 => Some(ExprType::Int),
-                dtype::SHORT | dtype::LONG | dtype::INT64 => Some(ExprType::Numeric),
+                dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128 if ret.scale == 0 => Some(ExprType::Int),
+                dtype::SHORT | dtype::LONG | dtype::INT64 | dtype::INT128 => Some(ExprType::Numeric),
                 dtype::TEXT | dtype::VARYING => Some(ExprType::Text),
                 dtype::DOUBLE => Some(ExprType::Approx),
                 dtype::BOOLEAN => Some(ExprType::Bool),
@@ -127181,6 +127351,7 @@ impl Expr {
                     None
                 }
             }
+            Expr::UserFn { ret, .. } if is_numeric_col(ret) => Some(ret.scale),
             Expr::Int(_) | Expr::Int128(_) => Some(0),
             // DECFLOAT carries no exact scale; the describe short-circuits
             Expr::DecFloat34(_) => None,
@@ -127437,7 +127608,13 @@ impl Expr {
                 | CastTarget::DecFloat { .. }
                 | CastTarget::Bool => None,
             },
-            Expr::UserFn { .. } => None,
+            // (as a column of its type does)
+            Expr::UserFn { ret, .. } => match ret.dtype {
+                dtype::SHORT | dtype::LONG => Some(NumRank::Long),
+                dtype::INT64 => Some(NumRank::I64),
+                dtype::INT128 => Some(NumRank::I128),
+                _ => None,
+            },
             Expr::Func(f, args) => match f {
                 // ABS ranks as the width it ANSWERS (makeAbs: a SHORT
                 // operand answers LONG, a LONG one INT64, BIGINT and
@@ -130172,16 +130349,30 @@ impl Expr {
                             // elsewhere.
                             "DDL_TRIGGER" => DDL_CTX.with(|c| {
                                 let c = c.borrow();
-                                let Some((event, object, sql)) = c.as_ref() else {
-                                    return Value::Null;
+                                let Some(DdlContext { event, object, sql, renamed }) = c.as_ref() else {
+                                    return Err(EvalErr::Bare(335545009, Vec::new()));
                                 };
-                                match name.to_ascii_uppercase().as_str() {
+                                Ok(match name.to_ascii_uppercase().as_str() {
                                     "DDL_EVENT" => Value::Text(event.clone()),
+                                    // the verb and what follows it: CREATE, PACKAGE BODY
+                                    "EVENT_TYPE" => Value::Text(event.split_once(' ').map_or("", |e| e.0).into()),
+                                    "OBJECT_TYPE" => Value::Text(event.split_once(' ').map_or("", |e| e.1).into()),
                                     "OBJECT_NAME" => Value::Text(object.clone()),
+                                    // (roles, mappings and users stand in no schema)
+                                    "SCHEMA_NAME" => Value::Text(
+                                        match event.split_once(' ').map_or("", |e| e.1) {
+                                            "ROLE" | "MAPPING" | "USER" => "",
+                                            "CHARACTER SET" => "SYSTEM",
+                                            _ => "PUBLIC",
+                                        }
+                                        .into(),
+                                    ),
+                                    "OLD_OBJECT_NAME" => renamed.as_ref().map_or(Value::Null, |n| Value::Text(n.0.clone())),
+                                    "NEW_OBJECT_NAME" => renamed.as_ref().map_or(Value::Null, |n| Value::Text(n.1.clone())),
                                     "SQL_TEXT" => Value::Text(sql.clone()),
-                                    _ => Value::Null,
-                                }
-                            }),
+                                    _ => return Err(EvalErr::CtxVarNotFound(name.clone(), ns.clone())),
+                                })
+                            })?,
                             // The SYSTEM namespace answers a FIXED set of
                             // keys; an unknown one RAISES (the engine's
                             // isc_ctx_var_not_found), where USER_SESSION/
@@ -143140,6 +143331,12 @@ fn default_val_to_value(d: DefaultVal) -> Option<Value> {
         DefaultVal::Int(n, sc) => Some(Value::Scaled(n, sc)),
         DefaultVal::Text(t) => Some(Value::Text(t)),
         DefaultVal::Null => Some(Value::Null),
+        DefaultVal::Bool(b) => Some(Value::Bool(b)),
+        DefaultVal::Date(d) => Some(Value::Date(d)),
+        DefaultVal::Time(t) => Some(Value::Time(t)),
+        DefaultVal::Timestamp(d, t) => Some(Value::Timestamp(d, t)),
+        DefaultVal::Double(d) => Some(Value::Double(d)),
+        DefaultVal::Int128(n, sc) => Some(Value::Int128(n, sc)),
         _ => None,
     }
 }
@@ -143152,11 +143349,6 @@ fn default_val_to_value(d: DefaultVal) -> Option<Value> {
 fn split_default(dv: Option<DefaultVal>) -> (Option<Value>, Option<DefaultVal>) {
     match dv {
         None => (None, None),
-        // the wide / approximate / boolean literals a COLUMN default
-        // decodes to are not a parameter default this fill evaluates:
-        // they stay what they were before [decode_default_blr] read
-        // them - no default carried
-        Some(DefaultVal::Int128(..) | DefaultVal::Double(_) | DefaultVal::Bool(_)) => (None, None),
         Some(d) => match default_val_to_value(d.clone()) {
             Some(v) => (Some(v), None),
             None => (None, Some(d)),
@@ -153352,6 +153544,7 @@ fn procedure_called(db: &Database, name: &str, may_write: bool) -> Result<std::s
         return Err(format!("{}: a procedure called that is the source interpreter's", name));
     }
     Ok(std::sync::Arc::new(fire_crab_exe::SubRoutine {
+        columns: Vec::new(),
         name: format!("{}{}", fire_crab_exe::IN_STORED, name),
         function: false,
         request,
@@ -153779,6 +153972,10 @@ fn exe_runtime(e: &str) -> Option<EvalErr> {
         _ => {
             if let Some(way) = e.strip_prefix(fire_crab_exe::INVALID_FETCH) {
                 return Some(EvalErr::InvalidFetchOption(way.to_string()));
+            }
+            if let Some(rest) = e.strip_prefix(fire_crab_exe::NOT_VALID_CAST) {
+                let (_, value) = rest.split_once(", value \"")?;
+                return Some(EvalErr::NotValidCast(value.strip_suffix('"')?.to_string()));
             }
             if let Some(rest) = e.strip_prefix(fire_crab_exe::NOT_VALID_VAR) {
                 let (var, value) = rest.split_once(", value \"")?;
@@ -155091,6 +155288,19 @@ fn user_function_sigs(db: &Database) -> UserFnSigs {
 
 type UserFnSigs = std::collections::HashMap<String, (Descriptor, Vec<String>, usize)>;
 type UserFnParams = std::collections::HashMap<String, Vec<Descriptor>>;
+
+/// What a package's function answers, as its header declares it.
+fn package_function_answer(db: &Database, package: &str, function: &str) -> Option<Descriptor> {
+    let (cols, descs) = sys_rel(db, "RDB$FUNCTION_ARGUMENTS")?;
+    let fid = |n: &str| cols.iter().find(|c| c.name == n).map(|c| c.field_id as usize);
+    let (name_f, pkg_f, pos_f, source_f) = (fid("RDB$FUNCTION_NAME")?, fid("RDB$PACKAGE_NAME")?, fid("RDB$ARGUMENT_POSITION")?, fid("RDB$FIELD_SOURCE")?);
+    let is = |v: Option<&Value>, want: &str| matches!(v, Some(Value::Text(t)) if t.trim_end() == want);
+    let formats = vec![(0u8, descs)];
+    let rows = kept_catalog_rows(db, "function argument rows", 15, &formats);
+    let row = rows.iter().find(|v| is(v.get(name_f), function) && is(v.get(pkg_f), package) && matches!(v.get(pos_f), Some(Value::Int(0))))?;
+    let Some(Value::Text(source)) = row.get(source_f) else { return None };
+    domain_descriptor(db, source.trim_end())
+}
 
 fn user_function_sigs_load(db: &Database) -> UserFnSigs {
     use fire_crab_ods::format::Value;

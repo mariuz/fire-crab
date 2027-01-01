@@ -557,6 +557,8 @@ enum Val {
     /// value bytes (measured: DATE '2024-02-01' is `15 0C B5 EB 00 00`, the
     /// MJD day; TIME is 1/10000 s ticks; TIMESTAMP is both)
     TemporalLit(Vec<u8>),
+    /// What a `CAST(v AS <domain>)` casts: the type as it was written.
+    ToNamed(DeclType, Box<Val>),
     /// GEN_ID(sequence, increment)
     GenId(String, Box<Val>),
     /// NEXT VALUE FOR sequence - blr_gen_id2, the name alone
@@ -952,8 +954,16 @@ fn temporal_literal_bytes(kind: &str, text: &str) -> Option<Vec<u8>> {
         // the engine answers `DATE '2024-2-1'` and rejects a 3-digit
         // month, a 5-digit year, month 13, Feb 30 (measured 22018s)
         let t = t.trim();
-        let mut it = t.split('-');
-        let (ys, ms, ds) = (it.next()?, it.next()?, it.next()?);
+        // (`31.12.2100`, day first, and `12/31/2100`, month first)
+        let sep = t.chars().find(|c| !c.is_ascii_digit())?;
+        let mut it = t.split(sep);
+        let (a, b, c) = (it.next()?, it.next()?, it.next()?);
+        let (ys, ms, ds) = match sep {
+            '-' => (a, b, c),
+            '.' if c.len() == 4 => (c, b, a),
+            '/' if c.len() == 4 => (c, a, b),
+            _ => return None,
+        };
         if it.next().is_some() {
             return None;
         }
@@ -2768,6 +2778,12 @@ impl<'a> P<'a> {
         } else if let Some(beside) = self.package.as_ref().map(|p| format!("{p}.{name}")).filter(|n| catalog_columns(n).is_some()) {
             name = beside;
         }
+        // one the routine declares: its own columns, under a name after a dot
+        let declared = self.sub_procs.iter().find(|p| p.0 == name).map(|p| (p.1, p.3));
+        if declared.is_some() {
+            name = format!(".{name}");
+            catalog_columns(&name)?;
+        }
         // `name(args)`: a selectable procedure as the source
         let proc_args = if matches!(self.t.get(self.i), Some(Tok::LParen)) {
             self.i += 1;
@@ -2789,6 +2805,11 @@ impl<'a> P<'a> {
         } else {
             None
         };
+        if let (Some((total, needed)), Some(args)) = (declared, &proc_args) {
+            if args.len() > total || args.len() < needed {
+                return None;
+            }
+        }
         if matches!((self.t.get(self.i), self.t.get(self.i + 1)), (Some(Tok::Ident(w)), Some(Tok::Ident(a))) if w == "AS" && !is_keyword(a)) {
             self.i += 1;
         }
@@ -2834,7 +2855,7 @@ impl<'a> P<'a> {
         fn plain(v: &Val) -> bool {
             match v {
                 Val::Add(a, b) | Val::Sub(a, b) | Val::Mul(a, b) | Val::Div(a, b) => plain(a) && plain(b),
-                Val::Neg(a) | Val::Cast(_, a) => plain(a),
+                Val::Neg(a) | Val::Cast(_, a) | Val::ToNamed(_, a) => plain(a),
                 Val::Int(_) | Val::Int64(_) | Val::Dec(..) | Val::Null | Val::InParam(_) | Val::LocalVar(_) => true,
                 _ => false,
             }
@@ -5010,7 +5031,7 @@ impl<'a> P<'a> {
                 if !self.kw("AS") {
                     return None;
                 }
-                Val::Cast(self.cast_target()?, Box::new(v))
+                self.cast_to(v)?
             }
             "COALESCE" => {
                 // blr_coalesce with its count byte; a single argument
@@ -6687,6 +6708,23 @@ impl<'a> P<'a> {
         Some(Val::Decode(Box::new(sel), comparands, results))
     }
 
+    /// ...`AS <type>`, a domain or TYPE OF one: the BLR keeps its name, and a
+    /// domain's NOT NULL and CHECK are asked of the result.
+    fn cast_to(&mut self, v: Val) -> Option<Val> {
+        let named = match self.t.get(self.i) {
+            Some(Tok::Ident(w)) => w == "TYPE" || domain_spec(w).is_some(),
+            _ => false,
+        };
+        if !named {
+            return Some(Val::Cast(self.cast_target()?, Box::new(v)));
+        }
+        let (dsc, t) = self.decl_type()?;
+        if t.not_null || t.collate.is_some() {
+            return None;
+        }
+        Some(Val::Cast(dsc, Box::new(Val::ToNamed(t, Box::new(v)))))
+    }
+
     /// the cast targets whose dsc bytes were probed; anything else -
     /// FLOAT(p), arrays, domains, `TYPE OF` - refuses
     fn cast_target(&mut self) -> Option<Dsc> {
@@ -7262,13 +7300,7 @@ impl<'a> P<'a> {
             // BOOLEAN, or NULL (which tests FALSE / TRUE).
             let truth_ahead = matches!(self.t.get(self.i), Some(Tok::Ident(w)) if matches!(w.as_str(), "TRUE" | "FALSE" | "UNKNOWN"));
             if truth_ahead {
-                let boolean = match &left {
-                    Val::Bool(_) | Val::BoolVal(_) | Val::Null => true,
-                    Val::Field(c, n) => matches!(self.field_dsc(*c, n), Some(Dsc::Boolean)),
-                    Val::Cast(d, _) => matches!(d, Dsc::Boolean),
-                    _ => false,
-                };
-                if !boolean {
+                if !matches!(left, Val::Bool(_) | Val::Null) && !self.is_boolean(&left) {
                     return None;
                 }
             }
@@ -7450,21 +7482,27 @@ impl<'a> P<'a> {
         // stores eql B true, eql C true). A bare TRUE / FALSE literal is
         // not taken: its stored shape is unmeasured (`JOIN .. ON TRUE`
         // stays refused)
-        let boolean = match &left {
+        if self.is_boolean(&left) {
+            return Some(Bool::Cmp(CmpOp::Eql, left, Val::Bool(true)));
+        }
+        None
+    }
+
+    /// Is it a BOOLEAN by its declared type, a condition by itself?
+    fn is_boolean(&self, v: &Val) -> bool {
+        match v {
             Val::BoolVal(_) => true,
-            Val::Field(c, n) => matches!(self.field_dsc(*c, n), Some(Dsc::Boolean)),
+            // (a CHECK's own column, a domain's VALUE: the type its compile was given)
+            Val::Field(c, n) => matches!(self.field_dsc(*c, n).or_else(|| typing_of(v)), Some(Dsc::Boolean)),
+            Val::Fid(0, 0) => matches!(typing_of(v), Some(Dsc::Boolean)),
             Val::Cast(d, _) => matches!(d, Dsc::Boolean),
             // a stored function's call, and a variable, by their declared type
             Val::Fn(name, _) => matches!(function_type(name), Some(Dsc::Boolean)),
             Val::PkgFn(package, name, _) => matches!(function_type(&format!("{package}.{name}")), Some(Dsc::Boolean)),
             Val::SubFn(name, _) => matches!(function_type(&format!("declared {name}")), Some(Dsc::Boolean)),
-            Val::LocalVar(_) | Val::InParam(_) => matches!(self.branch_dsc(&left), Some(BranchDsc::Boolean)),
+            Val::LocalVar(_) | Val::InParam(_) => matches!(self.branch_dsc(v), Some(BranchDsc::Boolean)),
             _ => false,
-        };
-        if boolean {
-            return Some(Bool::Cmp(CmpOp::Eql, left, Val::Bool(true)));
         }
-        None
     }
 }
 
@@ -7869,9 +7907,19 @@ fn emit_val_node(out: &mut Vec<u8>, v: &Val) {
         Val::Null => out.push(blr::NULL),
         Val::Cast(d, v) => {
             out.push(blr::CAST);
-            emit_dsc(out, *d);
-            emit_val(out, v);
+            match &**v {
+                Val::ToNamed(t, v) => {
+                    emit_decl(out, *d, t);
+                    emit_val(out, v);
+                }
+                v => {
+                    emit_dsc(out, *d);
+                    emit_val(out, v);
+                }
+            }
         }
+        // (under its cast alone)
+        Val::ToNamed(_, v) => emit_val(out, v),
         Val::ValueIf(c, t, e) => {
             out.push(blr::VALUE_IF);
             emit_bool(out, c);
@@ -8685,6 +8733,43 @@ fn emit_stream(out: &mut Vec<u8>, st: &Stream, ctx: u8) {
         }
         out.extend_from_slice(&[1, 0, *dtype, *scale as u8]);
         out.put_name(column);
+        return;
+    }
+    if let (Some(args), Some(name)) = (&st.proc_args, st.name.strip_prefix('.')) {
+        let own = st.alias.as_ref().map(|a| format!("\"{a}\""));
+        let alias = match &st.cur {
+            Some(c) => Some(format!("\"{c}\" {}", own.unwrap_or_else(|| format!("\"{name}\"")))),
+            None => own,
+        };
+        // (from another declared beside it: the older verb, measured)
+        if IN_SUB.with(|s| s.get()) {
+            out.push(0xCE); // blr_subproc
+            out.put_name(name);
+            out.put_name(alias.as_deref().unwrap_or(""));
+            out.push(ctx);
+            out.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            for a in args {
+                emit_val(out, a);
+            }
+            return;
+        }
+        out.extend_from_slice(&[0xE2, 1, 4, 3]); // blr_select_procedure, its id: nested, name
+        out.put_name(name);
+        out.push(blr::END);
+        if !args.is_empty() {
+            out.push(3);
+            out.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            for a in args {
+                emit_val(out, a);
+            }
+        }
+        out.push(8);
+        out.extend_from_slice(&u16::from(ctx).to_le_bytes());
+        if let Some(a) = alias {
+            out.push(9);
+            out.put_name(&a);
+        }
+        out.push(blr::END);
         return;
     }
     if let Some(args) = &st.proc_args {
@@ -10255,7 +10340,7 @@ fn collect_group_fields(k: &Val, out: &mut Vec<Val>) {
             }
             collect_group_fields(src, out);
         }
-        Val::Cast(_, a) => collect_group_fields(a, out),
+        Val::Cast(_, a) | Val::ToNamed(_, a) => collect_group_fields(a, out),
         // COALESCE, CASE, the system functions: whatever rebuilds over a
         // map ([map_children])
         _ => {
@@ -10352,7 +10437,7 @@ impl<'a> SubqCollector<'a> {
                 self.val(x);
             }
             Val::Neg(x) | Val::Upper(x) | Val::Lower(x) | Val::Extract(_, x)
-            | Val::StrLen(_, x) | Val::Cast(_, x) | Val::CastInt64(x)
+            | Val::StrLen(_, x) | Val::Cast(_, x) | Val::ToNamed(_, x) | Val::CastInt64(x)
             | Val::NullsPlaced(_, x) | Val::GenId(_, x) | Val::DerivedWrap(_, x)
             | Val::DerivedWrapN(_, x) => self.val(x),
             Val::Substring(x, y, z) => {
@@ -11402,6 +11487,7 @@ fn within_direct_arg(v: &Val) -> bool {
         | Val::Upper(a)
         | Val::Lower(a)
         | Val::Cast(_, a)
+        | Val::ToNamed(_, a)
         | Val::CastInt64(a)
         | Val::Extract(_, a)
         | Val::StrLen(_, a) => within_direct_arg(a),
@@ -11672,6 +11758,7 @@ fn map_children(v: &Val, f: &mut dyn FnMut(&Val) -> Option<Val>) -> Option<Val> 
             Val::Trim(*k, what, b(f(x)?))
         }
         Val::Cast(d, x) => Val::Cast(d.clone(), b(f(x)?)),
+        Val::ToNamed(t, x) => Val::ToNamed(t.clone(), b(f(x)?)),
         Val::CastInt64(x) => Val::CastInt64(b(f(x)?)),
         Val::NullsPlaced(k, x) => Val::NullsPlaced(*k, b(f(x)?)),
         Val::Coalesce(vs) => Val::Coalesce(vs.iter().map(|x| f(x)).collect::<Option<Vec<_>>>()?),
@@ -12509,7 +12596,7 @@ fn collect_rec_group_fields(k: &Val, out: &mut Vec<Val>) {
             }
             collect_rec_group_fields(src, out);
         }
-        Val::Cast(_, a) => collect_rec_group_fields(a, out),
+        Val::Cast(_, a) | Val::ToNamed(_, a) => collect_rec_group_fields(a, out),
         _ => {}
     }
 }
@@ -13847,10 +13934,20 @@ fn literal_default(source: &str) -> Option<Val> {
     if text.eq_ignore_ascii_case("NULL") {
         return Some(Val::Null);
     }
+    if let Some(b) = [("TRUE", true), ("FALSE", false)].iter().find(|b| text.eq_ignore_ascii_case(b.0)) {
+        return Some(Val::Bool(b.1));
+    }
     if let Some(body) = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
         return Some(Val::Str(body.replace("''", "'")));
     }
-    text.parse::<i32>().ok().map(Val::Int)
+    if let Ok(n) = text.parse::<i64>() {
+        return Some(i32::try_from(n).map_or(Val::Int64(n), Val::Int));
+    }
+    if text.contains(['e', 'E']) {
+        return text.parse::<f64>().ok().map(|_| Val::DoubleLit(text.into()));
+    }
+    let (whole, part) = text.split_once('.')?;
+    Some(Val::Dec(format!("{whole}{part}").parse().ok()?, -i8::try_from(part.len()).ok()?))
 }
 
 /// Read an input parameter's DEFAULT literal into its SOURCE text - an
@@ -13868,6 +13965,20 @@ fn param_default_source(p: &mut P) -> Option<String> {
             p.i += 1;
             if neg { format!("-{}", n) } else { format!("{}", n) }
         }
+        Tok::Dec(_, scale) if *scale == 0 => return None,
+        Tok::Dec(..) | Tok::Double(_) => {
+            p.i += 1;
+            format!("{}{}", if neg { "-" } else { "" }, text_as_written(p.i - 1, p.i)?)
+        }
+        // DATE '2020-02-03'
+        Tok::Ident(w)
+            if !neg
+                && matches!(w.as_str(), "DATE" | "TIME" | "TIMESTAMP")
+                && matches!(p.t.get(p.i + 1), Some(Tok::Str(_))) =>
+        {
+            p.i += 2;
+            text_as_written(p.i - 2, p.i)?
+        }
         Tok::Str(sv) if !neg => {
             let sv = sv.clone();
             p.i += 1;
@@ -13876,6 +13987,11 @@ fn param_default_source(p: &mut P) -> Option<String> {
         Tok::Ident(w) if !neg && w.eq_ignore_ascii_case("NULL") => {
             p.i += 1;
             "NULL".to_string()
+        }
+        Tok::Ident(w) if !neg && (w == "TRUE" || w == "FALSE") => {
+            let s = w.clone();
+            p.i += 1;
+            s
         }
         // a session / clock CONTEXT default keyword - captured verbatim
         // (uppercased); the server stores the engine's keyword BLR and
@@ -18364,6 +18480,11 @@ impl<'a> P<'a> {
         }
         blob.extend_from_slice(&(bo.blob.len() as u32).to_le_bytes());
         blob.extend_from_slice(&bo.blob);
+        if !func && bo.selectable {
+            // (a stream for what follows, [P::stream_item])
+            let columns = bo.outs.iter().map(|(n, d)| (n.clone(), spec_of(*d))).collect();
+            CATALOG.with(|c| c.borrow_mut().insert(0, (format!(".{name}"), columns)));
+        }
         let idx = self.sub_decls.len();
         self.sub_decls.push(blob);
         self.sub_debug.push(SubDebug { func, name: name.clone(), begin: bo.begin, map: bo.debug });
@@ -21676,6 +21797,9 @@ impl<'a> P<'a> {
             if matches!(self.t.get(self.i), Some(Tok::Ident(w)) if w == "RETURNING_VALUES")
             {
                 self.i += 1;
+                // (in parentheses or not)
+                let paren = matches!(self.t.get(self.i), Some(Tok::LParen));
+                self.i += usize::from(paren);
                 loop {
                     // the colon is OPTIONAL on a target variable: `INTO N`, `FETCH C INTO N`,
                     // `RETURNING_VALUES N` are the engine's too (measured on 2196)
@@ -21692,6 +21816,12 @@ impl<'a> P<'a> {
                     } else {
                         break;
                     }
+                }
+                if paren {
+                    if !matches!(self.t.get(self.i), Some(Tok::RParen)) {
+                        return None;
+                    }
+                    self.i += 1;
                 }
             }
             if !matches!(self.t.get(self.i), Some(Tok::Semi)) {
@@ -23359,6 +23489,10 @@ pub fn type_spec_of(sql: &str) -> Option<TypeSpec> {
     if p.i != toks.len() {
         return None;
     }
+    spec_of(d)
+}
+
+fn spec_of(d: Dsc) -> Option<TypeSpec> {
     // a blob column stays UNTYPED in the catalog - exactly as before
     // (its subtype is lost in a TypeSpec, so a text catalog cannot tell
     // two blob kinds apart): unification over one refuses and the
@@ -24951,7 +25085,7 @@ mod tests {
         // compiled to blr_function2 with THIS package (C2 <pkg> <name>
         // <argcount>) - byte-identical to the engine's RDB$FUNCTION_BLR for
         // the same package body (read back with blrdump).
-        let members = vec![("DBL".to_string(), 1usize), ("QUAD".to_string(), 1usize)];
+        let members = vec![("DBL".to_string(), 1usize, 1usize), ("QUAD".to_string(), 1usize, 1usize)];
         let c = compile_function_full_in_package(
             "CREATE FUNCTION QUAD(A INTEGER) RETURNS INTEGER AS BEGIN RETURN DBL(DBL(A)); END",
             "PK",

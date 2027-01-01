@@ -109,7 +109,7 @@ v0.5.95 (2026-12-31) functions see the writes before them, parameters kept acros
 v0.5.96 (2026-12-31) quoted names of any characters, a transaction starts without walking the old ones,
 v0.5.97 (2026-12-31) functions that read tables called from any statement, SELECT reports its row count,
 v0.5.98 (2026-12-31) selectable procedures as tables, views over them, IN and BETWEEN of variables by index,
-v0.5.99 (2027-01-01) parameters and variables of domains compiled and checked, private members of packages. The full per-increment record is the git
+v0.5.99 (2027-01-01) parameters and variables of domains compiled and checked, private members of packages, nested procedures read as rows, events and context of DDL triggers, totals of expressions read a row at a time. The full per-increment record is the git
 history (each commit message carries the differential's numbers); the
 deep narrative lives in [docs/qa-and-benchmarks.md](docs/qa-and-benchmarks.md)
 and [docs/methodology.md](docs/methodology.md).
@@ -217,6 +217,31 @@ The upstream suite: 1271 of 2893.
 - Over the 300 generated FULL joins, 186 explained trees are the engine's
   (62 before), none otherwise. The join-order gate explains 2177 (floor
   2177).
+
+## 2027-01-01 — domains in stored code, private members, nested procedures as rows (`dsql`, `exe`, `ods`, `wire`)
+
+**Converted**
+- Parameters, variables and CASTs of domains in routines: DEFAULT, NOT NULL and CHECK, each error with its place.
+- Members of a package's body that its header does not have.
+- A procedure declared in a routine is a stream (`blr_select_procedure`, `blr_subproc`): joined, sorted, in a subquery,
+  in a cursor, one from another; what its body names the routine depends on.
+- Parameter defaults: BIGINT, NUMERIC and approximate literals, `DATE '..'`, TRUE and FALSE. `RETURNING_VALUES (..)`.
+- COMMENT ON the parameters of package members; `IS [NOT] TRUE | FALSE | UNKNOWN`; BOOLEAN domains with a CHECK.
+- DDL triggers: CREATE OR ALTER, ALTER ROLE, ALTER SEQUENCE and SET GENERATOR, ALTER DOMAIN .. TO and its DEFAULT fire
+  them; the context gives EVENT_TYPE, OBJECT_TYPE, SCHEMA_NAME, OLD_OBJECT_NAME and NEW_OBJECT_NAME.
+
+**Fixed**
+- COMMENT, GRANT and REVOKE were refused in a database with a DDL trigger.
+- A RECREATE fired the event of its CREATE twice; a DDL trigger did not fire for its own creation, as the engine's does.
+- The errors of package headers and bodies name the verb written, and a member declared twice.
+- SUM over a stored function that gives BIGINT was announced as BIGINT (INT128 in the engine), AVG of its multiple too;
+  aggregates of functions that give NUMERIC or INT128 were refused.
+
+**Faster**
+- An aggregate of expressions over one table reads it a few pages at a time and holds no row: a third to a half less
+  time over 100,000 rows (`COUNT(*) .. WHERE A + 1 = 2` 85 -> 45 ms).
+
+- Gates `domainvars`, `privatemembers`, `nestedrows`, `aggwalk`.
 
 ## v0.5.98 — 2026-12-31
 

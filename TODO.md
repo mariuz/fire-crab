@@ -91,7 +91,18 @@ qa/upstream-refusals.py DIR` lists each test's first refusal by its shape.
       RUN as its owner, not only the flag); packages (29 tests' first refusal); UDR `EXTERNAL NAME`.
 - [ ] A TRIGGER's local typed by a domain / `TYPE OF` / `NOT NULL`, a function call as a statement, IN
       AUTONOMOUS .. - left: the -607 text of a `TYPE OF COLUMN` naming no column.
-- [ ] A DOMAIN OF BOOLEAN with a CHECK (`CHECK (VALUE)`, `CHECK (NOT VALUE)`) is refused at CREATE.
+- [ ] CAST to a domain with a CHECK or NOT NULL in a statement of its own (`SELECT CAST(X AS DM_POS) FROM T`) is
+      refused; in a stored body it is compiled and checked (`qa/serve-real-nestedrows.sh`).
+- [ ] A PROCEDURE DECLARED IN A ROUTINE, read as rows - left: one that writes; a declared cursor over it (`DECLARE D
+      CURSOR FOR (SELECT M FROM A)`); the rows it sent before an error; the text for one without SUSPEND (the
+      engine's `Procedure "A" is not selectable` comes at the run, here the CREATE is refused).
+- [ ] Next in routine bodies (the upstream suite, 2027-01-01): arguments by name and DEFAULT in `FROM P(A_5 => -9)`;
+      UPDATE OR INSERT with a subquery among its values; names in `""`; temporary tables of a package; `COMMIT` in a
+      body (the engine's error); `EXTERNAL NAME .. ENGINE UDR`.
+- [ ] DDL triggers - left: the events of `CREATE / ALTER / DROP USER`, `SCHEMA`, `FILTER` (a statement of these is
+      refused when the database has a DDL trigger); a BEFORE DROP trigger fires for a RECREATE of a name that is
+      not there, and the engine's does not.
+- [ ] A numeric literal of more than 18 digits in a stored body or a parameter's default (`= 12345678901234567890.12`).
 - [ ] REPORT UPSTREAM: the engine (2182) keeps what it knows of a routine's parameter or variable from one call to
       the next (VLU_checked is never cleared): once a parameter with a CHECK was given NULL, `F(-1)` is not checked
       any more in that attachment; a NOT NULL local read before it is assigned raises only until one call assigned

@@ -8103,7 +8103,7 @@ pub enum CommentTarget {
     /// The kind is `Some(true)` for PROCEDURE, `Some(false)` for
     /// FUNCTION and None when unwritten: the engine then looks among the
     /// procedures first and the functions after (CommentOnNode).
-    Parameter(Option<bool>, String, String),
+    Parameter(Option<bool>, Option<String>, String, String),
     /// `COMMENT ON PROCEDURE <name>` - the plain `RDB$PROCEDURES` row
     Procedure(String),
     /// `COMMENT ON FUNCTION <name>` - the plain `RDB$FUNCTIONS` row
@@ -8297,7 +8297,7 @@ pub fn comment_on(
                 move |v| text_eq(v.get(name_fid), &nm),
                 &[("RDB$DESCRIPTION", value)])?;
         }
-        CommentTarget::Parameter(kind, routine, param) => {
+        CommentTarget::Parameter(kind, package, routine, param) => {
             let (routine, param) = (routine.trim().to_string(), param.trim().to_string());
             // (rel name, its routine-name column, its parameter-name column)
             let tables: [(bool, &str, &str, &str); 2] = [
@@ -8314,11 +8314,14 @@ pub fn comment_on(
                 let r_fid = sys_fid(file, page_size, rel_name, rcol)?;
                 let p_fid = sys_fid(file, page_size, rel_name, pcol)?;
                 let pkg_fid = sys_fid(file, page_size, rel_name, "RDB$PACKAGE_NAME")?;
-                let (r, q) = (routine.clone(), param.clone());
+                let (r, q, k) = (routine.clone(), param.clone(), package.clone());
                 let pred = move |v: &[Value]| {
                     text_is(v.get(r_fid), &r)
                         && text_is(v.get(p_fid), &q)
-                        && !matches!(v.get(pkg_fid), Some(Value::Text(_)))
+                        && match &k {
+                            Some(k) => text_is(v.get(pkg_fid), k),
+                            None => !matches!(v.get(pkg_fid), Some(Value::Text(_))),
+                        }
                 };
                 if find_sys_row_slot(file, page_size, rel_name, rel, &pred).is_none() {
                     continue;
@@ -8329,6 +8332,10 @@ pub fn comment_on(
                 break;
             }
             if !done {
+                let routine = match package {
+                    Some(k) => format!("PUBLIC\".\"{k}\".\"{routine}"),
+                    None => routine,
+                };
                 // the three spellings are the engine's (DYN 146 / 278 / 279)
                 return Err(match kind {
                     Some(true) => format!("Parameter {} in procedure {} not found", param, routine),
@@ -13768,7 +13775,7 @@ pub fn keeping_identity(
     for (p, t) in &parameter_comments {
         let kind = Some(matches!(target, CommentTarget::Procedure(_)));
         // a parameter the new declaration does not have has no comment
-        let _ = comment_on(file, page_size, &CommentTarget::Parameter(kind, name.trim().to_string(), p.clone()), Some(t));
+        let _ = comment_on(file, page_size, &CommentTarget::Parameter(kind, None, name.trim().to_string(), p.clone()), Some(t));
     }
     Ok(())
 }
@@ -14276,6 +14283,20 @@ pub fn blr_names_resolve(
     // FETCH) is not evidence of a bad name: nothing is checked, and the
     // body stands or falls on everything else, as it did before
     let Ok(decoded) = crate::blr::decode(blr) else { return Ok(()) };
+    for nested in &decoded.nested {
+        names_resolve(file, page_size, nested, own, None, check_procs)?;
+    }
+    names_resolve(file, page_size, &decoded, own, own_relation, check_procs)
+}
+
+fn names_resolve(
+    file: &crate::Image,
+    page_size: usize,
+    decoded: &crate::blr::BlrDecode,
+    own: &str,
+    own_relation: Option<&str>,
+    check_procs: bool,
+) -> Result<(), String> {
     let mut ctx: std::collections::HashMap<u8, CtxBind> = std::collections::HashMap::new();
     if let Some(rel) = own_relation {
         ctx.insert(0, CtxBind::Relation(rel.to_string()));
@@ -14500,88 +14521,92 @@ pub fn store_dependencies_deferred(file: &mut crate::Image, page_size: usize, ki
             Err(_) if matches!(kind, 6 | 15 | 19 | 37) => continue,
             Err(e) => return Err(format!("dependencies of {name}: {e}")),
         };
-        let mut ctx: std::collections::HashMap<u8, CtxBind> = std::collections::HashMap::new();
+        let mut outer: std::collections::HashMap<u8, CtxBind> = std::collections::HashMap::new();
         if let Some(view) = own_relation.as_ref().filter(|r| kind == 3 && is_view(file, page_size, r)) {
             // a view's computed column reads the view's own contexts
             for (c, r, procedure) in view_context_relations(file, page_size, view) {
-                ctx.insert(c as u8, if procedure { CtxBind::Procedure(r) } else { CtxBind::Relation(r) });
+                outer.insert(c as u8, if procedure { CtxBind::Procedure(r) } else { CtxBind::Relation(r) });
             }
         } else if let Some(rel) = &own_relation {
-            ctx.insert(0, CtxBind::Relation(rel.clone()));
-            ctx.insert(1, CtxBind::Relation(rel.clone()));
+            outer.insert(0, CtxBind::Relation(rel.clone()));
+            outer.insert(1, CtxBind::Relation(rel.clone()));
         }
-        for ev in &decoded.deps {
-            match ev {
-                crate::blr::DepEvent::RelCtx { ctx: c, name: r } => {
-                    ctx.insert(*c, CtxBind::Relation(r.clone()));
-                    deps.push((r.clone(), rel_type(file, r), None));
-                }
-                crate::blr::DepEvent::ModifyCtx { org, new } => {
-                    if let Some(b) = ctx.get(org).cloned() {
-                        ctx.insert(*new, b);
-                    }
-                }
-                crate::blr::DepEvent::RelId { ctx: c, id } => {
-                    if let Some((_, r)) = rels.iter().find(|(i, _)| *i == *id) {
-                        let r = r.trim_end().to_string();
+        // (a nested routine's contexts are its own)
+        for part in decoded.nested.iter().chain([&decoded]) {
+            let mut ctx = if std::ptr::eq(part, &decoded) { outer.clone() } else { Default::default() };
+            for ev in &part.deps {
+                match ev {
+                    crate::blr::DepEvent::RelCtx { ctx: c, name: r } => {
                         ctx.insert(*c, CtxBind::Relation(r.clone()));
-                        deps.push((r.clone(), rel_type(file, &r), None));
+                        deps.push((r.clone(), rel_type(file, r), None));
                     }
-                }
-                crate::blr::DepEvent::ProcCtx { ctx: c, name: p } => {
-                    ctx.insert(*c, CtxBind::Procedure(p.clone()));
-                    deps.push((p.clone(), 5, None));
-                }
-                crate::blr::DepEvent::Field { ctx: c, name: f } => match ctx.get(c) {
-                    Some(CtxBind::Relation(r)) => deps.push((r.clone(), rel_type(file, r), Some(f.clone()))),
-                    Some(CtxBind::Procedure(p)) => deps.push((p.clone(), 5, Some(f.clone()))),
-                    None => {}
-                },
-                crate::blr::DepEvent::Fid { ctx: c, id } => match ctx.get(c) {
-                    Some(CtxBind::Relation(r)) => {
-                        if let Some(col) = relation_columns(file, page_size, r).iter().find(|col| col.field_id == *id) {
-                            deps.push((r.clone(), rel_type(file, r), Some(col.name.clone())));
+                    crate::blr::DepEvent::ModifyCtx { org, new } => {
+                        if let Some(b) = ctx.get(org).cloned() {
+                            ctx.insert(*new, b);
                         }
                     }
-                    Some(CtxBind::Procedure(p)) => {
-                        if let Some(param) = procedure_param_name(file, page_size, p, 1, *id as i64) {
-                            deps.push((p.clone(), 5, Some(param)));
+                    crate::blr::DepEvent::RelId { ctx: c, id } => {
+                        if let Some((_, r)) = rels.iter().find(|(i, _)| *i == *id) {
+                            let r = r.trim_end().to_string();
+                            ctx.insert(*c, CtxBind::Relation(r.clone()));
+                            deps.push((r.clone(), rel_type(file, &r), None));
                         }
                     }
-                    None => {}
-                },
-                crate::blr::DepEvent::ExecProc { name: p } => deps.push((p.clone(), 5, None)),
-                crate::blr::DepEvent::ProcArg { proc, arg } => deps.push((proc.clone(), 5, Some(arg.clone()))),
-                crate::blr::DepEvent::GenId { name: g } => {
-                    // a system generator is dropped (MET_store_dependency: sysGen)
-                    if let Some((_, sys, _)) = find_generator(file, page_size, g) {
-                        if sys == 0 {
-                            deps.push((g.clone(), 14, None));
+                    crate::blr::DepEvent::ProcCtx { ctx: c, name: p } => {
+                        ctx.insert(*c, CtxBind::Procedure(p.clone()));
+                        deps.push((p.clone(), 5, None));
+                    }
+                    crate::blr::DepEvent::Field { ctx: c, name: f } => match ctx.get(c) {
+                        Some(CtxBind::Relation(r)) => deps.push((r.clone(), rel_type(file, r), Some(f.clone()))),
+                        Some(CtxBind::Procedure(p)) => deps.push((p.clone(), 5, Some(f.clone()))),
+                        None => {}
+                    },
+                    crate::blr::DepEvent::Fid { ctx: c, id } => match ctx.get(c) {
+                        Some(CtxBind::Relation(r)) => {
+                            if let Some(col) = relation_columns(file, page_size, r).iter().find(|col| col.field_id == *id) {
+                                deps.push((r.clone(), rel_type(file, r), Some(col.name.clone())));
+                            }
+                        }
+                        Some(CtxBind::Procedure(p)) => {
+                            if let Some(param) = procedure_param_name(file, page_size, p, 1, *id as i64) {
+                                deps.push((p.clone(), 5, Some(param)));
+                            }
+                        }
+                        None => {}
+                    },
+                    crate::blr::DepEvent::ExecProc { name: p } => deps.push((p.clone(), 5, None)),
+                    crate::blr::DepEvent::ProcArg { proc, arg } => deps.push((proc.clone(), 5, Some(arg.clone()))),
+                    crate::blr::DepEvent::GenId { name: g } => {
+                        // a system generator is dropped (MET_store_dependency: sysGen)
+                        if let Some((_, sys, _)) = find_generator(file, page_size, g) {
+                            if sys == 0 {
+                                deps.push((g.clone(), 14, None));
+                            }
                         }
                     }
-                }
-                crate::blr::DepEvent::Exception { name: e } => deps.push((e.clone(), 7, None)),
-                // (RDB$GET_CONTEXT and its like are built in, whatever the BLR
-                // of an old backup calls them)
-                crate::blr::DepEvent::Function { name: f } => {
-                    if !f.starts_with("RDB$") || function_id_plain(file, page_size, f).is_some() {
-                        deps.push((f.clone(), 15, None));
+                    crate::blr::DepEvent::Exception { name: e } => deps.push((e.clone(), 7, None)),
+                    // (RDB$GET_CONTEXT and its like are built in, whatever the BLR
+                    // of an old backup calls them)
+                    crate::blr::DepEvent::Function { name: f } => {
+                        if !f.starts_with("RDB$") || function_id_plain(file, page_size, f).is_some() {
+                            deps.push((f.clone(), 15, None));
+                        }
                     }
-                }
-                crate::blr::DepEvent::Member { function, package, name, ctx: c } => {
-                    let name = packaged_name(package, name);
-                    deps.push((name.clone(), if *function { 15 } else { 5 }, None));
-                    if let Some(c) = c {
-                        ctx.insert(*c, CtxBind::Procedure(name));
+                    crate::blr::DepEvent::Member { function, package, name, ctx: c } => {
+                        let name = packaged_name(package, name);
+                        deps.push((name.clone(), if *function { 15 } else { 5 }, None));
+                        if let Some(c) = c {
+                            ctx.insert(*c, CtxBind::Procedure(name));
+                        }
                     }
-                }
-                crate::blr::DepEvent::Domain { name: d } => deps.push((d.clone(), 9, None)),
-                crate::blr::DepEvent::RelField { relation: r, field: f } => {
-                    deps.push((r.clone(), rel_type(file, r), Some(f.clone())));
-                }
-                crate::blr::DepEvent::Collation { ttype } => {
-                    if let Some(coll) = collation_name(file, page_size, *ttype) {
-                        deps.push((coll, 17, None));
+                    crate::blr::DepEvent::Domain { name: d } => deps.push((d.clone(), 9, None)),
+                    crate::blr::DepEvent::RelField { relation: r, field: f } => {
+                        deps.push((r.clone(), rel_type(file, r), Some(f.clone())));
+                    }
+                    crate::blr::DepEvent::Collation { ttype } => {
+                        if let Some(coll) = collation_name(file, page_size, *ttype) {
+                            deps.push((coll, 17, None));
+                        }
                     }
                 }
             }
@@ -17805,6 +17830,17 @@ fn create_package_with_ids(
     let want = catalog_name(name);
     if want.is_empty() {
         return Err("a package needs a name".into());
+    }
+    let mut before: Vec<(&str, String)> = Vec::new();
+    for m in members {
+        let key = match m {
+            PackageMember::Procedure { name, .. } => ("PROCEDURE", catalog_name(name)),
+            PackageMember::Function { name, .. } => ("FUNCTION", catalog_name(name)),
+        };
+        if before.contains(&key) {
+            return Err(format!("pkgtwice {} {}", key.0, key.1));
+        }
+        before.push(key);
     }
     let prel = crate::resolve_relation(file, page_size, "RDB$PACKAGES").ok_or("no RDB$PACKAGES relation")?;
     {

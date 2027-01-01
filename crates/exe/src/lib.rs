@@ -187,6 +187,8 @@ mod blr {
     /// ...of a package, its name first
     pub const PROCEDURE3: u8 = 192;
     pub const PROCEDURE4: u8 = 198;
+    pub const SUBPROC: u8 = 206;
+    pub const SELECT_PROCEDURE: u8 = 226;
     /// schema, package, name, alias, context - the engine's form for a
     /// SYSTEM relation everywhere (and for every relation inside a
     /// subroutine body, which this executor does not run)
@@ -260,6 +262,8 @@ pub enum Expr {
     /// of - NULL where none of them has a row (an outer join's missing side).
     /// A plain column is NULL there by itself and is not wrapped.
     Derived(Vec<u8>, Box<Expr>),
+    /// A cast to a domain whose NOT NULL or CHECK the result must hold.
+    Checked(std::sync::Arc<Rule>, Box<Expr>),
     /// blr_default, blr_default2: a column's default (the relation, the field), NULL
     /// where it has none
     ColumnDefault(String, String),
@@ -996,6 +1000,8 @@ pub struct SubRoutine {
     pub request: Request,
     /// each input's default
     pub defaults: Vec<Option<Expr>>,
+    /// the outputs of a nested one, by name
+    pub columns: Vec<String>,
     /// of a stored function: its statements' (line, column, BLR offset)
     pub places: Vec<(u32, u32, u32)>,
 }
@@ -1242,6 +1248,8 @@ pub fn legacy_time_text(t: u32) -> String {
 
 /// isc_not_valid_for_var
 pub const NOT_VALID_VAR: &str = "validation error for variable ";
+/// isc_not_valid_for
+pub const NOT_VALID_CAST: &str = "validation error for a cast ";
 
 /// ...the item and the value follow.
 fn refused(rule: &Rule, v: &Value) -> String {
@@ -1252,7 +1260,9 @@ fn refused(rule: &Rule, v: &Value) -> String {
         Value::TimestampTz(..) => return "a value with a time zone its domain refuses - unconverted".into(),
         v => v.render(),
     };
-    format!("{NOT_VALID_VAR}{}, value \"{v}\"", rule.item)
+    // (a variable's name comes quoted)
+    let what = if rule.item == "CAST" { NOT_VALID_CAST } else { NOT_VALID_VAR };
+    format!("{what}{}, value \"{v}\"", rule.item)
 }
 
 pub fn is_runtime_error(e: &str) -> bool {
@@ -1266,6 +1276,7 @@ pub fn is_runtime_error(e: &str) -> bool {
         || e.starts_with("attempt to store duplicate value ")
         || e.starts_with("validation error for column ")
         || e.starts_with(NOT_VALID_VAR)
+        || e.starts_with(NOT_VALID_CAST)
         || e.starts_with("Operation violates CHECK constraint ")
         || e.starts_with(FLOAT_DIVIDE_BY_ZERO)
         || e.starts_with(USER_EXCEPTION)
@@ -1870,11 +1881,17 @@ impl<'a> P<'a> {
 
     /// blr_procedure and its like, the verb taken.
     fn procedure(&mut self, verb: u8) -> Result<Stream, String> {
+        if verb == blr::SELECT_PROCEDURE {
+            return self.nested_procedure();
+        }
         let mut name = self.counted_name()?.trim_end().to_string();
+        if verb == blr::SUBPROC {
+            name.insert(0, '.');
+        }
         if matches!(verb, blr::PROCEDURE3 | blr::PROCEDURE4) {
             name = format!("{name}.{}", self.counted_name()?.trim_end());
         }
-        if matches!(verb, blr::PROCEDURE2 | blr::PROCEDURE4) {
+        if matches!(verb, blr::PROCEDURE2 | blr::PROCEDURE4 | blr::SUBPROC) {
             self.counted_name()?;
         }
         let context = self.u8()?;
@@ -1924,7 +1941,7 @@ impl<'a> P<'a> {
             }
             blr::RS_STREAM => JoinSource::Nested(Box::new(self.rs_stream()?)),
             blr::TABLE_VALUE_FUN => JoinSource::Nested(Box::new(self.series()?)),
-            v @ (blr::PROCEDURE | blr::PROCEDURE2 | blr::PROCEDURE3 | blr::PROCEDURE4) => JoinSource::Nested(Box::new(self.procedure(v)?)),
+            v @ (blr::PROCEDURE | blr::PROCEDURE2 | blr::PROCEDURE3 | blr::PROCEDURE4 | blr::SUBPROC | blr::SELECT_PROCEDURE) => JoinSource::Nested(Box::new(self.procedure(v)?)),
             // a select of its own: a MERGE's source
             blr::RSE => {
                 let rse = self.rse_body()?;
@@ -2022,10 +2039,12 @@ impl<'a> P<'a> {
             blr::BOOL_AS_VALUE => Ok(Expr::BoolAsValue(Box::new(self.boolean()?))),
             blr::CAST => {
                 let slot = self.msg_slot()?;
-                if self.rule.take().is_some_and(|r| r.not_null || r.check.is_some()) {
-                    return Err("a cast to a domain with conditions - unconverted".into());
-                }
-                Ok(Expr::Cast(slot, Box::new(self.expr()?)))
+                let rule = self.rule.take().filter(|r| r.not_null || r.check.is_some());
+                let cast = Expr::Cast(slot, Box::new(self.expr()?));
+                Ok(match rule {
+                    Some(rule) => Expr::Checked(std::sync::Arc::new(Rule { item: "CAST".into(), ..rule }), Box::new(cast)),
+                    None => cast,
+                })
             }
             blr::AT_TZ => {
                 let operand = Box::new(self.expr()?);
@@ -2364,7 +2383,7 @@ impl<'a> P<'a> {
             }
             blr::RS_STREAM => self.rs_stream()?,
             blr::TABLE_VALUE_FUN => self.series()?,
-            v @ (blr::PROCEDURE | blr::PROCEDURE2 | blr::PROCEDURE3 | blr::PROCEDURE4) => self.procedure(v)?,
+            v @ (blr::PROCEDURE | blr::PROCEDURE2 | blr::PROCEDURE3 | blr::PROCEDURE4 | blr::SUBPROC | blr::SELECT_PROCEDURE) => self.procedure(v)?,
             blr::RSE => {
                 // a derived table: an rse standing in the stream slot
                 Stream::Derived(Box::new(self.rse_body()?))
@@ -2872,6 +2891,30 @@ impl<'a> P<'a> {
         Ok(name)
     }
 
+    /// blr_select_procedure of a procedure declared in the body: a stream
+    /// under its name after a dot, which no stored one has.
+    fn nested_procedure(&mut self) -> Result<Stream, String> {
+        let name = format!(".{}", self.sub_routine_id()?);
+        let (mut args, mut context) = (Vec::new(), None);
+        loop {
+            match self.u8()? {
+                blr::END => break,
+                3 => {
+                    for _ in 0..self.u16()? {
+                        args.push(self.expr()?);
+                    }
+                }
+                8 => context = u8::try_from(self.u16()?).ok(),
+                9 => {
+                    self.counted_name()?;
+                }
+                other => return Err(format!("blr_select_procedure clause {} unconverted", other)),
+            }
+        }
+        self.streamed = true;
+        Ok(Stream::Procedure { name, context: context.ok_or("blr_select_procedure without a context - unconverted")?, args })
+    }
+
     /// blr_subproc_decl / blr_subfunc_decl (DeclareSubFuncNode::parse):
     /// the name, the kind, flags, the parameters' names, then the body's
     /// own BLR, counted.
@@ -2883,13 +2926,14 @@ impl<'a> P<'a> {
         if self.u8()? > 1 {
             return Err("a nested aggregate function - unconverted".into());
         }
-        let mut defaults = Vec::new();
+        let (mut defaults, mut columns) = (Vec::new(), Vec::new());
         for inputs in [true, false] {
             for _ in 0..self.u16()? {
-                self.counted_name()?;
+                let name = self.counted_name()?;
                 let default = if self.u8()? != 0 { Some(self.expr()?) } else { None };
-                if inputs {
-                    defaults.push(default);
+                match inputs {
+                    true => defaults.push(default),
+                    false => columns.push(name),
                 }
             }
         }
@@ -2909,7 +2953,7 @@ impl<'a> P<'a> {
         self.writes |= request.writes;
         self.calls.extend(request.calls.iter().cloned());
         self.streamed |= request.streamed;
-        Ok(SubRoutine { name, function, request, defaults, places: Vec::new() })
+        Ok(SubRoutine { name, function, request, defaults, columns, places: Vec::new() })
     }
 
     /// The statements that hold others are read by functions of their own:
@@ -5001,6 +5045,17 @@ fn mk_num(raw: i128, scale: i8) -> Value {
     }
 }
 
+/// `raw * 10^scale`, rounded once. Both 2^53 and 10^22 are exact in a
+/// double, so within them the one division or product is the nearest value;
+/// past them the text of the number is read.
+fn decimal_to_f64(raw: i128, scale: i32) -> f64 {
+    if raw.unsigned_abs() < 1 << 53 && scale.abs() <= 22 {
+        let p = 10f64.powi(scale.abs());
+        return if scale < 0 { raw as f64 / p } else { raw as f64 * p };
+    }
+    format!("{raw}e{scale}").parse().unwrap_or(f64::NAN)
+}
+
 /// Move an exact `(raw, scale)` value to `to`, rounding HALF AWAY FROM
 /// ZERO where digits are lost - the engine's implicit-conversion rule
 /// (the mirror of the wire server's `rescale`).
@@ -6277,7 +6332,7 @@ fn plain_contexts(e: &Expr, out: &mut Vec<u8>) -> Option<()> {
             plain_contexts(a, out)?;
             plain_contexts(b, out)
         }
-        Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => plain_contexts(a, out),
+        Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) | Expr::Checked(_, a) => plain_contexts(a, out),
         Expr::Variable(_) => Some(()),
         _ => expr_contexts(e, out),
     }
@@ -6480,6 +6535,7 @@ impl FieldWalker {
             | Expr::StrLen(_, a)
             | Expr::Trim(_, a)
             | Expr::Cast(_, a)
+            | Expr::Checked(_, a)
             | Expr::Derived(_, a) => self.expr(a),
             Expr::AtTz(a, z) => {
                 self.expr(a);
@@ -6785,7 +6841,7 @@ fn expr_desc(
         }
         Expr::Variable(n) => var_slots.get(*n as usize)?.as_ref().map(msgslot_desc),
         Expr::Cast(slot, _) => Some(msgslot_desc(slot)),
-        Expr::Negate(a) | Expr::Derived(_, a) => expr_desc(file, page_size, msg_slots, var_slots, frames, a),
+        Expr::Negate(a) | Expr::Derived(_, a) | Expr::Checked(_, a) => expr_desc(file, page_size, msg_slots, var_slots, frames, a),
         // AT TIME ZONE / AT LOCAL: TIME-ish in, TIME TZ - TIMESTAMP-ish
         // in, TIMESTAMP TZ (AtNode::getDesc; anything else untypes)
         Expr::AtTz(a, _) => {
@@ -10244,6 +10300,23 @@ impl<'a> Exec<'a> {
         Ok(input)
     }
 
+    /// ...and of one declared in the body, with their columns' types.
+    fn rows_of_nested(&mut self, name: &str, args: &[Expr]) -> Result<(ProcRows, std::sync::Arc<Vec<SlotDesc>>), String> {
+        let sub = self.subs.iter().find(|s| !s.function && s.name == name).cloned();
+        let sub = sub.ok_or_else(|| format!("nested routine {name} is not declared"))?;
+        if sub.request.writes || sub.request.uses_generators {
+            return Err("the rows of a nested procedure that writes - unconverted".into());
+        }
+        if FN_DEPTH.with(|c| c.get()) >= 48 {
+            return Err("too many levels of function recursion".into());
+        }
+        let out = sub.request.messages.iter().find(|(n, _)| *n == 1).map(|(_, s)| &s[..]).unwrap_or(&[]);
+        let descs = std::sync::Arc::new(out.chunks_exact(2).map(|s| msgslot_desc(&s[0])).collect());
+        let input = self.input_of(&sub, name, args)?;
+        let sends = self.run_sends(std::sync::Arc::as_ptr(&sub) as usize, &sub, input, true)?;
+        Ok((rows_sent(sends), descs))
+    }
+
     /// THE ROWS OF A STORED PROCEDURE (`ProcedureScan`), all of them at once:
     /// one that only reads is taken, so it does not matter that the engine has
     /// it run on between the rows - but for an error past the first, which the
@@ -10271,13 +10344,7 @@ impl<'a> Exec<'a> {
         if begun {
             self.change_seen();
         }
-        // (the last send is the end of the rows)
-        let rows: ProcRows = out?
-            .into_iter()
-            .filter(|(n, buf)| *n == 1 && matches!(buf.last(), Some(Value::Int(1))))
-            .map(|(_, buf)| std::sync::Arc::new(sent_values(&buf)))
-            .collect::<Vec<_>>()
-            .into();
+        let rows = rows_sent(out?);
         if let Some(k) = key.filter(|_| self.steady_rows.len() + self.steady_kept + rows.len() < KEPT_VALUES) {
             self.steady_kept += rows.len();
             self.steady_rows.insert(k, rows.clone());
@@ -12217,9 +12284,13 @@ impl<'a> Exec<'a> {
                 out
             }
             Stream::Procedure { name, context, args } => {
-                let rows = self.rows_of_procedure(name, args)?;
-                let (file, ps) = (self.file, self.page_size);
-                let called = called_routine(file, ps, true, name)?;
+                let (rows, descs) = match name.strip_prefix('.') {
+                    Some(nested) => self.rows_of_nested(nested, args)?,
+                    None => {
+                        let rows = self.rows_of_procedure(name, args)?;
+                        (rows, called_routine(self.file, self.page_size, true, name)?.descs.clone())
+                    }
+                };
                 rows.iter()
                     .map(|row| {
                         vec![StreamFrame {
@@ -12228,7 +12299,7 @@ impl<'a> Exec<'a> {
                             row: row.clone(),
                             recno: None,
                             txn: None,
-                            slot_descs: Some(called.descs.clone()),
+                            slot_descs: Some(descs.clone()),
                         }]
                     })
                     .collect()
@@ -14394,7 +14465,7 @@ impl<'a> Exec<'a> {
             }
             (ListForm::Approx(double), v) if exact => {
                 let (raw, scale) = num_parts(&v).ok_or("a list's value is no number")?;
-                let f = format!("{raw}e{scale}").parse::<f64>().map_err(|e| e.to_string())?;
+                let f = decimal_to_f64(raw, scale as i32);
                 if double { Value::Double(f) } else { Value::Float(f as f32) }
             }
             (ListForm::Approx(true), Value::Float(f)) => Value::Double(f as f64),
@@ -17295,7 +17366,10 @@ impl<'a> Exec<'a> {
                 if let Some(out) = self.plain_totals(agg)? {
                     return Ok(out);
                 }
-                walk = self.join_walk(&agg.source)?;
+                walk = match self.table_walk(agg)? {
+                    Some(w) => Some(w),
+                    None => self.join_walk(&agg.source)?,
+                };
                 match &mut walk {
                     Some(w) if agg.group_by.is_empty() && agg.map.iter().all(|(_, m)| matches!(m, MapItem::Agg(blr::AGG_COUNT, None))) => {
                         let n = w.count(self)?;
@@ -18347,6 +18421,13 @@ impl<'a> Exec<'a> {
                 };
                 out
             }
+            Expr::Checked(rule, inner) => {
+                let v = self.eval(inner)?;
+                if !self.takes(rule, &v)? {
+                    return Err(refused(rule, &v));
+                }
+                v
+            }
             Expr::Cast(slot, inner) => {
                 let v = self.eval(inner)?;
                 if matches!(v, Value::Null) {
@@ -18913,7 +18994,7 @@ impl<'a> Exec<'a> {
     /// and the collation in the high byte. 0 for anything else.
     fn slot_ttype(&self, e: &Expr) -> u16 {
         let slot = match e {
-            Expr::Derived(_, value) => return self.slot_ttype(value),
+            Expr::Derived(_, value) | Expr::Checked(_, value) => return self.slot_ttype(value),
             Expr::Cast(slot, _) => Some(slot),
             Expr::Variable(n) => self.var_slots.get(*n as usize).and_then(|s| s.as_ref()),
             Expr::Parameter(m, s) => self.msg_slots.get(*m as usize).and_then(|m| m.get(*s as usize)),
@@ -18934,7 +19015,7 @@ impl<'a> Exec<'a> {
             })
         };
         match e {
-            Expr::Derived(_, value) => self.is_octets(value),
+            Expr::Derived(_, value) | Expr::Checked(_, value) => self.is_octets(value),
             Expr::Cast(slot, _) => texty(slot),
             Expr::Variable(n) => self.var_slots.get(*n as usize).and_then(|s| s.as_ref()).is_some_and(texty),
             Expr::Parameter(m, s) => self.msg_slots.get(*m as usize).and_then(|m| m.get(*s as usize)).is_some_and(texty),
@@ -19594,7 +19675,7 @@ fn expr_contexts(e: &Expr, out: &mut Vec<u8>) -> Option<()> {
         }
         Expr::Literal(_) | Expr::Null | Expr::Parameter(..) => {}
         Expr::Arith(_, a, b) => { expr_contexts(a, out)?; expr_contexts(b, out)? }
-        Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => expr_contexts(a, out)?,
+        Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) | Expr::Checked(_, a) => expr_contexts(a, out)?,
         Expr::SysFn(_, v) => {
             for a in v {
                 expr_contexts(a, out)?;
@@ -20010,7 +20091,7 @@ pub fn shape(req: &Request) -> Shape {
                 Expr::Variable(_) | Expr::Parameter(..) | Expr::Literal(_) | Expr::Cast(..) | Expr::Null => true,
                 Expr::Negate(_) | Expr::StrLen(..) | Expr::BoolAsValue(_) => true,
                 Expr::Arith(verb, ..) => *verb != blr::CONCATENATE,
-                Expr::Derived(_, value) => Self::slotted(value),
+                Expr::Derived(_, value) | Expr::Checked(_, value) => Self::slotted(value),
                 _ => false,
             }
         }
@@ -20056,7 +20137,7 @@ pub fn shape(req: &Request) -> Shape {
                     self.codepage_cast = true;
                     self.expr(a)
                 }
-                Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) | Expr::Derived(_, a) => self.expr(a),
+                Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) | Expr::Checked(_, a) | Expr::Derived(_, a) => self.expr(a),
                 Expr::GenId(_, Some(a)) => self.expr(a),
                 Expr::Substr(a, b, c) => { self.expr(a); self.expr(b); self.expr(c) }
                 Expr::Coalesce(v) => {
@@ -20502,6 +20583,7 @@ fn expr_has_double_literal(e: &Expr) -> bool {
         | Expr::StrLen(_, a)
         | Expr::Trim(_, a)
         | Expr::Cast(_, a)
+        | Expr::Checked(_, a)
         | Expr::Derived(_, a) => expr_has_double_literal(a),
         Expr::AtTz(a, z) => {
             expr_has_double_literal(a) || z.as_ref().is_some_and(|x| expr_has_double_literal(x))
@@ -21212,6 +21294,9 @@ fn procedure_outputs(file: &fire_crab_ods::Image, page_size: usize, name: &str) 
 /// A stored function as [Exec::call_stored] runs it, or a procedure as
 /// [Exec::rows_of_procedure] does; read once.
 fn called_routine(file: &fire_crab_ods::Image, page_size: usize, procedure: bool, name: &str) -> Result<std::rc::Rc<Called>, String> {
+    if name.starts_with('.') {
+        return Err("a nested procedure's rows, here - unconverted".into());
+    }
     match procedure {
         true => fire_crab_ods::memo::memo(file, "exe::rows_called", name, || {
             MET.with(|m| m.borrow_mut().push(name.to_string()));
@@ -21221,6 +21306,16 @@ fn called_routine(file: &fire_crab_ods::Image, page_size: usize, procedure: bool
         }),
         false => fire_crab_ods::memo::memo(file, "exe::called", name, || called_function(file, page_size, name)),
     }
+}
+
+/// The rows among what a procedure sent: the last send is their end.
+fn rows_sent(sends: Vec<(u8, Vec<Value>)>) -> ProcRows {
+    sends
+        .into_iter()
+        .filter(|(n, buf)| *n == 1 && matches!(buf.last(), Some(Value::Int(1))))
+        .map(|(_, buf)| std::sync::Arc::new(sent_values(&buf)))
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// See [Called]. An error: one this executor leaves to the source interpreter.
@@ -21265,7 +21360,7 @@ fn called_procedure(file: &fire_crab_ods::Image, page_size: usize, name: &str) -
         defaults.push(p.default.as_ref().map(|blr| parse_default_expr(blr)).transpose()?);
     }
     let places = stored_debug_blob(file, page_size, false, name).and_then(|b| debug_names(&b)).unwrap_or_default().places;
-    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: false, request, defaults, places };
+    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: false, request, defaults, columns: Vec::new(), places };
     let text = format!("{:?}", routine.request.body);
     Ok(std::rc::Rc::new(Called { routine, deterministic: false, text, reads: texts, columns, descs }))
 }
@@ -21350,7 +21445,7 @@ fn called_function(file: &fire_crab_ods::Image, page_size: usize, name: &str) ->
         defaults.push(d.map(|blr| parse_default_expr(&blr)).transpose()?);
     }
     let places = stored_debug_blob(file, page_size, true, name).and_then(|b| debug_names(&b)).unwrap_or_default().places;
-    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: true, request, defaults, places };
+    let routine = SubRoutine { name: format!("{IN_STORED}{name}"), function: true, request, defaults, columns: Vec::new(), places };
     let (text, reads) = (format!("{:?}", routine.request.body), views::relations_read(&routine.request.body));
     Ok(std::rc::Rc::new(Called { routine, deterministic, text, reads, columns: Vec::new(), descs: Default::default() }))
 }
@@ -21757,5 +21852,22 @@ mod tests {
             false
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    #[test]
+    fn a_decimal_becomes_the_nearest_double() {
+        let mut x = 88172645463325252u64;
+        for i in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let raw = (x as i64 >> (x % 60)) as i128;
+            let scale = (i % 41) - 30;
+            let text: f64 = format!("{raw}e{scale}").parse().unwrap();
+            assert_eq!(super::decimal_to_f64(raw, scale).to_bits(), if raw == 0 { 0 } else { text.to_bits() }, "{raw}e{scale}");
+        }
     }
 }

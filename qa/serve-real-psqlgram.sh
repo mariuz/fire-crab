@@ -316,7 +316,7 @@ pin     $'5 a selectable procedure in a scalar subquery' $'SELECT (SELECT MAX(SQ
 pin     $'5 a selectable procedure joined to a table' $'SELECT T1.ID, P.SQ FROM T1 JOIN PSQ(3) P ON P.I = T1.ID ORDER BY 1;' $'ID SQ|1 1|2 4|3 9'
 pin     $'5 a CAST argument that is not a numeric literal' $'SELECT * FROM PSQ(CAST(\'2\' AS INTEGER));' $'I SQ|1 1|2 4'
 pin     $'5 a sub-function (DECLARE FUNCTION)' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE FUNCTION SQ(X INTEGER) RETURNS INTEGER AS BEGIN RETURN X*X; END BEGIN R = SQ(7); SUSPEND; END^\nSET TERM ;^' $'R|49'
-refused $'5 a SELECT from a sub-procedure (DECLARE PROCEDURE)' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE PROCEDURE PP(X INTEGER) RETURNS (Y INTEGER) AS BEGIN Y = X + 1; SUSPEND; END BEGIN SELECT Y FROM PP(4) INTO :R; SUSPEND; END^\nSET TERM ;^' $'R|5'
+pin     $'5 a SELECT from a sub-procedure (DECLARE PROCEDURE)' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (R INTEGER) AS DECLARE PROCEDURE PP(X INTEGER) RETURNS (Y INTEGER) AS BEGIN Y = X + 1; SUSPEND; END BEGIN SELECT Y FROM PP(4) INTO :R; SUSPEND; END^\nSET TERM ;^' $'R|5'
 known   $'5 COUNT(*) over a procedure with no SUSPEND: the engine\'s not-selectable vector, this server\'s refusal' $'SELECT COUNT(*) FROM P_EXEC(5);' $'Statement failed, SQLSTATE = 42000|invalid request BLR at offset 50|-Procedure "PUBLIC"."P_EXEC" is not selectable (it does not contain a SUSPEND statement)' $'Statement failed, SQLSTATE = 42000|Dynamic SQL Error'
 echo $'--- 6. LOOPS AND CURSORS: BREAK, SCROLL, <cursor>.<column>, AS CURSOR'
 pin     $'6 BREAK leaves the innermost loop' $'SET TERM ^;\nEXECUTE BLOCK RETURNS (I INTEGER) AS BEGIN I = 0; WHILE (I < 10) DO BEGIN I = I + 1; IF (I > 2) THEN BREAK; END SUSPEND; END^\nSET TERM ;^' $'I|3'

@@ -79,6 +79,60 @@ pub(crate) struct JoinWalk<'r> {
     owed: Vec<bool>,
     started: bool,
     ticks: u32,
+    /// one table instead of a first side ([Exec::table_walk])
+    table: Option<Blocks>,
+}
+
+/// A table read a few pages at a time, each row put in the frame of the one
+/// before it.
+struct Blocks {
+    name: String,
+    context: u8,
+    wanted: Option<std::rc::Rc<Vec<bool>>>,
+    hits: std::vec::IntoIter<RowHit>,
+    /// the pages to read next, while there are more
+    pages: Option<std::ops::Range<usize>>,
+    relation: std::sync::Arc<str>,
+}
+
+impl Blocks {
+    /// Its next row at `base`, the top of the stack; false when there is none.
+    fn place(&mut self, ex: &mut Exec, base: usize) -> Result<bool, String> {
+        /// (some six thousand rows: more fill the memory near the processor)
+        const MOST: usize = 64;
+        let hit = loop {
+            if let Some(hit) = self.hits.next() {
+                break hit;
+            }
+            let Some(pages) = self.pages.take() else {
+                ex.frames.truncate(base);
+                return Ok(false);
+            };
+            let wanted = self.wanted.as_deref().map(|v| v.as_slice());
+            let (rows, more) = ex.scan_relation_pages(&self.name, wanted, pages.clone(), None)?;
+            self.hits = rows.into_iter();
+            self.pages = more.then(|| pages.end..pages.end + (2 * pages.len()).min(MOST));
+        };
+        if ex.frames.len() == base {
+            ex.frames.push(StreamFrame {
+                context: self.context,
+                relation: Some(self.relation.clone()),
+                row: std::sync::Arc::new(hit.row),
+                recno: Some(hit.recno),
+                txn: Some(hit.txn),
+                slot_descs: None,
+            });
+            return Ok(true);
+        }
+        ex.frames.truncate(base + 1);
+        let frame = &mut ex.frames[base];
+        match std::sync::Arc::get_mut(&mut frame.row) {
+            Some(row) => *row = hit.row,
+            None => frame.row = std::sync::Arc::new(hit.row),
+        }
+        (frame.recno, frame.txn) = (Some(hit.recno), Some(hit.txn));
+        Ok(true)
+    }
 }
 
 impl JoinWalk<'_> {
@@ -100,6 +154,15 @@ impl JoinWalk<'_> {
         loop {
             if level == 0 {
                 self.tick()?;
+                if let Some(t) = &mut self.table {
+                    if !t.place(ex, self.base)? {
+                        return Ok(false);
+                    }
+                    if self.passes(ex, 0)? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
                 ex.frames.truncate(self.base);
                 let Some(row) = self.first.next() else { return Ok(false) };
                 ex.frames.extend(row);
@@ -218,7 +281,10 @@ impl JoinWalk<'_> {
     fn count_rows(&mut self, ex: &mut Exec, last: usize) -> Result<i64, String> {
         let mut n = 0i64;
         if last == 0 {
-            return Ok(0);
+            while self.table.is_some() && self.advance(ex, 0)? {
+                n += 1;
+            }
+            return Ok(n);
         }
         while self.advance(ex, last - 1)? {
             self.enter(ex, last)?;
@@ -274,7 +340,103 @@ impl Step<'_> {
     }
 }
 
+/// Nothing that reads other rows or runs a routine.
+fn plain(e: &Expr) -> bool {
+    match e {
+        Expr::Field(..) | Expr::Fid(..) | Expr::Literal(_) | Expr::Null | Expr::Variable(_) | Expr::Parameter(..) => true,
+        Expr::Arith(_, a, b) => plain(a) && plain(b),
+        Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => plain(a),
+        Expr::Substr(a, b, c) => plain(a) && plain(b) && plain(c),
+        Expr::Coalesce(v) | Expr::SysFn(_, v) => v.iter().all(plain),
+        Expr::ValueIf(b, x, y) => plain_test(b) && plain(x) && plain(y),
+        Expr::Decode(x, of, to) => plain(x) && of.iter().all(plain) && to.iter().all(plain),
+        _ => false,
+    }
+}
+
+fn plain_test(b: &Bool) -> bool {
+    match b {
+        Bool::Cmp(_, x, y) | Bool::Like(x, y) | Bool::Starting(x, y) => plain(x) && plain(y),
+        Bool::And(x, y) | Bool::Or(x, y) => plain_test(x) && plain_test(y),
+        Bool::Not(x) => plain_test(x),
+        Bool::Missing(x) => plain(x),
+        Bool::InList(x, v) => plain(x) && v.iter().all(plain),
+        Bool::Between(x, y, z) => plain(x) && plain(y) && plain(z),
+        _ => false,
+    }
+}
+
 impl Exec<'_> {
+    /// The rows an aggregate reads of one table with filters over it, each
+    /// placed as it is read: `SUM(A + 1)` held every record as a row and a
+    /// frame before it added up the first, and half of its time was in
+    /// making and freeing them. None for any other source.
+    pub(crate) fn table_walk<'r>(&mut self, agg: &'r Aggregate) -> Result<Option<JoinWalk<'r>>, String> {
+        let items = agg.map.iter().all(|(_, m)| match m {
+            MapItem::Agg(_, e) => e.as_ref().is_none_or(plain),
+            MapItem::Fn(_, v) => v.iter().all(plain),
+            MapItem::Value(e) => plain(e),
+            _ => false,
+        });
+        if !items || !agg.group_by.iter().all(plain) || decode_all() {
+            return Ok(None);
+        }
+        let (mut src, mut filters) = (&*agg.source, Vec::new());
+        let (name, context) = loop {
+            let bare = src.sort.is_empty() && src.project.is_empty() && src.plan_indices.is_empty();
+            if !bare || src.first.is_some() || src.skip.is_some() || src.singular || src.lock || !src.boolean.as_ref().is_none_or(plain_test) {
+                return Ok(None);
+            }
+            filters.push(src);
+            match &src.stream {
+                Stream::Derived(inner) => src = inner,
+                Stream::Relation { name, context } => break (name, *context),
+                _ => return Ok(None),
+            }
+        };
+        let Some(rel) = resolve_relation(self.file, self.page_size, name) else { return Ok(None) };
+        if self.overlay.contains_key(&rel)
+            || self.stored.contains(&rel)
+            || self.opened.iter().any(|(c, _)| *c == context)
+            || self.pushed_to(context).is_some()
+        {
+            return Ok(None);
+        }
+        let mut walk = JoinWalk {
+            base: self.frames.len(),
+            first: Vec::new().into_iter(),
+            steps: Vec::new(),
+            conds: vec![Vec::new()],
+            whole: Vec::new(),
+            owed: vec![false],
+            started: false,
+            ticks: 0,
+            table: None,
+        };
+        for f in &filters {
+            if self.passes_nothing(f)? {
+                return Ok(Some(walk));
+            }
+        }
+        // (the innermost filter first)
+        walk.conds[0] = filters.iter().rev().filter_map(|f| f.boolean.as_ref()).map(|test| Cond { test, hashed: false }).collect();
+        let whole = walk.conds[0].iter().map(|c| c.test.clone()).reduce(|a, b| Bool::And(Box::new(a), Box::new(b)));
+        let keyed = match &whole {
+            Some(b) => self.keyed_scan(name, context, Some(b))?,
+            None => None,
+        };
+        let pages = keyed.is_none().then_some(0..4);
+        walk.table = Some(Blocks {
+            name: name.clone(),
+            context,
+            wanted: self.wanted(context, name),
+            hits: keyed.unwrap_or_default().into_iter(),
+            pages,
+            relation: std::sync::Arc::from(name.as_str()),
+        });
+        Ok(Some(walk))
+    }
+
     /// The rows of an rse that is a join with filters over it, to be walked.
     /// None for any other, and for a FULL join.
     pub(crate) fn join_walk<'r>(&mut self, rse: &'r Rse) -> Result<Option<JoinWalk<'r>>, String> {
@@ -336,6 +498,7 @@ impl Exec<'_> {
             owed: vec![false; sides.len()],
             started: false,
             ticks: 0,
+            table: None,
         };
         for f in &filters {
             if self.passes_nothing(f)? {

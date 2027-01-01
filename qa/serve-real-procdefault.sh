@@ -97,14 +97,22 @@ mm() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/procdefault-m.sql" 2>&1 | nor
 check "a call missing a required parameter: byte-exact mismatch" \
     "$(mm "127.0.0.1/$PORT:$A")" "$(mm "127.0.0.1/$REAL:$B")"
 
-# a DEFAULT this server cannot encode (an integer outside i32, a BIGINT
-# default) REFUSES at CREATE rather than silently dropping it - a clean
-# boundary (the engine stores a blr_int64 default; fc never stores a null
-# default it could not fill). Run against fc while it is still up.
-ran=$((ran + 1))
-bigd=$(printf 'SET TERM ^;\nCREATE PROCEDURE PBIG(B INTEGER, X BIGINT DEFAULT 5000000000) RETURNS (R BIGINT) AS BEGIN R=X+B; SUSPEND; END^\nSET TERM ;^\n' | "$ISQL" -q -user "$U" -pas "$P" "127.0.0.1/$PORT:$A" 2>&1)
-if echo "$bigd" | grep -qiE 'error|failed'; then echo "OK   an un-encodable (BIGINT) default refuses at CREATE, not dropped"; else
-    echo "DIFF a BIGINT default was accepted (silent drop?): [$bigd]"; fail=1; fi
+# defaults past i32 (a blr_int64 literal), of a scale, a double, a date: the
+# same rows, and the same stored BLR
+cat > "$D/procdefault-w.sql" <<'SQL'
+SET TERM ^;
+CREATE PROCEDURE PBIG(B INTEGER, X BIGINT DEFAULT 5000000000, N NUMERIC(9,2) = -1.25, F DOUBLE PRECISION = 1.5e2, D DATE = DATE '2020-02-03')
+RETURNS (R BIGINT, RN NUMERIC(9,2), RF DOUBLE PRECISION, RD DATE) AS BEGIN R=X+B; RN=N; RF=F; RD=D; SUSPEND; END^
+SET TERM ;^
+COMMIT;
+SELECT * FROM PBIG(1);
+SELECT * FROM PBIG(1, 2, 3);
+SELECT RDB$PARAMETER_NAME, RDB$DEFAULT_SOURCE FROM RDB$PROCEDURE_PARAMETERS WHERE RDB$PROCEDURE_NAME='PBIG' ORDER BY RDB$PARAMETER_TYPE, RDB$PARAMETER_NUMBER;
+SQL
+wide() { "$ISQL" -q -user "$U" -pas "$P" "$1" -i "$D/procdefault-w.sql" 2>&1 | norm | sed 's/[0-9a-f]*:[0-9a-f]*//g'; }
+w=$(wide "127.0.0.1/$PORT:$A")
+if echo "$w" | grep -q 5000000001; then check "defaults past i32, of a scale, a double, a date" "$w" "$(wide "127.0.0.1/$REAL:$B")"; else
+    echo "DIFF the wide defaults: $w"; fail=1; fi
 
 # an OVER-arity EXECUTE PROCEDURE is REFUSED (not silently truncated),
 # including through the exe fast path

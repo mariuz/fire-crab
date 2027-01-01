@@ -53,7 +53,7 @@ fn expr<W: Walk>(w: &mut W, e: &mut Expr) {
             expr(w, b);
         }
         Expr::GenId(_, step) => step.iter_mut().for_each(|a| expr(w, a)),
-        Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => expr(w, a),
+        Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) | Expr::Checked(_, a) => expr(w, a),
         Expr::Substr(a, b, c) => {
             expr(w, a);
             expr(w, b);
@@ -401,7 +401,7 @@ fn value_ignores_nulls(x: &Expr, streams: &[u8]) -> bool {
     let e = |x: &Expr| value_ignores_nulls(x, streams);
     match x {
         Expr::Field(c, _) | Expr::Fid(c, _) => streams.contains(c),
-        Expr::Derived(_, a) | Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) => e(a),
+        Expr::Derived(_, a) | Expr::Negate(a) | Expr::CaseMap(_, a) | Expr::StrLen(_, a) | Expr::Trim(_, a) | Expr::Cast(_, a) | Expr::Checked(_, a) => e(a),
         Expr::Arith(_, a, b) => e(a) || e(b),
         Expr::Substr(a, b, c) => e(a) || e(b) || e(c),
         Expr::AtTz(a, zone) => e(a) || zone.as_deref().is_some_and(e),
@@ -775,6 +775,22 @@ pub(crate) fn relations_of_query(rse: &Rse) -> Vec<String> {
 /// The columns of the procedures `req` reads rows of, by their place among the
 /// outputs. An error: a procedure, or a column, this executor does not know.
 pub fn place_procedures(file: &fire_crab_ods::Image, page_size: usize, req: &mut Request) -> Result<(), String> {
+    if !req.streamed {
+        return Ok(());
+    }
+    // (those the body declares, which each of them reads too)
+    let nested: Vec<(String, Vec<String>)> =
+        req.subs.iter().filter(|s| !s.function).map(|s| (format!(".{}", s.name), s.columns.clone())).collect();
+    for sub in &mut req.subs {
+        if sub.request.streamed && !sub.name.starts_with(crate::IN_STORED) {
+            let sub = std::sync::Arc::get_mut(sub).ok_or("a nested routine in use - unconverted")?;
+            place_in(file, page_size, &mut sub.request, &nested)?;
+        }
+    }
+    place_in(file, page_size, req, &nested)
+}
+
+fn place_in(file: &fire_crab_ods::Image, page_size: usize, req: &mut Request, nested: &[(String, Vec<String>)]) -> Result<(), String> {
     #[derive(Default)]
     struct Found(Vec<(u8, String)>);
     impl Walk for Found {
@@ -805,7 +821,10 @@ pub fn place_procedures(file: &fire_crab_ods::Image, page_size: usize, req: &mut
     stmt(&mut found, &mut req.body);
     let mut placed = Placed(HashMap::new(), None);
     for (context, name) in found.0 {
-        let called = procedure_outputs(file, page_size, &name)?;
+        let called = match nested.iter().find(|n| n.0 == name) {
+            Some((_, columns)) => columns.clone(),
+            None => procedure_outputs(file, page_size, &name)?,
+        };
         if placed.0.insert(context, called.clone()).is_some_and(|was| was != called) {
             return Err("a context of two procedures - unconverted".into());
         }
